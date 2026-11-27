@@ -1,27 +1,27 @@
 # 更新日志
 
 <details>
-<summary>可以把相同的日志位置归在一起</summary>
+<summary>同一个日志位置可以合并统计</summary>
 
-去重或按位置统计时，`0/F` 和 `0/f` 会算作同一个位置。合并两份查询结果时也能认出它们是同一个值。
+两条记录的日志位置即使分别写成 `0/F` 和 `0/f`，也可以归到一组。只想列出不同的位置时，这两种写法只会显示一次。
 
 2026-11-27 · [使用方法](docs/MANUAL.md#按日志位置去重和统计) · [测试报告](docs/test-report.md#wal-position-grouping-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-grouping-cost-20261127)
 
 </details>
 
 <details>
-<summary>可以按日志位置查记录</summary>
+<summary>可以查找某个日志位置前后的记录</summary>
 
-查找位置 `0/F` 时，写成小写或补了前导零的记录也能找到。也可以查某个位置之前或之后的记录。
+例如，想看某次导入结束后保存的记录，可以按当时记下的日志位置筛查。查找 `0/F` 时，写成 `0/f` 或 `0000/F` 的记录也能找到。
 
 2026-11-27 · [使用方法](docs/MANUAL.md#按日志位置查记录) · [测试报告](docs/test-report.md#wal-position-filter-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-filter-cost-20261127)
 
 </details>
 
 <details>
-<summary>可以按日志写入的先后顺序排序</summary>
+<summary>可以按日志的写入顺序排列记录</summary>
 
-按日志位置排序时，数据库会把 `0/F` 排在 `0/10` 前面。同一位置即使写法不同，也会排在一起。
+按日志位置从早到晚排列时，`0/F` 会排在 `0/10` 前面。同一位置有几种写法时，也会排在一起。
 
 2026-11-27 · [使用方法](docs/MANUAL.md#按日志位置排序) · [测试报告](docs/test-report.md#wal-position-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
 
