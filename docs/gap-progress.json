@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 preserve representable binary numeric values and avoid repeated encoding work",
+      "gap_ids": ["TYPE-01"],
+      "status": "partial",
+      "evidence": ["src/network/PostgresNumeric.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/postgres_numeric_test.cpp", "tests/numeric_zero_scale_protocol_e2e_test.py", "tests/numeric_binary_zero_scale_known_gap.py"],
+      "verification": [
+        "Compare text output, binary bytes, metadata and error codes with PostgreSQL 18.6 for cases at existing precision and scale boundaries.",
+        "Check forward and reverse crash recovery with older files and a committed binary parameter value.",
+        "Time binary format conversion and a complete ordered client query with equal rows."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 support grouped digits and radix prefixes in SQL and numeric text input",
       "gap_ids": ["TYPE-01", "TYPE-21"],
       "status": "partial",

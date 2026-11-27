@@ -77,11 +77,38 @@ static void test_round_trip() {
     std::cout << "[PG NUMERIC] round trip OK" << std::endl;
 }
 
+static void test_display_scale_and_groups() {
+    const auto tiny = numericWire(1, -250, 0x4000, 1000, {1});
+    const std::string value = "-0." + std::string(999, '0') + "1";
+    std::string text;
+    std::vector<uint8_t> raw;
+    assert(decodePostgresNumeric(tiny, text) && text == value);
+    assert(encodePostgresNumeric(text, raw) && raw == tiny);
+
+    const std::string dense = "1." + std::string(999, '9');
+    assert(encodePostgresNumeric(dense, raw));
+    assert(raw.size() == 8 + 251 * 2);
+    assert(decodePostgresNumeric(raw, text) && text == dense);
+    assert(decodePostgresNumeric(numericWire(2, -1, 0x4000, 2, {1299, 9999}), text));
+    assert(text == "-0.12");
+    assert(decodePostgresNumeric(numericWire(1, -32768, 0x4000, 2, {1}), text));
+    assert(text == "0.00");
+    assert(decodePostgresNumeric(numericWire(1, 32767, 0x4000, 0, {0}), text));
+    assert(text == "0");
+
+    assert(!decodePostgresNumeric(numericWire(1, 250, 0, 0, {1}), text) && text.empty());
+    assert(!decodePostgresNumeric(numericWire(1, -1, 0, 1001, {5000}), text) && text.empty());
+    assert(!decodePostgresNumeric(numericWire(1, -32768, 0, 0, {10000}), text));
+    assert(!encodePostgresNumeric("1__2", raw) && raw.empty());
+    std::cout << "[PG NUMERIC] display scale and groups OK" << std::endl;
+}
+
 int main() {
     test_encode_vectors();
     test_decode_vectors();
     test_reject_malformed();
     test_round_trip();
+    test_display_scale_and_groups();
     std::cout << "[PG NUMERIC] all passed" << std::endl;
     return 0;
 }

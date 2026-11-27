@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 二进制数值保留小数位
+
+PostgreSQL 18.6 将精确数值分成每组四位十进制数字传输，并单独记录显示小数位数。读取时先验证每组，超出显示小数位的部分会被截掉。SQLite 的十进制扩展以文本表示任意精度值，DuckDB 的定点小数则按声明的位数选用整数存储。 [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c#L1078) · [SQLite 十进制扩展](https://www.sqlite.org/floatingpoint.html#the_decimal_c_extension) · [DuckDB 数值类型](https://www.duckdb.org/docs/current/sql/data_types/numeric)
+
+本项目修复现有精度范围内的二进制输入，按显示小数位和有效数字判断数值是否可表示。发送时只解析一次输入，直接生成四位一组的结果。对照仍有两种超出 1000 位的有限数值差异。 [测试报告](test-report.md#numeric-binary-wire-20261127) · [性能报告](performance-report-2026-10-30.md#numeric-binary-wire-cost-20261127)
+
 ## 2026-11-27 · 数字分隔符和进制前缀
 
 PostgreSQL 18 在 SQL 数字中接受分隔数字的下划线，以及 `0x`、`0o` 和 `0b` 三种整数前缀。它的 `numeric` 文本解析也能读取这些写法。SQLite 在 SQL 字面量中接受分隔符和十六进制整数，运行时转换十六进制文本遵循另外的规则。DuckDB 也支持下划线分隔，并提供十六进制和二进制文本转整数。 [PostgreSQL SQL 文档](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-CONSTANTS-NUMERIC) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c) · [SQLite SQL 文档](https://www.sqlite.org/lang_expr.html#literal_values_constants) · [DuckDB SQL 文档](https://www.duckdb.org/docs/current/sql/data_types/literal_types)

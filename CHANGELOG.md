@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>客户端发送长小数时能保留小数位</summary>
+
+修复了客户端传入某些长小数时会报错的问题。数据库读取后会保留小数位，包括末尾的零。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#数字的几种写法) · [测试报告](docs/test-report.md#numeric-binary-wire-20261127) · [性能报告](docs/performance-report-2026-10-30.md#numeric-binary-wire-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以用下划线分隔数字</summary>
 
 写 SQL 或导入数值时，`1_000` 会按 1000 读取。也可以用十六进制写法，例如 `0x20` 等于 32。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以查看日志已保存到磁盘的位置</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以查看日志已保存到磁盘的位置
 
 用 SQL 就能分别查看日志写到了哪里，以及哪部分已经确认保存到磁盘。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-flush-position-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-flush-position-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-flush-position-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-flush-position-cost-20261127)
 
 ## 2026-11-27 · 启动时少读一遍日志
 

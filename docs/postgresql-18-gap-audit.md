@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 二进制数值保留小数位
+
+客户端用二进制传入的数值按显示小数位截取并保留小数位数，检查有效位数时去掉开头的零。千位小数、带冗余零组的值、`NaN` 和无穷值的样例已补齐。 `TYPE-01` 仍为部分实现。超出本项目 1000 位范围的有限数值依然被拒绝，扩大范围仍暂缓。 [测试报告](test-report.md#numeric-binary-wire-20261127) · [暂缓范围](issue-review-r271-numeric-runtime-domain-deferred.md)
+
 ## 2026-11-27 · 数字分隔符和进制前缀
 
 普通 SQL 数字和 `numeric` 文本可以使用下划线和三种整数进制前缀，覆盖文本参数和 `COPY FROM STDIN`。上一轮发现的 `pg_lsn` 十六进制和带下划线位移已通过对照。 `TYPE-01` 和 `TYPE-21` 仍为部分实现，`numeric` 的 1000 位限制和其他类型转换差异仍待处理。 [测试报告](test-report.md#numeric-spelling-20261127)

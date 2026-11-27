@@ -3,6 +3,48 @@
 
 import importlib.util
 from pathlib import Path
+import struct
+
+from session_setting_functions_protocol_e2e_test import Wire
+
+
+def binary_numeric_controls(client, sock):
+    wire = Wire(client, sock)
+
+    def numeric(weight, scale, groups=(), sign=0):
+        return struct.pack("!HhHH", len(groups), weight, sign, scale) + b"".join(
+            struct.pack("!H", group) for group in groups)
+
+    dense = numeric(0, 999, (1,) + (9999,) * 249 + (9990,))
+    tiny = numeric(-250, 1000, (1,), 0x4000)
+    sql = "SELECT $1 AS v"
+    for raw, text, canonical in (
+        (dense, "1." + "9" * 999, dense),
+        (tiny, "-0." + "0" * 999 + "1", tiny),
+        (numeric(-1, 1000, (5000,)), "0.5" + "0" * 999, numeric(-1, 1000, (5000,))),
+        (numeric(-1, 2, (1299, 9999), 0x4000), "-0.12", numeric(-1, 2, (1200,), 0x4000)),
+        (numeric(-32768, 3, (1,), 0x4000), "0.000", numeric(0, 3)),
+        (numeric(280, 1, (0,) * 280 + (6, 7000)), "6.7", numeric(0, 1, (6, 7000))),
+        (numeric(32767, 16383, (1,), 0xC000), "NaN", numeric(0, 0, sign=0xC000)),
+        (numeric(0, 32, (1, 2), 0xD000), "Infinity", numeric(0, 32, sign=0xD000)),
+        (numeric(0, 16384, sign=0xD000), None, None),
+        (numeric(0, 32, (10000,), 0xD000), None, None),
+        (numeric(-32768, 3, (10000,)), None, None),
+    ):
+        for result_format in (0, 1):
+            bind = b"\0\0" + struct.pack("!HHHi", 1, 1, 1, len(raw)) + raw
+            bind += struct.pack("!HH", 1, result_format)
+            messages = wire.exchange(wire.parse(sql, oids=(1700,)) + wire.packet(b"B", bind) +
+                                     wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+            if text is None:
+                wire.check(sql, messages, state="22P03", tag=None)
+                assert [kind for kind, _ in messages] == [b"1", b"E", b"Z"], messages
+            else:
+                expected = canonical if result_format else text.encode()
+                assert client.data_row_values(messages) == [[expected]], (result_format, text, messages)
+                assert [kind for kind, _ in messages] == [b"1", b"2", b"T", b"D", b"C", b"Z"]
+                assert client.row_description_fields(messages)[0][3:] == (1700, -1, -1, result_format)
+                assert messages[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")]
 
 
 def main():
@@ -34,6 +76,7 @@ def main():
         boundary = importlib.util.module_from_spec(boundary_spec)
         boundary_spec.loader.exec_module(boundary)
         boundary.run(client, runner, server=server)
+        binary_numeric_controls(client, server["sock"])
         print("[NUMERIC ZERO SCALE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)
