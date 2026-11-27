@@ -1,27 +1,27 @@
 # 更新日志
 
 <details>
-<summary>自定义函数可以接收和返回日志位置</summary>
+<summary>自己写的 SQL 函数也能处理日志位置</summary>
 
-例如，可以写一个函数，传入上次记录的位置，算出数据库从那时起多写了多少日志。
+例如，可以写个函数，传入上次记下的位置，算出这段时间写了多少日志。函数也可以把当前的位置返回，供下次比较。
 
 2026-11-27 · [使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-routine-types-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-routine-types-cost-20261127)
 
 </details>
 
 <details>
-<summary>计算日志增加了多少字节更快了</summary>
+<summary>计算日志写入量更快了</summary>
 
-用 SQL 比较两次读到的日志位置时，数据库省去了多次重复检查。
+根据两个位置计算写入量时，数据库现在会少做一些重复检查。
 
 2026-11-27 · [测试报告](docs/test-report.md#wal-difference-input-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-difference-input-cost-20261127)
 
 </details>
 
 <details>
-<summary>可以用 SQL 查看数据库写了多少日志</summary>
+<summary>可以用 SQL 查看日志写到了哪里</summary>
 
-在批量导入前后各查一次日志位置，就能算出这次导入期间增加了多少字节。
+比如在批量导入前后各查一次，就能算出这次导入写了多少字节的日志。
 
 2026-11-27 · [使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-position-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-cost-20261127)
 
