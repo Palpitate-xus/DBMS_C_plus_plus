@@ -1,9 +1,11 @@
 // test_sources: src/storage/WAL.cpp
 // Complete actual WAL transfers; reject genuine EOF, hard errors and corruption.
 #include "storage/WAL.h"
+#include "storage/WalRecordScan.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdarg>
 #include <cstdlib>
@@ -24,7 +26,7 @@ using dbms::WALManager;
 enum class Mode { Normal, Eintr, TwiceEintr, HeaderShort, PayloadShort,
                   AllShort, Mixed, HeaderError, PayloadError, ShortError,
                   OpenEintr, OpenError };
-enum class Flow { Record, Next, Checkpoint, FindCheckpoint, Reopen };
+enum class Flow { Record, Next, Checkpoint, FindCheckpoint, Reopen, Recovery };
 struct Identity { dev_t device{}; ino_t inode{}; uint32_t segment = 0; };
 std::array<Identity, 2> identities{};
 std::array<std::string, 2> segmentPaths{};
@@ -220,6 +222,10 @@ bool invoke(Flow flow, WALManager& reader, const Seed& seed) {
         case Flow::Checkpoint: return seed.equal(reader.readCheckpoint(seed.target));
         case Flow::FindCheckpoint: return reader.findLastCheckpointLsn() == seed.target;
         case Flow::Reopen: return reader.ensureOpen(false);
+        case Flow::Recovery: {
+            dbms::WalRecoveryReader scan(reader);
+            return seed.equal(scan.read(seed.target)) && scan.finish();
+        }
     }
     return false;
 }
@@ -291,6 +297,89 @@ bool guard(const Seed& seed, const fs::path& path, bool reopen, int kind) {
     fs::remove_all(path);
     return rejected && healthy;
 }
+
+enum class SegmentChange { Replace, Truncate, Edit, Remove, CrossSegment, Extend };
+
+bool recoveryGenerationGuard(const Seed& seed, const fs::path& path, SegmentChange change) {
+    fs::copy(seed.directory, path, fs::copy_options::recursive);
+    bool rejected;
+    {
+        WALManager wal(path);
+        require(wal.ensureOpen(false), "recovery generation setup");
+        dbms::WalRecoveryReader scan(wal);
+        require(scan.read(seed.anchor).has_value(), "pin first segment");
+        const auto segment = wal.segmentPath(0);
+        switch (change) {
+            case SegmentChange::Replace:
+            case SegmentChange::CrossSegment: {
+                const auto retired = path / "retired";
+                fs::rename(segment, retired);
+                fs::copy_file(retired, segment);
+                break;
+            }
+            case SegmentChange::Truncate:
+                fs::resize_file(segment, fs::file_size(segment) - 1);
+                break;
+            case SegmentChange::Edit: {
+                const int fd = ::open(segment.c_str(), O_WRONLY);
+                require(fd >= 0 && ::pwrite(fd, "x", 1, sizeof(dbms::XLogRecHeader)) == 1 &&
+                        ::close(fd) == 0, "in-place edit");
+                fs::last_write_time(segment, fs::last_write_time(segment) - std::chrono::seconds(1));
+                break;
+            }
+            case SegmentChange::Remove:
+                require(fs::remove(segment), "remove pinned segment pathname");
+                break;
+            case SegmentChange::Extend:
+                require(wal.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 91, {'x'}) == seed.end,
+                        "extend an unpinned segment");
+                break;
+        }
+        const bool boundaryRejected = change != SegmentChange::CrossSegment || !scan.read(seed.target);
+        rejected = boundaryRejected && !scan.finish() && !scan.read(seed.anchor);
+    }
+    fs::remove_all(path);
+    return rejected;
+}
+
+bool recoveryReuse(const Seed& seed) {
+    seed.select(seed.directory);
+    const auto before = segmentDescriptors();
+    dbms::WalRecoveryReader scan(*seed.reader);
+    arm(Mode::Normal);
+    const bool readable = seed.equal(scan.read(seed.target)) && scan.read(seed.anchor).has_value();
+    armed = false;
+    return readable && opens == 1 && segmentDescriptors() == before + 1 && scan.finish() &&
+           segmentDescriptors() == before;
+}
+
+bool recoveryPadding(const fs::path& path, bool corruptPadding) {
+    bool correct;
+    {
+        WALManager wal(path);
+        require(wal.ensureOpen(), "padding fixture open");
+        require(wal.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 91, {'a'}) == 0,
+                "padding first record");
+        const auto paddingStart = wal.currentWriteLsn();
+        const auto boundary = wal.switchWal();
+        require(boundary == WALManager::kSegmentSize &&
+                wal.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 92, {'b'}) == boundary,
+                "padding next record");
+        if (corruptPadding) {
+            const int fd = ::open(wal.segmentPath(0).c_str(), O_WRONLY);
+            require(fd >= 0 && ::pwrite(fd, "x", 1, paddingStart + 100) == 1 &&
+                    ::close(fd) == 0, "write nonzero padding");
+        }
+        dbms::WalRecoveryReader scan(wal);
+        std::optional<dbms::XLogRecord> record;
+        auto lsn = paddingStart;
+        const bool found = scan.next(lsn, record);
+        if (corruptPadding) correct = !found && !record;
+        else correct = found && lsn == boundary && record && record->header.xl_xid == 92 && scan.finish();
+    }
+    fs::remove_all(path);
+    return correct;
+}
 }
 
 int main() {
@@ -308,7 +397,8 @@ int main() {
                                       WALManager::kSegmentSize - 64, WALManager::kSegmentSize};
         for (size_t layout = 0; layout < starts.size(); ++layout) {
             Seed seed(directory / ("seed-" + std::to_string(layout)), starts[layout]);
-            for (Flow flow : {Flow::Record, Flow::Next, Flow::Checkpoint, Flow::FindCheckpoint, Flow::Reopen})
+            for (Flow flow : {Flow::Record, Flow::Next, Flow::Checkpoint, Flow::FindCheckpoint,
+                              Flow::Reopen, Flow::Recovery})
                 for (Mode selected : {Mode::Normal, Mode::Eintr, Mode::TwiceEintr, Mode::HeaderShort,
                         Mode::PayloadShort, Mode::AllShort, Mode::Mixed, Mode::HeaderError,
                         Mode::PayloadError, Mode::ShortError, Mode::OpenEintr, Mode::OpenError})
@@ -320,9 +410,23 @@ int main() {
                 arm(Mode::Normal); const bool rejected = !seed.reader->ReadRecord(invalid); armed = false;
                 check(rejected && !reads && !opens, "invalid position without IO");
             }
+            if (layout == 0) {
+                check(recoveryReuse(seed), "one segment descriptor reused and released");
+                for (auto change : {SegmentChange::Replace, SegmentChange::Truncate,
+                                    SegmentChange::Edit, SegmentChange::Remove})
+                    check(recoveryGenerationGuard(seed, directory / "generation", change),
+                          "generation change rejected before finish");
+                check(recoveryPadding(directory / "padding", false), "follow zero switch padding");
+                check(recoveryPadding(directory / "padding", true), "reject nonzero switch padding");
+            } else if (layout == 1) {
+                check(recoveryGenerationGuard(seed, directory / "generation", SegmentChange::CrossSegment),
+                      "replaced segment rejected before switching");
+                check(recoveryGenerationGuard(seed, directory / "generation", SegmentChange::Extend),
+                      "a changed scan limit is rejected");
+            }
             require(hashFiles(seed.directory) == seed.originalHash, "seed disk bytes unchanged");
         }
-        require(controls == 296, "complete WAL read inventory");
+        require(controls == 353, "complete WAL read inventory");
         fs::remove_all(directory);
         std::cout << "WAL_READ_COMPLETION_NATIVE_COMPLETE " << controls << " FAILURES " << failures << '\n';
         return failures ? 1 : 0;

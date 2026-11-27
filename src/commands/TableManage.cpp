@@ -54182,10 +54182,11 @@ bool StorageEngine::recoverAllDatabases() {
             }
             continue;
         }
+        WalRecoveryReader scan(*wal);
         Lsn lsn = wal->earliestAvailableLsn();
         while (true) {
             std::optional<XLogRecord> recOpt;
-            if (!readWalRecord(*wal, lsn, recOpt)) return false;
+            if (!scan.next(lsn, recOpt)) return false;
             if (!recOpt) break;
             const XLogRecord& rec = *recOpt;
             if (rec.rmid() == RM_XACT_ID) {
@@ -54253,6 +54254,7 @@ bool StorageEngine::recoverAllDatabases() {
             }
             lsn += rec.header.xl_tot_len;
         }
+        if (!scan.finish()) return false;
     }
 
     const std::filesystem::path preparedDirPath = std::filesystem::path("info") / ".prepared";
@@ -54638,14 +54640,22 @@ bool StorageEngine::recoverAllDatabases() {
                       << ": PITR target epoch " << recoveryTarget << std::endl;
         }
 
-        auto checkpointLsnOpt = wal->findLastCheckpointLsn();
         // The newest archived checkpoint may itself be later than a PITR
         // target. Start from the oldest retained WAL in target mode so every
         // post-target transaction still has its before-image available for
         // undo. Ordinary crash recovery keeps the checkpoint fast path.
-        Lsn redoLsn = recoveryTarget != 0
-            ? wal->earliestAvailableLsn()
-            : checkpointLsnOpt.value_or(wal->earliestAvailableLsn());
+        Lsn redoLsn = wal->earliestAvailableLsn();
+        if (recoveryTarget == 0) {
+            WalRecoveryReader checkpoints(*wal);
+            for (Lsn lsn = redoLsn;;) {
+                std::optional<XLogRecord> record;
+                if (!checkpoints.next(lsn, record)) return false;
+                if (!record) break;
+                if (record->rmid() == RM_CHECKPOINT_ID) redoLsn = lsn;
+                lsn += record->header.xl_tot_len;
+            }
+            if (!checkpoints.finish()) return false;
+        }
         // Pass 1: collect committed transaction IDs and update CLOG.
         std::set<uint64_t> committedXids = committedXidsByDb[dbname];
         std::vector<Lsn> redoRecordLsns;
@@ -54654,10 +54664,11 @@ bool StorageEngine::recoverAllDatabases() {
         std::map<uint64_t, std::set<Lsn>> excludedTruncates;
         bool needsIndexRebuild = false;
         {
+            WalRecoveryReader scan(*wal);
             Lsn lsn = redoLsn;
             while (true) {
                 std::optional<XLogRecord> recOpt;
-                if (!readWalRecord(*wal, lsn, recOpt)) return false;
+                if (!scan.next(lsn, recOpt)) return false;
                 if (!recOpt) break;
                 const XLogRecord& rec = *recOpt;
                 uint8_t rmid = rec.rmid();
@@ -54733,6 +54744,7 @@ bool StorageEngine::recoverAllDatabases() {
                 }
                 lsn += rec.header.xl_tot_len;
             }
+            if (!scan.finish()) return false;
         }
         // Make the visibility decisions durable before replaying heap/index
         // images. Recovery must fail closed if CLOG cannot be persisted.
@@ -54782,9 +54794,10 @@ bool StorageEngine::recoverAllDatabases() {
             if (identity == std::numeric_limits<uint64_t>::max()) return false;
             relationHighwater = std::max(relationHighwater, identity + 1);
         }
+        WalRecoveryReader history(*wal);
         for (Lsn historyLsn = wal->earliestAvailableLsn();;) {
             std::optional<XLogRecord> record;
-            if (!readWalRecord(*wal, historyLsn, record)) return false;
+            if (!history.next(historyLsn, record)) return false;
             if (!record) break;
             if (record->rmid() == RM_SMGR_ID &&
                 (record->info() == XLOG_SMGR_RELATION_CREATE ||
@@ -54840,6 +54853,7 @@ bool StorageEngine::recoverAllDatabases() {
             }
             historyLsn += record->header.xl_tot_len;
         }
+        if (!history.finish()) return false;
         std::map<std::string, Lsn> legacyRewriteBoundaries;
         for (const auto& rewrite : committedLegacyRewrites) {
             const auto retired = committedRetirements.find(rewrite.newIdentity);
@@ -55173,8 +55187,9 @@ bool StorageEngine::recoverAllDatabases() {
 
         bool recoveryOk = true;
         std::vector<Lsn> undoRecordLsns;
+        WalRecoveryReader replay(*wal);
         for (Lsn recordLsn : redoRecordLsns) {
-            auto recOpt = wal->ReadRecord(recordLsn);
+            auto recOpt = replay.read(recordLsn);
             if (!recOpt || !applyImageRecord(*recOpt, recordLsn, false)) {
                 recoveryOk = false;
                 break;
@@ -55186,7 +55201,7 @@ bool StorageEngine::recoverAllDatabases() {
         }
         if (recoveryOk) {
             for (auto it = undoRecordLsns.rbegin(); it != undoRecordLsns.rend(); ++it) {
-                auto recOpt = wal->ReadRecord(*it);
+                auto recOpt = replay.read(*it);
                 if (!recOpt || !applyImageRecord(*recOpt, *it, true)) {
                     recoveryOk = false;
                     break;
@@ -55199,7 +55214,7 @@ bool StorageEngine::recoverAllDatabases() {
             // necessarily restores that older image, so replay winners once
             // more in WAL order to retain every later durable commit.
             for (Lsn recordLsn : redoRecordLsns) {
-                auto recOpt = wal->ReadRecord(recordLsn);
+                auto recOpt = replay.read(recordLsn);
                 if (!recOpt ||
                     !applyImageRecord(*recOpt, recordLsn, false)) {
                     recoveryOk = false;
@@ -55207,7 +55222,7 @@ bool StorageEngine::recoverAllDatabases() {
                 }
             }
         }
-        if (!recoveryOk) {
+        if (!recoveryOk || !replay.finish()) {
             std::cerr << "[recovery] startup aborted for database " << dbname
                       << " because WAL replay was incomplete\n";
             return false;

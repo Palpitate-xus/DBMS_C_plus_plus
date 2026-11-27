@@ -304,6 +304,35 @@ bool matchesRecordCrc(const XLogRecord& record) {
     return index_checksum::crc32cFinish(recordState) == record.header.xl_crc;
 }
 
+bool readCompleteAt(int fd, uint32_t offset, char* bytes, size_t count) {
+    size_t done = 0;
+    while (done < count) {
+        const auto received = ::pread(fd, bytes + done, count - done,
+                                     static_cast<off_t>(offset + done));
+        if (received < 0 && errno == EINTR) continue;
+        if (received <= 0) return false;
+        done += static_cast<size_t>(received);
+    }
+    return true;
+}
+
+template <class ReadBytes>
+std::optional<XLogRecord> readRecordPayload(Lsn lsn, Lsn end, ReadBytes readBytes) {
+    if (lsn >= end || lsn % MAXALIGN != 0) return std::nullopt;
+    XLogRecord record;
+    auto& header = record.header;
+    if (!readBytes(lsn, reinterpret_cast<char*>(&header), sizeof(header))) return std::nullopt;
+    if (header.xl_tot_len < sizeof(header) ||
+        header.xl_tot_len > sizeof(header) + WALManager::kMaxRecordPayload + MAXALIGN - 1 ||
+        header.xl_tot_len % MAXALIGN != 0 || header.xl_tot_len > end - lsn)
+        return std::nullopt;
+    record.data.resize(header.xl_tot_len - sizeof(header));
+    if (!record.data.empty() &&
+        !readBytes(lsn + sizeof(header), record.data.data(), record.data.size()))
+        return std::nullopt;
+    return record;
+}
+
 // Reader state is private to this immutable-snapshot operation. Ordinary WAL
 // manager/read/write paths and their persistent ownership remain unchanged.
 class SnapshotWalReader {
@@ -528,12 +557,13 @@ bool stagePitrArchive(const std::filesystem::path& walDir,
     return merged.ensureOpen(false) && merged.currentWriteLsn() != 0;
 }
 
-bool readWalRecord(const WALManager& wal, Lsn& lsn,
-                   std::optional<XLogRecord>& record) {
-    const Lsn end = wal.currentWriteLsn();
+namespace {
+template <class ReadAt>
+bool readWalRecordAt(const WALManager& wal, Lsn end, Lsn& lsn,
+                    std::optional<XLogRecord>& record, ReadAt read) {
     record.reset();
     if (lsn >= end) return lsn == end;
-    record = wal.ReadRecord(lsn);
+    record = read(lsn);
     if (record) return true;
 
     const auto inSegment = lsn % WALManager::kSegmentSize;
@@ -561,8 +591,92 @@ bool readWalRecord(const WALManager& wal, Lsn& lsn,
 
     lsn = next;
     if (lsn == end) return true;
-    record = wal.ReadRecord(lsn);
+    record = read(lsn);
     return record.has_value();
+}
+}  // namespace
+
+bool readWalRecord(const WALManager& wal, Lsn& lsn,
+                   std::optional<XLogRecord>& record) {
+    return readWalRecordAt(wal, wal.currentWriteLsn(), lsn, record,
+                           [&](Lsn position) { return wal.ReadRecord(position); });
+}
+
+WalRecoveryReader::WalRecoveryReader(const WALManager& wal)
+    : wal_(wal), end_(wal.currentWriteLsn()), timeline_(wal.timelineId()), valid_(wal.isOpen()) {}
+
+WalRecoveryReader::~WalRecoveryReader() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+bool WalRecoveryReader::closeSegment() {
+    if (fd_ < 0) return valid_;
+    struct stat current {};
+    const bool unchanged = ::stat(path_.c_str(), &current) == 0 &&
+        S_ISREG(current.st_mode) && current.st_dev == opened_.st_dev &&
+        current.st_ino == opened_.st_ino && current.st_size == opened_.st_size &&
+        current.st_mtim.tv_sec == opened_.st_mtim.tv_sec &&
+        current.st_mtim.tv_nsec == opened_.st_mtim.tv_nsec &&
+        current.st_ctim.tv_sec == opened_.st_ctim.tv_sec &&
+        current.st_ctim.tv_nsec == opened_.st_ctim.tv_nsec;
+    ::close(fd_);
+    fd_ = -1;
+    valid_ = valid_ && unchanged;
+    return valid_;
+}
+
+bool WalRecoveryReader::openSegment(uint32_t segment) {
+    if (fd_ >= 0 && segment_ == segment) return valid_;
+    if (!closeSegment()) return false;
+    path_ = wal_.segmentPath(segment);
+    do {
+        fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (fd_ < 0 && errno == EINTR);
+    if (fd_ < 0) return false;
+    if (::fstat(fd_, &opened_) != 0 || !S_ISREG(opened_.st_mode) || opened_.st_size < 0 ||
+        static_cast<uint64_t>(opened_.st_size) > WALManager::kSegmentSize) {
+        ::close(fd_);
+        fd_ = -1;
+        valid_ = false;
+        return false;
+    }
+    segment_ = segment;
+    return true;
+}
+
+bool WalRecoveryReader::readBytes(Lsn offset, char* bytes, size_t count) {
+    while (count > 0) {
+        const auto segment = static_cast<uint32_t>(offset / WALManager::kSegmentSize);
+        const auto position = static_cast<uint32_t>(offset % WALManager::kSegmentSize);
+        const auto chunk = std::min<size_t>(count, WALManager::kSegmentSize - position);
+        if (!openSegment(segment) || !readCompleteAt(fd_, position, bytes, chunk)) return false;
+        offset += chunk;
+        bytes += chunk;
+        count -= chunk;
+    }
+    return true;
+}
+
+std::optional<XLogRecord> WalRecoveryReader::read(Lsn lsn) {
+    if (!valid_) return std::nullopt;
+    auto record = readRecordPayload(lsn, end_, [&](Lsn offset, char* bytes, size_t count) {
+        return readBytes(offset, bytes, count);
+    });
+    if (record && !matchesRecordCrc(*record)) return std::nullopt;
+    return record;
+}
+
+bool WalRecoveryReader::next(Lsn& lsn, std::optional<XLogRecord>& record) {
+    if (!valid_) return false;
+    const bool readOk = readWalRecordAt(wal_, end_, lsn, record,
+                                       [&](Lsn position) { return read(position); });
+    return readOk && valid_;
+}
+
+bool WalRecoveryReader::finish() {
+    valid_ = closeSegment() && wal_.currentWriteLsn() == end_ &&
+        wal_.timelineId() == timeline_ && wal_.isOpen();
+    return valid_;
 }
 
 bool heap_wal_identity::readArchivedCreateNames(
@@ -1506,20 +1620,9 @@ bool WALManager::readBytes(uint64_t offset, char* buf, size_t len) const {
         } while (fd < 0 && errno == EINTR);
         if (fd < 0) return false;
         uint64_t chunk = std::min(remaining, kSegmentSize - off);
-        size_t received = 0;
-        while (received < chunk) {
-            const auto position = static_cast<off_t>(off + received);
-            const ssize_t n = ::pread(fd, ptr + received, static_cast<size_t>(chunk) - received, position);
-            if (n < 0 && errno == EINTR) continue;
-            // WAL needs the entire requested range: only a positive
-            // transfer advances it; real EOF and hard errors still fail.
-            if (n <= 0) {
-                ::close(fd);
-                return false;
-            }
-            received += static_cast<size_t>(n);
-        }
+        const bool complete = readCompleteAt(fd, off, ptr, static_cast<size_t>(chunk));
         ::close(fd);
+        if (!complete) return false;
         ptr += chunk;
         offset += chunk;
         remaining -= chunk;
@@ -1685,26 +1788,12 @@ bool WALManager::XLogFlush(Lsn targetLsn) {
 }
 
 std::optional<XLogRecord> WALManager::ReadRecord(Lsn lsn) const {
-    if (!open_ || lsn >= currentLsn_ || (lsn % MAXALIGN) != 0) return std::nullopt;
-    XLogRecHeader header;
-    if (!readBytes(lsn, reinterpret_cast<char*>(&header), sizeof(header))) {
-        return std::nullopt;
-    }
-    if (header.xl_tot_len < sizeof(header) ||
-        header.xl_tot_len > sizeof(header) + kMaxRecordPayload + MAXALIGN - 1 ||
-        (header.xl_tot_len % MAXALIGN) != 0 ||
-        static_cast<uint64_t>(header.xl_tot_len) > currentLsn_ - lsn) {
-        return std::nullopt;
-    }
-    XLogRecord rec;
-    rec.header = header;
-    rec.data.resize(header.xl_tot_len - sizeof(header));
-    if (!rec.data.empty() &&
-        !readBytes(lsn + sizeof(header), rec.data.data(), rec.data.size())) {
-        return std::nullopt;
-    }
-    if (!verifyCrc(rec)) return std::nullopt;
-    return rec;
+    if (!open_) return std::nullopt;
+    auto record = readRecordPayload(lsn, currentWriteLsn(), [&](Lsn offset, char* bytes, size_t count) {
+        return readBytes(offset, bytes, count);
+    });
+    if (record && !verifyCrc(*record)) return std::nullopt;
+    return record;
 }
 
 std::optional<XLogRecord> WALManager::ReadNextRecord(Lsn lsn) const {

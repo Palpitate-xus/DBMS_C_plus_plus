@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 恢复时复用已打开的日志段
+
+PostgreSQL 18.6 的日志读取器保存当前日志段的文件描述符，遇到新段或时间线后再换文件。SQLite 从已经打开的日志文件按偏移量读取各帧。DuckDB 将已打开的日志句柄交给带缓冲的读取器。本项目现在也能在一次启动恢复扫描内复用当前日志段，并在换段和扫描结束时核对文件身份及修改状态。[PostgreSQL 日志段读取](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlogreader.c#L1437) · [SQLite 日志读取](https://github.com/sqlite/sqlite/blob/master/src/wal.c#L1388) · [DuckDB 日志重放](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/wal_replay.cpp#L256)
+
+启动仍逐条检查日志记录的边界和校验和，并保留项目已有的恢复顺序。普通读取、时间线选择、归档格式及各引擎的恢复范围见专项测试和对照数据。[测试报告](test-report.md#wal-recovery-reader-20261127) · [性能对照](performance-report-2026-10-30.md#wal-recovery-reader-cost-20261127)
+
 ## 2026-11-27 · 按偏移量读写日志
 
 PostgreSQL 18.6 将一组连续的日志页按偏移量写入文件。SQLite 在日志文件的指定位置写帧，并在配置要求的边界同步。DuckDB 的本地文件层可按偏移量读写，日志写入另有缓冲。[PostgreSQL WAL 写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlog.c#L2230) · [SQLite WAL 写入](https://github.com/sqlite/sqlite/blob/master/src/wal.c#L3808) · [DuckDB 本地文件层](https://github.com/duckdb/duckdb/blob/v1.4.3/src/common/local_file_system.cpp#L442) · [DuckDB WAL](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/write_ahead_log.cpp#L39)

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 启动恢复连续读取同一日志段
+
+启动扫描在读取同一日志段时复用文件，并在换段或结束时重新核对。测试包括跨段记录、文件替换、损坏、写入中断后恢复和指定时间点恢复。`WAL-02` 和 `WAL-05` 仍为部分实现。启动仍有多遍验证和重放，日志布局与 PostgreSQL 仍有差距。[测试报告](test-report.md#wal-recovery-reader-20261127) · [性能报告](performance-report-2026-10-30.md#wal-recovery-reader-cost-20261127)
+
 ## 2026-11-27 · 根据偏移量读写日志
 
 读写日志段时，直接传入已核对的偏移量。测试覆盖跨段、短读、短写、读写失败、其他写入者更新日志尾部以及旧库恢复。`WAL-02` 和 `WAL-05` 保持部分实现，日志格式和恢复流程仍使用项目自己的实现。[测试报告](test-report.md#wal-positioned-io-20261127) · [性能报告](performance-report-2026-10-30.md#wal-positioned-io-cost-20261127)

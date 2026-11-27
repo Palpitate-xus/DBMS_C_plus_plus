@@ -1,6 +1,7 @@
 #pragma once
 
 #include "storage/WAL.h"
+#include <sys/stat.h>
 
 namespace dbms {
 
@@ -9,6 +10,34 @@ namespace dbms {
 // A malformed record, nonzero padding or missing segment is an error.
 bool readWalRecord(const WALManager& wal, Lsn& lsn,
                    std::optional<XLogRecord>& record);
+
+// A startup recovery pass over one fixed WAL generation. Finish the pass
+// before accepting its results, even if the last read succeeded.
+class WalRecoveryReader {
+public:
+    explicit WalRecoveryReader(const WALManager& wal);
+    ~WalRecoveryReader();
+    WalRecoveryReader(const WalRecoveryReader&) = delete;
+    WalRecoveryReader& operator=(const WalRecoveryReader&) = delete;
+
+    std::optional<XLogRecord> read(Lsn lsn);
+    bool next(Lsn& lsn, std::optional<XLogRecord>& record);
+    bool finish();
+
+private:
+    bool readBytes(Lsn offset, char* bytes, size_t count);
+    bool openSegment(uint32_t segment);
+    bool closeSegment();
+
+    const WALManager& wal_;
+    const Lsn end_;
+    const uint32_t timeline_;
+    bool valid_;
+    int fd_ = -1;
+    uint32_t segment_ = 0;
+    std::filesystem::path path_;
+    struct stat opened_ {};
+};
 
 enum class SnapshotWalCoverage { Retained, Archived, Unverified };
 

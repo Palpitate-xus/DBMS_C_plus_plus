@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>重启恢复时少重复打开日志文件</summary>
+
+数据库意外退出后，重启时会继续读取已经打开的日志文件。读完一段再换下一段，省去重复打开同一个文件。
+
+2026-11-27 · [测试报告](docs/test-report.md#wal-recovery-reader-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-recovery-reader-cost-20261127)
+
+</details>
+
+<details>
 <summary>读写日志时少做重复操作</summary>
 
 数据库可以直接读写日志中需要的位置，省去先定位再读写的步骤。意外退出后，重启读取日志也能少做一步。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>写错的日志位置会被拒绝</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 写错的日志位置会被拒绝
 
 把日志位置填成 `bad` 时，数据库会报错。批量导入时也会检查每一行，可以选择跳过格式写错的行。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#保存日志位置时的输入规则) · [测试报告](docs/test-report.md#wal-position-write-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-write-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#保存日志位置时的输入规则) · [测试报告](docs/test-report.md#wal-position-write-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-write-cost-20261127)
 
 ## 2026-11-27 · 同一个日志位置可以合并统计
 
