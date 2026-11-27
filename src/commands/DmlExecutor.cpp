@@ -37,6 +37,7 @@
 #include <charconv>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <limits>
 #include <numeric>
@@ -44,6 +45,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -5261,6 +5263,141 @@ static ReturningSourceCellsPtr mergeReturningSourceCells(
     return result;
 }
 
+struct MergeIntegerColumn {
+    std::string name;
+    unsigned bits;
+    std::optional<size_t> source;
+    size_t ordinal = 0; // bound VALUES column, if present
+};
+
+static unsigned mergeIntegerBits(const std::string& type) {
+    const auto canonical = ExprHelper::canonicalResultTypeName(type);
+    if (canonical == "smallint") return 16;
+    if (canonical == "integer") return 32;
+    if (canonical == "bigint") return 64;
+    return 0;
+}
+
+static std::optional<MergeIntegerColumn> mergeIntegerColumn(
+    const Expr* expression, const TableSchema& target, const std::string& targetQualifier,
+    const std::vector<StructuredSourceRelation>& sources) {
+    const auto* ref = dynamic_cast<const ColumnRefExpr*>(expression);
+    if (!ref || !ref->schema.empty() || ref->preparedSubquery || ref->generatedRead) return {};
+    if (ref->binding) {
+        const auto& binding = *ref->binding;
+        if (binding.scopeDepth || binding.mergedUsing || binding.sourceOrdinal < 4 ||
+            binding.sourceOrdinal - 4 >= sources.size()) return {};
+        const size_t source = binding.sourceOrdinal - 4;
+        const auto& descriptor = sources[source].valuesDescriptor;
+        if (binding.columnOrdinal >= descriptor.size()) return {};
+        const auto& output = descriptor[binding.columnOrdinal];
+        const unsigned bits = mergeIntegerBits(output.type);
+        const auto oid = bits == 16 ? 21U : bits == 32 ? 23U : 20U;
+        if (!bits || output.name != ref->column || output.typeOid != oid || binding.typeOid != oid)
+            return {};
+        return MergeIntegerColumn{output.name, bits, source, binding.columnOrdinal};
+    }
+
+    // Prove which cell the existing named evaluator would read. Its keys
+    // are case-folded, so quoted aliases or columns can collide at runtime.
+    const std::string key = lower(ref->table.empty() ? ref->column : ref->table + "." + ref->column);
+    const Column* found = nullptr;
+    std::optional<size_t> owner;
+    const auto find = [&](const TableSchema& table, const std::string& qualifier,
+                          std::optional<size_t> source) {
+        const auto alias = identifier(qualifier);
+        const auto shortAlias = unqualifiedRelationName(qualifier);
+        for (const auto& column : table.cols) {
+            const auto matches = [&](const std::string& name) {
+                return !name.empty() && lower(name + "." + column.dataName) == key;
+            };
+            if ((source || lower(column.dataName) != key) && !matches(alias) && !matches(shortAlias))
+                continue;
+            if (found) return false;
+            found = &column;
+            owner = source;
+        }
+        return true;
+    };
+    if (!find(target, targetQualifier, {})) return {};
+    for (size_t i = 0; i < sources.size(); ++i) {
+        if (sources[i].valuesDescriptor.empty() && !find(sources[i].schema, sources[i].qualifier, i))
+            return {};
+    }
+    if (!found || found->dataName != ref->column || found->isArray ||
+        found->generatedKind == 'v' || !found->domainName.empty()) return {};
+    const unsigned bits = mergeIntegerBits(found->dataType);
+    if (!bits) return {};
+    return MergeIntegerColumn{found->dataName, bits, owner};
+}
+
+static bool readMergeInteger(std::string_view text, unsigned bits, std::optional<int64_t>& key) {
+    if (!text.empty() && text.front() == '+') {
+        text.remove_prefix(1);
+        if (!text.empty() && text.front() == '-') return false;
+    }
+    if (text.empty()) return false;
+    int64_t value = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end ||
+        (bits == 16 && (value < INT16_MIN || value > INT16_MAX)) ||
+        (bits == 32 && (value < INT32_MIN || value > INT32_MAX))) return false;
+    key = value;
+    return true;
+}
+
+static bool readMergeInteger(const std::map<std::string, std::string>& row,
+                             const MergeIntegerColumn& column, std::optional<int64_t>& key) {
+    const auto field = row.find(column.name);
+    if (field == row.end()) return false;
+    return isStructuredNull(field->second) || readMergeInteger(field->second, column.bits, key);
+}
+
+static bool readMergeInteger(const StructuredSourceTuple& row, const MergeIntegerColumn& column,
+                             std::optional<int64_t>& key) {
+    const auto& cell = row.at(*column.source);
+    if (const auto* values = std::get_if<const std::vector<ExprValue>*>(&cell)) {
+        const auto& value = (*values)->at(column.ordinal);
+        return mergeIntegerBits(value.typeName) == column.bits && !value.compound && !value.objectOid &&
+            (value.isNull || readMergeInteger(value.value, column.bits, key));
+    }
+    return readMergeInteger(*std::get<const std::map<std::string, std::string>*>(cell), column, key);
+}
+
+struct MergeIntegerCandidates {
+    MergeIntegerColumn source;
+    bool trailingPredicate;
+    std::unordered_map<int64_t, std::vector<size_t>> targets;
+    std::vector<size_t> nullTargets;
+};
+
+static std::optional<MergeIntegerCandidates> mergeIntegerCandidates(
+    const Expr* condition, const TableSchema& target, const std::string& targetQualifier,
+    const std::vector<StructuredSourceRelation>& sources,
+    const std::vector<std::map<std::string, std::string>>& targetRows) {
+    auto* equality = dynamic_cast<const BinaryOpExpr*>(condition);
+    while (equality && lower(equality->op) == "and")
+        equality = dynamic_cast<const BinaryOpExpr*>(equality->left.get());
+    if (!equality || equality->op != "=" || equality->comparison || equality->predicateCollation ||
+        equality->preparedSubquery || equality->rowComparison)
+        return {};
+    auto left = mergeIntegerColumn(equality->left.get(), target, targetQualifier, sources);
+    auto right = mergeIntegerColumn(equality->right.get(), target, targetQualifier, sources);
+    if (!left || !right || left->source.has_value() == right->source.has_value()) return {};
+    if (left->source) std::swap(left, right);
+    MergeIntegerCandidates candidates{std::move(*right), equality != condition, {}, {}};
+    candidates.targets.reserve(targetRows.size());
+    for (size_t i = 0; i < targetRows.size(); ++i) {
+        if ((i & 127U) == 0) checkForQueryInterrupt();
+        std::optional<int64_t> key;
+        if (!readMergeInteger(targetRows[i], *left, key)) return {};
+        if (key) candidates.targets[*key].push_back(i);
+        else if (candidates.trailingPredicate) candidates.nullTargets.push_back(i);
+    }
+    return candidates;
+}
+
 bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     fallback = false;
     if (!checkDatabase(s)) return true;
@@ -5591,10 +5728,16 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         return unsupported("target relation could not be read");
     }
 
+    const auto candidateIndex = sourceRows.empty() || targetRows.empty()
+        ? std::nullopt : mergeIntegerCandidates(stmt.joinCondition.get(), targetSchema,
+                                               targetQualifier, sources, targetRows);
+    const std::vector<size_t> noCandidates;
+    std::vector<size_t> candidatesWithNulls;
     std::vector<std::vector<size_t>> sourceMatches(sourceRows.size());
-    std::vector<std::vector<size_t>> targetMatches(targetRows.size());
+    std::vector<bool> targetMatched(targetRows.size(), false);
     for (size_t sourceIndex = 0; sourceIndex < sourceRows.size(); ++sourceIndex) {
-        for (size_t targetIndex = 0; targetIndex < targetRows.size(); ++targetIndex) {
+        checkForQueryInterrupt();
+        const auto match = [&](size_t targetIndex) {
             const RowContext context = structuredRelationContext(
                 targetRows[targetIndex], targetSchema, targetQualifier,
                 sources, sourceRows[sourceIndex],s.currentDB,true,targetGeneration);
@@ -5603,9 +5746,36 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             if (structuredPredicateMatches(stmt.joinCondition.get(), context,
                                             evaluator, evaluationFailed)) {
                 sourceMatches[sourceIndex].push_back(targetIndex);
-                targetMatches[targetIndex].push_back(sourceIndex);
+                targetMatched[targetIndex] = true;
             }
-            if (evaluationFailed) break;
+        };
+        const std::vector<size_t>* candidates = nullptr;
+        std::optional<int64_t> key;
+        if (candidateIndex && readMergeInteger(sourceRows[sourceIndex], candidateIndex->source, key)) {
+            if (key) {
+                const auto bucket = candidateIndex->targets.find(*key);
+                candidates = bucket == candidateIndex->targets.end() ? &noCandidates : &bucket->second;
+                // NULL on the left of AND can still evaluate the right.
+                // Keep its pairs in the original target row order.
+                if (!candidateIndex->nullTargets.empty()) {
+                    const auto& nulls = candidateIndex->nullTargets;
+                    candidatesWithNulls.clear();
+                    std::merge(candidates->begin(), candidates->end(), nulls.begin(), nulls.end(),
+                               std::back_inserter(candidatesWithNulls));
+                    candidates = &candidatesWithNulls;
+                }
+            } else if (!candidateIndex->trailingPredicate) {
+                candidates = &noCandidates;
+            }
+        }
+        if (candidates) {
+            for (const size_t targetIndex : *candidates) {
+                match(targetIndex);
+                if (evaluationFailed) break;
+            }
+        } else {
+            for (size_t targetIndex = 0; targetIndex < targetRows.size() && !evaluationFailed; ++targetIndex)
+                match(targetIndex);
         }
         if (evaluationFailed) break;
     }
@@ -5757,7 +5927,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     if (!evaluationFailed) {
         const StructuredSourceTuple noSourceRows;
         for (size_t targetIndex = 0; targetIndex < targetRows.size(); ++targetIndex) {
-            if (!targetMatches[targetIndex].empty()) continue;
+            if (targetMatched[targetIndex]) continue;
             const auto* clause = chooseClause(
                 bySourceClauses, targetRows[targetIndex], noSourceRows,true);
             if (evaluationFailed ||

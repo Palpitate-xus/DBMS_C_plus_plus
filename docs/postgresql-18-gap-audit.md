@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · MERGE 按整数键找候选
+
+`MERGE` 的 `ON` 条件以可确认的内置有符号整数列等值比较开头时，可以跳过键值确定不等的行对。判定仍使用完整条件，保留空值求值次序及重复目标。`DML-04` 保持部分实现，一般子查询来源、外连接来源和其他缺项仍待支持。 [测试报告](test-report.md#merge-integer-candidates-20261127) · [性能报告](performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)
+
 ## 2026-11-27 · MERGE 使用 VALUES 来源
 
 `MERGE USING (VALUES ...)` 可以使用列别名并把真实来源值用于匹配、动作和 `RETURNING`。已对照 PostgreSQL 18.6 核对公共类型、二进制参数与结果、权限和语句回滚，并完成两种文件系统上的强制重启验证。`DML-04`、`DML-05` 和 `PROTO-04` 保持部分实现，一般子查询来源、外连接来源和省略目标列名的插入分支仍待实现。 [测试报告](test-report.md#merge-values-20261127) · [性能报告](performance-report-2026-10-30.md#merge-values-cost-20261127)

@@ -6,6 +6,10 @@
 
 截至 2026-11-27，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-27 · 按整数编号匹配的批量合并更快
+
+`MERGE` 可以按整数键缩小需核对的目标行范围。1,024 行目标和 128 行来源的测试中，中位耗时从约 1.36 秒降到 195 毫秒。PostgreSQL 18.6 的同项中位数为 2.07 毫秒。 [测试报告](test-report.md#merge-integer-candidates-20261127) · [性能报告](performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)
+
 ## 2026-11-27 · 合并数据时，可以直接写出来源记录
 
 `MERGE` 可以直接使用 `VALUES` 提供的数据。已对照验证插入、更新、删除、空值、二进制参数及返回值、权限失败和强制重启。两项内联来源测试的耗时接近使用已建好的来源表，仍明显高于 PostgreSQL。 [测试报告](test-report.md#merge-values-20261127) · [性能报告](performance-report-2026-10-30.md#merge-values-cost-20261127)

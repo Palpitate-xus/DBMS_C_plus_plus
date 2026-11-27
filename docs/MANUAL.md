@@ -1539,6 +1539,8 @@ RETURNING inventory_row.id, incoming.quantity;
 
 可以使用普通表、受支持的内连接或交叉连接，以及内联 `VALUES` 作为来源。每条记录按书写顺序检查 `WHEN`，执行第一条符合条件的分支。支持 `UPDATE`、`INSERT`、`DELETE`、`DO NOTHING` 和返回目标及来源列。插入分支需列出目标列名。一般子查询来源、外连接来源和 `RETURNING` 中的 `来源别名.*` 仍待支持。 [MERGE 测试](test-report.md#merge-values-20261127)
 
+像示例这样按整数编号匹配时，数据库可以先按编号找出候选行，再检查完整的 `ON` 条件。 [匹配测试](test-report.md#merge-integer-candidates-20261127) · [性能报告](performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)
+
 ### REPLACE INTO (MySQL 兼容)
 
 仅在显式 `extended` 兼容模式下可用；默认 `postgresql18` 模式返回

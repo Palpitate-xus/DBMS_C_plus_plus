@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 合并时按整数键找候选
+
+PostgreSQL 将 `MERGE` 的候选行交给常规连接规划器。用本轮的 256/32 和 1,024/128 行整型负载查看 PostgreSQL 18.6 的计划，两种规模均选择哈希连接。DuckDB 也有独立的哈希连接算子。SQLite 使用嵌套循环执行连接，并可选择索引和循环顺序。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html#SQL-MERGE-NOTES) · [PostgreSQL 连接计划](https://www.postgresql.org/docs/18/using-explain.html) · [DuckDB 哈希连接](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/join/physical_hash_join.cpp) · [SQLite 连接规划](https://www.sqlite.org/optoverview.html#joins)
+
+本项目可在当前可见目标记录上按整数键建立语句内查找表，找到候选后继续判断原条件。查找表在内存中，使用行数及条件成本选取不同连接方式仍待实现。 [功能范围](test-report.md#merge-integer-candidates-20261127) · [性能报告](performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)
+
 ## 2026-11-27 · 直接给出 MERGE 的来源数据
 
 PostgreSQL 18.6 接受查询作为 `MERGE` 来源，在找到匹配后按顺序检查 `WHEN`。DuckDB 同样允许使用查询提供来源数据。SQLite 的 `INSERT ... ON CONFLICT` 在主键或唯一约束冲突时决定是否更新。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [DuckDB MERGE](https://duckdb.org/docs/stable/sql/statements/merge_into.html) · [SQLite UPSERT](https://sqlite.org/lang_upsert.html)

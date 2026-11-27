@@ -6,7 +6,7 @@ from pathlib import Path
 import struct
 
 
-def check_values_source(runner, client, sock):
+def checked_queries(runner, client, sock):
     def check(sql, *, rows=(), tag=None, state=None, types=(), names=(), ready=b"I"):
         frames = client.simple_query(sock, sql)
         actual, code, message, labels, command, oids = runner.decode_wire_result(
@@ -14,6 +14,60 @@ def check_values_source(runner, client, sock):
         assert (code, command, labels, oids, frames[-1]) == (
             state, tag, list(names), list(types), (b"Z", ready)), (sql, message, frames)
         assert sorted(map(tuple, actual), key=repr) == sorted(rows, key=repr), (sql, actual, rows)
+    return check
+
+
+def check_integer_candidates(runner, client, sock, *, check_evaluation_order=True):
+    check = checked_queries(runner, client, sock)
+    check("CREATE TABLE merge_int_target(id int PRIMARY KEY,k bigint,n int)", tag="CREATE TABLE")
+    check("INSERT INTO merge_int_target VALUES (1,'-9223372036854775808'::bigint,10),"
+          "(2,9007199254740993,20),(3,9007199254740992,30),(4,NULL,40),(5,9007199254740993,50)",
+          tag="INSERT 0 5")
+    check("MERGE INTO merge_int_target AS t USING "
+          "(VALUES (6,'-9223372036854775808'::bigint,11),(7,9007199254740993,22),"
+          "(8,9223372036854775807,88),(9,NULL,99)) AS s(i,source_k,v) ON s.source_k=t.k "
+          "WHEN MATCHED THEN UPDATE SET n=s.v "
+          "WHEN NOT MATCHED BY TARGET AND s.source_k IS NOT NULL THEN INSERT (id,k,n) VALUES (s.i,s.source_k,s.v) "
+          "WHEN NOT MATCHED BY SOURCE AND t.id=3 THEN DELETE "
+          "RETURNING merge_action() AS action,t.id,t.n,s.source_k",
+          rows=[("UPDATE", "1", "11", "-9223372036854775808"), ("UPDATE", "2", "22", "9007199254740993"),
+                ("UPDATE", "5", "22", "9007199254740993"), ("INSERT", "8", "88", "9223372036854775807"),
+                ("DELETE", "3", "30", None)], names=("action", "id", "n", "source_k"),
+          types=(25, 23, 23, 20), tag="MERGE 5")
+    check("SELECT id,n FROM merge_int_target ORDER BY id",
+          rows=[("1", "11"), ("2", "22"), ("4", "40"), ("5", "22"), ("8", "88")],
+          names=("id", "n"), types=(23, 23), tag="SELECT 5")
+
+    check("CREATE TABLE merge_int_residual(id int PRIMARY KEY,k bigint,n int)", tag="CREATE TABLE")
+    check("CREATE TABLE merge_int_source(k smallint,threshold int,v int)", tag="CREATE TABLE")
+    check("INSERT INTO merge_int_residual VALUES (1,7,10),(2,7,20),(4,NULL,40)", tag="INSERT 0 3")
+    check("INSERT INTO merge_int_source VALUES (7,2,42),(8,0,99),(NULL,0,100)", tag="INSERT 0 3")
+    check("MERGE INTO merge_int_residual AS t USING merge_int_source AS s ON t.k=s.k AND t.id>=s.threshold "
+          "WHEN MATCHED THEN UPDATE SET n=s.v "
+          "WHEN NOT MATCHED AND s.k IS NOT NULL THEN INSERT (id,k,n) VALUES (3,s.k,s.v) "
+          "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET n=t.n+100 "
+          "RETURNING t.id,t.n",
+          rows=[("1", "110"), ("2", "42"), ("3", "99"), ("4", "140")],
+          names=("id", "n"), types=(23, 23), tag="MERGE 4")
+    check("MERGE INTO merge_int_residual AS t USING (VALUES (7),(8)) AS s(k) ON t.k=s.k OR t.k IS NULL "
+          "WHEN MATCHED AND s.k=7 THEN UPDATE SET n=t.n+1 RETURNING t.id,t.n",
+          rows=[("1", "111"), ("2", "43"), ("4", "141")], names=("id", "n"), types=(23, 23), tag="MERGE 3")
+
+    if check_evaluation_order:
+        check("CREATE TABLE merge_int_nulls(id int PRIMARY KEY,k int)", tag="CREATE TABLE")
+        check("INSERT INTO merge_int_nulls VALUES (1,1),(2,2),(3,NULL)", tag="INSERT 0 3")
+        check("CREATE SEQUENCE merge_int_after", tag="CREATE SEQUENCE")
+        check("CREATE SEQUENCE merge_int_before", tag="CREATE SEQUENCE")
+        base = "MERGE INTO merge_int_nulls AS t USING (VALUES (1),(NULL)) AS s(key) ON "
+        action = " WHEN MATCHED THEN UPDATE SET id=t.id"
+        check(base + "t.k=s.key AND nextval('merge_int_after')>0" + action, tag="MERGE 1")
+        check(base + "nextval('merge_int_before')>0 AND t.k=s.key" + action, tag="MERGE 1")
+        check("SELECT nextval('merge_int_after') AS later,nextval('merge_int_before') AS earlier",
+              rows=[("6", "7")], names=("later", "earlier"), types=(20, 20), tag="SELECT 1")
+
+
+def check_values_source(runner, client, sock):
+    check = checked_queries(runner, client, sock)
 
     check("CREATE TABLE merge_values_target (id int PRIMARY KEY, payload text UNIQUE)", tag="CREATE TABLE")
     check("INSERT INTO merge_values_target VALUES (1,'old'),(4,'remove')", tag="INSERT 0 2")
@@ -253,6 +307,7 @@ def main():
         assert rows == [["1", "10"]], rows
 
         check_values_source(runner, client, sock)
+        check_integer_candidates(runner, client, sock)
         print("[MERGE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)
