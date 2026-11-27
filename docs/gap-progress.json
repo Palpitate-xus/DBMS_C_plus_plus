@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 validate pg_lsn column assignments and writes",
+      "gap_ids": ["TYPE-21"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "src/commands/ColumnDefaultBinding.h", "src/expression/assignment_input.h", "src/parser/query_binding.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_position_protocol_e2e_test.py"],
+      "verification": [
+        "Compare INSERT, UPDATE, ON CONFLICT, simple defaults, derived domains, and text COPY with PostgreSQL 18.6.",
+        "Check statement atomicity, savepoint recovery, binary input and output, and byte identity of old heap and index files after upgrade.",
+        "Compare valid 32-row INSERT, UPDATE and COPY batches against the previous build and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 group and deduplicate pg_lsn by numeric position",
       "gap_ids": ["TYPE-21", "QRY-06", "QRY-07", "QRY-09"],
       "status": "partial",

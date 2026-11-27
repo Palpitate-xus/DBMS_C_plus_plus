@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import struct
 
+from copy_protocol_e2e_test import begin_copy
 from session_setting_functions_protocol_e2e_test import Wire, runner
 
 
@@ -401,6 +402,94 @@ def distinct_positions(wire):
     assert frames[-2:] == [(b"C", b"SELECT 3\0"), (b"Z", b"I")]
 
 
+def write_positions(wire):
+    wire.command("CREATE TABLE wal_write(id int PRIMARY KEY, p pg_catalog.pg_lsn DEFAULT '0000/f')",
+                 "CREATE TABLE")
+    wire.query("INSERT INTO wal_write VALUES (1,DEFAULT),(2,NULL) RETURNING id,p",
+               rows=[("1", "0/F"), ("2", None)], tag="INSERT 0 2", fields=[("id", 23), ("p", PG_LSN)])
+
+    for value, state in (
+        ("'bad'", "22P02"), ("''", "22P02"), ("'0/100000000'", "22P02"),
+        ("'0/F '", "22P02"), ("'NULL'", "22P02"), ("1", "42804"),
+        ("'0/F'::text", "42804"), ("'0/F'::varchar", "42804"),
+    ):
+        wire.query(f"INSERT INTO wal_write VALUES (3,{value})", tag=None, state=state)
+        wire.query(f"UPDATE wal_write SET p={value} WHERE false", tag=None, state=state)
+
+    wire.query("INSERT INTO wal_write VALUES (3,'0/10'),(4,'bad')", tag=None, state="22P02")
+    wire.query("INSERT INTO wal_write SELECT 3,'0/10'::text", tag=None, state="42804")
+    wire.query("INSERT INTO wal_write VALUES (1,'0/10') ON CONFLICT (id) DO UPDATE SET p='bad'",
+               tag=None, state="22P02")
+    wire.query("INSERT INTO wal_write VALUES (1,'0/10') ON CONFLICT (id) DO UPDATE SET p='0/F'::text",
+               tag=None, state="42804")
+    wire.query("CREATE TABLE wal_bad_default(p pg_catalog.pg_lsn DEFAULT 'bad')",
+               tag=None, state="22P02")
+    wire.query("SELECT p FROM wal_bad_default", tag=None, state="42P01")
+    wire.query("ALTER TABLE wal_write ALTER COLUMN p SET DEFAULT ''", tag=None, state="22P02")
+
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("SAVEPOINT before_write", "SAVEPOINT", b"T")
+    wire.query("UPDATE wal_write SET p = (CASE id WHEN 1 THEN '0/E' ELSE 'bad' END)::pg_catalog.pg_lsn",
+               tag=None, state="22P02", ready=b"E")
+    wire.command("ROLLBACK TO SAVEPOINT before_write", "ROLLBACK", b"T")
+    wire.query("SELECT id,p FROM wal_write ORDER BY id", rows=[("1", "0/F"), ("2", None)],
+               tag="SELECT 2", fields=[("id", 23), ("p", PG_LSN)], ready=b"T")
+    wire.command("INSERT INTO wal_write(id) VALUES (3)", "INSERT 0 1", b"T")
+    wire.command("COMMIT", "COMMIT")
+
+    wire.query(r"UPDATE wal_write SET p=E'0/\x31' WHERE id=2 RETURNING p",
+               rows=[("0/1",)], tag="UPDATE 1", fields=[("p", PG_LSN)])
+    wire.query("INSERT INTO wal_write VALUES (1,$$0/10$$) ON CONFLICT (id) DO UPDATE SET p=excluded.p RETURNING p",
+               rows=[("0/10",)], tag="INSERT 0 1", fields=[("p", PG_LSN)])
+    sql = "INSERT INTO wal_write SELECT 4,$1 RETURNING p"
+    value = struct.pack("!Q", MAX_LSN)
+    frames = bind_positions(wire, sql, (value,))
+    assert [kind for kind, _ in frames] == [b"1", b"2", b"T", b"D", b"C", b"Z"], frames
+    assert wire.client.row_description_fields(frames)[0][3:] == (PG_LSN, 8, -1, 1), frames
+    assert wire.client.data_row_values(frames) == [[value]], frames
+    assert frames[-2:] == [(b"C", b"INSERT 0 1\0"), (b"Z", b"I")], frames
+    wire.query("SELECT id,p FROM wal_write ORDER BY id",
+               rows=[("1", "0/10"), ("2", "0/1"), ("3", "0/F"), ("4", "FFFFFFFF/FFFFFFFF")],
+               tag="SELECT 4", fields=[("id", 23), ("p", PG_LSN)])
+    wire.query("ALTER TABLE wal_write ADD COLUMN extra pg_catalog.pg_lsn DEFAULT 'bad'",
+               tag=None, state="22P02")
+    wire.command("ALTER TABLE wal_write ADD COLUMN extra pg_catalog.pg_lsn DEFAULT '0/0'", "ALTER TABLE")
+    wire.query("SELECT extra FROM wal_write WHERE id=1", rows=[("0/0",)], fields=[("extra", PG_LSN)])
+
+    wire.command("CREATE DOMAIN stored_position AS pg_catalog.pg_lsn", "CREATE DOMAIN")
+    wire.query("INSERT INTO wal_write(id,p) VALUES (5,'0/2'::stored_position) RETURNING p",
+               rows=[("0/2",)], tag="INSERT 0 1", fields=[("p", PG_LSN)])
+    wire.query("UPDATE wal_write SET p='0/3'::stored_position WHERE id=5 RETURNING p",
+               rows=[("0/3",)], tag="UPDATE 1", fields=[("p", PG_LSN)])
+    wire.command("CREATE SCHEMA wal_shadow", "CREATE SCHEMA")
+    wire.command("CREATE DOMAIN wal_shadow.pg_lsn AS text CHECK (VALUE = 'custom' OR VALUE = '0/F')",
+                 "CREATE DOMAIN")
+    wire.command("SET search_path TO wal_shadow, public, pg_catalog", "SET")
+    wire.command("CREATE TABLE wal_text_domain(p pg_lsn)", "CREATE TABLE")
+    wire.command("INSERT INTO wal_text_domain VALUES ('custom')", "INSERT 0 1")
+    wire.query("INSERT INTO wal_write(id,p) VALUES (6,'0/F'::pg_lsn)", tag=None, state="42804")
+    wire.query("SELECT p::text AS p FROM wal_text_domain", rows=[("custom",)], fields=[("p", 25)])
+    wire.command("RESET search_path", "RESET")
+
+
+def copy_positions(wire):
+    wire.command("CREATE TABLE wal_copy(id int PRIMARY KEY, p pg_catalog.pg_lsn)", "CREATE TABLE")
+    copy = "COPY wal_copy (id,p) FROM STDIN"
+    for suffix, data, tag, state in (
+        ("", b"10\t0000/f\n11\t\\N\n", "COPY 2", None),
+        ("", b"20\t0/10\n21\tBAD\n", None, "22P02"),
+        (" WITH (ON_ERROR ignore, LOG_VERBOSITY silent)", b"30\t0/10\n31\tBAD\n32\t80000000/0\n", "COPY 2", None),
+    ):
+        sql = copy + suffix
+        begin_copy(wire.client, wire.sock, sql, columns=2)
+        frames = wire.exchange(wire.packet(b"d", data) + wire.packet(b"c"))
+        assert [kind for kind, _ in frames] == [b"E" if state else b"C", b"Z"], frames
+        wire.check(sql, frames, tag=tag, state=state)
+    wire.query("SELECT id,p FROM wal_copy ORDER BY id",
+               rows=[("10", "0/F"), ("11", None), ("30", "0/10"), ("32", "80000000/0")],
+               tag="SELECT 4", fields=[("id", 23), ("p", PG_LSN)])
+
+
 def positions_at_low_work_mem(wire):
     wire.command("CREATE TABLE wal_sort_many(id int, p pg_catalog.pg_lsn)", "CREATE TABLE")
     positions = [(i, ((i * 2654435761) << (0 if i % 2 else 32)) & MAX_LSN)
@@ -443,9 +532,11 @@ def main():
         filter_input_errors(reconnected)
         distinct_positions(reconnected)
         positions_at_low_work_mem(reconnected)
+        write_positions(reconnected)
+        copy_positions(reconnected)
     finally:
         runner.stop_ours(server)
-    print("[WAL POSITION PROTOCOL E2E] values, sorting, filters, grouping and live WAL boundaries passed")
+    print("[WAL POSITION PROTOCOL E2E] values, sorting, filters, grouping, writes and live WAL boundaries passed")
 
 
 if __name__ == "__main__":

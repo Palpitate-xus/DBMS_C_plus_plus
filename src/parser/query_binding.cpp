@@ -3029,7 +3029,8 @@ public:
                 }
                 const auto source=expression(value.second,conflictScopes);
                 const auto targetType=common_type_detail::canonical(column->type);
-                if ((targetType=="inet" || targetType=="cidr" || targetType=="oid") && metadata.assignmentInput)
+                if ((targetType=="inet" || targetType=="cidr" || targetType=="oid" ||
+                     targetType=="pg_lsn") && metadata.assignmentInput)
                     metadata.assignmentInput(*column,value.second.get(),source);
                 coerceTypedAssignment(value.second,source,column->type);
             }

@@ -6,6 +6,10 @@
 
 截至 2026-11-27，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-27 · 日志位置写入校验
+
+添加、修改和导入数据时，数据库会拒绝格式错误的日志位置。整批导入默认在遇到格式错误时撤销，选择跳过错误行时可以保留有效行。原来写入的无效位置可以查看后更正。[用法](MANUAL.md#保存日志位置时的输入规则) · [测试报告](test-report.md#wal-position-write-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-write-cost-20261127)
+
 ## 2026-11-27 · 日志位置去重和分组
 
 相同的日志位置在普通 `DISTINCT`、`GROUP BY`、`UNION`、`INTERSECT` 和 `EXCEPT` 中可以合并。保留重复次数的集合查询仍按请求输出。客户端统一显示有效的日志位置。原有数据文件可以直接读取。[用法](MANUAL.md#按日志位置去重和统计) · [测试报告](test-report.md#wal-position-grouping-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-grouping-cost-20261127)

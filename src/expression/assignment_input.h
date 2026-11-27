@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/DbError.h"
+#include "common/PgLsnCodec.h"
 #include "expression/ExprEvaluator.h"
 #include "expression/common_type.h"
 #include "expression/expr_helper.h"
@@ -63,7 +64,7 @@ inline void declaredIntervalLiteral(const Expr* source) {
 
 } // namespace assignment_input_detail
 
-// Metadata-only scalar INTERVAL assignment input analysis. The caller must
+// Metadata-only assignment input analysis. The caller must
 // resolve all siblings of one VALUES row before this callback, and must not
 // bind a later row first. CTE/derived unknown output types must be finalized
 // to text; only a direct source leaf retains contextual unknown input.
@@ -73,6 +74,18 @@ inline void validateAssignmentInput(const QueryOutputColumn& target,
                                     const Expr* source,
                                     const std::string& sourceType) {
     const auto targetType = ExprHelper::canonicalResultTypeName(target.type);
+    if (targetType == "pg_lsn") {
+        const auto inputType = ExprHelper::canonicalResultTypeName(sourceType);
+        if (!inputType.empty() && inputType != "unknown" && inputType != "pg_lsn")
+            throw DbError("42804", "column \"" + target.name +
+                "\" is of type pg_lsn but expression is of type " + inputType);
+        const auto* literal = dynamic_cast<const LiteralExpr*>(source);
+        if ((inputType.empty() || inputType == "unknown") &&
+            assignment_input_detail::unknownLiteral(literal) && !literal->value.empty() &&
+            literal->value.front() == '\'')
+            (void)pg_lsn::require(ExprEvaluator{}.eval(literal, RowContext{}).value);
+        return;
+    }
     if (targetType == "oid") {
         const auto inputType = common_type_detail::canonical(sourceType);
         if (!common_type_detail::implicit(inputType, targetType))

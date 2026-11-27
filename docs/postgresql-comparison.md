@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 写入时检查日志位置
+
+PostgreSQL 18.6 将没有指定类型的字符串交给目标列的输入函数。`pg_lsn` 的输入函数要求斜线两端各有 1 到 8 个十六进制数字。SQLite 在 `STRICT` 表中要求值能无损转换到列的类型。DuckDB 将文本转换成目标类型时，无法解析的值会报错。[PostgreSQL 列赋值规则](https://www.postgresql.org/docs/18/typeconv-query.html) · [PostgreSQL 日志位置输入函数](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/pg_lsn.c) · [SQLite STRICT 表](https://www.sqlite.org/stricttables.html) · [DuckDB 类型转换](https://duckdb.org/docs/current/sql/data_types/typecasting)
+
+本项目在普通 SQL 赋值时检查日志位置列的输入类型，并在写入时检查值的格式。旧库中的位置仍按原来的文本格式存放。按数值组织的日志位置索引和更完整的类型转换规则仍待补齐。[输入规则](MANUAL.md#保存日志位置时的输入规则) · [测试报告](test-report.md#wal-position-write-20261127) · [性能对照](performance-report-2026-10-30.md#wal-position-write-cost-20261127)
+
 ## 2026-11-27 · 按实际日志位置去重和统计
 
 PostgreSQL 18.6 用同一个 64 位数值表示位置，比较和哈希都以该数值为输入。SQLite 的 `DISTINCT` 按值的比较规则去重，相同数量的整数和浮点数可合并。DuckDB 的分组使用哈希表查找已有分组。本项目把每个有效日志位置转换成固定宽度的分组键，供普通去重、分组和集合查询使用。[PostgreSQL 18.6 日志位置源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/pg_lsn.c) · [SQLite 去重规则](https://www.sqlite.org/lang_select.html#removal_of_duplicate_rows_distinct_processing) · [DuckDB 分组哈希表](https://duckdb.org/2022/03/07/aggregate-hashtable)

@@ -32343,6 +32343,10 @@ DBStatus StorageEngine::insertInternal(
             actualValues[col.dataName] = std::to_string(parseOidInput(val));
             return DBStatus::OK;
         }
+        if (!col.isArray && col.dataType == "pg_lsn") {
+            if (hasValue && !isNullMarker) (void)pg_lsn::require(val);
+            return DBStatus::OK;
+        }
         const bool arrayDomain = col.isArray && !col.domainName.empty();
         if (hasValue && !isNullMarker && val.empty() &&
             !arrayDomain && !columnAcceptsEmptyValue(col)) {
@@ -37804,6 +37808,7 @@ DBStatus StorageEngine::updateInternal(
     // Validate columns and pre-check values. The same preparation function is
     // reused for row-dependent UPDATE expressions so all update entry points
     // share storage-level type normalization and validation.
+    bool holdsUpdateTableLock = false;
     auto prepareColumnUpdates = [&](
                                      const std::map<std::string, std::string>& source,
                                      const std::set<std::string>& sourceNullColumns,
@@ -37835,6 +37840,14 @@ DBStatus StorageEngine::updateInternal(
                     }
                     if (col.dataType == "oid" && !col.isArray) {
                         prepared[i] = std::to_string(parseOidInput(kv.second));
+                        break;
+                    }
+                    if (!col.isArray && col.dataType == "pg_lsn") {
+                        if (!pg_lsn::parse(kv.second)) {
+                            if (holdsUpdateTableLock) lockManager_.unlock(tablename);
+                            (void)pg_lsn::require(kv.second);
+                        }
+                        prepared[i] = kv.second;
                         break;
                     }
                     const bool arrayDomain = col.isArray && !col.domainName.empty();
@@ -38089,6 +38102,7 @@ DBStatus StorageEngine::updateInternal(
     }
 
     if (!lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
+    holdsUpdateTableLock = true;
 
     std::vector<Trigger> operationTriggers;
     if (triggerExecutor_ && !tryGetAllTriggers(dbname, operationTriggers)) {
@@ -43580,7 +43594,11 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
         };
         metadata.assignmentInput = [&](const QueryOutputColumn& target,
                                       const Expr* source, const std::string& sourceType) {
-            validateAssignmentInput(target, source, sourceType);
+            // The binder qualifies custom type names. A domain whose base
+            // is pg_lsn can supply a position without an extra SQL cast.
+            const bool positionDomain = target.type == "pg_lsn" && !sourceType.empty() &&
+                sourceType.front() == '"' && metadata.baseType(sourceType, 0) == "pg_lsn";
+            validateAssignmentInput(target, source, positionDomain ? "pg_lsn" : sourceType);
             return validatePreparedPrimitiveInput(target, source, dbname,const_cast<StorageEngine*>(this));
         };
         metadata.identityDefault = [&](const std::string& schema,const std::string& name,

@@ -2,6 +2,7 @@
 #include "catalog/catalog.h"
 #include "catalog/declared_type.h"
 #include "catalog/PgObjectConstant.h"
+#include "common/PgLsnCodec.h"
 #include "expression/StoredRegtypeValue.h"
 #include "parser/parser.h"
 #include <functional>
@@ -98,6 +99,15 @@ inline Bound bind(const std::string& definition, Oid targetType,
         !select->groupBy.empty() || select->having || !select->orderBy.empty() || select->setOp != SetOp::None)
         throw DbError("42601", "invalid column default expression");
     const Expr* root = select->selectList[0].expr.get();
+    if (targetType == pg_lsn::oid) {
+        if (const auto* literal = dynamic_cast<const LiteralExpr*>(root);
+            literal && literal->typeName.empty() && !literal->preparedSubquery) {
+            if (const auto input = stringLiteral(literal))
+                (void)pg_lsn::require(*input);
+            else if (!nullLiteral(literal))
+                throw DbError("42804", "pg_lsn default has an incompatible input type");
+        }
+    }
     struct Replacement { size_t begin, end; std::string value; };
     std::vector<Replacement> replacements;
     std::set<std::pair<Oid, Oid>> references;

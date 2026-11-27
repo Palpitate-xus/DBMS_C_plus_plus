@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 日志位置写入校验
+
+普通 `INSERT`、`UPDATE`、文本导入和直接用字符串写的默认值会检查 `pg_lsn` 格式。旧表中的无效值可读取并更正。表达式默认值、显式转换到带约束的域、修改列类型、数值索引和数组仍有差距。`TYPE-21` 保持部分实现。[测试报告](test-report.md#wal-position-write-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-write-cost-20261127)
+
 ## 2026-11-27 · 按日志位置去重和分组
 
 同一位置的不同写法可用于普通去重、分组和集合匹配。测试涵盖保留重复次数、空值、边界位置与旧库重开。`TYPE-21`、`QRY-06`、`QRY-07` 和 `QRY-09` 保持部分实现。[测试报告](test-report.md#wal-position-grouping-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-grouping-cost-20261127)

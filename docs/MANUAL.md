@@ -3187,6 +3187,18 @@ GROUP BY position ORDER BY position;
 
 用 `UNION` 合并查询时，相同位置只返回一次。想保留每条记录，可以用 `UNION ALL`。[测试报告](test-report.md#wal-position-grouping-20261127)
 
+### 保存日志位置时的输入规则
+
+`pg_lsn` 的两个部分各包含 1 到 8 个十六进制数字，中间用 `/` 隔开。可以用小写字母或补前导零，也可以用 SQL 的 `NULL` 表示没有记录位置。
+
+```sql
+INSERT INTO saved_positions VALUES (4, '0000/f');
+INSERT INTO saved_positions VALUES (5, 'bad');  -- 22P02，整条写入失败
+UPDATE saved_positions SET position = '0/10' WHERE id = 4;
+```
+
+如果输入来自文本列，需要显式写 `text_column::pg_lsn`。使用 `COPY FROM STDIN` 导入时，默认有一行格式出错就撤销这次导入。需要跳过格式错误的行时，可指定 `ON_ERROR ignore`。[测试报告](test-report.md#wal-position-write-20261127)
+
 ### 配置归档
 
 `dbms.conf` 中设置 `archive_command`（单引号值,可含空格和 `=`）:

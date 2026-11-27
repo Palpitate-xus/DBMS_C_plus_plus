@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>写错的日志位置会被拒绝</summary>
+
+把日志位置填成 `bad` 时，数据库会报错。批量导入时也会检查每一行，可以选择跳过格式写错的行。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#保存日志位置时的输入规则) · [测试报告](docs/test-report.md#wal-position-write-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-write-cost-20261127)
+
+</details>
+
+<details>
 <summary>同一个日志位置可以合并统计</summary>
 
 两条记录的日志位置即使分别写成 `0/F` 和 `0/f`，也可以归到一组。只想列出不同的位置时，这两种写法只会显示一次。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以按日志的写入顺序排列记录</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以按日志的写入顺序排列记录
 
 按日志位置从早到晚排列时，`0/F` 会排在 `0/10` 前面。同一位置有几种写法时，也会排在一起。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#按日志位置排序) · [测试报告](docs/test-report.md#wal-position-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#按日志位置排序) · [测试报告](docs/test-report.md#wal-position-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
 
 ## 2026-11-27 · 自己写的 SQL 函数也能处理日志位置
 
