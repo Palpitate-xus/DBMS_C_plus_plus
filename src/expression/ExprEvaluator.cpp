@@ -85,6 +85,7 @@
 #include <iterator>
 #include <limits>
 #include <locale>
+#include <numeric>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -6894,6 +6895,128 @@ struct DeclaredArrayFillScalarFunction {
         return result;
     }
 };
+struct DeclaredArraySortScalarFunction {
+    ExprValue operator()(const std::vector<ExprValue>& args) const {
+        if (args.empty() || args.size() > 3)
+            throw DbError("42883", "array_sort requires one to three arguments");
+        const auto& input = args.front();
+        const auto type = common_type_detail::canonical(input.typeName);
+        if (std::any_of(args.begin(), args.end(), [](const auto& value) { return value.isNull; }))
+            return ExprValue(type, "", true);
+
+        const auto* owned = compound_value_detail::owningElements(input);
+        std::vector<DatumArrayDimension> bounds;
+        std::vector<ExprValue> decoded;
+        if (owned) {
+            bounds = input.compound->dimensions;
+        } else {
+            const auto literal = sql_array_text::parse(input.value);
+            bounds = compound_value_detail::dimensions(literal);
+            decoded = compound_value_detail::textElements(input, literal, bounds);
+        }
+        const auto& elements = owned ? *owned : decoded;
+        const size_t count = compound_value_detail::elementCount(bounds);
+        if (count != elements.size())
+            throw DbError("XX000", "array owning values lost their dimensions");
+        if (bounds.empty() || bounds.front().length == 1) {
+            if (owned) return input;
+            auto result = input;
+            compound_value_detail::attach(result, std::move(decoded), std::move(bounds));
+            return result;
+        }
+
+        const auto elementType = array_detail::elementType(type);
+        const bool descending = args.size() > 1 && args[1].asBool();
+        const bool nullsFirst = args.size() > 2 ? args[2].asBool() : descending;
+        // Subarrays compare in row-major order, including their internal NULLs.
+        // The NULLS FIRST flag applies to the sorted items, not their members.
+        const size_t length = static_cast<size_t>(bounds.front().length);
+        const size_t width = count / length;
+        const bool internalNullsFirst = bounds.size() == 1 ? nullsFirst : descending;
+        static const std::set<std::string> additionalOrderedTypes{
+            "inet", "cidr", "jsonb", "money", "regclass", "regtype"
+        };
+        if (!additionalOrderedTypes.count(elementType)) {
+            try {
+                (void)ExprEvaluator::resolveComparison("<", elementType, elementType);
+            } catch (const DbError& error) {
+                if (error.sqlState() != "42883") throw;
+                throw DbError(bounds.size() == 1 ? "0A000" : "42883",
+                              "could not identify a comparison function for type " + elementType);
+            }
+        }
+        std::vector<size_t> order(length);
+        std::iota(order.begin(), order.end(), size_t{0});
+        size_t comparisons = 0;
+        const auto sort = [&](const auto& compare) {
+            const auto less = [&](size_t left, size_t right) {
+                if ((comparisons++ & 127U) == 0) checkForQueryInterrupt();
+                for (size_t offset = 0; offset < width; ++offset) {
+                    if (offset && (offset & 127U) == 0) checkForQueryInterrupt();
+                    const size_t a = left * width + offset;
+                    const size_t b = right * width + offset;
+                    if (elements[a].isNull != elements[b].isNull)
+                        return elements[a].isNull == internalNullsFirst;
+                    if (elements[a].isNull) continue;
+                    const int ordering = compare(a, b);
+                    if (ordering != 0) return descending ? ordering > 0 : ordering < 0;
+                }
+                return false;
+            };
+            std::stable_sort(order.begin(), order.end(), less);
+        };
+        const auto sortByKey = [&](const auto& key, const auto& compare) {
+            using Key = decltype(key(elements.front()));
+            std::vector<Key> keys;
+            keys.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                if ((i & 127U) == 0) checkForQueryInterrupt();
+                keys.push_back(elements[i].isNull ? Key{} : key(elements[i]));
+            }
+            sort([&](size_t a, size_t b) { return compare(keys[a], keys[b]); });
+        };
+        const auto exactOrder = [](auto a, auto b) { return (a > b) - (a < b); };
+        if (elementType == "smallint" || elementType == "integer" || elementType == "bigint") {
+            sortByKey([](const ExprValue& value) { return value.asInt(); }, exactOrder);
+        } else if (elementType == "pg_lsn") {
+            sortByKey([](const ExprValue& value) { return pg_lsn::require(value.value); }, exactOrder);
+        } else if (elementType == "real") {
+            sortByKey([](const ExprValue& value) { return parseRealCastValue(value); },
+                      [](float a, float b) { return compareOrderedFloats(a, b); });
+        } else if (elementType == "double precision") {
+            sortByKey([](const ExprValue& value) { return parseDoubleCastValue(value); },
+                      [](double a, double b) { return compareOrderedFloats(a, b); });
+        } else if (elementType == "text" || elementType == "varchar" ||
+                   elementType == "bpchar" || elementType == "name") {
+            const auto collation = input.collation.empty() && elementType == "name" ? "C" : input.collation;
+            const auto key = [&](const ExprValue& value) {
+                auto text = value.value;
+                if (elementType == "bpchar") {
+                    const auto end = text.find_last_not_of(' ');
+                    text.resize(end == std::string::npos ? 0 : end + 1);
+                }
+                return text;
+            };
+            sortByKey(key, [&](const auto& a, const auto& b) {
+                return compareTextWithCollation(a, b, collation, input.collationUsesSystemLocale, false);
+            });
+        } else {
+            sort([&](size_t a, size_t b) { return compareValuesImpl(elements[a], elements[b], false); });
+        }
+        std::vector<ExprValue> sorted;
+        sorted.reserve(count);
+        for (const auto index : order) {
+            if ((sorted.size() & 127U) == 0) checkForQueryInterrupt();
+            const auto start = elements.begin() + index * width;
+            sorted.insert(sorted.end(), start, start + width);
+        }
+        ExprValue result(type, compound_value_detail::render(sorted, bounds), false);
+        result.collation = input.collation;
+        result.collationUsesSystemLocale = input.collationUsesSystemLocale;
+        compound_value_detail::attach(result, std::move(sorted), std::move(bounds));
+        return result;
+    }
+};
 // These callbacks have operand-dependent numeric/float8 result metadata.
 // Replacing one through registerFunction must not inherit that builtin rule.
 struct DeclaredWidthBucketScalarFunction {
@@ -7151,6 +7274,8 @@ bool ownsScalarSignatures(const std::string& name,const ScalarFunction* callback
         return callback && callback->target<DeclaredArraySearchScalarFunction>();
     if(name=="array_fill")
         return callback && callback->target<DeclaredArrayFillScalarFunction>();
+    if(name=="array_sort")
+        return callback && callback->target<DeclaredArraySortScalarFunction>();
     if(isStringLengthScalarName(name))
         return callback && callback->target<DeclaredStringLengthScalarFunction>();
     if(isCharacterCodeScalarName(name))
@@ -7316,6 +7441,9 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="array_fill"){ static const auto* const value = new const std::vector<ScalarSignature>{
         {{"anyelement","integer[]"},{}},
         {{"anyelement","integer[]","integer[]"}, {}}}; return *value; }
+    if(name=="array_sort"){ static const auto* const value = new const std::vector<ScalarSignature>{
+        {{"anyarray"},{}}, {{"anyarray","boolean"},{}},
+        {{"anyarray","boolean","boolean"},{}}}; return *value; }
     if(name=="abs") {
         static const auto* const value = new const std::vector<ScalarSignature>{
             {{"smallint"},"smallint"}, {{"integer"},"integer"},
@@ -7418,12 +7546,42 @@ bool hasUnboundScalarInput(const Expr* expression) {
     return false;
 }
 
+using ArraySortArgumentOrder = std::array<size_t, 3>;
+
+// The two longer catalog signatures have names and no default arguments.
+// Indices after the positional inputs refer to the named inputs in call order.
+std::optional<ArraySortArgumentOrder> arraySortArgumentOrder(const FunctionCallExpr& call) {
+    constexpr std::array<std::string_view, 3> names{"array", "descending", "nulls_first"};
+    const size_t arity = call.args.size() + call.namedArgs.size();
+    if (arity < 2 || arity > names.size()) return std::nullopt;
+    ArraySortArgumentOrder order{arity, arity, arity};
+    std::iota(order.begin(), order.begin() + call.args.size(), size_t{0});
+    std::set<std::string_view> used;
+    for (size_t i = 0; i < call.namedArgs.size(); ++i) {
+        const auto& name = call.namedArgs[i].name;
+        if (!used.insert(name).second)
+            throw DbError("42601", "argument name \"" + name + "\" used more than once");
+        const auto position = std::find(names.begin(), names.begin() + arity, name);
+        if (position == names.begin() + arity || order[position - names.begin()] != arity)
+            return std::nullopt;
+        order[position - names.begin()] = call.args.size() + i;
+    }
+    return order;
+}
+
+const Expr* scalarArgument(const FunctionCallExpr& call, size_t position) {
+    return position < call.args.size() ? call.args[position].get()
+                                     : call.namedArgs[position - call.args.size()].value.get();
+}
+
 ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     const std::vector<std::string>& inputs,const FunctionCallExpr* call,
-    const std::vector<std::string>& path,StorageEngine* engine,const std::string& database) {
+    const std::vector<std::string>& path,StorageEngine* engine,const std::string& database,
+    const std::optional<ArraySortArgumentOrder>& sortOrder = std::nullopt) {
     std::vector<ResolvedScalarFunction> candidates;
     const auto append=[&](ResolvedScalarFunction candidate) {
-        if(candidate.inputs.size()!=inputs.size() || !call->namedArgs.empty())return;
+        if(candidate.inputs.size()!=inputs.size() ||
+           (!call->namedArgs.empty() && (!sortOrder || candidate.stored)))return;
         for(size_t i=0;i<inputs.size();++i) {
             const bool legacyArray=i==0 && candidate.polymorphic && inputs[i]=="text" &&
                 candidate.inputs[i]=="text[]" && legacyNativeTextArray(call);
@@ -7440,9 +7598,11 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
             const auto& signatures=isArraySearchScalarName(name)?dynamicSignatures:scalarSignatures(name);
             for(const auto& signature:signatures) {
                 ResolvedScalarFunction candidate;candidate.found=true;candidate.name=name;candidate.schema=ns;
-                candidate.polymorphic=isArraySearchScalarName(name) || name=="array_fill";
+                candidate.polymorphic=isArraySearchScalarName(name) || name=="array_fill" || name=="array_sort";
                 candidate.inputs=signature.inputs;candidate.output=signature.output;
-                if (name=="array_fill" && !inputs.empty())
+                if (name=="array_sort" && !inputs.empty() &&
+                    inputs.front()!="unknown" && !array_detail::isArray(inputs.front())) continue;
+                if ((name=="array_fill" || name=="array_sort") && !inputs.empty())
                     candidate.inputs.front()=inputs.front();
                 append(std::move(candidate));
             }
@@ -7463,7 +7623,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const auto& candidate){return score(candidate)!=best;}),candidates.end());
     };
     const auto placeholder=[](const auto& candidate,size_t index) {
-        return candidate.polymorphic && index < (candidate.name=="array_fill" ? 1U : 2U);
+        return candidate.polymorphic && index < (isArraySearchScalarName(candidate.name) ? 2U : 1U);
     };
     const auto inputCategory=[&](const auto& candidate,size_t index) {
         // The inferred TEXT/element type is a coercion target, not the
@@ -7535,7 +7695,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     if(candidates.empty())return {};
     if((name=="scale" || name=="min_scale" || name=="gcd" || name=="lcm" || name=="factorial" ||
         name=="format_type" || name=="pg_get_expr" || name=="pg_get_constraintdef" || name=="pg_get_indexdef" ||
-        name=="obj_description" || name=="col_description" || name=="array_fill" ||
+        name=="obj_description" || name=="col_description" || name=="array_fill" || name=="array_sort" ||
         isSessionSettingFunction(name) || isWalPositionFunction(name) || name=="pg_wal_lsn_diff") && !candidates.front().stored &&
        (call->hasOver || call->distinct || call->filter || !call->orderBy.empty() ||
         !call->aggregateOrderKeys.empty()))
@@ -7544,7 +7704,11 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     // conversion. Ordinary UNKNOWN literal conversion still belongs to
     // analysis, including unused branches. Evaluate only a literal codec.
     auto& selected = candidates.front();
-    if (name == "array_fill" && !selected.stored) {
+    if (name == "array_sort" && !selected.stored) {
+        if (selected.inputs.front() == "unknown")
+            throw DbError("42804", "could not determine polymorphic type because input has type unknown");
+        selected.output = selected.inputs.front();
+    } else if (name == "array_fill" && !selected.stored) {
         const auto& element = selected.inputs.front();
         if (element == "unknown")
             throw DbError("42804", "could not determine polymorphic type because input has type unknown");
@@ -7557,7 +7721,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         }
     }
     for(size_t i=0;i<inputs.size() && !call->hasOver;++i)if(inputs[i]=="unknown") {
-        const auto* literal=dynamic_cast<const LiteralExpr*>(call->args[i].get());
+        const auto* literal=dynamic_cast<const LiteralExpr*>(scalarArgument(*call, sortOrder ? (*sortOrder)[i] : i));
         if(!literal || literal->preparedSubquery || !literal->typeName.empty() ||
            !isQuotedString(literal->value))continue;
         ExprEvaluator pure;pure.setCurrentDB(database);
@@ -7752,12 +7916,20 @@ ResolvedScalarFunction resolveScalarFunction(
         // Check this before inferring even one argument: an unbound id-5
         // must not become TEXT-minus-integer during structural fingerprinting.
         const bool unbound=std::any_of(call->args.begin(),call->args.end(),
-            [](const auto& argument){return hasUnboundScalarInput(argument.get());});
+            [](const auto& argument){return hasUnboundScalarInput(argument.get());}) ||
+            std::any_of(call->namedArgs.begin(),call->namedArgs.end(),
+            [](const auto& argument){return hasUnboundScalarInput(argument.value.get());});
         if(!unbound) {
+            const auto sortOrder = result.name == "array_sort" && !call->namedArgs.empty()
+                ? arraySortArgumentOrder(*call) : std::nullopt;
             std::vector<std::string> inputs;
-            for(const auto& argument:call->args)
-                inputs.push_back(scalarSignatureInputType(ExprHelper::inferParsedInputType(argument.get(),{},database,engine,&evaluator)));
-            return resolveTypedScalar(result.name,inputs,call,path,engine,database);
+            const size_t count = call->args.size() + (sortOrder ? call->namedArgs.size() : 0);
+            for (size_t i = 0; i < count; ++i) {
+                const auto* argument = scalarArgument(*call, sortOrder ? (*sortOrder)[i] : i);
+                inputs.push_back(scalarSignatureInputType(ExprHelper::inferParsedInputType(
+                    argument, {}, database, engine, &evaluator)));
+            }
+            return resolveTypedScalar(result.name, inputs, call, path, engine, database, sortOrder);
         }
     }
     const QueryHostSetReturningProvider* provider=nullptr;
@@ -8034,7 +8206,9 @@ std::string ExprEvaluator::scalarFunctionIdentity(const FunctionCallExpr* call,
                       (isArraySearchScalarName(resolved.name) &&
                        !callback->second.target<DeclaredArraySearchScalarFunction>()) ||
                       (resolved.name=="array_fill" &&
-                       !callback->second.target<DeclaredArrayFillScalarFunction>()))
+                       !callback->second.target<DeclaredArrayFillScalarFunction>()) ||
+                      (resolved.name=="array_sort" &&
+                       !callback->second.target<DeclaredArraySortScalarFunction>()))
                 opaqueResultDomain=true;
         }
     }
@@ -8094,6 +8268,18 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
             const auto resolved = resolveScalarFunction(*this, function, currentDB_, engine,functionRegistry());
             if (!resolved.found && !function->setReturning)
                 throw DbError("42883", "function does not exist: " + function->funcName);
+            if (resolved.name == "array_sort" && resolved.polymorphic && !function->namedArgs.empty()) {
+                const auto order = arraySortArgumentOrder(*function);
+                if (!order) throw DbError("42883", "function does not exist: array_sort");
+                auto positional = std::move(function->args);
+                for (size_t i = 0; i < resolved.inputs.size(); ++i) {
+                    const auto index = (*order)[i];
+                    function->args.push_back(index < positional.size()
+                        ? std::move(positional[index])
+                        : std::move(function->namedArgs[index - positional.size()].value));
+                }
+                function->namedArgs.clear();
+            }
             for(size_t i=0;i<resolved.inputs.size();++i) {
                 const auto input=scalarSignatureInputType(ExprHelper::inferParsedInputType(function->args[i].get(),{},currentDB_,engine,this));
                 if(input==resolved.inputs[i])continue;
@@ -8526,10 +8712,17 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         }
     }
 
+    const bool namedSort = !e->namedArgs.empty() && callback != functionRegistry().end() &&
+        callback->second.target<DeclaredArraySortScalarFunction>();
+    const auto sortOrder = namedSort ? arraySortArgumentOrder(*e) : std::nullopt;
+    if (namedSort && !sortOrder) throw DbError("42883", "function does not exist: array_sort");
+    const size_t argumentCount = e->args.size() + (sortOrder ? e->namedArgs.size() : 0);
+    const auto argumentAt = [&](size_t i) { return scalarArgument(*e, sortOrder ? (*sortOrder)[i] : i); };
     std::vector<ExprValue> args;
-    for (const auto& a : e->args) {
+    for (size_t i = 0; i < argumentCount; ++i) {
+        const auto* a = argumentAt(i);
         bool counted = false;
-        auto value = fillToCount ? evalFunctionCall(fillToCount, ctx, &counted) : eval(a.get(), ctx);
+        auto value = fillToCount ? evalFunctionCall(fillToCount, ctx, &counted) : eval(a, ctx);
         if (counted) return value;
         // Extrema compare operands AFTER common-type conversion (not just
         // the winner). Keep each conversion before the next argument's
@@ -8543,7 +8736,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             // next, like a genuine implicit FuncExpr argument coercion. No
             // fabricated parameter, expression, source or caller frame.
             if(common_type_detail::canonical(value.typeName)!=target)
-                value=evalCast(a.get(),ctx,value,array_push_type_detail::implicitDeclaration(target));
+                value=evalCast(a,ctx,value,array_push_type_detail::implicitDeclaration(target));
         }
         args.push_back(std::move(value));
     }
@@ -8557,11 +8750,12 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
        !scalarSignatures(name).empty() && ownsScalarSignatures(name,&invocationCallback->second)) {
         auto* owner=sqlValueEngine_?sqlValueEngine_:&g_engine;
         std::vector<std::string> inputs;
-        for(const auto& argument:e->args)inputs.push_back(scalarSignatureInputType(
-            arrayExpressionType(argument.get(),ctx,currentDB_,this,true,owner)));
+        for (size_t i = 0; i < argumentCount; ++i)
+            inputs.push_back(scalarSignatureInputType(arrayExpressionType(
+                argumentAt(i), ctx, currentDB_, this, true, owner)));
         // Stored callbacks have private, occurrence-owned keys. Only the
         // genuine catalog callback reaches this coercion boundary.
-        const auto resolved=resolveTypedScalar(name,inputs,e,{"pg_catalog"},owner,currentDB_);
+        const auto resolved=resolveTypedScalar(name,inputs,e,{"pg_catalog"},owner,currentDB_,sortOrder);
         if(!resolved.found)throw DbError("42883","function does not exist: "+name);
         for(size_t i=0;i<args.size();++i) {
             const auto source = scalarSignatureInputType(args[i].typeName);
@@ -8777,10 +8971,11 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
                 return result;
             }
         } else result = it->second(args);
-        const bool filledArray = it->second.target<DeclaredArrayFillScalarFunction>() &&
-            compound_value_detail::owningElements(result) &&
+        const bool typedArray = ((it->second.target<DeclaredArrayFillScalarFunction>() &&
+            compound_value_detail::owningElements(result)) ||
+            it->second.target<DeclaredArraySortScalarFunction>()) &&
             common_type_detail::canonical(result.typeName) == common_type_detail::canonical(declaredResult);
-        if(!pushElement && !filledArray && array_detail::isArray(declaredResult))
+        if(!pushElement && !typedArray && array_detail::isArray(declaredResult))
             result=implicitRuntimeValue(*this,std::move(result),declaredResult);
         if (isCollatableExprType(result.typeName))
             result.collation = mergeExplicitCollations(
@@ -14127,6 +14322,8 @@ void ExprEvaluator::registerStatelessBuiltins() {
     functions_["cardinality"] = ArrayCardinalityFunction{};
     functions_["array_fill"] = DeclaredArrayFillScalarFunction{};
     volatility_["array_fill"] = 'i';
+    functions_["array_sort"] = DeclaredArraySortScalarFunction{};
+    volatility_["array_sort"] = 'i';
 
     // array_ndims(arr) — number of non-empty nested array dimensions
     functions_["array_ndims"] = [](const std::vector<ExprValue>& a) {

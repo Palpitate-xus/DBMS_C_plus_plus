@@ -3230,6 +3230,18 @@ SELECT cardinality(array_fill(7, ARRAY[2, 3]));      -- 6
 
 纯文字和空值要标明元素类型。长度和起始下标用整数表示。任何一个维度的长度为 0 时，结果为空数组。`cardinality` 统计所有位置，包含值为 `NULL` 的位置。 [测试报告](test-report.md#array-fill-20261127)
 
+### 给数组里的值排序
+
+`array_sort` 默认从小到大排，把空值放在最后。第二个参数传 `true` 可以改为从大到小，空值默认放在最前面。第三个参数指定空值的位置，`true` 放在前面，`false` 放在后面。
+
+```sql
+SELECT array_sort(ARRAY[3, NULL, 1, 2]);              -- {1,2,3,NULL}
+SELECT array_sort(ARRAY[3, NULL, 1, 2], true, false); -- {3,2,1,NULL}
+SELECT array_sort(ARRAY[[3, 1], [2, 4]]);            -- {{2,4},{3,1}}
+```
+
+多维数组会整组移动第一层的子数组，每组里面的顺序和原来的起始下标都保留。可以排序的类型包括整数、小数、文字、日期和日志位置。 [测试报告](test-report.md#array-sort-20261127)
+
 ### 按日志位置查记录
 
 接着使用上面的表，再存一条位置同为 `0/F` 的记录。下面两种查询都会返回编号 2 和 3。

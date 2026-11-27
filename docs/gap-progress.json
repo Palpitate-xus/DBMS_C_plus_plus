@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 sort supported typed arrays along the first dimension",
+      "gap_ids": ["TYPE-16", "FUNC-01"],
+      "status": "partial",
+      "evidence": ["src/expression/ExprEvaluator.cpp", "src/parser/parser.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/array_sort_protocol_e2e_test.py", "tests/array_binary_result_protocol_e2e_test.py", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Compare sorting, multidimensional bounds, named arguments and input errors with PostgreSQL 18.6.",
+        "Validate text and binary client results, old table reads, committed recovery and rollback on a reverse restart.",
+        "Time prepared queries with and without once-per-element WAL position conversion using otherwise identical builds."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 count filled arrays from their checked dimensions",
       "gap_ids": ["TYPE-16", "FUNC-01"],
       "status": "partial",

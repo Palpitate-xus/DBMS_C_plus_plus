@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以给数组里的值排序</summary>
+
+一组数字或文字可以从小到大排，也可以倒着排。空值可以放在最前面或最后面。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#给数组里的值排序) · [测试报告](docs/test-report.md#array-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-sort-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以用同一个值填满数组</summary>
 
 指定数组的长度，就能一次生成一组相同的数值、文字或空值。只想知道有多少个位置时，数据库可以直接计算个数。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>名称太长时，不会截断半个汉字</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 名称太长时，不会截断半个汉字
 
 把文字转成名称时，如果超过长度限制，数据库会在完整字符处截断。应用程序也可以一次传入多个名称。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#把文字转换为名称) · [测试报告](docs/test-report.md#name-input-20261127) · [性能报告](docs/performance-report-2026-10-30.md#name-input-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#把文字转换为名称) · [测试报告](docs/test-report.md#name-input-20261127) · [性能报告](docs/performance-report-2026-10-30.md#name-input-cost-20261127)
 
 ## 2026-11-27 · 同一个日志位置会显示成同一种写法
 

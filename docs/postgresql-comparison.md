@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 给数组里的值排序
+
+PostgreSQL 18 的 `array_sort` 按元素类型排序，多维数组以第一层子数组为单位。本项目沿用这些规则，常用数值类型会先转换排序键，比较时可重复使用转换结果。DuckDB 的 `list_sort` 用参数选择顺序和空值位置。SQLite 可以用 `json_each` 展开 JSON 数组，排序后再用 `json_group_array` 收集。 [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/array_userfuncs.c#L1886) · [DuckDB 列表排序](https://duckdb.org/docs/1.4/sql/functions/list#list_sortlist-col1-col2) · [SQLite JSON 函数](https://www.sqlite.org/json1.html#jeach)
+
+区间类型的数组排序仍有差距。当前已覆盖的类型、写回测试和速度对照见专项报告。 [测试报告](test-report.md#array-sort-20261127) · [性能报告](performance-report-2026-10-30.md#array-sort-cost-20261127)
+
 ## 2026-11-27 · 用同一个值填满数组
 
 PostgreSQL 的 `array_fill` 根据第一个值确定元素类型，随后检查各维度的长度和起始下标。本项目沿用这些规则，重复内容只格式化一次，再写入数组。DuckDB 用 `list_resize` 调整列表长度并填入新增元素。SQLite 的 `json_array` 接收要放入数组的各个值。 [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/arrayfuncs.c#L5774) · [DuckDB 列表函数](https://duckdb.org/docs/current/sql/functions/list#list_resizelist-size-value) · [SQLite JSON 数组](https://www.sqlite.org/json1.html#jarray)

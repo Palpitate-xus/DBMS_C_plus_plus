@@ -3455,22 +3455,31 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
                 ++k2;
             }
         }
+        const bool arraySortCall = (fnLow == "array_sort" || func->funcName == "\"array_sort\"") &&
+            (func->schema.empty() || SQLParser::toLower(func->schema) == "pg_catalog" ||
+             func->schema == "\"pg_catalog\"");
         auto parseArg = [&](ExprPtr arg) {
             // Detect named argument: name => value
+            const bool acceptsColonAssignment = executeArgumentSyntaxOnly || arraySortCall;
             if (arg && arg->type == ExprType::ColumnRef && pos + 1 < tokens.size() &&
                 ((tokens[pos] == "=" && tokens[pos + 1] == ">") || tokens[pos] == "=>" ||
-                 (executeArgumentSyntaxOnly && (tokens[pos] == ":=" ||
+                 (acceptsColonAssignment && (tokens[pos] == ":=" ||
                   (tokens[pos] == ":" && tokens[pos + 1] == "="))))) {
                 FunctionCallExpr::NamedArg na;
                 na.name = static_cast<ColumnRefExpr*>(arg.get())->column;
-                if (tokens[pos] == "=>" || (executeArgumentSyntaxOnly && tokens[pos] == ":=")) {
+                if (tokens[pos] == "=>" || (acceptsColonAssignment && tokens[pos] == ":=")) {
                     ++pos;
                 } else {
-                    pos += 2; // skip '=' and '>'
+                    pos += 2;
                 }
                 na.value = parseExpr(tokens, pos);
                 func->namedArgs.push_back(std::move(na));
             } else if (arg) {
+                if (arraySortCall && !func->namedArgs.empty()) {
+                    const DbError error("42601", "positional argument cannot follow named argument");
+                    retainDeclarationSyntaxError(error);
+                    throw error;
+                }
                 func->args.push_back(std::move(arg));
             }
         };
