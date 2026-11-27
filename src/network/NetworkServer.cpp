@@ -3676,7 +3676,7 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
 // statement is published. Reuse the metadata binder with real parameter OIDs;
 // do not substitute NULL SQL or evaluate inputs to discover operand types.
 void validatePreparedScalarArithmetic(const ProtocolQuerySyntax& querySyntax,Session& session,
-                                      const std::vector<uint32_t>& parameterOids) {
+                                      std::vector<uint32_t>& parameterOids) {
     const auto& sql = querySyntax.sql();
     const auto& parsed = querySyntax.parse();
     if(!parsed.isValid())return;
@@ -3734,7 +3734,28 @@ void validatePreparedScalarArithmetic(const ProtocolQuerySyntax& querySyntax,Ses
     if(!candidate)return;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
-    (void)g_engine.prepareBoundQuery(session.currentDB,sql,protocolMetadataParameters(session,parameterOids));
+    const auto prepared = g_engine.prepareBoundQuery(session.currentDB,sql,
+        protocolMetadataParameters(session,parameterOids));
+    if (prepared.walArithmeticParameters.empty()) return;
+    auto inferred = parameterOids;
+    for (const auto& use : prepared.uses) {
+        if (!prepared.walArithmeticParameters.count(use.slot)) continue;
+        const auto token = std::string_view(prepared.source).substr(use.begin, use.end - use.begin);
+        size_t position = 0;
+        if (token.size() < 2 || token.front() != '$')
+            throw DbError("XX000", "WAL arithmetic parameter has no source position");
+        const auto parsedPosition = std::from_chars(token.data() + 1, token.data() + token.size(), position);
+        if (parsedPosition.ec != std::errc{} || parsedPosition.ptr != token.data() + token.size() ||
+            position == 0 || position > inferred.size())
+            throw DbError("42P02", "invalid WAL arithmetic parameter");
+        if (parameterOids[position - 1] != 0) continue;
+        const auto oid = mapBuiltinTypeNameToOid(prepared.parameters.at(use.slot).typeName);
+        if (oid != pg_lsn::oid && oid != 1700)
+            throw DbError("XX000", "WAL arithmetic parameter has no declared type");
+        inferred[position - 1] = oid;
+    }
+    (void)g_engine.prepareBoundQuery(session.currentDB,sql,protocolMetadataParameters(session,inferred));
+    parameterOids = std::move(inferred);
 }
 
 // Parse-time integer input transformation must use the same whole-query

@@ -2077,6 +2077,7 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             const auto operation=toLower(binary->op);
             const auto leftType=canonicalResultTypeName(type(binary->left.get()));
             const auto rightType=canonicalResultTypeName(type(binary->right.get()));
+            const auto walArithmetic = arithmetic_detail::walPositionOperands(operation, leftType, rightType);
             // Legacy scalar execution also prepares signatures before any
             // operand is evaluated (including volatile routines and NULLs).
             (void)arithmetic_detail::resultType(operation,leftType,rightType);
@@ -2137,6 +2138,10 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
                 }
                 operand=std::move(conversion);
             };
+            if (walArithmetic) {
+                unknownInput(binary->left,leftType,walArithmetic->left);
+                unknownInput(binary->right,rightType,walArithmetic->right);
+            }
             if ((bitOperand || walPositionOperand) && comparisons.count(operation)) {
                 const auto comparison=ExprEvaluator::resolveComparison(operation,leftType,rightType);
                 unknownInput(binary->left,leftType,comparison.leftType);

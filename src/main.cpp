@@ -2060,7 +2060,7 @@ static bool isSupportedValuesTarget(const string& type) {
         "double precision", "character", "character varying", "text",
         "date", "timestamp", "timestamptz", "uuid", "bytea", "bit", "bit varying",
         "int4range", "int8range", "numrange", "daterange", "tsrange",
-        "tstzrange", "name", "macaddr", "macaddr8", "inet", "cidr"
+        "tstzrange", "name", "macaddr", "macaddr8", "inet", "cidr", "pg_lsn"
     };
     return supported.count(type) != 0;
 }
@@ -2148,7 +2148,8 @@ static bool executeValuesStatement(const string& sql, const Session& session) {
             // names preserve the input, including explicit inner lengths.
             const string coercionType = columnTypes[col] == "bit"
                 ? "pg_catalog.\"bit\"" : columnTypes[col] == "character"
-                ? "pg_catalog.bpchar" : columnTypes[col];
+                ? "pg_catalog.bpchar" : columnTypes[col] == "pg_lsn"
+                ? "pg_catalog.pg_lsn" : columnTypes[col];
             const string evaluatedExpression =
                 "CAST((" + expression + ") AS " + coercionType + ")";
             const auto evaluated = dbms::ExprHelper::evalString(

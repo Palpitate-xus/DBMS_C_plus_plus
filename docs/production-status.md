@@ -6,6 +6,10 @@
 
 截至 2026-11-27，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-27 · SQL 可以移动日志位置或计算字节差
+
+对一个位置加减字节数会得到新位置，两个位置相减会得到带正负号的字节差。计算小数位移时保留十进制精度，并检查结果是否超出有效范围。[使用方法](MANUAL.md#按字节计算日志位置) · [测试报告](test-report.md#wal-position-arithmetic-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-arithmetic-cost-20261127)
+
 ## 2026-11-27 · SQL 可以查看已同步的日志位置
 
 `pg_current_wal_flush_lsn()` 返回当前数据库已确认同步的位置。重启时会同步读取到的原有日志。同步失败会保留上一次已确认的位置，等待重试。同一日志段一次同步可以覆盖多条等待的记录。[用法](MANUAL.md#查看日志位置) · [测试报告](test-report.md#wal-flush-position-20261127) · [性能报告](performance-report-2026-10-30.md#wal-flush-position-cost-20261127)

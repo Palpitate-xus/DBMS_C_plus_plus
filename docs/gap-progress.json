@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 support arithmetic on PostgreSQL WAL positions",
+      "gap_ids": ["TYPE-21"],
+      "status": "partial",
+      "evidence": ["src/expression/arithmetic_type.h", "src/expression/ExprEvaluator.cpp", "src/parser/query_binding.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_position_protocol_e2e_test.py", "tests/arithmetic_result_type_protocol_e2e_test.py", "tests/arithmetic_sqlstate_contract_test.cpp"],
+      "verification": [
+        "Compare decimal and integer shifts and signed differences across the full position range with PostgreSQL 18.6.",
+        "Verify parameter inference, result types, binary protocol, and stored values after crash recovery.",
+        "Compare position subtraction to pg_wal_lsn_diff over the same ordered rows and time the same shift query against PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 report the durable WAL boundary and reuse syncs within a segment",
       "gap_ids": ["WAL-02", "FUNC-01", "TXN-11"],
       "status": "partial",

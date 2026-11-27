@@ -10,6 +10,7 @@
 #include "catalog/declared_type.h"
 #include "common/DbError.h"
 #include "common/OidInput.h"
+#include "common/PgLsnCodec.h"
 #include "common/SqlTrivia.h"
 #include "expression/common_type.h"
 #include "expression/equality_type.h"
@@ -1268,6 +1269,24 @@ public:
                (unknownMetadata(binary->left.get()) || unknownMetadata(binary->right.get())) &&
                (binary->op=="+" || binary->op=="-" || binary->op=="*" || binary->op=="/" || binary->op=="%" || binary->op=="^"))
                 throw DbError("42725","operator is not unique: unknown "+binary->op+" unknown");
+            const bool walOperand = left == "pg_lsn" || right == "pg_lsn" ||
+                left == "pg_catalog.pg_lsn" || right == "pg_catalog.pg_lsn";
+            if (const auto wal = walOperand ? arithmetic_detail::walPositionOperands(binary->op,
+                    arithmetic_detail::numericTypeName(left), arithmetic_detail::numericTypeName(right)) : std::nullopt) {
+                const auto coerce = [&](ExprPtr& operand, const std::string& from, const char* to) {
+                    if (common_type_detail::canonical(from) != "unknown") return;
+                    const auto* parameter = dynamic_cast<const ParameterExpr*>(operand.get());
+                    if (parameter && inferMetadataInput(operand.get(), to)) {
+                        result.walArithmeticParameters.insert(parameter->slot);
+                    } else {
+                        coerceCaseInput(operand, from, to);
+                    }
+                };
+                coerce(binary->left,left,wal->left);
+                coerce(binary->right,right,wal->right);
+                return declaredType(std::string_view(wal->result) == "pg_lsn"
+                    ? "pg_catalog.pg_lsn" : wal->result,binary);
+            }
             if(const auto type=arithmetic_detail::resultType(binary->op,left,right)) {
                 if(common_type_detail::canonical(left)=="unknown")inferMetadataInput(binary->left.get(),right);
                 if(common_type_detail::canonical(right)=="unknown")inferMetadataInput(binary->right.get(),left);
@@ -2792,7 +2811,13 @@ public:
                     }
                     const auto domains = arrayDomainInputs(modifierInputs);
                     const auto common = selectCommonType(domains ? domains->baseTypes : types, "VALUES");
-                    auto descriptor=metadata.declaredType?metadata.declaredType(common):QueryOutputColumn{"",common};
+                    const bool builtinWalPosition = common == "pg_lsn" &&
+                        std::any_of(modifierInputs.begin(), modifierInputs.end(), [&](const auto& input) {
+                            return expressionTypeOid(input.second) == pg_lsn::oid;
+                        });
+                    const std::string declaration = builtinWalPosition ? "pg_catalog.pg_lsn" : common;
+                    auto descriptor = metadata.declaredType ? metadata.declaredType(declaration)
+                                                           : QueryOutputColumn{"",common};
                     descriptor.name="column"+std::to_string(column+1);
                     descriptor.typeMod=commonModifier(modifierInputs,common);
                     if (domains && domains->commonDomain) {
@@ -2800,7 +2825,9 @@ public:
                         descriptor.typeMetadata = domains->commonDomain;
                     } else {
                         for(size_t row=0;row<inputs.size();++row)
-                            coerceCaseInput(select->valuesRows[row][column],inputs[row][column],common,
+                            coerceCaseInput(select->valuesRows[row][column],inputs[row][column],
+                                builtinWalPosition && common_type_detail::canonical(inputs[row][column]) == "unknown"
+                                    ? declaration : common,
                                 {}, domains && domains->isDomain[row]);
                     }
                     columns.push_back(std::move(descriptor));

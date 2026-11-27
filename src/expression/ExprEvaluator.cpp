@@ -3159,9 +3159,62 @@ static double parseDoubleCastValue(const ExprValue& value);
 template <typename Floating>
 static std::string formatFloatingCastValue(Floating value);
 
+// Shift by decimal bytes without rounding the offset before adding it.
+// Return no value for spellings that require the NUMERIC input parser.
+static std::optional<uint64_t> shiftWalDecimal(uint64_t position, std::string_view bytes,
+                                               bool subtract) {
+    if (bytes.empty()) return std::nullopt;
+    const bool negative = bytes.front() == '-';
+    if (negative || bytes.front() == '+') bytes.remove_prefix(1);
+    if (bytes.empty()) return std::nullopt;
+    const auto point = bytes.find('.');
+    const auto whole = bytes.substr(0, point);
+    uint64_t magnitude = 0;
+    const auto parsed = std::from_chars(whole.data(), whole.data() + whole.size(), magnitude);
+    if (parsed.ptr != whole.end() || parsed.ec == std::errc::invalid_argument) return std::nullopt;
+    const auto fraction = point == std::string_view::npos ? std::string_view{} : bytes.substr(point + 1);
+    if (!std::all_of(fraction.begin(), fraction.end(), [](char ch) { return ch >= '0' && ch <= '9'; }))
+        return std::nullopt;
+    const bool atLeastHalf = !fraction.empty() && fraction.front() >= '5';
+    const bool down = negative != subtract;
+    const auto room = down ? position : std::numeric_limits<uint64_t>::max() - position;
+    if (parsed.ec == std::errc::result_out_of_range || magnitude > room ||
+        (atLeastHalf && magnitude == room)) throw DbError("22023", "pg_lsn out of range");
+    if (!down) return position + magnitude + atLeastHalf;
+    const bool moreThanHalf = atLeastHalf && (fraction.front() > '5' ||
+        fraction.find_first_not_of('0', 1) != std::string_view::npos);
+    return position - magnitude - moreThanHalf;
+}
+
+static uint64_t shiftWalPosition(uint64_t position, const std::string& bytes, bool subtract) {
+    if (const auto result = shiftWalDecimal(position, bytes, subtract)) return *result;
+    try {
+        const Numeric offset(bytes);
+        if (offset.isNaN()) throw DbError("0A000", subtract ? "cannot subtract NaN from pg_lsn"
+                                                            : "cannot add NaN to pg_lsn");
+        if (offset.isInfinite()) throw DbError("0A000", "cannot convert infinity to pg_lsn");
+        return shiftWalDecimal(position, offset.toString(), subtract).value();
+    } catch (const NumericRangeError&) {
+        throw DbError("22003", "numeric value out of range");
+    } catch (const std::invalid_argument&) {
+        throw DbError("22P02", "invalid input syntax for type numeric: \"" + bytes + "\"");
+    }
+}
+
 ExprValue ExprEvaluator::applyArithmetic(const std::string& op,
                                          const ExprValue& l,
                                          const ExprValue& r) {
+    if (l.typeName == "pg_lsn" || r.typeName == "pg_lsn") {
+        const auto wal = arithmetic_detail::walPositionOperands(op,
+            arithmetic_detail::numericTypeName(l.typeName), arithmetic_detail::numericTypeName(r.typeName));
+        if (l.isNull || r.isNull) return ExprValue(wal->result, "", true);
+        if (op == "-" && std::string_view(wal->right) == "pg_catalog.pg_lsn")
+            return ExprValue("numeric", pg_lsn::difference(pg_lsn::require(l.value), pg_lsn::require(r.value)));
+        const bool positionOnLeft = l.typeName == "pg_lsn";
+        const auto position = pg_lsn::require(positionOnLeft ? l.value : r.value);
+        const auto result = shiftWalPosition(position, positionOnLeft ? r.value : l.value, op == "-");
+        return ExprValue("pg_lsn", pg_lsn::format(result));
+    }
     const auto integerWidth = arithmetic_detail::integerWidth;
     const int leftIntegerWidth = integerWidth(l.typeName);
     const int rightIntegerWidth = integerWidth(r.typeName);
@@ -4234,7 +4287,25 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
 
     // Arithmetic
     static const std::set<std::string> arithOps = {"+", "-", "*", "/", "%", "^"};
-    if (arithOps.count(op)) return applyArithmetic(op, l, r);
+    if (arithOps.count(op)) {
+        if (lsnComparison) {
+            const auto unknownLiteral = [](const Expr* expression, const ExprValue& value) {
+                const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
+                return literal && !literal->preparedSubquery && literal->typeName.empty() &&
+                    !literal->analyzedPrimitiveConstant && (value.isNull || isQuotedString(literal->value));
+            };
+            const bool unknownLeft = unknownLiteral(e->left.get(), l);
+            const bool unknownRight = unknownLiteral(e->right.get(), r);
+            if (unknownLeft || unknownRight) {
+                const auto wal = arithmetic_detail::walPositionOperands(op,
+                    unknownLeft ? "unknown" : arithmetic_detail::numericTypeName(l.typeName),
+                    unknownRight ? "unknown" : arithmetic_detail::numericTypeName(r.typeName));
+                if (unknownLeft) l = evalCast(nullptr, ctx, l, wal->left);
+                if (unknownRight) r = evalCast(nullptr, ctx, r, wal->right);
+            }
+        }
+        return applyArithmetic(op, l, r);
+    }
 
     // String concatenation; SQL arrays concatenate as arrays (PG ||).
     if (op == "||") {

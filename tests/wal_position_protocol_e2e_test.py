@@ -189,11 +189,100 @@ def flush_under_user_role(wire):
     wire.command("RESET ROLE", "RESET")
 
 
+def wal_position_arithmetic(wire):
+    maximum = "FFFFFFFF/FFFFFFFF"
+    for expression, result, oid in (
+        ("'0/FFFFFF'::pg_lsn + 1", "0/1000000", PG_LSN),
+        ("1::smallint + '0/FFFFFFFF'::pg_lsn", "1/0", PG_LSN),
+        ("'1/0'::pg_lsn - 1::bigint", "0/FFFFFFFF", PG_LSN),
+        ("'0/0'::pg_lsn + 18446744073709551615", maximum, PG_LSN),
+        (f"'{maximum}'::pg_lsn - 18446744073709551615", "0/0", PG_LSN),
+        (f"'0/0'::pg_lsn - '{maximum}'::pg_lsn", str(-MAX_LSN), NUMERIC),
+        (f"'{maximum}'::pg_lsn - '0/0'", str(MAX_LSN), NUMERIC),
+        ("'0/1' - '1/0'::pg_lsn", "-4294967295", NUMERIC),
+        ("'2' + '0/1'::pg_lsn", "0/3", PG_LSN),
+        ("'0/1'::pg_lsn + '2'", "0/3", PG_LSN),
+        ("'0/1'::pg_lsn - 0.5", "0/1", PG_LSN),
+        ("'0/1'::pg_lsn - 0.5000000000000000000001", "0/0", PG_LSN),
+        ("'0/0'::pg_lsn - 0.49", "0/0", PG_LSN),
+        (f"'{maximum}'::pg_lsn + 0.49", maximum, PG_LSN),
+        ("'0/0'::pg_lsn + '4.294967296e9'", "1/0", PG_LSN),
+        ("NULL::pg_lsn + 1", None, PG_LSN),
+        ("NULL::pg_lsn - NULL", None, NUMERIC),
+        ("CASE WHEN false THEN '0/0'::pg_lsn - 1 ELSE '0/F'::pg_lsn END", "0/F", PG_LSN),
+    ):
+        wire.query(f"SELECT {expression} AS v", rows=[(result,)], fields=[("v", oid)])
+    for expression, state in (
+        ("'0/0'::pg_lsn - 1", "22023"),
+        ("'0/0'::pg_lsn + '-0.5'", "22023"),
+        (f"'{maximum}'::pg_lsn + 0.5", "22023"),
+        ("'0/0'::pg_lsn + 18446744073709551616", "22023"),
+        ("'0/0'::pg_lsn + 'Infinity'", "0A000"),
+        ("'0/0'::pg_lsn - 'NaN'::numeric", "0A000"),
+        ("'1/0'::pg_lsn - '1'", "22P02"),
+        ("NULL::pg_lsn + 'bad'", "22P02"),
+        ("'bad' - NULL::pg_lsn", "22P02"),
+        ("1 - '0/F'::pg_lsn", "42883"),
+        ("'0/F'::pg_lsn + '0/F'::pg_lsn", "42883"),
+        ("'0/F'::pg_lsn * 2", "42883"),
+        ("'0/F'::pg_lsn + 1::real", "42883"),
+        ("NULL::pg_lsn + '1'::varchar", "42883"),
+    ):
+        wire.query(f"SELECT {expression} AS v", tag=None, state=state)
+
+    sql = "SELECT $1 + 1 AS v"
+    frames = bind_positions(wire, sql, (struct.pack("!Q", 0xffffffff),))
+    assert [kind for kind, _ in frames] == [b"1", b"2", b"T", b"D", b"C", b"Z"], frames
+    assert wire.client.row_description_fields(frames) == [(b"v", 0, 0, PG_LSN, 8, -1, 1)]
+    assert wire.client.data_row_values(frames) == [[struct.pack("!Q", 1 << 32)]]
+    sql = "SELECT $1 - $2 AS v"
+    frames = wire.exchange(wire.parse(sql, oids=(PG_LSN, NUMERIC)) +
+                           wire.bind(arguments=(b"1/0", b"1")) + wire.describe_portal() +
+                           wire.execute() + wire.packet(b"S"))
+    wire.check(sql, frames, rows=[("0/FFFFFFFF",)], fields=[("v", PG_LSN)])
+
+    for sql, oids, inferred, arguments, value, output in (
+        ("SELECT '0/F'::pg_lsn + $1 AS v", (), (NUMERIC,), (b"2.5",), "0/12", PG_LSN),
+        ("SELECT $1 - '1/0'::pg_lsn AS v", (), (PG_LSN,), (b"0/1",), "-4294967295", NUMERIC),
+        ("SELECT $1 - $2 AS v", (PG_LSN, 0), (PG_LSN, PG_LSN), (b"1/0", b"0/F"), "4294967281", NUMERIC),
+    ):
+        messages = wire.exchange(wire.parse(sql, oids=oids) + wire.packet(b"D", b"S\0") + wire.packet(b"S"))
+        assert [kind for kind, _ in messages] == [b"1", b"t", b"T", b"Z"], messages
+        assert messages[1] == (b"t", struct.pack(f"!H{len(inferred)}I", len(inferred), *inferred))
+        assert wire.client.row_description_fields(messages)[0][3] == output, messages
+        bound = wire.exchange(wire.bind(arguments=arguments) + wire.describe_portal() +
+                              wire.execute() + wire.packet(b"S"))
+        wire.check(sql, bound, rows=[(value,)], fields=[("v", output)])
+
+    wire.command("CREATE TABLE lsn_arithmetic(id int PRIMARY KEY, p pg_lsn, bytes numeric)", "CREATE TABLE")
+    wire.command("INSERT INTO lsn_arithmetic VALUES (1,'0/FFFFFFFF',1), (2,NULL,0), (3,'0/0',-1)",
+                 "INSERT 0 3")
+    stored = "SELECT id, p + bytes AS shifted FROM lsn_arithmetic WHERE id < 3 ORDER BY id"
+    wire.query(stored, rows=[("1", "1/0"), ("2", None)], tag="SELECT 2", fields=[("id", 23), ("shifted", PG_LSN)])
+    wire.query("SELECT p + bytes AS shifted FROM lsn_arithmetic WHERE false",
+               rows=[], tag="SELECT 0", fields=[("shifted", PG_LSN)])
+    wire.query("WITH moved AS (SELECT p + bytes AS pos FROM lsn_arithmetic WHERE id = 1) "
+               "SELECT pos - '0/FFFFFFFF'::pg_lsn AS d FROM moved",
+               rows=[("1",)], fields=[("d", NUMERIC)])
+    wire.query("SELECT v FROM (VALUES ('0/A'::pg_lsn + 1), ('0/1'::pg_lsn - 0.51)) AS rows(v) ORDER BY v",
+               rows=[("0/0",), ("0/B",)], tag="SELECT 2", fields=[("v", PG_LSN)])
+    wire.query("UPDATE lsn_arithmetic SET p = p + bytes WHERE id = 1 RETURNING p",
+               rows=[("1/0",)], tag="UPDATE 1", fields=[("p", PG_LSN)])
+    wire.query("UPDATE lsn_arithmetic SET p = p + bytes WHERE id = 3", tag=None, state="22023")
+    wire.query("SELECT p FROM lsn_arithmetic WHERE id = 3", rows=[("0/0",)], fields=[("p", PG_LSN)])
+    sql = "SELECT p + $1 AS v FROM lsn_arithmetic WHERE id = 1"
+    frames = wire.exchange(wire.parse(sql) + wire.bind(arguments=(b"1",)) +
+                           wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+    wire.check(sql, frames, rows=[("1/1",)], fields=[("v", PG_LSN)])
+
+
 def resolved_input_type(wire):
     wire.command("CREATE DOMAIN public.pg_lsn AS text CHECK (VALUE = 'custom')",
                  "CREATE DOMAIN")
     wire.command("SET search_path TO public, pg_catalog", "SET")
     wire.query("SELECT 'custom'::pg_lsn::text AS v", rows=[("custom",)], fields=[("v", 25)])
+    wire.query("VALUES ('0/f'), ('0/F'::pg_catalog.pg_lsn + 1)", rows=[("0/F",), ("0/10",)],
+               tag="SELECT 2", fields=[("column1", PG_LSN)])
 
     unqualified = "SELECT pg_wal_lsn_diff('1/0', '0/FFFFFFFF') AS v"
     qualified = "SELECT pg_catalog.pg_wal_lsn_diff('1/0', '0/FFFFFFFF') AS v"
@@ -566,6 +655,7 @@ def main():
         reconnected = Wire(client, server["sock"])
         assert read_position(reconnected) == active_wal_end(server["dir"])
         flush_under_user_role(reconnected)
+        wal_position_arithmetic(reconnected)
         typed_routines(reconnected)
         create_sort_table(reconnected)
         ordered_positions(reconnected)

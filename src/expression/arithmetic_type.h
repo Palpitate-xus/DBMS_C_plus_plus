@@ -22,6 +22,7 @@ inline std::string numericTypeName(std::string type) {
     if (type == "int8" || type == "bigserial") return "bigint";
     if (type == "float" || type == "float4") return "real";
     if (type == "double" || type == "float8") return "double precision";
+    if (type == "pg_catalog.pg_lsn") return "pg_lsn";
     if (type == "decimal" || type.rfind("decimal(", 0) == 0 ||
         type.rfind("numeric(", 0) == 0) return "numeric";
     return type;
@@ -46,6 +47,31 @@ inline const char* integerTypeName(int width) {
     return width == 1 ? "smallint" : width == 3 ? "bigint" : "integer";
 }
 
+struct WalPositionOperands {
+    const char* left;
+    const char* right;
+    const char* result;
+};
+
+inline std::optional<WalPositionOperands> walPositionOperands(
+    const std::string& operation, const std::string& left, const std::string& right) {
+    if (left != "pg_lsn" && right != "pg_lsn") return std::nullopt;
+    if (operation != "+" && operation != "-" && operation != "*" &&
+        operation != "/" && operation != "%" && operation != "^") return std::nullopt;
+    const auto unknown = [](const std::string& type) { return type.empty() || type == "unknown"; };
+    const auto byteCount = [&](const std::string& type) {
+        return unknown(type) || type == "numeric" || integerWidth(type) != 0;
+    };
+    if (operation == "-" && ((left == "pg_lsn" && right == "pg_lsn") ||
+        (left == "pg_lsn" && unknown(right)) || (unknown(left) && right == "pg_lsn")))
+        return WalPositionOperands{"pg_catalog.pg_lsn", "pg_catalog.pg_lsn", "numeric"};
+    if ((operation == "+" || operation == "-") && left == "pg_lsn" && byteCount(right))
+        return WalPositionOperands{"pg_catalog.pg_lsn", "numeric", "pg_lsn"};
+    if (operation == "+" && right == "pg_lsn" && byteCount(left))
+        return WalPositionOperands{"numeric", "pg_catalog.pg_lsn", "pg_lsn"};
+    throw DbError("42883", "operator does not exist: " + left + " " + operation + " " + right);
+}
+
 inline std::optional<std::string> resultType(
     const std::string& operation, std::string left, std::string right,
     bool evaluatorUnknownStringMarker = false) {
@@ -54,6 +80,7 @@ inline std::optional<std::string> resultType(
         return std::nullopt;
     left = numericTypeName(std::move(left));
     right = numericTypeName(std::move(right));
+    if (const auto wal = walPositionOperands(operation, left, right)) return wal->result;
     const auto temporalName = [](std::string type) {
         if (type == "timestamp without time zone" || type == "datetime")
             return std::string("timestamp");

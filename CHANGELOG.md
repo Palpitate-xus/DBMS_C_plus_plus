@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以按字节计算日志位置</summary>
+
+用 SQL 可以算出两个日志位置相差多少字节，也可以从一个位置向前或向后移动指定字节数。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#按字节计算日志位置) · [测试报告](docs/test-report.md#wal-position-arithmetic-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-arithmetic-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以查看日志已保存到磁盘的位置</summary>
 
 用 SQL 就能分别查看日志写到了哪里，以及哪部分已经确认保存到磁盘。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>意外退出后，重启更快了</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 意外退出后，重启更快了
 
 重启恢复数据时，数据库会接着读已经打开的日志文件，减少反复打开文件的时间。
 
-2026-11-27 · [测试报告](docs/test-report.md#wal-recovery-reader-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-recovery-reader-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#wal-recovery-reader-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-recovery-reader-cost-20261127)
 
 ## 2026-11-27 · 保存和读取修改记录时少一步
 

@@ -3151,6 +3151,16 @@ $$;
 
 如果库里有同名的自定义类型，可以在声明或转换中写全名 `pg_catalog.pg_lsn`。 [函数与客户端测试](test-report.md#wal-routine-types-20261127)
 
+### 按字节计算日志位置
+
+```sql
+SELECT '0/FFFFFFFF'::pg_lsn + 1;                 -- 1/0
+SELECT '1/0'::pg_lsn - 1;                        -- 0/FFFFFFFF
+SELECT '1/0'::pg_lsn - '0/FFFFFFFF'::pg_lsn;      -- 1
+```
+
+两个日志位置相减得到带正负号的字节差，类型为 `numeric`。加减指定字节数会返回一个新的 `pg_lsn`。字节数带小数时，先计算位置，再四舍五入到整字节。结果超出 `0/0` 至 `FFFFFFFF/FFFFFFFF` 时返回错误。[测试报告](test-report.md#wal-position-arithmetic-20261127)
+
 ### 按日志位置排序
 
 把记录下来的位置存到 `pg_lsn` 列，就可以用 `ORDER BY` 按位置的大小排序。例如，下面的查询先显示 `0/F`，再显示 `0/10`。

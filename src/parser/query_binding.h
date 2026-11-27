@@ -127,6 +127,8 @@ struct PreparedQuery {
     StmtPtr ast;
     std::vector<ExprValue> parameters;
     std::vector<Use> uses;
+    // Slots whose wire declarations were inferred from a pg_lsn operator.
+    std::set<size_t> walArithmeticParameters;
     std::vector<std::pair<size_t, std::string>> projectionAliases;
     QueryRowDescriptor output;
     // Source pointers belong to ast; their identities survive AST ownership
