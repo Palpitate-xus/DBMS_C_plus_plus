@@ -1,27 +1,27 @@
 # 更新日志
 
 <details>
-<summary>批量合并时，按编号找记录</summary>
+<summary>按编号合并数据更快</summary>
 
-例如按商品编号更新库存时，数据库可以先找出编号相同的记录，再检查其他条件，省去逐条比较。
+比如批量更新库存时，数据库可以先找出整数编号相同的商品，再检查其他条件，减少逐条比较的次数。
 
 2026-11-27 · [使用方法](docs/MANUAL.md#merge) · [测试报告](docs/test-report.md#merge-integer-candidates-20261127) · [性能报告](docs/performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)
 
 </details>
 
 <details>
-<summary>合并数据时，可以直接写出来源记录</summary>
+<summary>几笔库存变动可以直接写进一条命令</summary>
 
-例如收到两笔库存变动，可以把商品编号和新数量直接写进一条 MERGE 命令，用它更新已有商品并添加新商品。
+把商品编号和新数量直接写进 `MERGE` 命令，就能更新已有商品，也能添加新商品。
 
 2026-11-27 · [使用方法](docs/MANUAL.md#merge) · [测试报告](docs/test-report.md#merge-values-20261127) · [性能报告](docs/performance-report-2026-10-30.md#merge-values-cost-20261127)
 
 </details>
 
 <details>
-<summary>批量写入时，少重复读取表结构</summary>
+<summary>一次写入多行数据更快</summary>
 
-一次导入多笔订单时，数据库可以沿用已经读取的列定义。每行仍按表的规则填入默认值并检查数据。
+比如一次导入多笔订单时，数据库可以共用已经读到的表结构，同时照常检查每笔订单并补上默认值。
 
 2026-11-27 · [使用方法](docs/MANUAL.md#插入) · [测试报告](docs/test-report.md#batch-insert-schema-20261127) · [性能报告](docs/performance-report-2026-10-30.md#batch-insert-schema-cost-20261127)
 
