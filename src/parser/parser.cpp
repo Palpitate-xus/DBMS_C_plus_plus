@@ -6,6 +6,7 @@
 #include "common/DbError.h"
 #include "common/IntegerTextCodec.h"
 #include "common/TimeoutSetting.h"
+#include "types/numeric.h"
 #include "expression/sql_value.h"
 #include "utils/interval_type.h"
 #include <charconv>
@@ -706,6 +707,17 @@ static std::string toUpper(const std::string& s) {
     return r;
 }
 
+static bool isDecimalSeparator(const std::string& text, size_t position) {
+    return text[position] == '_' && position > 0 && position + 1 < text.size() &&
+        std::isdigit(static_cast<unsigned char>(text[position - 1])) &&
+        std::isdigit(static_cast<unsigned char>(text[position + 1]));
+}
+
+static bool hasRadixPrefix(std::string_view token) {
+    return token.size() >= 2 && token.front() == '0' &&
+        std::string_view("xXoObB").find(token[1]) != std::string_view::npos;
+}
+
 static bool isDecimalMantissaToken(const std::string& s) {
     if (s.empty()) return false;
     size_t i = 0;
@@ -713,6 +725,7 @@ static bool isDecimalMantissaToken(const std::string& s) {
     bool hasDigit = false, hasDot = false;
     for (; i < s.size(); ++i) {
         if (std::isdigit(static_cast<unsigned char>(s[i]))) { hasDigit = true; continue; }
+        if (isDecimalSeparator(s, i)) continue;
         if (s[i] == '.') {
             if (hasDot) return false;
             hasDot = true;
@@ -744,7 +757,7 @@ static bool isNumericToken(const std::string& s) {
     if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
     if (pos == s.size()) return false;
     for (; pos < s.size(); ++pos) {
-        if (!std::isdigit(static_cast<unsigned char>(s[pos]))) return false;
+        if (!std::isdigit(static_cast<unsigned char>(s[pos])) && !isDecimalSeparator(s, pos)) return false;
     }
     return true;
 }
@@ -1133,7 +1146,7 @@ std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::st
                  std::isdigit(static_cast<unsigned char>(sql[i + 1])) ||
                  sql[i + 1] == 'e' || sql[i + 1] == 'E' ||
                  terminatesTrailingDecimal(sql[i + 1]));
-            if (startsLeadingDecimal || continuesDecimal) {
+            if (startsLeadingDecimal || continuesDecimal || (c == '.' && hasRadixPrefix(cur))) {
                 if (cur.empty()) curBegin = i;
                 cur += c;
                 continue;
@@ -2840,7 +2853,7 @@ static ExprPtr parseArrayConstructorContents(const std::vector<std::string>& tok
         if (tokens[pos] == "[") {
             element = parseArrayConstructorContents(tokens, pos);
         } else if (pos + 1 < tokens.size() && (tokens[pos + 1] == "," || tokens[pos + 1] == "]") &&
-                   isNumericToken(tokens[pos])) {
+                   tokens[pos].find('_') == std::string::npos && isNumericToken(tokens[pos])) {
             // The delimiter completes this literal; no operator can bind to it.
             auto literal = std::make_unique<LiteralExpr>();
             literal->value = tokens[pos];
@@ -3268,9 +3281,36 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
         return parameter;
     }
 
+    // Normalize the numeric token's value while its AST span continues to
+    // refer to the complete original spelling in the SQL source.
+    const bool startsNumeric = !first.empty() &&
+        (std::isdigit(static_cast<unsigned char>(first.front())) ||
+         (first.front() == '.' && first.size() > 1 && std::isdigit(static_cast<unsigned char>(first[1]))));
+    if (startsNumeric) {
+        if (hasRadixPrefix(first)) {
+            const auto integer = parsePostgresIntegerText(first, 64);
+            if (integer.error == IntegerTextError::None) {
+                first = std::to_string(integer.value);
+            } else {
+                try { first = Numeric(first).toString(); }
+                catch (const NumericRangeError&) { throw DbError("22003", "numeric value out of range"); }
+                catch (const std::invalid_argument&) { throw DbError("42601", "invalid non-decimal integer literal"); }
+            }
+        } else {
+            if (!isNumericToken(first)) throw DbError("42601", "trailing junk after numeric literal");
+            if (first.find('_') != std::string::npos)
+                first.erase(std::remove(first.begin(), first.end(), '_'), first.end());
+            if (first.size() > 1 && first.front() == '0' &&
+                std::isdigit(static_cast<unsigned char>(first[1]))) {
+                size_t significant = std::min(first.find_first_not_of('0'), first.size());
+                if (significant == first.size() ||
+                    !std::isdigit(static_cast<unsigned char>(first[significant]))) --significant;
+                first.erase(0, significant);
+            }
+        }
+    }
     // Literals: quoted strings, numbers, and boolean/null constants.
-    if (isStringLiteralToken(first) || isBitStringLiteralToken(first) ||
-        isNumericToken(first)) {
+    if (startsNumeric || isStringLiteralToken(first) || isBitStringLiteralToken(first)) {
         auto lit = std::make_unique<LiteralExpr>();
         lit->value = first;
         return lit;

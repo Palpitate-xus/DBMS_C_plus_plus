@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 support grouped digits and radix prefixes in SQL and numeric text input",
+      "gap_ids": ["TYPE-01", "TYPE-21"],
+      "status": "partial",
+      "evidence": ["src/types/numeric.cpp", "src/parser/parser.cpp", "src/expression/ExprEvaluator.cpp", "src/network/NetworkServer.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/numeric_test.cpp", "tests/scientific_numeric_literal_protocol_e2e_test.py", "tests/copy_protocol_e2e_test.py"],
+      "verification": [
+        "Compare numeric literals, text parameter values, type identifiers and conversion errors with PostgreSQL 18.6.",
+        "Check numeric COPY atomicity, rejected rows, and data read across old and new executables after process crashes.",
+        "Time parsing and serializing existing decimal inputs, prepared text parameters and text COPY with identical data."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 support arithmetic on PostgreSQL WAL positions",
       "gap_ids": ["TYPE-21"],
       "status": "partial",

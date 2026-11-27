@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 using dbms::Numeric;
@@ -153,6 +154,29 @@ static void test_nan_inf() {
     std::cout << "[NUMERIC] NaN/Inf OK" << std::endl;
 }
 
+static void test_input_spellings() {
+    for (const auto& [input, expected] : {
+             std::pair{"0x_1f", "31"}, std::pair{"0O7_5", "61"},
+             std::pair{" -0B_1_0_1 ", "-5"}, std::pair{"-0x0", "0"},
+             std::pair{"0x1_0000000000000000", "18446744073709551616"},
+             std::pair{"1_2.0_0e+0_1", "120.0"}, std::pair{".1_2e-0_2", "0.0012"},
+             std::pair{"0_0.0_0", "0.00"}}) {
+        assert(Numeric(input).toString() == expected);
+    }
+    for (const auto* invalid : {"0x", "0x_", "0b_2", "0o1_", "0x1_g", "0x1.0", "0x__a",
+                                "1__2", "_1", "1_.2", "1._2", "1e_2", "1e+_2"}) {
+        bool rejected = false;
+        try { (void)Numeric(invalid); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
+    bool limited = false;
+    try { (void)Numeric("0x" + std::string(Numeric::kMaxPrecision, 'F')); }
+    catch (const dbms::NumericRangeError&) { limited = true; }
+    assert(limited);
+    std::cout << "[NUMERIC] input spellings OK\n";
+}
+
 int main() {
     test_basic_io();
     test_addition();
@@ -162,6 +186,7 @@ int main() {
     test_comparison();
     test_scale_precision();
     test_nan_inf();
+    test_input_spellings();
     std::cout << "[NUMERIC] all passed" << std::endl;
     return 0;
 }

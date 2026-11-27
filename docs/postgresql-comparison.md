@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 数字分隔符和进制前缀
+
+PostgreSQL 18 在 SQL 数字中接受分隔数字的下划线，以及 `0x`、`0o` 和 `0b` 三种整数前缀。它的 `numeric` 文本解析也能读取这些写法。SQLite 在 SQL 字面量中接受分隔符和十六进制整数，运行时转换十六进制文本遵循另外的规则。DuckDB 也支持下划线分隔，并提供十六进制和二进制文本转整数。 [PostgreSQL SQL 文档](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-CONSTANTS-NUMERIC) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c) · [SQLite SQL 文档](https://www.sqlite.org/lang_expr.html#literal_values_constants) · [DuckDB SQL 文档](https://www.duckdb.org/docs/current/sql/data_types/literal_types)
+
+本项目按 PostgreSQL 18.6 的规则读取普通 SQL 数字和 `numeric` 文本。55 个查询和传参样例中，有 54 个的值、类型和错误码相同。剩下一例是文本参数 `1e1000`，结果需要 1001 位十进制数字，超过本项目的 1000 位上限。 [测试报告](test-report.md#numeric-spelling-20261127) · [性能报告](performance-report-2026-10-30.md#numeric-input-cost-20261127)
+
 ## 2026-11-27 · 按字节计算日志位置
 
 PostgreSQL 18.6 使用无符号 64 位的 `pg_lsn` 表示日志位置。两个位置相减得到精确字节差，位置与字节数加减先用十进制计算，再将结果舍入为整字节。SQLite 的十进制扩展在文本上提供精确计算。DuckDB 的定点小数使用不同宽度的整数进行精确加减。本项目直接用整数处理无小数的字节数。有小数时，也按十进制确定舍入方向，以保留最大日志位置附近的精度。[PostgreSQL 运算实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/pg_lsn.c#L207) · [SQLite 十进制扩展](https://www.sqlite.org/floatingpoint.html#the_decimal_c_extension) · [DuckDB 数值类型](https://duckdb.org/docs/current/sql/data_types/numeric#arithmetic-and-internal-representation)
 
-支持 `pg_lsn - pg_lsn`、`pg_lsn + numeric`、`numeric + pg_lsn` 和 `pg_lsn - numeric`。直接把 `pg_lsn` 转成数值时，部分错误码仍有差异。带进制前缀或下划线的数字文本也有差异。[测试报告](test-report.md#wal-position-arithmetic-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-arithmetic-cost-20261127)
+支持 `pg_lsn - pg_lsn`、`pg_lsn + numeric`、`numeric + pg_lsn` 和 `pg_lsn - numeric`。直接把 `pg_lsn` 转成数值时，部分错误码仍有差异。[测试报告](test-report.md#wal-position-arithmetic-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-arithmetic-cost-20261127)
 
 ## 2026-11-27 · 记录日志已同步的位置
 

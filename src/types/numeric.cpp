@@ -7,6 +7,7 @@
 #include <limits>
 #include <iomanip>
 #include <sstream>
+#include <string_view>
 
 namespace dbms {
 
@@ -15,6 +16,45 @@ namespace {
 bool isAllZero(const std::vector<uint8_t>& d) {
     for (auto v : d) if (v != 0) return false;
     return true;
+}
+
+bool decimalDigit(char ch) { return ch >= '0' && ch <= '9'; }
+
+bool betweenDecimalDigits(std::string_view text, size_t position) {
+    return position != 0 && position + 1 < text.size() &&
+        decimalDigit(text[position - 1]) && decimalDigit(text[position + 1]);
+}
+
+std::vector<uint8_t> readRadixInteger(std::string_view input, int base) {
+    const auto digit = [base](char ch) {
+        const int value = decimalDigit(ch) ? ch - '0'
+            : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+            : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : base;
+        return value < base ? value : -1;
+    };
+    if (input.empty()) throw std::invalid_argument("invalid numeric: no radix digits");
+    // Least significant digit first while accumulating, so a carry can be
+    // appended without moving all existing decimal digits.
+    std::vector<uint8_t> decimal{0};
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '_' && i + 1 < input.size() && digit(input[i + 1]) >= 0) continue;
+        int carry = digit(input[i]);
+        if (carry < 0) throw std::invalid_argument("invalid numeric radix digit");
+        if (decimal.size() > Numeric::kMaxPrecision) continue;
+        for (auto& place : decimal) {
+            const int product = place * base + carry;
+            place = static_cast<uint8_t>(product % 10);
+            carry = product / 10;
+        }
+        while (carry != 0) {
+            decimal.push_back(static_cast<uint8_t>(carry % 10));
+            carry /= 10;
+        }
+    }
+    if (decimal.size() > Numeric::kMaxPrecision)
+        throw NumericRangeError("numeric precision exceeds maximum");
+    std::reverse(decimal.begin(), decimal.end());
+    return decimal;
 }
 
 void stripLeadingZeros(std::vector<uint8_t>& d) {
@@ -214,19 +254,9 @@ Numeric Numeric::fromString(const std::string& s) {
         --end;
     }
     if (begin == end) throw std::invalid_argument("invalid numeric: empty");
-    const std::string str = s.substr(begin, end - begin);
-    std::string keyword = str;
-    std::transform(keyword.begin(), keyword.end(), keyword.begin(),
-                   [](unsigned char ch) {
-                       return static_cast<char>(std::tolower(ch));
-                   });
-    if (keyword == "nan") return nan();
-    if (keyword == "infinity" || keyword == "inf" ||
-        keyword == "+infinity" || keyword == "+inf")
-        return infinity(1);
-    if (keyword == "-infinity" || keyword == "-inf") return infinity(-1);
+    const auto str = std::string_view(s).substr(begin, end - begin);
 
-    Numeric n;
+    Numeric n(false, false, 1);
     size_t pos = 0;
     if (str[pos] == '+') {
         ++pos;
@@ -234,9 +264,26 @@ Numeric Numeric::fromString(const std::string& s) {
         n.sign_ = -1;
         ++pos;
     }
+    if (pos < str.size() && std::isalpha(static_cast<unsigned char>(str[pos]))) {
+        std::string keyword(str.substr(pos));
+        std::transform(keyword.begin(), keyword.end(), keyword.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (pos == 0 && keyword == "nan") return nan();
+        if (keyword == "infinity" || keyword == "inf") return infinity(n.sign_);
+        throw std::invalid_argument("invalid numeric character");
+    }
+    if (pos + 1 < str.size() && str[pos] == '0') {
+        const char prefix = static_cast<char>(std::tolower(static_cast<unsigned char>(str[pos + 1])));
+        const int base = prefix == 'x' ? 16 : prefix == 'o' ? 8 : prefix == 'b' ? 2 : 0;
+        if (base != 0) {
+            n.digits_ = readRadixInteger(str.substr(pos + 2), base);
+            n.normalize();
+            return n;
+        }
+    }
 
-    std::string intPart;
-    std::string fracPart;
+    n.digits_.reserve(std::min<size_t>(kMaxPrecision, str.size() - pos));
+    size_t fractionDigits = 0;
     bool sawDot = false;
     bool sawDigit = false;
     bool sawExponent = false;
@@ -251,9 +298,12 @@ Numeric Numeric::fromString(const std::string& s) {
             sawExponent = true;
             ++pos;
             break;
-        } else if (ch >= '0' && ch <= '9') {
+        } else if (decimalDigit(ch)) {
             sawDigit = true;
-            if (sawDot) fracPart.push_back(ch); else intPart.push_back(ch);
+            if (sawDot) ++fractionDigits;
+            if (ch != '0' || !n.digits_.empty()) n.digits_.push_back(static_cast<uint8_t>(ch - '0'));
+        } else if (ch == '_' && betweenDecimalDigits(str, pos)) {
+            continue;
         } else {
             throw std::invalid_argument("invalid numeric character");
         }
@@ -275,7 +325,8 @@ Numeric Numeric::fromString(const std::string& s) {
         bool exponentDigit = false;
         for (; pos < str.size(); ++pos) {
             const char ch = str[pos];
-            if (ch < '0' || ch > '9')
+            if (ch == '_' && betweenDecimalDigits(str, pos)) continue;
+            if (!decimalDigit(ch))
                 throw std::invalid_argument("invalid numeric exponent");
             exponentDigit = true;
             const int digit = ch - '0';
@@ -290,25 +341,14 @@ Numeric Numeric::fromString(const std::string& s) {
         exponent = exponentSign > 0 ? magnitude : -magnitude;
     }
 
-    // Drop leading zeros from integer part.
-    size_t leading = 0;
-    while (leading + 1 < intPart.size() && intPart[leading] == '0') ++leading;
-    intPart = intPart.substr(leading);
-
-    n.digits_.reserve(intPart.size() + fracPart.size());
-    for (char ch : intPart) n.digits_.push_back(static_cast<uint8_t>(ch - '0'));
-    for (char ch : fracPart) n.digits_.push_back(static_cast<uint8_t>(ch - '0'));
-
-    stripLeadingZeros(n.digits_);
-
-    if (fracPart.size() > static_cast<size_t>(
+    if (fractionDigits > static_cast<size_t>(
                                   std::numeric_limits<int64_t>::max() -
                                   kMaxPrecision)) {
         throw NumericRangeError("numeric scale exceeds maximum");
     }
     const int64_t fractionalScale =
-        static_cast<int64_t>(fracPart.size());
-    if (isAllZero(n.digits_) && exponent >= fractionalScale) {
+        static_cast<int64_t>(fractionDigits);
+    if (n.digits_.empty() && exponent >= fractionalScale) {
         // Positive exponents cannot allocate significant digits for zero.
         n.scale_ = 0;
         n.normalize();

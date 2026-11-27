@@ -7,12 +7,70 @@ import socket
 import struct
 import sys
 
+from copy_protocol_e2e_test import begin_copy
+from session_setting_functions_protocol_e2e_test import Wire
+
 
 LITERALS = (
     '1e40', '1E40', '1e+40', '1e-40', '-1e40', '+1e40',
     '.5e2', '-.5E-2', '5.e1', '-5.E+1', '1.25e2', '1.250e-2',
     '0e0', '0E+40', '0e-40', '1e500', '1E-500', '9.999e+3', '9.999e-3',
 )
+
+
+def numeric_spelling_controls(client, sock):
+    wire = Wire(client, sock)
+    for expression, expected, oid in (
+        ("0x_1f", "31", 23), ("0O7_5", "61", 23), ("-0B_1_0_1", "-5", 23),
+        ("0x80000000", "2147483648", 20), ("-0x80000000", "-2147483648", 23),
+        ("-0x8000000000000000", "-9223372036854775808", 20),
+        ("0x1_0000000000000000", "18446744073709551616", 1700),
+        ("1_000", "1000", 23), ("0_1", "1", 23), ("1_2.3_4", "12.34", 1700),
+        (".1_2e-1_0", "0.000000000012", 1700), ("1_0.e+1_2", "10000000000000", 1700),
+        ("numeric '  -0X_FFFF  '", "-65535", 1700), ("numeric '1_2.0_0e+0_1'", "120.0", 1700),
+        ("ARRAY[0x11, 1_000]", "{17,1000}", 1007),
+        ("'{0x11,1_000}'::numeric[]", "{17,1000}", 1231),
+        ("'0/0'::pg_lsn + '0x20'", "0/20", 3220), ("'0/0'::pg_lsn + '1_000'", "0/3E8", 3220),
+    ):
+        wire.query(f"SELECT {expression} AS v", rows=[(expected,)], fields=[("v", oid)])
+
+    for expression, state in (
+        ("0x", "42601"), ("0x1.2", "42601"), ("0b_2", "42601"), ("0x1_g", "42601"),
+        ("1__2", "42601"), ("1_.2", "42601"), ("1e_2", "42601"), ("1e1__2", "42601"),
+        ("numeric '0x1.0'", "22P02"), ("numeric '1__2'", "22P02"),
+        ("CAST('0x1a' AS numeric(2,1))", "22003"),
+    ):
+        wire.query(f"SELECT {expression} AS v", state=state, tag=None)
+
+    sql = "SELECT $1 AS v"
+    for spelling, expected in ((b"0x20", "32"), (b"1_000", "1000"), (b"0b_111", "7"),
+                               (b"1_2.0_0e+0_1", "120.0"), (b"-0.0", "0.0"),
+                               (b"Infinity", "Infinity"), (b"NaN", "NaN"), (b"1__2", None), (b"0x", None)):
+        messages = wire.exchange(wire.parse(sql, oids=(1700,)) + wire.bind(arguments=(spelling,)) +
+                                 wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        if expected is None:
+            wire.check(sql, messages, tag=None, state="22P02")
+            assert [kind for kind, _ in messages] == [b"1", b"E", b"Z"], messages
+        else:
+            wire.check(sql, messages, rows=[(expected,)], fields=[("v", 1700)])
+
+    wire.command("CREATE TEMP TABLE numeric_spellings (id int PRIMARY KEY, n numeric(30,1))", "CREATE TABLE")
+    wire.command("INSERT INTO numeric_spellings VALUES (1,0x1f)", "INSERT 0 1")
+    sql = "COPY numeric_spellings FROM STDIN"
+    for options, data, tag, state in (
+        ("", b"2\t0x2a\n3\t1__2\n", None, "22P02"),
+        ("", b"2\t\n", None, "22P02"),
+        ("", b"2\t1e29\n", None, "22003"),
+        (" WITH (ON_ERROR ignore, LOG_VERBOSITY silent)",
+         b"2\t0x2a\n3\t1__2\n4\t1_2.0_0e+0_1\n5\t-0o7_5\n", "COPY 3", None),
+    ):
+        begin_copy(client, sock, sql + options, columns=2)
+        messages = wire.exchange(wire.packet(b"d", data) + wire.packet(b"c"))
+        wire.check(sql + options, messages, tag=tag, state=state)
+    wire.query("SELECT id,n FROM numeric_spellings ORDER BY id",
+               rows=[("1", "31.0"), ("2", "42.0"), ("4", "120.0"), ("5", "-61.0")],
+               tag="SELECT 4", fields=[("id", 23), ("n", 1700)])
+    print("[NUMERIC SPELLING PROTOCOL] SQL, text parameters, arrays and COPY passed", flush=True)
 
 
 def main():
@@ -133,6 +191,7 @@ def main():
         assert controls == 110, controls
         print('SCIENTIFIC_NUMERIC_COMPLETE', controls, 'FAILURES', len(failures), flush=True)
         assert not failures, failures
+        numeric_spelling_controls(client, sock)
     finally:
         if server:
             runner.stop_ours(server)

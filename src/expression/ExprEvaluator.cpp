@@ -2169,9 +2169,15 @@ ExprValue ExprEvaluator::evalLiteral(const LiteralExpr* e) const {
     }
 
     if (isNumericLiteral(raw)) {
-        if (raw.find('.') != std::string::npos ||
-            raw.find_first_of("eE") != std::string::npos)
-            return ExprValue("numeric", raw, false);
+        const bool scientific = raw.find_first_of("eE") != std::string::npos;
+        if (scientific || raw.front() == '.' || raw.back() == '.') {
+            try {
+                return ExprValue("numeric", Numeric(raw).toString(), false);
+            } catch (const NumericRangeError&) {
+                throw DbError("22003", "numeric value out of range");
+            }
+        }
+        if (raw.find('.') != std::string::npos) return ExprValue("numeric", raw, false);
         return ExprValue(ExprHelper::inferValuesResultType(raw), raw, false);
     }
 

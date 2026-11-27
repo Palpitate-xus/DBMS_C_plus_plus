@@ -32332,7 +32332,8 @@ DBStatus StorageEngine::insertInternal(
         return DBStatus::OK;
     };
 
-    const auto validateRowValue = [&](size_t i, bool enforceNotNull) -> DBStatus {
+    const auto validateRowValue = [&](size_t i, bool enforceNotNull,
+                                      bool preserveNumericError = false) -> DBStatus {
         const Column& col = tbl.cols[i];
         auto it = actualValues.find(col.dataName);
         const bool hasValue = it != actualValues.end();
@@ -32364,6 +32365,11 @@ DBStatus StorageEngine::insertInternal(
             return DBStatus::OK;
         }
         const bool arrayDomain = col.isArray && !col.domainName.empty();
+        if (preserveNumericError && hasValue && !isNullMarker &&
+            col.dataType == "numeric" && !arrayDomain) {
+            actualValues[col.dataName] = modifiedColumnInput(col, val);
+            return DBStatus::OK;
+        }
         if (hasValue && !isNullMarker && val.empty() &&
             !arrayDomain && !columnAcceptsEmptyValue(col)) {
             return DBStatus::INVALID_VALUE;
@@ -32678,7 +32684,7 @@ DBStatus StorageEngine::insertInternal(
                     }
                     value = std::to_string(parsed.value);
                 }
-                const auto status = validateRowValue(input.index, false);
+                const auto status = validateRowValue(input.index, false, true);
                 if (status != DBStatus::OK) return status;
                 if (col.dataType == "point" && !col.isArray && !value.empty()) {
                     std::string canonical;

@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以用下划线分隔数字</summary>
+
+写 SQL 或导入数值时，`1_000` 会按 1000 读取。也可以用十六进制写法，例如 `0x20` 等于 32。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#数字的几种写法) · [测试报告](docs/test-report.md#numeric-spelling-20261127) · [性能报告](docs/performance-report-2026-10-30.md#numeric-input-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以按字节计算日志位置</summary>
 
 用 SQL 可以算出两个日志位置相差多少字节，也可以从一个位置向前或向后移动指定字节数。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>启动时少读一遍日志</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 启动时少读一遍日志
 
 数据库启动时会检查日志是否完整，并记下最后一条记录，方便接着写入。现在读一遍就能完成这两件事。
 
-2026-11-27 · [测试报告](docs/test-report.md#wal-tail-scan-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-tail-scan-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#wal-tail-scan-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-tail-scan-cost-20261127)
 
 ## 2026-11-27 · 意外退出后，重启更快了
 

@@ -12,6 +12,7 @@
 #include "CopyQuery.h"
 #include "common/version.h"
 #include "common/DbError.h"
+#include "types/numeric.h"
 #include "common/CharacterColumn.h"
 #include "common/SqlTrivia.h"
 #include "common/SqlSyntax.h"
@@ -757,14 +758,6 @@ bool isNumericParameterType(uint32_t typeOid) {
     return typeOid == 700 || typeOid == 701 || typeOid == 1700;
 }
 
-bool isStrictNumeric(const std::string& value) {
-    if (value.empty()) return false;
-    char* end = nullptr;
-    errno = 0;
-    std::strtold(value.c_str(), &end);
-    return errno != ERANGE && end == value.c_str() + value.size();
-}
-
 std::string quoteProtocolText(const std::string& value, std::string& error) {
     if (value.find('\0') != std::string::npos) {
         error = "parameter contains a NUL byte";
@@ -1355,16 +1348,17 @@ std::string protocolParameterLiteral(uint32_t typeOid,
         // quoting also preserves -0 and prevents -1e1000 becoming unary SQL.
         return quoteProtocolText(value, error);
     }
-    if (isNumericParameterType(typeOid)) {
-        if (!isStrictNumeric(value)) {
+    if (typeOid == 1700) {
+        try {
+            return quoteProtocolText(Numeric(value).toString(), error);
+        } catch (const NumericRangeError&) {
+            inputSqlState = "22003";
+            error = "numeric parameter out of range";
+        } catch (const std::invalid_argument&) {
+            inputSqlState = "22P02";
             error = "invalid input syntax for numeric parameter";
-            return {};
         }
-        // NUMERIC special values are typed input, never SQL identifiers.
-        // Keep the existing admission domain and finite rendering unchanged.
-        if (!std::isfinite(std::strtold(value.c_str(), nullptr)))
-            return quoteProtocolText(value, error);
-        return value;
+        return {};
     }
     if (typeOid == 1560 || typeOid == 1562) {
         try {
@@ -6914,8 +6908,10 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
     if (plan.csv) csv.emplace(plan);
     std::vector<StorageEngine::CopyInputOrder::Field> copyColumns;
     copyColumns.reserve(plan.columnIndexes.size());
+    bool hasNumericInput = false;
     for (const size_t index : plan.columnIndexes) {
         const Column& column = table.cols[index];
+        hasNumericInput |= column.dataType == "numeric";
         const uint32_t oid = column.isArray ? 0 : mapBuiltinTypeNameToOid(column.dataType);
         const unsigned bits = oid == 21 ? 16 : oid == 23 ? 32 : oid == 20 ? 64 : 0;
         copyColumns.push_back({index, bits});
@@ -6958,7 +6954,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
         pending.clear();
     };
     const auto insertFields = [&](CopyFields& fields, uint64_t lineNumber) {
-        const bool orderedInput = hasDomains || plan.ignoreConversionErrors ||
+        const bool orderedInput = hasDomains || hasNumericInput || plan.ignoreConversionErrors ||
             (plan.defaultMarker && hasCopyDefaultMarker(fields));
         StorageEngine::SqlRow values;
         for (size_t field = 0; field < fields.size(); ++field) {
