@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 use the current transaction's relation metadata for heap page images",
+      "gap_ids": ["CAT-02", "DML-01", "WAL-02", "WAL-05"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/heap_wal_table_generation_crash_test.cpp", "tests/unlogged_sigkill_recovery_test.cpp", "tests/domain_default_transaction_protocol_e2e_test.py", "tests/integer_index_write_protocol_e2e_test.py"],
+      "verification": [
+        "Check raw page image relation IDs when an existing table name is reused and compare logged and unlogged changes with a savepoint and domain default update.",
+        "Verify successful reads and crash recovery in both version directions on ext4 and tmpfs.",
+        "Measure insertion and commit separately for three index layouts and count metadata file checks independently with strace."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 reduce heap page checksum and WAL CRC32C cost",
       "gap_ids": ["STO-03", "WAL-02", "WAL-06"],
       "status": "partial",

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 写入日志时复用表结构
+
+PostgreSQL 18.6 在堆写入时从已打开的关系判断日志要求，批量路径可以一次处理多行。SQLite 用已打开的 B 树游标定位写入表。DuckDB 的插入操作从执行状态取得目标表，再按批处理数据。 [PostgreSQL 堆写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/heapam.c) · [SQLite B 树源码](https://github.com/sqlite/sqlite/blob/master/src/btree.c) · [DuckDB 插入源码](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_insert.cpp#L568)
+
+本项目的页日志读取事务已经取得的表结构。写入的数据仍使用原有的页日志格式。相同 SQL 的实测拆分了语句执行和提交，可以看到这两段各自的差距。 [性能报告](performance-report-2026-10-30.md#wal-relation-metadata-cost-20261127)
+
 ## 2026-11-27 · 减少校验数据和日志的开销
 
 PostgreSQL 18 启用页校验后，写页时计算校验值，读页时验证。它的 CRC32C 实现可根据构建和 CPU 选择硬件指令或软件实现。SQLite 的写入日志用跨帧累积的校验值。DuckDB 的单文件块管理器在写块前计算校验值，读回后核对。 [PostgreSQL 数据页校验](https://www.postgresql.org/docs/18/checksums.html) · [PostgreSQL 18.6 CRC32C 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/include/port/pg_crc32c.h) · [SQLite 日志格式](https://www.sqlite.org/fileformat.html#wal_file_format) · [DuckDB 块校验源码](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/single_file_block_manager.cpp#L554)

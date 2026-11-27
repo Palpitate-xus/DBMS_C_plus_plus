@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 页日志复用已读取的表结构
+
+页日志可以在事务的表结构记录中取得物理表标识、存储格式和日志设置。当前事务没有相应的表结构时，仍读取完整定义。SQL 的列类型和默认值使用原有验证路径。`CAT-02`、`DML-01`、`WAL-02` 和 `WAL-05` 保持部分实现。 [功能验证](test-report.md#wal-relation-metadata-20261127) · [性能报告](performance-report-2026-10-30.md#wal-relation-metadata-cost-20261127)
+
 ## 2026-11-27 · 减少页和日志的校验计算
 
 数据页的 Fletcher-16 校验改为分段取余，日志的 CRC32C 改用索引已经使用的实现。校验值以及页和日志格式与上一版兼容。`STO-03`、`WAL-02` 和 `WAL-06` 保持部分实现。 [功能验证](test-report.md#page-and-wal-checksums-20261127) · [性能报告](performance-report-2026-10-30.md#page-and-wal-checksum-cost-20261127)

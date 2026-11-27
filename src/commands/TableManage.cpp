@@ -52804,8 +52804,30 @@ static std::vector<char> encodeHeapPayload(const std::string& tableName,
 Lsn StorageEngine::walPageImage(const std::string& dbname, const std::string& tablename,
                                 uint32_t pageId, const char* pageBuf, size_t pageSize,
                                 bool beforeImage, uint32_t forkNum) {
-    const TableSchema table = getTableSchema(dbname, tablename);
-    if (!usesHeapTupleHeader(table.formatVersion)) {
+    requireDatabaseTransactionOwnership(dbname);
+    struct WalRelation {
+        uint32_t formatVersion;
+        bool unlogged;
+        uint64_t physicalId;
+    };
+    const auto walRelation = [](const TableSchema& table) -> WalRelation {
+        return {table.formatVersion, table.isUnlogged, table.physicalRelationId};
+    };
+    auto& transaction = transactionContext();
+    std::optional<WalRelation> target;
+    {
+        std::lock_guard<std::mutex> lock(catalogSnapshotMutex_);
+        if (transaction.catalogSnapshot) {
+            // This is the same schema that getTableSchema would use on a hit.
+            // WAL needs its physical identity and persistence, not resolution
+            // of column domains and defaults for every page image.
+            const auto& schemas = transaction.catalogSnapshot->schemas;
+            const auto entry = schemas.find(std::make_pair(dbname, tablename));
+            if (entry != schemas.end()) target = walRelation(entry->second);
+        }
+    }
+    if (!target) target = walRelation(getTableSchema(dbname, tablename));
+    if (!usesHeapTupleHeader(target->formatVersion)) {
         return INVALID_LSN;
     }
     WALManager* wal = getWAL(dbname);
@@ -52815,9 +52837,8 @@ Lsn StorageEngine::walPageImage(const std::string& dbname, const std::string& ta
     // and writeback ordering, so retain the current WAL boundary without
     // inserting a page image. Crash recovery discards the main fork from its
     // init fork before the database becomes available.
-    if (table.isUnlogged) return wal->currentWriteLsn();
-    const uint64_t xid =
-        transactionContext().inTransaction ? transactionContext().currentTxnId : 0;
+    if (target->unlogged) return wal->currentWriteLsn();
+    const uint64_t xid = transaction.inTransaction ? transaction.currentTxnId : 0;
     // Before-image dedup: recovery's undo pass applies uncommitted
     // before-images newest-to-oldest, ending at the earliest image of each
     // page, which already restores the pre-transaction state. Logging the
@@ -52829,7 +52850,7 @@ Lsn StorageEngine::walPageImage(const std::string& dbname, const std::string& ta
     const std::string key = tablename + "/" + std::to_string(forkNum) +
                             "/" + pageKey;
     if (beforeImage && xid != 0) {
-        auto& logged = transactionContext().txnLoggedBeforePages;
+        auto& logged = transaction.txnLoggedBeforePages;
         auto it = logged.find(key);
         if (it != logged.end() && it->second.first == xid) {
             return it->second.second;  // covered by the earliest image
@@ -52841,13 +52862,13 @@ Lsn StorageEngine::walPageImage(const std::string& dbname, const std::string& ta
     payload.insert(payload.end(), reinterpret_cast<const char*>(&pageLen),
                    reinterpret_cast<const char*>(&pageLen) + sizeof(pageLen));
     payload.insert(payload.end(), pageBuf, pageBuf + pageSize);
-    heap_wal_identity::appendImage(payload, table.physicalRelationId);
+    heap_wal_identity::appendImage(payload, target->physicalId);
     uint8_t info = beforeImage ? XLOG_HEAP_PAGE_BEFORE : XLOG_HEAP_PAGE_AFTER;
     const Lsn lsn = wal->XLogInsert(RM_HEAP_ID, info, xid, payload);
     // Do not suppress a retry after a failed insert: only a WAL record that
     // actually entered the stream covers this page's pre-transaction image.
     if (beforeImage && xid != 0 && lsn != INVALID_LSN) {
-        transactionContext().txnLoggedBeforePages[key] = {xid, lsn};
+        transaction.txnLoggedBeforePages[key] = {xid, lsn};
     }
     return lsn;
 }

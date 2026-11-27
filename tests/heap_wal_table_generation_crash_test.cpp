@@ -1,4 +1,5 @@
 #include "commands/TableManage.h"
+#include "storage/HeapWalIdentity.h"
 #include "storage/PageAllocator.h"
 
 #include <cassert>
@@ -34,6 +35,7 @@ static void writer(const std::string& scenario) {
     assert(original != 0);
     assert(engine.insert(database, "items", {{"id", "99"}}) == DBStatus::OK);
     ddlSnapshot(engine, database);
+    assert(engine.getTableSchema(database, "items").physicalRelationId == original);
     if (scenario == "drop") {
         assert(engine.dropTable(database, "items") == DBStatus::OK);
     } else {
@@ -41,8 +43,27 @@ static void writer(const std::string& scenario) {
         assert(engine.getTableSchema(database, "archived").physicalRelationId == original);
     }
     assert(engine.createTable(database, schema("items")) == DBStatus::OK);
-    assert(engine.getTableSchema(database, "items").physicalRelationId > original);
+    const uint64_t replacement = engine.getTableSchema(database, "items").physicalRelationId;
+    assert(replacement > original);
+    WALManager* wal = engine.getWAL(database);
+    assert(wal);
+    Lsn lsn = wal->currentWriteLsn();
     assert(engine.insert(database, "items", {{"id", "100"}}) == DBStatus::OK);
+    std::vector<uint8_t> heapImages;
+    const Lsn end = wal->currentWriteLsn();
+    while (lsn < end) {
+        const auto record = wal->ReadRecord(lsn);
+        assert(record);
+        if (record->rmid() == RM_HEAP_ID &&
+            (record->info() == XLOG_HEAP_PAGE_BEFORE ||
+             record->info() == XLOG_HEAP_PAGE_AFTER)) {
+            std::optional<uint64_t> identity;
+            assert(heap_wal_identity::image(*record, identity) && identity == replacement);
+            heapImages.push_back(record->info());
+        }
+        lsn += record->header.xl_tot_len;
+    }
+    assert((heapImages == std::vector<uint8_t>{XLOG_HEAP_PAGE_BEFORE, XLOG_HEAP_PAGE_AFTER}));
     if (scenario == "abort") {
         assert(engine.getPageAllocator(database, "items")->flush());
         _exit(0);

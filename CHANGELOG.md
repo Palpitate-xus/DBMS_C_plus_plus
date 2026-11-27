@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>添加和修改记录时，少查几次表结构</summary>
+
+数据库记录改动时，可以直接用当前事务已经读过的表结构。例如批量添加订单时，每笔订单都能省掉几次重复检查。
+
+2026-11-27 · [测试报告](docs/test-report.md#wal-relation-metadata-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-relation-metadata-cost-20261127)
+
+</details>
+
+<details>
 <summary>读写数据时，检查数据是否损坏更快了</summary>
 
 数据库读取表里的数据、写入修改记录时，检查数据是否损坏所花的时间更少。原有数据库可以直接打开。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>大表清理后，插入和更新更快了</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 大表清理后，插入和更新更快了
 
 清理订单表腾出空间后，添加或修改订单时可以优先使用这些空位，少花时间寻找写入位置。
 
-2026-11-27 · [测试报告](docs/test-report.md#direct-reclaimed-page-write-20261127) · [性能报告](docs/performance-report-2026-10-30.md#direct-reclaimed-page-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#direct-reclaimed-page-write-20261127) · [性能报告](docs/performance-report-2026-10-30.md#direct-reclaimed-page-cost-20261127)
 
 ## 2026-11-27 · 清理表后，重启也能读到新写入的数据
 
