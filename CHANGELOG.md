@@ -1,27 +1,27 @@
 # 更新日志
 
 <details>
-<summary>重启恢复时少重复打开日志文件</summary>
+<summary>意外退出后，重启更快了</summary>
 
-数据库意外退出后，重启时会继续读取已经打开的日志文件。读完一段再换下一段，省去重复打开同一个文件。
+重启恢复数据时，数据库会接着读已经打开的日志文件，减少反复打开文件的时间。
 
 2026-11-27 · [测试报告](docs/test-report.md#wal-recovery-reader-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-recovery-reader-cost-20261127)
 
 </details>
 
 <details>
-<summary>读写日志时少做重复操作</summary>
+<summary>保存和读取修改记录时少一步</summary>
 
-数据库可以直接读写日志中需要的位置，省去先定位再读写的步骤。意外退出后，重启读取日志也能少做一步。
+数据库读写日志时可以直接指定位置，把原来分两步做的事合成一步。
 
 2026-11-27 · [测试报告](docs/test-report.md#wal-positioned-io-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-positioned-io-cost-20261127)
 
 </details>
 
 <details>
-<summary>批量导入更快了</summary>
+<summary>批量导入数据更快了</summary>
 
-例如导入一批订单时，数据库可以复用已经查到的文件位置，少做几次重复查找。
+例如一次导入多笔订单时，数据库会记住数据要写到哪里，省去反复查找的时间。
 
 2026-11-27 · [测试报告](docs/test-report.md#physical-relation-path-20261127) · [性能报告](docs/performance-report-2026-10-30.md#physical-relation-path-cost-20261127)
 
