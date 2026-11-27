@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <unordered_map>
 #include <string>
 #include <sys/stat.h>
@@ -509,6 +510,7 @@ void PageAllocator::close() {
     numPages_ = 0;
     freePages_.clear();
     writeReservations_.clear();
+    clearSpaceObservations();
     durableHeaderPresent_ = false;
     // The cache is now closed; a subsequent opener may recover an actual
     // failed publication instead of rolling back underneath a live owner.
@@ -541,6 +543,58 @@ bool PageAllocator::isWritablePage(uint32_t pageId) const {
     std::lock_guard<std::mutex> lock(allocMutex_);
     return pageId > 0 && pageId < numPages_ &&
         !freePages_.count(pageId) && !writeReservations_.count(pageId);
+}
+
+void PageAllocator::rememberFreeSpace(uint32_t pageId, size_t bytes) {
+    if (!pageId) return;
+    std::lock_guard<std::mutex> lock(spaceMutex_);
+    const size_t groupIndex = pageId / SpaceGroup::kPages;
+    if (groupIndex >= observedSpace_.size()) {
+        try {
+            observedSpace_.resize(groupIndex + 1);
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+    }
+    auto& group = observedSpace_[groupIndex];
+    auto& entry = group.bytes[pageId % SpaceGroup::kPages];
+    const uint16_t previous = entry;
+    entry = bytes <= pageSize_ ? static_cast<uint16_t>(bytes) : kUnknownSpace;
+    if (entry >= group.maximum) group.maximum = entry;
+    else if (previous == group.maximum)
+        group.maximum = *std::max_element(group.bytes.begin(), group.bytes.end());
+}
+
+uint32_t PageAllocator::findPossibleWritePage(
+        uint32_t first, uint32_t limit, size_t bytesNeeded) const {
+    std::lock_guard<std::mutex> lock(spaceMutex_);
+    size_t page = std::max<uint32_t>(first, 1);
+    while (page < limit) {
+        const size_t groupIndex = page / SpaceGroup::kPages;
+        if (groupIndex >= observedSpace_.size()) return static_cast<uint32_t>(page);
+        const auto& group = observedSpace_[groupIndex];
+        const size_t end = page + std::min<size_t>(limit - page,
+                                                   SpaceGroup::kPages - page % SpaceGroup::kPages);
+        if (group.maximum == kUnknownSpace || group.maximum >= bytesNeeded) {
+            for (; page < end; ++page) {
+                const auto bytes = group.bytes[page % SpaceGroup::kPages];
+                if (bytes == kUnknownSpace || bytes >= bytesNeeded)
+                    return static_cast<uint32_t>(page);
+            }
+        }
+        page = end;
+    }
+    return 0;
+}
+
+void PageAllocator::clearSpaceObservations() {
+    std::lock_guard<std::mutex> lock(spaceMutex_);
+    observedSpace_.clear();
+}
+
+void PageAllocator::invalidateBuffers() {
+    bp_->invalidateAll();
+    clearSpaceObservations();
 }
 
 uint32_t PageAllocator::allocPage(bool reserveWrite, WriteReservation::Policy policy) {
@@ -619,6 +673,7 @@ void PageAllocator::freePage(uint32_t pageId) {
     page.init(pageId);
     page.setNextPage(fh->freeListHead);
     bp_->markDirty(pageId);
+    rememberFreeSpace(pageId, page.freeSpace());
 
     fh->freeListHead = pageId;
     fh->headerChecksum = computeDataFileHeaderChecksum(*fh);
@@ -690,8 +745,10 @@ void PageAllocator::markDirty(uint32_t pageId) {
         std::cerr << "[storage] heap page identity mismatch at block "
                   << pageId << "; refusing dirty mark" << std::endl;
         bp_->unpinPage(pageId);
+        rememberFreeSpace(pageId, kUnknownSpace);
         return;
     }
+    rememberFreeSpace(pageId, page.freeSpace());
     bp_->markDirty(pageId);
     bp_->unpinPage(pageId);
 }

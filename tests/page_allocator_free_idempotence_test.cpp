@@ -193,6 +193,36 @@ static void reservedWrites() {
     check(allocator.isWritablePage(1) && valueIs(allocator, 1, 'R'), "reclaimed-block-reopens", caseId);
 }
 
+static void observedSpace() {
+    const size_t caseId = cases++;
+    PageAllocator allocator("observed_space.dt", 32);
+    require(allocator.open(), "open space fixture");
+    for (uint32_t page = 1; page <= 130; ++page)
+        require(allocator.allocPage() == page, "grow space fixture");
+    check(allocator.findPossibleWritePage(1, 131, 200) == 1, "unknown-page-is-eligible", caseId);
+    for (uint32_t page = 1; page <= 130; ++page)
+        allocator.rememberFreeSpace(page, 100);
+    check(allocator.findPossibleWritePage(1, 131, 200) == 0, "skip-observed-full-groups", caseId);
+    allocator.rememberFreeSpace(64, 200);
+    allocator.rememberFreeSpace(129, 400);
+    check(allocator.findPossibleWritePage(2, 131, 200) == 64, "inclusive-space-bound", caseId);
+    check(allocator.findPossibleWritePage(65, 129, 200) == 0, "exclusive-page-limit", caseId);
+    allocator.rememberFreeSpace(64, 100);
+    check(allocator.findPossibleWritePage(1, 131, 200) == 129, "lower-group-maximum", caseId);
+
+    require(writeValue(allocator, 64, 'W'), "dirty page change");
+    check(allocator.findPossibleWritePage(1, 131, 7000) == 64, "dirty-mark-refresh", caseId);
+    allocator.freePage(65);
+    check(allocator.findPossibleWritePage(65, 131, 8000) == 65, "free-refreshes-observation", caseId);
+    require(allocator.flush(), "flush space fixture");
+    allocator.invalidateBuffers();
+    check(allocator.findPossibleWritePage(1, 131, 200) == 1, "cache-invalidation-forgets-space", caseId);
+    allocator.rememberFreeSpace(1, 0);
+    allocator.close();
+    require(allocator.open(), "reopen space fixture");
+    check(allocator.findPossibleWritePage(1, 2, 200) == 1, "reopen-forgets-space", caseId);
+}
+
 int main() {
     try {
         for(unsigned count:{1U,2U,7U,17U})
@@ -205,10 +235,11 @@ int main() {
                 for(bool reopen:{false,true}) exercise(count,0,0,reopen,threads);
         invalidCalls();
         reservedWrites();
+        observedSpace();
     } catch(const std::exception& error) {
         std::cout << "FREE_PAGE_CONTROL_ERROR " << error.what() << '\n';
     }
-    const bool complete=cases==200 && controls==806 && setups==0;
+    const bool complete=cases==201 && controls==815 && setups==0;
     std::cout << "PAGE_ALLOCATOR_FREE_IDEMPOTENCE_COMPLETE " << controls << " FAILURES " << failures
               << " CASES " << cases << " SETUP_ERRORS " << setups << std::endl;
     return complete && failures==0 ? 0 : 1;

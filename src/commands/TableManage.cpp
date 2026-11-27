@@ -9980,7 +9980,7 @@ bool StorageEngine::refreshPreparedTableCaches(
     if (auto it = pageAllocators_.find(tableKey);
         it != pageAllocators_.end()) {
         if (it->second && it->second->bufferPool()) {
-            it->second->bufferPool()->invalidateAll();
+            it->second->invalidateBuffers();
         }
         pageAllocators_.erase(it);
     }
@@ -10008,7 +10008,7 @@ bool StorageEngine::refreshPreparedTableCaches(
     if (auto it = toastPageAllocators_.find(toastKey);
         it != toastPageAllocators_.end()) {
         if (it->second && it->second->bufferPool()) {
-            it->second->bufferPool()->invalidateAll();
+            it->second->invalidateBuffers();
         }
         toastPageAllocators_.erase(it);
     }
@@ -33430,6 +33430,7 @@ DBStatus StorageEngine::insertInternal(
                 PageWrapper page(buf, pageSize, tbl.formatVersion);
                 if (!page.canFit(actualRowSize) ||
                     !pageFitsWithFillfactor(page, actualRowSize, pageSize, fillfactor)) {
+                    pa->rememberFreeSpace(candidate, page.freeSpace());
                     return DBStatus::OK;
                 }
                 const Lsn beforeLsn = walPageImage(
@@ -33468,8 +33469,10 @@ DBStatus StorageEngine::insertInternal(
                 if (status != DBStatus::OK) return failBeforeHeapInsert(status);
             }
             if (pageId == 0 && !reservation.emplace(*pa, Reservation::Policy::ReuseOnly).pageId()) {
-                // With no reclaimed block, keep the full search before extending.
-                for (uint32_t candidate = 1; candidate < numPages && pageId == 0; ++candidate) {
+                // Older or unobserved blocks still have to be checked.
+                for (uint32_t candidate = pa->findPossibleWritePage(1, numPages, requiredSpace);
+                     candidate && pageId == 0;
+                     candidate = pa->findPossibleWritePage(candidate + 1, numPages, requiredSpace)) {
                     const DBStatus status = tryExistingPage(candidate, PageSearch::OrderedScan);
                     if (status != DBStatus::OK) return failBeforeHeapInsert(status);
                 }
@@ -39837,8 +39840,12 @@ DBStatus StorageEngine::updateInternal(
                 pageGuard.pinned = true;
                 PageWrapper page(buffer, pa->pageSize(), tbl.formatVersion);
                 if (!page.isValid()) return probe ? DBStatus::OK : DBStatus::CORRUPTED_DATA;
+                if (!page.canFit(newRow.size())) {
+                    pa->rememberFreeSpace(candidate, page.freeSpace());
+                    return DBStatus::OK;
+                }
                 DBStatus writeStatus = DBStatus::OK;
-                if (page.canFit(newRow.size())) {
+                {
                     const Lsn beforeLsn = walPageImage(
                         dbname, tablename, candidate, buffer,
                         pa->pageSize(), true);
@@ -39927,11 +39934,15 @@ DBStatus StorageEngine::updateInternal(
             }
             if (insertStatus == DBStatus::OK && !inserted && pageCount > 1)
                 newPageId = reservation.emplace(*pa, Reservation::Policy::ReuseOnly).pageId();
-            for (uint32_t candidate = 1;
-                 insertStatus == DBStatus::OK && candidate < pageCount && !newPageId; ++candidate) {
-                insertStatus = tryInsertVersion(
-                    candidate, false, false, inserted, newSlotId);
-                if (inserted) newPageId = candidate;
+            if (insertStatus == DBStatus::OK && !newPageId) {
+                for (uint32_t candidate = pa->findPossibleWritePage(1, pageCount, newRow.size());
+                     candidate;
+                     candidate = pa->findPossibleWritePage(candidate + 1, pageCount, newRow.size())) {
+                    insertStatus = tryInsertVersion(
+                        candidate, false, false, inserted, newSlotId);
+                    if (inserted) newPageId = candidate;
+                    if (insertStatus != DBStatus::OK || inserted) break;
+                }
             }
             if (insertStatus == DBStatus::OK && !inserted) {
                 if (!newPageId) newPageId = reservation.emplace(*pa).pageId();

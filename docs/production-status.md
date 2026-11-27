@@ -6,6 +6,10 @@
 
 截至 2026-11-26，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-27 · 大表连续写入时跳过已知放不下的页
+
+没有整块空页可用时，普通插入和需要新行版本的更新仍能检查未知页，并跳过本次运行中观察到空间不足的页。这个记录只保存在内存里，写入和清理会刷新实际空间。 [测试报告](test-report.md#observed-heap-space-20261127) · [性能报告](performance-report-2026-10-30.md#observed-heap-space-cost-20261127)
+
 ## 2026-11-27 · 大表写入可直接复用已回收的空页
 
 普通插入和更新在常见候选页放不下记录时，可以直接取用一个已回收的整页，省去逐页查找。空闲链用尽时仍按原方式搜索。 [测试报告](test-report.md#direct-reclaimed-page-write-20261127) · [性能报告](performance-report-2026-10-30.md#direct-reclaimed-page-cost-20261127)

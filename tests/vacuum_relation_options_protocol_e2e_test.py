@@ -208,7 +208,7 @@ def main():
         assert images(table) == before, "failed TOAST-only VACUUM must preserve the existing files"
         read_rows(table, [["1", retained]])
 
-    def cold_restart(crash=False):
+    def cold_restart(crash=False, before_reopen=None):
         if crash:
             server["process"].kill()
         server["sock"].close()
@@ -217,6 +217,8 @@ def main():
             server["process"].terminate()
         expected_exit = -signal.SIGKILL if crash else 0
         assert server["process"].wait(timeout=20) == expected_exit, "unexpected VACUUM fixture exit status"
+        if before_reopen:
+            before_reopen()
         server["process"] = subprocess.Popen(
             [runner.DBMS_MAIN, "--data-dir", server["dir"], "--server", str(server["port"]), "--insecure"],
             cwd=server["dir"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -282,14 +284,14 @@ def main():
         query(f"INSERT INTO vacuum_reuse_update VALUES (5,'{payload}')", "INSERT 0 1")
         read_rows("vacuum_reuse_update", expected_by_table["vacuum_reuse_update"] + [["5", payload]])
 
-    def check_reclaimed_page_search():
-        def buffer_requests():
-            frames = client.simple_query(server["sock"], "SHOW STATUS")
-            result, state, message, _, _ = runner.decode_wire_result(frames)
-            assert state is None, message
-            stats = dict(result)
-            return int(stats["buffer_pool_hits"]) + int(stats["buffer_pool_misses"])
+    def buffer_requests():
+        frames = client.simple_query(server["sock"], "SHOW STATUS")
+        result, state, message, _, _ = runner.decode_wire_result(frames)
+        assert state is None, message
+        stats = dict(result)
+        return int(stats["buffer_pool_hits"]) + int(stats["buffer_pool_misses"])
 
+    def check_reclaimed_page_search():
         table = "vacuum_reuse_dense"
         payload = "z" * 1700
         query(f"CREATE TABLE {table} (id INT PRIMARY KEY, payload TEXT)", "CREATE TABLE")
@@ -322,6 +324,58 @@ def main():
         query(f"UPDATE {table} SET payload='short' WHERE id=1", "UPDATE 1")
         checkpoint()
         assert free_blocks(table) == (65, {65}), "a fitting current page takes priority"
+
+    def check_space_search_without_free_pages():
+        table = "vacuum_space_search"
+        payload = "z" * 1700
+        query(f"CREATE TABLE {table} (id INT PRIMARY KEY, payload TEXT)", "CREATE TABLE")
+        query("BEGIN", "BEGIN", b"T")
+        for start in range(1, 257, 64):
+            batch = ",".join(f"({id},'{payload}')" for id in range(start, start + 64))
+            query(f"INSERT INTO {table} VALUES {batch}", "INSERT 0 64", b"T")
+        query("COMMIT", "COMMIT")
+        checkpoint()
+        assert free_blocks(table) == (64, set())
+        query("BEGIN", "BEGIN", b"T")
+        before = buffer_requests()
+        query(f"INSERT INTO {table} VALUES (257,'{payload}')", "INSERT 0 1", b"T")
+        requests = buffer_requests() - before
+        assert 0 < requests < 64, ("new page for INSERT", requests)
+        tail = ",".join(f"({id},'{payload}')" for id in range(258, 261))
+        query(f"INSERT INTO {table} VALUES {tail}", "INSERT 0 3", b"T")
+        query("COMMIT", "COMMIT")
+        query("BEGIN", "BEGIN", b"T")
+        before = buffer_requests()
+        query(f"UPDATE {table} SET payload='{'y' * 1700}' WHERE id=1", "UPDATE 1", b"T")
+        requests = buffer_requests() - before
+        assert 0 < requests < 64, ("new page for UPDATE", requests)
+        query("ROLLBACK", "ROLLBACK")
+        read_rows(table, [[str(id), payload] for id in range(1, 261)])
+
+    def check_cold_space_search():
+        table = "vacuum_space_cold"
+        payload = "c" * 1700
+        query(f"CREATE TABLE {table} (id INT PRIMARY KEY, payload TEXT)", "CREATE TABLE")
+        original = ",".join(f"({id},'{payload}')" for id in range(1, 4))
+        query(f"INSERT INTO {table} VALUES {original}", "INSERT 0 3")
+        query("BEGIN", "BEGIN", b"T")
+        query(f"INSERT INTO {table} VALUES (99,'{payload}')", "INSERT 0 1", b"T")
+        query("ROLLBACK", "ROLLBACK")
+        more = ",".join(f"({id},'{payload}')" for id in range(4, 12))
+        query(f"INSERT INTO {table} VALUES {more}", "INSERT 0 8")
+        query(f"VACUUM {table}", "VACUUM")
+        checkpoint()
+        assert free_blocks(table) == (3, set())
+
+        def remove_space_hints():
+            path = database / f"{table}.fsm"
+            path.write_bytes(bytes(path.stat().st_size))
+
+        cold_restart(before_reopen=remove_space_hints)
+        query(f"INSERT INTO {table} VALUES (12,'{payload}')", "INSERT 0 1")
+        checkpoint()
+        assert free_blocks(table) == (3, set()), "search a cold heap when saved hints miss"
+        read_rows(table, [[str(id), payload] for id in range(1, 13)])
 
     def check_full(process_main):
         table = "vacuum_full_both" if process_main else "vacuum_full_toast"
@@ -481,6 +535,8 @@ def main():
         check_full_without_toast_data()
         check_reclaimed_pages()
         check_reclaimed_page_search()
+        check_space_search_without_free_pages()
+        check_cold_space_search()
         print("[VACUUM RELATION OPTIONS PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

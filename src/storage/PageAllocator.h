@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -7,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "BufferPool.h"
 #include "DataFileHeader.h"
@@ -63,6 +65,13 @@ public:
 
     bool isWritablePage(uint32_t pageId) const;
 
+    // Space observed from the live heap. An unknown page remains a candidate.
+    // Observe with the page lock held. A returned page must still be locked
+    // and checked before writing, since its contents may have changed.
+    void rememberFreeSpace(uint32_t pageId, size_t bytes);
+    uint32_t findPossibleWritePage(uint32_t first, uint32_t limit, size_t bytesNeeded) const;
+    void invalidateBuffers();
+
     // Free a data page, add it to the free list.
     void freePage(uint32_t pageId);
 
@@ -113,6 +122,15 @@ private:
     // allocMutex_. A page must occur only once in that chain.
     std::unordered_set<uint32_t> freePages_;
     std::unordered_set<uint32_t> writeReservations_;
+    static constexpr uint16_t kUnknownSpace = UINT16_MAX;
+    struct SpaceGroup {
+        static constexpr size_t kPages = 64;
+        std::array<uint16_t, kPages> bytes;
+        uint16_t maximum = kUnknownSpace;
+        SpaceGroup() { bytes.fill(kUnknownSpace); }
+    };
+    mutable std::mutex spaceMutex_;
+    std::vector<SpaceGroup> observedSpace_;
     std::unique_ptr<BufferPool> bp_;
     mutable std::mutex allocMutex_;
     mutable std::mutex flushMutex_;
@@ -127,6 +145,7 @@ private:
     bool validateFileHeader(const DataFileHeader& fh) const;
     uint32_t allocPage(bool reserveWrite, WriteReservation::Policy policy);
     void releaseWriteReservation(uint32_t pageId);
+    void clearSpaceObservations();
 };
 
 } // namespace dbms

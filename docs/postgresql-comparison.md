@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 记住各页还能写入多少数据
+
+PostgreSQL 的空闲空间图按树汇总可用字节，写入仍在锁住目标页后检查。SQLite 的 B-tree 可利用页内的空闲区，同时用整页空闲链管理更大的分配。DuckDB 的单文件块管理器用空闲集合来复用整块空间。 [PostgreSQL 空闲空间图](https://www.postgresql.org/docs/18/storage-fsm.html) · [PostgreSQL 写入源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/hio.c) · [SQLite 文件格式](https://www.sqlite.org/fileformat.html#b_tree_pages) · [DuckDB 块分配源码](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/single_file_block_manager.cpp)
+
+本项目仍保留原有持久化提示，另外在内存中记录本次运行实测的连续空间。检查过的一组页如果都放不下新行，可以整组跳过。旧文件打开后允许逐页查找未观察过的空间。 [性能报告](performance-report-2026-10-30.md#observed-heap-space-cost-20261127)
+
 ## 2026-11-27 · 在逐页寻找空间之前复用空页
 
 PostgreSQL 18.6 的写入可以从缓存的目标页或空闲空间图查找存放位置，拿到页锁后再验证容量。SQLite 的页分配器优先复用空闲链中的整页。DuckDB 1.4.3 在同一个锁中从空闲集合取出块，空闲集合为空时才扩展文件。 [PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/hio.c) · [SQLite 源码](https://www3.sqlite.org/matrix/ev/src/btree.html) · [DuckDB 源码](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/single_file_block_manager.cpp)
