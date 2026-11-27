@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 更新结果沿用已读取的大字段
+
+PostgreSQL 的 `RETURNING` 取自修改时的记录。DuckDB 在更新算子中收集结果批次，再交给下游。SQLite 先在内存中收集 `RETURNING` 结果，修改完成后逐行交给调用方。 [PostgreSQL RETURNING](https://www.postgresql.org/docs/18/dml-returning.html) · [DuckDB 更新算子](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_update.cpp) · [SQLite 结果处理顺序](https://www.sqlite.org/lang_returning.html#processing_order)
+
+本项目从同一次更新中收集结果。只要大字段沿用了原有存储引用，就可以直接复用已经解码的值。更新执行前仍需读取旧行。 [测试报告](test-report.md#toast-update-result-20261127) · [性能报告](performance-report-2026-10-30.md#toast-update-result-cost-20261127)
+
 ## 2026-11-27 · 更新时复用没改动的大字段
 
 PostgreSQL 更新行时通常保留未修改的页外引用，省去重新写入这些值。DuckDB 按列维护更新信息。SQLite 的普通行更新从现有记录取得未指定的列，并构造要写入的新记录。 [PostgreSQL TOAST](https://www.postgresql.org/docs/18/storage-toast.html) · [DuckDB 更新实现](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/table/update_segment.cpp) · [SQLite 更新实现](https://github.com/sqlite/sqlite/blob/master/src/update.c)

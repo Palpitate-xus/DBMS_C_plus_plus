@@ -6,6 +6,10 @@
 
 截至 2026-11-27，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-27 · 更新后返回结果时少读一遍正文
+
+`UPDATE ... RETURNING` 和更新的逻辑复制记录可以复用已经读取、内容未改动的大字段。逐行触发器仍能读取完整的修改前后值。 [测试报告](test-report.md#toast-update-result-20261127) · [性能报告](performance-report-2026-10-30.md#toast-update-result-cost-20261127)
+
 ## 2026-11-27 · 修改计数时不用再写一遍长正文
 
 普通表更新会复用内容完全相同的页外值。旧快照、保存点回滚、强制重启和清理旧行均有验证。 [测试报告](test-report.md#toast-update-reuse-20261127) · [性能报告](performance-report-2026-10-30.md#toast-update-reuse-cost-20261127)

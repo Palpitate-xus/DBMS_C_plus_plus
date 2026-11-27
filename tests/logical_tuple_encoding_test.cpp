@@ -102,6 +102,20 @@ int main() {
             batch.changes[0].newRow.empty(),"delete "+std::to_string(id));
         acknowledge(batch);
     }
+    const SqlRow unchangedLarge = {{"id","80"},{"a",large},{"b","first"}};
+    assert(g_engine.insertRow(db,"tuples",unchangedLarge)==DBStatus::OK);
+    acknowledge(oneChange());
+    std::vector<SqlRow> returned;
+    assert(g_engine.updateRows(db,"tuples",{{"b","second"}},{"=id 80"},&returned)==DBStatus::OK);
+    const auto retained = oneChange();
+    const std::string unchangedText = "\"" + large + "\",";
+    check(retained.changes[0].oldRow == expected(80, unchangedText + "\"first\"") &&
+          retained.changes[0].newRow == expected(80, unchangedText + "\"second\""),
+          "update with shared large value");
+    check(returned.size() == 1 && returned.front().at("a") == large,
+          "shared large value returned from published update");
+    acknowledge(retained);
+
     const SqlRow special={{"id","99"},{"a",std::nullopt},{"b","a|\"b\\c\n"}};
     assert(g_engine.beginTransaction(db)==DBStatus::OK);
     assert(g_engine.insertRow(db,"tuples",special)==DBStatus::OK);

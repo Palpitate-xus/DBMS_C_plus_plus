@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>更新后返回结果时少读一遍正文</summary>
+
+例如更新文章阅读量并返回修改结果时，数据库会沿用已经读到的正文。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#更新) · [测试报告](docs/test-report.md#toast-update-result-20261127) · [性能报告](docs/performance-report-2026-10-30.md#toast-update-result-cost-20261127)
+
+</details>
+
+<details>
 <summary>修改计数时不用再写一遍长正文</summary>
 
 例如给文章增加一次阅读量，数据库可以继续使用原来保存的正文。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以给一组日期范围或数值范围排序</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以给一组日期范围或数值范围排序
 
 先按起点排，起点相同时再按终点排。比如一组活动日期，可以按各自的开始日期排好。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#给一组区间排序) · [测试报告](docs/test-report.md#array-range-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-range-sort-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#给一组区间排序) · [测试报告](docs/test-report.md#array-range-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-range-sort-cost-20261127)
 
 ## 2026-11-27 · 可以给数组里的值排序
 

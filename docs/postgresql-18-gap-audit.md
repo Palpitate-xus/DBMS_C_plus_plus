@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 更新结果沿用已读取的大字段
+
+普通表更新后，如果新行沿用了旧的页外引用，收集 `RETURNING` 和逻辑复制记录时可复用已经解码的值。逐行 `AFTER UPDATE` 触发器仍可看到修改前后的正文。更新仍会读取完整旧行。`DML-03`、`STO-06` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#toast-update-result-20261127) · [性能报告](performance-report-2026-10-30.md#toast-update-result-cost-20261127)
+
 ## 2026-11-27 · 更新时复用没改动的大字段
 
 普通表更新生成新行版本时，如果同一列的内容逐字节相同，就可以沿用旧行的页外引用。保存点回滚和失败清理跳过旧行仍在使用的存储对象，清理旧行后按物理引用决定是否回收。更新仍会读取旧值，完整 PostgreSQL 页外格式和分区表写入仍有差距。`STO-06`、`DML-03` 和 `TXN-05` 保持部分实现。 [测试报告](test-report.md#toast-update-reuse-20261127) · [性能报告](performance-report-2026-10-30.md#toast-update-reuse-cost-20261127)

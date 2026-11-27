@@ -38301,9 +38301,13 @@ DBStatus StorageEngine::updateInternal(
     auto hashIndexedCols = getHashIndexedColumns(dbname, tablename);
     const auto secondaryIndexMetadata = getIndexMetadata(dbname, tablename);
     const auto compositeIndexMetadata = getCompositeIndexes(dbname, tablename);
+    const auto afterUpdateTriggers = filterTriggers(operationTriggers, tablename, "after", "update");
+    const bool captureTriggerRows = std::any_of(
+        afterUpdateTriggers.begin(), afterUpdateTriggers.end(),
+        [](const Trigger& trigger) { return trigger.forEachRow; });
     bool fullGeneratedRow=!deferVirtualInputs || enforceRls;
     fullGeneratedRow=fullGeneratedRow || !filterTriggers(operationTriggers,tablename,"before","update").empty() ||
-        !filterTriggers(operationTriggers,tablename,"after","update").empty();
+        !afterUpdateTriggers.empty();
     for(const auto& metadata:secondaryIndexMetadata)fullGeneratedRow=fullGeneratedRow||secondaryMayReadVirtual(metadata,tbl);
     for(const auto& metadata:compositeIndexMetadata)fullGeneratedRow=fullGeneratedRow||compositeMayReadVirtual(metadata,tbl);
     for(const auto& name:hashIndexedCols)fullGeneratedRow=fullGeneratedRow||indexColumnIsVirtual(name,tbl);
@@ -38360,7 +38364,7 @@ DBStatus StorageEngine::updateInternal(
             }
         }
 
-        oldImages.emplace(rid, oldLogicalValues);
+        if (captureTriggerRows) oldImages.emplace(rid, oldLogicalValues);
         // Save old PK and indexed column values before modification
         std::string oldPK = tbl.buildPKValue(oldLogicalValues);
         std::map<std::string, std::string> oldIdxVals;
@@ -40306,7 +40310,7 @@ DBStatus StorageEngine::updateInternal(
             pa->unpinPage(pageId);
             lockManager_.pageUnlock(dbname, tablename, pageId);
         }
-        newVersionRids[rid] = actualRid;
+        if (captureTriggerRows) newVersionRids.emplace(rid, actualRid);
 
         if (versionedUpdate) {
             auto& deferred = transactionContext().deferredChecks[
@@ -40590,6 +40594,15 @@ DBStatus StorageEngine::updateInternal(
             }
         }
 
+        // Retained markers were matched against the fully decoded OLD
+        // value. The current logical bytes are exactly what dereferencing
+        // that same marker in NEW would return.
+        const auto retainedValue = [&](size_t index) -> std::string* {
+            const auto& col = tbl.cols[index];
+            if (!retained || !(*retained)[index] || col.generatedKind == 'v') return nullptr;
+            return &rowValues.at(col.dataName);
+        };
+
         // Logical decoding: buffer the update (old/new images) for
         // streaming at commit.
         if (captureLogicalUpdate) {
@@ -40605,14 +40618,14 @@ DBStatus StorageEngine::updateInternal(
                         oldValue = extractColumnValue(
                             resolvedOldRow, tbl, i, dbname, true, &oldIsNull);
                     }
-                    const auto newValue = withNewRowNulls([&] {
-                        return extractColumnValue(
-                            strippedNewRow, tbl, i, dbname, true, &newIsNull);
+                    const auto* decoded = retainedValue(i);
+                    auto newValue = decoded ? *decoded : withNewRowNulls([&] {
+                        return extractColumnValue(strippedNewRow, tbl, i, dbname, true, &newIsNull);
                     });
                     oldCells.emplace_back(tbl.cols[i].dataType,
                         oldIsNull ? std::nullopt : std::optional<std::string>(oldValue));
                     newCells.emplace_back(tbl.cols[i].dataType,
-                        newIsNull ? std::nullopt : std::optional<std::string>(newValue));
+                        newIsNull ? std::nullopt : std::optional<std::string>(std::move(newValue)));
                 }
                 txn.txnLogicalChanges.push_back(
                     {tablename, 1, LogicalDecoder::encodeRow(oldCells),
@@ -40640,6 +40653,8 @@ DBStatus StorageEngine::updateInternal(
                 }
                 if (newColumnIsNull(i)) {
                     newValues[tbl.cols[i].dataName] = std::nullopt;
+                } else if (auto* decoded = retainedValue(i)) {
+                    newValues[tbl.cols[i].dataName] = std::move(*decoded);
                 } else {
                     std::optional<ExprValue> value;
                     bool computedNull=false;
@@ -40684,9 +40699,7 @@ DBStatus StorageEngine::updateInternal(
 
     // Fire AFTER UPDATE triggers
     if (triggerExecutor_) {
-        auto triggers = filterTriggers(
-            operationTriggers, tablename, "after", "update");
-        for (const auto& trg : triggers) {
+        for (const auto& trg : afterUpdateTriggers) {
             if (trg.forEachRow) {
                 for (int64_t rid : matchIds) {
                     std::string oldRow, newRow;

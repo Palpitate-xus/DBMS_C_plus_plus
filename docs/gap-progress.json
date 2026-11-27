@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 reuse already decoded external values when collecting an update result",
+      "gap_ids": ["DML-03", "STO-06", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/toast_update_result_test.cpp", "tests/logical_tuple_encoding_test.cpp", "tests/toast_update_reuse_test.cpp"],
+      "verification": [
+        "Count actual external heap fetches with and without a result against the preceding build.",
+        "Match PostgreSQL 18.6 on old and new values, full binary rows and rollback.",
+        "Verify unchanged external values in logical replication, after-update triggers and crash recovery."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 reuse unchanged external values across row updates",
       "gap_ids": ["DML-03", "STO-06", "TXN-05"],
       "status": "partial",
