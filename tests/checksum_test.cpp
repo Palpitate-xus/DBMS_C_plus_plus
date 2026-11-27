@@ -35,6 +35,52 @@ static void test_compute_checksum_basic() {
     std::cout << "[CHECKSUM] compute basic OK\n";
 }
 
+static uint16_t reference_checksum(const char* data, size_t size) {
+    unsigned sum1 = 0;
+    unsigned sum2 = 0;
+    for (size_t i = 0; i < size; ++i) {
+        sum1 = (sum1 + static_cast<uint8_t>(data[i])) % 255;
+        sum2 = (sum2 + sum1) % 255;
+    }
+    return static_cast<uint16_t>((sum2 << 8) | sum1);
+}
+
+static void test_checksum_matches_previous_format() {
+    std::array<char, 2 * PgPage::PAGE_SIZE + 1> bytes{};
+    uint32_t state = 42;
+    for (char& byte : bytes) {
+        state = state * 1664525u + 1013904223u;
+        byte = static_cast<char>(state >> 24);
+    }
+    for (size_t size : {0u, 1u, 4095u, 4096u, 4097u, 8191u, 8192u, 8193u, 16384u}) {
+        assert(PgPage::computeChecksum(bytes.data() + 1, size) ==
+               reference_checksum(bytes.data() + 1, size));
+    }
+    // Exercise the largest per-block sums, including a nonzero starting sum.
+    bytes.fill(static_cast<char>(255));
+    bytes[4096] = static_cast<char>(254);
+    assert(PgPage::computeChecksum(bytes.data(), bytes.size()) ==
+           reference_checksum(bytes.data(), bytes.size()));
+
+    alignas(8) std::array<char, PgPage::PAGE_SIZE> pageBytes{};
+    PgPage page(pageBytes.data());
+    page.writeChecksum();
+    assert(page.header()->pd_checksum == 0xFFFF && page.verifyChecksum());
+    page.init(42);
+    page.header()->pd_lsn = 12345;
+    pageBytes.back() = 74;
+    page.header()->pd_checksum = 0;
+    const uint16_t expected = reference_checksum(pageBytes.data(), pageBytes.size());
+    assert(expected != 0);
+    page.header()->pd_checksum = expected;
+    const auto saved = pageBytes;
+    assert(page.verifyChecksum() && pageBytes == saved);
+    page.writeChecksum();
+    assert(pageBytes == saved);
+    ++pageBytes.back();
+    assert(!page.verifyChecksum());
+}
+
 static void test_page_init_and_verify() {
     alignas(8) char buf[PgPage::PAGE_SIZE] = {};
     PgPage page(buf);
@@ -364,6 +410,7 @@ static void test_allocator_upgrades_legacy_page_identity() {
 
 int main() {
     test_compute_checksum_basic();
+    test_checksum_matches_previous_format();
     test_page_init_and_verify();
     test_insert_keeps_checksum_valid();
     test_remove_and_update_checksum();

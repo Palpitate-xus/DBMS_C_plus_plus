@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 减少校验数据和日志的开销
+
+PostgreSQL 18 启用页校验后，写页时计算校验值，读页时验证。它的 CRC32C 实现可根据构建和 CPU 选择硬件指令或软件实现。SQLite 的写入日志用跨帧累积的校验值。DuckDB 的单文件块管理器在写块前计算校验值，读回后核对。 [PostgreSQL 数据页校验](https://www.postgresql.org/docs/18/checksums.html) · [PostgreSQL 18.6 CRC32C 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/include/port/pg_crc32c.h) · [SQLite 日志格式](https://www.sqlite.org/fileformat.html#wal_file_format) · [DuckDB 块校验源码](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/single_file_block_manager.cpp#L554)
+
+本项目减少了每次页校验的取余次数，并让写入日志复用支持硬件指令和查表的 CRC32C。两种改动都保持从上一版读写数据和日志的能力。 [测试报告](test-report.md#page-and-wal-checksums-20261127) · [与 PostgreSQL 18.6 的实测](performance-report-2026-10-30.md#page-and-wal-checksum-cost-20261127)
+
 ## 2026-11-27 · 记住各页还能写入多少数据
 
 PostgreSQL 的空闲空间图按树汇总可用字节，写入仍在锁住目标页后检查。SQLite 的 B-tree 可利用页内的空闲区，同时用整页空闲链管理更大的分配。DuckDB 的单文件块管理器用空闲集合来复用整块空间。 [PostgreSQL 空闲空间图](https://www.postgresql.org/docs/18/storage-fsm.html) · [PostgreSQL 写入源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/hio.c) · [SQLite 文件格式](https://www.sqlite.org/fileformat.html#b_tree_pages) · [DuckDB 块分配源码](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/single_file_block_manager.cpp)

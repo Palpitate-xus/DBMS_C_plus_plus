@@ -11,6 +11,23 @@ dbms::Config g_config;
 
 using namespace dbms;
 
+static uint32_t reference_record_crc(const XLogRecord& record) {
+    uint32_t crc = 0xFFFFFFFFu;
+    const auto update = [&crc](const char* bytes, size_t size) {
+        for (size_t i = 0; i < size; ++i) {
+            crc ^= static_cast<uint8_t>(bytes[i]);
+            for (unsigned bit = 0; bit < 8; ++bit) {
+                crc = (crc >> 1) ^ ((crc & 1u) ? 0x82F63B78u : 0u);
+            }
+        }
+    };
+    XLogRecHeader header = record.header;
+    header.xl_crc = 0;
+    update(reinterpret_cast<const char*>(&header), sizeof(header));
+    update(record.data.data(), record.data.size());
+    return crc ^ 0xFFFFFFFFu;
+}
+
 int main() {
     std::cerr << "[WAL BASIC] starting test\n";
     std::string dbname = "wal_basic_db";
@@ -89,6 +106,7 @@ int main() {
         auto recOpt = wal.ReadRecord(lsn);
         if (!recOpt) break;
         const XLogRecord& rec = *recOpt;
+        assert(rec.header.xl_crc == reference_record_crc(rec));
         assert(rec.header.xl_prev == (firstRecord ? 0 : previousLsn));
         firstRecord = false;
         previousLsn = lsn;

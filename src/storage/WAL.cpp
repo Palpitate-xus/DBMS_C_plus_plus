@@ -1,5 +1,6 @@
 #include "WAL.h"
 #include "HeapWalIdentity.h"
+#include "access/IndexChecksum.h"
 #include "storage/WalRecordScan.h"
 #include <fcntl.h>
 #include <sys/file.h>
@@ -95,18 +96,6 @@ std::shared_ptr<std::mutex> walDirMutex(const std::filesystem::path& walDir) {
     auto& entry = walDirMutexRegistry()[walDir.string()];
     if (!entry) entry = std::make_shared<std::mutex>();
     return entry;
-}
-
-// Simple CRC32C implementation (table-less, small)
-uint32_t crc32c(const char* data, size_t len) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= static_cast<uint8_t>(data[i]);
-        for (int j = 0; j < 8; ++j) {
-            crc = (crc >> 1) ^ (0x82F63B78u & static_cast<uint32_t>(-(crc & 1u)));
-        }
-    }
-    return crc ^ 0xFFFFFFFFu;
 }
 
 uint64_t alignLen(uint64_t len, uint64_t align) {
@@ -1356,7 +1345,7 @@ void WALManager::advanceCurrentLsn(uint32_t len) {
 }
 
 uint32_t WALManager::computeCrc(const char* data, size_t len) const {
-    return crc32c(data, len);
+    return index_checksum::crc32c(data, len);
 }
 
 bool WALManager::verifyCrc(const XLogRecord& rec) const {

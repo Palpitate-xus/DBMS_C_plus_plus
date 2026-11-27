@@ -11,13 +11,41 @@ namespace dbms {
 // Checksum (Fletcher-16)
 // ============================================================================
 
-uint16_t PgPage::computeChecksum(const char* data, size_t len) {
-    uint8_t sum1 = 0, sum2 = 0;
-    for (size_t i = 0; i < len; ++i) {
-        sum1 = (sum1 + static_cast<uint8_t>(data[i])) % 255;
-        sum2 = (sum2 + sum1) % 255;
+namespace {
+
+struct Fletcher16 {
+    uint32_t sum1 = 0;
+    uint32_t sum2 = 0;
+
+    void add(const char* data, size_t len) {
+        // Reducing both sums after a block gives the same result as reducing
+        // after each byte. With 4096 bytes, even an all-255 block beginning
+        // at sum1 == sum2 == 254 fits in the 32-bit accumulators.
+        constexpr size_t blockSize = 4096;
+        while (len != 0) {
+            const size_t count = std::min(len, blockSize);
+            for (size_t i = 0; i < count; ++i) {
+                sum1 += static_cast<uint8_t>(data[i]);
+                sum2 += sum1;
+            }
+            sum1 %= 255;
+            sum2 %= 255;
+            data += count;
+            len -= count;
+        }
     }
-    return (static_cast<uint16_t>(sum2) << 8) | sum1;
+
+    uint16_t result() const {
+        return static_cast<uint16_t>((sum2 << 8) | sum1);
+    }
+};
+
+}  // namespace
+
+uint16_t PgPage::computeChecksum(const char* data, size_t len) {
+    Fletcher16 checksum;
+    checksum.add(data, len);
+    return checksum.result();
 }
 
 void PgPage::writeChecksum() {
@@ -32,19 +60,18 @@ void PgPage::writeChecksum() {
 
 bool PgPage::verifyChecksum() const {
     const PageHeaderData* h = header();
-    uint16_t saved = h->pd_checksum;
+    const uint16_t saved = h->pd_checksum;
     if (saved == 0) return false;
-    uint8_t sum1 = 0;
-    uint8_t sum2 = 0;
-    const auto* bytes = reinterpret_cast<const uint8_t*>(buf_);
     constexpr size_t checksumOffset = offsetof(PageHeaderData, pd_checksum);
-    for (size_t i = 0; i < PAGE_SIZE; ++i) {
-        const uint8_t value = (i == checksumOffset || i == checksumOffset + 1)
-            ? 0 : bytes[i];
-        sum1 = static_cast<uint8_t>((sum1 + value) % 255);
-        sum2 = static_cast<uint8_t>((sum2 + sum1) % 255);
-    }
-    const uint16_t computed = (static_cast<uint16_t>(sum2) << 8) | sum1;
+    constexpr size_t checksumSize = sizeof(h->pd_checksum);
+    constexpr size_t afterChecksum = checksumOffset + checksumSize;
+    Fletcher16 checksum;
+    checksum.add(buf_, checksumOffset);
+    // Treat the stored field as zero bytes while keeping its positions in
+    // the running second sum. Verification never writes to the page.
+    checksum.sum2 = (checksum.sum2 + checksumSize * checksum.sum1) % 255;
+    checksum.add(buf_ + afterChecksum, PAGE_SIZE - afterChecksum);
+    const uint16_t computed = checksum.result();
     return saved == (computed == 0 ? 0xFFFF : computed);
 }
 

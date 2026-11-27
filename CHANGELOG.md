@@ -1,9 +1,18 @@
 # 更新日志
 
 <details>
+<summary>读写数据时，检查数据是否损坏更快了</summary>
+
+数据库读取表里的数据、写入修改记录时，检查数据是否损坏所花的时间更少。原有数据库可以直接打开。
+
+2026-11-27 · [测试报告](docs/test-report.md#page-and-wal-checksums-20261127) · [性能报告](docs/performance-report-2026-10-30.md#page-and-wal-checksum-cost-20261127)
+
+</details>
+
+<details>
 <summary>连续写入大表更快了</summary>
 
-例如批量添加订单时，数据库会记住刚检查过的页还剩多少空间。下一行写入可以直接跳过放不下它的页。
+例如批量添加订单时，数据库会记住哪里已经放不下新记录，下一笔订单可以直接跳过这些位置。
 
 2026-11-27 · [测试报告](docs/test-report.md#observed-heap-space-20261127) · [性能报告](docs/performance-report-2026-10-30.md#observed-heap-space-cost-20261127)
 
@@ -12,23 +21,20 @@
 <details>
 <summary>大表清理后，插入和更新更快了</summary>
 
-例如给一张很大的订单表添一笔，数据库可以直接复用清理出的空页，省去逐页寻找写入位置的时间。更新也可以这样复用空间。
+清理订单表腾出空间后，添加或修改订单时可以优先使用这些空位，少花时间寻找写入位置。
 
 2026-11-27 · [测试报告](docs/test-report.md#direct-reclaimed-page-write-20261127) · [性能报告](docs/performance-report-2026-10-30.md#direct-reclaimed-page-cost-20261127)
 
 </details>
 
 <details>
-<summary>清理表后，重启也能读到新写入的数据</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 清理表后，重启也能读到新写入的数据
 
 插入或更新复用 `VACUUM` 腾出的空间时，数据库会先把这块空间从空闲清单里取出，避免新数据写进去后，重启却打不开这张表。
 
-2026-11-27 · [测试报告](docs/test-report.md#heap-page-reclaim-20261127) · [性能报告](docs/performance-report-2026-10-30.md#heap-page-reclaim-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#heap-page-reclaim-20261127) · [性能报告](docs/performance-report-2026-10-30.md#heap-page-reclaim-cost-20261127)
 
 ## 2026-11-26 · 一笔事务里连续修改订单更快了
 
