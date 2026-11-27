@@ -5704,10 +5704,19 @@ static ExprValue castToCharacter(const ExprValue& value,
     return ExprValue(resultType, std::move(converted), false);
 }
 
+static ExprValue castPgLsn(const ExprValue& value, const std::string& sourceType) {
+    if (sourceType != "pg_lsn" && !isTextCastSourceType(sourceType))
+        throw DbError("42846", "cannot cast type " + sourceType + " to pg_lsn");
+    if (value.isNull) return ExprValue("pg_lsn", "", true);
+    return ExprValue("pg_lsn", pg_lsn::format(pg_lsn::require(value.value)));
+}
+
 ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) const {
     if (e) {
         ExprValue v = eval(e->operand.get(), ctx);
         if (e->implicit && e->typeMods.empty()) {
+            if (e->typeName == "pg_catalog.pg_lsn")
+                return castPgLsn(v, ExprHelper::canonicalResultTypeName(v.typeName));
             const auto target = ExprHelper::canonicalResultTypeName(e->typeName);
             // A typed NULL carries no node bytes. Keep explicit casts and
             // non-NULL input under the catalog type's normal input guard.
@@ -6082,12 +6091,7 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         if (v.isNull) return ExprValue("tsvector","",true);
         return ExprValue("tsvector",TsVectorValue::parse(v.value).toString(),false);
     }
-    if (targetBase == "pg_lsn") {
-        if (sourceType != "pg_lsn" && !isTextCastSourceType(sourceType))
-            throw DbError("42846", "cannot cast type " + sourceType + " to pg_lsn");
-        if (v.isNull) return ExprValue("pg_lsn", "", true);
-        return ExprValue("pg_lsn", pg_lsn::format(pg_lsn::require(v.value)));
-    }
+    if (targetBase == "pg_lsn") return castPgLsn(v, sourceType);
     if (targetBase=="jsonb") {
         const auto source=common_type_detail::canonical(sourceType);
         if (source!="unknown" && source!="json" && source!="jsonb" &&
@@ -7250,17 +7254,25 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     // After signature selection, an invalid scalar OVER role precedes input
     // conversion. Ordinary UNKNOWN literal conversion still belongs to
     // analysis, including unused branches. Evaluate only a literal codec.
+    const auto& selected = candidates.front();
     for(size_t i=0;i<inputs.size() && !call->hasOver;++i)if(inputs[i]=="unknown") {
         const auto* literal=dynamic_cast<const LiteralExpr*>(call->args[i].get());
         if(!literal || literal->preparedSubquery || !literal->typeName.empty() ||
            !isQuotedString(literal->value))continue;
-        CastExpr conversion;conversion.typeName=candidates.front().inputs[i];conversion.implicit=true;
-        conversion.operand=std::make_unique<LiteralExpr>(*literal);
         ExprEvaluator pure;pure.setCurrentDB(database);
+        // A builtin signature already names the actual pg_catalog type. A
+        // fresh search_path lookup could substitute a user type at this site.
+        if (!selected.stored && selected.inputs[i] == "pg_lsn") {
+            const auto value = pure.eval(literal, RowContext{});
+            (void)castPgLsn(value, ExprHelper::canonicalResultTypeName(value.typeName));
+            continue;
+        }
+        CastExpr conversion;conversion.typeName=selected.inputs[i];conversion.implicit=true;
+        conversion.operand=std::make_unique<LiteralExpr>(*literal);
         pure.bindScalarFunctions(&conversion,engine);
         (void)pure.eval(&conversion,RowContext{});
     }
-    return candidates.front();
+    return selected;
 }
 
 // Generic stored names have the same declaration/implicit-cast rules as
@@ -7775,7 +7787,20 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
             for(size_t i=0;i<resolved.inputs.size();++i) {
                 const auto input=scalarSignatureInputType(ExprHelper::inferParsedInputType(function->args[i].get(),{},currentDB_,engine,this));
                 if(input==resolved.inputs[i])continue;
-                auto cast=std::make_unique<CastExpr>();cast->typeName=resolved.inputs[i];cast->implicit=true;
+                auto target = resolved.inputs[i];
+                if (!resolved.stored && target == "pg_lsn") {
+                    if (auto* literal = dynamic_cast<LiteralExpr*>(function->args[i].get());
+                        input == "unknown" && literal && literal->typeName.empty() &&
+                        !literal->preparedSubquery && !literal->arraySubquery) {
+                        const auto value = castPgLsn(eval(literal, RowContext{}), input);
+                        literal->typeName = value.typeName;
+                        literal->analyzedPrimitiveConstant = true;
+                        if (!value.isNull) literal->value = value.value;
+                        continue;
+                    }
+                    target = "pg_catalog.pg_lsn";
+                }
+                auto cast=std::make_unique<CastExpr>();cast->typeName=std::move(target);cast->implicit=true;
                 cast->operand=std::move(function->args[i]);function->args[i]=std::move(cast);
             }
             if (resolved.stored) {
@@ -8207,12 +8232,15 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         const auto resolved=resolveTypedScalar(name,inputs,e,{"pg_catalog"},owner,currentDB_);
         if(!resolved.found)throw DbError("42883","function does not exist: "+name);
         for(size_t i=0;i<args.size();++i) {
-            if(scalarSignatureInputType(args[i].typeName)==resolved.inputs[i]) continue;
+            const auto source = scalarSignatureInputType(args[i].typeName);
+            if(source==resolved.inputs[i]) continue;
             // The strict function can receive an inferred NULL node without
             // enabling casts or text/binary input for arbitrary node strings.
             if (args[i].isNull && resolved.inputs[i] == "pg_node_tree" &&
                 invocationCallback->second.target<SqlGetExpressionFunction>())
                 args[i] = ExprValue("pg_node_tree", "", true);
+            else if (resolved.inputs[i] == "pg_lsn")
+                args[i] = castPgLsn(args[i], source);
             else args[i]=evalCast(nullptr,ctx,args[i],resolved.inputs[i]);
         }
     }

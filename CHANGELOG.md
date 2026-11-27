@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>计算日志增加了多少字节更快了</summary>
+
+用 SQL 比较两次读到的日志位置时，数据库省去了多次重复检查。
+
+2026-11-27 · [测试报告](docs/test-report.md#wal-difference-input-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-difference-input-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以用 SQL 查看数据库写了多少日志</summary>
 
 在批量导入前后各查一次日志位置，就能算出这次导入期间增加了多少字节。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>批量写入占用的日志空间更少了</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 批量写入占用的日志空间更少了
 
 例如，批量添加订单时，数据库可以跳过数据文件里的空白，少写一些恢复时用的日志。
 
-2026-11-27 · [测试报告](docs/test-report.md#zero-gap-heap-wal-20261127) · [性能报告](docs/performance-report-2026-10-30.md#zero-gap-heap-wal-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#zero-gap-heap-wal-20261127) · [性能报告](docs/performance-report-2026-10-30.md#zero-gap-heap-wal-cost-20261127)
 
 ## 2026-11-27 · 批量添加或修改记录时少做重复检查
 

@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 reuse the builtin WAL difference input type",
+      "gap_ids": ["TYPE-21", "FUNC-01"],
+      "status": "partial",
+      "evidence": ["src/expression/ExprEvaluator.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_position_protocol_e2e_test.py"],
+      "verification": [
+        "Compare builtin and user-defined overloads when a custom pg_lsn type comes first in search_path.",
+        "Check typed NULL, escaped literals, invalid input, binary values and physical WAL positions against reference and recovery fixtures.",
+        "Repeat paired SQL latency measurements and count catalog file calls in an independent trace."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 report current WAL byte position in SQL",
       "gap_ids": ["WAL-02", "TYPE-21", "FUNC-01"],
       "status": "partial",

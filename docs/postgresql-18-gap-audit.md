@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 日志差值可以正确处理同名类型
+
+选中内置 `pg_wal_lsn_diff` 后，字符串参数使用实际的 `pg_catalog.pg_lsn` 定义。显式类型转换和同名自定义函数继续按 SQL 的查找规则解析。`TYPE-21` 和 `FUNC-01` 保持部分实现。 [测试报告](test-report.md#wal-difference-input-20261127) · [性能报告](performance-report-2026-10-30.md#wal-difference-input-cost-20261127)
+
 ## 2026-11-27 · 查询数据库的日志位置和字节差值
 
 `pg_current_wal_lsn()` 和 `pg_current_wal_insert_lsn()` 返回当前数据库的写入边界。`pg_wal_lsn_diff()` 支持整个 64 位位置范围的精确差值。`pg_lsn` 使用 PostgreSQL 的类型编号 3220 和 8 字节二进制协议格式。刷盘位置函数和完整类型运算符仍待补齐。`WAL-02`、`TYPE-21` 和 `FUNC-01` 保持部分实现。 [用法](MANUAL.md#查看日志位置) · [功能验证](test-report.md#wal-position-20261127)

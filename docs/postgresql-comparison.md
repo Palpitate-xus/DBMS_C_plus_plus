@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 内置日志差值使用已经选定的输入类型
+
+PostgreSQL 从系统目录缓存按函数名取候选，再选定参数类型。SQLite 按函数名在内存查找应用注册和内置函数。DuckDB 从目录取得标量函数条目，经参数绑定选定签名后使用对应的转换。本项目在选中内置日志差值函数后，直接使用已经确定的参数类型转换字符串。 [PostgreSQL 18.6 函数候选](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1225) · [PostgreSQL 函数参数](https://www.postgresql.org/docs/18/typeconv-func.html) · [SQLite 函数查找](https://github.com/sqlite/sqlite/blob/master/src/callback.c) · [DuckDB 函数绑定](https://github.com/duckdb/duckdb/blob/main/src/function/function_binder.cpp)
+
+用自定义同名类型与同名函数验证了查找规则。选中的内置函数按本来的日志位置类型接收输入。普通差值更快，直接查看日志位置和显式指定输入类型的耗时仍待改善。 [功能验证](test-report.md#wal-difference-input-20261127) · [耗时对照](performance-report-2026-10-30.md#wal-difference-input-cost-20261127)
+
 ## 2026-11-27 · 用 SQL 查看写入日志的位置
 
 PostgreSQL 18.6 分别报告整个集群的日志插入、写入和刷盘位置。本项目为各数据库维护自己的日志，插入时同步写入，前两个函数都报告当前数据库的写入边界。SQLite 的回调报告提交后日志中的页数，DuckDB 的数据库大小查询报告日志占用。 [PostgreSQL 管理函数](https://www.postgresql.org/docs/18/functions-admin.html) · [SQLite 写入回调](https://www.sqlite.org/c3ref/wal_hook.html) · [DuckDB 数据库大小](https://duckdb.org/docs/2.0/configuration/pragmas#database-size)

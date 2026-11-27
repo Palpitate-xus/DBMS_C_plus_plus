@@ -137,6 +137,39 @@ def binary_values(wire):
         assert messages[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")]
 
 
+def resolved_input_type(wire):
+    wire.command("CREATE DOMAIN public.pg_lsn AS text CHECK (VALUE = 'custom')",
+                 "CREATE DOMAIN")
+    wire.command("SET search_path TO public, pg_catalog", "SET")
+    wire.query("SELECT 'custom'::pg_lsn::text AS v", rows=[("custom",)], fields=[("v", 25)])
+
+    unqualified = "SELECT pg_wal_lsn_diff('1/0', '0/FFFFFFFF') AS v"
+    qualified = "SELECT pg_catalog.pg_wal_lsn_diff('1/0', '0/FFFFFFFF') AS v"
+    for sql in (unqualified, qualified):
+        wire.query(sql, rows=[("1",)], fields=[("v", NUMERIC)])
+    wire.query("SELECT pg_catalog.pg_wal_lsn_diff(NULL, '0/0') AS v",
+               rows=[(None,)], fields=[("v", NUMERIC)])
+    wire.query(r"SELECT pg_wal_lsn_diff($$a/2$$, E'0/\x31') AS v",
+               rows=[("42949672961",)], fields=[("v", NUMERIC)])
+    wire.query("SELECT pg_catalog.pg_wal_lsn_diff('bad', '0/0') AS v",
+               tag=None, state="22P02")
+    wire.query("SELECT CASE WHEN true THEN 1 ELSE pg_catalog.pg_wal_lsn_diff('bad', '0/0') END AS v",
+               tag=None, state="22P02")
+    wire.query("SELECT pg_catalog.pg_wal_lsn_diff('bad', '0/0') OVER () AS v",
+               tag=None, state="42809")
+
+    wire.command("CREATE FUNCTION public.pg_wal_lsn_diff(a text,b text) RETURNS integer "
+                 "LANGUAGE SQL AS $$ SELECT 123 $$", "CREATE FUNCTION")
+    wire.query(unqualified, rows=[("123",)], fields=[("v", 23)])
+    wire.query(qualified, rows=[("1",)], fields=[("v", NUMERIC)])
+    wire.query("SELECT pg_wal_lsn_diff('1/0'::pg_catalog.pg_lsn,'0/FFFFFFFF'::pg_catalog.pg_lsn) AS v",
+               rows=[("1",)], fields=[("v", NUMERIC)])
+    wire.command("DROP FUNCTION public.pg_wal_lsn_diff(text, text)", "DROP FUNCTION")
+    wire.query(unqualified, rows=[("1",)], fields=[("v", NUMERIC)])
+    wire.command("DROP DOMAIN public.pg_lsn", "DROP DOMAIN")
+    wire.command("RESET search_path", "RESET")
+
+
 def main():
     client = runner.load_protocol_client()
     server = runner.start_ours(client)
@@ -144,6 +177,7 @@ def main():
         wire = Wire(client, server["sock"])
         sql_values(wire)
         binary_values(wire)
+        resolved_input_type(wire)
         endpoint = ("127.0.0.1", server["port"])
         with closing(socket.create_connection(endpoint, runner.wire_timeout())) as peer:
             client.startup(peer, "alice", "info")
