@@ -204,12 +204,19 @@ int main() {
     check("original action and output volatile sites each execute once",captured(o,"MERGE 1",1,2)&&record(cell(o.result),{23,1007})&&scalar(field(cell(o.result),0),"integer","7")&&scalar(cell(o.result,0,1),"bigint","2")&&observeSequence("ms_changes",false)==2&&observeSequence("ms_outputs",false)==2);
     ExprValue detached=cell(o.result)?*cell(o.result):ExprValue{};
     const auto* a=field(&detached,1);std::weak_ptr<const CompoundDatum> weak=a?a->compound:std::shared_ptr<const CompoundDatum>{};
+    reset();
+    o=run("MERGE INTO ms_target AS t USING "
+          "(VALUES (1,7,'boolean'::regtype,'[0:2]={1,NULL,3}'::int[])) AS s(k,x,r,a) "
+          "ON t.id=s.k WHEN MATCHED THEN UPDATE SET n=s.x RETURNING ROW(s.r,s.a)", true);
+    check("inline source retains real reference and array cells",
+          captured(o,"MERGE 1",1,1)&&record(cell(o.result),{2206,1007})&&
+          reference(field(cell(o.result),0),16)&&array(field(cell(o.result),1),"integer[]",{"1",{},"3"},0,true));
     o={};after={};clearLastDmlResult();
     if(g_engine.dropDatabase(database)!=DBStatus::OK)throw std::runtime_error("drop actual fixture failed");
     const bool detachedGood=record(&detached,{23,1007})&&array(field(&detached,1),"integer[]",{"1",{},"3"},0,true)&&!weak.expired();
     detached=ExprValue{};
     check("source payload owns values beyond statement relation and releases last owner",detachedGood&&weak.expired());
     cleanupTestDb(name);finalCleanupTestData();
-    std::cout<<"MERGE_SOURCE_OWNING_TERMINAL controls="<<controls<<" expected=19 failures="<<failures.size()<<"\n";
-    return controls==19&&failures.empty()?0:1;
+    std::cout<<"MERGE_SOURCE_OWNING_TERMINAL controls="<<controls<<" expected=20 failures="<<failures.size()<<"\n";
+    return controls==20&&failures.empty()?0:1;
 }

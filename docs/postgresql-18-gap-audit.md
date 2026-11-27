@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · MERGE 使用 VALUES 来源
+
+`MERGE USING (VALUES ...)` 可以使用列别名并把真实来源值用于匹配、动作和 `RETURNING`。已对照 PostgreSQL 18.6 核对公共类型、二进制参数与结果、权限和语句回滚，并完成两种文件系统上的强制重启验证。`DML-04`、`DML-05` 和 `PROTO-04` 保持部分实现，一般子查询来源、外连接来源和省略目标列名的插入分支仍待实现。 [测试报告](test-report.md#merge-values-20261127) · [性能报告](performance-report-2026-10-30.md#merge-values-cost-20261127)
+
 ## 2026-11-27 · 批量写入时复用表定义
 
-结构化 `INSERT`、带 `WITH` 的插入、`MERGE` 的插入分支和 `COPY FROM STDIN` 可以在同一命令内复用已校验的表定义。已验证多行默认值、跨网络消息导入、并发结构修改和保存点回滚。`MERGE USING (VALUES ...)` 仍返回 `0A000`。`DML-01`、`DML-04`、`DML-06` 和 `TYPE-19` 保持部分实现。 [测试报告](test-report.md#batch-insert-schema-20261127) · [性能报告](performance-report-2026-10-30.md#batch-insert-schema-cost-20261127)
+结构化 `INSERT`、带 `WITH` 的插入、`MERGE` 的插入分支和 `COPY FROM STDIN` 可以在同一命令内复用已校验的表定义。已验证多行默认值、跨网络消息导入、并发结构修改和保存点回滚。`DML-01`、`DML-04`、`DML-06` 和 `TYPE-19` 保持部分实现。 [测试报告](test-report.md#batch-insert-schema-20261127) · [性能报告](performance-report-2026-10-30.md#batch-insert-schema-cost-20261127)
 
 ## 2026-11-27 · 写入新记录时确定其位置
 

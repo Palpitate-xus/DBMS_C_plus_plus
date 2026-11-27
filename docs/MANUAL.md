@@ -1529,12 +1529,15 @@ DELETE FROM events WHERE id = 7 RETURNING id;
 ### MERGE
 
 ```sql
-MERGE INTO target USING source ON target.ID = source.ID
-    WHEN MATCHED THEN UPDATE SET NAME = source.NAME
-    WHEN NOT MATCHED THEN INSERT (ID, NAME) VALUES (source.ID, source.NAME);
+MERGE INTO inventory AS inventory_row
+USING (VALUES (101, 4), (102, 9)) AS incoming(id, quantity)
+ON inventory_row.id = incoming.id
+WHEN MATCHED THEN UPDATE SET quantity = incoming.quantity
+WHEN NOT MATCHED THEN INSERT (id, quantity) VALUES (incoming.id, incoming.quantity)
+RETURNING inventory_row.id, incoming.quantity;
 ```
 
-当前 typed executor 仅支持单源表、一个 `MATCHED` 分支和一个 `NOT MATCHED` 分支；支持 `UPDATE`/`INSERT`/`DO NOTHING`。多 `WHEN`、`BY SOURCE`/`BY TARGET`、`DELETE`、复杂 source query 和 `RETURNING` 会明确拒绝。
+可以使用普通表、受支持的内连接或交叉连接，以及内联 `VALUES` 作为来源。每条记录按书写顺序检查 `WHEN`，执行第一条符合条件的分支。支持 `UPDATE`、`INSERT`、`DELETE`、`DO NOTHING` 和返回目标及来源列。插入分支需列出目标列名。一般子查询来源、外连接来源和 `RETURNING` 中的 `来源别名.*` 仍待支持。 [MERGE 测试](test-report.md#merge-values-20261127)
 
 ### REPLACE INTO (MySQL 兼容)
 

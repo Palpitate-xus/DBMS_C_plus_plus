@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 accept inline VALUES as a MERGE source",
+      "gap_ids": ["DML-04", "DML-05", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/parser/parser.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/merge_returning_source_owning_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Compare PostgreSQL 18.6 on aliases, common types, single evaluation, all mutation branches, binary parameters and returned source values.",
+        "Verify permissions, cardinality and unique violations, savepoint rollback, and forced restart in both builds on ext4 and tmpfs.",
+        "Measure identical MERGE workloads with a prefilled source table and inline VALUES, and compare both forms with PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 reuse the checked table definition during a batch write",
       "gap_ids": ["DML-01", "DML-04", "DML-06", "TYPE-19"],
       "status": "partial",

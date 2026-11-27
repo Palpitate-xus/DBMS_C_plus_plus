@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 直接给出 MERGE 的来源数据
+
+PostgreSQL 18.6 接受查询作为 `MERGE` 来源，在找到匹配后按顺序检查 `WHEN`。DuckDB 同样允许使用查询提供来源数据。SQLite 的 `INSERT ... ON CONFLICT` 在主键或唯一约束冲突时决定是否更新。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [DuckDB MERGE](https://duckdb.org/docs/stable/sql/statements/merge_into.html) · [SQLite UPSERT](https://sqlite.org/lang_upsert.html)
+
+本项目通过已有的 `VALUES` 查询执行路径生成来源列及行值，再执行 MERGE 的匹配和写入。返回来源列时沿用实际值、空值和类型信息。完整子查询来源及 PostgreSQL 的其他 MERGE 分支语法仍有待补齐。 [测试报告](test-report.md#merge-values-20261127) · [性能报告](performance-report-2026-10-30.md#merge-values-cost-20261127)
+
 ## 2026-11-27 · 批量写入时复用表定义
 
 PostgreSQL 18.6 在初始化写入计划时为目标表准备执行状态，其他会话更改目录时通过共享消息通知缓存失效。SQLite 用随表结构变化的版本号检查预编译语句是否需要重编。DuckDB 的插入执行状态持有已经确定的目标表，以批次输入数据。 [PostgreSQL 写入计划](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L4351) · [PostgreSQL 缓存失效](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/inval.c#L861) · [SQLite 表结构版本](https://www.sqlite.org/fileformat2.html#the_schema_cookie) · [DuckDB 插入执行](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_insert.cpp#L94)

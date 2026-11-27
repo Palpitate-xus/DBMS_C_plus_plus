@@ -3876,7 +3876,8 @@ static std::unique_ptr<FromItem> parseFromAtom(const std::vector<std::string>& t
     } else if (!item->only && tokens[pos] == "(") {
         const auto nestedTokens = collectParenthesized(tokens, pos);
         SQLParser parser;
-        auto nested = parser.parse(joinParserTokens(nestedTokens, 0, nestedTokens.size()));
+        item->subquerySql = joinParserTokens(nestedTokens, 0, nestedTokens.size());
+        auto nested = parser.parse(item->subquerySql);
         if (!nested.isValid() || !dynamic_cast<SelectStmt*>(nested.stmt.get())) return nullptr;
         item->type = FromItem::Type::Subquery;
         item->subquery = std::move(nested.stmt);

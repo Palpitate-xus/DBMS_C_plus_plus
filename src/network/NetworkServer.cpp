@@ -4784,7 +4784,11 @@ bool protocolHasReturningTransition(const Stmt* parsed) {
 
 bool describePreparedReturningDeclaration(const std::string& sql,Session& session,const Stmt* parsed,
     std::vector<PgColumnDescription>& columns,const std::vector<uint32_t>& parameterOids) {
-    if (!protocolHasReturningTransition(parsed)) {
+    const auto* merge = dynamic_cast<const MergeStmt*>(parsed);
+    const bool inlineMergeReturning = merge && !merge->returning.empty() && merge->source &&
+        merge->source->type == FromItem::Type::Subquery && merge->source->subquery &&
+        merge->source->subquery->command == SqlCommand::Values;
+    if (!inlineMergeReturning && !protocolHasReturningTransition(parsed)) {
         const auto* insert = dynamic_cast<const InsertStmt*>(parsed);
         const auto* update = dynamic_cast<const UpdateStmt*>(parsed);
         const auto* remove = dynamic_cast<const DeleteStmt*>(parsed);

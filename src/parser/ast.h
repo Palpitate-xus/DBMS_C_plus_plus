@@ -819,6 +819,7 @@ struct FromItem {
     // Preserve the list rather than leaving its '(' as ignored tail tokens.
     std::vector<std::string> columnAliases;
     StmtPtr subquery;          // Derived query or the typed producer of a function source.
+    std::string subquerySql;   // SQL of a parsed derived query, for standalone binding.
     bool withOrdinality = false;
     std::string joinType;      // INNER, LEFT, RIGHT, FULL, CROSS
     std::unique_ptr<FromItem> left;

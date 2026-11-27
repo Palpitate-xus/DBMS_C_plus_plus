@@ -3,6 +3,110 @@
 
 import importlib.util
 from pathlib import Path
+import struct
+
+
+def check_values_source(runner, client, sock):
+    def check(sql, *, rows=(), tag=None, state=None, types=(), names=(), ready=b"I"):
+        frames = client.simple_query(sock, sql)
+        actual, code, message, labels, command, oids = runner.decode_wire_result(
+            frames, include_types=True)
+        assert (code, command, labels, oids, frames[-1]) == (
+            state, tag, list(names), list(types), (b"Z", ready)), (sql, message, frames)
+        assert sorted(map(tuple, actual), key=repr) == sorted(rows, key=repr), (sql, actual, rows)
+
+    check("CREATE TABLE merge_values_target (id int PRIMARY KEY, payload text UNIQUE)", tag="CREATE TABLE")
+    check("INSERT INTO merge_values_target VALUES (1,'old'),(4,'remove')", tag="INSERT 0 2")
+    check(
+        'MERGE INTO merge_values_target AS dst USING '
+        '''(VALUES (1, ''::text, 'upper', 11::bigint), (2, NULL, 'second', 12), '''
+        '''(3, 'NULL', NULL, 13)) AS "Input"(key, "value", "Value", n) '''
+        '''ON dst.id = "Input".key WHEN MATCHED THEN UPDATE SET payload = "Input"."value" '''
+        '''WHEN NOT MATCHED BY TARGET THEN INSERT (id,payload) VALUES (key,"Input"."value") '''
+        '''WHEN NOT MATCHED BY SOURCE THEN DELETE '''
+        '''RETURNING merge_action() AS action, dst.id, dst.payload, "Input"."value" AS input, '''
+        '''"Input"."Value" AS extra, "Input".n''',
+        rows=[("UPDATE", "1", "", "", "upper", "11"),
+              ("INSERT", "2", None, None, "second", "12"),
+              ("INSERT", "3", "NULL", "NULL", None, "13"),
+              ("DELETE", "4", "remove", None, None, None)],
+        names=("action", "id", "payload", "input", "extra", "n"),
+        types=(25, 23, 25, 25, 25, 20), tag="MERGE 4")
+
+    check("MERGE INTO merge_values_target AS dst USING (VALUES (5, 'no alias')) "
+          "ON dst.id=column1 WHEN NOT MATCHED THEN INSERT (id,payload) VALUES (column1,column2) "
+          "RETURNING column2", rows=[("no alias",)], names=("column2",), types=(25,), tag="MERGE 1")
+
+    check("BEGIN", tag="BEGIN", ready=b"T")
+    check("SAVEPOINT merge_values_save", tag="SAVEPOINT", ready=b"T")
+    check("MERGE INTO merge_values_target AS t USING (VALUES (1,'different'),(6,'NULL')) AS s(k,v) "
+          "ON t.id=s.k WHEN MATCHED THEN UPDATE SET payload=s.v "
+          "WHEN NOT MATCHED THEN INSERT (id,payload) VALUES (s.k,s.v)", state="23505", ready=b"E")
+    check("ROLLBACK TO SAVEPOINT merge_values_save", tag="ROLLBACK", ready=b"T")
+    check("COMMIT", tag="COMMIT")
+    check("MERGE INTO merge_values_target AS t USING (VALUES (1,'a'),(1,'b')) AS s(k,v) "
+          "ON t.id=s.k WHEN MATCHED THEN UPDATE SET payload=s.v", state="21000")
+    check("MERGE INTO merge_values_target AS t USING (VALUES (1),(2,3)) AS s(k) "
+          "ON false WHEN MATCHED THEN DO NOTHING", state="42601")
+    check("MERGE INTO merge_values_target AS t USING (VALUES (1)) AS s(k,v) "
+          "ON false WHEN MATCHED THEN DO NOTHING", state="42P10")
+    check("MERGE INTO merge_values_target AS t USING (VALUES (1)) AS s(id) "
+          "ON id=s.id WHEN MATCHED THEN DO NOTHING", state="42702")
+    check("MERGE INTO merge_values_target AS t USING (VALUES (1),('bad')) AS s(k) "
+          "ON t.id=s.k WHEN MATCHED THEN DO NOTHING", state="22P02")
+    check("SELECT id,payload FROM merge_values_target ORDER BY id",
+          rows=[("1", ""), ("2", None), ("3", "NULL"), ("5", "no alias")],
+          names=("id", "payload"), types=(23, 25), tag="SELECT 4")
+
+    check("CREATE SEQUENCE merge_values_seq", tag="CREATE SEQUENCE")
+    check("MERGE INTO merge_values_target AS t USING (VALUES (7,nextval('merge_values_seq')),"
+          "(8,nextval('merge_values_seq'))) AS s(k,v) ON t.id=s.k "
+          "WHEN NOT MATCHED THEN INSERT (id,payload) VALUES (s.k,s.v::text || ' seq') "
+          "RETURNING s.v AS first_value,s.v AS same_value",
+          rows=[("1", "1"), ("2", "2")], names=("first_value", "same_value"),
+          types=(20, 20), tag="MERGE 2")
+    check("SELECT nextval('merge_values_seq') AS next", rows=[("3",)],
+          names=("next",), types=(20,), tag="SELECT 1")
+
+    sql = ("MERGE INTO merge_values_target AS t USING (VALUES ($1::int,$2::bigint)) AS s(k,v) "
+           "ON t.id=s.k WHEN NOT MATCHED THEN INSERT (id,payload) VALUES (s.k,'binary') RETURNING s.v")
+    name = b"merge_inline\0"
+    sync = client.typed(b"S")
+    parse = client.typed(b"P", name + sql.encode() + b"\0" + struct.pack("!HII", 2, 23, 20))
+    sock.sendall(parse + client.typed(b"D", b"S" + name) + sync)
+    described = client.read_until_ready(sock)
+    assert [kind for kind, _ in described] == [b"1", b"t", b"T", b"Z"], described
+    assert described[1][1] == struct.pack("!HII", 2, 23, 20), described
+    assert client.row_description_fields(described) == [(b"v", 0, 0, 20, 8, -1, 0)], described
+    arguments = (struct.pack("!HHH", 1, 1, 2) + struct.pack("!ii", 4, 9) +
+                 struct.pack("!iq", 8, 9000000000) + struct.pack("!HH", 1, 1))
+    bind = client.typed(b"B", b"\0" + name + arguments)
+    sock.sendall(bind + client.typed(b"D", b"P\0") + client.typed(b"E", b"\0" + bytes(4)) + sync)
+    executed = client.read_until_ready(sock)
+    assert [kind for kind, _ in executed] == [b"2", b"T", b"D", b"C", b"Z"], executed
+    assert client.row_description_fields(executed) == [(b"v", 0, 0, 20, 8, -1, 1)], executed
+    assert client.data_row_values(executed) == [[struct.pack("!q", 9000000000)]], executed
+    assert executed[-2:] == [(b"C", b"MERGE 1\0"), (b"Z", b"I")], executed
+
+    check("CREATE TABLE merge_values_private (v text)", tag="CREATE TABLE")
+    check("INSERT INTO merge_values_private VALUES ('permitted')", tag="INSERT 0 1")
+    check("CREATE ROLE merge_values_reader", tag="CREATE ROLE")
+    check("GRANT SELECT ON merge_values_target TO merge_values_reader", tag="GRANT")
+    check("GRANT UPDATE ON merge_values_target TO merge_values_reader", tag="GRANT")
+    access = ("MERGE INTO merge_values_target AS t USING "
+              "(VALUES (1,(SELECT v FROM merge_values_private))) AS s(k,v) "
+              "ON t.id=s.k WHEN MATCHED THEN UPDATE SET payload=s.v")
+    check("SET ROLE merge_values_reader", tag="SET")
+    check(access, state="42501")
+    check("SELECT payload FROM merge_values_target WHERE id=1", rows=[("",)],
+          names=("payload",), types=(25,), tag="SELECT 1")
+    check("RESET ROLE", tag="RESET")
+    check("GRANT SELECT ON merge_values_private TO merge_values_reader", tag="GRANT")
+    check("SET ROLE merge_values_reader", tag="SET")
+    check(access, tag="MERGE 1")
+    check("SELECT payload FROM merge_values_target WHERE id=1", rows=[("permitted",)],
+          names=("payload",), types=(25,), tag="SELECT 1")
+    check("RESET ROLE", tag="RESET")
 
 
 def main():
@@ -148,6 +252,7 @@ def main():
         assert state is None, (state, message)
         assert rows == [["1", "10"]], rows
 
+        check_values_source(runner, client, sock)
         print("[MERGE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

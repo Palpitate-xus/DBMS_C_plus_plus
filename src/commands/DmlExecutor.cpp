@@ -45,6 +45,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <variant>
 
 extern dbms::StorageEngine g_engine;
 
@@ -1688,7 +1689,7 @@ OpPtr buildPreparedInsertJoinSource(const std::shared_ptr<PreparedQuery>& query,
     SelectStmt* select, Session& session,
     const std::shared_ptr<PreparedQueryExecution>& execution);
 
-void checkPreparedInsertSources(const PreparedQuery& query, Session& session) {
+void checkPreparedDmlSources(const PreparedQuery& query, Session& session) {
     if (sessionIsAdmin(session)) return;
     std::map<size_t, std::set<std::string>> referenced;
     const std::function<bool(const FromItem*, const FromItem*)> contains =
@@ -1757,6 +1758,8 @@ void checkPreparedInsertSources(const PreparedQuery& query, Session& session) {
             for (const auto& projected : projections->second)
                 if (projected.column) add(*projected.column);
         for (const auto& item : select->selectList) expression(item.expr.get());
+        for (const auto& row : select->valuesRows)
+            for (const auto& item : row) expression(item.get());
         expression(select->whereClause.get()); expression(select->having.get());
         for (const auto& item : select->groupBy) expression(item.get());
         for (const auto& group : select->groupByElems) for (const auto& item : group.exprs) expression(item.get());
@@ -1772,11 +1775,11 @@ void checkPreparedInsertSources(const PreparedQuery& query, Session& session) {
         const auto table = range.relationSchema.empty() || range.relationSchema == "public"
             ? range.relationName : range.relationSchema + "__" + range.relationName;
         if (!checkTablePrivilege(session, table, StorageEngine::TablePrivilege::Select))
-            throw DbError("42501", "permission denied for INSERT source");
+            throw DbError("42501", "permission denied for statement source");
         const auto& names = referenced[range.ordinal];
         if (!g_engine.hasColumnPermission(session.currentDB, table, effectiveSessionRole(session),
                 StorageEngine::TablePrivilege::Select, {names.begin(), names.end()}))
-            throw DbError("42501", "permission denied for INSERT source columns");
+            throw DbError("42501", "permission denied for statement source columns");
     }
 }
 
@@ -2113,7 +2116,10 @@ std::string rowValueKey(const std::map<std::string, std::string>& values) {
 }
 
 static bool returningNamesSource(const ColumnRefExpr& ref,const FromItem* source) {
-    if(!source || !ref.schema.empty() || ref.table.empty())return false;
+    if(!source || !ref.schema.empty())return false;
+    if(source->type==FromItem::Type::Subquery)
+        return ref.table.empty() || ref.table==identifier(source->alias);
+    if(ref.table.empty())return false;
     if(source->type==FromItem::Type::Table) {
         const auto qualifier=source->alias.empty()?unqualifiedRelationName(identifier(source->tableName)):
             identifier(source->alias);
@@ -2156,7 +2162,13 @@ struct StructuredSourceRelation {
     TableSchema schema;
     std::vector<std::map<std::string, std::string>> rows;
     GeneratedRelationPtr generation;
+    QueryRowDescriptor valuesDescriptor;
+    PreparedQueryRows valuesRows;
 };
+
+using StructuredSourceCell = std::variant<const std::map<std::string, std::string>*,
+                                          const std::vector<ExprValue>*>;
+using StructuredSourceTuple = std::vector<StructuredSourceCell>;
 
 using ReturningSourceRow=std::map<size_t,ExprValue>;
 struct MergeReturningSourceRows {
@@ -2174,7 +2186,7 @@ struct MergeReturningSourceStore {
 };
 
 bool validateStructuredExpression(
-    const Expr* expr, const TableSchema& targetTable,
+    Expr* expr, const TableSchema& targetTable,
     const std::string& targetQualifier,
     const std::vector<StructuredSourceRelation>& sources,
     ExprEvaluator& evaluator) {
@@ -2182,10 +2194,25 @@ bool validateStructuredExpression(
     if (const auto* literal = dynamic_cast<const LiteralExpr*>(expr)) {
         return lower(literal->value) != "default";
     }
-    if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(expr)) {
+    if (auto* ref = dynamic_cast<ColumnRefExpr*>(expr)) {
         if (!ref->schema.empty()) return false;
         const std::string& column = ref->column;
         const std::string& qualifier = ref->table;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const auto& source = sources[i];
+            if (source.valuesDescriptor.empty() ||
+                (!qualifier.empty() && qualifier != source.qualifier)) continue;
+            for (size_t j = 0; j < source.valuesDescriptor.size(); ++j) {
+                const auto& output = source.valuesDescriptor[j];
+                if (output.name != column) continue;
+                if (ref->binding || (qualifier.empty() && findTableColumn(targetTable, column)))
+                    throw DbError("42702", "column reference is ambiguous: " + column);
+                ref->binding = QueryColumnBinding{0, 4 + i, j, output.type, false,
+                                                  output.typeOid, output.typeMetadata};
+            }
+            if (ref->binding) return true;
+            if (!qualifier.empty()) throw DbError("42703", "column does not exist: " + qualifier + "." + column);
+        }
         if (qualifier.empty()) return findTableColumn(targetTable, column);
         if (qualifier == identifier(targetQualifier) ||
             qualifier == unqualifiedRelationName(targetQualifier)) {
@@ -2276,7 +2303,7 @@ bool validateStructuredExpression(
     return false;
 }
 
-bool validateUpdateFromExpression(const Expr* expr,
+bool validateUpdateFromExpression(Expr* expr,
                                   const TableSchema& targetTable,
                                   const std::string& targetQualifier,
                                   const TableSchema& sourceTable,
@@ -2293,7 +2320,7 @@ RowContext structuredRelationContext(
     const std::map<std::string, std::string>& targetValues,
     const TableSchema& targetTable, const std::string& targetQualifier,
     const std::vector<StructuredSourceRelation>& sources,
-    const std::vector<const std::map<std::string, std::string>*>& sourceRows,
+    const StructuredSourceTuple& sourceRows,
     const std::string& currentDB,bool targetPresent=true,
     const GeneratedRelationPtr& targetGeneration={}) {
     RowContext context;
@@ -2328,10 +2355,20 @@ RowContext structuredRelationContext(
     addValues(targetValues, targetTable,
               {identifier(targetQualifier), unqualifiedRelationName(targetQualifier)}, true,targetPresent,targetGeneration,0);
     for (size_t i = 0; i < sources.size(); ++i) {
+        if (!sources[i].valuesDescriptor.empty()) {
+            const auto* row = i < sourceRows.size()
+                ? std::get<const std::vector<ExprValue>*>(sourceRows[i]) : nullptr;
+            for (size_t j = 0; j < sources[i].valuesDescriptor.size(); ++j)
+                context.setBoundColumn(4 + i, j, row ? row->at(j) :
+                    ExprValue(sources[i].valuesDescriptor[j].type, "", true));
+            continue;
+        }
         const std::map<std::string,std::string> absent;
-        addValues(i<sourceRows.size() && sourceRows[i]?*sourceRows[i]:absent, sources[i].schema,
+        const auto* row = i < sourceRows.size()
+            ? std::get<const std::map<std::string, std::string>*>(sourceRows[i]) : nullptr;
+        addValues(row ? *row : absent, sources[i].schema,
                   {identifier(sources[i].qualifier),
-                   unqualifiedRelationName(sources[i].qualifier)}, false,i<sourceRows.size() && sourceRows[i]!=nullptr,sources[i].generation,4+i);
+                   unqualifiedRelationName(sources[i].qualifier)}, false, row != nullptr, sources[i].generation, 4 + i);
     }
     return context;
 }
@@ -2348,7 +2385,7 @@ RowContext updateFromContext(const std::map<std::string, std::string>& targetVal
     source.qualifier = sourceQualifier;
     source.schema = sourceTable;
     source.generation=sourceGeneration;
-    const std::vector<const std::map<std::string, std::string>*> rows = {&sourceValues};
+    const StructuredSourceTuple rows = {&sourceValues};
     return structuredRelationContext(targetValues, targetTable, targetQualifier,
                                      {source}, rows,currentDB,true,targetGeneration);
 }
@@ -2407,7 +2444,7 @@ enum class StructuredRelationResult { Success, Unsupported, Error };
 StructuredRelationResult collectStructuredRelations(
     const FromItem* item, Session& s, const std::string& targetQualifier,
     std::vector<StructuredSourceRelation>& sources,
-    std::vector<const Expr*>& joinPredicates,
+    std::vector<Expr*>& joinPredicates,
     MergeReturningSourceStore* returningStore=nullptr) {
     if (!item) return StructuredRelationResult::Unsupported;
     if (item->type == FromItem::Type::Table) {
@@ -2505,12 +2542,11 @@ bool findStructuredMatch(
     const std::map<std::string, std::string>& targetValues,
     const TableSchema& targetTable, const std::string& targetQualifier,
     const std::vector<StructuredSourceRelation>& sources,
-    const std::vector<const Expr*>& joinPredicates, const Expr* whereClause,
+    const std::vector<Expr*>& joinPredicates, const Expr* whereClause,
     const std::string& currentDB,
-    const std::function<bool(const RowContext&, const std::vector<
-                             const std::map<std::string, std::string>*>&)>& consumer,
+    const std::function<bool(const RowContext&, const StructuredSourceTuple&)>& consumer,
     bool& evaluationFailed,const GeneratedRelationPtr& targetGeneration) {
-    std::vector<const std::map<std::string, std::string>*> sourceRows;
+    StructuredSourceTuple sourceRows;
     std::function<bool(size_t)> visit = [&](size_t index) {
         if (index < sources.size()) {
             for (const auto& row : sources[index].rows) {
@@ -2526,7 +2562,7 @@ bool findStructuredMatch(
             targetValues, targetTable, targetQualifier, sources, sourceRows,currentDB,true,targetGeneration);
         ExprEvaluator evaluator;
         evaluator.setCurrentDB(currentDB);
-        for (const Expr* predicate : joinPredicates) {
+        for (Expr* predicate : joinPredicates) {
             if (!structuredPredicateMatches(predicate, context, evaluator,
                                             evaluationFailed)) {
                 return evaluationFailed;
@@ -2557,7 +2593,7 @@ bool evaluateUpdateFromExpression(
     source.qualifier = sourceQualifier;
     source.schema = sourceTable;
     source.generation=sourceGeneration;
-    const std::vector<const std::map<std::string, std::string>*> rows = {&sourceValues};
+    const StructuredSourceTuple rows = {&sourceValues};
     ExprEvaluator evaluator;
     evaluator.setCurrentDB(currentDB);
     const ExprValue result = evaluator.eval(
@@ -2581,7 +2617,7 @@ bool evaluateStructuredExpression(
     const std::map<std::string, std::string>& targetValues,
     const TableSchema& targetTable, const std::string& targetQualifier,
     const std::vector<StructuredSourceRelation>& sources,
-    const std::vector<const std::map<std::string, std::string>*>& sourceRows,
+    const StructuredSourceTuple& sourceRows,
     const std::string& currentDB, std::string& value,
     const GeneratedRelationPtr& targetGeneration) {
     ExprEvaluator evaluator;
@@ -2607,7 +2643,7 @@ bool evaluateStructuredSqlExpression(
     const std::map<std::string, std::string>& targetValues,
     const TableSchema& targetTable, const std::string& targetQualifier,
     const std::vector<StructuredSourceRelation>& sources,
-    const std::vector<const std::map<std::string, std::string>*>& sourceRows,
+    const StructuredSourceTuple& sourceRows,
     const std::string& currentDB, SqlCell& value,
     const GeneratedRelationPtr& targetGeneration,
     const std::string& oidAssignmentColumn) {
@@ -3653,7 +3689,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         convertedDomainInputs[pendingRows.size()].emplace(target, std::move(value));
     };
     if (stmt.selectSource) {
-        checkPreparedInsertSources(*preparedInsert, s);
+        checkPreparedDmlSources(*preparedInsert, s);
         const auto* typedInsert = dynamic_cast<const InsertStmt*>(preparedInsert->ast.get());
         const auto* select = typedInsert
             ? dynamic_cast<const SelectStmt*>(typedInsert->selectSource.get()) : nullptr;
@@ -4058,7 +4094,7 @@ bool executeUpdateFromJoin(const UpdateStmt& stmt, Session& s, bool& fallback) {
         return true;
     }
     std::vector<StructuredSourceRelation> sources;
-    std::vector<const Expr*> joinPredicates;
+    std::vector<Expr*> joinPredicates;
     const StructuredRelationResult relationResult = collectStructuredRelations(
         stmt.fromClause.get(), s, targetQualifier, sources, joinPredicates);
     if (relationResult == StructuredRelationResult::Unsupported) {
@@ -4110,7 +4146,7 @@ bool executeUpdateFromJoin(const UpdateStmt& stmt, Session& s, bool& fallback) {
                   << requestedTable << std::endl;
         return true;
     }
-    for (const Expr* predicate : joinPredicates) {
+    for (Expr* predicate : joinPredicates) {
         ExprEvaluator evaluator;
         if (!validateStructuredExpression(predicate, targetSchema, targetQualifier,
                                            sources, evaluator)) {
@@ -4138,7 +4174,7 @@ bool executeUpdateFromJoin(const UpdateStmt& stmt, Session& s, bool& fallback) {
         findStructuredMatch(
             targetValues, targetSchema, targetQualifier, sources, joinPredicates,
             stmt.whereClause.get(), s.currentDB,
-            [&](const RowContext&, const std::vector<const std::map<std::string, std::string>*>& sourceRows) {
+            [&](const RowContext&, const StructuredSourceTuple& sourceRows) {
                 std::map<std::string, std::string> effectiveUpdates = staticUpdates;
                 for (const auto& [column, expression] : expressionUpdates) {
                     std::string value;
@@ -5142,8 +5178,18 @@ static std::shared_ptr<const ReturningSourceBindings> mergeReturningBindings(
         const auto& capture=captured.second;
         if(!capture.occurrence)throw DbError("XX000","MERGE source lost its original syntax occurrence");
         for(const size_t i:capture.columns) {
-            const auto& column=relation.schema.cols[i];
             if(!bindings)bindings=std::make_shared<ReturningSourceBindings>();
+            if (!relation.valuesDescriptor.empty()) {
+                const auto& output = relation.valuesDescriptor[i];
+                const QueryColumnBinding binding{0, 4 + source, i, output.type, false,
+                                                 output.typeOid, output.typeMetadata};
+                for (const auto& key : {ReturningSourceKey{"", relation.qualifier, output.name},
+                                        ReturningSourceKey{"", "", output.name}}) {
+                    if (store->references.count(key)) bindings->emplace(key, binding);
+                }
+                continue;
+            }
+            const auto& column=relation.schema.cols[i];
             QueryColumnBinding binding{0,4+source,i,ExprHelper::canonicalResultTypeName(
                 column.dataType+(column.isArray?"[]":"")),false};
             if(capture.metadata) {
@@ -5159,12 +5205,21 @@ static std::shared_ptr<const ReturningSourceBindings> mergeReturningBindings(
 
 static ReturningSourceCellsPtr mergeReturningSourceCells(
     const ReturningSourceBindings& bindings,const std::vector<size_t>* positions,
-    const MergeReturningSourceStore& store) {
+    const MergeReturningSourceStore& store, const std::vector<StructuredSourceRelation>& relations) {
     auto result=std::make_shared<ReturningSourceCells>();
     std::set<std::pair<size_t,size_t>> published;
     for(const auto& declared:bindings) {
         const auto& binding=declared.second;const size_t source=binding.sourceOrdinal-4;
         const auto& captured=store.sources.at(source);
+        const auto& relation = relations.at(source);
+        if (!relation.valuesDescriptor.empty()) {
+            if (published.insert({binding.sourceOrdinal, binding.columnOrdinal}).second) {
+                ExprValue value(binding.declaredType, "", true);
+                if (positions) value = relation.valuesRows.at(positions->at(source)).at(binding.columnOrdinal);
+                result->push_back({binding, std::move(value), {}, positions != nullptr});
+            }
+            continue;
+        }
         const ReturningSourceRow* row=positions?&captured.rows.at(positions->at(source)):nullptr;
         const auto program=captured.metadata && captured.metadata->generatedSource &&
             binding.columnOrdinal<captured.metadata->generatedSource->columns.size()
@@ -5271,19 +5326,48 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     std::unique_ptr<MergeReturningSourceStore> returningStore;
     if(!returningReferences.empty())returningStore=std::make_unique<MergeReturningSourceStore>(returningReferences);
     std::vector<StructuredSourceRelation> sources;
-    std::vector<const Expr*> sourceJoinPredicates;
-    const StructuredRelationResult relationResult = collectStructuredRelations(
-        stmt.source.get(), s, targetQualifier, sources, sourceJoinPredicates,returningStore.get());
-    if (relationResult == StructuredRelationResult::Error) return true;
-    if (relationResult != StructuredRelationResult::Success || sources.empty()) {
-        return unsupported(
-            "source must be a table or an INNER/CROSS table join");
+    std::vector<Expr*> sourceJoinPredicates;
+    std::shared_ptr<PreparedQuery> valuesQuery;
+    if (stmt.source->type == FromItem::Type::Subquery && stmt.source->subquery &&
+        stmt.source->subquery->command == SqlCommand::Values) {
+        valuesQuery = std::make_shared<PreparedQuery>(
+            g_engine.prepareBoundQuery(s.currentDB, stmt.source->subquerySql));
+        checkPreparedDmlSources(*valuesQuery, s);
+        auto& source = sources.emplace_back();
+        source.qualifier = identifier(stmt.source->alias);
+        if (!source.qualifier.empty() && source.qualifier == targetQualifier)
+            throw DbError("42712", "table name specified more than once: " + source.qualifier);
+        source.valuesDescriptor = valuesQuery->output;
+        if (stmt.source->columnAliases.size() > source.valuesDescriptor.size())
+            throw DbError("42P10", "VALUES has fewer columns than column aliases");
+        for (size_t i = 0; i < stmt.source->columnAliases.size(); ++i)
+            source.valuesDescriptor[i].name = identifier(stmt.source->columnAliases[i]);
+        for (size_t i = 0; returningStore && i < source.valuesDescriptor.size(); ++i) {
+            const auto& output = source.valuesDescriptor[i];
+            const bool unqualified = returningReferences.count({"", "", output.name}) != 0;
+            if (unqualified && findTableColumn(targetSchema, output.name))
+                throw DbError("42702", "column reference is ambiguous: " + output.name);
+            if (unqualified || returningReferences.count({"", source.qualifier, output.name})) {
+                if (std::count_if(source.valuesDescriptor.begin(), source.valuesDescriptor.end(),
+                    [&](const auto& other) { return output.name == other.name; }) > 1)
+                    throw DbError("42702", "column reference is ambiguous: " + output.name);
+                auto& capture = returningStore->sources[0];
+                capture.occurrence = stmt.source.get();
+                capture.columns.insert(i);
+            }
+        }
+    } else {
+        const auto status = collectStructuredRelations(stmt.source.get(), s, targetQualifier,
+            sources, sourceJoinPredicates, returningStore.get());
+        if (status == StructuredRelationResult::Error) return true;
+        if (status != StructuredRelationResult::Success || sources.empty())
+            return unsupported("source must be a table, an INNER/CROSS table join, or VALUES");
     }
 
     // A JOIN inside USING is a source expression, not a lateral reference to
     // the target. Validate and materialize its source tuples independently.
     const TableSchema noTargetSchema;
-    for (const Expr* predicate : sourceJoinPredicates) {
+    for (Expr* predicate : sourceJoinPredicates) {
         ExprEvaluator evaluator;
         if (!validateStructuredExpression(predicate, noTargetSchema, "",
                                            sources, evaluator)) {
@@ -5294,21 +5378,23 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     const auto returningSourceBindings=mergeReturningBindings(sources,returningStore.get());
     std::vector<std::vector<size_t>> sourcePositions;
     std::vector<size_t> tuplePositions;
-    std::vector<std::vector<const std::map<std::string, std::string>*>> sourceRows;
+    std::vector<StructuredSourceTuple> sourceRows;
     bool evaluationFailed = false;
-    std::vector<const std::map<std::string, std::string>*> sourceTuple;
+    StructuredSourceTuple sourceTuple;
     std::function<void(size_t)> visitSource = [&](size_t index) {
         if (evaluationFailed) return;
         if (index < sources.size()) {
-            size_t position=0;
-            for (const auto& row : sources[index].rows) {
-                if(returningSourceBindings)tuplePositions.push_back(position);
-                ++position;
-                sourceTuple.push_back(&row);
-                visitSource(index + 1);
-                sourceTuple.pop_back();if(returningSourceBindings)tuplePositions.pop_back();
-                if (evaluationFailed) return;
-            }
+            const auto visitRows = [&](const auto& rows) {
+                for (size_t position = 0; position < rows.size() && !evaluationFailed; ++position) {
+                    if (returningSourceBindings) tuplePositions.push_back(position);
+                    sourceTuple.emplace_back(&rows[position]);
+                    visitSource(index + 1);
+                    sourceTuple.pop_back();
+                    if (returningSourceBindings) tuplePositions.pop_back();
+                }
+            };
+            if (sources[index].valuesDescriptor.empty()) visitRows(sources[index].rows);
+            else visitRows(sources[index].valuesRows);
             return;
         }
         const std::map<std::string, std::string> emptyTarget;
@@ -5316,7 +5402,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             emptyTarget, noTargetSchema, "", sources, sourceTuple,s.currentDB,false);
         ExprEvaluator evaluator;
         evaluator.setCurrentDB(s.currentDB);
-        for (const Expr* predicate : sourceJoinPredicates) {
+        for (Expr* predicate : sourceJoinPredicates) {
             if (!structuredPredicateMatches(predicate, context, evaluator,
                                             evaluationFailed)) {
                 return;
@@ -5324,11 +5410,6 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
         sourceRows.push_back(sourceTuple);if(returningSourceBindings)sourcePositions.push_back(tuplePositions);
     };
-    visitSource(0);
-    if (evaluationFailed) {
-        return unsupported("source JOIN predicate evaluation failed");
-    }
-
     ExprEvaluator expressionEvaluator;
     if (!validateStructuredExpression(stmt.joinCondition.get(), targetSchema,
                                        targetQualifier, sources,
@@ -5346,6 +5427,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     std::vector<const MergeStmt::WhenClause*> matchedClauses;
     std::vector<const MergeStmt::WhenClause*> byTargetClauses;
     std::vector<const MergeStmt::WhenClause*> bySourceClauses;
+    const std::vector<StructuredSourceRelation> noSources;
     std::set<std::string> updateColumns;
     std::set<std::string> insertColumns;
     bool needsDelete = false;
@@ -5372,9 +5454,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             ? noTargetSchema : targetSchema;
         const std::string availableTargetQualifier =
             kind == BranchKind::NotMatchedByTarget ? std::string{} : targetQualifier;
-        const std::vector<StructuredSourceRelation> availableSources =
+        const auto& availableSources =
             kind == BranchKind::NotMatchedBySource
-                ? std::vector<StructuredSourceRelation>{} : sources;
+                ? noSources : sources;
         if (clause.condition) {
             ExprEvaluator evaluator;
             if (!validateStructuredExpression(
@@ -5491,6 +5573,18 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
     }
 
+    if (valuesQuery) {
+        const auto* source = valuesQuery->ast.get();
+        auto plan = QueryPlanner::buildPreparedQueryPlan(&g_engine, s.currentDB, valuesQuery, source);
+        auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), valuesQuery->output);
+        auto& rows = sources.front().valuesRows;
+        std::vector<ExprValue> row;
+        while (cursor->next(row)) rows.push_back(std::move(row));
+        cursor->close();
+    }
+    visitSource(0);
+    if (evaluationFailed) return unsupported("source JOIN predicate evaluation failed");
+
     std::vector<std::map<std::string, std::string>> targetRows;
     if (!collectTableRows(s.currentDB, targetTable, targetSchema, "SELECT",
                           targetRows)) {
@@ -5523,7 +5617,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
 
     auto chooseClause = [&](const std::vector<const MergeStmt::WhenClause*>& clauses,
                             const std::map<std::string, std::string>& targetValues,
-                            const std::vector<const std::map<std::string, std::string>*>& rows,bool targetPresent)
+                            const StructuredSourceTuple& rows,bool targetPresent)
         -> const MergeStmt::WhenClause* {
         for (const auto* clause : clauses) {
             if (!clause->condition) return clause;
@@ -5557,7 +5651,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
         if(old==returningPositions.end()) {
             returningPositions.emplace(key,identity);
-            returningSources.emplace(key,mergeReturningSourceCells(*returningSourceBindings,positions,*returningStore));
+            returningSources.emplace(key,mergeReturningSourceCells(*returningSourceBindings,positions,*returningStore,sources));
         }
         return true;
     };
@@ -5566,7 +5660,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
 
     auto planTargetAction = [&](
         size_t targetIndex, const MergeStmt::WhenClause* clause,
-        const std::vector<const std::map<std::string, std::string>*>& rows,
+        const StructuredSourceTuple& rows,
         const std::vector<size_t>* positions=nullptr) {
         if (!clause || lower(clause->action) == "do nothing") return true;
         if (targetModified[targetIndex]) {
@@ -5646,7 +5740,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             if (evaluationFailed) break;
             pendingInserts.push_back(std::move(values));
             if(returningSourceBindings)insertSources.push_back(
-                mergeReturningSourceCells(*returningSourceBindings,&sourcePositions[sourceIndex],*returningStore));
+                mergeReturningSourceCells(*returningSourceBindings,&sourcePositions[sourceIndex],*returningStore,sources));
             continue;
         }
         for (const size_t targetIndex : sourceMatches[sourceIndex]) {
@@ -5661,7 +5755,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         if (evaluationFailed) break;
     }
     if (!evaluationFailed) {
-        const std::vector<const std::map<std::string, std::string>*> noSourceRows;
+        const StructuredSourceTuple noSourceRows;
         for (size_t targetIndex = 0; targetIndex < targetRows.size(); ++targetIndex) {
             if (!targetMatches[targetIndex].empty()) continue;
             const auto* clause = chooseClause(
@@ -5837,7 +5931,7 @@ bool executeDeleteUsingJoin(const DeleteStmt& stmt, Session& s, bool& fallback) 
         return true;
     }
     std::vector<StructuredSourceRelation> sources;
-    std::vector<const Expr*> joinPredicates;
+    std::vector<Expr*> joinPredicates;
     const StructuredRelationResult relationResult = collectStructuredRelations(
         stmt.usingClause.get(), s, targetQualifier, sources, joinPredicates);
     if (relationResult == StructuredRelationResult::Unsupported) {
@@ -5846,7 +5940,7 @@ bool executeDeleteUsingJoin(const DeleteStmt& stmt, Session& s, bool& fallback) 
     }
     if (relationResult == StructuredRelationResult::Error) return true;
 
-    for (const Expr* predicate : joinPredicates) {
+    for (Expr* predicate : joinPredicates) {
         ExprEvaluator evaluator;
         if (!validateStructuredExpression(predicate, targetSchema, targetQualifier,
                                            sources, evaluator)) {
@@ -5874,7 +5968,7 @@ bool executeDeleteUsingJoin(const DeleteStmt& stmt, Session& s, bool& fallback) 
         findStructuredMatch(
             targetValues, targetSchema, targetQualifier, sources, joinPredicates,
             stmt.whereClause.get(), s.currentDB,
-            [&](const RowContext&, const std::vector<const std::map<std::string, std::string>*>&) {
+            [&](const RowContext&, const StructuredSourceTuple&) {
                 matchedTargets.insert(rowValueKey(targetValues));
                 return true;
             }, evaluationFailed,targetGeneration);
@@ -7321,7 +7415,7 @@ public:
             : checkTablePrivilege(session_, physical_, privilege));
         if(!canWrite)throw DbError("42501","permission denied for DML target");
         if(const auto* insert=dynamic_cast<const InsertStmt*>(statement_); insert && insert->selectSource)
-            checkPreparedInsertSources(*query_, session_);
+            checkPreparedDmlSources(*query_, session_);
         // Resolve canonical transition names once against the prepared
         // occurrences. Runtime evaluation reads source/column ordinals only.
         const auto binding=returningBinding(*options,returningRelation,returningAlias);
