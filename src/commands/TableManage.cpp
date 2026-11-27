@@ -33484,8 +33484,30 @@ DBStatus StorageEngine::insertInternal(
         const uint32_t numPages = pa->numPages();
         const size_t actualRowSize = rowBuffer.size();
         const size_t pageSize = pa->pageSize();
+        auto& fsm = *getFSM(dbname, tablename);
+        const auto placeTuple = [&](uint32_t candidate, char* buffer) -> DBStatus {
+            // The slot and self ctid belong to the same staged page. Publish
+            // it only after its complete image has entered WAL.
+            std::vector<char> savedPage(buffer, buffer + pageSize);
+            PageWrapper staged(savedPage.data(), pageSize, tbl.formatVersion);
+            uint16_t insertedSlot = 0;
+            if (!staged.insertHeapTuple(rowBuffer.data(), actualRowSize, candidate, insertedSlot))
+                return DBStatus::INVALID_VALUE;
+            if (walPageImage(dbname, tablename, candidate, buffer, pageSize, true, heapFork) == INVALID_LSN)
+                return DBStatus::IO_ERROR;
+            const Lsn after = walPageImage(dbname, tablename, candidate,
+                                           savedPage.data(), pageSize, false, heapFork);
+            if (after == INVALID_LSN) return DBStatus::IO_ERROR;
+            std::memcpy(buffer, savedPage.data(), pageSize);
+            setPageLsnAndChecksum(buffer, after);
+            pa->markDirty(candidate);
+            fsm.setFreePercent(candidate, static_cast<uint8_t>(staged.freeSpace() * 100 / pageSize));
+            getVM(dbname, tablename)->setAllVisible(candidate, false);
+            pageId = candidate;
+            slotId = insertedSlot;
+            return DBStatus::OK;
+        };
         if (numPages > 1) {
-            auto& fsm = *getFSM(dbname, tablename);
             const uint8_t fillfactor = getFillFactor(tbl);
             const size_t requiredSpace = actualRowSize + pageSize * (100 - fillfactor) / 100;
             const auto minPercent = static_cast<uint8_t>(
@@ -33511,17 +33533,8 @@ DBStatus StorageEngine::insertInternal(
                     pa->rememberFreeSpace(candidate, page.freeSpace());
                     return DBStatus::OK;
                 }
-                const Lsn beforeLsn = walPageImage(
-                    dbname, tablename, candidate, buf, pageSize, true, heapFork);
-                if (beforeLsn == INVALID_LSN) return DBStatus::IO_ERROR;
-                if (page.insert(rowBuffer.data(), actualRowSize, slotId)) {
-                    pageId = candidate;
-                    pa->markDirty(candidate);
-                    const auto freePercent = static_cast<uint8_t>(page.freeSpace() * 100 / pageSize);
-                    fsm.setFreePercent(candidate, freePercent);
-                    getVM(dbname, tablename)->setAllVisible(candidate, false);
-                }
-                return DBStatus::OK;
+                const auto status = placeTuple(candidate, buf);
+                return status == DBStatus::INVALID_VALUE ? DBStatus::OK : status;
             };
 
             // Partitions share the space map. Check each hint on the selected
@@ -33570,17 +33583,7 @@ DBStatus StorageEngine::insertInternal(
                 char* buf = pa->fetchPage(pageId);
                 if (!buf) return DBStatus::IO_ERROR;
                 guard.pinned = true;
-                PageWrapper page(buf, pa->pageSize(), tbl.formatVersion);
-                const Lsn beforeLsn = walPageImage(
-                    dbname, tablename, pageId, buf, pageSize, true, heapFork);
-                if (beforeLsn == INVALID_LSN) return DBStatus::IO_ERROR;
-                if (!page.insert(rowBuffer.data(), actualRowSize, slotId))
-                    return DBStatus::INVALID_VALUE;
-                pa->markDirty(pageId);
-                const size_t freePct = page.freeSpace() * 100 / pa->pageSize();
-                getFSM(dbname, tablename)->setFreePercent(pageId, static_cast<uint8_t>(freePct));
-                getVM(dbname, tablename)->setAllVisible(pageId, false);
-                return DBStatus::OK;
+                return placeTuple(pageId, buf);
             }();
             reservation.reset();
             if (writeStatus != DBStatus::OK) return failBeforeHeapInsert(writeStatus);
@@ -33804,50 +33807,6 @@ DBStatus StorageEngine::insertInternal(
         unlockTable();
         return DBStatus::IO_ERROR;
     };
-
-    // For PostgreSQL-style tuples, set ctid to point to self after insertion.
-    // Keep this inside the atomic cleanup scope: a page-lock failure after the
-    // heap insert must remove the just-created tuple rather than return while
-    // leaving an unindexed row behind.
-    if (usesHeapTupleHeader(tbl.formatVersion)) {
-        if (!lockManager_.pageLockExclusive(dbname, tablename, pageId)) {
-            return abortIndexUpdate();
-        }
-        bool finalized = false;
-        char* buf = pa->fetchPage(pageId);
-        if (buf) {
-            // Stage the tuple/header update in a private page image. The
-            // shared buffer must not expose a new ctid unless its matching
-            // after-image has entered WAL successfully.
-            std::vector<char> stagedPage(
-                buf, buf + pa->pageSize());
-            PageWrapper page(
-                stagedPage.data(), pa->pageSize(), tbl.formatVersion);
-            const char* data = nullptr;
-            size_t len = 0;
-            if (page.read(slotId, data, len)) {
-                ItemPointer selfCtid{ pageId, static_cast<OffsetNumber>(slotId + 1) };
-                std::string mutableRow(data, len);
-                setRowCtid(mutableRow.data(), mutableRow.size(), tbl.formatVersion, selfCtid);
-                if (page.update(
-                        slotId, mutableRow.data(), mutableRow.size())) {
-                    const Lsn lsn = walPageImage(
-                        dbname, tablename, pageId, stagedPage.data(),
-                        pa->pageSize(), false, heapFork);
-                    if (lsn != INVALID_LSN) {
-                        std::memcpy(
-                            buf, stagedPage.data(), pa->pageSize());
-                        setPageLsnAndChecksum(buf, lsn);
-                        pa->markDirty(pageId);
-                        finalized = true;
-                    }
-                }
-            }
-            pa->unpinPage(pageId);
-        }
-        lockManager_.pageUnlock(dbname, tablename, pageId);
-        if (!finalized) return abortIndexUpdate();
-    }
 
     if (replacement) {
         captureInsertedValues();
@@ -40080,18 +40039,11 @@ DBStatus StorageEngine::updateInternal(
                 std::vector<char> stagedBuffer(buffer, buffer + pa->pageSize());
                 PageWrapper stagedPage(stagedBuffer.data(), pa->pageSize(), tbl.formatVersion);
                 uint16_t stagedSlot = 0;
-                if (!stagedPage.insert(newRow.data(), newRow.size(), stagedSlot)) return DBStatus::OK;
-                const char* insertedData = nullptr;
-                size_t insertedLength = 0;
-                if (!stagedPage.read(stagedSlot, insertedData, insertedLength))
-                    return DBStatus::CORRUPTED_DATA;
-                const ItemPointer successor{candidate, static_cast<OffsetNumber>(stagedSlot + 1)};
-                std::string newTuple(insertedData, insertedLength);
-                setRowCtid(newTuple.data(), newTuple.size(), tbl.formatVersion, successor);
-                if (!stagedPage.update(stagedSlot, newTuple.data(), newTuple.size()))
-                    return DBStatus::CORRUPTED_DATA;
+                if (!stagedPage.insertHeapTuple(newRow.data(), newRow.size(), candidate, stagedSlot))
+                    return DBStatus::OK;
                 if (candidate == pageId) {
-                    const auto status = retireOldTuple(stagedPage, successor);
+                    const auto status = retireOldTuple(stagedPage,
+                        ItemPointer{candidate, static_cast<OffsetNumber>(stagedSlot + 1)});
                     if (status != DBStatus::OK) return status;
                 }
 

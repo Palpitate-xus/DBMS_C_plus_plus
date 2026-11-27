@@ -14,6 +14,7 @@ public:
 
     void init(uint32_t pageId);
     bool insert(const char* data, size_t len, uint16_t& slotId);
+    bool insertHeapTuple(const char* data, size_t len, PageId pageId, uint16_t& slotId);
     bool read(uint16_t slotId, const char*& data, size_t& len) const;
     bool update(uint16_t slotId, const char* data, size_t len, uint16_t& newSlotId);
     bool update(uint16_t slotId, const char* data, size_t len) {

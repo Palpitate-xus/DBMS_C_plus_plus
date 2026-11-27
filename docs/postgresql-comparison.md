@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 写入新记录时确定其位置
+
+PostgreSQL 18.6 持有缓冲页排他锁，在普通插入时按实际页号和槽号写入记录的位置。SQLite 在 B 树页中安放记录并维护页内槽位。DuckDB 的持久表将一批数据按列追加到行组。 [PostgreSQL 堆写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/hio.c#L24) · [SQLite B 树写入](https://github.com/sqlite/sqlite/blob/version-3.50.4/src/btree.c#L6991) · [DuckDB 行组追加](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/table/row_group.cpp#L783)
+
+本项目选定槽位时填好记录的位置，写入完整的页镜像日志后再更新共享缓冲页。普通表上插入 128 行和 COPY 导入 128 行的中位耗时分别为 59.107 和 54.688 毫秒，PostgreSQL 18.6 分别为 0.677 和 0.498 毫秒。 [测试报告](test-report.md#heap-tuple-insert-20261127) · [性能报告](performance-report-2026-10-30.md#heap-tuple-insert-cost-20261127)
+
 ## 2026-11-27 · 同页更新合并日志
 
 PostgreSQL 18.6 记录普通更新时，如果旧行和新行在同一页，只登记一次缓冲页。恢复时据此在同一页重放两处更改。SQLite 的日志以页为单位，读事务选择其快照可见的已提交页。DuckDB 按列维护更新向量，在修改索引所需的列时可以走删除和插入。 [PostgreSQL 更新日志](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/heapam.c#L8638) · [PostgreSQL 重放](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/heapam_xlog.c#L723) · [SQLite 日志](https://github.com/sqlite/sqlite/blob/version-3.50.4/src/wal.c#L99) · [DuckDB 更新算子](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_update.cpp)

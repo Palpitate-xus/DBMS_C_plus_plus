@@ -1,6 +1,8 @@
+// test_link_flags: -Wl,--wrap=_ZN4dbms10WALManager10XLogInsertEhhmRKSt6vectorIcSaIcEE
 #include "access/BPTree.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
+#include "storage/PageAllocator.h"
 #include "storage/WAL.h"
 #include "test_utils.h"
 
@@ -9,8 +11,24 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 extern dbms::StorageEngine g_engine;
+
+namespace {
+thread_local bool failNextAfterImage = false;
+}
+
+extern "C" dbms::Lsn __real__ZN4dbms10WALManager10XLogInsertEhhmRKSt6vectorIcSaIcEE(
+    dbms::WALManager*, uint8_t, uint8_t, uint64_t, const std::vector<char>&);
+extern "C" dbms::Lsn __wrap__ZN4dbms10WALManager10XLogInsertEhhmRKSt6vectorIcSaIcEE(
+    dbms::WALManager* wal, uint8_t resource, uint8_t action, uint64_t xid, const std::vector<char>& bytes) {
+    if (failNextAfterImage && resource == dbms::RM_HEAP_ID && action == dbms::XLOG_HEAP_PAGE_AFTER) {
+        failNextAfterImage = false;
+        return dbms::INVALID_LSN;
+    }
+    return __real__ZN4dbms10WALManager10XLogInsertEhhmRKSt6vectorIcSaIcEE(wal, resource, action, xid, bytes);
+}
 
 namespace {
 
@@ -100,6 +118,28 @@ void test_insert_stops_before_heap_when_wal_fails() {
     dbms::BPTree* primary = g_engine.getPKIndex(database, "t");
     assert(primary != nullptr);
     assert(!primary->search("1", rid));
+
+    // A failed AFTER insert cannot publish even a provisional line pointer.
+    assert(primary->search("0", rid));
+    uint32_t block = 0;
+    uint16_t slot = 0;
+    dbms::StorageEngine::decodeRid(rid, block, slot);
+    auto* allocator = g_engine.getPageAllocator(database, "t");
+    assert(allocator);
+    const auto pageImage = [&]() {
+        auto* bytes = allocator->fetchPage(block);
+        assert(bytes);
+        std::string result(bytes, allocator->pageSize());
+        allocator->unpinPage(block);
+        return result;
+    };
+    const auto before = pageImage();
+    failNextAfterImage = true;
+    assert(g_engine.insert(database, "t", {{"id", "1"}}) == dbms::DBStatus::IO_ERROR);
+    assert(!failNextAfterImage && !g_engine.inTransaction());
+    assert(pageImage() == before);
+    primary = g_engine.getPKIndex(database, "t");
+    assert(primary && !primary->search("1", rid));
 
     // Repairing the injected WAL tail makes a later normal INSERT usable.
     assert(g_engine.insert(database, "t", {{"id", "1"}}) ==

@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 write new heap rows with their final positions in one page placement",
+      "gap_ids": ["DML-01", "DML-03", "TXN-05", "WAL-01"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "src/storage/PgPage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/pg_page_insert_capacity_test.cpp", "tests/insert_wal_failure_test.cpp", "tests/redo_crash_recovery_test.cpp", "tests/copy_protocol_e2e_test.py"],
+      "verification": [
+        "Verify the physical row position in new and reused slots and show that the preceding build changes the heap when logging fails.",
+        "Replay committed inserts after restoring the checkpoint heap file and verify crash rollback with both readers on ext4 and tmpfs.",
+        "Count heap page fetches and measure complete INSERT, COPY, and UPDATE requests with the preceding build and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 log both same-page update versions in one heap image",
       "gap_ids": ["DML-03", "TXN-03", "TXN-05", "WAL-01"],
       "status": "partial",

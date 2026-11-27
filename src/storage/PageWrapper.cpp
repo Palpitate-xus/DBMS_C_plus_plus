@@ -20,6 +20,13 @@ bool PageWrapper::insert(const char* data, size_t len, uint16_t& slotId) {
     return true;
 }
 
+bool PageWrapper::insertHeapTuple(const char* data, size_t len, PageId pageId, uint16_t& slotId) {
+    OffsetNumber linePtr = 0;
+    if (!PgPage(buf_).insertHeapTuple(data, len, pageId, linePtr)) return false;
+    slotId = toExternalSlot(linePtr);
+    return true;
+}
+
 bool PageWrapper::read(uint16_t slotId, const char*& data, size_t& len) const {
     return PgPage(buf_).get(toInternalSlot(slotId), data, len);
 }

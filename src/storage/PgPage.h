@@ -95,6 +95,8 @@ public:
     // ------------------------------------------------------------------------
     // 插入一行数据，返回 line pointer 编号（1-based，0 表示失败）
     bool insert(const char* data, size_t len, OffsetNumber& linePtr);
+    // Set the new heap tuple's self ctid from the slot actually chosen.
+    bool insertHeapTuple(const char* data, size_t len, PageId pageId, OffsetNumber& linePtr);
 
     // 删除一行（标记为 unused，空间不回收，等待 VACUUM）
     bool remove(OffsetNumber linePtr);
@@ -186,6 +188,7 @@ public:
 
 private:
     char* buf_;
+    bool insertInternal(const char* data, size_t len, OffsetNumber& linePtr, const PageId* selfPage);
 
     // lp_flags 辅助
     static uint16_t getLpFlags(const ItemIdData* id) {

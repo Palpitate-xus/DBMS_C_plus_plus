@@ -1,4 +1,5 @@
 #include "PgPage.h"
+#include "HeapTupleHeader.h"
 #include "common/DbError.h"
 
 #include <algorithm>
@@ -182,6 +183,15 @@ void PgPage::setNextPage(uint32_t next) {
 // ============================================================================
 
 bool PgPage::insert(const char* data, size_t len, OffsetNumber& linePtr) {
+    return insertInternal(data, len, linePtr, nullptr);
+}
+
+bool PgPage::insertHeapTuple(const char* data, size_t len, PageId pageId, OffsetNumber& linePtr) {
+    if (len < sizeof(HeapTupleHeaderData)) return false;
+    return insertInternal(data, len, linePtr, &pageId);
+}
+
+bool PgPage::insertInternal(const char* data, size_t len, OffsetNumber& linePtr, const PageId* selfPage) {
     if (len == 0 || len > PAGE_SIZE - sizeof(PageHeaderData) - sizeof(ItemIdData)) {
         return false;
     }
@@ -191,47 +201,24 @@ bool PgPage::insert(const char* data, size_t len, OffsetNumber& linePtr) {
         h->pd_upper > h->pd_special || h->pd_special > PAGE_SIZE)
         return false;
     const size_t available = static_cast<size_t>(h->pd_upper) - h->pd_lower;
+    if (len > available) return false;
 
-    // 1. 尝试重用已删除的 line pointer
-    uint16_t n = numLinePointers();
-    for (uint16_t i = 1; i <= n; ++i) {
-        ItemIdData* id = itemId(i);
-        if (getLpFlags(id) == LP_UNUSED) {
-            // 检查空间是否足够
-            // The line pointer already exists. Charge only tuple bytes and
-            // subtract only after validating the available space; subtracting
-            // four from a full page before casting used to wrap to SIZE_MAX.
-            if (len <= available) {
-                h->pd_upper -= static_cast<uint16_t>(len);
-                std::memcpy(buf_ + h->pd_upper, data, len);
-                setLpOff(id, h->pd_upper);
-                setLpLen(id, static_cast<uint16_t>(len));
-                setLpFlags(id, LP_NORMAL);
-                linePtr = i;
-                writeChecksum();
-                return true;
-            }
-        }
-    }
-
-    // 2. 需要新的 line pointer
-    if (len > available || sizeof(ItemIdData) > available - len) {
-        return false;
-    }
-
-    // 写入数据（从底部向上）
+    const auto slots = numLinePointers();
+    OffsetNumber slot = 1;
+    while (slot <= slots && getLpFlags(itemId(slot)) != LP_UNUSED) ++slot;
+    const bool appendSlot = slot > slots;
+    if (appendSlot && sizeof(ItemIdData) > available - len) return false;
     h->pd_upper -= static_cast<uint16_t>(len);
-    std::memcpy(buf_ + h->pd_upper, data, len);
-
-    // 分配新的 line pointer
-    OffsetNumber newLp = static_cast<OffsetNumber>(n + 1);
-    ItemIdData* id = itemId(newLp);
+    char* stored = buf_ + h->pd_upper;
+    std::memcpy(stored, data, len);
+    if (selfPage) setCtid(castHeapHeader(stored), {*selfPage, slot});
+    ItemIdData* id = itemId(slot);
     setLpOff(id, h->pd_upper);
     setLpLen(id, static_cast<uint16_t>(len));
     setLpFlags(id, LP_NORMAL);
 
-    h->pd_lower += sizeof(ItemIdData);
-    linePtr = newLp;
+    if (appendSlot) h->pd_lower += sizeof(ItemIdData);
+    linePtr = slot;
     writeChecksum();
     return true;
 }
@@ -494,9 +481,10 @@ bool PgPage::canFit(size_t len) const {
         return false;
     const size_t available = static_cast<size_t>(h->pd_upper) - h->pd_lower;
     if (len > available) return false;
+    if (sizeof(ItemIdData) <= available - len) return true;
     for (uint16_t i = 1; i <= numLinePointers(); ++i)
         if (getLpFlags(itemId(i)) == LP_UNUSED) return true;
-    return sizeof(ItemIdData) <= available - len;
+    return false;
 }
 
 uint16_t PgPage::numLinePointers() const {

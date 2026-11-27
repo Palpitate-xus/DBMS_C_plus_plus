@@ -1,5 +1,6 @@
 // test_sources: src/storage/PgPage.cpp
 #include "storage/PgPage.h"
+#include "storage/HeapTupleHeader.h"
 
 #include <array>
 #include <cassert>
@@ -49,7 +50,38 @@ static void boundary(size_t available, size_t length, bool reusable) {
     }
 }
 
+static void heapTuplePosition(bool reuse) {
+    alignas(8) std::array<char, PgPage::PAGE_SIZE> buffer{};
+    PgPage page(buffer.data());
+    constexpr PageId pageId = 29;
+    page.init(pageId);
+    const char filler = 'x';
+    OffsetNumber slot = 0;
+    assert(page.insert(&filler, 1, slot) && slot == 1);
+    if (reuse) assert(page.remove(slot));
+
+    std::array<char, sizeof(HeapTupleHeaderData) + 3> tuple{};
+    tuple[sizeof(HeapTupleHeaderData)] = 'a';
+    const auto original = tuple;
+    const auto before = buffer;
+    OffsetNumber rejected = 123;
+    assert(!page.insertHeapTuple(tuple.data(), sizeof(HeapTupleHeaderData) - 1, pageId, rejected));
+    assert(rejected == 123 && buffer == before);
+
+    assert(page.insertHeapTuple(tuple.data(), tuple.size(), pageId, slot));
+    assert(slot == (reuse ? 1 : 2));
+    assert(tuple == original && page.isValid(pageId));
+    const char* bytes = nullptr;
+    size_t length = 0;
+    assert(page.get(slot, bytes, length) && length == tuple.size());
+    const auto* header = castHeapHeader(bytes);
+    assert(header->t_ctid_page == pageId && header->t_ctid_offset == slot);
+    assert(std::memcmp(bytes + sizeof(*header), original.data() + sizeof(*header), 3) == 0);
+}
+
 int main() {
+    heapTuplePosition(false);
+    heapTuplePosition(true);
     // Test failed insert first, independently of canFit, to reproduce the
     // old unsigned subtraction when a normal removed slot is reused.
     alignas(8) std::array<char, PgPage::PAGE_SIZE> buffer{};
