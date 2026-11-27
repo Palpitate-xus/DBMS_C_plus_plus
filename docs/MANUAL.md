@@ -3151,6 +3151,18 @@ $$;
 
 如果库里有同名的自定义类型，可以在声明或转换中写全名 `pg_catalog.pg_lsn`。 [函数与客户端测试](test-report.md#wal-routine-types-20261127)
 
+### 按日志位置排序
+
+把记录下来的位置存到 `pg_lsn` 列，就可以用 `ORDER BY` 按位置的大小排序。例如，下面的查询先显示 `0/F`，再显示 `0/10`。
+
+```sql
+CREATE TABLE saved_positions (id int PRIMARY KEY, position pg_catalog.pg_lsn);
+INSERT INTO saved_positions VALUES (1, '0/10'), (2, '0/F');
+SELECT id, position FROM saved_positions ORDER BY position, id;
+```
+
+想先看靠后的位置，可以写 `ORDER BY position DESC NULLS LAST, id`。调整排序方向后，没记录位置的行仍放在最后。[测试报告](test-report.md#wal-position-sort-20261127)
+
 ### 配置归档
 
 `dbms.conf` 中设置 `archive_command`（单引号值,可含空格和 `=`）:

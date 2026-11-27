@@ -28,6 +28,7 @@
 #include "commands/HeapScanCursor.h"
 #include "network/SimpleQueryResultScope.h"
 #include "common/DbError.h"
+#include "common/PgLsnCodec.h"
 #include "common/TemporalStorageCodec.h"
 #include "commands/StoredZonedClockPredicate.h"
 #include "access/BPTree.h"
@@ -1015,6 +1016,46 @@ static bool supportsPreparedArrayOrder(const std::string& type) {
     return orderedTypes.count(type) != 0;
 }
 
+static bool isWalPositionOrderType(std::string_view type) {
+    return type == "pg_lsn" || type == "pg_catalog.pg_lsn";
+}
+
+static int compareWalPositions(std::string_view left, std::string_view right) {
+    const auto a = pg_lsn::require(left);
+    const auto b = pg_lsn::require(right);
+    return (a > b) - (a < b);
+}
+
+static bool isSignedIntegerOrderType(std::string_view type) {
+    return type == "smallint" || type == "integer" || type == "bigint";
+}
+
+static int64_t walPositionSortKey(std::string_view value) {
+    // Bias the unsigned range so signed comparison and the existing spill
+    // record preserve the order even across the high bit.
+    const auto position = pg_lsn::require(value);
+    constexpr uint64_t midpoint = uint64_t{1} << 63;
+    return position < midpoint
+        ? std::numeric_limits<int64_t>::min() + static_cast<int64_t>(position)
+        : static_cast<int64_t>(position - midpoint);
+}
+
+static std::optional<int64_t> integerSortKey(const ExprValue& value) {
+    if (value.isNull) return std::nullopt;
+    if (!isSignedIntegerOrderType(value.typeName)) {
+        if (isWalPositionOrderType(value.typeName)) return walPositionSortKey(value.value);
+        return std::nullopt;
+    }
+    int64_t parsed = 0;
+    const auto end = value.value.data() + value.value.size();
+    const auto converted = std::from_chars(value.value.data(), end, parsed);
+    if (converted.ec != std::errc{} || converted.ptr != end ||
+        (value.typeName == "smallint" && (parsed < INT16_MIN || parsed > INT16_MAX)) ||
+        (value.typeName == "integer" && (parsed < INT32_MIN || parsed > INT32_MAX)))
+        return std::nullopt;
+    return parsed;
+}
+
 // A single typed comparison owner for top-level and inside-aggregate sorting.
 // Callers handle NULL placement/direction; this function never evaluates keys.
 static int comparePreparedOrderValues(ExprEvaluator& evaluator,
@@ -1027,6 +1068,8 @@ static int comparePreparedOrderValues(ExprEvaluator& evaluator,
     }
     if (const auto comparison = comparePreparedIdentityKeys(evaluator, left, right))
         return *comparison;
+    if (isWalPositionOrderType(left.typeName) && isWalPositionOrderType(right.typeName))
+        return compareWalPositions(left.value, right.value);
     const auto type = ExprHelper::canonicalResultTypeName(left.typeName);
     const auto rightType = ExprHelper::canonicalResultTypeName(right.typeName);
     if (type == "timetz" && rightType == "timetz") {
@@ -1430,7 +1473,7 @@ class OrdinarySortComparisons {
     struct Entry {
         bool ready=false;
         std::string leftType,rightType,leftCollation,rightCollation;
-        enum class Kind { Storage,Expression,Oid,ReferenceArray,Array,ZonedClock } kind=Kind::Storage;
+        enum class Kind { Storage,Expression,Oid,ReferenceArray,Array,ZonedClock,WalPosition } kind=Kind::Storage;
         std::optional<Column> column;
         std::optional<QueryComparisonBinding> binding;
     };
@@ -1451,7 +1494,9 @@ public:
             next.leftCollation=a.collation;next.rightCollation=b.collation;
             const auto type=ExprHelper::canonicalResultTypeName(a.typeName);
             const bool same=type==ExprHelper::canonicalResultTypeName(b.typeName);
-            if(same && type=="oid")next.kind=Entry::Kind::Oid;
+            if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
+                next.kind = Entry::Kind::WalPosition;
+            else if(same && type=="oid")next.kind=Entry::Kind::Oid;
             else if(same && type=="timetz")next.kind=Entry::Kind::ZonedClock;
             else if(same && (type=="regtype[]" || type=="regclass[]"))
                 next.kind=Entry::Kind::ReferenceArray;
@@ -1475,6 +1520,8 @@ public:
         }
         if(entry.kind==Entry::Kind::ReferenceArray)
             return compareOwningReferenceArrays(a,b);
+        if (entry.kind == Entry::Kind::WalPosition)
+            return compareWalPositions(a.value, b.value);
         if (entry.kind == Entry::Kind::Array)
             return ExprEvaluator::compareArrayValues(a, b);
         if (entry.kind == Entry::Kind::ZonedClock) {
@@ -1701,24 +1748,11 @@ public:
                     row.keys.push_back(*row.targets[key.target]);
                 } else row.keys.push_back(state_->evaluate(key.expression, context));
             }
-            // Cache only exact builtin signed integers after the original
-            // expression has run. Domains, OIDs, numeric, mixed/invalid values
-            // and all other types retain their existing comparison owner.
+            // Decode fixed-width keys once, after evaluating the original
+            // expression. Comparisons and spill merges can reuse the key.
             row.integerKeys.reserve(row.keys.size());
-            for (const auto& value : row.keys) {
-                std::optional<int64_t> integer;
-                if (!value.isNull && (value.typeName == "smallint" ||
-                    value.typeName == "integer" || value.typeName == "bigint")) {
-                    int64_t parsed = 0;
-                    const auto end = value.value.data() + value.value.size();
-                    const auto converted = std::from_chars(value.value.data(), end, parsed);
-                    if (converted.ec == std::errc{} && converted.ptr == end &&
-                        (value.typeName != "smallint" || (parsed >= INT16_MIN && parsed <= INT16_MAX)) &&
-                        (value.typeName != "integer" || (parsed >= INT32_MIN && parsed <= INT32_MAX)))
-                        integer = parsed;
-                }
-                row.integerKeys.push_back(integer);
-            }
+            for (const auto& value : row.keys)
+                row.integerKeys.push_back(integerSortKey(value));
                 if (decodedKeys) row.context = {};
                 if (budgeted_) runs_->add(std::move(row));
                 else rows_.push_back(std::move(row));
@@ -1756,6 +1790,10 @@ public:
                 continue;
             }
             if(const auto comparison=comparePreparedIdentityKeys(state_->evaluator,a,b)) {if(*comparison)return false;continue;}
+            if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName)) {
+                if (compareWalPositions(a.value, b.value)) return false;
+                continue;
+            }
             const auto type = ExprHelper::canonicalResultTypeName(a.typeName);
             if (supportsPreparedArrayOrder(type) && type == ExprHelper::canonicalResultTypeName(b.typeName)) {
                 if (ExprEvaluator::compareArrayValues(a, b)) return false;
@@ -7357,6 +7395,10 @@ public:
     void reset(size_t keys = 0) { std::vector<Entry> fresh(keys); entries_.swap(fresh); }
     int compare(size_t key, ExprEvaluator& evaluator, const ExprValue& a, const ExprValue& b,
         bool ascending, const std::optional<QueryComparisonBinding>& enumeration) {
+        if (!enumeration && isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName)) {
+            const int order = compareWalPositions(a.value, b.value);
+            return ascending ? order : -order;
+        }
         auto& entry = signature(key, a, b);
         auto row=context(a,b);
         if (truth(evaluator.eval(expression(entry,0,ascending?"<":">",enumeration),row))) return -1;
@@ -7365,6 +7407,8 @@ public:
     }
     bool equal(size_t key, ExprEvaluator& evaluator, const ExprValue& a, const ExprValue& b,
         const std::optional<QueryComparisonBinding>& enumeration) {
+        if (!enumeration && isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
+            return compareWalPositions(a.value, b.value) == 0;
         auto& entry = signature(key, a, b);
         auto row=context(a,b);
         return truth(evaluator.eval(expression(entry,0,"=",enumeration),row));
@@ -7435,12 +7479,13 @@ public:
             enumComparisons_.push_back(key.enumComparison);
         }
         // Hidden VALUES keys already have a parallel cache vector. Ordinary
-        // set outputs need one only when their real descriptor admits an
-        // exact built-in signed integer key; pure text/record sorts keep none.
+        // set outputs need one only when their descriptor has an integer
+        // sort key. Text and record sorts do not allocate the cache.
         integerCache_=bool(projectKeys_);
         if(!integerCache_)for(size_t key=0;key<columns_.size();++key) {
             const auto& type=output.at(columns_[key]).type;
-            if(!enumComparisons_[key] && (type=="smallint" || type=="integer" || type=="bigint"))
+            if (!enumComparisons_[key] &&
+                (isSignedIntegerOrderType(type) || isWalPositionOrderType(type)))
                 integerCache_=true;
         }
         evaluator_.setCurrentDB(database);
@@ -7490,14 +7535,8 @@ public:
                         row.integerKeys.resize(columns_.size());
                         for(size_t key=0;key<columns_.size();++key) {
                             const auto& value=projectKeys_?row.keys.at(columns_[key]):row.cells.at(columns_[key]);
-                            if(value.isNull || enumComparisons_[key] ||
-                               (value.typeName!="smallint" && value.typeName!="integer" && value.typeName!="bigint"))continue;
-                            int64_t integer=0;const auto end=value.value.data()+value.value.size();
-                            const auto parsed=std::from_chars(value.value.data(),end,integer);
-                            if(parsed.ec==std::errc{} && parsed.ptr==end &&
-                               (value.typeName!="smallint" || (integer>=INT16_MIN && integer<=INT16_MAX)) &&
-                               (value.typeName!="integer" || (integer>=INT32_MIN && integer<=INT32_MAX)))
-                                row.integerKeys[key]=integer;
+                            if (!enumComparisons_[key])
+                                row.integerKeys[key] = integerSortKey(value);
                         }
                     }
                     runs_->add(std::move(row));
@@ -10779,6 +10818,8 @@ static int compareDeclaredWindowCell(const Column& column,
     const std::string& left, bool leftNull, const std::string& right, bool rightNull) {
     if (leftNull != rightNull) return leftNull ? 1 : -1;
     if (leftNull) return 0;
+    if (!column.isArray && isWalPositionOrderType(column.dataType))
+        return compareWalPositions(left, right);
     const auto less = StorageEngine::compareValues(column, left, false, right, false, "<");
     const auto greater = StorageEngine::compareValues(column, left, false, right, false, ">");
     if (less == StorageEngine::PredicateTruth::Unknown ||
@@ -11505,6 +11546,7 @@ struct SortOp::State {
     size_t budget, bufferSize, nullBytes;
     Column column;
     bool haveColumn, ascending, nullsFirst;
+    bool walPosition = false;
     bool presortedInput = false;
     uint64_t total = 0, runCount = 0, extent = 0;
     std::unique_ptr<sort_detail::File> input, scratch;
@@ -11521,13 +11563,16 @@ struct SortOp::State {
           nullBytes((schema.len() + 7) / 8), haveColumn(ordinal < schema.len()),
           ascending(asc), nullsFirst(first),
           callerNullBinding(StorageEngine::captureNullRowBinding()) {
-        if (haveColumn) column = schema.cols[ordinal];
+        if (haveColumn) {
+            column = schema.cols[ordinal];
+            walPosition = !column.isArray && isWalPositionOrderType(column.dataType);
+        }
     }
     bool less(const Row& a, const Row& b) const {
         if (a.isNull != b.isNull) return a.isNull == nullsFirst;
         if (!a.isNull && haveColumn) {
             bool lower = false, greater = false;
-            if (column.dataType == "char" || column.isVariableLength) {
+            if (!walPosition && (column.dataType == "char" || column.isVariableLength)) {
                 lower = StorageEngine::compareValues(column, a.key, false, b.key, false, "<") ==
                     StorageEngine::PredicateTruth::True;
                 if (!lower) greater = StorageEngine::compareValues(column, b.key, false, a.key, false, "<") ==
@@ -11549,7 +11594,10 @@ struct SortOp::State {
         return a.ordinal < b.ordinal;
     }
     void key(Row& row, std::string value) const {
-        if (column.dataType == "char" || column.isVariableLength) row.key = std::move(value);
+        if (walPosition) {
+            if (!row.isNull) row.integer = walPositionSortKey(value);
+        }
+        else if (column.dataType == "char" || column.isVariableLength) row.key = std::move(value);
         else if (column.dataType == "date") row.date = value.empty() ? Date{} : Date(value.c_str());
         else if (column.storageCodec == Column::StorageCodec::ZonedClock) {
             const auto clock = temporal_storage_detail::parseZonedClock(value);

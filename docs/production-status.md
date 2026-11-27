@@ -6,6 +6,10 @@
 
 截至 2026-11-27，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-27 · 按日志位置排序
+
+普通表查询可用 `ORDER BY` 按日志位置的大小排序。分页和保留并列行也可使用这一顺序。升级可继续读取旧表和索引文件。使用字符串字面量筛选、去重和按索引顺序直接读取仍有差距。[用法](MANUAL.md#按日志位置排序) · [测试报告](test-report.md#wal-position-sort-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
+
 ## 2026-11-27 · 自定义函数支持日志位置
 
 SQL 和 PL/pgSQL 函数可以接收或返回日志位置，客户端可以用文本或二进制传参。同名自定义类型与内置类型各自保留真实身份。已有日志位置列在升级后仍可读取。 [用法](MANUAL.md#查看日志位置) · [测试报告](test-report.md#wal-routine-types-20261127) · [性能报告](performance-report-2026-10-30.md#wal-routine-types-cost-20261127)

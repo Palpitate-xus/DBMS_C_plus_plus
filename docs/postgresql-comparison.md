@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 日志位置的排序
+
+PostgreSQL 18.6 直接比较日志位置的无符号 64 位值。SQLite 分别比较数值和带校对规则的文本。DuckDB 将排序条件和数据编码成可直接比较的键。本项目在普通排序接受每行时解析日志位置，沿用现有的 64 位整数键，写入临时文件后也能继续比较同一个键。[PostgreSQL 18.6 比较函数](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/pg_lsn.c) · [SQLite 排序规则](https://www.sqlite.org/datatype3.html#sort_order) · [DuckDB 排序实现](https://duckdb.org/2025/09/24/sorting-again)
+
+旧表和索引仍保留已有格式。已验证的排序从表中读取，再按数值排序。旧索引的字节顺序、普通列与字符串字面量的比较、不同写法的去重和 `VALUES` 来源仍有差距。[测试报告](test-report.md#wal-position-sort-20261127) · [性能对照](performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
+
 ## 2026-11-27 · 自定义函数使用日志位置类型
 
 PostgreSQL 以无符号 64 位值表示日志位置，协议按 8 字节传输。相同数值范围在 DuckDB 可由 `UBIGINT` 表示。SQLite 的 `INTEGER` 存储类使用有符号整数，客户端可用文本或 BLOB 保存整个范围。本项目保留旧表已有的变长文本布局，函数声明和客户端参数使用 PostgreSQL 的类型编号 3220。 [PostgreSQL 日志位置类型](https://www.postgresql.org/docs/18/datatype-pg-lsn.html) · [PostgreSQL 18.6 的传输实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/pg_lsn.c) · [DuckDB 数值类型](https://duckdb.org/docs/current/sql/data_types/numeric) · [SQLite 存储类](https://www.sqlite.org/datatype3.html)

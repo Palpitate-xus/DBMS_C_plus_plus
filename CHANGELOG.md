@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以按日志写入的先后顺序排序</summary>
+
+按日志位置排序时，数据库会把 `0/F` 排在 `0/10` 前面。同一位置即使写法不同，也会排在一起。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#按日志位置排序) · [测试报告](docs/test-report.md#wal-position-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
+
+</details>
+
+<details>
 <summary>自己写的 SQL 函数也能处理日志位置</summary>
 
 例如，可以写个函数，传入上次记下的位置，算出这段时间写了多少日志。函数也可以把当前的位置返回，供下次比较。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以用 SQL 查看日志写到了哪里</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以用 SQL 查看日志写到了哪里
 
 比如在批量导入前后各查一次，就能算出这次导入写了多少字节的日志。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-position-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-position-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-cost-20261127)
 
 ## 2026-11-27 · 意外退出后，数据库重启得更快了
 

@@ -242,6 +242,72 @@ def typed_routines(wire):
     wire.command("RESET search_path", "RESET")
 
 
+def create_sort_table(wire):
+    wire.command("CREATE TABLE wal_sort(id int PRIMARY KEY, p pg_catalog.pg_lsn, q pg_catalog.pg_lsn)",
+                 "CREATE TABLE")
+    wire.command("INSERT INTO wal_sort VALUES "
+                 "(1,'FFFFFFFF/FFFFFFFF','1/0'), (2,'0/10','0/F'), (3,'0/f','0/10'), "
+                 "(4,'10/0','F/0'), (5,'F/0','10/0'), (6,'00000000/0000000F','0/F'), "
+                 "(7,NULL,'0/0'), (8,'80000000/0','FFFFFFFF/FFFFFFFF'), "
+                 "(9,'7FFFFFFF/FFFFFFFF','0/0'), (10,'1/0',NULL)",
+                 "INSERT 0 10")
+
+
+def ordered_positions(wire):
+    ascending = (3, 6, 2, 10, 5, 4, 9, 8, 1, 7)
+    for order, expected in (
+        ("p, id", ascending),
+        ("p DESC, id", (7, 1, 8, 9, 4, 5, 10, 2, 3, 6)),
+        ("p DESC NULLS LAST, id LIMIT 4", (1, 8, 9, 4)),
+        ("p ASC NULLS FIRST, q DESC, id OFFSET 2 LIMIT 6", (6, 2, 10, 5, 4, 9)),
+        ("COALESCE(p,'0/0'), id", (7, *ascending[:-1])),
+        ("p DESC NULLS LAST LIMIT 3", (1, 8, 9)),
+    ):
+        wire.query(f"SELECT id FROM wal_sort ORDER BY {order}",
+                   rows=[(str(i),) for i in expected], tag=f"SELECT {len(expected)}",
+                   fields=[("id", 23)])
+    sql = "SELECT id FROM wal_sort ORDER BY p FETCH FIRST 1 ROW WITH TIES"
+    messages = wire.send_statements(sql)
+    assert sorted(wire.client.data_row_values(messages)) == [[b"3"], [b"6"]], messages
+    assert messages[-2:] == [(b"C", b"SELECT 2\0"), (b"Z", b"I")]
+    assert wire.client.row_description_fields(messages)[0][3:] == (23, 4, -1, 0)
+    wire.query("SELECT id, row_number() OVER (ORDER BY p,id) AS rn FROM wal_sort ORDER BY id",
+               rows=[(str(i), str(ascending.index(i) + 1)) for i in range(1, 11)],
+               tag="SELECT 10", fields=[("id", 23), ("rn", 20)])
+    wire.query("SELECT '10/0'::pg_catalog.pg_lsn AS p "
+               "UNION ALL SELECT 'F/0'::pg_catalog.pg_lsn ORDER BY 1",
+               rows=[("F/0",), ("10/0",)], tag="SELECT 2", fields=[("p", PG_LSN)])
+
+    for order in ("position, id", "1, id"):
+        sql = f"SELECT p AS position FROM wal_sort ORDER BY {order}"
+        messages = wire.exchange(wire.parse(sql) + wire.bind(result_format=1) +
+                                 wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        assert [kind for kind, _ in messages] == [b"1", b"2", b"T"] + [b"D"] * 10 + [b"C", b"Z"]
+        assert [(field[0], *field[3:]) for field in wire.client.row_description_fields(messages)] == [
+            (b"position", PG_LSN, 8, -1, 1)]
+        expected = (15, 15, 16, 1 << 32, 15 << 32, 16 << 32,
+                    (1 << 63) - 1, 1 << 63, MAX_LSN, None)
+        assert wire.client.data_row_values(messages) == [
+            [None if value is None else struct.pack("!Q", value)] for value in expected]
+        assert messages[-2:] == [(b"C", b"SELECT 10\0"), (b"Z", b"I")]
+
+
+def positions_at_low_work_mem(wire):
+    wire.command("CREATE TABLE wal_sort_many(id int, p pg_catalog.pg_lsn)", "CREATE TABLE")
+    positions = [(i, ((i * 2654435761) << (0 if i % 2 else 32)) & MAX_LSN)
+                 for i in range(1, 513)]
+    for start in range(0, len(positions), 64):
+        rows = ",".join(f"({i},'{p >> 32:X}/{p & 0xffffffff:X}')" for i, p in positions[start:start + 64])
+        wire.command("INSERT INTO wal_sort_many VALUES " + rows, "INSERT 0 64")
+    ids = [(str(i),) for i, _ in sorted(positions, key=lambda row: (row[1], row[0]))]
+    wire.command("SET work_mem='64kB'", "SET")
+    wire.query("SELECT id FROM wal_sort_many ORDER BY p,id",
+               rows=ids, fields=[("id", 23)], tag="SELECT 512")
+    wire.query("SELECT id FROM wal_sort_many ORDER BY p DESC LIMIT 50",
+               rows=ids[-50:][::-1], fields=[("id", 23)], tag="SELECT 50")
+    wire.command("RESET work_mem", "RESET")
+
+
 def main():
     client = runner.load_protocol_client()
     server = runner.start_ours(client)
@@ -258,9 +324,14 @@ def main():
         reconnected = Wire(client, server["sock"])
         assert read_position(reconnected) == active_wal_end(server["dir"])
         typed_routines(reconnected)
+        create_sort_table(reconnected)
+        ordered_positions(reconnected)
+        reconnected.command("CREATE INDEX wal_sort_pos ON wal_sort(p)", "CREATE INDEX")
+        ordered_positions(reconnected)
+        positions_at_low_work_mem(reconnected)
     finally:
         runner.stop_ours(server)
-    print("[WAL POSITION PROTOCOL E2E] SQL values, binary values and live WAL boundaries passed")
+    print("[WAL POSITION PROTOCOL E2E] SQL values, binary values, sorting and live WAL boundaries passed")
 
 
 if __name__ == "__main__":
