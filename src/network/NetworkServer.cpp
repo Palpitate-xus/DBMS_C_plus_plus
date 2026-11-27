@@ -1,4 +1,5 @@
 #include "commands/CopyInputOrder.h"
+#include "commands/AnalyzedRangeInput.h"
 #include "catalog/pg_owned_catalog_query.h"
 #include "common/InternalCharCodec.h"
 #include "catalog/RelationSearchPath.h"
@@ -16,6 +17,7 @@
 #include "types/numeric.h"
 #include "common/CharacterColumn.h"
 #include "common/SqlTrivia.h"
+#include "common/SqlArrayText.h"
 #include "common/SqlSyntax.h"
 #include "commands/DmlExecutor.h"
 #include "commands/ViewWriteShape.h"
@@ -907,11 +909,79 @@ std::string binaryProtocolParameterLiteral(uint32_t typeOid,
                                            const std::vector<uint8_t>& raw,
                                            const std::string& moneyLocale,
                                            std::string& error,
+                                           std::string& inputSqlState);
+
+std::string binaryRangeParameterText(const analyzed_statistics::range_input::BuiltinRange& type,
+                                     const std::vector<uint8_t>& raw, const std::string& moneyLocale,
+                                     std::string& error, std::string& inputSqlState) {
+    const auto invalid = [&](const char* state, const char* message) {
+        inputSqlState = state;
+        error = message;
+        return std::string{};
+    };
+    constexpr uint8_t empty = 1, lowerInclusive = 2, upperInclusive = 4;
+    constexpr uint8_t lowerUnbounded = 8, upperUnbounded = 16;
+    if (raw.empty()) return invalid("08P01", "insufficient data left in message");
+    const auto flags = raw.front();
+    size_t offset = 1;
+    const auto bound = [&]() {
+        if (raw.size() - offset < 4)
+            return invalid("08P01", "insufficient data left in message");
+        uint32_t length = 0;
+        for (size_t i = 0; i < 4; ++i) length = (length << 8) | raw[offset++];
+        if (length > raw.size() - offset || length > INT32_MAX)
+            return invalid("08P01", "insufficient data left in message");
+        const auto first = raw.begin() + offset;
+        offset += length;
+
+        // A range passes a separate buffer to each subtype receiver.
+        const size_t width = type.subtype == 23 || type.subtype == 1082 ? 4 : 8;
+        if (length < width) return invalid("08P01", "insufficient data left in message");
+        size_t used = width;
+        if (type.subtype == 1700) {
+            used += 2 * ((size_t{*first} << 8) | *(first + 1));
+            if (used > length) return invalid("08P01", "insufficient data left in message");
+        }
+        const std::vector<uint8_t> data(first, first + used);
+        if (type.subtype == 1082) {
+            uint64_t bits = 0;
+            decodeBinaryUnsigned(data, 4, bits);
+            if (bits == uint32_t(INT32_MAX)) return std::string("infinity");
+            if (bits == uint32_t(INT32_MIN)) return std::string("-infinity");
+        }
+        auto text = binaryProtocolParameterLiteral(type.subtype, data, moneyLocale, error, inputSqlState);
+        if (!error.empty()) return std::string{};
+        if (!text.empty() && text.front() == '\'') text = text.substr(1, text.size() - 2);
+        return analyzed_statistics::range_input::quote(text);
+    };
+    const bool hasLower = !(flags & (empty | lowerUnbounded));
+    const bool hasUpper = !(flags & (empty | upperUnbounded));
+    const auto lower = hasLower ? bound() : std::string{};
+    if (!error.empty()) return {};
+    const auto upper = hasUpper ? bound() : std::string{};
+    if (!error.empty()) return {};
+    if (offset != raw.size()) return invalid("08P01", "invalid message format");
+    if (flags & empty) return "empty";
+    return std::string(hasLower && (flags & lowerInclusive) ? "[" : "(") + lower + ',' + upper +
+        (hasUpper && (flags & upperInclusive) ? "]" : ")");
+}
+
+std::string binaryProtocolParameterLiteral(uint32_t typeOid,
+                                           const std::vector<uint8_t>& raw,
+                                           const std::string& moneyLocale,
+                                           std::string& error,
                                            std::string& inputSqlState) {
     // Existing builtin arrays use PostgreSQL's dimension/element wire
     // envelope, not their text input codec. No user-type lookup or automatic
     // array catalog construction belongs to this finite binary receiver.
-    const uint32_t arrayElement=typeOid==3221?pg_lsn::oid:typeOid==1003?19:typeOid==1005?21:typeOid==1007?23:
+    namespace rangeInput = analyzed_statistics::range_input;
+    const auto range = rangeInput::builtin(typeOid);
+    if (range) {
+        const auto value = binaryRangeParameterText(*range, raw, moneyLocale, error, inputSqlState);
+        return error.empty() ? quoteProtocolText(value, error) : std::string{};
+    }
+    const auto rangeElement = rangeInput::builtinArrayElement(typeOid);
+    const uint32_t arrayElement=rangeElement?rangeElement->oid:typeOid==3221?pg_lsn::oid:typeOid==1003?19:typeOid==1005?21:typeOid==1007?23:
         typeOid==1016?20:typeOid==1009?25:typeOid==1015?1043:typeOid==3807?3802:typeOid==1187?1186:typeOid==2211?2206:typeOid==2210?2205:0;
     if(arrayElement) {
         const auto invalid=[&](const char* state,const char* message) {
@@ -1014,7 +1084,11 @@ std::string binaryProtocolParameterLiteral(uint32_t typeOid,
                 }
                 const std::vector<uint8_t> cell(raw.begin()+offset,raw.begin()+offset+length);
                 offset+=length;
-                if(arrayElement==19 || arrayElement==25 || arrayElement==1043 || arrayElement==3802 || arrayElement==1186) {
+                if (rangeElement) {
+                    auto value = binaryRangeParameterText(*rangeElement, cell, moneyLocale, error, inputSqlState);
+                    if (!error.empty()) return false;
+                    text += sql_array_text::quote(value);
+                } else if(arrayElement==19 || arrayElement==25 || arrayElement==1043 || arrayElement==3802 || arrayElement==1186) {
                     std::string value=arrayElement==3802?
                         jsonbProtocolParameterText(cell,true,error,inputSqlState):arrayElement==1186?
                         intervalProtocolParameterText(cell,error,inputSqlState):std::string(cell.begin(),cell.end());

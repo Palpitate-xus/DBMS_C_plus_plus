@@ -3,6 +3,7 @@
 #include "expression/IdentityValue.h"
 #include "ArrayDatumInput.h"
 #include "expression/CompoundValueOps.h"
+#include "commands/AnalyzedRangeInput.h"
 #include "expression/LocalExpressionSyntax.h"
 #include "catalog/DatumMetadataFactory.h"
 #include "catalog/FormatType.h"
@@ -6933,10 +6934,12 @@ struct DeclaredArraySortScalarFunction {
         const size_t length = static_cast<size_t>(bounds.front().length);
         const size_t width = count / length;
         const bool internalNullsFirst = bounds.size() == 1 ? nullsFirst : descending;
+        namespace rangeInput = analyzed_statistics::range_input;
+        const auto rangeType = rangeInput::builtin(mapBuiltinTypeNameToOid(elementType));
         static const std::set<std::string> additionalOrderedTypes{
             "inet", "cidr", "jsonb", "money", "regclass", "regtype"
         };
-        if (!additionalOrderedTypes.count(elementType)) {
+        if (!rangeType && !additionalOrderedTypes.count(elementType)) {
             try {
                 (void)ExprEvaluator::resolveComparison("<", elementType, elementType);
             } catch (const DbError& error) {
@@ -6976,7 +6979,18 @@ struct DeclaredArraySortScalarFunction {
             sort([&](size_t a, size_t b) { return compare(keys[a], keys[b]); });
         };
         const auto exactOrder = [](auto a, auto b) { return (a > b) - (a < b); };
-        if (elementType == "smallint" || elementType == "integer" || elementType == "bigint") {
+        if (rangeType) {
+            const analyzed_statistics::RangeValueComparison compareBound = [&](const auto& a, const auto& b) {
+                return rangeInput::compare(*rangeType, a, b);
+            };
+            sortByKey([&](const ExprValue& value) {
+                return rangeInput::decode(*rangeType, value.value, false, 0, 0, true);
+            }, [&](const auto& a, const auto& b) {
+                if (a.empty || b.empty) return exactOrder(b.empty, a.empty);
+                const auto lower = analyzed_statistics::compareRangeBounds(a.lower, b.lower, compareBound);
+                return lower ? lower : analyzed_statistics::compareRangeBounds(a.upper, b.upper, compareBound);
+            });
+        } else if (elementType == "smallint" || elementType == "integer" || elementType == "bigint") {
             sortByKey([](const ExprValue& value) { return value.asInt(); }, exactOrder);
         } else if (elementType == "pg_lsn") {
             sortByKey([](const ExprValue& value) { return pg_lsn::require(value.value); }, exactOrder);
@@ -10438,51 +10452,40 @@ static ExprValue castToDateRange(const ExprValue& value) {
     }
     if (range.empty) return ExprValue("daterange", "empty", false);
 
-    Date lower;
-    Date upper;
-    if (!range.loInf) {
-        lower = Date(range.lo.c_str());
-        if (lower.year == 0) {
-            throw std::runtime_error(
-                "date/time field value out of range: '" + range.lo +
-                "' (SQLSTATE 22008)");
-        }
-    }
-    if (!range.hiInf) {
-        upper = Date(range.hi.c_str());
-        if (upper.year == 0) {
-            throw std::runtime_error(
-                "date/time field value out of range: '" + range.hi +
-                "' (SQLSTATE 22008)");
-        }
-    }
-    if (!range.loInf && !range.hiInf) {
-        if (lower > upper) {
-            throw std::runtime_error(
-                "range lower bound must be less than or equal to range "
-                "upper bound (SQLSTATE 22000)");
-        }
-        if (lower == upper && !(range.loInc && range.hiInc))
-            return ExprValue("daterange", "empty", false);
-    }
-
-    bool upperInfinite = range.hiInf;
-    if (!range.loInf && !range.loInc) {
-        lower = lower + 1;
-        if (lower.year == 0)
-            return ExprValue("daterange", "empty", false);
-    }
-    if (!range.hiInf && range.hiInc) {
-        upper = upper + 1;
-        if (upper.year == 0) upperInfinite = true;
-    }
-    if (!range.loInf && !upperInfinite && lower >= upper)
-        return ExprValue("daterange", "empty", false);
-
-    const std::string result =
-        std::string(range.loInf ? "(" : "[") +
-        (range.loInf ? "" : str(lower)) + "," +
-        (upperInfinite ? "" : str(upper)) + ")";
+    const auto parseBound = [](const std::string& text) -> int64_t {
+        const auto key = toLower(text);
+        if (key == "-infinity") return INT64_MIN;
+        if (key == "infinity") return INT64_MAX;
+        const Date date(text.c_str());
+        if (!date.year) throw DbError("22008", "date/time field value out of range: '" + text + "'");
+        return date.convert();
+    };
+    const auto finite = [](int64_t value) { return value != INT64_MIN && value != INT64_MAX; };
+    auto lower = range.loInf ? INT64_MIN : parseBound(range.lo);
+    auto upper = range.hiInf ? INT64_MAX : parseBound(range.hi);
+    bool lowerInclusive = !range.loInf && range.loInc;
+    bool upperInclusive = !range.hiInf && range.hiInc;
+    const auto empty = [&] {
+        return !range.loInf && !range.hiInf && lower == upper && !(lowerInclusive && upperInclusive);
+    };
+    if (lower > upper)
+        throw DbError("22000", "range lower bound must be less than or equal to range upper bound");
+    if (empty()) return ExprValue("daterange", "empty", false);
+    // An explicit infinity is a date value. Only finite dates are advanced
+    // when making the discrete range inclusive below and exclusive above.
+    if (!lowerInclusive && finite(lower)) { ++lower; lowerInclusive = true; }
+    if (upperInclusive && finite(upper)) { ++upper; upperInclusive = false; }
+    if (empty()) return ExprValue("daterange", "empty", false);
+    const auto renderBound = [](int64_t days) -> std::string {
+        if (days == INT64_MIN) return "-infinity";
+        if (days == INT64_MAX) return "infinity";
+        const auto date = DISCONV(days);
+        if (!date.year) throw DbError("22008", "date out of range");
+        return str(date);
+    };
+    const std::string result = std::string(lowerInclusive ? "[" : "(") +
+        (range.loInf ? "" : renderBound(lower)) + "," +
+        (range.hiInf ? "" : renderBound(upper)) + (upperInclusive ? "]" : ")");
     return ExprValue("daterange", result, false);
 }
 

@@ -38005,7 +38005,7 @@ DBStatus StorageEngine::updateInternal(
                                                col.dataType == "cidr"))
                                 return DBStatus::INVALID_VALUE;
                         }
-                    } else if (isRangeType(col.dataType)) {
+                    } else if (!col.isArray && isRangeType(col.dataType)) {
                         if (!kv.second.empty()) {
                             std::string canon;
                             if (!normalizeRange(kv.second, col.dataType, canon))

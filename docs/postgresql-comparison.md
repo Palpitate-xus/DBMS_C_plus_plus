@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 给一组区间排序
+
+PostgreSQL 18.6 比较区间时先处理空区间，再按起点和终点依次比较。遇到相同的端点值时，再区分包含与排除。SQLite 比较行值时从左到右处理各项，DuckDB 比较结构体时也逐项处理。它们的行或结构体比较可以表达先比起点再比终点的顺序。区间本身的无界、空、包含端点等状态还需要单独编码。 [PostgreSQL 区间比较](https://www.postgresql.org/docs/18/functions-range.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/rangetypes.c#L1252) · [SQLite 行值比较](https://www.sqlite.org/rowvalue.html#row_value_comparisons) · [DuckDB 结构体比较](https://duckdb.org/docs/1.4/sql/data_types/struct#comparison-and-ordering)
+
+本项目在 `array_sort` 中为六种内置区间预先解释两个端点，排序时复用这些值。客户端可以读取和传入二进制区间及区间数组。 [测试报告](test-report.md#array-range-sort-20261127) · [性能报告](performance-report-2026-10-30.md#array-range-sort-cost-20261127)
+
 ## 2026-11-27 · 给数组里的值排序
 
 PostgreSQL 18 的 `array_sort` 按元素类型排序，多维数组以第一层子数组为单位。本项目沿用这些规则，常用数值类型会先转换排序键，比较时可重复使用转换结果。DuckDB 的 `list_sort` 用参数选择顺序和空值位置。SQLite 可以用 `json_each` 展开 JSON 数组，排序后再用 `json_group_array` 收集。 [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/array_userfuncs.c#L1886) · [DuckDB 列表排序](https://duckdb.org/docs/1.4/sql/functions/list#list_sortlist-col1-col2) · [SQLite JSON 函数](https://www.sqlite.org/json1.html#jeach)
 
-区间类型的数组排序仍有差距。当前已覆盖的类型、写回测试和速度对照见专项报告。 [测试报告](test-report.md#array-sort-20261127) · [性能报告](performance-report-2026-10-30.md#array-sort-cost-20261127)
+这一轮覆盖常用数值、文字和日期等元素。区间数组的支持见后续更新。 [测试报告](test-report.md#array-sort-20261127) · [性能报告](performance-report-2026-10-30.md#array-sort-cost-20261127)
 
 ## 2026-11-27 · 用同一个值填满数组
 

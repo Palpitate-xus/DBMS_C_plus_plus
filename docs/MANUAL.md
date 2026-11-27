@@ -3242,6 +3242,17 @@ SELECT array_sort(ARRAY[[3, 1], [2, 4]]);            -- {{2,4},{3,1}}
 
 多维数组会整组移动第一层的子数组，每组里面的顺序和原来的起始下标都保留。可以排序的类型包括整数、小数、文字、日期和日志位置。 [测试报告](test-report.md#array-sort-20261127)
 
+### 给一组区间排序
+
+数组里的每个值也可以是一段数值范围或时间范围。`array_sort` 先比较区间的起点，再比较终点。默认升序时，空区间排最前面，`NULL` 元素排最后面。
+
+```sql
+SELECT array_sort(ARRAY['[10,12)'::int4range, '[2,6)'::int4range, 'empty'::int4range]);
+-- {empty,"[2,6)","[10,12)"}
+```
+
+支持 `int4range`、`int8range`、`numrange`、`daterange`、`tsrange` 和 `tstzrange`。端点相同时，是否包含端点也会影响顺序。 [测试报告](test-report.md#array-range-sort-20261127)
+
 ### 按日志位置查记录
 
 接着使用上面的表，再存一条位置同为 `0/F` 的记录。下面两种查询都会返回编号 2 和 3。

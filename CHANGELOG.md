@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以给一组日期范围或数值范围排序</summary>
+
+先按起点排，起点相同时再按终点排。比如一组活动日期，可以按各自的开始日期排好。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#给一组区间排序) · [测试报告](docs/test-report.md#array-range-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-range-sort-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以给数组里的值排序</summary>
 
 一组数字或文字可以从小到大排，也可以倒着排。空值可以放在最前面或最后面。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以一次保存多个日志位置</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以一次保存多个日志位置
 
 一列就能存下一组日志位置。可以留下空位，也可以指定从哪个下标开始编号。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#保存一组日志位置) · [测试报告](docs/test-report.md#wal-position-array-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-array-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#保存一组日志位置) · [测试报告](docs/test-report.md#wal-position-array-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-array-cost-20261127)
 
 ## 2026-11-27 · 名称太长时，不会截断半个汉字
 

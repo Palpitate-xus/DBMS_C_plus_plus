@@ -20,6 +20,17 @@ inline std::optional<BuiltinRange> builtin(uint32_t oid) {
         default: return {};
     }
 }
+inline std::optional<BuiltinRange> builtinArrayElement(uint32_t oid) {
+    switch (oid) {
+        case 3905: return builtin(3904);
+        case 3927: return builtin(3926);
+        case 3907: return builtin(3906);
+        case 3913: return builtin(3912);
+        case 3909: return builtin(3908);
+        case 3911: return builtin(3910);
+        default: return {};
+    }
+}
 [[noreturn]] inline void invalid() {
     throw DbError("XX001", "invalid actual analyzed builtin range storage input");
 }
@@ -154,8 +165,8 @@ inline ExprValue construct(const BuiltinRange& type,const RangeBound& lower,cons
         (upper.inclusive?"]":")"),false);
 }
 
-// Only the actual physical-input owner may call this decoder. It is separate
-// from SQL input/casts and must never reconstruct a rendered query result.
+// Decode a range already validated by its builtin type input. Use the
+// actual builtin identity rather than guessing a subtype from text.
 inline RangeSample decode(const BuiltinRange& type,const std::string& raw,bool isNull,
     uint64_t ordinal,uint32_t storedWidth,bool prepareKeys=false) {
     RangeSample row;row.ordinal=ordinal;row.storedWidth=storedWidth;row.isNull=isNull;
