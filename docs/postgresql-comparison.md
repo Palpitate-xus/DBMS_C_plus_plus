@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 在一列中保存较大的区间数组
+
+PostgreSQL 允许变长区间数组，并用 TOAST 压缩或分块保存页内放不下的值。DuckDB 的 `LIST` 在一批列数据中为每个列表记录偏移和长度，元素放在子向量中。SQLite 的 B 树会把较大的行内容放进溢出页，通过页号串起来。 [PostgreSQL 数组](https://www.postgresql.org/docs/18/arrays.html) · [PostgreSQL TOAST](https://www.postgresql.org/docs/18/storage-toast.html) · [DuckDB 向量](https://duckdb.org/docs/1.4/clients/c/vector) · [SQLite 溢出页](https://www.sqlite.org/fileformat2.html#cell_payload_overflow_pages)
+
+本项目沿用现有的页外分块存储，解除六种内置区间数组的 1,024 字节写入限制。更新需要检查整行时，沿用读取页外值时的 32 位偏移来定位字段。 [测试报告](test-report.md#range-array-storage-20261127) · [性能报告](performance-report-2026-10-30.md#range-array-storage-cost-20261127)
+
 ## 2026-11-27 · 给一组区间排序
 
 PostgreSQL 18.6 比较区间时先处理空区间，再按起点和终点依次比较。遇到相同的端点值时，再区分包含与排除。SQLite 比较行值时从左到右处理各项，DuckDB 比较结构体时也逐项处理。它们的行或结构体比较可以表达先比起点再比终点的顺序。区间本身的无界、空、包含端点等状态还需要单独编码。 [PostgreSQL 区间比较](https://www.postgresql.org/docs/18/functions-range.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/rangetypes.c#L1252) · [SQLite 行值比较](https://www.sqlite.org/rowvalue.html#row_value_comparisons) · [DuckDB 结构体比较](https://duckdb.org/docs/1.4/sql/data_types/struct#comparison-and-ordering)

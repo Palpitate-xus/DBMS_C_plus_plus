@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>一列可以保存更多日期范围或数值范围</summary>
+
+可以把更长的一组范围保存到表里，再查询、修改或排序。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#给一组区间排序) · [测试报告](docs/test-report.md#range-array-storage-20261127) · [性能报告](docs/performance-report-2026-10-30.md#range-array-storage-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以给一组日期范围或数值范围排序</summary>
 
 先按起点排，起点相同时再按终点排。比如一组活动日期，可以按各自的开始日期排好。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以用同一个值填满数组</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以用同一个值填满数组
 
 指定数组的长度，就能一次生成一组相同的数值、文字或空值。只想知道有多少个位置时，数据库可以直接计算个数。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#用同一个值填满数组) · [测试报告](docs/test-report.md#array-fill-count-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-fill-count-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#用同一个值填满数组) · [测试报告](docs/test-report.md#array-fill-count-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-fill-count-cost-20261127)
 
 ## 2026-11-27 · 可以一次保存多个日志位置
 

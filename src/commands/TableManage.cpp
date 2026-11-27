@@ -451,9 +451,46 @@ static void setPageLsnAndChecksum(char* buf, Lsn lsn);
 // but de-TOASTing several columns can legitimately produce more than 64 KiB.
 // Keep the legacy array as an unmistakable sentinel and follow it with 32-bit
 // offsets so executor-side extraction never truncates or wraps those values.
-static constexpr uint16_t RESOLVED_TOAST_SENTINEL =
-    std::numeric_limits<uint16_t>::max();
-static constexpr uint32_t RESOLVED_TOAST_MAGIC = 0x31525654u;  // 'TVR1'
+static std::optional<std::string> buildResolvedVariableRow(
+    std::string_view fixed, const std::vector<std::string>& values) {
+    constexpr size_t headerBytes = 2 * sizeof(uint32_t);
+    constexpr size_t legacyEntryBytes = 2 * sizeof(uint16_t);
+    constexpr size_t resolvedEntryBytes = 2 * sizeof(uint32_t);
+    constexpr size_t maximum = std::numeric_limits<uint32_t>::max();
+    if (fixed.size() > maximum - headerBytes ||
+        values.size() > (maximum - fixed.size() - headerBytes) /
+            (legacyEntryBytes + resolvedEntryBytes)) return std::nullopt;
+
+    const size_t legacyBytes = values.size() * legacyEntryBytes;
+    const size_t dataStart = fixed.size() + legacyBytes + headerBytes +
+        values.size() * resolvedEntryBytes;
+    size_t total = dataStart;
+    for (const auto& value : values) {
+        if (value.size() > maximum - total) return std::nullopt;
+        total += value.size();
+    }
+
+    std::string result;
+    result.reserve(total);
+    result.append(fixed);
+    result.append(legacyBytes, '\0');
+    std::memcpy(result.data() + fixed.size(), &detail::resolvedVariableSentinel, sizeof(uint16_t));
+    std::memcpy(result.data() + fixed.size() + sizeof(uint16_t),
+                &detail::resolvedVariableSentinel, sizeof(uint16_t));
+    const auto appendWord = [&](uint32_t word) {
+        result.append(reinterpret_cast<const char*>(&word), sizeof(word));
+    };
+    appendWord(detail::resolvedVariableMagic);
+    appendWord(static_cast<uint32_t>(values.size()));
+    auto offset = static_cast<uint32_t>(dataStart);
+    for (const auto& value : values) {
+        appendWord(offset);
+        appendWord(static_cast<uint32_t>(value.size()));
+        offset += static_cast<uint32_t>(value.size());
+    }
+    for (const auto& value : values) result.append(value);
+    return result;
+}
 
 static bool resolvedToastEntry(const std::string& rowBuffer,
                                const TableSchema& tbl,
@@ -1155,9 +1192,17 @@ static bool normalizePointColumns(const TableSchema& table,
 }
 
 static size_t characterColumnByteLimit(const Column& column);
+static bool isRangeType(const std::string& type);
+
+static size_t toastColumnByteLimit(const Column& column) {
+    if (column.isArray && isRangeType(column.dataType)) return character_column::maxVarlenaBytes;
+    return characterColumnByteLimit(column);
+}
+
 static size_t variableColumnByteLimit(const Column& column) {
     if (!column.isArray) return characterColumnByteLimit(column);
-    if (column.dataType == "pg_lsn") return character_column::maxVarlenaBytes;
+    if (column.dataType == "pg_lsn" || isRangeType(column.dataType))
+        return character_column::maxVarlenaBytes;
     if (stored_regtype_detail::scalarType(column.dataType) ||
         character_column::varying(column)) return characterColumnByteLimit(column);
     return 1024;
@@ -6378,7 +6423,8 @@ std::string StorageEngine::getViewCheckOption(const std::string& dbname,
 static std::string buildRowBuffer(const TableSchema& tbl,
                                   const std::map<std::string, std::string>& values,
                                   uint64_t creatorTxnId,
-                                  const std::set<size_t>* explicitNullColumns = nullptr);
+                                  const std::set<size_t>* explicitNullColumns = nullptr,
+                                  bool logicalValues = false);
 
 // ========================================================================
 // PostgreSQL HeapTupleHeader row format
@@ -6792,7 +6838,7 @@ bool StorageEngine::validateViewCheckOption(
     TableSchema tbl = getTableSchema(dbname, baseTable);
 
     // Build simulated row buffer and strip MVCC header
-    std::string rowBuffer = buildRowBuffer(tbl, colValues, 0);
+    std::string rowBuffer = buildRowBuffer(tbl, colValues, 0, nullptr, true);
     std::string dataOnly = stripRowHeader(rowBuffer, tbl.formatVersion, tbl.len());
 
     // Get view SQL and extract WHERE clause
@@ -13957,7 +14003,7 @@ std::string StorageEngine::extractColumnValue(const std::string& rowBuffer,
             std::string resolved;
             if (!valueEngine->readToast(
                     valueDb, tbl.tablename, toastId,
-                    characterColumnByteLimit(col), resolved))
+                    toastColumnByteLimit(col), resolved))
                 return "";
             return resolved;
         }
@@ -17402,7 +17448,7 @@ static bool gistBuildKey(StorageEngine& engine, const std::string& database,
         StorageEngine::parseToastMarker(value, toast)) {
         std::string resolved;
         if (!engine.readToast(database, table.tablename, toast,
-                              characterColumnByteLimit(key), resolved)) return false;
+                              toastColumnByteLimit(key), resolved)) return false;
         value = std::move(resolved);
     }
     return true;
@@ -21702,7 +21748,7 @@ std::optional<std::string> StorageEngine::expandToastRow(
         if (parseToastMarker(val, toastId)) {
             std::string resolved;
             if (!readToast(dbname, tablename, toastId,
-                           characterColumnByteLimit(tbl.cols[i]),
+                           toastColumnByteLimit(tbl.cols[i]),
                            resolved)) {
                 if (ok) *ok = false;
                 return std::nullopt;
@@ -21715,51 +21761,12 @@ std::optional<std::string> StorageEngine::expandToastRow(
     if (!foundMarker) return std::nullopt;
 
     const size_t fixedSize = tbl.fixedDataSize();
-    const size_t varCount = values.size();
-    if (fixedSize > rowBuffer.size() ||
-        varCount > (std::numeric_limits<size_t>::max() - fixedSize) / 4) {
+    if (fixedSize > rowBuffer.size()) {
         if (ok) *ok = false;
         return std::nullopt;
     }
-    const size_t legacyArraySize = varCount * 4;
-    constexpr size_t resolvedHeaderSize = sizeof(uint32_t) * 2;
-    if (varCount > (std::numeric_limits<size_t>::max() - fixedSize -
-                    legacyArraySize - resolvedHeaderSize) / 8) {
-        if (ok) *ok = false;
-        return std::nullopt;
-    }
-    const size_t entriesSize = varCount * 8;
-    const size_t dataStart = fixedSize + legacyArraySize +
-                             resolvedHeaderSize + entriesSize;
-    uint64_t totalSize = dataStart;
-    for (const auto& value : values) totalSize += value.size();
-    if (totalSize > std::numeric_limits<uint32_t>::max() ||
-        totalSize > std::numeric_limits<size_t>::max()) {
-        if (ok) *ok = false;
-        return std::nullopt;
-    }
-
-    std::string result;
-    result.reserve(static_cast<size_t>(totalSize));
-    result.append(rowBuffer.data(), fixedSize);
-    result.append(legacyArraySize, '\0');
-    std::memcpy(result.data() + fixedSize, &RESOLVED_TOAST_SENTINEL,
-                sizeof(RESOLVED_TOAST_SENTINEL));
-    std::memcpy(result.data() + fixedSize + sizeof(RESOLVED_TOAST_SENTINEL),
-                &RESOLVED_TOAST_SENTINEL, sizeof(RESOLVED_TOAST_SENTINEL));
-    result.append(reinterpret_cast<const char*>(&RESOLVED_TOAST_MAGIC),
-                  sizeof(RESOLVED_TOAST_MAGIC));
-    const uint32_t storedCount = static_cast<uint32_t>(varCount);
-    result.append(reinterpret_cast<const char*>(&storedCount), sizeof(storedCount));
-
-    uint32_t valueOffset = static_cast<uint32_t>(dataStart);
-    for (const auto& value : values) {
-        const uint32_t valueLength = static_cast<uint32_t>(value.size());
-        result.append(reinterpret_cast<const char*>(&valueOffset), sizeof(valueOffset));
-        result.append(reinterpret_cast<const char*>(&valueLength), sizeof(valueLength));
-        valueOffset += valueLength;
-    }
-    for (const auto& value : values) result.append(value);
+    auto result = buildResolvedVariableRow(std::string_view(rowBuffer.data(), fixedSize), values);
+    if (!result && ok) *ok = false;
     return result;
 }
 
@@ -21795,7 +21802,7 @@ bool detail::decodeStoredRowProjection(StorageEngine& engine,
         if (StorageEngine::parseToastMarker(value, toastId)) {
             std::string resolved;
             if (!engine.readToast(database, schema.tablename, toastId,
-                                  characterColumnByteLimit(schema.cols[i]), resolved))
+                                  toastColumnByteLimit(schema.cols[i]), resolved))
                 return false;
             value = std::move(resolved);
         }
@@ -31170,7 +31177,8 @@ bool StorageEngine::evalConditionOnRowWithSyntax(const Condition& cond,
 static std::string buildRowBuffer(const TableSchema& tbl,
                                    const std::map<std::string, std::string>& values,
                                    uint64_t creatorTxnId,
-                                   const std::set<size_t>* explicitNullColumns) {
+                                   const std::set<size_t>* explicitNullColumns,
+                                   bool logicalValues) {
     const auto columnIsNull = [&](size_t columnIndex) {
         const auto value = values.find(tbl.cols[columnIndex].dataName);
         if (value == values.end()) return true;
@@ -31307,10 +31315,10 @@ static std::string buildRowBuffer(const TableSchema& tbl,
             if (columnIsNull(i)) val.clear();
             if (col.isVariableLength) {
                 const size_t maxLen = col.isArray && col.dataType != "pg_lsn" &&
-                    !stored_regtype_detail::scalarType(col.dataType) ? 1024 :
+                    !isRangeType(col.dataType) && !stored_regtype_detail::scalarType(col.dataType) ? 1024 :
                     variableColumnByteLimit(col);
                 if (val.size() > maxLen) val.resize(maxLen);
-                varDataList.push_back(val);
+                varDataList.push_back(std::move(val));
             } else {
                 if (col.dataType == "uuid") {
                     (void)writeUuidStorage(
@@ -31399,6 +31407,13 @@ static std::string buildRowBuffer(const TableSchema& tbl,
                 }
                 fixedOff += col.dsize;
             }
+        }
+
+        if (logicalValues) {
+            auto data = buildResolvedVariableRow(fixedData, varDataList);
+            if (!data) throw DbError("54000", "logical row exceeds variable field capacity");
+            rowBuffer += *data;
+            return rowBuffer;
         }
 
         std::string varOffsetArray(varArraySize, '\0');
@@ -38939,17 +38954,13 @@ DBStatus StorageEngine::updateInternal(
             compositeIndexTransitions.push_back(std::move(transition));
         }
 
-        // Build a validation image before allocating TOAST chunks.  All
-        // constraint and foreign-key checks below must be able to fail
-        // without leaving newly allocated external values behind.
+        // Validation works from the logical values before allocating TOAST
+        // chunks. Only an immediate exclusion check needs a row image.
         uint64_t updateTxnId = transactionContext().inTransaction ? transactionContext().currentTxnId : 0;
         std::set<size_t> physicalNullColumns;
         for (size_t i = 0; i < tbl.len(); ++i) {
             if (newColumnIsNull(i)) physicalNullColumns.insert(i);
         }
-        std::string newRow = buildRowBuffer(
-            tbl, rowValues, updateTxnId, &physicalNullColumns);
-        std::string strippedNewRow = stripRowHeader(newRow, tbl.formatVersion, tbl.len());
         std::vector<bool> newRowNulls(tbl.len(), false);
         for (const size_t index : physicalNullColumns) newRowNulls[index] = true;
         const auto withNewRowNulls = [&](auto&& action) -> decltype(auto) {
@@ -39045,6 +39056,7 @@ DBStatus StorageEngine::updateInternal(
         // updated).  DEFERRABLE EXCLUDE constraints currently deferred skip
         // the immediate scan and queue a commit-time re-check.
         auto excludeConstraints = getExclusionConstraints(dbname, tablename);
+        std::optional<std::string> exclusionRow;
         for (const auto& ec : excludeConstraints) {
             // Deferring only matters inside a transaction (see insert path).
             if (!ec.name.empty() && transactionContext().inTransaction &&
@@ -39064,8 +39076,18 @@ DBStatus StorageEngine::updateInternal(
                 }
                 continue;
             }
+            if (!exclusionRow) {
+                try {
+                    const auto logical = buildRowBuffer(tbl, rowValues, updateTxnId,
+                                                        &physicalNullColumns, true);
+                    exclusionRow = stripRowHeader(logical, tbl.formatVersion, tbl.len());
+                } catch (...) {
+                    lockManager_.unlock(tablename);
+                    throw;
+                }
+            }
             bool scanFailed = false;
-            if (checkExclusionConflict(dbname, tablename, ec, strippedNewRow, rid, &scanFailed)) {
+            if (checkExclusionConflict(dbname, tablename, ec, *exclusionRow, rid, &scanFailed)) {
                 lockManager_.unlock(tablename);
                 return DBStatus::EXCLUSION_VIOLATION;
             }
@@ -39865,13 +39887,13 @@ DBStatus StorageEngine::updateInternal(
                          hasBloom ? &newRowNulls : nullptr);
             updateLogIndex = transactionContext().txnLog.size() - 1;
         }
-        newRow = buildRowBuffer(
+        std::string newRow = buildRowBuffer(
             tbl, storedRowValues, updateTxnId, &physicalNullColumns);
         if (updateTxnId != 0) {
             setRowCid(newRow.data(), newRow.size(), tbl.formatVersion,
                       transactionContext().currentCommandId);
         }
-        strippedNewRow = stripRowHeader(newRow, tbl.formatVersion, tbl.len());
+        std::string strippedNewRow = stripRowHeader(newRow, tbl.formatVersion, tbl.len());
 
         int64_t actualRid = rid;
         const bool versionedUpdate =

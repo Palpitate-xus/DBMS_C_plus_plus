@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 store larger arrays of builtin ranges in existing tables",
+      "gap_ids": ["TYPE-16", "TYPE-18", "STO-06", "DML-03"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/range_array_storage_protocol_e2e_test.py", "tests/large_text_toast_test.cpp", "tests/exclusion_command_visibility_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Match PostgreSQL 18.6 across insert, update, copy, exact binary results, and constraint failure with large array fields.",
+        "Force restart after committed and uncommitted writes to an old schema on ext4 and tmpfs.",
+        "Time sorting physical array columns and compare existing large-text row updates before and after the change."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 sort arrays of builtin ranges and receive their binary parameters",
       "gap_ids": ["TYPE-16", "TYPE-18", "FUNC-01", "PROTO-04"],
       "status": "partial",

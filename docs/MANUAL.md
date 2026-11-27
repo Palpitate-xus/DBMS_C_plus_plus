@@ -3253,6 +3253,16 @@ SELECT array_sort(ARRAY['[10,12)'::int4range, '[2,6)'::int4range, 'empty'::int4r
 
 支持 `int4range`、`int8range`、`numrange`、`daterange`、`tsrange` 和 `tstzrange`。端点相同时，是否包含端点也会影响顺序。 [测试报告](test-report.md#array-range-sort-20261127)
 
+这六种区间的数组可以直接写入已有表。例如下面的查询把 512 个区间保存在同一个值中。
+
+```sql
+CREATE TABLE event_windows (id int PRIMARY KEY, windows int4range[]);
+INSERT INTO event_windows VALUES (1, array_fill('[2,6)'::int4range, ARRAY[512]));
+SELECT cardinality(windows) FROM event_windows WHERE id = 1;
+```
+
+读取新版写入的大区间数组需要使用新版程序。 [测试报告](test-report.md#range-array-storage-20261127)
+
 ### 按日志位置查记录
 
 接着使用上面的表，再存一条位置同为 `0/F` 的记录。下面两种查询都会返回编号 2 和 3。
