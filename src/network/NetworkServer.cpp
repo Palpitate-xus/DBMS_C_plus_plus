@@ -1283,6 +1283,14 @@ std::string protocolParameterLiteral(uint32_t typeOid,
         error = "parameter contains a NUL byte";
         return {};
     }
+    if (typeOid == pg_lsn::oid) {
+        try { return quoteProtocolText(pg_lsn::format(pg_lsn::require(value)), error); }
+        catch (const DbError& failure) {
+            inputSqlState = failure.sqlState();
+            error = failure.message();
+            return {};
+        }
+    }
     if(typeOid==3614) {
         try {return quoteProtocolText(TsVectorValue::parse(value).toString(),error);}
         catch(const DbError& failure) {inputSqlState=failure.sqlState();error=failure.what();return {};}
@@ -1426,7 +1434,7 @@ const char* valuesParameterCastType(uint32_t typeOid) {
         case 1114: return "timestamp";
         case 1184: return "timestamptz";
         case 1700: return "numeric";
-        case pg_lsn::oid: return "pg_lsn";
+        case pg_lsn::oid: return "pg_catalog.pg_lsn";
         default: return nullptr;
     }
 }

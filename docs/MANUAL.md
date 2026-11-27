@@ -3140,6 +3140,17 @@ SELECT pg_wal_lsn_diff('1/0', '0/FFFFFFFF');  -- 返回 1
 
 前两个函数返回当前连接的数据库已经写到的日志位置，类型为 `pg_lsn`。本项目在写入后立即更新位置，因此这两个函数使用同一个写入计数。计算差值时，后一次的位置放在前面，即可得到两次读取之间增加的字节数。同一服务进程中，其他连接为这个数据库写入的日志也算在内。 [测试报告](test-report.md#wal-position-20261127)
 
+SQL 和 PL/pgSQL 自定义标量函数可以使用 `pg_lsn` 作为参数类型或返回类型。下面的函数接收上次记录的位置，返回到现在多写了多少字节。
+
+```sql
+CREATE FUNCTION log_bytes_since(start_lsn pg_catalog.pg_lsn)
+RETURNS numeric LANGUAGE SQL STRICT AS $$
+    SELECT pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), start_lsn)
+$$;
+```
+
+如果库里有同名的自定义类型，可以在声明或转换中写全名 `pg_catalog.pg_lsn`。 [函数与客户端测试](test-report.md#wal-routine-types-20261127)
+
 ### 配置归档
 
 `dbms.conf` 中设置 `archive_command`（单引号值,可含空格和 `=`）:

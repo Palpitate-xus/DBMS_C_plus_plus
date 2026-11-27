@@ -156,7 +156,7 @@ ExprPtr constantExpression(const ExprValue& value, const Expr* source) {
     auto literal = std::make_unique<LiteralExpr>();
     literal->typeName = value.typeName;
     static const std::set<std::string> primitiveTypes={"unknown","boolean","smallint","integer","bigint",
-        "numeric","real","double precision","text","character varying","character","bit","bit varying"};
+        "numeric","real","double precision","text","character varying","character","bit","bit varying","pg_lsn"};
     literal->analyzedPrimitiveConstant=primitiveTypes.count(ExprHelper::canonicalResultTypeName(value.typeName)) &&
         !value.objectOid && value.elementOids.empty() && !value.recordFields;
     const bool analyzedPrimitive=literal->analyzedPrimitiveConstant;

@@ -219,6 +219,7 @@ std::string TypeRegistry::resolveColumnType(Column& col,
 
     // 数组：先解析基类型，再标记为数组
     if (isArray) {
+        if (canonical == "pg_lsn") return "storing pg_lsn arrays is not supported";
         TypeModResult base = applyTypeMods(canonical, typeMods);
         if (!base.ok()) return base.error;
         col.dataType = canonical + "[]";
@@ -390,6 +391,10 @@ void TypeRegistry::registerNumericTypes() {
 }
 
 void TypeRegistry::registerStringTypes() {
+    // Table rows retain their variable-length text representation. The
+    // separate pg_type and wire declarations describe an eight-byte LSN.
+    registerType({"pg_lsn", -1, 'd', 'p', TypeCategory::Unknown, false, -1, 32, false},
+                 {"pg_catalog.pg_lsn"});
     registerType({"oid", 4, 'i', 'p', TypeCategory::ObjectReference, false, -1, 0, false});
     registerType({"regtype", 4, 'i', 'p', TypeCategory::ObjectReference, false, -1, 65535, true});
     registerType({"regclass", 4, 'i', 'p', TypeCategory::ObjectReference, false, -1, 65535, true});

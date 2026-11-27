@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 日志位置作为函数参数和返回类型
+
+支持在 SQL 和 PL/pgSQL 标量函数中声明内置 `pg_lsn`。保留其目录编号，也能在自定义同名类型存在时显式选择内置类型。扩展协议的文本和二进制参数通过和 PostgreSQL 18.6 的对照，旧表文件和已提交函数通过异常重启验证。`TYPE-21` 和 `FUNC-01` 保持部分实现。 [测试报告](test-report.md#wal-routine-types-20261127) · [性能报告](performance-report-2026-10-30.md#wal-routine-types-cost-20261127)
+
 ## 2026-11-27 · 日志差值可以正确处理同名类型
 
 选中内置 `pg_wal_lsn_diff` 后，字符串参数使用实际的 `pg_catalog.pg_lsn` 定义。显式类型转换和同名自定义函数继续按 SQL 的查找规则解析。`TYPE-21` 和 `FUNC-01` 保持部分实现。 [测试报告](test-report.md#wal-difference-input-20261127) · [性能报告](performance-report-2026-10-30.md#wal-difference-input-cost-20261127)

@@ -39,6 +39,7 @@
 #include "common/DbError.h"
 #include "common/CharacterColumn.h"
 #include "common/IntegerTextCodec.h"
+#include "common/PgLsnCodec.h"
 #include "common/SqlSyntax.h"
 #include "common/SqlTrivia.h"
 #include "process/OutputCapture.h"
@@ -14244,10 +14245,22 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         }
         return std::string{};
     };
+    const bool tableFunction = toLower(stmt->returnType) == "table";
+    const auto logPositionTypeName = [](const ColumnDef& definition) {
+        CatalogManager::QualifiedName name;
+        return CatalogManager::parseQualifiedName(definition.typeName, name, true) &&
+            name.name == "pg_lsn" && (name.schema.empty() || name.schema == "pg_catalog");
+    };
     const auto validateFunctionType = [&](const std::string& typeSpec,
                                           bool returnType) {
         if (trim(typeSpec).empty()) return false;
         ColumnDef definition = columnDefFromAlterType("value", typeSpec, true);
+        if (logPositionTypeName(definition)) {
+            // The existing table-function store only owns parameter names.
+            // Preserve its earlier acceptance of actual custom declarations.
+            return !definition.isArray &&
+                (!tableFunction || !customFunctionType(definition.typeName).empty());
+        }
         const std::string base = toLower(trim(definition.typeName));
         const std::string canonical =
             TypeRegistry::instance().normalizeTypeName(base);
@@ -14267,6 +14280,9 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
     };
     const auto canonicalFunctionType = [&](const std::string& typeSpec) {
         ColumnDef definition = columnDefFromAlterType("value", typeSpec, true);
+        // A named type like pg_lsn can be shadowed. Resolve the original
+        // declaration through the catalog before choosing a storage spelling.
+        if (logPositionTypeName(definition)) return typeSpec;
         std::string base = toLower(trim(definition.typeName));
         const std::string canonical =
             TypeRegistry::instance().normalizeTypeName(base);
@@ -14295,7 +14311,7 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
 
     bool replacedExisting = false;
     std::vector<uint32_t> functionInputs;
-    if (toLower(stmt->returnType) == "table") {
+    if (tableFunction) {
         if(functionSchema!="public")throw DbError("0A000","namespaced table functions require a query host");
         if(lang!="sql")throw DbError("0A000","table-valued PL/pgSQL functions require a query host");
         const auto parameter=stmt->params.empty()?"":stmt->params.front().first;
@@ -14308,10 +14324,13 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         const auto canonical=[&](const std::string& specification) {
             return resolveDeclaredTypeName(specification,&metadata,&s);
         };
+        const auto storedType = [](const DeclaredTypeBinding& type) {
+            return type.typeOid == pg_lsn::oid ? std::string("pg_catalog.pg_lsn") : type.typeName;
+        };
         std::vector<std::string> names,types;
         for(const auto& parameter:stmt->params) {
             const auto declared=canonical(canonicalFunctionType(parameter.second));
-            names.push_back(parameter.first);types.push_back(declared.typeName);
+            names.push_back(parameter.first);types.push_back(storedType(declared));
             functionInputs.push_back(declared.typeOid);
         }
         const auto output=canonical(canonicalFunctionType(stmt->returnType));
@@ -14361,7 +14380,7 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
             if(!catalog.updateProc(row))throw DbError("58030","cannot update routine catalog row");
         } else row.oid=catalog.createProc(row);
         res=g_engine.createUDF(s.currentDB,stmt->funcName,names,types,stmt->body,provolatile,lang,
-            output.typeName,stmt->strict,stmt->replace,functionSchema,row.oid);
+            storedType(output),stmt->strict,stmt->replace,functionSchema,row.oid);
     }
 
     if (res != DBStatus::OK) {
@@ -14374,7 +14393,7 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
     if (replacedExisting) {
         txn.recordUpdate(DdlObjectKind::Function, stmt->funcName,functionSchema);
     } else {
-        if(toLower(stmt->returnType)=="table")
+        if(tableFunction)
             txn.recordCreate(DdlObjectKind::Function,stmt->funcName,"");
         else txn.recordCreate(DdlObjectKind::Function,stmt->funcName,functionSchema,functionInputs);
     }

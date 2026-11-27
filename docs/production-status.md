@@ -6,6 +6,10 @@
 
 截至 2026-11-27，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-27 · 自定义函数支持日志位置
+
+SQL 和 PL/pgSQL 函数可以接收或返回日志位置，客户端可以用文本或二进制传参。同名自定义类型与内置类型各自保留真实身份。已有日志位置列在升级后仍可读取。 [用法](MANUAL.md#查看日志位置) · [测试报告](test-report.md#wal-routine-types-20261127) · [性能报告](performance-report-2026-10-30.md#wal-routine-types-cost-20261127)
+
 ## 2026-11-27 · 日志差值查询减少重复检查
 
 选中内置日志差值函数后，直接按它的参数类型转换字符串。使用普通字符串位置的查询在本轮实测中耗时下降约 22%–36%，PostgreSQL 18.6 的查询耗时仍更低。 [功能验证](test-report.md#wal-difference-input-20261127) · [性能对照](performance-report-2026-10-30.md#wal-difference-input-cost-20261127)

@@ -6009,6 +6009,12 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
     std::string target = ExprHelper::declaredTypeInput(targetTypeName,currentDB_,sqlValueEngine_);
     if (auto domain = castToArrayDomain(inputExpression, context, v, target))
         return std::move(*domain);
+    if (!target.empty() && target.front() == '"') {
+        CatalogManager::QualifiedName declaration;
+        if (CatalogManager::parseQualifiedName(target, declaration, true) &&
+            !declaration.schema.empty() && declaration.name == "pg_lsn")
+            return ExprValue(std::move(target), v.value, v.isNull);
+    }
     target=toLower(target);
     {
         // :: type modifier lists arrive space-joined without an opening
@@ -6926,6 +6932,11 @@ struct ResolvedScalarFunction {
     // the actual typed cells arrive. Opaque callbacks keep their own rules.
     std::vector<std::string> deferredStoredPath;
     ScalarFunction deferredCatalogCallback;
+
+    bool takesBuiltinWalPosition(size_t index) const {
+        return inputs[index] == "pg_lsn" && (!stored ||
+            (index < routine.paramTypeOids.size() && routine.paramTypeOids[index] == pg_lsn::oid));
+    }
 };
 
 // Concrete overload declarations, shared by static resolution and runtime
@@ -6942,7 +6953,7 @@ struct ScalarSignature {
 // array-search signatures remain local to each resolution below.
 const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if (isWalPositionFunction(name)) {
-        static const auto* const signatures = new const std::vector<ScalarSignature>{{{}, "pg_lsn"}};
+        static const auto* const signatures = new const std::vector<ScalarSignature>{{{}, "pg_catalog.pg_lsn"}};
         return *signatures;
     }
     if (name == "pg_wal_lsn_diff") {
@@ -7262,7 +7273,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         ExprEvaluator pure;pure.setCurrentDB(database);
         // A builtin signature already names the actual pg_catalog type. A
         // fresh search_path lookup could substitute a user type at this site.
-        if (!selected.stored && selected.inputs[i] == "pg_lsn") {
+        if (selected.takesBuiltinWalPosition(i)) {
             const auto value = pure.eval(literal, RowContext{});
             (void)castPgLsn(value, ExprHelper::canonicalResultTypeName(value.typeName));
             continue;
@@ -7364,6 +7375,10 @@ struct BoundScalarRoutine {
             if(!common_type_detail::implicit(inputs[i],selected.inputs[i]))
                 throw DbError("42883","function does not exist: "+resolved.name);
             if(inputs[i]==selected.inputs[i]) {converted.push_back(args[i]);continue;}
+            if (selected.takesBuiltinWalPosition(i)) {
+                converted.push_back(castPgLsn(args[i], inputs[i]));
+                continue;
+            }
             // Do not reconstruct a constant from its rendered SQL text.
             // The parameter retains NULL, collation and physical metadata.
             CastExpr cast;cast.typeName=selected.inputs[i];cast.implicit=true;
@@ -7652,8 +7667,11 @@ std::string ExprEvaluator::scalarFunctionResultType(const FunctionCallExpr* call
     if (!resolved.found)
         throw DbError("42883", "function does not exist: " +
             (call ? call->funcName : std::string{}));
-    if (resolved.stored)
-        return ExprHelper::canonicalResultTypeName(resolved.routine.returnType);
+    const auto outputDeclaration = [](const StorageEngine::UDFInfo& routine) {
+        return routine.returnTypeOid == pg_lsn::oid ? std::string("pg_catalog.pg_lsn")
+            : ExprHelper::canonicalResultTypeName(routine.returnType);
+    };
+    if (resolved.stored) return outputDeclaration(resolved.routine);
     if(!resolved.output.empty())return resolved.output;
     const auto callback = functionRegistry().find(toLower(resolved.name));
     if (callback != functionRegistry().end()) {
@@ -7665,7 +7683,7 @@ std::string ExprEvaluator::scalarFunctionResultType(const FunctionCallExpr* call
         if(callback->second.target<DeclaredJsonArrayLengthScalarFunction>())return "integer";
         if(callback->second.target<DeclaredTsVectorScalarFunction>())return "tsvector";
         if (const auto* bound = callback->second.target<BoundScalarRoutine>())
-            return ExprHelper::canonicalResultTypeName(bound->resolved.routine.returnType);
+            return outputDeclaration(bound->resolved.routine);
     }
     return {};
 }
@@ -7788,7 +7806,7 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
                 const auto input=scalarSignatureInputType(ExprHelper::inferParsedInputType(function->args[i].get(),{},currentDB_,engine,this));
                 if(input==resolved.inputs[i])continue;
                 auto target = resolved.inputs[i];
-                if (!resolved.stored && target == "pg_lsn") {
+                if (resolved.takesBuiltinWalPosition(i)) {
                     if (auto* literal = dynamic_cast<LiteralExpr*>(function->args[i].get());
                         input == "unknown" && literal && literal->typeName.empty() &&
                         !literal->preparedSubquery && !literal->arraySubquery) {
@@ -8011,7 +8029,8 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             oid = call->preservedArrayDomainOid;
         if (!oid) {
             const auto type = arrayExpressionType(argument,ctx,currentDB_,this,true,owner);
-            oid = resolveDeclaredTypeName(type,&catalog,currentSession()).typeOid;
+            oid = resolveDeclaredTypeName(type == "pg_lsn" ? "pg_catalog.pg_lsn" : type,
+                                          &catalog,currentSession()).typeOid;
         }
         // Non-strict does not mean unevaluated: preserve argument effects and
         // errors, including for a NULL result or an otherwise unused datum.

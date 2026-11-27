@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 use pg_lsn in SQL and PL/pgSQL scalar routines",
+      "gap_ids": ["TYPE-21", "FUNC-01", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/catalog/type_registry.cpp", "src/commands/DdlExecutor.cpp", "src/expression/ExprEvaluator.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_position_protocol_e2e_test.py"],
+      "verification": [
+        "Compare qualified and unqualified type declarations, stored functions, overloads and text or binary parameters with PostgreSQL 18.6.",
+        "Reopen a previous build's pg_lsn table and verify byte identity, committed routines, and recovery of an uncommitted replacement.",
+        "Measure repeated SQL and wire requests against the previous build and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 reuse the builtin WAL difference input type",
       "gap_ids": ["TYPE-21", "FUNC-01"],
       "status": "partial",

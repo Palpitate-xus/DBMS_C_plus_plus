@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 自定义函数使用日志位置类型
+
+PostgreSQL 以无符号 64 位值表示日志位置，协议按 8 字节传输。相同数值范围在 DuckDB 可由 `UBIGINT` 表示。SQLite 的 `INTEGER` 存储类使用有符号整数，客户端可用文本或 BLOB 保存整个范围。本项目保留旧表已有的变长文本布局，函数声明和客户端参数使用 PostgreSQL 的类型编号 3220。 [PostgreSQL 日志位置类型](https://www.postgresql.org/docs/18/datatype-pg-lsn.html) · [PostgreSQL 18.6 的传输实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/pg_lsn.c) · [DuckDB 数值类型](https://duckdb.org/docs/current/sql/data_types/numeric) · [SQLite 存储类](https://www.sqlite.org/datatype3.html)
+
+函数的参数和返回类型会保留确定的目录身份。已转换的日志位置在后续求值时沿用该类型。自定义同名类型仍可以单独用于函数声明，给内置差值函数发送文本或二进制参数也能正常执行。 [测试报告](test-report.md#wal-routine-types-20261127) · [性能对照](performance-report-2026-10-30.md#wal-routine-types-cost-20261127)
+
 ## 2026-11-27 · 内置日志差值使用已经选定的输入类型
 
 PostgreSQL 从系统目录缓存按函数名取候选，再选定参数类型。SQLite 按函数名在内存查找应用注册和内置函数。DuckDB 从目录取得标量函数条目，经参数绑定选定签名后使用对应的转换。本项目在选中内置日志差值函数后，直接使用已经确定的参数类型转换字符串。 [PostgreSQL 18.6 函数候选](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1225) · [PostgreSQL 函数参数](https://www.postgresql.org/docs/18/typeconv-func.html) · [SQLite 函数查找](https://github.com/sqlite/sqlite/blob/master/src/callback.c) · [DuckDB 函数绑定](https://github.com/duckdb/duckdb/blob/main/src/function/function_binder.cpp)

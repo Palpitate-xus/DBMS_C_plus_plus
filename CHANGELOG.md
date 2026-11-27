@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>自定义函数可以接收和返回日志位置</summary>
+
+例如，可以写一个函数，传入上次记录的位置，算出数据库从那时起多写了多少日志。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-routine-types-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-routine-types-cost-20261127)
+
+</details>
+
+<details>
 <summary>计算日志增加了多少字节更快了</summary>
 
 用 SQL 比较两次读到的日志位置时，数据库省去了多次重复检查。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>意外退出后，数据库重启得更快了</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 意外退出后，数据库重启得更快了
 
 如果退出前的写入都已提交，重启时会少读两遍日志。
 
-2026-11-27 · [测试报告](docs/test-report.md#skip-repeated-replay-20261127) · [性能报告](docs/performance-report-2026-10-30.md#skip-repeated-replay-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#skip-repeated-replay-20261127) · [性能报告](docs/performance-report-2026-10-30.md#skip-repeated-replay-cost-20261127)
 
 ## 2026-11-27 · 批量写入占用的日志空间更少了
 

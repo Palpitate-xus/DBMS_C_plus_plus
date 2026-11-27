@@ -109,6 +109,18 @@ def sql_values(wire):
                        ("typalign", 18), ("typstorage", 18)])
 
 
+def bind_positions(wire, sql, values, *, binary=True, binary_result=True):
+    body = b"\0\0" + struct.pack("!HHH", 1, int(binary), len(values))
+    for value in values:
+        body += struct.pack("!i", -1 if value is None else len(value))
+        if value is not None:
+            body += value
+    body += struct.pack("!HH", 1, int(binary_result))
+    return wire.exchange(wire.parse(sql, oids=(PG_LSN,) * len(values)) +
+                         wire.packet(b"B", body) + wire.describe_portal() +
+                         wire.execute() + wire.packet(b"S"))
+
+
 def binary_values(wire):
     sql = "SELECT $1::pg_lsn AS v"
     for value, error in (
@@ -120,13 +132,7 @@ def binary_values(wire):
         (bytes(7), "08P01"),
         (bytes(9), "22P03"),
     ):
-        body = b"\0\0" + struct.pack("!HHH", 1, 1, 1)
-        body += struct.pack("!i", -1 if value is None else len(value))
-        if value is not None:
-            body += value
-        body += struct.pack("!HH", 1, 1)
-        messages = wire.exchange(wire.parse(sql, oids=(PG_LSN,)) + wire.packet(b"B", body) +
-                                 wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        messages = bind_positions(wire, sql, (value,))
         if error:
             assert [kind for kind, _ in messages] == [b"1", b"E", b"Z"], messages
             wire.check(sql, messages, tag=None, state=error)
@@ -170,6 +176,72 @@ def resolved_input_type(wire):
     wire.command("RESET search_path", "RESET")
 
 
+def typed_routines(wire):
+    wire.command("CREATE TABLE log_positions(id int PRIMARY KEY, pos pg_lsn)", "CREATE TABLE")
+    wire.command("INSERT INTO log_positions VALUES (1,'FFFFFFFF/FFFFFFFF'), (2,NULL), (3,'1/0')",
+                 "INSERT 0 3")
+    wire.command("CREATE DOMAIN public.pg_lsn AS text CHECK (VALUE = 'custom')",
+                 "CREATE DOMAIN")
+    wire.command("SET search_path TO public, pg_catalog", "SET")
+    wire.command('CREATE FUNCTION public.echo_lsn(pos pg_catalog.pg_lsn) '
+                 'RETURNS "pg_catalog"."pg_lsn" LANGUAGE SQL IMMUTABLE STRICT AS $$ SELECT pos $$',
+                 "CREATE FUNCTION")
+    wire.command("CREATE FUNCTION public.echo_lsn(pos pg_lsn) "
+                 "RETURNS text LANGUAGE SQL AS $$ SELECT pos::text $$", "CREATE FUNCTION")
+    wire.command("CREATE FUNCTION public.pl_echo_lsn(pos pg_catalog.pg_lsn) "
+                 "RETURNS pg_catalog.pg_lsn LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN RETURN pos; END $$",
+                 "CREATE FUNCTION")
+    wire.command("CREATE FUNCTION public.lsn_bytes(pos pg_catalog.pg_lsn) RETURNS numeric "
+                 "LANGUAGE SQL IMMUTABLE STRICT AS $$ SELECT pg_catalog.pg_wal_lsn_diff(pos, '0/0') $$",
+                 "CREATE FUNCTION")
+    wire.query("SELECT public.echo_lsn('custom'::pg_lsn) AS v", rows=[("custom",)],
+               fields=[("v", 25)])
+    positive = "SELECT public.echo_lsn('1/0'::pg_catalog.pg_lsn) AS v"
+    wire.query(positive, rows=[("1/0",)], fields=[("v", PG_LSN)])
+    wire.query("SELECT public.echo_lsn(NULL::pg_catalog.pg_lsn) AS v", rows=[(None,)],
+               fields=[("v", PG_LSN)])
+    wire.query("SELECT pg_typeof(public.pl_echo_lsn('0/0'))::oid AS v",
+               rows=[("3220",)], fields=[("v", 26)])
+    wire.query("SELECT id, public.lsn_bytes(pos) AS bytes FROM log_positions ORDER BY id",
+               rows=[("1", str(MAX_LSN)), ("2", None), ("3", "4294967296")],
+               tag="SELECT 3", fields=[("id", 23), ("bytes", NUMERIC)])
+    wire.query("SELECT public.lsn_bytes('bad') AS v", tag=None, state="22P02")
+    wire.query("CREATE OR REPLACE FUNCTION public.echo_lsn(pos pg_catalog.pg_lsn) RETURNS bigint "
+               "LANGUAGE SQL AS $$ SELECT 17::bigint $$", tag=None, state="42P13")
+
+    sql = "SELECT pg_catalog.pg_wal_lsn_diff($1,$2) AS v"
+    text = bind_positions(wire, sql, (b"FFFFFFFF/FFFFFFFF", b"0/0"),
+                          binary=False, binary_result=False)
+    wire.check(sql, text, rows=[(str(MAX_LSN),)], fields=[("v", NUMERIC)])
+    bad = bind_positions(wire, sql + " WHERE false", (b"bad", b"0/0"),
+                         binary=False, binary_result=False)
+    assert [kind for kind, _ in bad] == [b"1", b"E", b"Z"], bad
+    wire.check(sql, bad, tag=None, state="22P02")
+    sql = "SELECT public.pl_echo_lsn($1) AS v"
+    value = struct.pack("!Q", 0xFFFFFFFF00000001)
+    binary = bind_positions(wire, sql, (value,))
+    assert wire.client.row_description_fields(binary) == [(b"v", 0, 0, PG_LSN, 8, -1, 1)]
+    assert wire.client.data_row_values(binary) == [[value]]
+    assert binary[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")]
+
+    wire.command("CREATE FUNCTION public.pg_wal_lsn_diff(a pg_catalog.pg_lsn,b pg_catalog.pg_lsn) "
+                 "RETURNS integer LANGUAGE SQL AS $$ SELECT 321 $$", "CREATE FUNCTION")
+    wire.query("SELECT pg_wal_lsn_diff('1/0','0/FFFFFFFF') AS v",
+               rows=[("321",)], fields=[("v", 23)])
+    wire.query("SELECT pg_catalog.pg_wal_lsn_diff('1/0','0/FFFFFFFF') AS v",
+               rows=[("1",)], fields=[("v", NUMERIC)])
+    wire.query("SELECT pg_typeof(pg_catalog.pg_current_wal_lsn())::oid AS v",
+               rows=[("3220",)], fields=[("v", 26)])
+
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("DROP FUNCTION public.echo_lsn(pg_catalog.pg_lsn)", "DROP FUNCTION", b"T")
+    wire.query("SELECT public.echo_lsn('custom'::pg_lsn) AS v", rows=[("custom",)],
+               fields=[("v", 25)], ready=b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.query(positive, rows=[("1/0",)], fields=[("v", PG_LSN)])
+    wire.command("RESET search_path", "RESET")
+
+
 def main():
     client = runner.load_protocol_client()
     server = runner.start_ours(client)
@@ -185,6 +257,7 @@ def main():
         runner.reconnect_ours(server, client)
         reconnected = Wire(client, server["sock"])
         assert read_position(reconnected) == active_wal_end(server["dir"])
+        typed_routines(reconnected)
     finally:
         runner.stop_ours(server)
     print("[WAL POSITION PROTOCOL E2E] SQL values, binary values and live WAL boundaries passed")
