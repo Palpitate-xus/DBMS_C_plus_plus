@@ -14,6 +14,7 @@
 #include "catalog/catalog.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "common/SqlArrayText.h"
+#include "common/PgLsnCodec.h"
 #include "utils/interval.h"
 
 #include <algorithm>
@@ -296,6 +297,12 @@ bool encodeBinaryValue(const std::string& value, const PgColumnDescription& colu
             case 20: {
                 const auto number = std::stoll(value);
                 appendRawUInt64(encoded, static_cast<uint64_t>(number));
+                return true;
+            }
+            case pg_lsn::oid: {
+                const auto position = pg_lsn::parse(value);
+                if (!position) return false;
+                appendRawUInt64(encoded, *position);
                 return true;
             }
             case 700: {

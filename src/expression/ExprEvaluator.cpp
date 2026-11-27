@@ -26,6 +26,8 @@
 #include "utils/interval.h"
 #include "utils/interval_type.h"
 #include "commands/TableManage.h"
+#include "common/PgLsnCodec.h"
+#include "storage/WAL.h"
 #include "catalog/collation.h"
 #include "catalog/catalog.h"
 #include "common/DateType.h"
@@ -2639,6 +2641,12 @@ static int compareValuesImpl(const ExprValue& a, const ExprValue& b, bool equali
         return *left < *right ? -1 : 1;
     }
 
+    if (ta == "pg_lsn" && tb == "pg_lsn") {
+        const auto left = pg_lsn::require(a.value);
+        const auto right = pg_lsn::require(b.value);
+        return (left > right) - (left < right);
+    }
+
     if (isCanonicalByteaType(ta) || isCanonicalByteaType(tb)) {
         const ByteaValue left = parseByteaOrThrow(a);
         const ByteaValue right = parseByteaOrThrow(b);
@@ -2922,7 +2930,7 @@ QueryComparisonBinding ExprEvaluator::resolveComparison(const std::string& rawOp
     const bool same=binding.leftType==binding.rightType &&
         (binding.leftType=="oid" || binding.leftType=="boolean" || binding.leftType=="\"char\"" || binding.leftType=="uuid" || binding.leftType=="bytea" ||
          binding.leftType=="time" || binding.leftType=="timetz" || binding.leftType=="interval" || binding.leftType=="record" ||
-         binding.leftType=="macaddr" || binding.leftType=="macaddr8" ||
+         binding.leftType=="macaddr" || binding.leftType=="macaddr8" || binding.leftType=="pg_lsn" ||
          isBitStringTypeName(binding.leftType) || common_type_detail::array(binding.leftType));
     if (!operations.count(binding.op) || (!numbers && !strings && !timestamps && !same))
         throw DbError("42883","operator does not exist: " + binding.leftType + " " + rawOp + " " + binding.rightType);
@@ -4144,12 +4152,14 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
     if (e->predicateCollation && op != "||")
         applyPredicateCollation(*e->predicateCollation, l, r);
 
+    const bool lsnComparison = l.typeName == "pg_lsn" || r.typeName == "pg_lsn";
     const auto compare = [&](const std::string& operation) {
         if (e->comparison) return comparePrepared(*e->comparison, l, r);
         const auto zoned = [](const ExprValue& value) {
             return value.typeName == "timetz" || value.typeName == "time with time zone";
         };
-        if (zoned(l) || zoned(r) || l.typeName == "oid" || r.typeName == "oid") {
+        if (zoned(l) || zoned(r) || l.typeName == "oid" || r.typeName == "oid" ||
+            lsnComparison) {
             const auto inputType = [](const Expr* expression, const ExprValue& value) {
                 const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
                 return literal && !literal->preparedSubquery && literal->typeName.empty() &&
@@ -4168,7 +4178,10 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
     // (never returns NULL).
     if (op == "is distinct from" || op == "is not distinct from") {
         bool distinct;
-        if (l.isNull || r.isNull) {
+        if (lsnComparison) {
+            const auto equal = compare("=");
+            distinct = equal.isNull ? l.isNull != r.isNull : !equal.asBool();
+        } else if (l.isNull || r.isNull) {
             distinct = (l.isNull != r.isNull);
         } else {
             // DISTINCT selects '=' and negates its Boolean result. '<>' is
@@ -6069,6 +6082,12 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         if (v.isNull) return ExprValue("tsvector","",true);
         return ExprValue("tsvector",TsVectorValue::parse(v.value).toString(),false);
     }
+    if (targetBase == "pg_lsn") {
+        if (sourceType != "pg_lsn" && !isTextCastSourceType(sourceType))
+            throw DbError("42846", "cannot cast type " + sourceType + " to pg_lsn");
+        if (v.isNull) return ExprValue("pg_lsn", "", true);
+        return ExprValue("pg_lsn", pg_lsn::format(pg_lsn::require(v.value)));
+    }
     if (targetBase=="jsonb") {
         const auto source=common_type_detail::canonical(sourceType);
         if (source!="unknown" && source!="json" && source!="jsonb" &&
@@ -6796,7 +6815,36 @@ struct SqlSessionSettingFunction {
         return invokeSessionSetting(currentSession(), engine, g_config, write, args);
     }
 };
+
+bool isWalPositionFunction(const std::string& name) {
+    return name == "pg_current_wal_lsn" || name == "pg_current_wal_insert_lsn";
+}
+
+struct SqlWalPositionFunction {
+    ExprValue operator()(const std::vector<ExprValue>&) const {
+        throw DbError("XX000", "WAL position requires an active database");
+    }
+
+    ExprValue invoke(StorageEngine& engine, const std::string& database) const {
+        auto* wal = engine.getWAL(database);
+        if (!wal) throw DbError("58030", "could not read the database WAL position");
+        // An insertion publishes its written byte boundary synchronously.
+        return ExprValue("pg_lsn", pg_lsn::format(wal->currentWriteLsn()));
+    }
+};
+
+struct SqlWalLsnDiffFunction {
+    ExprValue operator()(const std::vector<ExprValue>& args) const {
+        if (args.size() != 2) throw DbError("42883", "pg_wal_lsn_diff requires two arguments");
+        if (args[0].isNull || args[1].isNull) return ExprValue("numeric", "", true);
+        return ExprValue("numeric", pg_lsn::difference(pg_lsn::require(args[0].value),
+                                                        pg_lsn::require(args[1].value)));
+    }
+};
+
 bool ownsScalarSignatures(const std::string& name,const ScalarFunction* callback) {
+    if (isWalPositionFunction(name)) return callback && callback->target<SqlWalPositionFunction>();
+    if (name == "pg_wal_lsn_diff") return callback && callback->target<SqlWalLsnDiffFunction>();
     if (isSessionSettingFunction(name))
         return callback && callback->target<SqlSessionSettingFunction>();
     if(name=="pg_get_serial_sequence")
@@ -6889,6 +6937,14 @@ struct ScalarSignature {
 // ordinary function-local static destructors have run. Argument-dependent
 // array-search signatures remain local to each resolution below.
 const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
+    if (isWalPositionFunction(name)) {
+        static const auto* const signatures = new const std::vector<ScalarSignature>{{{}, "pg_lsn"}};
+        return *signatures;
+    }
+    if (name == "pg_wal_lsn_diff") {
+        static const auto* const signatures = new const std::vector<ScalarSignature>{{{"pg_lsn", "pg_lsn"}, "numeric"}};
+        return *signatures;
+    }
     if(name=="exp" || name=="ln" || name=="log" || name=="log10") {
         if(name=="log") {
             static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision"},"double precision"},{{"numeric"},"numeric"},{{"numeric","numeric"},"numeric"}};
@@ -7187,7 +7243,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     if((name=="scale" || name=="min_scale" || name=="gcd" || name=="lcm" || name=="factorial" ||
         name=="format_type" || name=="pg_get_expr" || name=="pg_get_constraintdef" || name=="pg_get_indexdef" ||
         name=="obj_description" || name=="col_description" ||
-        isSessionSettingFunction(name)) && !candidates.front().stored &&
+        isSessionSettingFunction(name) || isWalPositionFunction(name) || name=="pg_wal_lsn_diff") && !candidates.front().stored &&
        (call->hasOver || call->distinct || call->filter || !call->orderBy.empty() ||
         !call->aggregateOrderKeys.empty()))
         throw DbError("42809",name+" is not an aggregate or window function");
@@ -8041,7 +8097,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         const auto preparedType = [](const std::string& raw) {
             const auto type = ExprHelper::canonicalResultTypeName(raw);
             return isBitStringTypeName(type) || type == "smallint" || type == "integer" ||
-                type == "bigint" || type == "timetz" || type == "oid";
+                type == "bigint" || type == "timetz" || type == "oid" || type == "pg_lsn";
         };
         const auto comparison = [&](const std::string& operation, size_t lhs, size_t bound) {
             // A genuine constant NULL makes a strict comparison NULL during
@@ -8316,6 +8372,9 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         } else if (const auto* setting = it->second.target<SqlSessionSettingFunction>()) {
             auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
             result = setting->invoke(args, *owner);
+        } else if (const auto* position = it->second.target<SqlWalPositionFunction>()) {
+            auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
+            result = position->invoke(*owner, currentDB_);
         } else if (const auto* visibility = it->second.target<SqlTableVisibilityFunction>()) {
             auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
             result = visibility->invoke(args, *owner, currentDB_);
@@ -14345,6 +14404,10 @@ void ExprEvaluator::registerStatelessBuiltins() {
     functions_["pg_get_indexdef"] = SqlIndexDefinitionFunction{};
     volatility_["pg_get_indexdef"] = 's';
     functions_["current_setting"] = SqlSessionSettingFunction{false};
+    functions_["pg_current_wal_lsn"] = SqlWalPositionFunction{};
+    functions_["pg_current_wal_insert_lsn"] = SqlWalPositionFunction{};
+    functions_["pg_wal_lsn_diff"] = SqlWalLsnDiffFunction{};
+    volatility_["pg_wal_lsn_diff"] = 'i';
     functions_["set_config"] = SqlSessionSettingFunction{true};
     functions_["version"]=SqlVersionFunction{};
     for(const auto* name:{"current_user","session_user","current_database","current_schema"})

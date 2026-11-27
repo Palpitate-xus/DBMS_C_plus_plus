@@ -1,34 +1,40 @@
 # 更新日志
 
 <details>
-<summary>异常退出后，数据库恢复时少读日志</summary>
+<summary>可以用 SQL 查看数据库写了多少日志</summary>
 
-如果崩溃前的修改已经提交，重启就能省去两遍重复读取。需要撤销的修改仍会撤销，已经提交的修改会保留。
+在批量导入前后各查一次日志位置，就能算出这次导入期间增加了多少字节。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-position-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-cost-20261127)
+
+</details>
+
+<details>
+<summary>意外退出后，数据库重启得更快了</summary>
+
+如果退出前的写入都已提交，重启时会少读两遍日志。
 
 2026-11-27 · [测试报告](docs/test-report.md#skip-repeated-replay-20261127) · [性能报告](docs/performance-report-2026-10-30.md#skip-repeated-replay-cost-20261127)
 
 </details>
 
 <details>
-<summary>批量写入生成的日志更小了</summary>
+<summary>批量写入占用的日志空间更少了</summary>
 
-数据库记录改动时，会略过确认是空白的部分。重启恢复时会把空白补回，恢复后的数据保持完整。
+例如，批量添加订单时，数据库可以跳过数据文件里的空白，少写一些恢复时用的日志。
 
 2026-11-27 · [测试报告](docs/test-report.md#zero-gap-heap-wal-20261127) · [性能报告](docs/performance-report-2026-10-30.md#zero-gap-heap-wal-cost-20261127)
 
 </details>
 
 <details>
-<summary>添加和修改记录时，少查几次表结构</summary>
-
-数据库记录改动时，可以直接用当前事务已经读过的表结构。例如批量添加订单时，每笔订单都能省掉几次重复检查。
-
-2026-11-27 · [测试报告](docs/test-report.md#wal-relation-metadata-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-relation-metadata-cost-20261127)
-
-</details>
-
-<details>
 <summary>更早的更新</summary>
+
+## 2026-11-27 · 批量添加或修改记录时少做重复检查
+
+例如，批量添加订单时，数据库会复用已经读过的表结构。
+
+[测试报告](docs/test-report.md#wal-relation-metadata-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-relation-metadata-cost-20261127)
 
 ## 2026-11-27 · 读写数据时，检查数据是否损坏更快了
 

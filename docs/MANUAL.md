@@ -3131,6 +3131,15 @@ COPY public.users (id, name) FROM STDIN WITH (FORMAT csv, ON_ERROR ignore, REJEC
 
 新版 WAL 会省略确认全为零的页内空闲区间，重放时会完整还原。归档中有这种记录时，请使用支持新格式的程序执行恢复。回到旧版时使用升级前的备份和对应归档。 [格式兼容说明](compatibility-contract.md#heap-wal-page-format)
 
+### 查看日志位置
+
+```sql
+SELECT pg_current_wal_lsn(), pg_current_wal_insert_lsn();
+SELECT pg_wal_lsn_diff('1/0', '0/FFFFFFFF');  -- 返回 1
+```
+
+前两个函数返回当前连接的数据库已经写到的日志位置，类型为 `pg_lsn`。本项目在写入后立即更新位置，因此这两个函数使用同一个写入计数。计算差值时，后一次的位置放在前面，即可得到两次读取之间增加的字节数。同一服务进程中，其他连接为这个数据库写入的日志也算在内。 [测试报告](test-report.md#wal-position-20261127)
+
 ### 配置归档
 
 `dbms.conf` 中设置 `archive_command`（单引号值,可含空格和 `=`）:

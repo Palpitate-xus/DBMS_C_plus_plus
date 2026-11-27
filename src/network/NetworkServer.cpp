@@ -6,6 +6,7 @@
 #include "catalog/SystemCatalogRows.h"
 #include "expression/StoredRegtypeValue.h"
 #include "common/OidInput.h"
+#include "common/PgLsnCodec.h"
 #include "NetworkServer.h"
 #include "SimpleQueryResultScope.h"
 #include "CopyQuery.h"
@@ -1037,6 +1038,14 @@ std::string binaryProtocolParameterLiteral(uint32_t typeOid,
         case 20:
             if (!decodeBinaryUnsigned(raw, 8, bits)) break;
             return std::to_string(static_cast<int64_t>(bits));
+        case pg_lsn::oid:
+            if (raw.size() < 8) {
+                inputSqlState = "08P01";
+                error = "insufficient data left in message";
+                return {};
+            }
+            if (!decodeBinaryUnsigned(raw, 8, bits)) break;
+            return quoteProtocolText(pg_lsn::format(bits), error);
         case 700: {
             if (!decodeBinaryUnsigned(raw, 4, bits)) break;
             uint32_t rawBits = static_cast<uint32_t>(bits);
@@ -1417,6 +1426,7 @@ const char* valuesParameterCastType(uint32_t typeOid) {
         case 1114: return "timestamp";
         case 1184: return "timestamptz";
         case 1700: return "numeric";
+        case pg_lsn::oid: return "pg_lsn";
         default: return nullptr;
     }
 }

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 用 SQL 查看写入日志的位置
+
+PostgreSQL 18.6 分别报告整个集群的日志插入、写入和刷盘位置。本项目为各数据库维护自己的日志，插入时同步写入，前两个函数都报告当前数据库的写入边界。SQLite 的回调报告提交后日志中的页数，DuckDB 的数据库大小查询报告日志占用。 [PostgreSQL 管理函数](https://www.postgresql.org/docs/18/functions-admin.html) · [SQLite 写入回调](https://www.sqlite.org/c3ref/wal_hook.html) · [DuckDB 数据库大小](https://duckdb.org/docs/2.0/configuration/pragmas#database-size)
+
+`pg_wal_lsn_diff` 计算两个位置相差的字节数，结果为 `numeric`。`pg_lsn` 的文本输入、常用比较和 8 字节二进制格式与 PostgreSQL 18.6 对照验证。 [PostgreSQL 数据类型](https://www.postgresql.org/docs/18/datatype-pg-lsn.html) · [功能验证](test-report.md#wal-position-20261127) · [性能对照](performance-report-2026-10-30.md#wal-position-cost-20261127)
+
 ## 2026-11-27 · 崩溃恢复少做重复读取
 
 PostgreSQL 18.6 的 WAL 读取器为跨页记录维护读取缓冲。SQLite 在持有写锁时可以通过日志重建 WAL 索引。DuckDB 的 WAL 重放使用带缓冲的文件读取器，按记录格式核对校验值。本项目这次减少恢复扫描的次数，并对记录头和内容分段进行 CRC32C 计算。 [PostgreSQL WAL 读取](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlogreader.c) · [SQLite WAL 恢复](https://github.com/sqlite/sqlite/blob/master/src/wal.c) · [DuckDB WAL 重放](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/wal_replay.cpp#L256)

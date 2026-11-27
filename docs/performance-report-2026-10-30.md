@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="wal-position-cost-20261127"></a>
+## 2026-11-27 · 查询写入日志位置的耗时
+
+项目使用 GCC 13.3、C++17 `-O2`，关闭 OpenSSL。客户端和两个数据库固定在 CPU 10，通过本机 TCP 连接分别执行下列单条 SQL。每种文件系统各三轮，每轮每条 SQL 先预热两次，再测 30 次，轮换引擎和 SQL 顺序。计时从发送 SQL 到收到查询完成后的就绪消息，共核对 1,080 次计时结果的值、类型、命令响应及事务状态。
+
+| 文件系统 | SQL | 本项目（毫秒） | PostgreSQL 18.6（毫秒） |
+| --- | --- | ---: | ---: |
+| ext4 | `SELECT 1` | 0.528–0.706 | 0.127–0.177 |
+| ext4 | `SELECT pg_current_wal_insert_lsn()` | 5.504–7.279 | 0.128–0.177 |
+| ext4 | `SELECT pg_wal_lsn_diff('FFFFFFFF/FFFFFFFF','0/0')` | 7.091–9.019 | 0.149–0.194 |
+| tmpfs | `SELECT 1` | 0.517–0.527 | 0.121–0.123 |
+| tmpfs | `SELECT pg_current_wal_insert_lsn()` | 2.169–2.183 | 0.124–0.128 |
+| tmpfs | `SELECT pg_wal_lsn_diff('FFFFFFFF/FFFFFFFF','0/0')` | 3.689–3.726 | 0.131–0.133 |
+
+每格为三轮中位数的最小值和最大值。PostgreSQL 18.6 的三条查询在两种文件系统上均更快。日志位置和差值是新功能，上一版缺少这两条查询的计时对照。
+
+另在两种文件系统各新建 `(id int PRIMARY KEY, note text)`，在一个事务中每次插入 64 行，共插入 256 行。每行文本为 `abcdefghijklmnopqrstuvwx`，核对总行数 256 和编号之和 32,896。事务前后日志位置的差值均为项目 1,054,848 字节、PostgreSQL 39,168 字节。项目的 SQL 差值也与活动日志文件的增量一致。 [测试范围](test-report.md#wal-position-20261127)
+
 <a id="skip-repeated-replay-cost-20261127"></a>
 ## 2026-11-27 · 重启恢复减少重复读取
 

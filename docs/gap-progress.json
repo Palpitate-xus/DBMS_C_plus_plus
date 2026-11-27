@@ -3,6 +3,18 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 report current WAL byte position in SQL",
+      "gap_ids": ["WAL-02", "TYPE-21", "FUNC-01"],
+      "status": "partial",
+      "evidence": ["src/common/PgLsnCodec.h", "src/expression/ExprEvaluator.cpp", "src/catalog/catalog.cpp", "src/network/PostgresProtocol.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_position_protocol_e2e_test.py"],
+      "verification": [
+        "Compare exact byte differences, typed comparisons, error states and text and binary value formats with PostgreSQL 18.6.",
+        "Compare the reported position with the active WAL file boundary during transactional writes and after recovery."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 skip redundant WAL reads during startup recovery",
       "gap_ids": ["WAL-02", "WAL-05"],
       "status": "partial",

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 查询数据库的日志位置和字节差值
+
+`pg_current_wal_lsn()` 和 `pg_current_wal_insert_lsn()` 返回当前数据库的写入边界。`pg_wal_lsn_diff()` 支持整个 64 位位置范围的精确差值。`pg_lsn` 使用 PostgreSQL 的类型编号 3220 和 8 字节二进制协议格式。刷盘位置函数和完整类型运算符仍待补齐。`WAL-02`、`TYPE-21` 和 `FUNC-01` 保持部分实现。 [用法](MANUAL.md#查看日志位置) · [功能验证](test-report.md#wal-position-20261127)
+
 ## 2026-11-27 · 仅为待撤销镜像进行倒序读取
 
 完整的正序校验与首次重放继续运行。倒序阶段重读可撤销的修改前镜像，只有存在这类镜像时才再次重放已提交记录。等待两阶段事务决定的记录继续按原有规则保留。普通和归档记录的校验值由同一个 CRC32C 实现验证。`WAL-02`、`WAL-05` 保持部分实现。 [恢复验证](test-report.md#skip-repeated-replay-20261127) · [性能对照](performance-report-2026-10-30.md#skip-repeated-replay-cost-20261127)

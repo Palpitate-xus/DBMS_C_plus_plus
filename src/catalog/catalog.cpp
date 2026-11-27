@@ -2,6 +2,7 @@
 #include "catalog/BuiltinTypeProperties.h"
 #include "catalog/SystemCatalogCollation.h"
 #include "catalog.h"
+#include "common/PgLsnCodec.h"
 #include "common/DbError.h"
 #include "common/DatabaseMetadataWrite.h"
 #include <filesystem>
@@ -2956,6 +2957,16 @@ const std::vector<PgTypeRow>& CatalogManager::builtinTypeRows() {
             row->typbyval=property.byval;row->typalign=property.align;
             row->typstorage=property.storage;row->typcollation=property.collation;
         }
+        PgTypeRow lsn;
+        lsn.oid = pg_lsn::oid;
+        lsn.typname = "pg_lsn";
+        lsn.typnamespace = 11;
+        lsn.typlen = 8;
+        lsn.typbyval = true;
+        lsn.typtype = 'b';
+        lsn.typcategory = 'U';
+        lsn.typalign = 'd';
+        result.push_back(std::move(lsn));
         return result;
     }());
     return *rows;
@@ -2968,13 +2979,16 @@ bool CatalogManager::bootstrapBuiltinTypeProperties(bool requireCurrent) {
     for(const auto& definition:definitions) {
         const auto index=typeByOid_.find(definition.oid);
         const auto old=std::find_if(legacy.begin(),legacy.end(),[&](const auto& t){return t.oid==definition.oid;});
-        if(index==typeByOid_.end() || old==legacy.end())throw DbError("XX001","missing builtin physical declaration");
+        // A new builtin has no pre-upgrade row. The system type bootstrap
+        // publishes its current declaration after verifying existing rows.
+        if(index==typeByOid_.end() && old==legacy.end())continue;
+        if(index==typeByOid_.end())throw DbError("XX001","missing builtin physical declaration");
         auto& actual=replacementTypes[index->second];
         if(actual.typnamespace!=11 || actual.typname!=definition.typname || actual.typlen!=definition.typlen ||
            actual.typtype!=definition.typtype || !actual.typisdefined)
             throw DbError("XX001","conflicting builtin type identity during physical upgrade");
         const bool current=builtin_type_properties::equal(actual,definition);
-        if(!current && (requireCurrent || !builtin_type_properties::equal(actual,*old)))
+        if(!current && (requireCurrent || old==legacy.end() || !builtin_type_properties::equal(actual,*old)))
             throw DbError("XX001","unrecognized builtin type physical metadata");
         if(!current){builtin_type_properties::copy(actual,definition);changed=true;}
     }
@@ -2986,7 +3000,7 @@ bool CatalogManager::bootstrapBuiltinTypeProperties(bool requireCurrent) {
         // and dependency migration. Do not silently reinterpret that image.
         if(a.attndims>0 && type->typcategory!='A')continue;
         const auto old=std::find_if(legacy.begin(),legacy.end(),[&](const auto& t){return t.oid==a.atttypid;});
-        const bool previous=a.attbyval==old->typbyval && a.attalign==old->typalign &&
+        const bool previous=old!=legacy.end() && a.attbyval==old->typbyval && a.attalign==old->typalign &&
             a.attstorage==old->typstorage && a.attcollation==old->typcollation;
         const bool oldColumnWriter=a.attnum>0 && !a.attbyval && a.attalign=='i' &&
             !a.attcollation && (a.attstorage=='p' || a.attstorage=='x');

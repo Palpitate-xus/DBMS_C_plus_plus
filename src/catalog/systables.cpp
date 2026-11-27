@@ -1,4 +1,5 @@
 #include "systables.h"
+#include "common/PgLsnCodec.h"
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
@@ -81,6 +82,7 @@ static const auto& builtinTypeMap() {
     {"void", 2278},
     {"uuid", 2950},
     {"uuid[]", 2951},
+    {"pg_lsn", pg_lsn::oid},
     {"tsvector", 3614}, {"tsvector[]", 3643},
     {"tsquery", 3615}, {"tsquery[]", 3645},
     {"json", 114}, {"json[]", 199},
