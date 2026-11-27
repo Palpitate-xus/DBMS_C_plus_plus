@@ -3217,6 +3217,18 @@ SELECT positions[0], positions[1] FROM position_batches WHERE id = 1;
 
 也可以用 `ARRAY['0/F'::pg_lsn, '0/10'::pg_lsn]` 建立一个从 1 开始编号的数组。比较两组位置时，从第一个元素开始依次比较；例如，`{0/F}` 排在 `{0/10}` 前。应用程序可以用 PostgreSQL 协议的文本或二进制格式传入整组位置。 [测试报告](test-report.md#wal-position-array-20261127)
 
+### 用同一个值填满数组
+
+用 `array_fill(值, 长度数组)` 生成指定大小的数组。例如，给出两行三列，就会得到六个相同的值。想从 0 开始编号，可以用第三个参数指定起始下标。
+
+```sql
+SELECT array_fill(7, ARRAY[2, 3]);             -- {{7,7,7},{7,7,7}}
+SELECT array_fill('待处理'::text, ARRAY[2]);  -- {待处理,待处理}
+SELECT array_fill(NULL::integer, ARRAY[2], ARRAY[0]);  -- [0:1]={NULL,NULL}
+```
+
+纯文字和空值要标明元素类型。长度和起始下标用整数表示。任何一个维度的长度为 0 时，结果为空数组。 [测试报告](test-report.md#array-fill-20261127)
+
 ### 按日志位置查记录
 
 接着使用上面的表，再存一条位置同为 `0/F` 的记录。下面两种查询都会返回编号 2 和 3。

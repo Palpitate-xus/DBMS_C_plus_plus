@@ -1,5 +1,6 @@
 #include "PostgresProtocol.h"
 #include "expression/ExprEvaluator.h"
+#include "expression/CompoundValueOps.h"
 #include "common/DateType.h"
 #include "common/InternalCharCodec.h"
 #include "common/TemporalStorageCodec.h"
@@ -158,6 +159,37 @@ bool parseUuidBytes(const std::string& value, std::vector<uint8_t>& bytes) {
 
 bool encodeBinaryValue(const std::string& value, const PgColumnDescription& column,
                        std::vector<uint8_t>& encoded);
+
+// The internal array representation quotes comma-containing elements.
+// PostgreSQL uses a semicolon delimiter for the external BOX[] text.
+bool renderBoxArray(const std::string& value, std::string& output) {
+    try {
+        const auto literal = sql_array_text::parse(value);
+        output = sql_array_text::prefix(literal.dimensions);
+        const auto render = [&](const auto& self, const sql_array_text::Literal& part, size_t level) -> bool {
+            output += '{';
+            for (size_t i = 0; i < part.elements.size(); ++i) {
+                if (i) output += ';';
+                const auto& token = part.elements[i];
+                if (level + 1 < literal.dimensions.size()) {
+                    if (!self(self, sql_array_text::parse(token), level + 1)) return false;
+                } else if (token == "NULL") {
+                    output += token;
+                } else {
+                    std::string box;
+                    if (!normalizeGeometryText(compound_value_detail::unquote(token), "box", box, true))
+                        return false;
+                    output += box;
+                }
+            }
+            output += '}';
+            return true;
+        };
+        return render(render, literal, 0);
+    } catch (const DbError&) {
+        return false;
+    }
+}
 
 bool encodeBinaryArray(const std::string& value, const PgColumnDescription& column,
                        uint32_t elementOid, std::vector<uint8_t>& encoded) {
@@ -955,6 +987,9 @@ bool PostgresProtocol::sendDataRow(
                     if (!normalizeGeometryText(value, geometryType, rendered, true)) {
                         return false;
                     }
+                    text = rendered;
+                } else if (columns[i].typeOid == 1020) {
+                    if (!renderBoxArray(value, rendered)) return false;
                     text = rendered;
                 } else if (columns[i].typeOid == pg_lsn::oid) {
                     if (const auto position = pg_lsn::parse(value)) {

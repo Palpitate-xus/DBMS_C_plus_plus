@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以用同一个值填满数组</summary>
+
+指定数组的长度，就能一次生成一组相同的数值、文字或空值。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#用同一个值填满数组) · [测试报告](docs/test-report.md#array-fill-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-fill-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以一次保存多个日志位置</summary>
 
 一列就能存下一组日志位置。可以留下空位，也可以指定从哪个下标开始编号。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>同一个日志位置会显示成同一种写法</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 同一个日志位置会显示成同一种写法
 
 日志位置用来标记日志写到了哪里。把它转成文字显示时，`00/f` 和 `0/F` 都会显示为 `0/F`。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#在日志位置和文字之间转换) · [测试报告](docs/test-report.md#wal-position-cast-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-cast-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#在日志位置和文字之间转换) · [测试报告](docs/test-report.md#wal-position-cast-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-cast-cost-20261127)
 
 ## 2026-11-27 · 接收长小数时会保留末尾的零
 

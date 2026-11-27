@@ -6746,6 +6746,88 @@ struct DeclaredArraySearchScalarFunction {
         return callback(args);
     }
 };
+struct DeclaredArrayFillScalarFunction {
+    ExprValue operator()(const std::vector<ExprValue>& args) const {
+        if (args.size() != 2 && args.size() != 3)
+            throw DbError("42883", "array_fill requires two or three arguments");
+        if (args[1].isNull || (args.size() == 3 && args[2].isNull))
+            throw DbError("22004", "dimension array or low bound array cannot be null");
+        const auto readVector = [](const ExprValue& input) {
+            auto array = sql_array_text::parse(input.value);
+            if (array.dimensions.size() > 1)
+                throw DbError("2202E", "dimension array must be one dimensional");
+            if (std::find(array.elements.begin(), array.elements.end(), "NULL") != array.elements.end())
+                throw DbError("22004", "dimension values cannot be null");
+            return std::move(array.elements);
+        };
+        const auto lengths = readVector(args[1]);
+        if (lengths.size() > 6)
+            throw DbError("54000", "number of array dimensions exceeds the maximum allowed (6)");
+        const auto lower = args.size() == 3 ? readVector(args[2]) : std::vector<std::string>{};
+        if (args.size() == 3 && lower.size() != lengths.size())
+            throw DbError("2202E", "low bound array has different size than dimensions array");
+
+        std::vector<sql_array_text::Dimension> dimensions;
+        dimensions.reserve(lengths.size());
+        const auto integer = [](std::string_view value) {
+            const auto parsed = parsePostgresIntegerText(value, 32);
+            if (parsed.error != IntegerTextError::None)
+                throw DbError(parsed.error == IntegerTextError::OutOfRange ? "22003" : "22P02",
+                              "invalid integer array component");
+            return static_cast<int32_t>(parsed.value);
+        };
+        int64_t count = lengths.empty() ? 0 : 1;
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            const auto length = integer(lengths[i]);
+            if (length < 0 || count * length > INT32_MAX)
+                throw DbError("54000", "array size exceeds the maximum allowed");
+            count *= length;
+            const auto bound = lower.empty() ? 1 : integer(lower[i]);
+            dimensions.push_back({bound, length});
+        }
+        constexpr size_t maxElements = character_column::maxVarlenaBytes / sizeof(uint64_t);
+        if (static_cast<uint64_t>(count) > maxElements)
+            throw DbError("54000", "array size exceeds the maximum allowed");
+        for (const auto& dimension : dimensions)
+            if (int64_t(dimension.lower) + dimension.length > INT32_MAX)
+                throw DbError("54000", "array upper bound is too large");
+
+        const auto& element = args.front();
+        const auto elementType = ExprHelper::canonicalResultTypeName(element.typeName);
+        const auto resultType = elementType + "[]";
+        if (!count) return ExprValue(resultType, "{}", false);
+        const auto prefix = sql_array_text::prefix(dimensions);
+        std::string body = element.isNull ? "NULL" : sql_array_text::quote(element.value);
+        // Each child array is identical. Encode it once before writing the
+        // repeated values, and validate the full size before any reservation.
+        size_t total = body.size();
+        const size_t budget = character_column::maxVarlenaBytes - prefix.size();
+        for (auto dim = dimensions.rbegin(); dim != dimensions.rend(); ++dim) {
+            const size_t length = static_cast<size_t>(dim->length);
+            if (total >= budget || length > (budget - 1) / (total + 1))
+                throw DbError("54000", "array result exceeds the maximum allowed length");
+            total = length * (total + 1) + 1;
+        }
+        for (auto dim = dimensions.rbegin(); dim != dimensions.rend(); ++dim) {
+            const size_t payload = static_cast<size_t>(dim->length) * (body.size() + 1);
+            std::string row;
+            row.reserve(payload + 1);
+            row += '{';
+            for (int32_t index = 0; index < dim->length; ++index) {
+                if ((index & 1023) == 0) checkForQueryInterrupt();
+                row += body;
+                row += ',';
+            }
+            row.back() = '}';
+            body = std::move(row);
+        }
+        body.insert(0, prefix);
+        ExprValue result(resultType, std::move(body), false);
+        result.collation = element.collation;
+        result.collationUsesSystemLocale = element.collationUsesSystemLocale;
+        return result;
+    }
+};
 // These callbacks have operand-dependent numeric/float8 result metadata.
 // Replacing one through registerFunction must not inherit that builtin rule.
 struct DeclaredWidthBucketScalarFunction {
@@ -7001,6 +7083,8 @@ bool ownsScalarSignatures(const std::string& name,const ScalarFunction* callback
         return callback && callback->target<DeclaredCoreScalarFunction>();
     if(isArraySearchScalarName(name))
         return callback && callback->target<DeclaredArraySearchScalarFunction>();
+    if(name=="array_fill")
+        return callback && callback->target<DeclaredArrayFillScalarFunction>();
     if(isStringLengthScalarName(name))
         return callback && callback->target<DeclaredStringLengthScalarFunction>();
     if(isCharacterCodeScalarName(name))
@@ -7163,6 +7247,9 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="array_position"){ static const auto* const value = new const std::vector<ScalarSignature>{
         {{"anycompatiblearray","anycompatible"},"integer"},
         {{"anycompatiblearray","anycompatible","integer"},"integer"}}; return *value; }
+    if(name=="array_fill"){ static const auto* const value = new const std::vector<ScalarSignature>{
+        {{"anyelement","integer[]"},{}},
+        {{"anyelement","integer[]","integer[]"}, {}}}; return *value; }
     if(name=="abs") {
         static const auto* const value = new const std::vector<ScalarSignature>{
             {{"smallint"},"smallint"}, {{"integer"},"integer"},
@@ -7287,8 +7374,11 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
             const auto& signatures=isArraySearchScalarName(name)?dynamicSignatures:scalarSignatures(name);
             for(const auto& signature:signatures) {
                 ResolvedScalarFunction candidate;candidate.found=true;candidate.name=name;candidate.schema=ns;
-                candidate.polymorphic=isArraySearchScalarName(name);
-                candidate.inputs=signature.inputs;candidate.output=signature.output;append(std::move(candidate));
+                candidate.polymorphic=isArraySearchScalarName(name) || name=="array_fill";
+                candidate.inputs=signature.inputs;candidate.output=signature.output;
+                if (name=="array_fill" && !inputs.empty())
+                    candidate.inputs.front()=inputs.front();
+                append(std::move(candidate));
             }
         } else if(!database.empty()) {
             for(auto routine:engine->getUDFOverloads(database,name,ns)) {
@@ -7307,7 +7397,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const auto& candidate){return score(candidate)!=best;}),candidates.end());
     };
     const auto placeholder=[](const auto& candidate,size_t index) {
-        return candidate.polymorphic && index<2;
+        return candidate.polymorphic && index < (candidate.name=="array_fill" ? 1U : 2U);
     };
     const auto inputCategory=[&](const auto& candidate,size_t index) {
         // The inferred TEXT/element type is a coercion target, not the
@@ -7379,7 +7469,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     if(candidates.empty())return {};
     if((name=="scale" || name=="min_scale" || name=="gcd" || name=="lcm" || name=="factorial" ||
         name=="format_type" || name=="pg_get_expr" || name=="pg_get_constraintdef" || name=="pg_get_indexdef" ||
-        name=="obj_description" || name=="col_description" ||
+        name=="obj_description" || name=="col_description" || name=="array_fill" ||
         isSessionSettingFunction(name) || isWalPositionFunction(name) || name=="pg_wal_lsn_diff") && !candidates.front().stored &&
        (call->hasOver || call->distinct || call->filter || !call->orderBy.empty() ||
         !call->aggregateOrderKeys.empty()))
@@ -7387,7 +7477,19 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     // After signature selection, an invalid scalar OVER role precedes input
     // conversion. Ordinary UNKNOWN literal conversion still belongs to
     // analysis, including unused branches. Evaluate only a literal codec.
-    const auto& selected = candidates.front();
+    auto& selected = candidates.front();
+    if (name == "array_fill" && !selected.stored) {
+        const auto& element = selected.inputs.front();
+        if (element == "unknown")
+            throw DbError("42804", "could not determine polymorphic type because input has type unknown");
+        if (array_detail::isArray(element))
+            throw DbError("42704", "could not find array type for data type " + element);
+        selected.output = element + "[]";
+        if (!mapBuiltinTypeNameToOid(selected.output)) {
+            const auto catalog = engine->catalogService().metadataSnapshot(database);
+            (void)resolveDeclaredTypeName(selected.output, &catalog, currentSession());
+        }
+    }
     for(size_t i=0;i<inputs.size() && !call->hasOver;++i)if(inputs[i]=="unknown") {
         const auto* literal=dynamic_cast<const LiteralExpr*>(call->args[i].get());
         if(!literal || literal->preparedSubquery || !literal->typeName.empty() ||
@@ -7864,7 +7966,9 @@ std::string ExprEvaluator::scalarFunctionIdentity(const FunctionCallExpr* call,
                       (resolved.name=="width_bucket" &&
                        !callback->second.target<DeclaredWidthBucketScalarFunction>()) ||
                       (isArraySearchScalarName(resolved.name) &&
-                       !callback->second.target<DeclaredArraySearchScalarFunction>()))
+                       !callback->second.target<DeclaredArraySearchScalarFunction>()) ||
+                      (resolved.name=="array_fill" &&
+                       !callback->second.target<DeclaredArrayFillScalarFunction>()))
                 opaqueResultDomain=true;
         }
     }
@@ -13932,6 +14036,9 @@ void ExprEvaluator::registerStatelessBuiltins() {
         };
         return ExprValue("integer", std::to_string(count(elems)), false);
     };
+    functions_["array_fill"] = DeclaredArrayFillScalarFunction{};
+    volatility_["array_fill"] = 'i';
+
     // array_ndims(arr) — number of non-empty nested array dimensions
     functions_["array_ndims"] = [](const std::vector<ExprValue>& a) {
         if (a.empty() || a[0].isNull) return ExprValue("integer", "", true);

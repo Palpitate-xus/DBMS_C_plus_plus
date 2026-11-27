@@ -3305,7 +3305,7 @@ bool describePreparedExplainResult(const ProtocolQuerySyntax& syntax, Session& s
 // name existence without executing a routine or guessing argument validity.
 bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& database,
                                    const std::string* sourceSql=nullptr,
-                                   bool quotedUnqualifiedOnly=false) {
+                                   bool needsTableDescriptor=false) {
     const auto* select=dynamic_cast<const SelectStmt*>(statement);
     if(!select || select->command!=SqlCommand::Select || !select->ctes.empty() ||
        select->setOp!=SetOp::None || select->setOpLhs || select->setOpRhs ||
@@ -3314,7 +3314,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
        !select->distinctOn.empty() || !select->windowDefs.empty() ||
        !select->locking.empty() || select->withTies ||
        (select->fromClause && select->fromClause->type!=FromItem::Type::Table))return false;
-    bool candidate=false,quotedCandidate=false;
+    bool candidate=false,tableDescriptor=false;
     std::function<bool(const Expr*)> ordinary=[&](const Expr* expression) {
         if(!expression)return true;
         if(expression->preparedSubquery || expression->type==ExprType::Subquery)return false;
@@ -3323,12 +3323,13 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             const auto spelling=call->schema.empty()?call->funcName:call->schema+"."+call->funcName;
             const bool parsedName=CatalogManager::parseQualifiedName(spelling,name,true);
             const bool settingCall = parsedName && isSessionSettingFunction(SQLParser::toLower(name.name));
+            const bool fillCall = parsedName && SQLParser::toLower(name.name) == "array_fill";
             const bool scaleCall=parsedName && (SQLParser::toLower(name.name)=="starts_with" || SQLParser::toLower(name.name)=="ascii" || SQLParser::toLower(name.name)=="chr" || SQLParser::toLower(name.name)=="scale" || SQLParser::toLower(name.name)=="min_scale" || SQLParser::toLower(name.name)=="gcd" || SQLParser::toLower(name.name)=="lcm" || SQLParser::toLower(name.name)=="factorial");
             // These finite declared calls need whole-query transformation: FILTER's
             // names and boolean type precede the non-aggregate diagnostic.
             // Do not send it through the legacy name-only signature probe.
             if((call->hasOver || call->setReturning || call->distinct || call->filter ||
-                !call->orderBy.empty()) && !scaleCall && !settingCall)return false;
+                !call->orderBy.empty()) && !scaleCall && !settingCall && !fillCall)return false;
             if(parsedName && (name.schema.empty() || name.schema=="pg_catalog")) {
                 // These are the established frontend aggregate/window/SRF
                 // roles, not a second overload or function-validity resolver.
@@ -3346,7 +3347,8 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                 // Route only this finite family through real declaration
                 // binding, including unknown parameters and invalid quoted
                 // case. Folding here admits analysis; it never picks a callee.
-                if (settingCall) candidate = true;
+                if (settingCall || fillCall) candidate = true;
+                if (fillCall) tableDescriptor = true;
                 if(parsedName && (SQLParser::toLower(name.name)=="starts_with" || SQLParser::toLower(name.name)=="ascii" || SQLParser::toLower(name.name)=="chr" || SQLParser::toLower(name.name)=="strpos" || SQLParser::toLower(name.name)=="scale" || SQLParser::toLower(name.name)=="min_scale" || SQLParser::toLower(name.name)=="gcd" || SQLParser::toLower(name.name)=="lcm" || SQLParser::toLower(name.name)=="factorial"))candidate=true;
                 // Parse/Describe may bind a genuine quoted SQL callee even
                 // when no stored name exists. Do not apply this new entry to
@@ -3361,7 +3363,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                     if(origin.size()>=2 && origin[0].size()>=2 &&
                        origin[0].front()=='"' && origin[0].back()=='"' && origin[1]=="(") {
                         candidate=true;
-                        quotedCandidate=true;
+                        tableDescriptor=true;
                     }
                 }
                 if(!call->schema.empty())candidate=true;
@@ -3408,7 +3410,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
     if(!ordinary(select->whereClause.get()))return false;
     for(const auto& target:select->selectList)if(!ordinary(target.expr.get()))return false;
     for(const auto& key:select->orderBy)if(!ordinary(key.expr.get()))return false;
-    return quotedUnqualifiedOnly?quotedCandidate:candidate;
+    return needsTableDescriptor?tableDescriptor:candidate;
 }
 
 void validatePreparedAggregateOrderInputs(const ProtocolQuerySyntax& querySyntax,Session& session,
@@ -3688,9 +3690,9 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
     // This finite boundary does not pretend to unify parameter constraints
     // across independent expressions or explicit casts.
     CatalogManager::QualifiedName functionName;
-    const bool settingCall = CatalogManager::parseQualifiedName(call->funcName, functionName, true) &&
-        isSessionSettingFunction(functionName.name);
-    if (!settingCall) {
+    const bool allowsLiteralInputs = CatalogManager::parseQualifiedName(call->funcName, functionName, true) &&
+        (isSessionSettingFunction(functionName.name) || functionName.name == "array_fill");
+    if (!allowsLiteralInputs) {
         for (const auto& argument : call->args)
             if (!dynamic_cast<const ParameterExpr*>(argument.get())) return;
     } else if (std::none_of(call->args.begin(), call->args.end(), [](const auto& argument) {
@@ -3714,7 +3716,7 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
         const auto* parameter=dynamic_cast<const ParameterExpr*>(
             cast?cast->operand.get():argument.get());
         if (!parameter) {
-            if (settingCall) continue;
+            if (allowsLiteralInputs) continue;
             throw DbError("XX000", "scalar parameter lost its source");
         }
         const auto use=std::find_if(prepared.uses.begin(),prepared.uses.end(),[&](const auto& use) {
@@ -5005,15 +5007,14 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         return !columns.empty();
     }
     if(select && select->fromClause && select->fromClause->type==FromItem::Type::Table) {
-        // Ordinary parse above intentionally keeps its established owner,
-        // but has no source spans. Only this new quoted-call probe needs a
-        // separate provenance AST; it never replaces the legacy parsed tree.
+        // Ordinary parse above has no source spans. Bind projections that
+        // need actual column types or the original quoted routine identity.
         const auto quotedSyntax=parser.parseForBinding(sql);
         const auto* quotedSelect=quotedSyntax.isValid()
             ?dynamic_cast<const SelectStmt*>(quotedSyntax.stmt.get()):nullptr;
         if(quotedSelect && hasProtocolScalarSignatureCall(quotedSelect,session.currentDB,&sql,true)) {
             // The same pure binder owns Parse validation and actual input
-            // types. Publish its result, not quoted length/abs fallback TEXT.
+            // types, including the element type selected by array_fill.
             auto* previous=currentSession();setCurrentSession(&session);
             struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
             const auto prepared=g_engine.prepareBoundQuery(session.currentDB,sql,
