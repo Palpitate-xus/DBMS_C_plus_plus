@@ -1,6 +1,8 @@
 """Committed UPDATE DEFAULT targets, failed-block rollback and new backend."""
 import importlib.util,os,socket,sys
 from pathlib import Path
+
+from copy_protocol_e2e_test import begin_copy, finish_simple_copy
 repo=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('update_default_tx_runner',repo/'tests/compat/pg_diff_runner.py')
 r=importlib.util.module_from_spec(spec);spec.loader.exec_module(r);c=r.load_protocol_client()
@@ -41,6 +43,25 @@ try:
     q('UPDATE '+table+' SET v=DEFAULT RETURNING v',[['8']])
     q('ALTER TABLE '+table+' ALTER COLUMN v DROP DEFAULT')
     q('UPDATE '+table+' SET v=DEFAULT RETURNING v',[['6']])
+
+    # Each write statement binds the current default, including a COPY that
+    # receives its rows across several network messages.
+    q(f'INSERT INTO {table}(id) VALUES (2),(3) RETURNING v', [['6'], ['6']], tag='INSERT 0 2')
+    begin_copy(c, sock, f'COPY {table}(id) FROM STDIN', columns=1)
+    sock.sendall(c.typed(b'd', b'4\n5\n') + c.typed(b'd', b'6\n') + c.typed(b'c', b''))
+    assert finish_simple_copy(c, sock) == [(b'C', b'COPY 3\0'), (b'Z', b'I')]
+    q(f'SELECT v FROM {table} WHERE id BETWEEN 2 AND 6 ORDER BY id', [['6']] * 5, tag='SELECT 5')
+
+    q('BEGIN')
+    q(f'INSERT INTO {table}(id) VALUES (7),(8) RETURNING v', [['6'], ['6']], tag='INSERT 0 2')
+    q('SAVEPOINT insert_domain_change')
+    q(f'ALTER DOMAIN {domain} SET DEFAULT 9')
+    q(f'INSERT INTO {table}(id) VALUES (9),(10) RETURNING v', [['9'], ['9']], tag='INSERT 0 2')
+    q('ROLLBACK TO SAVEPOINT insert_domain_change')
+    q(f'INSERT INTO {table}(id) VALUES (9),(10) RETURNING v', [['6'], ['6']], tag='INSERT 0 2')
+    q('COMMIT')
+    q(f'SELECT v FROM {table} ORDER BY id', [['6']] * 10, tag='SELECT 10')
+
     assert not failures,failures
     print('[UPDATE DOMAIN DEFAULT TRANSACTION '+('STRICT18' if reference else 'PROTOCOL')+'] passed',flush=True)
 finally:

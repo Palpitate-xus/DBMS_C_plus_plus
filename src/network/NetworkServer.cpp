@@ -7041,6 +7041,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
     const bool hasDomains = std::any_of(table.cols.begin(), table.cols.end(),
         [](const auto& column) { return !column.domainName.empty(); });
     std::map<size_t, std::string> copyTableChecks;
+    StorageEngine::InsertBatchSchema batchSchema;
     const auto checkCopyInterrupt = [&]() {
         if (deadline != std::chrono::steady_clock::time_point::max() &&
             std::chrono::steady_clock::now() >= deadline) {
@@ -7128,7 +7129,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
             status = g_engine.insertRow(
                 session.currentDB, plan.physicalTable, values, nullptr,
                 StorageEngine::IdentityOverride::System, nullptr, false, nullptr, nullptr,
-                orderedInput ? &order : nullptr);
+                orderedInput ? &order : nullptr, nullptr, &batchSchema);
         } catch (...) {
             sendRejectedNotice();
             throw;

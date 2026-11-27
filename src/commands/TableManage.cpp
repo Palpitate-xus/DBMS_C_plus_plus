@@ -31739,7 +31739,8 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
                                 SqlRow* conflictingRow,
                                 const OwningSqlRow* arrayDomainInputs,
                                 const CopyInputOrder* copyInput,
-                                const SqlNewRowCheck* checkNewRow) {
+                                const SqlNewRowCheck* checkNewRow,
+                                InsertBatchSchema* batchSchema) {
     if (conflictingRow) conflictingRow->clear();
     const auto ownershipStatus = ensureDatabaseTransactionOwnership(dbname);
     if (ownershipStatus != DBStatus::OK) return ownershipStatus;
@@ -31838,7 +31839,7 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
     const DBStatus insertStatus =
         insertInternal(dbname, tablename, values, nullColumns, insertedRows,
                        identityOverride,owningRows,deferVirtualInputs,conflictingRow,arrayDomainInputs,
-            nullptr, copyInput, checkNewRow);
+            nullptr, copyInput, checkNewRow, batchSchema);
     if (insertStatus != DBStatus::OK) {
         DBStatus rollbackStatus = DBStatus::OK;
         if (transactionContext().inTransaction && hasStatementSavepoint) {
@@ -31911,7 +31912,8 @@ DBStatus StorageEngine::insertInternal(
                                 const OwningSqlRow* arrayDomainInputs,
                                 PartitionReplacement* replacement,
                                 const CopyInputOrder* copyInput,
-                                const SqlNewRowCheck* checkNewRow) {
+                                const SqlNewRowCheck* checkNewRow,
+                                InsertBatchSchema* batchSchema) {
     noteTemporaryRelationAccess(dbname, tablename);
     if (!replacement && transactionContext().inTransaction && dbname == transactionContext().txnDB) {
         if ((transactionContext().txnIsolationLevel == IsolationLevel::READ_COMMITTED ||
@@ -31939,12 +31941,32 @@ DBStatus StorageEngine::insertInternal(
         if (!replacement) lockManager_.unlock(tablename);
     };
     TableSchema loaded;
-    const TableSchema& tbl = replacement ? replacement->table : loaded;
+    const TableSchema* table = replacement ? &replacement->table : &loaded;
     DatumMetadataContextPtr generatedMetadata;
     try {
-        if (!replacement) loaded = getTableSchema(dbname, tablename);
-        generatedMetadata=freezeGeneratedStorageInput(tbl,dbname,tablename,this);
+        const auto& context = transactionContext();
+        if (!replacement && batchSchema && context.inTransaction &&
+            context.txnDB == dbname && context.databaseSharedLock &&
+            context.databaseSharedLock->owns_lock()) {
+            // A DDL owner can change its own metadata. The shared owner can
+            // keep the checked definition until a command or schema change.
+            if (batchSchema->engine_ != this || batchSchema->xid_ != context.currentTxnId ||
+                batchSchema->commandId_ != context.currentCommandId ||
+                batchSchema->revision_ != context.catalogSchemaRevision ||
+                batchSchema->table_.tablename != tablename || batchSchema->table_.len() == 0) {
+                batchSchema->table_ = getTableSchema(dbname, tablename);
+                batchSchema->engine_ = this;
+                batchSchema->xid_ = context.currentTxnId;
+                batchSchema->commandId_ = context.currentCommandId;
+                batchSchema->revision_ = context.catalogSchemaRevision;
+            }
+            table = &batchSchema->table_;
+        } else if (!replacement) {
+            loaded = getTableSchema(dbname, tablename);
+        }
+        generatedMetadata = freezeGeneratedStorageInput(*table, dbname, tablename, this);
     } catch (...) { unlockTable(); throw; }
+    const TableSchema& tbl = *table;
 
     const auto heapRowWidth = heapHeaderRowWidth(tbl);
     if (!heapRowWidth) {
@@ -55528,6 +55550,7 @@ bool StorageEngine::importSnapshot(const std::string& bytes) {
 // ========================================================================
 void StorageEngine::captureCatalogSnapshot() {
     std::lock_guard<std::mutex> lock(catalogSnapshotMutex_);
+    ++transactionContext().catalogSchemaRevision;
     transactionContext().catalogSnapshot.emplace();
     transactionContext().catalogSnapshot->schemas.clear();
     transactionContext().catalogSnapshot->tableNames.clear();
@@ -55535,6 +55558,7 @@ void StorageEngine::captureCatalogSnapshot() {
 
 void StorageEngine::clearCatalogSnapshot() {
     std::lock_guard<std::mutex> lock(catalogSnapshotMutex_);
+    ++transactionContext().catalogSchemaRevision;
     transactionContext().catalogSnapshot.reset();
 }
 
@@ -55544,6 +55568,7 @@ void StorageEngine::invalidateCatalogSchema(const std::string& dbname,
         transactionContext().commitPublicationRequired = true;
     invalidateCachedSchema(dbname, tablename);
     std::lock_guard<std::mutex> lock(catalogSnapshotMutex_);
+    ++transactionContext().catalogSchemaRevision;
     if (transactionContext().catalogSnapshot) {
         transactionContext().catalogSnapshot->schemas.erase(std::make_pair(dbname, tablename));
     }

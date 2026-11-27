@@ -187,6 +187,23 @@ def check_copy_schema_lock(client, owner, reader):
 
     exported = copy_out(client, reader, sql, 1)
     assert exported == [(b"d", b"29\n"), (b"c", b""), (b"C", b"COPY 1\0"), (b"Z", b"I")], exported
+
+    begin_copy(client, owner, "COPY copy_schema_lock (id, marker) FROM STDIN", columns=2)
+    owner.sendall(client.typed(b"d", b"2\t37\n"))
+    set_default = "ALTER TABLE copy_schema_lock ALTER COLUMN marker SET DEFAULT 41"
+    messages, sqlstate = simple(client, reader, set_default)
+    assert [kind for kind, _ in messages] == [b"E", b"Z"], messages
+    assert (sqlstate, messages[-1]) == ("55P03", (b"Z", b"I")), messages
+    owner.sendall(client.typed(b"d", b"3\t39\n") + client.typed(b"c", b""))
+    assert finish_simple_copy(client, owner) == [(b"C", b"COPY 2\0"), (b"Z", b"I")]
+    command(reader, set_default, b"ALTER TABLE")
+    begin_copy(client, owner, "COPY copy_schema_lock (id) FROM STDIN", columns=1)
+    owner.sendall(client.typed(b"d", b"4\n5\n") + client.typed(b"c", b""))
+    assert finish_simple_copy(client, owner) == [(b"C", b"COPY 2\0"), (b"Z", b"I")]
+    rows, sqlstate = simple(client, reader, "SELECT marker FROM copy_schema_lock ORDER BY id")
+    assert sqlstate is None and rows[-1] == (b"Z", b"I"), rows
+    assert client.data_row_values(rows) == [[b"29"], [b"37"], [b"39"], [b"41"], [b"41"]], rows
+
     command(owner, "DROP TABLE copy_schema_lock", b"DROP TABLE")
     print("COPY_SCHEMA_LOCK_CHECK_COMPLETE 1")
 

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 批量写入时复用表定义
+
+PostgreSQL 18.6 在初始化写入计划时为目标表准备执行状态，其他会话更改目录时通过共享消息通知缓存失效。SQLite 用随表结构变化的版本号检查预编译语句是否需要重编。DuckDB 的插入执行状态持有已经确定的目标表，以批次输入数据。 [PostgreSQL 写入计划](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L4351) · [PostgreSQL 缓存失效](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/inval.c#L861) · [SQLite 表结构版本](https://www.sqlite.org/fileformat2.html#the_schema_cookie) · [DuckDB 插入执行](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_insert.cpp#L94)
+
+本项目在批量写入的一条语句内沿用已读取的目标表定义。修改列定义、撤销目录变更或换一条命令后会重新核对。写入时仍逐行检查约束、执行触发器、维护索引和写日志。 [测试报告](test-report.md#batch-insert-schema-20261127) · [性能报告](performance-report-2026-10-30.md#batch-insert-schema-cost-20261127)
+
 ## 2026-11-27 · 写入新记录时确定其位置
 
 PostgreSQL 18.6 持有缓冲页排他锁，在普通插入时按实际页号和槽号写入记录的位置。SQLite 在 B 树页中安放记录并维护页内槽位。DuckDB 的持久表将一批数据按列追加到行组。 [PostgreSQL 堆写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/hio.c#L24) · [SQLite B 树写入](https://github.com/sqlite/sqlite/blob/version-3.50.4/src/btree.c#L6991) · [DuckDB 行组追加](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/table/row_group.cpp#L783)

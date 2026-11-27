@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 批量写入时复用表定义
+
+结构化 `INSERT`、带 `WITH` 的插入、`MERGE` 的插入分支和 `COPY FROM STDIN` 可以在同一命令内复用已校验的表定义。已验证多行默认值、跨网络消息导入、并发结构修改和保存点回滚。`MERGE USING (VALUES ...)` 仍返回 `0A000`。`DML-01`、`DML-04`、`DML-06` 和 `TYPE-19` 保持部分实现。 [测试报告](test-report.md#batch-insert-schema-20261127) · [性能报告](performance-report-2026-10-30.md#batch-insert-schema-cost-20261127)
+
 ## 2026-11-27 · 写入新记录时确定其位置
 
 普通插入和更新生成新行时，页号和槽号在同一次页内插入时写入。普通插入的日志写入失败后，共享缓冲页和主键索引保留原样。旧版和新版可在恢复时读取新版生成的日志。`DML-01`、`DML-03`、`TXN-05` 和 `WAL-01` 保持部分实现，批量写入的成本与 PostgreSQL 仍有明显差距。 [测试报告](test-report.md#heap-tuple-insert-20261127) · [性能报告](performance-report-2026-10-30.md#heap-tuple-insert-cost-20261127)

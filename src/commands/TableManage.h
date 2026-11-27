@@ -778,6 +778,16 @@ public:
                     OwningMutationRows* owningRows = nullptr,
         bool deferVirtualInputs = false);
     struct CopyInputOrder;
+    // A statement can keep the target definition for successive rows while
+    // it owns the database's shared metadata fence.
+    class InsertBatchSchema {
+        friend class StorageEngine;
+        const StorageEngine* engine_ = nullptr;
+        uint64_t xid_ = 0;
+        uint32_t commandId_ = 0;
+        uint64_t revision_ = 0;
+        TableSchema table_;
+    };
     // Optional conflictingRow is cleared on entry. On DUPLICATE_KEY it owns
     // the rejected candidate's normalized base/stored values, including real
     // defaults and identities; virtual columns keep their separate read owner.
@@ -792,7 +802,8 @@ public:
         SqlRow* conflictingRow = nullptr,
         const OwningSqlRow* arrayDomainInputs = nullptr,
         const CopyInputOrder* copyInput = nullptr,
-        const SqlNewRowCheck* checkNewRow = nullptr);
+        const SqlNewRowCheck* checkNewRow = nullptr,
+        InsertBatchSchema* batchSchema = nullptr);
     // INSERT INTO t DEFAULT VALUES — uses column defaults or NULL.
     DBStatus insertDefaultValues(const std::string& dbname,
                                  const std::string& tablename,
@@ -2534,7 +2545,8 @@ private:
         const OwningSqlRow* arrayDomainInputs = nullptr,
         PartitionReplacement* replacement = nullptr,
         const CopyInputOrder* copyInput = nullptr,
-        const SqlNewRowCheck* checkNewRow = nullptr);
+        const SqlNewRowCheck* checkNewRow = nullptr,
+        InsertBatchSchema* batchSchema = nullptr);
     DBStatus removeInternal(
         const std::string& dbname, const std::string& tablename,
         const std::vector<std::string>& conditions,
@@ -2865,6 +2877,7 @@ private:
         }
         std::vector<uint64_t> txnSubTxnIds;       // current transaction's subtransaction IDs
         std::optional<CatalogSnapshot> catalogSnapshot;
+        uint64_t catalogSchemaRevision = 0;
         std::set<std::string> txnReadRids;        // relation-qualified RIDs
         std::set<std::string> txnWrittenRids;     // relation-qualified RIDs
         std::set<std::string> txnReadRelations;  // coarse SIREAD relation coverage

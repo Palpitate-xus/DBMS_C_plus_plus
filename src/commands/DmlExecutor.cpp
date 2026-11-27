@@ -3856,6 +3856,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
     int inserted = 0;
     std::vector<ReturningRowImage> returningImages;
+    StorageEngine::InsertBatchSchema batchSchema;
     for (size_t inputIndex = 0; inputIndex < pendingRows.size(); ++inputIndex) {
         const auto& values = pendingRows[inputIndex];
         const auto converted = convertedDomainInputs.find(inputIndex);
@@ -3865,7 +3866,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             stmt.returning.empty() ? nullptr : &sqlInsertedRows,
             identityOverride,virtualRows.output(),true,
             conflictUpdate || (ignoreDuplicate && !conflictTarget.empty()) ? &conflictingRow : nullptr,
-            converted == convertedDomainInputs.end() ? nullptr : &converted->second);
+            converted == convertedDomainInputs.end() ? nullptr : &converted->second,
+            nullptr, nullptr, &batchSchema);
         if (status == DBStatus::DUPLICATE_KEY) {
             if (ignoreDuplicate) {
                 if (conflictTarget.empty()) continue;
@@ -5723,9 +5725,12 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
     }
 
+    StorageEngine::InsertBatchSchema batchSchema;
     for (const auto& values : pendingInserts) {
         const DBStatus status = g_engine.insertRow(
-            s.currentDB, targetTable, values, &insertedRows,StorageEngine::IdentityOverride::None,insertVirtualRows.output(),true);
+            s.currentDB, targetTable, values, &insertedRows,
+            StorageEngine::IdentityOverride::None, insertVirtualRows.output(), true,
+            nullptr, nullptr, nullptr, nullptr, &batchSchema);
         if (status != DBStatus::OK) return mutationFailure("INSERT", status);
     }
 
@@ -7448,6 +7453,7 @@ private:
             if(lower(insert->override_)=="system")override=StorageEngine::IdentityOverride::System;
             if(lower(insert->override_)=="user")override=StorageEngine::IdentityOverride::User;
             std::vector<SqlRow> images;size_t count=0;
+            StorageEngine::InsertBatchSchema batchSchema;
             const auto write=[&](SqlRow row) {
                 for(const auto& value:insert->preparedDefaults) {
                     const auto& column=physicalColumn(value.first).dataName;
@@ -7456,7 +7462,8 @@ private:
                     row[column]=cell.isNull?SqlCell{}:SqlCell{stored_regtype_detail::storageText(cell)};
                 }
                 const auto status=g_engine.insertRow(session_.currentDB,physical_,row,returning_->empty()?nullptr:&images,
-                    override,virtualRows.output(),true,nullptr,nullptr,nullptr,viewRowCheck_ ? &viewRowCheck_ : nullptr);
+                    override,virtualRows.output(),true,nullptr,nullptr,nullptr,
+                    viewRowCheck_ ? &viewRowCheck_ : nullptr, &batchSchema);
                 if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH INSERT failed");
                 ++count;
             };

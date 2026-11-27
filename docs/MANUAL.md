@@ -1388,6 +1388,8 @@ INSERT INTO users (ID, NAME) OVERRIDING SYSTEM VALUE VALUES (10, 'Test');
 INSERT INTO users (ID, NAME) VALUES (100, 'New') RETURNING ID, NAME;
 ```
 
+批量 `INSERT` 和 `COPY FROM STDIN` 可以在一条语句里沿用同一份表定义。每行仍单独填入默认值并检查约束。此后修改列定义或自定义类型的默认值，下一条写入会读取更新后的定义。 [批量写入测试](test-report.md#batch-insert-schema-20261127)
+
 ### 向分区表写入
 
 对于已准备好各个分区的持久表，可以对父表执行 `INSERT`。数据库按分区键把每行写入对应的分区。单独执行的插入会自动提交，也可以用 `BEGIN`、`COMMIT`、`ROLLBACK` 和 `ROLLBACK TO SAVEPOINT` 管理一批写入。一行找不到匹配的范围或列表分区，且没有默认分区时，整条插入语句失败并返回 `23514`。
