@@ -21643,19 +21643,21 @@ void StorageEngine::deleteToastForRowExcept(const std::string& dbname,
     }
 }
 
-bool StorageEngine::prepareToastValues(const std::string& dbname, const std::string& tablename,
-                                       const TableSchema& tbl,
-                                       std::map<std::string, std::string>& values) {
+static bool prepareStoredToastValues(StorageEngine& engine,
+                                     const std::string& dbname, const std::string& tablename,
+                                     const TableSchema& tbl,
+                                     std::map<std::string, std::string>& values,
+                                     const std::vector<bool>* retained = nullptr) {
     std::optional<size_t> inlineBytes;
     if (tbl.len() > LEGACY_COLUMN_LIMIT) {
         inlineBytes = minimumHeapTupleSize(tbl);
         if (!inlineBytes) return false;
     }
-    size_t threshold = toastThreshold(tbl.formatVersion);
+    const size_t threshold = StorageEngine::toastThreshold(tbl.formatVersion);
     std::vector<uint64_t> allocatedIds;
     const auto discardAllocated = [&]() {
         for (auto it = allocatedIds.rbegin(); it != allocatedIds.rend(); ++it) {
-            deleteToast(dbname, tablename, *it);
+            engine.deleteToast(dbname, tablename, *it);
         }
     };
     for (size_t i = 0; i < tbl.len(); ++i) {
@@ -21667,19 +21669,20 @@ bool StorageEngine::prepareToastValues(const std::string& dbname, const std::str
         // A user value can legitimately look like an internal marker.  Store
         // it externally as data even when it is short, otherwise a later read
         // aliases another row's value (or an arbitrary missing toast ID).
-        if (it->second.size() > threshold ||
-            parseToastMarker(it->second, apparentToastId)) {
-            uint64_t toastId = allocToastId(dbname, tablename);
+        if ((!retained || !(*retained)[i]) &&
+            (it->second.size() > threshold ||
+             StorageEngine::parseToastMarker(it->second, apparentToastId))) {
+            uint64_t toastId = engine.allocToastId(dbname, tablename);
             if (toastId == 0) {
                 discardAllocated();
                 return false;
             }
             allocatedIds.push_back(toastId);
-            if (!writeToast(dbname, tablename, toastId, it->second)) {
+            if (!engine.writeToast(dbname, tablename, toastId, it->second)) {
                 discardAllocated();
                 return false;
             }
-            it->second = std::string(TOAST_PREFIX) + std::to_string(toastId);
+            it->second = std::string(StorageEngine::TOAST_PREFIX) + std::to_string(toastId);
         }
         if (inlineBytes) {
             if (it->second.size() > MAX_HEAP_TUPLE_BYTES - *inlineBytes) {
@@ -21690,6 +21693,12 @@ bool StorageEngine::prepareToastValues(const std::string& dbname, const std::str
         }
     }
     return true;
+}
+
+bool StorageEngine::prepareToastValues(const std::string& dbname, const std::string& tablename,
+                                       const TableSchema& tbl,
+                                       std::map<std::string, std::string>& values) {
+    return prepareStoredToastValues(*this, dbname, tablename, tbl, values);
 }
 
 std::string StorageEngine::resolveToastValues(const std::string& dbname,
@@ -39861,14 +39870,48 @@ DBStatus StorageEngine::updateInternal(
         }
 
         // Allocate new external values only after every pre-write check has
-        // passed.  The old chunks remain reachable through txnLog until
-        // COMMIT; rollback removes only chunks referenced by the new row.
+        // passed. Physical versions can share a value from the same column
+        // when its complete logical bytes agree. Older versions keep their
+        // references until the heap and TOAST vacuum can reclaim them.
         if (!markSpecializedIndexesBeforeMutation(dbname, tablename)) {
             lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
         }
-        std::map<std::string, std::string> storedRowValues = rowValues;
-        if (!prepareToastValues(dbname, tablename, tbl, storedRowValues)) {
+        const bool versionedUpdate =
+            usesHeapTupleHeader(tbl.formatVersion) &&
+            transactionContext().inTransaction &&
+            dbname == transactionContext().txnDB;
+        std::map<std::string, std::string> storedRowValues;
+        std::vector<bool> retainedToast;
+        if (versionedUpdate && tbl.hasVariableLength()) {
+            const size_t toastCutoff = toastThreshold(tbl.formatVersion);
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                const auto& col = tbl.cols[i];
+                const auto next = rowValues.find(col.dataName);
+                if (next == rowValues.end()) continue;
+                uint64_t inputMarker = 0;
+                if (col.isVariableLength && !newColumnIsNull(i) &&
+                    i < oldNullColumns.size() && !oldNullColumns[i] &&
+                    (next->second.size() > toastCutoff || parseToastMarker(next->second, inputMarker))) {
+                    const auto previous = oldLogicalValues.find(col.dataName);
+                    if (previous != oldLogicalValues.end() && previous->second == next->second) {
+                        auto marker = extractColumnValueStatic(row, tbl, i);
+                        uint64_t toastId = 0;
+                        if (parseToastMarker(marker, toastId)) {
+                            storedRowValues.emplace(col.dataName, std::move(marker));
+                            if (retainedToast.empty()) retainedToast.resize(tbl.len(), false);
+                            retainedToast[i] = true;
+                            continue;
+                        }
+                    }
+                }
+                storedRowValues.emplace(col.dataName, next->second);
+            }
+        } else {
+            storedRowValues = rowValues;
+        }
+        const auto* retained = retainedToast.empty() ? nullptr : &retainedToast;
+        if (!prepareStoredToastValues(*this, dbname, tablename, tbl, storedRowValues, retained)) {
             lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
         }
@@ -39896,10 +39939,9 @@ DBStatus StorageEngine::updateInternal(
         std::string strippedNewRow = stripRowHeader(newRow, tbl.formatVersion, tbl.len());
 
         int64_t actualRid = rid;
-        const bool versionedUpdate =
-            usesHeapTupleHeader(tbl.formatVersion) &&
-            transactionContext().inTransaction &&
-            dbname == transactionContext().txnDB;
+        const auto discardNewToast = [&] {
+            deleteToastForRowExcept(dbname, tablename, strippedNewRow, row);
+        };
 
         if (versionedUpdate) {
             if (!updateLogIndex ||
@@ -39907,7 +39949,7 @@ DBStatus StorageEngine::updateInternal(
                 transactionContext().txnLog[*updateLogIndex].op !=
                     TxnLogEntry::Op::Update ||
                 transactionContext().txnLog[*updateLogIndex].rowIdx != rid) {
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 lockManager_.unlock(tablename);
                 const DBStatus rollbackStatus = rollbackTransaction();
                 return rollbackStatus == DBStatus::OK
@@ -40051,7 +40093,7 @@ DBStatus StorageEngine::updateInternal(
                 // NEW never became reachable, so remove its external values
                 // directly.  Abort the transaction to undo earlier rows from
                 // the same multi-row UPDATE statement.
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 transactionContext().txnLog.erase(
                     transactionContext().txnLog.begin() +
                     static_cast<std::ptrdiff_t>(*updateLogIndex));
@@ -40176,21 +40218,21 @@ DBStatus StorageEngine::updateInternal(
             // single-version update behavior for them.
             if (!lockManager_.pageLockExclusive(
                     dbname, tablename, pageId)) {
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 lockManager_.unlockAll();
                 lockManager_.unlockAllGaps();
                 return DBStatus::LOCK_CONFLICT;
             }
             char* pageBuffer = pa->fetchPage(pageId);
             if (!pageBuffer) {
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 lockManager_.pageUnlock(dbname, tablename, pageId);
                 lockManager_.unlock(tablename);
                 return DBStatus::IO_ERROR;
             }
             PageWrapper page(pageBuffer, pa->pageSize(), tbl.formatVersion);
             if (!page.isValid()) {
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 pa->unpinPage(pageId);
                 lockManager_.pageUnlock(dbname, tablename, pageId);
                 lockManager_.unlock(tablename);
@@ -40200,7 +40242,7 @@ DBStatus StorageEngine::updateInternal(
                 dbname, tablename, pageId, pageBuffer,
                 pa->pageSize(), true);
             if (beforeLsn == INVALID_LSN) {
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 pa->unpinPage(pageId);
                 lockManager_.pageUnlock(dbname, tablename, pageId);
                 lockManager_.unlock(tablename);
@@ -40213,7 +40255,7 @@ DBStatus StorageEngine::updateInternal(
             uint16_t newSlotId = slotId;
             if (!stagedPage.update(
                     slotId, newRow.data(), newRow.size(), newSlotId)) {
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 pa->unpinPage(pageId);
                 lockManager_.pageUnlock(dbname, tablename, pageId);
                 lockManager_.unlock(tablename);
@@ -40223,7 +40265,7 @@ DBStatus StorageEngine::updateInternal(
             const char* finalData = nullptr;
             size_t finalLength = 0;
             if (!stagedPage.read(newSlotId, finalData, finalLength)) {
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 pa->unpinPage(pageId);
                 lockManager_.pageUnlock(dbname, tablename, pageId);
                 lockManager_.unlock(tablename);
@@ -40236,7 +40278,7 @@ DBStatus StorageEngine::updateInternal(
                     pageId, static_cast<OffsetNumber>(newSlotId + 1)});
             if (!stagedPage.update(
                     newSlotId, mutableFinal.data(), mutableFinal.size())) {
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 pa->unpinPage(pageId);
                 lockManager_.pageUnlock(dbname, tablename, pageId);
                 lockManager_.unlock(tablename);
@@ -40246,7 +40288,7 @@ DBStatus StorageEngine::updateInternal(
                 dbname, tablename, pageId, stagedPageBuffer.data(),
                 pa->pageSize(), false);
             if (lsn == INVALID_LSN) {
-                deleteToastForRow(dbname, tablename, strippedNewRow);
+                discardNewToast();
                 pa->unpinPage(pageId);
                 lockManager_.pageUnlock(dbname, tablename, pageId);
                 lockManager_.unlock(tablename);

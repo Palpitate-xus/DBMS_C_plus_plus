@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 更新时复用没改动的大字段
+
+PostgreSQL 更新行时通常保留未修改的页外引用，省去重新写入这些值。DuckDB 按列维护更新信息。SQLite 的普通行更新从现有记录取得未指定的列，并构造要写入的新记录。 [PostgreSQL TOAST](https://www.postgresql.org/docs/18/storage-toast.html) · [DuckDB 更新实现](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/table/update_segment.cpp) · [SQLite 更新实现](https://github.com/sqlite/sqlite/blob/master/src/update.c)
+
+本项目为行的新旧版本保留同一页外引用，要求关系、列和完整内容一致。普通更新仍会读取原字段。已有回滚和页外清理通过旧行的引用保护仍在使用的值。 [测试报告](test-report.md#toast-update-reuse-20261127) · [性能报告](performance-report-2026-10-30.md#toast-update-reuse-cost-20261127)
+
 ## 2026-11-27 · 在一列中保存较大的区间数组
 
 PostgreSQL 允许变长区间数组，并用 TOAST 压缩或分块保存页内放不下的值。DuckDB 的 `LIST` 在一批列数据中为每个列表记录偏移和长度，元素放在子向量中。SQLite 的 B 树会把较大的行内容放进溢出页，通过页号串起来。 [PostgreSQL 数组](https://www.postgresql.org/docs/18/arrays.html) · [PostgreSQL TOAST](https://www.postgresql.org/docs/18/storage-toast.html) · [DuckDB 向量](https://duckdb.org/docs/1.4/clients/c/vector) · [SQLite 溢出页](https://www.sqlite.org/fileformat2.html#cell_payload_overflow_pages)

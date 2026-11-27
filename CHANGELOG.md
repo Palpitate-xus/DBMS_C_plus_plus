@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>修改计数时不用再写一遍长正文</summary>
+
+例如给文章增加一次阅读量，数据库可以继续使用原来保存的正文。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#更新) · [测试报告](docs/test-report.md#toast-update-reuse-20261127) · [性能报告](docs/performance-report-2026-10-30.md#toast-update-reuse-cost-20261127)
+
+</details>
+
+<details>
 <summary>一列可以保存更多日期范围或数值范围</summary>
 
 可以把更长的一组范围保存到表里，再查询、修改或排序。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以给数组里的值排序</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以给数组里的值排序
 
 一组数字或文字可以从小到大排，也可以倒着排。空值可以放在最前面或最后面。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#给数组里的值排序) · [测试报告](docs/test-report.md#array-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-sort-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#给数组里的值排序) · [测试报告](docs/test-report.md#array-sort-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-sort-cost-20261127)
 
 ## 2026-11-27 · 可以用同一个值填满数组
 
