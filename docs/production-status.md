@@ -8,7 +8,7 @@
 
 ## 2026-11-27 · 可以用同一个值填满数组
 
-`array_fill` 可生成一维或多维数组，保留元素的类型和指定下标。查询和写入都可使用该函数。生成常用类型的数组时，会复用已经转换好的元素，省去反复查系统目录的成本。 [使用方法](MANUAL.md#用同一个值填满数组) · [测试报告](test-report.md#array-fill-reuse-20261127) · [性能报告](performance-report-2026-10-30.md#array-fill-reuse-cost-20261127)
+`array_fill` 可生成一维或多维数组，保留元素的类型和指定下标。生成常用类型的数组时，会复用已经转换好的元素。直接用 `cardinality(array_fill(...))` 统计时，检查所有维度后可以直接得出个数，省去生成重复值的开销。 [使用方法](MANUAL.md#用同一个值填满数组) · [测试报告](test-report.md#array-fill-count-20261127) · [性能报告](performance-report-2026-10-30.md#array-fill-count-cost-20261127)
 
 ## 2026-11-27 · 可以在一列中保存多个日志位置
 

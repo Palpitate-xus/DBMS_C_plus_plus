@@ -4,6 +4,8 @@
 
 普通 SQL 支持 `array_fill` 的两种参数形式，保存元素类型并校验维度、下标和数组大小。客户端可用整数数组传入长度和下标，也能获取具体的数组类型与二进制结果。文字、整数、精确小数等十种内置元素类型可复用转换结果。`TYPE-16` 和 `FUNC-01` 仍为部分实现。常量错误的报告时机和计算成本仍与 PostgreSQL 有差距。 [测试报告](test-report.md#array-fill-reuse-20261127) · [性能报告](performance-report-2026-10-30.md#array-fill-reuse-cost-20261127)
 
+直接用内置 `cardinality` 统计这些 `array_fill` 结果时，可以根据通过校验的维度计算位置总数。参数仍按原顺序执行，保留非法下标和尺寸的错误。此项覆盖已验证的元素类型和直接调用组合。 [测试报告](test-report.md#array-fill-count-20261127) · [性能报告](performance-report-2026-10-30.md#array-fill-count-cost-20261127)
+
 ## 2026-11-27 · 日志位置数组
 
 普通 SQL 可声明、保存、比较和排序 `pg_lsn[]`，也能通过客户端以文本或二进制格式读写。空值、多维数组、下标和非法输入有实测覆盖。`TYPE-16` 和 `TYPE-21` 仍为部分实现。在普通表查询的选择列表中用 `unnest` 展开数组列还未接通。日志位置的域类型和按数值顺序直接走索引还需单独验证。 [测试报告](test-report.md#wal-position-array-20261127)

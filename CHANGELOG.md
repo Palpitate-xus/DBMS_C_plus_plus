@@ -3,9 +3,9 @@
 <details>
 <summary>可以用同一个值填满数组</summary>
 
-指定数组的长度，就能一次生成一组相同的数值、文字或空值。填充整数或普通文字时，数据库只转换一次。
+指定数组的长度，就能一次生成一组相同的数值、文字或空值。只想知道有多少个位置时，数据库可以直接计算个数。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#用同一个值填满数组) · [测试报告](docs/test-report.md#array-fill-reuse-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-fill-reuse-cost-20261127)
+2026-11-27 · [使用方法](docs/MANUAL.md#用同一个值填满数组) · [测试报告](docs/test-report.md#array-fill-count-20261127) · [性能报告](docs/performance-report-2026-10-30.md#array-fill-count-cost-20261127)
 
 </details>
 

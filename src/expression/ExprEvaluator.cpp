@@ -6746,12 +6746,40 @@ struct DeclaredArraySearchScalarFunction {
         return callback(args);
     }
 };
+struct ArrayCardinalityFunction {
+    ExprValue operator()(const std::vector<ExprValue>& args) const {
+        if (args.empty() || args[0].isNull) return ExprValue("integer", "", true);
+        if (const auto* values = compound_value_detail::owningElements(args[0]))
+            return ExprValue("integer", std::to_string(values->size()), false);
+        std::vector<std::string> elements;
+        if (!parseArrayElements(args[0].value, elements)) return ExprValue("integer", "", true);
+        const auto count = [&](const auto& self, const std::vector<std::string>& items) -> int64_t {
+            int64_t size = 0;
+            for (const auto& item : items) {
+                std::vector<std::string> children;
+                size += parseArrayElements(item, children) ? self(self, children) : 1;
+            }
+            return size;
+        };
+        return ExprValue("integer", std::to_string(count(count, elements)), false);
+    }
+};
+
 struct DeclaredArrayFillScalarFunction {
     ExprValue operator()(const std::vector<ExprValue>& args) const {
         return invoke(args, nullptr);
     }
 
-    ExprValue invoke(const std::vector<ExprValue>& args, const ExprEvaluator* evaluator) const {
+    static bool supportsTypedElements(const std::string& elementType) {
+        static const std::set<std::string> types{
+            "text", "name", "smallint", "integer", "bigint", "numeric",
+            "boolean", "bytea", "box", "pg_lsn"
+        };
+        return types.count(elementType) != 0;
+    }
+
+    ExprValue invoke(const std::vector<ExprValue>& args, const ExprEvaluator* evaluator,
+                     bool countOnly = false) const {
         if (args.size() != 2 && args.size() != 3)
             throw DbError("42883", "array_fill requires two or three arguments");
         if (args[1].isNull || (args.size() == 3 && args[2].isNull))
@@ -6799,11 +6827,7 @@ struct DeclaredArrayFillScalarFunction {
         const auto& input = args.front();
         const auto elementType = ExprHelper::canonicalResultTypeName(input.typeName);
         const auto resultType = elementType + "[]";
-        static const std::set<std::string> reusableElements{
-            "text", "name", "smallint", "integer", "bigint", "numeric",
-            "boolean", "bytea", "box", "pg_lsn"
-        };
-        const bool reuse = evaluator && reusableElements.count(elementType);
+        const bool reuse = evaluator && supportsTypedElements(elementType);
         // Older stored values can still have a noncanonical spelling (for
         // example a lowercase WAL position). Run the scalar codec once.
         ExprValue element = input;
@@ -6828,6 +6852,7 @@ struct DeclaredArrayFillScalarFunction {
             compound_value_detail::attach(result, std::move(elements), std::move(bounds));
         };
         if (!count) {
+            if (countOnly) return ExprValue("integer", "0", false);
             ExprValue result(resultType, "{}", false);
             typedElements(result);
             return result;
@@ -6843,6 +6868,10 @@ struct DeclaredArrayFillScalarFunction {
             if (total >= budget || length > (budget - 1) / (total + 1))
                 throw DbError("54000", "array result exceeds the maximum allowed length");
             total = length * (total + 1) + 1;
+        }
+        if (countOnly) {
+            checkForQueryInterrupt();
+            return ExprValue("integer", std::to_string(count), false);
         }
         for (auto dim = dimensions.rbegin(); dim != dimensions.rend(); ++dim) {
             const size_t payload = static_cast<size_t>(dim->length) * (body.size() + 1);
@@ -8243,7 +8272,8 @@ static bool nullStatementInput(const Expr* expression, const RowContext& ctx,
 
 static ExprValue evaluateTextSubstring(const std::vector<ExprValue>& args);
 
-ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowContext& ctx) const {
+ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowContext& ctx,
+                                         bool* countedFill) const {
     if (!e) return ExprValue{};
     if (identity_value_detail::bound(e)) {
         identity_value_detail::validate(*e);
@@ -8321,6 +8351,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             (name == "format_type" || name == "pg_get_expr" ||
              name == "pg_get_constraintdef" || name == "pg_get_indexdef");
         useBoundResult = (substring && *substring == &evaluateTextSubstring) ||
+            (e->resolvedResultType == "integer" && callback->second.target<ArrayCardinalityFunction>()) ||
             ((name == "upper" || name == "lower" || name == "length" || name == "replace" ||
               name == "starts_with" || name == "strpos" || catalogText) &&
              ownsScalarSignatures(name, &callback->second));
@@ -8478,9 +8509,28 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             throw DbError("42883", "function does not exist: " + name);
         return ExprValue("text", "", true);
     }
+    const FunctionCallExpr* fillToCount = nullptr;
+    if (declaredResult == "integer" && callback != functionRegistry().end() &&
+        callback->second.target<ArrayCardinalityFunction>() &&
+        e->args.size() == 1 && e->schema.empty() && e->namedArgs.empty() && !e->hasOver && !e->distinct &&
+        !e->filter && e->orderBy.empty() && e->aggregateOrderKeys.empty()) {
+        const auto* child = dynamic_cast<const FunctionCallExpr*>(e->args.front().get());
+        if (child && !child->preparedSubquery && !child->setReturning && !child->hasOver &&
+            !child->distinct && !child->filter && child->orderBy.empty() && child->aggregateOrderKeys.empty() &&
+            toLower(child->funcName) == "array_fill" && child->schema.empty() && child->namedArgs.empty() &&
+            array_detail::isArray(child->resolvedResultType)) {
+            const auto registeredFill = functionRegistry().find("array_fill");
+            if (registeredFill != functionRegistry().end() &&
+                registeredFill->second.target<DeclaredArrayFillScalarFunction>())
+                fillToCount = child;
+        }
+    }
+
     std::vector<ExprValue> args;
     for (const auto& a : e->args) {
-        auto value=eval(a.get(),ctx);
+        bool counted = false;
+        auto value = fillToCount ? evalFunctionCall(fillToCount, ctx, &counted) : eval(a.get(), ctx);
+        if (counted) return value;
         // Extrema compare operands AFTER common-type conversion (not just
         // the winner). Keep each conversion before the next argument's
         // effects, while still evaluating every demanded argument.
@@ -8710,7 +8760,22 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
             result = definition->invoke(args, *owner, currentDB_);
         } else if (const auto* fill = it->second.target<DeclaredArrayFillScalarFunction>()) {
-            result = fill->invoke(args, this);
+            bool countOnly = false;
+            if (countedFill && !args.empty()) {
+                const auto elementType = ExprHelper::canonicalResultTypeName(args.front().typeName);
+                const auto consumer = functionRegistry().find("cardinality");
+                // A native argument callback may have replaced the consumer
+                // during evaluation. It must receive the full original array.
+                countOnly = consumer != functionRegistry().end() &&
+                    consumer->second.target<ArrayCardinalityFunction>() &&
+                    DeclaredArrayFillScalarFunction::supportsTypedElements(elementType) &&
+                    common_type_detail::canonical(elementType + "[]") == common_type_detail::canonical(declaredResult);
+            }
+            result = fill->invoke(args, this, countOnly);
+            if (countOnly) {
+                *countedFill = true;
+                return result;
+            }
         } else result = it->second(args);
         const bool filledArray = it->second.target<DeclaredArrayFillScalarFunction>() &&
             compound_value_detail::owningElements(result) &&
@@ -14059,25 +14124,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
             : ExprValue("integer", "", true);
     };
     // cardinality(arr) — total number of elements across all dimensions
-    functions_["cardinality"] = [](const std::vector<ExprValue>& a) {
-        if (a.empty() || a[0].isNull) return ExprValue("integer", "", true);
-        if(const auto* values=compound_value_detail::owningElements(a[0]))
-            return ExprValue("integer",std::to_string(values->size()),false);
-        std::vector<std::string> elems;
-        if (!parseArrayElements(a[0].value, elems)) return ExprValue("integer", "", true);
-        // Count leaves recursively.
-        std::function<int64_t(const std::vector<std::string>&)> count =
-            [&](const std::vector<std::string>& es) -> int64_t {
-            int64_t n = 0;
-            for (const auto& e : es) {
-                std::vector<std::string> sub;
-                if (parseArrayElements(e, sub)) n += count(sub);
-                else n += 1;
-            }
-            return n;
-        };
-        return ExprValue("integer", std::to_string(count(elems)), false);
-    };
+    functions_["cardinality"] = ArrayCardinalityFunction{};
     functions_["array_fill"] = DeclaredArrayFillScalarFunction{};
     volatility_["array_fill"] = 'i';
 

@@ -8,6 +8,8 @@ PostgreSQL 的 `array_fill` 根据第一个值确定元素类型，随后检查�
 
 文字和整数等常用元素现在复用同一次类型转换。实测完整数组查询从约 2.06 秒降到 23.36 毫秒，PostgreSQL 同一查询的中位耗时为 8.95 毫秒。 [性能报告](performance-report-2026-10-30.md#array-fill-reuse-cost-20261127)
 
+PostgreSQL 的 `cardinality` 用数组记录的各维长度计算总个数。DuckDB 的 `length(list)` 返回列表长度，SQLite 的 `json_array_length` 返回指定 JSON 数组的直接元素数。本项目在直接统计 `array_fill` 生成的数组时，可从已检查的维度直接得到总个数。 [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/arrayfuncs.c#L1693) · [DuckDB 列表函数](https://duckdb.org/docs/lts/sql/functions/list) · [SQLite JSON 数组长度](https://www.sqlite.org/json1.html#jarraylen)
+
 ## 2026-11-27 · 日志位置数组
 
 PostgreSQL 18.6 的 `pg_lsn[]` 逐元素比较日志位置。元素相等时，再比较数组的维度和下标。二进制格式带有数组维度和元素类型编号，每个日志位置占 8 字节。本项目沿用这一数组表示和比较规则。SQLite 可以把一组值保存在 JSON 数组中，DuckDB 的 `LIST` 也按元素顺序比较。 [PostgreSQL 类型目录](https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_type.dat) · [PostgreSQL 数组源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/arrayfuncs.c) · [SQLite JSON 数组](https://www.sqlite.org/json1.html#jarray) · [DuckDB 列表比较](https://duckdb.org/docs/current/sql/data_types/list#comparison-and-ordering) · [测试报告](test-report.md#wal-position-array-20261127)

@@ -3225,9 +3225,10 @@ SELECT positions[0], positions[1] FROM position_batches WHERE id = 1;
 SELECT array_fill(7, ARRAY[2, 3]);             -- {{7,7,7},{7,7,7}}
 SELECT array_fill('待处理'::text, ARRAY[2]);  -- {待处理,待处理}
 SELECT array_fill(NULL::integer, ARRAY[2], ARRAY[0]);  -- [0:1]={NULL,NULL}
+SELECT cardinality(array_fill(7, ARRAY[2, 3]));      -- 6
 ```
 
-纯文字和空值要标明元素类型。长度和起始下标用整数表示。任何一个维度的长度为 0 时，结果为空数组。 [测试报告](test-report.md#array-fill-20261127)
+纯文字和空值要标明元素类型。长度和起始下标用整数表示。任何一个维度的长度为 0 时，结果为空数组。`cardinality` 统计所有位置，包含值为 `NULL` 的位置。 [测试报告](test-report.md#array-fill-20261127)
 
 ### 按日志位置查记录
 

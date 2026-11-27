@@ -313,7 +313,8 @@ private:
     std::optional<ExprValue> castToArrayDomain(const Expr* inputExpression,
         const RowContext& context, const ExprValue& value,
         const std::string& qualifiedType) const;
-    ExprValue evalFunctionCall(const FunctionCallExpr* e, const RowContext& ctx) const;
+    ExprValue evalFunctionCall(const FunctionCallExpr* e, const RowContext& ctx,
+                               bool* countedFill = nullptr) const;
     ExprValue evalArrayExpr(const ArrayExpr* e, const RowContext& ctx) const;
     ExprValue evalQuantified(const QuantifiedComparisonExpr* e, const RowContext& ctx) const;
     ExprValue evalRowExpr(const RowExpr* e, const RowContext& ctx) const;

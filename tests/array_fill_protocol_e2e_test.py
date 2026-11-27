@@ -99,6 +99,42 @@ def fill_controls(wire):
     binary_query(f"SELECT {expression} AS v FROM array_fill_text", (), (),
                  binary_array(25, [None] * 1024, [(32, 0), (32, -1)]), 1009)
 
+    for arguments, count in (
+        ("7,ARRAY[0,3]", "0"),
+        ("NULL::integer,ARRAY[2,3]", "6"),
+        ("'NULL'::text,ARRAY[2,3],ARRAY[0,-2]", "6"),
+        ("'0/f'::pg_lsn,ARRAY[2,3,2,2,2,2]", "96"),
+    ):
+        wire.query(f"SELECT cardinality(array_fill({arguments})) AS n",
+                   rows=[(count,)], fields=[("n", 23)])
+    for arguments, state in (
+        ("7,NULL", "22004"),
+        ("7,ARRAY[1],ARRAY[NULL::integer]", "22004"),
+        ("7,ARRAY[2,3],ARRAY[1]", "2202E"),
+        ("7,ARRAY[1],ARRAY[2147483647]", "54000"),
+        ("7,ARRAY[50000,50000]", "54000"),
+        ("'0123456789abcdef'::text,ARRAY[130000000]", "54000"),
+    ):
+        wire.query(f"SELECT cardinality(array_fill({arguments})) AS n", tag=None, state=state)
+    wire.command("CREATE TEMP SEQUENCE counted_array_calls", "CREATE SEQUENCE")
+    next_value = "nextval('counted_array_calls')"
+    wire.query(f"SELECT cardinality(array_fill({next_value},ARRAY[{next_value}::int],"
+               f"ARRAY[-{next_value}::int])) AS n",
+               rows=[("2",)], fields=[("n", 23)])
+    wire.query("SELECT currval('counted_array_calls') AS n", rows=[("3",)], fields=[("n", 20)])
+    wire.query(f"SELECT cardinality(array_fill({next_value},ARRAY[-{next_value}::int])) AS n",
+               tag=None, state="54000")
+    wire.query("SELECT currval('counted_array_calls') AS n", rows=[("5",)], fields=[("n", 20)])
+
+    wire.command("CREATE FUNCTION public.array_fill(integer,integer[]) RETURNS integer[] "
+                 "LANGUAGE SQL AS 'SELECT ARRAY[9,8,7]'", "CREATE FUNCTION")
+    wire.command("SET search_path TO public,pg_catalog", "SET")
+    wire.query("SELECT cardinality(array_fill(1,ARRAY[2])) AS n",
+               rows=[("3",)], fields=[("n", 23)])
+    wire.query("SELECT pg_catalog.cardinality(pg_catalog.array_fill(1,ARRAY[2])) AS n",
+               rows=[("2",)], fields=[("n", 23)])
+    wire.command("DROP FUNCTION public.array_fill(integer,integer[])", "DROP FUNCTION")
+
 
 if __name__ == "__main__":
     client = runner.load_protocol_client()

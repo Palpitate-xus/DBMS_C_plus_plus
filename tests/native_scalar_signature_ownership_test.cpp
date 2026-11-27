@@ -138,7 +138,42 @@ int main() {
             return !result.isNull && result.objectOid == oid;
         });
     }
+    for (const bool replaceFill : {false, true}) {
+        observe(replaceFill ? "array_fill replacement during argument evaluation"
+                            : "cardinality replacement during argument evaluation", [&] {
+            ExprEvaluator evaluator;
+            size_t calls = 0;
+            evaluator.registerFunction("fill_input", [&](const std::vector<ExprValue>&) {
+                ++calls;
+                if (replaceFill) {
+                    evaluator.registerFunction("array_fill", [](const std::vector<ExprValue>&) {
+                        return ExprValue("integer[]", "{17,18,19}");
+                    });
+                } else {
+                    evaluator.registerFunction("cardinality", [](const std::vector<ExprValue>& args) {
+                        if (args.size() != 1 || args[0].value != "{9,9}")
+                            throw std::runtime_error("native callback did not receive the array");
+                        return ExprValue("integer", "72");
+                    });
+                }
+                return ExprValue("integer", "9");
+            });
+            auto parsed = SQLParser().parseForBinding("SELECT cardinality(array_fill(fill_input(),ARRAY[2]))");
+            if (!parsed.success) return false;
+            auto* statement = static_cast<SelectStmt*>(parsed.stmt.get());
+            auto* count = static_cast<FunctionCallExpr*>(statement->selectList[0].expr.get());
+            auto* fill = static_cast<FunctionCallExpr*>(count->args[0].get());
+            auto* input = static_cast<FunctionCallExpr*>(fill->args[0].get());
+            count->resolvedResultType = "integer";
+            fill->resolvedResultType = "integer[]";
+            input->resolvedResultType = "integer";
+            evaluator.bindScalarFunctions(count);
+            const auto result = evaluator.eval(count, {});
+            return calls == 1 && result.typeName == "integer" && !result.isNull &&
+                result.value == (replaceFill ? "3" : "72");
+        });
+    }
     std::cout << "NATIVE_R62_OWNERSHIP_COMPLETE " << controls
               << " FAILURES " << failures << '\n';
-    return controls == 1320 && failures == 0 ? 0 : 1;
+    return controls == 1322 && failures == 0 ? 0 : 1;
 }
