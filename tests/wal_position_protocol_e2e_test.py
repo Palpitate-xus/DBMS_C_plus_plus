@@ -350,6 +350,57 @@ def explain_position_filter(wire):
     assert frames[-2:] == [(b"C", b"EXPLAIN\0"), (b"Z", b"I")]
 
 
+def distinct_positions(wire):
+    positions = ("0/F", "0/10", "1/0", "F/0", "10/0",
+                 "7FFFFFFF/FFFFFFFF", "80000000/0", "FFFFFFFF/FFFFFFFF", None)
+    wire.query("SELECT DISTINCT p FROM wal_sort ORDER BY p",
+               rows=[(p,) for p in positions], tag="SELECT 9", fields=[("p", PG_LSN)])
+    wire.query("SELECT DISTINCT p FROM wal_sort WHERE p IS NOT NULL ORDER BY 1",
+               rows=[(p,) for p in positions[:-1]], tag="SELECT 8", fields=[("p", PG_LSN)])
+    for direction, expected in (
+        ("p,id DESC", (6, 2, 10, 5, 4, 9, 8, 1, 7)),
+        ("p DESC,id", (7, 1, 8, 9, 4, 5, 10, 2, 3)),
+    ):
+        wire.query(f"SELECT DISTINCT ON(p) id FROM wal_sort ORDER BY {direction}",
+                   rows=[(str(i),) for i in expected], tag="SELECT 9", fields=[("id", 23)])
+    wire.query("SELECT p,count(*) AS n FROM wal_sort GROUP BY p ORDER BY p",
+               rows=[(p, "2" if p == "0/F" else "1") for p in positions],
+               tag="SELECT 9", fields=[("p", PG_LSN), ("n", 20)])
+    wire.query("SELECT p,count(*) AS n FROM wal_sort GROUP BY p HAVING count(*)>1 ORDER BY p",
+               rows=[("0/F", "2")], fields=[("p", PG_LSN), ("n", 20)])
+    wire.query("SELECT p FROM wal_sort WHERE id IN (3,6) ORDER BY id",
+               rows=[("0/F",), ("0/F",)], tag="SELECT 2", fields=[("p", PG_LSN)])
+    wire.query("SELECT p::text AS position FROM wal_sort WHERE id IN (3,6,7) ORDER BY id",
+               rows=[("0/F",), ("0/F",), (None,)], tag="SELECT 3", fields=[("position", 25)])
+    text_rows = wire.send_statements("SELECT '0/F'::text AS p UNION SELECT '0/f'::text")
+    assert sorted(wire.client.data_row_values(text_rows)) == [[b"0/F"], [b"0/f"]]
+    assert wire.client.row_description_fields(text_rows)[0][3:] == (25, -1, -1, 0)
+    assert text_rows[-2:] == [(b"C", b"SELECT 2\0"), (b"Z", b"I")]
+
+    left = "SELECT p FROM wal_sort WHERE id IN (3,6,7)"
+    right = "SELECT q FROM wal_sort WHERE id IN (2,6,10)"
+    for sql, expected in (
+        (f"{left} UNION {right} ORDER BY 1", ("0/F", None)),
+        (f"{left} UNION ALL {right} ORDER BY 1", ("0/F",) * 4 + (None, None)),
+        (f"{left} INTERSECT {right} ORDER BY 1", ("0/F", None)),
+        (f"{left} INTERSECT ALL {right} ORDER BY 1", ("0/F", "0/F", None)),
+        (f"{left} EXCEPT {right} ORDER BY 1", ()),
+        (f"{left} EXCEPT ALL SELECT q FROM wal_sort WHERE id IN (2,10) ORDER BY 1", ("0/F",)),
+        ("SELECT p FROM wal_sort WHERE id IN (3,4,5,6,7) "
+         "UNION SELECT q FROM wal_sort WHERE id IN (4,5,10) ORDER BY 1", ("0/F", "F/0", "10/0", None)),
+    ):
+        wire.query(sql, rows=[(p,) for p in expected], tag=f"SELECT {len(expected)}",
+                   fields=[("p", PG_LSN)])
+
+    sql = f"{left} INTERSECT ALL {right} ORDER BY 1"
+    frames = wire.exchange(wire.parse(sql) + wire.bind(result_format=1) +
+                           wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+    assert [kind for kind, _ in frames] == [b"1", b"2", b"T", b"D", b"D", b"D", b"C", b"Z"]
+    assert [field[3:] for field in wire.client.row_description_fields(frames)] == [(PG_LSN, 8, -1, 1)]
+    assert wire.client.data_row_values(frames) == [[struct.pack("!Q", 15)], [struct.pack("!Q", 15)], [None]]
+    assert frames[-2:] == [(b"C", b"SELECT 3\0"), (b"Z", b"I")]
+
+
 def positions_at_low_work_mem(wire):
     wire.command("CREATE TABLE wal_sort_many(id int, p pg_catalog.pg_lsn)", "CREATE TABLE")
     positions = [(i, ((i * 2654435761) << (0 if i % 2 else 32)) & MAX_LSN)
@@ -390,10 +441,11 @@ def main():
         filtered_positions(reconnected)
         explain_position_filter(reconnected)
         filter_input_errors(reconnected)
+        distinct_positions(reconnected)
         positions_at_low_work_mem(reconnected)
     finally:
         runner.stop_ours(server)
-    print("[WAL POSITION PROTOCOL E2E] SQL values, binary values, sorting, filters and live WAL boundaries passed")
+    print("[WAL POSITION PROTOCOL E2E] values, sorting, filters, grouping and live WAL boundaries passed")
 
 
 if __name__ == "__main__":

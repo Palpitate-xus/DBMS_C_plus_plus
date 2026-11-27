@@ -1,12 +1,16 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 按日志位置去重和分组
+
+同一位置的不同写法可用于普通去重、分组和集合匹配。测试涵盖保留重复次数、空值、边界位置与旧库重开。`TYPE-21`、`QRY-06`、`QRY-07` 和 `QRY-09` 保持部分实现。[测试报告](test-report.md#wal-position-grouping-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-grouping-cost-20261127)
+
 ## 2026-11-27 · 普通查询按日志位置筛选
 
-常用等值和范围条件按 `pg_lsn` 的数值匹配，小写和带前导零的输入可以命中相同位置。普通扫描可以在读行前转换字面量。旧文件按原格式读取，`pg_lsn` 的数值索引、去重和数组仍待补齐。`TYPE-21` 保持部分实现。[测试报告](test-report.md#wal-position-filter-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-filter-cost-20261127)
+常用等值和范围条件按 `pg_lsn` 的数值匹配，小写和带前导零的输入可以命中相同位置。普通扫描可以在读行前转换字面量。旧文件按原格式读取，`pg_lsn` 的数值索引和数组仍待补齐。`TYPE-21` 保持部分实现。[测试报告](test-report.md#wal-position-filter-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-filter-cost-20261127)
 
 ## 2026-11-27 · 普通查询按日志位置排序
 
-普通 `ORDER BY` 按日志位置的无符号数值比较，覆盖顺序、倒序、空值、分页与并列行。有旧索引时仍按这个顺序返回。日志位置的数组、分组去重和直接依索引排序仍待补齐。`TYPE-21` 和 `QRY-06` 保持部分实现。[测试报告](test-report.md#wal-position-sort-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
+普通 `ORDER BY` 按日志位置的无符号数值比较，覆盖顺序、倒序、空值、分页与并列行。有旧索引时仍按这个顺序返回。日志位置的数组和直接依数值索引排序仍待补齐。`TYPE-21` 和 `QRY-06` 保持部分实现。[测试报告](test-report.md#wal-position-sort-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
 
 ## 2026-11-27 · 日志位置作为函数参数和返回类型
 

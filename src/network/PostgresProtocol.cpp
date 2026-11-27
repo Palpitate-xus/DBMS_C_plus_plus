@@ -941,11 +941,18 @@ bool PostgresProtocol::sendDataRow(
         } else {
             std::vector<uint8_t> encoded;
             if (columns[i].formatCode == 0) {
-                std::string text = value;
+                std::string rendered;
+                std::string_view text = value;
                 if (const char* geometryType =
                         geometryTypeNameForOid(columns[i].typeOid)) {
-                    if (!normalizeGeometryText(value, geometryType, text, true)) {
+                    if (!normalizeGeometryText(value, geometryType, rendered, true)) {
                         return false;
+                    }
+                    text = rendered;
+                } else if (columns[i].typeOid == pg_lsn::oid) {
+                    if (const auto position = pg_lsn::parse(value)) {
+                        rendered = pg_lsn::format(*position);
+                        text = rendered;
                     }
                 }
                 if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;

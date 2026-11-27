@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以把相同的日志位置归在一起</summary>
+
+去重或按位置统计时，`0/F` 和 `0/f` 会算作同一个位置。合并两份查询结果时也能认出它们是同一个值。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#按日志位置去重和统计) · [测试报告](docs/test-report.md#wal-position-grouping-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-grouping-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以按日志位置查记录</summary>
 
 查找位置 `0/F` 时，写成小写或补了前导零的记录也能找到。也可以查某个位置之前或之后的记录。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>自己写的 SQL 函数也能处理日志位置</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 自己写的 SQL 函数也能处理日志位置
 
 例如，可以写个函数，传入上次记下的位置，算出这段时间写了多少日志。函数也可以把当前的位置返回，供下次比较。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-routine-types-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-routine-types-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-routine-types-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-routine-types-cost-20261127)
 
 ## 2026-11-27 · 计算日志写入量更快了
 

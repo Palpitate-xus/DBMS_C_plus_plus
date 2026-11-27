@@ -61,6 +61,7 @@
 #include "common/version.h"
 #include "common/DataDirectory.h"
 #include "common/DbError.h"
+#include "common/PgLsnCodec.h"
 #include "common/DatabaseMetadataWrite.h"
 #include "common/SqlTrivia.h"
 #include "common/SqlSyntax.h"
@@ -38170,7 +38171,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                                             ? groupProtocolTypes : structuredAggregateResult.columnTypes;
                                         const string outputType = key.first < outputTypes.size()
                                             ? dbms::ExprHelper::canonicalResultTypeName(outputTypes[key.first]) : string();
-                                        if (outputType == "bit" || outputType == "bit varying") {
+                                        if (outputType == "pg_lsn") {
+                                            comparison = dbms::pg_lsn::compare(av, bv);
+                                        } else if (outputType == "bit" || outputType == "bit varying") {
                                             comparison = (av > bv) - (av < bv);
                                         } else {
                                         dbms::Numeric an(0), bn(0);
@@ -38239,7 +38242,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                                         ? groupProtocolTypes : structuredAggregateResult.columnTypes;
                                     const string outputType = k.first < outputTypes.size()
                                         ? dbms::ExprHelper::canonicalResultTypeName(outputTypes[k.first]) : string();
-                                    if (outputType == "bit" || outputType == "bit varying") {
+                                    if (outputType == "pg_lsn") {
+                                        cmp = dbms::pg_lsn::compare(va, vb);
+                                    } else if (outputType == "bit" || outputType == "bit varying") {
                                         cmp = (va > vb) - (va < vb);
                                     } else {
                                     dbms::Numeric na_(0), nb_(0);

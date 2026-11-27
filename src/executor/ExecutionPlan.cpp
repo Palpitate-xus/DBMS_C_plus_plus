@@ -1020,12 +1020,6 @@ static bool isWalPositionOrderType(std::string_view type) {
     return type == "pg_lsn" || type == "pg_catalog.pg_lsn";
 }
 
-static int compareWalPositions(std::string_view left, std::string_view right) {
-    const auto a = pg_lsn::require(left);
-    const auto b = pg_lsn::require(right);
-    return (a > b) - (a < b);
-}
-
 static bool isSignedIntegerOrderType(std::string_view type) {
     return type == "smallint" || type == "integer" || type == "bigint";
 }
@@ -1059,7 +1053,7 @@ static int comparePreparedOrderValues(ExprEvaluator& evaluator,
     if (const auto comparison = comparePreparedIdentityKeys(evaluator, left, right))
         return *comparison;
     if (isWalPositionOrderType(left.typeName) && isWalPositionOrderType(right.typeName))
-        return compareWalPositions(left.value, right.value);
+        return pg_lsn::compare(left.value, right.value);
     const auto type = ExprHelper::canonicalResultTypeName(left.typeName);
     const auto rightType = ExprHelper::canonicalResultTypeName(right.typeName);
     if (type == "timetz" && rightType == "timetz") {
@@ -1511,7 +1505,7 @@ public:
         if(entry.kind==Entry::Kind::ReferenceArray)
             return compareOwningReferenceArrays(a,b);
         if (entry.kind == Entry::Kind::WalPosition)
-            return compareWalPositions(a.value, b.value);
+            return pg_lsn::compare(a.value, b.value);
         if (entry.kind == Entry::Kind::Array)
             return ExprEvaluator::compareArrayValues(a, b);
         if (entry.kind == Entry::Kind::ZonedClock) {
@@ -1781,7 +1775,7 @@ public:
             }
             if(const auto comparison=comparePreparedIdentityKeys(state_->evaluator,a,b)) {if(*comparison)return false;continue;}
             if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName)) {
-                if (compareWalPositions(a.value, b.value)) return false;
+                if (pg_lsn::compare(a.value, b.value)) return false;
                 continue;
             }
             const auto type = ExprHelper::canonicalResultTypeName(a.typeName);
@@ -1913,6 +1907,10 @@ public:
         const bool ordinary = state_->aggregates.empty() && !select.having &&
             select.groupBy.empty() && select.groupByElems.empty();
         for (const auto& value : values_) {
+            if (isWalPositionOrderType(value.typeName)) {
+                key += value.isNull ? "N;" : pg_lsn::groupingKey(value.value);
+                continue;
+            }
             const auto type=ExprHelper::canonicalResultTypeName(value.typeName);
             if (ordinary && (type == "regtype[]" || type == "regclass[]")) {
                 if (value.isNull) { key += "N;"; continue; }
@@ -7386,7 +7384,7 @@ public:
     int compare(size_t key, ExprEvaluator& evaluator, const ExprValue& a, const ExprValue& b,
         bool ascending, const std::optional<QueryComparisonBinding>& enumeration) {
         if (!enumeration && isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName)) {
-            const int order = compareWalPositions(a.value, b.value);
+            const int order = pg_lsn::compare(a.value, b.value);
             return ascending ? order : -order;
         }
         auto& entry = signature(key, a, b);
@@ -7398,7 +7396,7 @@ public:
     bool equal(size_t key, ExprEvaluator& evaluator, const ExprValue& a, const ExprValue& b,
         const std::optional<QueryComparisonBinding>& enumeration) {
         if (!enumeration && isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
-            return compareWalPositions(a.value, b.value) == 0;
+            return pg_lsn::compare(a.value, b.value) == 0;
         auto& entry = signature(key, a, b);
         auto row=context(a,b);
         return truth(evaluator.eval(expression(entry,0,"=",enumeration),row));
@@ -7850,6 +7848,7 @@ bool QueryPlanner::supportsPreparedSetEquality(const QueryRowDescriptor& output)
             case 16: case 20: case 21: case 23: case 25: // bool, integers, text
             case 700: case 701: case 1042: case 1043:   // floats, char, varchar
             case 1700: case 2950:                      // numeric, uuid
+            case pg_lsn::oid:
                 return true;
             default:
                 return false;
@@ -10825,7 +10824,7 @@ static int compareDeclaredWindowCell(const Column& column,
     if (leftNull != rightNull) return leftNull ? 1 : -1;
     if (leftNull) return 0;
     if (!column.isArray && isWalPositionOrderType(column.dataType))
-        return compareWalPositions(left, right);
+        return pg_lsn::compare(left, right);
     const auto less = StorageEngine::compareValues(column, left, false, right, false, "<");
     const auto greater = StorageEngine::compareValues(column, left, false, right, false, ">");
     if (less == StorageEngine::PredicateTruth::Unknown ||

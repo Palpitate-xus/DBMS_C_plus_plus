@@ -3175,6 +3175,18 @@ SELECT id FROM saved_positions WHERE position < '0/10' ORDER BY id;
 
 没有记录位置的行可以用 `WHERE position IS NULL` 查找。[测试报告](test-report.md#wal-position-filter-20261127)
 
+### 按日志位置去重和统计
+
+在上面的表中，编号 2 和 3 都指向同一个位置。去重查询会显示一次 `0/F`。统计查询会在该位置返回计数 2。
+
+```sql
+SELECT DISTINCT position FROM saved_positions ORDER BY position;
+SELECT position, count(*) AS records FROM saved_positions
+GROUP BY position ORDER BY position;
+```
+
+用 `UNION` 合并查询时，相同位置只返回一次。想保留每条记录，可以用 `UNION ALL`。[测试报告](test-report.md#wal-position-grouping-20261127)
+
 ### 配置归档
 
 `dbms.conf` 中设置 `archive_command`（单引号值,可含空格和 `=`）:

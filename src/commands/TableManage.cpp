@@ -1098,6 +1098,8 @@ std::string StorageEngine::groupingValueKey(const Column& column,
                                             const std::string& value,
                                             bool valueIsNull) {
     if (valueIsNull) return "N;";
+    if (!column.isArray && (column.dataType == "pg_lsn" || column.dataType == "pg_catalog.pg_lsn"))
+        return pg_lsn::groupingKey(value);
     const std::string key = canonicalColumnKeyValue(column, value);
     return "V" + std::to_string(key.size()) + ":" + key;
 }
@@ -41863,7 +41865,10 @@ std::vector<std::string> StorageEngine::query(
                     const bool resultIsNull = valueIsNull ||
                         (scol.generatedKind != 'v' && storedNull(mr.rid, sortIdx));
                     k.isNulls.push_back(resultIsNull);
-                    if (scol.dataType == "numeric") {
+                    if (!scol.isArray && scol.dataType == "pg_lsn") {
+                        k.vals.emplace_back("", resultIsNull ? 0 : pg_lsn::orderKey(val),
+                                            0.0, Date{}, Numeric{});
+                    } else if (scol.dataType == "numeric") {
                         k.vals.emplace_back(
                             "", 0, 0.0, Date{},
                             val.empty() ? Numeric{} : Numeric(val));
@@ -41941,7 +41946,7 @@ std::vector<std::string> StorageEngine::query(
                     greater = std::get<4>(b.vals[i]) < std::get<4>(a.vals[i]);
                 } else if (scol.dataType == "char" ||
                            scol.dataType == "uuid" ||
-                           scol.isVariableLength) {
+                           (scol.isVariableLength && (scol.dataType != "pg_lsn" || scol.isArray))) {
                     const int comparison = compareTextValues(
                         sortComparisonColumns[i], std::get<0>(a.vals[i]),
                         std::get<0>(b.vals[i]));
@@ -42334,9 +42339,10 @@ std::vector<std::string> StorageEngine::query(
                         mr.payload,tbl,idx,dbname,true,&valueIsNull,nullptr,generation);
                     const bool resultIsNull = valueIsNull ||
                         (tbl.cols[idx].generatedKind != 'v' && storedNull(mr.rid, idx));
-                    keyValues.push_back(
-                        resultIsNull ? std::string{} :
-                            canonicalColumnKeyValue(tbl.cols[idx], value));
+                    const auto& column = tbl.cols[idx];
+                    keyValues.push_back(resultIsNull ? std::string{} :
+                        !column.isArray && column.dataType == "pg_lsn"
+                            ? pg_lsn::groupingKey(value) : canonicalColumnKeyValue(column, value));
                     keyNulls.push_back(resultIsNull);
                 }
                 if (seen.emplace(

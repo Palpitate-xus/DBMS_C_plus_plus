@@ -45,6 +45,22 @@ inline int64_t orderKey(std::string_view text) {
         : static_cast<int64_t>(position - midpoint);
 }
 
+inline int compare(std::string_view left, std::string_view right) {
+    const auto a = require(left);
+    const auto b = require(right);
+    return (a > b) - (a < b);
+}
+
+inline std::string groupingKey(std::string_view text) {
+    const auto position = require(text);
+    // This tag introduces eight bytes, distinct from NULL and framed text.
+    // The key is used only in memory and never written to a legacy index.
+    std::string key(9, 'L');
+    for (size_t i = 0; i < 8; ++i)
+        key[1 + i] = static_cast<char>(static_cast<uint8_t>(position >> (56 - 8 * i)));
+    return key;
+}
+
 inline std::string format(uint64_t position) {
     char text[17];
     auto end = std::to_chars(text, text + 8, static_cast<uint32_t>(position >> 32), 16).ptr;

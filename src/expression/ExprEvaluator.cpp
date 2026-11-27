@@ -2641,11 +2641,8 @@ static int compareValuesImpl(const ExprValue& a, const ExprValue& b, bool equali
         return *left < *right ? -1 : 1;
     }
 
-    if (ta == "pg_lsn" && tb == "pg_lsn") {
-        const auto left = pg_lsn::require(a.value);
-        const auto right = pg_lsn::require(b.value);
-        return (left > right) - (left < right);
-    }
+    if (ta == "pg_lsn" && tb == "pg_lsn")
+        return pg_lsn::compare(a.value, b.value);
 
     if (isCanonicalByteaType(ta) || isCanonicalByteaType(tb)) {
         const ByteaValue left = parseByteaOrThrow(a);
@@ -6098,6 +6095,10 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         return ExprValue("tsvector",TsVectorValue::parse(v.value).toString(),false);
     }
     if (targetBase == "pg_lsn") return castPgLsn(v, sourceType);
+    if (sourceType == "pg_lsn" && targetBase == "text" && !v.isNull) {
+        if (const auto position = pg_lsn::parse(v.value))
+            return ExprValue(targetTypeName, pg_lsn::format(*position), false);
+    }
     if (targetBase=="jsonb") {
         const auto source=common_type_detail::canonical(sourceType);
         if (source!="unknown" && source!="json" && source!="jsonb" &&

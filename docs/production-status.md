@@ -6,13 +6,17 @@
 
 截至 2026-11-27，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-27 · 日志位置去重和分组
+
+相同的日志位置在普通 `DISTINCT`、`GROUP BY`、`UNION`、`INTERSECT` 和 `EXCEPT` 中可以合并。保留重复次数的集合查询仍按请求输出。客户端统一显示有效的日志位置。原有数据文件可以直接读取。[用法](MANUAL.md#按日志位置去重和统计) · [测试报告](test-report.md#wal-position-grouping-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-grouping-cost-20261127)
+
 ## 2026-11-27 · 按日志位置筛选
 
 普通查询可以按同一个日志位置查出不同写法的记录，也可以按位置大小筛选。遇到旧的文本索引时，数据库从可见行中核对数值。测试覆盖客户端二进制参数和旧库重启。日志位置的索引加速仍待实现。[用法](MANUAL.md#按日志位置查记录) · [测试报告](test-report.md#wal-position-filter-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-filter-cost-20261127)
 
 ## 2026-11-27 · 按日志位置排序
 
-普通表查询可用 `ORDER BY` 按日志位置的大小排序。分页和保留并列行也可使用这一顺序。升级可继续读取旧表和索引文件。去重和按索引顺序直接读取仍有差距。[用法](MANUAL.md#按日志位置排序) · [测试报告](test-report.md#wal-position-sort-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
+普通表查询可用 `ORDER BY` 按日志位置的大小排序。分页和保留并列行也可使用这一顺序。升级可继续读取旧表和索引文件。按数值索引顺序直接读取仍待补齐。[用法](MANUAL.md#按日志位置排序) · [测试报告](test-report.md#wal-position-sort-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
 
 ## 2026-11-27 · 自定义函数支持日志位置
 
