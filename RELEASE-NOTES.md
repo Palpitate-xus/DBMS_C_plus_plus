@@ -75,4 +75,4 @@ SQL 级为自有语法 `PREPARE name FROM 'sql'` + `?` + `EXECUTE name USING (va
 
 ## 完整变更
 
-见 `CHANGELOG.md`。
+见[历史发布记录](docs/archive/CHANGELOG.md)。

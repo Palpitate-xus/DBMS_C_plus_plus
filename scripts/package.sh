@@ -4,7 +4,7 @@
 # Guarantees before packing:
 #   1. CMakeLists.txt project VERSION  == src/common/version.h
 #      DBMS_VERSION_STRING
-#   2. CHANGELOG.md carries a matching "## [<version>] - <date>" section
+#   2. The release archive carries a matching "## [<version>] - <date>" section
 #   3. the worktree is clean (packed content == committed content)
 #
 # Output: dist/dbms-<version>.tar.gz containing the source tree
@@ -43,8 +43,9 @@ if [ "$HEADER_COMPONENT_VERSION" != "$HEADER_VERSION" ]; then
 fi
 
 # --- 2. CHANGELOG section present -----------------------------------------
-if ! grep -q "^## \[$HEADER_VERSION\]" "$SRC_DIR/CHANGELOG.md"; then
-    echo "[package] FATAL: CHANGELOG.md has no '## [$HEADER_VERSION]' section" >&2
+RELEASE_CHANGELOG="$SRC_DIR/docs/archive/CHANGELOG.md"
+if ! grep -q "^## \[$HEADER_VERSION\]" "$RELEASE_CHANGELOG"; then
+    echo "[package] FATAL: docs/archive/CHANGELOG.md has no '## [$HEADER_VERSION]' section" >&2
     echo "[package]        document the release before packing it" >&2
     exit 1
 fi

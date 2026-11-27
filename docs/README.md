@@ -14,7 +14,7 @@
 
 - [SQL 命令参考](commandsList.md)
 - [解析器](../src/parser/README.md)、[执行器](../src/executor/README.md)、[系统目录](../src/catalog/README.md)、[复制模块](../src/replication/README.md)
-- [完整更新日志](../CHANGELOG.md)
+- [最近更新](../CHANGELOG.md)和[历史发布记录](archive/CHANGELOG.md)
 - 运行 `python3 scripts/check_docs.py` 检查文档。新增、移动或删除文档后，加上 `--update-inventory` 更新[文档清单](documentation-inventory.md)。
 
 ## 许可证与致谢

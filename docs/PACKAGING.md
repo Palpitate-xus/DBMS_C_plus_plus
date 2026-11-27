@@ -5,7 +5,7 @@
 `scripts/package.sh` 产出源码 tarball（`dist/dbms-<version>.tar.gz`），打包前三重一致性校验：
 
 1. `CMakeLists.txt` 的 `project(... VERSION x.y.z)` == `src/common/version.h` 的 `DBMS_VERSION_STRING`
-2. `CHANGELOG.md` 存在 `## [x.y.z]` 小节
+2. [历史发布记录](archive/CHANGELOG.md)中有对应版本的小节
 3. 工作树干净（tarball 由 `git archive HEAD` 生成，杜绝未跟踪文件泄漏）
 
 用户侧构建：

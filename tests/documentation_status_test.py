@@ -19,6 +19,7 @@ def main():
     readme = read("README.md")
     release_notes = read("RELEASE-NOTES.md")
     changelog = read("CHANGELOG.md")
+    changelog_archive = read("docs/archive/CHANGELOG.md")
     feature_gaps = read("docs/feature-gaps.md")
     production = read("docs/production-status.md")
 
@@ -40,7 +41,7 @@ def main():
     assert re.findall(r"\]\(([^)]+)\)", introduction[2]) == [
         "docs/MANUAL.md#1-快速开始", "docs/README.md",
     ]
-    assert "[完整更新日志](CHANGELOG.md)" in readme
+    assert "[查看更新日志](CHANGELOG.md)" in readme
 
     def cards(document):
         return re.findall(r"^<details>\n<summary>(.+)</summary>\n\n([^\n]+)",
@@ -49,23 +50,24 @@ def main():
     latest = cards(readme)
     assert len(latest) == 3, latest
     changelog_cards = cards(changelog)
-    assert changelog_cards[:3] == latest
-    assert [title for title, _ in changelog_cards[3:]] == ["更早的更新"]
+    assert changelog_cards == latest
     assert readme.count("<details") == readme.count("</details>") == 3
-    assert changelog.count("<details") == changelog.count("</details>") == 4
+    assert changelog.count("<details") == changelog.count("</details>") == 3
+    assert not re.search(r"^## ", changelog, re.MULTILINE)
+    assert "](docs/archive/CHANGELOG.md)" in changelog
     for stale_marker in (*canonical, "发行标识为 v", "当前状态（", "性能与并发硬化轮次",
                          "### 并发测试结果", "### 新增功能 (Phase"):
         assert stale_marker not in readme, "README retains %s" % stale_marker
     assert "历史发布快照" in release_notes
     assert "不是当前工作树" in release_notes
     assert "156 个 `*_test.cpp` 测试源" in release_notes
-    assert changelog.count("156 个 `*_test.cpp` 测试源") == 2
+    assert changelog_archive.count("156 个 `*_test.cpp` 测试源") == 2
     assert "历史专题清单" in feature_gaps
     assert "下文所有 PASS 数仅表示" in feature_gaps
     assert "历史证据" in production
     assert "ci.yml.disabled" in production
-    assert ("compare/v%s...HEAD" % version) in changelog
-    assert ("[%s]:" % version) in changelog
+    assert ("compare/v%s...HEAD" % version) in changelog_archive
+    assert ("[%s]:" % version) in changelog_archive
 
     active_workflows = [path for path in (REPO / ".github/workflows").glob("*")
                         if path.suffix in (".yml", ".yaml")]

@@ -17,7 +17,7 @@ def required_match(pattern, text, source):
 def main():
     cmake = (REPO / "CMakeLists.txt").read_text(encoding="utf-8")
     header = (REPO / "src/common/version.h").read_text(encoding="utf-8")
-    changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+    changelog = (REPO / "docs/archive/CHANGELOG.md").read_text(encoding="utf-8")
     package = (REPO / "scripts/package.sh").read_text(encoding="utf-8")
 
     cmake_version = required_match(

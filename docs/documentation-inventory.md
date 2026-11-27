@@ -603,7 +603,7 @@ python3 scripts/check_docs.py --update-inventory
 
 <!-- DOC_INVENTORY_START -->
 
-本次清单共 **754** 份 Markdown，其中 **722** 份问题与验证证据。
+本次清单共 **755** 份 Markdown，其中 **722** 份问题与验证证据。
 
 | 文档 | 分类 | 本地文件链接 |
 | --- | --- | --- |
@@ -614,6 +614,7 @@ python3 scripts/check_docs.py --update-inventory
 | [docs/PACKAGING.md](PACKAGING.md) | 使用/模块说明 | 通过 |
 | [docs/README.md](README.md) | 使用/模块说明 | 通过 |
 | [docs/all-gaps-todo.md](all-gaps-todo.md) | 历史计划与进度 | 通过 |
+| [docs/archive/CHANGELOG.md](archive/CHANGELOG.md) | 历史档案/发布快照 | 通过 |
 | [docs/archive/phase4-plan.md](archive/phase4-plan.md) | 历史档案/发布快照 | 通过 |
 | [docs/archive/postgresql-complete-gap-analysis.md](archive/postgresql-complete-gap-analysis.md) | 历史档案/发布快照 | 通过 |
 | [docs/code-review-2026-10-13.md](code-review-2026-10-13.md) | 文档与审查记录 | 通过 |
