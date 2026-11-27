@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -80,6 +81,42 @@ int main() {
               << ", with result " << withResult << std::endl;
     assert(withoutResult > 0 && withResult == withoutResult);
 
+    StorageEngine::SqlMutationCallbacks projection;
+    projection.updateColumnDemand = std::set<std::string>{"id", "n"};
+    std::vector<StorageEngine::UpdateRowImage> images;
+    size_t affected = 0;
+    externalFetches = 0;
+    countExternalFetches = true;
+    assert(engine.updateRows(database, table, {{"n", "2"}}, {"=id 1"}, nullptr, {}, {},
+                             &affected, &images, &projection) == DBStatus::OK);
+    countExternalFetches = false;
+    assert(affected == 1 && images.size() == 1 && externalFetches == 0);
+    assert(images[0].oldRow.at("id") == "1" && images[0].newRow.at("n") == "2");
+    assert(!images[0].oldRow.count("body") && !images[0].newRow.count("body"));
+    assert(!images[0].newRow.count("label") && !images[0].newRow.at("missing"));
+
+    projection.updateColumnDemand->insert("label");
+    images.clear();
+    externalFetches = 0;
+    countExternalFetches = true;
+    assert(engine.updateRows(database, table, {{"n", "2"}}, {"=id 1"}, nullptr, {}, {},
+                             &affected, &images, &projection) == DBStatus::OK);
+    countExternalFetches = false;
+    assert(affected == 1 && images.size() == 1 && externalFetches > 0 && externalFetches < withResult);
+    assert(images[0].oldRow.at("label") == label && images[0].newRow.at("label") == label);
+    assert(!images[0].newRow.count("body"));
+
+    assert(engine.beginTransaction(database) == DBStatus::OK);
+    assert(engine.savepoint("before_counter") == DBStatus::OK);
+    assert(engine.updateRows(database, table, {{"n", "8"}}, {"=id 1"}, nullptr, {}, {},
+                             &affected, nullptr, &projection) == DBStatus::OK);
+    assert(engine.rollbackToSavepoint("before_counter") == DBStatus::OK);
+    assert(engine.commitTransaction() == DBStatus::OK);
+    images.clear();
+    assert(engine.updateRows(database, table, {{"n", "2"}}, {"=id 1"}, nullptr, {}, {},
+                             &affected, &images) == DBStatus::OK);
+    assert(images.size() == 1 && images[0].oldRow == expected && images[0].newRow == expected);
+
     const auto replacement = payload(2701);
     returned.clear();
     assert(engine.updateRows(database, table, {{"body", replacement}, {"missing", ""}},
@@ -100,7 +137,8 @@ int main() {
         ++triggerCalls;
         return false;
     });
-    assert(engine.updateRows(database, table, {{"n", "3"}}, {"=id 1"}) == DBStatus::OK);
+    assert(engine.updateRows(database, table, {{"n", "3"}}, {"=id 1"}, nullptr, {}, {},
+                             &affected, nullptr, &projection) == DBStatus::OK);
     assert(triggerCalls == 1);
     engine.setTriggerExecutor({});
     assert(engine.dropDatabase(database) == DBStatus::OK);

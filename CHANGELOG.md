@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>只改计数时，可以跳过长正文</summary>
+
+例如给文章的阅读量加一，只取回新计数，数据库可以直接沿用原来保存的正文。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#更新) · [测试报告](docs/test-report.md#projected-update-toast-20261127) · [性能报告](docs/performance-report-2026-10-30.md#projected-update-toast-cost-20261127)
+
+</details>
+
+<details>
 <summary>读取长正文时，少做重复工作</summary>
 
 长正文会分成小块保存。寻找这些小块时，数据库可以直接使用已经读到的索引数据。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>只改阅读量时，长正文不用重写</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 只改阅读量时，长正文不用重写
 
 例如，给文章的阅读量加一时，数据库可以保留原来的正文，减少写入的数据量。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#更新) · [测试报告](docs/test-report.md#toast-update-reuse-20261127) · [性能报告](docs/performance-report-2026-10-30.md#toast-update-reuse-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#更新) · [测试报告](docs/test-report.md#toast-update-reuse-20261127) · [性能报告](docs/performance-report-2026-10-30.md#toast-update-reuse-cost-20261127)
 
 ## 2026-11-27 · 一列可以存下更多日期或数值区间
 

@@ -2892,7 +2892,8 @@ public:
         }
     }
 
-    bool publish(const std::vector<ReturningRowImage>& rows, const std::string& command) {
+    bool publish(const std::vector<ReturningRowImage>& rows, const std::string& command,
+                 const std::set<std::string>* columnDemand = nullptr) {
         // Publish only the complete result. An exception leaves no partially
         // available rows and is handled by the caller's statement savepoint.
         g_lastDmlResult = {};
@@ -2920,6 +2921,10 @@ public:
                     const auto& column=source.columns[ordinal];
                     if(source.generatedRelation && execution_.generatedSourceRead(source.ordinal,ordinal)){cells.emplace_back();continue;}
                     const auto found = values.find(column.name);
+                    if (found == values.end() && columnDemand && !columnDemand->count(column.name)) {
+                        cells.emplace_back(column.type, std::string{}, true);
+                        continue;
+                    }
                     if ((source.generatedRelation?present:!values.empty()) && found == values.end())
                         throw DbError("XX000", "RETURNING row image lost a bound column");
                     const bool isNull = found == values.end() || !found->second;
@@ -3021,6 +3026,61 @@ bool referencesColumn(const Expr* expr) {
         }
     }
     return false;
+}
+
+// Collect only expressions whose row accesses are explicit. Unknown syntax
+// and whole-row values keep the ordinary full-row contract.
+static bool collectUpdateColumnDemand(const Expr* expression,
+                                      const TableSchema& table,
+                                      std::set<std::string>& columns) {
+    if (!expression || expression->preparedSubquery) return false;
+    if (const auto* column = dynamic_cast<const ColumnRefExpr*>(expression)) {
+        const auto& name = column->column;
+        if (name == "*" || column->generatedRead || !column->binding)
+            return false;
+        const auto& binding = *column->binding;
+        if (binding.scopeDepth || binding.mergedUsing || binding.columnOrdinal >= table.len() ||
+            table.cols[binding.columnOrdinal].dataName != name) return false;
+        columns.insert(name);
+        return true;
+    }
+    if (const auto* literal = dynamic_cast<const LiteralExpr*>(expression))
+        return literal->value != "*" && !literal->arraySubquery;
+    if (dynamic_cast<const ParameterExpr*>(expression)) return true;
+    if (const auto* cast = dynamic_cast<const CastExpr*>(expression))
+        return collectUpdateColumnDemand(cast->operand.get(), table, columns);
+    if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression)) {
+        static const std::set<std::string> supported = {"+", "-", "not", "is null", "is not null"};
+        return supported.count(lower(unary->op)) &&
+            collectUpdateColumnDemand(unary->operand.get(), table, columns);
+    }
+    if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression)) {
+        static const std::set<std::string> supported = {
+            "+", "-", "*", "/", "%", "=", "<>", "!=", "<", ">", "<=", ">=", "and", "or"
+        };
+        return !binary->rowComparison && supported.count(lower(binary->op)) &&
+            collectUpdateColumnDemand(binary->left.get(), table, columns) &&
+            collectUpdateColumnDemand(binary->right.get(), table, columns);
+    }
+    return false;
+}
+
+static std::optional<std::set<std::string>> updateColumnDemand(
+        const UpdateStmt& statement, const TableSchema& table) {
+    if (!table.hasVariableLength() || std::any_of(table.cols.begin(), table.cols.end(),
+            [](const Column& column) { return column.generatedKind || !column.generatedExpr.empty(); }))
+        return std::nullopt;
+    std::set<std::string> columns;
+    for (const auto& [name, expression] : statement.setClauses) {
+        if (!collectUpdateColumnDemand(expression.get(), table, columns)) return std::nullopt;
+        columns.insert(identifier(name));
+    }
+    if (statement.whereClause &&
+        !collectUpdateColumnDemand(statement.whereClause.get(), table, columns)) return std::nullopt;
+    for (const auto& item : statement.returning) {
+        if (!collectUpdateColumnDemand(item.expr.get(), table, columns)) return std::nullopt;
+    }
+    return columns;
 }
 
 bool usesReturningRowImage(const Expr* expr,
@@ -4812,6 +4872,11 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
         if (item.expr && !isStarProjection(item.expr.get()))
             execution.prepareExpression(item.expr.get());
     }
+    StorageEngine::SqlMutationCallbacks callbacks;
+    callbacks.recheckOnConcurrentUpdate = true;
+    if (arrayDomainTargets.empty() && table.partitionType == TableSchema::PartitionType::None)
+        callbacks.updateColumnDemand = updateColumnDemand(*update, table);
+    const auto* columnDemand = callbacks.updateColumnDemand ? &*callbacks.updateColumnDemand : nullptr;
     std::optional<CatalogManager::MetadataSnapshot> oldReferenceCatalog;
     const auto context = [&](const SqlRow& oldValues, bool retainAssignedArrays) {
         RowContext row = execution.context();
@@ -4821,6 +4886,10 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
         for (const auto& column : descriptor) {
             const auto found = oldValues.find(column.name);
             if(execution.generatedSourceRead(targetOrdinal,cells.size())){cells.emplace_back();continue;}
+            if (found == oldValues.end() && columnDemand && !columnDemand->count(column.name)) {
+                cells.emplace_back(column.type, std::string{}, true);
+                continue;
+            }
             if (found == oldValues.end())
                 throw DbError("XX000", "UPDATE OLD row has an absent bound column");
             cells.emplace_back(column.type, found->second.value_or(""), !found->second);
@@ -4869,8 +4938,6 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
         return true;
     };
     StorageEngine::SqlUpdateResolver resolver;
-    StorageEngine::SqlMutationCallbacks callbacks;
-    callbacks.recheckOnConcurrentUpdate = true;
     if (arrayDomainTargets.empty()) {
         resolver = [&](const SqlRow& oldValues, SqlRow& updates) {
             return resolveAssignments(oldValues, updates, nullptr);
@@ -4914,7 +4981,7 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
             throw DbError(sqlstateForDBStatus(status), "UPDATE failed");
     }
     if (!stmt.returning.empty() &&
-        !returningExecution.publish(updatedReturningImages(images,&virtualRows), "UPDATE")) return true;
+        !returningExecution.publish(updatedReturningImages(images,&virtualRows), "UPDATE", columnDemand)) return true;
     if (!statementScope.finish()) {
         clearLastDmlResult();
         throw DbError("58030", "UPDATE transaction finish failed");
@@ -6930,7 +6997,8 @@ class BoundDmlExecution {
     }
     RowContext context(const SqlRow& values,const RowContext* source=nullptr,
                        bool captureReturningArrays=false,
-                       const StorageEngine::OwningSqlRow* generated=nullptr,bool present=true) const {
+                       const StorageEngine::OwningSqlRow* generated=nullptr,bool present=true,
+                       const std::set<std::string>* columnDemand=nullptr) const {
         auto row=source?*source:execution_->context();
         if (projectsComputedTarget_) {
             viewOldExpressions_->attach(row, target_->ordinal, viewProjectionCount_, projectViewInputs(values));
@@ -6942,6 +7010,10 @@ class BoundDmlExecution {
             const auto position=cells.size();
             const auto& stored=physicalColumn(position);
             const auto found=values.find(stored.dataName);
+            if (found==values.end() && columnDemand && !columnDemand->count(stored.dataName)) {
+                cells.emplace_back(column.type, std::string{}, true);
+                continue;
+            }
             if(found==values.end())throw DbError("XX000","DML row has no bound target column: "+column.name);
             cells.push_back(readPhysicalCell(stored, column, found->second, captureReturningArrays));
         }
@@ -6956,7 +7028,8 @@ class BoundDmlExecution {
         const auto* column=dynamic_cast<const ColumnRefExpr*>(value);
         return isStarProjection(value) || (column && column->column=="*");
     }
-    RowContext returningContext(const ReturningRowImage& image,const RowContext* source=nullptr) const {
+    RowContext returningContext(const ReturningRowImage& image,const RowContext* source=nullptr,
+                                const std::set<std::string>* columnDemand=nullptr) const {
         const bool captureArrays=typedResultCaptureRequested();
         if (viewReturningExpressions_) {
             auto row = source ? *source : execution_->context();
@@ -6976,7 +7049,8 @@ class BoundDmlExecution {
             return row;
         }
         auto row=context(returningSourceRow(image,ReturningProjection::Source::Default),source,captureArrays,
-            returningGeneratedValues(image,ReturningProjection::Source::Default),returningSourcePresent(image,ReturningProjection::Source::Default));
+            returningGeneratedValues(image,ReturningProjection::Source::Default),
+            returningSourcePresent(image,ReturningProjection::Source::Default),columnDemand);
         for(const auto& channel:transitionSources_) {
             const auto& source=*channel.first;
             const auto& values=returningSourceRow(image,channel.second);
@@ -6985,6 +7059,10 @@ class BoundDmlExecution {
                 if(source.generatedRelation && execution_->generatedSourceRead(source.ordinal,cells.size())){cells.emplace_back();continue;}
                 const auto& stored=physicalColumn(cells.size());
                 const auto found=values.find(stored.dataName);
+                if (found==values.end() && columnDemand && !columnDemand->count(stored.dataName)) {
+                    cells.emplace_back(column.type, std::string{}, true);
+                    continue;
+                }
                 // A missing row version is a whole typed NULL row (INSERT
                 // OLD / DELETE NEW), not a guessed textual NULL sentinel.
                 if((source.generatedRelation?returningSourcePresent(image,channel.second):!values.empty()) && found==values.end())
@@ -7016,10 +7094,11 @@ class BoundDmlExecution {
         }
         return row;
     }
-    bool matches(const Expr* where,const SqlRow& values) const {
+    bool matches(const Expr* where,const SqlRow& values,
+                 const std::set<std::string>* columnDemand=nullptr) const {
         if(!matchesView(values))return false;
         if(!where)return true;
-        const auto value=execution_->evaluate(where,context(values));
+        const auto value=execution_->evaluate(where,context(values,nullptr,false,nullptr,true,columnDemand));
         return !value.isNull && value.asBool();
     }
     std::vector<std::string> integerEqualityCandidates(const Expr* where) const {
@@ -7079,7 +7158,8 @@ class BoundDmlExecution {
         return std::move(conditions.front());
     }
     DmlResult result(const std::vector<ReturningRowImage>& rows,const std::string& command,size_t count,
-                     const std::vector<RowContext>* sources=nullptr) {
+                     const std::vector<RowContext>* sources=nullptr,
+                     const std::set<std::string>* columnDemand=nullptr) {
         DmlResult output;output.available=true;
         output.commandTag=command=="INSERT"?"INSERT 0 "+std::to_string(count):command+" "+std::to_string(count);
         if (returning_->empty()) {
@@ -7101,7 +7181,7 @@ class BoundDmlExecution {
         }
         if(sources && sources->size()!=rows.size())throw DbError("XX000","mutation images lost their physical source provenance");
         for(size_t rowIndex=0;rowIndex<rows.size();++rowIndex) {
-            auto row=returningContext(rows[rowIndex],sources?&sources->at(rowIndex):nullptr);std::vector<ExprValue> values;
+            auto row=returningContext(rows[rowIndex],sources?&sources->at(rowIndex):nullptr,columnDemand);std::vector<ExprValue> values;
             for(const auto& item:*returning_) {
                 if(returningStar(item.expr.get())) {
                     for(const auto& cell:returningStarCells_.at(item.expr.get()))
@@ -7521,10 +7601,15 @@ private:
         callbacks.recheckOnConcurrentUpdate = true;
         callbacks.checkNewRow = viewRowCheck_;
         if(auto* update=dynamic_cast<UpdateStmt*>(statement_)) {
+            if (!viewSource_) callbacks.updateColumnDemand = updateColumnDemand(*update, table_);
+            const auto* columnDemand = callbacks.updateColumnDemand ? &*callbacks.updateColumnDemand : nullptr;
             std::vector<StorageEngine::UpdateRowImage> changes;
-            const auto matcher=[&](const SqlRow& old){return matches(update->whereClause.get(),old);};
+            StorageEngine::SqlUpdateMatcher matcher;
+            if (update->whereClause || !viewFilters_.empty()) {
+                matcher = [&](const SqlRow& old) { return matches(update->whereClause.get(), old, columnDemand); };
+            }
             const auto resolver=[&](const SqlRow& old,SqlRow& values) {
-                const auto row=context(old);
+                const auto row=context(old,nullptr,false,nullptr,true,columnDemand);
                 for(size_t i = 0; i < updateColumns_.size(); ++i) {
                     const auto value=execution_->evaluate(update->setClauses[i].second.get(),row);
                     values[updateColumns_[i]]=value.isNull?SqlCell{}:SqlCell{stored_regtype_detail::storageText(value)};
@@ -7534,7 +7619,7 @@ private:
             const auto status=g_engine.updateRows(session_.currentDB,physical_,{}, integerEqualityCandidates(update->whereClause.get()),returning_->empty()?nullptr:&images,
                 resolver,matcher,&count,returning_->empty()?nullptr:&changes,&callbacks,virtualRows.output(),true);
             if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH UPDATE failed");
-            return result(updatedReturningImages(changes,&virtualRows),"UPDATE",count);
+            return result(updatedReturningImages(changes,&virtualRows),"UPDATE",count,nullptr,columnDemand);
         }
         auto* remove=static_cast<DeleteStmt*>(statement_);
         StorageEngine::SqlDeleteMatcher matcher;

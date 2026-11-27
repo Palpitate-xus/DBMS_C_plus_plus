@@ -35830,12 +35830,14 @@ static IntegerHeapCollection collectIntegerHeapTargets(
 static StorageEngine::SqlRow mutationMatchRow(
         StorageEngine& engine, const std::string& dbname,
         const TableSchema& table, const std::string& row,
-        const std::vector<bool>& nullColumns, bool deferVirtualInputs) {
+        const std::vector<bool>& nullColumns, bool deferVirtualInputs,
+        const std::set<std::string>* columnDemand = nullptr) {
     BufferedNullRowBinding nullBinding(table, nullColumns);
     StorageEngine::SqlRow values;
     for (size_t i = 0; i < table.len(); ++i) {
         const auto& column = table.cols[i];
         if (deferVirtualInputs && column.generatedKind == 'v') continue;
+        if (columnDemand && !columnDemand->count(column.dataName)) continue;
         if (column.generatedKind != 'v' && column.isNull && nullColumns[i]) {
             values[column.dataName] = std::nullopt;
         } else {
@@ -35958,7 +35960,8 @@ static DBStatus lockMutationTargets(
         bool snapshotCandidates, bool mayRecheck, const std::vector<std::string>& conditions,
         const StorageEngine::SqlUpdateMatcher& matcher,
         const StorageEngine::SqlMutationCallbacks* callbacks, bool deferVirtualInputs,
-        std::set<int64_t>& targets, const std::string* rowLockRelation = nullptr) {
+        std::set<int64_t>& targets, const std::string* rowLockRelation = nullptr,
+        const std::set<std::string>* columnDemand = nullptr) {
     if (targets.empty()) return DBStatus::OK;
     if (!allocator) return DBStatus::IO_ERROR;
     const auto isolation = engine.getIsolationLevel();
@@ -36023,7 +36026,8 @@ static DBStatus lockMutationTargets(
             })) continue;
             if (recheckMatcher || recheckJoin) {
                 const auto values = mutationMatchRow(engine, dbname, table,
-                                                     row, nullColumns, deferVirtualInputs);
+                                                     row, nullColumns, deferVirtualInputs,
+                                                     recheckJoin ? nullptr : columnDemand);
                 if (recheckMatcher && !matcher(values)) continue;
                 if (recheckJoin && !callbacks->recheckJoinedTarget(originalRid, rid, values)) continue;
             }
@@ -37781,6 +37785,29 @@ DBStatus StorageEngine::updateRows(
     return commitStatus;
 }
 
+static bool canCarryUntouchedUpdateFields(const TableSchema& table) {
+    return table.formatVersion == DATA_FILE_FORMAT_VERSION &&
+        table.partitionType == TableSchema::PartitionType::None &&
+        !table.rowLevelSecurity && table.fks.empty() && table.additionalCheckConstraints.empty() &&
+        std::none_of(table.cols.begin(), table.cols.end(), [](const Column& column) {
+            return column.generatedKind || !column.generatedExpr.empty() ||
+                !column.domainName.empty() || !column.checkExpr.empty();
+        });
+}
+
+static bool sameUpdateFieldLayout(const TableSchema& planned, const TableSchema& locked) {
+    return planned.physicalRelationId == locked.physicalRelationId &&
+        planned.pkColIndices == locked.pkColIndices && planned.uniqueConstraints == locked.uniqueConstraints &&
+        std::equal(planned.cols.begin(), planned.cols.end(), locked.cols.begin(), locked.cols.end(),
+            [](const Column& old, const Column& current) {
+                return old.dataName == current.dataName && old.dataType == current.dataType &&
+                    old.dsize == current.dsize && old.typeMod == current.typeMod &&
+                    old.isVariableLength == current.isVariableLength && old.isNull == current.isNull &&
+                    old.isArray == current.isArray && old.isPrimaryKey == current.isPrimaryKey &&
+                    old.isUnique == current.isUnique;
+            });
+}
+
 DBStatus StorageEngine::updateInternal(
     const std::string& dbname, const std::string& tablename,
     const std::map<std::string, std::string>& updates,
@@ -38184,6 +38211,11 @@ DBStatus StorageEngine::updateInternal(
 
     const bool enforceRls = exactRids == nullptr &&
         shouldEnforceRLS(tbl, StorageEngine::getRLSUser());
+    const auto* columnDemand = mutationCallbacks && mutationCallbacks->updateColumnDemand &&
+        !mutationCallbacks->matches && !mutationCallbacks->recheckJoinedTarget &&
+        !mutationCallbacks->resolve && !mutationCallbacks->resolveArrayDomains &&
+        !mutationCallbacks->observed && !mutationCallbacks->checkNewRow
+        ? &*mutationCallbacks->updateColumnDemand : nullptr;
     std::set<int64_t> matchIds;
     bool scanFailed = false;
     if (exactRids) {
@@ -38245,7 +38277,7 @@ DBStatus StorageEngine::updateInternal(
                 return DBStatus::IO_ERROR;
             }
             const SqlRow rowValues = mutationMatchRow(
-                *this, dbname, tbl, row, nullColumns, deferVirtualInputs);
+                *this, dbname, tbl, row, nullColumns, deferVirtualInputs, columnDemand);
             if (mutationCallbacks && mutationCallbacks->matches
                     ? mutationCallbacks->matches(rid, rowValues)
                     : updateMatcher(rowValues)) filteredIds.insert(rid);
@@ -38259,7 +38291,7 @@ DBStatus StorageEngine::updateInternal(
         : !updateMatcher);
     const DBStatus lockStatus = lockMutationTargets(
         *this, dbname, tablename, tbl, pa, context.readView, !exactRids, mayRecheck,
-        conditions, updateMatcher, mutationCallbacks, deferVirtualInputs, matchIds);
+        conditions, updateMatcher, mutationCallbacks, deferVirtualInputs, matchIds, nullptr, columnDemand);
     if (lockStatus != DBStatus::OK) {
         if (lockStatus == DBStatus::LOCK_CONFLICT || lockStatus == DBStatus::DEADLOCK_DETECTED) {
             // Preserve a user savepoint. Otherwise release all locks so a
@@ -38301,19 +38333,43 @@ DBStatus StorageEngine::updateInternal(
     auto hashIndexedCols = getHashIndexedColumns(dbname, tablename);
     const auto secondaryIndexMetadata = getIndexMetadata(dbname, tablename);
     const auto compositeIndexMetadata = getCompositeIndexes(dbname, tablename);
+    const auto beforeUpdateTriggers = filterTriggers(operationTriggers, tablename, "before", "update");
     const auto afterUpdateTriggers = filterTriggers(operationTriggers, tablename, "after", "update");
     const bool captureTriggerRows = std::any_of(
         afterUpdateTriggers.begin(), afterUpdateTriggers.end(),
         [](const Trigger& trigger) { return trigger.forEachRow; });
     bool fullGeneratedRow=!deferVirtualInputs || enforceRls;
-    fullGeneratedRow=fullGeneratedRow || !filterTriggers(operationTriggers,tablename,"before","update").empty() ||
-        !afterUpdateTriggers.empty();
+    fullGeneratedRow=fullGeneratedRow || !beforeUpdateTriggers.empty() || !afterUpdateTriggers.empty();
     for(const auto& metadata:secondaryIndexMetadata)fullGeneratedRow=fullGeneratedRow||secondaryMayReadVirtual(metadata,tbl);
     for(const auto& metadata:compositeIndexMetadata)fullGeneratedRow=fullGeneratedRow||compositeMayReadVirtual(metadata,tbl);
     for(const auto& name:hashIndexedCols)fullGeneratedRow=fullGeneratedRow||indexColumnIsVirtual(name,tbl);
     for(const auto& name:getBloomIndexedColumns(dbname,tablename))fullGeneratedRow=fullGeneratedRow||indexColumnIsVirtual(name,tbl);
     for(size_t i=0;i<tbl.len();++i)if(tbl.cols[i].generatedKind=='v' && (tbl.cols[i].isPrimaryKey || tbl.cols[i].isUnique))fullGeneratedRow=true;
     for(const auto& key:tbl.uniqueConstraints)for(const auto i:key)if(i<tbl.len() && tbl.cols[i].generatedKind=='v')fullGeneratedRow=true;
+
+    std::vector<size_t> carryColumns;
+    if (columnDemand && !exactRids && !owningRows && !captureLogicalUpdate &&
+        beforeUpdateTriggers.empty() && afterUpdateTriggers.empty() &&
+        context.inTransaction && dbname == context.txnDB && canCarryUntouchedUpdateFields(tbl) &&
+        secondaryIndexMetadata.empty() && compositeIndexMetadata.empty() && hashIndexedCols.empty()) {
+        std::set<size_t> keyColumns(tbl.pkColIndices.begin(), tbl.pkColIndices.end());
+        for (const auto& key : tbl.uniqueConstraints) keyColumns.insert(key.begin(), key.end());
+        for (size_t i = 0; i < tbl.len(); ++i) {
+            const auto& col = tbl.cols[i];
+            if (col.isVariableLength && col.dataType == "text" && !col.isArray && col.typeMod == -1 &&
+                !col.isPrimaryKey && !col.isUnique && !keyColumns.count(i) &&
+                !columnDemand->count(col.dataName) && !colUpdates.count(i)) carryColumns.push_back(i);
+        }
+        if (!carryColumns.empty()) {
+            const auto locked = getTableSchema(dbname, tablename);
+            bool hasSpecializedIndex = false;
+            visitSpecializedIndexColumns(*this, dbname, relationDir(dbname, tbl), tablename,
+                [&](size_t, std::string_view) { hasSpecializedIndex = true; });
+            if (!canCarryUntouchedUpdateFields(locked) || !sameUpdateFieldLayout(tbl, locked) ||
+                hasSpecializedIndex || !getBloomIndexedColumns(dbname, tablename).empty() ||
+                !getExclusionConstraints(dbname, tablename).empty()) carryColumns.clear();
+        }
+    }
 
     // For each matching row, read old data, update, write back, update indexes
     // Pre-update row images keyed by rid: AFTER UPDATE triggers expose OLD
@@ -38337,9 +38393,23 @@ DBStatus StorageEngine::updateInternal(
             return DBStatus::IO_ERROR;
         }
 
+        // Preserve only markers taken from the locked predecessor's compact
+        // tuple. Keep them outside logical row maps and callback results.
+        std::map<size_t, std::string> carriedToast;
+        std::vector<bool> projectedColumns;
+        for (const size_t i : carryColumns) {
+            if (i >= oldNullColumns.size() || oldNullColumns[i]) continue;
+            auto marker = extractColumnValueStatic(row, tbl, i);
+            uint64_t toastId = 0;
+            if (!parseToastMarker(marker, toastId)) continue;
+            if (projectedColumns.empty()) projectedColumns.resize(tbl.len(), true);
+            projectedColumns[i] = false;
+            carriedToast.emplace(i, std::move(marker));
+        }
         bool resolvedOldRowOk = false;
-        const std::string resolvedOldRow = resolveToastValues(
-            dbname, tablename, row, tbl, &resolvedOldRowOk);
+        const auto expandedOldRow = expandToastRow(dbname, tablename, row, tbl,
+                                                   &resolvedOldRowOk, projectedColumns);
+        const auto& resolvedOldRow = expandedOldRow ? *expandedOldRow : row;
         if (!resolvedOldRowOk) {
             lockManager_.unlock(tablename);
             return DBStatus::CORRUPTED_DATA;
@@ -38348,6 +38418,7 @@ DBStatus StorageEngine::updateInternal(
         std::fill(oldVirtualNulls.begin(), oldVirtualNulls.end(), false);
         std::shared_ptr<OwningRowImage> owning;
         for (size_t i = 0; i < tbl.len(); ++i) {
+            if (!projectedColumns.empty() && !projectedColumns[i]) continue;
             if(!fullGeneratedRow && tbl.cols[i].generatedKind=='v')continue;
             BufferedNullRowBinding binding(tbl, oldNullColumns);
             if (tbl.cols[i].generatedKind != 'v' &&
@@ -38398,6 +38469,7 @@ DBStatus StorageEngine::updateInternal(
         if (typedResolver || updateResolver || (mutationCallbacks && mutationCallbacks->resolve)) {
             SqlRow resolverValues;
             for (size_t i = 0; i < tbl.len(); ++i) {
+                if (!projectedColumns.empty() && !projectedColumns[i]) continue;
                 if(deferVirtualInputs && tbl.cols[i].generatedKind=='v')continue;
                 if ((tbl.cols[i].generatedKind=='v' && oldVirtualNulls[i]) ||
                     (tbl.cols[i].generatedKind!='v' && i<oldNullColumns.size() && oldNullColumns[i])) {
@@ -38436,6 +38508,10 @@ DBStatus StorageEngine::updateInternal(
         std::set<size_t> assignedColumnIndices;
         std::set<size_t> assignedNullColumnIndices;
         for (const auto& kv : colUpdates) {
+            if (!projectedColumns.empty() && !projectedColumns[kv.first]) {
+                lockManager_.unlock(tablename);
+                return DBStatus::INVALID_VALUE;
+            }
             const bool assignsNull =
                 colUpdateNullColumns.count(kv.first) != 0;
             rowValues[tbl.cols[kv.first].dataName] =
@@ -38493,8 +38569,6 @@ DBStatus StorageEngine::updateInternal(
                     ? assignedNullColumnIndices.count(i) != 0 : wasNull;
                 if (isNull) newTriggerNulls.insert(tbl.cols[i].dataName);
             }
-            auto beforeUpdateTriggers = filterTriggers(
-                operationTriggers, tablename, "before", "update");
             // BEFORE triggers must see the logical OLD image, never the
             // physical TOAST reference stored in the heap tuple.
             const std::map<std::string, std::string>& oldRowValues =
@@ -39891,6 +39965,12 @@ DBStatus StorageEngine::updateInternal(
             const size_t toastCutoff = toastThreshold(tbl.formatVersion);
             for (size_t i = 0; i < tbl.len(); ++i) {
                 const auto& col = tbl.cols[i];
+                if (auto carried = carriedToast.find(i); carried != carriedToast.end()) {
+                    storedRowValues.emplace(col.dataName, std::move(carried->second));
+                    if (retainedToast.empty()) retainedToast.resize(tbl.len(), false);
+                    retainedToast[i] = true;
+                    continue;
+                }
                 const auto next = rowValues.find(col.dataName);
                 if (next == rowValues.end()) continue;
                 uint64_t inputMarker = 0;
@@ -40642,6 +40722,7 @@ DBStatus StorageEngine::updateInternal(
             SqlRow oldValues;
             SqlRow newValues;
             for (size_t i = 0; i < tbl.len(); ++i) {
+                if (!projectedColumns.empty() && !projectedColumns[i]) continue;
                 if(deferVirtualInputs && tbl.cols[i].generatedKind=='v')continue;
                 if (captureOld) {
                     if ((tbl.cols[i].generatedKind=='v' && oldVirtualNulls[i]) ||

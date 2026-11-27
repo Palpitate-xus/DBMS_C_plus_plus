@@ -756,6 +756,10 @@ public:
         std::optional<IntegerHeapEqualityCandidate> integerHeapEquality;
         SqlNewRowCheck checkNewRow;
         std::optional<IntegerPrimaryKeyMutationRange> integerPrimaryKeyRange;
+        // A bound ordinary UPDATE supplies every column named by its
+        // assignments, predicate and result. Its callbacks and result
+        // consumer accept sparse rows and cannot inspect any other column.
+        std::optional<std::set<std::string>> updateColumnDemand;
     };
 
     using UpdateResolver = std::function<bool(

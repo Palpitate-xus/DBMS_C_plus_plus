@@ -7,6 +7,7 @@
 #include <cassert>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -106,7 +107,10 @@ int main() {
     assert(g_engine.insertRow(db,"tuples",unchangedLarge)==DBStatus::OK);
     acknowledge(oneChange());
     std::vector<SqlRow> returned;
-    assert(g_engine.updateRows(db,"tuples",{{"b","second"}},{"=id 80"},&returned)==DBStatus::OK);
+    StorageEngine::SqlMutationCallbacks projection;
+    projection.updateColumnDemand = std::set<std::string>{"id", "b"};
+    assert(g_engine.updateRows(db,"tuples",{{"b","second"}},{"=id 80"},&returned,
+                               {},{},nullptr,nullptr,&projection)==DBStatus::OK);
     const auto retained = oneChange();
     const std::string unchangedText = "\"" + large + "\",";
     check(retained.changes[0].oldRow == expected(80, unchangedText + "\"first\"") &&

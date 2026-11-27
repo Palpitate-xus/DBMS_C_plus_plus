@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 更新只读取需要的大字段
+
+普通堆表的更新可从同一列的旧行沿用未使用的页外 `text`。筛选、赋值和 `RETURNING` 的列引用按绑定的列名确定，参数化语句也可使用此路径。含 CHECK、外键、生成列、额外索引、触发器、行安全策略或逻辑发布的表继续按原语义读取行值。`DML-03`、`STO-06` 和 `TXN-05` 仍为部分实现。其他页外类型与更复杂的表达式仍需扩展。 [测试报告](test-report.md#projected-update-toast-20261127) · [性能报告](performance-report-2026-10-30.md#projected-update-toast-cost-20261127)
+
 ## 2026-11-27 · B 树查找复用缓存节点
 
 点查、按同一键取多条结果和范围遍历可以复用已验证的节点。插入和删除只修改私有副本，索引页布局、校验和查找规则沿用原实现。`IDX-03` 和 `STO-06` 仍为部分实现。B 树去重、页回收和更新时按列读取外部值仍有差距。 [测试报告](test-report.md#btree-shared-nodes-20261127) · [性能报告](performance-report-2026-10-30.md#btree-shared-node-cost-20261127)

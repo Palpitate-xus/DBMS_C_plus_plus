@@ -6,6 +6,10 @@
 
 截至 2026-11-27，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-27 · 只改计数时，可以跳过长正文
+
+普通表更新只使用计数等字段时，可以直接沿用未使用的页外正文引用。客户端参数、更新前后结果、并发修改、保存点和强制重启均有验证。 [测试报告](test-report.md#projected-update-toast-20261127) · [性能报告](performance-report-2026-10-30.md#projected-update-toast-cost-20261127)
+
 ## 2026-11-27 · B 树查找复用缓存节点
 
 查找索引和分块读取长字段时，可以使用已经加载的索引数据。专项覆盖缓存淘汰、并发读写、已有索引、损坏检测和重启恢复。完整 SQL 的耗时变化见报告。 [测试报告](test-report.md#btree-shared-nodes-20261127) · [性能报告](performance-report-2026-10-30.md#btree-shared-node-cost-20261127)

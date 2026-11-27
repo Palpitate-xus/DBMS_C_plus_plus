@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 更新只读取需要的大字段
+
+PostgreSQL 保存未更改字段的页外引用，更新其他列时可以省去读取和写入页外数据的开销。SQLite 记录更新涉及哪些列，再根据外键和触发器加载它们需要的旧值，并准备新的行记录。DuckDB 可以对指定的列进行更新，在涉及索引的情况下重新插入行。 [PostgreSQL TOAST](https://www.postgresql.org/docs/18/storage-toast.html) · [SQLite 更新代码](https://github.com/sqlite/sqlite/blob/version-3.50.4/src/update.c) · [DuckDB 更新算子](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_update.cpp)
+
+本项目可在普通表更新过程中直接沿用未读取的页外 `text` 引用。范围由筛选、赋值、返回表达式和表结构共同决定。触发器、约束和逻辑复制仍能读取旧值和新值。 [测试报告](test-report.md#projected-update-toast-20261127) · [性能报告](performance-report-2026-10-30.md#projected-update-toast-cost-20261127)
+
 ## 2026-11-27 · B 树查找复用缓存节点
 
 PostgreSQL 在持有索引缓冲页时直接对页中的键做二分查找。SQLite 通过 B 树游标读取当前页上的索引记录并比较。DuckDB 的普通持久化索引可使用自适应基数树。 [PostgreSQL 18.6 索引查找](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtsearch.c#L308) · [SQLite 游标代码](https://github.com/sqlite/sqlite/blob/version-3.50.4/src/btree.c#L5661) · [DuckDB ART](https://duckdb.org/docs/1.4/sql/indexes)
