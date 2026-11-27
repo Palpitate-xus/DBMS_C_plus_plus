@@ -3205,6 +3205,18 @@ SELECT id, position FROM saved_positions ORDER BY position, id;
 
 想先看靠后的位置，可以写 `ORDER BY position DESC NULLS LAST, id`。调整排序方向后，没记录位置的行仍放在最后。[测试报告](test-report.md#wal-position-sort-20261127)
 
+### 保存一组日志位置
+
+用 `pg_lsn[]` 把多次记录的日志位置保存在一列里。下面的数组从 0 开始编号，第二个位置留空。查询返回 `0/F` 和 `NULL`。
+
+```sql
+CREATE TABLE position_batches (id int PRIMARY KEY, positions pg_lsn[]);
+INSERT INTO position_batches VALUES (1, '[0:1]={0/f,NULL}');
+SELECT positions[0], positions[1] FROM position_batches WHERE id = 1;
+```
+
+也可以用 `ARRAY['0/F'::pg_lsn, '0/10'::pg_lsn]` 建立一个从 1 开始编号的数组。比较两组位置时，从第一个元素开始依次比较；例如，`{0/F}` 排在 `{0/10}` 前。应用程序可以用 PostgreSQL 协议的文本或二进制格式传入整组位置。 [测试报告](test-report.md#wal-position-array-20261127)
+
 ### 按日志位置查记录
 
 接着使用上面的表，再存一条位置同为 `0/F` 的记录。下面两种查询都会返回编号 2 和 3。

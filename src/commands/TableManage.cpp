@@ -1155,6 +1155,13 @@ static bool normalizePointColumns(const TableSchema& table,
 }
 
 static size_t characterColumnByteLimit(const Column& column);
+static size_t variableColumnByteLimit(const Column& column) {
+    if (!column.isArray) return characterColumnByteLimit(column);
+    if (column.dataType == "pg_lsn") return character_column::maxVarlenaBytes;
+    if (stored_regtype_detail::scalarType(column.dataType) ||
+        character_column::varying(column)) return characterColumnByteLimit(column);
+    return 1024;
+}
 static DBStatus normalizeVarcharArrayWidth(const Column& column,
                                           std::string& value);
 
@@ -1170,9 +1177,7 @@ static bool variableColumnWidthsValid(
             (nullColumns ? nullColumns->count(column.dataName) != 0
                          : value->second == "NULL");
         if (value == values.end() || isNull) continue;
-        const size_t maxLength = column.isArray && !stored_regtype_detail::scalarType(column.dataType) &&
-            !character_column::varying(column) ? 1024 :
-            characterColumnByteLimit(column);
+        const size_t maxLength = variableColumnByteLimit(column);
         if (value->second.size() > maxLength) return false;
     }
     return true;
@@ -13179,21 +13184,25 @@ static DBStatus normalizeVarcharArrayWidth(const Column& column,
 
 static std::string canonicalArrayInput(const std::string& input, const std::string& elemType) {
     auto literal = sql_array_text::parse(input);
-    ExprEvaluator evaluator;
     CastExpr cast;
     cast.typeName = ExprHelper::canonicalResultTypeName(elemType);
     // Older embedded schemas persisted the public full array spelling.
     // Their scalar elements still cast to the element, never to an array.
     if (cast.typeName.size() >= 2 && cast.typeName.compare(cast.typeName.size()-2,2,"[]") == 0)
         cast.typeName.resize(cast.typeName.size()-2);
-    auto parameter = std::make_unique<ParameterExpr>();
-    parameter->declaredType = "unknown";
-    parameter->origin = ParameterOrigin::RuntimeCell;
-    cast.operand = std::move(parameter);
+    std::optional<ExprEvaluator> evaluator;
+    if (cast.typeName != "pg_lsn") {
+        evaluator.emplace();
+        auto parameter = std::make_unique<ParameterExpr>();
+        parameter->declaredType = "unknown";
+        parameter->origin = ParameterOrigin::RuntimeCell;
+        cast.operand = std::move(parameter);
+    }
     const auto convert = [&](const std::string& value) {
+        if (!evaluator) return pg_lsn::format(pg_lsn::require(value));
         RowContext row;
         row.setParameters({ExprValue("unknown", value, false)});
-        return evaluator.eval(&cast, row).value;
+        return evaluator->eval(&cast, row).value;
     };
     ArrayParser parser(literal.body, elemType, convert);
     size_t count = 0;
@@ -31297,8 +31306,9 @@ static std::string buildRowBuffer(const TableSchema& tbl,
             std::string val = (it != values.end()) ? it->second : "";
             if (columnIsNull(i)) val.clear();
             if (col.isVariableLength) {
-                size_t maxLen = col.isArray && !stored_regtype_detail::scalarType(col.dataType) ? 1024 :
-                    characterColumnByteLimit(col);
+                const size_t maxLen = col.isArray && col.dataType != "pg_lsn" &&
+                    !stored_regtype_detail::scalarType(col.dataType) ? 1024 :
+                    variableColumnByteLimit(col);
                 if (val.size() > maxLen) val.resize(maxLen);
                 varDataList.push_back(val);
             } else {
@@ -32389,6 +32399,10 @@ DBStatus StorageEngine::insertInternal(
         // The same pass also covers defaults and post-trigger values.
         if (arrayDomain && hasValue && !isNullMarker) {
             actualValues[col.dataName] = arrayDomainChecks.convertBaseInput(i, val, dbname, this);
+            return DBStatus::OK;
+        }
+        if (col.isArray && col.dataType == "pg_lsn" && hasValue && !isNullMarker) {
+            actualValues[col.dataName] = canonicalArrayInput(val, col.dataType);
             return DBStatus::OK;
         }
         // An array's dataType names its element. Scalar validators must not
@@ -37888,6 +37902,13 @@ DBStatus StorageEngine::updateInternal(
                         // Already canonicalized once by the actual input owner.
                     } else if (arrayDomain) {
                         storeVal = arrayDomainChecks.convertBaseInput(i, kv.second, dbname, this);
+                    } else if (col.isArray && col.dataType == "pg_lsn") {
+                        try {
+                            storeVal = canonicalArrayInput(kv.second, col.dataType);
+                        } catch (...) {
+                            if (holdsUpdateTableLock) lockManager_.unlock(tablename);
+                            throw;
+                        }
                     } else if (col.storageCodec == Column::StorageCodec::ZonedClock) {
                         storeVal = normalizeZonedColumn(col, kv.second);
                     } else if (col.storageCodec == Column::StorageCodec::TemporalMicros) {
@@ -38066,9 +38087,7 @@ DBStatus StorageEngine::updateInternal(
                             }
                         }
                     }
-                    const size_t maxLength = col.isArray && !stored_regtype_detail::scalarType(col.dataType) &&
-                        !character_column::varying(col) ? 1024 :
-                        characterColumnByteLimit(col);
+                    const size_t maxLength = variableColumnByteLimit(col);
                     if (col.isArray && character_column::varying(col)) {
                         const auto status = normalizeVarcharArrayWidth(col, storeVal);
                         if (status != DBStatus::OK) return status;

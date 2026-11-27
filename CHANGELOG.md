@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以一次保存多个日志位置</summary>
+
+一列就能存下一组日志位置。可以留下空位，也可以指定从哪个下标开始编号。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#保存一组日志位置) · [测试报告](docs/test-report.md#wal-position-array-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-array-cost-20261127)
+
+</details>
+
+<details>
 <summary>名称太长时，不会截断半个汉字</summary>
 
 把文字转成名称时，如果超过长度限制，数据库会在完整字符处截断。应用程序也可以一次传入多个名称。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>接收长小数时会保留末尾的零</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 接收长小数时会保留末尾的零
 
 应用程序现在可以传入以前会报错的长小数。比如传入 `12345678901234567890.4500`，末尾的两个零也会保留。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#数字的几种写法) · [测试报告](docs/test-report.md#numeric-binary-wire-20261127) · [性能报告](docs/performance-report-2026-10-30.md#numeric-binary-wire-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#数字的几种写法) · [测试报告](docs/test-report.md#numeric-binary-wire-20261127) · [性能报告](docs/performance-report-2026-10-30.md#numeric-binary-wire-cost-20261127)
 
 ## 2026-11-27 · 可以用下划线分隔数字
 

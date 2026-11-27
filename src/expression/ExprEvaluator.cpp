@@ -2971,7 +2971,8 @@ ExprValue ExprEvaluator::coerceComparison(const QueryComparisonBinding& binding,
             // codec and retain every bit, including empty/leading zeroes.
             result=evalCast(nullptr,RowContext{},value,"bit varying");
         }
-        else result=evalCast(nullptr,RowContext{},value,target);
+        else result=evalCast(nullptr,RowContext{},value,
+            target == "pg_lsn[]" ? "pg_catalog.pg_lsn[]" : target);
     }
     result.typeName=target;
     if (!binding.collation.empty()) {
@@ -4210,7 +4211,10 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
     if (e->predicateCollation && op != "||")
         applyPredicateCollation(*e->predicateCollation, l, r);
 
-    const bool lsnComparison = l.typeName == "pg_lsn" || r.typeName == "pg_lsn";
+    const bool lsnComparison = pg_lsn_cast_detail::position(l.typeName) ||
+        pg_lsn_cast_detail::position(r.typeName) ||
+        pg_lsn_cast_detail::positionArray(l.typeName) ||
+        pg_lsn_cast_detail::positionArray(r.typeName);
     const auto compare = [&](const std::string& operation) {
         if (e->comparison) return comparePrepared(*e->comparison, l, r);
         const auto zoned = [](const ExprValue& value) {
@@ -6149,6 +6153,8 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
     }
     const auto sourceType=ExprHelper::canonicalResultTypeName(v.typeName);
     const auto targetBase=ExprHelper::canonicalResultTypeName(target);
+    if (pg_lsn_cast_detail::positionArray(sourceType) || pg_lsn_cast_detail::positionArray(targetBase))
+        pg_lsn_cast_detail::validate(sourceType, targetBase);
     const bool walSource = pg_lsn_cast_detail::position(sourceType);
     if (walSource) {
         // User types retain their resolved, quoted declaration and use
@@ -6369,6 +6375,7 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         }
         const auto sourceArrayType=common_type_detail::canonical(sourceType);
         const bool intervalElements = elementType == "interval";
+        const bool walPositions = elementType == "pg_lsn";
         // Element conversion owns the actual source type too. Treating a
         // BPCHAR array element as UNKNOWN would lose its implicit blank trim
         // on a real TEXT/VARCHAR target (and other typed cast semantics).
@@ -6430,8 +6437,12 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
                 if (bitLimit.varying && bits.value.size() > bitLimit.length)
                     throw DbError("22001", "bit string too long for array domain element type " + elementTarget);
             }
-            if(intervalElements)input=evalCast(nullptr,RowContext{},input,"interval");
-            input=evalCast(nullptr,RowContext{},input,elementTarget);
+            if (walPositions) {
+                input = castPgLsn(input, input.typeName);
+            } else {
+                if(intervalElements)input=evalCast(nullptr,RowContext{},input,"interval");
+                input=evalCast(nullptr,RowContext{},input,elementTarget);
+            }
         }
         ExprValue result(elementType+"[]",compound_value_detail::render(items,dimensions),false);
         result.collation=v.collation;

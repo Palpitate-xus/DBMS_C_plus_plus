@@ -46,6 +46,7 @@ int main() {
         {199,"_json",114},
         {3807,"_jsonb",3802},
         {143,"_xml",142},
+        {3221,"_pg_lsn",3220},
     };
     size_t checked=0,failed=0;
     const auto require=[&](bool pass,const std::string& role){++checked;failed+=!pass;std::cout<<"BUILTIN_ARRAY_CATALOG "<<role<<" pass="<<pass<<'\n';};
@@ -79,5 +80,5 @@ int main() {
             "persisted scalar backlink "+expected.name);
     }
     std::cout<<"BUILTIN_ARRAY_CATALOG_CHECKED="<<checked<<" FAILED="<<failed<<'\n';
-    return checked==187 && !failed?0:1;
+    return checked==192 && !failed?0:1;
 }

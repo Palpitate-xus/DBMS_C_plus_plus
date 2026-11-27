@@ -909,8 +909,8 @@ public:
                 if(array)declaration+="[]";
             }
             const auto type=declaredType(declaration,cast);
-            const auto input=expression(cast->operand, scopes,
-                type=="bit[]"?declaration:cast->typeName);
+            const auto& arrayInput = pg_lsn_cast_detail::positionArray(type) ? type : cast->typeName;
+            const auto input=expression(cast->operand, scopes, type=="bit[]"?declaration:arrayInput);
             if(common_type_detail::canonical(input)=="unknown")inferMetadataInput(cast->operand.get(),type);
             validateWalPositionCast(input, type, cast);
             validateBitCastTypes(input,type);
@@ -971,7 +971,9 @@ public:
             auto* binary = static_cast<BinaryOpExpr*>(node.get());
             const auto* castTarget = binary->op=="::" ? dynamic_cast<const LiteralExpr*>(binary->right.get()) : nullptr;
             const auto castType=castTarget?declaredType(castTarget->value,binary):std::string();
-            const auto left = expression(binary->left, scopes, castTarget ? castTarget->value : std::string());
+            const auto& castContext = castTarget && !pg_lsn_cast_detail::positionArray(castType)
+                ? castTarget->value : castType;
+            const auto left = expression(binary->left, scopes, castContext);
             if (binary->op == "::") {
                 const auto* type = dynamic_cast<const LiteralExpr*>(binary->right.get());
                 if (!type) throw DbError("42601", "cast requires a type name");
@@ -1156,14 +1158,16 @@ public:
                 };
                 const bool zonedClock = leftBase=="timetz" || rightBase=="timetz";
                 const bool objectNumber = leftBase == "oid" || rightBase == "oid";
-                if(!binary->comparison && (zonedClock || objectNumber || metadataInput(binary->left.get()) ||
+                const bool walPositions = pg_lsn_cast_detail::positionArray(leftBase) ||
+                    pg_lsn_cast_detail::positionArray(rightBase);
+                if(!binary->comparison && (zonedClock || objectNumber || walPositions || metadataInput(binary->left.get()) ||
                                            metadataInput(binary->right.get()))) {
-                    const auto operation = (zonedClock || objectNumber) &&
+                    const auto operation = (zonedClock || objectNumber || walPositions) &&
                         (binary->op=="IS DISTINCT FROM" || binary->op=="IS NOT DISTINCT FROM") ? "=" : binary->op;
                     const auto selected=ExprEvaluator::resolveComparison(operation,left,right);
                     inferMetadataInput(binary->left.get(),selected.leftType);
                     inferMetadataInput(binary->right.get(),selected.rightType);
-                    if(zonedClock) binary->comparison=selected;
+                    if(zonedClock || walPositions) binary->comparison=selected;
                 }
                 // Integer input functions transform genuine UNKNOWN SQL
                 // literals during binding, even if no source row is demanded.
@@ -1770,11 +1774,12 @@ public:
             }
             for (size_t i=0;i<array->elements.size();++i) {
                 validateArrayConstant(array->elements[i].get(),array->elementType);
-                if (metadata.assignmentInput) {
-                    // A nested constructor contributes an array-valued
-                    // child, not a scalar datum of the base element type.
-                    const auto target = array->elementType +
-                        std::string(array->nestedElements ? "[]" : "");
+                // Each nested constructor contributes an array-valued child.
+                const auto target = array->elementType +
+                    std::string(array->nestedElements ? "[]" : "");
+                if (pg_lsn_cast_detail::positionArray(arrayContext)) {
+                    pg_lsn_cast_detail::validate(types[i], target);
+                } else if (metadata.assignmentInput) {
                     metadata.assignmentInput({"array element",target},array->elements[i].get(),types[i]);
                 }
             }

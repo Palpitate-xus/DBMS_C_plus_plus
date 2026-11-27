@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 store, compare and transfer builtin WAL position arrays",
+      "gap_ids": ["TYPE-16", "TYPE-21"],
+      "status": "partial",
+      "evidence": ["src/catalog/catalog.cpp", "src/commands/TableManage.cpp", "src/parser/query_binding.cpp", "src/network/NetworkServer.cpp", "src/network/PostgresProtocol.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_position_array_protocol_e2e_test.py", "tests/array_binary_result_test.cpp", "tests/builtin_array_catalog_identity_test.cpp"],
+      "verification": [
+        "Compare DDL, DML, casts, comparisons, binary and text results with PostgreSQL 18.6.",
+        "Read legacy scalar data and verify committed and uncommitted array changes after process crashes.",
+        "Measure a complete ordered binary query with and without direct eight-byte element serialization."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 clip builtin NAME text at UTF-8 boundaries and read binary NAME parameters",
       "gap_ids": ["TYPE-21", "NET-01"],
       "status": "partial",

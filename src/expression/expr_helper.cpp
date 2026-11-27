@@ -2083,7 +2083,8 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             (void)arithmetic_detail::resultType(operation,leftType,rightType);
             const bool bitOperand=leftType=="bit" || leftType=="bit varying" ||
                                   rightType=="bit" || rightType=="bit varying";
-            const bool walPositionOperand = leftType == "pg_lsn" || rightType == "pg_lsn";
+            const bool walPositionOperand = leftType == "pg_lsn" || rightType == "pg_lsn" ||
+                leftType == "pg_lsn[]" || rightType == "pg_lsn[]";
             static const std::set<std::string> comparisons={"=","<>","!=","<",">","<=",">="};
             if (binary->rowComparison) return; // actual binder-owned signatures win
             if (comparisons.count(operation) || operation == "is distinct from" ||
@@ -2128,7 +2129,8 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             const auto unknownInput=[&](ExprPtr& operand,const std::string& source,const std::string& target) {
                 if(source!="unknown")return;
                 auto conversion=std::make_unique<CastExpr>();
-                conversion->typeName=target == "pg_lsn" ? "pg_catalog.pg_lsn" : target;
+                conversion->typeName=target == "pg_lsn" || target == "pg_lsn[]"
+                    ? "pg_catalog." + target : target;
                 conversion->implicit=true;
                 conversion->sourceBegin=operand->sourceBegin;conversion->sourceEnd=operand->sourceEnd;
                 conversion->operand=std::move(operand);
@@ -2225,7 +2227,12 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
         }
         if (auto* array = dynamic_cast<ArrayExpr*>(node)) {
             const bool contextual = context.size()>=2 && context.compare(context.size()-2,2,"[]")==0;
-            if (contextual) array->elementType = canonicalResultTypeName(context.substr(0,context.size()-2));
+            if (contextual) {
+                if (context.find('"') != std::string::npos && context.find("pg_lsn") != std::string::npos &&
+                    declaredTypeInput(context, database, owner, datumMetadata) == "pg_lsn[]")
+                    context = "pg_catalog.pg_lsn[]";
+                array->elementType = canonicalResultTypeName(context.substr(0,context.size()-2));
+            }
             for (auto& item : array->elements) visit(item.get(),contextual ? context : std::string());
             std::vector<std::string> types;
             for(const auto& item:array->elements)types.push_back(type(item.get()));

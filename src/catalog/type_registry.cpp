@@ -219,11 +219,11 @@ std::string TypeRegistry::resolveColumnType(Column& col,
 
     // 数组：先解析基类型，再标记为数组
     if (isArray) {
-        if (canonical == "pg_lsn") return "storing pg_lsn arrays is not supported";
         TypeModResult base = applyTypeMods(canonical, typeMods);
         if (!base.ok()) return base.error;
         col.dataType = canonical + "[]";
-        col.dsize = canonical == "regtype" || canonical == "regclass" ? size_t(65535) : base.dsize;
+        col.dsize = canonical == "regtype" || canonical == "regclass" || canonical == "pg_lsn"
+            ? size_t(65535) : base.dsize;
         if (canonical == "regtype" || canonical == "regclass") col.isUnsigned = false;
         col.isVariableLength = true;
         col.isArray = true;

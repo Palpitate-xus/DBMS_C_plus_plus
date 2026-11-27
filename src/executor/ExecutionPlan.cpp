@@ -1009,7 +1009,7 @@ static bool supportsPreparedArrayOrder(const std::string& type) {
         "smallint[]", "integer[]", "bigint[]", "numeric[]", "real[]", "double precision[]",
         "boolean[]", "oid[]", "name[]", "\"char\"[]", "text[]", "varchar[]", "character varying[]",
         "bpchar[]", "character[]", "bytea[]", "uuid[]", "money[]", "interval[]",
-        "bit[]", "bit varying[]", "inet[]", "cidr[]", "macaddr[]", "macaddr8[]",
+        "bit[]", "bit varying[]", "inet[]", "cidr[]", "macaddr[]", "macaddr8[]", "pg_lsn[]",
         "date[]", "time[]", "time without time zone[]", "timetz[]", "time with time zone[]", "jsonb[]",
         "timestamp[]", "timestamp without time zone[]", "timestamptz[]", "timestamp with time zone[]"
     };

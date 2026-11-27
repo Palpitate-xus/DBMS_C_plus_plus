@@ -198,11 +198,18 @@ bool encodeBinaryArray(const std::string& value, const PgColumnDescription& colu
                 } else {
                     scalar = token;
                 }
-                std::vector<uint8_t> bytes;
-                if (!encodeBinaryValue(scalar, element, bytes) || bytes.size() >
-                        static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;
-                appendRawUInt32(data, static_cast<uint32_t>(bytes.size()));
-                data.insert(data.end(), bytes.begin(), bytes.end());
+                if (elementOid == pg_lsn::oid) {
+                    const auto position = pg_lsn::parse(scalar);
+                    if (!position) return false;
+                    appendRawUInt32(data, 8);
+                    appendRawUInt64(data, *position);
+                } else {
+                    std::vector<uint8_t> bytes;
+                    if (!encodeBinaryValue(scalar, element, bytes) || bytes.size() >
+                            static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;
+                    appendRawUInt32(data, static_cast<uint32_t>(bytes.size()));
+                    data.insert(data.end(), bytes.begin(), bytes.end());
+                }
             }
             if (data.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;
         }

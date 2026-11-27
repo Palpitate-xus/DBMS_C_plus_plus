@@ -103,6 +103,10 @@ int main() {
     check(1563, "{10101}", array(1562, {hex("00000005a8")}, {false}, {{1,1}}));
     check(1000, "{t,NULL,f}", array(16, {{1},{},{0}}, {false,true,false}, {{3,1}}));
     check(791, "{1.23}", array(790, {hex("000000000000007b")}, {false}, {{1,1}}));
+    check(3221, "[-1:1]={0/f,NULL,FFFFFFFF/FFFFFFFF}",
+          array(3220, {hex("000000000000000f"), {}, hex("ffffffffffffffff")},
+                {false, true, false}, {{3,-1}}));
+    check(3221, "{0/F,bad}", {}, false, false);
     size_t arrayTypes = 0;
     for (const auto& type : dbms::CatalogManager::builtinTypeRows()) {
         if (type.typnamespace != 11 || type.typcategory != 'A' || !type.typelem) continue;
@@ -111,7 +115,7 @@ int main() {
         check(type.oid, "{NULL,NULL}", array(type.typelem, {{},{}}, {true,true}, {{2,1}}));
         check(type.oid, "not an array; explicit SQL NULL", {}, true);
     }
-    require(arrayTypes == 50, "builtin array identity coverage");
+    require(arrayTypes == 51, "builtin array identity coverage");
     check(23, "-7", hex("fffffff9"));
     check(25, "{1,NULL}", {'{','1',',','N','U','L','L','}'});
     check(25, "NULL", {'N','U','L','L'});
@@ -127,6 +131,6 @@ int main() {
     check(1007, "{1}", {}, false, false, 2);
     check(1007, "{1,2}", {'{','1',',','2','}'}, false, true, 0);
     check(1009, "NULL", {}, true, true, 0);
-    require(controls == 185, "control coverage");
+    require(controls == 190, "control coverage");
     std::cout << "[ARRAY BINARY RESULT] all " << controls << " native controls passed\n";
 }

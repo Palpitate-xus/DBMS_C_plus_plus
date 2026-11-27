@@ -5642,7 +5642,8 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
     else if (baseType == "datetime") baseType = "timestamp";
 
     const auto& typeMods = cd.typeMods.empty() ? domainTypeMods : cd.typeMods;
-    if ((baseType == "oid" || stored_regtype_detail::scalarType(baseType)) && !typeMods.empty()) {
+    if ((baseType == "oid" || baseType == "pg_lsn" || stored_regtype_detail::scalarType(baseType)) &&
+        !typeMods.empty()) {
         error = "type modifier is not allowed for type "+baseType+" (SQLSTATE 42601)";
         return false;
     }
@@ -5799,6 +5800,7 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
         col = makeVarBinaryColumn(cd.name, cd.isNull, len, cd.isPrimaryKey);
     } else if (baseType == "pg_lsn") {
         col = makePgLsnColumn(cd.name, cd.isNull, cd.isPrimaryKey);
+        if (storageArray) col.dsize = 65535;
     } else if (baseType == "point") {
         col = makePointColumn(cd.name, cd.isNull, cd.isPrimaryKey);
     } else if (baseType == "inet") {

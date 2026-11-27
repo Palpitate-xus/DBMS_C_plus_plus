@@ -911,7 +911,7 @@ std::string binaryProtocolParameterLiteral(uint32_t typeOid,
     // Existing builtin arrays use PostgreSQL's dimension/element wire
     // envelope, not their text input codec. No user-type lookup or automatic
     // array catalog construction belongs to this finite binary receiver.
-    const uint32_t arrayElement=typeOid==1003?19:typeOid==1005?21:typeOid==1007?23:
+    const uint32_t arrayElement=typeOid==3221?pg_lsn::oid:typeOid==1003?19:typeOid==1005?21:typeOid==1007?23:
         typeOid==1016?20:typeOid==1009?25:typeOid==1015?1043:typeOid==3807?3802:typeOid==1187?1186:typeOid==2211?2206:typeOid==2210?2205:0;
     if(arrayElement) {
         const auto invalid=[&](const char* state,const char* message) {
@@ -1002,6 +1002,15 @@ std::string binaryProtocolParameterLiteral(uint32_t typeOid,
                 if(length==UINT32_MAX){text+="NULL";continue;}
                 if(length>uint32_t(INT32_MAX) || length>raw.size()-offset) {
                     invalid("22P03","insufficient data left in array element");return false;
+                }
+                if (arrayElement == pg_lsn::oid) {
+                    if (length < 8) { invalid("08P01", "insufficient data left in message"); return false; }
+                    if (length > 8) { invalid("22P03", "improper binary format in array element"); return false; }
+                    uint64_t position = 0;
+                    for (size_t byte = 0; byte < length; ++byte)
+                        position = (position << 8) | raw[offset++];
+                    text += pg_lsn::format(position);
+                    continue;
                 }
                 const std::vector<uint8_t> cell(raw.begin()+offset,raw.begin()+offset+length);
                 offset+=length;
@@ -1499,6 +1508,7 @@ const char* valuesParameterCastType(uint32_t typeOid) {
         case 1184: return "timestamptz";
         case 1700: return "numeric";
         case pg_lsn::oid: return "pg_catalog.pg_lsn";
+        case 3221: return "pg_catalog.pg_lsn[]";
         default: return nullptr;
     }
 }

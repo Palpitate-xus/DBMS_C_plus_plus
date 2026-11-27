@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 日志位置数组
+
+PostgreSQL 18.6 的 `pg_lsn[]` 逐元素比较日志位置。元素相等时，再比较数组的维度和下标。二进制格式带有数组维度和元素类型编号，每个日志位置占 8 字节。本项目沿用这一数组表示和比较规则。SQLite 可以把一组值保存在 JSON 数组中，DuckDB 的 `LIST` 也按元素顺序比较。 [PostgreSQL 类型目录](https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_type.dat) · [PostgreSQL 数组源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/arrayfuncs.c) · [SQLite JSON 数组](https://www.sqlite.org/json1.html#jarray) · [DuckDB 列表比较](https://duckdb.org/docs/current/sql/data_types/list#comparison-and-ordering) · [测试报告](test-report.md#wal-position-array-20261127)
+
 ## 2026-11-27 · 名称类型的转换与传参
 
 PostgreSQL 18.6 对内置 `name` 的文本输入保留不超过 63 字节的完整字符，二进制输入超长时则报错。SQLite 和 DuckDB 的普通文字类型没有这种定长名称规则。本项目将同样的区分用于显式文字转换及客户端 `name`、`name[]` 参数。 [PostgreSQL 名称输入源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/name.c#L49) · [SQLite 字符串类型](https://www.sqlite.org/datatype3.html#determination_of_column_affinity) · [DuckDB 文字类型](https://duckdb.org/docs/current/sql/data_types/text) · [测试报告](test-report.md#name-input-20261127)
