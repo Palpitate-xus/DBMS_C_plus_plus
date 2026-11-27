@@ -3,6 +3,7 @@
 #include "TableManage.h"
 #include "Config.h"
 #include "WAL.h"
+#include "storage/HeapWalIdentity.h"
 #include <filesystem>
 #include <iostream>
 #include <cassert>
@@ -68,16 +69,15 @@ int main() {
         if (postCheckpoint && rec.rmid() == RM_HEAP_ID &&
             (rec.info() == XLOG_HEAP_PAGE_BEFORE || rec.info() == XLOG_HEAP_PAGE_AFTER)) {
             foundPostCheckpointImage = true;
-            // Verify the page image length matches 8KB page size.
-            const char* p = rec.data.data() + sizeof(uint32_t); // skip nameLen
-            const char* end = rec.data.data() + rec.data.size();
-            uint32_t nameLen = 0;
-            std::memcpy(&nameLen, rec.data.data(), sizeof(nameLen));
-            p += nameLen + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint16_t);
-            assert(p + sizeof(uint32_t) <= end);
-            uint32_t pageLen = 0;
-            std::memcpy(&pageLen, p, sizeof(pageLen));
-            assert(pageLen == 8192);
+            heap_wal_identity::PageImage image;
+            assert(heap_wal_identity::decodePageImage(rec, image) && image.gapLength > 4096);
+            assert(image.relationId);
+            const auto unexpected = [](const auto&...) { return false; };
+            assert(RedoApplyRecord(rec,
+                [](const std::string& table, uint32_t block, uint32_t fork, const char* bytes, size_t size) {
+                    return table == "t" && fork == 0 && size == PgPage::PAGE_SIZE &&
+                        PgPage(const_cast<char*>(bytes)).isValid(block);
+                }, unexpected, unexpected, unexpected));
         }
         lsn += rec.header.xl_tot_len;
     }

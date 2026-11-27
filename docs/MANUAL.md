@@ -3129,6 +3129,8 @@ COPY public.users (id, name) FROM STDIN WITH (FORMAT csv, ON_ERROR ignore, REJEC
 
 ## 20.1 WAL 归档与时间点恢复 (PITR)
 
+新版 WAL 会省略确认全为零的页内空闲区间，重放时会完整还原。归档中有这种记录时，请使用支持新格式的程序执行恢复。回到旧版时使用升级前的备份和对应归档。 [格式兼容说明](compatibility-contract.md#heap-wal-page-format)
+
 ### 配置归档
 
 `dbms.conf` 中设置 `archive_command`（单引号值,可含空格和 `=`）:

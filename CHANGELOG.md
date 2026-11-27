@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>批量写入生成的日志更小了</summary>
+
+数据库记录改动时，会略过确认是空白的部分。重启恢复时会把空白补回，恢复后的数据保持完整。
+
+2026-11-27 · [测试报告](docs/test-report.md#zero-gap-heap-wal-20261127) · [性能报告](docs/performance-report-2026-10-30.md#zero-gap-heap-wal-cost-20261127)
+
+</details>
+
+<details>
 <summary>添加和修改记录时，少查几次表结构</summary>
 
 数据库记录改动时，可以直接用当前事务已经读过的表结构。例如批量添加订单时，每笔订单都能省掉几次重复检查。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>连续写入大表更快了</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 连续写入大表更快了
 
 例如批量添加订单时，数据库会记住哪里已经放不下新记录，下一笔订单可以直接跳过这些位置。
 
-2026-11-27 · [测试报告](docs/test-report.md#observed-heap-space-20261127) · [性能报告](docs/performance-report-2026-10-30.md#observed-heap-space-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#observed-heap-space-20261127) · [性能报告](docs/performance-report-2026-10-30.md#observed-heap-space-cost-20261127)
 
 ## 2026-11-27 · 大表清理后，插入和更新更快了
 

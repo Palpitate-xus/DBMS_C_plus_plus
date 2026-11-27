@@ -1,6 +1,14 @@
 # WAL-02: insertion and segment handling remain partial
 
-## Findings
+On 2026-11-27, heap page images gained a record format that can omit one
+verified all-zero region. Replay restores the exact page bytes and accepts
+older raw images. PostgreSQL WAL page headers, continuation records, its
+`wal_compression` algorithms and complete insertion rules remain open.
+[Recovery tests](test-report.md#zero-gap-heap-wal-20261127)
+
+## 2026-10-05 audit
+
+### Findings
 
 The local WAL implementation has several working building blocks: records use
 CRC32C and 8-byte alignment; `appendBytes()` splits a record across 16 MiB
@@ -17,7 +25,7 @@ PostgreSQL insertion and concurrent-writer protocol. These are format and
 recovery-compatibility gaps, not a newly demonstrated corruption finding in
 this audit.
 
-## Evidence and verification
+### Evidence and verification
 
 Focused tests passed:
 
@@ -32,7 +40,7 @@ Focused tests passed:
 No code changed in this audit. The full registered suite and PostgreSQL 18.6
 runtime differential were not run.
 
-## Status
+### Status
 
 WAL-02 remains partial. PostgreSQL-compatible WAL page headers and continuation
 records, record compression, page LSN/FPI details, segment recycling rules,

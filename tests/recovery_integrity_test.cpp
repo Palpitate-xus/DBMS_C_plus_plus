@@ -5,6 +5,7 @@
 #include "Config.h"
 #include "WAL.h"
 #include "PgPage.h"
+#include "storage/HeapWalIdentity.h"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,7 @@ dbms::Config g_config;
 
 using namespace dbms;
 
-static void setupDatabase(const std::string& dbname) {
+static uint64_t setupDatabase(const std::string& dbname) {
     StorageEngine engine;
     assert(engine.createDatabase(dbname) == DBStatus::OK);
     TableSchema table;
@@ -25,6 +26,7 @@ static void setupDatabase(const std::string& dbname) {
     table.formatVersion = 2;
     table.append(makeIntColumn("id", false, 0, true));
     assert(engine.createTable(dbname, table) == DBStatus::OK);
+    return engine.getTableSchema(dbname, "t").physicalRelationId;
 }
 
 static std::vector<char> indexPayload(const std::string& path,
@@ -100,6 +102,40 @@ static void expectRecoveryFailure() {
         failedClosed = true;
     }
     assert(failedClosed);
+}
+
+static void test_malformed_compact_image(const std::string& dbname) {
+    const uint64_t relation = setupDatabase(dbname);
+    assert(relation != 0);
+    std::array<char, PgPage::PAGE_SIZE> bytes;
+    PgPage(bytes.data()).init(1);
+    namespace codec = dbms::heap_wal_identity;
+    std::vector<char> payload;
+    codec::append(payload, uint32_t{1});
+    payload.push_back('t');
+    codec::append(payload, uint32_t{1}); // block
+    codec::append(payload, uint32_t{0}); // fork
+    codec::append(payload, uint16_t{0}); // slot
+    const size_t offset = payload.size();
+    codec::appendPageBytes(payload, bytes.data(), bytes.size());
+    codec::appendImage(payload, relation);
+    assert(payload.size() < 128);
+    // The outer record gets a valid CRC, while the gap no longer matches
+    // the stored page header.
+    payload[offset + sizeof(uint32_t)] ^= 1;
+    const auto heap = std::filesystem::path(dbname) / "t.dt";
+    const auto originalSize = std::filesystem::file_size(heap);
+    {
+        WALManager wal(std::filesystem::path(dbname) / "pg_wal");
+        assert(wal.ensureOpen());
+        const auto lsn = wal.XLogInsert(RM_HEAP_ID, XLOG_HEAP_PAGE_AFTER, 0, payload);
+        assert(lsn != INVALID_LSN && wal.XLogFlush(lsn));
+        assert(wal.ReadRecord(lsn));
+    }
+    expectRecoveryFailure();
+    assert(std::filesystem::file_size(heap) == originalSize);
+    std::filesystem::remove_all(dbname);
+    std::cout << "[RECOVERY INTEGRITY] malformed compact gap rejected OK\n";
 }
 
 static void test_wal_record_chain_and_corrupt_length() {
@@ -206,6 +242,7 @@ int main() {
     std::cout << "[RECOVERY INTEGRITY] WAL length/chain corruption fails closed OK\n";
     test_heap_image_boundaries();
     std::cout << "[RECOVERY INTEGRITY] heap image checksum boundary encoded OK\n";
+    test_malformed_compact_image(malformedHeapDb);
 
     setupDatabase(mismatchedXactDb);
     appendXactRecord(

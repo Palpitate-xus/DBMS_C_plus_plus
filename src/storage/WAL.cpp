@@ -1861,6 +1861,22 @@ bool RedoApplyRecord(const XLogRecord& rec,
     uint8_t info = rec.info();
 
     if (rmid == RM_HEAP_ID) {
+        if (info == XLOG_HEAP_PAGE_BEFORE || info == XLOG_HEAP_PAGE_AFTER) {
+            heap_wal_identity::PageImage image;
+            if (!heap_wal_identity::decodePageImage(rec, image)) return false;
+            const std::string tableName(image.table);
+            if (image.gapLength == 0) {
+                return redoPageImage(tableName, image.block, image.fork,
+                                     image.bytes, image.storedLength);
+            }
+            std::array<char, PgPage::PAGE_SIZE> page;
+            std::memcpy(page.data(), image.bytes, image.gapOffset);
+            std::memset(page.data() + image.gapOffset, 0, image.gapLength);
+            std::memcpy(page.data() + image.gapOffset + image.gapLength,
+                        image.bytes + image.gapOffset, image.storedLength - image.gapOffset);
+            return redoPageImage(tableName, image.block, image.fork, page.data(), page.size());
+        }
+
         std::string tableName;
         if (!readString(p, end, tableName)) return false;
         uint32_t blockNum = 0, forkNum = 0;
@@ -1869,12 +1885,7 @@ bool RedoApplyRecord(const XLogRecord& rec,
         if (!readU32(p, end, forkNum)) return false;
         if (!readU16(p, end, slotId)) return false;
 
-        if (info == XLOG_HEAP_PAGE_BEFORE || info == XLOG_HEAP_PAGE_AFTER) {
-            uint32_t pageLen = 0;
-            if (!readU32(p, end, pageLen)) return false;
-            if (p > end || static_cast<size_t>(end - p) < pageLen) return false;
-            return redoPageImage(tableName, blockNum, forkNum, p, pageLen);
-        } else if (info == XLOG_HEAP_INSERT) {
+        if (info == XLOG_HEAP_INSERT) {
             uint32_t rowLen = 0;
             if (!readU32(p, end, rowLen)) return false;
             if (p > end || static_cast<size_t>(end - p) < rowLen) return false;

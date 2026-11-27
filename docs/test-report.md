@@ -2,6 +2,19 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="zero-gap-heap-wal-20261127"></a>
+## 2026-11-27 · 日志恢复还原省略的全零区间
+
+专项验证重放输出的 8 KiB 与原页逐字节相同，并通过页号和校验值验证。空闲区仍有非零内容时保留完整页。旧式原样镜像、截断的记录、错误的区间描述及错误的长度均有回归。额外在 AddressSanitizer 和 UndefinedBehaviorSanitizer 下通过页镜像编解码测试。 [镜像回归](../tests/heap_wal_identity_codec_test.cpp)
+
+启动回归写入一条通过 WAL 校验、区间描述却与页头不符的记录。恢复以错误退出，目标表文件没有增长。检查点回归则从 WAL 读回正常的新格式记录，确认还原页的大小、页号和校验值。 [恢复失败检查](../tests/recovery_integrity_test.cpp) · [检查点回归](../tests/wal_full_page_write_test.cpp)
+
+在 tmpfs 和 ext4 上各完成六个重启场景，覆盖旧版文件、旧版与新版的写入已提交和未提交，以及新版撤销到保存点后提交。另在各文件系统写入 4,096 行，确认一条省略空白的镜像跨越 16 MiB 日志段，强制终止后核对所有行的文本、数量总和及文件范围。独立副本上的旧程序拒绝重放新格式，原目录由新版成功恢复。实际断电待验证。 [升级与归档说明](compatibility-contract.md#heap-wal-page-format)
+
+合计通过 18 个 C++ 测试入口，包括时间点恢复、分叉后的备份归档、分区、日志写入故障和非日志表恢复。另有 6 个协议或命令行测试入口在两个文件系统各通过一次。相同 SQL 在项目两版和 PostgreSQL 18.6 通过批量写入与数据核对。 [时间点和归档恢复](../tests/pitr_forked_backup_archive_test.cpp)
+
+本次构建 SHA-256 为 `aef38a0cd9e4601cdd31c108b95cf90f1df01024c93dce6f9dbe0813cda67dbc`。 [性能与日志大小](performance-report-2026-10-30.md#zero-gap-heap-wal-cost-20261127)
+
 <a id="wal-relation-metadata-20261127"></a>
 ## 2026-11-27 · 页日志复用表结构后仍能按表恢复
 

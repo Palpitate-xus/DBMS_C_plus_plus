@@ -6,7 +6,7 @@
 using namespace dbms;
 namespace codec = dbms::heap_wal_identity;
 
-static XLogRecord pageImage() {
+static XLogRecord imagePrefix() {
     XLogRecord record{};
     record.header.xl_info = (uint32_t{RM_HEAP_ID} << 8) | XLOG_HEAP_PAGE_AFTER;
     codec::append(record.data, uint32_t{5});
@@ -14,12 +14,68 @@ static XLogRecord pageImage() {
     codec::append(record.data, uint32_t{1});
     codec::append(record.data, uint32_t{0});
     codec::append(record.data, uint16_t{0});
+    return record;
+}
+
+static XLogRecord pageImage() {
+    auto record = imagePrefix();
     codec::append(record.data, uint32_t{8192});
     record.data.resize(record.data.size() + 8192, '\0');
     return record;
 }
 
+static void checkPageRoundTrip(const XLogRecord& record,
+                               const std::array<char, PgPage::PAGE_SIZE>& source) {
+    const auto unexpected = [](const auto&...) { return false; };
+    assert(RedoApplyRecord(record,
+        [&](const std::string& table, uint32_t block, uint32_t fork, const char* bytes, size_t size) {
+            assert(table == "items" && block == 1 && fork == 0 && size == source.size());
+            assert(std::memcmp(bytes, source.data(), size) == 0);
+            return PgPage(const_cast<char*>(bytes)).isValid(1);
+        }, unexpected, unexpected, unexpected));
+}
+
+static void testZeroGap() {
+    std::array<char, PgPage::PAGE_SIZE> bytes;
+    PgPage page(bytes.data());
+    page.init(1);
+    const char row[] = "preserve these bytes and the original checksum";
+    OffsetNumber slot = 0;
+    assert(page.insert(row, sizeof(row), slot));
+
+    auto compressed = imagePrefix();
+    const auto lengthOffset = compressed.data.size();
+    codec::appendPageBytes(compressed.data, bytes.data(), bytes.size());
+    codec::appendImage(compressed.data, 99);
+    codec::PageImage decoded;
+    assert(codec::decodePageImage(compressed, decoded) && decoded.relationId == 99);
+    assert(decoded.gapOffset == page.header()->pd_lower && decoded.gapLength > 4096);
+    assert(compressed.data.size() < bytes.size() / 2);
+    checkPageRoundTrip(compressed, bytes);
+
+    auto wrongOffset = compressed;
+    wrongOffset.data[lengthOffset + sizeof(uint32_t)] ^= 1;
+    assert(!codec::decodePageImage(wrongOffset, decoded));
+    auto wrongLength = compressed;
+    const uint16_t impossibleLength = PgPage::PAGE_SIZE;
+    std::memcpy(wrongLength.data.data() + lengthOffset + sizeof(uint32_t) + sizeof(uint16_t),
+                &impossibleLength, sizeof(impossibleLength));
+    assert(!codec::decodePageImage(wrongLength, decoded));
+    auto truncated = compressed;
+    truncated.data.resize(lengthOffset + sizeof(uint32_t) + 1);
+    assert(!codec::decodePageImage(truncated, decoded));
+
+    // A reclaimed free region may still contain old bytes. Keep it raw.
+    bytes[page.header()->pd_lower] = '\x7f';
+    page.writeChecksum();
+    auto raw = imagePrefix();
+    codec::appendPageBytes(raw.data, bytes.data(), bytes.size());
+    assert(codec::decodePageImage(raw, decoded) && decoded.gapLength == 0 && !decoded.relationId);
+    checkPageRoundTrip(raw, bytes);
+}
+
 int main() {
+    testZeroGap();
     std::optional<uint64_t> identity;
     auto legacy = pageImage();
     assert(codec::image(legacy, identity) && !identity);

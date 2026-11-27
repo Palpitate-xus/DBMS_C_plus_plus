@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 写入日志省略全零的页空间
+
+PostgreSQL 18.6 可以省略标准页镜像的空闲区间，并按 `wal_compression` 设置压缩镜像。SQLite 的日志帧保存一整页。DuckDB 可以按批记录插入的数据。本项目仍记录修改前后的页镜像，用位置和长度表示确认全为零的空闲区间。 [PostgreSQL 日志源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xloginsert.c#L608) · [PostgreSQL 压缩设置](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-WAL-COMPRESSION) · [SQLite 日志格式](https://www.sqlite.org/fileformat.html#wal_file_format) · [DuckDB 日志源码](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/write_ahead_log.cpp#L422)
+
+重放重建原始的页字节，随后仍核对页校验值。项目自有日志格式，页级空白省略也尚未覆盖 PostgreSQL 的可选压缩算法和行级日志规则。 [恢复验证](test-report.md#zero-gap-heap-wal-20261127) · [日志大小和 SQL 实测](performance-report-2026-10-30.md#zero-gap-heap-wal-cost-20261127)
+
 ## 2026-11-27 · 写入日志时复用表结构
 
 PostgreSQL 18.6 在堆写入时从已打开的关系判断日志要求，批量路径可以一次处理多行。SQLite 用已打开的 B 树游标定位写入表。DuckDB 的插入操作从执行状态取得目标表，再按批处理数据。 [PostgreSQL 堆写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/heapam.c) · [SQLite B 树源码](https://github.com/sqlite/sqlite/blob/master/src/btree.c) · [DuckDB 插入源码](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_insert.cpp#L568)
