@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 查询日志已保存到磁盘的位置
+
+`pg_current_wal_flush_lsn()` 返回当前数据库中已确认同步的日志位置。首次同步及跨到新段时也检查目录同步结果。一次同步可以覆盖同一段中正在等待的多条完整记录。`FUNC-01`、`WAL-02` 和 `TXN-11` 仍为部分实现。PostgreSQL 的集群级日志位置、完整并发写入和 `synchronous_commit` 等级仍有差距。[用法](MANUAL.md#查看日志位置) · [测试报告](test-report.md#wal-flush-position-20261127)
+
 ## 2026-11-27 · 打开日志时一次完成校验和末端定位
 
 打开日志时逐条验证长度、校验和与记录链接，同时找出继续写入的位置。如果读到最后一段时有其他写入者延长该文件，会在写入锁保护下重新校验。`WAL-02` 和 `WAL-05` 仍为部分实现，日志格式和恢复流程与 PostgreSQL 仍有差距。[测试报告](test-report.md#wal-tail-scan-20261127) · [性能报告](performance-report-2026-10-30.md#wal-tail-scan-cost-20261127)
@@ -42,7 +46,7 @@
 
 ## 2026-11-27 · 查询数据库的日志位置和字节差值
 
-`pg_current_wal_lsn()` 和 `pg_current_wal_insert_lsn()` 返回当前数据库的写入边界。`pg_wal_lsn_diff()` 支持整个 64 位位置范围的精确差值。`pg_lsn` 使用 PostgreSQL 的类型编号 3220 和 8 字节二进制协议格式。刷盘位置函数和完整类型运算符仍待补齐。`WAL-02`、`TYPE-21` 和 `FUNC-01` 保持部分实现。 [用法](MANUAL.md#查看日志位置) · [功能验证](test-report.md#wal-position-20261127)
+`pg_current_wal_lsn()` 和 `pg_current_wal_insert_lsn()` 返回当前数据库的写入边界。`pg_wal_lsn_diff()` 支持整个 64 位位置范围的精确差值。`pg_lsn` 使用 PostgreSQL 的类型编号 3220 和 8 字节二进制协议格式。刷盘位置函数见本轮后续更新，完整类型运算符仍待补齐。`WAL-02`、`TYPE-21` 和 `FUNC-01` 保持部分实现。[用法](MANUAL.md#查看日志位置) · [功能验证](test-report.md#wal-position-20261127)
 
 ## 2026-11-27 · 仅为待撤销镜像进行倒序读取
 

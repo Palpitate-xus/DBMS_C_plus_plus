@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 report the durable WAL boundary and reuse syncs within a segment",
+      "gap_ids": ["WAL-02", "FUNC-01", "TXN-11"],
+      "status": "partial",
+      "evidence": ["src/storage/WAL.cpp", "src/commands/TableManage.cpp", "src/expression/ExprEvaluator.cpp", "src/catalog/systables.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_append_failure_test.cpp", "tests/wal_position_protocol_e2e_test.py", "tests/oid_column_recovery_protocol_e2e_test.py"],
+      "verification": [
+        "Expose pg_current_wal_flush_lsn() through the normal text and binary protocol and compare behavior with PostgreSQL 18.6.",
+        "Exercise cold reopen, file and directory sync faults, a failed sync in the second segment, and WAL timeline switches.",
+        "Count file syncs and time waiting flushes with one or 32 complete records per batch on ext4 and tmpfs."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 validate the WAL chain and find its tail in one pass",
       "gap_ids": ["WAL-02", "WAL-05"],
       "status": "partial",

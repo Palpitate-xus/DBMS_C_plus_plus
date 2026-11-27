@@ -30,8 +30,10 @@ enum class Mode { Normal, Eintr, TwiceEintr, Short, AllShort, Mixed, Eio, NoSpac
 enum class Cleanup { None, TruncateEintr, TruncateError, SyncEintr, SyncError,
                      UnlinkError, DirSyncEintr, DirSyncError };
 bool armed=false,positions=true;
+enum class FlushFault { None, File, LaterFile, Directory, Interrupted };
 bool flushBoundaryArmed=false;
-size_t flushBoundaryAttempts=0,flushBoundaryFaults=0;
+FlushFault flushFault = FlushFault::None;
+size_t flushBoundaryAttempts=0,flushDirectoryAttempts=0,flushBoundaryFaults=0;
 Mode selected=Mode::Normal;
 Cleanup cleanup=Cleanup::None;
 std::string activeDirectory;
@@ -60,6 +62,17 @@ bool descriptorSegment(int fd,uint32_t& segment){
 bool descriptorDirectory(int fd){struct stat opened{},named{};return armed && ::fstat(fd,&opened)==0 &&
     S_ISDIR(opened.st_mode) && ::stat(activeDirectory.c_str(),&named)==0 && opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;}
 void arm(Mode mode,Cleanup fault=Cleanup::None){selected=mode;cleanup=fault;writes=accepted=shorts=interrupts=hard=zeroes=openFaults=offsetFaults=cleanupFaults=0;positions=true;armed=true;}
+void observeFlush(const fs::path& directory, FlushFault fault = FlushFault::None) {
+    activeDirectory = directory.string();
+    arm(Mode::Normal);
+    flushBoundaryAttempts = flushDirectoryAttempts = flushBoundaryFaults = 0;
+    flushFault = fault;
+    flushBoundaryArmed = true;
+}
+void stopObservingFlush() {
+    flushBoundaryArmed = false;
+    armed = false;
+}
 bool successMode(Mode mode){return mode==Mode::Normal||mode==Mode::Eintr||mode==Mode::TwiceEintr||mode==Mode::Short||
     mode==Mode::AllShort||mode==Mode::Mixed||mode==Mode::OpenEintr;}
 bool injected(Mode mode){switch(mode){
@@ -136,11 +149,16 @@ extern "C" int ftruncate(int fd,off_t length) noexcept {
 extern "C" int fsync(int fd){
     using Original=int(*)(int);static const auto original=reinterpret_cast<Original>(::dlsym(RTLD_NEXT,"fsync"));if(!original)::_exit(86);
     uint32_t segment=0;const bool data=descriptorSegment(fd,segment),directory=descriptorDirectory(fd);
-    if (data && flushBoundaryArmed) {
-        ++flushBoundaryAttempts;
-        if (flushBoundaryFaults == 0) {
+    if (flushBoundaryArmed) {
+        if (data) ++flushBoundaryAttempts;
+        if (directory) ++flushDirectoryAttempts;
+        const bool fault = (data && (flushFault == FlushFault::File ||
+                            flushFault == FlushFault::Interrupted ||
+                            (flushFault == FlushFault::LaterFile && segment == 1))) ||
+                           (directory && flushFault == FlushFault::Directory);
+        if (fault && flushBoundaryFaults == 0) {
             ++flushBoundaryFaults;
-            errno = EIO;
+            errno = flushFault == FlushFault::Interrupted ? EINTR : EIO;
             return -1;
         }
     }
@@ -265,15 +283,10 @@ bool adjacentFlushBoundary(const fs::path& directory) {
         dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 102, {'B'});
     require(second == syncedEnd, "boundary records must be adjacent");
 
-    activeDirectory = directory.string();
-    arm(Mode::Normal);
-    flushBoundaryAttempts = 0;
-    flushBoundaryFaults = 0;
-    flushBoundaryArmed = true;
+    observeFlush(directory, FlushFault::File);
     const bool firstFlush = wal->XLogFlush(second);
     const bool retryFlush = wal->XLogFlush(second);
-    flushBoundaryArmed = false;
-    armed = false;
+    stopObservingFlush();
 
     const bool good = !firstFlush && retryFlush && flushBoundaryFaults == 1 &&
         flushBoundaryAttempts == 2 && recordEquals(*wal, first, 0, {'A'}, 101) &&
@@ -289,6 +302,64 @@ bool adjacentFlushBoundary(const fs::path& directory) {
               << " injected=" << flushBoundaryFaults << " good=" << (good && reopened)
               << '\n';
     return good && reopened;
+}
+
+bool reopenFlush(const fs::path& directory, FlushFault fault) {
+    Lsn end;
+    {
+        WALManager writer(directory);
+        require(writer.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 100, {'A'}) == 0,
+                "write a record without syncing it");
+        end = writer.currentWriteLsn();
+        require(writer.currentFlushLsn() == 0, "append does not publish a sync");
+    }
+    WALManager reader(directory);
+    require(reader.ensureOpen(false) && reader.currentWriteLsn() == end, "reopen written log");
+    if (reader.currentFlushLsn() != 0) return false;
+    observeFlush(directory, fault);
+    const bool first = reader.XLogFlush(end);
+    const Lsn firstEnd = reader.currentFlushLsn();
+    const bool second = reader.XLogFlush(end);
+    stopObservingFlush();
+    const bool retryInCall = fault == FlushFault::Interrupted;
+    return first == retryInCall && firstEnd == (retryInCall ? end : 0) && second &&
+           reader.currentFlushLsn() == end && flushBoundaryAttempts == 2 &&
+           flushDirectoryAttempts == (fault == FlushFault::Directory ? 2U : 1U) &&
+           flushBoundaryFaults == 1 && recordEquals(reader, 0, 0, {'A'}, 100);
+}
+
+bool flushCompleteRecords(const fs::path& directory, bool crossesSegment) {
+    WALManager wal(directory);
+    const size_t length = crossesSegment ? WALManager::kSegmentSize - 16 - sizeof(dbms::XLogRecHeader) : 1;
+    const Lsn first = wal.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 101,
+                                   std::vector<char>(length, 'A'));
+    require(first == 0, "first group record");
+    const Lsn second = wal.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 102, {'B'});
+    require(second != dbms::INVALID_LSN, "second group record");
+    const Lsn end = wal.currentWriteLsn();
+    observeFlush(directory, crossesSegment ? FlushFault::LaterFile : FlushFault::None);
+    const bool didFirst = wal.XLogFlush(first);
+    const Lsn firstEnd = wal.currentFlushLsn();
+    const bool didSecond = wal.XLogFlush(second);
+    const Lsn secondEnd = wal.currentFlushLsn();
+    const bool retry = wal.XLogFlush(second);
+    stopObservingFlush();
+    return didFirst && firstEnd == (crossesSegment ? second : end) &&
+           didSecond == !crossesSegment && secondEnd == firstEnd && retry &&
+           wal.currentFlushLsn() == end && flushBoundaryAttempts == (crossesSegment ? 5U : 1U) &&
+           flushDirectoryAttempts == (crossesSegment ? 2U : 1U) &&
+           recordEquals(wal, second, first, {'B'}, 102);
+}
+
+bool flushTimeline(const fs::path& directory) {
+    WALManager wal(directory);
+    require(wal.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 100, {'A'}) == 0 &&
+            wal.XLogFlush(0), "sync timeline one");
+    const auto boundary = wal.switchWal();
+    if (boundary != WALManager::kSegmentSize || wal.currentFlushLsn() != boundary) return false;
+    if (!wal.setTimeline(2) || wal.currentWriteLsn() != 0 || wal.currentFlushLsn() != 0) return false;
+    if (!wal.setTimeline(1) || wal.currentWriteLsn() != boundary || wal.currentFlushLsn() != 0) return false;
+    return wal.XLogFlush(boundary) && wal.currentFlushLsn() == boundary;
 }
 }
 int main(int argc, char** argv) {
@@ -323,6 +394,14 @@ int main(int argc, char** argv) {
             }
         }
         check(adjacentFlushBoundary(path()), "flush at durable prefix boundary");
-        require(controls == (boundaryOnly ? 1U : 247U), "complete append inventory");fs::remove_all(root);std::cout<<"WAL_APPEND_FAILURE_NATIVE_COMPLETE "<<controls<<" FAILURES "<<failures<<'\n';return failures?1:0;
+        if (!boundaryOnly) {
+            check(reopenFlush(path(), FlushFault::File), "reopen requires successful file sync");
+            check(reopenFlush(path(), FlushFault::Directory), "directory sync failure leaves boundary unchanged");
+            check(reopenFlush(path(), FlushFault::Interrupted), "interrupted fsync is retried");
+            check(flushCompleteRecords(path(), false), "one fsync covers pending records in the same file");
+            check(flushCompleteRecords(path(), true), "never publish a partly flushed cross-segment record");
+            check(flushTimeline(path()), "switch advances a synced segment and a different timeline starts unknown");
+        }
+        require(controls == (boundaryOnly ? 1U : 253U), "complete append inventory");fs::remove_all(root);std::cout<<"WAL_APPEND_FAILURE_NATIVE_COMPLETE "<<controls<<" FAILURES "<<failures<<'\n';return failures?1:0;
     }catch(const std::exception& error){armed=false;std::cerr<<"WAL_APPEND_DRIVER_EXCEPTION "<<error.what()<<'\n';fs::remove_all(root);return 120;}
 }

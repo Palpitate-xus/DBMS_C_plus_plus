@@ -54182,6 +54182,10 @@ bool StorageEngine::recoverAllDatabases() {
             }
             continue;
         }
+        if (!wal->XLogFlush(wal->currentWriteLsn())) {
+            std::cerr << "[recovery] cannot sync WAL for " << dbname << std::endl;
+            return false;
+        }
         WalRecoveryReader scan(*wal);
         Lsn lsn = wal->earliestAvailableLsn();
         while (true) {

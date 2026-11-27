@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 记录日志已同步的位置
+
+PostgreSQL 18.6 从共享的写入结果读取已同步位置。SQLite 在需要时同步 WAL 文件，例如在检查点写回数据页之前。DuckDB 将提交标记写入日志后，要求文件写入器同步。本项目的 `pg_current_wal_flush_lsn()` 读取当前数据库已确认同步的日志位置。一次文件同步可以覆盖同一段中等待同步的多条完整记录。[PostgreSQL 读取同步位置](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlog.c#L6102) · [SQLite WAL 同步](https://github.com/sqlite/sqlite/blob/master/src/wal.c#L2229) · [DuckDB WAL 同步](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/write_ahead_log.cpp#L484)
+
+PostgreSQL 按整个集群报告进度。本项目按数据库、在同一服务进程内报告进度，插入与写入仍共用位置。普通客户端在启动恢复完成后连接。[测试报告](test-report.md#wal-flush-position-20261127) · [性能报告](performance-report-2026-10-30.md#wal-flush-position-cost-20261127)
+
 ## 2026-11-27 · 合并打开日志时的两遍检查
 
 PostgreSQL 的读取器保留当前日志段，切段后才换文件。SQLite 逐帧验证日志，并在同一次遍历中重建索引。DuckDB 先查找检查点标记，再决定是否重新读取和重放日志。本项目原先在打开日志时执行两遍相同的校验，现在用同一遍读取校验记录并取得日志末端。事务判断和数据恢复仍有各自的读取步骤。[PostgreSQL 日志读取](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlogreader.c#L1437) · [SQLite 日志索引恢复](https://github.com/sqlite/sqlite/blob/master/src/wal.c#L1445) · [DuckDB 检查点判断与重放](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/wal_replay.cpp#L265)

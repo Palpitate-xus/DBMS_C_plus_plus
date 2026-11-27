@@ -6828,10 +6828,13 @@ struct SqlSessionSettingFunction {
 };
 
 bool isWalPositionFunction(const std::string& name) {
-    return name == "pg_current_wal_lsn" || name == "pg_current_wal_insert_lsn";
+    return name == "pg_current_wal_lsn" || name == "pg_current_wal_insert_lsn" ||
+           name == "pg_current_wal_flush_lsn";
 }
 
 struct SqlWalPositionFunction {
+    bool flushed = false;
+
     ExprValue operator()(const std::vector<ExprValue>&) const {
         throw DbError("XX000", "WAL position requires an active database");
     }
@@ -6839,8 +6842,7 @@ struct SqlWalPositionFunction {
     ExprValue invoke(StorageEngine& engine, const std::string& database) const {
         auto* wal = engine.getWAL(database);
         if (!wal) throw DbError("58030", "could not read the database WAL position");
-        // An insertion publishes its written byte boundary synchronously.
-        return ExprValue("pg_lsn", pg_lsn::format(wal->currentWriteLsn()));
+        return ExprValue("pg_lsn", pg_lsn::format(flushed ? wal->currentFlushLsn() : wal->currentWriteLsn()));
     }
 };
 
@@ -14454,6 +14456,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
     functions_["current_setting"] = SqlSessionSettingFunction{false};
     functions_["pg_current_wal_lsn"] = SqlWalPositionFunction{};
     functions_["pg_current_wal_insert_lsn"] = SqlWalPositionFunction{};
+    functions_["pg_current_wal_flush_lsn"] = SqlWalPositionFunction{true};
     functions_["pg_wal_lsn_diff"] = SqlWalLsnDiffFunction{};
     volatility_["pg_wal_lsn_diff"] = 'i';
     functions_["set_config"] = SqlSessionSettingFunction{true};

@@ -166,6 +166,9 @@ public:
     // value is only a progress hint for flush/recovery decisions.
     Lsn currentWriteLsn() const { return currentLsn_.load(std::memory_order_relaxed); }
 
+    // End of the retained WAL prefix this manager has synced to disk.
+    Lsn currentFlushLsn() const { return lastSyncedLsn_.load(std::memory_order_relaxed); }
+
     // Timeline ID (TLI). Default is 1. Used in segment file names.
     uint32_t timelineId() const { return timelineId_; }
     bool setTimeline(uint32_t tli);
@@ -235,7 +238,7 @@ private:
     Lsn lastRecordLsn_ = 0;         // LSN of the last inserted record
     bool hasLastRecord_ = false;    // false = no record yet (LSN 0 is valid)
     uint32_t lastRecordTotLen_ = 0; // xl_tot_len of that record
-    Lsn lastSyncedLsn_ = 0;         // bytes [0, lastSyncedLsn_) are fsync'd
+    std::atomic<Lsn> lastSyncedLsn_{0};
     mutable uint32_t earliestSeg_ = 0; // first segment present on this timeline
     mutable Lsn earliestRecordLsn_ = 0;
     mutable bool earliestSegValid_ = false;

@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以查看日志已保存到磁盘的位置</summary>
+
+用 SQL 就能分别查看日志写到了哪里，以及哪部分已经确认保存到磁盘。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#查看日志位置) · [测试报告](docs/test-report.md#wal-flush-position-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-flush-position-cost-20261127)
+
+</details>
+
+<details>
 <summary>启动时少读一遍日志</summary>
 
 数据库启动时会检查日志是否完整，并记下最后一条记录，方便接着写入。现在读一遍就能完成这两件事。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>保存和读取修改记录时少一步</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 保存和读取修改记录时少一步
 
 数据库读写日志时可以直接指定位置，把原来分两步做的事合成一步。
 
-2026-11-27 · [测试报告](docs/test-report.md#wal-positioned-io-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-positioned-io-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#wal-positioned-io-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-positioned-io-cost-20261127)
 
 ## 2026-11-27 · 批量导入数据更快了
 

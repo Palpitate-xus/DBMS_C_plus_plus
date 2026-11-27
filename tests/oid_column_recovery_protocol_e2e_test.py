@@ -36,6 +36,8 @@ def main():
                 assert server["process"].poll() is None and time.monotonic() < deadline, diagnostic.read_text()
                 time.sleep(0.05)
         wire = Wire(client, server["sock"])
+        wire.query("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), pg_current_wal_flush_lsn()) AS v",
+                   rows=[("0",)], fields=[("v", 1700)])
 
     def verify_key(key, ids, ready=b"I"):
         for predicate in (f"k='{key}'", f"k>='{key}' AND k<='{key}'"):

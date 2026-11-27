@@ -34,6 +34,19 @@ def read_position(wire, ready=b"I"):
     return value
 
 
+def read_flush_position(wire, ready=b"I"):
+    sql = "SELECT pg_catalog.pg_current_wal_flush_lsn() AS flushed"
+    messages = wire.send_statements(sql)
+    rows = wire.client.data_row_values(messages)
+    assert len(rows) == 1 and len(rows[0]) == 1 and rows[0][0] is not None, messages
+    position = rows[0][0].decode("ascii")
+    wire.check(sql, messages, rows=[(position,)], ready=ready, fields=[("flushed", PG_LSN)])
+    assert wire.client.row_description_fields(messages)[0][3:] == (PG_LSN, 8, -1, 0)
+    high, low = (int(piece, 16) for piece in position.split("/"))
+    assert position == f"{high:X}/{low:X}", position
+    return (high << 32) | low
+
+
 def active_wal_end(data_dir):
     segments = (Path(data_dir) / "info" / "pg_wal").glob("[0-9A-F]" * 24)
     return max((int(path.name[8:], 16) * SEGMENT_SIZE + path.stat().st_size
@@ -43,20 +56,25 @@ def active_wal_end(data_dir):
 def live_positions(wire, peer, data_dir):
     empty = read_position(wire)
     assert empty == active_wal_end(data_dir)
+    assert 0 <= read_flush_position(wire) <= empty
     wire.command("CREATE TABLE wal_probe(id int PRIMARY KEY, note text)", "CREATE TABLE")
     before = read_position(wire)
     assert before >= empty and before == active_wal_end(data_dir)
+    before_flush = read_flush_position(wire)
     wire.command("BEGIN", "BEGIN", b"T")
     wire.command("INSERT INTO wal_probe VALUES (1, 'kept'), (2, 'also kept')",
                  "INSERT 0 2", b"T")
     inserted = read_position(wire, b"T")
     assert inserted > before and inserted == active_wal_end(data_dir)
     assert read_position(peer) == inserted
+    flushed = read_flush_position(wire, b"T")
+    assert before_flush <= flushed <= inserted and read_flush_position(peer) == flushed
     wire.command("COMMIT", "COMMIT")
     committed = read_position(wire)
     assert committed > inserted and committed == active_wal_end(data_dir)
     assert read_position(wire) == committed
     assert read_position(peer) == committed
+    assert read_flush_position(wire) == read_flush_position(peer) == committed
     start_text = f"{before >> 32:X}/{before & 0xffffffff:X}"
     wire.query(f"SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '{start_text}') AS v",
                rows=[(str(committed - before),)], fields=[("v", NUMERIC)])
@@ -70,11 +88,13 @@ def live_positions(wire, peer, data_dir):
     wire.command("CHECKPOINT", "CHECKPOINT")
     checkpoint = read_position(wire)
     assert checkpoint > restored and checkpoint == active_wal_end(data_dir)
+    assert read_flush_position(wire) == checkpoint
 
 
 def sql_values(wire):
     for expression, result, oid in (
         ("pg_typeof(pg_catalog.pg_current_wal_insert_lsn())::text", "pg_lsn", 25),
+        ("pg_typeof(pg_catalog.pg_current_wal_flush_lsn())::text", "pg_lsn", 25),
         ("'00000001/0000000a'::pg_catalog.pg_lsn", "1/A", PG_LSN),
         ("'0/f'::text::pg_lsn", "0/F", PG_LSN),
         ("NULL::pg_lsn", None, PG_LSN),
@@ -102,6 +122,8 @@ def sql_values(wire):
         ("NULL::pg_lsn IS DISTINCT FROM NULL::int", "42883"),
         ("pg_wal_lsn_diff('0/0'::text, '0/0')", "42883"),
         ("pg_current_wal_lsn(1)", "42883"),
+        ("pg_current_wal_flush_lsn(1)", "42883"),
+        ("pg_current_wal_flush_lsn() OVER ()", "42809"),
         ("pg_wal_lsn_diff('0/0', '0/0') OVER ()", "42809"),
     ):
         wire.query(f"SELECT {expression} AS v", tag=None, state=state)
@@ -143,6 +165,28 @@ def binary_values(wire):
         assert wire.client.row_description_fields(messages) == [(b"v", 0, 0, PG_LSN, 8, -1, 1)]
         assert wire.client.data_row_values(messages) == [[value]]
         assert messages[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")]
+
+    target = read_flush_position(wire)
+    written = read_position(wire)
+    for call, expected in (("pg_current_wal_lsn", written), ("pg_current_wal_insert_lsn", written),
+                           ("pg_current_wal_flush_lsn", target)):
+        for qualifier in ("", "pg_catalog."):
+            sql = f"SELECT {qualifier}{call}() AS lsn"
+            statement = wire.exchange(wire.parse(sql) + wire.packet(b"D", b"S\0") + wire.packet(b"S"))
+            assert [kind for kind, _ in statement] == [b"1", b"t", b"T", b"Z"], statement
+            assert wire.client.row_description_fields(statement) == [(b"lsn", 0, 0, PG_LSN, 8, -1, 0)]
+            messages = bind_positions(wire, sql, ())
+            assert [kind for kind, _ in messages] == [b"1", b"2", b"T", b"D", b"C", b"Z"], messages
+            assert wire.client.row_description_fields(messages) == [(b"lsn", 0, 0, PG_LSN, 8, -1, 1)]
+            assert wire.client.data_row_values(messages) == [[struct.pack("!Q", expected)]]
+
+
+def flush_under_user_role(wire):
+    wire.command("CREATE ROLE wal_position_reader", "CREATE ROLE")
+    expected = read_flush_position(wire)
+    wire.command("SET ROLE wal_position_reader", "SET")
+    assert read_flush_position(wire) == expected
+    wire.command("RESET ROLE", "RESET")
 
 
 def resolved_input_type(wire):
@@ -521,6 +565,7 @@ def main():
         runner.reconnect_ours(server, client)
         reconnected = Wire(client, server["sock"])
         assert read_position(reconnected) == active_wal_end(server["dir"])
+        flush_under_user_role(reconnected)
         typed_routines(reconnected)
         create_sort_table(reconnected)
         ordered_positions(reconnected)

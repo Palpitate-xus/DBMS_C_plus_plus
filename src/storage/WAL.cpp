@@ -103,7 +103,10 @@ uint64_t alignLen(uint64_t len, uint64_t align) {
 }
 
 bool syncFileDescriptor(int fd) {
-    return fd >= 0 && ::fsync(fd) == 0;
+    if (fd < 0) return false;
+    int result;
+    do { result = ::fsync(fd); } while (result != 0 && errno == EINTR);
+    return result == 0;
 }
 
 bool syncDirectory(const std::filesystem::path& path) {
@@ -872,6 +875,7 @@ bool WALManager::ensureOpen(bool createDirectory) {
         if (!persistTimeline()) return false;
     }
 
+    lastSyncedLsn_ = 0;
     if (!refreshCurrentLsnFromDisk()) return false;
     open_ = true;
     earliestSegValid_ = false;
@@ -880,8 +884,6 @@ bool WALManager::ensureOpen(bool createDirectory) {
         open_ = false;
         return false;
     }
-    // Everything on disk is already durable by definition.
-    lastSyncedLsn_ = currentLsn_.load(std::memory_order_relaxed);
     earliestSegValid_ = false;
     return true;
 }
@@ -1100,6 +1102,7 @@ bool WALManager::setTimeline(uint32_t tli) {
     if (walLock < 0) return false;
 
     const uint32_t previousTli = timelineId_;
+    lastSyncedLsn_ = 0;
     timelineId_ = tli;
     // Segment filenames embed the timeline; cached fd/path state must be
     // rebuilt and the tail state re-derived after the switch.
@@ -1107,7 +1110,6 @@ bool WALManager::setTimeline(uint32_t tli) {
     earliestSegValid_ = false;
 
     if (persistTimeline() && refreshCurrentLsnFromDisk() && scanWalTail()) {
-        lastSyncedLsn_ = currentLsn_;
         releaseWalFileLock(walLock);
         return true;
     }
@@ -1121,11 +1123,7 @@ bool WALManager::setTimeline(uint32_t tli) {
     const bool restored = persistTimeline() &&
                           refreshCurrentLsnFromDisk() &&
                           scanWalTail();
-    if (restored) {
-        lastSyncedLsn_ = currentLsn_;
-    } else {
-        open_ = false;
-    }
+    if (!restored) open_ = false;
     releaseWalFileLock(walLock);
     return false;
 }
@@ -1290,7 +1288,7 @@ Lsn WALManager::switchWal() {
             }
             remaining -= chunk;
         }
-        if (::fsync(fd) < 0) {
+        if (!syncFileDescriptor(fd)) {
             releaseWalFileLock(walLock);
             return INVALID_LSN;
         }
@@ -1298,6 +1296,8 @@ Lsn WALManager::switchWal() {
 
     const Lsn next = static_cast<Lsn>(curSeg + 1) * kSegmentSize;
     currentLsn_.store(next, std::memory_order_relaxed);
+    if (currentFlushLsn() > static_cast<Lsn>(curSeg) * kSegmentSize)
+        lastSyncedLsn_ = next;
     closeWriteFd();
     releaseWalFileLock(walLock);
     return next;
@@ -1642,14 +1642,14 @@ bool WALManager::syncSegment(uint32_t segNo) {
     // Reuse the long-lived append descriptor when it targets this segment;
     // otherwise open briefly read-only (fsync does not require write access).
     if (writeFdValid_ && writeFdSeg_ == segNo && writeFd_ >= 0) {
-        return ::fsync(writeFd_) == 0;
+        return syncFileDescriptor(writeFd_);
     }
     auto path = segmentPath(segNo);
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
-    int r = ::fsync(fd);
+    const bool synced = syncFileDescriptor(fd);
     ::close(fd);
-    return r == 0;
+    return synced;
 }
 
 Lsn WALManager::XLogInsert(uint8_t rmid, uint8_t info, uint64_t xid,
@@ -1755,7 +1755,8 @@ bool WALManager::XLogFlush(Lsn targetLsn) {
     }
     // The synced prefix ends just before lastSyncedLsn_. A record beginning
     // there still needs to be flushed, even if the previous record was synced.
-    if (targetLsn != 0 && targetLsn < lastSyncedLsn_) {
+    const Lsn synced = currentFlushLsn();
+    if (targetLsn != 0 && targetLsn < synced) {
         releaseWalFileLock(walLock);
         return true;
     }
@@ -1776,21 +1777,38 @@ bool WALManager::XLogFlush(Lsn targetLsn) {
             return false;
         }
     }
-    if (endLsn <= lastSyncedLsn_) {
+    if (endLsn <= synced) {
         releaseWalFileLock(walLock);
         return true;
     }
-    uint32_t startSeg = (lastSyncedLsn_ == 0)
-        ? segmentNumber(earliestAvailableLsn())
-        : segmentNumber(lastSyncedLsn_);
-    uint32_t endSeg = segmentNumber(endLsn - 1);
-    for (uint32_t seg = startSeg; seg <= endSeg; ++seg) {
-        if (!syncSegment(seg)) {
+    const uint32_t startSeg = std::max(segmentNumber(earliestAvailableLsn()), segmentNumber(synced));
+    const uint32_t endSeg = segmentNumber(endLsn - 1);
+    if (startSeg > endSeg) {
+        releaseWalFileLock(walLock);
+        return false;
+    }
+    for (uint64_t seg = startSeg; seg <= endSeg; ++seg) {
+        if (!syncSegment(static_cast<uint32_t>(seg))) {
             releaseWalFileLock(walLock);
             return false;
         }
     }
-    if (endLsn > lastSyncedLsn_) lastSyncedLsn_ = endLsn;
+    // A segment's contents and its directory entry must both survive a crash.
+    if ((synced == 0 || segmentNumber(synced - 1) != endSeg) && !syncFileDescriptor(directoryFd_)) {
+        releaseWalFileLock(walLock);
+        return false;
+    }
+    if (synced == 0) {
+        const auto parent = walDir_.parent_path();
+        if (!syncDirectory(parent.empty() ? std::filesystem::path(".") : parent)) {
+            releaseWalFileLock(walLock);
+            return false;
+        }
+    }
+    // fsync covers the whole file. Include pending records in that same
+    // final segment, but never publish part of a record spanning two files.
+    const Lsn written = currentWriteLsn();
+    lastSyncedLsn_ = segmentNumber(written - 1) == endSeg ? written : endLsn;
     releaseWalFileLock(walLock);
     return true;
 }
@@ -1845,12 +1863,12 @@ void WALManager::reset() {
     for (const auto& entry : std::filesystem::directory_iterator(walDir_)) {
         std::filesystem::remove_all(entry.path(), ec);
     }
+    lastSyncedLsn_ = 0;
     currentLsn_ = 0;
     timelineId_ = 1;
     lastRecordLsn_ = 0;
     hasLastRecord_ = false;
     lastRecordTotLen_ = 0;
-    lastSyncedLsn_ = 0;
     earliestSeg_ = 0;
     earliestRecordLsn_ = 0;
     earliestSegValid_ = false;

@@ -3134,11 +3134,11 @@ COPY public.users (id, name) FROM STDIN WITH (FORMAT csv, ON_ERROR ignore, REJEC
 ### 查看日志位置
 
 ```sql
-SELECT pg_current_wal_lsn(), pg_current_wal_insert_lsn();
+SELECT pg_current_wal_lsn(), pg_current_wal_insert_lsn(), pg_current_wal_flush_lsn();
 SELECT pg_wal_lsn_diff('1/0', '0/FFFFFFFF');  -- 返回 1
 ```
 
-前两个函数返回当前连接的数据库已经写到的日志位置，类型为 `pg_lsn`。本项目在写入后立即更新位置，因此这两个函数使用同一个写入计数。计算差值时，后一次的位置放在前面，即可得到两次读取之间增加的字节数。同一服务进程中，其他连接为这个数据库写入的日志也算在内。 [测试报告](test-report.md#wal-position-20261127)
+三个函数都返回 `pg_lsn`。前两个函数返回当前数据库已写到的位置，共用同一个写入计数。`pg_current_wal_flush_lsn()` 返回当前服务已确认保存到磁盘的位置，同一服务进程中的其他连接也能看到它。写入位置可能领先于已保存的位置。计算差值时，将后一次的日志位置放在前面，就能得到这段时间写入的字节数。[写入位置测试](test-report.md#wal-position-20261127) · [保存位置测试](test-report.md#wal-flush-position-20261127)
 
 SQL 和 PL/pgSQL 自定义标量函数可以使用 `pg_lsn` 作为参数类型或返回类型。下面的函数接收上次记录的位置，返回到现在多写了多少字节。
 
