@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 log both same-page update versions in one heap image",
+      "gap_ids": ["DML-03", "TXN-03", "TXN-05", "WAL-01"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/update_wal_failure_test.cpp", "tests/redo_crash_recovery_test.cpp", "tests/integer_index_write_protocol_e2e_test.py", "tests/mvcc_update_test.cpp"],
+      "verification": [
+        "Decode one after-image and verify the old tuple's successor and the new tuple's transaction identity.",
+        "Fail the after-image append and verify that the original heap row and index position survive.",
+        "Replay new and old WAL across same-page and cross-page updates after restoring the checkpoint heap image."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 preserve external text without reading it in projected updates",
       "gap_ids": ["DML-03", "STO-06", "TXN-05"],
       "status": "partial",

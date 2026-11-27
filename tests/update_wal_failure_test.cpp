@@ -1,17 +1,39 @@
+// test_link_flags: -Wl,--wrap=_ZN4dbms10WALManager10XLogInsertEhhmRKSt6vectorIcSaIcEE
 #include "access/BPTree.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
+#include "storage/HeapTupleHeader.h"
+#include "storage/HeapWalIdentity.h"
 #include "storage/PageAllocator.h"
+#include "storage/PageWrapper.h"
 #include "storage/WAL.h"
 #include "test_utils.h"
 
+#include <array>
 #include <cassert>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 extern dbms::StorageEngine g_engine;
+
+namespace {
+thread_local bool failNextAfterImage = false;
+}
+
+extern "C" dbms::Lsn __real__ZN4dbms10WALManager10XLogInsertEhhmRKSt6vectorIcSaIcEE(
+    dbms::WALManager*, uint8_t, uint8_t, uint64_t, const std::vector<char>&);
+extern "C" dbms::Lsn __wrap__ZN4dbms10WALManager10XLogInsertEhhmRKSt6vectorIcSaIcEE(
+    dbms::WALManager* wal, uint8_t resource, uint8_t action, uint64_t xid, const std::vector<char>& bytes) {
+    if (failNextAfterImage && resource == dbms::RM_HEAP_ID && action == dbms::XLOG_HEAP_PAGE_AFTER) {
+        failNextAfterImage = false;
+        return dbms::INVALID_LSN;
+    }
+    return __real__ZN4dbms10WALManager10XLogInsertEhhmRKSt6vectorIcSaIcEE(wal, resource, action, xid, bytes);
+}
 
 namespace {
 
@@ -145,12 +167,86 @@ void test_update_stops_before_heap_when_wal_fails(bool reclaimedPage) {
               << std::endl;
 }
 
+void test_same_page_after_image() {
+    using namespace dbms;
+    const std::string testName = "update_same_page_after_image";
+    const std::string database = testDbPath(testName);
+    cleanupTestDb(testName);
+    assert(g_engine.createDatabase(database, "utf8") == DBStatus::OK);
+    TableSchema schema;
+    schema.tablename = "t";
+    schema.append(makeIntColumn("id", false, 4, true));
+    schema.append(makeVarCharColumn("value", false, 40));
+    assert(g_engine.createTable(database, schema) == DBStatus::OK);
+    assert(g_engine.insert(database, "t", {{"id", "1"}, {"value", "original"}}) == DBStatus::OK);
+    const auto rid = [&]() {
+        int64_t result = -1;
+        auto* index = g_engine.getPKIndex(database, "t");
+        assert(index && index->search("1", result));
+        return result;
+    };
+    const auto originalRid = rid();
+    failNextAfterImage = true;
+    assert(g_engine.update(database, "t", {{"value", "changed"}}, {"=id 1"}) == DBStatus::IO_ERROR);
+    assert(!failNextAfterImage && !g_engine.inTransaction());
+    assertOriginal(database, "original", "changed");
+    assert(rid() == originalRid);
+
+    const auto* wal = g_engine.getWAL(database);
+    assert(wal);
+    const Lsn start = wal->currentWriteLsn();
+    assert(g_engine.update(database, "t", {{"value", "changed"}}, {"=id 1"}) == DBStatus::OK);
+    uint32_t originalPage = 0, successorPage = 0;
+    uint16_t originalSlot = 0, successorSlot = 0;
+    StorageEngine::decodeRid(originalRid, originalPage, originalSlot);
+    StorageEngine::decodeRid(rid(), successorPage, successorSlot);
+    assert(originalPage == successorPage && originalSlot != successorSlot);
+    size_t before = 0, after = 0;
+    for (Lsn at = start; at < wal->currentWriteLsn();) {
+        const auto record = wal->ReadRecord(at);
+        assert(record && record->header.xl_tot_len > 0);
+        at += record->header.xl_tot_len;
+        heap_wal_identity::PageImage image;
+        if (!heap_wal_identity::decodePageImage(*record, image) || image.table != "t") continue;
+        assert(image.block == originalPage && image.fork == 0);
+        if (record->info() == XLOG_HEAP_PAGE_BEFORE) {
+            ++before;
+            continue;
+        }
+        ++after;
+        std::array<char, PgPage::PAGE_SIZE> bytes{};
+        assert(image.storedLength + image.gapLength == bytes.size());
+        std::memcpy(bytes.data(), image.bytes, image.gapOffset);
+        std::memcpy(bytes.data() + image.gapOffset + image.gapLength,
+                    image.bytes + image.gapOffset, image.storedLength - image.gapOffset);
+        PageWrapper page(bytes.data(), bytes.size(), schema.formatVersion);
+        const auto tupleHeader = [&](uint16_t slot) {
+            const char* tuple = nullptr;
+            size_t length = 0;
+            assert(page.read(slot, tuple, length) && length >= sizeof(HeapTupleHeaderData));
+            HeapTupleHeaderData header{};
+            std::memcpy(&header, tuple, sizeof(header));
+            return header;
+        };
+        const auto oldHeader = tupleHeader(originalSlot);
+        const auto newHeader = tupleHeader(successorSlot);
+        assert(oldHeader.t_fields.t_xmax == record->header.xl_xid && (oldHeader.t_infomask & HEAP_UPDATED));
+        assert(newHeader.t_fields.t_xmin == record->header.xl_xid);
+        assert(oldHeader.t_ctid_page == successorPage && newHeader.t_ctid_page == successorPage);
+        assert(oldHeader.t_ctid_offset == successorSlot + 1 && newHeader.t_ctid_offset == successorSlot + 1);
+    }
+    assert(before == 1 && after == 1);
+    cleanupTestDb(testName);
+    std::cout << "[UPDATE WAL] one AFTER image installed both same-page versions" << std::endl;
+}
+
 }  // namespace
 
 int main() {
     dbms::TypeRegistry::instance().bootstrap();
     test_update_stops_before_heap_when_wal_fails(false);
     test_update_stops_before_heap_when_wal_fails(true);
+    test_same_page_after_image();
     finalCleanupTestData();
     return 0;
 }

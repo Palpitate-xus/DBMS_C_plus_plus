@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 同页更新合并日志
+
+旧行和新行位于同一页时，持有页锁完成两处修改，用一次更新后的页镜像恢复这两个版本。旧行保留原槽位，事务快照仍可读到旧值。跨页更新保留各自的页镜像。`DML-03`、`TXN-03`、`TXN-05` 和 `WAL-01` 保持部分实现。索引仍随新行位置维护，HOT 索引复用和清理仍待实现。 [测试报告](test-report.md#same-page-update-wal-20261127) · [性能报告](performance-report-2026-10-30.md#same-page-update-wal-cost-20261127)
+
 ## 2026-11-27 · 更新只读取需要的大字段
 
 普通堆表的更新可从同一列的旧行沿用未使用的页外 `text`。筛选、赋值和 `RETURNING` 的列引用按绑定的列名确定，参数化语句也可使用此路径。含 CHECK、外键、生成列、额外索引、触发器、行安全策略或逻辑发布的表继续按原语义读取行值。`DML-03`、`STO-06` 和 `TXN-05` 仍为部分实现。其他页外类型与更复杂的表达式仍需扩展。 [测试报告](test-report.md#projected-update-toast-20261127) · [性能报告](performance-report-2026-10-30.md#projected-update-toast-cost-20261127)

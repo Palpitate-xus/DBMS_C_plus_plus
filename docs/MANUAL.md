@@ -1419,6 +1419,8 @@ UPDATE users SET AGE = 18 WHERE AGE < 18 RETURNING *;
 
 `UPDATE ... RETURNING` 可以返回修改前后的值。例如用 `RETURNING OLD.n, NEW.n` 查看计数变化。收集更新结果时，数据库可以复用已经读取的未改动大字段。 [测试报告](test-report.md#toast-update-result-20261127)
 
+更新生成的新记录与旧记录位于同一页时，数据库在一份日志页镜像中保存两处变化。新记录移到另一页时，两页分别记录。 [恢复验证](test-report.md#same-page-update-wal-20261127)
+
 ### 修改分区表中的记录
 
 已有范围、列表或哈希分区的部分持久表可以执行单表 `UPDATE`。修改分区键后，数据库会把记录移到对应的分区。找不到目标分区时，整条语句回滚并返回 `23514`。假如 `events` 已经按 `bucket` 建好分区，可以用下面的语句修改编号为 7 的记录，并查看修改前后的分区键。

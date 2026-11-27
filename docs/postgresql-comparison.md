@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 同页更新合并日志
+
+PostgreSQL 18.6 记录普通更新时，如果旧行和新行在同一页，只登记一次缓冲页。恢复时据此在同一页重放两处更改。SQLite 的日志以页为单位，读事务选择其快照可见的已提交页。DuckDB 按列维护更新向量，在修改索引所需的列时可以走删除和插入。 [PostgreSQL 更新日志](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/heapam.c#L8638) · [PostgreSQL 重放](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/heapam_xlog.c#L723) · [SQLite 日志](https://github.com/sqlite/sqlite/blob/version-3.50.4/src/wal.c#L99) · [DuckDB 更新算子](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_update.cpp)
+
+本项目在一份现有格式的页镜像内保存同页更新的两个行版本。普通索引仍维护新行位置。PostgreSQL 的 HOT 另外还可在符合条件时复用已有索引项。 [PostgreSQL HOT](https://www.postgresql.org/docs/18/storage-hot.html) · [测试报告](test-report.md#same-page-update-wal-20261127)
+
 ## 2026-11-27 · 更新只读取需要的大字段
 
 PostgreSQL 保存未更改字段的页外引用，更新其他列时可以省去读取和写入页外数据的开销。SQLite 记录更新涉及哪些列，再根据外键和触发器加载它们需要的旧值，并准备新的行记录。DuckDB 可以对指定的列进行更新，在涉及索引的情况下重新插入行。 [PostgreSQL TOAST](https://www.postgresql.org/docs/18/storage-toast.html) · [SQLite 更新代码](https://github.com/sqlite/sqlite/blob/version-3.50.4/src/update.c) · [DuckDB 更新算子](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_update.cpp)

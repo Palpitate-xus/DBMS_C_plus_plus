@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>更新同一页里的记录，少写一份日志</summary>
+
+更新一行时，如果新旧记录能放在同一页，数据库会把两处变化合写到一份日志里。
+
+2026-11-27 · [测试报告](docs/test-report.md#same-page-update-wal-20261127) · [性能报告](docs/performance-report-2026-10-30.md#same-page-update-wal-cost-20261127)
+
+</details>
+
+<details>
 <summary>只改计数时，可以跳过长正文</summary>
 
 例如给文章的阅读量加一，只取回新计数，数据库可以直接沿用原来保存的正文。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>取回更新结果时，少读一次长正文</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 取回更新结果时，少读一次长正文
 
 例如，增加文章阅读量并同时取回新计数时，数据库可以直接使用已经读过的正文。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#更新) · [测试报告](docs/test-report.md#toast-update-result-20261127) · [性能报告](docs/performance-report-2026-10-30.md#toast-update-result-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#更新) · [测试报告](docs/test-report.md#toast-update-result-20261127) · [性能报告](docs/performance-report-2026-10-30.md#toast-update-result-cost-20261127)
 
 ## 2026-11-27 · 只改阅读量时，长正文不用重写
 

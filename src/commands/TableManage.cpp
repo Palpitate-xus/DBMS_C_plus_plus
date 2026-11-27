@@ -40040,9 +40040,24 @@ DBStatus StorageEngine::updateInternal(
                     ? DBStatus::IO_ERROR : rollbackStatus;
             }
 
-            // Insert NEW first.  Other snapshots reject its uncommitted xmin,
-            // while the writer can see it immediately.  OLD remains intact
-            // until its xmax/ctid are changed below.
+            // A same-page successor and its predecessor can be installed
+            // together in one page image. Cross-page updates still publish
+            // NEW first, then link OLD from its own page.
+            const auto retireOldTuple = [&](PageWrapper& staged, ItemPointer successor) {
+                const char* oldData = nullptr;
+                size_t oldLength = 0;
+                if (!staged.read(slotId, oldData, oldLength) ||
+                    stripRowHeader(oldData, oldLength, tbl.formatVersion, tbl.len()) != row) {
+                    return DBStatus::CORRUPTED_DATA;
+                }
+                std::string oldTuple(oldData, oldLength);
+                if (!markTupleDeletedByCurrentCommand(oldTuple.data(), oldTuple.size(), tbl.formatVersion))
+                    return DBStatus::CORRUPTED_DATA;
+                setRowCtid(oldTuple.data(), oldTuple.size(), tbl.formatVersion, successor);
+                castHeapHeader(oldTuple.data())->t_infomask |= HEAP_UPDATED;
+                return staged.update(slotId, oldTuple.data(), oldTuple.size())
+                    ? DBStatus::OK : DBStatus::IO_ERROR;
+            };
             auto* fsm = getFSM(dbname, tablename);
             auto tryInsertVersion = [&](uint32_t candidate, bool probe, bool reserved, bool& inserted,
                                         uint16_t& insertedSlot) -> DBStatus {
@@ -40061,69 +40076,39 @@ DBStatus StorageEngine::updateInternal(
                     pa->rememberFreeSpace(candidate, page.freeSpace());
                     return DBStatus::OK;
                 }
-                DBStatus writeStatus = DBStatus::OK;
-                {
-                    const Lsn beforeLsn = walPageImage(
-                        dbname, tablename, candidate, buffer,
-                        pa->pageSize(), true);
-                    if (beforeLsn == INVALID_LSN) {
-                        writeStatus = DBStatus::IO_ERROR;
-                    } else {
-                        std::vector<char> stagedBuffer(
-                            buffer, buffer + pa->pageSize());
-                        PageWrapper stagedPage(
-                            stagedBuffer.data(), pa->pageSize(),
-                            tbl.formatVersion);
-                        uint16_t stagedSlot = 0;
-                        const bool stagedInsert = stagedPage.insert(
-                            newRow.data(), newRow.size(), stagedSlot);
-                        const char* insertedData = nullptr;
-                        size_t insertedLength = 0;
-                        bool finalized = stagedInsert && stagedPage.read(
-                            stagedSlot, insertedData, insertedLength);
-                        if (finalized) {
-                            std::string mutableNew(insertedData, insertedLength);
-                            setRowCtid(
-                                mutableNew.data(), mutableNew.size(),
-                                tbl.formatVersion,
-                                ItemPointer{
-                                    candidate,
-                                    static_cast<OffsetNumber>(stagedSlot + 1)});
-                            finalized = stagedPage.update(
-                                stagedSlot, mutableNew.data(),
-                                mutableNew.size());
-                        }
-                        if (stagedInsert && !finalized) {
-                            writeStatus = DBStatus::CORRUPTED_DATA;
-                        } else if (finalized) {
-                            const Lsn lsn = walPageImage(
-                                dbname, tablename, candidate,
-                                stagedBuffer.data(), pa->pageSize(), false);
-                            if (lsn == INVALID_LSN) {
-                                writeStatus = DBStatus::IO_ERROR;
-                            } else {
-                                std::memcpy(
-                                    buffer, stagedBuffer.data(),
-                                    pa->pageSize());
-                                setPageLsnAndChecksum(buffer, lsn);
-                                insertedSlot = stagedSlot;
-                                inserted = true;
-                                const size_t freePercent =
-                                    stagedPage.freeSpace() * 100 /
-                                    pa->pageSize();
-                                fsm->setFreePercent(
-                                    candidate,
-                                    static_cast<uint8_t>(freePercent));
-                                getVM(dbname, tablename)->setAllVisible(
-                                    candidate, false);
-                            }
-                        }
-                        if (inserted) {
-                            pa->markDirty(candidate);
-                        }
-                    }
+
+                std::vector<char> stagedBuffer(buffer, buffer + pa->pageSize());
+                PageWrapper stagedPage(stagedBuffer.data(), pa->pageSize(), tbl.formatVersion);
+                uint16_t stagedSlot = 0;
+                if (!stagedPage.insert(newRow.data(), newRow.size(), stagedSlot)) return DBStatus::OK;
+                const char* insertedData = nullptr;
+                size_t insertedLength = 0;
+                if (!stagedPage.read(stagedSlot, insertedData, insertedLength))
+                    return DBStatus::CORRUPTED_DATA;
+                const ItemPointer successor{candidate, static_cast<OffsetNumber>(stagedSlot + 1)};
+                std::string newTuple(insertedData, insertedLength);
+                setRowCtid(newTuple.data(), newTuple.size(), tbl.formatVersion, successor);
+                if (!stagedPage.update(stagedSlot, newTuple.data(), newTuple.size()))
+                    return DBStatus::CORRUPTED_DATA;
+                if (candidate == pageId) {
+                    const auto status = retireOldTuple(stagedPage, successor);
+                    if (status != DBStatus::OK) return status;
                 }
-                return writeStatus;
+
+                if (walPageImage(dbname, tablename, candidate, buffer, pa->pageSize(), true) == INVALID_LSN)
+                    return DBStatus::IO_ERROR;
+                const Lsn lsn = walPageImage(dbname, tablename, candidate,
+                                             stagedBuffer.data(), pa->pageSize(), false);
+                if (lsn == INVALID_LSN) return DBStatus::IO_ERROR;
+                std::memcpy(buffer, stagedBuffer.data(), pa->pageSize());
+                setPageLsnAndChecksum(buffer, lsn);
+                pa->markDirty(candidate);
+                fsm->setFreePercent(candidate,
+                    static_cast<uint8_t>(stagedPage.freeSpace() * 100 / pa->pageSize()));
+                getVM(dbname, tablename)->setAllVisible(candidate, false);
+                insertedSlot = stagedSlot;
+                inserted = true;
+                return DBStatus::OK;
             };
 
             uint32_t newPageId = 0;
@@ -40194,88 +40179,41 @@ DBStatus StorageEngine::updateInternal(
             updateLog.rowIdx = actualRid;
             updateLog.newRowData = strippedNewRow;
 
-            // Retire OLD without overwriting its body.  Keeping it as a
-            // normal line pointer is essential: redirecting it now would make
-            // snapshots that predate this update follow NEW incorrectly.
-            DBStatus retireStatus = DBStatus::OK;
-            if (!lockManager_.pageLockExclusive(dbname, tablename, pageId)) {
-                retireStatus = DBStatus::LOCK_CONFLICT;
-            } else {
-                char* oldPageBuffer = pa->fetchPage(pageId);
-                if (!oldPageBuffer) {
-                    retireStatus = DBStatus::IO_ERROR;
-                } else {
-                    PageWrapper oldPage(
-                        oldPageBuffer, pa->pageSize(), tbl.formatVersion);
-                    const char* oldData = nullptr;
-                    size_t oldLength = 0;
-                    if (!oldPage.isValid() ||
-                        !oldPage.read(slotId, oldData, oldLength) ||
-                        stripRowHeader(oldData, oldLength, tbl.formatVersion,
-                                       tbl.len()) != row) {
-                        retireStatus = DBStatus::CORRUPTED_DATA;
-                    } else {
-                        const Lsn beforeLsn = walPageImage(
-                            dbname, tablename, pageId, oldPageBuffer,
-                            pa->pageSize(), true);
-                        if (beforeLsn == INVALID_LSN) {
-                            retireStatus = DBStatus::IO_ERROR;
-                        } else {
-                            std::vector<char> stagedOldBuffer(
-                                oldPageBuffer,
-                                oldPageBuffer + pa->pageSize());
-                            PageWrapper stagedOldPage(
-                                stagedOldBuffer.data(), pa->pageSize(),
-                                tbl.formatVersion);
-                            std::string mutableOld(oldData, oldLength);
-                            if (!markTupleDeletedByCurrentCommand(
-                                    mutableOld.data(), mutableOld.size(),
-                                    tbl.formatVersion)) {
-                                retireStatus = DBStatus::CORRUPTED_DATA;
-                            }
-                            setRowCtid(
-                                mutableOld.data(), mutableOld.size(),
-                                tbl.formatVersion,
-                                ItemPointer{
-                                    newPageId,
-                                    static_cast<OffsetNumber>(newSlotId + 1)});
-                            auto* oldHeader = castHeapHeader(mutableOld.data());
-                            oldHeader->t_infomask |= HEAP_UPDATED;
-                            if (retireStatus == DBStatus::OK) {
-                                if (!stagedOldPage.update(
-                                        slotId, mutableOld.data(),
-                                        mutableOld.size())) {
-                                    retireStatus = DBStatus::IO_ERROR;
-                                } else {
-                                    const Lsn lsn = walPageImage(
-                                        dbname, tablename, pageId,
-                                        stagedOldBuffer.data(), pa->pageSize(),
-                                        false);
-                                    if (lsn == INVALID_LSN) {
-                                        retireStatus = DBStatus::IO_ERROR;
-                                    } else {
-                                        std::memcpy(
-                                            oldPageBuffer,
-                                            stagedOldBuffer.data(),
-                                            pa->pageSize());
-                                        setPageLsnAndChecksum(oldPageBuffer, lsn);
-                                        pa->markDirty(pageId);
-                                        getVM(dbname, tablename)->setAllVisible(
-                                            pageId, false);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    pa->unpinPage(pageId);
+            if (newPageId != pageId) {
+                const auto retirePredecessor = [&]() -> DBStatus {
+                    if (!lockManager_.pageLockExclusive(dbname, tablename, pageId))
+                        return DBStatus::LOCK_CONFLICT;
+                    HeapPageGuard pageGuard{lockManager_, *pa, dbname, tablename, pageId};
+                    char* buffer = pa->fetchPage(pageId);
+                    if (!buffer) return DBStatus::IO_ERROR;
+                    pageGuard.pinned = true;
+                    PageWrapper page(buffer, pa->pageSize(), tbl.formatVersion);
+                    if (!page.isValid()) return DBStatus::CORRUPTED_DATA;
+
+                    // Keep OLD as a normal line pointer for older snapshots.
+                    std::vector<char> stagedBuffer(buffer, buffer + pa->pageSize());
+                    PageWrapper stagedPage(stagedBuffer.data(), pa->pageSize(), tbl.formatVersion);
+                    const auto status = retireOldTuple(stagedPage,
+                        ItemPointer{newPageId, static_cast<OffsetNumber>(newSlotId + 1)});
+                    if (status != DBStatus::OK) return status;
+
+                    if (walPageImage(dbname, tablename, pageId, buffer, pa->pageSize(), true) == INVALID_LSN)
+                        return DBStatus::IO_ERROR;
+                    const Lsn lsn = walPageImage(dbname, tablename, pageId,
+                                                 stagedBuffer.data(), pa->pageSize(), false);
+                    if (lsn == INVALID_LSN) return DBStatus::IO_ERROR;
+                    std::memcpy(buffer, stagedBuffer.data(), pa->pageSize());
+                    setPageLsnAndChecksum(buffer, lsn);
+                    pa->markDirty(pageId);
+                    getVM(dbname, tablename)->setAllVisible(pageId, false);
+                    return DBStatus::OK;
+                };
+                const auto status = retirePredecessor();
+                if (status != DBStatus::OK) {
+                    lockManager_.unlock(tablename);
+                    const DBStatus rollbackStatus = rollbackTransaction();
+                    return rollbackStatus == DBStatus::OK ? status : rollbackStatus;
                 }
-                lockManager_.pageUnlock(dbname, tablename, pageId);
-            }
-            if (retireStatus != DBStatus::OK) {
-                lockManager_.unlock(tablename);
-                const DBStatus rollbackStatus = rollbackTransaction();
-                return rollbackStatus == DBStatus::OK
-                    ? retireStatus : rollbackStatus;
             }
 
             // Commit writeback needs both sides of a cross-page version
