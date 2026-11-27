@@ -6748,6 +6748,10 @@ struct DeclaredArraySearchScalarFunction {
 };
 struct DeclaredArrayFillScalarFunction {
     ExprValue operator()(const std::vector<ExprValue>& args) const {
+        return invoke(args, nullptr);
+    }
+
+    ExprValue invoke(const std::vector<ExprValue>& args, const ExprEvaluator* evaluator) const {
         if (args.size() != 2 && args.size() != 3)
             throw DbError("42883", "array_fill requires two or three arguments");
         if (args[1].isNull || (args.size() == 3 && args[2].isNull))
@@ -6792,10 +6796,42 @@ struct DeclaredArrayFillScalarFunction {
             if (int64_t(dimension.lower) + dimension.length > INT32_MAX)
                 throw DbError("54000", "array upper bound is too large");
 
-        const auto& element = args.front();
-        const auto elementType = ExprHelper::canonicalResultTypeName(element.typeName);
+        const auto& input = args.front();
+        const auto elementType = ExprHelper::canonicalResultTypeName(input.typeName);
         const auto resultType = elementType + "[]";
-        if (!count) return ExprValue(resultType, "{}", false);
+        static const std::set<std::string> reusableElements{
+            "text", "name", "smallint", "integer", "bigint", "numeric",
+            "boolean", "bytea", "box", "pg_lsn"
+        };
+        const bool reuse = evaluator && reusableElements.count(elementType);
+        // Older stored values can still have a noncanonical spelling (for
+        // example a lowercase WAL position). Run the scalar codec once.
+        ExprValue element = input;
+        if (reuse && count) {
+            element = elementType == "pg_lsn" ? castPgLsn(input, elementType)
+                : implicitRuntimeValue(*evaluator, input, elementType);
+        }
+        const auto typedElements = [&](ExprValue& result) {
+            if (!reuse) return;
+            std::vector<DatumArrayDimension> bounds;
+            std::vector<ExprValue> elements;
+            if (count != 0) {
+                bounds.reserve(dimensions.size());
+                for (const auto& dimension : dimensions)
+                    bounds.push_back({dimension.length, dimension.lower});
+                elements.reserve(static_cast<size_t>(count));
+                for (int64_t i = 0; i < count; ++i) {
+                    if ((i & 1023) == 0) checkForQueryInterrupt();
+                    elements.push_back(element);
+                }
+            }
+            compound_value_detail::attach(result, std::move(elements), std::move(bounds));
+        };
+        if (!count) {
+            ExprValue result(resultType, "{}", false);
+            typedElements(result);
+            return result;
+        }
         const auto prefix = sql_array_text::prefix(dimensions);
         std::string body = element.isNull ? "NULL" : sql_array_text::quote(element.value);
         // Each child array is identical. Encode it once before writing the
@@ -6823,8 +6859,9 @@ struct DeclaredArrayFillScalarFunction {
         }
         body.insert(0, prefix);
         ExprValue result(resultType, std::move(body), false);
-        result.collation = element.collation;
-        result.collationUsesSystemLocale = element.collationUsesSystemLocale;
+        result.collation = input.collation;
+        result.collationUsesSystemLocale = input.collationUsesSystemLocale;
+        typedElements(result);
         return result;
     }
 };
@@ -8672,8 +8709,13 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         } else if (const auto* definition = it->second.target<SqlIndexDefinitionFunction>()) {
             auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
             result = definition->invoke(args, *owner, currentDB_);
+        } else if (const auto* fill = it->second.target<DeclaredArrayFillScalarFunction>()) {
+            result = fill->invoke(args, this);
         } else result = it->second(args);
-        if(!pushElement && declaredResult.size()>=2 && declaredResult.compare(declaredResult.size()-2,2,"[]")==0)
+        const bool filledArray = it->second.target<DeclaredArrayFillScalarFunction>() &&
+            compound_value_detail::owningElements(result) &&
+            common_type_detail::canonical(result.typeName) == common_type_detail::canonical(declaredResult);
+        if(!pushElement && !filledArray && array_detail::isArray(declaredResult))
             result=implicitRuntimeValue(*this,std::move(result),declaredResult);
         if (isCollatableExprType(result.typeName))
             result.collation = mergeExplicitCollations(

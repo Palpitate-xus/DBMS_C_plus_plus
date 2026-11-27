@@ -52,6 +52,8 @@ def fill_controls(wire):
                rows=[("[-2:-1]={0/F,0/F}",)], fields=[("v", 3221)], tag="UPDATE 1")
     wire.query("SELECT array_fill(p,d) AS v FROM array_fill_example WHERE false",
                fields=[("v", 3221)], tag="SELECT 0")
+    wire.query("SELECT array_fill(p,d) AS v FROM array_fill_example ORDER BY id",
+               rows=[("{0/F,0/F}",)], fields=[("v", 3221)])
     wire.query("SELECT a[-2] AS v FROM array_fill_example WHERE id=1",
                rows=[("0/F",)], fields=[("v", 3220)])
 
@@ -76,6 +78,26 @@ def fill_controls(wire):
                  binary_array(603, [box, box]), 1020)
     binary_query("SELECT array_fill(p,d) AS v FROM array_fill_example ORDER BY id", (), (),
                  binary_array(3220, [position, position]), 3221)
+
+    wire.command(
+        "CREATE TEMP TABLE array_fill_text(id int PRIMARY KEY,t text,d int[])",
+        "CREATE TABLE",
+    )
+    wire.command("INSERT INTO array_fill_text VALUES (1,'NULL','{32,32}')", "INSERT 0 1")
+    expression = "array_fill(t,d,ARRAY[0,-1])"
+    row = "{" + ",".join(['"NULL"'] * 32) + "}"
+    expected = "[0:31][-1:30]={" + ",".join([row] * 32) + "}"
+    wire.query(f"SELECT {expression} AS v FROM array_fill_text", rows=[(expected,)],
+               fields=[("v", 1009)])
+    wire.query(f"SELECT cardinality({expression}) AS n,array_dims({expression}) AS bounds,"
+               f"({expression})[0][-1] AS first FROM array_fill_text",
+               rows=[("1024", "[0:31][-1:30]", "NULL")],
+               fields=[("n", 23), ("bounds", 25), ("first", 25)])
+    binary_query(f"SELECT {expression} AS v FROM array_fill_text", (), (),
+                 binary_array(25, [b"NULL"] * 1024, [(32, 0), (32, -1)]), 1009)
+    wire.command("UPDATE array_fill_text SET t=NULL WHERE id=1", "UPDATE 1")
+    binary_query(f"SELECT {expression} AS v FROM array_fill_text", (), (),
+                 binary_array(25, [None] * 1024, [(32, 0), (32, -1)]), 1009)
 
 
 if __name__ == "__main__":
