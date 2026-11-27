@@ -23,6 +23,7 @@ public:
     std::optional<XLogRecord> read(Lsn lsn);
     bool next(Lsn& lsn, std::optional<XLogRecord>& record);
     bool finish();
+    bool finalSegmentGrew() const { return finalSegmentGrew_; }
 
 private:
     bool readBytes(Lsn offset, char* bytes, size_t count);
@@ -33,6 +34,7 @@ private:
     const Lsn end_;
     const uint32_t timeline_;
     bool valid_;
+    bool finalSegmentGrew_ = false;
     int fd_ = -1;
     uint32_t segment_ = 0;
     std::filesystem::path path_;

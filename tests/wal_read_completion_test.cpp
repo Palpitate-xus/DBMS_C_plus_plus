@@ -12,12 +12,15 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 namespace fs = std::filesystem;
@@ -36,6 +39,7 @@ std::vector<char> targetBytes;
 Mode mode = Mode::Normal;
 bool armed = false, bytesCorrect = true, positionsCorrect = true;
 size_t reads = 0, shortReads = 0, interrupts = 0, hardErrors = 0, openFaults = 0, opens = 0;
+std::function<void()> beforeTargetRead;
 
 void require(bool good, const char* label) {
     if (!good) throw std::runtime_error(label);
@@ -132,6 +136,11 @@ extern "C" ssize_t pread(int fd, void* bytes, size_t length, off_t physical) {
     const Lsn logical = file && physical >= 0 ? file->segment * WALManager::kSegmentSize + physical : 0;
     if (!file || physical < 0 || logical < targetLsn || logical >= targetEnd)
         return original(fd, bytes, length, physical);
+    if (beforeTargetRead) {
+        armed = false;
+        std::exchange(beforeTargetRead, {})();
+        armed = true;
+    }
     ++reads;
     if (reads > 4096) ::_exit(87);
     positionsCorrect = positionsCorrect &&
@@ -353,6 +362,85 @@ bool recoveryReuse(const Seed& seed) {
            segmentDescriptors() == before;
 }
 
+bool reopenScansOnce(const Seed& seed, const fs::path& path) {
+    fs::copy(seed.directory, path, fs::copy_options::recursive);
+    fs::remove(path / "wal.lock");
+    seed.select(path);
+    WALManager reader(path);
+    const auto descriptors = segmentDescriptors();
+    arm(Mode::Normal);
+    const bool opened = reader.ensureOpen(false);
+    armed = false;
+    return opened && reader.currentWriteLsn() == seed.end && opens == 1 && reads == 2 &&
+           positionsCorrect && bytesCorrect && segmentDescriptors() == descriptors &&
+           !fs::exists(path / "wal.lock");
+}
+
+bool reopenDuringPeerAppend(const Seed& seed, const fs::path& path, bool forked) {
+    fs::copy(seed.directory, path, fs::copy_options::recursive);
+    WALManager peer(path), reader(path);
+    require(peer.ensureOpen(false), "peer opened before scan");
+    Lsn appended = dbms::INVALID_LSN;
+    seed.select(path);
+    beforeTargetRead = [&] {
+        const auto append = [&] {
+            return peer.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 90, {'p'});
+        };
+        if (!forked) {
+            appended = append();
+            return;
+        }
+        const auto child = ::fork();
+        require(child >= 0, "fork concurrent WAL writer");
+        if (!child) ::_exit(append() == seed.end ? 0 : 1);
+        int status = 0;
+        pid_t exited;
+        do { exited = ::waitpid(child, &status, 0); } while (exited < 0 && errno == EINTR);
+        require(exited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "child append during read");
+        appended = seed.end;
+    };
+    arm(Mode::Normal);
+    const bool opened = reader.ensureOpen(false);
+    armed = false;
+    beforeTargetRead = {};
+    const auto peerEnd = fs::file_size(reader.segmentPath(0));
+    if (!opened || appended != seed.end || peerEnd <= seed.end || reader.currentWriteLsn() != peerEnd ||
+        opens != 2 || reads != 4 || !positionsCorrect || !bytesCorrect) return false;
+    const auto own = reader.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 91, {'r'});
+    WALManager check(path);
+    if (own != peerEnd || !check.ensureOpen(false)) return false;
+    const auto peerRecord = check.ReadRecord(appended);
+    const auto ownRecord = check.ReadRecord(own);
+    return peerRecord && peerRecord->header.xl_xid == 90 && !peerRecord->data.empty() && peerRecord->data[0] == 'p' &&
+           ownRecord && ownRecord->header.xl_xid == 91 && !ownRecord->data.empty() && ownRecord->data[0] == 'r' &&
+           ownRecord->header.xl_prev == appended;
+}
+
+bool reopenDuringSegmentChange(const Seed& seed, const fs::path& path, bool replace) {
+    fs::copy(seed.directory, path, fs::copy_options::recursive);
+    WALManager reader(path);
+    const auto segment = reader.segmentPath(0);
+    seed.select(path);
+    beforeTargetRead = [&] {
+        if (replace) {
+            const auto retired = path / "retired";
+            fs::rename(segment, retired);
+            fs::copy_file(retired, segment);
+        } else {
+            // Size growth alone must not let a corrupt suffix pass.
+            fs::resize_file(segment, seed.end + 1);
+        }
+    };
+    arm(Mode::Normal);
+    const bool opened = reader.ensureOpen(false);
+    armed = false;
+    const bool changed = !beforeTargetRead;
+    beforeTargetRead = {};
+    if (opened || reader.isOpen() || !changed || opens != (replace ? 1 : 2)) return false;
+    if (!replace) fs::resize_file(segment, seed.end);
+    return reader.ensureOpen(false) && seed.equal(reader.ReadRecord(seed.target));
+}
+
 bool recoveryPadding(const fs::path& path, bool corruptPadding) {
     bool correct;
     {
@@ -412,6 +500,11 @@ int main() {
             }
             if (layout == 0) {
                 check(recoveryReuse(seed), "one segment descriptor reused and released");
+                check(reopenScansOnce(seed, directory / "reopen-once"), "cold open scans once without writer lock");
+                check(reopenDuringPeerAppend(seed, directory / "reopen-append", false), "cold open retries a peer append");
+                check(reopenDuringPeerAppend(seed, directory / "reopen-process", true), "cold open retries an append from another process");
+                check(reopenDuringSegmentChange(seed, directory / "reopen-replace", true), "cold open rejects a replaced file");
+                check(reopenDuringSegmentChange(seed, directory / "reopen-grow", false), "cold open rejects a corrupt appended suffix");
                 for (auto change : {SegmentChange::Replace, SegmentChange::Truncate,
                                     SegmentChange::Edit, SegmentChange::Remove})
                     check(recoveryGenerationGuard(seed, directory / "generation", change),
@@ -426,7 +519,7 @@ int main() {
             }
             require(hashFiles(seed.directory) == seed.originalHash, "seed disk bytes unchanged");
         }
-        require(controls == 353, "complete WAL read inventory");
+        require(controls == 358, "complete WAL read inventory");
         fs::remove_all(directory);
         std::cout << "WAL_READ_COMPLETION_NATIVE_COMPLETE " << controls << " FAILURES " << failures << '\n';
         return failures ? 1 : 0;

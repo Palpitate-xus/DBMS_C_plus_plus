@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>启动时少读一遍日志</summary>
+
+数据库启动时会检查日志是否完整，并记下最后一条记录，方便接着写入。现在读一遍就能完成这两件事。
+
+2026-11-27 · [测试报告](docs/test-report.md#wal-tail-scan-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-tail-scan-cost-20261127)
+
+</details>
+
+<details>
 <summary>意外退出后，重启更快了</summary>
 
 重启恢复数据时，数据库会接着读已经打开的日志文件，减少反复打开文件的时间。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>批量导入数据更快了</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 批量导入数据更快了
 
 例如一次导入多笔订单时，数据库会记住数据要写到哪里，省去反复查找的时间。
 
-2026-11-27 · [测试报告](docs/test-report.md#physical-relation-path-20261127) · [性能报告](docs/performance-report-2026-10-30.md#physical-relation-path-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#physical-relation-path-20261127) · [性能报告](docs/performance-report-2026-10-30.md#physical-relation-path-cost-20261127)
 
 ## 2026-11-27 · 写错的日志位置会被拒绝
 

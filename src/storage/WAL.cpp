@@ -612,13 +612,17 @@ WalRecoveryReader::~WalRecoveryReader() {
 bool WalRecoveryReader::closeSegment() {
     if (fd_ < 0) return valid_;
     struct stat current {};
-    const bool unchanged = ::stat(path_.c_str(), &current) == 0 &&
+    const bool sameFile = ::stat(path_.c_str(), &current) == 0 &&
         S_ISREG(current.st_mode) && current.st_dev == opened_.st_dev &&
-        current.st_ino == opened_.st_ino && current.st_size == opened_.st_size &&
+        current.st_ino == opened_.st_ino;
+    const bool unchanged = sameFile && current.st_size == opened_.st_size &&
         current.st_mtim.tv_sec == opened_.st_mtim.tv_sec &&
         current.st_mtim.tv_nsec == opened_.st_mtim.tv_nsec &&
         current.st_ctim.tv_sec == opened_.st_ctim.tv_sec &&
         current.st_ctim.tv_nsec == opened_.st_ctim.tv_nsec;
+    finalSegmentGrew_ = sameFile && current.st_size > opened_.st_size &&
+        static_cast<uint64_t>(current.st_size) <= WALManager::kSegmentSize &&
+        end_ != 0 && segment_ == (end_ - 1) / WALManager::kSegmentSize;
     ::close(fd_);
     fd_ = -1;
     valid_ = valid_ && unchanged;
@@ -871,12 +875,8 @@ bool WALManager::ensureOpen(bool createDirectory) {
     if (!refreshCurrentLsnFromDisk()) return false;
     open_ = true;
     earliestSegValid_ = false;
-    if (!validateRecordsOnDisk()) {
-        open_ = false;
-        return false;
-    }
-    // Seed the incremental tail state (chain walk happens once here).
-    if (!scanWalTail()) {
+    // Validate the record chain and seed the append state in the same pass.
+    if (!scanWalTail(true)) {
         open_ = false;
         return false;
     }
@@ -918,15 +918,16 @@ struct WalTail {
     uint32_t length = 0;
 };
 
-std::optional<WalTail> readWalTail(const WALManager& wal) {
+std::optional<WalTail> readWalTail(const WALManager& wal, WalRecoveryReader& reader) {
+    const Lsn end = wal.currentWriteLsn();
     Lsn lsn = wal.earliestAvailableLsn();
     std::optional<Lsn> previous;
     std::optional<Lsn> legacySwitchPredecessor;
     WalTail tail;
-    while (lsn < wal.currentWriteLsn()) {
+    while (lsn < end) {
         const Lsn beforePadding = lsn;
         std::optional<XLogRecord> rec;
-        if (!readWalRecord(wal, lsn, rec)) return std::nullopt;
+        if (!reader.next(lsn, rec)) return std::nullopt;
         if (!rec) break;
         // Older writers reopened at the first switched segment and could
         // link a later append to its predecessor. Accept only that exact,
@@ -946,27 +947,34 @@ std::optional<WalTail> readWalTail(const WALManager& wal) {
         previous = lsn;
         tail = {lsn, rec->header.xl_tot_len};
         const Lsn next = lsn + rec->header.xl_tot_len;
-        if (next <= lsn || next > wal.currentWriteLsn()) return std::nullopt;
+        if (next <= lsn || next > end) return std::nullopt;
         lsn = next;
     }
     return tail;
 }
 }  // namespace
 
-bool WALManager::scanWalTail() {
-    const auto tail = readWalTail(*this);
+bool WALManager::scanWalTail(bool retryConcurrentAppend) {
+    WalRecoveryReader reader(*this);
+    const auto tail = readWalTail(*this, reader);
     if (!tail) return false;
+    if (!reader.finish()) {
+        if (!retryConcurrentAppend || !reader.finalSegmentGrew()) return false;
+        // A cold open can overlap a peer's append. Recheck under the writer
+        // lock so growth never authorizes accepting an old or partial tail.
+        const int walLock = acquireWalFileLock();
+        if (walLock < 0) return false;
+        struct Unlock {
+            int fd;
+            ~Unlock() { WALManager::releaseWalFileLock(fd); }
+        } unlock{walLock};
+        earliestSegValid_ = false;
+        return loadTimeline() && refreshCurrentLsnFromDisk() && scanWalTail();
+    }
     lastRecordLsn_ = tail->record.value_or(0);
     hasLastRecord_ = tail->record.has_value();
     lastRecordTotLen_ = tail->length;
     return true;
-}
-
-bool WALManager::validateRecordsOnDisk() const { return readWalTail(*this).has_value(); }
-
-std::optional<Lsn> WALManager::lastRecordLsn() const {
-    const auto tail = readWalTail(*this);
-    return tail ? tail->record : std::nullopt;
 }
 
 int WALManager::acquireWalFileLock() const {

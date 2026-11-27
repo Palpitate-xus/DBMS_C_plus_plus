@@ -229,7 +229,7 @@ private:
     // ---- Incremental append state ---------------------------------------
     // Maintained in memory under dirMutex_/the WAL file lock so a normal
     // XLogInsert/XLogFlush does not rescan the segment directory or re-walk
-    // the record chain. refreshCurrentLsnFromDisk()/validateRecordsOnDisk()
+    // the record chain. refreshCurrentLsnFromDisk()/scanWalTail()
     // still rebuild this state at open and whenever another process is
     // detected appending to the same directory (validateAppendOffset).
     Lsn lastRecordLsn_ = 0;         // LSN of the last inserted record
@@ -277,15 +277,13 @@ private:
     bool loadTimeline();
     bool persistTimeline();
     bool refreshCurrentLsnFromDisk();
-    bool validateRecordsOnDisk() const;
-    std::optional<Lsn> lastRecordLsn() const;
 
     // Verify the on-disk append offset still matches currentLsn_ with a
     // single stat (called under the WAL file lock). When another process
     // appended in between, the caller rebuilds state from disk.
     bool validateAppendOffset();
     // Walk the retained chain once, filling lastRecordLsn_/lastRecordTotLen_.
-    bool scanWalTail();
+    bool scanWalTail(bool retryConcurrentAppend = false);
 
     int acquireWalFileLock() const;
     static void releaseWalFileLock(int fd);

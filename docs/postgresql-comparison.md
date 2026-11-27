@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 合并打开日志时的两遍检查
+
+PostgreSQL 的读取器保留当前日志段，切段后才换文件。SQLite 逐帧验证日志，并在同一次遍历中重建索引。DuckDB 先查找检查点标记，再决定是否重新读取和重放日志。本项目原先在打开日志时执行两遍相同的校验，现在用同一遍读取校验记录并取得日志末端。事务判断和数据恢复仍有各自的读取步骤。[PostgreSQL 日志读取](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlogreader.c#L1437) · [SQLite 日志索引恢复](https://github.com/sqlite/sqlite/blob/master/src/wal.c#L1445) · [DuckDB 检查点判断与重放](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/wal_replay.cpp#L265)
+
+[测试报告](test-report.md#wal-tail-scan-20261127) · [性能对照](performance-report-2026-10-30.md#wal-tail-scan-cost-20261127)
+
 ## 2026-11-27 · 恢复时复用已打开的日志段
 
 PostgreSQL 18.6 的日志读取器保存当前日志段的文件描述符，遇到新段或时间线后再换文件。SQLite 从已经打开的日志文件按偏移量读取各帧。DuckDB 将已打开的日志句柄交给带缓冲的读取器。本项目现在也能在一次启动恢复扫描内复用当前日志段，并在换段和扫描结束时核对文件身份及修改状态。[PostgreSQL 日志段读取](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlogreader.c#L1437) · [SQLite 日志读取](https://github.com/sqlite/sqlite/blob/master/src/wal.c#L1388) · [DuckDB 日志重放](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/wal_replay.cpp#L256)
