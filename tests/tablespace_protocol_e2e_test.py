@@ -88,6 +88,45 @@ def verify_fillfactor_after_reopen(execute, home):
     print("[CREATE FILLFACTOR] passed")
 
 
+def assert_placement(home, external, in_tablespace):
+    source, destination = (home, external) if in_tablespace else (external, home)
+    for name in ("placed_items.dt", "placed_items.idx", "placed_items_n.idx"):
+        assert (destination / name).is_file(), destination / name
+        assert not (source / name).exists(), source / name
+
+
+def verify_transactional_placement(execute, home, external):
+    def command(sql, tag, rows=()):
+        result = execute(sql)
+        assert (result[1], result[4], result[0]) == (None, tag, list(rows)), (sql, result)
+
+    command("CREATE DOMAIN placed_count AS int DEFAULT 10 CHECK (VALUE > 0)", "CREATE DOMAIN")
+    command("CREATE TABLE placed_items(id int PRIMARY KEY,n placed_count,note text)", "CREATE TABLE")
+    command("CREATE INDEX placed_value ON placed_items(n)", "CREATE INDEX")
+    command("INSERT INTO placed_items(id,note) VALUES (100,'old')", "INSERT 0 1")
+    assert_placement(home, external, False)
+
+    command("BEGIN", "BEGIN")
+    command("SELECT id,n FROM placed_items ORDER BY id", "SELECT 1", [["100", "10"]])
+    command("ALTER TABLE placed_items SET TABLESPACE fast_space", "ALTER TABLE")
+    command("INSERT INTO placed_items(id,note) VALUES (1,'new'),(2,'new') RETURNING id,n",
+            "INSERT 0 2", [["1", "10"], ["2", "10"]])
+    command("UPDATE placed_items SET n=n+1 WHERE id=1 RETURNING id,n", "UPDATE 1", [["1", "11"]])
+    command("COMMIT", "COMMIT")
+    assert_placement(home, external, True)
+
+    rows = [["1", "11"], ["2", "10"], ["100", "10"]]
+    command("BEGIN", "BEGIN")
+    command("SELECT id,n FROM placed_items ORDER BY id", "SELECT 3", rows)
+    command("ALTER TABLE placed_items SET TABLESPACE pg_default", "ALTER TABLE")
+    command("INSERT INTO placed_items VALUES(3,2,'abort')", "INSERT 0 1")
+    command("ROLLBACK", "ROLLBACK")
+    assert_placement(home, external, True)
+    command("SELECT id,n FROM placed_items ORDER BY id", "SELECT 3", rows)
+    failed = execute("INSERT INTO placed_items VALUES (3,-1,'bad')")
+    assert (failed[1], failed[4]) == ("23514", None), failed
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -124,6 +163,7 @@ def main():
         assert selected[1] is None and selected[0] == [["41"]], selected
         assert (location / "info" / "external_items.dt").is_file()
         prepare_fillfactor_tables(execute, cluster / "info")
+        verify_transactional_placement(execute, cluster / "info", location / "info")
 
         # Offline checksum verification must not bypass the running server's
         # exclusive data-directory lock. Stop it without deleting the runner
@@ -167,6 +207,9 @@ def main():
                 time.sleep(0.05)
 
         verify_fillfactor_after_reopen(execute, cluster / "info")
+        assert_placement(cluster / "info", location / "info", True)
+        moved = execute("SELECT id,n FROM placed_items ORDER BY id")
+        assert (moved[1], moved[0]) == (None, [["1", "11"], ["2", "10"], ["100", "10"]]), moved
 
         busy = execute("DROP TABLESPACE fast_space;")
         assert busy[1] == "22023", busy
@@ -189,6 +232,7 @@ def main():
         assert not option_location.exists()
 
         assert execute("DROP TABLE external_items;")[1] is None
+        assert execute("DROP TABLE placed_items")[1] is None
         dropped = execute("DROP TABLESPACE fast_space;")
         assert dropped[1] is None, dropped
         assert not marker.exists()

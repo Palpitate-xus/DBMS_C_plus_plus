@@ -3942,19 +3942,35 @@ std::filesystem::path StorageEngine::paramsPath(const std::string& dbname,
     return dbPath(dbname) / (tablename + ".params");
 }
 
+static std::filesystem::path relationStorageDirectory(const StorageEngine& engine,
+    const std::string& database, const std::string& tablespace) {
+    auto base = engine.tablespaceDir(database, tablespace);
+    if (tablespace.empty() || tablespace == "pg_default") return base;
+    // A tablespace is shared by databases. Keep each database isolated.
+    return base / database;
+}
+
 std::filesystem::path StorageEngine::relationDir(const std::string& dbname,
                                                   const std::string& tablename) const {
+    std::optional<std::string> tablespace;
+    {
+        std::lock_guard<std::mutex> lock(catalogSnapshotMutex_);
+        const auto& snapshot = transactionContext().catalogSnapshot;
+        if (snapshot) {
+            const auto schema = snapshot->schemas.find(std::make_pair(dbname, tablename));
+            if (schema != snapshot->schemas.end()) tablespace = schema->second.tablespace;
+        }
+    }
+    // Only the tablespace selects the physical path. Reuse the same schema
+    // snapshot as getTableSchema without rebinding domain columns or defaults.
+    // DDL removes the existing snapshot entry when it publishes a new schema.
+    if (tablespace) return relationStorageDirectory(*this, dbname, *tablespace);
     return relationDir(dbname, getTableSchema(dbname, tablename));
 }
 
 std::filesystem::path StorageEngine::relationDir(const std::string& dbname,
                                                   const TableSchema& tbl) const {
-    const std::string tablespace = tbl.tablespace.empty() ? "pg_default" : tbl.tablespace;
-    auto base = tablespaceDir(dbname, tablespace);
-    if (tablespace == "pg_default") return base;
-    // A tablespace is shared by databases. Keep each database isolated just
-    // like PostgreSQL's per-database tablespace subdirectories.
-    return base / dbname;
+    return relationStorageDirectory(*this, dbname, tbl.tablespace);
 }
 
 std::filesystem::path StorageEngine::dataPath(const std::string& dbname,

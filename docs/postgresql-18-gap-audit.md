@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 写入时复用表空间信息
+
+查找物理文件时，复用事务已读取的表空间名称。表空间移动和回滚后的数据、索引与后续导入均经过验证。`STO-02` 仍为部分实现，文件定位、分叉与分段布局仍使用项目自己的格式。[测试报告](test-report.md#physical-relation-path-20261127) · [性能报告](performance-report-2026-10-30.md#physical-relation-path-cost-20261127)
+
 ## 2026-11-27 · 日志位置写入校验
 
 普通 `INSERT`、`UPDATE`、文本导入和直接用字符串写的默认值会检查 `pg_lsn` 格式。旧表中的无效值可读取并更正。表达式默认值、显式转换到带约束的域、修改列类型、数值索引和数组仍有差距。`TYPE-21` 保持部分实现。[测试报告](test-report.md#wal-position-write-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-write-cost-20261127)

@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>批量导入更快了</summary>
+
+例如导入一批订单时，数据库可以复用已经查到的文件位置，少做几次重复查找。
+
+2026-11-27 · [测试报告](docs/test-report.md#physical-relation-path-20261127) · [性能报告](docs/performance-report-2026-10-30.md#physical-relation-path-cost-20261127)
+
+</details>
+
+<details>
 <summary>写错的日志位置会被拒绝</summary>
 
 把日志位置填成 `bad` 时，数据库会报错。批量导入时也会检查每一行，可以选择跳过格式写错的行。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以查找某个日志位置前后的记录</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以查找某个日志位置前后的记录
 
 例如，想看某次导入结束后保存的记录，可以按当时记下的日志位置筛查。查找 `0/F` 时，写成 `0/f` 或 `0000/F` 的记录也能找到。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#按日志位置查记录) · [测试报告](docs/test-report.md#wal-position-filter-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-filter-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#按日志位置查记录) · [测试报告](docs/test-report.md#wal-position-filter-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-filter-cost-20261127)
 
 ## 2026-11-27 · 可以按日志的写入顺序排列记录
 

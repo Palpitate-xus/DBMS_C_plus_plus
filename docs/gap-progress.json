@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 reuse the transaction's tablespace for storage paths",
+      "gap_ids": ["STO-02"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/tablespace_protocol_e2e_test.py", "tests/copy_protocol_e2e_test.py", "tests/tablespace_destination_entry_guard_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Compare table relocation, domain defaults, COPY and rollback against PostgreSQL 18.6.",
+        "Verify the heap and indexes follow committed moves and survive crash recovery and an aborted import in a named tablespace.",
+        "Count catalog file lookups separately from timing matched 32-row writes and commits on ext4 and tmpfs."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 validate pg_lsn column assignments and writes",
       "gap_ids": ["TYPE-21"],
       "status": "partial",

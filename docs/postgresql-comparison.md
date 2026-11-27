@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 写入时复用表的存储位置
+
+PostgreSQL 18.6 从已打开的表描述取得文件定位信息，`COPY` 还能成批写入。SQLite 的 B 树对象持有文件页管理器。DuckDB 的插入从目标表对象取得存储并按批追加。[PostgreSQL 的文件访问](https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/rel.h#L526) · [PostgreSQL 的 COPY 批量写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/copyfrom.c#L415) · [SQLite 的 B 树状态](https://raw.githubusercontent.com/sqlite/sqlite/master/src/btreeInt.h) · [DuckDB 的批量插入](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_insert.cpp#L568)
+
+本项目在查找数据和索引文件路径时复用事务已经读到的表空间名称。常规的表定义读取仍校验列的类型和约束。32 行的自动提交批次中，插入和导入的耗时比上一版低约 11%–21%。PostgreSQL 18.6 的写入延迟仍低得多。[测试报告](test-report.md#physical-relation-path-20261127) · [性能对照](performance-report-2026-10-30.md#physical-relation-path-cost-20261127)
+
 ## 2026-11-27 · 写入时检查日志位置
 
 PostgreSQL 18.6 将没有指定类型的字符串交给目标列的输入函数。`pg_lsn` 的输入函数要求斜线两端各有 1 到 8 个十六进制数字。SQLite 在 `STRICT` 表中要求值能无损转换到列的类型。DuckDB 将文本转换成目标类型时，无法解析的值会报错。[PostgreSQL 列赋值规则](https://www.postgresql.org/docs/18/typeconv-query.html) · [PostgreSQL 日志位置输入函数](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/pg_lsn.c) · [SQLite STRICT 表](https://www.sqlite.org/stricttables.html) · [DuckDB 类型转换](https://duckdb.org/docs/current/sql/data_types/typecasting)
