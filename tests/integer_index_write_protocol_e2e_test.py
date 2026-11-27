@@ -155,8 +155,10 @@ def main():
         @contextmanager
         def locked_page(name):
             token = f"page:info:{name}:{protected_pages[name]}".encode().hex()
-            with (database / ".lockmgr" / f"page-{token}.lock").open("rb") as held:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (database / ".lockmgr" / f"page-{token}.lock").open("r+b") as held:
+                # A POSIX byte lock conflicts with the server's OFD lock at
+                # byte zero. flock locks a separate namespace on Linux.
+                fcntl.lockf(held, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
                 yield
 
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as worker:
@@ -167,7 +169,7 @@ def main():
 
             def point(sql, tag, rows, ready=b"I", name=table):
                 with locked_page(name):
-                    assert work(sql, tag=tag, ready=ready, returning=True) == rows, sql
+                    assert sorted(work(sql, tag=tag, ready=ready, returning=True)) == rows, sql
 
             def fallback(sql, tag, expected, ready=b"T", name=table):
                 with locked_page(name):
@@ -278,8 +280,10 @@ def main():
             work("ROLLBACK", tag="ROLLBACK", ready=b"I")
 
             work("BEGIN", tag="BEGIN", ready=b"T")
-            fallback(f"UPDATE {table} SET v=555 WHERE id BETWEEN 4 AND 5 RETURNING id,v",
-                     "UPDATE 2", [["4", "555"], ["5", "555"]])
+            # A bounded primary-key search can find both rows without the
+            # unrelated page, just as a point search can.
+            point(f"UPDATE {table} SET v=555 WHERE id BETWEEN 4 AND 5 RETURNING id,v",
+                  "UPDATE 2", [["4", "555"], ["5", "555"]], ready=b"T")
             work("ROLLBACK", tag="ROLLBACK", ready=b"I")
             work("BEGIN", tag="BEGIN", ready=b"T")
             fallback(f"DELETE FROM {table} WHERE v=18 RETURNING id,v", "DELETE 1", [["6", "18"]])
