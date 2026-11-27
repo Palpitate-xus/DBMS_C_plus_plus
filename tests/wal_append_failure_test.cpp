@@ -24,7 +24,7 @@ namespace fs=std::filesystem;
 using dbms::Lsn;
 using dbms::WALManager;
 enum class Mode { Normal, Eintr, TwiceEintr, Short, AllShort, Mixed, Eio, NoSpace,
-                  ShortEio, ShortNoSpace, Zero, SeekError, NextEio, NextZero,
+                  ShortEio, ShortNoSpace, Zero, BadOffset, NextEio, NextZero,
                   NextOpenError, OpenEintr, OpenError, OpenEmfile,
                   LastEio, LastZero, LastOpenError };
 enum class Cleanup { None, TruncateEintr, TruncateError, SyncEintr, SyncError,
@@ -36,7 +36,7 @@ Mode selected=Mode::Normal;
 Cleanup cleanup=Cleanup::None;
 std::string activeDirectory;
 Lsn beginLsn=0;
-size_t recordLength=0,writes=0,accepted=0,shorts=0,interrupts=0,hard=0,zeroes=0,openFaults=0,seekFaults=0,cleanupFaults=0;
+size_t recordLength=0,writes=0,accepted=0,shorts=0,interrupts=0,hard=0,zeroes=0,openFaults=0,offsetFaults=0,cleanupFaults=0;
 void require(bool good,const char* message){if(!good)throw std::runtime_error(message);}
 bool segmentName(const char* name,uint32_t& segment){
     if(std::strlen(name)!=24)return false;
@@ -59,7 +59,7 @@ bool descriptorSegment(int fd,uint32_t& segment){
 }
 bool descriptorDirectory(int fd){struct stat opened{},named{};return armed && ::fstat(fd,&opened)==0 &&
     S_ISDIR(opened.st_mode) && ::stat(activeDirectory.c_str(),&named)==0 && opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;}
-void arm(Mode mode,Cleanup fault=Cleanup::None){selected=mode;cleanup=fault;writes=accepted=shorts=interrupts=hard=zeroes=openFaults=seekFaults=cleanupFaults=0;positions=true;armed=true;}
+void arm(Mode mode,Cleanup fault=Cleanup::None){selected=mode;cleanup=fault;writes=accepted=shorts=interrupts=hard=zeroes=openFaults=offsetFaults=cleanupFaults=0;positions=true;armed=true;}
 bool successMode(Mode mode){return mode==Mode::Normal||mode==Mode::Eintr||mode==Mode::TwiceEintr||mode==Mode::Short||
     mode==Mode::AllShort||mode==Mode::Mixed||mode==Mode::OpenEintr;}
 bool injected(Mode mode){switch(mode){
@@ -72,7 +72,7 @@ bool injected(Mode mode){switch(mode){
     case Mode::Eio:case Mode::NoSpace:case Mode::NextEio:case Mode::LastEio:return hard==1;
     case Mode::ShortEio:case Mode::ShortNoSpace:return shorts==1 && hard==1;
     case Mode::Zero:case Mode::NextZero:case Mode::LastZero:return zeroes==1;
-    case Mode::SeekError:return seekFaults==1;
+    case Mode::BadOffset:return offsetFaults==1;
     case Mode::NextOpenError:case Mode::LastOpenError:case Mode::OpenEintr:case Mode::OpenError:case Mode::OpenEmfile:return openFaults==1;
     }return false;
 }
@@ -93,18 +93,22 @@ extern "C" int open(const char* path,int flags,...){mode_t permissions=0;if((fla
     va_list args;va_start(args,flags);permissions=va_arg(args,mode_t);va_end(args);}return dispatchOpen("open",path,flags,permissions);}
 extern "C" int open64(const char* path,int flags,...){mode_t permissions=0;if((flags&O_CREAT)||(flags&O_TMPFILE)==O_TMPFILE){
     va_list args;va_start(args,flags);permissions=va_arg(args,mode_t);va_end(args);}return dispatchOpen("open64",path,flags,permissions);}
-extern "C" off_t lseek(int fd,off_t offset,int whence) noexcept {
-    using Original=off_t(*)(int,off_t,int);static const auto original=reinterpret_cast<Original>(::dlsym(RTLD_NEXT,"lseek"));if(!original)::_exit(86);
-    uint32_t segment=0;if(whence==SEEK_SET && descriptorSegment(fd,segment) && selected==Mode::SeekError && !seekFaults){++seekFaults;errno=EIO;return -1;}
-    return original(fd,offset,whence);
-}
-extern "C" ssize_t write(int fd,const void* bytes,size_t size){
-    using Original=ssize_t(*)(int,const void*,size_t);static const auto original=reinterpret_cast<Original>(::dlsym(RTLD_NEXT,"write"));if(!original)::_exit(86);
-    uint32_t segment=0;if(!descriptorSegment(fd,segment))return original(fd,bytes,size);
+extern "C" ssize_t pwrite(int fd, const void* bytes, size_t size, off_t offset) {
+    using Original = ssize_t(*)(int, const void*, size_t, off_t);
+    static const auto original = reinterpret_cast<Original>(::dlsym(RTLD_NEXT, "pwrite"));
+    if (!original) ::_exit(86);
+    uint32_t segment = 0;
+    if (!descriptorSegment(fd, segment)) return original(fd, bytes, size, offset);
     ++writes;if(writes>100000)::_exit(87);
-    const off_t offset=::lseek(fd,0,SEEK_CUR);const Lsn logical=segment*WALManager::kSegmentSize+offset;
+    const Lsn logical=segment*WALManager::kSegmentSize+offset;
     positions=positions && offset>=0 && logical==beginLsn+accepted && accepted<=recordLength &&
         size==std::min<uint64_t>(recordLength-accepted,WALManager::kSegmentSize-static_cast<uint64_t>(offset));
+    if (selected == Mode::BadOffset && !offsetFaults) {
+        ++offsetFaults;
+        const auto result = original(fd, bytes, size, -1);
+        positions = positions && result == -1 && errno == EINVAL;
+        return result;
+    }
     const size_t count=selected==Mode::TwiceEintr?2:selected==Mode::Eintr||selected==Mode::Mixed?1:0;
     if(interrupts<count){++interrupts;errno=EINTR;return -1;}
     const bool later=segment>beginLsn/WALManager::kSegmentSize;
@@ -116,9 +120,10 @@ extern "C" ssize_t write(int fd,const void* bytes,size_t size){
     size_t transfer=size;
     if(!shorts && (selected==Mode::Short||selected==Mode::ShortEio||selected==Mode::ShortNoSpace))transfer=std::min<size_t>(size,7);
     if(selected==Mode::AllShort||selected==Mode::Mixed)transfer=std::min<size_t>(size,size>8192?4093:13);
-    const auto n=original(fd,bytes,transfer);
+    const off_t cursor = ::lseek(fd, 0, SEEK_CUR);
+    const auto n=original(fd,bytes,transfer,offset);
     if(n>0){accepted+=static_cast<size_t>(n);if(static_cast<size_t>(n)<size)++shorts;
-        positions=positions && ::lseek(fd,0,SEEK_CUR)==offset+n;}
+        positions=positions && cursor>=0 && ::lseek(fd,0,SEEK_CUR)==cursor;}
     return n;
 }
 extern "C" int ftruncate(int fd,off_t length) noexcept {
@@ -300,7 +305,7 @@ int main(int argc, char** argv) {
         if (!boundaryOnly) {
             for(size_t layout=0;layout<layouts.size();++layout){Template source(root/("seed-"+std::to_string(layout)),layouts[layout]);
                 for(bool cold:{false,true})for(Mode mode:{Mode::Normal,Mode::Eintr,Mode::TwiceEintr,Mode::Short,Mode::AllShort,Mode::Mixed,
-                        Mode::Eio,Mode::NoSpace,Mode::ShortEio,Mode::ShortNoSpace,Mode::Zero,Mode::SeekError})
+                        Mode::Eio,Mode::NoSpace,Mode::ShortEio,Mode::ShortNoSpace,Mode::Zero,Mode::BadOffset})
                     check(runCase(source,path(),cold,mode,Cleanup::None,layout),"transfer/failure");
                 for(Mode mode:{Mode::OpenEintr,Mode::OpenError,Mode::OpenEmfile})check(runCase(source,path(),true,mode,Cleanup::None,layout),"cold open");
                 if(layout==2||layout==3||layout==5){

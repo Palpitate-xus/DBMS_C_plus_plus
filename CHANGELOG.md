@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>读写日志时少做重复操作</summary>
+
+数据库可以直接读写日志中需要的位置，省去先定位再读写的步骤。意外退出后，重启读取日志也能少做一步。
+
+2026-11-27 · [测试报告](docs/test-report.md#wal-positioned-io-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-positioned-io-cost-20261127)
+
+</details>
+
+<details>
 <summary>批量导入更快了</summary>
 
 例如导入一批订单时，数据库可以复用已经查到的文件位置，少做几次重复查找。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>同一个日志位置可以合并统计</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 同一个日志位置可以合并统计
 
 两条记录的日志位置即使分别写成 `0/F` 和 `0/f`，也可以归到一组。只想列出不同的位置时，这两种写法只会显示一次。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#按日志位置去重和统计) · [测试报告](docs/test-report.md#wal-position-grouping-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-grouping-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#按日志位置去重和统计) · [测试报告](docs/test-report.md#wal-position-grouping-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-grouping-cost-20261127)
 
 ## 2026-11-27 · 可以查找某个日志位置前后的记录
 

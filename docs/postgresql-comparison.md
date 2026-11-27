@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 按偏移量读写日志
+
+PostgreSQL 18.6 将一组连续的日志页按偏移量写入文件。SQLite 在日志文件的指定位置写帧，并在配置要求的边界同步。DuckDB 的本地文件层可按偏移量读写，日志写入另有缓冲。[PostgreSQL WAL 写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlog.c#L2230) · [SQLite WAL 写入](https://github.com/sqlite/sqlite/blob/master/src/wal.c#L3808) · [DuckDB 本地文件层](https://github.com/duckdb/duckdb/blob/v1.4.3/src/common/local_file_system.cpp#L442) · [DuckDB WAL](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/write_ahead_log.cpp#L39)
+
+本项目直接按偏移量读写每段日志，文件替换校验、分段、校验和及同步规则继续生效。内存文件系统上，4,096 行的重启恢复测试耗时下降 13%–34%，PostgreSQL 18.6 在这组场景的恢复时间仍更短。合并多个日志记录的写入仍有空间。[测试报告](test-report.md#wal-positioned-io-20261127) · [性能对照](performance-report-2026-10-30.md#wal-positioned-io-cost-20261127)
+
 ## 2026-11-27 · 写入时复用表的存储位置
 
 PostgreSQL 18.6 从已打开的表描述取得文件定位信息，`COPY` 还能成批写入。SQLite 的 B 树对象持有文件页管理器。DuckDB 的插入从目标表对象取得存储并按批追加。[PostgreSQL 的文件访问](https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/rel.h#L526) · [PostgreSQL 的 COPY 批量写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/copyfrom.c#L415) · [SQLite 的 B 树状态](https://raw.githubusercontent.com/sqlite/sqlite/master/src/btreeInt.h) · [DuckDB 的批量插入](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_insert.cpp#L568)

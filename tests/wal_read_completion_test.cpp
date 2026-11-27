@@ -122,15 +122,14 @@ extern "C" int open(const char* path, int flags, ...) {
     return original(path, flags, permissions);
 }
 
-extern "C" ssize_t read(int fd, void* bytes, size_t length) {
-    using Original = ssize_t(*)(int, void*, size_t);
-    static const auto original = reinterpret_cast<Original>(::dlsym(RTLD_NEXT, "read"));
+extern "C" ssize_t pread(int fd, void* bytes, size_t length, off_t physical) {
+    using Original = ssize_t(*)(int, void*, size_t, off_t);
+    static const auto original = reinterpret_cast<Original>(::dlsym(RTLD_NEXT, "pread"));
     if (!original) ::_exit(86);
     const auto* file = armed ? identity(fd) : nullptr;
-    const off_t physical = file ? ::lseek(fd, 0, SEEK_CUR) : -1;
     const Lsn logical = file && physical >= 0 ? file->segment * WALManager::kSegmentSize + physical : 0;
     if (!file || physical < 0 || logical < targetLsn || logical >= targetEnd)
-        return original(fd, bytes, length);
+        return original(fd, bytes, length, physical);
     ++reads;
     if (reads > 4096) ::_exit(87);
     positionsCorrect = positionsCorrect &&
@@ -151,13 +150,14 @@ extern "C" ssize_t read(int fd, void* bytes, size_t length) {
         (mode == Mode::ShortError && !shortReads))
         transfer = std::min<size_t>(length, 7);
     if (mode == Mode::AllShort || mode == Mode::Mixed) transfer = std::min<size_t>(transfer, 13);
-    const ssize_t n = original(fd, bytes, transfer);
+    const off_t cursor = ::lseek(fd, 0, SEEK_CUR);
+    const ssize_t n = original(fd, bytes, transfer, physical);
     if (n > 0) {
         if (static_cast<size_t>(n) < length) ++shortReads;
         const size_t offset = static_cast<size_t>(logical - targetLsn);
         bytesCorrect = bytesCorrect && static_cast<size_t>(n) <= targetBytes.size() - offset &&
             !std::memcmp(bytes, targetBytes.data() + offset, static_cast<size_t>(n));
-        positionsCorrect = positionsCorrect && ::lseek(fd, 0, SEEK_CUR) == physical + n;
+        positionsCorrect = positionsCorrect && cursor >= 0 && ::lseek(fd, 0, SEEK_CUR) == cursor;
     }
     return n;
 }

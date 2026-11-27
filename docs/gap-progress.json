@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 read and append WAL at explicit file offsets",
+      "gap_ids": ["WAL-02", "WAL-05"],
+      "status": "partial",
+      "evidence": ["src/storage/WAL.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_read_completion_test.cpp", "tests/wal_append_failure_test.cpp", "tests/redo_crash_recovery_test.cpp", "tests/wal_position_protocol_e2e_test.py"],
+      "verification": [
+        "Inject short reads, short writes, interrupts, bad offsets, disk-full errors and failed rollback operations in the positional I/O calls.",
+        "Verify matching bytes across segment boundaries, peer append refresh, and bidirectional old/new startup recovery.",
+        "Measure SQL writes and crash startup on ext4 and tmpfs against the prior build and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 reuse the transaction's tablespace for storage paths",
       "gap_ids": ["STO-02"],
       "status": "partial",

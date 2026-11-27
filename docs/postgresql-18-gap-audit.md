@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · 根据偏移量读写日志
+
+读写日志段时，直接传入已核对的偏移量。测试覆盖跨段、短读、短写、读写失败、其他写入者更新日志尾部以及旧库恢复。`WAL-02` 和 `WAL-05` 保持部分实现，日志格式和恢复流程仍使用项目自己的实现。[测试报告](test-report.md#wal-positioned-io-20261127) · [性能报告](performance-report-2026-10-30.md#wal-positioned-io-cost-20261127)
+
 ## 2026-11-27 · 写入时复用表空间信息
 
 查找物理文件时，复用事务已读取的表空间名称。表空间移动和回滚后的数据、索引与后续导入均经过验证。`STO-02` 仍为部分实现，文件定位、分叉与分段布局仍使用项目自己的格式。[测试报告](test-report.md#physical-relation-path-20261127) · [性能报告](performance-report-2026-10-30.md#physical-relation-path-cost-20261127)

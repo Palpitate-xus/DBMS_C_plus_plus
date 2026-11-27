@@ -887,24 +887,20 @@ bool WALManager::validateAppendOffset() {
     // freshness. Rebuild it under the WAL lock, including retained prefixes.
     if (currentLsn_ == 0) return false;
     const uint32_t seg = segmentNumber(currentLsn_ - 1);
-    std::error_code ec;
-    const auto path = segmentPath(seg);
-    if (!std::filesystem::exists(path, ec) || ec) return false;
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec || size > kSegmentSize) return false;
-    const Lsn onDisk = static_cast<Lsn>(seg) * kSegmentSize + size;
+    struct stat tail{};
+    if (::stat(segmentPath(seg).c_str(), &tail) != 0 || !S_ISREG(tail.st_mode) ||
+        tail.st_size < 0 || static_cast<uint64_t>(tail.st_size) > kSegmentSize)
+        return false;
+    const Lsn onDisk = static_cast<Lsn>(seg) * kSegmentSize + tail.st_size;
     if (onDisk != currentLsn_) return false;
     if (seg == std::numeric_limits<uint32_t>::max()) return true;
 
     // At a boundary, a peer can append into the next segment without changing
     // the full previous file at all. A later segment beside a partial tail
     // also invalidates this cache, even when a failed cleanup left it empty.
-    const auto next = segmentPath(seg + 1);
-    const bool exists = std::filesystem::exists(next, ec);
-    if (ec) return false;
-    if (!exists) return true;
-    const auto nextSize = std::filesystem::file_size(next, ec);
-    return !ec && segmentOffset(currentLsn_) == 0 && nextSize == 0;
+    struct stat next{};
+    if (::stat(segmentPath(seg + 1).c_str(), &next) != 0) return errno == ENOENT;
+    return segmentOffset(currentLsn_) == 0 && S_ISREG(next.st_mode) && next.st_size == 0;
 }
 
 std::filesystem::path WALManager::segmentPath(uint32_t segNo) const {
@@ -1475,13 +1471,12 @@ bool WALManager::appendBytes(const char* buf, size_t len) {
                 return rollback();
             }
         }
-        if (::lseek(segment.fd, segment.size, SEEK_SET) < 0) return rollback();
         const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
             len - written, kSegmentSize - static_cast<uint64_t>(segment.size)));
         size_t complete = 0;
         while (complete < chunk) {
-            const ssize_t n = ::write(segment.fd, buf + written + complete,
-                                      chunk - complete);
+            const auto offset = segment.size + static_cast<off_t>(complete);
+            const ssize_t n = ::pwrite(segment.fd, buf + written + complete, chunk - complete, offset);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return rollback();
             segment.modified = true;
@@ -1505,21 +1500,16 @@ bool WALManager::readBytes(uint64_t offset, char* buf, size_t len) const {
         uint32_t segNo = segmentNumber(offset);
         uint32_t off = segmentOffset(offset);
         auto path = segmentPath(segNo);
-        if (!std::filesystem::exists(path)) return false;
         int fd;
         do {
             fd = ::open(path.c_str(), O_RDONLY);
         } while (fd < 0 && errno == EINTR);
         if (fd < 0) return false;
-        if (::lseek(fd, off, SEEK_SET) < 0) {
-            ::close(fd);
-            return false;
-        }
         uint64_t chunk = std::min(remaining, kSegmentSize - off);
         size_t received = 0;
         while (received < chunk) {
-            const ssize_t n = ::read(fd, ptr + received,
-                                     static_cast<size_t>(chunk) - received);
+            const auto position = static_cast<off_t>(off + received);
+            const ssize_t n = ::pread(fd, ptr + received, static_cast<size_t>(chunk) - received, position);
             if (n < 0 && errno == EINTR) continue;
             // WAL needs the entire requested range: only a positive
             // transfer advances it; real EOF and hard errors still fail.
@@ -1553,9 +1543,10 @@ bool WALManager::syncSegment(uint32_t segNo) {
 
 Lsn WALManager::XLogInsert(uint8_t rmid, uint8_t info, uint64_t xid,
                            const std::vector<char>& data) {
-    if (!ensureOpen()) return INVALID_LSN;
-
     std::lock_guard<std::mutex> processLock(*dirMutex_);
+    // Lock acquisition verifies the directory both before and after flock.
+    // A cold writer or a writer with an incomplete rollback still reopens.
+    if (!open_ && !ensureOpen()) return INVALID_LSN;
     const int walLock = acquireWalFileLock();
     if (walLock < 0) return INVALID_LSN;
     // Tail/adjacent-segment guard: if another process appended behind our back,
