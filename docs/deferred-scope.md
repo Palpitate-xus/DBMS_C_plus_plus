@@ -1,5 +1,10 @@
 # User-deferred scope and ordinary incomplete work
 
+The user deferred stored `name` and `name[]` columns in
+[R214](issue-review-r214-name-column-ddl.md). That deferral includes column
+declarations, storage and the archived column tests. Ordinary casts and
+client parameter input for the builtin scalar and array use separate paths.
+
 The dedicated [R197 COPY response/interrupt-scope record](issue-review-r197-copy-response-interrupt-scope.md)
 also preserves an existing user deferral: “不再继续本项测试或实现，也不将候选计入已接受修复。”
 Its COPY response/input interrupt ownership remains unresolved; a generic

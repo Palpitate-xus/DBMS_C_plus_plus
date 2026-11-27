@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 名称类型的转换与传参
+
+PostgreSQL 18.6 对内置 `name` 的文本输入保留不超过 63 字节的完整字符，二进制输入超长时则报错。SQLite 和 DuckDB 的普通文字类型没有这种定长名称规则。本项目将同样的区分用于显式文字转换及客户端 `name`、`name[]` 参数。 [PostgreSQL 名称输入源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/name.c#L49) · [SQLite 字符串类型](https://www.sqlite.org/datatype3.html#determination_of_column_affinity) · [DuckDB 文字类型](https://duckdb.org/docs/current/sql/data_types/text) · [测试报告](test-report.md#name-input-20261127)
+
 ## 2026-11-27 · 日志位置的显式类型转换
 
 PostgreSQL 18.6 在日志位置与文字类型之间使用类型的输入和输出函数。日志位置在输出时统一使用大写十六进制。转换到其他类型需要有明确的转换关系。SQLite 的转换由目标类型的存储类决定，DuckDB 的文字转换则交由目标类型解析。本项目补齐 `pg_lsn` 标量与文字类型之间的显式转换，使用同一规则判断常量、表列、空值和客户端参数。 [PostgreSQL 类型转换源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c#L3272) · [SQLite 类型转换](https://www.sqlite.org/lang_expr.html#castexpr) · [DuckDB 类型转换](https://duckdb.org/docs/current/sql/data_types/typecasting) · [测试报告](test-report.md#wal-position-cast-20261127)

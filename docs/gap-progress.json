@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 clip builtin NAME text at UTF-8 boundaries and read binary NAME parameters",
+      "gap_ids": ["TYPE-21", "NET-01"],
+      "status": "partial",
+      "evidence": ["src/common/PgNameCodec.h", "src/catalog/systables.cpp", "src/expression/ExprEvaluator.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/name_input_protocol_e2e_test.py", "tests/name_binary_result_test.cpp", "tests/binary_builtin_array_parameter_protocol_e2e_test.py"],
+      "verification": [
+        "Compare text and binary parameters at UTF-8 and byte-length boundaries, including arrays and result type metadata.",
+        "Verify cross-version recovery of an ordinary TEXT table after committed and uncommitted writes derived from NAME values.",
+        "Time the same ordered TEXT-to-NAME query across old and new builds and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 match scalar PostgreSQL WAL position casts and preserve bound table projections",
       "gap_ids": ["TYPE-21"],
       "status": "partial",

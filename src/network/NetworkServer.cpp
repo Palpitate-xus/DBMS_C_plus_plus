@@ -7,6 +7,7 @@
 #include "expression/StoredRegtypeValue.h"
 #include "common/OidInput.h"
 #include "common/PgLsnCodec.h"
+#include "common/PgNameCodec.h"
 #include "NetworkServer.h"
 #include "SimpleQueryResultScope.h"
 #include "CopyQuery.h"
@@ -846,6 +847,62 @@ std::string intervalProtocolParameterText(const std::vector<uint8_t>& raw,
     return formatIntervalInput(months, days, micros, true);
 }
 
+bool validUtf8(const std::string& value) {
+    for (size_t offset = 0; offset < value.size();) {
+        const uint8_t lead = static_cast<uint8_t>(value[offset]);
+        if (lead < 0x80) {
+            if (lead == 0) return false;
+            ++offset;
+            continue;
+        }
+        size_t length = 0;
+        uint32_t codepoint = 0;
+        if ((lead & 0xe0) == 0xc0) {
+            length = 2;
+            codepoint = lead & 0x1f;
+        } else if ((lead & 0xf0) == 0xe0) {
+            length = 3;
+            codepoint = lead & 0x0f;
+        } else if ((lead & 0xf8) == 0xf0) {
+            length = 4;
+            codepoint = lead & 0x07;
+        } else {
+            return false;
+        }
+        if (offset + length > value.size()) return false;
+        for (size_t index = 1; index < length; ++index) {
+            const uint8_t next = static_cast<uint8_t>(value[offset + index]);
+            if ((next & 0xc0) != 0x80) return false;
+            codepoint = (codepoint << 6) | (next & 0x3f);
+        }
+        if ((length == 2 && codepoint < 0x80) ||
+            (length == 3 && codepoint < 0x800) ||
+            (length == 4 && codepoint < 0x10000) ||
+            codepoint > 0x10ffff ||
+            (codepoint >= 0xd800 && codepoint <= 0xdfff)) {
+            return false;
+        }
+        offset += length;
+    }
+    return true;
+}
+
+bool prepareNameParameter(std::string& value, bool binary, std::string& error,
+                          std::string& inputSqlState) {
+    if (!validUtf8(value)) {
+        inputSqlState = "22021";
+        error = "invalid byte sequence for encoding UTF8";
+        return false;
+    }
+    if (binary && value.size() > pg_name::maxBytes) {
+        inputSqlState = "42622";
+        error = "identifier too long";
+        return false;
+    }
+    value.resize(pg_name::clip(value).size());
+    return true;
+}
+
 std::string binaryProtocolParameterLiteral(uint32_t typeOid,
                                            const std::vector<uint8_t>& raw,
                                            const std::string& moneyLocale,
@@ -854,7 +911,7 @@ std::string binaryProtocolParameterLiteral(uint32_t typeOid,
     // Existing builtin arrays use PostgreSQL's dimension/element wire
     // envelope, not their text input codec. No user-type lookup or automatic
     // array catalog construction belongs to this finite binary receiver.
-    const uint32_t arrayElement=typeOid==1005?21:typeOid==1007?23:
+    const uint32_t arrayElement=typeOid==1003?19:typeOid==1005?21:typeOid==1007?23:
         typeOid==1016?20:typeOid==1009?25:typeOid==1015?1043:typeOid==3807?3802:typeOid==1187?1186:typeOid==2211?2206:typeOid==2210?2205:0;
     if(arrayElement) {
         const auto invalid=[&](const char* state,const char* message) {
@@ -948,12 +1005,14 @@ std::string binaryProtocolParameterLiteral(uint32_t typeOid,
                 }
                 const std::vector<uint8_t> cell(raw.begin()+offset,raw.begin()+offset+length);
                 offset+=length;
-                if(arrayElement==25 || arrayElement==1043 || arrayElement==3802 || arrayElement==1186) {
-                    const std::string value=arrayElement==3802?
+                if(arrayElement==19 || arrayElement==25 || arrayElement==1043 || arrayElement==3802 || arrayElement==1186) {
+                    std::string value=arrayElement==3802?
                         jsonbProtocolParameterText(cell,true,error,inputSqlState):arrayElement==1186?
                         intervalProtocolParameterText(cell,error,inputSqlState):std::string(cell.begin(),cell.end());
                     if(!error.empty())return false;
-                    if(!validText(value)){invalid("22021","invalid byte sequence for encoding UTF8");return false;}
+                    if (arrayElement == 19) {
+                        if (!prepareNameParameter(value, true, error, inputSqlState)) return false;
+                    } else if(!validText(value)){invalid("22021","invalid byte sequence for encoding UTF8");return false;}
                     text+='"';
                     for(char byte:value){if(byte=='"' || byte=='\\')text+='\\';text+=byte;}
                     text+='"';
@@ -990,6 +1049,11 @@ std::string binaryProtocolParameterLiteral(uint32_t typeOid,
         return quoteProtocolText(value, error);
     }
     switch (typeOid) {
+        case 19: {
+            std::string value(raw.begin(), raw.end());
+            return prepareNameParameter(value, true, error, inputSqlState)
+                ? quoteProtocolText(value, error) : std::string{};
+        }
         case 17:
             return quoteProtocolText(
                 ByteaValue::fromBytes(std::string(raw.begin(), raw.end()))
@@ -1272,6 +1336,10 @@ std::string protocolParameterLiteral(uint32_t typeOid,
             typeOid, raw, moneyLocale, error, inputSqlState);
     }
     std::string value(raw.begin(), raw.end());
+    if (typeOid == 19) {
+        return prepareNameParameter(value, false, error, inputSqlState)
+            ? quoteProtocolText(value, error) : std::string{};
+    }
     if (value.find('\0') != std::string::npos) {
         error = "parameter contains a NUL byte";
         return {};
@@ -1418,6 +1486,8 @@ const char* valuesParameterCastType(uint32_t typeOid) {
     switch (typeOid) {
         case 16: return "boolean";
         case 18: return "\"char\"";
+        case 19: return "pg_catalog.name";
+        case 1003: return "pg_catalog.name[]";
         case 20: return "bigint";
         case 21: return "smallint";
         case 23: return "integer";
@@ -5936,7 +6006,6 @@ bool parseCopyTable(CopySqlScanner& scanner, CopyToken token, CopyWirePlan& plan
     return true;
 }
 
-bool validUtf8(const std::string& value);
 
 CopyWirePlan parseCopyWirePlan(const std::string& sql) {
     CopyWirePlan plan;
@@ -6383,46 +6452,6 @@ bool validateCopyWirePlan(CopyWirePlan& plan, Session& session, TableSchema& tab
             copyUnsupported(plan, "FROM with statement-level triggers");
             return false;
         }
-    }
-    return true;
-}
-
-bool validUtf8(const std::string& value) {
-    for (size_t offset = 0; offset < value.size();) {
-        const uint8_t lead = static_cast<uint8_t>(value[offset]);
-        if (lead < 0x80) {
-            if (lead == 0) return false;
-            ++offset;
-            continue;
-        }
-        size_t length = 0;
-        uint32_t codepoint = 0;
-        if ((lead & 0xe0) == 0xc0) {
-            length = 2;
-            codepoint = lead & 0x1f;
-        } else if ((lead & 0xf0) == 0xe0) {
-            length = 3;
-            codepoint = lead & 0x0f;
-        } else if ((lead & 0xf8) == 0xf0) {
-            length = 4;
-            codepoint = lead & 0x07;
-        } else {
-            return false;
-        }
-        if (offset + length > value.size()) return false;
-        for (size_t index = 1; index < length; ++index) {
-            const uint8_t next = static_cast<uint8_t>(value[offset + index]);
-            if ((next & 0xc0) != 0x80) return false;
-            codepoint = (codepoint << 6) | (next & 0x3f);
-        }
-        if ((length == 2 && codepoint < 0x80) ||
-            (length == 3 && codepoint < 0x800) ||
-            (length == 4 && codepoint < 0x10000) ||
-            codepoint > 0x10ffff ||
-            (codepoint >= 0xd800 && codepoint <= 0xdfff)) {
-            return false;
-        }
-        offset += length;
     }
     return true;
 }

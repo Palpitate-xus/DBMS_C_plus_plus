@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>接收名称时保留完整字符</summary>
+
+把长文字转成名称时，会在完整字符处截断。客户端也可以用二进制格式发送单个名称或一组名称。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#把文字转换为名称) · [测试报告](docs/test-report.md#name-input-20261127) · [性能报告](docs/performance-report-2026-10-30.md#name-input-cost-20261127)
+
+</details>
+
+<details>
 <summary>日志位置转成文字时格式一致</summary>
 
 日志位置 `00/f` 转成文字时会显示为 `0/F`。如果把日志位置直接转成整数，数据库会提示类型不匹配。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以用下划线分隔数字</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以用下划线分隔数字
 
 写 SQL 或导入数值时，`1_000` 会按 1000 读取。也可以用十六进制写法，例如 `0x20` 等于 32。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#数字的几种写法) · [测试报告](docs/test-report.md#numeric-spelling-20261127) · [性能报告](docs/performance-report-2026-10-30.md#numeric-input-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#数字的几种写法) · [测试报告](docs/test-report.md#numeric-spelling-20261127) · [性能报告](docs/performance-report-2026-10-30.md#numeric-input-cost-20261127)
 
 ## 2026-11-27 · 可以按字节计算日志位置
 

@@ -18,8 +18,8 @@ static const auto& builtinTypeMap() {
     // PostgreSQL's quoted internal catalog type is not SQL CHAR/bpchar.
     {"\"char\"", 18},
     {"\"char\"[]", 1002},
-    {"name", 19},
-    {"name[]", 1003},
+    {"name", 19}, {"pg_catalog.name", 19},
+    {"name[]", 1003}, {"pg_catalog.name[]", 1003},
     {"bigint", 20}, {"int8", 20},
     {"bigint[]", 1016}, {"int8[]", 1016},
     {"smallint", 21}, {"int2", 21},

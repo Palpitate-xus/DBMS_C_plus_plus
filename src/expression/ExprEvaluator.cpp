@@ -27,6 +27,7 @@
 #include "utils/interval_type.h"
 #include "commands/TableManage.h"
 #include "common/PgLsnCodec.h"
+#include "common/PgNameCodec.h"
 #include "expression/pg_lsn_cast.h"
 #include "storage/WAL.h"
 #include "catalog/collation.h"
@@ -5792,6 +5793,15 @@ static std::string pgLsnDisplayText(const std::string& value) {
     return value;
 }
 
+static ExprValue castToName(const ExprValue& value) {
+    if (value.isNull) return ExprValue("name", "", true);
+    if (value.typeName == "boolean") return ExprValue("name", value.asBool() ? "t" : "f");
+    auto input = std::string_view(value.value);
+    if (isBlankPaddedCharacterType(value.typeName))
+        input = input.substr(0, logicalCharacterByteLength(value));
+    return ExprValue("name", std::string(pg_name::clip(input)));
+}
+
 ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) const {
     if (e) {
         ExprValue v = eval(e->operand.get(), ctx);
@@ -6101,6 +6111,7 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         return castPgLsn(v, ExprHelper::canonicalResultTypeName(v.typeName));
     if (pg_lsn_cast_detail::position(v.typeName) && (target == "text" || target == "name"))
         return ExprValue(std::move(target), v.isNull ? std::string{} : pgLsnDisplayText(v.value), v.isNull);
+    if (target == "name") return castToName(v);
     {
         // :: type modifier lists arrive space-joined without an opening
         // parenthesis ("numeric 4 , 2)"). CAST nodes already contain the
@@ -6193,6 +6204,7 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         return ExprValue("tsvector",TsVectorValue::parse(v.value).toString(),false);
     }
     if (targetBase == "pg_lsn") return castPgLsn(v, sourceType);
+    if (targetBase == "name") return castToName(v);
     if (targetBase=="jsonb") {
         const auto source=common_type_detail::canonical(sourceType);
         if (source!="unknown" && source!="json" && source!="jsonb" &&
