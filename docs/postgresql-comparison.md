@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 按日志位置筛选
+
+PostgreSQL 的日志位置比较函数使用无符号 64 位值，BRIN 提供按日志位置范围查询的运算符类。SQLite 比较前按操作数的类型亲和性判断是否转换。DuckDB 在不同类型比较时选用共同的类型。本项目让普通查询把未定型字符串交给内置 `pg_lsn` 输入函数，按实际位置比较。[PostgreSQL 18.6 比较函数](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/pg_lsn.c) · [PostgreSQL BRIN 运算符类](https://www.postgresql.org/docs/18/brin-builtin-opclasses.html) · [SQLite 比较前的类型转换](https://www.sqlite.org/datatype3.html#type_conversions_prior_to_comparison) · [DuckDB 比较规则](https://duckdb.org/docs/sql/expressions/comparison_operators)
+
+常用单列条件可以在扫描前把字符串转换成整数比较键。旧索引的文本顺序无法覆盖数值条件，匹配结果来自可见行。查询也支持现有的空值、表达式及二进制参数路径。[测试报告](test-report.md#wal-position-filter-20261127) · [性能对照](performance-report-2026-10-30.md#wal-position-filter-cost-20261127)
+
 ## 2026-11-27 · 日志位置的排序
 
 PostgreSQL 18.6 直接比较日志位置的无符号 64 位值。SQLite 分别比较数值和带校对规则的文本。DuckDB 将排序条件和数据编码成可直接比较的键。本项目在普通排序接受每行时解析日志位置，沿用现有的 64 位整数键，写入临时文件后也能继续比较同一个键。[PostgreSQL 18.6 比较函数](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/pg_lsn.c) · [SQLite 排序规则](https://www.sqlite.org/datatype3.html#sort_order) · [DuckDB 排序实现](https://duckdb.org/2025/09/24/sorting-again)
 
-旧表和索引仍保留已有格式。已验证的排序从表中读取，再按数值排序。旧索引的字节顺序、普通列与字符串字面量的比较、不同写法的去重和 `VALUES` 来源仍有差距。[测试报告](test-report.md#wal-position-sort-20261127) · [性能对照](performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
+旧表和索引仍保留已有格式。已验证的排序从表中读取，再按数值排序。旧索引的字节顺序、不同写法的去重和 `VALUES` 来源仍有差距。[测试报告](test-report.md#wal-position-sort-20261127) · [性能对照](performance-report-2026-10-30.md#wal-position-sort-cost-20261127)
 
 ## 2026-11-27 · 自定义函数使用日志位置类型
 

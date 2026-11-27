@@ -1030,20 +1030,10 @@ static bool isSignedIntegerOrderType(std::string_view type) {
     return type == "smallint" || type == "integer" || type == "bigint";
 }
 
-static int64_t walPositionSortKey(std::string_view value) {
-    // Bias the unsigned range so signed comparison and the existing spill
-    // record preserve the order even across the high bit.
-    const auto position = pg_lsn::require(value);
-    constexpr uint64_t midpoint = uint64_t{1} << 63;
-    return position < midpoint
-        ? std::numeric_limits<int64_t>::min() + static_cast<int64_t>(position)
-        : static_cast<int64_t>(position - midpoint);
-}
-
 static std::optional<int64_t> integerSortKey(const ExprValue& value) {
     if (value.isNull) return std::nullopt;
     if (!isSignedIntegerOrderType(value.typeName)) {
-        if (isWalPositionOrderType(value.typeName)) return walPositionSortKey(value.value);
+        if (isWalPositionOrderType(value.typeName)) return pg_lsn::orderKey(value.value);
         return std::nullopt;
     }
     int64_t parsed = 0;
@@ -9771,7 +9761,7 @@ void BitmapOrHeapScanOp::close() {
 // FilterOp
 // ========================================================================
 
-static std::vector<StorageEngine::Condition> prepareUnknownBitPredicateInputs(
+static std::vector<StorageEngine::Condition> prepareCompactPredicateInputs(
         const TableSchema& table, const std::vector<StorageEngine::Condition>& inputs) {
     auto conditions = inputs;
     for (auto& condition : conditions) {
@@ -9781,7 +9771,23 @@ static std::vector<StorageEngine::Condition> prepareUnknownBitPredicateInputs(
         for (size_t i = 0; i < table.len(); ++i) {
             const auto& column = table.cols[i];
             if (column.dataName != condition.colName) continue;
-            if (column.isArray || (column.dataType != "bit" && column.dataType != "bit varying")) break;
+            if (column.isArray) break;
+            if (column.dataType == "pg_lsn" && !condition.patternIsNull) {
+                // EXPLAIN and some callers of the compact planner still send
+                // decoded literals. Use the typed filter so no text index can
+                // discard a spelling that denotes the same numeric position.
+                std::string identifier = "\"";
+                for (const char ch : column.dataName) {
+                    if (ch == '"') identifier += '"';
+                    identifier += ch;
+                }
+                const auto position = pg_lsn::format(pg_lsn::require(condition.value));
+                condition.value = identifier + "\" " + condition.op + " '" + position + "'";
+                condition.colName.clear();
+                condition.op = "typedexpr";
+                break;
+            }
+            if (column.dataType != "bit" && column.dataType != "bit varying") break;
             const auto binding = ExprEvaluator::resolveComparison(condition.op, column.dataType, "unknown");
             ExprEvaluator evaluator;
             const auto input = evaluator.coerceComparison(binding, ExprValue("unknown", condition.value, condition.patternIsNull), false);
@@ -9905,14 +9911,14 @@ static void validatePredicateTypes(const TableSchema& table,
 
 FilterOp::FilterOp(OpPtr child, const TableSchema& tbl,
                     const std::vector<StorageEngine::Condition>& conds)
-    : child_(std::move(child)), tbl_(tbl), conds_(prepareUnknownBitPredicateInputs(tbl, conds)) {}
+    : child_(std::move(child)), tbl_(tbl), conds_(prepareCompactPredicateInputs(tbl, conds)) {}
 
 FilterOp::FilterOp(
     OpPtr child, const TableSchema& tbl,
     const std::vector<std::vector<StorageEngine::Condition>>& branches)
     : child_(std::move(child)), tbl_(tbl) {
     for (const auto& branch : branches)
-        branches_.push_back(prepareUnknownBitPredicateInputs(tbl, branch));
+        branches_.push_back(prepareCompactPredicateInputs(tbl, branch));
 }
 
 bool FilterOp::open() {
@@ -11595,7 +11601,7 @@ struct SortOp::State {
     }
     void key(Row& row, std::string value) const {
         if (walPosition) {
-            if (!row.isNull) row.integer = walPositionSortKey(value);
+            if (!row.isNull) row.integer = pg_lsn::orderKey(value);
         }
         else if (column.dataType == "char" || column.isVariableLength) row.key = std::move(value);
         else if (column.dataType == "date") row.date = value.empty() ? Date{} : Date(value.c_str());
@@ -14054,6 +14060,9 @@ static bool safeOrderedCompositePredicate(
         auto bound = condition;
         StorageEngine::bindStoredComparison(bound, table);
         if (!bound.literalComparisons) return false;
+        if (std::any_of(bound.literalComparisons->begin(), bound.literalComparisons->end(),
+                [&](const auto& literal) { return table.cols[literal.column].dataType == "pg_lsn"; }))
+            return false; // Malformed positions in old rows can raise a conversion error.
         leadingOnly = leadingOnly && bound.literalComparisons->size() == 1 &&
             bound.literalComparisons->front().operation == "=" &&
             isLeading(bound.literalComparisons->front().column);
@@ -14110,9 +14119,9 @@ OpPtr QueryPlanner::buildSelectPlan(StorageEngine* engine, const PlanContext& in
     PlanningRelationMetadata relation{engine, ctx, table};
     // Prepare once before selecting an access path: both the index key and
     // its heap/residual predicate must consume the same canonical datum.
-    ctx.conds = prepareUnknownBitPredicateInputs(table, ctx.conds);
+    ctx.conds = prepareCompactPredicateInputs(table, ctx.conds);
     for (auto& branch : ctx.disjunctiveConds)
-        branch = prepareUnknownBitPredicateInputs(table, branch);
+        branch = prepareCompactPredicateInputs(table, branch);
     validatePredicateTypes(table, ctx.conds, ctx.dbname, engine);
     for (const auto& branch : ctx.disjunctiveConds)
         validatePredicateTypes(table, branch, ctx.dbname, engine);
@@ -14488,7 +14497,7 @@ OpPtr QueryPlanner::buildDisjunctiveSelectPlan(
     PlanningRelationMetadata relation{engine, ctx, table};
     std::vector<std::vector<StorageEngine::Condition>> branches;
     for (const auto& branch : inputBranches)
-        branches.push_back(prepareUnknownBitPredicateInputs(table, branch));
+        branches.push_back(prepareCompactPredicateInputs(table, branch));
     for (const auto& branch : branches)
         validatePredicateTypes(table, branch, ctx.dbname, engine);
     if (branches.empty()) return nullptr;

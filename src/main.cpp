@@ -10695,7 +10695,8 @@ static bool hasNullSafeComparison(const string& sql, bool wholeQuery) {
 }
 
 static bool hasComputedPredicate(const string& sql, bool* immutableConstant = nullptr,
-                                 bool* unknownNullPredicate = nullptr) {
+                                 bool* unknownNullPredicate = nullptr,
+                                 const dbms::TableSchema* table = nullptr) {
     if (immutableConstant) *immutableConstant = false;
     if (unknownNullPredicate) *unknownNullPredicate = false;
     dbms::SQLParser parser;
@@ -10709,6 +10710,12 @@ static bool hasComputedPredicate(const string& sql, bool* immutableConstant = nu
     std::function<void(const dbms::Expr*)> inspect = [&](const dbms::Expr* node) {
         if (!node) return;
         if (node->type == dbms::ExprType::Subquery) { subquery = true; return; }
+        if (table) {
+            const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(node);
+            if (column && std::any_of(table->cols.begin(), table->cols.end(), [&](const auto& field) {
+                    return field.dataName == column->column && !field.isArray && field.dataType == "pg_lsn";
+                })) computed = true;
+        }
         if (node->type == dbms::ExprType::ColumnRef ||
             node->type == dbms::ExprType::Parameter ||
             node->type == dbms::ExprType::A_Star ||
@@ -36514,7 +36521,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                 whereClause = expandSubqueries(whereClause, s, true, &retainedLiteralList);
                 bool immutableConstant = false;
                 bool unknownNullPredicate = false;
-                if (hasComputedPredicate(whereClause, &immutableConstant, &unknownNullPredicate) ||
+                if (hasComputedPredicate(whereClause, &immutableConstant, &unknownNullPredicate, &tbl) ||
                     !exprOrderBySpecs.empty() || typedQualifiedPredicate || retainedLiteralList) {
                     if (immutableConstant) {
                         // PostgreSQL checks immutable constant expressions even

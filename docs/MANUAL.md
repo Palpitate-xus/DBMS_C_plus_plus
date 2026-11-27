@@ -3163,6 +3163,18 @@ SELECT id, position FROM saved_positions ORDER BY position, id;
 
 想先看靠后的位置，可以写 `ORDER BY position DESC NULLS LAST, id`。调整排序方向后，没记录位置的行仍放在最后。[测试报告](test-report.md#wal-position-sort-20261127)
 
+### 按日志位置查记录
+
+接着使用上面的表，再存一条位置同为 `0/F` 的记录。下面两种查询都会返回编号 2 和 3。
+
+```sql
+INSERT INTO saved_positions VALUES (3, '0/f');
+SELECT id FROM saved_positions WHERE position = '0/F' ORDER BY id;
+SELECT id FROM saved_positions WHERE position < '0/10' ORDER BY id;
+```
+
+没有记录位置的行可以用 `WHERE position IS NULL` 查找。[测试报告](test-report.md#wal-position-filter-20261127)
+
 ### 配置归档
 
 `dbms.conf` 中设置 `archive_command`（单引号值,可含空格和 `=`）:

@@ -14,6 +14,7 @@
 #include "commands/StoredZonedClockPredicate.h"
 #include "commands/DdlRewrite.h"
 #include "commands/DdlTransaction.h"
+#include "common/PgLsnCodec.h"
 #include "commands/RelationSchemaMove.h"
 #include "commands/RoutineStore.h"
 #include "commands/SchemaNamespace.h"
@@ -18926,6 +18927,8 @@ std::optional<std::vector<std::pair<uint32_t, uint32_t>>> StorageEngine::tryBrin
     for (size_t i = 0; i < table.len(); ++i)
         if (table.cols[i].dataName == colname) { column = i; break; }
     if (column == table.len()) return {};
+    if (table.cols[column].dataType == "pg_lsn" && op != "IS NULL" && op != "IS NOT NULL")
+        return {}; // Existing summaries used the byte order of the stored text.
     std::ifstream in(brinIndexPath(dbname, tablename, colname), std::ios::binary);
     if (!in) return {};
     const std::string bytes{std::istreambuf_iterator<char>(in), {}};
@@ -30159,6 +30162,13 @@ static bool bindLiteralComparisons(const Expr* expression, const TableSchema& ta
     const auto value = storedComparisonConstant(input);
     if (!value) return false;
     const auto type = ExprHelper::canonicalResultTypeName(value->typeName);
+    if (field.dataType == "pg_lsn") {
+        const auto* literal = dynamic_cast<const LiteralExpr*>(input);
+        if (!literal || !literal->typeName.empty() || literal->value.empty() ||
+            literal->value.front() != '\'') return false;
+        result.push_back({*index, std::move(op), pg_lsn::orderKey(value->value)});
+        return true;
+    }
     if (signedComparisonColumn(field)) {
         if (type != "smallint" && type != "integer" && type != "bigint") return false;
         const auto number = parseStoredInteger(value->value);
@@ -30283,7 +30293,9 @@ bool StorageEngine::evalConditionOnRowWithSyntax(const Condition& cond,
             if (const auto* text = std::get_if<std::string>(&comparison.value)) {
                 if ((datum == *text) != (comparison.operation == "=")) return false;
             } else {
-                const auto number = parseStoredInteger(datum);
+                const auto number = tbl.cols[index].dataType == "pg_lsn"
+                    ? std::optional<int64_t>(pg_lsn::orderKey(datum))
+                    : parseStoredInteger(datum);
                 if (!number) {
                     decoded = false;
                     break;

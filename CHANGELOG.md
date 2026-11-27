@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以按日志位置查记录</summary>
+
+查找位置 `0/F` 时，写成小写或补了前导零的记录也能找到。也可以查某个位置之前或之后的记录。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#按日志位置查记录) · [测试报告](docs/test-report.md#wal-position-filter-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-filter-cost-20261127)
+
+</details>
+
+<details>
 <summary>可以按日志写入的先后顺序排序</summary>
 
 按日志位置排序时，数据库会把 `0/F` 排在 `0/10` 前面。同一位置即使写法不同，也会排在一起。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>计算日志写入量更快了</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 计算日志写入量更快了
 
 根据两个位置计算写入量时，数据库现在会少做一些重复检查。
 
-2026-11-27 · [测试报告](docs/test-report.md#wal-difference-input-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-difference-input-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#wal-difference-input-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-difference-input-cost-20261127)
 
 ## 2026-11-27 · 可以用 SQL 查看日志写到了哪里
 

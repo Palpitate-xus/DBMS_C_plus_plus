@@ -4,6 +4,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,6 +34,15 @@ inline uint64_t require(std::string_view text) {
     if (!result)
         throw DbError("22P02", "invalid input syntax for type pg_lsn: \"" + std::string(text) + "\"");
     return *result;
+}
+
+inline int64_t orderKey(std::string_view text) {
+    // Map unsigned positions monotonically into signed comparison keys.
+    const auto position = require(text);
+    constexpr uint64_t midpoint = uint64_t{1} << 63;
+    return position < midpoint
+        ? std::numeric_limits<int64_t>::min() + static_cast<int64_t>(position)
+        : static_cast<int64_t>(position - midpoint);
 }
 
 inline std::string format(uint64_t position) {

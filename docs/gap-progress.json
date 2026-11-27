@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 compare ordinary pg_lsn filters as unsigned positions",
+      "gap_ids": ["TYPE-21"],
+      "status": "partial",
+      "evidence": ["src/main.cpp", "src/executor/ExecutionPlan.cpp", "src/commands/TableManage.cpp", "src/expression/expr_helper.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_position_protocol_e2e_test.py"],
+      "verification": [
+        "Compare scalar predicates, lists, NULL handling and SQLSTATEs with PostgreSQL 18.6.",
+        "Check index fallback through EXPLAIN ANALYZE, read existing indexes after a forced restart and verify committed and uncommitted writes.",
+        "Measure queries returning identical rows, with separate comparisons for the previous explicit-cast workaround."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 order ordinary pg_lsn results by unsigned position",
       "gap_ids": ["TYPE-21", "QRY-06"],
       "status": "partial",

@@ -2082,6 +2082,7 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             (void)arithmetic_detail::resultType(operation,leftType,rightType);
             const bool bitOperand=leftType=="bit" || leftType=="bit varying" ||
                                   rightType=="bit" || rightType=="bit varying";
+            const bool walPositionOperand = leftType == "pg_lsn" || rightType == "pg_lsn";
             static const std::set<std::string> comparisons={"=","<>","!=","<",">","<=",">="};
             if (binary->rowComparison) return; // actual binder-owned signatures win
             if (comparisons.count(operation) || operation == "is distinct from" ||
@@ -2126,7 +2127,8 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             const auto unknownInput=[&](ExprPtr& operand,const std::string& source,const std::string& target) {
                 if(source!="unknown")return;
                 auto conversion=std::make_unique<CastExpr>();
-                conversion->typeName=target;conversion->implicit=true;
+                conversion->typeName=target == "pg_lsn" ? "pg_catalog.pg_lsn" : target;
+                conversion->implicit=true;
                 conversion->sourceBegin=operand->sourceBegin;conversion->sourceEnd=operand->sourceEnd;
                 conversion->operand=std::move(operand);
                 if(const auto* literal=dynamic_cast<const LiteralExpr*>(conversion->operand.get());
@@ -2135,7 +2137,7 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
                 }
                 operand=std::move(conversion);
             };
-            if(bitOperand && comparisons.count(operation)) {
+            if ((bitOperand || walPositionOperand) && comparisons.count(operation)) {
                 const auto comparison=ExprEvaluator::resolveComparison(operation,leftType,rightType);
                 unknownInput(binary->left,leftType,comparison.leftType);
                 unknownInput(binary->right,rightType,comparison.rightType);
@@ -2168,7 +2170,7 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
                 for(auto& member:list->elements) {
                     const auto memberType=canonicalResultTypeName(type(member.get()));
                     if(!(listLeftType=="unknown" && !bitMemberType.empty()) &&
-                       listLeftType!="bit" && listLeftType!="bit varying" &&
+                       listLeftType!="bit" && listLeftType!="bit varying" && listLeftType!="pg_lsn" &&
                        memberType!="bit" && memberType!="bit varying")continue;
                     const auto comparison=ExprEvaluator::resolveComparison("=",listLeftType,memberType);
                     if(listLeftType=="unknown") {

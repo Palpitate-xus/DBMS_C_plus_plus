@@ -2,6 +2,7 @@
 """Check SQL log positions against the active WAL files and wire types."""
 
 from contextlib import closing
+import json
 from pathlib import Path
 import socket
 import struct
@@ -292,6 +293,63 @@ def ordered_positions(wire):
         assert messages[-2:] == [(b"C", b"SELECT 10\0"), (b"Z", b"I")]
 
 
+def filtered_positions(wire):
+    for predicate, ids in (
+        ("p = '0/F'", (3, 6)),
+        ("p <> '0/000F'", (1, 2, 4, 5, 8, 9, 10)),
+        ("p < '0/10'", (3, 6)),
+        ("p <= '0/F'", (3, 6)),
+        ("p > '7FFFFFFF/FFFFFFFF'", (1, 8)),
+        ("p >= '80000000/0'", (1, 8)),
+        ("'0/F' = p", (3, 6)),
+        (r"p = E'0/\x46'", (3, 6)),
+        ("p = $$0/F$$", (3, 6)),
+        ("p IN ('0/F','0/10')", (2, 3, 6)),
+        ("p NOT IN ('0/F','0/10',NULL)", ()),
+        ("p BETWEEN '0/F' AND '0/10'", (2, 3, 6)),
+        ("p = NULL", ()),
+        ("p IS NULL", (7,)),
+        ("p = '0/F' OR id = 2", (2, 3, 6)),
+        ("p = '0/F' AND id >= 3", (3, 6)),
+        ("w.p < '0/10'", (3, 6)),
+    ):
+        source = "wal_sort w" if predicate.startswith("w.") else "wal_sort"
+        wire.query(f"SELECT id FROM {source} WHERE {predicate} ORDER BY id",
+                   rows=[(str(i),) for i in ids], tag=f"SELECT {len(ids)}", fields=[("id", 23)])
+
+    sql = "SELECT id FROM wal_sort WHERE p = $1 ORDER BY id"
+    value = struct.pack("!Q", 15)
+    messages = bind_positions(wire, sql, (value,))
+    assert [kind for kind, _ in messages] == [b"1", b"2", b"T", b"D", b"D", b"C", b"Z"]
+    assert [field[3:] for field in wire.client.row_description_fields(messages)] == [(23, 4, -1, 1)]
+    assert wire.client.data_row_values(messages) == [[struct.pack("!i", i)] for i in (3, 6)]
+    assert messages[-2:] == [(b"C", b"SELECT 2\0"), (b"Z", b"I")]
+
+
+def filter_input_errors(wire):
+    wire.command("CREATE TABLE empty_wal_filter(p pg_catalog.pg_lsn)", "CREATE TABLE")
+    for predicate, state in (("p='bad'", "22P02"), ("p=''", "22P02"),
+                             ("p=1", "42883"), ("p='0/F'::text", "42883"),
+                             ("p IN ('0/F','bad')", "22P02")):
+        wire.query(f"SELECT p FROM empty_wal_filter WHERE {predicate}",
+                   tag=None, state=state)
+
+
+def explain_position_filter(wire):
+    sql = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM wal_sort WHERE p='0/F' ORDER BY id"
+    frames = wire.send_statements(sql)
+    rows = wire.client.data_row_values(frames)
+    assert len(rows) == 1 and len(rows[0]) == 1, frames
+    plan = json.loads(rows[0][0])
+    assert plan["actualRows"] == 2, plan
+    nodes = [plan["plan"]]
+    while nodes:
+        node = nodes.pop()
+        assert node["nodeType"] != "IndexScan", plan
+        nodes.extend(node["children"])
+    assert frames[-2:] == [(b"C", b"EXPLAIN\0"), (b"Z", b"I")]
+
+
 def positions_at_low_work_mem(wire):
     wire.command("CREATE TABLE wal_sort_many(id int, p pg_catalog.pg_lsn)", "CREATE TABLE")
     positions = [(i, ((i * 2654435761) << (0 if i % 2 else 32)) & MAX_LSN)
@@ -326,12 +384,16 @@ def main():
         typed_routines(reconnected)
         create_sort_table(reconnected)
         ordered_positions(reconnected)
+        filtered_positions(reconnected)
         reconnected.command("CREATE INDEX wal_sort_pos ON wal_sort(p)", "CREATE INDEX")
         ordered_positions(reconnected)
+        filtered_positions(reconnected)
+        explain_position_filter(reconnected)
+        filter_input_errors(reconnected)
         positions_at_low_work_mem(reconnected)
     finally:
         runner.stop_ours(server)
-    print("[WAL POSITION PROTOCOL E2E] SQL values, binary values, sorting and live WAL boundaries passed")
+    print("[WAL POSITION PROTOCOL E2E] SQL values, binary values, sorting, filters and live WAL boundaries passed")
 
 
 if __name__ == "__main__":
