@@ -27,6 +27,7 @@
 #include "utils/interval_type.h"
 #include "commands/TableManage.h"
 #include "common/PgLsnCodec.h"
+#include "expression/pg_lsn_cast.h"
 #include "storage/WAL.h"
 #include "catalog/collation.h"
 #include "catalog/catalog.h"
@@ -5779,10 +5780,16 @@ static ExprValue castToCharacter(const ExprValue& value,
 }
 
 static ExprValue castPgLsn(const ExprValue& value, const std::string& sourceType) {
-    if (sourceType != "pg_lsn" && !isTextCastSourceType(sourceType))
-        throw DbError("42846", "cannot cast type " + sourceType + " to pg_lsn");
+    pg_lsn_cast_detail::validate(sourceType, "pg_lsn");
     if (value.isNull) return ExprValue("pg_lsn", "", true);
     return ExprValue("pg_lsn", pg_lsn::format(pg_lsn::require(value.value)));
+}
+
+static std::string pgLsnDisplayText(const std::string& value) {
+    if (const auto position = pg_lsn::parse(value)) return pg_lsn::format(*position);
+    // Older tables can contain invalid spellings. Preserve their text
+    // display so that those rows can still be inspected and repaired.
+    return value;
 }
 
 ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) const {
@@ -6090,6 +6097,10 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
             return ExprValue(std::move(target), v.value, v.isNull);
     }
     target=toLower(target);
+    if (pg_lsn_cast_detail::position(target))
+        return castPgLsn(v, ExprHelper::canonicalResultTypeName(v.typeName));
+    if (pg_lsn_cast_detail::position(v.typeName) && (target == "text" || target == "name"))
+        return ExprValue(std::move(target), v.isNull ? std::string{} : pgLsnDisplayText(v.value), v.isNull);
     {
         // :: type modifier lists arrive space-joined without an opening
         // parenthesis ("numeric 4 , 2)"). CAST nodes already contain the
@@ -6127,6 +6138,16 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
     }
     const auto sourceType=ExprHelper::canonicalResultTypeName(v.typeName);
     const auto targetBase=ExprHelper::canonicalResultTypeName(target);
+    const bool walSource = pg_lsn_cast_detail::position(sourceType);
+    if (walSource) {
+        // User types retain their resolved, quoted declaration and use
+        // their own input path. The builtin cast rule is for scalar codecs.
+        const bool userType = !target.empty() && target.front() == '"' &&
+            target.find("\".\"") != std::string::npos;
+        if (!userType) pg_lsn_cast_detail::validate(sourceType, targetBase);
+        if (targetBase == "text" || targetBase == "name")
+            return ExprValue(targetBase, v.isNull ? std::string{} : pgLsnDisplayText(v.value), v.isNull);
+    }
     if (target == "oid" && !regtype_cast_detail::reference(sourceType)) {
         regtype_cast_detail::validate(sourceType, target);
         if (v.isNull) return ExprValue("oid", "", true);
@@ -6172,10 +6193,6 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         return ExprValue("tsvector",TsVectorValue::parse(v.value).toString(),false);
     }
     if (targetBase == "pg_lsn") return castPgLsn(v, sourceType);
-    if (sourceType == "pg_lsn" && targetBase == "text" && !v.isNull) {
-        if (const auto position = pg_lsn::parse(v.value))
-            return ExprValue(targetTypeName, pg_lsn::format(*position), false);
-    }
     if (targetBase=="jsonb") {
         const auto source=common_type_detail::canonical(sourceType);
         if (source!="unknown" && source!="json" && source!="jsonb" &&
@@ -6502,7 +6519,9 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
     CharacterCastSpec characterSpec = parseCharacterCastSpec(target);
     if (namedFixedWithoutLength) characterSpec.hasLength = false;
     if (characterSpec.kind != CharacterCastKind::None) {
-        ExprValue result = castToCharacter(v, characterSpec);
+        ExprValue result = walSource
+            ? castToCharacter(ExprValue(sourceType, pgLsnDisplayText(v.value)), characterSpec)
+            : castToCharacter(v, characterSpec);
         result.collation = v.collation;
         return result;
     }

@@ -20731,6 +20731,7 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
     bool typedSortDemand = false;
     bool declaredPredicateCollations = false;
     bool possibleRangeAlternatives = false;
+    bool walCastProjection = false;
     if (candidate->fromClause) {
         const string& spelling = candidate->fromClause->tableName;
         physical = resolveTableName(session, spelling, true);
@@ -20774,6 +20775,32 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
             !fromlessDemand && !possibleBitNegation && !physicalLimitDemand && !stringProjection &&
             !stringPredicate && !explicitPredicateCollation && !explicitBetween) {
             const auto schema = g_engine.getTableSchema(session.currentDB, physical);
+            // Preserve bound cast operands for scalar pg_lsn projections.
+            // The older string projection adapter only knows a fixed set
+            // of cast targets and can treat p::name as a column name.
+            const auto walCast = [&](const auto& visit, const dbms::Expr* expression) -> bool {
+                const dbms::Expr* operand = nullptr;
+                string_view spelling;
+                if (const auto* cast = dynamic_cast<const dbms::CastExpr*>(expression)) {
+                    operand = cast->operand.get();
+                    spelling = cast->typeName;
+                } else if (const auto* cast = dynamic_cast<const dbms::BinaryOpExpr*>(expression);
+                           cast && cast->op == "::") {
+                    operand = cast->left.get();
+                    if (const auto* type = dynamic_cast<const dbms::LiteralExpr*>(cast->right.get()))
+                        spelling = type->value;
+                }
+                if (!operand) return false;
+                if (dbms::ExprHelper::canonicalResultTypeName(string(spelling)) == "pg_lsn") return true;
+                if (const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(operand))
+                    return any_of(schema.cols.begin(), schema.cols.end(), [&](const auto& field) {
+                        return field.dataName == column->column && !field.isArray &&
+                               field.dataType == "pg_lsn";
+                    });
+                return visit(visit, operand);
+            };
+            walCastProjection = any_of(candidate->selectList.begin(), candidate->selectList.end(),
+                [&](const auto& item) { return walCast(walCast, item.expr.get()); });
             typedSortDemand = ordinaryTypedSortDemand(*candidate, schema);
             declaredPredicateCollations = dbms::QueryPlanner::usesDeclaredFilterCollations(*candidate, schema);
             const auto hasRangeAlternatives = [](const auto& visit, const dbms::Expr* expression) -> bool {
@@ -20788,7 +20815,7 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
             };
             possibleRangeAlternatives = schema.hasPrimaryKey() &&
                 hasRangeAlternatives(hasRangeAlternatives, candidate->whereClause.get());
-            if (!typedSortDemand && !declaredPredicateCollations && !possibleRangeAlternatives &&
+            if (!typedSortDemand && !declaredPredicateCollations && !possibleRangeAlternatives && !walCastProjection &&
                 none_of(schema.cols.begin(), schema.cols.end(),
                         [](const dbms::Column& column) { return column.isArray; })) return false;
         }
@@ -20812,7 +20839,7 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
     const bool bitNegationOutput=possibleBitNegation && bitNegation(select,true);
     if(descendants.empty() && !roles.first && !scalarOrder && !queryArrays(select,true) && !arrayOutput &&
         !needsDomainCast && !needsRelationCast && !fromlessDemand && !bitNegationOutput && !physicalLimitDemand &&
-        !typedSortDemand && !stringProjection && !stringPredicate &&
+        !typedSortDemand && !stringProjection && !stringPredicate && !walCastProjection &&
         !explicitPredicateCollation && !declaredPredicateCollations && !explicitBetween) {
         if (!physicalColumnCandidate) return false;
         const auto schema = g_engine.getTableSchema(session.currentDB, physical);

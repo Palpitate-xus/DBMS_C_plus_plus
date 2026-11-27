@@ -24,6 +24,7 @@
 #include "expression/between_input.h"
 #include "parser/BetweenSyntax.h"
 #include "expression/regtype_cast.h"
+#include "expression/pg_lsn_cast.h"
 #include "expression/record_cast.h"
 #include "expression/sql_value.h"
 #include "utils/interval_type.h"
@@ -677,6 +678,15 @@ public:
         return ExprHelper::canonicalResultTypeName(metadata.baseType
             ? metadata.baseType(declared,expressionTypeOid(node)) : declared);
     }
+    void validateWalPositionCast(const std::string& source, const std::string& target,
+                                 const Expr* declaration) const {
+        if (pg_lsn_cast_detail::position(source) && metadata.baseType &&
+            !mapBuiltinTypeNameToOid(target)) {
+            pg_lsn_cast_detail::validate(source, patternBaseType(target, declaration));
+            return;
+        }
+        pg_lsn_cast_detail::validate(source, target);
+    }
     void resolvePattern(const std::string& op,ExprPtr& left,ExprPtr& right,
                         const std::string& leftType,const std::string& rightType) {
         const auto lhs=patternBaseType(leftType,left.get());
@@ -902,6 +912,7 @@ public:
             const auto input=expression(cast->operand, scopes,
                 type=="bit[]"?declaration:cast->typeName);
             if(common_type_detail::canonical(input)=="unknown")inferMetadataInput(cast->operand.get(),type);
+            validateWalPositionCast(input, type, cast);
             validateBitCastTypes(input,type);
             validateInternalCharInputCast(input,type);
             validateIntervalInputCast(input,type);
@@ -965,6 +976,7 @@ public:
                 const auto* type = dynamic_cast<const LiteralExpr*>(binary->right.get());
                 if (!type) throw DbError("42601", "cast requires a type name");
                 if(common_type_detail::canonical(left)=="unknown")inferMetadataInput(binary->left.get(),castType);
+                validateWalPositionCast(left, castType, binary);
                 validateBitCastTypes(left,castType);
                 validateInternalCharInputCast(left,castType);
                 validateIntervalInputCast(left,castType);

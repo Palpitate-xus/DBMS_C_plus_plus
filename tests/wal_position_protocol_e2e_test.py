@@ -145,6 +145,49 @@ def bind_positions(wire, sql, values, *, binary=True, binary_result=True):
                          wire.execute() + wire.packet(b"S"))
 
 
+def position_casts(wire):
+    for expression, value, oid in (
+        ("CAST('0000/f'::name AS pg_lsn)", "0/F", PG_LSN),
+        ("NULL::name::pg_catalog.pg_lsn", None, PG_LSN),
+        ("'00/f'::pg_lsn::name", "0/F", 19),
+        ("'00/f'::pg_lsn::varchar(2)", "0/", 1043),
+        ("'00/f'::pg_lsn::char(6)", "0/F   ", 1042),
+        ("CAST('00/f'::pg_lsn AS pg_catalog.bpchar)", "0/F", 1042),
+    ):
+        wire.query(f"SELECT {expression} AS v", rows=[(value,)], fields=[("v", oid)])
+    for expression in (
+        "'0/F'::pg_lsn::numeric", "CAST(NULL::pg_lsn AS numeric)", "NULL::pg_lsn::bigint",
+        "NULL::pg_lsn::float8", "'0/F'::pg_lsn::bytea", "NULL::pg_lsn::json",
+        "'0/F'::pg_lsn::bit(4)", "NULL::pg_lsn::uuid", 'NULL::"char"::pg_lsn',
+    ):
+        wire.query(f"SELECT {expression} AS v", tag=None, state="42846")
+    wire.query("SELECT CAST('0/F'::char(5) AS pg_lsn) AS v", tag=None, state="22P02")
+
+    wire.command("CREATE DOMAIN wal_position_label AS text", "CREATE DOMAIN")
+    wire.query("SELECT CAST('00/f'::pg_lsn AS wal_position_label) AS v", rows=[("0/F",)])
+    wire.command("CREATE TEMP TABLE wal_cast(id int PRIMARY KEY,p pg_lsn,n text)", "CREATE TABLE")
+    wire.command("INSERT INTO wal_cast VALUES (1,'0000/f','00/f'),(2,NULL,NULL)", "INSERT 0 2")
+    sql = ("SELECT p::name AS n, p::char(6) AS c, p::varchar(2) AS v, p::name::text AS t, "
+           "p::pg_catalog.pg_lsn AS same, n::name::pg_lsn AS from_name FROM wal_cast ORDER BY id")
+    expected = dict(rows=[("0/F", "0/F   ", "0/", "0/F", "0/F", "0/F"), (None,) * 6],
+                    fields=[("n", 19), ("c", 1042), ("v", 1043), ("t", 25),
+                            ("same", PG_LSN), ("from_name", PG_LSN)], tag="SELECT 2")
+    wire.query(sql, **expected)
+    Wire(wire.client, wire.sock, extended=True).query(sql, **expected)
+    for sql in ("SELECT p::numeric FROM wal_cast WHERE false",
+                "SELECT CAST(p AS bigint) FROM wal_cast LIMIT 0"):
+        wire.query(sql, tag=None, state="42846")
+
+    sql = "SELECT $1::name AS v"
+    messages = bind_positions(wire, sql, (struct.pack("!Q", MAX_LSN),))
+    assert [kind for kind, _ in messages] == [b"1", b"2", b"T", b"D", b"C", b"Z"], messages
+    assert wire.client.row_description_fields(messages)[0][3:] == (19, 64, -1, 1), messages
+    assert wire.client.data_row_values(messages) == [[b"FFFFFFFF/FFFFFFFF"]], messages
+    invalid = wire.exchange(wire.parse("SELECT $1::numeric", oids=(PG_LSN,)) + wire.packet(b"S"))
+    wire.check("invalid pg_lsn cast at Parse", invalid, tag=None, state="42846")
+    assert [kind for kind, _ in invalid] == [b"E", b"Z"], invalid
+
+
 def binary_values(wire):
     sql = "SELECT $1::pg_lsn AS v"
     for value, error in (
@@ -645,6 +688,7 @@ def main():
     try:
         wire = Wire(client, server["sock"])
         sql_values(wire)
+        position_casts(wire)
         binary_values(wire)
         resolved_input_type(wire)
         endpoint = ("127.0.0.1", server["port"])

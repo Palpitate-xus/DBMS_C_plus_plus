@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>日志位置转成文字时格式一致</summary>
+
+日志位置 `00/f` 转成文字时会显示为 `0/F`。如果把日志位置直接转成整数，数据库会提示类型不匹配。
+
+2026-11-27 · [使用方法](docs/MANUAL.md#在日志位置和文字之间转换) · [测试报告](docs/test-report.md#wal-position-cast-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-cast-cost-20261127)
+
+</details>
+
+<details>
 <summary>客户端发送长小数时能保留小数位</summary>
 
 修复了客户端传入某些长小数时会报错的问题。数据库读取后会保留小数位，包括末尾的零。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>可以按字节计算日志位置</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 可以按字节计算日志位置
 
 用 SQL 可以算出两个日志位置相差多少字节，也可以从一个位置向前或向后移动指定字节数。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#按字节计算日志位置) · [测试报告](docs/test-report.md#wal-position-arithmetic-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-arithmetic-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#按字节计算日志位置) · [测试报告](docs/test-report.md#wal-position-arithmetic-20261127) · [性能报告](docs/performance-report-2026-10-30.md#wal-position-arithmetic-cost-20261127)
 
 ## 2026-11-27 · 可以查看日志已保存到磁盘的位置
 

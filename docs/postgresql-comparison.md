@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 日志位置的显式类型转换
+
+PostgreSQL 18.6 在日志位置与文字类型之间使用类型的输入和输出函数。日志位置在输出时统一使用大写十六进制。转换到其他类型需要有明确的转换关系。SQLite 的转换由目标类型的存储类决定，DuckDB 的文字转换则交由目标类型解析。本项目补齐 `pg_lsn` 标量与文字类型之间的显式转换，使用同一规则判断常量、表列、空值和客户端参数。 [PostgreSQL 类型转换源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c#L3272) · [SQLite 类型转换](https://www.sqlite.org/lang_expr.html#castexpr) · [DuckDB 类型转换](https://duckdb.org/docs/current/sql/data_types/typecasting) · [测试报告](test-report.md#wal-position-cast-20261127)
+
 ## 2026-11-27 · 二进制数值保留小数位
 
 PostgreSQL 18.6 将精确数值分成每组四位十进制数字传输，并单独记录显示小数位数。读取时先验证每组，超出显示小数位的部分会被截掉。SQLite 的十进制扩展以文本表示任意精度值，DuckDB 的定点小数则按声明的位数选用整数存储。 [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c#L1078) · [SQLite 十进制扩展](https://www.sqlite.org/floatingpoint.html#the_decimal_c_extension) · [DuckDB 数值类型](https://www.duckdb.org/docs/current/sql/data_types/numeric)
@@ -18,7 +22,7 @@ PostgreSQL 18 在 SQL 数字中接受分隔数字的下划线，以及 `0x`、`0
 
 PostgreSQL 18.6 使用无符号 64 位的 `pg_lsn` 表示日志位置。两个位置相减得到精确字节差，位置与字节数加减先用十进制计算，再将结果舍入为整字节。SQLite 的十进制扩展在文本上提供精确计算。DuckDB 的定点小数使用不同宽度的整数进行精确加减。本项目直接用整数处理无小数的字节数。有小数时，也按十进制确定舍入方向，以保留最大日志位置附近的精度。[PostgreSQL 运算实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/pg_lsn.c#L207) · [SQLite 十进制扩展](https://www.sqlite.org/floatingpoint.html#the_decimal_c_extension) · [DuckDB 数值类型](https://duckdb.org/docs/current/sql/data_types/numeric#arithmetic-and-internal-representation)
 
-支持 `pg_lsn - pg_lsn`、`pg_lsn + numeric`、`numeric + pg_lsn` 和 `pg_lsn - numeric`。直接把 `pg_lsn` 转成数值时，部分错误码仍有差异。[测试报告](test-report.md#wal-position-arithmetic-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-arithmetic-cost-20261127)
+支持 `pg_lsn - pg_lsn`、`pg_lsn + numeric`、`numeric + pg_lsn` 和 `pg_lsn - numeric`。直接把日志位置转成普通数值会报告类型不匹配。 [测试报告](test-report.md#wal-position-arithmetic-20261127) · [性能报告](performance-report-2026-10-30.md#wal-position-arithmetic-cost-20261127)
 
 ## 2026-11-27 · 记录日志已同步的位置
 

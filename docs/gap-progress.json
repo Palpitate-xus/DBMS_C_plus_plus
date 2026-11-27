@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-27 match scalar PostgreSQL WAL position casts and preserve bound table projections",
+      "gap_ids": ["TYPE-21"],
+      "status": "partial",
+      "evidence": ["src/expression/pg_lsn_cast.h", "src/expression/ExprEvaluator.cpp", "src/parser/query_binding.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_position_protocol_e2e_test.py", "tests/name_binary_result_protocol_e2e_test.py", "tests/query_binding_test.cpp"],
+      "verification": [
+        "Compare direct, nested and table-column casts with PostgreSQL 18.6 in textual and binary client sessions.",
+        "Reject unsupported cast types on NULL, empty results and an extended-protocol Parse with a typed parameter.",
+        "Recover committed and uncommitted cast writes across old and new binaries and time both directions on equal inputs."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 preserve representable binary numeric values and avoid repeated encoding work",
       "gap_ids": ["TYPE-01"],
       "status": "partial",
