@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="skip-repeated-replay-20261127"></a>
+## 2026-11-27 · 减少重复重放后保留已提交的修改
+
+新增回归先在同一页准备两行。第一个事务修改第一行，第二个事务随后修改第二行并提交。检查原始日志，确认未提交事务的修改前镜像和后提交事务的修改后镜像指向同一页，且按该顺序出现。发送 `SIGKILL` 后，重启核对第一行原值和第二行提交值。该回归在上一版和本次构建均通过。 [原生恢复测试](../tests/redo_crash_recovery_test.cpp)
+
+tmpfs 和 ext4 各验证上一版数据、旧式完整镜像和新版短镜像，覆盖已提交、未提交数据页写回、保存点回滚后提交，以及上一个支持短镜像的版本反向恢复本次构建写入的日志。合计 16 个场景通过。普通与归档日志使用同一 CRC32C 校验，已有分段校验参考值、异常短读、被中断的读和损坏日志回归均通过。 [读取故障回归](../tests/wal_read_completion_test.cpp) · [独立 CRC32C 对照](../tests/index_checksum_dispatch_test.cpp)
+
+合计通过 18 个 C++ 测试入口及 13 个既有协议测试入口，包括时间点恢复、归档分叉、两阶段事务、旧目录替换和已提交事务备份清理。两种文件系统上的重启对照均核对 4,096 行的计数与总和，并和 PostgreSQL 18.6 核对受影响的两行。实际断电待验证。 [归档重放](../tests/pitr_forked_backup_archive_test.cpp) · [冷启动协议回归](../tests/cold_start_transaction_backup_protocol_e2e_test.py)
+
+本次构建 SHA-256 为 `13b8f2b6945bf6c434d213198d5f4af1006370e1f202ce6c41fc41a63f79cb0d`。 [性能报告](performance-report-2026-10-30.md#skip-repeated-replay-cost-20261127)
+
 <a id="zero-gap-heap-wal-20261127"></a>
 ## 2026-11-27 · 日志恢复还原省略的全零区间
 

@@ -54608,9 +54608,11 @@ bool StorageEngine::recoverAllDatabases() {
                 if (!readWalRecord(*wal, lsn, recOpt)) return false;
                 if (!recOpt) break;
                 const XLogRecord& rec = *recOpt;
-                redoRecordLsns.push_back(lsn);
                 uint8_t rmid = rec.rmid();
                 uint8_t info = rec.info();
+                if (rmid == RM_HEAP_ID || rmid == RM_INDEX_ID) {
+                    redoRecordLsns.push_back(lsn);
+                }
                 if (rmid == RM_XACT_ID) {
                     uint64_t xid = 0;
                     if (!decodeXactWalRecord(rec, xid)) {
@@ -54873,6 +54875,14 @@ bool StorageEngine::recoverAllDatabases() {
         // before-images must be applied newest-to-oldest to restore the state
         // that existed before the transaction began.
         std::optional<std::map<uint64_t, std::string>> archivedCreateNames;
+        const auto needsUndo = [&](const XLogRecord& rec) {
+            const auto xid = rec.header.xl_xid;
+            const bool beforeImage =
+                (rec.rmid() == RM_HEAP_ID && rec.info() == XLOG_HEAP_PAGE_BEFORE) ||
+                (rec.rmid() == RM_INDEX_ID && rec.info() == XLOG_INDEX_FILE_BEFORE);
+            return beforeImage && xid != 0 && !committedXids.count(xid) &&
+                !inDoubtPreparedXids.count({dbname, xid});
+        };
         auto applyImageRecord = [&](const XLogRecord& rec, Lsn recordLsn,
                                     bool undoUncommitted) -> bool {
             const uint8_t rmid = rec.rmid();
@@ -54963,10 +54973,7 @@ bool StorageEngine::recoverAllDatabases() {
             }
             bool shouldApply = false;
             if (undoUncommitted) {
-                shouldApply = recXid != 0 && !committedXids.count(recXid) &&
-                              !inDoubtPreparedXids.count({dbname, recXid}) &&
-                              ((rmid == RM_HEAP_ID && info == XLOG_HEAP_PAGE_BEFORE) ||
-                               (rmid == RM_INDEX_ID && info == XLOG_INDEX_FILE_BEFORE));
+                shouldApply = needsUndo(rec);
             } else if (rmid == RM_HEAP_ID) {
                 if (info == XLOG_HEAP_PAGE_AFTER) {
                     shouldApply = recXid == 0 || committedXids.count(recXid);
@@ -55113,15 +55120,20 @@ bool StorageEngine::recoverAllDatabases() {
         };
 
         bool recoveryOk = true;
+        std::vector<Lsn> undoRecordLsns;
         for (Lsn recordLsn : redoRecordLsns) {
             auto recOpt = wal->ReadRecord(recordLsn);
             if (!recOpt || !applyImageRecord(*recOpt, recordLsn, false)) {
                 recoveryOk = false;
                 break;
             }
+            // The forward pass still validates the image headers, including
+            // images it won't apply. Only before-images that can be undone
+            // need another read during the reverse pass.
+            if (needsUndo(*recOpt)) undoRecordLsns.push_back(recordLsn);
         }
         if (recoveryOk) {
-            for (auto it = redoRecordLsns.rbegin(); it != redoRecordLsns.rend(); ++it) {
+            for (auto it = undoRecordLsns.rbegin(); it != undoRecordLsns.rend(); ++it) {
                 auto recOpt = wal->ReadRecord(*it);
                 if (!recOpt || !applyImageRecord(*recOpt, *it, true)) {
                     recoveryOk = false;
@@ -55129,7 +55141,7 @@ bool StorageEngine::recoverAllDatabases() {
                 }
             }
         }
-        if (recoveryOk) {
+        if (recoveryOk && !undoRecordLsns.empty()) {
             // A loser's full-page before-image can predate a later committed
             // transaction on the same heap page. The reverse undo pass
             // necessarily restores that older image, so replay winners once

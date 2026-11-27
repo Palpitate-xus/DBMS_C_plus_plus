@@ -1,5 +1,10 @@
 # WAL-05: startup recovery crash matrix
 
+The 2026-11-27 replay path validates the initial forward scan, collects
+the before-images that need undo, then reads that list in reverse. A final
+forward replay still protects a later commit on the same page when undo runs.
+[Recovery verification](test-report.md#skip-repeated-replay-20261127)
+
 ## Finding and fix
 
 The existing process-level crash matrix was not exercising the intended data

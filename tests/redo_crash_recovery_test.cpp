@@ -4,6 +4,7 @@
 #include "TableManage.h"
 #include "Config.h"
 #include "storage/DataFileHeader.h"
+#include "storage/HeapWalIdentity.h"
 #include "storage/PageAllocator.h"
 #include "storage/WAL.h"
 #include <filesystem>
@@ -122,6 +123,66 @@ static void testUnflushedMultiPageUndo() {
     std::cout << "[REDO CRASH] missing uncommitted heap pages recovered OK\n";
 }
 
+static void testLaterCommitOnSamePage() {
+    const std::string db = "redo_later_commit_db";
+    std::filesystem::remove_all(db);
+    {
+        StorageEngine engine;
+        setupTable(engine, db);
+        assert(engine.insert(db, "t", {{"id", "1"}, {"name", "first-original"}}) == DBStatus::OK);
+        assert(engine.insert(db, "t", {{"id", "2"}, {"name", "second-original"}}) == DBStatus::OK);
+        assert(engine.checkpoint(db));
+    }
+    const pid_t child = ::fork();
+    assert(child >= 0);
+    if (child == 0) {
+        StorageEngine engine;
+        auto* wal = engine.getWAL(db);
+        assert(wal && engine.beginTransaction(db) == DBStatus::OK);
+        const uint64_t unfinished = engine.currentTxnId();
+        Lsn cursor = wal->currentWriteLsn();
+        assert(engine.update(db, "t", {{"name", "first-uncommitted"}}, {"=id 1"}) == DBStatus::OK);
+        uint64_t committed = 0;
+        std::thread later([&] {
+            assert(engine.beginTransaction(db) == DBStatus::OK);
+            committed = engine.currentTxnId();
+            assert(engine.update(db, "t", {{"name", "second-committed"}}, {"=id 2"}) == DBStatus::OK);
+            assert(engine.commitTransaction() == DBStatus::OK);
+        });
+        later.join();
+
+        bool sawUndoImage = false;
+        bool sawLaterRedo = false;
+        while (cursor < wal->currentWriteLsn()) {
+            const auto record = wal->ReadRecord(cursor);
+            assert(record);
+            heap_wal_identity::PageImage image;
+            if (heap_wal_identity::decodePageImage(*record, image) && image.table == "t" && image.block == 1) {
+                if (record->header.xl_xid == unfinished && record->info() == XLOG_HEAP_PAGE_BEFORE)
+                    sawUndoImage = true;
+                if (sawUndoImage && record->header.xl_xid == committed && record->info() == XLOG_HEAP_PAGE_AFTER)
+                    sawLaterRedo = true;
+            }
+            cursor += record->header.xl_tot_len;
+        }
+        assert(sawLaterRedo);
+        ::raise(SIGKILL);
+        ::_exit(2);
+    }
+    int status = 0;
+    assert(::waitpid(child, &status, 0) == child);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    {
+        StorageEngine recovered;
+        const auto rows = recovered.query(db, "t", {}, {"id", "name"});
+        assert(rows.size() == 2);
+        assert(rowContains(rows, "first-original"));
+        assert(rowContains(rows, "second-committed"));
+    }
+    std::filesystem::remove_all(db);
+    std::cout << "[REDO CRASH] later commit on an undone page survived recovery\n";
+}
+
 int main() {
     std::string dbname = "redo_crash_db";
     std::filesystem::remove_all(dbname);
@@ -238,6 +299,7 @@ int main() {
     }
 
     testUnflushedMultiPageUndo();
+    testLaterCommitOnSamePage();
 
     // Cleanup
     std::filesystem::remove_all(dbname);

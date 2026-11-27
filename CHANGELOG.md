@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>异常退出后，数据库恢复时少读日志</summary>
+
+如果崩溃前的修改已经提交，重启就能省去两遍重复读取。需要撤销的修改仍会撤销，已经提交的修改会保留。
+
+2026-11-27 · [测试报告](docs/test-report.md#skip-repeated-replay-20261127) · [性能报告](docs/performance-report-2026-10-30.md#skip-repeated-replay-cost-20261127)
+
+</details>
+
+<details>
 <summary>批量写入生成的日志更小了</summary>
 
 数据库记录改动时，会略过确认是空白的部分。重启恢复时会把空白补回，恢复后的数据保持完整。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>读写数据时，检查数据是否损坏更快了</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 读写数据时，检查数据是否损坏更快了
 
 数据库读取表里的数据、写入修改记录时，检查数据是否损坏所花的时间更少。原有数据库可以直接打开。
 
-2026-11-27 · [测试报告](docs/test-report.md#page-and-wal-checksums-20261127) · [性能报告](docs/performance-report-2026-10-30.md#page-and-wal-checksum-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[测试报告](docs/test-report.md#page-and-wal-checksums-20261127) · [性能报告](docs/performance-report-2026-10-30.md#page-and-wal-checksum-cost-20261127)
 
 ## 2026-11-27 · 连续写入大表更快了
 

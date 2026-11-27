@@ -292,25 +292,16 @@ bool WALManager::refersToCurrentDirectory() const {
 }
 
 namespace {
-// Private snapshot validation only; original shared/read/write CRC bodies
-// remain unchanged. Portable reflected Castagnoli, init/final XOR 0xffffffff.
-constexpr std::array<uint32_t, 256> snapshotCrc32cTable() {
-    std::array<uint32_t, 256> table{};
-    for (size_t index = 0; index < table.size(); ++index) {
-        uint32_t value = static_cast<uint32_t>(index);
-        for (unsigned bit = 0; bit < 8; ++bit)
-            value = (value >> 1) ^ ((value & 1) ? 0x82F63B78u : 0u);
-        table[index] = value;
-    }
-    return table;
-}
-uint32_t snapshotCrc32c(const char* data, size_t size) {
-    static constexpr auto table = snapshotCrc32cTable();
-    uint32_t crc = 0xffffffffu;
-    for (size_t index = 0; index < size; ++index)
-        crc = table[(crc ^ static_cast<unsigned char>(data[index])) & 0xffu] ^
-              (crc >> 8);
-    return crc ^ 0xffffffffu;
+bool matchesRecordCrc(const XLogRecord& record) {
+    if (record.header.xl_tot_len < sizeof(XLogRecHeader) ||
+        record.header.xl_tot_len != sizeof(XLogRecHeader) + record.data.size()) return false;
+    XLogRecHeader header = record.header;
+    header.xl_crc = 0;
+    const auto headerState = index_checksum::crc32cUpdate(
+        0xFFFFFFFFu, reinterpret_cast<const char*>(&header), sizeof(header));
+    const auto recordState = index_checksum::crc32cUpdate(
+        headerState, record.data.data(), record.data.size());
+    return index_checksum::crc32cFinish(recordState) == record.header.xl_crc;
 }
 
 // Reader state is private to this immutable-snapshot operation. Ordinary WAL
@@ -391,13 +382,7 @@ public:
         if (!record.data.empty() && !readBytes(timeline,
                 lsn + sizeof(XLogRecHeader), record.data.data(), record.data.size()))
             return std::nullopt;
-        // Same record format and unchanged existing CRC32C implementation.
-        XLogRecHeader header = record.header;
-        header.xl_crc = 0;
-        std::string bytes(reinterpret_cast<const char*>(&header), sizeof(header));
-        if (!record.data.empty()) bytes.append(record.data.data(), record.data.size());
-        if (snapshotCrc32c(bytes.data(), bytes.size()) != record.header.xl_crc)
-            return std::nullopt;
+        if (!matchesRecordCrc(record)) return std::nullopt;
         return record;
     }
 
@@ -1349,17 +1334,7 @@ uint32_t WALManager::computeCrc(const char* data, size_t len) const {
 }
 
 bool WALManager::verifyCrc(const XLogRecord& rec) const {
-    uint32_t totLen = rec.header.xl_tot_len;
-    if (totLen < sizeof(XLogRecHeader) ||
-        totLen != sizeof(XLogRecHeader) + rec.data.size()) return false;
-    std::string buf;
-    buf.reserve(totLen);
-    XLogRecHeader headerCopy = rec.header;
-    headerCopy.xl_crc = 0;
-    buf.append(reinterpret_cast<const char*>(&headerCopy), sizeof(XLogRecHeader));
-    if (!rec.data.empty()) buf.append(rec.data.data(), rec.data.size());
-    uint32_t expected = computeCrc(buf.data(), buf.size());
-    return expected == rec.header.xl_crc;
+    return matchesRecordCrc(rec);
 }
 
 bool WALManager::ensureSegment(uint32_t segNo) {

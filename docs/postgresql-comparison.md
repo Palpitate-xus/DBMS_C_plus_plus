@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · 崩溃恢复少做重复读取
+
+PostgreSQL 18.6 的 WAL 读取器为跨页记录维护读取缓冲。SQLite 在持有写锁时可以通过日志重建 WAL 索引。DuckDB 的 WAL 重放使用带缓冲的文件读取器，按记录格式核对校验值。本项目这次减少恢复扫描的次数，并对记录头和内容分段进行 CRC32C 计算。 [PostgreSQL WAL 读取](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlogreader.c) · [SQLite WAL 恢复](https://github.com/sqlite/sqlite/blob/master/src/wal.c) · [DuckDB WAL 重放](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/wal_replay.cpp#L256)
+
+同一页上若先出现未提交写入、随后又出现已提交写入，恢复先撤销前者，再重放后者。对照测试复现了同页写入，核对重启后的两行。 [恢复报告](test-report.md#skip-repeated-replay-20261127) · [与 PostgreSQL 18.6 的实测](performance-report-2026-10-30.md#skip-repeated-replay-cost-20261127)
+
 ## 2026-11-27 · 写入日志省略全零的页空间
 
 PostgreSQL 18.6 可以省略标准页镜像的空闲区间，并按 `wal_compression` 设置压缩镜像。SQLite 的日志帧保存一整页。DuckDB 可以按批记录插入的数据。本项目仍记录修改前后的页镜像，用位置和长度表示确认全为零的空闲区间。 [PostgreSQL 日志源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xloginsert.c#L608) · [PostgreSQL 压缩设置](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-WAL-COMPRESSION) · [SQLite 日志格式](https://www.sqlite.org/fileformat.html#wal_file_format) · [DuckDB 日志源码](https://github.com/duckdb/duckdb/blob/v1.4.3/src/storage/write_ahead_log.cpp#L422)
