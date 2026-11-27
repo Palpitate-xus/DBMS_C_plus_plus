@@ -29,9 +29,24 @@ int main() {
         std::snprintf(key, sizeof(key), "k%06d", value);
         return std::string(key);
     };
-    constexpr int initialKeys = 512;
-    constexpr int totalKeys = 2048;
+    // This tree needs more leaf pages than the node cache can hold. During
+    // a range read, descendants can evict ancestors that still own fences.
+    constexpr int initialKeys = 10000;
+    constexpr int totalKeys = 12000;
     for (int i = 0; i < initialKeys; ++i) assert(tree.insert(keyFor(i), i));
+    tree.close();
+    assert(tree.openExisting());
+
+    const auto rangeMatches = [&](int count) {
+        std::vector<int64_t> values;
+        if (tree.readOrderedKeyRange(keyFor(0), keyFor(count - 1), count, 512, values) !=
+                dbms::BPTree::LeafEntriesResult::Complete ||
+            values.size() != static_cast<size_t>(count)) return false;
+        for (int i = 0; i < count; ++i) {
+            if (values[i] != i) return false;
+        }
+        return true;
+    };
 
     std::atomic<int> published{initialKeys};
     std::atomic<int> readyReaders{0};
@@ -43,6 +58,10 @@ int main() {
         readers.emplace_back([&] {
             readyReaders.fetch_add(1, std::memory_order_release);
             while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            if (!rangeMatches(initialKeys)) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
             for (int iteration = 0;
                  iteration < 5000 && !done.load(std::memory_order_acquire);
                  ++iteration) {
@@ -81,6 +100,7 @@ int main() {
     writer.join();
     for (auto& reader : readers) reader.join();
     assert(!failed.load(std::memory_order_acquire));
+    assert(rangeMatches(totalKeys));
     assert(tree.allValues().size() == totalKeys);
     tree.close();
     cleanup(indexPath);

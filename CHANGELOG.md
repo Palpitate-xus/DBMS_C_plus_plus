@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>读取长正文时，少做重复工作</summary>
+
+长正文会分成小块保存。寻找这些小块时，数据库可以直接使用已经读到的索引数据。
+
+2026-11-27 · [测试报告](docs/test-report.md#btree-shared-nodes-20261127) · [性能报告](docs/performance-report-2026-10-30.md#btree-shared-node-cost-20261127)
+
+</details>
+
+<details>
 <summary>取回更新结果时，少读一次长正文</summary>
 
 例如，增加文章阅读量并同时取回新计数时，数据库可以直接使用已经读过的正文。
@@ -19,16 +28,13 @@
 </details>
 
 <details>
-<summary>一列可以存下更多日期或数值区间</summary>
+<summary>更早的更新</summary>
+
+## 2026-11-27 · 一列可以存下更多日期或数值区间
 
 例如，可以把更多活动的起止日期存到同一列，再按日期查询或排序。
 
-2026-11-27 · [使用方法](docs/MANUAL.md#给一组区间排序) · [测试报告](docs/test-report.md#range-array-storage-20261127) · [性能报告](docs/performance-report-2026-10-30.md#range-array-storage-cost-20261127)
-
-</details>
-
-<details>
-<summary>更早的更新</summary>
+[使用方法](docs/MANUAL.md#给一组区间排序) · [测试报告](docs/test-report.md#range-array-storage-20261127) · [性能报告](docs/performance-report-2026-10-30.md#range-array-storage-cost-20261127)
 
 ## 2026-11-27 · 可以给一组日期范围或数值范围排序
 

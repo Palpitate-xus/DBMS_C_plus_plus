@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-27 · B 树查找复用缓存节点
+
+点查、按同一键取多条结果和范围遍历可以复用已验证的节点。插入和删除只修改私有副本，索引页布局、校验和查找规则沿用原实现。`IDX-03` 和 `STO-06` 仍为部分实现。B 树去重、页回收和更新时按列读取外部值仍有差距。 [测试报告](test-report.md#btree-shared-nodes-20261127) · [性能报告](performance-report-2026-10-30.md#btree-shared-node-cost-20261127)
+
 ## 2026-11-27 · 更新结果沿用已读取的大字段
 
 普通表更新后，如果新行沿用了旧的页外引用，收集 `RETURNING` 和逻辑复制记录时可复用已经解码的值。逐行 `AFTER UPDATE` 触发器仍可看到修改前后的正文。更新仍会读取完整旧行。`DML-03`、`STO-06` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#toast-update-result-20261127) · [性能报告](performance-report-2026-10-30.md#toast-update-result-cost-20261127)

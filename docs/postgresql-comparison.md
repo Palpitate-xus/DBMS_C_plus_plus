@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-27 · B 树查找复用缓存节点
+
+PostgreSQL 在持有索引缓冲页时直接对页中的键做二分查找。SQLite 通过 B 树游标读取当前页上的索引记录并比较。DuckDB 的普通持久化索引可使用自适应基数树。 [PostgreSQL 18.6 索引查找](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtsearch.c#L308) · [SQLite 游标代码](https://github.com/sqlite/sqlite/blob/version-3.50.4/src/btree.c#L5661) · [DuckDB ART](https://duckdb.org/docs/1.4/sql/indexes)
+
+本项目在原有 B 树锁下持有只读缓存节点，写入只复制需要修改的节点。索引文件可由旧版和新版互读。直接调用索引查找时耗时下降，完整 SQL 结果随负载变化，测试中的各项完整 SQL 耗时均高于 PostgreSQL 18.6。 [测试报告](test-report.md#btree-shared-nodes-20261127) · [性能报告](performance-report-2026-10-30.md#btree-shared-node-cost-20261127)
+
 ## 2026-11-27 · 更新结果沿用已读取的大字段
 
 PostgreSQL 的 `RETURNING` 取自修改时的记录。DuckDB 在更新算子中收集结果批次，再交给下游。SQLite 先在内存中收集 `RETURNING` 结果，修改完成后逐行交给调用方。 [PostgreSQL RETURNING](https://www.postgresql.org/docs/18/dml-returning.html) · [DuckDB 更新算子](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/persistent/physical_update.cpp) · [SQLite 结果处理顺序](https://www.sqlite.org/lang_returning.html#processing_order)

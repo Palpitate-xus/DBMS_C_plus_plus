@@ -410,7 +410,7 @@ uint32_t BPTree::allocPage() {
     return page;
 }
 
-bool BPTree::writeNode(uint32_t pageNum, const Node& node) {
+bool BPTree::writeNode(uint32_t pageNum, Node&& node) {
     if (!bp_ || !bp_->isOpen() || pageNum == 0 ||
         pageNum >= header_.nextFreePage || node.isLeaf > 1 ||
         node.numKeys != node.keys.size() || node.numKeys > header_.order ||
@@ -427,15 +427,16 @@ bool BPTree::writeNode(uint32_t pageNum, const Node& node) {
           node.children.size() != static_cast<size_t>(node.numKeys) + 1))) {
         return false;
     }
+    auto snapshot = std::make_shared<const Node>(std::move(node));
     char* buf = bp_->fetchPage(pageNum);
     if (!buf) return false;
-    serializeNode(buf, node, header_.order);
+    serializeNode(buf, *snapshot, header_.order);
     if (bptree_format::usesPageBoundChecksum(header_.reserved)) {
         writeIndexPageChecksum(buf, pageNum);
     }
     bp_->markDirty(pageNum);
     bp_->unpinPage(pageNum);
-    cacheNode(pageNum, node);
+    cacheNode(pageNum, std::move(snapshot));
     return true;
 }
 
@@ -462,11 +463,11 @@ std::shared_ptr<const BPTree::Node> BPTree::cachedNode(uint32_t pageNum) const {
     }
 }
 
-void BPTree::cacheNode(uint32_t pageNum, const Node& node) const {
+void BPTree::cacheNode(uint32_t pageNum, std::shared_ptr<const Node> node) const {
     std::unique_lock<std::shared_mutex> lock(nodeCacheMutex_);
     auto it = nodeCache_.find(pageNum);
     if (it != nodeCache_.end()) {
-        it->second = std::make_shared<const Node>(node);
+        it->second = std::move(node);
         for (auto q = nodeCacheOrder_.begin(); q != nodeCacheOrder_.end(); ++q) {
             if (*q == pageNum) {
                 nodeCacheOrder_.erase(q);
@@ -481,7 +482,7 @@ void BPTree::cacheNode(uint32_t pageNum, const Node& node) const {
         nodeCacheOrder_.pop_back();
         nodeCache_.erase(victim);
     }
-    nodeCache_.emplace(pageNum, std::make_shared<const Node>(node));
+    nodeCache_.emplace(pageNum, std::move(node));
     nodeCacheOrder_.push_front(pageNum);
 }
 
@@ -496,39 +497,40 @@ void BPTree::dropNodeFromCache(uint32_t pageNum) {
     }
 }
 
-std::optional<BPTree::Node> BPTree::readNode(uint32_t pageNum) const {
+std::shared_ptr<const BPTree::Node> BPTree::readNode(uint32_t pageNum) const {
     if (!bp_ || !bp_->isOpen() || pageNum == 0 ||
         pageNum >= header_.nextFreePage) {
-        return std::nullopt;
+        return nullptr;
     }
     // Hot nodes (root, upper internal levels) are hit by nearly every
     // descent; serving them from the node cache skips the whole-page
     // deserialize (order-many heap allocations) per level.
-    if (auto cached = cachedNode(pageNum)) return *cached;
+    if (auto cached = cachedNode(pageNum)) return cached;
     Node node;
     char* buf = const_cast<BufferPool*>(bp_.get())->fetchPage(pageNum);
-    if (!buf) return std::nullopt;
+    if (!buf) return nullptr;
     const bool valid = deserializeNode(buf, node, header_.order);
     bp_->unpinPage(pageNum);
     if (!valid ||
         (header_.reserved == bptree_format::kSignedIntegerKeyFormat &&
          !std::all_of(node.keys.begin(), node.keys.end(), validIntegerStoredKey))) {
-        return std::nullopt;
+        return nullptr;
     }
     if (node.isLeaf) {
         if (node.nextLeaf != 0 &&
             (node.nextLeaf >= header_.nextFreePage || node.nextLeaf == pageNum)) {
-            return std::nullopt;
+            return nullptr;
         }
     } else {
         for (const uint32_t child : node.children) {
             if (child == 0 || child >= header_.nextFreePage || child == pageNum) {
-                return std::nullopt;
+                return nullptr;
             }
         }
     }
-    cacheNode(pageNum, node);
-    return node;
+    auto snapshot = std::make_shared<const Node>(std::move(node));
+    cacheNode(pageNum, snapshot);
+    return snapshot;
 }
 
 // ========================================================================
@@ -590,9 +592,9 @@ BPTree::SearchResult BPTree::searchNode(
         uint32_t pageNum, const std::string& key, int64_t& value,
         TraversalPath& visited) const {
     if (!visited.visit(pageNum)) return SearchResult::Error;
-    auto nodeOpt = readNode(pageNum);
-    if (!nodeOpt) return SearchResult::Error;
-    Node node = std::move(*nodeOpt);
+    const auto snapshot = readNode(pageNum);
+    if (!snapshot) return SearchResult::Error;
+    const auto& node = *snapshot;
     if (node.isLeaf) {
         const size_t i = lowerBoundIdx(node.keys, node.numKeys, key);
         if (i < node.numKeys && node.keys[i] == key) {
@@ -630,7 +632,7 @@ bool BPTree::insert(const std::string& key, int64_t value) {
         node.keys.push_back(normalizedKey);
         node.values.push_back(value);
         node.nextLeaf = 0;
-        if (!writeNode(root, node)) return false;
+        if (!writeNode(root, std::move(node))) return false;
         header_.rootPage = root;
         return writeHeader();
     }
@@ -644,8 +646,7 @@ bool BPTree::insert(const std::string& key, int64_t value) {
 
     auto rootOpt = readNode(header_.rootPage);
     if (!rootOpt) return false;
-    Node root = std::move(*rootOpt);
-    if (root.numKeys == header_.order) {
+    if (rootOpt->numKeys == header_.order) {
         // Split root
         const uint32_t oldRoot = header_.rootPage;
         uint32_t newRoot = allocPage();
@@ -654,7 +655,7 @@ bool BPTree::insert(const std::string& key, int64_t value) {
         nr.isLeaf = 0;
         nr.numKeys = 0;
         nr.children.push_back(oldRoot);
-        if (!writeNode(newRoot, nr)) return false;
+        if (!writeNode(newRoot, std::move(nr))) return false;
         if (!splitChild(newRoot, 0, oldRoot)) return false;
         header_.rootPage = newRoot;
         if (!writeHeader()) return false;
@@ -683,36 +684,34 @@ bool BPTree::searchMultiChecked(const std::string& key,
     if (!storedKey || header_.rootPage == 0) return true;
     const std::string& normalizedKey = *storedKey;
     std::unordered_set<uint32_t> visited;
-    auto nodeOpt = readNode(header_.rootPage);
-    if (!nodeOpt) return false;
+    auto node = readNode(header_.rootPage);
+    if (!node) return false;
     visited.insert(header_.rootPage);
-    Node node = std::move(*nodeOpt);
-    while (!node.isLeaf) {
+    while (!node->isLeaf) {
         // Descend to the leftmost possible leaf for this key.  Equal keys
         // may span multiple leaves after a split; using >= here would start
         // at the rightmost equal separator and silently miss earlier rows.
-        const size_t i = lowerBoundIdx(node.keys, node.numKeys, normalizedKey);
-        if (i >= node.children.size()) return false;
-        const uint32_t nextPage = node.children[i];
+        const size_t i = lowerBoundIdx(node->keys, node->numKeys, normalizedKey);
+        if (i >= node->children.size()) return false;
+        const uint32_t nextPage = node->children[i];
         if (!visited.insert(nextPage).second) return false;
-        auto next = readNode(nextPage);
-        if (!next) return false;
-        node = std::move(*next);
+        node = readNode(nextPage);
+        if (!node) return false;
     }
     // Equal keys can continue through empty leaves or across a split, but
     // once a greater key is reached the rest of the tree cannot match.
     while (true) {
-        const size_t first = lowerBoundIdx(node.keys, node.numKeys, normalizedKey);
-        const size_t last = upperBoundIdx(node.keys, node.numKeys, normalizedKey);
-        results.insert(results.end(), node.values.begin() + first,
-                        node.values.begin() + last);
-        if (last < node.numKeys || node.nextLeaf == 0) break;
-        if (!visited.insert(node.nextLeaf).second) return false;
-        auto next = readNode(node.nextLeaf);
+        const size_t first = lowerBoundIdx(node->keys, node->numKeys, normalizedKey);
+        const size_t last = upperBoundIdx(node->keys, node->numKeys, normalizedKey);
+        results.insert(results.end(), node->values.begin() + first,
+                        node->values.begin() + last);
+        if (last < node->numKeys || node->nextLeaf == 0) break;
+        if (!visited.insert(node->nextLeaf).second) return false;
+        auto next = readNode(node->nextLeaf);
         if (!next || !next->isLeaf) return false;
-        if (!node.keys.empty() && !next->keys.empty() &&
-            node.keys.back() > next->keys.front()) return false;
-        node = std::move(*next);
+        if (!node->keys.empty() && !next->keys.empty() &&
+            node->keys.back() > next->keys.front()) return false;
+        node = std::move(next);
     }
     values = std::move(results);
     return true;
@@ -733,7 +732,7 @@ bool BPTree::insertMulti(const std::string& key, int64_t value) {
         node.keys.push_back(normalizedKey);
         node.values.push_back(value);
         node.nextLeaf = 0;
-        if (!writeNode(root, node)) return false;
+        if (!writeNode(root, std::move(node))) return false;
         header_.rootPage = root;
         return writeHeader();
     }
@@ -745,8 +744,7 @@ bool BPTree::insertMulti(const std::string& key, int64_t value) {
     }
     auto rootOpt = readNode(header_.rootPage);
     if (!rootOpt) return false;
-    Node root = std::move(*rootOpt);
-    if (root.numKeys == header_.order) {
+    if (rootOpt->numKeys == header_.order) {
         const uint32_t oldRoot = header_.rootPage;
         uint32_t newRoot = allocPage();
         if (newRoot == 0) return false;
@@ -754,7 +752,7 @@ bool BPTree::insertMulti(const std::string& key, int64_t value) {
         nr.isLeaf = 0;
         nr.numKeys = 0;
         nr.children.push_back(oldRoot);
-        if (!writeNode(newRoot, nr)) return false;
+        if (!writeNode(newRoot, std::move(nr))) return false;
         if (!splitChild(newRoot, 0, oldRoot)) return false;
         header_.rootPage = newRoot;
         if (!writeHeader()) return false;
@@ -766,34 +764,32 @@ bool BPTree::insertMulti(const std::string& key, int64_t value) {
 bool BPTree::insertNonFull(uint32_t pageNum, const std::string& key, int64_t value,
                            TraversalPath& visited) {
     if (!visited.visit(pageNum)) return false;
-    auto nodeOpt = readNode(pageNum);
-    if (!nodeOpt) return false;
-    Node node = std::move(*nodeOpt);
-    if (node.isLeaf) {
+    const auto node = readNode(pageNum);
+    if (!node) return false;
+    if (node->isLeaf) {
         // Insert into leaf in sorted order: first key >= `key`.
-        const size_t i = lowerBoundIdx(node.keys, node.numKeys, key);
-        node.keys.insert(node.keys.begin() + i, key);
-        node.values.insert(node.values.begin() + i, value);
-        node.numKeys++;
-        return writeNode(pageNum, node);
+        Node leaf = *node;
+        const size_t i = lowerBoundIdx(leaf.keys, leaf.numKeys, key);
+        leaf.keys.insert(leaf.keys.begin() + i, key);
+        leaf.values.insert(leaf.values.begin() + i, value);
+        leaf.numKeys++;
+        return writeNode(pageNum, std::move(leaf));
     }
     // Find child: separators <= key point right (upper bound).
-    const size_t i = upperBoundIdx(node.keys, node.numKeys, key);
-    if (i >= node.children.size()) return false;
-    uint32_t childPage = node.children[i];
-    auto childOpt = readNode(childPage);
-    if (!childOpt) return false;
-    Node child = std::move(*childOpt);
-    if (child.numKeys == header_.order) {
+    const size_t i = upperBoundIdx(node->keys, node->numKeys, key);
+    if (i >= node->children.size()) return false;
+    uint32_t childPage = node->children[i];
+    const auto child = readNode(childPage);
+    if (!child) return false;
+    if (child->numKeys == header_.order) {
         if (!splitChild(pageNum, static_cast<int>(i), childPage)) return false;
-        auto parentOpt = readNode(pageNum);
-        if (!parentOpt) return false;
-        node = std::move(*parentOpt);
+        const auto parent = readNode(pageNum);
+        if (!parent) return false;
         size_t j = i;
-        if (j >= node.children.size()) return false;
-        if (key >= node.keys[j]) ++j;
-        if (j >= node.children.size()) return false;
-        childPage = node.children[j];
+        if (j >= parent->children.size()) return false;
+        if (key >= parent->keys[j]) ++j;
+        if (j >= parent->children.size()) return false;
+        childPage = parent->children[j];
     }
     return insertNonFull(childPage, key, value, visited);
 }
@@ -803,8 +799,8 @@ bool BPTree::splitChild(uint32_t parentPage, int childIdx, uint32_t childPage) {
     auto childOpt = readNode(childPage);
     if (!parentOpt || !childOpt || childIdx < 0 ||
         static_cast<size_t>(childIdx) > parentOpt->numKeys) return false;
-    Node parent = std::move(*parentOpt);
-    Node child = std::move(*childOpt);
+    Node parent = *parentOpt;
+    Node child = *childOpt;
     uint32_t newPage = allocPage();
     if (newPage == 0 || child.numKeys < 2) return false;
     Node newNode;
@@ -846,9 +842,9 @@ bool BPTree::splitChild(uint32_t parentPage, int childIdx, uint32_t childPage) {
         child.children.resize(mid + 1);
     }
 
-    if (!writeNode(childPage, child)) return false;
-    if (!writeNode(newPage, newNode)) return false;
-    return writeNode(parentPage, parent);
+    if (!writeNode(childPage, std::move(child))) return false;
+    if (!writeNode(newPage, std::move(newNode))) return false;
+    return writeNode(parentPage, std::move(parent));
 }
 
 // ========================================================================
@@ -879,19 +875,20 @@ BPTree::RemoveResult BPTree::removeFromNode(
         const std::optional<int64_t>& value,
         std::unordered_set<uint32_t>& visited) {
     if (!visited.insert(pageNum).second) return RemoveResult::Error;
-    auto nodeOpt = readNode(pageNum);
-    if (!nodeOpt) return RemoveResult::Error;
-    Node node = std::move(*nodeOpt);
+    const auto snapshot = readNode(pageNum);
+    if (!snapshot) return RemoveResult::Error;
+    const auto& node = *snapshot;
     if (node.isLeaf) {
         // Duplicate keys (multi-value indexes) can carry several RIDs; scan
         // forward through every equal key until the requested value matches.
         size_t i = lowerBoundIdx(node.keys, node.numKeys, key);
         while (i < node.numKeys && node.keys[i] == key) {
             if (!value || node.values[i] == *value) {
-                node.keys.erase(node.keys.begin() + i);
-                node.values.erase(node.values.begin() + i);
-                node.numKeys--;
-                return writeNode(pageNum, node) ? RemoveResult::Removed
+                Node leaf = node;
+                leaf.keys.erase(leaf.keys.begin() + i);
+                leaf.values.erase(leaf.values.begin() + i);
+                leaf.numKeys--;
+                return writeNode(pageNum, std::move(leaf)) ? RemoveResult::Removed
                                                 : RemoveResult::Error;
             }
             ++i;
@@ -946,9 +943,9 @@ bool BPTree::collectRange(uint32_t pageNum, const std::string& startKey,
                           const std::string& endKey, std::vector<int64_t>& out,
                           std::unordered_set<uint32_t>& visited) const {
     if (!visited.insert(pageNum).second) return false;
-    auto nodeOpt = readNode(pageNum);
-    if (!nodeOpt) return false;
-    Node node = std::move(*nodeOpt);
+    const auto snapshot = readNode(pageNum);
+    if (!snapshot) return false;
+    const auto& node = *snapshot;
     if (node.isLeaf) {
         // Keys are sorted: skip everything below startKey in one bound.
         const size_t first = lowerBoundIdx(node.keys, node.numKeys, startKey);

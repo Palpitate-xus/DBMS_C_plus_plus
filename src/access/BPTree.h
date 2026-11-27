@@ -222,15 +222,15 @@ private:
         std::vector<int64_t>* suffixes, CompositeRangeRead mode, size_t* visitedNodes,
         std::vector<LeafEntry>* keys = nullptr, size_t maxRowsWithPeers = 0) const;
 
-    bool writeNode(uint32_t pageNum, const Node& node);
-    std::optional<Node> readNode(uint32_t pageNum) const;
+    bool writeNode(uint32_t pageNum, Node&& node);
+    std::shared_ptr<const Node> readNode(uint32_t pageNum) const;
 
     // ---- Node cache ----------------------------------------------------
     // Every descent used to deserialize the full node (up to `order` heap
     // strings + vectors) per tree level per operation. Internal nodes deep
     // in the tree are touched by nearly every lookup, so a small read-mostly
-    // cache in front of readNode removes most of that work. Writers publish
-    // their new node through writeNode, which updates the cache in place.
+    // cache lets readers share immutable nodes, including across eviction.
+    // Writers edit private copies and publish replacements through writeNode.
     static constexpr size_t kNodeCacheCapacity = 64;
     mutable std::shared_mutex nodeCacheMutex_;
     mutable std::unordered_map<uint32_t, std::shared_ptr<const Node>> nodeCache_;
@@ -238,7 +238,7 @@ private:
 
     std::shared_ptr<const Node> cachedNode(uint32_t pageNum) const;
     // Insert/refresh a cache entry (also used by the read path to warm it).
-    void cacheNode(uint32_t pageNum, const Node& node) const;
+    void cacheNode(uint32_t pageNum, std::shared_ptr<const Node> node) const;
     void dropNodeFromCache(uint32_t pageNum);
 
     uint32_t allocPage();

@@ -2271,6 +2271,8 @@ identifier，按 UTF-8 安全边界限制为 63 bytes；payload 必须短于 800
 
 ## 8. 索引
 
+B 树索引可服务主键点查、范围查询和按索引顺序取行。搜索时可复用缓存中的节点，减少复制索引数据的开销。读取分块保存的长字段也会使用这一机制。旧版建立的索引可直接读取。 [性能报告](performance-report-2026-10-30.md#btree-shared-node-cost-20261127)
+
 ```sql
 -- B+ 树索引
 CREATE INDEX idx_name ON users (NAME);
