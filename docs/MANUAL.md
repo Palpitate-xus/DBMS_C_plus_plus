@@ -2348,10 +2348,14 @@ EXPLAIN (FORMAT JSON) SELECT * FROM users;
 
 <a id="explain-timing"></a>
 
-只想知道执行时处理了多少行，可以加 `TIMING OFF`。数据库仍会执行语句并报告各步骤的实际行数，同时省去逐步计时。需要缓存访问统计时可加 `BUFFERS ON`。
+要省去逐步计时，可以加 `TIMING OFF`。数据库仍会执行语句并报告各步骤的实际行数。需要缓存访问统计时可加 `BUFFERS ON`。
+
+<a id="explain-summary"></a>
+
+`SUMMARY` 控制整份报告末尾的计划与执行耗时。普通 `EXPLAIN` 默认省略汇总，`SUMMARY ON` 可查看生成计划的耗时。`EXPLAIN ANALYZE` 默认显示计划与执行耗时。下例省去逐步计时、缓存统计和耗时汇总，保留实际行数。
 
 ```sql
-EXPLAIN (ANALYZE, TIMING OFF, BUFFERS OFF)
+EXPLAIN (ANALYZE, TIMING OFF, BUFFERS OFF, SUMMARY OFF)
 SELECT id FROM users WHERE age > 20;
 ```
 

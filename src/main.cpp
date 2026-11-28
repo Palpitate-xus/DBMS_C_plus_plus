@@ -41,6 +41,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "TableManage.h"
@@ -5751,12 +5752,16 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
     return false;
 }
 
+struct ExplainStatementOptions : dbms::QueryPlanner::ExplainOptions {
+    std::optional<std::chrono::steady_clock::time_point> planningStart;
+};
+
 static bool executePreparedInputQuery(const string& sql, const vector<string>& arguments,
     const vector<string>& parameterTypes, Session& session,
-    const dbms::QueryPlanner::ExplainOptions* explain, bool json);
+    const ExplainStatementOptions* explain, bool json);
 
 static bool handleExecutePrepared(const string& sql, Session& s,
-    const dbms::QueryPlanner::ExplainOptions* explain = nullptr, bool json = false) {
+    const ExplainStatementOptions* explain = nullptr, bool json = false) {
     dbms::SQLParser parser;
     const auto parsed = parser.parseForBinding(sql);
     const auto* input = dynamic_cast<const dbms::ExecuteStmt*>(parsed.stmt.get());
@@ -5879,10 +5884,12 @@ static bool handleDeallocate(const string& sql, Session& s) {
 // Build once, execute once, and render that exact tree only after success.
 // Cached text is a plain-EXPLAIN optimization, never an ANALYZE result.
 static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const string& inner,
-    Session& s, const dbms::QueryPlanner::ExplainOptions& opts, bool isJson,
+    Session& s, const ExplainStatementOptions& opts, bool isJson,
     const string& relationIdentity = {}, bool cacheRenderedPlan = true,
     const function<void()>& finishExecution = {}) {
-    const bool usePlanCache = cacheRenderedPlan && !opts.analyze && !dbms::QueryPlanner::costModel().customCost &&
+    // A previous rendered document cannot supply this statement's timing.
+    const bool usePlanCache = cacheRenderedPlan && !opts.analyze && !opts.includeSummary() &&
+                             !dbms::QueryPlanner::costModel().customCost &&
                              g_config.enableQueryPlanCache &&
                              g_config.queryPlanCacheSize > 0;
     string cacheKey = s.currentDB + "::" + inner;
@@ -5910,13 +5917,18 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
         } else ++g_planCacheMisses;
     }
     auto plan = cacheHit ? dbms::OpPtr{} : buildPlan();
+    dbms::QueryPlanner::ExplainExecutionStats execution;
+    if (opts.planningStart) {
+        execution.planningTimeMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - *opts.planningStart).count();
+    }
     if (opts.analyze) {
         const dbms::IOperator::ScopedInstrumentation instrumentation(opts.timing
             ? dbms::IOperator::Instrumentation::Timed : dbms::IOperator::Instrumentation::Rows);
         const auto before = opts.buffers ? g_engine.getBufferPoolStats()
                                          : dbms::StorageEngine::BufferPoolStats{};
-        const auto start = opts.timing ? std::chrono::steady_clock::now()
-                                       : std::chrono::steady_clock::time_point{};
+        const auto start = opts.includeSummary() ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
         size_t rows = 0;
         string row;
         try {
@@ -5932,11 +5944,10 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
         }
         plan->close();
         if (finishExecution) finishExecution();
-        const double milliseconds = opts.timing ? std::chrono::duration<double, std::milli>(
+        const double milliseconds = opts.includeSummary() ? std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count() : 0.0;
         const auto after = opts.buffers ? g_engine.getBufferPoolStats()
                                         : dbms::StorageEngine::BufferPoolStats{};
-        dbms::QueryPlanner::ExplainExecutionStats execution;
         execution.actualRows = rows; execution.executionTimeMs = milliseconds;
         execution.sharedHits = after.totalHits >= before.totalHits ? after.totalHits - before.totalHits : 0;
         execution.sharedReads = after.totalMisses >= before.totalMisses ? after.totalMisses - before.totalMisses : 0;
@@ -5944,7 +5955,6 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
         else {
             std::ostringstream text;
             text << "--- ANALYZE ---\n" << dbms::QueryPlanner::explain(plan, &g_engine, s.currentDB, opts);
-            if (opts.timing) text << "Total runtime: " << std::fixed << std::setprecision(3) << milliseconds << " ms\n";
             text << "Actual rows: " << rows << "\n";
             if (opts.buffers) text << "Buffers: shared hit=" << execution.sharedHits
                 << " read=" << execution.sharedReads << ", hit rate=" << std::fixed
@@ -5952,7 +5962,7 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
             output = text.str();
         }
     } else if (!cacheHit) {
-        output = isJson ? dbms::QueryPlanner::explainJson(plan, &g_engine, s.currentDB, opts)
+        output = isJson ? dbms::QueryPlanner::explainJson(plan, &g_engine, s.currentDB, opts, execution)
                         : dbms::QueryPlanner::explain(plan, &g_engine, s.currentDB, opts);
         if (usePlanCache) {
             std::lock_guard<std::mutex> lock(g_planCacheMutex);
@@ -5967,6 +5977,13 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
                 g_queryPlanCache[cacheKey] = {output, s.currentDB, std::chrono::steady_clock::now()};
             }
         }
+    }
+    if (!isJson && execution.planningTimeMs) {
+        std::ostringstream summary;
+        summary << std::fixed << std::setprecision(3)
+                << "Planning Time: " << *execution.planningTimeMs << " ms\n";
+        if (opts.analyze) summary << "Total runtime: " << execution.executionTimeMs << " ms\n";
+        output += summary.str();
     }
     if (cacheHit && !isJson) output += "\n[plan cache hit]";
     if (pendingExplainOutput && executeDepth == pendingExplainDepth)
@@ -6021,10 +6038,10 @@ static bool hasValuesOperand(const dbms::Stmt* statement) {
 // The later statement-owned provider keeps lexical CTE producers alive while
 // this exact tree is analyzed, and completes write CTEs only after success.
 static bool explainPreparedReadQuery(Session&,const string&,
-    const dbms::QueryPlanner::ExplainOptions&,bool,
+    const ExplainStatementOptions&,bool,
     shared_ptr<dbms::PreparedQuery> = {});
 static bool explainPreparedDmlQuery(Session&,const string&,
-    const dbms::QueryPlanner::ExplainOptions&,bool);
+    const ExplainStatementOptions&,bool);
 
 static bool canRunPreparedIntegerJoin(const dbms::PreparedQuery&, const Session&);
 static bool usesDemandedLogicalRead(const dbms::PreparedQuery&);
@@ -6133,30 +6150,48 @@ static bool explainNeedsTypedPlan(const dbms::SelectStmt& select) {
 
 static bool handleExplain(const string& sql, Session& s) {
     if (!checkDB(s)) return true;
-    dbms::QueryPlanner::ExplainOptions opts;
+    ExplainStatementOptions opts;
     bool isJson = false;
     const size_t commandBegin = dbms::skipLeadingSqlTrivia(sql);
-    string rest = trim(sql.substr(commandBegin + 7));
+    const size_t optionsBegin = dbms::skipLeadingSqlTrivia(sql, commandBegin + 7);
+    if (optionsBegin == string::npos) throw dbms::DbError("42601", "unterminated EXPLAIN option comment");
+    string rest = trim(sql.substr(optionsBegin));
     if (!rest.empty() && rest.front() == '(') {
         size_t closeParen = rest.find(')');
+        if (closeParen != string::npos &&
+            std::string_view(rest).substr(1, closeParen - 1).find_first_of("'\"/-$") !=
+                std::string_view::npos) {
+            const auto protectedBytes = dbms::sqlProtectedBytes(rest);
+            while (closeParen != string::npos && protectedBytes[closeParen])
+                closeParen = rest.find(')', closeParen + 1);
+        }
         if (closeParen != string::npos) {
-            string optStr = trim(rest.substr(1, closeParen - 1));
+            const auto tokens = dbms::SQLParser::tokenize(rest.substr(1, closeParen - 1));
+            if (tokens.empty() || tokens.back() == ",")
+                throw dbms::DbError("42601", "empty EXPLAIN option");
             rest = trim(rest.substr(closeParen + 1));
-            stringstream oss(optStr);
-            string opt;
-            while (getline(oss, opt, ',')) {
-                string o = trim(opt);
-                size_t sp = o.find(' ');
-                string name = toLower((sp == string::npos) ? o : trim(o.substr(0, sp)));
-                string val = toLower((sp == string::npos) ? "true" : trim(o.substr(sp + 1)));
-                bool on = (val != "false" && val != "0" && val != "off");
+            for (auto first = tokens.begin(); first != tokens.end();) {
+                const auto last = std::find(first, tokens.end(), ",");
+                if (first == last) throw dbms::DbError("42601", "empty EXPLAIN option");
+                const auto name = toLower(*first);
+                const auto value = std::next(first);
+                const auto val = value == last ? string("true") : toLower(*value);
+                first = last == tokens.end() ? last : std::next(last);
+                const bool on = val != "false" && val != "0" && val != "off";
                 if (name == "analyze") opts.analyze = on;
                 else if (name == "buffers") opts.buffers = on;
                 else if (name == "timing") opts.timing = on;
                 else if (name == "costs") opts.costs = on;
                 else if (name == "settings") opts.settings = on;
                 else if (name == "verbose") opts.verbose = on;
-                else if (name == "format" && val == "json") isJson = true;
+                else if (name == "summary") {
+                    const auto boolean = stripQuotes(val);
+                    if (value != last && std::next(value) != last)
+                        throw dbms::DbError("42601", "summary requires a Boolean value");
+                    if (boolean == "true" || boolean == "on" || val == "1") opts.summary = true;
+                    else if (boolean == "false" || boolean == "off" || val == "0") opts.summary = false;
+                    else throw dbms::DbError("42601", "summary requires a Boolean value");
+                } else if (name == "format" && val == "json") isJson = true;
             }
         }
     } else {
@@ -6177,6 +6212,7 @@ static bool handleExplain(const string& sql, Session& s) {
             rest = trim(rest.substr(11));
         }
     }
+    if (opts.includeSummary()) opts.planningStart = std::chrono::steady_clock::now();
     string inner = rest;
     dbms::SQLParser explainParser;
     auto explained = explainParser.parseForBinding(inner);
@@ -22656,7 +22692,7 @@ static bool bindExecutedRowCounts(dbms::SelectStmt& select, const dbms::Prepared
 
 static bool executePreparedInputQuery(const string& sql, const vector<string>& arguments,
     const vector<string>& parameterTypes, Session& session,
-    const dbms::QueryPlanner::ExplainOptions* explain, bool json) {
+    const ExplainStatementOptions* explain, bool json) {
     vector<dbms::QueryBindingDatum> inputs;
     if (!arguments.empty()) {
         string argumentSql = "SELECT ";
@@ -23930,7 +23966,7 @@ static bool mayCacheRenderedPlan(const dbms::PreparedQuery& query) {
 }
 
 static bool explainPreparedReadQuery(Session& session,const string& raw,
-    const dbms::QueryPlanner::ExplainOptions& options,bool json,
+    const ExplainStatementOptions& options,bool json,
     shared_ptr<dbms::PreparedQuery> query) {
     if(!query)query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,raw));
     PreparedWithDmlRuntime runtime(session,query,
@@ -23943,7 +23979,7 @@ static bool explainPreparedReadQuery(Session& session,const string& raw,
 }
 
 static bool explainPreparedDmlQuery(Session& session,const string& raw,
-    const dbms::QueryPlanner::ExplainOptions& options,bool json) {
+    const ExplainStatementOptions& options,bool json) {
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,raw));
     const bool cacheRenderedPlan = mayCacheRenderedPlan(*query);
     PreparedWithDmlRuntime runtime(session,std::move(query));

@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 查询报告可分别显示总耗时和每步耗时
+
+`SUMMARY` 控制计划和执行的总耗时。`TIMING` 仍控制各执行步骤的计时。分析带整数主键范围的更新也可使用已有索引筛选候选，再核对完整条件。 [用法](MANUAL.md#explain-summary) · [测试报告](test-report.md#explain-summary-20261128) · [性能报告](performance-report-2026-10-30.md#explain-summary-cost-20261128)
+
 ## 2026-11-28 · 只看行数时省去逐步计时
 
 普通 SQL 不采集执行步骤的计数和耗时。`EXPLAIN ANALYZE` 用 `TIMING OFF` 时仍记录行数，用 `BUFFERS ON` 时收集缓存访问。测试覆盖并发连接、写入和回滚及强制退出恢复。 [用法](MANUAL.md#explain-timing) · [测试报告](test-report.md#explain-timing-20261128) · [性能报告](performance-report-2026-10-30.md#explain-timing-cost-20261128)

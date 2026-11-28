@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TIMING FALSE hides node times while keeping actual rows and loops."""
+"""TIMING controls node times and SUMMARY controls statement totals."""
 
 import importlib.util
 import itertools
@@ -24,20 +24,32 @@ def main():
     try:
         query("CREATE TABLE explain_timing (id INT PRIMARY KEY);")
         query("INSERT INTO explain_timing VALUES (1),(2);")
-        for timing, costs, buffers in itertools.product((False, True), repeat=3):
+        for timing, costs, buffers, summary in itertools.product(
+                (False, True), (False, True), (False, True), (None, False, True)):
             flag = lambda value: "TRUE" if value else "FALSE"
+            summary_option = "" if summary is None else ",SUMMARY " + flag(summary)
             sql = ("EXPLAIN (ANALYZE TRUE,TIMING " + flag(timing) +
                    ",COSTS " + flag(costs) + ",BUFFERS " + flag(buffers) +
-                   ") SELECT id FROM explain_timing WHERE id=1;")
+                   summary_option + ") SELECT id FROM explain_timing WHERE id=1;")
             for _ in range(2):
                 text = query(sql)
                 assert ("actual time=" in text) == timing, (sql, text)
-                assert ("Total runtime:" in text) == timing, (sql, text)
+                assert ("Total runtime:" in text) == (summary is not False), (sql, text)
+                assert ("Planning Time:" in text) == (summary is not False), (sql, text)
                 assert text.count("rows=1 loops=2") == 2, (sql, text)
                 assert "Actual rows: 1" in text, (sql, text)
                 assert ("cost=" in text) == costs, (sql, text)
                 assert ("Buffers:" in text) == buffers, (sql, text)
-        assert "(actual " not in query("EXPLAIN SELECT id FROM explain_timing WHERE id=1;")
+        target = "SELECT id FROM explain_timing WHERE id=1;"
+        for header, summary in (
+                ("EXPLAIN ", False),
+                ("EXPLAIN (SUMMARY OFF) ", False),
+                ("EXPLAIN (SUMMARY ON) ", True),
+                ("EXPLAIN /* before options */ (SUMMARY /* ) , */\t1) ", True),
+                ("EXPLAIN (SUMMARY TRUE, SUMMARY FALSE) ", False)):
+            text = query(header + target)
+            assert ("Planning Time:" in text) == summary, text
+            assert "Total runtime:" not in text and "(actual " not in text, text
         assert query("SELECT 42;") == "42"
         print("[EXPLAIN TIMING PROTOCOL E2E] passed")
     finally:

@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 分别显示总耗时和每步耗时
+
+PostgreSQL 用 `TIMING` 控制执行步骤的耗时，用 `SUMMARY` 控制计划和执行的耗时汇总。DuckDB 可分别选择查询总时间和算子耗时等指标。SQLite 提供扫描统计接口，供应用查看单次语句各循环的计数。 [PostgreSQL EXPLAIN](https://www.postgresql.org/docs/18/sql-explain.html) · [DuckDB 性能分析](https://duckdb.org/docs/2.0/dev/profiling) · [SQLite 扫描统计](https://sqlite.org/c3ref/stmt_scanstatus.html)
+
+本项目的文本和 JSON 计划也分别控制这两类输出。计划耗时从解析内层语句开始，到执行计划就绪为止。PostgreSQL 的计划计时范围和输出字段有差异。 [用法](MANUAL.md#explain-summary) · [测试报告](test-report.md#explain-summary-20261128)
+
 ## 2026-11-28 · 按需要采集行数和耗时
 
 PostgreSQL 18.6 分别为行数和节点计时启用统计，并保留整个语句的用时。DuckDB 可通过 `tracked_metrics` 选择详细记录哪些指标。SQLite 在编译时启用语句扫描统计接口后，可读取循环数、访问行数等指标。 [PostgreSQL 计划分析](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/explain.c) · [DuckDB 性能分析](https://duckdb.org/docs/2.0/dev/profiling) · [SQLite 扫描统计](https://sqlite.org/c3ref/stmt_scanstatus.html)
 
-本项目普通 SQL 不再收集执行步骤的耗时和行数。`EXPLAIN ANALYZE` 的 `TIMING OFF` 保留实际行数，`TIMING ON` 也显示耗时。本项目在 `TIMING OFF` 时省略整句耗时，PostgreSQL 通过 `SUMMARY` 独立控制汇总显示。 [测试报告](test-report.md#explain-timing-20261128)
+这一版让普通 SQL 省去执行步骤的耗时和行数。`EXPLAIN ANALYZE` 的 `TIMING OFF` 保留实际行数，`TIMING ON` 显示耗时。后续版本补上了独立的 `SUMMARY`。 [测试报告](test-report.md#explain-timing-20261128)
 
 ## 2026-11-28 · 查看直接列出的数据读了几行
 

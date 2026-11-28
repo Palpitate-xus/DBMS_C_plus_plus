@@ -15865,9 +15865,12 @@ static std::string explainJsonDocument(Operator* plan, StorageEngine* engine,
     }
     if (opts.analyze && execution) {
         result += ",\n  \"actualRows\": " + std::to_string(execution->actualRows);
-        if (opts.timing) {
+    }
+    if (opts.includeSummary() && execution) {
+        if (execution->planningTimeMs)
+            result += ",\n  \"planningTimeMs\": " + std::to_string(*execution->planningTimeMs);
+        if (opts.analyze)
             result += ",\n  \"executionTimeMs\": " + std::to_string(execution->executionTimeMs);
-        }
     }
     if (opts.buffers) {
         StorageEngine::BufferPoolStats bpStats;

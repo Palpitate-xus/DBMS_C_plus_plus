@@ -2,6 +2,7 @@
 """Check target selection for ordinary updates and deletes by integer key range."""
 
 from contextlib import closing
+import json
 import socket
 import sys
 import uuid
@@ -31,6 +32,29 @@ def exercise(wire, peer, schema, reference):
         batch = ",".join(f"({k},{k},{'NULL' if k % 2 else note_sql})" for k in range(start, start + 128))
         wire.command(f"INSERT INTO {table}(k,qty,note) VALUES {batch}", "INSERT 0 128", b"T")
     wire.command("COMMIT", "COMMIT")
+
+    # EXPLAIN ANALYZE uses the mutation's real candidate selection. An
+    # index probe limits candidates only; the bound WHERE still checks note.
+    explain = ("EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) "
+               f"UPDATE {table} SET qty=qty+10 "
+               "WHERE k BETWEEN 250 AND 253 AND note IS NOT NULL RETURNING k")
+    for transaction, indexed in (("BEGIN", True), ("BEGIN ISOLATION LEVEL SERIALIZABLE", False)):
+        wire.command(transaction, "BEGIN", b"T")
+        before = scan_counts(wire, storage_name) if not reference else None
+        reply = wire.send_statements(explain)
+        assert [kind for kind, _ in reply] == [b"T", b"D", b"C", b"Z"], reply
+        assert reply[-2:] == [(b"C", b"EXPLAIN\0"), (b"Z", b"T")], reply
+        plan = json.loads(wire.client.data_row_values(reply)[0][0])
+        if reference:
+            assert plan[0]["Plan"]["Actual Rows"] == 2, plan
+        else:
+            assert plan["plan"]["nodeType"] == "ModifyTable" and plan["actualRows"] == 2, plan
+            changed = tuple(a - b for a, b in zip(scan_counts(wire, storage_name), before))
+            assert changed[2:] == ((1, 4) if indexed else (0, 0)), changed
+        wire.query(f"SELECT k,qty FROM {table} WHERE k BETWEEN 249 AND 254 ORDER BY k",
+                   rows=[(str(k), str(k + (10 if k in (250, 252) else 0))) for k in range(249, 255)],
+                   fields=[("k", 23), ("qty", 23)], tag="SELECT 6", ready=b"T")
+        wire.command("ROLLBACK", "ROLLBACK")
 
     def mutate(sql, keys, reader=wire, ready=b"I", indexed=True, fetched=None,
                heap_rows=None, storage=storage_name):

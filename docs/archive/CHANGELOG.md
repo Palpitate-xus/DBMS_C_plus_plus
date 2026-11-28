@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 从长清单里取第一行更快了
+
+在一次 2,048 行的测试中，只取第一行的典型耗时从约 0.30 秒降到 0.19 秒。
+
+[使用方法](../MANUAL.md#literal-values-limit) · [测试报告](../test-report.md#literal-values-limit-20261128) · [性能报告](../performance-report-2026-10-30.md#literal-values-limit-cost-20261128)
+
 ## 2026-11-28 · 直接列出一大批名称更快了
 
 例如，把许多商品名直接写在一条 `VALUES` 语句里，返回整份清单所需的时间更短了。

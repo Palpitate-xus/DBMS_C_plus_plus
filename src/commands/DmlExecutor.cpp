@@ -8537,7 +8537,11 @@ private:
                 }
                 return true;
             };
-            const auto status=g_engine.updateRows(session_.currentDB,physical_,{}, integerEqualityCandidates(update->whereClause.get()),returning_->empty()?nullptr:&images,
+            const auto candidates = integerEqualityCandidates(update->whereClause.get());
+            if (candidates.empty() && !viewSource_ && statement_ == query_->ast.get())
+                callbacks.integerPrimaryKeyRange = preparedMutationPrimaryKeyRange(
+                    *query_, update->whereClause.get(), table_, target_->ordinal);
+            const auto status=g_engine.updateRows(session_.currentDB,physical_,{}, candidates,returning_->empty()?nullptr:&images,
                 resolver,matcher,&count,returning_->empty()?nullptr:&changes,&callbacks,virtualRows.output(),true);
             if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH UPDATE failed");
             return result(updatedReturningImages(changes,&virtualRows),"UPDATE",count,nullptr,columnDemand);

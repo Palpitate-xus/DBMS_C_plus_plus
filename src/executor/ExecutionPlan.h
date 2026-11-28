@@ -1516,6 +1516,9 @@ public:
         bool timing = true;     // default true (PostgreSQL compatible)
         bool costs = true;      // default true
         bool settings = false;
+        std::optional<bool> summary;
+
+        bool includeSummary() const { return summary.value_or(analyze); }
     };
 
     // Statistics for this execution, not the lifetime of the buffer pools.
@@ -1524,6 +1527,7 @@ public:
         double executionTimeMs = 0.0;
         size_t sharedHits = 0;
         size_t sharedReads = 0;
+        std::optional<double> planningTimeMs;
     };
 
     static std::string explain(OpPtr& plan, StorageEngine* engine,

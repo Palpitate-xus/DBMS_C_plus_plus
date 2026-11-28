@@ -52,6 +52,13 @@ def main():
         # Keep the existing text-mode cache-hit indication and cache behavior.
         assert "[plan cache hit]" not in expect("EXPLAIN " + query)
         assert "[plan cache hit]" in expect("EXPLAIN " + query)
+        for _ in range(2):
+            summary = expect("EXPLAIN (SUMMARY ON) " + query)
+            assert "Planning Time:" in summary and "[plan cache hit]" not in summary, summary
+            summary_json = document("EXPLAIN (FORMAT JSON, SUMMARY ON) " + query)
+            assert summary_json.pop("planningTimeMs") >= 0, summary_json
+            assert summary_json == document("EXPLAIN (FORMAT JSON, SUMMARY OFF) " + query)
+        assert "[plan cache hit]" in expect("EXPLAIN (SUMMARY OFF) " + query)
         expect("CREATE INDEX json_cache_id_idx ON json_cache(id);")
         sql = "EXPLAIN (FORMAT JSON) " + query
         after_ddl = document(sql)

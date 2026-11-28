@@ -30,11 +30,13 @@ def main():
     try:
         expect("CREATE TABLE json_analyze (id INT PRIMARY KEY,value INT);")
         expect("INSERT INTO json_analyze VALUES (1,7),(2,8);")
-        for costs, timing, buffers in itertools.product((False, True), repeat=3):
+        for costs, timing, buffers, summary in itertools.product(
+                (False, True), (False, True), (False, True), (None, False, True)):
             flag = lambda value: "TRUE" if value else "FALSE"
+            summary_option = "" if summary is None else ", SUMMARY " + flag(summary)
             sql = ("EXPLAIN (FORMAT JSON, ANALYZE TRUE, COSTS " + flag(costs) +
                    ", TIMING " + flag(timing) + ", BUFFERS " + flag(buffers) +
-                   ") SELECT id FROM json_analyze WHERE id=1;")
+                   summary_option + ") SELECT id FROM json_analyze WHERE id=1;")
             for _ in range(2):
                 encoded = expect(sql)
                 try:
@@ -42,7 +44,8 @@ def main():
                 except json.JSONDecodeError as error:
                     raise AssertionError((sql, encoded)) from error
                 assert document["actualRows"] == 1, document
-                assert ("executionTimeMs" in document) == timing, document
+                assert ("executionTimeMs" in document) == (summary is not False), document
+                assert ("planningTimeMs" in document) == (summary is not False), document
                 assert ("totalCost" in document) == costs, document
                 assert ("buffers" in document) == buffers, document
                 executed = list(nodes(document["plan"]))
@@ -51,6 +54,14 @@ def main():
                     assert node["actualRows"] == 1 and node["actualLoops"] == 2, node
                     assert ("actualTimeMs" in node) == timing, node
                     assert ("cost" in node) == costs, node
+        for option, summary in (("", False), (", SUMMARY OFF", False), (", SUMMARY 1", True)):
+            sql = "EXPLAIN (FORMAT JSON" + option + ") SELECT id FROM json_analyze WHERE id=1;"
+            document = json.loads(expect(sql))
+            assert ("planningTimeMs" in document) == summary, document
+            assert "executionTimeMs" not in document and "actualRows" not in document, document
+        for value in ("2", "invalid", "'f'", "= OFF", "OFF extra"):
+            assert expect("EXPLAIN (FORMAT JSON, SUMMARY " + value +
+                          ") SELECT id FROM json_analyze;", "42601") == ""
         # The failed analyzed access must not return an earlier successful
         # JSON prefix or keep its relation lock after the error.
         primary = Path(server["dir"]) / "info" / "json_analyze.idx"
