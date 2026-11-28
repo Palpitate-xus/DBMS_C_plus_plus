@@ -1690,11 +1690,49 @@ static Oid registerViewInCatalog(
     return relationOid;
 }
 
-static column_default::Bound bindColumnDefault(CatalogManager& catalog,
+// A default has no input row. Check the reached value syntax without running
+// functions or resolving regclass names that may refer to the table being created.
+static void validateColumnDefaultInputs(const std::string& definition) {
+    SQLParser parser;
+    const std::string sql = "SELECT " + definition;
+    const auto parsed = parser.parseForBinding(sql);
+    const auto* select = parsed.success ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
+    if (!select || select->selectList.size() != 1 || !select->selectList.front().expr ||
+        !select->selectList.front().alias.empty() || select->fromClause || select->whereClause ||
+        !select->groupBy.empty() || select->having || !select->orderBy.empty() ||
+        select->setOp != SetOp::None || select->hasRowCountClause)
+        throw DbError("42601", "invalid column default expression");
+    std::set<const Expr*> labels;
+    view_write::visitExpression(select->selectList.front().expr.get(), [&](const Expr& node) {
+        if (const auto* literal = dynamic_cast<const LiteralExpr*>(&node)) {
+            if (literal->parenthesizedQuery() || literal->arraySubquery)
+                throw DbError("0A000", "cannot use subquery in DEFAULT expression");
+        } else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(&node)) {
+            // The first bare identifier in EXTRACT is a field name.
+            if (call->schema.empty() && toLower(call->funcName) == "extract" && !call->args.empty()) {
+                const auto* field = dynamic_cast<const ColumnRefExpr*>(call->args.front().get());
+                if (field && field->schema.empty() && field->table.empty()) labels.insert(field);
+            }
+        } else if (const auto* column = dynamic_cast<const ColumnRefExpr*>(&node)) {
+            if (labels.count(column)) return;
+            // The parser represents SYSTEM_USER as an identifier. Match its
+            // original token so that the quoted column "system_user" stays distinct.
+            if (column->table.empty() && column->schema.empty() && column->column == "system_user" &&
+                column->sourceBegin < column->sourceEnd && column->sourceEnd <= sql.size() &&
+                toLower(sql.substr(column->sourceBegin, column->sourceEnd - column->sourceBegin)) == "system_user")
+                return;
+            throw DbError("0A000", "cannot use column reference in DEFAULT expression");
+        } else if (const auto* parameter = dynamic_cast<const ParameterExpr*>(&node)) {
+            throw DbError("42P02", "there is no parameter " + parameter->toString());
+        }
+    });
+}
+
+static column_default::Bound bindColumnDefault(const CatalogManager::MetadataSnapshot& catalog,
     const std::string& database, const std::string& expression, Oid type,
     StorageEngine& engine, Session* session) {
     std::unique_ptr<ExprEvaluator> resolver;
-    return column_default::bind(expression, type, catalog.metadataSnapshot(false), session,
+    return column_default::bind(expression, type, catalog, session,
         [&](const FunctionCallExpr* call) {
             if (!resolver) { resolver = std::make_unique<ExprEvaluator>(); resolver->setCurrentDB(database); }
             return resolver->scalarFunctionIdentity(call, &engine).rfind("builtin", 0) == 0;
@@ -1725,10 +1763,11 @@ void validateArrayDomainDefaultLiteral(const std::string& database,
 
 static bool omitsNullColumnDefault(CatalogManager& catalog, const PgAttributeRow& attribute,
                                    const column_default::Bound& bound) {
+    if (!bound.nullConstant) return false;
     const auto type = catalog.getType(attribute.atttypid);
     // A domain coercion is not a NULL Const: its constraints/default context
     // still belong to the domain. Only a proven, ordinary NULL is omitted.
-    return bound.nullConstant && type && type->typtype != 'd';
+    return type && type->typtype != 'd';
 }
 
 static void clearColumnDefaultObject(CatalogManager& catalog, Oid relation, int16_t number) {
@@ -1744,6 +1783,9 @@ static void clearColumnDefaultObject(CatalogManager& catalog, Oid relation, int1
 static void synchronizeDefaultObjects(CatalogManager& catalog, const std::string& database,
     const std::string& physicalName, Oid relationOid, const TableSchema& table,
     StorageEngine& engine, Session* session, const std::set<std::string>& declared = {}) {
+    // Binding reads namespace, relation and type identities. Publishing the
+    // default objects below does not change any of those lookup inputs.
+    std::optional<CatalogManager::MetadataSnapshot> bindingCatalog;
     std::set<int16_t> present;
     for (size_t i = 0; i < table.len(); ++i) {
         const auto& column = table.cols[i];
@@ -1771,7 +1813,8 @@ static void synchronizeDefaultObjects(CatalogManager& catalog, const std::string
             // separate unfinished gate; do not reinterpret their SQL here.
             row.expression = expression;
         } else {
-            const auto bound = bindColumnDefault(catalog, database, expression, generated ? 0 : attribute->atttypid, engine, session);
+            if (!bindingCatalog) bindingCatalog.emplace(catalog.metadataSnapshot(false));
+            const auto bound = bindColumnDefault(*bindingCatalog, database, expression, attribute->atttypid, engine, session);
             if (omitsNullColumnDefault(catalog, *attribute, bound)) {
                 if (engine.alterTableDropDefault(database, physicalName, column.dataName) != DBStatus::OK)
                     throw DbError("58030", "could not publish the NULL default");
@@ -2817,7 +2860,8 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
         if (sub.action != AlterTableStmt::Action::AddColumn &&
             sub.action != AlterTableStmt::Action::DropColumn &&
             sub.action != AlterTableStmt::Action::RenameColumn &&
-            sub.action != AlterTableStmt::Action::RenameTable)
+            sub.action != AlterTableStmt::Action::RenameTable &&
+            !(sub.action == AlterTableStmt::Action::AlterColumn && (sub.defaultValue || sub.dropDefault)))
             txn.markSnapshotDirty();
         DBStatus status = DBStatus::OK;
         switch (sub.action) {
@@ -2825,6 +2869,21 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 if (sub.colDef.name.empty() || sub.colDef.typeName.empty()) {
                     std::cout << "SQL syntax error: ADD COLUMN requires name and type" << std::endl;
                     return true;
+                }
+                const auto existing = g_engine.getTableSchema(s.currentDB, tableName);
+                if (existing.tablename.empty() && !g_engine.tableExists(s.currentDB, tableName))
+                    throw DbError("42P01", "relation \"" + requestedName.name + "\" does not exist");
+                const auto& name = sub.colDef.name;
+                if (system_attributes::reserved(name))
+                    throw DbError("42701", "column name \"" + name + "\" conflicts with a system column name");
+                const bool duplicate = std::any_of(existing.cols.begin(), existing.cols.end(),
+                    [&](const Column& c) { return c.dataName == name; });
+                if (duplicate) {
+                    if (!sub.ifNotExists)
+                        throw DbError("42701", "column \"" + name + "\" of relation \"" + requestedName.name + "\" already exists");
+                    emitDiagnostic({"NOTICE", "42701", "column \"" + name + "\" of relation \"" +
+                                    requestedName.name + "\" already exists, skipping"});
+                    break;
                 }
                 Column column;
                 std::string typeError;
@@ -2834,25 +2893,17 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                     return true;
                 }
                 if (!column.defaultValue.empty() && column.defaultOrigin != Column::DefaultOrigin::Domain) {
+                    validateColumnDefaultInputs(column.defaultValue);
                     auto& catalog = g_engine.catalogService().get(s.currentDB);
                     Oid type = column.domainName.empty() ? mapBuiltinTypeNameToOid(column.dataType) : INVALID_OID;
                     if (column.isArray && type) {
                         const auto declaration = catalog.getType(type);
                         if (declaration && declaration->typcategory != 'A') type = declaration->typarray;
                     }
-                    column.defaultValue = bindColumnDefault(catalog, s.currentDB, column.defaultValue, type, g_engine, &s).expression;
+                    column.defaultValue = bindColumnDefault(catalog.metadataSnapshot(false), s.currentDB, column.defaultValue, type, g_engine, &s).expression;
                 }
                 std::vector<PendingIdentitySequence> addedIdentity;
                 if (column.identityKind != 0) {
-                    const auto existing = g_engine.getTableSchema(s.currentDB, tableName);
-                    const auto duplicate = std::find_if(existing.cols.begin(), existing.cols.end(),
-                        [&](const Column& c) { return c.dataName == column.dataName; });
-                    if (duplicate != existing.cols.end() && sub.ifNotExists) {
-                        emitNotice("column already exists, skipping");
-                        break;
-                    }
-                    if (duplicate != existing.cols.end())
-                        throw DbError("42701", "column already exists: " + column.dataName);
                     auto& catalog = g_engine.catalogService().get(s.currentDB);
                     const auto name = CatalogService::logicalName(tableName);
                     const auto schema = name.schema.empty() ? "public" : name.schema;
@@ -3421,42 +3472,65 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                             s.currentDB, tableName, sub.name,
                             sub.identityAction, sub.identityKind,
                             sub.identityIfExists, sequenceOid);
-                } else if (sub.defaultValue) {
-                    std::string definition=sub.defaultValue->toString();
-                    if(ddlSourceIdentity.statement==stmt && ddlSourceIdentity.source) {
-                        const auto begin=sub.defaultValue->sourceBegin,end=sub.defaultValue->sourceEnd;
-                        if(begin==std::string::npos || begin>=end || end>ddlSourceIdentity.source->size())
-                            throw DbError("XX000","ALTER DEFAULT lost its original value-expression span");
-                        // Preserve the actual SQL components/modifiers. The
-                        // old pretty printer discards a nested routine's
-                        // schema; it is not a persistent expression codec.
-                        definition=ddlSourceIdentity.source->substr(begin,end-begin);
-                    }
+                } else if (sub.defaultValue || sub.dropDefault) {
                     auto& catalog = g_engine.catalogService().get(s.currentDB);
                     const auto logical = CatalogService::logicalName(tableName);
-                    const auto relation = catalog.getClassByName(logical.name,
-                        catalog.getNamespaceByName(logical.schema.empty() ? "public" : logical.schema)
-                            .value_or(PgNamespaceRow{}).oid);
+                    const auto ns = tableIsTemporary ? catalog.getTempNamespace(s.pid) :
+                        catalog.getNamespaceByName(logical.schema.empty() ? "public" : logical.schema);
+                    const auto relation = ns ? catalog.getClassByName(
+                        tableIsTemporary ? requestedName.name : logical.name, ns->oid) : std::nullopt;
                     const auto attribute = relation ? catalog.getAttribute(relation->oid, sub.name) : std::nullopt;
-                    std::optional<column_default::Bound> bound;
-                    if (attribute) {
-                        bound = bindColumnDefault(catalog, s.currentDB, definition, attribute->atttypid, g_engine, &s);
-                        definition = bound->expression;
+                    const auto target = "column \"" + sub.name + "\" of relation \"" + requestedName.name + "\"";
+                    char identity = 0, generated = 0;
+                    if (!relation && !g_engine.tableExists(s.currentDB, tableName))
+                        throw DbError("42P01", "relation \"" + requestedName.name + "\" does not exist");
+                    if (system_attributes::reserved(sub.name))
+                        throw DbError("0A000", "cannot alter system column \"" + sub.name + "\"");
+                    if (relation) {
+                        if (!attribute || attribute->attisdropped)
+                            throw DbError("42703", target + " does not exist");
+                        identity = attribute->attidentity;
+                        generated = attribute->attgenerated;
+                    } else {
+                        // Older storage-only tables have no pg_attribute owner.
+                        const auto table = g_engine.getTableSchema(s.currentDB, tableName);
+                        const auto found = std::find_if(table.cols.begin(), table.cols.end(),
+                            [&](const Column& c) { return c.dataName == sub.name; });
+                        if (found == table.cols.end()) throw DbError("42703", target + " does not exist");
+                        identity = found->identityKind;
+                        generated = found->generatedKind;
                     }
-                    const bool emptyDefault = bound && omitsNullColumnDefault(catalog, *attribute, *bound);
-                    status = emptyDefault
+                    if (identity) throw DbError("42601", target + " is an identity column");
+                    if (generated) throw DbError("42601", target + " is a generated column");
+
+                    std::optional<column_default::Bound> bound;
+                    if (sub.defaultValue) {
+                        std::string definition;
+                        if (ddlSourceIdentity.statement == stmt && ddlSourceIdentity.source) {
+                            const auto begin = sub.defaultValue->sourceBegin, end = sub.defaultValue->sourceEnd;
+                            if (begin >= end || end > ddlSourceIdentity.source->size())
+                                throw DbError("XX000", "ALTER DEFAULT lost its original value-expression span");
+                            definition = ddlSourceIdentity.source->substr(begin, end - begin);
+                        } else {
+                            definition = sub.defaultValue->toString();
+                        }
+                        validateColumnDefaultInputs(definition);
+                        bound = bindColumnDefault(catalog.metadataSnapshot(false), s.currentDB, definition,
+                                                  attribute ? attribute->atttypid : INVALID_OID, g_engine, &s);
+                    }
+                    const bool drop = !bound || (attribute && omitsNullColumnDefault(catalog, *attribute, *bound));
+                    txn.markSnapshotDirty();
+                    status = drop
                         ? g_engine.alterTableDropDefault(s.currentDB, tableName, sub.name)
-                        : g_engine.alterTableSetDefault(s.currentDB, tableName, sub.name, definition);
-                    if (status == DBStatus::OK && bound) {
-                        if (emptyDefault) clearColumnDefaultObject(catalog, relation->oid, attribute->attnum);
+                        : g_engine.alterTableSetDefault(s.currentDB, tableName, sub.name, bound->expression);
+                    if (status == DBStatus::OK && attribute) {
+                        if (drop) clearColumnDefaultObject(catalog, relation->oid, attribute->attnum);
                         else {
                             PgAttrdefRow row; row.adrelid = relation->oid; row.adnum = attribute->attnum;
                             row.expression = bound->expression; row.adbin = bound->adbin;
                             (void)catalog.storeAttrdef(row, bound->references, true);
                         }
                     }
-                } else if (sub.dropDefault) {
-                    status = g_engine.alterTableDropDefault(s.currentDB, tableName, sub.name);
                 } else if (sub.setNotNull) {
                     status = g_engine.alterTableSetNotNull(s.currentDB, tableName, sub.name);
                 } else if (sub.dropNotNull) {
@@ -7426,6 +7500,12 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
     // Duplicate names and invalid definitions can return without copying the
     // database. The automatic transaction has held its exclusive lock since
     // preflight. An identity sequence may be the first persistent change.
+    std::set<std::string> checkedDefaults;
+    for (const auto& definition : stmt->columns) {
+        if (!definition.defaultValue) continue;
+        const auto inserted = checkedDefaults.insert(storedColumnDefault(definition.defaultValue.get()));
+        if (inserted.second) validateColumnDefaultInputs(*inserted.first);
+    }
     if (deferSnapshot && !txn.enableSnapshotRollback()) {
         std::cout << "DDL transaction begin failed" << std::endl;
         return true;

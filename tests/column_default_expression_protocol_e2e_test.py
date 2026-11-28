@@ -41,6 +41,45 @@ def varlena(value):
     return struct.pack("=I", (len(value) + 4) << 2) + value
 
 
+def check_default_inputs(wire):
+    table = "expression_probe.checked"
+    wire.command(f"CREATE TABLE {table}(k int PRIMARY KEY, n int DEFAULT (3+4), "
+                 "g int GENERATED ALWAYS AS (k+n) STORED, CHECK (k>0))", "CREATE TABLE")
+    for default in ("k", '"current_user"', "CASE WHEN false THEN abs(k) ELSE 7 END",
+                    "(SELECT 7)", "CASE WHEN true THEN 7 ELSE (SELECT 1/0) END"):
+        wire.query(f"ALTER TABLE {table} ALTER COLUMN n SET DEFAULT {default}", state="0A000", tag=None)
+    wire.query(f"ALTER TABLE {table} ADD COLUMN extra integer DEFAULT k", state="0A000", tag=None)
+    frames = wire.send_statements(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS n unknown_type DEFAULT k")
+    assert b"".join(kind for kind, _ in frames) == b"NCZ", frames
+    notice = wire.client.diagnostic_fields(frames[0][1])
+    assert (notice[b"C"], notice[b"M"]) == (b"42701", b'column "n" of relation "checked" already exists, skipping')
+    wire.query(f"ALTER TABLE {table} ALTER COLUMN ctid SET DEFAULT k", state="0A000", tag=None)
+    wire.query(f"ALTER TABLE {table} ALTER COLUMN missing SET DEFAULT k", state="42703", tag=None)
+    wire.query(f"INSERT INTO {table}(k) VALUES(2) RETURNING *", tag="INSERT 0 1", rows=[("2", "7", "9")])
+    wire.command("BEGIN", "BEGIN", ready=b"T")
+    wire.command("SAVEPOINT prior", "SAVEPOINT", ready=b"T")
+    wire.query("CREATE TABLE expression_probe.reused(id serial, n int DEFAULT id)",
+               state="0A000", tag=None, ready=b"E")
+    wire.command("ROLLBACK TO prior", "ROLLBACK", ready=b"T")
+    wire.command("CREATE TABLE expression_probe.reused(id serial, n int DEFAULT (5+1))",
+                 "CREATE TABLE", ready=b"T")
+    wire.query("INSERT INTO expression_probe.reused DEFAULT VALUES RETURNING id,n",
+               rows=[("1", "6")], tag="INSERT 0 1", ready=b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+
+    wire.command("CREATE TEMP TABLE guarded(id int GENERATED ALWAYS AS IDENTITY, k int DEFAULT 5, "
+                 "g int GENERATED ALWAYS AS (k+1) STORED)", "CREATE TABLE")
+    for column in ("id", "g"):
+        for action in ("SET DEFAULT k", "DROP DEFAULT"):
+            wire.query(f"ALTER TABLE guarded ALTER COLUMN {column} {action}", state="42601", tag=None)
+    wire.query("ALTER TABLE guarded ALTER COLUMN k SET DEFAULT k", state="0A000", tag=None)
+    wire.query("INSERT INTO guarded DEFAULT VALUES RETURNING *", rows=[("1", "5", "6")], tag="INSERT 0 1")
+    wire.command("ALTER TABLE guarded ALTER COLUMN k SET DEFAULT (5+3)", "ALTER TABLE")
+    wire.query("INSERT INTO guarded DEFAULT VALUES RETURNING *", rows=[("2", "8", "9")], tag="INSERT 0 1")
+    wire.command("ALTER TABLE guarded ALTER COLUMN k DROP DEFAULT", "ALTER TABLE")
+    wire.query("INSERT INTO guarded DEFAULT VALUES RETURNING *", rows=[("3", None, None)], tag="INSERT 0 1")
+
+
 def main():
     review = Review("COLUMN_DEFAULT_EXPRESSION_PROTOCOL")
     client, sock = review.client, review.sock
@@ -49,6 +88,7 @@ def main():
     try:
         wire.command(SETUP[0], "CREATE SCHEMA")
         owns_schema = True
+        check_default_inputs(wire)
         for sql in SETUP[1:]:
             wire.command(sql, "CREATE TABLE")
         # An unencoded expression on another row must not poison a query for
