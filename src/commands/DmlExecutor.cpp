@@ -45,6 +45,7 @@
 #include <map>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <set>
 #include <string>
@@ -1717,7 +1718,7 @@ bool isStarProjection(const Expr* expr) {
 bool supportsDmlJoinSource(const SelectStmt& select, const PreparedQuery* query = nullptr) {
     const auto* source = select.fromClause.get();
     if (!source || !select.ctes.empty()) return false;
-    if (source->type == FromItem::Type::Join)
+    if (source->type == FromItem::Type::Join || source->type == FromItem::Type::Function)
         return QueryPlanner::supportsPreparedSourceSelectPlan(select);
     if (source->type == FromItem::Type::Table && query) {
         return std::any_of(query->sourceRanges.begin(), query->sourceRanges.end(), [&](const auto& range) {
@@ -3549,11 +3550,9 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
 
     const TableSchema table = g_engine.getTableSchema(s.currentDB, resolvedTable);
+    if (table.tablename != resolvedTable)
+        throw DbError("42P01", "could not open INSERT target " + requestedTable);
     CapturedVirtualRows virtualRows(table,!stmt.returning.empty());
-    if (table.len() == 0) {
-        std::cout << "Table has no columns" << std::endl;
-        return true;
-    }
 
     StorageEngine::IdentityOverride identityOverride =
         StorageEngine::IdentityOverride::None;
@@ -3564,13 +3563,17 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
 
     std::vector<std::string> columns;
+    std::vector<const Column*> targets;
+    const size_t targetCount = stmt.columns.empty() ? table.len() : stmt.columns.size();
+    columns.reserve(targetCount);
+    targets.reserve(targetCount);
+    const auto addTarget = [&](const Column& column) {
+        columns.push_back(column.dataName);
+        targets.push_back(&column);
+    };
     if (stmt.columns.empty()) {
-        columns.reserve(table.len());
-        for (size_t i = 0; i < table.len(); ++i) {
-            columns.push_back(table.cols[i].dataName);
-        }
+        for (const auto& column : table.cols) addTarget(column);
     } else {
-        columns.reserve(stmt.columns.size());
         std::set<std::string> seen;
         for (const auto& rawColumn : stmt.columns) {
             const std::string column = identifier(rawColumn);
@@ -3579,46 +3582,18 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                           << std::endl;
                 return true;
             }
-            bool found = false;
-            for (size_t i = 0; i < table.len(); ++i) {
-                if (table.cols[i].dataName == column) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
+            const auto found = std::find_if(table.cols.begin(), table.cols.end(),
+                [&](const Column& candidate) { return candidate.dataName == column; });
+            if (found == table.cols.end()) {
                 std::cout << "Column " << column << " does not exist" << std::endl;
                 return true;
             }
-            columns.push_back(column);
+            addTarget(*found);
         }
     }
 
     if (!checkInsertColumns(s, requestedTable, columns)) return true;
 
-    std::vector<bool> generatedTargets;
-    std::vector<char> identityTargets;
-    std::set<std::string> arrayDomainTargets;
-    std::set<std::string> oidTargets;
-    generatedTargets.reserve(columns.size());
-    identityTargets.reserve(columns.size());
-    for (const auto& column : columns) {
-        bool generated = false;
-        char identityKind = 0;
-        for (size_t i = 0; i < table.len(); ++i) {
-            if (table.cols[i].dataName == column) {
-                generated = !table.cols[i].generatedExpr.empty();
-                identityKind = table.cols[i].identityKind;
-                if (table.cols[i].isArray && !table.cols[i].domainName.empty())
-                    arrayDomainTargets.insert(column);
-                if (!table.cols[i].isArray && table.cols[i].dataType == "oid")
-                    oidTargets.insert(column);
-                break;
-            }
-        }
-        generatedTargets.push_back(generated);
-        identityTargets.push_back(identityKind);
-    }
     const auto rejectGeneratedValue = [&](size_t columnIndex) {
         std::cout << "ERROR: cannot insert a non-DEFAULT value into column \""
                   << columns[columnIndex]
@@ -3637,7 +3612,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     // Unknown literal input is converted during preparation, including a
     // failed statement whose RETURNING/conflict form needs the legacy host.
     // Inspect only actual literals before any volatile VALUES execution.
-    ExprEvaluator literalEvaluator;
+    std::optional<ExprEvaluator> literalEvaluator;
     for (size_t rowIndex = 0; rowIndex < stmt.values.size(); ++rowIndex) {
         const auto& row = stmt.values[rowIndex];
         // An implicit target list names the physical prefix supplied by
@@ -3656,17 +3631,18 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         }
         for (size_t i = 0; i < row.size(); ++i) {
             if (isDefaultValue(row[i])) continue;
-            if (generatedTargets[i]) return rejectGeneratedValue(i);
-            if (identityTargets[i] != 0 &&
+            if (!targets[i]->generatedExpr.empty()) return rejectGeneratedValue(i);
+            if (targets[i]->identityKind != 0 &&
                 identityOverride == StorageEngine::IdentityOverride::User) continue;
-            if (identityTargets[i] == 'a' &&
+            if (targets[i]->identityKind == 'a' &&
                 identityOverride != StorageEngine::IdentityOverride::System)
                 return rejectAlwaysIdentityValue(i);
             const auto* literal = dynamic_cast<const LiteralExpr*>(row[i].get());
             if (!literal || literal->preparedSubquery || !literal->typeName.empty() ||
                 literal->value.size() < 2 || literal->value.front() != '\'' ||
                 literal->value.back() != '\'') continue;
-            const auto datum = literalEvaluator.eval(literal, RowContext{});
+            if (!literalEvaluator) literalEvaluator.emplace();
+            const auto datum = literalEvaluator->eval(literal, RowContext{});
             const auto state = intervalTargetInputState(table, columns[i],
                 datum.isNull ? SqlCell{} : SqlCell{datum.value});
             if (!state.empty()) {
@@ -3792,10 +3768,10 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
 
     std::vector<SqlRow> pendingRows;
     std::map<size_t, StorageEngine::OwningSqlRow> convertedDomainInputs;
-    const auto retainArrayDomainInput = [&](const std::string& target, ExprValue& value) {
+    const auto retainArrayDomainInput = [&](size_t index, ExprValue& value) {
         if (!value.compound || !value.compound->validatedArrayDomainOid ||
-            !arrayDomainTargets.count(target)) return;
-        convertedDomainInputs[pendingRows.size()].emplace(target, std::move(value));
+            !(targets[index]->isArray && !targets[index]->domainName.empty())) return;
+        convertedDomainInputs[pendingRows.size()].emplace(columns[index], std::move(value));
     };
     if (stmt.selectSource) {
         checkPreparedDmlSources(*preparedInsert, s);
@@ -3816,8 +3792,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         // The source supplies this exact positional prefix. Omitted target
         // columns retain the original storage/default/generated owner.
         for (size_t i = 0; i < descriptor.size(); ++i) {
-            if (generatedTargets[i]) return rejectGeneratedValue(i);
-            if (identityTargets[i] == 'a' &&
+            if (!targets[i]->generatedExpr.empty()) return rejectGeneratedValue(i);
+            if (targets[i]->identityKind == 'a' &&
                 identityOverride != StorageEngine::IdentityOverride::System &&
                 identityOverride != StorageEngine::IdentityOverride::User) {
                 return rejectAlwaysIdentityValue(i);
@@ -3835,17 +3811,17 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                     throw DbError("XX000", "INSERT SELECT lost its structured row width");
                 SqlRow values;
                 for (size_t i = 0; i < cells.size(); ++i) {
-                    if (oidTargets.count(columns[i]))
+                    if (!targets[i]->isArray && targets[i]->dataType == "oid")
                         cells[i] = coerceEvaluatedAssignment(std::move(cells[i]), "oid", s.currentDB);
                     if (cells[i].isNull) values[columns[i]] = std::nullopt;
                     else {
-                        auto text = arrayDomainTargets.count(columns[i])
+                        auto text = targets[i]->isArray && !targets[i]->domainName.empty()
                             ? stored_regtype_detail::storageText(cells[i]) : cells[i].value;
                         if (ExprHelper::canonicalResultTypeName(cells[i].typeName) == "boolean")
                             text = cells[i].asBool() ? "1" : "0";
                         values[columns[i]] = std::move(text);
                     }
-                    retainArrayDomainInput(columns[i], cells[i]);
+                    retainArrayDomainInput(i, cells[i]);
                 }
                 pendingRows.push_back(std::move(values));
             }
@@ -3857,8 +3833,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         }
         if (identityOverride == StorageEngine::IdentityOverride::User) {
             for (auto& values : pendingRows) {
-                for (size_t i = 0; i < identityTargets.size(); ++i) {
-                    if (identityTargets[i] != 0) values.erase(columns[i]);
+                for (size_t i = 0; i < targets.size(); ++i) {
+                    if (targets[i]->identityKind != 0) values.erase(columns[i]);
                 }
             }
         }
@@ -3943,12 +3919,12 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         SqlRow values;
         for (size_t i = 0; i < row.size(); ++i) {
             if (isDefaultValue(row[i])) continue;
-            if (generatedTargets[i]) return rejectGeneratedValue(i);
-            if (identityTargets[i] != 0 &&
+            if (!targets[i]->generatedExpr.empty()) return rejectGeneratedValue(i);
+            if (targets[i]->identityKind != 0 &&
                 identityOverride == StorageEngine::IdentityOverride::User) {
                 continue;
             }
-            if (identityTargets[i] == 'a' &&
+            if (targets[i]->identityKind == 'a' &&
                 identityOverride != StorageEngine::IdentityOverride::System) {
                 return rejectAlwaysIdentityValue(i);
             }
@@ -3969,7 +3945,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 value = std::move(text);
             }
             values[columns[i]] = std::move(value);
-            retainArrayDomainInput(columns[i], result);
+            retainArrayDomainInput(i, result);
         }
         pendingRows.push_back(std::move(values));
     }
@@ -7212,7 +7188,7 @@ private:
             std::shared_ptr<dbms::PreparedQueryCursor> cursor;
             std::shared_ptr<dbms::TableScanOp> scan;
             dbms::TableSchema scanSchema;
-            if(item->type==dbms::FromItem::Type::Subquery) {
+            if (item->type == FromItem::Type::Subquery || item->type == FromItem::Type::Function) {
                 auto* select=dynamic_cast<dbms::SelectStmt*>(item->subquery.get());
                 if(!select)throw dbms::DbError("0A000","mutation derived source requires a SELECT/VALUES plan");
                 auto plan = insertOwner && supportsDmlJoinSource(*select)
@@ -7253,8 +7229,8 @@ private:
                 if(cursor)cursor->close();
                 if(scan && *scanOpened){*scanOpened=false;scan->close();}
             };
-            node->read=[this,execution,outer,rangePointer=&range,cursor,scan,scanSchema,scanOpened]
-                (size_t,dbms::RowContext& row) {
+            node->read=[this,execution,outer,rangePointer=&range,cursor,scan,scanSchema,scanOpened,
+                        ordinality=item->withOrdinality](size_t index,dbms::RowContext& row) {
                 std::vector<dbms::ExprValue> cells;
                 bool found=false;
                 if(cursor)found=cursor->next(cells);
@@ -7299,6 +7275,7 @@ private:
                     }
                 }
                 if(!found)return false;
+                if (ordinality) cells.emplace_back("bigint", std::to_string(index + 1), false);
                 row=outer;execution->setSourceInputs(row,rangePointer->ordinal,cells,true);
                 return true;
             };
@@ -8196,7 +8173,8 @@ public:
             throw DbError("25006","cannot execute DML in a read-only transaction");
         rejectPreparedMaterializedTarget(statement_,session_,query_);
         table_=g_engine.getTableSchema(session_.currentDB,physical_);
-        if(!table_.len() || table_.len()!=storedSource.columns.size())throw DbError("0A000","prepared DML target requires additional view/virtual lowering");
+        if (table_.tablename != physical_ || table_.len() != storedSource.columns.size())
+            throw DbError("0A000", "prepared DML target requires additional view/virtual lowering");
         for(size_t i=0;i<table_.len();++i)if(table_.cols[i].dataName!=storedSource.columns[i].name)
             throw DbError("XX000","physical DML target differs from its prepared descriptor");
         if (view) {

@@ -8385,6 +8385,12 @@ static std::optional<size_t> scanPayloadOffset(const char* data, size_t length,
     return offset;
 }
 
+static bool isZeroColumnHeapTuple(const TableSchema& table, const char* row, size_t length) {
+    if (!table.cols.empty() || !usesHeapTupleHeader(table.formatVersion)) return false;
+    const auto offset = scanPayloadOffset(row, length, table.formatVersion, 0);
+    return offset && *offset == length;
+}
+
 static bool scanPayloadMatchesTuple(const TableSchema& schema,
                                     const char* payload, size_t length,
                                     const HeapTupleHeaderData* tuple) {
@@ -10969,6 +10975,7 @@ bool StorageEngine::readRowByRid(PageAllocator* pa, int64_t rid,
     const char* data = nullptr;
     size_t len = 0;
     bool ok = page.read(slotId, data, len);
+    if (ok && tbl.cols.empty() && !isZeroColumnHeapTuple(tbl, data, len)) return false;
     if (ok && nullColumns) {
         nullColumns->assign(tbl.len(), false);
         if (usesHeapTupleHeader(tbl.formatVersion) &&
@@ -32090,7 +32097,7 @@ DBStatus StorageEngine::insertInternal(
             if (batchSchema->engine_ != this || batchSchema->xid_ != context.currentTxnId ||
                 batchSchema->commandId_ != context.currentCommandId ||
                 batchSchema->revision_ != context.catalogSchemaRevision ||
-                batchSchema->table_.tablename != tablename || batchSchema->table_.len() == 0) {
+                batchSchema->table_.tablename != tablename) {
                 batchSchema->table_ = getTableSchema(dbname, tablename);
                 batchSchema->engine_ = this;
                 batchSchema->xid_ = context.currentTxnId;
@@ -37225,7 +37232,7 @@ DBStatus StorageEngine::removeInternal(
         }
         const bool canonical = !constraintNeedsCollationComparison(tbl, columns);
         for (const auto& row : logicalRowsToDelete) {
-            if (row.empty()) continue;
+            if (row.empty() && tbl.len()) continue;
             const auto key = extractPKValue(row, tbl, dbname);
             const auto status = compoundPrimary
                 ? lockCompoundPrimaryKey(lockManager_, tablename, canonical, key)
@@ -37259,7 +37266,7 @@ DBStatus StorageEngine::removeInternal(
         logicalRowsToDelete.size());
     const auto deleteIndexMetadata = getIndexMetadata(dbname, tablename);
     for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
-        if (logicalRowsToDelete[rowIndex].empty()) continue;
+        if (logicalRowsToDelete[rowIndex].empty() && tbl.len()) continue;
         NullRowBinding nullBinding(
             this, dbname, tablename, rowRids[rowIndex], tbl.len());
         for (const auto& metadata : deleteIndexMetadata) {
@@ -37277,7 +37284,7 @@ DBStatus StorageEngine::removeInternal(
         logicalRowsToDelete.size());
     const auto deleteCompositeMetadata = getCompositeIndexes(dbname, tablename);
     for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
-        if (logicalRowsToDelete[rowIndex].empty()) continue;
+        if (logicalRowsToDelete[rowIndex].empty() && tbl.len()) continue;
         NullRowBinding nullBinding(
             this, dbname, tablename, rowRids[rowIndex], tbl.len());
         for (const auto& metadata : deleteCompositeMetadata) {
@@ -37301,7 +37308,7 @@ DBStatus StorageEngine::removeInternal(
         for (size_t rowIndex = 0;
              rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
             const auto& row = logicalRowsToDelete[rowIndex];
-            if (row.empty()) continue;
+            if (row.empty() && tbl.len()) continue;
             SqlRow values;
             std::shared_ptr<OwningRowImage> owning;
             for (size_t i = 0; i < tbl.len(); ++i) {
@@ -37342,7 +37349,7 @@ DBStatus StorageEngine::removeInternal(
                 for (size_t rowIndex = 0;
                      rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
                     const auto& row = logicalRowsToDelete[rowIndex];
-                    if (row.empty()) continue;
+                    if (row.empty() && tbl.len()) continue;
                     std::map<std::string, std::string> oldValues;
                     for (size_t i = 0; i < tbl.len(); ++i) {
                         oldValues[tbl.cols[i].dataName] =
@@ -37514,7 +37521,7 @@ DBStatus StorageEngine::removeInternal(
         // that this statement never removed.
         if (transactionContext().inTransaction &&
             dbname == transactionContext().txnDB &&
-            !rowsToDelete[delIdx].empty()) {
+            (!rowsToDelete[delIdx].empty() || tbl.cols.empty())) {
             logTxnDelete(tablename, rid, rowsToDelete[delIdx],
                 getBloomIndexedColumns(dbname, tablename).empty()
                     ? nullptr : &nullColumnsToDelete[delIdx]);
@@ -37556,7 +37563,7 @@ DBStatus StorageEngine::removeInternal(
                 return DBStatus::CORRUPTED_DATA;
             }
             const auto& row = logicalRowsToDelete[rowIndex++];
-            if (row.empty()) continue;
+            if (row.empty() && tbl.len()) continue;
             const auto pkVal = primaryIndexKeyFromRow(*this, dbname, tbl, *pkIdx, row);
             if (pkVal.empty() || !primary_key_index::remove(tbl, *pkIdx, pkVal, rid)) {
                 lockManager_.unlock(tablename);
@@ -37716,7 +37723,7 @@ DBStatus StorageEngine::removeInternal(
             size_t di = 0;
             for (int64_t rid : toDelete) {
                 if (di < logicalRowsToDelete.size() &&
-                    !logicalRowsToDelete[di].empty()) {
+                    (!logicalRowsToDelete[di].empty() || tbl.cols.empty())) {
                     BufferedNullRowBinding binding(tbl, nullColumnsToDelete[di]);
                     std::vector<LogicalDecoder::Cell> cells;
                     cells.reserve(tbl.len());
@@ -37745,7 +37752,7 @@ DBStatus StorageEngine::removeInternal(
                 for (size_t rowIndex = 0;
                      rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
                     const auto& row = logicalRowsToDelete[rowIndex];
-                    if (row.empty()) continue;
+                    if (row.empty() && tbl.len()) continue;
                     std::map<std::string, std::string> oldValues;
                     for (size_t i = 0; i < tbl.len(); ++i) {
                         oldValues[tbl.cols[i].dataName] =
@@ -37830,7 +37837,7 @@ DBStatus StorageEngine::removeInternal(
                         for (size_t rowIndex = 0;
                              rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
                             const auto& row = logicalRowsToDelete[rowIndex];
-                            if (row.empty()) continue;
+                            if (row.empty() && tbl.len()) continue;
                             std::map<std::string, std::string> m;
                             for (size_t i = 0; i < tbl.len(); ++i) {
                                 m[tbl.cols[i].dataName] =
@@ -60152,11 +60159,20 @@ bool StorageEngine::restoreDeletedRowIndexes(
     return ok;
 }
 
+// A zero-column undo image has no payload bytes to identify its heap tuple.
+// Check the stored column count, data offset and owning xid before changing it.
+static bool matchesZeroColumnUndoTuple(const TableSchema& table, const char* row,
+                                       size_t length, uint64_t xid, bool inserted) {
+    if (!isZeroColumnHeapTuple(table, row, length)) return false;
+    const auto& fields = castHeapHeader(row)->t_fields;
+    return inserted ? fields.t_xmin == xid : (fields.t_xmax == xid || fields.t_xmax == 0);
+}
+
 bool StorageEngine::undoDeletedRow(
     const TxnLogEntry& entry,
     std::set<BloomIndex*>& bloomUndoIndexes) {
     if (entry.op != TxnLogEntry::Op::Delete || entry.rowIdx < 0 ||
-        entry.rowData.empty() || transactionContext().txnDB.empty()) {
+        transactionContext().txnDB.empty()) {
         return false;
     }
 
@@ -60164,6 +60180,7 @@ bool StorageEngine::undoDeletedRow(
     const std::string& tablename = entry.tableName;
     PageAllocator* pa = getPageAllocator(dbname, tablename);
     const TableSchema tbl = getTableSchema(dbname, tablename);
+    if (tbl.tablename != tablename || (entry.rowData.empty() && tbl.len())) return false;
     uint32_t pageId = 0;
     uint16_t slotId = 0;
     decodeRid(entry.rowIdx, pageId, slotId);
@@ -60185,6 +60202,8 @@ bool StorageEngine::undoDeletedRow(
                 page.read(slotId, currentData, currentLength) &&
                 currentLength >=
                     rowHeaderSize(tbl.formatVersion, tbl.len()) &&
+                (!entry.rowData.empty() || matchesZeroColumnUndoTuple(
+                    tbl, currentData, currentLength, transactionContext().currentTxnId, false)) &&
                 stripRowHeader(
                     currentData, currentLength, tbl.formatVersion,
                     tbl.len()) == entry.rowData) {
@@ -62323,7 +62342,7 @@ DBStatus StorageEngine::rollbackTransaction() {
             std::vector<EvaluatedIndexEntry> compositeIdxVals;
             std::map<std::string, std::string> hashIdxVals;
             std::map<std::string, std::string> bloomIdxVals;
-            if (insertedRow.empty()) {
+            if (tbl.tablename != it->tableName || (insertedRow.empty() && tbl.len())) {
                 rowUndoOk = false;
             } else {
                 std::string heapRow;
@@ -62435,7 +62454,9 @@ DBStatus StorageEngine::rollbackTransaction() {
                         // occurs when the restored DDL snapshot predates the
                         // row, and also makes retry after a partial rollback
                         // safe.
-                    } else if (stripRowHeader(
+                    } else if ((insertedRow.empty() && !matchesZeroColumnUndoTuple(
+                                   tbl, currentData, currentLength, rollbackContext.currentTxnId, true)) ||
+                               stripRowHeader(
                                    currentData, currentLength,
                                    tbl.formatVersion, tbl.len()) != insertedRow) {
                         // Never delete a different tuple if a damaged or
@@ -64222,7 +64243,9 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
                 rowUndoOk = false;
             }
             BufferedNullRowBinding nullBinding(tbl, nullColumns);
-            if (insertedRow.empty()) {
+            const bool validImage = tbl.tablename == entry.tableName &&
+                (!insertedRow.empty() || tbl.len() == 0);
+            if (!validImage) {
                 rowUndoOk = false;
             } else if (tbl.hasPrimaryKey()) {
                 BPTree* pkIdx = getPKIndex(
@@ -64238,7 +64261,7 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
             }
             for (const auto& metadata : getIndexMetadata(
                      transactionContext().txnDB, entry.tableName)) {
-                if (insertedRow.empty()) continue;
+                if (!validImage) continue;
                 EvaluatedIndexEntry indexEntry;
                 if (!secondaryIndexEntryFromBuffer(
                         *this, metadata, tbl, insertedRow,
@@ -64256,7 +64279,7 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
                 }
             }
             for (const auto& ci : getCompositeIndexes(transactionContext().txnDB, entry.tableName)) {
-                if (insertedRow.empty()) continue;
+                if (!validImage) continue;
                 EvaluatedIndexEntry indexEntry;
                 if (!compositeIndexEntryFromBuffer(
                         *this, ci, tbl, insertedRow,
@@ -64273,7 +64296,7 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
                 }
             }
             for (const auto& colname : getHashIndexedColumns(transactionContext().txnDB, entry.tableName)) {
-                if (insertedRow.empty()) continue;
+                if (!validImage) continue;
                 size_t colIdx = tbl.len();
                 for (size_t j = 0; j < tbl.len(); ++j) {
                     if (tbl.cols[j].dataName == colname) { colIdx = j; break; }
@@ -64296,7 +64319,7 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
             }
             for (const auto& colname : getBloomIndexedColumns(
                      transactionContext().txnDB, entry.tableName)) {
-                if (insertedRow.empty()) continue;
+                if (!validImage) continue;
                 size_t colIdx = tbl.len();
                 for (size_t j = 0; j < tbl.len(); ++j) {
                     if (tbl.cols[j].dataName == colname) {
@@ -64354,7 +64377,9 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
                     const char* currentData = nullptr;
                     size_t currentLength = 0;
                     if (!page.isValid() ||
-                        !page.read(slotId, currentData, currentLength)) {
+                        !page.read(slotId, currentData, currentLength) ||
+                        (entry.rowData.empty() && !matchesZeroColumnUndoTuple(
+                            tbl, currentData, currentLength, context.currentTxnId, true))) {
                         rowUndoOk = false;
                     } else {
                         const Lsn beforeLsn = walPageImage(

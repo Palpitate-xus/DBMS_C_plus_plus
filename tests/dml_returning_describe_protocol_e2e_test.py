@@ -68,11 +68,54 @@ def verify(w):
             fields=[('d', 23)], tag='SELECT 2')
 
 
+def verify_zero_column_writes(w):
+    # Check both ways of obtaining a zero-column table, including pre-existing rows.
+    w.command('CREATE TABLE empty_rows()', 'CREATE TABLE')
+    w.command('CREATE TABLE removed_column(k int)', 'CREATE TABLE')
+    w.command('INSERT INTO removed_column VALUES(1),(2)', 'INSERT 0 2')
+    w.command('ALTER TABLE removed_column DROP COLUMN k', 'ALTER TABLE')
+    w.command('BEGIN', 'BEGIN', b'T')
+    w.command('INSERT INTO empty_rows SELECT FROM removed_column', 'INSERT 0 2', b'T')
+    w.command('SAVEPOINT before_write', 'SAVEPOINT', b'T')
+    for sql, count, tag in (
+        ('INSERT INTO empty_rows DEFAULT VALUES RETURNING *, 8 AS n', 1, 'INSERT 0 1'),
+        ('DELETE FROM empty_rows RETURNING WITH (OLD AS prior) prior.*, 8 AS n', 3, 'DELETE 3'),
+    ):
+        description = w.exchange(w.parse(sql) + w.packet(b'D', b'S\0') + w.packet(b'S'))
+        assert [k for k, _ in description] == [b'1', b't', b'T', b'Z'], description
+        field = (b'n', 0, 0, 23, 4, -1)
+        assert w.client.row_description_fields(description) == [(*field, 0)]
+        messages = w.exchange(w.bind(result_format=1) + w.describe_portal() +
+                              w.execute() + w.packet(b'S'))
+        assert [k for k, _ in messages] == [b'2', b'T'] + [b'D'] * count + [b'C', b'Z'], messages
+        assert w.client.row_description_fields(messages) == [(*field, 1)]
+        assert w.client.data_row_values(messages) == [[pack('!i', 8)]] * count
+        assert messages[-2:] == [(b'C', tag.encode() + b'\0'), (b'Z', b'T')]
+
+    w.command('ROLLBACK TO before_write', 'ROLLBACK', b'T')
+    w.query('SELECT count(*) FROM empty_rows', rows=[('2',)], ready=b'T')
+    w.command('ROLLBACK', 'ROLLBACK')
+    w.query('SELECT count(*) FROM empty_rows', rows=[('0',)])
+    w.query('INSERT INTO empty_rows DEFAULT VALUES RETURNING empty_rows.*', tag=None, state='42601')
+    w.query('DELETE FROM removed_column RETURNING *', tag=None, state='42601')
+    w.query('INSERT INTO empty_rows DEFAULT VALUES RETURNING 1/0', tag=None, state='22012')
+    w.query('SELECT count(*) FROM empty_rows', rows=[('0',)])
+    w.query('SELECT count(*) FROM removed_column', rows=[('2',)])
+    w.query('INSERT INTO empty_rows SELECT FROM generate_series(1,3) RETURNING 4 AS n',
+            rows=[('4',)] * 3, tag='INSERT 0 3', fields=[('n', 23)])
+    w.command('CREATE TABLE series_rows(i int,n bigint)', 'CREATE TABLE')
+    w.query('INSERT INTO series_rows SELECT v,n FROM generate_series(6,2,-2) '
+            'WITH ORDINALITY AS g(v,n) WHERE n > 1 ORDER BY n RETURNING i,n',
+            rows=[('4', '2'), ('2', '3')], tag='INSERT 0 2', fields=[('i', 23), ('n', 20)])
+
+
 if __name__ == '__main__':
     client = runner.load_protocol_client()
     server = runner.start_ours(client)
     try:
-        verify(Wire(client, server['sock']))
+        wire = Wire(client, server['sock'])
+        verify(wire)
+        verify_zero_column_writes(wire)
     finally:
         runner.stop_ours(server)
     print('[DML RETURNING DESCRIBE] statement, portal, mixed binary formats and effects passed')

@@ -5177,7 +5177,7 @@ ParseResult SQLParser::parseInsert(const std::string& sql) {
     }
 
     // PostgreSQL places the identity override clause between the optional
-    // target-column list and VALUES/SELECT/DEFAULT VALUES.
+    // target-column list and its VALUES or SELECT source.
     if (pos < tokens.size() && toLower(tokens[pos]) == "overriding") {
         ++pos;
         if (pos + 1 >= tokens.size()) {
@@ -5241,6 +5241,11 @@ ParseResult SQLParser::parseInsert(const std::string& sql) {
             break;
         }
     } else if (pos < tokens.size() && toLower(tokens[pos]) == "default") {
+        if (!stmt->columns.empty() || !stmt->override_.empty()) {
+            r.error = "DEFAULT VALUES cannot follow a target column list or OVERRIDING";
+            r.sqlState = "42601";
+            return r;
+        }
         ++pos;
         if (pos < tokens.size() && toLower(tokens[pos]) == "values") {
             ++pos;

@@ -2409,11 +2409,17 @@ public:
         if(!options.oldAliased) add("old",false);
         if(!options.newAliased) add("new",false);
     }
+    QueryRowDescriptor projectReturning(std::vector<SelectItem>& items, const std::vector<Namespace>& scopes) {
+        auto columns = project(items, scopes);
+        if (!items.empty() && columns.empty())
+            throw DbError("42601", "RETURNING must have at least one column");
+        return columns;
+    }
     QueryRowDescriptor returning(std::vector<SelectItem>& items,
         const ReturningOptions& options,const Range& target,std::vector<Namespace> scopes) {
         if (items.empty()) return {};
         addReturningTransitions(options, target, scopes);
-        return project(items,scopes);
+        return projectReturning(items, scopes);
     }
     Range relation(const std::string& source, const std::string& alias, const Ctes& ctes,
                    bool writeTarget = false) {
@@ -3611,7 +3617,7 @@ public:
         if (!items.empty()) addReturningTransitions(options, target, scopes);
         for (size_t i = firstTransition; i < scope.size(); ++i)
             declarationTransitions[scope[i].occurrence] = target.occurrence;
-        auto columns = project(items, scopes);
+        auto columns = projectReturning(items, scopes);
         auto bindings = declarationProjectionBindings(items, scope);
         if(bindings.size()!=columns.size())throw DbError("XX000","RETURNING declaration width differs from original projection");
         declarationBindings[&node]=std::move(bindings);
