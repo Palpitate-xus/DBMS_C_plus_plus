@@ -1693,6 +1693,15 @@ VALUES (1, ARRAY[10, 20]), ('2', ARRAY[30, NULL]), (3, NULL);
 
 用 `COLLATE` 指定文字的比较规则时，同一列里不能同时显式指定两条不同规则。即使这一列包含空值，或查询里没有 `ORDER BY`，冲突也会报错。
 
+<a id="values-functions-and-locking"></a>
+
+`VALUES` 可以加 `FOR READ ONLY`，语句照常返回行。`FOR UPDATE` 和 `FOR SHARE` 等行锁要求报错。要把求和结果写成一行，可以在 `VALUES` 里面加一条独立的 `SELECT`。把 `sum()` 或 `row_number() OVER (...)` 直接写到一行的值里会报错。
+
+```sql
+VALUES (1, '现有库存') FOR READ ONLY;
+VALUES ((SELECT sum(quantity) FROM stock));
+```
+
 <a id="set-collation"></a>
 
 ### 指定合并结果的文字排序规则

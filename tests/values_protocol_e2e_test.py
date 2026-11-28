@@ -65,6 +65,67 @@ def check_bound_values(wire):
         assert frames[-2:] == [(b"C", b"SELECT 3\0"), (b"Z", b"I")], frames
 
 
+def check_values_placement(wire):
+    wire.command("CREATE TABLE value_placement (id int)", "CREATE TABLE")
+    wire.command("INSERT INTO value_placement VALUES (9), (11)", "INSERT 0 2")
+    wire.command("CREATE SCHEMA value_placement_routines", "CREATE SCHEMA")
+    wire.command("CREATE FUNCTION value_placement_routines.sum(n int) RETURNS int "
+                 "LANGUAGE SQL IMMUTABLE AS 'SELECT n+10'", "CREATE FUNCTION")
+
+    for sql, expected, oid in (
+        ("VALUES (value_placement_routines.sum(1))", "11", 23),
+        ("VALUES ((SELECT sum(id) FROM value_placement))", "20", 20),
+        ("VALUES ((SELECT row_number() OVER () FROM value_placement LIMIT 1))", "1", 20),
+        ("VALUES (1) FOR READ ONLY", "1", 23),
+        ("VALUES (1) ORDER BY column1 FOR READ ONLY LIMIT 1", "1", 23),
+    ):
+        wire.query(sql, rows=[(expected,)], fields=[("column1", oid)])
+
+    for sql, state in (
+        ("VALUES (pg_catalog.sum(1))", "42803"),
+        ("VALUES (count(*))", "42803"),
+        ("VALUES (sum(NULL))", "42725"),
+        ("VALUES (sum(true))", "42883"),
+        ("VALUES (GROUPING(1))", "42803"),
+        ("VALUES (GROUPING(missing))", "42703"),
+        ("VALUES (pg_catalog.grouping(1))", "42883"),
+        ("VALUES (sum(1) OVER ())", "42P20"),
+        ("VALUES (row_number() OVER absent_window)", "42P20"),
+        ("VALUES (row_number() OVER (ORDER BY missing))", "42P20"),
+        ("VALUES (row_number(1) OVER ())", "42883"),
+        ("VALUES (abs(1) OVER ())", "42809"),
+        ("VALUES (value_placement_routines.sum(1) OVER ())", "42809"),
+        ("SELECT * FROM (VALUES (sum(1))) AS v", "42803"),
+        ("SELECT * FROM (VALUES (row_number() OVER ())) AS v", "42P20"),
+        ("VALUES (1) FOR UPDATE", "0A000"),
+        ("VALUES (1) FOR NO KEY UPDATE OF missing NOWAIT", "0A000"),
+        ("VALUES (1) FOR SHARE SKIP LOCKED LIMIT 0", "0A000"),
+        ("VALUES (1) FOR KEY SHARE FOR UPDATE", "0A000"),
+        ("VALUES (1) FOR UPDATE OF", "42601"),
+        ("VALUES (1) FOR UPDATE OF missing,", "42601"),
+        ("VALUES (1) FOR SHARE SKIP", "42601"),
+        ("VALUES (1) FOR UPDATE NOWAIT SKIP LOCKED", "42601"),
+        ("VALUES (1) ORDER BY missing FOR UPDATE", "42703"),
+        ("VALUES (missing) FOR UPDATE", "42703"),
+        ("VALUES (1) FOR UPDATE UNION VALUES (2)", "42601"),
+        ("(VALUES (1) FOR UPDATE) UNION VALUES (2)", "0A000"),
+        ("VALUES (1) UNION VALUES (2) FOR SHARE", "0A000"),
+        ("SELECT * FROM (VALUES (1) FOR UPDATE) AS v", "0A000"),
+        ("INSERT INTO value_placement VALUES (1), (sum(1))", "42803"),
+        ("INSERT INTO value_placement VALUES (row_number() OVER ())", "42P20"),
+        ("INSERT INTO value_placement VALUES (GROUPING(1))", "42803"),
+    ):
+        frames = wire.send_statements(sql)
+        assert [kind for kind, _ in frames] == [b"E", b"Z"], (sql, frames)
+        wire.check(sql, frames, tag=None, state=state)
+
+    wire.query("SELECT id FROM value_placement ORDER BY id FOR UPDATE OF value_placement NOWAIT",
+               rows=[("9",), ("11",)], fields=[("id", 23)], tag="SELECT 2")
+    wire.command("INSERT INTO value_placement VALUES ((SELECT sum(id)::int FROM value_placement))", "INSERT 0 1")
+    wire.query("SELECT id FROM value_placement ORDER BY id", rows=[("9",), ("11",), ("20",)],
+               fields=[("id", 23)], tag="SELECT 3")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -183,7 +244,9 @@ def main():
             assert rows == [["9"]], (query, rows)
             assert type_oids == [23], (query, type_oids)
             assert command_tag == "SELECT 1", (query, command_tag)
-        check_bound_values(Wire(client, server["sock"]))
+        wire = Wire(client, server["sock"])
+        check_bound_values(wire)
+        check_values_placement(wire)
         print("[VALUES STRUCTURED PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

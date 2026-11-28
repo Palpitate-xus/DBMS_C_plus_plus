@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · `VALUES` 中的函数和行锁
+
+PostgreSQL 根据表达式在语句中的位置检查聚合、`GROUPING` 和窗口函数。行锁检查位于普通 `VALUES` 的列与排序分析之后。SQLite 允许窗口函数用于 `SELECT` 的结果列和排序。DuckDB 还允许在 `QUALIFY` 中使用窗口函数。 [PostgreSQL 聚合与窗口检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c#L451) · [PostgreSQL 行锁检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L1606) · [SQLite 窗口函数](https://www.sqlite.org/windowfunctions.html) · [DuckDB 窗口函数](https://www.duckdb.org/docs/current/sql/functions/window_functions)
+
+本项目在分析独立查询和插入行时检查真实的函数类型，独立子查询仍按自己的语句分析。`FOR READ ONLY` 按只读语法处理，实际行锁会在分析阶段拒绝。 [测试报告](test-report.md#values-placement-20261128)
+
 ## 2026-11-28 · 直接返回几行数据
 
 PostgreSQL 18.6 在确定 `VALUES` 的列类型后逐列确定共同的文字比较规则。显式规则发生冲突时直接报错。SQLite 把多行 `VALUES` 视为一组通过 `UNION ALL` 合并的表达式，并限制在该语法后直接加 `ORDER BY` 或 `LIMIT`。DuckDB 支持独立运行 `VALUES`、在 `FROM` 中读取，以及用它向表里插入数据。 [PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L1517) · [SQLite VALUES](https://www.sqlite.org/lang_select.html#the_values_clause) · [DuckDB VALUES](https://duckdb.org/docs/stable/sql/query_syntax/values)

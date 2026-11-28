@@ -186,12 +186,17 @@ public:
     const QueryRowDescriptor* setOrderScope = nullptr;
     size_t setCollationDepth = 0;
     std::map<size_t, std::map<std::string, ExpressionCollation>> sourceCollations;
-    // Collect real source occurrences while binding a row-count expression.
-    // Nested queries still resolve their own ranges normally. Validation is
-    // performed after the count's bigint coercion, using occurrence identity.
-    std::vector<std::vector<size_t>*> countReferences;
-    struct CountContext { const Stmt* owner; const char* clause; };
-    std::vector<CountContext> countContexts;
+    // Aggregate placement uses the nearest query level of the bound Vars.
+    // Row counts also use the collected occurrences to reject local Vars.
+    std::vector<std::vector<size_t>*> columnReferences;
+    struct ExpressionContext { const Stmt* owner; const char* clause; };
+    std::vector<ExpressionContext> expressionContexts;
+    struct ExpressionScope {
+        std::vector<ExpressionContext>& contexts;
+        ExpressionScope(std::vector<ExpressionContext>& stack, const Stmt* owner, const char* clause)
+            : contexts(stack) { contexts.push_back({owner,clause}); }
+        ~ExpressionScope() { contexts.pop_back(); }
+    };
     std::map<size_t,std::vector<ParameterExpr*>> metadataParameterNodes;
     std::set<const WindowDef*> boundWindows, bindingWindows;
     std::map<const WindowDef*,const WindowDef*> windowOrderSources;
@@ -200,6 +205,22 @@ public:
     Binder(const std::string& sql, const std::vector<QueryBindingDatum>& values,
            const QueryBindingMetadata& descriptions) : datums(values), metadata(descriptions) {
         result.source = sql;
+    }
+
+    const char* restrictedClause(const Stmt* owner) const {
+        for (auto context = expressionContexts.rbegin(); context != expressionContexts.rend(); ++context)
+            if (context->owner == owner) return context->clause;
+        return nullptr;
+    }
+
+    const Stmt* aggregateOwner(const std::vector<Namespace>& scopes,
+                               const std::vector<size_t>& references) const {
+        for (const auto& scope : scopes) for (const auto& range : scope) {
+            if (std::find(references.begin(), references.end(), range.occurrence) == references.end()) continue;
+            // Ranges and binding occurrences are registered together.
+            return result.sourceRanges.at(range.occurrence).owner;
+        }
+        return statementOwners.empty() ? nullptr : statementOwners.back();
     }
 
     Range registerSource(Range range, const FromItem* source = nullptr) {
@@ -868,7 +889,7 @@ public:
                 if (column->binding->sourceOrdinal < assignmentOuterCount)
                     assignmentOuterReferences.insert(column->binding->sourceOrdinal);
                 noteCatalogValueRead(column->binding->sourceOrdinal, column->binding->typeOid);
-                for(auto* references:countReferences)references->push_back(column->binding->sourceOrdinal);
+                for(auto* references:columnReferences)references->push_back(column->binding->sourceOrdinal);
                 return sourceType;
             }
             if (datum) {
@@ -1420,12 +1441,12 @@ public:
                 return call->resolvedResultType;
             }
             std::vector<size_t> functionReferences;
-            const bool collectReferences=!countContexts.empty();
-            if(collectReferences)countReferences.push_back(&functionReferences);
+            const bool collectReferences=!expressionContexts.empty();
+            if(collectReferences)columnReferences.push_back(&functionReferences);
             struct RestoreFunctionReferences {
                 std::vector<std::vector<size_t>*>& stack;bool active;
                 ~RestoreFunctionReferences(){if(active)stack.pop_back();}
-            } restoreFunctionReferences{countReferences,collectReferences};
+            } restoreFunctionReferences{columnReferences,collectReferences};
             // The legacy parser encodes an in-call ORDER BY as a synthetic
             // unquoted literal argument. It is a call role, not a SQL value.
             // Normalize only these declared numeric-function carriers; other aggregate owners keep
@@ -1558,9 +1579,16 @@ public:
                 }
                 key.enumComparison = enumSortComparison(type, expressionTypeOid(key.expr.get()));
             }
-            window(call->over, scopes);
-            const auto* owner = statementOwners.empty() ? nullptr
-                : dynamic_cast<const SelectStmt*>(statementOwners.back());
+            const auto* statementOwner = statementOwners.empty() ? nullptr : statementOwners.back();
+            const auto* clause = restrictedClause(statementOwner);
+            // For VALUES, resolve the routine's signature before rejecting
+            // OVER. Unused window definitions belong to a later stage.
+            if (!clause || std::string_view(clause) != "VALUES") window(call->over, scopes);
+            const auto* owner = dynamic_cast<const SelectStmt*>(statementOwner);
+            if (collectReferences && call->schema.empty() && grammarOperation == "grouping") {
+                if (const auto* aggregateClause = restrictedClause(aggregateOwner(scopes, functionReferences)))
+                    throw DbError("42803", std::string("grouping operations are not allowed in ") + aggregateClause);
+            }
             if (owner && owner->functionSourceProducer && metadata.aggregateFunction &&
                 metadata.aggregateFunction(call)) {
                 const auto input = call->args.empty() ? first
@@ -1609,27 +1637,11 @@ public:
             if(call->hasOver && !statementOwners.empty() &&
                windowWhereOwner==statementOwners.back())
                 throw DbError("42P20","window functions are not allowed in WHERE");
-            if(!countContexts.empty()) {
-                const Stmt* semanticOwner=statementOwners.empty()?nullptr:statementOwners.back();
-                // Only ranges visible at this actual call can determine an
-                // upper aggregate level. Child-local occurrences collected
-                // below a real subquery are absent from these namespaces.
-                if(metadata.aggregateFunction && metadata.aggregateFunction(call)) {
-                    bool found=false;
-                    for(const auto& scope:scopes) {
-                        for(const auto& range:scope)if(std::find(functionReferences.begin(),functionReferences.end(),range.occurrence)!=functionReferences.end()) {
-                            const auto source=std::find_if(result.sourceRanges.begin(),result.sourceRanges.end(),[&](const auto& value){return value.ordinal==range.occurrence;});
-                            if(source==result.sourceRanges.end())throw DbError("XX000","aggregate reference lost its source owner");
-                            semanticOwner=source->owner;found=true;break;
-                        }
-                        if(found)break;
-                    }
-                    for(const auto& count:countContexts)if(count.owner==semanticOwner)
-                        throw DbError("42803",std::string("aggregate functions are not allowed in ")+count.clause);
-                }
-                if(call->hasOver)for(const auto& count:countContexts)
-                    if(!statementOwners.empty() && count.owner==statementOwners.back())
-                        throw DbError("42P20",std::string("window functions are not allowed in ")+count.clause);
+            if (call->hasOver && clause)
+                throw DbError("42P20", std::string("window functions are not allowed in ") + clause);
+            if (collectReferences && metadata.aggregateFunction && metadata.aggregateFunction(call)) {
+                if (const auto* aggregateClause = restrictedClause(aggregateOwner(scopes, functionReferences)))
+                    throw DbError("42803", std::string("aggregate functions are not allowed in ") + aggregateClause);
             }
             if(call->schema.empty() && (grammarOperation=="coalesce" || grammarOperation=="greatest" || grammarOperation=="least"))
                 for(size_t i=0;i<argumentTypes.size();++i)if(common_type_detail::canonical(argumentTypes[i].first)=="unknown")
@@ -2714,13 +2726,13 @@ public:
         if(!count)return;
         std::vector<size_t> references;
         const auto previousOrder=setOrderScope;setOrderScope=nullptr;
-        countReferences.push_back(&references);countContexts.push_back({owner,clause});
+        ExpressionScope context(expressionContexts, owner, clause);
+        columnReferences.push_back(&references);
         struct Restore {
             std::vector<std::vector<size_t>*>& references;
-            std::vector<CountContext>& contexts;
             const QueryRowDescriptor*& order;const QueryRowDescriptor* previous;
-            ~Restore(){contexts.pop_back();references.pop_back();order=previous;}
-        } restore{countReferences,countContexts,setOrderScope,previousOrder};
+            ~Restore(){references.pop_back();order=previous;}
+        } restore{columnReferences,setOrderScope,previousOrder};
         const auto source=expression(count,scopes);
         const auto base=patternBaseType(source,count.get());
         if(base!="unknown" && base!="smallint" && base!="integer" && base!="bigint" && base!="oid" &&
@@ -2730,6 +2742,29 @@ public:
         if(!scopes.empty())for(const auto& range:scopes.front())
             if(std::find(references.begin(),references.end(),range.occurrence)!=references.end())
                 throw DbError("42P10",std::string("argument of ")+clause+" must not contain variables");
+    }
+    std::vector<std::string> bindValuesRow(std::vector<ExprPtr>& row,
+            const std::vector<Namespace>& scopes, const Stmt* owner, bool allowDefault) {
+        ExpressionScope context(expressionContexts, owner, "VALUES");
+        std::vector<std::string> types;
+        types.reserve(row.size());
+        for (auto& value : row) {
+            const auto* literal = allowDefault ? dynamic_cast<const LiteralExpr*>(value.get()) : nullptr;
+            const bool defaultValue = literal && !literal->preparedSubquery && literal->typeName.empty() &&
+                SQLParser::toLower(literal->value) == "default";
+            types.push_back(defaultValue ? "default" : expression(value, scopes));
+        }
+        return types;
+    }
+    void checkSetLocking(const SelectStmt& select) {
+        if (!select.locking.empty())
+            throw DbError("0A000", "FOR " + select.locking.front().strength +
+                " is not allowed with UNION/INTERSECT/EXCEPT");
+    }
+    QueryRowDescriptor bindSetOperand(Stmt& operand, const std::vector<Namespace>& outer,
+                                     const Ctes& ctes) {
+        if (const auto* select = dynamic_cast<const SelectStmt*>(&operand)) checkSetLocking(*select);
+        return statement(operand, outer, ctes);
     }
     QueryRowDescriptor setColumns(SelectStmt& select,QueryRowDescriptor left,QueryRowDescriptor right,
                                   const std::vector<Namespace>& outer) {
@@ -2858,7 +2893,7 @@ public:
                 auto* recursive = dynamic_cast<SelectStmt*>(cte.query.get());
                 if (cte.recursive && recursive && recursive->setOp != SetOp::None) {
                     // Seed only from the non-recursive term; never execute it.
-                    if(recursive->setOpLhs)columns=statement(*recursive->setOpLhs,cteOuter,ctes);
+                    if(recursive->setOpLhs)columns=bindSetOperand(*recursive->setOpLhs,cteOuter,ctes);
                     else {
                         StmtPtr tail = std::move(recursive->setOpRhs);
                         struct RestoreTail { StmtPtr& slot; StmtPtr& tail; ~RestoreTail(){slot=std::move(tail);} }
@@ -2911,10 +2946,11 @@ public:
         }
         if (auto* select = dynamic_cast<SelectStmt*>(&node)) {
             bindDefinitions(select->ctes);
+            if (select->setOp != SetOp::None) checkSetLocking(*select);
             if (select->setOpLhs) {
-                auto columns = statement(*select->setOpLhs, outer, ctes);
+                auto columns = bindSetOperand(*select->setOpLhs, outer, ctes);
                 if(!select->setOpRhs)throw DbError("42601","set query right operand is missing");
-                return setColumns(*select,std::move(columns),statement(*select->setOpRhs,outer,ctes),outer);
+                return setColumns(*select,std::move(columns),bindSetOperand(*select->setOpRhs,outer,ctes),outer);
             }
             auto scopes = outer;
             scopes.insert(scopes.begin(), from(select->fromClause.get(), outer, ctes));
@@ -2928,8 +2964,7 @@ public:
                 // common type. A late routine/name error cannot be hidden by
                 // premature conversion of an earlier UNKNOWN string.
                 for(auto& row:select->valuesRows) {
-                    std::vector<std::string> types;
-                    for(auto& value:row)types.push_back(expression(value,scopes));
+                    auto types = bindValuesRow(row, scopes, select, false);
                     if(row.size()!=width)throw DbError("42601","VALUES lists must all be the same length");
                     inputs.push_back(std::move(types));
                 }
@@ -3087,12 +3122,14 @@ public:
                 bindRowCount(select->offsetExpr,"OFFSET",orderScopes,select);
                 bindRowCount(select->limitExpr,"LIMIT",orderScopes,select);
             }
+            if (select->command == SqlCommand::Values && !select->locking.empty())
+                throw DbError("0A000", "FOR " + select->locking.front().strength + " cannot be applied to VALUES");
             if(!setBody && select->fetchFirst && select->withTies && !select->limit && !select->signedFetchCount && !select->limitExpr)
                 throw DbError("2201W","row count cannot be null in FETCH FIRST ... WITH TIES clause");
             if(select->command!=SqlCommand::Values)
                 for (auto& row : select->valuesRows) for (auto& value : row) expression(value, scopes);
             if (select->setOpRhs)
-                return setColumns(*select,std::move(columns),statement(*select->setOpRhs,outer,ctes),outer);
+                return setColumns(*select,std::move(columns),bindSetOperand(*select->setOpRhs,outer,ctes),outer);
             return columns;
         }
         if (auto* insert = dynamic_cast<InsertStmt*>(&node)) {
@@ -3114,13 +3151,7 @@ public:
                     throw DbError("42601", "INSERT target column count does not match expressions");
             };
             for (auto& row : insert->values) {
-                std::vector<std::string> types;
-                for (auto& value : row) {
-                    const auto* literal = dynamic_cast<const LiteralExpr*>(value.get());
-                    const bool defaultValue = literal && !literal->preparedSubquery && literal->typeName.empty() &&
-                        SQLParser::toLower(literal->value) == "default";
-                    types.push_back(defaultValue ? "default" : expression(value, outer));
-                }
+                const auto types = bindValuesRow(row, outer, insert, true);
                 // Expression transformation (unknown names and typed input
                 // literals) precedes target-width validation. Contextual
                 // conversion of a bare unknown string follows that check.

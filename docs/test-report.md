@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="values-placement-20261128"></a>
+## 2026-11-28 · `VALUES` 中的函数和行锁
+
+同一组 53 条对照包含行值、响应类型序列、错误代码、命令结果与事务状态。旧版匹配 PostgreSQL 18.6 的有 23 条，新版有 49 条，原先匹配的用例全部继续匹配。覆盖独立 `VALUES`、`FROM` 中的 `VALUES`、多行 `INSERT`、同名普通函数、独立子查询、四种行锁及残缺语法。新旧程序在已有的 1,428、1,239 和 1,549 项冻结对照中各有同样的 45 项差异，两个 `VALUES` 原生测试分别通过 860 和 64 项。 [协议回归](../tests/values_protocol_e2e_test.py)
+
+另外通过了普通表行锁、窗口函数识别和集合查询的相关协议测试。CTE 窗口的 747 项既有对照在新旧程序上均留下相同的 29 项差异。 [普通表行锁](../tests/for_update_insert_gap_protocol_e2e_test.py) · [窗口函数识别](../tests/window_routine_identity_protocol_e2e_test.py) · [CTE 窗口](../tests/cte_window_owner_protocol_e2e_test.py)
+
+从旧版写入的表和序列开始，新版提交一条插入，再在未提交的更新之后尝试写入含非法聚合或窗口函数的多行 `INSERT`。该语句报错后，事务进入失败状态。对 ext4 和 tmpfs 各做两次强制退出，由新旧程序各恢复一次。四次均读回 9,000 字节文字、空值和已提交的空字符串，未提交的更新与插入均未留下，序列的下一值仍为 1。
+
+仍有四条对照差异。`VALUES` 子查询引用外层列的聚合还缺少相应执行支持，直接用聚合或窗口函数作为 `VALUES` 的排序表达式仍会产生不同错误。括号内集合分支的行锁错误代码已匹配，返回的消息末尾可能带本项目的 SQLSTATE 注记。 [性能报告](performance-report-2026-10-30.md#values-placement-cost-20261128)
+
 <a id="standalone-values-20261128"></a>
 ## 2026-11-28 · 直接返回几行数据
 
@@ -11,7 +22,7 @@
 
 用旧版创建排序规则和表，新版打开后写入已提交数据，再在未提交的更新之后执行一条有规则冲突的 `VALUES`。客户端收到 `42P21`，同一事务的下一条查询收到 `25P02`。随后强制退出，在 ext4 与 tmpfs 上各用新旧程序分别恢复。四组均读回已提交数据和规则，记录包括空值、空字符串、9,000 字节文字及 `9007199254740993`，未提交的更新均已撤销。
 
-`VALUES (sum(1))` 和 `VALUES (row_number() OVER ())` 仍返回 `42883`，PostgreSQL 分别返回 `42803` 和 `42P20`。`VALUES (1) FOR UPDATE` 仍返回 `42601`，PostgreSQL 返回 `0A000`。 [性能报告](performance-report-2026-10-30.md#standalone-values-cost-20261128)
+该轮构建中，聚合、窗口函数和行锁的错误代码仍有差异，后续已处理其中的直接误用。 [后续协议复核](#values-placement-20261128) · [性能报告](performance-report-2026-10-30.md#standalone-values-cost-20261128)
 
 <a id="text-sort-comparison-20261128"></a>
 ## 2026-11-28 · 按名称排序少做重复工作

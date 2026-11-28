@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 检查 `VALUES` 的函数和行锁
+
+独立 `VALUES`、作为查询来源的 `VALUES` 及直接 `INSERT ... VALUES` 经过表达式位置检查。`FOR READ ONLY` 可以正常返回数据，行锁误用会报错。引用外层列的聚合以及 `VALUES ... ORDER BY` 中的聚合和窗口函数还存在差异。 [测试报告](test-report.md#values-placement-20261128)
+
 ## 2026-11-28 · 独立查询直接返回多行数据
 
 独立 `VALUES` 与带排序或行数限制的写法共用列类型分析和执行路径。已核对数组返回、共同类型转换、文字规则冲突和强制退出恢复。通用类型转换、文字规则和错误行为仍有未覆盖的情况。 [使用手册](MANUAL.md#standalone-values) · [测试报告](test-report.md#standalone-values-20261128)

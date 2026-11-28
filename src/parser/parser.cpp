@@ -4329,6 +4329,7 @@ static std::string parseQueryRootClauses(const std::vector<std::string>& tokens,
     bool sawLimit = statement.limit.has_value() || statement.signedFetchCount.has_value() ||
         statement.signedLimitCount.has_value() || statement.limitExpr;
     bool sawOffset = statement.offset.has_value() || statement.signedOffsetCount.has_value() || statement.offsetExpr;
+    bool readOnly = false;
     while (pos < tokens.size()) {
         const auto clause = word(pos);
         if (clause == "limit") {
@@ -4390,6 +4391,45 @@ static std::string parseQueryRootClauses(const std::vector<std::string>& tokens,
             if (word(pos) == "only") ++pos;
             else if (word(pos) == "with" && word(pos + 1) == "ties") { statement.withTies = true; pos += 2; }
             else return "FETCH requires ONLY or WITH TIES";
+        } else if (clause == "for" &&
+                   (statement.command == SqlCommand::Values || statement.setOp != SetOp::None)) {
+            ++pos;
+            if (readOnly) return "FOR READ ONLY cannot be combined with a locking clause";
+            if (word(pos) == "read" && word(pos + 1) == "only") {
+                if (!statement.locking.empty()) return "FOR READ ONLY cannot be combined with a locking clause";
+                pos += 2;
+                readOnly = true;
+                continue;
+            }
+            SelectStmt::LockClause lock;
+            if (word(pos) == "update") { lock.strength = "UPDATE"; ++pos; }
+            else if (word(pos) == "share") { lock.strength = "SHARE"; ++pos; }
+            else if (word(pos) == "no" && word(pos + 1) == "key" && word(pos + 2) == "update") {
+                lock.strength = "NO KEY UPDATE";
+                pos += 3;
+            } else if (word(pos) == "key" && word(pos + 1) == "share") {
+                lock.strength = "KEY SHARE";
+                pos += 2;
+            } else return "invalid FOR locking strength";
+            if (word(pos) == "of") {
+                do {
+                    ++pos;
+                    std::string name;
+                    const auto first = word(pos);
+                    if (first == "for" || first == "limit" || first == "offset" || first == "fetch" ||
+                        first == "order" || first == "select" || first == "where" ||
+                        !parseQualifiedIdentifier(tokens, pos, name))
+                        return "FOR locking OF requires a relation name";
+                    lock.tables.push_back(std::move(name));
+                } while (pos < tokens.size() && tokens[pos] == ",");
+            }
+            if (word(pos) == "nowait") { lock.noWait = true; ++pos; }
+            else if (word(pos) == "skip") {
+                if (word(pos + 1) != "locked") return "SKIP requires LOCKED";
+                lock.skipLocked = true;
+                pos += 2;
+            }
+            statement.locking.push_back(std::move(lock));
         } else break;
     }
     while (pos < tokens.size() && tokens[pos] == ";") ++pos;
