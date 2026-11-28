@@ -1,29 +1,29 @@
 # DBMS C++
 
-用 C++ 编写的数据库，可通过 `psql` 连接，用 SQL 建表、查询和修改数据。
+一个用 C++ 编写的 SQL 数据库。用 `psql` 连接后，就可以建表、写入和查询数据。
 
 [快速开始](docs/MANUAL.md#1-快速开始) · [文档目录](docs/README.md)
 
 ## 最近更新
 
 <details>
-<summary>按编号修改数据时少读无关记录</summary>
+<summary>按编号批量修改或删除时少读无关记录</summary>
 
-例如，带有 `WITH` 的订单更新也能按编号范围找到要改的行。
-
-</details>
-
-<details>
-<summary>可以分别查看总耗时和每步耗时</summary>
-
-例如，查订单时可以只看总耗时和行数。
+例如，先算出要增加的数量，再修改 21 到 28 号订单时，数据库可以直接找到这个范围内的记录。
 
 </details>
 
 <details>
-<summary>只看查询行数时可以省去计时</summary>
+<summary>可以单独查看查询总耗时</summary>
 
-例如，筛选订单时，可以只看每一步还剩多少行。
+查订单时，可以只看整条查询花了多久，并保留各步骤的行数。
+
+</details>
+
+<details>
+<summary>关掉计时也能查看查询行数</summary>
+
+例如，查未发货的订单时，关掉计时后仍能看到每一步处理了多少行。
 
 </details>
 
