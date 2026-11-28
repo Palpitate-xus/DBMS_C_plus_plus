@@ -8,7 +8,7 @@ namespace dbms::composite_key_lookup {
 std::map<std::string, std::string> compactValues(
     const TableSchema& table, const std::vector<StorageEngine::Condition>& conditions);
 
-// Storage predicates for a target-only, fully bound equality conjunction.
+// Storage predicates for a complete target key that safely rejects other rows.
 // The original bound WHERE still owns qualification and locked-row rechecks.
 std::map<std::string, std::string> boundMutationValues(
     const TableSchema& table, const Expr* predicate, size_t target,

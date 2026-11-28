@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 按主键找到订单，再检查状态
+
+更新或删除时，可以按完整的复合主键查找记录，再检查状态等条件。受支持的简单条件写在主键条件前后都可以。订单在等待锁时变了状态，写入前会用最新可见的记录重新核对。 [用法](MANUAL.md#write-by-primary-key) · [测试报告](test-report.md#composite-mutation-filter-20261128) · [性能报告](performance-report-2026-10-30.md#composite-mutation-filter-cost-20261128)
+
 ## 2026-11-28 · 按主键定位更多更新和删除
 
 带 `WITH` 的主语句可按整数主键范围缩小候选。SQL `EXECUTE` 的复合主键等值更新和删除也可通过索引定位，每次按实际参数核对完整条件。 [用法](MANUAL.md#write-by-primary-key) · [测试报告](test-report.md#bound-mutation-key-20261128) · [性能报告](performance-report-2026-10-30.md#bound-mutation-key-cost-20261128)

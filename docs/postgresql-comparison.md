@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 按完整主键定位后检查其他条件
+
+PostgreSQL 可把主键等值条件交给索引扫描，额外的状态条件作为扫描的过滤条件。在 SQLite 3.51.1 上，两种条件书写顺序的更新和删除都用到了复合主键索引。DuckDB 的 ART 可以为多列约束维护索引，ART 索引扫描目前只适用于符合条件的单列索引。 [PostgreSQL 计划说明](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html) · [DuckDB 索引扫描](https://duckdb.org/docs/2.0/guides/performance/indexing#art-index-scans)
+
+本项目可以直接按完整主键找候选，再执行原来的 `WHERE`。状态等可确认无副作用的简单条件可以写在主键判断之前。前面的条件可能调用函数或报错时，仍按原顺序处理。 [测试报告](test-report.md#composite-mutation-filter-20261128)
+
 ## 2026-11-28 · 多种写入方式共用主键定位
 
 PostgreSQL 的 `ModifyTable` 从下层计划取得候选行，再按写入语义处理。带写入的 `WITH` 共享语句快照。SQLite 允许由索引的连续前导列限制搜索。DuckDB 的 ART 索引用于很小范围的查找和维护主键约束。 [PostgreSQL 写入执行](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/executor/nodeModifyTable.c) · [PostgreSQL WITH](https://www.postgresql.org/docs/18/queries-with.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html) · [DuckDB 索引](https://duckdb.org/docs/2.0/sql/indexes)

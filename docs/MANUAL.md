@@ -1431,6 +1431,13 @@ RETURNING id, quantity;
 
 通过 SQL `PREPARE` 和 `EXECUTE` 修改具有复合主键的表时，受支持的完整主键等值条件也能用索引定位。数据库仍按本次传入的值核对条件，旧快照等情形会读表核对记录。 [测试报告](test-report.md#bound-mutation-key-20261128)
 
+如果订单表的主键由 `shop` 和 `id` 组成，数据库可以按这两列找到订单，再核对状态。像 `status = 'pending'` 这样的简单条件写在主键条件前后都可以。用 `DELETE` 删除时也支持这种写法。 [测试报告](test-report.md#composite-mutation-filter-20261128)
+
+```sql
+UPDATE orders SET status = 'shipped'
+WHERE shop = 'north' AND id = 42 AND status = 'pending';
+```
+
 更新普通表时，已经单独存放的大字段只要内容完全相同，新旧记录就可以共用原来的值。例如给文章增加一次阅读量时，数据库可以保留已经保存的正文。SQL 写法和事务行为与一般更新相同。 [测试报告](test-report.md#toast-update-reuse-20261127)
 
 对普通表执行 `UPDATE articles SET views = views + 1 WHERE id = 42 RETURNING views` 时，如果语句和表的约束都无需读正文，数据库可以直接沿用已经存放的大段 `text`。使用 `RETURNING body` 时会正常读取正文。CHECK、外键、生成列、触发器和逻辑复制仍能获取它们需要的完整数据。 [测试报告](test-report.md#projected-update-toast-20261127) · [性能报告](performance-report-2026-10-30.md#projected-update-toast-cost-20261127)

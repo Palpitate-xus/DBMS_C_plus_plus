@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 use complete composite primary keys for updates and deletes with additional filters",
+      "gap_ids": ["DML-01"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/executor/CompositeKeyLookup.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/composite_primary_mutation_protocol_e2e_test.py", "tests/composite_primary_lookup_protocol_e2e_test.py", "tests/primary_key_range_mutation_protocol_e2e_test.py", "tests/prepared_dml_plan_test.cpp"],
+      "verification": [
+        "Verify actual index accesses for complete keys with status filters, including harmless conditions before the key and unsafe conditions with observable errors.",
+        "Check result types and protocol state, NULL and volatile evaluation, prepared inputs, row-lock rechecks, old snapshots, and old and new crash recovery readers.",
+        "Compare 1,152 requests on ext4 and tmpfs with two baseline instances and PostgreSQL 18.6. Record both slower and faster key-only controls."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 reuse complete primary key candidates for WITH and bound mutation inputs",
       "gap_ids": ["DML-01"],
       "status": "partial",

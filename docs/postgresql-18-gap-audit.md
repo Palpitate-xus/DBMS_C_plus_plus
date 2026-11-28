@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 带附加条件的复合主键更新和删除
+
+按完整主键查找的更新和删除，可以在索引定位后检查状态等条件。可证明无副作用的简单条件可以写在主键比较之前。锁后仍检查完整条件。条件求值次序、NULL、旧快照及回滚恢复均有专项覆盖。`DML-01` 保持部分实现。 [测试报告](test-report.md#composite-mutation-filter-20261128) · [性能报告](performance-report-2026-10-30.md#composite-mutation-filter-cost-20261128)
+
 ## 2026-11-28 · 结构化更新和删除复用主键筛选
 
 受测的带 `WITH` 主语句、复合主键参数化写入和更新分析共用已有的候选行筛选。核对了真正读取的候选数量、完整条件、并发、回滚与恢复。`DML-01` 保持部分实现。 [测试报告](test-report.md#bound-mutation-key-20261128) · [性能报告](performance-report-2026-10-30.md#bound-mutation-key-cost-20261128)

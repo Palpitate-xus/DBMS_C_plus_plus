@@ -3688,10 +3688,12 @@ static size_t collectCompositePredicates(const TableSchema& schema, const std::v
         const Expr* predicate, std::optional<size_t> range,
         std::map<size_t, CompositeEqualityInput>& matches,
         std::vector<CompositeSuffixBound>* bounds = nullptr,
-        std::optional<size_t> suffix = {}, std::vector<const Expr*>* residual = nullptr) {
+        std::optional<size_t> suffix = {}, std::vector<const Expr*>* residual = nullptr,
+        bool stopAtCompleteKey = false) {
     std::vector<const Expr*> terms{predicate};
     size_t conjuncts = 0;
     while (!terms.empty()) {
+        if (stopAtCompleteKey && matches.size() == columns.size()) break;
         const auto* term = terms.back();
         const auto* binary = dynamic_cast<const BinaryOpExpr*>(term);
         terms.pop_back();
@@ -3907,7 +3909,7 @@ static std::optional<StoredPredicate> bindIntegerDisjunction(const BinaryOpExpr&
 
 // Only total, row-local predicates may reject a row before materialization.
 // Keep the ordinary WHERE above the source for expressions and fallback.
-static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine& engine,
+static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine* engine,
         const std::string& database, const TableSchema& schema, size_t source,
         const std::vector<const Expr*>& residual, const PreparedQuery* query = nullptr) {
     using Input = StoredPredicate::Input;
@@ -3932,7 +3934,7 @@ static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine& engin
         if (const auto* column = boundStoredIntegerIdentity(operand, schema, source))
             return {column, Input::Integer};
         const auto* call = dynamic_cast<const FunctionCallExpr*>(operand);
-        if (!call || call->args.size() != 1 || call->identitySequenceOid ||
+        if (!engine || !call || call->args.size() != 1 || call->identitySequenceOid ||
             call->sqlValue != FunctionCallExpr::SqlValue::None) return {};
         CatalogManager::QualifiedName name;
         if (!CatalogManager::parseQualifiedName(call->funcName, name, true) || name.name != "length") return {};
@@ -3942,7 +3944,7 @@ static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine& engin
             evaluator.emplace();
             evaluator->setCurrentDB(database);
         }
-        if (evaluator->strictStringResultType(call, &engine) != "integer") return {};
+        if (evaluator->strictStringResultType(call, engine) != "integer") return {};
         return {column, Input::TextLength};
     };
     const auto integerWidth = [](const std::string& declaredType) {
@@ -4065,7 +4067,7 @@ static std::optional<StoredPredicates> bindStoredWhere(StorageEngine& engine, co
         terms.push_back(binary->right.get());
         terms.push_back(binary->left.get());
     }
-    return bindStoredPredicates(engine, database, schema, source, clauses, query);
+    return bindStoredPredicates(&engine, database, schema, source, clauses, query);
 }
 
 class StoredFilterScanOp final : public Operator {
@@ -4206,7 +4208,7 @@ static OpPtr preparedCompositePrimarySource(StorageEngine* engine, const std::st
             };
             if (directPageOrder(*query, select) &&
                 std::all_of(select.selectList.begin(), select.selectList.end(), plainOutput)) {
-                if (auto filter = bindStoredPredicates(*engine, database, schema, range->ordinal, residual)) {
+                if (auto filter = bindStoredPredicates(engine, database, schema, range->ordinal, residual)) {
                     order->fetchCount = *select.limit + select.offset.value_or(0);
                     order->filter = std::move(*filter);
                 }
@@ -14130,10 +14132,22 @@ std::map<std::string, std::string> composite_key_lookup::boundMutationValues(
     const auto columns = compositePrimaryColumns(table);
     if (columns.empty() || !predicate) return {};
     std::map<size_t, CompositeEqualityInput> matches;
-    // Use only a complete conjunction of key comparisons. Parameter sites
-    // admitted by the collector refer to frozen inputs of this statement.
-    const auto count = collectCompositePredicates(table, columns, predicate, target, matches);
-    if (count != columns.size() || matches.size() != columns.size()) return {};
+    // An unrelated row must hit a false key comparison before any predicate
+    // that can have effects. Nullable keys can evaluate to UNKNOWN instead,
+    // and virtual columns can execute expressions while preparing a row.
+    const bool allowResidual = std::all_of(columns.begin(), columns.end(), [&](size_t index) {
+        return index < table.len() && !table.cols[index].isNull;
+    }) && std::none_of(table.cols.begin(), table.cols.end(), [](const Column& column) {
+        return column.generatedKind == 'v';
+    });
+    std::vector<const Expr*> preceding;
+    const auto count = collectCompositePredicates(table, columns, predicate, target, matches,
+        nullptr, {}, allowResidual ? &preceding : nullptr, allowResidual);
+    if (matches.size() != columns.size() || (!allowResidual && count != columns.size())) return {};
+
+    // Reuse the stored-predicate proof for any conditions before the last
+    // key equality. No engine is passed, so routine operands are excluded.
+    if (!preceding.empty() && !bindStoredPredicates(nullptr, {}, table, target, preceding, query)) return {};
     std::map<std::string, std::string> values;
     for (const auto& [ordinal, input] : matches) {
         auto value = compositeInputValue(input, query);

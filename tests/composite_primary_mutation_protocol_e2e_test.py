@@ -74,7 +74,7 @@ def main():
             values = ','.join(f"('shop-{i:06}',{i},'ordinary')" for i in range(start, start + 32))
             sql(first, f'INSERT INTO {table} VALUES ' + values, 'INSERT 0 32')
         sql(first, f"INSERT INTO {table} VALUES ('{prefix}',1,NULL),('{prefix}',2,'two'),"
-            "('',4,'empty'),('O''Brien',5,'quoted')", 'INSERT 0 4')
+            "('',4,'empty'),('O''Brien',5,'quoted'),('nullable',7,NULL)", 'INSERT 0 5')
         sql(first, f'REINDEX TABLE {table}', 'REINDEX')
         update = f'UPDATE {table}'
         delete = f'DELETE FROM {table}'
@@ -85,8 +85,43 @@ def main():
                                  'UPDATE 0'), 0)
         check_access(lambda: sql(first, update+" SET note='quote kept'"+where(5, "O''Brien")+
                                  ' RETURNING note', 'UPDATE 1', rows=[['quote kept']]), 1)
+
+        check_access(lambda: sql(first, update+" SET note='checked'"+where(5, "O''Brien")+
+                                 " AND note='quote kept' RETURNING note", 'UPDATE 1', rows=[['checked']]), 1)
+        check_access(lambda: sql(first, delete+where(5, "O''Brien")+" AND note='closed' RETURNING note",
+                                 'DELETE 0', rows=[]), 1)
+        check_access(lambda: sql(first, update+" SET note='checked' WHERE note='checked' "
+                                 "AND shop='O''Brien' AND ord=5 RETURNING note",
+                                 'UPDATE 1', rows=[['checked']]), 1)
+        check_access(lambda: sql(first, delete+" WHERE note IS NULL AND shop='O''Brien' AND ord=5 RETURNING note",
+                                 'DELETE 0', rows=[]), 1)
+        check_access(lambda: sql(first, 'WITH seed AS (SELECT 1) '+update+
+                                 " SET note='checked'"+where(5, "O''Brien")+
+                                 ' AND note IS NOT NULL RETURNING note', 'UPDATE 1', rows=[['checked']]), 1)
+        check_access(lambda: sql(first, delete+where(5, 'absent')+" AND 1/(ord-5)>0",
+                                 'DELETE 0'), 0)
+        sql(first, delete+where(5, "O''Brien")+" AND 1/(ord-5)>0", None, state='22012')
+        before = stats(table)
+        sql(first, delete+f" WHERE shop='{prefix}' AND 1/(ord-2)>0 AND ord=1", None, state='22012')
+        assert stats(table)[2] == before[2]
+        sql(first, update+" SET note='checked'"+where(5, "O''Brien")+
+            " AND note='checked' OR shop='' AND ord=4", 'UPDATE 2')
+        sql(first, update+" SET note='empty'"+where(4, ''), 'UPDATE 1')
+
+        sql(first, "CREATE SEQUENCE composite_filter_calls", 'CREATE SEQUENCE')
+        sql(first, "SELECT nextval('composite_filter_calls')", 'SELECT 1', rows=[['1']])
+        effect = " AND nextval('composite_filter_calls')>0"
+        check_access(lambda: sql(first, update+" SET note='checked'"+where(5, 'absent')+effect,
+                                 'UPDATE 0'), 0)
+        check_access(lambda: sql(first, update+" SET note='checked' WHERE note='checked' "
+                                 "AND (shop='O''Brien' AND ord=5"+effect+")",
+                                 'UPDATE 1'), 1)
+        check_access(lambda: sql(first, delete+" WHERE note='open' AND shop='nullable' AND ord=7"+
+                                 effect+' RETURNING note', 'DELETE 0', rows=[]), 1)
+        sql(first, "SELECT currval('composite_filter_calls')", 'SELECT 1', rows=[['3']])
+
         sql(first, f"PREPARE point_update(text,int) AS {update} SET note='sql execute' "
-            "WHERE $2=ord AND shop=$1 RETURNING note", "PREPARE")
+            "WHERE $2=ord AND (note IS NOT NULL AND shop=$1) RETURNING note", "PREPARE")
         check_access(lambda: sql(first, "EXECUTE point_update('O''Brien',5)", "UPDATE 1",
                                  rows=[['sql execute']]), 1)
         sql(first, "EXECUTE point_update(NULL,5)", "UPDATE 0", rows=[])
@@ -105,7 +140,7 @@ def main():
 
         check_access(explained_update, 1)
         sql(first, f"SELECT note FROM {table}" + where(5, "O''Brien"), "SELECT 1", rows=[['analyzed']])
-        prepare(b'write_order', update+" SET note='binary' WHERE shop=$1 AND ord=$2 RETURNING note")
+        prepare(b'write_order', update+" SET note='binary' WHERE shop=$1 AND ord=$2 AND note='two' RETURNING note")
         prepare(b'remove_order', delete+" WHERE ord=$2 AND shop=$1 RETURNING note")
         check_access(lambda: observe(bind(b'write_order', prefix, 2), 'UPDATE 1', rows=[['binary']]), 1)
         check_access(lambda: observe(bind(b'remove_order', '', 4), 'DELETE 1', rows=[['empty']]), 1)
@@ -135,12 +170,20 @@ def main():
         sql(second, 'ROLLBACK', 'ROLLBACK')
         sql(first, 'SELECT note FROM '+table+where(3), 'SELECT 1', rows=[['last']])
 
+        sql(first, 'BEGIN', 'BEGIN', ready=b'T')
+        sql(first, update+" SET note='new status'"+where(3), 'UPDATE 1', ready=b'T')
+        overlap(delete+where(3)+" AND note='last' RETURNING note")
+        sql(first, 'COMMIT', 'COMMIT')
+        observe(client.read_until_ready(second), 'DELETE 0', rows=[], ready=b'T')
+        sql(second, 'COMMIT', 'COMMIT')
+        sql(first, 'SELECT note FROM '+table+where(3), 'SELECT 1', rows=[['new status']])
+
         sql(first, 'CREATE TABLE wire_compound_separator ("Shop code" text, "Order no" text, '
             'note text, PRIMARY KEY("Shop code","Order no"))', 'CREATE TABLE')
         sql(first, "INSERT INTO wire_compound_separator VALUES "
             "('a','b' || chr(1) || 'c','first'),('a' || chr(1) || 'b','c','second')", 'INSERT 0 2')
         collision = '''DELETE FROM wire_compound_separator WHERE "Shop code"='a' ''' \
-            '''AND "Order no"='b\x01c' RETURNING note'''
+            '''AND "Order no"='b\x01c' AND note='first' RETURNING note'''
         check_access(lambda: sql(first, collision, 'DELETE 1', rows=[['first']]),
                      1, relation='wire_compound_separator')
         sql(first, 'SELECT note FROM wire_compound_separator', 'SELECT 1', rows=[['second']])
