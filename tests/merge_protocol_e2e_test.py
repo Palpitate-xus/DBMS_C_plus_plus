@@ -1098,6 +1098,48 @@ def check_secondary_index_targets(runner, client, writer, waiter, *, reference=F
           scans=(0,0), tag="MERGE 1", rows=[("11",)], names=("n",), types=(23,))
 
 
+def check_heap_key_filter(runner, client, sock, *, reference=False):
+    check = checked_queries(runner, client, sock)
+    table = "merge_heap_filter_target"
+    long_note = "".join(Random(37).choices("abcdefghijklmnopqrstuvwxyz0123456789", k=9000))
+    check(f"CREATE TABLE {table}(note text,i smallint,k bigint,n int CHECK(n>=0))", tag="CREATE TABLE")
+    check(f"INSERT INTO {table} VALUES ('{long_note}',1,9007199254740993,10),"
+          "('',2,9007199254740993,20),('NULL',3,9007199254740992,30),(NULL,4,NULL,40),"
+          "(NULL,5,'-9223372036854775808'::bigint,50)", tag="INSERT 0 5")
+    prefix = f"MERGE INTO {table} t USING "
+    suffix = " RETURNING t.i,t.k,old.n AS before,t.n,t.note,s.delta"
+    result = dict(names=("i","k","before","n","note","delta"), types=(21,20,23,23,25,23))
+    check(prefix + "(VALUES(9007199254740993,7),('-9223372036854775808'::bigint,3)) s(k,delta) "
+          "ON s.k=t.k WHEN MATCHED THEN UPDATE SET n=t.n+s.delta" + suffix, tag="MERGE 3",
+          rows=[("1","9007199254740993","10","17",long_note,"7"),
+                ("2","9007199254740993","20","27","","7"),
+                ("5","-9223372036854775808","50","53",None,"3")], **result)
+    check(prefix + "(VALUES(9007199254740993),(9007199254740993)) s(k) "
+          "ON t.k=s.k WHEN MATCHED THEN UPDATE SET n=n+1", state="21000")
+    check(prefix + "(VALUES(9007199254740993),(9007199254740992)) s(k) ON t.k=s.k "
+          "WHEN MATCHED AND t.i=3 THEN UPDATE SET n=-1 WHEN MATCHED THEN UPDATE SET n=n+1", state="23514")
+    check(prefix + "(VALUES(9007199254740993,1)) s(k,delta) ON t.k=s.k AND t.n>=20 "
+          "WHEN MATCHED THEN UPDATE SET n=t.n+s.delta" + suffix, tag="MERGE 1",
+          rows=[("2","9007199254740993","27","28","","1")], **result)
+    check(prefix + "(VALUES(NULL::bigint,9)) s(k,delta) ON t.k=s.k WHEN MATCHED THEN DELETE "
+          "WHEN NOT MATCHED THEN INSERT VALUES('',6,s.k,s.delta)" + suffix, tag="MERGE 1",
+          rows=[("6",None,None,"9","","9")], **result)
+    check(prefix + "(VALUES(0)) s(k) ON t.k=s.k WHEN NOT MATCHED BY SOURCE AND t.i=3 THEN DELETE "
+          "RETURNING old.i,old.note", rows=[("3","NULL")], names=("i","note"), types=(21,25), tag="MERGE 1")
+    check(prefix + "(SELECT 0 AS k WHERE false) s ON t.k=s.k WHEN NOT MATCHED THEN INSERT VALUES('',7,s.k,0)",
+          tag="MERGE 0")
+    check(f"SELECT i,n,note FROM {table}", tag="SELECT 5", names=("i","n","note"), types=(21,23,25),
+          rows=[("1","17",long_note),("2","28",""),("4","40",None),("5","53",None),("6","9","")])
+
+    # The product's AND evaluation visits NULL target keys as well as equal
+    # keys. Assert the same call order and count through the prefilter.
+    if not reference:
+        check("CREATE SEQUENCE merge_heap_filter_calls", tag="CREATE SEQUENCE")
+        check(prefix + "(VALUES(9007199254740993)) s(k) ON t.k=s.k AND nextval('merge_heap_filter_calls')>0 "
+              "WHEN MATCHED THEN UPDATE SET n=n+1", tag="MERGE 2")
+        check("SELECT nextval('merge_heap_filter_calls') AS calls", rows=[("5",)], names=("calls",), types=(20,), tag="SELECT 1")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -1250,6 +1292,7 @@ def main():
         check_update_defaults(runner, client, sock)
         check_row_assignments(runner, client, sock)
         check_query_assignments(runner, client, sock)
+        check_heap_key_filter(runner, client, sock)
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as waiter:
             client.startup(waiter, "alice", "info")
             check_concurrent_actions(runner, client, sock, waiter)

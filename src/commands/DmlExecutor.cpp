@@ -29,6 +29,7 @@
 #include "executor/CompositeKeyLookup.h"
 #include "parser/parser.h"
 #include "permissions.h"
+#include "storage/StoredIntegerField.h"
 #include "types/numeric.h"
 #include "utils/interval.h"
 #include "utils/interval_type.h"
@@ -2415,16 +2416,35 @@ RowContext updateFromContext(const std::map<std::string, std::string>& targetVal
                                      {source}, rows,currentDB,true,targetGeneration);
 }
 
+struct MergeHeapKeyFilter {
+    StoredIntegerField field;
+    size_t column;
+    const std::vector<int64_t>& keys;
+    bool keepNulls;
+};
+
 bool collectTableRows(const std::string& currentDB, const std::string& tableName,
                       const TableSchema& table, const std::string& command,
                       std::vector<std::map<std::string, std::string>>& rows,
                       std::vector<ReturningSourceRow>* returningRows=nullptr,
                       const DatumMetadataContext* metadata=nullptr,
                       const std::set<size_t>* returningColumns=nullptr,
-                      std::vector<int64_t>* rowIds=nullptr) {
+                      std::vector<int64_t>* rowIds=nullptr,
+                      const MergeHeapKeyFilter* keyFilter=nullptr) {
+    std::vector<bool> nulls;
     const bool ok = g_engine.forEachVisibleRow(
         currentDB, tableName, command,
         [&](uint32_t page, uint16_t slot, const char* data, size_t len) {
+        std::optional<detail::ScopedStoredRowNullBitmap> bitmap;
+        if (keyFilter && StorageEngine::captureCurrentScanNullBitmap(table, data, len, nulls)) {
+            if (nulls[keyFilter->column]) {
+                if (!keyFilter->keepNulls) return;
+            } else if (const auto key = keyFilter->field.read(std::string_view(data, len));
+                       key && !std::binary_search(keyFilter->keys.begin(), keyFilter->keys.end(), *key)) {
+                return;
+            }
+            bitmap.emplace(table, nulls);
+        }
         const std::string row(data, len);
         std::map<std::string, std::string> values;
         ReturningSourceRow cells;
@@ -5421,41 +5441,51 @@ static std::optional<MergeIntegerCandidates> mergeIntegerCandidates(
     return candidates;
 }
 
-static bool tryReadMergeIndexedTargets(Session& session, const std::string& tableName,
-    const TableSchema& table, const MergeIntegerJoin& join,
-    const std::vector<StructuredSourceTuple>& sourceRows,
-    std::vector<std::map<std::string, std::string>>& targetRows,
-    StorageEngine::SqlMutationCallbacks& mutationCandidates, std::vector<int64_t>* rowIds) {
-    // The owning index-row bitmap is used by the stored-row decoder only
-    // for the current heap layout. Older layouts retain their scan decoder.
+struct MergeTargetKeys {
+    size_t column;
+    size_t budget;
+    std::vector<int64_t> keys;
+};
+
+static std::optional<MergeTargetKeys> prepareMergeTargetKeys(const Session& session,
+        const TableSchema& table, const MergeIntegerJoin& join,
+        const std::vector<StructuredSourceTuple>& sourceRows) {
     if (table.formatVersion != DATA_FILE_FORMAT_VERSION ||
-        table.partitionType != TableSchema::PartitionType::None) return false;
+        table.partitionType != TableSchema::PartitionType::None) return {};
     const auto column = std::find_if(table.cols.begin(), table.cols.end(), [&](const Column& candidate) {
         return candidate.dataName == join.target.name;
     });
-    if (column == table.cols.end()) return false;
+    if (column == table.cols.end()) return {};
     const size_t keyColumn = column - table.cols.begin();
-    const bool primary = primary_key_index::singleKeyColumn(table) == keyColumn && !column->isNull;
-    // With a residual predicate, a NULL key on either side can still
-    // evaluate that predicate. A secondary index probe would omit that row.
-    if (!primary && (!rowIds || (column->isNull && join.trailingPredicate))) return false;
     const size_t workMemKb = session.workMem.effective(g_config.workMemKb);
     const size_t budget = std::min(workMemKb, std::numeric_limits<size_t>::max() / 1024) * 1024;
     std::vector<int64_t> keys;
-    if (sourceRows.size() > budget / (sizeof(int64_t) + sizeof(std::pair<int64_t, int64_t>))) return false;
+    if (sourceRows.size() > budget / (sizeof(int64_t) + sizeof(std::pair<int64_t, int64_t>))) return {};
     keys.reserve(sourceRows.size());
     for (size_t i = 0; i < sourceRows.size(); ++i) {
         if ((i & 127U) == 0) checkForQueryInterrupt();
         std::optional<int64_t> key;
-        if (!readMergeInteger(sourceRows[i], join.source, key)) return false;
+        if (!readMergeInteger(sourceRows[i], join.source, key)) return {};
         // NULL AND a residual predicate can still evaluate that predicate on
         // every target. Keep the original scan when that evaluation is due.
-        if (!key && join.trailingPredicate) return false;
+        if (!key && join.trailingPredicate) return {};
         if (key) keys.push_back(*key);
     }
-    if (keys.empty()) return false;
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return MergeTargetKeys{keyColumn, budget, std::move(keys)};
+}
+
+static bool tryReadMergeIndexedTargets(Session& session, const std::string& tableName,
+        const TableSchema& table, const MergeIntegerJoin& join, const MergeTargetKeys& probe,
+        std::vector<std::map<std::string, std::string>>& targetRows,
+        StorageEngine::SqlMutationCallbacks& mutationCandidates, std::vector<int64_t>* rowIds) {
+    const auto& [keyColumn, budget, keys] = probe;
+    const auto& column = table.cols[keyColumn];
+    const bool primary = primary_key_index::singleKeyColumn(table) == keyColumn && !column.isNull;
+    // A NULL key can still evaluate an ON condition following the equality.
+    // A secondary index probe would omit such a target row.
+    if (keys.empty() || (!primary && (!rowIds || (column.isNull && join.trailingPredicate)))) return false;
     std::vector<HeapScanRow> selectedRows;
     if (primary) {
         StorageEngine::IntegerPrimaryKeyMutationRange range{table.physicalRelationId, keyColumn, {}};
@@ -6034,11 +6064,18 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     std::vector<int64_t> targetRids;
     auto* rowIds = useLockedTargets ? &targetRids : nullptr;
     StorageEngine::SqlMutationCallbacks mutationCandidates;
-    const bool usedTargetIndex = integerJoin && bySourceClauses.empty() &&
-        tryReadMergeIndexedTargets(s, targetTable, targetSchema, *integerJoin, sourceRows,
-                                      targetRows, mutationCandidates, rowIds);
+    const auto probe = integerJoin && bySourceClauses.empty()
+        ? prepareMergeTargetKeys(s, targetSchema, *integerJoin, sourceRows) : std::nullopt;
+    const bool usedTargetIndex = probe && tryReadMergeIndexedTargets(
+        s, targetTable, targetSchema, *integerJoin, *probe, targetRows, mutationCandidates, rowIds);
+    std::optional<MergeHeapKeyFilter> heapFilter;
+    if (!usedTargetIndex && useLockedTargets && probe) {
+        const auto type = ExprHelper::canonicalResultTypeName(targetSchema.cols[probe->column].dataType);
+        if (const auto field = storedSignedIntegerField(targetSchema, probe->column, type))
+            heapFilter.emplace(MergeHeapKeyFilter{*field, probe->column, probe->keys, integerJoin->trailingPredicate});
+    }
     if (!usedTargetIndex && !collectTableRows(s.currentDB, targetTable, targetSchema, "SELECT",
-                          targetRows, nullptr, nullptr, nullptr, rowIds)) {
+                          targetRows, nullptr, nullptr, nullptr, rowIds, heapFilter ? &*heapFilter : nullptr)) {
         return unsupported("target relation could not be read");
     }
 

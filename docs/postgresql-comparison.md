@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并时先用少量列筛选
+
+PostgreSQL 可把筛选放进扫描节点，减少向上层交付的行数。SQLite 可把安全的筛选条件推入子查询，减少产生的中间行。DuckDB 会尽早应用筛选并缩小需要读取的列集合。 [PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 条件下推](https://www.sqlite.org/optoverview.html#the_predicate_push_down_optimization) · [DuckDB 条件和列下推](https://duckdb.org/2022/09/30/postgres-scanner)
+
+本项目把来源整数键整理成集合，扫描目标表时使用记录自己的空值标记和整数值，先筛掉确定不匹配的记录。扫描仍核对目标表里各行的可见性。支持的条件、来源和写入方式见测试报告。 [测试报告](test-report.md#merge-heap-filter-20261128) · [性能报告](performance-report-2026-10-30.md#merge-heap-filter-cost-20261128)
+
 ## 2026-11-28 · 合并少量记录时使用普通整数索引
 
 PostgreSQL 可把外侧记录的值作为内侧索引扫描的查找键，并比较顺序扫描、索引扫描及不同连接方式的成本。SQLite 的连接使用嵌套循环，也会为内侧选择合适的索引。DuckDB 可用哈希连接生成的动态筛选条件，在匹配稀疏时查找单列 ART 索引。 [PostgreSQL 查询规划](https://www.postgresql.org/docs/18/planner-optimizer.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html#joins) · [DuckDB 索引](https://duckdb.org/docs/2.0/guides/performance/indexing.html#art-index-scans)
