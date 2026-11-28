@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 按主键范围分别统计
+
+普通表上的多个统计都按整数主键筛选时，可以把需要的编号范围合在一起读取。每项统计仍单独检查条件。分组查询、依赖运行时参数的范围和一般的查询计划成本选择仍有差距，QRY-07 和 OPT-01 继续列为部分实现。[测试](test-report.md#aggregate-key-filter-20261128) · [耗时](performance-report-2026-10-30.md#aggregate-key-cost-20261128)
+
 ## 2026-11-28 · 全表合计整数
 
 不分组的 `SUM(integer)` 和 `SUM(smallint)` 可以边读取边相加。复杂分组、聚合内的排序与去重仍列在 QRY-07 中，该项保持部分实现。[验证结果](test-report.md#integer-sum-20261128) · [与 PostgreSQL 的速度对比](performance-report-2026-10-30.md#integer-sum-cost-20261128)

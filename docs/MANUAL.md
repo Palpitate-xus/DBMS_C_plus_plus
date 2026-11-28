@@ -2318,6 +2318,17 @@ SELECT DEPT, COUNT(*) FROM employees GROUP BY GROUPING SETS ((DEPT), ());
 SELECT SUM(quantity) AS total_items FROM orders;
 ```
 
+<a id="aggregate-key-filter"></a>
+一个查询也可以合计一批订单的件数，同时统计另一批订单的笔数。假设订单编号 `id` 是整数主键，每个 `FILTER` 只筛选它前面的那项统计。
+
+```sql
+SELECT SUM(quantity) FILTER (WHERE id BETWEEN 1 AND 17) AS items,
+       COUNT(*) FILTER (WHERE id BETWEEN 81 AND 87) AS orders
+FROM orders;
+```
+
+两个编号范围很小时，数据库可以通过主键直接找到相关订单。范围重叠时，同一笔订单只读一次，各项统计仍各算各的。若还要计算全表的 `COUNT(*)`，就需要读取其余订单。[执行计划与测试](test-report.md#aggregate-key-filter-20261128)
+
 在受支持的普通表上，多个计数可以共用一次扫描。`EXPLAIN ANALYZE` 中 `StoredCount` 下直接显示 `TableScan` 时，数据库读取每条可见记录后直接累计数目。适用的筛选包括空值检查、受支持的文本比较、文字长度和整数比较。[测试](test-report.md#ordinary-stored-count-20261123) · [性能](performance-report-2026-10-30.md#ordinary-stored-count-cost-20261123)
 
 如果比较条件无法同时成立，例如 `quantity > 10 AND quantity < 5`，受支持的计数可以在读取表行前确定结果为 `0`。`EXPLAIN ANALYZE` 会在 `StoredCount` 上显示 `emptyInput=true`。每个 `FILTER` 都会与 `WHERE` 一起检查，有其他计数需要读表时，它们仍共用一次扫描。[测试](test-report.md#ordinary-count-constraints-20261123) · [性能](performance-report-2026-10-30.md#ordinary-count-constraints-cost-20261123)

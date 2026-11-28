@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 从表中挑几行求和
+
+PostgreSQL 在执行聚合时先检查该项的 `FILTER`，条件成立才计算输入算式。DuckDB 为不同的聚合建立各自的过滤条件，并按批处理数据。SQLite 也只把条件成立的行送给该项聚合。[PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c) · [DuckDB 1.4.0 源码](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp) · [SQLite 文档](https://sqlite.org/lang_aggfunc.html)
+
+本机 PostgreSQL 18.6 对 2,048 行执行 `sum(v) FILTER (WHERE id<17)` 时扫描全表。把相同条件放进 `WHERE` 后，执行计划通过主键取出 17 行。SQLite 3.51.1 的 `EXPLAIN QUERY PLAN` 也分别显示全表扫描和整数主键搜索。本库现在能利用各项统计要求的编号范围，原来的筛选条件仍逐项检查。即使读取行数更少，本机两轮磁盘测试中 PostgreSQL 的单次请求仍快于本库。[对照耗时](performance-report-2026-10-30.md#aggregate-key-cost-20261128)
+
 ## 2026-11-28 · 合计一列整数
 
 PostgreSQL 读取一行就更新一次合计，`sum(integer)` 使用 64 位整数保存中间结果。SQLite 的 `sumStep` 也会逐行更新合计，并区分整数和浮点输入。DuckDB 按输入类型选择合计方法，部分整数计算可以根据数值范围使用更窄的中间结果。[PostgreSQL 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [PostgreSQL 整数求和](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c) · [SQLite 实现](https://github.com/sqlite/sqlite/blob/master/src/func.c) · [DuckDB 实现](https://github.com/duckdb/duckdb/blob/main/extension/core_functions/aggregate/distributive/sum.cpp)

@@ -3,6 +3,30 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 restrict ungrouped aggregate inputs to the union of their integer primary key filter ranges",
+      "gap_ids": [
+        "QRY-07",
+        "OPT-01"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/executor/ExecutionPlan.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/aggregate_filter_clause_protocol_e2e_test.py",
+        "tests/indexed_view_reads_protocol_e2e_test.py",
+        "tests/prepared_global_aggregate_test.cpp"
+      ],
+      "verification": [
+        "Same replies as before for 86 protocol checks and 11 permission, type and transaction checks. Three pre-existing grouped-result ordering differences from PostgreSQL remain.",
+        "Selective scans, broad count fallback, old snapshots and recovery before/after commit were verified. Six native suites and 18/19 protocol suites passed; both versions fail the same GiST access-counter check.",
+        "Runtime-dependent filter bounds, grouped summaries and general cost-based path selection remain open."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 accumulate ungrouped integer sums as rows arrive",
       "gap_ids": [
         "QRY-07"
