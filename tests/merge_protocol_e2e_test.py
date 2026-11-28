@@ -1004,6 +1004,100 @@ def check_unkeyed_targets(runner, client, writer, waiter, *, reference=False):
           names=("k","n","note","rev"), types=(23,20,25,23), tag="SELECT 1")
 
 
+def check_secondary_index_targets(runner, client, writer, waiter, *, reference=False, expect_probe=True):
+    write = checked_queries(runner, client, writer)
+    wait = checked_queries(runner, client, waiter)
+    table = "merge_secondary_target"
+    index = "merge_secondary_key"
+    write(f"CREATE TABLE {table}(k bigint,n int CHECK(n>=0),note text)", tag="CREATE TABLE")
+    wide = "".join(Random(23).choices("0123456789abcdefghijklmnopqrstuvwxyz", k=9000))
+    write("BEGIN", tag="BEGIN", ready=b"T")
+    duplicates = ",".join([f"(5,5,'{wide}')", *(["(5,10,'')"] * 160)])
+    write(f"INSERT INTO {table} VALUES {duplicates}", tag="INSERT 0 161", ready=b"T")
+    for start in range(1, 1025, 128):
+        # One heavily repeated key is spread across the heap, while key 5
+        # has a large group of adjacent duplicates.
+        values = [f"({5000 if k >= 100 and k % 4 == 0 else k},{k},'{'x'*96}')"
+                  for k in range(start, start + 128) if k != 5]
+        write(f"INSERT INTO {table} VALUES " + ",".join(values), tag=f"INSERT 0 {len(values)}", ready=b"T")
+    write(f"INSERT INTO {table} VALUES (NULL,4,NULL),('-9223372036854775808'::bigint,1,NULL),"
+          "(9223372036854775807,2,'NULL')", tag="INSERT 0 3", ready=b"T")
+    write("COMMIT", tag="COMMIT")
+    write(f"CREATE INDEX {index} ON {table}(k DESC)", tag="CREATE INDEX")
+
+    def counts(sock):
+        frames = client.simple_query(sock, "SELECT * FROM pg_stat_tables")
+        rows, code, message, _, _ = runner.decode_wire_result(frames)
+        assert code is None, message
+        return tuple(int(value) for value in next(row for row in rows if row[0] == table)[3:5])
+
+    def merge(source, branch, *, scans, sock=writer, **expected):
+        before = counts(sock) if not reference else None
+        checked_queries(runner, client, sock)(f"MERGE INTO {table} t USING {source} {branch}", **expected)
+        if before is not None:
+            delta = tuple(end - start for end, start in zip(counts(sock), before))
+            wanted = scans if expect_probe else (0, 0)
+            assert delta == wanted, (source, branch, delta, wanted)
+
+    merge("(VALUES (5::smallint,7)) s(k,d)", "ON t.k=s.k WHEN MATCHED THEN UPDATE SET n=t.n+s.d "
+          "RETURNING old.n AS before,t.n,t.note,s.d", scans=(1,161), tag="MERGE 161",
+          rows=[("5","12",wide,"7"), *([("10","17","","7")] * 160)],
+          names=("before","n","note","d"), types=(23,23,25,23))
+    merge("(VALUES ('-9223372036854775808'::bigint),(9223372036854775807),(NULL),(4000)) s(k)",
+          "ON s.k=t.k WHEN MATCHED THEN DELETE RETURNING t.k,t.note", scans=(1,2), tag="MERGE 2",
+          rows=[("-9223372036854775808",None),("9223372036854775807","NULL")], names=("k","note"), types=(20,25))
+    merge("(VALUES (4000)) s(k)", "ON s.k=t.k WHEN NOT MATCHED THEN INSERT VALUES(s.k,3,NULL)",
+          scans=(1,0), tag="MERGE 1")
+    merge("(VALUES (5000)) s(k)", "ON s.k=t.k WHEN MATCHED THEN DO NOTHING", scans=(0,0), tag="MERGE 0")
+    merge("(VALUES (77),(77)) s(k)", "ON s.k=t.k WHEN MATCHED THEN UPDATE SET n=t.n+1",
+          scans=(1,1), state="21000")
+    merge("(VALUES (78),(79)) s(k)", "ON t.k=s.k WHEN MATCHED AND s.k=79 THEN UPDATE SET n=-1 "
+          "WHEN MATCHED THEN UPDATE SET n=t.n+1", scans=(1,2), state="23514")
+    write(f"SELECT n FROM {table} WHERE k IN (77,78,79)", rows=[("77",),("78",),("79",)],
+          names=("n",), types=(23,), tag="SELECT 3")
+    merge("(VALUES (6)) s(k)", "ON t.k=s.k AND t.n>0 WHEN MATCHED THEN UPDATE SET n=t.n+1",
+          scans=(0,0), tag="MERGE 1")
+    merge("(VALUES (6)) s(k)", "ON t.k=s.k WHEN NOT MATCHED BY SOURCE AND t.k=7 THEN DELETE",
+          scans=(0,0), tag="MERGE 1")
+
+    wait("SET lock_timeout=8000", tag="SET")
+    pid = int(client.data_row_values(client.simple_query(waiter, "SELECT pg_backend_pid()"))[0][0]) if reference else None
+    write("BEGIN", tag="BEGIN", ready=b"T")
+    write(f"UPDATE {table} SET n=80 WHERE k=8", tag="UPDATE 1", ready=b"T")
+    before = counts(writer) if not reference else None
+    request = (f"MERGE INTO {table} t USING (VALUES(8,3)) s(k,d) ON t.k=s.k "
+               "WHEN MATCHED THEN UPDATE SET n=t.n+s.d RETURNING old.n AS before,t.n,s.d")
+    waiter.sendall(client.typed(b"Q", request.encode() + b"\0"))
+    wait_for_merge_row_lock(runner, client, writer, waiter, table, pid)
+    write("COMMIT", tag="COMMIT")
+    frames = client.read_until_ready(waiter)
+    assert runner.decode_wire_result(frames, include_types=True) == (
+        [["80","83","3"]], None, "", ["before","n","d"], "MERGE 1", [23,23,23]), frames
+    assert frames[-1] == (b"Z", b"I"), frames
+    if before is not None:
+        assert counts(writer) == before
+
+    wait("BEGIN ISOLATION LEVEL REPEATABLE READ", tag="BEGIN", ready=b"T")
+    wait(f"SELECT n FROM {table} WHERE k=77", rows=[("77",)], names=("n",), types=(23,), tag="SELECT 1", ready=b"T")
+    write(f"UPDATE {table} SET k=8000 WHERE k=77", tag="UPDATE 1")
+    merge("(VALUES (77)) s(k)", "ON s.k=t.k WHEN MATCHED THEN DO NOTHING "
+          "WHEN NOT MATCHED THEN INSERT VALUES(s.k,1,'wrong')", scans=(0,0), sock=waiter, tag="MERGE 0", ready=b"T")
+    wait("COMMIT", tag="COMMIT")
+
+    write("BEGIN", tag="BEGIN", ready=b"T")
+    write(f"UPDATE {table} SET k=8001 WHERE k=78", tag="UPDATE 1", ready=b"T")
+    merge("(VALUES (8001)) s(k)", "ON t.k=s.k WHEN MATCHED THEN UPDATE SET n=t.n+1 RETURNING t.n",
+          scans=(0,0), tag="MERGE 1", rows=[("79",)], names=("n",), types=(23,), ready=b"T")
+    write("ROLLBACK", tag="ROLLBACK")
+    many_keys = ",".join(f"({k})" for k in range(1, 513))
+    merge(f"(VALUES {many_keys}) s(k)", "ON t.k=s.k WHEN MATCHED THEN DO NOTHING", scans=(0,0), tag="MERGE 0")
+
+    write(f"DROP INDEX {index}", tag="DROP INDEX")
+    write(f"CREATE INDEX {index} ON {table}(k) WHERE n>1000", tag="CREATE INDEX")
+    merge("(VALUES (10)) s(k)", "ON t.k=s.k WHEN MATCHED THEN UPDATE SET n=t.n+1 RETURNING t.n",
+          scans=(0,0), tag="MERGE 1", rows=[("11",)], names=("n",), types=(23,))
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -1160,6 +1254,7 @@ def main():
             client.startup(waiter, "alice", "info")
             check_concurrent_actions(runner, client, sock, waiter)
             check_unkeyed_targets(runner, client, sock, waiter)
+            check_secondary_index_targets(runner, client, sock, waiter)
         print("[MERGE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

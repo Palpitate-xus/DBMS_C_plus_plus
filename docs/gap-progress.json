@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 find sparse MERGE matches through a complete integer secondary index",
+      "gap_ids": ["DML-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/bptree_topology_corruption_test.cpp", "tests/read_owner_index_snapshot_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Check complete duplicate-key matches, signed endpoints, NULL, long values, failed constraints and command tags against PostgreSQL 18.6.",
+        "Use index counters to verify sparse probes and heap fallback after a lock wait, an earlier write, an older snapshot, or an incomplete or dense index probe.",
+        "Recover committed and interrupted index-selected writes with both binaries on ext4 and tmpfs, and compare equal-output request times for sparse and dense matches."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 merge distinct physical rows in unkeyed heap tables",
       "gap_ids": ["DML-04"],
       "status": "partial",

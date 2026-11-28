@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并少量记录时使用普通整数索引
+
+PostgreSQL 可把外侧记录的值作为内侧索引扫描的查找键，并比较顺序扫描、索引扫描及不同连接方式的成本。SQLite 的连接使用嵌套循环，也会为内侧选择合适的索引。DuckDB 可用哈希连接生成的动态筛选条件，在匹配稀疏时查找单列 ART 索引。 [PostgreSQL 查询规划](https://www.postgresql.org/docs/18/planner-optimizer.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html#joins) · [DuckDB 索引](https://duckdb.org/docs/2.0/guides/performance/indexing.html#art-index-scans)
+
+本项目把来源中的等值整数键排序去重，批量查找普通单列 B-tree，再确认候选行的可见性、实际键值和完整 `ON`。当前按键数、候选页和内存预算限制探查范围。更广的索引类型、连接规划和跨事务快照索引仍有差距。 [测试报告](test-report.md#merge-secondary-keys-20261128) · [性能报告](performance-report-2026-10-30.md#merge-secondary-keys-cost-20261128)
+
 ## 2026-11-28 · 等待行锁后重新决定合并动作
 
 PostgreSQL 在 `READ COMMITTED` 下跟到已提交的目标行版本，从第一条适用的 `WHEN` 重新检查。如果匹配关系消失，可能分别执行两个未匹配分支。SQLite 将写入交给单个写入者，WAL 模式下过时的读取快照转成写入时可能返回 `SQLITE_BUSY_SNAPSHOT`。DuckDB 对同一行使用乐观并发控制，冲突时会报告事务错误。 [PostgreSQL 事务隔离](https://www.postgresql.org/docs/18/transaction-iso.html) · [SQLite 隔离](https://sqlite.org/isolation.html) · [DuckDB 并发](https://duckdb.org/docs/current/connect/concurrency)

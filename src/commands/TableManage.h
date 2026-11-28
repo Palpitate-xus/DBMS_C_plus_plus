@@ -1761,6 +1761,12 @@ public:
         const std::vector<std::pair<int64_t, int64_t>>& disjointRanges = {},
         const std::vector<bool>& projectedColumns = {}, const ReadView* mutationView = nullptr);
 
+    // Return all current-snapshot matches for a bounded set of distinct keys
+    // from a complete secondary B-tree. An unavailable probe uses the heap.
+    std::optional<std::vector<HeapScanRow>> tryReadMergeSecondaryKeys(
+        const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
+        size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget);
+
     // Schema helpers (public for execution plan use)
     static std::string extractPKValue(const std::string& rowBuffer, const TableSchema& tbl);
     std::string extractPKValue(const std::string& rowBuffer, const TableSchema& tbl,

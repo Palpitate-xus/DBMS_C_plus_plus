@@ -11406,6 +11406,38 @@ static bool readLegacyIntegerIndexKeys(const BPTree& tree, const std::string& ty
     return true;
 }
 
+static bool sameOrderedIndexReadLayout(const TableSchema& schema, const TableSchema& expected) {
+    const auto layout = [](const Column& c) {
+        return std::tie(c.dataName, c.dataType, c.dsize, c.isVariableLength, c.isNull, c.isPrimaryKey,
+                        c.isArray, c.isUnsigned, c.typeMod, c.storageCodec, c.domainName, c.generatedKind,
+                        c.generatedExpr, c.collation, c.enumValues);
+    };
+    return schema.physicalRelationId == expected.physicalRelationId &&
+        schema.formatVersion == expected.formatVersion && schema.tablespace == expected.tablespace &&
+        schema.pkColIndices == expected.pkColIndices &&
+        std::equal(schema.cols.begin(), schema.cols.end(), expected.cols.begin(), expected.cols.end(),
+                   [&](const Column& a, const Column& b) { return layout(a) == layout(b); });
+}
+
+static bool copyVisibleIndexTuple(char* buffer, size_t pageBytes, const TableSchema& schema,
+                                  const StorageEngine::ReadView& view, uint16_t slot,
+                                  std::string& raw, std::vector<bool>& bitmap) {
+    PageWrapper page(buffer, pageBytes, schema.formatVersion);
+    const char* tuple = nullptr;
+    size_t length = 0;
+    if (!page.read(slot, tuple, length) || length < sizeof(HeapTupleHeaderData) ||
+        !view.isVisible(tuple, length, schema.formatVersion)) return false;
+    const auto* header = castHeapHeader(tuple);
+    const size_t minOffset = sizeof(HeapTupleHeaderData) +
+        ((header->t_infomask & HEAP_HASNULL) ? (schema.len() + 7) / 8 : 0);
+    if (header->t_hoff < minOffset || header->t_hoff >= length) return false;
+    raw.assign(tuple + header->t_hoff, length - header->t_hoff);
+    for (size_t col = 0; col < schema.len(); ++col)
+        if (schema.cols[col].isNull)
+            bitmap[col] = dbms::isNull(header, static_cast<int>(col));
+    return true;
+}
+
 std::optional<OrderedPrimaryKeyReadPage> StorageEngine::tryReadOrderedIntegerPrimaryKey(
         const std::string& dbname, const std::string& tablename,
         const TableSchema& expectedSchema, size_t keyColumn, bool descending,
@@ -11433,19 +11465,9 @@ std::optional<OrderedPrimaryKeyReadPage> StorageEngine::tryReadOrderedIntegerPri
         relation.emplace(lockManager_, tablename);
     }
     const auto schema = getTableSchema(dbname, tablename);
-    if (schema.physicalRelationId != expectedSchema.physicalRelationId || schema.len() != expectedSchema.len() ||
-        schema.formatVersion != expectedSchema.formatVersion || schema.tablespace != expectedSchema.tablespace ||
-        schema.pkColIndices != expectedSchema.pkColIndices || signedIntegerPrimaryKeyColumn(schema) != keyColumn ||
+    if (!sameOrderedIndexReadLayout(schema, expectedSchema) || signedIntegerPrimaryKeyColumn(schema) != keyColumn ||
         rlsAppliesTo(dbname, tablename) || !getInheritedChildren(dbname, tablename).empty())
         return {};
-    for (size_t i = 0; i < schema.len(); ++i) {
-        const auto layout = [](const Column& c) {
-            return std::tie(c.dataName, c.dataType, c.dsize, c.isVariableLength, c.isNull, c.isPrimaryKey,
-                            c.isArray, c.isUnsigned, c.typeMod, c.storageCodec, c.domainName, c.generatedKind,
-                            c.generatedExpr, c.collation, c.enumValues);
-        };
-        if (layout(schema.cols[i]) != layout(expectedSchema.cols[i])) return {};
-    }
     bool readExternalValues = projectedColumns.empty();
     for (size_t i = 0; !readExternalValues && i < schema.len(); ++i)
         readExternalValues = projectedColumns[i] && schema.cols[i].isVariableLength;
@@ -11592,22 +11614,6 @@ std::optional<OrderedPrimaryKeyReadPage> StorageEngine::tryReadOrderedIntegerPri
     const size_t pageBytes = allocator->pageSize();
     std::unique_ptr<char[]> pageCopy;
     uint32_t copiedPage = 0;
-    const auto copyTuple = [&](char* buffer, uint16_t slotId, std::string& raw, std::vector<bool>& bitmap) {
-        PageWrapper page(buffer, pageBytes, schema.formatVersion);
-        const char* tuple = nullptr;
-        size_t length = 0;
-        if (!page.read(slotId, tuple, length) || length < sizeof(HeapTupleHeaderData) ||
-            !view->isVisible(tuple, length, schema.formatVersion)) return false;
-        const auto* header = castHeapHeader(tuple);
-        const size_t minOffset = sizeof(HeapTupleHeaderData) +
-            ((header->t_infomask & HEAP_HASNULL) ? (schema.len() + 7) / 8 : 0);
-        if (header->t_hoff < minOffset || header->t_hoff >= length) return false;
-        raw.assign(tuple + header->t_hoff, length - header->t_hoff);
-        for (size_t col = 0; col < schema.len(); ++col)
-            if (schema.cols[col].isNull)
-                bitmap[col] = dbms::isNull(header, static_cast<int>(col));
-        return true;
-    };
     const auto readCandidate = [&](const BPTree::IntegerEntry& candidate, size_t keyBufferBytes,
                                    bool samePageFollows) {
         checkForQueryInterrupt();
@@ -11620,14 +11626,14 @@ std::optional<OrderedPrimaryKeyReadPage> StorageEngine::tryReadOrderedIntegerPri
         std::string raw;
         std::vector<bool> bitmap(schema.len(), false);
         if (pageCopy && copiedPage == pageId) {
-            if (!copyTuple(pageCopy.get(), slotId, raw, bitmap)) return false;
+            if (!copyVisibleIndexTuple(pageCopy.get(), pageBytes, schema, *view, slotId, raw, bitmap)) return false;
         } else {
             if (!lockManager_.pageLockShared(dbname, tablename, pageId)) return false;
             HeapPageGuard guard{lockManager_, *allocator, dbname, tablename, pageId};
             char* buffer = allocator->fetchPage(pageId);
             if (!buffer) return false;
             guard.pinned = true;
-            if (!copyTuple(buffer, slotId, raw, bitmap)) return false;
+            if (!copyVisibleIndexTuple(buffer, pageBytes, schema, *view, slotId, raw, bitmap)) return false;
             // The exclusive relation lock protects the copy between reads.
             // Release the page lock before resolving any external values.
             if (relation && samePageFollows && pageBytes <= remaining - keyBufferBytes) {
@@ -11769,6 +11775,113 @@ std::optional<OrderedPrimaryKeyReadPage> StorageEngine::tryReadOrderedIntegerPri
     if (indexReadSnapshotFence(dbname) != fence) return {};
     recordTableScan(dbname, tablename, result.heapRowsFetched, true, false);
     return result;
+}
+
+std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadMergeSecondaryKeys(
+        const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
+        size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget) {
+    if (dataDirectory().empty() || keys.empty() || keyColumn >= expectedSchema.len() ||
+        !expectedSchema.physicalRelationId || expectedSchema.formatVersion != DATA_FILE_FORMAT_VERSION ||
+        (!expectedSchema.tablespace.empty() && expectedSchema.tablespace != "pg_default") ||
+        getIsolationLevel() == IsolationLevel::SERIALIZABLE)
+        return {};
+    const auto& column = expectedSchema.cols[keyColumn];
+    const auto type = ExprHelper::canonicalResultTypeName(column.dataType);
+    if (column.isArray || column.isUnsigned || column.generatedKind || !column.domainName.empty() ||
+        (type != "smallint" && type != "integer" && type != "bigint")) return {};
+    const auto before = indexReadSnapshotFence(dbname);
+    lockManager_.setResourceNamespace(dbname);
+    if (!lockManager_.lockExclusiveNoWait(tablename)) return {};
+    ResourceUnlockGuard relation(lockManager_, tablename);
+    const auto schema = getTableSchema(dbname, tablename);
+    if (!sameOrderedIndexReadLayout(schema, expectedSchema) || schema.rowLevelSecurity ||
+        schema.partitionType != TableSchema::PartitionType::None ||
+        !getInheritedChildren(dbname, tablename).empty()) return {};
+    const auto indexes = getIndexMetadata(dbname, tablename);
+    if (std::none_of(indexes.begin(), indexes.end(), [&](const auto& index) {
+        return index.name == column.dataName && !index.isExpression && index.whereCondition.empty();
+    })) return {};
+
+    ReadView autocommit, commandView;
+    const auto* view = prepareRowScanView(dbname, tablename, nullptr, false, autocommit, commandView);
+    const auto fence = indexReadSnapshotFence(dbname);
+    if (!fence || !view || view == &commandView || view->lowLimitId != *fence + 1 ||
+        (before && before != fence)) return {};
+    std::shared_ptr<BPTree> tree;
+    std::shared_ptr<PageAllocator> heap;
+    {
+        std::lock_guard<std::recursive_mutex> cache(cacheMutex_);
+        if (!getSecondaryIndex(dbname, tablename, column.dataName) || !getPageAllocator(dbname, tablename))
+            return {};
+        tree = secondaryIndexCache_.at(dbname + "/" + tablename + "/" + column.dataName);
+        heap = pageAllocators_.at(dbname + "/" + tablename);
+    }
+    const auto extent = heap->numPages();
+    const size_t pageBudget = extent > 1 ? (extent - 1) / 2 : 0;
+    using Candidate = std::pair<int64_t, int64_t>; // RID, integer key
+    const size_t maxRows = byteBudget / (4 * sizeof(Candidate) + sizeof(HeapScanRow));
+    if (!pageBudget || keys.size() > maxRows || keys.size() / 2 > pageBudget) return {};
+
+    std::vector<Candidate> candidates;
+    for (const int64_t key : keys) {
+        checkForQueryInterrupt();
+        const auto encoded = schema.columnIndexKey(column.dataName, std::to_string(key));
+        std::vector<int64_t> rids;
+        if (tree->readOrderedKeyRange(encoded, encoded, maxRows - candidates.size() + 1, 64, rids) !=
+                BPTree::LeafEntriesResult::Complete || rids.size() > maxRows - candidates.size()) return {};
+        for (const auto rid : rids) candidates.emplace_back(rid, key);
+    }
+    // Retain the heap's physical row order, including duplicates within one key.
+    std::sort(candidates.begin(), candidates.end());
+    uint32_t previousPage = 0;
+    size_t pages = 0;
+    int64_t previousRid = 0;
+    for (const auto& [rid, key] : candidates) {
+        (void)key;
+        uint32_t page;
+        uint16_t slot;
+        decodeRid(rid, page, slot);
+        if (rid <= 0 || rid == previousRid || !page || page >= extent || encodeRid(page, slot) != rid) return {};
+        if (page != previousPage && ++pages > pageBudget) return {};
+        previousPage = page;
+        previousRid = rid;
+    }
+
+    std::vector<HeapScanRow> rows;
+    rows.reserve(candidates.size());
+    const size_t buffered = candidates.capacity() * sizeof(Candidate) + rows.capacity() * sizeof(HeapScanRow);
+    if (buffered > byteBudget) return {};
+    size_t remaining = byteBudget - buffered;
+    for (const auto& [rid, key] : candidates) {
+        checkForQueryInterrupt();
+        HeapScanRow row{rid, {}, std::vector<bool>(schema.len(), false)};
+        uint32_t pageId;
+        uint16_t slot;
+        decodeRid(rid, pageId, slot);
+        {
+            if (!lockManager_.pageLockShared(dbname, tablename, pageId)) return {};
+            HeapPageGuard guard{lockManager_, *heap, dbname, tablename, pageId};
+            char* buffer = heap->fetchPage(pageId);
+            if (!buffer) return {};
+            guard.pinned = true;
+            if (!copyVisibleIndexTuple(buffer, heap->pageSize(), schema, *view, slot, row.data, row.nulls))
+                return {};
+        }
+        detail::ScopedStoredRowNullBitmap nullOwner(schema, row.nulls);
+        if (row.nulls[keyColumn] ||
+            parseStoredInteger(extractColumnValueStatic(row.data, schema, keyColumn)) != key) return {};
+        // Own any out-of-line data before releasing the relation lock.
+        bool toastOk = false;
+        row.data = resolveToastValues(dbname, tablename, std::move(row.data), schema, &toastOk);
+        if (!toastOk) return {};
+        const size_t bytes = row.data.capacity() + (row.nulls.capacity() + 7) / 8;
+        if (bytes > remaining) return {};
+        remaining -= bytes;
+        rows.push_back(std::move(row));
+    }
+    if (indexReadSnapshotFence(dbname) != fence) return {};
+    recordTableScan(dbname, tablename, rows.size(), true, false);
+    return rows;
 }
 
 void StorageEngine::closeAllIndexes() {

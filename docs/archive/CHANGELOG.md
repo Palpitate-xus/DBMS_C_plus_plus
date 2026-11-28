@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 可以从另一张表取值，一次更新多列
+
+例如从补货单查到商品的数量和备注，就能一起写进库存表。
+
+[使用方法](../MANUAL.md#merge) · [测试报告](../test-report.md#merge-assignment-query-20261128) · [性能报告](../performance-report-2026-10-30.md#merge-assignment-query-cost-20261128)
+
 ## 2026-11-28 · 交换两列的值只需写一次更新
 
 例如把可用库存和预留库存的数量互换，两列都会使用对方原来的数量。
