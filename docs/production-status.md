@@ -6,9 +6,13 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 建表和修改列时验证默认值
+
+显式默认值引用列或子查询时，建表和改表会报错。自动编号列和计算列会拒绝修改普通默认值。同名临时表与普通表的 34 组操作、失败后检查表与序列的 19 组操作均与 PostgreSQL 18.6 一致。聚合函数等定义仍有差距。 [测试报告](test-report.md#column-default-rules-20261128) · [性能报告](performance-report-2026-10-30.md#column-default-ddl-cost-20261128)
+
 ## 2026-11-28 · 宽表使用算式默认值
 
-512 列都使用 `DEFAULT (3+4)` 时，在本机磁盘上写入一行需要 35–38 毫秒，上一版需要 366–379 毫秒，PostgreSQL 18.6 需要 1.77–3.47 毫秒。对数报错前的消息顺序以及建表时对默认值的检查仍有差距。 [测试范围](test-report.md#expression-inputs-20261128) · [性能报告](performance-report-2026-10-30.md#expression-default-cost-20261128)
+512 列都使用 `DEFAULT (3+4)` 时，在本机磁盘上写入一行需要 35–38 毫秒，上一版需要 366–379 毫秒，PostgreSQL 18.6 需要 1.77–3.47 毫秒。当时仍有两处差距，分别是对数报错前的消息顺序和建表时的默认值检查。 [测试范围](test-report.md#expression-inputs-20261128) · [性能报告](performance-report-2026-10-30.md#expression-default-cost-20261128)
 
 ## 2026-11-28 · 宽表写入固定默认值
 

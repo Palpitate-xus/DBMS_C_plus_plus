@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 建表和修改列时验证默认值
+
+拒绝默认值中的列引用和子查询。普通表和临时表都能保护自动编号与计算列的定义，相关回滚和恢复已验证。`SQL-05`、`CAT-07`、`CONS-05`、`CONS-06` 仍为部分实现。 [逐组结果](test-report.md#column-default-rules-20261128) · [耗时](performance-report-2026-10-30.md#column-default-ddl-cost-20261128)
+
 ## 2026-11-28 · 宽表使用算式默认值
 
-写入大量算式默认值的耗时下降。列名是星号时，存储的生成列及检查约束可读取对应值。含列引用的默认值在建表和修改列时仍未按 PostgreSQL 规则拒绝。DML-01、SQL-07 继续列为部分实现。 [执行结果](test-report.md#expression-inputs-20261128) · [写入耗时](performance-report-2026-10-30.md#expression-default-cost-20261128)
+写入大量算式默认值的耗时下降。列名是星号时，存储的生成列及检查约束可读取对应值。此轮旧版本仍会接受引用其他列的默认值。DML-01、SQL-07 继续列为部分实现。 [执行结果](test-report.md#expression-inputs-20261128) · [写入耗时](performance-report-2026-10-30.md#expression-default-cost-20261128)
 
 ## 2026-11-28 · 宽表写入固定默认值
 

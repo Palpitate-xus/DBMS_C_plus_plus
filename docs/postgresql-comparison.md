@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 建表时如何检查默认值
+
+PostgreSQL 在分析列引用和子查询时会查看表达式所在的位置。用在普通列的默认值中，两者都报 `0A000`。SQLite 也禁止在默认表达式中使用列、子查询和绑定参数。DuckDB 在建表时用专门的默认值检查拒绝列引用和子查询。 [PostgreSQL 建表规则](https://www.postgresql.org/docs/18/sql-createtable.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c) · [SQLite 默认值](https://www.sqlite.org/lang_createtable.html#the_default_clause) · [DuckDB 建表](https://github.com/duckdb/duckdb/blob/v1.4.0/src/planner/binder/statement/bind_create_table.cpp) · [DuckDB 表达式检查](https://github.com/duckdb/duckdb/blob/v1.4.0/src/planner/expression_binder/constant_binder.cpp)
+
+本库现在会在写入新表和创建自增序列之前检查显式默认值。对临时表和普通表修改列时，会先检查实际目标。已有列使用 `ADD COLUMN IF NOT EXISTS` 时会跳过，自动编号列和计算列则拒绝设置或删除普通默认值。聚合函数、窗口函数、返回多行的函数和部分类型转换的建表检查仍须补齐。 [实测差异](test-report.md#column-default-rules-20261128)
+
 ## 2026-11-28 · 算式要读取哪些列
 
 PostgreSQL 18.6 在准备表达式时按输入来源记录需要取到的最后一个列号。SQLite 的 `Column` 指令按列号读取游标所在记录，DuckDB 执行已确定来源的列引用时按位置取出对应数据。本库现在也利用算式里出现的列名，省去重复整理其他列的开销。带子查询或需要整行信息的表达式仍走原有流程。 [PostgreSQL 表达式执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c) · [SQLite 的 Column 指令](https://www.sqlite.org/opcode.html#Column) · [DuckDB 的列引用](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/expression_executor/execute_reference.cpp)
 
-在建表时写 `b integer DEFAULT (i+1)`，PostgreSQL 18.6 会当场报错 `0A000`，本库仍会接受这个定义。还在两版上复核了引用不存在的列、为新列指定引用和修改已有列默认值这三种情况，结果相同。 [默认值规则](https://www.postgresql.org/docs/18/ddl-default.html) · [性能对照](performance-report-2026-10-30.md#expression-default-cost-20261128)
+在建表时写 `b integer DEFAULT (i+1)`，PostgreSQL 18.6 会当场报错 `0A000`，在此轮测试的旧版本中，本库接受了这个定义。还在两版上复核了引用不存在的列、为新列指定引用和修改已有列默认值这三种情况，结果相同。 [默认值规则](https://www.postgresql.org/docs/18/ddl-default.html) · [性能对照](performance-report-2026-10-30.md#expression-default-cost-20261128)
 
 ## 2026-11-28 · 计算固定默认值需要读取哪些数据
 

@@ -1451,6 +1451,24 @@ INSERT INTO users (ID, NAME) VALUES (100, 'New') RETURNING ID, NAME;
 
 目前适用于记录写入日志且无索引、主键、唯一约束、外键、排斥约束或可延迟约束的分区表。独立子表的 `CREATE TABLE ... PARTITION OF` 和含分区写入的两阶段提交仍待支持。[插入测试](test-report.md#transactional-partition-insert-20261122) · [修改分区表中的记录](#修改分区表中的记录) · [删除分区表中的记录](#删除分区表中的记录)
 
+<a id="column-default-inputs"></a>
+#### 默认值和计算列怎么选
+
+不给某一列赋值时，可以用 `DEFAULT 7` 填入固定数量，也可以用 `DEFAULT CURRENT_DATE` 填入当天的日期。默认值不能读取同一行的数量、单价或子查询。`CREATE TABLE`、`ADD COLUMN` 和 `ALTER COLUMN … SET DEFAULT` 遇到这种定义会报错 `0A000`。
+
+订单金额需要读取同一行的数量和单价，可以这样建表。
+
+```sql
+CREATE TABLE order_total (
+    quantity integer,
+    unit_price integer,
+    amount integer GENERATED ALWAYS AS (quantity * unit_price) STORED
+);
+INSERT INTO order_total (quantity, unit_price) VALUES (3, 7) RETURNING amount;
+```
+
+返回的金额是 21。已经声明为自动编号或计算列的字段，不能再设置或删除普通默认值。 [验证范围与已知差异](test-report.md#column-default-rules-20261128)
+
 <a id="expression-defaults"></a>
 #### 用算式填写默认值
 
