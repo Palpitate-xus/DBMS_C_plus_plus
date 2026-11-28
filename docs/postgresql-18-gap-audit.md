@@ -1,12 +1,16 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 参考其他表写入时，可从来源记录取得复合主键
+
+当条件能确定目标的完整复合主键时，更新和删除可以用来源键查索引并保留每条修正的原始位置。来源中有 NULL、使用其他排序规则、事务快照不适用或超出内存预算时，有逐行检查路径。`DML-03` 保持部分实现，部分键和任意表达式连接仍有差距。 [测试报告](test-report.md#joined-source-key-20261128) · [性能报告](performance-report-2026-10-30.md#joined-source-key-cost-20261128)
+
 ## 2026-11-28 · 更新和删除按复合主键确认订单不存在
 
-在目标表上给出完整复合主键且索引适用于当前快照时，带来源表的写入可以跳过其余目标记录。仍需保留来源查询的取号、报错和数据写入。`DML-03` 保持部分实现，来源记录直接提供主键值的写法仍使用原有连接。 [测试报告](test-report.md#joined-composite-miss-20261128) · [性能报告](performance-report-2026-10-30.md#joined-composite-miss-cost-20261128)
+在目标表上给出完整复合主键且索引适用于当前快照时，带来源表的写入可以跳过其余目标记录。仍需保留来源查询的取号、报错和数据写入。`DML-03` 保持部分实现，当时来源记录直接提供主键值的写法仍使用原有连接。 [测试报告](test-report.md#joined-composite-miss-20261128) · [性能报告](performance-report-2026-10-30.md#joined-composite-miss-cost-20261128)
 
 ## 2026-11-28 · 带来源表的写入用复合主键定位
 
-`UPDATE ... FROM` 和 `DELETE ... USING` 可用已知的完整复合主键跳过无关目标记录。来源读取、锁后复查和结果列仍按原语句执行。`DML-03` 保持部分实现，来源记录直接提供主键值的写法仍使用原有连接。 [测试报告](test-report.md#joined-composite-mutation-20261128) · [性能报告](performance-report-2026-10-30.md#joined-composite-mutation-cost-20261128)
+`UPDATE ... FROM` 和 `DELETE ... USING` 可用已知的完整复合主键跳过无关目标记录。来源读取、锁后复查和结果列仍按原语句执行。`DML-03` 保持部分实现，当时来源记录直接提供主键值的写法仍使用原有连接。 [测试报告](test-report.md#joined-composite-mutation-20261128) · [性能报告](performance-report-2026-10-30.md#joined-composite-mutation-cost-20261128)
 
 ## 2026-11-28 · 带附加条件的复合主键更新和删除
 

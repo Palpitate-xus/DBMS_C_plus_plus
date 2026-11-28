@@ -1,17 +1,33 @@
 #include "Session.h"
+#include "access/BPTree.h"
 #include "catalog/type_registry.h"
 #include "commands/DdlExecutor.h"
 #include "commands/DmlExecutor.h"
+#include "common/DataDirectory.h"
 #include "common/DbError.h"
 #include "parser/parser.h"
+#include "process/RuntimeStats.h"
 #include "test_utils.h"
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 
 extern dbms::StorageEngine g_engine;
 int main() {
-    using namespace dbms;TypeRegistry::instance().bootstrap();
+    using namespace dbms;
+    const auto originalDirectory = std::filesystem::current_path();
+    char directory[] = "native-delete-cluster-XXXXXX";
+    if (!mkdtemp(directory)) return 1;
+    const auto cluster = std::filesystem::absolute(directory);
+    std::string error;
+    if (setenv("DBMS_DATA_DIR", cluster.c_str(), 1) != 0 || !bootstrapDataDirectory(error)) {
+        std::cerr << "Could not open test cluster " << cluster << " " << error << '\n';
+        std::filesystem::remove_all(cluster);
+        return 1;
+    }
+    TypeRegistry::instance().bootstrap();
     const std::string name="native_delete_using_bound",database=testDbPath(name);cleanupTestDb(name);
     assert(g_engine.createDatabase(database,"utf8")==DBStatus::OK);
     Session session;session.username="testuser";session.permission=1;session.currentDB=database;DdlExecutor ddl;
@@ -68,6 +84,32 @@ int main() {
     check("nullable source actual cells",result.commandTag=="DELETE 1" && result.rows==std::vector<std::vector<std::string>>({{"4","NULL","NULL","NULL"}}));
     check("NULL and ordinary text NULL separate",result.nulls==std::vector<std::vector<bool>>({{false,true,false,true}}));
     const auto survivors=snapshot();check("all excluded rows retained",survivors.first.size()==2 && survivors.first[0][0]=="3" && survivors.second[0][1] && survivors.first[1][0]=="5" && survivors.first[1][1]=="NULL" && !survivors.second[1][1]);
+    assert(!ddl.executeSql("CREATE TABLE orders(shop text,id int,PRIMARY KEY(shop,id))", session));
+    assert(!ddl.executeSql("CREATE SEQUENCE order_checks", session));
+    assert(g_engine.insertRow(database, "orders", {{"shop","source"},{"id","1"}}) == DBStatus::OK);
+    auto* index = g_engine.getPKIndex(database, "orders");
+    assert(index && index->usesCompositePrimaryFingerprints());
+    std::vector<BPTree::LeafEntry> entries;
+    assert(index->readLeafEntriesChecked(1, entries) == BPTree::LeafEntriesResult::Complete && entries.size() == 1);
+    const auto& entry = entries.front();
+    const std::string key(entry.key.data(), entry.key.size());
+    assert(index->insertMulti(key, entry.value) && index->flush());
+    std::vector<int64_t> positions;
+    assert(index->searchMultiChecked(key, positions) && positions == std::vector<int64_t>({entry.value, entry.value}));
+    // The source has two distinct rows with this key. An extra index entry
+    // pointing to the same target must not double the number of evaluations.
+    result = run("DELETE FROM orders t USING (SELECT id,v FROM source WHERE id=1) s "
+                 "WHERE t.shop=s.v AND t.id=s.id AND nextval('order_checks')<0");
+    check("duplicate index entry preserves both source occurrences",
+          result.commandTag == "DELETE 0" && g_engine.nextval(database, "order_checks") == 3);
+    const auto usage = getRuntimeTableStats(database);
+    check("used composite primary key for joined delete",
+          std::any_of(usage.begin(), usage.end(), [](const auto& table) {
+              return table.relname == "orders" && table.idxScan == 1;
+          }));
+
     assert(g_engine.dropDatabase(database)==DBStatus::OK);cleanupTestDb(name);finalCleanupTestData();
+    std::filesystem::current_path(originalDirectory);
+    std::filesystem::remove_all(cluster);
     std::cout<<"NATIVE_USING_FAILURE_COUNT="<<failures.size()<<std::endl;assert(failures.empty());
 }

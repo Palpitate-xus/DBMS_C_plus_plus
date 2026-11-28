@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 直接按修正清单里的编号找订单
+
+带来源表的更新和删除可以用清单中的完整复合主键定位订单，保留重复修正、额外条件及等待行锁后的检查。当前快照、来源数据或内存预算不适合这种查找时，仍使用原来的连接。 [用法](MANUAL.md#write-by-primary-key) · [测试报告](test-report.md#joined-source-key-20261128) · [性能报告](performance-report-2026-10-30.md#joined-source-key-cost-20261128)
+
 ## 2026-11-28 · 按清单修改不存在的订单
 
 当前快照的索引确认完整复合主键不存在后，更新和删除可以跳过其余订单。表中有可见订单时仍读取清单，因此保留原有的来源计算和错误。如果前面的数据页都只有已删除的记录，仍需继续读页才能确认有无可见订单。 [用法](MANUAL.md#write-by-primary-key) · [测试报告](test-report.md#joined-composite-miss-20261128) · [性能报告](performance-report-2026-10-30.md#joined-composite-miss-cost-20261128)

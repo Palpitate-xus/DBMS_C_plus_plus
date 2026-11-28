@@ -1445,6 +1445,16 @@ UPDATE orders AS t SET quantity = s.quantity FROM order_corrections AS s
 WHERE t.shop = 'north' AND t.id = 42 AND s.shop = t.shop AND s.id = t.id;
 ```
 
+如果修正清单本身包含店铺和订单号，可以按清单一次更新多笔订单。下例把订单数量改为清单里的数量，跳过数量为负的修正。每笔订单最多修改一次。如果要求每次都采用同一条修正，应让每个店铺的每个订单号在清单中只出现一次。
+
+```sql
+UPDATE orders AS t SET quantity = s.quantity
+FROM order_corrections AS s
+WHERE t.shop = s.shop AND t.id = s.id AND s.quantity >= 0;
+```
+
+主键中的一部分也可以写成固定值。当前快照能使用完整复合主键索引、比较采用受支持的文本或整数相等规则时，可以按清单定位。数据库按 `work_mem` 估算能保存多少个键和匹配位置。超过这个数量、清单里的键含有 SQL NULL，或需要先执行可能报错的条件时，数据库会按原有顺序逐行检查。 [测试报告](test-report.md#joined-source-key-20261128)
+
 更新普通表时，已经单独存放的大字段只要内容完全相同，新旧记录就可以共用原来的值。例如给文章增加一次阅读量时，数据库可以保留已经保存的正文。SQL 写法和事务行为与一般更新相同。 [测试报告](test-report.md#toast-update-reuse-20261127)
 
 对普通表执行 `UPDATE articles SET views = views + 1 WHERE id = 42 RETURNING views` 时，如果语句和表的约束都无需读正文，数据库可以直接沿用已经存放的大段 `text`。使用 `RETURNING body` 时会正常读取正文。CHECK、外键、生成列、触发器和逻辑复制仍能获取它们需要的完整数据。 [测试报告](test-report.md#projected-update-toast-20261127) · [性能报告](performance-report-2026-10-30.md#projected-update-toast-cost-20261127)

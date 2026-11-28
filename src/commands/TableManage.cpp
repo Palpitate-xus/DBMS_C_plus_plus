@@ -35785,6 +35785,82 @@ static std::optional<int64_t> matchCurrentIntegerPrimaryKey(
     return rid;
 }
 
+static bool hasVisibleMutationTarget(StorageEngine& engine, const std::string& dbname,
+        const std::string& tablename, const TableSchema& table) {
+    auto scan = engine.beginHeapScan(dbname, tablename, table);
+    HeapScanRow first;
+    const bool found = scan->next(first);
+    recordTableScan(dbname, tablename, found ? 1 : 0, false, false);
+    return found;
+}
+
+template<typename Context, typename Registry>
+static bool collectJoinedSourceKeyTargets(StorageEngine& engine, const std::string& dbname,
+        const std::string& tablename, const TableSchema& table, Context& context, uint64_t owner,
+        std::recursive_mutex& cacheMutex, PageAllocator& allocator, Registry& registry,
+        StorageEngine::JoinedSourceKeyProbe& source, std::set<int64_t>& targets) {
+    const auto fence = currentIndexSnapshotFence(context, dbname, false, registry);
+    if (!fence || !primary_key_index::isCompoundKey(table)) return false;
+    const auto command = context.currentCommandId;
+    const auto sameSnapshot = [&] {
+        return context.currentTxnId == owner && context.currentCommandId == command &&
+            currentIndexSnapshotFence(context, dbname, false, registry) == fence;
+    };
+    if (!hasVisibleMutationTarget(engine, dbname, tablename, table)) return true;
+
+    // Keep fixed-width keys, row IDs and source ordinals. Charge enough
+    // space for the tree nodes and their vectors, including unmatched keys.
+    // Reading the source can run SQL and must happen outside the cache lock.
+    const auto* session = currentSession();
+    const size_t kb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const size_t limit = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024 / 192;
+    std::map<std::string, std::vector<int64_t>> probes;
+    std::map<int64_t, std::vector<size_t>> matches;
+    size_t entries = 0;
+    const bool complete = source.visit([&](size_t ordinal, const auto& values) {
+        std::lock_guard<std::recursive_mutex> lock(cacheMutex);
+        const auto* index = engine.getPKIndex(dbname, tablename);
+        if (!index || !index->usesCompositePrimaryFingerprints()) return false;
+        const auto key = primary_key_index::keyForValues(table, *index, values);
+        if (key.size() != BP_KEY_LEN) return false;
+        const auto [probe, inserted] = probes.try_emplace(key);
+        auto& positions = probe->second;
+        if (inserted) {
+            if (++entries > limit || !index->searchMultiChecked(key, positions)) return false;
+            // One physical target may appear repeatedly in an index bucket.
+            // Each source occurrence can qualify it only once.
+            if (positions.size() > 1) {
+                std::sort(positions.begin(), positions.end());
+                positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+            }
+        }
+        if (positions.size() > limit - entries) return false;
+        entries += positions.size();
+        for (auto rid : positions) matches[rid].push_back(ordinal);
+        return true;
+    });
+    if (!complete || !sameSnapshot()) return false;
+    for (const auto& match : matches) {
+        const auto rid = match.first;
+        checkForQueryInterrupt();
+        uint32_t page = 0;
+        uint16_t slot = 0;
+        StorageEngine::decodeRid(rid, page, slot);
+        std::string row;
+        if (!page || page >= allocator.numPages() || StorageEngine::encodeRid(page, slot) != rid ||
+            !engine.readIndexedRowByRid(dbname, tablename, rid, row, table, &context.readView)) return false;
+    }
+    if (!sameSnapshot()) return false;
+    // Distinct logical keys can share a disk fingerprint. The original
+    // matcher rechecks the entire WHERE for every possible target in RID
+    // order and retains all eligible source occurrences for lock rechecks.
+    for (const auto& match : matches) targets.insert(match.first);
+    source.sourceOrdinals = std::move(matches);
+    for (const auto& probe : probes)
+        recordTableScan(dbname, tablename, probe.second.size(), true, false);
+    return true;
+}
+
 template<typename Context, typename Registry>
 static std::optional<DBStatus> matchCurrentCompositePrimaryKey(
         StorageEngine& engine, const std::string& dbname, const std::string& tablename,
@@ -35856,13 +35932,8 @@ static std::optional<DBStatus> matchCurrentCompositePrimaryKey(
         // A nonempty outer input demands the source even when every pair
         // fails the key comparison. A colliding visible index entry already
         // proves this. Otherwise stop the statement's heap scan at one row.
-        bool hasVisibleTarget = !candidates.empty();
-        if (!hasVisibleTarget) {
-            auto scan = engine.beginHeapScan(dbname, tablename, table);
-            HeapScanRow first;
-            hasVisibleTarget = scan->next(first);
-            recordTableScan(dbname, tablename, hasVisibleTarget ? 1 : 0, false, false);
-        }
+        const bool hasVisibleTarget = !candidates.empty() ||
+            hasVisibleMutationTarget(engine, dbname, tablename, table);
         if (hasVisibleTarget) join->materializeJoinedSource();
     }
     return DBStatus::OK;
@@ -35876,6 +35947,9 @@ static std::optional<DBStatus> matchCurrentMutationPrimaryKey(
         PageAllocator* allocator, Registry& registry, const StorageEngine::SqlMutationCallbacks* callbacks,
         std::set<int64_t>& targets) {
     if (!canProbeCurrentMutationKey(table, tablename, context, ownerBeforeWrite, allocator)) return {};
+    if (conditions.empty() && callbacks && callbacks->joinedSourceKeyProbe &&
+        collectJoinedSourceKeyTargets(engine, dbname, tablename, table, context, ownerBeforeWrite,
+            cacheMutex, *allocator, registry, *callbacks->joinedSourceKeyProbe, targets)) return DBStatus::OK;
     const auto probe = conditions.empty() && callbacks && !callbacks->targetPrimaryKeyProbe.empty()
         ? StorageEngine::parseConditions(callbacks->targetPrimaryKeyProbe) : std::vector<StorageEngine::Condition>{};
     const auto& keyConditions = probe.empty() ? conditions : probe;

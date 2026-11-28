@@ -245,6 +245,15 @@ def main():
                   "WHERE t.pad='s' AND t.id=5 AND (t.v=15 AND s.id=t.id) RETURNING t.id,t.v",
                   "UPDATE 1", [["5", "17"]], b"T", name=pair)
             work("ROLLBACK", tag="ROLLBACK", ready=b"I")
+            work("BEGIN", tag="BEGIN", ready=b"T")
+            point(f"UPDATE {pair} t SET pad='marked' FROM {source} s "
+                  "WHERE s.id=t.id AND t.v=s.n RETURNING t.id,t.v",
+                  "UPDATE 2", [["5", "15"], ["6", "18"]], b"T", name=pair)
+            work("ROLLBACK", tag="ROLLBACK", ready=b"I")
+            work("BEGIN", tag="BEGIN", ready=b"T")
+            point(f"DELETE FROM {pair} t USING {source} s WHERE s.id=t.id AND t.v=s.n RETURNING t.id,t.v",
+                  "DELETE 2", [["5", "15"], ["6", "18"]], b"T", name=pair)
+            work("ROLLBACK", tag="ROLLBACK", ready=b"I")
             no_source = "AND nextval('integer_point_empty_calls')>0 AND t.id=s.id RETURNING t.id,t.v"
             point(f"UPDATE {table_key} t SET v=CAST(nextval('integer_point_empty_calls') AS INT) "
                   f"FROM {empty_source} s WHERE t.id=5 {no_source}", "UPDATE 0", [], name=table_key)

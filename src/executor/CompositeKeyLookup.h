@@ -14,4 +14,8 @@ std::map<std::string, std::string> boundMutationValues(
     const TableSchema& table, const Expr* predicate, size_t target,
     const PreparedQuery* query = nullptr);
 
+using SourceKeyReader = std::function<std::optional<std::map<std::string, std::string>>(const RowContext&)>;
+SourceKeyReader boundMutationSourceKey(const TableSchema& table, const Expr* predicate,
+    size_t target, const PreparedQuery& query, const std::vector<size_t>& sources);
+
 } // namespace dbms::composite_key_lookup

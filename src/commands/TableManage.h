@@ -751,6 +751,12 @@ public:
     DBStatus lockMergeTargets(const std::string& dbname, const std::string& tablename,
         uint64_t relationId, const std::set<int64_t>& candidates,
         MergeTargetLocks& locked, std::vector<MergeTargetChange>& changes);
+    struct JoinedSourceKeyProbe {
+        using Visitor = std::function<bool(size_t, const std::map<std::string, std::string>&)>;
+        std::function<bool(const Visitor&)> visit;
+        // Published only after checking every probe against the statement snapshot.
+        std::map<int64_t, std::vector<size_t>> sourceOrdinals;
+    };
     // The physical target occurrence remains distinct even when two tuples
     // have identical nullable values. Optional callbacks preserve the legacy
     // mutation path (RLS/FKs/triggers/locks/indexes) and are never inherited by
@@ -773,6 +779,9 @@ public:
         // On a proven miss, one visible target would still demand the whole
         // source. Only a reader that materializes on first demand can opt in.
         std::function<void()> materializeJoinedSource;
+        // Visit complete target keys in the materialized source. Either
+        // side may decline the probe and reuse those rows in the full join.
+        JoinedSourceKeyProbe* joinedSourceKeyProbe = nullptr;
         std::optional<IntegerHeapEqualityCandidate> integerHeapEquality;
         SqlNewRowCheck checkNewRow;
         std::optional<IntegerPrimaryKeyMutationRange> integerPrimaryKeyRange;

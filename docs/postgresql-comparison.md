@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 按修正清单里的店铺和编号找订单
+
+给 2,048 笔订单和八条修正收集统计信息后，PostgreSQL 18.6 的实测更新使用归并连接，订单主键索引提供了 513 行，排序后的八条修正与其中一笔匹配。SQLite 3.51.1 的同一条更新先扫描八条修正，再用店铺和编号查订单的复合主键。DuckDB 的优化器也用统计信息估算连接两侧的行数，选择连接顺序。 [PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html#joins) · [DuckDB 连接优化](https://duckdb.org/docs/preview/guides/performance/join_operations)
+
+本项目在来源提供完整复合主键时，可以按不同键查目标索引，并按来源原来的顺序检查每个候选。这个策略也支持部分主键取固定值、部分取自清单。缺少主键列的条件仍有性能差距。 [性能报告](performance-report-2026-10-30.md#joined-source-key-cost-20261128)
+
 ## 2026-11-28 · 按店铺和订单号找不到订单时
 
 在 PostgreSQL 18.6 实测中，更新计划先用主键查订单，返回零行，内侧修正表索引的执行次数也为零。另一条删除语句的来源里含有序列调用，这次计划跳过了来源，下一次取号得到 1。SQLite 3.51.1 对同一条更新先用两列主键查订单，再按编号查修正表。DuckDB 的索引文档说明，高选择性的单列等值查找可以使用 ART 索引。 [PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 连接顺序](https://www.sqlite.org/optoverview.html#joins) · [DuckDB 索引扫描](https://duckdb.org/docs/current/guides/performance/indexing)

@@ -8080,7 +8080,8 @@ class BoundDmlExecution {
             callbacks.integerHeapEquality = boundIntegerHeapEquality(where, table_, target_->ordinal);
         return {};
     }
-    void setJoinedTargetPrimaryKeyProbe(const Expr* where, StorageEngine::SqlMutationCallbacks& callbacks) {
+    void setJoinedTargetPrimaryKeyProbe(const Expr* where, StorageEngine::SqlMutationCallbacks& callbacks,
+                                      StorageEngine::JoinedSourceKeyProbe& sourceProbe) {
         // Keep predicates to the right of an effectful expression in their
         // original order. Virtual target inputs can also execute expressions
         // when an original row is decoded for the join.
@@ -8096,6 +8097,22 @@ class BoundDmlExecution {
                 callbacks.materializeJoinedSource = [this] {
                     RowContext source;
                     source_.read(0, source);
+                };
+                return;
+            }
+            auto readKey = composite_key_lookup::boundMutationSourceKey(
+                table_, where, target_->ordinal, *query_, source_.occurrences);
+            if (readKey) {
+                callbacks.joinedSourceKeyProbe = &sourceProbe;
+                sourceProbe.visit = [this, readKey = std::move(readKey)](
+                        const StorageEngine::JoinedSourceKeyProbe::Visitor& visit) {
+                    RowContext source;
+                    for (size_t i = 0; source_.read(i, source); ++i) {
+                        checkForQueryInterrupt();
+                        const auto values = readKey(source);
+                        if (!values || !visit(i, *values)) return false;
+                    }
+                    return true;
                 };
                 return;
             }
@@ -8466,7 +8483,8 @@ private:
             };
             StorageEngine::SqlMutationCallbacks callbacks;
             callbacks.checkNewRow = viewRowCheck_;
-            setJoinedTargetPrimaryKeyProbe(where, callbacks);
+            StorageEngine::JoinedSourceKeyProbe sourceProbe;
+            setJoinedTargetPrimaryKeyProbe(where, callbacks, sourceProbe);
             callbacks.matches=[&](int64_t rid,const SqlRow& old) {
                 if(!matchesView(old))return false;
                 originalTarget = rid;
@@ -8477,7 +8495,14 @@ private:
                 }
                 Match* match = nullptr;
                 RowContext source;
-                for(size_t i=0;source_.read(i,source);++i) {
+                const auto found = sourceProbe.sourceOrdinals.find(rid);
+                const auto* ordinals = found == sourceProbe.sourceOrdinals.end() ? nullptr : &found->second;
+                for (size_t pos = 0; !ordinals || pos < ordinals->size(); ++pos) {
+                    const size_t i = ordinals ? (*ordinals)[pos] : pos;
+                    if (!source_.read(i, source)) {
+                        if (ordinals) throw DbError("XX000", "mutation lost an indexed source occurrence");
+                        break;
+                    }
                     auto row=context(old,&source);
                     if (!qualifies(row)) continue;
                     auto values = assignments(row);

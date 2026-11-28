@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 locate joined write targets from complete composite keys in the source",
+      "gap_ids": ["DML-03"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/composite_primary_mutation_protocol_e2e_test.py", "tests/integer_index_write_protocol_e2e_test.py", "tests/native_delete_using_bound_test.cpp", "tests/with_multisource_dml_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Measure real index probes for source-provided and mixed keys and compare returned values, types and command tags against PostgreSQL 18.6.",
+        "Verify duplicate source effects, NULLs, nonbinary comparisons, source writes, bounded memory, held pages and concurrent key changes.",
+        "Recover committed and rolled-back writes using new and old readers and measure short, fully matching and rejected batches on ext4 and tmpfs."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 stop joining unrelated targets after a checked composite primary key miss",
       "gap_ids": ["DML-03"],
       "status": "partial",

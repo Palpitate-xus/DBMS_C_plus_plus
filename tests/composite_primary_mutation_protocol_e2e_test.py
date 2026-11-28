@@ -40,12 +40,12 @@ def main():
         entry, = (row for row in rows if row[0] == relation)
         return [int(value) for value in entry[1:5]]
 
-    def check_access(action, reads, relation=table, sequential_reads=None):
+    def check_access(action, reads, relation=table, sequential_reads=None, probes=1):
         before = stats(relation)
         action()
         observed = [right - left for left, right in zip(before, stats(relation), strict=True)]
         heap = [0, 0] if sequential_reads is None else [1, sequential_reads]
-        assert observed == [*heap, 1, reads], observed
+        assert observed == [*heap, probes, reads], observed
 
     def where(order, shop=prefix):
         return f" WHERE shop='{shop}' AND ord={order}"
@@ -68,6 +68,65 @@ def main():
         sql(second, 'BEGIN ISOLATION LEVEL ' + isolation, 'BEGIN', ready=b'T')
         second.sendall(typed(b'Q', statement.encode() + b'\0'))
         assert not select.select([second], [], [], 0.25)[0]
+
+    def check_source_keys():
+        orders = 'wire_source_key_orders'
+        changes = 'wire_source_key_changes'
+        sql(first, f'CREATE TABLE {orders}(shop text,id int,qty int,PRIMARY KEY(shop,id))', 'CREATE TABLE')
+        sql(first, f'CREATE TABLE {changes}(n int PRIMARY KEY,shop text,id int,delta int)', 'CREATE TABLE')
+        sql(first, f"INSERT INTO {changes} VALUES (1,'one',1,4),(2,'',2,5),(3,'one',1,6),(4,'absent',1,7)",
+            'INSERT 0 4')
+        bad_source = (f'DELETE FROM {orders} t USING (SELECT shop,100/(4-n) AS id FROM {changes}) s '
+                      'WHERE t.shop=s.shop AND t.id=s.id RETURNING t.id')
+        sql(first, bad_source, 'DELETE 0', rows=[])
+        sql(first, f"INSERT INTO {orders} VALUES ('one',1,10),('',2,20),('keep',3,30)", 'INSERT 0 3')
+        sql(first, bad_source, None, state='22012')
+        sql(first, 'CREATE SEQUENCE wire_source_projections', 'CREATE SEQUENCE')
+        cte = f'WITH s AS MATERIALIZED (SELECT * FROM {changes} ORDER BY n) '
+        keys = 's.shop=t.shop AND t.id=s.id'
+        update = (cte + f"UPDATE {orders} t SET qty=t.qty+s.delta+0*nextval('wire_source_projections') "
+                  f'FROM s WHERE {keys} RETURNING t.id,t.qty,s.n')
+        check_access(lambda: sql(first, update, 'UPDATE 2', rows=[['1','14','1'],['2','25','2']]),
+                     2, orders, sequential_reads=1, probes=3)
+        sql(first, "SELECT currval('wire_source_projections')", 'SELECT 1', rows=[['3']])
+        # A later occurrence for the same key must still run its SET and report errors.
+        sql(first, cte + f'UPDATE {orders} t SET qty=10/(s.n-3) FROM s WHERE {keys}',
+            None, state='22012')
+        sql(first, f'SELECT qty FROM {orders} ORDER BY id', 'SELECT 3', rows=[['14'],['25'],['30']])
+        mixed = (cte + f"DELETE FROM {orders} t USING s WHERE t.shop='one' AND s.id=t.id "
+                 "AND s.n=3 RETURNING t.id,s.delta")
+        check_access(lambda: sql(first, mixed, 'DELETE 1', rows=[['1','6']]),
+                     1, orders, sequential_reads=1, probes=2)
+        # NULL AND another expression can demand that expression. If a
+        # late source row is unusable, discard all earlier probe results.
+        sql(first, f"INSERT INTO {changes} VALUES (5,NULL,2,0)", 'INSERT 0 1')
+        sql(first, cte + f'DELETE FROM {orders} t USING s WHERE {keys} AND 10/s.delta>0',
+            None, state='22012')
+        sql(first, f'SELECT id FROM {orders} ORDER BY id', 'SELECT 2', rows=[['2'],['3']])
+        sql(first, cte + f'DELETE FROM {orders} t USING s WHERE 10/s.delta>0 AND {keys}',
+            None, state='22012')
+        # The source may insert into the target as part of the same command.
+        # Its inserted version only becomes a candidate in a later command.
+        sql(first, f"WITH s AS (INSERT INTO {orders} VALUES ('new',77,11) RETURNING shop,id) "
+            f'DELETE FROM {orders} t USING s WHERE {keys} RETURNING t.id', 'DELETE 0', rows=[])
+        sql(first, f"SELECT qty FROM {orders} WHERE shop='new' AND id=77", 'SELECT 1', rows=[['11']])
+        sql(first, f"WITH s AS (UPDATE {orders} SET shop='moved' WHERE shop='new' AND id=77 RETURNING shop,id) "
+            f'DELETE FROM {orders} t USING s WHERE {keys} RETURNING t.id', 'DELETE 0', rows=[])
+        sql(first, f"SELECT qty FROM {orders} WHERE shop='moved' AND id=77", 'SELECT 1', rows=[['11']])
+        sql(first, f'DELETE FROM {changes} WHERE n=5', 'DELETE 1')
+        for start in range(10, 550, 60):
+            values = ','.join(f"({i},'absent',{i},1)" for i in range(start, start + 60))
+            sql(first, f'INSERT INTO {changes} VALUES '+values, 'INSERT 0 60')
+        sql(first, f"INSERT INTO {changes} VALUES (999,'keep',3,9)", 'INSERT 0 1')
+        sql(first, "SET work_mem='64kB'", 'SET')
+        large = cte + f'UPDATE {orders} t SET qty=s.delta FROM s WHERE {keys} RETURNING t.id,t.qty'
+        def large_update():
+            assert sorted(sql(first, large, 'UPDATE 2')) == [['2','5'],['3','9']]
+        check_access(large_update, 0, orders, sequential_reads=1, probes=0)
+        sql(first, "RESET work_mem", 'RESET')
+        collated = (f"DELETE FROM {orders} t USING (SELECT 'KEEP'::text AS shop,3 AS id) s "
+                    "WHERE t.shop=(s.shop COLLATE nocase) AND t.id=s.id RETURNING t.id")
+        check_access(lambda: sql(first, collated, 'DELETE 1', rows=[['3']]), 0, orders, probes=0)
 
     try:
         sql(first, f'CREATE TABLE {table} (shop text, ord int, note text, PRIMARY KEY(shop,ord))',
@@ -198,6 +257,7 @@ def main():
         check_access(lambda: sql(first, collision, 'DELETE 1', rows=[['first']]),
                      1, relation='wire_compound_separator')
         sql(first, 'SELECT note FROM wire_compound_separator', 'SELECT 1', rows=[['second']])
+        check_source_keys()
     finally:
         if second is not None:
             second.close()

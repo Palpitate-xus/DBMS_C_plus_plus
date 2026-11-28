@@ -3684,12 +3684,39 @@ static bool collectCompositeBetween(const TableSchema& schema, size_t suffix,
     return true;
 }
 
+struct CompositeJoinBindings {
+    const PreparedQuery& query;
+    const std::vector<size_t>& sources;
+    std::map<size_t, std::pair<size_t, size_t>> cells;
+
+    bool bind(size_t targetColumn, const std::string& type, const ColumnRefExpr& column) {
+        if (!column.binding || column.generatedRead || column.preparedSubquery) return false;
+        const auto& binding = *column.binding;
+        const auto& declaration = binding.typeMetadata;
+        if (binding.scopeDepth || binding.mergedUsing || !declaration ||
+            declaration->kind != DatumKind::Scalar || declaration->enumType ||
+            declaration->actualOid != declaration->codecOid || !compositeOperandType(type, binding.declaredType) ||
+            std::find(sources.begin(), sources.end(), binding.sourceOrdinal) == sources.end()) return false;
+        const auto& source = query.sourceRanges.at(binding.sourceOrdinal);
+        const auto& field = source.columns.at(binding.columnOrdinal);
+        if (field.generated || (source.generatedRelation && source.generatedRelation->columns.at(binding.columnOrdinal)))
+            return false;
+        if (field.collation) {
+            const auto& rule = field.collation->collation;
+            if (field.collation->strength == CollationDerivation::Strength::Conflict || rule.usesSystemLocale ||
+                (!rule.comparisonName.empty() && !collation::isBinary(rule.comparisonName))) return false;
+        }
+        cells.emplace(targetColumn, std::make_pair(binding.sourceOrdinal, binding.columnOrdinal));
+        return true;
+    }
+};
+
 static size_t collectCompositePredicates(const TableSchema& schema, const std::vector<size_t>& columns,
         const Expr* predicate, std::optional<size_t> range,
         std::map<size_t, CompositeEqualityInput>& matches,
         std::vector<CompositeSuffixBound>* bounds = nullptr,
         std::optional<size_t> suffix = {}, std::vector<const Expr*>* residual = nullptr,
-        bool stopAtCompleteKey = false) {
+        bool stopAtCompleteKey = false, CompositeJoinBindings* join = nullptr) {
     std::vector<const Expr*> terms{predicate};
     size_t conjuncts = 0;
     while (!terms.empty()) {
@@ -3729,7 +3756,7 @@ static size_t collectCompositePredicates(const TableSchema& schema, const std::v
         const Expr* columnExpr = binary->left.get();
         const auto* column = dynamic_cast<const ColumnRefExpr*>(compositeTextEnvelope(columnExpr));
         const Expr* input = binary->right.get();
-        if (!column) {
+        if (!column || (join && column->binding && column->binding->sourceOrdinal != *range)) {
             columnExpr = input;
             column = dynamic_cast<const ColumnRefExpr*>(compositeTextEnvelope(columnExpr));
             input = binary->left.get();
@@ -3770,7 +3797,10 @@ static size_t collectCompositePredicates(const TableSchema& schema, const std::v
         if (type == "text") input = compositeTextEnvelope(input);
         const std::string inputType = equality ? type : "bigint";
         CompositeEqualityInput termInput{ordinal, key.dataName, inputType, {}, {}};
-        if (!resolveCompositeInput(input, range.has_value(), termInput)) continue;
+        const auto* other = join ? dynamic_cast<const ColumnRefExpr*>(input) : nullptr;
+        if (other && equality) {
+            if (!join->bind(ordinal, type, *other)) continue;
+        } else if (!resolveCompositeInput(input, range.has_value(), termInput)) continue;
         if (equality) matches.emplace(ordinal, std::move(termInput));
         else bounds->push_back({std::move(termInput),
             (binary->op.front() == '>') == (columnExpr == binary->left.get()),
@@ -14155,6 +14185,45 @@ std::map<std::string, std::string> composite_key_lookup::boundMutationValues(
         values.emplace(input.name, std::move(*value));
     }
     return values;
+}
+
+composite_key_lookup::SourceKeyReader composite_key_lookup::boundMutationSourceKey(
+        const TableSchema& table, const Expr* predicate, size_t target,
+        const PreparedQuery& query, const std::vector<size_t>& sources) {
+    const auto columns = compositePrimaryColumns(table);
+    if (columns.empty() || !predicate || std::any_of(columns.begin(), columns.end(),
+        [&](size_t i) { return i >= table.len() || table.cols[i].isNull; })) return {};
+    CompositeJoinBindings join{query, sources, {}};
+    std::map<size_t, CompositeEqualityInput> matches;
+    std::vector<const Expr*> preceding;
+    collectCompositePredicates(table, columns, predicate, target, matches, nullptr, {}, &preceding, true, &join);
+    if (matches.size() != columns.size() || join.cells.empty() ||
+        (!preceding.empty() && !bindStoredPredicates(nullptr, {}, table, target, preceding, &query))) return {};
+    std::map<std::string, std::string> fixed;
+    for (const auto& [ordinal, input] : matches) {
+        if (join.cells.count(ordinal)) continue;
+        auto value = compositeInputValue(input, &query);
+        if (!value) return {};
+        fixed.emplace(input.name, std::move(*value));
+    }
+    return [fixed = std::move(fixed), cells = std::move(join.cells), matches = std::move(matches)]
+            (const RowContext& row) -> std::optional<std::map<std::string, std::string>> {
+        auto values = fixed;
+        for (const auto& [ordinal, cell] : cells) {
+            const auto& [source, column] = cell;
+            if (row.generatedBound(source, column)) return {};
+            const auto& value = row.boundColumn(source, column);
+            const auto& key = matches.at(ordinal);
+            // UNKNOWN can still demand later expressions in an AND. Leave
+            // NULL or noncanonical cells to the original ordered matcher.
+            if (value.isNull || !compositeOperandType(key.type, value.typeName) || value.collationUsesSystemLocale ||
+                (!value.collation.empty() && !collation::isBinary(value.collation))) return {};
+            auto normalized = compositeEqualityValue(key.type, value.value);
+            if (!normalized) return {};
+            values.emplace(key.name, std::move(*normalized));
+        }
+        return values;
+    };
 }
 
 // An ordered LIMIT can stop the scan before reaching later predicates. Only
