@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 支持单行子查询的多列比较
+
+核对了行比较运算符、空值、列数、行数、序列函数的调用顺序和二进制结果。相关子查询按外层行读取。`SQL-04`、`SQL-11` 和 `QRY-05` 保持部分实现。 [测试报告](test-report.md#direct-row-subquery-20261128) · [性能报告](performance-report-2026-10-30.md#direct-row-subquery-cost-20261128)
+
 ## 2026-11-28 · 多列查询减少整数转换
 
 已绑定的内置整数走直接比较，子查询两侧列类型相同可直接核对。受测的多列 `IN` 末行命中和无匹配有所提速。`QRY-05` 保持部分实现。 [测试报告](test-report.md#prepared-integer-comparison-20261128) · [性能报告](performance-report-2026-10-30.md#prepared-integer-comparison-cost-20261128)

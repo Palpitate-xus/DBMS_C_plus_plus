@@ -2317,6 +2317,10 @@ static ExprPtr parseIsExpr(const std::vector<std::string>& tokens, size_t& pos) 
     return left;
 }
 
+static bool startsQueryExpression(const std::string& head) {
+    return head == "select" || head == "with" || head == "values" || head == "table";
+}
+
 // Comparison: =, <>, !=, <, >, <=, >=
 static ExprPtr parseComparisonExpr(const std::vector<std::string>& tokens, size_t& pos) {
     auto left = parseRangeExpr(tokens, pos);
@@ -2344,10 +2348,28 @@ static ExprPtr parseComparisonExpr(const std::vector<std::string>& tokens, size_
                 continue;
             }
         }
+        auto right = parseRangeExpr(tokens, pos);
+        const auto* row = dynamic_cast<const RowExpr*>(left.get());
+        const auto* literal = dynamic_cast<const LiteralExpr*>(right.get());
+        if (row && row->constructor && literal && !literal->arraySubquery) {
+            const auto origin = SQLParser::tokenize(literal->value);
+            if (origin.size() > 1 && origin.front() == "(" &&
+                startsQueryExpression(SQLParser::toLower(origin[1]))) {
+                auto comparison = std::make_unique<QuantifiedComparisonExpr>();
+                comparison->op = std::move(op);
+                comparison->quantifier = QuantifiedComparisonExpr::Quantifier::SingleRow;
+                comparison->sourceBegin = left->sourceBegin;
+                comparison->sourceEnd = right->sourceEnd;
+                comparison->left = std::move(left);
+                comparison->right = std::move(right);
+                left = std::move(comparison);
+                continue;
+            }
+        }
         auto bin = std::make_unique<BinaryOpExpr>();
         bin->op = op;
         bin->left = std::move(left);
-        bin->right = parseRangeExpr(tokens, pos);
+        bin->right = std::move(right);
         left = std::move(bin);
     }
     // PostgreSQL: IS [NOT] NULL binds LOOSER than comparison operators
@@ -2456,7 +2478,7 @@ static ExprPtr parseRangeExpr(const std::vector<std::string>& tokens, size_t& po
             size_t head = pos;
             while (head < tokens.size() && tokens[head] == "(") ++head;
             const auto word = head < tokens.size() ? SQLParser::toLower(tokens[head]) : std::string{};
-            bool query = word == "select" || word == "with" || word == "values" || word == "table";
+            bool query = startsQueryExpression(word);
             if (query && head != pos) {
                 // IN ((SELECT ...), value) is a list despite its first member.
                 int depth = 1;

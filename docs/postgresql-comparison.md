@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 与查询返回的一行比较
+
+PostgreSQL 允许把一组值与子查询返回的一行按列比较，第二行出现时会报错。SQLite 也支持用返回多列的子查询作行比较。DuckDB 的标量子查询会检查只能返回一个结果，也有把相关子查询改写为连接的优化。本项目以已有的逐行执行器读取结果。与外层行无关的子查询在同一次执行中共用一份结果，相关子查询按当前外层行读取。 [PostgreSQL 子查询](https://www.postgresql.org/docs/18/functions-subquery.html#FUNCTIONS-SUBQUERY-ROWCOMPARE) · [SQLite 行值](https://www.sqlite.org/rowvalue.html) · [DuckDB 子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql) · [本项目测试](test-report.md#direct-row-subquery-20261128)
+
 ## 2026-11-28 · 直接比较整数
 
 PostgreSQL 的整数比较函数直接比较有符号值，支持 32 位与 64 位整数互比。SQLite 的虚拟机在两个值均为整数时直接读取其中的整数。DuckDB 按物理类型选择批量比较函数。本项目在已确认两侧类型后直接比较整数，使用完整的十进制输入，保持大整数的精度。 [PostgreSQL 整数比较](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/int8.c) · [SQLite 比较指令](https://github.com/sqlite/sqlite/blob/master/src/vdbe.c) · [DuckDB 批量比较](https://github.com/duckdb/duckdb/blob/main/src/common/vector_operations/comparison_operators.cpp) · [本项目性能报告](performance-report-2026-10-30.md#prepared-integer-comparison-cost-20261128)

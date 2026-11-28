@@ -212,6 +212,38 @@ int main() {
         runtime.closeChildCursors();
         assert(trace->creates == 1 && trace->opens == 1 && trace->closes == 1);
     }
+    for (size_t count : {size_t(0), size_t(1), size_t(2)}) {
+        auto query = std::make_shared<PreparedQuery>(prepareQuery(
+            "SELECT (id,2) = (SELECT 1,2) FROM r", {}, metadata()));
+        const auto* select = static_cast<const SelectStmt*>(query->ast.get());
+        auto* expression = select->selectList.front().expr.get();
+        PreparedQueryExecution runtime(query, &owner, "unused");
+        runtime.prepareExpression(expression);
+        auto trace = std::make_shared<Trace>();
+        runtime.setChildCursorFactory([&](const Stmt* child, const RowContext&) {
+            ++trace->creates;
+            const auto& descriptor = query->statementOutputs.at(child);
+            assert(descriptor.size() == 2);
+            return QueryPlanner::makePreparedCursor(std::make_unique<Rows>(trace, PreparedQueryRows(
+                count, {ExprValue("integer","1"), ExprValue("integer","2")})), descriptor);
+        });
+        runtime.prepareChildCursors();
+        assert(trace->creates == 1 && trace->reads == 0);
+        auto context = runtime.context();
+        const auto ordinal = query->sourceRanges.front().ordinal;
+        runtime.setSourceRow(context, ordinal, {ExprValue("integer","1")});
+        if (count == 2) {
+            expect("21000", [&] { runtime.evaluate(expression, context); });
+        } else {
+            const auto first = runtime.evaluate(expression, context);
+            assert(count == 0 ? first.isNull : first.asBool());
+            runtime.setSourceRow(context, ordinal, {ExprValue("integer","3")});
+            const auto later = runtime.evaluate(expression, context);
+            assert(count == 0 ? later.isNull : !later.isNull && !later.asBool());
+        }
+        runtime.closeChildCursors();
+        assert(trace->opens == 1 && trace->reads == count && trace->closes == 1);
+    }
     for(const bool hash:{false,true}) {
         auto query=std::make_shared<PreparedQuery>(prepareQuery(hash?"SELECT 1=ANY(SELECT id FROM r)":"SELECT 10>ANY(SELECT id FROM r)",{},metadata()));
         auto* select=static_cast<SelectStmt*>(query->ast.get());PreparedQueryExecution runtime(query,&owner,"unused");

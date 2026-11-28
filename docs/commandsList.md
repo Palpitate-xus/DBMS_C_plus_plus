@@ -627,6 +627,8 @@ TABLE [ONLY] table_name [*]
 
 读取表或已填充物化视图的所有列。支持 `FETCH FIRST`、从继承表读取、查询合并，以及用于 `WITH` 和 `FROM` 子查询。也可用于 `EXISTS`、`IN`、`ANY`、`ALL`、取单个值的子查询和 `ARRAY`。当左侧写成 `(product_id, warehouse_id)` 时，比较查询要按同样顺序返回两列。表别名和筛选条件可以写在外层 `SELECT`。 [使用手册](MANUAL.md#table-query)
 
+`(product_id, warehouse_id) = (TABLE chosen)` 可以与 `chosen` 中的一行比较。零行返回空值，多于一行会报错。 [多列比较用法](MANUAL.md#row-subquery)
+
 ### SELECT
 
 **语法**

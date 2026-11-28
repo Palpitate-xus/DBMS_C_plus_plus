@@ -8,6 +8,8 @@
 
 `TABLE` 子查询可用于 `EXISTS`、`IN`、`NOT IN`、`ANY`、`ALL`、标量子查询和 `ARRAY`。左侧为行构造器时，`IN`、`NOT IN`、`ANY` 和 `ALL` 要求两侧列数一致。单值和数组子查询仍要求一列。`TABLE … FOR UPDATE` 仍有差距。未填充的物化视图会返回 `55000`。 [表达式和物化视图测试](test-report.md#table-query-expressions-20261128) · [多列比较测试](test-report.md#row-subquery-20261128)
 
+左侧为行构造器时，也可以写成 `(a,b) = (TABLE source)`，并使用 `<>`、`!=`、`<`、`<=`、`>` 或 `>=`。子查询列数须与左侧一致。零行返回 SQL 空值，两行或以上会报 `21000`。 [单行比较测试](test-report.md#direct-row-subquery-20261128)
+
 ## 2026-11-28 · 用 TABLE 作为物化视图的来源
 
 `CREATE MATERIALIZED VIEW … AS TABLE source` 继承查询输出列的名称和类型，可以显式重命名输出列。`TABLE ONLY` 省略继承子表，来源也可以按列排序并限制行数。刷新沿用定义创建时选中的来源模式。设置或撤销 `WITH NO DATA` 时，已有数据及目录中的填充状态一起提交或回滚。查询的行锁子句在物化视图定义中仍待支持。 [测试范围](test-report.md#matview-table-query-20261128)

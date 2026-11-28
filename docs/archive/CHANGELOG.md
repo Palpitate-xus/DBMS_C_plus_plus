@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 可以用 TABLE 检查表里有没有记录
+
+用 `EXISTS (TABLE stock)` 可以判断库存表里有没有数据。也能用 `TABLE` 查看之前保存的查询结果。
+
+[使用方法](../MANUAL.md#table-query) · [测试报告](../test-report.md#table-query-expressions-20261128) · [性能报告](../performance-report-2026-10-30.md#table-query-expressions-cost-20261128)
+
 ## 2026-11-28 · 一条命令查看整张表
 
 输入 `TABLE stock;` 就能查看库存表里的数据。

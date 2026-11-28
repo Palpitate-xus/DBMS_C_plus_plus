@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 compare a row constructor with the single row of a subquery",
+      "gap_ids": ["SQL-04", "SQL-11", "QRY-05"],
+      "status": "partial",
+      "evidence": ["src/parser/parser.cpp", "src/expression/prepared_query_execution.cpp", "src/expression/ExprEvaluator.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/table_query_protocol_e2e_test.py", "tests/quantified_query_execution_test.cpp", "tests/scalar_subquery_projection_cardinality_test.cpp"],
+      "verification": [
+        "Compare equal and ordered rows, SQL NULLs, width errors, cardinality, and sequence evaluation order with PostgreSQL 18.6.",
+        "Check binary result types, repeat use of the same independent child, and restart from the current outer row for correlated children.",
+        "Check rollback after a cardinality error and restart after interrupted writes, then compare costs with equivalent single-column subqueries."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 avoid redundant conversions in bound integer comparison and quantified row type checks",
       "gap_ids": ["QRY-05"],
       "status": "partial",

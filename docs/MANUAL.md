@@ -1639,6 +1639,16 @@ SELECT (42, 7) NOT IN (TABLE reserved_pairs);
 
 `reserved_pairs` 应该只有商品编号和仓库编号两列，顺序与左侧一致。两项都相等才算匹配。有一项不同就能排除该行。其余字段相等且至少一项是 SQL 空值时，这一行的比较结果是 SQL 空值。若没有匹配而仍有这样的行，则 `IN` 和 `NOT IN` 都返回 SQL 空值。空查询的 `IN` 返回假，`NOT IN` 返回真。 [测试范围](test-report.md#row-subquery-20261128)
 
+用 `=`、`<>` 或大小比较符时，也可以直接与查询选出的一行比较。两边的列数必须一致。查询返回零行时结果为空值，返回两行或更多时会报错。大小比较从左到右进行，第一项不同的字段决定结果。如果比到空值时还无法确定大小，结果为空值。
+
+```sql
+SELECT (42, 7) = (
+    SELECT product_id, warehouse_id FROM stock WHERE id = 123
+);
+```
+
+[单行比较测试](test-report.md#direct-row-subquery-20261128)
+
 ### 基础查询
 
 `WHERE id BETWEEN 1000 AND 1100` 包含两端，起点大于终点时没有匹配。普通表使用单列整数主键，范围命中的记录较少且集中时，查询可以直接用主键查找。按主键排序并限制行数时，数据库可以在范围内取够就停。 [测试与范围](test-report.md#integer-between-range-20261123)

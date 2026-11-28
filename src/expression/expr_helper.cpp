@@ -1359,8 +1359,11 @@ std::string ExprHelper::scalarExpressionIdentity(
                 field(key(binary->right.get()));
         }
         if (const auto* quantified = dynamic_cast<const QuantifiedComparisonExpr*>(node)) {
+            using Quantifier = QuantifiedComparisonExpr::Quantifier;
+            const auto kind = quantified->quantifier == Quantifier::SingleRow ? "single-row" :
+                quantified->quantifier == Quantifier::All ? "all" : "any";
             return "quantified" + field(quantified->op) +
-                field(quantified->quantifier==QuantifiedComparisonExpr::Quantifier::All?"all":"any") +
+                field(kind) +
                 field(quantified->comparison?quantified->comparison->identity:std::string("unprepared")) +
                 field(key(quantified->left.get())) + field(key(quantified->right.get()));
         }

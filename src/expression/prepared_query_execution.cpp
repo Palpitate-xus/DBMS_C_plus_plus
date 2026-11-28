@@ -2055,7 +2055,57 @@ ExprValue PreparedQueryExecution::executeQuantified(const QuantifiedComparisonEx
     if (!compiled->rowComparisons.empty()) {
         const auto& record = static_cast<const RowExpr&>(*compiled->left);
         const auto& descriptor = state.cursor->descriptor();
+        const auto readRow = [&](std::vector<ExprValue>& output) {
+            if (!state.cursor->next(output)) return false;
+            if (output.size() != descriptor.size() ||
+                !std::equal(output.begin(), output.end(), descriptor.begin(),
+                    [](const auto& cell, const auto& column) {
+                        return sameQuantifiedType(cell.typeName, column.type);
+                    }))
+                throw DbError("XX000", "quantified cursor lost its typed row");
+            return true;
+        };
         std::vector<ExprValue> cells;
+        if (compiled->quantifier == QuantifiedComparisonExpr::Quantifier::SingleRow) {
+            const auto requireEnd = [&](std::vector<ExprValue>& extra) {
+                if (readRow(extra))
+                    throw DbError("21000", "more than one row returned by a subquery used as an expression");
+                state.cursor->close();
+            };
+            if (callerDependent) {
+                if (!readRow(cells)) {
+                    state.cursor->close();
+                    return ExprValue("boolean", "", true);
+                }
+                const auto result = evaluator_.comparePreparedRow(
+                    record, cells, compiled->op, compiled->rowComparisons, row);
+                requireEnd(cells);
+                return result;
+            }
+            if (state.eof)
+                return evaluator_.comparePreparedRow(
+                    record, state.rows.front(), compiled->op, compiled->rowComparisons, row);
+            // An independent subquery supplies a row once. Start reading it
+            // when the comparison first reaches a right-hand field, after
+            // evaluating that field's left operand.
+            const auto right = [&]() -> const std::vector<ExprValue>& {
+                if (!state.eof) {
+                    if (readRow(cells)) {
+                        std::vector<ExprValue> extra;
+                        requireEnd(extra);
+                    } else {
+                        state.cursor->close();
+                        cells.clear();
+                        for (const auto& column : descriptor)
+                            cells.emplace_back(column.type, "", true);
+                    }
+                    state.rows.push_back(std::move(cells));
+                    state.eof = true;
+                }
+                return state.rows.front();
+            };
+            return evaluator_.comparePreparedRow(record, right, compiled->op, compiled->rowComparisons, row);
+        }
         bool unknown = false;
         for (size_t i = 0; ; ++i) {
             const auto* current = &cells;
@@ -2063,17 +2113,11 @@ ExprValue PreparedQueryExecution::executeQuantified(const QuantifiedComparisonEx
                 current = &state.rows[i];
             } else {
                 if (state.eof) break;
-                if (!state.cursor->next(cells)) {
+                if (!readRow(cells)) {
                     state.cursor->close();
                     state.eof = !callerDependent;
                     break;
                 }
-                if (cells.size() != descriptor.size() ||
-                    !std::equal(cells.begin(), cells.end(), descriptor.begin(),
-                        [](const auto& cell, const auto& column) {
-                            return sameQuantifiedType(cell.typeName, column.type);
-                        }))
-                    throw DbError("XX000", "quantified cursor lost its typed row");
                 if (!callerDependent) {
                     state.rows.push_back(std::move(cells));
                     current = &state.rows.back();

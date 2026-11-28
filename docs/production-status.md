@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 支持与子查询返回的一行比较
+
+例如 `(product_id, warehouse_id) = (TABLE chosen)` 可以用两个编号和选中的一条记录比较。查询返回零行时结果为空值，返回两行或以上会报错。多次与同一个独立子查询比较时可以复用其结果。 [测试报告](test-report.md#direct-row-subquery-20261128) · [性能报告](performance-report-2026-10-30.md#direct-row-subquery-cost-20261128)
+
 ## 2026-11-28 · 整数比较减少重复转换
 
 已确定两侧是内置整数时，可以直接比较其有符号值。多个字段一起查找时，完全相同的列类型也可直接核对。512 行的多列 `IN` 测试中，查找末行和无匹配在两种文件系统上都更快。使用同一个条件的 `UPDATE` 和 `DELETE` 也更快。 [测试报告](test-report.md#prepared-integer-comparison-20261128) · [性能报告](performance-report-2026-10-30.md#prepared-integer-comparison-cost-20261128)

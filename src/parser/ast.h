@@ -413,7 +413,7 @@ struct BinaryOpExpr : public Expr {
 // not evaluated datum spellings; hash capability belongs to this resolved
 // implementation, never to the raw '=' token alone.
 struct QuantifiedComparisonExpr : public Expr {
-    enum class Quantifier { Any, All };
+    enum class Quantifier { Any, All, SingleRow };
     ExprPtr left, right;
     std::string op;
     Quantifier quantifier = Quantifier::Any; // SOME canonicalizes to ANY.
@@ -426,7 +426,10 @@ struct QuantifiedComparisonExpr : public Expr {
         return !literal || !literal->arraySubquery;
     }
     std::string toString() const override {
-        return (left ? left->toString() : "?") + " " + op +
+        const auto prefix = (left ? left->toString() : "?") + " " + op;
+        if (quantifier == Quantifier::SingleRow)
+            return prefix + " " + (right ? right->toString() : "?");
+        return prefix +
             (quantifier == Quantifier::Any ? " ANY(" : " ALL(") +
             (right ? right->toString() : "?") + ")";
     }

@@ -9277,6 +9277,13 @@ ExprValue ExprEvaluator::comparePreparedRow(const RowExpr& left, const std::vect
         [&](size_t i) -> const ExprValue& { return right[i]; });
 }
 
+ExprValue ExprEvaluator::comparePreparedRow(const RowExpr& left,
+    const std::function<const std::vector<ExprValue>&()>& readRight, const std::string& operation,
+    const std::vector<QueryComparisonBinding>& bindings, const RowContext& context) const {
+    return compareRowFields(*this, left, bindings.size(), operation, bindings, context,
+        [&](size_t i) -> const ExprValue& { return readRight().at(i); });
+}
+
 // ----------------------------------------------------------------------------
 // Built-in scalar functions
 // ----------------------------------------------------------------------------

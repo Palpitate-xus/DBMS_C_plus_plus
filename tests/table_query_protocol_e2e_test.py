@@ -118,6 +118,57 @@ def check_row_subqueries(wire):
     wire.query("SELECT ('invalid','') IN (TABLE state_pairs)", tag=None, state='22P02')
 
 
+def check_single_row_comparisons(wire):
+    for expression, expected in (
+        ('(1,2) = (TABLE pairs ORDER BY a LIMIT 1)', 't'),
+        ('(1,3) <> (TABLE pairs ORDER BY a LIMIT 1)', 't'),
+        ('(1,2) != (TABLE pairs ORDER BY a LIMIT 1)', 'f'),
+        ('(1,2) < (SELECT 1,3)', 't'),
+        ('(1,2) > (SELECT 0,NULL::int)', 't'),
+        ('(1,2) <= (VALUES (1,2))', 't'),
+        ('(1,2) >= ((VALUES (1,2)))', 't'),
+        ('(1,2) = (WITH source AS (SELECT 1,2) TABLE source)', 't'),
+        ('(1,2) = (TABLE pairs LIMIT 0)', None),
+        ('(NULL::int,6) = (SELECT NULL::int,7)', 'f'),
+        ('(1,2) <> (SELECT 1::bigint,NULL::bigint)', None),
+        ('(1,2) < (SELECT 1,NULL::int)', None),
+        ('(9007199254740993,8) = (TABLE pairs ORDER BY a DESC LIMIT 1)', 't'),
+        ('(9007199254740992,8) = (TABLE pairs ORDER BY a DESC LIMIT 1)', 'f'),
+        ('ROW(1) = (VALUES (1))', 't'),
+    ):
+        wire.query(f'SELECT {expression} AS result', rows=[(expected,)], fields=[('result', 16)])
+
+    for expression, state in (
+        ('(1,2) = (TABLE pairs)', '21000'),
+        ('(1,2) = (SELECT 1,2 UNION ALL SELECT 1,2)', '21000'),
+        ('ROW(1) = (TABLE pairs LIMIT 0)', '42601'),
+        ('ROW(1,2,3) = (TABLE pairs LIMIT 0)', '42601'),
+        ('ROW() = (SELECT)', '0A000'),
+        ('(1,2) = (TABLE missing_pairs)', '42P01'),
+        ('(SELECT 1,2) = (1,2)', '42601'),
+    ):
+        wire.query(f'SELECT {expression} AS result', tag=None, state=state)
+
+    wire.query('SELECT p.a, (p.a,p.b) = (SELECT q.a,q.b FROM pairs q '
+               'WHERE q.a=p.a AND q.b IS NOT NULL) AS matched FROM pairs p ORDER BY p.a',
+               rows=[('1','t'), ('2',None), ('3','t'), ('9007199254740993','t')],
+               fields=[('a',20), ('matched',16)], tag='SELECT 4')
+    check_binary_row(wire, 'SELECT (1,2) = (TABLE pairs ORDER BY a LIMIT 1) AS found, '
+                     '(1,2) = (TABLE pairs LIMIT 0) AS missing',
+                     [(b'found',0,0,16,1,-1,1), (b'missing',0,0,16,1,-1,1)], [b'\x01',None])
+    wire.command('CREATE SEQUENCE comparison_calls', 'CREATE SEQUENCE')
+    probe = "(nextval('comparison_calls'),2)"
+    current = "SELECT currval('comparison_calls') AS value"
+    wire.query(f'SELECT {probe} = (TABLE pairs LIMIT 0) AS result',
+               rows=[(None,)], fields=[('result',16)])
+    wire.query(current, rows=[('1',)], fields=[('value',20)])
+    wire.query(f'SELECT {probe} = (TABLE pairs) AS result', tag=None, state='21000')
+    wire.query(current, rows=[('2',)], fields=[('value',20)])
+    wire.query(f'SELECT {probe} = (SELECT a,b FROM pairs WHERE a=p.a LIMIT 0) AS result '
+               'FROM pairs p WHERE p.a=1', rows=[(None,)], fields=[('result',16)])
+    wire.query(current, rows=[('2',)], fields=[('value',20)])
+
+
 def check_table_queries(wire):
     wire.command('CREATE SCHEMA stock_data', 'CREATE SCHEMA')
     wire.command('CREATE TABLE stock_data."Stock" (id int, qty bigint, note varchar(8))', 'CREATE TABLE')
@@ -222,6 +273,7 @@ def check_table_queries(wire):
     table('TABLE stock_data.stock_view ORDER BY id', [first, second])
     check_table_expressions(wire)
     check_row_subqueries(wire)
+    check_single_row_comparisons(wire)
 
 
 def main():
