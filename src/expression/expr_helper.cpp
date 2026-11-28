@@ -2998,9 +2998,15 @@ static ExprEvalResult evalStringImpl(
     // asking RowContext to resolve user identifiers a second time.
     std::vector<ColumnRefExpr*> references;
     bool completeValueReferences = true;
+    bool implicitInputs = false;
     std::function<void(Expr*)> visitValueReferences = [&](Expr* expression) {
         if (!expression) return;
-        if (auto* column = dynamic_cast<ColumnRefExpr*>(expression)) {
+        if (expression->preparedSubquery) implicitInputs = true;
+        if (auto* literal = dynamic_cast<LiteralExpr*>(expression)) {
+            if (literal->parenthesizedQuery() || literal->arraySubquery || literal->value == "*")
+                implicitInputs = true;
+        } else if (auto* column = dynamic_cast<ColumnRefExpr*>(expression)) {
+            if (column->isWildcard) implicitInputs = true;
             references.push_back(column);
         } else if (auto* unary = dynamic_cast<UnaryOpExpr*>(expression)) {
             visitValueReferences(unary->operand.get());
@@ -3021,6 +3027,7 @@ static ExprEvalResult evalStringImpl(
             }
             visitValueReferences(conditional->elseExpr.get());
         } else if (auto* call = dynamic_cast<FunctionCallExpr*>(expression)) {
+            if (call->hasOver || !call->orderBy.empty()) implicitInputs = true;
             for (size_t i = 0; i < call->args.size(); ++i) {
                 // EXTRACT's bare field is grammar, unlike date_part's value
                 // or a schema-qualified extract() argument. Preserve that
@@ -3055,24 +3062,33 @@ static ExprEvalResult evalStringImpl(
             for (auto& item : array->elements) visitValueReferences(item.get());
         } else if (auto* tuple = dynamic_cast<RowExpr*>(expression)) {
             for (auto& item : tuple->elements) visitValueReferences(item.get());
-        } else if (!dynamic_cast<LiteralExpr*>(expression)) {
+        } else {
             // Unknown nodes can hide source dependencies. Keep the original
             // conversion demand until their value children are understood.
             completeValueReferences = false;
         }
     };
     visitValueReferences(select->selectList[0].expr.get());
+    // A helper caller can supply qualified or bare keys. Resolve the same
+    // spelling for storage conversion, input binding and AST substitution.
+    const auto findInput = [](const auto& inputs, const ColumnRefExpr& reference) {
+        if (!reference.schema.empty()) {
+            const auto found = inputs.find(reference.schema + "." + reference.table + "." + reference.column);
+            if (found != inputs.end()) return found;
+        }
+        if (!reference.table.empty()) {
+            const auto found = inputs.find(reference.table + "." + reference.column);
+            if (found != inputs.end()) return found;
+        }
+        return inputs.find(reference.column);
+    };
     const auto needsStorageConversion = [&](const std::string& name) {
         // Generated programs can consume base inputs absent from this AST;
         // coercion slots also carry their own actual owning-value roles.
         if (!completeValueReferences || outputCoercionValues ||
             (datumMetadata && datumMetadata->generatedSource)) return true;
         for (const auto* reference : references) {
-            auto source = row.find(reference->toString());
-            if (source == row.end() && !reference->schema.empty())
-                source = row.find(reference->table + "." + reference->column);
-            if (source == row.end() && !reference->table.empty())
-                source = row.find(reference->column);
+            const auto source = findInput(row, *reference);
             if (source != row.end() && source->first == name) return true;
         }
         return false;
@@ -3082,22 +3098,17 @@ static ExprEvalResult evalStringImpl(
         occupiedKeys.insert(toLower(reference->column));
         occupiedKeys.insert(toLower(reference->toString()));
     }
-    // A literal default cannot read earlier columns of this row. Keep the
-    // normal type analysis and evaluator, including domain and cast errors.
-    const auto* literal = dynamic_cast<const LiteralExpr*>(select->selectList[0].expr.get());
-    const bool standaloneLiteral = literal && !literal->parenthesizedQuery() &&
-        !literal->arraySubquery && !literal->preparedSubquery && !datumMetadata &&
-        !outputCoercionValues;
-    static const std::map<std::string, std::string> noInputs;
-    const auto& inputs = lazyReader ? typeHints : (standaloneLiteral ? noInputs : row);
-    for (const auto& entry : inputs) occupiedKeys.insert(toLower(entry.first));
+    const auto& inputs = lazyReader ? typeHints : row;
+    const bool bindNamedInputsOnly = completeValueReferences && !implicitInputs &&
+        !datumMetadata && !outputCoercionValues;
 
     RowContext ctx;
     std::map<std::string, std::string> bindings;
     std::map<std::string, std::string> lazyOrigins;
     std::map<std::string, ExprValue> lazyValues;
     size_t nextPosition = 0;
-    for (const auto& [name, value] : inputs) {
+    const auto bindInput = [&](const auto& input) {
+        const auto& [name, value] = input;
         if (lazyReader) {
             const std::string typeName = value.empty() ? "unknown" : canonicalTypeName(value);
             std::string key;
@@ -3112,7 +3123,7 @@ static ExprEvalResult evalStringImpl(
             ctx.set(key, std::move(declaration));
             bindings.emplace(name, key);
             lazyOrigins.emplace(key, name);
-            continue;
+            return;
         }
         std::string typeName = inferType(value);
         auto it = typeHints.find(name);
@@ -3159,6 +3170,15 @@ static ExprEvalResult evalStringImpl(
         }
         ctx.set(key,std::move(datum));
         bindings.emplace(name, key);
+    };
+    if (bindNamedInputsOnly) {
+        for (const auto* reference : references) {
+            const auto found = findInput(inputs, *reference);
+            if (found != inputs.end() && !bindings.count(found->first)) bindInput(*found);
+        }
+    } else {
+        for (const auto& entry : inputs) occupiedKeys.insert(toLower(entry.first));
+        for (const auto& entry : inputs) bindInput(entry);
     }
     if(datumMetadata && datumMetadata->generatedSource) {
         const auto& source=*datumMetadata->generatedSource;
@@ -3219,14 +3239,7 @@ static ExprEvalResult evalStringImpl(
     DatumTypePtr outputDeclaration;
     try {
         for (auto* reference : references) {
-            auto binding = bindings.find(reference->toString());
-            // A scalar caller can provide a single prevalidated relation as
-            // bare column keys. Preserve that existing qualifier fallback,
-            // but never fold the column identity or an explicit qualified key.
-            if (binding == bindings.end() && !reference->schema.empty())
-                binding = bindings.find(reference->table + "." + reference->column);
-            if (binding == bindings.end() && !reference->table.empty())
-                binding = bindings.find(reference->column);
+            const auto binding = findInput(bindings, *reference);
             if (binding == bindings.end()) {
                 static const std::set<std::string> sessionValues = {
                     "current_user", "session_user", "current_date",

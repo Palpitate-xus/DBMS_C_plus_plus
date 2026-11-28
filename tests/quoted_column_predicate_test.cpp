@@ -3,6 +3,7 @@
 #include "commands/DdlExecutor.h"
 #include "commands/DmlExecutor.h"
 #include "commands/TableManage.h"
+#include "expression/expr_helper.h"
 #include "parser/parser.h"
 #include "test_utils.h"
 
@@ -13,6 +14,25 @@ extern dbms::StorageEngine g_engine;
 
 int main() {
     dbms::TypeRegistry::instance().bootstrap();
+    // Helper callers may supply the same column at several qualification levels.
+    const std::map<std::string, std::string> values{
+        {"s.t.*", "2"}, {"t.*", "3"}, {"*", "5"}, {"\x01helper_value_0", "11"}
+    };
+    std::map<std::string, std::string> types;
+    for (const auto& column : values) types[column.first] = "integer";
+    const std::string expression = "s.t.\"*\" + t.\"*\" + \"*\" + \"*\" + \"\x01helper_value_0\"";
+    const auto direct = dbms::ExprHelper::evalString(expression, values, types);
+    assert(direct.ok && direct.value == "26");
+    std::map<std::string, int> reads;
+    const auto lazy = dbms::ExprHelper::evalStringWithLazyColumns(
+        expression, types, [&](const std::string& key) {
+            ++reads[key];
+            return std::optional<std::string>(values.at(key));
+        });
+    assert(lazy.ok && lazy.value == direct.value);
+    assert(reads.size() == 4);
+    for (const auto& column : reads) assert(column.second == 1);
+
     const std::string database = testDbPath("quoted_column_predicate");
     cleanupTestDb("quoted_column_predicate");
     assert(g_engine.createDatabase(database) == dbms::DBStatus::OK);

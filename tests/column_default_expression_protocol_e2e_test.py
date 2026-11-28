@@ -54,6 +54,20 @@ def main():
         # An unencoded expression on another row must not poison a query for
         # a genuine constant, or the identity-only catalog projection.
         wire.command("CREATE TABLE expression_probe.computed(id integer DEFAULT 1+2)", "CREATE TABLE")
+        # The two quoted names decode to different physical columns. Each
+        # expression must bind its own inputs, including repeated references.
+        wire.command('CREATE TABLE expression_probe.inputs('
+                     '"*" int DEFAULT (3+4), """*""" int, '
+                     'total int GENERATED ALWAYS AS ("*"+2*"""*"""+"*") STORED, '
+                     'CHECK ("""*""" > "*"))', "CREATE TABLE")
+        wire.query('INSERT INTO expression_probe.inputs ("""*""") VALUES (10) RETURNING *',
+                   rows=[("7", "10", "34")], tag="INSERT 0 1")
+        wire.query('UPDATE expression_probe.inputs SET "*"=3 RETURNING *',
+                   rows=[("3", "10", "26")], tag="UPDATE 1")
+        wire.query('UPDATE expression_probe.inputs SET """*"""=2', state="23514", tag=None)
+        for extended in (False, True):
+            Wire(client, sock, extended).query('SELECT * FROM expression_probe.inputs',
+                                               rows=[("3", "10", "26")])
         lookup = wire.send_statements("SELECT 'expression_probe.target'::regclass::oid AS id")
         target = int(client.data_row_values(lookup)[0][0])
         # Read both rows back through INSERT. Explicit input cells, a quoted
