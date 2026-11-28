@@ -1,27 +1,27 @@
 # 更新日志
 
 <details>
-<summary>参考另一张表修改订单时少读无关记录</summary>
+<summary>按修正清单改一笔订单更快了</summary>
 
-例如，从修正清单读取新数量时，数据库可以先按店铺和订单号找到要改的订单。
+给出店铺和订单号，就能按清单里的数量调整订单。在有 2,048 笔订单的测试中，改一笔的耗时从约 193 至 200 毫秒降到 3.6 毫秒。
 
 2026-11-28 · [使用方法](docs/MANUAL.md#write-by-primary-key) · [测试报告](docs/test-report.md#joined-composite-mutation-20261128) · [性能报告](docs/performance-report-2026-10-30.md#joined-composite-mutation-cost-20261128)
 
 </details>
 
 <details>
-<summary>按订单编号和状态修改数据时少读记录</summary>
+<summary>只修改仍待处理的订单更快了</summary>
 
-例如，给出店铺和订单号后，数据库可以直接找到订单，再检查它是否仍待发货。
+按店铺和订单号修改数量时，可以要求订单仍处于待处理状态。在有 2,048 笔订单的测试中，这次更新从约 27 至 29 毫秒缩短到 3.1 毫秒。
 
 2026-11-28 · [使用方法](docs/MANUAL.md#write-by-primary-key) · [测试报告](docs/test-report.md#composite-mutation-filter-20261128) · [性能报告](docs/performance-report-2026-10-30.md#composite-mutation-filter-cost-20261128)
 
 </details>
 
 <details>
-<summary>按编号批量修改或删除时少读无关记录</summary>
+<summary>一次修改一段连续编号的订单</summary>
 
-例如，先算出要增加的数量，再修改 21 到 28 号订单时，数据库可以直接找到这个范围内的记录。
+一条语句可以先准备数据，再批量修改订单。测试表里有 2,048 笔订单，修改其中第 21 到 28 号的耗时从约 70 至 75 毫秒降到 14 毫秒。
 
 2026-11-28 · [使用方法](docs/MANUAL.md#write-by-primary-key) · [测试报告](docs/test-report.md#bound-mutation-key-20261128) · [性能报告](docs/performance-report-2026-10-30.md#bound-mutation-key-cost-20261128)
 
