@@ -1439,6 +1439,18 @@ INSERT INTO users (ID, NAME) VALUES (100, 'New') RETURNING ID, NAME;
 
 目前适用于记录写入日志且无索引、主键、唯一约束、外键、排斥约束或可延迟约束的分区表。独立子表的 `CREATE TABLE ... PARTITION OF` 和含分区写入的两阶段提交仍待支持。[插入测试](test-report.md#transactional-partition-insert-20261122) · [修改分区表中的记录](#修改分区表中的记录) · [删除分区表中的记录](#删除分区表中的记录)
 
+<a id="literal-column-defaults"></a>
+#### 一次写入多个固定默认值
+
+用 `DEFAULT` 为列指定固定值后，插入时可以只写有变化的列。例如下面的语句只给订单号赋值，数量和备注会自动填入。
+
+```sql
+CREATE TABLE supply_order (id integer, qty integer DEFAULT 7, note text DEFAULT '');
+INSERT INTO supply_order (id) VALUES (41) RETURNING id, qty, note;
+```
+
+结果中的数量是 7，备注是空字符串。直接给可空列写入 `NULL` 会保留空值。在多列都使用固定整数默认值的测试中，写入耗时明显下降。具体耗时见[性能报告](performance-report-2026-10-30.md#literal-default-cost-20261128)。
+
 ### 插入时如何找空位
 
 插入记录时，数据库先尝试空闲空间记录推荐的页。推荐页忙或空间不够时，会尝试下一个推荐页和表的最后一页。这些尝试不会等待页锁，拿到锁后会核对实际空间和 `fillfactor` 要为更新预留的空间。找不到合适的页时，继续逐页查找，必要时增加数据页。[锁页与恢复测试](test-report.md#insert-page-choice-20261119)

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 宽表写入固定默认值
+
+固定值可以直接进入原有类型检查和求值步骤，省去对同一行其他列的重复整理。含默认值的写入专项中，新旧程序 52/52 组结果相同，其中 49 组符合 PostgreSQL 18.6。DML-01 和 SQL-07 继续列为部分实现。[测试报告](test-report.md#literal-default-rows-20261128) · [宽表写入耗时](performance-report-2026-10-30.md#literal-default-cost-20261128)
+
 ## 2026-11-28 · 没有列的表支持插入、删除和撤销
 
 普通表支持默认行、按查询结果批量写入、逐行返回计算值、保存点和事务回滚。来源可以是普通表，也可以是已支持的返回多行的函数。涉及的 DML-01、QRY-13 和 PROTO-03 仍为部分实现。 [写入测试](test-report.md#zero-column-writes-20261128) · [宽表和零列表耗时](performance-report-2026-10-30.md#zero-column-write-cost-20261128)

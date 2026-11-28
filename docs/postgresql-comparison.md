@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 计算固定默认值需要读取哪些数据
+
+PostgreSQL 执行常量表达式时，直接读取已保存的值及其是否为空。SQLite 的整数指令可以直接把值写进结果寄存器。DuckDB 的常量执行器让结果引用常量本身。这些实现都能在读取常量时省去读取当前行其他列的工作。[PostgreSQL 18.6 表达式执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExprInterp.c) · [SQLite 整数指令](https://www.sqlite.org/opcode.html#Integer) · [DuckDB 常量执行器](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/expression_executor/execute_constant.cpp)
+
+本库现在也会跳过整理这些无关列的步骤。在 512 列全取固定默认值的磁盘测试中，写一行约 29 毫秒，PostgreSQL 18.6 约 2.2 到 2.3 毫秒。加入返回列后两者的差距更大。 [逐项耗时](performance-report-2026-10-30.md#literal-default-cost-20261128)
+
 ## 2026-11-28 · 表里没有列时，怎样计算写入的行数
 
 PostgreSQL 允许用 `DEFAULT VALUES` 插入一行。它在展开 `RETURNING *` 后检查结果至少有一列。SQLite 也用 `DEFAULT VALUES` 写入一行，但这一形式后面不能接它的冲突处理子句。DuckDB 的 `INSERT … SELECT` 按来源查询的行写入，省略的目标列取默认值。[PostgreSQL INSERT](https://www.postgresql.org/docs/18/sql-insert.html) · [PostgreSQL 18.6 的返回列检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c) · [SQLite INSERT](https://sqlite.org/lang_insert.html) · [DuckDB INSERT](https://duckdb.org/docs/2.0/sql/statements/insert)
