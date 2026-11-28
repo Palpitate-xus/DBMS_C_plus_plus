@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并的更新分支可给一组列赋值
+
+普通表的 `MERGE` 支持 `SET (a,b) = (value1,value2)` 和 `SET (a,b) = ROW(value1,value2)`，可以同其他赋值一起写。列名和右侧的值按位置对应，每项表达式读取旧行。两侧数量不同时返回 `42601`。把子查询的结果分配给多列仍返回 `0A000`。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-row-assignment-20261128)
+
 ## 2026-11-28 · 合并的更新分支可使用默认值
 
 在普通表的 `WHEN MATCHED` 和 `WHEN NOT MATCHED BY SOURCE` 更新分支中，`SET column = DEFAULT` 使用当前列或域的默认值，对未配置默认值的普通列使用 SQL 空值。同一分支内其他赋值仍读取更新前的行。自动编号和其他会取新值的默认表达式只对实际执行的更新求值，生成列由存储层按新数据计算。 [用法](MANUAL.md#merge) · [测试范围](test-report.md#merge-update-default-20261128)

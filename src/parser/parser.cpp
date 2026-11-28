@@ -5567,9 +5567,10 @@ ParseResult SQLParser::parseDelete(const std::string& sql) {
 ParseResult SQLParser::parseMerge(const std::string& sql) {
     ParseResult r;
     auto tokens = tokenize(sql);
-    const auto fail = [&](const std::string& message) {
+    const auto fail = [](const std::string& message, const char* state = "42601") {
         ParseResult failed;
         failed.error = message;
+        failed.sqlState = state;
         return failed;
     };
     if (tokens.size() < 5) return fail("MERGE statement too short");
@@ -5671,13 +5672,39 @@ ParseResult SQLParser::parseMerge(const std::string& sql) {
                 return fail("MERGE UPDATE requires SET");
             }
             ++pos;
+            const auto isDefault = [](const ExprPtr& value) {
+                const auto* literal = dynamic_cast<const LiteralExpr*>(value.get());
+                return literal && SQLParser::toLower(literal->value) == "default";
+            };
+            const auto isDefaultToken = [](const std::string& token) {
+                return SQLParser::toLower(token) == "default";
+            };
+            const auto readColumn = [&](std::string& name) {
+                const size_t begin = pos;
+                return parseQualifiedIdentifier(tokens, pos, name) && pos == begin + 1 &&
+                    isColumnIdentifierKeyword(name);
+            };
             while (true) {
                 if (pos >= tokens.size() || tokens[pos] == ";" ||
                     toLower(tokens[pos]) == "when" ||
                     toLower(tokens[pos]) == "returning") {
                     return fail("MERGE UPDATE SET requires an assignment");
                 }
-                const std::string column = tokens[pos++];
+                const bool grouped = tokens[pos] == "(";
+                std::string column;
+                std::vector<std::string> columns;
+                if (grouped) {
+                    do {
+                        ++pos;
+                        std::string name;
+                        if (!readColumn(name)) return fail("MERGE UPDATE requires a target column name");
+                        columns.push_back(std::move(name));
+                    } while (pos < tokens.size() && tokens[pos] == ",");
+                    if (pos >= tokens.size() || tokens[pos++] != ")")
+                        return fail("MERGE UPDATE target column list is malformed");
+                } else if (!readColumn(column)) {
+                    return fail("MERGE UPDATE requires a target column name");
+                }
                 if (pos >= tokens.size() || tokens[pos] != "=") {
                     return fail("MERGE UPDATE assignment requires =");
                 }
@@ -5687,13 +5714,31 @@ ParseResult SQLParser::parseMerge(const std::string& sql) {
                 if (!expression || pos == expressionStart) {
                     return fail("MERGE UPDATE assignment requires an expression");
                 }
-                const auto* literal = dynamic_cast<const LiteralExpr*>(expression.get());
-                if ((!literal || toLower(literal->value) != "default") &&
-                    std::any_of(tokens.begin() + expressionStart, tokens.begin() + pos,
-                        [](const std::string& token) { return toLower(token) == "default"; })) {
-                    return fail("DEFAULT must be the entire MERGE UPDATE assignment");
+                auto* row = grouped ? dynamic_cast<RowExpr*>(expression.get()) : nullptr;
+                if (grouped && (!row || !row->constructor)) {
+                    const auto* literal = dynamic_cast<const LiteralExpr*>(expression.get());
+                    if (literal && !literal->value.empty() && literal->value.front() == '(')
+                        return fail("subquery assignment to a MERGE column list is not implemented", "0A000");
+                    return fail("source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression",
+                                "0A000");
                 }
-                wc.updateSet.emplace_back(column, std::move(expression));
+                const auto begin = tokens.begin() + expressionStart;
+                const auto end = tokens.begin() + pos;
+                if (row) {
+                    if (row->elements.size() != columns.size())
+                        return fail("number of columns does not match number of values");
+                    if (std::count_if(begin, end, isDefaultToken) !=
+                        std::count_if(row->elements.begin(), row->elements.end(), isDefault))
+                        return fail("DEFAULT must be the entire MERGE UPDATE assignment");
+                    // Each expression is assigned to a separate column, but
+                    // all values are evaluated against the original row.
+                    for (size_t i = 0; i < columns.size(); ++i)
+                        wc.updateSet.emplace_back(std::move(columns[i]), std::move(row->elements[i]));
+                } else {
+                    if (!isDefault(expression) && std::any_of(begin, end, isDefaultToken))
+                        return fail("DEFAULT must be the entire MERGE UPDATE assignment");
+                    wc.updateSet.emplace_back(std::move(column), std::move(expression));
+                }
                 if (pos >= tokens.size() || tokens[pos] != ",") break;
                 ++pos;
             }

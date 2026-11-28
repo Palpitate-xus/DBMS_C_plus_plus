@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · MERGE 可在同一组里更新多列
+
+已支持括号和 `ROW(...)` 两种写法，可以在同一组中引用来源和旧值，也可以使用 `DEFAULT`。子查询赋值、复杂列路径和完整并发重检仍待实现。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-row-assignment-20261128) · [性能报告](performance-report-2026-10-30.md#merge-row-assignment-cost-20261128)
+
 ## 2026-11-28 · MERGE 的更新分支可恢复默认值
 
-已覆盖普通表中单列 `SET column = DEFAULT`、身份列、生成列、普通域和数组域。多个单列赋值可以一起使用，赋值表达式读取修改前的行。列清单赋值、子查询赋值和完整并发重检仍待实现。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-update-default-20261128) · [性能报告](performance-report-2026-10-30.md#merge-update-default-cost-20261128)
+已覆盖普通表中单列 `SET column = DEFAULT`、身份列、生成列、普通域和数组域。多个单列赋值可以一起使用，赋值表达式读取修改前的行。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-update-default-20261128) · [性能报告](performance-report-2026-10-30.md#merge-update-default-cost-20261128)
 
 ## 2026-11-28 · MERGE 的插入分支可使用默认值
 

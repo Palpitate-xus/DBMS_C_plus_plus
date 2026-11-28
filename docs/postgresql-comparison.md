@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并时给一组列赋值
+
+PostgreSQL 18 的 `MERGE` 支持用括号中的值、`ROW(...)` 或返回单行的子查询更新一组列。SQLite 的普通 `UPDATE` 也支持用一组值或子查询更新多列，并在写入前取齐各项。DuckDB 的普通 `UPDATE` 提供按 `FROM` 连接或子查询取值的写法。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [SQLite 行值](https://www.sqlite.org/rowvalue.html#row_values_in_update_statements) · [DuckDB UPDATE](https://duckdb.org/docs/lts/sql/statements/update)
+
+本项目已支持前两种写法。每个更新分支在语句开始时确定目标列，每行复用同一份修改前的数据来计算各项。直接从子查询给一组列赋值，以及并发更新后的完整条件重检，仍待实现。 [测试报告](test-report.md#merge-row-assignment-20261128) · [性能报告](performance-report-2026-10-30.md#merge-row-assignment-cost-20261128)
+
 ## 2026-11-28 · 合并时将已有列改回默认值
 
 PostgreSQL 18 支持在 `MERGE` 的更新分支中将单列改回默认值。自动编号列会取下一个编号，生成列按更新后的行计算。SQLite 的普通 `UPDATE` 对同一行先计算各项右侧表达式，再修改列值。DuckDB 的 `MERGE` 支持用多个条件选择更新或删除分支，并检查同一目标行被重复修改的情况。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL UPDATE](https://www.postgresql.org/docs/18/sql-update.html) · [SQLite UPDATE](https://www.sqlite.org/lang_update.html) · [DuckDB MERGE](https://duckdb.org/docs/stable/sql/statements/merge_into)
 
-本项目复用普通 `UPDATE` 的默认值解析，语句开始时准备表达式，锁定待更新的行后按行计算。其他赋值读取修改前的数据。更新分支的整组列赋值、子查询赋值和完整并发重检仍待实现。 [测试报告](test-report.md#merge-update-default-20261128) · [性能报告](performance-report-2026-10-30.md#merge-update-default-cost-20261128)
+本项目复用普通 `UPDATE` 的默认值解析，语句开始时准备表达式，锁定待更新的行后按行计算。其他赋值读取修改前的数据。 [测试报告](test-report.md#merge-update-default-20261128) · [性能报告](performance-report-2026-10-30.md#merge-update-default-cost-20261128)
 
 ## 2026-11-28 · 在合并的插入分支使用默认值
 

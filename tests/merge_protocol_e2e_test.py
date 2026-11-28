@@ -613,6 +613,87 @@ def check_update_defaults(runner, client, sock):
           names=("id", "qty", "label"), types=(23, 23, 25), tag="SELECT 3")
 
 
+def check_row_assignments(runner, client, sock, *, reference=False):
+    check = checked_queries(runner, client, sock)
+    table = "merge_pair"
+    check(f"CREATE TABLE {table}(id int PRIMARY KEY,a bigint DEFAULT 8,b bigint,"
+          "marker text DEFAULT '',saved bigint,calc bigint GENERATED ALWAYS AS (a*10+b) STORED)",
+          tag="CREATE TABLE")
+    check(f"INSERT INTO {table}(id,a,b,marker) VALUES(1,11,21,'one'),(2,12,22,'two'),(3,13,23,'three')",
+          tag="INSERT 0 3")
+    prefix = f"MERGE INTO {table} t USING (VALUES (1,3::bigint)) s(k,n) ON t.id=s.k "
+    update = prefix + "WHEN MATCHED THEN UPDATE SET "
+    check(update + "(a,b)=((t.b,t.a+s.n)), (marker)=ROW('default'), saved=t.a "
+          "WHEN NOT MATCHED BY SOURCE AND t.id=2 THEN UPDATE SET (b,a,marker,calc)=ROW(t.a,DEFAULT,(DEFAULT),DEFAULT) "
+          "RETURNING t.id,old.a AS before,t.a,t.b,t.marker,t.saved,t.calc",
+          rows=[("1", "11", "21", "14", "default", "11", "224"),
+                ("2", "12", "8", "12", "", None, "92")],
+          names=("id", "before", "a", "b", "marker", "saved", "calc"),
+          types=(23, 20, 20, 20, 25, 20, 20), tag="MERGE 2")
+    check(update + "(a,b)=ROW(DEFAULT,NULL) RETURNING t.a,t.b,t.calc",
+          rows=[("8", None, None)], names=("a", "b", "calc"), types=(20, 20, 20), tag="MERGE 1")
+
+    for assignments, state in (("(a,b)=ROW(1)", "42601"), ("(a,b)=(1,2,3)", "42601"),
+                               ("(a,b)=(1,2), a=3", "42601"), ("(a,a)=(1,2)", "42601"),
+                               ("(a,missing)=(1,2)", "42703"), ("(a,b)=(7)", "0A000"),
+                               ("(a,b)=(coalesce(DEFAULT,7),2)", "42601"), ("(a,b)=(DEFAULT+1,2)", "42601"),
+                               ("(a,calc)=ROW(1,2)", "428C9"), ("(a,b,)=(1,2)", "42601")):
+        check(update.replace("ON t.id=s.k", "ON false") + assignments, state=state)
+    if not reference:
+        check(update + "(a,b)=(SELECT t.b,t.a)", state="0A000")
+    check(f"SELECT a,b FROM {table} WHERE id=1", rows=[("8", None)],
+          names=("a", "b"), types=(20, 20), tag="SELECT 1")
+
+    check("CREATE SEQUENCE merge_pair_order START WITH 40", tag="CREATE SEQUENCE")
+    check(update + "(b,a)=ROW(nextval('merge_pair_order'),nextval('merge_pair_order')) "
+          "RETURNING t.a,t.b",
+          rows=[("40", "41")], names=("a", "b"), types=(20, 20), tag="MERGE 1")
+    check(update + "b=nextval('merge_pair_order'),a=nextval('merge_pair_order') RETURNING t.a,t.b",
+          rows=[("42", "43")], names=("a", "b"), types=(20, 20), tag="MERGE 1")
+
+    check("CREATE TABLE merge_pair_unique(id int PRIMARY KEY,a int,b int UNIQUE)", tag="CREATE TABLE")
+    check("INSERT INTO merge_pair_unique VALUES(1,10,10),(2,20,20),(3,30,30)", tag="INSERT 0 3")
+    check("BEGIN", tag="BEGIN", ready=b"T")
+    check("SAVEPOINT merge_pair_save", tag="SAVEPOINT", ready=b"T")
+    check("MERGE INTO merge_pair_unique t USING (VALUES(1,11),(2,30)) s(k,v) ON t.id=s.k "
+          "WHEN MATCHED THEN UPDATE SET (a,b)=(s.v+1,s.v)", state="23505", ready=b"E")
+    check("ROLLBACK TO SAVEPOINT merge_pair_save", tag="ROLLBACK", ready=b"T")
+    check("SELECT id,a,b FROM merge_pair_unique", rows=[("1", "10", "10"), ("2", "20", "20"), ("3", "30", "30")],
+          names=("id", "a", "b"), types=(23, 23, 23), tag="SELECT 3", ready=b"T")
+    check("COMMIT", tag="COMMIT")
+
+    check("CREATE ROLE merge_pair_writer", tag="CREATE ROLE")
+    check(f"GRANT SELECT ON {table} TO merge_pair_writer", tag="GRANT")
+    check(f"GRANT UPDATE(a) ON {table} TO merge_pair_writer", tag="GRANT")
+    check("SET ROLE merge_pair_writer", tag="SET")
+    check(update + "(a)=ROW(2)", tag="MERGE 1")
+    check(update.replace("ON t.id=s.k", "ON false") + "(a,b)=ROW(3,4)", state="42501")
+    check("RESET ROLE", tag="RESET")
+
+    sql = update.replace("3::bigint", "$1::bigint") + "(a,b,marker)=ROW(s.n,t.a,NULL) RETURNING t.a,t.b,t.marker"
+    name = b"merge_pair_binary\0"
+    sync = client.typed(b"S")
+    parameter_types = struct.pack("!HI", 1, 20)
+    parse = client.typed(b"P", name + sql.encode() + b"\0" + parameter_types)
+    sock.sendall(parse + client.typed(b"D", b"S" + name) + sync)
+    described = client.read_until_ready(sock)
+    assert [kind for kind, _ in described] == [b"1", b"t", b"T", b"Z"], described
+    assert described[1][1] == parameter_types, described
+    oid = int(client.data_row_values(client.simple_query(sock, f"SELECT '{table}'::regclass::oid"))[0][0])
+    fields = [(b"a", oid, 2, 20, 8, -1), (b"b", oid, 3, 20, 8, -1), (b"marker", oid, 4, 25, -1, -1)]
+    assert client.row_description_fields(described) == [(*field, 0) for field in fields], described
+    number = 9007199254740993
+    arguments = struct.pack("!HHHiqHH", 1, 1, 1, 8, number, 1, 1)
+    # Leave the generated expression inside its exact signed bigint range.
+    sock.sendall(client.typed(b"B", b"\0" + name + arguments) + client.typed(b"D", b"P\0") +
+                 client.typed(b"E", b"\0" + bytes(4)) + sync)
+    executed = client.read_until_ready(sock)
+    assert [kind for kind, _ in executed] == [b"2", b"T", b"D", b"C", b"Z"], executed
+    assert client.row_description_fields(executed) == [(*field, 1) for field in fields], executed
+    assert client.data_row_values(executed) == [[struct.pack("!q", number), struct.pack("!q", 2), None]], executed
+    assert executed[-2:] == [(b"C", b"MERGE 1\0"), (b"Z", b"I")], executed
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -763,6 +844,7 @@ def main():
         check_primary_key_targets(runner, client, sock)
         check_insert_actions(runner, client, sock)
         check_update_defaults(runner, client, sock)
+        check_row_assignments(runner, client, sock)
         print("[MERGE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

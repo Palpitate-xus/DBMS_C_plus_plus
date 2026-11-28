@@ -2664,26 +2664,15 @@ bool evaluateStructuredExpression(
 }
 
 bool evaluateStructuredSqlExpression(
-    const Expr* expression,
-    const std::map<std::string, std::string>& targetValues,
-    const TableSchema& targetTable, const std::string& targetQualifier,
-    const std::vector<StructuredSourceRelation>& sources,
-    const StructuredSourceTuple& sourceRows,
-    const std::string& currentDB, SqlCell& value,
-    const GeneratedRelationPtr& targetGeneration,
-    const std::string& oidAssignmentColumn) {
-    ExprEvaluator evaluator;
-    evaluator.setCurrentDB(currentDB);
-    ExprValue result = evaluator.eval(
-        expression, structuredRelationContext(targetValues, targetTable,
-                                              targetQualifier, sources,
-                                              sourceRows,currentDB,true,targetGeneration));
-    if (!oidAssignmentColumn.empty() && !result.isUnknown()) {
+    const Expr* expression, const Column& column, const RowContext& context,
+    ExprEvaluator& evaluator, const std::string& currentDB, SqlCell& value) {
+    ExprValue result = evaluator.eval(expression, context);
+    if (column.dataType == "oid" && !result.isUnknown()) {
         const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
         const auto input = assignment_input_detail::unknownLiteral(literal) &&
             ExprHelper::inferParsedInputType(literal) == "unknown"
             ? "unknown" : result.typeName;
-        validateAssignmentInput({oidAssignmentColumn, "oid"}, expression, input);
+        validateAssignmentInput({column.dataName, "oid"}, expression, input);
         result = coerceEvaluatedAssignment(std::move(result), "oid", currentDB);
     }
     if (result.isNull) {
@@ -5665,7 +5654,11 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         const Expr* expression;
         bool useDefault;
     };
-    std::map<const MergeStmt::WhenClause*, std::vector<UpdateAssignment>> deferredUpdates;
+    struct UpdateAction {
+        std::vector<UpdateAssignment> assignments;
+        bool hasDefault = false;
+    };
+    std::map<const MergeStmt::WhenClause*, UpdateAction> updateActions;
     std::map<std::string, const Expr*> defaultExpressions;
     const std::vector<StructuredSourceRelation> noSources;
     std::set<std::string> updateColumns;
@@ -5712,8 +5705,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                 return unsupported("UPDATE action has an empty SET list");
             }
             std::set<std::string> clauseColumns;
-            std::vector<UpdateAssignment> assignments;
-            bool hasDefault = false;
+            auto& update = updateActions[&clause];
+            update.assignments.reserve(clause.updateSet.size());
             for (const auto& [rawColumn, expression] : clause.updateSet) {
                 const std::string name = identifier(rawColumn);
                 if (!clauseColumns.insert(name).second)
@@ -5727,9 +5720,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                     // Generated values are recomputed by the storage engine
                     // from the resulting row, even for a generated-only SET.
                     if (column->generatedExpr.empty()) {
-                        assignments.push_back({&*column, expression.get(), true});
+                        update.assignments.push_back({&*column, expression.get(), true});
                         defaultExpressions.try_emplace(name, nullptr);
-                        hasDefault = true;
+                        update.hasDefault = true;
                     }
                     continue;
                 }
@@ -5742,15 +5735,12 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                 }
                 if (!column->generatedExpr.empty() || column->identityKind == 'a')
                     throw DbError("428C9", "column \"" + name + "\" can only be updated to DEFAULT");
-                assignments.push_back({&*column, expression.get(), false});
+                update.assignments.push_back({&*column, expression.get(), false});
             }
-            if (hasDefault) {
-                // Preserve the order of evaluation for a default and an
-                // explicit expression that draw from the same sequence.
-                std::sort(assignments.begin(), assignments.end(),
-                    [](const auto& a, const auto& b) { return a.column < b.column; });
-                deferredUpdates.emplace(&clause, std::move(assignments));
-            }
+            // PostgreSQL evaluates assignments in physical column order,
+            // including expressions from a ROW constructor.
+            std::sort(update.assignments.begin(), update.assignments.end(),
+                [](const auto& a, const auto& b) { return a.column < b.column; });
         } else if (action == "insert") {
             auto& insert = insertActions[&clause];
             if (clause.insertDefaultValues) continue;
@@ -5860,6 +5850,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     }
 
     std::unique_ptr<PreparedQueryExecution> defaultExecution;
+    RowContext defaultContext;
     bool needsArrayDomainDefaults = false;
     if (!defaultExpressions.empty()) {
         // Bind only the default assignments against the original target
@@ -5880,6 +5871,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             defaultExecution->prepareExpression(expression.get());
             defaultExpressions.at(identifier(name)) = expression.get();
         }
+        defaultContext = defaultExecution->context();
     }
 
     if (sourceQuery) {
@@ -5986,7 +5978,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
 
     struct PendingUpdate {
         SqlRow values;
-        const std::vector<UpdateAssignment>* assignments = nullptr;
+        const UpdateAction* deferredAction = nullptr;
         const StructuredSourceTuple* source = nullptr;
         size_t targetIndex = 0;
     };
@@ -6018,13 +6010,31 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     size_t expectedUpdates = 0;
     size_t expectedDeletes = 0;
 
-    const auto evaluateAssignment = [&](const Expr* expression, const std::string& column,
-                                         size_t targetIndex, const StructuredSourceTuple& rows,
-                                         SqlCell& value) {
-        const auto oidTarget = columnAssignmentType(targetSchema, column) == "oid" ? column : std::string{};
-        return evaluateStructuredSqlExpression(
-            expression, targetRows[targetIndex], targetSchema, targetQualifier, sources,
-            rows, s.currentDB, value, targetGeneration, oidTarget);
+    const auto evaluateUpdateAssignments = [&](const UpdateAction& action, size_t targetIndex,
+            const StructuredSourceTuple& rows, SqlRow& updates, StorageEngine::OwningSqlRow* convertedDomains) {
+        std::optional<RowContext> row;
+        ExprEvaluator evaluator;
+        evaluator.setCurrentDB(s.currentDB);
+        for (const auto& assignment : action.assignments) {
+            const auto& column = *assignment.column;
+            auto& cell = updates[column.dataName];
+            if (!assignment.useDefault) {
+                if (!row) row.emplace(structuredRelationContext(
+                    targetRows[targetIndex], targetSchema, targetQualifier,
+                    sources, rows, s.currentDB, true, targetGeneration));
+                if (!evaluateStructuredSqlExpression(
+                        assignment.expression, column, *row, evaluator, s.currentDB, cell))
+                    return false;
+                continue;
+            }
+            auto value = defaultExecution->evaluate(defaultExpressions.at(column.dataName), defaultContext);
+            cell = value.isNull ? SqlCell{} : SqlCell{stored_regtype_detail::storageText(value)};
+            if (convertedDomains && column.isArray && !column.domainName.empty() &&
+                value.compound && value.compound->validatedArrayDomainOid) {
+                convertedDomains->emplace(column.dataName, std::move(value));
+            }
+        }
+        return true;
     };
     auto planTargetAction = [&](
         size_t targetIndex, const MergeStmt::WhenClause* clause,
@@ -6059,25 +6069,18 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             return false;
         }
         PendingUpdate update;
-        if (const auto plan = deferredUpdates.find(clause); plan != deferredUpdates.end()) {
-            update.assignments = &plan->second;
+        const auto& plan = updateActions.at(clause);
+        if (plan.hasDefault) {
+            update.deferredAction = &plan;
             update.source = &rows;
             update.targetIndex = targetIndex;
-        } else {
-            for (const auto& [rawColumn, expression] : clause->updateSet) {
-                if (isDefaultValue(expression)) continue;
-                const auto column = identifier(rawColumn);
-                SqlCell value;
-                if (!evaluateAssignment(expression.get(), column, targetIndex, rows, value)) {
-                    evaluationFailed = true;
-                    return false;
-                }
-                update.values[column] = std::move(value);
-            }
+        } else if (!evaluateUpdateAssignments(plan, targetIndex, rows, update.values, nullptr)) {
+            evaluationFailed = true;
+            return false;
         }
         const auto [it, inserted] = pendingUpdates.try_emplace(key, std::move(update));
         if (!inserted && (it->second.values != update.values ||
-                          it->second.assignments != update.assignments || it->second.source != update.source)) {
+                          it->second.deferredAction != update.deferredAction || it->second.source != update.source)) {
             std::cout << "ERROR: MERGE cannot distinguish duplicate target "
                          "rows with different UPDATE values (SQLSTATE 0A000)"
                       << std::endl;
@@ -6099,21 +6102,21 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             if (!clause || lower(clause->action) == "do nothing") continue;
             const auto& action = insertActions.at(clause);
             PendingInsert pending{{}, action.identityOverride};
+            std::optional<RowContext> row;
+            ExprEvaluator evaluator;
+            evaluator.setCurrentDB(s.currentDB);
             for (size_t i = 0; i < action.columns.size(); ++i) {
                 const auto& column = *action.columns[i];
                 const auto& expression = clause->insertValues[i];
                 if (isDefaultValue(expression) || (column.identityKind &&
                     action.identityOverride == StorageEngine::IdentityOverride::User)) continue;
-                const auto oidTarget = columnAssignmentType(targetSchema, column.dataName) == "oid"
-                    ? column.dataName : std::string{};
-                SqlCell value;
+                if (!row) row.emplace(structuredRelationContext(
+                    emptyTarget, noTargetSchema, "", sources, sourceRows[sourceIndex], s.currentDB, false));
                 if (!evaluateStructuredSqlExpression(
-                        expression.get(), emptyTarget, noTargetSchema, "",
-                        sources, sourceRows[sourceIndex], s.currentDB, value, {}, oidTarget)) {
+                        expression.get(), column, *row, evaluator, s.currentDB, pending.values[column.dataName])) {
                     evaluationFailed = true;
                     break;
                 }
-                pending.values[column.dataName] = std::move(value);
             }
             if (evaluationFailed) break;
             pendingInserts.push_back(std::move(pending));
@@ -6180,27 +6183,13 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                 rowValueKey(logicalValues(oldValues)));
             if (it == pendingUpdates.end()) return false;
             const auto& update = it->second;
-            if (!update.assignments) {
+            if (!update.deferredAction) {
                 effectiveUpdates = update.values;
                 return true;
             }
-            const auto context = defaultExecution->context();
-            for (const auto& assignment : *update.assignments) {
-                const auto& column = *assignment.column;
-                if (!assignment.useDefault) {
-                    if (!evaluateAssignment(assignment.expression, column.dataName, update.targetIndex,
-                                            *update.source, effectiveUpdates[column.dataName]))
-                        throw DbError("22023", "MERGE UPDATE expression evaluation failed");
-                    continue;
-                }
-                auto value = defaultExecution->evaluate(defaultExpressions.at(column.dataName), context);
-                effectiveUpdates[column.dataName] = value.isNull
-                    ? SqlCell{} : SqlCell{stored_regtype_detail::storageText(value)};
-                if (convertedDomains && column.isArray && !column.domainName.empty() &&
-                    value.compound && value.compound->validatedArrayDomainOid) {
-                    convertedDomains->emplace(column.dataName, std::move(value));
-                }
-            }
+            if (!evaluateUpdateAssignments(*update.deferredAction, update.targetIndex,
+                                           *update.source, effectiveUpdates, convertedDomains))
+                throw DbError("22023", "MERGE UPDATE expression evaluation failed");
             validateIntervalTargetInputs(targetSchema, effectiveUpdates);
             return true;
         };
@@ -8746,6 +8735,8 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
     const ParseResult parsed = parser.parse(parseInput);
     if (!parsed.success || !parsed.stmt) {
         handled = true;
+        if (parsedCmd == SqlCommand::Merge && parsed.sqlState == "0A000")
+            throw DbError(parsed.sqlState, parsed.error);
         const char* statementName = parsedCmd == SqlCommand::Update ? "UPDATE" :
                                     parsedCmd == SqlCommand::Delete ? "DELETE" :
                                     parsedCmd == SqlCommand::Merge ? "MERGE" : "INSERT";
