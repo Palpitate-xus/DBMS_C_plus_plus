@@ -1438,7 +1438,7 @@ UPDATE orders SET status = 'shipped'
 WHERE shop = 'north' AND id = 42 AND status = 'pending';
 ```
 
-参考另一张表时也可先查找这个目标。下面从修正表取数量，并用完整主键定位订单。`DELETE ... USING` 同样支持。索引未命中时按原来的流程检查来源。 [测试报告](test-report.md#joined-composite-mutation-20261128)
+参考另一张表时也可先查找这个目标。下面从修正表取数量，并用完整主键定位订单。`DELETE ... USING` 同样支持。在当前事务快照下，如果索引确认这个订单不存在，数据库只需检查表中是否还有一笔可见订单。有可见订单时仍会读取修正清单，包括清单中可能报错的计算。空表会跳过只读的清单查询。如果清单由带 `INSERT` 的 `WITH` 子句生成，即使外层删除零行，插入也会随事务提交或回滚。 [测试报告](test-report.md#joined-composite-miss-20261128)
 
 ```sql
 UPDATE orders AS t SET quantity = s.quantity FROM order_corrections AS s

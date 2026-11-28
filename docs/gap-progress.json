@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 stop joining unrelated targets after a checked composite primary key miss",
+      "gap_ids": ["DML-03"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/integer_index_write_protocol_e2e_test.py", "tests/composite_primary_mutation_protocol_e2e_test.py", "tests/with_multisource_dml_protocol_e2e_test.py", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Verify zero-row writes, source effects and errors with a populated, empty or sparsely populated target and an older transaction snapshot.",
+        "Compare both write commands under an unrelated page lock, check binary parameter execution and zero-row command completion, and verify committed and rolled-back writes by data-modifying sources after recovery.",
+        "Compare updates, deletes, prepared statements and source CTEs against two baseline instances and PostgreSQL 18.6 on ext4 and tmpfs."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 probe a known complete composite key for UPDATE FROM and DELETE USING",
       "gap_ids": ["DML-03"],
       "status": "partial",

@@ -768,9 +768,11 @@ public:
         // Recheck a joined target against its original source matches and
         // transfer the qualifying match from the old RID to the locked RID.
         std::function<bool(int64_t, int64_t, const SqlRow&)> recheckJoinedTarget;
-        // Necessary key comparisons for a checked hit. A miss leaves joined
-        // source demand with the heap scan, which remains authoritative.
+        // Necessary target-key comparisons for a joined mutation.
         std::vector<std::string> targetPrimaryKeyProbe;
+        // On a proven miss, one visible target would still demand the whole
+        // source. Only a reader that materializes on first demand can opt in.
+        std::function<void()> materializeJoinedSource;
         std::optional<IntegerHeapEqualityCandidate> integerHeapEquality;
         SqlNewRowCheck checkNewRow;
         std::optional<IntegerPrimaryKeyMutationRange> integerPrimaryKeyRange;

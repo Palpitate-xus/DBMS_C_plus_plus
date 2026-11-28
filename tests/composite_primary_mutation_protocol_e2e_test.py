@@ -40,20 +40,22 @@ def main():
         entry, = (row for row in rows if row[0] == relation)
         return [int(value) for value in entry[1:5]]
 
-    def check_access(action, reads, relation=table):
+    def check_access(action, reads, relation=table, sequential_reads=None):
         before = stats(relation)
         action()
         observed = [right - left for left, right in zip(before, stats(relation), strict=True)]
-        assert observed == [0, 0, 1, reads], observed
+        heap = [0, 0] if sequential_reads is None else [1, sequential_reads]
+        assert observed == [*heap, 1, reads], observed
 
     def where(order, shop=prefix):
         return f" WHERE shop='{shop}' AND ord={order}"
 
-    def bind(name, shop, order):
+    def bind(name, shop, order, describe=True):
         value = shop.encode()
         payload = (b'\0' + name + b'\0' + pack('!HHHI', 1, 1, 2, len(value)) +
                    value + pack('!iiHH', 4, order, 1, 1))
-        first.sendall(typed(b'B', payload) + typed(b'D', b'P\0') +
+        description = typed(b'D', b'P\0') if describe else b''
+        first.sendall(typed(b'B', payload) + description +
                       typed(b'E', b'\0' + pack('!I', 0)) + typed(b'S'))
         return client.read_until_ready(first)
 
@@ -144,6 +146,15 @@ def main():
         prepare(b'remove_order', delete+" WHERE ord=$2 AND shop=$1 RETURNING note")
         check_access(lambda: observe(bind(b'write_order', prefix, 2), 'UPDATE 1', rows=[['binary']]), 1)
         check_access(lambda: observe(bind(b'remove_order', '', 4), 'DELETE 1', rows=[['empty']]), 1)
+        prepare(b'joined_miss', delete+" AS t USING (SELECT 1 AS id) s "
+                "WHERE t.shop=$1 AND t.ord=$2 AND s.id=t.ord RETURNING t.note")
+
+        def binary_miss():
+            frames = bind(b'joined_miss', "O'Brien", 999, describe=False)
+            assert [kind for kind, _ in frames] == [b'2', b'C', b'Z'], frames
+            observe(frames, 'DELETE 0', rows=[])
+
+        check_access(binary_miss, 0, sequential_reads=1)
 
         second = socket.create_connection(('127.0.0.1', server['port']), timeout=runner.wire_timeout())
         client.startup(second, 'alice', 'info')

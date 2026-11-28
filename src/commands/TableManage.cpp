@@ -35790,11 +35790,12 @@ static std::optional<DBStatus> matchCurrentCompositePrimaryKey(
         StorageEngine& engine, const std::string& dbname, const std::string& tablename,
         const TableSchema& table, const std::vector<StorageEngine::Condition>& conditions,
         Context& context, uint64_t ownerBeforeWrite, std::recursive_mutex& cacheMutex,
-        PageAllocator* allocator, Registry& registry, std::set<int64_t>& targets, bool requireHit) {
+        PageAllocator* allocator, Registry& registry, std::set<int64_t>& targets,
+        const StorageEngine::SqlMutationCallbacks* join) {
     if (!primary_key_index::isCompoundKey(table) || conditions.empty()) return {};
     const auto values = composite_key_lookup::compactValues(table, conditions);
     if (values.empty()) return {};
-    const auto indexFailure = requireHit ? std::optional<DBStatus>{} : DBStatus::IO_ERROR;
+    const auto indexFailure = join ? std::optional<DBStatus>{} : DBStatus::IO_ERROR;
     checkForQueryInterrupt();
     const auto fence = currentIndexSnapshotFence(context, dbname, false, registry);
     if (!fence) return {};
@@ -35846,12 +35847,24 @@ static std::optional<DBStatus> matchCurrentCompositePrimaryKey(
                     predicate, row, table, &syntax, metadata.get());
             })) targets.insert(rid);
     }
-    // A join with no eligible key still reads its source when the target
-    // contains other visible rows. Only a hit can replace the heap scan.
-    if (requireHit && targets.empty()) return {};
+    const bool joinedMiss = join && targets.empty();
+    if (joinedMiss && !join->materializeJoinedSource) return {};
     context.hasRead = true;
     context.querySnapshotUsed = true;
     recordTableScan(dbname, tablename, candidates.size(), true, false);
+    if (joinedMiss) {
+        // A nonempty outer input demands the source even when every pair
+        // fails the key comparison. A colliding visible index entry already
+        // proves this. Otherwise stop the statement's heap scan at one row.
+        bool hasVisibleTarget = !candidates.empty();
+        if (!hasVisibleTarget) {
+            auto scan = engine.beginHeapScan(dbname, tablename, table);
+            HeapScanRow first;
+            hasVisibleTarget = scan->next(first);
+            recordTableScan(dbname, tablename, hasVisibleTarget ? 1 : 0, false, false);
+        }
+        if (hasVisibleTarget) join->materializeJoinedSource();
+    }
     return DBStatus::OK;
 }
 
@@ -35872,7 +35885,7 @@ static std::optional<DBStatus> matchCurrentMutationPrimaryKey(
         return DBStatus::OK;
     }
     return matchCurrentCompositePrimaryKey(engine, dbname, tablename, table, keyConditions,
-        context, ownerBeforeWrite, cacheMutex, allocator, registry, targets, !probe.empty());
+        context, ownerBeforeWrite, cacheMutex, allocator, registry, targets, probe.empty() ? nullptr : callbacks);
 }
 
 enum class IntegerHeapCollection { Unavailable, Collected, IoError };

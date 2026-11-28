@@ -268,10 +268,16 @@ def main():
             fallback(f"{producer}DELETE FROM {table_key} t USING p "
                      "WHERE t.id=999 AND t.id=p.id RETURNING t.id,t.v", "DELETE 0", [], ready=b"I", name=table_key)
             assert work("SELECT nextval('integer_point_join_calls')", tag="SELECT 1") == [["10"]]
-            fallback(f"{producer}DELETE FROM {pair} t USING p "
-                     "WHERE t.id=999 AND t.v=1 AND t.id=p.id RETURNING t.id,t.v",
-                     "DELETE 0", [], ready=b"I", name=pair)
+            work("SET lock_timeout=800", tag="SET", ready=b"I")
+            point(f"{producer}DELETE FROM {pair} t USING p "
+                  "WHERE t.id=999 AND t.v=1 AND t.id=p.id RETURNING t.id,t.v",
+                  "DELETE 0", [], name=pair)
             assert work("SELECT nextval('integer_point_join_calls')", tag="SELECT 1") == [["15"]]
+            point(f"{producer}UPDATE {pair} t SET v=p.n FROM p "
+                  "WHERE t.id=999 AND t.v=1 AND t.id=p.id RETURNING t.id,t.v",
+                  "UPDATE 0", [], name=pair)
+            assert work("SELECT nextval('integer_point_join_calls')", tag="SELECT 1") == [["20"]]
+            work("SET lock_timeout=0", tag="SET", ready=b"I")
             # Materialization of every source row precedes assignments even
             # when the index selects the only eligible target immediately.
             failing_source = (f"UPDATE {pair} t SET v=CAST(s.n+nextval('compound_join_set_calls') AS INT) "
@@ -279,6 +285,35 @@ def main():
             for keys in ("t.id=5 AND t.v=15", "t.id=999 AND t.v=1"):
                 work(failing_source + keys + " AND t.id=s.id", expected_state="22012", ready=b"I")
             work("SELECT currval('compound_join_set_calls')", expected_state="55000", ready=b"I")
+            # Only a snapshot-visible target demands the source. Put the
+            # last visible row beyond the first page, then delete it from a
+            # second session while the reader holds its original snapshot.
+            sparse = "compound_join_sparse"
+            work(f"CREATE TABLE {sparse}(id INT,v INT,pad VARCHAR(504),PRIMARY KEY(id,v))", tag="CREATE TABLE")
+            missing_update = failing_source.replace(f"UPDATE {pair} ", f"UPDATE {sparse} ") + (
+                "t.id=999 AND t.v=1 AND t.id=s.id")
+            work(missing_update, tag="UPDATE 0", ready=b"I")
+            work(f"INSERT INTO {sparse} VALUES {wide_values}", tag="INSERT 0 45")
+            work("CHECKPOINT", tag="CHECKPOINT")
+            sparse_image = (database / f"{sparse}.dt").read_bytes()
+            assert 45 not in heap_page(sparse_image[page_size:2 * page_size])[1]
+            work(f"DELETE FROM {sparse} WHERE id<45", tag="DELETE 44")
+            work(missing_update, expected_state="22012", ready=b"I")
+            work("BEGIN ISOLATION LEVEL REPEATABLE READ", tag="BEGIN", ready=b"T")
+            assert work(f"SELECT id FROM {sparse}", tag="SELECT 1", ready=b"T") == [["45"]]
+            query(f"DELETE FROM {sparse} WHERE id=45 AND v=135", tag="DELETE 1")
+            work(missing_update, expected_state="22012", ready=b"E")
+            work("ROLLBACK", tag="ROLLBACK", ready=b"I")
+            work(missing_update, tag="UPDATE 0", ready=b"I")
+            work("SELECT currval('compound_join_set_calls')", expected_state="55000", ready=b"I")
+            work("BEGIN", tag="BEGIN", ready=b"T")
+            inserted_source = (f"WITH added AS (INSERT INTO {sparse}(id,v) VALUES(999,1) RETURNING id) "
+                               f"DELETE FROM {sparse} t USING added WHERE t.id=999 AND t.v=1 AND t.id=added.id "
+                               "RETURNING t.id,t.v")
+            assert work(inserted_source, tag="DELETE 0", ready=b"T", returning=True) == []
+            assert work(f"SELECT id,v FROM {sparse}", tag="SELECT 1", ready=b"T") == [["999", "1"]]
+            work("ROLLBACK", tag="ROLLBACK", ready=b"I")
+            assert work(f"SELECT id,v FROM {sparse}", tag="SELECT 0") == []
             work("BEGIN ISOLATION LEVEL READ COMMITTED", tag="BEGIN", ready=b"T")
             fallback(f"UPDATE {table_key} t SET v=t.v+s.n FROM {source} s "
                      "WHERE t.id=s.id AND t.id=5 RETURNING t.id,t.v",

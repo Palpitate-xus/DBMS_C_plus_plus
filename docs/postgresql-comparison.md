@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 按店铺和订单号找不到订单时
+
+在 PostgreSQL 18.6 实测中，更新计划先用主键查订单，返回零行，内侧修正表索引的执行次数也为零。另一条删除语句的来源里含有序列调用，这次计划跳过了来源，下一次取号得到 1。SQLite 3.51.1 对同一条更新先用两列主键查订单，再按编号查修正表。DuckDB 的索引文档说明，高选择性的单列等值查找可以使用 ART 索引。 [PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 连接顺序](https://www.sqlite.org/optoverview.html#joins) · [DuckDB 索引扫描](https://duckdb.org/docs/current/guides/performance/indexing)
+
+本项目保留了原有来源计算顺序。对已知完整复合主键的更新和删除，确认主键不存在后，目标表只需提供一笔可见订单，就会读取整份修正清单。来源查询中的取号和除零仍然生效。这个步骤省去了其他订单与清单的逐行比较。 [测试报告](test-report.md#joined-composite-miss-20261128)
+
 ## 2026-11-28 · 带来源表的更新和删除按复合主键找目标
 
 PostgreSQL 的 `UPDATE ... FROM` 和 `DELETE ... USING` 用其他表挑出要改的记录，也可返回来源列。SQLite 3.51.1 在受测的 `UPDATE ... FROM` 中先按两列主键查找目标，再按编号查找来源。DuckDB 也支持 `UPDATE ... FROM` 和 `DELETE ... USING`。 [PostgreSQL 更新](https://www.postgresql.org/docs/18/sql-update.html) · [PostgreSQL 删除](https://www.postgresql.org/docs/18/sql-delete.html) · [SQLite 更新](https://www.sqlite.org/lang_update.html#update_from) · [DuckDB 更新](https://duckdb.org/docs/2.0/sql/statements/update) · [DuckDB 删除](https://duckdb.org/docs/2.0/sql/statements/delete)
 
-本项目把已有的目标主键查找用于带来源表的写入。完整主键已知且索引确认命中时，只检查这条目标记录，从原来的来源行中取值。未命中时沿用原有扫描来保留来源查询的计算和报错。 [测试报告](test-report.md#joined-composite-mutation-20261128)
+本项目把已有的目标主键查找用于带来源表的写入。完整主键已知且索引确认命中时，只检查这条目标记录，从原来的来源行中取值。该版本在未命中时仍扫描目标表。 [测试报告](test-report.md#joined-composite-mutation-20261128)
 
 ## 2026-11-28 · 按完整主键定位后检查其他条件
 

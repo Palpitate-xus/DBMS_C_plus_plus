@@ -8080,24 +8080,31 @@ class BoundDmlExecution {
             callbacks.integerHeapEquality = boundIntegerHeapEquality(where, table_, target_->ordinal);
         return {};
     }
-    std::vector<std::string> joinedTargetPrimaryKeyProbe(const Expr* where) const {
+    void setJoinedTargetPrimaryKeyProbe(const Expr* where, StorageEngine::SqlMutationCallbacks& callbacks) {
         // Keep predicates to the right of an effectful expression in their
         // original order. Virtual target inputs can also execute expressions
         // when an original row is decoded for the join.
         if (std::any_of(table_.cols.begin(), table_.cols.end(),
-                       [](const Column& column) { return column.generatedKind == 'v'; })) return {};
+                       [](const Column& column) { return column.generatedKind == 'v'; })) return;
         // Removing earlier targets must leave source evaluation ahead of all
         // joined WHERE and SET effects. The built-in readers fill their cache
         // on the first read, including any errors from later source rows.
         if (!viewSource_ && source_.materializesOnFirstRead) {
             auto conditions = boundCompositePrimaryKeyCandidates(where, table_, target_->ordinal, query_.get());
-            if (!conditions.empty()) return conditions;
+            if (!conditions.empty()) {
+                callbacks.targetPrimaryKeyProbe = std::move(conditions);
+                callbacks.materializeJoinedSource = [this] {
+                    RowContext source;
+                    source_.read(0, source);
+                };
+                return;
+            }
         }
         while (const auto* binary = dynamic_cast<const BinaryOpExpr*>(where)) {
             if (binary->op != "AND" || binary->preparedSubquery) break;
             where = binary->left.get();
         }
-        return integerEqualityCandidates(where);
+        callbacks.targetPrimaryKeyProbe = integerEqualityCandidates(where);
     }
     DmlResult result(const std::vector<ReturningRowImage>& rows,const std::string& command,size_t count,
                      const std::vector<RowContext>* sources=nullptr,
@@ -8459,7 +8466,7 @@ private:
             };
             StorageEngine::SqlMutationCallbacks callbacks;
             callbacks.checkNewRow = viewRowCheck_;
-            callbacks.targetPrimaryKeyProbe = joinedTargetPrimaryKeyProbe(where);
+            setJoinedTargetPrimaryKeyProbe(where, callbacks);
             callbacks.matches=[&](int64_t rid,const SqlRow& old) {
                 if(!matchesView(old))return false;
                 originalTarget = rid;
