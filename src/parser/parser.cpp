@@ -3886,6 +3886,8 @@ static std::unique_ptr<FromItem> parseFromAtom(const std::vector<std::string>& t
         SQLParser parser;
         item->subquerySql = joinParserTokens(nestedTokens, 0, nestedTokens.size());
         auto nested = parser.parse(item->subquerySql);
+        if (!nested.isValid() && nested.sqlState == "42601")
+            retainDeclarationSyntaxError(DbError("42601", nested.error));
         if (!nested.isValid() || !dynamic_cast<SelectStmt*>(nested.stmt.get())) return nullptr;
         item->type = FromItem::Type::Subquery;
         item->subquery = std::move(nested.stmt);

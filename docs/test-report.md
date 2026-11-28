@@ -2,12 +2,25 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="derived-set-query-20261128"></a>
+## 2026-11-28 · 在合并结果里继续查询
+
+同一客户端专项对照 PostgreSQL 18.6，检查了 `FROM` 与 `JOIN` 里的 `UNION`、`UNION ALL`、`INTERSECT ALL` 和 `EXCEPT ALL`。核对了 SQL 空值、重复行计数、精确大整数、列别名、二进制结果、组内排序和合并后的条数限制。合并两边列数不同或 `FETCH … WITH TIES` 缺少排序时返回 `42601`。 [客户端专项](../tests/table_query_protocol_e2e_test.py)
+
+用序列检查外层 `LIMIT 1` 不会提前执行未读到的右侧查询。`EXPLAIN ANALYZE` 显示合并步骤。读完整个五行结果时，该步骤实际输出五行。加上 `LIMIT 1` 后实际输出一行。两个用例的外层子查询读取器均报告保留零行。 [性能报告](performance-report-2026-10-30.md#derived-set-query-cost-20261128)
+
+在 ext4 和 tmpfs 上各用新版及旧版重启，共 4 组。用旧版创建数据，新版从合并结果插入两行，核对了 9,000 字节文本、空字符串、空值和大整数。重复插入因主键冲突报 `23505`，回滚后数据完整。在下一笔删除提交前强制退出，两代程序重启后都读到已提交的两行。
+
+15 个客户端专项通过 13 个，8 个原生专项最终通过。已有原生专项改用当前的集合执行入口，保留原断言。两个客户端专项在旧版复现相同失败。其中派生表与 `WITH` 的专项有 96 个未匹配的用例，包含列来源与列描述差异。另一个是单列 `IN` 除零前先发列描述。最终受测程序 SHA-256 为 `06e93a6027e6f38608ea28861291494004f1a66627935c92db2589d202dd8709`。 [派生表专项](../tests/derived_with_dispatch_protocol_e2e_test.py) · [单列比较专项](../tests/quantified_query_demand_protocol_e2e_test.py) · [原生专项](../tests/prepared_set_clause_execution_test.cpp)
+
+额外对照发现，带 `GROUP BY` 的同类查询、引用外层列的 `LATERAL` 合并以及合并去重使用显式排序规则时仍有差距。
+
 <a id="parenthesized-subquery-20261128"></a>
 ## 2026-11-28 · 先从各组取值，再合并结果
 
 本项目和 PostgreSQL 18.6 通过同一客户端专项。核对了 `UNION` 去重、`UNION ALL` 保留重复、组内和合并后的排序及行数限制。`OFFSET` 跳过全部结果时返回带类型的空值。单值和单行比较遇到第二行会报 `21000`。`FETCH … WITH TIES` 缺少排序会报 `42601`。覆盖引用外层行的查询、整数和布尔二进制结果，以及带括号的算术表达式、`IN` 列表和普通字符串。 [客户端专项](../tests/table_query_protocol_e2e_test.py)
 
-15 个客户端专项通过 14 个，5 个原生专项全部通过。旧版和新版的剩余失败相同，扩展协议执行 `SELECT 1 IN (SELECT 1/0)` 时先发了布尔列描述，再报 `22012`。`FROM ((TABLE probe) UNION ALL (VALUES (8,9))) AS q` 在本项目中仍报 `42P01`。本轮验证了表达式内的查询。 [单列比较专项](../tests/quantified_query_demand_protocol_e2e_test.py)
+15 个客户端专项通过 14 个，5 个原生专项全部通过。两代程序的剩余失败相同，扩展协议执行 `SELECT 1 IN (SELECT 1/0)` 时先发了布尔列描述，再报 `22012`。这版执行 `FROM ((TABLE probe) UNION ALL (VALUES (8,9))) AS q` 会报 `42P01`，后续版本已经修复。 [单列比较专项](../tests/quantified_query_demand_protocol_e2e_test.py) · [后续修复](#derived-set-query-20261128)
 
 在 ext4 与 tmpfs 上分别用新旧程序重启，共 4 组。数据先由旧版写入，再由新版用括号内的 `UNION ALL` 作为 `UPDATE` 和 `DELETE` 的条件。多行错误可以回滚。强制退出后保留已提交的更新，恢复未提交的删除。新版 SHA-256 为 `08ebad8eb247ab028e87ce50829542bac2f72b0ecc6b8257537ccf6047a116b9`。 [性能报告](performance-report-2026-10-30.md#parenthesized-subquery-cost-20261128)
 

@@ -10,7 +10,9 @@
 
 左侧为行构造器时，也可以写成 `(a,b) = (TABLE source)`，并使用 `<>`、`!=`、`<`、`<=`、`>` 或 `>=`。子查询列数须与左侧一致。零行返回 SQL 空值，两行或以上会报 `21000`。 [单行比较测试](test-report.md#direct-row-subquery-20261128)
 
-取单个值、比较一行及受测的 `IN`、`ALL` 和 `EXISTS` 表达式可以使用带括号的 `UNION` 或 `UNION ALL` 子查询。受测的 `ORDER BY`、`LIMIT`、`OFFSET` 和 `FETCH` 按括号范围处理。取单个值或比较一行时，合并后超过一行会返回 `21000`。 `FROM` 中以 `(TABLE …)` 开头的复合查询仍有差距。 [示例](MANUAL.md#parenthesized-subquery) · [测试报告](test-report.md#parenthesized-subquery-20261128)
+取单个值、比较一行及受测的 `IN`、`ALL` 和 `EXISTS` 表达式可以使用带括号的 `UNION` 或 `UNION ALL` 子查询。受测的 `ORDER BY`、`LIMIT`、`OFFSET` 和 `FETCH` 按括号范围处理。取单个值或比较一行时，合并后超过一行会返回 `21000`。 [示例](MANUAL.md#parenthesized-subquery) · [测试报告](test-report.md#parenthesized-subquery-20261128)
+
+普通查询的 `FROM` 或 `JOIN` 可以引用受测的 `TABLE`、`SELECT` 和 `VALUES` 合并结果。`UNION` 可以去掉重复行，`UNION ALL` 保留重复行，`INTERSECT ALL` 和 `EXCEPT ALL` 按行的出现次数计算结果。外层可用别名引用列，也可以筛选或排序。合并列的二进制描述使用共同类型。 [示例](MANUAL.md#derived-set-query) · [测试报告](test-report.md#derived-set-query-20261128)
 
 ## 2026-11-28 · 用 TABLE 作为物化视图的来源
 

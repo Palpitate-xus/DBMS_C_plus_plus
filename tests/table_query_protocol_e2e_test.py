@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise TABLE query expressions with PostgreSQL wire assertions."""
 
+import json
 import struct
 
 from compat import pg_diff_runner as runner
@@ -212,6 +213,64 @@ def check_parenthesized_subqueries(wire):
                fields=[('a',20), ('value',23)], tag='SELECT 4')
 
 
+def check_derived_set_queries(wire):
+    high = 9007199254740993
+    wire.command('CREATE TABLE derived_stock (a bigint, b integer)', 'CREATE TABLE')
+    wire.command(f'INSERT INTO derived_stock VALUES ({high},7),(1,NULL),(1,NULL),(3,4)', 'INSERT 0 4')
+    for query, rows in (
+        ('(TABLE derived_stock) UNION ALL (VALUES (2,9))',
+         [('1',None), ('1',None), ('2','9'), ('3','4'), (str(high),'7')]),
+        ('TABLE derived_stock UNION VALUES (1,NULL::integer)',
+         [('1',None), ('3','4'), (str(high),'7')]),
+        ('(TABLE derived_stock) INTERSECT ALL (VALUES (1,NULL::integer),(1,NULL),(1,NULL))',
+         [('1',None), ('1',None)]),
+        ('(TABLE derived_stock) EXCEPT ALL (VALUES (1,NULL::integer))',
+         [('1',None), ('3','4'), (str(high),'7')]),
+    ):
+        wire.query(f'SELECT q.a, q.b FROM ({query}) AS q ORDER BY q.a', rows=rows,
+                   fields=[('a',20), ('b',23)], tag=f'SELECT {len(rows)}')
+
+    wire.query('SELECT q.a FROM ((VALUES (3),(1)) UNION ALL (VALUES (8))) AS q(a) ORDER BY a',
+               rows=[('1',), ('3',), ('8',)], fields=[('a',23)], tag='SELECT 3')
+    wire.query('SELECT q.a FROM derived_stock p JOIN ((TABLE derived_stock) UNION ALL VALUES (2,9)) q '
+               f'ON q.a=p.a WHERE p.a >= 3 ORDER BY q.a',
+               rows=[('3',), (str(high),)], fields=[('a',20)], tag='SELECT 2')
+    check_binary_row(wire, 'SELECT q.id,q.qty FROM ((TABLE derived_stock ORDER BY a DESC LIMIT 1) '
+                     'UNION ALL (VALUES (2,9)) ORDER BY a DESC LIMIT 1) AS q(id,qty)',
+                     [(b'id',0,0,20,8,-1,1), (b'qty',0,0,23,4,-1,1)],
+                     [struct.pack('!q', high), struct.pack('!i', 7)])
+    wire.query('SELECT q.a FROM ((TABLE derived_stock) UNION ALL (VALUES (2))) AS q', tag=None, state='42601')
+    wire.query('SELECT q.a FROM ((TABLE derived_stock) UNION ALL VALUES (2,9) '
+               'FETCH FIRST ROW WITH TIES) AS q', tag=None, state='42601')
+    wire.command('CREATE SEQUENCE derived_calls', 'CREATE SEQUENCE')
+    wire.query("SELECT q.n FROM ((SELECT 0::bigint AS n) UNION ALL "
+               "(SELECT nextval('derived_calls'))) AS q LIMIT 1",
+               rows=[('0',)], fields=[('n',20)])
+    wire.query("SELECT currval('derived_calls')", tag=None, state='55000')
+
+
+def check_derived_set_plan(wire):
+    def find_node(plan, name):
+        if plan['nodeType'] == name:
+            return plan
+        for child in plan['children']:
+            match = find_node(child, name)
+            if match is not None:
+                return match
+        return None
+
+    for limit, count in (('', 5), (' LIMIT 1', 1)):
+        sql = ('EXPLAIN (ANALYZE, FORMAT JSON) SELECT q.a '
+               'FROM ((TABLE derived_stock) UNION ALL VALUES (2,9)) AS q' + limit)
+        frames = wire.send_statements(sql)
+        assert frames[-2:] == [(b'C', b'EXPLAIN\0'), (b'Z', b'I')], (sql, frames)
+        plan = json.loads(wire.client.data_row_values(frames)[0][0])['plan']
+        source = find_node(plan, 'Subquery Scan')
+        assert source is not None and source['retainedInputRows'] == '0', (sql, plan)
+        append = find_node(source, 'Append')
+        assert append is not None and append['actualRows'] == count, (sql, plan)
+
+
 def check_table_queries(wire):
     wire.command('CREATE SCHEMA stock_data', 'CREATE SCHEMA')
     wire.command('CREATE TABLE stock_data."Stock" (id int, qty bigint, note varchar(8))', 'CREATE TABLE')
@@ -318,13 +377,16 @@ def check_table_queries(wire):
     check_row_subqueries(wire)
     check_single_row_comparisons(wire)
     check_parenthesized_subqueries(wire)
+    check_derived_set_queries(wire)
 
 
 def main():
     client = runner.load_protocol_client()
     server = runner.start_ours(client)
     try:
-        check_table_queries(Wire(client, server['sock']))
+        wire = Wire(client, server['sock'])
+        check_table_queries(wire)
+        check_derived_set_plan(wire)
     finally:
         runner.stop_ours(server)
     print('[TABLE QUERY PROTOCOL] passed')

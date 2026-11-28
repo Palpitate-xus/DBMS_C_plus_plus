@@ -1666,6 +1666,21 @@ SELECT (
 
 组内的排序和条数限制只作用于该组。写在两组之后的排序和条数限制会作用于合并结果。 [测试范围](test-report.md#parenthesized-subquery-20261128)
 
+<a id="derived-set-query"></a>
+
+### 在合并结果里查找
+
+假设 `product_ids` 只有 `id` 一列。下面先给它的查询结果加上商品编号 `42`，再从合并结果里挑出编号至少为 `42` 的记录。`AS products(id)` 为合并后的结果和它的列取名。
+
+```sql
+SELECT products.id
+FROM ((TABLE product_ids) UNION ALL VALUES (42)) AS products(id)
+WHERE products.id >= 42
+ORDER BY products.id;
+```
+
+`UNION ALL` 会保留两边的重复记录。也可以在外层将合并结果与别的表连接。 [测试范围](test-report.md#derived-set-query-20261128)
+
 ### 基础查询
 
 `WHERE id BETWEEN 1000 AND 1100` 包含两端，起点大于终点时没有匹配。普通表使用单列整数主键，范围命中的记录较少且集中时，查询可以直接用主键查找。按主键排序并限制行数时，数据库可以在范围内取够就停。 [测试与范围](test-report.md#integer-between-range-20261123)

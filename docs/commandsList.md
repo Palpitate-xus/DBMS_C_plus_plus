@@ -631,6 +631,8 @@ TABLE [ONLY] table_name [*]
 
 表达式里的子查询可以用 `UNION ALL` 合并结果。每一组可以用括号包住，在组内排序并限制条数。合并后的结果也可以再排序和限制条数。 [完整示例](MANUAL.md#parenthesized-subquery)
 
+合并结果也可以写在 `FROM` 里，例如 `FROM ((TABLE product_ids) UNION ALL VALUES (42)) AS products(id)`。外层可以通过别名筛选、排序或连接。 [查询示例](MANUAL.md#derived-set-query)
+
 ### SELECT
 
 **语法**

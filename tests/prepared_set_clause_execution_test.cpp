@@ -12,10 +12,14 @@ int main() {
     assert(engine.createUDF(db,"set_writer",{"p"},{"integer"},
         "BEGIN PERFORM nextval('set_clause_calls'); RETURN p; END;",'v',"plpgsql","integer")==DBStatus::OK);
     const auto build=[&](std::shared_ptr<PreparedQuery> query) {
-        return QueryPlanner::buildPreparedUnionAllPlan(&engine,db,query,static_cast<SelectStmt*>(query->ast.get()),
+        const PreparedChildCursorFactory cursor=[&engine,db,query](const Stmt* child,const RowContext& row) {
+            return QueryPlanner::makePreparedCursor(QueryPlanner::buildPreparedQueryPlan(&engine,db,query,child,row),
+                query->statementOutputs.at(child));
+        };
+        return QueryPlanner::buildPreparedSetPlan(&engine,db,query,static_cast<SelectStmt*>(query->ast.get()),
             [&engine,db,query](SelectStmt* branch,bool body,QueryPlanner::PreparedExecutionProvider owner) {
                 return QueryPlanner::buildPreparedQueryPlan(&engine,db,query,branch,{},std::move(owner),body);
-            },{},{},true,true);
+            },{},cursor,true,true);
     };
     const auto consume=[&](const std::string& sql,const PreparedQueryRows& expected,
                            const std::vector<QueryBindingDatum>& parameters=std::vector<QueryBindingDatum>{}) {

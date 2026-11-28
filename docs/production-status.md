@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 合并后的数据可以接着查
+
+外层查询可以从合并结果中选列、筛选、排序或和别的表连接。顺序读取时省去一份合并结果副本。只取第一行时，受测的 `UNION ALL` 读够一行就停止。 [用法](MANUAL.md#derived-set-query) · [测试报告](test-report.md#derived-set-query-20261128) · [性能报告](performance-report-2026-10-30.md#derived-set-query-cost-20261128)
+
 ## 2026-11-28 · 先从各组取值，再合并结果
 
 修复了取一个值或比较一行时的括号处理。可以让合并前的各组先排序、限制条数，再处理合并结果。合并后得到多行时，要求单行的表达式会报错。 [用法](MANUAL.md#parenthesized-subquery) · [测试报告](test-report.md#parenthesized-subquery-20261128) · [性能报告](performance-report-2026-10-30.md#parenthesized-subquery-cost-20261128)

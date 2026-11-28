@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 把合并结果用作查询来源
+
+核对了 `FROM` 和 `JOIN` 中的列别名、重复行、空值、大整数、排序范围、二进制描述与缺少排序的错误。外层顺序读取合并结果时省去一份中间结果。`SQL-11`、`QRY-02` 和 `QRY-06` 保持部分实现。 [测试报告](test-report.md#derived-set-query-20261128) · [性能报告](performance-report-2026-10-30.md#derived-set-query-cost-20261128)
+
 ## 2026-11-28 · 表达式中合并带括号的查询
 
 核对了受测的单值、单行、存在性和比较表达式，覆盖各组及合并结果的排序与行数限制，检查了列类型、空值和多行错误。`SQL-04`、`SQL-11`、`QRY-05` 保持部分实现。 [测试报告](test-report.md#parenthesized-subquery-20261128) · [性能报告](performance-report-2026-10-30.md#parenthesized-subquery-cost-20261128)

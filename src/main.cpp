@@ -21030,6 +21030,15 @@ static bool handlePreparedQualifiedCatalogQuery(const string& rawSql,Session& se
     return executePgTypeQuery(rawSql,session);
 }
 
+static bool hasSetQuerySource(const dbms::FromItem* source) {
+    if (!source) return false;
+    if (source->type == dbms::FromItem::Type::Join)
+        return hasSetQuerySource(source->left.get()) || hasSetQuerySource(source->right.get());
+    if (source->type != dbms::FromItem::Type::Subquery) return false;
+    const auto* child = dynamic_cast<const dbms::SelectStmt*>(source->subquery.get());
+    return child && (child->setOp != dbms::SetOp::None || hasSetQuerySource(child->fromClause.get()));
+}
+
 class PreparedWithDmlRuntime {
     class RetainedCursor final : public dbms::PreparedQueryCursor {
         shared_ptr<dbms::PreparedQueryCursor> cursor_;
@@ -21625,6 +21634,9 @@ class PreparedWithDmlRuntime {
                 if (item->type == dbms::FromItem::Type::Function) {
                     node->planName = "Function Scan";
                     if (cursor->plan()) node->planChildren.push_back(cursor->plan());
+                } else if (hasSetQuerySource(item)) {
+                    node->planName = "Subquery Scan";
+                    if (cursor->plan()) node->planChildren.push_back(cursor->plan());
                 }
             } else if(range.viewQuery) {
                 const auto view = range.relationSchema.empty() || range.relationSchema == "public"
@@ -22102,8 +22114,11 @@ class PreparedWithDmlRuntime {
             // Rebind the same executing nodes. Rebuilding the graph loses
             // earlier correlated scan/join counters. Logical producer frames
             // still require their own parameterized lifetime contract.
+            // This cursor reads each output from a set source once. Join
+            // inputs still own any rows they need to revisit internally.
+            const bool retainSourceRows = !streamResults_ && !hasSetQuerySource(select->fromClause.get());
             source=make_unique<DmlSourceContextsOp>(std::move(node),
-                select->ctes.empty() && physicalSources(select->fromClause.get()), !streamResults_);
+                select->ctes.empty() && physicalSources(select->fromClause.get()), retainSourceRows);
         }
         if(select->whereClause) {
             const auto type=dbms::ExprHelper::inferParsedResultType(select->whereClause.get(),{},session_.currentDB,&g_engine);
@@ -23759,7 +23774,8 @@ static bool handlePreparedSetQuery(const string& rawSql,Session& session,bool& h
         }
     }
     const auto* root=parsed.isValid()?dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()):nullptr;
-    if(!root || root->setOp==dbms::SetOp::None)return false;
+    if (!root || (root->setOp == dbms::SetOp::None && !hasSetQuerySource(root->fromClause.get())))
+        return false;
     const bool append = root->setOp == dbms::SetOp::Union && root->setOpAll;
     if (!append && usesInheritedQueryCteSource(*root,session)) return false;
     // A metadata-only shape probe preserves other existing aggregate/window/
