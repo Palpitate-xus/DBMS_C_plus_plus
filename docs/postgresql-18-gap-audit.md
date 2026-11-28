@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 重复加列时保留原定义
+
+同时添加同名列，最终使用成功加列者的默认值。事务回滚后，等待的连接可以添加自己的列。实际加列和回滚依然使用数据库级写锁与备份，`CAT-07` 仍为部分实现。 [测试](test-report.md#skip-existing-column-20261128) · [耗时](performance-report-2026-10-30.md#skip-existing-column-cost-20261128)
+
 ## 2026-11-28 · 建表和修改列时验证默认值
 
 拒绝默认值中的列引用和子查询。普通表和临时表都能保护自动编号与计算列的定义，相关回滚和恢复已验证。`SQL-05`、`CAT-07`、`CONS-05`、`CONS-06` 仍为部分实现。 [逐组结果](test-report.md#column-default-rules-20261128) · [耗时](performance-report-2026-10-30.md#column-default-ddl-cost-20261128)

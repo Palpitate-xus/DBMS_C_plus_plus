@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 重复添加同名列
+
+PostgreSQL 的 `ADD COLUMN IF NOT EXISTS` 会跳过同名列，这种改表通常需要对表加独占锁。SQLite 添加无须检查既有行的普通列时，修改保存的建表语句即可。DuckDB 的改表操作可以随事务回滚。 [PostgreSQL 改表](https://www.postgresql.org/docs/18/sql-altertable.html) · [SQLite 加列](https://www.sqlite.org/lang_altertable.html#alter_table_add_column) · [DuckDB 改表](https://duckdb.org/docs/stable/sql/statements/alter_table)
+
+本库对只含加列或修改默认值的命令使用数据库级写锁，拿到锁后再次查找目标。第一次确实要改表时才制作回滚备份。两个连接竞争添加同名列时，本次测试的成功、跳过、提交和回滚结果均与 PostgreSQL 18.6 相同。磁盘上跳过已有列仍比 PostgreSQL 耗时。 [两连接测试](test-report.md#skip-existing-column-20261128) · [耗时](performance-report-2026-10-30.md#skip-existing-column-cost-20261128)
+
 ## 2026-11-28 · 建表时如何检查默认值
 
 PostgreSQL 在分析列引用和子查询时会查看表达式所在的位置。用在普通列的默认值中，两者都报 `0A000`。SQLite 也禁止在默认表达式中使用列、子查询和绑定参数。DuckDB 在建表时用专门的默认值检查拒绝列引用和子查询。 [PostgreSQL 建表规则](https://www.postgresql.org/docs/18/sql-createtable.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c) · [SQLite 默认值](https://www.sqlite.org/lang_createtable.html#the_default_clause) · [DuckDB 建表](https://github.com/duckdb/duckdb/blob/v1.4.0/src/planner/binder/statement/bind_create_table.cpp) · [DuckDB 表达式检查](https://github.com/duckdb/duckdb/blob/v1.4.0/src/planner/expression_binder/constant_binder.cpp)

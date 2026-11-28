@@ -1451,6 +1451,19 @@ INSERT INTO users (ID, NAME) VALUES (100, 'New') RETURNING ID, NAME;
 
 目前适用于记录写入日志且无索引、主键、唯一约束、外键、排斥约束或可延迟约束的分区表。独立子表的 `CREATE TABLE ... PARTITION OF` 和含分区写入的两阶段提交仍待支持。[插入测试](test-report.md#transactional-partition-insert-20261122) · [修改分区表中的记录](#修改分区表中的记录) · [删除分区表中的记录](#删除分区表中的记录)
 
+<a id="skip-existing-column"></a>
+#### 重复运行加列命令
+
+如果更新脚本可能运行多次，可以写 `ADD COLUMN IF NOT EXISTS`。下面的订单表已经有数量列，再次添加时会收到一条提示。插入订单后，返回的数量仍是原来设定的 5。
+
+```sql
+CREATE TABLE migration_order (id integer, qty integer DEFAULT 5);
+ALTER TABLE migration_order ADD COLUMN IF NOT EXISTS qty integer DEFAULT 8;
+INSERT INTO migration_order (id) VALUES (1) RETURNING qty;
+```
+
+要让以后的订单默认购买 8 件，可以执行 `ALTER TABLE migration_order ALTER COLUMN qty SET DEFAULT 8`。
+
 <a id="column-default-inputs"></a>
 #### 默认值和计算列怎么选
 
