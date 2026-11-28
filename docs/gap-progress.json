@@ -3,6 +3,31 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 bind ordered inputs to basic global aggregates and report their actual output types",
+      "gap_ids": [
+        "QRY-07"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/parser/parser.cpp",
+        "src/executor/ExecutionPlan.cpp",
+        "src/network/NetworkServer.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/ordinary_aggregate_order_keys_test.cpp",
+        "tests/aggregate_result_type_describe_protocol_e2e_test.py",
+        "tests/prepared_global_aggregate_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "229/229 comparisons match PostgreSQL 18.6 with matched text collation. Default settings match 223/229, additional controls 56/61.",
+        "Ten native and nineteen protocol suites passed, including sort and metadata regressions. Verified row security, repeatable read, role errors and recovery before and after commit on disk and tmpfs.",
+        "Grouped queries remain outside this change. Permission and uninitialized-sequence error frame ordering still differ."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 count and total distinct integer inputs and bind standalone ungrouped DISTINCT aggregates",
       "gap_ids": [
         "QRY-07"

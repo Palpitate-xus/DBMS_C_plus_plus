@@ -2330,6 +2330,15 @@ SELECT avg(DISTINCT price) AS average_price FROM order_lines;
 
 第一条查询返回 2，第二条返回 6。缺失的价格会跳过。如果所有价格都缺失，平均值为 NULL。按整数编号去重时可以区分相邻的 64 位整数，包括超过 9,007,199,254,740,992 的编号。[测试结果](test-report.md#distinct-products-20261128)
 
+<a id="ordered-prices"></a>
+用上面的订单明细计算平均价时，也可以指定输入价格的顺序。对于这些整数价格，升序和降序都得到 6。浮点数相加时可能有舍入误差，换个顺序有时会改变平均值。
+
+```sql
+SELECT avg(DISTINCT price ORDER BY price DESC) AS average_price FROM order_lines;
+```
+
+去重和排序一起用时，排序表达式必须出现在函数的参数中。例如，去重价格时按商品编号排序会报错。只需要平均价时，直接写 `avg(DISTINCT price)` 即可。[测试结果](test-report.md#ordered-prices-20261128)
+
 <a id="aggregate-key-filter"></a>
 一个查询也可以合计一批订单的件数，同时统计另一批订单的笔数。假设订单编号 `id` 是整数主键，每个 `FILTER` 只筛选它前面的那项统计。
 

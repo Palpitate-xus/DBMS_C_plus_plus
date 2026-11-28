@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 统计函数内的排序
+
+PostgreSQL 把排序表达式与函数参数分开处理。聚合同时要求去重时，排序表达式须与参数匹配。SQLite 3.51.1 在价格 2、2、10、NULL 上执行同一条降序去重平均值查询，结果为 6.0，执行计划显示它为排序建立了临时 B 树。DuckDB 会省去不影响部分聚合结果的排序。[PostgreSQL 聚合表达式](https://www.postgresql.org/docs/18/sql-expressions.html#SYNTAX-AGGREGATES) · [SQLite 聚合函数](https://www.sqlite.org/lang_aggfunc.html) · [DuckDB 聚合函数](https://www.duckdb.org/docs/current/sql/functions/aggregates)
+
+本库在不分组的计数、求和、平均值、最值和布尔统计中保留排序表达式、方向与空值位置。对整数去重后计算计数、合计或平均值时，如果排序只重复使用该整数，结果可以直接从已去重的整数得出。浮点平均值仍按指定顺序计算，独立的排序表达式仍需计算。[对照测试](test-report.md#ordered-prices-20261128)
+
 ## 2026-11-28 · 各种商品只统计一次
 
 PostgreSQL 18.6 在执行带 `DISTINCT` 的普通聚合时，用排序后的输入和类型对应的等值比较跳过重复值。DuckDB 的不分组聚合使用哈希表存放不同的输入值。本机 SQLite 3.51.1 对同时计算去重计数和平均值的查询，执行计划显示为两项统计分别建立临时 B 树。[PostgreSQL 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [DuckDB 执行器](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp) · [SQLite 聚合函数](https://www.sqlite.org/lang_aggfunc.html)
