@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 整数比较减少重复转换
+
+已确定两侧是内置整数时，可以直接比较其有符号值。多个字段一起查找时，完全相同的列类型也可直接核对。512 行的多列 `IN` 测试中，查找末行和无匹配在两种文件系统上都更快。使用同一个条件的 `UPDATE` 和 `DELETE` 也更快。 [测试报告](test-report.md#prepared-integer-comparison-20261128) · [性能报告](performance-report-2026-10-30.md#prepared-integer-comparison-cost-20261128)
+
 ## 2026-11-28 · 可以用多列比较查找匹配
 
 `IN`、`NOT IN`、`ANY` 和 `ALL` 可以比较一组值与查询返回的多列。普通查询在结果已确定时会停止继续读取子查询。 [测试报告](test-report.md#row-subquery-20261128) · [性能报告](performance-report-2026-10-30.md#row-subquery-cost-20261128)

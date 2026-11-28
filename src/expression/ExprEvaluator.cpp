@@ -2985,6 +2985,25 @@ ExprValue ExprEvaluator::coerceComparison(const QueryComparisonBinding& binding,
 }
 ExprValue ExprEvaluator::comparePrepared(const QueryComparisonBinding& binding,
     const ExprValue& left, const ExprValue& right) const {
+    const auto signedInteger = [](std::string_view type) {
+        return type == "smallint" || type == "integer" || type == "bigint";
+    };
+    if (left.typeName == binding.leftType && right.typeName == binding.rightType &&
+        signedInteger(left.typeName) && signedInteger(right.typeName) &&
+        binding.strict && binding.identity.rfind("builtin-comparison:", 0) == 0) {
+        if (left.isNull || right.isNull) return ExprValue("boolean", "", true);
+        // These inputs already have the resolved integer types. Compare
+        // their complete decimal spellings without constructing Numeric
+        // values. Nonstandard spellings keep the existing coercion path.
+        int64_t a = 0, b = 0;
+        const auto* leftEnd = left.value.data() + left.value.size();
+        const auto* rightEnd = right.value.data() + right.value.size();
+        const auto parsedLeft = std::from_chars(left.value.data(), leftEnd, a);
+        const auto parsedRight = std::from_chars(right.value.data(), rightEnd, b);
+        if (parsedLeft.ec == std::errc{} && parsedLeft.ptr == leftEnd &&
+            parsedRight.ec == std::errc{} && parsedRight.ptr == rightEnd)
+            return comparisonResult(binding.op, (a > b) - (a < b));
+    }
     const auto hasTextRepresentation = [](const ExprValue& value) {
         return value.isNull || value.typeName == "text" || value.typeName == "varchar" ||
             value.typeName == "character varying";

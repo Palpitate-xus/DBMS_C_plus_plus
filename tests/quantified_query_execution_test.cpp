@@ -49,6 +49,26 @@ PreparedQueryRows rows() {return {{ExprValue("integer","1")},{ExprValue("integer
 }
 int main() {
     TypeRegistry::instance().bootstrap();StorageEngine owner;SQLParser parser;
+    {
+        ExprEvaluator evaluator;
+        const ExprValue minimum("bigint", "-9223372036854775808");
+        const ExprValue maximum("bigint", "9223372036854775807");
+        const ExprValue adjacent("bigint", "9223372036854775806");
+        const ExprValue one("integer", "1");
+        const auto compare = [&](const char* op, const ExprValue& left, const ExprValue& right) {
+            return evaluator.comparePrepared(
+                ExprEvaluator::resolveComparison(op, left.typeName, right.typeName), left, right);
+        };
+        assert(compare("<", minimum, one).asBool());
+        assert(compare(">", maximum, one).asBool());
+        assert(compare(">=", maximum, maximum).asBool());
+        assert(compare("<=", minimum, minimum).asBool());
+        assert(compare("<>", maximum, adjacent).asBool());
+        assert(!compare("=", maximum, adjacent).asBool());
+        assert(compare("=", ExprValue("bigint", "+01"), one).asBool());
+        assert(compare("=", ExprValue("bigint", "", true), one).isNull);
+        assert(compare("<", adjacent, ExprValue("numeric", "9223372036854775806.01")).asBool());
+    }
     for(const auto& sql:{"SELECT 10>ANY(SELECT id FROM r)","SELECT 10 > ANY (SELECT id FROM r)",
             "SELECT 10>SOME(ARRAY[1,2])","SELECT 10>ALL(ARRAY[1,2])"}) {
         const auto parsed=parser.parseForBinding(sql);assert(parsed.isValid());

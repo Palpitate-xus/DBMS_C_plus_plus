@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 一条命令查看整张表
+
+输入 `TABLE stock;` 就能查看库存表里的数据。
+
+[使用方法](../MANUAL.md#table-query) · [测试报告](../test-report.md#table-query-root-20261128) · [性能报告](../performance-report-2026-10-30.md#table-query-root-cost-20261128)
+
 ## 2026-11-28 · 给表加列时，备份可以更快
 
 给订单表加一列前，数据库可以同时备份多个文件。操作失败时，备份可用来恢复数据。

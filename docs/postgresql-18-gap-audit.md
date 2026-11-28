@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 多列查询减少整数转换
+
+已绑定的内置整数走直接比较，子查询两侧列类型相同可直接核对。受测的多列 `IN` 末行命中和无匹配有所提速。`QRY-05` 保持部分实现。 [测试报告](test-report.md#prepared-integer-comparison-20261128) · [性能报告](performance-report-2026-10-30.md#prepared-integer-comparison-cost-20261128)
+
 ## 2026-11-28 · 多列 IN 和逐行比较
 
 多列 `IN`、`NOT IN`、`ANY` 和 `ALL` 已能比较真实子查询输出的各列。核对了空值、列数、二进制协议和外层行引用。 `SQL-04`、`SQL-11` 和 `QRY-05` 保持部分实现。 [测试报告](test-report.md#row-subquery-20261128) · [性能报告](performance-report-2026-10-30.md#row-subquery-cost-20261128)

@@ -1950,6 +1950,11 @@ ExprValue PreparedQueryExecution::evaluate(const Expr* expression, const RowCont
     }
 }
 
+static bool sameQuantifiedType(const std::string& actual, const std::string& declared) {
+    return actual == declared || ExprHelper::canonicalResultTypeName(actual) ==
+        ExprHelper::canonicalResultTypeName(declared);
+}
+
 PreparedQueryExecution::QuantifiedState& PreparedQueryExecution::quantifiedState(
     const QuantifiedComparisonExpr* original,const RowContext& row) const {
     const auto* child=original->right.get();
@@ -1967,8 +1972,7 @@ PreparedQueryExecution::QuantifiedState& PreparedQueryExecution::quantifiedState
         if (output==query_->statementOutputs.end() || output->second.size()!=width || descriptor.size()!=width ||
             !std::equal(descriptor.begin(), descriptor.end(), output->second.begin(),
                 [](const auto& actual, const auto& expected) {
-                    return ExprHelper::canonicalResultTypeName(actual.type) ==
-                        ExprHelper::canonicalResultTypeName(expected.type);
+                    return sameQuantifiedType(actual.type, expected.type);
                 }))
             throw DbError("XX000","quantified cursor lost its declared descriptor");
         if ((!found->second.correlations.empty() || found->second.runtimeParameters) &&
@@ -2067,8 +2071,7 @@ ExprValue PreparedQueryExecution::executeQuantified(const QuantifiedComparisonEx
                 if (cells.size() != descriptor.size() ||
                     !std::equal(cells.begin(), cells.end(), descriptor.begin(),
                         [](const auto& cell, const auto& column) {
-                            return ExprHelper::canonicalResultTypeName(cell.typeName) ==
-                                ExprHelper::canonicalResultTypeName(column.type);
+                            return sameQuantifiedType(cell.typeName, column.type);
                         }))
                     throw DbError("XX000", "quantified cursor lost its typed row");
                 if (!callerDependent) {
@@ -2094,8 +2097,7 @@ ExprValue PreparedQueryExecution::executeQuantified(const QuantifiedComparisonEx
         if(state.eof)return nullptr;
         std::vector<ExprValue> cells;
         if(!state.cursor->next(cells)) {state.cursor->close();state.eof=true;return nullptr;}
-        if(cells.size()!=1 || ExprHelper::canonicalResultTypeName(cells.front().typeName)!=
-            ExprHelper::canonicalResultTypeName(state.cursor->descriptor().front().type))
+        if(cells.size()!=1 || !sameQuantifiedType(cells.front().typeName, state.cursor->descriptor().front().type))
             throw DbError("XX000","quantified cursor lost its typed output cell");
         state.values.push_back(evaluator_.coerceComparison(binding,cells.front(),false));
         return &state.values.back();

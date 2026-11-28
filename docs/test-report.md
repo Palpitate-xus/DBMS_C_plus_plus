@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="prepared-integer-comparison-20261128"></a>
+## 2026-11-28 · 整数比较减少重复转换
+
+旧版、新版与 PostgreSQL 18.6 均通过相同的 8 条额外查询，覆盖有符号 64 位整数边界、不同整数类型、超过浮点精确范围的相邻整数、SQL 空值和带小数的高精度比较。原生测试还核对了六种比较操作、整数文本 `+01` 和空值。 [原生测试](../tests/quantified_query_execution_test.cpp) · [客户端专项](../tests/table_query_protocol_e2e_test.py)
+
+13 个客户端专项中有 11 个通过，4 个原生专项通过。两处客户端失败也在旧版复现。一处是单列 `IN` 除零时先发列描述，另一处是反向条件 `'1'=i` 的执行计划走表扫描，返回的行正确。 [单列 IN 测试](../tests/quantified_query_demand_protocol_e2e_test.py) · [反向比较测试](../tests/integer_reverse_comparison_protocol_e2e_test.py)
+
+在 ext4 与 tmpfs 上共做 4 组强制退出恢复。新版通过多列条件更新数据，提交后再在相同条件下删除并在提交前退出。新版与更早的读取程序重启后都读到已提交的值，并恢复了未提交的删除。受测新版 SHA-256 为 `b0ca3d22009fc3624d5e47de24e8b552dc5310f29b5dfc4c414128ea768e5881`。 [查询和写入性能](performance-report-2026-10-30.md#prepared-integer-comparison-cost-20261128)
+
 <a id="row-subquery-20261128"></a>
 ## 2026-11-28 · 多列 IN 和逐行比较
 
