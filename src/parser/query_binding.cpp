@@ -184,6 +184,8 @@ public:
     std::map<const Expr*,int32_t> valueTypeModifiers;
     std::map<const Expr*,Oid> literalRelationOids;
     const QueryRowDescriptor* setOrderScope = nullptr;
+    size_t setCollationDepth = 0;
+    std::map<size_t, std::map<std::string, ExpressionCollation>> sourceCollations;
     // Collect real source occurrences while binding a row-count expression.
     // Nested queries still resolve their own ranges normally. Validation is
     // performed after the count's bigint coercion, using occurrence identity.
@@ -973,6 +975,10 @@ public:
                 return target;
             }
             const auto unaryType=common_type_detail::canonical(type);
+            if (op.rfind("collate ", 0) == 0 && metadata.expressionCollation)
+                ExprEvaluator::bindExplicitCollation(*unary, ExprEvaluator::isCollatableType(type)
+                    ? type : patternBaseType(type, unary->operand.get()),
+                    metadata.expressionCollation);
             if (op=="~" && (unaryType=="bit" || unaryType=="bit varying"))
                 return declaredType("bit",unary);
             return op == "not" || op.rfind("is ", 0) == 0 ? "boolean" : type;
@@ -2234,6 +2240,38 @@ public:
                 ExprHelper::declaredTypeInput(spelling);
         });
     }
+    static void setResultCollation(QueryOutputColumn& column, CollationDerivation rule) {
+        if (rule.strength == CollationDerivation::Strength::Default) column.collation.reset();
+        else column.collation = std::make_shared<const CollationDerivation>(std::move(rule));
+    }
+
+    CollationDerivation sourceCollation(size_t source, size_t ordinal) {
+        const auto& range = result.sourceRanges.at(source);
+        const auto& field = range.columns.at(ordinal);
+        if (field.collation) return field.collation->asInput();
+        if (!setCollationDepth || !metadata.relationCollations || range.relationName.empty() ||
+            range.cteStatement || range.viewQuery || !ExprEvaluator::isCollatableType(field.type)) return {};
+        auto found = sourceCollations.find(source);
+        if (found == sourceCollations.end())
+            found = sourceCollations.emplace(source,
+                metadata.relationCollations(range.relationSchema, range.relationName)).first;
+        const auto rule = found->second.find(field.name);
+        if (rule == found->second.end()) return {};
+        return {CollationDerivation::Strength::Implicit, rule->second};
+    }
+
+    CollationDerivation resultCollation(Expr* value) {
+        return ExprEvaluator::deriveResultCollation(value, [&](const Expr* leaf) -> CollationDerivation {
+            if (leaf->preparedSubquery) {
+                const auto& fields = result.statementOutputs.at(leaf->preparedSubquery.get());
+                if (fields.size() == 1 && fields.front().collation) return fields.front().collation->asInput();
+            } else if (const auto* field = dynamic_cast<const ColumnRefExpr*>(leaf); field && field->binding) {
+                return sourceCollation(field->binding->sourceOrdinal, field->binding->columnOrdinal);
+            }
+            return {};
+        });
+    }
+
     QueryRowDescriptor project(std::vector<SelectItem>& items, const std::vector<Namespace>& scopes,
                               std::vector<const Expr*>* leaves = nullptr,
                               std::vector<PreparedQuery::ProjectionBinding>* bindings = nullptr) {
@@ -2249,6 +2287,8 @@ public:
                         const auto& column = range.columns[i];
                         if (!range.hiddenUnqualified.count(column.name)) {
                             columns.push_back(column);
+                            if (column.collation || setCollationDepth)
+                                setResultCollation(columns.back(), sourceCollation(range.occurrence, i));
                             noteCatalogValueRead(range.occurrence, column.typeOid);
                             if (leaves) leaves->push_back(nullptr);
                             if (bindings) bindings->push_back({item.expr.get(),
@@ -2263,6 +2303,10 @@ public:
                     if (!rangeMatches(*star, range)) continue;
                     requireCompleteStar(range);
                     found = true; columns.insert(columns.end(), range.columns.begin(), range.columns.end());
+                    for (size_t i=0; i<range.columns.size(); ++i)
+                        if (range.columns[i].collation || setCollationDepth)
+                            setResultCollation(columns[columns.size()-range.columns.size()+i],
+                                sourceCollation(range.occurrence, i));
                     for (const auto& column : range.columns)
                         noteCatalogValueRead(range.occurrence, column.typeOid);
                     if (leaves) leaves->insert(leaves->end(), range.columns.size(), nullptr);
@@ -2303,6 +2347,8 @@ public:
             }
             QueryOutputColumn column{name, type, false, 0, expressionTypeOid(item.expr.get()),
                 expressionTypeModifier(item.expr.get()),datumMetadata(type,item.expr.get())};
+            if (ExprEvaluator::isCollatableType(type))
+                setResultCollation(column, resultCollation(item.expr.get()));
             // Execution carries the base array tag. The actual declared
             // domain and its modifiers still belong to the output slot.
             if (column.typeMetadata && column.typeMetadata->actualOid == column.typeOid &&
@@ -2412,6 +2458,8 @@ public:
             if (range.columns.empty()) range.columns = range.viewQuery->output;
             if (range.columns.size() != range.viewQuery->output.size())
                 throw DbError("XX000", "view output width differs from its catalog descriptor");
+            for (size_t i=0; i<range.columns.size(); ++i)
+                range.columns[i].collation = range.viewQuery->output[i].collation;
         }
         return range;
     }
@@ -2613,6 +2661,10 @@ public:
         return left;
     }
     QueryRowDescriptor statement(Stmt& node, const std::vector<Namespace>& outer, Ctes ctes) {
+        const auto* select = dynamic_cast<const SelectStmt*>(&node);
+        const bool set = select && select->setOp != SetOp::None;
+        struct Restore { size_t& depth; bool set; ~Restore() { depth -= set; } } restore{setCollationDepth, set};
+        setCollationDepth += set;
         auto columns = statementImpl(node, outer, std::move(ctes));
         result.statementOutputs[&node] = columns;
         return columns;
@@ -2713,6 +2765,14 @@ public:
                 right[i].type=common;
             }
             output[i].type=common;
+            if (ExprEvaluator::isCollatableType(common)) {
+                auto rule = CollationDerivation::merge(left[i].collation ? *left[i].collation : CollationDerivation{},
+                    right[i].collation ? *right[i].collation : CollationDerivation{});
+                if (rule.strength == CollationDerivation::Strength::Conflict &&
+                    (select.setOp != SetOp::Union || !select.setOpAll))
+                    throw DbError("42P21", "collation mismatch between implicit collations");
+                setResultCollation(output[i], rule.asInput());
+            } else output[i].collation.reset();
             if(metadata.datumType) {
                 const bool same=left[i].typeMetadata && right[i].typeMetadata &&
                     left[i].typeMetadata->actualOid==right[i].typeMetadata->actualOid &&
@@ -2762,6 +2822,8 @@ public:
                 if(decimalIntegerConstant(literal->value))throw DbError("42P10","ORDER BY position is not in select list");
                 throw DbError("42601","non-integer constant in ORDER BY");
             } else throw DbError("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause");
+            if (output[ordinal].collation && output[ordinal].collation->strength == CollationDerivation::Strength::Conflict)
+                throw DbError("42P22", "could not determine which collation to use for string comparison");
             keys.push_back(ordinal);
             // The common output owns enum identity, including a genuine
             // catalog OID. No branch datum or namespace guess prepares it.
@@ -2889,6 +2951,12 @@ public:
                                                            : QueryOutputColumn{"",common};
                     descriptor.name="column"+std::to_string(column+1);
                     descriptor.typeMod=commonModifier(modifierInputs,common);
+                    if (ExprEvaluator::isCollatableType(common)) {
+                        CollationDerivation rule;
+                        for (auto& row : select->valuesRows)
+                            rule = CollationDerivation::merge(std::move(rule), resultCollation(row[column].get()));
+                        setResultCollation(descriptor, rule.asInput());
+                    }
                     if (domains && domains->commonDomain) {
                         descriptor.typeOid = domains->commonDomain->actualOid;
                         descriptor.typeMetadata = domains->commonDomain;
@@ -2959,6 +3027,7 @@ public:
                     std::any_of(columns.begin(), columns.end(), [&](const auto& col) { return col.name == ref->column; });
                 std::string orderType;
                 uint32_t orderOid=0;
+                const QueryOutputColumn* orderOutput = nullptr;
                 if(outputAlias) {
                     const auto output=std::find_if(columns.begin(),columns.end(),[&](const auto& col){return col.name==ref->column;});
                     const size_t first=static_cast<size_t>(output-columns.begin());
@@ -2985,6 +3054,7 @@ public:
                         owners[i]=first;
                     }
                     orderType=output->type;orderOid=output->typeOid;
+                    orderOutput = &*output;
                 } else {
                     orderType=expression(order.expr,orderScopes);
                     orderOid=expressionTypeOid(order.expr.get());
@@ -2997,11 +3067,19 @@ public:
                             throw DbError("42P10","ORDER BY position is not in select list");
                         if(ordinal && ordinal<=columns.size()) {
                             orderType=columns[ordinal-1].type;orderOid=columns[ordinal-1].typeOid;
+                            orderOutput = &columns[ordinal-1];
                         }
                     } else if(valuesOrder && literal && literal->typeName.empty() && !literal->preparedSubquery) {
                         if(decimalIntegerConstant(literal->value))throw DbError("42P10","ORDER BY position is not in select list");
                         throw DbError("42601","non-integer constant in ORDER BY");
                     }
+                }
+                if (ExprEvaluator::isCollatableType(orderType)) {
+                    const auto rule = orderOutput
+                        ? (orderOutput->collation ? *orderOutput->collation : CollationDerivation{})
+                        : resultCollation(order.expr.get());
+                    if (rule.strength == CollationDerivation::Strength::Conflict)
+                        throw DbError("42P22", "could not determine which collation to use for string comparison");
                 }
                 order.enumComparison=enumSortComparison(orderType,orderOid);
             }

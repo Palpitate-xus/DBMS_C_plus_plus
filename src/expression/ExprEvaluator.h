@@ -31,6 +31,15 @@
 #include <vector>
 
 namespace dbms {
+
+struct CollationDerivation {
+    enum class Strength { Default, Implicit, Conflict, Explicit };
+    Strength strength = Strength::Default;
+    ExpressionCollation collation;
+
+    CollationDerivation asInput() const;
+    static CollationDerivation merge(CollationDerivation left, CollationDerivation right);
+};
 struct QueryHostSetReturningProvider;
 struct CompoundDatum;
 
@@ -209,6 +218,9 @@ public:
         const ExpressionCollationLookup& lookup);
     static void bindPredicateCollations(Expr* expression,
         const std::function<ExpressionCollation(const ColumnRefExpr&)>& declaration);
+    static CollationDerivation deriveResultCollation(Expr* expression,
+        const std::function<CollationDerivation(const Expr*)>& source);
+    static bool isCollatableType(const std::string& type);
     static void bindComparisonCollation(BinaryOpExpr& expr, const std::string& leftType,
         const std::string& rightType);
     static QueryComparisonBinding resolveComparison(const std::string& op,

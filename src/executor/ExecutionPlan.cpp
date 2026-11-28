@@ -7093,9 +7093,14 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
 
 namespace {
 class PreparedAppendOp final : public Operator {
+    struct OutputCollation {
+        bool collatable;
+        std::shared_ptr<const CollationDerivation> rule;
+    };
     OpPtr branches_[2];
     std::vector<std::string> inputTypes_[2], outputTypes_;
     std::vector<uint32_t> outputOids_;
+    std::vector<OutputCollation> outputCollations_;
     bool renderRows_;
     std::function<void()> begin_, finish_;
     std::vector<ExprValue> values_;
@@ -7117,6 +7122,7 @@ public:
         for (const auto& column : output) {
             outputTypes_.push_back(ExprHelper::canonicalResultTypeName(column.type));
             outputOids_.push_back(column.typeOid);
+            outputCollations_.push_back({ExprEvaluator::isCollatableType(column.type), column.collation});
         }
     }
     ~PreparedAppendOp() override {try{close();}catch(...) {}}
@@ -7159,6 +7165,13 @@ public:
                     if(values_[i].typeName!=target && ExprHelper::canonicalResultTypeName(values_[i].typeName)!=target)
                         throw DbError("XX000","typed append coercion lost its common output type");
                     values_[i].typeName=target;
+                    const auto& collation = outputCollations_[i];
+                    if (collation.collatable) {
+                        const auto& rule = collation.rule;
+                        if (rule) values_[i].collation = rule->collation.comparisonName;
+                        else values_[i].collation.clear();
+                        values_[i].collationUsesSystemLocale = rule && rule->collation.usesSystemLocale;
+                    }
                     if (renderRows_) display+=values_[i].isNull?"NULL ":values_[i].value+" ";
                 }
                 rowAvailable_=instrument.emitted=true;return true;
@@ -7208,6 +7221,7 @@ class PreparedSetMatchOp final : public Operator {
     struct KeyColumn {
         Column storage;
         std::optional<QueryComparisonBinding> floatingEquality;
+        bool caseInsensitive = false;
     };
     std::unique_ptr<PreparedAppendOp> child_;
     SetOp operation_;
@@ -7231,6 +7245,9 @@ class PreparedSetMatchOp final : public Operator {
                 if (column.floatingEquality && !value.isNull) {
                     const auto material = ExprEvaluator::comparisonHashKey(*column.floatingEquality, value, true);
                     key += "V" + std::to_string(material.size()) + ":" + material;
+                } else if (column.caseInsensitive && !value.isNull) {
+                    key += StorageEngine::groupingValueKey(column.storage,
+                        collation::caseInsensitiveKey(value.value), false);
                 } else {
                     key += StorageEngine::groupingValueKey(column.storage, value.value, value.isNull);
                 }
@@ -7269,6 +7286,8 @@ public:
             KeyColumn column;
             const auto error = TypeRegistry::instance().resolveColumnType(column.storage, field.type, {}, false);
             if (!error.empty()) throw DbError("0A000", "unsupported set comparison type: " + field.type);
+            if (field.typeOid == 1042) column.storage.dataType = "char";
+            column.caseInsensitive = field.collation && field.collation->collation.comparisonName == "nocase";
             if (field.typeOid == 700 || field.typeOid == 701) {
                 const auto type = ExprHelper::canonicalResultTypeName(field.type);
                 column.floatingEquality = ExprEvaluator::resolveComparison("=", type, type);
@@ -7419,6 +7438,8 @@ class PreparedSetSortOp final : public Operator {
     std::vector<size_t> columns_;
     std::vector<std::pair<bool,bool>> directions_;
     std::vector<std::optional<QueryComparisonBinding>> enumComparisons_;
+    enum class BinarySortKey { Other, String, PaddedString };
+    std::vector<BinarySortKey> binaryStringTypes_;
     size_t arity_;
     std::optional<size_t> bound_;
     KeyProjector projectKeys_;
@@ -7437,7 +7458,15 @@ class PreparedSetSortOp final : public Operator {
                 continue;
             }
             int order;
-            if(integerCache_ && !enumComparisons_[key] && a.typeName==b.typeName &&
+            const auto binaryType = binaryStringTypes_[key];
+            if (binaryType != BinarySortKey::Other) {
+                std::string_view leftKey(a.value), rightKey(b.value);
+                if (binaryType == BinarySortKey::PaddedString) {
+                    while (!leftKey.empty() && leftKey.back() == ' ') leftKey.remove_suffix(1);
+                    while (!rightKey.empty() && rightKey.back() == ' ') rightKey.remove_suffix(1);
+                }
+                order = directions_[key].first ? leftKey.compare(rightKey) : rightKey.compare(leftKey);
+            } else if(integerCache_ && !enumComparisons_[key] && a.typeName==b.typeName &&
                left.integerKeys.at(key) && right.integerKeys.at(key)) {
                 const auto x=*left.integerKeys[key],y=*right.integerKeys[key];
                 order=(x>y)-(x<y);
@@ -7465,6 +7494,14 @@ public:
         for (const auto& key : order) {
             directions_.push_back({key.asc,key.nullsFirst});
             enumComparisons_.push_back(key.enumComparison);
+        }
+        binaryStringTypes_.resize(columns_.size(), BinarySortKey::Other);
+        if (!projectKeys_) for (size_t key=0; key<columns_.size(); ++key) {
+            const auto& field = output[columns_[key]];
+            if (field.typeOid != 25 && field.typeOid != 1042 && field.typeOid != 1043) continue;
+            if (!field.collation || field.collation->collation.comparisonName.empty() ||
+                field.collation->collation.usesSystemLocale || !collation::isBinary(field.collation->collation.comparisonName)) continue;
+            binaryStringTypes_[key] = field.typeOid == 1042 ? BinarySortKey::PaddedString : BinarySortKey::String;
         }
         // Hidden VALUES keys already have a parallel cache vector. Ordinary
         // set outputs need one only when their descriptor has an integer

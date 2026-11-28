@@ -633,6 +633,8 @@ TABLE [ONLY] table_name [*]
 
 合并结果也可以写在 `FROM` 里，例如 `FROM ((TABLE product_ids) UNION ALL VALUES (42)) AS products(id)`。外层可以通过别名筛选、排序或连接。 [查询示例](MANUAL.md#derived-set-query)
 
+用 `SELECT name COLLATE "C" … UNION … ORDER BY name` 可以指定合并结果的文字排序规则。 [完整示例](MANUAL.md#set-collation)
+
 ### SELECT
 
 **语法**

@@ -271,6 +271,48 @@ def check_derived_set_plan(wire):
         assert append is not None and append['actualRows'] == count, (sql, plan)
 
 
+def check_set_collations(wire):
+    wire.command("CREATE COLLATION set_posix (provider=libc,locale='POSIX')", 'CREATE COLLATION')
+    wire.command('CREATE TABLE set_labels (n text COLLATE "C", s text COLLATE "POSIX")', 'CREATE TABLE')
+    wire.command("INSERT INTO set_labels VALUES ('A','z'),('z','A'),('A','A')", 'INSERT 0 3')
+    for query, rows in (
+        ('SELECT q.n FROM ((SELECT n COLLATE "C" FROM set_labels) UNION VALUES (\'omega\')) q ORDER BY n',
+         [('A',), ('omega',), ('z',)]),
+        ('SELECT n COLLATE "default" FROM set_labels UNION SELECT s FROM set_labels ORDER BY 1',
+         [('A',), ('z',)]),
+        ('SELECT n FROM set_labels UNION ALL SELECT s FROM set_labels',
+         [('A',), ('z',), ('A',), ('z',), ('A',), ('A',)]),
+        ('SELECT q.n FROM (VALUES (\'a\' COLLATE "POSIX"),(\'Z\')) q(n) UNION SELECT \'Z\' ORDER BY 1',
+         [('Z',), ('a',)]),
+        ('(SELECT \'a\' COLLATE "C" AS n UNION SELECT \'b\') UNION SELECT \'c\' COLLATE "POSIX" ORDER BY 1',
+         [('a',), ('b',), ('c',)]),
+        ('SELECT \'z\' COLLATE set_posix AS n UNION SELECT \'Z\' ORDER BY n FETCH FIRST ROW WITH TIES',
+         [('Z',)]),
+        ('SELECT NULL::text COLLATE "C" AS n INTERSECT ALL VALUES (NULL::text),(NULL::text)',
+         [(None,)]),
+    ):
+        wire.query(query, rows=rows, fields=[('n',25)], tag=f'SELECT {len(rows)}')
+
+    check_binary_row(wire, 'SELECT \'a\' COLLATE "C" AS label UNION SELECT \'a\' COLLATE pg_catalog."C"',
+                     [(b'label',0,0,25,-1,-1,1)], [b'a'])
+    wire.query('SELECT \'C \'::char(3) COLLATE "POSIX" AS n EXCEPT ALL SELECT \'C\'::char(4)',
+               rows=[], fields=[('n',1042)], tag='SELECT 0')
+
+    for query, state in (
+        ('SELECT \'a\' COLLATE "C" UNION SELECT \'a\' COLLATE "POSIX" LIMIT 0', '42P21'),
+        ('SELECT \'a\' COLLATE "C" UNION ALL SELECT \'a\' COLLATE "POSIX" LIMIT 0', '42P21'),
+        ('SELECT \'a\' COLLATE "C" UNION SELECT \'a\' COLLATE public.set_posix', '42P21'),
+        ('SELECT n FROM set_labels UNION SELECT s FROM set_labels LIMIT 0', '42P21'),
+        ('SELECT n FROM set_labels UNION ALL SELECT s FROM set_labels ORDER BY 1', '42P22'),
+        ('SELECT q.n FROM (SELECT n FROM set_labels UNION ALL SELECT s FROM set_labels) q ORDER BY n', '42P22'),
+        ('SELECT q.n FROM (VALUES (\'a\' COLLATE "C"),(\'b\' COLLATE "POSIX")) q(n) UNION SELECT \'z\' LIMIT 0',
+         '42P21'),
+        ('SELECT \'a\' COLLATE missing_collation UNION SELECT \'b\' LIMIT 0', '42704'),
+        ('SELECT 1 COLLATE "C" UNION SELECT 1 LIMIT 0', '42804'),
+    ):
+        wire.query(query, tag=None, state=state)
+
+
 def check_table_queries(wire):
     wire.command('CREATE SCHEMA stock_data', 'CREATE SCHEMA')
     wire.command('CREATE TABLE stock_data."Stock" (id int, qty bigint, note varchar(8))', 'CREATE TABLE')
@@ -378,6 +420,7 @@ def check_table_queries(wire):
     check_single_row_comparisons(wire)
     check_parenthesized_subqueries(wire)
     check_derived_set_queries(wire)
+    check_set_collations(wire)
 
 
 def main():
@@ -387,6 +430,10 @@ def main():
         wire = Wire(client, server['sock'])
         check_table_queries(wire)
         check_derived_set_plan(wire)
+        wire.query("SELECT 'a' COLLATE nocase AS n UNION SELECT 'A'", tag='SELECT 1',
+                   rows=[('a',)], fields=[('n',25)])
+        wire.query("SELECT 'a' COLLATE nocase AS n UNION ALL SELECT 'A' ORDER BY n FETCH FIRST ROW WITH TIES",
+                   tag='SELECT 2', rows=[('a',), ('A',)], fields=[('n',25)])
     finally:
         runner.stop_ours(server)
     print('[TABLE QUERY PROTOCOL] passed')

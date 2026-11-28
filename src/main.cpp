@@ -23201,20 +23201,13 @@ static bool usesDemandedLogicalRead(const dbms::PreparedQuery& query) {
     return false;
 }
 
-static bool supportsPreparedSetComparisons(const dbms::PreparedQuery& query, const string& sql) {
-    bool comparesRows = false;
+static bool supportsPreparedSetComparisons(const dbms::PreparedQuery& query) {
     for (const auto& entry : query.setOperationInputs) {
         const auto* set = entry.first;
         if (set->setOp == dbms::SetOp::Union && set->setOpAll) continue;
-        comparesRows = true;
         if (!dbms::QueryPlanner::supportsPreparedSetEquality(query.statementOutputs.at(set))) return false;
     }
-    if (!comparesRows) return true;
-    const auto tokens = dbms::SQLParser::tokenize(sql);
-    // The existing set executor owns explicit collation resolution.
-    return none_of(tokens.begin(), tokens.end(), [](const auto& token) {
-        return token.size() == 7 && dbms::SQLParser::toLower(token) == "collate";
-    });
+    return true;
 }
 
 static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& handled,
@@ -23514,7 +23507,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
         }
     }
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
-    if (tableFunction && sourceProbe && !supportsPreparedSetComparisons(*query, rawSql)) return false;
+    if (tableFunction && sourceProbe && !supportsPreparedSetComparisons(*query)) return false;
     // The binding, rather than the name probe, owns the actual source.
     // A CTE can hide a catalog view with the same spelling.
     const bool viewRequired = viewProbe && any_of(query->sourceRanges.begin(), query->sourceRanges.end(),
@@ -23849,7 +23842,7 @@ static bool handlePreparedSetQuery(const string& rawSql,Session& session,bool& h
     if(!checkDB(session)){handled=true;return true;}
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
     if(!supported(static_cast<const dbms::SelectStmt*>(query->ast.get())) ||
-       !supportsPreparedSetComparisons(*query, rawSql))return false;
+       !supportsPreparedSetComparisons(*query))return false;
     PreparedWithDmlRuntime runtime(session,std::move(query));auto result=runtime.runRead();
     for(const auto& name:result.columns)cout<<name<<' ';cout<<'\n';
     for(size_t i=0;i<result.rows.size();++i) {

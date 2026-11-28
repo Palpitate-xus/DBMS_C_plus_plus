@@ -18,6 +18,7 @@ struct QueryOutputColumn {
     DatumTypePtr typeMetadata;
     int16_t physicalAttributeNumber = 0; // actual catalog attnum, independent of compact owned values
     uint32_t physicalRelationOid = 0; // protocol origin of a bound projection
+    std::shared_ptr<const CollationDerivation> collation;
 };
 using QueryRowDescriptor = std::vector<QueryOutputColumn>;
 struct QueryRelationMetadata {
@@ -96,6 +97,9 @@ struct QueryBindingMetadata {
     // Appended to retain existing positional callback initialization.
     std::function<std::optional<uint32_t>(const std::string&,
         const std::string&, const std::string&)> identityDefault;
+    ExpressionCollationLookup expressionCollation;
+    std::function<std::map<std::string, ExpressionCollation>(const std::string&,
+        const std::string&)> relationCollations;
 };
 struct PreparedQuery {
     struct Use { size_t begin, end, slot; };

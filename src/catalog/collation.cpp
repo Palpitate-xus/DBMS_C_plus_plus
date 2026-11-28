@@ -115,6 +115,12 @@ int compareLocale(const std::string& a, const std::string& b,
     return localeCompareOrThrow(a, b, localeName);
 }
 
+std::string caseInsensitiveKey(std::string value) {
+    const auto last = value.find_last_not_of('\0');
+    value.resize(last == std::string::npos ? 0 : last + 1);
+    return toLower(std::move(value));
+}
+
 std::vector<std::string> listBuiltins() {
     return {"default", "C", "POSIX", "ucs_basic", "en_US.utf8", "en_US", "nocase", "reverse", "C.utf8"};
 }

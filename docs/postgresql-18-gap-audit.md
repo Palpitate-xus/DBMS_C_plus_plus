@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 合并查询的文字规则
+
+验证了显式规则的命名、`UNION ALL` 下的隐式规则冲突、外层排序、定长字符填充和系统区域排序。受支持的按字节排序可直接比较。`SQL-10`、`SQL-11` 和 `QRY-06` 保持部分实现。 [测试报告](test-report.md#set-collation-20261128) · [性能报告](performance-report-2026-10-30.md#set-collation-cost-20261128)
+
 ## 2026-11-28 · 把合并结果用作查询来源
 
 核对了 `FROM` 和 `JOIN` 中的列别名、重复行、空值、大整数、排序范围、二进制描述与缺少排序的错误。外层顺序读取合并结果时省去一份中间结果。`SQL-11`、`QRY-02` 和 `QRY-06` 保持部分实现。 [测试报告](test-report.md#derived-set-query-20261128) · [性能报告](performance-report-2026-10-30.md#derived-set-query-cost-20261128)

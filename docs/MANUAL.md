@@ -1681,6 +1681,21 @@ ORDER BY products.id;
 
 `UNION ALL` 会保留两边的重复记录。也可以在外层将合并结果与别的表连接。 [测试范围](test-report.md#derived-set-query-20261128)
 
+<a id="set-collation"></a>
+
+### 指定合并结果的文字排序规则
+
+下面用 `"C"` 按字节排列合并后的名称，先返回 `A`，再返回 `z`。
+
+```sql
+SELECT 'z' COLLATE "C" AS name
+UNION
+SELECT 'A'
+ORDER BY name;
+```
+
+`"C"` 和 `pg_catalog."C"` 指向同一条规则。对应列如果显式指定了不同规则，查询会报错。对于从表列继承的不同规则，`UNION ALL` 可以直接返回记录。如果还要排序，可以先为对应列指定一致的规则。 [测试范围](test-report.md#set-collation-20261128)
+
 ### 基础查询
 
 `WHERE id BETWEEN 1000 AND 1100` 包含两端，起点大于终点时没有匹配。普通表使用单列整数主键，范围命中的记录较少且集中时，查询可以直接用主键查找。按主键排序并限制行数时，数据库可以在范围内取够就停。 [测试与范围](test-report.md#integer-between-range-20261123)

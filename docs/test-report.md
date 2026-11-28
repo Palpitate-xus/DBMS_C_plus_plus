@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="set-collation-20261128"></a>
+## 2026-11-28 · 合并文字时可以指定排序规则
+
+用同一客户端专项与 PostgreSQL 18.6 对照，核对了 `"C"` 和 `pg_catalog."C"`、自定义 libc 规则、内层和外层排序、二进制文字描述、重复行和空值。对应列的显式规则不同，即使 `LIMIT 0` 也返回 `42P21`。两条隐式规则不同的 `UNION ALL` 可直接返回数据，按该列排序时返回 `42P22`。定长 `CHAR` 的差集忽略末尾空格。 [客户端专项](../tests/table_query_protocol_e2e_test.py)
+
+额外核对了本机 `en_US.utf8` 的排序和确定性去重。`e` 和 `é` 在去重后仍分别存在，排序与 PostgreSQL 一致。本项目的 `nocase` 扩展会将 `A` 与 `a` 视为重复，保留重复项时两者属于同一个排序并列组。
+
+在 ext4 和 tmpfs 上共跑 4 组恢复测试。旧版创建表和文字排序规则，新版将合并结果插入目标表。冲突规则在写入前返回 `42P21`，事务可回滚。下一笔删除提交前强制退出，新旧程序重启后均读到已提交的记录，包括空值、空字符串和 9,000 字节文本。
+
+16 个客户端专项通过 14 个，9 个原生专项全部通过。两个客户端专项在旧版复现相同差异，分别涉及派生表或 `WITH` 的列描述，以及单列 `IN` 除零前先发列描述。独立执行带两个冲突规则的 `VALUES` 时仍会返回数据，PostgreSQL 返回 `42P21`。最终程序 SHA-256 为 `0d4b886aa7ccc38b1f856142b9672353ec79c09c6790370e5dc37714cbe47e4b`。 [派生表专项](../tests/derived_with_dispatch_protocol_e2e_test.py) · [单列比较专项](../tests/quantified_query_demand_protocol_e2e_test.py) · [性能报告](performance-report-2026-10-30.md#set-collation-cost-20261128)
+
 <a id="derived-set-query-20261128"></a>
 ## 2026-11-28 · 在合并结果里继续查询
 
@@ -13,7 +24,7 @@
 
 15 个客户端专项通过 13 个，8 个原生专项最终通过。已有原生专项改用当前的集合执行入口，保留原断言。两个客户端专项在旧版复现相同失败。其中派生表与 `WITH` 的专项有 96 个未匹配的用例，包含列来源与列描述差异。另一个是单列 `IN` 除零前先发列描述。最终受测程序 SHA-256 为 `06e93a6027e6f38608ea28861291494004f1a66627935c92db2589d202dd8709`。 [派生表专项](../tests/derived_with_dispatch_protocol_e2e_test.py) · [单列比较专项](../tests/quantified_query_demand_protocol_e2e_test.py) · [原生专项](../tests/prepared_set_clause_execution_test.cpp)
 
-额外对照发现，带 `GROUP BY` 的同类查询、引用外层列的 `LATERAL` 合并以及合并去重使用显式排序规则时仍有差距。
+该版对带 `GROUP BY` 的同类查询、引用外层列的 `LATERAL` 合并以及合并去重使用显式排序规则仍有差距。后续版本已处理受测的显式排序规则。 [后续修复](#set-collation-20261128)
 
 <a id="parenthesized-subquery-20261128"></a>
 ## 2026-11-28 · 先从各组取值，再合并结果

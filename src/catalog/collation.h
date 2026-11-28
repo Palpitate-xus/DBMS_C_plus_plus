@@ -25,6 +25,7 @@ bool isLocaleAvailable(const std::string& name);
 // Compare two strings under `collation`.
 // Returns < 0 if a < b, 0 if equal, > 0 if a > b.
 int compare(const std::string& a, const std::string& b, const std::string& collation);
+std::string caseInsensitiveKey(std::string value);
 
 // Compare through a previously validated system locale.  Unlike compare(),
 // this does not silently turn an unavailable locale into binary semantics.

@@ -43234,6 +43234,37 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             }
         }
         QueryBindingMetadata metadata;
+        std::optional<ExpressionCollationLookup> collationLookup;
+        metadata.expressionCollation = [&](const std::string& spelling) {
+            if (!collationLookup) collationLookup = freezeExpressionCollations(dbname);
+            return (*collationLookup)(spelling);
+        };
+        metadata.relationCollations = [&](const std::string& schema, const std::string& name) {
+            std::map<std::string, ExpressionCollation> declarations;
+            if (schema == "pg_catalog" || schema == "information_schema") return declarations;
+            const auto* session = currentSession();
+            const bool temporary = session && (schema == "pg_temp" || schema == sessionTempSchemaName(*session));
+            const auto physical = temporary ? tempTablePrefix(*session, name) :
+                (schema.empty() || schema == "public") ? name : schema + "__" + name;
+            const auto table = getTableSchema(dbname, physical);
+            for (size_t i=0; i<table.len(); ++i) {
+                const auto& column = table.cols[i];
+                if (column.collation.empty()) continue;
+                std::string identity = column.collation;
+                const auto normalized = collation::normalizeName(identity);
+                if (normalized == "default" || normalized == "pg_catalog.default") continue;
+                if (collation::isValid(identity)) {
+                    const auto names = collation::listBuiltins();
+                    const auto found = std::find_if(names.begin(), names.end(), [&](const auto& builtin) {
+                        return collation::normalizeName(builtin) == normalized;
+                    });
+                    identity = "pg_catalog." + (found == names.end() ? normalized : *found);
+                } else if (identity.find('.') == std::string::npos) identity = "public." + identity;
+                declarations.emplace(column.dataName, ExpressionCollation{std::move(identity),
+                    column.resolvedCollation, column.resolvedCollationUsesLocale});
+            }
+            return declarations;
+        };
         std::unique_ptr<DatumMetadataFactory> datumFactory;
         std::unique_ptr<DatumMetadataFactory> primitiveDatumFactory;
         CatalogManager::MetadataSnapshot primitiveDatumSnapshot;

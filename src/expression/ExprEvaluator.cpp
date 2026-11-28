@@ -444,43 +444,44 @@ void ExprEvaluator::bindComparisonCollation(BinaryOpExpr& expr, const std::strin
     expr.comparison->collationUsesSystemLocale = selected.usesSystemLocale;
 }
 
-// Bind only an execution-owned predicate. Literal/default collation is
-// neutral, explicit declarations dominate implicit ones, and unequal
-// implicit identities remain indeterminate until a consumer needs a rule.
-void ExprEvaluator::bindPredicateCollations(Expr* expression,
-        const std::function<ExpressionCollation(const ColumnRefExpr&)>& declaration) {
-    enum class Strength { None, Implicit, Conflict, Explicit };
-    struct Derived { Strength strength = Strength::None; ExpressionCollation collation; };
-    const auto merge = [](Derived a, Derived b) {
-        if (a.strength == Strength::Explicit || b.strength == Strength::Explicit) {
-            if (a.strength == Strength::Explicit && b.strength == Strength::Explicit &&
-                a.collation.identity != b.collation.identity)
-                throw DbError("42P21", "collation mismatch between explicit collations");
-            return a.strength == Strength::Explicit ? a : b;
-        }
-        if (a.strength == Strength::Conflict || b.strength == Strength::Conflict)
-            return Derived{Strength::Conflict, {}};
-        if (a.strength == Strength::None) return b;
-        if (b.strength == Strength::None) return a;
-        if (a.collation.identity != b.collation.identity)
-            return Derived{Strength::Conflict, {}};
-        return a;
-    };
+CollationDerivation CollationDerivation::asInput() const {
+    if (strength != Strength::Explicit) return *this;
+    if (collation.identity == "pg_catalog.default") return {};
+    return {Strength::Implicit, collation};
+}
+
+CollationDerivation CollationDerivation::merge(CollationDerivation left, CollationDerivation right) {
+    if (left.strength == Strength::Explicit || right.strength == Strength::Explicit) {
+        if (left.strength == Strength::Explicit && right.strength == Strength::Explicit &&
+            left.collation.identity != right.collation.identity)
+            throw DbError("42P21", "collation mismatch between explicit collations");
+        return left.strength == Strength::Explicit ? std::move(left) : std::move(right);
+    }
+    if (left.strength == Strength::Conflict || right.strength == Strength::Conflict)
+        return {Strength::Conflict, {}};
+    if (left.strength == Strength::Default) return right;
+    if (right.strength == Strength::Default) return left;
+    if (left.collation.identity != right.collation.identity)
+        return {Strength::Conflict, {}};
+    return left;
+}
+
+static CollationDerivation deriveExpressionCollation(Expr* expression,
+        const std::function<CollationDerivation(const Expr*)>& source, bool annotatePredicates) {
+    using Derived = CollationDerivation;
+    using Strength = Derived::Strength;
+    const auto merge = Derived::merge;
     const auto binding = [](const Derived& value) {
         return PredicateCollationBinding{value.collation, value.strength == Strength::Conflict};
     };
     const auto annotate = [&](auto& node, const Derived& value) {
-        if (value.strength != Strength::None)
+        if (annotatePredicates && value.strength != Strength::Default)
             node.predicateCollation = std::make_unique<PredicateCollationBinding>(binding(value));
     };
     std::function<Derived(Expr*)> visit;
     visit = [&](Expr* node) -> Derived {
-        if (!node || node->preparedSubquery) return {};
-        if (auto* column = dynamic_cast<ColumnRefExpr*>(node)) {
-            auto collation = declaration(*column);
-            if (collation.identity.empty()) return {};
-            return {Strength::Implicit, std::move(collation)};
-        }
+        if (!node) return {};
+        if (node->preparedSubquery || node->type == ExprType::ColumnRef) return source(node);
         if (auto* unary = dynamic_cast<UnaryOpExpr*>(node)) {
             auto child = visit(unary->operand.get());
             if (toLower(unary->op).rfind("collate ", 0) == 0 && unary->collationBinding)
@@ -497,9 +498,11 @@ void ExprEvaluator::bindPredicateCollations(Expr* expression,
             if ((op == "in" || op == "not in") && binary->right &&
                 dynamic_cast<RowExpr*>(binary->right.get())) {
                 auto* list = static_cast<RowExpr*>(binary->right.get());
-                binary->predicateListCollations.clear();
-                for (auto& member : list->elements)
-                    binary->predicateListCollations.push_back(binding(merge(left, visit(member.get()))));
+                if (annotatePredicates) {
+                    binary->predicateListCollations.clear();
+                    for (auto& member : list->elements)
+                        binary->predicateListCollations.push_back(binding(merge(left, visit(member.get()))));
+                }
                 return {};
             }
             const auto right = visit(binary->right.get());
@@ -516,7 +519,7 @@ void ExprEvaluator::bindPredicateCollations(Expr* expression,
                 "=", "<>", "!=", "<", ">", "<=", ">=", "is distinct from",
                 "is not distinct from", "like", "not like", "ilike", "not ilike",
                 "similar to", "not similar to", "~", "~*", "!~", "!~*"};
-            if (comparisons.count(op)) annotate(*binary, merge(left, right));
+            if (annotatePredicates && comparisons.count(op)) annotate(*binary, merge(left, right));
             return {};
         }
         if (auto* conditional = dynamic_cast<CaseExpr*>(node)) {
@@ -526,11 +529,11 @@ void ExprEvaluator::bindPredicateCollations(Expr* expression,
             if (switchCollation.strength == Strength::Explicit)
                 switchCollation = switchCollation.collation.identity == "pg_catalog.default"
                     ? Derived{} : Derived{Strength::Implicit, std::move(switchCollation.collation)};
-            conditional->simplePredicateCollations.clear();
+            if (annotatePredicates) conditional->simplePredicateCollations.clear();
             Derived result;
             for (auto& arm : conditional->whenClauses) {
                 const auto condition = visit(arm.first.get());
-                if (conditional->switchExpr)
+                if (annotatePredicates && conditional->switchExpr)
                     conditional->simplePredicateCollations.push_back(
                         binding(merge(switchCollation, condition)));
                 result = merge(result, visit(arm.second.get()));
@@ -548,7 +551,7 @@ void ExprEvaluator::bindPredicateCollations(Expr* expression,
                 name == "not like escape" || name == "ilike escape" ||
                 name == "not ilike escape" || name == "similar to escape" ||
                 name == "not similar to escape";
-            if ((between || pair) && args.size() >= 2) {
+            if (annotatePredicates && (between || pair) && args.size() >= 2) {
                 call->predicateArgumentCollations.resize(args.size());
                 for (size_t i = 1; i < args.size(); ++i) {
                     const size_t lhs = between && i == 2 && args.size() == 4 ? 3 : 0;
@@ -565,11 +568,38 @@ void ExprEvaluator::bindPredicateCollations(Expr* expression,
             }
             return {};
         }
+        if (auto* array = dynamic_cast<ArrayExpr*>(node); array && !annotatePredicates) {
+            Derived result;
+            for (auto& item : array->elements) result = merge(result, visit(item.get()));
+            return result;
+        }
         if (auto* row = dynamic_cast<RowExpr*>(node))
             for (auto& item : row->elements) visit(item.get());
         return {};
     };
-    visit(expression);
+    return visit(expression);
+}
+
+CollationDerivation ExprEvaluator::deriveResultCollation(Expr* expression,
+        const std::function<CollationDerivation(const Expr*)>& source) {
+    return deriveExpressionCollation(expression, source, false);
+}
+
+// Logical expressions need the same derivation, plus the rule on each
+// consuming operation for later evaluation.
+void ExprEvaluator::bindPredicateCollations(Expr* expression,
+        const std::function<ExpressionCollation(const ColumnRefExpr&)>& declaration) {
+    deriveExpressionCollation(expression, [&](const Expr* node) -> CollationDerivation {
+        const auto* column = dynamic_cast<const ColumnRefExpr*>(node);
+        if (!column || column->preparedSubquery) return {};
+        auto collation = declaration(*column);
+        if (collation.identity.empty()) return {};
+        return {CollationDerivation::Strength::Implicit, std::move(collation)};
+    }, true);
+}
+
+bool ExprEvaluator::isCollatableType(const std::string& type) {
+    return isCollatableExprType(type);
 }
 
 static void applyPredicateCollation(const PredicateCollationBinding& binding,
