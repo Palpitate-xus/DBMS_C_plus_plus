@@ -1451,6 +1451,19 @@ INSERT INTO users (ID, NAME) VALUES (100, 'New') RETURNING ID, NAME;
 
 目前适用于记录写入日志且无索引、主键、唯一约束、外键、排斥约束或可延迟约束的分区表。独立子表的 `CREATE TABLE ... PARTITION OF` 和含分区写入的两阶段提交仍待支持。[插入测试](test-report.md#transactional-partition-insert-20261122) · [修改分区表中的记录](#修改分区表中的记录) · [删除分区表中的记录](#删除分区表中的记录)
 
+<a id="default-function-scope"></a>
+#### 给每笔订单填默认值，查询时再统计订单总数
+
+下面省略了两笔订单的数量。每笔会自动填 1，最后的查询会返回 2 笔订单、共 2 件商品。
+
+```sql
+CREATE TABLE shop_orders (id integer PRIMARY KEY, quantity integer DEFAULT 1);
+INSERT INTO shop_orders (id) VALUES (1), (2);
+SELECT count(*) AS orders, sum(quantity) AS items FROM shop_orders;
+```
+
+普通列的默认值需要能为一行提供一个值。写 `DEFAULT count(*)` 会在建表时收到错误 42803，写 `DEFAULT row_number() OVER ()` 会收到 42P20，写 `DEFAULT generate_series(1, 3)` 会收到 0A000。已有表执行 `ADD COLUMN` 或 `ALTER COLUMN … SET DEFAULT` 时也会检查。同名的自定义普通函数可以用明确的模式名调用。更多写法及仍待支持的函数见测试报告。 [测试结果](test-report.md#default-functions-20261128)
+
 <a id="skip-existing-column"></a>
 #### 重复运行加列命令
 

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 列默认值中的函数
+
+常用聚合、窗口函数或返回多行的函数写入列默认值时会报错。同名普通函数按查找顺序和参数类型处理。字符串、JSON 和部分聚合语法尚未覆盖，SQL-05 和 CAT-07 继续记为部分实现。 [测试](test-report.md#default-functions-20261128) · [耗时](performance-report-2026-10-30.md#default-function-cost-20261128)
+
 ## 2026-11-28 · 重复加列时保留原定义
 
 同时添加同名列，最终使用成功加列者的默认值。事务回滚后，等待的连接可以添加自己的列。实际加列和回滚依然使用数据库级写锁与备份，`CAT-07` 仍为部分实现。 [测试](test-report.md#skip-existing-column-20261128) · [耗时](performance-report-2026-10-30.md#skip-existing-column-cost-20261128)

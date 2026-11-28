@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 默认值可以调用哪些函数
+
+PostgreSQL 18.6 在分析函数调用时检查参数和函数种类。普通默认值中的聚合、窗口函数和返回多行的函数会分别给出错误。模式查找顺序和参数类型可以让同名自定义函数成为合法调用。DuckDB 1.4.0 的常量表达式检查也明确拒绝窗口函数和聚合。 [PostgreSQL 聚合及窗口检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c) · [PostgreSQL 函数检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c) · [DuckDB 默认值检查](https://github.com/duckdb/duckdb/blob/v1.4.0/src/planner/expression_binder/constant_binder.cpp)
+
+SQLite 的报错时机有所不同。本机 SQLite 3.51.1 接受 `CREATE TABLE t(v integer DEFAULT (count(*)))`，插入默认行时报告找不到可用的 `count()`。窗口默认值在建表时被拒绝，`abs(-7)` 能建表并在插入时返回 7。本库按 PostgreSQL 的规则处理本次验证的函数，JSON 和字符串函数仍有缺口。 [SQLite 建表规则](https://www.sqlite.org/lang_createtable.html#the_default_clause) · [逐组实测](test-report.md#default-functions-20261128)
+
 ## 2026-11-28 · 重复添加同名列
 
 PostgreSQL 的 `ADD COLUMN IF NOT EXISTS` 会跳过同名列，这种改表通常需要对表加独占锁。SQLite 添加无须检查既有行的普通列时，修改保存的建表语句即可。DuckDB 的改表操作可以随事务回滚。 [PostgreSQL 改表](https://www.postgresql.org/docs/18/sql-altertable.html) · [SQLite 加列](https://www.sqlite.org/lang_altertable.html#alter_table_add_column) · [DuckDB 改表](https://duckdb.org/docs/stable/sql/statements/alter_table)

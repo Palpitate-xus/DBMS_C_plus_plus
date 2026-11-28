@@ -3,6 +3,31 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 resolve aggregate, window and set-returning calls before publishing column defaults",
+      "gap_ids": [
+        "SQL-05",
+        "CAT-07"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/commands/DdlExecutor.cpp",
+        "src/expression/QueryFunctionType.h",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/column_default_expression_protocol_e2e_test.py",
+        "tests/schema_routine_namespace_identity_test.cpp",
+        "tests/window_routine_identity_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "70/70 default definitions, 21/21 search-path cases, 34/34 additional diagnostics, and 10/17 broader probes matched PostgreSQL 18.6. Seven broader cases remain different.",
+        "16/17 related protocol suites passed. The pre-existing nested-window suite had identical replies for all 325 requests, with 42 differences from expectations. The ten selected native tests passed, including the updated overload storage check.",
+        "Both ext4 and tmpfs passed legacy database upgrade, forced stops before and after commit, and old-version readback."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 skip rollback copies for ALTER TABLE ADD COLUMN and DEFAULT actions that make no change",
       "gap_ids": [
         "CAT-07"
