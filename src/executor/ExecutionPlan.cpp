@@ -1062,6 +1062,10 @@ static int comparePreparedOrderValues(ExprEvaluator& evaluator,
         if (evaluator.comparePrepared(*enumComparison, right, left).asBool()) return 1;
         return 0;
     }
+    if (isSignedIntegerOrderType(left.typeName) && left.typeName == right.typeName) {
+        const auto a = integerSortKey(left), b = integerSortKey(right);
+        if (a && b) return (*a > *b) - (*a < *b);
+    }
     if (const auto comparison = comparePreparedIdentityKeys(evaluator, left, right))
         return *comparison;
     if (isWalPositionOrderType(left.typeName) && isWalPositionOrderType(right.typeName))
@@ -1162,7 +1166,9 @@ class PreparedAggregateOp final : public Operator {
             return ExprValue("bigint", std::to_string(*accumulator.value));
         }
         const auto& aggregate = state_->aggregates[index];
-        if (accumulator.distinctIntegers && aggregate.call->aggregateOrderKeys.empty()) {
+        // A validated integer set can only have sort keys that reuse its
+        // argument. Exact counts, sums and averages are independent of order.
+        if (accumulator.distinctIntegers) {
             const auto& keys = *accumulator.distinctIntegers;
             if (keys.size() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
                 throw DbError("22003", "aggregate count out of range");

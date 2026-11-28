@@ -119,6 +119,20 @@ def main():
         check('SELECT count(DISTINCT x) FROM (VALUES (9007199254740992::bigint),'
               '(9007199254740993::bigint),(9007199254740992::bigint),(NULL)) AS d(x)',
               [['2']], [20])
+        check('SELECT avg(DISTINCT cents ORDER BY cents DESC NULLS LAST) FROM distinct_amounts',
+              [['3.3333333333333333']], [1700])
+        check('SELECT min(DISTINCT cents ORDER BY cents), max(cents ORDER BY id DESC), '
+              'bool_and(cents>0 ORDER BY id), bool_or(cents>0 ORDER BY id), every(cents>0 ORDER BY id) '
+              'FROM distinct_amounts', [['-2', '10', 'f', 't', 'f']], [20, 20, 16, 16, 16])
+        check('SELECT avg(DISTINCT cents ORDER BY id) FROM distinct_amounts LIMIT 0', state='42P10')
+        check('SELECT avg(cents ORDER BY 1/(id-2)) FROM distinct_amounts', state='22012')
+        check('SELECT avg(cents ORDER BY 1/(id-2)) FILTER (WHERE id<>2) FROM distinct_amounts',
+              [['3.3333333333333333']], [1700])
+        check('CREATE SCHEMA ordered_functions')
+        check('CREATE FUNCTION ordered_functions.avg(n bigint) RETURNS bigint LANGUAGE sql '
+              'IMMUTABLE AS $$ SELECT n+1 $$')
+        check('SELECT ordered_functions.avg(2::bigint)', [['3']], [20])
+        check('SELECT ordered_functions.avg(cents ORDER BY id) FROM distinct_amounts', state='42809')
         check('CREATE TABLE distinct_limits(n bigint)')
         check('INSERT INTO distinct_limits VALUES (-9223372036854775808),(-9223372036854775807),'
               '(9223372036854775807),(9223372036854775806),(9223372036854775806)')

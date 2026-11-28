@@ -73,6 +73,10 @@ int main() {
         check("SELECT "+function+"(n ORDER BY k) FROM rows_", {{function == "sum" ? "1" : "2"}});
         check("SELECT "+function+"(n ORDER BY k) FROM rows_ LIMIT 0", {});
     }
+    check("SELECT avg(DISTINCT n ORDER BY n DESC) FROM rows_", {{"0.50000000000000000000"}});
+    check("SELECT min(n ORDER BY k),max(n ORDER BY k) FROM rows_ LIMIT 0", {});
+    check("SELECT avg(v ORDER BY k) = 0 FROM rows_", {{"t"}});
+    check("SELECT avg(v ORDER BY k DESC) > 0 FROM rows_", {{"t"}});
     check("SELECT count(n ORDER BY k) FROM empty_", {{"0"}});
     check("SELECT sum(DISTINCT n ORDER BY n DESC NULLS FIRST) FROM rows_", {{"1"}});
     check("SELECT sum(v ORDER BY k ASC) FROM rows_", {{"0"}});
@@ -106,10 +110,12 @@ int main() {
                            "SELECT sum(1 ORDER BY 1 DESC NULLS MIDDLE)"})
         error(sql,"42601");
     error("SELECT sum(1 ORDER BY 1 USING =)","42809");
+    error("SELECT avg(DISTINCT n ORDER BY k) FROM empty_","42P10");
+    error("SELECT bool_or(n>0 ORDER BY missing) FROM rows_ LIMIT 0","42703");
     error("SELECT sum(v ORDER BY k ASC) AS a,sum(v ORDER BY k DESC) AS a FROM rows_ ORDER BY a","42702");
     check("SELECT sum(v ORDER BY k ASC)+0 FROM rows_", {{"0"}});
     check("SELECT sum(v ORDER BY k DESC)+0 FROM rows_", {{"1"}});
     check("SELECT sum(v ORDER BY k ASC)+sum(v ORDER BY k DESC) FROM rows_", {{"1"}});
-    assert(checked == 61);
+    assert(checked == 71);
     std::cout << "[ORDINARY AGGREGATE ORDER KEYS] checks=" << checked << '\n';
 }

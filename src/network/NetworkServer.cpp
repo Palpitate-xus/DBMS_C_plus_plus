@@ -3501,12 +3501,14 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
     return needsTableDescriptor?tableDescriptor:candidate;
 }
 
-void validatePreparedAggregateOrderInputs(const ProtocolQuerySyntax& querySyntax,Session& session,
-                                         const std::vector<uint32_t>& parameterOids) {
+bool analyzePreparedAggregateOrder(const ProtocolQuerySyntax& querySyntax, Session& session,
+                                   const std::vector<uint32_t>& parameterOids,
+                                   std::vector<PgColumnDescription>* columns = nullptr) {
     const auto& sql = querySyntax.sql();
     const auto& parsed = querySyntax.parse();
     const auto* select=parsed.isValid()?dynamic_cast<const SelectStmt*>(parsed.stmt.get()):nullptr;
-    if(!select)return;
+    if (!select || (columns && (!select->groupBy.empty() || !select->groupByElems.empty())))
+        return false;
     std::function<bool(const Expr*)> ordered=[&](const Expr* value) {
         if(!value)return false;
         if(const auto* call=dynamic_cast<const FunctionCallExpr*>(value)) {
@@ -3538,12 +3540,23 @@ void validatePreparedAggregateOrderInputs(const ProtocolQuerySyntax& querySyntax
     bool required=ordered(select->whereClause.get()) || ordered(select->having.get());
     for(const auto& item:select->selectList)required=required || ordered(item.expr.get());
     for(const auto& key:select->orderBy)required=required || ordered(key.expr.get());
-    if(!required)return;
+    if(!required)return false;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
     // Actual structured keys own Parse analysis even for an unsupported
     // window role. Never publish a statement/ParseComplete before this error.
-    (void)g_engine.prepareBoundQuery(session.currentDB,sql,protocolMetadataParameters(session,parameterOids));
+    const auto prepared = g_engine.prepareBoundQuery(session.currentDB, sql,
+        protocolMetadataParameters(session, parameterOids));
+    if (columns) {
+        QueryResult shape;
+        for (const auto& field : prepared.output) {
+            shape.columns.push_back(field.name);
+            shape.columnTypes.push_back(field.type);
+        }
+        *columns = describeProtocolColumns(shape, sql, session, &prepared.output);
+        retainPreparedProjectionOrigins(*columns, prepared, session);
+    }
+    return true;
 }
 
 bool protocolHasReturningTransition(const Stmt* parsed);
@@ -5004,6 +5017,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if(describePreparedNamespaceCatalog(syntax,session,columns,parameterOids))return true;
     if (describePreparedBitNegation(syntax,session,columns,parameterOids)) return true;
     if (parameterOids.empty() && describePreparedDerivedIntegerJoin(syntax,session,columns)) return true;
+    if (analyzePreparedAggregateOrder(syntax, session, parameterOids, &columns)) return true;
     if (describePreparedHavingResult(syntax, session, columns, parameterOids)) return true;
     if (describePreparedConflictPredicateResult(syntax, session, columns, parameterOids)) return true;
     if(describePreparedRecursiveCteResult(syntax,session,columns,parameterOids))return true;
@@ -9604,7 +9618,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     if (!progressQuery) {
                         inferProtocolExpressionParameters(syntax,session,parameterTypes);
                         inferProtocolWholeScalarParameters(syntax,session,parameterTypes);
-                        validatePreparedAggregateOrderInputs(syntax,session,parameterTypes);
+                        analyzePreparedAggregateOrder(syntax,session,parameterTypes);
                         validatePreparedStoredSignatures(syntax,session,parameterTypes);
                         validatePreparedScalarArithmetic(syntax,session,parameterTypes);
                         validatePreparedIntegerInputs(syntax,session,parameterTypes);

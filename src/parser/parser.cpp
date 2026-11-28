@@ -8,6 +8,7 @@
 #include "common/TimeoutSetting.h"
 #include "types/numeric.h"
 #include "expression/sql_value.h"
+#include "expression/aggregate_type.h"
 #include "utils/interval_type.h"
 #include <charconv>
 #include <cctype>
@@ -3508,14 +3509,11 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
             }
             // ORDER BY inside aggregate (e.g., ARRAY_AGG(x ORDER BY y))
             if (SQLParser::toLower(tokens[pos]) == "order") {
-                CatalogManager::QualifiedName orderRoutine;
-                const auto spelling = func->schema.empty() ? func->funcName
-                    : func->schema + "." + func->funcName;
-                const bool structured = bindingParse &&
-                    CatalogManager::parseQualifiedName(spelling, orderRoutine, true) &&
-                    (orderRoutine.schema.empty() || orderRoutine.schema == "pg_catalog") &&
-                    (orderRoutine.name == "sum" || orderRoutine.name == "count");
-                if (structured) {
+                // Keep the input and sort keys separate even when a stored
+                // scalar has the same name. Binding resolves its actual role.
+                CatalogManager::QualifiedName routine;
+                if (bindingParse && CatalogManager::parseQualifiedName(func->funcName, routine, true) &&
+                    aggregate_type_detail::basicAggregate(routine.name)) {
                     const auto syntax = [](const std::string& message) -> void {
                         const DbError error("42601", message);
                         retainDeclarationSyntaxError(error);

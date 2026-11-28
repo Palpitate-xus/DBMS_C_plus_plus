@@ -28,6 +28,7 @@ def main():
             ("SELECT sum(f)+CAST(0 AS REAL),sum(d)+CAST(0 AS DOUBLE PRECISION) FROM aggregate_types;", [700, 701]),
             ("SELECT sum(CAST(NULL AS REAL)),sum(CAST(NULL AS MONEY)),avg(CAST(NULL AS INTERVAL)) FROM aggregate_types;", [700, 790, 1186]),
             ("SELECT sum(aggregate_type_writer(f)) FROM aggregate_types;", [700]),
+            ("SELECT min(b ORDER BY i USING >) FILTER (WHERE i<4) AS smallest FROM aggregate_types;", [20]),
         )):
             if index == 6:
                 assert query("INSERT INTO aggregate_types VALUES(NULL,NULL,NULL,NULL,1,NULL,NULL,NULL);")[1] is None
@@ -39,6 +40,8 @@ def main():
             fields = client.row_description_fields(messages)
             assert [field[3] for field in fields] == oids, (sql, fields, oids)
             assert [field[2] for field in fields] == [0] * len(oids), (sql, fields)
+            if index == 7:
+                assert fields == [(b"smallest", 0, 0, 20, 8, -1, 0)], fields
         effects = query("SELECT i FROM aggregate_type_effect;")
         assert effects[1] is None and effects[0] == [], effects
         print("[AGGREGATE RESULT TYPE DESCRIBE PROTOCOL E2E] passed")
