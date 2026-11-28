@@ -95,17 +95,17 @@ int main() {
         const auto self = afterCascade.storeAttrdef(definition, {{PgClassOid_Class, 50001}});
         need(afterCascade.planDrop(PgClassOid_Class, 50001, CatalogManager::DropBehavior::Restrict).ok(),
              "self reference does not block dropping its own table");
-        need(afterCascade.remapColumnMetadataAfterDrop(50001, 1), "compact a different physical column");
-        auto compacted = afterCascade.findAttributes(50001);
-        compacted.erase(compacted.begin());
-        for (size_t i = 0; i < compacted.size(); ++i) compacted[i].attnum = static_cast<int16_t>(i + 1);
-        need(afterCascade.replaceAttributes(50001, compacted), "publish the corresponding actual compacted field declaration");
-        need(afterCascade.getAttrdef(self)->adnum == 2 && afterCascade.getAttrdefForColumn(50001, 2)->oid == self,
-             "actual default follows its column number while retaining identity");
-        const auto remappedEdges = afterCascade.findDepends(PgClassOid_Attrdef, self);
-        need(std::any_of(remappedEdges.begin(), remappedEdges.end(),
-                         [](const auto& d) { return d.deptype == 'a' && d.refobjsubid == 2; }),
-             "column ownership edge follows compaction");
+        need(afterCascade.dropColumnMetadata(50001, 1), "drop a different physical column");
+        const auto slots = afterCascade.findAttributesByNum(50001);
+        need(slots.size() == 3 && slots[0].attisdropped && slots[0].atttypid == INVALID_OID &&
+             slots[0].attnum == 1 && slots[0].attname == "........pg.dropped.1........" &&
+             slots[1].attnum == 2 && slots[2].attnum == 3, "retain catalog slot identities");
+        need(afterCascade.getAttrdef(self)->adnum == 3 && afterCascade.getAttrdefForColumn(50001, 3)->oid == self,
+             "surviving default retains both identities");
+        const auto survivingEdges = afterCascade.findDepends(PgClassOid_Attrdef, self);
+        need(std::any_of(survivingEdges.begin(), survivingEdges.end(),
+                         [](const auto& d) { return d.deptype == 'a' && d.refobjsubid == 3; }),
+             "default still belongs to the same column");
         need(afterCascade.dropAttrdef(self) && !afterCascade.getAttrdef(self) &&
              !afterCascade.getAttribute(50001, "c")->atthasdef, "explicit DROP DEFAULT removes its own object");
 

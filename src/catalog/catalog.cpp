@@ -911,7 +911,7 @@ std::optional<PgAttributeRow> CatalogManager::getAttribute(
     Oid relOid, const std::string& attname) const {
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& row : attributes_)
-        if (row.attrelid == relOid && row.attname == attname) return row;
+        if (row.attrelid == relOid && row.attname == attname && !row.attisdropped) return row;
     return std::nullopt;
 }
 
@@ -1556,89 +1556,59 @@ bool CatalogManager::replaceAttributes(
     return true;
 }
 
-bool CatalogManager::remapColumnMetadataAfterDrop(
-    Oid relOid, int32_t droppedAttnum) {
-    if (relOid == INVALID_OID || droppedAttnum <= 0) return false;
-
+bool CatalogManager::dropColumnMetadata(Oid relOid, int32_t number) {
+    if (relOid == INVALID_OID || number <= 0) return false;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (classByOid_.count(relOid) == 0) return false;
-    const bool attributeExists = std::any_of(
-        attributes_.begin(), attributes_.end(),
-        [&](const PgAttributeRow& attribute) {
-            return attribute.attrelid == relOid &&
-                   attribute.attnum == droppedAttnum;
-        });
-    if (!attributeExists) return false;
+    if (!classByOid_.count(relOid)) return false;
+    auto attribute = std::find_if(attributes_.begin(), attributes_.end(), [&](const auto& row) {
+        return row.attrelid == relOid && row.attnum == number && !row.attisdropped;
+    });
+    if (attribute == attributes_.end()) return false;
+    std::string droppedName = "........pg.dropped." + std::to_string(number) + "........";
+    if (std::any_of(attributes_.begin(), attributes_.end(), [&](const auto& row) {
+            return row.attrelid == relOid && row.attnum != number && row.attname == droppedName;
+        })) throw DbError("23505", "duplicate column name in pg_attribute");
 
-    auto remappedDefaults = attrdefs_;
-    std::set<Oid> removedDefaults;
-    for (auto& row : remappedDefaults) if (row.adrelid == relOid) {
-        if (row.adnum == droppedAttnum) removedDefaults.insert(row.oid);
-        else if (row.adnum > droppedAttnum) --row.adnum;
+    const auto definition = std::find_if(attrdefs_.begin(), attrdefs_.end(), [&](const auto& row) {
+        return row.adrelid == relOid && row.adnum == number;
+    });
+    const Oid defaultOid = definition == attrdefs_.end() ? INVALID_OID : definition->oid;
+    const auto owned = [&](const PgDependRow& edge) {
+        return (edge.classid == PgClassOid_Class && edge.objid == relOid && edge.objsubid == number) ||
+               (defaultOid && edge.classid == PgClassOid_Attrdef && edge.objid == defaultOid);
+    };
+    // Validate RESTRICT before changing any catalog. Dependencies of other
+    // columns keep their numbers even when the heap compacts the stored row.
+    for (const auto& edge : depends_) {
+        if (owned(edge)) continue;
+        if ((edge.refclassid == PgClassOid_Class && edge.refobjid == relOid && edge.refobjsubid == number) ||
+            (defaultOid && edge.refclassid == PgClassOid_Attrdef && edge.refobjid == defaultOid)) return false;
     }
-    remappedDefaults.erase(std::remove_if(remappedDefaults.begin(), remappedDefaults.end(),
-        [&](const auto& row) { return removedDefaults.count(row.oid) != 0; }), remappedDefaults.end());
-    std::vector<PgDependRow> remappedDependencies;
-    remappedDependencies.reserve(depends_.size());
-    for (const auto& current : depends_) {
-        PgDependRow dependency = current;
-        if (dependency.classid == PgClassOid_Attrdef && removedDefaults.count(dependency.objid)) continue;
-        if (dependency.refclassid == PgClassOid_Attrdef && removedDefaults.count(dependency.refobjid)) return false;
-        const bool droppedColumnOwnsDependency =
-            dependency.classid == PgClassOid_Class &&
-            dependency.objid == relOid &&
-            dependency.objsubid == droppedAttnum;
-        if (droppedColumnOwnsDependency) continue;
-
-        if (dependency.refclassid == PgClassOid_Class &&
-            dependency.refobjid == relOid &&
-            dependency.refobjsubid == droppedAttnum) {
-            // The dependent object must be removed by the DDL caller before
-            // catalog positions are compacted. Silently retaining or erasing
-            // it would either retarget it or bypass RESTRICT semantics.
-            return false;
-        }
-        if (dependency.classid == PgClassOid_Class &&
-            dependency.objid == relOid &&
-            dependency.objsubid > droppedAttnum) {
-            --dependency.objsubid;
-        }
-        if (dependency.refclassid == PgClassOid_Class &&
-            dependency.refobjid == relOid &&
-            dependency.refobjsubid > droppedAttnum) {
-            --dependency.refobjsubid;
-        }
-        remappedDependencies.push_back(std::move(dependency));
+    const auto edges = std::remove_if(depends_.begin(), depends_.end(), owned);
+    if (edges != depends_.end()) {
+        depends_.erase(edges, depends_.end());
+        persistence_->reuse.dependencies.change();
     }
-
-    bool descriptionsRemapped = false;
-    std::vector<PgDescriptionRow> remappedDescriptions;
-    remappedDescriptions.reserve(descriptions_.size());
-    for (const auto& current : descriptions_) {
-        PgDescriptionRow description = current;
-        if (description.classoid == PgClassOid_Class &&
-            description.objoid == relOid) {
-            if (description.objsubid == droppedAttnum) {
-                descriptionsRemapped = true;
-                continue;
-            }
-            if (description.objsubid > droppedAttnum) {
-                --description.objsubid;
-                descriptionsRemapped = true;
-            }
-        }
-        remappedDescriptions.push_back(std::move(description));
-    }
-
-    depends_ = std::move(remappedDependencies);
-    persistence_->reuse.dependencies.change();
-    if (descriptionsRemapped) {
-        descriptions_ = std::move(remappedDescriptions);
+    const auto comments = std::remove_if(descriptions_.begin(), descriptions_.end(), [&](const auto& row) {
+        return row.classoid == PgClassOid_Class && row.objoid == relOid && row.objsubid == number;
+    });
+    if (comments != descriptions_.end()) {
+        descriptions_.erase(comments, descriptions_.end());
         descriptionOrder_.reset();
         persistence_->reuse.descriptions.change();
     }
-    attrdefs_.swap(remappedDefaults);
-    for (Oid id : removedDefaults) if (oidGen_) oidGen_->deallocate(id);
+    if (defaultOid) {
+        attrdefs_.erase(definition);
+        if (oidGen_) oidGen_->deallocate(defaultOid);
+    }
+    attribute->attname = std::move(droppedName);
+    attribute->attisdropped = true;
+    attribute->atttypid = INVALID_OID;
+    attribute->attnotnull = false;
+    attribute->atthasdef = false;
+    attribute->attgenerated = '\0';
+    attribute->attstattarget = -1;
+    persistence_->reuse.attributes.change();
     return true;
 }
 

@@ -1747,18 +1747,18 @@ static void synchronizeDefaultObjects(CatalogManager& catalog, const std::string
     std::set<int16_t> present;
     for (size_t i = 0; i < table.len(); ++i) {
         const auto& column = table.cols[i];
-        const auto number = static_cast<int16_t>(i + 1);
         const bool generated = !column.generatedExpr.empty();
         const bool explicitDefault = !column.defaultValue.empty() && column.defaultOrigin != Column::DefaultOrigin::Domain;
         if (!generated && !explicitDefault) continue;
+        const auto attribute = catalog.getAttribute(relationOid, column.dataName);
+        if (!attribute || attribute->attnum <= 0) throw DbError("XX001", "default owner field is missing");
+        const auto number = attribute->attnum;
         present.insert(number);
         const auto previous = catalog.getAttrdefForColumn(relationOid, number);
         const std::string expression = generated ? column.generatedExpr : column.defaultValue;
         // An older database did not retain the declaration's lookup context.
         // Do not guess its original object identity during unrelated ALTER.
         if (!previous && !declared.count(column.dataName)) continue;
-        const auto attribute = catalog.getAttribute(relationOid, column.dataName);
-        if (!attribute || attribute->attnum != number) throw DbError("XX001", "default owner field changed while publishing");
         PgAttrdefRow row; row.adrelid = relationOid; row.adnum = number;
         std::vector<std::pair<Oid, Oid>> references;
         if (previous && previous->expression == expression) {
@@ -1819,41 +1819,30 @@ static bool synchronizeTableAttributesInCatalog(
 
         const TableSchema table =
             engine.getTableSchema(dbname, physicalTableName);
-        if (table.len() == 0) return false;
-        const std::vector<PgAttributeRow> previous =
-            catalog.findUserAttributes(relationOid);
-        std::vector<PgAttributeRow> replacement;
-        replacement.reserve(table.len());
-        for (size_t columnIndex = 0; columnIndex < table.len();
-             ++columnIndex) {
-            const Column& column = table.cols[columnIndex];
-            const PgAttributeRow* retained = nullptr;
-            for (const auto& attribute : previous) {
-                if (attribute.attname == column.dataName) {
-                    retained = &attribute;
-                    break;
-                }
-            }
-            if (!retained) {
-                for (const auto& attribute : previous) {
-                    if (attribute.attnum ==
-                        static_cast<int16_t>(columnIndex + 1)) {
-                        retained = &attribute;
-                        break;
-                    }
-                }
-            }
+        if (table.tablename != physicalTableName) return false;
+        auto replacement = catalog.findAttributesByNum(relationOid);
+        size_t slot = 0;
+        for (const auto& column : table.cols) {
+            while (slot < replacement.size() && replacement[slot].attisdropped) ++slot;
+            const PgAttributeRow* retained = slot < replacement.size() ? &replacement[slot] : nullptr;
+            if (retained && (retained->attnum != static_cast<int16_t>(slot + 1) ||
+                             retained->attname != column.dataName)) return false;
+            if (slot >= MAX_COLUMNS) throw DbError("54011", "tables can have at most " +
+                std::to_string(MAX_COLUMNS) + " columns, including dropped columns");
             PgAttributeRow attribute = catalogAttributeForColumn(
-                catalog, relationOid, namespaceOid, column,
-                columnIndex, retained);
+                catalog, relationOid, namespaceOid, column, slot, retained);
             if (declaredVarcharMods) {
                 const auto declared = declaredVarcharMods->find(column.dataName);
                 if (declared != declaredVarcharMods->end()) {
                     attribute.atttypmod = declared->second;
                 }
             }
-            replacement.push_back(std::move(attribute));
+            if (retained) replacement[slot] = std::move(attribute);
+            else replacement.push_back(std::move(attribute));
+            ++slot;
         }
+        if (std::any_of(replacement.begin() + slot, replacement.end(),
+                        [](const auto& field) { return !field.attisdropped; })) return false;
         if (!catalog.replaceAttributes(relationOid, replacement)) {
             return false;
         }
@@ -1865,6 +1854,8 @@ static bool synchronizeTableAttributesInCatalog(
         classReplacement.relchecks = tableCheckConstraintCount(table);
         return catalog.updateClass(relationOid, classReplacement) &&
                catalog.persistAll();
+    } catch (const DbError&) {
+        throw;
     } catch (const std::exception& error) {
         std::cerr << "ALTER TABLE column catalog update failed: "
                   << error.what() << std::endl;
@@ -3024,7 +3015,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                                  sub.options.find("cascade") !=
                                      sub.options.end(),
                                  droppedOwnedSequenceStorageNames) ||
-                             !catalog.remapColumnMetadataAfterDrop(
+                             !catalog.dropColumnMetadata(
                                  relation->oid,
                                  droppedAttributeNumber))) {
                             std::cout
@@ -3032,8 +3023,10 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                                 << std::endl;
                             return true;
                         }
+                    } catch (const DbError&) {
+                        throw;
                     } catch (const std::exception& error) {
-                        std::cout << "ALTER TABLE DROP COLUMN catalog remap failed: "
+                        std::cout << "ALTER TABLE DROP COLUMN catalog cleanup failed: "
                                   << error.what() << std::endl;
                         return true;
                     }
@@ -5271,9 +5264,9 @@ SchemaNamespaceResult dropSchemaNamespace(StorageEngine& engine,
         if (!catalogTableStorageName(catalog, *relation, physical, error))
             return {DBStatus::CORRUPTED_DATA, error, {}};
         const auto table = engine.getTableSchema(database, physical);
-        if (attribute.attnum <= 0 || static_cast<size_t>(attribute.attnum) > table.len() ||
-            table.cols[attribute.attnum - 1].dataName != attribute.attname)
-            return {DBStatus::CORRUPTED_DATA, "dependent column has inconsistent physical ordinal", {}};
+        if (attribute.attnum <= 0 || std::none_of(table.cols.begin(), table.cols.end(),
+                [&](const auto& column) { return column.dataName == attribute.attname; }))
+            return {DBStatus::CORRUPTED_DATA, "dependent column has no physical field", {}};
         columns.push_back({physical, attribute.attname, attribute.attrelid, attribute.attnum});
         columnIdentities.emplace(physical, attribute.attname);
     }
@@ -5331,7 +5324,7 @@ SchemaNamespaceResult dropSchemaNamespace(StorageEngine& engine,
         if (!schema || !dropOwnedSequencesForColumn(catalog, database, column.table,
                 domainQuotedIdentifier(schema->nspname) + "." + domainQuotedIdentifier(relation->relname),
                 column.relation, column.ordinal, column.column, true, result.droppedSequences, engine) ||
-            !catalog.remapColumnMetadataAfterDrop(column.relation, column.ordinal) ||
+            !catalog.dropColumnMetadata(column.relation, column.ordinal) ||
             !synchronizeTableAttributesInCatalog(database, column.table, nullptr, engine, column.relation))
             return {DBStatus::CORRUPTED_DATA, "dependent column catalog update failed", {}};
     }
@@ -8312,9 +8305,8 @@ static bool dropOwnedSequencesForColumn(
         }
     }
     for (const auto& changedTable : changedDefaultTables) {
-        // The caller still needs the pre-drop pg_attribute rows in order to
-        // compact dependency/description sub-ids. Its final synchronization
-        // will publish both the compacted schema and this default change.
+        // Publish changes to the owner after the caller marks its removed
+        // column. The heap already omits it at this point.
         if (changedTable == physicalTableName) continue;
         if (!synchronizeTableAttributesInCatalog(dbname, changedTable, nullptr, engine)) {
             std::cout << "ALTER TABLE DROP COLUMN default catalog update failed for "

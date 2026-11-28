@@ -193,8 +193,9 @@ std::vector<CatalogManager::PhysicalArrayAttribute> physicalArrayAttributes(
                 : elementName == "double" && column.dsize == sizeof(double) ? 701
                 : elementName == "blob" ? 17 : mapBuiltinTypeNameToOid(elementName);
             if (!element) continue; // User-defined type identity has its own owner.
-            fields.push_back({relation.oid, static_cast<int16_t>(i + 1),
-                column.dataName, element, column.collation.empty()});
+            if (!attribute || attribute->attnum <= 0)
+                throw DbError("XX001", "missing physical array attribute");
+            fields.push_back({relation.oid, attribute->attnum, column.dataName, element, column.collation.empty()});
         }
     }
     return fields;
@@ -248,12 +249,13 @@ void initializeColumnCollations(const StorageEngine& engine, const std::string& 
         if (!owner) continue;
         const auto schema = engine.readPersistedSchemaForCatalog(database, physical);
         if (!schema) continue;
-        auto attributes = catalog.findUserAttributes(owner);
+        auto attributes = catalog.findAttributesByNum(owner);
         bool changed = false;
+        size_t physicalColumn = 0;
         for (auto& attribute : attributes) {
-            if (attribute.attisdropped || attribute.attnum <= 0 ||
-                static_cast<size_t>(attribute.attnum) > schema->len()) continue;
-            const auto& column = schema->cols[attribute.attnum - 1];
+            if (attribute.attisdropped) continue;
+            if (physicalColumn == schema->len()) break;
+            const auto& column = schema->cols[physicalColumn++];
             if (column.dataName != attribute.attname) continue;
             const auto oid = collation_catalog::builtinOid(column.collation);
             if (!oid || oid == attribute.attcollation) continue;

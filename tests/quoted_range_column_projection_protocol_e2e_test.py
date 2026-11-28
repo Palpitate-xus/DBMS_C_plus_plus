@@ -58,6 +58,62 @@ def check_table_stars(client, sock, schema):
             wire.command('RELEASE star_parse', 'RELEASE', ready)
 
 
+def check_dropped_column_numbers(client, sock, schema, ready):
+    wire = Wire(client, sock)
+    table = schema + '.orders'
+    wire.command(f'CREATE TABLE {table}(id int PRIMARY KEY, old_note varchar(8), qty int DEFAULT 17)',
+                 'CREATE TABLE', ready)
+    wire.command(f'INSERT INTO {table}(id) VALUES (1)', 'INSERT 0 1', ready)
+    oid = int(client.data_row_values(wire.send_statements(f"SELECT '{table}'::regclass::oid"))[0][0])
+    wire.command(f"COMMENT ON COLUMN {table}.qty IS 'quantity ordered'", 'COMMENT', ready)
+    default_sql = f"SELECT oid FROM pg_catalog.pg_attrdef WHERE adrelid='{table}'::regclass"
+    default_oid = client.data_row_values(wire.send_statements(default_sql))
+    assert len(default_oid) == 1 and int(default_oid[0][0]) > 0
+    wire.command(f'ALTER TABLE {table} DROP COLUMN old_note', 'ALTER TABLE', ready)
+    wire.command(f'ALTER TABLE {table} RENAME COLUMN qty TO quantity', 'ALTER TABLE', ready)
+    wire.command(f'ALTER TABLE {table} ADD COLUMN old_note text', 'ALTER TABLE', ready)
+    wire.query(f"SELECT attnum,attname,atttypid,attisdropped FROM pg_catalog.pg_attribute "
+               f"WHERE attrelid='{table}'::regclass AND attnum>0 ORDER BY attnum", ready=ready,
+               rows=[('1', 'id', '23', 'f'), ('2', '........pg.dropped.2........', '0', 't'),
+                     ('3', 'quantity', '23', 'f'), ('4', 'old_note', '25', 'f')], tag='SELECT 4')
+    wire.query(f"SELECT adnum FROM pg_catalog.pg_attrdef WHERE adrelid='{table}'::regclass",
+               rows=[('3',)], ready=ready)
+    assert client.data_row_values(wire.send_statements(default_sql)) == default_oid
+    wire.query(f"SELECT col_description('{table}'::regclass,3)", rows=[('quantity ordered',)], ready=ready)
+    sql = f'SELECT o.*, o.quantity+1 AS next FROM {table} AS o'
+    for binary in (False, True):
+        messages = wire.exchange(wire.parse(sql) + wire.bind(result_format=int(binary)) +
+                                 wire.describe_portal() + wire.execute() + wire.packet(b'S'))
+        fields = [(b'id', oid, 1, 23, 4), (b'quantity', oid, 3, 23, 4),
+                  (b'old_note', oid, 4, 25, -1), (b'next', 0, 0, 23, 4)]
+        assert client.row_description_fields(messages) == [(*f, -1, int(binary)) for f in fields], messages
+        encode = (lambda i: struct.pack('!i', i)) if binary else (lambda i: str(i).encode())
+        assert client.data_row_values(messages) == [[encode(1), encode(17), None, encode(18)]], messages
+        assert messages[-2:] == [(b'C', b'SELECT 1\0'), (b'Z', ready)], messages
+
+    single = schema + '.only_note'
+    wire.command(f'CREATE TABLE {single}(note text)', 'CREATE TABLE', ready)
+    wire.command(f"INSERT INTO {single} VALUES(NULL),(''),('old')", 'INSERT 0 3', ready)
+    wire.command(f'ALTER TABLE {single} DROP COLUMN note', 'ALTER TABLE', ready)
+    messages = wire.send_statements(f'SELECT * FROM {single}')
+    assert client.row_description_fields(messages) == [], messages
+    assert client.data_row_values(messages) == [[], [], []], messages
+    assert messages[-2:] == [(b'C', b'SELECT 3\0'), (b'Z', ready)], messages
+    wire.command(f'ALTER TABLE {single} ADD COLUMN note int DEFAULT 9', 'ALTER TABLE', ready)
+    wire.query(f'SELECT note FROM {single}', rows=[('9',)] * 3, tag='SELECT 3', ready=ready)
+    wire.query(f"SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid='{single}'::regclass "
+               "AND attname='note'", rows=[('2',)], ready=ready)
+
+    arrays = schema + '.array_orders'
+    wire.command(f'CREATE TABLE {arrays}(unused text, ids int[], labels text[])', 'CREATE TABLE', ready)
+    wire.command(f"INSERT INTO {arrays} VALUES ('old',ARRAY[1,2],ARRAY['kept'])", 'INSERT 0 1', ready)
+    wire.command(f'ALTER TABLE {arrays} DROP COLUMN unused', 'ALTER TABLE', ready)
+    wire.command(f'ALTER TABLE {arrays} DROP COLUMN ids', 'ALTER TABLE', ready)
+    wire.query(f'SELECT labels FROM {arrays}', rows=[('{kept}',)], ready=ready)
+    wire.query(f"SELECT attnum,atttypid FROM pg_catalog.pg_attribute WHERE attrelid='{arrays}'::regclass "
+               "AND attname='labels'", rows=[('3', '1009')], ready=ready)
+
+
 def main():
     root=Path(__file__).resolve().parents[1]
     spec=importlib.util.spec_from_file_location('quoted_range_column_runner',root/'tests/compat/pg_diff_runner.py')
@@ -87,6 +143,7 @@ def main():
         if reference:query('BEGIN')
         query('CREATE SCHEMA "'+schema+'"')
         check_table_stars(client, sock, schema)
+        check_dropped_column_numbers(client, sock, schema, b'T' if reference else b'I')
         query('CREATE TABLE '+table+'(id INT PRIMARY KEY,"q I" TEXT,"a""b" INT,"f(x)" TEXT,"x+y" INT,"01" INT)')
         for populated in (False,True):
             if populated:query('INSERT INTO '+table+" VALUES(1,'',11,'NULL',101,7),(2,NULL,NULL,NULL,NULL,NULL)")

@@ -8371,6 +8371,20 @@ private:
     bool active_;
 };
 
+// A zero-column heap tuple still carries visibility information and counts
+// as one row. Its data starts exactly at the end of the tuple.
+static std::optional<size_t> scanPayloadOffset(const char* data, size_t length,
+                                               uint32_t format, size_t columns) {
+    const size_t header = rowHeaderSize(format, columns);
+    if (!length || length < header) return std::nullopt;
+    const size_t offset = usesHeapTupleHeader(format) ? castHeapHeader(data)->t_hoff
+                                                     : dataOffset(format, columns);
+    if (offset < header || offset > length) return std::nullopt;
+    if (offset == length && (columns || !usesHeapTupleHeader(format) ||
+        (castHeapHeader(data)->t_infomask2 & HEAP_NATTS_MASK) != 0)) return std::nullopt;
+    return offset;
+}
+
 static bool scanPayloadMatchesTuple(const TableSchema& schema,
                                     const char* payload, size_t length,
                                     const HeapTupleHeaderData* tuple) {
@@ -8379,7 +8393,7 @@ static bool scanPayloadMatchesTuple(const TableSchema& schema,
         (tuple->t_infomask2 & HEAP_NATTS_MASK) == schema.len() &&
         tuple->t_hoff >= computeHeapHeaderSize(schema.len()) &&
         payload == reinterpret_cast<const char*>(tuple) + tuple->t_hoff &&
-        length != 0;
+        (length != 0 || schema.len() == 0);
 }
 
 bool StorageEngine::captureCurrentScanNullBitmap(
@@ -10472,21 +10486,15 @@ bool StorageEngine::forEachRowUsingSchema(
         fmtVer = tbl.formatVersion, natts = tbl.len()
     ](uint32_t pid, uint16_t sid, const char* data, size_t len) {
         checkForQueryInterrupt();
-        if (len == 0) return;
-        size_t hdrLen = rowHeaderSize(fmtVer, natts);
-        if (len <= hdrLen) return;
+        const auto offset = scanPayloadOffset(data, len, fmtVer, natts);
+        if (!offset) return;
         if (indexMaintenanceView) {
             if (!belongsInPhysicalIndex(data, len)) return;
         } else if (rv) {
             if (!rv->isVisible(data, len, fmtVer)) return;
         }
         if (registerSiread) noteScanSiread(dbname, tablename, encodeRid(pid, sid));
-        size_t off = dataOffset(fmtVer, natts);
-        if (usesHeapTupleHeader(fmtVer)) {
-            const auto* htup = castHeapHeader(data);
-            off = htup->t_hoff;
-        }
-        if (off >= len) return;
+
         // Publish the rid for condition evaluation (IS NULL / comparisons)
         // without touching the extraction-scope null binding.
         const int64_t condRid = this->encodeRid(pid, sid);
@@ -10494,7 +10502,7 @@ bool StorageEngine::forEachRowUsingSchema(
         g_condNullTable = tablename; g_condNullDb = dbname;
         const CurrentScanTupleBinding tupleOwner(
             usesHeapTupleHeader(fmtVer) ? castHeapHeader(data) : nullptr);
-        callback(pid, sid, data + off, len - off);
+        callback(pid, sid, data + *offset, len - *offset);
         g_condNullEngine = nullptr; g_condNullRid = -1;
         g_condNullTable.clear(); g_condNullDb.clear();
     };
@@ -10743,11 +10751,9 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
             PageWrapper page(buffer, state->allocator->pageSize(), table.formatVersion);
             page.forEachLive([&](uint16_t slotId, const char* bytes, size_t length) {
                 checkForQueryInterrupt();
-                if (length <= rowHeaderSize(table.formatVersion, table.len()) ||
-                    !state->view.isVisible(bytes, length, table.formatVersion)) return;
-                const size_t offset = usesHeapTupleHeader(table.formatVersion)
-                    ? castHeapHeader(bytes)->t_hoff : dataOffset(table.formatVersion, table.len());
-                if (offset >= length) return;
+                const auto payload = scanPayloadOffset(bytes, length, table.formatVersion, table.len());
+                if (!payload || !state->view.isVisible(bytes, length, table.formatVersion)) return;
+                const size_t offset = *payload;
                 if (partitioned && !scanPayloadMatchesTuple(
                         table, bytes + offset, length - offset, castHeapHeader(bytes))) {
                     throw DbError("XX001", "partition tuple NULL bitmap unavailable");
@@ -10916,14 +10922,9 @@ bool StorageEngine::forEachRowPageRange(
     auto emitRow = [&callback, rv, fmtVer, natts](uint32_t pid, uint16_t sid,
                                                    const char* data, size_t len) {
         checkForQueryInterrupt();
-        if (len == 0) return;
-        const size_t hdrLen = rowHeaderSize(fmtVer, natts);
-        if (len <= hdrLen) return;
-        if (rv && !rv->isVisible(data, len, fmtVer)) return;
-        size_t offset = dataOffset(fmtVer, natts);
-        if (usesHeapTupleHeader(fmtVer)) offset = castHeapHeader(data)->t_hoff;
-        if (offset >= len) return;
-        callback(pid, sid, data + offset, len - offset);
+        const auto offset = scanPayloadOffset(data, len, fmtVer, natts);
+        if (!offset || (rv && !rv->isVisible(data, len, fmtVer))) return;
+        callback(pid, sid, data + *offset, len - *offset);
     };
 
     for (uint32_t pid = std::max<uint32_t>(1, firstPage); pid < lastPage; ++pid) {
@@ -24422,7 +24423,7 @@ DBStatus StorageEngine::alterTableDropColumn(const std::string& dbname,
         return DBStatus::INVALID_VALUE;
     }
 
-    if (tbl.len() <= 1 || tbl.cols[dropIdx].isPrimaryKey || tbl.cols[dropIdx].isUnique) {
+    if (tbl.cols[dropIdx].isPrimaryKey || tbl.cols[dropIdx].isUnique) {
         lockManager_.unlock(tablename);
         return DBStatus::INVALID_VALUE;
     }
@@ -43616,6 +43617,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 std::ifstream input(schemaPath(dbname, physical), std::ios::binary);
                 if (input) {
                     const auto table = readSchema(input, physical);
+                    if (table.tablename == physical && table.len() == 0) return description;
                     for (size_t i = 0; i < table.len(); ++i)
                         description.columns.push_back({table.cols[i].dataName,
                             ExprHelper::canonicalResultTypeName(table.cols[i].dataType + (table.cols[i].isArray ? "[]" : "")),

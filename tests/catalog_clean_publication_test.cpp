@@ -250,20 +250,24 @@ int main() {
             fields = CatalogManager::readMetadataSnapshot(root.string());
             assert(fields.attributes.size() == 1 && fields.attributes.front().attstattarget == target);
         }
-        assert(owner.remapColumnMetadataAfterDrop(rel, 1));
+        assert(owner.dropColumnMetadata(rel, 1));
         assert(owner.hasUnpublishedChanges());
         assert(owner.persistDescriptions());
+        assert(owner.hasUnpublishedChanges());
+        assert(owner.persistAll());
         assert(!owner.hasUnpublishedChanges());
-        assert(CatalogManager::readDescription(root.string(), rel, 1, "pg_class") == "retained");
-        assert(!CatalogManager::readDescription(root.string(), rel, 2, "pg_class"));
+        fields = CatalogManager::readMetadataSnapshot(root.string());
+        assert(fields.attributes.front().attisdropped && fields.attributes.front().attnum == 1);
+        assert(CatalogManager::readDescription(root.string(), rel, 2, "pg_class") == "retained");
+        assert(!CatalogManager::readDescription(root.string(), rel, 1, "pg_class"));
 
         // Repair still writes a missing file using the proven local image.
         fs::remove(descriptionPath);
         assert(owner.persistAll());
-        assert(CatalogManager::readDescription(root.string(), rel, 1, "pg_class") == "retained");
+        assert(CatalogManager::readDescription(root.string(), rel, 2, "pg_class") == "retained");
 
         // A failed explicit load restores both unsaved rows and their state.
-        owner.setDescription(rel, PgClassOid_Class, 1, "local description");
+        owner.setDescription(rel, PgClassOid_Class, 2, "local description");
         fs::copy_file(typePath, savedType);
         {
             std::ofstream invalid(typePath, std::ios::binary | std::ios::trunc);
@@ -274,11 +278,11 @@ int main() {
         catch (const std::exception&) { rejected = true; }
         assert(rejected);
         assert(owner.hasUnpublishedChanges());
-        assert(owner.getDescription(rel, PgClassOid_Class, 1) == "local description");
+        assert(owner.getDescription(rel, PgClassOid_Class, 2) == "local description");
         fs::rename(savedType, typePath);
         owner.loadAll();
         assert(!owner.hasUnpublishedChanges());
-        assert(owner.getDescription(rel, PgClassOid_Class, 1) == "retained");
+        assert(owner.getDescription(rel, PgClassOid_Class, 2) == "retained");
     }
     fs::remove_all(root);
     std::cout << "catalog clean publication, content edits and peer safety OK\n";

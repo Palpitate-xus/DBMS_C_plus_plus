@@ -206,14 +206,13 @@ public:
     std::optional<PgAttributeRow> getAttribute(Oid relOid, const std::string& attname) const;
     bool renameAttribute(Oid relOid, const std::string& oldName,
                          const std::string& newName);
-    // Atomically replace a relation's live user-column rows and keep
+    // Atomically replace a relation's user-column slots and keep
     // pg_class.relnatts aligned with the replacement set.
     bool replaceAttributes(Oid relOid,
                            const std::vector<PgAttributeRow>& attributes);
-    // The storage format compacts physical column positions after DROP
-    // COLUMN. Keep every catalog subobject number aligned, rejecting the
-    // operation if an inbound dependency on the removed column remains.
-    bool remapColumnMetadataAfterDrop(Oid relOid, int32_t droppedAttnum);
+    // Retain the dropped pg_attribute slot and remove only objects owned by
+    // that column. Other columns keep their catalog identities.
+    bool dropColumnMetadata(Oid relOid, int32_t number);
     bool dropAttributes(Oid relOid);
 
     // =====================================================================

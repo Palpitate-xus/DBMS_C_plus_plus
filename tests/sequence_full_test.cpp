@@ -306,21 +306,21 @@ static void test_sequence_owned_by_drop_table() {
            dbms::DBStatus::OK);
 
     assert(!ddl.executeSql("ALTER TABLE t DROP COLUMN drop_me", s));
-    const auto* compactedOwner = cat().findAttribute(tableOid, "id");
-    assert(compactedOwner && compactedOwner->attnum == 1);
-    const auto compactedOwnerships = cat().findDepends(
+    const auto* survivingOwner = cat().findAttribute(tableOid, "id");
+    assert(survivingOwner && survivingOwner->attnum == ownerColumnNumber);
+    const auto survivingOwnerships = cat().findDepends(
         dbms::PgClassOid_Class, sequenceOid, 0);
     assert(std::count_if(
-               compactedOwnerships.begin(), compactedOwnerships.end(),
+               survivingOwnerships.begin(), survivingOwnerships.end(),
                [&](const dbms::PgDependRow& dependency) {
                    return dependency.deptype == 'a' &&
                           dependency.refobjid == tableOid &&
-                          dependency.refobjsubid == 1;
+                          dependency.refobjsubid == ownerColumnNumber;
                }) == 1);
     assert(cat().getDescription(
-               tableOid, dbms::PgClassOid_Class, 1) == "owned column");
+               tableOid, dbms::PgClassOid_Class, ownerColumnNumber) == "owned column");
     assert(cat().getDescription(
-               tableOid, dbms::PgClassOid_Class, 2).empty());
+               tableOid, dbms::PgClassOid_Class, 1).empty());
     assert(!ddl.executeSql("ALTER TABLE t ADD COLUMN drop_me INT", s));
     assert(g_engine.getColumnComment(db, "t", "drop_me").empty());
 
@@ -347,7 +347,7 @@ static void test_sequence_owned_by_drop_table() {
     const auto* renamedColumn = renamedTable
         ? cat().findAttribute(renamedTable->oid, "sequence_id") : nullptr;
     assert(renamedTable && renamedTable->oid == tableOid);
-    assert(renamedColumn && renamedColumn->attnum == 1);
+    assert(renamedColumn && renamedColumn->attnum == ownerColumnNumber);
 
     s.sequenceLastValues["s1"] = 23;
     s.sequenceLastValues["public.s1"] = 23;
