@@ -5312,6 +5312,7 @@ public:
         : engine_(engine), database_(std::move(database)), schema_(schema), keyColumn_(keyColumn),
           count_(count), descending_(descending), bounds_(std::move(bounds)), fallback_(std::move(fallback)),
           completeRange_(completeRange), rangePredicate_(rangePredicate), projectedColumns_(projectedColumns) {}
+    Operator* heapFallback() const { return fallback_.get(); }
     std::optional<PreparedIntegerKeyOrder> openedKeyOrder() const {
         // Both signed-key scans and successful legacy numeric prefixes
         // return checked heap rows in key order. A heap fallback does not.
@@ -6079,7 +6080,7 @@ static void addViewIntegerFilter(std::vector<PreparedViewIntegerFilter>& filters
 // Applying a condition before a view can suppress evaluation on other rows.
 // Prove the expressions are total and row-local. Each collected filter is a
 // necessary condition on one column, and every original WHERE still runs.
-static bool viewFilterTerms(const Expr* expr, const PreparedQuery& query, const PreparedQuery::SourceRange& range,
+static bool viewFilterTerms(const Expr* expr, const PreparedQuery* inputs, const PreparedQuery::SourceRange& range,
                             size_t& remaining, std::vector<PreparedViewIntegerFilter>* filters) {
     using Values = StorageEngine::IntegerPartitionFilter;
     if (!expr) return true;
@@ -6091,7 +6092,7 @@ static bool viewFilterTerms(const Expr* expr, const PreparedQuery& query, const 
         return (literal->typeName.empty() || literal->typeName == "boolean") &&
             (literal->value == "true" || literal->value == "false" || literal->value == "null");
     if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expr)) {
-        if (unary->op == "NOT") return viewFilterTerms(unary->operand.get(), query, range, remaining, nullptr);
+        if (unary->op == "NOT") return viewFilterTerms(unary->operand.get(), inputs, range, remaining, nullptr);
         const auto* column = plainViewColumn(unary->operand.get(), range);
         const bool selectsNull = unary->op == "IS NULL";
         if ((!selectsNull && unary->op != "IS NOT NULL") || !column || !column->typeMetadata ||
@@ -6108,7 +6109,7 @@ static bool viewFilterTerms(const Expr* expr, const PreparedQuery& query, const 
         const auto* column = plainViewColumn(between->args.front().get(), range);
         const auto type = viewIntegerType(column);
         if (type.empty()) return false;
-        auto values = integerKeyPredicate(expr, range.ordinal, column->columnOrdinal, type, &query, nullptr);
+        auto values = integerKeyPredicate(expr, range.ordinal, column->columnOrdinal, type, inputs, nullptr);
         if (!values) return false;
         if (filters) addViewIntegerFilter(*filters, *column, std::move(*values));
         return true;
@@ -6117,13 +6118,13 @@ static bool viewFilterTerms(const Expr* expr, const PreparedQuery& query, const 
     if (!comparison || comparison->rowComparison || comparison->predicateCollation) return false;
     const auto& op = comparison->op;
     if (op == "AND" || (op == "OR" && !filters)) {
-        return viewFilterTerms(comparison->left.get(), query, range, remaining, filters) &&
-            viewFilterTerms(comparison->right.get(), query, range, remaining, filters);
+        return viewFilterTerms(comparison->left.get(), inputs, range, remaining, filters) &&
+            viewFilterTerms(comparison->right.get(), inputs, range, remaining, filters);
     }
     if (op == "OR") {
         std::vector<PreparedViewIntegerFilter> left, right;
-        if (!viewFilterTerms(comparison->left.get(), query, range, remaining, &left) ||
-            !viewFilterTerms(comparison->right.get(), query, range, remaining, &right)) return false;
+        if (!viewFilterTerms(comparison->left.get(), inputs, range, remaining, &left) ||
+            !viewFilterTerms(comparison->right.get(), inputs, range, remaining, &right)) return false;
         for (auto& leftFilter : left) {
             const auto rightFilter = std::find_if(right.begin(), right.end(), [&](const auto& other) {
                 return leftFilter.key.columnOrdinal == other.key.columnOrdinal;
@@ -6139,8 +6140,8 @@ static bool viewFilterTerms(const Expr* expr, const PreparedQuery& query, const 
         return false;
     const auto* left = plainViewColumn(comparison->left.get(), range);
     const auto* right = plainViewColumn(comparison->right.get(), range);
-    const auto lhs = left ? std::nullopt : integerPageEndpoint(comparison->left.get(), &query);
-    const auto rhs = right ? std::nullopt : integerPageEndpoint(comparison->right.get(), &query);
+    const auto lhs = left ? std::nullopt : integerPageEndpoint(comparison->left.get(), inputs);
+    const auto rhs = right ? std::nullopt : integerPageEndpoint(comparison->right.get(), inputs);
     const auto leftType = lhs ? lhs->type : viewIntegerType(left);
     const auto rightType = rhs ? rhs->type : viewIntegerType(right);
     if (leftType.empty() || rightType.empty()) return false;
@@ -6216,7 +6217,7 @@ std::optional<StorageEngine::IntegerPrimaryKeyMutationRange> preparedMutationPri
         });
         std::vector<PreparedViewIntegerFilter> filters;
         remaining = maxRangePredicateNodes;
-        if (target != query.sourceRanges.end() && viewFilterTerms(where, query, *target, remaining, &filters)) {
+        if (target != query.sourceRanges.end() && viewFilterTerms(where, &query, *target, remaining, &filters)) {
             for (auto& filter : filters) {
                 if (filter.key.columnOrdinal != *ordinal) continue;
                 keys = std::move(filter.values);
@@ -6243,7 +6244,7 @@ std::vector<PreparedViewIntegerFilter> preparedViewIntegerFilters(const Prepared
         (!outer->whereClause && filters.empty()) || !range.viewQuery) return {};
     auto current = filters;
     size_t remaining = maxRangePredicateNodes;
-    if (!viewFilterTerms(outer->whereClause.get(), parent, range, remaining, &current) || current.empty()) return {};
+    if (!viewFilterTerms(outer->whereClause.get(), &parent, range, remaining, &current) || current.empty()) return {};
 
     const auto& view = *range.viewQuery;
     const auto* select = dynamic_cast<const SelectStmt*>(view.ast.get());
@@ -6280,38 +6281,14 @@ std::vector<PreparedViewIntegerFilter> preparedViewIntegerFilters(const Prepared
     remaining = maxRangePredicateNodes;
     // The next view boundary will collect its local WHERE. For the base
     // table, combine it here so that both sides of a range can narrow the scan.
-    if (!input->viewQuery && !viewFilterTerms(select->whereClause.get(), view, *input, remaining, &result)) return {};
+    if (!input->viewQuery && !viewFilterTerms(select->whereClause.get(), &view, *input, remaining, &result)) return {};
     return result;
 }
 
-static OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& database,
+static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::string& database,
     const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
-    const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns,
-    const std::vector<PreparedViewIntegerFilter>& viewFilters = {}) {
+    const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns) {
     const auto* physical = dynamic_cast<const TableScanOp*>(source.get());
-    if (!viewFilters.empty() && physical && typeid(*physical) == typeid(TableScanOp) &&
-        physical->tableName() == schema.tablename) {
-        for (const auto& filter : viewFilters) {
-            const auto key = filter.key.columnOrdinal;
-            if (!integerPageRelation(*query, *select, filter.key) || !eligibleIntegerPageKey(schema, filter.key) ||
-                (filter.values.matchesNull && schema.cols[key].isNull))
-                continue;
-            IntegerPageBounds bounds;
-            bounds.intersect(filter.values);
-            if (!bounds.applyRanges(schema, key) || !bounds.bounded()) continue;
-            const auto& intervals = bounds.ranges->intervals;
-            const bool completeRange = intervals.size() > 1 ||
-                (!intervals.empty() && intervals.front().first != intervals.front().second);
-            // A range must keep heap order for consumers with no ORDER BY.
-            // The storage reader falls back when it cannot fetch the whole
-            // range safely and cheaply. The SQL predicates remain live.
-            auto fallback = makePreparedTableSource(engine, database, query, select, schema,
-                std::move(source), projectedColumns);
-            const auto count = completeRange ? std::numeric_limits<size_t>::max() : size_t{1};
-            return std::make_unique<IntegerPrimaryKeyPageOp>(engine, database, schema, key,
-                count, false, std::move(bounds), std::move(fallback), projectedColumns, completeRange);
-        }
-    }
     if (auto narrowed = preparedCompositePrimarySource(engine, database, query, *select, schema, source, false))
         return narrowed;
     if (auto narrowed = literalBrinTableSource(engine, database, query, select, schema, source))
@@ -6418,6 +6395,86 @@ static OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& d
         ExprHelper::canonicalResultTypeName(parameter->declaredType) != type) return heap();
     return std::make_unique<PreparedParameterIndexScanOp>(engine, database, table,
         key.dataName, type, query, parameter->slot, std::move(source), schema.physicalRelationId);
+}
+
+// Each aggregate retains its own FILTER. A source row is dispensable only
+// when it cannot contribute to any target and skipping WHERE has no effects.
+static std::optional<PreparedViewIntegerFilter> aggregateInputRange(StorageEngine& engine,
+        const std::string& database, const PreparedQuery& query, const SelectStmt& select,
+        const TableSchema& schema) {
+    if (query.ast.get() != &select || !select.fromClause || select.fromClause->type != FromItem::Type::Table ||
+        select.setOp != SetOp::None || !select.groupBy.empty() || !select.groupByElems.empty() || select.having ||
+        !select.orderBy.empty() || !select.distinctOn.empty() || !select.windowDefs.empty() || !select.ctes.empty() ||
+        !select.locking.empty() || select.existsTargetPrunable || select.selectList.empty()) return {};
+    const auto* first = dynamic_cast<const FunctionCallExpr*>(select.selectList.front().expr.get());
+    if (!first || !first->filter || !schema.physicalRelationId || schema.rowLevelSecurity ||
+        schema.forceRowLevelSecurity || schema.partitionType != TableSchema::PartitionType::None ||
+        std::any_of(schema.cols.begin(), schema.cols.end(), [](const auto& column) {
+            return column.generatedKind == 'v';
+        })) return {};
+    const auto key = primary_key_index::singleKeyColumn(schema);
+    if (!key || !storedIntegerField(schema, *key)) return {};
+    const auto range = std::find_if(query.sourceRanges.begin(), query.sourceRanges.end(), [&](const auto& source) {
+        return source.owner == &select && source.source == select.fromClause.get() && !source.mergedUsing;
+    });
+    if (range == query.sourceRanges.end()) return {};
+    size_t remaining = maxRangePredicateNodes;
+    std::vector<PreparedViewIntegerFilter> where;
+    // A source provider can be reopened with different parameters. Only
+    // constants can certify bounds independent of their execution owner.
+    if (!viewFilterTerms(select.whereClause.get(), nullptr, *range, remaining, &where)) return {};
+    const auto onKey = [&](const auto& term) { return term.key.columnOrdinal == *key; };
+    std::optional<PreparedViewIntegerFilter> combined;
+    ExprEvaluator evaluator;
+    evaluator.setCurrentDB(database);
+    for (const auto& item : select.selectList) {
+        const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
+        if (!call || !call->filter || call->preparedSubquery || aggregate_type_detail::builtinName(call).empty() ||
+            evaluator.hasScalarFunction(call, &engine)) return {};
+        std::vector<PreparedViewIntegerFilter> terms;
+        if (!viewFilterTerms(call->filter.get(), nullptr, *range, remaining, &terms)) return {};
+        const auto bound = std::find_if(terms.begin(), terms.end(), onKey);
+        if (bound == terms.end()) return {};
+        if (combined) combined->values.unite(bound->values);
+        else combined = std::move(*bound);
+    }
+    const auto restriction = std::find_if(where.begin(), where.end(), onKey);
+    if (restriction != where.end()) combined->values.intersect(restriction->values);
+    return combined;
+}
+
+static OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& database,
+    const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
+    const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns,
+    const std::vector<PreparedViewIntegerFilter>& viewFilters = {}) {
+    const bool plainScan = typeid(*source) == typeid(TableScanOp) &&
+        static_cast<const TableScanOp&>(*source).tableName() == schema.tablename;
+    auto fallback = makePreparedBaseTableSource(engine, database, query, select, schema, std::move(source), projectedColumns);
+    if (!plainScan) return fallback;
+    std::vector<PreparedViewIntegerFilter> aggregateBounds;
+    if (viewFilters.empty()) {
+        if (auto filter = aggregateInputRange(*engine, database, *query, *select, schema))
+            aggregateBounds.push_back(std::move(*filter));
+    }
+    for (const auto& filter : viewFilters.empty() ? aggregateBounds : viewFilters) {
+        const auto key = filter.key.columnOrdinal;
+        if (!integerPageRelation(*query, *select, filter.key) || !eligibleIntegerPageKey(schema, filter.key) ||
+            (filter.values.matchesNull && schema.cols[key].isNull))
+            continue;
+        IntegerPageBounds bounds;
+        bounds.intersect(filter.values);
+        if (!bounds.applyRanges(schema, key) || !bounds.bounded()) continue;
+        const auto& intervals = bounds.ranges->intervals;
+        const bool completeRange = intervals.size() > 1 ||
+            (!intervals.empty() && intervals.front().first != intervals.front().second);
+        // A range must keep heap order for consumers with no ORDER BY.
+        // The storage reader falls back when it cannot fetch the whole
+        // range safely and cheaply. The SQL predicates remain live.
+        const auto count = completeRange ? std::numeric_limits<size_t>::max() : size_t{1};
+        return std::make_unique<IntegerPrimaryKeyPageOp>(engine, database, schema, key,
+            count, false, std::move(bounds), std::move(fallback), projectedColumns, completeRange);
+    }
+    return fallback;
 }
 
 OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& database,
@@ -7174,11 +7231,16 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     std::vector<StoredPredicates> countFilters;
     if (sourceSchema.physicalRelationId && state->aggregates.size() == select->selectList.size() &&
         supportsStoredCountSelect(*select) && supportsStoredHeapPredicate(sourceSchema)) {
-        if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(source.get())) {
+        // If a key range is too broad, its heap fallback still has the
+        // ordinary count cursor. An accepted index page never opens that cursor.
+        auto* countInput = source.get();
+        if (auto* range = dynamic_cast<IntegerPrimaryKeyPageOp*>(countInput))
+            countInput = range->heapFallback();
+        if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(countInput)) {
             countScan = filtered->tableScan();
             countWhere = filtered->predicates();
-        } else if (!select->whereClause && typeid(*source) == typeid(TableScanOp)) {
-            countScan = static_cast<TableScanOp*>(source.get());
+        } else if (!select->whereClause && typeid(*countInput) == typeid(TableScanOp)) {
+            countScan = static_cast<TableScanOp*>(countInput);
         }
         if (countScan) {
             const auto origin = countScan->scanOrigin();

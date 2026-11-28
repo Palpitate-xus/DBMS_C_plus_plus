@@ -37,6 +37,28 @@ def main():
         actual = query("SELECT f,count(DISTINCT v) FILTER (WHERE abs(f)=0),"
                        "count(*) FILTER (WHERE f IS NULL) FROM filter_clause GROUP BY f ORDER BY f;")
         assert actual == [["0", "2", "0"], ["1", "0", "0"], [None, "0", "1"]], actual
+        query("CREATE TABLE filter_sales(id INT PRIMARY KEY, amount INT);")
+        for start in range(0, 2048, 256):
+            values = ",".join(f"({i},{i % 10})" for i in range(start, start + 256))
+            query("INSERT INTO filter_sales VALUES " + values)
+        totals = ("SELECT sum(amount) FILTER (WHERE id<10), "
+                  "count(*) FILTER (WHERE id BETWEEN 2000 AND 2003) FROM filter_sales")
+        assert query(totals) == [["45", "4"]]
+        plan = query("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + totals)
+        assert any("indexRanges=2" in row[0] and "heapRowsFetched=14," in row[0]
+                   and "usedPrimaryKeyRange=true" in row[0] for row in plan), plan
+        assert query("SELECT sum(amount) FILTER (WHERE id<10),count(*) FROM filter_sales") == [["45", "2048"]]
+        assert query("SELECT sum(amount) FILTER (WHERE id<0),count(*) FILTER (WHERE id<0) "
+                     "FROM filter_sales") == [[None, "0"]]
+        # The source WHERE still executes on rows excluded by every aggregate.
+        frames = client.simple_query(server["sock"], "SELECT sum(amount) FILTER (WHERE id<10) "
+                                     "FROM filter_sales WHERE 1/(id-11)>0")
+        assert runner.decode_wire_result(frames)[1] == "22012", frames
+        broad = "SELECT count(*) FILTER (WHERE id>=0) FROM filter_sales"
+        assert query(broad) == [["2048"]]
+        plan = query("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + broad)
+        assert any("StoredCount" in row[0] for row in plan), plan
+        assert any("TableScan" in row[0] and "actual rows=2048 " in row[0] for row in plan), plan
         assert query("SELECT 42;") == [["42"]]
         print("[AGGREGATE FILTER CLAUSE PROTOCOL E2E] passed")
     finally:
