@@ -1804,15 +1804,17 @@ DEALLOCATE PREPARE stmt1;
 ```sql
 EXPLAIN SELECT ...
 EXPLAIN ANALYZE SELECT ...
-EXPLAIN FORMAT JSON SELECT ...
+EXPLAIN (FORMAT JSON) SELECT ...
+EXPLAIN (ANALYZE, TIMING OFF) VALUES (...) [LIMIT ...] [OFFSET ...]
 ```
 
-**说明** 显示查询执行计划，包括扫描方式、JOIN 算法、成本估计等。`ANALYZE` 会实际执行并显示真实耗时。
+显示查询的执行计划。加上 `ANALYZE` 会执行查询并报告实际行数。用 `TIMING OFF` 可以省去耗时显示。
 
 **示例**
 ```sql
 EXPLAIN SELECT * FROM users WHERE age > 20;
 EXPLAIN ANALYZE SELECT u.name, o.amount FROM users u JOIN orders o ON u.id = o.user_id;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) VALUES (1), (2), (3) LIMIT 1 OFFSET 1;
 ```
 
 ---

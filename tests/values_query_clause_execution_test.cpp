@@ -261,6 +261,30 @@ int main() {
                  <<" maxfds="<<observed.maxFds<<'\n';
     };
     const std::string base="VALUES(3),(1),(2)";
+    check("logical rows preserve aliases, display bytes and SQL NULL",[&] {
+        QueryRowDescriptor columns(4);
+        columns[0].type = "integer[]";
+        columns[1].type = columns[2].type = columns[3].type = "text";
+        const std::vector<ExprValue> cells{
+            {"INT4[]", "{1,2}"}, {"text", "a b"}, {"text", ""}, {"text", "", true},
+        };
+        PreparedSourceRowsOp source(columns, [&](size_t index, std::vector<ExprValue>& row) {
+            if (index == 2) return false;
+            row = cells;
+            if (index == 1) row[0].typeName = "boolean[]";
+            return true;
+        });
+        std::string display;
+        std::vector<ExprValue> output;
+        if (!source.open() || !source.next(display) || display != "{1,2} a b  NULL " ||
+            !source.lastStructuredValues(output) || output.size() != cells.size() ||
+            !std::equal(output.begin(), output.end(), cells.begin(),
+                        [](const auto& a, const auto& b) { return equal(a, b); }))
+            return false;
+        try { source.next(display); }
+        catch (const DbError& error) { return error.sqlState() == "XX000"; }
+        return false;
+    });
     check("genuine ordinary VALUES output range and common type",[&] {
         auto current=fixture(database,"VALUES(1),(2147483648),(2) ORDER BY column1+1 DESC");
         const auto* root=dynamic_cast<const SelectStmt*>(current.query->ast.get());
@@ -645,7 +669,7 @@ int main() {
     });
     const bool dropped=g_engine.dropDatabase(database)==DBStatus::OK;
     g_config.workMemKb=budget;setCurrentSession(previous);
-    constexpr size_t expectedControls=64;
+    constexpr size_t expectedControls=65;
     if(controls!=expectedControls || !dropped)++failures;
     std::cout<<"VALUES_QUERY_CLAUSE_EXECUTION_COMPLETE "<<controls<<" FAILURES "<<failures<<'\n';
     return failures?1:0;

@@ -2,6 +2,7 @@
 """Bare VALUES publishes exact PostgreSQL protocol rows and type metadata."""
 
 import importlib.util
+import json
 from pathlib import Path
 from struct import pack
 
@@ -213,6 +214,113 @@ def check_literal_row_limits(wire):
     assert frames[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")], frames
 
 
+def check_values_explain(wire):
+    values = "VALUES (1), (2), (3)"
+    plain = "EXPLAIN (FORMAT JSON) "
+    analyze = "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF) "
+
+    def plan(sql, *, extended=False, ready=b"I"):
+        if extended:
+            frames = wire.exchange(wire.parse(sql) + wire.bind() +
+                                   wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+            prefix = [b"1", b"2"]
+        else:
+            frames = wire.send_statements(sql)
+            prefix = []
+        assert [kind for kind, _ in frames] == prefix + [b"T", b"D", b"C", b"Z"], (sql, frames)
+        assert wire.client.row_description_fields(frames) == [
+            (b"QUERY PLAN", 0, 0, 114, -1, -1, 0),
+        ], (sql, frames)
+        assert frames[-2:] == [(b"C", b"EXPLAIN\0"), (b"Z", ready)], (sql, frames)
+        return json.loads(wire.client.data_row_values(frames)[0][0])
+
+    def scan_nodes(node):
+        if node["nodeType"] == "ValuesScan":
+            yield node
+        for child in node["children"]:
+            yield from scan_nodes(child)
+
+    document = plan(plain + values)
+    source, = scan_nodes(document["plan"])
+    assert source["rows"] == 3 and "actualRows" not in source, document
+
+    for clause in (" LIMIT 1 OFFSET 1", " OFFSET (1+0) LIMIT (1+0)"):
+        document = plan(analyze + "(" + values + ")" + clause, extended=True)
+        source, = scan_nodes(document["plan"])
+        assert document["actualRows"] == 1 and source["actualRows"] == 2, document
+        assert "actualTimeMs" not in source and "rows" not in source, document
+
+    frames = wire.send_statements("EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF) " + values + " LIMIT 1 OFFSET 1")
+    assert wire.client.row_description_fields(frames) == [(b"QUERY PLAN", 0, 0, 25, -1, -1, 0)], frames
+    assert frames[-2:] == [(b"C", b"EXPLAIN\0"), (b"Z", b"I")], frames
+    lines = [row[0] for row in wire.client.data_row_values(frames)]
+    assert any(b"ValuesScan" in line and b"actual rows=2 " in line for line in lines), lines
+    assert b"Actual rows: 1" in lines, lines
+
+    for sql, output, scanned in (
+        ("VALUES (1), (2) UNION ALL VALUES (3), (4) LIMIT 3", 3, [2, 1]),
+        ("(VALUES (1), (2) LIMIT 1) UNION ALL VALUES (3), (4) OFFSET 1 LIMIT 2", 2, [1, 2]),
+        ("SELECT 0 UNION ALL VALUES (1), (2) LIMIT 2", 2, [1]),
+        ("VALUES (1), (2), (2) INTERSECT ALL VALUES (2), (2), (3)", 2, [3, 3]),
+    ):
+        document = plan(analyze + sql)
+        assert document["actualRows"] == output, document
+        assert [node["actualRows"] for node in scan_nodes(document["plan"])] == scanned, document
+
+    wire.command("CREATE SEQUENCE values_explain_seq", "CREATE SEQUENCE")
+    calls = "VALUES " + ", ".join(["(nextval('values_explain_seq'))"] * 3)
+    plan(plain + calls)
+    wire.query("SELECT nextval('values_explain_seq') AS n", rows=[("1",)], fields=[("n", 20)])
+    for clause, output, scanned, current in (
+        (" LIMIT 1 OFFSET 1", 1, 2, "3"),
+        (" LIMIT 0 OFFSET 2", 0, 0, "3"),
+        (" ORDER BY 1 DESC LIMIT 1", 1, 3, "6"),
+    ):
+        document = plan(analyze + calls + clause)
+        source, = scan_nodes(document["plan"])
+        assert document["actualRows"] == output and source.get("actualRows", 0) == scanned, document
+        wire.query("SELECT currval('values_explain_seq') AS n", rows=[(current,)], fields=[("n", 20)])
+
+    for sql, state in (
+        (plain + "VALUES (5), (1/0) LIMIT 0", "22012"),
+        (analyze + "VALUES (5), (1/0) LIMIT 0", "22012"),
+        (analyze + "VALUES (1), (true) LIMIT 0", "42804"),
+        (analyze + "VALUES (missing_values_explain_function()) LIMIT 0", "42883"),
+        (analyze + "VALUES (1), (2, 3)", "42601"),
+        (analyze + values + " LIMIT -1", "2201W"),
+        (analyze + values + " OFFSET -1", "2201X"),
+    ):
+        frames = wire.send_statements(sql)
+        assert [kind for kind, _ in frames] == [b"E", b"Z"], (sql, frames)
+        wire.check(sql, frames, tag=None, state=state)
+
+    wire.command("CREATE TABLE values_explain_writes (i int PRIMARY KEY)", "CREATE TABLE")
+    wire.command("CREATE TABLE values_explain_input (i int)", "CREATE TABLE")
+    wire.command("INSERT INTO values_explain_input VALUES (1)", "INSERT 0 1")
+    read = "SELECT i FROM values_explain_writes ORDER BY i"
+    fields = [("i", 23)]
+    cte = ("WITH w AS (INSERT INTO values_explain_writes "
+           "SELECT i FROM values_explain_input RETURNING i) ")
+    plan(plain + cte + "VALUES ((SELECT i FROM w)), (2)")
+    wire.query(read, rows=[], fields=fields, tag="SELECT 0")
+    with_buffers = "EXPLAIN (ANALYZE, FORMAT JSON, BUFFERS ON, TIMING OFF) "
+    document = plan(with_buffers + cte + "VALUES (7), (8) LIMIT 0")
+    assert document["actualRows"] == 0, document
+    buffers = document["buffers"]
+    assert buffers["sharedHit"] + buffers["sharedRead"] > 0, document
+    wire.query(read, rows=[("1",)], fields=fields)
+
+    wire.command("BEGIN", "BEGIN", b"T")
+    cte = "WITH w AS (INSERT INTO values_explain_writes VALUES (2) RETURNING i) "
+    failing = analyze + cte + "VALUES ((SELECT i FROM w)), (1 / (SELECT i-i FROM w))"
+    frames = wire.send_statements(failing)
+    assert [kind for kind, _ in frames] == [b"E", b"Z"], (failing, frames)
+    wire.check(failing, frames, tag=None, state="22012", ready=b"E")
+    wire.query(read, tag=None, state="25P02", ready=b"E")
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.query(read, rows=[("1",)], fields=fields)
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -336,6 +444,7 @@ def main():
         check_values_placement(wire)
         check_values_text_literals(wire)
         check_literal_row_limits(wire)
+        check_values_explain(wire)
         print("[VALUES STRUCTURED PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

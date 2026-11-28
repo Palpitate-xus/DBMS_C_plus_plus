@@ -5880,7 +5880,8 @@ static bool handleDeallocate(const string& sql, Session& s) {
 // Cached text is a plain-EXPLAIN optimization, never an ANALYZE result.
 static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const string& inner,
     Session& s, const dbms::QueryPlanner::ExplainOptions& opts, bool isJson,
-    const string& relationIdentity = {}, bool cacheRenderedPlan = true) {
+    const string& relationIdentity = {}, bool cacheRenderedPlan = true,
+    const function<void()>& finishExecution = {}) {
     const bool usePlanCache = cacheRenderedPlan && !opts.analyze && !dbms::QueryPlanner::costModel().customCost &&
                              g_config.enableQueryPlanCache &&
                              g_config.queryPlanCacheSize > 0;
@@ -5926,6 +5927,7 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
             std::rethrow_exception(failure);
         }
         plan->close();
+        if (finishExecution) finishExecution();
         const double milliseconds = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
         const auto after = g_engine.getBufferPoolStats();
@@ -6003,6 +6005,13 @@ static bool containsPreparedMultirowExpression(const dbms::SelectStmt& select) {
     for(const auto& item:select.orderBy)if(containsPreparedMultirowExpression(item.expr.get()))return true;
     for(const auto& row:select.valuesRows)for(const auto& item:row)if(containsPreparedMultirowExpression(item.get()))return true;
     return false;
+}
+
+static bool hasValuesOperand(const dbms::Stmt* statement) {
+    const auto* query = dynamic_cast<const dbms::SelectStmt*>(statement);
+    return query && (query->command == dbms::SqlCommand::Values ||
+        (query->setOp != dbms::SetOp::None &&
+         (hasValuesOperand(query->setOpLhs.get()) || hasValuesOperand(query->setOpRhs.get()))));
 }
 // The later statement-owned provider keeps lexical CTE producers alive while
 // this exact tree is analyzed, and completes write CTEs only after success.
@@ -6173,6 +6182,8 @@ static bool handleExplain(const string& sql, Session& s) {
         return explainPreparedDmlQuery(s,inner,opts,isJson);
     auto* explainedSelect = explained.success ? dynamic_cast<dbms::SelectStmt*>(explained.stmt.get()) : nullptr;
     if (explainedSelect) {
+        if (hasValuesOperand(explainedSelect))
+            return explainPreparedReadQuery(s, inner, opts, isJson);
         const auto tokens = dbms::SQLParser::tokenize(inner);
         const auto head = std::find_if(tokens.begin(), tokens.end(),
             [](const auto& token) { return token != "("; });
@@ -21088,7 +21099,7 @@ static dbms::OpPtr primitiveValuesSource(const dbms::SelectStmt& select,
                 row.push_back(std::move(value));
             }
             return true;
-        });
+        }, dbms::PreparedSourceRowsOp::Rebinder{}, select.valuesRows.size());
 }
 
 class PreparedWithDmlRuntime {
@@ -22141,7 +22152,7 @@ class PreparedWithDmlRuntime {
                     cells.push_back(std::move(cell));
                 }
                 return true;
-            });
+            }, dbms::PreparedSourceRowsOp::Rebinder{}, select->valuesRows.size());
             return dbms::QueryPlanner::applyPreparedValuesClauses(&g_engine,session_.currentDB,query_,select,std::move(source),
                 [execution,executionProvider]{return executionProvider?executionProvider():execution;},
                 [outer]{return outer;},selectBodyOnly);
@@ -23922,9 +23933,8 @@ static bool explainPreparedReadQuery(Session& session,const string& raw,
     auto plan=runtime.queryPlan();
     // Writer completion is part of the exact successful statement. The
     // publication sink remains outer-commit gated by execute().
-    const auto error=publishExplainPlan([&] { return std::move(plan); },raw,session,options,json,{},mayCacheRenderedPlan(*query));
-    if(options.analyze && !error)runtime.finishQueryWrites();
-    return error;
+    return publishExplainPlan([&] { return std::move(plan); }, raw, session, options, json,
+        {}, mayCacheRenderedPlan(*query), [&] { runtime.finishQueryWrites(); });
 }
 
 static bool explainPreparedDmlQuery(Session& session,const string& raw,

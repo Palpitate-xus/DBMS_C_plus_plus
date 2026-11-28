@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 查看直接列出的数据读了几行
+
+PostgreSQL 允许对 `VALUES` 使用 `EXPLAIN`。加上 `ANALYZE` 会执行语句并显示各步骤的实际行数。DuckDB 的 `EXPLAIN ANALYZE` 也执行查询并报告各步骤生成的行数。SQLite 的 `EXPLAIN QUERY PLAN` 提供计划结构。 [PostgreSQL EXPLAIN](https://www.postgresql.org/docs/18/sql-explain.html) · [DuckDB EXPLAIN ANALYZE](https://duckdb.org/docs/2.0/guides/meta/explain_analyze.html) · [SQLite EXPLAIN QUERY PLAN](https://sqlite.org/eqp.html)
+
+本项目用实际执行的 `ValuesScan` 报告基础输入行数。文本和 JSON 都能查看 `LIMIT` 与 `OFFSET` 下的实际读取行数。输出采用本项目的字段和节点结构。 [用法](MANUAL.md#explain-values) · [测试报告](test-report.md#explain-values-20261128)
+
 ## 2026-11-28 · 限制 `VALUES` 的返回行数
 
 PostgreSQL 分开执行行数限制和 `VALUES` 扫描。扫到一行时才求出这一行的值，可能求值的行包括 `OFFSET` 跳过的行。SQLite 在普通 `SELECT` 中提供 `LIMIT` 和 `OFFSET`，独立 `VALUES` 语法限制直接附加 `LIMIT`。DuckDB 也把行数限制作为结果修饰。 [PostgreSQL VALUES 扫描](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeValuesscan.c#L131) · [PostgreSQL 行数限制](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeLimit.c) · [SQLite VALUES](https://www.sqlite.org/lang_select.html#the_values_clause) · [DuckDB 行数限制](https://duckdb.org/docs/current/sql/query_syntax/limit)

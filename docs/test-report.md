@@ -2,10 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="explain-values-20261128"></a>
+## 2026-11-28 · 查看清单实际读取的行数
+
+旧版对独立 `EXPLAIN VALUES` 返回 `XX000`。新版与 PostgreSQL 18.6 各执行 25 项对照，包括 15 项计划与执行对照、2 项扩展协议和 8 项 SQL 错误。核对了结果列的类型和协议消息顺序，以及 `OFFSET`、`FETCH`、`ORDER BY`、`UNION`、`INTERSECT ALL` 和 `EXCEPT ALL` 的受测计划。跳过一行再取一行时，两套数据库都读取两行、返回一行。文字输出也分别记录了这两个数。 [协议用例](../tests/values_protocol_e2e_test.py)
+
+普通 `EXPLAIN` 保持序列值和表数据。实际执行时，跳过一行再取一行推进序列两次，`LIMIT 0` 保持序列值，排序后取一行仍会计算所有输入行。常量除零、列数不一致和未知函数分别返回 `22012`、`42601` 和 `42883`。即使 `LIMIT 0`，写入型 `WITH` 仍会写入。项目在这笔写入结束后再统计整句的缓存访问与耗时。
+
+在 ext4 和 tmpfs 各用新版和旧版恢复一次，共四组强制退出测试。每组从旧版写入的数据开始，新版先提交空字符串，再执行一次成功但未提交的写入和一次执行中除零的写入。恢复后仍可读回旧有的 9,000 字节文本和已提交的空字符串，未提交的两笔写入已撤销。
+
+14 个协议和命令行回归及 4 个原生测试通过。原生 `VALUES` 测试的 65 项检查包括数组类型别名、带空格的文字、空字符串、SQL `NULL` 与错误类型拦截。受测程序的 SHA-256 为 `37eed7802462b0ad2c86c4359b1c854bd2b2025deba25a48f3315ddadf9be9b8`。 [原生用例](../tests/values_query_clause_execution_test.cpp)
+
+JSON 字段、节点布局以及循环计数的含义还有差异。本项目的 `actualLoops` 按请求下一行的次数计数，PostgreSQL 按节点的执行轮次计数。扩展协议使用二进制 JSON 时，本项目返回 `0A000`，PostgreSQL 返回计划。XML、YAML 和更多计划选项继续按功能总账记录。 [功能总账](postgresql-18-gap-audit.md) · [使用方法](MANUAL.md#explain-values) · [性能报告](performance-report-2026-10-30.md#explain-values-cost-20261128)
+
 <a id="literal-values-limit-20261128"></a>
 ## 2026-11-28 · 限制字面值查询的返回行数
 
-同一组 30 条对照中，旧版有 28 条匹配 PostgreSQL 18.6，新版有 29 条。整数 `-0` 现在返回 `0`。另核对了整数边界、布尔、空值、空字符串、`LIMIT 0`、超出行数的 `OFFSET`、`FETCH` 和二进制结果。三个已有的列类型对照继续保留各自原有的 45 项差异。`EXPLAIN ANALYZE VALUES` 在这组对照中仍返回 `XX000`。 [协议专项](../tests/values_protocol_e2e_test.py)
+同一组 30 条对照中，旧版有 28 条匹配 PostgreSQL 18.6，当轮新版有 29 条。整数 `-0` 返回 `0`。另核对了整数边界、布尔、空值、空字符串、`LIMIT 0`、超出行数的 `OFFSET`、`FETCH` 和二进制结果。三个已有的列类型对照继续保留各自原有的 45 项差异。当轮的 `EXPLAIN ANALYZE VALUES` 返回 `XX000`，后续修复见上方。 [协议专项](../tests/values_protocol_e2e_test.py)
 
 即使 `LIMIT` 不返回含常量除零的行，两套数据库仍报告 `22012`。跳过含 `nextval()` 的行仍推进序列，`LIMIT 0` 则保持序列值。负 `OFFSET` 与负 `LIMIT` 同时出现时，先返回 `OFFSET` 的错误。
 

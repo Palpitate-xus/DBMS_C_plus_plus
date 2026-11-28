@@ -145,8 +145,10 @@ class PreparedSourceRowsOp final : public Operator {
 public:
     using Reader = std::function<bool(size_t, std::vector<ExprValue>&)>;
     using Rebinder = std::function<void(const RowContext&)>;
-    PreparedSourceRowsOp(QueryRowDescriptor descriptor, Reader reader, Rebinder rebinder = {})
-        : descriptor_(std::move(descriptor)), reader_(std::move(reader)), rebinder_(std::move(rebinder)) {}
+    PreparedSourceRowsOp(QueryRowDescriptor descriptor, Reader reader, Rebinder rebinder = {},
+                         std::optional<size_t> valuesRowCount = std::nullopt)
+        : descriptor_(std::move(descriptor)), reader_(std::move(reader)),
+          rebinder_(std::move(rebinder)), valuesRowCount_(valuesRowCount) {}
     bool open() override;
     bool next(std::string& row) override;
     void close() override;
@@ -157,7 +159,8 @@ public:
     }
     bool lastStructuredRow(std::vector<std::string>& cells, std::vector<bool>& nulls) const override;
     bool lastColumnIsNull(size_t ordinal) const override;
-    std::string preparedPlanNodeName() const override { return "CTEScan"; }
+    std::string preparedPlanNodeName() const override { return valuesRowCount_ ? "ValuesScan" : "CTEScan"; }
+    double estimatedRows() const { return static_cast<double>(valuesRowCount_.value_or(1)); }
     bool supportsPreparedOuterRow() const override { return static_cast<bool>(rebinder_); }
     bool bindPreparedOuterRow(const RowContext& row) override {
         if (!rebinder_) return false;
@@ -167,6 +170,7 @@ private:
     QueryRowDescriptor descriptor_;
     Reader reader_;
     Rebinder rebinder_;
+    std::optional<size_t> valuesRowCount_;
     size_t position_ = 0;
     std::vector<ExprValue> row_;
 };

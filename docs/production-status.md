@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 可以查看一份清单实际读了几行
+
+独立 `VALUES` 和包含它的受测集合查询支持 `EXPLAIN`。加上 `ANALYZE` 可以查看实际读取和返回的行数。检查了普通计划的无写入行为、分析时的写入、执行出错和强制退出恢复。 [用法](MANUAL.md#explain-values) · [测试报告](test-report.md#explain-values-20261128) · [性能报告](performance-report-2026-10-30.md#explain-values-cost-20261128)
+
 ## 2026-11-28 · 从一长串数据里取一行更快
 
 独立 `VALUES` 在分析完各列类型后，可直接读取已经确定的整数、布尔和文字。使用 `LIMIT` 或 `OFFSET` 时保持原来的行数和错误行为。 [用法](MANUAL.md#literal-values-limit) · [测试报告](test-report.md#literal-values-limit-20261128)

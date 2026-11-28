@@ -152,16 +152,27 @@ void MaterializedRowsOp::close() {
     pos_ = 0;
 }
 
-bool PreparedSourceRowsOp::open() { clearError(); position_ = 0; row_.clear(); return true; }
+bool PreparedSourceRowsOp::open() {
+    OpenInstrument instrumentation(this);
+    clearError();
+    position_ = 0;
+    row_.clear();
+    return true;
+}
 bool PreparedSourceRowsOp::next(std::string& text) {
     NextInstrument instrumentation(this);
     if (!reader_(position_, row_)) { row_.clear(); return false; }
     if (row_.size() != descriptor_.size()) throw DbError("XX000", "logical source row width differs from descriptor");
     text.clear();
     for (size_t i = 0; i < row_.size(); ++i) {
-        if (ExprHelper::canonicalResultTypeName(row_[i].typeName) != ExprHelper::canonicalResultTypeName(descriptor_[i].type))
+        const auto& cell = row_[i];
+        const auto& type = descriptor_[i].type;
+        if (cell.typeName != type &&
+            ExprHelper::canonicalResultTypeName(cell.typeName) != ExprHelper::canonicalResultTypeName(type))
             throw DbError("XX000", "logical source cell type differs from descriptor");
-        text += row_[i].isNull ? "NULL " : row_[i].value + " ";
+        if (cell.isNull) text.append("NULL");
+        else text.append(cell.value);
+        text.push_back(' ');
     }
     ++position_; instrumentation.emitted = true; return true;
 }
@@ -233,7 +244,7 @@ public:
     bool lastColumnIsNull(size_t ordinal) const override { return child_->lastColumnIsNull(ordinal); }
     bool supportsPreparedOuterRow() const override { return child_->supportsPreparedOuterRow(); }
     bool bindPreparedOuterRow(const RowContext& row) override { close(); return child_->bindPreparedOuterRow(row); }
-    std::string preparedPlanNodeName() const override { return "ValuesScan"; }
+    std::string preparedPlanNodeName() const override { return "ValuesExecution"; }
     std::vector<Operator*> preparedPlanChildren() const override { return {child_.get()}; }
 };
 
@@ -8232,7 +8243,7 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
             }, [cells,slot,executionProvider](const RowContext& caller) {
                 const auto actual=executionProvider?executionProvider():*slot;
                 *cells=actual->context(caller);
-            });
+            }, select->valuesRows.size());
         auto started=std::make_shared<bool>(false);
         const auto begin=[started,prepare] {if(*started)prepare();*started=true;};
         const auto finish=[slot,executionProvider] {if(!executionProvider && *slot)(*slot)->closeChildCursors();};
@@ -15221,6 +15232,8 @@ static CostEstimate explainOp(Operator* op, int indent,
     } else if (const auto name = op->preparedPlanNodeName(); !name.empty()) {
         const auto children = op->preparedPlanChildren();
         est.rows = children.empty() ? 1.0 : 0.0;
+        if (const auto* source = dynamic_cast<const PreparedSourceRowsOp*>(op))
+            est.rows = source->estimatedRows();
         for (auto* child : children) {
             const auto estimate = explainOp(child, indent + 1, engine, dbname, out, opts);
             est.rows += estimate.rows; est.cost += estimate.cost;
@@ -15565,6 +15578,8 @@ static std::pair<std::string, CostEstimate> explainOpJson(Operator* op,
     } else if (const auto name = op->preparedPlanNodeName(); !name.empty()) {
         const auto children = op->preparedPlanChildren();
         est.rows = children.empty() ? 1.0 : 0.0;
+        if (const auto* source = dynamic_cast<const PreparedSourceRowsOp*>(op))
+            est.rows = source->estimatedRows();
         std::string childJson;
         for (auto* child : children) {
             auto [text, estimate] = explainOpJson(child, engine, dbname, opts);

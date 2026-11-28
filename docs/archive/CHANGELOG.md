@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 可以把直接列出的数据标为只读
+
+例如，用 `VALUES` 列出几项库存数量时，可以在句尾加 `FOR READ ONLY`，说明这条语句只用于读取。
+
+[使用方法](../MANUAL.md#values-functions-and-locking) · [测试报告](../test-report.md#values-placement-20261128) · [性能报告](../performance-report-2026-10-30.md#values-placement-cost-20261128)
+
 ## 2026-11-28 · 直接写出的数据可以包含数组
 
 例如，用一条 `VALUES` 语句返回商品编号和各仓库的库存数量。

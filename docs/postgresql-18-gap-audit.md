@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 显示 `VALUES` 的估计和实际行数
+
+受测的独立 `VALUES`、括号写法、`WITH` 和包含 `VALUES` 的集合查询可用文本与 JSON 查看计划。核对了输入及输出行数、语句错误、序列与写入效果和恢复。`SQL-07`、`SQL-11` 和 `OPT-16` 保持部分实现。 [测试报告](test-report.md#explain-values-20261128) · [性能报告](performance-report-2026-10-30.md#explain-values-cost-20261128)
+
 ## 2026-11-28 · 简化无排序字面值的读取
 
 无排序的独立 `VALUES` 可直接读取简单整型、布尔和文字。行数限制仍使用现有运算符。核对了整数零、负行数、函数求值、二进制格式与退出恢复。 [测试报告](test-report.md#literal-values-limit-20261128) · [性能报告](performance-report-2026-10-30.md#literal-values-limit-cost-20261128)

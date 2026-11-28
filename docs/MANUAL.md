@@ -1703,6 +1703,19 @@ VALUES (1, ARRAY[10, 20]), ('2', ARRAY[30, NULL]), (3, NULL);
 VALUES (1, '铅笔', true), (2, '橡皮', false), (3, '直尺', NULL) LIMIT 1 OFFSET 1;
 ```
 
+<a id="explain-values"></a>
+
+#### 查看读了多少行
+
+`EXPLAIN VALUES` 显示数据库打算怎样读取这些行。加上 `ANALYZE` 会执行语句，报告实际读取和返回了多少行。下面的语句读两行，跳过第一行，最后返回一行。
+
+```sql
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)
+VALUES (1, '铅笔'), (2, '橡皮'), (3, '直尺') LIMIT 1 OFFSET 1;
+```
+
+报告中的 `ValuesScan` 是读取清单的步骤。普通 `EXPLAIN` 仍会检查语句和计算部分常量。加上 `ANALYZE` 后，读到 `nextval()` 时也会推进序列。可以用 `FORMAT JSON` 取得结构化报告。 [测试报告](test-report.md#explain-values-20261128)
+
 <a id="values-functions-and-locking"></a>
 
 `VALUES` 可以加 `FOR READ ONLY`，语句照常返回行。`FOR UPDATE` 和 `FOR SHARE` 等行锁要求报错。要把求和结果写成一行，可以在 `VALUES` 里面加一条独立的 `SELECT`。把 `sum()` 或 `row_number() OVER (...)` 直接写到一行的值里会报错。
