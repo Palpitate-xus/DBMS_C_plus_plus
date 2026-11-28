@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 同一批写入复用表结构
+
+PostgreSQL 18.6 刷新物化视图时先打开目标关系，再让整次写入共用该关系和批量插入状态。SQLite 把一个 SQL 命令编译成一个字节码程序。DuckDB 的批量写入接口可以直接提交一批数据。 [PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/matview.c) · [SQLite 架构](https://www.sqlite.org/arch.html) · [DuckDB 批量写入接口](https://duckdb.org/docs/stable/clients/c/appender)
+
+本项目让受独占锁保护的物化视图写入复用已核实的表结构，并在同一条命令内复用可见数据范围。数据页、索引和日志仍通过现有的逐行写入路径处理。 [测试报告](test-report.md#matview-write-metadata-20261128) · [性能报告](performance-report-2026-10-30.md#matview-write-metadata-cost-20261128)
+
 ## 2026-11-28 · 创建和刷新物化视图时共用恢复点
 
 PostgreSQL 18.6 会把刷新的行写进临时表，并复用批量插入状态。普通刷新再切换表文件。SQLite 的 `CREATE TABLE AS SELECT` 在一次命令内填入查询结果。DuckDB 的批量写入接口使用连接的事务。 [PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/matview.c) · [SQLite 建表](https://www.sqlite.org/lang_createtable.html#as_select_statements) · [DuckDB 批量写入](https://duckdb.org/docs/current/data/appender)

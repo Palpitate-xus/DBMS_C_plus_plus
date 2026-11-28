@@ -802,11 +802,13 @@ public:
     // it owns the database's shared metadata fence.
     class InsertBatchSchema {
         friend class StorageEngine;
+        friend class DdlTransaction;
         const StorageEngine* engine_ = nullptr;
         uint64_t xid_ = 0;
         uint32_t commandId_ = 0;
         uint64_t revision_ = 0;
         TableSchema table_;
+        bool materializedPopulation_ = false;
     };
     // Optional conflictingRow is cleared on entry. On DUPLICATE_KEY it owns
     // the rejected candidate's normalized base/stored values, including real

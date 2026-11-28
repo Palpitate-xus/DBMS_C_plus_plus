@@ -31857,7 +31857,9 @@ DBStatus DdlTransaction::appendMaterializedViewRow(const std::string& backingTab
     std::set<std::string> nullColumns;
     splitSqlRow(row, values, nullColumns);
     return engine_.insertInternal(database_, backingTable, values, nullColumns,
-                                  nullptr, StorageEngine::IdentityOverride::None);
+                                  nullptr, StorageEngine::IdentityOverride::None,
+                                  nullptr, false, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  &populationSchema_);
 }
 
 DBStatus StorageEngine::insertRow(const std::string& dbname,
@@ -32045,10 +32047,15 @@ DBStatus StorageEngine::insertInternal(
                                 const SqlNewRowCheck* checkNewRow,
                                 InsertBatchSchema* batchSchema) {
     noteTemporaryRelationAccess(dbname, tablename);
-    if (!replacement && transactionContext().inTransaction && dbname == transactionContext().txnDB) {
-        if ((transactionContext().txnIsolationLevel == IsolationLevel::READ_COMMITTED ||
-             transactionContext().txnIsolationLevel == IsolationLevel::READ_UNCOMMITTED) &&
-            !transactionContext().readView.commandIdVisibility) {
+    const auto& context = transactionContext();
+    const bool ownsDatabase = context.inTransaction && context.txnDB == dbname;
+    const bool materializedPopulation = !replacement && batchSchema &&
+        batchSchema->materializedPopulation_ && ownsDatabase &&
+        context.databaseExclusiveLock && context.databaseExclusiveLock->owns_lock();
+    if (!replacement && ownsDatabase) {
+        if (!materializedPopulation && !context.readView.commandIdVisibility &&
+            (context.txnIsolationLevel == IsolationLevel::READ_COMMITTED ||
+             context.txnIsolationLevel == IsolationLevel::READ_UNCOMMITTED)) {
             refreshReadView();
         } else {
             ensureTransactionSnapshot();
@@ -32074,12 +32081,11 @@ DBStatus StorageEngine::insertInternal(
     const TableSchema* table = replacement ? &replacement->table : &loaded;
     DatumMetadataContextPtr generatedMetadata;
     try {
-        const auto& context = transactionContext();
-        if (!replacement && batchSchema && context.inTransaction &&
-            context.txnDB == dbname && context.databaseSharedLock &&
-            context.databaseSharedLock->owns_lock()) {
-            // A DDL owner can change its own metadata. The shared owner can
-            // keep the checked definition until a command or schema change.
+        if (!replacement && batchSchema && ownsDatabase &&
+            (materializedPopulation ||
+             (context.databaseSharedLock && context.databaseSharedLock->owns_lock()))) {
+            // The ownership fence and revision cover the materialized view's
+            // backing definition through this load, including nested DDL.
             if (batchSchema->engine_ != this || batchSchema->xid_ != context.currentTxnId ||
                 batchSchema->commandId_ != context.currentCommandId ||
                 batchSchema->revision_ != context.catalogSchemaRevision ||
@@ -33852,10 +33858,13 @@ DBStatus StorageEngine::insertInternal(
         }
     }
 
+    // This list also supplies the indexes updated after the heap write.
+    const auto bloomCols = replacement ? std::vector<std::string>{}
+                                       : getBloomIndexedColumns(dbname, tablename);
     // Log for transaction rollback
     if (transactionContext().inTransaction && dbname == transactionContext().txnDB) {
         std::vector<bool> bloomNulls;
-        if (!replacement && !getBloomIndexedColumns(dbname, tablename).empty()) {
+        if (!bloomCols.empty()) {
             bloomNulls.assign(tbl.len(), false);
             for (const size_t column : physicalNullColumns)
                 bloomNulls[column] = true;
@@ -33920,7 +33929,7 @@ DBStatus StorageEngine::insertInternal(
                     idx->remove(val, rid);
             }
         }
-        for (const auto& colname : getBloomIndexedColumns(dbname, tablename)) {
+        for (const auto& colname : bloomCols) {
             size_t colIdx = tbl.len();
             for (size_t i = 0; i < tbl.len(); ++i) {
                 if (tbl.cols[i].dataName == colname) { colIdx = i; break; }
@@ -34014,7 +34023,6 @@ DBStatus StorageEngine::insertInternal(
     }
     // Update bloom indexes.
     {
-        auto bloomCols = getBloomIndexedColumns(dbname, tablename);
         for (const auto& colname : bloomCols) {
             size_t colIdx = tbl.len();
             for (size_t i = 0; i < tbl.len(); ++i) {

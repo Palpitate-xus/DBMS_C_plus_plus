@@ -107,6 +107,7 @@ private:
     std::string statementBackupPath_;
     std::string populationSavepoint_;
     uint64_t populationTransaction_ = 0;
+    StorageEngine::InsertBatchSchema populationSchema_;
     std::vector<RecordedOp> ops_;
 
     std::string kindString(DdlObjectKind kind) const;

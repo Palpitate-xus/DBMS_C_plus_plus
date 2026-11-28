@@ -3,6 +3,7 @@
 
 import importlib.util
 from pathlib import Path
+from random import Random
 
 
 def query(runner, client, server, sql):
@@ -95,6 +96,21 @@ def check_projection_queries(runner, client, server):
     check("COMMIT", "COMMIT")
     check("SELECT id,divisor FROM population_input ORDER BY id", "SELECT 3",
           rows=[("1", "2"), ("2", "0"), ("3", "8")], names=columns, types=(23,23))
+
+    large_note = "".join(Random(81).choices("0123456789abcdefghijklmnopqrstuvwxyz", k=9000))
+    check("CREATE TABLE payload_input (id int PRIMARY KEY,qty bigint,note text)", "CREATE TABLE")
+    check(f"INSERT INTO payload_input VALUES (1,-9223372036854775808,'{large_note}'),"
+          "(2,NULL,''),(3,9007199254740993,NULL)", "INSERT 0 3")
+    check("CREATE MATERIALIZED VIEW payload_saved AS SELECT note AS label,qty,id FROM payload_input", "SELECT 3")
+    payload_select = "SELECT id,qty,label FROM payload_saved ORDER BY id"
+    payload_names, payload_types = ("id", "qty", "label"), (23, 20, 25)
+    expected_payload = [("1", "-9223372036854775808", large_note), ("2", None, ""),
+                        ("3", "9007199254740993", None)]
+    check(payload_select, "SELECT 3", rows=expected_payload, names=payload_names, types=payload_types)
+    check("UPDATE payload_input SET note='fresh' WHERE id=2", "UPDATE 1")
+    check("REFRESH MATERIALIZED VIEW payload_saved", "REFRESH MATERIALIZED VIEW")
+    expected_payload[1] = ("2", None, "fresh")
+    check(payload_select, "SELECT 3", rows=expected_payload, names=payload_names, types=payload_types)
 
 
 def main():

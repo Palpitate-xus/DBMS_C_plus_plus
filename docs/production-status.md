@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 物化视图连续写入时复用表结构
+
+一批物化视图写入受数据库的独占锁保护时，可以共用已核实的表结构和可见数据范围。每次插入对布隆索引列表只读一次，供回滚和更新索引使用。 [测试报告](test-report.md#matview-write-metadata-20261128) · [性能报告](performance-report-2026-10-30.md#matview-write-metadata-cost-20261128)
+
 ## 2026-11-28 · 物化视图按命令保存恢复点
 
 创建和刷新物化视图时，整批数据共用该命令的恢复点。遇到重复键时可以撤销没有写完的一批数据，并保留原有索引。 [测试报告](test-report.md#matview-populate-20261128) · [性能报告](performance-report-2026-10-30.md#matview-populate-cost-20261128)

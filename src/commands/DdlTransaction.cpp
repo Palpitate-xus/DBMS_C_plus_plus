@@ -211,6 +211,12 @@ bool DdlTransaction::beginMaterializedViewPopulation() {
         if (!prepareSnapshot()) return false;
     }
     populationTransaction_ = engine_.currentTxnId();
+    populationSchema_.materializedPopulation_ = true;
+    const auto& context = engine_.transactionContext();
+    if (!context.readView.commandIdVisibility &&
+        (context.txnIsolationLevel == IsolationLevel::READ_COMMITTED ||
+         context.txnIsolationLevel == IsolationLevel::READ_UNCOMMITTED))
+        engine_.refreshReadView();
     return true;
 }
 

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 连续写入物化视图复用表结构
+
+受独占数据库锁保护时，一批物化视图写入复用同一事务的可见数据范围和已核实的表结构。布隆索引更新和回滚共用本次插入读取的索引列表。`CAT-17` 保持部分实现。 [测试报告](test-report.md#matview-write-metadata-20261128) · [性能报告](performance-report-2026-10-30.md#matview-write-metadata-cost-20261128)
+
 ## 2026-11-28 · 物化视图批量写入复用同一恢复点
 
 创建和普通刷新时，恢复点覆盖整个命令。行写入和索引更新沿用现有的存储机制。`CAT-17` 和 `TXN-05` 保持部分实现。 [测试报告](test-report.md#matview-populate-20261128) · [性能报告](performance-report-2026-10-30.md#matview-populate-cost-20261128)
