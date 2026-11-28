@@ -804,6 +804,27 @@ def check_query_assignments(runner, client, sock):
     assert executed[-2:] == [(b"C", b"MERGE 1\0"), (b"Z", b"I")], executed
 
 
+def wait_for_merge_row_lock(runner, client, writer, waiter, table, reference_pid):
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        assert not select.select([waiter], [], [], 0)[0], "MERGE sent a result before the writer released its lock"
+        if reference_pid is not None:
+            frames = client.simple_query(writer, f"SELECT pg_backend_pid()=ANY(pg_blocking_pids({reference_pid}))")
+            if client.data_row_values(frames) == [[b"t"]]:
+                return
+        else:
+            frames = client.simple_query(writer, "SELECT * FROM pg_locks")
+            locks, state, _, _, _ = runner.decode_wire_result(frames)
+            assert state is None, frames
+            resource = f"info\x1f{table}:"
+            waiting = any(row[1] == "info" and row[3:] == ["wait", "f"] for row in locks)
+            holding = any(row[2].startswith(resource) and row[3:] == ["exclusive", "t"] for row in locks)
+            if waiting and holding:
+                return
+        sleep(0.005)
+    raise AssertionError("MERGE did not wait for the writer's target-row lock")
+
+
 def check_concurrent_actions(runner, client, writer, waiter, *, reference=False):
     write = checked_queries(runner, client, writer)
     wait = checked_queries(runner, client, waiter)
@@ -815,24 +836,7 @@ def check_concurrent_actions(runner, client, writer, waiter, *, reference=False)
     pid = int(client.data_row_values(client.simple_query(waiter, "SELECT pg_backend_pid()"))[0][0]) if reference else None
 
     def wait_for_row_lock():
-        deadline = monotonic() + 5
-        while monotonic() < deadline:
-            assert not select.select([waiter], [], [], 0)[0], "MERGE sent a result before the writer released its lock"
-            if reference:
-                frames = client.simple_query(writer, f"SELECT pg_backend_pid()=ANY(pg_blocking_pids({pid}))")
-                if client.data_row_values(frames) == [[b"t"]]:
-                    return
-            else:
-                frames = client.simple_query(writer, "SELECT * FROM pg_locks")
-                locks, state, _, _, _ = runner.decode_wire_result(frames)
-                assert state is None, frames
-                resource = f"info\x1f{table}:"
-                waiting = any(row[1] == "info" and row[3:] == ["wait", "f"] for row in locks)
-                holding = any(row[2].startswith(resource) and row[3:] == ["exclusive", "t"] for row in locks)
-                if waiting and holding:
-                    return
-            sleep(0.005)
-        raise AssertionError("MERGE did not wait for the writer's target-row lock")
+        wait_for_merge_row_lock(runner, client, writer, waiter, table, pid)
 
     names = ("action", "id", "before", "after")
     types = (25, 23, 23, 23)
@@ -951,6 +955,53 @@ def check_concurrent_actions(runner, client, writer, waiter, *, reference=False)
     assert frames[-1] == (b"Z",b"I"), frames
     write("SELECT d FROM merge_lock_source WHERE k=11", rows=[("70",)],
           names=("d",), types=(23,), tag="SELECT 1")
+
+
+def check_unkeyed_targets(runner, client, writer, waiter, *, reference=False):
+    write = checked_queries(runner, client, writer)
+    wait = checked_queries(runner, client, waiter)
+    table = "merge_unkeyed_target"
+    write(f"CREATE TABLE {table}(k int,n bigint CHECK(n>=0),note text,rev int DEFAULT 4)", tag="CREATE TABLE")
+    write("CREATE SEQUENCE merge_unkeyed_seq START WITH 101", tag="CREATE SEQUENCE")
+    write(f"INSERT INTO {table} VALUES (1,10,'',1),(1,10,'',1),(2,20,NULL,2)", tag="INSERT 0 3")
+    prefix = f"MERGE INTO {table} t USING "
+    write(prefix + "(VALUES(1,7)) s(k,d) ON t.k=s.k "
+          "WHEN MATCHED THEN UPDATE SET n=nextval('merge_unkeyed_seq') "
+          "RETURNING old.n AS before,new.n AS after,s.d,t.note",
+          rows=[("10","101","7",""),("10","102","7","")], names=("before","after","d","note"),
+          types=(20,20,23,25), tag="MERGE 2")
+    write(prefix + "(VALUES(1),(1)) s(k) ON t.k=s.k WHEN MATCHED THEN DELETE", state="21000")
+    write(prefix + "(VALUES(1),(2)) s(k) ON t.k=s.k "
+          "WHEN MATCHED AND t.k=2 THEN UPDATE SET n=-1 WHEN MATCHED THEN UPDATE SET n=t.n+1", state="23514")
+    write(f"SELECT k,n,note,rev FROM {table}", rows=[("1","101","","1"),("1","102","","1"),("2","20",None,"2")],
+          names=("k","n","note","rev"), types=(23,20,25,23), tag="SELECT 3")
+    write(prefix + "(VALUES(1,5)) s(k,d) ON t.k=s.k "
+          "WHEN MATCHED THEN UPDATE SET (n,note)=(SELECT t.n+s.d,NULL::text),rev=DEFAULT "
+          "RETURNING old.n AS before,t.n,old.note AS old_note,t.note,t.rev,s.d",
+          rows=[("101","106","",None,"4","5"),("102","107","",None,"4","5")],
+          names=("before","n","old_note","note","rev","d"), types=(20,20,25,25,23,23), tag="MERGE 2")
+    write(prefix + "(VALUES(1)) s(k) ON t.k=s.k WHEN MATCHED THEN DELETE", tag="MERGE 2")
+    write(f"INSERT INTO {table} VALUES (1,20,NULL,2)", tag="INSERT 0 1")
+
+    wait("SET lock_timeout=8000", tag="SET")
+    pid = int(client.data_row_values(client.simple_query(waiter, "SELECT pg_backend_pid()"))[0][0]) if reference else None
+    write("BEGIN", tag="BEGIN", ready=b"T")
+    write(f"UPDATE {table} SET k=2 WHERE k=1", tag="UPDATE 1", ready=b"T")
+    # The two physical rows have identical values by the time MERGE locks both.
+    query = (prefix + "(VALUES(1,7),(2,3)) s(k,d) ON t.k=s.k "
+             "WHEN MATCHED THEN UPDATE SET n=t.n+s.d WHEN NOT MATCHED BY SOURCE THEN DELETE "
+             "RETURNING merge_action() AS action,old.k,old.n AS before,new.n AS after,s.d")
+    waiter.sendall(client.typed(b"Q", query.encode() + b"\0"))
+    wait_for_merge_row_lock(runner, client, writer, waiter, table, pid)
+    write("COMMIT", tag="COMMIT")
+    frames = client.read_until_ready(waiter)
+    rows, code, message, names, tag, types = runner.decode_wire_result(frames, include_types=True)
+    assert (code, names, tag, types, frames[-1]) == (
+        None, ["action","k","before","after","d"], "MERGE 2", [25,23,20,20,23], (b"Z",b"I")), (message, frames)
+    assert [kind for kind, _ in frames] == [b"T",b"D",b"D",b"C",b"Z"], frames
+    assert sorted(rows) == [["DELETE","2","20",None,"7"],["UPDATE","2","20","23","3"]], rows
+    write(f"SELECT k,n,note,rev FROM {table}", rows=[("2","23",None,"2")],
+          names=("k","n","note","rev"), types=(23,20,25,23), tag="SELECT 1")
 
 
 def main():
@@ -1108,6 +1159,7 @@ def main():
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as waiter:
             client.startup(waiter, "alice", "info")
             check_concurrent_actions(runner, client, sock, waiter)
+            check_unkeyed_targets(runner, client, sock, waiter)
         print("[MERGE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

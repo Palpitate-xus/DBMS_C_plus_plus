@@ -4,7 +4,9 @@
 
 ## 2026-11-28 · 合并等待另一笔事务后可重新检查目标
 
-当前格式且有主键的普通持久表，未开启行级限制时，`READ COMMITTED` 下的 `MERGE` 会跟随目标行的并发更新，然后以原有来源重查匹配和 `WHEN`。已验证更新和删除互换、跳过、目标行消失后插入，以及失去匹配后分别执行两个未匹配分支。`REPEATABLE READ` 看到并发提交的目标行变化时返回 `40001`。临时表沿用原执行途径。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-lock-recheck-20261128)
+当前格式且未开启行级限制的普通持久表，`READ COMMITTED` 下的 `MERGE` 会跟随目标行的并发更新，然后以原有来源重查匹配和 `WHEN`。已验证更新和删除互换、跳过、目标行消失后插入，以及失去匹配后分别执行两个未匹配分支。失去匹配的目标行走 `BY SOURCE` 分支时，`RETURNING` 保留原先配对的来源值。`REPEATABLE READ` 看到并发提交的目标行变化时返回 `40001`。 [用法](MANUAL.md#merge) · [有主键验证](test-report.md#merge-lock-recheck-20261128) · [无主键验证](test-report.md#merge-unkeyed-target-20261128)
+
+两条内容相同的目标行可以分别更新或删除，重复修改同一条目标行返回 `21000`。并发重检及按物理行识别目标的范围仍限于上述普通持久表。 [验证范围](test-report.md#merge-unkeyed-target-20261128)
 
 ## 2026-11-28 · 合并的更新分支可读取子查询
 

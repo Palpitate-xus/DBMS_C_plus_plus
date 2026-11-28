@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 merge distinct physical rows in unkeyed heap tables",
+      "gap_ids": ["DML-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/merge_returning_source_owning_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Compare per-row assignments, duplicate-match errors, statement rollback and distinct source images after an observed row-lock wait with PostgreSQL 18.6.",
+        "Recover committed duplicate-row updates and roll back an interrupted mixed MERGE on ext4 and tmpfs with old and new readers.",
+        "Measure equal-result requests with duplicate rows and a primary-key control, comparing prior, current and PostgreSQL builds."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 recheck MERGE actions against the locked target version",
       "gap_ids": ["DML-04"],
       "status": "partial",

@@ -1574,7 +1574,9 @@ RETURNING OLD.quantity AS previous_quantity, NEW.quantity AS quantity;
 
 `MERGE` 与其他写入命令一样，达到 `auto_analyze_threshold` 时可在提交后更新查询规划使用的统计信息。默认阈值是 50 条已提交的记录变动。关闭 `auto_analyze` 后仍可以手动执行 `ANALYZE inventory`。 [测试报告](test-report.md#merge-auto-analyze-20261128)
 
-对于有主键且未开启行级限制的普通持久表，默认隔离级别下，`MERGE` 如果要改的行被另一笔事务锁住，会等它结束。若对方提交了修改，命令会用新版本重新检查匹配条件和对应的 `WHEN`。原来的匹配消失时，可以按相应的未匹配分支更新、删除或插入。在 `REPEATABLE READ` 下，这类并发修改会返回 `40001`。 [并发测试](test-report.md#merge-lock-recheck-20261128)
+在当前存储格式且未开启行级限制的普通持久表上，`MERGE` 可以分别更新或删除内容完全相同的多行，即使表没有主键。例如用 `UPDATE SET serial_no=nextval('item_seq')` 可以给实际匹配的各行分配不同编号。多个来源行试图修改同一条目标记录时，整条命令会以 `21000` 失败。 [重复行测试](test-report.md#merge-unkeyed-target-20261128)
+
+在这些表上，默认隔离级别下，`MERGE` 如果要改的行被另一笔事务锁住，会等它结束。若对方提交了修改，命令会用新版本重新检查匹配条件和对应的 `WHEN`。原来的匹配消失时，可以按相应的未匹配分支更新、删除或插入。该目标行的 `RETURNING` 仍可读到最初与它配对的来源值。在 `REPEATABLE READ` 下，这类并发修改会返回 `40001`。 [并发测试](test-report.md#merge-lock-recheck-20261128) · [无主键并发测试](test-report.md#merge-unkeyed-target-20261128)
 
 ### REPLACE INTO (MySQL 兼容)
 

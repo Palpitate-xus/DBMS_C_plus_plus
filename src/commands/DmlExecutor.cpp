@@ -6010,7 +6010,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
 
     const auto integerJoin = sourceRows.empty() ? std::nullopt :
         mergeIntegerJoin(stmt.joinCondition.get(), targetSchema, targetQualifier, sources);
-    const bool useLockedTargets = targetSchema.physicalRelationId && targetSchema.hasPrimaryKey() &&
+    const bool useLockedTargets = targetSchema.physicalRelationId &&
         !targetSchema.rowLevelSecurity && targetSchema.formatVersion == DATA_FILE_FORMAT_VERSION &&
         targetSchema.partitionType == TableSchema::PartitionType::None &&
         targetTable != tempTablePrefix(s, unqualifiedRelationName(requestedTarget));
@@ -6107,6 +6107,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         const StructuredSourceTuple* source = nullptr;
         size_t targetIndex = 0;
     };
+    std::map<int64_t, PendingUpdate> lockedUpdates;
     std::map<std::string, PendingUpdate> pendingUpdates;
     std::set<std::string> pendingDeletes;
     struct PendingInsert {
@@ -6122,6 +6123,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     std::vector<PlannedTarget> plannedTargets;
     std::set<int64_t> updateRids, deleteRids;
     std::vector<bool> targetModified(targetRows.size(), false);
+    std::map<int64_t, ReturningSourceCellsPtr> lockedSources;
     std::map<std::string,ReturningSourceCellsPtr> returningSources;
     std::map<std::string,std::vector<size_t>> returningPositions;
     std::vector<ReturningSourceCellsPtr> insertSources;
@@ -6202,28 +6204,41 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         return true;
     };
     const StructuredSourceTuple noSourceRows;
-    const auto materializeTargetAction = [&](const PlannedTarget& target) {
+    const auto materializeTargetAction = [&](const PlannedTarget& target,
+                                             std::optional<size_t> returningSource) {
         const auto [targetIndex, clause, sourceIndex] = target;
         if (!clause || lower(clause->action) == "do nothing") return true;
         const auto& rows = sourceIndex ? sourceRows[*sourceIndex] : noSourceRows;
-        const auto* positions = returningSourceBindings && sourceIndex ? &sourcePositions[*sourceIndex] : nullptr;
+        const auto* positions = returningSourceBindings && returningSource
+            ? &sourcePositions[*returningSource] : nullptr;
         const std::string action = lower(clause->action);
-        const std::string key = rowValueKey(targetRows[targetIndex]);
-        if(!retainSource(key,positions))return false;
+        std::string key;
+        int64_t rid = 0;
+        if (useLockedTargets) {
+            rid = targetRids[targetIndex];
+            if (returningSourceBindings)
+                lockedSources.emplace(rid, mergeReturningSourceCells(
+                    *returningSourceBindings, positions, *returningStore, sources));
+        } else {
+            key = rowValueKey(targetRows[targetIndex]);
+            if (!retainSource(key, positions)) return false;
+        }
         if (action == "delete") {
-            if (pendingUpdates.count(key) != 0) {
+            if (useLockedTargets) {
+                deleteRids.insert(rid);
+            } else if (pendingUpdates.count(key) != 0) {
                 std::cout << "ERROR: MERGE cannot distinguish duplicate target "
                              "rows with different actions (SQLSTATE 0A000)"
                           << std::endl;
                 return false;
+            } else {
+                pendingDeletes.insert(std::move(key));
             }
-            pendingDeletes.insert(key);
-            if (useLockedTargets) deleteRids.insert(targetRids[targetIndex]);
             ++expectedDeletes;
             return true;
         }
         if (action != "update") return false;
-        if (pendingDeletes.count(key) != 0) {
+        if (!useLockedTargets && pendingDeletes.count(key) != 0) {
             std::cout << "ERROR: MERGE cannot distinguish duplicate target "
                          "rows with different actions (SQLSTATE 0A000)"
                       << std::endl;
@@ -6239,15 +6254,19 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             evaluationFailed = true;
             return false;
         }
-        const auto [it, inserted] = pendingUpdates.try_emplace(key, std::move(update));
-        if (!inserted && (it->second.values != update.values ||
-                          it->second.deferredAction != update.deferredAction || it->second.source != update.source)) {
-            std::cout << "ERROR: MERGE cannot distinguish duplicate target "
-                         "rows with different UPDATE values (SQLSTATE 0A000)"
-                      << std::endl;
-            return false;
+        if (useLockedTargets) {
+            lockedUpdates.emplace(rid, std::move(update));
+            updateRids.insert(rid);
+        } else {
+            const auto [it, inserted] = pendingUpdates.try_emplace(std::move(key), std::move(update));
+            if (!inserted && (it->second.values != update.values ||
+                              it->second.deferredAction != update.deferredAction || it->second.source != update.source)) {
+                std::cout << "ERROR: MERGE cannot distinguish duplicate target "
+                             "rows with different UPDATE values (SQLSTATE 0A000)"
+                          << std::endl;
+                return false;
+            }
         }
-        if (useLockedTargets) updateRids.insert(targetRids[targetIndex]);
         ++expectedUpdates;
         return true;
     };
@@ -6259,7 +6278,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             return false;
         }
         targetModified[target.index] = true;
-        if (!useLockedTargets) return materializeTargetAction(target);
+        if (!useLockedTargets) return materializeTargetAction(target, target.source);
         plannedTargets.push_back(target);
         return true;
     };
@@ -6372,7 +6391,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                 if (evaluationFailed)
                     throw DbError("22023", "MERGE WHEN expression evaluation failed after locking");
             }
-            if (!materializeTargetAction(target)) {
+            // A lost match changes the WHEN inputs. RETURNING still sees the
+            // source tuple that produced the original candidate.
+            if (!materializeTargetAction(target, originalSource)) {
                 if (evaluationFailed) throw DbError("22023", "MERGE UPDATE expression evaluation failed");
                 return true;
             }
@@ -6383,18 +6404,23 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     }
 
     std::vector<SqlRow> deletedRows;
-    std::vector<SqlRow> updatedRows;
     std::vector<SqlRow> insertedRows;
     std::vector<StorageEngine::UpdateRowImage> updateImages;
+    std::vector<ReturningSourceCellsPtr> deletedSources, updatedSources;
     size_t deleted = 0;
-    if (!pendingDeletes.empty()) {
+    if (expectedDeletes != 0) {
         if (mutationCandidates.mergeLocks) mutationCandidates.mergeTargetRids = &deleteRids;
+        if (useLockedTargets && returningSourceBindings) {
+            mutationCandidates.observed = [&](int64_t rid, const SqlRow&, const SqlRow&) {
+                deletedSources.push_back(lockedSources.at(rid));
+            };
+        }
         const StorageEngine::SqlDeleteMatcher matcher = [&pendingDeletes](
             const SqlRow& oldValues) {
             return pendingDeletes.count(rowValueKey(logicalValues(oldValues))) != 0;
         };
         const DBStatus status = g_engine.removeRows(
-            s.currentDB, targetTable, {}, &deletedRows, matcher, &deleted,
+            s.currentDB, targetTable, {}, stmt.returning.empty() ? nullptr : &deletedRows, matcher, &deleted,
             usedPrimaryKey || mutationCandidates.mergeLocks ? &mutationCandidates : nullptr,
             deleteVirtualRows.output(), true);
         if (status != DBStatus::OK) return mutationFailure("DELETE", status);
@@ -6406,14 +6432,26 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     }
 
     size_t updated = 0;
-    if (!pendingUpdates.empty()) {
+    if (expectedUpdates != 0) {
         if (mutationCandidates.mergeLocks) mutationCandidates.mergeTargetRids = &updateRids;
-        const auto resolve = [&](const SqlRow& oldValues, SqlRow& effectiveUpdates,
+        if (useLockedTargets && returningSourceBindings) {
+            mutationCandidates.observed = [&](int64_t rid, const SqlRow&, const SqlRow&) {
+                updatedSources.push_back(lockedSources.at(rid));
+            };
+        }
+        const auto resolve = [&](int64_t rid, const SqlRow& oldValues, SqlRow& effectiveUpdates,
                                  StorageEngine::OwningSqlRow* convertedDomains) {
-            const auto it = pendingUpdates.find(
-                rowValueKey(logicalValues(oldValues)));
-            if (it == pendingUpdates.end()) return false;
-            const auto& update = it->second;
+            const PendingUpdate* selected;
+            if (useLockedTargets) {
+                const auto it = lockedUpdates.find(rid);
+                if (it == lockedUpdates.end()) return false;
+                selected = &it->second;
+            } else {
+                const auto it = pendingUpdates.find(rowValueKey(logicalValues(oldValues)));
+                if (it == pendingUpdates.end()) return false;
+                selected = &it->second;
+            }
+            const auto& update = *selected;
             if (!update.deferredAction) {
                 effectiveUpdates = update.values;
                 return true;
@@ -6426,13 +6464,17 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         };
         StorageEngine::SqlUpdateResolver resolver;
         if (needsArrayDomainAssignments) {
-            mutationCandidates.resolveArrayDomains = [&](int64_t, const SqlRow& oldValues,
+            mutationCandidates.resolveArrayDomains = [&](int64_t rid, const SqlRow& oldValues,
                     SqlRow& effectiveUpdates, StorageEngine::OwningSqlRow& convertedDomains) {
-                return resolve(oldValues, effectiveUpdates, &convertedDomains);
+                return resolve(rid, oldValues, effectiveUpdates, &convertedDomains);
+            };
+        } else if (useLockedTargets) {
+            mutationCandidates.resolve = [&](int64_t rid, const SqlRow& oldValues, SqlRow& effectiveUpdates) {
+                return resolve(rid, oldValues, effectiveUpdates, nullptr);
             };
         } else {
             resolver = [&](const SqlRow& oldValues, SqlRow& effectiveUpdates) {
-                return resolve(oldValues, effectiveUpdates, nullptr);
+                return resolve(0, oldValues, effectiveUpdates, nullptr);
             };
         }
         const StorageEngine::SqlUpdateMatcher matcher = [&pendingUpdates](
@@ -6441,7 +6483,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                 rowValueKey(logicalValues(oldValues))) != 0;
         };
         const DBStatus status = g_engine.updateRows(
-            s.currentDB, targetTable, {}, {}, &updatedRows, resolver, matcher,
+            s.currentDB, targetTable, {}, {}, nullptr, resolver, matcher,
             &updated, stmt.returning.empty() ? nullptr : &updateImages,
             usedPrimaryKey || needsArrayDomainAssignments || mutationCandidates.mergeLocks ? &mutationCandidates : nullptr,
             updateVirtualRows.output(), true);
@@ -6471,7 +6513,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         returningImages.push_back({row,{},ReturningProjection::Source::Old,"DELETE",
             deleteVirtualRows.get(i,deletedRows.size())});
         returningImages.back().oldPresent=true;
-        if(returningSourceBindings)returningSourceImages.push_back(returningSources.at(rowValueKey(logicalValues(row))));
+        if (returningSourceBindings) returningSourceImages.push_back(useLockedTargets
+            ? deletedSources.at(i) : returningSources.at(rowValueKey(logicalValues(row))));
     }
     for(size_t i=0;i<updateImages.size();++i) {
         const auto& row=updateImages[i];
@@ -6479,7 +6522,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             updateVirtualRows.get(i,updateImages.size())});
         returningImages.back().oldPresent=true;
         returningImages.back().newPresent=true;
-        if(returningSourceBindings)returningSourceImages.push_back(returningSources.at(rowValueKey(logicalValues(row.oldRow))));
+        if (returningSourceBindings) returningSourceImages.push_back(useLockedTargets
+            ? updatedSources.at(i) : returningSources.at(rowValueKey(logicalValues(row.oldRow))));
     }
     for(size_t i=0;i<insertedRows.size();++i) {
         const auto& row=insertedRows[i];

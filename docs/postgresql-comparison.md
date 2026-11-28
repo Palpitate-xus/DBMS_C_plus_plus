@@ -6,7 +6,9 @@
 
 PostgreSQL 在 `READ COMMITTED` 下跟到已提交的目标行版本，从第一条适用的 `WHEN` 重新检查。如果匹配关系消失，可能分别执行两个未匹配分支。SQLite 将写入交给单个写入者，WAL 模式下过时的读取快照转成写入时可能返回 `SQLITE_BUSY_SNAPSHOT`。DuckDB 对同一行使用乐观并发控制，冲突时会报告事务错误。 [PostgreSQL 事务隔离](https://www.postgresql.org/docs/18/transaction-iso.html) · [SQLite 隔离](https://sqlite.org/isolation.html) · [DuckDB 并发](https://duckdb.org/docs/current/connect/concurrency)
 
-本项目在有主键的普通表上保留命令最初看到的来源行，并对已锁定的最新目标行重新判断。分区表、应用行级规则的表及无主键目标仍需扩展覆盖。 [测试报告](test-report.md#merge-lock-recheck-20261128) · [性能报告](performance-report-2026-10-30.md#merge-lock-recheck-cost-20261128)
+PostgreSQL 把目标行的存储位置和来源列一起交给 `MERGE` 执行器，因此内容完全相同的记录可以各自修改。同一目标行被重复修改则报错。SQLite 普通表通常有独立的内部行号。DuckDB 允许无主键表用自定义条件执行 `MERGE`。 [PostgreSQL 执行器](https://www.postgresql.org/docs/18/executor.html) · [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [SQLite rowid](https://www.sqlite.org/rowidtable.html) · [DuckDB MERGE](https://duckdb.org/docs/2.0/sql/statements/merge_into)
+
+本项目用目标行的存储位置关联写入及 `RETURNING` 的来源值，现已覆盖当前格式、未开启行级限制的无主键普通持久表。跟随新版本后，即使两行变成相同内容，也能分别更新或删除。分区及应用行级规则的表仍有未覆盖情形。 [测试报告](test-report.md#merge-unkeyed-target-20261128) · [性能报告](performance-report-2026-10-30.md#merge-unkeyed-target-cost-20261128)
 
 ## 2026-11-28 · 用查询结果更新已有记录
 
