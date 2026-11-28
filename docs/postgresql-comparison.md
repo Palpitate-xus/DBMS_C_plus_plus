@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并的返回结果可包含整个来源行
+
+PostgreSQL 支持 `RETURNING s.*`，不加别名的 `*` 按来源、目标的顺序展开。SQLite 的 `RETURNING *` 展开被修改的表，DuckDB 的 `MERGE` 示例也使用星号返回目标表列。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [SQLite RETURNING](https://sqlite.org/lang_returning.html) · [DuckDB MERGE](https://duckdb.org/docs/2.0/sql/statements/merge_into.html)
+
+本项目已对齐受支持来源的星号展开顺序，包括重复列名、目标和来源同名列以及没有来源行时的空值。来源列在语句开始时确定，直接按位置返回，无需逐行重新分析每一列。 [测试报告](test-report.md#merge-returning-star-20261128) · [性能报告](performance-report-2026-10-30.md#merge-returning-star-cost-20261128)
+
 ## 2026-11-28 · 合并时先用少量列筛选
 
 PostgreSQL 可把筛选放进扫描节点，减少向上层交付的行数。SQLite 可把安全的筛选条件推入子查询，减少产生的中间行。DuckDB 会尽早应用筛选并缩小需要读取的列集合。 [PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 条件下推](https://www.sqlite.org/optoverview.html#the_predicate_push_down_optimization) · [DuckDB 条件和列下推](https://duckdb.org/2022/09/30/postgres-scanner)

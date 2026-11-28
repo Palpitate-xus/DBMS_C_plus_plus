@@ -1362,7 +1362,15 @@ bool buildConditions(const ExprPtr& expr, std::vector<std::string>& conditions) 
 // target/default/OLD/NEW roles; action role 3 remains reserved. Each added slot names a real USING FromItem
 // occurrence and attribute of this same MERGE statement, never a fake range.
 using ReturningSourceKey=std::tuple<std::string,std::string,std::string>;
-using ReturningSourceBindings=std::map<ReturningSourceKey,QueryColumnBinding>;
+struct ReturningSourceColumn {
+    std::string qualifier;
+    std::string name;
+    QueryColumnBinding binding;
+};
+struct ReturningSourceBindings {
+    std::map<ReturningSourceKey, QueryColumnBinding> named;
+    std::vector<ReturningSourceColumn> columns;
+};
 struct ReturningSourceCell { QueryColumnBinding binding; ExprValue value; GeneratedReadPtr generated; bool present=false; };
 using ReturningSourceCells=std::vector<ReturningSourceCell>;
 using ReturningSourceCellsPtr=std::shared_ptr<const ReturningSourceCells>;
@@ -1376,6 +1384,7 @@ struct ReturningProjection {
     Source source = Source::Default;
     DatumTypePtr typeMetadata;
     DatumMetadataContextPtr datumMetadata; // original pure analysis only
+    std::optional<QueryColumnBinding> sourceColumn = std::nullopt;
 };
 
 struct ReturningBinding {
@@ -1515,7 +1524,7 @@ bool supportsReturningExpression(const Expr* expr, const TableSchema& table,
     if (!expr) return false;
     if (dynamic_cast<const LiteralExpr*>(expr)) return true;
     if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(expr)) {
-        if(sourceBindings && sourceBindings->count({ref->schema,ref->table,ref->column}))return true;
+        if(sourceBindings && sourceBindings->named.count({ref->schema,ref->table,ref->column}))return true;
         if (!ref->schema.empty() ||
             !returningSourceForQualifier(ref->table, binding)) return false;
         const std::string& column = ref->column;
@@ -1619,11 +1628,18 @@ bool buildReturningProjections(const std::vector<SelectItem>& returning,
         const auto found=owner->columns.find(column);
         return found==owner->columns.end()?DatumTypePtr{}:found->second;
     };
+    const auto appendSource = [&](const ReturningSourceColumn& column, const std::string& name) {
+        const auto& source = column.binding;
+        projections.push_back({nullptr, {}, name, source.declaredType,
+                               ReturningProjection::Source::Default, source.typeMetadata, {}, source});
+    };
     for (const auto& item : returning) {
         if (!item.expr) return false;
         const auto* star = item.expr ? dynamic_cast<const LiteralExpr*>(item.expr.get()) : nullptr;
         if (star && star->value == "*") {
-            if (!item.alias.empty()) return false;
+            if (!item.alias.empty() && !binding.allowMergeAction) return false;
+            if (sourceBindings) for (const auto& column : sourceBindings->columns)
+                appendSource(column, column.name);
             for (size_t i = 0; i < table.len(); ++i) {
                 projections.push_back({nullptr, table.cols[i].dataName,
                                        table.cols[i].dataName,
@@ -1635,9 +1651,19 @@ bool buildReturningProjections(const std::vector<SelectItem>& returning,
         }
         const auto* ref = dynamic_cast<const ColumnRefExpr*>(item.expr.get());
         if (ref && ref->column == "*") {
-            if (!item.alias.empty()) return false;
+            if (!item.alias.empty() && !binding.allowMergeAction) return false;
+            const auto before = projections.size();
+            if (sourceBindings && ref->schema.empty()) {
+                for (const auto& column : sourceBindings->columns)
+                    if (column.qualifier == ref->table) appendSource(column, column.name);
+                if (projections.size() != before) continue;
+            }
             const auto source = returningSourceForQualifier(ref->table, binding);
-            if (!ref->schema.empty() || !source) return false;
+            if (!ref->schema.empty() || !source) {
+                if (binding.allowMergeAction)
+                    throw DbError("42P01", "missing FROM-clause entry for table \"" + ref->table + "\"");
+                return false;
+            }
             for (size_t i = 0; i < table.len(); ++i) {
                 projections.push_back({nullptr, table.cols[i].dataName,
                                        table.cols[i].dataName,
@@ -1649,6 +1675,13 @@ bool buildReturningProjections(const std::vector<SelectItem>& returning,
         const std::string name = item.alias.empty()
             ? (ref ? ref->column : item.expr->toString())
             : identifier(item.alias);
+        if (ref && sourceBindings) {
+            const auto column = sourceBindings->named.find({ref->schema, ref->table, ref->column});
+            if (column != sourceBindings->named.end()) {
+                appendSource({ref->table, ref->column, column->second}, name);
+                continue;
+            }
+        }
         const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
         const bool mergeAction = call &&
             lower(call->funcName) == "merge_action";
@@ -1871,6 +1904,16 @@ bool returningSourcePresent(const ReturningRowImage& image,ReturningProjection::
     return source==ReturningProjection::Source::Old?image.oldPresent:image.newPresent;
 }
 
+static void addReturningSourceCells(RowContext& context, const ReturningSourceCells* sourceCells) {
+    if (!sourceCells) return;
+    for (const auto& source : *sourceCells) {
+        const auto& key = source.binding;
+        if (source.generated)
+            context.setGeneratedBound(key.sourceOrdinal, key.columnOrdinal, source.generated, source.present);
+        else context.setBoundColumn(key.sourceOrdinal, key.columnOrdinal, source.value);
+    }
+}
+
 RowContext returningContext(const ReturningRowImage& image,
                             const TableSchema& table,const DatumMetadataContext* datumMetadata,
                             const ReturningSourceCells* sourceCells=nullptr) {
@@ -1886,10 +1929,7 @@ RowContext returningContext(const ReturningRowImage& image,
     addReturningRowToContext(
         context, image.newRow, table, static_cast<size_t>(ReturningProjection::Source::New),datumMetadata,
         returningGeneratedValues(image,ReturningProjection::Source::New),image.newPresent);
-    if(sourceCells)for(const auto& source:*sourceCells) {
-        if(source.generated)context.setGeneratedBound(source.binding.sourceOrdinal,source.binding.columnOrdinal,source.generated,source.present);
-        else context.setBoundColumn(source.binding.sourceOrdinal,source.binding.columnOrdinal,source.value);
-    }
+    addReturningSourceCells(context, sourceCells);
     return context;
 }
 
@@ -1911,8 +1951,8 @@ ExprPtr copyReturningExpression(const Expr* expression, const TableSchema& table
         const auto source = returningSourceForQualifier(node->table, binding);
         auto column = std::make_unique<ColumnRefExpr>(*node);
         if(sourceBindings) {
-            const auto actual=sourceBindings->find({node->schema,node->table,node->column});
-            if(actual!=sourceBindings->end()) {
+            const auto actual=sourceBindings->named.find({node->schema,node->table,node->column});
+            if(actual!=sourceBindings->named.end()) {
                 column->binding=actual->second;
                 column->sourceBegin=expression->sourceBegin;column->sourceEnd=expression->sourceEnd;
                 return column;
@@ -2209,6 +2249,9 @@ struct MergeReturningSourceStore {
     const std::set<ReturningSourceKey>& references;
     std::map<size_t,MergeReturningSourceRows> sources;
     explicit MergeReturningSourceStore(const std::set<ReturningSourceKey>& value):references(value){}
+    bool expands(const std::string& qualifier) const {
+        return references.count({"", "", "*"}) || references.count({"", qualifier, "*"});
+    }
 };
 
 bool validateStructuredExpression(
@@ -2245,8 +2288,7 @@ bool validateStructuredExpression(
             return findTableColumn(targetTable, column);
         }
         for (const auto& source : sources) {
-            if (qualifier == identifier(source.qualifier) ||
-                qualifier == unqualifiedRelationName(source.qualifier)) {
+            if (qualifier == source.qualifier) {
                 return findTableColumn(source.schema, column);
             }
         }
@@ -2525,7 +2567,8 @@ StructuredRelationResult collectStructuredRelations(
             source.generation=freezeGeneratedInput(source.schema,s.currentDB,resolvedName);
         std::set<size_t> returned;
         if(returningStore)for(size_t i=0;i<source.schema.len();++i)
-            if(returningStore->references.count({"",source.qualifier,source.schema.cols[i].dataName}))returned.insert(i);
+            if(returningStore->expands(source.qualifier) ||
+               returningStore->references.count({"",source.qualifier,source.schema.cols[i].dataName}))returned.insert(i);
         MergeReturningSourceRows* capture=nullptr;
         if(!returned.empty()) {
             capture=&returningStore->sources[sources.size()];
@@ -2808,6 +2851,8 @@ bool publishReturning(const std::vector<ReturningProjection>& projections,
     size_t imageIndex=0;
     for (const auto& image : images) {
         const auto* sourceCells=sourceImages?sourceImages->at(imageIndex).get():nullptr;
+        std::optional<RowContext> sourceContext;
+        std::optional<ExprEvaluator> sourceReader;
         std::vector<std::string> row;
         std::vector<bool> nulls;
         row.reserve(projections.size());
@@ -2824,6 +2869,18 @@ bool publishReturning(const std::vector<ReturningProjection>& projections,
                 if (projection.source == ReturningProjection::Source::Action) {
                     isNull = image.action.empty();
                     value = isNull ? "NULL" : image.action;
+                } else if (projection.sourceColumn) {
+                    if (!sourceContext) {
+                        sourceContext.emplace();
+                        addReturningSourceCells(*sourceContext, sourceCells);
+                        sourceReader.emplace();
+                        sourceReader->setCurrentDB(currentDB);
+                    }
+                    const auto& column = *projection.sourceColumn;
+                    owned = sourceReader->readBoundColumn(column.sourceOrdinal, column.columnOrdinal, *sourceContext);
+                    isNull = owned.isNull;
+                    value = isNull ? "NULL" : owned.value;
+                    loadedStoredReference = true;
                 } else {
                     const SqlRow& source = returningSourceRow(
                         image, projection.source);
@@ -5215,25 +5272,29 @@ static std::shared_ptr<const ReturningSourceBindings> mergeReturningBindings(
         if(!capture.occurrence)throw DbError("XX000","MERGE source lost its original syntax occurrence");
         for(const size_t i:capture.columns) {
             if(!bindings)bindings=std::make_shared<ReturningSourceBindings>();
+            std::string name;
+            QueryColumnBinding binding;
             if (relation.queryDescriptor) {
                 const auto& output = relation.queryDescriptor->at(i);
-                const QueryColumnBinding binding{0, 4 + source, i, output.type, false,
-                                                 output.typeOid, output.typeMetadata};
-                for (const auto& key : {ReturningSourceKey{"", relation.qualifier, output.name},
-                                        ReturningSourceKey{"", "", output.name}}) {
-                    if (store->references.count(key)) bindings->emplace(key, binding);
+                name = output.name;
+                binding = QueryColumnBinding{0, 4 + source, i, output.type, false,
+                                             output.typeOid, output.typeMetadata};
+                const ReturningSourceKey unqualified{"", "", name};
+                if (store->references.count(unqualified)) bindings->named.emplace(unqualified, binding);
+            } else {
+                const auto& column = relation.schema.cols[i];
+                name = column.dataName;
+                binding = QueryColumnBinding{0,4+source,i,ExprHelper::canonicalResultTypeName(
+                    column.dataType+(column.isArray?"[]":"")),false};
+                if (capture.metadata) {
+                    const auto declared = capture.metadata->columns.find(name);
+                    if (declared != capture.metadata->columns.end()) binding.typeMetadata = declared->second;
                 }
-                continue;
+                if (binding.typeMetadata) binding.typeOid = binding.typeMetadata->actualOid;
             }
-            const auto& column=relation.schema.cols[i];
-            QueryColumnBinding binding{0,4+source,i,ExprHelper::canonicalResultTypeName(
-                column.dataType+(column.isArray?"[]":"")),false};
-            if(capture.metadata) {
-                const auto declared=capture.metadata->columns.find(column.dataName);
-                if(declared!=capture.metadata->columns.end())binding.typeMetadata=declared->second;
-            }
-            if(binding.typeMetadata)binding.typeOid=binding.typeMetadata->actualOid;
-            bindings->emplace(ReturningSourceKey{"",relation.qualifier,column.dataName},std::move(binding));
+            const ReturningSourceKey qualified{"", relation.qualifier, name};
+            if (store->references.count(qualified)) bindings->named.emplace(qualified, binding);
+            bindings->columns.push_back({relation.qualifier, std::move(name), std::move(binding)});
         }
     }
     return bindings;
@@ -5244,16 +5305,14 @@ static ReturningSourceCellsPtr mergeReturningSourceCells(
     const MergeReturningSourceStore& store, const std::vector<StructuredSourceRelation>& relations) {
     auto result=std::make_shared<ReturningSourceCells>();
     std::set<std::pair<size_t,size_t>> published;
-    for(const auto& declared:bindings) {
-        const auto& binding=declared.second;const size_t source=binding.sourceOrdinal-4;
+    for (const auto& column : bindings.columns) {
+        const auto& binding=column.binding;const size_t source=binding.sourceOrdinal-4;
         const auto& captured=store.sources.at(source);
         const auto& relation = relations.at(source);
         if (relation.queryDescriptor) {
-            if (published.insert({binding.sourceOrdinal, binding.columnOrdinal}).second) {
-                ExprValue value(binding.declaredType, "", true);
-                if (positions) value = relation.queryRows.at(positions->at(source)).at(binding.columnOrdinal);
-                result->push_back({binding, std::move(value), {}, positions != nullptr});
-            }
+            ExprValue value(binding.declaredType, "", true);
+            if (positions) value = relation.queryRows.at(positions->at(source)).at(binding.columnOrdinal);
+            result->push_back({binding, std::move(value), {}, positions != nullptr});
             continue;
         }
         const ReturningSourceRow* row=positions?&captured.rows.at(positions->at(source)):nullptr;
@@ -5649,7 +5708,10 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         throw DbError("58030", "MERGE could not establish a command snapshot");
 
     std::set<ReturningSourceKey> returningReferences;
-    for(const auto& item:stmt.returning)returningSourceReferences(item.expr.get(),stmt.source.get(),returningReferences);
+    for (const auto& item : stmt.returning) {
+        if (isStarProjection(item.expr.get())) returningReferences.emplace("", "", "*");
+        else returningSourceReferences(item.expr.get(), stmt.source.get(), returningReferences);
+    }
     std::unique_ptr<MergeReturningSourceStore> returningStore;
     if(!returningReferences.empty())returningStore=std::make_unique<MergeReturningSourceStore>(returningReferences);
     std::vector<StructuredSourceRelation> sources;
@@ -5681,8 +5743,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             const bool unqualified = returningReferences.count({"", "", output.name}) != 0;
             if (unqualified && findTableColumn(targetSchema, output.name))
                 throw DbError("42702", "column reference is ambiguous: " + output.name);
-            if (unqualified || returningReferences.count({"", source.qualifier, output.name})) {
-                if (std::count_if(descriptor.begin(), descriptor.end(),
+            const bool named = unqualified || returningReferences.count({"", source.qualifier, output.name});
+            if (named || returningStore->expands(source.qualifier)) {
+                if (named && std::count_if(descriptor.begin(), descriptor.end(),
                     [&](const auto& other) { return output.name == other.name; }) > 1)
                     throw DbError("42702", "column reference is ambiguous: " + output.name);
                 auto& capture = returningStore->sources[0];
@@ -5992,21 +6055,20 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         return true;
     }
 
-    const ReturningBinding mergeReturningBinding = returningBinding(
+    ReturningBinding mergeReturningBinding = returningBinding(
         stmt.returningOptions, requestedTarget, stmt.targetAlias, true);
     std::vector<ReturningProjection> returningProjections;
     if (!stmt.returning.empty()) {
-        for (const auto& item : stmt.returning) {
-            const auto* ref = item.expr
-                ? dynamic_cast<const ColumnRefExpr*>(item.expr.get()) : nullptr;
-            if (ref && identifier(ref->column) == "*" &&
-                (!ref->schema.empty() ||
-                 !returningSourceForQualifier(
-                     ref->table, mergeReturningBinding))) {
-                return unsupported(
-                    "RETURNING source-qualified star is not implemented");
+        const auto checkAlias = [&](std::string& name, bool explicitAlias) {
+            if (!name.empty() && std::any_of(sources.begin(), sources.end(), [&](const auto& source) {
+                    return source.qualifier == name;
+                })) {
+                if (explicitAlias) throw DbError("42712", "table name \"" + name + "\" specified more than once");
+                name.clear();
             }
-        }
+        };
+        checkAlias(mergeReturningBinding.oldName, stmt.returningOptions.oldAliased);
+        checkAlias(mergeReturningBinding.newName, stmt.returningOptions.newAliased);
         if (!buildReturningProjections(stmt.returning, targetSchema,
                                        mergeReturningBinding,
                                        returningProjections, s.currentDB,returningSourceBindings.get())) {

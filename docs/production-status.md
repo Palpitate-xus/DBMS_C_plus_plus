@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 合并后可一次取回来源的所有列
+
+普通表和受支持的查询来源可以用 `RETURNING s.*` 返回来源的所有列。直接用 `RETURNING *` 时，结果从来源列开始，随后是目标列。新版复用已绑定的来源列，写出这些结果时可以少做重复求值。 [测试报告](test-report.md#merge-returning-star-20261128) · [性能报告](performance-report-2026-10-30.md#merge-returning-star-cost-20261128)
+
 ## 2026-11-28 · 扫描时先比较整数列
 
 按整数等值合并少量记录时，表扫描可以先检查编号，再读符合候选条件的其他列。找不到编号的测试仍访问了目标堆表，长文本页的访问次数从 312 降为 0。 [测试报告](test-report.md#merge-heap-filter-20261128) · [性能报告](performance-report-2026-10-30.md#merge-heap-filter-cost-20261128)

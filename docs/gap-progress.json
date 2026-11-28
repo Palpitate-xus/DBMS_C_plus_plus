@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 expand source-qualified and bare stars in MERGE RETURNING",
+      "gap_ids": ["DML-04", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/parser/query_binding.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/merge_returning_source_owning_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Match PostgreSQL 18.6 on expanded column order, repeated labels, generated and absent source fields, and text and binary RowDescription metadata.",
+        "Recover completed and interrupted writes that returned source columns on ext4 and tmpfs with old and new readers.",
+        "Compare identical lists of named columns across builds and equivalent star output while checking persistent target values."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 restrict MERGE heap materialization to possible integer key matches",
       "gap_ids": ["DML-04"],
       "status": "partial",

@@ -1140,6 +1140,88 @@ def check_heap_key_filter(runner, client, sock, *, reference=False):
         check("SELECT nextval('merge_heap_filter_calls') AS calls", rows=[("5",)], names=("calls",), types=(20,), tag="SELECT 1")
 
 
+def check_returning_stars(runner, client, sock, *, reference=False):
+    check = checked_queries(runner, client, sock)
+    target, source = "merge_star_target", "merge_star_source"
+    check(f"CREATE TABLE {target}(id int PRIMARY KEY,qty bigint)", tag="CREATE TABLE")
+    check(f"CREATE TABLE {source}(code int,amount bigint,label varchar(7))", tag="CREATE TABLE")
+    check(f"INSERT INTO {target} VALUES (1,10),(3,30)", tag="INSERT 0 2")
+    check(f"INSERT INTO {source} VALUES (1,9007199254740993,''),(2,17,NULL)", tag="INSERT 0 2")
+    prefix = f'MERGE INTO {target} t USING {source} AS "Input" ON t.id="Input".code '
+    check(prefix + 'WHEN MATCHED THEN UPDATE SET qty="Input".amount '
+          'WHEN NOT MATCHED BY SOURCE THEN DELETE '
+          'WHEN NOT MATCHED THEN INSERT VALUES("Input".code,"Input".amount) '
+          'RETURNING merge_action() AS action,"Input".*,OLD.qty AS before,NEW.qty AS after',
+          rows=[("UPDATE","1","9007199254740993","","10","9007199254740993"),
+                ("DELETE",None,None,None,"30",None),("INSERT","2","17",None,None,"17")],
+          names=("action","code","amount","label","before","after"), types=(25,23,20,1043,20,20), tag="MERGE 3")
+    check(prefix + 'WHEN MATCHED AND t.id=2 THEN UPDATE SET qty=t.qty+1 RETURNING *',
+          rows=[("2","17",None,"2","18")], names=("code","amount","label","id","qty"),
+          types=(23,20,1043,23,20), tag="MERGE 1")
+    check(prefix + 'WHEN MATCHED THEN UPDATE SET qty=0 RETURNING typo.*', state="42P01")
+    check(prefix + 'WHEN MATCHED THEN UPDATE SET qty=0 RETURNING WITH (OLD AS "Input") "Input".*', state="42712")
+
+    duplicate = f"MERGE INTO {target} t USING (SELECT code,amount AS detail,label AS detail FROM {source}) s "
+    check(duplicate + "ON t.id=s.code WHEN MATCHED AND t.id=2 THEN UPDATE SET qty=t.qty+1 "
+          "RETURNING t.*,s.* AS ignored",
+          rows=[("2","19","2","17",None)], names=("id","qty","code","detail","detail"),
+          types=(23,20,23,20,1043), tag="MERGE 1")
+    check(duplicate + "ON t.id=s.code WHEN MATCHED THEN UPDATE SET qty=0 RETURNING s.detail", state="42702")
+    check(f"MERGE INTO {target} t USING (VALUES(2,'NULL'::text)) old(code,label) ON t.id=old.code "
+          "WHEN MATCHED THEN UPDATE SET qty=t.qty RETURNING old.*,t.qty",
+          rows=[("2","NULL","19")], names=("code","label","qty"), types=(23,25,20), tag="MERGE 1")
+
+    def origin(table):
+        frames = client.simple_query(sock, f"SELECT '{table}'::regclass::oid")
+        return int(client.data_row_values(frames)[0][0])
+
+    sql = (prefix + "WHEN MATCHED AND t.id=$1::integer THEN UPDATE SET qty=t.qty+1 "
+           'RETURNING "Input".*,t.qty')
+    statement = b"merge_star_binary\0"
+    sync = client.typed(b"S")
+    parameter = struct.pack("!HI",1,23)
+    request = client.typed(b"P", statement + sql.encode() + b"\0" + parameter)
+    request += client.typed(b"D", b"S" + statement) + sync
+    source_oid, target_oid = origin(source), origin(target)
+    fields = [(b"code",source_oid,1,23,4,-1),(b"amount",source_oid,2,20,8,-1),
+              (b"label",source_oid,3,1043,-1,11),(b"qty",target_oid,2,20,8,-1)]
+    sock.sendall(request)
+    described = client.read_until_ready(sock)
+    assert [kind for kind,_ in described] == [b"1",b"t",b"T",b"Z"], described
+    assert described[1][1] == parameter and described[-1] == (b"Z",b"I"), described
+    assert client.row_description_fields(described) == [(*field,0) for field in fields], described
+    for key, expected, count in [(1, [[struct.pack("!i",1),struct.pack("!q",9007199254740993),b"",
+                                     struct.pack("!q",9007199254740994)]], 1), (99, [], 0)]:
+        args = struct.pack("!HHHiiHH",1,1,1,4,key,1,1)
+        sock.sendall(client.typed(b"B", b"\0" + statement + args) + client.typed(b"D",b"P\0") +
+                     client.typed(b"E",b"\0" + bytes(4)) + sync)
+        executed = client.read_until_ready(sock)
+        assert [kind for kind,_ in executed] == [b"2",b"T",*([b"D"] * count),b"C",b"Z"], executed
+        assert client.row_description_fields(executed) == [(*field,1) for field in fields], executed
+        assert client.data_row_values(executed) == expected, executed
+        assert executed[-2:] == [(b"C",f"MERGE {count}\0".encode()),(b"Z",b"I")], executed
+
+    simple = client.simple_query(sock, prefix + "WHEN MATCHED AND t.id=2 THEN UPDATE SET qty=t.qty RETURNING *")
+    target_id = (b"id",target_oid,1,23,4,-1)
+    assert client.row_description_fields(simple) == [(*field,0) for field in (*fields[:3],target_id,fields[3])], simple
+    assert client.data_row_values(simple) == [[b"2",b"17",None,b"2",b"19"]], simple
+    assert simple[-2:] == [(b"C",b"MERGE 1\0"),(b"Z",b"I")], simple
+
+    check("CREATE TABLE merge_star_generated(code int, twice int GENERATED ALWAYS AS (code*2) VIRTUAL)",
+          tag="CREATE TABLE")
+    check("INSERT INTO merge_star_generated(code) VALUES (2)", tag="INSERT 0 1")
+    check(f"MERGE INTO {target} t USING merge_star_generated s ON t.id=s.code "
+          "WHEN MATCHED THEN UPDATE SET qty=t.qty WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING s.*,t.id",
+          rows=[("2","4","2"),(None,None,"1")], names=("code","twice","id"), types=(23,23,23), tag="MERGE 2")
+
+    if not reference:
+        check(f"MERGE INTO {target} t USING {source} a INNER JOIN {source} b ON b.code=1 "
+              "ON t.id=a.code WHEN MATCHED THEN UPDATE SET qty=t.qty RETURNING *,b.*",
+              rows=[("2","17",None,"1","9007199254740993","","2","19","1","9007199254740993","")],
+              names=("code","amount","label","code","amount","label","id","qty","code","amount","label"),
+              types=(23,20,1043,23,20,1043,23,20,23,20,1043), tag="MERGE 1")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -1293,6 +1375,7 @@ def main():
         check_row_assignments(runner, client, sock)
         check_query_assignments(runner, client, sock)
         check_heap_key_filter(runner, client, sock)
+        check_returning_stars(runner, client, sock)
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as waiter:
             client.startup(waiter, "alice", "info")
             check_concurrent_actions(runner, client, sock, waiter)

@@ -3518,7 +3518,8 @@ public:
             requireWritableBuiltinRelation(targetRange.relationSchema,targetRange.relationName);
             const auto target=registerSource(std::move(targetRange));
             auto ranges=declarationFrom(source,outer,ctes);checkRangeConflicts({target},ranges);
-            ranges.insert(ranges.begin(),target);
+            if (dynamic_cast<MergeStmt*>(&node)) ranges.push_back(target);
+            else ranges.insert(ranges.begin(),target);
             auto scopes=outer;scopes.insert(scopes.begin(),std::move(ranges));
             output=declarationReturning(node,*items,*images,target,std::move(scopes));
         }
@@ -3769,7 +3770,9 @@ public:
         } else if(const auto* merge=dynamic_cast<const MergeStmt*>(&node)) {
             targetName=merge->targetTable;targetAlias=merge->targetAlias;source=merge->source.get();items=&merge->returning;options=&merge->returningOptions;
         } else throw DbError("0A000","statement has no RETURNING namespace");
-        const auto target=relation(targetName,targetAlias,{});auto scope=from(source,ctes);conflicts({target},scope);scope.insert(scope.begin(),target);
+        const auto target=relation(targetName,targetAlias,{});auto scope=from(source,ctes);conflicts({target},scope);
+        if (dynamic_cast<const MergeStmt*>(&node)) scope.push_back(target);
+        else scope.insert(scope.begin(),target);
         const auto image=[&](const std::string& name,bool explicitAlias) {
             if(std::any_of(scope.begin(),scope.end(),[&](const auto& range){return range.name==name;})) {
                 if(explicitAlias)throw DbError("42712","table name \""+name+"\" specified more than once");return;

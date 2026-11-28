@@ -1568,7 +1568,9 @@ RETURNING OLD.quantity AS previous_quantity, NEW.quantity AS quantity;
 
 插入分支可以省略列名。比如表的前两列是 `id` 和 `quantity`，`INSERT VALUES (s.id)` 会填入 `id`，其余列按表定义补值。可以用 `INSERT (id, quantity) VALUES (s.id, DEFAULT)` 让指定列用默认值，也可以写 `INSERT DEFAULT VALUES` 让整行由表定义补齐。`OVERRIDING SYSTEM VALUE` 可以把指定值写入自动编号列，`OVERRIDING USER VALUE` 让数据库重新编号。 [默认值与身份列测试](test-report.md#merge-insert-actions-20261128)
 
-`USING` 可以直接接普通表、受支持的内连接或交叉连接，也可以接括号中的 `VALUES` 或 `SELECT`。已验证来源查询的筛选、排序、整数行数限制、左连接、只读 `WITH`、对全部筛选行的聚合及 `UNION ALL`。带 `GROUP BY`、`WITH RECURSIVE` 或写入型 `WITH` 的来源查询会报错。`RETURNING` 支持逐个写出来源列，`来源别名.*` 仍待支持。 [来源查询测试](test-report.md#merge-select-20261128)
+`USING` 可以直接接普通表、受支持的内连接或交叉连接，也可以接括号中的 `VALUES` 或 `SELECT`。已验证来源查询的筛选、排序、整数行数限制、左连接、只读 `WITH`、对全部筛选行的聚合及 `UNION ALL`。带 `GROUP BY`、`WITH RECURSIVE` 或写入型 `WITH` 的来源查询会报错。 [来源查询测试](test-report.md#merge-select-20261128)
+
+`RETURNING s.*` 可以一次取回来源的所有列，其中 `s` 是来源别名。查询中有两个同名的输出列时，星号仍会按位置返回两列。普通的 `BY SOURCE` 动作没有配对来源，各来源列返回 SQL 空值。`RETURNING *` 先返回来源列，再返回目标列。只需要目标列时写 `RETURNING t.*`，其中 `t` 是目标别名。 [返回列测试](test-report.md#merge-returning-star-20261128)
 
 像示例这样按整数编号匹配时，数据库可以先按编号找出候选行，再检查完整的 `ON` 条件。普通目标表可以用单列整数主键索引，也可以用覆盖整张表的单列整数 B-tree 索引，例如 `CREATE INDEX inventory_code ON inventory (product_code)`。普通索引允许多条记录使用同一个编号。合并只涉及少量编号且索引适用于当前快照时，会通过索引找候选行。涉及较多记录、含 `WHEN NOT MATCHED BY SOURCE`、使用旧快照或需要执行行级访问规则时会扫描目标表。 [主键测试](test-report.md#merge-primary-key-20261128) · [普通索引测试](test-report.md#merge-secondary-keys-20261128) · [性能报告](performance-report-2026-10-30.md#merge-secondary-keys-cost-20261128)
 

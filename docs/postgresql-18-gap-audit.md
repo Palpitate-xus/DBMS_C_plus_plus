@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · MERGE 可用星号返回来源列
+
+普通表和受支持的查询来源可用别名加星号返回全部列。无别名的 `RETURNING *` 按 PostgreSQL 18.6 的顺序先返回来源列，再返回目标列。`DML-04` 和 `PROTO-04` 保持部分实现，更多来源形式和协议组合仍待覆盖。 [测试报告](test-report.md#merge-returning-star-20261128) · [性能报告](performance-report-2026-10-30.md#merge-returning-star-cost-20261128)
+
 ## 2026-11-28 · MERGE 扫描目标表时先比较整数键
 
 当前格式的普通持久表可在无合适索引时先按来源整数键筛选，再读取候选行的其他列。已覆盖重复记录、相邻的大整数、空值、约束回滚及原有并发路径。较宽的连接和来源支持仍有缺口，`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-heap-filter-20261128) · [性能报告](performance-report-2026-10-30.md#merge-heap-filter-cost-20261128)
@@ -38,7 +42,7 @@
 
 ## 2026-11-28 · 用 SELECT 的结果合并数据
 
-`MERGE USING (SELECT ...)` 读取查询生成的带类型行，已验证筛选、排序、左连接、只读 `WITH` 和 `UNION ALL`，以及来源权限、行级规则、语句回滚和二进制参数。带 `GROUP BY` 或递归 `WITH` 的来源查询、可更新视图、直接书写的外连接来源、`RETURNING` 中的来源星号和并发语义仍有缺口。`DML-04`、`DML-05` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#merge-select-20261128) · [性能报告](performance-report-2026-10-30.md#merge-select-cost-20261128)
+`MERGE USING (SELECT ...)` 读取查询生成的带类型行，已验证筛选、排序、左连接、只读 `WITH` 和 `UNION ALL`，以及来源权限、行级规则、语句回滚和二进制参数。带 `GROUP BY` 或递归 `WITH` 的来源查询、可更新视图、直接书写的外连接来源和并发语义仍有缺口。`DML-04`、`DML-05` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#merge-select-20261128) · [性能报告](performance-report-2026-10-30.md#merge-select-cost-20261128)
 
 ## 2026-11-27 · MERGE 按整数键找候选
 
