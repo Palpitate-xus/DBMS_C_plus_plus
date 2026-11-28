@@ -544,6 +544,9 @@ public:
         bool finalizeUnknownOutput = false,
         const std::function<std::optional<QueryRelationMetadata>(const std::string&)>&
             queryRelations = {}) const;
+    PreparedAssignmentQuery prepareBoundAssignmentQuery(const std::string& dbname,
+        const std::string& sql, const std::vector<QueryRelationMetadata>& outer,
+        const QueryRowDescriptor& targets) const;
     // Describe only original RETURNING output declarations. This never
     // prepares mutation inputs, opens a row source or returns an executable
     // partial graph. Unsupported declaration scopes throw 0A000.

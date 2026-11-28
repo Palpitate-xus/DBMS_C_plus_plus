@@ -1562,7 +1562,9 @@ WHEN MATCHED THEN UPDATE SET quantity = DEFAULT
 RETURNING OLD.quantity AS previous_quantity, NEW.quantity AS quantity;
 ```
 
-可以把多个目标列写在一组括号里。例如 `SET (quantity, reserved) = (t.reserved, t.quantity)` 交换两个数量。右边也可以写成 `ROW(t.reserved, DEFAULT)`，让第二列使用默认值。两边各项按位置对应，所有表达式都读取修改前的行。用子查询给整组列赋值仍待支持。 [多列赋值测试](test-report.md#merge-row-assignment-20261128)
+可以把多个目标列写在一组括号里。例如 `SET (quantity, reserved) = (t.reserved, t.quantity)` 交换两个数量。右边也可以写成 `ROW(t.reserved, DEFAULT)`，让第二列使用默认值。两边各项按位置对应，所有表达式都读取修改前的行。 [多列赋值测试](test-report.md#merge-row-assignment-20261128)
+
+右侧也可以是一个子查询。例如 `SET (quantity, note) = (SELECT r.quantity, r.note FROM restock AS r WHERE r.id = t.id)`，按商品编号取回数量和备注。查询返回一行就写入对应的列，查不到就写入 SQL 空值，查到多行则整条命令回滚。用于相关查询的目标列来自修改前的行。 [子查询测试](test-report.md#merge-assignment-query-20261128)
 
 插入分支可以省略列名。比如表的前两列是 `id` 和 `quantity`，`INSERT VALUES (s.id)` 会填入 `id`，其余列按表定义补值。可以用 `INSERT (id, quantity) VALUES (s.id, DEFAULT)` 让指定列用默认值，也可以写 `INSERT DEFAULT VALUES` 让整行由表定义补齐。`OVERRIDING SYSTEM VALUE` 可以把指定值写入自动编号列，`OVERRIDING USER VALUE` 让数据库重新编号。 [默认值与身份列测试](test-report.md#merge-insert-actions-20261128)
 

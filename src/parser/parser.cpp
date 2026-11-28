@@ -3229,7 +3229,8 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
                     subq += tokens[pos++];
                 }
             }
-            if (pos < tokens.size() && tokens[pos] == ")") ++pos;
+            if (pos >= tokens.size() || tokens[pos] != ")") return nullptr;
+            ++pos;
             if(!subqueryFetchGrammarValid(tokens,queryBegin+1,pos-1))return nullptr;
             auto lit = std::make_unique<LiteralExpr>();
             lit->value = "(" + subq + ")";
@@ -5714,11 +5715,19 @@ ParseResult SQLParser::parseMerge(const std::string& sql) {
                 if (!expression || pos == expressionStart) {
                     return fail("MERGE UPDATE assignment requires an expression");
                 }
+                const auto* literal = dynamic_cast<const LiteralExpr*>(expression.get());
+                if (literal && literal->typeName.empty() && !literal->arraySubquery &&
+                    !literal->value.empty() && literal->value.front() == '(' &&
+                    literal->value.back() == ')') {
+                    if (!grouped) columns.push_back(std::move(column));
+                    wc.updateSubqueries.push_back({std::move(columns),
+                        literal->value.substr(1, literal->value.size() - 2)});
+                    if (pos >= tokens.size() || tokens[pos] != ",") break;
+                    ++pos;
+                    continue;
+                }
                 auto* row = grouped ? dynamic_cast<RowExpr*>(expression.get()) : nullptr;
                 if (grouped && (!row || !row->constructor)) {
-                    const auto* literal = dynamic_cast<const LiteralExpr*>(expression.get());
-                    if (literal && !literal->value.empty() && literal->value.front() == '(')
-                        return fail("subquery assignment to a MERGE column list is not implemented", "0A000");
                     return fail("source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression",
                                 "0A000");
                 }

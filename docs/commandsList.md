@@ -576,6 +576,8 @@ WHEN NOT MATCHED THEN INSERT (column1, ...) VALUES (value1, ...)
 
 更新分支也可以写 `SET (column1, column2) = ROW(value1, value2)`。两列及以上可省略 `ROW`，任意一项可用 `DEFAULT`。 [示例](MANUAL.md#merge)
 
+用 `SET (column1, column2) = (SELECT ...)` 从查询结果取值。列数须相同，查询最多返回一行。 [子查询示例](MANUAL.md#merge)
+
 **示例**
 ```sql
 MERGE INTO users AS t

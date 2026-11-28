@@ -1046,6 +1046,11 @@ struct MergeStmt : public Stmt {
         ExprPtr condition;                     // AND condition
         std::string action;                    // UPDATE / INSERT / DELETE / DO NOTHING
         std::vector<std::pair<std::string, ExprPtr>> updateSet;
+        struct UpdateSubquery {
+            std::vector<std::string> columns;
+            std::string sql;
+        };
+        std::vector<UpdateSubquery> updateSubqueries;
         std::vector<std::string> insertColumns;
         std::vector<ExprPtr> insertValues;
         std::string insertOverride;

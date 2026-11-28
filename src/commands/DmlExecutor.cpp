@@ -5473,6 +5473,69 @@ static bool tryReadMergePrimaryKeyTargets(Session& session, const std::string& t
     return true;
 }
 
+QueryRelationMetadata mergeAssignmentRange(const TableSchema& table, const std::string& alias,
+                                           const DatumMetadataContext& metadata) {
+    QueryRelationMetadata range;
+    range.name = alias;
+    range.generatedRelation = metadata.generatedSource;
+    range.columns.reserve(table.len());
+    for (const auto& column : table.cols) {
+        std::string type = column.domainName.empty()
+            ? column.dataType + (column.isArray ? "[]" : "") : column.domainName;
+        type = ExprHelper::canonicalResultTypeName(type);
+        const auto datum = metadata.columns.find(column.dataName);
+        const auto declaration = datum == metadata.columns.end() ? nullptr : datum->second;
+        range.columns.push_back({column.dataName, std::move(type), !column.generatedExpr.empty(),
+            column.identityKind, declaration ? declaration->actualOid : 0, column.typeMod, declaration});
+    }
+    return range;
+}
+
+std::vector<ExprValue> readMergeAssignmentQuery(const std::shared_ptr<PreparedQuery>& query,
+        const std::string& database, const RowContext& outer, std::unique_ptr<PreparedQueryCursor>& cursor) {
+    if (cursor && cursor->supportsRestart()) {
+        cursor->restart(outer);
+    } else {
+        const auto& envelope = static_cast<const WithStmt&>(*query->ast);
+        auto plan = QueryPlanner::buildPreparedQueryPlan(&g_engine, database, query, envelope.statement.get(), outer);
+        cursor = QueryPlanner::makePreparedCursor(std::move(plan), query->output);
+    }
+    std::vector<ExprValue> row;
+    try {
+        if (cursor->next(row)) {
+            std::vector<ExprValue> second;
+            if (cursor->next(second))
+                throw DbError("21000", "more than one row returned by a subquery used as an expression");
+        } else {
+            for (const auto& column : query->output)
+                row.emplace_back(column.type, std::string{}, true);
+        }
+        cursor->close();
+    } catch (...) {
+        // Release the reader before storage rolls back the failed UPDATE.
+        const auto failure = std::current_exception();
+        try { cursor->close(); } catch (...) {}
+        std::rethrow_exception(failure);
+    }
+    return row;
+}
+
+ExprValue convertMergeAssignmentValue(ExprValue value, const Column& target,
+                                      ExprEvaluator& evaluator) {
+    if (value.isNull || !target.domainName.empty() || !target.enumValues.empty()) return value;
+    const auto type = ExprHelper::canonicalResultTypeName(target.dataType + (target.isArray ? "[]" : ""));
+    if (type == ExprHelper::canonicalResultTypeName(value.typeName)) return value;
+    CastExpr cast;
+    cast.typeName = type;
+    auto input = std::make_unique<ParameterExpr>();
+    input->slot = 0;
+    input->declaredType = value.typeName;
+    cast.operand = std::move(input);
+    RowContext row;
+    row.setParameters({std::move(value)});
+    return evaluator.eval(&cast, row);
+}
+
 bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     fallback = false;
     if (!checkDatabase(s)) return true;
@@ -5526,12 +5589,15 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     // same transaction prevents a concurrent insert/update from falling into
     // the gap between MERGE planning and mutation. Early capability failures
     // below still unwind this scope without writing anything.
+    const bool ownsTransaction = !g_engine.inTransaction();
     DmlStatementScope statementScope(g_engine, s.currentDB);
     if (!statementScope.ready()) {
         std::cout << "ERROR: MERGE could not establish an atomic statement "
                      "boundary (SQLSTATE 58030)" << std::endl;
         return true;
     }
+    if (ownsTransaction && !g_engine.beginSqlCommand())
+        throw DbError("58030", "MERGE could not establish a command snapshot");
 
     std::set<ReturningSourceKey> returningReferences;
     for(const auto& item:stmt.returning)returningSourceReferences(item.expr.get(),stmt.source.get(),returningReferences);
@@ -5653,9 +5719,18 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         const Column* column;
         const Expr* expression;
         bool useDefault;
+        std::optional<size_t> subquery;
+        size_t resultColumn = 0;
+    };
+    struct UpdateQuery {
+        std::shared_ptr<PreparedQuery> query;
+        std::set<size_t> outerReferences;
+        mutable std::vector<ExprValue> cached;
+        mutable std::unique_ptr<PreparedQueryCursor> cursor;
     };
     struct UpdateAction {
         std::vector<UpdateAssignment> assignments;
+        std::vector<UpdateQuery> queries;
         bool hasDefault = false;
     };
     std::map<const MergeStmt::WhenClause*, UpdateAction> updateActions;
@@ -5663,6 +5738,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     const std::vector<StructuredSourceRelation> noSources;
     std::set<std::string> updateColumns;
     std::set<std::string> insertColumns;
+    std::vector<DatumMetadataContextPtr> assignmentMetadata;
+    std::vector<QueryRelationMetadata> assignmentRanges;
+    bool needsArrayDomainAssignments = false;
     bool needsDelete = false;
     for (const auto& clause : stmt.whenClauses) {
         const std::string action = lower(clause.action);
@@ -5701,13 +5779,13 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
 
         if (action == "update") {
-            if (clause.updateSet.empty()) {
+            if (clause.updateSet.empty() && clause.updateSubqueries.empty()) {
                 return unsupported("UPDATE action has an empty SET list");
             }
             std::set<std::string> clauseColumns;
             auto& update = updateActions[&clause];
             update.assignments.reserve(clause.updateSet.size());
-            for (const auto& [rawColumn, expression] : clause.updateSet) {
+            const auto resolveColumn = [&](const std::string& rawColumn) -> const Column* {
                 const std::string name = identifier(rawColumn);
                 if (!clauseColumns.insert(name).second)
                     throw DbError("42601", "multiple assignments to column \"" + name + "\"");
@@ -5716,12 +5794,20 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                 if (column == targetSchema.cols.end())
                     throw DbError("42703", "column \"" + name + "\" of relation \"" + requestedTarget + "\" does not exist");
                 updateColumns.insert(name);
+                return &*column;
+            };
+            const auto requireAssignable = [](const Column& column) {
+                if (!column.generatedExpr.empty() || column.identityKind == 'a')
+                    throw DbError("428C9", "column \"" + column.dataName + "\" can only be updated to DEFAULT");
+            };
+            for (const auto& [rawColumn, expression] : clause.updateSet) {
+                const auto* column = resolveColumn(rawColumn);
                 if (isDefaultValue(expression)) {
                     // Generated values are recomputed by the storage engine
                     // from the resulting row, even for a generated-only SET.
                     if (column->generatedExpr.empty()) {
-                        update.assignments.push_back({&*column, expression.get(), true});
-                        defaultExpressions.try_emplace(name, nullptr);
+                        update.assignments.push_back({column, expression.get(), true, {}});
+                        defaultExpressions.try_emplace(column->dataName, nullptr);
                         update.hasDefault = true;
                     }
                     continue;
@@ -5733,9 +5819,40 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                     return unsupported(
                         "UPDATE expression references an unavailable relation or expression");
                 }
-                if (!column->generatedExpr.empty() || column->identityKind == 'a')
-                    throw DbError("428C9", "column \"" + name + "\" can only be updated to DEFAULT");
-                update.assignments.push_back({&*column, expression.get(), false});
+                requireAssignable(*column);
+                update.assignments.push_back({column, expression.get(), false, {}});
+            }
+            if (!clause.updateSubqueries.empty() && assignmentRanges.empty()) {
+                assignmentMetadata.push_back(g_engine.prepareDatumMetadataContext(s.currentDB, targetTable));
+                assignmentRanges.push_back(mergeAssignmentRange(targetSchema, targetQualifier,
+                                                                 *assignmentMetadata.front()));
+                for (const auto& source : sources) {
+                    if (source.queryDescriptor) {
+                        assignmentMetadata.push_back(nullptr);
+                        assignmentRanges.push_back({"", source.qualifier, *source.queryDescriptor});
+                    } else {
+                        assignmentMetadata.push_back(g_engine.prepareDatumMetadataContext(s.currentDB, source.resolvedName));
+                        assignmentRanges.push_back(mergeAssignmentRange(source.schema, source.qualifier,
+                                                                         *assignmentMetadata.back()));
+                    }
+                }
+            }
+            for (const auto& group : clause.updateSubqueries) {
+                QueryRowDescriptor targets;
+                targets.reserve(group.columns.size());
+                for (const auto& name : group.columns) {
+                    const auto* column = resolveColumn(name);
+                    requireAssignable(*column);
+                    update.assignments.push_back({column, nullptr, false, update.queries.size(), targets.size()});
+                    targets.push_back(assignmentRanges.front().columns.at(column - targetSchema.cols.data()));
+                    needsArrayDomainAssignments |= column->isArray && !column->domainName.empty();
+                }
+                const auto outer = kind == BranchKind::NotMatchedBySource
+                    ? std::vector<QueryRelationMetadata>{assignmentRanges.front()} : assignmentRanges;
+                auto prepared = g_engine.prepareBoundAssignmentQuery(s.currentDB, group.sql, outer, targets);
+                auto query = std::make_shared<PreparedQuery>(std::move(prepared.query));
+                checkPreparedDmlSources(*query, s);
+                update.queries.push_back({std::move(query), std::move(prepared.outerReferences), {}, {}});
             }
             // PostgreSQL evaluates assignments in physical column order,
             // including expressions from a ROW constructor.
@@ -5851,7 +5968,6 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
 
     std::unique_ptr<PreparedQueryExecution> defaultExecution;
     RowContext defaultContext;
-    bool needsArrayDomainDefaults = false;
     if (!defaultExpressions.empty()) {
         // Bind only the default assignments against the original target
         // spelling. Ordinary UPDATE owns column/domain and identity defaults.
@@ -5861,7 +5977,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             if (!defaultExpressions.count(column.dataName)) continue;
             if (sql.size() != firstAssignment) sql += ", ";
             sql += SQLParser::quoteIdentifier(column.dataName) + " = DEFAULT";
-            needsArrayDomainDefaults |= column.isArray && !column.domainName.empty();
+            needsArrayDomainAssignments |= column.isArray && !column.domainName.empty();
         }
         auto prepared = std::make_shared<PreparedQuery>(g_engine.prepareBoundQuery(s.currentDB, sql));
         auto& update = static_cast<UpdateStmt&>(*prepared->ast);
@@ -6010,15 +6126,47 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     size_t expectedUpdates = 0;
     size_t expectedDeletes = 0;
 
+    const auto assignmentInputs = [&](const UpdateQuery& group, size_t targetIndex,
+                                      const StructuredSourceTuple& rows) {
+        RowContext inputs;
+        const auto addPhysical = [&](size_t ordinal, const TableSchema& schema, const auto& values) {
+            SqlRow cells;
+            for (const auto& [name, value] : values)
+                cells.emplace(name, isStructuredNull(value) ? SqlCell{} : SqlCell{value});
+            addReturningRowToContext(inputs, cells, schema, ordinal, assignmentMetadata.at(ordinal).get());
+        };
+        for (const size_t ordinal : group.outerReferences) {
+            if (ordinal == 0) {
+                addPhysical(0, targetSchema, targetRows[targetIndex]);
+            } else if (const auto& source = sources.at(ordinal - 1); source.queryDescriptor) {
+                const auto* values = std::get<const std::vector<ExprValue>*>(rows.at(ordinal - 1));
+                for (size_t i = 0; i < values->size(); ++i)
+                    inputs.setBoundColumn(ordinal, i, values->at(i));
+            } else {
+                addPhysical(ordinal, source.schema,
+                    *std::get<const std::map<std::string, std::string>*>(rows.at(ordinal - 1)));
+            }
+        }
+        return inputs;
+    };
     const auto evaluateUpdateAssignments = [&](const UpdateAction& action, size_t targetIndex,
             const StructuredSourceTuple& rows, SqlRow& updates, StorageEngine::OwningSqlRow* convertedDomains) {
         std::optional<RowContext> row;
+        std::vector<std::vector<ExprValue>> queryRows(action.queries.size());
         ExprEvaluator evaluator;
         evaluator.setCurrentDB(s.currentDB);
         for (const auto& assignment : action.assignments) {
             const auto& column = *assignment.column;
             auto& cell = updates[column.dataName];
-            if (!assignment.useDefault) {
+            ExprValue value;
+            if (assignment.subquery) {
+                const auto& group = action.queries[*assignment.subquery];
+                auto& values = group.outerReferences.empty() ? group.cached : queryRows[*assignment.subquery];
+                if (values.empty())
+                    values = readMergeAssignmentQuery(group.query, s.currentDB,
+                        assignmentInputs(group, targetIndex, rows), group.cursor);
+                value = convertMergeAssignmentValue(values.at(assignment.resultColumn), column, evaluator);
+            } else if (!assignment.useDefault) {
                 if (!row) row.emplace(structuredRelationContext(
                     targetRows[targetIndex], targetSchema, targetQualifier,
                     sources, rows, s.currentDB, true, targetGeneration));
@@ -6026,8 +6174,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                         assignment.expression, column, *row, evaluator, s.currentDB, cell))
                     return false;
                 continue;
+            } else {
+                value = defaultExecution->evaluate(defaultExpressions.at(column.dataName), defaultContext);
             }
-            auto value = defaultExecution->evaluate(defaultExpressions.at(column.dataName), defaultContext);
             cell = value.isNull ? SqlCell{} : SqlCell{stored_regtype_detail::storageText(value)};
             if (convertedDomains && column.isArray && !column.domainName.empty() &&
                 value.compound && value.compound->validatedArrayDomainOid) {
@@ -6070,7 +6219,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
         PendingUpdate update;
         const auto& plan = updateActions.at(clause);
-        if (plan.hasDefault) {
+        if (plan.hasDefault || !plan.queries.empty()) {
             update.deferredAction = &plan;
             update.source = &rows;
             update.targetIndex = targetIndex;
@@ -6194,7 +6343,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             return true;
         };
         StorageEngine::SqlUpdateResolver resolver;
-        if (needsArrayDomainDefaults) {
+        if (needsArrayDomainAssignments) {
             mutationCandidates.resolveArrayDomains = [&](int64_t, const SqlRow& oldValues,
                     SqlRow& effectiveUpdates, StorageEngine::OwningSqlRow& convertedDomains) {
                 return resolve(oldValues, effectiveUpdates, &convertedDomains);
@@ -6212,7 +6361,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         const DBStatus status = g_engine.updateRows(
             s.currentDB, targetTable, {}, {}, &updatedRows, resolver, matcher,
             &updated, stmt.returning.empty() ? nullptr : &updateImages,
-            usedPrimaryKey || needsArrayDomainDefaults ? &mutationCandidates : nullptr,
+            usedPrimaryKey || needsArrayDomainAssignments ? &mutationCandidates : nullptr,
             updateVirtualRows.output(), true);
         if (status != DBStatus::OK) return mutationFailure("UPDATE", status);
         if (updated != expectedUpdates) {
@@ -8697,7 +8846,7 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
     // prefix is storage-redundant and the VALUES tokenizer counts the
     // inner space as a value separator.
     std::string parseInput = rawSql.empty() ? sql : rawSql;
-    {
+    if (parsedCmd != SqlCommand::Merge) {
         static const char* tlKw[] = { "timestamp", "date", "time" };
         for (const char* kw : tlKw) {
             const size_t kl = std::strlen(kw);

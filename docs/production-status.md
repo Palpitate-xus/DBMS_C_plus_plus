@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 合并时可以从查询结果取值
+
+`MERGE` 能用查询结果更新单列或一组列，例如按编号从补货表取回数量及备注。查不到时写入空值，查到多行时回滚本条命令。 [测试报告](test-report.md#merge-assignment-query-20261128) · [性能报告](performance-report-2026-10-30.md#merge-assignment-query-cost-20261128)
+
 ## 2026-11-28 · 合并时可一次更新多列
 
 普通表的 `MERGE` 支持 `SET (a,b) = (b,a)` 这样的多列赋值，右侧可以同时使用旧值、来源值和默认值。更新多个列时会复用同一行的输入数据。已核对二进制参数、唯一约束失败后的回滚及强制重启。 [测试报告](test-report.md#merge-row-assignment-20261128) · [性能报告](performance-report-2026-10-30.md#merge-row-assignment-cost-20261128)

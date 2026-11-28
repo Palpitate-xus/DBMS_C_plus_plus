@@ -2,9 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并的更新分支可读取子查询
+
+普通表的 `MERGE` 可以从 `SELECT` 或 `VALUES` 给单列或一组列赋值。子查询必须产生相同的列数和兼容的类型。无结果时写入 SQL 空值，多行报 `21000` 并撤销本条命令。匹配分支可引用来源及旧目标行，`BY SOURCE` 分支可引用旧目标行。带行锁或递归的子查询仍待支持。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-assignment-query-20261128)
+
 ## 2026-11-28 · 合并的更新分支可给一组列赋值
 
-普通表的 `MERGE` 支持 `SET (a,b) = (value1,value2)` 和 `SET (a,b) = ROW(value1,value2)`，可以同其他赋值一起写。列名和右侧的值按位置对应，每项表达式读取旧行。两侧数量不同时返回 `42601`。把子查询的结果分配给多列仍返回 `0A000`。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-row-assignment-20261128)
+普通表的 `MERGE` 支持 `SET (a,b) = (value1,value2)` 和 `SET (a,b) = ROW(value1,value2)`，可以同其他赋值一起写。列名和右侧的值按位置对应，每项表达式读取旧行。两侧数量不同时返回 `42601`。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-row-assignment-20261128)
 
 ## 2026-11-28 · 合并的更新分支可使用默认值
 

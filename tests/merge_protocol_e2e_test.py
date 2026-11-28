@@ -613,7 +613,7 @@ def check_update_defaults(runner, client, sock):
           names=("id", "qty", "label"), types=(23, 23, 25), tag="SELECT 3")
 
 
-def check_row_assignments(runner, client, sock, *, reference=False):
+def check_row_assignments(runner, client, sock):
     check = checked_queries(runner, client, sock)
     table = "merge_pair"
     check(f"CREATE TABLE {table}(id int PRIMARY KEY,a bigint DEFAULT 8,b bigint,"
@@ -639,8 +639,6 @@ def check_row_assignments(runner, client, sock, *, reference=False):
                                ("(a,b)=(coalesce(DEFAULT,7),2)", "42601"), ("(a,b)=(DEFAULT+1,2)", "42601"),
                                ("(a,calc)=ROW(1,2)", "428C9"), ("(a,b,)=(1,2)", "42601")):
         check(update.replace("ON t.id=s.k", "ON false") + assignments, state=state)
-    if not reference:
-        check(update + "(a,b)=(SELECT t.b,t.a)", state="0A000")
     check(f"SELECT a,b FROM {table} WHERE id=1", rows=[("8", None)],
           names=("a", "b"), types=(20, 20), tag="SELECT 1")
 
@@ -691,6 +689,115 @@ def check_row_assignments(runner, client, sock, *, reference=False):
     assert [kind for kind, _ in executed] == [b"2", b"T", b"D", b"C", b"Z"], executed
     assert client.row_description_fields(executed) == [(*field, 1) for field in fields], executed
     assert client.data_row_values(executed) == [[struct.pack("!q", number), struct.pack("!q", 2), None]], executed
+    assert executed[-2:] == [(b"C", b"MERGE 1\0"), (b"Z", b"I")], executed
+
+
+def check_query_assignments(runner, client, sock):
+    check = checked_queries(runner, client, sock)
+    table = "merge_query_assignment"
+    lookup = "merge_query_lookup"
+    check(f"CREATE TABLE {table}(id int PRIMARY KEY,a bigint DEFAULT 7,b text,prior bigint)", tag="CREATE TABLE")
+    check(f"INSERT INTO {table} VALUES(1,11,'one',NULL),(2,22,'two',NULL),(3,33,'three',NULL)", tag="INSERT 0 3")
+    check(f"CREATE TABLE {lookup}(id int,x bigint,label text)", tag="CREATE TABLE")
+    check(f"INSERT INTO {lookup} VALUES(1,101,''),(2,202,'NULL'),(4,4,'a'),(4,5,'b')", tag="INSERT 0 4")
+    check(f"MERGE INTO {table} t USING {lookup} s ON t.id=s.id "
+          "WHEN MATCHED AND t.id=1 THEN UPDATE SET (a,b)=(SELECT t.a,s.label) RETURNING t.a,t.b",
+          rows=[("11","")], names=("a","b"), types=(20,25), tag="MERGE 1")
+    prefix = f"MERGE INTO {table} t USING (VALUES (1,3),(2,4)) s(k,n) ON t.id=s.k "
+    update = prefix + "WHEN MATCHED THEN UPDATE SET "
+    fields = dict(names=("id","a","b","prior"), types=(23,20,25,20))
+    select = f"SELECT id,a,b,prior FROM {table}"
+    check(update + f"(a,b)=(SELECT l.x+s.n,l.label FROM {lookup} l WHERE l.id=t.id),prior=t.a "
+          "RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("1","104","","11"),("2","206","NULL","22")], tag="MERGE 2", **fields)
+    check(prefix + "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET (a,b)=(SELECT t.a+1,t.b||'!') "
+          "RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("3","34","three!",None)], tag="MERGE 1", **fields)
+    check(update + f"(a,b)=(SELECT x.a,x.b FROM {table} x WHERE x.id=3-t.id) RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("1","206","NULL","11"),("2","104","","22")], tag="MERGE 2", **fields)
+    check(update + f"(a,b)=(SELECT x,label FROM {lookup} WHERE id=-1),prior=(SELECT t.a) "
+          "RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("1",None,None,"206"),("2",None,None,"104")], tag="MERGE 2", **fields)
+    check(update + "(a,b)=(VALUES(9,'row')),prior=DEFAULT RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("1","9","row",None),("2","9","row",None)], tag="MERGE 2", **fields)
+    check(update + "(a,b)=(WITH supplies AS (SELECT 15 AS amount) SELECT amount,'with' FROM supplies) "
+          "RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("1","15","with",None),("2","15","with",None)], tag="MERGE 2", **fields)
+    check(update + "(a,b)=(SELECT '16'::bigint,'text input') RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("1","16","text input",None),("2","16","text input",None)], tag="MERGE 2", **fields)
+    check(update + "a=(SELECT t.a+s.n),b=(SELECT 'two queries') RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("1","19","two queries",None),("2","20","two queries",None)], tag="MERGE 2", **fields)
+
+    check("CREATE TABLE merge_query_types(id int PRIMARY KEY,n int,offered date)", tag="CREATE TABLE")
+    check("INSERT INTO merge_query_types VALUES(1,1,NULL)", tag="INSERT 0 1")
+    typed = update.replace(table, "merge_query_types")
+    check(typed + "(n,offered)=(SELECT 42::bigint,DATE '2026-11-28') RETURNING t.n,t.offered",
+          rows=[("42","2026-11-28")], names=("n","offered"), types=(23,1082), tag="MERGE 1")
+    check(typed + "n=(SELECT 2147483648::bigint)", state="22003")
+    check("SELECT n FROM merge_query_types", rows=[("42",)], names=("n",), types=(23,), tag="SELECT 1")
+
+    check("CREATE SEQUENCE merge_query_next START WITH 50", tag="CREATE SEQUENCE")
+    check(prefix + "WHEN MATCHED AND false THEN UPDATE SET (a,b)=(SELECT nextval('merge_query_next'),'skip')",
+          tag="MERGE 0")
+    check(update + "(a,b)=(SELECT nextval('merge_query_next'),'once') RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("1","50","once",None),("2","50","once",None)], tag="MERGE 2", **fields)
+    check(update + "(a,b)=(SELECT t.a+s.n, CASE WHEN nextval('merge_query_next')>0 THEN 'seen' ELSE 'bad' END) "
+          "RETURNING t.id,t.a,t.b,t.prior",
+          rows=[("1","53","seen",None),("2","54","seen",None)], tag="MERGE 2", **fields)
+    check("SELECT currval('merge_query_next') AS value", rows=[("52",)],
+          names=("value",), types=(20,), tag="SELECT 1")
+
+    for expression, code in (("(a,b)=(SELECT 1)", "42601"), ("a=(SELECT 1,2)", "42601"),
+                             ("(a,b)=(SELECT 1,'x'),a=1", "42601"), ("(a,b)=(SELECT no_such_column,'x')", "42703"),
+                             ("(a,b)=(SELECT '16','x')", "42804"),
+                             ("(a,b)=(SELECT 'not an integer'::bigint,'x')", "22P02"),
+                             ("(a,b)=(SELECT DEFAULT,'x')", "42601")):
+        check(update.replace("ON t.id=s.k","ON false") + expression, state=code)
+    check(prefix + "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET (a,b)=(SELECT s.n,t.b)", state="42P01")
+    check(update + "(a,b)=(SELECT 1,'bad'", state="42601")
+
+    check("BEGIN", tag="BEGIN", ready=b"T")
+    check("SAVEPOINT merge_query_guard", tag="SAVEPOINT", ready=b"T")
+    check(update + f"(a,b)=(SELECT x,label FROM {lookup} WHERE id=s.n)",
+          state="21000", ready=b"E")
+    check("ROLLBACK TO SAVEPOINT merge_query_guard", tag="ROLLBACK", ready=b"T")
+    check(select, rows=[("1","53","seen",None),("2","54","seen",None),("3","34","three!",None)],
+          tag="SELECT 3", ready=b"T", **fields)
+    check("COMMIT", tag="COMMIT")
+
+    check("CREATE ROLE merge_query_writer", tag="CREATE ROLE")
+    check(f"GRANT SELECT ON {table} TO merge_query_writer", tag="GRANT")
+    check(f"GRANT UPDATE(a,b) ON {table} TO merge_query_writer", tag="GRANT")
+    check("SET ROLE merge_query_writer", tag="SET")
+    check(update.replace("ON t.id=s.k","ON false") +
+          f"(a,b)=(SELECT x,label FROM {lookup} WHERE id=t.id)", state="42501")
+    check("RESET ROLE", tag="RESET")
+    check(f"GRANT SELECT(x,label,id) ON {lookup} TO merge_query_writer", tag="GRANT")
+    check("SET ROLE merge_query_writer", tag="SET")
+    check(update + f"(a,b)=(SELECT x,label FROM {lookup} WHERE id=t.id)", tag="MERGE 2")
+    check("RESET ROLE", tag="RESET")
+
+    statement = (update.replace("VALUES (1,3),(2,4)", "VALUES (1,3)") +
+                 "(a,b)=(SELECT t.a+$1::bigint, NULL::text) RETURNING t.a,t.b")
+    name = b"merge_query_binary\0"
+    sync = client.typed(b"S")
+    parameter_types = struct.pack("!HI", 1, 20)
+    parse = client.typed(b"P", name + statement.encode() + b"\0" + parameter_types)
+    sock.sendall(parse + client.typed(b"D", b"S" + name) + sync)
+    described = client.read_until_ready(sock)
+    assert [kind for kind, _ in described] == [b"1", b"t", b"T", b"Z"], described
+    assert described[1][1] == parameter_types, described
+    oid = int(client.data_row_values(client.simple_query(sock, f"SELECT '{table}'::regclass::oid"))[0][0])
+    fields = [(b"a", oid, 2, 20, 8, -1), (b"b", oid, 3, 25, -1, -1)]
+    assert client.row_description_fields(described) == [(*field, 0) for field in fields], described
+    delta = 9007199254740993
+    args = struct.pack("!HHHiqHH", 1, 1, 1, 8, delta, 1, 1)
+    sock.sendall(client.typed(b"B", b"\0" + name + args) + client.typed(b"D", b"P\0") +
+                 client.typed(b"E", b"\0" + bytes(4)) + sync)
+    executed = client.read_until_ready(sock)
+    assert [kind for kind, _ in executed] == [b"2", b"T", b"D", b"C", b"Z"], executed
+    assert client.row_description_fields(executed) == [(*field, 1) for field in fields], executed
+    assert client.data_row_values(executed) == [[struct.pack("!q", delta+101), None]], executed
     assert executed[-2:] == [(b"C", b"MERGE 1\0"), (b"Z", b"I")], executed
 
 
@@ -845,6 +952,7 @@ def main():
         check_insert_actions(runner, client, sock)
         check_update_defaults(runner, client, sock)
         check_row_assignments(runner, client, sock)
+        check_query_assignments(runner, client, sock)
         print("[MERGE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

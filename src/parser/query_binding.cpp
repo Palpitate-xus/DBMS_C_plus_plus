@@ -174,6 +174,8 @@ public:
     std::map<std::string, size_t> slots;
     size_t depth = 0;
     size_t nextSourceOccurrence = 0;
+    size_t assignmentOuterCount = 0;
+    std::set<size_t> assignmentOuterReferences;
     std::vector<const Stmt*> statementOwners;
     std::vector<const Ctes*> cteScopes;
     std::map<const Stmt*, std::vector<const Expr*>> projectionLeaves;
@@ -851,6 +853,8 @@ public:
                     throw DbError("0A000","pg_namespace column nspacl is not implemented");
                 if(unsupportedOwnedCatalog)throw DbError("0A000","catalog field has no owned value producer");
                 column->binding = std::move(resolved);
+                if (column->binding->sourceOrdinal < assignmentOuterCount)
+                    assignmentOuterReferences.insert(column->binding->sourceOrdinal);
                 noteCatalogValueRead(column->binding->sourceOrdinal, column->binding->typeOid);
                 for(auto* references:countReferences)references->push_back(column->binding->sourceOrdinal);
                 return sourceType;
@@ -3928,6 +3932,77 @@ PreparedQuery prepareQuery(const std::string& sql, const std::vector<QueryBindin
     }
     binder.result.ast = std::move(parsed.stmt);
     return std::move(binder.result);
+}
+
+PreparedAssignmentQuery prepareAssignmentQuery(const std::string& sql,
+        const std::vector<QueryRelationMetadata>& outer, const QueryRowDescriptor& targets,
+        const QueryBindingMetadata& metadata) {
+    const std::vector<QueryBindingDatum> datums;
+    Binder binder(sql, datums, metadata);
+    SQLParser parser;
+    auto parsed = parser.parseForBinding(sql);
+    if (!parsed.isValid()) throw DbError("42601", parsed.error);
+    auto* select = dynamic_cast<SelectStmt*>(parsed.stmt.get());
+    if (!select) throw DbError("42601", "assignment subquery requires SELECT or VALUES");
+    // The empty envelope owns the caller's ranges. The executable SELECT
+    // remains its child, so its correlated Vars have a genuine ancestor.
+    auto envelope = std::make_unique<WithStmt>(select->command);
+    envelope->statement = std::move(parsed.stmt);
+    Namespace scope;
+    scope.reserve(outer.size());
+    binder.statementOwners.push_back(envelope.get());
+    for (const auto& source : outer) {
+        Range range{source.schema, source.name, source.columns};
+        range.generatedRelation = source.generatedRelation;
+        scope.push_back(binder.registerSource(std::move(range)));
+    }
+    binder.statementOwners.pop_back();
+    binder.assignmentOuterCount = scope.size();
+    const auto output = binder.statement(*select, {std::move(scope)}, {});
+    for (const auto& [statement, columns] : binder.result.statementOutputs) {
+        const auto* child = dynamic_cast<const SelectStmt*>(statement);
+        if (!child || !child->locking.empty() || std::any_of(child->ctes.begin(), child->ctes.end(),
+                                 [](const auto& cte) { return cte.recursive; }))
+            throw DbError("0A000", "assignment subquery requires an ordinary read-only query");
+    }
+    if (output.size() != targets.size())
+        throw DbError("42601", "number of columns does not match number of values");
+
+    for (size_t i = 0; i < output.size(); ++i)
+        if (output[i].type == "unknown") binder.coerceSetUnknown(select, i, "text");
+
+    const auto assignmentType = [&](const QueryOutputColumn& column) {
+        return common_type_detail::canonical(metadata.baseType
+            ? metadata.baseType(column.type, column.typeOid) : column.type);
+    };
+    const auto canAssign = [&](const auto& self, const std::string& source, const std::string& target) -> bool {
+        using namespace common_type_detail;
+        if (implicit(source, target) || (numericRank(source) && numericRank(target)))
+            return true;
+        if (array(source) && array(target))
+            return self(self, source.substr(0, source.size() - 2), target.substr(0, target.size() - 2));
+        return target == "text" || target == "varchar" || target == "bpchar" ||
+            (source == "inet" && target == "cidr") ||
+            ((source == "timestamp" || source == "timestamptz") && (target == "date" || target == "time")) ||
+            (source == "timestamptz" && (target == "timestamp" || target == "timetz")) ||
+            (source == "timetz" && target == "time") ||
+            (source == "json" && target == "jsonb") || (source == "jsonb" && target == "json");
+    };
+    const auto leaves = binder.projectionLeaves.find(select);
+    const auto& bound = binder.result.statementOutputs.at(select);
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const auto& target = targets[i];
+        const auto* leaf = leaves != binder.projectionLeaves.end() && leaves->second.size() == output.size()
+            ? leaves->second[i] : nullptr;
+        if (!canAssign(canAssign, assignmentType(bound[i]), assignmentType(target)))
+            throw DbError("42804", "column \"" + target.name + "\" is of type " +
+                          target.type + " but expression is of type " + bound[i].type);
+        if (metadata.assignmentInput)
+            metadata.assignmentInput(target, leaf, bound[i].type);
+    }
+    binder.result.output = bound;
+    binder.result.ast = std::move(envelope);
+    return {std::move(binder.result), std::move(binder.assignmentOuterReferences)};
 }
 
 std::string PreparedQuery::legacySql() const {

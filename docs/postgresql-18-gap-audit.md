@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · MERGE 可用子查询给一组列赋值
+
+普通表的更新分支可执行返回零行或一行的 `SELECT` 或 `VALUES`。已覆盖普通表和括号查询来源、引用旧目标行、类型检查、子查询权限和写入回滚。更广的子查询计划、复杂的目标列路径及完整并发重检仍待实现。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-assignment-query-20261128) · [性能报告](performance-report-2026-10-30.md#merge-assignment-query-cost-20261128)
+
 ## 2026-11-28 · MERGE 可在同一组里更新多列
 
-已支持括号和 `ROW(...)` 两种写法，可以在同一组中引用来源和旧值，也可以使用 `DEFAULT`。子查询赋值、复杂列路径和完整并发重检仍待实现。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-row-assignment-20261128) · [性能报告](performance-report-2026-10-30.md#merge-row-assignment-cost-20261128)
+已支持括号和 `ROW(...)` 两种写法，可以在同一组中引用来源和旧值，也可以使用 `DEFAULT`。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-row-assignment-20261128) · [性能报告](performance-report-2026-10-30.md#merge-row-assignment-cost-20261128)
 
 ## 2026-11-28 · MERGE 的更新分支可恢复默认值
 

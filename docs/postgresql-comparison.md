@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 用查询结果更新已有记录
+
+PostgreSQL 18 的 `MERGE` 可以从子查询取一行给一组列赋值。零行写入 SQL 空值，多行会报错。SQLite 的普通 `UPDATE` 可以使用同宽的行子查询，其查询表达式在有结果时使用首行。DuckDB 的标量子查询默认会拒绝多行结果。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [SQLite 子查询表达式](https://www.sqlite.org/lang_expr.html#subquery_expressions) · [DuckDB 子查询](https://duckdb.org/docs/lts/sql/expressions/subqueries)
+
+本项目用查询规划器读取带类型的结果，只需读到第二行就能发现多行错误。引用外层行时，为每个选中目标重新传入旧值和来源值。无外层引用的子查询只在分支首次执行时读取一次。带行锁、递归以及更广的子查询计划仍待支持。 [测试报告](test-report.md#merge-assignment-query-20261128) · [性能报告](performance-report-2026-10-30.md#merge-assignment-query-cost-20261128)
+
 ## 2026-11-28 · 合并时给一组列赋值
 
 PostgreSQL 18 的 `MERGE` 支持用括号中的值、`ROW(...)` 或返回单行的子查询更新一组列。SQLite 的普通 `UPDATE` 也支持用一组值或子查询更新多列，并在写入前取齐各项。DuckDB 的普通 `UPDATE` 提供按 `FROM` 连接或子查询取值的写法。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [SQLite 行值](https://www.sqlite.org/rowvalue.html#row_values_in_update_statements) · [DuckDB UPDATE](https://duckdb.org/docs/lts/sql/statements/update)
 
-本项目已支持前两种写法。每个更新分支在语句开始时确定目标列，每行复用同一份修改前的数据来计算各项。直接从子查询给一组列赋值，以及并发更新后的完整条件重检，仍待实现。 [测试报告](test-report.md#merge-row-assignment-20261128) · [性能报告](performance-report-2026-10-30.md#merge-row-assignment-cost-20261128)
+每个更新分支在语句开始时确定目标列，每行复用同一份修改前的数据来计算各项。 [测试报告](test-report.md#merge-row-assignment-20261128) · [性能报告](performance-report-2026-10-30.md#merge-row-assignment-cost-20261128)
 
 ## 2026-11-28 · 合并时将已有列改回默认值
 
