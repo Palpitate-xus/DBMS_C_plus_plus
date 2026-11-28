@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 删除列后怎样识别原来的列
+
+PostgreSQL 在系统目录里保留已删列的位置。它将这行标记为已删除，并把类型编号清为 0。SQLite 的 `DROP COLUMN` 会重写表内容，移除这列的数据。DuckDB 的 `ALTER TABLE` 可以随事务回滚，索引等依赖会限制哪些列可以删除。 [PostgreSQL 列目录](https://www.postgresql.org/docs/18/catalog-pg-attribute.html) · [SQLite 删列](https://www.sqlite.org/lang_altertable.html#alter_table_drop_column) · [DuckDB 修改表](https://duckdb.org/docs/2.0/sql/statements/alter_table.html)
+
+本库仍会重写存储行，但列在系统目录中的编号可以保留。查询结果、外键和列默认值都可以继续引用同一列。此前已经重新编号的旧表会从升级时的编号继续。 [SQL 示例](MANUAL.md#dropped-column-numbers) · [测试范围](test-report.md#dropped-columns-20261128)
+
 ## 2026-11-28 · 表星号与计算列
 
 PostgreSQL 在分析查询时将星号展开为当前可见的源列。SQLite 也逐项替换结果列表里的 `*` 和 `表名.*`。DuckDB 同样支持按表名选取所有列，还提供从星号结果中排除或替换列的语法。本库这次实现了普通表和计算列混排，保留列的位置、重复项和引用的表别名。[PostgreSQL 结果列](https://www.postgresql.org/docs/18/queries-select-lists.html) · [SQLite SELECT](https://www.sqlite.org/lang_select.html) · [DuckDB 星号表达式](https://duckdb.org/docs/stable/sql/expressions/star) · [本库用法与限制](test-report.md#table-star-20261128)

@@ -1137,6 +1137,24 @@ WHERE objoid = 'shop.orders'::regclass::oid AND classoid = 1259;
 
 ### 修改表
 
+<a id="dropped-column-numbers"></a>
+#### 删列后查看剩下的列
+
+例如，订单表原来有订单号、备注和金额三列。删除备注，再用同名列存放新备注，可以执行下面的 SQL。
+
+```sql
+CREATE TABLE orders_example (id integer, note text, amount integer DEFAULT 0);
+ALTER TABLE orders_example DROP COLUMN note;
+ALTER TABLE orders_example ADD COLUMN note text;
+SELECT attnum, attname FROM pg_catalog.pg_attribute
+WHERE attrelid = 'orders_example'::regclass AND attnum > 0 AND NOT attisdropped
+ORDER BY attnum;
+```
+
+结果依次是 `(1, id)`、`(3, amount)`、`(4, note)`。金额沿用自己的默认值。普通查询只返回现有的列，查询系统目录时可以用 `attisdropped` 找到已删除的位置。一张表最多编号到 1,600，其中包括已经删除的位置。升级前已经被旧版本重新编过号的列，会沿用升级时已有的编号。
+
+如需回到旧版，请恢复升级前的备份。实测旧程序在新库上加列会重新编号，保留有数组列的测试库还会在旧程序启动时被拒绝。
+
 用 `ALTER TABLE IF EXISTS shop.orders ADD COLUMN archived boolean` 加列时，如果 `orders` 不存在，数据库会发出提示并跳过。删列时也可以用 `ALTER TABLE shop.orders DROP COLUMN IF EXISTS archived` 跳过不存在的列。 [修改表测试](test-report.md#alter-if-exists-20261126)
 
 用 `ALTER TABLE IF EXISTS shop.orders RENAME TO archived_orders` 改表名。原表不存在时会发出提示并跳过。新名字已被占用时仍会报错。新名字只写表名，表继续留在原来的模式里。改表名需要单独一条语句。临时表可写成 `ALTER TABLE pg_temp.orders RENAME TO archived_orders`。 [改表名测试](test-report.md#rename-name-checks-20261126)
