@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 已有同名关系时可以跳过物化视图创建
+
+`CREATE MATERIALIZED VIEW IF NOT EXISTS` 可以用于重复运行的 SQL 脚本。已存在同名关系时，返回提示并保留它。建视图和普通刷新先核对定义，再为可能改动文件的操作准备备份。 [测试报告](test-report.md#matview-ddl-preflight-20261128) · [性能报告](performance-report-2026-10-30.md#matview-ddl-preflight-cost-20261128)
+
 ## 2026-11-28 · 物化视图连续写入时复用表结构
 
 一批物化视图写入受数据库的独占锁保护时，可以共用已核实的表结构和可见数据范围。每次插入对布隆索引列表只读一次，供回滚和更新索引使用。 [测试报告](test-report.md#matview-write-metadata-20261128) · [性能报告](performance-report-2026-10-30.md#matview-write-metadata-cost-20261128)

@@ -13346,7 +13346,8 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
     if (!checkDB(s)) return true;
 
     DdlTransaction txn(s);
-    if (!txn.beginMaterializedViewPopulation()) {
+    txn.enableSnapshotRollback();
+    if (!txn.begin(DdlTransaction::SnapshotTiming::BeforeChange)) {
         std::cout << "DDL transaction begin failed" << std::endl;
         return true;
     }
@@ -13354,7 +13355,7 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
     std::string viewname = stmt->viewName;
     std::string selectSql = stmt->selectSql;
     CatalogManager::QualifiedName qualifiedName;
-    if (!CatalogManager::parseQualifiedName(viewname, qualifiedName) ||
+    if (!CatalogManager::parseQualifiedName(viewname, qualifiedName, true) ||
         qualifiedName.name.empty()) {
         std::cout << "ERROR: invalid materialized-view name \""
                   << viewname << "\"" << std::endl;
@@ -13397,23 +13398,6 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
         return true;
     }
 
-    try {
-        CatalogManager& catalog = g_engine.catalogService().get(s.currentDB);
-        const auto namespaceRow =
-            catalog.getNamespaceByName(schemaName);
-        if (namespaceRow && catalog.getClassByName(
-                                qualifiedName.name, namespaceRow->oid)) {
-            std::cout << "ERROR: relation \"" << viewname
-                      << "\" already exists (SQLSTATE 42P07)"
-                      << std::endl;
-            return true;
-        }
-    } catch (const std::exception& error) {
-        std::cout << "CREATE MATERIALIZED VIEW: catalog lookup failed: "
-                  << error.what() << " (SQLSTATE XX001)" << std::endl;
-        return true;
-    }
-
     std::string backingTable = dbms::StorageEngine::materializedViewPrefix(viewname);
     TableSchema tbl;
     tbl.tablename = backingTable;
@@ -13422,6 +13406,22 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
     ViewRelationDependencies dependencies;
     try {
         query = prepareMaterializedQuery(selectSql, s);
+        auto& catalog = g_engine.catalogService().get(s.currentDB);
+        const auto space = catalog.getNamespaceByName(schemaName);
+        if (!space) throw DbError("3F000", "materialized view schema does not exist");
+        if (catalog.getClassByName(qualifiedName.name, space->oid)) {
+            const auto* view = dynamic_cast<const CreateViewWithOptionsStmt*>(stmt);
+            const std::string message = "relation \"" + qualifiedName.name + "\" already exists";
+            if (!view || !view->ifNotExists) throw DbError("42P07", message);
+            if (!txn.commit()) return true;
+            emitStatementNotice({"NOTICE", "42P07", message + ", skipping"});
+            DmlResult result;
+            result.available = true;
+            result.metadataOnly = true;
+            result.commandTag = "CREATE MATERIALIZED VIEW";
+            publishLastDmlResult(std::move(result));
+            return false;
+        }
         auto output = query->output;
         if (stmt->columnNames.size() > output.size())
             throw DbError("42601", "CREATE MATERIALIZED VIEW has more column names than columns");
@@ -13432,7 +13432,6 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
                 throw DbError("42601", "invalid materialized view column name");
             output[pos].name = std::move(name.name);
         }
-        auto& catalog = g_engine.catalogService().get(s.currentDB);
         for (const auto& field : viewCatalogAttributes(catalog, output)) {
             auto column = SQLParser::parseTypeSpecification(type_display::format(
                 g_engine, s.currentDB, field.atttypid, field.atttypmod, &s));
@@ -13450,6 +13449,10 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
         return true;
     }
 
+    if (!txn.prepareMaterializedViewPopulation()) {
+        std::cout << "ERROR: could not save data before creating materialized view (SQLSTATE 58030)" << std::endl;
+        return true;
+    }
     if (g_engine.tableExists(s.currentDB, backingTable)) {
         txn.markSnapshotDirty();
         g_engine.dropTable(s.currentDB, backingTable);
@@ -13576,7 +13579,8 @@ bool DdlExecutor::executeRefreshMaterializedView(
     }
 
     DdlTransaction transaction(s);
-    if (!transaction.beginMaterializedViewPopulation()) {
+    transaction.enableSnapshotRollback();
+    if (!transaction.begin(DdlTransaction::SnapshotTiming::BeforeChange)) {
         std::cout << "ERROR: REFRESH MATERIALIZED VIEW could not start its "
                      "atomic replacement (SQLSTATE 58030)"
                   << std::endl;
@@ -13585,10 +13589,10 @@ bool DdlExecutor::executeRefreshMaterializedView(
 
     const TableSchema backingSchema =
         g_engine.getTableSchema(s.currentDB, backingTable);
-    std::vector<StorageEngine::SqlRow> replacement;
+    std::shared_ptr<PreparedQuery> query;
     if (stmt->withData) {
         try {
-            const auto query = prepareMaterializedQuery(selectSql, s);
+            query = prepareMaterializedQuery(selectSql, s);
             auto& catalog = g_engine.catalogService().get(s.currentDB);
             const auto space = catalog.getNamespaceByName(materialized->schemaName);
             const auto relation = space ? catalog.getClassByName(materialized->relationName, space->oid)
@@ -13602,11 +13606,24 @@ bool DdlExecutor::executeRefreshMaterializedView(
             for (size_t pos = 0; pos < output.size(); ++pos)
                 output[pos].name = previous[pos].attname;
             validateViewReplacement(catalog, previous, viewCatalogAttributes(catalog, output));
-            readMaterializedRows(query, backingSchema, s,
-                [&](StorageEngine::SqlRow row) { replacement.push_back(std::move(row)); });
         } catch (const DbError& error) {
             const auto state = error.sqlState() == "42P16" ? "22023" : error.sqlState();
             std::cout << "ERROR: " << error.message() << " (SQLSTATE " << state << ")" << std::endl;
+            return true;
+        }
+    }
+
+    if (!transaction.prepareMaterializedViewPopulation()) {
+        std::cout << "ERROR: could not save data before refreshing materialized view (SQLSTATE 58030)" << std::endl;
+        return true;
+    }
+    std::vector<StorageEngine::SqlRow> replacement;
+    if (query) {
+        try {
+            readMaterializedRows(query, backingSchema, s,
+                [&](StorageEngine::SqlRow row) { replacement.push_back(std::move(row)); });
+        } catch (const DbError& error) {
+            std::cout << "ERROR: " << error.what() << std::endl;
             return true;
         }
     }

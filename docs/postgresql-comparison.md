@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 跳过已有的物化视图
+
+PostgreSQL 支持 `CREATE MATERIALIZED VIEW IF NOT EXISTS`，同名关系存在时给出提示。SQLite 和 DuckDB 的建表命令也有 `IF NOT EXISTS`。 [PostgreSQL 物化视图](https://www.postgresql.org/docs/18/sql-creatematerializedview.html) · [SQLite 建表](https://www.sqlite.org/lang_createtable.html) · [DuckDB 建表](https://duckdb.org/docs/lts/sql/statements/create_table)
+
+本项目按 PostgreSQL 18.6 的顺序先核对查询引用，再判断是否跳过。跳过时不执行查询，也不复制数据库。物化视图普通刷新在核对保存的列类型之后再准备备份。 [测试报告](test-report.md#matview-ddl-preflight-20261128) · [性能报告](performance-report-2026-10-30.md#matview-ddl-preflight-cost-20261128)
+
 ## 2026-11-28 · 同一批写入复用表结构
 
 PostgreSQL 18.6 刷新物化视图时先打开目标关系，再让整次写入共用该关系和批量插入状态。SQLite 把一个 SQL 命令编译成一个字节码程序。DuckDB 的批量写入接口可以直接提交一批数据。 [PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/matview.c) · [SQLite 架构](https://www.sqlite.org/arch.html) · [DuckDB 批量写入接口](https://duckdb.org/docs/stable/clients/c/appender)

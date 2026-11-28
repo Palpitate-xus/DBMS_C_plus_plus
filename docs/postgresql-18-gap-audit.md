@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 物化视图支持 IF NOT EXISTS
+
+已有同名关系时，可以在核对来源查询后跳过创建。新建和普通刷新在校验列定义之后再为后续写入准备备份。`CAT-17` 和 `SQL-11` 保持部分实现。 [测试报告](test-report.md#matview-ddl-preflight-20261128) · [性能报告](performance-report-2026-10-30.md#matview-ddl-preflight-cost-20261128)
+
 ## 2026-11-28 · 连续写入物化视图复用表结构
 
 受独占数据库锁保护时，一批物化视图写入复用同一事务的可见数据范围和已核实的表结构。布隆索引更新和回滚共用本次插入读取的索引列表。`CAT-17` 保持部分实现。 [测试报告](test-report.md#matview-write-metadata-20261128) · [性能报告](performance-report-2026-10-30.md#matview-write-metadata-cost-20261128)

@@ -196,8 +196,8 @@ bool DdlTransaction::begin(SnapshotTiming timing) {
     return active_;
 }
 
-bool DdlTransaction::beginMaterializedViewPopulation() {
-    if (!enableSnapshotRollback() || !begin(SnapshotTiming::BeforeChange)) return false;
+bool DdlTransaction::prepareMaterializedViewPopulation() {
+    if (!active_ || !snapshotRollbackEnabled_ || !engine_.inTransaction()) return false;
     if (!startedByUs_ && engine_.transactionBackupDirty()) {
         // Earlier DDL already owns the transaction image. Capture a statement
         // preimage with its row and catalog undo positions before changing the heap.

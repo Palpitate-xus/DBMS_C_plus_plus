@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 可以保存查询算出的金额
+
+比如每天保存一份订单金额，等底表更新后再刷新这份结果。
+
+[使用方法](../MANUAL.md#materialized-view) · [测试报告](../test-report.md#matview-projection-20261128) · [性能报告](../performance-report-2026-10-30.md#matview-projection-cost-20261128)
+
 ## 2026-11-28 · 同步库存时，可以直接读取补货视图
 
 比如先建一个只显示已确认补货单的视图，以后每次同步都可以直接使用它。

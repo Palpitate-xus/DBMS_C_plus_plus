@@ -11,6 +11,59 @@ def query(runner, client, server, sql):
         client.simple_query(server["sock"], sql), include_types=True)
 
 
+def check_create_if_not_exists(runner, client, server):
+    sock = server["sock"]
+
+    def success(sql, tag):
+        assert query(runner, client, server, sql) == ([], None, "", [], tag, []), sql
+
+    def skipped(sql, name, ready=b"I", prefix=()):
+        frames = client.simple_query(sock, sql) if not prefix else run_extended(sql)
+        assert [kind for kind, _ in frames] == [*prefix, b"N", b"C", b"Z"], frames
+        notice = frames[len(prefix)][1].split(b"\0")
+        assert [item for item in notice if item.startswith((b"S", b"C", b"M"))] == [
+            b"SNOTICE", b"C42P07", f'Mrelation "{name}" already exists, skipping'.encode()], frames
+        assert frames[-2:] == [(b"C", b"CREATE MATERIALIZED VIEW\0"), (b"Z", ready)], frames
+
+    def run_extended(sql):
+        sock.sendall(client.typed(b"P", b"\0" + sql.encode() + b"\0\0\0") +
+                     client.typed(b"B", bytes(8)) + client.typed(b"E", bytes(5)) + client.typed(b"S"))
+        return client.read_until_ready(sock)
+
+    success("CREATE TABLE preflight_table (id int)", "CREATE TABLE")
+    success("CREATE INDEX preflight_index ON preflight_table(id)", "CREATE INDEX")
+    success("CREATE VIEW preflight_view AS SELECT 3 AS answer", "CREATE VIEW")
+    success("CREATE SEQUENCE preflight_sequence", "CREATE SEQUENCE")
+    success("CREATE SCHEMA matview_preflight", "CREATE SCHEMA")
+    define = 'CREATE MATERIALIZED VIEW IF NOT EXISTS matview_preflight."Saved"'
+    success(define + "(answer) AS SELECT 7 WITH NO DATA", "CREATE MATERIALIZED VIEW")
+    skipped(define + " AS SELECT 1/0 AS answer", "Saved", prefix=(b"1", b"2"))
+    assert query(runner, client, server, 'SELECT answer FROM matview_preflight."Saved"')[1] == "55000"
+    success('REFRESH MATERIALIZED VIEW matview_preflight."Saved"', "REFRESH MATERIALIZED VIEW")
+    skipped(define + "(one,two) AS SELECT 1", "Saved")
+    skipped(define + " AS SELECT 2 AS duplicate, 3 AS duplicate", "Saved")
+    assert query(runner, client, server, 'SELECT answer FROM matview_preflight."Saved"') == (
+        [["7"]], None, "", ["answer"], "SELECT 1", [23])
+
+    for name in ("preflight_table", "preflight_index", "preflight_view", "preflight_sequence"):
+        skipped(f"CREATE MATERIALIZED VIEW IF NOT EXISTS {name} AS SELECT 1/0 AS answer", name)
+    for tail, expected in (("SELECT FROM", "42601"), ("SELECT id FROM no_preflight_source", "42P01"),
+                           ("SELECT no_column FROM preflight_table", "42703")):
+        assert query(runner, client, server, f"{define} AS {tail}")[1] == expected, tail
+    assert query(runner, client, server, 'CREATE MATERIALIZED VIEW matview_preflight."Saved" AS SELECT 1')[1] == "42P07"
+    assert query(runner, client, server, 'CREATE MATERIALIZED VIEW matview_preflight."Saved" '
+                 'AS SELECT id FROM no_preflight_source')[1] == "42P01"
+
+    success("BEGIN", "BEGIN")
+    skipped(define + " AS SELECT 1", "Saved", b"T")
+    success("SAVEPOINT before_new", "SAVEPOINT")
+    success("CREATE MATERIALIZED VIEW IF NOT EXISTS PreflightNew AS SELECT 17 AS value", "SELECT 1")
+    skipped("CREATE MATERIALIZED VIEW IF NOT EXISTS preflightnew AS SELECT 20 AS value", "preflightnew", b"T")
+    success("ROLLBACK TO SAVEPOINT before_new", "ROLLBACK")
+    success("COMMIT", "COMMIT")
+    assert query(runner, client, server, "SELECT value FROM preflightnew")[1] == "42P01"
+
+
 def check_projection_queries(runner, client, server):
     def check(sql, tag=None, *, state=None, rows=(), names=(), types=()):
         data, error, message, labels, command, oids = query(runner, client, server, sql)
@@ -122,6 +175,7 @@ def main():
     client = runner.load_protocol_client()
     server = runner.start_ours(client)
     try:
+        check_create_if_not_exists(runner, client, server)
         check_projection_queries(runner, client, server)
         setup = [
             ("CREATE TABLE refresh_values ("

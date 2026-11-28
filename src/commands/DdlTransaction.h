@@ -56,7 +56,7 @@ public:
     bool prepareSnapshot();
 
     // The statement owns rollback for the entire materialized-view load.
-    bool beginMaterializedViewPopulation();
+    bool prepareMaterializedViewPopulation();
     DBStatus appendMaterializedViewRow(const std::string& backingTable,
                                       const StorageEngine::SqlRow& row);
 

@@ -12,6 +12,7 @@ struct ViewOption {
 
 struct CreateViewWithOptionsStmt : CreateViewStmt {
     std::vector<ViewOption> options;
+    bool ifNotExists = false;
 };
 
 struct AlterViewOptionsStmt : AlterObjectStmt {

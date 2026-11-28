@@ -5992,15 +5992,23 @@ ParseResult SQLParser::parseCreate(const std::string& sql) {
     if (match(tokens, pos, "unlogged")) { isUnlogged = true; ++pos; }
     if (match(tokens, pos, "materialized")) {
         ++pos;
-        if (match(tokens, pos, "view")) ++pos;
+        if (!match(tokens, pos, "view")) {
+            r.error = "expected VIEW after CREATE MATERIALIZED";
+            return r;
+        }
+        ++pos;
+        const bool ifNotExists = match(tokens, pos, "if") && match(tokens, pos + 1, "not") &&
+            match(tokens, pos + 2, "exists");
+        if (ifNotExists) pos += 3;
         auto stmt = parseCreateView(tokens, pos);
-        if (const auto* mv = dynamic_cast<const CreateViewWithOptionsStmt*>(stmt.get());
-            mv && !mv->options.empty()) stmt.reset();
-        if (stmt) {
-            auto* mvs = static_cast<CreateViewStmt*>(stmt.get());
+        if (auto* mvs = dynamic_cast<CreateViewWithOptionsStmt*>(stmt.get());
+            mvs && mvs->options.empty()) {
             mvs->materialized = true;
             mvs->replace = isReplace;
             mvs->command = SqlCommand::CreateMaterializedView;
+            mvs->ifNotExists = ifNotExists;
+        } else {
+            stmt.reset();
         }
         r.success = stmt != nullptr;
         if (!r.success) r.error = "invalid CREATE MATERIALIZED VIEW statement";
