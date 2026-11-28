@@ -418,6 +418,7 @@ struct QuantifiedComparisonExpr : public Expr {
     std::string op;
     Quantifier quantifier = Quantifier::Any; // SOME canonicalizes to ANY.
     std::optional<QueryComparisonBinding> comparison;
+    std::vector<QueryComparisonBinding> rowComparisons;
     QuantifiedComparisonExpr() { type = ExprType::QuantifiedComparison; }
     bool comparesQueryRows() const {
         if (!right || !right->preparedSubquery) return false;

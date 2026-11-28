@@ -230,6 +230,9 @@ public:
         StorageEngine& engine, const std::string& database);
     ExprValue comparePrepared(const QueryComparisonBinding& binding,
         const ExprValue& left, const ExprValue& right) const;
+    ExprValue comparePreparedRow(const RowExpr& left, const std::vector<ExprValue>& right,
+        const std::string& operation, const std::vector<QueryComparisonBinding>& bindings,
+        const RowContext& context) const;
     ExprValue coerceComparison(const QueryComparisonBinding& binding,
         const ExprValue& value, bool left) const;
     static std::string comparisonHashKey(const QueryComparisonBinding& binding,

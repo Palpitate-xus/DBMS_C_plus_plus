@@ -44,8 +44,13 @@ int main() {
     const auto sublink = parser.parse("SELECT (a,b) NOT IN(SELECT a,b FROM t)");
     assert(sublink.success);
     const auto* subquerySelect = static_cast<const SelectStmt*>(sublink.stmt.get());
-    const auto* subqueryComparison = dynamic_cast<const BinaryOpExpr*>(subquerySelect->selectList.front().expr.get());
-    assert(subqueryComparison && subqueryComparison->right->type == ExprType::Subquery);
+    const auto* negation = dynamic_cast<const UnaryOpExpr*>(subquerySelect->selectList.front().expr.get());
+    assert(negation && negation->op == "NOT");
+    const auto* subqueryComparison = dynamic_cast<const QuantifiedComparisonExpr*>(negation->operand.get());
+    assert(subqueryComparison && subqueryComparison->op == "=" &&
+           subqueryComparison->quantifier == QuantifiedComparisonExpr::Quantifier::Any);
+    const auto* rowQuery = dynamic_cast<const LiteralExpr*>(subqueryComparison->right.get());
+    assert(rowQuery && rowQuery->value == "(SELECT a , b FROM t)");
 
     const auto db = testDbPath("row_constructor");
     assert(g_engine.createDatabase(db) == DBStatus::OK);

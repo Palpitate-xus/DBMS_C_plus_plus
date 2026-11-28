@@ -6,7 +6,7 @@
 
 `TABLE` 读取普通表、普通视图或已填充物化视图的所有列，支持受测的模式限定、继承、`ONLY`、排序、行数限制以及 `WITH`、`FROM`、集合运算、普通视图定义和 `INSERT` 来源。参数化的 `LIMIT` 可通过客户端协议设置。用 `EXPLAIN TABLE` 查看执行计划。直接在 `TABLE` 关系名之后添加别名或 `WHERE` 会报语法错误。 [表查询测试](test-report.md#table-query-root-20261128)
 
-`TABLE` 子查询可用于 `EXISTS`、单列 `IN`、`NOT IN`、`ANY`、`ALL`、标量子查询和 `ARRAY`。受测的多列行构造器 `IN` 和 `TABLE … FOR UPDATE` 仍有差距。未填充的物化视图会返回 `55000`。 [表达式和物化视图测试](test-report.md#table-query-expressions-20261128)
+`TABLE` 子查询可用于 `EXISTS`、`IN`、`NOT IN`、`ANY`、`ALL`、标量子查询和 `ARRAY`。左侧为行构造器时，`IN`、`NOT IN`、`ANY` 和 `ALL` 要求两侧列数一致。单值和数组子查询仍要求一列。`TABLE … FOR UPDATE` 仍有差距。未填充的物化视图会返回 `55000`。 [表达式和物化视图测试](test-report.md#table-query-expressions-20261128) · [多列比较测试](test-report.md#row-subquery-20261128)
 
 ## 2026-11-28 · 用 TABLE 作为物化视图的来源
 

@@ -1626,7 +1626,18 @@ SELECT (TABLE product_ids ORDER BY id LIMIT 1);
 SELECT ARRAY(TABLE product_ids ORDER BY id);
 ```
 
-上面的例子假设 `product_ids` 只有 `id` 一列。取一个值时，零行返回 SQL 空值，多于一行会报错。用 `IN` 检查时，如果未找到相等的值而来源包含 SQL 空值，结果为 SQL 空值。多列行构造器的 `IN` 和 `TABLE … FOR UPDATE` 仍有兼容差距。 [测试范围](test-report.md#table-query-expressions-20261128)
+上面的例子假设 `product_ids` 只有 `id` 一列。取一个值时，零行返回 SQL 空值，多于一行会报错。用 `IN` 检查时，如果未找到相等的值而来源包含 SQL 空值，结果为 SQL 空值。`TABLE … FOR UPDATE` 仍有兼容差距。 [测试范围](test-report.md#table-query-expressions-20261128)
+
+<a id="row-subquery"></a>
+
+### 同时比较多个字段
+
+```sql
+SELECT (42, 7) IN (SELECT product_id, warehouse_id FROM stock);
+SELECT (42, 7) NOT IN (TABLE reserved_pairs);
+```
+
+`reserved_pairs` 应该只有商品编号和仓库编号两列，顺序与左侧一致。两项都相等才算匹配。有一项不同就能排除该行。其余字段相等且至少一项是 SQL 空值时，这一行的比较结果是 SQL 空值。若没有匹配而仍有这样的行，则 `IN` 和 `NOT IN` 都返回 SQL 空值。空查询的 `IN` 返回假，`NOT IN` 返回真。 [测试范围](test-report.md#row-subquery-20261128)
 
 ### 基础查询
 

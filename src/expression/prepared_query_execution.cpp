@@ -68,6 +68,7 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
     } else if (const auto* node = dynamic_cast<const QuantifiedComparisonExpr*>(source)) {
         auto target = std::make_unique<QuantifiedComparisonExpr>();
         target->op=node->op;target->quantifier=node->quantifier;target->comparison=node->comparison;
+        target->rowComparisons = node->rowComparisons;
         target->left=copy(node->left);target->right=copy(node->right);result=std::move(target);
     } else if (const auto* node = dynamic_cast<const CastExpr*>(source)) {
         auto target = std::make_unique<CastExpr>(); target->typeName = node->typeName;
@@ -1953,7 +1954,7 @@ PreparedQueryExecution::QuantifiedState& PreparedQueryExecution::quantifiedState
     const QuantifiedComparisonExpr* original,const RowContext& row) const {
     const auto* child=original->right.get();
     const auto found=children_.find(child);
-    if (found==children_.end() || !original->comparison || !childCursorFactory_)
+    if (found==children_.end() || (!original->comparison && original->rowComparisons.empty()) || !childCursorFactory_)
         throw DbError("0A000","quantified SQL requires its original prepared child cursor");
     auto [position,inserted]=quantified_.try_emplace(child);
     auto& state=position->second;
@@ -1962,9 +1963,13 @@ PreparedQueryExecution::QuantifiedState& PreparedQueryExecution::quantifiedState
         if (!state.cursor) throw DbError("XX000","quantified factory returned no child cursor");
         const auto output=query_->statementOutputs.find(child->preparedSubquery.get());
         const auto& descriptor=state.cursor->descriptor();
-        if (output==query_->statementOutputs.end() || output->second.size()!=1 || descriptor.size()!=1 ||
-            ExprHelper::canonicalResultTypeName(descriptor.front().type)!=
-                ExprHelper::canonicalResultTypeName(output->second.front().type))
+        const size_t width = original->rowComparisons.empty() ? 1 : original->rowComparisons.size();
+        if (output==query_->statementOutputs.end() || output->second.size()!=width || descriptor.size()!=width ||
+            !std::equal(descriptor.begin(), descriptor.end(), output->second.begin(),
+                [](const auto& actual, const auto& expected) {
+                    return ExprHelper::canonicalResultTypeName(actual.type) ==
+                        ExprHelper::canonicalResultTypeName(expected.type);
+                }))
             throw DbError("XX000","quantified cursor lost its declared descriptor");
         if ((!found->second.correlations.empty() || found->second.runtimeParameters) &&
             !state.cursor->supportsRestart())
@@ -2030,7 +2035,8 @@ ExprValue PreparedQueryExecution::executeQuantified(const QuantifiedComparisonEx
     const RowContext& row) const {
     const auto mapped=originalSites_.find(compiled);
     const auto* original=mapped==originalSites_.end()?nullptr:dynamic_cast<const QuantifiedComparisonExpr*>(mapped->second);
-    if(!original || !compiled->comparison)throw DbError("XX000","quantified expression has no original prepared site");
+    if(!original || (!compiled->comparison && compiled->rowComparisons.empty()))
+        throw DbError("XX000","quantified expression has no original prepared site");
     const auto* child=original->right.get();
     const auto description=children_.find(child);
     if(description==children_.end())throw DbError("XX000","quantified child belongs to another execution");
@@ -2040,8 +2046,49 @@ ExprValue PreparedQueryExecution::executeQuantified(const QuantifiedComparisonEx
         state.cursor->close();state.cursor->restart(row);
         state.values.clear();state.hash.clear();state.eof=false;state.hasNull=false;state.hashBuilt=false;
     }
-    const auto& binding=*compiled->comparison;
     const bool all=compiled->quantifier==QuantifiedComparisonExpr::Quantifier::All;
+    ExprValue answer("boolean",all?"t":"f");
+    if (!compiled->rowComparisons.empty()) {
+        const auto& record = static_cast<const RowExpr&>(*compiled->left);
+        const auto& descriptor = state.cursor->descriptor();
+        std::vector<ExprValue> cells;
+        bool unknown = false;
+        for (size_t i = 0; ; ++i) {
+            const auto* current = &cells;
+            if (i < state.rows.size()) {
+                current = &state.rows[i];
+            } else {
+                if (state.eof) break;
+                if (!state.cursor->next(cells)) {
+                    state.cursor->close();
+                    state.eof = !callerDependent;
+                    break;
+                }
+                if (cells.size() != descriptor.size() ||
+                    !std::equal(cells.begin(), cells.end(), descriptor.begin(),
+                        [](const auto& cell, const auto& column) {
+                            return ExprHelper::canonicalResultTypeName(cell.typeName) ==
+                                ExprHelper::canonicalResultTypeName(column.type);
+                        }))
+                    throw DbError("XX000", "quantified cursor lost its typed row");
+                if (!callerDependent) {
+                    state.rows.push_back(std::move(cells));
+                    current = &state.rows.back();
+                }
+            }
+            const auto truth = evaluator_.comparePreparedRow(
+                record, *current, compiled->op, compiled->rowComparisons, row);
+            if (truth.isNull) unknown = true;
+            else if (truth.asBool() != all) {
+                answer = truth;
+                unknown = false;
+                break;
+            }
+        }
+        if (callerDependent) state.cursor->close();
+        return unknown ? ExprValue("boolean", "", true) : answer;
+    }
+    const auto& binding=*compiled->comparison;
     const auto at=[&](size_t ordinal)->const ExprValue* {
         if(ordinal<state.values.size())return &state.values[ordinal];
         if(state.eof)return nullptr;
@@ -2053,7 +2100,6 @@ ExprValue PreparedQueryExecution::executeQuantified(const QuantifiedComparisonEx
         state.values.push_back(evaluator_.coerceComparison(binding,cells.front(),false));
         return &state.values.back();
     };
-    ExprValue answer("boolean",all?"t":"f");
     if(!all && !callerDependent && binding.strict && binding.hashable) {
         if(!state.hashBuilt) {
             for(size_t i=0;;++i) {

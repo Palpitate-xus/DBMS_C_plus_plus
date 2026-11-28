@@ -155,6 +155,43 @@ int main() {
         assert(runtime.evaluate(expression,context).value==(resume?"f":"t"));
         assert(trace->creates==1 && trace->opens==1 && trace->reads==(resume?3:1));runtime.closeChildCursors();assert(trace->closes==1);
     }
+    {
+        auto query = std::make_shared<PreparedQuery>(prepareQuery(
+            "SELECT (id,2) IN (SELECT 1,2) FROM r", {}, metadata()));
+        const auto* select = static_cast<const SelectStmt*>(query->ast.get());
+        auto* expression = select->selectList.front().expr.get();
+        PreparedQueryExecution runtime(query, &owner, "unused");
+        runtime.prepareExpression(expression);
+        auto trace = std::make_shared<Trace>();
+        runtime.setChildCursorFactory([&](const Stmt* child, const RowContext&) {
+            ++trace->creates;
+            const auto& descriptor = query->statementOutputs.at(child);
+            assert(descriptor.size() == 2);
+            PreparedQueryRows values = {
+                {ExprValue("integer","1"),ExprValue("integer","2")},
+                {ExprValue("integer","2"),ExprValue("integer","",true)},
+                {ExprValue("integer","3"),ExprValue("integer","2")},
+            };
+            return QueryPlanner::makePreparedCursor(
+                std::make_unique<Rows>(trace, std::move(values)), descriptor);
+        });
+        runtime.prepareChildCursors();
+        assert(trace->creates == 1 && trace->opens == 0 && trace->reads == 0);
+        auto context = runtime.context();
+        const auto& source = query->sourceRanges.front();
+        assert(source.owner == select);
+        const auto probe = [&](const char* id) {
+            runtime.setSourceRow(context, source.ordinal, {ExprValue("integer",id)});
+            return runtime.evaluate(expression, context);
+        };
+        assert(probe("1").value == "t" && trace->reads == 1);
+        assert(probe("1").value == "t" && trace->reads == 1);
+        assert(probe("3").value == "t" && trace->reads == 3);
+        assert(probe("2").isNull && trace->reads == 3);
+        assert(probe("4").value == "f" && trace->reads == 3);
+        runtime.closeChildCursors();
+        assert(trace->creates == 1 && trace->opens == 1 && trace->closes == 1);
+    }
     for(const bool hash:{false,true}) {
         auto query=std::make_shared<PreparedQuery>(prepareQuery(hash?"SELECT 1=ANY(SELECT id FROM r)":"SELECT 10>ANY(SELECT id FROM r)",{},metadata()));
         auto* select=static_cast<SelectStmt*>(query->ast.get());PreparedQueryExecution runtime(query,&owner,"unused");

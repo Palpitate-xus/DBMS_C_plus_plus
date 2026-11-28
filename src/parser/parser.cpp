@@ -2453,54 +2453,49 @@ static ExprPtr parseRangeExpr(const std::vector<std::string>& tokens, size_t& po
         if (pos < tokens.size() && tokens[pos] == "(") {
             const size_t queryBegin = pos;
             ++pos;
-            if (pos < tokens.size() &&
-                (SQLParser::toLower(tokens[pos]) == "select" ||
-                 SQLParser::toLower(tokens[pos]) == "with" ||
-                 SQLParser::toLower(tokens[pos]) == "values" ||
-                 SQLParser::toLower(tokens[pos]) == "table")) {
-                // Subquery IN predicates are planned separately; retain their
-                // SQL text for that path rather than treating SELECT as a
-                // scalar list element.
+            size_t head = pos;
+            while (head < tokens.size() && tokens[head] == "(") ++head;
+            const auto word = head < tokens.size() ? SQLParser::toLower(tokens[head]) : std::string{};
+            bool query = word == "select" || word == "with" || word == "values" || word == "table";
+            if (query && head != pos) {
+                // IN ((SELECT ...), value) is a list despite its first member.
+                int depth = 1;
+                size_t after = pos + 1;
+                for (; after < tokens.size() && depth > 0; ++after) {
+                    if (tokens[after] == "(") ++depth;
+                    else if (tokens[after] == ")") --depth;
+                }
+                const auto next = after < tokens.size() ? SQLParser::toLower(tokens[after]) : std::string{};
+                query = next == ")" || next == "union" || next == "intersect" || next == "except" ||
+                    next == "order" || next == "limit" || next == "offset" || next == "fetch" || next == "for";
+            }
+            if (query) {
                 auto list = std::make_unique<LiteralExpr>();
-                std::string value;
+                std::string value = "(";
                 int depth = 1;
                 while (pos < tokens.size() && depth > 0) {
                     if (tokens[pos] == "(") ++depth;
                     else if (tokens[pos] == ")") --depth;
                     if (depth > 0) {
-                        if (!value.empty()) value += " ";
+                        if (value.size() > 1) value += " ";
                         value += tokens[pos++];
                     }
                 }
                 if (pos >= tokens.size() || tokens[pos] != ")") return nullptr;
                 ++pos;
-                list->value = value;
+                list->value = value + ")";
                 markSource(list.get(), tokens, queryBegin, pos);
-                // This RHS is a row-valued query grammar role, not a scalar
-                // IN-list datum or an already-bound scalar child. The mature
-                // relational row-IN consumer owns it until typed row-SubLink
-                // lowering is available.
-                if (const auto* row = dynamic_cast<const RowExpr*>(bin->left.get());
-                    row && row->constructor) {
-                    list->type = ExprType::Subquery;
-                    bin->right = std::move(list);
-                } else {
-                    // The ordinary dispatcher must see the same typed query
-                    // consumer as the binder; an opaque IN literal otherwise
-                    // enters legacy text/list evaluation before preparation.
-                    auto any = std::make_unique<QuantifiedComparisonExpr>();
-                    any->op = "=";
-                    any->left = std::move(bin->left);
-                    list->value = "(" + list->value + ")";
-                    any->right = std::move(list);
-                    if (negated) {
-                        auto result = std::make_unique<UnaryOpExpr>();
-                        result->op = "NOT";
-                        result->operand = std::move(any);
-                        return result;
-                    }
-                    return any;
+                auto any = std::make_unique<QuantifiedComparisonExpr>();
+                any->op = "=";
+                any->left = std::move(bin->left);
+                any->right = std::move(list);
+                if (negated) {
+                    auto result = std::make_unique<UnaryOpExpr>();
+                    result->op = "NOT";
+                    result->operand = std::move(any);
+                    return result;
                 }
+                return any;
             } else {
                 auto list = std::make_unique<RowExpr>();
                 while (pos < tokens.size() && tokens[pos] != ")") {

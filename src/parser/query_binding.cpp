@@ -647,24 +647,34 @@ public:
             }
         }
     }
-    std::optional<QueryComparisonBinding> enumComparison(const std::string& rawOp,
-        ExprPtr& left,ExprPtr& right,const std::string& leftType,const std::string& rightType) {
-        const auto lhs=enumType(leftType,left.get()),rhs=enumType(rightType,right.get());
+    static std::optional<QueryComparisonBinding> enumComparisonBinding(const std::string& rawOp,
+        const std::string& leftType, const std::string& rightType,
+        const std::optional<QueryEnumType>& lhs, const std::optional<QueryEnumType>& rhs) {
         if(!lhs && !rhs)return std::nullopt;
         const auto& type=lhs?*lhs:*rhs;
         if((lhs && rhs && lhs->typeOid!=rhs->typeOid) ||
            (!lhs && common_type_detail::canonical(leftType)!="unknown") ||
            (!rhs && common_type_detail::canonical(rightType)!="unknown"))
             throw DbError("42883","operator does not exist: "+leftType+" "+rawOp+" "+rightType);
-        if(!lhs)validateEnumLiteral(left.get(),type);
-        if(!rhs)validateEnumLiteral(right.get(),type);
-        if(!lhs)coerceCaseInput(left,leftType,type.typeName);
-        if(!rhs)coerceCaseInput(right,rightType,type.typeName);
         QueryComparisonBinding binding;
         binding.op=(rawOp=="IS DISTINCT FROM" || rawOp=="IS NOT DISTINCT FROM")?"=":rawOp=="!="?"<>":rawOp;
         binding.leftType=type.typeName;binding.rightType=type.typeName;
         binding.strict=true;binding.enumTypeOid=type.typeOid;binding.enumLabels=type.labels;
         binding.identity=type.identity+":"+binding.op;
+        return binding;
+    }
+    std::optional<QueryComparisonBinding> enumComparison(const std::string& rawOp,
+        ExprPtr& left,ExprPtr& right,const std::string& leftType,const std::string& rightType) {
+        const auto lhs=enumType(leftType,left.get()),rhs=enumType(rightType,right.get());
+        auto binding=enumComparisonBinding(rawOp,leftType,rightType,lhs,rhs);
+        if (binding && !lhs) {
+            validateEnumLiteral(left.get(),*rhs);
+            coerceCaseInput(left,leftType,binding->leftType);
+        }
+        if (binding && !rhs) {
+            validateEnumLiteral(right.get(),*lhs);
+            coerceCaseInput(right,rightType,binding->rightType);
+        }
         return binding;
     }
     std::optional<QueryComparisonBinding> enumSortComparison(const std::string& spelling,uint32_t typeOid) const {
@@ -884,10 +894,7 @@ public:
                 return ExprHelper::inferValuesResultType(literal->value);
             const auto tokens = SQLParser::tokenize(literal->value);
             if (tokens.empty()) return "unknown";
-            if (tokens.front() == "(" && tokens.size() > 1 &&
-                (SQLParser::toLower(tokens[1]) == "select" || SQLParser::toLower(tokens[1]) == "with" ||
-                 SQLParser::toLower(tokens[1]) == "values" || SQLParser::toLower(tokens[1]) == "table"))
-                return subquery(*literal, scopes);
+            if (queryEnvelope(tokens)) return subquery(*literal, scopes);
             if (tokens.size() != 1)
                 throw DbError("0A000", "opaque expression requires structured preparation");
             const auto low = SQLParser::toLower(tokens.front());
@@ -1317,6 +1324,43 @@ public:
         case ExprType::QuantifiedComparison: {
             auto* quantified = static_cast<QuantifiedComparisonExpr*>(node.get());
             const auto left = expression(quantified->left, scopes);
+            auto* record = dynamic_cast<RowExpr*>(quantified->left.get());
+            auto* child = dynamic_cast<LiteralExpr*>(quantified->right.get());
+            if (record && record->constructor && child && !child->arraySubquery &&
+                queryEnvelope(SQLParser::tokenize(child->value))) {
+                subquery(*child, scopes, SubqueryUse::Rows);
+                const auto& columns = result.statementOutputs.at(child->preparedSubquery.get());
+                if (columns.size() != record->elements.size())
+                    throw DbError("42601", columns.size() > record->elements.size() ?
+                        "subquery has too many columns" : "subquery has too few columns");
+                if (columns.empty()) throw DbError("0A000", "cannot compare rows of zero length");
+                const auto* select = dynamic_cast<const SelectStmt*>(child->preparedSubquery.get());
+                const auto projections = result.projectionBindings.find(select);
+                quantified->rowComparisons.reserve(columns.size());
+                for (size_t i = 0; i < columns.size(); ++i) {
+                    auto& operand = record->elements[i];
+                    const auto& leftType = record->fieldTypes[i];
+                    const auto& field = columns[i];
+                    const auto lhs = enumType(leftType, operand.get());
+                    const auto rhs = metadata.enumType ? metadata.enumType(field.type, field.typeOid) : std::nullopt;
+                    auto binding = enumComparisonBinding(quantified->op, leftType, field.type, lhs, rhs);
+                    if (!binding)
+                        binding = ExprEvaluator::resolveComparison(quantified->op, leftType, field.type);
+                    if (leftType == "unknown") {
+                        if (rhs) validateEnumLiteral(operand.get(), *rhs);
+                        coerceCaseInput(operand, leftType, binding->leftType);
+                    }
+                    const auto lcollation = ExprEvaluator::analyzeExplicitResultCollation(operand.get());
+                    auto rcollation = std::string{};
+                    if (projections != result.projectionBindings.end() && i < projections->second.size())
+                        rcollation = ExprEvaluator::analyzeExplicitResultCollation(projections->second[i].expression);
+                    if (!lcollation.empty() && !rcollation.empty() && lcollation != rcollation)
+                        throw DbError("42P21", "collation mismatch between explicit collations");
+                    binding->collation = lcollation.empty() ? rcollation : lcollation;
+                    quantified->rowComparisons.push_back(std::move(*binding));
+                }
+                return "boolean";
+            }
             auto right = expression(quantified->right, scopes);
             const bool query = quantified->comparesQueryRows();
             if(query && right=="unknown") {
@@ -1479,7 +1523,7 @@ public:
                 }
                 if (call->schema.empty() && SQLParser::toLower(call->funcName) == "exists") {
                     if (auto* child = dynamic_cast<LiteralExpr*>(call->args[i].get())) {
-                        subquery(*child, scopes, false); continue;
+                        subquery(*child, scopes, SubqueryUse::Existence); continue;
                     }
                 }
                 const auto type = expression(call->args[i], scopes); if (i == 0) first = type;
@@ -1828,9 +1872,22 @@ public:
         }
     }
 
-    // Historical scalar/EXISTS nodes carry SQL text. Parse their raw source,
+    static bool queryEnvelope(const std::vector<std::string>& tokens) {
+        if (tokens.empty() || tokens.front() != "(") return false;
+        const auto start = std::find_if_not(tokens.begin(), tokens.end(),
+            [](const auto& token) { return token == "("; });
+        if (start == tokens.end()) return false;
+        const auto head = SQLParser::toLower(*start);
+        return head == "select" || head == "with" || head == "values" || head == "table";
+    }
+
+    enum class SubqueryUse { Scalar, Existence, Rows };
+
+    // Expression query nodes carry SQL text. Parse their raw source,
     // not toString(), into a real child before binding, and retain byte offsets.
-    std::string subquery(LiteralExpr& literal, const std::vector<Namespace>& scopes, bool scalar = true) {
+    std::string subquery(LiteralExpr& literal, const std::vector<Namespace>& scopes,
+                         SubqueryUse use = SubqueryUse::Scalar) {
+        const bool scalar = use == SubqueryUse::Scalar;
         if (literal.sourceBegin == std::string::npos || literal.sourceEnd > result.source.size())
             throw DbError("0A000", "subquery has no source provenance");
         const size_t open = literal.arraySubquery ? skipLeadingSqlTrivia(result.source, literal.sourceBegin + 5)
@@ -1871,6 +1928,8 @@ public:
                 columns[i].typeMetadata=datumMetadata(columns[i].type,value);
             }
             result.statementOutputs[parsed.stmt.get()] = columns;
+        }
+        if (use == SubqueryUse::Existence) {
             if (auto* select = dynamic_cast<SelectStmt*>(parsed.stmt.get())) {
                 bool targetSrfOrWindow = false;
                 std::function<void(const Expr*)> inspect = [&](const Expr* value) {
@@ -1922,7 +1981,7 @@ public:
                 throw DbError("0A000", "ARRAY subquery lacks a supported array type for " + field.type);
             return literal.typeName;
         }
-        literal.typeName = scalar ? columns.front().type : "boolean";
+        literal.typeName = scalar ? columns.front().type : use == SubqueryUse::Rows ? "record" : "boolean";
         if(scalar) {
             valueTypeOids[&literal]=columns.front().typeOid;
             valueTypeModifiers[&literal]=columns.front().typeMod;

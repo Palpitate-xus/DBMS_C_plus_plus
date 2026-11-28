@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 用多列查找匹配的行
+
+PostgreSQL 的多列 `IN` 按字段匹配。查到完全相等的行便可判真，只有仍可能相等的行含空值时才会返回空值。对独立且适合构建哈希表的子查询，PostgreSQL 可用哈希查找完整匹配，并额外检查可能因空值而无法定论的行。SQLite 也根据各字段的相等及空值情况判断整行是否匹配。DuckDB 可以把引用外层数据的子查询改写为连接。本项目按需读取并保留已经读过的独立子查询行。引用外层数据的子查询按照当前外层行重新读取。 [PostgreSQL 子查询](https://www.postgresql.org/docs/18/functions-subquery.html) · [PostgreSQL 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSubplan.c) · [SQLite 多列比较](https://www.sqlite.org/rowvalue.html#row_value_in_operators) · [DuckDB 相关子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)
+
 ## 2026-11-28 · 检查查询是否返回数据
 
 PostgreSQL 的 `EXISTS` 通常读到第一条结果就可以停止。用单个值做 `IN` 比较时，子查询必须只有一列，找不到匹配值时仍要考虑空值。SQLite 也按是否读到行来判断 `EXISTS`。DuckDB 能把引用外层列的子查询改写为连接，减少对同一份数据的重复读取。本项目把 `EXISTS (TABLE …)` 和单列 `IN (TABLE …)` 接入已有的逐行查询执行路径。 [PostgreSQL 子查询](https://www.postgresql.org/docs/18/functions-subquery.html) · [SQLite 表达式](https://www.sqlite.org/lang_expr.html#the_exists_operator) · [DuckDB 相关子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql) · [本项目测试](test-report.md#table-query-expressions-20261128)

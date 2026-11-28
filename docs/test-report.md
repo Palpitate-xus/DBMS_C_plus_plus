@@ -2,6 +2,19 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="row-subquery-20261128"></a>
+## 2026-11-28 · 多列 IN 和逐行比较
+
+同一客户端专项在本项目和 PostgreSQL 18.6 上核对了 `TABLE`、`SELECT`、`VALUES` 和 `WITH` 子查询。用例覆盖有匹配、无匹配、空查询、左侧空值、右侧空值、列数错误、无效类型输入和二进制布尔结果。还核对了相邻大整数、枚举顺序、空字符串以及引用外层列的子查询。旧版在受测的多列投影中把匹配判为假，也把部分应返回空值的结果判为真或假。 [客户端专项](../tests/table_query_protocol_e2e_test.py)
+
+原生测试统计读取次数。首次匹配只读第一行，重复测试同一个值时复用该行。第三行的探测继续读到第三行，之后用已读的行区分空值和不匹配。 [读取次数测试](../tests/quantified_query_execution_test.cpp)
+
+在 ext4 和 tmpfs 上均用旧版写入表，再用新版通过多列 `IN` 更新记录。在同一条件的下一笔删除事务提交前强制退出，分别用新版和旧版重启。四组都读到已提交更新并恢复被删除的行。验证包含精确大整数、SQL 空值和 9,000 字节文本。
+
+11 个客户端专项中通过 10 个。单列 `SELECT 1 IN (SELECT 1/0)` 先发列描述再报错的差异与旧版一致。5 个原生专项最终通过，首轮行构造器专项仍检查旧的解析节点，更新断言后原测试覆盖的 52 项检查全部通过。受测程序 SHA-256 为 `dbeb462681c57dcf5484371e499b537c23d984446d23fd254ea13d2f78e5c912`。 [行构造器测试](../tests/row_constructor_test.cpp)
+
+PostgreSQL 可以按计划采用哈希子查询。在出现易变函数或运行时错误时，按需扫描和哈希读取可能产生不同的求值顺序，这类情况尚待对照。多列与单行子查询直接作 `(a,b) = (TABLE …)` 时，本项目仍返回 `42601`。PostgreSQL 在受测的零行、一行与两行场景分别返回空值、真与 `21000`。`TABLE … FOR UPDATE` 也仍有兼容差距。 [性能报告](performance-report-2026-10-30.md#row-subquery-cost-20261128)
+
 <a id="table-query-expressions-20261128"></a>
 ## 2026-11-28 · TABLE 子查询和物化视图读取
 
@@ -11,7 +24,7 @@
 
 在 ext4 与 tmpfs 上，用新版读取旧版保存的物化视图，刷新后正常关闭或在下一次刷新提交前强制退出。新旧程序各自重启，均读到已提交的数据，包含 9,000 字节的文本、空字符串、SQL 空值和大整数。共 8 组。12 个客户端专项中有 11 个通过，另有 5 个原生专项通过。受测程序 SHA-256 为 `683894bb70da9f08fd1534303794a6781fe9e55d20460f349c5cb966c829bfd2`。
 
-未通过的客户端专项在旧版和新版上出现同一处差异。`SELECT 1 IN (SELECT 1/0)` 的扩展协议先发了布尔列描述，之后才报 `22012`。额外对照也发现三处差异。受测数据的 `(1,2) IN (TABLE pairs)` 应返回真，本项目返回假。`TABLE … FOR UPDATE` 仍报语法错误。用 `EXISTS` 读取未填充的物化视图时，可能在 `55000` 前多发一个列描述。 [既有 IN 测试](../tests/quantified_query_demand_protocol_e2e_test.py) · [性能报告](performance-report-2026-10-30.md#table-query-expressions-cost-20261128)
+未通过的客户端专项在该轮旧版和新版上出现同一处差异。`SELECT 1 IN (SELECT 1/0)` 的扩展协议先发了布尔列描述，之后才报 `22012`。额外对照也发现三处差异。该版本把 `(1,2) IN (TABLE pairs)` 的匹配判为假。`TABLE … FOR UPDATE` 报语法错误。用 `EXISTS` 读取未填充的物化视图时，可能在 `55000` 前多发一个列描述。 [后续多列修复](#row-subquery-20261128) · [既有 IN 测试](../tests/quantified_query_demand_protocol_e2e_test.py) · [性能报告](performance-report-2026-10-30.md#table-query-expressions-cost-20261128)
 
 <a id="table-query-root-20261128"></a>
 ## 2026-11-28 · TABLE 查询和继承表

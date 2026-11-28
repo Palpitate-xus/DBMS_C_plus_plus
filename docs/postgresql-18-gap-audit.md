@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 多列 IN 和逐行比较
+
+多列 `IN`、`NOT IN`、`ANY` 和 `ALL` 已能比较真实子查询输出的各列。核对了空值、列数、二进制协议和外层行引用。 `SQL-04`、`SQL-11` 和 `QRY-05` 保持部分实现。 [测试报告](test-report.md#row-subquery-20261128) · [性能报告](performance-report-2026-10-30.md#row-subquery-cost-20261128)
+
 ## 2026-11-28 · TABLE 子查询和物化视图读取
 
-受测的 `EXISTS`、单列比较、单个值与数组表达式可以用 `TABLE` 作为子查询。已填充的物化视图也可以直接用 `TABLE` 查询。多列行构造器的 `IN` 和 `TABLE … FOR UPDATE` 仍有差距。`SQL-04`、`SQL-11`、`CAT-17` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#table-query-expressions-20261128) · [性能报告](performance-report-2026-10-30.md#table-query-expressions-cost-20261128)
+受测的 `EXISTS`、单列比较、单个值与数组表达式可以用 `TABLE` 作为子查询。已填充的物化视图也可以直接用 `TABLE` 查询。`SQL-04`、`SQL-11`、`CAT-17` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#table-query-expressions-20261128) · [性能报告](performance-report-2026-10-30.md#table-query-expressions-cost-20261128)
 
 ## 2026-11-28 · TABLE 可以作为独立查询
 

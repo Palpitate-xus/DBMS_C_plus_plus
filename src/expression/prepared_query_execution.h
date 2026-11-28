@@ -183,6 +183,7 @@ private:
     struct QuantifiedState {
         std::unique_ptr<PreparedQueryCursor> cursor;
         std::vector<ExprValue> values;
+        PreparedQueryRows rows;
         std::multimap<std::string,size_t> hash;
         bool eof = false, hasNull = false, hashBuilt = false;
     };

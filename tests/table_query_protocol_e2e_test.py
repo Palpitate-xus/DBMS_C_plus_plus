@@ -58,6 +58,66 @@ def check_table_expressions(wire):
     check_binary_row(wire, f'VALUES ({scalar})', [(b'column1', 0, 0, 20, 8, -1, 1)], [bigint_cell])
 
 
+def check_row_subqueries(wire):
+    wire.command('CREATE TABLE pairs (a bigint, b int)', 'CREATE TABLE')
+    wire.command('INSERT INTO pairs VALUES (1,2), (2,NULL), (3,4), (9007199254740993,8)', 'INSERT 0 4')
+    for expression, expected in (
+        ('(1,2) IN (TABLE pairs)', 't'),
+        ('(1,2) IN ((TABLE pairs))', 't'),
+        ('(1,2) IN ((TABLE pairs) ORDER BY a, b LIMIT 1)', 't'),
+        ('(1,2) IN (SELECT a,b FROM pairs)', 't'),
+        ('(1,2) IN (VALUES (1,2),(2,NULL))', 't'),
+        ('(1,2) IN (WITH source AS (TABLE pairs) TABLE source)', 't'),
+        ('(9,3) IN (TABLE pairs)', 'f'),
+        ('(2,7) IN (TABLE pairs)', None),
+        ('(2,7) NOT IN (TABLE pairs)', None),
+        ('(2,7) NOT IN (TABLE pairs LIMIT 0)', 't'),
+        ('(1,2) NOT IN (TABLE pairs)', 'f'),
+        ('(9,3) NOT IN (TABLE pairs)', 't'),
+        ('(1,2) = ANY (TABLE pairs)', 't'),
+        ('(1,2) <> ALL (TABLE pairs)', 'f'),
+        ('(1,2) < ALL (TABLE pairs ORDER BY a DESC LIMIT 1)', 't'),
+        ('(2,7) < ANY (SELECT a,b FROM pairs WHERE a=2)', None),
+        ('(NULL::int,2) IN (TABLE pairs)', None),
+        ("('2',NULL) IN (TABLE pairs)", None),
+        ('(9007199254740993,8) IN (TABLE pairs)', 't'),
+        ('(9007199254740992,8) IN (TABLE pairs)', 'f'),
+        ('ROW(1) IN (SELECT 1)', 't'),
+        ("('ready','') IN (SELECT 'ready','')", 't'),
+        ("('ready','') IN (VALUES ('ready',''), ('ready',NULL))", 't'),
+        ('2 IN ((SELECT 1), 2)', 't'),
+        ('(1,2) IN ((1,2), (2,NULL))', 't'),
+    ):
+        wire.query(f'SELECT {expression} AS result', rows=[(expected,)], fields=[('result', 16)])
+
+    for expression, state in (
+        ('ROW(1) IN (TABLE pairs)', '42601'),
+        ('ROW(1,2,3) IN (TABLE pairs)', '42601'),
+        ('ROW() IN (SELECT)', '0A000'),
+        ("('bogus',2) IN (TABLE pairs)", '22P02'),
+        ('(1,2) IN (TABLE missing_pairs)', '42P01'),
+    ):
+        wire.query(f'SELECT {expression} AS result', tag=None, state=state)
+
+    wire.query('SELECT a FROM pairs p WHERE (p.a,p.b) IN '
+               '(SELECT a,b FROM pairs q WHERE q.a=p.a) ORDER BY a',
+               rows=[('1',), ('3',), ('9007199254740993',)], fields=[('a', 20)], tag='SELECT 3')
+    check_binary_row(wire, 'SELECT (1,2) IN (TABLE pairs) AS found, '
+                     '(2,7) NOT IN (TABLE pairs) AS uncertain',
+                     [(b'found', 0, 0, 16, 1, -1, 1), (b'uncertain', 0, 0, 16, 1, -1, 1)],
+                     [b'\x01', None])
+    wire.command("CREATE TYPE pair_state AS ENUM ('ready','done')", 'CREATE TYPE')
+    wire.command('CREATE TABLE state_pairs (state pair_state, note text)', 'CREATE TABLE')
+    wire.command("INSERT INTO state_pairs VALUES ('ready',''), ('done',NULL)", 'INSERT 0 2')
+    for expression, expected in (
+        ("('ready','') IN (TABLE state_pairs)", 't'),
+        ("('done','') IN (TABLE state_pairs)", None),
+        ("('ready','') < ANY (TABLE state_pairs)", 't'),
+    ):
+        wire.query(f'SELECT {expression} AS result', rows=[(expected,)], fields=[('result', 16)])
+    wire.query("SELECT ('invalid','') IN (TABLE state_pairs)", tag=None, state='22P02')
+
+
 def check_table_queries(wire):
     wire.command('CREATE SCHEMA stock_data', 'CREATE SCHEMA')
     wire.command('CREATE TABLE stock_data."Stock" (id int, qty bigint, note varchar(8))', 'CREATE TABLE')
@@ -161,6 +221,7 @@ def check_table_queries(wire):
     table('TABLE "Stock"', [('9', '99', None)])
     table('TABLE stock_data.stock_view ORDER BY id', [first, second])
     check_table_expressions(wire)
+    check_row_subqueries(wire)
 
 
 def main():

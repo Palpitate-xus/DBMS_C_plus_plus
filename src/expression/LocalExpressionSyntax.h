@@ -48,6 +48,7 @@ inline ExprPtr cloneSyntaxExpression(const Expr* source) {
     } else if (const auto* node = dynamic_cast<const QuantifiedComparisonExpr*>(source)) {
         auto target = std::make_unique<QuantifiedComparisonExpr>();
         target->op=node->op;target->quantifier=node->quantifier;target->comparison=node->comparison;
+        target->rowComparisons = node->rowComparisons;
         target->left=copy(node->left);target->right=copy(node->right);result=std::move(target);
     } else if (const auto* node = dynamic_cast<const CastExpr*>(source)) {
         auto target = std::make_unique<CastExpr>(); target->typeName = node->typeName;

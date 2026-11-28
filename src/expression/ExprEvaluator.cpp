@@ -9144,11 +9144,12 @@ ExprValue ExprEvaluator::evalArrayExpr(const ArrayExpr* array,const RowContext& 
 }
 
 ExprValue ExprEvaluator::evalQuantified(const QuantifiedComparisonExpr* expression,const RowContext& row) const {
-    if (!expression || !expression->comparison) throw DbError("XX000","quantified comparison was not prepared");
+    if (!expression) throw DbError("XX000","quantified comparison was not prepared");
     if (expression->comparesQueryRows()) {
         if (!quantifiedExecutor_) throw DbError("0A000","quantified SQL requires its prepared query cursor");
         return quantifiedExecutor_(expression,row);
     }
+    if (!expression->comparison) throw DbError("XX000","quantified comparison was not prepared");
     // Scalar-array arguments are evaluated once, completely, in their
     // ordinary left-to-right order before element comparison may stop.
     const auto left=eval(expression->left.get(),row);
@@ -9211,35 +9212,50 @@ ExprValue ExprEvaluator::evalRowExpr(const RowExpr* row, const RowContext& conte
     return result;
 }
 
-ExprValue ExprEvaluator::evalRowComparison(const RowExpr* left, const RowExpr* right,
-    const std::string& operation, const std::vector<QueryComparisonBinding>& bindings,
-    const RowContext& context) const {
-    if (left->elements.size() != right->elements.size())
+template <typename RightValue>
+static ExprValue compareRowFields(const ExprEvaluator& evaluator, const RowExpr& left,
+    size_t rightWidth, const std::string& operation, const std::vector<QueryComparisonBinding>& bindings,
+    const RowContext& context, RightValue rightAt) {
+    if (left.elements.size() != rightWidth)
         throw DbError("42601", "unequal number of entries in row expressions");
-    if (left->elements.empty()) throw DbError("0A000", "cannot compare rows of zero length");
-    if (bindings.size() != left->elements.size())
+    if (left.elements.empty()) throw DbError("0A000", "cannot compare rows of zero length");
+    if (bindings.size() != left.elements.size())
         throw DbError("XX000", "row comparison has incomplete field signatures");
     const bool equality = operation == "=" || operation == "<>" || operation == "!=";
     const bool negate = operation != "=";
     bool unknown = false;
     for (size_t i = 0; i < bindings.size(); ++i) {
-        const auto first = eval(left->elements[i].get(), context);
-        const auto second = eval(right->elements[i].get(), context);
+        const auto first = evaluator.eval(left.elements[i].get(), context);
+        const auto& second = rightAt(i);
+        if (equality) {
+            const auto truth = evaluator.comparePrepared(bindings[i], first, second);
+            if (truth.isNull) unknown = true;
+            else if (truth.asBool() == negate) return truth;
+            continue;
+        }
         auto binding = bindings[i];
         binding.op = "=";
-        const auto equal = comparePrepared(binding, first, second);
-        if (equal.isNull) {
-            if (!equality) return ExprValue("boolean", "", true);
-            unknown = true;
-        } else if (!equal.asBool()) {
-            if (equality) return ExprValue("boolean", negate ? "t" : "f");
-            binding.op = operation;
-            return comparePrepared(binding, first, second);
-        }
+        const auto equal = evaluator.comparePrepared(binding, first, second);
+        if (equal.isNull) return ExprValue("boolean", "", true);
+        if (!equal.asBool()) return evaluator.comparePrepared(bindings[i], first, second);
     }
     if (equality && unknown) return ExprValue("boolean", "", true);
     const bool truth = equality ? !negate : operation == "<=" || operation == ">=";
     return ExprValue("boolean", truth ? "t" : "f");
+}
+
+ExprValue ExprEvaluator::evalRowComparison(const RowExpr* left, const RowExpr* right,
+    const std::string& operation, const std::vector<QueryComparisonBinding>& bindings,
+    const RowContext& context) const {
+    return compareRowFields(*this, *left, right->elements.size(), operation, bindings, context,
+        [&](size_t i) { return eval(right->elements[i].get(), context); });
+}
+
+ExprValue ExprEvaluator::comparePreparedRow(const RowExpr& left, const std::vector<ExprValue>& right,
+    const std::string& operation, const std::vector<QueryComparisonBinding>& bindings,
+    const RowContext& context) const {
+    return compareRowFields(*this, left, right.size(), operation, bindings, context,
+        [&](size_t i) -> const ExprValue& { return right[i]; });
 }
 
 // ----------------------------------------------------------------------------
