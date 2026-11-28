@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 用查询生成合并来源
+
+PostgreSQL 的 `MERGE` 支持用 `SELECT` 或 `VALUES` 生成来源行，再把它们与目标表连接。DuckDB 的 `MERGE INTO` 也接受括号中的 `SELECT`。SQLite 的 `INSERT ... SELECT` 同样允许先由查询生成要写入记录，来源可以含排序、行数限制或集合运算。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [DuckDB MERGE INTO](https://duckdb.org/docs/stable/sql/statements/merge_into) · [SQLite INSERT](https://www.sqlite.org/lang_insert.html)
+
+本项目复用带类型的查询计划，在目标表发生修改前取齐来源值。已验证来源列的权限及物理来源编号、来源查询的筛选和左连接。1,024 行目标和 128 行来源的同语句对照中，本项目的中位数为 187.982 毫秒，PostgreSQL 为 1.782 毫秒。 [测试与剩余限制](test-report.md#merge-select-20261128) · [性能报告](performance-report-2026-10-30.md#merge-select-cost-20261128)
+
 ## 2026-11-27 · 合并时按整数键找候选
 
 PostgreSQL 将 `MERGE` 的候选行交给常规连接规划器。用本轮的 256/32 和 1,024/128 行整型负载查看 PostgreSQL 18.6 的计划，两种规模均选择哈希连接。DuckDB 也有独立的哈希连接算子。SQLite 使用嵌套循环执行连接，并可选择索引和循环顺序。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html#SQL-MERGE-NOTES) · [PostgreSQL 连接计划](https://www.postgresql.org/docs/18/using-explain.html) · [DuckDB 哈希连接](https://github.com/duckdb/duckdb/blob/v1.4.3/src/execution/operator/join/physical_hash_join.cpp) · [SQLite 连接规划](https://www.sqlite.org/optoverview.html#joins)

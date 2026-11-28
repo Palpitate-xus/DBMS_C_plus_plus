@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 用 SELECT 的结果合并数据
+
+`MERGE USING (SELECT ...)` 读取查询生成的带类型行，已验证筛选、排序、左连接、只读 `WITH` 和 `UNION ALL`，以及来源权限、行级规则、语句回滚和二进制参数。带 `GROUP BY` 或递归 `WITH` 的来源查询、可更新视图、直接书写的外连接来源、`RETURNING` 中的来源星号和并发语义仍有缺口。`DML-04`、`DML-05` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#merge-select-20261128) · [性能报告](performance-report-2026-10-30.md#merge-select-cost-20261128)
+
 ## 2026-11-27 · MERGE 按整数键找候选
 
 `MERGE` 的 `ON` 条件以可确认的内置有符号整数列等值比较开头时，可以跳过键值确定不等的行对。判定仍使用完整条件，保留空值求值次序及重复目标。`DML-04` 保持部分实现，一般子查询来源、外连接来源和其他缺项仍待支持。 [测试报告](test-report.md#merge-integer-candidates-20261127) · [性能报告](performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)

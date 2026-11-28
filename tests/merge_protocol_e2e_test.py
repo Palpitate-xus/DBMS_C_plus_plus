@@ -163,6 +163,146 @@ def check_values_source(runner, client, sock):
     check("RESET ROLE", tag="RESET")
 
 
+def check_select_source(runner, client, sock):
+    check = checked_queries(runner, client, sock)
+    check("CREATE TABLE merge_query_target(id int PRIMARY KEY, amount bigint UNIQUE, label text)",
+          tag="CREATE TABLE")
+    check("CREATE TABLE merge_query_input(id int, units int, label text, active boolean)", tag="CREATE TABLE")
+    check("INSERT INTO merge_query_input VALUES (1,11,'active',true),(2,22,NULL,true),"
+          "(3,33,'inactive',false),(5,55,'late',true)", tag="INSERT 0 4")
+    check("INSERT INTO merge_query_target VALUES (1,10,'old'),(4,40,'remove')", tag="INSERT 0 2")
+    check("MERGE INTO merge_query_target AS t USING "
+          '(SELECT id,units::bigint,label FROM merge_query_input WHERE active ORDER BY id LIMIT 2) AS "Input"(key,v) '
+          'ON t.id="Input".key WHEN MATCHED THEN UPDATE SET amount="Input".v,label="Input".label '
+          'WHEN NOT MATCHED THEN INSERT (id,amount,label) VALUES ("Input".key,"Input".v,"Input".label) '
+          'WHEN NOT MATCHED BY SOURCE THEN DELETE '
+          'RETURNING merge_action() AS action,t.id,t.amount,"Input".label AS input',
+          rows=[("UPDATE", "1", "11", "active"), ("INSERT", "2", "22", None), ("DELETE", "4", "40", None)],
+          names=("action", "id", "amount", "input"), types=(25, 23, 20, 25), tag="MERGE 3")
+
+    check("CREATE TABLE merge_query_labels(id int PRIMARY KEY, title text)", tag="CREATE TABLE")
+    check("INSERT INTO merge_query_labels VALUES (1,'joined'),(8,'unused')", tag="INSERT 0 2")
+    check("MERGE INTO merge_query_target AS t USING "
+          "(SELECT a.id AS k,b.title FROM merge_query_input a LEFT JOIN merge_query_labels b ON a.id=b.id "
+          "WHERE a.id<=2) s ON t.id=s.k WHEN MATCHED THEN UPDATE SET label=s.title RETURNING t.id,s.title",
+          rows=[("1", "joined"), ("2", None)], names=("id", "title"), types=(23, 25), tag="MERGE 2")
+
+    check("MERGE INTO merge_query_target AS t USING "
+          "(WITH inputs AS (SELECT id,units FROM merge_query_input WHERE active) "
+          "SELECT 5 AS k,sum(units) AS v FROM inputs WHERE id=5) s "
+          "ON t.id=s.k WHEN NOT MATCHED THEN INSERT (id,amount) VALUES (s.k,s.v) RETURNING s.v",
+          rows=[("55",)], names=("v",), types=(20,), tag="MERGE 1")
+    check("MERGE INTO merge_query_target AS t USING "
+          "(SELECT id+10 AS k,amount+100 AS v FROM merge_query_target WHERE id<3) s "
+          "ON t.id=s.k WHEN NOT MATCHED THEN INSERT (id,amount) VALUES (s.k,s.v)", tag="MERGE 2")
+    check("MERGE INTO merge_query_target AS t USING (SELECT) ON false "
+          "WHEN NOT MATCHED THEN INSERT (id,amount) VALUES (6,66)", tag="MERGE 1")
+    check("MERGE INTO merge_query_target AS t USING (SELECT id FROM merge_query_input LIMIT 0) AS s "
+          "ON t.id=s.id WHEN MATCHED THEN DELETE", tag="MERGE 0")
+    check("MERGE INTO merge_query_target AS t USING "
+          "(SELECT id AS k FROM merge_query_input WHERE id=1 UNION ALL SELECT 2) AS s "
+          "ON t.id=s.k WHEN MATCHED THEN UPDATE SET label=t.label RETURNING s.k",
+          rows=[("1",), ("2",)], names=("k",), types=(23,), tag="MERGE 2")
+    check("MERGE INTO merge_query_target AS t USING (SELECT 1 AS k) AS s(k,v) "
+          "ON false WHEN MATCHED THEN DO NOTHING", state="42P10")
+    check("MERGE INTO merge_query_target AS t USING (SELECT id AS k,id+1 AS k FROM merge_query_input) AS s "
+          "ON t.id=s.k WHEN MATCHED THEN DO NOTHING", state="42702")
+    check("MERGE INTO merge_query_target AS t USING (SELECT t.id AS k) AS s "
+          "ON t.id=s.k WHEN MATCHED THEN DO NOTHING", state="42P01")
+    check("MERGE INTO merge_query_target AS t USING "
+          "(WITH unused AS (INSERT INTO merge_query_labels VALUES (7,'unwritten') RETURNING id) "
+          "SELECT 1 AS k) AS s ON t.id=s.k WHEN MATCHED THEN UPDATE SET amount=1000", state="0A000")
+    check("SELECT id FROM merge_query_labels WHERE id=7", names=("id",), types=(23,), tag="SELECT 0")
+
+    check("CREATE TABLE merge_query_conflict(k int, v bigint)", tag="CREATE TABLE")
+    check("INSERT INTO merge_query_conflict VALUES (1,1111),(1,1112),(7,22)", tag="INSERT 0 3")
+    check("MERGE INTO merge_query_target AS t USING (SELECT k,v FROM merge_query_conflict WHERE k=1) AS s "
+          "ON t.id=s.k WHEN MATCHED THEN UPDATE SET amount=s.v", state="21000")
+    check("BEGIN", tag="BEGIN", ready=b"T")
+    check("SAVEPOINT merge_query_save", tag="SAVEPOINT", ready=b"T")
+    check("MERGE INTO merge_query_target AS t USING "
+          "(SELECT k,v FROM merge_query_conflict ORDER BY k,v OFFSET 1) AS s "
+          "ON t.id=s.k WHEN MATCHED THEN UPDATE SET amount=s.v "
+          "WHEN NOT MATCHED THEN INSERT (id,amount) VALUES (s.k,s.v)", state="23505", ready=b"E")
+    check("ROLLBACK TO SAVEPOINT merge_query_save", tag="ROLLBACK", ready=b"T")
+    check("COMMIT", tag="COMMIT")
+    check("SELECT id,amount,label FROM merge_query_target ORDER BY id",
+          rows=[("1", "11", "joined"), ("2", "22", None), ("5", "55", None), ("6", "66", None),
+                ("11", "111", None), ("12", "122", None)],
+          names=("id", "amount", "label"), types=(23, 20, 25), tag="SELECT 6")
+
+    sql = ("MERGE INTO merge_query_target AS t USING "
+           "(SELECT id,units+$1::bigint AS v FROM merge_query_input WHERE id=$2::int) AS s(k) "
+           "ON t.id=s.k WHEN MATCHED THEN UPDATE SET amount=s.v RETURNING s.k,s.v")
+    oid_frames = client.simple_query(sock, "SELECT 'merge_query_input'::regclass::oid")
+    input_oid = int(client.data_row_values(oid_frames)[0][0])
+    name = b"merge_select\0"
+    sync = client.typed(b"S")
+    parameter_types = struct.pack("!HII", 2, 20, 23)
+    parse = client.typed(b"P", name + sql.encode() + b"\0" + parameter_types)
+    sock.sendall(parse + client.typed(b"D", b"S" + name) + sync)
+    described = client.read_until_ready(sock)
+    assert [kind for kind, _ in described] == [b"1", b"t", b"T", b"Z"], described
+    assert described[1][1] == parameter_types, described
+    assert client.row_description_fields(described) == [
+        (b"k", input_oid, 1, 23, 4, -1, 0), (b"v", 0, 0, 20, 8, -1, 0)], described
+    for key, increment, result in [(1, 9000000000, 9000000011), (2, -9000000000, -8999999978)]:
+        arguments = (struct.pack("!HHH", 1, 1, 2) + struct.pack("!iqii", 8, increment, 4, key) +
+                     struct.pack("!HH", 1, 1))
+        bind = client.typed(b"B", b"\0" + name + arguments)
+        sock.sendall(bind + client.typed(b"D", b"P\0") + client.typed(b"E", b"\0" + bytes(4)) + sync)
+        executed = client.read_until_ready(sock)
+        assert [kind for kind, _ in executed] == [b"2", b"T", b"D", b"C", b"Z"], executed
+        assert client.row_description_fields(executed) == [
+            (b"k", input_oid, 1, 23, 4, -1, 1), (b"v", 0, 0, 20, 8, -1, 1)], executed
+        assert client.data_row_values(executed) == [[struct.pack("!i", key), struct.pack("!q", result)]], executed
+        assert executed[-2:] == [(b"C", b"MERGE 1\0"), (b"Z", b"I")], executed
+
+    check("CREATE ROLE merge_query_reader", tag="CREATE ROLE")
+    check("GRANT SELECT ON merge_query_target TO merge_query_reader", tag="GRANT")
+    check("GRANT UPDATE ON merge_query_target TO merge_query_reader", tag="GRANT")
+    check("ALTER TABLE merge_query_input ENABLE ROW LEVEL SECURITY", tag="ALTER TABLE")
+    check("CREATE POLICY merge_query_visible ON merge_query_input FOR SELECT TO merge_query_reader USING (id=2)",
+          tag="CREATE POLICY")
+    access = ("MERGE INTO merge_query_target AS t USING (SELECT id,units FROM merge_query_input) AS s "
+              "ON t.id=s.id WHEN MATCHED THEN UPDATE SET amount=s.units")
+    check("SET ROLE merge_query_reader", tag="SET")
+    check(access, state="42501")
+    check("RESET ROLE", tag="RESET")
+    check("GRANT SELECT(id) ON merge_query_input TO merge_query_reader", tag="GRANT")
+    check("SET ROLE merge_query_reader", tag="SET")
+    check("MERGE INTO merge_query_target AS t USING "
+          "(SELECT x.renamed FROM merge_query_input AS x(renamed)) AS s "
+          "ON t.id=s.renamed WHEN MATCHED THEN UPDATE SET label=t.label RETURNING t.id",
+          rows=[("2",)], names=("id",), types=(23,), tag="MERGE 1")
+    check("MERGE INTO merge_query_target AS t USING "
+          "(SELECT x.id FROM merge_query_input AS x(renamed,id)) AS s "
+          "ON true WHEN MATCHED THEN UPDATE SET amount=s.id", state="42501")
+    check("MERGE INTO merge_query_target AS t USING "
+          "(SELECT x.id FROM merge_query_input AS x WHERE x.units=22) AS s "
+          "ON t.id=s.id WHEN MATCHED THEN UPDATE SET label=t.label", state="42501")
+    check("RESET ROLE", tag="RESET")
+    check("GRANT SELECT ON merge_query_input TO merge_query_reader", tag="GRANT")
+    check("SET ROLE merge_query_reader", tag="SET")
+    check(access, tag="MERGE 1")
+    check("SELECT id,amount FROM merge_query_target WHERE id<=2",
+          rows=[("1", "9000000011"), ("2", "22")], names=("id", "amount"), types=(23, 20), tag="SELECT 2")
+    check("RESET ROLE", tag="RESET")
+
+
+def check_select_source_rejections(runner, client, sock):
+    check = checked_queries(runner, client, sock)
+    check("MERGE INTO merge_query_target AS t USING "
+          "(WITH RECURSIVE counter AS (SELECT 1 AS k UNION ALL SELECT k+1 FROM counter WHERE k<2) "
+          "SELECT k FROM counter) AS s ON t.id=s.k WHEN MATCHED THEN DELETE", state="0A000")
+    check("MERGE INTO merge_query_target AS t USING "
+          "(SELECT id AS k,SUM(units) AS v FROM merge_query_input GROUP BY id) AS s "
+          "ON t.id=s.k WHEN MATCHED THEN DELETE", state="0A000")
+    check("SELECT id FROM merge_query_target ORDER BY id",
+          rows=[("1",), ("2",), ("5",), ("6",), ("11",), ("12",)],
+          names=("id",), types=(23,), tag="SELECT 6")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -308,6 +448,8 @@ def main():
 
         check_values_source(runner, client, sock)
         check_integer_candidates(runner, client, sock)
+        check_select_source(runner, client, sock)
+        check_select_source_rejections(runner, client, sock)
         print("[MERGE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

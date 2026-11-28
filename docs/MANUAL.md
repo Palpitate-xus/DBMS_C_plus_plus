@@ -1528,6 +1528,19 @@ DELETE FROM events WHERE id = 7 RETURNING id;
 
 ### MERGE
 
+可以用查询挑出要合并的数据。例如，只处理已确认的入库单。
+
+```sql
+MERGE INTO inventory AS t
+USING (SELECT id, quantity FROM incoming_stock WHERE confirmed) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, quantity) VALUES (s.id, s.quantity)
+RETURNING t.id, s.quantity;
+```
+
+如果记录已经在手头，可以直接在命令里列出。
+
 ```sql
 MERGE INTO inventory AS inventory_row
 USING (VALUES (101, 4), (102, 9)) AS incoming(id, quantity)
@@ -1537,7 +1550,9 @@ WHEN NOT MATCHED THEN INSERT (id, quantity) VALUES (incoming.id, incoming.quanti
 RETURNING inventory_row.id, incoming.quantity;
 ```
 
-可以使用普通表、受支持的内连接或交叉连接，以及内联 `VALUES` 作为来源。每条记录按书写顺序检查 `WHEN`，执行第一条符合条件的分支。支持 `UPDATE`、`INSERT`、`DELETE`、`DO NOTHING` 和返回目标及来源列。插入分支需列出目标列名。一般子查询来源、外连接来源和 `RETURNING` 中的 `来源别名.*` 仍待支持。 [MERGE 测试](test-report.md#merge-values-20261127)
+每条记录按书写顺序检查 `WHEN`，执行第一条符合条件的分支。支持 `UPDATE`、`INSERT`、`DELETE`、`DO NOTHING` 和返回目标及来源列。插入分支需列出目标列名。 [MERGE 分支测试](test-report.md#merge-values-20261127)
+
+`USING` 可以直接接普通表、受支持的内连接或交叉连接，也可以接括号中的 `VALUES` 或 `SELECT`。已验证来源查询的筛选、排序、整数行数限制、左连接、只读 `WITH`、对全部筛选行的聚合及 `UNION ALL`。带 `GROUP BY`、`WITH RECURSIVE` 或写入型 `WITH` 的来源查询会报错。`RETURNING` 支持逐个写出来源列，`来源别名.*` 仍待支持。 [来源查询测试](test-report.md#merge-select-20261128)
 
 像示例这样按整数编号匹配时，数据库可以先按编号找出候选行，再检查完整的 `ON` 条件。 [匹配测试](test-report.md#merge-integer-candidates-20261127) · [性能报告](performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)
 

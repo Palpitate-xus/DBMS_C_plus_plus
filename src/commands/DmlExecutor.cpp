@@ -1676,24 +1676,24 @@ bool isStarProjection(const Expr* expr) {
     return literal && literal->value == "*";
 }
 
-bool supportsOrdinaryInsertJoinSource(const SelectStmt& select) {
+bool supportsDmlJoinSource(const SelectStmt& select) {
     const auto* source = select.fromClause.get();
     if (!source || !select.ctes.empty()) return false;
     if (source->type == FromItem::Type::Join)
         return QueryPlanner::supportsPreparedSourceSelectPlan(select);
     if (source->type != FromItem::Type::Subquery) return false;
     const auto* derived = dynamic_cast<const SelectStmt*>(source->subquery.get());
-    return derived && supportsOrdinaryInsertJoinSource(*derived) &&
+    return derived && supportsDmlJoinSource(*derived) &&
            QueryPlanner::supportsPreparedSourceSelectPlan(select);
 }
 
-OpPtr buildPreparedInsertJoinSource(const std::shared_ptr<PreparedQuery>& query,
+OpPtr buildPreparedDmlJoinSource(const std::shared_ptr<PreparedQuery>& query,
     SelectStmt* select, Session& session,
     const std::shared_ptr<PreparedQueryExecution>& execution);
 
 void checkPreparedDmlSources(const PreparedQuery& query, Session& session) {
     if (sessionIsAdmin(session)) return;
-    std::map<size_t, std::set<std::string>> referenced;
+    std::map<size_t, std::set<size_t>> referenced;
     const std::function<bool(const FromItem*, const FromItem*)> contains =
         [&](const FromItem* root, const FromItem* item) {
             return root && item && (root == item || contains(root->left.get(), item) || contains(root->right.get(), item));
@@ -1701,13 +1701,13 @@ void checkPreparedDmlSources(const PreparedQuery& query, Session& session) {
     const auto add = [&](const QueryColumnBinding& binding) {
         const auto& range = query.sourceRanges.at(binding.sourceOrdinal);
         if (binding.columnOrdinal >= range.columns.size())
-            throw DbError("XX000", "INSERT source lost its bound column descriptor");
+            throw DbError("XX000", "statement source lost its bound column descriptor");
         const auto& name = range.columns[binding.columnOrdinal].name;
-        if (!range.mergedUsing) referenced[range.ordinal].insert(name);
+        if (!range.mergedUsing) referenced[range.ordinal].insert(binding.columnOrdinal);
         else for (const auto& source : query.sourceRanges)
             if (source.owner == range.owner && !source.mergedUsing && contains(range.source, source.source))
-                for (const auto& column : source.columns)
-                    if (column.name == name) referenced[source.ordinal].insert(name);
+                for (size_t i = 0; i < source.columns.size(); ++i)
+                    if (source.columns[i].name == name) referenced[source.ordinal].insert(i);
     };
     std::function<void(const Expr*)> expression;
     const auto window = [&](const WindowDef& definition) {
@@ -1767,6 +1767,7 @@ void checkPreparedDmlSources(const PreparedQuery& query, Session& session) {
         for (const auto& group : select->groupByElems) for (const auto& item : group.exprs) expression(item.get());
         for (const auto& item : select->distinctOn) expression(item.get());
         for (const auto& item : select->orderBy) expression(item.expr.get());
+        expression(select->limitExpr.get()); expression(select->offsetExpr.get());
         for (const auto& definition : select->windowDefs) window(definition);
         from(select->fromClause.get(), select);
     }
@@ -1778,9 +1779,27 @@ void checkPreparedDmlSources(const PreparedQuery& query, Session& session) {
             ? range.relationName : range.relationSchema + "__" + range.relationName;
         if (!checkTablePrivilege(session, table, StorageEngine::TablePrivilege::Select))
             throw DbError("42501", "permission denied for statement source");
-        const auto& names = referenced[range.ordinal];
+        const auto& ordinals = referenced[range.ordinal];
+        if (ordinals.empty()) continue;
+        std::vector<PgAttributeRow> attributes;
+        // SQL aliases are visible names, while grants refer to original attributes.
+        if (*ordinals.begin() < range.source->columnAliases.size()) {
+            const auto& catalog = g_engine.catalogService().get(session.currentDB);
+            const auto relation = catalog.resolveRelationSnapshot(SQLParser::quoteIdentifier(range.relationName),
+                {range.relationSchema.empty() ? "public" : range.relationSchema});
+            if (!relation) throw DbError("42501", "cannot verify aliased statement source columns");
+            attributes = catalog.findAttributesByNum(relation->oid);
+            attributes.erase(std::remove_if(attributes.begin(), attributes.end(),
+                [](const PgAttributeRow& column) { return column.attisdropped; }), attributes.end());
+            if (attributes.size() != range.columns.size())
+                throw DbError("42501", "cannot verify aliased statement source columns");
+        }
+        std::vector<std::string> names;
+        names.reserve(ordinals.size());
+        for (const size_t ordinal : ordinals)
+            names.push_back(attributes.empty() ? range.columns[ordinal].name : attributes[ordinal].attname);
         if (!g_engine.hasColumnPermission(session.currentDB, table, effectiveSessionRole(session),
-                StorageEngine::TablePrivilege::Select, {names.begin(), names.end()}))
+                StorageEngine::TablePrivilege::Select, names))
             throw DbError("42501", "permission denied for statement source columns");
     }
 }
@@ -2164,8 +2183,8 @@ struct StructuredSourceRelation {
     TableSchema schema;
     std::vector<std::map<std::string, std::string>> rows;
     GeneratedRelationPtr generation;
-    QueryRowDescriptor valuesDescriptor;
-    PreparedQueryRows valuesRows;
+    std::optional<QueryRowDescriptor> queryDescriptor;
+    PreparedQueryRows queryRows;
 };
 
 using StructuredSourceCell = std::variant<const std::map<std::string, std::string>*,
@@ -2202,10 +2221,10 @@ bool validateStructuredExpression(
         const std::string& qualifier = ref->table;
         for (size_t i = 0; i < sources.size(); ++i) {
             const auto& source = sources[i];
-            if (source.valuesDescriptor.empty() ||
+            if (!source.queryDescriptor ||
                 (!qualifier.empty() && qualifier != source.qualifier)) continue;
-            for (size_t j = 0; j < source.valuesDescriptor.size(); ++j) {
-                const auto& output = source.valuesDescriptor[j];
+            for (size_t j = 0; j < source.queryDescriptor->size(); ++j) {
+                const auto& output = source.queryDescriptor->at(j);
                 if (output.name != column) continue;
                 if (ref->binding || (qualifier.empty() && findTableColumn(targetTable, column)))
                     throw DbError("42702", "column reference is ambiguous: " + column);
@@ -2357,12 +2376,12 @@ RowContext structuredRelationContext(
     addValues(targetValues, targetTable,
               {identifier(targetQualifier), unqualifiedRelationName(targetQualifier)}, true,targetPresent,targetGeneration,0);
     for (size_t i = 0; i < sources.size(); ++i) {
-        if (!sources[i].valuesDescriptor.empty()) {
+        if (const auto& descriptor = sources[i].queryDescriptor) {
             const auto* row = i < sourceRows.size()
                 ? std::get<const std::vector<ExprValue>*>(sourceRows[i]) : nullptr;
-            for (size_t j = 0; j < sources[i].valuesDescriptor.size(); ++j)
+            for (size_t j = 0; j < descriptor->size(); ++j)
                 context.setBoundColumn(4 + i, j, row ? row->at(j) :
-                    ExprValue(sources[i].valuesDescriptor[j].type, "", true));
+                    ExprValue(descriptor->at(j).type, "", true));
             continue;
         }
         const std::map<std::string,std::string> absent;
@@ -3717,8 +3736,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             }
         }
         const bool directJoin = select->fromClause && select->fromClause->type == FromItem::Type::Join;
-        auto plan = directJoin || supportsOrdinaryInsertJoinSource(*select)
-            ? buildPreparedInsertJoinSource(preparedInsert, const_cast<SelectStmt*>(select), s, insertExecution)
+        auto plan = directJoin || supportsDmlJoinSource(*select)
+            ? buildPreparedDmlJoinSource(preparedInsert, const_cast<SelectStmt*>(select), s, insertExecution)
             : QueryPlanner::buildPreparedQueryPlan(&g_engine, s.currentDB, preparedInsert, select, insertExecution->context());
         auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), descriptor);
         try {
@@ -5181,8 +5200,8 @@ static std::shared_ptr<const ReturningSourceBindings> mergeReturningBindings(
         if(!capture.occurrence)throw DbError("XX000","MERGE source lost its original syntax occurrence");
         for(const size_t i:capture.columns) {
             if(!bindings)bindings=std::make_shared<ReturningSourceBindings>();
-            if (!relation.valuesDescriptor.empty()) {
-                const auto& output = relation.valuesDescriptor[i];
+            if (relation.queryDescriptor) {
+                const auto& output = relation.queryDescriptor->at(i);
                 const QueryColumnBinding binding{0, 4 + source, i, output.type, false,
                                                  output.typeOid, output.typeMetadata};
                 for (const auto& key : {ReturningSourceKey{"", relation.qualifier, output.name},
@@ -5214,10 +5233,10 @@ static ReturningSourceCellsPtr mergeReturningSourceCells(
         const auto& binding=declared.second;const size_t source=binding.sourceOrdinal-4;
         const auto& captured=store.sources.at(source);
         const auto& relation = relations.at(source);
-        if (!relation.valuesDescriptor.empty()) {
+        if (relation.queryDescriptor) {
             if (published.insert({binding.sourceOrdinal, binding.columnOrdinal}).second) {
                 ExprValue value(binding.declaredType, "", true);
-                if (positions) value = relation.valuesRows.at(positions->at(source)).at(binding.columnOrdinal);
+                if (positions) value = relation.queryRows.at(positions->at(source)).at(binding.columnOrdinal);
                 result->push_back({binding, std::move(value), {}, positions != nullptr});
             }
             continue;
@@ -5288,9 +5307,9 @@ static std::optional<MergeIntegerColumn> mergeIntegerColumn(
         if (binding.scopeDepth || binding.mergedUsing || binding.sourceOrdinal < 4 ||
             binding.sourceOrdinal - 4 >= sources.size()) return {};
         const size_t source = binding.sourceOrdinal - 4;
-        const auto& descriptor = sources[source].valuesDescriptor;
-        if (binding.columnOrdinal >= descriptor.size()) return {};
-        const auto& output = descriptor[binding.columnOrdinal];
+        const auto& descriptor = sources[source].queryDescriptor;
+        if (!descriptor || binding.columnOrdinal >= descriptor->size()) return {};
+        const auto& output = descriptor->at(binding.columnOrdinal);
         const unsigned bits = mergeIntegerBits(output.type);
         const auto oid = bits == 16 ? 21U : bits == 32 ? 23U : 20U;
         if (!bits || output.name != ref->column || output.typeOid != oid || binding.typeOid != oid)
@@ -5321,7 +5340,7 @@ static std::optional<MergeIntegerColumn> mergeIntegerColumn(
     };
     if (!find(target, targetQualifier, {})) return {};
     for (size_t i = 0; i < sources.size(); ++i) {
-        if (sources[i].valuesDescriptor.empty() && !find(sources[i].schema, sources[i].qualifier, i))
+        if (!sources[i].queryDescriptor && !find(sources[i].schema, sources[i].qualifier, i))
             return {};
     }
     if (!found || found->dataName != ref->column || found->isArray ||
@@ -5464,28 +5483,35 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     if(!returningReferences.empty())returningStore=std::make_unique<MergeReturningSourceStore>(returningReferences);
     std::vector<StructuredSourceRelation> sources;
     std::vector<Expr*> sourceJoinPredicates;
-    std::shared_ptr<PreparedQuery> valuesQuery;
-    if (stmt.source->type == FromItem::Type::Subquery && stmt.source->subquery &&
-        stmt.source->subquery->command == SqlCommand::Values) {
-        valuesQuery = std::make_shared<PreparedQuery>(
-            g_engine.prepareBoundQuery(s.currentDB, stmt.source->subquerySql));
-        checkPreparedDmlSources(*valuesQuery, s);
+    std::shared_ptr<PreparedQuery> sourceQuery;
+    if (stmt.source->type == FromItem::Type::Subquery &&
+        dynamic_cast<const SelectStmt*>(stmt.source->subquery.get())) {
+        sourceQuery = std::make_shared<PreparedQuery>(
+            g_engine.prepareBoundQuery(s.currentDB, stmt.source->subquerySql, {}, true));
+        for (const auto& [statement, output] : sourceQuery->statementOutputs) {
+            const auto* select = dynamic_cast<const SelectStmt*>(statement);
+            if (!select) return unsupported("source query cannot contain data-modifying WITH queries");
+            if (std::any_of(select->ctes.begin(), select->ctes.end(),
+                            [](const auto& cte) { return cte.recursive; }))
+                return unsupported("source query cannot contain WITH RECURSIVE");
+        }
+        checkPreparedDmlSources(*sourceQuery, s);
         auto& source = sources.emplace_back();
         source.qualifier = identifier(stmt.source->alias);
         if (!source.qualifier.empty() && source.qualifier == targetQualifier)
             throw DbError("42712", "table name specified more than once: " + source.qualifier);
-        source.valuesDescriptor = valuesQuery->output;
-        if (stmt.source->columnAliases.size() > source.valuesDescriptor.size())
-            throw DbError("42P10", "VALUES has fewer columns than column aliases");
+        auto& descriptor = source.queryDescriptor.emplace(sourceQuery->output);
+        if (stmt.source->columnAliases.size() > descriptor.size())
+            throw DbError("42P10", "MERGE source has fewer columns than column aliases");
         for (size_t i = 0; i < stmt.source->columnAliases.size(); ++i)
-            source.valuesDescriptor[i].name = identifier(stmt.source->columnAliases[i]);
-        for (size_t i = 0; returningStore && i < source.valuesDescriptor.size(); ++i) {
-            const auto& output = source.valuesDescriptor[i];
+            descriptor[i].name = identifier(stmt.source->columnAliases[i]);
+        for (size_t i = 0; returningStore && i < descriptor.size(); ++i) {
+            const auto& output = descriptor[i];
             const bool unqualified = returningReferences.count({"", "", output.name}) != 0;
             if (unqualified && findTableColumn(targetSchema, output.name))
                 throw DbError("42702", "column reference is ambiguous: " + output.name);
             if (unqualified || returningReferences.count({"", source.qualifier, output.name})) {
-                if (std::count_if(source.valuesDescriptor.begin(), source.valuesDescriptor.end(),
+                if (std::count_if(descriptor.begin(), descriptor.end(),
                     [&](const auto& other) { return output.name == other.name; }) > 1)
                     throw DbError("42702", "column reference is ambiguous: " + output.name);
                 auto& capture = returningStore->sources[0];
@@ -5498,7 +5524,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             sources, sourceJoinPredicates, returningStore.get());
         if (status == StructuredRelationResult::Error) return true;
         if (status != StructuredRelationResult::Success || sources.empty())
-            return unsupported("source must be a table, an INNER/CROSS table join, or VALUES");
+            return unsupported("source must be a table, an INNER/CROSS table join, or a SELECT/VALUES query");
     }
 
     // A JOIN inside USING is a source expression, not a lateral reference to
@@ -5530,19 +5556,17 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                     if (returningSourceBindings) tuplePositions.pop_back();
                 }
             };
-            if (sources[index].valuesDescriptor.empty()) visitRows(sources[index].rows);
-            else visitRows(sources[index].valuesRows);
+            if (sources[index].queryDescriptor) visitRows(sources[index].queryRows);
+            else visitRows(sources[index].rows);
             return;
         }
-        const std::map<std::string, std::string> emptyTarget;
-        const RowContext context = structuredRelationContext(
-            emptyTarget, noTargetSchema, "", sources, sourceTuple,s.currentDB,false);
-        ExprEvaluator evaluator;
-        evaluator.setCurrentDB(s.currentDB);
-        for (Expr* predicate : sourceJoinPredicates) {
-            if (!structuredPredicateMatches(predicate, context, evaluator,
-                                            evaluationFailed)) {
-                return;
+        if (!sourceJoinPredicates.empty()) {
+            const RowContext context = structuredRelationContext(
+                {}, noTargetSchema, "", sources, sourceTuple, s.currentDB, false);
+            ExprEvaluator evaluator;
+            evaluator.setCurrentDB(s.currentDB);
+            for (Expr* predicate : sourceJoinPredicates) {
+                if (!structuredPredicateMatches(predicate, context, evaluator, evaluationFailed)) return;
             }
         }
         sourceRows.push_back(sourceTuple);if(returningSourceBindings)sourcePositions.push_back(tuplePositions);
@@ -5710,11 +5734,14 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
     }
 
-    if (valuesQuery) {
-        const auto* source = valuesQuery->ast.get();
-        auto plan = QueryPlanner::buildPreparedQueryPlan(&g_engine, s.currentDB, valuesQuery, source);
-        auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), valuesQuery->output);
-        auto& rows = sources.front().valuesRows;
+    if (sourceQuery) {
+        const auto* source = dynamic_cast<const SelectStmt*>(sourceQuery->ast.get());
+        auto plan = source && supportsDmlJoinSource(*source)
+            ? buildPreparedDmlJoinSource(sourceQuery, const_cast<SelectStmt*>(source), s,
+                std::make_shared<PreparedQueryExecution>(sourceQuery, &g_engine, s.currentDB))
+            : QueryPlanner::buildPreparedQueryPlan(&g_engine, s.currentDB, sourceQuery, sourceQuery->ast.get());
+        auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), sourceQuery->output);
+        auto& rows = sources.front().queryRows;
         std::vector<ExprValue> row;
         while (cursor->next(row)) rows.push_back(std::move(row));
         cursor->close();
@@ -6564,7 +6591,7 @@ private:
             if(item->type==dbms::FromItem::Type::Subquery) {
                 auto* select=dynamic_cast<dbms::SelectStmt*>(item->subquery.get());
                 if(!select)throw dbms::DbError("0A000","mutation derived source requires a SELECT/VALUES plan");
-                auto plan = insertOwner && supportsOrdinaryInsertJoinSource(*select)
+                auto plan = insertOwner && supportsDmlJoinSource(*select)
                     ? insertSelectPlan(insertOwner, select, outer)
                     : QueryPlanner::buildPreparedQueryPlan(&g_engine, session_.currentDB, query_, select, outer);
                 cursor = QueryPlanner::makePreparedCursor(std::move(plan), query_->statementOutputs.at(select));
@@ -6808,7 +6835,7 @@ private:
     }
 };
 
-OpPtr buildPreparedInsertJoinSource(const std::shared_ptr<PreparedQuery>& query,
+OpPtr buildPreparedDmlJoinSource(const std::shared_ptr<PreparedQuery>& query,
     SelectStmt* select, Session& session,
     const std::shared_ptr<PreparedQueryExecution>& execution) {
     auto owner = std::make_shared<NativeBoundDmlSources>(session, query);

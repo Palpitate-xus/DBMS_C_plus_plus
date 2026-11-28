@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 use the result of SELECT as a MERGE source",
+      "gap_ids": ["DML-04", "DML-05", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/merge_returning_source_owning_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Compare filtered, sorted, left-joined, and read-only WITH and UNION ALL sources, bind and describe, column grants and row policies in PostgreSQL 18.6.",
+        "Reject unsupported recursive and modifying sources before target effects, and verify savepoint rollback and recovery on ext4 and tmpfs with old and new readers.",
+        "Measure complete requests for prefilled and filtered sources at three sizes, checking returned and persisted rows in every build."
+      ]
+    },
+
+    {
       "issue": "2026-11-27 prefilter MERGE candidate rows using exact signed integer keys",
       "gap_ids": ["DML-04"],
       "status": "partial",

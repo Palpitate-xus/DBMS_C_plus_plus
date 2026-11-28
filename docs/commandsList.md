@@ -565,20 +565,22 @@ DELETE FROM logs USING users WHERE logs.user_id = users.id AND users.status = 0;
 
 ### MERGE INTO
 
-**语法**
+**常见写法**
 ```sql
-MERGE INTO target_table USING source_table ON condition
+MERGE INTO target_table USING (SELECT ...) AS source ON condition
 WHEN MATCHED THEN UPDATE SET column = value [, ...]
 WHEN NOT MATCHED THEN INSERT (column1, ...) VALUES (value1, ...)
 ```
 
-**说明** 将源表数据合并到目标表：匹配则 UPDATE，不匹配则 INSERT。当前 typed executor 支持单源表、一个 MATCHED 分支和一个 NOT MATCHED 分支，以及 `DO NOTHING`；多 WHEN、BY SOURCE/BY TARGET、DELETE、复杂 source query 和 RETURNING 会明确拒绝。
+来源可以是普通表、受支持的连接、`VALUES` 或 `SELECT`。可以按顺序写多条 `WHEN`，在第一次满足条件时更新、插入、删除或跳过该行。`RETURNING` 可以取回目标及来源的列。 [用法与限制](MANUAL.md#merge)
 
 **示例**
 ```sql
-MERGE INTO users USING temp_users ON users.id = temp_users.id
-WHEN MATCHED THEN UPDATE SET name = temp_users.name, email = temp_users.email
-WHEN NOT MATCHED THEN INSERT (id, name, email) VALUES (temp_users.id, temp_users.name, temp_users.email);
+MERGE INTO users AS t
+USING (SELECT id, name, email FROM temp_users WHERE email IS NOT NULL) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET name = s.name, email = s.email
+WHEN NOT MATCHED THEN INSERT (id, name, email) VALUES (s.id, s.name, s.email);
 ```
 
 ---

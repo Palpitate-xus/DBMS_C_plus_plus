@@ -4,6 +4,29 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-select-cost-20261128"></a>
+## 2026-11-28 · 用查询准备合并的数据
+
+前一版 `f822e997` 和新版均以 GCC 13.3、C++17 `-O2` 构建。五个对照实例各使用独立的 tmpfs 数据目录，服务端和客户端固定在 Xeon E5-2678 v3 的逻辑处理器 16。PostgreSQL 18.6 保持 `fsync=on` 和 `synchronous_commit=on`。预热一轮后轮换实例顺序测八轮，从发送命令到收到 ReadyForQuery 计时。建表和预填数据另行完成。
+
+目标表 `merge_dest(id int PRIMARY KEY,n int)` 有 `T` 行，`id` 从 0 到 `T-1`，`n` 初始为零。为 `i=0..S-1` 生成 `k=floor(i*T/S)` 和 `units=(i*7)%19+1`。预填表 `merge_input(k int PRIMARY KEY,delta int)` 写入 `S` 行 `(k,units*2)`，直接用 `USING merge_input AS s`。查询对照创建 `merge_input(id int PRIMARY KEY,units int,keep boolean)` 并写入 `2*S` 行，每组是 `(k,units,true)` 和 `(k+1,units,false)`。从这个表使用下列命令。每轮核对返回行和 `MERGE S` 回执，最后按主键核对目标表所有行。
+
+```sql
+MERGE INTO merge_dest AS t
+USING (SELECT id AS k, units*2 AS delta FROM merge_input WHERE keep) AS s
+ON t.id=s.k
+WHEN MATCHED THEN UPDATE SET n=t.n+s.delta
+RETURNING t.id,t.n;
+```
+
+| 目标行 / 合并行 | 前一版预填表 | 新版预填表 | 新版查询 | PostgreSQL 预填表 | PostgreSQL 查询 |
+|---|---:|---:|---:|---:|---:|
+| 64 / 8 | 15.576 / 16.514 / 18.726 | 15.158 / 16.825 / 19.521 | 16.589 / 17.860 / 19.978 | 0.552 / 0.578 / 0.608 | 0.421 / 0.466 / 0.627 |
+| 256 / 32 | 39.970 / 46.218 / 52.024 | 38.762 / 46.184 / 51.256 | 42.097 / 47.869 / 52.573 | 0.772 / 0.812 / 0.944 | 0.669 / 0.689 / 0.802 |
+| 1,024 / 128 | 153.378 / 186.102 / 218.963 | 149.231 / 182.735 / 217.293 | 160.265 / 187.982 / 223.221 | 1.753 / 1.811 / 2.442 | 1.623 / 1.782 / 2.311 |
+
+单位为毫秒，依次是最快、中位数和最慢。新版读取预填表与前一版的中位数差在 2% 以内。新版现查来源的中位数比新版预填表高约 2.9% 至 6.2%，各组样本范围有重叠。同一查询写法下，新版中位耗时约为 PostgreSQL 的 38、69 和 105 倍。 [功能与恢复测试](test-report.md#merge-select-20261128)
+
 <a id="merge-integer-candidate-cost-20261127"></a>
 ## 2026-11-27 · MERGE 按整数键查找候选记录
 
