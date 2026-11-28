@@ -15584,7 +15584,7 @@ static bool indexExpressionMayReadVirtual(const std::string& source,const TableS
         if(!node || reads)return;
         if(node->preparedSubquery){reads=true;return;}
         if(const auto* column=dynamic_cast<const ColumnRefExpr*>(node)) {
-            if(column->column=="*"){reads=true;return;}
+            if(column->isWildcard){reads=true;return;}
             bool found=false;
             for(size_t i=0;i<table.len();++i)if(table.cols[i].dataName==column->column) {
                 found=true;reads=reads||table.cols[i].generatedKind=='v';
@@ -47965,7 +47965,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
             const auto* starLiteral = dynamic_cast<const LiteralExpr*>(target);
             const auto* starReference = dynamic_cast<const ColumnRefExpr*>(target);
             const bool wildcard = (starLiteral && starLiteral->value == "*") ||
-                (starReference && starReference->column == "*");
+                (starReference && starReference->isWildcard);
             std::string wildcardColumn;
             if (wildcard) {
                 const TableSchema* expandedSchema = &innerSchema;
@@ -67237,7 +67237,7 @@ PlPgsqlQueryResult StorageEngine::plpgsqlQueryNative(
         for (auto& item : select->selectList) {
             const auto* column = dynamic_cast<const ColumnRefExpr*>(item.expr.get());
             const bool star = item.expr && (item.expr->type == ExprType::A_Star ||
-                (column && column->column == "*"));
+                (column && column->isWildcard));
             if (star) {
                 if (!item.alias.empty()) return fail("42601", "star cannot have an alias");
                 if (!select->fromClause) return fail("42601", "SELECT * requires a relation");

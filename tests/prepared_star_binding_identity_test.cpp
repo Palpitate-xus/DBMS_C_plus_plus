@@ -44,5 +44,18 @@ int main() {
     assert(result.structuredRows[1][1] == "NULL" && result.structuredRows[2][1].empty());
     assert(reads == 4 && closes == 1 && !owner.inTransaction());
     assert(select->selectList.size() == 1 && select->selectList.front().expr.get() == original);
+    metadata.relation = [](const std::string&) {
+        return QueryRelationMetadata{"public","marks",{{"id","integer"},{"*","text"}}, {}};
+    };
+    auto mixed = std::make_shared<PreparedQuery>(prepareQuery(
+        "SELECT m.*, m.\"*\" AS mark, m.id*2 AS twice FROM marks m", {}, metadata));
+    const auto* mixedSelect = static_cast<const SelectStmt*>(mixed->ast.get());
+    const auto& bindings = mixed->projectionBindings.at(mixedSelect);
+    assert(bindings.size() == 4 && mixed->output.size() == 4);
+    assert(bindings[0].expression == bindings[1].expression);
+    assert(bindings[1].expression != bindings[2].expression);
+    assert(bindings[0].column->columnOrdinal == 0 && bindings[1].column->columnOrdinal == 1);
+    assert(mixed->output[2].name == "mark" && mixed->output[2].type == "text");
+
     std::cout << "[PREPARED STAR BINDING IDENTITY] passed\n";
 }

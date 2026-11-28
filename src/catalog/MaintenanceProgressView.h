@@ -86,7 +86,7 @@ inline std::vector<Projection> projection(const SelectStmt& select, Kind kind,
             (!column->schema.empty() && (column->schema != "pg_catalog" ||
                                          !select.fromClause->alias.empty())))
             throw DbError("42P01", "missing FROM-clause entry");
-        if (column->column == "*") {
+        if (column->isWildcard) {
             for (size_t i = 0; i < descriptor.size(); ++i) result.push_back({i, descriptor[i].first});
             continue;
         }

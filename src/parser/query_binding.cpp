@@ -810,7 +810,7 @@ public:
         }
         case ExprType::ColumnRef: {
             auto* column = static_cast<ColumnRefExpr*>(node.get());
-            if (column->column == "*") return "record";
+            if (column->isWildcard) return "record";
             if (setOrderScope) {
                 if (!column->table.empty() || !column->schema.empty())
                     throw DbError("42P01", "set ORDER BY has no branch FROM namespace");
@@ -2317,7 +2317,7 @@ public:
                     }
                 continue;
             }
-            if (const auto* star = dynamic_cast<ColumnRefExpr*>(item.expr.get()); star && star->column == "*") {
+            if (const auto* star = dynamic_cast<ColumnRefExpr*>(item.expr.get()); star && star->isWildcard) {
                 bool found = false;
                 if (!scopes.empty()) for (const auto& range : scopes.front()) {
                     if (!rangeMatches(*star, range)) continue;
@@ -3589,7 +3589,7 @@ public:
             const auto* literal=dynamic_cast<const LiteralExpr*>(item.expr.get());
             const auto* star=dynamic_cast<const ColumnRefExpr*>(item.expr.get());
             const bool bare=literal && literal->value=="*";
-            if(bare || (star && star->column=="*")) {
+            if(bare || (star && star->isWildcard)) {
                 for(const auto& range:scope) {
                     if(!bare && !rangeMatches(*star,range))continue;
                     for(size_t i=0;i<range.columns.size();++i) {
@@ -3810,13 +3810,13 @@ class ReturningNamespaceBinder {
         for(const auto& range:scope) {
             if(!matches(value,range))continue;
             table=true;
-            if(value.column=="*"){++count;continue;}
+            if(value.isWildcard){++count;continue;}
             for(const auto& column:range.columns)
                 if(column==value.column && (!value.table.empty() || !value.schema.empty() || !range.hidden.count(column)))++count;
         }
         if(count==1)return;
-        if(count>1 && value.column!="*")throw DbError("42702","RETURNING column reference is ambiguous");
-        if(count && value.column=="*")return;
+        if(count>1 && !value.isWildcard)throw DbError("42702","RETURNING column reference is ambiguous");
+        if(count && value.isWildcard)return;
         if(!table && (!value.table.empty() || !value.schema.empty()))
             throw DbError("42P01","missing FROM-clause entry for table \""+value.table+"\"");
         throw DbError("42703","column \""+value.column+"\" does not exist");
@@ -3867,7 +3867,7 @@ class ReturningNamespaceBinder {
             const auto* literal=dynamic_cast<const LiteralExpr*>(item.expr.get());
             const auto* column=dynamic_cast<const ColumnRefExpr*>(item.expr.get());
             const bool bare=literal && literal->value=="*";
-            if(bare || (column && column->column=="*")) {
+            if(bare || (column && column->isWildcard)) {
                 for(const auto& range:scope) {
                     if(!bare && !matches(*column,range))continue;
                     for(const auto& name:range.columns)if(!bare || !range.hidden.count(name))result.push_back(name);

@@ -9272,6 +9272,35 @@ struct SingleSourceRange {
     }
 };
 
+// The execution adapter consumes explicit targets in SQL order. Use the
+// original syntax for star identity and scope, before alias normalization.
+static void expandTableProjectionStars(string& columns, const vector<dbms::SelectItem>& items,
+                                       const SingleSourceRange& range, const TableSchema& schema) {
+    vector<string> targets;
+    string fields;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto* value = items[i].expr.get();
+        const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(value);
+        const auto* reference = dynamic_cast<const dbms::ColumnRefExpr*>(value);
+        if (!(literal && literal->value == "*") && !(reference && reference->isWildcard)) continue;
+        if (reference && !range.contains(*reference))
+            throw dbms::DbError("42P01", "missing FROM-clause entry for star qualifier");
+        if (targets.empty()) {
+            targets = splitSelectColumns(columns);
+            if (targets.size() != items.size()) return;
+            vector<string> names;
+            for (size_t j = 0; j < schema.len(); ++j)
+                names.push_back(dbms::SQLParser::quoteIdentifier(schema.cols[j].dataName));
+            fields = joinStrings(names, ", ");
+        }
+        targets[i] = fields;
+    }
+    if (!targets.empty()) {
+        targets.erase(remove(targets.begin(), targets.end(), string{}), targets.end());
+        columns = joinStrings(targets, ", ");
+    }
+}
+
 static bool validateFromlessColumnBindings(const string& expression,
                                            string& error, string& sqlState,
                                            const SingleSourceRange* source = nullptr,
@@ -15870,7 +15899,7 @@ static std::string rewriteLateralOuterFrame(
             switch (node->type) {
                 case dbms::ExprType::ColumnRef: {
                     const auto* ref = static_cast<const dbms::ColumnRefExpr*>(node);
-                    if (ref->column == "*") return;
+                    if (ref->isWildcard) return;
                     std::vector<std::string> path;
                     if (!ref->schema.empty()) path.push_back(ref->schema);
                     if (!ref->table.empty()) path.push_back(ref->table);
@@ -20089,7 +20118,7 @@ static bool executePgStatActivityQuery(const string& rawSql,
     for (const auto& item : select->selectList) {
         const auto* column =
             dynamic_cast<const dbms::ColumnRefExpr*>(item.expr.get());
-        if (!column || column->column == "*")
+        if (!column || column->isWildcard)
             throw dbms::DbError(
                 "0A000", "SELECT * requires the complete pg_stat_activity schema");
         validate(item.expr.get());
@@ -20255,7 +20284,7 @@ static bool executePgTypeQuery(const string& rawSql, const Session& session) {
         const auto* column=dynamic_cast<const dbms::ColumnRefExpr*>(item.expr.get());
         const auto* literal=dynamic_cast<const dbms::LiteralExpr*>(item.expr.get());
         if((item.expr && item.expr->type==dbms::ExprType::A_Star) ||
-           (column && column->column=="*") || (literal && literal->value=="*"))
+           (column && column->isWildcard) || (literal && literal->value=="*"))
             throw dbms::DbError("0A000","SELECT * requires the complete pg_type schema");
     }
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
@@ -20322,7 +20351,7 @@ static bool executePgDatabaseQuery(const string& rawSql,
                column->schema == "pg_catalog")));
         if (!validQualifier)
             throw dbms::DbError("42P01", "missing FROM-clause entry");
-        if (column->column == "*" && countArgument) return;
+        if (column->isWildcard && countArgument) return;
         if (column->column == "datname" || column->column == "encoding") return;
         if (kPg18DatabaseColumns.count(column->column)) {
             throw dbms::DbError(
@@ -20393,7 +20422,7 @@ static bool executePgDatabaseQuery(const string& rawSql,
     for (const auto& item : select->selectList) {
         if (const auto* column =
                 dynamic_cast<const dbms::ColumnRefExpr*>(item.expr.get());
-            (column && column->column == "*") ||
+            (column && column->isWildcard) ||
                 item.expr->toString() == "*") {
             throw dbms::DbError(
                 "0A000", "SELECT * requires the complete pg_database schema");
@@ -20454,7 +20483,7 @@ static bool executePgDatabaseQuery(const string& rawSql,
                 call->args[0].get());
             size_t count = 0;
             for (const auto& input : inputs) {
-                if ((star && star->column == "*") ||
+                if ((star && star->isWildcard) ||
                     !evaluator.eval(call->args[0].get(), input).isNull) {
                     ++count;
                 }
@@ -20944,7 +20973,7 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
             const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(target.expr.get());
             const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(target.expr.get());
             if ((target.expr && target.expr->type == dbms::ExprType::A_Star) ||
-                (literal && literal->value == "*") || (column && column->column == "*"))
+                (literal && literal->value == "*") || (column && column->isWildcard))
                 used.insert(sourceColumns.begin(), sourceColumns.end());
         }
         if (!used.empty() && !g_engine.hasColumnPermission(session.currentDB, physical,
@@ -20981,7 +21010,7 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
             const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(expression);
             const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(expression);
             if (expression && (expression->type == dbms::ExprType::A_Star ||
-                (column && column->column == "*") || (literal && literal->value == "*"))) continue;
+                (column && column->isWildcard) || (literal && literal->value == "*"))) continue;
             types[i] = dbms::ExprHelper::inferParsedResultType(expression, {}, session.currentDB, &g_engine);
         }
     }
@@ -21275,7 +21304,7 @@ class PreparedWithDmlRuntime {
             const auto* literal=dynamic_cast<const dbms::LiteralExpr*>(target.expr.get());
             const auto* column=dynamic_cast<const dbms::ColumnRefExpr*>(target.expr.get());
             if ((target.expr && target.expr->type==dbms::ExprType::A_Star) ||
-                (literal && literal->value=="*") || (column && column->column=="*"))
+                (literal && literal->value=="*") || (column && column->isWildcard))
                 for(size_t i=0;i<source.columns.size();++i) ordinals.insert(i);
         }
         if (ordinals.empty()) return {};
@@ -27578,7 +27607,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                                 "0A000", "FETCH WITH TIES currently requires "
                                          "plain-column projections");
                         }
-                        if (column->column == "*") {
+                        if (column->isWildcard) {
                             wildcard = true;
                             continue;
                         }
@@ -28997,18 +29026,20 @@ static bool executeInternal(const string& rawSql, Session& s,
         if (suppliedParameterCount)
             (void)prepareRuntimeValueDeclaration(s, effectiveRawSql);
 
+        dbms::SQLParser selectParser;
+        const auto selectSyntax = selectParser.parseForBinding(effectiveRawSql);
+        const auto* originalSelect = selectSyntax.isValid()
+            ? dynamic_cast<const dbms::SelectStmt*>(selectSyntax.stmt.get()) : nullptr;
         shared_ptr<dbms::PreparedQuery> duplicateOrderAliasQuery;
         {
-            dbms::SQLParser parser;
-            const auto parsed=parser.parseForBinding(effectiveRawSql);
-            const auto* select=dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get());
+            const auto* select = originalSelect;
             bool candidate=false;
             if(select && select->setOp==dbms::SetOp::None && !select->orderBy.empty()) {
                 map<string,size_t> labels;size_t stars=0;
                 for(const auto& target:select->selectList) {
                     string label="?column?";
                     const auto* column=dynamic_cast<const dbms::ColumnRefExpr*>(target.expr.get());
-                    if(target.expr->type==dbms::ExprType::A_Star || (column && column->column=="*")){++stars;continue;}
+                    if(target.expr->type==dbms::ExprType::A_Star || (column && column->isWildcard)){++stars;continue;}
                     if(!target.alias.empty()) {
                         dbms::CatalogManager::QualifiedName alias;
                         if(!dbms::CatalogManager::parseQualifiedName(target.alias,alias,true))continue;
@@ -29049,13 +29080,11 @@ static bool executeInternal(const string& rawSql, Session& s,
         // DEFAULT as an ordinary string. Preserve the original source and
         // declaration priority; quoted/qualified columns are not DEFAULT.
         {
-            dbms::SQLParser parser;
-            const auto parsed=parser.parseForBinding(effectiveRawSql);
-            if(requiresParsedValueBinding(parsed.stmt.get()) ||
-               requiresParsedValueBinding(parsed.stmt.get(),false,true)) {
+            if(requiresParsedValueBinding(selectSyntax.stmt.get()) ||
+               requiresParsedValueBinding(selectSyntax.stmt.get(),false,true)) {
                 auto query=make_shared<dbms::PreparedQuery>(prepareRuntimeValueDeclaration(s, effectiveRawSql));
                 validateWindowQueryPlacements(query->ast.get());
-                if(requiresParsedValueBinding(parsed.stmt.get(),true)) {
+                if(requiresParsedValueBinding(selectSyntax.stmt.get(),true)) {
                     // Some legacy CAST/text receivers can return an empty
                     // source without opening a native plan. Run the same pure
                     // constant planner first; never execute a source/provider
@@ -29092,10 +29121,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         // Whole-query analysis must reject invalid input before a source,
         // volatile target, CTE or an empty group can hide the error.
         {
-            dbms::SQLParser parser;
-            const auto probe = parser.parseForBinding(effectiveRawSql);
-            const auto* select = probe.isValid()
-                ? dynamic_cast<const dbms::SelectStmt*>(probe.stmt.get()) : nullptr;
+            const auto* select = originalSelect;
             if (select && select->having) {
                 auto query = make_shared<dbms::PreparedQuery>(
                     prepareRuntimeValueDeclaration(s, effectiveRawSql));
@@ -32484,7 +32510,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                         ? dynamic_cast<const dbms::SelectStmt*>(starParsed.stmt.get()) : nullptr;
                     const auto* star = starSelect && starSelect->selectList.size() == 1
                         ? dynamic_cast<const dbms::ColumnRefExpr*>(starSelect->selectList[0].expr.get()) : nullptr;
-                    if (expression == "*" || (star && star->column == "*")) {
+                    if (expression == "*" || (star && star->isWildcard)) {
                         if (!outputName.empty())
                             throw dbms::DbError("42601", "JOIN star expansion cannot have a column alias");
                         if (star && !star->schema.empty())
@@ -34393,8 +34419,6 @@ static bool executeInternal(const string& rawSql, Session& s,
         }
         if (queryDb != "pg_catalog" && queryDb != "information_schema" &&
             !isTempTable(s, tnameOrig) && !checkTablePermission(s, tname, dbms::StorageEngine::TablePrivilege::Select)) return true;
-        if (queryDb != "pg_catalog" && queryDb != "information_schema" &&
-            !isTempTable(s, tnameOrig) && !checkSelectColumnPermission(s, tname, columns)) return true;
 
         TableSchema tbl = g_engine.getTableSchema(queryDb, tname);
         // Decode the raw FROM tokens exactly once. Expr column components
@@ -34428,6 +34452,12 @@ static bool executeInternal(const string& rawSql, Session& s,
                 }
             }
         }
+        if (originalSelect && originalSelect->fromClause &&
+            originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
+            columns != "*" && columns.find('*') != string::npos)
+            expandTableProjectionStars(columns, originalSelect->selectList, sourceRange, tbl);
+        if (queryDb != "pg_catalog" && queryDb != "information_schema" &&
+            !isTempTable(s, tnameOrig) && !checkSelectColumnPermission(s, tname, columns)) return true;
         set<string> visibleColumns;
         for (size_t i = 0; i < tbl.len(); ++i) {
             visibleColumns.insert(tbl.cols[i].dataName);

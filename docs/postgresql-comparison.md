@@ -2,11 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 表星号与计算列
+
+PostgreSQL 在分析查询时将星号展开为当前可见的源列。SQLite 也逐项替换结果列表里的 `*` 和 `表名.*`。DuckDB 同样支持按表名选取所有列，还提供从星号结果中排除或替换列的语法。本库这次实现了普通表和计算列混排，保留列的位置、重复项和引用的表别名。[PostgreSQL 结果列](https://www.postgresql.org/docs/18/queries-select-lists.html) · [SQLite SELECT](https://www.sqlite.org/lang_select.html) · [DuckDB 星号表达式](https://duckdb.org/docs/stable/sql/expressions/star) · [本库用法与限制](test-report.md#table-star-20261128)
+
 ## 2026-11-28 · 小数列怎样告诉客户端要保留几位
 
 PostgreSQL 在每个结果列的描述中发送类型及其附加信息，`numeric(5,2)` 的总位数和小数位数都能从中取得。DuckDB 也允许在 `DECIMAL` 中声明这两个数。SQLite 的普通表使用类型亲和性，按声明选取存储类型时忽略类型名括号里的数字。本库依据查询中的实际转换和输出列位置生成这项信息。[PostgreSQL 列说明](https://www.postgresql.org/docs/18/protocol-message-formats.html#PROTOCOL-MESSAGE-FORMATS-ROWDESCRIPTION) · [PostgreSQL 数值类型](https://www.postgresql.org/docs/18/datatype-numeric.html) · [DuckDB 数值类型](https://duckdb.org/docs/2.0/sql/data_types/numeric) · [SQLite 类型](https://sqlite.org/datatype3.html#determination_of_column_affinity)
 
-文本和二进制查询现在能读到同样的精度。混合 `t.*` 和计算列时还存在执行差异。 [测试报告](test-report.md#table-cast-20261128) · [性能报告](performance-report-2026-10-30.md#table-cast-cost-20261128)
+文本和二进制查询现在能读到同样的精度。当时混合 `t.*` 和计算列的三组差异已在后续复测中对齐。 [测试报告](test-report.md#table-cast-20261128) · [性能报告](performance-report-2026-10-30.md#table-cast-cost-20261128)
 
 ## 2026-11-28 · 查询怎样确定参数和结果类型
 

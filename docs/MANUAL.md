@@ -1801,6 +1801,19 @@ ORDER BY name;
 
 `"C"` 和 `pg_catalog."C"` 指向同一条规则。对应列如果显式指定了不同规则，查询会报错。对于从表列继承的不同规则，`UNION ALL` 可以直接返回记录。如果还要排序，可以先为对应列指定一致的规则。 [测试范围](test-report.md#set-collation-20261128)
 
+<a id="table-star-results"></a>
+### 一次查询返回表中的所有列和计算结果
+
+假设 `orders` 表依次有 `id` 和 `amount` 两列。下面的查询返回三列，依次是订单编号、原金额和保留两位小数的金额。
+
+```sql
+SELECT o.*, CAST(o.amount AS numeric(8,2)) AS price
+FROM orders AS o
+ORDER BY o.id;
+```
+
+在同一条查询里，`o.*` 取出表的全部列，`o."*"` 读取一列名字恰好叫 `*` 的数据。重复写 `o.*` 会在相应位置再次返回整组列。[测试范围](test-report.md#table-star-20261128)
+
 ### 基础查询
 
 `WHERE id BETWEEN 1000 AND 1100` 包含两端，起点大于终点时没有匹配。普通表使用单列整数主键，范围命中的记录较少且集中时，查询可以直接用主键查找。按主键排序并限制行数时，数据库可以在范围内取够就停。 [测试与范围](test-report.md#integer-between-range-20261123)

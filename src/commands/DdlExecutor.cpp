@@ -11651,7 +11651,7 @@ static std::vector<LegacySequenceDefault> planLegacySequenceDefaults(
 
 static bool isViewProjectionStar(const Expr* expression) {
     if (const auto* column = dynamic_cast<const ColumnRefExpr*>(expression))
-        return column->column == "*";
+        return column->isWildcard;
     const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
     return literal && literal->value == "*";
 }
@@ -11850,7 +11850,7 @@ static std::vector<ViewRenamePlan> planViewSourceRenames(
         for (const auto& projection : prepared.projectionBindings)
             for (const auto& field : projection.second) {
                 const auto* star = dynamic_cast<const ColumnRefExpr*>(field.expression);
-                if (star && star->column == "*" && field.column)
+                if (star && star->isWildcard && field.column)
                     updateQualifier(*star, field.column->sourceOrdinal);
             }
         if (edits.empty() && !views.count(oid)) continue;
@@ -12093,7 +12093,7 @@ static std::vector<ViewRenamePlan> planDependentViewRenames(
                     }
                     edit(expression->sourceBegin, expression->sourceEnd, replacement);
                 } else if (const auto* star = dynamic_cast<const ColumnRefExpr*>(expression);
-                           star && star->column == "*" && first->column) {
+                           star && star->isWildcard && first->column) {
                     const auto pinned = pinnedAliases.find(first->column->sourceOrdinal);
                     if (pinned != pinnedAliases.end() && (!star->schema.empty() || pinned->second != star->table))
                         edit(star->sourceBegin, star->sourceEnd, quote(pinned->second) + ".*");
@@ -12468,7 +12468,7 @@ static void dropColumnDependentViews(
             const auto* literal = dynamic_cast<const LiteralExpr*>(target);
             const auto* qualified = dynamic_cast<const ColumnRefExpr*>(target);
             const bool star = (literal && literal->value == "*") ||
-                (qualified && qualified->column == "*");
+                (qualified && qualified->isWildcard);
             const PreparedQuery::SourceRange* source = nullptr;
             for (const auto& range : prepared.sourceRanges)
                 if (range.source == input && !range.relationName.empty() && !range.cteStatement)

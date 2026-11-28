@@ -1650,7 +1650,7 @@ bool buildReturningProjections(const std::vector<SelectItem>& returning,
             continue;
         }
         const auto* ref = dynamic_cast<const ColumnRefExpr*>(item.expr.get());
-        if (ref && ref->column == "*") {
+        if (ref && ref->isWildcard) {
             if (!item.alias.empty() && !binding.allowMergeAction) return false;
             const auto before = projections.size();
             if (sourceBindings && ref->schema.empty()) {
@@ -2989,7 +2989,7 @@ class PreparedReturningExecution {
 
     static bool star(const Expr* expression) {
         const auto* column = dynamic_cast<const ColumnRefExpr*>(expression);
-        return isStarProjection(expression) || (column && column->column == "*");
+        return isStarProjection(expression) || (column && column->isWildcard);
     }
 public:
     PreparedReturningExecution(PreparedQueryExecution& execution, const Stmt* statement,
@@ -7946,7 +7946,7 @@ class BoundDmlExecution {
     }
     static bool returningStar(const Expr* value) {
         const auto* column=dynamic_cast<const ColumnRefExpr*>(value);
-        return isStarProjection(value) || (column && column->column=="*");
+        return isStarProjection(value) || (column && column->isWildcard);
     }
     RowContext returningContext(const ReturningRowImage& image,const RowContext* source=nullptr,
                                 const std::set<std::string>* columnDemand=nullptr) const {

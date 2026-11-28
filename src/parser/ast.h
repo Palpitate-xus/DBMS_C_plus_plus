@@ -340,13 +340,15 @@ struct ColumnRefExpr : public Expr {
     std::string schema;    // 可为空（无 schema 限定）
     std::string table;     // 可为空（无表限定）
     std::string column;
+    bool isWildcard = false;  // An unquoted * in the column position.
     std::optional<QueryColumnBinding> binding;
     std::shared_ptr<const GeneratedColumnRead> generatedRead; // lowered actual read only
     DatumTypePtr generatedBaseDeclaration; // real stored dependency, not rendered output
     ColumnRefExpr() { type = ExprType::ColumnRef; }
     std::string toString() const override {
-        if (!schema.empty()) return schema + "." + table + "." + column;
-        return table.empty() ? column : table + "." + column;
+        const std::string name = column == "*" && !isWildcard ? "\"*\"" : column;
+        if (!schema.empty()) return schema + "." + table + "." + name;
+        return table.empty() ? name : table + "." + name;
     }
 };
 

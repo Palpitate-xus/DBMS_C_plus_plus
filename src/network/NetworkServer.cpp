@@ -1900,16 +1900,17 @@ struct ProtocolPhysicalSource {
     bool logicalView = false;
     Oid relationOid = INVALID_OID;
     std::vector<PgAttributeRow> attributes;
-    std::vector<std::optional<std::string>> projections;
+    struct Projection {
+        std::optional<std::string> column;
+        size_t itemIndex;
+    };
+    std::vector<Projection> projections;
     std::set<Oid> scalarEnumOids;
 };
 
-ProtocolPhysicalSource protocolPhysicalSourceFromQuery(const std::string& sql,
-                                                      const Session& session,
+ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parsed, const Session& session,
                                                       bool describeWriteTarget = false) {
     ProtocolPhysicalSource result;
-    SQLParser parser;
-    const auto parsed = parser.parseForBinding(sql);
     if (!parsed.success || !parsed.stmt) return result;
     const Stmt* statement = parsed.stmt.get();
     const auto* with = dynamic_cast<const WithStmt*>(statement);
@@ -2056,18 +2057,25 @@ ProtocolPhysicalSource protocolPhysicalSourceFromQuery(const std::string& sql,
     // Projection provenance is positional. Output aliases, including aliases
     // colliding with another physical column, do not change a ColumnRef's
     // source. Computed expressions must not inherit that column's typmod/OID.
-    for (const auto& item : *projections) {
+    for (size_t index = 0; index < projections->size(); ++index) {
+        const auto& item = (*projections)[index];
         const auto* literal = dynamic_cast<const LiteralExpr*>(item.expr.get());
         const auto* column = dynamic_cast<const ColumnRefExpr*>(item.expr.get());
         if ((literal && literal->value == "*") ||
-            (column && column->column == "*" && ownsReference(*column))) {
+            (column && column->isWildcard && ownsReference(*column))) {
             for (size_t i = 0; i < result.table.len(); ++i)
-                result.projections.push_back(result.table.cols[i].dataName);
+                result.projections.push_back({result.table.cols[i].dataName, index});
         } else if (column && ownsReference(*column)) {
-            result.projections.push_back(column->column);
-        } else result.projections.push_back(std::nullopt);
+            result.projections.push_back({column->column, index});
+        } else result.projections.push_back({std::nullopt, index});
     }
     return result;
+}
+
+ProtocolPhysicalSource protocolPhysicalSourceFromQuery(const std::string& sql, const Session& session,
+                                                      bool describeWriteTarget = false) {
+    SQLParser parser;
+    return protocolPhysicalSourceFromSyntax(parser.parseForBinding(sql), session, describeWriteTarget);
 }
 
 std::string protocolPhysicalTypeName(const Column& column) {
@@ -2484,7 +2492,9 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
     const auto valuesDeclaration=protocolValuesDeclaration(sql,session,{},preparedOutput);
     if(valuesDeclaration && valuesDeclaration->size()!=result.columns.size())
         throw DbError("XX000","VALUES protocol result width differs from its declaration");
-    const auto source = protocolPhysicalSourceFromQuery(sql, session);
+    SQLParser parser;
+    const auto parsed = parser.parseForBinding(sql);
+    const auto source = protocolPhysicalSourceFromSyntax(parsed, session);
     const auto& table = source.table;
     const auto relationOid = source.relationOid;
     const auto& catalogAttributes = source.attributes;
@@ -2510,7 +2520,7 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
         const size_t columnIndex = descriptions.size();
         const std::optional<std::string> physicalColumn =
             source.projections.size() == result.columns.size()
-                ? source.projections[columnIndex] : std::nullopt;
+                ? source.projections[columnIndex].column : std::nullopt;
         const bool hasStructuredType =
             columnIndex < result.columnTypes.size() &&
             !result.columnTypes[columnIndex].empty();
@@ -2666,10 +2676,14 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
         for (size_t i = 0; i < descriptions.size(); ++i)
             applyCast(i, projectionExpressions->at(i));
     } else if (!descriptions.empty() && !valuesDeclaration) {
-        SQLParser parser;
-        const auto parsed = parser.parse(sql);
         const auto* select = parsed.isValid() ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
-        if (select && select->selectList.size() == descriptions.size()) {
+        if (select && source.projections.size() == descriptions.size()) {
+            for (size_t i = 0; i < descriptions.size(); ++i) {
+                const auto& position = source.projections[i];
+                if (!position.column)
+                    applyCast(i, select->selectList[position.itemIndex].expr.get());
+            }
+        } else if (select && select->selectList.size() == descriptions.size()) {
             for (size_t i = 0; i < descriptions.size(); ++i)
                 applyCast(i, select->selectList[i].expr.get());
         }
@@ -3011,7 +3025,7 @@ bool describePreparedOrdinarySourceResult(const ProtocolQuerySyntax& syntax, Ses
             }
             return true;
         }
-        if(const auto* column=dynamic_cast<const ColumnRefExpr*>(value))return column->column!="*";
+        if(const auto* column=dynamic_cast<const ColumnRefExpr*>(value))return !column->isWildcard;
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(value)) {
             return literal->value != "*" && !literal->parenthesizedQuery();
         }
@@ -4450,7 +4464,7 @@ bool describePreparedOwnedCatalog(const ProtocolQuerySyntax& syntax,Session& ses
             std::all_of(select->selectList.begin(), select->selectList.end(),
                 [](const auto& target) {
                     const auto* column = dynamic_cast<const ColumnRefExpr*>(target.expr.get());
-                    return column && column->column != "*";
+                    return column && !column->isWildcard;
                 })) return true;
     }
     auto* previous=currentSession();setCurrentSession(&session);
@@ -5330,10 +5344,14 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         const auto* literal = dynamic_cast<const LiteralExpr*>(item.expr.get());
         const auto* reference = dynamic_cast<const ColumnRefExpr*>(item.expr.get());
         if ((literal && literal->value == "*") ||
-            (reference && reference->column == "*")) {
+            (reference && reference->isWildcard)) {
             if (relation.empty()) return false;
             if (virtualPgStatActivity) return false;
-            if (reference && !qualifierMatches(*reference)) return false;
+            if (reference && !qualifierMatches(*reference)) {
+                ProtocolSessionScope scope(session);
+                (void)g_engine.prepareBoundQuery(session.currentDB, sql,
+                    protocolMetadataParameters(session, parameterOids), true);
+            }
             appendPhysicalColumns();
             continue;
         }
@@ -5429,7 +5447,10 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         directParameterOids.push_back(parameterOid);
         projectionExpressions.push_back(item.expr.get());
     }
-    if (shape.columns.empty()) return false;
+    if (shape.columns.empty()) {
+        columns.clear();
+        return select && !relation.empty() && schema.len() == 0;
+    }
     const std::string descriptionSql =
         (virtualPgStatActivity)
             ? "SELECT 1"

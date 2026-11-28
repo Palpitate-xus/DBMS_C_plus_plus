@@ -1,9 +1,61 @@
 """Source-bound physical ColumnRefs are fields even with quoted range names."""
 import importlib.util
 import socket
+import struct
 import sys
 import uuid
 from pathlib import Path
+
+from session_setting_functions_protocol_e2e_test import Wire
+
+
+def check_table_stars(client, sock, schema):
+    wire = Wire(client, sock)
+    table = schema + '.stars'
+    ready = b'T' if '--reference18' in sys.argv else b'I'
+    wire.command(f'CREATE TABLE {table}(id int PRIMARY KEY, "*" varchar(4))', 'CREATE TABLE', ready)
+    wire.command(f"INSERT INTO {table} VALUES(1,'a b'),(2,NULL)", 'INSERT 0 2', ready)
+    oid = int(client.data_row_values(wire.send_statements(f"SELECT '{table}'::regclass::oid"))[0][0])
+    sql = (f'SELECT "R".*, CAST(12.30 AS numeric(5,2)) AS price, "R"."*" AS label '
+           f'FROM {table} AS "R"')
+    fields = [(b'id', oid, 1, 23, 4, -1), (b'*', oid, 2, 1043, -1, 8),
+              (b'price', 0, 0, 1700, -1, (5 << 16) + 2 + 4), (b'label', oid, 2, 1043, -1, 8)]
+    amount = struct.pack('!6H', 2, 0, 0, 2, 12, 3000)
+    for query, row_count in ((sql + ' ORDER BY id', 2), (sql + ' WHERE false', 0)):
+        for mode in ('describe', 'simple', 'text', 'binary'):
+            binary = int(mode == 'binary')
+            if mode == 'describe':
+                messages = wire.exchange(wire.parse(query) + wire.packet(b'D', b'S\0') + wire.packet(b'S'))
+            elif mode == 'simple':
+                messages = wire.send_statements(query)
+            else:
+                messages = wire.exchange(wire.parse(query) + wire.bind(result_format=binary) +
+                                         wire.describe_portal() + wire.execute() + wire.packet(b'S'))
+            assert client.row_description_fields(messages) == [(*f, binary) for f in fields], (mode, messages)
+            rows = [[struct.pack('!i', i) if binary else str(i).encode(), note,
+                     amount if binary else b'12.30', note] for i, note in [(1, b'a b'), (2, None)]]
+            assert client.data_row_values(messages) == ([] if mode == 'describe' else rows[:row_count]), messages
+            tags = [body for kind, body in messages if kind == b'C']
+            assert tags == ([] if mode == 'describe' else [f'SELECT {row_count}\0'.encode()]), messages
+            assert all(kind != b'E' for kind, _ in messages) and messages[-1] == (b'Z', ready), messages
+
+    sequence = schema + '.star_calls'
+    wire.command(f'CREATE SEQUENCE {sequence}', 'CREATE SEQUENCE', ready)
+    sql = f"SELECT m.*, nextval('{sequence}') AS n FROM {table} AS m"
+    description = wire.exchange(wire.parse(sql) + wire.packet(b'D', b'S\0') + wire.packet(b'S'))
+    assert [kind for kind, _ in description] == [b'1', b't', b'T', b'Z'], description
+    assert client.data_row_values(wire.send_statements(f"SELECT nextval('{sequence}')")) == [[b'1']]
+
+    for expr, state in (('* AS x', b'42601'), ('hidden.*', b'42P01')):
+        if ready == b'T':
+            wire.command('SAVEPOINT star_parse', 'SAVEPOINT', ready)
+        messages = wire.exchange(wire.parse(f'SELECT {expr}, m.id FROM {table} AS m') +
+                                 wire.packet(b'S'))
+        assert [kind for kind, _ in messages] == [b'E', b'Z'], messages
+        assert client.diagnostic_fields(messages[0][1])[b'C'] == state, messages
+        if ready == b'T':
+            wire.command('ROLLBACK TO star_parse', 'ROLLBACK', ready)
+            wire.command('RELEASE star_parse', 'RELEASE', ready)
 
 
 def main():
@@ -34,6 +86,7 @@ def main():
     try:
         if reference:query('BEGIN')
         query('CREATE SCHEMA "'+schema+'"')
+        check_table_stars(client, sock, schema)
         query('CREATE TABLE '+table+'(id INT PRIMARY KEY,"q I" TEXT,"a""b" INT,"f(x)" TEXT,"x+y" INT,"01" INT)')
         for populated in (False,True):
             if populated:query('INSERT INTO '+table+" VALUES(1,'',11,'NULL',101,7),(2,NULL,NULL,NULL,NULL,NULL)")

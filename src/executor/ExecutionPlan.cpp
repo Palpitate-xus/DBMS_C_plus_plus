@@ -316,7 +316,7 @@ struct PreparedSelectState {
             const auto* column=dynamic_cast<const ColumnRefExpr*>(target.expr.get());
             const auto* literal=dynamic_cast<const LiteralExpr*>(target.expr.get());
             if(!target.expr || target.expr->type==ExprType::A_Star ||
-                (column && column->column=="*") || (literal && literal->value=="*"))continue;
+                (column && column->isWildcard) || (literal && literal->value=="*"))continue;
             add(target.expr.get());
         }
         for(const auto& key:keys)add(key.target==noTarget?key.expression:targets.at(key.target));
@@ -6981,7 +6981,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         const auto* reference = dynamic_cast<const ColumnRefExpr*>(target.expr.get());
         const auto* literal = dynamic_cast<const LiteralExpr*>(target.expr.get());
         if (target.expr && (target.expr->type == ExprType::A_Star ||
-            (reference && reference->column == "*") || (literal && literal->value == "*"))) {
+            (reference && reference->isWildcard) || (literal && literal->value == "*"))) {
             if (!select->fromClause) throw DbError("42601", "SELECT * requires a FROM source");
             const auto projections = state->query->projectionBindings.find(select);
             if (projections == state->query->projectionBindings.end())

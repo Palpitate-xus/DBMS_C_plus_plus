@@ -3,6 +3,31 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 expand ordinary table stars in projection order",
+      "gap_ids": [
+        "SQL-02",
+        "SQL-04",
+        "PROTO-03"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/parser/parser.cpp",
+        "src/main.cpp",
+        "src/network/NetworkServer.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/quoted_range_column_projection_protocol_e2e_test.py",
+        "tests/prepared_star_binding_identity_test.cpp"
+      ],
+      "verification": [
+        "107/111 direct table and 55/76 additional protocol comparisons match PostgreSQL 18.6. All 63 prior decimal checks match.",
+        "Validated text and binary rows, statement and portal descriptions, psql and crash readback."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 describe decimal precision and scale for ordinary table casts",
       "gap_ids": [
         "TYPE-01",

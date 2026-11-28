@@ -3661,6 +3661,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
     colRef->table = tableName.empty()
         ? "" : parseRoutineIdentifier(tableName);
     colRef->column = parseRoutineIdentifier(colName);
+    colRef->isWildcard = colName == "*";
     return colRef;
 }
 
@@ -4689,6 +4690,7 @@ ParseResult SQLParser::parseSelect(const std::string& sql) {
         }
         auto allColumns = std::make_unique<ColumnRefExpr>();
         allColumns->column = "*";
+        allColumns->isWildcard = true;
         stmt->selectList.push_back({std::move(allColumns), {}});
         r.error = parseQueryRootClauses(tokens, pos, *stmt);
         if (!r.error.empty()) return r;
@@ -4734,6 +4736,14 @@ ParseResult SQLParser::parseSelect(const std::string& sql) {
         }
         auto item = parseSelectItem(tokens, pos);
         if (bindingParse && !item.expr) { r.error = "SELECT requires an expression"; return r; }
+        if (!item.alias.empty()) {
+            const auto* literal = dynamic_cast<const LiteralExpr*>(item.expr.get());
+            if (literal && literal->value == "*") {
+                r.error = "bare star cannot have an alias";
+                r.sqlState = "42601";
+                return r;
+            }
+        }
         stmt->selectList.push_back(std::move(item));
         if (pos < tokens.size() && tokens[pos] == ",") {
             ++pos;
