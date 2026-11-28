@@ -56,6 +56,13 @@ def main():
         wire.command("CREATE TABLE expression_probe.computed(id integer DEFAULT 1+2)", "CREATE TABLE")
         lookup = wire.send_statements("SELECT 'expression_probe.target'::regclass::oid AS id")
         target = int(client.data_row_values(lookup)[0][0])
+        # Read both rows back through INSERT. Explicit input cells, a quoted
+        # string, NULL and the referenced relation must retain their identities.
+        constants = ("7", "-2147483648", "9223372036854775807", "f", "a'bc", "")
+        wire.query("INSERT INTO expression_probe.defaults(no_default) VALUES(41),(NULL) "
+                   "RETURNING n,negative,big,flag,label,empty,no_default,explicit_null,target::oid",
+                   rows=[(*constants, "41", None, str(target)), (*constants, None, None, str(target))],
+                   tag="INSERT 0 2")
         metadata = [
             (23, 4, struct.pack("=q", 7), 0, "7"),
             (23, 4, struct.pack("=q", -2147483648), 0, "'-2147483648'::integer"),

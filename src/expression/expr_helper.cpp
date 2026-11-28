@@ -3082,7 +3082,14 @@ static ExprEvalResult evalStringImpl(
         occupiedKeys.insert(toLower(reference->column));
         occupiedKeys.insert(toLower(reference->toString()));
     }
-    const auto& inputs = lazyReader ? typeHints : row;
+    // A literal default cannot read earlier columns of this row. Keep the
+    // normal type analysis and evaluator, including domain and cast errors.
+    const auto* literal = dynamic_cast<const LiteralExpr*>(select->selectList[0].expr.get());
+    const bool standaloneLiteral = literal && !literal->parenthesizedQuery() &&
+        !literal->arraySubquery && !literal->preparedSubquery && !datumMetadata &&
+        !outputCoercionValues;
+    static const std::map<std::string, std::string> noInputs;
+    const auto& inputs = lazyReader ? typeHints : (standaloneLiteral ? noInputs : row);
     for (const auto& entry : inputs) occupiedKeys.insert(toLower(entry.first));
 
     RowContext ctx;
