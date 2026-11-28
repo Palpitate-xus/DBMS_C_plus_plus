@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 可以先从两组里各挑一条记录，再合并
+
+例如，先从两个仓库各找出库存最多的一件商品，再合并结果。
+
+[使用方法](../MANUAL.md#parenthesized-subquery) · [测试报告](../test-report.md#parenthesized-subquery-20261128) · [性能报告](../performance-report-2026-10-30.md#parenthesized-subquery-cost-20261128)
+
 ## 2026-11-28 · 可以同时比较一条记录里的两个编号
 
 例如，把商品编号和仓库编号一起与查出来的一条记录比较。查到多条记录时会报错。

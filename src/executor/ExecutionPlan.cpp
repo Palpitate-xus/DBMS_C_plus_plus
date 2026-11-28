@@ -71,6 +71,7 @@
 #include <iterator>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <thread>
@@ -1450,6 +1451,60 @@ static std::string owningReferenceArrayDistinctKey(const ExprValue& value,
     return key;
 }
 
+// Keep the libc comparator for a live sort key. Copying a string, creating a
+// locale or evaluating a comparison expression for every pair is unnecessary.
+class SortTextComparison {
+    std::string localeName_;
+    bool localeRequired_;
+    bool padded_;
+    bool reverse_;
+    bool initialized_ = false;
+    std::optional<std::locale> locale_;
+    const std::collate<char>* facet_ = nullptr;
+
+public:
+    SortTextComparison(const std::string& rule, bool systemLocale, bool padded)
+        : localeRequired_(systemLocale), padded_(padded), reverse_(rule == "reverse" && !systemLocale) {
+        if (systemLocale) localeName_ = rule.empty() ? "C" : rule;
+        else if (rule.empty() || rule == "default" || rule == "en_us.utf8") localeName_ = "en_US.UTF-8";
+    }
+
+    void reset() {
+        facet_ = nullptr;
+        locale_.reset();
+        initialized_ = false;
+    }
+
+    int compare(std::string_view left, std::string_view right) {
+        if (padded_) {
+            while (!left.empty() && left.back() == ' ') left.remove_suffix(1);
+            while (!right.empty() && right.back() == ' ') right.remove_suffix(1);
+        }
+        if (!localeName_.empty() && !initialized_) {
+            try {
+                locale_.emplace(localeName_.c_str());
+                facet_ = &std::use_facet<std::collate<char>>(*locale_);
+            } catch (...) {
+                if (localeRequired_) throw;
+                locale_.reset();
+            }
+            initialized_ = true;
+        }
+        if (facet_) {
+            try {
+                const int result = facet_->compare(left.data(), left.data() + left.size(),
+                                                  right.data(), right.data() + right.size());
+                if (result != 0) return result;
+            } catch (...) {
+                if (localeRequired_) throw;
+            }
+        }
+        // A deterministic collation breaks equal weights with a bytewise
+        // comparison. The default also falls back to bytes if unavailable.
+        return reverse_ ? right.compare(left) : left.compare(right);
+    }
+};
+
 // Ordinary Sort owns one recent comparison signature per key. Descriptor
 // setup is lazy at the original comparison demand, never at key evaluation.
 // Aggregate/grouped sorting keeps its existing comparison owner above.
@@ -1460,6 +1515,7 @@ class OrdinarySortComparisons {
         enum class Kind { Storage,Expression,Oid,ReferenceArray,Array,ZonedClock,WalPosition } kind=Kind::Storage;
         std::optional<Column> column;
         std::optional<QueryComparisonBinding> binding;
+        std::optional<SortTextComparison> text;
     };
     std::vector<Entry> entries_;
 public:
@@ -1478,7 +1534,10 @@ public:
             next.leftCollation=a.collation;next.rightCollation=b.collation;
             const auto type=ExprHelper::canonicalResultTypeName(a.typeName);
             const bool same=type==ExprHelper::canonicalResultTypeName(b.typeName);
-            if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
+            if (same && (type == "text" || type == "character varying") &&
+                a.collation.empty() && b.collation.empty()) {
+                next.text.emplace("", false, false);
+            } else if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
                 next.kind = Entry::Kind::WalPosition;
             else if(same && type=="oid")next.kind=Entry::Kind::Oid;
             else if(same && type=="timetz")next.kind=Entry::Kind::ZonedClock;
@@ -1498,6 +1557,7 @@ public:
             }
             next.ready=true;entry=std::move(next);
         }
+        if (entry.text) return entry.text->compare(a.value, b.value);
         if(entry.kind==Entry::Kind::Oid) {
             const auto x=preparedOidValue(a.value),y=preparedOidValue(b.value);
             return (x>y)-(x<y);
@@ -7341,10 +7401,11 @@ public:
 // Keep the existing RuntimeCell expression comparison owner. Reuse only
 // its immutable node shape, never a datum/context, branch or parameter frame.
 class SetOutputComparisons {
+    enum Slot { Before, After, Equal };
     struct Entry {
         bool ready = false;
         std::string left, right;
-        std::unique_ptr<BinaryOpExpr> expressions[2];
+        std::unique_ptr<BinaryOpExpr> expressions[3];
     };
     std::vector<Entry> entries_;
     Entry& signature(size_t key, const ExprValue& a, const ExprValue& b) {
@@ -7408,8 +7469,8 @@ public:
         }
         auto& entry = signature(key, a, b);
         auto row=context(a,b);
-        if (truth(evaluator.eval(expression(entry,0,ascending?"<":">",enumeration),row))) return -1;
-        if (truth(evaluator.eval(expression(entry,1,ascending?">":"<",enumeration),row))) return 1;
+        if (truth(evaluator.eval(expression(entry,Before,ascending?"<":">",enumeration),row))) return -1;
+        if (truth(evaluator.eval(expression(entry,After,ascending?">":"<",enumeration),row))) return 1;
         return 0;
     }
     bool equal(size_t key, ExprEvaluator& evaluator, const ExprValue& a, const ExprValue& b,
@@ -7418,7 +7479,7 @@ public:
             return pg_lsn::compare(a.value, b.value) == 0;
         auto& entry = signature(key, a, b);
         auto row=context(a,b);
-        return truth(evaluator.eval(expression(entry,0,"=",enumeration),row));
+        return truth(evaluator.eval(expression(entry,Equal,"=",enumeration),row));
     }
 };
 
@@ -7438,8 +7499,7 @@ class PreparedSetSortOp final : public Operator {
     std::vector<size_t> columns_;
     std::vector<std::pair<bool,bool>> directions_;
     std::vector<std::optional<QueryComparisonBinding>> enumComparisons_;
-    enum class BinarySortKey { Other, String, PaddedString };
-    std::vector<BinarySortKey> binaryStringTypes_;
+    std::vector<std::optional<SortTextComparison>> textComparisons_;
     size_t arity_;
     std::optional<size_t> bound_;
     KeyProjector projectKeys_;
@@ -7448,24 +7508,23 @@ class PreparedSetSortOp final : public Operator {
     Row current_;
     ExprEvaluator evaluator_;
     SetOutputComparisons comparisons_;
-    bool opened_ = false, loaded_ = false, available_ = false;
+    bool opened_ = false, loaded_ = false, available_ = false, spilled_ = false;
+    const ExprValue& orderValue(const Row& row, size_t key) const {
+        return projectKeys_ ? row.keys.at(columns_[key]) : row.cells.at(columns_[key]);
+    }
+
     bool less(const Row& left, const Row& right) {
         for (size_t key = 0; key < columns_.size(); ++key) {
-            const auto& a = projectKeys_ ? left.keys.at(columns_[key]) : left.cells.at(columns_[key]);
-            const auto& b = projectKeys_ ? right.keys.at(columns_[key]) : right.cells.at(columns_[key]);
+            const auto& a = orderValue(left, key);
+            const auto& b = orderValue(right, key);
             if (a.isNull || b.isNull) {
                 if (a.isNull != b.isNull) return a.isNull == directions_[key].second;
                 continue;
             }
             int order;
-            const auto binaryType = binaryStringTypes_[key];
-            if (binaryType != BinarySortKey::Other) {
-                std::string_view leftKey(a.value), rightKey(b.value);
-                if (binaryType == BinarySortKey::PaddedString) {
-                    while (!leftKey.empty() && leftKey.back() == ' ') leftKey.remove_suffix(1);
-                    while (!rightKey.empty() && rightKey.back() == ' ') rightKey.remove_suffix(1);
-                }
-                order = directions_[key].first ? leftKey.compare(rightKey) : rightKey.compare(leftKey);
+            if (auto& text = textComparisons_[key]) {
+                order = directions_[key].first ? text->compare(a.value, b.value)
+                                               : text->compare(b.value, a.value);
             } else if(integerCache_ && !enumComparisons_[key] && a.typeName==b.typeName &&
                left.integerKeys.at(key) && right.integerKeys.at(key)) {
                 const auto x=*left.integerKeys[key],y=*right.integerKeys[key];
@@ -7495,13 +7554,15 @@ public:
             directions_.push_back({key.asc,key.nullsFirst});
             enumComparisons_.push_back(key.enumComparison);
         }
-        binaryStringTypes_.resize(columns_.size(), BinarySortKey::Other);
+        textComparisons_.resize(columns_.size());
         if (!projectKeys_) for (size_t key=0; key<columns_.size(); ++key) {
             const auto& field = output[columns_[key]];
             if (field.typeOid != 25 && field.typeOid != 1042 && field.typeOid != 1043) continue;
-            if (!field.collation || field.collation->collation.comparisonName.empty() ||
-                field.collation->collation.usesSystemLocale || !collation::isBinary(field.collation->collation.comparisonName)) continue;
-            binaryStringTypes_[key] = field.typeOid == 1042 ? BinarySortKey::PaddedString : BinarySortKey::String;
+            const auto rule = field.collation ? field.collation->collation : ExpressionCollation{};
+            const auto name = rule.usesSystemLocale ? rule.comparisonName : collation::normalizeName(rule.comparisonName);
+            if (!field.collation || rule.usesSystemLocale || (!name.empty() &&
+                (collation::isBinary(name) || name == "reverse" || name == "default" || name == "en_us.utf8")))
+                textComparisons_[key].emplace(name, rule.usesSystemLocale, field.typeOid == 1042);
         }
         // Hidden VALUES keys already have a parallel cache vector. Ordinary
         // set outputs need one only when their descriptor has an integer
@@ -7522,7 +7583,8 @@ public:
     }
     bool open() override {
         OpenInstrument instrument(this); clearError();
-        runs_.reset(); current_ = Row{}; loaded_ = available_ = false;
+        runs_.reset(); current_ = Row{}; loaded_ = available_ = spilled_ = false;
+        for (auto& text : textComparisons_) if (text) text->reset();
         comparisons_.reset(columns_.size());
         try {
             runs_ = std::make_unique<Runs>(sortWorkMemBytes(),TypedSortRowCodec{arity_,projectKeys_?columns_.size():0,0,integerCache_?columns_.size():0},
@@ -7567,7 +7629,7 @@ public:
                     runs_->add(std::move(row));
                 }
                 if (child_->hasError()) return fail("set sort child failed");
-                runs_->finish(); loaded_ = true;
+                runs_->finish(); spilled_ = runs_->spilled(); loaded_ = true;
             }
             if (!runs_->next(current_)) { current_ = Row{}; available_ = false; return false; }
             available_ = true; display.clear();
@@ -7585,8 +7647,21 @@ public:
     }
     bool lastOrderValues(std::vector<ExprValue>& values) const {
         values.clear();if(!available_)return false;
-        if(projectKeys_)values=current_.keys;
-        else for(const auto column:columns_)values.push_back(current_.cells.at(column));
+        for (size_t key=0; key<columns_.size(); ++key) values.push_back(orderValue(current_, key));
+        return true;
+    }
+    bool matchesOrderValues(const std::vector<ExprValue>& boundary) {
+        if (!available_ || boundary.size() != columns_.size())
+            throw DbError("XX000", "set ties lost its actual sort keys");
+        for (size_t key=0; key<columns_.size(); ++key) {
+            const auto& a = orderValue(current_, key);
+            const auto& b = boundary[key];
+            if (a.isNull || b.isNull) {
+                if (a.isNull != b.isNull) return false;
+            } else if (auto& text = textComparisons_[key]) {
+                if (text->compare(a.value, b.value) != 0) return false;
+            } else if (!comparisons_.equal(key, evaluator_, a, b, enumComparisons_[key])) return false;
+        }
         return true;
     }
     bool supportsStructuredRows() const override { return true; }
@@ -7599,6 +7674,9 @@ public:
         return available_;
     }
     std::string preparedPlanNodeName() const override { return "Sort"; }
+    std::map<std::string, std::string> preparedPlanAttributes() const override {
+        return {{"sortMethod", spilled_ ? "external merge" : "memory"}};
+    }
     std::vector<Operator*> preparedPlanChildren() const override { return {child_.get()}; }
     bool supportsPreparedOuterRow() const override { return child_->supportsPreparedOuterRow(); }
     bool bindPreparedOuterRow(const RowContext& row) override { return child_->bindPreparedOuterRow(row); }
@@ -7606,35 +7684,17 @@ public:
 class PreparedSetTiesLimitOp final : public Operator {
     OpPtr child_;
     size_t limit_, emitted_=0;
-    std::vector<size_t> keys_;
-    std::vector<ExprValue> current_, boundary_, currentKeys_;
-    PreparedSetSortOp* sorted_ = nullptr;
-    std::vector<std::optional<QueryComparisonBinding>> enumComparisons_;
-    SetOutputComparisons comparisons_;
+    std::vector<ExprValue> current_, boundary_;
+    PreparedSetSortOp* sorted_;
     bool opened_=false, done_=false;
-    ExprEvaluator evaluator_;
-    bool tied() {
-        for(size_t index=0;index<keys_.size();++index) {
-            const auto key=keys_[index];
-            const auto& a=sorted_?currentKeys_.at(index):current_.at(key);
-            const auto& b=sorted_?boundary_.at(index):boundary_.at(key);
-            if(a.isNull || b.isNull){if(a.isNull!=b.isNull)return false;continue;}
-            if(!comparisons_.equal(index,evaluator_,a,b,enumComparisons_[index]))return false;
-        }
-        return true;
-    }
 public:
-    PreparedSetTiesLimitOp(OpPtr child,size_t limit,std::vector<size_t> keys,
-        const std::vector<SelectStmt::OrderByElem>& order,const std::string& database,PreparedSetSortOp* sorted=nullptr)
-        :child_(std::move(child)),limit_(limit),keys_(std::move(keys)),sorted_(sorted) {
-        if(keys_.size()!=order.size())throw DbError("XX000","set ties has no complete bound output keys");
-        for(const auto& key:order)enumComparisons_.push_back(key.enumComparison);
-        evaluator_.setCurrentDB(database);
+    PreparedSetTiesLimitOp(OpPtr child,size_t limit,PreparedSetSortOp* sorted)
+        :child_(std::move(child)),limit_(limit),sorted_(sorted) {
+        if (!sorted_) throw DbError("XX000", "set ties has no bound sort");
     }
     ~PreparedSetTiesLimitOp() override {try{close();}catch(...) {}}
     bool open() override {
-        OpenInstrument instrument(this);clearError();emitted_=0;current_.clear();boundary_.clear();currentKeys_.clear();done_=!limit_;
-        comparisons_.reset(keys_.size());
+        OpenInstrument instrument(this);clearError();emitted_=0;current_.clear();boundary_.clear();done_=!limit_;
         if(done_)return true;
         try {
             opened_=true;
@@ -7659,9 +7719,9 @@ public:
                 return false;
             }
             if(!child_->lastStructuredValues(current_))throw DbError("XX000","set ties lost typed output");
-            if(sorted_ && !sorted_->lastOrderValues(currentKeys_))throw DbError("XX000","VALUES ties lost its actual sort keys");
-            if(emitted_>=limit_ && !tied()){done_=true;current_.clear();return false;}
-            if(++emitted_==limit_)boundary_=sorted_?currentKeys_:current_;
+            if(emitted_>=limit_ && !sorted_->matchesOrderValues(boundary_)){done_=true;current_.clear();return false;}
+            if(++emitted_==limit_ && !sorted_->lastOrderValues(boundary_))
+                throw DbError("XX000","set ties lost its actual sort keys");
             instrument.emitted=true;return true;
         } catch(...) {
             // This wrapper can fail after Sort successfully returned a row.
@@ -7671,7 +7731,7 @@ public:
         }
     }
     void close() override {
-        current_.clear();boundary_.clear();currentKeys_.clear();comparisons_.reset();done_=true;emitted_=0;
+        current_.clear();boundary_.clear();done_=true;emitted_=0;
         if(opened_){opened_=false;child_->close();}
     }
     bool supportsStructuredRows() const override {return true;}
@@ -7695,34 +7755,21 @@ class PreparedValuesCountOp final : public Operator {
     size_t offset_=0,emitted_=0;
     bool opened_=false,done_=false,ties_;
     PreparedSetSortOp* sorted_;
-    std::vector<ExprValue> current_,boundary_,currentKeys_;
-    std::vector<std::optional<QueryComparisonBinding>> enumComparisons_;
-    SetOutputComparisons comparisons_;
-    ExprEvaluator evaluator_;
+    std::vector<ExprValue> current_,boundary_;
     bool fail(const std::string& message) {
         propagateChildError(child_.get(),message);
         try{close();}catch(...){}
         return false;
     }
-    bool tied() {
-        for(size_t i=0;i<currentKeys_.size();++i) {
-            const auto& a=currentKeys_[i];const auto& b=boundary_.at(i);
-            if(a.isNull || b.isNull){if(a.isNull!=b.isNull)return false;continue;}
-            if(!comparisons_.equal(i,evaluator_,a,b,enumComparisons_.at(i)))return false;
-        }
-        return true;
-    }
 public:
     PreparedValuesCountOp(OpPtr child,std::function<std::pair<std::optional<size_t>,size_t>()> counts,
-        const SelectStmt& select,PreparedSetSortOp* sorted,const std::string& database)
+        const SelectStmt& select,PreparedSetSortOp* sorted)
         :child_(std::move(child)),counts_(std::move(counts)),ties_(select.withTies),sorted_(sorted) {
-        for(const auto& key:select.orderBy)enumComparisons_.push_back(key.enumComparison);
-        evaluator_.setCurrentDB(database);
+        if (ties_ && !sorted_) throw DbError("XX000", "row count with ties has no bound sort");
     }
     ~PreparedValuesCountOp() override {try{close();}catch(...) {}}
     bool open() override {
         OpenInstrument instrument(this);clearError();close();done_=false;emitted_=0;
-        comparisons_.reset(enumComparisons_.size());
         try {
             auto counts=counts_();limit_=counts.first;offset_=counts.second;
             if(limit_ && !*limit_){done_=true;return true;}
@@ -7754,19 +7801,19 @@ public:
                 return false;
             }
             if(!child_->lastStructuredValues(current_))throw DbError("XX000","VALUES count lost typed output");
-            if(ties_) {
-                if(!sorted_ || !sorted_->lastOrderValues(currentKeys_))throw DbError("XX000","VALUES count lost its sort keys");
-                if(limit_ && emitted_>=*limit_ && !tied()){done_=true;current_.clear();return false;}
+            if(ties_ && limit_ && emitted_>=*limit_ && !sorted_->matchesOrderValues(boundary_)) {
+                done_=true;current_.clear();return false;
             }
             ++emitted_;
-            if(ties_ && limit_ && emitted_==*limit_)boundary_=currentKeys_;
+            if(ties_ && limit_ && emitted_==*limit_ && !sorted_->lastOrderValues(boundary_))
+                throw DbError("XX000","row count with ties lost its sort keys");
             instrument.emitted=true;return true;
         } catch(...) {
             const auto primary=std::current_exception();try{close();}catch(...){}std::rethrow_exception(primary);
         }
     }
     void close() override {
-        current_.clear();boundary_.clear();currentKeys_.clear();comparisons_.reset();done_=true;emitted_=0;
+        current_.clear();boundary_.clear();done_=true;emitted_=0;
         if(opened_){opened_=false;child_->close();}
     }
     bool supportsStructuredRows() const override {return true;}
@@ -7968,7 +8015,7 @@ OpPtr QueryPlanner::buildPreparedSetPlan(StorageEngine* engine,const std::string
     if(expressionCounts) {
         auto caller=std::make_shared<RowContext>(outerRow);
         auto counts=preparedRowCounts(select,executionProvider,[caller]{return *caller;},sorted);
-        root=std::make_unique<PreparedValuesCountOp>(std::move(root),std::move(counts),*select,sorted,database);
+        root=std::make_unique<PreparedValuesCountOp>(std::move(root),std::move(counts),*select,sorted);
         return std::make_unique<PreparedSetExecutionOp>(std::move(root),std::move(begin),std::move(finish),std::move(caller));
     }
     if(select->offset && *select->offset)root=std::make_unique<OffsetOp>(std::move(root),*select->offset);
@@ -7977,7 +8024,7 @@ OpPtr QueryPlanner::buildPreparedSetPlan(StorageEngine* engine,const std::string
     else if(select->fetchFirst && select->withTies && !select->limit && !select->signedFetchCount)
         root=std::make_unique<PreparedRowCountErrorOp>(std::move(root),"2201W","row count cannot be null in FETCH FIRST ... WITH TIES clause");
     else if(select->limit) {
-        if(select->withTies)root=std::make_unique<PreparedSetTiesLimitOp>(std::move(root),*select->limit,query->setOrderColumns.at(select),select->orderBy,database,sorted);
+        if(select->withTies)root=std::make_unique<PreparedSetTiesLimitOp>(std::move(root),*select->limit,sorted);
         else root=std::make_unique<LimitOp>(std::move(root),*select->limit);
     }
     return root;
@@ -8072,7 +8119,7 @@ OpPtr QueryPlanner::applyPreparedValuesClauses(StorageEngine* engine,const std::
     if(expressionCounts) {
         if(!executionProvider || !contextProvider)throw DbError("XX000","VALUES count lost its execution context");
         auto counts=preparedRowCounts(select,executionProvider,contextProvider,sorted);
-        return std::make_unique<PreparedValuesCountOp>(std::move(source),std::move(counts),*select,sorted,database);
+        return std::make_unique<PreparedValuesCountOp>(std::move(source),std::move(counts),*select,sorted);
     }
     // PostgreSQL checks OFFSET before LIMIT, even when LIMIT is zero.
     if(select->signedOffsetCount && *select->signedOffsetCount<0)
@@ -8085,7 +8132,7 @@ OpPtr QueryPlanner::applyPreparedValuesClauses(StorageEngine* engine,const std::
     else if(select->fetchFirst && select->withTies && !select->limit && !select->signedFetchCount)
         source=std::make_unique<PreparedRowCountErrorOp>(std::move(source),"2201W","row count cannot be null in FETCH FIRST ... WITH TIES clause");
     else if(select->limit) {
-        if(select->withTies)source=std::make_unique<PreparedSetTiesLimitOp>(std::move(source),*select->limit,keys,select->orderBy,database,sorted);
+        if(select->withTies)source=std::make_unique<PreparedSetTiesLimitOp>(std::move(source),*select->limit,sorted);
         else source=std::make_unique<LimitOp>(std::move(source),*select->limit);
     }
     return source;

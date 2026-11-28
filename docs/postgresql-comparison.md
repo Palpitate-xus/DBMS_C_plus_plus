@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 复用文字排序比较器
+
+PostgreSQL 为文字排序使用专用比较函数，部分规则还可使用缩短的排序键。SQLite 可以利用已有索引的顺序减少排序。DuckDB 将排序列转换成可比较的字节，文字键可先编码前缀。本项目复用区域比较器，直接读取已有文字，保留完整文字用于排序和并列判断。 [PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c) · [SQLite 排序优化](https://www.sqlite.org/optoverview.html#order_by_optimizations) · [DuckDB 排序研究](https://duckdb.org/pdf/ICDE2023-kuiper-muehleisen-sorting.pdf) · [性能报告](performance-report-2026-10-30.md#text-sort-comparison-cost-20261128)
+
 ## 2026-11-28 · 合并查询使用共同的文字排序规则
 
 PostgreSQL 按输出位置为集合运算确定共同的排序规则。`UNION ALL` 遇到两条不同的隐式规则时可以继续，在后续排序时才需要确定规则。SQLite 在复合查询的去重中按对应列选择规则，对后缀 `COLLATE` 的优先级处理不同。DuckDB 默认按字节排列字符串，也提供忽略大小写、重音和按语言排序的规则。 [PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L2160) · [SQLite 复合查询](https://www.sqlite.org/lang_select.html#compound_select_statements) · [DuckDB 排序规则](https://duckdb.org/docs/1.5/sql/expressions/collations)

@@ -16,6 +16,8 @@
 
 合并查询的文字列会按规则的实际身份处理 `COLLATE`。两个显式规则指向不同对象时返回 `42P21`。`UNION ALL` 可保留继承了不同规则的两边数据。受测的排序用到无法确定规则的列时返回 `42P22`。定长 `CHAR` 参加集合比较时忽略末尾填充空格。 [示例](MANUAL.md#set-collation) · [测试范围](test-report.md#set-collation-20261128)
 
+受测的文字排序在内存中和写入临时文件时使用一致的次序。合并结果按规则比较后，`WITH TIES` 根据同一组排序列确定是否并列。确定性区域规则把顺序权重相同的不同文字再按字节排开。 [测试范围](test-report.md#text-sort-comparison-20261128)
+
 ## 2026-11-28 · 用 TABLE 作为物化视图的来源
 
 `CREATE MATERIALIZED VIEW … AS TABLE source` 继承查询输出列的名称和类型，可以显式重命名输出列。`TABLE ONLY` 省略继承子表，来源也可以按列排序并限制行数。刷新沿用定义创建时选中的来源模式。设置或撤销 `WITH NO DATA` 时，已有数据及目录中的填充状态一起提交或回滚。查询的行锁子句在物化视图定义中仍待支持。 [测试范围](test-report.md#matview-table-query-20261128)

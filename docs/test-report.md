@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="text-sort-comparison-20261128"></a>
+## 2026-11-28 · 按名称排序少做重复工作
+
+同一客户端专项在新版和 PostgreSQL 18.6 上通过。对照了文字 `10`、`2` 的次序，空值在前或在后、定长 `CHAR` 的空格和并列行。另用 256 行数据，在 64 kB 与 16 MB 的 `work_mem` 下比较实际区域规则的排序结果、分页、并列行和普通查询。数据包含空值、空字符串、大小写、重音和组合字符。结果及列类型一致，执行计划分别确认了磁盘归并和内存排序。 [客户端专项](../tests/table_query_protocol_e2e_test.py)
+
+原生测试核对了普通文本和记录内部字段的系统区域标记。旧版在新增核对后有 11 个用例在磁盘回读时不匹配，新版 26 个用例全部通过。测试还覆盖了临时文件读写失败、取消和提前结束后的清理。另一个原生专项通过了 19 个排序和缓存用例。 [磁盘归并原生测试](../tests/set_sort_spill_operator_test.cpp) · [排序缓存测试](../tests/set_sort_key_cache_test.cpp)
+
+在 ext4 与 tmpfs 上共做 4 组强制退出恢复。新版按默认规则读取合并结果并写入目标表，重复插入因主键冲突回滚。在下一笔删除提交前强制退出，新旧程序重启后均读到了已提交的三行，涵盖空值、空字符串、精确大整数和 9,000 字节文本。
+
+14 个客户端专项通过 11 个，8 个原生专项通过。剩余三个客户端专项在旧版出现同样的差异，分别涉及窗口的次级记录比较、派生表或 `WITH` 的列描述，以及单列 `IN` 除零前先发列描述。最终程序 SHA-256 为 `3c72c86e776c8c8e33ad9d37f42b1bcf17b8c356cad86639616a1ddb8fbf2746`。 [窗口专项](../tests/window_integer_key_cache_protocol_e2e_test.py) · [派生表专项](../tests/derived_with_dispatch_protocol_e2e_test.py) · [单列比较专项](../tests/quantified_query_demand_protocol_e2e_test.py) · [性能报告](performance-report-2026-10-30.md#text-sort-comparison-cost-20261128)
+
 <a id="set-collation-20261128"></a>
 ## 2026-11-28 · 合并文字时可以指定排序规则
 

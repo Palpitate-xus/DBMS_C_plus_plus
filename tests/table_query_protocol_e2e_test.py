@@ -297,6 +297,15 @@ def check_set_collations(wire):
                      [(b'label',0,0,25,-1,-1,1)], [b'a'])
     wire.query('SELECT \'C \'::char(3) COLLATE "POSIX" AS n EXCEPT ALL SELECT \'C\'::char(4)',
                rows=[], fields=[('n',1042)], tag='SELECT 0')
+    wire.query("SELECT '2'::text AS n UNION ALL VALUES ('10'),('2'),(NULL) "
+               "ORDER BY n ASC NULLS LAST", rows=[('10',),('2',),('2',),(None,)],
+               fields=[('n',25)], tag='SELECT 4')
+    wire.query("SELECT NULL::text AS n UNION ALL VALUES ('10'),(NULL),('2') "
+               "ORDER BY n DESC NULLS FIRST FETCH FIRST ROW WITH TIES",
+               rows=[(None,),(None,)], fields=[('n',25)], tag='SELECT 2')
+    wire.query("SELECT '10'::char(4) AS n UNION ALL VALUES ('2'::char(4)),('10 '::char(4)) "
+               "ORDER BY n FETCH FIRST ROW WITH TIES",
+               rows=[('10  ',),('10  ',)], fields=[('n',1042)], tag='SELECT 2')
 
     for query, state in (
         ('SELECT \'a\' COLLATE "C" UNION SELECT \'a\' COLLATE "POSIX" LIMIT 0', '42P21'),

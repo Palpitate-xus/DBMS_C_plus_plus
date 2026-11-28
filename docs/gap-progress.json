@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 reuse text comparators across sorting and preserve collation in spill records",
+      "gap_ids": ["SQL-10", "QRY-06", "QRY-10"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/executor/TypedSortSpill.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/table_query_protocol_e2e_test.py", "tests/set_sort_spill_operator_test.cpp", "tests/set_sort_spill_protocol_e2e_test.py", "tests/typed_sort_spill_protocol_e2e_test.py"],
+      "verification": [
+        "Compare default and explicit locale sorts with PostgreSQL 18.6, including NULLs, fixed character padding, accents, and ties.",
+        "Use external merge and in-memory sorts to check that decoded cells keep their system locale flag, including nested values.",
+        "Check sorted write sources and rollback of interrupted writes. Compare identical SQL across two baseline instances, the candidate, and PostgreSQL."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 resolve common collations for set outputs and compare binary text sort keys directly",
       "gap_ids": ["SQL-10", "SQL-11", "QRY-06"],
       "status": "partial",

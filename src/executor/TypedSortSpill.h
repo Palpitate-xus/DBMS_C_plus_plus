@@ -71,6 +71,7 @@ struct ValueHeader {
     uint32_t oid=0,validatedArrayDomainOid=0;
     uint8_t isNull=0,hasOid=0,hasFields=0,hasCompound=0,hasArray=0,hasType=0;
     uint8_t bitmapPresent=0,bitmap=0;
+    uint8_t collationUsesSystemLocale=0;
 };
 struct ElementHeader {uint32_t oid=0;uint8_t present=0;};
 struct TypeHeader {
@@ -235,6 +236,7 @@ inline void writeValue(sort_detail::Writer& writer,const ExprValue& value) {
     visitValues(value,[&](const ExprValue& cell) {
         ValueHeader h{};std::memset(static_cast<void*>(&h),0,sizeof(h));
         h.type=cell.typeName.size();h.value=cell.value.size();h.collation=cell.collation.size();
+        h.collationUsesSystemLocale=cell.collationUsesSystemLocale;
         h.elements=cell.elementOids.size();h.fields=cell.recordFields?cell.recordFields->size():0;
         h.isNull=cell.isNull;h.hasOid=bool(cell.objectOid);h.oid=cell.objectOid.value_or(0);h.hasFields=bool(cell.recordFields);
         h.hasCompound=bool(cell.compound);
@@ -261,7 +263,7 @@ struct ValueNode {
 inline ValueNode readNode(sort_detail::Reader& reader) {
     const auto h=reader.scalar<ValueHeader>();
     if(h.isNull>1 || h.hasOid>1 || h.hasFields>1 || h.hasCompound>1 || h.hasArray>1 || h.hasType>1 || h.bitmapPresent>1 || h.bitmap>1 ||
-       (!h.hasOid && h.oid) || (!h.hasFields && h.fields) || (!h.hasArray && h.arrayValues) ||
+       h.collationUsesSystemLocale>1 || (!h.hasOid && h.oid) || (!h.hasFields && h.fields) || (!h.hasArray && h.arrayValues) ||
        (!h.bitmapPresent && h.bitmap) || (!h.hasCompound && (h.hasArray || h.hasType || h.dimensions || h.bitmapPresent)) ||
        (h.validatedArrayDomainOid && (!h.hasCompound || !h.hasType || h.hasFields ||
             h.hasOid || h.hasArray==h.isNull)) || h.dimensions>6)
@@ -275,6 +277,7 @@ inline ValueNode readNode(sort_detail::Reader& reader) {
     requireCount(h.hasType,sizeof(TypeHeader),1,remaining);
     ExprValue value;value.typeName=readString(reader,h.type);value.value=readString(reader,h.value);
     value.collation=readString(reader,h.collation);value.isNull=h.isNull!=0;if(h.hasOid)value.objectOid=h.oid;
+    value.collationUsesSystemLocale=h.collationUsesSystemLocale!=0;
     value.elementOids.reserve(static_cast<size_t>(h.elements));
     for(uint64_t i=0;i<h.elements;++i) {
         const auto e=reader.scalar<ElementHeader>();if(e.present>1 || (!e.present && e.oid))invalid("element identity flag");

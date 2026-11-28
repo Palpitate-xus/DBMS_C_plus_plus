@@ -65,6 +65,7 @@ std::vector<ExprValue> row(size_t branch,size_t position,const State& state,bool
     ExprValue keyCell(type,std::to_string(key),id%7==0);
     if(narrow && common && keyCell.isNull)keyCell.value.clear();
     ExprValue payload("text", "row "+std::to_string(id)+"\nβ "+std::string(state.width,'a'+id%23));payload.collation="C";
+    payload.collationUsesSystemLocale=true;
     if(!state.forceWide){if(id%11==0){payload.value.clear();payload.isNull=true;}else if(id%11==1)payload.value.clear();else if(id%11==2)payload.value="NULL";}
     auto oid=identity(id);if(id%19==0){oid.value.clear();oid.isNull=true;oid.objectOid.reset();}
     ExprValue array("regtype[]","{integer,NULL,text}");array.elementOids={23,std::nullopt,25};
@@ -72,7 +73,8 @@ std::vector<ExprValue> row(size_t branch,size_t position,const State& state,bool
     ExprValue record("record","("+std::to_string(id)+",(x,()))");
     if(id%4==0){record.value="()";record.recordFields.emplace();}
     else if(id%4==1){ExprValue nested("record","(x,())"),empty("record","()"),text("text","x");
-        text.collation="C";empty.recordFields.emplace();nested.recordFields=std::vector<ExprValue>{text,empty};
+        text.collation="C";text.collationUsesSystemLocale=true;
+        empty.recordFields.emplace();nested.recordFields=std::vector<ExprValue>{text,empty};
         record.recordFields=std::vector<ExprValue>{ExprValue("integer",std::to_string(id)),identity(id),nested};}
     else if(id%4==2){record.value.clear();record.isNull=true;}
     return {ExprValue("integer",std::to_string(id)),std::move(keyCell),
@@ -80,6 +82,7 @@ std::vector<ExprValue> row(size_t branch,size_t position,const State& state,bool
 }
 bool equal(const ExprValue& a,const ExprValue& b){
     if(a.typeName!=b.typeName || a.value!=b.value || a.isNull!=b.isNull || a.collation!=b.collation ||
+       a.collationUsesSystemLocale!=b.collationUsesSystemLocale ||
        a.objectOid!=b.objectOid || a.elementOids!=b.elementOids || bool(a.recordFields)!=bool(b.recordFields))return false;
     if(a.recordFields){if(a.recordFields->size()!=b.recordFields->size())return false;
         for(size_t i=0;i<a.recordFields->size();++i)if(!equal(a.recordFields->at(i),b.recordFields->at(i)))return false;}
@@ -91,8 +94,11 @@ bool equal(const std::vector<ExprValue>& a,const std::vector<ExprValue>& b){
     return true;
 }
 QueryRowDescriptor descriptor(bool narrow){
-    return {{"id","integer"},{"k",narrow?"integer":"bigint"},{"payload","text"},
+    QueryRowDescriptor fields = {{"id","integer"},{"k",narrow?"integer":"bigint"},{"payload","text",false,0,25},
         {"o","regtype",false,0,2206},{"arr","regtype[]",false,0,2211},{"rec","record",false,0,2249}};
+    fields[2].collation=std::make_shared<const CollationDerivation>(
+        CollationDerivation{CollationDerivation::Strength::Implicit,{"public.system_c","C",true}});
+    return fields;
 }
 // These sources own ordinal typed values and have no engine/RID provenance.
 // Actual Append/project/provider nodes are constructed by the public planner.
@@ -147,7 +153,7 @@ Fixture fixture(const std::string& tail,std::shared_ptr<State> state=std::make_s
         return QueryPlanner::buildPreparedSelectPlan(&g_engine,"",query,select,schema,
             std::make_unique<BranchSource>(state,index),{},{},{},false,false,std::move(owner),body);
     };
-    auto plan=QueryPlanner::buildPreparedUnionAllPlan(&g_engine,"",query,root,branch,{},{},false,false);
+    auto plan=QueryPlanner::buildPreparedSetPlan(&g_engine,"",query,root,branch,{},{},false,false);
     return {std::move(state),std::move(query),std::move(plan)};
 }
 using Position=std::pair<size_t,size_t>;

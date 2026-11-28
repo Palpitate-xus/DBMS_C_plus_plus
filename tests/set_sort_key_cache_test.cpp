@@ -134,8 +134,11 @@ struct Data {
     const std::vector<ExprValue>& row(size_t id) const{return rows[id%2].at(id/2);}
 };
 QueryRowDescriptor descriptor(bool integer) {
-    return {{"id","integer",false,0,23},{"k",integer?"bigint":"record",false,0,integer?20U:2249U},
+    QueryRowDescriptor fields = {{"id","integer",false,0,23},{"k",integer?"bigint":"record",false,0,integer?20U:2249U},
         {"payload","text",false,0,25}};
+    fields[2].collation=std::make_shared<const CollationDerivation>(
+        CollationDerivation{CollationDerivation::Strength::Implicit,{"pg_catalog.C","c",false}});
+    return fields;
 }
 struct Fixture {std::shared_ptr<Data> data;std::shared_ptr<PreparedQuery> query;OpPtr plan;};
 Fixture fixture(const std::string& db,Case config) {
@@ -169,7 +172,7 @@ Fixture fixture(const std::string& db,Case config) {
             column.isVariableLength=field.type=="record" || field.type=="text";schema.append(column);}
         return QueryPlanner::buildPreparedSelectPlan(&g_engine,db,query,select,schema,std::move(source),{},{},{},false,false,std::move(owner),body);
     };
-    auto plan=QueryPlanner::buildPreparedUnionAllPlan(&g_engine,db,query,root,branch,{},{},false,false);
+    auto plan=QueryPlanner::buildPreparedSetPlan(&g_engine,db,query,root,branch,{},{},false,false);
     return {std::move(data),std::move(query),std::move(plan)};
 }
 bool noSortDescriptors() {

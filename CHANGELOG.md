@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>按名称排序更快了</summary>
+
+例如，把商品按名称排列时，同一套排序规则只需准备一次。
+
+2026-11-28 · [测试报告](docs/test-report.md#text-sort-comparison-20261128) · [性能报告](docs/performance-report-2026-10-30.md#text-sort-comparison-cost-20261128)
+
+</details>
+
+<details>
 <summary>合并文字时可以指定排序规则</summary>
 
 例如，合并两份商品清单后，可以指定怎样排列商品名称。
@@ -15,15 +24,6 @@
 例如，把两个仓库的库存合在一起，再找出某个商品在两边的记录。
 
 2026-11-28 · [使用方法](docs/MANUAL.md#derived-set-query) · [测试报告](docs/test-report.md#derived-set-query-20261128) · [性能报告](docs/performance-report-2026-10-30.md#derived-set-query-cost-20261128)
-
-</details>
-
-<details>
-<summary>可以先从两组里各挑一条记录，再合并</summary>
-
-例如，先从两个仓库各找出库存最多的一件商品，再合并结果。
-
-2026-11-28 · [使用方法](docs/MANUAL.md#parenthesized-subquery) · [测试报告](docs/test-report.md#parenthesized-subquery-20261128) · [性能报告](docs/performance-report-2026-10-30.md#parenthesized-subquery-cost-20261128)
 
 </details>
 

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 复用文字排序比较器
+
+普通查询的默认文字排序及集合查询中受支持的文字排序可以复用区域设置。测试覆盖按列排序、空值次序、定长字符、磁盘归并和 `WITH TIES`，并核对了磁盘记录中的区域标记。`SQL-10`、`QRY-06` 和 `QRY-10` 保持部分实现。 [测试报告](test-report.md#text-sort-comparison-20261128) · [性能报告](performance-report-2026-10-30.md#text-sort-comparison-cost-20261128)
+
 ## 2026-11-28 · 合并查询的文字规则
 
 验证了显式规则的命名、`UNION ALL` 下的隐式规则冲突、外层排序、定长字符填充和系统区域排序。受支持的按字节排序可直接比较。`SQL-10`、`SQL-11` 和 `QRY-06` 保持部分实现。 [测试报告](test-report.md#set-collation-20261128) · [性能报告](performance-report-2026-10-30.md#set-collation-cost-20261128)
