@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 检查查询是否返回数据
+
+PostgreSQL 的 `EXISTS` 通常读到第一条结果就可以停止。用单个值做 `IN` 比较时，子查询必须只有一列，找不到匹配值时仍要考虑空值。SQLite 也按是否读到行来判断 `EXISTS`。DuckDB 能把引用外层列的子查询改写为连接，减少对同一份数据的重复读取。本项目把 `EXISTS (TABLE …)` 和单列 `IN (TABLE …)` 接入已有的逐行查询执行路径。 [PostgreSQL 子查询](https://www.postgresql.org/docs/18/functions-subquery.html) · [SQLite 表达式](https://www.sqlite.org/lang_expr.html#the_exists_operator) · [DuckDB 相关子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql) · [本项目测试](test-report.md#table-query-expressions-20261128)
+
 ## 2026-11-28 · 直接查询表的所有列
 
 PostgreSQL 用 `TABLE relation` 简写 `SELECT * FROM relation`。DuckDB 提供以 `FROM` 开头的语法，省略 `SELECT` 时读取所有列。SQLite 在 `SELECT` 的结果列中使用 `*` 读取所有列。本项目让 `TABLE` 与已经绑定列类型的查询共用执行器，可用于普通查询、`WITH`、派生表、集合运算和写入来源。行锁和部分表达式子查询仍有差距。 [PostgreSQL 查询语法](https://www.postgresql.org/docs/18/sql-select.html) · [DuckDB FROM 语法](https://duckdb.org/docs/stable/sql/query_syntax/from) · [SQLite SELECT](https://www.sqlite.org/lang_select.html) · [测试报告](test-report.md#table-query-root-20261128)

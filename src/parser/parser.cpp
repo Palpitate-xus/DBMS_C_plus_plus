@@ -2456,7 +2456,8 @@ static ExprPtr parseRangeExpr(const std::vector<std::string>& tokens, size_t& po
             if (pos < tokens.size() &&
                 (SQLParser::toLower(tokens[pos]) == "select" ||
                  SQLParser::toLower(tokens[pos]) == "with" ||
-                 SQLParser::toLower(tokens[pos]) == "values")) {
+                 SQLParser::toLower(tokens[pos]) == "values" ||
+                 SQLParser::toLower(tokens[pos]) == "table")) {
                 // Subquery IN predicates are planned separately; retain their
                 // SQL text for that path rather than treating SELECT as a
                 // scalar list element.
@@ -3061,7 +3062,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
         size_t query = begin;
         while (query < tokens.size() && tokens[query] == "(") ++query;
         const auto first = query < tokens.size() ? SQLParser::toLower(tokens[query]) : std::string();
-        if (first != "select" && first != "values" && first != "with")
+        if (first != "select" && first != "values" && first != "with" && first != "table")
             throw DbError("42601", "ARRAY requires a subquery inside parentheses");
         pos = begin;
         int depth = 1;
@@ -3222,7 +3223,8 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
         if (pos < tokens.size() &&
             (SQLParser::toLower(tokens[pos]) == "select" ||
              SQLParser::toLower(tokens[pos]) == "with" ||
-             SQLParser::toLower(tokens[pos]) == "values")) {
+             SQLParser::toLower(tokens[pos]) == "values" ||
+             SQLParser::toLower(tokens[pos]) == "table")) {
             std::string subq;
             int depth = 1;
             while (pos < tokens.size() && depth > 0) {
@@ -12427,7 +12429,7 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
                         if (tokens[i] != "(") continue;
                         const auto head = toLower(tokens[i + 1]);
                         if (head == "select" || head == "with" ||
-                            head == "values")
+                            head == "values" || head == "table")
                             throw DbError("0A000", "cannot use subquery in check constraint");
                     }
                     ++pos;

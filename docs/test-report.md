@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="table-query-expressions-20261128"></a>
+## 2026-11-28 · TABLE 子查询和物化视图读取
+
+用同一个客户端脚本与 PostgreSQL 18.6 比较有记录和空表、额外括号、偏移、`LIMIT 0`、包含空值的单列比较、单行值和数组。二进制协议核对了普通查询、派生表和 `VALUES` 的列类型与实际数值。`TABLE` 可读取已填充的物化视图，按列排序并限制行数。物化视图结果报告本实例的视图编号和列序号，未填充时返回 `55000`。 [客户端专项](../tests/table_query_protocol_e2e_test.py)
+
+旧版对非空表的 `EXISTS (TABLE …)` 返回假，单列 `IN` 和取单个值会报列不存在，`ARRAY` 会报语法错误，直接查物化视图会报 `XX000`。中间版本在多一层括号时仍可能返回假，二进制客户端也可能先收到文本类型的列描述，之后收到整数值。最终受测程序通过对应测试。
+
+在 ext4 与 tmpfs 上，用新版读取旧版保存的物化视图，刷新后正常关闭或在下一次刷新提交前强制退出。新旧程序各自重启，均读到已提交的数据，包含 9,000 字节的文本、空字符串、SQL 空值和大整数。共 8 组。12 个客户端专项中有 11 个通过，另有 5 个原生专项通过。受测程序 SHA-256 为 `683894bb70da9f08fd1534303794a6781fe9e55d20460f349c5cb966c829bfd2`。
+
+未通过的客户端专项在旧版和新版上出现同一处差异。`SELECT 1 IN (SELECT 1/0)` 的扩展协议先发了布尔列描述，之后才报 `22012`。额外对照也发现三处差异。受测数据的 `(1,2) IN (TABLE pairs)` 应返回真，本项目返回假。`TABLE … FOR UPDATE` 仍报语法错误。用 `EXISTS` 读取未填充的物化视图时，可能在 `55000` 前多发一个列描述。 [既有 IN 测试](../tests/quantified_query_demand_protocol_e2e_test.py) · [性能报告](performance-report-2026-10-30.md#table-query-expressions-cost-20261128)
+
 <a id="table-query-root-20261128"></a>
 ## 2026-11-28 · TABLE 查询和继承表
 
@@ -11,7 +22,7 @@
 
 在 ext4 与 tmpfs 上，新版读取旧版写入的 9,000 字节字段与精确整数，新建 `AS TABLE` 普通视图后提交一笔修改。在下一笔事务提交前强制退出，两版重启都恢复到已提交值，也能读取新建的普通视图。共 4 组。10 个客户端专项与 4 个原生专项通过。受测程序 SHA-256 为 `d30cda84c1450ca3c3c9f2e463fd3026bdc5d68fea3a526c42519cdf32fa45f6`。
 
-受测的 `TABLE` 直接读取物化视图仍报 `XX000`，可用 `SELECT` 读取。`EXISTS (TABLE …)` 仍会把受测的非空表判为空。`IN`、标量子查询、`ARRAY` 和 `TABLE … FOR UPDATE` 仍有差距。 [兼容范围](compatibility-contract.md) · [性能报告](performance-report-2026-10-30.md#table-query-root-cost-20261128)
+该版本用 `TABLE` 直接读取物化视图时会报 `XX000`，用 `EXISTS (TABLE …)` 检查非空表时会返回假。`IN`、标量子查询、`ARRAY` 和 `TABLE … FOR UPDATE` 当时也有差距。 [后续表达式修复](#table-query-expressions-20261128) · [该版性能报告](performance-report-2026-10-30.md#table-query-root-cost-20261128)
 
 <a id="ddl-backup-parallel-20261128"></a>
 ## 2026-11-28 · 并行同步内部事务备份

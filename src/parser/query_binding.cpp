@@ -886,7 +886,7 @@ public:
             if (tokens.empty()) return "unknown";
             if (tokens.front() == "(" && tokens.size() > 1 &&
                 (SQLParser::toLower(tokens[1]) == "select" || SQLParser::toLower(tokens[1]) == "with" ||
-                 SQLParser::toLower(tokens[1]) == "values"))
+                 SQLParser::toLower(tokens[1]) == "values" || SQLParser::toLower(tokens[1]) == "table"))
                 return subquery(*literal, scopes);
             if (tokens.size() != 1)
                 throw DbError("0A000", "opaque expression requires structured preparation");
@@ -3247,7 +3247,7 @@ public:
             const auto tokens=SQLParser::tokenize(literal->value);
             if(tokens.size()>1 && tokens.front()=="(" &&
                (SQLParser::toLower(tokens[1])=="select" || SQLParser::toLower(tokens[1])=="values" ||
-                SQLParser::toLower(tokens[1])=="with"))
+                SQLParser::toLower(tokens[1])=="with" || SQLParser::toLower(tokens[1])=="table"))
                 throw DbError("0A000","RETURNING declaration does not yet support expression query children");
         } else if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(node))
             declarationExpression(unary->operand.get(),conditional);
@@ -3624,7 +3624,8 @@ class ReturningNamespaceBinder {
         else if(const auto* literal=dynamic_cast<const LiteralExpr*>(value)) {
             const auto tokens=SQLParser::tokenize(literal->value);
             if(tokens.size()>1 && tokens[0]=="(" && (SQLParser::toLower(tokens[1])=="select" ||
-                SQLParser::toLower(tokens[1])=="values" || SQLParser::toLower(tokens[1])=="with"))
+                SQLParser::toLower(tokens[1])=="values" || SQLParser::toLower(tokens[1])=="with" ||
+                SQLParser::toLower(tokens[1])=="table"))
                 throw DbError("0A000","namespace-only RETURNING query children are not implemented");
             // All other literal bytes, type names and input syntax are data
             // for existing analysis owners, never parsed/coerced here.

@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 可以保存一份当时的库存
+
+可以把库存表里的数据另存一份，留着以后查。库存变动后，可以手动刷新这份副本。
+
+[使用方法](../MANUAL.md#materialized-view) · [测试报告](../test-report.md#matview-table-query-20261128) · [性能报告](../performance-report-2026-10-30.md#matview-table-query-cost-20261128)
+
 ## 2026-11-28 · 重复运行统计脚本时，可以保留已有结果
 
 用 `CREATE MATERIALIZED VIEW IF NOT EXISTS` 保存一份销售统计。如果这份统计已经存在，再运行脚本时会保留已有数据。

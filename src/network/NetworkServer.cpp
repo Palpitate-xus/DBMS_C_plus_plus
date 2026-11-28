@@ -1988,13 +1988,19 @@ ProtocolPhysicalSource protocolPhysicalSourceFromQuery(const std::string& sql,
             if (relation.relnamespace != namespaceOid || relation.relname != source.name) continue;
             // A nearer view/virtual relation shadows a farther physical
             // table; metadata lookup must follow the same namespace order.
-            if (relation.relkind != 'r') {
+            const bool materialized = select && relation.relkind == 'm';
+            if (relation.relkind != 'r' && !materialized) {
                 result.logicalView = select && relation.relkind == 'v';
                 return result;
             }
-            const auto physical = schema == sessionTempSchemaName(session)
+            auto physical = schema == sessionTempSchemaName(session)
                 ? tempTablePrefix(session, source.name)
                 : schema == "public" ? source.name : schema + "__" + source.name;
+            if (materialized) {
+                const auto view = g_engine.resolveMaterializedView(session.currentDB, schema, source.name);
+                if (!view) return result;
+                physical = view->backingTable;
+            }
             if (!g_engine.tableExists(session.currentDB, physical)) return result;
             result.table = g_engine.getTableSchema(session.currentDB, physical);
             result.relationOid = relation.oid; actualSchema = schema;
@@ -2408,6 +2414,19 @@ void retainProtocolArrayConstructorModifiers(const std::string& sql,
 std::vector<QueryBindingDatum> protocolMetadataParameters(const Session& session,
     const std::vector<uint32_t>& parameterOids);
 
+std::string parenthesizedQueryHead(const LiteralExpr& literal) {
+    const auto tokens = SQLParser::tokenize(literal.value);
+    if (tokens.empty() || tokens.front() != "(") return {};
+    const auto start = std::find_if_not(tokens.begin(), tokens.end(),
+        [](const auto& token) { return token == "("; });
+    return start == tokens.end() ? std::string{} : SQLParser::toLower(*start);
+}
+
+bool isParenthesizedQuery(const LiteralExpr& literal) {
+    const auto head = parenthesizedQueryHead(literal);
+    return head == "select" || head == "with" || head == "values" || head == "table";
+}
+
 // A VALUES declaration owns modifiers independently of its values. Reuse
 // the existing type binder, not a query plan, data length or cached portal.
 // CASE/query children and other incremental query hosts keep their owners.
@@ -2425,12 +2444,7 @@ std::optional<QueryRowDescriptor> protocolValuesDeclaration(
     std::function<bool(const Expr*)> scalar=[&](const Expr* value) {
         if(!value || value->preparedSubquery)return false;
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(value)) {
-            const auto tokens=SQLParser::tokenize(literal->value);
-            if(tokens.size()>1 && tokens[0]=="(") {
-                const auto command=SQLParser::toLower(tokens[1]);
-                if(command=="select" || command=="with" || command=="values")return false;
-            }
-            return true;
+            return !isParenthesizedQuery(*literal);
         }
         if(dynamic_cast<const ParameterExpr*>(value))return true;
         if(const auto* cast=dynamic_cast<const CastExpr*>(value))return scalar(cast->operand.get());
@@ -2703,9 +2717,7 @@ bool describePreparedSetResult(const ProtocolQuerySyntax& syntax, Session& sessi
         if (const auto* literal = dynamic_cast<const LiteralExpr*>(value)) {
             // This is the parser's SQL-child grammar envelope, not arbitrary
             // string data or a search for UNION in rendered expression text.
-            const auto origin = SQLParser::tokenize(literal->value);
-            if (origin.size()>1 && origin.front()=="(" &&
-                (SQLParser::toLower(origin[1])=="select" || SQLParser::toLower(origin[1])=="with" || SQLParser::toLower(origin[1])=="values")) {
+            if (isParenthesizedQuery(*literal)) {
                 const auto parsedChild=parser.parseForBinding(literal->value);
                 return parsedChild.isValid() && setQuery(dynamic_cast<const SelectStmt*>(parsedChild.stmt.get()));
             }
@@ -2778,10 +2790,7 @@ bool describePreparedQueryHostResult(const ProtocolQuerySyntax& syntax, Session&
             // The parser's actual SQL-child envelope, not a keyword in a
             // string datum. Preparation supplies its static child output
             // without executing rows, sort keys or volatile projections.
-            const auto origin = SQLParser::tokenize(literal->value);
-            return origin.size() > 1 && origin.front() == "(" &&
-                (SQLParser::toLower(origin[1]) == "select" ||
-                 SQLParser::toLower(origin[1]) == "with" || SQLParser::toLower(origin[1]) == "values");
+            return isParenthesizedQuery(*literal);
         }
         if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(value))
             return queryChild(binary->left.get()) ||
@@ -3010,9 +3019,7 @@ bool describePreparedOrdinarySourceResult(const ProtocolQuerySyntax& syntax, Ses
         }
         if(const auto* column=dynamic_cast<const ColumnRefExpr*>(value))return column->column!="*";
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(value)) {
-            const auto origin=SQLParser::tokenize(literal->value);
-            return literal->value!="*" && !(origin.size()>1 && origin.front()=="(" &&
-                (SQLParser::toLower(origin[1])=="select" || SQLParser::toLower(origin[1])=="with"));
+            return literal->value != "*" && !isParenthesizedQuery(*literal);
         }
         if(const auto* cast=dynamic_cast<const CastExpr*>(value))return ordinary(cast->operand.get(),false);
         if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(value))return ordinary(unary->operand.get(),false);
@@ -3476,9 +3483,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             // Initial parser SQL children are retained literal envelopes;
             // they are not preparedSubquery ASTs until the query host binds.
             // Leave that owner intact, and never inspect arbitrary string data.
-            const auto origin=SQLParser::tokenize(literal->value);
-            if(origin.size()>1 && origin.front()=="(" &&
-               (SQLParser::toLower(origin[1])=="select" || SQLParser::toLower(origin[1])=="with" || SQLParser::toLower(origin[1])=="values"))return false;
+            if (isParenthesizedQuery(*literal)) return false;
         }
         return true;
     };
@@ -4558,9 +4563,9 @@ bool describePreparedMultirowExpression(const ProtocolQuerySyntax& querySyntax, 
         if(const auto* row=dynamic_cast<const RowExpr*>(expression))
             for(const auto& item:row->elements)if(value(item.get()))return true;
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(expression);literal && literal->typeName.empty()) {
-            const auto tokens=SQLParser::tokenize(literal->value);
-            if(tokens.size()>2 && tokens.front()=="(" && tokens.back()==")" &&
-                (SQLParser::toLower(tokens[1])=="select" || SQLParser::toLower(tokens[1])=="with" || SQLParser::toLower(tokens[1])=="values")) {
+            const auto head = parenthesizedQueryHead(*literal);
+            if (head == "table") return true;
+            if ((head == "select" || head == "with" || head == "values") && literal->value.back() == ')') {
                 const auto child=parser.parseForBinding(literal->value.substr(1,literal->value.size()-2));
                 if(child.isValid() && statement(child.stmt.get()))return true;
             }
@@ -4633,11 +4638,7 @@ bool describePreparedLogicalValuesResult(const std::string& sql,Session& session
            dynamic_cast<const ParameterExpr*>(expression))return false;
         const auto child=[&](const Expr* node){return value(node,hasSource,depth+1);};
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(expression)) {
-            const auto tokens=SQLParser::tokenize(literal->value);
-            if(tokens.size()>1 && tokens.front()=="(") {
-                const auto command=SQLParser::toLower(tokens[1]);
-                if(command=="select" || command=="with" || command=="values")return false;
-            }
+            if (isParenthesizedQuery(*literal)) return false;
             return literal->value!="*" || hasSource;
         }
         if(dynamic_cast<const ColumnRefExpr*>(expression))return hasSource;

@@ -1615,6 +1615,19 @@ WITH current_stock AS (TABLE ONLY stock)
 
 要直接筛选行，请用 `SELECT … WHERE …`，也可以在外层查询中筛选 `FROM (TABLE stock) AS s`。 [测试范围](test-report.md#table-query-root-20261128)
 
+`TABLE` 也能读取已经填充的物化视图。假设 `stock_snapshot` 保存了上次刷新时的库存，`TABLE stock_snapshot` 就会读取那份库存。执行 `REFRESH MATERIALIZED VIEW … WITH NO DATA` 后，需要重新填充才能查询。
+
+用 `EXISTS` 可以检查有没有记录。如果来源只有一列，也可以检查某个值是否存在、取出一个值或把结果放进数组。
+
+```sql
+SELECT EXISTS (TABLE stock);
+SELECT 42 IN (TABLE product_ids);
+SELECT (TABLE product_ids ORDER BY id LIMIT 1);
+SELECT ARRAY(TABLE product_ids ORDER BY id);
+```
+
+上面的例子假设 `product_ids` 只有 `id` 一列。取一个值时，零行返回 SQL 空值，多于一行会报错。用 `IN` 检查时，如果未找到相等的值而来源包含 SQL 空值，结果为 SQL 空值。多列行构造器的 `IN` 和 `TABLE … FOR UPDATE` 仍有兼容差距。 [测试范围](test-report.md#table-query-expressions-20261128)
+
 ### 基础查询
 
 `WHERE id BETWEEN 1000 AND 1100` 包含两端，起点大于终点时没有匹配。普通表使用单列整数主键，范围命中的记录较少且集中时，查询可以直接用主键查找。按主键排序并限制行数时，数据库可以在范围内取够就停。 [测试与范围](test-report.md#integer-between-range-20261123)

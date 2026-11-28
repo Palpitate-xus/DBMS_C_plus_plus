@@ -7,6 +7,57 @@ from compat import pg_diff_runner as runner
 from session_setting_functions_protocol_e2e_test import Wire
 
 
+def check_binary_row(wire, sql, columns, values):
+    frames = wire.exchange(wire.parse(sql) + wire.bind(result_format=1) + wire.describe_portal() +
+                           wire.execute() + wire.packet(b'S'))
+    assert [kind for kind, _ in frames] == [b'1', b'2', b'T', b'D', b'C', b'Z'], (sql, frames)
+    assert wire.client.row_description_fields(frames) == columns, (sql, frames)
+    assert wire.client.data_row_values(frames) == [values], (sql, frames)
+    assert frames[-2:] == [(b'C', b'SELECT 1\0'), (b'Z', b'I')], (sql, frames)
+
+
+def check_table_expressions(wire):
+    wire.command('CREATE TABLE table_inputs (n bigint)', 'CREATE TABLE')
+    wire.command('CREATE TABLE empty_table_inputs (n bigint)', 'CREATE TABLE')
+    wire.command('INSERT INTO table_inputs VALUES (9007199254740993), (NULL)', 'INSERT 0 2')
+
+    for expression, expected in (
+        ('EXISTS (TABLE table_inputs)', 't'),
+        ('EXISTS ((TABLE table_inputs))', 't'),
+        ('EXISTS (TABLE table_inputs OFFSET 1)', 't'),
+        ('EXISTS (TABLE table_inputs LIMIT 0)', 'f'),
+        ('NOT EXISTS (TABLE empty_table_inputs)', 't'),
+        ('9007199254740993 IN (TABLE table_inputs)', 't'),
+        ('7 IN (TABLE table_inputs)', None),
+        ('7 NOT IN (TABLE table_inputs)', None),
+        ('NULL::bigint IN (TABLE empty_table_inputs)', 'f'),
+        ('9007199254740993 = ANY (TABLE table_inputs)', 't'),
+        ('7 < ALL (TABLE table_inputs)', None),
+        ('7 < ALL (TABLE empty_table_inputs)', 't'),
+    ):
+        wire.query(f'SELECT {expression} AS result', rows=[(expected,)], fields=[('result', 16)])
+
+    wire.query('SELECT (TABLE table_inputs ORDER BY n NULLS LAST LIMIT 1) AS result',
+               rows=[('9007199254740993',)], fields=[('result', 20)])
+    wire.query('SELECT (TABLE empty_table_inputs) AS result', rows=[(None,)], fields=[('result', 20)])
+    wire.query('SELECT (TABLE table_inputs) AS result', tag=None, state='21000')
+    wire.query('SELECT ARRAY(TABLE table_inputs ORDER BY n NULLS LAST) AS result',
+               rows=[('{9007199254740993,NULL}',)], fields=[('result', 1016)])
+    wire.query('SELECT ARRAY(TABLE empty_table_inputs) AS result', rows=[('{}',)], fields=[('result', 1016)])
+
+    scalar = '(TABLE table_inputs ORDER BY n NULLS LAST LIMIT 1)'
+    bigint_cell = struct.pack('!q', 9007199254740993)
+    value_column = (b'value', 0, 0, 20, 8, -1, 1)
+    check_binary_row(wire, f'SELECT EXISTS ((TABLE table_inputs)) AS present, {scalar} AS value',
+                     [(b'present', 0, 0, 16, 1, -1, 1), value_column], [b'\x01', bigint_cell])
+    for sql in (
+        f'SELECT {scalar} AS value FROM table_inputs LIMIT 1',
+        f'SELECT q.value FROM (SELECT {scalar} AS value) q',
+    ):
+        check_binary_row(wire, sql, [value_column], [bigint_cell])
+    check_binary_row(wire, f'VALUES ({scalar})', [(b'column1', 0, 0, 20, 8, -1, 1)], [bigint_cell])
+
+
 def check_table_queries(wire):
     wire.command('CREATE SCHEMA stock_data', 'CREATE SCHEMA')
     wire.command('CREATE TABLE stock_data."Stock" (id int, qty bigint, note varchar(8))', 'CREATE TABLE')
@@ -81,13 +132,35 @@ def check_table_queries(wire):
     wire.query('SELECT id FROM stock_data.own_stock ORDER BY id', rows=[('1',), ('2',)],
                tag='SELECT 2', fields=[('id', 23)])
     wire.command('REFRESH MATERIALIZED VIEW stock_data.own_stock', 'REFRESH MATERIALIZED VIEW')
-    wire.query('SELECT id FROM stock_data.own_stock ORDER BY id', rows=[('1',), ('2',)],
+    wire.query('TABLE stock_data.own_stock ORDER BY id', rows=[('1',), ('2',)],
+               tag='SELECT 2', fields=[('id', 23)])
+    wire.query('TABLE stock_data.own_stock ORDER BY id DESC LIMIT 1', rows=[('2',)], fields=[('id', 23)])
+    view_reply = wire.send_statements("SELECT 'stock_data.own_stock'::regclass::oid AS oid")
+    view_oid = int(wire.client.data_row_values(view_reply)[0][0])
+    check_binary_row(wire, 'TABLE stock_data.own_stock ORDER BY id DESC LIMIT 1',
+                     [(b'id', view_oid, 1, 23, 4, -1, 1)], [struct.pack('!i', 2)])
+    wire.query('SELECT EXISTS (TABLE stock_data.own_stock) AS result',
+               rows=[('t',)], fields=[('result', 16)])
+    wire.query('TABLE stock_data.own_stock LIMIT 0', rows=[], tag='SELECT 0', fields=[('id', 23)])
+    wire.command('REFRESH MATERIALIZED VIEW stock_data.own_stock WITH NO DATA', 'REFRESH MATERIALIZED VIEW')
+    wire.query('TABLE stock_data.own_stock', tag=None, state='55000')
+    wire.query('TABLE stock_data.own_stock LIMIT 0', tag=None, state='55000')
+    for expression, state in (
+        ('EXISTS (TABLE missing_stock)', '42P01'),
+        ('1 IN (TABLE "Stock")', '42601'),
+        ('(TABLE "Stock" LIMIT 1)', '42601'),
+        ('ARRAY(TABLE "Stock")', '42601'),
+    ):
+        wire.query(f'SELECT {expression} AS result', tag=None, state=state)
+    wire.command('REFRESH MATERIALIZED VIEW stock_data.own_stock', 'REFRESH MATERIALIZED VIEW')
+    wire.query('TABLE stock_data.own_stock ORDER BY id', rows=[('1',), ('2',)],
                tag='SELECT 2', fields=[('id', 23)])
     wire.command('CREATE TABLE public."Stock" (id int, qty bigint, note varchar(8))', 'CREATE TABLE')
     wire.command('INSERT INTO public."Stock" VALUES (9,99,NULL)', 'INSERT 0 1')
     wire.command('SET search_path TO public, stock_data', 'SET')
     table('TABLE "Stock"', [('9', '99', None)])
     table('TABLE stock_data.stock_view ORDER BY id', [first, second])
+    check_table_expressions(wire)
 
 
 def main():

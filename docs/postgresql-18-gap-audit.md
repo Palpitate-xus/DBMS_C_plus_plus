@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · TABLE 子查询和物化视图读取
+
+受测的 `EXISTS`、单列比较、单个值与数组表达式可以用 `TABLE` 作为子查询。已填充的物化视图也可以直接用 `TABLE` 查询。多列行构造器的 `IN` 和 `TABLE … FOR UPDATE` 仍有差距。`SQL-04`、`SQL-11`、`CAT-17` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#table-query-expressions-20261128) · [性能报告](performance-report-2026-10-30.md#table-query-expressions-cost-20261128)
+
 ## 2026-11-28 · TABLE 可以作为独立查询
 
 受测的普通查询、`WITH`、派生表、集合运算、普通视图定义和 `INSERT` 来源支持 `TABLE`。列类型、长度、来源编号、二进制值及命令结果均与 PostgreSQL 18.6 对照。`SQL-01`、`SQL-11`、`CAT-16`、`PROTO-02`、`PROTO-03` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#table-query-root-20261128) · [性能报告](performance-report-2026-10-30.md#table-query-root-cost-20261128)

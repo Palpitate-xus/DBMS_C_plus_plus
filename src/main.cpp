@@ -5982,10 +5982,17 @@ static bool containsPreparedMultirowExpression(const dbms::Expr* value) {
             call->args.size() == 1) {
             const auto* child = dynamic_cast<const dbms::LiteralExpr*>(call->args.front().get());
             if (child) {
+                if (child->preparedSubquery) return true;
                 const auto origin = dbms::SQLParser::tokenize(child->value);
-                if (child->preparedSubquery || (origin.size() > 1 && origin.front() == "(" &&
-                    (dbms::SQLParser::toLower(origin[1]) == "select" || dbms::SQLParser::toLower(origin[1]) == "with")))
-                    return true;
+                if (!origin.empty() && origin.front() == "(") {
+                    const auto start = std::find_if_not(origin.begin(), origin.end(),
+                        [](const auto& token) { return token == "("; });
+                    if (start != origin.end()) {
+                        const auto head = dbms::SQLParser::toLower(*start);
+                        if (head == "select" || head == "with" || head == "values" || head == "table")
+                            return true;
+                    }
+                }
             }
         }
         for(const auto& arg:call->args)if(containsPreparedMultirowExpression(arg.get()))return true;
@@ -20504,7 +20511,8 @@ static pair<bool, bool> scalarQueryRoles(const dbms::Expr* expression, bool scal
             (tokens.size() > 1 && tokens[0] == "(" &&
              (dbms::SQLParser::toLower(tokens[1]) == "select" ||
               dbms::SQLParser::toLower(tokens[1]) == "with" ||
-              dbms::SQLParser::toLower(tokens[1]) == "values"));
+              dbms::SQLParser::toLower(tokens[1]) == "values" ||
+              dbms::SQLParser::toLower(tokens[1]) == "table"));
         return {query && scalar, query && !scalar};
     }
     pair<bool, bool> result{};
@@ -21075,7 +21083,8 @@ class PreparedWithDmlRuntime {
     vector<shared_ptr<dbms::Operator>> mutationReadPlans_;
 
     vector<string> selectedColumns(const dbms::Stmt* root,
-                                   const dbms::PreparedQuery::SourceRange& source) const {
+                                   const dbms::PreparedQuery::SourceRange& source,
+                                   const dbms::TableSchema& schema) const {
         set<size_t> ordinals;
         const auto use = [&](const optional<dbms::QueryColumnBinding>& binding) {
             if (binding && binding->sourceOrdinal == source.ordinal)
@@ -21174,12 +21183,10 @@ class PreparedWithDmlRuntime {
                 for(size_t i=0;i<source.columns.size();++i) ordinals.insert(i);
         }
         if (ordinals.empty()) return {};
-        const auto schema = source.relationName.empty() ? dbms::TableSchema{} :
-            g_engine.getTableSchema(session_.currentDB, physical(source, session_));
         vector<string> names;
         names.reserve(ordinals.size());
         for (const size_t ordinal : ordinals)
-            names.push_back(source.relationName.empty() ? source.columns.at(ordinal).name : schema.cols[ordinal].dataName);
+            names.push_back(schema.cols.at(ordinal).dataName);
         return names;
     }
 
@@ -21200,11 +21207,12 @@ class PreparedWithDmlRuntime {
             ? range.relationName : range.relationSchema+"__"+range.relationName;
     }
     void checkPhysicalSourcePermission(const dbms::Stmt* owner,
-            const dbms::PreparedQuery::SourceRange& range, const string& table) const {
+            const dbms::PreparedQuery::SourceRange& range, const string& table,
+            const dbms::TableSchema& schema) const {
         if (canReadWholeTable(session_, table)) return;
         if(!checkTablePermission(session_,table,dbms::StorageEngine::TablePrivilege::Select))
             throw dbms::DbError("42501","permission denied for mutation source");
-        const auto columns=selectedColumns(owner,range);
+        const auto columns=selectedColumns(owner,range,schema);
         if(!columns.empty() && !g_engine.hasColumnPermission(session_.currentDB,table,
             effectiveSessionRole(session_),dbms::StorageEngine::TablePrivilege::Select,columns))
             throw dbms::DbError("42501","permission denied for selected mutation source columns");
@@ -21240,6 +21248,7 @@ class PreparedWithDmlRuntime {
         if (descendants.empty() && !emptyProjection &&
             (select != readRoot_ || (!select->whereClause && !storedCount && !orderedPrimaryPage && !orderedBtreePage))) return {};
         auto parent=g_engine.getTableSchema(session_.currentDB,table);
+        if (parent.tablename != table) return {};
         const bool declaredFilter = select == readRoot_ &&
             dbms::QueryPlanner::usesDeclaredFilterCollations(*select, parent);
         if (descendants.empty()) {
@@ -21247,13 +21256,13 @@ class PreparedWithDmlRuntime {
                 !(storedCount && dbms::QueryPlanner::usesStoredCountSource(
                     g_engine, session_.currentDB, *select, parent, range.ordinal)))
                 return {};
-            checkPhysicalSourcePermission(select, range, table);
+            checkPhysicalSourcePermission(select, range, table, parent);
             if (declaredFilter) readRootDeclaredCollations_ = true;
             schema = std::move(parent);
             return make_unique<dbms::TableScanOp>(&g_engine, session_.currentDB, table);
         }
         if(!dbms::supportsInheritedTableSource(g_engine,session_.currentDB,parent,descendants))return {};
-        checkPhysicalSourcePermission(select,range,table);
+        checkPhysicalSourcePermission(select,range,table,parent);
         if (declaredFilter) readRootDeclaredCollations_ = true;
         schema=std::move(parent);
         return dbms::makeInheritedTableSource(g_engine,session_.currentDB,schema,range,descendants);
@@ -21705,13 +21714,26 @@ class PreparedWithDmlRuntime {
                 virtualRows=make_shared<dbms::PreparedQueryRows>(preparedPgSettingsRows(session_));
             } else if(item->type==dbms::FromItem::Type::Table && !range.cteStatement) {
                 if(range.relationName.empty())throw dbms::DbError("XX000","mutation base source has no physical identity");
-                const auto table=physical(range,session_);
-                checkPhysicalSourcePermission(owner,range,table);
+                auto table=physical(range,session_);
                 scanSchema=g_engine.getTableSchema(session_.currentDB,table);
+                bool materializedSource = false;
+                if (scanSchema.tablename != table) {
+                    // The bound name identifies the view. Only its stored
+                    // rows use the backing relation's physical name.
+                    if (const auto materialized = g_engine.resolveMaterializedView(session_.currentDB,
+                            range.relationSchema.empty() ? "public" : range.relationSchema, range.relationName)) {
+                        if (!materialized->populated)
+                            throw dbms::DbError("55000", "materialized view has not been populated");
+                        table = materialized->backingTable;
+                        scanSchema = g_engine.getTableSchema(session_.currentDB, table);
+                        materializedSource = true;
+                    }
+                }
                 if(scanSchema.len()!=range.columns.size())throw dbms::DbError("XX000","mutation source descriptor differs from physical relation");
+                checkPhysicalSourcePermission(owner,range,table,scanSchema);
                 dbms::OpPtr physicalScan;
                 const auto* select=dynamic_cast<const dbms::SelectStmt*>(owner);
-                if(readRoot_ && select && !hasCurrentQueryWindows(select) && ordinaryPhysicalRange(range) &&
+                if(!materializedSource && readRoot_ && select && !hasCurrentQueryWindows(select) && ordinaryPhysicalRange(range) &&
                    !item->only && canReadWholeTable(session_,table)) {
                     const auto descendants=dbms::inheritedTableDescendants(g_engine,session_.currentDB,table);
                     if(dbms::supportsInheritedTableSource(g_engine,session_.currentDB,scanSchema,descendants))

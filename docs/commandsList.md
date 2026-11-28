@@ -625,7 +625,7 @@ TABLE [ONLY] table_name [*]
 [LIMIT n] [OFFSET m];
 ```
 
-读取表的所有列。支持 `FETCH FIRST`、从继承表读取、查询合并，以及用于 `WITH` 和 `FROM` 子查询。表别名和筛选条件可以写在外层 `SELECT`。 [使用手册](MANUAL.md#table-query)
+读取表或已填充物化视图的所有列。支持 `FETCH FIRST`、从继承表读取、查询合并，以及用于 `WITH` 和 `FROM` 子查询。也可用于 `EXISTS`、单列 `IN` 与 `ANY`、`ALL`、取单个值的子查询和 `ARRAY`。表别名和筛选条件可以写在外层 `SELECT`。 [使用手册](MANUAL.md#table-query)
 
 ### SELECT
 

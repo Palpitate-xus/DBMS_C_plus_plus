@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · TABLE 可以用于表达式和读取物化视图
+
+`EXISTS (TABLE …)` 可以检查有没有记录。单列来源也可以用于比较、取单个值或生成数组。直接用 `TABLE` 查询已填充的物化视图时会读取上次保存的结果。 [测试报告](test-report.md#table-query-expressions-20261128) · [性能报告](performance-report-2026-10-30.md#table-query-expressions-cost-20261128)
+
 ## 2026-11-28 · 可以用 TABLE 查询全列
 
 `TABLE` 可以单独执行，也可以用作 `WITH` 查询、派生表、集合运算和 `INSERT` 的来源。普通视图定义中的直接 `AS TABLE` 会保存成等价的 `SELECT`，便于旧程序读取。 [测试报告](test-report.md#table-query-root-20261128) · [性能报告](performance-report-2026-10-30.md#table-query-root-cost-20261128)

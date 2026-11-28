@@ -3,6 +3,20 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 bind TABLE expressions and read populated materialized views",
+      "gap_ids": ["SQL-04", "SQL-11", "CAT-17", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/parser/parser.cpp", "src/parser/query_binding.cpp", "src/main.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/table_query_protocol_e2e_test.py", "tests/matview_refresh_protocol_e2e_test.py", "tests/prepared_exists_protocol_e2e_test.py"],
+      "verification": [
+        "Compare EXISTS, single-column membership, quantified comparison, scalar and array expressions with PostgreSQL 18.6.",
+        "Check binary bigint and Boolean result descriptors, cardinality errors, and unpopulated materialized view errors.",
+        "Check committed materialized results after clean shutdown and interrupted refresh with old and new readers.",
+        "Compare equivalent sorted and single-value results against two old instances and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 support TABLE query expressions and ordinary SQL consumers",
       "gap_ids": ["SQL-01", "SQL-11", "CAT-16", "PROTO-02", "PROTO-03", "PROTO-04"],
       "status": "partial",

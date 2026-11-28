@@ -7,6 +7,13 @@
 ## 最近更新
 
 <details>
+<summary>可以用 TABLE 检查表里有没有记录</summary>
+
+用 `EXISTS (TABLE stock)` 可以判断库存表里有没有数据。也能用 `TABLE` 查看之前保存的查询结果。
+
+</details>
+
+<details>
 <summary>一条命令查看整张表</summary>
 
 输入 `TABLE stock;` 就能查看库存表里的数据。
@@ -17,13 +24,6 @@
 <summary>给表加列时，备份可以更快</summary>
 
 给订单表加一列前，数据库可以同时备份多个文件。操作失败时，备份可用来恢复数据。
-
-</details>
-
-<details>
-<summary>可以保存一份当时的库存</summary>
-
-可以把库存表里的数据另存一份，留着以后查。库存变动后，可以手动刷新这份副本。
 
 </details>
 
