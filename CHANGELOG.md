@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>一次列出很多名称更快了</summary>
+
+例如，用一条 `VALUES` 列出一批商品名称，数据库会直接使用已经读出的文字。
+
+2026-11-28 · [使用方法](docs/MANUAL.md#standalone-values) · [测试报告](docs/test-report.md#values-text-literals-20261128) · [性能报告](docs/performance-report-2026-10-30.md#values-text-literals-cost-20261128)
+
+</details>
+
+<details>
 <summary>直接写出的数据支持只读写法</summary>
 
 例如，列出几项库存数量时，可以在句尾加 `FOR READ ONLY`。给这些行加锁会报错。
@@ -15,15 +24,6 @@
 例如，用一条 `VALUES` 语句返回商品编号和各仓库的库存数量。
 
 2026-11-28 · [使用方法](docs/MANUAL.md#standalone-values) · [测试报告](docs/test-report.md#standalone-values-20261128) · [性能报告](docs/performance-report-2026-10-30.md#standalone-values-cost-20261128)
-
-</details>
-
-<details>
-<summary>按名称排序更快了</summary>
-
-在一组测试中，把 2,048 行文字排好序，耗时从约 0.52 秒降到 0.05 秒。
-
-2026-11-28 · [测试报告](docs/test-report.md#text-sort-comparison-20261128) · [性能报告](docs/performance-report-2026-10-30.md#text-sort-comparison-cost-20261128)
 
 </details>
 

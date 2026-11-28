@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 reuse typed VALUES text literals and preserve shadowed declaration identity",
+      "gap_ids": ["SQL-04", "SQL-07", "QRY-01"],
+      "status": "partial",
+      "evidence": ["src/parser/query_binding.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/values_protocol_e2e_test.py", "tests/enum_comparison_binding_protocol_e2e_test.py", "tests/values_query_clause_execution_test.cpp"],
+      "verification": [
+        "Compare built-in text and a same-named enum, literal decoding, binary frames and volatile control queries with PostgreSQL 18.6.",
+        "Verify committed rows, rollback and persistent enum identity with old and new readers after forced restarts.",
+        "Trace catalog file checks and compare identical query and insert workloads against two baseline instances and PostgreSQL."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 validate VALUES aggregate and window placement and row locking",
       "gap_ids": ["SQL-11", "QRY-07", "QRY-08"],
       "status": "partial",

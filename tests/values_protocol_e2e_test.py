@@ -126,6 +126,52 @@ def check_values_placement(wire):
                fields=[("id", 23)], tag="SELECT 3")
 
 
+def check_values_text_literals(wire):
+    text = [("column1", 25)]
+    for sql, rows in (
+        ("VALUES ('stock ''north'''), (''), ('NULL'), (NULL), ('  é  ')",
+         [("stock 'north'",), ("",), ("NULL",), (None,), ("  é  ",)]),
+        (r"VALUES (E'a\nb'::text), (E'c\\d'::pg_catalog.text), (CAST(E'x\t' AS text)), (CAST(NULL AS text))",
+         [("a\nb",), ("c\\d",), ("x\t",), (None,)]),
+        ("VALUES (TEXT 'a'), ($$new\nline$$::text), ($tag$x ' y$tag$), (NULL::text)",
+         [("a",), ("new\nline",), ("x ' y",), (None,)]),
+        ("""VALUES ('z' COLLATE "C"), (NULL), ('' COLLATE pg_catalog."C")
+         ORDER BY column1 NULLS FIRST""", [(None,), ("",), ("z",)]),
+    ):
+        wire.query(sql, rows=rows, fields=text, tag=f"SELECT {len(rows)}")
+
+    sql = "VALUES ('é'::text), (CAST('' AS pg_catalog.text)), (NULL::text), ('NULL')"
+    frames = wire.exchange(wire.parse(sql) + wire.bind(result_format=1) + wire.describe_portal() +
+                           wire.execute() + wire.packet(b"S"))
+    assert [kind for kind, _ in frames] == [b"1", b"2", b"T", b"D", b"D", b"D", b"D", b"C", b"Z"], frames
+    assert wire.client.row_description_fields(frames) == [(b"column1", 0, 0, 25, -1, -1, 1)], frames
+    assert wire.client.data_row_values(frames) == [["é".encode()], [b""], [None], [b"NULL"]], frames
+    assert frames[-2:] == [(b"C", b"SELECT 4\0"), (b"Z", b"I")], frames
+
+    wire.command("CREATE SEQUENCE values_text_seq", "CREATE SEQUENCE")
+    wire.query("VALUES (nextval('values_text_seq')::text), ('literal'), (NULL)",
+               rows=[("1",), ("literal",), (None,)], fields=text, tag="SELECT 3")
+    wire.query("VALUES (currval('values_text_seq')::text)", rows=[("1",)], fields=text)
+    wire.query("VALUES ('literal'::text(2))", tag=None, state="42601")
+
+    wire.command("CREATE SCHEMA values_text_shadow", "CREATE SCHEMA")
+    wire.command("CREATE TYPE values_text_shadow.text AS ENUM ('draft', 'sent')", "CREATE TYPE")
+    result = wire.send_statements("SELECT 'values_text_shadow.text'::regtype::oid AS type_oid")
+    enum_oid, = wire.client.data_row_values(result)[0]
+    assert int(enum_oid) > 25, result
+    wire.command("SET search_path = values_text_shadow, pg_catalog", "SET")
+    for sql in ("VALUES ('a'), ('b'), (NULL)", "VALUES ('a'::pg_catalog.text), ('b'), (NULL)"):
+        wire.query(sql, rows=[("a",), ("b",), (None,)], fields=text, tag="SELECT 3")
+    wire.query("VALUES ('draft'::text), ('sent'), (NULL)",
+               rows=[("draft",), ("sent",), (None,)], fields=[("column1", int(enum_oid))], tag="SELECT 3")
+    wire.query("VALUES ('invalid'::text)", tag=None, state="22P02")
+    wire.query("VALUES (TEXT 'invalid')", tag=None, state="22P02")
+    wire.query("VALUES ('draft'::text), ('invalid')", tag=None, state="22P02")
+    wire.query("VALUES ('a'::pg_catalog.text), ('draft'::values_text_shadow.text)", tag=None, state="42804")
+    wire.command("RESET search_path", "RESET")
+    wire.query("VALUES ('a'::text), ('b'), (NULL)", rows=[("a",), ("b",), (None,)], fields=text, tag="SELECT 3")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -247,6 +293,7 @@ def main():
         wire = Wire(client, server["sock"])
         check_bound_values(wire)
         check_values_placement(wire)
+        check_values_text_literals(wire)
         print("[VALUES STRUCTURED PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

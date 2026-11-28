@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 批量返回文字减少重复类型查询
+
+`VALUES` 在确定内置文字类型后可以沿用字符串和空值。同名枚举仍保留自己的结果类型，非法标签会报错。 [用法](MANUAL.md#standalone-values) · [测试报告](test-report.md#values-text-literals-20261128)
+
 ## 2026-11-28 · 直接写出的数据支持只读写法
 
 独立的 `VALUES` 可以使用 `FOR READ ONLY`。直接在值中使用聚合和窗口函数，或对直接写出的行要求加锁，会报告对应错误。 [用法](MANUAL.md#values-functions-and-locking) · [测试报告](test-report.md#values-placement-20261128)

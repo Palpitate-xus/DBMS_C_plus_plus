@@ -657,7 +657,7 @@ public:
             throw DbError("22P02","invalid input value for enum "+type.typeName+": "+value.value);
     }
     void bindEnumCast(const Expr* expression,const Expr* input,const std::string& spelling) {
-        if(const auto type=enumType(spelling,nullptr)) {
+        if(const auto type=enumType(spelling,expression)) {
             validateEnumLiteral(input,*type);
             valueTypeOids[expression]=type->typeOid;
             if(metadata.datumType) {
@@ -910,6 +910,13 @@ public:
                         throw DbError("22P02", "invalid input syntax for type " + literal->typeName);
                 }
                 validateDeclaredInput(literal, literal->typeName, type);
+                if (!type.empty() && type.front() == '"') {
+                    if (const auto declaredEnum = enumType(type, literal)) {
+                        auto input = *literal;
+                        input.typeName.clear();
+                        validateEnumLiteral(&input, *declaredEnum);
+                    }
+                }
                 return type;
             }
             if (literal->value == "*") return "record";
@@ -2756,6 +2763,41 @@ public:
         }
         return types;
     }
+    bool bindValuesTextLiteral(ExprPtr& field, const std::string& type) {
+        if (type != "unknown" && (type != "text" || expressionTypeOid(field.get()) != 25)) return false;
+        if (auto* collate = dynamic_cast<UnaryOpExpr*>(field.get());
+            collate && collate->op.rfind("COLLATE ", 0) == 0)
+            return bindValuesTextLiteral(collate->operand, type);
+
+        auto* input = &field;
+        if (auto* cast = dynamic_cast<CastExpr*>(field.get())) input = &cast->operand;
+        else if (auto* cast = dynamic_cast<BinaryOpExpr*>(field.get()); cast && cast->op == "::")
+            input = &cast->left;
+        auto* literal = dynamic_cast<LiteralExpr*>(input->get());
+        if (!literal || literal->preparedSubquery || literal->arraySubquery ||
+            (input != &field && !literal->typeName.empty())) return false;
+
+        const auto tokens = SQLParser::tokenize(literal->value);
+        if (tokens.size() != 1 || tokens.front().empty() ||
+            (tokens.front().front() != '\'' && SQLParser::toLower(tokens.front()) != "null")) return false;
+
+        // The lexer has decoded the SQL literal and binding resolved the
+        // builtin text codec. Keep the literal at its original query site
+        // without repeating type lookup or applying a cast to a row value.
+        if (input != &field) {
+            auto original = std::move(field);
+            field = std::move(*input);
+            field->sourceBegin = original->sourceBegin;
+            field->sourceEnd = original->sourceEnd;
+            valueTypeOids.erase(original.get());
+            valueTypeMetadata.erase(original.get());
+            valueTypeModifiers.erase(original.get());
+        }
+        literal->typeName = "text";
+        literal->analyzedPrimitiveConstant = true;
+        valueTypeOids[literal] = 25;
+        return true;
+    }
     void checkSetLocking(const SelectStmt& select) {
         if (!select.locking.empty())
             throw DbError("0A000", "FOR " + select.locking.front().strength +
@@ -2981,7 +3023,9 @@ public:
                         std::any_of(modifierInputs.begin(), modifierInputs.end(), [&](const auto& input) {
                             return expressionTypeOid(input.second) == pg_lsn::oid;
                         });
-                    const std::string declaration = builtinWalPosition ? "pg_catalog.pg_lsn" : common;
+                    const bool builtinText = common == "text";
+                    const std::string declaration = builtinWalPosition ? "pg_catalog.pg_lsn" :
+                        builtinText ? "pg_catalog.text" : common;
                     auto descriptor = metadata.declaredType ? metadata.declaredType(declaration)
                                                            : QueryOutputColumn{"",common};
                     descriptor.name="column"+std::to_string(column+1);
@@ -2996,11 +3040,17 @@ public:
                         descriptor.typeOid = domains->commonDomain->actualOid;
                         descriptor.typeMetadata = domains->commonDomain;
                     } else {
-                        for(size_t row=0;row<inputs.size();++row)
-                            coerceCaseInput(select->valuesRows[row][column],inputs[row][column],
-                                builtinWalPosition && common_type_detail::canonical(inputs[row][column]) == "unknown"
-                                    ? declaration : common,
-                                {}, domains && domains->isDomain[row]);
+                        const auto declaredEnum = !common.empty() && common.front() == '"' && metadata.enumType
+                            ? metadata.enumType(declaration, descriptor.typeOid) : std::nullopt;
+                        for (size_t row=0; row<inputs.size(); ++row) {
+                            auto& field = select->valuesRows[row][column];
+                            const auto& input = inputs[row][column];
+                            if (builtinText && descriptor.typeOid == 25 && bindValuesTextLiteral(field, input)) continue;
+                            if (declaredEnum && input == "unknown") validateEnumLiteral(field.get(), *declaredEnum);
+                            const auto& target = (builtinWalPosition && common_type_detail::canonical(input) == "unknown") ||
+                                (builtinText && input != common) ? declaration : common;
+                            coerceCaseInput(field, input, target, {}, domains && domains->isDomain[row]);
+                        }
                     }
                     columns.push_back(std::move(descriptor));
                 }

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · `VALUES` 的文字类型选择
+
+PostgreSQL 按列选择共同类型，未知类型的字符串和空值在整列都未定型时采用内置 `text`。SQLite 用类型亲和性表达列偏好的存储类型。DuckDB 在集合运算等场景自动选择可以容纳多个输入的类型。 [PostgreSQL 类型选择](https://www.postgresql.org/docs/18/typeconv-union-case.html) · [SQLite 类型亲和性](https://www.sqlite.org/datatype3.html#type_affinity) · [DuckDB 类型转换](https://duckdb.org/docs/stable/sql/data_types/typecasting#combination-casting)
+
+本项目在分析 `VALUES` 时确定内置文字类型，直接保留已解码的字符串和空值。同名枚举及带值计算的转换继续使用各自的类型规则。 [协议与恢复](test-report.md#values-text-literals-20261128) · [性能报告](performance-report-2026-10-30.md#values-text-literals-cost-20261128)
+
 ## 2026-11-28 · `VALUES` 中的函数和行锁
 
 PostgreSQL 根据表达式在语句中的位置检查聚合、`GROUPING` 和窗口函数。行锁检查位于普通 `VALUES` 的列与排序分析之后。SQLite 允许窗口函数用于 `SELECT` 的结果列和排序。DuckDB 还允许在 `QUALIFY` 中使用窗口函数。 [PostgreSQL 聚合与窗口检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c#L451) · [PostgreSQL 行锁检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L1606) · [SQLite 窗口函数](https://www.sqlite.org/windowfunctions.html) · [DuckDB 窗口函数](https://www.duckdb.org/docs/current/sql/functions/window_functions)

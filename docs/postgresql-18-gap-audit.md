@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 固定 `VALUES` 的文字类型身份并复用字面值
+
+整列是未知类型输入时选择内置 `text`。用户同名枚举按自己的声明验证标签和返回类型。内置文字采用已解码的字面值，避免逐行重新查找类型。 [协议与恢复](test-report.md#values-text-literals-20261128) · [性能报告](performance-report-2026-10-30.md#values-text-literals-cost-20261128)
+
 ## 2026-11-28 · 检查 `VALUES` 的函数和行锁
 
 独立 `VALUES`、作为查询来源的 `VALUES` 及直接 `INSERT ... VALUES` 经过表达式位置检查。`FOR READ ONLY` 可以正常返回数据，行锁误用会报错。引用外层列的聚合以及 `VALUES ... ORDER BY` 中的聚合和窗口函数还存在差异。 [测试报告](test-report.md#values-placement-20261128)
