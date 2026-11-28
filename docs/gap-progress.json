@@ -3,6 +3,28 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 accumulate ungrouped integer sums as rows arrive",
+      "gap_ids": [
+        "QRY-07"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/executor/ExecutionPlan.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/prepared_global_aggregate_protocol_e2e_test.py",
+        "tests/prepared_global_aggregate_test.cpp"
+      ],
+      "verification": [
+        "50/50 ordinary and extended protocol comparisons matched the prior build and PostgreSQL 18.6, including binary results and re-execution with different parameters.",
+        "12 protocol and 6 native suites passed. Old-writer/new-reader and forced stops before and after commit passed on ext4 and tmpfs.",
+        "Grouping, DISTINCT and ordered aggregates use their existing paths. QRY-07 remains partial."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 resolve aggregate, window and set-returning calls before publishing column defaults",
       "gap_ids": [
         "SQL-05",

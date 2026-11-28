@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合计一列整数
+
+PostgreSQL 读取一行就更新一次合计，`sum(integer)` 使用 64 位整数保存中间结果。SQLite 的 `sumStep` 也会逐行更新合计，并区分整数和浮点输入。DuckDB 按输入类型选择合计方法，部分整数计算可以根据数值范围使用更窄的中间结果。[PostgreSQL 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [PostgreSQL 整数求和](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c) · [SQLite 实现](https://github.com/sqlite/sqlite/blob/master/src/func.c) · [DuckDB 实现](https://github.com/duckdb/duckdb/blob/main/extension/core_functions/aggregate/distributive/sum.cpp)
+
+本库现在也能在全表合计 `smallint` 和 `integer` 时逐行相加。空值会跳过，所有输入均为空时返回空值。带 `DISTINCT` 或在 `SUM` 内指定排序时仍使用原有算法。扫描和准备查询仍有开销，两轮本机磁盘测试中，PostgreSQL 合计 2,048 行约需 0.36–0.46 毫秒，本库约需 15–17 毫秒。[逐项耗时](performance-report-2026-10-30.md#integer-sum-cost-20261128)
+
 ## 2026-11-28 · 默认值可以调用哪些函数
 
 PostgreSQL 18.6 在分析函数调用时检查参数和函数种类。普通默认值中的聚合、窗口函数和返回多行的函数会分别给出错误。模式查找顺序和参数类型可以让同名自定义函数成为合法调用。DuckDB 1.4.0 的常量表达式检查也明确拒绝窗口函数和聚合。 [PostgreSQL 聚合及窗口检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c) · [PostgreSQL 函数检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c) · [DuckDB 默认值检查](https://github.com/duckdb/duckdb/blob/v1.4.0/src/planner/expression_binder/constant_binder.cpp)

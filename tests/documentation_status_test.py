@@ -41,7 +41,6 @@ def main():
     assert re.findall(r"\]\(([^)]+)\)", introduction[2]) == [
         "docs/MANUAL.md#1-快速开始", "docs/MANUAL.md#first-query", "docs/README.md",
     ]
-    assert "[查看更新日志](CHANGELOG.md)" in readme
 
     def cards(document):
         return re.findall(r"^<details>\n<summary>(.+)</summary>\n\n([^\n]+)",
@@ -53,8 +52,15 @@ def main():
     assert changelog_cards == latest
     assert readme.count("<details") == readme.count("</details>") == 3
     assert changelog.count("<details") == changelog.count("</details>") == 3
-    assert not re.search(r"^## ", changelog, re.MULTILINE)
-    assert "](docs/archive/CHANGELOG.md)" in changelog
+    assert changelog.startswith("# 更新日志\n")
+    # Catch reports or older entries accidentally left visible between cards.
+    for section, destination in (
+        (readme.split("## 最近更新", 1)[1], "CHANGELOG.md"),
+        (changelog[len("# 更新日志"):], "docs/archive/CHANGELOG.md"),
+    ):
+        outside_cards = re.sub(r"^<details>\n.*?^</details>$", "", section, flags=re.M | re.S)
+        link = re.fullmatch(r"\[([^\]\n]+)\]\(([^)]+)\)", outside_cards.strip())
+        assert link and link.group(2) == destination, outside_cards
     for stale_marker in (*canonical, "发行标识为 v", "当前状态（", "性能与并发硬化轮次",
                          "### 并发测试结果", "### 新增功能 (Phase"):
         assert stale_marker not in readme, "README retains %s" % stale_marker

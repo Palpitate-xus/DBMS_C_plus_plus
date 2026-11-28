@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 全表合计整数
+
+不分组的 `SUM(integer)` 和 `SUM(smallint)` 可以边读取边相加。复杂分组、聚合内的排序与去重仍列在 QRY-07 中，该项保持部分实现。[验证结果](test-report.md#integer-sum-20261128) · [与 PostgreSQL 的速度对比](performance-report-2026-10-30.md#integer-sum-cost-20261128)
+
 ## 2026-11-28 · 列默认值中的函数
 
 常用聚合、窗口函数或返回多行的函数写入列默认值时会报错。同名普通函数按查找顺序和参数类型处理。字符串、JSON 和部分聚合语法尚未覆盖，SQL-05 和 CAT-07 继续记为部分实现。 [测试](test-report.md#default-functions-20261128) · [耗时](performance-report-2026-10-30.md#default-function-cost-20261128)
