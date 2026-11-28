@@ -2699,6 +2699,17 @@ struct CompositeEqualityInput {
     std::optional<size_t> slot;
 };
 
+static bool compositeOperandType(const std::string&, const std::string&);
+
+static std::optional<std::string> compositeInputValue(const CompositeEqualityInput& input,
+        const PreparedQuery* query) {
+    if (!input.slot) return input.value;
+    if (!query || *input.slot >= query->parameters.size()) return {};
+    const auto& parameter = query->parameters[*input.slot];
+    if (parameter.isNull || !compositeOperandType(input.type, parameter.typeName)) return {};
+    return compositeEqualityValue(input.type, parameter.value);
+}
+
 struct CompositeSuffixBound {
     CompositeEqualityInput input;
     bool lower;
@@ -2911,7 +2922,6 @@ struct CompositeSuffixOrder {
     StoredPredicates filter;
 };
 
-static bool compositeOperandType(const std::string&, const std::string&);
 static OpPtr prefilterPreparedHeap(StorageEngine&, const std::string&, const PreparedQuery&,
                                    const SelectStmt&, const TableSchema&, OpPtr&);
 
@@ -3000,14 +3010,6 @@ class CompositePrimaryKeyScanOp final : public Operator {
     bool locked_ = false, fallbackActive_ = false, usedIndex_ = false;
     bool opened_ = false;
 
-    std::optional<std::string> inputValue(const CompositeEqualityInput& input) const {
-        if (!input.slot) return input.value;
-        if (!query_ || *input.slot >= query_->parameters.size()) return {};
-        const auto& parameter = query_->parameters[*input.slot];
-        if (parameter.isNull || !compositeOperandType(input.type, parameter.typeName)) return {};
-        return compositeEqualityValue(input.type, parameter.value);
-    }
-
     bool buildValues() {
         const auto columns = compositePrimaryColumns(schema_);
         if (schema_.physicalRelationId != relationId_ ||
@@ -3021,7 +3023,7 @@ class CompositePrimaryKeyScanOp final : public Operator {
             const auto& column = schema_.cols[input.column];
             if (column.dataName != input.name || compositeEqualityType(column) != input.type)
                 return false;
-            const auto value = inputValue(input);
+            const auto value = compositeInputValue(input, query_.get());
             if (!value) return false;
             values_.emplace(input.name, *value);
         }
@@ -3191,7 +3193,7 @@ class CompositePrimaryKeyScanOp final : public Operator {
         int64_t lower = INT64_MIN;
         int64_t upper = INT64_MAX;
         for (const auto& bound : bounds_) {
-            const auto value = inputValue(bound.input);
+            const auto value = compositeInputValue(bound.input, query_.get());
             if (!value) return false;
             int64_t endpoint = 0;
             const auto parsed = std::from_chars(value->data(), value->data() + value->size(), endpoint);
@@ -14124,18 +14126,19 @@ std::map<std::string, std::string> composite_key_lookup::compactValues(
 }
 
 std::map<std::string, std::string> composite_key_lookup::boundMutationValues(
-        const TableSchema& table, const Expr* predicate, size_t target) {
+        const TableSchema& table, const Expr* predicate, size_t target, const PreparedQuery* query) {
     const auto columns = compositePrimaryColumns(table);
     if (columns.empty() || !predicate) return {};
     std::map<size_t, CompositeEqualityInput> matches;
-    // Keep expressions outside the exact key conjunction on their existing
-    // demand path. The compact binding has no slot owner for runtime inputs.
+    // Use only a complete conjunction of key comparisons. Parameter sites
+    // admitted by the collector refer to frozen inputs of this statement.
     const auto count = collectCompositePredicates(table, columns, predicate, target, matches);
     if (count != columns.size() || matches.size() != columns.size()) return {};
     std::map<std::string, std::string> values;
     for (const auto& [ordinal, input] : matches) {
-        if (input.slot) return {};
-        values.emplace(input.name, input.value);
+        auto value = compositeInputValue(input, query);
+        if (!value) return {};
+        values.emplace(input.name, std::move(*value));
     }
     return values;
 }

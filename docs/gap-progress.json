@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 reuse complete primary key candidates for WITH and bound mutation inputs",
+      "gap_ids": ["DML-01"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/executor/ExecutionPlan.cpp", "src/executor/CompositeKeyLookup.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/primary_key_range_mutation_protocol_e2e_test.py", "tests/composite_primary_mutation_protocol_e2e_test.py", "tests/with_primary_dml_execution_protocol_e2e_test.py", "tests/with_dml_native_command_view_test.cpp"],
+      "verification": [
+        "Compare 11 data and protocol cases with PostgreSQL 18.6 and verify actual index candidate counts.",
+        "Check SQL EXECUTE rebinding, scope-correct WITH targets, old snapshots, row-lock rechecks and old/new restart recovery.",
+        "Compare the affected SQL and indexed controls against two baseline instances on ext4 and tmpfs."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 separate EXPLAIN summary timing and reuse integer range candidates for bound updates",
       "gap_ids": ["DML-01", "OPT-16"],
       "status": "partial",

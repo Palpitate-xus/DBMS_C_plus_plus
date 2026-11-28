@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 结构化更新和删除复用主键筛选
+
+受测的带 `WITH` 主语句、复合主键参数化写入和更新分析共用已有的候选行筛选。核对了真正读取的候选数量、完整条件、并发、回滚与恢复。`DML-01` 保持部分实现。 [测试报告](test-report.md#bound-mutation-key-20261128) · [性能报告](performance-report-2026-10-30.md#bound-mutation-key-cost-20261128)
+
 ## 2026-11-28 · 计划汇总与范围更新使用同一执行路径
 
 文本与 JSON 可单独控制计划、执行总耗时及各步骤计时。受测的结构化更新采用既有的整数主键范围候选，再读取实际行并检查完整条件。回归覆盖写入、回滚、隔离级别和退出恢复。`DML-01`、`OPT-16` 保持部分实现。 [测试报告](test-report.md#explain-summary-20261128) · [性能报告](performance-report-2026-10-30.md#explain-summary-cost-20261128)

@@ -2,6 +2,7 @@
 """Check complete-key mutation probes and locked-row requalification."""
 
 import importlib.util
+import json
 from pathlib import Path
 import select
 import socket
@@ -84,6 +85,26 @@ def main():
                                  'UPDATE 0'), 0)
         check_access(lambda: sql(first, update+" SET note='quote kept'"+where(5, "O''Brien")+
                                  ' RETURNING note', 'UPDATE 1', rows=[['quote kept']]), 1)
+        sql(first, f"PREPARE point_update(text,int) AS {update} SET note='sql execute' "
+            "WHERE $2=ord AND shop=$1 RETURNING note", "PREPARE")
+        check_access(lambda: sql(first, "EXECUTE point_update('O''Brien',5)", "UPDATE 1",
+                                 rows=[['sql execute']]), 1)
+        sql(first, "EXECUTE point_update(NULL,5)", "UPDATE 0", rows=[])
+        sql(first, f"INSERT INTO {table} VALUES ('NULL',6,'literal NULL')", "INSERT 0 1")
+        check_access(lambda: sql(first, "EXECUTE point_update('NULL',6)", "UPDATE 1",
+                                 rows=[['sql execute']]), 1)
+        sql(first, f"PREPARE point_delete(int,text) AS {delete} "
+            "WHERE ord=$1 AND $2=shop RETURNING note", "PREPARE")
+        check_access(lambda: sql(first, "EXECUTE point_delete(6,'NULL')", "DELETE 1",
+                                 rows=[['sql execute']]), 1)
+
+        def explained_update():
+            rows = sql(first, "EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF, SUMMARY OFF) " +
+                       update + " SET note='analyzed'" + where(5, "O''Brien") + " RETURNING note", "EXPLAIN")
+            assert json.loads(rows[0][0])["actualRows"] == 1, rows
+
+        check_access(explained_update, 1)
+        sql(first, f"SELECT note FROM {table}" + where(5, "O''Brien"), "SELECT 1", rows=[['analyzed']])
         prepare(b'write_order', update+" SET note='binary' WHERE shop=$1 AND ord=$2 RETURNING note")
         prepare(b'remove_order', delete+" WHERE ord=$2 AND shop=$1 RETURNING note")
         check_access(lambda: observe(bind(b'write_order', prefix, 2), 'UPDATE 1', rows=[['binary']]), 1)

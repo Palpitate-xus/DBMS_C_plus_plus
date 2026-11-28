@@ -1417,6 +1417,20 @@ FROM orders WHERE users.ID = orders.user_id;
 UPDATE users SET AGE = 18 WHERE AGE < 18 RETURNING *;
 ```
 
+<a id="write-by-primary-key"></a>
+
+带 `WITH` 的更新和删除也可以按整数主键范围找目标行。下面假定 `orders.id` 是整数主键。
+
+```sql
+WITH adjustment AS (SELECT 1 AS delta)
+UPDATE orders
+SET quantity = quantity + (SELECT delta FROM adjustment)
+WHERE id BETWEEN 21 AND 28
+RETURNING id, quantity;
+```
+
+通过 SQL `PREPARE` 和 `EXECUTE` 修改具有复合主键的表时，受支持的完整主键等值条件也能用索引定位。数据库仍按本次传入的值核对条件，旧快照等情形会读表核对记录。 [测试报告](test-report.md#bound-mutation-key-20261128)
+
 更新普通表时，已经单独存放的大字段只要内容完全相同，新旧记录就可以共用原来的值。例如给文章增加一次阅读量时，数据库可以保留已经保存的正文。SQL 写法和事务行为与一般更新相同。 [测试报告](test-report.md#toast-update-reuse-20261127)
 
 对普通表执行 `UPDATE articles SET views = views + 1 WHERE id = 42 RETURNING views` 时，如果语句和表的约束都无需读正文，数据库可以直接沿用已经存放的大段 `text`。使用 `RETURNING body` 时会正常读取正文。CHECK、外键、生成列、触发器和逻辑复制仍能获取它们需要的完整数据。 [测试报告](test-report.md#projected-update-toast-20261127) · [性能报告](performance-report-2026-10-30.md#projected-update-toast-cost-20261127)

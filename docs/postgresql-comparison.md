@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 多种写入方式共用主键定位
+
+PostgreSQL 的 `ModifyTable` 从下层计划取得候选行，再按写入语义处理。带写入的 `WITH` 共享语句快照。SQLite 允许由索引的连续前导列限制搜索。DuckDB 的 ART 索引用于很小范围的查找和维护主键约束。 [PostgreSQL 写入执行](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/executor/nodeModifyTable.c) · [PostgreSQL WITH](https://www.postgresql.org/docs/18/queries-with.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html) · [DuckDB 索引](https://duckdb.org/docs/2.0/sql/indexes)
+
+本项目在受测的带 `WITH` 主语句、SQL `EXECUTE` 和更新分析中共用已有的主键定位。完整条件和锁后重查仍由实际写入执行。 [测试报告](test-report.md#bound-mutation-key-20261128)
+
 ## 2026-11-28 · 分别显示总耗时和每步耗时
 
 PostgreSQL 用 `TIMING` 控制执行步骤的耗时，用 `SUMMARY` 控制计划和执行的耗时汇总。DuckDB 可分别选择查询总时间和算子耗时等指标。SQLite 提供扫描统计接口，供应用查看单次语句各循环的计数。 [PostgreSQL EXPLAIN](https://www.postgresql.org/docs/18/sql-explain.html) · [DuckDB 性能分析](https://duckdb.org/docs/2.0/dev/profiling) · [SQLite 扫描统计](https://sqlite.org/c3ref/stmt_scanstatus.html)

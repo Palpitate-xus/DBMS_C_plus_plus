@@ -4767,8 +4767,8 @@ static std::vector<std::string> boundIntegerPrimaryKeyCandidates(
 }
 
 static std::vector<std::string> boundCompositePrimaryKeyCandidates(
-        const Expr* where, const TableSchema& table, size_t target) {
-    const auto values = composite_key_lookup::boundMutationValues(table, where, target);
+        const Expr* where, const TableSchema& table, size_t target, const PreparedQuery* query = nullptr) {
+    const auto values = composite_key_lookup::boundMutationValues(table, where, target, query);
     std::vector<std::string> conditions;
     conditions.reserve(values.size());
     for (const auto& [column, value] : values)
@@ -8062,6 +8062,23 @@ class BoundDmlExecution {
         // column whose name happens to match the number.
         return {"apicond ="+stored.dataName+" "+std::to_string(number)};
     }
+    std::vector<std::string> mutationCandidates(const Expr* where,
+            StorageEngine::SqlMutationCallbacks& callbacks) const {
+        auto candidates = integerEqualityCandidates(where);
+        if (!candidates.empty() || viewSource_) return candidates;
+
+        candidates = boundCompositePrimaryKeyCandidates(where, table_, target_->ordinal, query_.get());
+        if (!candidates.empty()) return candidates;
+
+        const auto* root = query_->ast.get();
+        const auto* with = dynamic_cast<const WithStmt*>(root);
+        if (statement_ == root || (with && statement_ == with->statement.get()))
+            callbacks.integerPrimaryKeyRange = preparedMutationPrimaryKeyRange(
+                *query_, where, table_, target_->ordinal);
+        if (!callbacks.integerPrimaryKeyRange)
+            callbacks.integerHeapEquality = boundIntegerHeapEquality(where, table_, target_->ordinal);
+        return {};
+    }
     std::string joinedTargetPrimaryKeyProbe(const Expr* where) const {
         // Keep predicates to the right of an effectful expression in their
         // original order. Virtual target inputs can also execute expressions
@@ -8537,10 +8554,7 @@ private:
                 }
                 return true;
             };
-            const auto candidates = integerEqualityCandidates(update->whereClause.get());
-            if (candidates.empty() && !viewSource_ && statement_ == query_->ast.get())
-                callbacks.integerPrimaryKeyRange = preparedMutationPrimaryKeyRange(
-                    *query_, update->whereClause.get(), table_, target_->ordinal);
+            const auto candidates = mutationCandidates(update->whereClause.get(), callbacks);
             const auto status=g_engine.updateRows(session_.currentDB,physical_,{}, candidates,returning_->empty()?nullptr:&images,
                 resolver,matcher,&count,returning_->empty()?nullptr:&changes,&callbacks,virtualRows.output(),true);
             if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH UPDATE failed");
@@ -8551,14 +8565,7 @@ private:
         if (remove->whereClause || !viewFilters_.empty()) {
             matcher = [&](const SqlRow& old) { return matches(remove->whereClause.get(), old); };
         }
-        if(!viewSource_)callbacks.integerHeapEquality = boundIntegerHeapEquality(
-            remove->whereClause.get(), table_, target_->ordinal);
-        auto candidates = integerEqualityCandidates(remove->whereClause.get());
-        if (candidates.empty() && !viewSource_)
-            candidates = boundCompositePrimaryKeyCandidates(remove->whereClause.get(), table_, target_->ordinal);
-        if (candidates.empty() && !viewSource_ && statement_ == query_->ast.get())
-            callbacks.integerPrimaryKeyRange = preparedMutationPrimaryKeyRange(
-                *query_, remove->whereClause.get(), table_, target_->ordinal);
+        const auto candidates = mutationCandidates(remove->whereClause.get(), callbacks);
         const auto status=g_engine.removeRows(session_.currentDB,physical_,candidates,returning_->empty()?nullptr:&images,matcher,&count,&callbacks,virtualRows.output(),true);
         if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH DELETE failed");
         return result(deletedReturningImages(images,&virtualRows),"DELETE",count);

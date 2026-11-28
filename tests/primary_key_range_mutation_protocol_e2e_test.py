@@ -57,13 +57,13 @@ def exercise(wire, peer, schema, reference):
         wire.command("ROLLBACK", "ROLLBACK")
 
     def mutate(sql, keys, reader=wire, ready=b"I", indexed=True, fetched=None,
-               heap_rows=None, storage=storage_name):
+               heap_rows=None, storage=storage_name, command=None):
         before = scan_counts(wire, storage) if not reference else None
         frames = reader.send_statements(sql)
         rows, state, message, _, tag = runner.decode_wire_result(frames)
         assert state is None, (sql, state, message)
         assert sorted(int(row[0]) for row in rows) == sorted(keys), (sql, rows)
-        assert tag == f"{sql.split()[0]} {len(keys)}" and frames[-1] == (b"Z", ready), (sql, frames)
+        assert tag == f"{command or sql.split()[0]} {len(keys)}" and frames[-1] == (b"Z", ready), (sql, frames)
         if before is not None:
             after = scan_counts(wire, storage)
             changes = tuple(a - b for a, b in zip(after, before))
@@ -72,6 +72,16 @@ def exercise(wire, peer, schema, reference):
             assert changes[2:] == expected, (sql, changes, expected)
             if heap_rows is not None:
                 assert changes[:2] == (1, heap_rows), (sql, changes)
+
+    for statement, command, keys in (
+        (f"UPDATE {table} SET qty=qty+10 WHERE k BETWEEN 270 AND 273 RETURNING k",
+         "UPDATE", [270, 271, 272, 273]),
+        (f"DELETE FROM {table} WHERE k BETWEEN 280 AND 283 AND note IS NOT NULL RETURNING k",
+         "DELETE", [280, 282]),
+    ):
+        wire.command("BEGIN", "BEGIN", b"T")
+        mutate("WITH seed AS (SELECT 1) " + statement, keys, command=command, fetched=4, ready=b"T")
+        wire.command("ROLLBACK", "ROLLBACK")
 
     mutate(f"UPDATE {table} SET qty=qty+10 WHERE k BETWEEN 41 AND 48 RETURNING k", list(range(41, 49)))
     mutate(f"UPDATE {table} AS t SET qty=qty+10 WHERE 49<=t.k AND t.k<53 RETURNING k",
@@ -136,6 +146,8 @@ def exercise(wire, peer, schema, reference):
     peer.command(f"UPDATE {table} SET k=9001 WHERE k=2", "UPDATE 1")
     mutate(f"UPDATE {table} SET qty=75 WHERE k BETWEEN 9000 AND 9008 RETURNING k",
            [], ready=b"T", indexed=False, heap_rows=3064)
+    mutate(f"WITH seed AS (SELECT 1) UPDATE {table} SET qty=75 WHERE k BETWEEN 9000 AND 9008 RETURNING k",
+           [], command="UPDATE", ready=b"T", indexed=False, heap_rows=3064)
     wire.command("ROLLBACK", "ROLLBACK")
     mutate(f"UPDATE {table} SET qty=75 WHERE k BETWEEN 9000 AND 9008 RETURNING k", [9001])
 

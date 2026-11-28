@@ -11,6 +11,7 @@ std::map<std::string, std::string> compactValues(
 // Storage predicates for a target-only, fully bound equality conjunction.
 // The original bound WHERE still owns qualification and locked-row rechecks.
 std::map<std::string, std::string> boundMutationValues(
-    const TableSchema& table, const Expr* predicate, size_t target);
+    const TableSchema& table, const Expr* predicate, size_t target,
+    const PreparedQuery* query = nullptr);
 
 } // namespace dbms::composite_key_lookup
