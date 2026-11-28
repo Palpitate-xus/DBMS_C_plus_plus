@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 直接查询表的所有列
+
+PostgreSQL 用 `TABLE relation` 简写 `SELECT * FROM relation`。DuckDB 提供以 `FROM` 开头的语法，省略 `SELECT` 时读取所有列。SQLite 在 `SELECT` 的结果列中使用 `*` 读取所有列。本项目让 `TABLE` 与已经绑定列类型的查询共用执行器，可用于普通查询、`WITH`、派生表、集合运算和写入来源。行锁和部分表达式子查询仍有差距。 [PostgreSQL 查询语法](https://www.postgresql.org/docs/18/sql-select.html) · [DuckDB FROM 语法](https://duckdb.org/docs/stable/sql/query_syntax/from) · [SQLite SELECT](https://www.sqlite.org/lang_select.html) · [测试报告](test-report.md#table-query-root-20261128)
+
 ## 2026-11-28 · 减少等待备份文件写入的时间
 
 PostgreSQL 的 `pg_basebackup` 默认递归同步备份文件，在 Linux 上也可按文件系统同步。SQLite 的回滚日志保存将修改的页，DuckDB 会按列和批次管理数据版本。PostgreSQL 普通刷新物化视图时可以切换表文件。本项目的内部回滚备份以 16 个文件为起点并行复制或校验文件，逐个同步，全部完成后才发布目录。刷新物化视图仍依赖整库恢复点。 [PostgreSQL 备份](https://www.postgresql.org/docs/18/app-pgbasebackup.html) · [PostgreSQL 刷新实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/matview.c) · [SQLite 回滚日志](https://www.sqlite.org/atomiccommit.html) · [DuckDB 事务版本](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions) · [本项目的性能报告](performance-report-2026-10-30.md#ddl-backup-parallel-cost-20261128)

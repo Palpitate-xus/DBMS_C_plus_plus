@@ -1474,6 +1474,10 @@ SqlCommand SQLParser::classify(const std::string& sql) {
     // DQL
     if (lsql.substr(0, 6) == "select") return SqlCommand::Select;
     if (lsql.substr(0, 6) == "values") return SqlCommand::Values;
+    if (lsql.rfind("table", 0) == 0) {
+        const auto head = tokenize(lsql);
+        if (!head.empty() && head.front() == "table") return SqlCommand::Select;
+    }
     // The primary command follows the complete WITH envelope, never a
     // SELECT/DML keyword inside an auxiliary query or a quoted identifier.
     if (lsql.compare(0, 4, "with") == 0) {
@@ -1511,7 +1515,7 @@ SqlCommand SQLParser::classify(const std::string& sql) {
         }
         if (position < queryTokens.size()) {
             const std::string word = toLower(queryTokens[position]);
-            if (word == "select") return SqlCommand::Select;
+            if (word == "select" || word == "table") return SqlCommand::Select;
             if (word == "values") return SqlCommand::Values;
             if (word == "insert") return SqlCommand::Insert;
             if (word == "update") return SqlCommand::Update;
@@ -3963,6 +3967,19 @@ static std::unique_ptr<FromItem> parseFromAtom(const std::vector<std::string>& t
     return item;
 }
 
+static std::unique_ptr<FromItem> parseTableQuerySource(
+        const std::vector<std::string>& tokens, size_t& pos) {
+    size_t nameBegin = pos;
+    if (nameBegin < tokens.size() && SQLParser::toLower(tokens[nameBegin]) == "only") {
+        ++nameBegin;
+        if (nameBegin < tokens.size() && tokens[nameBegin] == "(") ++nameBegin;
+    }
+    if (nameBegin >= tokens.size() || !fromAliasIdentifier(tokens[nameBegin])) return nullptr;
+    auto source = parseFromAtom(tokens, pos);
+    if (!source || source->type != FromItem::Type::Table || !source->alias.empty()) return nullptr;
+    return source;
+}
+
 // Preserve the NATURAL modifier independently of the row-preservation kind
 // in the existing string representation (e.g. NATURAL LEFT / NATURAL FULL).
 // Plain NATURAL JOIN retains its original NATURAL spelling for callers.
@@ -4615,6 +4632,27 @@ ParseResult SQLParser::parseSelect(const std::string& sql) {
         return body;
     }
 
+    if (match(tokens, pos, "table")) {
+        ++pos;
+        stmt->fromClause = parseTableQuerySource(tokens, pos);
+        if (!stmt->fromClause) {
+            r.error = "TABLE requires a relation name without an alias";
+            return r;
+        }
+        auto allColumns = std::make_unique<ColumnRefExpr>();
+        allColumns->column = "*";
+        stmt->selectList.push_back({std::move(allColumns), {}});
+        r.error = parseQueryRootClauses(tokens, pos, *stmt);
+        if (!r.error.empty()) return r;
+        if (stmt->withTies && stmt->orderBy.empty()) {
+            r.error = "WITH TIES cannot be specified without ORDER BY clause";
+            return r;
+        }
+        r.stmt = std::move(stmt);
+        r.success = true;
+        return r;
+    }
+
     // Skip SELECT
     if (pos < tokens.size() && toLower(tokens[pos]) == "select") {
         ++pos;
@@ -5155,8 +5193,9 @@ ParseResult SQLParser::parseInsert(const std::string& sql) {
             stmt->defaultValues = true;
         }
     } else if (pos < tokens.size() &&
-               (toLower(tokens[pos]) == "select" || toLower(tokens[pos]) == "with")) {
-        // INSERT INTO ... SELECT ...
+               (toLower(tokens[pos]) == "select" || toLower(tokens[pos]) == "with" ||
+                toLower(tokens[pos]) == "table")) {
+        // INSERT INTO ... query
         std::string selectSql;
         size_t sourceEnd = tokens.size();
         int depth = 0;
@@ -6003,32 +6042,6 @@ ParseResult SQLParser::parseCreate(const std::string& sql) {
         auto stmt = parseCreateView(tokens, pos);
         if (auto* mvs = dynamic_cast<CreateViewWithOptionsStmt*>(stmt.get());
             mvs && mvs->options.empty()) {
-            const auto queryTokens = tokenize(mvs->selectSql);
-            if (match(queryTokens, 0, "table")) {
-                size_t nameBegin = 1;
-                if (match(queryTokens, nameBegin, "only")) {
-                    ++nameBegin;
-                    if (match(queryTokens, nameBegin, "(")) ++nameBegin;
-                }
-                if (nameBegin >= queryTokens.size() || !fromAliasIdentifier(queryTokens[nameBegin])) {
-                    r.error = "expected relation name after TABLE";
-                    return r;
-                }
-                size_t sourceEnd = 1;
-                const auto source = parseFromAtom(queryTokens, sourceEnd);
-                const auto tail = sourceEnd < queryTokens.size()
-                    ? toLower(queryTokens[sourceEnd]) : std::string{};
-                if (!source || source->type != FromItem::Type::Table || !source->alias.empty() ||
-                    (!tail.empty() && tail != "order" && tail != "limit" && tail != "offset" &&
-                     tail != "fetch" && tail != "union" && tail != "intersect" && tail != "except" &&
-                     tail != "for")) {
-                    r.error = "invalid TABLE query in CREATE MATERIALIZED VIEW";
-                    return r;
-                }
-                // Use the ordinary query representation for binding, storage and refresh.
-                mvs->selectSql = "SELECT * FROM " + joinParserTokens(queryTokens, 1, queryTokens.size());
-                mvs->query = parseSelect(mvs->selectSql).stmt;
-            }
             mvs->materialized = true;
             mvs->replace = isReplace;
             mvs->command = SqlCommand::CreateMaterializedView;
@@ -9589,6 +9602,16 @@ StmtPtr SQLParser::parseCreateView(const std::vector<std::string>& tokens, size_
             }
         }
         std::string selectSql = joinSqlTokens(sel);
+        if (match(sel, 0, "table")) {
+            size_t sourceEnd = 1;
+            if (!parseTableQuerySource(sel, sourceEnd)) return nullptr;
+            const auto tail = sourceEnd < sel.size() ? toLower(sel[sourceEnd]) : std::string{};
+            if (!tail.empty() && tail != "order" && tail != "limit" && tail != "offset" &&
+                tail != "fetch" && tail != "union" && tail != "intersect" && tail != "except" &&
+                tail != "for") return nullptr;
+            // Preserve the stored definition format used by earlier readers.
+            selectSql = "SELECT * FROM " + joinParserTokens(sel, 1, sel.size());
+        }
         stmt->selectSql = selectSql;
         stmt->query = parseSelect(selectSql).stmt;
         pos = tokens.size();

@@ -5602,7 +5602,7 @@ std::string commandTagFor(const std::string& sql, const std::vector<std::string>
         }
         return "DELETE 0";
     }
-    if (keyword == "select" || keyword == "show" || keyword == "values" || keyword == "with") {
+    if (keyword == "select" || keyword == "table" || keyword == "show" || keyword == "values" || keyword == "with") {
         return (keyword == "show") ? "SHOW" : "SELECT " + std::to_string(rowCount);
     }
     if (keyword == "begin") return "BEGIN";
@@ -7810,7 +7810,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
     }
 
     const std::string keyword = firstSqlKeyword(sql);
-    result.resultSet = keyword == "select" || keyword == "show" || keyword == "values" ||
+    result.resultSet = keyword == "select" || keyword == "table" || keyword == "show" || keyword == "values" ||
                        keyword == "with" || keyword == "explain";
     if (result.resultSet && !lines.empty()) {
         if (keyword == "explain") {

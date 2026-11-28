@@ -1600,6 +1600,21 @@ REPLACE INTO users (ID, NAME) VALUES (1, 'New Alice');
 
 ## 6. 查询 (DQL)
 
+<a id="table-query"></a>
+
+### 读取整张表
+
+`TABLE stock` 和 `SELECT * FROM stock` 都会读取库存表的所有列。加上 `ONLY` 可以只读取表本身的数据，省略继承子表。可以用排序和行数限制选出需要的记录。
+
+```sql
+TABLE stock;
+TABLE ONLY stock ORDER BY id DESC LIMIT 10;
+WITH current_stock AS (TABLE ONLY stock)
+    SELECT id FROM current_stock ORDER BY id;
+```
+
+要直接筛选行，请用 `SELECT … WHERE …`，也可以在外层查询中筛选 `FROM (TABLE stock) AS s`。 [测试范围](test-report.md#table-query-root-20261128)
+
 ### 基础查询
 
 `WHERE id BETWEEN 1000 AND 1100` 包含两端，起点大于终点时没有匹配。普通表使用单列整数主键，范围命中的记录较少且集中时，查询可以直接用主键查找。按主键排序并限制行数时，数据库可以在范围内取够就停。 [测试与范围](test-report.md#integer-between-range-20261123)

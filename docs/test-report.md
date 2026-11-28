@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="table-query-root-20261128"></a>
+## 2026-11-28 · TABLE 查询和继承表
+
+新版与 PostgreSQL 18.6 通过同一组客户端断言，覆盖模式限定、继承与 `ONLY`、排序与行数限制、集合运算、`WITH`、`FROM` 子查询、建普通视图以及 `INSERT` 来源。参数化查询核对 `LIMIT` 推断的 `bigint` 参数、本实例的真实关系编号、列序号与 `varchar(8)` 长度，并比较二进制的整数、空字符串和空值。`EXPLAIN TABLE` 核对目标表和命令结果，两种数据库用各自的计划名称。 [客户端专项](../tests/table_query_protocol_e2e_test.py)
+
+既有的 52 项模式与继承测试中，旧版 `aa8e098d` 创建 `SELECT id FROM ONLY inh_a.parent` 的物化视图时保存了 3 行。PostgreSQL 的预期是 1 行。新版保留定义中的 `ONLY`，52 项全部通过。还验证了重新刷新后仍只含父表数据。 [继承测试](../tests/qualified_inheritance_protocol_e2e_test.py)
+
+在 ext4 与 tmpfs 上，新版读取旧版写入的 9,000 字节字段与精确整数，新建 `AS TABLE` 普通视图后提交一笔修改。在下一笔事务提交前强制退出，两版重启都恢复到已提交值，也能读取新建的普通视图。共 4 组。10 个客户端专项与 4 个原生专项通过。受测程序 SHA-256 为 `d30cda84c1450ca3c3c9f2e463fd3026bdc5d68fea3a526c42519cdf32fa45f6`。
+
+受测的 `TABLE` 直接读取物化视图仍报 `XX000`，可用 `SELECT` 读取。`EXISTS (TABLE …)` 仍会把受测的非空表判为空。`IN`、标量子查询、`ARRAY` 和 `TABLE … FOR UPDATE` 仍有差距。 [兼容范围](compatibility-contract.md) · [性能报告](performance-report-2026-10-30.md#table-query-root-cost-20261128)
+
 <a id="ddl-backup-parallel-20261128"></a>
 ## 2026-11-28 · 并行同步内部事务备份
 

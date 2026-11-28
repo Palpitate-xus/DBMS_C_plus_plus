@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · TABLE 可以作为独立查询
+
+受测的普通查询、`WITH`、派生表、集合运算、普通视图定义和 `INSERT` 来源支持 `TABLE`。列类型、长度、来源编号、二进制值及命令结果均与 PostgreSQL 18.6 对照。`SQL-01`、`SQL-11`、`CAT-16`、`PROTO-02`、`PROTO-03` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#table-query-root-20261128) · [性能报告](performance-report-2026-10-30.md#table-query-root-cost-20261128)
+
 ## 2026-11-28 · 较小的事务备份也能并行同步文件
 
 内部回滚备份的复制组和校验组达到 16 个文件即可并行同步。目录发布前仍逐个同步文件并生成校验清单。故障重试、保存点和重启恢复经过验证。`TXN-05`、`WAL-07` 和 `BACKUP-01` 保持部分实现。 [测试报告](test-report.md#ddl-backup-parallel-20261128) · [性能报告](performance-report-2026-10-30.md#ddl-backup-parallel-cost-20261128)

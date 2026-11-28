@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 support TABLE query expressions and ordinary SQL consumers",
+      "gap_ids": ["SQL-01", "SQL-11", "CAT-16", "PROTO-02", "PROTO-03", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/parser/parser.cpp", "src/main.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/table_query_protocol_e2e_test.py", "tests/matview_refresh_protocol_e2e_test.py", "tests/view_replacement_contract_test.cpp"],
+      "verification": [
+        "Compare relation qualification, inheritance, ONLY, sorting, limits, CTEs, set operations, a view definition, and an INSERT source against PostgreSQL 18.6.",
+        "Check the actual relation OID and attribute numbers, inferred LIMIT parameter type, binary result values, and error codes.",
+        "Verify reads after interrupted writes and compare TABLE and SELECT on identical sorted results."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 overlap file synchronization for small internal DDL rollback backups",
       "gap_ids": ["TXN-05", "WAL-07", "BACKUP-01"],
       "status": "partial",

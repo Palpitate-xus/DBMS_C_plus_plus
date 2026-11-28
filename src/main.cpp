@@ -6177,8 +6177,14 @@ static bool handleExplain(const string& sql, Session& s) {
        dynamic_cast<dbms::UpdateStmt*>(explained.stmt.get()) || dynamic_cast<dbms::DeleteStmt*>(explained.stmt.get())))
         return explainPreparedDmlQuery(s,inner,opts,isJson);
     auto* explainedSelect = explained.success ? dynamic_cast<dbms::SelectStmt*>(explained.stmt.get()) : nullptr;
-    if(explainedSelect && containsPreparedMultirowExpression(*explainedSelect))
-        return explainPreparedReadQuery(s,inner,opts,isJson);
+    if (explainedSelect) {
+        const auto tokens = dbms::SQLParser::tokenize(inner);
+        const auto head = std::find_if(tokens.begin(), tokens.end(),
+            [](const auto& token) { return token != "("; });
+        if ((head != tokens.end() && dbms::SQLParser::toLower(*head) == "table") ||
+            containsPreparedMultirowExpression(*explainedSelect))
+            return explainPreparedReadQuery(s, inner, opts, isJson);
+    }
     map<string,string> boundIntegerAtoms;
     if (explainedSelect && dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*explainedSelect)) {
         const bool integerJoinProbe = probesPreparedIntegerJoin(*explainedSelect);
@@ -23571,19 +23577,8 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
     dbms::publishLastDmlResult(std::move(result));handled=true;return false;
 }
 
-// Plain VALUES keeps its established host-expression consumer. Query clauses
-// and genuine WITH/set queries retain their AST, scopes and typed producer.
-static bool handlePreparedValuesEnvelope(const string& raw, Session& session,
-                                         bool& handled) {
-    handled = false;
-    dbms::SQLParser parser;
-    const auto parsed = parser.parseForBinding(raw);
-    const auto* select = parsed.isValid()
-        ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
-    const bool valuesClauses=select && select->command==dbms::SqlCommand::Values &&
-        (!select->orderBy.empty() || select->hasRowCountClause);
-    if (!select || (!valuesClauses && select->ctes.empty() && select->setOp == dbms::SetOp::None)) return false;
-    if (!checkDB(session)) { handled = true; return true; }
+static bool executePreparedQueryEnvelope(const string& raw, Session& session) {
+    if (!checkDB(session)) return true;
     auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(session, raw));
     PreparedWithDmlRuntime runtime(session, std::move(query));
     auto result = runtime.runRead();
@@ -23595,8 +23590,21 @@ static bool handlePreparedValuesEnvelope(const string& raw, Session& session,
         cout << '\n';
     }
     dbms::publishLastDmlResult(std::move(result));
-    handled = true;
     return false;
+}
+
+// Plain VALUES retains its existing expression executor. Its query envelope
+// shares the prepared query reader.
+static bool handlePreparedValuesEnvelope(const string& raw, Session& session,
+                                         bool& handled) {
+    dbms::SQLParser parser;
+    const auto parsed = parser.parseForBinding(raw);
+    const auto* select = parsed.isValid()
+        ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
+    const bool valuesClauses=select && select->command==dbms::SqlCommand::Values &&
+        (!select->orderBy.empty() || select->hasRowCountClause);
+    handled = select && (valuesClauses || !select->ctes.empty() || select->setOp != dbms::SetOp::None);
+    return handled && executePreparedQueryEnvelope(raw, session);
 }
 
 static bool handlePreparedNamespaceCatalogQuery(const string& rawSql,Session& session,bool& handled) {
@@ -24086,6 +24094,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         return true;
     }
     string sql = sqlProcessor(effectiveRawSql);
+    if (startsWithKeyword(sql, "table")) return executePreparedQueryEnvelope(effectiveRawSql, s);
     {
         bool handled = false;
         const bool failed = executeMaintenanceProgressQuery(effectiveRawSql, s, handled);
@@ -24281,7 +24290,10 @@ static bool executeInternal(const string& rawSql, Session& s,
     // PostgreSQL ONLY: SELECT/UPDATE/DELETE ... [FROM] ONLY t restricts the
     // statement to the named table, skipping inherited children. Strip the
     // marker (bare or paren-wrapped) here; the DML handlers honor the flag.
-    {
+    const auto createCommand = startsWithKeyword(sql, "create")
+        ? dbms::SQLParser::classify(effectiveRawSql) : dbms::SqlCommand::Unknown;
+    if (createCommand != dbms::SqlCommand::CreateView &&
+        createCommand != dbms::SqlCommand::CreateMaterializedView) {
         string lsql2 = sql;
         for (auto& c : lsql2) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         size_t onlyPos = string::npos;

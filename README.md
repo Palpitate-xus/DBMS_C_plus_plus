@@ -7,6 +7,13 @@
 ## 最近更新
 
 <details>
+<summary>用一条短命令查看整张表</summary>
+
+输入 `TABLE stock` 就能查看库存表的所有列。也可以按编号排序，只看编号最大的几条记录。
+
+</details>
+
+<details>
 <summary>修改表结构前，备份等待时间可以缩短</summary>
 
 例如给订单表加一列时，数据库可以同时保存多个备份文件。操作失败后仍能恢复原来的数据。
@@ -17,13 +24,6 @@
 <summary>可以直接保存整张表的查询结果</summary>
 
 例如把商品库存保存成一份单独的记录。库存有变化后，可以按需更新这份记录。
-
-</details>
-
-<details>
-<summary>重复运行统计脚本时，可以保留已有结果</summary>
-
-用 `CREATE MATERIALIZED VIEW IF NOT EXISTS` 保存一份销售统计。如果这份统计已经存在，再运行脚本时会保留已有数据。
 
 </details>
 

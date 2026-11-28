@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 重复运行统计脚本时，可以保留已有结果
+
+用 `CREATE MATERIALIZED VIEW IF NOT EXISTS` 保存一份销售统计。如果这份统计已经存在，再运行脚本时会保留已有数据。
+
+[使用方法](../MANUAL.md#materialized-view) · [测试报告](../test-report.md#matview-ddl-preflight-20261128) · [性能报告](../performance-report-2026-10-30.md#matview-ddl-preflight-cost-20261128)
+
 ## 2026-11-28 · 重新生成统计时，省去逐行读取表结构
 
 例如重新生成一份库存统计时，数据库可以在写入整批数据时沿用已读取的列信息，省去逐行重复读取。

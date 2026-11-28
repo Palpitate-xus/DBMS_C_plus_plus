@@ -617,6 +617,16 @@ LOAD DATA INFILE '/tmp/users.csv' INTO TABLE users;
 
 ## 3. DQL - 数据查询
 
+### TABLE
+
+```sql
+TABLE [ONLY] table_name [*]
+[ORDER BY column_name [ASC | DESC] [, ...]]
+[LIMIT n] [OFFSET m];
+```
+
+读取表的所有列。支持 `FETCH FIRST`、从继承表读取、查询合并，以及用于 `WITH` 和 `FROM` 子查询。表别名和筛选条件可以写在外层 `SELECT`。 [使用手册](MANUAL.md#table-query)
+
 ### SELECT
 
 **语法**
