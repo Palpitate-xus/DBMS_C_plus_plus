@@ -605,8 +605,20 @@ cmake --build build/cmake --target check
 CREATE DATABASE mydb;
 SET compatibility_mode = extended;
 USE DATABASE mydb;
---- 现在可以开始建表和操作数据
 ```
+
+<a id="first-query"></a>
+### 建表并查询
+
+连接数据库后，可以用下面三条 SQL 创建一张订单表、添加两笔订单，再查出数量至少为 3 的订单。
+
+```sql
+CREATE TABLE orders (id integer PRIMARY KEY, quantity integer);
+INSERT INTO orders (id, quantity) VALUES (1, 2), (2, 5);
+SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
+```
+
+查询会返回一行，订单编号是 2，数量是 5。
 
 ---
 

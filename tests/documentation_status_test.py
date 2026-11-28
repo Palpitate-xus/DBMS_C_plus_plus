@@ -39,7 +39,7 @@ def main():
     assert len(introduction) == 3, introduction
     assert all("\n" not in paragraph for paragraph in introduction), introduction
     assert re.findall(r"\]\(([^)]+)\)", introduction[2]) == [
-        "docs/MANUAL.md#1-快速开始", "docs/MANUAL.md#table-star-results", "docs/README.md",
+        "docs/MANUAL.md#1-快速开始", "docs/MANUAL.md#first-query", "docs/README.md",
     ]
     assert "[查看更新日志](CHANGELOG.md)" in readme
 
