@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 宽表使用算式默认值
+
+写入大量算式默认值的耗时下降。列名是星号时，存储的生成列及检查约束可读取对应值。含列引用的默认值在建表和修改列时仍未按 PostgreSQL 规则拒绝。DML-01、SQL-07 继续列为部分实现。 [执行结果](test-report.md#expression-inputs-20261128) · [写入耗时](performance-report-2026-10-30.md#expression-default-cost-20261128)
+
 ## 2026-11-28 · 宽表写入固定默认值
 
 固定值可以直接进入原有类型检查和求值步骤，省去对同一行其他列的重复整理。含默认值的写入专项中，新旧程序 52/52 组结果相同，其中 49 组符合 PostgreSQL 18.6。DML-01 和 SQL-07 继续列为部分实现。[测试报告](test-report.md#literal-default-rows-20261128) · [宽表写入耗时](performance-report-2026-10-30.md#literal-default-cost-20261128)

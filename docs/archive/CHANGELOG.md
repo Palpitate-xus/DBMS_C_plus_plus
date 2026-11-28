@@ -2,6 +2,18 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 许多列都用默认值时，插入一行更快了
+
+在一张有 512 列、每列默认值都是 7 的表里插入一行，本机两轮测试中，旧版用了 353 到 382 毫秒，新版约 29 毫秒。只有一列时，两版耗时接近。
+
+[使用示例](../MANUAL.md#literal-column-defaults) · [测试报告](../test-report.md#literal-default-rows-20261128) · [性能报告](../performance-report-2026-10-30.md#literal-default-cost-20261128)
+
+## 2026-11-28 · 删掉一列，其他列保留原来的编号
+
+订单表的第 2 列是“备注”，第 3 列是“金额”。删掉“备注”，“金额”仍是第 3 列。以后再添加“备注”，它会排在第 4 列。
+
+[SQL 示例](../MANUAL.md#dropped-column-numbers) · [测试报告](../test-report.md#dropped-columns-20261128) · [性能报告](../performance-report-2026-10-30.md#dropped-columns-cost-20261128)
+
 ## 2026-11-28 · 查询订单时，可以在所有列后面加上计算结果
 
 用 `o.*` 取出订单的全部列，再附上一列保留两位小数的金额。结果会按你写的顺序显示。

@@ -1451,6 +1451,22 @@ INSERT INTO users (ID, NAME) VALUES (100, 'New') RETURNING ID, NAME;
 
 目前适用于记录写入日志且无索引、主键、唯一约束、外键、排斥约束或可延迟约束的分区表。独立子表的 `CREATE TABLE ... PARTITION OF` 和含分区写入的两阶段提交仍待支持。[插入测试](test-report.md#transactional-partition-insert-20261122) · [修改分区表中的记录](#修改分区表中的记录) · [删除分区表中的记录](#删除分区表中的记录)
 
+<a id="expression-defaults"></a>
+#### 用算式填写默认值
+
+插入一行时，数据库先用 `3+4` 填入默认数量，再把数量加一存进计算列。第二列的名字恰好是星号，引用它时要加双引号。
+
+```sql
+CREATE TABLE stock_example (
+    id integer PRIMARY KEY,
+    "*" integer DEFAULT (3+4) CHECK ("*" > 0),
+    next_number integer GENERATED ALWAYS AS ("*"+1) STORED
+);
+INSERT INTO stock_example (id) VALUES (1) RETURNING "*", next_number;
+```
+
+返回的两列分别是 7 和 8。把星号列改为 9 后，计算列会变成 10。一次写入很多个算式默认值的耗时见[性能报告](performance-report-2026-10-30.md#expression-default-cost-20261128)。
+
 <a id="literal-column-defaults"></a>
 #### 一次写入多个固定默认值
 
