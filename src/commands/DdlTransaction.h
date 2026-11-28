@@ -55,6 +55,11 @@ public:
     bool begin(SnapshotTiming timing = SnapshotTiming::AtBegin);
     bool prepareSnapshot();
 
+    // The statement owns rollback for the entire materialized-view load.
+    bool beginMaterializedViewPopulation();
+    DBStatus appendMaterializedViewRow(const std::string& backingTable,
+                                      const StorageEngine::SqlRow& row);
+
     // 记录 DDL 变更（按操作类型）。同时写一条 CATALOG WAL 记录。
     void recordCreate(DdlObjectKind kind, const std::string& name,
                       const std::string& extra = {},
@@ -100,6 +105,8 @@ private:
     bool snapshotDirty_ = false;
     bool snapshotCreatedByThis_ = false;
     std::string statementBackupPath_;
+    std::string populationSavepoint_;
+    uint64_t populationTransaction_ = 0;
     std::vector<RecordedOp> ops_;
 
     std::string kindString(DdlObjectKind kind) const;

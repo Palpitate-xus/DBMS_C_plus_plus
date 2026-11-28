@@ -196,6 +196,24 @@ bool DdlTransaction::begin(SnapshotTiming timing) {
     return active_;
 }
 
+bool DdlTransaction::beginMaterializedViewPopulation() {
+    if (!enableSnapshotRollback() || !begin(SnapshotTiming::BeforeChange)) return false;
+    if (!startedByUs_ && engine_.transactionBackupDirty()) {
+        // Earlier DDL already owns the transaction image. Capture a statement
+        // preimage with its row and catalog undo positions before changing the heap.
+        std::string name = "__dbms_materialized_view_population";
+        if (engine_.createStatementSavepoint(name) != DBStatus::OK) return false;
+        populationSavepoint_ = std::move(name);
+    } else {
+        // A prior no-op can leave an unused image from before later DML.
+        // Capture the current state so those writes survive this command's failure.
+        if (engine_.hasTransactionBackup()) engine_.discardTransactionBackup(database_);
+        if (!prepareSnapshot()) return false;
+    }
+    populationTransaction_ = engine_.currentTxnId();
+    return true;
+}
+
 void DdlTransaction::recordCreate(DdlObjectKind kind, const std::string& name,
                                   const std::string& extra,
                                   std::optional<std::vector<uint32_t>> inputTypes) {
@@ -220,6 +238,12 @@ void DdlTransaction::recordUpdate(DdlObjectKind kind, const std::string& name,
 
 bool DdlTransaction::commit() {
     if (!active_) return committed_;
+
+    if (!populationSavepoint_.empty() &&
+        engine_.releaseSavepoint(populationSavepoint_) != DBStatus::OK) {
+        rollback();
+        return false;
+    }
 
     if (startedByUs_ && engine_.inTransaction()) {
         // Make the engine own CREATE undo before commit can encounter a
@@ -283,6 +307,16 @@ bool DdlTransaction::commit() {
 
 void DdlTransaction::rollback() {
     if (!active_) return;
+    if (!populationSavepoint_.empty() && engine_.inTransaction()) {
+        auto status = snapshotDirty_ ? engine_.rollbackToSavepoint(populationSavepoint_)
+                                     : DBStatus::OK;
+        if (status == DBStatus::OK) status = engine_.releaseSavepoint(populationSavepoint_);
+        if (status != DBStatus::OK && engine_.inTransaction() &&
+            engine_.rollbackTransaction() != DBStatus::OK) return;
+        ops_.clear();
+        active_ = false;
+        return;
+    }
     if (startedByUs_ && engine_.inTransaction()) {
         const std::string db = database_;
         for (const auto& op : ops_) {

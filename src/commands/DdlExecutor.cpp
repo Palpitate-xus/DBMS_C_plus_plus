@@ -13346,8 +13346,7 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
     if (!checkDB(s)) return true;
 
     DdlTransaction txn(s);
-    txn.enableSnapshotRollback();
-    if (!txn.begin()) {
+    if (!txn.beginMaterializedViewPopulation()) {
         std::cout << "DDL transaction begin failed" << std::endl;
         return true;
     }
@@ -13466,7 +13465,7 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
     if (stmt->withData) {
         try {
             readMaterializedRows(query, tbl, s, [&](StorageEngine::SqlRow row) {
-                const auto status = g_engine.insertRow(s.currentDB, backingTable, row);
+                const auto status = txn.appendMaterializedViewRow(backingTable, row);
                 if (status != DBStatus::OK)
                     throw DbError(sqlstateForDBStatus(status), "materialized view row copy failed");
                 ++inserted;
@@ -13577,8 +13576,7 @@ bool DdlExecutor::executeRefreshMaterializedView(
     }
 
     DdlTransaction transaction(s);
-    transaction.enableSnapshotRollback();
-    if (!transaction.begin()) {
+    if (!transaction.beginMaterializedViewPopulation()) {
         std::cout << "ERROR: REFRESH MATERIALIZED VIEW could not start its "
                      "atomic replacement (SQLSTATE 58030)"
                   << std::endl;
@@ -13625,7 +13623,7 @@ bool DdlExecutor::executeRefreshMaterializedView(
 
     size_t inserted = 0;
     for (const auto& row : replacement) {
-        status = g_engine.insertRow(s.currentDB, backingTable, row);
+        status = transaction.appendMaterializedViewRow(backingTable, row);
         if (status != DBStatus::OK) {
             std::cout << "ERROR: REFRESH MATERIALIZED VIEW row copy failed "
                          "(SQLSTATE "

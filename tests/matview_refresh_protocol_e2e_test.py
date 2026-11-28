@@ -63,6 +63,39 @@ def check_projection_queries(runner, client, server):
     check("SELECT ratio FROM public.stock_ratio", "SELECT 1", rows=[("20",)], names=("ratio",), types=(20,))
     check("SET search_path TO public", "SET")
 
+    check("CREATE TABLE population_input (id int, divisor int)", "CREATE TABLE")
+    check("INSERT INTO population_input VALUES (1,2),(2,0)", "INSERT 0 2")
+    check("BEGIN", "BEGIN")
+    check("CREATE MATERIALIZED VIEW kept_population AS SELECT id,divisor FROM population_input", "SELECT 2")
+    check("SAVEPOINT before_load", "SAVEPOINT")
+    check("CREATE MATERIALIZED VIEW failed_population AS SELECT 10/divisor AS step FROM population_input",
+          state="22012")
+    check("ROLLBACK TO SAVEPOINT before_load", "ROLLBACK")
+    check("SELECT oid FROM pg_class WHERE relname='failed_population' AND relkind='m'", "SELECT 0",
+          names=("oid",), types=(26,))
+    check("UPDATE population_input SET divisor=5 WHERE id=2", "UPDATE 1")
+    check("REFRESH MATERIALIZED VIEW kept_population", "REFRESH MATERIALIZED VIEW")
+    saved = "SELECT id,divisor FROM kept_population ORDER BY id"
+    columns = ("id", "divisor")
+    check(saved, "SELECT 2", rows=[("1", "2"), ("2", "5")], names=columns, types=(23,23))
+    check("ROLLBACK TO SAVEPOINT before_load", "ROLLBACK")
+    check(saved, "SELECT 2", rows=[("1", "2"), ("2", "0")], names=columns, types=(23,23))
+    check("COMMIT", "COMMIT")
+    check(saved, "SELECT 2", rows=[("1", "2"), ("2", "0")], names=columns, types=(23,23))
+
+    check("BEGIN", "BEGIN")
+    notices = client.simple_query(server["sock"], "DROP VIEW IF EXISTS missing_population_input")
+    assert [kind for kind, _ in notices] == [b"N", b"C", b"Z"], notices
+    assert notices[-2:] == [(b"C", b"DROP VIEW\0"), (b"Z", b"T")], notices
+    check("INSERT INTO population_input VALUES (3,8)", "INSERT 0 1")
+    check("SAVEPOINT after_insert", "SAVEPOINT")
+    check("CREATE MATERIALIZED VIEW failed_population AS SELECT 10/divisor AS step FROM population_input",
+          state="22012")
+    check("ROLLBACK TO SAVEPOINT after_insert", "ROLLBACK")
+    check("COMMIT", "COMMIT")
+    check("SELECT id,divisor FROM population_input ORDER BY id", "SELECT 3",
+          rows=[("1", "2"), ("2", "0"), ("3", "8")], names=columns, types=(23,23))
+
 
 def main():
     root = Path(__file__).resolve().parent.parent

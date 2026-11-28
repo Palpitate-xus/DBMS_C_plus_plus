@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>刷新保存的查询结果时，少做重复备份</summary>
+
+比如重新保存一批订单金额时，整批写入共用刷新前的备份，失败时可以一起撤销。
+
+2026-11-28 · [使用方法](docs/MANUAL.md#materialized-view) · [测试报告](docs/test-report.md#matview-populate-20261128) · [性能报告](docs/performance-report-2026-10-30.md#matview-populate-cost-20261128)
+
+</details>
+
+<details>
 <summary>可以保存查询算出的金额</summary>
 
 比如每天保存一份订单金额，等底表更新后再刷新这份结果。
@@ -15,17 +24,6 @@
 比如先建一个只显示已确认补货单的视图，以后每次同步都可以直接使用它。
 
 2026-11-28 · [使用方法](docs/MANUAL.md#merge) · [测试报告](docs/test-report.md#merge-view-source-20261128) · [性能报告](docs/performance-report-2026-10-30.md#merge-view-source-cost-20261128)
-
-</details>
-
-<details>
-<summary>合并后，可以一次取回来源的所有列</summary>
-
-例如同步库存时，可以在结果里同时看到补货单的编号、数量和备注。
-
-`RETURNING *` 现在会先列出来源，再列出目标。如果只需要目标列，可以写 `RETURNING t.*`，其中 `t` 是目标表的别名。
-
-2026-11-28 · [使用方法](docs/MANUAL.md#merge) · [测试报告](docs/test-report.md#merge-returning-star-20261128) · [性能报告](docs/performance-report-2026-10-30.md#merge-returning-star-cost-20261128)
 
 </details>
 

@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 reuse statement recovery for materialized view population",
+      "gap_ids": ["CAT-17", "TXN-05"],
+      "status": "partial",
+      "evidence": ["src/commands/DdlExecutor.cpp", "src/commands/DdlTransaction.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/matview_refresh_protocol_e2e_test.py", "tests/matview_test.cpp", "tests/savepoint_image_alias_test.cpp", "tests/ddl_rollback_restart_test.cpp"],
+      "verification": [
+        "Compare rollback to a named savepoint, earlier row preservation, and an earlier materialized view retained after a later statement fails against PostgreSQL 18.6.",
+        "Verify late unique-index failures and old/new reader recovery on ext4 and tmpfs.",
+        "Count physical backups with strace and compare create and refresh over equivalent projections."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 derive materialized view names, types and values from its defining query",
       "gap_ids": ["CAT-17"],
       "status": "partial",

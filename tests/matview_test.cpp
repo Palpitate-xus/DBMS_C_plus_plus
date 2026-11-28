@@ -1,4 +1,5 @@
 #include "commands/DdlExecutor.h"
+#include "access/BPTree.h"
 #include "commands/DmlExecutor.h"
 #include "commands/TableManage.h"
 #include "Session.h"
@@ -546,6 +547,28 @@ static void test_refresh_failure_preserves_old_contents() {
     };
     const auto* relation = catalog().resolveRelation("rollback_mv", {"public"});
     assert(relation != nullptr && relation->relispopulated);
+
+    // A later REFRESH can fail after writing rows even if an earlier command
+    // in the same transaction has already created a new physical relation.
+    assert(g_engine.beginTransaction(db) == dbms::DBStatus::OK);
+    assert(!ddl.executeSql("CREATE MATERIALIZED VIEW kept_mv AS "
+                           "SELECT id,note FROM refresh_source WHERE note='old value'", s));
+    assert(g_engine.transactionBackupDirty());
+    std::ostringstream nestedOutput;
+    {
+        dbms::ScopedOutputCapture capture(nestedOutput);
+        assert(ddl.executeSql("REFRESH MATERIALIZED VIEW rollback_mv", s));
+    }
+    assert(nestedOutput.str().find("SQLSTATE 23505") != std::string::npos);
+    assert(g_engine.inTransaction());
+    const auto kept = dbms::StorageEngine::materializedViewPrefix("kept_mv");
+    assert(readStructuredRows(db, kept) == std::vector<SqlRow>{oldRow});
+    assert(readStructuredRows(db, backing) == std::vector<SqlRow>{oldRow});
+    assert(g_engine.commitTransaction() == dbms::DBStatus::OK);
+    assert(readStructuredRows(db, kept) == std::vector<SqlRow>{oldRow});
+    assert(g_engine.getIndexMetadata(db, backing).size() == 1);
+    auto* index = g_engine.getSecondaryIndex(db, backing, indexes.front().name);
+    assert(index && index->allValues().size() == 1);
 
     g_engine.catalogService().evict(db);
     cleanup(db);

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 创建和刷新物化视图时共用恢复点
+
+PostgreSQL 18.6 会把刷新的行写进临时表，并复用批量插入状态。普通刷新再切换表文件。SQLite 的 `CREATE TABLE AS SELECT` 在一次命令内填入查询结果。DuckDB 的批量写入接口使用连接的事务。 [PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/matview.c) · [SQLite 建表](https://www.sqlite.org/lang_createtable.html#as_select_statements) · [DuckDB 批量写入](https://duckdb.org/docs/current/data/appender)
+
+本项目保留现有的整句恢复方式，让整批写入共用该命令的恢复点。每行仍使用普通存储写入，保留约束、索引和日志记录。 [测试报告](test-report.md#matview-populate-20261128) · [性能报告](performance-report-2026-10-30.md#matview-populate-cost-20261128)
+
 ## 2026-11-28 · 保存带计算列的查询结果
 
 PostgreSQL 物化视图从定义查询得出列名和类型，刷新时重跑保存的查询。SQLite 的 `CREATE TABLE AS SELECT` 也用结果列名，并按表达式的类型亲和性决定列类型。DuckDB 的同类建表语句也能复制查询确定的列名和类型。 [PostgreSQL 物化视图](https://www.postgresql.org/docs/18/sql-creatematerializedview.html) · [PostgreSQL 刷新](https://www.postgresql.org/docs/18/sql-refreshmaterializedview.html) · [SQLite 建表](https://www.sqlite.org/lang_createtable.html#as_select_statements) · [DuckDB 建表](https://duckdb.org/docs/sql/statements/create_table)

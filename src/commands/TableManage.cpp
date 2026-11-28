@@ -31843,6 +31843,23 @@ DBStatus StorageEngine::insert(const std::string& dbname,
     return status;
 }
 
+DBStatus DdlTransaction::appendMaterializedViewRow(const std::string& backingTable,
+                                                  const StorageEngine::SqlRow& row) {
+    if (!active_ || !snapshotDirty_ || !populationTransaction_ ||
+        engine_.currentTxnId() != populationTransaction_ ||
+        engine_.transactionDatabase() != database_ || !engine_.transactionBackupDirty() ||
+        backingTable.rfind(StorageEngine::materializedViewPrefix(""), 0) != 0)
+        return DBStatus::INVALID_VALUE;
+    const auto ownership = engine_.ensureDatabaseTransactionOwnership(database_);
+    if (ownership != DBStatus::OK) return ownership;
+
+    std::map<std::string, std::string> values;
+    std::set<std::string> nullColumns;
+    splitSqlRow(row, values, nullColumns);
+    return engine_.insertInternal(database_, backingTable, values, nullColumns,
+                                  nullptr, StorageEngine::IdentityOverride::None);
+}
+
 DBStatus StorageEngine::insertRow(const std::string& dbname,
                                    const std::string& tablename,
                                    const SqlRow& sqlValues,
