@@ -35935,6 +35935,69 @@ static DBStatus readMutationPayload(
         ? DBStatus::OK : DBStatus::IO_ERROR;
 }
 
+DBStatus StorageEngine::lockMergeTargets(const std::string& dbname, const std::string& tablename,
+        uint64_t relationId, const std::set<int64_t>& candidates, MergeTargetLocks& locked,
+        std::vector<MergeTargetChange>& changes) {
+    if (const auto status = ensureDatabaseTransactionOwnership(dbname); status != DBStatus::OK)
+        return status;
+    const auto& transaction = transactionContext();
+    if (!transaction.inTransaction || transaction.txnDB != dbname || transaction.readOnly)
+        return DBStatus::INVALID_VALUE;
+    if (!lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
+    ResourceUnlockGuard relationLock(lockManager_, tablename);
+    const auto table = getTableSchema(dbname, tablename);
+    if (!relationId || table.physicalRelationId != relationId ||
+        table.partitionType != TableSchema::PartitionType::None || table.rowLevelSecurity ||
+        table.formatVersion != DATA_FILE_FORMAT_VERSION)
+        return DBStatus::SERIALIZATION_FAILURE;
+    std::shared_ptr<PageAllocator> allocator;
+    {
+        std::lock_guard<std::recursive_mutex> cache(cacheMutex_);
+        if (getPageAllocator(dbname, tablename)) allocator = pageAllocators_.at(dbname + "/" + tablename);
+    }
+    if (!allocator) return DBStatus::IO_ERROR;
+    const bool follow = transaction.txnIsolationLevel == IsolationLevel::READ_COMMITTED ||
+                        transaction.txnIsolationLevel == IsolationLevel::READ_UNCOMMITTED;
+    MergeTargetLocks selection;
+    std::vector<MergeTargetChange> modified;
+    for (int64_t original : candidates) {
+        const auto row = lockMutationRow(lockManager_, dbname, tablename, table, *allocator,
+                                         transaction.readView, original, true, follow);
+        if (row.status != DBStatus::OK) return row.status;
+        if (row.rid && !selection.rids_.insert(*row.rid).second)
+            return DBStatus::SERIALIZATION_FAILURE;
+        if (row.rid && *row.rid == original) continue;
+        auto& change = modified.emplace_back(MergeTargetChange{original, row.rid, {}});
+        if (row.rid) {
+            std::string payload;
+            std::vector<bool> nulls;
+            const auto status = readMutationPayload(*this, dbname, tablename, table, *allocator,
+                                                    *row.rid, payload, nulls);
+            if (status != DBStatus::OK) return status;
+            change.row = mutationMatchRow(*this, dbname, table, payload, nulls, true);
+        }
+    }
+    selection.database_ = dbname;
+    selection.relation_ = tablename;
+    selection.transactionId_ = transaction.currentTxnId;
+    selection.relationId_ = relationId;
+    locked = std::move(selection);
+    changes = std::move(modified);
+    return DBStatus::OK;
+}
+
+bool StorageEngine::ownsMergeTargets(const std::string& dbname, const TableSchema& table,
+                                    const SqlMutationCallbacks& callbacks) const {
+    const auto* locked = callbacks.mergeLocks;
+    const auto* rids = callbacks.mergeTargetRids;
+    const auto& transaction = transactionContext();
+    return locked && rids && transaction.inTransaction && locked->transactionId_ == transaction.currentTxnId &&
+        dbname == locked->database_ && table.tablename == locked->relation_ &&
+        table.physicalRelationId == locked->relationId_ && !table.rowLevelSecurity &&
+        table.partitionType == TableSchema::PartitionType::None &&
+        std::includes(locked->rids_.begin(), locked->rids_.end(), rids->begin(), rids->end());
+}
+
 static DBStatus lockMutationTargets(
         StorageEngine& engine, const std::string& dbname, const std::string& tablename,
         const TableSchema& table, PageAllocator* allocator, const StorageEngine::ReadView& view,
@@ -36437,6 +36500,13 @@ DBStatus StorageEngine::removeInternal(
     if (!lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
 
     TableSchema tbl = getTableSchema(dbname, tablename);
+    if (mutationCallbacks && mutationCallbacks->mergeLocks) {
+        if (!ownsMergeTargets(dbname, tbl, *mutationCallbacks)) {
+            lockManager_.unlock(tablename);
+            return DBStatus::SERIALIZATION_FAILURE;
+        }
+        exactRids = mutationCallbacks->mergeTargetRids;
+    }
     bool captureLogicalDelete = false;
     try {
         captureLogicalDelete = !tbl.isUnlogged && PublicationCatalog::instance().publishes(
@@ -38176,6 +38246,15 @@ DBStatus StorageEngine::updateInternal(
 
     if (!lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
     holdsUpdateTableLock = true;
+    if (mutationCallbacks && mutationCallbacks->mergeLocks) {
+        const auto lockedTable = getTableSchema(dbname, tablename);
+        if (!sameUpdateFieldLayout(tbl, lockedTable) ||
+            !ownsMergeTargets(dbname, lockedTable, *mutationCallbacks)) {
+            lockManager_.unlock(tablename);
+            return DBStatus::SERIALIZATION_FAILURE;
+        }
+        exactRids = mutationCallbacks->mergeTargetRids;
+    }
 
     std::vector<Trigger> operationTriggers;
     if (triggerExecutor_ && !tryGetAllTriggers(dbname, operationTriggers)) {

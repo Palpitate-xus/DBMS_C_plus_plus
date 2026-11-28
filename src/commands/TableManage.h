@@ -736,6 +736,21 @@ public:
         size_t columnOrdinal;
         std::vector<std::pair<int64_t, int64_t>> intervals;
     };
+    class MergeTargetLocks {
+        friend class StorageEngine;
+        std::string database_, relation_;
+        uint64_t relationId_ = 0;
+        uint64_t transactionId_ = 0;
+        std::set<int64_t> rids_;
+    };
+    struct MergeTargetChange {
+        int64_t original;
+        std::optional<int64_t> successor;
+        SqlRow row;
+    };
+    DBStatus lockMergeTargets(const std::string& dbname, const std::string& tablename,
+        uint64_t relationId, const std::set<int64_t>& candidates,
+        MergeTargetLocks& locked, std::vector<MergeTargetChange>& changes);
     // The physical target occurrence remains distinct even when two tuples
     // have identical nullable values. Optional callbacks preserve the legacy
     // mutation path (RLS/FKs/triggers/locks/indexes) and are never inherited by
@@ -759,6 +774,8 @@ public:
         std::optional<IntegerHeapEqualityCandidate> integerHeapEquality;
         SqlNewRowCheck checkNewRow;
         std::optional<IntegerPrimaryKeyMutationRange> integerPrimaryKeyRange;
+        const MergeTargetLocks* mergeLocks = nullptr;
+        const std::set<int64_t>* mergeTargetRids = nullptr;
         // A bound ordinary UPDATE supplies every column named by its
         // assignments, predicate and result. Its callbacks and result
         // consumer accept sparse rows and cannot inspect any other column.
@@ -1988,6 +2005,8 @@ public:
     const CatalogService& catalogService() const;
 
 private:
+    bool ownsMergeTargets(const std::string& dbname, const TableSchema& table,
+        const SqlMutationCallbacks& callbacks) const;
     friend class TableScanOp;
     bool rlsAppliesTo(const TableSchema& schema) const;
     std::unique_ptr<HeapScanCursor> beginHeapScanUsingSchema(

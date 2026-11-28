@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 recheck MERGE actions against the locked target version",
+      "gap_ids": ["DML-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/update_delete_from_protocol_e2e_test.py", "tests/dml_row_deadlock_protocol_e2e_test.py", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Observe the row-lock wait before releasing the writer, then compare selected branches, source snapshots, binary row images, and isolation failures against PostgreSQL 18.6.",
+        "Reopen committed and interrupted MERGE changes with both versions on ext4 and tmpfs, checking primary and secondary index visibility.",
+        "Measure equivalent uncontended updates and report the distinct write success and serialization outcomes in the contended comparison."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 use a single subquery row to assign MERGE columns",
       "gap_ids": ["DML-04"],
       "status": "partial",

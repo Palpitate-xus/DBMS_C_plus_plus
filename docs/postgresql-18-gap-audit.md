@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · MERGE 等待行锁后会重新检查条件
+
+当前格式、有主键且未开启行级限制的普通目标表支持跟随并发更新后的行，重新检查匹配及 `WHEN`。已覆盖改变写入动作、重新进入未匹配分支、并发删除与较强隔离级别的冲突。跨分区、受行级规则约束的目标、无主键目标及更复杂并发组合仍待完成。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-lock-recheck-20261128) · [性能报告](performance-report-2026-10-30.md#merge-lock-recheck-cost-20261128)
+
 ## 2026-11-28 · MERGE 可用子查询给一组列赋值
 
 普通表的更新分支可执行返回零行或一行的 `SELECT` 或 `VALUES`。已覆盖普通表和括号查询来源、引用旧目标行、类型检查、子查询权限和写入回滚。更广的子查询计划、复杂的目标列路径及完整并发重检仍待实现。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-assignment-query-20261128) · [性能报告](performance-report-2026-10-30.md#merge-assignment-query-cost-20261128)
