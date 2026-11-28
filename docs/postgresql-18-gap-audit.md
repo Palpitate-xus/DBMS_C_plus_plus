@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 较小的事务备份也能并行同步文件
+
+内部回滚备份的复制组和校验组达到 16 个文件即可并行同步。目录发布前仍逐个同步文件并生成校验清单。故障重试、保存点和重启恢复经过验证。`TXN-05`、`WAL-07` 和 `BACKUP-01` 保持部分实现。 [测试报告](test-report.md#ddl-backup-parallel-20261128) · [性能报告](performance-report-2026-10-30.md#ddl-backup-parallel-cost-20261128)
+
 ## 2026-11-28 · 物化视图支持 TABLE 来源
 
 `CREATE MATERIALIZED VIEW … AS TABLE …` 可直接读取来源表。核对了继承、排序限制、列类型、保存点和重启恢复。普通刷新仅在填充状态发生变化时更新关系目录。`CAT-17` 和 `SQL-11` 保持部分实现。 [测试报告](test-report.md#matview-table-query-20261128) · [性能报告](performance-report-2026-10-30.md#matview-table-query-cost-20261128)

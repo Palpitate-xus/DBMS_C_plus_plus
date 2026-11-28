@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 减少等待备份文件写入的时间
+
+PostgreSQL 的 `pg_basebackup` 默认递归同步备份文件，在 Linux 上也可按文件系统同步。SQLite 的回滚日志保存将修改的页，DuckDB 会按列和批次管理数据版本。PostgreSQL 普通刷新物化视图时可以切换表文件。本项目的内部回滚备份以 16 个文件为起点并行复制或校验文件，逐个同步，全部完成后才发布目录。刷新物化视图仍依赖整库恢复点。 [PostgreSQL 备份](https://www.postgresql.org/docs/18/app-pgbasebackup.html) · [PostgreSQL 刷新实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/matview.c) · [SQLite 回滚日志](https://www.sqlite.org/atomiccommit.html) · [DuckDB 事务版本](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions) · [本项目的性能报告](performance-report-2026-10-30.md#ddl-backup-parallel-cost-20261128)
+
 ## 2026-11-28 · 读取整张表和刷新物化视图
 
 PostgreSQL 允许用 `TABLE` 读取表的所有列，普通刷新会将结果写入临时表，再切换物化视图的表文件。SQLite 和 DuckDB 的 `CREATE TABLE AS SELECT` 也能把查询结果写入表。SQLite 的回滚日志保留改动页的旧内容。 [PostgreSQL TABLE 语法](https://www.postgresql.org/docs/18/sql-select.html) · [PostgreSQL 刷新实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/matview.c) · [SQLite 建表](https://www.sqlite.org/lang_createtable.html#as_select_statements) · [SQLite 回滚日志](https://www.sqlite.org/atomiccommit.html) · [DuckDB 建表](https://duckdb.org/docs/stable/sql/statements/create_table)

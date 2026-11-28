@@ -56482,9 +56482,12 @@ static bool copyAndSealBackupFile(const std::filesystem::path& source,
     return true;
 }
 
+constexpr size_t kParallelBackupFiles = 128;
+constexpr size_t kParallelTransactionBackupFiles = 16;
+
 template <size_t backgroundWorkers = 3, typename RunFile>
-static bool runBackupFileJobs(size_t count, const RunFile& runFile) {
-    if (count < 128) {
+static bool runBackupFileJobs(size_t count, const RunFile& runFile, size_t parallelFrom) {
+    if (count < parallelFrom) {
         for (size_t index = 0; index < count; ++index)
             if (!runFile(index)) return false;
         return true;
@@ -56522,7 +56525,7 @@ static bool collectManifestCreationEntries(
     const std::filesystem::path& root,
     PhysicalBackupDirectories& directories,
     PhysicalBackupFiles& files, bool syncFiles,
-    const PhysicalBackupFiles& sealed = {}) {
+    const PhysicalBackupFiles& sealed = {}, size_t parallelFrom = kParallelBackupFiles) {
     directories.clear();
     files.clear();
     std::error_code error;
@@ -56566,15 +56569,15 @@ static bool collectManifestCreationEntries(
         runBackupFileJobs(toSync.size(), [&](size_t index) {
             const auto& [path, file] = toSync[index];
             return digestManifestFile(path, *file, true);
-        });
+        }, parallelFrom);
 }
 
 static bool writePhysicalBackupManifest(const std::filesystem::path& root,
                                         const std::string& database,
-                                        const PhysicalBackupFiles& sealed) {
+                                        const PhysicalBackupFiles& sealed, size_t parallelFrom) {
     PhysicalBackupDirectories directories;
     PhysicalBackupFiles files;
-    if (!collectManifestCreationEntries(root, directories, files, true, sealed))
+    if (!collectManifestCreationEntries(root, directories, files, true, sealed, parallelFrom))
         return false;
 
     // Children follow their parents in this ordered set of relative names.
@@ -57141,6 +57144,9 @@ bool StorageEngine::physicalBackupLocked(
         // callback. Their top-level payload can be copied directly into its
         // final form. The exported backup still supports filtering and progress.
         const bool sealDuringCopy = includeUnloggedMain && !progress;
+        // Even a small internal snapshot contains dozens of files to sync.
+        // Let those file syncs overlap before the directory is published.
+        const size_t parallelFrom = sealDuringCopy ? kParallelTransactionBackupFiles : kParallelBackupFiles;
         PhysicalBackupFiles sealed;
         struct CopyJob {
             std::filesystem::path source;
@@ -57189,7 +57195,7 @@ bool StorageEngine::physicalBackupLocked(
         if (!runBackupFileJobs<7>(copyJobs.size(), [&](size_t index) {
                 const auto& [source, destination, entry] = copyJobs[index];
                 return copyAndSealBackupFile(source, destination, *entry);
-            })) {
+            }, parallelFrom)) {
             discardStagedBackup();
             return false;
         }
@@ -57310,7 +57316,7 @@ bool StorageEngine::physicalBackupLocked(
                 }
             }
         }
-        if (!writePhysicalBackupManifest(stagedBackup, dbname, sealed)) {
+        if (!writePhysicalBackupManifest(stagedBackup, dbname, sealed, parallelFrom)) {
             discardStagedBackup();
             return false;
         }

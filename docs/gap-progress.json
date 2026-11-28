@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 overlap file synchronization for small internal DDL rollback backups",
+      "gap_ids": ["TXN-05", "WAL-07", "BACKUP-01"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/physical_backup_replacement_test.cpp", "tests/cold_start_transaction_backup_protocol_e2e_test.py", "tests/ddl_rollback_restart_test.cpp"],
+      "verification": [
+        "Inject file sync failures during copying and manifest creation, check cleanup, retry, and compare restored bytes and permissions.",
+        "Recover interrupted refresh and committed values on ext4 and tmpfs with both binaries.",
+        "Compare system calls and matched DDL and lookup requests with two baseline instances and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 support TABLE sources and avoid redundant catalog writes during materialized view refresh",
       "gap_ids": ["CAT-17", "SQL-11"],
       "status": "partial",

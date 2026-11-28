@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 namespace {
-enum class SyncFailure { None, Export, Transaction };
+enum class SyncFailure { None, Export, TransactionCopy, TransactionManifest };
 std::atomic<SyncFailure> failStagedFileSync{SyncFailure::None};
 }
 
@@ -32,8 +32,9 @@ extern "C" int __wrap_fsync(int descriptor) {
         const ssize_t length = ::readlink(link.c_str(), buffer.data(), buffer.size());
         if (length > 0) {
             const std::string_view path(buffer.data(), static_cast<size_t>(length));
-            const std::string_view suffix = failure == SyncFailure::Export
-                ? "/backup_payload/item-97" : "/transaction-payload-97";
+            const std::string_view suffix = failure == SyncFailure::Export ? "/backup_payload/item-97"
+                : failure == SyncFailure::TransactionCopy ? "/transaction-payload-23"
+                : "/backup_payload/item-23";
             if (path.find(".backup_staging.") != std::string_view::npos &&
                 path.size() >= suffix.size() &&
                 path.substr(path.size() - suffix.size()) == suffix &&
@@ -149,25 +150,35 @@ int main() {
         assert(std::filesystem::file_size(extra / ("item-" + std::to_string(index))) ==
                static_cast<uintmax_t>(index));
 
-    // The transaction image copies regular files at the database root in
-    // parallel. Exercise one failed writeback, retry, and an exact restore.
+    // Keep both groups below the larger exported-backup worker threshold.
+    // Fail a file sync during the copy and then during manifest creation.
+    constexpr int transactionFiles = 32;
+    constexpr int transactionFaultFile = 23;
+    for (int index = transactionFiles; index < 160; ++index)
+        assert(std::filesystem::remove(extra / ("item-" + std::to_string(index))));
     const auto databaseRoot = engine.dbPath(database);
-    for (int index = 0; index < 160; ++index) {
+    for (int index = 0; index < transactionFiles; ++index) {
         const auto path = databaseRoot / ("transaction-payload-" + std::to_string(index));
         std::ofstream payload(path, std::ios::binary);
         payload << std::string(static_cast<size_t>(index), 'y');
         assert(payload.good());
     }
     const std::string largeBytes = std::string(65536, 'a') + std::string(65539, 'b');
-    const auto largePath = databaseRoot / "transaction-payload-97";
+    const auto largePath = databaseRoot / ("transaction-payload-" + std::to_string(transactionFaultFile));
     std::ofstream(largePath, std::ios::binary | std::ios::trunc) << largeBytes;
     const auto mode = std::filesystem::perms::owner_read | std::filesystem::perms::owner_write;
     std::filesystem::permissions(largePath, mode);
     assert(engine.beginTransaction(database, true) == dbms::DBStatus::OK);
-    failStagedFileSync.store(SyncFailure::Transaction, std::memory_order_relaxed);
-    assert(!engine.createTransactionBackup());
-    assert(failStagedFileSync.load(std::memory_order_relaxed) == SyncFailure::None);
-    assert(!engine.hasTransactionBackup());
+    const auto snapshot = database + ".txn_backup." + std::to_string(engine.currentTxnId());
+    const auto staging = "." + snapshot + ".backup_staging.";
+    for (const auto failure : {SyncFailure::TransactionCopy, SyncFailure::TransactionManifest}) {
+        failStagedFileSync.store(failure, std::memory_order_relaxed);
+        assert(!engine.createTransactionBackup());
+        assert(failStagedFileSync.load(std::memory_order_relaxed) == SyncFailure::None);
+        assert(!engine.hasTransactionBackup() && !std::filesystem::exists(snapshot));
+        for (const auto& path : std::filesystem::directory_iterator("."))
+            assert(path.path().filename().string().rfind(staging, 0) != 0);
+    }
     assert(engine.createTransactionBackup());
     engine.preserveTransactionBackupOnRollback(true);
     engine.restoreTransactionBackupBeforeRowUndo(true);
@@ -178,8 +189,10 @@ int main() {
     const std::string restoredBytes{std::istreambuf_iterator<char>(restored), {}};
     assert(restoredBytes == largeBytes);
     assert(std::filesystem::status(largePath).permissions() == mode);
-    for (int index = 0; index < 160; ++index) {
-        if (index == 97) continue;
+    for (int index = 0; index < transactionFiles; ++index) {
+        assert(std::filesystem::file_size(extra / ("item-" + std::to_string(index))) ==
+               static_cast<uintmax_t>(index));
+        if (index == transactionFaultFile) continue;
         const auto path = databaseRoot / ("transaction-payload-" + std::to_string(index));
         assert(std::filesystem::file_size(path) == static_cast<uintmax_t>(index));
     }
