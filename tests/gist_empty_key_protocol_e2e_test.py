@@ -202,7 +202,7 @@ def build_actions():
     q('default-locale-seed', "INSERT INTO ge_locale VALUES(1,''),(2,NULL),(3,'a')", tag='INSERT 0 3')
     q('default-locale-index', 'CREATE INDEX ge_locale_k ON ge_locale USING gist(k)', tag='CREATE INDEX')
     actions.append(dict(kind='anchor',table='ge_locale',name='actual-locale-table-oid',sql="SELECT oid FROM pg_catalog.pg_class WHERE relname='ge_locale'",shared_pg_sql=False))
-    q('default-locale-value', "SELECT id,k FROM ge_locale WHERE k='' ORDER BY id", [['1','']], 'SELECT 1', plan_used=False)
+    q('default-locale-value', "SELECT id,k FROM ge_locale WHERE k='' ORDER BY id", [['1','']], 'SELECT 1', plan_used=True)
     q('begin-current', 'BEGIN', tag='BEGIN', ready='T')
     selected('current-owner-empty', "k=''", lambda r:r[1]=='', True, ready='T')
     q('commit-current', 'COMMIT', tag='COMMIT')

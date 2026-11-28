@@ -299,7 +299,7 @@ namespace {
 // Separate real default-locale relation: this is LIKE's byte-prefix
 // necessity, not permission to run scalar SQL comparisons in byte order.
 void defaultLocaleLikePrefixGroup(DdlExecutor& ddl, Session& session) {
-    group("default-locale LIKE prefix role / scalar decline / true heap oracle");
+    group("default-locale LIKE prefixes and scalar points / matching heap rows");
     const std::string localTable = "typed_gist_locale";
     require(!ddl.executeSql("CREATE TABLE typed_gist_locale(id integer PRIMARY KEY,k text,opaque jsonb,payload text)", session),
             "actual default-locale text table without COLLATE override");
@@ -395,10 +395,13 @@ void defaultLocaleLikePrefixGroup(DdlExecutor& ddl, Session& session) {
                 g_engine.getTableSchema(db,localTable).len()==4,
                 "same actual default-locale physical owner outside observation");
         Rids expected;
-        if(role==Role::Prefix && engaged) {
-            for(const auto& row:actualRows)
-                if(row.key && row.key->compare(0,prefix.size(),prefix)==0)
-                    expected.push_back(row.rid);
+        if(engaged) {
+            for(const auto& row:actualRows) {
+                if(!row.key) continue;
+                const bool matches = role==Role::Prefix
+                    ? row.key->compare(0,prefix.size(),prefix)==0 : *row.key==prefix;
+                if(matches) expected.push_back(row.rid);
+            }
             std::sort(expected.begin(),expected.end());
         }
         std::optional<Rids> result;
@@ -417,15 +420,15 @@ void defaultLocaleLikePrefixGroup(DdlExecutor& ddl, Session& session) {
             std::sort(result->begin(),result->end());
             check(std::adjacent_find(result->begin(),result->end())==result->end(),
                     "default-locale no duplicate candidate RID: "+label);
-            if(engaged)check(*result==expected,"all exact true byte-prefix heap RIDs: "+label);
+            if(engaged)check(*result==expected,"all matching heap RIDs: "+label);
         }
         std::cout<<"GIST_PREFIX_PROBE "<<label<<" role="<<int(role)
                  <<" engaged="<<bool(result)<<" count="<<(result?result->size():0)
                  <<" target_heap_fetches="<<heapFetches<<'\n';
     };
     for(const auto& value:{std::string(""),std::string("a"),std::string("a")+del}) {
-        probe(Role::Overlap,"k",value,false,"default-locale scalar overlap remains unsupported");
-        probe(Role::Contained,"k",value,false,"default-locale scalar contained remains unsupported");
+        probe(Role::Overlap,"k",value,true,"default-locale scalar point overlap");
+        probe(Role::Contained,"k",value,true,"default-locale scalar point containment");
     }
     const std::vector<std::pair<std::string,std::string>> prefixes{
         {"a","ASCII prefix"},{"a%","percent is literal bytes"},

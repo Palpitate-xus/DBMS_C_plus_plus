@@ -69,6 +69,7 @@
 #include "types/bytea.h"
 #include "types/xml.h"
 #include "catalog/collation.h"
+#include "catalog/DefaultTextLocale.h"
 #include "catalog/CatalogService.h"
 #include "catalog/DatumMetadataFactory.h"
 #include "catalog/declared_type.h"
@@ -5870,10 +5871,7 @@ int compareTextValues(const Column& column, const std::string& left,
         // A physical index stores bytewise keys.  SQL predicates must use
         // the same database-default locale as ORDER BY; equal collation
         // weights retain bytewise distinction for deterministic equality.
-        const int compared = collation::compare(
-            comparisonLeft, comparisonRight, "en_US.utf8");
-        return compared == 0
-            ? comparisonLeft.compare(comparisonRight) : compared;
+        return collation::DefaultTextLocale{}.compareDeterministic(comparisonLeft, comparisonRight);
     }
     const std::string& effective = column.resolvedCollation.empty()
         ? column.collation : column.resolvedCollation;
@@ -18094,13 +18092,13 @@ static bool gistEntryContained(GistKeyOrdering ordering,
 }
 
 // SQL probes share the actual column comparison contract. Unknown types,
-// enum/domain/array identities and nonbinary collations keep their heap
-// source rather than being reinterpreted as byte-ordered text.
+// enum/domain/array identities and unhandled collations use the heap.
 static bool gistHasSqlScalarOrder(const Column& key, std::string& type) {
     if (key.isArray || key.isUnsigned || !key.enumValues.empty() ||
-        !key.domainName.empty() || key.generatedKind == 'v' ||
-        !columnUsesBinaryCollation(key)) return false;
+        !key.domainName.empty() || key.generatedKind == 'v') return false;
     type = ExprHelper::canonicalResultTypeName(key.dataType);
+    const bool defaultText = key.collation.empty() && (type == "text" || type == "character varying");
+    if (!defaultText && !columnUsesBinaryCollation(key)) return false;
     constexpr std::string_view types[]{
         "smallint", "integer", "bigint", "real", "double precision", "numeric",
         "money", "boolean", "text", "character varying", "character", "uuid",
@@ -18110,10 +18108,9 @@ static bool gistHasSqlScalarOrder(const Column& key, std::string& type) {
     return std::find(std::begin(types), std::end(types), std::string_view(type)) != std::end(types);
 }
 
-static std::optional<int> gistSqlCompare(const Column& key, bool binaryText,
+static std::optional<int> gistSqlCompare(const Column& key,
                                         const std::string& left,
                                         const std::string& right) {
-    if (binaryText) return left.compare(right);
     using Truth = StorageEngine::PredicateTruth;
     try {
         const auto less = StorageEngine::compareValues(key, left, false, right, false, "<");
@@ -18150,9 +18147,20 @@ std::optional<std::vector<int64_t>> StorageEngine::tryGiSTCandidates(
             (!key.collation.empty() && (!key.resolvedCollationIsBinary ||
                                        key.resolvedCollationUsesLocale))) return {};
     } else if (!gistHasSqlScalarOrder(key, type)) return {};
-    const bool binaryText = type == "text" || type == "character varying";
-    const auto compare = [&](const std::string& left, const std::string& right) {
-        return gistSqlCompare(key, binaryText, left, right);
+    const bool text = type == "text" || type == "character varying";
+    const bool point = bounds.low && bounds.high && bounds.low->inclusive && bounds.high->inclusive &&
+        bounds.low->value == bounds.high->value;
+    // With deterministic ordering, equal weights are broken by the original
+    // bytes. A closed point therefore needs only equality, even in a locale.
+    std::optional<collation::DefaultTextLocale> locale;
+    if (text && !point && ordering == GiSTOrderingRole::SqlScalar && key.collation.empty())
+        locale.emplace();
+    const auto compareText = [&](std::string_view left, std::string_view right) {
+        return locale ? locale->compareDeterministic(left, right) : left.compare(right);
+    };
+    const auto compare = [&](const std::string& left, const std::string& right) -> std::optional<int> {
+        if (text) return compareText(left, right);
+        return gistSqlCompare(key, left, right);
     };
     if ((bounds.low && !compare(bounds.low->value, bounds.low->value)) ||
         (bounds.high && !compare(bounds.high->value, bounds.high->value))) return {};
@@ -18188,23 +18196,27 @@ std::optional<std::vector<int64_t>> StorageEngine::tryGiSTCandidates(
         }
         return true;
     };
-    const bool mayMatchEmpty = (binaryText || type == "character") && matches("", "");
+    const bool mayMatchEmpty = (text || type == "character") && matches("", "");
     if (!comparable) return {};
     uint32_t version = 0;
     std::vector<int64_t> rids;
     const auto orderingForKey = gistKeyOrdering(key);
     bool valid = false;
-    if (binaryText) {
+    if (text) {
         valid = forEachGiSTEntry(path, orderingForKey,
             [&](int64_t rid, std::string_view low, std::string_view high) {
                 if (!comparable) return;
                 if (low != high) { comparable = false; return; }
+                if (point) {
+                    if (low == bounds.low->value) rids.push_back(rid);
+                    return;
+                }
                 if (bounds.low) {
-                    const int c = (contained ? low : high).compare(bounds.low->value);
+                    const int c = compareText(low, bounds.low->value);
                     if (c < 0 || (c == 0 && !bounds.low->inclusive)) return;
                 }
                 if (bounds.high) {
-                    const int c = (contained ? high : low).compare(bounds.high->value);
+                    const int c = compareText(low, bounds.high->value);
                     if (c > 0 || (c == 0 && !bounds.high->inclusive)) return;
                 }
                 rids.push_back(rid);

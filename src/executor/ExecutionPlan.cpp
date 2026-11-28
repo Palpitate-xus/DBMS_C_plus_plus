@@ -4729,8 +4729,9 @@ static OpPtr literalGiSTTableSource(StorageEngine* engine, const std::string& da
     std::vector<ColumnBounds> columns;
     for (const auto* expression : conjuncts) {
         const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression);
-        if (!binary || (binary->op != "=" && binary->op != "<" &&
-            binary->op != "<=" && binary->op != ">" && binary->op != ">="))
+        if (!binary || binary->predicateCollation || binary->rowComparison ||
+            (binary->op != "=" && binary->op != "<" && binary->op != "<=" &&
+             binary->op != ">" && binary->op != ">="))
             continue;
         const auto* column = dynamic_cast<const ColumnRefExpr*>(binary->left.get());
         const Expr* input = binary->right.get();
@@ -4754,8 +4755,8 @@ static OpPtr literalGiSTTableSource(StorageEngine* engine, const std::string& da
         const auto& key = schema.cols[ordinal];
         const auto& declaration = column->binding->typeMetadata;
         const auto type = ExprHelper::canonicalResultTypeName(key.dataType);
-        // The default text locale is not byte ordered even though an empty
-        // Column::collation leaves resolvedCollationIsBinary at its default.
+        // Storage can compare scalar entries in the default text locale
+        // or use the bytes of a column with an explicit binary collation.
         if (!sameRange || key.isArray || key.isUnsigned || key.generatedKind ||
             !key.domainName.empty() || !key.enumValues.empty() ||
             (type != "text" && type != "character varying") ||
@@ -4763,8 +4764,7 @@ static OpPtr literalGiSTTableSource(StorageEngine* engine, const std::string& da
             !declaration || declaration->kind != DatumKind::Scalar || declaration->enumType ||
             declaration->actualOid != declaration->codecOid ||
             declaration->actualOid != (type == "text" ? 25u : 1043u) ||
-            key.collation.empty() || !key.resolvedCollationIsBinary ||
-            key.resolvedCollationUsesLocale ||
+            (!key.collation.empty() && (!key.resolvedCollationIsBinary || key.resolvedCollationUsesLocale)) ||
             !engine->hasGiSTIndex(database, table, key.dataName)) continue;
         try {
             const auto role = ExprEvaluator::resolveComparison(binary->op, type, type);
@@ -9754,6 +9754,28 @@ bool GiSTScanOp::open() {
         ? engine_->tryGiSTSearchLikePrefix(dbname_, tablename_, column, *likePrefix)
         : engine_->tryGiSTSearchOverlap(dbname_, tablename_, column, bounds);
     if (!candidates || engine_->indexReadSnapshotFence(dbname_) != beforeFence) return openHeap();
+    // Locale comparisons make a scan worthwhile for a wider range than the
+    // ordinary random-page cost model predicts. Past this range, fetching
+    // individual rows costs more than checking the original filter in a scan.
+    constexpr size_t smallBatch = 32;
+    if (!likePrefix && candidates->size() > smallBatch) {
+        const auto key = std::find_if(tbl_.cols.begin(), tbl_.cols.end(),
+            [&](const Column& col) { return col.dataName == column; });
+        if (key != tbl_.cols.end() && key->collation.empty()) {
+            const auto type = ExprHelper::canonicalResultTypeName(key->dataType);
+            if (type == "text" || type == "character varying") {
+                uint64_t rows = 0;
+                if (!getRuntimeLiveRowEstimate(dbname_, tablename_, rows)) {
+                    size_t analyzed = 0;
+                    if (engine_->tryGetTableRowCount(dbname_, tablename_, analyzed))
+                        rows = analyzed;
+                    else
+                        rows = uint64_t{32} * engine_->tableNumPages(dbname_, tablename_);
+                }
+                if (rows && candidates->size() > rows / 8) return openHeap();
+            }
+        }
+    }
     usedIndex_ = true;
     rids_ = std::move(*candidates);
     bool readFailed = false;

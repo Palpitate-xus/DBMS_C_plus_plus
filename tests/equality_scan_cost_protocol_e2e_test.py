@@ -136,6 +136,33 @@ def main():
             ['1','7','aaa'],['2','7','bbb'],['4',None,'ccc']]
         query('COMMIT')
         assert query('SELECT id,k,tag FROM equality_snapshot_wire WHERE id=20')==[['20','70','zzz']]
+        # Verify both locale ranges and dense reads against the same table
+        # before it has any index. The reference also works on hosts without
+        # en_US.UTF-8, where the database default uses byte order.
+        keys = ['a', 'A', 'á', 'a\u0301', 'B', 'b', '', None, '界'] + ['z'] * 120
+        for table, declared in [('locale_text_wire', 'text'), ('locale_varchar_wire', 'varchar(40)')]:
+            query(f'CREATE TABLE {table}(id integer,k {declared})')
+            values = ','.join(f'({i},{literal(key)})' for i, key in enumerate(keys))
+            query(f'INSERT INTO {table} VALUES {values}')
+            query(f'ANALYZE {table}')
+            narrow = f"SELECT id,k FROM {table} WHERE k>='a' AND k<'b' ORDER BY id"
+            dense = f"SELECT id,k FROM {table} WHERE k='z' ORDER BY id"
+            binary = f"""SELECT id,k FROM {table} WHERE k COLLATE "C">='a' AND k COLLATE "C"<'b' ORDER BY id"""
+            expected = query(narrow)
+            assert ['0', 'a'] in expected and all(row[1] not in ('b', None) for row in expected)
+            hot_rows = query(dense)
+            assert len(hot_rows) == 120
+            binary_rows = query(binary)
+            query(f'CREATE INDEX {table}_gist ON {table} USING gist(k)')
+            def counters():
+                entry = next(row for row in query('SELECT * FROM pg_catalog.pg_stat_tables') if row[0] == table)
+                return [int(value) for value in entry[1:5]]
+            for sql, wanted, access_delta in [(narrow, expected, [0, 0, 1, len(expected)]),
+                                              (dense, hot_rows, [1, len(keys), 0, 0])]:
+                previous = counters()
+                assert query(sql) == wanted
+                assert [b-a for a,b in zip(previous,counters())] == access_delta, sql
+            assert query(binary) == binary_rows
         trace.update(complete=True,full_source_rows=1024,hot_rows=800,null_rows=128,
                      unordered_actual_access=access,
                      bitmap_AND_OR_GiST_current_access=initial_access,

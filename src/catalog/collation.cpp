@@ -1,4 +1,5 @@
 #include "collation.h"
+#include "DefaultTextLocale.h"
 
 #include <algorithm>
 #include <cctype>
@@ -37,16 +38,6 @@ int localeCompareOrThrow(const std::string& a, const std::string& b,
     const std::locale loc(locName.empty() ? "C" : locName.c_str());
     const std::collate<char>& coll = std::use_facet<std::collate<char>>(loc);
     return coll.compare(a.data(), a.data() + a.size(), b.data(), b.data() + b.size());
-}
-
-int localeCompare(const std::string& a, const std::string& b,
-                  const std::string& locName) {
-    try {
-        return localeCompareOrThrow(a, b, locName);
-    } catch (...) {
-        // Locale unavailable: fall back to binary comparison.
-        return a.compare(b);
-    }
 }
 
 } // anonymous namespace
@@ -102,7 +93,7 @@ int compare(const std::string& a, const std::string& b, const std::string& colla
         return 0;
     }
     if (coll == "default" || coll == "en_us" || coll == "en_us.utf8") {
-        return localeCompare(a, b, "en_US.UTF-8");
+        return DefaultTextLocale{}.compareWeights(a, b);
     }
     // Unknown collation: treat as binary.
     if (a < b) return -1;
