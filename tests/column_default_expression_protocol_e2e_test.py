@@ -80,6 +80,61 @@ def check_default_inputs(wire):
     wire.query("INSERT INTO guarded DEFAULT VALUES RETURNING *", rows=[("3", None, None)], tag="INSERT 0 1")
 
 
+def check_default_functions(wire):
+    wire.command("CREATE TABLE expression_probe.function_default(k int, v int DEFAULT 7)", "CREATE TABLE")
+    for extended in (False, True):
+        check = Wire(wire.client, wire.sock, extended)
+        for expression, state in (
+            ("pg_catalog.count(*)", "42803"),
+            ("CASE WHEN false THEN sum(1) ELSE 8 END", "42803"),
+            ("sum(k)", "0A000"),
+            ("sum(1) OVER (PARTITION BY k)", "42P20"),
+            ("row_number() OVER (ORDER BY k)", "42P20"),
+            ("row_number()", "42809"),
+            ("abs(1) OVER ()", "42809"),
+            ("abs(generate_series(1, 2))", "0A000"),
+            ("unnest(ARRAY[1, 2])", "0A000"),
+            ("sum(1, 2)", "42883"),
+            ("array_agg(1)", "42803"),
+            ("string_agg('a', ',')", "42803"),
+            ("bit_xor(1)", "42803"),
+            ("generate_subscripts(ARRAY[1,2], 1)", "0A000"),
+            ("generate_subscripts(ARRAY[1], 'bad index')", "22P02"),
+            ("count(*) FILTER (WHERE 1)", "42804"),
+            ('"SUM"(1)', "42883"),
+            ("expression_probe.absent(1)", "42883"),
+        ):
+            check.query("ALTER TABLE expression_probe.function_default ALTER COLUMN v SET DEFAULT " + expression,
+                        state=state, tag=None)
+        check.query("INSERT INTO expression_probe.function_default(k) VALUES (4) RETURNING v",
+                    rows=[("7",)], tag="INSERT 0 1")
+    wire.command("BEGIN", "BEGIN", ready=b"T")
+    wire.command("SAVEPOINT before_add", "SAVEPOINT", ready=b"T")
+    wire.query("ALTER TABLE expression_probe.function_default ADD COLUMN id serial, "
+               "ADD COLUMN total int DEFAULT sum(1)", state="42803", ready=b"E", tag=None)
+    wire.command("ROLLBACK TO before_add", "ROLLBACK", ready=b"T")
+    wire.command("ALTER TABLE expression_probe.function_default ADD COLUMN id serial", "ALTER TABLE", ready=b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.command("CREATE FUNCTION expression_probe.sum(x integer) RETURNS integer "
+                 "LANGUAGE SQL IMMUTABLE AS 'SELECT x + 3'", "CREATE FUNCTION")
+    wire.command("BEGIN", "BEGIN", ready=b"T")
+    wire.command("SET LOCAL search_path TO pg_catalog, expression_probe", "SET", ready=b"T")
+    wire.command("SAVEPOINT before_default", "SAVEPOINT", ready=b"T")
+    wire.query("ALTER TABLE expression_probe.function_default ALTER COLUMN v SET DEFAULT sum(4)",
+               state="42803", tag=None, ready=b"E")
+    wire.command("ROLLBACK TO before_default", "ROLLBACK", ready=b"T")
+    wire.command("SET LOCAL search_path TO expression_probe, pg_catalog", "SET", ready=b"T")
+    wire.command("ALTER TABLE expression_probe.function_default ALTER COLUMN v SET DEFAULT sum(4)",
+                 "ALTER TABLE", ready=b"T")
+    wire.query("INSERT INTO expression_probe.function_default(k) VALUES (5) RETURNING v",
+               rows=[("7",)], tag="INSERT 0 1", ready=b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.command("ALTER TABLE expression_probe.function_default ALTER COLUMN v SET DEFAULT expression_probe.sum(4)",
+                 "ALTER TABLE")
+    wire.query("INSERT INTO expression_probe.function_default(k) VALUES (5) RETURNING v",
+               rows=[("7",)], tag="INSERT 0 1")
+
+
 def main():
     review = Review("COLUMN_DEFAULT_EXPRESSION_PROTOCOL")
     client, sock = review.client, review.sock
@@ -89,6 +144,7 @@ def main():
         wire.command(SETUP[0], "CREATE SCHEMA")
         owns_schema = True
         check_default_inputs(wire)
+        check_default_functions(wire)
         for sql in SETUP[1:]:
             wire.command(sql, "CREATE TABLE")
         # An unencoded expression on another row must not poison a query for

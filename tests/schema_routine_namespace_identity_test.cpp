@@ -1,4 +1,5 @@
 #include "commands/DdlExecutor.h"
+#include "commands/RoutineStore.h"
 #include "commands/TableManage.h"
 #include "catalog/CatalogService.h"
 #include "test_utils.h"
@@ -30,14 +31,30 @@ int main() {
     assert(g_engine.createUDF(db, "app_aux.bump", "x", "x + 1") == DBStatus::OK);
     assert(g_engine.udfExists(db, "app_aux.bump", "public"));
     assert(!g_engine.udfExists(db, "bump", "app_aux"));
-    assert(std::filesystem::is_regular_file(g_engine.dbPath(db) / ".funcs" / "app_aux.bump.func"));
-    assert(!std::filesystem::exists(g_engine.dbPath(db) / ".funcs" / ".namespaces" / "app_aux" / "bump.func"));
-    // SQL public."app_aux.bump" targets that same actual file, not app_aux.bump.
-    assert(ddl.executeSql("CREATE FUNCTION public.\"app_aux.bump\"(x TEXT) RETURNS TEXT LANGUAGE SQL AS $$SELECT x$$", session));
-    assert(g_engine.getUDF(db, "app_aux.bump", "public").expression == "x + 1");
+    RoutineStore store(g_engine.dbPath(db));
+    const auto dotted = store.path("public", "app_aux.bump", {INVALID_OID});
+    const auto qualified = store.path("app_aux", "bump", {23});
+    assert(dotted != qualified && std::filesystem::is_regular_file(dotted));
+    assert(!std::filesystem::exists(qualified));
+    // The original API call omitted its argument type. An explicitly
+    // typed text overload can coexist with it in public. Repeating that
+    // same SQL declaration must fail without replacing either overload.
+    const std::string textOverload = "CREATE FUNCTION public.\"app_aux.bump\"(x TEXT) "
+                                     "RETURNS TEXT LANGUAGE SQL AS $$SELECT x$$";
+    assert(!ddl.executeSql(textOverload, session));
+    try {
+        ddl.executeSql(textOverload, session);
+        assert(false && "duplicate signature was accepted");
+    } catch (const DbError& error) {
+        assert(error.sqlState() == "42723");
+    }
+    assert(std::filesystem::is_regular_file(store.path("public", "app_aux.bump", {25})));
+    const auto original = store.find("public", "app_aux.bump", {INVALID_OID});
+    assert(original && original->body == "x + 1" && std::filesystem::is_regular_file(dotted));
+    assert(g_engine.getUDFOverloads(db, "app_aux.bump", "public").size() == 2);
     assert(!ddl.executeSql("CREATE FUNCTION app_aux.bump(x INT) RETURNS INT LANGUAGE SQL AS $$SELECT x+1$$", session));
     assert(g_engine.udfExists(db, "bump", "app_aux"));
-    assert(std::filesystem::is_regular_file(g_engine.dbPath(db) / ".funcs" / ".namespaces" / "app_aux" / "bump.func"));
+    assert(std::filesystem::is_regular_file(qualified));
 
     assert(g_engine.dropSchema(db, "app_aux", false) == DBStatus::INVALID_VALUE);
     assert(g_engine.udfExists(db, "app_aux.bump", "public"));

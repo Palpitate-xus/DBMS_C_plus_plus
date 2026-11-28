@@ -15,6 +15,9 @@
 #include "commands/DdlRewrite.h"
 #include "commands/SchemaNamespace.h"
 #include "commands/ColumnDefaultBinding.h"
+#include "common/QueryHostProvider.h"
+#include "expression/QueryFunctionType.h"
+#include "expression/function_namespace.h"
 #include "commands/SequenceStorageName.h"
 #include "commands/IdentitySequenceOptions.h"
 #include "commands/SequenceParameters.h"
@@ -41,6 +44,7 @@
 #include "common/DbError.h"
 #include "common/CharacterColumn.h"
 #include "common/IntegerTextCodec.h"
+#include "common/BooleanCodec.h"
 #include "common/PgLsnCodec.h"
 #include "common/SqlSyntax.h"
 #include "common/SqlTrivia.h"
@@ -1690,9 +1694,160 @@ static Oid registerViewInCatalog(
     return relationOid;
 }
 
+static bool defaultUserCallExists(const FunctionCallExpr& call,
+                                  const CatalogManager::QualifiedName& name, const std::string& database) {
+    auto& catalogManager = g_engine.catalogService().get(database);
+    const auto path = functionNamespaceSearchPath(g_engine, database, name.schema);
+    for (const auto& ns : path) {
+        const auto space = catalogManager.getNamespaceByName(ns);
+        if (!space) {
+            if (!name.schema.empty() && !g_engine.schemaExists(database, ns))
+                throw DbError("3F000", "schema \"" + ns + "\" does not exist");
+            continue;
+        }
+        // A type name with one argument can denote a cast. Existing
+        // routines with named arguments use their normal runtime binder.
+        if ((!call.namedArgs.empty() && !catalogManager.getProcsByName(name.name, space->oid).empty()) ||
+            (call.args.size() == 1 && catalogManager.getTypeByName(name.name, space->oid))) return true;
+    }
+    return false;
+}
+
+static void validateDefaultIntegerLiteral(const Expr* argument) {
+    const auto value = column_default::stringLiteral(argument);
+    if (!value) return;
+    const auto input = parsePostgresIntegerText(*value, 32);
+    if (input.error == IntegerTextError::InvalidSyntax)
+        throw DbError("22P02", "invalid input syntax for type integer: \"" + *value + "\"");
+    if (input.error == IntegerTextError::OutOfRange)
+        throw DbError("22003", "value \"" + *value + "\" is out of range for type integer");
+}
+
+static void validateDefaultBooleanLiteral(const Expr* argument) {
+    const auto value = column_default::stringLiteral(argument);
+    if (value && !parsePostgresBoolean(*value))
+        throw DbError("22P02", "invalid input syntax for type boolean: \"" + *value + "\"");
+}
+
+// Resolve row-producing calls only when a default actually uses one. Plain
+// scalar defaults, including late-bound sequence references, need no query
+// catalog lookup here. Never execute a function to find out its role.
+static void validateDefaultFunction(const FunctionCallExpr& call, const std::string& database,
+                                    std::optional<ExprEvaluator>& resolver) {
+    const auto spelling = call.schema.empty() ? call.funcName : call.schema + "." + call.funcName;
+    CatalogManager::QualifiedName name;
+    if (!CatalogManager::parseQualifiedName(spelling, name, true)) return;
+    const bool catalog = name.schema.empty() || name.schema == "pg_catalog";
+    const bool basic = catalog && aggregate_type_detail::basicAggregate(name.name);
+    const auto additional = catalog ? query_function::aggregate(name.name) : query_function::Aggregate::None;
+    const bool aggregate = basic || additional != query_function::Aggregate::None;
+    const bool grouping = call.schema.empty() && toLower(call.funcName) == "grouping";
+    const bool subscripts = catalog && name.name == "generate_subscripts";
+    const auto window = catalog ? window_function::kind(name.name) : window_function::Kind::None;
+    const bool provider = catalog && queryHostSetReturningProvider(name.name);
+    // Unqualified SQL keywords such as EXTRACT also have call-shaped nodes.
+    // Explicit user namespaces and case-sensitive names can be looked up
+    // without treating those syntax nodes as catalog routines.
+    const bool userName = !catalog || name.name != toLower(name.name);
+    if (!aggregate && window == window_function::Kind::None && !provider && !subscripts &&
+        name.name != "grouping" && !call.hasOver && !userName) return;
+    const auto* first = call.args.empty() ? nullptr : dynamic_cast<const LiteralExpr*>(call.args.front().get());
+    if (first && first->value == "*" && (call.distinct || grouping))
+        throw DbError("42601", "syntax error at or near \"*\"");
+    if (grouping) throw DbError("42803", "grouping operations are not allowed in DEFAULT expressions");
+    if (!resolver) { resolver.emplace(); resolver->setCurrentDB(database); }
+    if (resolver->hasScalarFunction(&call, &g_engine)) {
+        if (call.hasOver)
+            throw DbError("42809", "OVER specified, but " + spelling + " is not a window function nor an aggregate function");
+        return;
+    }
+    const auto inputType = [&](const Expr* argument) {
+        return ExprHelper::canonicalResultTypeName(
+            ExprHelper::inferParsedInputType(argument, {}, database, &g_engine, &*resolver));
+    };
+    std::vector<std::string> types;
+    for (const auto& arg : call.args) types.push_back(inputType(arg.get()));
+    const auto missing = [&]() {
+        std::string signature;
+        for (const auto& type : types) {
+            if (!signature.empty()) signature += ", ";
+            signature += type;
+        }
+        for (const auto& arg : call.namedArgs) {
+            if (!signature.empty()) signature += ", ";
+            signature += arg.name + " => " + inputType(arg.value.get());
+        }
+        const auto display = name.schema.empty() ? name.name : name.schema + "." + name.name;
+        return DbError("42883", "function " + display + "(" + signature + ") does not exist");
+    };
+    if (userName && !call.hasOver) {
+        if (defaultUserCallExists(call, name, database)) return;
+        throw missing();
+    }
+    const auto rejectSet = [&]() {
+        if (call.hasOver) throw DbError("42809", "OVER specified, but " + spelling +
+            " is not a window function nor an aggregate function");
+        throw DbError("0A000", "set-returning functions are not allowed in DEFAULT expressions");
+    };
+    if (subscripts) {
+        if (!call.namedArgs.empty() || (types.size() != 2 && types.size() != 3) ||
+            !common_type_detail::array(types[0]) ||
+            !common_type_detail::implicit(types[1], "integer") ||
+            (types.size() == 3 && !common_type_detail::implicit(types[2], "boolean")))
+            throw missing();
+        validateDefaultIntegerLiteral(call.args[1].get());
+        if (types.size() == 3) validateDefaultBooleanLiteral(call.args[2].get());
+        rejectSet();
+    }
+    if (const auto* role = provider ? resolver->queryHostSetReturningRole(&call, &g_engine) : nullptr) {
+        const Expr* single = role->singleInputType ? role->singleInput(call) : nullptr;
+        if (!role->acceptsArity(single ? 1 : call.args.size()) || (!single && !call.namedArgs.empty()))
+            throw missing();
+        if (single && call.args.empty()) types.push_back(inputType(single));
+        try { (void)role->resultType(types); }
+        catch (const DbError& error) { if (error.sqlState() == "42883") throw missing(); throw; }
+        rejectSet();
+    }
+    if (aggregate) {
+        if (name.name == "count" && call.args.empty() && call.namedArgs.empty())
+            throw DbError("42809", "count(*) must be used to call a parameterless aggregate function");
+        if (!call.namedArgs.empty()) throw missing();
+        if (basic) {
+            if (types.size() != 1) throw missing();
+            try {
+                if (!query_function::exactInput(name.name, types))
+                    (void)aggregate_type_detail::resultType(&call, name.name, types.front());
+            }
+            catch (const DbError& error) { if (error.sqlState() == "42883") throw missing(); throw; }
+        } else {
+            if (additional == query_function::Aggregate::Bits && types == std::vector<std::string>{"unknown"})
+                throw DbError("42725", "function " + spelling + "(unknown) is not unique");
+            if (!query_function::accepts(additional, types)) throw missing();
+        }
+        if (call.hasOver && !call.aggregateOrderKeys.empty())
+            throw DbError("0A000", "aggregate ORDER BY is not implemented for window functions");
+        if (dynamic_cast<const LiteralExpr*>(call.filter.get())) {
+            const auto type = inputType(call.filter.get());
+            if (type != "unknown" && type != "boolean")
+                throw DbError("42804", "argument of FILTER must be type boolean, not type " + type);
+            validateDefaultBooleanLiteral(call.filter.get());
+        }
+        if (!call.hasOver) throw DbError("42803", "aggregate functions are not allowed in DEFAULT expressions");
+    } else {
+        if (!call.hasOver && window == window_function::Kind::Ranking && name.name != "row_number" &&
+            !call.args.empty() && call.namedArgs.empty())
+            throw DbError("42809", "WITHIN GROUP is required for ordered-set aggregate " + name.name);
+        if (!window_function::resultType(window, name.name, call, database, &g_engine)) throw missing();
+        if (window == window_function::Kind::Buckets) validateDefaultIntegerLiteral(call.args[0].get());
+        else if ((window == window_function::Kind::Nth || window == window_function::Kind::Offset) &&
+                 call.args.size() > 1) validateDefaultIntegerLiteral(call.args[1].get());
+    }
+    throw DbError("42P20", "window functions are not allowed in DEFAULT expressions");
+}
+
 // A default has no input row. Check the reached value syntax without running
 // functions or resolving regclass names that may refer to the table being created.
-static void validateColumnDefaultInputs(const std::string& definition) {
+static void validateColumnDefaultInputs(const std::string& definition, const std::string& database) {
     SQLParser parser;
     const std::string sql = "SELECT " + definition;
     const auto parsed = parser.parseForBinding(sql);
@@ -1703,6 +1858,7 @@ static void validateColumnDefaultInputs(const std::string& definition) {
         select->setOp != SetOp::None || select->hasRowCountClause)
         throw DbError("42601", "invalid column default expression");
     std::set<const Expr*> labels;
+    std::optional<ExprEvaluator> resolver;
     view_write::visitExpression(select->selectList.front().expr.get(), [&](const Expr& node) {
         if (const auto* literal = dynamic_cast<const LiteralExpr*>(&node)) {
             if (literal->parenthesizedQuery() || literal->arraySubquery)
@@ -1725,6 +1881,8 @@ static void validateColumnDefaultInputs(const std::string& definition) {
         } else if (const auto* parameter = dynamic_cast<const ParameterExpr*>(&node)) {
             throw DbError("42P02", "there is no parameter " + parameter->toString());
         }
+    }, [&](const FunctionCallExpr& call) {
+        validateDefaultFunction(call, database, resolver);
     });
 }
 
@@ -2907,7 +3065,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                     return true;
                 }
                 if (!column.defaultValue.empty() && column.defaultOrigin != Column::DefaultOrigin::Domain) {
-                    validateColumnDefaultInputs(column.defaultValue);
+                    validateColumnDefaultInputs(column.defaultValue, s.currentDB);
                     auto& catalog = g_engine.catalogService().get(s.currentDB);
                     Oid type = column.domainName.empty() ? mapBuiltinTypeNameToOid(column.dataType) : INVALID_OID;
                     if (column.isArray && type) {
@@ -3529,7 +3687,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         } else {
                             definition = sub.defaultValue->toString();
                         }
-                        validateColumnDefaultInputs(definition);
+                        validateColumnDefaultInputs(definition, s.currentDB);
                         bound = bindColumnDefault(catalog.metadataSnapshot(false), s.currentDB, definition,
                                                   attribute ? attribute->atttypid : INVALID_OID, g_engine, &s);
                     }
@@ -7520,7 +7678,7 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
     for (const auto& definition : stmt->columns) {
         if (!definition.defaultValue) continue;
         const auto inserted = checkedDefaults.insert(storedColumnDefault(definition.defaultValue.get()));
-        if (inserted.second) validateColumnDefaultInputs(*inserted.first);
+        if (inserted.second) validateColumnDefaultInputs(*inserted.first, s.currentDB);
     }
     if (deferSnapshot && !txn.enableSnapshotRollback()) {
         std::cout << "DDL transaction begin failed" << std::endl;

@@ -11,8 +11,8 @@ namespace dbms::view_write {
 
 // Traverse expressions at this query level. A scalar child has its own
 // cardinality and bindings, independently of the view's projection.
-template<class Visit>
-void visitExpression(const Expr* root, Visit visit) {
+template<class Visit, class AfterArguments>
+void visitExpression(const Expr* root, Visit visit, AfterArguments afterArguments) {
     std::function<void(const Expr*)> expression;
     const auto window = [&](const WindowDef& definition) {
         for (const auto& item : definition.partitionBy) expression(item.get());
@@ -30,6 +30,7 @@ void visitExpression(const Expr* root, Visit visit) {
         } else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(node)) {
             for (const auto& argument : call->args) expression(argument.get());
             for (const auto& argument : call->namedArgs) expression(argument.value.get());
+            afterArguments(*call);
             expression(call->filter.get());
             for (const auto& key : call->aggregateOrderKeys) expression(key.expr.get());
             if (call->hasOver) window(call->over);
@@ -53,6 +54,11 @@ void visitExpression(const Expr* root, Visit visit) {
         }
     };
     expression(root);
+}
+
+template<class Visit>
+void visitExpression(const Expr* root, Visit visit) {
+    visitExpression(root, visit, [](const FunctionCallExpr&) {});
 }
 
 inline const PreparedQuery::SourceRange* singleSource(const PreparedQuery& view) {

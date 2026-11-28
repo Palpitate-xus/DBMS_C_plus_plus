@@ -80,15 +80,19 @@ private:
     std::map<std::string, std::string> types_, collations_;
 };
 
+inline bool basicAggregate(const std::string& name) {
+    for (const auto* builtin : {"count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every"})
+        if (name == builtin) return true;
+    return false;
+}
+
 inline std::string builtinName(const FunctionCallExpr* call) {
     if (!call || call->hasOver || call->setReturning) return {};
     CatalogManager::QualifiedName name;
     const auto spelling = call->schema.empty() ? call->funcName : call->schema + "." + call->funcName;
     if (!CatalogManager::parseQualifiedName(spelling, name, true) ||
         (!name.schema.empty() && name.schema != "pg_catalog")) return {};
-    for (const auto* builtin : {"count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every"})
-        if (name.name == builtin) return name.name;
-    return {};
+    return basicAggregate(name.name) ? name.name : std::string{};
 }
 
 inline std::string resultType(const FunctionCallExpr* call, const std::string& name,

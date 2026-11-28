@@ -21,6 +21,7 @@
 #include "SqlPattern.h"
 #include "function_namespace.h"
 #include "common/QueryHostProvider.h"
+#include "expression/QueryFunctionType.h"
 #include "common/Config.h"
 #include "expression/SessionSettingProjection.h"
 #include "common/SqlSyntax.h"
@@ -8122,6 +8123,15 @@ ResolvedScalarFunction resolveScalarFunction(
                         }
                         auto selected=resolveGenericStoredScalar(result.name,call,storedPath,
                             engine,database,evaluator,std::move(catalogCallback),catalogVolatility);
+                        if (selected.found && selected.stored && schema.empty() &&
+                            selected.deferredStoredPath.empty()) {
+                            // pg_catalog can supply an exact aggregate/window overload even
+                            // though that overload has no scalar callback in the registry.
+                            const auto pg = std::find(path.begin(), path.end(), "pg_catalog");
+                            const auto stored = std::find(path.begin(), path.end(), selected.schema);
+                            if (pg < stored && query_function::exactInput(result.name, selected.inputs))
+                                return result;
+                        }
                         if(selected.found)return selected;
                         continue; // A later real catalog callback may still own the call.
                     }

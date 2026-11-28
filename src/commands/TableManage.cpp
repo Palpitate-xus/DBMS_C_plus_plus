@@ -54,6 +54,7 @@
 #include "utils/interval_type.h"
 #include "utils/numeric_type.h"
 #include "expression/aggregate_type.h"
+#include "expression/QueryFunctionType.h"
 #include "expression/common_type.h"
 #include "expression/equality_type.h"
 #include "replication/ReplicationManager.h"
@@ -43838,59 +43839,12 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 // evaluator callbacks. Resolve only their real builtin
                 // namespace/signatures; never execute one to obtain a type.
                 const auto& name = routine.name;
-                const bool zeroArgument = name == "row_number" || name == "rank" ||
-                    name == "dense_rank" || name == "percent_rank" || name == "cume_dist";
-                const bool shiftedValue = name == "lag" || name == "lead";
-                const bool singleValue = name == "first_value" || name == "last_value";
-                const auto integerArgument = [&](size_t index) {
-                    const auto* argument = function->args[index].get();
-                    if (const auto* literal = dynamic_cast<const LiteralExpr*>(argument)) {
-                        if (literal->typeName.empty() && !literal->preparedSubquery &&
-                            (literal->value == "null" || (!literal->value.empty() &&
-                             literal->value.front() == '\''))) return true;
-                    }
-                    const auto type = ExprHelper::canonicalResultTypeName(
-                        ExprHelper::inferParsedResultType(argument, {}, dbname,
-                                                         const_cast<StorageEngine*>(this)));
-                    return type == "smallint" || type == "integer";
-                };
-                const auto count = function->args.size();
-                const bool windowSignature = function->namedArgs.empty() &&
-                    ((zeroArgument && count == 0) ||
-                     (shiftedValue && count >= 1 && count <= 3 &&
-                      (count < 2 || integerArgument(1))) ||
-                     (singleValue && count == 1) ||
-                     (name == "nth_value" && count == 2 && integerArgument(1)) ||
-                     (name == "ntile" && count == 1 && integerArgument(0)));
-                if (windowSignature) {
-                    if (!function->hasOver)
-                        throw DbError("42809", "window function " + name + " requires an OVER clause");
-                    if (function->filter)
-                        throw DbError("0A000", "FILTER is not implemented for non-aggregate window functions");
-                    if (function->distinct)
-                        throw DbError("0A000", "DISTINCT is not implemented for window functions");
-                    // Use the resolved canonical routine identity. The
-                    // raw quoted spelling is not an evaluator registry key.
-                    if (zeroArgument)
-                        return name == "percent_rank" || name == "cume_dist"
-                            ? std::string("double precision") : std::string("bigint");
-                    if (name == "ntile") return std::string("integer");
-                    if (shiftedValue) {
-                        std::vector<std::string> inputs{ExprHelper::inferParsedInputType(
-                            function->args.front().get(), {}, dbname, const_cast<StorageEngine*>(this))};
-                        if (count < 3 && common_type_detail::canonical(inputs.front()) == "unknown")
-                            throw DbError("42804", "could not determine polymorphic type because input has type unknown");
-                        if (count == 3) inputs.push_back(ExprHelper::inferParsedInputType(
-                            function->args[2].get(), {}, dbname, const_cast<StorageEngine*>(this)));
-                        try { return selectCommonType(inputs, name); }
-                        catch (const DbError& error) {
-                            if (error.sqlState() != "42804" && error.sqlState() != "42846") throw;
-                            throw DbError("42883", "function does not exist: " + spelling);
-                        }
-                    }
-                    return ExprHelper::canonicalResultTypeName(
-                        ExprHelper::inferParsedResultType(function->args.front().get(), {}, dbname,
-                                                         const_cast<StorageEngine*>(this)));
+                const auto window = window_function::kind(name);
+                if (window != window_function::Kind::None &&
+                    !evaluator.hasScalarFunction(function, const_cast<StorageEngine*>(this))) {
+                    if (auto output = window_function::resultType(window, name, *function, dbname,
+                                                                  const_cast<StorageEngine*>(this)))
+                        return *output;
                 }
                 if (name == "array_agg" && function->hasOver &&
                     !function->setReturning &&
@@ -43953,14 +43907,9 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                     throw DbError("42883", "aggregate function has no matching signature");
                 }
                 if (function->hasOver) {
-                    static const std::set<std::string> unaryStatistics = {
-                        "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp"};
-                    static const std::set<std::string> binaryStatistics = {
-                        "corr", "covar_pop", "covar_samp", "regr_avgx", "regr_avgy",
-                        "regr_count", "regr_intercept", "regr_r2", "regr_slope",
-                        "regr_sxx", "regr_sxy", "regr_syy"};
-                    if (unaryStatistics.count(name) || binaryStatistics.count(name)) {
-                        const size_t count = unaryStatistics.count(name) ? 1 : 2;
+                    const auto kind = query_function::aggregate(name);
+                    if (kind == query_function::Aggregate::Numeric || kind == query_function::Aggregate::Pair) {
+                        const size_t count = kind == query_function::Aggregate::Numeric ? 1 : 2;
                         bool signature = function->args.size() == count && function->namedArgs.empty();
                         for (const auto& argument : function->args) {
                             const auto* literal = dynamic_cast<const LiteralExpr*>(argument.get());
@@ -43981,13 +43930,8 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                         throw DbError("0A000", "statistical window aggregates require additional execution lowering");
                     }
                 }
-                auto aggregate = aggregate_type_detail::builtinName(function);
-                // Aggregate windows keep the genuine aggregate signature;
-                // the ordinary aggregate planner deliberately excludes OVER.
-                // Only this query-host metadata boundary admits that role.
-                if(aggregate.empty() && function->hasOver && !function->setReturning)
-                    for(const auto* builtin:{"count","sum","avg","min","max","bool_and","bool_or","every"})
-                        if(name==builtin){aggregate=name;break;}
+                const auto aggregate = !function->setReturning && aggregate_type_detail::basicAggregate(name)
+                    ? name : std::string{};
                 if (!aggregate.empty() &&
                     !evaluator.hasScalarFunction(function, const_cast<StorageEngine*>(this))) {
                     if(function->hasOver && function->distinct)
