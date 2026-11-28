@@ -100,6 +100,35 @@ def main():
               [['32764','4294967292']], [20,20])
         check('SELECT sum(9223372036854775807::bigint) FROM aggregate_integers',
               [['36893488147419103228']], [1700])
+        # Each standalone aggregate must bind its real argument even when
+        # COUNT or SUM is absent from the target list.
+        check('CREATE TABLE distinct_amounts(id integer, cents bigint)')
+        check('INSERT INTO distinct_amounts VALUES (1,2),(2,2),(3,10),(4,-2),(5,NULL)')
+        check('SELECT avg(DISTINCT cents) FROM distinct_amounts',
+              [['3.3333333333333333']], [1700])
+        check('SELECT avg(DISTINCT cents) AS mean FROM distinct_amounts ORDER BY mean',
+              [['3.3333333333333333']], [1700])
+        check('SELECT DISTINCT avg(DISTINCT cents) AS mean FROM distinct_amounts',
+              [['3.3333333333333333']], [1700])
+        check('SELECT min(DISTINCT cents) FROM distinct_amounts', [['-2']], [20])
+        check('SELECT max(DISTINCT cents) FROM distinct_amounts', [['10']], [20])
+        check('SELECT avg(DISTINCT cents) FILTER (WHERE id<=2) FROM distinct_amounts',
+              [['2.0000000000000000']], [1700])
+        check('SELECT avg(DISTINCT cents) FROM distinct_amounts WHERE cents IS NULL',
+              [[None]], [1700])
+        check('SELECT count(DISTINCT x) FROM (VALUES (9007199254740992::bigint),'
+              '(9007199254740993::bigint),(9007199254740992::bigint),(NULL)) AS d(x)',
+              [['2']], [20])
+        check('CREATE TABLE distinct_limits(n bigint)')
+        check('INSERT INTO distinct_limits VALUES (-9223372036854775808),(-9223372036854775807),'
+              '(9223372036854775807),(9223372036854775806),(9223372036854775806)')
+        for predicate, total, average in [
+            ('n < 0', '-18446744073709551615', '-9223372036854775808'),
+            ('n > 0', '18446744073709551613', '9223372036854775807'),
+            ('true', '-2', '-0.50000000000000000000'),
+        ]:
+            check('SELECT sum(DISTINCT n), avg(DISTINCT n) FROM distinct_limits WHERE ' + predicate,
+                  [[total, average]], [1700, 1700])
         check('CREATE SEQUENCE aggregate_child_effects')
         check("SELECT nextval('aggregate_child_effects')", [['1']], [20])
         check("SELECT (SELECT count(nextval('aggregate_child_effects')) FROM aggregate_child_rows WHERE false)", [['0']], [20])

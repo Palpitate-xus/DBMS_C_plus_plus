@@ -23400,9 +23400,11 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
             // when the call is nested in an arithmetic/projection expression.
             // The existing whole-query shape gate still owns admissibility.
             if(!call->aggregateOrderKeys.empty())return true;
-            // SUM/COUNT reductions retain typed target expressions and
-            // logical derived/join sources. The whole-query shape gate below
-            // still owns admission; do not rebuild these ASTs as table text.
+            const auto aggregateName = dbms::aggregate_type_detail::builtinName(call);
+            // DISTINCT needs the bound argument type and equality even if the
+            // resulting row is itself sorted or deduplicated.
+            if (call->distinct && !aggregateName.empty() && call->args.size() == 1 &&
+                select->groupBy.empty() && select->groupByElems.empty()) return true;
             if(select->command==dbms::SqlCommand::Select &&
                select->ctes.empty() && select->setOp==dbms::SetOp::None &&
                !select->setOpLhs && !select->setOpRhs && select->valuesRows.empty() &&
@@ -23411,8 +23413,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
                select->locking.empty() && !select->withTies && select->orderBy.empty() &&
                call->args.size()==1 && call->namedArgs.empty() &&
                !call->hasOver && !call->setReturning && call->orderBy.empty() &&
-               (dbms::aggregate_type_detail::builtinName(call)=="sum" ||
-                dbms::aggregate_type_detail::builtinName(call)=="count"))return true;
+               (aggregateName=="sum" || aggregateName=="count"))return true;
             // A direct SQL ABS column target must retain its identifier AST.
             // The legacy scalar adapter treats a double-quoted argument as
             // string data before resolving its source or stored NULL bit.

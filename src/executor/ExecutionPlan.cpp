@@ -1103,6 +1103,24 @@ static void incrementAggregateCount(int64_t& count) {
     ++count;
 }
 
+// Integer inputs have zero decimal scale. Flush a partial sum to Numeric
+// only when the next addition would overflow the native accumulator.
+static Numeric sumDistinctIntegers(const std::unordered_set<int64_t>& integers) {
+    Numeric total;
+    int64_t subtotal = 0;
+    for (int64_t input : integers) {
+        checkForQueryInterrupt();
+        int64_t next;
+        if (__builtin_add_overflow(subtotal, input, &next)) {
+            total += Numeric(subtotal);
+            subtotal = input;
+        } else {
+            subtotal = next;
+        }
+    }
+    return total + Numeric(subtotal);
+}
+
 class PreparedAggregateOp final : public Operator {
     OpPtr child_;
     std::shared_ptr<PreparedSelectState> state_;
@@ -1110,6 +1128,7 @@ class PreparedAggregateOp final : public Operator {
     struct Accumulator {
         enum Kind { Buffered, Count, IntegerSum } kind = Buffered;
         std::optional<int64_t> value;
+        std::optional<std::unordered_set<int64_t>> distinctIntegers;
         std::vector<Entry> inputs;
     };
     std::vector<Accumulator> accumulators_;
@@ -1143,6 +1162,18 @@ class PreparedAggregateOp final : public Operator {
             return ExprValue("bigint", std::to_string(*accumulator.value));
         }
         const auto& aggregate = state_->aggregates[index];
+        if (accumulator.distinctIntegers && aggregate.call->aggregateOrderKeys.empty()) {
+            const auto& keys = *accumulator.distinctIntegers;
+            if (keys.size() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+                throw DbError("22003", "aggregate count out of range");
+            if (aggregate.name == "count") return ExprValue("bigint", std::to_string(keys.size()));
+            if (aggregate.name == "sum" || aggregate.name == "avg") {
+                if (keys.empty()) return ExprValue(aggregate.resultType, "", true);
+                Numeric total = sumDistinctIntegers(keys);
+                if (aggregate.name == "avg") total /= Numeric(static_cast<int64_t>(keys.size()));
+                return ExprValue(aggregate.resultType, total.toString());
+            }
+        }
         auto& inputs = accumulator.inputs;
         if (!aggregate.call->aggregateOrderKeys.empty()) {
             interruptibleStableSort(inputs.begin(), inputs.end(), [&](const Entry& left, const Entry& right) {
@@ -1165,7 +1196,7 @@ class PreparedAggregateOp final : public Operator {
         std::vector<ExprValue> distinct;
         for (const auto& input : inputs) {
             if (input.value.isNull) continue;
-            if (aggregate.call->distinct) {
+            if (aggregate.call->distinct && !accumulator.distinctIntegers) {
                 if (std::any_of(distinct.begin(), distinct.end(), [&](const auto& previous) {
                         return binary("=", previous, input.value).asBool(); })) continue;
                 distinct.push_back(input.value);
@@ -1196,8 +1227,17 @@ public:
         accumulators_.assign(state_->aggregates.size(), {});
         for (size_t i = 0; i < state_->aggregates.size(); ++i) {
             const auto& aggregate = state_->aggregates[i];
-            if (aggregate.call->distinct || !aggregate.call->aggregateOrderKeys.empty()) continue;
             auto& accumulator = accumulators_[i];
+            if (aggregate.call->distinct) {
+                // Removing a duplicate before sorting is safe when all sort
+                // keys reuse the argument: those two entries are also peers.
+                if (isSignedIntegerOrderType(aggregate.argumentType) &&
+                    std::all_of(aggregate.keyOwners.begin(), aggregate.keyOwners.end(),
+                        [](size_t owner) { return owner == PreparedSelectState::noTarget - 1; }))
+                    accumulator.distinctIntegers.emplace();
+                continue;
+            }
+            if (!aggregate.call->aggregateOrderKeys.empty()) continue;
             if (aggregate.name == "count") {
                 accumulator.kind = Accumulator::Count;
                 accumulator.value = 0;
@@ -1229,6 +1269,18 @@ public:
                 input.value = literal && literal->value == "*" ? ExprValue("boolean", "t") :
                     state_->evaluate(aggregate.call->args.front().get(), row);
                 auto& accumulator = accumulators_[i];
+                if (accumulator.distinctIntegers) {
+                    if (input.value.isNull) continue;
+                    const auto integer = input.value.typeName == aggregate.argumentType
+                        ? integerSortKey(input.value) : std::nullopt;
+                    if (integer) {
+                        if (!accumulator.distinctIntegers->insert(*integer).second) continue;
+                    } else {
+                        // The retained first occurrences can be passed to SQL
+                        // equality if a later runtime value needs coercion.
+                        accumulator.distinctIntegers.reset();
+                    }
+                }
                 if (accumulator.kind == Accumulator::Count) {
                     if (!input.value.isNull) incrementAggregateCount(*accumulator.value);
                     continue;
