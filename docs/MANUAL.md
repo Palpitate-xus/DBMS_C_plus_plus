@@ -1649,6 +1649,23 @@ SELECT (42, 7) = (
 
 [单行比较测试](test-report.md#direct-row-subquery-20261128)
 
+<a id="parenthesized-subquery"></a>
+
+### 先从各组取值，再合并结果
+
+下面的查询从第一组取最小值，从第二组取最大值，再从合并结果中取最大值。结果是 `4`。
+
+```sql
+SELECT (
+    (VALUES (2), (1) ORDER BY 1 LIMIT 1)
+    UNION ALL
+    (VALUES (3), (4) ORDER BY 1 DESC LIMIT 1)
+    ORDER BY 1 DESC FETCH FIRST ROW ONLY
+) AS result;
+```
+
+组内的排序和条数限制只作用于该组。写在两组之后的排序和条数限制会作用于合并结果。 [测试范围](test-report.md#parenthesized-subquery-20261128)
+
 ### 基础查询
 
 `WHERE id BETWEEN 1000 AND 1100` 包含两端，起点大于终点时没有匹配。普通表使用单列整数主键，范围命中的记录较少且集中时，查询可以直接用主键查找。按主键排序并限制行数时，数据库可以在范围内取够就停。 [测试与范围](test-report.md#integer-between-range-20261123)

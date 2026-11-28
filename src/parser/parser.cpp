@@ -2317,8 +2317,63 @@ static ExprPtr parseIsExpr(const std::vector<std::string>& tokens, size_t& pos) 
     return left;
 }
 
-static bool startsQueryExpression(const std::string& head) {
-    return head == "select" || head == "with" || head == "values" || head == "table";
+static LiteralExpr::QueryHead queryOperandHead(const std::vector<std::string>& tokens, size_t begin,
+                                              bool allowWrappedQuery) {
+    using Head = LiteralExpr::QueryHead;
+    size_t first = begin;
+    while (first < tokens.size() && tokens[first] == "(") ++first;
+    if (first == tokens.size()) return Head::None;
+    const auto word = SQLParser::toLower(tokens[first]);
+    Head head = Head::None;
+    if (word == "select") head = Head::Select;
+    else if (word == "with") head = Head::With;
+    else if (word == "values") head = Head::Values;
+    else if (word == "table") head = Head::Table;
+    if (head == Head::None || first == begin) return head;
+
+    // A nested query can be the first operand of a compound query or the
+    // first expression in a list. Only a query clause or closing delimiter
+    // after its closing parenthesis can extend the query envelope.
+    size_t wrappers = first - begin;
+    size_t depth = wrappers;
+    for (size_t pos = first + 1; pos + 1 < tokens.size(); ++pos) {
+        if (tokens[pos] == "(") {
+            ++depth;
+            continue;
+        }
+        if (tokens[pos] != ")") continue;
+        --depth;
+        if (depth != wrappers - 1) continue;
+
+        --wrappers;
+        const auto next = SQLParser::toLower(tokens[pos + 1]);
+        const bool queryContinues = next == "union" || next == "intersect" || next == "except" ||
+            next == "order" || next == "limit" || next == "offset" || next == "fetch" || next == "for";
+        const bool queryEnds = next == ")" && (wrappers || allowWrappedQuery);
+        if (!queryContinues && !queryEnds) return Head::None;
+        if (!wrappers) return head;
+    }
+    return Head::None;
+}
+
+static std::unique_ptr<LiteralExpr> parseQueryOperand(const std::vector<std::string>& tokens, size_t& pos,
+                                                     LiteralExpr::QueryHead head) {
+    const size_t begin = pos;
+    size_t depth = 1;
+    std::string text;
+    while (pos < tokens.size()) {
+        if (tokens[pos] == "(") ++depth;
+        else if (tokens[pos] == ")" && --depth == 0) break;
+        if (!text.empty()) text += " ";
+        text += tokens[pos++];
+    }
+    if (depth || !subqueryFetchGrammarValid(tokens, begin, pos)) return nullptr;
+    auto query = std::make_unique<LiteralExpr>();
+    query->queryHead = head;
+    query->value = "(" + text + ")";
+    ++pos;
+    markSource(query.get(), tokens, begin - 1, pos);
+    return query;
 }
 
 // Comparison: =, <>, !=, <, >, <=, >=
@@ -2351,20 +2406,16 @@ static ExprPtr parseComparisonExpr(const std::vector<std::string>& tokens, size_
         auto right = parseRangeExpr(tokens, pos);
         const auto* row = dynamic_cast<const RowExpr*>(left.get());
         const auto* literal = dynamic_cast<const LiteralExpr*>(right.get());
-        if (row && row->constructor && literal && !literal->arraySubquery) {
-            const auto origin = SQLParser::tokenize(literal->value);
-            if (origin.size() > 1 && origin.front() == "(" &&
-                startsQueryExpression(SQLParser::toLower(origin[1]))) {
-                auto comparison = std::make_unique<QuantifiedComparisonExpr>();
-                comparison->op = std::move(op);
-                comparison->quantifier = QuantifiedComparisonExpr::Quantifier::SingleRow;
-                comparison->sourceBegin = left->sourceBegin;
-                comparison->sourceEnd = right->sourceEnd;
-                comparison->left = std::move(left);
-                comparison->right = std::move(right);
-                left = std::move(comparison);
-                continue;
-            }
+        if (row && row->constructor && literal && literal->parenthesizedQuery()) {
+            auto comparison = std::make_unique<QuantifiedComparisonExpr>();
+            comparison->op = std::move(op);
+            comparison->quantifier = QuantifiedComparisonExpr::Quantifier::SingleRow;
+            comparison->sourceBegin = left->sourceBegin;
+            comparison->sourceEnd = right->sourceEnd;
+            comparison->left = std::move(left);
+            comparison->right = std::move(right);
+            left = std::move(comparison);
+            continue;
         }
         auto bin = std::make_unique<BinaryOpExpr>();
         bin->op = op;
@@ -2473,44 +2524,14 @@ static ExprPtr parseRangeExpr(const std::vector<std::string>& tokens, size_t& po
         bin->op = negated ? "NOT IN" : "IN";
         bin->left = std::move(left);
         if (pos < tokens.size() && tokens[pos] == "(") {
-            const size_t queryBegin = pos;
             ++pos;
-            size_t head = pos;
-            while (head < tokens.size() && tokens[head] == "(") ++head;
-            const auto word = head < tokens.size() ? SQLParser::toLower(tokens[head]) : std::string{};
-            bool query = startsQueryExpression(word);
-            if (query && head != pos) {
-                // IN ((SELECT ...), value) is a list despite its first member.
-                int depth = 1;
-                size_t after = pos + 1;
-                for (; after < tokens.size() && depth > 0; ++after) {
-                    if (tokens[after] == "(") ++depth;
-                    else if (tokens[after] == ")") --depth;
-                }
-                const auto next = after < tokens.size() ? SQLParser::toLower(tokens[after]) : std::string{};
-                query = next == ")" || next == "union" || next == "intersect" || next == "except" ||
-                    next == "order" || next == "limit" || next == "offset" || next == "fetch" || next == "for";
-            }
-            if (query) {
-                auto list = std::make_unique<LiteralExpr>();
-                std::string value = "(";
-                int depth = 1;
-                while (pos < tokens.size() && depth > 0) {
-                    if (tokens[pos] == "(") ++depth;
-                    else if (tokens[pos] == ")") --depth;
-                    if (depth > 0) {
-                        if (value.size() > 1) value += " ";
-                        value += tokens[pos++];
-                    }
-                }
-                if (pos >= tokens.size() || tokens[pos] != ")") return nullptr;
-                ++pos;
-                list->value = value + ")";
-                markSource(list.get(), tokens, queryBegin, pos);
+            if (const auto head = queryOperandHead(tokens, pos, true); head != LiteralExpr::QueryHead::None) {
+                auto query = parseQueryOperand(tokens, pos, head);
+                if (!query) return nullptr;
                 auto any = std::make_unique<QuantifiedComparisonExpr>();
                 any->op = "=";
                 any->left = std::move(bin->left);
-                any->right = std::move(list);
+                any->right = std::move(query);
                 if (negated) {
                     auto result = std::make_unique<UnaryOpExpr>();
                     result->op = "NOT";
@@ -3201,30 +3222,15 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
     if (SQLParser::toLower(tokens[pos]) == "exists") {
         ++pos;
         if (pos < tokens.size() && tokens[pos] == "(") {
-            const size_t queryBegin = pos;
             ++pos;
-            size_t first = pos;
-            while (first < tokens.size() && tokens[first] == "(") ++first;
-            if (first < tokens.size() && SQLParser::toLower(tokens[first]) == "array")
+            const auto head = queryOperandHead(tokens, pos, true);
+            if (head == LiteralExpr::QueryHead::None)
                 throw DbError("42601", "EXISTS requires a subquery inside parentheses");
-            std::string subq;
-            int depth = 1;
-            while (pos < tokens.size() && depth > 0) {
-                if (tokens[pos] == "(") ++depth;
-                else if (tokens[pos] == ")") --depth;
-                if (depth > 0) {
-                    if (!subq.empty()) subq += " ";
-                    subq += tokens[pos++];
-                }
-            }
-            if (pos < tokens.size() && tokens[pos] == ")") ++pos;
-            if(!subqueryFetchGrammarValid(tokens,queryBegin+1,pos-1))return nullptr;
+            auto query = parseQueryOperand(tokens, pos, head);
+            if (!query) return nullptr;
             auto func = std::make_unique<FunctionCallExpr>();
             func->funcName = "EXISTS";
-            auto lit = std::make_unique<LiteralExpr>();
-            lit->value = "(" + subq + ")";
-            markSource(lit.get(), tokens, queryBegin, pos);
-            func->args.push_back(std::move(lit));
+            func->args.push_back(std::move(query));
             return func;
         }
         auto func = std::make_unique<FunctionCallExpr>();
@@ -3234,31 +3240,9 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
 
     // Parenthesized expression or subquery
     if (tokens[pos] == "(") {
-        const size_t queryBegin=pos;
         ++pos;
-        // Check for subquery
-        if (pos < tokens.size() &&
-            (SQLParser::toLower(tokens[pos]) == "select" ||
-             SQLParser::toLower(tokens[pos]) == "with" ||
-             SQLParser::toLower(tokens[pos]) == "values" ||
-             SQLParser::toLower(tokens[pos]) == "table")) {
-            std::string subq;
-            int depth = 1;
-            while (pos < tokens.size() && depth > 0) {
-                if (tokens[pos] == "(") ++depth;
-                else if (tokens[pos] == ")") --depth;
-                if (depth > 0) {
-                    if (!subq.empty()) subq += " ";
-                    subq += tokens[pos++];
-                }
-            }
-            if (pos >= tokens.size() || tokens[pos] != ")") return nullptr;
-            ++pos;
-            if(!subqueryFetchGrammarValid(tokens,queryBegin+1,pos-1))return nullptr;
-            auto lit = std::make_unique<LiteralExpr>();
-            lit->value = "(" + subq + ")";
-            return lit;
-        }
+        if (const auto head = queryOperandHead(tokens, pos, false); head != LiteralExpr::QueryHead::None)
+            return parseQueryOperand(tokens, pos, head);
         auto inner = parseExpr(tokens, pos);
         if (inner && pos < tokens.size() && tokens[pos] == ",") {
             auto row = std::make_unique<RowExpr>();
@@ -4407,7 +4391,10 @@ static std::string parseQueryRootClauses(const std::vector<std::string>& tokens,
         } else break;
     }
     while (pos < tokens.size() && tokens[pos] == ";") ++pos;
-    return pos == tokens.size() ? std::string{} : "unexpected token after query expression: " + tokens[pos];
+    if (pos != tokens.size()) return "unexpected token after query expression: " + tokens[pos];
+    if (statement.withTies && statement.orderBy.empty())
+        return "WITH TIES cannot be specified without ORDER BY clause";
+    return {};
 }
 
 ParseResult SQLParser::parseSelect(const std::string& sql) {
@@ -4663,10 +4650,6 @@ ParseResult SQLParser::parseSelect(const std::string& sql) {
         stmt->selectList.push_back({std::move(allColumns), {}});
         r.error = parseQueryRootClauses(tokens, pos, *stmt);
         if (!r.error.empty()) return r;
-        if (stmt->withTies && stmt->orderBy.empty()) {
-            r.error = "WITH TIES cannot be specified without ORDER BY clause";
-            return r;
-        }
         r.stmt = std::move(stmt);
         r.success = true;
         return r;
@@ -6002,10 +5985,6 @@ ParseResult SQLParser::parseValues(const std::string& sql) {
         r.sqlState = "42601";
         r.rowCountSyntaxError=stmt->hasRowCountClause;
         return r;
-    }
-    if (stmt->withTies && stmt->orderBy.empty()) {
-        r.error = "WITH TIES cannot be specified without ORDER BY clause";
-        r.sqlState = "42601"; return r;
     }
     r.success = true;
     r.stmt = std::move(stmt);

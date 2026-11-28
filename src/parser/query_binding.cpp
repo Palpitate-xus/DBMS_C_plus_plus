@@ -878,7 +878,7 @@ public:
         }
         case ExprType::Literal: {
             auto* literal = static_cast<LiteralExpr*>(node.get());
-            if (literal->arraySubquery) return subquery(*literal, scopes);
+            if (literal->arraySubquery || literal->parenthesizedQuery()) return subquery(*literal, scopes);
             if (!literal->typeName.empty()) {
                 const auto type=declaredType(literal->typeName,literal);
                 if (isGeometryTypeName(literal->typeName)) {
@@ -894,7 +894,6 @@ public:
                 return ExprHelper::inferValuesResultType(literal->value);
             const auto tokens = SQLParser::tokenize(literal->value);
             if (tokens.empty()) return "unknown";
-            if (queryEnvelope(tokens)) return subquery(*literal, scopes);
             if (tokens.size() != 1)
                 throw DbError("0A000", "opaque expression requires structured preparation");
             const auto low = SQLParser::toLower(tokens.front());
@@ -1326,8 +1325,7 @@ public:
             const auto left = expression(quantified->left, scopes);
             auto* record = dynamic_cast<RowExpr*>(quantified->left.get());
             auto* child = dynamic_cast<LiteralExpr*>(quantified->right.get());
-            if (record && record->constructor && child && !child->arraySubquery &&
-                queryEnvelope(SQLParser::tokenize(child->value))) {
+            if (record && record->constructor && child && child->parenthesizedQuery()) {
                 subquery(*child, scopes, SubqueryUse::Rows);
                 const auto& columns = result.statementOutputs.at(child->preparedSubquery.get());
                 if (columns.size() != record->elements.size())
@@ -1870,15 +1868,6 @@ public:
         }
         default: throw DbError("0A000", "expression requires structured preparation");
         }
-    }
-
-    static bool queryEnvelope(const std::vector<std::string>& tokens) {
-        if (tokens.empty() || tokens.front() != "(") return false;
-        const auto start = std::find_if_not(tokens.begin(), tokens.end(),
-            [](const auto& token) { return token == "("; });
-        if (start == tokens.end()) return false;
-        const auto head = SQLParser::toLower(*start);
-        return head == "select" || head == "with" || head == "values" || head == "table";
     }
 
     enum class SubqueryUse { Scalar, Existence, Rows };
@@ -3303,10 +3292,7 @@ public:
                 (binary && binary->op=="::") || (literal && !literal->typeName.empty())))
             throw DbError("0A000","conditional explicit input keeps its original analysis owner");
         if(literal) {
-            const auto tokens=SQLParser::tokenize(literal->value);
-            if(tokens.size()>1 && tokens.front()=="(" &&
-               (SQLParser::toLower(tokens[1])=="select" || SQLParser::toLower(tokens[1])=="values" ||
-                SQLParser::toLower(tokens[1])=="with" || SQLParser::toLower(tokens[1])=="table"))
+            if(literal->parenthesizedQuery())
                 throw DbError("0A000","RETURNING declaration does not yet support expression query children");
         } else if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(node))
             declarationExpression(unary->operand.get(),conditional);
@@ -3681,10 +3667,7 @@ class ReturningNamespaceBinder {
             throw DbError("0A000","namespace-only RETURNING query children are not implemented");
         if(const auto* column=dynamic_cast<const ColumnRefExpr*>(value))reference(*column,scope);
         else if(const auto* literal=dynamic_cast<const LiteralExpr*>(value)) {
-            const auto tokens=SQLParser::tokenize(literal->value);
-            if(tokens.size()>1 && tokens[0]=="(" && (SQLParser::toLower(tokens[1])=="select" ||
-                SQLParser::toLower(tokens[1])=="values" || SQLParser::toLower(tokens[1])=="with" ||
-                SQLParser::toLower(tokens[1])=="table"))
+            if(literal->parenthesizedQuery())
                 throw DbError("0A000","namespace-only RETURNING query children are not implemented");
             // All other literal bytes, type names and input syntax are data
             // for existing analysis owners, never parsed/coerced here.

@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 可以用多个字段一起查找
+
+例如，用商品编号和仓库编号一起查，只有两个编号都对得上才算匹配。
+
+[使用方法](../MANUAL.md#row-subquery) · [测试报告](../test-report.md#row-subquery-20261128) · [性能报告](../performance-report-2026-10-30.md#row-subquery-cost-20261128)
+
 ## 2026-11-28 · 可以用 TABLE 检查表里有没有记录
 
 用 `EXISTS (TABLE stock)` 可以判断库存表里有没有数据。也能用 `TABLE` 查看之前保存的查询结果。

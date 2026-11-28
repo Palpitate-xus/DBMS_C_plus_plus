@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="parenthesized-subquery-20261128"></a>
+## 2026-11-28 · 先从各组取值，再合并结果
+
+本项目和 PostgreSQL 18.6 通过同一客户端专项。核对了 `UNION` 去重、`UNION ALL` 保留重复、组内和合并后的排序及行数限制。`OFFSET` 跳过全部结果时返回带类型的空值。单值和单行比较遇到第二行会报 `21000`。`FETCH … WITH TIES` 缺少排序会报 `42601`。覆盖引用外层行的查询、整数和布尔二进制结果，以及带括号的算术表达式、`IN` 列表和普通字符串。 [客户端专项](../tests/table_query_protocol_e2e_test.py)
+
+15 个客户端专项通过 14 个，5 个原生专项全部通过。旧版和新版的剩余失败相同，扩展协议执行 `SELECT 1 IN (SELECT 1/0)` 时先发了布尔列描述，再报 `22012`。`FROM ((TABLE probe) UNION ALL (VALUES (8,9))) AS q` 在本项目中仍报 `42P01`。本轮验证了表达式内的查询。 [单列比较专项](../tests/quantified_query_demand_protocol_e2e_test.py)
+
+在 ext4 与 tmpfs 上分别用新旧程序重启，共 4 组。数据先由旧版写入，再由新版用括号内的 `UNION ALL` 作为 `UPDATE` 和 `DELETE` 的条件。多行错误可以回滚。强制退出后保留已提交的更新，恢复未提交的删除。新版 SHA-256 为 `08ebad8eb247ab028e87ce50829542bac2f72b0ecc6b8257537ccf6047a116b9`。 [性能报告](performance-report-2026-10-30.md#parenthesized-subquery-cost-20261128)
+
 <a id="direct-row-subquery-20261128"></a>
 ## 2026-11-28 · 与子查询返回的一行比较
 
@@ -13,7 +22,7 @@
 
 11 个客户端专项通过 10 个，5 个原生专项全部通过。未通过的客户端专项在旧版也复现了同一处单列 `IN` 除零前多发列描述的问题。最终受测程序 SHA-256 为 `4af3cc5accf7cc4c9955fdbaa7ca0b4780fc4a28904d00fe873b77a73b225d79`。
 
-子查询首项加括号并接 `UNION ALL` 的写法仍有解析差异。例如 `(1,2) = ((SELECT 1,2) UNION ALL SELECT 1,2)` 公共查询入口返回 `42809`，PostgreSQL 返回 `21000`。 [性能报告](performance-report-2026-10-30.md#direct-row-subquery-cost-20261128)
+该版执行 `(1,2) = ((SELECT 1,2) UNION ALL SELECT 1,2)` 时返回 `42809`。后续版本已改为和 PostgreSQL 一样报 `21000`。 [后续修复](#parenthesized-subquery-20261128) · [该版性能报告](performance-report-2026-10-30.md#direct-row-subquery-cost-20261128)
 
 <a id="prepared-integer-comparison-20261128"></a>
 ## 2026-11-28 · 整数比较减少重复转换

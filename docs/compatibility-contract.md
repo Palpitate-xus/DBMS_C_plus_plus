@@ -10,6 +10,8 @@
 
 左侧为行构造器时，也可以写成 `(a,b) = (TABLE source)`，并使用 `<>`、`!=`、`<`、`<=`、`>` 或 `>=`。子查询列数须与左侧一致。零行返回 SQL 空值，两行或以上会报 `21000`。 [单行比较测试](test-report.md#direct-row-subquery-20261128)
 
+取单个值、比较一行及受测的 `IN`、`ALL` 和 `EXISTS` 表达式可以使用带括号的 `UNION` 或 `UNION ALL` 子查询。受测的 `ORDER BY`、`LIMIT`、`OFFSET` 和 `FETCH` 按括号范围处理。取单个值或比较一行时，合并后超过一行会返回 `21000`。 `FROM` 中以 `(TABLE …)` 开头的复合查询仍有差距。 [示例](MANUAL.md#parenthesized-subquery) · [测试报告](test-report.md#parenthesized-subquery-20261128)
+
 ## 2026-11-28 · 用 TABLE 作为物化视图的来源
 
 `CREATE MATERIALIZED VIEW … AS TABLE source` 继承查询输出列的名称和类型，可以显式重命名输出列。`TABLE ONLY` 省略继承子表，来源也可以按列排序并限制行数。刷新沿用定义创建时选中的来源模式。设置或撤销 `WITH NO DATA` 时，已有数据及目录中的填充状态一起提交或回滚。查询的行锁子句在物化视图定义中仍待支持。 [测试范围](test-report.md#matview-table-query-20261128)

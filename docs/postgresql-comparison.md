@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并括号里的查询结果
+
+PostgreSQL 可以用括号指定 `ORDER BY` 和 `LIMIT` 作用于哪一组。SQLite 把复合查询的排序与行数限制写在整体末尾。DuckDB 的普通 `UNION ALL` 按列的位置合并并保留重复行，也提供按列名合并的写法。本项目在受测表达式中识别括号里的 SQL 查询，按括号范围处理排序、行数限制和结果合并。 [PostgreSQL](https://www.postgresql.org/docs/18/queries-union.html) · [SQLite](https://www.sqlite.org/lang_select.html#compound_select_statements) · [DuckDB](https://duckdb.org/docs/current/sql/query_syntax/setops) · [本项目测试](test-report.md#parenthesized-subquery-20261128)
+
 ## 2026-11-28 · 与查询返回的一行比较
 
 PostgreSQL 允许把一组值与子查询返回的一行按列比较，第二行出现时会报错。SQLite 也支持用返回多列的子查询作行比较。DuckDB 的标量子查询会检查只能返回一个结果，也有把相关子查询改写为连接的优化。本项目以已有的逐行执行器读取结果。与外层行无关的子查询在同一次执行中共用一份结果，相关子查询按当前外层行读取。 [PostgreSQL 子查询](https://www.postgresql.org/docs/18/functions-subquery.html#FUNCTIONS-SUBQUERY-ROWCOMPARE) · [SQLite 行值](https://www.sqlite.org/rowvalue.html) · [DuckDB 子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql) · [本项目测试](test-report.md#direct-row-subquery-20261128)

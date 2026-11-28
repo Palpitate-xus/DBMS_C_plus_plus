@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 表达式中合并带括号的查询
+
+核对了受测的单值、单行、存在性和比较表达式，覆盖各组及合并结果的排序与行数限制，检查了列类型、空值和多行错误。`SQL-04`、`SQL-11`、`QRY-05` 保持部分实现。 [测试报告](test-report.md#parenthesized-subquery-20261128) · [性能报告](performance-report-2026-10-30.md#parenthesized-subquery-cost-20261128)
+
 ## 2026-11-28 · 支持单行子查询的多列比较
 
 核对了行比较运算符、空值、列数、行数、序列函数的调用顺序和二进制结果。相关子查询按外层行读取。`SQL-04`、`SQL-11` 和 `QRY-05` 保持部分实现。 [测试报告](test-report.md#direct-row-subquery-20261128) · [性能报告](performance-report-2026-10-30.md#direct-row-subquery-cost-20261128)

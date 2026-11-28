@@ -5981,19 +5981,7 @@ static bool containsPreparedMultirowExpression(const dbms::Expr* value) {
         if (call->schema.empty() && dbms::SQLParser::toLower(call->funcName) == "exists" &&
             call->args.size() == 1) {
             const auto* child = dynamic_cast<const dbms::LiteralExpr*>(call->args.front().get());
-            if (child) {
-                if (child->preparedSubquery) return true;
-                const auto origin = dbms::SQLParser::tokenize(child->value);
-                if (!origin.empty() && origin.front() == "(") {
-                    const auto start = std::find_if_not(origin.begin(), origin.end(),
-                        [](const auto& token) { return token == "("; });
-                    if (start != origin.end()) {
-                        const auto head = dbms::SQLParser::toLower(*start);
-                        if (head == "select" || head == "with" || head == "values" || head == "table")
-                            return true;
-                    }
-                }
-            }
+            if (child && (child->preparedSubquery || child->parenthesizedQuery())) return true;
         }
         for(const auto& arg:call->args)if(containsPreparedMultirowExpression(arg.get()))return true;
         for(const auto& arg:call->namedArgs)if(containsPreparedMultirowExpression(arg.value.get()))return true;
@@ -20506,13 +20494,8 @@ static pair<bool, bool> scalarQueryRoles(const dbms::Expr* expression, bool scal
                                        bool* explicitBetween = nullptr) {
     if (!expression) return {};
     if (const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(expression)) {
-        const auto tokens = dbms::SQLParser::tokenize(literal->value);
         const bool query = expression->preparedSubquery || literal->arraySubquery ||
-            (tokens.size() > 1 && tokens[0] == "(" &&
-             (dbms::SQLParser::toLower(tokens[1]) == "select" ||
-              dbms::SQLParser::toLower(tokens[1]) == "with" ||
-              dbms::SQLParser::toLower(tokens[1]) == "values" ||
-              dbms::SQLParser::toLower(tokens[1]) == "table"));
+            literal->parenthesizedQuery();
         return {query && scalar, query && !scalar};
     }
     pair<bool, bool> result{};

@@ -2414,19 +2414,6 @@ void retainProtocolArrayConstructorModifiers(const std::string& sql,
 std::vector<QueryBindingDatum> protocolMetadataParameters(const Session& session,
     const std::vector<uint32_t>& parameterOids);
 
-std::string parenthesizedQueryHead(const LiteralExpr& literal) {
-    const auto tokens = SQLParser::tokenize(literal.value);
-    if (tokens.empty() || tokens.front() != "(") return {};
-    const auto start = std::find_if_not(tokens.begin(), tokens.end(),
-        [](const auto& token) { return token == "("; });
-    return start == tokens.end() ? std::string{} : SQLParser::toLower(*start);
-}
-
-bool isParenthesizedQuery(const LiteralExpr& literal) {
-    const auto head = parenthesizedQueryHead(literal);
-    return head == "select" || head == "with" || head == "values" || head == "table";
-}
-
 // A VALUES declaration owns modifiers independently of its values. Reuse
 // the existing type binder, not a query plan, data length or cached portal.
 // CASE/query children and other incremental query hosts keep their owners.
@@ -2444,7 +2431,7 @@ std::optional<QueryRowDescriptor> protocolValuesDeclaration(
     std::function<bool(const Expr*)> scalar=[&](const Expr* value) {
         if(!value || value->preparedSubquery)return false;
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(value)) {
-            return !isParenthesizedQuery(*literal);
+            return !literal->parenthesizedQuery();
         }
         if(dynamic_cast<const ParameterExpr*>(value))return true;
         if(const auto* cast=dynamic_cast<const CastExpr*>(value))return scalar(cast->operand.get());
@@ -2717,7 +2704,7 @@ bool describePreparedSetResult(const ProtocolQuerySyntax& syntax, Session& sessi
         if (const auto* literal = dynamic_cast<const LiteralExpr*>(value)) {
             // This is the parser's SQL-child grammar envelope, not arbitrary
             // string data or a search for UNION in rendered expression text.
-            if (isParenthesizedQuery(*literal)) {
+            if (literal->parenthesizedQuery()) {
                 const auto parsedChild=parser.parseForBinding(literal->value);
                 return parsedChild.isValid() && setQuery(dynamic_cast<const SelectStmt*>(parsedChild.stmt.get()));
             }
@@ -2790,7 +2777,7 @@ bool describePreparedQueryHostResult(const ProtocolQuerySyntax& syntax, Session&
             // The parser's actual SQL-child envelope, not a keyword in a
             // string datum. Preparation supplies its static child output
             // without executing rows, sort keys or volatile projections.
-            return isParenthesizedQuery(*literal);
+            return literal->parenthesizedQuery();
         }
         if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(value))
             return queryChild(binary->left.get()) ||
@@ -3019,7 +3006,7 @@ bool describePreparedOrdinarySourceResult(const ProtocolQuerySyntax& syntax, Ses
         }
         if(const auto* column=dynamic_cast<const ColumnRefExpr*>(value))return column->column!="*";
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(value)) {
-            return literal->value != "*" && !isParenthesizedQuery(*literal);
+            return literal->value != "*" && !literal->parenthesizedQuery();
         }
         if(const auto* cast=dynamic_cast<const CastExpr*>(value))return ordinary(cast->operand.get(),false);
         if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(value))return ordinary(unary->operand.get(),false);
@@ -3483,7 +3470,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             // Initial parser SQL children are retained literal envelopes;
             // they are not preparedSubquery ASTs until the query host binds.
             // Leave that owner intact, and never inspect arbitrary string data.
-            if (isParenthesizedQuery(*literal)) return false;
+            if (literal->parenthesizedQuery()) return false;
         }
         return true;
     };
@@ -4563,9 +4550,8 @@ bool describePreparedMultirowExpression(const ProtocolQuerySyntax& querySyntax, 
         if(const auto* row=dynamic_cast<const RowExpr*>(expression))
             for(const auto& item:row->elements)if(value(item.get()))return true;
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(expression);literal && literal->typeName.empty()) {
-            const auto head = parenthesizedQueryHead(*literal);
-            if (head == "table") return true;
-            if ((head == "select" || head == "with" || head == "values") && literal->value.back() == ')') {
+            if (literal->queryHead == LiteralExpr::QueryHead::Table) return true;
+            if (literal->parenthesizedQuery()) {
                 const auto child=parser.parseForBinding(literal->value.substr(1,literal->value.size()-2));
                 if(child.isValid() && statement(child.stmt.get()))return true;
             }
@@ -4638,7 +4624,7 @@ bool describePreparedLogicalValuesResult(const std::string& sql,Session& session
            dynamic_cast<const ParameterExpr*>(expression))return false;
         const auto child=[&](const Expr* node){return value(node,hasSource,depth+1);};
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(expression)) {
-            if (isParenthesizedQuery(*literal)) return false;
+            if (literal->parenthesizedQuery()) return false;
             return literal->value!="*" || hasSource;
         }
         if(dynamic_cast<const ColumnRefExpr*>(expression))return hasSource;

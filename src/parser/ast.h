@@ -310,6 +310,7 @@ struct ParameterExpr : Expr {
 
 // 字面量
 struct LiteralExpr : public Expr {
+    enum class QueryHead { None, Select, With, Values, Table };
     std::string value;     // 原始文本
     std::string typeName;  // 推断/指定的类型
     // Execution-owned primitive datum from the constant planner, not an SQL
@@ -317,6 +318,8 @@ struct LiteralExpr : public Expr {
     // ownership again merely to decode the planner's quoted payload.
     bool analyzedPrimitiveConstant = false;
     bool arraySubquery = false;
+    QueryHead queryHead = QueryHead::None;
+    bool parenthesizedQuery() const { return queryHead != QueryHead::None; }
     DatumTypePtr arraySubqueryType;
     LiteralExpr() { type = ExprType::Literal; }
     std::string toString() const override { return value; }

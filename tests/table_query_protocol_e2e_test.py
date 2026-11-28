@@ -169,6 +169,49 @@ def check_single_row_comparisons(wire):
     wire.query(current, rows=[('2',)], fields=[('value',20)])
 
 
+def check_parenthesized_subqueries(wire):
+    for expression, result, oid in (
+        ('(1,2) = ((SELECT 1,2) UNION SELECT 1,2)', 't', 16),
+        ('(1,2) = ((SELECT 1,2) ORDER BY 1 LIMIT 1)', 't', 16),
+        ('((SELECT 2) OFFSET 1)', None, 23),
+        ('((SELECT 2) ORDER BY 1 LIMIT 1)', '2', 23),
+        ('((SELECT 2 ORDER BY 1) FETCH FIRST ROW WITH TIES)', '2', 23),
+        ('((SELECT 1) UNION SELECT 1)', '1', 23),
+        ('(((SELECT 1) UNION ALL SELECT 2 ORDER BY 1 DESC LIMIT 1))', '2', 23),
+        ('((VALUES (2),(1) ORDER BY 1 LIMIT 1) UNION ALL '
+         '(VALUES (3),(4) ORDER BY 1 DESC LIMIT 1) ORDER BY 1 DESC FETCH FIRST ROW ONLY)', '4', 23),
+        ('1 < ALL ((SELECT 2) UNION ALL SELECT 3)', 't', 16),
+        ('1 < ALL ((((SELECT 2) UNION ALL SELECT 3)))', 't', 16),
+        ('2 IN ((VALUES (1)) UNION ALL (VALUES (2)))', 't', 16),
+        ('EXISTS ((SELECT 1 WHERE false) UNION ALL VALUES (1))', 't', 16),
+        ('ARRAY((SELECT 2) UNION ALL SELECT 1 ORDER BY 1)', '{1,2}', 1007),
+        ('((SELECT 1)+2)', '3', 23),
+        ('2 IN ((SELECT 1), 2)', 't', 16),
+        ('3 IN (((SELECT 1)+2))', 't', 16),
+        ('3 IN ((((SELECT 1)+2)), (SELECT 8))', 't', 16),
+        ('(ROW(1,2))=(1,2)', 't', 16),
+        ("('((SELECT 1) UNION SELECT 2)')::text", '((SELECT 1) UNION SELECT 2)', 25),
+    ):
+        wire.query(f'SELECT {expression} AS result', rows=[(result,)], fields=[('result',oid)])
+    for expression, state in (
+        ('(1,2) = ((SELECT 1,2) UNION ALL SELECT 1,2)', '21000'),
+        ('((SELECT 1) UNION ALL SELECT 2)', '21000'),
+        ('((VALUES (1),(1)) ORDER BY 1 FETCH FIRST ROW WITH TIES)', '21000'),
+        ('((SELECT 1) FETCH FIRST ROW WITH TIES)', '42601'),
+        ('((SELECT 1) UNION ALL SELECT 2 FETCH FIRST ROW WITH TIES)', '42601'),
+        ('EXISTS (((SELECT 1)+2))', '42601'),
+    ):
+        wire.query(f'SELECT {expression} AS result', tag=None, state=state)
+    check_binary_row(wire, 'SELECT ((SELECT 2) ORDER BY 1 LIMIT 1) AS value, '
+                     '(1,2) = ((SELECT 1,2) UNION SELECT 1,2) AS matched',
+                     [(b'value',0,0,23,4,-1,1), (b'matched',0,0,16,1,-1,1)],
+                     [struct.pack('!i', 2), b'\x01'])
+    wire.query('SELECT p.a, ((SELECT q.b FROM pairs q WHERE q.a=p.a AND q.b IS NOT NULL) '
+               'ORDER BY 1 LIMIT 1) AS value FROM pairs p ORDER BY p.a',
+               rows=[('1','2'), ('2',None), ('3','4'), ('9007199254740993','8')],
+               fields=[('a',20), ('value',23)], tag='SELECT 4')
+
+
 def check_table_queries(wire):
     wire.command('CREATE SCHEMA stock_data', 'CREATE SCHEMA')
     wire.command('CREATE TABLE stock_data."Stock" (id int, qty bigint, note varchar(8))', 'CREATE TABLE')
@@ -274,6 +317,7 @@ def check_table_queries(wire):
     check_table_expressions(wire)
     check_row_subqueries(wire)
     check_single_row_comparisons(wire)
+    check_parenthesized_subqueries(wire)
 
 
 def main():

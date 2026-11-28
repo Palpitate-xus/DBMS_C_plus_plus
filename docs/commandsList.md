@@ -629,6 +629,8 @@ TABLE [ONLY] table_name [*]
 
 `(product_id, warehouse_id) = (TABLE chosen)` 可以与 `chosen` 中的一行比较。零行返回空值，多于一行会报错。 [多列比较用法](MANUAL.md#row-subquery)
 
+表达式里的子查询可以用 `UNION ALL` 合并结果。每一组可以用括号包住，在组内排序并限制条数。合并后的结果也可以再排序和限制条数。 [完整示例](MANUAL.md#parenthesized-subquery)
+
 ### SELECT
 
 **语法**
