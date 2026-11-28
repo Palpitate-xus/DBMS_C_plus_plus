@@ -5687,6 +5687,12 @@ ParseResult SQLParser::parseMerge(const std::string& sql) {
                 if (!expression || pos == expressionStart) {
                     return fail("MERGE UPDATE assignment requires an expression");
                 }
+                const auto* literal = dynamic_cast<const LiteralExpr*>(expression.get());
+                if ((!literal || toLower(literal->value) != "default") &&
+                    std::any_of(tokens.begin() + expressionStart, tokens.begin() + pos,
+                        [](const std::string& token) { return toLower(token) == "default"; })) {
+                    return fail("DEFAULT must be the entire MERGE UPDATE assignment");
+                }
                 wc.updateSet.emplace_back(column, std::move(expression));
                 if (pos >= tokens.size() || tokens[pos] != ",") break;
                 ++pos;

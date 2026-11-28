@@ -4,6 +4,22 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-update-default-cost-20261128"></a>
+## 2026-11-28 · 合并时恢复列默认值的耗时
+
+比较前一版 `bea51455`、新版和 PostgreSQL 18.6。每种写法用独立的 tmpfs 实例。本地程序由 GCC 13.3 以 C++17 和 `-O2` 构建，关闭自动统计。PostgreSQL 关闭 `autovacuum`，保留 `fsync=on` 和 `synchronous_commit=on`。客户端和服务端固定在 Xeon E5-2678 v3 的逻辑处理器 16。预热一轮后轮换各组顺序，测八轮。从发送 SQL 到收到 ReadyForQuery 计时。
+
+创建 `dest(id int PRIMARY KEY,qty int DEFAULT 7,label text DEFAULT 'restock',previous_qty int)`，写入 `T` 行 `(i,-1,'seed',NULL)`，其中 `i` 从 0 到 `T-1`，然后执行 `ANALYZE dest`。为 `j=0..S-1` 生成键 `floor(j*T/S)`，用作 `VALUES` 来源。按 `t.id=s.k` 匹配，执行 `WHEN MATCHED THEN UPDATE SET qty=7,label='restock',previous_qty=t.qty`。使用默认值的对照把前两项换成 `qty=DEFAULT,label=DEFAULT`。带 `BY SOURCE` 的一组加上 `WHEN NOT MATCHED BY SOURCE THEN DO NOTHING`，保持相同结果。每轮返回 `t.id,t.qty,t.label,t.previous_qty`，核对所有行和影响行数。从第二轮开始，先用一条不计时的 `UPDATE` 把来源键对应的行恢复到初始值。每组结束后读回整张目标表。
+
+| 目标行 / 更新行 | 前一版显式值 | 新版显式值 | 新版默认值 | PostgreSQL 显式值 | PostgreSQL 默认值 |
+|---|---:|---:|---:|---:|---:|
+| 64 / 8 | 7.477 / 9.330 / 10.440 | 7.377 / 9.201 / 10.817 | 8.302 / 10.168 / 11.459 | 0.386 / 0.441 / 0.473 | 0.331 / 0.374 / 0.438 |
+| 1,024 / 16 | 11.038 / 11.564 / 12.681 | 10.465 / 11.525 / 12.741 | 11.533 / 12.170 / 14.189 | 0.484 / 0.570 / 0.876 | 0.476 / 0.533 / 0.681 |
+| 1,024 / 128 | 71.253 / 75.580 / 79.780 | 74.341 / 76.884 / 80.559 | 76.759 / 78.536 / 122.784 | 1.575 / 1.772 / 2.583 | 1.493 / 1.698 / 2.487 |
+| 1,024 / 16，含 `BY SOURCE` | 38.459 / 41.315 / 44.656 | 41.575 / 43.562 / 45.127 | 41.744 / 44.302 / 47.979 | 0.514 / 0.625 / 0.797 | 0.501 / 0.592 / 0.607 |
+
+单位为毫秒，依次为最快、中位数和最慢。新版默认值的中位数比新版显式值高 1.7% 至 10.5%。两版显式赋值的中位数变化约为 −1.4% 至 +5.4%，四组样本的耗时范围均有重叠。按编号从 1,024 行中更新 16 行时，新版默认值为 12.170 毫秒，PostgreSQL 为 0.533 毫秒。包含 `BY SOURCE` 时，新版会扫描目标表，中位数为 44.302 毫秒。 [正确性和恢复测试](test-report.md#merge-update-default-20261128)
+
 <a id="merge-insert-actions-cost-20261128"></a>
 ## 2026-11-28 · 合并时使用插入默认值
 

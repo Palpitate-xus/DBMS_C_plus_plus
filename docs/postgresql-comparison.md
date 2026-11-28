@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并时将已有列改回默认值
+
+PostgreSQL 18 支持在 `MERGE` 的更新分支中将单列改回默认值。自动编号列会取下一个编号，生成列按更新后的行计算。SQLite 的普通 `UPDATE` 对同一行先计算各项右侧表达式，再修改列值。DuckDB 的 `MERGE` 支持用多个条件选择更新或删除分支，并检查同一目标行被重复修改的情况。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL UPDATE](https://www.postgresql.org/docs/18/sql-update.html) · [SQLite UPDATE](https://www.sqlite.org/lang_update.html) · [DuckDB MERGE](https://duckdb.org/docs/stable/sql/statements/merge_into)
+
+本项目复用普通 `UPDATE` 的默认值解析，语句开始时准备表达式，锁定待更新的行后按行计算。其他赋值读取修改前的数据。更新分支的整组列赋值、子查询赋值和完整并发重检仍待实现。 [测试报告](test-report.md#merge-update-default-20261128) · [性能报告](performance-report-2026-10-30.md#merge-update-default-cost-20261128)
+
 ## 2026-11-28 · 在合并的插入分支使用默认值
 
 PostgreSQL 省略插入列名时，按表的列顺序匹配提供的值，并为剩余列补值。其 `MERGE` 插入分支支持逐列 `DEFAULT`、整行 `DEFAULT VALUES` 以及两种身份列覆盖选项。SQLite 的普通插入支持 `DEFAULT VALUES`。DuckDB 的普通插入支持按位置或名称填入值，合并还提供按来源行或列名插入的写法。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL INSERT](https://www.postgresql.org/docs/18/sql-insert.html) · [SQLite INSERT](https://www.sqlite.org/lang_insert.html) · [DuckDB INSERT](https://duckdb.org/docs/current/sql/statements/insert) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into)

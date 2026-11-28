@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 合并时可把已有列改回默认值
+
+`MERGE` 的两个更新分支可使用单列 `DEFAULT`，并取回修改前后的数据。已和 PostgreSQL 18.6 核对自动编号、生成列、权限和失败回滚。强制重启后，已提交的默认值和索引保留，未提交的改动撤销。 [测试报告](test-report.md#merge-update-default-20261128) · [性能报告](performance-report-2026-10-30.md#merge-update-default-cost-20261128)
+
 ## 2026-11-28 · 合并时使用默认值和自动编号
 
 `MERGE` 的插入分支可省略列名，也可以使用逐列或整行默认值。不同分支可以分别保留来源数据的编号，或让数据库生成编号。已覆盖生成列、受限角色、二进制参数及强制重启。 [测试报告](test-report.md#merge-insert-actions-20261128) · [性能报告](performance-report-2026-10-30.md#merge-insert-actions-cost-20261128)

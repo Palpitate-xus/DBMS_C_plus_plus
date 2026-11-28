@@ -568,7 +568,7 @@ DELETE FROM logs USING users WHERE logs.user_id = users.id AND users.status = 0;
 **常见写法**
 ```sql
 MERGE INTO target_table USING (SELECT ...) AS source ON condition
-WHEN MATCHED THEN UPDATE SET column = value [, ...]
+WHEN MATCHED THEN UPDATE SET column = { value | DEFAULT } [, ...]
 WHEN NOT MATCHED THEN INSERT (column1, ...) VALUES (value1, ...)
 ```
 

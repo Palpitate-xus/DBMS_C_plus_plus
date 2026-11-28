@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · MERGE 的更新分支可恢复默认值
+
+已覆盖普通表中单列 `SET column = DEFAULT`、身份列、生成列、普通域和数组域。多个单列赋值可以一起使用，赋值表达式读取修改前的行。列清单赋值、子查询赋值和完整并发重检仍待实现。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-update-default-20261128) · [性能报告](performance-report-2026-10-30.md#merge-update-default-cost-20261128)
+
 ## 2026-11-28 · MERGE 的插入分支可使用默认值
 
-可省略列名、写单列 `DEFAULT`、使用整行 `INSERT DEFAULT VALUES`，也可为各个插入分支分别指定覆盖身份列的方式。`UPDATE SET column=DEFAULT`、更广的赋值表达式和完整并发规则仍有缺口。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-insert-actions-20261128) · [性能报告](performance-report-2026-10-30.md#merge-insert-actions-cost-20261128)
+可省略列名、写单列 `DEFAULT`、使用整行 `INSERT DEFAULT VALUES`，也可为各个插入分支分别指定覆盖身份列的方式。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-insert-actions-20261128) · [性能报告](performance-report-2026-10-30.md#merge-insert-actions-cost-20261128)
 
 ## 2026-11-28 · MERGE 可按主键查找目标行
 

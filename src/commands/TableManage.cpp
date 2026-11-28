@@ -38463,13 +38463,18 @@ DBStatus StorageEngine::updateInternal(
             SqlRow effectiveSqlUpdates =
                 joinSqlRow(updates, updateNullColumns);
             bool resolved;
-            if (typedResolver)
-                resolved = mutationCallbacks->resolveArrayDomains(
-                    rid, resolverValues, effectiveSqlUpdates, convertedDomains);
-            else if (mutationCallbacks && mutationCallbacks->resolve)
-                resolved = mutationCallbacks->resolve(rid, resolverValues, effectiveSqlUpdates);
-            else
-                resolved = updateResolver(resolverValues, effectiveSqlUpdates);
+            try {
+                if (typedResolver)
+                    resolved = mutationCallbacks->resolveArrayDomains(
+                        rid, resolverValues, effectiveSqlUpdates, convertedDomains);
+                else if (mutationCallbacks && mutationCallbacks->resolve)
+                    resolved = mutationCallbacks->resolve(rid, resolverValues, effectiveSqlUpdates);
+                else
+                    resolved = updateResolver(resolverValues, effectiveSqlUpdates);
+            } catch (...) {
+                lockManager_.unlock(tablename);
+                throw;
+            }
             if (!resolved) {
                 lockManager_.unlock(tablename);
                 return DBStatus::INVALID_VALUE;
