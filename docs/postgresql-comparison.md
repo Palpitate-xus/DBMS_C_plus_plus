@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 各种商品只统计一次
+
+PostgreSQL 18.6 在执行带 `DISTINCT` 的普通聚合时，用排序后的输入和类型对应的等值比较跳过重复值。DuckDB 的不分组聚合使用哈希表存放不同的输入值。本机 SQLite 3.51.1 对同时计算去重计数和平均值的查询，执行计划显示为两项统计分别建立临时 B 树。[PostgreSQL 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [DuckDB 执行器](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp) · [SQLite 聚合函数](https://www.sqlite.org/lang_aggfunc.html)
+
+本库在不分组的整数统计中用哈希集合记录出现过的编号，少做了大量成对比较。每项统计保留自己的筛选条件和输入值，内存需求随不同编号的数量增加。[本机查询耗时](performance-report-2026-10-30.md#distinct-products-cost-20261128)
+
 ## 2026-11-28 · 按文本编号查订单
 
 PostgreSQL 的 `btree_gist` 扩展支持文本等值和范围查询。处理 GiST 文本范围时，它把查询使用的排序规则传给文本比较函数。本次在 PostgreSQL 18.6 安装该扩展，用与本库相同的 `en_US.utf8` 规则建列。在 2,048 行里查一个文本编号，执行计划通过 GiST 找到了那一行。返回 1,924 行且要求按整数主键排序时，它通过主键读取并筛选。[PostgreSQL 文档](https://www.postgresql.org/docs/18/btree-gist.html) · [文本比较实现](https://github.com/postgres/postgres/blob/REL_18_6/contrib/btree_gist/btree_text.c)

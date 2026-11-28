@@ -3,6 +3,29 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 count and total distinct integer inputs and bind standalone ungrouped DISTINCT aggregates",
+      "gap_ids": [
+        "QRY-07"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/executor/ExecutionPlan.cpp",
+        "src/main.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/prepared_global_aggregate_protocol_e2e_test.py",
+        "tests/boolean_aggregate_distinct_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "173/186 protocol comparisons, 18/20 type comparisons and 7/10 permission, inheritance and function checks agree with PostgreSQL 18.6.",
+        "8 native and 16 protocol suites passed. Verified 62 exact integer samples, two concurrent sessions and recovery before and after commit on two filesystems.",
+        "Ordered AVG, some user-defined types, inherited reads with row policies and extended result metadata still have differences."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 use the default text ordering for selective GiST equality and range reads",
       "gap_ids": [
         "OPT-01"

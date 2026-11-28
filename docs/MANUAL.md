@@ -2318,6 +2318,18 @@ SELECT DEPT, COUNT(*) FROM employees GROUP BY GROUPING SETS ((DEPT), ());
 SELECT SUM(quantity) AS total_items FROM orders;
 ```
 
+<a id="distinct-products"></a>
+同一种商品可能出现在多笔订单里。用 `COUNT(DISTINCT product_id)` 可以统计出现过的商品种类。用 `AVG(DISTINCT price)` 可以计算不同价格的平均值，每种价格只算一次。
+
+```sql
+CREATE TABLE order_lines (product_id bigint, price integer);
+INSERT INTO order_lines VALUES (101, 2), (101, 2), (102, 10), (NULL, NULL);
+SELECT count(DISTINCT product_id) AS products FROM order_lines;
+SELECT avg(DISTINCT price) AS average_price FROM order_lines;
+```
+
+第一条查询返回 2，第二条返回 6。缺失的价格会跳过。如果所有价格都缺失，平均值为 NULL。按整数编号去重时可以区分相邻的 64 位整数，包括超过 9,007,199,254,740,992 的编号。[测试结果](test-report.md#distinct-products-20261128)
+
 <a id="aggregate-key-filter"></a>
 一个查询也可以合计一批订单的件数，同时统计另一批订单的笔数。假设订单编号 `id` 是整数主键，每个 `FILTER` 只筛选它前面的那项统计。
 

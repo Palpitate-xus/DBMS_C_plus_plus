@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 把一列整数加起来，耗时约减半
+
+用 `SUM` 把一列整数加起来，本机两轮磁盘测试中，合计 2,048 行从 29–37 毫秒缩短到 15–17 毫秒。
+
+[用 SQL 合计订单数量](../MANUAL.md#sum-integer-quantities) · [测试结果](../test-report.md#integer-sum-20261128) · [性能报告](../performance-report-2026-10-30.md#integer-sum-cost-20261128)
+
 ## 2026-11-28 · 把订单总数设为默认值，建表时会报错
 
 订单数量可以默认填 1。要统计一共有多少笔订单，建表后用 `SELECT COUNT(*) FROM orders`。
