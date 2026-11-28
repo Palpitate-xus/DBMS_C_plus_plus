@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 把订单总数设为默认值，建表时会报错
+
+订单数量可以默认填 1。要统计一共有多少笔订单，建表后用 `SELECT COUNT(*) FROM orders`。
+
+[SQL 示例](../MANUAL.md#default-function-scope) · [测试结果](../test-report.md#default-functions-20261128) · [实际耗时](../performance-report-2026-10-30.md#default-function-cost-20261128)
+
 ## 2026-11-28 · 给表加列时，跳过已有的列更快了
 
 用 `ADD COLUMN IF NOT EXISTS` 添加已有的列，会保留它原来的默认值。本机两轮磁盘测试中，跳过这一列从 61–93 毫秒缩短到 7–12 毫秒。

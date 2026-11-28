@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 按文本编号查一笔订单或一段订单
+
+默认排序的文本列可以通过 GiST 查少量订单，范围很宽时可以改为顺序读表。索引仍需读完整个文件，与 PostgreSQL 的分页索引树有差距。完整 GiST 能力（IDX-07）仍待验证，查询计划的成本选择（OPT-01）仍为部分实现。[测试结果](test-report.md#text-order-code-20261128) · [性能报告](performance-report-2026-10-30.md#text-order-code-cost-20261128)
+
 ## 2026-11-28 · 按主键范围分别统计
 
 普通表上的多个统计都按整数主键筛选时，可以把需要的编号范围合在一起读取。每项统计仍单独检查条件。分组查询、依赖运行时参数的范围和一般的查询计划成本选择仍有差距，QRY-07 和 OPT-01 继续列为部分实现。[测试](test-report.md#aggregate-key-filter-20261128) · [耗时](performance-report-2026-10-30.md#aggregate-key-cost-20261128)

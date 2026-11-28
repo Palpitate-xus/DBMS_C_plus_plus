@@ -2689,6 +2689,24 @@ identifier，按 UTF-8 安全边界限制为 63 bytes；payload 必须短于 800
 
 ## 8. 索引
 
+<a id="text-order-code"></a>
+### 按文本编号查询订单
+
+订单编号可能包含前缀和前导零。把它保存为 `varchar` 或 `text` 后，可以用 GiST 索引查一个编号或一段编号。
+
+```sql
+CREATE TABLE orders (id integer PRIMARY KEY, code varchar(40));
+INSERT INTO orders VALUES (1, 'item-0042'), (2, 'item-0043'), (3, NULL);
+CREATE INDEX orders_code ON orders USING gist(code);
+ANALYZE orders;
+SELECT id FROM orders WHERE code = 'item-0042';
+SELECT id FROM orders WHERE code >= 'item-0042' AND code < 'item-0044' ORDER BY id;
+```
+
+第一条查询返回 1，第二条按顺序返回 1 和 2。比较大小写和重音字符时，索引按列的默认排序规则筛选。空字符串可以用 `code = ''` 查找，缺失的编号用 `code IS NULL` 查找。范围覆盖大部分订单时，数据库可以改为顺序读表。[正确性测试](test-report.md#text-order-code-20261128) · [耗时](performance-report-2026-10-30.md#text-order-code-cost-20261128)
+
+### 其他索引用法
+
 B 树索引可服务主键点查、范围查询和按索引顺序取行。搜索时可复用缓存中的节点，减少复制索引数据的开销。读取分块保存的长字段也会使用这一机制。旧版建立的索引可直接读取。 [性能报告](performance-report-2026-10-30.md#btree-shared-node-cost-20261127)
 
 ```sql

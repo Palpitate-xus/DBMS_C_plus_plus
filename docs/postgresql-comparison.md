@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 按文本编号查订单
+
+PostgreSQL 的 `btree_gist` 扩展支持文本等值和范围查询。处理 GiST 文本范围时，它把查询使用的排序规则传给文本比较函数。本次在 PostgreSQL 18.6 安装该扩展，用与本库相同的 `en_US.utf8` 规则建列。在 2,048 行里查一个文本编号，执行计划通过 GiST 找到了那一行。返回 1,924 行且要求按整数主键排序时，它通过主键读取并筛选。[PostgreSQL 文档](https://www.postgresql.org/docs/18/btree-gist.html) · [文本比较实现](https://github.com/postgres/postgres/blob/REL_18_6/contrib/btree_gist/btree_text.c)
+
+SQLite 3.51.1 的实测中，使用 `NOCASE` 索引查从 `a` 到 `b`（不含）会找到 `a` 和 `A`。在同一条查询中改为 `COLLATE BINARY` 后，SQLite 改为扫表，只返回 `a`。DuckDB 也区分二进制比较和忽略大小写、重音的排序规则。[SQLite 排序规则](https://www.sqlite.org/datatype3.html#collating_sequences) · [DuckDB 排序规则](https://duckdb.org/docs/stable/sql/expressions/collations.html)
+
+本库对默认排序规则的文本逐项读取索引，匹配后才取对应的行。索引文件仍需完整读取和校验。PostgreSQL 可以在分页的 GiST 树中排除整段数据，大表上的查找能力仍有差距。[逐项耗时](performance-report-2026-10-30.md#text-order-code-cost-20261128)
+
 ## 2026-11-28 · 从表中挑几行求和
 
 PostgreSQL 在执行聚合时先检查该项的 `FILTER`，条件成立才计算输入算式。DuckDB 为不同的聚合建立各自的过滤条件，并按批处理数据。SQLite 也只把条件成立的行送给该项聚合。[PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c) · [DuckDB 1.4.0 源码](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp) · [SQLite 文档](https://sqlite.org/lang_aggfunc.html)
