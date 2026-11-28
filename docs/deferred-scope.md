@@ -35,6 +35,12 @@ The user skipped the [R151 enum-array catalog and protocol work](issue-review-r1
 Its 103-case protocol fixture includes Describe and Bind using an enum array's
 actual catalog identity. A generic continuation leaves that work deferred.
 
+The user also deferred the argument types and grammar of `EXTRACT` and
+`date_part`. This includes choosing between the builtin and a quoted or
+schema-qualified function with the same name. The recorded integer-returning
+`"extract"(integer, timestamp)` case belongs to this work.
+[Scope and reference tests](issue-review-r243-temporal-part-input.md)
+
 On 2026-10-24 the user explicitly said "skip it" while R244 retained Bind-time
 planning was active. R244 remains unresolved and user-deferred; its fifteen
 phase observations, nine differences and implementation plan remain in
