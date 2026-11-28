@@ -90,6 +90,16 @@ def main():
         check('SELECT (SELECT count(*) FROM aggregate_child_rows HAVING count(*)=4)', [['4']], [20])
         check('SELECT r.id,(SELECT count(*) FROM aggregate_child_rows q WHERE q.id<=r.id) AS n FROM aggregate_child_rows r ORDER BY r.id', [['1','1'],['2','2'],['3','3'],['4','4']], [23,20])
         check('SELECT (WITH q AS(VALUES(1),(2)) SELECT count(*) FROM q)', [['2']], [20])
+        check('CREATE TABLE aggregate_integers(i integer, s smallint)')
+        check('INSERT INTO aggregate_integers VALUES (2147483647,32767),(2147483647,32767),(-2,-3),(NULL,NULL)')
+        check('SELECT sum(i),sum(s),count(i) FROM aggregate_integers',
+              [['4294967292','65531','3']], [20,20,20])
+        check('SELECT sum(i) FILTER (WHERE s<0),sum(i) FILTER (WHERE s IS NULL) FROM aggregate_integers',
+              [['-2',None]], [20,20])
+        check('SELECT sum(DISTINCT s),sum(i ORDER BY s) FROM aggregate_integers',
+              [['32764','4294967292']], [20,20])
+        check('SELECT sum(9223372036854775807::bigint) FROM aggregate_integers',
+              [['36893488147419103228']], [1700])
         check('CREATE SEQUENCE aggregate_child_effects')
         check("SELECT nextval('aggregate_child_effects')", [['1']], [20])
         check("SELECT (SELECT count(nextval('aggregate_child_effects')) FROM aggregate_child_rows WHERE false)", [['0']], [20])

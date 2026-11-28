@@ -1107,8 +1107,12 @@ class PreparedAggregateOp final : public Operator {
     OpPtr child_;
     std::shared_ptr<PreparedSelectState> state_;
     struct Entry { ExprValue value; std::vector<ExprValue> keys; };
-    std::vector<std::vector<Entry>> inputs_;
-    std::vector<std::optional<int64_t>> counts_;
+    struct Accumulator {
+        enum Kind { Buffered, Count, IntegerSum } kind = Buffered;
+        std::optional<int64_t> value;
+        std::vector<Entry> inputs;
+    };
+    std::vector<Accumulator> accumulators_;
     RowContext result_;
     bool emitted_ = false, opened_ = false;
 
@@ -1133,9 +1137,13 @@ class PreparedAggregateOp final : public Operator {
         return state_->evaluator.eval(&expression, row);
     }
     ExprValue finish(size_t index) {
-        if (counts_[index]) return ExprValue("bigint", std::to_string(*counts_[index]));
+        auto& accumulator = accumulators_[index];
+        if (accumulator.kind != Accumulator::Buffered) {
+            if (!accumulator.value) return ExprValue("bigint", "", true);
+            return ExprValue("bigint", std::to_string(*accumulator.value));
+        }
         const auto& aggregate = state_->aggregates[index];
-        auto& inputs = inputs_[index];
+        auto& inputs = accumulator.inputs;
         if (!aggregate.call->aggregateOrderKeys.empty()) {
             interruptibleStableSort(inputs.begin(), inputs.end(), [&](const Entry& left, const Entry& right) {
                 for (size_t i = 0; i < aggregate.call->aggregateOrderKeys.size(); ++i) {
@@ -1185,12 +1193,18 @@ public:
         : child_(std::move(child)), state_(std::move(state)) {}
     bool open() override {
         OpenInstrument instrument(this); clearError(); emitted_ = false;
-        inputs_.assign(state_->aggregates.size(), {});
-        counts_.clear();
-        for (const auto& aggregate : state_->aggregates) {
-            if (aggregate.name == "count" && !aggregate.call->distinct && aggregate.call->aggregateOrderKeys.empty())
-                counts_.emplace_back(0);
-            else counts_.emplace_back(std::nullopt);
+        accumulators_.assign(state_->aggregates.size(), {});
+        for (size_t i = 0; i < state_->aggregates.size(); ++i) {
+            const auto& aggregate = state_->aggregates[i];
+            if (aggregate.call->distinct || !aggregate.call->aggregateOrderKeys.empty()) continue;
+            auto& accumulator = accumulators_[i];
+            if (aggregate.name == "count") {
+                accumulator.kind = Accumulator::Count;
+                accumulator.value = 0;
+            } else if (aggregate.name == "sum" && aggregate.resultType == "bigint" &&
+                       (aggregate.argumentType == "integer" || aggregate.argumentType == "smallint")) {
+                accumulator.kind = Accumulator::IntegerSum;
+            }
         }
         opened_ = true; return child_->open();
     }
@@ -1214,9 +1228,25 @@ public:
                 Entry input;
                 input.value = literal && literal->value == "*" ? ExprValue("boolean", "t") :
                     state_->evaluate(aggregate.call->args.front().get(), row);
-                if (auto& count = counts_[i]; count) {
-                    if (!input.value.isNull) incrementAggregateCount(*count);
+                auto& accumulator = accumulators_[i];
+                if (accumulator.kind == Accumulator::Count) {
+                    if (!input.value.isNull) incrementAggregateCount(*accumulator.value);
                     continue;
+                }
+                if (accumulator.kind == Accumulator::IntegerSum) {
+                    if (input.value.isNull) continue;
+                    const auto integer = input.value.typeName == aggregate.argumentType
+                        ? integerSortKey(input.value) : std::nullopt;
+                    int64_t sum;
+                    if (integer && !__builtin_add_overflow(accumulator.value.value_or(0), *integer, &sum)) {
+                        accumulator.value = sum;
+                        continue;
+                    }
+                    // Let the ordinary cast/add path handle unusual representations and overflow
+                    // at finalization, in the same order as the other buffered aggregates.
+                    if (accumulator.value)
+                        accumulator.inputs.push_back({ExprValue("bigint", std::to_string(*accumulator.value)), {}});
+                    accumulator.kind = Accumulator::Buffered;
                 }
                 for (size_t key = 0; key < aggregate.call->aggregateOrderKeys.size(); ++key) {
                     const auto owner = aggregate.keyOwners.at(key);
@@ -1226,7 +1256,7 @@ public:
                         input.keys.push_back(input.keys.at(owner));
                     else input.keys.push_back(state_->evaluate(aggregate.call->aggregateOrderKeys[key].expr.get(), row));
                 }
-                inputs_[i].push_back(std::move(input));
+                accumulator.inputs.push_back(std::move(input));
             }
         }
         if (child_->hasError()) return propagateChildError(child_.get(), "prepared aggregate input failed");
@@ -1242,7 +1272,7 @@ public:
         display.clear(); instrument.emitted = true; return true;
     }
     void close() override {
-        inputs_.clear(); counts_.clear(); emitted_ = false;
+        accumulators_.clear(); emitted_ = false;
         if (opened_) { opened_ = false; child_->close(); }
     }
     bool supportsPreparedContexts() const override { return true; }
