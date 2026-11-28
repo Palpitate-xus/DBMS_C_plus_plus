@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 可以从合并后的清单里找记录
+
+例如，先合并两个仓库的库存，再按商品编号查它在各仓库的库存。
+
+[使用方法](../MANUAL.md#derived-set-query) · [测试报告](../test-report.md#derived-set-query-20261128) · [性能报告](../performance-report-2026-10-30.md#derived-set-query-cost-20261128)
+
 ## 2026-11-28 · 可以先从两组里各挑一条记录，再合并
 
 例如，先从两个仓库各找出库存最多的一件商品，再合并结果。

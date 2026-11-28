@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 bind and run standalone VALUES through the shared query executor",
+      "gap_ids": ["SQL-07", "SQL-10", "SQL-11"],
+      "status": "partial",
+      "evidence": ["src/main.cpp", "docs/MANUAL.md", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/values_protocol_e2e_test.py", "tests/values_declaration_protocol_e2e_test.py", "tests/values_bit_result_protocol_e2e_test.py", "tests/values_character_result_protocol_e2e_test.py"],
+      "verification": [
+        "Compare explicit collations, common types, absent parameters, NULL and binary arrays with PostgreSQL 18.6.",
+        "Validate persisted collations and rollback after an error and abrupt exit on ext4 and tmpfs.",
+        "Measure identical row lists with literals, casts, arithmetic and explicit collations. Aggregate, window and row locking diagnostics still differ."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 reuse text comparators across sorting and preserve collation in spill records",
       "gap_ids": ["SQL-10", "QRY-06", "QRY-10"],
       "status": "partial",

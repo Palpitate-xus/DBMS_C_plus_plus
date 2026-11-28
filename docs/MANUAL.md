@@ -1681,6 +1681,18 @@ ORDER BY products.id;
 
 `UNION ALL` 会保留两边的重复记录。也可以在外层将合并结果与别的表连接。 [测试范围](test-report.md#derived-set-query-20261128)
 
+<a id="standalone-values"></a>
+
+### 直接返回几行数据
+
+用 `VALUES` 可以直接写出要返回的行。每行的列数应相同。同一列里的值会转换成共同类型，例如把下面的 `'2'` 转成整数。也可以返回数组。
+
+```sql
+VALUES (1, ARRAY[10, 20]), ('2', ARRAY[30, NULL]), (3, NULL);
+```
+
+用 `COLLATE` 指定文字的比较规则时，同一列里不能同时显式指定两条不同规则。即使这一列包含空值，或查询里没有 `ORDER BY`，冲突也会报错。
+
 <a id="set-collation"></a>
 
 ### 指定合并结果的文字排序规则

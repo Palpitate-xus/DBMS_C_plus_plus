@@ -23606,17 +23606,14 @@ static bool executePreparedQueryEnvelope(const string& raw, Session& session) {
     return false;
 }
 
-// Plain VALUES retains its existing expression executor. Its query envelope
-// shares the prepared query reader.
 static bool handlePreparedValuesEnvelope(const string& raw, Session& session,
                                          bool& handled) {
     dbms::SQLParser parser;
     const auto parsed = parser.parseForBinding(raw);
     const auto* select = parsed.isValid()
         ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
-    const bool valuesClauses=select && select->command==dbms::SqlCommand::Values &&
-        (!select->orderBy.empty() || select->hasRowCountClause);
-    handled = select && (valuesClauses || !select->ctes.empty() || select->setOp != dbms::SetOp::None);
+    handled = select && (select->command == dbms::SqlCommand::Values ||
+        !select->ctes.empty() || select->setOp != dbms::SetOp::None);
     return handled && executePreparedQueryEnvelope(raw, session);
 }
 

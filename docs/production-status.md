@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 直接写出的数据可以包含数组
+
+独立 `VALUES` 可以直接返回数组，也能将同一列的值转成共同类型。显式指定的文字比较规则互相冲突时，会在返回行或推进序列前报错。 [用法](MANUAL.md#standalone-values) · [测试报告](test-report.md#standalone-values-20261128) · [性能报告](performance-report-2026-10-30.md#standalone-values-cost-20261128)
+
 ## 2026-11-28 · 按名称排序少做重复工作
 
 普通列表和合并结果按受支持的文字列排序时，每个排序列可复用同一个比较器。合并查询的排序和 `WITH TIES` 共用比较规则。排序转到磁盘后，记录仍保留原来的区域设置。 [测试报告](test-report.md#text-sort-comparison-20261128) · [性能报告](performance-report-2026-10-30.md#text-sort-comparison-cost-20261128)

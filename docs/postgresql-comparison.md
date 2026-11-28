@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 直接返回几行数据
+
+PostgreSQL 18.6 在确定 `VALUES` 的列类型后逐列确定共同的文字比较规则。显式规则发生冲突时直接报错。SQLite 把多行 `VALUES` 视为一组通过 `UNION ALL` 合并的表达式，并限制在该语法后直接加 `ORDER BY` 或 `LIMIT`。DuckDB 支持独立运行 `VALUES`、在 `FROM` 中读取，以及用它向表里插入数据。 [PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c#L1517) · [SQLite VALUES](https://www.sqlite.org/lang_select.html#the_values_clause) · [DuckDB VALUES](https://duckdb.org/docs/stable/sql/query_syntax/values)
+
+本项目把独立 `VALUES` 交给已经处理带排序和行数限制的查询路径，避免为每个表达式重新拼出并解析一条转换语句。2,048 行的算术与类型转换测试中，耗时中位数较旧版下降约 42%–44%，PostgreSQL 18.6 的耗时仍更低。 [测试报告](test-report.md#standalone-values-20261128) · [性能报告](performance-report-2026-10-30.md#standalone-values-cost-20261128)
+
 ## 2026-11-28 · 复用文字排序比较器
 
 PostgreSQL 为文字排序使用专用比较函数，部分规则还可使用缩短的排序键。SQLite 可以利用已有索引的顺序减少排序。DuckDB 将排序列转换成可比较的字节，文字键可先编码前缀。本项目复用区域比较器，直接读取已有文字，保留完整文字用于排序和并列判断。 [PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c) · [SQLite 排序优化](https://www.sqlite.org/optoverview.html#order_by_optimizations) · [DuckDB 排序研究](https://duckdb.org/pdf/ICDE2023-kuiper-muehleisen-sorting.pdf) · [性能报告](performance-report-2026-10-30.md#text-sort-comparison-cost-20261128)

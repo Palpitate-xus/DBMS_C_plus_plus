@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 独立查询直接返回多行数据
+
+独立 `VALUES` 与带排序或行数限制的写法共用列类型分析和执行路径。已核对数组返回、共同类型转换、文字规则冲突和强制退出恢复。通用类型转换、文字规则和错误行为仍有未覆盖的情况。 [使用手册](MANUAL.md#standalone-values) · [测试报告](test-report.md#standalone-values-20261128)
+
 ## 2026-11-28 · 复用文字排序比较器
 
 普通查询的默认文字排序及集合查询中受支持的文字排序可以复用区域设置。测试覆盖按列排序、空值次序、定长字符、磁盘归并和 `WITH TIES`，并核对了磁盘记录中的区域标记。`SQL-10`、`QRY-06` 和 `QRY-10` 保持部分实现。 [测试报告](test-report.md#text-sort-comparison-20261128) · [性能报告](performance-report-2026-10-30.md#text-sort-comparison-cost-20261128)

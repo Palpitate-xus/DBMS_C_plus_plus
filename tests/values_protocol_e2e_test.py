@@ -3,6 +3,66 @@
 
 import importlib.util
 from pathlib import Path
+from struct import pack
+
+from session_setting_functions_protocol_e2e_test import Wire
+
+
+def check_bound_values(wire):
+    text = (b"column1", 0, 0, 25, -1, -1, 0)
+    array = (b"column1", 0, 0, 1007, -1, -1, 0)
+    for sql, rows, fields in (
+        ("""VALUES ('a' COLLATE "C"), ('' COLLATE pg_catalog."C"), (NULL)""",
+         [[b"a"], [b""], [None]], [text]),
+        ("""VALUES ('a' COLLATE "C", 'b' COLLATE "POSIX"), ('c', NULL)""",
+         [[b"a", b"b"], [b"c", None]], [text, (b"column2", *text[1:])]),
+        ("VALUES (ARRAY[1, 2]), (ARRAY[3, NULL]), (NULL)",
+         [[b"{1,2}"], [b"{3,NULL}"], [None]], [array]),
+        ("VALUES ('abc'::name), ('def')",
+         [[b"abc"], [b"def"]], [(b"column1", 0, 0, 19, 64, -1, 0)]),
+        ("/* preceding comment */ VALUES /* split */ (1), (2)",
+         [[b"1"], [b"2"]], [(b"column1", 0, 0, 23, 4, -1, 0)]),
+    ):
+        frames = wire.send_statements(sql)
+        assert [kind for kind, _ in frames] == [b"T"] + [b"D"] * len(rows) + [b"C", b"Z"], (sql, frames)
+        assert wire.client.row_description_fields(frames) == fields, (sql, frames)
+        assert wire.client.data_row_values(frames) == rows, (sql, frames)
+        assert frames[-2:] == [(b"C", f"SELECT {len(rows)}\0".encode()), (b"Z", b"I")], (sql, frames)
+
+    wire.command("CREATE SEQUENCE plain_values_seq", "CREATE SEQUENCE")
+    for sql, state in (
+        ("""VALUES ('a' COLLATE "C"), ('b' COLLATE "POSIX")""", "42P21"),
+        ("""VALUES (NULL COLLATE "C"), (NULL COLLATE "POSIX")""", "42P21"),
+        ("""VALUES (nextval('plain_values_seq'), 'a' COLLATE "C"), (2, 'b' COLLATE "POSIX")""", "42P21"),
+        ("VALUES ($1)", "42P02"),
+        ("VALUES ('x'::text[])", "22P02"),
+    ):
+        frames = wire.send_statements(sql)
+        assert [kind for kind, _ in frames] == [b"E", b"Z"], (sql, frames)
+        wire.check(sql, frames, tag=None, state=state)
+    wire.query("VALUES (nextval('plain_values_seq'))", rows=[("1",)], fields=[("column1", 20)])
+
+    sql = "VALUES (ARRAY[1, 2]), (ARRAY[3, NULL]), (NULL::integer[])"
+    frames = wire.exchange(wire.parse(sql) + wire.bind(result_format=1) + wire.describe_portal() +
+                           wire.execute() + wire.packet(b"S"))
+    assert [kind for kind, _ in frames] == [b"1", b"2", b"T", b"D", b"D", b"D", b"C", b"Z"], frames
+    assert wire.client.row_description_fields(frames) == [(*array[:-1], 1)], frames
+    assert wire.client.data_row_values(frames) == [
+        [pack("!9i", 1, 0, 23, 2, 1, 4, 1, 4, 2)],
+        [pack("!8i", 1, 1, 23, 2, 1, 4, 3, -1)],
+        [None],
+    ], frames
+    assert frames[-2:] == [(b"C", b"SELECT 3\0"), (b"Z", b"I")], frames
+
+    sql = """VALUES ($1 COLLATE "C"), ('' COLLATE pg_catalog."C"), (NULL)"""
+    for result_format in (0, 1):
+        frames = wire.exchange(wire.parse(sql, oids=(25,)) +
+                               wire.bind(arguments=(b"word",), result_format=result_format) +
+                               wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        assert [kind for kind, _ in frames] == [b"1", b"2", b"T", b"D", b"D", b"D", b"C", b"Z"], frames
+        assert wire.client.row_description_fields(frames) == [(*text[:-1], result_format)], frames
+        assert wire.client.data_row_values(frames) == [[b"word"], [b""], [None]], frames
+        assert frames[-2:] == [(b"C", b"SELECT 3\0"), (b"Z", b"I")], frames
 
 
 def main():
@@ -110,7 +170,6 @@ def main():
             ("VALUES (1),;", "42601"),
             ("VALUES (1), (true);", "42804"),
             ("VALUES (1), ('bad');", "22P02"),
-            ("VALUES (ARRAY[1, 2]);", "0A000"),
         ]
         for query, expected_state in error_cases:
             _, state, _, _ = runner.ours_query(
@@ -124,6 +183,7 @@ def main():
             assert rows == [["9"]], (query, rows)
             assert type_oids == [23], (query, type_oids)
             assert command_tag == "SELECT 1", (query, command_tag)
+        check_bound_values(Wire(client, server["sock"]))
         print("[VALUES STRUCTURED PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)
