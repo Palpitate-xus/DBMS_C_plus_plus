@@ -3,6 +3,33 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 read integer primary-key extrema from the index and compare enum extrema by catalog order",
+      "gap_ids": [
+        "QRY-07",
+        "OPT-01"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/executor/ExecutionPlan.cpp",
+        "src/commands/TableManage.cpp",
+        "src/main.cpp",
+        "src/network/NetworkServer.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/aggregate_filter_clause_protocol_e2e_test.py",
+        "tests/prepared_global_aggregate_protocol_e2e_test.py",
+        "tests/aggregate_result_type_describe_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "PostgreSQL 18.6 comparisons: integer keys 151/152, enums 165/165, views and domain controls 27/33. Random ranges, two-session reads and crash recovery verified.",
+        "8 native and 19 protocol tests passed. A 4096-row min/max query reads two rows.",
+        "Volatile predicate evaluation count and domain-over-enum resolution still differ. Grouped queries and general indexes remain open."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 bind ordered inputs to basic global aggregates and report their actual output types",
       "gap_ids": [
         "QRY-07"

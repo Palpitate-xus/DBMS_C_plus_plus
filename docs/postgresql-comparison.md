@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 查出最小和最大的编号
+
+PostgreSQL 18.6 为 `SELECT min(id), max(id) FROM jobs` 生成两个子查询。实测整数主键上的索引一次向前读，一次向后读，两次都是读到第一行就停。SQLite 3.51.1 在同类表上单独查最小值或最大值也能读一行就停，同时查两项时则遍历全表。[PostgreSQL 18.6 查询规划源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/planagg.c) · [SQLite 的最小值与最大值优化](https://sqlite.org/optoverview.html#the_min_max_optimization)
+
+本库对普通表的单列整数主键也能分别从索引两端读取。如果同一条查询还要求统计订单总数，或需要逐行计算筛选表达式，会按相应的查询计划读取数据。对于状态等枚举列，最小、最大值遵循创建类型时给定的顺序。[PostgreSQL 枚举顺序](https://www.postgresql.org/docs/18/datatype-enum.html#DATATYPE-ENUM-ORDERING) · [本库示例](MANUAL.md#order-number-range)
+
 ## 2026-11-28 · 统计函数内的排序
 
 PostgreSQL 把排序表达式与函数参数分开处理。聚合同时要求去重时，排序表达式须与参数匹配。SQLite 3.51.1 在价格 2、2、10、NULL 上执行同一条降序去重平均值查询，结果为 6.0，执行计划显示它为排序建立了临时 B 树。DuckDB 会省去不影响部分聚合结果的排序。[PostgreSQL 聚合表达式](https://www.postgresql.org/docs/18/sql-expressions.html#SYNTAX-AGGREGATES) · [SQLite 聚合函数](https://www.sqlite.org/lang_aggfunc.html) · [DuckDB 聚合函数](https://www.duckdb.org/docs/current/sql/functions/aggregates)

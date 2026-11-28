@@ -2311,6 +2311,19 @@ SELECT DEPT, TEAM, COUNT(*) FROM employees GROUP BY CUBE (DEPT, TEAM);
 SELECT DEPT, COUNT(*) FROM employees GROUP BY GROUPING SETS ((DEPT), ());
 ```
 
+<a id="order-number-range"></a>
+要查订单编号的范围，可以在一条查询中取最小值和最大值。下面的例子只看编号大于等于 100、小于 200 的订单。
+
+```sql
+CREATE TYPE delivery_step AS ENUM ('queued', 'working', 'done');
+CREATE TABLE deliveries (id bigint PRIMARY KEY, step delivery_step);
+INSERT INTO deliveries VALUES (91, 'done'), (138, 'queued'), (117, 'working');
+SELECT min(id), max(id) FROM deliveries WHERE id >= 100 AND id < 200;
+SELECT min(DISTINCT step), max(DISTINCT step) FROM deliveries;
+```
+
+第一条查询返回 117 和 138。编号是整数主键，数据库可以从索引的两端查找。第二条返回 `queued` 和 `done`，先后顺序取自建表前的状态声明。没有符合条件的记录时，两列都返回 `NULL`。[测试结果](test-report.md#order-number-range-20261128)
+
 <a id="sum-integer-quantities"></a>
 假设订单表的 `quantity` 列是整数。下面的查询合计所有订单的件数，跳过数量为空的订单。表为空或所有数量都为空时，结果为 `NULL`。即使总数超过 32 位整数范围，`SUM(integer)` 和 `SUM(smallint)` 也可以用 `bigint` 返回结果。
 
