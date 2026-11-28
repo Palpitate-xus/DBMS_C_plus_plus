@@ -2,7 +2,7 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
-**零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。函数来源、零列去重和零列表写入仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
+**零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
 ## numeric 对数（2026-11-08）
 
@@ -1136,6 +1136,21 @@ WHERE objoid = 'shop.orders'::regclass::oid AND classoid = 1259;
 `EXPLAIN` 中的 `Catalog Count` 表示数据库可以直接统计可见的注释记录。 [测试报告](test-report.md#description-count-20261126)
 
 ### 修改表
+
+<a id="zero-column-writes"></a>
+#### 没有列的表怎样写入数据
+
+删除最后一列会保留已有记录。下面先写入两条记录，删掉最后一列，再写入一条。最后的查询返回 3。
+
+```sql
+CREATE TABLE visits (note text);
+INSERT INTO visits VALUES ('first'), ('second');
+ALTER TABLE visits DROP COLUMN note;
+INSERT INTO visits DEFAULT VALUES;
+SELECT count(*) FROM visits;
+```
+
+也可以直接用 `CREATE TABLE visits ()` 创建这样的表。`INSERT INTO visits SELECT FROM other_table` 会为来源查询的每一行写入一条记录。`DELETE FROM visits RETURNING 1 AS removed` 每删除一行就返回一个 1。对没有列的表单写 `RETURNING *` 会报错，因为没有可以返回的列。
 
 <a id="dropped-column-numbers"></a>
 #### 删列后查看剩下的列

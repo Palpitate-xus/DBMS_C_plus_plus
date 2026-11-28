@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 没有列的表支持插入、删除和撤销
+
+普通表支持默认行、按查询结果批量写入、逐行返回计算值、保存点和事务回滚。来源可以是普通表，也可以是已支持的返回多行的函数。涉及的 DML-01、QRY-13 和 PROTO-03 仍为部分实现。 [写入测试](test-report.md#zero-column-writes-20261128) · [宽表和零列表耗时](performance-report-2026-10-30.md#zero-column-write-cost-20261128)
+
 ## 2026-11-28 · 删列后保留其他列的编号
 
 普通表删除一列后，系统目录保留它的位置。默认值、注释、序列归属和查询返回的来源列号继续指向原来的列。系统目录、依赖处理和整个查询协议仍分别按 `CAT-02`、`CAT-06` 和 `PROTO-03` 记为部分实现。 [验证结果](test-report.md#dropped-columns-20261128) · [性能测量](performance-report-2026-10-30.md#dropped-columns-cost-20261128)
@@ -792,7 +796,7 @@ SQL `PREPARE` 保留原查询。协议 `Parse` 和 SQL 路径均能记录 `IN`�
 
 ## 2026-11-23 · 普通查询的零字段结果
 
-受支持的 `SELECT` 可以返回真实零字段行，并在执行错误前保留已完成的空行。普通表无筛选或排序时可以跳过读取大字段。函数来源、零列去重及零列表写入仍有差距。`QRY-01` 和 `PROTO-04` 仍为部分实现。[测试](test-report.md#zero-width-read-20261123) · [性能](performance-report-2026-10-30.md#zero-width-read-cost-20261123)
+受支持的 `SELECT` 可以返回真实零字段行，并在执行错误前保留已完成的空行。普通表无筛选或排序时可以跳过读取大字段。当时记录的零列表写入已在[后续测试](test-report.md#zero-column-writes-20261128)中复核。独立查询仍有函数来源和零列去重差异。`QRY-01` 和 `PROTO-04` 仍为部分实现。[测试](test-report.md#zero-width-read-20261123) · [性能](performance-report-2026-10-30.md#zero-width-read-cost-20261123)
 
 ## 2026-11-23 · 只读 CTE 与派生表按需取行
 

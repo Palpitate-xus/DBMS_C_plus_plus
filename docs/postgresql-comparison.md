@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 表里没有列时，怎样计算写入的行数
+
+PostgreSQL 允许用 `DEFAULT VALUES` 插入一行。它在展开 `RETURNING *` 后检查结果至少有一列。SQLite 也用 `DEFAULT VALUES` 写入一行，但这一形式后面不能接它的冲突处理子句。DuckDB 的 `INSERT … SELECT` 按来源查询的行写入，省略的目标列取默认值。[PostgreSQL INSERT](https://www.postgresql.org/docs/18/sql-insert.html) · [PostgreSQL 18.6 的返回列检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/analyze.c) · [SQLite INSERT](https://sqlite.org/lang_insert.html) · [DuckDB INSERT](https://duckdb.org/docs/2.0/sql/statements/insert)
+
+本库现在用实际匹配的行数决定写入和返回多少行。删掉最后一列后，仍可写入、删除、回滚和重启。扩展协议的报错时机、部分权限错误码和宽表写入耗时还与 PostgreSQL 有差距。[测试报告](test-report.md#zero-column-writes-20261128) · [实测耗时](performance-report-2026-10-30.md#zero-column-write-cost-20261128)
+
 ## 2026-11-28 · 删除列后怎样识别原来的列
 
 PostgreSQL 在系统目录里保留已删列的位置。它将这行标记为已删除，并把类型编号清为 0。SQLite 的 `DROP COLUMN` 会重写表内容，移除这列的数据。DuckDB 的 `ALTER TABLE` 可以随事务回滚，索引等依赖会限制哪些列可以删除。 [PostgreSQL 列目录](https://www.postgresql.org/docs/18/catalog-pg-attribute.html) · [SQLite 删列](https://www.sqlite.org/lang_altertable.html#alter_table_drop_column) · [DuckDB 修改表](https://duckdb.org/docs/2.0/sql/statements/alter_table.html)
@@ -1184,7 +1190,7 @@ PostgreSQL 和 DuckDB 允许在 `WITH` 里写入数据。后续查询读取的�
 
 PostgreSQL 允许普通 `SELECT` 省略列清单，并在每条数据行消息中写入零列计数。SQLite 的 `SELECT` 语法要求结果列，DuckDB 的 `FROM` 简写默认选择全部列。此次以 PostgreSQL 的行数、报错和消息顺序为对照。[PostgreSQL SELECT](https://www.postgresql.org/docs/18/sql-select.html) · [PostgreSQL 数据行格式](https://www.postgresql.org/docs/18/protocol-message-formats.html) · [SQLite SELECT](https://sqlite.org/lang_select.html) · [DuckDB FROM](https://duckdb.org/docs/2.0/sql/query_syntax/from)
 
-本项目的普通表、只读 CTE 和派生表中的受支持查询会发送真实空行；无筛选或排序的普通表扫描可以跳过读取大字段。零列表的写入与恢复仍有差距。[测试](test-report.md#zero-width-read-20261123) · [性能](performance-report-2026-10-30.md#zero-width-read-cost-20261123)
+本项目的普通表、只读 CTE 和派生表中的受支持查询会发送真实空行；无筛选或排序的普通表扫描可以跳过读取大字段。当时尚未支持的普通零列表写入和撤销已在[后续写入与恢复测试](test-report.md#zero-column-writes-20261128)中复核。[测试](test-report.md#zero-width-read-20261123) · [性能](performance-report-2026-10-30.md#zero-width-read-cost-20261123)
 
 ## 2026-11-23 · 外层查询按需读取内部结果
 
