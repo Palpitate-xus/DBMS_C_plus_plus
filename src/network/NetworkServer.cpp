@@ -69,6 +69,7 @@
 #include "parser/parser.h"
 #include "expression/expr_helper.h"
 #include "expression/ExprEvaluator.h"
+#include "expression/aggregate_type.h"
 #include "expression/function_namespace.h"
 #include <netinet/tcp.h>
 
@@ -3501,7 +3502,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
     return needsTableDescriptor?tableDescriptor:candidate;
 }
 
-bool analyzePreparedAggregateOrder(const ProtocolQuerySyntax& querySyntax, Session& session,
+bool analyzePreparedOrderedAggregateOrExtremum(const ProtocolQuerySyntax& querySyntax, Session& session,
                                    const std::vector<uint32_t>& parameterOids,
                                    std::vector<PgColumnDescription>* columns = nullptr) {
     const auto& sql = querySyntax.sql();
@@ -3509,10 +3510,15 @@ bool analyzePreparedAggregateOrder(const ProtocolQuerySyntax& querySyntax, Sessi
     const auto* select=parsed.isValid()?dynamic_cast<const SelectStmt*>(parsed.stmt.get()):nullptr;
     if (!select || (columns && (!select->groupBy.empty() || !select->groupByElems.empty())))
         return false;
+    const bool global = select->groupBy.empty() && select->groupByElems.empty();
     std::function<bool(const Expr*)> ordered=[&](const Expr* value) {
         if(!value)return false;
         if(const auto* call=dynamic_cast<const FunctionCallExpr*>(value)) {
-            if(!call->aggregateOrderKeys.empty())return true;
+            if (!call->aggregateOrderKeys.empty()) return true;
+            if (global) {
+                const auto name = aggregate_type_detail::builtinName(call);
+                if (name == "min" || name == "max") return true;
+            }
             for(const auto& argument:call->args)if(ordered(argument.get()))return true;
             for(const auto& argument:call->namedArgs)if(ordered(argument.value.get()))return true;
             if(ordered(call->filter.get()))return true;
@@ -5017,7 +5023,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if(describePreparedNamespaceCatalog(syntax,session,columns,parameterOids))return true;
     if (describePreparedBitNegation(syntax,session,columns,parameterOids)) return true;
     if (parameterOids.empty() && describePreparedDerivedIntegerJoin(syntax,session,columns)) return true;
-    if (analyzePreparedAggregateOrder(syntax, session, parameterOids, &columns)) return true;
+    if (analyzePreparedOrderedAggregateOrExtremum(syntax, session, parameterOids, &columns)) return true;
     if (describePreparedHavingResult(syntax, session, columns, parameterOids)) return true;
     if (describePreparedConflictPredicateResult(syntax, session, columns, parameterOids)) return true;
     if(describePreparedRecursiveCteResult(syntax,session,columns,parameterOids))return true;
@@ -9618,7 +9624,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     if (!progressQuery) {
                         inferProtocolExpressionParameters(syntax,session,parameterTypes);
                         inferProtocolWholeScalarParameters(syntax,session,parameterTypes);
-                        analyzePreparedAggregateOrder(syntax,session,parameterTypes);
+                        analyzePreparedOrderedAggregateOrExtremum(syntax,session,parameterTypes);
                         validatePreparedStoredSignatures(syntax,session,parameterTypes);
                         validatePreparedScalarArithmetic(syntax,session,parameterTypes);
                         validatePreparedIntegerInputs(syntax,session,parameterTypes);

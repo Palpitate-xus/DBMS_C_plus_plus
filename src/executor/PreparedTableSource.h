@@ -6,6 +6,12 @@
 
 namespace dbms {
 
+struct PrimaryKeyExtrema { bool minimum = false, maximum = false; };
+
+// With a schema, require every argument to name its single signed integer primary key.
+std::optional<PrimaryKeyExtrema> primaryKeyExtremaTargets(const SelectStmt& select,
+                                                          const TableSchema* schema = nullptr);
+
 struct PreparedIntegerKeyOrder {
     size_t columnOrdinal;
     bool ascending;

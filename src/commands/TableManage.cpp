@@ -43989,7 +43989,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                     const auto input = function->args.empty() ? std::string("unknown") :
                         ExprHelper::inferParsedInputType(function->args.front().get(), {}, dbname,
                                                        const_cast<StorageEngine*>(this));
-                    if (function->hasOver && (aggregate == "min" || aggregate == "max") &&
+                    if ((aggregate == "min" || aggregate == "max") &&
                         function->args.size() == 1 && function->namedArgs.empty()) {
                         const auto* column = dynamic_cast<const ColumnRefExpr*>(function->args.front().get());
                         const uint32_t oid = column && column->binding ? column->binding->typeOid : 0;

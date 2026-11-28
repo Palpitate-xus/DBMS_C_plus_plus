@@ -164,14 +164,13 @@ inline std::string inputType(const Expr* value, StorageEngine* engine,
         ExprHelper::inferParsedResultType(value, {}, database, engine));
 }
 
-inline std::optional<QueryComparisonBinding> enumValueComparison(const Producer& producer,
-    const PreparedQuery& query, StorageEngine* engine, const std::string& database) {
-    if (!engine || (producer.name != "min" && producer.name != "max") ||
-        producer.call->args.size() != 1 ||
-        (producer.inputType.size() >= 2 &&
-         producer.inputType.compare(producer.inputType.size() - 2, 2, "[]") == 0))
+inline std::optional<QueryComparisonBinding> enumValueComparison(const FunctionCallExpr& call,
+    const std::string& name, const std::string& inputType, const PreparedQuery& query,
+    StorageEngine* engine, const std::string& database) {
+    if (!engine || (name != "min" && name != "max") || call.args.size() != 1 ||
+        (inputType.size() >= 2 && inputType.compare(inputType.size() - 2, 2, "[]") == 0))
         return std::nullopt;
-    const auto* argument = producer.call->args.front().get();
+    const auto* argument = call.args.front().get();
     uint32_t oid = 0;
     if (const auto* column = dynamic_cast<const ColumnRefExpr*>(argument); column && column->binding) {
         const auto& binding = *column->binding;
@@ -192,7 +191,7 @@ inline std::optional<QueryComparisonBinding> enumValueComparison(const Producer&
         // A bound MIN/MAX result has the same enum identity as its input.
         // Only an already qualified declaration may stand in for a missing
         // expression OID; never repeat search_path lookup for a bare name.
-        if (!CatalogManager::parseQualifiedName(producer.call->resolvedResultType, declaration, true) ||
+        if (!CatalogManager::parseQualifiedName(call.resolvedResultType, declaration, true) ||
             declaration.schema.empty()) return std::nullopt;
     } else {
         for (const auto& builtin : CatalogManager::builtinTypeRows())
@@ -302,7 +301,7 @@ inline Producer producer(FunctionCallExpr& call, const PreparedQuery& query, Sto
     result.name = name;
     result.inputType = count ? inputType(call.args.front().get(), engine, database) : "";
     result.resultType = ExprHelper::canonicalResultTypeName(call.resolvedResultType);
-    result.valueComparison = enumValueComparison(result, query, engine, database);
+    result.valueComparison = enumValueComparison(call, name, result.inputType, query, engine, database);
     if (result.valueComparison) result.inputType = result.valueComparison->leftType;
     if (result.resultType.empty() || result.resultType == "unknown")
         throw DbError("XX000", "window producer lost its bound result declaration");

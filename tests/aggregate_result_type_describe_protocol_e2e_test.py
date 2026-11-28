@@ -17,9 +17,15 @@ def main():
         for sql in (
             "CREATE TABLE aggregate_types(s SMALLINT,i INT,b BIGINT,n NUMERIC,f REAL,d DOUBLE PRECISION,m MONEY,t INTERVAL);",
             "CREATE TABLE aggregate_type_effect(i INT);",
+            "CREATE SCHEMA extrema_types;",
+            "CREATE TYPE extrema_types.order_status AS ENUM ('queued','working','done');",
+            "CREATE TABLE order_states(s extrema_types.order_status);",
             "CREATE FUNCTION aggregate_type_writer(v REAL) RETURNS REAL LANGUAGE plpgsql AS $$BEGIN INSERT INTO aggregate_type_effect VALUES(1); RETURN v; END;$$;",
         ):
             assert query(sql)[1] is None, sql
+        oid_rows, state, *_ = query("SELECT 'extrema_types.order_status'::regtype::oid;")
+        assert state is None and len(oid_rows) == 1, oid_rows
+        status_oid = int(oid_rows[0][0])
         for index, (sql, oids) in enumerate((
             ("SELECT sum(s),sum(i),sum(b),sum(n) FROM aggregate_types;", [20, 20, 1700, 1700]),
             ("SELECT sum(f),sum(d) FROM aggregate_types;", [700, 701]),
@@ -29,6 +35,7 @@ def main():
             ("SELECT sum(CAST(NULL AS REAL)),sum(CAST(NULL AS MONEY)),avg(CAST(NULL AS INTERVAL)) FROM aggregate_types;", [700, 790, 1186]),
             ("SELECT sum(aggregate_type_writer(f)) FROM aggregate_types;", [700]),
             ("SELECT min(b ORDER BY i USING >) FILTER (WHERE i<4) AS smallest FROM aggregate_types;", [20]),
+            ("SELECT min(s) AS earliest,max(DISTINCT s) AS latest FROM order_states;", [status_oid, status_oid]),
         )):
             if index == 6:
                 assert query("INSERT INTO aggregate_types VALUES(NULL,NULL,NULL,NULL,1,NULL,NULL,NULL);")[1] is None

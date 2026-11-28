@@ -46,6 +46,17 @@ def main():
     try:
         if reference:
             check('BEGIN')
+        check('CREATE SCHEMA extrema_values')
+        check("CREATE TYPE extrema_values.job_status AS ENUM ('queued','working','done')")
+        check('CREATE TABLE job_updates(s extrema_values.job_status)')
+        check("INSERT INTO job_updates VALUES ('working'),('done'),(NULL),('queued'),('done')")
+        oid_result = runner.decode_wire_result(client.simple_query(
+            sock, "SELECT 'extrema_values.job_status'::regtype::oid"))
+        assert oid_result[1] is None and len(oid_result[0]) == 1, oid_result
+        status_oid = int(oid_result[0][0][0])
+        for query in ('min(s),max(s)', 'min(DISTINCT s),max(DISTINCT s ORDER BY s DESC)'):
+            check('SELECT ' + query + ' FROM job_updates', [['queued', 'done']], [status_oid]*2)
+            check('SELECT ' + query + ' FROM job_updates WHERE false', [[None, None]], [status_oid]*2)
         check('CREATE TABLE aggregate_child_rows(id INT,v NUMERIC(20,2),b BOOL,t TEXT)')
         check("INSERT INTO aggregate_child_rows VALUES(1,10,true,'NULL'),(2,20,false,''),(3,NULL,NULL,NULL),(4,10,true,'z')")
         admission_cases = [

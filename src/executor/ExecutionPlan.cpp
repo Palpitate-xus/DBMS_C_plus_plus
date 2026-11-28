@@ -262,6 +262,7 @@ struct PreparedSelectState {
         // noTarget means a new producer; noTarget-1 reuses the argument;
         // another index reuses an earlier analyzed equivalent ORDER key.
         std::vector<size_t> keyOwners;
+        std::optional<QueryComparisonBinding> enumOrder;
     };
     std::vector<Aggregate> aggregates;
     std::vector<prepared_window_detail::Producer> windows;
@@ -1202,7 +1203,7 @@ class PreparedAggregateOp final : public Operator {
         std::vector<ExprValue> distinct;
         for (const auto& input : inputs) {
             if (input.value.isNull) continue;
-            if (aggregate.call->distinct && !accumulator.distinctIntegers) {
+            if (aggregate.call->distinct && !accumulator.distinctIntegers && !aggregate.enumOrder) {
                 if (std::any_of(distinct.begin(), distinct.end(), [&](const auto& previous) {
                         return binary("=", previous, input.value).asBool(); })) continue;
                 distinct.push_back(input.value);
@@ -1213,9 +1214,16 @@ class PreparedAggregateOp final : public Operator {
                 const auto converted = cast(input.value, aggregate.resultType);
                 value = value.isNull ? converted : binary("+", value, converted);
             } else if (aggregate.name == "min" || aggregate.name == "max") {
-                const auto converted = cast(input.value, aggregate.resultType);
-                if (value.isNull || binary(aggregate.name == "min" ? "<" : ">", converted, value).asBool())
-                    value = converted;
+                if (aggregate.enumOrder) {
+                    const bool minimum = aggregate.name == "min";
+                    if (value.isNull || state_->evaluator.comparePrepared(*aggregate.enumOrder,
+                        minimum ? input.value : value, minimum ? value : input.value).asBool())
+                        value = ExprValue(aggregate.resultType, input.value.value);
+                } else {
+                    const auto converted = cast(input.value, aggregate.resultType);
+                    if (value.isNull || binary(aggregate.name == "min" ? "<" : ">", converted, value).asBool())
+                        value = converted;
+                }
             } else value = value.isNull ? input.value :
                 binary(aggregate.name == "bool_or" ? "OR" : "AND", value, input.value);
         }
@@ -1237,7 +1245,7 @@ public:
             if (aggregate.call->distinct) {
                 // Removing a duplicate before sorting is safe when all sort
                 // keys reuse the argument: those two entries are also peers.
-                if (isSignedIntegerOrderType(aggregate.argumentType) &&
+                if (!aggregate.enumOrder && isSignedIntegerOrderType(aggregate.argumentType) &&
                     std::all_of(aggregate.keyOwners.begin(), aggregate.keyOwners.end(),
                         [](size_t owner) { return owner == PreparedSelectState::noTarget - 1; }))
                     accumulator.distinctIntegers.emplace();
@@ -2646,7 +2654,9 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
             const auto type = call->args.empty() ? std::string("unknown") :
                 ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(
                     call->args.front().get(), {}, state.dbname, state.engine));
-            const auto resultType = aggregate_type_detail::resultType(call, name, type);
+            auto enumOrder = prepared_window_detail::spec_detail::enumValueComparison(
+                *call, name, type, *state.query, state.engine, state.dbname);
+            const auto resultType = enumOrder ? enumOrder->leftType : aggregate_type_detail::resultType(call, name, type);
             for (const auto& argument : call->args) forbidAggregate(argument.get());
             for (const auto& key : call->aggregateOrderKeys) forbidAggregate(key.expr.get());
             forbidAggregate(call->filter.get());
@@ -2665,7 +2675,7 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
                 keyOwners.push_back(owner);
                 keyIdentities.push_back(identity);
             }
-            state.aggregates.push_back({call, name, type, resultType, {}, std::move(keyOwners)});
+            state.aggregates.push_back({call, name, type, resultType, {}, std::move(keyOwners), std::move(enumOrder)});
             return false;
         });
     };
@@ -5356,6 +5366,7 @@ class IntegerPrimaryKeyPageOp final : public Operator {
     OpPtr fallback_;
     bool completeRange_;
     const Expr* rangePredicate_;
+    bool bothExtrema_;
     std::vector<bool> projectedColumns_;
     std::optional<OrderedPrimaryKeyReadPage> page_;
     size_t position_ = 0, indexEntries_ = 0, indexNodesVisited_ = 0, heapRows_ = 0;
@@ -5366,10 +5377,10 @@ public:
     IntegerPrimaryKeyPageOp(StorageEngine* engine, std::string database, const TableSchema& schema,
             size_t keyColumn, size_t count, bool descending, IntegerPageBounds bounds, OpPtr fallback,
             const std::vector<bool>& projectedColumns, bool completeRange = false,
-            const Expr* rangePredicate = nullptr)
+            const Expr* rangePredicate = nullptr, bool bothExtrema = false)
         : engine_(engine), database_(std::move(database)), schema_(schema), keyColumn_(keyColumn),
           count_(count), descending_(descending), bounds_(std::move(bounds)), fallback_(std::move(fallback)),
-          completeRange_(completeRange), rangePredicate_(rangePredicate), projectedColumns_(projectedColumns) {}
+          completeRange_(completeRange), rangePredicate_(rangePredicate), bothExtrema_(bothExtrema), projectedColumns_(projectedColumns) {}
     Operator* heapFallback() const { return fallback_.get(); }
     std::optional<PreparedIntegerKeyOrder> openedKeyOrder() const {
         // Both signed-key scans and successful legacy numeric prefixes
@@ -5383,9 +5394,26 @@ public:
         close();
         usedPage_ = orderedIndex_ = false;
         indexEntries_ = indexNodesVisited_ = heapRows_ = 0;
-        page_ = engine_->tryReadOrderedIntegerPrimaryKey(database_, schema_.tablename, schema_,
-            keyColumn_, descending_, count_, sortWorkMemBytes(), bounds_.lower, bounds_.upper, bounds_.nullTests,
-            completeRange_, bounds_.disjointRanges(), projectedColumns_);
+        const auto read = [&](bool descending) {
+            return engine_->tryReadOrderedIntegerPrimaryKey(database_, schema_.tablename, schema_,
+                keyColumn_, descending, count_, sortWorkMemBytes() / (bothExtrema_ ? 2 : 1),
+                bounds_.lower, bounds_.upper, bounds_.nullTests, completeRange_, bounds_.disjointRanges(), projectedColumns_);
+        };
+        const auto fence = bothExtrema_ ? engine_->indexReadSnapshotFence(database_) : std::nullopt;
+        page_ = read(descending_);
+        if (bothExtrema_ && page_ && !page_->rows.empty()) {
+            auto other = fence ? read(!descending_) : std::nullopt;
+            if (!other || other->rows.empty() || engine_->indexReadSnapshotFence(database_) != fence) {
+                page_.reset();
+            } else {
+                if (page_->rows.front().rid != other->rows.front().rid)
+                    page_->rows.push_back(std::move(other->rows.front()));
+                page_->indexEntries += other->indexEntries;
+                page_->indexNodesVisited += other->indexNodesVisited;
+                page_->heapRowsFetched += other->heapRowsFetched;
+                page_->orderedIndex = page_->orderedIndex && other->orderedIndex;
+            }
+        }
         if (page_) {
             usedPage_ = true;
             orderedIndex_ = page_->orderedIndex;
@@ -6501,6 +6529,34 @@ static std::optional<PreparedViewIntegerFilter> aggregateInputRange(StorageEngin
     return combined;
 }
 
+std::optional<PrimaryKeyExtrema> primaryKeyExtremaTargets(const SelectStmt& select, const TableSchema* schema) {
+    if (!select.fromClause || select.fromClause->type != FromItem::Type::Table || select.selectList.empty() ||
+        select.setOp != SetOp::None || !select.groupBy.empty() || !select.groupByElems.empty() || select.having ||
+        !select.distinctOn.empty() || !select.orderBy.empty() || !select.windowDefs.empty() || !select.ctes.empty() ||
+        !select.locking.empty() || select.existsTargetPrunable) return {};
+    const auto key = schema ? primary_key_index::singleKeyColumn(*schema) : std::nullopt;
+    if (schema && (!key || !storedIntegerField(*schema, *key) || !schema->cols[*key].enumValues.empty() ||
+        !schema->physicalRelationId || schema->rowLevelSecurity || schema->forceRowLevelSecurity ||
+        schema->partitionType != TableSchema::PartitionType::None ||
+        std::any_of(schema->cols.begin(), schema->cols.end(), [](const auto& col) { return col.generatedKind == 'v'; })))
+        return {};
+    PrimaryKeyExtrema extrema;
+    for (const auto& target : select.selectList) {
+        const auto* call = dynamic_cast<const FunctionCallExpr*>(target.expr.get());
+        if (!call || call->preparedSubquery || call->args.size() != 1 || !call->namedArgs.empty() || call->filter ||
+            !call->orderBy.empty() || !call->aggregateOrderKeys.empty()) return {};
+        const auto name = aggregate_type_detail::builtinName(call);
+        if (name == "min") extrema.minimum = true;
+        else if (name == "max") extrema.maximum = true;
+        else return {};
+        const auto* column = dynamic_cast<const ColumnRefExpr*>(call->args.front().get());
+        if (!column || column->preparedSubquery || (schema && (column->binding
+            ? (column->binding->columnOrdinal != *key || !eligibleIntegerPageKey(*schema, *column->binding))
+            : column->column != schema->cols[*key].dataName))) return {};
+    }
+    return extrema;
+}
+
 static OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& database,
     const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
     const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns,
@@ -6509,6 +6565,24 @@ static OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& d
         static_cast<const TableScanOp&>(*source).tableName() == schema.tablename;
     auto fallback = makePreparedBaseTableSource(engine, database, query, select, schema, std::move(source), projectedColumns);
     if (!plainScan) return fallback;
+    if (viewFilters.empty() && query->ast.get() == select) {
+        if (const auto extrema = primaryKeyExtremaTargets(*select, &schema)) {
+            ExprEvaluator evaluator;
+            evaluator.setCurrentDB(database);
+            const QueryColumnBinding* key = nullptr;
+            for (const auto& item : select->selectList) {
+                const auto* call = static_cast<const FunctionCallExpr*>(item.expr.get());
+                const auto* column = static_cast<const ColumnRefExpr*>(call->args.front().get());
+                if (!column->binding || !integerPageRelation(*query, *select, *column->binding) ||
+                    evaluator.hasScalarFunction(call, engine)) return fallback;
+                key = &*column->binding;
+            }
+            if (auto bounds = integerPageBounds(*query, *select, *key, schema))
+                return std::make_unique<IntegerPrimaryKeyPageOp>(engine, database, schema, key->columnOrdinal, 1,
+                    !extrema->minimum, std::move(*bounds), std::move(fallback), projectedColumns, false, nullptr,
+                    extrema->minimum && extrema->maximum);
+        }
+    }
     std::vector<PreparedViewIntegerFilter> aggregateBounds;
     if (viewFilters.empty()) {
         if (auto filter = aggregateInputRange(*engine, database, *query, *select, schema))

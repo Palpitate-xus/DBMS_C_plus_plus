@@ -21369,15 +21369,17 @@ class PreparedWithDmlRuntime {
             dbms::QueryPlanner::mayUseIntegerPrimaryKeyPage(&g_engine, session_.currentDB, *query_, *select);
         const bool orderedBtreePage = select == readRoot_ && descendants.empty() &&
             dbms::mayUseStoredBtreePage(g_engine, session_.currentDB, *query_, *select);
+        const bool extrema = select == readRoot_ && descendants.empty() && dbms::primaryKeyExtremaTargets(*select).has_value();
         const bool emptyProjection = select->selectList.empty();
-        if (descendants.empty() && !emptyProjection &&
+        if (descendants.empty() && !emptyProjection && !extrema &&
             (select != readRoot_ || (!select->whereClause && !storedCount && !orderedPrimaryPage && !orderedBtreePage))) return {};
         auto parent=g_engine.getTableSchema(session_.currentDB,table);
         if (parent.tablename != table) return {};
         const bool declaredFilter = select == readRoot_ &&
             dbms::QueryPlanner::usesDeclaredFilterCollations(*select, parent);
         if (descendants.empty()) {
-            if (!emptyProjection && !declaredFilter && !orderedBtreePage && !(orderedPrimaryPage && parent.hasVariableLength()) &&
+            if (!emptyProjection && !(extrema && dbms::primaryKeyExtremaTargets(*select, &parent)) &&
+                !declaredFilter && !orderedBtreePage && !(orderedPrimaryPage && parent.hasVariableLength()) &&
                 !(storedCount && dbms::QueryPlanner::usesStoredCountSource(
                     g_engine, session_.currentDB, *select, parent, range.ordinal)))
                 return {};
@@ -23505,6 +23507,21 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
     }
     bool required=select->withTies || explicitSignedFetch || (select->signedFetchCount && *select->signedFetchCount<0) ||
         requiresPreparedValue(select->whereClause.get());
+    if (!required && dbms::primaryKeyExtremaTargets(*select)) {
+        const auto table = resolveTableName(session, select->fromClause->tableName, true);
+        const auto schema = g_engine.getTableSchema(session.currentDB, table);
+        required = dbms::primaryKeyExtremaTargets(*select, &schema).has_value();
+        // Enum extrema need the bound column's catalog identity for both
+        // label ordering and the type returned to the client.
+        for (const auto& target : select->selectList) {
+            if (required) break;
+            const auto* call = static_cast<const dbms::FunctionCallExpr*>(target.expr.get());
+            const auto* ref = static_cast<const dbms::ColumnRefExpr*>(call->args.front().get());
+            required = std::any_of(schema.cols.begin(), schema.cols.end(), [&](const auto& col) {
+                return col.dataName == ref->column && !col.isArray && !col.enumValues.empty();
+            });
+        }
+    }
     for(const auto& item:select->selectList)required=required || requiresPreparedValue(item.expr.get());
     for(const auto& item:select->orderBy)required=required || requiresPreparedValue(item.expr.get());
     for(const auto& row:select->valuesRows)for(const auto& value:row)required=required || requiresPreparedValue(value.get());
