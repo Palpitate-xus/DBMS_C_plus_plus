@@ -172,6 +172,47 @@ def check_values_text_literals(wire):
     wire.query("VALUES ('a'::text), ('b'), (NULL)", rows=[("a",), ("b",), (None,)], fields=text, tag="SELECT 3")
 
 
+def check_literal_row_limits(wire):
+    sql = "VALUES (1, 'one', false), (NULL, '   ', NULL), (-2, '', true), (3, NULL, FALSE)"
+    fields = [("column1", 23), ("column2", 25), ("column3", 16)]
+    rows = [("1", "one", "f"), (None, "   ", None), ("-2", "", "t"), ("3", None, "f")]
+    for suffix, expected in (
+        ("", rows), (" LIMIT 1", rows[:1]), (" OFFSET 1", rows[1:]),
+        (" OFFSET 2 FETCH NEXT ROW ONLY", rows[2:3]),
+        (" LIMIT 0 OFFSET 2", []), (" LIMIT 1 OFFSET 9223372036854775807", []),
+        (" OFFSET (1+0) LIMIT (1+0)", rows[1:2]),
+    ):
+        wire.query(sql + suffix, rows=expected, fields=fields, tag=f"SELECT {len(expected)}")
+    wire.query(sql + " LIMIT -1 OFFSET -1", tag=None, state="2201X", fields=fields)
+    wire.query("VALUES (0001), (-0001), (-0), (+005), (0)",
+               rows=[("1",), ("-1",), ("0",), ("5",), ("0",)], fields=[("column1", 23)], tag="SELECT 5")
+    wire.query("VALUES (-9223372036854775808), (9223372036854775807), (NULL)",
+               rows=[("-9223372036854775808",), ("9223372036854775807",), (None,)],
+               fields=[("column1", 20)], tag="SELECT 3")
+    wire.query("VALUES (9223372036854775808)", rows=[("9223372036854775808",)], fields=[("column1", 1700)])
+    wire.query("VALUES (1), (TRUE) LIMIT 0", tag=None, state="42804")
+    wire.query("VALUES (5), (1/0) LIMIT 1", tag=None, state="22012")
+    wire.query("VALUES (5), (1/0) LIMIT 0 OFFSET 2", tag=None, state="22012")
+
+    wire.command("CREATE SEQUENCE values_offset_seq", "CREATE SEQUENCE")
+    calls = "VALUES " + ", ".join(["(nextval('values_offset_seq'))"] * 3)
+    wide = [("column1", 20)]
+    wire.query(calls + " LIMIT 1 OFFSET 1", rows=[("2",)], fields=wide)
+    wire.query(calls + " LIMIT 0 OFFSET 2", rows=[], fields=wide, tag="SELECT 0")
+    wire.query("SELECT currval('values_offset_seq') AS n", rows=[("2",)], fields=[("n", 20)])
+
+    sql += " LIMIT 1 OFFSET 2"
+    frames = wire.exchange(wire.parse(sql) + wire.bind(result_format=1) + wire.describe_portal() +
+                           wire.execute() + wire.packet(b"S"))
+    assert [kind for kind, _ in frames] == [b"1", b"2", b"T", b"D", b"C", b"Z"], frames
+    assert wire.client.row_description_fields(frames) == [
+        (b"column1", 0, 0, 23, 4, -1, 1), (b"column2", 0, 0, 25, -1, -1, 1),
+        (b"column3", 0, 0, 16, 1, -1, 1),
+    ], frames
+    assert wire.client.data_row_values(frames) == [[pack("!i", -2), b"", b"\x01"]], frames
+    assert frames[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")], frames
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -294,6 +335,7 @@ def main():
         check_bound_values(wire)
         check_values_placement(wire)
         check_values_text_literals(wire)
+        check_literal_row_limits(wire)
         print("[VALUES STRUCTURED PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

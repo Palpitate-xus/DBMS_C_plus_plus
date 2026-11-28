@@ -31,6 +31,10 @@ deferred planning/portal/format policies. Existing unfiltered registered
 regression failures can still be retained as observations, without investigating
 or repairing the deferred modules.
 
+The user skipped the [R151 enum-array catalog and protocol work](issue-review-r151-enum-array-catalog.md).
+Its 103-case protocol fixture includes Describe and Bind using an enum array's
+actual catalog identity. A generic continuation leaves that work deferred.
+
 On 2026-10-24 the user explicitly said "skip it" while R244 retained Bind-time
 planning was active. R244 remains unresolved and user-deferred; its fifteen
 phase observations, nine differences and implementation plan remain in

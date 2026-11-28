@@ -1695,6 +1695,14 @@ VALUES (1, ARRAY[10, 20]), ('2', ARRAY[30, NULL]), (3, NULL);
 
 如果一列的值都是未指定类型的字符串或空值，`VALUES` 会返回内置 `text`。若搜索路径中有自定义的同名类型，可以显式写 `::pg_catalog.text` 指定内置类型。选用自定义枚举时，文字必须是该枚举已定义的值。
 
+<a id="literal-values-limit"></a>
+
+用 `LIMIT` 指定最多返回几行，用 `OFFSET` 跳过开头的几行。以下查询会返回第二行的编号、名称和状态。
+
+```sql
+VALUES (1, '铅笔', true), (2, '橡皮', false), (3, '直尺', NULL) LIMIT 1 OFFSET 1;
+```
+
 <a id="values-functions-and-locking"></a>
 
 `VALUES` 可以加 `FOR READ ONLY`，语句照常返回行。`FOR UPDATE` 和 `FOR SHARE` 等行锁要求报错。要把求和结果写成一行，可以在 `VALUES` 里面加一条独立的 `SELECT`。把 `sum()` 或 `row_number() OVER (...)` 直接写到一行的值里会报错。

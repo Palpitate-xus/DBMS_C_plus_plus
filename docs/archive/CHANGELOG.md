@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 直接写出的数据可以包含数组
+
+例如，用一条 `VALUES` 语句返回商品编号和各仓库的库存数量。
+
+[使用方法](../MANUAL.md#standalone-values) · [测试报告](../test-report.md#standalone-values-20261128) · [性能报告](../performance-report-2026-10-30.md#standalone-values-cost-20261128)
+
 ## 2026-11-28 · 按名称排序更快了
 
 在一组测试中，把 2,048 行文字排好序，耗时从约 0.52 秒降到 0.05 秒。

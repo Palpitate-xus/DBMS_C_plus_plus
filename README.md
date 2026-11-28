@@ -7,6 +7,13 @@
 ## 最近更新
 
 <details>
+<summary>从一长串数据里取一行更快了</summary>
+
+例如，用 `LIMIT 1` 从一串商品编号、名称和状态里只取第一行。
+
+</details>
+
+<details>
 <summary>一次列出很多名称更快了</summary>
 
 例如，用一条 `VALUES` 列出一批商品名称，数据库会直接使用已经读出的文字。
@@ -17,13 +24,6 @@
 <summary>直接写出的数据支持只读写法</summary>
 
 例如，列出几项库存数量时，可以在句尾加 `FOR READ ONLY`。给这些行加锁会报错。
-
-</details>
-
-<details>
-<summary>直接写出的数据可以包含数组</summary>
-
-例如，用一条 `VALUES` 语句返回商品编号和各仓库的库存数量。
 
 </details>
 

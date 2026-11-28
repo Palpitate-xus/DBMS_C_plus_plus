@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 简化无排序字面值的读取
+
+无排序的独立 `VALUES` 可直接读取简单整型、布尔和文字。行数限制仍使用现有运算符。核对了整数零、负行数、函数求值、二进制格式与退出恢复。 [测试报告](test-report.md#literal-values-limit-20261128) · [性能报告](performance-report-2026-10-30.md#literal-values-limit-cost-20261128)
+
 ## 2026-11-28 · 固定 `VALUES` 的文字类型身份并复用字面值
 
 整列是未知类型输入时选择内置 `text`。用户同名枚举按自己的声明验证标签和返回类型。内置文字采用已解码的字面值，避免逐行重新查找类型。 [协议与恢复](test-report.md#values-text-literals-20261128) · [性能报告](performance-report-2026-10-30.md#values-text-literals-cost-20261128)

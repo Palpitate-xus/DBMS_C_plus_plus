@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 从一长串数据里取一行更快
+
+独立 `VALUES` 在分析完各列类型后，可直接读取已经确定的整数、布尔和文字。使用 `LIMIT` 或 `OFFSET` 时保持原来的行数和错误行为。 [用法](MANUAL.md#literal-values-limit) · [测试报告](test-report.md#literal-values-limit-20261128)
+
 ## 2026-11-28 · 批量返回文字减少重复类型查询
 
 `VALUES` 在确定内置文字类型后可以沿用字符串和空值。同名枚举仍保留自己的结果类型，非法标签会报错。 [用法](MANUAL.md#standalone-values) · [测试报告](test-report.md#values-text-literals-20261128)

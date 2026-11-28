@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 read bound primitive VALUES directly and normalize signed integer zero",
+      "gap_ids": ["SQL-07", "QRY-01"],
+      "status": "partial",
+      "evidence": ["src/main.cpp", "src/parser/query_binding.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/values_protocol_e2e_test.py", "tests/values_query_clause_execution_test.cpp", "tests/values_count_expression_protocol_e2e_test.py"],
+      "verification": [
+        "Compare literal values, signed integer limits, row limits and OFFSET, preserved volatile effects, SQL errors and wire framing with PostgreSQL 18.6.",
+        "Check restart and transaction recovery with both readers on ext4 and tmpfs.",
+        "Compare full and restricted outputs with two baseline instances. EXPLAIN ANALYZE VALUES still differs."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 reuse typed VALUES text literals and preserve shadowed declaration identity",
       "gap_ids": ["SQL-04", "SQL-07", "QRY-01"],
       "status": "partial",

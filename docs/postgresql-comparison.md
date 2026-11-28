@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 限制 `VALUES` 的返回行数
+
+PostgreSQL 分开执行行数限制和 `VALUES` 扫描。扫到一行时才求出这一行的值，可能求值的行包括 `OFFSET` 跳过的行。SQLite 在普通 `SELECT` 中提供 `LIMIT` 和 `OFFSET`，独立 `VALUES` 语法限制直接附加 `LIMIT`。DuckDB 也把行数限制作为结果修饰。 [PostgreSQL VALUES 扫描](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeValuesscan.c#L131) · [PostgreSQL 行数限制](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeLimit.c) · [SQLite VALUES](https://www.sqlite.org/lang_select.html#the_values_clause) · [DuckDB 行数限制](https://duckdb.org/docs/current/sql/query_syntax/limit)
+
+本项目可在无排序的独立 `VALUES` 中直接读取整型、布尔和已确定为 `text` 的字面值。查询含常量运算、函数、排序或需要计算的行数时，沿用相应执行路径。 [测试报告](test-report.md#literal-values-limit-20261128) · [性能报告](performance-report-2026-10-30.md#literal-values-limit-cost-20261128)
+
 ## 2026-11-28 · `VALUES` 的文字类型选择
 
 PostgreSQL 按列选择共同类型，未知类型的字符串和空值在整列都未定型时采用内置 `text`。SQLite 用类型亲和性表达列偏好的存储类型。DuckDB 在集合运算等场景自动选择可以容纳多个输入的类型。 [PostgreSQL 类型选择](https://www.postgresql.org/docs/18/typeconv-union-case.html) · [SQLite 类型亲和性](https://www.sqlite.org/datatype3.html#type_affinity) · [DuckDB 类型转换](https://duckdb.org/docs/stable/sql/data_types/typecasting#combination-casting)

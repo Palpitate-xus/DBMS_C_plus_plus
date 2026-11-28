@@ -21039,6 +21039,58 @@ static bool hasSetQuerySource(const dbms::FromItem* source) {
     return child && (child->setOp != dbms::SetOp::None || hasSetQuerySource(child->fromClause.get()));
 }
 
+static const dbms::LiteralExpr* valuesPrimitiveLiteral(const dbms::Expr* cell,
+                                                       const dbms::QueryOutputColumn& column) {
+    // Only the binder's primitive literal results have no remaining
+    // operation, routine, input conversion, or data-dependent error.
+    if (const auto* cast = dynamic_cast<const dbms::CastExpr*>(cell)) {
+        if (!cast->implicit || !cast->typeMods.empty() ||
+            (column.typeOid != 16 && column.typeOid != 20 && column.typeOid != 23)) return nullptr;
+        const auto* input = dynamic_cast<const dbms::LiteralExpr*>(cast->operand.get());
+        return input && !input->preparedSubquery && input->typeName.empty() &&
+            (input->value == "null" || input->value == "NULL") ? input : nullptr;
+    }
+    const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(cell);
+    if (!literal || literal->preparedSubquery || literal->arraySubquery) return nullptr;
+    if (column.typeOid == 25 && literal->analyzedPrimitiveConstant && literal->typeName == "text")
+        return literal;
+    if (literal->analyzedPrimitiveConstant || !literal->typeName.empty()) return nullptr;
+    if (column.typeOid == 16)
+        return literal->value == "true" || literal->value == "false" ? literal : nullptr;
+    if (column.typeOid != 20 && column.typeOid != 23) return nullptr;
+    const auto* begin = literal->value.data();
+    const auto* end = begin + literal->value.size();
+    int64_t number = 0;
+    const auto parsed = std::from_chars(begin, end, number);
+    if (parsed.ec != std::errc{} || parsed.ptr != end ||
+        (column.typeOid == 23 && (number < INT32_MIN || number > INT32_MAX))) return nullptr;
+    return literal;
+}
+
+static dbms::OpPtr primitiveValuesSource(const dbms::SelectStmt& select,
+                                        const dbms::QueryRowDescriptor& descriptor) {
+    if (!select.orderBy.empty() || select.limitExpr || select.offsetExpr || !select.ctes.empty()) return {};
+    for (const auto& row : select.valuesRows) {
+        if (row.size() != descriptor.size()) return {};
+        for (size_t i = 0; i < row.size(); ++i)
+            if (!valuesPrimitiveLiteral(row[i].get(), descriptor[i])) return {};
+    }
+    auto evaluator = make_shared<dbms::ExprEvaluator>();
+    return make_unique<dbms::PreparedSourceRowsOp>(descriptor,
+        [&select, descriptor, evaluator = std::move(evaluator)](size_t index, vector<dbms::ExprValue>& row) {
+            if (index >= select.valuesRows.size()) return false;
+            row.clear();
+            const auto& expressions = select.valuesRows[index];
+            for (size_t i = 0; i < expressions.size(); ++i) {
+                const auto* literal = valuesPrimitiveLiteral(expressions[i].get(), descriptor[i]);
+                auto value = evaluator->eval(literal, dbms::RowContext{});
+                value.typeName = descriptor[i].type;
+                row.push_back(std::move(value));
+            }
+            return true;
+        });
+}
+
 class PreparedWithDmlRuntime {
     class RetainedCursor final : public dbms::PreparedQueryCursor {
         shared_ptr<dbms::PreparedQueryCursor> cursor_;
@@ -22055,6 +22107,12 @@ class PreparedWithDmlRuntime {
         if(select->command==dbms::SqlCommand::Values) {
             if(select->whereClause || (!selectBodyOnly && select->setOp!=dbms::SetOp::None))
                 throw dbms::DbError("0A000","WITH VALUES requires additional clause lowering");
+            const auto descriptor=selectBodyOnly?query_->setOperationInputs.at(select).left:output(select);
+            if (planRootConstants && !executionProvider && !selectBodyOnly && select == query_->ast.get()) {
+                if (auto source = primitiveValuesSource(*select, descriptor))
+                    return dbms::QueryPlanner::applyPreparedValuesClauses(&g_engine, session_.currentDB,
+                        query_, select, std::move(source), {}, {});
+            }
             auto execution=executionProvider?executionProvider():make_shared<dbms::PreparedQueryExecution>(query_,&g_engine,session_.currentDB);
             if(!executionProvider) {
                 execution->setQueryExecutor(reader(frames));
@@ -22068,7 +22126,6 @@ class PreparedWithDmlRuntime {
                 if(select->offsetExpr)execution->prepareExpression(select->offsetExpr.get());
             }
             execution->prepareChildCursors();
-            const auto descriptor=selectBodyOnly?query_->setOperationInputs.at(select).left:output(select);
             auto source=make_unique<dbms::PreparedSourceRowsOp>(descriptor,[select,execution,executionProvider,outer,descriptor](size_t index,vector<dbms::ExprValue>& cells){
                 if(index>=select->valuesRows.size())return false;
                 const auto& expressions=select->valuesRows[index];

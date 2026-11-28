@@ -993,6 +993,7 @@ public:
                         signedLiteral->value.insert(signedLiteral->value.begin(),'-');
                     }
                 }
+                if (signedLiteral->value == "-0") signedLiteral->value = "0";
                 signedLiteral->sourceBegin = node->sourceBegin; signedLiteral->sourceEnd = node->sourceEnd;
                 const auto signedType = ExprHelper::inferValuesResultType(signedLiteral->value);
                 node = std::move(signedLiteral); return signedType;
