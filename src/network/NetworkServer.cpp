@@ -2305,7 +2305,7 @@ std::vector<QueryNotice> protocolTimePrecisionNotices(const ProtocolQuerySyntax&
     return notices;
 }
 
-int32_t protocolDeclaredIntervalModifier(const Expr* expression, const Session& session) {
+int32_t protocolDeclaredIntervalModifier(const Expr* expression, const Session& session, uint32_t outputOid) {
     if (!expression) return -1;
     try {
         ColumnDef declaration;
@@ -2335,7 +2335,7 @@ int32_t protocolDeclaredIntervalModifier(const Expr* expression, const Session& 
         const auto catalog = regtype_detail::metadata(g_engine, session.currentDB);
         const auto declared = resolveDeclaredTypeName(declaration.typeName +
             (declaration.isArray ? "[]" : ""), &catalog, &session);
-        if (declared.typeOid != 1186 && declared.typeOid != 1187) return -1;
+        if (declared.typeOid != outputOid) return -1;
         const auto modifier = TypeRegistry::instance().applyTypeMods("interval", declaration.typeMods);
         return modifier.ok() ? modifier.typmod : -1;
     } catch (const DbError& failure) {
@@ -2347,16 +2347,27 @@ int32_t protocolDeclaredIntervalModifier(const Expr* expression, const Session& 
 }
 
 std::optional<int32_t> protocolDeclaredCastModifier(const Expr* expression, const Session& session,
-    uint32_t* temporalTypeOid = nullptr) {
-    uint32_t actualTypeOid = INVALID_OID;
-    const int32_t precision = protocolDeclaredTemporalPrecision(expression, session, nullptr, false, &actualTypeOid);
-    if (actualTypeOid != INVALID_OID) {
-        if (temporalTypeOid) *temporalTypeOid = actualTypeOid;
-        return precision; // Includes the real outer declaration's -1.
+                                                    uint32_t outputOid) {
+    switch (outputOid) {
+    case 1083: case 1183: case 1266: case 1270:
+    case 1114: case 1115: case 1184: case 1185: {
+        uint32_t actualOid = INVALID_OID;
+        const int32_t precision = protocolDeclaredTemporalPrecision(expression, session, nullptr, false, &actualOid);
+        if (actualOid == outputOid) return precision;
+        return std::nullopt;
     }
-    const int32_t intervalModifier = protocolDeclaredIntervalModifier(expression, session);
-    if (intervalModifier >= 0) return intervalModifier;
-    if (!expression) return std::nullopt;
+    case 1186: case 1187: {
+        const auto modifier = protocolDeclaredIntervalModifier(expression, session, outputOid);
+        if (modifier >= 0) return modifier;
+        return std::nullopt;
+    }
+    case 1042: case 1014: case 1043: case 1015:
+    case 1560: case 1561: case 1562: case 1563:
+    case 1700: case 1231:
+        break;
+    default:
+        return std::nullopt;
+    }
     try {
         ColumnDef declaration;
         if (const auto* cast = dynamic_cast<const CastExpr*>(expression)) {
@@ -2373,11 +2384,14 @@ std::optional<int32_t> protocolDeclaredCastModifier(const Expr* expression, cons
         const auto catalog = regtype_detail::metadata(g_engine, session.currentDB);
         const auto declared = resolveDeclaredTypeName(declaration.typeName +
             (declaration.isArray ? "[]" : ""), &catalog, &session);
-        const bool character = declared.typeOid == 1042 || declared.typeOid == 1014 ||
-                               declared.typeOid == 1043 || declared.typeOid == 1015;
-        const bool bit = declared.typeOid == 1560 || declared.typeOid == 1561 ||
-                         declared.typeOid == 1562 || declared.typeOid == 1563;
-        if (!character && !bit) return std::nullopt;
+        if (declared.typeOid != outputOid) return std::nullopt;
+        if (outputOid == 1700 || outputOid == 1231) {
+            const auto modifier = TypeRegistry::instance().applyTypeMods("numeric", declaration.typeMods);
+            if (modifier.ok()) return modifier.typmod;
+            return std::nullopt;
+        }
+        const bool character = outputOid == 1042 || outputOid == 1014 ||
+                               outputOid == 1043 || outputOid == 1015;
         if (declaration.typeMods.empty()) {
             const auto syntax = lowerProtocolText(declaration.typeName);
             if (syntax == "char" || syntax == "character") return 5;
@@ -2397,14 +2411,6 @@ std::optional<int32_t> protocolDeclaredCastModifier(const Expr* expression, cons
             return std::nullopt;
         throw; // Never hide I/O, cancellation or corrupt metadata failures.
     }
-}
-
-bool protocolHasLengthModifier(uint32_t oid) {
-    return oid == 1042 || oid == 1043 || oid == 1014 || oid == 1015 ||
-           oid == 1560 || oid == 1561 || oid == 1562 || oid == 1563 ||
-           oid == 1083 || oid == 1183 || oid == 1266 || oid == 1270 ||
-           oid == 1114 || oid == 1115 || oid == 1184 || oid == 1185 ||
-           oid == 1186 || oid == 1187;
 }
 
 void retainProtocolArrayConstructorModifiers(const std::string& sql,
@@ -2468,9 +2474,9 @@ std::optional<QueryRowDescriptor> protocolValuesDeclaration(
 }
 
 std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& result,
-                                                          const std::string& sql,
-                                                          const Session& session,
-                                                          const QueryRowDescriptor* preparedOutput = nullptr) {
+        const std::string& sql, const Session& session,
+        const QueryRowDescriptor* preparedOutput = nullptr,
+        const std::vector<const Expr*>* projectionExpressions = nullptr) {
     std::vector<PgColumnDescription> descriptions;
     descriptions.reserve(result.columns.size());
     std::optional<QueryRowDescriptor> physicalEnumOutput;
@@ -2648,23 +2654,24 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
         }
         descriptions.push_back(std::move(description));
     }
-    if (!descriptions.empty() && !valuesDeclaration) {
+    const auto applyCast = [&](size_t index, const Expr* expression) {
+        auto& field = descriptions[index];
+        if (expression && field.tableOid == INVALID_OID) {
+            if (const auto modifier = protocolDeclaredCastModifier(expression, session, field.typeOid))
+                field.typeModifier = *modifier;
+        }
+    };
+    if (projectionExpressions) {
+        // The caller already expanded stars against the visible source schema.
+        for (size_t i = 0; i < descriptions.size(); ++i)
+            applyCast(i, projectionExpressions->at(i));
+    } else if (!descriptions.empty() && !valuesDeclaration) {
         SQLParser parser;
-        ParseResult parsed = parser.parse(sql);
-        if (parsed.isValid()) {
-            const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
-            if (select && select->selectList.size() == descriptions.size()) {
-                for (size_t i = 0; i < descriptions.size(); ++i) {
-                    if (!protocolHasLengthModifier(descriptions[i].typeOid) ||
-                        descriptions[i].tableOid != INVALID_OID) continue;
-                    uint32_t temporalTypeOid = INVALID_OID;
-                    const auto modifier = protocolDeclaredCastModifier(
-                        select->selectList[i].expr.get(), session, &temporalTypeOid);
-                    if (modifier && (temporalTypeOid == INVALID_OID ||
-                                     temporalTypeOid == descriptions[i].typeOid))
-                        descriptions[i].typeModifier = *modifier;
-                }
-            }
+        const auto parsed = parser.parse(sql);
+        const auto* select = parsed.isValid() ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
+        if (select && select->selectList.size() == descriptions.size()) {
+            for (size_t i = 0; i < descriptions.size(); ++i)
+                applyCast(i, select->selectList[i].expr.get());
         }
     }
     retainProtocolArrayConstructorModifiers(sql,session,descriptions,nullptr);
@@ -5295,15 +5302,14 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     QueryResult shape;
     std::vector<std::string> outputNames;
     std::vector<uint32_t> directParameterOids;
-    std::vector<std::optional<int32_t>> projectionTypeModifiers;
-    std::vector<uint32_t> projectionTemporalTypeOids;
+    std::vector<const Expr*> projectionExpressions;
     const auto appendPhysicalColumns = [&]() {
         for (size_t i = 0; i < schema.len(); ++i) {
             shape.columns.push_back(schema.cols[i].dataName);
             shape.columnTypes.push_back(protocolPhysicalTypeName(schema.cols[i]));
             outputNames.push_back(schema.cols[i].dataName);
             directParameterOids.push_back(0);
-            projectionTypeModifiers.push_back(std::nullopt);
+            projectionExpressions.push_back(nullptr);
         }
     };
     const auto qualifierMatches = [&](const ColumnRefExpr& reference) {
@@ -5341,7 +5347,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
                 outputNames.push_back(item.alias.empty() ? reference->column
                                                           : outputAlias(item.alias));
                 directParameterOids.push_back(0);
-                projectionTypeModifiers.push_back(std::nullopt);
+                projectionExpressions.push_back(nullptr);
                 found = true;
                 break;
             }
@@ -5421,26 +5427,16 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
                 parameterOid = parameterOids[index - 1];
         }
         directParameterOids.push_back(parameterOid);
-        // The physical-descriptor adapter below uses SELECT * and cannot
-        // retain a projection cast. Read typmods from the original live AST.
-        uint32_t temporalTypeOid = INVALID_OID;
-        projectionTypeModifiers.push_back(protocolDeclaredCastModifier(item.expr.get(), session, &temporalTypeOid));
-        projectionTemporalTypeOids.push_back(temporalTypeOid);
+        projectionExpressions.push_back(item.expr.get());
     }
     if (shape.columns.empty()) return false;
     const std::string descriptionSql =
         (virtualPgStatActivity)
             ? "SELECT 1"
             : sql;
-    columns = describeProtocolColumns(shape,
-                                      descriptionSql, session);
+    columns = describeProtocolColumns(shape, descriptionSql, session, nullptr, &projectionExpressions);
     for (size_t i = 0; i < columns.size(); ++i) {
         columns[i].name = outputNames[i];
-        if (protocolHasLengthModifier(columns[i].typeOid) &&
-            projectionTypeModifiers[i] &&
-            (projectionTemporalTypeOids[i] == INVALID_OID ||
-             projectionTemporalTypeOids[i] == columns[i].typeOid))
-            columns[i].typeModifier = *projectionTypeModifiers[i];
         if (directParameterOids[i] != 0) {
             columns[i].typeOid = directParameterOids[i];
             columns[i].typeSize = protocolTypeSize(columns[i].typeOid, Column{});

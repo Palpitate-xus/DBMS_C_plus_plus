@@ -624,6 +624,16 @@ USE DATABASE mydb;
 | `MONEY` | 货币类型 | `$100.50` |
 | `SERIAL` | 自增整数 (同 IDENTITY) | |
 
+<a id="numeric-result-digits"></a>
+#### 在查询前查看小数位数
+
+假设订单表 `orders` 有一列金额 `amount`。在 `psql` 里输入下面的查询，然后用 `\gdesc` 查看结果列。即使筛选条件匹配零行，也会显示列名 `price` 和类型 `numeric(5,2)`。这里的 5 是总位数，2 是小数位数。
+
+```sql
+SELECT CAST(amount AS numeric(5,2)) AS price FROM orders WHERE false
+\gdesc
+```
+
 #### 数字的几种写法
 
 SQL 数字可以用下划线分隔相邻数位，例如 `1_000`、`12.3_4` 和 `1e1_0`。整数还可以用 `0x`、`0o` 和 `0b` 分别表示十六进制、八进制和二进制。这些前缀之后也可以加一个下划线，例如 `0x_FF`。

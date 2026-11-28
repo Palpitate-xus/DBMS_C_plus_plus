@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 查询结果中的小数精度
+
+普通表查询中的显式 `numeric(p,s)` 转换会把总位数和小数位数交给客户端。已复核早期数组测试中三个单独因标量金额精度而失败的请求。扩展查询和数值类型仍有其他差异，`PROTO-03`、`TYPE-01` 保持部分实现。[测试报告](test-report.md#table-cast-20261128) · [性能报告](performance-report-2026-10-30.md#table-cast-cost-20261128)
+
 ## 2026-11-28 · 减少查询中重复的类型分析
 
-已有声明的简单参数和普通列可以直接取得输入类型。96 组协议对照中，9 组仍在整数别名的查询执行、自定义域或 numeric 精度上与 PostgreSQL 18.6 有差异。`SQL-07` 保持部分实现。[测试报告](test-report.md#input-types-20261128) · [性能报告](performance-report-2026-10-30.md#input-type-cost-20261128)
+已有声明的简单参数和普通列可以直接取得输入类型。当时 96 组协议对照中，9 组在整数别名的查询执行、自定义域或 numeric 精度上与 PostgreSQL 18.6 有差异。`SQL-07` 保持部分实现。[测试报告](test-report.md#input-types-20261128) · [性能报告](performance-report-2026-10-30.md#input-type-cost-20261128)
 
 ## 2026-11-28 · 写入返回列的说明
 

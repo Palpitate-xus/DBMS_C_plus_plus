@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 小数列怎样告诉客户端要保留几位
+
+PostgreSQL 在每个结果列的描述中发送类型及其附加信息，`numeric(5,2)` 的总位数和小数位数都能从中取得。DuckDB 也允许在 `DECIMAL` 中声明这两个数。SQLite 的普通表使用类型亲和性，按声明选取存储类型时忽略类型名括号里的数字。本库依据查询中的实际转换和输出列位置生成这项信息。[PostgreSQL 列说明](https://www.postgresql.org/docs/18/protocol-message-formats.html#PROTOCOL-MESSAGE-FORMATS-ROWDESCRIPTION) · [PostgreSQL 数值类型](https://www.postgresql.org/docs/18/datatype-numeric.html) · [DuckDB 数值类型](https://duckdb.org/docs/2.0/sql/data_types/numeric) · [SQLite 类型](https://sqlite.org/datatype3.html#determination_of_column_affinity)
+
+文本和二进制查询现在能读到同样的精度。混合 `t.*` 和计算列时还存在执行差异。 [测试报告](test-report.md#table-cast-20261128) · [性能报告](performance-report-2026-10-30.md#table-cast-cost-20261128)
+
 ## 2026-11-28 · 查询怎样确定参数和结果类型
 
 PostgreSQL 在准备语句时分析参数类型，选择函数时先查可见候选，再比较参数类型。SQLite 的准备接口将 SQL 编译为可重复执行的语句。本次在本库已有的类型推断过程中减少重复工作。简单参数可直接取得声明类型，表达式含有函数时才需要查函数定义。 [PostgreSQL 准备语句](https://www.postgresql.org/docs/18/sql-prepare.html) · [PostgreSQL 函数选择](https://www.postgresql.org/docs/18/typeconv-func.html) · [SQLite 准备接口](https://www.sqlite.org/c3ref/prepare.html)
 
-96 组查询和写入对照中，本库有 87 组与 PostgreSQL 18.6 一致。磁盘测试中，同一条 24 列整数常量查询，本库约 23 毫秒，PostgreSQL 约 0.26 至 0.28 毫秒。[测试报告](test-report.md#input-types-20261128) · [性能报告](performance-report-2026-10-30.md#input-type-cost-20261128)
+当时的 96 组查询和写入对照中，本库有 87 组与 PostgreSQL 18.6 一致。磁盘测试中，同一条 24 列整数常量查询，本库约 23 毫秒，PostgreSQL 约 0.26 至 0.28 毫秒。[测试报告](test-report.md#input-types-20261128) · [性能报告](performance-report-2026-10-30.md#input-type-cost-20261128)
 
 ## 2026-11-28 · 执行写入前查看返回列
 
