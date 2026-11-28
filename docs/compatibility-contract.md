@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 用 TABLE 作为物化视图的来源
+
+`CREATE MATERIALIZED VIEW … AS TABLE source` 继承查询输出列的名称和类型，可以显式重命名输出列。`TABLE ONLY` 省略继承子表，来源也可以按列排序并限制行数。刷新沿用定义创建时选中的来源模式。设置或撤销 `WITH NO DATA` 时，已有数据及目录中的填充状态一起提交或回滚。查询的行锁子句在物化视图定义中仍待支持。 [测试范围](test-report.md#matview-table-query-20261128)
+
 ## 2026-11-28 · 可以跳过已经存在的物化视图
 
 `CREATE MATERIALIZED VIEW IF NOT EXISTS` 先核对查询引用的表、列及类型。同名关系存在时返回 `42P07` 提示和 `CREATE MATERIALIZED VIEW` 命令结果，不执行查询。已经存在但尚未填充的视图仍需用 `REFRESH MATERIALIZED VIEW` 填充。 [测试范围](test-report.md#matview-ddl-preflight-20261128)

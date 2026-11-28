@@ -6003,6 +6003,32 @@ ParseResult SQLParser::parseCreate(const std::string& sql) {
         auto stmt = parseCreateView(tokens, pos);
         if (auto* mvs = dynamic_cast<CreateViewWithOptionsStmt*>(stmt.get());
             mvs && mvs->options.empty()) {
+            const auto queryTokens = tokenize(mvs->selectSql);
+            if (match(queryTokens, 0, "table")) {
+                size_t nameBegin = 1;
+                if (match(queryTokens, nameBegin, "only")) {
+                    ++nameBegin;
+                    if (match(queryTokens, nameBegin, "(")) ++nameBegin;
+                }
+                if (nameBegin >= queryTokens.size() || !fromAliasIdentifier(queryTokens[nameBegin])) {
+                    r.error = "expected relation name after TABLE";
+                    return r;
+                }
+                size_t sourceEnd = 1;
+                const auto source = parseFromAtom(queryTokens, sourceEnd);
+                const auto tail = sourceEnd < queryTokens.size()
+                    ? toLower(queryTokens[sourceEnd]) : std::string{};
+                if (!source || source->type != FromItem::Type::Table || !source->alias.empty() ||
+                    (!tail.empty() && tail != "order" && tail != "limit" && tail != "offset" &&
+                     tail != "fetch" && tail != "union" && tail != "intersect" && tail != "except" &&
+                     tail != "for")) {
+                    r.error = "invalid TABLE query in CREATE MATERIALIZED VIEW";
+                    return r;
+                }
+                // Use the ordinary query representation for binding, storage and refresh.
+                mvs->selectSql = "SELECT * FROM " + joinParserTokens(queryTokens, 1, queryTokens.size());
+                mvs->query = parseSelect(mvs->selectSql).stmt;
+            }
             mvs->materialized = true;
             mvs->replace = isReplace;
             mvs->command = SqlCommand::CreateMaterializedView;

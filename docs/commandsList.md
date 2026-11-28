@@ -304,11 +304,11 @@ SELECT id, name, email FROM users WHERE status = 1;
 
 ```sql
 CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name [(column_name [, ...])]
-AS SELECT select_list [FROM source] [WHERE condition]
+AS query
 [WITH [NO] DATA];
 ```
 
-物化视图保存查询结果。`REFRESH MATERIALIZED VIEW` 会重新运行定义查询。`IF NOT EXISTS` 会在同名关系存在时跳过创建。
+物化视图保存查询结果。`query` 可以是受支持的 `SELECT`、`TABLE [ONLY] source` 或 `VALUES`。`REFRESH MATERIALIZED VIEW` 会重新运行定义查询。`IF NOT EXISTS` 会在同名关系存在时跳过创建。
 
 ```sql
 CREATE MATERIALIZED VIEW confirmed_order_amounts AS

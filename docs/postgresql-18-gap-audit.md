@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 物化视图支持 TABLE 来源
+
+`CREATE MATERIALIZED VIEW … AS TABLE …` 可直接读取来源表。核对了继承、排序限制、列类型、保存点和重启恢复。普通刷新仅在填充状态发生变化时更新关系目录。`CAT-17` 和 `SQL-11` 保持部分实现。 [测试报告](test-report.md#matview-table-query-20261128) · [性能报告](performance-report-2026-10-30.md#matview-table-query-cost-20261128)
+
 ## 2026-11-28 · 物化视图支持 IF NOT EXISTS
 
 已有同名关系时，可以在核对来源查询后跳过创建。新建和普通刷新在校验列定义之后再为后续写入准备备份。`CAT-17` 和 `SQL-11` 保持部分实现。 [测试报告](test-report.md#matview-ddl-preflight-20261128) · [性能报告](performance-report-2026-10-30.md#matview-ddl-preflight-cost-20261128)

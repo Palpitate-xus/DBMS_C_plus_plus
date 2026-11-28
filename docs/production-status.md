@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 物化视图可以直接保存一张表的查询结果
+
+`CREATE MATERIALIZED VIEW … AS TABLE …` 可以直接保存来源表的查询结果。刷新只在填充状态发生变化时发布对应的关系目录。刷新仍使用整库备份保护写入。 [测试报告](test-report.md#matview-table-query-20261128) · [性能报告](performance-report-2026-10-30.md#matview-table-query-cost-20261128)
+
 ## 2026-11-28 · 已有同名关系时可以跳过物化视图创建
 
 `CREATE MATERIALIZED VIEW IF NOT EXISTS` 可以用于重复运行的 SQL 脚本。已存在同名关系时，返回提示并保留它。建视图和普通刷新先核对定义，再为可能改动文件的操作准备备份。 [测试报告](test-report.md#matview-ddl-preflight-20261128) · [性能报告](performance-report-2026-10-30.md#matview-ddl-preflight-cost-20261128)

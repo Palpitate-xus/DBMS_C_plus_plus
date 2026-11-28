@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 support TABLE sources and avoid redundant catalog writes during materialized view refresh",
+      "gap_ids": ["CAT-17", "SQL-11"],
+      "status": "partial",
+      "evidence": ["src/parser/parser.cpp", "src/commands/DdlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/matview_refresh_protocol_e2e_test.py", "tests/matview_test.cpp", "tests/ddl_rollback_restart_test.cpp"],
+      "verification": [
+        "Compare inherited rows, TABLE ONLY, schema binding, column metadata, invalid syntax, and savepoint rollback against PostgreSQL 18.6.",
+        "Recover both the populated state and committed values after an interrupted WITH NO DATA refresh with old and new binaries on ext4 and tmpfs.",
+        "Count catalog file openings and compare four refresh shapes, including both transitions of the populated state."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 support CREATE MATERIALIZED VIEW IF NOT EXISTS and defer DDL backup until after validation",
       "gap_ids": ["CAT-17", "SQL-11"],
       "status": "partial",

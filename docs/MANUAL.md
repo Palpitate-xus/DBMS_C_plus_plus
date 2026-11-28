@@ -2479,6 +2479,15 @@ REFRESH MATERIALIZED VIEW confirmed_order_amounts;
 
 可写 `CREATE MATERIALIZED VIEW IF NOT EXISTS confirmed_order_amounts AS ...`。如果同名关系已存在，数据库会提示并跳过，保留已有结果。查询中引用的表和列仍需有效。
 
+如果要保存一张表的所有列，可以用 `AS TABLE`。
+
+```sql
+CREATE MATERIALIZED VIEW saved_stock AS TABLE stock;
+REFRESH MATERIALIZED VIEW saved_stock;
+```
+
+有继承表时，`AS TABLE ONLY stock` 只读取 `stock` 自己的数据。也可以在来源表后写 `ORDER BY` 和 `LIMIT`，例如只保存编号最大的十条记录。 [测试范围](test-report.md#matview-table-query-20261128)
+
 定义末尾加 `WITH NO DATA` 可以只建结构，稍后再填充。底表名称按创建时选中的模式保存。刷新失败会保留已保存的结果。分组查询和 `REFRESH MATERIALIZED VIEW CONCURRENTLY` 仍待支持。 [测试范围](test-report.md#matview-projection-20261128)
 
 ---

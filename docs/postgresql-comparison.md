@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 读取整张表和刷新物化视图
+
+PostgreSQL 允许用 `TABLE` 读取表的所有列，普通刷新会将结果写入临时表，再切换物化视图的表文件。SQLite 和 DuckDB 的 `CREATE TABLE AS SELECT` 也能把查询结果写入表。SQLite 的回滚日志保留改动页的旧内容。 [PostgreSQL TABLE 语法](https://www.postgresql.org/docs/18/sql-select.html) · [PostgreSQL 刷新实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/matview.c) · [SQLite 建表](https://www.sqlite.org/lang_createtable.html#as_select_statements) · [SQLite 回滚日志](https://www.sqlite.org/atomiccommit.html) · [DuckDB 建表](https://duckdb.org/docs/stable/sql/statements/create_table)
+
+本项目在创建物化视图时把 `TABLE` 转成等价的 `SELECT` 定义。普通刷新只有在填充状态改变时才保存对应的关系目录。现有清表恢复会将旧文件放回原位置，刷新后还需要处理随后写入的行及索引，因此刷新仍保留整库恢复点。并发刷新仍待支持。 [测试报告](test-report.md#matview-table-query-20261128) · [性能报告](performance-report-2026-10-30.md#matview-table-query-cost-20261128)
+
 ## 2026-11-28 · 跳过已有的物化视图
 
 PostgreSQL 支持 `CREATE MATERIALIZED VIEW IF NOT EXISTS`，同名关系存在时给出提示。SQLite 和 DuckDB 的建表命令也有 `IF NOT EXISTS`。 [PostgreSQL 物化视图](https://www.postgresql.org/docs/18/sql-creatematerializedview.html) · [SQLite 建表](https://www.sqlite.org/lang_createtable.html) · [DuckDB 建表](https://duckdb.org/docs/lts/sql/statements/create_table)

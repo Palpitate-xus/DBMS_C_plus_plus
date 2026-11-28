@@ -165,6 +165,60 @@ def check_projection_queries(runner, client, server):
     expected_payload[1] = ("2", None, "fresh")
     check(payload_select, "SELECT 3", rows=expected_payload, names=payload_names, types=payload_types)
 
+    check('CREATE TABLE matview_input."InputStock" (id int PRIMARY KEY,qty bigint,note varchar(8))',
+          "CREATE TABLE")
+    check('CREATE TABLE matview_other."InputStock" (id int PRIMARY KEY,qty bigint,note varchar(8))',
+          "CREATE TABLE")
+    check('INSERT INTO matview_input."InputStock" VALUES (1,9007199254740993,\'\'),(2,NULL,NULL),(3,-4,\'last\')',
+          "INSERT 0 3")
+    check('INSERT INTO matview_other."InputStock" VALUES (3,23,\'other\')', "INSERT 0 1")
+    check("SET search_path TO matview_input, public", "SET")
+    check('CREATE MATERIALIZED VIEW public.table_snapshot("Code") AS TABLE "InputStock"', "SELECT 3")
+    snapshot = 'SELECT "Code",qty,note FROM public.table_snapshot ORDER BY "Code"'
+    snapshot_names, snapshot_types = ("Code", "qty", "note"), (23, 20, 1043)
+    initial = [("1", "9007199254740993", ""), ("2", None, None), ("3", "-4", "last")]
+    check(snapshot, "SELECT 3", rows=initial, names=snapshot_names, types=snapshot_types)
+    check("SELECT atttypmod FROM pg_attribute WHERE attrelid='public.table_snapshot'::regclass "
+          "AND attname='note'", "SELECT 1", rows=[("12",)], names=("atttypmod",), types=(23,))
+    check('CREATE MATERIALIZED VIEW public.last_stock AS TABLE ONLY matview_input."InputStock" '
+          'ORDER BY id DESC LIMIT 1 WITH NO DATA', "CREATE MATERIALIZED VIEW")
+    last = "SELECT id,qty,note FROM public.last_stock"
+    check(last, state="55000")
+
+    check("SET search_path TO matview_other, public", "SET")
+    check('UPDATE matview_input."InputStock" SET qty=7,note=\'fresh\' WHERE id=3', "UPDATE 1")
+    check("REFRESH MATERIALIZED VIEW public.last_stock", "REFRESH MATERIALIZED VIEW")
+    check(last, "SELECT 1", rows=[("3", "7", "fresh")], names=("id", "qty", "note"), types=snapshot_types)
+    check("REFRESH MATERIALIZED VIEW public.table_snapshot", "REFRESH MATERIALIZED VIEW")
+    initial[-1] = ("3", "7", "fresh")
+    check(snapshot, "SELECT 3", rows=initial, names=snapshot_names, types=snapshot_types)
+
+    check("BEGIN", "BEGIN")
+    check("SAVEPOINT before_empty", "SAVEPOINT")
+    check("REFRESH MATERIALIZED VIEW public.table_snapshot WITH NO DATA", "REFRESH MATERIALIZED VIEW")
+    check(snapshot, state="55000")
+    check("ROLLBACK TO SAVEPOINT before_empty", "ROLLBACK")
+    check("COMMIT", "COMMIT")
+    check(snapshot, "SELECT 3", rows=initial, names=snapshot_names, types=snapshot_types)
+    check("REFRESH MATERIALIZED VIEW public.table_snapshot WITH NO DATA", "REFRESH MATERIALIZED VIEW")
+    check(snapshot, state="55000")
+    check("REFRESH MATERIALIZED VIEW public.table_snapshot WITH DATA", "REFRESH MATERIALIZED VIEW")
+    check(snapshot, "SELECT 3", rows=initial, names=snapshot_names, types=snapshot_types)
+
+    check('CREATE TABLE public.stock_history() INHERITS (matview_input."InputStock")', "CREATE TABLE")
+    check("INSERT INTO public.stock_history VALUES (4,8,'older')", "INSERT 0 1")
+    check('CREATE MATERIALIZED VIEW public.inherited_snapshot AS TABLE matview_input."InputStock" * '
+          'UNION ALL VALUES (5,9,\'extra\')', "SELECT 5")
+    check("SELECT id,qty,note FROM public.inherited_snapshot WHERE id>3 ORDER BY id", "SELECT 2",
+          rows=[("4", "8", "older"), ("5", "9", "extra")], names=("id", "qty", "note"), types=(23,20,1043))
+    check('REFRESH MATERIALIZED VIEW public.last_stock', "REFRESH MATERIALIZED VIEW")
+    check(last, "SELECT 1", rows=[("3", "7", "fresh")], names=("id", "qty", "note"), types=snapshot_types)
+
+    for tail, state in (("ORDER", "42601"), ('"InputStock" alias', "42601"), ('"InputStock" WHERE id=2', "42601"),
+                        ('"InputStock" ORDER BY missing', "42703"), ("missing_input_stock", "42P01")):
+        check(f"CREATE MATERIALIZED VIEW public.invalid_table AS TABLE {tail}", state=state)
+    check("SET search_path TO public", "SET")
+
 
 def main():
     root = Path(__file__).resolve().parent.parent

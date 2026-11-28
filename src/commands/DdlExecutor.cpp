@@ -13665,14 +13665,16 @@ bool DdlExecutor::executeRefreshMaterializedView(
                       << std::endl;
             return true;
         }
-        PgClassRow updated = *relation;
-        updated.relispopulated = stmt->withData;
-        if (!catalog.updateClass(updated.oid, updated) ||
-            !catalog.persistAll()) {
-            std::cout << "ERROR: materialized-view catalog update failed "
-                         "(SQLSTATE 58030)"
-                      << std::endl;
-            return true;
+        if (relation->relispopulated != stmt->withData) {
+            PgClassRow updated = *relation;
+            updated.relispopulated = stmt->withData;
+            if (!catalog.updateClass(updated.oid, updated) ||
+                !(catalog.persistViewRelations(false) || catalog.persistAll())) {
+                std::cout << "ERROR: materialized-view catalog update failed "
+                             "(SQLSTATE 58030)"
+                          << std::endl;
+                return true;
+            }
         }
     } catch (const std::exception& error) {
         std::cout << "ERROR: materialized-view catalog update failed: "
