@@ -24,5 +24,14 @@ int main() {
     assert(type_spelling_detail::scalarIdentity("\"T(4)\"(7)")=="\"T(4)\"");
     assert(ExprHelper::canonicalResultTypeName("\"MixedRank\"")!=ExprHelper::canonicalResultTypeName("\"mixedrank\""));
     assert(selectCommonType({"\"public\".\"MixedRank\"","unknown"},"CASE")=="\"public\".\"MixedRank\"");
+    // Native callers can register new aliases after their first lookup.
+    TypeEntry entry = *TypeRegistry::instance().findType("integer");
+    entry.canonicalName = "quantity";
+    TypeRegistry::instance().registerType(entry);
+    assert(ExprHelper::canonicalResultTypeName("quantity") == "quantity");
+    entry.canonicalName = "itemcount";
+    TypeRegistry::instance().registerType(entry, {"quantity"});
+    assert(ExprHelper::canonicalResultTypeName("quantity") == "itemcount");
+    assert(ExprHelper::canonicalResultTypeName("quantity[][]") == "itemcount[]");
     std::cout<<"[QUOTED TYPE SPELLING] case, escaped quotes, punctuation, arrays, aliases and named common types passed\n";
 }

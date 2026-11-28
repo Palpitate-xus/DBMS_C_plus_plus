@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 常量和参数的类型判断
+
+含多个整数常量的查询在两轮磁盘测试中略有提速。另验证了客户端结果格式、域、类型别名和用新旧版本恢复已提交的参数更新。[测试报告](test-report.md#input-types-20261128) · [性能报告](performance-report-2026-10-30.md#input-type-cost-20261128)
+
 ## 2026-11-28 · 写入前查看结果列
 
 客户端可以在执行前取得批量更新或删除的返回列，即使执行后影响零行也能取得列信息。所测列名、类型、来源及二进制结果已与 PostgreSQL 18.6 逐项比较。 [用法](MANUAL.md#describe-write-results) · [测试报告](test-report.md#returning-describe-20261128) · [性能报告](performance-report-2026-10-30.md#returning-describe-cost-20261128)

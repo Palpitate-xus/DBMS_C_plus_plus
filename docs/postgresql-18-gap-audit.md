@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 减少查询中重复的类型分析
+
+已有声明的简单参数和普通列可以直接取得输入类型。96 组协议对照中，9 组仍在整数别名的查询执行、自定义域或 numeric 精度上与 PostgreSQL 18.6 有差异。`SQL-07` 保持部分实现。[测试报告](test-report.md#input-types-20261128) · [性能报告](performance-report-2026-10-30.md#input-type-cost-20261128)
+
 ## 2026-11-28 · 写入返回列的说明
 
 `UPDATE ... FROM` 和 `DELETE ... USING` 的返回列可在执行前取得。支持本次验证的写入型 `WITH`、SQL `EXECUTE`、星号、别名和标量子查询。每张来源表只整理一次有效列号，保留各输出位置的顺序。部分自定义函数的类型选择、未确定的参数类型和完整的扩展协议仍有差距。DML-05、PROTO-03 和 PROTO-04 保持部分实现。 [用法](MANUAL.md#describe-write-results) · [测试报告](test-report.md#returning-describe-20261128) · [性能报告](performance-report-2026-10-30.md#returning-describe-cost-20261128)

@@ -127,6 +127,12 @@ std::string canonicalTypeName(const std::string& storageType) {
     return t;
 }
 
+bool bareLowercaseTypeName(const std::string& type) {
+    return !type.empty() && std::all_of(type.begin(), type.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    });
+}
+
 std::string protocolTypeName(std::string type) {
     while(!type.empty() && std::isspace(static_cast<unsigned char>(type.back())))type.pop_back();
     bool array=false;
@@ -135,9 +141,13 @@ std::string protocolTypeName(std::string type) {
         while(!type.empty() && std::isspace(static_cast<unsigned char>(type.back())))type.pop_back();
     }
     if(array)return protocolTypeName(type)+"[]";
-    if(const auto geometry=geometric_input_detail::builtinType(type);!geometry.empty())
-        return geometry;
-    type = type_spelling_detail::scalarIdentity(type);
+    // A bare lowercase name is already a scalar identifier. Quoted names,
+    // qualifiers and type modifiers still need SQL spelling analysis.
+    if (!bareLowercaseTypeName(type)) {
+        if (const auto geometry = geometric_input_detail::builtinType(type); !geometry.empty())
+            return geometry;
+        type = type_spelling_detail::scalarIdentity(type);
+    }
     if (type.rfind("interval ", 0) == 0) {
         const auto declaration = SQLParser::parseTypeSpecification(type);
         if (SQLParser::toLower(declaration.typeName) == "interval") return "interval";
@@ -789,11 +799,6 @@ RoutineResultTypes collectRoutineResultTypes(
     // Rebuilding the default registry here can parse their UNKNOWN inputs
     // as unrelated builtin arguments even though preparation must be pure.
     std::optional<ExprEvaluator> fallback;
-    if(!functionEvaluator) {
-        fallback.emplace();fallback->setCurrentDB(currentDB);
-        functionEvaluator=&*fallback;
-    }
-    const auto& evaluator=*functionEvaluator;
     std::optional<ExprEvaluator> builtinCallbackNames;
     std::function<void(const Expr*)> inspect = [&](const Expr* node) {
         if (!node) return;
@@ -802,6 +807,13 @@ RoutineResultTypes collectRoutineResultTypes(
             else if(!literal->typeName.empty() && !legacyNullLiteral(literal))
                 routineTypes.declarations[node]=ExprHelper::declaredTypeInput(literal->typeName,currentDB,functionEngine,datumMetadata);
         } else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(node)) {
+            // Literal, column and parameter types need no function registry.
+            if (!functionEvaluator) {
+                fallback.emplace();
+                fallback->setCurrentDB(currentDB);
+                functionEvaluator = &*fallback;
+            }
+            const auto& evaluator = *functionEvaluator;
             // Child declarations precede the parent signature probe, so a
             // nested generic routine consumes the same caller hints.
             for(const auto& argument:call->args)inspect(argument.get());
@@ -1064,6 +1076,10 @@ bool sameUnquotedIdentifier(char source, char canonical) {
 } // namespace
 
 std::string ExprHelper::canonicalResultTypeName(std::string typeName) {
+    // Bound columns and parameters usually carry their registered canonical
+    // name. Alias overrides and SQL spellings still go through normal lookup.
+    if (bareLowercaseTypeName(typeName) &&
+        TypeRegistry::instance().normalizeTypeName(typeName) == typeName) return typeName;
     const size_t first = typeName.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return {};
     const size_t last = typeName.find_last_not_of(" \t\r\n");
@@ -1951,10 +1967,11 @@ std::string ExprHelper::inferParsedInputType(
     const std::map<std::string, std::string>& typeHints,
     const std::string& currentDB,
     StorageEngine* functionEngine,const ExprEvaluator* functionEvaluator) {
-    // A bound column has no routine or child declarations to resolve.
-    // Keep the same AST inference and protocol type normalization as below.
-    if (const auto* column = dynamic_cast<const ColumnRefExpr*>(expression);
-        column && column->binding) {
+    // Columns use their binding or the caller's hints. Parameters and
+    // untyped literals also carry everything needed for this lookup.
+    const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
+    if (dynamic_cast<const ColumnRefExpr*>(expression) || dynamic_cast<const ParameterExpr*>(expression) ||
+        (literal && literal->typeName.empty())) {
         const std::string type = protocolTypeName(inferAstResultType(expression, typeHints));
         return type.empty() ? "unknown" : type;
     }
