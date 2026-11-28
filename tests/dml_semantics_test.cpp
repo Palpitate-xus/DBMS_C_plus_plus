@@ -293,8 +293,22 @@ static void test_merge_engine() {
     auto* merge = dynamic_cast<dbms::MergeStmt*>(parsed.stmt.get());
     assert(merge && merge->source && merge->source->alias == "src");
     assert(merge->whenClauses.size() == 2);
+    assert((merge->whenClauses[1].insertColumns == std::vector<std::string>{"id", "val"}));
     assert(dynamic_cast<dbms::ColumnRefExpr*>(
-        merge->whenClauses[1].insertCols[0].second.get()));
+        merge->whenClauses[1].insertValues[0].get()));
+
+    const std::string insertBranch = "MERGE INTO target USING source ON false WHEN NOT MATCHED THEN ";
+    auto defaults = parser.parse(insertBranch + "INSERT DEFAULT VALUES");
+    assert(defaults.success);
+    const auto& defaultAction = static_cast<dbms::MergeStmt&>(*defaults.stmt).whenClauses.front();
+    assert(defaultAction.insertDefaultValues && defaultAction.insertColumns.empty() && defaultAction.insertValues.empty());
+    auto overrideInput = parser.parse(insertBranch + "INSERT OVERRIDING USER VALUE VALUES (DEFAULT, 5)");
+    assert(overrideInput.success);
+    const auto& overrideAction = static_cast<dbms::MergeStmt&>(*overrideInput.stmt).whenClauses.front();
+    assert(!overrideAction.insertDefaultValues && overrideAction.insertColumns.empty() &&
+           overrideAction.insertOverride == "user" && overrideAction.insertValues.size() == 2);
+    const auto* defaultInput = dynamic_cast<const dbms::LiteralExpr*>(overrideAction.insertValues.front().get());
+    assert(defaultInput && defaultInput->value == "default");
 
     bool handled = false;
     assert(!dbms::tryDmlBridge(mergeSql, dbms::SqlCommand::Merge, s, handled));

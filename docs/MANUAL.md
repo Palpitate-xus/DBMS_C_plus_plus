@@ -1550,7 +1550,9 @@ WHEN NOT MATCHED THEN INSERT (id, quantity) VALUES (incoming.id, incoming.quanti
 RETURNING inventory_row.id, incoming.quantity;
 ```
 
-每条记录按书写顺序检查 `WHEN`，执行第一条符合条件的分支。支持 `UPDATE`、`INSERT`、`DELETE`、`DO NOTHING` 和返回目标及来源列。插入分支需列出目标列名。 [MERGE 分支测试](test-report.md#merge-values-20261127)
+每条记录按书写顺序检查 `WHEN`，执行第一条符合条件的分支。支持 `UPDATE`、`INSERT`、`DELETE`、`DO NOTHING` 和返回目标及来源列。 [MERGE 分支测试](test-report.md#merge-values-20261127)
+
+插入分支可以省略列名。比如表的前两列是 `id` 和 `quantity`，`INSERT VALUES (s.id)` 会填入 `id`，其余列按表定义补值。可以用 `INSERT (id, quantity) VALUES (s.id, DEFAULT)` 让指定列用默认值，也可以写 `INSERT DEFAULT VALUES` 让整行由表定义补齐。`OVERRIDING SYSTEM VALUE` 可以把指定值写入自动编号列，`OVERRIDING USER VALUE` 让数据库重新编号。 [默认值与身份列测试](test-report.md#merge-insert-actions-20261128)
 
 `USING` 可以直接接普通表、受支持的内连接或交叉连接，也可以接括号中的 `VALUES` 或 `SELECT`。已验证来源查询的筛选、排序、整数行数限制、左连接、只读 `WITH`、对全部筛选行的聚合及 `UNION ALL`。带 `GROUP BY`、`WITH RECURSIVE` 或写入型 `WITH` 的来源查询会报错。`RETURNING` 支持逐个写出来源列，`来源别名.*` 仍待支持。 [来源查询测试](test-report.md#merge-select-20261128)
 

@@ -572,7 +572,7 @@ WHEN MATCHED THEN UPDATE SET column = value [, ...]
 WHEN NOT MATCHED THEN INSERT (column1, ...) VALUES (value1, ...)
 ```
 
-来源可以是普通表、受支持的连接、`VALUES` 或 `SELECT`。可以按顺序写多条 `WHEN`，在第一次满足条件时更新、插入、删除或跳过该行。`RETURNING` 可以取回目标及来源的列。 [用法与限制](MANUAL.md#merge)
+来源可以是普通表、受支持的连接、`VALUES` 或 `SELECT`。可以按顺序写多条 `WHEN`，在第一次满足条件时更新、插入、删除或跳过该行。插入分支可以省略列名、使用 `DEFAULT` 或为整行使用 `INSERT DEFAULT VALUES`。`RETURNING` 可以取回目标及来源的列。 [用法与限制](MANUAL.md#merge)
 
 **示例**
 ```sql

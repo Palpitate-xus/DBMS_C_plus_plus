@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 在合并的插入分支使用默认值
+
+PostgreSQL 省略插入列名时，按表的列顺序匹配提供的值，并为剩余列补值。其 `MERGE` 插入分支支持逐列 `DEFAULT`、整行 `DEFAULT VALUES` 以及两种身份列覆盖选项。SQLite 的普通插入支持 `DEFAULT VALUES`。DuckDB 的普通插入支持按位置或名称填入值，合并还提供按来源行或列名插入的写法。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL INSERT](https://www.postgresql.org/docs/18/sql-insert.html) · [SQLite INSERT](https://www.sqlite.org/lang_insert.html) · [DuckDB INSERT](https://duckdb.org/docs/current/sql/statements/insert) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into)
+
+本项目把缺省列交给现有写入流程计算默认值、自动编号和生成列。每个插入分支保留自己的覆盖方式。 [测试报告](test-report.md#merge-insert-actions-20261128) · [性能报告](performance-report-2026-10-30.md#merge-insert-actions-cost-20261128)
+
 ## 2026-11-28 · 按主键查找需要合并的目标行
 
 PostgreSQL 可以把连接外侧的键传给内侧的索引扫描。用 PostgreSQL 18.6 查看本轮的 `MERGE` 计划，1,024 行目标与一行来源、4,096 行目标与 16 行来源都使用循环连接和目标主键索引。4,096 行目标与 256 行来源选择扫描和哈希连接。SQLite 可以按索引在循环连接内查找行。DuckDB 的连接可以把动态过滤条件传给扫描，在只需找少量行时使用单列索引。 [PostgreSQL 连接计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 连接规划](https://www.sqlite.org/optoverview.html#joins) · [DuckDB 索引扫描](https://duckdb.org/docs/current/guides/performance/indexing)

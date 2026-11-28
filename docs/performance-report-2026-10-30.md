@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-insert-actions-cost-20261128"></a>
+## 2026-11-28 · 合并时使用插入默认值
+
+前一版 `89301f9e`、新版和 PostgreSQL 18.6 在独立的 tmpfs 实例上对照。两版本地程序以 GCC 13.3、C++17 `-O2` 构建。客户端和服务端固定在 Xeon E5-2678 v3 的逻辑处理器 16。本地关闭 `auto_analyze`，PostgreSQL 关闭 `autovacuum`，并保持 `fsync=on` 和 `synchronous_commit=on`。预热一轮后轮换实例顺序测八轮，从发送命令计时到收到 ReadyForQuery。
+
+目标是 `dest(id int PRIMARY KEY,qty int DEFAULT 7,label text DEFAULT 'restock')`，预填 `T` 行 `(100001+i,-1,'seed')`，`i=0..T-1`，再执行 `ANALYZE`。每轮来源为互不重叠的 `S` 个正整数 `(r*S+1)..((r+1)*S)`，`r=0..8`，用括号中的 `VALUES` 给出。命令按 `t.id=s.k` 匹配，并执行 `WHEN NOT MATCHED THEN INSERT (id,qty,label) VALUES (s.k,7,'restock') RETURNING t.id,t.qty,t.label`。简写对照替换为 `INSERT VALUES (s.k)`。
+
+整行默认值组给 `id` 增加 `GENERATED ALWAYS AS IDENTITY`，预填时用 `OVERRIDING SYSTEM VALUE` 写入相同的编号，来源使用同样一组整数的负值。前一版和显式对照使用 `INSERT (qty,label) VALUES (7,'restock')`，简写使用 `INSERT DEFAULT VALUES`。每轮检查返回的每行及影响行数，最后核对目标表所有记录。
+
+| 初始目标行 / 插入行与写法 | 前一版显式值 | 新版显式值 | 新版默认值 | PostgreSQL 显式值 | PostgreSQL 默认值 |
+|---|---:|---:|---:|---:|---:|
+| 64 / 8，省略后续列 | 5.652 / 6.200 / 6.453 | 5.614 / 5.894 / 6.270 | 6.261 / 6.507 / 7.112 | 0.349 / 0.370 / 0.388 | 0.338 / 0.366 / 0.404 |
+| 1,024 / 64，省略后续列 | 29.097 / 30.293 / 30.597 | 29.698 / 30.223 / 30.903 | 34.948 / 35.564 / 36.775 | 1.298 / 1.337 / 1.503 | 1.176 / 1.238 / 1.420 |
+| 1,024 / 128，省略后续列 | 51.245 / 52.926 / 56.595 | 51.040 / 53.320 / 57.183 | 62.993 / 65.238 / 67.883 | 1.679 / 1.889 / 1.999 | 1.621 / 1.780 / 1.880 |
+| 1,024 / 16，整行默认值 | 12.286 / 12.886 / 14.061 | 12.393 / 13.122 / 13.395 | 13.721 / 14.372 / 15.291 | 0.546 / 0.636 / 0.849 | 0.544 / 0.664 / 0.725 |
+
+单位为毫秒，依次是最快、中位数和最慢。新版显式值与前一版的四组样本均有重叠。新版使用默认值的中位耗时比新版显式写清相同的值高约 10% 至 22%。在 1,024 行初始目标、128 行插入的默认值组中，新版中位耗时约为 PostgreSQL 的 37 倍。 [功能与恢复测试](test-report.md#merge-insert-actions-20261128)
+
 <a id="merge-primary-key-cost-20261128"></a>
 ## 2026-11-28 · 按主键查找需要合并的目标行
 

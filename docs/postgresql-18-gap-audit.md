@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · MERGE 的插入分支可使用默认值
+
+可省略列名、写单列 `DEFAULT`、使用整行 `INSERT DEFAULT VALUES`，也可为各个插入分支分别指定覆盖身份列的方式。`UPDATE SET column=DEFAULT`、更广的赋值表达式和完整并发规则仍有缺口。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-insert-actions-20261128) · [性能报告](performance-report-2026-10-30.md#merge-insert-actions-cost-20261128)
+
 ## 2026-11-28 · MERGE 可按主键查找目标行
 
 匹配条件以单列整数主键的等值比较开头时，`MERGE` 可以用来源键读取候选行并继续检查完整条件。`BY SOURCE`、旧快照、事务内已有写入、串行化隔离和适用的目标行级策略沿用扫描。查询支持范围、并发变化时的完整匹配规则和通用连接成本选择仍有缺口。`DML-04` 保持部分实现。 [测试报告](test-report.md#merge-primary-key-20261128) · [性能报告](performance-report-2026-10-30.md#merge-primary-key-cost-20261128)

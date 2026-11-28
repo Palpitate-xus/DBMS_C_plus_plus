@@ -2686,11 +2686,11 @@ bool evaluateStructuredSqlExpression(
         validateAssignmentInput({oidAssignmentColumn, "oid"}, expression, input);
         result = coerceEvaluatedAssignment(std::move(result), "oid", currentDB);
     }
-    if (result.isUnknown() || result.typeName == "unknown") return false;
     if (result.isNull) {
         value = std::nullopt;
         return true;
     }
+    if (result.isUnknown() || result.typeName == "unknown") return false;
     std::string evaluated = stored_regtype_detail::storageText(result);
     if (result.typeName == "boolean") {
         if (evaluated == "t") evaluated = "1";
@@ -5655,6 +5655,11 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     std::vector<const MergeStmt::WhenClause*> matchedClauses;
     std::vector<const MergeStmt::WhenClause*> byTargetClauses;
     std::vector<const MergeStmt::WhenClause*> bySourceClauses;
+    struct InsertAction {
+        std::vector<const Column*> columns;
+        StorageEngine::IdentityOverride identityOverride = StorageEngine::IdentityOverride::None;
+    };
+    std::map<const MergeStmt::WhenClause*, InsertAction> insertActions;
     const std::vector<StructuredSourceRelation> noSources;
     std::set<std::string> updateColumns;
     std::set<std::string> insertColumns;
@@ -5718,19 +5723,36 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                 updateColumns.insert(column);
             }
         } else if (action == "insert") {
-            if (clause.insertCols.empty()) {
-                return unsupported(
-                    "INSERT action requires an explicit column/value list");
-            }
-            std::set<std::string> clauseColumns;
-            for (const auto& [rawColumn, expression] : clause.insertCols) {
-                const std::string column = identifier(rawColumn);
-                if (column.empty() || !clauseColumns.insert(column).second ||
-                    !findTableColumn(targetSchema, column) || !expression ||
-                    isDefaultValue(expression)) {
-                    return unsupported(
-                        "INSERT action contains duplicate/invalid columns or DEFAULT");
+            auto& insert = insertActions[&clause];
+            if (clause.insertDefaultValues) continue;
+            if (clause.insertOverride == "system")
+                insert.identityOverride = StorageEngine::IdentityOverride::System;
+            else if (clause.insertOverride == "user")
+                insert.identityOverride = StorageEngine::IdentityOverride::User;
+            insert.columns.reserve(clause.insertValues.size());
+            if (clause.insertColumns.empty()) {
+                if (clause.insertValues.size() > targetSchema.len())
+                    throw DbError("42601", "MERGE INSERT has more expressions than target columns");
+                for (size_t i = 0; i < clause.insertValues.size(); ++i)
+                    insert.columns.push_back(&targetSchema.cols[i]);
+            } else {
+                std::set<std::string> clauseColumns;
+                for (const auto& rawName : clause.insertColumns) {
+                    const auto name = identifier(rawName);
+                    if (!clauseColumns.insert(name).second)
+                        throw DbError("42701", "column \"" + name + "\" specified more than once");
+                    const auto found = std::find_if(targetSchema.cols.begin(), targetSchema.cols.end(),
+                        [&](const Column& candidate) { return candidate.dataName == name; });
+                    if (found == targetSchema.cols.end())
+                        throw DbError("42703", "column \"" + name + "\" of relation \"" + requestedTarget + "\" does not exist");
+                    insert.columns.push_back(&*found);
                 }
+            }
+            for (size_t i = 0; i < insert.columns.size(); ++i) {
+                const auto* column = insert.columns[i];
+                insertColumns.insert(column->dataName);
+                const auto& expression = clause.insertValues[i];
+                if (isDefaultValue(expression)) continue;
                 ExprEvaluator evaluator;
                 if (!validateStructuredExpression(
                         expression.get(), noTargetSchema, "", sources,
@@ -5738,7 +5760,20 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                     return unsupported(
                         "INSERT expression references an unavailable relation or expression");
                 }
-                insertColumns.insert(column);
+                const auto* literal = dynamic_cast<const LiteralExpr*>(expression.get());
+                if (column->identityKind && assignment_input_detail::unknownLiteral(literal) &&
+                    !literal->value.empty() && literal->value.front() == '\'' &&
+                    ExprHelper::inferParsedInputType(literal) == "unknown") {
+                    // Convert the actual input literal during analysis even
+                    // if the action later replaces the supplied identity.
+                    CastExpr input;
+                    input.typeName = column->dataType;
+                    input.operand = std::make_unique<LiteralExpr>(*literal);
+                    (void)evaluator.eval(&input, RowContext{});
+                }
+                if (!column->generatedExpr.empty() || (column->identityKind == 'a' &&
+                    insert.identityOverride == StorageEngine::IdentityOverride::None))
+                    throw DbError("428C9", "cannot insert a non-DEFAULT value into column \"" + column->dataName + "\"");
             }
         } else if (action == "delete") {
             needsDelete = true;
@@ -5764,12 +5799,12 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             return true;
         }
     }
-    if (!insertColumns.empty()) {
+    if (!insertActions.empty()) {
         const std::vector<std::string> columns(insertColumns.begin(),
                                                 insertColumns.end());
         if (!checkInsertTablePermission(s, requestedTarget) ||
-            !checkInsertColumns(s, requestedTarget, columns)) {
-            return true;
+            (!columns.empty() && !checkInsertColumns(s, requestedTarget, columns))) {
+            throw DbError("42501", "permission denied for INSERT on table " + requestedTarget);
         }
     }
     if (needsDelete &&
@@ -5905,7 +5940,11 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
 
     std::map<std::string, SqlRow> pendingUpdates;
     std::set<std::string> pendingDeletes;
-    std::vector<SqlRow> pendingInserts;
+    struct PendingInsert {
+        SqlRow values;
+        StorageEngine::IdentityOverride identityOverride;
+    };
+    std::vector<PendingInsert> pendingInserts;
     std::vector<bool> targetModified(targetRows.size(), false);
     std::map<std::string,ReturningSourceCellsPtr> returningSources;
     std::map<std::string,std::vector<size_t>> returningPositions;
@@ -5993,10 +6032,15 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                                               sourceRows[sourceIndex],false);
             if (evaluationFailed) break;
             if (!clause || lower(clause->action) == "do nothing") continue;
-            SqlRow values;
-            for (const auto& [rawColumn, expression] : clause->insertCols) {
-                const auto column = identifier(rawColumn);
-                const auto oidTarget = columnAssignmentType(targetSchema, column) == "oid" ? column : std::string{};
+            const auto& action = insertActions.at(clause);
+            PendingInsert pending{{}, action.identityOverride};
+            for (size_t i = 0; i < action.columns.size(); ++i) {
+                const auto& column = *action.columns[i];
+                const auto& expression = clause->insertValues[i];
+                if (isDefaultValue(expression) || (column.identityKind &&
+                    action.identityOverride == StorageEngine::IdentityOverride::User)) continue;
+                const auto oidTarget = columnAssignmentType(targetSchema, column.dataName) == "oid"
+                    ? column.dataName : std::string{};
                 SqlCell value;
                 if (!evaluateStructuredSqlExpression(
                         expression.get(), emptyTarget, noTargetSchema, "",
@@ -6004,10 +6048,10 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                     evaluationFailed = true;
                     break;
                 }
-                values[column] = std::move(value);
+                pending.values[column.dataName] = std::move(value);
             }
             if (evaluationFailed) break;
-            pendingInserts.push_back(std::move(values));
+            pendingInserts.push_back(std::move(pending));
             if(returningSourceBindings)insertSources.push_back(
                 mergeReturningSourceCells(*returningSourceBindings,&sourcePositions[sourceIndex],*returningStore,sources));
             continue;
@@ -6091,10 +6135,10 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     }
 
     StorageEngine::InsertBatchSchema batchSchema;
-    for (const auto& values : pendingInserts) {
+    for (const auto& pending : pendingInserts) {
         const DBStatus status = g_engine.insertRow(
-            s.currentDB, targetTable, values, &insertedRows,
-            StorageEngine::IdentityOverride::None, insertVirtualRows.output(), true,
+            s.currentDB, targetTable, pending.values, &insertedRows,
+            pending.identityOverride, insertVirtualRows.output(), true,
             nullptr, nullptr, nullptr, nullptr, &batchSchema);
         if (status != DBStatus::OK) return mutationFailure("INSERT", status);
     }
@@ -8533,7 +8577,7 @@ void notePreparedTemporaryObjectAccess(const std::string& sql, Session& session)
             for (const auto& branch : merge->whenClauses) {
                 visitExpression(branch.condition.get(), ctes);
                 for (const auto& assignment : branch.updateSet) visitExpression(assignment.second.get(), ctes);
-                for (const auto& value : branch.insertCols) visitExpression(value.second.get(), ctes);
+                for (const auto& value : branch.insertValues) visitExpression(value.get(), ctes);
             }
             for (const auto& item : merge->returning) visitExpression(item.expr.get(), ctes);
         }

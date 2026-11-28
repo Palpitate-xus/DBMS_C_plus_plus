@@ -5694,66 +5694,65 @@ ParseResult SQLParser::parseMerge(const std::string& sql) {
         } else if (pos < tokens.size() && toLower(tokens[pos]) == "insert") {
             wc.action = "INSERT";
             ++pos;
-            // This executor intentionally requires an explicit target column
-            // list.  Omitted-column and DEFAULT VALUES forms remain outside
-            // its capability boundary and are rejected before execution.
-            if (pos >= tokens.size() || tokens[pos] != "(") {
-                return fail("MERGE INSERT requires an explicit column list");
-            }
-            ++pos;
-            std::vector<std::string> columns;
-            while (pos < tokens.size() && tokens[pos] != ")") {
-                if (tokens[pos] == ",") {
-                    return fail("MERGE INSERT column name is missing");
-                }
-                columns.push_back(tokens[pos++]);
-                if (pos < tokens.size() && tokens[pos] == ",") {
-                    ++pos;
-                    if (pos < tokens.size() && tokens[pos] == ")") {
+            if (pos < tokens.size() && tokens[pos] == "(") {
+                ++pos;
+                while (pos < tokens.size() && tokens[pos] != ")") {
+                    if (tokens[pos] == ",") {
                         return fail("MERGE INSERT column name is missing");
                     }
-                } else if (pos < tokens.size() && tokens[pos] != ")") {
+                    wc.insertColumns.push_back(tokens[pos++]);
+                    if (pos < tokens.size() && tokens[pos] == ",") {
+                        ++pos;
+                        if (pos < tokens.size() && tokens[pos] == ")") {
+                            return fail("MERGE INSERT column name is missing");
+                        }
+                    } else if (pos < tokens.size() && tokens[pos] != ")") {
+                        return fail("MERGE INSERT column list is malformed");
+                    }
+                }
+                if (wc.insertColumns.empty() || pos >= tokens.size() || tokens[pos] != ")") {
                     return fail("MERGE INSERT column list is malformed");
                 }
+                ++pos;
             }
-            if (columns.empty() || pos >= tokens.size() || tokens[pos] != ")") {
-                return fail("MERGE INSERT column list is malformed");
+            if (pos < tokens.size() && toLower(tokens[pos]) == "overriding") {
+                ++pos;
+                if (pos + 1 >= tokens.size()) return fail("OVERRIDING requires SYSTEM VALUE or USER VALUE");
+                wc.insertOverride = toLower(tokens[pos++]);
+                if ((wc.insertOverride != "system" && wc.insertOverride != "user") ||
+                    toLower(tokens[pos++]) != "value")
+                    return fail("OVERRIDING requires SYSTEM VALUE or USER VALUE");
             }
-            ++pos;
-            if (pos >= tokens.size() || toLower(tokens[pos]) != "values") {
-                return fail("MERGE INSERT requires VALUES");
-            }
-            ++pos;
-            if (pos >= tokens.size() || tokens[pos] != "(") {
-                return fail("MERGE INSERT VALUES requires a parenthesized list");
-            }
-            ++pos;
-            std::vector<ExprPtr> values;
-            while (pos < tokens.size() && tokens[pos] != ")") {
-                const size_t expressionStart = pos;
-                auto expression = parseSimpleExpr(tokens, pos);
-                if (!expression || pos == expressionStart) {
-                    return fail("MERGE INSERT value expression is missing");
-                }
-                values.push_back(std::move(expression));
-                if (pos < tokens.size() && tokens[pos] == ",") {
-                    ++pos;
-                    if (pos < tokens.size() && tokens[pos] == ")") {
+            if (pos + 1 < tokens.size() && toLower(tokens[pos]) == "default" &&
+                toLower(tokens[pos + 1]) == "values") {
+                if (!wc.insertColumns.empty() || !wc.insertOverride.empty())
+                    return fail("MERGE INSERT DEFAULT VALUES cannot specify columns or OVERRIDING");
+                wc.insertDefaultValues = true;
+                pos += 2;
+            } else {
+                if (pos >= tokens.size() || toLower(tokens[pos++]) != "values")
+                    return fail("MERGE INSERT requires VALUES or DEFAULT VALUES");
+                if (pos >= tokens.size() || tokens[pos++] != "(")
+                    return fail("MERGE INSERT VALUES requires a parenthesized list");
+                while (true) {
+                    if (pos >= tokens.size() || tokens[pos] == ")" || tokens[pos] == ",")
                         return fail("MERGE INSERT value expression is missing");
+                    if (toLower(tokens[pos]) == "default") {
+                        auto value = std::make_unique<LiteralExpr>();
+                        value->value = "default";
+                        wc.insertValues.push_back(std::move(value));
+                        ++pos;
+                    } else {
+                        auto expression = parseSimpleExpr(tokens, pos);
+                        if (!expression) return fail("MERGE INSERT value expression is missing");
+                        wc.insertValues.push_back(std::move(expression));
                     }
-                } else if (pos < tokens.size() && tokens[pos] != ")") {
-                    return fail("MERGE INSERT VALUES list is malformed");
+                    if (pos >= tokens.size()) return fail("MERGE INSERT VALUES list is malformed");
+                    if (tokens[pos] == ")") { ++pos; break; }
+                    if (tokens[pos++] != ",") return fail("MERGE INSERT VALUES list is malformed");
                 }
-            }
-            if (pos >= tokens.size() || tokens[pos] != ")") {
-                return fail("MERGE INSERT VALUES list is malformed");
-            }
-            ++pos;
-            if (columns.size() != values.size()) {
-                return fail("MERGE INSERT has more target columns than expressions");
-            }
-            for (size_t i = 0; i < columns.size(); ++i) {
-                wc.insertCols.emplace_back(columns[i], std::move(values[i]));
+                if (!wc.insertColumns.empty() && wc.insertColumns.size() != wc.insertValues.size())
+                    return fail("MERGE INSERT expression count does not match target columns");
             }
         } else if (pos < tokens.size() && toLower(tokens[pos]) == "delete") {
             wc.action = "DELETE";

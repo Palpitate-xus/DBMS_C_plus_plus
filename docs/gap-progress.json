@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 support default values and identity overrides in MERGE INSERT actions",
+      "gap_ids": ["DML-04"],
+      "status": "partial",
+      "evidence": ["src/parser/parser.cpp", "src/parser/ast.h", "src/commands/DmlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/dml_semantics_test.cpp", "tests/identity_semantics_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Compare implicit column lists, DEFAULT, DEFAULT VALUES and per-action identity overrides with PostgreSQL 18.6.",
+        "Check binary parameters, restricted INSERT grants, failed constraints, savepoint rollback, and restart with both the new and previous binaries.",
+        "Time equivalent explicit and default-backed writes and verify returned and persisted row values."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 use signed integer primary keys for sparse MERGE targets",
       "gap_ids": ["DML-04"],
       "status": "partial",

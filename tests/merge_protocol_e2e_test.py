@@ -388,6 +388,106 @@ def check_primary_key_targets(runner, client, sock, *, reference=False):
           names=("id", "qty"), types=(20, 23), tag="SELECT 5")
 
 
+def check_insert_actions(runner, client, sock):
+    check = checked_queries(runner, client, sock)
+    table = "merge_default_target"
+    check(f"CREATE TABLE {table}(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "
+          "qty int DEFAULT 7 CHECK(qty>0), label text DEFAULT 'restock', "
+          "twice int GENERATED ALWAYS AS (qty*2) STORED)", tag="CREATE TABLE")
+    check("CREATE SEQUENCE merge_default_unused", tag="CREATE SEQUENCE")
+    fields = dict(names=("id", "qty", "label", "twice"), types=(20, 23, 25, 23))
+    prefix = f"MERGE INTO {table} AS t USING (VALUES (1)) AS s(k) ON false WHEN NOT MATCHED THEN "
+    returning = " RETURNING t.id,t.qty,t.label,t.twice"
+    check(prefix + "INSERT VALUES (DEFAULT,11)" + returning,
+          rows=[("1", "11", "restock", "22")], tag="MERGE 1", **fields)
+    check(prefix + "INSERT (label,qty) VALUES (NULL,DEFAULT)" + returning,
+          rows=[("2", "7", None, "14")], tag="MERGE 1", **fields)
+    check(prefix + "INSERT DEFAULT VALUES" + returning,
+          rows=[("3", "7", "restock", "14")], tag="MERGE 1", **fields)
+    check(f"MERGE INTO {table} AS t USING (VALUES (50,4,true),(900,5,false)) AS s(k,v,explicit_id) ON false "
+          "WHEN NOT MATCHED AND s.explicit_id THEN INSERT OVERRIDING SYSTEM VALUE VALUES (s.k,s.v,DEFAULT,DEFAULT) "
+          "WHEN NOT MATCHED THEN INSERT (id,qty) OVERRIDING USER VALUE "
+          "VALUES (s.k+nextval('merge_default_unused'),s.v)" + returning,
+          rows=[("50", "4", "restock", "8"), ("4", "5", "restock", "10")], tag="MERGE 2", **fields)
+    check("SELECT nextval('merge_default_unused') AS n", rows=[("1",)], names=("n",), types=(20,), tag="SELECT 1")
+
+    for clause, state in (
+        ("INSERT VALUES (10)", "428C9"),
+        ("INSERT (twice) VALUES (10)", "428C9"),
+        ("INSERT (qty,qty) VALUES (1,2)", "42701"),
+        ("INSERT (missing) VALUES (1)", "42703"),
+        ("INSERT (qty,label) VALUES (1)", "42601"),
+        ("INSERT VALUES (DEFAULT,DEFAULT,DEFAULT,DEFAULT,DEFAULT)", "42601"),
+        ("INSERT VALUES ()", "42601"),
+        ("INSERT () VALUES (1)", "42601"),
+        ("INSERT (qty) DEFAULT VALUES", "42601"),
+        ("INSERT OVERRIDING USER VALUE DEFAULT VALUES", "42601"),
+        ("INSERT (qty) OVERRIDING USER VALUES (1)", "42601"),
+        ("INSERT (qty) VALUES (1),(2)", "42601"),
+        ("INSERT OVERRIDING USER VALUE VALUES ('bad')", "22P02"),
+    ):
+        check(prefix + clause, state=state)
+    check(prefix.replace("ON false", "ON true") + "INSERT (id) VALUES (1)", state="428C9")
+    check("CREATE TABLE merge_default_check(n int DEFAULT 0 CHECK(n>0))", tag="CREATE TABLE")
+    check(prefix.replace(table, "merge_default_check") + "INSERT DEFAULT VALUES", state="23514")
+    check(prefix.replace(table, "merge_default_check") + "INSERT (n,n) VALUES (1,2)", state="42701")
+
+    check("BEGIN", tag="BEGIN", ready=b"T")
+    check("SAVEPOINT merge_default_save", tag="SAVEPOINT", ready=b"T")
+    check(f"MERGE INTO {table} AS t USING (VALUES (1,1,42),(60,60,25),(61,50,7)) AS s(k,dest,v) ON t.id=s.k "
+          "WHEN MATCHED THEN UPDATE SET qty=s.v "
+          "WHEN NOT MATCHED THEN INSERT OVERRIDING SYSTEM VALUE VALUES (s.dest,s.v)", state="23505", ready=b"E")
+    check("ROLLBACK TO SAVEPOINT merge_default_save", tag="ROLLBACK", ready=b"T")
+    check("COMMIT", tag="COMMIT")
+    check(f"SELECT id,qty,label,twice FROM {table} ORDER BY id", tag="SELECT 5", **fields,
+          rows=[("1", "11", "restock", "22"), ("2", "7", None, "14"), ("3", "7", "restock", "14"),
+                ("4", "5", "restock", "10"), ("50", "4", "restock", "8")])
+
+    statement = prefix + "INSERT VALUES (DEFAULT,$1::int) RETURNING t.id,t.qty"
+    name = b"merge_default_binary\0"
+    sync = client.typed(b"S")
+    parameter_types = struct.pack("!HI", 1, 23)
+    parse = client.typed(b"P", name + statement.encode() + b"\0" + parameter_types)
+    sock.sendall(parse + client.typed(b"D", b"S" + name) + sync)
+    described = client.read_until_ready(sock)
+    assert [kind for kind, _ in described] == [b"1", b"t", b"T", b"Z"], described
+    assert described[1][1] == parameter_types, described
+    oid = int(client.data_row_values(client.simple_query(sock, f"SELECT '{table}'::regclass::oid"))[0][0])
+    assert client.row_description_fields(described) == [
+        (b"id", oid, 1, 20, 8, -1, 0), (b"qty", oid, 2, 23, 4, -1, 0)], described
+    arguments = struct.pack("!HHHiiHH", 1, 1, 1, 4, 21, 1, 1)
+    sock.sendall(client.typed(b"B", b"\0" + name + arguments) + client.typed(b"D", b"P\0") +
+                 client.typed(b"E", b"\0" + bytes(4)) + sync)
+    executed = client.read_until_ready(sock)
+    assert [kind for kind, _ in executed] == [b"2", b"T", b"D", b"C", b"Z"], executed
+    assert client.row_description_fields(executed) == [
+        (b"id", oid, 1, 20, 8, -1, 1), (b"qty", oid, 2, 23, 4, -1, 1)], executed
+    assert client.data_row_values(executed) == [[struct.pack("!q", 5), struct.pack("!i", 21)]], executed
+    assert executed[-2:] == [(b"C", b"MERGE 1\0"), (b"Z", b"I")], executed
+
+    check("CREATE ROLE merge_default_reader", tag="CREATE ROLE")
+    check(f"GRANT SELECT ON {table} TO merge_default_reader", tag="GRANT")
+    check("SET ROLE merge_default_reader", tag="SET")
+    check(prefix.replace("ON false", "ON true") + "INSERT DEFAULT VALUES", state="42501")
+    check("RESET ROLE", tag="RESET")
+    check(f"GRANT INSERT(qty) ON {table} TO merge_default_reader", tag="GRANT")
+    check("SET ROLE merge_default_reader", tag="SET")
+    check(prefix + "INSERT DEFAULT VALUES" + returning,
+          rows=[("6", "7", "restock", "14")], tag="MERGE 1", **fields)
+    check(prefix + "INSERT (qty) VALUES (8)" + returning,
+          rows=[("7", "8", "restock", "16")], tag="MERGE 1", **fields)
+    check(prefix + "INSERT VALUES (DEFAULT,9)", state="42501")
+    check("RESET ROLE", tag="RESET")
+
+    check("CREATE TABLE merge_default_by_default(id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, n int DEFAULT 4)",
+          tag="CREATE TABLE")
+    other = prefix.replace(table, "merge_default_by_default")
+    check(other + "INSERT VALUES (20)", tag="MERGE 1")
+    check(other + "INSERT OVERRIDING USER VALUE VALUES (30)", tag="MERGE 1")
+    check("SELECT id,n FROM merge_default_by_default ORDER BY id", names=("id", "n"), types=(23, 23), tag="SELECT 2",
+          rows=[("1", "4"), ("20", "4")])
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -536,6 +636,7 @@ def main():
         check_select_source(runner, client, sock)
         check_select_source_rejections(runner, client, sock)
         check_primary_key_targets(runner, client, sock)
+        check_insert_actions(runner, client, sock)
         print("[MERGE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

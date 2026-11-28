@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并的插入分支可使用默认值
+
+省略列名时，按目标表的列顺序匹配提供的值。`DEFAULT` 和省略的列按表定义补值，`INSERT DEFAULT VALUES` 为整行补值。每个分支可以单独指定身份列覆盖选项。显式 `NULL` 保留空值。权限在语句开始时检查，包括最终未执行的插入分支。 [用法](MANUAL.md#merge) · [测试范围](test-report.md#merge-insert-actions-20261128)
+
 ## 2026-11-28 · 合并遵循自动统计设置
 
 `MERGE` 与普通写入共用 `auto_analyze` 和 `auto_analyze_threshold`。达到阈值后，统计更新读取提交后的数据。普通提交和 `COMMIT PREPARED` 都会计入变动，回滚及撤销到保存点会舍弃对应变动。关闭自动分析时，可以执行显式 `ANALYZE`。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-auto-analyze-20261128)
