@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 写入前查看结果列
+
+客户端可以在执行前取得批量更新或删除的返回列，即使执行后影响零行也能取得列信息。所测列名、类型、来源及二进制结果已与 PostgreSQL 18.6 逐项比较。 [用法](MANUAL.md#describe-write-results) · [测试报告](test-report.md#returning-describe-20261128) · [性能报告](performance-report-2026-10-30.md#returning-describe-cost-20261128)
+
 ## 2026-11-28 · 直接按修正清单里的编号找订单
 
 带来源表的更新和删除可以用清单中的完整复合主键定位订单，保留重复修正、额外条件及等待行锁后的检查。当前快照、来源数据或内存预算不适合这种查找时，仍使用原来的连接。 [用法](MANUAL.md#write-by-primary-key) · [测试报告](test-report.md#joined-source-key-20261128) · [性能报告](performance-report-2026-10-30.md#joined-source-key-cost-20261128)

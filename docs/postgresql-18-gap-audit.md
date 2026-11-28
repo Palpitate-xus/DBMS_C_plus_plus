@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 写入返回列的说明
+
+`UPDATE ... FROM` 和 `DELETE ... USING` 的返回列可在执行前取得。支持本次验证的写入型 `WITH`、SQL `EXECUTE`、星号、别名和标量子查询。每张来源表只整理一次有效列号，保留各输出位置的顺序。部分自定义函数的类型选择、未确定的参数类型和完整的扩展协议仍有差距。DML-05、PROTO-03 和 PROTO-04 保持部分实现。 [用法](MANUAL.md#describe-write-results) · [测试报告](test-report.md#returning-describe-20261128) · [性能报告](performance-report-2026-10-30.md#returning-describe-cost-20261128)
+
 ## 2026-11-28 · 参考其他表写入时，可从来源记录取得复合主键
 
 当条件能确定目标的完整复合主键时，更新和删除可以用来源键查索引并保留每条修正的原始位置。来源中有 NULL、使用其他排序规则、事务快照不适用或超出内存预算时，有逐行检查路径。`DML-03` 保持部分实现，部分键和任意表达式连接仍有差距。 [测试报告](test-report.md#joined-source-key-20261128) · [性能报告](performance-report-2026-10-30.md#joined-source-key-cost-20261128)

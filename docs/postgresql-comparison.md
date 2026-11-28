@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 执行写入前查看返回列
+
+PostgreSQL 的语句描述会给出参数与结果列，绑定后的描述会给出客户端选择的结果格式。SQLite 的 `sqlite3_column_count` 和 DuckDB 的 C 接口也允许程序从已准备的语句取得结果列信息。 [PostgreSQL 扩展查询协议](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY) · [SQLite 列数](https://www.sqlite.org/c3ref/column_count.html) · [DuckDB 已准备语句](https://duckdb.org/docs/api/c/prepared)
+
+在 16 组对照中，本项目与 PostgreSQL 18.6 对带来源表、带写入子句、带子查询和零行结果的写入给出相同的受测列信息与二进制结果。关系编号按各自数据库的实际对象核对。在已绑定和实际执行之间切换搜索路径仍有差异。 [用法](MANUAL.md#describe-write-results) · [测试报告](test-report.md#returning-describe-20261128) · [性能报告](performance-report-2026-10-30.md#returning-describe-cost-20261128)
+
 ## 2026-11-28 · 按修正清单里的店铺和编号找订单
 
 给 2,048 笔订单和八条修正收集统计信息后，PostgreSQL 18.6 的实测更新使用归并连接，订单主键索引提供了 513 行，排序后的八条修正与其中一笔匹配。SQLite 3.51.1 的同一条更新先扫描八条修正，再用店铺和编号查订单的复合主键。DuckDB 的优化器也用统计信息估算连接两侧的行数，选择连接顺序。 [PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html#joins) · [DuckDB 连接优化](https://duckdb.org/docs/preview/guides/performance/join_operations)

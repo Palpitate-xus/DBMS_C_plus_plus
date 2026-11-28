@@ -44132,30 +44132,33 @@ QueryRowDescriptor StorageEngine::prepareReturningDeclaration(const std::string&
     return withQueryBindingMetadata(dbname,sql,false,{},
         [&](const QueryBindingMetadata& metadata,const auto& snapshot) {
             auto declared=dbms::prepareReturningDeclaration(sql,bindings,metadata);
-            if(origins) {
+            if (origins) {
                 std::vector<QueryReturningOrigin> output(declared.output.size());
-                for(size_t i=0;i<declared.sources.size();++i) {
-                    const auto& source=declared.sources[i];
-                    if(!source.available || !snapshot)continue;
-                    Oid namespaceOid=INVALID_OID,relationOid=INVALID_OID;
-                    for(const auto& name:snapshot->namespaces)
-                        if(name.nspname==source.schema){namespaceOid=name.oid;break;}
-                    for(const auto& relation:snapshot->relations)
-                        if(relation.relnamespace==namespaceOid && relation.relname==source.relation) {
-                            relationOid=relation.oid;break;
-                        }
-                    if(!relationOid)continue;
-                    std::vector<const PgAttributeRow*> attributes;
-                    for(const auto& attribute:snapshot->attributes)
-                        if(attribute.attrelid==relationOid && attribute.attnum>0 && !attribute.attisdropped)
-                            attributes.push_back(&attribute);
-                    std::sort(attributes.begin(),attributes.end(),[](const auto* left,const auto* right) {
-                        return left->attnum<right->attnum;
-                    });
-                    if(source.columnOrdinal<attributes.size())
-                        output[i]={relationOid,static_cast<uint16_t>(attributes[source.columnOrdinal]->attnum)};
+                // Resolve each relation's live attribute numbers once. A dropped
+                // column leaves a gap between its neighbors' physical numbers.
+                std::map<std::pair<std::string, std::string>, std::vector<size_t>> byRelation;
+                for (size_t i = 0; snapshot && i < declared.sources.size(); ++i) {
+                    const auto& source = declared.sources[i];
+                    if (source.available) byRelation[{source.schema, source.relation}].push_back(i);
                 }
-                *origins=std::move(output); // atomic publication after all analysis
+                for (const auto& [name, fields] : byRelation) {
+                    const auto schema = std::find_if(snapshot->namespaces.begin(), snapshot->namespaces.end(),
+                        [&](const auto& entry) { return entry.nspname == name.first; });
+                    if (schema == snapshot->namespaces.end()) continue;
+                    const auto relation = std::find_if(snapshot->relations.begin(), snapshot->relations.end(),
+                        [&](const auto& entry) { return entry.relnamespace == schema->oid && entry.relname == name.second; });
+                    if (relation == snapshot->relations.end()) continue;
+                    std::vector<uint16_t> attributes;
+                    for (const auto& attribute : snapshot->attributes)
+                        if (attribute.attrelid == relation->oid && attribute.attnum > 0 && !attribute.attisdropped)
+                            attributes.push_back(static_cast<uint16_t>(attribute.attnum));
+                    std::sort(attributes.begin(), attributes.end());
+                    for (const auto i : fields) {
+                        const auto ordinal = declared.sources[i].columnOrdinal;
+                        if (ordinal < attributes.size()) output[i] = {relation->oid, attributes[ordinal]};
+                    }
+                }
+                *origins = std::move(output);
             }
             return std::move(declared.output);
         });

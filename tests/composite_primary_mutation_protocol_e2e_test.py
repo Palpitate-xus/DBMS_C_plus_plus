@@ -50,12 +50,11 @@ def main():
     def where(order, shop=prefix):
         return f" WHERE shop='{shop}' AND ord={order}"
 
-    def bind(name, shop, order, describe=True):
+    def bind(name, shop, order):
         value = shop.encode()
         payload = (b'\0' + name + b'\0' + pack('!HHHI', 1, 1, 2, len(value)) +
                    value + pack('!iiHH', 4, order, 1, 1))
-        description = typed(b'D', b'P\0') if describe else b''
-        first.sendall(typed(b'B', payload) + description +
+        first.sendall(typed(b'B', payload) + typed(b'D', b'P\0') +
                       typed(b'E', b'\0' + pack('!I', 0)) + typed(b'S'))
         return client.read_until_ready(first)
 
@@ -208,9 +207,12 @@ def main():
         prepare(b'joined_miss', delete+" AS t USING (SELECT 1 AS id) s "
                 "WHERE t.shop=$1 AND t.ord=$2 AND s.id=t.ord RETURNING t.note")
 
+        relation, = sql(first, f"SELECT oid FROM pg_catalog.pg_class WHERE relname='{table}'", 'SELECT 1')
+
         def binary_miss():
-            frames = bind(b'joined_miss', "O'Brien", 999, describe=False)
-            assert [kind for kind, _ in frames] == [b'2', b'C', b'Z'], frames
+            frames = bind(b'joined_miss', "O'Brien", 999)
+            assert [kind for kind, _ in frames] == [b'2', b'T', b'C', b'Z'], frames
+            assert client.row_description_fields(frames) == [(b'note', int(relation[0]), 3, 25, -1, -1, 1)]
             observe(frames, 'DELETE 0', rows=[])
 
         check_access(binary_miss, 0, sequential_reads=1)

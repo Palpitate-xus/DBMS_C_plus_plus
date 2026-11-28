@@ -1445,6 +1445,19 @@ UPDATE orders AS t SET quantity = s.quantity FROM order_corrections AS s
 WHERE t.shop = 'north' AND t.id = 42 AND s.shop = t.shop AND s.id = t.id;
 ```
 
+<a id="describe-write-results"></a>
+
+客户端可以在执行写入前询问会返回哪些列。例如，按修正清单更新订单时，下面这条语句返回订单号和修正后的数量。即使清单没有命中任何订单，客户端也可以先取得这两列的名称和类型。仅询问列信息不会更新订单，也不会执行返回值里的取号函数。
+
+```sql
+UPDATE orders AS t SET quantity = s.quantity
+FROM order_corrections AS s
+WHERE t.shop = s.shop AND t.id = s.id
+RETURNING t.id, s.quantity AS corrected_quantity;
+```
+
+通过 PostgreSQL 扩展查询协议使用 `Describe` 时，已准备的语句提供列说明，已绑定的语句还会注明每列采用文本或二进制格式。直接返回表列时可取得来源表和列号，计算列的来源编号为零。[协议用例](test-report.md#returning-describe-20261128)
+
 如果修正清单本身包含店铺和订单号，可以按清单一次更新多笔订单。下例把订单数量改为清单里的数量，跳过数量为负的修正。每笔订单最多修改一次。如果要求每次都采用同一条修正，应让每个店铺的每个订单号在清单中只出现一次。
 
 ```sql

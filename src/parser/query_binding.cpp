@@ -2387,9 +2387,8 @@ public:
         }
         return columns;
     }
-    QueryRowDescriptor returning(std::vector<SelectItem>& items,
-        const ReturningOptions& options,const Range& target,std::vector<Namespace> scopes) {
-        if (items.empty()) return {};
+    void addReturningTransitions(const ReturningOptions& options, const Range& target,
+                                 std::vector<Namespace>& scopes) {
         const auto add = [&](const std::string& name,bool explicitAlias) {
             const bool exists = std::any_of(scopes.begin(),scopes.end(),[&](const auto& scope){
                 return std::any_of(scope.begin(),scope.end(),[&](const auto& range){return range.name==name;});
@@ -2409,6 +2408,11 @@ public:
         if(options.newAliased) add(identifier(options.newAlias),true);
         if(!options.oldAliased) add("old",false);
         if(!options.newAliased) add("new",false);
+    }
+    QueryRowDescriptor returning(std::vector<SelectItem>& items,
+        const ReturningOptions& options,const Range& target,std::vector<Namespace> scopes) {
+        if (items.empty()) return {};
+        addReturningTransitions(options, target, scopes);
         return project(items,scopes);
     }
     Range relation(const std::string& source, const std::string& alias, const Ctes& ctes,
@@ -3452,8 +3456,10 @@ public:
                 (binary && binary->op=="::") || (literal && !literal->typeName.empty())))
             throw DbError("0A000","conditional explicit input keeps its original analysis owner");
         if(literal) {
-            if(literal->parenthesizedQuery())
-                throw DbError("0A000","RETURNING declaration does not yet support expression query children");
+            // The ordinary binder derives an unconditional scalar query's type
+            // from its SELECT output using the current outer and CTE scopes.
+            if (conditional && literal->parenthesizedQuery())
+                throw DbError("0A000","conditional subquery keeps its original analysis owner");
         } else if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(node))
             declarationExpression(unary->operand.get(),conditional);
         else if(const auto* cast=dynamic_cast<const CastExpr*>(node))
@@ -3600,19 +3606,13 @@ public:
     QueryRowDescriptor declarationReturning(Stmt& node,std::vector<SelectItem>& items,
         const ReturningOptions& options,const Range& target,std::vector<Namespace> scopes) {
         declarationItems(items);
-        const auto firstTransition=result.sourceRanges.size();
-        auto columns=returning(items,options,target,scopes);
-        auto scope=scopes.front();
-        for(size_t i=firstTransition;i<result.sourceRanges.size();++i) {
-            const auto& image=result.sourceRanges[i];
-            if(image.owner!=&node || image.source || image.cteStatement || !image.relationName.empty())
-                throw DbError("XX000","RETURNING transition declaration lost its actual occurrence");
-            declarationTransitions[image.ordinal]=target.occurrence;
-            Range range{image.schema,image.name,image.columns};
-            range.occurrence=image.ordinal;range.hiddenUnqualified=image.hiddenUnqualified;
-            scope.push_back(std::move(range));
-        }
-        auto bindings=declarationProjectionBindings(items,scope);
+        auto& scope = scopes.front();
+        const size_t firstTransition = scope.size();
+        if (!items.empty()) addReturningTransitions(options, target, scopes);
+        for (size_t i = firstTransition; i < scope.size(); ++i)
+            declarationTransitions[scope[i].occurrence] = target.occurrence;
+        auto columns = project(items, scopes);
+        auto bindings = declarationProjectionBindings(items, scope);
         if(bindings.size()!=columns.size())throw DbError("XX000","RETURNING declaration width differs from original projection");
         declarationBindings[&node]=std::move(bindings);
         declarationFinalize(columns);

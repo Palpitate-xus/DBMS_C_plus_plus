@@ -4774,26 +4774,18 @@ static bool protocolMergeReturning(const Stmt* statement) {
     return merge && !merge->returning.empty();
 }
 
+static bool protocolReturnsModifiedRows(const Stmt* statement) {
+    while (const auto* with = dynamic_cast<const WithStmt*>(statement)) statement = with->statement.get();
+    if (const auto* insert = dynamic_cast<const InsertStmt*>(statement)) return !insert->returning.empty();
+    if (const auto* update = dynamic_cast<const UpdateStmt*>(statement)) return !update->returning.empty();
+    if (const auto* remove = dynamic_cast<const DeleteStmt*>(statement)) return !remove->returning.empty();
+    return protocolMergeReturning(statement);
+}
+
 bool describePreparedReturningDeclaration(const std::string& sql,Session& session,const Stmt* parsed,
     std::vector<PgColumnDescription>& columns,const std::vector<uint32_t>& parameterOids) {
-    if (!protocolMergeReturning(parsed) && !protocolHasReturningTransition(parsed)) {
-        const auto* insert = dynamic_cast<const InsertStmt*>(parsed);
-        const auto* update = dynamic_cast<const UpdateStmt*>(parsed);
-        const auto* remove = dynamic_cast<const DeleteStmt*>(parsed);
-        const auto* target = insert && !insert->returning.empty() ? &insert->tableName :
-            update && !update->returning.empty() ? &update->tableName :
-            remove && !remove->returning.empty() ? &remove->tableName : nullptr;
-        if (!target) return false;
-        CatalogManager::QualifiedName name;
-        if (!CatalogManager::parseQualifiedName(*target, name, true)) return false;
-        const auto path = name.schema.empty() ? effectiveRelationSearchPath(&session)
-            : std::vector<std::string>{name.schema == "pg_temp" ? sessionTempSchemaName(session) : name.schema};
-        const auto relation = g_engine.catalogService().get(session.currentDB).resolveRelationSnapshot(
-            SQLParser::quoteIdentifier(name.name), path);
-        if (!relation || relation->relkind != 'v') return false;
-    }
-    // Original non-transition Describe branches, unknown parameter inference,
-    // and every paused root enum family retain their complete old path.
+    if (!protocolReturnsModifiedRows(parsed)) return false;
+    // Use the original SQL so that CTEs and joined sources keep their namespaces.
     if(std::any_of(parameterOids.begin(),parameterOids.end(),[](uint32_t oid){return !oid;}))return false;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
@@ -4957,7 +4949,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             const ProtocolQuerySyntax body(statement->second);
             const auto* root = body.parse().stmt.get();
             const auto* select = dynamic_cast<const SelectStmt*>(root);
-            if (view_write::targetsView(session, root) ||
+            if (protocolReturnsModifiedRows(root) || view_write::targetsView(session, root) ||
                 (select && select->fromClause &&
                     (protocolPhysicalSourceFromQuery(body.sql(), session).logicalView ||
                      protocolUsesNestedOrdinaryView(*select, session))))
@@ -4981,6 +4973,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if ((dynamic_cast<const WithStmt*>(statement) || (rootSelect && !rootSelect->ctes.empty())) &&
         view_write::targetsView(session, statement))
         return describeViewWrite();
+    if (describePreparedReturningDeclaration(sql, session, statement, columns, parameterOids)) return true;
     if (describeMaintenanceProgress(syntax, columns)) return true;
     if (describePreparedWindowHostResult(syntax,session,columns,parameterOids)) return true;
     if(describePreparedMultirowExpression(syntax,session,columns,parameterOids))return true;
@@ -5001,9 +4994,8 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     SQLParser parser;
     ParseResult parsed = parser.parse(sql);
     if (!parsed.isValid()) return false;
-    if(describePreparedReturningDeclaration(sql,session,parsed.stmt.get(),columns,parameterOids))return true;
-    // The fast RETURNING binder excludes scalar subqueries. Describe view
-    // writes through the same full binder as execution when it cannot help.
+    // Some returning expressions still require full view analysis. Use the
+    // execution binder for those view writes when the declaration is unavailable.
     const auto* insert = dynamic_cast<const InsertStmt*>(statement);
     const auto* update = dynamic_cast<const UpdateStmt*>(statement);
     const auto* remove = dynamic_cast<const DeleteStmt*>(statement);
