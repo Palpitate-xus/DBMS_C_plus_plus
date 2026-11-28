@@ -2772,6 +2772,11 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
 
     std::string tableName;
     const bool checkSource = standaloneRename || stmt->ifExists;
+    const bool changesOnlyColumnDefaultsOrAdds = std::all_of(
+        stmt->subCommands.begin(), stmt->subCommands.end(), [](const auto& sub) {
+            return sub.action == AlterTableStmt::Action::AddColumn ||
+                   (sub.action == AlterTableStmt::Action::AlterColumn && (sub.defaultValue || sub.dropDefault));
+        });
     enum class Source { Found, Missing, Error };
     const auto resolveSource = [&]() {
         try {
@@ -2824,30 +2829,39 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
 
     // A missing IF EXISTS target inside a transaction needs no DDL ownership.
     // Resolve existing targets again after taking the exclusive lock.
-    if (!checkSource || (stmt->ifExists && g_engine.inTransaction())) {
+    if ((!checkSource && !changesOnlyColumnDefaultsOrAdds) || (stmt->ifExists && g_engine.inTransaction())) {
         const auto source = resolveSource();
         if (source == Source::Missing) return skipMissing();
         if (source == Source::Error) return true;
     }
     DdlTransaction txn(s);
     txn.enableSnapshotRollback();
-    if (!txn.begin(checkSource ? DdlTransaction::SnapshotTiming::BeforeChange
-                               : DdlTransaction::SnapshotTiming::AtBegin)) {
+    const bool validateUnderLock = checkSource || changesOnlyColumnDefaultsOrAdds;
+    if (!txn.begin(validateUnderLock ? DdlTransaction::SnapshotTiming::BeforeChange
+                                    : DdlTransaction::SnapshotTiming::AtBegin)) {
         std::cout << "DDL transaction begin failed" << std::endl;
         return true;
     }
-    if (checkSource) {
+    if (validateUnderLock) {
         const auto source = resolveSource();
         if (source == Source::Error) return true;
         if (source == Source::Missing) {
             if (!txn.commit()) return true;
             return skipMissing();
         }
-        if (!standaloneRename && !txn.prepareSnapshot()) {
+        if (!standaloneRename && !changesOnlyColumnDefaultsOrAdds && !txn.prepareSnapshot()) {
             std::cout << "DDL transaction begin failed" << std::endl;
             return true;
         }
     }
+    // A list of ADD/DEFAULT actions needs one image of the state before
+    // its first change, including any sequence created for an identity.
+    bool snapshotReady = !changesOnlyColumnDefaultsOrAdds;
+    const auto prepareColumnChange = [&]() {
+        if (snapshotReady) return;
+        if (!txn.prepareSnapshot()) throw DbError("58030", "could not prepare ALTER TABLE rollback");
+        snapshotReady = true;
+    };
     const bool tableIsTemporary = s.tempTables.count(requestedName.name) != 0 &&
         tableName == tempTablePrefix(s, requestedName.name);
     std::string pendingTemporaryRename;
@@ -2902,6 +2916,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                     }
                     column.defaultValue = bindColumnDefault(catalog.metadataSnapshot(false), s.currentDB, column.defaultValue, type, g_engine, &s).expression;
                 }
+                prepareColumnChange();
                 std::vector<PendingIdentitySequence> addedIdentity;
                 if (column.identityKind != 0) {
                     auto& catalog = g_engine.catalogService().get(s.currentDB);
@@ -3519,6 +3534,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                                                   attribute ? attribute->atttypid : INVALID_OID, g_engine, &s);
                     }
                     const bool drop = !bound || (attribute && omitsNullColumnDefault(catalog, *attribute, *bound));
+                    prepareColumnChange();
                     txn.markSnapshotDirty();
                     status = drop
                         ? g_engine.alterTableDropDefault(s.currentDB, tableName, sub.name)

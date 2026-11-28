@@ -2,6 +2,7 @@
 #include "catalog/type_registry.h"
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
+#include "process/OutputCapture.h"
 #include "test_utils.h"
 #include <cassert>
 #include <fcntl.h>
@@ -49,6 +50,17 @@ int main() {
     assert(g_engine.beginTransaction(db)==DBStatus::OK);
     assert(g_engine.insertRow(db,"target",{{"base","8"}})==DBStatus::OK);
     assert(!g_engine.hasTransactionBackup());
+    {
+        size_t skipped = 0;
+        ScopedDiagnosticCapture notices([&](StatementDiagnostic notice) {
+            assert(notice.sqlState == "42701");
+            assert(!g_engine.hasTransactionBackup());
+            ++skipped;
+        });
+        assert(!ddl.executeSql("ALTER TABLE target ADD COLUMN IF NOT EXISTS base INT DEFAULT 2, "
+                               "ADD COLUMN IF NOT EXISTS base INT DEFAULT 3", session));
+        assert(skipped == 2 && !g_engine.hasTransactionBackup());
+    }
     {PinnedHeap heap(db+"/target.dt");invalid("ALTER TABLE target ADD COLUMN id BIGSERIAL NULL");heap.unchanged();}
     assert(g_engine.inTransaction() && !g_engine.hasTransactionBackup());
     assert(g_engine.query(db,"target",{}, {"base"}).size()==2);
