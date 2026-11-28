@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 use views and materialized views as MERGE sources",
+      "gap_ids": ["DML-04", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/merge_returning_source_owning_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Compare direct and nested views, materialized refresh and population, and source snapshots against PostgreSQL 18.6.",
+        "Verify statement and portal descriptions and binary values for named source fields, including type width and column origin.",
+        "Recover committed and interrupted view-sourced changes on ext4 and tmpfs, and compare direct view requests with equivalent inline queries."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 expand source-qualified and bare stars in MERGE RETURNING",
       "gap_ids": ["DML-04", "PROTO-04"],
       "status": "partial",

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · MERGE 可以读取视图
+
+直接使用普通视图、嵌套视图和已经填充的物化视图，可复用查询读取并保留来源列类型。已核对视图的列别名、引用目标表时看到的旧值、物化视图刷新以及二进制返回结果。带分组的来源查询仍待支持，`DML-04` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#merge-view-source-20261128) · [性能报告](performance-report-2026-10-30.md#merge-view-source-cost-20261128)
+
 ## 2026-11-28 · MERGE 可用星号返回来源列
 
 普通表和受支持的查询来源可用别名加星号返回全部列。无别名的 `RETURNING *` 按 PostgreSQL 18.6 的顺序先返回来源列，再返回目标列。`DML-04` 和 `PROTO-04` 保持部分实现，更多来源形式和协议组合仍待覆盖。 [测试报告](test-report.md#merge-returning-star-20261128) · [性能报告](performance-report-2026-10-30.md#merge-returning-star-cost-20261128)

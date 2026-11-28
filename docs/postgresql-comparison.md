@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并可以读取预先定义的视图
+
+PostgreSQL 允许用表、视图以及查询结果作为 `MERGE` 来源，并规定未填充的物化视图不能读。DuckDB 的 `MERGE` 接受查询来源，SQLite 的 `UPDATE FROM` 可以从其他表或派生查询提供更新值。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL CREATE MATERIALIZED VIEW](https://www.postgresql.org/docs/18/sql-creatematerializedview.html) · [DuckDB MERGE](https://duckdb.org/docs/2.0/sql/statements/merge_into.html) · [SQLite UPDATE FROM](https://www.sqlite.org/lang_update.html)
+
+本项目复用现有的带类型查询执行器读取普通视图和物化视图，先取得整批来源行，再开始写入。带 `GROUP BY` 的来源查询仍待支持。4,096 行目标和 16 行来源时，直接读取视图的中位耗时为 9.71 毫秒，手写同一来源查询为 9.51 毫秒，PostgreSQL 18.6 直接读取视图为 0.45 毫秒。 [测试报告](test-report.md#merge-view-source-20261128) · [性能报告](performance-report-2026-10-30.md#merge-view-source-cost-20261128)
+
 ## 2026-11-28 · 合并的返回结果可包含整个来源行
 
 PostgreSQL 支持 `RETURNING s.*`，不加别名的 `*` 按来源、目标的顺序展开。SQLite 的 `RETURNING *` 展开被修改的表，DuckDB 的 `MERGE` 示例也使用星号返回目标表列。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [SQLite RETURNING](https://sqlite.org/lang_returning.html) · [DuckDB MERGE](https://duckdb.org/docs/2.0/sql/statements/merge_into.html)

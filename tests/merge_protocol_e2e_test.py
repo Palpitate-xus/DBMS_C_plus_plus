@@ -1222,6 +1222,78 @@ def check_returning_stars(runner, client, sock, *, reference=False):
               types=(23,20,1043,23,20,1043,23,20,23,20,1043), tag="MERGE 1")
 
 
+def check_view_sources(runner, client, sock):
+    check = checked_queries(runner, client, sock)
+    target, base = "merge_view_dest", "merge_view_shipments"
+    check(f"CREATE TABLE {target}(id int PRIMARY KEY,n bigint)", tag="CREATE TABLE")
+    check(f"INSERT INTO {target} VALUES(1,10),(2,20)", tag="INSERT 0 2")
+    check(f"CREATE TABLE {base}(k int,qty int,tag varchar(9))", tag="CREATE TABLE")
+    check(f"INSERT INTO {base} VALUES(1,2,'skip'),(1,3,''),(2,4,NULL),(3,5,'fresh')", tag="INSERT 0 4")
+    check(f'CREATE VIEW "RecentShipments" AS SELECT k,qty,tag FROM {base} WHERE qty>=3', tag="CREATE VIEW")
+    check('CREATE VIEW merge_view_roll AS SELECT k,qty::bigint*2 AS amount,tag FROM "RecentShipments" WHERE k<=2',
+          tag="CREATE VIEW")
+    check(f'MERGE INTO {target} t USING "RecentShipments" ON t.id="RecentShipments".k '
+          'WHEN MATCHED THEN UPDATE SET n=t.n+"RecentShipments".qty '
+          'WHEN NOT MATCHED THEN INSERT VALUES("RecentShipments".k,"RecentShipments".qty) '
+          'RETURNING "RecentShipments".*,t.n', tag="MERGE 3",
+          rows=[("1","3","","13"),("2","4",None,"24"),("3","5","fresh","5")],
+          names=("k","qty","tag","n"), types=(23,23,1043,20))
+    check(f"MERGE INTO {target} t USING (SELECT k,amount,tag FROM merge_view_roll WHERE k=2) s "
+          "ON t.id=s.k WHEN MATCHED THEN UPDATE SET n=t.n+s.amount RETURNING s.*,t.n", tag="MERGE 1",
+          rows=[("2","8",None,"32")], names=("k","amount","tag","n"), types=(23,20,1043,20))
+    check(f"MERGE INTO {target} t USING merge_view_roll s(id,step,label) ON t.id=s.id "
+          "WHEN MATCHED AND s.id=1 THEN UPDATE SET n=t.n+s.step RETURNING s.*,old.n AS prior,t.n", tag="MERGE 1",
+          rows=[("1","6","","13","19")], names=("id","step","label","prior","n"), types=(23,20,1043,20,20))
+    check(f"MERGE INTO {target} t USING merge_view_roll s ON t.id=s.k "
+          "WHEN MATCHED THEN UPDATE SET n=0 RETURNING merge_view_roll.*", state="42P01")
+
+    named = (f"MERGE INTO {target} t USING merge_view_roll s ON t.id=s.k "
+             "WHEN MATCHED AND s.k=$1::int THEN UPDATE SET n=t.n RETURNING s.tag,amount,t.n")
+    statement = b"merge_view_binary\0"
+    parameter = struct.pack("!HI", 1, 23)
+    sync = client.typed(b"S")
+    origin = lambda name: int(client.data_row_values(client.simple_query(sock, f"SELECT '{name}'::regclass::oid"))[0][0])
+    fields = [(b"tag",origin("merge_view_roll"),3,1043,-1,13),
+              (b"amount",origin("merge_view_roll"),2,20,8,-1),(b"n",origin(target),2,20,8,-1)]
+    sock.sendall(client.typed(b"P", statement + named.encode() + b"\0" + parameter) +
+                 client.typed(b"D", b"S" + statement) + sync)
+    described = client.read_until_ready(sock)
+    assert [kind for kind,_ in described] == [b"1",b"t",b"T",b"Z"], described
+    assert described[1][1] == parameter and described[-1] == (b"Z",b"I"), described
+    assert client.row_description_fields(described) == [(*field,0) for field in fields], described
+    args = struct.pack("!HHHiiHH", 1,1,1,4,1,1,1)
+    sock.sendall(client.typed(b"B", b"\0" + statement + args) + client.typed(b"D",b"P\0") +
+                 client.typed(b"E", b"\0" + bytes(4)) + sync)
+    result = client.read_until_ready(sock)
+    assert [kind for kind,_ in result] == [b"2",b"T",b"D",b"C",b"Z"], result
+    assert client.row_description_fields(result) == [(*field,1) for field in fields], result
+    assert client.data_row_values(result) == [[b"",struct.pack("!q",6),struct.pack("!q",19)]], result
+    assert result[-2:] == [(b"C",b"MERGE 1\0"),(b"Z",b"I")], result
+
+    check(f"CREATE MATERIALIZED VIEW merge_view_daily AS SELECT k,qty FROM {base} WHERE qty>=3", tag="SELECT 3")
+    check(f"UPDATE {base} SET qty=9 WHERE k=1 AND qty=3", tag="UPDATE 1")
+    deferred = (f"MERGE INTO {target} t USING merge_view_daily s ON t.id=s.k "
+                "WHEN MATCHED AND s.k=1 THEN UPDATE SET n=t.n+s.qty RETURNING s.*,t.n")
+    check(deferred, rows=[("1","3","22")], names=("k","qty","n"), types=(23,23,20), tag="MERGE 1")
+    check("REFRESH MATERIALIZED VIEW merge_view_daily", tag="REFRESH MATERIALIZED VIEW")
+    check(deferred, rows=[("1","9","31")], names=("k","qty","n"), types=(23,23,20), tag="MERGE 1")
+    check(f"CREATE MATERIALIZED VIEW merge_view_empty AS SELECT k,qty FROM {base} WITH NO DATA",
+          tag="CREATE MATERIALIZED VIEW")
+    check(f"MERGE INTO {target} t USING merge_view_empty s ON t.id=s.k WHEN MATCHED THEN UPDATE SET n=0", state="55000")
+    check(f"CREATE MATERIALIZED VIEW merge_view_no_rows AS SELECT k,qty FROM {base} WHERE qty<0", tag="SELECT 0")
+    check(f"MERGE INTO {target} t USING merge_view_no_rows s ON t.id=s.k WHEN MATCHED THEN UPDATE SET n=0 "
+          "RETURNING s.qty", names=("qty",), types=(23,), tag="MERGE 0")
+    check(f"SELECT id,n FROM {target}", rows=[("1","31"),("2","32"),("3","5")],
+          names=("id","n"), types=(23,20), tag="SELECT 3")
+
+    check('CREATE SCHEMA "MergeViews"', tag="CREATE SCHEMA")
+    check(f'CREATE VIEW "MergeViews"."InventorySnapshot" AS SELECT id AS k,n AS qty FROM {target}',
+          tag="CREATE VIEW")
+    check(f'MERGE INTO {target} t USING "MergeViews"."InventorySnapshot" ON t.id="InventorySnapshot".k+1 '
+          'WHEN MATCHED THEN UPDATE SET n="InventorySnapshot".qty RETURNING t.id,"InventorySnapshot".qty,t.n',
+          rows=[("2","31","31"),("3","32","32")], names=("id","qty","n"), types=(23,20,20), tag="MERGE 2")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -1376,6 +1448,7 @@ def main():
         check_query_assignments(runner, client, sock)
         check_heap_key_filter(runner, client, sock)
         check_returning_stars(runner, client, sock)
+        check_view_sources(runner, client, sock)
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as waiter:
             client.startup(waiter, "alice", "info")
             check_concurrent_actions(runner, client, sock, waiter)

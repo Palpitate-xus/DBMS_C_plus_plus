@@ -4782,22 +4782,14 @@ bool protocolHasReturningTransition(const Stmt* parsed) {
     return transition;
 }
 
-static bool protocolMergeReturningStar(const Stmt* statement) {
+static bool protocolMergeReturning(const Stmt* statement) {
     const auto* merge = dynamic_cast<const MergeStmt*>(statement);
-    return merge && std::any_of(merge->returning.begin(), merge->returning.end(), [](const auto& item) {
-        const auto* literal = dynamic_cast<const LiteralExpr*>(item.expr.get());
-        const auto* column = dynamic_cast<const ColumnRefExpr*>(item.expr.get());
-        return (literal && literal->value == "*") || (column && column->column == "*");
-    });
+    return merge && !merge->returning.empty();
 }
 
 bool describePreparedReturningDeclaration(const std::string& sql,Session& session,const Stmt* parsed,
     std::vector<PgColumnDescription>& columns,const std::vector<uint32_t>& parameterOids) {
-    const auto* merge = dynamic_cast<const MergeStmt*>(parsed);
-    const bool mergeQueryReturning = merge && !merge->returning.empty() && merge->source &&
-        merge->source->type == FromItem::Type::Subquery &&
-        dynamic_cast<const SelectStmt*>(merge->source->subquery.get());
-    if (!mergeQueryReturning && !protocolMergeReturningStar(parsed) && !protocolHasReturningTransition(parsed)) {
+    if (!protocolMergeReturning(parsed) && !protocolHasReturningTransition(parsed)) {
         const auto* insert = dynamic_cast<const InsertStmt*>(parsed);
         const auto* update = dynamic_cast<const UpdateStmt*>(parsed);
         const auto* remove = dynamic_cast<const DeleteStmt*>(parsed);
@@ -7535,7 +7527,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
             if (!sessionSetting && retainOrdinarySourceDeclaration && !typedExplain) {
                 const auto* statement = SQLParser::classify(sql) == SqlCommand::Merge
                     ? syntax.parse().stmt.get() : nullptr;
-                if (protocolMergeReturningStar(statement)) {
+                if (protocolMergeReturning(statement)) {
                     (void)describePreparedReturningDeclaration(sql, session, statement, ordinarySourceColumns, {});
                 } else if (!describeMaintenanceProgress(syntax,ordinarySourceColumns))
                 if (!describePreparedPgStatsCatalog(syntax,session,ordinarySourceColumns,{}))

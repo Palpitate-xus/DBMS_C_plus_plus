@@ -1714,20 +1714,33 @@ bool isStarProjection(const Expr* expr) {
     return literal && literal->value == "*";
 }
 
-bool supportsDmlJoinSource(const SelectStmt& select) {
+bool supportsDmlJoinSource(const SelectStmt& select, const PreparedQuery* query = nullptr) {
     const auto* source = select.fromClause.get();
     if (!source || !select.ctes.empty()) return false;
     if (source->type == FromItem::Type::Join)
         return QueryPlanner::supportsPreparedSourceSelectPlan(select);
+    if (source->type == FromItem::Type::Table && query) {
+        return std::any_of(query->sourceRanges.begin(), query->sourceRanges.end(), [&](const auto& range) {
+            return range.owner == &select && range.source == source && range.viewQuery;
+        }) && QueryPlanner::supportsPreparedSourceSelectPlan(select);
+    }
     if (source->type != FromItem::Type::Subquery) return false;
     const auto* derived = dynamic_cast<const SelectStmt*>(source->subquery.get());
-    return derived && supportsDmlJoinSource(*derived) &&
+    return derived && supportsDmlJoinSource(*derived, query) &&
            QueryPlanner::supportsPreparedSourceSelectPlan(select);
 }
 
 OpPtr buildPreparedDmlJoinSource(const std::shared_ptr<PreparedQuery>& query,
     SelectStmt* select, Session& session,
     const std::shared_ptr<PreparedQueryExecution>& execution);
+
+static OpPtr buildPreparedDmlSourceQuery(const std::shared_ptr<PreparedQuery>& query, Session& session) {
+    auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
+    if (select && supportsDmlJoinSource(*select, query.get()))
+        return buildPreparedDmlJoinSource(query, select, session,
+            std::make_shared<PreparedQueryExecution>(query, &g_engine, session.currentDB));
+    return QueryPlanner::buildPreparedQueryPlan(&g_engine, session.currentDB, query, query->ast.get());
+}
 
 void checkPreparedDmlSources(const PreparedQuery& query, Session& session) {
     if (sessionIsAdmin(session)) return;
@@ -2187,37 +2200,39 @@ static bool returningNamesSource(const ColumnRefExpr& ref,const FromItem* source
         return ref.table.empty() || ref.table==identifier(source->alias);
     if(ref.table.empty())return false;
     if(source->type==FromItem::Type::Table) {
-        const auto qualifier=source->alias.empty()?unqualifiedRelationName(identifier(source->tableName)):
-            identifier(source->alias);
-        return ref.table==qualifier;
+        if (!source->alias.empty()) return ref.table == identifier(source->alias);
+        CatalogManager::QualifiedName name;
+        return CatalogManager::parseQualifiedName(source->tableName, name, true) && ref.table == name.name;
     }
     return returningNamesSource(ref,source->left.get()) || returningNamesSource(ref,source->right.get());
 }
 
 static void returningSourceReferences(const Expr* node,const FromItem* sourceSyntax,
-                                     std::set<ReturningSourceKey>& keys) {
+                                     std::set<ReturningSourceKey>& keys, bool implicitSource) {
     if(!node || node->preparedSubquery)return;
+    const auto visit = [&](const Expr* child) { returningSourceReferences(child, sourceSyntax, keys, implicitSource); };
     if(const auto* ref=dynamic_cast<const ColumnRefExpr*>(node)) {
-        if(returningNamesSource(*ref,sourceSyntax))keys.emplace(ref->schema,ref->table,ref->column);
+        if ((implicitSource && ref->schema.empty() && ref->table.empty()) || returningNamesSource(*ref,sourceSyntax))
+            keys.emplace(ref->schema,ref->table,ref->column);
     } else if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(node))
-        returningSourceReferences(unary->operand.get(),sourceSyntax,keys);
+        visit(unary->operand.get());
     else if(const auto* binary=dynamic_cast<const BinaryOpExpr*>(node)) {
-        returningSourceReferences(binary->left.get(),sourceSyntax,keys);returningSourceReferences(binary->right.get(),sourceSyntax,keys);
-    } else if(const auto* cast=dynamic_cast<const CastExpr*>(node))returningSourceReferences(cast->operand.get(),sourceSyntax,keys);
+        visit(binary->left.get()); visit(binary->right.get());
+    } else if(const auto* cast=dynamic_cast<const CastExpr*>(node)) visit(cast->operand.get());
     else if(const auto* row=dynamic_cast<const RowExpr*>(node)) {
-        for(const auto& value:row->elements)returningSourceReferences(value.get(),sourceSyntax,keys);
+        for(const auto& value:row->elements)visit(value.get());
     } else if(const auto* array=dynamic_cast<const ArrayExpr*>(node)) {
-        for(const auto& value:array->elements)returningSourceReferences(value.get(),sourceSyntax,keys);
+        for(const auto& value:array->elements)visit(value.get());
     } else if(const auto* call=dynamic_cast<const FunctionCallExpr*>(node)) {
-        for(const auto& value:call->args)returningSourceReferences(value.get(),sourceSyntax,keys);
-        for(const auto& value:call->namedArgs)returningSourceReferences(value.value.get(),sourceSyntax,keys);
-        returningSourceReferences(call->filter.get(),sourceSyntax,keys);
+        for(const auto& value:call->args)visit(value.get());
+        for(const auto& value:call->namedArgs)visit(value.value.get());
+        visit(call->filter.get());
     } else if(const auto* conditional=dynamic_cast<const CaseExpr*>(node)) {
-        returningSourceReferences(conditional->switchExpr.get(),sourceSyntax,keys);
+        visit(conditional->switchExpr.get());
         for(const auto& arm:conditional->whenClauses) {
-            returningSourceReferences(arm.first.get(),sourceSyntax,keys);returningSourceReferences(arm.second.get(),sourceSyntax,keys);
+            visit(arm.first.get()); visit(arm.second.get());
         }
-        returningSourceReferences(conditional->elseExpr.get(),sourceSyntax,keys);
+        visit(conditional->elseExpr.get());
     }
 }
 
@@ -2534,12 +2549,13 @@ StructuredRelationResult collectStructuredRelations(
     const FromItem* item, Session& s, const std::string& targetQualifier,
     std::vector<StructuredSourceRelation>& sources,
     std::vector<Expr*>& joinPredicates,
-    MergeReturningSourceStore* returningStore=nullptr) {
+    MergeReturningSourceStore* returningStore=nullptr,
+    const std::string* resolvedTable=nullptr) {
     if (!item) return StructuredRelationResult::Unsupported;
     if (item->type == FromItem::Type::Table) {
         const std::string requestedName = identifier(item->tableName);
         if (requestedName.empty()) return StructuredRelationResult::Unsupported;
-        const std::string resolvedName = resolveTable(s, requestedName);
+        const std::string resolvedName = resolvedTable ? *resolvedTable : resolveTable(s, requestedName);
         if (g_engine.viewExists(s.currentDB, requestedName) ||
             g_engine.isMaterializedView(s.currentDB, requestedName) ||
             !g_engine.tableExists(s.currentDB, resolvedName)) {
@@ -5707,20 +5723,30 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     if (ownsTransaction && !g_engine.beginSqlCommand())
         throw DbError("58030", "MERGE could not establish a command snapshot");
 
+    std::optional<std::string> resolvedSource;
+    std::string sourceSql;
+    bool directView = false;
+    if (stmt.source->type == FromItem::Type::Subquery &&
+        dynamic_cast<const SelectStmt*>(stmt.source->subquery.get())) {
+        sourceSql = stmt.source->subquerySql;
+    } else if (stmt.source->type == FromItem::Type::Table) {
+        resolvedSource = resolveTable(s, stmt.source->tableName, true, &directView);
+        if (directView)
+            sourceSql = std::string("SELECT * FROM ") + (stmt.source->only ? "ONLY " : "") + stmt.source->tableName;
+    }
     std::set<ReturningSourceKey> returningReferences;
     for (const auto& item : stmt.returning) {
         if (isStarProjection(item.expr.get())) returningReferences.emplace("", "", "*");
-        else returningSourceReferences(item.expr.get(), stmt.source.get(), returningReferences);
+        else returningSourceReferences(item.expr.get(), stmt.source.get(), returningReferences, directView);
     }
     std::unique_ptr<MergeReturningSourceStore> returningStore;
     if(!returningReferences.empty())returningStore=std::make_unique<MergeReturningSourceStore>(returningReferences);
     std::vector<StructuredSourceRelation> sources;
     std::vector<Expr*> sourceJoinPredicates;
     std::shared_ptr<PreparedQuery> sourceQuery;
-    if (stmt.source->type == FromItem::Type::Subquery &&
-        dynamic_cast<const SelectStmt*>(stmt.source->subquery.get())) {
+    if (!sourceSql.empty()) {
         sourceQuery = std::make_shared<PreparedQuery>(
-            g_engine.prepareBoundQuery(s.currentDB, stmt.source->subquerySql, {}, true));
+            g_engine.prepareBoundQuery(s.currentDB, sourceSql, {}, true));
         for (const auto& [statement, output] : sourceQuery->statementOutputs) {
             const auto* select = dynamic_cast<const SelectStmt*>(statement);
             if (!select) return unsupported("source query cannot contain data-modifying WITH queries");
@@ -5731,6 +5757,12 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         checkPreparedDmlSources(*sourceQuery, s);
         auto& source = sources.emplace_back();
         source.qualifier = identifier(stmt.source->alias);
+        if (directView && stmt.source->alias.empty()) {
+            CatalogManager::QualifiedName name;
+            if (!CatalogManager::parseQualifiedName(stmt.source->tableName, name, true))
+                throw DbError("42601", "invalid MERGE source relation name");
+            source.qualifier = std::move(name.name);
+        }
         if (!source.qualifier.empty() && source.qualifier == targetQualifier)
             throw DbError("42712", "table name specified more than once: " + source.qualifier);
         auto& descriptor = source.queryDescriptor.emplace(sourceQuery->output);
@@ -5755,7 +5787,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
     } else {
         const auto status = collectStructuredRelations(stmt.source.get(), s, targetQualifier,
-            sources, sourceJoinPredicates, returningStore.get());
+            sources, sourceJoinPredicates, returningStore.get(), resolvedSource ? &*resolvedSource : nullptr);
         if (status == StructuredRelationResult::Error) return true;
         if (status != StructuredRelationResult::Success || sources.empty())
             return unsupported("source must be a table, an INNER/CROSS table join, or a SELECT/VALUES query");
@@ -6102,11 +6134,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     }
 
     if (sourceQuery) {
-        const auto* source = dynamic_cast<const SelectStmt*>(sourceQuery->ast.get());
-        auto plan = source && supportsDmlJoinSource(*source)
-            ? buildPreparedDmlJoinSource(sourceQuery, const_cast<SelectStmt*>(source), s,
-                std::make_shared<PreparedQueryExecution>(sourceQuery, &g_engine, s.currentDB))
-            : QueryPlanner::buildPreparedQueryPlan(&g_engine, s.currentDB, sourceQuery, sourceQuery->ast.get());
+        auto plan = buildPreparedDmlSourceQuery(sourceQuery, s);
         auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), sourceQuery->output);
         auto& rows = sources.front().queryRows;
         std::vector<ExprValue> row;
@@ -7195,7 +7223,7 @@ private:
                     throw dbms::DbError("42501","permission denied for view source");
                 auto* select=dynamic_cast<dbms::SelectStmt*>(range.viewQuery->ast.get());
                 if(!select)throw dbms::DbError("0A000","view source requires a genuine SELECT/VALUES plan");
-                cursor=dbms::QueryPlanner::makePreparedCursor(dbms::QueryPlanner::buildPreparedQueryPlan(&g_engine,session_.currentDB,range.viewQuery,select),range.columns);
+                cursor=dbms::QueryPlanner::makePreparedCursor(buildPreparedDmlSourceQuery(range.viewQuery, session_),range.columns);
             } else if(item->type==dbms::FromItem::Type::Table && !range.cteStatement) {
                 if(range.relationName.empty())throw dbms::DbError("XX000","mutation base source has no physical identity");
                 const auto table=physical(range);
