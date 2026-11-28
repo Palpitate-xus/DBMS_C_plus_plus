@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 保存带计算列的查询结果
+
+PostgreSQL 物化视图从定义查询得出列名和类型，刷新时重跑保存的查询。SQLite 的 `CREATE TABLE AS SELECT` 也用结果列名，并按表达式的类型亲和性决定列类型。DuckDB 的同类建表语句也能复制查询确定的列名和类型。 [PostgreSQL 物化视图](https://www.postgresql.org/docs/18/sql-creatematerializedview.html) · [PostgreSQL 刷新](https://www.postgresql.org/docs/18/sql-refreshmaterializedview.html) · [SQLite 建表](https://www.sqlite.org/lang_createtable.html#as_select_statements) · [DuckDB 建表](https://duckdb.org/docs/sql/statements/create_table)
+
+本项目让物化视图使用带类型的查询结果。创建时逐行写入，刷新沿用可回滚的替换方式。已与 PostgreSQL 18.6 对照计算列、模式查找和刷新失败。对底表改名或改列的完整依赖维护、普通查询响应中的准确列来源和并发刷新仍有差距。 [测试报告](test-report.md#matview-projection-20261128) · [性能报告](performance-report-2026-10-30.md#matview-projection-cost-20261128)
+
 ## 2026-11-28 · 合并可以读取预先定义的视图
 
 PostgreSQL 允许用表、视图以及查询结果作为 `MERGE` 来源，并规定未填充的物化视图不能读。DuckDB 的 `MERGE` 接受查询来源，SQLite 的 `UPDATE FROM` 可以从其他表或派生查询提供更新值。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL CREATE MATERIALIZED VIEW](https://www.postgresql.org/docs/18/sql-creatematerializedview.html) · [DuckDB MERGE](https://duckdb.org/docs/2.0/sql/statements/merge_into.html) · [SQLite UPDATE FROM](https://www.sqlite.org/lang_update.html)

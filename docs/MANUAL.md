@@ -2460,17 +2460,24 @@ CREATE VIEW young_users AS SELECT * FROM users WHERE AGE < 30 WITH CHECK OPTION;
 -- 删除视图
 DROP VIEW vip_users;
 
--- 物化视图
-CREATE MATERIALIZED VIEW mv_dept_stats AS
-    SELECT DEPT, COUNT(*), AVG(SALARY) FROM employees GROUP BY DEPT;
-
-CREATE MATERIALIZED VIEW mv_empty WITH NO DATA;
-
--- 刷新
-REFRESH MATERIALIZED VIEW mv_dept_stats;
-REFRESH MATERIALIZED VIEW CONCURRENTLY mv_dept_stats;
-REFRESH MATERIALIZED VIEW mv_dept_stats WITH NO DATA;
 ```
+
+<a id="materialized-view"></a>
+
+### 物化视图
+
+物化视图保存一次查询的结果。下面的例子保存已确认订单的金额。查询中的 `AS` 可以给计算列取名，也可以在视图名之后按顺序写出列名。列类型来自查询。已保存的数据在刷新前保持原样。
+
+```sql
+CREATE MATERIALIZED VIEW confirmed_order_amounts AS
+    SELECT id, quantity::bigint * unit_price AS amount
+    FROM orders
+    WHERE confirmed;
+
+REFRESH MATERIALIZED VIEW confirmed_order_amounts;
+```
+
+定义末尾加 `WITH NO DATA` 可以只建结构，稍后再填充。底表名称按创建时选中的模式保存。刷新失败会保留已保存的结果。分组查询和 `REFRESH MATERIALIZED VIEW CONCURRENTLY` 仍待支持。 [测试范围](test-report.md#matview-projection-20261128)
 
 ---
 

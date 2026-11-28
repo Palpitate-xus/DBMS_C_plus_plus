@@ -302,19 +302,23 @@ SELECT id, name, email FROM users WHERE status = 1;
 
 ### CREATE MATERIALIZED VIEW
 
-**语法**
 ```sql
-CREATE MATERIALIZED VIEW view_name AS SELECT select_clause
+CREATE MATERIALIZED VIEW view_name [(column_name [, ...])]
+AS SELECT select_list [FROM source] [WHERE condition]
+[WITH [NO] DATA];
 ```
 
-**说明** 物化视图将查询结果持久化存储，需手动 `REFRESH` 更新。
+物化视图保存查询结果。`REFRESH MATERIALIZED VIEW` 会重新运行定义查询。
 
-**示例**
 ```sql
-CREATE MATERIALIZED VIEW daily_sales AS
-SELECT DATE(created_at) AS sale_date, SUM(amount) AS total
-FROM orders GROUP BY DATE(created_at);
+CREATE MATERIALIZED VIEW confirmed_order_amounts AS
+    SELECT id, quantity::bigint * unit_price AS amount
+    FROM orders WHERE confirmed;
+
+REFRESH MATERIALIZED VIEW confirmed_order_amounts;
 ```
+
+[使用手册](MANUAL.md#materialized-view)
 
 ---
 

@@ -10,6 +10,60 @@ def query(runner, client, server, sql):
         client.simple_query(server["sock"], sql), include_types=True)
 
 
+def check_projection_queries(runner, client, server):
+    def check(sql, tag=None, *, state=None, rows=(), names=(), types=()):
+        data, error, message, labels, command, oids = query(runner, client, server, sql)
+        assert (data, error, labels, command, oids) == (
+            [list(row) for row in rows], state, list(names), tag, list(types)), (sql, message, data, error, labels, command, oids)
+
+    check("CREATE SCHEMA matview_input", "CREATE SCHEMA")
+    check("CREATE SCHEMA matview_other", "CREATE SCHEMA")
+    for schema in ("matview_input", "matview_other"):
+        check(f"CREATE TABLE {schema}.stock(k int PRIMARY KEY,qty bigint,note varchar(8))", "CREATE TABLE")
+    check("INSERT INTO matview_input.stock VALUES (1,9007199254740993,''),(2,NULL,NULL),(3,-4,'skip')", "INSERT 0 3")
+    check("INSERT INTO matview_other.stock VALUES (3,2,'other')", "INSERT 0 1")
+    check("SET search_path TO matview_input, public", "SET")
+    check('CREATE MATERIALIZED VIEW public.stock_summary("Code") AS '
+          'SELECT s.k, s.qty+2 AS amount, s.note AS label FROM stock s WHERE qty IS NULL OR qty>0', "SELECT 2")
+    output = 'SELECT "Code",amount,label FROM public.stock_summary ORDER BY "Code"'
+    names, types = ("Code", "amount", "label"), (23, 20, 1043)
+    before = [("1", "9007199254740995", ""), ("2", None, None)]
+    check(output, "SELECT 2", rows=before, names=names, types=types)
+    check("SELECT attnum,atttypid,atttypmod FROM pg_attribute "
+          "WHERE attrelid='public.stock_summary'::regclass AND attnum>0 ORDER BY attnum", "SELECT 3",
+          rows=[("1", "23", "-1"), ("2", "20", "-1"), ("3", "1043", "12")],
+          names=("attnum", "atttypid", "atttypmod"), types=(21, 26, 23))
+
+    check("SET search_path TO matview_other, public", "SET")
+    check("UPDATE matview_input.stock SET qty=5,note='fresh' WHERE k=1", "UPDATE 1")
+    check(output, "SELECT 2", rows=before, names=names, types=types)
+    check("REFRESH MATERIALIZED VIEW public.stock_summary", "REFRESH MATERIALIZED VIEW")
+    fresh = [("1", "7", "fresh"), ("2", None, None)]
+    check(output, "SELECT 2", rows=fresh, names=names, types=types)
+    check("BEGIN", "BEGIN")
+    check("UPDATE matview_input.stock SET qty=13 WHERE k=1", "UPDATE 1")
+    check("REFRESH MATERIALIZED VIEW public.stock_summary", "REFRESH MATERIALIZED VIEW")
+    check(output, "SELECT 2", rows=[("1", "15", "fresh"), ("2", None, None)], names=names, types=types)
+    check("ROLLBACK", "ROLLBACK")
+    check(output, "SELECT 2", rows=fresh, names=names, types=types)
+
+    check("CREATE MATERIALIZED VIEW public.invalid_summary AS SELECT 1 AS same, 2 AS same", state="42701")
+    check("CREATE MATERIALIZED VIEW public.invalid_summary(one,two) AS SELECT 1", state="42601")
+    check("CREATE MATERIALIZED VIEW public.invalid_summary AS SELECT 1/0 AS total", state="22012")
+    check("CREATE MATERIALIZED VIEW public.invalid_summary AS SELECT 1/0 AS total WITH NO DATA",
+          "CREATE MATERIALIZED VIEW")
+    check("REFRESH MATERIALIZED VIEW public.invalid_summary", state="22012")
+    check("SELECT total FROM public.invalid_summary", state="55000")
+    check("DROP MATERIALIZED VIEW public.invalid_summary", "DROP MATERIALIZED VIEW")
+
+    check("CREATE MATERIALIZED VIEW public.stock_ratio AS "
+          "SELECT 100 / qty AS ratio FROM matview_input.stock WHERE k=1", "SELECT 1")
+    check("UPDATE matview_input.stock SET qty=0 WHERE k=1", "UPDATE 1")
+    check("REFRESH MATERIALIZED VIEW public.stock_ratio", state="22012")
+    check("SELECT ratio FROM public.stock_ratio", "SELECT 1", rows=[("20",)], names=("ratio",), types=(20,))
+    check("SET search_path TO public", "SET")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -19,6 +73,7 @@ def main():
     client = runner.load_protocol_client()
     server = runner.start_ours(client)
     try:
+        check_projection_queries(runner, client, server)
         setup = [
             ("CREATE TABLE refresh_values ("
              "id INT, note VARCHAR(100), marker VARCHAR(100));"),

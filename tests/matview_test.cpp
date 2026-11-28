@@ -386,12 +386,16 @@ static void test_unpopulated_query_gate_and_search_path_refresh() {
     assert(handled && dbms::currentSession() == &unrelatedCaller);
     assert((readStructuredRows(db, "reporting__sink") ==
             std::vector<dbms::StorageEngine::SqlRow>{{{"id", std::string("8")}}}));
-    handled = true;
+    handled = false;
     assert(!dbms::tryDmlBridge(
         "INSERT INTO session_view VALUES (9)",
         dbms::SqlCommand::Insert, s, handled));
-    assert(!handled && dbms::currentSession() == &unrelatedCaller);
+    assert(handled && dbms::currentSession() == &unrelatedCaller);
     dbms::setCurrentSession(previousSession);
+    const auto baseRows = readStructuredRows(db, "t");
+    assert(baseRows.size() == 2);
+    const dbms::StorageEngine::SqlRow inserted{{"id", std::string("9")}};
+    assert(std::find(baseRows.begin(), baseRows.end(), inserted) != baseRows.end());
 
     g_engine.catalogService().evict(db);
     cleanup(db);

@@ -2,6 +2,7 @@
 #include "catalog/SystemAttributeDeclaration.h"
 #include "catalog/declared_type.h"
 #include "catalog/DatumMetadataFactory.h"
+#include "catalog/FormatType.h"
 // ============================================================================
 // DDL AST Executor — Phase 4 Wave 0.3
 // ============================================================================
@@ -20,6 +21,7 @@
 #include "process/StatementNotice.h"
 #include "parser/parser.h"
 #include "parser/ViewOptions.h"
+#include "executor/ExecutionPlan.h"
 #include "commands/ViewWriteShape.h"
 #include "catalog/CatalogService.h"
 #include "catalog/PgAccessMethodCatalog.h"
@@ -13303,120 +13305,35 @@ bool DdlExecutor::executeDropView(const DropStmt* stmt, Session& s) {
     return false;
 }
 
-struct MaterializedRefreshRows {
-    std::vector<StorageEngine::SqlRow> rows;
-};
+static std::shared_ptr<PreparedQuery> prepareMaterializedQuery(
+    const std::string& sql, const Session& session) {
+    auto query = std::make_shared<PreparedQuery>(
+        g_engine.prepareBoundQuery(session.currentDB, sql, {}, true));
+    if (!dynamic_cast<const SelectStmt*>(query->ast.get()) || query->output.empty())
+        throw DbError("42601", "materialized view requires a query with output columns");
+    return query;
+}
 
-static bool buildMaterializedRefreshRows(
-    const std::string& selectSql, const TableSchema& backingSchema,
-    Session& session, MaterializedRefreshRows& output,
-    std::string& error, std::string& sqlstate) {
-    std::vector<std::string> selectColumns;
-    std::string sourceTable;
-    std::vector<std::string> conditions;
-    if (!parseSimpleSelect(
-            selectSql, selectColumns, sourceTable, conditions)) {
-        error = "stored materialized-view query is not a supported SELECT";
-        sqlstate = "0A000";
-        return false;
-    }
-
-    sourceTable = resolveTableName(session, sourceTable);
-    if (!g_engine.tableExists(session.currentDB, sourceTable)) {
-        error = "materialized-view source relation does not exist";
-        sqlstate = "42P01";
-        return false;
-    }
-    const TableSchema sourceSchema =
-        g_engine.getTableSchema(session.currentDB, sourceTable);
-
-    std::vector<size_t> sourceColumnIndexes;
-    std::vector<std::string> outputColumnNames;
-    if (selectColumns.size() == 1 && selectColumns.front() == "*") {
-        for (size_t index = 0; index < sourceSchema.len(); ++index) {
-            sourceColumnIndexes.push_back(index);
-            outputColumnNames.push_back(sourceSchema.cols[index].dataName);
+static void readMaterializedRows(const std::shared_ptr<PreparedQuery>& query,
+    const TableSchema& schema, const Session& session,
+    const std::function<void(StorageEngine::SqlRow)>& consume) {
+    auto plan = QueryPlanner::buildPreparedQueryPlan(&g_engine, session.currentDB,
+        query, query->ast.get());
+    auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), query->output);
+    std::vector<ExprValue> values;
+    while (cursor->next(values)) {
+        StorageEngine::SqlRow row;
+        for (size_t pos = 0; pos < values.size(); ++pos) {
+            auto& value = values[pos];
+            std::optional<std::string> cell;
+            if (!value.isNull) {
+                cell = value.objectOid || !value.elementOids.empty()
+                    ? stored_regtype_detail::storageText(value) : std::move(value.value);
+            }
+            row.emplace(schema.cols[pos].dataName, std::move(cell));
         }
-    } else {
-        for (const auto& requestedColumn : selectColumns) {
-            size_t sourceIndex = sourceSchema.len();
-            for (size_t index = 0; index < sourceSchema.len(); ++index) {
-                if (toLower(sourceSchema.cols[index].dataName) ==
-                    requestedColumn) {
-                    sourceIndex = index;
-                    break;
-                }
-            }
-            if (sourceIndex == sourceSchema.len()) {
-                error = "column \"" + requestedColumn +
-                    "\" does not exist in materialized-view source";
-                sqlstate = "42703";
-                return false;
-            }
-            sourceColumnIndexes.push_back(sourceIndex);
-            outputColumnNames.push_back(
-                sourceSchema.cols[sourceIndex].dataName);
-        }
+        consume(std::move(row));
     }
-
-    if (sourceColumnIndexes.size() != backingSchema.len()) {
-        error = "stored materialized-view query no longer matches its row type";
-        sqlstate = "42804";
-        return false;
-    }
-    for (size_t index = 0; index < backingSchema.len(); ++index) {
-        if (toLower(backingSchema.cols[index].dataName) !=
-            toLower(outputColumnNames[index])) {
-            error = "stored materialized-view query no longer matches its row type";
-            sqlstate = "42804";
-            return false;
-        }
-    }
-
-    const auto parsedConditions = StorageEngine::parseConditions(conditions);
-    output.rows.clear();
-    const bool scanOk = g_engine.forEachVisibleRow(
-        session.currentDB, sourceTable, "SELECT",
-        [&](uint32_t pageId, uint16_t slotId,
-            const char* data, size_t length) {
-            const int64_t rid = StorageEngine::encodeRid(pageId, slotId);
-            StorageEngine::bindNullRow(
-                &g_engine, session.currentDB, sourceTable, rid,
-                sourceSchema.len());
-            struct BindingGuard {
-                ~BindingGuard() { StorageEngine::unbindNullRow(); }
-            } bindingGuard;
-
-            const std::string row(data, length);
-            for (const auto& condition : parsedConditions) {
-                if (!StorageEngine::evalConditionOnRow(
-                        condition, row, sourceSchema)) {
-                    return;
-                }
-            }
-
-            StorageEngine::SqlRow values;
-            for (size_t outputIndex = 0;
-                 outputIndex < sourceColumnIndexes.size(); ++outputIndex) {
-                const size_t sourceIndex =
-                    sourceColumnIndexes[outputIndex];
-                bool isNull = false;
-                std::string value = g_engine.extractColumnValue(
-                    row, sourceSchema, sourceIndex, session.currentDB, true,
-                    &isNull);
-                const std::string& targetName =
-                    backingSchema.cols[outputIndex].dataName;
-                if (isNull) values[targetName] = std::nullopt;
-                else values[targetName] = std::move(value);
-            }
-            output.rows.push_back(std::move(values));
-        });
-    if (!scanOk) {
-        error = "failed to scan materialized-view source relation";
-        sqlstate = "58030";
-        return false;
-    }
-    return true;
 }
 
 // ----------------------------------------------------------------------------
@@ -13498,62 +13415,40 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
         return true;
     }
 
-    std::vector<std::string> selectCols;
-    std::string srcTable;
-    std::vector<std::string> conditions;
-    if (!parseSimpleSelect(selectSql, selectCols, srcTable, conditions)) {
-        std::cout << "CREATE MATERIALIZED VIEW: unable to parse SELECT clause" << std::endl;
-        return true;
-    }
-
-    const std::string sourceRelationName = srcTable;
-    srcTable = resolveTableName(s, srcTable);
-    if (!g_engine.tableExists(s.currentDB, srcTable)) {
-        std::cout << "CREATE MATERIALIZED VIEW: source table not found" << std::endl;
-        return true;
-    }
-
-    dbms::TableSchema srcTbl = g_engine.getTableSchema(s.currentDB, srcTable);
-    std::vector<std::string> colNames;
-    std::vector<size_t> selectedSourceColumns;
-
-    if (selectCols.size() == 1 && selectCols[0] == "*") {
-        for (size_t i = 0; i < srcTbl.len(); ++i) {
-            colNames.push_back(srcTbl.cols[i].dataName);
-            selectedSourceColumns.push_back(i);
-        }
-    } else {
-        for (const auto& cname : selectCols) {
-            bool found = false;
-            for (size_t i = 0; i < srcTbl.len(); ++i) {
-                if (toLower(srcTbl.cols[i].dataName) == cname) {
-                    colNames.push_back(srcTbl.cols[i].dataName);
-                    selectedSourceColumns.push_back(i);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                std::cout << "CREATE MATERIALIZED VIEW: column '" << cname << "' not found" << std::endl;
-                return true;
-            }
-        }
-    }
-
-    if (colNames.empty()) {
-        std::cout << "CREATE MATERIALIZED VIEW: no columns in SELECT" << std::endl;
-        return true;
-    }
-
     std::string backingTable = dbms::StorageEngine::materializedViewPrefix(viewname);
-    dbms::TableSchema tbl;
+    TableSchema tbl;
     tbl.tablename = backingTable;
     tbl.owner = effectiveSessionRole(s);
-    for (size_t outputColumn = 0;
-         outputColumn < selectedSourceColumns.size(); ++outputColumn) {
-        tbl.append(makeColumnFromSource(
-            srcTbl.cols[selectedSourceColumns[outputColumn]],
-            colNames[outputColumn]));
+    std::shared_ptr<PreparedQuery> query;
+    ViewRelationDependencies dependencies;
+    try {
+        query = prepareMaterializedQuery(selectSql, s);
+        auto output = query->output;
+        if (stmt->columnNames.size() > output.size())
+            throw DbError("42601", "CREATE MATERIALIZED VIEW has more column names than columns");
+        for (size_t pos = 0; pos < stmt->columnNames.size(); ++pos) {
+            CatalogManager::QualifiedName name;
+            if (!CatalogManager::parseQualifiedName(stmt->columnNames[pos], name, true) ||
+                !name.schema.empty() || name.name.empty())
+                throw DbError("42601", "invalid materialized view column name");
+            output[pos].name = std::move(name.name);
+        }
+        auto& catalog = g_engine.catalogService().get(s.currentDB);
+        for (const auto& field : viewCatalogAttributes(catalog, output)) {
+            auto column = SQLParser::parseTypeSpecification(type_display::format(
+                g_engine, s.currentDB, field.atttypid, field.atttypmod, &s));
+            column.name = field.attname;
+            Column physical;
+            std::string error;
+            if (!columnDefToColumn(column, s.currentDB, physical, error, s.compatibilityMode))
+                throw DbError("0A000", "cannot store materialized view column " + field.attname);
+            tbl.append(std::move(physical));
+        }
+        dependencies = boundViewRelationDependencies(catalog, s.currentDB, *query);
+        selectSql = qualifyViewSources(*query);
+    } catch (const DbError& error) {
+        std::cout << "CREATE MATERIALIZED VIEW: " << error.what() << std::endl;
+        return true;
     }
 
     if (g_engine.tableExists(s.currentDB, backingTable)) {
@@ -13569,59 +13464,16 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
 
     size_t inserted = 0;
     if (stmt->withData) {
-        const auto parsedConditions =
-            StorageEngine::parseConditions(conditions);
-        std::vector<StorageEngine::SqlRow> sourceRows;
-        const bool scanOk = g_engine.forEachVisibleRow(
-            s.currentDB, srcTable, "SELECT",
-            [&](uint32_t pageId, uint16_t slotId,
-                const char* data, size_t length) {
-                const int64_t rid = StorageEngine::encodeRid(pageId, slotId);
-                StorageEngine::bindNullRow(
-                    &g_engine, s.currentDB, srcTable, rid, srcTbl.len());
-                struct BindingGuard {
-                    ~BindingGuard() { StorageEngine::unbindNullRow(); }
-                } bindingGuard;
-
-                const std::string row(data, length);
-                for (const auto& condition : parsedConditions) {
-                    if (!StorageEngine::evalConditionOnRow(
-                            condition, row, srcTbl)) {
-                        return;
-                    }
-                }
-
-                StorageEngine::SqlRow values;
-                for (size_t outputColumn = 0;
-                     outputColumn < selectedSourceColumns.size();
-                     ++outputColumn) {
-                    const size_t sourceColumn =
-                        selectedSourceColumns[outputColumn];
-                    bool isNull = false;
-                    std::string value = g_engine.extractColumnValue(
-                        row, srcTbl, sourceColumn, s.currentDB, true,
-                        &isNull);
-                    if (isNull) {
-                        values[colNames[outputColumn]] = std::nullopt;
-                    } else {
-                        values[colNames[outputColumn]] = std::move(value);
-                    }
-                }
-                sourceRows.push_back(std::move(values));
+        try {
+            readMaterializedRows(query, tbl, s, [&](StorageEngine::SqlRow row) {
+                const auto status = g_engine.insertRow(s.currentDB, backingTable, row);
+                if (status != DBStatus::OK)
+                    throw DbError(sqlstateForDBStatus(status), "materialized view row copy failed");
+                ++inserted;
             });
-        if (!scanOk) {
-            std::cout << "CREATE MATERIALIZED VIEW: source scan failed"
-                      << std::endl;
+        } catch (const DbError& error) {
+            std::cout << "CREATE MATERIALIZED VIEW: " << error.what() << std::endl;
             return true;
-        }
-        for (const auto& row : sourceRows) {
-            if (g_engine.insertRow(s.currentDB, backingTable, row) !=
-                DBStatus::OK) {
-                std::cout << "CREATE MATERIALIZED VIEW: row copy failed"
-                          << std::endl;
-                return true;
-            }
-            ++inserted;
         }
     }
 
@@ -13646,16 +13498,13 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
             g_engine.catalogService().get(s.currentDB);
         const Oid materializedViewOid = registerMaterializedViewInCatalog(
             catalog, tbl, schemaName, qualifiedName.name, stmt->withData);
-        const auto sourceRelation =
-            catalog.resolveRelationSnapshot(sourceRelationName, {"public"});
-        if (sourceRelation && sourceRelation->oid != materializedViewOid) {
+        for (const auto& [source, column] : dependencies) {
+            if (source == materializedViewOid || column != 0) continue;
             PgDependRow dependency;
             dependency.classid = PgClassOid_Class;
             dependency.objid = materializedViewOid;
-            dependency.objsubid = 0;
             dependency.refclassid = PgClassOid_Class;
-            dependency.refobjid = sourceRelation->oid;
-            dependency.refobjsubid = 0;
+            dependency.refobjid = source;
             dependency.deptype = 'n';
             catalog.addDepend(dependency);
         }
@@ -13738,15 +13587,28 @@ bool DdlExecutor::executeRefreshMaterializedView(
 
     const TableSchema backingSchema =
         g_engine.getTableSchema(s.currentDB, backingTable);
-    MaterializedRefreshRows replacement;
+    std::vector<StorageEngine::SqlRow> replacement;
     if (stmt->withData) {
-        std::string error;
-        std::string sqlstate;
-        if (!buildMaterializedRefreshRows(
-                selectSql, backingSchema, s, replacement,
-                error, sqlstate)) {
-            std::cout << "ERROR: " << error << " (SQLSTATE "
-                      << sqlstate << ")" << std::endl;
+        try {
+            const auto query = prepareMaterializedQuery(selectSql, s);
+            auto& catalog = g_engine.catalogService().get(s.currentDB);
+            const auto space = catalog.getNamespaceByName(materialized->schemaName);
+            const auto relation = space ? catalog.getClassByName(materialized->relationName, space->oid)
+                                        : std::nullopt;
+            if (!relation || relation->relkind != 'm')
+                throw DbError("XX001", "materialized-view catalog entry is missing");
+            const auto previous = catalog.findUserAttributes(relation->oid);
+            if (query->output.size() != previous.size() || previous.size() != backingSchema.len())
+                throw DbError("42804", "stored materialized-view query no longer matches its row type");
+            auto output = query->output;
+            for (size_t pos = 0; pos < output.size(); ++pos)
+                output[pos].name = previous[pos].attname;
+            validateViewReplacement(catalog, previous, viewCatalogAttributes(catalog, output));
+            readMaterializedRows(query, backingSchema, s,
+                [&](StorageEngine::SqlRow row) { replacement.push_back(std::move(row)); });
+        } catch (const DbError& error) {
+            const auto state = error.sqlState() == "42P16" ? "22023" : error.sqlState();
+            std::cout << "ERROR: " << error.message() << " (SQLSTATE " << state << ")" << std::endl;
             return true;
         }
     }
@@ -13762,7 +13624,7 @@ bool DdlExecutor::executeRefreshMaterializedView(
     }
 
     size_t inserted = 0;
-    for (const auto& row : replacement.rows) {
+    for (const auto& row : replacement) {
         status = g_engine.insertRow(s.currentDB, backingTable, row);
         if (status != DBStatus::OK) {
             std::cout << "ERROR: REFRESH MATERIALIZED VIEW row copy failed "
