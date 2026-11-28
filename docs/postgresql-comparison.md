@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 按主键查找需要合并的目标行
+
+PostgreSQL 可以把连接外侧的键传给内侧的索引扫描。用 PostgreSQL 18.6 查看本轮的 `MERGE` 计划，1,024 行目标与一行来源、4,096 行目标与 16 行来源都使用循环连接和目标主键索引。4,096 行目标与 256 行来源选择扫描和哈希连接。SQLite 可以按索引在循环连接内查找行。DuckDB 的连接可以把动态过滤条件传给扫描，在只需找少量行时使用单列索引。 [PostgreSQL 连接计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 连接规划](https://www.sqlite.org/optoverview.html#joins) · [DuckDB 索引扫描](https://duckdb.org/docs/current/guides/performance/indexing)
+
+本项目从实际来源行提取整数键，尝试用同一快照读取目标索引中的候选行，然后检查完整条件。当索引读取无法确认快照或预计触及过多数据页时，沿用目标表扫描。执行中仍使用现有的锁、约束及行版本检查。按成本和表分布在多种连接方案间统一选择仍待实现。 [测试报告](test-report.md#merge-primary-key-20261128) · [性能报告](performance-report-2026-10-30.md#merge-primary-key-cost-20261128)
+
 ## 2026-11-28 · 合并和更新统计的时机
 
 PostgreSQL 的自动维护服务会把累计插入、更新、删除行数与随表大小变化的阈值比较。SQLite 的 `PRAGMA optimize` 可以按需触发 `ANALYZE`，并限制分析范围。DuckDB 提供显式 `ANALYZE` 重算用于连接顺序的统计。 [PostgreSQL 自动维护](https://www.postgresql.org/docs/18/routine-vacuuming.html#AUTOVACUUM) · [SQLite ANALYZE](https://www.sqlite.org/lang_analyze.html) · [DuckDB ANALYZE](https://duckdb.org/docs/lts/sql/statements/analyze)

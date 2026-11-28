@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-27 · 按编号合并数据更快
+
+比如批量更新库存时，数据库可以先找出整数编号相同的商品，再检查其他条件，减少逐条比较的次数。
+
+[使用方法](../MANUAL.md#merge) · [测试报告](../test-report.md#merge-integer-candidates-20261127) · [性能报告](../performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)
+
 ## 2026-11-27 · 几笔库存变动可以直接写进一条命令
 
 把商品编号和新数量直接写进 `MERGE` 命令，就能更新已有商品，也能添加新商品。

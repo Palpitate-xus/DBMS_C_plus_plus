@@ -8,12 +8,15 @@
 
 #include "access/BPTree.h"
 #include "access/HashIndex.h"
+#include "access/PrimaryKeyIndex.h"
 #include "catalog/catalog.h"
 #include "catalog/CatalogService.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
+#include "commands/StoredRowNull.h"
 #include "commands/ViewWriteShape.h"
 #include "common/DbError.h"
+#include "common/Config.h"
 #include "common/SqlSyntax.h"
 #include "expression/ExprEvaluator.h"
 #include "expression/IdentityValue.h"
@@ -50,6 +53,7 @@
 #include <variant>
 
 extern dbms::StorageEngine g_engine;
+extern dbms::Config g_config;
 
 namespace dbms {
 
@@ -5343,7 +5347,7 @@ static std::optional<MergeIntegerColumn> mergeIntegerColumn(
         if (!sources[i].queryDescriptor && !find(sources[i].schema, sources[i].qualifier, i))
             return {};
     }
-    if (!found || found->dataName != ref->column || found->isArray ||
+    if (!found || found->dataName != ref->column || found->isArray || found->isUnsigned ||
         found->generatedKind == 'v' || !found->domainName.empty()) return {};
     const unsigned bits = mergeIntegerBits(found->dataType);
     if (!bits) return {};
@@ -5384,17 +5388,20 @@ static bool readMergeInteger(const StructuredSourceTuple& row, const MergeIntege
     return readMergeInteger(*std::get<const std::map<std::string, std::string>*>(cell), column, key);
 }
 
-struct MergeIntegerCandidates {
+struct MergeIntegerJoin {
+    MergeIntegerColumn target;
     MergeIntegerColumn source;
     bool trailingPredicate;
+};
+
+struct MergeIntegerCandidates {
     std::unordered_map<int64_t, std::vector<size_t>> targets;
     std::vector<size_t> nullTargets;
 };
 
-static std::optional<MergeIntegerCandidates> mergeIntegerCandidates(
+static std::optional<MergeIntegerJoin> mergeIntegerJoin(
     const Expr* condition, const TableSchema& target, const std::string& targetQualifier,
-    const std::vector<StructuredSourceRelation>& sources,
-    const std::vector<std::map<std::string, std::string>>& targetRows) {
+    const std::vector<StructuredSourceRelation>& sources) {
     auto* equality = dynamic_cast<const BinaryOpExpr*>(condition);
     while (equality && lower(equality->op) == "and")
         equality = dynamic_cast<const BinaryOpExpr*>(equality->left.get());
@@ -5405,16 +5412,76 @@ static std::optional<MergeIntegerCandidates> mergeIntegerCandidates(
     auto right = mergeIntegerColumn(equality->right.get(), target, targetQualifier, sources);
     if (!left || !right || left->source.has_value() == right->source.has_value()) return {};
     if (left->source) std::swap(left, right);
-    MergeIntegerCandidates candidates{std::move(*right), equality != condition, {}, {}};
+    return MergeIntegerJoin{std::move(*left), std::move(*right), equality != condition};
+}
+
+static std::optional<MergeIntegerCandidates> mergeIntegerCandidates(
+    const MergeIntegerJoin& join,
+    const std::vector<std::map<std::string, std::string>>& targetRows) {
+    MergeIntegerCandidates candidates;
     candidates.targets.reserve(targetRows.size());
     for (size_t i = 0; i < targetRows.size(); ++i) {
         if ((i & 127U) == 0) checkForQueryInterrupt();
         std::optional<int64_t> key;
-        if (!readMergeInteger(targetRows[i], *left, key)) return {};
+        if (!readMergeInteger(targetRows[i], join.target, key)) return {};
         if (key) candidates.targets[*key].push_back(i);
-        else if (candidates.trailingPredicate) candidates.nullTargets.push_back(i);
+        else if (join.trailingPredicate) candidates.nullTargets.push_back(i);
     }
     return candidates;
+}
+
+static bool tryReadMergePrimaryKeyTargets(Session& session, const std::string& tableName,
+    const TableSchema& table, const MergeIntegerJoin& join,
+    const std::vector<StructuredSourceTuple>& sourceRows,
+    std::vector<std::map<std::string, std::string>>& targetRows,
+    StorageEngine::SqlMutationCallbacks& mutationCandidates) {
+    // The owning index-row bitmap is used by the stored-row decoder only
+    // for the current heap layout. Older layouts retain their scan decoder.
+    if (table.formatVersion != DATA_FILE_FORMAT_VERSION ||
+        table.partitionType != TableSchema::PartitionType::None) return false;
+    const auto keyColumn = primary_key_index::singleKeyColumn(table);
+    if (!keyColumn || table.cols[*keyColumn].dataName != join.target.name || table.cols[*keyColumn].isNull)
+        return false;
+    const size_t workMemKb = session.workMem.effective(g_config.workMemKb);
+    const size_t budget = std::min(workMemKb, std::numeric_limits<size_t>::max() / 1024) * 1024;
+    StorageEngine::IntegerPrimaryKeyMutationRange range{table.physicalRelationId, *keyColumn, {}};
+    std::vector<int64_t> keys;
+    if (sourceRows.size() > budget / (sizeof(int64_t) + sizeof(std::pair<int64_t, int64_t>))) return false;
+    keys.reserve(sourceRows.size());
+    for (size_t i = 0; i < sourceRows.size(); ++i) {
+        if ((i & 127U) == 0) checkForQueryInterrupt();
+        std::optional<int64_t> key;
+        if (!readMergeInteger(sourceRows[i], join.source, key)) return false;
+        // NULL AND a residual predicate can still evaluate that predicate on
+        // every target. Keep the original scan when that evaluation is due.
+        if (!key && join.trailingPredicate) return false;
+        if (key) keys.push_back(*key);
+    }
+    if (keys.empty()) return false;
+    std::sort(keys.begin(), keys.end());
+    for (const int64_t key : keys) {
+        if (range.intervals.empty() || (range.intervals.back().second != INT64_MAX &&
+            key > range.intervals.back().second + 1)) {
+            range.intervals.emplace_back(key, key);
+        } else range.intervals.back().second = key;
+    }
+    const auto selected = g_engine.tryReadOrderedIntegerPrimaryKey(session.currentDB, tableName,
+        table, *keyColumn, false, keys.size(), budget, {}, {}, {}, true, range.intervals);
+    if (!selected) return false;
+    targetRows.reserve(selected->rows.size());
+    for (const auto& row : selected->rows) {
+        detail::ScopedStoredRowNullBitmap bitmap(table, row.nulls);
+        auto& values = targetRows.emplace_back();
+        for (size_t i = 0; i < table.len(); ++i) {
+            const auto& column = table.cols[i];
+            if (column.generatedKind == 'v') continue;
+            bool isNull = false;
+            auto value = g_engine.extractColumnValue(row.data, table, i, session.currentDB, true, &isNull);
+            values.emplace(column.dataName, isNull ? structuredNullValue() : std::move(value));
+        }
+    }
+    mutationCandidates.integerPrimaryKeyRange = std::move(range);
+    return true;
 }
 
 bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
@@ -5749,15 +5816,20 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     visitSource(0);
     if (evaluationFailed) return unsupported("source JOIN predicate evaluation failed");
 
+    const auto integerJoin = sourceRows.empty() ? std::nullopt :
+        mergeIntegerJoin(stmt.joinCondition.get(), targetSchema, targetQualifier, sources);
     std::vector<std::map<std::string, std::string>> targetRows;
-    if (!collectTableRows(s.currentDB, targetTable, targetSchema, "SELECT",
+    StorageEngine::SqlMutationCallbacks mutationCandidates;
+    const bool usedPrimaryKey = integerJoin && bySourceClauses.empty() &&
+        tryReadMergePrimaryKeyTargets(s, targetTable, targetSchema, *integerJoin, sourceRows,
+                                      targetRows, mutationCandidates);
+    if (!usedPrimaryKey && !collectTableRows(s.currentDB, targetTable, targetSchema, "SELECT",
                           targetRows)) {
         return unsupported("target relation could not be read");
     }
 
-    const auto candidateIndex = sourceRows.empty() || targetRows.empty()
-        ? std::nullopt : mergeIntegerCandidates(stmt.joinCondition.get(), targetSchema,
-                                               targetQualifier, sources, targetRows);
+    const auto candidateIndex = integerJoin && !targetRows.empty()
+        ? mergeIntegerCandidates(*integerJoin, targetRows) : std::nullopt;
     const std::vector<size_t> noCandidates;
     std::vector<size_t> candidatesWithNulls;
     std::vector<std::vector<size_t>> sourceMatches(sourceRows.size());
@@ -5778,7 +5850,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         };
         const std::vector<size_t>* candidates = nullptr;
         std::optional<int64_t> key;
-        if (candidateIndex && readMergeInteger(sourceRows[sourceIndex], candidateIndex->source, key)) {
+        if (candidateIndex && readMergeInteger(sourceRows[sourceIndex], integerJoin->source, key)) {
             if (key) {
                 const auto bucket = candidateIndex->targets.find(*key);
                 candidates = bucket == candidateIndex->targets.end() ? &noCandidates : &bucket->second;
@@ -5791,7 +5863,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                                std::back_inserter(candidatesWithNulls));
                     candidates = &candidatesWithNulls;
                 }
-            } else if (!candidateIndex->trailingPredicate) {
+            } else if (!integerJoin->trailingPredicate) {
                 candidates = &noCandidates;
             }
         }
@@ -5976,12 +6048,13 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     std::vector<StorageEngine::UpdateRowImage> updateImages;
     size_t deleted = 0;
     if (!pendingDeletes.empty()) {
-        const StorageEngine::SqlDeleteMatcher matcher = [pendingDeletes](
+        const StorageEngine::SqlDeleteMatcher matcher = [&pendingDeletes](
             const SqlRow& oldValues) {
             return pendingDeletes.count(rowValueKey(logicalValues(oldValues))) != 0;
         };
         const DBStatus status = g_engine.removeRows(
-            s.currentDB, targetTable, {}, &deletedRows, matcher, &deleted,nullptr,deleteVirtualRows.output(),true);
+            s.currentDB, targetTable, {}, &deletedRows, matcher, &deleted,
+            usedPrimaryKey ? &mutationCandidates : nullptr, deleteVirtualRows.output(), true);
         if (status != DBStatus::OK) return mutationFailure("DELETE", status);
         if (deleted != expectedDeletes) {
             std::cout << "ERROR: MERGE target row changed during execution "
@@ -5992,7 +6065,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
 
     size_t updated = 0;
     if (!pendingUpdates.empty()) {
-        const StorageEngine::SqlUpdateResolver resolver = [pendingUpdates](
+        const StorageEngine::SqlUpdateResolver resolver = [&pendingUpdates](
             const SqlRow& oldValues, SqlRow& effectiveUpdates) {
             const auto it = pendingUpdates.find(
                 rowValueKey(logicalValues(oldValues)));
@@ -6000,14 +6073,15 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             effectiveUpdates = it->second;
             return true;
         };
-        const StorageEngine::SqlUpdateMatcher matcher = [pendingUpdates](
+        const StorageEngine::SqlUpdateMatcher matcher = [&pendingUpdates](
             const SqlRow& oldValues) {
             return pendingUpdates.count(
                 rowValueKey(logicalValues(oldValues))) != 0;
         };
         const DBStatus status = g_engine.updateRows(
             s.currentDB, targetTable, {}, {}, &updatedRows, resolver, matcher,
-            &updated, stmt.returning.empty() ? nullptr : &updateImages,nullptr,updateVirtualRows.output(),true);
+            &updated, stmt.returning.empty() ? nullptr : &updateImages,
+            usedPrimaryKey ? &mutationCandidates : nullptr, updateVirtualRows.output(), true);
         if (status != DBStatus::OK) return mutationFailure("UPDATE", status);
         if (updated != expectedUpdates) {
             std::cout << "ERROR: MERGE target row changed during execution "

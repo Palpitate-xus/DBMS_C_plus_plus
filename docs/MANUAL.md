@@ -1554,7 +1554,7 @@ RETURNING inventory_row.id, incoming.quantity;
 
 `USING` 可以直接接普通表、受支持的内连接或交叉连接，也可以接括号中的 `VALUES` 或 `SELECT`。已验证来源查询的筛选、排序、整数行数限制、左连接、只读 `WITH`、对全部筛选行的聚合及 `UNION ALL`。带 `GROUP BY`、`WITH RECURSIVE` 或写入型 `WITH` 的来源查询会报错。`RETURNING` 支持逐个写出来源列，`来源别名.*` 仍待支持。 [来源查询测试](test-report.md#merge-select-20261128)
 
-像示例这样按整数编号匹配时，数据库可以先按编号找出候选行，再检查完整的 `ON` 条件。 [匹配测试](test-report.md#merge-integer-candidates-20261127) · [性能报告](performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)
+像示例这样按整数编号匹配时，数据库可以先按编号找出候选行，再检查完整的 `ON` 条件。目标是普通表，匹配的是单列整数主键，且只需处理少量目标行时，可以直接用主键索引查找。含 `WHEN NOT MATCHED BY SOURCE` 的命令目前会扫描目标表。旧事务快照或需要执行行级访问规则时也会扫描。 [测试报告](test-report.md#merge-primary-key-20261128) · [性能报告](performance-report-2026-10-30.md#merge-primary-key-cost-20261128)
 
 `MERGE` 与其他写入命令一样，达到 `auto_analyze_threshold` 时可在提交后更新查询规划使用的统计信息。默认阈值是 50 条已提交的记录变动。关闭 `auto_analyze` 后仍可以手动执行 `ANALYZE inventory`。 [测试报告](test-report.md#merge-auto-analyze-20261128)
 

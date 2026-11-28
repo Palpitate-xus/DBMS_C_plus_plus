@@ -3,6 +3,7 @@
 
 import importlib.util
 from pathlib import Path
+from random import Random
 import struct
 
 
@@ -303,6 +304,90 @@ def check_select_source_rejections(runner, client, sock):
           names=("id",), types=(23,), tag="SELECT 6")
 
 
+def check_primary_key_targets(runner, client, sock, *, reference=False):
+    check = checked_queries(runner, client, sock)
+    table = "merge_probe_target"
+    check(f"CREATE TABLE {table}(id bigint PRIMARY KEY, qty int CHECK(qty<5000), label text)", tag="CREATE TABLE")
+    long_label = "".join(Random(17).choices("0123456789abcdefghijklmnopqrstuvwxyz", k=9000))
+    short_label = "x" * 48
+    check("BEGIN", tag="BEGIN", ready=b"T")
+    for first in range(1, 1025, 128):
+        batch = ",".join(f"({i},{i},'{long_label if i == 5 else short_label}')" for i in range(first, first+128))
+        check(f"INSERT INTO {table} VALUES " + batch, tag="INSERT 0 128", ready=b"T")
+    check(f"INSERT INTO {table} VALUES ('-9223372036854775808'::bigint,1,'NULL'),"
+          "(9223372036854775807,2,NULL)", tag="INSERT 0 2", ready=b"T")
+    check("COMMIT", tag="COMMIT")
+
+    def counts():
+        frames = client.simple_query(sock, "SELECT * FROM pg_stat_tables")
+        rows, state, message, _, _ = runner.decode_wire_result(frames)
+        assert state is None, message
+        entry = next(row for row in rows if row[0] == table)
+        return tuple(int(counter) for counter in entry[3:5])
+
+    def merge(source, actions, *, indexed, **expected):
+        before = counts() if not reference and indexed is not None else None
+        check(f"MERGE INTO {table} AS t USING {source} " + actions, **expected)
+        if before is not None:
+            delta = tuple(end-start for end, start in zip(counts(), before))
+            assert delta == indexed, (source, actions, delta, indexed)
+
+    field_names, field_types = ("id", "qty", "label"), (20, 23, 25)
+    merge("(SELECT k,v FROM (VALUES ('-9223372036854775808'::bigint,11),"
+          "(5,55),(6,66),(9223372036854775807,22),(9000,99)) AS input(k,v)) AS s",
+          "ON t.id=s.k AND t.id<>6 WHEN MATCHED THEN UPDATE SET qty=s.v RETURNING t.id,t.qty,t.label",
+          indexed=(2, 8), rows=[("-9223372036854775808", "11", "NULL"), ("5", "55", long_label),
+                               ("9223372036854775807", "22", None)],
+          names=field_names, types=field_types, tag="MERGE 3")
+    merge("(VALUES (17::smallint)) s(k)", "ON s.k=t.id WHEN MATCHED THEN DELETE RETURNING t.id",
+          indexed=(2, 2), rows=[("17",)], names=("id",), types=(20,), tag="MERGE 1")
+    merge("(VALUES (9000)) s(k)", "ON t.id=s.k WHEN NOT MATCHED THEN INSERT (id,qty) VALUES (s.k,99)",
+          indexed=(1, 0), tag="MERGE 1")
+    merge("(VALUES (31),(31)) s(k)", "ON t.id=s.k WHEN MATCHED THEN UPDATE SET qty=qty+1",
+          indexed=(1, 1), state="21000")
+    merge("(VALUES (31,47),(32,5000)) s(k,v)", "ON t.id=s.k WHEN MATCHED THEN UPDATE SET qty=s.v",
+          indexed=None, state="23514")
+    check(f"SELECT id,qty FROM {table} WHERE id IN (31,32)", rows=[("31", "31"), ("32", "32")],
+          names=("id", "qty"), types=(20, 23), tag="SELECT 2")
+    check("CREATE TABLE merge_probe_source(k int)", tag="CREATE TABLE")
+    check("INSERT INTO merge_probe_source VALUES (5),(NULL)", tag="INSERT 0 2")
+    merge("merge_probe_source s", "ON t.id=s.k WHEN MATCHED THEN UPDATE SET qty=qty+1",
+          indexed=(2, 2), tag="MERGE 1")
+    merge("(VALUES (36,true),(37,false)) s(k,discard)",
+          "ON t.id=s.k WHEN MATCHED AND s.discard THEN DELETE "
+          "WHEN MATCHED THEN UPDATE SET qty=qty+1 RETURNING t.id,t.qty",
+          indexed=(2, 4), rows=[("36", "36"), ("37", "38")], names=("id", "qty"), types=(20, 23), tag="MERGE 2")
+    merge("(VALUES (5),(NULL)) s(k)", "ON t.id=s.k AND t.qty>0 WHEN MATCHED THEN UPDATE SET qty=56",
+          indexed=(0, 0), tag="MERGE 1")
+    merge("(VALUES (5)) s(k)", "ON t.id=s.k WHEN NOT MATCHED BY SOURCE AND t.id=9 THEN UPDATE SET qty=90",
+          indexed=(0, 0), tag="MERGE 1")
+    check("BEGIN ISOLATION LEVEL SERIALIZABLE", tag="BEGIN", ready=b"T")
+    merge("(VALUES (5)) s(k)", "ON t.id=s.k WHEN MATCHED THEN UPDATE SET qty=57",
+          indexed=(0, 0), tag="MERGE 1", ready=b"T")
+    check("ROLLBACK", tag="ROLLBACK")
+    check("BEGIN", tag="BEGIN", ready=b"T")
+    check(f"UPDATE {table} SET id=9999 WHERE id=35", tag="UPDATE 1", ready=b"T")
+    merge("(VALUES (9999)) s(k)", "ON t.id=s.k WHEN MATCHED THEN UPDATE SET qty=3 RETURNING t.id",
+          indexed=(0, 0), rows=[("9999",)], names=("id",), types=(20,), tag="MERGE 1", ready=b"T")
+    check("ROLLBACK", tag="ROLLBACK")
+
+    check("CREATE ROLE merge_probe_reader", tag="CREATE ROLE")
+    check(f"GRANT SELECT ON {table} TO merge_probe_reader", tag="GRANT")
+    check(f"GRANT UPDATE ON {table} TO merge_probe_reader", tag="GRANT")
+    check(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY", tag="ALTER TABLE")
+    check(f"CREATE POLICY merge_probe_visible ON {table} FOR SELECT TO merge_probe_reader USING(id=5)",
+          tag="CREATE POLICY")
+    check(f"CREATE POLICY merge_probe_writable ON {table} FOR UPDATE TO merge_probe_reader USING(id=5)",
+          tag="CREATE POLICY")
+    check("SET ROLE merge_probe_reader", tag="SET")
+    merge("(VALUES (5),(6)) s(k)", "ON t.id=s.k WHEN MATCHED THEN UPDATE SET qty=200 RETURNING t.id,t.qty",
+          indexed=None, rows=[("5", "200")], names=("id", "qty"), types=(20, 23), tag="MERGE 1")
+    check("RESET ROLE", tag="RESET")
+    check(f"SELECT id,qty FROM {table} WHERE id IN (5,6,9,17,35,9000,9999)",
+          rows=[("5", "200"), ("6", "6"), ("9", "90"), ("35", "35"), ("9000", "99")],
+          names=("id", "qty"), types=(20, 23), tag="SELECT 5")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -450,6 +535,7 @@ def main():
         check_integer_candidates(runner, client, sock)
         check_select_source(runner, client, sock)
         check_select_source_rejections(runner, client, sock)
+        check_primary_key_targets(runner, client, sock)
         print("[MERGE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

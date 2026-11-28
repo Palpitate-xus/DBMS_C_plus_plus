@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 use signed integer primary keys for sparse MERGE targets",
+      "gap_ids": ["DML-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/primary_key_range_mutation_protocol_e2e_test.py", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Compare hits and misses, update and delete, bigint endpoints, long values, NULL results, repeated targets and CHECK errors with PostgreSQL 18.6.",
+        "Verify index-read counters, the scan path for BY SOURCE, NULL with residual predicates and noncurrent views, and RLS filtering.",
+        "Recover mixed indexed changes with both binaries on ext4 and tmpfs, and time six workloads with the prior build and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 apply automatic statistics settings to MERGE and count committed changes",
       "gap_ids": ["DML-04", "OPT-04"],
       "status": "partial",
