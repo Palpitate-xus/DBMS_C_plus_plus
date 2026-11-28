@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 直接列出一大批名称更快了
+
+例如，把许多商品名直接写在一条 `VALUES` 语句里，返回整份清单所需的时间更短了。
+
+[使用方法](../MANUAL.md#standalone-values) · [测试报告](../test-report.md#values-text-literals-20261128) · [性能报告](../performance-report-2026-10-30.md#values-text-literals-cost-20261128)
+
 ## 2026-11-28 · 可以把直接列出的数据标为只读
 
 例如，用 `VALUES` 列出几项库存数量时，可以在句尾加 `FOR READ ONLY`，说明这条语句只用于读取。

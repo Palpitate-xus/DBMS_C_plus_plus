@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 按查询选项采集行数、耗时和缓存访问
+
+普通 SQL 跳过执行步骤的计数与计时。`TIMING OFF` 保留实际行数，`BUFFERS OFF` 跳过缓存汇总。已对照 PostgreSQL 18.6 的受测读写语句、输出与事务效果。整句汇总、其他计划指标及完整输出结构仍有差异。`OPT-16` 保持部分实现。 [测试报告](test-report.md#explain-timing-20261128) · [性能报告](performance-report-2026-10-30.md#explain-timing-cost-20261128)
+
 ## 2026-11-28 · 显示 `VALUES` 的估计和实际行数
 
 受测的独立 `VALUES`、括号写法、`WITH` 和包含 `VALUES` 的集合查询可用文本与 JSON 查看计划。核对了输入及输出行数、语句错误、序列与写入效果和恢复。`SQL-07`、`SQL-11` 和 `OPT-16` 保持部分实现。 [测试报告](test-report.md#explain-values-20261128) · [性能报告](performance-report-2026-10-30.md#explain-values-cost-20261128)

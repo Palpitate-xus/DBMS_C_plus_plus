@@ -15,6 +15,7 @@
 #include <cassert>
 #include <filesystem>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 
 #include "test_utils.h"
@@ -91,6 +92,30 @@ int main() {
     dbms::QueryPlanner::ExplainOptions plain;
     std::string noActuals = dbms::QueryPlanner::explain(plan, &g_engine, db, plain);
     assert(noActuals.find("(actual time=") == std::string::npos);
+
+    using Instrumentation = dbms::IOperator::Instrumentation;
+    using InstrumentationScope = dbms::IOperator::ScopedInstrumentation;
+    root->resetRuntimeStats();
+    {
+        const InstrumentationScope disabled(Instrumentation::Disabled);
+        assert(runPlan(root) == 50);
+        assert(root->runtimeRows() == 0 && root->runtimeLoops() == 0 && root->runtimeMs() == 0.0);
+        try {
+            const InstrumentationScope rowsOnly(Instrumentation::Rows);
+            assert(runPlan(root) == 50);
+            assert(root->runtimeRows() == 50 && root->runtimeLoops() == 51 && root->runtimeMs() == 0.0);
+            throw std::runtime_error("test instrumentation unwinding");
+        } catch (const std::runtime_error&) {
+            assert(dbms::IOperator::instrumentation() == Instrumentation::Disabled);
+        }
+        assert(runPlan(root) == 50);
+        assert(root->runtimeRows() == 50 && root->runtimeLoops() == 51 && root->runtimeMs() == 0.0);
+    }
+    assert(dbms::IOperator::instrumentation() == Instrumentation::Timed);
+    root->resetRuntimeStats();
+    assert(runPlan(root) == 50);
+    assert(root->runtimeRows() == 50 && root->runtimeLoops() == 51 && root->runtimeMs() > 0.0);
+    std::cout << "[ANALYZE] disabled, rows-only and timed instrumentation scopes OK\n";
 
     // ------------------------------------------------------------------
     // 2. Filter above scan: both nodes instrumented, each with its own

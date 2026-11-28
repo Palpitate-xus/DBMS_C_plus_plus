@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 collect executor timing and buffer statistics only when requested",
+      "gap_ids": ["OPT-16"],
+      "status": "partial",
+      "evidence": ["src/interfaces/executor.h", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/explain_analyze_test.cpp", "tests/explain_timing_protocol_e2e_test.py", "tests/dml_explain_execution_protocol_e2e_test.py", "tests/statement_timeout_protocol_e2e_test.py"],
+      "verification": [
+        "Compare 51 plan executions per engine with PostgreSQL 18.6, including TIMING and BUFFERS switches, concurrent connections and execution failure.",
+        "Observe clock calls from the selected SQL operators and verify disabled, row-only and timed modes on native plans.",
+        "Recover committed and failed writes with old and new readers on ext4 and tmpfs. Compare SQL request times with two baseline instances and PostgreSQL."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 explain VALUES and set operands on the actual executor graph",
       "gap_ids": ["SQL-07", "SQL-11", "OPT-16"],
       "status": "partial",

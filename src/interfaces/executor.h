@@ -42,14 +42,25 @@ public:
     // 子算子
     virtual std::vector<IOperator*> children() { return {}; }
 
-    // ------------------------------------------------------------------
-    // Runtime instrumentation for EXPLAIN ANALYZE.
-    // Operators call instrumentNextStart() at the top of next() and
-    // instrumentNextEnd(true/false) before returning; the counters below
-    // accumulate actual time (ms), next() invocations (loops) and emitted
-    // rows. Reading them is always safe; non-instrumented operators stay
-    // zeroed and are simply reported without actuals.
-    // ------------------------------------------------------------------
+    enum class Instrumentation { Disabled, Rows, Timed };
+
+    static Instrumentation instrumentation() { return instrumentation_; }
+
+    // The SQL executor selects a mode for the statement. Nested execution
+    // inherits it unless another EXPLAIN ANALYZE temporarily requests one.
+    class ScopedInstrumentation {
+    public:
+        explicit ScopedInstrumentation(Instrumentation mode)
+            : previous_(instrumentation_) { instrumentation_ = mode; }
+        ~ScopedInstrumentation() { instrumentation_ = previous_; }
+        ScopedInstrumentation(const ScopedInstrumentation&) = delete;
+        ScopedInstrumentation& operator=(const ScopedInstrumentation&) = delete;
+
+    private:
+        Instrumentation previous_;
+    };
+
+    // Loops count next() invocations, including any end-of-stream probe.
     double runtimeMs() const { return runtimeMs_; }
     uint64_t runtimeLoops() const { return runtimeLoops_; }
     uint64_t runtimeRows() const { return runtimeRows_; }
@@ -64,38 +75,47 @@ protected:
     // It contributes time without inventing a next() call or emitted row.
     struct OpenInstrument {
         IOperator* self;
-        std::chrono::steady_clock::time_point tick;
-        explicit OpenInstrument(IOperator* op) : self(op), tick(std::chrono::steady_clock::now()) {}
+        std::chrono::steady_clock::time_point tick{};
+        explicit OpenInstrument(IOperator* op)
+            : self(instrumentation_ == Instrumentation::Timed ? op : nullptr) {
+            if (self) tick = std::chrono::steady_clock::now();
+        }
         ~OpenInstrument() {
-            self->runtimeMs_ += std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - tick).count();
+            if (self) {
+                self->runtimeMs_ += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tick).count();
+            }
         }
     };
 
-    // RAII helper: construct at the top of next(); on ANY return it stops
-    // the clock, counts one loop and, when `emitted` was assigned true,
-    // one output row.
+    // Capture the mode on entry so an operator can temporarily execute a
+    // nested plan under another mode without changing its own accounting.
     struct NextInstrument {
         IOperator* self;
+        Instrumentation mode;
         bool emitted = false;
-        std::chrono::steady_clock::time_point tick;
-        explicit NextInstrument(IOperator* s)
-            : self(s), tick(std::chrono::steady_clock::now()) {}
+        std::chrono::steady_clock::time_point tick{};
+        explicit NextInstrument(IOperator* op) : self(op), mode(instrumentation_) {
+            if (mode == Instrumentation::Timed) tick = std::chrono::steady_clock::now();
+        }
         ~NextInstrument() {
-            self->runtimeMs_ += std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - tick)
-                                    .count();
+            if (mode == Instrumentation::Disabled) return;
+            if (mode == Instrumentation::Timed) {
+                self->runtimeMs_ += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tick).count();
+            }
             ++self->runtimeLoops_;
             if (emitted) ++self->runtimeRows_;
         }
     };
 
 private:
+    // Native plan consumers can still collect actuals by executing a plan
+    // directly and rendering it afterwards.
+    inline static thread_local Instrumentation instrumentation_ = Instrumentation::Timed;
     double runtimeMs_ = 0;
     uint64_t runtimeLoops_ = 0;
     uint64_t runtimeRows_ = 0;
-    bool rtClockActive_ = false;
-    std::chrono::steady_clock::time_point rtTick_{};
 };
 
 } // namespace dbms

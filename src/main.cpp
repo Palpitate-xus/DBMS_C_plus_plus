@@ -5911,8 +5911,12 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
     }
     auto plan = cacheHit ? dbms::OpPtr{} : buildPlan();
     if (opts.analyze) {
-        const auto before = g_engine.getBufferPoolStats();
-        const auto start = std::chrono::steady_clock::now();
+        const dbms::IOperator::ScopedInstrumentation instrumentation(opts.timing
+            ? dbms::IOperator::Instrumentation::Timed : dbms::IOperator::Instrumentation::Rows);
+        const auto before = opts.buffers ? g_engine.getBufferPoolStats()
+                                         : dbms::StorageEngine::BufferPoolStats{};
+        const auto start = opts.timing ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
         size_t rows = 0;
         string row;
         try {
@@ -5928,9 +5932,10 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
         }
         plan->close();
         if (finishExecution) finishExecution();
-        const double milliseconds = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - start).count();
-        const auto after = g_engine.getBufferPoolStats();
+        const double milliseconds = opts.timing ? std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count() : 0.0;
+        const auto after = opts.buffers ? g_engine.getBufferPoolStats()
+                                        : dbms::StorageEngine::BufferPoolStats{};
         dbms::QueryPlanner::ExplainExecutionStats execution;
         execution.actualRows = rows; execution.executionTimeMs = milliseconds;
         execution.sharedHits = after.totalHits >= before.totalHits ? after.totalHits - before.totalHits : 0;
@@ -42128,6 +42133,8 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
     PlanCacheChangeGuard planCacheChange(
         changesPlanCache(dbms::SQLParser::classify(rawSql)));
     const bool outermost = executeDepth == 0;
+    const dbms::IOperator::ScopedInstrumentation instrumentation(outermost
+        ? dbms::IOperator::Instrumentation::Disabled : dbms::IOperator::instrumentation());
     // Wire output capture belongs to this SQL receiver, not recursively
     // executed function/trigger commands. Explicit internal typed consumers
     // request their own result cells without inheriting a row quota or frame.
