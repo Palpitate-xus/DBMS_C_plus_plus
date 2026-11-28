@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 用已提交的变动决定何时更新统计
+
+`MERGE` 使用普通的写入统计规则。自动分析关闭或变动未达到阈值时，跳过自动刷新。提交和提交准备事务时累加实际变动，保存点回滚移除相应的记录。同一行跨分区移动按一次更新计算。自动分析仍使用固定阈值并在提交请求中完成，多列统计及后台调度仍有缺口。`DML-04` 和 `OPT-04` 保持部分实现。 [测试报告](test-report.md#merge-auto-analyze-20261128) · [性能报告](performance-report-2026-10-30.md#merge-auto-analyze-cost-20261128)
+
 ## 2026-11-28 · 用 SELECT 的结果合并数据
 
 `MERGE USING (SELECT ...)` 读取查询生成的带类型行，已验证筛选、排序、左连接、只读 `WITH` 和 `UNION ALL`，以及来源权限、行级规则、语句回滚和二进制参数。带 `GROUP BY` 或递归 `WITH` 的来源查询、可更新视图、直接书写的外连接来源、`RETURNING` 中的来源星号和并发语义仍有缺口。`DML-04`、`DML-05` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#merge-select-20261128) · [性能报告](performance-report-2026-10-30.md#merge-select-cost-20261128)

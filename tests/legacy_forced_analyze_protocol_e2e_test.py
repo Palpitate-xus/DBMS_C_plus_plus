@@ -322,6 +322,21 @@ def main():
         assert after_full < before_full, (before_full, after_full)
         assert query("SELECT count(*) FROM full_option_probe;") == [["1"]]
         check_selected_statistics()
+
+        query("CREATE TABLE merge_stats (id int PRIMARY KEY, v int)", "CREATE TABLE")
+        query("INSERT INTO merge_stats VALUES (1,10),(2,20)", "INSERT 0 2")
+        query("ANALYZE merge_stats", "ANALYZE")
+        files = (stats, stats.with_name(".analyzed_statistics"))
+        before = tuple(file.read_bytes() for file in files)
+        query("MERGE INTO merge_stats AS t USING (VALUES (1,15),(3,30),(4,40)) AS s(k,v) "
+              "ON t.id=s.k WHEN MATCHED THEN UPDATE SET v=s.v "
+              "WHEN NOT MATCHED THEN INSERT (id,v) VALUES (s.k,s.v) "
+              "WHEN NOT MATCHED BY SOURCE THEN DELETE", "MERGE 4")
+        assert tuple(file.read_bytes() for file in files) == before, "MERGE ignored auto_analyze=off"
+        assert query("SELECT id,v FROM merge_stats ORDER BY id") == [["1", "15"], ["3", "30"], ["4", "40"]]
+        query("ANALYZE merge_stats", "ANALYZE")
+        assert b"merge_stats __rows__ 3||" in files[0].read_bytes()
+        assert files[1].read_bytes() != before[1]
         print("[LEGACY FORCED ANALYZE PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

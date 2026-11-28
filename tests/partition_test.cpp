@@ -10,6 +10,7 @@
 #include "commands/TableManage.h"
 #include "commands/DdlExecutor.h"
 #include "catalog/type_registry.h"
+#include "common/Config.h"
 #include "common/DbError.h"
 #include "executor/ExecutionPlan.h"
 #include "storage/PageAllocator.h"
@@ -23,6 +24,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -31,6 +33,7 @@
 #include "test_utils.h"
 
 extern dbms::StorageEngine g_engine;
+extern dbms::Config g_config;
 static void cleanup(const std::string& db) { if (std::filesystem::exists(db)) std::filesystem::remove_all(db); }
 
 static dbms::TableSchema makeSchema(const std::string& tname, const std::vector<std::string>& colDefs) {
@@ -1710,6 +1713,47 @@ static void test_analyze_partition_progress() {
     std::cout << "[PART] ANALYZE inherited progress and cleanup OK" << std::endl;
 }
 
+static void test_partition_auto_analyze_counts_logical_rows() {
+    using dbms::DBStatus;
+    struct Restore {
+        bool enabled = g_config.autoAnalyzeEnabled;
+        int threshold = g_config.autoAnalyzeThreshold;
+        ~Restore() {
+            g_config.autoAnalyzeEnabled = enabled;
+            g_config.autoAnalyzeThreshold = threshold;
+        }
+    } restore;
+    g_config.autoAnalyzeEnabled = true;
+    g_config.autoAnalyzeThreshold = 2;
+    const std::string db = testDbPath("part_analyze_rows");
+    const std::string table = "events";
+    cleanup(db);
+    dbms::StorageEngine writer;
+    assert(writer.createDatabase(db, "utf8") == DBStatus::OK);
+    auto schema = makeSchema(table, {"id int", "bucket int"});
+    schema.partitionType = dbms::TableSchema::PartitionType::Range;
+    schema.partitionKey = "bucket";
+    schema.rangePartitions = {{"low", "10"}, {"high", "20"}};
+    assert(writer.createTable(db, schema) == DBStatus::OK);
+    assert(writer.beginTransaction(db) == DBStatus::OK);
+    assert(writer.insertRow(db, table, {{"id", "1"}, {"bucket", "5"}}) == DBStatus::OK);
+    assert(writer.insertRow(db, table, {{"id", "2"}, {"bucket", "6"}}) == DBStatus::OK);
+    assert(writer.commitTransaction() == DBStatus::OK);
+    const auto stats = [&] {
+        std::ifstream input(std::filesystem::path(db) / ".stats");
+        assert(input.is_open());
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    const auto initial = stats();
+    assert(initial.find("events __rows__ 2||") != std::string::npos);
+    assert(writer.updateRows(db, table, {{"bucket", "15"}}, {"=id 1"}) == DBStatus::OK);
+    assert(stats() == initial);
+    assert(writer.removeRows(db, table, {"=id 2"}) == DBStatus::OK);
+    assert(stats().find("events __rows__ 1||") != std::string::npos);
+    assert(rowCountInPartitions(db, table, {"high"}) == 1);
+    cleanup(db);
+}
+
 int main() {
     dbms::TypeRegistry::instance().bootstrap();
     test_relation_name_storage_collision_guard();
@@ -1730,6 +1774,7 @@ int main() {
     test_partition_scan_uses_leaf_nulls();
     test_partition_sort_reads_long_values_for_output_rows();
     test_analyze_partition_progress();
+    test_partition_auto_analyze_counts_logical_rows();
     std::cout << "[PART] all passed" << std::endl;
     return 0;
 }

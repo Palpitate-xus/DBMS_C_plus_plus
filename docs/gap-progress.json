@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 apply automatic statistics settings to MERGE and count committed changes",
+      "gap_ids": ["DML-04", "OPT-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/analyzed_scalar_auto_protocol_e2e_test.py", "tests/legacy_forced_analyze_protocol_e2e_test.py", "tests/partition_test.cpp", "tests/prepared_transaction_test.cpp"],
+      "verification": [
+        "Inspect the two statistics files with automatic analysis disabled, and verify the configured threshold, savepoint rollback, and prepared commit and rollback.",
+        "Verify updates that move between partitions count once and that statistics remain readable through forced restart on ext4 and tmpfs.",
+        "Count actual statistics publications and compare complete MERGE request times and persisted rows on both local builds and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 use the result of SELECT as a MERGE source",
       "gap_ids": ["DML-04", "DML-05", "PROTO-04"],
       "status": "partial",

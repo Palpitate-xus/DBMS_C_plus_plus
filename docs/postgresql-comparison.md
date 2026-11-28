@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并和更新统计的时机
+
+PostgreSQL 的自动维护服务会把累计插入、更新、删除行数与随表大小变化的阈值比较。SQLite 的 `PRAGMA optimize` 可以按需触发 `ANALYZE`，并限制分析范围。DuckDB 提供显式 `ANALYZE` 重算用于连接顺序的统计。 [PostgreSQL 自动维护](https://www.postgresql.org/docs/18/routine-vacuuming.html#AUTOVACUUM) · [SQLite ANALYZE](https://www.sqlite.org/lang_analyze.html) · [DuckDB ANALYZE](https://duckdb.org/docs/lts/sql/statements/analyze)
+
+本项目让 `MERGE` 沿用写入后的统计维护规则。达到配置的固定阈值时，目前仍在提交请求内执行分析；随表大小调整阈值、后台分析及完整的查询规划统计还待实现。 [验证范围](test-report.md#merge-auto-analyze-20261128) · [性能报告](performance-report-2026-10-30.md#merge-auto-analyze-cost-20261128)
+
 ## 2026-11-28 · 用查询生成合并来源
 
 PostgreSQL 的 `MERGE` 支持用 `SELECT` 或 `VALUES` 生成来源行，再把它们与目标表连接。DuckDB 的 `MERGE INTO` 也接受括号中的 `SELECT`。SQLite 的 `INSERT ... SELECT` 同样允许先由查询生成要写入记录，来源可以含排序、行数限制或集合运算。 [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [DuckDB MERGE INTO](https://duckdb.org/docs/stable/sql/statements/merge_into) · [SQLite INSERT](https://www.sqlite.org/lang_insert.html)

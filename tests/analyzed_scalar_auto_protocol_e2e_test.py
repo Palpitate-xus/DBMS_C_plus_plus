@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automatic ANALYZE observes committed INSERT/UPDATE/DELETE, never a subabort."""
+"""Automatic ANALYZE samples committed writes, including MERGE."""
 import importlib.util
 import json
 import os
@@ -56,7 +56,7 @@ def main():
             (evidence / (label + ".bin")).write_bytes(snapshot.read_bytes())
         return integer_snapshot(snapshot, population)
 
-    def query(sql):
+    def query(sql, expected_tag=None):
         nonlocal commands
         commands += 1
         messages = client.simple_query(server["sock"], sql)
@@ -67,6 +67,8 @@ def main():
         assert state is None, (sql, state, message)
         if sql.startswith("ANALYZE"):
             assert tag == "ANALYZE", (sql, tag)
+        if expected_tag is not None:
+            assert tag == expected_tag, (sql, tag)
         return rows
 
     def insert(first, last):
@@ -120,18 +122,72 @@ def main():
         assert next_generation > generation
         planner_population(50)
 
+        before_merge = snapshot.read_bytes()
+        update = ("MERGE INTO automatic_scalar AS t USING (VALUES (1)) AS s(k) ON t.i=s.k "
+                  "WHEN MATCHED THEN UPDATE SET i=0")
+        query(update, "MERGE 1")
+        assert snapshot.read_bytes() == before_merge, "a single MERGE row forced statistics refresh"
+
+        def merge_insert(first, last):
+            values = ",".join(f"({value})" for value in range(first, last + 1))
+            query(f"MERGE INTO automatic_scalar AS t USING (VALUES {values}) AS s(k) ON t.i=s.k "
+                  "WHEN NOT MATCHED THEN INSERT (i) VALUES (s.k)", f"MERGE {last - first + 1}")
+
+        query("BEGIN")
+        merge_insert(51, 99)
+        assert snapshot.read_bytes() == before_merge, "uncommitted MERGE published statistics"
+        query("COMMIT")
+        population([0] + list(range(2, 100)))
+        generation = inspect(99, "after-committed-merge99")
+        assert generation == next_generation + 1, "the threshold must trigger exactly one analysis"
+        planner_population(99)
+
+        before_rollback = snapshot.read_bytes()
+        query("BEGIN")
+        query("SAVEPOINT pending_merge")
+        merge_insert(100, 149)
+        assert snapshot.read_bytes() == before_rollback
+        query("ROLLBACK TO SAVEPOINT pending_merge")
+        query("COMMIT")
+        assert snapshot.read_bytes() == before_rollback, "rolled-back MERGE published statistics"
+        population([0] + list(range(2, 100)))
+
+        query("MERGE INTO automatic_scalar AS t USING (VALUES (0)) AS s(k) ON t.i=s.k "
+              "WHEN MATCHED THEN UPDATE SET i=-1", "MERGE 1")
+        assert snapshot.read_bytes() == before_rollback, "rolled-back rows counted toward threshold"
+
+        query("BEGIN")
+        merge_insert(100, 148)
+        query("PREPARE TRANSACTION 'auto_analyze_merge_commit'", "PREPARE TRANSACTION")
+        assert snapshot.read_bytes() == before_rollback
+        population([-1] + list(range(2, 100)))
+        query("COMMIT PREPARED 'auto_analyze_merge_commit'", "COMMIT PREPARED")
+        population([-1] + list(range(2, 149)))
+        next_generation = inspect(148, "after-prepared-merge148")
+        assert next_generation == generation + 1
+        planner_population(148)
+
+        prepared_commit = snapshot.read_bytes()
+        query("BEGIN")
+        merge_insert(149, 198)
+        query("PREPARE TRANSACTION 'auto_analyze_merge_rollback'", "PREPARE TRANSACTION")
+        query("ROLLBACK PREPARED 'auto_analyze_merge_rollback'", "ROLLBACK PREPARED")
+        assert snapshot.read_bytes() == prepared_commit
+        query("INSERT INTO automatic_scalar VALUES (149)", "INSERT 0 1")
+        assert snapshot.read_bytes() == prepared_commit, "aborted prepared rows counted toward threshold"
+
         query("ALTER SYSTEM SET auto_analyze=off")
         assert query("SELECT pg_reload_conf()") == [["t"]]
         disabled = snapshot.read_bytes()
         insert(1001, 1055)
-        population(list(range(1, 51)) + list(range(1001, 1056)))
+        population([-1] + list(range(2, 150)) + list(range(1001, 1056)))
         assert snapshot.read_bytes() == disabled, "disabled automatic analysis ran"
         query("ANALYZE automatic_scalar")
-        assert inspect(105, "disabled-then-explicit105") > next_generation
-        planner_population(105)
+        assert inspect(204, "disabled-then-explicit204") > next_generation
+        planner_population(204)
         trace["complete"] = True
         print("ANALYZED_SCALAR_AUTO_PROTOCOL commands=" + str(commands) +
-              " committed_insert_update_delete=1 rollback_unchanged=1 disabled_explicit=1")
+              " committed_insert_update_delete_merge=1 rollback_unchanged=1 disabled_explicit=1")
     finally:
         runner.stop_ours(server)
         trace["server_exit"] = server["process"].returncode

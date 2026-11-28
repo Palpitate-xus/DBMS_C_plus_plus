@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 合并遵循自动统计设置
+
+`MERGE` 与普通写入共用 `auto_analyze` 和 `auto_analyze_threshold`。达到阈值后，统计更新读取提交后的数据。普通提交和 `COMMIT PREPARED` 都会计入变动，回滚及撤销到保存点会舍弃对应变动。关闭自动分析时，可以执行显式 `ANALYZE`。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-auto-analyze-20261128)
+
 ## 2026-11-28 · 合并前可以查询来源数据
 
 `MERGE USING (SELECT ...)` 可筛选来源数据并在 `RETURNING` 中取回实际来源列。已验证的查询包括排序和整数行数限制、左连接、只读 `WITH` 和 `UNION ALL`。写入型或递归 `WITH` 及 `GROUP BY` 在来源中返回 `0A000`。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-select-20261128)

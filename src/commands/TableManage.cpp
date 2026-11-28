@@ -33732,7 +33732,7 @@ DBStatus StorageEngine::insertInternal(
         }
         logTxnInsert(tablename, rid, strippedRow,
                      bloomNulls.empty() ? nullptr : &bloomNulls, heapFork,
-                     heapFork != 0 ? tbl.physicalRelationId : 0);
+                     heapFork != 0 ? tbl.physicalRelationId : 0, !replacement);
     }
 
     // Index writes are part of the INSERT atomicity boundary.  A failed
@@ -59524,7 +59524,7 @@ bool StorageEngine::undoPartitionMutation(const TxnLogEntry& entry) {
 void StorageEngine::logTxnInsert(const std::string& tableName, int64_t rowIdx,
                                  const std::string& rowData,
                                  const std::vector<bool>* rowNulls, uint32_t heapFork,
-                                 uint64_t partitionRelation) {
+                                 uint64_t partitionRelation, bool countsForAnalyze) {
     // Executor-owned CTE/derived relations are dropped before the outer SQL
     // command returns.  They must not leave undo entries that point at files
     // which no longer exist when an explicit transaction later rolls back.
@@ -59538,6 +59538,9 @@ void StorageEngine::logTxnInsert(const std::string& tableName, int64_t rowIdx,
     entry.rowData = rowData;
     entry.heapFork = heapFork;
     entry.partitionRelation = partitionRelation;
+    // A partition UPDATE's old version is logged separately. Together the
+    // two physical entries count as one changed row for automatic analysis.
+    entry.countsForAnalyze = countsForAnalyze;
     if (rowNulls) {
         auto owner = std::make_shared<TxnLogEntry::BloomNullSnapshot>();
         owner->row = *rowNulls;
@@ -60840,6 +60843,21 @@ void StorageEngine::discardDdlStatementBackup(
     (void)discardOwnedPhysicalBackup(backup, context.txnDB);
 }
 
+static void analyzeCommittedChanges(StorageEngine& engine, const std::string& database,
+                                    const std::map<std::string, size_t>& changedRows) {
+    for (const auto& [table, count] : changedRows) {
+        try {
+            engine.recordModification(database, table, count);
+            engine.maybeAutoAnalyze(database, table);
+        } catch (const std::exception& error) {
+            // Keep the successful COMMIT response even if statistics need
+            // to be retried after the next write.
+            std::cerr << "[statistics] committed with ANALYZE pending for "
+                      << database << "/" << table << ": " << error.what() << std::endl;
+        }
+    }
+}
+
 DBStatus StorageEngine::commitTransaction() {
     if (transactionContext().createTableUndoCleanupFailed) {
         (void)rollbackTransaction();
@@ -61046,8 +61064,12 @@ DBStatus StorageEngine::commitTransaction() {
     // manager IX is physically exclusive, so another writer cannot change the
     // heap between the snapshot scan and this transaction becoming visible.
     auto& committingContext = transactionContext();
+    std::map<std::string, size_t> committedChanges;
     for (const auto& entry : committingContext.txnLog) {
         committingContext.specializedIndexTables.insert(entry.tableName);
+        // Rollback to a savepoint truncates this log. The index worklist also
+        // holds restored tables, which can have no remaining writes.
+        if (entry.countsForAnalyze) ++committedChanges[entry.tableName];
     }
     for (const auto& tableName : committingContext.specializedIndexTables) {
         if (!tableExists(committingContext.txnDB, tableName)) continue;
@@ -61405,10 +61427,7 @@ DBStatus StorageEngine::commitTransaction() {
     }
     transactionContext().txnLog.clear();
     transactionContext().txnHeapWritebackPages.clear();
-    // This set already owns every table changed by the committed transaction.
-    // Move its nodes without allocating after the durable COMMIT boundary.
-    std::set<std::string> committedAnalysisTables;
-    committedAnalysisTables.swap(transactionContext().specializedIndexTables);
+    transactionContext().specializedIndexTables.clear();
     // Logical decoding: rollback discards buffered changes — subscribers
     // never see uncommitted work.
     transactionContext().txnLogicalChanges.clear();
@@ -61449,18 +61468,7 @@ DBStatus StorageEngine::commitTransaction() {
     transactionContext().databaseSharedLock.reset();
     transactionContext().databaseTxnMutex.reset();
     flushDeferredSequences();
-    if (g_config.autoAnalyzeEnabled) {
-        for (const auto& table : committedAnalysisTables) {
-            try {
-                maybeAutoAnalyze(committingDb, table);
-            } catch (const std::exception& error) {
-                // Statistics are retryable maintenance. COMMIT is already
-                // durable and must not become an apparent statement failure.
-                std::cerr << "[statistics] committed with ANALYZE pending for "
-                    << committingDb << "/" << table << ": " << error.what() << std::endl;
-            }
-        }
-    }
+    analyzeCommittedChanges(*this, committingDb, committedChanges);
     return DBStatus::OK;
 }
 
@@ -63364,8 +63372,10 @@ DBStatus StorageEngine::commitPrepared(const std::string& xid) {
     }
 
     std::set<std::string> specializedTables;
+    std::map<std::string, size_t> committedChanges;
     for (const auto& entry : record.log) {
         specializedTables.insert(entry.tableName);
+        ++committedChanges[entry.tableName];
     }
     lockManager_.setResourceNamespace(savedDB);
     for (const auto& tableName : specializedTables) {
@@ -63509,6 +63519,7 @@ DBStatus StorageEngine::commitPrepared(const std::string& xid) {
         std::cerr << "[2PC] committed with prepared metadata retained for recovery: "
                   << pfile << std::endl;
     }
+    analyzeCommittedChanges(*this, savedDB, committedChanges);
     return DBStatus::OK;
 }
 
@@ -66044,6 +66055,7 @@ void StorageEngine::resetDeadTupleCount(const std::string& dbname,
 void StorageEngine::recordModification(const std::string& dbname,
                                        const std::string& tablename,
                                        size_t delta) {
+    if (delta == 0 || transactionContext().inTransaction) return;
     auto key = std::make_pair(dbname, tablename);
     std::lock_guard<std::mutex> lock(modifyMutex_);
     modifyCounts_[key] += delta;

@@ -2636,6 +2636,7 @@ private:
         std::shared_ptr<const BloomNullSnapshot> bloomNulls;
         uint32_t heapFork = 0;
         uint64_t partitionRelation = 0;
+        bool countsForAnalyze = true;
     };
     struct TxnHeapPage {
         std::string tableName;
@@ -2650,7 +2651,7 @@ private:
     void logTxnInsert(const std::string& tableName, int64_t rowIdx,
                       const std::string& rowData,
                       const std::vector<bool>* rowNulls, uint32_t heapFork,
-                      uint64_t partitionRelation);
+                      uint64_t partitionRelation, bool countsForAnalyze);
     bool hasPartitionHeapWrites(const std::string& dbname, const std::string& table = "") const;
     std::shared_ptr<PageAllocator> transactionPartitionHeap(
         const std::string& dbname, const std::string& table, uint32_t fork,

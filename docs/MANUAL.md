@@ -1556,6 +1556,8 @@ RETURNING inventory_row.id, incoming.quantity;
 
 像示例这样按整数编号匹配时，数据库可以先按编号找出候选行，再检查完整的 `ON` 条件。 [匹配测试](test-report.md#merge-integer-candidates-20261127) · [性能报告](performance-report-2026-10-30.md#merge-integer-candidate-cost-20261127)
 
+`MERGE` 与其他写入命令一样，达到 `auto_analyze_threshold` 时可在提交后更新查询规划使用的统计信息。默认阈值是 50 条已提交的记录变动。关闭 `auto_analyze` 后仍可以手动执行 `ANALYZE inventory`。 [测试报告](test-report.md#merge-auto-analyze-20261128)
+
 ### REPLACE INTO (MySQL 兼容)
 
 仅在显式 `extended` 兼容模式下可用；默认 `postgresql18` 模式返回
