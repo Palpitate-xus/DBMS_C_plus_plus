@@ -1,27 +1,27 @@
 # 更新日志
 
 <details>
-<summary>合并时可以直接使用默认值</summary>
+<summary>同步库存时，可以自动给新商品编号</summary>
 
-比如新增库存记录时，只需写出手头有的值，数据库可以自动编号并填上默认数量。
+用一条 `MERGE` 命令同步库存时，数据库可以给新增商品自动编号，也可以按表的设置填上默认数量。
 
 2026-11-28 · [使用方法](docs/MANUAL.md#merge) · [测试报告](docs/test-report.md#merge-insert-actions-20261128) · [性能报告](docs/performance-report-2026-10-30.md#merge-insert-actions-cost-20261128)
 
 </details>
 
 <details>
-<summary>合并少量记录时，可以按主键直接找</summary>
+<summary>按编号同步库存，少改几件更快</summary>
 
-比如给大商品表里的几件商品更新库存，数据库可以直接找到这几条记录，省去扫描整张表的时间。
+如果表用商品编号来唯一识别每件商品（也就是主键），数据库可以直接找到要改的商品，省去扫描整张表的时间。
 
 2026-11-28 · [使用方法](docs/MANUAL.md#merge) · [测试报告](docs/test-report.md#merge-primary-key-20261128) · [性能报告](docs/performance-report-2026-10-30.md#merge-primary-key-cost-20261128)
 
 </details>
 
 <details>
-<summary>合并少量记录时，省去重复统计</summary>
+<summary>零星更新库存时，少做几次整表统计</summary>
 
-比如只改一件商品的库存，数据库可以按正常规则等修改积累到一定数量，再重算整张表的统计信息。
+连续同步几笔库存变动时，数据库会累计已经保存的改动，达到设定数量后才自动更新用来选择查询方式的统计信息。
 
 2026-11-28 · [使用方法](docs/MANUAL.md#merge) · [测试报告](docs/test-report.md#merge-auto-analyze-20261128) · [性能报告](docs/performance-report-2026-10-30.md#merge-auto-analyze-cost-20261128)
 
