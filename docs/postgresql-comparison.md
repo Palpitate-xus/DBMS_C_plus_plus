@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-28 · 带来源表的更新和删除按复合主键找目标
+
+PostgreSQL 的 `UPDATE ... FROM` 和 `DELETE ... USING` 用其他表挑出要改的记录，也可返回来源列。SQLite 3.51.1 在受测的 `UPDATE ... FROM` 中先按两列主键查找目标，再按编号查找来源。DuckDB 也支持 `UPDATE ... FROM` 和 `DELETE ... USING`。 [PostgreSQL 更新](https://www.postgresql.org/docs/18/sql-update.html) · [PostgreSQL 删除](https://www.postgresql.org/docs/18/sql-delete.html) · [SQLite 更新](https://www.sqlite.org/lang_update.html#update_from) · [DuckDB 更新](https://duckdb.org/docs/2.0/sql/statements/update) · [DuckDB 删除](https://duckdb.org/docs/2.0/sql/statements/delete)
+
+本项目把已有的目标主键查找用于带来源表的写入。完整主键已知且索引确认命中时，只检查这条目标记录，从原来的来源行中取值。未命中时沿用原有扫描来保留来源查询的计算和报错。 [测试报告](test-report.md#joined-composite-mutation-20261128)
+
 ## 2026-11-28 · 按完整主键定位后检查其他条件
 
 PostgreSQL 可把主键等值条件交给索引扫描，额外的状态条件作为扫描的过滤条件。在 SQLite 3.51.1 上，两种条件书写顺序的更新和删除都用到了复合主键索引。DuckDB 的 ART 可以为多列约束维护索引，ART 索引扫描目前只适用于符合条件的单列索引。 [PostgreSQL 计划说明](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html) · [DuckDB 索引扫描](https://duckdb.org/docs/2.0/guides/performance/indexing#art-index-scans)

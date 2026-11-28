@@ -7174,6 +7174,7 @@ public:
             auto node=sourceNode(owner,source,outer);
             PreparedDmlSourceRows rows;rows.occurrences=node->occurrences;
             rows.read=[node](size_t index,RowContext& row){node->ensure();if(index>=node->rows.size())return false;row=node->rows[index];return true;};
+            rows.materializesOnFirstRead = true;
             return rows;
         };
     }
@@ -8079,19 +8080,24 @@ class BoundDmlExecution {
             callbacks.integerHeapEquality = boundIntegerHeapEquality(where, table_, target_->ordinal);
         return {};
     }
-    std::string joinedTargetPrimaryKeyProbe(const Expr* where) const {
+    std::vector<std::string> joinedTargetPrimaryKeyProbe(const Expr* where) const {
         // Keep predicates to the right of an effectful expression in their
         // original order. Virtual target inputs can also execute expressions
         // when an original row is decoded for the join.
         if (std::any_of(table_.cols.begin(), table_.cols.end(),
                        [](const Column& column) { return column.generatedKind == 'v'; })) return {};
+        // Removing earlier targets must leave source evaluation ahead of all
+        // joined WHERE and SET effects. The built-in readers fill their cache
+        // on the first read, including any errors from later source rows.
+        if (!viewSource_ && source_.materializesOnFirstRead) {
+            auto conditions = boundCompositePrimaryKeyCandidates(where, table_, target_->ordinal, query_.get());
+            if (!conditions.empty()) return conditions;
+        }
         while (const auto* binary = dynamic_cast<const BinaryOpExpr*>(where)) {
             if (binary->op != "AND" || binary->preparedSubquery) break;
             where = binary->left.get();
         }
-        auto conditions = integerEqualityCandidates(where);
-        if (conditions.empty()) return {};
-        return std::move(conditions.front());
+        return integerEqualityCandidates(where);
     }
     DmlResult result(const std::vector<ReturningRowImage>& rows,const std::string& command,size_t count,
                      const std::vector<RowContext>* sources=nullptr,

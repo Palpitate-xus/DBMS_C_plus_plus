@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-28 · 带来源表的写入用复合主键定位
+
+`UPDATE ... FROM` 和 `DELETE ... USING` 可用已知的完整复合主键跳过无关目标记录。来源读取、锁后复查和结果列仍按原语句执行。`DML-03` 保持部分实现，来源记录直接提供主键值的写法仍使用原有连接。 [测试报告](test-report.md#joined-composite-mutation-20261128) · [性能报告](performance-report-2026-10-30.md#joined-composite-mutation-cost-20261128)
+
 ## 2026-11-28 · 带附加条件的复合主键更新和删除
 
 按完整主键查找的更新和删除，可以在索引定位后检查状态等条件。可证明无副作用的简单条件可以写在主键比较之前。锁后仍检查完整条件。条件求值次序、NULL、旧快照及回滚恢复均有专项覆盖。`DML-01` 保持部分实现。 [测试报告](test-report.md#composite-mutation-filter-20261128) · [性能报告](performance-report-2026-10-30.md#composite-mutation-filter-cost-20261128)

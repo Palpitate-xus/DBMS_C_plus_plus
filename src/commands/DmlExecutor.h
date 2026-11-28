@@ -93,6 +93,7 @@ struct PreparedDmlSourceRows {
     // row supplies exact source/column ordinal cells, including NULL extension.
     std::vector<size_t> occurrences;
     std::function<bool(size_t, RowContext&)> read;
+    bool materializesOnFirstRead = false;
 };
 using PreparedDmlSourceFactory = std::function<PreparedDmlSourceRows(
     const Stmt*, const FromItem*, const RowContext&)>;

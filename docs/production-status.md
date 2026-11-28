@@ -6,6 +6,10 @@
 
 截至 2026-11-28，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-28 · 参考其他表修改订单时先按编号找订单
+
+带来源表的更新或删除也可以按完整复合主键定位，命中后再检查来源和原有条件。旧快照或索引未命中时沿用表扫描。 [用法](MANUAL.md#write-by-primary-key) · [测试报告](test-report.md#joined-composite-mutation-20261128) · [性能报告](performance-report-2026-10-30.md#joined-composite-mutation-cost-20261128)
+
 ## 2026-11-28 · 按主键找到订单，再检查状态
 
 更新或删除时，可以按完整的复合主键查找记录，再检查状态等条件。受支持的简单条件写在主键条件前后都可以。订单在等待锁时变了状态，写入前会用最新可见的记录重新核对。 [用法](MANUAL.md#write-by-primary-key) · [测试报告](test-report.md#composite-mutation-filter-20261128) · [性能报告](performance-report-2026-10-30.md#composite-mutation-filter-cost-20261128)

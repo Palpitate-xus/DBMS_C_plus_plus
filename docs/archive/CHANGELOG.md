@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-28 · 可以单独查看查询总耗时
+
+查订单时，可以只看整条查询花了多久，并保留各步骤的行数。
+
+[使用方法](../MANUAL.md#explain-summary) · [测试报告](../test-report.md#explain-summary-20261128) · [性能报告](../performance-report-2026-10-30.md#explain-summary-cost-20261128)
+
 ## 2026-11-28 · 关掉计时也能查看查询行数
 
 例如，查未发货的订单时，关掉计时后仍能看到每一步处理了多少行。

@@ -22139,6 +22139,7 @@ class PreparedWithDmlRuntime {
             auto node=sourceNode(owner,source,outer,frames,provider);
             dbms::PreparedDmlSourceRows rows;rows.occurrences=node->occurrences;
             rows.read=[node](size_t index,dbms::RowContext& row){node->ensure();if(index>=node->rows.size())return false;row=node->rows[index];return true;};
+            rows.materializesOnFirstRead = true;
             return rows;
         };
     }

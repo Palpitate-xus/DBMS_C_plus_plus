@@ -85,6 +85,7 @@ def main():
         query(f"INSERT INTO {source} VALUES(3,324),(4,12),(5,15),(6,18)", tag="INSERT 0 4")
         query("CREATE SEQUENCE integer_point_join_calls", tag="CREATE SEQUENCE")
         query("CREATE SEQUENCE integer_point_empty_calls", tag="CREATE SEQUENCE")
+        query("CREATE SEQUENCE compound_join_set_calls", tag="CREATE SEQUENCE")
         query(f"CREATE TABLE {placement}(id INT PRIMARY KEY,v INT NOT NULL,pad VARCHAR(504))", tag="CREATE TABLE")
         wide_values = ",".join(f"({i},{3 * i},'{padding}')" for i in range(1, 46))
         query(f"INSERT INTO {placement} VALUES {wide_values}", tag="INSERT 0 45")
@@ -180,17 +181,17 @@ def main():
                 rows = reply(client.read_until_ready(worker), sql, tag=tag, ready=ready, returning=True)
                 assert sorted(rows) == expected, (sql, rows)
 
-            def joined_rekey(sql, key, tag):
+            def joined_rekey(sql, rekey, tag, name=table_key):
                 work("BEGIN ISOLATION LEVEL READ COMMITTED", tag="BEGIN", ready=b"T")
                 query("BEGIN ISOLATION LEVEL READ COMMITTED", tag="BEGIN", ready=b"T")
-                query(f"UPDATE {table_key} SET id={100+key} WHERE id={key}", tag="UPDATE 1", ready=b"T")
+                query(rekey, tag="UPDATE 1", ready=b"T")
                 worker.sendall(client.typed(b"Q", sql.encode() + b"\0"))
                 deadline = time.monotonic() + 5
                 while True:
                     assert not select.select([worker], [], [], 0)[0] and time.monotonic() < deadline, sql
                     locks = query("SELECT * FROM pg_locks", ready=b"T")
                     if any(row[3:] == ["wait", "f"] for row in locks):
-                        assert any(row[2].startswith(f"info\x1f{table_key}:") and row[3:] == ["exclusive", "t"]
+                        assert any(row[2].startswith(f"info\x1f{name}:") and row[3:] == ["exclusive", "t"]
                                    for row in locks), locks
                         break
                     time.sleep(0.01)
@@ -233,6 +234,17 @@ def main():
                   "UPDATE 1", [["3", "333"]], name=table_key)
             point(f"DELETE FROM {table_key} t USING {source} s WHERE t.id=4 AND t.id=s.id RETURNING t.id,t.v",
                   "DELETE 1", [["4", "12"]], name=table_key)
+            point(f"UPDATE {pair} t SET v=t.v+s.n FROM {source} s "
+                  "WHERE t.id=3 AND t.v=9 AND t.id=s.id RETURNING t.id,t.v",
+                  "UPDATE 1", [["3", "333"]], name=pair)
+            point(f"DELETE FROM {pair} t USING {source} s "
+                  "WHERE t.id=4 AND t.v=12 AND t.id=s.id RETURNING t.id,t.v",
+                  "DELETE 1", [["4", "12"]], name=pair)
+            work("BEGIN", tag="BEGIN", ready=b"T")
+            point(f"WITH s(id,n) AS (VALUES(5,2)) UPDATE {pair} t SET v=t.v+s.n FROM s "
+                  "WHERE t.pad='s' AND t.id=5 AND (t.v=15 AND s.id=t.id) RETURNING t.id,t.v",
+                  "UPDATE 1", [["5", "17"]], b"T", name=pair)
+            work("ROLLBACK", tag="ROLLBACK", ready=b"I")
             no_source = "AND nextval('integer_point_empty_calls')>0 AND t.id=s.id RETURNING t.id,t.v"
             point(f"UPDATE {table_key} t SET v=CAST(nextval('integer_point_empty_calls') AS INT) "
                   f"FROM {empty_source} s WHERE t.id=5 {no_source}", "UPDATE 0", [], name=table_key)
@@ -256,6 +268,17 @@ def main():
             fallback(f"{producer}DELETE FROM {table_key} t USING p "
                      "WHERE t.id=999 AND t.id=p.id RETURNING t.id,t.v", "DELETE 0", [], ready=b"I", name=table_key)
             assert work("SELECT nextval('integer_point_join_calls')", tag="SELECT 1") == [["10"]]
+            fallback(f"{producer}DELETE FROM {pair} t USING p "
+                     "WHERE t.id=999 AND t.v=1 AND t.id=p.id RETURNING t.id,t.v",
+                     "DELETE 0", [], ready=b"I", name=pair)
+            assert work("SELECT nextval('integer_point_join_calls')", tag="SELECT 1") == [["15"]]
+            # Materialization of every source row precedes assignments even
+            # when the index selects the only eligible target immediately.
+            failing_source = (f"UPDATE {pair} t SET v=CAST(s.n+nextval('compound_join_set_calls') AS INT) "
+                              f"FROM (SELECT id,100/(n-18) AS n FROM {source}) s WHERE ")
+            for keys in ("t.id=5 AND t.v=15", "t.id=999 AND t.v=1"):
+                work(failing_source + keys + " AND t.id=s.id", expected_state="22012", ready=b"I")
+            work("SELECT currval('compound_join_set_calls')", expected_state="55000", ready=b"I")
             work("BEGIN ISOLATION LEVEL READ COMMITTED", tag="BEGIN", ready=b"T")
             fallback(f"UPDATE {table_key} t SET v=t.v+s.n FROM {source} s "
                      "WHERE t.id=s.id AND t.id=5 RETURNING t.id,t.v",
@@ -295,9 +318,17 @@ def main():
             # The replacement still joins to its original source on value.
             work("SET lock_timeout=8000", tag="SET", ready=b"I")
             joined_rekey(f"UPDATE {table_key} t SET v=t.v+s.n FROM {source} s "
-                         "WHERE t.id=5 AND t.v=s.n RETURNING t.id,t.v", 5, "UPDATE 0")
+                         "WHERE t.id=5 AND t.v=s.n RETURNING t.id,t.v",
+                         f"UPDATE {table_key} SET id=105 WHERE id=5", "UPDATE 0")
             joined_rekey(f"DELETE FROM {table_key} t USING {source} s "
-                         "WHERE t.id=6 AND t.v=s.n RETURNING t.id,t.v", 6, "DELETE 0")
+                         "WHERE t.id=6 AND t.v=s.n RETURNING t.id,t.v",
+                         f"UPDATE {table_key} SET id=106 WHERE id=6", "DELETE 0")
+            joined_rekey(f"UPDATE {pair} t SET v=t.v+s.n FROM {source} s "
+                         "WHERE t.id=5 AND t.v=15 AND t.v=s.n RETURNING t.id,t.v",
+                         f"UPDATE {pair} SET id=105 WHERE id=5 AND v=15", "UPDATE 0", name=pair)
+            joined_rekey(f"DELETE FROM {pair} t USING {source} s "
+                         "WHERE t.id=6 AND t.v=18 AND t.v=s.n RETURNING t.id,t.v",
+                         f"UPDATE {pair} SET id=106 WHERE id=6 AND v=18", "DELETE 0", name=pair)
 
         expected = [["-1", "776"], ["1", "777"], ["3", "9"], ["4", "12"], ["5", "15"], ["6", "18"], [str(count), "909"]]
         statement = f"SELECT id,v FROM {table} WHERE id IN (-3,-1,1,2,3,4,5,6,{count}) ORDER BY id"
@@ -314,6 +345,8 @@ def main():
         assert query(f"SELECT id,v FROM {table_key} WHERE id IN (5,6,105,106) ORDER BY id",
                      tag="SELECT 2", ready=b"I") == [["105", "15"], ["106", "18"]]
         assert query(f"SELECT id,v FROM {pair} WHERE id=1 ORDER BY v", tag="SELECT 2", ready=b"I") == [["1", "3"], ["1", "9999"]]
+        assert query(f"SELECT id,v FROM {pair} WHERE id IN (3,4,5,6,105,106) ORDER BY id",
+                     tag="SELECT 3", ready=b"I") == [["3", "333"], ["105", "15"], ["106", "18"]]
         for key, value in ((40, 127), (101, 308), (102, 306)):
             assert query(f"SELECT id,v FROM {placement} WHERE id={key}", tag="SELECT 1", ready=b"I") == [
                 [str(key), str(value)]]

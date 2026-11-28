@@ -1438,6 +1438,13 @@ UPDATE orders SET status = 'shipped'
 WHERE shop = 'north' AND id = 42 AND status = 'pending';
 ```
 
+参考另一张表时也可先查找这个目标。下面从修正表取数量，并用完整主键定位订单。`DELETE ... USING` 同样支持。索引未命中时按原来的流程检查来源。 [测试报告](test-report.md#joined-composite-mutation-20261128)
+
+```sql
+UPDATE orders AS t SET quantity = s.quantity FROM order_corrections AS s
+WHERE t.shop = 'north' AND t.id = 42 AND s.shop = t.shop AND s.id = t.id;
+```
+
 更新普通表时，已经单独存放的大字段只要内容完全相同，新旧记录就可以共用原来的值。例如给文章增加一次阅读量时，数据库可以保留已经保存的正文。SQL 写法和事务行为与一般更新相同。 [测试报告](test-report.md#toast-update-reuse-20261127)
 
 对普通表执行 `UPDATE articles SET views = views + 1 WHERE id = 42 RETURNING views` 时，如果语句和表的约束都无需读正文，数据库可以直接沿用已经存放的大段 `text`。使用 `RETURNING body` 时会正常读取正文。CHECK、外键、生成列、触发器和逻辑复制仍能获取它们需要的完整数据。 [测试报告](test-report.md#projected-update-toast-20261127) · [性能报告](performance-report-2026-10-30.md#projected-update-toast-cost-20261127)

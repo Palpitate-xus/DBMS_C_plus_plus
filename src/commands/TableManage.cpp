@@ -35707,16 +35707,9 @@ static bool collectCurrentMutationKeyRange(StorageEngine& engine, const std::str
 template<typename Context, typename Registry>
 static std::optional<int64_t> matchCurrentIntegerPrimaryKey(
         StorageEngine& engine, const std::string& dbname, const std::string& tablename,
-        const TableSchema& table, const std::vector<StorageEngine::Condition>& conditions,
+        const TableSchema& table, const std::vector<StorageEngine::Condition>& keyConditions,
         Context& context, uint64_t ownerBeforeWrite, std::recursive_mutex& cacheMutex,
-        PageAllocator* allocator, Registry& registry,
-        const StorageEngine::SqlMutationCallbacks* callbacks) {
-    if (!canProbeCurrentMutationKey(table, tablename, context, ownerBeforeWrite, allocator))
-        return {};
-    std::vector<StorageEngine::Condition> probe;
-    if (conditions.empty() && callbacks && !callbacks->targetPrimaryKeyProbe.empty())
-        probe = StorageEngine::parseConditions({callbacks->targetPrimaryKeyProbe});
-    const auto& keyConditions = probe.empty() ? conditions : probe;
+        PageAllocator* allocator, Registry& registry) {
     if (keyConditions.size() != 1) return {};
     const auto& condition = keyConditions.front();
     if (condition.op != "=" || condition.patternIsNull || !condition.patternType.empty() ||
@@ -35795,14 +35788,13 @@ static std::optional<int64_t> matchCurrentIntegerPrimaryKey(
 template<typename Context, typename Registry>
 static std::optional<DBStatus> matchCurrentCompositePrimaryKey(
         StorageEngine& engine, const std::string& dbname, const std::string& tablename,
-        const TableSchema& table, std::vector<StorageEngine::Condition>& conditions,
+        const TableSchema& table, const std::vector<StorageEngine::Condition>& conditions,
         Context& context, uint64_t ownerBeforeWrite, std::recursive_mutex& cacheMutex,
-        PageAllocator* allocator, Registry& registry, std::set<int64_t>& targets) {
-    if (!primary_key_index::isCompoundKey(table) || conditions.empty() ||
-        !canProbeCurrentMutationKey(table, tablename, context, ownerBeforeWrite, allocator))
-        return {};
+        PageAllocator* allocator, Registry& registry, std::set<int64_t>& targets, bool requireHit) {
+    if (!primary_key_index::isCompoundKey(table) || conditions.empty()) return {};
     const auto values = composite_key_lookup::compactValues(table, conditions);
     if (values.empty()) return {};
+    const auto indexFailure = requireHit ? std::optional<DBStatus>{} : DBStatus::IO_ERROR;
     checkForQueryInterrupt();
     const auto fence = currentIndexSnapshotFence(context, dbname, false, registry);
     if (!fence) return {};
@@ -35811,10 +35803,10 @@ static std::optional<DBStatus> matchCurrentCompositePrimaryKey(
     {
         std::lock_guard<std::recursive_mutex> lock(cacheMutex);
         const auto* index = engine.getPKIndex(dbname, tablename);
-        if (!index || !index->isOpen()) return DBStatus::IO_ERROR;
+        if (!index || !index->isOpen()) return indexFailure;
         if (!index->hasCompletePrimaryKeys()) return {};
         if (!index->searchMultiChecked(primary_key_index::keyForValues(table, *index, values), positions))
-            return DBStatus::IO_ERROR;
+            return indexFailure;
     }
 
     // Copy only snapshot-visible payloads before rechecking the allocation
@@ -35827,12 +35819,12 @@ static std::optional<DBStatus> matchCurrentCompositePrimaryKey(
         uint16_t slot = 0;
         StorageEngine::decodeRid(rid, page, slot);
         if (!page || page >= allocator->numPages() ||
-            StorageEngine::encodeRid(page, slot) != rid) return DBStatus::IO_ERROR;
+            StorageEngine::encodeRid(page, slot) != rid) return indexFailure;
         std::string row;
         bool failed = false;
         if (!engine.readIndexedRowByRid(dbname, tablename, rid, row, table,
                                         &context.readView, &failed)) {
-            if (failed) return DBStatus::IO_ERROR;
+            if (failed) return indexFailure;
             return {};
         }
         candidates.emplace_back(rid, std::move(row));
@@ -35854,10 +35846,33 @@ static std::optional<DBStatus> matchCurrentCompositePrimaryKey(
                     predicate, row, table, &syntax, metadata.get());
             })) targets.insert(rid);
     }
+    // A join with no eligible key still reads its source when the target
+    // contains other visible rows. Only a hit can replace the heap scan.
+    if (requireHit && targets.empty()) return {};
     context.hasRead = true;
     context.querySnapshotUsed = true;
     recordTableScan(dbname, tablename, candidates.size(), true, false);
     return DBStatus::OK;
+}
+
+template<typename Context, typename Registry>
+static std::optional<DBStatus> matchCurrentMutationPrimaryKey(
+        StorageEngine& engine, const std::string& dbname, const std::string& tablename,
+        const TableSchema& table, const std::vector<StorageEngine::Condition>& conditions,
+        Context& context, uint64_t ownerBeforeWrite, std::recursive_mutex& cacheMutex,
+        PageAllocator* allocator, Registry& registry, const StorageEngine::SqlMutationCallbacks* callbacks,
+        std::set<int64_t>& targets) {
+    if (!canProbeCurrentMutationKey(table, tablename, context, ownerBeforeWrite, allocator)) return {};
+    const auto probe = conditions.empty() && callbacks && !callbacks->targetPrimaryKeyProbe.empty()
+        ? StorageEngine::parseConditions(callbacks->targetPrimaryKeyProbe) : std::vector<StorageEngine::Condition>{};
+    const auto& keyConditions = probe.empty() ? conditions : probe;
+    if (const auto target = matchCurrentIntegerPrimaryKey(engine, dbname, tablename, table,
+            keyConditions, context, ownerBeforeWrite, cacheMutex, allocator, registry)) {
+        targets.insert(*target);
+        return DBStatus::OK;
+    }
+    return matchCurrentCompositePrimaryKey(engine, dbname, tablename, table, keyConditions,
+        context, ownerBeforeWrite, cacheMutex, allocator, registry, targets, !probe.empty());
 }
 
 enum class IntegerHeapCollection { Unavailable, Collected, IoError };
@@ -36703,11 +36718,8 @@ DBStatus StorageEngine::removeInternal(
     } else {
         auto conds = parseConditions(conditions);
         bool scanFailed = false;
-        if (const auto target = matchCurrentIntegerPrimaryKey(*this, dbname, tablename,
-                tbl, conds, context, ownerBeforeWrite, cacheMutex_, pa, transactionRegistry(), mutationCallbacks))
-            toDelete.insert(*target);
-        else if (const auto status = matchCurrentCompositePrimaryKey(*this, dbname, tablename,
-                tbl, conds, context, ownerBeforeWrite, cacheMutex_, pa, transactionRegistry(), toDelete))
+        if (const auto status = matchCurrentMutationPrimaryKey(*this, dbname, tablename, tbl, conds,
+                context, ownerBeforeWrite, cacheMutex_, pa, transactionRegistry(), mutationCallbacks, toDelete))
             scanFailed = *status != DBStatus::OK;
         else if (!conds.empty() || !collectCurrentMutationKeyRange(*this, dbname, tablename, tbl, context,
                      ownerBeforeWrite, pa, mutationCallbacks, toDelete)) {
@@ -38435,11 +38447,8 @@ DBStatus StorageEngine::updateInternal(
         }
     } else {
         auto conds = parseConditions(conditions);
-        if (const auto target = matchCurrentIntegerPrimaryKey(*this, dbname, tablename,
-                       tbl, conds, context, ownerBeforeWrite, cacheMutex_, pa, transactionRegistry(), mutationCallbacks)) {
-            matchIds.insert(*target);
-        } else if (const auto status = matchCurrentCompositePrimaryKey(*this, dbname, tablename,
-                       tbl, conds, context, ownerBeforeWrite, cacheMutex_, pa, transactionRegistry(), matchIds)) {
+        if (const auto status = matchCurrentMutationPrimaryKey(*this, dbname, tablename, tbl, conds,
+                       context, ownerBeforeWrite, cacheMutex_, pa, transactionRegistry(), mutationCallbacks, matchIds)) {
             scanFailed = *status != DBStatus::OK;
         } else if (conds.empty()) {
             if (!collectCurrentMutationKeyRange(*this, dbname, tablename, tbl, context,

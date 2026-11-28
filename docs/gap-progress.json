@@ -3,6 +3,19 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-28 probe a known complete composite key for UPDATE FROM and DELETE USING",
+      "gap_ids": ["DML-03"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/integer_index_write_protocol_e2e_test.py", "tests/with_multisource_dml_protocol_e2e_test.py", "tests/native_delete_using_bound_test.cpp", "tests/redo_crash_recovery_test.cpp"],
+      "verification": [
+        "Verify checked composite hits on both joined write commands, including source CTEs, quoted keys, protocol values and NULLs against PostgreSQL 18.6.",
+        "Hold unrelated target pages during the probe and verify a concurrent change during source evaluation. Preserve source errors and sequence effects on misses.",
+        "Recover joined writes with old and new readers on ext4 and tmpfs. Compare exact writes, misses and source-driven keys against two baseline instances and PostgreSQL 18.6."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 use complete composite primary keys for updates and deletes with additional filters",
       "gap_ids": ["DML-01"],
       "status": "partial",
