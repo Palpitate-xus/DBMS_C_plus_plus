@@ -63,6 +63,27 @@ def quoted_groups(client, sock):
           [(value, 1) for value in ("02", "10", "2", "Alpha", "alpha", None)])
     wire.command("DROP TABLE queues", "DROP TABLE")
     wire.command("DROP TABLE shifts", "DROP TABLE")
+    wire.command('CREATE TABLE work(id int,team int,hours int,total int GENERATED ALWAYS AS (hours*2) VIRTUAL,'
+                 'rate int GENERATED ALWAYS AS (12/hours) VIRTUAL)', 'CREATE TABLE')
+    wire.command('INSERT INTO work(id,team,hours) VALUES(1,1,2),(2,1,0),(3,2,NULL),(4,2,3)', 'INSERT 0 4')
+    check('SELECT total,count(*) FROM work GROUP BY total ORDER BY total',
+          [('total', 23, 4), ('count', 20, 8)], [(0, 1), (4, 1), (6, 1), (None, 1)])
+    check('SELECT team,sum(total),count(total) FROM work GROUP BY team ORDER BY team',
+          [('team', 23, 4), ('sum', 20, 8), ('count', 20, 8)], [(1, 4, 2), (2, 6, 1)])
+    check('SELECT team,sum(rate) FILTER (WHERE hours>0) FROM work GROUP BY team ORDER BY team',
+          [('team', 23, 4), ('sum', 20, 8)], [(1, 6), (2, 4)])
+    for fmt in (None, 0, 1):
+        messages = query('SELECT team,sum(rate) FROM work GROUP BY team', fmt)
+        assert [client.diagnostic_fields(data)[b"C"] for kind, data in messages if kind == b"E"] == [b"22012"]
+        assert messages[-1] == (b"Z", b"I")
+    wire.command('DROP TABLE work', 'DROP TABLE')
+    wire.command('CREATE TABLE labels(id int,r int,"R" int GENERATED ALWAYS AS (id*2) VIRTUAL)', 'CREATE TABLE')
+    wire.command('INSERT INTO labels(id,r) VALUES(1,9),(2,9),(3,1)', 'INSERT 0 3')
+    check('SELECT r+1 AS k,count(*) FROM labels GROUP BY r+1 ORDER BY k',
+          [('k', 23, 4), ('count', 20, 8)], [(2, 1), (10, 2)])
+    check('SELECT "R"+1 AS k,count(*) FROM labels GROUP BY "R"+1 ORDER BY k',
+          [('k', 23, 4), ('count', 20, 8)], [(3, 1), (5, 1), (7, 1)])
+    wire.command('DROP TABLE labels', 'DROP TABLE')
 
 
 def main():

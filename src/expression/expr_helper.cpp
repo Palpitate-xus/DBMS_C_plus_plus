@@ -2853,6 +2853,28 @@ std::string ExprHelper::inferResultType(
     return type;
 }
 
+bool ExprHelper::bindSingleTableColumns(Expr& expression, const TableSchema& table) {
+    std::vector<std::pair<const ColumnRefExpr*, size_t>> columns;
+    const bool complete = visitStoredColumnReferences(&expression, [&](const ColumnRefExpr& column) {
+        if (column.isWildcard || !column.schema.empty() ||
+            (!column.table.empty() && column.table != table.tablename)) return false;
+        const auto found = std::find_if(table.cols.begin(), table.cols.end(),
+            [&](const Column& field) { return field.dataName == column.column; });
+        if (found == table.cols.end()) return false;
+        columns.emplace_back(&column, static_cast<size_t>(found - table.cols.begin()));
+        return true;
+    });
+    if (!complete) return false;
+    // The visitor also serves read-only callers. Every reference collected here
+    // belongs to the mutable expression passed by this caller.
+    for (const auto& [column, index] : columns) {
+        const auto& field = table.cols[index];
+        const_cast<ColumnRefExpr*>(column)->binding = QueryColumnBinding{0, 0, index,
+            canonicalResultTypeName(field.dataType + (field.isArray ? "[]" : ""))};
+    }
+    return true;
+}
+
 std::optional<bool> ExprHelper::referencesColumn(
     const std::string& exprSql, const std::string& columnName) {
     if (exprSql.empty()) return false;

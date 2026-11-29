@@ -12861,15 +12861,77 @@ bool HashJoinOp::open() {
     return true;
 }
 
+struct GroupInputRow {
+    std::string raw;
+    std::vector<std::string> values;
+    std::vector<bool> nulls;
+};
+
+// A virtual column has no stored value. Attach its declared expression to the
+// actual input row so that CASE, aggregate filters and empty groups retain
+// the evaluator's ordinary demand and error semantics.
+class GroupedVirtualColumns {
+public:
+    GroupedVirtualColumns(const TableSchema& table, const Operator::ScanOrigin& origin)
+        : table_(table), origin_(origin), available_(origin.engine && origin.tablename == table.tablename &&
+              std::any_of(table.cols.begin(), table.cols.end(), [](const Column& col) { return col.generatedKind == 'v'; })) {
+        evaluator_.setCurrentDB(origin.dbname);
+    }
+
+    void bind(Expr* expression) const {
+        if (available_ && expression) ExprHelper::bindSingleTableColumns(*expression, table_);
+    }
+
+    bool contains(size_t column) const {
+        return available_ && column < table_.len() && table_.cols[column].generatedKind == 'v';
+    }
+
+    void attach(const GroupInputRow& row, RowContext& context) {
+        if (!available_) return;
+        if (reads_.empty()) {
+            const auto declaration = origin_.engine->prepareDatumMetadataContext(origin_.dbname, origin_.tablename)->generatedSource;
+            if (!declaration || declaration->columns.size() != table_.len())
+                throw DbError("XX000", "group input lost its generated column declaration");
+            for (const auto& column : declaration->columns)
+                reads_.push_back(column ? bindGeneratedColumn(column, 0, {}, true) : nullptr);
+        }
+        for (size_t i = 0; i < table_.len(); ++i) {
+            const auto& column = table_.cols[i];
+            if (reads_[i]) {
+                context.setGeneratedBound(0, i, reads_[i], true);
+                context.setGeneratedNamed(column.dataName, reads_[i], true);
+                context.setGeneratedNamed(table_.tablename + "." + column.dataName, reads_[i], true);
+            } else {
+                context.setBoundColumn(0, i, ExprValue(column.dataType + (column.isArray ? "[]" : ""),
+                                                      row.values[i], row.nulls[i]));
+            }
+        }
+    }
+
+    ExprValue read(const GroupInputRow& row, size_t index) {
+        RowContext context;
+        attach(row, context);
+        return evaluator_.readBoundColumn(0, index, context);
+    }
+
+    const std::string& database() const { return origin_.dbname; }
+
+private:
+    const TableSchema& table_;
+    Operator::ScanOrigin origin_;
+    bool available_;
+    std::vector<GeneratedReadPtr> reads_;
+    ExprEvaluator evaluator_;
+};
+
 // ========================================================================
 // Collection aggregates share one implementation across serial and parallel
 // grouping. Keep values and NULL bits separate all the way to finalization.
 // ========================================================================
-template <typename InputRow>
 static std::string collectionAggregate(
-    const TableSchema& table, const std::vector<InputRow>& input,
+    const TableSchema& table, const std::vector<GroupInputRow>& input,
     const std::vector<size_t>& rowIds, const StorageEngine::AggItem& item,
-    const std::string& function, bool* resultIsNull = nullptr) {
+    const std::string& function, GroupedVirtualColumns& virtuals, bool* resultIsNull = nullptr) {
     SQLParser parser;
     auto parsed = parser.parse("SELECT " + function + "(" + item.arg + ")");
     const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
@@ -12891,6 +12953,9 @@ static std::string collectionAggregate(
         throw std::runtime_error("invalid aggregate ORDER BY (SQLSTATE 42601)");
     }
     ExprEvaluator evaluator;
+    evaluator.setCurrentDB(virtuals.database());
+    for (const auto& argument : call->args) virtuals.bind(argument.get());
+    for (const auto& key : order->orderBy) virtuals.bind(key.expr.get());
     const auto filters = StorageEngine::parseConditions(item.filterConds);
     struct Entry {
         std::vector<ExprValue> args;
@@ -12920,6 +12985,7 @@ static std::string collectionAggregate(
             context.set(table.cols[i].dataName, value);
             context.set(table.tablename + "." + table.cols[i].dataName, value);
         }
+        virtuals.attach(row, context);
         Entry entry;
         const auto evaluate = [&](const Expr* expression) {
             auto value = evaluator.eval(expression, context);
@@ -13184,46 +13250,120 @@ private:
     bool groupingSets_;
 };
 
-template <typename InputRow>
-static std::vector<std::vector<ExprValue>> materializeGroupingKeys(
-    const TableSchema& table, const std::vector<InputRow>& input,
-    const std::vector<std::string>& keys) {
-    std::vector<ParseResult> parsed;
+struct GroupingKeys {
+    std::vector<ParseResult> expressions;
+    std::vector<size_t> columns;
+};
+
+static GroupingKeys bindGroupingKeys(const TableSchema& table, const std::vector<std::string>& keys) {
+    GroupingKeys result;
     SQLParser parser;
-    for (const auto& key : keys) {
-        auto result = parser.parse("SELECT " + key);
-        const auto* select = dynamic_cast<const SelectStmt*>(result.stmt.get());
-        if (!result.success || !select || select->selectList.size() != 1 ||
-            !select->selectList[0].expr) {
+    for (const auto& sql : keys) {
+        auto parsed = parser.parse("SELECT " + sql);
+        const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
+        if (!parsed.success || !select || select->selectList.size() != 1 || !select->selectList[0].expr)
             throw std::runtime_error("invalid GROUP BY expression (SQLSTATE 42601)");
+        const auto* key = dynamic_cast<const ColumnRefExpr*>(select->selectList[0].expr.get());
+        if (key && !key->isWildcard && (key->table.empty() || key->table == table.tablename)) {
+            const auto found = std::find_if(table.cols.rbegin(), table.cols.rend(),
+                [&](const Column& column) { return column.dataName == key->column; });
+            if (found != table.cols.rend() && !found->dataType.empty() && found->dataType != "unknown")
+                result.columns.push_back(static_cast<size_t>(std::distance(found, table.cols.rend()) - 1));
         }
-        parsed.push_back(std::move(result));
+        result.expressions.push_back(std::move(parsed));
     }
-    // Evaluate before starting workers: expression errors are query failures,
-    // never uncaught exceptions in a worker or silently-empty grouping keys.
+    return result;
+}
+
+// Group keys and aggregate arguments share the physical scan's captured NULL bitmap.
+// A filter, computed key, collection, ordered input or HAVING may consult other
+// fields, so these keep the complete row for the expression evaluator.
+static std::vector<GroupInputRow> readGroupedInput(Operator& source, const TableSchema& table,
+        const GroupingKeys& keys, const std::vector<StorageEngine::AggItem>& items,
+        const std::vector<std::string>& having) {
+    std::set<std::string> selected;
+    std::vector<size_t> ordinals;
+    auto* scan = dynamic_cast<TableScanOp*>(&source);
+    if (scan && having.empty() && keys.columns.size() == keys.expressions.size()) {
+        for (size_t i : keys.columns) selected.insert(table.cols[i].dataName);
+        for (const auto& item : items) {
+            const auto function = SQLParser::toLower(item.func);
+            if (!item.filterConds.empty() || !item.orderBy.empty() ||
+                function == "string_agg" || function == "array_agg") {
+                selected.clear();
+                break;
+            }
+            if (function == "count" && item.arg == "*") continue;
+            const auto arg = item.arg.rfind("distinct ", 0) == 0 &&
+                (function == "count" || bitwise::aggregateOperator(function)) ? item.arg.substr(9) : item.arg;
+            const auto column = std::find_if(table.cols.begin(), table.cols.end(),
+                [&](const Column& c) { return c.dataName == arg; });
+            if (column == table.cols.end()) { selected.clear(); break; }
+            selected.insert(column->dataName);
+        }
+        for (size_t i = 0; i < table.len(); ++i)
+            if (selected.count(table.cols[i].dataName)) ordinals.push_back(i);
+        if (ordinals.size() != selected.size() || selected.size() == table.len()) selected.clear();
+    }
+    std::vector<GroupInputRow> input;
+    std::vector<std::string> cells;
+    std::vector<bool> nulls;
+    std::string raw;
+    for (;;) {
+        bool decoded = false;
+        const bool good = selected.empty() ? source.next(raw) :
+            scan->nextForProjection(raw, table, selected, cells, nulls, decoded);
+        if (!good) break;
+        auto& row = input.emplace_back();
+        if (decoded) {
+            row.values.resize(table.len());
+            row.nulls.resize(table.len(), true);
+            for (size_t k = 0; k < ordinals.size(); ++k) {
+                row.values[ordinals[k]] = std::move(cells[k]);
+                row.nulls[ordinals[k]] = nulls[k];
+            }
+            continue;
+        }
+        row.raw = std::move(raw);
+        const auto origin = source.scanOrigin();
+        std::optional<detail::ScopedStoredRowNullBitmap> bitmap;
+        if (origin.engine && origin.rid > 0 && origin.tablename == table.tablename &&
+            table.formatVersion == DATA_FILE_FORMAT_VERSION && source.lastStoredNullBitmap(row.nulls) &&
+            row.nulls.size() == table.len()) {
+            bitmap.emplace(table, row.nulls);
+        } else {
+            row.nulls.clear();
+            row.nulls.reserve(table.len());
+            for (size_t i = 0; i < table.len(); ++i) row.nulls.push_back(source.lastColumnIsNull(i));
+        }
+        row.values.reserve(table.len());
+        for (size_t i = 0; i < table.len(); ++i)
+            row.values.push_back(StorageEngine::extractColumnValueStatic(row.raw, table, i));
+    }
+    return input;
+}
+
+static std::vector<std::vector<ExprValue>> materializeGroupingKeys(
+    const TableSchema& table, const std::vector<GroupInputRow>& input, const GroupingKeys& keys,
+    GroupedVirtualColumns& virtuals) {
     ExprEvaluator evaluator;
+    evaluator.setCurrentDB(virtuals.database());
     std::vector<std::vector<ExprValue>> result;
     result.reserve(input.size());
-    // A table-column grouping key is already a typed cell in the input row.
-    // Resolve it once instead of constructing a named row context per tuple.
-    std::vector<size_t> columns;
-    for (const auto& expression : parsed) {
-        const auto* select = static_cast<const SelectStmt*>(expression.stmt.get());
-        const auto* key = dynamic_cast<const ColumnRefExpr*>(select->selectList[0].expr.get());
-        if (!key || key->isWildcard || (!key->table.empty() && key->table != table.tablename)) break;
-        const auto found = std::find_if(table.cols.rbegin(), table.cols.rend(),
-            [&](const Column& column) { return column.dataName == key->column; });
-        if (found == table.cols.rend() || found->dataType.empty() || found->dataType == "unknown") break;
-        columns.push_back(static_cast<size_t>(std::distance(found, table.cols.rend()) - 1));
-    }
-    if (columns.size() == keys.size()) {
+    if (keys.columns.size() == keys.expressions.size()) {
         for (const auto& row : input) {
             auto& values = result.emplace_back();
-            values.reserve(columns.size());
-            for (size_t i : columns)
-                values.emplace_back(table.cols[i].dataType, row.values[i], row.nulls[i]);
+            values.reserve(keys.columns.size());
+            for (size_t i : keys.columns) {
+                if (virtuals.contains(i)) values.push_back(virtuals.read(row, i));
+                else values.emplace_back(table.cols[i].dataType, row.values[i], row.nulls[i]);
+            }
         }
         return result;
+    }
+    for (const auto& expression : keys.expressions) {
+        const auto* select = static_cast<const SelectStmt*>(expression.stmt.get());
+        virtuals.bind(select->selectList.front().expr.get());
     }
     for (const auto& row : input) {
         RowContext context;
@@ -13232,8 +13372,9 @@ static std::vector<std::vector<ExprValue>> materializeGroupingKeys(
             context.set(table.cols[i].dataName, value);
             context.set(table.tablename + "." + table.cols[i].dataName, value);
         }
+        virtuals.attach(row, context);
         std::vector<ExprValue> values;
-        for (const auto& expression : parsed) {
+        for (const auto& expression : keys.expressions) {
             const auto* select = static_cast<const SelectStmt*>(expression.stmt.get());
             auto value = evaluator.eval(select->selectList[0].expr, context);
             if (value.isUnknown())
@@ -13285,23 +13426,8 @@ bool ParallelGroupAggregateOp::open() try {
     ExprEvaluator aggregateComparator;
     aggregateComparator.setCurrentDB(expressionOrigin.dbname);
 
-    struct InputRow {
-        std::string raw;
-        std::vector<std::string> values;
-        std::vector<bool> nulls;
-    };
-    std::vector<InputRow> input;
-    std::string raw;
-    while (child_->next(raw)) {
-        InputRow row;
-        row.raw = std::move(raw);
-        row.values.reserve(tbl_.len());
-        for (size_t i = 0; i < tbl_.len(); ++i) {
-            row.values.push_back(StorageEngine::extractColumnValueStatic(row.raw, tbl_, i));
-            row.nulls.push_back(child_->lastColumnIsNull(i));
-        }
-        input.push_back(std::move(row));
-    }
+    const auto keys = bindGroupingKeys(tbl_, groupByCols_);
+    const auto input = readGroupedInput(*child_, tbl_, keys, items_, havingConds_);
     if (child_->hasError()) return propagateChildError(child_.get(), "aggregate child failed");
     child_->close();
 
@@ -13311,7 +13437,8 @@ bool ParallelGroupAggregateOp::open() try {
         }
         return tbl_.len();
     };
-    const auto groupingKeys = materializeGroupingKeys(tbl_, input, groupByCols_);
+    GroupedVirtualColumns virtuals(tbl_, expressionOrigin);
+    const auto groupingKeys = materializeGroupingKeys(tbl_, input, keys, virtuals);
     const auto groupKeyValue = [&](size_t rowId, size_t keyPos) -> const ExprValue& {
         return groupingKeys.at(rowId).at(keyPos);
     };
@@ -13407,7 +13534,7 @@ bool ParallelGroupAggregateOp::open() try {
         for (char& c : func) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (func == "string_agg" || func == "array_agg")
             return collectionAggregate(
-                tbl_, input, rowIds, item, func, resultIsNull);
+                tbl_, input, rowIds, item, func, virtuals, resultIsNull);
         const bool distinct = (func == "count" || bitwise::aggregateOperator(func)) && item.arg.size() > 9 &&
             item.arg.substr(0, 9) == "distinct ";
         std::string arg = distinct ? item.arg.substr(9) : item.arg;
@@ -13527,6 +13654,10 @@ bool ParallelGroupAggregateOp::open() try {
             } else if (argIsExpr) {
                 value = exprVal(arg, row.values);
                 valueIsNull = value.empty();
+            } else if (virtuals.contains(argIndex)) {
+                auto actual = virtuals.read(row, argIndex);
+                value = std::move(actual.value);
+                valueIsNull = actual.isNull;
             } else {
                 value = argIndex < tbl_.len() ? row.values[argIndex] : "";
                 valueIsNull = argIndex < row.nulls.size() && row.nulls[argIndex];
@@ -14127,24 +14258,8 @@ bool GroupAggregateOp::open() try {
     ExprEvaluator aggregateComparator;
     aggregateComparator.setCurrentDB(expressionOrigin.dbname);
 
-    struct InputRow {
-        std::string raw;
-        std::vector<std::string> values;
-        std::vector<bool> nulls;
-    };
-    std::vector<InputRow> input;
-    std::string raw;
-    while (child_->next(raw)) {
-        InputRow row;
-        row.raw = std::move(raw);
-        row.values.reserve(tbl_.len());
-        row.nulls.reserve(tbl_.len());
-        for (size_t i = 0; i < tbl_.len(); ++i) {
-            row.values.push_back(StorageEngine::extractColumnValueStatic(row.raw, tbl_, i));
-            row.nulls.push_back(child_->lastColumnIsNull(i));
-        }
-        input.push_back(std::move(row));
-    }
+    const auto keys = bindGroupingKeys(tbl_, groupByCols_);
+    const auto input = readGroupedInput(*child_, tbl_, keys, items_, havingConds_);
     if (child_->hasError()) return propagateChildError(child_.get(), "aggregate child failed");
     child_->close();
 
@@ -14156,7 +14271,8 @@ bool GroupAggregateOp::open() try {
     };
     // GROUP BY expressions: non-column keys are evaluated per row
     // (same semantics as GroupAggregateOp).
-    const auto groupingKeys = materializeGroupingKeys(tbl_, input, groupByCols_);
+    GroupedVirtualColumns virtuals(tbl_, expressionOrigin);
+    const auto groupingKeys = materializeGroupingKeys(tbl_, input, keys, virtuals);
     const auto groupKeyValue = [&](size_t rowId, size_t keyPos) -> const ExprValue& {
         return groupingKeys.at(rowId).at(keyPos);
     };
@@ -14224,7 +14340,7 @@ bool GroupAggregateOp::open() try {
                                   aggregate_type_detail::TypedArgument::Family::Bits);
         if (func == "string_agg" || func == "array_agg")
             return collectionAggregate(
-                tbl_, input, rowIds, item, func, resultIsNull);
+                tbl_, input, rowIds, item, func, virtuals, resultIsNull);
         std::set<std::string> distinctValues;
         int64_t count = 0;
         long double sum = 0;
@@ -14269,6 +14385,10 @@ bool GroupAggregateOp::open() try {
             } else if (typedArgument) {
                 const auto evaluated = typedArgument->evaluate(row);
                 value = evaluated.value; valueIsNull = evaluated.isNull;
+            } else if (virtuals.contains(argIndex)) {
+                auto actual = virtuals.read(row, argIndex);
+                value = std::move(actual.value);
+                valueIsNull = actual.isNull;
             } else {
                 value = argIndex < tbl_.len() ? row.values[argIndex] : std::string{};
                 valueIsNull = argIndex < tbl_.len()

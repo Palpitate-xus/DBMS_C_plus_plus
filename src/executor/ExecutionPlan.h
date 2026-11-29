@@ -311,6 +311,12 @@ public:
 
     bool open() override;
     bool next(std::string& outRow) override;
+    // Pull one row. When decoded is true, cells and nulls contain the selected
+    // stored columns in schema order. Otherwise raw has the ordinary next() row.
+    bool nextForProjection(std::string& raw, const TableSchema& schema,
+                           const std::set<std::string>& selected,
+                           std::vector<std::string>& cells,
+                           std::vector<bool>& nulls, bool& decoded);
     bool lastColumnIsNull(size_t colIdx) const override;
     bool lastStoredNullBitmap(std::vector<bool>& nulls) const override;
     void close() override;
@@ -328,12 +334,6 @@ private:
     friend class PreparedSortOp;
     friend class PreparedStoredCountOp;
     friend class QueryPlanner;
-    // Private consumer capability, never retained across pulls. Other next()
-    // callers and subclasses keep the complete-row materialization contract.
-    bool nextForProjection(std::string& raw, const TableSchema& schema,
-                           const std::set<std::string>& selected,
-                           std::vector<std::string>& cells,
-                           std::vector<bool>& nulls, bool& decoded);
     bool nextRow(std::string& raw, const TableSchema* projection,
                  const std::set<std::string>* selected,
                  std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly = false);

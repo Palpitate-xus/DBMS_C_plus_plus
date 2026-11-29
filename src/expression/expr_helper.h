@@ -17,6 +17,7 @@ class LocalExpressionSyntax;
 class ExprEvaluator;
 class Expr;
 struct ColumnRefExpr;
+struct TableSchema;
 struct PreparedQuery;
 struct SelectStmt;
 struct ArrayConcatBinding;
@@ -226,6 +227,10 @@ public:
         const std::string& currentDB = "",
         const std::string& currentUser = "",
         StorageEngine* functionEngine = nullptr);
+
+    // Bind references in an owned, single-table expression to input ordinals.
+    // An unknown range or opaque subquery leaves the original expression intact.
+    static bool bindSingleTableColumns(Expr& expression, const TableSchema& table);
 
     // Parse an expression and report whether it references a logical column.
     // nullopt means the stored expression could not be parsed safely.

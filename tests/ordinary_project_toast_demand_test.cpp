@@ -128,6 +128,38 @@ int main() {
   group("empty physical table",[&]{const auto empty=g_engine.getTableSchema(db,"ptd_empty");matches(run(db,"ptd_empty",empty,{"id"}),{},"empty");});
   {
    HiddenToast hidden(db,"ptd_values");
+   group("grouping touches only demanded stored fields", [&] {
+     for (bool parallel : {false, true}) {
+       const auto grouped = [&](const std::string& func, const std::string& arg) {
+         OpPtr source = std::make_unique<TableScanOp>(&g_engine, db, schema.tablename);
+         const std::vector<std::string> keys{"n"};
+         const std::vector<StorageEngine::AggItem> items{{func, arg, {}, {}}};
+         OpPtr plan;
+         if (parallel)
+           plan = std::make_unique<ParallelGroupAggregateOp>(std::move(source), schema, keys, items,
+                                                            std::vector<std::string>{}, 3);
+         else
+           plan = std::make_unique<GroupAggregateOp>(std::move(source), schema, keys,
+               std::vector<std::vector<std::string>>{}, items);
+         return QueryPlanner::executePlanChecked(std::move(plan));
+       };
+       auto counts = grouped("count", "*");
+       need(counts.ok && counts.structuredRowsAvailable, "count from a table with unavailable unused TOAST");
+       std::map<Cell, std::string> actual;
+       for (size_t i = 0; i < counts.structuredRows.size(); ++i) {
+         const auto& row = counts.structuredRows.at(i);
+         const auto& nulls = counts.structuredNulls.at(i);
+         need(row.size() == 2 && nulls.size() == 2 && !nulls.at(1), "group result width and count");
+         actual.emplace(nulls.at(0) ? Cell{} : Cell{row.at(0)}, row.at(1));
+       }
+       const std::map<Cell, std::string> expected{{Cell{}, "2"}, {"0", "1"}, {"-2147483648", "1"},
+                                                  {"2147483647", "1"}, {"7", "1"}};
+       need(actual == expected, "distinct groups preserve zero and NULL");
+       const auto demanded = grouped("max", "pad");
+       need(!demanded.ok && demanded.rows.empty(), "demanded unavailable TOAST fails the whole aggregate");
+     }
+     hidden.noReplacement();
+   });
    group("unselected LOB absent fixed projection",[&]{check({"id","n"},"only fixed fields with unavailable unselected TOAST");hidden.noReplacement();});
    group("unselected LOB absent variable subset",[&]{check({"id","small"},"inline variable subset with unavailable unselected TOAST");hidden.noReplacement();});
    group("selected LOB errors before row escapes",[&] {
