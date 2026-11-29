@@ -29,6 +29,9 @@
 #include "network/SimpleQueryResultScope.h"
 #include "common/DbError.h"
 #include "common/PgLsnCodec.h"
+#include "common/NetworkValue.h"
+#include "commands/AnalyzedRangeInput.h"
+#include "types/jsonb.h"
 #include "common/TemporalStorageCodec.h"
 #include "commands/StoredZonedClockPredicate.h"
 #include "access/BPTree.h"
@@ -1667,6 +1670,50 @@ public:
     }
 };
 
+// These values have a structured order even when a row carries their SQL text.
+class StructuredSortComparison {
+    enum class Kind { Jsonb, Network, Range };
+    Kind kind_;
+    bool cidr_ = false;
+    std::optional<analyzed_statistics::range_input::BuiltinRange> range_;
+    explicit StructuredSortComparison(Kind kind) : kind_(kind) {}
+public:
+    static std::optional<StructuredSortComparison> bind(const std::string& type) {
+        if (type == "jsonb") return StructuredSortComparison(Kind::Jsonb);
+        if (type == "inet" || type == "cidr") {
+            StructuredSortComparison order(Kind::Network);
+            order.cidr_ = type == "cidr";
+            return order;
+        }
+        if (type.size() > 5 && type.compare(type.size() - 5, 5, "range") == 0) {
+            if (auto range = analyzed_statistics::range_input::builtin(mapBuiltinTypeNameToOid(type))) {
+                StructuredSortComparison order(Kind::Range);
+                order.range_ = range;
+                return order;
+            }
+        }
+        return {};
+    }
+    int compare(const std::string& left, const std::string& right) const {
+        if (kind_ == Kind::Jsonb) return JsonbValue::parse(left).compare(JsonbValue::parse(right));
+        if (kind_ == Kind::Network) {
+            NetworkAddressValue a, b;
+            if (!parseNetworkAddress(left, a, cidr_) || !parseNetworkAddress(right, b, cidr_))
+                throw DbError("22P02", "invalid network address in sort key");
+            return compareNetworkAddresses(a, b);
+        }
+        namespace ranges = analyzed_statistics::range_input;
+        const auto a = ranges::decode(*range_, left, false, 0, 0, true);
+        const auto b = ranges::decode(*range_, right, false, 0, 0, true);
+        if (a.empty || b.empty) return int(b.empty) - int(a.empty);
+        const analyzed_statistics::RangeValueComparison boundOrder = [&](const auto& x, const auto& y) {
+            return ranges::compare(*range_, x, y);
+        };
+        const auto lower = analyzed_statistics::compareRangeBounds(a.lower, b.lower, boundOrder);
+        return lower ? lower : analyzed_statistics::compareRangeBounds(a.upper, b.upper, boundOrder);
+    }
+};
+
 // Ordinary Sort owns one recent comparison signature per key. Descriptor
 // setup is lazy at the original comparison demand, never at key evaluation.
 // Aggregate/grouped sorting keeps its existing comparison owner above.
@@ -1678,6 +1725,7 @@ class OrdinarySortComparisons {
         std::optional<Column> column;
         std::optional<QueryComparisonBinding> binding;
         std::optional<SortTextComparison> text;
+        std::optional<StructuredSortComparison> structured;
     };
     std::vector<Entry> entries_;
 public:
@@ -1696,6 +1744,7 @@ public:
             next.leftCollation=a.collation;next.rightCollation=b.collation;
             const auto type=ExprHelper::canonicalResultTypeName(a.typeName);
             const bool same=type==ExprHelper::canonicalResultTypeName(b.typeName);
+            if (same) next.structured = StructuredSortComparison::bind(type);
             if (same && (type == "text" || type == "character varying") &&
                 a.collation.empty() && b.collation.empty()) {
                 next.text.emplace("", false, false);
@@ -1711,7 +1760,7 @@ public:
                              type=="real" || type=="double precision")) {
                 next.kind=Entry::Kind::Expression;
                 next.binding=ExprEvaluator::resolveComparison("<",type,type);
-            } else {
+            } else if (!next.structured) {
                 next.column.emplace();
                 const auto error=TypeRegistry::instance().resolveColumnType(*next.column,a.typeName,{},false);
                 if(!error.empty())throw DbError("0A000","unsupported prepared sort type: "+a.typeName);
@@ -1726,6 +1775,7 @@ public:
         }
         if(entry.kind==Entry::Kind::ReferenceArray)
             return compareOwningReferenceArrays(a,b);
+        if (entry.structured) return entry.structured->compare(a.value, b.value);
         if (entry.kind == Entry::Kind::WalPosition)
             return pg_lsn::compare(a.value, b.value);
         if (entry.kind == Entry::Kind::Array)
@@ -7774,6 +7824,7 @@ class SetOutputComparisons {
         bool ready = false;
         std::string left, right;
         std::unique_ptr<BinaryOpExpr> expressions[3];
+        std::optional<StructuredSortComparison> structured;
     };
     std::vector<Entry> entries_;
     Entry& signature(size_t key, const ExprValue& a, const ExprValue& b) {
@@ -7781,6 +7832,7 @@ class SetOutputComparisons {
         if (!entry.ready || entry.left != a.typeName || entry.right != b.typeName) {
             Entry next;
             next.left = a.typeName; next.right = b.typeName; next.ready = true;
+            if (a.typeName == b.typeName) next.structured = StructuredSortComparison::bind(a.typeName);
             entry = std::move(next);
         }
         return entry;
@@ -7836,6 +7888,8 @@ public:
             return ascending ? order : -order;
         }
         auto& entry = signature(key, a, b);
+        if (!enumeration && entry.structured) return ascending ? entry.structured->compare(a.value, b.value)
+                                                              : entry.structured->compare(b.value, a.value);
         auto row=context(a,b);
         if (truth(evaluator.eval(expression(entry,Before,ascending?"<":">",enumeration),row))) return -1;
         if (truth(evaluator.eval(expression(entry,After,ascending?">":"<",enumeration),row))) return 1;
@@ -7846,6 +7900,7 @@ public:
         if (!enumeration && isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
             return pg_lsn::compare(a.value, b.value) == 0;
         auto& entry = signature(key, a, b);
+        if (!enumeration && entry.structured) return entry.structured->compare(a.value, b.value) == 0;
         auto row=context(a,b);
         return truth(evaluator.eval(expression(entry,Equal,"=",enumeration),row));
     }

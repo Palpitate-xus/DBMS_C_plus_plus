@@ -219,7 +219,7 @@ static const SortOperatorSignature* builtinSortOperators(std::string_view family
         {"tsquery", {true, " && <-> <@ @> || "}},
         {"tsvector", {true, " || "}},
         {"uuid", {true, ""}},
-        {"varbit", {true, " || "}},
+        {"bit varying", {true, " || "}},
         {"xid", {false, " <> = "}},
         {"xid8", {true, ""}},
     };

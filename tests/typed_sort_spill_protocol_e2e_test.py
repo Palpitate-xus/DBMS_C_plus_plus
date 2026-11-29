@@ -222,6 +222,22 @@ def cases():
         query("SELECT nextval('" + sequence + "') AS sort_value FROM typed_sort_rows ORDER BY sort_value DESC",
               [[str(value)] for value in range(ROW_COUNT, 0, -1)], [20])
         query("SELECT currval('" + sequence + "')", [[str(ROW_COUNT)]], [20])
+
+    query("CREATE TABLE structured_sort(id integer PRIMARY KEY, document text, address text, span text)")
+    query("""INSERT INTO structured_sort VALUES
+          (1, '{"n":10}', '192.168.0.1', '[10,20)'),
+          (2, '{"n":2}', '::1', '[2,8)'),
+          (3, '{"n":2}', '10.1.1.2', 'empty'),
+          (4, NULL, NULL, NULL)""")
+    for key, ids in (("document::jsonb", [2, 3, 1, 4]), ("address::inet", [3, 1, 2, 4]),
+                     ("span::int4range", [3, 2, 1, 4])):
+        query(f"SELECT id FROM structured_sort ORDER BY {key} USING < NULLS LAST,id",
+              [[str(i)] for i in ids], [23])
+        query(f"SELECT id FROM (SELECT id,{key} AS k FROM structured_sort UNION ALL "
+              f"SELECT id,{key} FROM structured_sort WHERE false ORDER BY k NULLS LAST,id) q",
+              [[str(i)] for i in ids], [23])
+    query("SELECT id FROM structured_sort ORDER BY document::jsonb USING > NULLS LAST,id",
+          [["1"], ["2"], ["3"], ["4"]], [23])
     return result
 
 
@@ -247,7 +263,7 @@ def main():
     review = Review("TYPED_SORT_SPILL_PROTOCOL")
     try:
         controls = cases()
-        assert len(controls) == 108, len(controls)
+        assert len(controls) == 117, len(controls)
         for mode, sql, wanted, oids, state in controls:
             if mode == "parameter":
                 review.parameter(sql, ["0"], [23], wanted, oids)
@@ -262,7 +278,7 @@ def main():
                     assert ".dbms-sort-" not in str(descriptor.readlink())
                 except FileNotFoundError:
                     pass
-        review.complete(108)
+        review.complete(117)
     finally:
         review.close()
 
