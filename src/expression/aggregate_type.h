@@ -11,10 +11,13 @@
 #include "table_schema.h"
 
 namespace dbms::aggregate_type_detail {
-class BooleanArgument {
+class TypedArgument {
 public:
-    BooleanArgument(const TableSchema& table, StorageEngine* engine,
-                    const std::string& database, std::string sql)
+    enum class Family { Boolean, Bits };
+    const std::string& type() const { return type_; }
+
+    TypedArgument(const TableSchema& table, StorageEngine* engine,
+                    const std::string& database, std::string sql, Family family = Family::Boolean)
         : engine_(engine), database_(database), sql_(std::move(sql)) {
         for (size_t i = 0; i < table.len(); ++i) {
             const auto& column = table.cols[i];
@@ -33,10 +36,15 @@ public:
             ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
         if (!select || select->fromClause || select->selectList.size() != 1 || !select->selectList[0].expr)
             throw DbError(parsed.sqlState.empty() ? "42601" : parsed.sqlState,
-                          "invalid boolean aggregate argument");
+                          "invalid aggregate argument");
         const auto type = ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(
             select->selectList[0].expr.get(), types_, database_, engine_));
-        if (type == "unknown") sql_ = "CAST((" + sql_ + ") AS BOOLEAN)";
+        if (family == Family::Bits) {
+            type_ = bitwise::bitString(type) ? "bit" : type;
+            if (type_ == "unknown") throw DbError("42725", "bitwise aggregate is not unique");
+            if (!bitwise::width(type_) && type_ != "bit")
+                throw DbError("42883", "bitwise aggregate requires an integer or bit string");
+        } else if (type == "unknown") sql_ = "CAST((" + sql_ + ") AS BOOLEAN)";
         else if (type != "boolean")
             throw DbError("42883", "boolean aggregate argument must have boolean type");
     }
@@ -44,7 +52,7 @@ public:
     template <typename InputRow>
     ExprEvalResult evaluate(const InputRow& row) const {
         if (row.values.size() != names_.size() || row.nulls.size() != names_.size())
-            throw DbError("XX000", "boolean aggregate lost its typed source row");
+            throw DbError("XX000", "aggregate lost its typed source row");
         std::map<std::string, std::string> values;
         std::set<std::string> nulls;
         for (size_t i = 0; i < names_.size(); ++i) {
@@ -65,17 +73,16 @@ public:
                 throw DbError(result.sqlState, std::move(message));
             }
             throw std::runtime_error(result.error.empty()
-                ? "boolean aggregate expression failed" : result.error);
+                ? "aggregate expression failed" : result.error);
         }
-        // A selected NULL branch may be untyped; the admitted expression
-        // still owns its resolved BOOLEAN result domain.
-        if (result.isNull) result.typeName = "boolean";
-        else if (ExprHelper::canonicalResultTypeName(result.typeName) != "boolean")
-            throw DbError("XX000", "boolean aggregate expression changed its declared type");
+        const auto actual = ExprHelper::canonicalResultTypeName(result.typeName);
+        if (result.isNull || (type_ == "bit" && bitwise::bitString(actual))) result.typeName = type_;
+        else if (actual != type_) throw DbError("XX000", "aggregate expression changed its declared type");
         return result;
     }
 
 private:
+    std::string type_ = "boolean";
     StorageEngine* engine_;
     std::string database_, sql_;
     std::vector<std::vector<std::string>> names_;

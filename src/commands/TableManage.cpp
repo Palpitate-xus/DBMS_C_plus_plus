@@ -49908,7 +49908,7 @@ std::unordered_set<std::string> arraySeen;
         }
         if ((isBoolAnd || isBoolOr) && colIdx >= tbl.len()) {
             try {
-                aggregate_type_detail::BooleanArgument argument(tbl, this, dbname, actualColName);
+                aggregate_type_detail::TypedArgument argument(tbl, this, dbname, actualColName);
                 const auto parsedFilters = parseConditions(item.filterConds);
                 struct ArgumentRow { std::vector<std::string> values; std::vector<bool> nulls; };
                 for (const auto rid : matchIds) {
@@ -50555,7 +50555,7 @@ std::vector<std::string> StorageEngine::groupAggregate(
         }
         if ((isBoolAnd || isBoolOr) && colIdx >= tbl.len()) {
             try {
-                aggregate_type_detail::BooleanArgument argument(tbl, this, dbname, actualColName);
+                aggregate_type_detail::TypedArgument argument(tbl, this, dbname, actualColName);
                 const auto parsedFilters = parseConditions(filterConds);
                 struct ArgumentRow { std::vector<std::string> values; std::vector<bool> nulls; };
                 for (const auto rid : gids) {

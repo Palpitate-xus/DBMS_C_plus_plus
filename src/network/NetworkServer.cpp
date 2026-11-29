@@ -3514,16 +3514,16 @@ bool analyzePreparedOrderedAggregateOrExtremum(const ProtocolQuerySyntax& queryS
     const auto& sql = querySyntax.sql();
     const auto& parsed = querySyntax.parse();
     const auto* select=parsed.isValid()?dynamic_cast<const SelectStmt*>(parsed.stmt.get()):nullptr;
-    if (!select || (columns && (!select->groupBy.empty() || !select->groupByElems.empty())))
-        return false;
+    if (!select) return false;
     const bool global = select->groupBy.empty() && select->groupByElems.empty();
     std::function<bool(const Expr*)> ordered=[&](const Expr* value) {
         if(!value)return false;
         if(const auto* call=dynamic_cast<const FunctionCallExpr*>(value)) {
-            if (!call->aggregateOrderKeys.empty()) return true;
+            if (bitwise::aggregateOperator(aggregate_type_detail::builtinName(call))) return true;
+            if (!call->aggregateOrderKeys.empty() && (global || !columns)) return true;
             if (global) {
                 const auto name = aggregate_type_detail::builtinName(call);
-                if (name == "min" || name == "max") return true;
+                if (name == "min" || name == "max" || bitwise::aggregateOperator(name)) return true;
             }
             for(const auto& argument:call->args)if(ordered(argument.get()))return true;
             for(const auto& argument:call->namedArgs)if(ordered(argument.value.get()))return true;

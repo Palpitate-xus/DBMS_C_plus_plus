@@ -1295,6 +1295,16 @@ public:
                 for (size_t rank = 0; rank < labels.size(); ++rank) ranks.emplace(labels[rank], rank);
                 continue;
             }
+            // AND and OR are idempotent. XOR only needs a set for DISTINCT.
+            // An ORDER key that reuses the signed integer argument has no
+            // extra expression to evaluate, and ordering cannot affect these reductions.
+            if (sortsOnlyArgument && bitwise::aggregateOperator(aggregate.name) &&
+                bitwise::width(aggregate.resultType)) {
+                accumulator.kind = Accumulator::IntegerBits;
+                if (aggregate.call->distinct && aggregate.name == "bit_xor")
+                    accumulator.distinctIntegers.emplace();
+                continue;
+            }
             if (aggregate.call->distinct) {
                 // Removing a duplicate before sorting is safe when all sort
                 // keys reuse the argument: those two entries are also peers.
@@ -1303,9 +1313,7 @@ public:
                 continue;
             }
             if (!aggregate.call->aggregateOrderKeys.empty()) continue;
-            if (bitwise::aggregateOperator(aggregate.name) && bitwise::width(aggregate.resultType)) {
-                accumulator.kind = Accumulator::IntegerBits;
-            } else if (aggregate.name == "count") {
+            if (aggregate.name == "count") {
                 accumulator.kind = Accumulator::Count;
                 accumulator.value = 0;
             } else if (aggregate.name == "sum" && aggregate.resultType == "bigint" &&
@@ -13185,7 +13193,7 @@ bool ParallelGroupAggregateOp::open() try {
     // ---- finalize each group on this thread (aggregates + HAVING) ----
     static const std::set<std::string> supported = {
         "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
-        "string_agg", "array_agg"
+        "bit_and", "bit_or", "bit_xor", "string_agg", "array_agg"
     };
     auto parseNumber = [](const std::string& value, long double& out) {
         try {
@@ -13214,14 +13222,17 @@ bool ParallelGroupAggregateOp::open() try {
         if (func == "string_agg" || func == "array_agg")
             return collectionAggregate(
                 tbl_, input, rowIds, item, func, resultIsNull);
-        const bool distinct = func == "count" && item.arg.size() > 9 &&
+        const bool distinct = (func == "count" || bitwise::aggregateOperator(func)) && item.arg.size() > 9 &&
             item.arg.substr(0, 9) == "distinct ";
         std::string arg = distinct ? item.arg.substr(9) : item.arg;
         const size_t argIndex = arg == "*" ? tbl_.len() : columnIndex(arg);
-        std::optional<aggregate_type_detail::BooleanArgument> booleanArgument;
+        std::optional<aggregate_type_detail::TypedArgument> typedArgument;
         if (argIndex >= tbl_.len() && arg != "*" && !arg.empty() &&
             (func == "bool_and" || func == "bool_or" || func == "every"))
-            booleanArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg);
+            typedArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg);
+        if (argIndex >= tbl_.len() && bitwise::aggregateOperator(func))
+            typedArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg,
+                                  aggregate_type_detail::TypedArgument::Family::Bits);
         // Aggregate over an arithmetic expression ("sum(amt * 2)"): resolve
         // operands per row when the arg is not a bare column.
         const bool argIsExpr = argIndex >= tbl_.len() && arg != "*" &&
@@ -13294,6 +13305,16 @@ bool ParallelGroupAggregateOp::open() try {
         std::string selected;
         bool boolSeen = false;
         bool boolValue = func == "bool_and" || func == "every";
+        std::optional<prepared_window_detail::AggregateState> bitState;
+        std::string bitType;
+        if (bitwise::aggregateOperator(func)) {
+            bitType = typedArgument ? typedArgument->type()
+                                    : ExprHelper::canonicalResultTypeName(tbl_.cols[argIndex].dataType);
+            if (bitwise::bitString(bitType)) bitType = "bit";
+            if (bitType != "bit" && !bitwise::width(bitType))
+                throw DbError("42883", "bitwise aggregate requires an integer or bit string");
+            bitState.emplace(func, bitType, bitType, aggregateComparator, nullptr);
+        }
         std::optional<DeclaredAggregateLess> declaredOrder;
         if ((func == "min" || func == "max") && argIndex < tbl_.len())
             declaredOrder.emplace(tbl_.cols[argIndex], aggregateComparator);
@@ -13308,8 +13329,8 @@ bool ParallelGroupAggregateOp::open() try {
             if (!passes) continue;
             std::string value;
             bool valueIsNull = false;
-            if (booleanArgument) {
-                const auto evaluated = booleanArgument->evaluate(row);
+            if (typedArgument) {
+                const auto evaluated = typedArgument->evaluate(row);
                 value = evaluated.value; valueIsNull = evaluated.isNull;
             } else if (argIsExpr) {
                 value = exprVal(arg, row.values);
@@ -13330,6 +13351,11 @@ bool ParallelGroupAggregateOp::open() try {
                 continue;
             }
             if (valueIsNull) continue;
+            if (bitState) {
+                if (!distinct || distinctValues.insert(value).second)
+                    bitState->add({ExprValue(bitType, value)});
+                continue;
+            }
             if (func == "sum" || func == "avg") {
                 if (exactInput) {
                     exactSum = exactSum + dbms::Numeric(value);
@@ -13385,6 +13411,11 @@ bool ParallelGroupAggregateOp::open() try {
                 }
             }
             return std::to_string(static_cast<double>(sum / count));
+        }
+        if (bitState) {
+            const auto result = bitState->finish();
+            if (resultIsNull) *resultIsNull = result.isNull;
+            return result.isNull ? "NULL" : result.value;
         }
         if (func == "min" || func == "max") {
             if (resultIsNull) *resultIsNull = !hasValue;
@@ -13939,7 +13970,7 @@ bool GroupAggregateOp::open() try {
 
     static const std::set<std::string> supported = {
         "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
-        "string_agg", "array_agg"
+        "bit_and", "bit_or", "bit_xor", "string_agg", "array_agg"
     };
     for (const auto& item : items_) {
         std::string func = item.func;
@@ -13983,15 +14014,18 @@ bool GroupAggregateOp::open() try {
                                 bool* resultIsNull = nullptr) -> std::string {
         std::string func = item.func;
         for (char& c : func) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        const bool distinct = func == "count" && item.arg.size() > 9 &&
+        const bool distinct = (func == "count" || bitwise::aggregateOperator(func)) && item.arg.size() > 9 &&
             item.arg.substr(0, 9) == "distinct ";
         std::string arg = distinct ? item.arg.substr(9) : item.arg;
         const size_t argIndex = arg == "*" ? tbl_.len() : columnIndex(arg);
         const auto filters = StorageEngine::parseConditions(item.filterConds);
-        std::optional<aggregate_type_detail::BooleanArgument> booleanArgument;
+        std::optional<aggregate_type_detail::TypedArgument> typedArgument;
         if (argIndex >= tbl_.len() && arg != "*" && !arg.empty() &&
             (func == "bool_and" || func == "bool_or" || func == "every"))
-            booleanArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg);
+            typedArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg);
+        if (argIndex >= tbl_.len() && bitwise::aggregateOperator(func))
+            typedArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg,
+                                  aggregate_type_detail::TypedArgument::Family::Bits);
         if (func == "string_agg" || func == "array_agg")
             return collectionAggregate(
                 tbl_, input, rowIds, item, func, resultIsNull);
@@ -14005,6 +14039,16 @@ bool GroupAggregateOp::open() try {
         std::string selected;
         bool boolSeen = false;
         bool boolValue = func == "bool_and" || func == "every";
+        std::optional<prepared_window_detail::AggregateState> bitState;
+        std::string bitType;
+        if (bitwise::aggregateOperator(func)) {
+            bitType = typedArgument ? typedArgument->type()
+                                    : ExprHelper::canonicalResultTypeName(tbl_.cols[argIndex].dataType);
+            if (bitwise::bitString(bitType)) bitType = "bit";
+            if (bitType != "bit" && !bitwise::width(bitType))
+                throw DbError("42883", "bitwise aggregate requires an integer or bit string");
+            bitState.emplace(func, bitType, bitType, aggregateComparator, nullptr);
+        }
         std::optional<DeclaredAggregateLess> declaredOrder;
         if ((func == "min" || func == "max") && argIndex < tbl_.len())
             declaredOrder.emplace(tbl_.cols[argIndex], aggregateComparator);
@@ -14022,8 +14066,8 @@ bool GroupAggregateOp::open() try {
 
             std::string value;
             bool valueIsNull = false;
-            if (booleanArgument) {
-                const auto evaluated = booleanArgument->evaluate(row);
+            if (typedArgument) {
+                const auto evaluated = typedArgument->evaluate(row);
                 value = evaluated.value; valueIsNull = evaluated.isNull;
             } else {
                 value = argIndex < tbl_.len() ? row.values[argIndex] : std::string{};
@@ -14044,6 +14088,11 @@ bool GroupAggregateOp::open() try {
                 continue;
             }
             if (valueIsNull) continue;
+            if (bitState) {
+                if (!distinct || distinctValues.insert(value).second)
+                    bitState->add({ExprValue(bitType, value)});
+                continue;
+            }
             if (func == "sum" || func == "avg") {
                 if (exactInput) {
                     exactSum = exactSum + dbms::Numeric(value);
@@ -14098,6 +14147,11 @@ bool GroupAggregateOp::open() try {
                 }
             }
             return std::to_string(static_cast<double>(sum / count));
+        }
+        if (bitState) {
+            const auto result = bitState->finish();
+            if (resultIsNull) *resultIsNull = result.isNull;
+            return result.isNull ? "NULL" : result.value;
         }
         if (func == "min" || func == "max") {
             if (resultIsNull) *resultIsNull = !hasValue;

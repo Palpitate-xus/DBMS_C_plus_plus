@@ -1602,7 +1602,7 @@ static bool isFrontendAggregateName(const string& name) {
     static const set<string> names = {
         "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
         "stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop",
-        "array_agg", "string_agg", "json_agg", "jsonb_agg", "bit_and", "bit_or",
+        "array_agg", "string_agg", "json_agg", "jsonb_agg", "bit_and", "bit_or", "bit_xor",
         "xmlagg", "rank", "dense_rank", "percentile_cont", "grouping"
     };
     return names.count(name) != 0;
@@ -1978,7 +1978,7 @@ static bool validateValuesExpression(const string& expression,
                             tolower(static_cast<unsigned char>(c)));
                     }
                     static const set<string> aggregateOrSetReturning = {
-                        "array_agg", "avg", "bit_and", "bit_or",
+                        "array_agg", "avg", "bit_and", "bit_or", "bit_xor",
                         "bool_and", "bool_or", "count", "every",
                         "generate_series", "json_agg", "jsonb_agg",
                         "max", "min", "string_agg", "sum", "unnest",
@@ -9509,7 +9509,7 @@ static string ungroupedProjectionColumn(
                     static const set<string> aggregateFunctions = {
                         "count", "sum", "avg", "min", "max", "string_agg",
                         "array_agg", "json_agg", "jsonb_agg", "bool_and",
-                        "bool_or", "every", "stddev", "variance"
+                        "bool_or", "every", "bit_and", "bit_or", "bit_xor", "stddev", "variance"
                     };
                     const string functionName = toLower(call->funcName);
                     if (aggregateFunctions.count(functionName) ||
@@ -35046,7 +35046,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                         static const char* aggFns[] = {
                             "count", "sum", "avg", "min", "max",
                             "string_agg", "array_agg", "json_agg", "jsonb_agg",
-                            "bool_and", "bool_or", "every", "stddev", "variance"
+                            "bool_and", "bool_or", "every", "bit_and", "bit_or", "bit_xor", "stddev", "variance"
                         };
                         bool pickIsAgg = false;
                         for (const char* fn : aggFns) {
@@ -35069,7 +35069,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     static const char* aggFns2[] = {
                         "count(", "sum(", "avg(", "min(", "max(",
                         "string_agg(", "array_agg(", "json_agg(", "jsonb_agg(",
-                        "bool_and(", "bool_or(", "every(", "stddev(", "variance("
+                        "bool_and(", "bool_or(", "every(", "bit_and(", "bit_or(", "bit_xor(", "stddev(", "variance("
                     };
                     for (const char* fn : aggFns2) {
                         if (lc.rfind(fn, 0) == 0) {
@@ -37010,8 +37010,10 @@ static bool executeInternal(const string& rawSql, Session& s,
                     inputType == "bigint" || inputType == "numeric")
                     return string("numeric");
             }
-            if ((func == "min" || func == "max" || func == "bit_and" ||
-                 func == "bit_or") && !inputType.empty())
+            if (dbms::bitwise::aggregateOperator(func) && inputType.empty())
+                return dbms::aggregate_type_detail::TypedArgument(tbl, &g_engine, queryDb, arg,
+                    dbms::aggregate_type_detail::TypedArgument::Family::Bits).type();
+            if ((func == "min" || func == "max" || dbms::bitwise::aggregateOperator(func)) && !inputType.empty())
                 return inputType;
             return string("text");
         };
@@ -37699,7 +37701,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             };
             static const set<string> volcanoAggregateFunctions = {
                 "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
-                "string_agg", "array_agg"
+                "bit_and", "bit_or", "bit_xor", "string_agg", "array_agg"
             };
             // GROUP BY expressions (v % 2, id / 10): HashAggOp evaluates
             // non-column keys per row, so they stay eligible here.
@@ -37720,10 +37722,10 @@ static bool executeInternal(const string& rawSql, Session& s,
                 // per-row separators; they are not bare column references.
                 const bool collectionAgg = func == "string_agg" || func == "array_agg";
                 if ((func != "count" || arg != "*") && !boolAggExprArgG && !collectionAgg) {
-                    if (func == "count" && arg.size() > 9 && arg.substr(0, 9) == "distinct ") {
+                    if ((func == "count" || dbms::bitwise::aggregateOperator(func)) && arg.rfind("distinct ", 0) == 0) {
                         arg = trim(arg.substr(9));
                     }
-                    if (!hasColumn(arg)) canUseVolcanoGroup = false;
+                    if (!hasColumn(arg) && !dbms::bitwise::aggregateOperator(func)) canUseVolcanoGroup = false;
                 }
                 for (const auto& filter : item.filterConds) {
                     if (filter.empty()) canUseVolcanoGroup = false;
@@ -38548,7 +38550,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             };
             static const set<string> volcanoAggregateFunctions = {
                 "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
-                "string_agg", "array_agg"
+                "bit_and", "bit_or", "bit_xor", "string_agg", "array_agg"
             };
             for (const auto& item : pureAgg) {
                 const string func = toLower(trim(item.func));
@@ -38561,7 +38563,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     arg != "*" && arg.find(' ') != string::npos;
                 const bool collectionAgg = func == "string_agg" || func == "array_agg";
                 if ((func != "count" || arg != "*") && !boolAggExprArg && !collectionAgg) {
-                    if (func == "count" && arg.size() > 9 && arg.substr(0, 9) == "distinct ") {
+                    if ((func == "count" || dbms::bitwise::aggregateOperator(func)) && arg.rfind("distinct ", 0) == 0) {
                         arg = trim(arg.substr(9));
                     }
                     if (!hasAggregateColumn(arg)) canUseVolcanoAggregate = false;
