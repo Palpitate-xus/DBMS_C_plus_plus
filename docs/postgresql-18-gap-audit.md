@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 一条导入语句只能修改同一记录一次
+
+普通非分区表的 `INSERT ... ON CONFLICT DO UPDATE` 可以识别同一条语句刚写的行。再次尝试修改时会返回 `21000` 并撤销语句。普通主键、唯一约束和复合唯一索引的用例已通过。等待其他连接改变目标、行级权限、部分索引和分区仍需按各自场景验证。 `DML-02` 保持部分实现。[测试](test-report.md#reject-duplicate-updates-one-statement) · [性能](performance-report-2026-10-30.md#repeated-import-update-cost)
+
 ## 2026-11-29 · 导入遇到已有记录时检查三份数据的行权限
 
 `a83ea858` 在指定非主键唯一列的 `ON CONFLICT DO UPDATE` 上复现了拟插入记录、已经存在的记录、更新结果之间的权限差距。对照还覆盖多行语句撤销和等待另一连接提交。`DML-02` 和 `SEC-08` 保持部分实现。[验证结果](test-report.md#upsert-row-policies-baseline)

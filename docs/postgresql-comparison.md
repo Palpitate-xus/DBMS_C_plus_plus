@@ -10,7 +10,7 @@ PostgreSQL 18.6 先对拟插入记录应用 `INSERT` 和 `SELECT` 规则。冲�
 <a id="repeat-upsert-on-one-row"></a>
 ## 2026-11-29 · 一批导入两次遇到同一张工单
 
-PostgreSQL 18.6 把每个输入与当前冲突行对应。如果一条插入语句要再次影响已经写过的行，就返回 `21000`。SQLite 按输入行分别处理冲突，用 3.51.1 重跑同一个用例时，两次更新都执行，数量最终为 9。DuckDB 1.4 也提供 `ON CONFLICT DO UPDATE`。本库的兼容性对照以 PostgreSQL 的规则为准。[PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c) · [SQLite 冲突处理](https://www.sqlite.org/lang_upsert.html) · [DuckDB 写入语句](https://duckdb.org/docs/1.4/sql/statements/insert) · [对照用例](test-report.md#upsert-repeated-update-baseline)
+PostgreSQL 18.6 把每个输入与当前冲突行对应。如果一条插入语句要再次影响已经写过的行，就返回 `21000`。SQLite 按输入行分别处理冲突，用 3.51.1 重跑同一个用例时，两次更新都执行，数量最终为 9。DuckDB 1.4 也提供 `ON CONFLICT DO UPDATE`。本库的兼容性对照以 PostgreSQL 的规则为准。[PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c) · [SQLite 冲突处理](https://www.sqlite.org/lang_upsert.html) · [DuckDB 写入语句](https://duckdb.org/docs/1.4/sql/statements/insert) · [对照用例](test-report.md#upsert-repeated-update-baseline) · [本库四类目标回归](test-report.md#reject-duplicate-updates-one-statement)
 
 ## 2026-11-29 · 批量撤销时怎样写盘
 

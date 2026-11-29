@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 一批导入中，同一条记录只能修改一次
+
+一次导入如果两次尝试修改同一条记录，数据库会撤销这次导入。已经保存的记录和同一事务此前写入的记录可以照常作为更新目标。[功能测试](test-report.md#reject-duplicate-updates-one-statement) · [性能报告](performance-report-2026-10-30.md#repeated-import-update-cost)
+
 ## 2026-11-29 · 撤销一批改动时可以少等磁盘
 
 回滚普通表里的多条记录时，新版将多次表文件同步合到事务结束前。已验证同步失败后的重试、强制重启和读取原编号。[恢复与重试](test-report.md#rollback-batched-table-sync) · [性能报告](performance-report-2026-10-30.md#rollback-batched-table-sync-cost)
