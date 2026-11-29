@@ -120,6 +120,31 @@ def check_deferrable_unique_updates(client, runner, sock):
     check("SELECT id,k,j FROM du_multi ORDER BY id", "SELECT 2", (("1", "1", "1"), ("2", "2", "2")))
 
 
+def check_immediate_unique_page_reads(client, runner, sock):
+    check = partial(check_query, client, runner, sock)
+    for key_type, minimum in (("smallint", -32768), ("integer", -2147483648),
+                              ("bigint", -9223372036854775808)):
+        table = f"unique_page_{key_type}"
+        check(f"CREATE TABLE {table}(id int PRIMARY KEY,pad text,k {key_type} UNIQUE)", "CREATE TABLE")
+        check(f"INSERT INTO {table} VALUES(1,repeat('a',5000),NULL),"
+              f"(2,repeat('b',5000),{minimum}),(3,'',NULL),(4,'',-1)", "INSERT 0 4")
+        check(f"UPDATE {table} SET k={minimum} WHERE id=3 RETURNING id,k", state="23505")
+        check(f"UPDATE {table} SET k=-1 WHERE id=2 RETURNING id,k", state="23505")
+        check(f"UPDATE {table} SET k=0 WHERE id=2 RETURNING id,k", "UPDATE 1", (("2", "0"),))
+        check(f"UPDATE {table} SET k={minimum} WHERE id=3 RETURNING id,k",
+              "UPDATE 1", (("3", str(minimum)),))
+        check(f"SELECT id,k,length(pad) FROM {table} ORDER BY id", "SELECT 4",
+              (("1", None, "5000"), ("2", "0", "5000"), ("3", str(minimum), "0"), ("4", "-1", "0")))
+
+    check('CREATE TABLE unique_page_text(id int PRIMARY KEY,k text COLLATE "C" UNIQUE)', "CREATE TABLE")
+    check("INSERT INTO unique_page_text VALUES(1,''),(2,NULL),(3,NULL)", "INSERT 0 3")
+    check("UPDATE unique_page_text SET k='' WHERE id=2 RETURNING id,k", state="23505")
+    check("UPDATE unique_page_text SET k='occupied' WHERE id=1", "UPDATE 1")
+    check("UPDATE unique_page_text SET k='' WHERE id=2 RETURNING id,k", "UPDATE 1", (("2", ""),))
+    check("SELECT id,k FROM unique_page_text ORDER BY id", "SELECT 3",
+          (("1", "occupied"), ("2", ""), ("3", None)))
+
+
 def check_concurrent_key_reuse(client, runner, writer_sock, reader_sock):
     writer = partial(check_query, client, runner, writer_sock)
     reader = partial(check_query, client, runner, reader_sock)
@@ -285,6 +310,7 @@ def main():
         assert state is None, (state, message)
         assert rows == [["1", "x"], ["2", "y"], ["9", "prior"]], rows
 
+        check_immediate_unique_page_reads(client, runner, sock)
         check_deferrable_unique_updates(client, runner, sock)
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
             client.startup(peer, "alice", "info")

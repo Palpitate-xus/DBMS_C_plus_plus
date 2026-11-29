@@ -10502,6 +10502,23 @@ struct HeapPageGuard {
     }
     ~HeapPageGuard() { release(); }
 };
+
+template<class VisitPage>
+bool scanPinnedHeapPages(LockManager& locks, PageAllocator& allocator,
+                         const std::string& database, const std::string& relation,
+                         uint32_t format, uint32_t end, const VisitPage& visit) {
+    for (uint32_t pageId = 1; pageId < end; ++pageId) {
+        checkForQueryInterrupt();
+        if (!locks.pageLockShared(database, relation, pageId)) return false;
+        HeapPageGuard pin{locks, allocator, database, relation, pageId};
+        char* buffer = allocator.fetchPage(pageId);
+        if (!buffer) return false;
+        pin.pinned = true;
+        PageWrapper page(buffer, allocator.pageSize(), format);
+        visit(pageId, page);
+    }
+    return true;
+}
 } // namespace
 
 bool StorageEngine::forEachRow(const std::string& dbname, const std::string& tablename,
@@ -10711,22 +10728,15 @@ bool StorageEngine::forEachRowUsingSchema(
 
     PageAllocator* pa = getPageAllocator(dbname, tablename);
     if (!pa) return false;
-    uint32_t np = pa->numPages();
+    const uint32_t np = pa->numPages();
     reportSampleRange(np);
-    for (uint32_t pid = 1; pid < np; ++pid) {
-        checkForQueryInterrupt();
-        if (!lockManager_.pageLockShared(dbname, tablename, pid)) return false;
-        HeapPageGuard pin{lockManager_, *pa, dbname, tablename, pid};
-        char* buf = pa->fetchPage(pid);
-        if (!buf) return false;
-        pin.pinned = true;
-        PageWrapper page(buf, pa->pageSize(), tbl.formatVersion);
-        page.forEachLive([&emitRow, pid](uint16_t sid, const char* data, size_t len) {
-            emitRow(pid, sid, data, len);
+    return scanPinnedHeapPages(lockManager_, *pa, dbname, tablename, tbl.formatVersion, np,
+        [&](uint32_t pid, PageWrapper& page) {
+            page.forEachLive([&](uint16_t sid, const char* data, size_t len) {
+                emitRow(pid, sid, data, len);
+            });
+            reportSamplePage();
         });
-        reportSamplePage();
-    }
-    return true;
 }
 
 namespace {
@@ -40589,31 +40599,77 @@ DBStatus StorageEngine::updateInternal(
                 alreadyRecordedForRow = true;
             }
 
+            std::optional<StoredIntegerField> integerField;
+            std::optional<int64_t> integerValue;
+            if (columns.size() == 1 && tbl.formatVersion == DATA_FILE_FORMAT_VERSION) {
+                const auto index = columns.front();
+                const auto& column = tbl.cols[index];
+                if (!column.isArray && !column.isUnsigned && column.generatedKind != 'v' &&
+                    isIntegerStorageType(column.dataType) && columnUsesBinaryCollation(column)) {
+                    integerField = storedSignedIntegerField(tbl, index,
+                        ExprHelper::canonicalResultTypeName(column.dataType));
+                    if (integerField) integerValue = parseStoredInteger(newValues.front());
+                }
+            }
+
             bool duplicate = false;
-            const bool scanOk = forEachRow(
-                dbname, tablename,
-                [&](uint32_t otherPage, uint16_t otherSlot,
-                    const char* data, size_t length) {
-                    const auto otherRid = encodeRid(otherPage, otherSlot);
-                    if (duplicate || otherRid == rid) return;
-                    const ScannedNullRowBinding binding(tbl, uniqueScanNulls, data, length);
-                    const std::string otherRow(data, length);
-                    for (size_t valueIndex = 0;
-                         valueIndex < columns.size(); ++valueIndex) {
-                        const size_t columnIndex = columns[valueIndex];
-                        const bool isNull = binding.active() ? uniqueScanNulls[columnIndex] :
-                            detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, otherRid, columnIndex);
-                        if (isNull) return;
-                        if (!constraintColumnValuesEqual(
-                                tbl.cols[columnIndex],
-                                extractColumnValue(
-                                    otherRow, tbl, columnIndex, dbname),
-                                newValues[valueIndex])) {
-                            return;
-                        }
+            const auto checkRow = [&](int64_t otherRid, const char* data, size_t length) {
+                if (duplicate || otherRid == rid) return;
+                const ScannedNullRowBinding binding(tbl, uniqueScanNulls, data, length);
+                if (integerValue && binding.active()) {
+                    if (uniqueScanNulls[columns.front()]) return;
+                    if (const auto stored = integerField->read({data, length})) {
+                        duplicate = *stored == *integerValue;
+                        return;
                     }
-                    duplicate = true;
-                });
+                }
+                const std::string otherRow(data, length);
+                for (size_t valueIndex = 0; valueIndex < columns.size(); ++valueIndex) {
+                    const size_t columnIndex = columns[valueIndex];
+                    const bool isNull = binding.active() ? uniqueScanNulls[columnIndex] :
+                        detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, otherRid, columnIndex);
+                    if (isNull || !constraintColumnValuesEqual(tbl.cols[columnIndex],
+                            extractColumnValue(otherRow, tbl, columnIndex, dbname),
+                            newValues[valueIndex])) return;
+                }
+                duplicate = true;
+            };
+
+            bool scanOk;
+            // Checks of stored values cannot run a nested SQL command. Keep
+            // finalized transaction statuses only while visiting one pinned
+            // page and keep using the same statement snapshot for visibility.
+            if (tbl.formatVersion == DATA_FILE_FORMAT_VERSION &&
+                std::none_of(columns.begin(), columns.end(), [&](size_t column) {
+                    return tbl.cols[column].generatedKind == 'v';
+                })) {
+                ReadView autocommitView, commandInternalView;
+                const auto* view = prepareRowScanView(dbname, tablename, nullptr, false,
+                                                      autocommitView, commandInternalView);
+                noteScanSiread(dbname, tablename);
+                auto* heap = getPageAllocator(dbname, tablename);
+                if (!heap || heap != pa) return DBStatus::IO_ERROR;
+                scanOk = scanPinnedHeapPages(lockManager_, *heap, dbname, tablename,
+                    tbl.formatVersion, heap->numPages(), [&](uint32_t pageId, PageWrapper& page) {
+                        std::optional<CommitLog::HeapPageReader> statuses;
+                        if (view->commitLog) statuses.emplace(*view->commitLog);
+                        page.forEachLive([&](uint16_t slot, const char* data, size_t length) {
+                            checkForQueryInterrupt();
+                            const auto offset = scanPayloadOffset(data, length, tbl.formatVersion, tbl.len());
+                            if (!offset || !visibleHeapTuple(*view, statuses ? &*statuses : nullptr,
+                                                            data, length, tbl.formatVersion)) return;
+                            const int64_t otherRid = encodeRid(pageId, slot);
+                            noteScanSiread(dbname, tablename, otherRid);
+                            const CurrentScanTupleBinding tuple(castHeapHeader(data));
+                            checkRow(otherRid, data + *offset, length - *offset);
+                        });
+                    });
+            } else {
+                scanOk = forEachRow(dbname, tablename,
+                    [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
+                        checkRow(encodeRid(page, slot), data, length);
+                    });
+            }
             if (!scanOk) return DBStatus::IO_ERROR;
             if (duplicate) return DBStatus::DUPLICATE_KEY;
             if (!alreadyRecordedForRow) {
