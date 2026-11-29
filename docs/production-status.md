@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 重算旧数据时检查表之间的引用
+
+普通表使用外键时也可以改存储公式。如果新值找不到对应记录，或导致其他表里的旧引用失效，数据库会报错并恢复以前的公式和数据。重启恢复与两个连接同时写入的情况已复核。分区、递归修改子表，以及部分普通写入中的延迟外键动作仍待补齐。[示例](MANUAL.md#change-generated-product-code) · [测试](test-report.md#foreign-key-generation-expression) · [性能](performance-report-2026-10-30.md#foreign-key-generation-expression-cost)
+
 ## 2026-11-29 · 改表回滚用的备份少读一遍文件
 
 在 ext4 上，有 512 条无关记录时，合并改公式和默认值的两轮中位数（旧版 → 新版）为 207.0 → 179.6、519.8 → 485.6 毫秒。重算存储公式和重建索引的结果为 315.9 → 347.0、705.0 → 673.9 毫秒，耗时有升有降。 已核对文件校验值、写入失败及改表期间的重启恢复。[测试报告](test-report.md#transaction-backup-nested-file-tests) · [性能报告](performance-report-2026-10-30.md#transaction-backup-nested-file-cost)
@@ -16,7 +20,7 @@
 
 ## 2026-11-29 · 可以改已有表的计算公式
 
-改存储列的公式会重新计算旧记录。取消存储公式会保留已有值，之后可以手工填写。改虚拟公式在读取时生效。当前仅支持已验证的普通表路径，涉及分区、递归修改子表及外键的存储列改写仍有限制。[订单折扣示例](MANUAL.md#replace-order-formula) · [恢复和兼容性测试](test-report.md#replace-generation-expression)
+改存储列的公式会重新计算旧记录。取消存储公式会保留已有值，之后可以手工填写。改虚拟公式在读取时生效。改公式目前支持普通表，分区与递归修改子表仍有限制。[订单折扣示例](MANUAL.md#replace-order-formula) · [恢复和兼容性测试](test-report.md#replace-generation-expression)
 
 ## 2026-11-29 · 建表时就会指出公式写错的列名
 

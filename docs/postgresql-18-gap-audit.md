@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 普通表重算时检查外键
+
+已与 PostgreSQL 18.6 对照普通表换存储公式时的外键检查，包括双向引用、自引用、复合键、`NOT VALID`、延迟事件和失败恢复。外键（CONS-02）和生成列（CONS-05）均保持部分实现。分区、递归修改子表以及引用表已有延迟事件时的一部分被引用键更新行为仍待验证或补齐。[测试结果](test-report.md#foreign-key-generation-expression) · [性能对照](performance-report-2026-10-30.md#foreign-key-generation-expression-cost)
+
 ## 2026-11-29 · 改表备份子目录的校验和恢复
 
 写入失败、未提交改表重启回滚及已提交备份清理已复核。启动恢复（WAL-05）和文件耐久性（WAL-07）保持部分实现。按关系回滚和断电条件仍需验证。[验证与限制](test-report.md#transaction-backup-nested-file-tests)
@@ -10,7 +14,7 @@
 
 ## 2026-11-29 · 修改或取消生成列的公式
 
-普通表支持更换虚拟、存储公式，以及取消存储公式并继续读写该列。分区表、递归修改子表、部分涉及外键的改写和完整的表达式依赖仍待实现。生成列（CONS-05）继续记为部分实现。[对照结果](test-report.md#replace-generation-expression) · [改表耗时](performance-report-2026-10-30.md#replace-generation-expression-cost)
+普通表支持更换虚拟、存储公式，以及取消存储公式并继续读写该列。分区表、递归修改子表和完整的表达式依赖仍待实现。生成列（CONS-05）继续记为部分实现。[对照结果](test-report.md#replace-generation-expression) · [改表耗时](performance-report-2026-10-30.md#replace-generation-expression-cost)
 
 ## 2026-11-29 · 声明生成列时核对引用
 

@@ -641,6 +641,26 @@ SELECT amount FROM discounted_orders ORDER BY id;
 
 第一次查询返回 `90`。第二次查询依次返回 `90` 和 `80`。如果金额列使用 `VIRTUAL`，可更换公式，查询时会按新公式计算。`DROP EXPRESSION` 适用于 `STORED` 列。[支持范围和测试](test-report.md#replace-generation-expression)
 
+<a id="change-generated-product-code"></a>
+### 修改订单的商品编号公式
+
+订单里的商品编号必须在商品表中存在。下面先用原始编号保存一笔订单，再把公式改成原始编号加 10。
+
+```sql
+CREATE TABLE product_codes (code integer PRIMARY KEY);
+INSERT INTO product_codes VALUES (10), (20);
+CREATE TABLE order_items (
+    id integer PRIMARY KEY,
+    base_code integer,
+    product_code integer GENERATED ALWAYS AS (base_code) STORED REFERENCES product_codes(code)
+);
+INSERT INTO order_items (id, base_code) VALUES (1, 10);
+ALTER TABLE order_items ALTER COLUMN product_code SET EXPRESSION AS (base_code + 10);
+SELECT product_code FROM order_items WHERE id = 1;
+```
+
+查询返回 `20`。如果再把公式改成 `base_code + 100`，商品表里没有编号 110，修改会报错 `23503`，订单仍使用编号 20。[外键检查的详细规则](compatibility-contract.md#foreign-key-generation-rules)
+
 <a id="order-formula"></a>
 ### 建表时检查金额公式
 

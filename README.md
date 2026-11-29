@@ -1,10 +1,10 @@
 # DBMS C++
 
-一个用 C++ 编写的 SQL 数据库，支持自带命令行和 `psql`。
+用 C++ 编写的 SQL 数据库。可以用内置命令行，也可以用 `psql` 连接。
 
 ## 快速开始
 
-在 Linux 上装好编译依赖后，在项目根目录运行下面两条命令。[编译依赖](docs/PACKAGING.md#编译依赖)
+在 Linux 上安装依赖后，在项目根目录编译。[编译依赖](docs/PACKAGING.md#编译依赖)
 
 ```sh
 cmake -S . -B build/cmake
@@ -19,30 +19,30 @@ INSERT INTO orders (id, quantity) VALUES (1, 2), (2, 5);
 SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 ```
 
-查询结果为 `(2, 5)`，对应订单 2，数量 5。
+结果是订单 2，数量 5。
 
 [使用手册](docs/MANUAL.md#目录) · [全部文档](docs/README.md)
 
 ## 最近更新
 
 <details>
-<summary>改表备份时，部分文件只读一遍</summary>
+<summary>改公式后，订单里的商品编号仍要有效</summary>
 
-改公式会重新计算旧记录时，数据库先备份以便出错后恢复。有些文件现在边复制边检查内容，省去再读一遍备份文件。
-
-</details>
-
-<details>
-<summary>单独改一列的公式或默认值更快了</summary>
-
-换一列查询时用的公式，或改新记录默认填什么，数据库只需备好恢复这次修改所需的文件。
+如果修改商品编号的公式，数据库会检查算出的编号是否存在于商品表中。编号找不到时会报错，并保留原来的公式和数据。
 
 </details>
 
 <details>
-<summary>可以修改已有表里的计算公式</summary>
+<summary>重算旧数据前，备份可以少读一遍文件</summary>
 
-例如，把金额公式改成打九折，已保存的金额也会重新计算。取消公式后，已有金额会保留，以后可以手工填写。
+改公式需要重算旧数据时，数据库先备份。有些文件现在可以边复制边检查，省去再读一遍。
+
+</details>
+
+<details>
+<summary>单独改查询时用的公式或默认值更快了</summary>
+
+例如，单独改一列在查询时用的折扣公式，或改新订单默认填的数量，只需备份这次修改涉及的文件。
 
 </details>
 
