@@ -1,5 +1,14 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="publication-sql-limits"></a>
+## 2026-11-29 · 发布操作选择和写入时的目录检查
+
+REPL-08 与 DML-01 继续列为部分实现。创建和修改发布规则的 106 次对照中，104 次与 PostgreSQL 18.6 的结果一致。七次从复制槽读取的操作和行值也一致。按条件选行、指定要发布的列和按模式发布仍未实现。在 `pg_catalog.pg_publication` 中按发布名查四个操作开关时，PostgreSQL 返回一行，本库返回 `42P01`。
+
+SQL-01 还有一处影响查询结果的词法差异。PostgreSQL 把用换行分开的 `'in'` 和 `'sert'` 读成 `insert`。本库作为发布选项或 INSERT 值会报 `42601`，单独 SELECT 会只返回 `in`。这类值可以放在一对单引号内。
+
+本库写入时减少了处理无关索引和发布文件的工作，一条多行插入仍会反复打开目录。[功能对照](postgresql-comparison.md) · [客户端与恢复测试](test-report.md#publication-action-checks) · [写入性能](performance-report-2026-10-30.md#directory-write-cost)
+
 ## 2026-11-29 · 写入时按组查找可用空间
 
 STO-05 仍为部分实现。本库在内存中保存分组最大值，保留现有磁盘文件格式。已覆盖另一进程修改记录、文件替换、内存不足及重启读回。与 PostgreSQL 相比，通过缓冲区和预写日志管理这些文件、记录每页是否全部冻结，以及损坏后的自动重建仍有差距。[测试结果](test-report.md#map-search-checks) · [性能报告](performance-report-2026-10-30.md#map-search-cost)

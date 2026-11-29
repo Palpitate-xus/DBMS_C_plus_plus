@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 暂停和恢复表的复制预览
+
+发布规则能暂停记录改动，也可以只选新增、修改、删除或清空表。已验证暂停期间继续写入、回滚、跨版本重启以及恢复后的结果。规则保存在磁盘，预览数据保存在内存。跨服务器自动传输和写入订阅端仍待实现。[操作示例](MANUAL.md#pause-publication) · [测试结果](test-report.md#publication-action-checks) · [写入性能](performance-report-2026-10-30.md#directory-write-cost)
+
 ## 2026-11-29 · 查找可写的数据页
 
 向普通表插入记录时，可以按组跳过剩余空间不足的页。旧文件可直接使用。已验证两个连接同时读写、清理旧记录、申请内存失败后重试、未提交写入中断，以及重启后的数据。[操作示例](MANUAL.md#reuse-heap-space) · [测试结果](test-report.md#map-search-checks) · [性能报告](performance-report-2026-10-30.md#map-search-cost)

@@ -620,6 +620,19 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="copy-log-rows"></a>
+### 把一张表的查询结果写入另一张表
+
+下面按编号取最早的两条日志，把编号写进另一张表。`RETURNING id` 会同时列出本次写入的编号 1 和 2。
+
+```sql
+CREATE TABLE event_log (id integer PRIMARY KEY);
+CREATE TABLE copied_ids (id integer);
+INSERT INTO event_log VALUES (3), (1), (2);
+INSERT INTO copied_ids SELECT id FROM event_log ORDER BY id LIMIT 2 RETURNING id;
+SELECT id FROM copied_ids ORDER BY id;
+```
+
 <a id="reuse-heap-space"></a>
 ### 删除旧记录，再写入新记录
 
@@ -4085,12 +4098,27 @@ host    all       all       0.0.0.0/0       reject
 
 ## 22. 复制与高可用
 
-当前提供复制槽/发布等管理对象和项目格式的逻辑变更预览，不能据此建立 PostgreSQL 物理或逻辑复制拓扑。
-实际插件名为 `dbms_test_decoding`、`dbms_pgoutput_preview`；保留名 `test_decoding`、`pgoutput` 被拒绝，预览格式与 PostgreSQL 插件不兼容。
+本项目可以在本机预览已提交的表改动。用发布规则选择表和操作，再用复制槽读取结果。可用的预览格式为 `dbms_test_decoding` 和 `dbms_pgoutput_preview`。跨服务器传输、订阅端自动写入和同步确认仍待实现。[复制模块说明](../src/replication/README.md) · [兼容性说明](compatibility-contract.md)
 
-`CREATE SUBSCRIPTION` 尚无真实拉取/应用运行时，不能作为可运行的订阅示例；设置 `synchronous_commit` 也不证明已有远端同步确认。
-项目管理语法受 `extended` 模式约束，具体边界见[兼容性契约](compatibility-contract.md)和[复制模块说明](../src/replication/README.md)。
-预览行像的 NULL/字段边界和错误传播还有待修复问题，见[审查报告](code-review-2026-10-13.md)。
+<a id="pause-publication"></a>
+### 暂停记录一张表的改动
+
+下面在空数据库中为订单建一条发布规则。先把要记录的操作设为空，再写入第一笔订单。第一次查看预览会得到零行。随后开启新增记录，再写入第二笔订单，预览中只会出现编号 2。最后查询订单表，两笔订单都在。
+
+```sql
+SET compatibility_mode = extended;
+CREATE TABLE orders_to_copy (id integer PRIMARY KEY);
+CREATE PUBLICATION order_changes FOR TABLE orders_to_copy WITH (publish = '');
+CREATE REPLICATION SLOT order_preview LOGICAL dbms_test_decoding;
+INSERT INTO orders_to_copy VALUES (1);
+SHOW LOGICAL CHANGES FOR SLOT order_preview;
+ALTER PUBLICATION order_changes SET (publish = 'insert');
+INSERT INTO orders_to_copy VALUES (2);
+SHOW LOGICAL CHANGES FOR SLOT order_preview;
+SELECT id FROM orders_to_copy ORDER BY id;
+```
+
+暂停要写两个单引号 `''`。写成两个双引号 `""` 会收到语法错误，原规则继续生效。可以选择 `insert`（新增）、`update`（修改）、`delete`（删除）和 `truncate`（清空整张表）。例如，`publish = 'insert, update'` 记录新增和修改。多条规则匹配同一张表时，任何一条启用了某项操作，预览里就会出现它。发布规则保存在磁盘上，供预览的改动记录保存在内存中。[暂停、恢复与重启测试](test-report.md#publication-action-checks)
 
 ---
 

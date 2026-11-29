@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 写一行时怎样找到发布规则和索引
+
+PostgreSQL 18.6 开始维护索引时，从目标表取得索引清单。`pgoutput` 按表缓存适用的发布动作，发布规则变化时会使相应缓存失效。SQLite 把索引和表定义存放在同一张系统表中，预编译语句通过文件头中的版本号判断结构是否变过。DuckDB 的 ART 索引需要维护另一份键值，修改带索引的列时可能把更新拆成删除和插入。[PostgreSQL 索引写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execIndexing.c) · [PostgreSQL 发布规则缓存](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/replication/pgoutput/pgoutput.c) · [SQLite 的结构版本号](https://www.sqlite.org/fileformat2.html#schema_cookie) · [DuckDB 索引更新](https://duckdb.org/docs/2.0/sql/indexes)
+
+本库的发布定义和几类专用索引各自保存在文件里。新版先看文件名，跳过与当前操作无关的普通文件。一次插入 128 行仍会打开数据库目录 256 次。继续减少扫描，需要让其他连接改动规则、建删索引以及目录被替换时都能及时反映在下一次写入上。[写入测量](performance-report-2026-10-30.md#directory-write-cost)
+
+将 `publish` 设为空时，PostgreSQL 18.6 会保留发布，关闭全部四种操作。本库也支持这种写法，实际预览仍使用本项目格式。[PostgreSQL 发布选项](https://www.postgresql.org/docs/18/sql-createpublication.html) · [18.6 选项解析](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/publicationcmds.c) · [复制槽对照测试](test-report.md#publication-action-checks)
+
 ## 2026-11-29 · 插入新行时怎样找空位
 
 PostgreSQL 为每个堆数据页记录大致的可用空间，在树的上层保存下层的最大值，这样能跳过放不下新行的页。SQLite 用空闲页列表记录整页可重新分配的位置，跟踪的空间单位不同。[PostgreSQL 空闲空间表](https://www.postgresql.org/docs/18/storage-fsm.html) · [SQLite 空闲页列表](https://www.sqlite.org/fileformat2.html#the_freelist)
