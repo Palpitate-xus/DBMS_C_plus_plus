@@ -620,6 +620,28 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="shift-hour-groups"></a>
+### 比较导入的工时和计算出的工时
+
+一张导入的报表有三列。前两列是早班和晚班的工时，第三列是报表自带的合计，列名里有一个加号。下面按“计算值”和“报表值”分别分组，可以看出哪些记录对不上。
+
+```sql
+CREATE TABLE shift_hours (morning integer, evening integer, "morning+evening" integer);
+INSERT INTO shift_hours VALUES (3,2,4), (2,3,5), (1,3,4);
+SELECT morning+evening AS calculated, "morning+evening" AS recorded, count(*) AS shifts
+FROM shift_hours
+GROUP BY morning+evening, "morning+evening"
+ORDER BY morning+evening, "morning+evening";
+```
+
+| 计算值 | 报表值 | 班次数 |
+|---:|---:|---:|
+| 4 | 4 | 1 |
+| 5 | 4 | 1 |
+| 5 | 5 | 1 |
+
+第二行说明有一个班次算出来是 5 小时，报表上只记了 4 小时。列名中有空格、加号或需要保留的大小写时，用双引号把整个名字括起来。[分组查询测试](test-report.md#grouped-column-identities)
+
 <a id="department-checks"></a>
 ### 按部门汇总检查记录
 

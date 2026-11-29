@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 汇总报表里的工时列
+
+导入的工时报表可以分别按保存的合计和重新算出的合计分组。已验证同时显示这两列、按文本或整数排序，以及在更新、回滚和重启后再次查询。若把加法放进求和函数，表中同名的列仍可能影响结果。[工时示例](MANUAL.md#shift-hour-groups) · [测试和已知限制](test-report.md#grouped-column-identities) · [计时](performance-report-2026-10-30.md#grouped-column-cost)
+
 ## 2026-11-29 · 按部门汇总检查记录
 
 按每小时完成的件数给记录排序时，分组汇总能报告零工时引起的除零错误。已验证先过滤零工时、每组全部为空、多个汇总同时使用序列，以及保存点回滚和进程重启后的结果。连接多张表和直接把分组结果写入另一张表仍有限制。[操作示例](MANUAL.md#department-checks) · [验证范围](test-report.md#grouped-order-checks) · [计时](performance-report-2026-10-30.md#grouped-order-cost)

@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 按保存的列或按加法结果分组
+
+PostgreSQL 18.6 先尝试把 `GROUP BY` 中的名字解释为输入列，再查找输出别名。带双引号的 `"a+b"` 是一个列名，去掉引号的 `a+b` 是加法。SQLite 3.51.1 实测也会将这两种写法分成不同的组。DuckDB 的文档同样以分组表达式决定哪些行合在一起。[PostgreSQL 查询规则](https://www.postgresql.org/docs/18/sql-select.html#SQL-GROUPBY) · [PostgreSQL 18.6 对分组名字的处理](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c) · [SQLite 分组](https://sqlite.org/lang_select.html) · [DuckDB 分组](https://duckdb.org/docs/current/sql/query_syntax/groupby)
+
+本库现在能在同一份结果里分别列出记录中的值和加法算出的值。重复出现的输入列、同一个名字指向不同输出、有引号的列与普通列同时存在，都做了对照。汇总函数内部的加法仍需另行处理，尤其是在表中恰好有列名与该加法同名时。[使用示例](MANUAL.md#shift-hour-groups) · [测试范围](test-report.md#grouped-column-identities) · [两轮计时](performance-report-2026-10-30.md#grouped-column-cost)
+
 ## 2026-11-29 · 分组汇总时，排序表达式什么时候执行
 
 PostgreSQL 18.6 的执行器先检查每个汇总函数的过滤条件，再计算输入和排序表达式，随后才判断空值是否跳过。在本机 SQLite 3.51.1 上，用一个记录调用次数的函数作为排序键，过滤后留下的普通值和 NULL 各调用一次。DuckDB 的文档说明，对顺序不敏感的汇总函数可以忽略排序子句。[PostgreSQL 18.6 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c) · [PostgreSQL 汇总表达式](https://www.postgresql.org/docs/18/sql-expressions.html#SYNTAX-AGGREGATES) · [SQLite 汇总函数](https://sqlite.org/lang_aggfunc.html) · [DuckDB 汇总函数](https://duckdb.org/docs/stable/sql/functions/aggregates.html#order-by-clause-in-aggregate-functions)
 
-本库在按部门汇总整数标记时会执行所需的排序表达式。多个汇总函数取号时，先处理同一行的各次调用。按普通列分组可以直接读取已经解出的列值，省去逐行按名字查找的工作。带连接、带空格的表名和某些不引用外层行的子查询仍有差异。[SQL 示例](MANUAL.md#department-checks) · [对照结果](test-report.md#grouped-order-checks) · [两轮计时](performance-report-2026-10-30.md#grouped-order-cost)
+本库在按部门汇总整数标记时会执行所需的排序表达式。多个汇总函数取号时，先处理同一行的各次调用。按普通列分组可以直接读取已经解出的列值，省去逐行按名字查找的工作。当时发现的带空格表名问题已通过后续复测。带连接和某些不引用外层行的子查询仍有差异。[带空格表名的复测](test-report.md#grouped-column-identities)[SQL 示例](MANUAL.md#department-checks) · [对照结果](test-report.md#grouped-order-checks) · [两轮计时](performance-report-2026-10-30.md#grouped-order-cost)
 
 ## 2026-11-29 · 用整数保存和查询权限标记
 

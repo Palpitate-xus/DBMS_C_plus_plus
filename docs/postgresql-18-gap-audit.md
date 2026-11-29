@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 分组列、别名和文本排序
+
+分组、汇总函数和排序仍为部分实现。分组列与加法的 213 项对照、相同语言设置的 60 项文本排序对照全部与 PostgreSQL 18.6 一致。使用未输出的分组列排序、把分组结果写入其他表，以及同名列干扰汇总函数内的加法仍需处理。[具体查询和限制](test-report.md#grouped-column-identities) · [性能报告](performance-report-2026-10-30.md#grouped-column-cost)
+
 ## 2026-11-29 · 按部门汇总时检查过滤、排序和取号
 
 分组和汇总函数两项（QRY-07、FUNC-02）仍为部分实现。三种客户端读取方式下，本轮 96 项过滤和排序对照、36 项多汇总对照、36 项零行和常量错误对照均与 PostgreSQL 18.6 一致。两表连接后汇总、从分组查询写入，以及与外层行无关的排序子查询仍有差异。[测试结果](test-report.md#grouped-order-checks) · [性能报告](performance-report-2026-10-30.md#grouped-order-cost)
