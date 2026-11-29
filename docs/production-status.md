@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 批量改唯一编号时少查文件
+
+修改许多记录的编号时，数据库可以在读取同一页数据时一起核对这些记录的事务状态。96 行测试中，事务状态文件的查询次数从 9,312 降到 192。[正确性和恢复测试](test-report.md#unique-page-status-tests) · [性能对照](performance-report-2026-10-30.md#unique-page-status-cost)
+
 ## 2026-11-29 · 多人改编号时会等旧编号释放
 
 一笔事务删除或更换编号时，另一笔事务可以等待修改提交，再使用原来的编号。如果第一笔事务撤销修改，旧编号仍被占用。[双连接和恢复测试](test-report.md#unique-reuse-concurrent) · [性能对照](performance-report-2026-10-30.md#unique-reuse-concurrent-cost)

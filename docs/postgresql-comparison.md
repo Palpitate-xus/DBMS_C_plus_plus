@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 普通唯一编号怎么检查
+
+PostgreSQL 18.6 在 B 树写入时找到同值项，并检查对应记录的事务状态。SQLite 大多数唯一约束也用唯一索引。DuckDB 1.4 为唯一约束建 ART 索引，更新索引列时按批删除并插入，文档列出了跨批次的编号移动可能触发冲突的场景。[PostgreSQL 唯一性检查](https://www.postgresql.org/docs/18/index-unique-checks.html) · [SQLite 建表和约束](https://www.sqlite.org/lang_createtable.html#uniqueconst) · [DuckDB 索引和更新](https://duckdb.org/docs/1.4/sql/indexes#constraint-checking-in-update-statements)
+
+本库这轮优化普通表的唯一键扫描。在同一数据页内复用已结束事务的状态，单列有符号整数直接用存储值比较。普通唯一约束对两笔事务写入同一新编号时的保护仍有差距。[正确性和恢复测试](test-report.md#unique-page-status-tests) · [性能对照](performance-report-2026-10-30.md#unique-page-status-cost)
+
 ## 2026-11-29 · 写入旧编号时等待哪笔事务
 
 PostgreSQL 18.6 检查唯一索引时会检查冲突记录的写入或删除事务。在实际检查需要等待时，先释放索引页锁，等原事务结束后再判断。SQLite 同一时刻只允许一个写入事务，实测 3.51.1 的 WAL 模式中，另一连接尝试写入相同或不同的编号均返回 `SQLITE_BUSY`。DuckDB 在同一进程允许多写入线程，修改同一行发生冲突时可直接给出错误。[PostgreSQL 唯一性检查](https://www.postgresql.org/docs/18/index-unique-checks.html) · [PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtinsert.c) · [SQLite 隔离](https://www.sqlite.org/isolation.html) · [DuckDB 并发](https://www.duckdb.org/docs/1.4/connect/concurrency)

@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 普通唯一键更新的耗时和并发差距
+
+普通表更新存储的唯一键时，可以按页复用已结束事务状态。CONS-01 仍为部分实现。对照单列约束、复合约束和显式唯一索引，12 组并发写入同一新编号的 INSERT 或 UPDATE 组合中，本库新版有 10 组允许两笔事务都提交并留下重复编号，PostgreSQL 18.6 的 12 组都只保留一条记录。单条语句按记录顺序移动编号并使用前面刚空出的编号时，受测 PostgreSQL 允许 `UPDATE t SET k=k-1`，本库返回 `23505`。[正确性和恢复测试](test-report.md#unique-page-status-tests) · [性能对照](performance-report-2026-10-30.md#unique-page-status-cost)
+
+可用 `t(id int PRIMARY KEY, k int UNIQUE)` 复现。表中先写入 `(1,10)` 和 `(2,20)`。连接甲开启事务，把记录 1 的 `k` 改成 30，保持事务开启。连接乙开启事务并把记录 2 的 `k` 也改成 30。在乙返回后分别提交，本库中两个记录的 `k` 都是 30。PostgreSQL 的连接乙在设定 `lock_timeout` 后等待超时，提交时回滚。
+
 ## 2026-11-29 · 修复并发复用已删除或已改号记录的旧编号
 
 普通表的可延迟唯一约束能等待另一事务完成删除或改号，再按提交或回滚结果决定旧编号能否复用。CONS-01 仍为部分实现。如果另一事务只插入一个尚未提交的新编号并推迟检查，PostgreSQL 18.6 的立即检查会等待，本库的立即检查会先接受写入。普通和可延迟的 `UNIQUE NULLS NOT DISTINCT` 建表语法均已复现差距，本库返回 `42601`。可延迟主键和分区唯一性仍需单独核对。[双连接和恢复测试](test-report.md#unique-reuse-concurrent) · [性能对照](performance-report-2026-10-30.md#unique-reuse-concurrent-cost)
