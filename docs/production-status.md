@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 读取多行查询结果
+
+普通查询、写入后返回数据的 `RETURNING` 和客户端分批读取都使用新的发送方式。实测为本机客户端收取整份查询结果的时间，写入吞吐量需要另行测量。[查询示例](MANUAL.md#receive-query-rows) · [测试结果](test-report.md#data-row-delivery-20261129) · [性能报告](performance-report-2026-10-30.md#data-row-cost-20261129)
+
 ## 2026-11-29 · 函数写法导出 IP 地址
 
 使用 `text(address)` 可以导出带前缀长度的 IPv4 和 IPv6 地址。已有同名自定义函数时，数据库按参数类型和查找顺序选择。函数选择专项从 83/234 项提高到 234/234 项。[查询示例](MANUAL.md#text-function-address) · [测试结果](test-report.md#text-function-address-20261129) · [性能报告](performance-report-2026-10-30.md#text-function-cost-20261129)

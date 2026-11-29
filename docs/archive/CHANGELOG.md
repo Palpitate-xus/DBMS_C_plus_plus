@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 用大于号给订单排序时，编号最大的排在前面
+
+用 `ORDER BY id USING >` 查询时，现在会从最大的订单号往回读。在有 1,536 笔订单的测试表里，取编号最大的 12 笔只读了 12 笔。
+
+[查询示例](../MANUAL.md#reverse-order-status) · [测试结果](../test-report.md#reverse-order-status-20261129) · [性能报告](../performance-report-2026-10-30.md#reverse-order-status-cost-20261129)
+
 ## 2026-11-29 · 订单可以按「待发货 → 已发货 → 已签收」排序
 
 建表前按发货顺序定义这三个状态，查询时就能用 `ORDER BY stage` 先列出待发货的订单，再列出已发货和已签收的订单。

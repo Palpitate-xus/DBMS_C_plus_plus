@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 把查询结果送到客户端
+
+PostgreSQL 18.6 为每行生成一条消息。服务端把数据放入默认 8 KiB 的发送缓冲区，再写入连接。客户端仍可按消息读取数据行和查询结束状态。SQLite 提供进程内接口，每次调用 `sqlite3_step` 可以取得一行。DuckDB 的 C 接口还支持按数据块读取多行。后两种接口没有本次 TCP 测量中的客户端连接。[PostgreSQL 18.6 发送实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/libpq/pqcomm.c) · [PostgreSQL 消息顺序](https://www.postgresql.org/docs/18/protocol-flow.html) · [SQLite 单步执行](https://www.sqlite.org/c3ref/step.html) · [DuckDB 数据块](https://duckdb.org/docs/stable/clients/c/data_chunk.html)
+
+本库现在也会一起发送多行。按编号导出 1,120 条地址记录的本机磁盘测试中，本库约用 18 毫秒，PostgreSQL 18.6 约用 1 毫秒。分批取数时的结束行数、部分预编译查询的报错顺序仍有差异。[查询示例](MANUAL.md#receive-query-rows) · [测试结果](test-report.md#data-row-delivery-20261129) · [性能报告](performance-report-2026-10-30.md#data-row-cost-20261129)
+
 ## 2026-11-29 · 用函数写法把地址转成文字
 
 PostgreSQL 优先匹配参数类型完全相同的函数。只有一个参数时，还会考虑名称相同的类型能否直接转换，然后才比较需要隐式转换的函数。例如，同一个数据库里的 `text('::1'::inet)` 可以选中内置网络函数，而 `text('hi')` 可以直接把字面值解释为文字。SQLite 3.51.1 实测接受 `CAST(42 AS TEXT)`，执行 `text(42)` 会提示找不到函数。DuckDB 文档展示了 `CAST` 和 `::` 两种显式转换写法。[PostgreSQL 函数选择规则](https://www.postgresql.org/docs/18/typeconv-func.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c) · [SQLite 表达式](https://www.sqlite.org/lang_expr.html#castexpr) · [DuckDB 类型转换](https://duckdb.org/docs/stable/sql/expressions/cast.html)

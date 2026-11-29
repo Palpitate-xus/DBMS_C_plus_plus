@@ -620,6 +620,18 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="receive-query-rows"></a>
+### 查询多行，或只取前几行
+
+继续用上面的订单表。第一条语句返回两笔订单，第二条只返回编号最小的一笔。用 `psql` 或其他 PostgreSQL 客户端运行时，数据库会自动把多行结果一起发送。
+
+```sql
+SELECT id, quantity FROM orders ORDER BY id;
+SELECT id, quantity FROM orders ORDER BY id LIMIT 1;
+```
+
+一次读取上千行和只取几行各用多久，见[性能测试](performance-report-2026-10-30.md#data-row-cost-20261129)。
+
 ---
 
 ## 2. 数据类型

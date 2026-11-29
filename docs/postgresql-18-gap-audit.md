@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 客户端读取多行结果
+
+客户端协议（PROTO-04）仍为部分实现。已核对多行合并发送后的行内容、错误前已返回的行、未发送 Sync 时分批读取和 TLS 传输。预编译查询仍有列描述、错误顺序和末批行数差异。[查询示例](MANUAL.md#receive-query-rows) · [测试结果](test-report.md#data-row-delivery-20261129) · [性能报告](performance-report-2026-10-30.md#data-row-cost-20261129)
+
 ## 2026-11-29 · 内置和自定义的 text 函数
 
 网络类型（TYPE-10）仍为部分实现。原有网络地址转换对照中的 30 项函数写法已经通过，其他类型域、结果描述和部分错误时机仍有差异。[查询示例](MANUAL.md#text-function-address) · [测试结果](test-report.md#text-function-address-20261129) · [性能报告](performance-report-2026-10-30.md#text-function-cost-20261129)
