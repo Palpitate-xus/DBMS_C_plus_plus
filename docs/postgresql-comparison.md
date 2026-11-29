@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 两个函数同名时，怎样选中要调用的版本
+
+PostgreSQL 18.6 先查有没有函数与传入的参数类型完全相同。如果没有，再按域的基础类型寻找可用的版本。本库现在也按这个顺序处理订单状态列和带类型的参数。SQLite 按函数名、参数个数和文本编码登记应用函数。在 SQLite 3.51.1 上，用相同参数个数和编码再次登记同名函数，传整数或字符串都会调用后登记的版本。DuckDB 的 SQL 宏可以按参数类型或个数定义多个版本。[PostgreSQL 函数选择规则](https://www.postgresql.org/docs/18/typeconv-func.html) · [SQLite 应用函数](https://www.sqlite.org/appfunc.html) · [DuckDB 宏的多个版本](https://duckdb.org/docs/current/sql/statements/create_macro#overloading)
+
+两库在函数体不使用传入参数时仍可能有不同结果。例如，函数只返回固定文字，实际参数是一个不满足约束的值，PostgreSQL 可以把简单 SQL 函数的结果直接放进查询，从而跳过这个参数。本库在该测试中会先检查约束并报错。[PostgreSQL 优化器实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/clauses.c) · [实测结果](test-report.md#order-status-functions-20261129)
+
 ## 2026-11-29 · 按声明的顺序比较订单状态
 
 PostgreSQL 18.6 的枚举最值函数要求输入是枚举类型。在订单状态上定义域后，直接取该域的最小值会报 42883，显式转回枚举就可以查询。PostgreSQL 在内部比较枚举值的编号，必要时查询类型缓存来确定顺序。DuckDB 用字典中的整数表示同一种枚举的标签。两者都能按声明的先后顺序比较。[PostgreSQL 函数参数规则](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c) · [PostgreSQL 枚举比较实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/enum.c) · [DuckDB 的枚举表示](https://duckdb.org/docs/current/sql/data_types/enum)

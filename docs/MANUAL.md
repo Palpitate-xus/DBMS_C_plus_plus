@@ -3086,16 +3086,31 @@ ALTER ROLE bob RENAME TO robert;
 
 ## 13. 存储过程与函数
 
-受支持的schema-qualified标量表查询保留完整AST与callee身份，不把schema.name整体当作单个函数名。
-原生`SelectExpr.funcName`仍是已解码名称，不是含SQL双引号的片段；不可全局strip、lowercase或拆分其中点号。
-未限定quoted builtin表投影仍有已记录缺口，不能从[R161](issue-review-r161-qualified-projection-routine-identity.md)推广为已修复。
+<a id="order-status-functions"></a>
+### 用同名函数显示两种订单状态
 
-普通命名存储标量函数按实际输入声明选择及转换，metadata/Describe不执行函数体来猜类型；
-范围见[R162](issue-review-r162-generic-stored-signatures.md)。普通enum/domain/composite的SQL/PLpgSQL
-标量声明及canonical namespace身份见[R164](issue-review-r164-routine-custom-type-declarations.md)，
-不等于通用复合值执行、全部重载/typmod或用户数组工厂完成。
-`degrees`/`radians`的实际builtin数值范围与次正规数修复见[R158](issue-review-r158-angle-conversion-range.md)；
-纯常量的完整规划错误时机仍由[R160](issue-review-r160-angle-constant-demand.md)独立跟踪。
+下面有两种状态列，都可以存“排队”和“完成”。第二种要求必须填写。可以给它们各写一个叫 `label` 的函数，让数据库根据传入列的类型选择显示方式。
+
+```sql
+CREATE SCHEMA shipping;
+CREATE TYPE shipping.stage AS ENUM ('排队', '完成');
+CREATE DOMAIN shipping.required_stage AS shipping.stage NOT NULL;
+CREATE TABLE parcels (id integer PRIMARY KEY, stage shipping.required_stage);
+INSERT INTO parcels VALUES (1, '完成');
+
+CREATE FUNCTION shipping.label(s shipping.stage) RETURNS text
+LANGUAGE SQL AS $$ SELECT '普通状态 ' || s::text $$;
+CREATE FUNCTION shipping.label(s shipping.required_stage) RETURNS text
+LANGUAGE SQL AS $$ SELECT '必填状态 ' || s::text $$;
+
+SELECT shipping.label(stage), shipping.label(stage::shipping.stage) FROM parcels;
+```
+
+第一列得到“必填状态 完成”。第二列用 `::shipping.stage` 把同一个值转成普通状态，得到“普通状态 完成”。[测试和已知差异](test-report.md#order-status-functions-20261129)
+
+### 其他函数示例
+
+用 `模式名.函数名` 可以指定调用哪个模式下的函数。数据库根据参数和返回值的声明向客户端说明结果类型。带引号的内置函数名、复合类型和多种参数写法的支持范围见各项测试记录。[函数名称](issue-review-r161-qualified-projection-routine-identity.md) · [参数类型](issue-review-r162-generic-stored-signatures.md) · [自定义类型](issue-review-r164-routine-custom-type-declarations.md) · [角度函数](issue-review-r158-angle-conversion-range.md) · [常量表达式](issue-review-r160-angle-constant-demand.md)
 
 ```sql
 -- 创建函数
