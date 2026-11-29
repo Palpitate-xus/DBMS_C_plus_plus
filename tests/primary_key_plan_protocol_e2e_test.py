@@ -2,7 +2,35 @@
 """Single-column and composite primary keys need different access paths."""
 
 import importlib.util
+import json
 from pathlib import Path
+
+
+def check_integer_pages(expect):
+    for sql_type, bits in (("smallint", 16), ("integer", 32), ("bigint", 64)):
+        table = f"signed_page_{bits}"
+        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+        keys = [lo, *range(-128, 128), hi]
+        expect(f"CREATE TABLE {table}(label text, quantity int, k {sql_type} PRIMARY KEY, note text)")
+        padding = "x" * 90
+        for start in range(0, len(keys), 43):
+            batch = keys[start:start + 43][::-1]
+            values = ",".join(f"('{padding}',17,'{key}'::{sql_type},"
+                              + ("NULL)" if key % 2 else "'ok')") for key in batch)
+            expect(f"INSERT INTO {table} VALUES " + values)
+        for order, wanted in (("ASC", keys[:20]), ("DESC", keys[::-1][:20])):
+            sql = f"SELECT k,note FROM {table} ORDER BY k {order} LIMIT 20"
+            expect(sql, [[str(key), None if key % 2 else "ok"] for key in wanted])
+            plan = json.loads(expect("EXPLAIN (ANALYZE,FORMAT JSON,TIMING OFF) " + sql)[0][0])
+            nodes = [plan["plan"]]
+            while nodes:
+                node = nodes.pop()
+                if node["nodeType"] == "IntegerPrimaryKeyPage":
+                    assert node["usedPrimaryKeyPage"] == "true" and node["heapRowsFetched"] == "20", node
+                    break
+                nodes.extend(node.get("children", []))
+            else:
+                raise AssertionError(("missing ordered primary key page", plan))
 
 
 def main():
@@ -23,6 +51,7 @@ def main():
         return actual
 
     try:
+        check_integer_pages(expect)
         expect("CREATE TABLE single_pk (id INT,value INT,PRIMARY KEY(id));")
         expect("INSERT INTO single_pk VALUES (1,7);")
         expect("CREATE INDEX single_value_idx ON single_pk(value);")
