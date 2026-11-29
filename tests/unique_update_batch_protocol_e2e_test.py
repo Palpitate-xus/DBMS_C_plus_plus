@@ -2,17 +2,26 @@
 """Immediate UNIQUE keys produced by one UPDATE are statement-visible."""
 
 import importlib.util
+from functools import partial
 from pathlib import Path
+import select
+import socket
+
+
+def check_reply(runner, sql, messages, tag=None, rows=(), state=None, ready=b"I"):
+    actual_rows, actual_state, _, _, actual_tag, _ = runner.decode_wire_result(
+        messages, include_types=True)
+    assert (actual_state, actual_tag, actual_rows, messages[-1]) == (
+        state, tag, [list(row) for row in rows], (b"Z", ready)
+    ), (sql, actual_state, actual_tag, actual_rows, messages[-1])
+
+
+def check_query(client, runner, sock, sql, *args, **kwargs):
+    check_reply(runner, sql, client.simple_query(sock, sql), *args, **kwargs)
 
 
 def check_deferrable_unique_updates(client, runner, sock):
-    def check(sql, tag=None, rows=(), state=None, ready=b"I"):
-        messages = client.simple_query(sock, sql)
-        actual_rows, actual_state, _, _, actual_tag, _ = runner.decode_wire_result(
-            messages, include_types=True)
-        assert (actual_state, actual_tag, actual_rows, messages[-1]) == (
-            state, tag, [list(row) for row in rows], (b"Z", ready)
-        ), (sql, actual_state, actual_tag, actual_rows, messages[-1])
+    check = partial(check_query, client, runner, sock)
 
     declarations = (
         "k int UNIQUE DEFERRABLE INITIALLY IMMEDIATE",
@@ -109,6 +118,66 @@ def check_deferrable_unique_updates(client, runner, sock):
     check("SET CONSTRAINTS du_j IMMEDIATE", state="23505", ready=b"E")
     check("ROLLBACK", "ROLLBACK")
     check("SELECT id,k,j FROM du_multi ORDER BY id", "SELECT 2", (("1", "1", "1"), ("2", "2", "2")))
+
+
+def check_concurrent_key_reuse(client, runner, writer_sock, reader_sock):
+    writer = partial(check_query, client, runner, writer_sock)
+    reader = partial(check_query, client, runner, reader_sock)
+    writer("CREATE TABLE du_reuse(id int PRIMARY KEY,k int,j int,"
+           "CONSTRAINT du_reuse_key UNIQUE(k,j) DEFERRABLE INITIALLY IMMEDIATE)", "CREATE TABLE")
+    reuse = "INSERT INTO du_reuse VALUES(2,10,1)"
+    seed = "INSERT INTO du_reuse VALUES(1,10,1)"
+    contents = "SELECT id,k,j FROM du_reuse ORDER BY id"
+
+    def finish_while_reader_waits(sql, finish, tag=None, state=None, ready=b"I"):
+        reader_sock.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+        assert not select.select([reader_sock], [], [], 0.15)[0], (
+            sql, client.read_until_ready(reader_sock))
+        writer(finish, finish)
+        check_reply(runner, sql, client.read_until_ready(reader_sock), tag, state=state, ready=ready)
+
+    for sql, action, finish, first_row in (
+        ("DELETE FROM du_reuse WHERE id=1", "DELETE 1", "COMMIT", ()),
+        ("UPDATE du_reuse SET k=11 WHERE id=1", "UPDATE 1", "ROLLBACK", (("1", "10", "1"),)),
+        ("UPDATE du_reuse SET k=NULL WHERE id=1", "UPDATE 1", "COMMIT", (("1", None, "1"),)),
+    ):
+        writer("TRUNCATE du_reuse", "TRUNCATE TABLE")
+        writer(seed, "INSERT 0 1")
+        writer("BEGIN", "BEGIN", ready=b"T")
+        writer(sql, action, ready=b"T")
+        reader("SET lock_timeout='200ms'", "SET")
+        reader(reuse, state="55P03")
+        reader("INSERT INTO du_reuse VALUES(3,10,2)", "INSERT 0 1")
+        reader("SET lock_timeout='4s'", "SET")
+        reader("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", ready=b"T")
+        reader(contents, "SELECT 2", (("1", "10", "1"), ("3", "10", "2")), ready=b"T")
+        if finish == "COMMIT":
+            finish_while_reader_waits(reuse, finish, "INSERT 0 1", ready=b"T")
+            reader("COMMIT", "COMMIT")
+            rows = first_row + (("2", "10", "1"), ("3", "10", "2"))
+        else:
+            finish_while_reader_waits(reuse, finish, state="23505", ready=b"E")
+            reader("ROLLBACK", "ROLLBACK")
+            rows = first_row + (("3", "10", "2"),)
+        reader(contents, f"SELECT {len(rows)}", rows)
+
+    writer("TRUNCATE du_reuse", "TRUNCATE TABLE")
+    writer(seed, "INSERT 0 1")
+    writer("BEGIN", "BEGIN", ready=b"T")
+    writer("SAVEPOINT before_delete", "SAVEPOINT", ready=b"T")
+    writer("DELETE FROM du_reuse WHERE id=1", "DELETE 1", ready=b"T")
+    writer("ROLLBACK TO SAVEPOINT before_delete", "ROLLBACK", ready=b"T")
+    reader("SET lock_timeout='200ms'", "SET")
+    reader(reuse, state="23505")
+    writer("DELETE FROM du_reuse WHERE id=1", "DELETE 1", ready=b"T")
+    reader("SET lock_timeout='4s'", "SET")
+    reader("BEGIN", "BEGIN", ready=b"T")
+    reader("SET CONSTRAINTS du_reuse_key DEFERRED", "SET CONSTRAINTS", ready=b"T")
+    reader(reuse, "INSERT 0 1", ready=b"T")
+    finish_while_reader_waits("SET CONSTRAINTS du_reuse_key IMMEDIATE", "COMMIT",
+                              "SET CONSTRAINTS", ready=b"T")
+    reader("COMMIT", "COMMIT")
+    reader(contents, "SELECT 1", (("2", "10", "1"),))
 
 
 def main():
@@ -217,6 +286,9 @@ def main():
         assert rows == [["1", "x"], ["2", "y"], ["9", "prior"]], rows
 
         check_deferrable_unique_updates(client, runner, sock)
+        with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
+            client.startup(peer, "alice", "info")
+            check_concurrent_key_reuse(client, runner, sock, peer)
         print("[UNIQUE UPDATE BATCH PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

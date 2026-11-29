@@ -15339,8 +15339,8 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
         return columnUsesCanonicalEquality(table.cols[column]);
     });
     using Key = std::vector<std::string>;
-    std::map<Key, bool> canonicalKeys;
-    std::vector<std::pair<Key, bool>> collatedKeys;
+    std::map<Key, size_t> canonicalKeys;
+    std::vector<std::pair<Key, size_t>> collatedKeys;
     auto* heap = engine.getPageAllocator(database, relation);
     if (!heap) return DBStatus::IO_ERROR;
     std::string row;
@@ -15368,48 +15368,73 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
         if (canonical) {
             for (size_t i = 0; i < columns.size(); ++i)
                 key[i] = canonicalColumnKeyValue(table.cols[columns[i]], key[i]);
-            canonicalKeys.emplace(key, false);
+            canonicalKeys.emplace(key, 0);
         } else if (std::none_of(collatedKeys.begin(), collatedKeys.end(), [&](const auto& entry) {
                        return constraintKeyValuesEqual(table, columns, key, entry.first);
                    })) {
-            collatedKeys.emplace_back(key, false);
+            collatedKeys.emplace_back(key, 0);
         }
     }
     if (canonicalKeys.empty() && collatedKeys.empty()) return DBStatus::OK;
-    const auto view = getReadView();
-    bool duplicate = false;
-    const bool scanned = engine.forEachRow(database, relation,
-        [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
-            if (duplicate) return;
-            const ScannedNullRowBinding binding(table, nulls, data, length);
-            const std::string record(data, length);
-            for (size_t i = 0; i < columns.size(); ++i) {
-                const auto column = columns[i];
-                const bool isNull = binding.active() ? nulls[column] :
-                    detail::storedRowColumnIsNull(engine, database, relation, table,
-                        StorageEngine::encodeRid(page, slot), column);
-                if (isNull) return;
-                auto value = engine.extractColumnValue(record, table, column, database);
-                key[i] = canonical ? canonicalColumnKeyValue(table.cols[column], value) : std::move(value);
-            }
-            if (canonical) {
-                const auto match = canonicalKeys.find(key);
-                if (match != canonicalKeys.end()) {
-                    duplicate = match->second;
-                    match->second = true;
+    using PendingRemoval = std::pair<int64_t, uint32_t>;
+    std::set<PendingRemoval> checkedRemovals;
+    for (size_t pass = 1;; ++pass) {
+        const auto view = getReadView();
+        std::optional<PendingRemoval> pendingRemoval;
+        bool duplicate = false;
+        const bool scanned = engine.forEachRow(database, relation,
+            [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
+                if (duplicate) return;
+                const auto* tuple = g_scanHeapTuple;
+                const ScannedNullRowBinding binding(table, nulls, data, length);
+                const std::string record(data, length);
+                const auto rid = StorageEngine::encodeRid(page, slot);
+                for (size_t i = 0; i < columns.size(); ++i) {
+                    const auto column = columns[i];
+                    const bool isNull = binding.active() ? nulls[column] :
+                        detail::storedRowColumnIsNull(engine, database, relation, table, rid, column);
+                    if (isNull) return;
+                    auto value = engine.extractColumnValue(record, table, column, database);
+                    key[i] = canonical ? canonicalColumnKeyValue(table.cols[column], value) : std::move(value);
                 }
-            } else {
-                const auto match = std::find_if(collatedKeys.begin(), collatedKeys.end(), [&](const auto& entry) {
-                    return constraintKeyValuesEqual(table, columns, key, entry.first);
-                });
-                if (match != collatedKeys.end()) {
-                    duplicate = match->second;
-                    match->second = true;
+                size_t* seenOnPass = nullptr;
+                if (canonical) {
+                    const auto match = canonicalKeys.find(key);
+                    if (match != canonicalKeys.end()) seenOnPass = &match->second;
+                } else {
+                    const auto match = std::find_if(collatedKeys.begin(), collatedKeys.end(), [&](const auto& entry) {
+                        return constraintKeyValuesEqual(table, columns, key, entry.first);
+                    });
+                    if (match != collatedKeys.end()) seenOnPass = &match->second;
                 }
-            }
-        }, &view);
-    if (!scanned) return DBStatus::IO_ERROR;
-    return duplicate ? DBStatus::UNIQUE_VIOLATION : DBStatus::OK;
+                if (!seenOnPass) return;
+
+                // Ordinary row mutations hold the old tuple's exclusive lock
+                // through transaction publication. Do not wait under a page lock.
+                if (tuple && view.commitLog && table.partitionType == TableSchema::PartitionType::None &&
+                    !xmaxInvalid(tuple) && !xmaxIsLock(tuple)) {
+                    const auto xid = tuple->t_fields.t_xmax;
+                    const PendingRemoval rowVersion{rid, xid};
+                    if (xid && xid != view.creatorTxnId && !checkedRemovals.count(rowVersion) &&
+                        view.commitLog->getStatus(static_cast<TxnId>(xid)) != CommitLog::Status::Aborted) {
+                        if (!pendingRemoval) pendingRemoval = rowVersion;
+                        return;
+                    }
+                }
+                duplicate = *seenOnPass == pass;
+                *seenOnPass = pass;
+            }, &view);
+        if (!scanned) return DBStatus::IO_ERROR;
+        if (duplicate) return DBStatus::UNIQUE_VIOLATION;
+        if (!pendingRemoval) return DBStatus::OK;
+
+        auto& locks = engine.getLockManager();
+        if (!locks.rowLockShared(relation, pendingRemoval->first))
+            return locks.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
+        // A fresh view must include a completed move's successor. If the
+        // same old version is still visible with the lock held, it is live.
+        checkedRemovals.insert(*pendingRemoval);
+    }
 }
 
 } // namespace
