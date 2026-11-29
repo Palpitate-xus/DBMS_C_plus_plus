@@ -26,7 +26,8 @@ def check(client, sock):
                                          wire.describe_portal() + wire.execute() + wire.packet(b"S"))
             assert [(f[0].decode(), f[3], f[6]) for f in client.row_description_fields(messages)] == [
                 (name, oid, fmt or 0) for name, oid in fields], (sql, messages)
-            encoded = [[v.to_bytes(4, 'big', signed=True) if oid == 23 and fmt == 1 else str(v).encode()
+            encoded = [[None if v is None else
+                        v.to_bytes(4, 'big', signed=True) if oid == 23 and fmt == 1 else str(v).encode()
                         for (_, oid), v in zip(fields, row)] for row in expected]
             assert client.data_row_values(messages) == encoded, (sql, messages)
             assert messages[-2:] == [(b"C", f"SELECT {len(expected)}\0".encode()), (b"Z", state)]
@@ -180,6 +181,65 @@ def check(client, sock):
              "AND attnum>0 AND atthasdef ORDER BY col", [('col', 25)], [('on_read',)], b"I")
     finally:
         wire.command("DROP TABLE gen_test_autocommit", "DROP TABLE")
+
+    wire.command("BEGIN", "BEGIN", b"T")
+    command("CREATE TABLE gen_fk_parent(id int PRIMARY KEY, n int, "
+            "g int GENERATED ALWAYS AS (n+10) STORED UNIQUE)", "CREATE TABLE")
+    command("INSERT INTO gen_fk_parent(id,n) VALUES(1,1),(2,2),(3,3)", "INSERT 0 3")
+    command("CREATE TABLE gen_fk_pending(id int PRIMARY KEY, n int, "
+            "g int GENERATED ALWAYS AS (n+10) STORED, "
+            "FOREIGN KEY(g) REFERENCES gen_fk_parent(g) DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE")
+    command("SAVEPOINT before_pending", "SAVEPOINT")
+    command("INSERT INTO gen_fk_pending(id,n) VALUES(1,1)", "INSERT 0 1")
+    error("ALTER TABLE gen_fk_pending ALTER g SET EXPRESSION AS (n+11)", "55006")
+    command("ROLLBACK TO before_pending", "ROLLBACK")
+    command("RELEASE before_pending", "RELEASE")
+    command("CREATE TABLE gen_fk_child(id int PRIMARY KEY, n int, "
+            "g int GENERATED ALWAYS AS (n+10) STORED REFERENCES gen_fk_parent(g))", "CREATE TABLE")
+    command("INSERT INTO gen_fk_child(id,n) VALUES(1,1)", "INSERT 0 1")
+    command("ALTER TABLE gen_fk_child ALTER g SET EXPRESSION AS (n+11)", "ALTER TABLE")
+    error("ALTER TABLE gen_fk_child ADD COLUMN staged int[], ALTER g SET EXPRESSION AS (n+99)", "23503")
+    rows("SELECT g FROM gen_fk_child", [('g', 23)], [(12,)])
+    rows("SELECT attname::text AS col FROM pg_attribute "
+         "WHERE attrelid='gen_fk_child'::regclass AND attname='staged'", [('col', 25)], [])
+
+    command("CREATE TABLE gen_fk_orders(k int REFERENCES gen_fk_parent(g) ON UPDATE CASCADE)", "CREATE TABLE")
+    command("INSERT INTO gen_fk_orders VALUES (11)", "INSERT 0 1")
+    error("ALTER TABLE gen_fk_parent ALTER g SET EXPRESSION AS (n+11)", "23503")
+    rows("SELECT k FROM gen_fk_orders", [('k', 23)], [(11,)])
+    rows("SELECT g FROM gen_fk_parent ORDER BY id", [('g', 23)], [(11,), (12,), (13,)])
+    command("ALTER TABLE gen_fk_parent ALTER g SET EXPRESSION AS (14-n)", "ALTER TABLE")
+    rows("SELECT g FROM gen_fk_parent ORDER BY id", [('g', 23)], [(13,), (12,), (11,)])
+
+    command("CREATE TABLE gen_fk_unchecked(id int PRIMARY KEY, "
+            "g int GENERATED ALWAYS AS (id+10) STORED)", "CREATE TABLE")
+    command("INSERT INTO gen_fk_unchecked(id) VALUES (99)", "INSERT 0 1")
+    command("ALTER TABLE gen_fk_unchecked ADD CONSTRAINT old_orphan FOREIGN KEY(g) "
+            "REFERENCES gen_fk_parent(g) NOT VALID", "ALTER TABLE")
+    command("ALTER TABLE gen_fk_unchecked ALTER g SET EXPRESSION AS (id+20)", "ALTER TABLE")
+    rows("SELECT g FROM gen_fk_unchecked", [('g', 23)], [(119,)])
+    rows("SELECT convalidated::text AS valid FROM pg_constraint "
+         "WHERE conrelid='gen_fk_unchecked'::regclass AND conname='old_orphan'", [('valid', 25)], [('false',)])
+    error("INSERT INTO gen_fk_unchecked(id) VALUES (98)", "23503")
+
+    command("CREATE TABLE gen_fk_self(id int PRIMARY KEY, n int, local int, "
+            "g int GENERATED ALWAYS AS (n) STORED UNIQUE, FOREIGN KEY(local) REFERENCES gen_fk_self(g))",
+            "CREATE TABLE")
+    command("INSERT INTO gen_fk_self(id,n,local) VALUES (1,2,1),(2,1,2)", "INSERT 0 2")
+    command("ALTER TABLE gen_fk_self ALTER g SET EXPRESSION AS (3-n)", "ALTER TABLE")
+    error("ALTER TABLE gen_fk_self ALTER g SET EXPRESSION AS (n+100)", "23503")
+    rows("SELECT g FROM gen_fk_self ORDER BY id", [('g', 23)], [(1,), (2,)])
+
+    command("CREATE TABLE gen_fk_text_parent(k text PRIMARY KEY)", "CREATE TABLE")
+    command("INSERT INTO gen_fk_text_parent VALUES (''),('present')", "INSERT 0 2")
+    command("CREATE TABLE gen_fk_text_child(id int PRIMARY KEY, base text, "
+            "g text GENERATED ALWAYS AS (base) STORED REFERENCES gen_fk_text_parent(k))", "CREATE TABLE")
+    command("INSERT INTO gen_fk_text_child(id,base) VALUES(1,''),(2,NULL)", "INSERT 0 2")
+    command("ALTER TABLE gen_fk_text_child ALTER g SET EXPRESSION AS "
+            "(CASE WHEN base IS NULL THEN NULL ELSE '' END)", "ALTER TABLE")
+    error("ALTER TABLE gen_fk_text_child ALTER g SET EXPRESSION AS ('missing')", "23503")
+    rows("SELECT g FROM gen_fk_text_child ORDER BY id", [('g', 25)], [('',), (None,)])
+    wire.command("ROLLBACK", "ROLLBACK")
 
 
 def main():

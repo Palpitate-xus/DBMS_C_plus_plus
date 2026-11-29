@@ -3919,9 +3919,6 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         if (!tableIsTemporary && !table.isUnlogged &&
                             PublicationCatalog::instance().publishes(s.currentDB, tableName))
                             throw DbError("0A000", "SET EXPRESSION is not supported for virtual generated columns in published tables");
-                    } else if (!drop && (!table.fks.empty() ||
-                        (relation && !catalog.constraintIdentities({}, relation->oid, {}).foreign.empty()))) {
-                        throw DbError("0A000", "replacing a stored generation expression on a table with foreign key relationships is not supported");
                     }
                     const auto expression = drop ? std::string{} : bindGenerationExpression(
                         *sub.generationExpression, column->generatedKind, sub.name,

@@ -24369,6 +24369,11 @@ DBStatus StorageEngine::alterTableAddColumn(const std::string& dbname,
     return rewriteWithSchema(dbname, tablename, tbl, rows);
 }
 
+namespace {
+DBStatus validateGenerationForeignKeys(StorageEngine& engine, const std::string& database,
+    const TableSchema& table, size_t changedColumn);
+}
+
 DBStatus StorageEngine::alterTableGenerationExpression(const std::string& dbname,
         const std::string& tablename, const std::string& columnName, const std::string& expression,
         bool scopedUndo) {
@@ -24397,6 +24402,14 @@ DBStatus StorageEngine::alterTableGenerationExpression(const std::string& dbname
     if (recompute && journalOwned) {
         lockManager_.unlock(tablename);
         throw DbError("XX000", "stored generation rewrite requires heap rollback ownership");
+    }
+    const auto pending = transaction.deferredChecks.find(transaction.currentTxnId);
+    if (recompute && pending != transaction.deferredChecks.end() &&
+        std::any_of(pending->second.begin(), pending->second.end(), [&](const DeferredCheck& event) {
+            return event.tablename == tablename && event.kind == DeferredCheck::Kind::ForeignKey;
+        })) {
+        lockManager_.unlock(tablename);
+        throw DbError("55006", "cannot rewrite a table with pending foreign-key checks");
     }
     int16_t invalidatedAttribute = 0;
     if (relation && recompute) {
@@ -24454,6 +24467,8 @@ DBStatus StorageEngine::alterTableGenerationExpression(const std::string& dbname
     target->generatedExpr = expression;
     const auto status = rewriteWithSchema(dbname, tablename, table, rows, &columnName);
     if (status != DBStatus::OK) return status;
+    const auto foreignKeys = validateGenerationForeignKeys(*this, dbname, table, target - table.cols.begin());
+    if (foreignKeys != DBStatus::OK) return foreignKeys;
     const auto path = statsPath(dbname);
     StatsFileLock lock(path);
     if (!lock.ok() || !removeTableStatisticsWhere(path,
@@ -27236,6 +27251,65 @@ DBStatus validateStoredForeignKeyRows(StorageEngine& engine, const std::string& 
             });
         });
     return childOk ? (orphan ? DBStatus::FOREIGN_KEY_VIOLATION : DBStatus::OK) : DBStatus::IO_ERROR;
+}
+
+DBStatus validateGenerationForeignKeys(StorageEngine& engine, const std::string& database,
+    const TableSchema& table, size_t changedColumn) {
+    const auto& changed = table.cols[changedColumn];
+    const auto containsOrdinal = [&](const auto& columns) {
+        return std::find(columns.begin(), columns.end(), changedColumn) != columns.end();
+    };
+    const bool primaryKeyChanged = changed.isPrimaryKey || containsOrdinal(table.pkColIndices);
+    const bool referencedKeyChanged = primaryKeyChanged || changed.isUnique ||
+        std::any_of(table.uniqueConstraints.begin(), table.uniqueConstraints.end(), containsOrdinal);
+    const auto referencesChangedColumn = [&](const ForeignKey& key) {
+        return key.refTable == table.tablename &&
+            (key.refCols.empty() ? primaryKeyChanged :
+             std::find(key.refCols.begin(), key.refCols.end(), changed.dataName) != key.refCols.end());
+    };
+
+    // The rewrite owns the database's physical DDL lock through validation.
+    // Scan finished tables so that a self-reference can see all new rows.
+    const auto validate = [&](const TableSchema& child, const auto& affected) {
+        std::optional<std::map<std::string, std::string>> params;
+        for (const auto& key : child.fks) {
+            if (!affected(key)) continue;
+            if (!params) params = engine.getStorageParams(database, child.tablename);
+            const auto validated = params->find("constraint." + key.name + ".validated");
+            if (validated != params->end() && validated->second != "1") continue;
+
+            TableSchema otherParent;
+            const TableSchema* parent = &table;
+            if (key.refTable != table.tablename) {
+                if (!engine.tableExists(database, key.refTable)) return DBStatus::CORRUPTED_DATA;
+                otherParent = engine.getTableSchema(database, key.refTable);
+                parent = &otherParent;
+            }
+            ValidatedForeignKeyDefinition definition;
+            if (validateForeignKeyDefinition(child, *parent, key.colNames, key.refCols, definition) != DBStatus::OK)
+                return DBStatus::CORRUPTED_DATA;
+            const auto status = validateStoredForeignKeyRows(engine, database, child.tablename, child,
+                key.refTable, *parent, definition);
+            if (status == DBStatus::FOREIGN_KEY_VIOLATION)
+                throw DbError("23503", "changing the generation expression violates foreign key constraint \"" +
+                    key.name + "\" on table \"" + CatalogService::logicalName(child.tablename).name + "\"");
+            if (status != DBStatus::OK) return status;
+        }
+        return DBStatus::OK;
+    };
+
+    const auto own = validate(table, [&](const ForeignKey& key) {
+        return referencesChangedColumn(key) ||
+            std::find(key.colNames.begin(), key.colNames.end(), changed.dataName) != key.colNames.end();
+    });
+    if (own != DBStatus::OK || !referencedKeyChanged) return own;
+    for (const auto& name : engine.getTableNames(database)) {
+        if (name == table.tablename) continue;
+        const auto child = engine.getTableSchema(database, name);
+        const auto status = validate(child, referencesChangedColumn);
+        if (status != DBStatus::OK) return status;
+    }
+    return DBStatus::OK;
 }
 
 } // namespace
@@ -33626,9 +33700,9 @@ DBStatus StorageEngine::insertInternal(
         }
     }
 
-    // Check foreign key references. DEFERRABLE FKs currently deferred skip
-    // the immediate existence check and queue it for commit time.
-    for (size_t fi = 0; fi < tbl.fkLen(); ++fi) {
+    // A formula change checks the affected, validated keys after the rewrite.
+    // Ordinary inserts check immediate keys here and queue deferred keys.
+    for (size_t fi = 0; !changedGeneration && fi < tbl.fkLen(); ++fi) {
         const ForeignKey& fk = tbl.fks[fi];
         // Check if any FK column value is NULL (NULL is allowed in FKs)
         bool hasNull = false;
