@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 在含多种数据类型的普通表上计数
+
+QRY-07 和 OPT-01 仍为部分实现。对普通表的整行计数、直接读取列的非空计数以及受支持的筛选，已能避免先保存全部输入行。复杂分组、并行聚合和索引覆盖计数仍需单独验证。[查询示例](MANUAL.md#count-filled-columns) · [测试结果](test-report.md#mixed-column-count-20261129) · [性能报告](performance-report-2026-10-30.md#mixed-column-count-cost-20261129)
+
 ## 2026-11-29 · 客户端读取多行结果
 
 客户端协议（PROTO-04）仍为部分实现。已核对多行合并发送后的行内容、错误前已返回的行、未发送 Sync 时分批读取和 TLS 传输。预编译查询仍有列描述、错误顺序和末批行数差异。[查询示例](MANUAL.md#receive-query-rows) · [测试结果](test-report.md#data-row-delivery-20261129) · [性能报告](performance-report-2026-10-30.md#data-row-cost-20261129)

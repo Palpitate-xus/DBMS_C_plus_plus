@@ -620,6 +620,19 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="count-filled-columns"></a>
+### 统计总记录数和已填写的地址数
+
+`count(*)` 计算记录总数，`count(列名)` 只数这一列有值的记录。下面的查询会返回 3 条访问记录，其中 2 条填了地址。文字列中的空字符串也算一个值，SQL NULL 会被跳过。
+
+```sql
+CREATE TABLE count_example (id integer PRIMARY KEY, addr inet);
+INSERT INTO count_example VALUES (1, '192.0.2.7'), (2, NULL), (3, '::1');
+SELECT count(*) AS visits, count(addr) AS with_address FROM count_example;
+```
+
+同一个计数可以加 `WHERE addr IS NULL`，只看漏填地址的记录。[计数性能测试](performance-report-2026-10-30.md#mixed-column-count-cost-20261129)
+
 <a id="receive-query-rows"></a>
 ### 查询多行，或只取前几行
 

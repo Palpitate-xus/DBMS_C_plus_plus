@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 统计表中有多少行填了值
+
+一张表同时存 IP 地址、数字、文字和数组时，可以直接统计可见记录数和各列的已填写数。已核对空表、筛选条件、只允许读取部分记录的用户、两个连接同时读写和崩溃后重启。[查询示例](MANUAL.md#count-filled-columns) · [测试结果](test-report.md#mixed-column-count-20261129) · [性能报告](performance-report-2026-10-30.md#mixed-column-count-cost-20261129)
+
 ## 2026-11-29 · 读取多行查询结果
 
 普通查询、写入后返回数据的 `RETURNING` 和客户端分批读取都使用新的发送方式。实测为本机客户端收取整份查询结果的时间，写入吞吐量需要另行测量。[查询示例](MANUAL.md#receive-query-rows) · [测试结果](test-report.md#data-row-delivery-20261129) · [性能报告](performance-report-2026-10-30.md#data-row-cost-20261129)

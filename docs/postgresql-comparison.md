@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 数行和数非空值
+
+PostgreSQL 的 `count(*)` 数可见行，`count(表达式)` 数非 NULL 的结果。无条件全表计数需要扫描整表或覆盖全部行的索引。SQLite 3.51.1 本机运行 `EXPLAIN` 时，无条件数行使用 `Count` 指令，数可空列使用 `Column` 和 `AggStep`。DuckDB 1.4.3 分别实现了数行和数非空值的聚合，输入相同时可以按一批的行数累加。[PostgreSQL 聚合函数](https://www.postgresql.org/docs/18/functions-aggregate.html) · [SQLite 指令](https://www.sqlite.org/opcode.html#Count) · [DuckDB 计数实现](https://github.com/duckdb/duckdb/blob/v1.4.3/src/function/aggregate/distributive/count.cpp)
+
+本库可从普通表已有的可见性和空值标记计算数量。两轮本机磁盘测试中，数 1,120 条日志分别用 8.69、6.85 毫秒。PostgreSQL 用 0.23、0.20 毫秒。虚拟生成列和含表达式的参数仍按实际查询求值。[查询示例](MANUAL.md#count-filled-columns) · [测试结果](test-report.md#mixed-column-count-20261129) · [性能报告](performance-report-2026-10-30.md#mixed-column-count-cost-20261129)
+
 ## 2026-11-29 · 把查询结果送到客户端
 
 PostgreSQL 18.6 为每行生成一条消息。服务端把数据放入默认 8 KiB 的发送缓冲区，再写入连接。客户端仍可按消息读取数据行和查询结束状态。SQLite 提供进程内接口，每次调用 `sqlite3_step` 可以取得一行。DuckDB 的 C 接口还支持按数据块读取多行。后两种接口没有本次 TCP 测量中的客户端连接。[PostgreSQL 18.6 发送实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/libpq/pqcomm.c) · [PostgreSQL 消息顺序](https://www.postgresql.org/docs/18/protocol-flow.html) · [SQLite 单步执行](https://www.sqlite.org/c3ref/step.html) · [DuckDB 数据块](https://duckdb.org/docs/stable/clients/c/data_chunk.html)
