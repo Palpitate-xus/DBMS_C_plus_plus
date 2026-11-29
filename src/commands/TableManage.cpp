@@ -55409,7 +55409,7 @@ bool StorageEngine::recoverAllDatabases() {
             }
         }
 
-        // Pass 2: replay committed/non-transactional images in WAL order.
+        // Pass 2: replay durable images in WAL order, including prepared heaps.
         // Uncommitted before-images are intentionally deferred to the reverse
         // pass below. If one transaction changes a page more than once, its
         // before-images must be applied newest-to-oldest to restore the state
@@ -55516,7 +55516,11 @@ bool StorageEngine::recoverAllDatabases() {
                 shouldApply = needsUndo(rec);
             } else if (rmid == RM_HEAP_ID) {
                 if (info == XLOG_HEAP_PAGE_AFTER) {
-                    shouldApply = recXid == 0 || committedXids.count(recXid);
+                    // An older transaction's undo can overwrite a prepared
+                    // row on the same page. Restore its physical version;
+                    // the prepared xid stays active until explicit completion.
+                    shouldApply = recXid == 0 || committedXids.count(recXid) ||
+                        inDoubtPreparedXids.count({dbname, recXid});
                 } else if (info == XLOG_HEAP_PAGE_BEFORE) {
                     // xid 0 is used by non-transactional maintenance. Its
                     // before/after pair is replayed in WAL order.
@@ -55683,10 +55687,8 @@ bool StorageEngine::recoverAllDatabases() {
             }
         }
         if (recoveryOk && !undoRecordLsns.empty()) {
-            // A loser's full-page before-image can predate a later committed
-            // transaction on the same heap page. The reverse undo pass
-            // necessarily restores that older image, so replay winners once
-            // more in WAL order to retain every later durable commit.
+            // Undo can roll a page back past a later commit or PREPARE.
+            // Replay durable images again in WAL order to restore that page.
             for (Lsn recordLsn : redoRecordLsns) {
                 auto recOpt = replay.read(recordLsn);
                 if (!recOpt ||

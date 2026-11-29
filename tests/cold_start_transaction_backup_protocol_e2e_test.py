@@ -169,6 +169,53 @@ def main():
         read_record(new_name, fixtures[old_name])
         read_record(neighbor, fixtures[neighbor])
 
+    # An abandoned writer leaves a before-image for these heap pages. After
+    # another crash, undoing that writer must preserve a later PREPARE.
+    for decision in ("COMMIT", "ROLLBACK"):
+        server = runner.start_ours(client)
+        try:
+            query(server, "CREATE TABLE prepared_rows(id int PRIMARY KEY, n int, pad text)",
+                  tag="CREATE TABLE")
+            inserted = [[str(i), str(i)] for i in range(200)]
+            padding = "a" * 80
+            for start in range(0, 200, 40):
+                values = ",".join(f"({i},{i},'{padding}')" for i in range(start, start + 40))
+                query(server, "INSERT INTO prepared_rows VALUES " + values, tag="INSERT 0 40")
+            query(server, "CHECKPOINT", tag="CHECKPOINT")
+            query(server, "BEGIN", tag="BEGIN", ready=b"T")
+            query(server, "UPDATE prepared_rows SET n=NULL WHERE id<75", tag="UPDATE 75", ready=b"T")
+            query(server, "DELETE FROM prepared_rows WHERE id>189", tag="DELETE 10", ready=b"T")
+            kill_server(server)
+            reopen(server)
+            scan = "SELECT id,n FROM prepared_rows ORDER BY id"
+            query(server, scan, inserted, tag="SELECT 200")
+
+            query(server, "BEGIN", tag="BEGIN", ready=b"T")
+            query(server, "DELETE FROM prepared_rows WHERE id>=150", tag="DELETE 50", ready=b"T")
+            query(server, "UPDATE prepared_rows SET n=701 WHERE id=1", tag="UPDATE 1", ready=b"T")
+            query(server, "INSERT INTO prepared_rows VALUES(200,7,'prepared')", tag="INSERT 0 1", ready=b"T")
+            query(server, "PREPARE TRANSACTION 'pending_rows'", tag="PREPARE TRANSACTION")
+            kill_server(server)
+            reopen(server)
+            query(server, scan, inserted, tag="SELECT 200")
+            query(server, f"{decision} PREPARED 'pending_rows'", tag=decision + " PREPARED")
+            expected = inserted
+            if decision == "COMMIT":
+                expected = inserted[:150] + [["200", "7"]]
+                expected[1] = ["1", "701"]
+            for after_restart in (False, True):
+                if after_restart:
+                    kill_server(server)
+                    reopen(server)
+                query(server, scan, expected, tag=f"SELECT {len(expected)}")
+                for key in (1, 150, 200):
+                    found = [row for row in expected if row[0] == str(key)]
+                    query(server, f"SELECT id,n FROM prepared_rows WHERE id={key}",
+                          found, tag=f"SELECT {len(found)}")
+        finally:
+            runner.stop_ours(server)
+    print("[COLD START PREPARED ROWS AFTER ABANDONED WRITE] passed")
+
     # Every case uses an independently created tiny cluster. No user data,
     # prebuilt copied fixture, or timeout extension is needed to reproduce.
     for action in ("alter", "create", "drop", "nested"):
