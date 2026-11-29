@@ -41,7 +41,7 @@ def run(wire, schema):
     table = schema + '.jobs'
     view = schema + '.job_view'
     command(f"CREATE TYPE {step} AS ENUM ('queued','完成','')", 'CREATE TYPE')
-    command(f"CREATE TYPE {archive} AS ENUM ('','完成','queued')", 'CREATE TYPE')
+    command(f"CREATE TYPE {archive} AS ENUM ('','完成','queued','archive-only')", 'CREATE TYPE')
     command(f'CREATE DOMAIN {delivery} AS {step}', 'CREATE DOMAIN')
     command(f'CREATE DOMAIN {nested} AS {delivery}', 'CREATE DOMAIN')
     command(f'CREATE TABLE {table}(id int PRIMARY KEY, s {step}, d {delivery}, n {nested}, b {archive})',
@@ -99,6 +99,51 @@ def run(wire, schema):
             values = [value] * 3 if value is not None else ['完成'.encode(), b'', None]
             assert wire.client.data_row_values(frames) == [[v, expected_type] for v in values], frames
             assert frames[-2:] == [(b'C', b'SELECT 3\0'), (b'Z', b'T')], frames
+
+    command(f'CREATE DOMAIN {schema}.required_stage AS {nested} NOT NULL', 'CREATE DOMAIN')
+    required_oid = int(wire.client.data_row_values(wire.send_statements(
+        f"SELECT '{schema}.required_stage'::regtype::oid"))[0][0])
+    archive_oid = int(wire.client.data_row_values(wire.send_statements(
+        f"SELECT '{archive}'::regtype::oid"))[0][0])
+    for name, oid in [(b'enum_input', enum_oid), (b'domain_input', domain_oid),
+                      (b'required_input', required_oid)]:
+        frames = wire.exchange(wire.parse('SELECT $1::text AS v', name, (oid,)) + wire.packet(b'S'))
+        assert frames == [(b'1', b''), (b'Z', b'T')], frames
+        for fmt in (0, 1):
+            cases = [('完成'.encode(), None), (b'', None), (b'missing', '22P02'),
+                     (b'x\x00', '22021'), (b'\xff', '22021'),
+                     (None, '23502' if oid == required_oid else None)]
+            for value, state in cases:
+                if state:
+                    command('SAVEPOINT enum_input', 'SAVEPOINT')
+                response = wire.exchange(wire.bind(name, (value,), result_format=1, input_formats=(fmt,)) +
+                                         wire.describe_portal() + wire.execute() + wire.packet(b'S'))
+                if state:
+                    assert [k for k, _ in response] == [b'E', b'Z'], response
+                    assert wire.client.diagnostic_fields(response[0][1])[b'C'] == state.encode(), response
+                    assert response[-1] == (b'Z', b'E'), response
+                    command('ROLLBACK TO enum_input', 'ROLLBACK')
+                    command('RELEASE enum_input', 'RELEASE')
+                else:
+                    assert [k for k, _ in response] == [b'2', b'T', b'D', b'C', b'Z'], response
+                    assert wire.client.data_row_values(response) == [[value]], response
+                    assert response[-1] == (b'Z', b'T'), response
+
+    # The second parameter uses a different enum with the same unqualified name.
+    # A zero-row query must still receive both values using their declared types.
+    frames = wire.exchange(wire.parse('SELECT 7 AS v WHERE false', b'unused_enums',
+                                      (enum_oid, archive_oid)) + wire.packet(b'S'))
+    assert frames == [(b'1', b''), (b'Z', b'T')], frames
+    response = wire.exchange(wire.bind(b'unused_enums', (b'queued', b'archive-only'),
+                                       input_formats=(0, 1)) + wire.execute() + wire.packet(b'S'))
+    assert response == [(b'2', b''), (b'C', b'SELECT 0\0'), (b'Z', b'T')], response
+    command('SAVEPOINT enum_input', 'SAVEPOINT')
+    response = wire.exchange(wire.bind(b'unused_enums', (b'archive-only', b'queued'),
+                                      input_formats=(1, 0)) + wire.packet(b'S'))
+    assert [k for k, _ in response] == [b'E', b'Z'], response
+    assert wire.client.diagnostic_fields(response[0][1])[b'C'] == b'22P02', response
+    command('ROLLBACK TO enum_input', 'ROLLBACK')
+    command('RELEASE enum_input', 'RELEASE')
 
     command(f'CREATE DOMAIN {schema}.required_number AS integer NOT NULL', 'CREATE DOMAIN')
     command(f'CREATE TABLE {schema}.shipments(id int PRIMARY KEY, code {schema}.required_number)',

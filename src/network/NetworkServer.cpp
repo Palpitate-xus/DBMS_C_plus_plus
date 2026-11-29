@@ -1588,6 +1588,49 @@ const char* valuesParameterCastType(uint32_t typeOid) {
     }
 }
 
+struct ProtocolParameterDeclaration {
+    std::string sqlName;
+    const PgTypeRow* enumType = nullptr;
+    bool notNull = false;
+};
+
+ProtocolParameterDeclaration protocolParameterDeclaration(
+        Oid oid, const CatalogManager::MetadataSnapshot& catalog) {
+    const auto findType = [&](Oid id) -> const PgTypeRow& {
+        const auto row = std::find_if(catalog.types.begin(), catalog.types.end(),
+            [&](const PgTypeRow& type) { return type.oid == id; });
+        if (row == catalog.types.end()) throw DbError("42704", "prepared parameter type does not exist");
+        return *row;
+    };
+    const PgTypeRow* type = &findType(oid);
+    const auto space = std::find_if(catalog.namespaces.begin(), catalog.namespaces.end(),
+        [&](const PgNamespaceRow& row) { return row.oid == type->typnamespace; });
+    if (space == catalog.namespaces.end()) throw DbError("XX001", "parameter type has no namespace");
+    ProtocolParameterDeclaration declaration;
+    declaration.sqlName = regtype_detail::quoted(space->nspname) + "." + regtype_detail::quoted(type->typname);
+    for (size_t depth = 0; type->typtype == 'd'; ++depth) {
+        if (depth >= 64 || !type->typbasetype) throw DbError("XX001", "invalid domain catalog ancestry");
+        declaration.notNull |= type->typnotnull;
+        type = &findType(type->typbasetype);
+    }
+    if (type->typtype == 'e') declaration.enumType = type;
+    return declaration;
+}
+
+std::string protocolEnumParameterLiteral(const PgTypeRow& type, const std::vector<uint8_t>& bytes,
+        const CatalogManager::MetadataSnapshot& catalog, const Session& session, std::string& error) {
+    // Both formats transmit the exact label in the client encoding.
+    std::string label(bytes.begin(), bytes.end());
+    if (!validUtf8(label)) throw DbError("22021", "invalid byte sequence for encoding UTF8");
+    if (label.size() > pg_name::maxBytes ||
+        std::none_of(catalog.enumLabels.begin(), catalog.enumLabels.end(), [&](const PgEnumRow& row) {
+            return row.enumtypid == type.oid && row.enumlabel == label;
+        }))
+        throw DbError("22P02", "invalid input value for enum " +
+            regtype_detail::output(type.oid, catalog, &session) + ": \"" + label + "\"");
+    return quoteProtocolText(label, error);
+}
+
 static const char* protocolParameterErrorSqlstate(
     const std::string& message) {
     if(message=="integer parameter out of range")return "22003";
@@ -9801,6 +9844,8 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             bool bindError = false;
             std::string bindErrorMessage;
             std::string bindErrorSqlstate = "0A000";
+            std::optional<CatalogManager::MetadataSnapshot> parameterCatalog;
+            std::unordered_map<Oid, ProtocolParameterDeclaration> declarations;
             for (uint16_t i = 0; i < valueCount; ++i) {
                 if (offset + 4 > message.payload.size()) {
                     bindError = true;
@@ -9826,54 +9871,54 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     bindErrorMessage = "unsupported parameter format code";
                     break;
                 }
-                if (valueLength == -1) {
-                    literals.push_back("NULL");
-                } else {
-                    std::vector<uint8_t> raw(
-                        message.payload.begin() + static_cast<std::ptrdiff_t>(offset),
-                        message.payload.begin() + static_cast<std::ptrdiff_t>(offset + valueLength));
-                    offset += static_cast<size_t>(valueLength);
-                    std::string inputSqlState;
-                    std::string literal = protocolParameterLiteral(
-                        preparedParameterTypes[i], raw, format == 1,
-                        session.lcMonetary, bindErrorMessage,inputSqlState);
-                    if (!bindErrorMessage.empty()) {
-                        bindError = true;
-                        bindErrorSqlstate =
-                            inputSqlState.empty()?protocolParameterErrorSqlstate(bindErrorMessage):inputSqlState;
-                        break;
+                try {
+                    const auto oid = preparedParameterTypes[i];
+                    const ProtocolParameterDeclaration* declaration = nullptr;
+                    if (oid && !sessionSetting) {
+                        // Each Bind sees the current labels and resolves repeated type OIDs once.
+                        auto [entry, fresh] = declarations.try_emplace(oid);
+                        if (fresh) {
+                            if (!parameterCatalog) parameterCatalog = regtype_detail::metadata(g_engine, session.currentDB);
+                            entry->second = protocolParameterDeclaration(oid, *parameterCatalog);
+                        }
+                        declaration = &entry->second;
+                    }
+                    const auto* enumType = declaration ? declaration->enumType : nullptr;
+                    std::string literal = "NULL";
+                    if (valueLength >= 0) {
+                        std::vector<uint8_t> raw(message.payload.begin() + static_cast<std::ptrdiff_t>(offset),
+                            message.payload.begin() + static_cast<std::ptrdiff_t>(offset + valueLength));
+                        offset += static_cast<size_t>(valueLength);
+                        std::string state;
+                        literal = enumType
+                            ? protocolEnumParameterLiteral(*enumType, raw, *parameterCatalog, session, bindErrorMessage)
+                            : protocolParameterLiteral(oid, raw, format == 1, session.lcMonetary, bindErrorMessage, state);
+                        if (!bindErrorMessage.empty()) {
+                            bindError = true;
+                            bindErrorSqlstate = state.empty() ? protocolParameterErrorSqlstate(bindErrorMessage) : state;
+                            break;
+                        }
+                    } else if (enumType && declaration->notNull) {
+                        throw DbError("23502", "domain " + regtype_detail::output(oid, *parameterCatalog, &session) +
+                            " does not allow null values");
+                    }
+                    if (lowerRowCounts && ((rowCounts.offset && rowCounts.offset->slot == i) ||
+                                           (rowCounts.limit && rowCounts.limit->slot == i)))
+                        decodedCounts[i] = literal;
+                    // Preserve the declared type even for NULL and for protocol BIT/CHAR
+                    // parameters whose typmod differs from a SQL keyword's default.
+                    if (sessionSetting) {
+                        const char* type = oid == 16 ? "bool" : "text";
+                        literal = "CAST(" + literal + " AS \"pg_catalog\".\"" + type + "\")";
+                    } else if (declaration) {
+                        literal = "CAST(" + literal + " AS " + declaration->sqlName + ")";
                     }
                     literals.push_back(std::move(literal));
-                }
-                if (lowerRowCounts && ((rowCounts.offset && rowCounts.offset->slot == i) ||
-                                       (rowCounts.limit && rowCounts.limit->slot == i)))
-                    decodedCounts[i] = literals.back();
-                // SQL lowering must preserve Parse's physical declaration
-                // for every Bind datum, not only NULL or bare VALUES. A
-                // numeric spelling must not turn SMALLINT into INTEGER, and
-                // NULL VARCHAR/array inputs must not become UNKNOWN.
-                if (sessionSetting) {
-                    const char* type = preparedParameterTypes[i] == 16 ? "bool" : "text";
-                    literals.back() = "CAST(" + literals.back() + " AS \"pg_catalog\".\"" + type + "\")";
-                } else if (preparedParameterTypes[i]) {
-                    try {
-                        const auto catalog=regtype_detail::metadata(g_engine,session.currentDB);
-                        const auto oid=preparedParameterTypes[i];
-                        const auto type=std::find_if(catalog.types.begin(),catalog.types.end(),
-                            [&](const PgTypeRow& row){return row.oid==oid;});
-                        if(type==catalog.types.end())
-                            throw DbError("42704","prepared parameter type does not exist");
-                        const auto space=std::find_if(catalog.namespaces.begin(),catalog.namespaces.end(),
-                            [&](const PgNamespaceRow& row){return row.oid==type->typnamespace;});
-                        if(space==catalog.namespaces.end())throw DbError("XX001","parameter type has no namespace");
-                        // A protocol declaration has no SQL keyword's implicit
-                        // length-one typmod (notably BIT and CHARACTER).
-                        literals.back()="CAST("+literals.back()+" AS "+
-                            regtype_detail::quoted(space->nspname)+"."+
-                            regtype_detail::quoted(type->typname)+")";
-                    } catch(const DbError& error) {
-                        bindError=true;bindErrorSqlstate=error.sqlState();bindErrorMessage=error.message();break;
-                    }
+                } catch (const DbError& error) {
+                    bindError = true;
+                    bindErrorSqlstate = error.sqlState();
+                    bindErrorMessage = error.message();
+                    break;
                 }
             }
             if (bindError) {

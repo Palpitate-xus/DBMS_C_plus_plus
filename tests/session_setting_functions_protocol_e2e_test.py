@@ -38,8 +38,10 @@ class Wire:
         body += b"".join(struct.pack("!I", oid) for oid in oids)
         return self.packet(b"P", body)
 
-    def bind(self, name=b"", arguments=(), result_format=None):
-        body = b"\0" + name + b"\0" + struct.pack("!HH", 0, len(arguments))
+    def bind(self, name=b"", arguments=(), result_format=None, *, input_formats=()):
+        body = b"\0" + name + b"\0" + struct.pack("!H", len(input_formats))
+        body += b"".join(struct.pack("!H", fmt) for fmt in input_formats)
+        body += struct.pack("!H", len(arguments))
         for argument in arguments:
             body += struct.pack("!i", -1 if argument is None else len(argument))
             if argument is not None:
