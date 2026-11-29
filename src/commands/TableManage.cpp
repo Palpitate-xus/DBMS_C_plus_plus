@@ -15312,11 +15312,8 @@ DBStatus StorageEngine::setConstraintMode(
         // DEFERRED -> IMMEDIATE is retroactive. Validate first without
         // mutating any state: if one event fails, SET CONSTRAINTS itself
         // fails and every selected constraint remains in its previous mode.
-        for (const auto& check : queued->second) {
-            if (!matches(check)) continue;
-            const auto status = deferredCheckStatus(check);
-            if (status != DBStatus::OK) return status;
-        }
+        const auto validated = validateDeferredChecks(queued->second, matches);
+        if (validated != DBStatus::OK) return validated;
 
         auto& events = queued->second;
         if (std::any_of(events.begin(), events.end(), matches)) {
@@ -15362,6 +15359,30 @@ bool StorageEngine::isConstraintCurrentlyDeferred(const std::string& dbname,
     return isConstraintDeferred(constraintName, initiallyDeferred);
 }
 
+DBStatus StorageEngine::validateDeferredChecks(const std::vector<DeferredCheck>& checks,
+    const std::function<bool(const DeferredCheck&)>& selected) const {
+    for (size_t i = 0; i < checks.size();) {
+        const auto& check = checks[i++];
+        if (selected && !selected(check)) continue;
+        if (check.kind == DeferredCheck::Kind::ForeignKeyNoAction) {
+            // Consecutive checks for the same FK can share scans. Preserve
+            // evaluation order across other checks, including user expressions.
+            for (; i < checks.size(); ++i) {
+                const auto& next = checks[i];
+                if (next.kind != check.kind || next.dbname != check.dbname ||
+                    next.tablename != check.tablename || next.refTable != check.refTable ||
+                    next.constraintName != check.constraintName) break;
+            }
+            if (!runDeferredParentForeignKeyChecks(&check, checks.data() + i))
+                return DBStatus::FOREIGN_KEY_VIOLATION;
+        } else {
+            const auto status = deferredCheckStatus(check);
+            if (status != DBStatus::OK) return status;
+        }
+    }
+    return DBStatus::OK;
+}
+
 DBStatus StorageEngine::deferredCheckStatus(const DeferredCheck& check) const {
     DBStatus failure = DBStatus::OK;
     if (runDeferredCheck(check, failure)) return DBStatus::OK;
@@ -15374,7 +15395,7 @@ DBStatus StorageEngine::deferredCheckStatus(const DeferredCheck& check) const {
 
 bool StorageEngine::runDeferredCheck(const DeferredCheck& dc, DBStatus& failure) const {
     if (dc.kind == DeferredCheck::Kind::ForeignKeyNoAction)
-        return runDeferredParentForeignKeyCheck(dc);
+        return runDeferredParentForeignKeyChecks(&dc, &dc + 1);
     if (dc.kind == DeferredCheck::Kind::Unique) {
         // Re-read the row at commit time. It may have been updated again or
         // deleted since this check was queued, so the captured payload/RID is
@@ -27492,7 +27513,8 @@ void StorageEngine::queueDeferredParentForeignKeyCheck(const std::string& databa
     context.deferredChecks[context.currentTxnId].push_back(std::move(check));
 }
 
-bool StorageEngine::runDeferredParentForeignKeyCheck(const DeferredCheck& check) const {
+bool StorageEngine::runDeferredParentForeignKeyChecks(const DeferredCheck* first, const DeferredCheck* last) const {
+    const auto& check = *first;
     if (!tableExists(check.dbname, check.tablename)) return true;
     const auto child = getTableSchema(check.dbname, check.tablename);
     const auto key = std::find_if(child.fks.begin(), child.fks.end(), [&](const ForeignKey& fk) {
@@ -27504,12 +27526,88 @@ bool StorageEngine::runDeferredParentForeignKeyCheck(const DeferredCheck& check)
     const auto parent = getTableSchema(check.dbname, check.refTable);
     ValidatedForeignKeyDefinition definition;
     if (validateForeignKeyDefinition(child, parent, key->colNames, key->refCols, definition)
-            != DBStatus::OK ||
-        definition.referencedColumnIndices.size() != check.fkPayloadValues.size()) return false;
+            != DBStatus::OK) return false;
+
+    std::vector<size_t> primary;
+    if (!collectPrimaryKeyColumns(parent, primary)) return false;
+    const auto& referenced = definition.referencedColumnIndices;
+    const bool singlePrimary = referenced.size() == 1 && referenced == primary;
+    if (std::any_of(first, last, [&](const auto& event) {
+            return referenced.size() != event.fkPayloadValues.size();
+        })) return false;
 
     auto& engine = *const_cast<StorageEngine*>(this);
-    const auto view = foreignKeyReadView();
-    const auto findKey = [&](const TableSchema& table, const std::vector<size_t>& columns, bool& found) {
+    if (last - first > 1 &&
+        parent.partitionType == TableSchema::PartitionType::None &&
+        child.partitionType == TableSchema::PartitionType::None &&
+        std::all_of(referenced.begin(), referenced.end(), [&](size_t column) {
+            return parent.cols[column].generatedKind != 'v' &&
+                foreignKeyHasCanonicalEquality(parent.cols[column]);
+        }) &&
+        std::none_of(definition.localColumnIndices.begin(), definition.localColumnIndices.end(),
+            [&](size_t column) { return child.cols[column].generatedKind == 'v'; })) {
+        // Writers hold exclusive locks on these old keys through validation.
+        // A single fresh view can check the affected keys in both tables.
+        const auto view = foreignKeyReadView();
+        std::set<std::vector<std::string>> pending;
+        bool probeUnique = !singlePrimary && referenced.size() == 1;
+        for (auto event = first; event != last; ++event) {
+            if (singlePrimary) {
+                const auto status = checkSinglePrimaryKeyReference(engine, check.dbname,
+                    check.refTable, parent, referenced.front(), event->fkPayloadValues.front(), &view);
+                if (status == DBStatus::OK) continue;
+                if (status != DBStatus::FOREIGN_KEY_VIOLATION) return false;
+            } else if (probeUnique) {
+                if (indexedUniqueForeignKeyExists(engine, check.dbname, parent, referenced.front(),
+                        event->fkPayloadValues.front(), view)) {
+                    noteScanSiread(check.dbname, check.refTable);
+                    continue;
+                }
+                // One miss already requires a heap scan. Resolve further
+                // keys in that scan instead of probing the index per key.
+                probeUnique = false;
+            }
+            auto values = event->fkPayloadValues;
+            for (size_t i = 0; i < values.size(); ++i)
+                values[i] = canonicalColumnKeyValue(parent.cols[referenced[i]], values[i]);
+            pending.insert(std::move(values));
+        }
+
+        if (pending.empty()) return true;
+
+        // Replacement parents discharge old keys. A remaining child match
+        // violates the constraint. Unrelated old rows of NOT VALID FKs never
+        // enter this check.
+        bool childFound = false;
+        const auto scanKeys = [&](const TableSchema& table, const std::vector<size_t>& columns,
+                                  const auto& visit) {
+            std::vector<bool> nulls(table.len());
+            std::vector<std::string> values(columns.size());
+            return forEachConstraintRow(engine, check.dbname, table.tablename,
+                [&](uint32_t, uint16_t, const char* data, size_t length) {
+                    if (pending.empty() || childFound) return;
+                    ScannedNullRowBinding binding(table, nulls, data, length);
+                    const std::string row(data, length);
+                    for (size_t i = 0; i < columns.size(); ++i) {
+                        bool isNull = false;
+                        const auto value = engine.extractColumnValue(
+                            row, table, columns[i], check.dbname, true, &isNull);
+                        if (isNull) return;
+                        values[i] = canonicalColumnKeyValue(parent.cols[referenced[i]], value);
+                    }
+                    visit(values);
+                }, &view);
+        };
+        if (!singlePrimary && !scanKeys(parent, referenced,
+                [&](const auto& values) { pending.erase(values); })) return false;
+        if (pending.empty()) return true;
+        return scanKeys(child, definition.localColumnIndices, [&](const auto& values) {
+            childFound = pending.count(values) != 0;
+        }) && !childFound;
+    }
+
+    const auto findKey = [&](const TableSchema& table, const std::vector<size_t>& columns,
+                             const std::vector<std::string>& values, const ReadView& view, bool& found) {
         std::vector<bool> nulls(table.len());
         return forEachConstraintRow(engine, check.dbname, table.tablename,
             [&](uint32_t, uint16_t, const char* data, size_t length) {
@@ -27521,34 +27619,37 @@ bool StorageEngine::runDeferredParentForeignKeyCheck(const DeferredCheck& check)
                     const auto value = engine.extractColumnValue(row, table, columns[i], check.dbname, true, &isNull);
                     if (isNull || !foreignKeyColumnValuesEqual(
                             parent.cols[definition.referencedColumnIndices[i]], value,
-                            check.fkPayloadValues[i])) return;
+                            values[i])) return;
                 }
                 found = true;
             }, &view);
     };
 
-    // NO ACTION permits a different parent row to supply the old key.
-    std::vector<size_t> primary;
-    if (!collectPrimaryKeyColumns(parent, primary)) return false;
-    const auto& referenced = definition.referencedColumnIndices;
-    if (referenced.size() == 1 && referenced == primary) {
-        const auto status = checkSinglePrimaryKeyReference(engine, check.dbname, check.refTable,
-            parent, referenced.front(), check.fkPayloadValues.front(), &view);
-        if (status == DBStatus::OK) return true;
-        if (status != DBStatus::FOREIGN_KEY_VIOLATION) return false;
-    } else {
-        if (referenced.size() == 1 &&
-            indexedUniqueForeignKeyExists(engine, check.dbname, parent, referenced.front(),
-                check.fkPayloadValues.front(), view)) {
-            noteScanSiread(check.dbname, check.refTable);
-            return true;
+    for (auto event = first; event != last; ++event) {
+        const auto view = foreignKeyReadView();
+        const auto& values = event->fkPayloadValues;
+        // NO ACTION permits a different parent row to supply the old key.
+        if (singlePrimary) {
+            const auto status = checkSinglePrimaryKeyReference(engine, check.dbname, check.refTable,
+                parent, referenced.front(), values.front(), &view);
+            if (status == DBStatus::OK) continue;
+            if (status != DBStatus::FOREIGN_KEY_VIOLATION) return false;
+        } else {
+            if (referenced.size() == 1 &&
+                indexedUniqueForeignKeyExists(engine, check.dbname, parent, referenced.front(),
+                    values.front(), view)) {
+                noteScanSiread(check.dbname, check.refTable);
+                continue;
+            }
+            bool parentFound = false;
+            if (!findKey(parent, referenced, values, view, parentFound)) return false;
+            if (parentFound) continue;
         }
-        bool parentFound = false;
-        if (!findKey(parent, referenced, parentFound)) return false;
-        if (parentFound) return true;
+        bool childFound = false;
+        if (!findKey(child, definition.localColumnIndices, values, view, childFound) || childFound)
+            return false;
     }
-    bool childFound = false;
-    return findKey(child, definition.localColumnIndices, childFound) && !childFound;
+    return true;
 }
 
 DBStatus StorageEngine::publishConstraintValidation(const std::string& database,
@@ -62204,12 +62305,10 @@ DBStatus StorageEngine::commitTransaction() {
     {
         auto it = transactionContext().deferredChecks.find(transactionContext().currentTxnId);
         if (it != transactionContext().deferredChecks.end()) {
-            for (const auto& dc : it->second) {
-                const auto violation = deferredCheckStatus(dc);
-                if (violation != DBStatus::OK) {
-                    rollbackTransaction();
-                    return violation;
-                }
+            const auto violation = validateDeferredChecks(it->second);
+            if (violation != DBStatus::OK) {
+                rollbackTransaction();
+                return violation;
             }
             transactionContext().deferredChecks.erase(it);
         }
@@ -64309,12 +64408,10 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid) {
         auto it = transactionContext().deferredChecks.find(
             transactionContext().currentTxnId);
         if (it != transactionContext().deferredChecks.end()) {
-            for (const auto& dc : it->second) {
-                const auto violation = deferredCheckStatus(dc);
-                if (violation != DBStatus::OK) {
-                    rollbackTransaction();
-                    return violation;
-                }
+            const auto violation = validateDeferredChecks(it->second);
+            if (violation != DBStatus::OK) {
+                rollbackTransaction();
+                return violation;
             }
             transactionContext().deferredChecks.erase(it);
         }

@@ -2525,11 +2525,13 @@ private:
             return kind == Kind::ForeignKey || kind == Kind::ForeignKeyNoAction;
         }
     };
+    DBStatus validateDeferredChecks(const std::vector<DeferredCheck>& checks,
+        const std::function<bool(const DeferredCheck&)>& selected = {}) const;
     DBStatus deferredCheckStatus(const DeferredCheck& check) const;
     bool runDeferredCheck(const DeferredCheck& dc, DBStatus& failure) const;
     void fillCurrentReadView(ReadView& view) const;
     ReadView foreignKeyReadView() const;
-    bool runDeferredParentForeignKeyCheck(const DeferredCheck& check) const;
+    bool runDeferredParentForeignKeyChecks(const DeferredCheck* first, const DeferredCheck* last) const;
     void queueDeferredParentForeignKeyCheck(const std::string& database,
         const std::string& referencingTable, const ForeignKey& key,
         std::vector<std::string> oldKey);
