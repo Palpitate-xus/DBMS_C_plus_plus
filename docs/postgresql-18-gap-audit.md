@@ -8,6 +8,10 @@
 
 `a83ea858` 在四类冲突目标上未返回 PostgreSQL 用于重复更新的 `21000`。两连接对照还复现了等待后读取旧行、冲突编号释放后无法重试的差距。`DML-01` 和 `CONS-01` 保持部分实现。[复现 SQL 与对照结果](test-report.md#upsert-repeated-update-baseline)
 
+## 2026-11-29 · 普通写入完整回滚时合并表文件同步
+
+管理数据目录的服务器在撤销普通表的插入与更新时，可在发布结束状态之前一次同步表文件。日志在页改动发布前同步。分区、保存点、未记录日志的表以及部分改表撤销仍需继续研究与验证。`TXN-05` 和 `WAL-07` 保持部分实现。[回滚验证](test-report.md#rollback-batched-table-sync) · [性能对照](performance-report-2026-10-30.md#rollback-batched-table-sync-cost)
+
 ## 2026-11-29 · 同一个预备事务只有一个最终决定
 
 预备、提交和回滚在同一个编号上使用同一把保护锁。状态文件和咨询锁都在释放编号前处理。`TXN-05` 仍为部分实现，同表不同编号的同时终结、所有者与所属数据库检查、分区写入仍需继续验证或实现。[并发与恢复](test-report.md#prepared-name-decisions) · [性能对照](performance-report-2026-10-30.md#prepared-name-decision-cost)

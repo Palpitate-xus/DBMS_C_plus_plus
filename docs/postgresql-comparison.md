@@ -12,6 +12,10 @@ PostgreSQL 18.6 先对拟插入记录应用 `INSERT` 和 `SELECT` 规则。冲�
 
 PostgreSQL 18.6 把每个输入与当前冲突行对应。如果一条插入语句要再次影响已经写过的行，就返回 `21000`。SQLite 按输入行分别处理冲突，用 3.51.1 重跑同一个用例时，两次更新都执行，数量最终为 9。DuckDB 1.4 也提供 `ON CONFLICT DO UPDATE`。本库的兼容性对照以 PostgreSQL 的规则为准。[PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c) · [SQLite 冲突处理](https://www.sqlite.org/lang_upsert.html) · [DuckDB 写入语句](https://duckdb.org/docs/1.4/sql/statements/insert) · [对照用例](test-report.md#upsert-repeated-update-baseline)
 
+## 2026-11-29 · 批量撤销时怎样写盘
+
+PostgreSQL 先把恢复所需的日志写入持久存储，让数据页可以稍后写回。SQLite 的 WAL 模式在检查点先同步日志，再写并同步主文件。DuckDB 1.4.4 通过事务本地存储和撤销缓冲区执行回滚。本库完整回滚普通表时合并数据文件同步，仍在页改动进入缓冲区前同步日志。[PostgreSQL 日志](https://www.postgresql.org/docs/18/wal-intro.html) · [SQLite WAL](https://www.sqlite.org/wal.html) · [DuckDB 回滚](https://github.com/duckdb/duckdb/blob/v1.4.4/src/transaction/duck_transaction.cpp) · [本库验证](test-report.md#rollback-batched-table-sync)
+
 ## 2026-11-29 · 提交和回滚竞争同一个事务编号
 
 PostgreSQL 18.6 在共享事务表里把一个编号标记为正在处理。本库使用数据目录内同一文件的字节范围锁，使同一个编号的预备和最终决定互斥，也让普通存储调用遵守同一规则。[PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/twophase.c) · [本库验证](test-report.md#prepared-name-decisions)
