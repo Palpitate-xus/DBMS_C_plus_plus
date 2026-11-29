@@ -4,6 +4,42 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="unique-arbiter-scaling-baseline"></a>
+## 2026-11-29 · 表变大后，导入查找重复编号的耗时
+
+在同一台机器上把数据库和客户端固定到逻辑 CPU 30，数据放在内存盘。比较正式构建 `f83df539` 和 PostgreSQL 18.6。每条语句都试写 16 行。轮换执行顺序，预热两次，再测七次。每次验证数量合计，再回滚并确认原值。下表计量客户端收到语句结果的中位时间，单位为毫秒。
+
+| 表中已有行数 | 冲突目标 | 本库更新已有行 | 本库插入新编号 | PostgreSQL 更新已有行 | PostgreSQL 插入新编号 |
+|---:|---|---:|---:|---:|---:|
+| 32 | 主键 | 23.028 | 10.779 | 0.696 | 0.835 |
+| 32 | 唯一约束 | 26.230 | 23.112 | 0.973 | 1.078 |
+| 32 | 显式唯一索引 | 26.192 | 17.537 | 0.706 | 0.722 |
+| 256 | 主键 | 57.482 | 11.466 | 0.860 | 0.815 |
+| 256 | 唯一约束 | 31.867 | 18.062 | 0.853 | 0.899 |
+| 256 | 显式唯一索引 | 30.000 | 17.219 | 0.930 | 0.936 |
+| 1024 | 主键 | 147.768 | 12.928 | 0.938 | 0.961 |
+| 1024 | 唯一约束 | 33.800 | 20.960 | 1.159 | 1.014 |
+| 1024 | 显式唯一索引 | 35.134 | 22.715 | 1.208 | 0.959 |
+
+主键匹配已有记录时，本库在表从 32 行增至 1,024 行后，从 23.028 毫秒增加到 147.768 毫秒。插入新主键从 10.779 毫秒增加到 12.928 毫秒。显式非主键唯一索引和非主键唯一约束的用时接近。这些结果分别记录已匹配和未匹配的路径，供后续主键与索引改动复测。
+
+下面给出已有 1,024 行时，按显式唯一索引更新已有记录的用例。插入新编号时，把第二列换成 `1024+i`。用列上的 `UNIQUE` 替换 `CREATE UNIQUE INDEX` 即可测试声明的唯一约束。主键用例只保留 `k int PRIMARY KEY` 和 `n int`，相应去掉 `id` 输入。将 `1024` 换成 `32` 或 `256` 可测较小表。回滚前 `sum(n)` 为 136，回滚后为 0。
+
+```sql
+CREATE TABLE dml_lookup(id int PRIMARY KEY,k int,n int);
+CREATE UNIQUE INDEX lookup_test_index ON dml_lookup(k);
+INSERT INTO dml_lookup SELECT i,i,0 FROM generate_series(1,1024) g(i);
+CHECKPOINT;
+BEGIN;
+INSERT INTO dml_lookup SELECT 1024+i,i,i FROM generate_series(1,16) g(i)
+    ON CONFLICT(k) DO UPDATE SET n=excluded.n;
+SELECT sum(n) FROM dml_lookup;
+ROLLBACK;
+SELECT sum(n) FROM dml_lookup;
+```
+
+[导入的唯一性检查实现](../src/commands/TableManage.cpp)
+
 <a id="upsert-current-unique-row-cost"></a>
 ## 2026-11-29 · 按唯一编号导入已有记录的耗时
 
