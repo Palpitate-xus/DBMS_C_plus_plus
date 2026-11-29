@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 两张工单可以直接对调编号
+
+修改时可以把工单 1 和工单 2 的编号一次对调。把编号检查设在这次修改结束时，数据库就会根据对调后的结果判断有没有重复。
+
+[SQL 示例](../MANUAL.md#swap-work-order-codes) · [测试结果](../test-report.md#deferrable-unique-statements) · [性能报告](../performance-report-2026-10-30.md#deferrable-unique-cost)
+
 ## 2026-11-29 · 同时改多个配送区编号，保存更快了
 
 一次更改多个配送区的编号并更新对应订单时，数据库可以一起核对旧编号，省去逐个查表的时间。

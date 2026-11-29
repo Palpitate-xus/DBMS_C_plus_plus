@@ -1,10 +1,16 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 普通唯一约束防止并发提交重复编号
+
+以前的 `2c82560b` 在受测的 12 组普通 INSERT 和 UPDATE 配对中，有 10 组留下重复编号。新版 `1ca37b39` 通过了全部 12 组，另通过回滚后重试、复用刚删除的编号及预备事务重启测试。同一条 UPDATE 可以复用前面处理的行已腾出的编号。
+
+CONS-01 仍为部分实现。读已提交下，省略目标的 `ON CONFLICT DO NOTHING` 已能等待并正确跳过插入。指定目标列的并发 `ON CONFLICT(k)` 在等待后仍有差异。第一笔事务提交时，PostgreSQL 的 `DO NOTHING` 返回成功且插入零行，`DO UPDATE` 更新已有行。本库同一用例分别返回 `23505` 和 `XX000`，已存在的记录保留。可重复读下，PostgreSQL 对快照中看不到的后来提交行返回 `40001`，本库也存在上述两个错误代码差异。可延迟主键、分区唯一性和 `NULLS NOT DISTINCT` 仍有缺口。[双连接和恢复测试](test-report.md#immediate-unique-concurrency-tests) · [性能对照](performance-report-2026-10-30.md#immediate-unique-concurrency-cost)
+
 ## 2026-11-29 · 普通唯一键更新的耗时和并发差距
 
-普通表更新存储的唯一键时，可以按页复用已结束事务状态。CONS-01 仍为部分实现。对照单列约束、复合约束和显式唯一索引，12 组并发写入同一新编号的 INSERT 或 UPDATE 组合中，本库新版有 10 组允许两笔事务都提交并留下重复编号，PostgreSQL 18.6 的 12 组都只保留一条记录。单条语句按记录顺序移动编号并使用前面刚空出的编号时，受测 PostgreSQL 允许 `UPDATE t SET k=k-1`，本库返回 `23505`。[正确性和恢复测试](test-report.md#unique-page-status-tests) · [性能对照](performance-report-2026-10-30.md#unique-page-status-cost)
+普通表更新存储的唯一键时，可以按页复用已结束事务状态。CONS-01 仍为部分实现。对照单列约束、复合约束和显式唯一索引，12 组并发写入同一新编号的 INSERT 或 UPDATE 组合中，本库 `2c82560b` 有 10 组允许两笔事务都提交并留下重复编号，PostgreSQL 18.6 的 12 组都只保留一条记录。单条语句按记录顺序移动编号并使用前面刚空出的编号时，受测 PostgreSQL 允许 `UPDATE t SET k=k-1`，本库 `2c82560b` 返回 `23505`。[正确性和恢复测试](test-report.md#unique-page-status-tests) · [性能对照](performance-report-2026-10-30.md#unique-page-status-cost)
 
-可用 `t(id int PRIMARY KEY, k int UNIQUE)` 复现。表中先写入 `(1,10)` 和 `(2,20)`。连接甲开启事务，把记录 1 的 `k` 改成 30，保持事务开启。连接乙开启事务并把记录 2 的 `k` 也改成 30。在乙返回后分别提交，本库中两个记录的 `k` 都是 30。PostgreSQL 的连接乙在设定 `lock_timeout` 后等待超时，提交时回滚。
+可用 `t(id int PRIMARY KEY, k int UNIQUE)` 复现。表中先写入 `(1,10)` 和 `(2,20)`。连接甲开启事务，把记录 1 的 `k` 改成 30，保持事务开启。连接乙开启事务并把记录 2 的 `k` 也改成 30。在乙返回后分别提交，该版本中的两条记录的 `k` 都是 30。PostgreSQL 的连接乙在设定 `lock_timeout` 后等待超时，提交时回滚。
 
 ## 2026-11-29 · 修复并发复用已删除或已改号记录的旧编号
 
