@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 按声明的顺序比较订单状态
+
+PostgreSQL 18.6 的枚举最值函数要求输入是枚举类型。在订单状态上定义域后，直接取该域的最小值会报 42883，显式转回枚举就可以查询。PostgreSQL 在内部比较枚举值的编号，必要时查询类型缓存来确定顺序。DuckDB 用字典中的整数表示同一种枚举的标签。两者都能按声明的先后顺序比较。[PostgreSQL 函数参数规则](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_coerce.c) · [PostgreSQL 枚举比较实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/enum.c) · [DuckDB 的枚举表示](https://duckdb.org/docs/current/sql/data_types/enum)
+
+本库继续按原格式存储数据。在一次查询中，最值函数可以为各个状态建立顺序表，然后边读边保留最早或最晚的位置。按同一个状态去重或排序时，也只需保留这个位置。另按数量等表达式排序时，仍会执行排序表达式。[手册示例](MANUAL.md#delivery-stage-order) · [耗时](performance-report-2026-10-30.md#delivery-stage-order-cost-20261129)
+
 ## 2026-11-28 · 查出最小和最大的编号
 
 PostgreSQL 18.6 为 `SELECT min(id), max(id) FROM jobs` 生成两个子查询。实测整数主键上的索引一次向前读，一次向后读，两次都是读到第一行就停。SQLite 3.51.1 在同类表上单独查最小值或最大值也能读一行就停，同时查两项时则遍历全表。[PostgreSQL 18.6 查询规划源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/planagg.c) · [SQLite 的最小值与最大值优化](https://sqlite.org/optoverview.html#the_min_max_optimization)

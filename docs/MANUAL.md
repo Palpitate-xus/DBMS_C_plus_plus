@@ -2324,6 +2324,19 @@ SELECT min(DISTINCT step), max(DISTINCT step) FROM deliveries;
 
 第一条查询返回 117 和 138。编号是整数主键，数据库可以从索引的两端查找。第二条返回 `queued` 和 `done`，先后顺序取自建表前的状态声明。没有符合条件的记录时，两列都返回 `NULL`。[测试结果](test-report.md#order-number-range-20261128)
 
+<a id="delivery-stage-order"></a>
+如果订单状态还需要额外约束，可以在枚举上定义一个域。下面的域要求每条记录都填写状态。查询时，把状态转回枚举，便可以按“排队、处理中、完成”的顺序取最小值和最大值。
+
+```sql
+CREATE TYPE parcel_stage AS ENUM ('queued', 'working', 'done');
+CREATE DOMAIN required_stage AS parcel_stage NOT NULL;
+CREATE TABLE parcels (id integer PRIMARY KEY, stage required_stage);
+INSERT INTO parcels VALUES (1, 'done'), (2, 'queued'), (3, 'working');
+SELECT min(stage::parcel_stage), max(stage::parcel_stage) FROM parcels;
+```
+
+结果是 `queued` 和 `done`。直接写 `min(stage)` 会报 42883，因为这个函数要求传入枚举本身。若要找出走得最远的一步，单写 `max(stage::parcel_stage)` 即可。[测试结果](test-report.md#delivery-stage-order-20261129)
+
 <a id="sum-integer-quantities"></a>
 假设订单表的 `quantity` 列是整数。下面的查询合计所有订单的件数，跳过数量为空的订单。表为空或所有数量都为空时，结果为 `NULL`。即使总数超过 32 位整数范围，`SUM(integer)` 和 `SUM(smallint)` 也可以用 `bigint` 返回结果。
 

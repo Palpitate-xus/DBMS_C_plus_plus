@@ -3,6 +3,30 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-29 stream scalar enum extrema and resolve enum/domain argument identity",
+      "gap_ids": [
+        "QRY-07"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/parser/query_binding.cpp",
+        "src/executor/ExecutionPlan.cpp",
+        "src/commands/TableManage.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/prepared_global_aggregate_protocol_e2e_test.py",
+        "tests/aggregate_result_type_describe_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "Main PostgreSQL 18.6 matrix 245/245, additional operator and scalar checks 93/99, separate expression descriptor checks 17/42.",
+        "12 native and 16 protocol suites passed, plus two-client reads, row security, 100 random ranges and six crash restarts.",
+        "Custom scalar overloads on enum domains and some standalone CASE/COALESCE typing remain open."
+      ]
+    },
+
+    {
       "issue": "2026-11-28 read integer primary-key extrema from the index and compare enum extrema by catalog order",
       "gap_ids": [
         "QRY-07",
