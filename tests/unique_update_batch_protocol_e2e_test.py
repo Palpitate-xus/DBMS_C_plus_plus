@@ -5,6 +5,112 @@ import importlib.util
 from pathlib import Path
 
 
+def check_deferrable_unique_updates(client, runner, sock):
+    def check(sql, tag=None, rows=(), state=None, ready=b"I"):
+        messages = client.simple_query(sock, sql)
+        actual_rows, actual_state, _, _, actual_tag, _ = runner.decode_wire_result(
+            messages, include_types=True)
+        assert (actual_state, actual_tag, actual_rows, messages[-1]) == (
+            state, tag, [list(row) for row in rows], (b"Z", ready)
+        ), (sql, actual_state, actual_tag, actual_rows, messages[-1])
+
+    declarations = (
+        "k int UNIQUE DEFERRABLE INITIALLY IMMEDIATE",
+        "k int CONSTRAINT du_inline UNIQUE DEFERRABLE INITIALLY IMMEDIATE",
+        "k int, UNIQUE(k) DEFERRABLE INITIALLY IMMEDIATE",
+        "k int, CONSTRAINT du_named UNIQUE(k) DEFERRABLE INITIALLY IMMEDIATE",
+        "k int, j int DEFAULT 0, CONSTRAINT du_pair UNIQUE(k,j) DEFERRABLE INITIALLY IMMEDIATE",
+    )
+    for i, declaration in enumerate(declarations):
+        table = f"du_{i}"
+        check(f"CREATE TABLE {table}(id int PRIMARY KEY,{declaration})", "CREATE TABLE")
+        check(f"INSERT INTO {table}(id,k) VALUES(1,1),(2,2)", "INSERT 0 2")
+        check(f"UPDATE {table} SET k=3-k RETURNING id,k", "UPDATE 2", (("1", "2"), ("2", "1")))
+        check(f"UPDATE {table} SET k=7 RETURNING id,k", state="23505")
+        check(f"SELECT id,k FROM {table} ORDER BY id", "SELECT 2", (("1", "2"), ("2", "1")))
+        check(f"UPDATE {table} SET k=NULL", "UPDATE 2")
+        check(f"SELECT id,k FROM {table} ORDER BY id", "SELECT 2", (("1", None), ("2", None)))
+
+    check("CREATE TABLE du_alter(id int PRIMARY KEY,k int)", "CREATE TABLE")
+    check("INSERT INTO du_alter VALUES (1,1),(2,2)", "INSERT 0 2")
+    check("ALTER TABLE du_alter ADD CONSTRAINT du_altered UNIQUE(k) DEFERRABLE INITIALLY IMMEDIATE", "ALTER TABLE")
+    check("UPDATE du_alter SET k=3-k RETURNING id,k", "UPDATE 2", (("1", "2"), ("2", "1")))
+
+    check('CREATE TABLE du_long(id int PRIMARY KEY,k text COLLATE "C",'
+          'CONSTRAINT du_full UNIQUE(k) DEFERRABLE INITIALLY IMMEDIATE)', "CREATE TABLE")
+    prefix = "identical-full-prefix-for-"
+    left, right = prefix + "left", prefix + "right"
+    check(f"INSERT INTO du_long VALUES (1,'{left}'),(2,'{right}')", "INSERT 0 2")
+    check(f"UPDATE du_long SET k=CASE id WHEN 1 THEN '{right}' ELSE '{left}' END RETURNING id,k",
+          "UPDATE 2", (("1", right), ("2", left)))
+    check(f"UPDATE du_long SET k='{left}' RETURNING id,k", state="23505")
+
+    check("CREATE TABLE du_mode(id int PRIMARY KEY,k int,j int DEFAULT 0,"
+          "CONSTRAINT du_key UNIQUE(k,j) DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE")
+    check("INSERT INTO du_mode(id,k) VALUES(1,1),(2,2)", "INSERT 0 2")
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("SET CONSTRAINTS du_key IMMEDIATE", "SET CONSTRAINTS", ready=b"T")
+    check("UPDATE du_mode SET k=3-k RETURNING id,k", "UPDATE 2", (("1", "2"), ("2", "1")), ready=b"T")
+    check("SET CONSTRAINTS du_key DEFERRED", "SET CONSTRAINTS", ready=b"T")
+    check("SAVEPOINT keep_swap", "SAVEPOINT", ready=b"T")
+    check("UPDATE du_mode SET k=9 RETURNING id,k", "UPDATE 2", (("1", "9"), ("2", "9")), ready=b"T")
+    check("SET CONSTRAINTS du_key IMMEDIATE", state="23505", ready=b"E")
+    check("ROLLBACK TO SAVEPOINT keep_swap", "ROLLBACK", ready=b"T")
+    check("SET CONSTRAINTS du_key IMMEDIATE", "SET CONSTRAINTS", ready=b"T")
+    check("COMMIT", "COMMIT")
+    check("SELECT id,k FROM du_mode ORDER BY id", "SELECT 2", (("1", "2"), ("2", "1")))
+
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("UPDATE du_mode SET k=7,j=id", "UPDATE 2", ready=b"T")
+    check("SET CONSTRAINTS du_key IMMEDIATE", "SET CONSTRAINTS", ready=b"T")
+    check("UPDATE du_mode SET j=0 RETURNING id,k", state="23505", ready=b"E")
+    check("ROLLBACK", "ROLLBACK")
+
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("INSERT INTO du_mode(id,k) VALUES(3,2) RETURNING id", "INSERT 0 1", (("3",),), ready=b"T")
+    check("DELETE FROM du_mode WHERE id=3", "DELETE 1", ready=b"T")
+    check("COMMIT", "COMMIT")
+
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("UPDATE du_mode SET k=10", "UPDATE 2", ready=b"T")
+    check("ALTER TABLE du_mode RENAME TO du_renamed", "ALTER TABLE", ready=b"T")
+    check("ALTER TABLE du_renamed RENAME CONSTRAINT du_key TO du_new_key", "ALTER TABLE", ready=b"T")
+    check("ALTER TABLE du_renamed RENAME COLUMN k TO code", "ALTER TABLE", ready=b"T")
+    check("SET CONSTRAINTS du_new_key IMMEDIATE", state="23505", ready=b"E")
+    check("ROLLBACK", "ROLLBACK")
+    check("SELECT id,k FROM du_mode ORDER BY id", "SELECT 2", (("1", "2"), ("2", "1")))
+
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("UPDATE du_mode SET k=10", "UPDATE 2", ready=b"T")
+    check("SAVEPOINT before_drop", "SAVEPOINT", ready=b"T")
+    check("ALTER TABLE du_mode DROP CONSTRAINT du_key", state="55006", ready=b"E")
+    check("ROLLBACK TO SAVEPOINT before_drop", "ROLLBACK", ready=b"T")
+    check("DROP TABLE du_mode", state="55006", ready=b"E")
+    check("ROLLBACK TO SAVEPOINT before_drop", "ROLLBACK", ready=b"T")
+    check("TRUNCATE du_mode", state="55006", ready=b"E")
+    check("ROLLBACK TO SAVEPOINT before_drop", "ROLLBACK", ready=b"T")
+    check("COMMIT", state="23505")
+
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("INSERT INTO du_mode(id,k) VALUES(3,5)", "INSERT 0 1", ready=b"T")
+    check("TRUNCATE du_mode", "TRUNCATE TABLE", ready=b"T")
+    check("INSERT INTO du_mode(id,k) VALUES(4,5)", "INSERT 0 1", ready=b"T")
+    check("COMMIT", "COMMIT")
+    check("SELECT id,k FROM du_mode", "SELECT 1", (("4", "5"),))
+
+    check("CREATE TABLE du_multi(id int PRIMARY KEY,k int,j int,"
+          "CONSTRAINT du_k UNIQUE(k) DEFERRABLE INITIALLY IMMEDIATE,"
+          "CONSTRAINT du_j UNIQUE(j) DEFERRABLE INITIALLY IMMEDIATE)", "CREATE TABLE")
+    check("INSERT INTO du_multi VALUES(1,1,1),(2,2,2)", "INSERT 0 2")
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("SET CONSTRAINTS du_j DEFERRED", "SET CONSTRAINTS", ready=b"T")
+    check("UPDATE du_multi SET k=3-k,j=7", "UPDATE 2", ready=b"T")
+    check("SET CONSTRAINTS du_k IMMEDIATE", "SET CONSTRAINTS", ready=b"T")
+    check("SET CONSTRAINTS du_j IMMEDIATE", state="23505", ready=b"E")
+    check("ROLLBACK", "ROLLBACK")
+    check("SELECT id,k,j FROM du_multi ORDER BY id", "SELECT 2", (("1", "1", "1"), ("2", "2", "2")))
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -110,6 +216,7 @@ def main():
         assert state is None, (state, message)
         assert rows == [["1", "x"], ["2", "y"], ["9", "prior"]], rows
 
+        check_deferrable_unique_updates(client, runner, sock)
         print("[UNIQUE UPDATE BATCH PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

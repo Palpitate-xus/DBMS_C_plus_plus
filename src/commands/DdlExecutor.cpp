@@ -7848,6 +7848,7 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
     // relation and referencing column, adding a suffix for collisions.
     std::set<std::string> usedConstraintNames;
     std::map<std::string, const TableConstraint*> unnamedForeignKeys;
+    std::map<std::string, const TableConstraint*> unnamedDeferredUnique;
     for (const auto& constraint : stmt->constraints) {
         if (!constraint.name.empty()) {
             usedConstraintNames.insert(constraint.name);
@@ -7927,7 +7928,17 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             }
             rejectVirtualKey(tbl,tc.columns,"indexes");
             tbl.uniqueConstraints.push_back(std::move(idxs));
-            tbl.uniqueConstraintNames.push_back(tc.name);
+            auto name = tc.name;
+            if (name.empty() && tc.deferrable) {
+                std::string base = targetName.name;
+                for (const auto& column : tc.columns) base += "_" + column;
+                base += "_key";
+                name = base;
+                for (size_t suffix = 1; !usedConstraintNames.insert(name).second; ++suffix)
+                    name = base + std::to_string(suffix);
+                unnamedDeferredUnique.emplace(name, &tc);
+            }
+            tbl.uniqueConstraintNames.push_back(std::move(name));
         } else if (t == "foreign key") {
             rejectVirtualKey(tbl,tc.columns,"foreign keys");
             ForeignKey fk = tableConstraintToForeignKey(tc);
@@ -8167,6 +8178,10 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
         if (!alterStatusOk(persistConstraintMetadata(
                 s.currentDB, tname, tc.name, !tc.notValid, tc.notValid,
                 tc.deferrable, tc.initiallyDeferred), "Constraint")) return true;
+    }
+    for (const auto& [name, definition] : unnamedDeferredUnique) {
+        if (!alterStatusOk(persistConstraintMetadata(s.currentDB, tname, name,
+                true, false, true, definition->initiallyDeferred), "Constraint")) return true;
     }
     for (size_t i = 0; i < tbl.fkLen(); ++i) {
         const auto& fk = tbl.fks[i];

@@ -42544,7 +42544,7 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
     --executeDepth;
     if (statementConstraintStatus != DBStatus::OK) {
         throw dbms::DbError(dbms::sqlstateForDBStatus(statementConstraintStatus),
-                           "statement foreign key validation failed");
+                           "statement constraint validation failed");
     }
     if (statementCommitStatus != DBStatus::OK) {
         throw dbms::StatementCommitError(dbms::sqlstateForDBStatus(statementCommitStatus),

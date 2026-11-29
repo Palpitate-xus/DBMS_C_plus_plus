@@ -15170,6 +15170,15 @@ bool StorageEngine::checkExclusionConflict(const std::string& dbname, const std:
 // ========================================================================
 namespace {
 
+std::optional<bool> declaredConstraintTiming(const TableSchema& table, const std::string& name) {
+    if (name.empty()) return std::nullopt;
+    const auto prefix = "constraint." + name;
+    const auto deferrable = table.storageParams.find(prefix + ".deferrable");
+    if (deferrable == table.storageParams.end() || deferrable->second != "1") return std::nullopt;
+    const auto initial = table.storageParams.find(prefix + ".initially_deferred");
+    return initial != table.storageParams.end() && initial->second == "1";
+}
+
 bool canDeferForeignKey(const TableSchema& table, const ForeignKey& key) {
     if (key.name.empty() || (key.onUpdate != "noaction" && key.onDelete != "noaction"))
         return false;
@@ -15235,17 +15244,14 @@ DBStatus preserveDeferredCheckPrefixes(Frames& savepoints, const Checks& events)
 }
 
 template<class Context, class Match, class Change>
-DBStatus editQueuedForeignKeys(Context& context, Match matches, Change change) {
+DBStatus editQueuedChecks(Context& context, Match matches, Change change) {
     auto pending = context.deferredChecks.find(context.currentTxnId);
     if (pending == context.deferredChecks.end()) return DBStatus::OK;
     auto& events = pending->second;
-    const auto affected = [&](const auto& event) {
-        return event.isForeignKey() && matches(event);
-    };
-    if (!std::any_of(events.begin(), events.end(), affected)) return DBStatus::OK;
+    if (!std::any_of(events.begin(), events.end(), matches)) return DBStatus::OK;
     const auto status = preserveDeferredCheckPrefixes(context.savepoints, events);
     if (status != DBStatus::OK) return status;
-    change(events, affected);
+    change(events, matches);
     if (events.empty()) context.deferredChecks.erase(pending);
     return DBStatus::OK;
 }
@@ -15288,6 +15294,122 @@ bool indexedUniqueForeignKeyExists(StorageEngine& engine, const std::string& dat
                 engine.extractColumnValue(row, parent, columnIndex, database), wanted)) return true;
     }
     return false;
+}
+
+template<class Check>
+const Check* deferredUniqueGroupEnd(const std::vector<Check>& checks,
+                                    const Check& first, size_t& nextIndex) {
+    for (; nextIndex < checks.size(); ++nextIndex) {
+        const auto& next = checks[nextIndex];
+        if (next.kind != first.kind || next.dbname != first.dbname ||
+            next.tablename != first.tablename || next.constraintName != first.constraintName ||
+            next.uniqueCol != first.uniqueCol) break;
+    }
+    return checks.data() + nextIndex;
+}
+
+template<class Check, class GetReadView>
+DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
+                                    const Check* last, GetReadView getReadView) {
+    const auto& database = first->dbname;
+    const auto& relation = first->tablename;
+    if (!engine.tableExists(database, relation)) return DBStatus::OK;
+    const auto table = engine.getTableSchema(database, relation);
+    std::vector<size_t> columns;
+    const auto named = std::find(table.uniqueConstraintNames.begin(), table.uniqueConstraintNames.end(),
+                                 first->constraintName);
+    if (named != table.uniqueConstraintNames.end()) {
+        const auto index = static_cast<size_t>(named - table.uniqueConstraintNames.begin());
+        if (index >= table.uniqueConstraints.size()) return DBStatus::CORRUPTED_DATA;
+        columns = table.uniqueConstraints[index];
+    } else {
+        // Older native callers can supply a column UNIQUE flag and timing
+        // metadata without a named entry in the table's constraint vector.
+        for (size_t i = 0; i < table.len(); ++i) {
+            if (table.cols[i].dataName == first->uniqueCol && table.cols[i].isUnique) {
+                columns.push_back(i);
+                break;
+            }
+        }
+    }
+    if (columns.empty() || std::any_of(columns.begin(), columns.end(),
+            [&](size_t column) { return column >= table.len(); })) return DBStatus::CORRUPTED_DATA;
+
+    const bool canonical = std::all_of(columns.begin(), columns.end(), [&](size_t column) {
+        return columnUsesCanonicalEquality(table.cols[column]);
+    });
+    using Key = std::vector<std::string>;
+    std::map<Key, bool> canonicalKeys;
+    std::vector<std::pair<Key, bool>> collatedKeys;
+    auto* heap = engine.getPageAllocator(database, relation);
+    if (!heap) return DBStatus::IO_ERROR;
+    std::string row;
+    std::vector<bool> nulls(table.len());
+    Key key(columns.size());
+    for (auto event = first; event != last; ++event) {
+        int64_t currentRid = event->rid;
+        bool readFailed = false;
+        if (!engine.readCurrentRowByRid(database, relation, event->rid,
+                table, currentRid, row, readFailed)) {
+            if (readFailed) return DBStatus::IO_ERROR;
+            continue;
+        }
+        if (!engine.readRowByRid(heap, currentRid, row, table, &nulls)) return DBStatus::IO_ERROR;
+        if (std::any_of(columns.begin(), columns.end(), [&](size_t column) { return nulls[column]; }))
+            continue;
+        const BufferedNullRowBinding binding(table, nulls);
+        for (size_t i = 0; i < columns.size(); ++i)
+            key[i] = engine.extractColumnValue(row, table, columns[i], database);
+        // Hold the affected keys through publication. Fetch the visibility
+        // snapshot after waiting so an earlier committer's key is visible.
+        const auto locked = lockDeferrableForeignKey(engine.getLockManager(), table, columns,
+            [&](size_t i) -> const std::string& { return key[i]; }, true);
+        if (locked != DBStatus::OK) return locked;
+        if (canonical) {
+            for (size_t i = 0; i < columns.size(); ++i)
+                key[i] = canonicalColumnKeyValue(table.cols[columns[i]], key[i]);
+            canonicalKeys.emplace(key, false);
+        } else if (std::none_of(collatedKeys.begin(), collatedKeys.end(), [&](const auto& entry) {
+                       return constraintKeyValuesEqual(table, columns, key, entry.first);
+                   })) {
+            collatedKeys.emplace_back(key, false);
+        }
+    }
+    if (canonicalKeys.empty() && collatedKeys.empty()) return DBStatus::OK;
+    const auto view = getReadView();
+    bool duplicate = false;
+    const bool scanned = engine.forEachRow(database, relation,
+        [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
+            if (duplicate) return;
+            const ScannedNullRowBinding binding(table, nulls, data, length);
+            const std::string record(data, length);
+            for (size_t i = 0; i < columns.size(); ++i) {
+                const auto column = columns[i];
+                const bool isNull = binding.active() ? nulls[column] :
+                    detail::storedRowColumnIsNull(engine, database, relation, table,
+                        StorageEngine::encodeRid(page, slot), column);
+                if (isNull) return;
+                auto value = engine.extractColumnValue(record, table, column, database);
+                key[i] = canonical ? canonicalColumnKeyValue(table.cols[column], value) : std::move(value);
+            }
+            if (canonical) {
+                const auto match = canonicalKeys.find(key);
+                if (match != canonicalKeys.end()) {
+                    duplicate = match->second;
+                    match->second = true;
+                }
+            } else {
+                const auto match = std::find_if(collatedKeys.begin(), collatedKeys.end(), [&](const auto& entry) {
+                    return constraintKeyValuesEqual(table, columns, key, entry.first);
+                });
+                if (match != collatedKeys.end()) {
+                    duplicate = match->second;
+                    match->second = true;
+                }
+            }
+        }, &view);
+    if (!scanned) return DBStatus::IO_ERROR;
+    return duplicate ? DBStatus::UNIQUE_VIOLATION : DBStatus::OK;
 }
 
 } // namespace
@@ -15348,15 +15470,8 @@ bool StorageEngine::isConstraintCurrentlyDeferred(const std::string& dbname,
                                                  const std::string& tablename,
                                                  const std::string& constraintName) const {
     if (constraintName.empty()) return false;
-    TableSchema tbl = getTableSchema(dbname, tablename);
-    std::string dkey = "constraint." + constraintName + ".deferrable";
-    std::string ikey = "constraint." + constraintName + ".initially_deferred";
-    auto it = tbl.storageParams.find(dkey);
-    bool deferrable = (it != tbl.storageParams.end() && it->second == "1");
-    if (!deferrable) return false;
-    auto it2 = tbl.storageParams.find(ikey);
-    bool initiallyDeferred = (it2 != tbl.storageParams.end() && it2->second == "1");
-    return isConstraintDeferred(constraintName, initiallyDeferred);
+    const auto timing = declaredConstraintTiming(getTableSchema(dbname, tablename), constraintName);
+    return timing && isConstraintDeferred(constraintName, *timing);
 }
 
 DBStatus StorageEngine::validateDeferredChecks(const std::vector<DeferredCheck>& checks,
@@ -15364,7 +15479,12 @@ DBStatus StorageEngine::validateDeferredChecks(const std::vector<DeferredCheck>&
     for (size_t i = 0; i < checks.size();) {
         const auto& check = checks[i++];
         if (selected && !selected(check)) continue;
-        if (check.kind == DeferredCheck::Kind::ForeignKeyNoAction) {
+        if (check.kind == DeferredCheck::Kind::Unique) {
+            const auto* last = deferredUniqueGroupEnd(checks, check, i);
+            const auto status = validateDeferredUniqueKeys(*const_cast<StorageEngine*>(this), &check, last,
+                [&] { return foreignKeyReadView(); });
+            if (status != DBStatus::OK) return status;
+        } else if (check.kind == DeferredCheck::Kind::ForeignKeyNoAction) {
             // Consecutive checks for the same FK can share scans. Preserve
             // evaluation order across other checks, including user expressions.
             for (; i < checks.size(); ++i) {
@@ -15397,60 +15517,9 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc, DBStatus& failure)
     if (dc.kind == DeferredCheck::Kind::ForeignKeyNoAction)
         return runDeferredParentForeignKeyChecks(&dc, &dc + 1);
     if (dc.kind == DeferredCheck::Kind::Unique) {
-        // Re-read the row at commit time. It may have been updated again or
-        // deleted since this check was queued, so the captured payload/RID is
-        // not authoritative for the transaction's final state.
-        if (!tableExists(dc.dbname, dc.tablename)) return true;
-        const TableSchema tbl = getTableSchema(dc.dbname, dc.tablename);
-        int colIdx = -1;
-        for (size_t i = 0; i < tbl.len(); ++i) {
-            if (tbl.cols[i].dataName == dc.uniqueCol) { colIdx = static_cast<int>(i); break; }
-        }
-        if (colIdx < 0) return false;
-
-        int64_t currentRid = dc.rid;
-        std::string currentRow;
-        bool readFailed = false;
-        if (!readCurrentRowByRid(
-                dc.dbname, dc.tablename, dc.rid, tbl, currentRid,
-                currentRow, readFailed)) {
-            // A deleted row no longer participates in the constraint. I/O or
-            // corrupt-page failures must not be mistaken for an empty table.
-            return !readFailed;
-        }
-        if (tbl.cols[static_cast<size_t>(colIdx)].isNull &&
-            dbms::detail::storedRowColumnIsNull(*this, dc.dbname, dc.tablename, tbl, currentRid,
-                              static_cast<size_t>(colIdx))) {
-            return true;
-        }
-        const Column& uniqueColumn =
-            tbl.cols[static_cast<size_t>(colIdx)];
-        const std::string payloadValue =
-            const_cast<StorageEngine*>(this)->extractColumnValue(
-                currentRow, tbl, static_cast<size_t>(colIdx), dc.dbname);
-        int matches = 0;
-        const bool scanOk = forEachRow(
-            dc.dbname, dc.tablename,
-            [&](uint32_t pageId, uint16_t slot, const char* data, size_t len) {
-            if (matches > 0) return;
-            const int64_t rid = encodeRid(pageId, slot);
-            if (rid == currentRid) return;
-            if (uniqueColumn.isNull &&
-                dbms::detail::storedRowColumnIsNull(
-                    *this, dc.dbname, dc.tablename, tbl, rid,
-                    static_cast<size_t>(colIdx))) {
-                return;
-            }
-            std::string row(data, len);
-            if (constraintColumnValuesEqual(
-                    uniqueColumn,
-                    const_cast<StorageEngine*>(this)->extractColumnValue(
-                        row, tbl, static_cast<size_t>(colIdx), dc.dbname),
-                    payloadValue)) {
-                ++matches;
-            }
-        });
-        return scanOk && matches == 0;
+        failure = validateDeferredUniqueKeys(*const_cast<StorageEngine*>(this), &dc, &dc + 1,
+            [&] { return foreignKeyReadView(); });
+        return failure == DBStatus::OK;
     }
     if (dc.kind == DeferredCheck::Kind::Exclude) {
         // Re-run the exclusion conflict scan at commit time against the
@@ -24022,6 +24091,17 @@ DBStatus StorageEngine::dropTable(const std::string& dbname,
     if (!lockManager_.lockMetadata(tablename)) return DBStatus::LOCK_CONFLICT;
     ResourceUnlockGuard tableLockGuard(lockManager_, tablename);
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
+    auto& context = transactionContext();
+    const auto pending = context.deferredChecks.find(context.currentTxnId);
+    if (pending != context.deferredChecks.end()) {
+        const auto status = validateDeferredChecks(pending->second, [&](const auto& event) {
+            return event.kind == DeferredCheck::Kind::Unique && event.dbname == dbname &&
+                event.tablename == tablename;
+        });
+        if (status == DBStatus::UNIQUE_VIOLATION)
+            throw DbError("55006", "cannot drop a table with unresolved unique checks");
+        if (status != DBStatus::OK) return status;
+    }
     std::string conflictingRelationName;
     const auto relationDirectory = relationDir(dbname, tablename).lexically_normal();
     for (const auto& existingName : getTableNames(dbname)) {
@@ -24327,10 +24407,10 @@ DBStatus StorageEngine::dropTable(const std::string& dbname,
     invalidateCatalogSchema(dbname, tablename);
     dbms::resetRuntimeTableStats(dbname, tablename);
     if (!retirementCompleted) return DBStatus::IO_ERROR;
-    // Dropping the referencing table removes its constraints. If SQL later
-    // creates another table with the same name, it owns its own events.
-    return editQueuedForeignKeys(transactionContext(), [&](const auto& event) {
-        return event.dbname == dbname && event.tablename == tablename;
+    // A new relation using this name owns its own constraint events.
+    return editQueuedChecks(context, [&](const auto& event) {
+        return event.dbname == dbname && event.tablename == tablename &&
+            (event.isForeignKey() || event.kind == DeferredCheck::Kind::Unique);
     }, [](auto& events, const auto& matches) {
         events.erase(std::remove_if(events.begin(), events.end(), matches), events.end());
     });
@@ -24375,7 +24455,7 @@ DBStatus StorageEngine::truncateTable(const std::string& dbname,
     }
 
     const auto relationRoot = relationDir(dbname, tablename);
-    const auto& context = transactionContext();
+    auto& context = transactionContext();
     const auto& undo = context.truncateUndo;
     if (undo) {
         if (!undo->published || mode != TruncateWalMode::Autocommit ||
@@ -24384,6 +24464,17 @@ DBStatus StorageEngine::truncateTable(const std::string& dbname,
         const auto& next = undo->image.relations[undo->completedTargets];
         if (next.table != tablename || next.identity != table.physicalRelationId)
             return DBStatus::INVALID_VALUE;
+    }
+    const auto queuedUnique = [&](const DeferredCheck& event) {
+        return event.kind == DeferredCheck::Kind::Unique && event.dbname == dbname &&
+            event.tablename == tablename;
+    };
+    const auto pending = context.deferredChecks.find(context.currentTxnId);
+    if (pending != context.deferredChecks.end()) {
+        const auto status = validateDeferredChecks(pending->second, queuedUnique);
+        if (status == DBStatus::UNIQUE_VIOLATION)
+            throw DbError("55006", "cannot truncate a table with unresolved unique checks");
+        if (status != DBStatus::OK) return status;
     }
     std::vector<std::filesystem::path> plannedFiles;
     if (!undo) {
@@ -24441,7 +24532,9 @@ DBStatus StorageEngine::truncateTable(const std::string& dbname,
 
     // SQL defaults to CONTINUE IDENTITY. DdlExecutor invokes
     // resetSequence() separately only for an explicit RESTART IDENTITY.
-    return DBStatus::OK;
+    return editQueuedChecks(context, queuedUnique, [](auto& events, const auto& matches) {
+        events.erase(std::remove_if(events.begin(), events.end(), matches), events.end());
+    });
 }
 
 void StorageEngine::bufferLogicalTruncate(const std::string& dbname,
@@ -26101,7 +26194,14 @@ DBStatus StorageEngine::alterTableRenameColumn(const std::string& dbname,
         }
     }
 
-    return DBStatus::OK;
+    return editQueuedChecks(transactionContext(), [&](const auto& event) {
+        return event.kind == DeferredCheck::Kind::Unique && event.dbname == dbname &&
+            event.tablename == tablename && event.uniqueCol == oldName;
+    }, [&](auto& events, const auto& matches) {
+        for (auto& event : events) {
+            if (matches(event)) event.uniqueCol = newName;
+        }
+    });
 }
 
 DBStatus StorageEngine::alterTableRenameTable(const std::string& dbname,
@@ -26628,8 +26728,10 @@ DBStatus StorageEngine::alterTableRenameTable(const std::string& dbname,
     }
 
     if (!tableListPersisted) return DBStatus::IO_ERROR;
-    return editQueuedForeignKeys(transactionContext(), [&](const auto& event) {
-        return event.dbname == dbname && (event.tablename == oldName || event.refTable == oldName);
+    return editQueuedChecks(transactionContext(), [&](const auto& event) {
+        return event.dbname == dbname &&
+            ((event.isForeignKey() && (event.tablename == oldName || event.refTable == oldName)) ||
+             (event.kind == DeferredCheck::Kind::Unique && event.tablename == oldName));
     }, [&](auto& events, const auto& matches) {
         for (auto& event : events) {
             if (!matches(event)) continue;
@@ -28125,6 +28227,12 @@ DBStatus StorageEngine::alterTableDropConstraint(const std::string& dbname,
     TableSchema tbl = getTableSchema(dbname, tablename);
     bool found = false;
     bool droppedPrimaryKey = false;
+    bool droppedUnique = false;
+    auto& context = transactionContext();
+    const auto queuedUnique = [&](const DeferredCheck& event) {
+        return event.kind == DeferredCheck::Kind::Unique && event.dbname == dbname &&
+            event.tablename == tablename && event.constraintName == name;
+    };
 
     // Search CHECK constraints
     for (size_t i = 0; i < tbl.len(); ++i) {
@@ -28155,9 +28263,20 @@ DBStatus StorageEngine::alterTableDropConstraint(const std::string& dbname,
     if (!found) {
         for (size_t i = 0; i < tbl.uniqueConstraintNames.size(); ++i) {
             if (tbl.uniqueConstraintNames[i] == name) {
+                const auto pending = context.deferredChecks.find(context.currentTxnId);
+                if (pending != context.deferredChecks.end()) {
+                    const auto status = validateDeferredChecks(pending->second, queuedUnique);
+                    if (status != DBStatus::OK) {
+                        lockManager_.unlock(tablename);
+                        if (status == DBStatus::UNIQUE_VIOLATION)
+                            throw DbError("55006", "cannot drop a constraint with unresolved unique checks");
+                        return status;
+                    }
+                }
                 tbl.uniqueConstraints.erase(tbl.uniqueConstraints.begin() + i);
                 tbl.uniqueConstraintNames.erase(tbl.uniqueConstraintNames.begin() + i);
                 found = true;
+                droppedUnique = true;
                 break;
             }
         }
@@ -28221,6 +28340,11 @@ DBStatus StorageEngine::alterTableDropConstraint(const std::string& dbname,
     }
     invalidateCatalogSchema(dbname, tablename);
     lockManager_.unlock(tablename);
+    if (droppedUnique) {
+        return editQueuedChecks(context, queuedUnique, [](auto& events, const auto& matches) {
+            events.erase(std::remove_if(events.begin(), events.end(), matches), events.end());
+        });
+    }
     return DBStatus::OK;
 }
 
@@ -28271,10 +28395,12 @@ DBStatus StorageEngine::alterTableRenameConstraint(const std::string& dbname,
             found = true;
         }
     }
+    bool renamedUnique = false;
     for (size_t i = 0; i < tbl.uniqueConstraintNames.size() && !found; ++i) {
         if (tbl.uniqueConstraintNames[i] == oldName) {
             tbl.uniqueConstraintNames[i] = newName;
             found = true;
+            renamedUnique = true;
         }
     }
     bool renamedForeignKey = false;
@@ -28320,10 +28446,12 @@ DBStatus StorageEngine::alterTableRenameConstraint(const std::string& dbname,
     }
     invalidateCatalogSchema(dbname, tablename);
     lockManager_.unlock(tablename);
-    if (!renamedForeignKey) return DBStatus::OK;
+    if (!renamedForeignKey && !renamedUnique) return DBStatus::OK;
     auto& context = transactionContext();
-    const auto status = editQueuedForeignKeys(context, [&](const auto& event) {
-        return event.dbname == dbname && event.tablename == tablename && event.constraintName == oldName;
+    const auto status = editQueuedChecks(context, [&](const auto& event) {
+        return event.dbname == dbname && event.tablename == tablename && event.constraintName == oldName &&
+            ((renamedForeignKey && event.isForeignKey()) ||
+             (renamedUnique && event.kind == DeferredCheck::Kind::Unique));
     }, [&](auto& events, const auto& matches) {
         for (auto& event : events) {
             if (matches(event)) event.constraintName = newName;
@@ -32911,7 +33039,20 @@ DBStatus StorageEngine::insertInternal(
         size_t fkIndex;
         std::vector<std::string> values;
     };
-    std::vector<size_t> deferredUniqueCols;
+    std::vector<DeferredCheck> deferredUniqueChecks;
+    const auto scheduleUnique = [&](const std::string& name, size_t column) {
+        if (!context.inTransaction || context.txnDB != dbname) return false;
+        const auto timing = declaredConstraintTiming(tbl, name);
+        if (!timing || (!context.readView.commandIdVisibility && !isConstraintDeferred(name, *timing))) return false;
+        DeferredCheck check;
+        check.kind = DeferredCheck::Kind::Unique;
+        check.dbname = dbname;
+        check.tablename = tablename;
+        check.constraintName = name;
+        check.uniqueCol = tbl.cols[column].dataName;
+        deferredUniqueChecks.push_back(std::move(check));
+        return true;
+    };
     std::vector<DeferredFkEntry> deferredFkEntries;
 
     // Apply DEFAULT values
@@ -33045,27 +33186,8 @@ DBStatus StorageEngine::insertInternal(
             const std::string candidateKey =
                 canonicalColumnKeyValue(col, value->second);
             const std::string& candidateValue = value->second;
-            std::string constraintName =
-                tablename + "_" + col.dataName + "_key";
-            for (size_t uniqueIndex = 0;
-                 uniqueIndex < tbl.uniqueConstraints.size(); ++uniqueIndex) {
-                const auto& columns = tbl.uniqueConstraints[uniqueIndex];
-                if (std::find(columns.begin(), columns.end(), i) ==
-                    columns.end()) {
-                    continue;
-                }
-                if (uniqueIndex < tbl.uniqueConstraintNames.size() &&
-                    !tbl.uniqueConstraintNames[uniqueIndex].empty()) {
-                    constraintName = tbl.uniqueConstraintNames[uniqueIndex];
-                }
-                break;
-            }
-            if (transactionContext().inTransaction &&
-                isConstraintCurrentlyDeferred(
-                    dbname, tablename, constraintName)) {
-                deferredUniqueCols.push_back(i);
-                continue;
-            }
+            const std::string constraintName = tablename + "_" + col.dataName + "_key";
+            if (scheduleUnique(constraintName, i)) continue;
 
             bool duplicate = false;
             BPTree* index = getSecondaryIndex(
@@ -33115,14 +33237,6 @@ DBStatus StorageEngine::insertInternal(
                 constraintName = tablename + "_" +
                     tbl.cols[columns.front()].dataName + "_key";
             }
-            if (columns.size() == 1 &&
-                transactionContext().inTransaction &&
-                isConstraintCurrentlyDeferred(
-                    dbname, tablename, constraintName)) {
-                deferredUniqueCols.push_back(columns.front());
-                continue;
-            }
-
             std::vector<std::string> compositeKey;
             bool containsNull = false;
             for (const size_t columnIndex : columns) {
@@ -33137,7 +33251,7 @@ DBStatus StorageEngine::insertInternal(
                 }
                 compositeKey.push_back(value->second);
             }
-            if (containsNull) continue;
+            if (containsNull || scheduleUnique(constraintName, columns.front())) continue;
 
             bool duplicate = false;
             if (!forEachRow(
@@ -34551,41 +34665,11 @@ DBStatus StorageEngine::insertInternal(
                 .push_back(std::move(check));
         }
     }
-    // Queue deferred UNIQUE violations for commit-time validation. The queued
-    // row is excluded via exceptRid; any OTHER row still holding the same
-    // value at commit fails the transaction.
-    if (transactionContext().inTransaction && !deferredUniqueCols.empty()) {
-        for (size_t ci : deferredUniqueCols) {
-            auto vit = actualValues.find(tbl.cols[ci].dataName);
-            if (vit == actualValues.end() ||
-                actualNullColumns.count(tbl.cols[ci].dataName) != 0) {
-                continue;
-            }
-            std::string cname = tablename + "_" + tbl.cols[ci].dataName + "_key";
-            for (size_t ui = 0; ui < tbl.uniqueConstraints.size(); ++ui) {
-                for (size_t uj = 0; uj < tbl.uniqueConstraints[ui].size(); ++uj) {
-                    if (tbl.uniqueConstraints[ui][uj] == ci) {
-                        if (ui < tbl.uniqueConstraintNames.size()
-                            && !tbl.uniqueConstraintNames[ui].empty()) {
-                            cname = tbl.uniqueConstraintNames[ui];
-                        }
-                        break;
-                    }
-                }
-            }
-            DeferredCheck check;
-            check.kind = DeferredCheck::Kind::Unique;
-            check.dbname = dbname;
-            check.tablename = tablename;
+    if (!deferredUniqueChecks.empty()) {
+        auto& checks = transactionContext().deferredChecks[transactionContext().currentTxnId];
+        for (auto& check : deferredUniqueChecks) {
             check.rid = rid;
-            check.constraintName = cname;
-            check.colIdx = ci;
-            check.uniqueCol = tbl.cols[ci].dataName;
-            check.payloadValue = vit->second;
-            check.exceptRid = rid;
-            transactionContext()
-                .deferredChecks[transactionContext().currentTxnId]
-                .push_back(std::move(check));
+            checks.push_back(std::move(check));
         }
     }
     // Queue deferred FK existence checks after the row has a stable RID.
@@ -39453,6 +39537,7 @@ DBStatus StorageEngine::updateInternal(
     std::map<std::vector<size_t>,
              std::vector<std::pair<int64_t, std::vector<std::string>>>>
         statementImmediateUniqueKeys;
+    std::vector<bool> uniqueScanNulls(tbl.len());
     std::vector<bool> oldVirtualNulls(tbl.len());
     for (int64_t rid : matchIds) {
         std::string row;
@@ -40454,20 +40539,16 @@ DBStatus StorageEngine::updateInternal(
             }
             if (!keyChanged) return DBStatus::OK;
 
-            if (columns.size() == 1 &&
-                transactionContext().inTransaction &&
-                isConstraintCurrentlyDeferred(
-                    dbname, tablename, constraintName)) {
+            const auto timing = declaredConstraintTiming(tbl, constraintName);
+            if (context.inTransaction && context.txnDB == dbname && timing &&
+                (context.readView.commandIdVisibility || isConstraintDeferred(constraintName, *timing))) {
                 DeferredCheck check;
                 check.kind = DeferredCheck::Kind::Unique;
                 check.dbname = dbname;
                 check.tablename = tablename;
                 check.rid = rid;
                 check.constraintName = constraintName;
-                check.colIdx = columns.front();
                 check.uniqueCol = tbl.cols[columns.front()].dataName;
-                check.payloadValue = newValues.front();
-                check.exceptRid = rid;
                 pendingDeferredUniqueChecks.push_back(std::move(check));
                 return DBStatus::OK;
             }
@@ -40488,20 +40569,16 @@ DBStatus StorageEngine::updateInternal(
                 dbname, tablename,
                 [&](uint32_t otherPage, uint16_t otherSlot,
                     const char* data, size_t length) {
-                    if (duplicate ||
-                        encodeRid(otherPage, otherSlot) == rid) {
-                        return;
-                    }
+                    const auto otherRid = encodeRid(otherPage, otherSlot);
+                    if (duplicate || otherRid == rid) return;
+                    const ScannedNullRowBinding binding(tbl, uniqueScanNulls, data, length);
                     const std::string otherRow(data, length);
                     for (size_t valueIndex = 0;
                          valueIndex < columns.size(); ++valueIndex) {
                         const size_t columnIndex = columns[valueIndex];
-                        const int64_t otherRid =
-                            encodeRid(otherPage, otherSlot);
-                        if (tbl.cols[columnIndex].isNull &&
-                            dbms::detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, otherRid, columnIndex)) {
-                            return;
-                        }
+                        const bool isNull = binding.active() ? uniqueScanNulls[columnIndex] :
+                            detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, otherRid, columnIndex);
+                        if (isNull) return;
                         if (!constraintColumnValuesEqual(
                                 tbl.cols[columnIndex],
                                 extractColumnValue(
@@ -61658,21 +61735,32 @@ bool StorageEngine::advanceSqlCommandCounter() {
 }
 
 DBStatus StorageEngine::validateImmediateForeignKeyChecks() {
+    // The statement boundary also owns rechecks for deferrable UNIQUE keys
+    // whose current mode is immediate.
     auto& context = transactionContext();
     if (!context.inTransaction) return DBStatus::OK;
     auto queued = context.deferredChecks.find(context.currentTxnId);
     if (queued == context.deferredChecks.end()) return DBStatus::OK;
     std::map<std::tuple<std::string, std::string, std::string>, bool> immediateModes;
     const auto immediate = [&](const DeferredCheck& check) {
-        if (!check.isForeignKey()) return false;
+        if (!check.isForeignKey() && check.kind != DeferredCheck::Kind::Unique) return false;
         const auto [mode, inserted] = immediateModes.try_emplace(
             {check.dbname, check.tablename, check.constraintName}, false);
         if (inserted)
             mode->second = !isConstraintCurrentlyDeferred(check.dbname, check.tablename, check.constraintName);
         return mode->second;
     };
-    for (const auto& check : queued->second) {
+    const auto& events = queued->second;
+    for (size_t i = 0; i < events.size();) {
+        const auto& check = events[i++];
         if (!immediate(check)) continue;
+        if (check.kind == DeferredCheck::Kind::Unique) {
+            const auto* last = deferredUniqueGroupEnd(events, check, i);
+            const auto status = validateDeferredUniqueKeys(*this, &check, last,
+                [&] { return foreignKeyReadView(); });
+            if (status != DBStatus::OK) return status;
+            continue;
+        }
         // Preserve logarithmic PK lookup for ordinary self hierarchies. The
         // checked index read, MVCC heap recheck and complete logical key
         // comparison cannot accept an invisible or merely prefix-equal row.

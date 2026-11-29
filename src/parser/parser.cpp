@@ -9296,6 +9296,19 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                         stmt->constraints.push_back(std::move(constraint));
                         col.isNull = false;
                         pos += 4;
+                    } else if (ckw == "constraint" && pos + 2 < tokens.size() &&
+                               toLower(tokens[pos + 2]) == "unique") {
+                        TableConstraint constraint;
+                        constraint.name = parseRoutineIdentifier(tokens[pos + 1]);
+                        constraint.type = "UNIQUE";
+                        constraint.columns.push_back(col.name);
+                        pos += 3;
+                        parseConstraintDeferrability(tokens, pos, constraint);
+                        if (constraint.deferrable) {
+                            stmt->constraints.push_back(std::move(constraint));
+                        } else {
+                            col.isUnique = true;
+                        }
                     } else if (ckw == "not" && pos + 1 < tokens.size() && toLower(tokens[pos + 1]) == "null") {
                         col.isNull = false;
                         col.constraints.push_back("NOT NULL");
@@ -9311,7 +9324,15 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                         col.isNull = false;
                     } else if (ckw == "unique") {
                         ++pos;
-                        col.isUnique = true;
+                        TableConstraint constraint;
+                        parseConstraintDeferrability(tokens, pos, constraint);
+                        if (constraint.deferrable) {
+                            constraint.type = "UNIQUE";
+                            constraint.columns.push_back(col.name);
+                            stmt->constraints.push_back(std::move(constraint));
+                        } else {
+                            col.isUnique = true;
+                        }
                     } else if (ckw == "auto_increment") {
                         ++pos;
                         col.isAutoIncrementExtension = true;
