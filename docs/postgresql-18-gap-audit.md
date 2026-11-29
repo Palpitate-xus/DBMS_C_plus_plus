@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 按自定义的状态顺序排序
+
+普通查询和 `UNION ALL` 可以复用每个状态在类型声明中的位置。`DISTINCT` 能区分空标签与 NULL。排序（QRY-10）、集合查询（QRY-06）和枚举（TYPE-08）继续列为部分实现。分组后排序、显式排序运算符和两种错误的报告时机仍有差异。[SQL 示例](MANUAL.md#sort-order-status) · [测试结果](test-report.md#sort-order-status-20261129) · [性能报告](performance-report-2026-10-30.md#sort-order-status-cost-20261129)
+
 ## 2026-11-29 · 接收单个枚举参数
 
 客户端可以用文本和二进制传入订单状态。两次传入相同类型时，数据库可以在同一条绑定消息中复用类型信息。用户类型的协议输入输出（PROTO-05）、枚举（TYPE-08）和域（TYPE-19）继续列为部分实现。自定义约束的检查时机和事务内给在用标签改名仍有差异。[验证范围](test-report.md#send-order-status-20261129) · [性能对照](performance-report-2026-10-30.md#send-order-status-cost-20261129)

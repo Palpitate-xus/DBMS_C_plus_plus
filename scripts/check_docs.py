@@ -83,6 +83,33 @@ def check_links(root, files):
     return checked, missing
 
 
+def check_update_cards(root):
+    problems = []
+    titles_by_file = []
+    for name in ("README.md", "CHANGELOG.md"):
+        text = (root / name).read_text()
+        if name == "README.md":
+            section = re.search(r"^## 最近更新[ \t]*$(.*?)(?=^## |\Z)", text, re.M | re.S)
+            if section:
+                text = section.group(1)
+        cards = re.findall(r"<details\b([^>]*)>(.*?)</details\s*>", text, re.I | re.S)
+        if len(cards) != 3:
+            problems.append(f"{name}: expected the three latest updates, found {len(cards)}")
+        titles = []
+        for attrs, body in cards:
+            if re.search(r"(?:^|\s)open(?:\s|=|$)", attrs, re.I):
+                problems.append(f"{name}: update cards must start collapsed")
+            summary = re.search(r"<summary\b[^>]*>(.*?)</summary\s*>", body, re.I | re.S)
+            title = summary.group(1).strip() if summary else ""
+            if not title:
+                problems.append(f"{name}: update card has no title")
+            titles.append(title)
+        titles_by_file.append(titles)
+    if titles_by_file[0] != titles_by_file[1]:
+        problems.append("README.md and CHANGELOG.md have different recent updates or ordering")
+    return problems
+
+
 def update_inventory(root, files):
     path = root / "docs/documentation-inventory.md"
     text = path.read_text()
@@ -115,6 +142,7 @@ def audit(root):
     rows = re.findall(r"^\|\s*\[([^\]]+\.md)\]\([^)]+\)\s*\|", table, re.M)
     return {"markdown_count": len(files), "categories": dict(Counter(map(category, files))),
             "local_file_links_checked": checked, "missing_local_file_links": missing,
+            "recent_update_problems": check_update_cards(root),
             "empty_documents": empty, "identical_document_groups": [g for g in groups.values() if len(g) > 1],
             "inventory_missing": sorted(set(files) - set(rows)),
             "inventory_stale": sorted(set(rows) - set(files)),
@@ -133,7 +161,7 @@ def main():
     if args.json:
         args.json.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     print(f"Markdown: {result['markdown_count']}; local file links: {result['local_file_links_checked']}")
-    failures = ["missing_local_file_links", "empty_documents", "identical_document_groups",
+    failures = ["recent_update_problems", "missing_local_file_links", "empty_documents", "identical_document_groups",
                 "inventory_missing", "inventory_stale", "inventory_duplicate_rows"]
     for name in failures:
         if result[name]:

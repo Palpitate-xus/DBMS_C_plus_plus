@@ -15,7 +15,7 @@
 - [SQL 命令参考](commandsList.md)
 - [解析器](../src/parser/README.md)、[执行器](../src/executor/README.md)、[系统目录](../src/catalog/README.md)、[复制模块](../src/replication/README.md)
 - 首页和更新日志各保留最近三条，默认折叠。标题写清用户能看到的变化，更早的条目连同原链接一起归档。[最近更新](../CHANGELOG.md) · [历史发布记录](archive/CHANGELOG.md)
-- 运行 `python3 scripts/check_docs.py` 检查文档。新增、移动或删除文档后，加上 `--update-inventory` 更新[文档清单](documentation-inventory.md)。
+- 运行 `python3 scripts/check_docs.py` 可以检查本地文件链接，以及首页和更新日志的三条标题是否一致、卡片是否默认折叠。新增、移动或删除文档后，加上 `--update-inventory` 更新[文档清单](documentation-inventory.md)。
 
 ## 许可证与致谢
 

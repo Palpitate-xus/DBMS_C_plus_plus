@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 自定义订单状态的排序
+
+PostgreSQL 按创建枚举时给出的顺序比较标签。18.6 源码对满足排序条件的内部编号直接比较，其他情况通过类型缓存查次序。DuckDB 也用字典中的整数表示枚举。SQLite 的 TEXT 列默认使用 BINARY 排序，本机 SQLite 3.51.1 对五个标签得到空串、`10`、`2`、`alpha`、`zeta`。[PostgreSQL 枚举](https://www.postgresql.org/docs/18/datatype-enum.html) · [PostgreSQL 18.6 枚举比较源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/enum.c) · [DuckDB 枚举](https://duckdb.org/docs/stable/sql/data_types/enum.html) · [SQLite 排序规则](https://sqlite.org/datatype3.html#collating_sequences)
+
+本库在一次排序中为每种状态查好位置，再用这些位置比较各行。两个模式即使有同名的状态类型，也分别遵循各自的定义。192 笔订单的磁盘测试中，按视图中的状态排序从 367–414 毫秒降至 11–16 毫秒，PostgreSQL 18.6 约为 1.7 毫秒。[SQL 示例](MANUAL.md#sort-order-status) · [测试结果](test-report.md#sort-order-status-20261129) · [性能报告](performance-report-2026-10-30.md#sort-order-status-cost-20261129)
+
 ## 2026-11-29 · 客户端怎样发送订单状态
 
 PostgreSQL 18.6 的枚举二进制输入函数读取标签字节，再按枚举类型和完整标签查找。区分大小写，也保留空格。DuckDB 的 C 接口还允许用该枚举字典中的位置构造一个值。SQLite 3.51.1 的参数接口区分文本、字节串和 NULL，在本机绑定“已发货”、空字符串、三个字节和空值后，`typeof(?)` 分别返回 `text`、`text`、`blob`、`null`。本库的 PostgreSQL 客户端入口现在按 PostgreSQL 的标签规则接收单个状态。[PostgreSQL 18.6 枚举输入源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/enum.c) · [PostgreSQL 枚举文档](https://www.postgresql.org/docs/18/datatype-enum.html) · [DuckDB C 接口](https://duckdb.org/docs/lts/clients/c/api#duckdb_create_enum_value) · [SQLite 参数接口](https://www.sqlite.org/c3ref/bind_blob.html)

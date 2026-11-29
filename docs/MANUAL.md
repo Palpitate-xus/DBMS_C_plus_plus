@@ -1905,6 +1905,21 @@ VALUES ((SELECT sum(quantity) FROM stock));
 
 <a id="set-collation"></a>
 
+<a id="sort-order-status"></a>
+### 按发货流程列出订单
+
+先按业务顺序定义状态。执行下面的查询时，数据库会依次列出待发货、已发货和已签收的订单。同一状态内按订单号排序，尚未填写状态的订单放在最后。
+
+```sql
+CREATE SCHEMA shipping_demo;
+CREATE TYPE shipping_demo.stage AS ENUM ('待发货', '已发货', '已签收');
+CREATE TABLE shipping_demo.parcels (id integer PRIMARY KEY, stage shipping_demo.stage);
+INSERT INTO shipping_demo.parcels VALUES (1, '已签收'), (2, NULL), (3, '待发货'), (4, '已发货');
+SELECT id, stage FROM shipping_demo.parcels ORDER BY stage NULLS LAST, id;
+```
+
+返回的订单号依次是 3、4、1、2。需要按文字排列时，可以在最后一行改用 `ORDER BY stage::text COLLATE "C", id`。按状态分组统计后再排序仍有已知差异。[测试结果](test-report.md#sort-order-status-20261129)
+
 ### 指定合并结果的文字排序规则
 
 下面用 `"C"` 按字节排列合并后的名称，先返回 `A`，再返回 `z`。
