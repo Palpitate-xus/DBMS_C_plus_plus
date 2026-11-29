@@ -4,6 +4,10 @@
 
 `a83ea858` 在四类冲突目标上未返回 PostgreSQL 用于重复更新的 `21000`。两连接对照还复现了等待后读取旧行、冲突编号释放后无法重试的差距。`DML-01` 和 `CONS-01` 保持部分实现。[复现 SQL 与对照结果](test-report.md#upsert-repeated-update-baseline)
 
+## 2026-11-29 · 同一个预备事务只有一个最终决定
+
+预备、提交和回滚在同一个编号上使用同一把保护锁。状态文件和咨询锁都在释放编号前处理。`TXN-05` 仍为部分实现，同表不同编号的同时终结、所有者与所属数据库检查、分区写入仍需继续验证或实现。[并发与恢复](test-report.md#prepared-name-decisions) · [性能对照](performance-report-2026-10-30.md#prepared-name-decision-cost)
+
 ## 2026-11-29 · 检查整数是否重复和返回整数最值
 
 普通表检查单列有符号整数是否唯一时，可直接比较已经存储的整数。读回刚保存的最小 `bigint` 时，按实际的空值标记解释该值。相关 `DML-01`、`CONS-01`、`TYPE-01` 保持部分实现。[测试与恢复](test-report.md#signed-integer-unique-tests) · [写入耗时](performance-report-2026-10-30.md#signed-integer-unique-cost)

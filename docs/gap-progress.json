@@ -2,6 +2,29 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-11-29 Serialize prepared transaction decisions for a single global name",
+      "gap_ids": [
+        "TXN-05"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/commands/TableManage.cpp",
+        "src/main.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/advisory_lock_e2e_test.py",
+        "tests/on_conflict_constraint_protocol_e2e_test.py",
+        "tests/postgres_protocol_test.py"
+      ],
+      "verification": [
+        "One successful terminal command for each of 120 four-connection races.",
+        "Duplicate names, stale completion, crash retry and advisory lock ownership checked.",
+        "Different prepared transactions sharing one table, ownership rules and the first native prepare in an empty working directory remain open."
+      ]
+    },
+    {
       "issue": "2026-11-29 Compare stored signed integer keys during writes and preserve the minimum bigint",
       "gap_ids": [
         "DML-01",

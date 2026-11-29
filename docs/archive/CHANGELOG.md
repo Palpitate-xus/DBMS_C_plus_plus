@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 导入时可以跳过重复编号
+
+选择跳过重复编号后，如果有人正在保存同一编号，导入会先等对方完成。对方保存成功就跳过这条，对方撤销就照常导入。
+
+[使用例子](../MANUAL.md#skip-duplicate-work-order-codes) · [测试结果](../test-report.md#targeted-conflict-ignore-tests) · [性能报告](../performance-report-2026-10-30.md#targeted-conflict-ignore-cost)
+
 ## 2026-11-29 · 两张工单同时填同一个编号，只能保存一张
 
 如果工单编号不能重复，甲给一张工单填了 30，还没确认保存，乙也给另一张工单填了 30，数据库会让乙先等。甲确认保存，乙就会收到重复编号提示。甲撤销，乙就能用 30。

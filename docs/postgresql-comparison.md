@@ -7,6 +7,10 @@
 
 PostgreSQL 18.6 把每个输入与当前冲突行对应。如果一条插入语句要再次影响已经写过的行，就返回 `21000`。SQLite 按输入行分别处理冲突，用 3.51.1 重跑同一个用例时，两次更新都执行，数量最终为 9。DuckDB 1.4 也提供 `ON CONFLICT DO UPDATE`。本库的兼容性对照以 PostgreSQL 的规则为准。[PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c) · [SQLite 冲突处理](https://www.sqlite.org/lang_upsert.html) · [DuckDB 写入语句](https://duckdb.org/docs/1.4/sql/statements/insert) · [对照用例](test-report.md#upsert-repeated-update-baseline)
 
+## 2026-11-29 · 提交和回滚竞争同一个事务编号
+
+PostgreSQL 18.6 在共享事务表里把一个编号标记为正在处理。本库使用数据目录内同一文件的字节范围锁，使同一个编号的预备和最终决定互斥，也让普通存储调用遵守同一规则。[PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/twophase.c) · [本库验证](test-report.md#prepared-name-decisions)
+
 ## 2026-11-29 · 直接比较已经存储的整数
 
 PostgreSQL 18.6 的 B 树直接比较 `bigint` 值。SQLite 3.51.0 对满足行布局条件的整数键走专门的比较函数。DuckDB 1.4 通过 ART 索引检查唯一性。本库在受测的单列有符号整数唯一约束上直接比较页中的数值。[PostgreSQL 比较函数](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtcompare.c) · [SQLite 比较函数](https://github.com/sqlite/sqlite/blob/version-3.51.0/src/vdbeaux.c) · [DuckDB 索引](https://duckdb.org/docs/1.4/sql/indexes) · [本库测试](test-report.md#signed-integer-unique-tests)
