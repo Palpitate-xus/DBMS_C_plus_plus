@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 接收单个枚举参数
+
+客户端可以用文本和二进制传入订单状态。两次传入相同类型时，数据库可以在同一条绑定消息中复用类型信息。用户类型的协议输入输出（PROTO-05）、枚举（TYPE-08）和域（TYPE-19）继续列为部分实现。自定义约束的检查时机和事务内给在用标签改名仍有差异。[验证范围](test-report.md#send-order-status-20261129) · [性能对照](performance-report-2026-10-30.md#send-order-status-cost-20261129)
+
 ## 2026-11-29 · 从实际状态和计划状态中选择
 
 `CASE` 和 `COALESCE` 可以保留同一标量域的类型，也能在域和它的基础枚举之间选择共同类型。客户端用二进制发送枚举参数时仍有差异。表达式类型选择（SQL-07）和域（TYPE-19）继续列为部分实现。[测试结果和余下差异](test-report.md#fallback-order-status-20261129) · [性能对照](performance-report-2026-10-30.md#fallback-order-status-cost-20261129)

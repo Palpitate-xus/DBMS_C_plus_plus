@@ -3086,6 +3086,34 @@ ALTER ROLE bob RENAME TO robert;
 
 ## 13. 存储过程与函数
 
+<a id="send-order-status"></a>
+### 用 PostgreSQL 客户端发送发货状态
+
+下面的状态允许空字符串和“已发货”。客户端即使用二进制格式，也直接发送标签的 UTF-8 字节。类型编号可以从当前数据库查出。
+
+```sql
+CREATE SCHEMA shop;
+CREATE TYPE shop.stage AS ENUM ('', '已发货');
+CREATE TABLE shipments (stage shop.stage);
+SELECT 'shop.stage'::regtype::oid;
+```
+
+C 客户端使用 `libpq` 时，下面的函数接收已连接的 `PGconn *`、上一步查出的类型编号和状态。调用方检查返回结果是否为 `PGRES_COMMAND_OK`，读完后调用 `PQclear`。
+
+```c
+#include <libpq-fe.h>
+#include <string.h>
+
+static PGresult *insert_status(PGconn *db, Oid type_oid, const char *status) {
+    int length = status ? (int)strlen(status) : 0;
+    int binary = 1;
+    return PQexecParams(db, "INSERT INTO shipments (stage) VALUES ($1)",
+                        1, &type_oid, &status, &length, &binary, 0);
+}
+```
+
+传入 `"已发货"` 会写入该状态。传入 `""` 会写入已声明的空标签，传入空指针才会写入 SQL 的 `NULL`。如果传入没有声明的“已退货”，会收到 `22P02`。[客户端测试](test-report.md#send-order-status-20261129)
+
 <a id="fallback-order-status"></a>
 ### 没有实际发货状态时，显示计划状态
 

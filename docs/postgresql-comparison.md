@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 客户端怎样发送订单状态
+
+PostgreSQL 18.6 的枚举二进制输入函数读取标签字节，再按枚举类型和完整标签查找。区分大小写，也保留空格。DuckDB 的 C 接口还允许用该枚举字典中的位置构造一个值。SQLite 3.51.1 的参数接口区分文本、字节串和 NULL，在本机绑定“已发货”、空字符串、三个字节和空值后，`typeof(?)` 分别返回 `text`、`text`、`blob`、`null`。本库的 PostgreSQL 客户端入口现在按 PostgreSQL 的标签规则接收单个状态。[PostgreSQL 18.6 枚举输入源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/enum.c) · [PostgreSQL 枚举文档](https://www.postgresql.org/docs/18/datatype-enum.html) · [DuckDB C 接口](https://duckdb.org/docs/lts/clients/c/api#duckdb_create_enum_value) · [SQLite 参数接口](https://www.sqlite.org/c3ref/bind_blob.html)
+
 ## 2026-11-29 · 从两列中取第一个有值的状态
 
 PostgreSQL 在读表之前确定 `COALESCE` 的结果类型。若所有候选值都是同一个域，就保留这个域。混合域和基础类型时，按基础类型选择。执行时遇到第一个非空值就可以停止。SQLite 3.51.1 也取第一个非空值，但 `typeof(coalesce(NULL,7))` 返回 `integer`，`typeof(coalesce('已发货',7))` 返回 `text`。空字符串也算有值。DuckDB 同样逐行取第一个非空值，所有候选值为空时返回 `NULL`。[DuckDB 的空值处理](https://duckdb.org/docs/lts/sql/data_types/nulls) · [PostgreSQL 类型选择规则](https://www.postgresql.org/docs/18/typeconv-union-case.html) · [PostgreSQL 条件表达式](https://www.postgresql.org/docs/18/functions-conditional.html#FUNCTIONS-COALESCE-NVL-IFNULL) · [SQLite 内置函数](https://www.sqlite.org/lang_corefunc.html#coalesce) · [订单示例](MANUAL.md#fallback-order-status)
