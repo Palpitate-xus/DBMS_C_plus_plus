@@ -970,7 +970,7 @@ ABS/LENGTH/UPPER/LOWER也按实际callback拥有签名；C++ registerFunction同
 <a id="network-address-text"></a>
 ### 把 IP 地址写成文字
 
-直接查看一个主机地址时，结果可以省略末尾的前缀长度。转换成文字后，IPv4 主机地址会带上 `/32`，IPv6 主机地址会带上 `/128`。如果原来指定了其他前缀长度，转换后会保留它。
+直接查看一个主机地址时，结果可以省略末尾的前缀长度。转换成文字后，IPv4 主机地址会带上 `/32`，IPv6 主机地址会带上 `/128`。如果原来指定了其他前缀长度，转换后会保留它。 在本项目中请用 `address::text` 或 `CAST(address AS text)`。PostgreSQL 也接受 `text(address)`，当前版本在默认配置下会提示找不到这个函数。
 
 ```sql
 CREATE TABLE access_log (id integer PRIMARY KEY, address inet);
