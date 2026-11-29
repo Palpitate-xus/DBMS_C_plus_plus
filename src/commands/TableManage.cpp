@@ -64833,6 +64833,46 @@ enum class PreparedTerminalState {
     Corrupt
 };
 
+static std::optional<PreparedTerminalState> preparedDecisionFromWalTail(
+    const WALManager& wal, uint64_t xid) {
+    const Lsn end = wal.currentWriteLsn();
+    const auto timeline = wal.timelineId();
+    const auto last = wal.lastRecordPosition();
+    if (!last || *last >= end) return std::nullopt;
+    const Lsn first = wal.earliestAvailableLsn();
+    Lsn next = end;
+    Lsn current = *last;
+    auto state = PreparedTerminalState::InDoubt;
+    while (current >= first) {
+        const auto record = wal.ReadRecord(current);
+        if (!record || record->header.xl_tot_len != next - current)
+            return std::nullopt;
+        if (record->rmid() == RM_XACT_ID && record->header.xl_xid == xid) {
+            const auto kind = record->info();
+            if (kind == XLOG_XACT_PREPARE || kind == XLOG_XACT_COMMIT || kind == XLOG_XACT_ABORT) {
+                uint64_t recordedXid = 0;
+                if (!decodeXactWalRecord(*record, recordedXid)) return PreparedTerminalState::Corrupt;
+                if (kind == XLOG_XACT_PREPARE) {
+                    // A validated PREPARE for this xid is the lower bound
+                    // for its terminal records. Earlier transactions need
+                    // no decoding for this decision.
+                    if (wal.currentWriteLsn() != end || wal.timelineId() != timeline) return std::nullopt;
+                    return state;
+                }
+                if (state != PreparedTerminalState::InDoubt) return PreparedTerminalState::Corrupt;
+                state = kind == XLOG_XACT_COMMIT ? PreparedTerminalState::Committed
+                                                : PreparedTerminalState::Aborted;
+            }
+        }
+        if (current == first || record->header.xl_prev >= current) break;
+        next = current;
+        current = record->header.xl_prev;
+    }
+    // Recycle, corruption or a moving tail can invalidate this view. Use
+    // the older chronological scan whenever PREPARE could not be confirmed.
+    return std::nullopt;
+}
+
 static PreparedTerminalState preparedTerminalState(
     const StorageEngine& engine, const std::string& dbname, uint64_t xid) {
     if (CommitLog* clog = engine.getCommitLog(dbname); clog) {
@@ -64850,10 +64890,14 @@ static PreparedTerminalState preparedTerminalState(
     // not mistaken for an in-doubt transaction in that window.
     WALManager* wal = engine.getWAL(dbname);
     if (!wal) return PreparedTerminalState::InDoubt;
+    if (&engine == &::g_engine && !dataDirectory().empty()) {
+        if (const auto state = preparedDecisionFromWalTail(*wal, xid)) return *state;
+    }
     PreparedTerminalState result = PreparedTerminalState::InDoubt;
     for (Lsn lsn = wal->earliestAvailableLsn();;) {
-        const auto record = wal->ReadRecord(lsn);
-        if (!record || record->header.xl_tot_len == 0) break;
+        std::optional<XLogRecord> record;
+        if (!readWalRecord(*wal, lsn, record)) return PreparedTerminalState::Corrupt;
+        if (!record) break;
         if (record->rmid() == RM_XACT_ID &&
             (record->info() == XLOG_XACT_COMMIT ||
              record->info() == XLOG_XACT_ABORT)) {

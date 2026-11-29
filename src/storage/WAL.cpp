@@ -1813,6 +1813,12 @@ bool WALManager::XLogFlush(Lsn targetLsn) {
     return true;
 }
 
+std::optional<Lsn> WALManager::lastRecordPosition() const {
+    std::lock_guard<std::mutex> lock(*dirMutex_);
+    if (!open_ || !hasLastRecord_) return std::nullopt;
+    return lastRecordLsn_;
+}
+
 std::optional<XLogRecord> WALManager::ReadRecord(Lsn lsn) const {
     if (!open_) return std::nullopt;
     auto record = readRecordPayload(lsn, currentWriteLsn(), [&](Lsn offset, char* bytes, size_t count) {

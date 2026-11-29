@@ -59,6 +59,12 @@ int main() {
     // Two managers may be alive at once when the server embeds one engine per
     // backend.  The second writer must refresh the on-disk tail instead of
     // appending at the LSN captured when it was constructed.
+    WALManager emptyWal(walDir / "empty-tail");
+    assert(emptyWal.ensureOpen());
+    assert(!emptyWal.lastRecordPosition());
+    const Lsn onlyRecord = emptyWal.XLogInsert(RM_CHECKPOINT_ID, XLOG_CHECKPOINT_ONLINE, 0, {});
+    assert(onlyRecord == 0 && emptyWal.lastRecordPosition() == onlyRecord);
+
     WALManager staleWriter(walDir);
     WALManager currentWriter(walDir);
     assert(staleWriter.ensureOpen());
@@ -71,10 +77,12 @@ int main() {
     assert(firstSharedLsn != INVALID_LSN);
     assert(secondSharedLsn > firstSharedLsn);
     assert(currentWriter.XLogFlush(secondSharedLsn));
+    assert(currentWriter.lastRecordPosition() == secondSharedLsn);
 
     WALManager wal(walDir);
     assert(wal.ensureOpen());
     assert(wal.XLogFlush(0));
+    assert(wal.lastRecordPosition() == secondSharedLsn);
 
     // Verify WAL directory and segment file exist.
     std::cerr << "[WAL BASIC] walDir exists=" << std::filesystem::exists(walDir)

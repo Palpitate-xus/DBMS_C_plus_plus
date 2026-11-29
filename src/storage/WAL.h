@@ -156,6 +156,10 @@ public:
     // Read a record at the given LSN. Returns nullopt if not found/malformed.
     std::optional<XLogRecord> ReadRecord(Lsn lsn) const;
 
+    // A snapshot of this writer's tail. Readers sharing a managed WAL can
+    // follow xl_prev from here; independent writers have to refresh first.
+    std::optional<Lsn> lastRecordPosition() const;
+
     // Read the next record after the given LSN (skips the record at lsn).
     // If lsn == 0, reads the first record.
     std::optional<XLogRecord> ReadNextRecord(Lsn lsn) const;
