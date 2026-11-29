@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 用整数保存和查询权限标记
+
+PostgreSQL 为三种有符号整数提供按位与、或、异或和取反。移位的右侧参数使用 `integer`。越界和负数移位的结果与平台有关，本次以 x86-64 上的 PostgreSQL 18.6 为基准。SQLite 3.51.1 在同一台机器上执行 `SELECT 1 << 64` 返回 0，PostgreSQL 的 `SELECT 1::bigint << 64` 返回 1。DuckDB 同样提供 `bit_and`、`bit_or` 和 `bit_xor` 三种汇总函数。[PostgreSQL 数学运算](https://www.postgresql.org/docs/18/functions-math.html) · [18.6 运算符定义](https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_operator.dat) · [SQLite 运算符](https://sqlite.org/lang_expr.html) · [DuckDB 汇总函数](https://duckdb.org/docs/stable/sql/functions/aggregates.html)
+
+本库采用与 PostgreSQL 一致的整数结果宽度，客户端可以按两、四或八字节读取。全表汇总时，按输入整数自身排序不会改变按位运算的结果。执行器可以逐行计算，并为要求去重的异或保留已见值。在全表汇总中使用其他表达式排序时，仍计算排序表达式。带 GROUP BY 时对部分排序表达式的处理仍有差异。[SQL 示例](MANUAL.md#export-access) · [测试结果](test-report.md#integer-bitwise-checks) · [性能报告](performance-report-2026-10-30.md#integer-bitwise-cost)
+
 ## 2026-11-29 · SQL 如何读取字符编码
 
 PostgreSQL 18.6 在处理 `E` 字符串时会合并相邻的 UTF-16 代理对，检查八进制和十六进制转义产生的字节是否合法。对于 `U&` 字符串，它先读完整段文字和可选的 `UESCAPE`，再把字符编码还原为文字。DuckDB 也用 `E` 前缀表示反斜线转义。SQLite 3.51.1 使用函数，本机执行 `SELECT unistr('\96ea\+01f600')` 得到「雪😀」。[PostgreSQL 字符串](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS-ESCAPE) · [18.6 扫描器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l) · [18.6 Unicode 转换](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parser.c) · [DuckDB 字符串](https://www.duckdb.org/docs/current/sql/data_types/literal_types#escape-string-literals) · [SQLite unistr](https://www.sqlite.org/lang_corefunc.html#unistr)
 
-本库在 UTF-8、标准字符串设置开启时，通过 180 项转义输入对照。另 93 项查询和操作中有 92 项一致，整数按位与仍有差异。[测试与已知差异](test-report.md#unicode-escape-checks) · [实测耗时](performance-report-2026-10-30.md#unicode-escape-cost)
+当时的版本在 UTF-8、标准字符串设置开启时，通过 180 项转义输入对照。另 93 项查询和操作中有 92 项一致。余下的整数表达式已在后续版本修复。[测试与已知差异](test-report.md#unicode-escape-checks) · [实测耗时](performance-report-2026-10-30.md#unicode-escape-cost)
 
 ## 2026-11-29 · SQL 里分行写的文字
 

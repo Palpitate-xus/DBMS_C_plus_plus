@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 整数权限标记和分组汇总
+
+`TYPE-02`、`FUNC-02`、`SQL-01` 仍为部分实现。这次修复了整数按位筛选、不同宽度的运算结果、分组汇总和参数类型判断。权限标记的 1,857 项表达式对照、74 项读写及参数场景、139 项汇总对照均与 PostgreSQL 18.6 一致。浮点数的特殊值、更多关键字列名以及聚合状态的合并和序列化仍需单独验证。[SQL 示例](MANUAL.md#export-access) · [测试结果](test-report.md#integer-bitwise-checks) · [性能报告](performance-report-2026-10-30.md#integer-bitwise-cost)
+
 ## 2026-11-29 · 中文、表情和非法编码
 
-`SQL-01` 保持部分实现。在本次 UTF-8 测试中，查询、写入、带参数的语句和列名能使用 PostgreSQL 的 Unicode 转义。上一轮发现的零字节和代理对差异已在这组输入中修正。先前测出的部分关键字列名仍有差异。这次额外检查的整数表达式 `SELECT 1 & 3` 在 PostgreSQL 返回 1，在本库返回 `42883`。[输入与错误码](test-report.md#unicode-escape-checks) · [性能测量](performance-report-2026-10-30.md#unicode-escape-cost)
+`SQL-01` 保持部分实现。在本次 UTF-8 测试中，查询、写入、带参数的语句和列名能使用 PostgreSQL 的 Unicode 转义。上一轮发现的零字节和代理对差异已在这组输入中修正。先前测出的部分关键字列名仍有差异。当时额外检查的 `SELECT 1 & 3` 报 `42883`，后续版本已返回 1。[输入与错误码](test-report.md#unicode-escape-checks) · [性能测量](performance-report-2026-10-30.md#unicode-escape-cost)
 
 ## 2026-11-29 · 分行写的查询和发布选项
 

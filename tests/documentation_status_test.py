@@ -34,13 +34,14 @@ def main():
     # snapshot. Actual build/header/changelog/package version checks remain in
     # version_consistency_test.py.
     headings = re.findall(r"^## (.+)$", readme, re.MULTILINE)
-    assert headings == ["最近更新"], headings
-    introduction = readme.split("## 最近更新", 1)[0].strip().split("\n\n")
-    assert len(introduction) == 3, introduction
-    assert all("\n" not in paragraph for paragraph in introduction), introduction
-    assert re.findall(r"\]\(([^)]+)\)", introduction[2]) == [
-        "docs/MANUAL.md#1-快速开始", "docs/MANUAL.md#first-query", "docs/README.md",
-    ]
+    assert headings and headings[0] == "快速开始" and "最近更新" in headings, headings
+    introduction, rest = readme.split("## 快速开始", 1)
+    quick_start, _ = rest.split("## 最近更新", 1)
+    assert "<details" not in introduction + quick_start
+    assert "SQL" in introduction and "psql" in introduction
+    assert "cmake --build" in quick_start
+    assert re.search(r"```sql\n.*?SELECT .*?\n```", quick_start, re.S)
+    assert "docs/MANUAL.md#运行" in quick_start and "docs/README.md" in quick_start
 
     def cards(document):
         return re.findall(r"^<details>\n<summary>(.+)</summary>\n\n([^\n]+)",

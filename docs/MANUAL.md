@@ -620,6 +620,26 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="export-access"></a>
+### 按权限标记查找账号
+
+假设应用把查看权限记为 1，导出权限记为 4，两项都有就记为 5。下面的查询只返回账号 2 和 3。账号 1 只能查看，账号 4 的权限为空。
+
+```sql
+CREATE TABLE export_access (id integer PRIMARY KEY, flags smallint);
+INSERT INTO export_access VALUES (1, 1), (2, 4), (3, 5), (4, NULL);
+SELECT id FROM export_access WHERE (flags & 4) = 4 ORDER BY id;
+```
+
+用 `|` 给账号 1 加上导出权限，同时保留查看权限。第一条返回 5。第二条把所有账号的标记合起来，也返回 5。
+
+```sql
+UPDATE export_access SET flags = flags | 4 WHERE id = 1 RETURNING flags;
+SELECT bit_or(flags) FROM export_access;
+```
+
+要取消导出权限，可把更新表达式改为 `flags & ~4`。这些数字由应用定义。数据库自身的角色和授权使用 `GRANT` 和 `REVOKE`。[查询、写入和重启测试](test-report.md#integer-bitwise-checks)
+
 <a id="unicode-order-note"></a>
 ### 在订单备注里写入中文和表情
 

@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 用数字标记查询和修改权限
+
+应用用整数记录多个权限时，可以筛选带有某个标记的账号，也可以只增加或清除一项权限。本轮检查了参数、分组汇总、并发读取、保存点，以及进程中断后已提交和未提交的修改。[SQL 示例](MANUAL.md#export-access) · [测试结果](test-report.md#integer-bitwise-checks) · [性能报告](performance-report-2026-10-30.md#integer-bitwise-cost)
+
 ## 2026-11-29 · 用编码写入中文和表情
 
 应用可以把备注「雪😀」写成 SQL 转义字符。已检查按主键修改、列默认值、参数绑定、保存点回滚、两个连接同时读写，以及进程意外退出后的读回。[写法](MANUAL.md#unicode-order-note) · [测试结果](test-report.md#unicode-escape-checks) · [性能报告](performance-report-2026-10-30.md#unicode-escape-cost)
