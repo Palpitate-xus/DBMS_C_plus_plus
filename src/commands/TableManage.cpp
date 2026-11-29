@@ -295,6 +295,10 @@ static constexpr const char* kPhysicalBackupManifest = ".dbms_backup_manifest";
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#if defined(__linux__)
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 #include <vector>
 #include <cwctype>
@@ -56853,11 +56857,22 @@ static bool digestManifestFile(const std::filesystem::path& path,
 // bytes together, then seal the destination before it can enter the manifest.
 static bool copyAndSealBackupFile(const std::filesystem::path& source,
                                   const std::filesystem::path& destination,
-                                  PhysicalBackupFileEntry& entry) {
+                                  PhysicalBackupFileEntry& entry,
+                                  bool preserveSparseCopy) {
     const int input = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (input < 0) return false;
     struct stat file{};
     const bool regular = ::fstat(input, &file) == 0 && S_ISREG(file.st_mode) && file.st_size >= 0;
+    if (regular && preserveSparseCopy && file.st_blocks >= 0 &&
+        static_cast<uint64_t>(file.st_blocks) < (static_cast<uint64_t>(file.st_size) + 511) / 512) {
+        // Keep the filesystem's ordinary sparse-copy behavior for nested
+        // files such as commit log segments. Writing every byte would fill
+        // their holes even though the manifest must hash the logical zeros.
+        if (::close(input) != 0) return false;
+        std::error_code copyError;
+        return std::filesystem::copy_file(source, destination, copyError) && !copyError &&
+            digestManifestFile(destination, entry, true) && entry.size == static_cast<uint64_t>(file.st_size);
+    }
     const int output = regular
         ? ::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) : -1;
     if (output < 0) {
@@ -56901,6 +56916,19 @@ static bool copyAndSealBackupFile(const std::filesystem::path& source,
 
 constexpr size_t kParallelBackupFiles = 128;
 constexpr size_t kParallelTransactionBackupFiles = 16;
+
+static bool canOverlapBackupDirectorySyncs(const std::filesystem::path& staging) {
+#if defined(__linux__)
+    // Memory filesystems do not need overlapping disk syncs. Keep their
+    // ordinary kernel copy path for nested files.
+    struct statfs info {};
+    return ::statfs(staging.c_str(), &info) == 0 &&
+        info.f_type != TMPFS_MAGIC && info.f_type != RAMFS_MAGIC;
+#else
+    (void)staging;
+    return false;
+#endif
+}
 
 template <size_t backgroundWorkers = 3, typename RunFile>
 static bool runBackupFileJobs(size_t count, const RunFile& runFile, size_t parallelFrom) {
@@ -57558,9 +57586,10 @@ bool StorageEngine::physicalBackupLocked(
         }
 
         // Internal rollback images retain all main forks and have no progress
-        // callback. Their top-level payload can be copied directly into its
-        // final form. The exported backup still supports filtering and progress.
+        // callback. Their regular files can be copied directly into final
+        // form. The exported backup still supports filtering and progress.
         const bool sealDuringCopy = includeUnloggedMain && !progress;
+        const bool sealNested = sealDuringCopy && canOverlapBackupDirectorySyncs(stagedBackup);
         // Even a small internal snapshot contains dozens of files to sync.
         // Let those file syncs overlap before the directory is published.
         const size_t parallelFrom = sealDuringCopy ? kParallelTransactionBackupFiles : kParallelBackupFiles;
@@ -57569,8 +57598,34 @@ bool StorageEngine::physicalBackupLocked(
             std::filesystem::path source;
             std::filesystem::path destination;
             PhysicalBackupFileEntry* entry;
+            bool preserveSparseCopy;
         };
         std::vector<CopyJob> copyJobs;
+        const auto scheduleFile = [&](const std::filesystem::path& source,
+                                      const std::filesystem::path& destination, bool nested) {
+            auto name = source.lexically_relative(src).generic_string();
+            const auto file = sealed.try_emplace(std::move(name)).first;
+            copyJobs.push_back({source, destination, &file->second, nested});
+        };
+        const auto scheduleDirectory = [&](const std::filesystem::path& source,
+                                           const std::filesystem::path& destination) {
+            // Finish planning first. Subtrees with links or special files
+            // still use the existing filesystem copy and validation path.
+            std::vector<std::pair<std::filesystem::path, bool>> children;
+            for (const auto& child : std::filesystem::recursive_directory_iterator(source)) {
+                const auto type = child.symlink_status().type();
+                if (type != std::filesystem::file_type::directory &&
+                    type != std::filesystem::file_type::regular) return false;
+                children.emplace_back(child.path(), type == std::filesystem::file_type::directory);
+            }
+            std::filesystem::create_directory(destination, source);
+            for (const auto& [path, isDirectory] : children) {
+                const auto target = destination / path.lexically_relative(source);
+                if (isDirectory) std::filesystem::create_directory(target, path);
+                else scheduleFile(path, target, true);
+            }
+            return true;
+        };
         for (const auto& entry : std::filesystem::directory_iterator(src)) {
             // Advisory lock and interrupted temporary files are runtime
             // coordination state, not database contents. Never copy them
@@ -57588,11 +57643,14 @@ bool StorageEngine::physicalBackupLocked(
             auto destPath = stagedBackup / entry.path().filename();
             // These two destinations can be populated by additional copy
             // steps below, so keep their existing order and replacement rules.
-            if (sealDuringCopy && filename != "wal_archive" && filename != "tablespaces" &&
-                entry.is_regular_file()) {
-                const auto file = sealed.try_emplace(filename).first;
-                copyJobs.push_back({entry.path(), std::move(destPath), &file->second});
-                continue;
+            if (sealDuringCopy && filename != "wal_archive" && filename != "tablespaces") {
+                if (entry.is_regular_file()) {
+                    scheduleFile(entry.path(), destPath, false);
+                    continue;
+                }
+                if (sealNested && entry.is_directory() && !entry.is_symlink() &&
+                    scheduleDirectory(entry.path(), destPath))
+                    continue;
             }
             if (entry.is_directory()) {
                 std::filesystem::copy(entry.path(), destPath,
@@ -57610,8 +57668,8 @@ bool StorageEngine::physicalBackupLocked(
         // Copies also spend time waiting for allocation and writeback. Keep
         // more of them in flight than for sealing an already copied tree.
         if (!runBackupFileJobs<7>(copyJobs.size(), [&](size_t index) {
-                const auto& [source, destination, entry] = copyJobs[index];
-                return copyAndSealBackupFile(source, destination, *entry);
+                const auto& [source, destination, entry, preserveSparseCopy] = copyJobs[index];
+                return copyAndSealBackupFile(source, destination, *entry, preserveSparseCopy);
             }, parallelFrom)) {
             discardStagedBackup();
             return false;

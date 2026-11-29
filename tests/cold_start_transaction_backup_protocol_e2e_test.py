@@ -2,6 +2,7 @@
 """Cold startup preserves durable relations, names and transaction state."""
 
 import importlib.util
+import hashlib
 import os
 from pathlib import Path
 import resource
@@ -135,10 +136,35 @@ def main():
         neighbor_forks = read_forks(neighbor, fixtures[neighbor])
         assert all(old_forks.values()) and all(neighbor_forks.values())
 
+        nested_files = {
+            "snapshot_payload/left/value.bin": bytes(range(256)) * 300,
+            "snapshot_payload/right/value.bin": b"\0one\0two",
+            "snapshot_payload/right/blank.bin": b"",
+        }
+        empty_dir = "snapshot_payload/right/empty"
+        (home / empty_dir).mkdir(parents=True)
+        for name, content in nested_files.items():
+            path = home / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            path.chmod(0o640)
+
         query(server, "BEGIN;", ready=b"T", tag="BEGIN")
         query(server, f"ALTER TABLE {old_name} RENAME TO {new_name};",
               ready=b"T", tag="ALTER TABLE")
+        [image] = home.parent.glob("info.txn_backup.*")
+        manifest = set((image / ".dbms_backup_manifest").read_text().splitlines())
+        assert f"D\t{empty_dir.encode().hex()}" in manifest
+        for name, content in nested_files.items():
+            assert (image / name).read_bytes() == content
+            assert (image / name).stat().st_mode & 0o777 == 0o640
+            checksum = hashlib.sha256(content).hexdigest()
+            assert f"F\t{len(content)}\t{checksum}\t{name.encode().hex()}" in manifest
         restart_after_sigkill(server)
+        assert (home / empty_dir).is_dir()
+        for name, content in nested_files.items():
+            assert (home / name).read_bytes() == content
+            assert (home / name).stat().st_mode & 0o777 == 0o640
         query(server, f"SELECT id FROM {new_name};", [], state="42P01")
         assert read_forks(old_name, fixtures[old_name]) == old_forks
         assert read_forks(neighbor, fixtures[neighbor]) == neighbor_forks
