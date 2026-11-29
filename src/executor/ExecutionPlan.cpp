@@ -13029,11 +13029,12 @@ static std::string collectionAggregate(
 class GroupedBitInputs {
 public:
     GroupedBitInputs(const StorageEngine::AggItem& item, const TableSchema& table,
-                     const Operator::ScanOrigin& origin, bool reuseRows) {
+                     const Operator::ScanOrigin& origin, bool reuseRows)
+        : table_(table), filters_(StorageEngine::parseConditions(item.filterConds)) {
         const auto sourceName = table.tablename.empty() ? "group_input" : table.tablename;
         const auto relation = SQLParser::quoteIdentifier(sourceName);
-        const auto sql = "SELECT " + item.func + "(" + item.arg + " ORDER BY " +
-                         item.orderBy + ") FROM " + relation;
+        const auto sql = "SELECT " + item.func + "(" + item.arg +
+                         (item.orderBy.empty() ? "" : " ORDER BY " + item.orderBy) + ") FROM " + relation;
         auto* engine = origin.engine ? origin.engine : &g_engine;
         if (origin.engine && !origin.tablename.empty()) {
             query_ = std::make_shared<PreparedQuery>(engine->prepareBoundQuery(origin.dbname, sql));
@@ -13092,20 +13093,35 @@ public:
             execution_->prepareExpression(key.expr.get());
             if (!plainColumn(key.expr.get())) keys_.push_back(key.expr.get());
         }
-        if (reuseRows && (!argumentColumn_ || !keys_.empty())) rowValues_.emplace();
+        if (reuseRows && needsRowEvaluation()) rowValues_.emplace();
     }
 
     const std::string& type() const { return resultType_; }
 
+    bool needsRowEvaluation() const { return !argumentColumn_ || !keys_.empty() || !filters_.empty(); }
+    void retainValues() { rowValues_.emplace(); }
+    void clearGroupValues() { rowValues_->clear(); }
+
     template <typename Row>
     ExprValue evaluate(size_t index, const Row& input) {
-        if (argumentColumn_ && keys_.empty()) {
-            const auto i = *argumentColumn_;
-            return ExprValue(resultType_, input.values.at(i), input.nulls.at(i));
-        }
         if (rowValues_) {
             auto cached = rowValues_->find(index);
             if (cached != rowValues_->end()) return cached->second;
+        }
+        auto result = ExprValue(resultType_, "", true);
+        const bool passes = std::all_of(filters_.begin(), filters_.end(), [&](const auto& filter) {
+            return StorageEngine::evalConditionOnRow(filter, input.raw, table_, input.nulls);
+        });
+        if (passes) result = evaluateInputs(input);
+        if (rowValues_) rowValues_->emplace(index, result);
+        return result;
+    }
+private:
+    template <typename Row>
+    ExprValue evaluateInputs(const Row& input) {
+        if (argumentColumn_ && keys_.empty()) {
+            const auto i = *argumentColumn_;
+            return ExprValue(resultType_, input.values.at(i), input.nulls.at(i));
         }
         auto row = execution_->context();
         std::vector<ExprValue> cells;
@@ -13115,10 +13131,10 @@ public:
         execution_->setSourceInputs(row, source_->ordinal, std::move(cells), true);
         auto value = execution_->evaluate(argument_, row);
         for (const auto* key : keys_) (void)execution_->evaluate(key, row);
-        if (rowValues_) rowValues_->emplace(index, value);
         return value;
     }
-private:
+    const TableSchema& table_;
+    std::vector<StorageEngine::Condition> filters_;
     std::shared_ptr<PreparedQuery> query_;
     std::unique_ptr<PreparedQueryExecution> execution_;
     const PreparedQuery::SourceRange* source_ = nullptr;
@@ -13127,6 +13143,45 @@ private:
     std::vector<Expr*> keys_;
     std::optional<std::unordered_map<size_t, ExprValue>> rowValues_;
     std::string resultType_;
+};
+
+class GroupedBitArguments {
+public:
+    GroupedBitArguments(const std::vector<StorageEngine::AggItem>& items,
+                        const TableSchema& table, const Operator::ScanOrigin& origin, bool groupingSets)
+        : groupingSets_(groupingSets) {
+        const bool ordered = std::any_of(items.begin(), items.end(), [](const auto& item) {
+            return !item.orderBy.empty() && bitwise::aggregateOperator(SQLParser::toLower(item.func));
+        });
+        if (!ordered) return;
+        for (const auto& item : items) {
+            if (!bitwise::aggregateOperator(SQLParser::toLower(item.func))) continue;
+            auto& input = inputs_.try_emplace(&item, item, table, origin, groupingSets).first->second;
+            if (input.needsRowEvaluation()) evaluationOrder_.push_back(&input);
+        }
+        // Different aggregate calls see the same input row before moving
+        // to the next one. This matters when two arguments advance a sequence.
+        if (evaluationOrder_.size() > 1)
+            for (auto* input : evaluationOrder_) input->retainValues();
+    }
+
+    GroupedBitInputs* find(const StorageEngine::AggItem& item) {
+        const auto found = inputs_.find(&item);
+        return found == inputs_.end() ? nullptr : &found->second;
+    }
+
+    template <typename Rows>
+    void evaluateGroup(const std::vector<size_t>& group, const Rows& rows) {
+        if (evaluationOrder_.size() < 2) return;
+        if (!groupingSets_)
+            for (auto* input : evaluationOrder_) input->clearGroupValues();
+        for (size_t id : group)
+            for (auto* input : evaluationOrder_) input->evaluate(id, rows[id]);
+    }
+private:
+    std::map<const StorageEngine::AggItem*, GroupedBitInputs> inputs_;
+    std::vector<GroupedBitInputs*> evaluationOrder_;
+    bool groupingSets_;
 };
 
 template <typename InputRow>
@@ -13344,11 +13399,7 @@ bool ParallelGroupAggregateOp::open() try {
         out << std::setprecision(15) << static_cast<double>(value);
         return out.str();
     };
-    std::map<const StorageEngine::AggItem*, GroupedBitInputs> orderedBits;
-    for (const auto& item : items_) {
-        if (bitwise::aggregateOperator(SQLParser::toLower(item.func)) && !item.orderBy.empty())
-            orderedBits.try_emplace(&item, item, tbl_, expressionOrigin, false);
-    }
+    GroupedBitArguments orderedBits(items_, tbl_, expressionOrigin, false);
     auto computeAggregate = [&](const std::vector<size_t>& rowIds,
                                 const StorageEngine::AggItem& item,
                                 bool* resultIsNull = nullptr) -> std::string {
@@ -13365,8 +13416,8 @@ bool ParallelGroupAggregateOp::open() try {
         if (argIndex >= tbl_.len() && arg != "*" && !arg.empty() &&
             (func == "bool_and" || func == "bool_or" || func == "every"))
             typedArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg);
-        const auto ordered = orderedBits.find(&item);
-        if (ordered == orderedBits.end() && argIndex >= tbl_.len() && bitwise::aggregateOperator(func))
+        auto* ordered = orderedBits.find(item);
+        if (!ordered && argIndex >= tbl_.len() && bitwise::aggregateOperator(func))
             typedArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg,
                                   aggregate_type_detail::TypedArgument::Family::Bits);
         // Aggregate over an arithmetic expression ("sum(amt * 2)"): resolve
@@ -13430,7 +13481,8 @@ bool ParallelGroupAggregateOp::open() try {
             if (!s.empty() && s.back() == '.') s.pop_back();
             return s;
         };
-        const auto filters = StorageEngine::parseConditions(item.filterConds);
+        const auto filters = orderedBits.find(item) ? std::vector<StorageEngine::Condition>{}
+                                                 : StorageEngine::parseConditions(item.filterConds);
         std::set<std::string> distinctValues;
         int64_t count = 0;
         long double sum = 0;
@@ -13444,7 +13496,7 @@ bool ParallelGroupAggregateOp::open() try {
         std::optional<prepared_window_detail::AggregateState> bitState;
         std::string bitType;
         if (bitwise::aggregateOperator(func)) {
-            bitType = ordered != orderedBits.end() ? ordered->second.type()
+            bitType = ordered ? ordered->type()
                     : typedArgument ? typedArgument->type()
                                     : ExprHelper::canonicalResultTypeName(tbl_.cols[argIndex].dataType);
             if (bitwise::bitString(bitType)) bitType = "bit";
@@ -13466,8 +13518,8 @@ bool ParallelGroupAggregateOp::open() try {
             if (!passes) continue;
             std::string value;
             bool valueIsNull = false;
-            if (ordered != orderedBits.end()) {
-                const auto evaluated = ordered->second.evaluate(rowId, row);
+            if (ordered) {
+                const auto evaluated = ordered->evaluate(rowId, row);
                 value = evaluated.value; valueIsNull = evaluated.isNull;
             } else if (typedArgument) {
                 const auto evaluated = typedArgument->evaluate(row);
@@ -13582,6 +13634,7 @@ bool ParallelGroupAggregateOp::open() try {
             arg != "*" && arg.find(' ') != std::string::npos;
     }
     for (const auto& group : groups) {
+        orderedBits.evaluateGroup(group.second, input);
         std::vector<std::string> values;
         std::vector<bool> nulls;
         values.reserve(groupByCols_.size() + items_.size());
@@ -14149,11 +14202,7 @@ bool GroupAggregateOp::open() try {
         return out.str();
     };
 
-    std::map<const StorageEngine::AggItem*, GroupedBitInputs> orderedBits;
-    for (const auto& item : items_) {
-        if (bitwise::aggregateOperator(SQLParser::toLower(item.func)) && !item.orderBy.empty())
-            orderedBits.try_emplace(&item, item, tbl_, expressionOrigin, effectiveSets.size() > 1);
-    }
+    GroupedBitArguments orderedBits(items_, tbl_, expressionOrigin, effectiveSets.size() > 1);
     auto computeAggregate = [&](const std::vector<size_t>& rowIds,
                                 const StorageEngine::AggItem& item,
                                 bool* resultIsNull = nullptr) -> std::string {
@@ -14163,13 +14212,14 @@ bool GroupAggregateOp::open() try {
             item.arg.substr(0, 9) == "distinct ";
         std::string arg = distinct ? item.arg.substr(9) : item.arg;
         const size_t argIndex = arg == "*" ? tbl_.len() : columnIndex(arg);
-        const auto filters = StorageEngine::parseConditions(item.filterConds);
+        const auto filters = orderedBits.find(item) ? std::vector<StorageEngine::Condition>{}
+                                                 : StorageEngine::parseConditions(item.filterConds);
         std::optional<aggregate_type_detail::TypedArgument> typedArgument;
         if (argIndex >= tbl_.len() && arg != "*" && !arg.empty() &&
             (func == "bool_and" || func == "bool_or" || func == "every"))
             typedArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg);
-        const auto ordered = orderedBits.find(&item);
-        if (ordered == orderedBits.end() && argIndex >= tbl_.len() && bitwise::aggregateOperator(func))
+        auto* ordered = orderedBits.find(item);
+        if (!ordered && argIndex >= tbl_.len() && bitwise::aggregateOperator(func))
             typedArgument.emplace(tbl_, expressionOrigin.engine, expressionOrigin.dbname, arg,
                                   aggregate_type_detail::TypedArgument::Family::Bits);
         if (func == "string_agg" || func == "array_agg")
@@ -14188,7 +14238,7 @@ bool GroupAggregateOp::open() try {
         std::optional<prepared_window_detail::AggregateState> bitState;
         std::string bitType;
         if (bitwise::aggregateOperator(func)) {
-            bitType = ordered != orderedBits.end() ? ordered->second.type()
+            bitType = ordered ? ordered->type()
                     : typedArgument ? typedArgument->type()
                                     : ExprHelper::canonicalResultTypeName(tbl_.cols[argIndex].dataType);
             if (bitwise::bitString(bitType)) bitType = "bit";
@@ -14213,8 +14263,8 @@ bool GroupAggregateOp::open() try {
 
             std::string value;
             bool valueIsNull = false;
-            if (ordered != orderedBits.end()) {
-                const auto evaluated = ordered->second.evaluate(rowId, row);
+            if (ordered) {
+                const auto evaluated = ordered->evaluate(rowId, row);
                 value = evaluated.value; valueIsNull = evaluated.isNull;
             } else if (typedArgument) {
                 const auto evaluated = typedArgument->evaluate(row);
@@ -14376,6 +14426,7 @@ bool GroupAggregateOp::open() try {
         }
 
         for (const auto& group : groups) {
+            orderedBits.evaluateGroup(group.second, input);
             std::vector<std::string> values;
             std::vector<bool> nulls;
             values.reserve(groupByCols_.size() + items_.size());

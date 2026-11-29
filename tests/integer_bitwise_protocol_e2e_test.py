@@ -105,6 +105,13 @@ def exercise(client, sock):
     failure(wire.send_statements(sql.replace("1/(id-3)", "(SELECT 1/(order_flags.id-3))")), "22012")
     filtered = sql.replace(" FROM ", " FILTER (WHERE id<>3) FROM ")
     rows(wire.send_statements(filtered), [[b"1", b"6"], [b"2", None]], "SELECT 2")
+    rows(wire.send_statements(sql + " LIMIT 0"), [], "SELECT 0")
+    failure(wire.send_statements(sql.replace("1/(id-3)", "1/0") + " LIMIT 0"), "22012")
+    wire.command("ALTER SEQUENCE flag_checks RESTART WITH 1", "ALTER SEQUENCE")
+    sql = ("SELECT grp,bit_xor(nextval('flag_checks')::int ORDER BY flags),"
+           "bit_or(nextval('flag_checks')::int ORDER BY id) FROM order_flags GROUP BY grp ORDER BY grp")
+    rows(wire.send_statements(sql), [[b"1", b"2", b"6"], [b"2", b"5", b"6"]], "SELECT 2")
+    rows(wire.send_statements("SELECT currval('flag_checks')"), [[b"6"]], "SELECT 1")
     wire.command("DROP SEQUENCE flag_checks", "DROP SEQUENCE")
     wire.command("DROP TABLE order_flags", "DROP TABLE")
 

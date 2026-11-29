@@ -37794,6 +37794,13 @@ static bool executeInternal(const string& rawSql, Session& s,
                         std::move(volcanoGroupBranches);
                 }
                 auto plan = dbms::QueryPlanner::buildSelectPlan(&g_engine, ctx);
+                if (finiteParsedLimit && parsedLimit == 0) {
+                    auto bound = std::make_shared<dbms::PreparedQuery>(
+                        prepareWindowSourceQuery(s, effectiveRawSql));
+                    dbms::PreparedQueryExecution constants(bound, &g_engine, queryDb);
+                    constants.planStatementConstants(bound->ast.get());
+                    plan = std::make_unique<dbms::LimitOp>(std::move(plan), 0);
+                }
                 auto execution = dbms::QueryPlanner::executePlanChecked(std::move(plan));
                 execution.throwIfFailed();
                 if (!execution.ok) {
