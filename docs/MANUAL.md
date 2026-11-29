@@ -620,6 +620,36 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="decide-prepared"></a>
+### 重启后提交或撤销已准备好的修改
+
+有些应用需要协调多项写入，让它们一起生效。它们可以先让数据库保存事务，稍后从另一条连接决定提交或撤销。在决定之前，其他连接读到原来的数据。
+
+```sql
+CREATE TABLE deliveries (id integer PRIMARY KEY, boxes integer);
+INSERT INTO deliveries VALUES (1, 2);
+BEGIN;
+UPDATE deliveries SET boxes = 3 WHERE id = 1;
+PREPARE TRANSACTION 'delivery_1';
+SELECT boxes FROM deliveries WHERE id = 1;  -- 2
+COMMIT PREPARED 'delivery_1';
+SELECT boxes FROM deliveries WHERE id = 1;  -- 3
+```
+
+要撤销，在准备之后执行 `ROLLBACK PREPARED 'delivery_1'`，箱数仍为 2。每个事务只执行一次最终决定。[重启测试](test-report.md#prepared-crash-rows)
+
+<a id="scan-count-summary"></a>
+### 把日志条数写进汇总表
+
+```sql
+CREATE TABLE visits (id integer PRIMARY KEY, addr inet);
+INSERT INTO visits VALUES (1, '192.0.2.7'), (2, NULL), (3, '::1');
+CREATE TABLE visit_totals (n bigint);
+INSERT INTO visit_totals (n) SELECT count(*) FROM visits RETURNING n;
+```
+
+最后一条语句写入并返回 3。改用 `count(addr)` 会写入并返回 2，因为第二条记录没有填地址。[性能报告](performance-report-2026-10-30.md#scan-status-cost)
+
 <a id="count-filled-columns"></a>
 ### 统计总记录数和已填写的地址数
 

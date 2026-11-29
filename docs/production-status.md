@@ -6,6 +6,14 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 扫描已提交的数据，以及重启后的两阶段事务
+
+扫描同一页时可以复用已完成事务的状态。已核对同时读写、回滚和跨页读取。进程意外退出后，已准备的普通表写入也能在最后提交时生效，或在撤销时恢复原值。这一场景有整表和按主键读回的覆盖。
+
+[查询示例](MANUAL.md#scan-count-summary) · [测试结果](test-report.md#scan-status-test) · [性能报告](performance-report-2026-10-30.md#scan-status-cost)
+
+[查询示例](MANUAL.md#decide-prepared) · [测试结果](test-report.md#prepared-crash-rows) · [性能报告](performance-report-2026-10-30.md#prepared-redo-cost)
+
 ## 2026-11-29 · 统计表中有多少行填了值
 
 一张表同时存 IP 地址、数字、文字和数组时，可以直接统计可见记录数和各列的已填写数。已核对空表、筛选条件、只允许读取部分记录的用户、两个连接同时读写和崩溃后重启。[查询示例](MANUAL.md#count-filled-columns) · [测试结果](test-report.md#mixed-column-count-20261129) · [性能报告](performance-report-2026-10-30.md#mixed-column-count-cost-20261129)

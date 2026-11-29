@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 哪些行已经提交，重启后如何继续
+
+PostgreSQL 18.6 在查询事务状态时会复用最近一次已提交或已中止的结果。SQLite 在 WAL 模式下让读事务持续看到开始读取时的数据。DuckDB 分批保存行的版本信息。三者都要避免把其他连接尚未提交的写入当成可见数据。[PostgreSQL 事务状态实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/transam.c) · [SQLite 隔离说明](https://www.sqlite.org/isolation.html) · [DuckDB 事务实现](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions)
+
+本库在扫描一页数据期间保存两小段已发布的事务状态，读取下一页时重新检查。全表计数仍慢于 PostgreSQL 18.6，磁盘上两轮分别为 8.51 对 0.42 毫秒、7.02 对 0.30 毫秒。[扫描性能报告](performance-report-2026-10-30.md#scan-status-cost)
+
+PostgreSQL 的两阶段事务允许从另一连接在重启后决定提交或撤销。在本次普通表测试中，两库均在决定前读到原来的 200 行，提交后读到修改过的 151 行，走撤销分支则保留原来的 200 行。[PostgreSQL 两阶段事务](https://www.postgresql.org/docs/18/sql-prepare-transaction.html) · [恢复测试](test-report.md#prepared-crash-rows)
+
 ## 2026-11-29 · 数行和数非空值
 
 PostgreSQL 的 `count(*)` 数可见行，`count(表达式)` 数非 NULL 的结果。无条件全表计数需要扫描整表或覆盖全部行的索引。SQLite 3.51.1 本机运行 `EXPLAIN` 时，无条件数行使用 `Count` 指令，数可空列使用 `Column` 和 `AggStep`。DuckDB 1.4.3 分别实现了数行和数非空值的聚合，输入相同时可以按一批的行数累加。[PostgreSQL 聚合函数](https://www.postgresql.org/docs/18/functions-aggregate.html) · [SQLite 指令](https://www.sqlite.org/opcode.html#Count) · [DuckDB 计数实现](https://github.com/duckdb/duckdb/blob/v1.4.3/src/function/aggregate/distributive/count.cpp)

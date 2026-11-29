@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 扫描时判断行是否可见，以及崩溃后的两阶段提交
+
+P0-08、TXN-03、WAL-01 和 TXN-05 均为部分实现。普通堆表扫描现在可以在单页内复用已完成事务的状态。跨查询共享的分页事务状态缓存仍有差距。普通表本轮覆盖了撤销早先事务、恢复同页已准备的写入、提交和撤销两种决定。分区写入的两阶段事务仍有限制。[扫描测试](test-report.md#scan-status-test) · [恢复测试](test-report.md#prepared-crash-rows)
+
 ## 2026-11-29 · 在含多种数据类型的普通表上计数
 
 QRY-07 和 OPT-01 仍为部分实现。对普通表的整行计数、直接读取列的非空计数以及受支持的筛选，已能避免先保存全部输入行。复杂分组、并行聚合和索引覆盖计数仍需单独验证。[查询示例](MANUAL.md#count-filled-columns) · [测试结果](test-report.md#mixed-column-count-20261129) · [性能报告](performance-report-2026-10-30.md#mixed-column-count-cost-20261129)
