@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 改写已有表的计算公式
+
+PostgreSQL 18.6 改存储列的公式时重算已有值、维护索引并清除该列的统计数据。更换虚拟公式只改变以后读取时用的定义，如有非空约束则核查现有记录。取消存储公式会保留结果并把列变为普通列。[PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L8104)
+
+SQLite 对未直接支持的表结构修改提供了新建表再迁移数据的流程。DuckDB 的 ALTER TABLE 文档列出了修改默认值、类型和非空约束等操作，未列出更换生成公式的语法。[SQLite 改表说明](https://www.sqlite.org/lang_altertable.html#otheralter) · [DuckDB 改表说明](https://duckdb.org/docs/stable/sql/statements/alter_table)
+
+本库将虚拟列改公式和存储列取消公式处理为定义修改。改存储公式时重建受影响的表数据和索引，并用事务备份统一保护数据和公式。文件检查确认，前两种操作保留了原数据文件。[订单折扣示例](MANUAL.md#replace-order-formula) · [行为与限制](test-report.md#replace-generation-expression) · [成本对照](performance-report-2026-10-30.md#replace-generation-expression-cost)
+
 ## 2026-11-29 · 建表时检查计算公式的列名
 
 PostgreSQL 在处理表定义时解析公式、核对结果类型并检查引用。它禁止引用生成列，包括列自身。SQLite 允许引用其他生成列，只要引用没有绕回自身。DuckDB 支持虚拟生成列，也能推导省略的类型。[PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c) · [SQLite 生成列](https://www.sqlite.org/gencol.html) · [DuckDB 建表](https://duckdb.org/docs/stable/sql/statements/create_table#generated-columns)

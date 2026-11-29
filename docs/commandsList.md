@@ -274,6 +274,17 @@ ALTER TABLE users ALTER COLUMN age TYPE BIGINT;
 
 ---
 
+### ALTER TABLE 修改计算公式
+
+```sql
+ALTER TABLE table_name ALTER COLUMN column_name SET EXPRESSION AS (expression);
+ALTER TABLE table_name ALTER COLUMN column_name DROP EXPRESSION [IF EXISTS];
+```
+
+更换公式后，虚拟列在查询时用新公式计算，存储列的旧值会重算。取消公式适用于存储列，已有值保留，之后可以手工填写。[订单示例](MANUAL.md#replace-order-formula)
+
+---
+
 ### CREATE VIEW
 
 **语法**

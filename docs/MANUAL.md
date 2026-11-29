@@ -620,6 +620,27 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="replace-order-formula"></a>
+### 修改已有表的金额公式
+
+先按原价保存订单金额，再把金额改为九折。已经写入的订单也会重新计算。删除公式时，已算好的金额会保留，之后可以手工填写。
+
+```sql
+CREATE TABLE discounted_orders (
+    id integer PRIMARY KEY,
+    price integer,
+    amount integer GENERATED ALWAYS AS (price) STORED
+);
+INSERT INTO discounted_orders (id, price) VALUES (1, 100);
+ALTER TABLE discounted_orders ALTER COLUMN amount SET EXPRESSION AS (price * 9 / 10);
+SELECT amount FROM discounted_orders WHERE id = 1;
+ALTER TABLE discounted_orders ALTER COLUMN amount DROP EXPRESSION;
+INSERT INTO discounted_orders (id, price, amount) VALUES (2, 100, 80);
+SELECT amount FROM discounted_orders ORDER BY id;
+```
+
+第一次查询返回 `90`。第二次查询依次返回 `90` 和 `80`。如果金额列使用 `VIRTUAL`，可更换公式，查询时会按新公式计算。`DROP EXPRESSION` 适用于 `STORED` 列。[支持范围和测试](test-report.md#replace-generation-expression)
+
 <a id="order-formula"></a>
 ### 建表时检查金额公式
 

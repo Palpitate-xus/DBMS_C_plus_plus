@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 修改已有计算列
+
+普通表使用 `ALTER COLUMN … SET EXPRESSION AS (公式)` 换公式。存储列已有的值会重算，虚拟列在查询时使用新公式。使用 `DROP EXPRESSION` 可停止存储列的计算，已有值和约束仍有效。`DROP EXPRESSION IF EXISTS` 对普通列给出提示，对不存在的列或虚拟列仍报错。[用法](MANUAL.md#replace-order-formula) · [通过的范围和限制](test-report.md#replace-generation-expression)
+
 ## 2026-11-29 · 声明计算公式时检查引用
 
 公式引用不到的列返回 `42703`，引用其他表返回 `42P01`，引用生成列返回 `42P17`。新建虚拟列的公式不能直接使用受测的自定义类型和函数。新定义中的本表限定名在 `LIKE INCLUDING GENERATED` 和继承后会指向新表中的对应列。[用法](MANUAL.md#order-formula) · [已验证的情况](test-report.md#generated-formula-checks)
