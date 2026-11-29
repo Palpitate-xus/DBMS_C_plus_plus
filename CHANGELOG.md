@@ -5,7 +5,7 @@
 
 日志里积累了很多其他写入时，确认或撤销一笔改动可以从最近的日志查起。
 
-2026-11-29 · [测试结果](docs/test-report.md#prepared-wal-tail-validation)
+2026-11-29 · [测试结果](docs/test-report.md#prepared-wal-tail-validation) · [性能报告](docs/performance-report-2026-10-30.md#prepared-wal-tail-cost)
 
 </details>
 

@@ -9,7 +9,7 @@
 
 ## 2026-11-29 · 结束待确认的写入时少读旧日志
 
-日志里积累了其他写入时，数据库可从最近的记录查找这一笔待确认的写入。已验证跨日志段和重启恢复。[功能测试](test-report.md#prepared-wal-tail-validation)
+日志里积累了其他写入时，数据库可从最近的记录查找这一笔待确认的写入。已验证跨日志段和重启恢复。[功能测试](test-report.md#prepared-wal-tail-validation) · [性能对照](performance-report-2026-10-30.md#prepared-wal-tail-cost)
 
 ## 2026-11-29 · 导入更新已有订单时使用它的最新内容
 
