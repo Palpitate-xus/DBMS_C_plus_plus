@@ -10519,6 +10519,27 @@ bool scanPinnedHeapPages(LockManager& locks, PageAllocator& allocator,
     }
     return true;
 }
+
+template<class RegisterRow, class VisitRow>
+bool scanVisibleUniqueHeap(LockManager& locks, PageAllocator& allocator,
+                           const std::string& database, const std::string& relation,
+                           const TableSchema& table, const StorageEngine::ReadView& view,
+                           const RegisterRow& registerRow, const VisitRow& visit) {
+    return scanPinnedHeapPages(locks, allocator, database, relation, table.formatVersion,
+        allocator.numPages(), [&](uint32_t pageId, PageWrapper& page) {
+            std::optional<CommitLog::HeapPageReader> statuses;
+            if (view.commitLog) statuses.emplace(*view.commitLog);
+            page.forEachLive([&](uint16_t slot, const char* data, size_t length) {
+                checkForQueryInterrupt();
+                const auto offset = scanPayloadOffset(data, length, table.formatVersion, table.len());
+                if (!offset || !visibleHeapTuple(view, statuses ? &*statuses : nullptr,
+                                                data, length, table.formatVersion)) return;
+                registerRow(StorageEngine::encodeRid(pageId, slot));
+                const CurrentScanTupleBinding tuple(castHeapHeader(data));
+                visit(pageId, slot, data + *offset, length - *offset);
+            });
+        });
+}
 } // namespace
 
 bool StorageEngine::forEachRow(const std::string& dbname, const std::string& tablename,
@@ -15197,7 +15218,7 @@ bool canDeferForeignKey(const TableSchema& table, const ForeignKey& key) {
 }
 
 template<class Value>
-DBStatus lockDeferrableForeignKey(LockManager& locks, const TableSchema& parent,
+DBStatus lockConstraintKey(LockManager& locks, const TableSchema& parent,
     const std::vector<size_t>& columns, Value valueAt, bool write) {
     std::vector<std::pair<size_t, std::string>> key;
     key.reserve(columns.size());
@@ -15306,6 +15327,49 @@ bool indexedUniqueForeignKeyExists(StorageEngine& engine, const std::string& dat
     return false;
 }
 
+template<class FreshView, class Scan, class Match>
+DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table,
+    const std::vector<size_t>& columns, const std::vector<std::string>& values,
+    const FreshView& freshView, const Scan& scan, const Match& match) {
+    auto& locks = engine.getLockManager();
+    const auto locked = lockConstraintKey(locks, table, columns,
+        [&](size_t i) -> const std::string& { return values[i]; }, true);
+    if (locked != DBStatus::OK) return locked;
+
+    using Removal = std::pair<int64_t, uint32_t>;
+    std::set<Removal> checkedRemovals;
+    for (;;) {
+        const auto view = freshView();
+        std::optional<Removal> removal;
+        bool duplicate = false;
+        if (!scan(view, [&](uint32_t page, uint16_t slot, const char* data, size_t len) {
+            if (duplicate) return;
+            const int64_t rid = StorageEngine::encodeRid(page, slot);
+            if (!match(rid, data, len)) return;
+
+            // UPDATE and DELETE hold the old heap row's lock until their
+            // final status is published. Wait outside the page scan.
+            const auto* tuple = g_scanHeapTuple;
+            if (tuple && view.commitLog && table.partitionType == TableSchema::PartitionType::None &&
+                !xmaxInvalid(tuple) && !xmaxIsLock(tuple)) {
+                const auto xid = tuple->t_fields.t_xmax;
+                const Removal candidate{rid, xid};
+                if (xid && xid != view.creatorTxnId && !checkedRemovals.count(candidate) &&
+                    view.commitLog->getStatus(static_cast<TxnId>(xid)) != CommitLog::Status::Aborted) {
+                    if (!removal) removal = candidate;
+                    return;
+                }
+            }
+            duplicate = true;
+        })) return DBStatus::IO_ERROR;
+        if (duplicate) return DBStatus::DUPLICATE_KEY;
+        if (!removal) return DBStatus::OK;
+        if (!locks.rowLockShared(table.tablename, removal->first))
+            return locks.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
+        checkedRemovals.insert(*removal);
+    }
+}
+
 template<class Check>
 const Check* deferredUniqueGroupEnd(const std::vector<Check>& checks,
                                     const Check& first, size_t& nextIndex) {
@@ -15372,7 +15436,7 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
             key[i] = engine.extractColumnValue(row, table, columns[i], database);
         // Hold the affected keys through publication. Fetch the visibility
         // snapshot after waiting so an earlier committer's key is visible.
-        const auto locked = lockDeferrableForeignKey(engine.getLockManager(), table, columns,
+        const auto locked = lockConstraintKey(engine.getLockManager(), table, columns,
             [&](size_t i) -> const std::string& { return key[i]; }, true);
         if (locked != DBStatus::OK) return locked;
         if (canonical) {
@@ -15677,7 +15741,7 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc, DBStatus& failure)
             referencedColumns.push_back(columnIndex);
         }
         if (key != localTbl.fks.end() && canDeferForeignKey(localTbl, *key)) {
-            failure = lockDeferrableForeignKey(lockManager_, refTbl, referencedColumns,
+            failure = lockConstraintKey(lockManager_, refTbl, referencedColumns,
                 [&](size_t index) -> const std::string& { return payloadValues[index]; }, false);
             if (failure != DBStatus::OK) return false;
             view = foreignKeyReadView();
@@ -33207,9 +33271,42 @@ DBStatus StorageEngine::insertInternal(
             }
         }
 
-        // Check single-column UNIQUE constraints (use B+ tree index if
-        // available). Deferred constraints queue their final value for the
-        // commit-time validation below.
+        const auto checkUniqueKey = [&](const std::vector<size_t>& columns,
+                                        const std::vector<std::string>& values) {
+            std::vector<bool> nulls(tbl.len());
+            const bool stored = tbl.formatVersion == DATA_FILE_FORMAT_VERSION &&
+                tbl.partitionType == TableSchema::PartitionType::None &&
+                std::none_of(columns.begin(), columns.end(), [&](size_t column) {
+                    return tbl.cols[column].generatedKind == 'v';
+                });
+            return checkImmediateUniqueKey(*this, tbl, columns, values,
+                [&] { return foreignKeyReadView(); },
+                [&](const ReadView& view, const auto& visit) {
+                    if (!stored) return forEachRow(dbname, tablename, visit, &view);
+                    ReadView autocommitView, commandInternalView;
+                    const auto* scanView = prepareRowScanView(dbname, tablename, &view, false,
+                        autocommitView, commandInternalView);
+                    noteScanSiread(dbname, tablename);
+                    auto* heap = getPageAllocator(dbname, tablename);
+                    return heap && scanVisibleUniqueHeap(lockManager_, *heap, dbname, tablename, tbl,
+                        *scanView, [&](int64_t rid) { noteScanSiread(dbname, tablename, rid); }, visit);
+                },
+                [&](int64_t rid, const char* data, size_t len) {
+                    const ScannedNullRowBinding binding(tbl, nulls, data, len);
+                    const std::string row(data, len);
+                    for (size_t i = 0; i < columns.size(); ++i) {
+                        const auto column = columns[i];
+                        const bool isNull = binding.active() ? nulls[column] :
+                            detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, rid, column);
+                        if (isNull || !constraintColumnValuesEqual(tbl.cols[column],
+                                extractColumnValue(row, tbl, column, dbname), values[i])) return false;
+                    }
+                    return true;
+                });
+        };
+
+        // Deferrable declarations still queue their final key for the
+        // corresponding statement or transaction boundary.
         for (size_t i = 0; i < tbl.len(); ++i) {
             const Column& col = tbl.cols[i];
             if (!col.isUnique) continue;
@@ -33218,45 +33315,10 @@ DBStatus StorageEngine::insertInternal(
                 actualNullColumns.count(col.dataName) != 0) {
                 continue;
             }
-            const std::string candidateKey =
-                canonicalColumnKeyValue(col, value->second);
-            const std::string& candidateValue = value->second;
             const std::string constraintName = tablename + "_" + col.dataName + "_key";
             if (scheduleUnique(constraintName, i)) continue;
-
-            bool duplicate = false;
-            BPTree* index = getSecondaryIndex(
-                dbname, tablename, col.dataName);
-            // Empty strings were historically omitted from secondary
-            // indexes because an empty index key also represented SQL NULL.
-            // Use the heap for that value so both legacy and newly-written
-            // rows participate in UNIQUE without changing on-disk keys.
-            // Keys at the fixed-width boundary also need a full-value check:
-            // an exact 20-byte value can collide with a longer value's prefix.
-            if (columnUsesBinaryCollation(col) && !candidateKey.empty() &&
-                candidateKey.size() < BP_KEY_LEN &&
-                index && index->isOpen()) {
-                duplicate = !index->searchMulti(candidateKey).empty();
-            } else if (!forEachRow(
-                           dbname, tablename,
-                           [&](uint32_t pageId, uint16_t slotId,
-                               const char* data,
-                               size_t length) {
-                               if (duplicate) return;
-                               const int64_t existingRid =
-                                   encodeRid(pageId, slotId);
-                               if (col.isNull && dbms::detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, existingRid, i)) {
-                                   return;
-                               }
-                               duplicate = constraintColumnValuesEqual(
-                                   col, extractColumnValue(
-                                            std::string(data, length), tbl,
-                                            i, dbname),
-                                   candidateValue);
-                           })) {
-                return DBStatus::IO_ERROR;
-            }
-            if (duplicate) return DBStatus::DUPLICATE_KEY;
+            const auto status = checkUniqueKey({i}, {value->second});
+            if (status != DBStatus::OK) return status;
         }
 
         // Check table-level composite UNIQUE constraints.
@@ -33288,32 +33350,8 @@ DBStatus StorageEngine::insertInternal(
             }
             if (containsNull || scheduleUnique(constraintName, columns.front())) continue;
 
-            bool duplicate = false;
-            if (!forEachRow(
-                    dbname, tablename,
-                    [&](uint32_t pageId, uint16_t slotId,
-                        const char* data,
-                        size_t length) {
-                        if (duplicate) return;
-                        const std::string row(data, length);
-                        const int64_t existingRid =
-                            encodeRid(pageId, slotId);
-                        std::vector<std::string> existingKey;
-                        existingKey.reserve(columns.size());
-                        for (const size_t columnIndex : columns) {
-                            if (tbl.cols[columnIndex].isNull &&
-                                dbms::detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, existingRid, columnIndex)) {
-                                return;
-                            }
-                            existingKey.push_back(extractColumnValue(
-                                row, tbl, columnIndex, dbname));
-                        }
-                        duplicate = constraintKeyValuesEqual(
-                            tbl, columns, existingKey, compositeKey);
-                    })) {
-                return DBStatus::IO_ERROR;
-            }
-            if (duplicate) return DBStatus::DUPLICATE_KEY;
+            const auto status = checkUniqueKey(columns, compositeKey);
+            if (status != DBStatus::OK) return status;
         }
 
         const auto validateStandaloneUniqueIndex = [&]
@@ -33334,31 +33372,7 @@ DBStatus StorageEngine::insertInternal(
                 candidateValues.push_back(value->second);
             }
 
-            bool duplicate = false;
-            if (!forEachRow(
-                    dbname, tablename,
-                    [&](uint32_t pageId, uint16_t slotId,
-                        const char* data, size_t length) {
-                        if (duplicate) return;
-                        const int64_t existingRid =
-                            encodeRid(pageId, slotId);
-                        const std::string row(data, length);
-                        std::vector<std::string> existingValues;
-                        existingValues.reserve(columns.size());
-                        for (const size_t columnIndex : columns) {
-                            if (tbl.cols[columnIndex].isNull &&
-                                dbms::detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, existingRid, columnIndex)) {
-                                return;
-                            }
-                            existingValues.push_back(extractColumnValue(
-                                row, tbl, columnIndex, dbname));
-                        }
-                        duplicate = constraintKeyValuesEqual(
-                            tbl, columns, existingValues, candidateValues);
-                    })) {
-                return DBStatus::IO_ERROR;
-            }
-            return duplicate ? DBStatus::DUPLICATE_KEY : DBStatus::OK;
+            return checkUniqueKey(columns, candidateValues);
         };
 
         for (const auto& metadata : secondaryIndexMetadata) {
@@ -34269,7 +34283,7 @@ DBStatus StorageEngine::insertInternal(
         }
         std::optional<ReadView> referenceView;
         if (canDeferForeignKey(tbl, fk)) {
-            const auto status = lockDeferrableForeignKey(lockManager_, refTbl, referencedColumns,
+            const auto status = lockConstraintKey(lockManager_, refTbl, referencedColumns,
                 [&](size_t index) -> const std::string& { return actualValues.at(fk.colNames[index]); }, false);
             if (status != DBStatus::OK) {
                 unlockTable();
@@ -37869,7 +37883,7 @@ DBStatus StorageEngine::removeInternal(
                                     values.push_back(std::move(value));
                                 }
                                 if (values.size() != referencedColumnIndices.size()) continue;
-                                dependencyScanStatus = lockDeferrableForeignKey(lockManager_, tbl, referencedColumnIndices,
+                                dependencyScanStatus = lockConstraintKey(lockManager_, tbl, referencedColumnIndices,
                                     [&](size_t index) -> const std::string& { return values[index]; }, true);
                                 if (dependencyScanStatus != DBStatus::OK) break;
                                 if (deferred) {
@@ -39564,14 +39578,9 @@ DBStatus StorageEngine::updateInternal(
     // from these.  Transactional updates keep OLD and NEW at separate RIDs.
     std::map<int64_t, std::map<std::string, std::string>> oldImages;
     std::map<int64_t, int64_t> newVersionRids;
-    // Heap scans use the command snapshot, so a later row in the same UPDATE
-    // cannot necessarily see an earlier row's new version. Track every
-    // immediate final key by its participating columns and compare with SQL
-    // equality semantics (including collation) before either version is
-    // allowed to land. Deferred constraints remain commit-time checks.
-    std::map<std::vector<size_t>,
-             std::vector<std::pair<int64_t, std::vector<std::string>>>>
-        statementImmediateUniqueKeys;
+    // Primary-key checks still scan the command snapshot. Track its new
+    // keys that earlier rows of the same UPDATE have already written.
+    std::vector<std::pair<int64_t, std::vector<std::string>>> statementPrimaryKeys;
     std::vector<bool> uniqueScanNulls(tbl.len());
     std::vector<bool> oldVirtualNulls(tbl.len());
     for (int64_t rid : matchIds) {
@@ -40486,7 +40495,7 @@ DBStatus StorageEngine::updateInternal(
                 }
                 std::optional<ReadView> referenceView;
                 if (canDeferForeignKey(tbl, foreignKey)) {
-                    const auto status = lockDeferrableForeignKey(lockManager_, referenced, referencedColumns,
+                    const auto status = lockConstraintKey(lockManager_, referenced, referencedColumns,
                         [&](size_t index) -> const std::string& { return localValues[index]; }, false);
                     if (status != DBStatus::OK) {
                         lockManager_.unlock(tablename);
@@ -40548,7 +40557,7 @@ DBStatus StorageEngine::updateInternal(
         std::vector<DeferredCheck> pendingDeferredUniqueChecks;
         const auto validateUniqueUpdate = [&](
                 const std::vector<size_t>& columns,
-                const std::string& constraintName) -> DBStatus {
+                const std::string& constraintName, bool primary = false) -> DBStatus {
             if (columns.empty()) return DBStatus::OK;
             std::vector<std::string> newValues;
             newValues.reserve(columns.size());
@@ -40588,15 +40597,13 @@ DBStatus StorageEngine::updateInternal(
                 return DBStatus::OK;
             }
 
-            auto& statementKeys = statementImmediateUniqueKeys[columns];
             bool alreadyRecordedForRow = false;
-            for (const auto& [otherRid, otherValues] : statementKeys) {
-                if (!constraintKeyValuesEqual(
-                        tbl, columns, otherValues, newValues)) {
-                    continue;
+            if (primary) {
+                for (const auto& [otherRid, otherValues] : statementPrimaryKeys) {
+                    if (!constraintKeyValuesEqual(tbl, columns, otherValues, newValues)) continue;
+                    if (otherRid != rid) return DBStatus::DUPLICATE_KEY;
+                    alreadyRecordedForRow = true;
                 }
-                if (otherRid != rid) return DBStatus::DUPLICATE_KEY;
-                alreadyRecordedForRow = true;
             }
 
             std::optional<StoredIntegerField> integerField;
@@ -40612,15 +40619,13 @@ DBStatus StorageEngine::updateInternal(
                 }
             }
 
-            bool duplicate = false;
             const auto checkRow = [&](int64_t otherRid, const char* data, size_t length) {
-                if (duplicate || otherRid == rid) return;
+                if (otherRid == rid) return false;
                 const ScannedNullRowBinding binding(tbl, uniqueScanNulls, data, length);
                 if (integerValue && binding.active()) {
-                    if (uniqueScanNulls[columns.front()]) return;
+                    if (uniqueScanNulls[columns.front()]) return false;
                     if (const auto stored = integerField->read({data, length})) {
-                        duplicate = *stored == *integerValue;
-                        return;
+                        return *stored == *integerValue;
                     }
                 }
                 const std::string otherRow(data, length);
@@ -40630,51 +40635,41 @@ DBStatus StorageEngine::updateInternal(
                         detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, otherRid, columnIndex);
                     if (isNull || !constraintColumnValuesEqual(tbl.cols[columnIndex],
                             extractColumnValue(otherRow, tbl, columnIndex, dbname),
-                            newValues[valueIndex])) return;
+                            newValues[valueIndex])) return false;
                 }
-                duplicate = true;
+                return true;
             };
 
-            bool scanOk;
-            // Checks of stored values cannot run a nested SQL command. Keep
-            // finalized transaction statuses only while visiting one pinned
-            // page and keep using the same statement snapshot for visibility.
-            if (tbl.formatVersion == DATA_FILE_FORMAT_VERSION &&
-                std::none_of(columns.begin(), columns.end(), [&](size_t column) {
-                    return tbl.cols[column].generatedKind == 'v';
-                })) {
+            const auto scan = [&](const ReadView& view, const auto& visit) {
+                // Stored values can use the same transaction states throughout a page.
+                if (tbl.formatVersion != DATA_FILE_FORMAT_VERSION ||
+                    std::any_of(columns.begin(), columns.end(), [&](size_t column) {
+                        return tbl.cols[column].generatedKind == 'v';
+                    })) return forEachRow(dbname, tablename, visit, &view);
+
                 ReadView autocommitView, commandInternalView;
-                const auto* view = prepareRowScanView(dbname, tablename, nullptr, false,
-                                                      autocommitView, commandInternalView);
+                const auto* scanView = prepareRowScanView(dbname, tablename, &view, false,
+                    autocommitView, commandInternalView);
                 noteScanSiread(dbname, tablename);
                 auto* heap = getPageAllocator(dbname, tablename);
-                if (!heap || heap != pa) return DBStatus::IO_ERROR;
-                scanOk = scanPinnedHeapPages(lockManager_, *heap, dbname, tablename,
-                    tbl.formatVersion, heap->numPages(), [&](uint32_t pageId, PageWrapper& page) {
-                        std::optional<CommitLog::HeapPageReader> statuses;
-                        if (view->commitLog) statuses.emplace(*view->commitLog);
-                        page.forEachLive([&](uint16_t slot, const char* data, size_t length) {
-                            checkForQueryInterrupt();
-                            const auto offset = scanPayloadOffset(data, length, tbl.formatVersion, tbl.len());
-                            if (!offset || !visibleHeapTuple(*view, statuses ? &*statuses : nullptr,
-                                                            data, length, tbl.formatVersion)) return;
-                            const int64_t otherRid = encodeRid(pageId, slot);
-                            noteScanSiread(dbname, tablename, otherRid);
-                            const CurrentScanTupleBinding tuple(castHeapHeader(data));
-                            checkRow(otherRid, data + *offset, length - *offset);
-                        });
-                    });
-            } else {
-                scanOk = forEachRow(dbname, tablename,
-                    [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
-                        checkRow(encodeRid(page, slot), data, length);
-                    });
+                if (!heap || heap != pa) return false;
+                return scanVisibleUniqueHeap(lockManager_, *heap, dbname, tablename, tbl, *scanView,
+                    [&](int64_t rid) { noteScanSiread(dbname, tablename, rid); }, visit);
+            };
+
+            if (!primary) {
+                return checkImmediateUniqueKey(*this, tbl, columns, newValues,
+                    [&] { return foreignKeyReadView(); }, scan, checkRow);
             }
-            if (!scanOk) return DBStatus::IO_ERROR;
+            ReadView autocommitView, commandInternalView;
+            const auto* view = prepareRowScanView(dbname, tablename, nullptr, false,
+                                                  autocommitView, commandInternalView);
+            bool duplicate = false;
+            if (!scan(*view, [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
+                    if (!duplicate && checkRow(encodeRid(page, slot), data, length)) duplicate = true;
+                })) return DBStatus::IO_ERROR;
             if (duplicate) return DBStatus::DUPLICATE_KEY;
-            if (!alreadyRecordedForRow) {
-                statementKeys.emplace_back(rid, std::move(newValues));
-            }
+            if (!alreadyRecordedForRow) statementPrimaryKeys.emplace_back(rid, std::move(newValues));
             return DBStatus::OK;
         };
 
@@ -40692,7 +40687,7 @@ DBStatus StorageEngine::updateInternal(
             // empty constraint name prevents the UNIQUE deferral branch while
             // reusing its collation-aware tuple scan.
             const DBStatus primaryStatus =
-                validateUniqueUpdate(primaryColumns, {});
+                validateUniqueUpdate(primaryColumns, {}, true);
             if (primaryStatus != DBStatus::OK) {
                 lockManager_.unlock(tablename);
                 return primaryStatus;
@@ -41011,7 +41006,7 @@ DBStatus StorageEngine::updateInternal(
 
                         const bool guarded = fk.onUpdate == "noaction" && canDeferForeignKey(otherTbl, fk);
                         if (guarded) {
-                            dependencyScanStatus = lockDeferrableForeignKey(lockManager_, tbl, referencedColumnIndices,
+                            dependencyScanStatus = lockConstraintKey(lockManager_, tbl, referencedColumnIndices,
                                 [&](size_t index) -> const std::string& { return oldReferencedValues[index]; }, true);
                             if (dependencyScanStatus != DBStatus::OK) break;
                         }

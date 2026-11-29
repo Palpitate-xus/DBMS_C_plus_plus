@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Immediate UNIQUE keys produced by one UPDATE are statement-visible."""
+"""Check UNIQUE keys across rows, statements and concurrent transactions."""
 
 import importlib.util
 from functools import partial
@@ -205,6 +205,61 @@ def check_concurrent_key_reuse(client, runner, writer_sock, reader_sock):
     reader(contents, "SELECT 1", (("2", "10", "1"),))
 
 
+def check_concurrent_immediate_unique_keys(client, runner, writer_sock, reader_sock):
+    writer = partial(check_query, client, runner, writer_sock)
+    reader = partial(check_query, client, runner, reader_sock)
+    reader("SET lock_timeout='200ms'", "SET")
+    for table, declaration in (
+        ("immediate_column", "k int UNIQUE,j int DEFAULT 1"),
+        ("immediate_pair", "k int,j int DEFAULT 1,CONSTRAINT immediate_key UNIQUE(k,j)"),
+        ("immediate_index", "k int,j int DEFAULT 1"),
+    ):
+        writer(f"CREATE TABLE {table}(id int PRIMARY KEY,{declaration})", "CREATE TABLE")
+        if table == "immediate_index":
+            writer(f"CREATE UNIQUE INDEX immediate_index_key ON {table}(k)", "CREATE INDEX")
+
+        def seed():
+            writer(f"TRUNCATE {table}", "TRUNCATE TABLE")
+            writer(f"INSERT INTO {table}(id,k) VALUES(1,10),(2,20)", "INSERT 0 2")
+
+        insert = f"INSERT INTO {table}(id,k) VALUES(4,30)"
+        update = f"UPDATE {table} SET k=30 WHERE id=2"
+        count = f"SELECT count(*) FROM {table} WHERE k=30"
+        for first, tag in ((f"UPDATE {table} SET k=30 WHERE id=1", "UPDATE 1"),
+                           (f"INSERT INTO {table}(id,k) VALUES(3,30)", "INSERT 0 1")):
+            for competing in (insert, update):
+                seed()
+                writer("BEGIN", "BEGIN", ready=b"T")
+                writer(first, tag, ready=b"T")
+                reader("BEGIN", "BEGIN", ready=b"T")
+                reader(competing, state="55P03", ready=b"E")
+                writer("COMMIT", "COMMIT")
+                reader("COMMIT", "ROLLBACK")
+                reader(competing, state="23505")
+                reader(count, "SELECT 1", (("1",),))
+
+        seed()
+        writer("BEGIN", "BEGIN", ready=b"T")
+        writer(f"INSERT INTO {table}(id,k) VALUES(3,30)", "INSERT 0 1", ready=b"T")
+        reader(update, state="55P03")
+        writer("ROLLBACK", "ROLLBACK")
+        reader(update, "UPDATE 1")
+        reader(count, "SELECT 1", (("1",),))
+
+        seed()
+        writer("BEGIN", "BEGIN", ready=b"T")
+        writer(f"DELETE FROM {table} WHERE id=1", "DELETE 1", ready=b"T")
+        old_key = f"UPDATE {table} SET k=10 WHERE id=2 RETURNING id,k"
+        reader(old_key, state="55P03")
+        writer("COMMIT", "COMMIT")
+        reader(old_key, "UPDATE 1", (("2", "10"),))
+
+    writer("CREATE TABLE immediate_shift(id int PRIMARY KEY,k int UNIQUE)", "CREATE TABLE")
+    writer("INSERT INTO immediate_shift VALUES(1,1),(2,2),(3,3)", "INSERT 0 3")
+    writer("UPDATE immediate_shift SET k=k-1", "UPDATE 3")
+    writer("SELECT k FROM immediate_shift ORDER BY id", "SELECT 3", (("0",), ("1",), ("2",)))
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -315,6 +370,7 @@ def main():
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
             client.startup(peer, "alice", "info")
             check_concurrent_key_reuse(client, runner, sock, peer)
+            check_concurrent_immediate_unique_keys(client, runner, sock, peer)
         print("[UNIQUE UPDATE BATCH PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)
