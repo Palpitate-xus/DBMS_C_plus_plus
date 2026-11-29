@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 生成列的计算方式
+
+建表或加列时，`GENERATED ALWAYS AS (公式)` 默认采用 `VIRTUAL`。普通可空列在读取值时计算，有 `NOT NULL` 或引用该列的检查约束时，写入也会检查公式的结果。`STORED` 在写入时保存结果。升级保留现有列的定义。普通整数、整数数组和自定义类型的具体支持范围见测试报告。[SQL 示例](MANUAL.md#generated-minutes) · [兼容性测试](test-report.md#generated-kind)
+
 ## 2026-11-28 · TABLE 查询
 
 `TABLE` 读取普通表、普通视图或已填充物化视图的所有列，支持受测的模式限定、继承、`ONLY`、排序、行数限制以及 `WITH`、`FROM`、集合运算、普通视图定义和 `INSERT` 来源。参数化的 `LIMIT` 可通过客户端协议设置。用 `EXPLAIN TABLE` 查看执行计划。直接在 `TABLE` 关系名之后添加别名或 `WHERE` 会报语法错误。 [表查询测试](test-report.md#table-query-root-20261128)

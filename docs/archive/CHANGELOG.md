@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 按部门合计工时，能区分零工时和未填工时
+
+一个部门填了 0 小时，合计就是 0 分钟。如果整个部门都没填，合计结果会留空。
+
+[SQL 示例](../MANUAL.md#department-minutes) · [测试结果](../test-report.md#grouped-input-read) · [性能报告](../performance-report-2026-10-30.md#grouped-input-read-cost)
+
 ## 2026-11-29 · 列名里有加号，也能正确分组
 
 如果工时表有一列叫“早班+晚班”，现在可以按这列的值统计班次数。以前数据库有时会把列名里的加号当成加法。

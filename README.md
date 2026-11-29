@@ -1,18 +1,17 @@
 # DBMS C++
 
-用 C++ 编写的关系型数据库。可以用自带的命令行或 PostgreSQL 客户端 `psql` 执行 SQL。
+用 C++ 编写的关系型数据库。可以用自带的命令行或 PostgreSQL 客户端 `psql` 建表、写入数据和执行 SQL 查询。
 
 ## 快速开始
 
-在 Linux 上安装编译依赖，然后在项目根目录运行以下命令。[依赖列表](docs/PACKAGING.md#编译依赖)
+在 Linux 上装好[编译依赖](docs/PACKAGING.md#编译依赖)，在项目根目录编译数据库。
 
 ```sh
 cmake -S . -B build/cmake
 cmake --build build/cmake --target dbms_main --parallel 2
-./build/cmake/dbms_main --version
 ```
 
-首次使用请先按手册启动数据库并登录。下面的例子建一张订单表，再查出订购数量至少为 3 的订单。[启动和登录](docs/MANUAL.md#运行)
+[启动数据库并登录](docs/MANUAL.md#运行)后，试试查出订购数量至少为 3 的订单。
 
 ```sql
 CREATE TABLE orders (id integer PRIMARY KEY, quantity integer);
@@ -20,30 +19,28 @@ INSERT INTO orders (id, quantity) VALUES (1, 2), (2, 5);
 SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 ```
 
-结果只有一行，订单编号是 2，订购数量是 5。
-
-[使用手册](docs/MANUAL.md#目录) · [文档目录](docs/README.md)
+结果只有一笔订单，编号为 2，数量为 5。[使用手册](docs/MANUAL.md#目录) · [文档目录](docs/README.md)
 
 ## 最近更新
 
 <details>
-<summary>汇总班次编号时，可以把工时未填的班次排在最后</summary>
+<summary>工时表里的分钟数，默认在读取时换算</summary>
 
-列出每个部门的班次编号时，可以先按工时排序，把没填工时的班次放在最后，再按编号排列工时相同的班次。以前这样写会报错。
-
-</details>
-
-<details>
-<summary>修复按工时筛选时漏算记录的问题</summary>
-
-过去，按自动换算的分钟数筛选时，报表可能把 2 小时的记录漏掉。现在统计超过 60 分钟的记录，这一条也会计入所在部门。
+新建工时表时，可以只填小时数，读取分钟数时再自动换算。要在写入时算好并保存，在列定义末尾加上 `STORED`。已有表沿用建表时的设置。
 
 </details>
 
 <details>
-<summary>按部门合计工时，能区分零工时和未填工时</summary>
+<summary>没填工时的班次可以排在最后</summary>
 
-一个部门填了 0 小时，合计就是 0 分钟。如果整个部门都没填，合计结果会留空。
+列出每个部门的班次时，现在可以把没填工时的放在最后。两个班次工时相同，还可以按编号排序。
+
+</details>
+
+<details>
+<summary>修复工时报表漏算班次的问题</summary>
+
+一个班次填了 2 小时，换算成分钟就是 120。以前统计超过 60 分钟的班次时可能漏掉这一班，现在会计入所在部门。
 
 </details>
 

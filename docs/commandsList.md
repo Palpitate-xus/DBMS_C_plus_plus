@@ -109,6 +109,8 @@ CREATE TABLE table_name (
 | `data_type` | `STRING` | 列数据类型，见 [数据类型](#8-数据类型) |
 | `column_flags` | `FLAG...` | 可选，空格分隔：`NOT NULL`、`PRIMARY KEY`、`UNIQUE`、`AUTO_INCREMENT`、`DEFAULT 'value'` |
 
+用其他列的值计算这一列时，可以写 `GENERATED ALWAYS AS (表达式) [VIRTUAL | STORED]`。默认在读取时计算，显式写 `STORED` 会在写入时算好并保存。[工时换算示例](MANUAL.md#generated-minutes)
+
 **返回值** 文本提示创建结果。
 
 **示例**

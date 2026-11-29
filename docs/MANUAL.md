@@ -620,6 +620,22 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="generated-minutes"></a>
+### 把工时自动换算成分钟
+
+每个班次只填小时数。下面的 `minutes` 列在查询时把小时换算成分钟。修改小时数后，再查就能看到新的分钟数。
+
+```sql
+CREATE TABLE shifts (id integer PRIMARY KEY, hours integer,
+                     minutes integer GENERATED ALWAYS AS (hours * 60));
+INSERT INTO shifts (id, hours) VALUES (1, 2);
+SELECT minutes FROM shifts WHERE id = 1;
+UPDATE shifts SET hours = 3 WHERE id = 1;
+SELECT minutes FROM shifts WHERE id = 1;
+```
+
+两次查询依次得到 `120` 和 `180`。如果希望在写入时计算并保存结果，把列定义写成 `minutes integer GENERATED ALWAYS AS (hours * 60) STORED`。升级前创建的列继续按原来的方式计算。[测试结果](test-report.md#generated-kind) · [两种写法的实测耗时](performance-report-2026-10-30.md#generated-kind-cost)
+
 <a id="department-shifts"></a>
 ### 按工时列出各部门的班次
 

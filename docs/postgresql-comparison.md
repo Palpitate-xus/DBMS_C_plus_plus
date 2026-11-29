@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 一列的值何时按公式计算
+
+PostgreSQL 18 在读取虚拟生成列时计算结果，显式写 `STORED` 则在写入时计算并保存。省略这两个关键字时，PostgreSQL 和 SQLite 都默认按读取时计算。DuckDB 也支持读取时计算的列。PostgreSQL 在建表时还会检查虚拟列的结果类型及公式中用到的类型和函数。[PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [PostgreSQL 18.6 类型与表达式检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c) · [SQLite 生成列](https://www.sqlite.org/gencol.html) · [DuckDB 建表说明](https://duckdb.org/docs/stable/sql/statements/create_table#generated-columns)
+
+本库现在用同一规则处理建表和加列。已有表继续使用原定义。对于新建的虚拟列，直接声明受测的自定义域、枚举或复合类型会报错。公式内部的自定义类型和列引用仍有差异。[手册示例](MANUAL.md#generated-minutes) · [逐项对照](test-report.md#generated-kind) · [读写耗时](performance-report-2026-10-30.md#generated-kind-cost)
+
 ## 2026-11-29 · 汇总时按多列排序和按整数范围筛选
 
 PostgreSQL 允许在汇总函数里按多列排序，每列分别指定方向和空值位置。PostgreSQL 的执行器会在逐行读取之前把表达式整理为执行指令。SQLite 的虚拟机用比较指令读取寄存器中的值，DuckDB 的比较表达式执行器按数据类型筛选行。[PostgreSQL 汇总函数语法](https://www.postgresql.org/docs/18/sql-expressions.html#SYNTAX-AGGREGATES) · [PostgreSQL 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c) · [SQLite 指令](https://sqlite.org/opcode.html) · [DuckDB 比较执行器](https://github.com/duckdb/duckdb/blob/main/src/execution/expression_executor/execute_comparison.cpp)
