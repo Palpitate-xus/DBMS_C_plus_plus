@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 修改列定义时需要记录的数据
+
+PostgreSQL 更改默认值时替换系统目录记录，改存储公式时才安排重写表数据。SQLite 的回滚日志保存要修改的页在修改前的内容。DuckDB 把事务内记录的改动写入 WAL。这三种实现说明改少量定义可以只记录相关改动。[PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L8104) · [SQLite 回滚日志](https://www.sqlite.org/atomiccommit.html) · [DuckDB 事务源码](https://github.com/duckdb/duckdb/blob/main/src/transaction/duck_transaction.cpp)
+
+本库单独执行受测列定义修改时改用较小的恢复记录。服务器重启会根据提交记录决定恢复旧定义还是保留新定义。受测的四种修改更接近 PostgreSQL，但耗时仍有差距。[两轮耗时](performance-report-2026-10-30.md#column-definition-autocommit-cost) · [恢复检查](test-report.md#column-definition-autocommit-tests)
+
 ## 2026-11-29 · 改写已有表的计算公式
 
 PostgreSQL 18.6 改存储列的公式时重算已有值、维护索引并清除该列的统计数据。更换虚拟公式只改变以后读取时用的定义，如有非空约束则核查现有记录。取消存储公式会保留结果并把列变为普通列。[PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L8104)

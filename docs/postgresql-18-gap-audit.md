@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 列定义修改后的恢复
+
+普通表单条改公式或默认值已核对提交、中途故障和重启行为。生成列（CONS-05）和启动恢复（WAL-05）继续记为部分实现。分区表和更完整的目录日志还待补齐。[恢复结果](test-report.md#column-definition-autocommit-tests) · [性能对照](performance-report-2026-10-30.md#column-definition-autocommit-cost)
+
 ## 2026-11-29 · 修改或取消生成列的公式
 
 普通表支持更换虚拟、存储公式，以及取消存储公式并继续读写该列。分区表、递归修改子表、部分涉及外键的改写和完整的表达式依赖仍待实现。生成列（CONS-05）继续记为部分实现。[对照结果](test-report.md#replace-generation-expression) · [改表耗时](performance-report-2026-10-30.md#replace-generation-expression-cost)

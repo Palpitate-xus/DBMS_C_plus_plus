@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 单独修改公式或默认值
+
+客户端以普通 SQL 请求单独在普通表执行换虚拟公式、取消存储公式、设置默认值或删除默认值时，程序保存本次修改所需的恢复文件。虚拟列带非空约束时仍验证现有行。显式事务、扩展协议的隐式事务和同一语句中的多项修改采用事务备份。[回滚和重启检查](test-report.md#column-definition-autocommit-tests)
+
 ## 2026-11-29 · 修改已有计算列
 
 普通表使用 `ALTER COLUMN … SET EXPRESSION AS (公式)` 换公式。存储列已有的值会重算，虚拟列在查询时使用新公式。使用 `DROP EXPRESSION` 可停止存储列的计算，已有值和约束仍有效。`DROP EXPRESSION IF EXISTS` 对普通列给出提示，对不存在的列或虚拟列仍报错。[用法](MANUAL.md#replace-order-formula) · [通过的范围和限制](test-report.md#replace-generation-expression)

@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 单独更改列公式和默认值更快
+
+换一列查询时用的公式，或改新记录默认填什么，数据库只需备好恢复这次修改所需的文件。 已检查提交前后的恢复、旧数据及后续写入。[测试结果](test-report.md#column-definition-autocommit-tests) · [耗时对照](performance-report-2026-10-30.md#column-definition-autocommit-cost)
+
 ## 2026-11-29 · 可以改已有表的计算公式
 
 改存储列的公式会重新计算旧记录。取消存储公式会保留已有值，之后可以手工填写。改虚拟公式在读取时生效。当前仅支持已验证的普通表路径，涉及分区、递归修改子表及外键的存储列改写仍有限制。[订单折扣示例](MANUAL.md#replace-order-formula) · [恢复和兼容性测试](test-report.md#replace-generation-expression)
