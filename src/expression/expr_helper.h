@@ -232,6 +232,9 @@ public:
     // An unknown range or opaque subquery leaves the original expression intact.
     static bool bindSingleTableColumns(Expr& expression, const TableSchema& table);
 
+    // Complete set of column names in a stored expression, or no result for opaque syntax.
+    static std::optional<std::set<std::string>> referencedColumns(const std::string& exprSql);
+
     // Parse an expression and report whether it references a logical column.
     // nullopt means the stored expression could not be parsed safely.
     static std::optional<bool> referencesColumn(

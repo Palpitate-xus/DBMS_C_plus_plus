@@ -2434,14 +2434,14 @@ ExprValue ExprEvaluator::evalUnaryOp(const UnaryOpExpr* e, const RowContext& ctx
                 [](const auto& field) { return !field.isNull; }) ? "t" : "f");
         return ExprValue("boolean", v.isNull ? "f" : "t", false);
     }
-    if (op.find("is true") != std::string::npos) {
+    if (op == "is true" || op == "is not true") {
         bool r = !v.isNull && v.asBool();
-        if (op.find("not") != std::string::npos) r = !r;
+        if (op == "is not true") r = !r;
         return ExprValue("boolean", r ? "t" : "f", false);
     }
-    if (op.find("is false") != std::string::npos) {
+    if (op == "is false" || op == "is not false") {
         bool r = !v.isNull && !v.asBool();
-        if (op.find("not") != std::string::npos) r = !r;
+        if (op == "is not false") r = !r;
         return ExprValue("boolean", r ? "t" : "f", false);
     }
     if (op == "is unknown" || op == "is not unknown") {

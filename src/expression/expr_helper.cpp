@@ -2875,6 +2875,18 @@ bool ExprHelper::bindSingleTableColumns(Expr& expression, const TableSchema& tab
     return true;
 }
 
+std::optional<std::set<std::string>> ExprHelper::referencedColumns(const std::string& exprSql) {
+    ParseResult parsed;
+    const Expr* expression = parseStoredExpression(exprSql, parsed);
+    std::set<std::string> names;
+    if (!expression || !visitStoredColumnReferences(expression, [&](const ColumnRefExpr& column) {
+            if (column.isWildcard) return false;
+            names.insert(column.column);
+            return true;
+        })) return std::nullopt;
+    return names;
+}
+
 std::optional<bool> ExprHelper::referencesColumn(
     const std::string& exprSql, const std::string& columnName) {
     if (exprSql.empty()) return false;

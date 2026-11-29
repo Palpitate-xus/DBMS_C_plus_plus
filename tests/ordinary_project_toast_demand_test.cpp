@@ -185,6 +185,34 @@ int main() {
   {
    HiddenToast hidden(db,"ptd_virtual");
    group("unselected virtual targets do not demand LOB",[&]{matches(run(db,"ptd_virtual",virt,{"id","n"}),{{"1",Cell{}},{"2","2"}},"stored subset, both virtual targets unselected");hidden.noReplacement();});
+   group("grouped filters read their base fields", [&] {
+     for (bool parallel : {false, true}) {
+       const auto filtered = [&](const std::string& predicate) {
+         StorageEngine::AggItem item{"count", "*", {}, {}};
+         auto query = std::make_shared<PreparedQuery>(g_engine.prepareBoundQuery(db,
+             "SELECT id,count(*) FILTER (WHERE " + predicate + ") FROM ptd_virtual GROUP BY id"));
+         item.filterExecution = std::make_shared<PreparedQueryExecution>(query, &g_engine, db);
+         item.filterTarget = 1;
+         std::vector<StorageEngine::AggItem> items{item};
+         std::vector<std::string> keys{"id"};
+         auto scan = std::make_unique<TableScanOp>(&g_engine, db, virt.tablename);
+         OpPtr plan;
+         if (parallel) plan = std::make_unique<ParallelGroupAggregateOp>(std::move(scan), virt, keys,
+                                                                         items, std::vector<std::string>{}, 2);
+         else plan = std::make_unique<GroupAggregateOp>(std::move(scan), virt, keys,
+                                                        std::vector<std::vector<std::string>>{}, items);
+         return QueryPlanner::executePlanChecked(std::move(plan));
+       };
+       const auto result = filtered("good>1");
+       need(result.ok && result.structuredRowsAvailable &&
+            result.structuredRows == std::vector<std::vector<std::string>>{{"1","0"},{"2","1"}} &&
+            result.structuredNulls == std::vector<std::vector<bool>>(2, {false, false}),
+            "bound virtual predicate reads n while the unused TOAST file is unavailable");
+       const auto demanded = filtered("length(pad)>0");
+       need(!demanded.ok && demanded.rows.empty(), "unavailable filter dependency fails the whole query");
+       hidden.noReplacement();
+     }
+   });
    group("selected virtual retains complete input owner",[&]{const auto result=run(db,"ptd_virtual",virt,{"id","good"});need(result.failed&&result.rows.empty(),"selected virtual keeps original complete physical input read/error");hidden.noReplacement();});
   }
   std::cout<<"ORDINARY_PROJECT_TOAST_DEMAND groups="<<groups<<" checks="<<checks<<" failures="<<failures<<'\n';

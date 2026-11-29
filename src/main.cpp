@@ -21329,11 +21329,11 @@ class PreparedWithDmlRuntime {
             const dbms::TableSchema& schema) const {
         if (canReadWholeTable(session_, table)) return;
         if(!checkTablePermission(session_,table,dbms::StorageEngine::TablePrivilege::Select))
-            throw dbms::DbError("42501","permission denied for mutation source");
+            throw dbms::DbError("42501", "permission denied for table " + table);
         const auto columns=selectedColumns(owner,range,schema);
         if(!columns.empty() && !g_engine.hasColumnPermission(session_.currentDB,table,
             effectiveSessionRole(session_),dbms::StorageEngine::TablePrivilege::Select,columns))
-            throw dbms::DbError("42501","permission denied for selected mutation source columns");
+            throw dbms::DbError("42501", "permission denied for selected columns of table " + table);
     }
     static bool ordinaryPhysicalRange(const dbms::PreparedQuery::SourceRange& range) {
         return range.source && range.source->type==dbms::FromItem::Type::Table &&
@@ -22402,6 +22402,61 @@ public:
         // This is the actual execution/EXPLAIN root. Child factories retain
         // the false default so pruning is not undone by child construction.
         return selectPlan(select,validation_.context(),queryFrames_,true,true);
+    }
+    // Bind aggregate predicates to the same role and protected child-query
+    // reader as an ordinary SELECT, including when the input table is empty.
+    static void bindGroupFilters(Session& session, const dbms::SelectStmt& select, const string& sql,
+            const vector<pair<size_t, size_t>>& targets, vector<dbms::StorageEngine::AggItem>& items) {
+        const bool direct = select.fromClause && select.fromClause->type == dbms::FromItem::Type::Table;
+        string filterSql;
+        if (direct) {
+            // Keep the original range and aliases. The aggregate argument and
+            // its ordering have their own binder, independent of the predicate.
+            const auto& from = *select.fromClause;
+            filterSql = "SELECT ";
+            for (size_t i = 0; i < targets.size(); ++i) {
+                const auto& call = static_cast<const dbms::FunctionCallExpr&>(
+                    *select.selectList[targets[i].second].expr);
+                const auto& predicate = *call.filter;
+                if (predicate.sourceBegin >= predicate.sourceEnd || predicate.sourceEnd > sql.size())
+                    throw dbms::DbError("XX000", "grouped FILTER lost its original SQL");
+                if (i) filterSql += ", ";
+                filterSql += "count(*) FILTER (WHERE " + sql.substr(predicate.sourceBegin,
+                    predicate.sourceEnd - predicate.sourceBegin) + ")";
+            }
+            filterSql += " FROM " + from.tableName;
+            if (!from.alias.empty()) filterSql += " AS " + from.alias;
+            for (size_t i = 0; i < from.columnAliases.size(); ++i)
+                filterSql += (i ? ", " : " (") + from.columnAliases[i];
+            if (!from.columnAliases.empty()) filterSql += ")";
+        }
+        auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(session, direct ? filterSql : sql));
+        auto runtime = make_shared<PreparedWithDmlRuntime>(session, query);
+        for (const auto& range : query->sourceRanges) {
+            if (range.viewQuery) {
+                const auto view = range.relationSchema.empty() || range.relationSchema == "public"
+                    ? range.relationName : range.relationSchema + "." + range.relationName;
+                if (!canReadWholeTable(session, view))
+                    throw dbms::DbError("42501", "permission denied for view source");
+            } else if (ordinaryPhysicalRange(range)) {
+                auto table = physical(range, session);
+                if (range.relationSchema.empty()) {
+                    if (const auto* cte = findQueryCteBinding(session, range.relationName)) table = *cte;
+                }
+                if (!canReadWholeTable(session, table))
+                    runtime->checkPhysicalSourcePermission(query->ast.get(), range, table,
+                        g_engine.getTableSchema(session.currentDB, table));
+            }
+        }
+        auto execution = make_shared<dbms::PreparedQueryExecution>(query, &g_engine, session.currentDB);
+        execution->setChildCursorFactory([runtime](const dbms::Stmt* child, const dbms::RowContext& row) {
+            return runtime->cursorFactory({})(child, row);
+        });
+        for (size_t i = 0; i < targets.size(); ++i) {
+            auto& item = items.at(targets[i].first);
+            item.filterExecution = execution;
+            item.filterTarget = direct ? i : targets[i].second;
+        }
     }
     dbms::OpPtr mutationPlan() {
         auto* statement=query_->ast.get();
@@ -35846,7 +35901,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                             // Normalize IS [NOT] NULL before converting to the
                             // legacy predicate form, as in WHERE. Whitespace
                             // inside quoted SQL literals must remain intact.
-                            if (typedAggregateTargets.empty()) {
+                            if (!groupByCols.empty() && extractCall && extractCall->filter) {
+                                filterConds.push_back("typedexpr " + filterStr);
+                            } else if (typedAggregateTargets.empty()) {
                                 // A proven SQL ColumnRef/literal comparison
                                 // lowers through the same real source scope.
                                 // Unsupported predicates keep their old owner.
@@ -36168,8 +36225,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                                     }
                                 }
                             }
-                        } else if ((item.find("(select") != string::npos ||
-                                    item.find("(SELECT") != string::npos) &&
+                        } else if ((itemBase.find("(select") != string::npos ||
+                                    itemBase.find("(SELECT") != string::npos) &&
                                    !(extractCall && dbms::bitwise::aggregateOperator(func) &&
                                      !extractCall->aggregateOrderKeys.empty())) {
                             // Aggregate combined with a scalar subquery
@@ -37506,6 +37563,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             }
             size_t aggregateItemIndex = 0;
             size_t pureAggregateIndex = 0;
+            std::vector<std::pair<size_t, size_t>> groupedFilters;
             size_t extraResultIndex = groupByCols.size() + pureAgg.size();
             groupProjectionComplete = true;
             for (size_t ei = 0; ei < exprTypes.size(); ++ei) {
@@ -37573,8 +37631,12 @@ static bool executeInternal(const string& rawSql, Session& s,
                     groupProtocolTypes.push_back(exprTypes[ei] == 2
                         ? string("text")
                         : aggregateProtocolType(aggItems[aggregateItemIndex]));
-                    groupProjectionSources.push_back(
-                        groupByCols.size() + pureAggregateIndex++);
+                    if (originalSelect && ei < originalSelect->selectList.size()) {
+                        const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(
+                            originalSelect->selectList[ei].expr.get());
+                        if (call && call->filter) groupedFilters.emplace_back(pureAggregateIndex, ei);
+                    }
+                    groupProjectionSources.push_back(groupByCols.size() + pureAggregateIndex++);
                     ++aggregateItemIndex;
                     continue;
                 }
@@ -37834,6 +37896,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                 ctx.groupingSets = setExpressions;
                 ctx.aggregateItems = pureAgg;
                 ctx.havingConds = havingConds;
+                if (!groupedFilters.empty())
+                    PreparedWithDmlRuntime::bindGroupFilters(s, *originalSelect, effectiveRawSql,
+                                                           groupedFilters, ctx.aggregateItems);
                 if (volcanoGroupBranches.size() == 1) {
                     ctx.conds = std::move(volcanoGroupBranches.front());
                 } else if (volcanoGroupBranches.size() > 1) {

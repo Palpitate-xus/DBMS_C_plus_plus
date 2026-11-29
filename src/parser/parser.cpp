@@ -3614,7 +3614,8 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
                 CatalogManager::QualifiedName routine;
                 if (CatalogManager::parseQualifiedName(func->funcName, routine, true) &&
                     (bitwise::aggregateOperator(routine.name) || (bindingParse &&
-                     (aggregate_type_detail::basicAggregate(routine.name) || routine.name == "text")))) {
+                     (aggregate_type_detail::basicAggregate(routine.name) || routine.name == "array_agg" ||
+                      routine.name == "string_agg" || routine.name == "text")))) {
                     const auto syntax = [](const std::string& message) -> void {
                         const DbError error("42601", message);
                         retainDeclarationSyntaxError(error);
@@ -3727,7 +3728,9 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
             && tokens[pos + 1] == "(") {
             pos += 2;
             if (SQLParser::toLower(tokens[pos]) == "where") ++pos;
+            const size_t filterBegin = pos;
             func->filter = parseExpr(tokens, pos);
+            markSource(func->filter.get(), tokens, filterBegin, pos);
             if (pos < tokens.size() && tokens[pos] == ")") ++pos;
         }
 

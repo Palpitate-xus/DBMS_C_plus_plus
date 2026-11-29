@@ -6,6 +6,7 @@ from pathlib import Path
 
 
 def quoted_groups(client, sock):
+    from array_binary_result_protocol_e2e_test import binary_array
     from session_setting_functions_protocol_e2e_test import Wire
 
     wire = Wire(client, sock)
@@ -22,6 +23,10 @@ def quoted_groups(client, sock):
     def encode(value, width, fmt):
         if value is None:
             return None
+        if isinstance(value, list):
+            if fmt == 1:
+                return binary_array(23, [encode(element, 4, fmt) for element in value])
+            return ("{" + ",".join("NULL" if element is None else str(element) for element in value) + "}").encode()
         if fmt == 1 and isinstance(value, int):
             return value.to_bytes(width, "big", signed=True)
         return str(value).encode()
@@ -72,11 +77,52 @@ def quoted_groups(client, sock):
           [('team', 23, 4), ('sum', 20, 8), ('count', 20, 8)], [(1, 4, 2), (2, 6, 1)])
     check('SELECT team,sum(rate) FILTER (WHERE hours>0) FROM work GROUP BY team ORDER BY team',
           [('team', 23, 4), ('sum', 20, 8)], [(1, 6), (2, 4)])
+    check('SELECT team,count(*) FILTER (WHERE w.total>3),count(*) FILTER (WHERE w.total IS NULL) '
+          'FROM work AS w GROUP BY team ORDER BY team',
+          [('team', 23, 4), ('count', 20, 8), ('count', 20, 8)], [(1, 1, 0), (2, 1, 1)])
+    check('SELECT team,count(*) FILTER (WHERE total>3) FROM work GROUP BY team HAVING max(id)>2',
+          [('team', 23, 4), ('count', 20, 8)], [(2, 1)])
+    check('SELECT team,count(*) FILTER (WHERE (hours>0) IS NOT FALSE),'
+          'count(*) FILTER (WHERE (hours>0) IS NOT TRUE) FROM work GROUP BY team ORDER BY team',
+          [('team', 23, 4), ('count', 20, 8), ('count', 20, 8)], [(1, 1, 1), (2, 2, 1)])
+    check('SELECT team,sum(rate) FILTER (WHERE total>3),bit_or(hours ORDER BY rate) FILTER (WHERE total>3) '
+          'FROM work GROUP BY team ORDER BY team',
+          [('team', 23, 4), ('sum', 20, 8), ('bit_or', 23, 4)], [(1, 6, 2), (2, 4, 3)])
+    check('SELECT team,count(*) FILTER (WHERE total>3) FROM work GROUP BY ROLLUP(team) ORDER BY team',
+          [('team', 23, 4), ('count', 20, 8)], [(1, 1), (2, 1), (None, 2)])
+    check('SELECT team,array_agg(hours ORDER BY id) FILTER (WHERE total IS NULL) '
+          'FROM work GROUP BY team ORDER BY team',
+          [('team', 23, 4), ('array_agg', 1007, -1)], [(1, None), (2, [None])])
     for fmt in (None, 0, 1):
-        messages = query('SELECT team,sum(rate) FROM work GROUP BY team', fmt)
-        assert [client.diagnostic_fields(data)[b"C"] for kind, data in messages if kind == b"E"] == [b"22012"]
-        assert messages[-1] == (b"Z", b"I")
+        for expression in ('sum(rate)', 'count(*) FILTER (WHERE rate>0)'):
+            messages = query('SELECT team,' + expression + ' FROM work GROUP BY team', fmt)
+            assert [client.diagnostic_fields(data)[b"C"] for kind, data in messages if kind == b"E"] == [b"22012"]
+            assert not client.data_row_values(messages)
+            assert messages[-1] == (b"Z", b"I")
+        for operand, state in [('hours', b'42804'), ("'typo'", b'22P02')]:
+            messages = query('SELECT team,count(*) FILTER (WHERE ' + operand + ' IS NOT FALSE) '
+                             'FROM work GROUP BY team LIMIT 0', fmt)
+            assert [client.diagnostic_fields(data)[b"C"] for kind, data in messages if kind == b"E"] == [state]
+            assert not client.data_row_values(messages) and messages[-1] == (b"Z", b"I")
+    wire.command('CREATE ROLE work_report_reader', 'CREATE ROLE')
+    wire.command('GRANT SELECT (team) ON work TO work_report_reader', 'GRANT')
+    wire.command('SET ROLE work_report_reader', 'SET')
+    filtered = 'SELECT team,count(*) FILTER (WHERE total>3) FROM work GROUP BY team ORDER BY team'
+    try:
+        for fmt in (None, 0, 1):
+            messages = query(filtered + ' LIMIT 0', fmt)
+            assert [client.diagnostic_fields(data)[b"C"] for kind, data in messages if kind == b"E"] == [b"42501"]
+            assert not client.data_row_values(messages) and messages[-1] == (b"Z", b"I")
+    finally:
+        wire.command('RESET ROLE', 'RESET')
+    wire.command('GRANT SELECT (total) ON work TO work_report_reader', 'GRANT')
+    wire.command('SET ROLE work_report_reader', 'SET')
+    try:
+        check(filtered, [('team', 23, 4), ('count', 20, 8)], [(1, 1), (2, 1)])
+    finally:
+        wire.command('RESET ROLE', 'RESET')
     wire.command('DROP TABLE work', 'DROP TABLE')
+    wire.command('DROP ROLE work_report_reader', 'DROP ROLE')
     wire.command('CREATE TABLE labels(id int,r int,"R" int GENERATED ALWAYS AS (id*2) VIRTUAL)', 'CREATE TABLE')
     wire.command('INSERT INTO labels(id,r) VALUES(1,9),(2,9),(3,1)', 'INSERT 0 3')
     check('SELECT r+1 AS k,count(*) FROM labels GROUP BY r+1 ORDER BY k',

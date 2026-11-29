@@ -29,14 +29,18 @@ int main() {
         "enabled > false", {{"enabled", "true"}}, typeHints, &error));
     assert(error.empty());
 
-    auto result = dbms::ExprHelper::evalString("NULL IS UNKNOWN", {});
-    assert(result.ok && !result.isNull && result.value == "t");
-    result = dbms::ExprHelper::evalString("TRUE IS UNKNOWN", {});
-    assert(result.ok && !result.isNull && result.value == "f");
-    result = dbms::ExprHelper::evalString("NULL IS NOT UNKNOWN", {});
-    assert(result.ok && !result.isNull && result.value == "f");
-    result = dbms::ExprHelper::evalString("FALSE IS NOT UNKNOWN", {});
-    assert(result.ok && !result.isNull && result.value == "t");
+    const std::string operands[] = {"TRUE", "FALSE", "NULL"};
+    const std::map<std::string, std::string> truthTable = {
+        {"IS TRUE", "tff"}, {"IS NOT TRUE", "ftt"},
+        {"IS FALSE", "ftf"}, {"IS NOT FALSE", "tft"},
+        {"IS UNKNOWN", "fft"}, {"IS NOT UNKNOWN", "ttf"},
+    };
+    for (const auto& [predicate, expected] : truthTable) {
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const auto result = dbms::ExprHelper::evalString(operands[i] + " " + predicate, {});
+            assert(result.ok && !result.isNull && result.value == expected.substr(i, 1));
+        }
+    }
 
     std::cout << "[BOOLEAN EXPRESSION] all passed\n";
     return 0;

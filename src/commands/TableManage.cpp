@@ -43944,10 +43944,9 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                                                                   const_cast<StorageEngine*>(this)))
                         return *output;
                 }
-                if (name == "array_agg" && function->hasOver &&
-                    !function->setReturning &&
+                if (name == "array_agg" && !function->setReturning &&
                     !evaluator.hasScalarFunction(function, const_cast<StorageEngine*>(this))) {
-                    if (function->distinct)
+                    if (function->hasOver && function->distinct)
                         throw DbError("0A000", "DISTINCT is not implemented for window aggregates");
                     const auto* argument = function->args.size() == 1
                         ? function->args.front().get() : nullptr;
@@ -43960,16 +43959,17 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                                                          const_cast<StorageEngine*>(this)));
                     if (input == "unknown")
                         throw DbError("42725", "aggregate function is not unique");
-                    // The existing window receiver collects scalar datums.
+                    // The existing collection receivers collect scalar datums.
                     // Do not admit array-valued input as quoted scalar text:
                     // PostgreSQL requires another dimension and shape checks.
                     if (common_type_detail::array(input))
-                        throw DbError("0A000", "array-valued ARRAY_AGG window input is not supported");
+                        throw DbError("0A000", "array-valued ARRAY_AGG input is not supported");
                     return input + "[]";
                 }
-                if (function->hasOver && (name == "string_agg" || name == "bit_and" ||
-                        name == "bit_or" || name == "bit_xor")) {
-                    if (function->distinct)
+                if ((name == "string_agg" || (function->hasOver && bitwise::aggregateOperator(name))) &&
+                    !function->setReturning &&
+                    !evaluator.hasScalarFunction(function, const_cast<StorageEngine*>(this))) {
+                    if (function->hasOver && function->distinct)
                         throw DbError("0A000", "DISTINCT is not implemented for window aggregates");
                     const size_t arguments = name == "string_agg" ? 2 : 1;
                     if (function->args.size() != arguments || !function->namedArgs.empty())

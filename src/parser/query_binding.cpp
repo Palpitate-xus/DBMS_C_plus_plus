@@ -1220,6 +1220,14 @@ public:
                 return target;
             }
             const auto unaryType=common_type_detail::canonical(type);
+            if (op == "is true" || op == "is not true" || op == "is false" ||
+                op == "is not false" || op == "is unknown" || op == "is not unknown") {
+                if (unaryType != "boolean" && unaryType != "unknown" &&
+                    patternBaseType(type, unary->operand.get()) != "boolean")
+                    throw DbError("42804", "argument of " + unary->op + " must be type boolean");
+                coerceCaseInput(unary->operand, type, "boolean");
+                return "boolean";
+            }
             if (op.rfind("collate ", 0) == 0 && metadata.expressionCollation)
                 ExprEvaluator::bindExplicitCollation(*unary, ExprEvaluator::isCollatableType(type)
                     ? type : patternBaseType(type, unary->operand.get()),

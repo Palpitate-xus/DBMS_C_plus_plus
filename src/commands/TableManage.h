@@ -39,6 +39,7 @@ struct SessionInterruptState;
 namespace dbms {
 struct ExpressionCollation;
 struct QueryReturningOrigin;
+class PreparedQueryExecution;
 class LocalExpressionSyntax;
 
 class CatalogService;
@@ -1044,6 +1045,9 @@ public:
         std::string arg;
         std::vector<std::string> filterConds; // FILTER (WHERE ...) conditions
         std::string orderBy; // inside-call ORDER BY key (string_agg/array_agg input ordering)
+        // The SQL planner binds FILTER in the original statement's source scope.
+        std::shared_ptr<PreparedQueryExecution> filterExecution{};
+        size_t filterTarget = 0;
     };
 
     // Aggregate query: items = {("count","*"), ("max","score"), ...}

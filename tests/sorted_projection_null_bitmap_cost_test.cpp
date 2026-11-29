@@ -14,7 +14,10 @@
 extern dbms::StorageEngine g_engine;
 extern dbms::Config g_config;
 namespace {
-size_t validations = 0, checks = 0, failures = 0;
+// ProjectOp::next runs on the caller. Other engine threads can validate files
+// independently while the test consumes its sorted rows.
+thread_local size_t validations = 0;
+size_t checks = 0, failures = 0;
 using Cell = std::optional<std::string>;
 using Row = std::vector<Cell>;
 using Rows = std::vector<Row>;

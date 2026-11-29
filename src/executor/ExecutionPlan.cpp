@@ -6810,16 +6810,9 @@ OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& database
     return makePreparedTableSource(engine, database, query, select, schema, std::move(source), {}, viewFilters);
 }
 
-static std::vector<bool> projectedPrimaryKeyReadColumns(const PreparedSelectState& state) {
-    const auto& select = *state.statement;
-    const auto& schema = state.schema;
-    if (state.sourceContexts || state.sourceOrdinal == PreparedSelectState::noTarget ||
-        !schema.hasPrimaryKey() || !schema.hasVariableLength() || schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
-        !state.aggregates.empty() || !state.windows.empty() || !select.locking.empty() || select.having ||
-        !select.groupBy.empty() || !select.groupByElems.empty() || select.limitExpr || select.offsetExpr ||
-        (!select.whereClause && state.keys.empty())) return {};
-
-    std::vector<bool> columns(schema.len(), false);
+// A projection is safe only if every source column of this expression is known.
+template <class Record>
+static bool visitBoundInputColumns(Expr* expression, const TableSchema& schema, size_t sourceOrdinal, Record record) {
     bool complete = true;
     const auto visit = [&](const auto& self, Expr* value) -> void {
         if (!value || !complete) return;
@@ -6828,14 +6821,12 @@ static std::vector<bool> projectedPrimaryKeyReadColumns(const PreparedSelectStat
             case ExprType::ColumnRef: {
                 const auto& column = static_cast<const ColumnRefExpr&>(*value);
                 const auto& input = column.binding;
-                if (!input || input->scopeDepth || input->mergedUsing || input->sourceOrdinal != state.sourceOrdinal ||
-                    input->columnOrdinal >= schema.len() || column.generatedRead || column.generatedBaseDeclaration ||
-                    schema.cols[input->columnOrdinal].generatedKind == 'v' ||
-                    schema.cols[input->columnOrdinal].dataName != column.column) {
+                if (!input || input->scopeDepth || input->mergedUsing || input->sourceOrdinal != sourceOrdinal ||
+                    input->columnOrdinal >= schema.len() ||
+                    schema.cols[input->columnOrdinal].dataName != column.column || !record(column)) {
                     complete = false;
                     return;
                 }
-                columns[input->columnOrdinal] = true;
                 return;
             }
             case ExprType::Literal:
@@ -6859,11 +6850,36 @@ static std::vector<bool> projectedPrimaryKeyReadColumns(const PreparedSelectStat
         }
         prepared_window_detail::spec_detail::valueChildren(value, [&](Expr* child) { self(self, child); });
     };
-    for (auto* target : state.targets) visit(visit, target);
-    visit(visit, select.whereClause.get());
+    visit(visit, expression);
+    return complete;
+}
+
+static std::vector<bool> projectedPrimaryKeyReadColumns(const PreparedSelectState& state) {
+    const auto& select = *state.statement;
+    const auto& schema = state.schema;
+    if (state.sourceContexts || state.sourceOrdinal == PreparedSelectState::noTarget ||
+        !schema.hasPrimaryKey() || !schema.hasVariableLength() || schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
+        !state.aggregates.empty() || !state.windows.empty() || !select.locking.empty() || select.having ||
+        !select.groupBy.empty() || !select.groupByElems.empty() || select.limitExpr || select.offsetExpr ||
+        (!select.whereClause && state.keys.empty())) return {};
+
+    std::vector<bool> columns(schema.len(), false);
+    bool complete = true;
+    const auto visit = [&](Expr* expression) {
+        complete = complete && visitBoundInputColumns(expression, schema, state.sourceOrdinal,
+            [&](const ColumnRefExpr& column) {
+                const auto index = column.binding->columnOrdinal;
+                if (column.generatedRead || column.generatedBaseDeclaration || schema.cols[index].generatedKind == 'v')
+                    return false;
+                columns[index] = true;
+                return true;
+            });
+    };
+    for (auto* target : state.targets) visit(target);
+    visit(select.whereClause.get());
     for (const auto& key : state.keys)
-        if (key.target == PreparedSelectState::noTarget) visit(visit, key.expression);
-    for (const auto& key : select.distinctOn) visit(visit, key.get());
+        if (key.target == PreparedSelectState::noTarget) visit(key.expression);
+    for (const auto& key : select.distinctOn) visit(key.get());
     if (!complete) return {};
     for (size_t i = 0; i < schema.len(); ++i)
         if (schema.cols[i].isVariableLength && !columns[i]) return columns;
@@ -12867,6 +12883,145 @@ struct GroupInputRow {
     std::vector<bool> nulls;
 };
 
+// A virtual field has no heap cell. Collect the base fields of its frozen
+// definition before granting the table scan permission to omit other fields.
+static bool addGroupedStorageColumn(const TableSchema& table, size_t index, std::set<std::string>& selected) {
+    const auto& field = table.cols[index];
+    if (field.generatedKind != 'v') {
+        selected.insert(field.dataName);
+        return true;
+    }
+    const auto dependencies = ExprHelper::referencedColumns(field.generatedExpr);
+    if (!dependencies) return false;
+    for (const auto& name : *dependencies) {
+        const auto base = std::find_if(table.cols.begin(), table.cols.end(),
+            [&](const Column& column) { return column.dataName == name; });
+        if (base == table.cols.end() || base->generatedKind == 'v') return false;
+        selected.insert(name);
+    }
+    return true;
+}
+
+// Keep each SQL predicate bound in the query scope that resolved its columns, aliases
+// and parameters. GROUPING SETS may reuse an input row for several subtotals.
+class GroupedFilters {
+    struct Input {
+        size_t index;
+        std::string type;
+        GeneratedReadPtr generated;
+    };
+    struct Filter {
+        Expr* expression = nullptr;
+        std::optional<std::vector<Input>> inputs;
+        std::vector<StorageEngine::Condition> conditions;
+        std::vector<int8_t> results;
+    };
+public:
+    GroupedFilters(const std::vector<StorageEngine::AggItem>& items, const TableSchema& table,
+                   size_t reusableRows) : table_(table) {
+        for (const auto& item : items) {
+            if (!item.filterExecution && item.filterConds.empty()) continue;
+            auto& filter = filters_[&item];
+            filter.results.assign(reusableRows, -1);
+            if (!item.filterExecution) {
+                filter.conditions = StorageEngine::parseConditions(item.filterConds);
+                continue;
+            }
+            const auto& query = item.filterExecution->query();
+            auto* select = dynamic_cast<SelectStmt*>(query.ast.get());
+            auto* call = select && item.filterTarget < select->selectList.size()
+                ? dynamic_cast<FunctionCallExpr*>(select->selectList[item.filterTarget].expr.get()) : nullptr;
+            if (!call || !call->filter) throw DbError("XX000", "grouped aggregate lost its bound FILTER");
+            if (!execution_) {
+                for (const auto& range : query.sourceRanges)
+                    if (range.owner == select && range.source == select->fromClause.get() && !range.mergedUsing)
+                        source_ = &range;
+                if (!source_ || source_->columns.size() != table.len())
+                    throw DbError("XX000", "aggregate FILTER input does not match its bound source");
+                execution_ = item.filterExecution.get();
+            }
+            if (execution_ != item.filterExecution.get())
+                throw DbError("XX000", "aggregate FILTER belongs to a different statement");
+            filter.expression = call->filter.get();
+            execution_->prepareExpression(filter.expression);
+            execution_->planExpressionConstants(filter.expression);
+            std::set<size_t> columns;
+            const bool known = visitBoundInputColumns(filter.expression, table, source_->ordinal,
+                [&](const ColumnRefExpr& column) {
+                    const auto index = column.binding->columnOrdinal;
+                    columns.insert(index);
+                    if (table.cols[index].generatedKind != 'v') return true;
+                    std::set<std::string> bases;
+                    if (!addGroupedStorageColumn(table, index, bases)) return false;
+                    for (size_t i = 0; i < table.len(); ++i)
+                        if (bases.count(table.cols[i].dataName)) columns.insert(i);
+                    return true;
+                });
+            if (known) {
+                filter.inputs.emplace();
+                for (size_t index : columns)
+                    filter.inputs->push_back({index, ExprHelper::canonicalResultTypeName(source_->columns[index].type),
+                                              execution_->generatedSourceRead(source_->ordinal, index)});
+            }
+        }
+    }
+
+    static bool addStorageColumns(const StorageEngine::AggItem& item, const TableSchema& table,
+                                  std::set<std::string>& selected) {
+        if (!item.filterExecution) return item.filterConds.empty();
+        auto* select = dynamic_cast<SelectStmt*>(item.filterExecution->query().ast.get());
+        if (!select || item.filterTarget >= select->selectList.size()) return false;
+        auto* call = dynamic_cast<FunctionCallExpr*>(select->selectList[item.filterTarget].expr.get());
+        if (!call || !call->filter) return false;
+        for (const auto& source : item.filterExecution->query().sourceRanges) {
+            if (source.owner == select && source.source == select->fromClause.get() && !source.mergedUsing)
+                return visitBoundInputColumns(call->filter.get(), table, source.ordinal,
+                    [&](const ColumnRefExpr& column) {
+                        return addGroupedStorageColumn(table, column.binding->columnOrdinal, selected);
+                    });
+        }
+        return false;
+    }
+
+    bool matches(const StorageEngine::AggItem& item, size_t index, const GroupInputRow& input) {
+        const auto it = filters_.find(&item);
+        if (it == filters_.end()) return true;
+        auto& filter = it->second;
+        if (!filter.results.empty() && filter.results.at(index) >= 0) return filter.results[index] != 0;
+        bool passes;
+        if (filter.expression) {
+            auto context = execution_->context();
+            if (filter.inputs) {
+                for (const auto& field : *filter.inputs) {
+                    if (field.generated) context.setGeneratedBound(source_->ordinal, field.index, field.generated, true);
+                    else context.setBoundColumn(source_->ordinal, field.index,
+                        ExprValue(field.type, input.values.at(field.index), input.nulls.at(field.index)));
+                }
+            } else {
+                std::vector<ExprValue> values;
+                values.reserve(source_->columns.size());
+                for (size_t i = 0; i < source_->columns.size(); ++i)
+                    values.emplace_back(source_->columns[i].type, input.values.at(i), input.nulls.at(i));
+                execution_->setSourceInputs(context, source_->ordinal, std::move(values), true);
+            }
+            const auto value = execution_->evaluate(filter.expression, context);
+            passes = !value.isNull && value.asBool();
+        } else {
+            passes = std::all_of(filter.conditions.begin(), filter.conditions.end(), [&](const auto& condition) {
+                return StorageEngine::evalConditionOnRow(condition, input.raw, table_, input.nulls);
+            });
+        }
+        if (!filter.results.empty()) filter.results[index] = passes;
+        return passes;
+    }
+
+private:
+    const TableSchema& table_;
+    const PreparedQuery::SourceRange* source_ = nullptr;
+    PreparedQueryExecution* execution_ = nullptr;
+    std::map<const StorageEngine::AggItem*, Filter> filters_;
+};
+
 // A virtual column has no stored value. Attach its declared expression to the
 // actual input row so that CASE, aggregate filters and empty groups retain
 // the evaluator's ordinary demand and error semantics.
@@ -12931,7 +13086,8 @@ private:
 static std::string collectionAggregate(
     const TableSchema& table, const std::vector<GroupInputRow>& input,
     const std::vector<size_t>& rowIds, const StorageEngine::AggItem& item,
-    const std::string& function, GroupedVirtualColumns& virtuals, bool* resultIsNull = nullptr) {
+    const std::string& function, GroupedVirtualColumns& virtuals, GroupedFilters& filters,
+    bool* resultIsNull = nullptr) {
     SQLParser parser;
     auto parsed = parser.parse("SELECT " + function + "(" + item.arg + ")");
     const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
@@ -12956,7 +13112,6 @@ static std::string collectionAggregate(
     evaluator.setCurrentDB(virtuals.database());
     for (const auto& argument : call->args) virtuals.bind(argument.get());
     for (const auto& key : order->orderBy) virtuals.bind(key.expr.get());
-    const auto filters = StorageEngine::parseConditions(item.filterConds);
     struct Entry {
         std::vector<ExprValue> args;
         std::vector<ExprValue> keys;
@@ -12964,21 +13119,7 @@ static std::string collectionAggregate(
     std::vector<Entry> entries;
     for (size_t rowId : rowIds) {
         const auto& row = input[rowId];
-        bool passes = true;
-        for (const auto& filter : filters) {
-            size_t column = 0;
-            while (column < table.len() && table.cols[column].dataName != filter.colName)
-                ++column;
-            const bool isNull = column < table.len() && row.nulls[column];
-            const bool matched = filter.op == "isnull" ? isNull :
-                filter.op == "isnotnull" ? !isNull :
-                !isNull && StorageEngine::evalConditionOnRow(filter, row.raw, table);
-            if (!matched) {
-                passes = false;
-                break;
-            }
-        }
-        if (!passes) continue;
+        if (!filters.matches(item, rowId, row)) continue;
         RowContext context;
         for (size_t i = 0; i < table.len(); ++i) {
             const ExprValue value(table.cols[i].dataType, row.values[i], row.nulls[i]);
@@ -13095,8 +13236,8 @@ static std::string collectionAggregate(
 class GroupedBitInputs {
 public:
     GroupedBitInputs(const StorageEngine::AggItem& item, const TableSchema& table,
-                     const Operator::ScanOrigin& origin, bool reuseRows)
-        : table_(table), filters_(StorageEngine::parseConditions(item.filterConds)) {
+                     const Operator::ScanOrigin& origin, bool reuseRows, GroupedFilters& filters)
+        : item_(item), filters_(filters) {
         const auto sourceName = table.tablename.empty() ? "group_input" : table.tablename;
         const auto relation = SQLParser::quoteIdentifier(sourceName);
         const auto sql = "SELECT " + item.func + "(" + item.arg +
@@ -13164,7 +13305,7 @@ public:
 
     const std::string& type() const { return resultType_; }
 
-    bool needsRowEvaluation() const { return !argumentColumn_ || !keys_.empty() || !filters_.empty(); }
+    bool needsRowEvaluation() const { return !argumentColumn_ || !keys_.empty() || item_.filterExecution || !item_.filterConds.empty(); }
     void retainValues() { rowValues_.emplace(); }
     void clearGroupValues() { rowValues_->clear(); }
 
@@ -13175,10 +13316,7 @@ public:
             if (cached != rowValues_->end()) return cached->second;
         }
         auto result = ExprValue(resultType_, "", true);
-        const bool passes = std::all_of(filters_.begin(), filters_.end(), [&](const auto& filter) {
-            return StorageEngine::evalConditionOnRow(filter, input.raw, table_, input.nulls);
-        });
-        if (passes) result = evaluateInputs(input);
+        if (filters_.matches(item_, index, input)) result = evaluateInputs(input);
         if (rowValues_) rowValues_->emplace(index, result);
         return result;
     }
@@ -13199,8 +13337,8 @@ private:
         for (const auto* key : keys_) (void)execution_->evaluate(key, row);
         return value;
     }
-    const TableSchema& table_;
-    std::vector<StorageEngine::Condition> filters_;
+    const StorageEngine::AggItem& item_;
+    GroupedFilters& filters_;
     std::shared_ptr<PreparedQuery> query_;
     std::unique_ptr<PreparedQueryExecution> execution_;
     const PreparedQuery::SourceRange* source_ = nullptr;
@@ -13214,7 +13352,7 @@ private:
 class GroupedBitArguments {
 public:
     GroupedBitArguments(const std::vector<StorageEngine::AggItem>& items,
-                        const TableSchema& table, const Operator::ScanOrigin& origin, bool groupingSets)
+                        const TableSchema& table, const Operator::ScanOrigin& origin, bool groupingSets, GroupedFilters& filters)
         : groupingSets_(groupingSets) {
         const bool ordered = std::any_of(items.begin(), items.end(), [](const auto& item) {
             return !item.orderBy.empty() && bitwise::aggregateOperator(SQLParser::toLower(item.func));
@@ -13222,7 +13360,7 @@ public:
         if (!ordered) return;
         for (const auto& item : items) {
             if (!bitwise::aggregateOperator(SQLParser::toLower(item.func))) continue;
-            auto& input = inputs_.try_emplace(&item, item, table, origin, groupingSets).first->second;
+            auto& input = inputs_.try_emplace(&item, item, table, origin, groupingSets, filters).first->second;
             if (input.needsRowEvaluation()) evaluationOrder_.push_back(&input);
         }
         // Different aggregate calls see the same input row before moving
@@ -13276,8 +13414,7 @@ static GroupingKeys bindGroupingKeys(const TableSchema& table, const std::vector
 }
 
 // Group keys and aggregate arguments share the physical scan's captured NULL bitmap.
-// A filter, computed key, collection, ordered input or HAVING may consult other
-// fields, so these keep the complete row for the expression evaluator.
+// Retain complete input when an expression's physical fields cannot be determined.
 static std::vector<GroupInputRow> readGroupedInput(Operator& source, const TableSchema& table,
         const GroupingKeys& keys, const std::vector<StorageEngine::AggItem>& items,
         const std::vector<std::string>& having) {
@@ -13288,8 +13425,8 @@ static std::vector<GroupInputRow> readGroupedInput(Operator& source, const Table
         for (size_t i : keys.columns) selected.insert(table.cols[i].dataName);
         for (const auto& item : items) {
             const auto function = SQLParser::toLower(item.func);
-            if (!item.filterConds.empty() || !item.orderBy.empty() ||
-                function == "string_agg" || function == "array_agg") {
+            if (!item.orderBy.empty() || function == "string_agg" || function == "array_agg" ||
+                !GroupedFilters::addStorageColumns(item, table, selected)) {
                 selected.clear();
                 break;
             }
@@ -13299,7 +13436,10 @@ static std::vector<GroupInputRow> readGroupedInput(Operator& source, const Table
             const auto column = std::find_if(table.cols.begin(), table.cols.end(),
                 [&](const Column& c) { return c.dataName == arg; });
             if (column == table.cols.end()) { selected.clear(); break; }
-            selected.insert(column->dataName);
+            if (!addGroupedStorageColumn(table, static_cast<size_t>(column - table.cols.begin()), selected)) {
+                selected.clear();
+                break;
+            }
         }
         for (size_t i = 0; i < table.len(); ++i)
             if (selected.count(table.cols[i].dataName)) ordinals.push_back(i);
@@ -13526,7 +13666,8 @@ bool ParallelGroupAggregateOp::open() try {
         out << std::setprecision(15) << static_cast<double>(value);
         return out.str();
     };
-    GroupedBitArguments orderedBits(items_, tbl_, expressionOrigin, false);
+    GroupedFilters filters(items_, tbl_, 0);
+    GroupedBitArguments orderedBits(items_, tbl_, expressionOrigin, false, filters);
     auto computeAggregate = [&](const std::vector<size_t>& rowIds,
                                 const StorageEngine::AggItem& item,
                                 bool* resultIsNull = nullptr) -> std::string {
@@ -13534,7 +13675,7 @@ bool ParallelGroupAggregateOp::open() try {
         for (char& c : func) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (func == "string_agg" || func == "array_agg")
             return collectionAggregate(
-                tbl_, input, rowIds, item, func, virtuals, resultIsNull);
+                tbl_, input, rowIds, item, func, virtuals, filters, resultIsNull);
         const bool distinct = (func == "count" || bitwise::aggregateOperator(func)) && item.arg.size() > 9 &&
             item.arg.substr(0, 9) == "distinct ";
         std::string arg = distinct ? item.arg.substr(9) : item.arg;
@@ -13608,8 +13749,6 @@ bool ParallelGroupAggregateOp::open() try {
             if (!s.empty() && s.back() == '.') s.pop_back();
             return s;
         };
-        const auto filters = orderedBits.find(item) ? std::vector<StorageEngine::Condition>{}
-                                                 : StorageEngine::parseConditions(item.filterConds);
         std::set<std::string> distinctValues;
         int64_t count = 0;
         long double sum = 0;
@@ -13636,13 +13775,7 @@ bool ParallelGroupAggregateOp::open() try {
             declaredOrder.emplace(tbl_.cols[argIndex], aggregateComparator);
         for (size_t rowId : rowIds) {
             const auto& row = input[rowId];
-            bool passes = true;
-            for (const auto& filter : filters) {
-                if (!StorageEngine::evalConditionOnRow(filter, row.raw, tbl_, row.nulls)) {
-                    passes = false; break;
-                }
-            }
-            if (!passes) continue;
+            if (!ordered && !filters.matches(item, rowId, row)) continue;
             std::string value;
             bool valueIsNull = false;
             if (ordered) {
@@ -14318,7 +14451,8 @@ bool GroupAggregateOp::open() try {
         return out.str();
     };
 
-    GroupedBitArguments orderedBits(items_, tbl_, expressionOrigin, effectiveSets.size() > 1);
+    GroupedFilters filters(items_, tbl_, effectiveSets.size() > 1 ? input.size() : 0);
+    GroupedBitArguments orderedBits(items_, tbl_, expressionOrigin, effectiveSets.size() > 1, filters);
     auto computeAggregate = [&](const std::vector<size_t>& rowIds,
                                 const StorageEngine::AggItem& item,
                                 bool* resultIsNull = nullptr) -> std::string {
@@ -14328,8 +14462,6 @@ bool GroupAggregateOp::open() try {
             item.arg.substr(0, 9) == "distinct ";
         std::string arg = distinct ? item.arg.substr(9) : item.arg;
         const size_t argIndex = arg == "*" ? tbl_.len() : columnIndex(arg);
-        const auto filters = orderedBits.find(item) ? std::vector<StorageEngine::Condition>{}
-                                                 : StorageEngine::parseConditions(item.filterConds);
         std::optional<aggregate_type_detail::TypedArgument> typedArgument;
         if (argIndex >= tbl_.len() && arg != "*" && !arg.empty() &&
             (func == "bool_and" || func == "bool_or" || func == "every"))
@@ -14340,7 +14472,7 @@ bool GroupAggregateOp::open() try {
                                   aggregate_type_detail::TypedArgument::Family::Bits);
         if (func == "string_agg" || func == "array_agg")
             return collectionAggregate(
-                tbl_, input, rowIds, item, func, virtuals, resultIsNull);
+                tbl_, input, rowIds, item, func, virtuals, filters, resultIsNull);
         std::set<std::string> distinctValues;
         int64_t count = 0;
         long double sum = 0;
@@ -14368,14 +14500,7 @@ bool GroupAggregateOp::open() try {
 
         for (size_t rowId : rowIds) {
             const auto& row = input[rowId];
-            bool passes = true;
-            for (const auto& filter : filters) {
-                if (!StorageEngine::evalConditionOnRow(filter, row.raw, tbl_, row.nulls)) {
-                    passes = false;
-                    break;
-                }
-            }
-            if (!passes) continue;
+            if (!ordered && !filters.matches(item, rowId, row)) continue;
 
             std::string value;
             bool valueIsNull = false;
