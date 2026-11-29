@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 用函数写法把地址转成文字
+
+PostgreSQL 优先匹配参数类型完全相同的函数。只有一个参数时，还会考虑名称相同的类型能否直接转换，然后才比较需要隐式转换的函数。例如，同一个数据库里的 `text('::1'::inet)` 可以选中内置网络函数，而 `text('hi')` 可以直接把字面值解释为文字。SQLite 3.51.1 实测接受 `CAST(42 AS TEXT)`，执行 `text(42)` 会提示找不到函数。DuckDB 文档展示了 `CAST` 和 `::` 两种显式转换写法。[PostgreSQL 函数选择规则](https://www.postgresql.org/docs/18/typeconv-func.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_func.c) · [SQLite 表达式](https://www.sqlite.org/lang_expr.html#castexpr) · [DuckDB 类型转换](https://duckdb.org/docs/stable/sql/expressions/cast.html)
+
+本库已对照默认和自定义查找顺序、带类型的客户端参数、返回类型、NULL 和列查询。命名复合类型等差异见测试报告。[查询示例](MANUAL.md#text-function-address) · [测试结果](test-report.md#text-function-address-20261129) · [性能报告](performance-report-2026-10-30.md#text-function-cost-20261129)
+
 ## 2026-11-29 · 读取网络地址与转换成文字
 
 PostgreSQL 18.6 对同一个地址有两种常用输出。直接读取 `inet` 列时，一个 IPv4 主机地址可以显示为 `192.0.2.7`。把它转换为文字时，PostgreSQL 会加上 `/32`。源码中的 `network_show` 实现了后者，字符长度限制随后作用于整个结果。DuckDB 的 inet 扩展也支持 IPv4、IPv6 和前缀长度。SQLite 的内置存储类型中没有专门的网络地址类型。 [PostgreSQL 网络地址函数](https://www.postgresql.org/docs/18/functions-net.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/network.c) · [DuckDB inet 扩展](https://duckdb.org/docs/2.0/core_extensions/inet) · [SQLite 数据类型](https://sqlite.org/datatype3.html)
 
-本库现已核对直接读取、显式转成文字以及客户端以文本或二进制传参时的结果。以函数写法调用 `text(inet)` 和部分自定义域的列描述仍有差异。[查询示例](MANUAL.md#network-address-text) · [测试结果](test-report.md#network-address-text-20261129) · [性能报告](performance-report-2026-10-30.md#network-address-text-cost-20261129)
+本库现已核对直接读取、显式转成文字以及客户端以文本或二进制传参时的结果。函数写法当时还有差异，现已修复。部分自定义域的列描述仍有差异。[查询示例](MANUAL.md#network-address-text) · [测试结果](test-report.md#network-address-text-20261129) · [性能报告](performance-report-2026-10-30.md#network-address-text-cost-20261129)
 
 ## 2026-11-29 · 指定排序运算符并倒序分页
 

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 内置和自定义的 text 函数
+
+网络类型（TYPE-10）仍为部分实现。原有网络地址转换对照中的 30 项函数写法已经通过，其他类型域、结果描述和部分错误时机仍有差异。[查询示例](MANUAL.md#text-function-address) · [测试结果](test-report.md#text-function-address-20261129) · [性能报告](performance-report-2026-10-30.md#text-function-cost-20261129)
+
 ## 2026-11-29 · 将网络地址转换为字符列
 
 IPv4 和 IPv6 主机地址转换为 `text`、`varchar` 和 `char` 时会带上完整前缀长度。客户端测试覆盖每个合法的 IPv4 和 IPv6 前缀长度。网络类型一项（TYPE-10）仍为部分实现，函数调用和自定义域等剩余差异见测试报告。[查询示例](MANUAL.md#network-address-text) · [测试结果](test-report.md#network-address-text-20261129) · [性能报告](performance-report-2026-10-30.md#network-address-text-cost-20261129)

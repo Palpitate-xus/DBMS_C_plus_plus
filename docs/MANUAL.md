@@ -970,7 +970,7 @@ ABS/LENGTH/UPPER/LOWER也按实际callback拥有签名；C++ registerFunction同
 <a id="network-address-text"></a>
 ### 把 IP 地址写成文字
 
-直接查看一个主机地址时，结果可以省略末尾的前缀长度。转换成文字后，IPv4 主机地址会带上 `/32`，IPv6 主机地址会带上 `/128`。如果原来指定了其他前缀长度，转换后会保留它。 在本项目中请用 `address::text` 或 `CAST(address AS text)`。PostgreSQL 也接受 `text(address)`，当前版本在默认配置下会提示找不到这个函数。
+直接查看一个主机地址时，结果可以省略末尾的前缀长度。转换成文字后，IPv4 主机地址会带上 `/32`，IPv6 主机地址会带上 `/128`。如果原来指定了其他前缀长度，转换后会保留它。
 
 ```sql
 CREATE TABLE access_log (id integer PRIMARY KEY, address inet);
@@ -985,6 +985,18 @@ SELECT address, address::text AS address_text FROM access_log ORDER BY id;
 | 192.0.2.7/24 | 192.0.2.7/24 |
 
 `CAST(address AS varchar(10))` 先加上前缀长度，再保留前十个字符。第一行会得到 `192.0.2.7/`。 [测试结果](test-report.md#network-address-text-20261129)
+
+<a id="text-function-address"></a>
+#### 用 text() 导出地址
+
+继续用上面的 `access_log` 表。下面两列都会依次返回 `192.0.2.7/32`、`::1/128` 和 `192.0.2.7/24`。地址是 NULL 时，两列也都是 NULL。
+
+```sql
+SELECT text(address) AS address_text, pg_catalog.text(address) AS builtin_text
+FROM access_log ORDER BY id;
+```
+
+如果数据库中还有名为 `text` 的自定义函数，参数类型和 `search_path` 会影响选中哪一个。需要固定使用内置函数时，用上例第二列的写法。 [测试结果](test-report.md#text-function-address-20261129)
 
 网络类型的格式、CAST源类型和协议验收范围见[R102输入检查](issue-review-r102-network-input-notation.md)
 与[R101 MAC检查](issue-review-r101-macaddr-input-and-widths.md)，不能据类型存在
