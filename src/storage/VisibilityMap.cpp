@@ -51,19 +51,9 @@ void VisibilityMap::setAllVisible(uint32_t pageId, bool visible) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!cache_) return;
     std::lock_guard<std::mutex> sharedLock(cache_->mutex);
-    if (!derived_map_file::owned(fd_, filename_)) return;
-    const bool refreshed = derived_map_file::refresh(fd_, filename_, *cache_, 0);
-    const size_t index = byteIndex(pageId);
-    const bool grew = index >= cache_->bytes.size();
-    if (grew) cache_->bytes.resize(index + 1, 0);
     const uint8_t mask = bitMask(pageId);
-    const uint8_t old = cache_->bytes[index];
-    cache_->bytes[index] = visible ? static_cast<uint8_t>(old | mask)
-                                  : static_cast<uint8_t>(old & ~mask);
-    if (grew || !refreshed || cache_->bytes[index] != old) {
-        cache_->pendingMasks[index] |= mask;
-        cache_->dirty = true;
-    }
+    derived_map_file::setBits(fd_, filename_, *cache_, byteIndex(pageId), mask,
+                              visible ? mask : 0, 0);
 }
 
 uint32_t VisibilityMap::capacity() const {

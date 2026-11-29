@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -101,6 +102,14 @@ inline bool matches(int fd, const std::string& filename, const std::vector<uint8
     return read(fd, filename, actual) && actual == data;
 }
 
+// Leaves summarize runs of FSM bytes. The search index is derived in memory
+// and shared by every open handle for the same inode.
+struct FreeSpaceSearch {
+    std::vector<uint8_t> maxima;
+    uint32_t find(const std::vector<uint8_t>& bytes, uint8_t minimum, uint32_t start);
+    void changed(const std::vector<uint8_t>& bytes, size_t page, uint8_t previous);
+};
+
 // Pending cells are shared by actual inode, not StorageEngine or pathname.
 struct Cache {
     std::mutex mutex;
@@ -110,6 +119,12 @@ struct Cache {
     uint8_t kind = 0;
     std::string acknowledgedDigest;
     struct stat generation{};
+    FreeSpaceSearch freeSpace;
+
+    void acceptBytes(std::vector<uint8_t>& actual) {
+        if (!freeSpace.maxima.empty() && actual != bytes) freeSpace.maxima.clear();
+        bytes.swap(actual);
+    }
 };
 
 using CacheKey = std::tuple<uint64_t, uint64_t, uint8_t>;
@@ -244,10 +259,8 @@ inline bool readPublishedLocked(int fd, const std::string& filename, uint8_t kin
 }
 
 // Caller holds the shared cache mutex; actual bytes are loaded before overlay.
-inline bool refresh(int fd, const std::string& filename, Cache& state,
-                    uint8_t emptyByte) {
-    struct stat observed{};
-    if (!owned(fd, filename, &observed)) return false;
+inline bool refreshOwned(int fd, const std::string& filename, Cache& state,
+                         uint8_t emptyByte, struct stat observed) {
     if (sameGeneration(observed, state.generation)) return true;
     int locked;
     do { locked = ::flock(fd, LOCK_SH); } while (locked != 0 && errno == EINTR);
@@ -261,10 +274,42 @@ inline bool refresh(int fd, const std::string& filename, Cache& state,
         digest = derived_map_publication::digest(actual);
     }
     overlayPending(state, actual, emptyByte);
-    state.bytes.swap(actual);
+    state.acceptBytes(actual);
     state.generation = observed;
     state.acknowledgedDigest = std::move(digest);
     return true;
+}
+
+inline bool refresh(int fd, const std::string& filename, Cache& state, uint8_t emptyByte) {
+    struct stat observed{};
+    return owned(fd, filename, &observed) && refreshOwned(fd, filename, state, emptyByte, observed);
+}
+
+// A missing or replaced owner cannot acquire pending changes. When the
+// inode still belongs to us but a peer image cannot be verified, retain the
+// caller's intent for checked publication as before.
+inline std::optional<uint8_t> setBits(int fd, const std::string& filename, Cache& state,
+                                      size_t index, uint8_t mask, uint8_t bits, uint8_t emptyByte) {
+    struct stat observed{};
+    if (!owned(fd, filename, &observed)) return {};
+    const bool refreshed = refreshOwned(fd, filename, state, emptyByte, observed);
+    const bool grew = index >= state.bytes.size();
+    const uint8_t previous = grew ? emptyByte : state.bytes[index];
+    const uint8_t next = (previous & ~mask) | (bits & mask);
+    if (refreshed && !grew && next == previous) return {};
+
+    auto [it, inserted] = state.pendingMasks.try_emplace(index, 0);
+    if (grew) {
+        try { state.bytes.resize(index + 1, emptyByte); }
+        catch (...) {
+            if (inserted) state.pendingMasks.erase(it);
+            throw;
+        }
+    }
+    it->second |= mask;
+    state.bytes[index] = next;
+    state.dirty = true;
+    return previous;
 }
 
 inline bool publish(int fd, const std::string& filename, Cache& state,
@@ -290,7 +335,7 @@ inline bool publish(int fd, const std::string& filename, Cache& state,
     }
     if (!matches(fd, filename, actual) ||
         !owned(fd, filename, &state.generation)) return false;
-    state.bytes.swap(actual);
+    state.acceptBytes(actual);
     state.acknowledgedDigest = derived_map_publication::digest(state.bytes);
     state.pendingMasks.clear();
     state.dirty = false;
@@ -309,7 +354,7 @@ inline bool refreshPublished(int fd, const std::string& filename, Cache& state) 
     std::vector<uint8_t> actual;
     struct stat generation{};
     if (!readPublishedLocked(fd, filename, state.kind, actual, generation)) return false;
-    state.bytes.swap(actual);
+    state.acceptBytes(actual);
     state.acknowledgedDigest = derived_map_publication::digest(state.bytes);
     state.generation = generation;
     return true;
