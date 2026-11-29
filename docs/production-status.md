@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 建表时就会指出公式写错的列名
+
+写错订单金额公式的列名时，创建表或加列会报错。给同一张表一次加多列，如果后面的公式有误，前面已添加的列也会撤销。已检查老表升级、保存点和服务进程强制结束后的数据。[使用示例](MANUAL.md#order-formula) · [测试结果](test-report.md#generated-formula-checks)
+
 ## 2026-11-29 · 自动换算的列默认在读取时计算
 
 新表和新加的列都可以省略 `VIRTUAL`。已经建好的表继续使用原来的计算方式。读工时报表期间，另一条连接更新同一张表仍可能等待读事务结束。需要在写入时保存换算结果时，可以明确写 `STORED`。[使用示例](MANUAL.md#generated-minutes) · [兼容性和恢复测试](test-report.md#generated-kind) · [性能报告](performance-report-2026-10-30.md#generated-kind-cost)

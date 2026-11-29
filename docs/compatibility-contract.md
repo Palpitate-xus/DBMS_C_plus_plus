@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 声明计算公式时检查引用
+
+公式引用不到的列返回 `42703`，引用其他表返回 `42P01`，引用生成列返回 `42P17`。新建虚拟列的公式不能直接使用受测的自定义类型和函数。新定义中的本表限定名在 `LIKE INCLUDING GENERATED` 和继承后会指向新表中的对应列。[用法](MANUAL.md#order-formula) · [已验证的情况](test-report.md#generated-formula-checks)
+
 ## 2026-11-29 · 生成列的计算方式
 
 建表或加列时，`GENERATED ALWAYS AS (公式)` 默认采用 `VIRTUAL`。普通可空列在读取值时计算，有 `NOT NULL` 或引用该列的检查约束时，写入也会检查公式的结果。`STORED` 在写入时保存结果。升级保留现有列的定义。普通整数、整数数组和自定义类型的具体支持范围见测试报告。[SQL 示例](MANUAL.md#generated-minutes) · [兼容性测试](test-report.md#generated-kind)

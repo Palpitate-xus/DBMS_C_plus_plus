@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 声明生成列时核对引用
+
+建表和加列现在会拒绝受测的不存在的列、其他表、自身或其他生成列，以及虚拟公式中的自定义类型和函数。完整的函数不变性、特定存储类型及表达式依赖记录仍待补齐。CONS-05 记为部分实现。[对照结果](test-report.md#generated-formula-checks)
+
 ## 2026-11-29 · 生成列的默认计算方式
 
-建表和加列都默认创建虚拟生成列，已核对新旧表重启后的定义与结果。还有一些公式在建表时应当报错，其中包括引用不存在的列、其他生成列或用户自定义域。自定义复合类型等存储生成列也有未通过的用例。生成列（CONS-05）继续记为部分实现。[对照范围与差异](test-report.md#generated-kind) · [读写耗时](performance-report-2026-10-30.md#generated-kind-cost)
+建表和加列都默认创建虚拟生成列，已核对新旧表重启后的定义与结果。这一轮的公式校验缺口已在[后续对照](test-report.md#generated-formula-checks)中收窄。自定义复合类型等存储生成列也有未通过的用例。生成列（CONS-05）继续记为部分实现。[对照范围与差异](test-report.md#generated-kind) · [读写耗时](performance-report-2026-10-30.md#generated-kind-cost)
 
 ## 2026-11-29 · 有序的数组、字符串和整数筛选
 

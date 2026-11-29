@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 建表时检查计算公式的列名
+
+PostgreSQL 在处理表定义时解析公式、核对结果类型并检查引用。它禁止引用生成列，包括列自身。SQLite 允许引用其他生成列，只要引用没有绕回自身。DuckDB 支持虚拟生成列，也能推导省略的类型。[PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c) · [SQLite 生成列](https://www.sqlite.org/gencol.html) · [DuckDB 建表](https://duckdb.org/docs/stable/sql/statements/create_table#generated-columns)
+
+本库在建表和加列时核对公式涉及的表、列及类型，并拒绝受测的子查询、汇总、窗口、返回多行的函数及随机数函数。新定义中引用本表的列会跟随表结构复制。完整的函数和类型规则仍待补齐。[对照结果](test-report.md#generated-formula-checks) · [开销](performance-report-2026-10-30.md#generated-formula-cost)
+
 ## 2026-11-29 · 一列的值何时按公式计算
 
 PostgreSQL 18 在读取虚拟生成列时计算结果，显式写 `STORED` 则在写入时计算并保存。省略这两个关键字时，PostgreSQL 和 SQLite 都默认按读取时计算。DuckDB 也支持读取时计算的列。PostgreSQL 在建表时还会检查虚拟列的结果类型及公式中用到的类型和函数。[PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [PostgreSQL 18.6 类型与表达式检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c) · [SQLite 生成列](https://www.sqlite.org/gencol.html) · [DuckDB 建表说明](https://duckdb.org/docs/stable/sql/statements/create_table#generated-columns)

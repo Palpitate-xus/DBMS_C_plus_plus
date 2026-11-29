@@ -620,6 +620,23 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="order-formula"></a>
+### 建表时检查金额公式
+
+订单明细只需填写单价和数量，金额由数据库计算。公式可以引用定义在后面的普通列。
+
+```sql
+CREATE TABLE invoice_items (
+    unit_price integer,
+    amount integer GENERATED ALWAYS AS (unit_price * quantity),
+    quantity integer
+);
+INSERT INTO invoice_items (unit_price, quantity) VALUES (7, 3);
+SELECT amount FROM invoice_items;
+```
+
+查询返回 `21`。把公式里的 `quantity` 拼成 `quantitty`，就会在创建表或添加列时收到“列不存在”的错误。公式也不能引用另一列计算出来的值。[测试结果](test-report.md#generated-formula-checks)
+
 <a id="generated-minutes"></a>
 ### 把工时自动换算成分钟
 
