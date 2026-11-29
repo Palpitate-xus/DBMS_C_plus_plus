@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="deferred-parent-keys"></a>
+## 2026-11-29 · 普通表被引用键的延迟检查
+
+用 `4e25c2ed` 的正常 CMake 构建与 PostgreSQL 18.6 对照。七个相关 C++ 测试程序通过，跨进程锁测试共核对了 166 项。
+
+同一事务先改被引用的键，再改引用表时可以提交。删除被引用行后补回旧键也可以提交。仍有失效的引用时，`COMMIT`、`PREPARE TRANSACTION` 和 `SET CONSTRAINTS … IMMEDIATE` 都会返回 `23503`。已对照同表自引用、多行删除、保存点、重命名表或约束，以及删除有待处理检查的外键。失败后核对了两张表的实际行值和事务状态。[客户端回归](../tests/autocommit_deferred_constraint_protocol_e2e_test.py)
+
+两个连接写入时，同一键发生冲突，独立的整数键和复合键可以继续。数值键 `10.000` 和 `10.00` 会正确互相等待。在 `REPEATABLE READ` 中，如果另一连接在旧快照建立后提交了对旧键的引用，持有旧快照的事务提交时报 `23503`。跨进程回归检查共享、冲突、锁升级、保存点回滚和预备事务恢复，受测的所有键共用一个锁文件。[跨进程测试](../tests/long_resource_lock_test.cpp)
+
+强制终止进程后，未提交的两表修改被撤销，已提交的修改重启后仍能读回。对预备事务，重启后旧键仍受保护，另一编号可用，提交预备事务后两表显示新值。核对了简单查询和扩展协议的文本、二进制结果。显式 `RESTRICT` 的 SQLSTATE 仍与 PostgreSQL 不同，复杂比较规则下不同键仍可能互相等待。[两轮性能对照](performance-report-2026-10-30.md#deferred-parent-keys-cost)
+
 <a id="foreign-key-generation-expression"></a>
 ## 2026-11-29 · 改存储公式时的外键检查
 
@@ -11,7 +22,7 @@
 
 改公式及索引相邻测试的 308 项和 82 项结果分别与参考端一致。数组与自定义域的两套回归通过。带引号的系统表测试仍有与旧版相同的 20 项差异。
 
-目标表有未处理的外键事件时返回 `55006`。该表没有事件时，声明可延迟的已验证外键仍在改公式命令内检查。本库部分普通写入中的被引用键更新仍过早返回 `23503`，因此该前置更新之后的改表行为未确认。分区表和递归修改子表不在本轮范围内。[手册示例](MANUAL.md#change-generated-product-code) · [性能报告](performance-report-2026-10-30.md#foreign-key-generation-expression-cost)
+目标表有未处理的外键事件时返回 `55006`。该表没有事件时，声明可延迟的已验证外键仍在改公式命令内检查。后续对照已验证，更新被引用的键后，目标表在待处理检查结束前会拒绝重算。分区表和递归修改子表仍有差距。[后续检查](#deferred-parent-keys) · [手册示例](MANUAL.md#change-generated-product-code) · [性能报告](performance-report-2026-10-30.md#foreign-key-generation-expression-cost)
 
 <a id="transaction-backup-nested-file-tests"></a>
 ## 2026-11-29 · 改表备份中的多层目录和恢复

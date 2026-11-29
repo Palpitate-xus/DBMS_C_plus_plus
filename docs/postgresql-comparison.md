@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 外键什么时候检查，两个写入什么时候互相等待
+
+PostgreSQL 把处于延迟模式的 `NO ACTION` 加入事务检查，并对查到的键行申请 `FOR KEY SHARE`。SQLite 支持在提交时检查外键，写事务由数据库串行处理。DuckDB 使用 ART 索引维护主键，文档列出部分更新因过早检查外键而报错的情况。[PostgreSQL 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L344) · [SQLite 外键](https://www.sqlite.org/foreignkeys.html#fk_deferred) · [SQLite 写事务](https://www.sqlite.org/isolation.html) · [DuckDB 索引](https://duckdb.org/docs/current/sql/indexes#over-eager-constraint-checking-in-foreign-keys)
+
+本库把被更新或删除的旧键加入事务检查。对于受测的整数、数值和复合键，不同编号的写入可以继续，同一编号仍会受约束保护。一个被引用表共用一个锁文件。比较规则复杂时，本库仍可能扩大等待范围。批量修改引用时，重复核对键也是与 PostgreSQL 的性能差距之一。[测试和恢复](test-report.md#deferred-parent-keys) · [计时](performance-report-2026-10-30.md#deferred-parent-keys-cost)
+
 ## 2026-11-29 · 重算旧数据后怎样检查外键
 
 PostgreSQL 18.6 重算存储公式时重新建立受影响的约束，表重写时会核对已验证的外键。SQLite 的复杂改表流程也把检查外键放在迁移数据之后。本库采用相同的检查时机，重算完成后才核对新旧表之间的引用，因此自引用能看到同表里全部重算后的行。[PostgreSQL 更换公式源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L8175) · [PostgreSQL 外键检查源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L14797) · [SQLite 改表手册](https://www.sqlite.org/lang_altertable.html#otheralter)

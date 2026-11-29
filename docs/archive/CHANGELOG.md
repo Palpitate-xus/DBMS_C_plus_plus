@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 单独改查询时用的公式或默认值更快了
+
+例如，单独改一列在查询时用的折扣公式，或改新订单默认填的数量，只需备份这次修改涉及的文件。
+
+[测试结果](../test-report.md#column-definition-autocommit-tests) · [性能报告](../performance-report-2026-10-30.md#column-definition-autocommit-cost)
+
 ## 2026-11-29 · 可以修改已有表里的计算公式
 
 例如，把金额公式改成打九折，已保存的金额也会重新计算。取消公式后，已有金额会保留，以后可以手工填写。

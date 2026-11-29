@@ -641,6 +641,31 @@ SELECT amount FROM discounted_orders ORDER BY id;
 
 第一次查询返回 `90`。第二次查询依次返回 `90` 和 `80`。如果金额列使用 `VIRTUAL`，可更换公式，查询时会按新公式计算。`DROP EXPRESSION` 适用于 `STORED` 列。[支持范围和测试](test-report.md#replace-generation-expression)
 
+<a id="change-delivery-zone-code"></a>
+### 一起修改配送区编号和订单
+
+订单的配送区编号必须在配送区表中存在。用 `DEFERRABLE INITIALLY DEFERRED` 声明外键后，可以在同一个事务里先改配送区的编号，再改引用它的订单。
+
+```sql
+CREATE TABLE delivery_zones (code integer PRIMARY KEY);
+CREATE TABLE delivery_orders (
+    id integer PRIMARY KEY,
+    zone_code integer REFERENCES delivery_zones(code)
+        DEFERRABLE INITIALLY DEFERRED
+);
+INSERT INTO delivery_zones VALUES (10);
+INSERT INTO delivery_orders VALUES (1, 10);
+
+BEGIN;
+UPDATE delivery_zones SET code = 20 WHERE code = 10;
+UPDATE delivery_orders SET zone_code = 20 WHERE zone_code = 10;
+COMMIT;
+
+SELECT id, zone_code FROM delivery_orders;
+```
+
+查询返回订单 1 和配送区编号 20。如果事务只改配送区的编号，提交会返回 `23503`，原来的编号与订单仍然保留。也可以在提交前执行 `SET CONSTRAINTS ALL IMMEDIATE`，立即检查已做的修改。[检查规则](compatibility-contract.md#deferred-parent-key-rules)
+
 <a id="change-generated-product-code"></a>
 ### 修改订单的商品编号公式
 

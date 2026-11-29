@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 延迟检查普通表的被引用键
+
+普通表可把 `NO ACTION` 外键对被引用键的更新或删除推迟到提交。已核对提交前修复、改名、保存点、预备事务及恢复，还对照了整数、数值和复合键的并发写入。CONS-02 保持部分实现。分区表、更多比较规则及 `RESTRICT` 的错误代码仍有差距。[测试报告](test-report.md#deferred-parent-keys) · [性能报告](performance-report-2026-10-30.md#deferred-parent-keys-cost)
+
 ## 2026-11-29 · 普通表重算时检查外键
 
-已与 PostgreSQL 18.6 对照普通表换存储公式时的外键检查，包括双向引用、自引用、复合键、`NOT VALID`、延迟事件和失败恢复。外键（CONS-02）和生成列（CONS-05）均保持部分实现。分区、递归修改子表以及引用表已有延迟事件时的一部分被引用键更新行为仍待验证或补齐。[测试结果](test-report.md#foreign-key-generation-expression) · [性能对照](performance-report-2026-10-30.md#foreign-key-generation-expression-cost)
+已与 PostgreSQL 18.6 对照普通表换存储公式时的外键检查，包括双向引用、自引用、复合键、`NOT VALID`、延迟事件和失败恢复。外键（CONS-02）和生成列（CONS-05）均保持部分实现。分区表和递归修改子表仍有差距。[测试结果](test-report.md#foreign-key-generation-expression) · [性能对照](performance-report-2026-10-30.md#foreign-key-generation-expression-cost)
 
 ## 2026-11-29 · 改表备份子目录的校验和恢复
 

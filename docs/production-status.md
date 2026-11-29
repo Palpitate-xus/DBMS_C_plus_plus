@@ -6,9 +6,13 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 可以在提交前一起修复表之间的引用
+
+普通表的外键设为提交时检查后，可以先修改或删除被引用的编号，再更新使用它的记录。提交时还有失效的引用，整笔修改会撤销。已验证改名、保存点、同一和不同编号的并发写入，以及强制重启后的恢复。[SQL 示例](MANUAL.md#change-delivery-zone-code) · [测试报告](test-report.md#deferred-parent-keys) · [性能报告](performance-report-2026-10-30.md#deferred-parent-keys-cost)
+
 ## 2026-11-29 · 重算旧数据时检查表之间的引用
 
-普通表使用外键时也可以改存储公式。如果新值找不到对应记录，或导致其他表里的旧引用失效，数据库会报错并恢复以前的公式和数据。重启恢复与两个连接同时写入的情况已复核。分区、递归修改子表，以及部分普通写入中的延迟外键动作仍待补齐。[示例](MANUAL.md#change-generated-product-code) · [测试](test-report.md#foreign-key-generation-expression) · [性能](performance-report-2026-10-30.md#foreign-key-generation-expression-cost)
+普通表使用外键时也可以改存储公式。如果新值找不到对应记录，或导致其他表里的旧引用失效，数据库会报错并恢复以前的公式和数据。重启恢复与两个连接同时写入的情况已复核。分区表和递归修改子表仍有差距。[示例](MANUAL.md#change-generated-product-code) · [测试](test-report.md#foreign-key-generation-expression) · [性能](performance-report-2026-10-30.md#foreign-key-generation-expression-cost)
 
 ## 2026-11-29 · 改表回滚用的备份少读一遍文件
 
