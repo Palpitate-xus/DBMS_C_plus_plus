@@ -16,12 +16,14 @@
       "tests": [
         "tests/advisory_lock_e2e_test.py",
         "tests/on_conflict_constraint_protocol_e2e_test.py",
-        "tests/postgres_protocol_test.py"
+        "tests/postgres_protocol_test.py",
+        "tests/specialized_index_dml_test.cpp"
       ],
       "verification": [
         "One successful terminal command for each of 120 four-connection races.",
         "Duplicate names, stale completion, crash retry and advisory lock ownership checked.",
-        "Different prepared transactions sharing one table, ownership rules and the first native prepare in an empty working directory remain open."
+        "The normal build at 0772483d also passes native first prepare in an empty working directory.",
+        "Wrong-role and cross-database finalization still differ from PostgreSQL. Parallel decisions for different prepared transactions sharing one table remain open."
       ]
     },
     {
