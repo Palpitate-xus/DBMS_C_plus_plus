@@ -620,6 +620,22 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="continued-order-note"></a>
+### 把一段文字分两行写
+
+在 `psql` 里可以把较长的值分开写。下面把两段文字放在相邻两行，写入的订单状态是“待发货”，中间没有空格或换行。
+
+```sql
+CREATE TABLE shipment_notes (id integer PRIMARY KEY, note text);
+INSERT INTO shipment_notes VALUES (1, '待'
+                                      '发货');
+SELECT note FROM shipment_notes WHERE id = 1;
+```
+
+自带的交互终端每行执行一次。在这个终端里，把 INSERT 写成一行，并把值写成 `'待发货'`。
+
+如果希望值里包含空格，把空格写在引号里面。要让文字本身换行，可以写 `E'待\n发货'`。把两个单引号字符串放在同一行时，可以用 `||` 连接它们。[查询、写入和重启测试](test-report.md#continued-text-checks)
+
 <a id="copy-log-rows"></a>
 ### 把一张表的查询结果写入另一张表
 

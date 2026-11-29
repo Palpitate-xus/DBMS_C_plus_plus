@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · SQL 里分行写的文字
+
+PostgreSQL 把隔着换行的两个单引号字符串连成一个值。两段之间可以有 `--` 行注释，块注释会截断这种写法。第一段以 `E'` 开头时，后面的段落也按转义字符串读取。DuckDB 同样支持换行拼接。本机 SQLite 3.51.1 执行 `SELECT '待'` 后换行接 `'发货'`，返回值是“待”，列名是“发货”。显式写 `'待' || '发货'` 才得到“待发货”。[PostgreSQL 字符串](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS) · [18.6 词法规则](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l) · [DuckDB 字符串](https://www.duckdb.org/docs/current/sql/data_types/literal_types#implicit-string-literal-concatenation) · [SQLite 表达式](https://sqlite.org/lang_expr.html)
+
+本库在拆分 SQL 语句、读取字符串和查找查询参数时都识别这些边界。保留每段在原始 SQL 里的位置，能在同一条语句中找回真正的参数和结果列名。[写法与示例](MANUAL.md#continued-order-note) · [PostgreSQL 对照测试](test-report.md#continued-text-checks)
+
 ## 2026-11-29 · 写一行时怎样找到发布规则和索引
 
 PostgreSQL 18.6 开始维护索引时，从目标表取得索引清单。`pgoutput` 按表缓存适用的发布动作，发布规则变化时会使相应缓存失效。SQLite 把索引和表定义存放在同一张系统表中，预编译语句通过文件头中的版本号判断结构是否变过。DuckDB 的 ART 索引需要维护另一份键值，修改带索引的列时可能把更新拆成删除和插入。[PostgreSQL 索引写入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execIndexing.c) · [PostgreSQL 发布规则缓存](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/replication/pgoutput/pgoutput.c) · [SQLite 的结构版本号](https://www.sqlite.org/fileformat2.html#schema_cookie) · [DuckDB 索引更新](https://duckdb.org/docs/2.0/sql/indexes)

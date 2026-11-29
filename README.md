@@ -27,6 +27,13 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 ## 最近更新
 
 <details>
+<summary>分两行写的订单状态，现在能完整保存和读回</summary>
+
+在 `psql` 里把 `'待'` 和 `'发货'` 写在相邻两行，写入后就能读到完整的“待发货”。以前查询可能只返回“待”，插入时还可能报错。
+
+</details>
+
+<details>
 <summary>可以暂停记录订单表的改动</summary>
 
 暂停后，新订单仍会保存。恢复记录时可以选择只看新增订单，暂停期间的订单不会出现在这份记录里。
@@ -37,13 +44,6 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 <summary>把一批日志编号复制到另一张表更快了</summary>
 
 在有 52 张表的测试库中，一次复制 512 条日志的编号。两轮测试分别从 329 毫秒缩短到 218 毫秒、从 331 毫秒缩短到 235 毫秒。
-
-</details>
-
-<details>
-<summary>往大表里插入新记录时，找空位更快了</summary>
-
-模拟一张只有末尾附近能放下新记录的大表时，找到空位从约 52 微秒缩短到 2 微秒。把整批数据写完的时间还取决于写法，有的测试更快，有的更慢。
 
 </details>
 
