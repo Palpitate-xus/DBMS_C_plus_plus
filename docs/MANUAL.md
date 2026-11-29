@@ -620,6 +620,18 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="unicode-order-note"></a>
+### 在订单备注里写入中文和表情
+
+可以直接写 `'雪😀'`。如果应用生成的 SQL 用字符编码表示同样的文字，下面两种写法也会得到「雪😀」。
+
+```sql
+SELECT E'\u96ea\U0001f600' AS note;
+SELECT U&'!96ea!+01f600' UESCAPE '!' AS note;
+```
+
+第二条用 `!` 标记编码的开头。双引号可以用同样的方法给列起名，例如 `SELECT 1 AS U&"\96ea"` 的列名是「雪」。在 UTF-8 数据库中，零字节不能存进文本。字符编码写错时，查询或写入会报错。[已测试的输入和错误码](test-report.md#unicode-escape-checks)
+
 <a id="continued-order-note"></a>
 ### 把一段文字分两行写
 

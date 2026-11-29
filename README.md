@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-在 Linux 上安装 CMake 3.16 或更新版本、支持 C++17 的编译器、make，以及 zlib 和 ICU 的开发包。在项目根目录运行以下命令。[Ubuntu 和 Debian 的安装命令](docs/PACKAGING.md#编译依赖)
+在 Linux 上装好编译工具和依赖库后，在项目根目录运行下面三条命令，最后一条会显示版本号。[安装编译依赖](docs/PACKAGING.md#编译依赖)
 
 ```sh
 cmake -S . -B build/cmake
@@ -12,9 +12,9 @@ cmake --build build/cmake --target dbms_main --parallel 2
 ./build/cmake/dbms_main --version
 ```
 
-首次运行时，先准备数据目录和登录账号，再启动数据库。[配置与登录步骤](docs/MANUAL.md#运行)
+按手册准备数据目录和账号，启动数据库并登录。[启动与登录](docs/MANUAL.md#运行)
 
-连上数据库后，可以试试这三条 SQL。最后一条会查出数量至少为 3 的订单，结果只有编号 2，数量为 5。
+下面的例子添加两笔订单，再查出数量至少为 3 的订单。结果只有一行，编号是 2，数量是 5。
 
 ```sql
 CREATE TABLE orders (id integer PRIMARY KEY, quantity integer);
@@ -27,6 +27,13 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 ## 最近更新
 
 <details>
+<summary>修复了订单备注里的表情有时读错的问题</summary>
+
+有些应用会用一串数字和字母来表示文字。现在用这种方式保存「雪😀」，再查询就能原样读回。编码写错时，数据库会提示错误。
+
+</details>
+
+<details>
 <summary>分两行写的订单状态，现在能完整保存和读回</summary>
 
 在 `psql` 里把 `'待'` 和 `'发货'` 写在相邻两行，写入后就能读到完整的“待发货”。以前查询可能只返回“待”，插入时还可能报错。
@@ -37,13 +44,6 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 <summary>可以暂停记录订单表的改动</summary>
 
 暂停后，新订单仍会保存。恢复记录时可以选择只看新增订单，暂停期间的订单不会出现在这份记录里。
-
-</details>
-
-<details>
-<summary>把一批日志编号复制到另一张表更快了</summary>
-
-在有 52 张表的测试库中，一次复制 512 条日志的编号。两轮测试分别从 329 毫秒缩短到 218 毫秒、从 331 毫秒缩短到 235 毫秒。
 
 </details>
 

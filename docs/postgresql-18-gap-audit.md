@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 中文、表情和非法编码
+
+`SQL-01` 保持部分实现。在本次 UTF-8 测试中，查询、写入、带参数的语句和列名能使用 PostgreSQL 的 Unicode 转义。上一轮发现的零字节和代理对差异已在这组输入中修正。先前测出的部分关键字列名仍有差异。这次额外检查的整数表达式 `SELECT 1 & 3` 在 PostgreSQL 返回 1，在本库返回 `42883`。[输入与错误码](test-report.md#unicode-escape-checks) · [性能测量](performance-report-2026-10-30.md#unicode-escape-cost)
+
 ## 2026-11-29 · 分行写的查询和发布选项
 
 SQL-01 和 REPL-08 仍为部分实现。本次覆盖单引号字符串、转义字符串、位字符串和发布动作名称的换行拼接。上一轮发现的两种发布选项差异已经修复。SQL 仍有按文字重新解析的地方，复制仍缺少按条件筛选行、按列发布和订阅端自动写入。[对照测试](test-report.md#continued-text-checks) · [查询与写入耗时](performance-report-2026-10-30.md#continued-text-cost)

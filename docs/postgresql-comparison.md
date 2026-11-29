@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · SQL 如何读取字符编码
+
+PostgreSQL 18.6 在处理 `E` 字符串时会合并相邻的 UTF-16 代理对，检查八进制和十六进制转义产生的字节是否合法。对于 `U&` 字符串，它先读完整段文字和可选的 `UESCAPE`，再把字符编码还原为文字。DuckDB 也用 `E` 前缀表示反斜线转义。SQLite 3.51.1 使用函数，本机执行 `SELECT unistr('\96ea\+01f600')` 得到「雪😀」。[PostgreSQL 字符串](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS-ESCAPE) · [18.6 扫描器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l) · [18.6 Unicode 转换](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parser.c) · [DuckDB 字符串](https://www.duckdb.org/docs/current/sql/data_types/literal_types#escape-string-literals) · [SQLite unistr](https://www.sqlite.org/lang_corefunc.html#unistr)
+
+本库在 UTF-8、标准字符串设置开启时，通过 180 项转义输入对照。另 93 项查询和操作中有 92 项一致，整数按位与仍有差异。[测试与已知差异](test-report.md#unicode-escape-checks) · [实测耗时](performance-report-2026-10-30.md#unicode-escape-cost)
+
 ## 2026-11-29 · SQL 里分行写的文字
 
 PostgreSQL 把隔着换行的两个单引号字符串连成一个值。两段之间可以有 `--` 行注释，块注释会截断这种写法。第一段以 `E'` 开头时，后面的段落也按转义字符串读取。DuckDB 同样支持换行拼接。本机 SQLite 3.51.1 执行 `SELECT '待'` 后换行接 `'发货'`，返回值是“待”，列名是“发货”。显式写 `'待' || '发货'` 才得到“待发货”。[PostgreSQL 字符串](https://www.postgresql.org/docs/18/sql-syntax-lexical.html#SQL-SYNTAX-STRINGS) · [18.6 词法规则](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/scan.l) · [DuckDB 字符串](https://www.duckdb.org/docs/current/sql/data_types/literal_types#implicit-string-literal-concatenation) · [SQLite 表达式](https://sqlite.org/lang_expr.html)
