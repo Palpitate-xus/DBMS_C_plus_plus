@@ -158,6 +158,31 @@ def check_concurrent_ignore_arbiter(client, runner, writer_sock, reader_sock):
     reader("SELECT id,k FROM oc_column ORDER BY id", "SELECT 2", (("1", "10"), ("3", "11")))
 
 
+def check_waiting_insert_keeps_definition(client, runner, writer_sock, reader_sock, ddl_sock):
+    writer = partial(check_query, client, runner, writer_sock)
+    reader = partial(check_query, client, runner, reader_sock)
+    ddl = partial(check_query, client, runner, ddl_sock)
+    ddl("SET lock_timeout='300ms'", "SET")
+    ddl("SET statement_timeout='2s'", "SET")
+    writer("CREATE TABLE oc_waiting_ddl(id int PRIMARY KEY,k int UNIQUE)", "CREATE TABLE")
+    writer("BEGIN", "BEGIN", ready=b"T")
+    writer("INSERT INTO oc_waiting_ddl VALUES(1,10)", "INSERT 0 1", ready=b"T")
+    reader("BEGIN", "BEGIN", ready=b"T")
+    reader("INSERT INTO oc_waiting_ddl VALUES(4,40)", "INSERT 0 1", ready=b"T")
+    sql = "INSERT INTO oc_waiting_ddl VALUES(2,10) ON CONFLICT(k) DO NOTHING RETURNING id"
+    reader_sock.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+    assert not select.select([reader_sock], [], [], 0.12)[0], sql
+
+    alter = "ALTER TABLE oc_waiting_ddl ADD COLUMN job_state int DEFAULT 7"
+    ddl(alter, state="55P03")
+    writer("COMMIT", "COMMIT")
+    check_reply(runner, sql, client.read_until_ready(reader_sock), "INSERT 0 0", ready=b"T")
+    reader("COMMIT", "COMMIT")
+    ddl(alter, "ALTER TABLE")
+    ddl("SELECT id,k,job_state FROM oc_waiting_ddl ORDER BY id", "SELECT 2",
+        (("1", "10", "7"), ("4", "40", "7")))
+
+
 def check_ignore_arbiter_recovery(client, runner, server):
     def restart():
         server["process"].kill()
@@ -187,15 +212,47 @@ def check_ignore_arbiter_recovery(client, runner, server):
         check("SELECT id FROM oc_recovery", "SELECT 0")
         check("SET lock_timeout='250ms'", "SET")
         check(sql, state="55P03")
-        check(f"{decision} 'oc_recovery_key'", decision)
-        if decision == "COMMIT PREPARED":
-            check(sql, "INSERT 0 0")
-            stored_id = "1"
-        else:
-            check(sql, "INSERT 0 1", (("2",),))
-            stored_id = "2"
+
+        with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
+            client.startup(peer, "alice", "info")
+            reader = partial(check_query, client, runner, peer)
+            reader("SET lock_timeout='4s'", "SET")
+            reader("BEGIN", "BEGIN", ready=b"T")
+            reader("INSERT INTO oc_recovery VALUES(4,40)", "INSERT 0 1", ready=b"T")
+            peer.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+            assert not select.select([peer], [], [], 0.12)[0], decision
+
+            check(f"{decision} 'oc_recovery_key'", decision)
+            reply = client.read_until_ready(peer)
+            if decision == "COMMIT PREPARED":
+                check_reply(runner, sql, reply, "INSERT 0 0", ready=b"T")
+                stored_id = "1"
+            else:
+                check_reply(runner, sql, reply, "INSERT 0 1", (("2",),), ready=b"T")
+                stored_id = "2"
+            reader("COMMIT", "COMMIT")
         check = restart()
-        check("SELECT id,k FROM oc_recovery", "SELECT 1", ((stored_id, "10"),))
+        check("SELECT id,k FROM oc_recovery ORDER BY id", "SELECT 2", ((stored_id, "10"), ("4", "40")))
+
+    check("CREATE TABLE oc_prepared_pair(id int PRIMARY KEY,k int UNIQUE)", "CREATE TABLE")
+    check("INSERT INTO oc_prepared_pair VALUES(1,10),(2,20)", "INSERT 0 2")
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("UPDATE oc_prepared_pair SET k=11 WHERE id=1", "UPDATE 1", ready=b"T")
+    check("PREPARE TRANSACTION 'oc_pair_a'", "PREPARE TRANSACTION")
+    with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
+        client.startup(peer, "alice", "info")
+        reader = partial(check_query, client, runner, peer)
+        reader("BEGIN", "BEGIN", ready=b"T")
+        reader("UPDATE oc_prepared_pair SET k=21 WHERE id=2", "UPDATE 1", ready=b"T")
+        reader("PREPARE TRANSACTION 'oc_pair_b'", "PREPARE TRANSACTION")
+    check = restart()
+    read_pair = "SELECT id,k FROM oc_prepared_pair ORDER BY id"
+    check(read_pair, "SELECT 2", (("1", "10"), ("2", "20")))
+    check("COMMIT PREPARED 'oc_pair_a'", "COMMIT PREPARED")
+    check(read_pair, "SELECT 2", (("1", "11"), ("2", "20")))
+    check("ROLLBACK PREPARED 'oc_pair_b'", "ROLLBACK PREPARED")
+    check = restart()
+    check(read_pair, "SELECT 2", (("1", "11"), ("2", "20")))
 
 
 def main():
@@ -258,6 +315,9 @@ def main():
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
             client.startup(peer, "alice", "info")
             check_concurrent_ignore_arbiter(client, runner, server["sock"], peer)
+            with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as ddl:
+                client.startup(ddl, "alice", "info")
+                check_waiting_insert_keeps_definition(client, runner, server["sock"], peer, ddl)
         check_ignore_arbiter_recovery(client, runner, server)
         print("[ON CONFLICT CONSTRAINT PROTOCOL E2E] passed")
     finally:

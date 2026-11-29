@@ -930,8 +930,8 @@ bool LockManager::lockIntentExclusiveForPrepared(
             if (!state.holders.empty()) return false;
             for (const auto& [preparedTxnId, mode] :
                  state.suspendedTransactions) {
-                (void)mode;
-                if (preparedTxnId != txnId) return false;
+                if (preparedTxnId != txnId && !isCompatible(LockMode::IntentExclusive, mode, false))
+                    return false;
             }
 
             // IX is represented by a shared physical token: it remains

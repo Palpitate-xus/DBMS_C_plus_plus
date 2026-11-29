@@ -304,6 +304,8 @@ static constexpr const char* kPhysicalBackupManifest = ".dbms_backup_manifest";
 #include <cwctype>
 #include <zlib.h>
 
+extern dbms::StorageEngine g_engine;
+
 namespace dbms {
 
 namespace detail {
@@ -15219,7 +15221,7 @@ bool canDeferForeignKey(const TableSchema& table, const ForeignKey& key) {
 
 template<class Value>
 DBStatus lockConstraintKey(LockManager& locks, const TableSchema& parent,
-    const std::vector<size_t>& columns, Value valueAt, bool write) {
+    const std::vector<size_t>& columns, Value valueAt, bool write, bool noWait = false) {
     std::vector<std::pair<size_t, std::string>> key;
     key.reserve(columns.size());
     for (size_t i = 0; i < columns.size(); ++i) {
@@ -15251,8 +15253,9 @@ DBStatus lockConstraintKey(LockManager& locks, const TableSchema& parent,
     resource += parent.physicalRelationId ? "id:" + std::to_string(parent.physicalRelationId)
                                           : "name:" + parent.tablename;
     const auto slot = -1 - static_cast<int64_t>(hash & ((uint64_t{1} << 62) - 1));
-    const bool acquired = write ? locks.rowLockExclusive(resource, slot)
-                                : locks.rowLockShared(resource, slot);
+    const bool acquired = noWait
+        ? (write ? locks.rowLockExclusiveNoWait(resource, slot) : locks.rowLockSharedNoWait(resource, slot))
+        : (write ? locks.rowLockExclusive(resource, slot) : locks.rowLockShared(resource, slot));
     if (acquired) return DBStatus::OK;
     return locks.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
 }
@@ -15331,10 +15334,30 @@ template<class FreshView, class Scan, class Match>
 DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table,
     const std::vector<size_t>& columns, const std::vector<std::string>& values,
     const FreshView& freshView, const Scan& scan, const Match& match,
-    const StorageEngine::ReadView* conflictSnapshot = nullptr) {
+    const StorageEngine::ReadView* conflictSnapshot = nullptr, bool* insertRelationLock = nullptr) {
     auto& locks = engine.getLockManager();
-    const auto locked = lockConstraintKey(locks, table, columns,
-        [&](size_t i) -> const std::string& { return values[i]; }, true);
+    const auto lockBeforeScan = [&](const auto& acquire) {
+        if (!insertRelationLock) return acquire(false);
+        checkForQueryInterrupt();
+        if (acquire(true) == DBStatus::OK) return DBStatus::OK;
+
+        // The INSERT still owns the database's metadata fence. This wait
+        // borrows no heap or index pages, so a prepared writer can complete
+        // while the table's statement-level token is released.
+        locks.unlock(table.tablename);
+        *insertRelationLock = false;
+        const auto locked = acquire(false);
+        if (locked != DBStatus::OK) return locked;
+        if (!locks.lockIntentExclusive(table.tablename)) {
+            return locks.lastTableLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
+        }
+        *insertRelationLock = true;
+        return DBStatus::OK;
+    };
+    const auto locked = lockBeforeScan([&](bool noWait) {
+        return lockConstraintKey(locks, table, columns,
+            [&](size_t i) -> const std::string& { return values[i]; }, true, noWait);
+    });
     if (locked != DBStatus::OK) return locked;
 
     using Removal = std::pair<int64_t, uint32_t>;
@@ -15371,8 +15394,13 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
         })) return DBStatus::IO_ERROR;
         if (result != DBStatus::OK) return result;
         if (!removal) return DBStatus::OK;
-        if (!locks.rowLockShared(table.tablename, removal->first))
+        const auto waited = lockBeforeScan([&](bool noWait) {
+            const bool lockedRow = noWait ? locks.rowLockSharedNoWait(table.tablename, removal->first)
+                                          : locks.rowLockShared(table.tablename, removal->first);
+            if (lockedRow) return DBStatus::OK;
             return locks.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
+        });
+        if (waited != DBStatus::OK) return waited;
         checkedRemovals.insert(*removal);
     }
 }
@@ -33038,8 +33066,9 @@ DBStatus StorageEngine::insertInternal(
     if (!replacement && !lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
 
     // Partition UPDATE already owns the intent lock and read view.
+    bool holdsInsertRelationLock = !replacement;
     const auto unlockTable = [&] {
-        if (!replacement) lockManager_.unlock(tablename);
+        if (std::exchange(holdsInsertRelationLock, false)) lockManager_.unlock(tablename);
     };
     TableSchema loaded;
     const TableSchema* table = replacement ? &replacement->table : &loaded;
@@ -33244,7 +33273,9 @@ DBStatus StorageEngine::insertInternal(
                             extractColumnValue(row, tbl, column, dbname), values[i])) return false;
                 }
                 return true;
-            }, conflictSnapshot);
+            }, conflictSnapshot, stored && !replacement && ownsDatabase &&
+                context.databaseSharedLock && context.databaseSharedLock->owns_lock() && !dataDirectory().empty()
+                    ? &holdsInsertRelationLock : nullptr);
     };
 
     const auto isConflictKey = [&](const std::vector<size_t>& columns) {
@@ -64845,6 +64876,24 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid) {
     return DBStatus::OK;
 }
 
+static bool canUseLivePreparedCaches(const StorageEngine& engine, const std::string& dbname,
+                                     const std::string& table, const std::filesystem::path& directory) {
+    if (&engine != &::g_engine || dataDirectory().empty()) return false;
+
+    // The managed server holds the data directory's process lock and uses
+    // one storage engine for all backends. Preserve its current buffer
+    // contents, including other transactions' changes. Specialized indexes
+    // still use the cache hand-off before replacing their whole files.
+    try {
+        bool hasSpecializedIndex = false;
+        visitSpecializedIndexColumns(engine, dbname, directory, table,
+            [&](size_t, std::string_view) { hasSpecializedIndex = true; });
+        return !hasSpecializedIndex;
+    } catch (const std::filesystem::filesystem_error&) {
+        return false;
+    }
+}
+
 DBStatus StorageEngine::commitPrepared(const std::string& xid) {
     if (transactionContext().inTransaction) return DBStatus::INVALID_VALUE;
     if (!validPreparedXid(xid)) return DBStatus::INVALID_VALUE;
@@ -64889,6 +64938,7 @@ DBStatus StorageEngine::commitPrepared(const std::string& xid) {
     }
     for (const auto& tableName : specializedTables) {
         if (tableExists(savedDB, tableName) &&
+            !canUseLivePreparedCaches(*this, savedDB, tableName, relationDir(savedDB, tableName)) &&
             !refreshPreparedTableCaches(savedDB, tableName)) {
             lockManager_.unlockAll();
             return DBStatus::IO_ERROR;
@@ -65066,6 +65116,7 @@ DBStatus StorageEngine::rollbackPrepared(const std::string& xid) {
     }
     for (const auto& tableName : specializedTables) {
         if (tableExists(savedDB, tableName) &&
+            !canUseLivePreparedCaches(*this, savedDB, tableName, relationDir(savedDB, tableName)) &&
             !refreshPreparedTableCaches(savedDB, tableName)) {
             lockManager_.unlockAll();
             return DBStatus::IO_ERROR;
