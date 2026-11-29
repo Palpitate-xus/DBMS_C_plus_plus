@@ -365,14 +365,20 @@ def main():
             "ALTER PUBLICATION pub_gate SET (publish = 'insert, delete')",
             "restore publication operations")
         persisted_before_error = Path(publication_path).read_bytes()
-        expect_0a000(
-            sock,
-            "ALTER PUBLICATION pub_gate SET (publish = 'merge')",
-            "unsupported publication operation")
-        expect_error(
-            sock,
-            "ALTER PUBLICATION pub_gate SET (publish = '')",
-            "42601", "empty publication operation list")
+        for value in ("'merge'", "'insert, '", "',delete'", "'insert,,update'", "'\"INSERT\"'"):
+            expect_error(sock, "ALTER PUBLICATION pub_gate SET (publish = " + value + ")",
+                         "42601", "invalid publication operation list")
+        assert Path(publication_path).read_bytes() == persisted_before_error
+        for value in ("''", "'   '"):
+            expect_command_tag(sock, "ALTER PUBLICATION pub_gate SET (publish = " + value + ")",
+                               "pause publication")
+            paused = Path(publication_path).read_text().splitlines()
+            assert paused[0].split()[1:] == ["0", "0", "0", "0", "0"]
+            assert paused[1:] == ["t6d", "pub_member"]
+        expect_command_tag(sock, 'ALTER PUBLICATION pub_gate SET (publish = insert)',
+                           "resume insert publication")
+        expect_command_tag(sock, """ALTER PUBLICATION pub_gate SET (publish = '"insert",DELETE')""",
+                           "restore publication operations")
         assert error_of(simple_query(
             sock, "ALTER PUBLICATION pub_gate ADD TABLE pub_member")) is not None
         assert error_of(simple_query(

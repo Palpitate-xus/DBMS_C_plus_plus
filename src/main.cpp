@@ -18421,70 +18421,56 @@ enum class PublicationOptionParseResult { Ok, SyntaxError, Unsupported };
 static PublicationOptionParseResult parsePublicationOptions(
     const string& text, dbms::Publication& publication, string& error) {
     error.clear();
-    const string options = trim(text);
-    if (options.size() < 2 || options.front() != '(' ||
-        options.back() != ')') {
+    const auto tokens = dbms::SQLParser::tokenize(text);
+    if (tokens.size() < 3 || tokens.front() != "(" || tokens.back() != ")") {
         error = "publication options must be enclosed in parentheses";
         return PublicationOptionParseResult::SyntaxError;
     }
-    const auto entries = splitTopLevelComma(
-        trim(options.substr(1, options.size() - 2)));
-    if (entries.size() != 1) {
-        error = "only the publish option is supported";
-        return PublicationOptionParseResult::Unsupported;
-    }
-    const string entry = trim(entries.front());
-    const size_t equals = entry.find('=');
-    if (equals == string::npos ||
-        toLower(trim(entry.substr(0, equals))) != "publish") {
-        error = "only the publish option is supported";
-        return PublicationOptionParseResult::Unsupported;
-    }
-    const string valueLiteral = trim(entry.substr(equals + 1));
-    if (valueLiteral.size() < 2 || valueLiteral.front() != '\'' ||
-        valueLiteral.back() != '\'') {
-        error = "publish must be a quoted operation list";
-        return PublicationOptionParseResult::SyntaxError;
-    }
-    const string value = valueLiteral.substr(1, valueLiteral.size() - 2);
-    bool insert = false;
-    bool update = false;
-    bool remove = false;
-    bool truncate = false;
-    bool sawOperation = false;
-    size_t start = 0;
-    while (start <= value.size()) {
-        const size_t comma = value.find(',', start);
-        const string operation = toLower(trim(value.substr(
-            start, comma == string::npos ? string::npos : comma - start)));
-        if (operation.empty()) {
-            error = "publish operation list cannot be empty";
-            return PublicationOptionParseResult::SyntaxError;
-        }
-        sawOperation = true;
-        if (operation == "insert") {
-            insert = true;
-        } else if (operation == "update") {
-            update = true;
-        } else if (operation == "delete") {
-            remove = true;
-        } else if (operation == "truncate") {
-            truncate = true;
-        } else {
-            error = "publication operation " + operation;
+    size_t i = 1;
+    bool seenPublish = false;
+    while (i < tokens.size() - 1) {
+        const string& key = tokens[i++];
+        const string name = key.front() == '"' ? decodeQuotedIdentifier(key) : toLower(key);
+        if (name != "publish") {
+            error = "publication option " + name;
             return PublicationOptionParseResult::Unsupported;
         }
-        if (comma == string::npos) break;
-        start = comma + 1;
+        if (seenPublish || i + 1 >= tokens.size() - 1 || tokens[i++] != "=") {
+            error = "invalid or duplicate publish option";
+            return PublicationOptionParseResult::SyntaxError;
+        }
+        seenPublish = true;
+        const string& token = tokens[i++];
+        const string value = trim(token.front() == '"' ? decodeQuotedIdentifier(token) : stripQuotes(token));
+        publication.publishInsert = publication.publishUpdate = false;
+        publication.publishDelete = publication.publishTruncate = false;
+        // All four legal actions are single identifiers. An empty list pauses
+        // publication; empty elements within a nonempty list are syntax errors.
+        if (!value.empty()) {
+            size_t start = 0;
+            for (;;) {
+                const size_t comma = value.find(',', start);
+                const string field = trim(value.substr(start, comma - start));
+                const string action = !field.empty() && field.front() == '"'
+                    ? decodeQuotedIdentifier(field) : toLower(field);
+                if (action == "insert") publication.publishInsert = true;
+                else if (action == "update") publication.publishUpdate = true;
+                else if (action == "delete") publication.publishDelete = true;
+                else if (action == "truncate") publication.publishTruncate = true;
+                else {
+                    error = "invalid action in publish option";
+                    return PublicationOptionParseResult::SyntaxError;
+                }
+                if (comma == string::npos) break;
+                start = comma + 1;
+            }
+        }
+        if (i == tokens.size() - 1) break;
+        if (tokens[i++] != "," || i == tokens.size() - 1) {
+            error = "invalid publication option list";
+            return PublicationOptionParseResult::SyntaxError;
+        }
     }
-    if (!sawOperation) {
-        error = "publish operation list cannot be empty";
-        return PublicationOptionParseResult::SyntaxError;
-    }
-    publication.publishInsert = insert;
-    publication.publishUpdate = update;
-    publication.publishDelete = remove;
-    publication.publishTruncate = truncate;
     return PublicationOptionParseResult::Ok;
 }
 

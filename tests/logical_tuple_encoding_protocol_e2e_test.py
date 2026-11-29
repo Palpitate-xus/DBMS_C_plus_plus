@@ -96,12 +96,24 @@ def main():
             peek([[generated, generated]], "UPDATE", "tuple_generated"); confirm()
             query(f"DELETE FROM tuple_generated WHERE id={i}")
             peek([generated], "DELETE", "tuple_generated"); confirm()
+        query("ALTER PUBLICATION tuple_wire_pub SET (publish = '')")
+        query("INSERT INTO tuple_wire VALUES(150,'pause',NULL)")
+        query("UPDATE tuple_wire SET a='changed' WHERE id=150")
+        query("DELETE FROM tuple_wire WHERE id=150")
+        query("TRUNCATE tuple_wire")
+        peek([], "INSERT")
+        query("ALTER PUBLICATION tuple_wire_pub SET (publish = insert)")
+        query("INSERT INTO tuple_wire VALUES(151,NULL,'resumed')")
+        peek([image(151, (None, "resumed"))], "INSERT"); confirm()
+        query("UPDATE tuple_wire SET a='quiet' WHERE id=151")
+        query("DELETE FROM tuple_wire WHERE id=151")
+        peek([], "DELETE")
         query("DROP REPLICATION SLOT tuple_wire_slot")
         query("DROP PUBLICATION tuple_wire_pub")
         query("DROP TABLE tuple_wire")
         query("DROP TABLE tuple_generated")
         print("LOGICAL_TUPLE_WIRE_COMPLETE", checks, "FAILURES", len(failures), flush=True)
-        assert checks == 53 and not failures, failures
+        assert checks == 56 and not failures, failures
     finally:
         runner.stop_ours(server)
 
