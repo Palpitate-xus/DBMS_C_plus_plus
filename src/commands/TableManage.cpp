@@ -639,7 +639,8 @@ static bool evaluateRlsPolicies(
     const std::string& dbname,
     const std::string& user,
     bool& evaluationError,
-    StorageEngine* functionEngine) {
+    StorageEngine* functionEngine,
+    const std::set<std::string>* nullColumns = nullptr) {
     bool hasPermissive = false;
     bool permissivePassed = false;
 
@@ -657,8 +658,18 @@ static bool evaluateRlsPolicies(
         bool passed = true;
         if (!expression.empty()) {
             std::string error;
-            passed = ExprHelper::evalBool(expression, values, typeHints, &error,
-                                          dbname, user, functionEngine);
+            if (nullColumns) {
+                const auto result = ExprHelper::evalStringWithNulls(
+                    expression, values, *nullColumns, typeHints, dbname, user, functionEngine);
+                if (!result.ok) {
+                    evaluationError = true;
+                    return false;
+                }
+                passed = !result.isNull && ExprValue("boolean", result.value, false).asBool();
+            } else {
+                passed = ExprHelper::evalBool(expression, values, typeHints, &error,
+                                              dbname, user, functionEngine);
+            }
             if (!error.empty()) {
                 evaluationError = true;
                 return false;
@@ -686,7 +697,8 @@ static bool rowPassesRLS(const StorageEngine* engine,
                          const std::string& command,
                          const std::map<std::string, std::string>& values,
                          const std::map<std::string, std::string>& typeHints,
-                         bool withCheck) {
+                         bool withCheck,
+                         const std::set<std::string>* nullColumns = nullptr) {
     if (!engine) return false;
     const std::string user = StorageEngine::getRLSUser();
     if (!shouldEnforceRLS(tbl, user)) return true;
@@ -696,7 +708,7 @@ static bool rowPassesRLS(const StorageEngine* engine,
     bool evaluationError = false;
     return evaluateRlsPolicies(policies, withCheck, values, typeHints,
                                dbname, user, evaluationError,
-                               const_cast<StorageEngine*>(engine)) &&
+                               const_cast<StorageEngine*>(engine), nullColumns) &&
            !evaluationError;
 }
 
@@ -11030,6 +11042,29 @@ bool StorageEngine::forEachVisibleRowUsingSchema(
         }
     }
     return true;
+}
+
+void StorageEngine::checkInsertConflictUpdatePolicy(const LockedInsertConflictRow& row) {
+    const auto& context = transactionContext();
+    const auto table = getTableSchema(row.database_, row.relation_);
+    if (!context.inTransaction || context.txnDB != row.database_ ||
+        row.transactionId_ != context.currentTxnId || row.rid_ < 0 ||
+        table.physicalRelationId != row.relationId_)
+        throw DbError("40001", "conflict target has changed");
+
+    if (!rlsAppliesTo(table)) return;
+    std::map<std::string, std::string> values;
+    std::set<std::string> nullColumns;
+    for (const auto& [column, value] : row.values_) {
+        values.emplace(column, value.value_or(""));
+        if (!value) nullColumns.insert(column);
+    }
+    const auto typeHints = buildTypeHints(table);
+    if (!rowPassesRLS(this, row.database_, row.relation_, table, "UPDATE",
+                      values, typeHints, false, &nullColumns) ||
+        !rowPassesRLS(this, row.database_, row.relation_, table, "SELECT",
+                      values, typeHints, false, &nullColumns))
+        throw DbError("42501", "conflicting row violates row-level security policy");
 }
 
 bool StorageEngine::rlsAppliesTo(const std::string& dbname,
@@ -34383,13 +34418,23 @@ DBStatus StorageEngine::insertInternal(
         return uniqueStatus;
     }
 
-    // RLS WITH CHECK is evaluated after defaults, generated values and
-    // BEFORE-trigger changes, matching the final row that will be written.
-    if (!changedGeneration && !rowPassesRLS(this, dbname, tablename, tbl, "INSERT", actualValues,
-                      typeHints, true)) {
+    // A targeted conflict clause requires SELECT access to the proposed
+    // row in addition to INSERT access, before uniqueness or CHECK errors.
+    try {
+        if (!changedGeneration &&
+            !rowPassesRLS(this, dbname, tablename, tbl, "INSERT", actualValues,
+                          typeHints, true, conflictArbiter ? &actualNullColumns : nullptr)) {
+            if (conflictArbiter) throw DbError("42501", "new row violates row-level security policy");
+            unlockTable();
+            return DBStatus::INVALID_VALUE;
+        }
+        if (conflictArbiter &&
+            !rowPassesRLS(this, dbname, tablename, tbl, "SELECT", actualValues,
+                          typeHints, false, &actualNullColumns))
+            throw DbError("42501", "new row violates row-level security policy");
+    } catch (...) {
         unlockTable();
-        if (conflictArbiter) throw DbError("42501", "new row violates row-level security policy");
-        return DBStatus::INVALID_VALUE;
+        throw;
     }
 
     // Compute all B-tree keys and partial-index memberships from the final
@@ -34468,10 +34513,6 @@ DBStatus StorageEngine::insertInternal(
     if (conflictArbiter) {
         DBStatus status;
         try {
-            // The arbiter columns require SELECT permission, so the proposed
-            // row must satisfy SELECT policies before the arbiter is probed.
-            if (!rowPassesRLS(this, dbname, tablename, tbl, "SELECT", actualValues, typeHints, false))
-                throw DbError("42501", "new row violates row-level security policy");
             const auto beforeConflictCheck = lockManager_.captureCheckpoint();
             status = checkConflictArbiter();
             if (status == DBStatus::OK) status = validateFinalUniqueKeys();
@@ -39698,7 +39739,7 @@ DBStatus StorageEngine::updateInternal(
         if (exactRids || lockedConflict->database_ != dbname || lockedConflict->relation_ != tablename ||
             lockedConflict->relationId_ != tbl.physicalRelationId ||
             lockedConflict->transactionId_ != context.currentTxnId || lockedConflict->rid_ < 0 ||
-            tbl.rowLevelSecurity || tbl.partitionType != TableSchema::PartitionType::None ||
+            tbl.partitionType != TableSchema::PartitionType::None ||
             tbl.formatVersion != DATA_FILE_FORMAT_VERSION) {
             lockManager_.unlock(tablename);
             return DBStatus::SERIALIZATION_FAILURE;
@@ -40512,11 +40553,21 @@ DBStatus StorageEngine::updateInternal(
         // Referential actions execute with relation-owner semantics. Applying
         // the caller's RLS policy here could silently leave a dangling FK even
         // though the parent mutation succeeds.
-        if ((!exactRids || lockedConflict) &&
-            !rowPassesRLS(this, dbname, tablename, tbl, "UPDATE", rowValues,
-                          updateTypeHints, true)) {
+        try {
+            if ((!exactRids || lockedConflict) &&
+                !rowPassesRLS(this, dbname, tablename, tbl, "UPDATE", rowValues,
+                              updateTypeHints, true, lockedConflict ? &finalNullColumnNames : nullptr)) {
+                if (lockedConflict) throw DbError("42501", "new row violates row-level security policy");
+                lockManager_.unlock(tablename);
+                return DBStatus::INVALID_VALUE;
+            }
+            if (lockedConflict &&
+                !rowPassesRLS(this, dbname, tablename, tbl, "SELECT", rowValues,
+                              updateTypeHints, false, &finalNullColumnNames))
+                throw DbError("42501", "new row violates row-level security policy");
+        } catch (...) {
             lockManager_.unlock(tablename);
-            return DBStatus::INVALID_VALUE;
+            throw;
         }
 
         struct IndexTransition {

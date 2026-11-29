@@ -768,6 +768,7 @@ public:
     public:
         const SqlRow& values() const { return values_; }
     };
+    void checkInsertConflictUpdatePolicy(const LockedInsertConflictRow& row);
     struct JoinedSourceKeyProbe {
         using Visitor = std::function<bool(size_t, const std::map<std::string, std::string>&)>;
         std::function<bool(const Visitor&)> visit;
