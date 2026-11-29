@@ -1,10 +1,17 @@
 # DBMS C++
 
-一个用 C++ 写的关系型数据库。用 `psql` 连接后，就可以建表、写入和查询数据。
+一个用 C++ 编写的关系型数据库。用 PostgreSQL 的命令行工具 `psql` 连接后，就能建表、保存和查询数据。
 
-[编译并启动数据库](docs/MANUAL.md#1-快速开始) · [试着查一笔订单](docs/MANUAL.md#first-query) · [全部文档](docs/README.md)
+[编译与运行](docs/MANUAL.md#1-快速开始) · [第一个 SQL 查询](docs/MANUAL.md#first-query) · [文档目录](docs/README.md)
 
 ## 最近更新
+
+<details>
+<summary>用大于号倒序查订单，现在能排对了</summary>
+
+用大于号指定倒序时，以前有些查询仍把最小的订单号排在前面。现在从最大的编号往回查，在 1,536 笔订单的测试中，取前 12 笔就只读了 12 笔。
+
+</details>
 
 <details>
 <summary>订单可以按发货流程排序了</summary>
@@ -20,11 +27,4 @@
 
 </details>
 
-<details>
-<summary>订单没填发货状态时，可以显示计划状态</summary>
-
-例如，一笔订单只填了计划状态“待发货”，另一笔填了实际状态“已发货”。现在一条查询就能分别显示这两个状态。
-
-</details>
-
-[查看更新日志](CHANGELOG.md)
+[更新详情](CHANGELOG.md) · [更早的更新](docs/archive/CHANGELOG.md)

@@ -1920,6 +1920,24 @@ SELECT id, stage FROM shipping_demo.parcels ORDER BY stage NULLS LAST, id;
 
 返回的订单号依次是 3、4、1、2。需要按文字排列时，可以在最后一行改用 `ORDER BY stage::text COLLATE "C", id`。按状态分组统计后再排序仍有已知差异。[测试结果](test-report.md#sort-order-status-20261129)
 
+<a id="reverse-order-status"></a>
+### 按订单号或发货状态倒序查询
+
+继续使用上面的订单表。要查看编号最大的两笔订单，可以从主键索引的末尾往回读。这个例子会返回 4 和 3。
+
+```sql
+SELECT id FROM shipping_demo.parcels ORDER BY id USING > LIMIT 2;
+```
+
+如果想先看已签收的订单，再看已发货、待发货的订单，可以按状态倒序查询。下面的结果按订单号依次是 1、4、3、2，尚未填状态的订单排在最后。
+
+```sql
+SELECT id, stage FROM shipping_demo.parcels
+ORDER BY stage USING > NULLS LAST, id;
+```
+
+这条查询也可以写成 `ORDER BY stage DESC NULLS LAST, id`。如果状态列声明成了基于枚举的域，显式使用大于号前需要先转换成基础枚举，例如 `ORDER BY stage::shipping_demo.stage USING >`。
+
 ### 指定合并结果的文字排序规则
 
 下面用 `"C"` 按字节排列合并后的名称，先返回 `A`，再返回 `z`。

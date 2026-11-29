@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 指定排序运算符和倒序分页
+
+普通查询可以按内置运算符决定顺序和空值的位置。用整数主键倒序取前几行时可以提前停止读取。自定义复合类型的运算符查找、分组结果的排序等仍有差异，排序（QRY-10）、集合查询（QRY-06）和枚举（TYPE-08）仍为部分实现。[查询示例](MANUAL.md#reverse-order-status) · [测试结果](test-report.md#reverse-order-status-20261129) · [性能报告](performance-report-2026-10-30.md#reverse-order-status-cost-20261129)
+
 ## 2026-11-29 · 按自定义的状态顺序排序
 
-普通查询和 `UNION ALL` 可以复用每个状态在类型声明中的位置。`DISTINCT` 能区分空标签与 NULL。排序（QRY-10）、集合查询（QRY-06）和枚举（TYPE-08）继续列为部分实现。分组后排序、显式排序运算符和两种错误的报告时机仍有差异。[SQL 示例](MANUAL.md#sort-order-status) · [测试结果](test-report.md#sort-order-status-20261129) · [性能报告](performance-report-2026-10-30.md#sort-order-status-cost-20261129)
+普通查询和 `UNION ALL` 可以复用每个状态在类型声明中的位置。`DISTINCT` 能区分空标签与 NULL。排序（QRY-10）、集合查询（QRY-06）和枚举（TYPE-08）继续列为部分实现。本轮记录的显式排序运算符随后已有修正，分组后排序和两种错误的报告时机仍有差异。[SQL 示例](MANUAL.md#sort-order-status) · [测试结果](test-report.md#sort-order-status-20261129) · [性能报告](performance-report-2026-10-30.md#sort-order-status-cost-20261129)
 
 ## 2026-11-29 · 接收单个枚举参数
 

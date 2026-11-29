@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 指定排序运算符并倒序分页
+
+PostgreSQL 会检查 `ORDER BY x USING 操作符` 的操作符能否用于 B-tree 排序，并据此确定方向和默认的空值位置。SQLite 的排序语法支持 `ASC` 和 `DESC`，本机 SQLite 3.51.1 对 `SELECT 1 AS n ORDER BY n USING >` 返回语法错误。DuckDB 也支持显式指定方向和空值位置，默认空值排在最后。[PostgreSQL 排序语法](https://www.postgresql.org/docs/18/sql-select.html#SQL-ORDERBY) · [PostgreSQL 18.6 解析源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c) · [SQLite 排序](https://sqlite.org/lang_select.html#orderby) · [DuckDB 排序](https://duckdb.org/docs/2.0/sql/query_syntax/orderby)
+
+本库支持已登记的内置排序运算符，尚不能使用用户自定义的 B-tree 运算符类。实测从 1,536 行中按整数主键倒序取 12 行，本库和 PostgreSQL 都只取 12 行。两轮磁盘测试中本库约 5–6 毫秒，PostgreSQL 18.6 约 0.3 毫秒。复合主键的门店查询在本库仍会扫描全表。[查询示例](MANUAL.md#reverse-order-status) · [测试结果](test-report.md#reverse-order-status-20261129) · [性能报告](performance-report-2026-10-30.md#reverse-order-status-cost-20261129)
+
 ## 2026-11-29 · 自定义订单状态的排序
 
 PostgreSQL 按创建枚举时给出的顺序比较标签。18.6 源码对满足排序条件的内部编号直接比较，其他情况通过类型缓存查次序。DuckDB 也用字典中的整数表示枚举。SQLite 的 TEXT 列默认使用 BINARY 排序，本机 SQLite 3.51.1 对五个标签得到空串、`10`、`2`、`alpha`、`zeta`。[PostgreSQL 枚举](https://www.postgresql.org/docs/18/datatype-enum.html) · [PostgreSQL 18.6 枚举比较源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/enum.c) · [DuckDB 枚举](https://duckdb.org/docs/stable/sql/data_types/enum.html) · [SQLite 排序规则](https://sqlite.org/datatype3.html#collating_sequences)

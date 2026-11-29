@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>用大于号倒序查订单，现在能排对了</summary>
+
+用大于号指定倒序时，以前有些查询仍把最小的订单号排在前面。现在从最大的编号往回查，在 1,536 笔订单的测试中，取前 12 笔就只读了 12 笔。
+
+2026-11-29 · [查询示例](docs/MANUAL.md#reverse-order-status) · [测试结果](docs/test-report.md#reverse-order-status-20261129) · [性能报告](docs/performance-report-2026-10-30.md#reverse-order-status-cost-20261129)
+
+</details>
+
+<details>
 <summary>订单可以按发货流程排序了</summary>
 
 把订单状态依次定义为“待发货、已发货、已签收”，查询就能按这个顺序列出订单。以前有些表一加排序就会报错。
@@ -15,15 +24,6 @@
 有些客户端以前保存“已发货”会提示“不支持参数类型”。现在用这些客户端也能保存，拼错状态时仍会收到错误提示。
 
 2026-11-29 · [客户端示例](docs/MANUAL.md#send-order-status) · [测试结果](docs/test-report.md#send-order-status-20261129) · [性能报告](docs/performance-report-2026-10-30.md#send-order-status-cost-20261129)
-
-</details>
-
-<details>
-<summary>订单没填发货状态时，可以显示计划状态</summary>
-
-例如，一笔订单只填了计划状态“待发货”，另一笔填了实际状态“已发货”。现在一条查询就能分别显示这两个状态。
-
-2026-11-29 · [查询示例](docs/MANUAL.md#fallback-order-status) · [测试结果](docs/test-report.md#fallback-order-status-20261129) · [性能报告](docs/performance-report-2026-10-30.md#fallback-order-status-cost-20261129)
 
 </details>
 
