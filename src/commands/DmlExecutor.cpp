@@ -3746,8 +3746,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         }
     }
 
-    std::optional<StorageEngine::InsertConflictTarget> ignoreConflict;
-    if (ignoreDuplicate && !conflictTarget.empty() &&
+    std::optional<StorageEngine::InsertConflictTarget> conflictArbiter;
+    if ((ignoreDuplicate || (conflictUpdate && !table.rowLevelSecurity)) && !conflictTarget.empty() &&
             table.partitionType == TableSchema::PartitionType::None &&
             table.formatVersion == DATA_FILE_FORMAT_VERSION) {
         std::vector<size_t> columns;
@@ -3762,16 +3762,17 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         // Non-primary unique writes already share the constraint-key lock.
         // The primary key has its own locking and index path.
         if (columns.size() == conflictTarget.size() && !sameColumnSet(columns, primary)) {
-            ignoreConflict.emplace(StorageEngine::InsertConflictTarget{
-                table.physicalRelationId, std::move(columns), identifier(stmt.conflictConstraint), false});
+            conflictArbiter.emplace(StorageEngine::InsertConflictTarget{
+                table.physicalRelationId, std::move(columns), identifier(stmt.conflictConstraint),
+                false, conflictUpdate, std::nullopt});
         }
     }
 
-    if (stmt.defaultValues && ignoreDuplicate && hasConflictArbiter && !ignoreConflict) {
+    if (stmt.defaultValues && ignoreDuplicate && hasConflictArbiter && !conflictArbiter) {
         fallback = true;
         return false;
     }
-    if (ignoreConflict && !sessionIsAdmin(s) && !isTempTable(s, requestedTable) &&
+    if (conflictArbiter && !sessionIsAdmin(s) && !isTempTable(s, requestedTable) &&
             !g_engine.hasColumnPermission(s.currentDB, resolvedTable, effectiveSessionRole(s),
                                           StorageEngine::TablePrivilege::Select, conflictTarget))
         throw DbError("42501", "permission denied for table " + requestedTable);
@@ -3896,7 +3897,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         // atomic mutation and RETURNING owner below.
     }
 
-    if (stmt.defaultValues && !ignoreConflict) {
+    if (stmt.defaultValues && !conflictArbiter) {
         if (!stmt.values.empty()) {
             std::cout << "SQL syntax error: invalid DEFAULT VALUES statement"
                       << std::endl;
@@ -4041,13 +4042,15 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             s.currentDB, resolvedTable, values,
             stmt.returning.empty() ? nullptr : &sqlInsertedRows,
             identityOverride,virtualRows.output(),true,
-            conflictUpdate || (ignoreDuplicate && !conflictTarget.empty() && !ignoreConflict)
+            conflictUpdate || (ignoreDuplicate && !conflictTarget.empty() && !conflictArbiter)
                 ? &conflictingRow : nullptr,
             converted == convertedDomainInputs.end() ? nullptr : &converted->second,
-            nullptr, nullptr, &batchSchema, ignoreConflict ? &*ignoreConflict : nullptr);
-        if (status == DBStatus::OK && ignoreConflict && ignoreConflict->skipped) continue;
-        if (status == DBStatus::DUPLICATE_KEY) {
-            if (ignoreDuplicate && !ignoreConflict) {
+            nullptr, nullptr, &batchSchema, conflictArbiter ? &*conflictArbiter : nullptr);
+        if (status == DBStatus::OK && conflictArbiter && conflictArbiter->skipped) continue;
+        const auto* lockedConflict = status == DBStatus::OK && conflictArbiter && conflictArbiter->lockedUpdate
+            ? &*conflictArbiter->lockedUpdate : nullptr;
+        if (status == DBStatus::DUPLICATE_KEY || lockedConflict) {
+            if (ignoreDuplicate && !conflictArbiter) {
                 if (conflictTarget.empty()) continue;
 
                 SqlRow targetValues;
@@ -4077,7 +4080,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 std::cout << "Duplicate key (SQLSTATE 23505)" << std::endl;
                 return true;
             }
-            if (conflictUpdate) {
+            if (conflictUpdate && (lockedConflict || !conflictArbiter)) {
                 SqlRow targetValues;
                 for (const auto& targetColumn : conflictTarget) {
                     const auto targetValue = conflictingRow.find(targetColumn);
@@ -4089,7 +4092,9 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 }
                 SqlRow targetRow;
                 bool targetScanFailed = false;
-                if (!loadConflictTargetRow(
+                if (lockedConflict) {
+                    targetRow = lockedConflict->values();
+                } else if (!loadConflictTargetRow(
                         s.currentDB, resolvedTable, table, conflictTarget,
                         targetValues, targetRow, &targetScanFailed, true)) {
                     if (targetScanFailed) {
@@ -4143,16 +4148,22 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 std::vector<SqlRow> updatedRows;
                 std::vector<StorageEngine::UpdateRowImage> updateImages;
                 CapturedVirtualRows conflictVirtualRows(table,!stmt.returning.empty());
-                const auto targetMatcher =
-                    [&](const SqlRow& candidate) {
-                        return conflictTargetMatches(
-                            table, conflictTarget, targetValues, candidate);
+                StorageEngine::SqlUpdateMatcher targetMatcher;
+                if (!lockedConflict) {
+                    targetMatcher = [&](const SqlRow& candidate) {
+                        return conflictTargetMatches(table, conflictTarget, targetValues, candidate);
                     };
+                }
+                StorageEngine::SqlMutationCallbacks callbacks;
+                callbacks.insertConflictRow = lockedConflict;
                 const DBStatus updateStatus = g_engine.updateRows(
                     s.currentDB, resolvedTable, rowConflictUpdates, {},
                     &updatedRows, {}, targetMatcher, nullptr,
-                    stmt.returning.empty() ? nullptr : &updateImages,nullptr,conflictVirtualRows.output(),true);
-                if (updateStatus != DBStatus::OK || updatedRows.size() != 1) {
+                    stmt.returning.empty() ? nullptr : &updateImages,
+                    lockedConflict ? &callbacks : nullptr, conflictVirtualRows.output(), true);
+                if (updateStatus != DBStatus::OK)
+                    throw DbError(sqlstateForDBStatus(updateStatus), "ON CONFLICT DO UPDATE failed");
+                if (updatedRows.size() != 1) {
                     std::cout << "ON CONFLICT DO UPDATE failed" << std::endl;
                     return true;
                 }

@@ -176,6 +176,67 @@ def check_repeated_conflict_update(client, runner, sock):
     query("SELECT id,n FROM oc_update_once ORDER BY id", "SELECT 2", (("1", "9"), ("9", "99")))
 
 
+def check_concurrent_conflict_update(client, runner, writer_sock, reader_sock):
+    writer = partial(check_query, client, runner, writer_sock)
+    reader = partial(check_query, client, runner, reader_sock)
+    writer("CREATE SEQUENCE oc_numbers", "CREATE SEQUENCE")
+    writer("CREATE TABLE oc_current(id int PRIMARY KEY,k int UNIQUE,"
+           "n int DEFAULT nextval('oc_numbers'))", "CREATE TABLE")
+    writer("INSERT INTO oc_current VALUES(1,10,7)", "INSERT 0 1")
+
+    def send_waiting(sql):
+        reader_sock.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+        assert not select.select([reader_sock], [], [], 0.15)[0], sql
+
+    reader("SET lock_timeout='3s'", "SET")
+    writer("BEGIN", "BEGIN", ready=b"T")
+    writer("UPDATE oc_current SET n=8 WHERE id=1", "UPDATE 1", ready=b"T")
+    stable = ("INSERT INTO oc_current VALUES(2,10,9) ON CONFLICT(k) DO UPDATE SET n=excluded.n "
+              "WHERE oc_current.n=8 RETURNING old.n,new.n")
+    send_waiting(stable)
+    writer("COMMIT", "COMMIT")
+    check_reply(runner, stable, client.read_until_ready(reader_sock), "INSERT 0 1", (("8", "9"),))
+
+    for isolation, state, sequence in (("REPEATABLE READ", "40001", "1"), ("READ COMMITTED", None, "2")):
+        writer("UPDATE oc_current SET k=10 WHERE id=1", "UPDATE 1")
+        reader(f"BEGIN ISOLATION LEVEL {isolation}", "BEGIN", ready=b"T")
+        reader("SELECT id,k FROM oc_current", "SELECT 1", (("1", "10"),), ready=b"T")
+        writer("BEGIN", "BEGIN", ready=b"T")
+        writer("SELECT id FROM oc_current WHERE id=1 FOR UPDATE", "SELECT 1", (("1",),), ready=b"T")
+        moved = ("INSERT INTO oc_current(id,k) VALUES(2,10) ON CONFLICT(k) DO UPDATE SET n=excluded.n "
+                 "RETURNING old.id,new.id,new.n")
+        send_waiting(moved)
+        writer("UPDATE oc_current SET k=20 WHERE id=1", "UPDATE 1", ready=b"T")
+        writer("COMMIT", "COMMIT")
+        reply = client.read_until_ready(reader_sock)
+        if state:
+            check_reply(runner, moved, reply, state=state, ready=b"E")
+            reader("ROLLBACK", "ROLLBACK")
+        else:
+            check_reply(runner, moved, reply, "INSERT 0 1", ((None, "2", sequence),), ready=b"T")
+            reader("COMMIT", "COMMIT")
+        reader("SELECT currval('oc_numbers')", "SELECT 1", ((sequence,),))
+    reader("SELECT id,k,n FROM oc_current ORDER BY id", "SELECT 2",
+           (("1", "20", "9"), ("2", "10", "2")))
+    reader("RESET lock_timeout", "RESET")
+
+
+def check_conflict_update_permissions(client, runner, sock):
+    check = partial(check_query, client, runner, sock)
+    check("CREATE ROLE oc_current_writer", "CREATE ROLE")
+    check("GRANT INSERT ON oc_current TO oc_current_writer", "GRANT")
+    check("GRANT UPDATE ON oc_current TO oc_current_writer", "GRANT")
+    check("GRANT SELECT(n) ON oc_current TO oc_current_writer", "GRANT")
+    changed = "INSERT INTO oc_current VALUES(3,20,7) ON CONFLICT(k) DO UPDATE SET n=excluded.n RETURNING n"
+    check("SET ROLE oc_current_writer", "SET")
+    check(changed, state="42501")
+    check("RESET ROLE", "RESET")
+    check("GRANT SELECT(k) ON oc_current TO oc_current_writer", "GRANT")
+    check("SET ROLE oc_current_writer", "SET")
+    check(changed, "INSERT 0 1", (("7",),))
+    check("RESET ROLE", "RESET")
+
+
 def check_waiting_insert_keeps_definition(client, runner, writer_sock, reader_sock, ddl_sock):
     writer = partial(check_query, client, runner, writer_sock)
     reader = partial(check_query, client, runner, reader_sock)
@@ -355,10 +416,12 @@ def main():
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
             client.startup(peer, "alice", "info")
             check_concurrent_ignore_arbiter(client, runner, server["sock"], peer)
+            check_concurrent_conflict_update(client, runner, server["sock"], peer)
             with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as ddl:
                 client.startup(ddl, "alice", "info")
                 check_waiting_insert_keeps_definition(client, runner, server["sock"], peer, ddl)
         check_repeated_conflict_update(client, runner, server["sock"])
+        check_conflict_update_permissions(client, runner, server["sock"])
         check_ignore_arbiter_recovery(client, runner, server)
         print("[ON CONFLICT CONSTRAINT PROTOCOL E2E] passed")
     finally:

@@ -15388,11 +15388,17 @@ std::optional<StoredUniqueIntegerKey> storedUniqueIntegerKey(const TableSchema& 
     return StoredUniqueIntegerKey{*field, *value};
 }
 
+struct UniqueConflictVersion {
+    int64_t rid;
+    uint32_t xmin;
+};
+
 template<class FreshView, class Scan, class Match>
 DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table,
     const std::vector<size_t>& columns, const std::vector<std::string>& values,
     const FreshView& freshView, const Scan& scan, const Match& match,
-    const StorageEngine::ReadView* conflictSnapshot = nullptr, bool* insertRelationLock = nullptr) {
+    const StorageEngine::ReadView* conflictSnapshot = nullptr, bool* insertRelationLock = nullptr,
+    std::optional<UniqueConflictVersion>* updateConflict = nullptr) {
     auto& locks = engine.getLockManager();
     const auto lockBeforeScan = [&](const auto& acquire) {
         if (!insertRelationLock) return acquire(false);
@@ -15432,6 +15438,11 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
             // UPDATE and DELETE hold the old heap row's lock until their
             // final status is published. Wait outside the page scan.
             const auto* tuple = g_scanHeapTuple;
+            if (updateConflict) {
+                if (tuple) updateConflict->emplace(UniqueConflictVersion{rid, tuple->t_fields.t_xmin});
+                result = tuple ? DBStatus::DUPLICATE_KEY : DBStatus::CORRUPTED_DATA;
+                return;
+            }
             if (tuple && view.commitLog && table.partitionType == TableSchema::PartitionType::None &&
                 !xmaxInvalid(tuple) && !xmaxIsLock(tuple)) {
                 const auto xid = tuple->t_fields.t_xmax;
@@ -32918,9 +32929,12 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
                                 const CopyInputOrder* copyInput,
                                 const SqlNewRowCheck* checkNewRow,
                                 InsertBatchSchema* batchSchema,
-                                InsertConflictTarget* ignoreConflict) {
+                                InsertConflictTarget* conflictArbiter) {
     if (conflictingRow) conflictingRow->clear();
-    if (ignoreConflict) ignoreConflict->skipped = false;
+    if (conflictArbiter) {
+        conflictArbiter->skipped = false;
+        conflictArbiter->lockedUpdate.reset();
+    }
     const auto ownershipStatus = ensureDatabaseTransactionOwnership(dbname);
     if (ownershipStatus != DBStatus::OK) return ownershipStatus;
     std::map<std::string, std::string> values;
@@ -32945,7 +32959,7 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
     const size_t returnedRowStart = insertedRows ? insertedRows->size() : 0;
     const size_t returnedOwningStart = owningRows ? owningRows->size() : 0;
     if (!transactionContext().inTransaction) {
-        if (ignoreConflict) return DBStatus::INVALID_VALUE;
+        if (conflictArbiter) return DBStatus::INVALID_VALUE;
         bool usesLegacyPartitionRoute = false;
         if (tableExists(dbname, tablename)) {
             const TableSchema table = getTableSchema(dbname, tablename);
@@ -33019,7 +33033,7 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
     const DBStatus insertStatus =
         insertInternal(dbname, tablename, values, nullColumns, insertedRows,
                        identityOverride,owningRows,deferVirtualInputs,conflictingRow,arrayDomainInputs,
-            nullptr, copyInput, checkNewRow, batchSchema, nullptr, ignoreConflict);
+            nullptr, copyInput, checkNewRow, batchSchema, nullptr, conflictArbiter);
     if (insertStatus != DBStatus::OK) {
         DBStatus rollbackStatus = DBStatus::OK;
         if (transactionContext().inTransaction && hasStatementSavepoint) {
@@ -33095,7 +33109,7 @@ DBStatus StorageEngine::insertInternal(
                                 const SqlNewRowCheck* checkNewRow,
                                 InsertBatchSchema* batchSchema,
                                 const std::string* changedGeneration,
-                                InsertConflictTarget* ignoreConflict) {
+                                InsertConflictTarget* conflictArbiter) {
     noteTemporaryRelationAccess(dbname, tablename);
     const auto& context = transactionContext();
     const bool ownsDatabase = context.inTransaction && context.txnDB == dbname;
@@ -33162,10 +33176,10 @@ DBStatus StorageEngine::insertInternal(
         }
     } catch (...) { unlockTable(); throw; }
     const TableSchema& tbl = *table;
-    if (ignoreConflict && (ignoreConflict->relationId != tbl.physicalRelationId ||
+    if (conflictArbiter && (conflictArbiter->relationId != tbl.physicalRelationId ||
             tbl.partitionType != TableSchema::PartitionType::None ||
-            tbl.formatVersion != DATA_FILE_FORMAT_VERSION || ignoreConflict->columns.empty() ||
-            std::any_of(ignoreConflict->columns.begin(), ignoreConflict->columns.end(),
+            tbl.formatVersion != DATA_FILE_FORMAT_VERSION || conflictArbiter->columns.empty() ||
+            std::any_of(conflictArbiter->columns.begin(), conflictArbiter->columns.end(),
                 [&](size_t i) { return i >= tbl.len() || tbl.cols[i].generatedKind == 'v'; }))) {
         unlockTable();
         return DBStatus::SERIALIZATION_FAILURE;
@@ -33297,11 +33311,25 @@ DBStatus StorageEngine::insertInternal(
         }
     }
 
+    const bool canReleaseInsertRelation = !replacement && ownsDatabase &&
+        context.databaseSharedLock && context.databaseSharedLock->owns_lock() && !dataDirectory().empty();
+    const auto saveExcludedRow = [&] {
+        if (!conflictingRow) return;
+        for (const auto& column : tbl.cols) {
+            if (column.generatedKind == 'v') continue;
+            const auto found = actualValues.find(column.dataName);
+            (*conflictingRow)[column.dataName] =
+                found == actualValues.end() || actualNullColumns.count(column.dataName)
+                    ? SqlCell{} : SqlCell{found->second};
+        }
+    };
+
     // Constraint checks below use the final candidate, including changes from
     // BEFORE triggers and stored generated columns.
     const auto checkUniqueKey = [&](const std::vector<size_t>& columns,
                                     const std::vector<std::string>& values,
-                                    const ReadView* conflictSnapshot = nullptr) {
+                                    const ReadView* conflictSnapshot = nullptr,
+                                    std::optional<UniqueConflictVersion>* updateConflict = nullptr) {
         std::vector<bool> nulls(tbl.len());
         const bool stored = tbl.formatVersion == DATA_FILE_FORMAT_VERSION &&
             tbl.partitionType == TableSchema::PartitionType::None &&
@@ -33337,18 +33365,17 @@ DBStatus StorageEngine::insertInternal(
                             extractColumnValue(row, tbl, column, dbname), values[i])) return false;
                 }
                 return true;
-            }, conflictSnapshot, stored && !replacement && ownsDatabase &&
-                context.databaseSharedLock && context.databaseSharedLock->owns_lock() && !dataDirectory().empty()
-                    ? &holdsInsertRelationLock : nullptr);
+            }, conflictSnapshot, stored && canReleaseInsertRelation ? &holdsInsertRelationLock : nullptr,
+                updateConflict);
     };
 
     const auto isConflictKey = [&](const std::vector<size_t>& columns) {
-        return ignoreConflict && std::is_permutation(columns.begin(), columns.end(),
-            ignoreConflict->columns.begin(), ignoreConflict->columns.end());
+        return conflictArbiter && std::is_permutation(columns.begin(), columns.end(),
+            conflictArbiter->columns.begin(), conflictArbiter->columns.end());
     };
     const auto checkConflictArbiter = [&]() -> DBStatus {
-        const auto& columns = ignoreConflict->columns;
-        const auto& name = ignoreConflict->constraintName;
+        const auto& columns = conflictArbiter->columns;
+        const auto& name = conflictArbiter->constraintName;
         bool deferrable = false;
         if (!name.empty()) {
             deferrable = declaredConstraintTiming(tbl, name).has_value();
@@ -33378,7 +33405,94 @@ DBStatus StorageEngine::insertInternal(
         // original snapshot (or to this transaction itself).
         const bool usesTransactionSnapshot = context.txnIsolationLevel == IsolationLevel::REPEATABLE_READ ||
             context.txnIsolationLevel == IsolationLevel::SERIALIZABLE;
-        return checkUniqueKey(columns, key, usesTransactionSnapshot ? &context.readView : nullptr);
+        if (!conflictArbiter->lockForUpdate)
+            return checkUniqueKey(columns, key, usesTransactionSnapshot ? &context.readView : nullptr);
+
+        // Keep the proposed row, including evaluated defaults, throughout
+        // arbitration. Release newly acquired key locks before blocking on a
+        // tuple so its writer can move the key while we wait.
+        const auto beforeProbe = lockManager_.captureCheckpoint();
+        for (;;) {
+            checkForQueryInterrupt();
+            std::optional<UniqueConflictVersion> candidate;
+            const auto status = checkUniqueKey(columns, key, nullptr, &candidate);
+            if (status != DBStatus::DUPLICATE_KEY) return status;
+            if (!candidate) return DBStatus::CORRUPTED_DATA;
+
+            const bool waited = !lockManager_.rowLockExclusiveNoWait(tablename, candidate->rid);
+            if (waited) {
+                lockManager_.rollbackToCheckpoint(beforeProbe);
+                if (canReleaseInsertRelation) unlockTable();
+                if (!lockManager_.rowLockExclusive(tablename, candidate->rid))
+                    return lockManager_.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
+                if (canReleaseInsertRelation) {
+                    if (!lockManager_.lockIntentExclusive(tablename))
+                        return lockManager_.lastTableLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
+                    holdsInsertRelationLock = true;
+                }
+            }
+
+            const auto currentView = foreignKeyReadView();
+            auto* allocator = getPageAllocator(dbname, tablename);
+            if (!allocator) return DBStatus::IO_ERROR;
+            uint32_t pageId = 0;
+            uint16_t slotId = 0;
+            decodeRid(candidate->rid, pageId, slotId);
+            std::string payload;
+            std::vector<bool> nulls;
+            bool stillCurrent = false;
+            {
+                bool ownsPageLock = false;
+                if (!lockManager_.pageLockShared(dbname, tablename, pageId, &ownsPageLock))
+                    return DBStatus::LOCK_CONFLICT;
+                HeapPageGuard guard{lockManager_, *allocator, dbname, tablename, pageId, false, ownsPageLock};
+                char* pageBytes = allocator->fetchPage(pageId);
+                if (!pageBytes) return DBStatus::IO_ERROR;
+                guard.pinned = true;
+                PageWrapper page(pageBytes, allocator->pageSize(), tbl.formatVersion);
+                if (!page.isValid()) return DBStatus::CORRUPTED_DATA;
+                const char* data = nullptr;
+                size_t length = 0;
+                if (page.read(slotId, data, length)) {
+                    const auto offset = scanPayloadOffset(data, length, tbl.formatVersion, tbl.len());
+                    if (!offset) return DBStatus::CORRUPTED_DATA;
+                    const auto* tuple = castHeapHeader(data);
+                    stillCurrent = tuple->t_fields.t_xmin == candidate->xmin &&
+                        currentView.isVisible(data, length, tbl.formatVersion);
+                    if (stillCurrent && !waited) {
+                        if (tupleWasWrittenByCommand(*tuple, context.readView))
+                            throw DbError("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time");
+                        if (usesTransactionSnapshot && !context.readView.isVisible(data, length, tbl.formatVersion))
+                            return DBStatus::SERIALIZATION_FAILURE;
+                        nulls.resize(tbl.len());
+                        for (size_t i = 0; i < tbl.len(); ++i) nulls[i] = dbms::isNull(tuple, i);
+                        payload.assign(data + *offset, length - *offset);
+                    }
+                }
+            }
+            if (!stillCurrent && usesTransactionSnapshot) return DBStatus::SERIALIZATION_FAILURE;
+            if (waited || !stillCurrent) {
+                // Reacquire the key before the row on the next probe. A
+                // different transaction may have taken the released key.
+                lockManager_.rollbackToCheckpoint(beforeProbe);
+                continue;
+            }
+
+            auto& locked = conflictArbiter->lockedUpdate.emplace();
+            locked.database_ = dbname;
+            locked.relation_ = tablename;
+            locked.relationId_ = tbl.physicalRelationId;
+            locked.transactionId_ = context.currentTxnId;
+            locked.rid_ = candidate->rid;
+            const BufferedNullRowBinding binding(tbl, nulls);
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                bool isNull = tbl.cols[i].generatedKind != 'v' && nulls[i];
+                std::string value;
+                if (!isNull) value = extractColumnValue(payload, tbl, i, dbname, true, &isNull);
+                locked.values_[tbl.cols[i].dataName] = isNull ? SqlCell{} : SqlCell{std::move(value)};
+            }
+            return DBStatus::DUPLICATE_KEY;
+        }
     };
     const auto validateFinalUniqueKeys = [&]() -> DBStatus {
         if (tbl.hasPrimaryKey()) {
@@ -34262,22 +34376,9 @@ DBStatus StorageEngine::insertInternal(
         throw;
     }
 
-    const DBStatus uniqueStatus = ignoreConflict ? DBStatus::OK : validateFinalUniqueKeys();
+    const DBStatus uniqueStatus = conflictArbiter ? DBStatus::OK : validateFinalUniqueKeys();
     if (uniqueStatus != DBStatus::OK) {
-        if (uniqueStatus == DBStatus::DUPLICATE_KEY && conflictingRow) {
-            // EXCLUDED observes the actual candidate after DEFAULT/identity,
-            // BEFORE triggers, stored generation and input normalization.
-            // Capture only this rejected candidate; it is not an inserted or
-            // RETURNING row, and no value is regenerated after rollback.
-            for (size_t i = 0; i < tbl.len(); ++i) {
-                const auto& column = tbl.cols[i];
-                if (column.generatedKind == 'v') continue;
-                const auto found = actualValues.find(column.dataName);
-                (*conflictingRow)[column.dataName] =
-                    found == actualValues.end() || actualNullColumns.count(column.dataName)
-                        ? SqlCell{} : SqlCell{found->second};
-            }
-        }
+        if (uniqueStatus == DBStatus::DUPLICATE_KEY) saveExcludedRow();
         unlockTable();
         return uniqueStatus;
     }
@@ -34287,7 +34388,7 @@ DBStatus StorageEngine::insertInternal(
     if (!changedGeneration && !rowPassesRLS(this, dbname, tablename, tbl, "INSERT", actualValues,
                       typeHints, true)) {
         unlockTable();
-        if (ignoreConflict) throw DbError("42501", "new row violates row-level security policy");
+        if (conflictArbiter) throw DbError("42501", "new row violates row-level security policy");
         return DBStatus::INVALID_VALUE;
     }
 
@@ -34364,7 +34465,7 @@ DBStatus StorageEngine::insertInternal(
         }
     }
 
-    if (ignoreConflict) {
+    if (conflictArbiter) {
         DBStatus status;
         try {
             // The arbiter columns require SELECT permission, so the proposed
@@ -34374,11 +34475,19 @@ DBStatus StorageEngine::insertInternal(
             const auto beforeConflictCheck = lockManager_.captureCheckpoint();
             status = checkConflictArbiter();
             if (status == DBStatus::OK) status = validateFinalUniqueKeys();
-            else if (status == DBStatus::DUPLICATE_KEY) {
+            else if (status == DBStatus::DUPLICATE_KEY && conflictArbiter->lockForUpdate) {
+                if (!conflictArbiter->lockedUpdate) {
+                    unlockTable();
+                    return DBStatus::CORRUPTED_DATA;
+                }
+                saveExcludedRow();
+                unlockTable();
+                return DBStatus::OK;
+            } else if (status == DBStatus::DUPLICATE_KEY) {
                 // A skipped row owns no key. Keep locks taken earlier by this
                 // transaction or by the candidate's BEFORE triggers.
                 lockManager_.rollbackToCheckpoint(beforeConflictCheck);
-                ignoreConflict->skipped = true;
+                conflictArbiter->skipped = true;
                 unlockTable();
                 return DBStatus::OK;
             }
@@ -39583,6 +39692,20 @@ DBStatus StorageEngine::updateInternal(
         }
         exactRids = mutationCallbacks->mergeTargetRids;
     }
+    std::set<int64_t> conflictRids;
+    const auto* lockedConflict = mutationCallbacks ? mutationCallbacks->insertConflictRow : nullptr;
+    if (lockedConflict) {
+        if (exactRids || lockedConflict->database_ != dbname || lockedConflict->relation_ != tablename ||
+            lockedConflict->relationId_ != tbl.physicalRelationId ||
+            lockedConflict->transactionId_ != context.currentTxnId || lockedConflict->rid_ < 0 ||
+            tbl.rowLevelSecurity || tbl.partitionType != TableSchema::PartitionType::None ||
+            tbl.formatVersion != DATA_FILE_FORMAT_VERSION) {
+            lockManager_.unlock(tablename);
+            return DBStatus::SERIALIZATION_FAILURE;
+        }
+        conflictRids.insert(lockedConflict->rid_);
+        exactRids = &conflictRids;
+    }
 
     std::vector<Trigger> operationTriggers;
     if (triggerExecutor_ && !tryGetAllTriggers(dbname, operationTriggers)) {
@@ -40389,7 +40512,7 @@ DBStatus StorageEngine::updateInternal(
         // Referential actions execute with relation-owner semantics. Applying
         // the caller's RLS policy here could silently leave a dangling FK even
         // though the parent mutation succeeds.
-        if (!exactRids &&
+        if ((!exactRids || lockedConflict) &&
             !rowPassesRLS(this, dbname, tablename, tbl, "UPDATE", rowValues,
                           updateTypeHints, true)) {
             lockManager_.unlock(tablename);
@@ -40576,7 +40699,7 @@ DBStatus StorageEngine::updateInternal(
         // dangling reference. Internal ON UPDATE/DELETE actions carry exact
         // RIDs and are validated by the parent operation that generated them.
         std::vector<DeferredCheck> pendingDeferredForeignKeyChecks;
-        if (!exactRids) {
+        if (!exactRids || lockedConflict) {
             for (size_t foreignKeyIndex = 0;
                  foreignKeyIndex < tbl.fkLen(); ++foreignKeyIndex) {
                 const ForeignKey& foreignKey = tbl.fks[foreignKeyIndex];

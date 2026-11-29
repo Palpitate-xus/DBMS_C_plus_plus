@@ -758,6 +758,16 @@ public:
     DBStatus lockMergeTargets(const std::string& dbname, const std::string& tablename,
         uint64_t relationId, const std::set<int64_t>& candidates,
         MergeTargetLocks& locked, std::vector<MergeTargetChange>& changes);
+    class LockedInsertConflictRow {
+        friend class StorageEngine;
+        std::string database_, relation_;
+        uint64_t relationId_ = 0;
+        uint64_t transactionId_ = 0;
+        int64_t rid_ = -1;
+        SqlRow values_;
+    public:
+        const SqlRow& values() const { return values_; }
+    };
     struct JoinedSourceKeyProbe {
         using Visitor = std::function<bool(size_t, const std::map<std::string, std::string>&)>;
         std::function<bool(const Visitor&)> visit;
@@ -794,6 +804,7 @@ public:
         std::optional<IntegerPrimaryKeyMutationRange> integerPrimaryKeyRange;
         const MergeTargetLocks* mergeLocks = nullptr;
         const std::set<int64_t>* mergeTargetRids = nullptr;
+        const LockedInsertConflictRow* insertConflictRow = nullptr;
         // A bound ordinary UPDATE supplies every column named by its
         // assignments, predicate and result. Its callbacks and result
         // consumer accept sparse rows and cannot inspect any other column.
@@ -833,6 +844,8 @@ public:
         std::vector<size_t> columns;
         std::string constraintName;
         bool skipped = false;
+        bool lockForUpdate = false;
+        std::optional<LockedInsertConflictRow> lockedUpdate;
     };
     // Optional conflictingRow is cleared on entry. On DUPLICATE_KEY it owns
     // the rejected candidate's normalized base/stored values, including real
@@ -850,7 +863,7 @@ public:
         const CopyInputOrder* copyInput = nullptr,
         const SqlNewRowCheck* checkNewRow = nullptr,
         InsertBatchSchema* batchSchema = nullptr,
-        InsertConflictTarget* ignoreConflict = nullptr);
+        InsertConflictTarget* conflictArbiter = nullptr);
     // INSERT INTO t DEFAULT VALUES — uses column defaults or NULL.
     DBStatus insertDefaultValues(const std::string& dbname,
                                  const std::string& tablename,
@@ -2626,7 +2639,7 @@ private:
         const SqlNewRowCheck* checkNewRow = nullptr,
         InsertBatchSchema* batchSchema = nullptr,
         const std::string* changedGeneration = nullptr,
-        InsertConflictTarget* ignoreConflict = nullptr);
+        InsertConflictTarget* conflictArbiter = nullptr);
     DBStatus rewriteWithSchema(const std::string& dbname, const std::string& tablename,
                                const TableSchema& table, const std::vector<SqlRow>& rows,
                                const std::string* changedGeneration = nullptr);
