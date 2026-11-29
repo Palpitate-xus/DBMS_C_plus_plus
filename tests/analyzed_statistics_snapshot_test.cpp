@@ -175,6 +175,25 @@ bool waitingOnSnapshot(pid_t pid,const fs::path& snapshot) {
     return !error&&actual==fs::path(snapshot.string()+".lock");
 }
 void storeCases(const fs::path& root,const fs::path& exe){
+    const auto formulaStats = root / "formula-stats";
+    auto formulaSnapshot = fixture();
+    const auto unrelated = column(scalar(23, 4));
+    formulaSnapshot.columns.emplace(stats::Key{4102, 2, false}, unrelated);
+    check(stats::replace(formulaStats, formulaSnapshot) == dbms::StatsSnapshotPublication::Durable,
+          "publish statistics before changing a formula");
+    check(stats::preserveRelationStatistics(formulaStats, 4101, 9001, 47, 9002, 48),
+          "previous heap rewrite retained both identities");
+    check(stats::preserveRelationStatistics(formulaStats, 4101, 9002, 48, 9002, 49, 1),
+          "formula change within one heap identity publishes a valid snapshot");
+    const auto formulaResult = stats::read(formulaStats);
+    check(formulaResult && !formulaResult->columns.count({4101, 1, false}) &&
+              !formulaResult->columns.count({4101, 1, true}),
+          "recomputed column loses base and inherited statistics");
+    check(formulaResult->columns.at({4101, 2, false}).matchesRelation(9002, 49) &&
+              !formulaResult->columns.at({4101, 2, false}).rewriteImage,
+          "other column statistics follow the new schema of the current heap");
+    check(columnEqual(formulaResult->columns.at({4102, 2, false}), unrelated),
+          "unrelated relation statistics retain their original bytes");
     const auto p=root/".analyzed_statistics";const auto legacy=root/".stats";writeBytes(legacy,"legacy __rows__ 3||\n");check(!stats::read(p),"missing new snapshot is unavailable, not fabricated rows");auto original=fixture();check(stats::replace(p,original)==dbms::StatsSnapshotPublication::Durable,"full normal publication durable");check(equal(*stats::read(p),original),"complete disk read exact");const auto originalBytes=fileBytes(p);child(exe,root,"--read",p);check(fileBytes(p)==originalBytes,"cold reader leaves whole image unchanged");
     std::exception_ptr failures[2];std::promise<void> gate;auto ready=gate.get_future().share();std::thread a([&]{try{ready.wait();check(stats::updateRelation(p,5001,replacement(5001)).publication==dbms::StatsSnapshotPublication::Durable,"thread1 update");}catch(...){failures[0]=std::current_exception();}}),b([&]{try{ready.wait();auto r=stats::updateRelation(p,5002,replacement(5002));if(r.publication!=dbms::StatsSnapshotPublication::Durable)throw std::runtime_error("thread2 update");}catch(...){failures[1]=std::current_exception();}});gate.set_value();a.join();b.join();for(auto e:failures)if(e)std::rethrow_exception(e);auto s=*stats::read(p);check(s.generation==11&&s.columns.count({5001,1,false})&&s.columns.count({5002,1,false}),"concurrent merge keeps both relations");
     auto held=std::make_unique<dbms::StatsFileLock>(p);check(held->ok(),"parent owns snapshot lock");

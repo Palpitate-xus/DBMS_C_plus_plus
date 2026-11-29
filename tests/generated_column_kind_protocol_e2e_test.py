@@ -118,6 +118,37 @@ def check(client, sock):
             "CREATE TABLE")
     command('INSERT INTO gen_test_copied ("Shift hours") VALUES (2)', "INSERT 0 1")
     rows("SELECT minutes FROM gen_test_copied", [('minutes', 23)], [(120,)])
+
+    command("CREATE TABLE gen_test_change(id int PRIMARY KEY, hours int, "
+            "on_read int GENERATED ALWAYS AS (hours*2), "
+            "saved int GENERATED ALWAYS AS (hours*3) STORED)", "CREATE TABLE")
+    command("INSERT INTO gen_test_change(id,hours) VALUES(1,2),(2,3)", "INSERT 0 2")
+    command("CREATE UNIQUE INDEX gen_test_change_key ON gen_test_change(saved)", "CREATE INDEX")
+    command("ANALYZE gen_test_change", "ANALYZE")
+    analyzed = ("SELECT attname::text AS col FROM pg_stats "
+                "WHERE schemaname='public' AND tablename='gen_test_change' ORDER BY col")
+    rows(analyzed, [('col', 25)], [('hours',), ('id',), ('saved',)])
+    command("ALTER TABLE gen_test_change ALTER on_read SET EXPRESSION AS (hours*60)", "ALTER TABLE")
+    rows(analyzed, [('col', 25)], [('hours',), ('id',), ('saved',)])
+    command("ALTER TABLE gen_test_change ALTER COLUMN saved SET EXPRESSION AS (hours+40)", "ALTER TABLE")
+    rows(analyzed, [('col', 25)], [('hours',), ('id',)])
+    error("ALTER TABLE gen_test_change ALTER COLUMN saved SET EXPRESSION AS (1)", "23505")
+    error("ALTER TABLE gen_test_change ALTER COLUMN saved SET EXPRESSION AS (60/(hours-2))", "22012")
+    error("ALTER TABLE gen_test_change ADD COLUMN staged int[], "
+          "ALTER COLUMN on_read SET EXPRESSION AS (does_not_exist)", "42703")
+    rows("SELECT id,saved,on_read FROM gen_test_change ORDER BY id",
+         [('id', 23), ('saved', 23), ('on_read', 23)], [(1, 42, 120), (2, 43, 180)])
+    rows("SELECT id FROM gen_test_change WHERE saved=42", [('id', 23)], [(1,)])
+    error("ALTER TABLE gen_test_change ALTER COLUMN on_read DROP EXPRESSION IF EXISTS", "0A000")
+    command("ALTER TABLE gen_test_change ALTER COLUMN saved DROP EXPRESSION", "ALTER TABLE")
+    command("UPDATE gen_test_change SET hours=4 WHERE id=1", "UPDATE 1")
+    command("INSERT INTO gen_test_change(id,hours,saved) VALUES(3,1,44)", "INSERT 0 1")
+    rows("SELECT id,saved,on_read FROM gen_test_change ORDER BY id",
+         [('id', 23), ('saved', 23), ('on_read', 23)], [(1, 42, 240), (2, 43, 180), (3, 44, 60)])
+    rows("SELECT attname::text AS col,attgenerated::text AS kind FROM pg_attribute "
+         "WHERE attrelid='gen_test_change'::regclass AND attname IN ('on_read','saved','staged') "
+         "ORDER BY attnum", [('col', 25), ('kind', 25)],
+         [('on_read', 'v'), ('saved', '')])
     wire.command("ROLLBACK", "ROLLBACK")
 
 

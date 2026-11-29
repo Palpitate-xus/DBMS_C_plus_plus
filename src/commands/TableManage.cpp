@@ -305,8 +305,9 @@ namespace dbms {
 namespace detail {
 namespace { thread_local const DdlRewriteScope* currentRewrite = nullptr; }
 DdlRewriteScope::DdlRewriteScope(const DdlTransaction& owner, StorageEngine& engine,
-        const std::string& database, const std::string& table)
-    : owner_(&owner), engine_(&engine), database_(database), table_(table), previous_(currentRewrite) {
+        const std::string& database, const std::string& table, bool includeCurrentWrites)
+    : owner_(&owner), engine_(&engine), database_(database), table_(table),
+      includeCurrentWrites_(includeCurrentWrites), previous_(currentRewrite) {
     if (!covers(engine, database, table))
         throw DbError("XX000", "heap rewrite requires an active physical DDL rollback owner");
     currentRewrite = this;
@@ -321,6 +322,11 @@ bool DdlRewriteScope::covers(const StorageEngine& engine, const std::string& dat
 }
 bool ownsDdlRewrite(const StorageEngine& engine, const std::string& database, const std::string& table) {
     return currentRewrite && currentRewrite->covers(engine, database, table);
+}
+static bool seesRewriteRows(const StorageEngine& engine, const std::string& database,
+                            const std::string& table) {
+    return currentRewrite && currentRewrite->includesCurrentWrites() &&
+        currentRewrite->covers(engine, database, table);
 }
 } // namespace detail
 
@@ -10362,7 +10368,8 @@ const StorageEngine::ReadView* StorageEngine::prepareRowScanView(
     if (rv && rv->commandIdVisibility &&
         transactionContext().inTransaction &&
         transactionContext().txnDB == dbname &&
-        transactionContext().commandInternalRelations.count(tablename) != 0) {
+        (transactionContext().commandInternalRelations.count(tablename) != 0 ||
+         detail::seesRewriteRows(*this, dbname, tablename))) {
         commandInternalView = *rv;
         commandInternalView.commandIdVisibility = false;
         rv = &commandInternalView;
@@ -22687,7 +22694,8 @@ template <class Predicate>
 static bool removeTableStatisticsWhere(const std::filesystem::path& path,
                                        Predicate remove,
                                        std::string* original = nullptr,
-                                       bool* existed = nullptr) {
+                                       bool* existed = nullptr,
+                                       const std::string* onlyColumn = nullptr) {
     std::error_code error;
     if (!std::filesystem::exists(path, error)) {
         if (original) original->clear();
@@ -22710,7 +22718,19 @@ static bool removeTableStatisticsWhere(const std::filesystem::path& path,
         std::istringstream fields(line);
         std::string storedTable;
         fields >> storedTable;
-        if (!remove(storedTable)) retained << line << '\n';
+        bool discard = remove(storedTable);
+        if (discard && onlyColumn) {
+            std::string column;
+            fields >> column;
+            discard = column == *onlyColumn;
+            if (column == "__multi__") {
+                std::string names;
+                fields >> names;
+                std::istringstream columns(names);
+                while (!discard && std::getline(columns, column, ',')) discard = column == *onlyColumn;
+            }
+        }
+        if (!discard) retained << line << '\n';
     }
     return index_file::writeAtomically(path, retained.str());
 }
@@ -24275,6 +24295,97 @@ DBStatus StorageEngine::alterTableAddColumn(const std::string& dbname,
         return DBStatus::NULL_NOT_ALLOWED;
     }
 
+    tbl.append(validatedCol);
+    return rewriteWithSchema(dbname, tablename, tbl, rows);
+}
+
+DBStatus StorageEngine::alterTableGenerationExpression(const std::string& dbname,
+        const std::string& tablename, const std::string& columnName, const std::string& expression) {
+    if (!detail::ownsDdlRewrite(*this, dbname, tablename))
+        throw DbError("XX000", "changing a generation expression requires DDL rollback ownership");
+    if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
+    if (!lockManager_.lockExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
+    std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
+    auto table = getTableSchema(dbname, tablename);
+    const auto target = std::find_if(table.cols.begin(), table.cols.end(),
+        [&](const Column& column) { return column.dataName == columnName; });
+    if (target == table.cols.end() || !target->generatedKind) {
+        lockManager_.unlock(tablename);
+        return DBStatus::INVALID_VALUE;
+    }
+
+    const auto analyzedPath = dbPath(dbname) / ".analyzed_statistics";
+    const auto schemaFile = schemaPath(dbname, tablename);
+    const Oid relation = std::filesystem::exists(analyzedPath)
+        ? maintenanceRelation(*this, dbname, tablename) : INVALID_OID;
+    const auto oldSchema = relation ? analyzed_statistics::capture_detail::schemaImage(schemaFile) : 0;
+    const bool recompute = target->generatedKind == 's' && !expression.empty();
+    int16_t invalidatedAttribute = 0;
+    if (relation && recompute) {
+        const auto attribute = catalogService_->get(dbname).getAttribute(relation, columnName);
+        if (attribute) invalidatedAttribute = attribute->attnum;
+    }
+    const auto retainStatistics = [&] {
+        return !relation || analyzed_statistics::preserveRelationStatistics(
+            analyzedPath, relation, table.physicalRelationId, oldSchema, table.physicalRelationId,
+            analyzed_statistics::capture_detail::schemaImage(schemaFile), invalidatedAttribute);
+    };
+    if (!recompute) {
+        ResourceUnlockGuard lock(lockManager_, tablename);
+        if (expression.empty()) {
+            target->generatedKind = 0;
+            target->defaultValue.clear();
+            target->defaultOrigin = target->domainName.empty()
+                ? Column::DefaultOrigin::LegacyFrozen : Column::DefaultOrigin::Domain;
+        }
+        target->generatedExpr = expression;
+        if (!writeSchemaFile(dbname, tablename, table)) return DBStatus::IO_ERROR;
+        if (!expression.empty() && !target->isNull) {
+            const size_t columnIndex = static_cast<size_t>(target - table.cols.begin());
+            if (!forEachRow(dbname, tablename, [&](uint32_t, uint16_t, const char* data, size_t size) {
+                bool isNull = false;
+                extractColumnValue(std::string(data, size), table, columnIndex, dbname, true, &isNull);
+                if (isNull)
+                    throw DbError("23502", "column \"" + columnName + "\" contains null values");
+            })) return DBStatus::IO_ERROR;
+        }
+        return retainStatistics() ? DBStatus::OK : DBStatus::IO_ERROR;
+    }
+
+    // Rewrite from the old heap's real null bits and keep stored values from
+    // all other columns, including the results of older generation formulas.
+    std::vector<SqlRow> rows;
+    std::vector<bool> nulls(table.len(), false);
+    if (!forEachRow(dbname, tablename, [&](uint32_t, uint16_t, const char* data, size_t size) {
+        checkForQueryInterrupt();
+        ScannedNullRowBinding nullOwner(table, nulls, data, size);
+        const std::string raw(data, size);
+        SqlRow row;
+        for (size_t i = 0; i < table.len(); ++i) {
+            const auto& column = table.cols[i];
+            if (column.generatedKind == 'v' || column.dataName == columnName) continue;
+            bool isNull = false;
+            auto value = extractColumnValue(raw, table, i, dbname, true, &isNull);
+            row.emplace(column.dataName, isNull ? SqlCell{} : SqlCell{std::move(value)});
+        }
+        rows.push_back(std::move(row));
+    })) {
+        lockManager_.unlock(tablename);
+        return DBStatus::IO_ERROR;
+    }
+    target->generatedExpr = expression;
+    const auto status = rewriteWithSchema(dbname, tablename, table, rows, &columnName);
+    if (status != DBStatus::OK) return status;
+    const auto path = statsPath(dbname);
+    StatsFileLock lock(path);
+    if (!lock.ok() || !removeTableStatisticsWhere(path,
+            [&](const std::string& storedTable) { return storedTable == tablename; },
+            nullptr, nullptr, &columnName)) return DBStatus::IO_ERROR;
+    return retainStatistics() ? DBStatus::OK : DBStatus::IO_ERROR;
+}
+
+DBStatus StorageEngine::rewriteWithSchema(const std::string& dbname, const std::string& tablename,
+        const TableSchema& tbl, const std::vector<SqlRow>& rows, const std::string* changedGeneration) {
     // Snapshot every index family before removing physical files.  Metadata
     // drives the regular B-tree rebuild; the specialized indexes are rebuilt
     // explicitly after the new RIDs have been assigned.
@@ -24287,8 +24398,6 @@ DBStatus StorageEngine::alterTableAddColumn(const std::string& dbname,
     for (const auto& column : brinCols)
         brinWidths.emplace(column, brinConfiguredRangeWidth(
             brinIndexPath(dbname, tablename, column)));
-
-    tbl.append(validatedCol);
 
     const auto heapRowWidth = heapHeaderRowWidth(tbl);
     if (!heapRowWidth) {
@@ -24438,7 +24547,9 @@ DBStatus StorageEngine::alterTableAddColumn(const std::string& dbname,
             std::map<std::string, std::string> stored;
             std::set<std::string> nulls;
             splitSqlRow(values, stored, nulls);
-            status = insertInternal(dbname, tablename, stored, nulls, nullptr, IdentityOverride::System);
+            status = insertInternal(dbname, tablename, stored, nulls, nullptr,
+                IdentityOverride::System, nullptr, false, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, changedGeneration);
         } else status = insertRow(dbname, tablename, values, nullptr, IdentityOverride::System);
         if (status != DBStatus::OK) return status;
     }
@@ -32145,7 +32256,8 @@ DBStatus StorageEngine::insertInternal(
                                 PartitionReplacement* replacement,
                                 const CopyInputOrder* copyInput,
                                 const SqlNewRowCheck* checkNewRow,
-                                InsertBatchSchema* batchSchema) {
+                                InsertBatchSchema* batchSchema,
+                                const std::string* changedGeneration) {
     noteTemporaryRelationAccess(dbname, tablename);
     const auto& context = transactionContext();
     const bool ownsDatabase = context.inTransaction && context.txnDB == dbname;
@@ -32219,7 +32331,7 @@ DBStatus StorageEngine::insertInternal(
     }
     bool captureLogicalInsert = false;
     try {
-        captureLogicalInsert = !replacement && !tbl.isUnlogged && PublicationCatalog::instance().publishes(
+        captureLogicalInsert = !replacement && !changedGeneration && !tbl.isUnlogged && PublicationCatalog::instance().publishes(
             dbname, tablename, LogicalChange::Op::Insert);
     } catch (const DbError& error) {
         if (error.sqlState() != "58030") throw;
@@ -32274,7 +32386,7 @@ DBStatus StorageEngine::insertInternal(
         }
     }
     std::vector<Trigger> operationTriggers;
-    if (!replacement && triggerExecutor_ && !tryGetAllTriggers(dbname, operationTriggers)) {
+    if (!replacement && !changedGeneration && triggerExecutor_ && !tryGetAllTriggers(dbname, operationTriggers)) {
         unlockTable();
         return DBStatus::CORRUPTED_DATA;
     }
@@ -32318,7 +32430,8 @@ DBStatus StorageEngine::insertInternal(
     for (size_t i = 0; i < tbl.len(); ++i) {
         const Column& col = tbl.cols[i];
         if (!col.generatedExpr.empty() &&
-            values.find(col.dataName) != values.end()) {
+            values.find(col.dataName) != values.end() &&
+            !(changedGeneration && col.generatedKind == 's' && col.dataName != *changedGeneration)) {
             unlockTable();
             return DBStatus::INVALID_VALUE;
         }
@@ -33247,10 +33360,20 @@ DBStatus StorageEngine::insertInternal(
     // silently turn into a NULL/empty stored value.
     for (size_t i = 0; i < tbl.len(); ++i) {
         const Column& col = tbl.cols[i];
-        if (col.generatedExpr.empty() || col.generatedKind == 'v') continue;
+        if (col.generatedExpr.empty() || col.generatedKind == 'v' ||
+            (changedGeneration && col.dataName != *changedGeneration)) continue;
         std::string computed;
         bool computedNull = false;
-        if (!evalExpressionSqlValue(col.generatedExpr, actualValues,
+        if (changedGeneration) {
+            auto result = ExprHelper::evalStringWithNulls(col.generatedExpr, actualValues,
+                actualNullColumns, typeHints, dbname, "", this);
+            if (!result.ok) {
+                unlockTable();
+                throw DbError(result.sqlState.empty() ? "22023" : result.sqlState, result.error);
+            }
+            computed = std::move(result.value);
+            computedNull = result.isNull;
+        } else if (!evalExpressionSqlValue(col.generatedExpr, actualValues,
                                     typeHints, dbname, computed,
                                     computedNull, nullptr, this, stored_regtype_detail::scalarType(col.dataType), &tbl)) {
             unlockTable();
@@ -33330,7 +33453,7 @@ DBStatus StorageEngine::insertInternal(
 
     // RLS WITH CHECK is evaluated after defaults, generated values and
     // BEFORE-trigger changes, matching the final row that will be written.
-    if (!rowPassesRLS(this, dbname, tablename, tbl, "INSERT", actualValues,
+    if (!changedGeneration && !rowPassesRLS(this, dbname, tablename, tbl, "INSERT", actualValues,
                       typeHints, true)) {
         unlockTable();
         return DBStatus::INVALID_VALUE;

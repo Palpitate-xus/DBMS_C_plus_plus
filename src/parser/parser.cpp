@@ -12648,9 +12648,15 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
             if (pos < tokens.size()) sub.name = parseRoutineIdentifier(tokens[pos++]);
             if (pos < tokens.size() && toLower(tokens[pos]) == "cascade") { sub.options["cascade"] = "true"; ++pos; }
             else if (match(tokens, pos, "restrict")) ++pos;
-        } else if (kw == "alter" && pos + 1 < tokens.size() && toLower(tokens[pos + 1]) == "column") {
+        } else if (kw == "alter" && pos + 1 < tokens.size() &&
+                   (match(tokens, pos + 1, "column") ||
+                    (!match(tokens, pos + 1, "constraint") &&
+                     pos + 2 < tokens.size() &&
+                     (match(tokens, pos + 2, "set") || match(tokens, pos + 2, "drop"))))) {
             recognized = true;
-            sub.action = AlterTableStmt::Action::AlterColumn; pos += 2;
+            sub.action = AlterTableStmt::Action::AlterColumn;
+            ++pos;
+            if (match(tokens, pos, "column")) ++pos;
             if (pos < tokens.size()) {
                 sub.name = parseRoutineIdentifier(tokens[pos++]);
             }
@@ -12659,6 +12665,20 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
                 if (pos < tokens.size() && toLower(tokens[pos]) == "default") {
                     ++pos;
                     sub.defaultValue = parseSimpleExpr(tokens, pos);
+                } else if (match(tokens, pos, "expression")) {
+                    ++pos;
+                    if (!match(tokens, pos, "as") || !match(tokens, pos + 1, "(")) return nullptr;
+                    ++pos;
+                    const size_t start = ++pos;
+                    int depth = 1;
+                    while (pos < tokens.size() && depth) {
+                        if (tokens[pos] == "(") ++depth;
+                        if (tokens[pos] == ")" && --depth == 0) break;
+                        ++pos;
+                    }
+                    if (depth || pos == start) return nullptr;
+                    sub.generationExpression = joinParserTokens(tokens, start, pos);
+                    ++pos;
                 } else if (pos < tokens.size() && toLower(tokens[pos]) == "not") {
                     if (!match(tokens, pos + 1, "null")) return nullptr;
                     pos += 2; // NOT NULL
@@ -12685,6 +12705,14 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
             } else if (pos < tokens.size() && toLower(tokens[pos]) == "drop") {
                 ++pos;
                 if (pos < tokens.size() && toLower(tokens[pos]) == "default") { sub.dropDefault = true; ++pos; }
+                else if (match(tokens, pos, "expression")) {
+                    ++pos;
+                    sub.generationExpression.emplace();
+                    if (match(tokens, pos, "if") && match(tokens, pos + 1, "exists")) {
+                        sub.dropExpressionIfExists = true;
+                        pos += 2;
+                    }
+                }
                 else if (pos < tokens.size() && toLower(tokens[pos]) == "not") {
                     if (!match(tokens, pos + 1, "null")) return nullptr;
                     sub.dropNotNull = true;
@@ -12970,6 +12998,8 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
             // Unknown subcommand; skip to next comma or semicolon
             while (pos < tokens.size() && tokens[pos] != ";" && tokens[pos] != ",") ++pos;
         }
+        if (sub.generationExpression && pos < tokens.size() && tokens[pos] != "," && tokens[pos] != ";")
+            return nullptr;
         if (stmt->ifExists) {
             if (!recognized || (pos < tokens.size() && tokens[pos] != "," && tokens[pos] != ";"))
                 return nullptr;
@@ -12979,7 +13009,7 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
                     if (sub.colDef.name.empty() || sub.colDef.typeName.empty()) return nullptr;
                     break;
                 case Action::AlterColumn:
-                    if (sub.name.empty() || (!sub.defaultValue && !sub.dropDefault &&
+                    if (sub.name.empty() || (!sub.defaultValue && !sub.dropDefault && !sub.generationExpression &&
                         !sub.setNotNull && !sub.dropNotNull &&
                         sub.dataType.empty() && sub.identityAction.empty()))
                         return nullptr;

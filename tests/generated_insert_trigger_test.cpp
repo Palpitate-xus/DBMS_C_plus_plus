@@ -2,7 +2,9 @@
 #include "access/BloomIndex.h"
 #include "access/HashIndex.h"
 #include "catalog/type_registry.h"
+#include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
+#include "utils/Session.h"
 #include "test_utils.h"
 
 #include <cassert>
@@ -81,6 +83,27 @@ void test_before_insert_precedes_stored_generation() {
     assert(g_engine.getBloomIndex(database, "t", "c")
                ->search("7")
                .empty());
+
+    // ALTER computes the new values without sending a row through INSERT
+    // triggers. Existing access methods must find the new value only.
+    g_engine.setTriggerExecutor([&](const std::string&) {
+        ++triggerCalls;
+        return true;
+    });
+    Session session;
+    session.username = "testuser";
+    session.permission = 1;
+    session.currentDB = database;
+    dbms::DdlExecutor ddl;
+    assert(!ddl.executeSql("ALTER TABLE t ALTER COLUMN c SET EXPRESSION AS (a+b+5)", session));
+    g_engine.setTriggerExecutor({});
+    assert(triggerCalls == 1);
+    assert(g_engine.getPKIndex(database, "t")->search("1", rid));
+    assert(g_engine.getSecondaryIndex(database, "t", "c")->searchMulti("19") == std::vector<int64_t>{rid});
+    assert(g_engine.getHashIndex(database, "t", "c")->search("19") == std::vector<int64_t>{rid});
+    assert(g_engine.getBloomIndex(database, "t", "c")->search("19") == std::vector<int64_t>{rid});
+    assert(g_engine.getSecondaryIndex(database, "t", "c")->searchMulti("14").empty());
+    assert(g_engine.getHashIndex(database, "t", "c")->search("14").empty());
 
     cleanupTestDb(testName);
     std::cout << "[GENERATED INSERT] BEFORE trigger row image indexed OK"

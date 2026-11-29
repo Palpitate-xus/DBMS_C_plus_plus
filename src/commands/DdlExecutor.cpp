@@ -54,6 +54,7 @@
 #include "expression/expr_helper.h"
 #include "expression/StoredRegtypeValue.h"
 #include "network/NetworkServer.h"
+#include "replication/LogicalDecoder.h"
 #include "permissions.h"
 #include <algorithm>
 #include <cerrno>
@@ -3122,10 +3123,14 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
 
     std::string tableName;
     const bool checkSource = standaloneRename || stmt->ifExists;
+    const auto validatesBeforeSnapshot = [](const auto& sub) {
+        return sub.action == AlterTableStmt::Action::AlterColumn &&
+            (sub.defaultValue || sub.dropDefault || sub.generationExpression);
+    };
     const bool changesOnlyColumnDefaultsOrAdds = std::all_of(
-        stmt->subCommands.begin(), stmt->subCommands.end(), [](const auto& sub) {
+        stmt->subCommands.begin(), stmt->subCommands.end(), [&](const auto& sub) {
             return sub.action == AlterTableStmt::Action::AddColumn ||
-                   (sub.action == AlterTableStmt::Action::AlterColumn && (sub.defaultValue || sub.dropDefault));
+                   validatesBeforeSnapshot(sub);
         });
     enum class Source { Found, Missing, Error };
     const auto resolveSource = [&]() {
@@ -3225,7 +3230,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
             sub.action != AlterTableStmt::Action::DropColumn &&
             sub.action != AlterTableStmt::Action::RenameColumn &&
             sub.action != AlterTableStmt::Action::RenameTable &&
-            !(sub.action == AlterTableStmt::Action::AlterColumn && (sub.defaultValue || sub.dropDefault)))
+            !validatesBeforeSnapshot(sub))
             txn.markSnapshotDirty();
         DBStatus status = DBStatus::OK;
         switch (sub.action) {
@@ -3863,6 +3868,87 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                             s.currentDB, tableName, sub.name,
                             sub.identityAction, sub.identityKind,
                             sub.identityIfExists, sequenceOid);
+                } else if (sub.generationExpression) {
+                    if (!g_engine.tableExists(s.currentDB, tableName))
+                        throw DbError("42P01", "relation \"" + requestedName.name + "\" does not exist");
+                    if (system_attributes::reserved(sub.name))
+                        throw DbError("0A000", "cannot alter system column \"" + sub.name + "\"");
+                    const auto table = g_engine.getTableSchema(s.currentDB, tableName);
+                    const auto column = std::find_if(table.cols.begin(), table.cols.end(),
+                        [&](const Column& field) { return field.dataName == sub.name; });
+                    if (column == table.cols.end())
+                        throw DbError("42703", "column \"" + sub.name + "\" does not exist");
+                    const bool drop = sub.generationExpression->empty();
+                    const auto logical = CatalogService::logicalName(tableName);
+                    const auto schema = tableIsTemporary ? sessionTempSchemaName(s) :
+                        (logical.schema.empty() ? "public" : logical.schema);
+                    auto& catalog = g_engine.catalogService().get(s.currentDB);
+                    const auto ns = catalog.getNamespaceByName(schema);
+                    const auto relation = ns ? catalog.getClassByName(requestedName.name, ns->oid)
+                                             : std::nullopt;
+                    const auto attribute = relation ? catalog.getAttribute(relation->oid, sub.name)
+                                                    : std::nullopt;
+                    if (drop && attribute && attribute->attinhcount > 0)
+                        throw DbError("42P16", "cannot drop generation expression from inherited column");
+                    if ((drop || !stmt->only) && !g_engine.getInheritedChildren(s.currentDB, tableName).empty())
+                        throw DbError("0A000", "changing generation expressions through a parent table is not supported");
+                    if (table.partitionType != TableSchema::PartitionType::None ||
+                        (relation && relation->relispartition))
+                        throw DbError("0A000", "changing generation expressions on partitions is not supported");
+                    if (!column->generatedKind) {
+                        const std::string message = "column \"" + sub.name + "\" of relation \"" +
+                            requestedName.name + "\" is not a generated column";
+                        if (drop && sub.dropExpressionIfExists) {
+                            emitDiagnostic({"NOTICE", "55000", message + ", skipping"});
+                            break;
+                        }
+                        throw DbError("55000", message);
+                    }
+                    if (column->generatedKind == 'v') {
+                        if (drop) throw DbError("0A000", "DROP EXPRESSION is not supported for virtual generated columns");
+                        if (tableCheckConstraintCount(table) > 0)
+                            throw DbError("0A000", "SET EXPRESSION is not supported for virtual generated columns in tables with check constraints");
+                        if (!tableIsTemporary && !table.isUnlogged &&
+                            PublicationCatalog::instance().publishes(s.currentDB, tableName))
+                            throw DbError("0A000", "SET EXPRESSION is not supported for virtual generated columns in published tables");
+                    } else if (!drop && (!table.fks.empty() ||
+                        (relation && !catalog.constraintIdentities({}, relation->oid, {}).foreign.empty()))) {
+                        throw DbError("0A000", "replacing a stored generation expression on a table with foreign key relationships is not supported");
+                    }
+                    const auto expression = drop ? std::string{} : bindGenerationExpression(
+                        *sub.generationExpression, column->generatedKind, sub.name,
+                        table, schema, requestedName.name, s.currentDB);
+                    prepareColumnChange();
+                    txn.markSnapshotDirty();
+                    {
+                        detail::DdlRewriteScope rewriting(txn, g_engine, s.currentDB, tableName, true);
+                        status = g_engine.alterTableGenerationExpression(s.currentDB, tableName, sub.name, expression);
+                    }
+                    if (status != DBStatus::OK)
+                        throw DbError(sqlstateForDBStatus(status), "could not change the generation expression");
+                    if (relation && !attribute)
+                        throw DbError("XX001", "generation expression has no catalog attribute");
+                    if (attribute) {
+                        if (drop) {
+                            clearColumnDefaultObject(catalog, relation->oid, attribute->attnum);
+                            auto attributes = catalog.findAttributesByNum(relation->oid);
+                            auto actual = std::find_if(attributes.begin(), attributes.end(),
+                                [&](const PgAttributeRow& row) { return row.attnum == attribute->attnum; });
+                            if (actual == attributes.end()) throw DbError("XX001", "generation attribute was lost");
+                            actual->attgenerated = 0;
+                            if (!catalog.replaceAttributes(relation->oid, attributes))
+                                throw DbError("58030", "could not update the generation attribute");
+                        } else {
+                            PgAttrdefRow row;
+                            row.adrelid = relation->oid;
+                            row.adnum = attribute->attnum;
+                            row.expression = expression;
+                            (void)catalog.storeAttrdef(row, {}, true);
+                        }
+                        if (!catalog.persistAll())
+                            throw DbError("58030", "could not publish the generation expression");
+                    }
+                    break;
                 } else if (sub.defaultValue || sub.dropDefault) {
                     auto& catalog = g_engine.catalogService().get(s.currentDB);
                     const auto logical = CatalogService::logicalName(tableName);

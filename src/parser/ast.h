@@ -1361,6 +1361,8 @@ struct AlterTableStmt : public Stmt {
         std::string dataType;
         ExprPtr defaultValue;
         bool dropDefault = false;
+        std::optional<std::string> generationExpression;
+        bool dropExpressionIfExists = false;
         bool setNotNull = false;
         bool dropNotNull = false;
         std::string partitionSpec;

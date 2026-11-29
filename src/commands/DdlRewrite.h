@@ -13,15 +13,18 @@ namespace detail {
 class DdlRewriteScope {
 public:
     DdlRewriteScope(const DdlTransaction& owner, StorageEngine& engine,
-                    const std::string& database, const std::string& table);
+                    const std::string& database, const std::string& table,
+                    bool includeCurrentWrites = false);
     ~DdlRewriteScope();
     DdlRewriteScope(const DdlRewriteScope&) = delete;
     DdlRewriteScope& operator=(const DdlRewriteScope&) = delete;
     bool covers(const StorageEngine&, const std::string&, const std::string&) const;
+    bool includesCurrentWrites() const { return includeCurrentWrites_; }
 private:
     const DdlTransaction* owner_;
     StorageEngine* engine_;
     std::string database_, table_;
+    bool includeCurrentWrites_;
     const DdlRewriteScope* previous_;
 };
 bool ownsDdlRewrite(const StorageEngine&, const std::string&, const std::string&);

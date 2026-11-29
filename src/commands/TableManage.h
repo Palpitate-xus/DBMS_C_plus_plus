@@ -155,6 +155,8 @@ public:
                                    const std::string& colName, const std::string& defaultValue);
     DBStatus alterTableDropDefault(const std::string& dbname, const std::string& tablename,
                                    const std::string& colName);
+    DBStatus alterTableGenerationExpression(const std::string& dbname, const std::string& tablename,
+                                            const std::string& columnName, const std::string& expression);
     DBStatus alterTableIdentity(const std::string& dbname,
                                 const std::string& tablename,
                                 const std::string& colName,
@@ -2593,7 +2595,11 @@ private:
         PartitionReplacement* replacement = nullptr,
         const CopyInputOrder* copyInput = nullptr,
         const SqlNewRowCheck* checkNewRow = nullptr,
-        InsertBatchSchema* batchSchema = nullptr);
+        InsertBatchSchema* batchSchema = nullptr,
+        const std::string* changedGeneration = nullptr);
+    DBStatus rewriteWithSchema(const std::string& dbname, const std::string& tablename,
+                               const TableSchema& table, const std::vector<SqlRow>& rows,
+                               const std::string* changedGeneration = nullptr);
     DBStatus removeInternal(
         const std::string& dbname, const std::string& tablename,
         const std::vector<std::string>& conditions,

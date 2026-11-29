@@ -86,17 +86,34 @@ inline UpdateResult updateRelation(const std::filesystem::path& path,uint32_t re
 
 inline bool preserveRelationStatistics(const std::filesystem::path& path, uint32_t relation,
                                        uint64_t oldPhysical, uint64_t oldSchema,
-                                       uint64_t newPhysical, uint64_t newSchema) {
+                                       uint64_t newPhysical, uint64_t newSchema,
+                                       int16_t discardedAttribute = 0) {
     StatsFileLock lock(path);
     if (!lock.ok()) throw DbError("58030", "could not lock analyzed statistics snapshot");
     auto snapshot = read(path);
     if (!snapshot) return true;
     bool changed = false;
+    if (discardedAttribute) {
+        for (auto it = snapshot->columns.begin(); it != snapshot->columns.end();) {
+            if (it->first.relation == relation && it->first.attribute == discardedAttribute) {
+                it = snapshot->columns.erase(it);
+                changed = true;
+            } else ++it;
+        }
+    }
     for (auto& [key, column] : snapshot->columns) {
         if (key.relation != relation || !column.matchesRelation(oldPhysical, oldSchema)) continue;
-        column.physicalRelation = oldPhysical;
-        column.schemaGeneration = oldSchema;
-        column.rewriteImage.emplace(newPhysical, newSchema);
+        if (oldPhysical == newPhysical) {
+            // Schema-only changes use the enclosing DDL backup for the old
+            // statistics. The dual-image format requires two heap identities.
+            column.physicalRelation = newPhysical;
+            column.schemaGeneration = newSchema;
+            column.rewriteImage.reset();
+        } else {
+            column.physicalRelation = oldPhysical;
+            column.schemaGeneration = oldSchema;
+            column.rewriteImage.emplace(newPhysical, newSchema);
+        }
         changed = true;
     }
     if (!changed) return true;
