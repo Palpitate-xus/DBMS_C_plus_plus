@@ -36183,8 +36183,10 @@ static bool executeInternal(const string& rawSql, Session& s,
                                     }
                                 }
                             }
-                        } else if (item.find("(select") != string::npos ||
-                                   item.find("(SELECT") != string::npos) {
+                        } else if ((item.find("(select") != string::npos ||
+                                    item.find("(SELECT") != string::npos) &&
+                                   !(extractCall && dbms::bitwise::aggregateOperator(func) &&
+                                     !extractCall->aggregateOrderKeys.empty())) {
                             // Aggregate combined with a scalar subquery
                             // ("sum(id) + (select ...)"): keep the RAW item
                             // for per-group evaluation; the plain aggregate

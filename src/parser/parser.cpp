@@ -3612,8 +3612,9 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
                 // Keep the input and sort keys separate even when a stored
                 // scalar has the same name. Binding resolves its actual role.
                 CatalogManager::QualifiedName routine;
-                if (bindingParse && CatalogManager::parseQualifiedName(func->funcName, routine, true) &&
-                    (aggregate_type_detail::basicAggregate(routine.name) || routine.name == "text")) {
+                if (CatalogManager::parseQualifiedName(func->funcName, routine, true) &&
+                    (bitwise::aggregateOperator(routine.name) || (bindingParse &&
+                     (aggregate_type_detail::basicAggregate(routine.name) || routine.name == "text")))) {
                     const auto syntax = [](const std::string& message) -> void {
                         const DbError error("42601", message);
                         retainDeclarationSyntaxError(error);

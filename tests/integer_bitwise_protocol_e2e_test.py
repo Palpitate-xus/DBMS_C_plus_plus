@@ -84,6 +84,30 @@ def exercise(client, sock):
     rows(wire.send_statements(sql), [[b"4", b"0"], [b"5", b"1"], [None, None]], "SELECT 3")
     wire.command("DROP TABLE mask_users", "DROP TABLE")
 
+    wire.command("CREATE TABLE order_flags(grp int, id int, flags smallint)", "CREATE TABLE")
+    wire.command("INSERT INTO order_flags VALUES(1,1,3),(1,2,5),(2,3,NULL)", "INSERT 0 3")
+    wire.command("CREATE SEQUENCE flag_checks", "CREATE SEQUENCE")
+    sql = ("SELECT grp,bit_or(flags ORDER BY nextval('flag_checks') DESC,nextval('flag_checks') NULLS FIRST) AS result "
+           "FROM order_flags GROUP BY grp ORDER BY grp")
+    for fmt in (None, 0, 1):
+        wire.command("ALTER SEQUENCE flag_checks RESTART WITH 1", "ALTER SEQUENCE")
+        messages = (wire.send_statements(sql) if fmt is None else
+                    wire.exchange(wire.parse(sql) + wire.bind(result_format=fmt) + wire.describe_portal() +
+                                  wire.execute() + wire.packet(b"S")))
+        expected = ([[b"1", b"7"], [b"2", None]] if fmt != 1 else
+                    [[(1).to_bytes(4, "big"), (7).to_bytes(2, "big")], [(2).to_bytes(4, "big"), None]])
+        rows(messages, expected, "SELECT 2")
+        assert [(f[3], f[6]) for f in client.row_description_fields(messages)] == [(23, fmt or 0), (21, fmt or 0)]
+        rows(wire.send_statements("SELECT currval('flag_checks')"), [[b"3"]], "SELECT 1")
+    sql = "SELECT grp,bit_xor(flags ORDER BY 1/(id-3)) FROM order_flags GROUP BY grp ORDER BY grp"
+    failure(wire.send_statements(sql), "22012")
+    failure(wire.send_statements(sql.replace(" ORDER BY grp", " HAVING count(*) > 10 ORDER BY grp")), "22012")
+    failure(wire.send_statements(sql.replace("1/(id-3)", "(SELECT 1/(order_flags.id-3))")), "22012")
+    filtered = sql.replace(" FROM ", " FILTER (WHERE id<>3) FROM ")
+    rows(wire.send_statements(filtered), [[b"1", b"6"], [b"2", None]], "SELECT 2")
+    wire.command("DROP SEQUENCE flag_checks", "DROP SEQUENCE")
+    wire.command("DROP TABLE order_flags", "DROP TABLE")
+
 
 def main():
     client = runner.load_protocol_client()
