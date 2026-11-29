@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 公式里的列名拼错，建表时就会报错
+
+例如，用单价乘数量算金额时，如果拼错了数量这一列的名字，建表或加列时就会指出来。
+
+[SQL 示例](../MANUAL.md#order-formula) · [测试结果](../test-report.md#generated-formula-checks) · [性能报告](../performance-report-2026-10-30.md#generated-formula-cost)
+
 ## 2026-11-29 · 填小时数，查工时会自动换算成分钟
 
 新建工时表时，可以设一列用公式换算。填 2 小时，数据库默认在查询时算出 120 分钟。如果希望在写入时就算好并保存分钟数，可以在列定义末尾加上 `STORED`。

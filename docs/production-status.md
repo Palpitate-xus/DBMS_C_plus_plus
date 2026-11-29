@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 改表回滚用的备份少读一遍文件
+
+在 ext4 上，有 512 条无关记录时，合并改公式和默认值的两轮中位数（旧版 → 新版）为 207.0 → 179.6、519.8 → 485.6 毫秒。重算存储公式和重建索引的结果为 315.9 → 347.0、705.0 → 673.9 毫秒，耗时有升有降。 已核对文件校验值、写入失败及改表期间的重启恢复。[测试报告](test-report.md#transaction-backup-nested-file-tests) · [性能报告](performance-report-2026-10-30.md#transaction-backup-nested-file-cost)
+
 ## 2026-11-29 · 单独更改列公式和默认值更快
 
 换一列查询时用的公式，或改新记录默认填什么，数据库只需备好恢复这次修改所需的文件。 已检查提交前后的恢复、旧数据及后续写入。[测试结果](test-report.md#column-definition-autocommit-tests) · [耗时对照](performance-report-2026-10-30.md#column-definition-autocommit-cost)

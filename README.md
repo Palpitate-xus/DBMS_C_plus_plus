@@ -26,6 +26,13 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 ## 最近更新
 
 <details>
+<summary>改表备份时，部分文件只读一遍</summary>
+
+改公式会重新计算旧记录时，数据库先备份以便出错后恢复。有些文件现在边复制边检查内容，省去再读一遍备份文件。
+
+</details>
+
+<details>
 <summary>单独改一列的公式或默认值更快了</summary>
 
 换一列查询时用的公式，或改新记录默认填什么，数据库只需备好恢复这次修改所需的文件。
@@ -36,13 +43,6 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 <summary>可以修改已有表里的计算公式</summary>
 
 例如，把金额公式改成打九折，已保存的金额也会重新计算。取消公式后，已有金额会保留，以后可以手工填写。
-
-</details>
-
-<details>
-<summary>公式里的列名拼错，建表时就会报错</summary>
-
-例如，用单价乘数量算金额时，如果拼错了数量这一列的名字，建表或加列时就会指出来。
 
 </details>
 

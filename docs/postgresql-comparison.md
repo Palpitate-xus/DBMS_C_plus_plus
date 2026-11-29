@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 重算旧数据时怎样换表和维护索引
+
+PostgreSQL 将转换和核查后的行写进新的存储文件，交换新旧文件，再重建索引。SQLite 对复杂改表提供在事务中建新表、迁移记录并重建索引的步骤。DuckDB 为现有表加带默认值的列时，对已有行组和事务本地数据分别应用默认表达式。[PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L5654) · [SQLite 改表手册](https://www.sqlite.org/lang_altertable.html#otheralter) · [DuckDB 存储源码](https://github.com/duckdb/duckdb/blob/main/src/storage/data_table.cpp)
+
+本库当前在存储公式重算前保存事务回滚备份。此次改动减少了已复制文件的读取量，实测重算耗时有升有降。按关系切换新旧存储及批量写入仍是缩小差距的方向。
+
+另实测五种涉及外键的存储公式修改。PostgreSQL 完成其中三种合法修改，另外两种会破坏外键的修改返回 `23503`。本库目前这五种均返回 `0A000`。[磁盘和内存耗时](performance-report-2026-10-30.md#transaction-backup-nested-file-cost)
+
 ## 2026-11-29 · 修改列定义时需要记录的数据
 
 PostgreSQL 更改默认值时替换系统目录记录，改存储公式时才安排重写表数据。SQLite 的回滚日志保存要修改的页在修改前的内容。DuckDB 把事务内记录的改动写入 WAL。这三种实现说明改少量定义可以只记录相关改动。[PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L8104) · [SQLite 回滚日志](https://www.sqlite.org/atomiccommit.html) · [DuckDB 事务源码](https://github.com/duckdb/duckdb/blob/main/src/transaction/duck_transaction.cpp)

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 改表备份子目录的校验和恢复
+
+写入失败、未提交改表重启回滚及已提交备份清理已复核。启动恢复（WAL-05）和文件耐久性（WAL-07）保持部分实现。按关系回滚和断电条件仍需验证。[验证与限制](test-report.md#transaction-backup-nested-file-tests)
+
 ## 2026-11-29 · 列定义修改后的恢复
 
 普通表单条改公式或默认值已核对提交、中途故障和重启行为。生成列（CONS-05）和启动恢复（WAL-05）继续记为部分实现。分区表和更完整的目录日志还待补齐。[恢复结果](test-report.md#column-definition-autocommit-tests) · [性能对照](performance-report-2026-10-30.md#column-definition-autocommit-cost)
