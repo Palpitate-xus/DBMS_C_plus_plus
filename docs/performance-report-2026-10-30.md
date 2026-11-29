@@ -4,6 +4,20 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="prepared-retained-log-baseline"></a>
+## 2026-11-29 · 旧日志越多，结束预备事务需要多久
+
+用正式构建 `42bc2e15`，把数据放在内存盘，服务器和客户端固定在逻辑 CPU 28。先在同一数据库累积普通写入，再结束没有改动任何行的预备事务。每种决定预热两次、测七次，只计量 `COMMIT PREPARED` 或 `ROLLBACK PREPARED`。表中为各组中位数，单位为毫秒。日志大小在每组计时开始前记录。
+
+| 先前写入行数 | 保留日志（字节） | 提交用时 | 回滚用时 | 提交 CPU 用时 | 回滚 CPU 用时 |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 160 | 1.996 | 2.192 | 1.646 | 1.928 |
+| 128 | 567248 | 4.999 | 6.286 | 4.700 | 5.982 |
+| 1024 | 4425320 | 22.620 | 23.507 | 21.911 | 22.563 |
+| 2048 | 8835832 | 56.948 | 49.272 | 51.246 | 47.323 |
+
+复现时先建 `wal_history(id int PRIMARY KEY, pad text)`，用 `generate_series` 按表中规模追加不重复编号，每行填 `repeat('x',800)`。然后执行 `BEGIN`、`SELECT 1` 和 `PREPARE TRANSACTION 'after_history'`，单独计量最后的决定。每轮复用结束后的编号。这个版本在事务状态还未显示最终决定时，从保留日志开头查找决定。因此，即使事务没有改过数据，结束时仍会读取较旧的日志。[事务结束实现](../src/commands/TableManage.cpp)
+
 <a id="rollback-batched-table-sync-cost"></a>
 ## 2026-11-29 · 撤销一批写入需要多久
 
