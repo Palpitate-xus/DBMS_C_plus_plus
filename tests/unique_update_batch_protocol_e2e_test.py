@@ -7,6 +7,8 @@ from pathlib import Path
 import select
 import socket
 
+from session_setting_functions_protocol_e2e_test import Wire
+
 
 def check_reply(runner, sql, messages, tag=None, rows=(), state=None, ready=b"I"):
     actual_rows, actual_state, _, _, actual_tag, _ = runner.decode_wire_result(
@@ -143,6 +145,41 @@ def check_immediate_unique_page_reads(client, runner, sock):
     check("UPDATE unique_page_text SET k='' WHERE id=2 RETURNING id,k", "UPDATE 1", (("2", ""),))
     check("SELECT id,k FROM unique_page_text ORDER BY id", "SELECT 3",
           (("1", "occupied"), ("2", ""), ("3", None)))
+
+
+def check_signed_unique_inserts(client, runner, sock):
+    check = partial(check_query, client, runner, sock)
+    for key_type, minimum, maximum in (
+            ("smallint", -32768, 32767),
+            ("integer", -2147483648, 2147483647),
+            ("bigint", -9223372036854775808, 9223372036854775807)):
+        table = f"unique_inserts_{key_type}"
+        check(f"CREATE TABLE {table}(id int PRIMARY KEY,k {key_type} UNIQUE,pad text)", "CREATE TABLE")
+        check(f"INSERT INTO {table} VALUES(1,{minimum},repeat('a',5000)),"
+              f"(2,NULL,''),(3,{maximum},NULL) RETURNING id,k", "INSERT 0 3",
+              (("1", str(minimum)), ("2", None), ("3", str(maximum))))
+        check(f"INSERT INTO {table} VALUES(4,{minimum},NULL)", state="23505")
+        check(f"INSERT INTO {table} VALUES(4,'+0{maximum}','') ON CONFLICT(k) DO NOTHING RETURNING id",
+              "INSERT 0 0")
+        check(f"UPDATE {table} SET k=-1 WHERE id=1", "UPDATE 1")
+        check(f"INSERT INTO {table} VALUES(4,{minimum},NULL),(5,NULL,'') RETURNING id,k",
+              "INSERT 0 2", (("4", str(minimum)), ("5", None)))
+        check(f"SELECT id,k FROM {table} ORDER BY id", "SELECT 5",
+              (("1", "-1"), ("2", None), ("3", str(maximum)), ("4", str(minimum)), ("5", None)))
+
+    check("CREATE TABLE unique_binary_min(id int PRIMARY KEY,k bigint UNIQUE)", "CREATE TABLE")
+    wire = Wire(client, sock)
+    sql = "INSERT INTO unique_binary_min VALUES(1,$1),(2,NULL),(3,$2) RETURNING id,k"
+    low = (-9223372036854775808).to_bytes(8, "big", signed=True)
+    high = (9223372036854775807).to_bytes(8, "big", signed=True)
+    messages = wire.exchange(wire.parse(sql, oids=(20, 20)) +
+                             wire.bind(arguments=(low, high), result_format=1, input_formats=(1, 1)) +
+                             wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+    fields = client.row_description_fields(messages)
+    assert [(field[0], field[3], field[6]) for field in fields] == [(b"id", 23, 1), (b"k", 20, 1)], fields
+    expected = [[ordinal.to_bytes(4, "big"), value] for ordinal, value in enumerate((low, None, high), 1)]
+    assert client.data_row_values(messages) == expected and messages[-2:] == [
+        (b"C", b"INSERT 0 3\0"), (b"Z", b"I")], messages
 
 
 def check_concurrent_key_reuse(client, runner, writer_sock, reader_sock):
@@ -366,6 +403,7 @@ def main():
         assert rows == [["1", "x"], ["2", "y"], ["9", "prior"]], rows
 
         check_immediate_unique_page_reads(client, runner, sock)
+        check_signed_unique_inserts(client, runner, sock)
         check_deferrable_unique_updates(client, runner, sock)
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
             client.startup(peer, "alice", "info")

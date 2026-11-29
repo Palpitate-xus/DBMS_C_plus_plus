@@ -15330,6 +15330,26 @@ bool indexedUniqueForeignKeyExists(StorageEngine& engine, const std::string& dat
     return false;
 }
 
+struct StoredUniqueIntegerKey {
+    StoredIntegerField field;
+    int64_t value;
+};
+
+std::optional<StoredUniqueIntegerKey> storedUniqueIntegerKey(const TableSchema& table,
+        const std::vector<size_t>& columns, const std::vector<std::string>& values) {
+    if (table.formatVersion != DATA_FILE_FORMAT_VERSION || columns.size() != 1) return std::nullopt;
+    const auto index = columns.front();
+    const auto& column = table.cols[index];
+    if (column.isArray || column.isUnsigned || column.generatedKind == 'v' ||
+        !isIntegerStorageType(column.dataType) || !columnUsesBinaryCollation(column)) return std::nullopt;
+    const auto field = storedSignedIntegerField(table, index,
+        ExprHelper::canonicalResultTypeName(column.dataType));
+    if (!field) return std::nullopt;
+    const auto value = parseStoredInteger(values.front());
+    if (!value) return std::nullopt;
+    return StoredUniqueIntegerKey{*field, *value};
+}
+
 template<class FreshView, class Scan, class Match>
 DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table,
     const std::vector<size_t>& columns, const std::vector<std::string>& values,
@@ -33250,6 +33270,7 @@ DBStatus StorageEngine::insertInternal(
             std::none_of(columns.begin(), columns.end(), [&](size_t column) {
                 return tbl.cols[column].generatedKind == 'v';
             });
+        const auto integerKey = storedUniqueIntegerKey(tbl, columns, values);
         return checkImmediateUniqueKey(*this, tbl, columns, values,
             [&] { return foreignKeyReadView(); },
             [&](const ReadView& view, const auto& visit) {
@@ -33264,6 +33285,11 @@ DBStatus StorageEngine::insertInternal(
             },
             [&](int64_t rid, const char* data, size_t len) {
                 const ScannedNullRowBinding binding(tbl, nulls, data, len);
+                if (integerKey && binding.active()) {
+                    if (nulls[columns.front()]) return false;
+                    if (const auto stored = integerKey->field.read({data, len}))
+                        return *stored == integerKey->value;
+                }
                 const std::string row(data, len);
                 for (size_t i = 0; i < columns.size(); ++i) {
                     const auto column = columns[i];
@@ -34579,16 +34605,6 @@ DBStatus StorageEngine::insertInternal(
     }
     std::string strippedRow = stripRowHeader(
         rowBuffer, tbl.formatVersion, tbl.len());
-    const auto insertedColumnIsNull = [&](size_t columnIndex) {
-        if (columnIndex >= tbl.len() ||
-            tbl.cols[columnIndex].generatedKind == 'v' ||
-            !usesHeapTupleHeader(tbl.formatVersion) ||
-            rowBuffer.size() < sizeof(HeapTupleHeaderData)) {
-            return false;
-        }
-        return dbms::isNull(castHeapHeader(rowBuffer.data()),
-                            static_cast<int>(columnIndex));
-    };
     const auto failBeforeHeapInsert = [&](DBStatus status) {
         deleteToastForRow(dbname, tablename, strippedRow);
         unlockTable();
@@ -34616,9 +34632,19 @@ DBStatus StorageEngine::insertInternal(
         if (insertedRows || owningRows || checkNewRow) {
             SqlRow returnedValues;
             std::shared_ptr<OwningRowImage> owning;
+            std::vector<bool> nulls(tbl.len());
+            std::optional<BufferedNullRowBinding> binding;
+            if (usesHeapTupleHeader(tbl.formatVersion)) {
+                // Keep the NULL bitmap with the payload. It distinguishes
+                // a stored minimum bigint from SQL NULL.
+                for (const auto column : physicalNullColumns) {
+                    if (tbl.cols[column].generatedKind != 'v') nulls[column] = true;
+                }
+                binding.emplace(tbl, nulls);
+            }
             for (size_t i = 0; i < tbl.len(); ++i) {
-                if(deferVirtualInputs && tbl.cols[i].generatedKind=='v')continue;
-                if (insertedColumnIsNull(i)) {
+                if (deferVirtualInputs && tbl.cols[i].generatedKind == 'v') continue;
+                if (nulls[i]) {
                     returnedValues[tbl.cols[i].dataName] = std::nullopt;
                 } else {
                     std::optional<ExprValue> value;
@@ -40725,27 +40751,15 @@ DBStatus StorageEngine::updateInternal(
                 }
             }
 
-            std::optional<StoredIntegerField> integerField;
-            std::optional<int64_t> integerValue;
-            if (columns.size() == 1 && tbl.formatVersion == DATA_FILE_FORMAT_VERSION) {
-                const auto index = columns.front();
-                const auto& column = tbl.cols[index];
-                if (!column.isArray && !column.isUnsigned && column.generatedKind != 'v' &&
-                    isIntegerStorageType(column.dataType) && columnUsesBinaryCollation(column)) {
-                    integerField = storedSignedIntegerField(tbl, index,
-                        ExprHelper::canonicalResultTypeName(column.dataType));
-                    if (integerField) integerValue = parseStoredInteger(newValues.front());
-                }
-            }
+            const auto integerKey = storedUniqueIntegerKey(tbl, columns, newValues);
 
             const auto checkRow = [&](int64_t otherRid, const char* data, size_t length) {
                 if (otherRid == rid) return false;
                 const ScannedNullRowBinding binding(tbl, uniqueScanNulls, data, length);
-                if (integerValue && binding.active()) {
+                if (integerKey && binding.active()) {
                     if (uniqueScanNulls[columns.front()]) return false;
-                    if (const auto stored = integerField->read({data, length})) {
-                        return *stored == *integerValue;
-                    }
+                    if (const auto stored = integerKey->field.read({data, length}))
+                        return *stored == integerKey->value;
                 }
                 const std::string otherRow(data, length);
                 for (size_t valueIndex = 0; valueIndex < columns.size(); ++valueIndex) {
