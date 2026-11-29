@@ -1,5 +1,7 @@
 #pragma once
 
+#include "expression/BitwiseOperator.h"
+
 #include "catalog/catalog.h"
 #include "catalog/type_registry.h"
 #include "common/DbError.h"
@@ -83,7 +85,7 @@ private:
 inline bool basicAggregate(const std::string& name) {
     for (const auto* builtin : {"count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every"})
         if (name == builtin) return true;
-    return false;
+    return bitwise::aggregateOperator(name) != nullptr;
 }
 
 inline std::string builtinName(const FunctionCallExpr* call) {
@@ -105,6 +107,12 @@ inline std::string resultType(const FunctionCallExpr* call, const std::string& n
         throw DbError("42883", "aggregate function has no matching star signature");
     const auto type = ExprHelper::canonicalResultTypeName(input);
     if (name == "count") return "bigint";
+    if (bitwise::aggregateOperator(name)) {
+        if (bitwise::width(type)) return type;
+        if (bitwise::bitString(type)) return "bit";
+        if (type == "unknown") throw DbError("42725", "bitwise aggregate is not unique");
+        throw DbError("42883", "bitwise aggregate requires an integer or bit string");
+    }
     if (name == "bool_and" || name == "bool_or" || name == "every") {
         if (type == "boolean") return "boolean";
     } else if (name == "sum" || name == "avg") {

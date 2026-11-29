@@ -1,3 +1,4 @@
+#include "expression/BitwiseOperator.h"
 #include "expression/LocalExpressionSyntax.h"
 #include "expression/IdentityValue.h"
 #include "expression/StoredRegtypeValue.h"
@@ -412,7 +413,8 @@ std::string inferAstResultType(
                 (left == "inet" || left == "cidr")) {
                 return "boolean";
             }
-            return left=="bit" || left=="bit varying"?"bit":left;
+            if (const auto signature = bitwise::resolve(op, left, right)) return signature->left;
+            return left;
         }
         if (op == "+" || op == "-") {
             if (left == "money" && right == "money") return "money";
@@ -2544,7 +2546,7 @@ std::string ExprHelper::inferResultType(
         if (rangePredicate || !builtinReductionName(dynamic_cast<const FunctionCallExpr*>(structural)).empty() ||
             dynamic_cast<const UnaryOpExpr*>(structural) || dynamic_cast<const ArrayExpr*>(structural) ||
             (binary && (type == "boolean" || binary->op == "::" ||
-                        binary->op == "||" || resolvedArithmetic || resolvedIntervalDivision))) {
+                        binary->op == "||" || bitwise::binary(binary->op) || resolvedArithmetic || resolvedIntervalDivision))) {
             return type.empty() || type == "unknown" ? "text" : type;
         }
     }

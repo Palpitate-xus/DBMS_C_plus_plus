@@ -67,6 +67,7 @@
 #include "common/SqlTrivia.h"
 #include "common/SqlSyntax.h"
 #include "parser/EscapedSqlToken.h"
+#include "expression/BitwiseOperator.h"
 #include "common/SqlConjunction.h"
 #include "common/FeatureGate.h"
 #include "common/NotificationManager.h"
@@ -5490,7 +5491,8 @@ static bool handleCopy(const string& sql, Session& s) {
     return true;
 }
 
-static bool requiresParsedValueBinding(const dbms::Stmt* root,bool constantScalarOnly=false,bool windowOnly=false);
+enum class ValueBindingSite { Any, ConstantScalar, Window, Bitwise };
+static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite site = ValueBindingSite::Any);
 
 static bool hasDirectPreparedRowCount(const dbms::Stmt* root) {
     const auto* select = dynamic_cast<const dbms::SelectStmt*>(root);
@@ -5708,7 +5710,7 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
                 // evaluates argument values before publishing the name.
                 const auto prepared = g_engine.prepareBoundQuery(s.currentDB,templateSql,declarations);
                 if (viewWrites) dbms::view_write::validate(s, prepared);
-                if (rowCounts) {
+                if (rowCounts || requiresParsedValueBinding(parsed.stmt.get(), ValueBindingSite::Bitwise)) {
                     dbms::ps_inferBoundParameterTypes(prepared, paramTypes);
                     for (size_t i = 0; i < paramTypes.size(); ++i) {
                         if (paramTypes[i].empty())
@@ -6734,7 +6736,11 @@ static bool isStringLengthScalarName(const string& name) {
            name=="octet_length" || name=="bit_length";
 }
 
-static bool requiresParsedValueBinding(const dbms::Stmt* root,bool constantScalarOnly,bool windowOnly) {
+static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite site) {
+    const bool constantScalarOnly = site == ValueBindingSite::ConstantScalar;
+    const bool windowOnly = site == ValueBindingSite::Window;
+    const bool masksOnly = site == ValueBindingSite::Bitwise;
+    const bool includeMasks = site == ValueBindingSite::Any || masksOnly;
     // These names own concrete overload declarations. This is an analysis
     // route, not permission to execute their arguments during preparation.
     static const set<string> declaredScalars={"upper","lower","length","strpos","ascii","chr","starts_with"};
@@ -6744,13 +6750,14 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root,bool constantScala
     expression=[&](const dbms::Expr* value)->bool {
         if(!value)return false;
         if(const auto* literal=dynamic_cast<const dbms::LiteralExpr*>(value);
-                literal && !windowOnly && !constantScalarOnly && literal->typeName.empty() && toLower(literal->value)=="default")
+                literal && !masksOnly && !windowOnly && !constantScalarOnly && literal->typeName.empty() && toLower(literal->value)=="default")
             return true;
         if(value->preparedSubquery && statement(value->preparedSubquery.get()))return true;
         if(const auto* call=dynamic_cast<const dbms::FunctionCallExpr*>(value)) {
-            if(call->hasOver && !constantScalarOnly)return true;
+            if(!masksOnly && call->hasOver && !constantScalarOnly)return true;
             dbms::CatalogManager::QualifiedName routine;
-            if(!windowOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
+            if (includeMasks && dbms::bitwise::aggregateOperator(call->funcName)) return true;
+            if(!masksOnly && !windowOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
                (routine.name=="abs" || (toLower(routine.name)=="starts_with" || toLower(routine.name)=="ascii" || toLower(routine.name)=="chr" || toLower(routine.name)=="scale" || toLower(routine.name)=="min_scale" || toLower(routine.name)=="gcd" || toLower(routine.name)=="lcm" || toLower(routine.name)=="factorial") || routine.name=="array_position" || routine.name=="array_positions" || (!constantScalarOnly &&
                 (declaredScalars.count(routine.name) || toLower(routine.name)=="strpos" || isFixedFloat8ScalarName(routine.name) ||
                  isStringLengthScalarName(routine.name)))))
@@ -6762,9 +6769,9 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root,bool constantScala
             return expression(call->filter.get()) || expression(call->over.frameStart.get()) || expression(call->over.frameEnd.get());
         }
         if(const auto* cast=dynamic_cast<const dbms::CastExpr*>(value))return expression(cast->operand.get());
-        if(const auto* unary=dynamic_cast<const dbms::UnaryOpExpr*>(value))return expression(unary->operand.get());
+        if(const auto* unary=dynamic_cast<const dbms::UnaryOpExpr*>(value))return (includeMasks && unary->op == "~") || expression(unary->operand.get());
         if(const auto* binary=dynamic_cast<const dbms::BinaryOpExpr*>(value))
-            return expression(binary->left.get()) || (binary->op!="::" && expression(binary->right.get()));
+            return (includeMasks && dbms::bitwise::binary(binary->op)) || expression(binary->left.get()) || (binary->op!="::" && expression(binary->right.get()));
         if(const auto* comparison=dynamic_cast<const dbms::QuantifiedComparisonExpr*>(value))
             return expression(comparison->left.get()) || expression(comparison->right.get());
         if(const auto* conditional=dynamic_cast<const dbms::CaseExpr*>(value)) {
@@ -6800,7 +6807,7 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root,bool constantScala
             for(const auto& cell:row)if(expression(cell.get()))return true;
         return expression(select->whereClause.get()) || expression(select->having.get()) ||
             source(select->fromClause.get()) || statement(select->setOpLhs.get()) || statement(select->setOpRhs.get()) ||
-            (windowOnly && (expression(select->limitExpr.get()) || expression(select->offsetExpr.get())));
+            ((windowOnly || includeMasks) && (expression(select->limitExpr.get()) || expression(select->offsetExpr.get())));
     };
     return statement(root);
 }
@@ -7381,7 +7388,7 @@ static dbms::PreparedQuery prepareRuntimeValueDeclaration(Session& s, const stri
     const auto parsed = parser.parseForBinding(statement);
     // Admission uses genuine window AST roles, not a name or SQL substring.
     // Ordinary scalar/DEFAULT declarations retain their existing owner.
-    if (requiresParsedValueBinding(parsed.stmt.get(), false, true))
+    if (requiresParsedValueBinding(parsed.stmt.get(), ValueBindingSite::Window))
         return prepareWindowSourceQuery(s, statement);
     return g_engine.prepareBoundQuery(s.currentDB, statement);
 }
@@ -29100,10 +29107,10 @@ static bool executeInternal(const string& rawSql, Session& s,
         // declaration priority; quoted/qualified columns are not DEFAULT.
         {
             if(requiresParsedValueBinding(selectSyntax.stmt.get()) ||
-               requiresParsedValueBinding(selectSyntax.stmt.get(),false,true)) {
+               requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::Window)) {
                 auto query=make_shared<dbms::PreparedQuery>(prepareRuntimeValueDeclaration(s, effectiveRawSql));
                 validateWindowQueryPlacements(query->ast.get());
-                if(requiresParsedValueBinding(selectSyntax.stmt.get(),true)) {
+                if(requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::ConstantScalar)) {
                     // Some legacy CAST/text receivers can return an empty
                     // source without opening a native plan. Run the same pure
                     // constant planner first; never execute a source/provider
@@ -29128,7 +29135,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                              output.first->command==dbms::SqlCommand::Values ||
                              dynamic_cast<const dbms::WithStmt*>(output.first)!=nullptr);
                     });
-                if(windowSelect && (hasCurrentQueryWindows(windowSelect) || nestedWindowRead) &&
+                if(windowSelect && (hasCurrentQueryWindows(windowSelect) || nestedWindowRead ||
+                    requiresParsedValueBinding(selectSyntax.stmt.get(), ValueBindingSite::Bitwise)) &&
                     dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*windowSelect)) {
                     executePreparedReadReceiver(s,query);
                     return false;

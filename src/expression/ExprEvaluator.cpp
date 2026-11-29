@@ -1,3 +1,4 @@
+#include "expression/BitwiseOperator.h"
 #include "ExprEvaluator.h"
 #include "commands/DdlTransaction.h"
 #include "expression/IdentityValue.h"
@@ -2260,6 +2261,31 @@ ExprValue ExprEvaluator::evalColumnRef(const ColumnRefExpr* e, const RowContext&
 // Unary operators
 // ----------------------------------------------------------------------------
 
+// Standalone expression evaluation may see an unbound quoted literal as
+// TEXT. A typed text column, parameter or cast retains its declared identity.
+static std::string_view bitwiseInputType(const Expr* expression, const ExprValue& value) {
+    if (value.isNull || value.typeName == "text") {
+        const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
+        if (literal && literal->typeName.empty() && !literal->preparedSubquery &&
+            (value.isNull || isQuotedString(literal->value))) return "unknown";
+    }
+    return value.typeName;
+}
+
+static int64_t bitwiseInteger(const ExprValue& value, unsigned bits) {
+    // Typed values are stored in decimal. UNKNOWN inputs can also contain
+    // signs, separators, whitespace and PostgreSQL base prefixes.
+    int64_t number;
+    const char* end = value.value.data() + value.value.size();
+    const auto parsed = std::from_chars(value.value.data(), end, number);
+    if (parsed.ec == std::errc{} && parsed.ptr == end &&
+        (bits == 64 || bitwise::signedResult(static_cast<uint64_t>(number), bits) == number)) return number;
+    const auto input = parsePostgresIntegerText(value.value, bits);
+    if (input.error == IntegerTextError::InvalidSyntax) throw DbError("22P02", "invalid input syntax for integer");
+    if (input.error == IntegerTextError::OutOfRange) throw DbError("22003", "integer input out of range");
+    return input.value;
+}
+
 ExprValue ExprEvaluator::evalUnaryOp(const UnaryOpExpr* e, const RowContext& ctx) const {
     if (!e || !e->operand) return ExprValue{};
     ExprValue v = eval(e->operand.get(), ctx);
@@ -2364,6 +2390,12 @@ ExprValue ExprEvaluator::evalUnaryOp(const UnaryOpExpr* e, const RowContext& ctx
         return ExprValue("boolean", v.asBool() ? "f" : "t", false);
     }
     if (op == "~") {
+        const auto input = bitwiseInputType(e->operand.get(), v);
+        if (input == "unknown") throw DbError("42725", "operator is not unique: ~ unknown");
+        if (const auto bits = bitwise::width(input)) {
+            if (v.isNull) return ExprValue(bitwise::integerName(bits), "", true);
+            return ExprValue(bitwise::integerName(bits), std::to_string(-1 - bitwiseInteger(v, bits)), false);
+        }
         if (!isBitStringTypeName(v.typeName)) {
             throw DbError("42883", "operator does not exist: ~ " + v.typeName);
         }
@@ -4211,6 +4243,22 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
         }
     }
 
+    if (bitwise::binary(op)) {
+        const auto lhs = bitwiseInputType(e->left.get(), l);
+        const auto rhs = bitwiseInputType(e->right.get(), r);
+        if (const auto signature = bitwise::resolve(op, lhs, rhs)) {
+            if (signature->integerBits) {
+                const unsigned rightBits = bitwise::shift(op) ? 32 : signature->integerBits;
+                // Validate UNKNOWN input even opposite a typed NULL.
+                const int64_t a = l.isNull ? 0 : bitwiseInteger(l, signature->integerBits);
+                const int64_t b = r.isNull ? 0 : bitwiseInteger(r, rightBits);
+                if (l.isNull || r.isNull) return ExprValue(signature->left, "", true);
+                return ExprValue(signature->left, std::to_string(bitwise::apply(op, a, b, signature->integerBits)), false);
+            }
+            if (lhs == "unknown") l = implicitRuntimeValue(*this, std::move(l), signature->left);
+            if (rhs == "unknown") r = implicitRuntimeValue(*this, std::move(r), signature->right);
+        }
+    }
     if (op == "&" || op == "|" || op == "#") {
         if (!isBitStringTypeName(l.typeName) ||
             !isBitStringTypeName(r.typeName)) {

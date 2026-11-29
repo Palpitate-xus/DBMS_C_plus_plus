@@ -1165,7 +1165,7 @@ class PreparedAggregateOp final : public Operator {
     std::shared_ptr<PreparedSelectState> state_;
     struct Entry { ExprValue value; std::vector<ExprValue> keys; };
     struct Accumulator {
-        enum Kind { Buffered, Count, IntegerSum } kind = Buffered;
+        enum Kind { Buffered, Count, IntegerSum, IntegerBits } kind = Buffered;
         std::optional<int64_t> value;
         std::optional<std::unordered_set<int64_t>> distinctIntegers;
         // Label views refer to the immutable catalog order owned by state_.
@@ -1199,11 +1199,11 @@ class PreparedAggregateOp final : public Operator {
     }
     ExprValue finish(size_t index) {
         auto& accumulator = accumulators_[index];
-        if (accumulator.kind != Accumulator::Buffered) {
-            if (!accumulator.value) return ExprValue("bigint", "", true);
-            return ExprValue("bigint", std::to_string(*accumulator.value));
-        }
         const auto& aggregate = state_->aggregates[index];
+        if (accumulator.kind != Accumulator::Buffered) {
+            if (!accumulator.value) return ExprValue(aggregate.resultType, "", true);
+            return ExprValue(aggregate.resultType, std::to_string(*accumulator.value));
+        }
         if (accumulator.enumRanks) {
             if (!accumulator.selectedRank) return ExprValue(aggregate.resultType, "", true);
             return ExprValue(aggregate.resultType, aggregate.enumOrder->enumLabels.at(*accumulator.selectedRank));
@@ -1265,6 +1265,9 @@ class PreparedAggregateOp final : public Operator {
                     if (value.isNull || binary(aggregate.name == "min" ? "<" : ">", converted, value).asBool())
                         value = converted;
                 }
+            } else if (const auto* op = bitwise::aggregateOperator(aggregate.name)) {
+                value = value.isNull ? ExprValue(aggregate.resultType, input.value.value)
+                                     : binary(op, value, input.value);
             } else value = value.isNull ? input.value :
                 binary(aggregate.name == "bool_or" ? "OR" : "AND", value, input.value);
         }
@@ -1300,7 +1303,9 @@ public:
                 continue;
             }
             if (!aggregate.call->aggregateOrderKeys.empty()) continue;
-            if (aggregate.name == "count") {
+            if (bitwise::aggregateOperator(aggregate.name) && bitwise::width(aggregate.resultType)) {
+                accumulator.kind = Accumulator::IntegerBits;
+            } else if (aggregate.name == "count") {
                 accumulator.kind = Accumulator::Count;
                 accumulator.value = 0;
             } else if (aggregate.name == "sum" && aggregate.resultType == "bigint" &&
@@ -1355,6 +1360,15 @@ public:
                 }
                 if (accumulator.kind == Accumulator::Count) {
                     if (!input.value.isNull) incrementAggregateCount(*accumulator.value);
+                    continue;
+                }
+                if (accumulator.kind == Accumulator::IntegerBits) {
+                    if (input.value.isNull) continue;
+                    const auto integer = integerSortKey(input.value);
+                    if (!integer) throw DbError("22P02", "invalid integer bitwise aggregate input");
+                    auto& bits = accumulator.value;
+                    bits = bits ? bitwise::apply(bitwise::aggregateOperator(aggregate.name), *bits,
+                                                 *integer, bitwise::width(aggregate.resultType)) : *integer;
                     continue;
                 }
                 if (accumulator.kind == Accumulator::IntegerSum) {

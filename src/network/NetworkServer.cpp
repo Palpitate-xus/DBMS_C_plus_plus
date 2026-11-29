@@ -20,6 +20,7 @@
 #include "common/SqlArrayText.h"
 #include "common/SqlSyntax.h"
 #include "common/Utf8.h"
+#include "expression/BitwiseOperator.h"
 #include "commands/DmlExecutor.h"
 #include "commands/ViewWriteShape.h"
 #include "commands/CopyRelation.h"
@@ -3698,12 +3699,16 @@ void inferProtocolExpressionParameters(const ProtocolQuerySyntax& querySyntax,Se
     };
     bool concatenation=false;
     bool regex=false;
+    bool bitwiseInput=false;
     bool arraySubquery=false;
     observe=[&](const Expr* value) {
         if (const auto* literal = dynamic_cast<const LiteralExpr*>(value))
             arraySubquery = arraySubquery || literal->arraySubquery;
+        if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(value))
+            bitwiseInput = bitwiseInput || unary->op == "~";
         if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(value)) {
             const auto& op = binary->op;
+            bitwiseInput = bitwiseInput || bitwise::binary(op);
             concatenation = concatenation || op == "||";
             regex = regex || op == "~" || op == "~*" || op == "!~" || op == "!~*";
         }
@@ -3711,12 +3716,12 @@ void inferProtocolExpressionParameters(const ProtocolQuerySyntax& querySyntax,Se
     statement(parsed.stmt.get());
     const bool inferArrayInput = arraySubquery &&
         std::find(parameterOids.begin(), parameterOids.end(), 0) != parameterOids.end();
-    if(!concatenation && !queryCountClauses && !regex && !inferArrayInput)return;
+    if(!concatenation && !queryCountClauses && !regex && !bitwiseInput && !inferArrayInput)return;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
     const auto prepared=g_engine.prepareBoundQuery(session.currentDB,sql,
         protocolMetadataParameters(session,parameterOids));
-    if(queryCountClauses || regex || inferArrayInput) {
+    if(queryCountClauses || regex || bitwiseInput || inferArrayInput) {
         // Ordinary metadata binding selects each input declaration from its
         // real expression context. Occurrence slots are not wire positions:
         // recover $n only through the binder's original source provenance.

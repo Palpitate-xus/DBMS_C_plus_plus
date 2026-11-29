@@ -1,3 +1,4 @@
+#include "expression/BitwiseOperator.h"
 #include "catalog/SystemCatalogRows.h"
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/RelationSearchPath.h"
@@ -1223,8 +1224,14 @@ public:
                 ExprEvaluator::bindExplicitCollation(*unary, ExprEvaluator::isCollatableType(type)
                     ? type : patternBaseType(type, unary->operand.get()),
                     metadata.expressionCollation);
-            if (op=="~" && (unaryType=="bit" || unaryType=="bit varying"))
-                return declaredType("bit",unary);
+            if (op == "~") {
+                const auto base = unaryType == "unknown" || bitwise::width(unaryType) ||
+                    bitwise::bitString(unaryType) ? unaryType : patternBaseType(type, unary->operand.get());
+                if (base == "unknown") throw DbError("42725", "operator is not unique: ~ unknown");
+                if (base != unaryType) coerceCaseInput(unary->operand, type, base);
+                if (bitwise::width(base) || bitwise::bitString(base))
+                    return declaredType(bitwise::bitString(base) ? "bit" : base, unary);
+            }
             return op == "not" || op.rfind("is ", 0) == 0 ? "boolean" : type;
         }
         case ExprType::BinaryOp: {
@@ -1526,13 +1533,23 @@ public:
                     coerceCaseInput(member,memberType,comparison.rightType);
                 }
             }
-            // VARBIT concatenation can feed fixed-result bit operators.
-            // Their output declaration does not inherit a VARBIT operand.
-            const bool leftBits=leftBase=="bit" || leftBase=="bit varying";
-            const bool rightBits=rightBase=="bit" || rightBase=="bit varying";
-            if ((leftBits && rightBits && (operation=="&" || operation=="|" || operation=="#")) ||
-                (leftBits && (operation=="<<" || operation==">>")))
-                return declaredType("bit",binary);
+            if (bitwise::binary(operation)) {
+                const auto baseType = [&](const std::string& type, const Expr* operand) {
+                    return type == "unknown" || bitwise::width(type) || bitwise::bitString(type)
+                        ? type : patternBaseType(type, operand);
+                };
+                const auto lhs = baseType(leftBase, binary->left.get());
+                const auto rhs = baseType(rightBase, binary->right.get());
+                if (bitwise::shift(operation) && (lhs == "inet" || lhs == "cidr") &&
+                    (rhs == "inet" || rhs == "cidr")) return declaredType("boolean", binary);
+                if (const auto signature = bitwise::resolve(operation, lhs, rhs)) {
+                    if (lhs == "unknown" || lhs != leftBase)
+                        coerceCaseInput(binary->left, left, signature->left);
+                    if (rhs == "unknown" || rhs != rightBase)
+                        coerceCaseInput(binary->right, right, signature->right);
+                    return declaredType(signature->left, binary);
+                }
+            }
             if (leftBase=="jsonb" && (operation=="->>" || operation=="#>>"))
                 return declaredType("text",binary);
             // A predicate's result identity is the catalog-owned boolean,

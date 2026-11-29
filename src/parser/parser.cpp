@@ -2842,7 +2842,8 @@ static ExprPtr parseUnaryExpr(const std::vector<std::string>& tokens, size_t& po
         ++pos;
         auto unary = std::make_unique<UnaryOpExpr>();
         unary->op = op;
-        unary->operand = parseUnaryExpr(tokens, pos);
+        // Prefix operators have generic-operator precedence in PostgreSQL.
+        unary->operand = op == "~" ? parseJsonOpExpr(tokens, pos) : parseUnaryExpr(tokens, pos);
         return unary;
     }
     return parseCastExpr(tokens, pos);
