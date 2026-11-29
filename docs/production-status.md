@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 按工时条件统计记录
+
+按部门筛选自动换算的工时后，可以计数和求和，未填工时的记录仍可单独统计。已核对不同账号可读的记录、提交和回滚后的计数，以及重启后的结果。[实际示例](MANUAL.md#department-filter) · [验证范围](test-report.md#group-filter-values)
+
 ## 2026-11-29 · 自动换算工时后再按部门统计
 
 按部门计算分钟数时，已验证零小时、未填工时、更新后重新计算，以及另一个连接仍能读到事务开始时的数据。大段备注单独存储时，只数记录可以跳过它。含生成列的部分过滤和创建子分区仍有限制。[实际示例](MANUAL.md#department-minutes) · [测试](test-report.md#grouped-input-read) · [性能报告](performance-report-2026-10-30.md#grouped-input-read-cost)

@@ -1,29 +1,29 @@
 # 更新日志
 
 <details>
-<summary>工时填小时，按部门汇总时可以看总分钟数</summary>
+<summary>修复按工时筛选时漏算记录的问题</summary>
 
-工时表里，A 部门填了 2 小时，B 部门填了 0 小时，C 部门还没填。现在按部门汇总时，会分别得到 120 分钟、0 分钟和空值。只统计每个部门有几条记录时，数据库会跳过用不到的备注。
+过去，按自动换算的分钟数筛选时，报表可能把 2 小时的记录漏掉。现在统计超过 60 分钟的记录，这一条也会计入所在部门。
+
+2026-11-29 · [SQL 示例](docs/MANUAL.md#department-filter) · [测试结果](docs/test-report.md#group-filter-values) · [性能报告](docs/performance-report-2026-10-30.md#group-filter-cost)
+
+</details>
+
+<details>
+<summary>按部门合计工时，能区分零工时和未填工时</summary>
+
+一个部门填了 0 小时，合计就是 0 分钟。如果整个部门都没填，合计结果会留空。
 
 2026-11-29 · [SQL 示例](docs/MANUAL.md#department-minutes) · [测试结果](docs/test-report.md#grouped-input-read) · [性能报告](docs/performance-report-2026-10-30.md#grouped-input-read-cost)
 
 </details>
 
 <details>
-<summary>列名里有加号，也能按这一列统计工时</summary>
+<summary>列名里有加号，也能正确分组</summary>
 
-如果导入的报表有一列叫“早班+晚班”，现在可以把这一列和自己算出的合计放在一起核对。以前数据库有时会把列名里的加号当成加法，算错班次数。
+如果工时表有一列叫“早班+晚班”，现在可以按这列的值统计班次数。以前数据库有时会把列名里的加号当成加法。
 
 2026-11-29 · [SQL 示例](docs/MANUAL.md#shift-hour-groups) · [测试结果](docs/test-report.md#grouped-column-identities) · [性能报告](docs/performance-report-2026-10-30.md#grouped-column-cost)
-
-</details>
-
-<details>
-<summary>按部门汇总时，除以零会提示错误</summary>
-
-按每小时完成的件数给记录排序时，如果工时为零，查询会报错。以前分组汇总时可能漏报。先排除零工时记录，就能算出各部门的结果。
-
-2026-11-29 · [SQL 示例](docs/MANUAL.md#department-checks) · [测试结果](docs/test-report.md#grouped-order-checks) · [性能报告](docs/performance-report-2026-10-30.md#grouped-order-cost)
 
 </details>
 

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 汇总前按工时筛选
+
+PostgreSQL 18.6 在执行汇总函数时先判断筛选条件，通过后才计算参数和排序表达式。SQLite 3.51.1 的同类查询返回两个部门各一条，其执行指令先比较条件，再将记录计入汇总。DuckDB 的汇总执行器也为带条件的输入准备筛选数据。[PostgreSQL 执行代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c) · [SQLite 汇总函数](https://www.sqlite.org/lang_aggfunc.html) · [DuckDB 执行代码](https://github.com/duckdb/duckdb/blob/main/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp)
+
+本库按真实查询里的表和别名绑定筛选条件，保留每行的空值和计算列定义。能够确定所需列时，可跳过工时报表未使用的长备注。筛选条件也遵循布尔判断的三种输入情况。例如，`IS NOT FALSE` 会接受真值和空值。[PostgreSQL 布尔判断](https://www.postgresql.org/docs/18/functions-comparison.html#FUNCTIONS-COMPARISON-PRED-TABLE) · [示例](MANUAL.md#department-filter) · [测试与限制](test-report.md#group-filter-values) · [同机计时](performance-report-2026-10-30.md#group-filter-cost)
+
 ## 2026-11-29 · 汇总时读取需要的列
 
 PostgreSQL 的虚拟生成列在读取时计算。它的哈希汇总代码会收集分组和输出需要的列。SQLite 3.51.1 运行手册中的工时查询，也得到 A 部门 120 分钟、B 部门 0 分钟，C 部门为空。其查询指令读取了表里的部门和小时数。DuckDB 同样支持在读取时计算虚拟列，并在优化器里删除未引用的列。[PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [PostgreSQL 18.6 汇总执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 生成列](https://www.sqlite.org/gencol.html) · [DuckDB 生成列](https://duckdb.org/docs/stable/sql/statements/create_table.html) · [DuckDB 未引用列的处理](https://github.com/duckdb/duckdb/blob/main/src/optimizer/remove_unused_columns.cpp)

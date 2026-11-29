@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 分组汇总函数的筛选条件
+
+普通表中按生成列筛选后计数、求和及有序汇总的对照已更新。生成列（CONS-05）、分组（QRY-07）、汇总函数（FUNC-02）均保持部分实现。[具体查询与剩余差异](test-report.md#group-filter-values) · [性能报告](performance-report-2026-10-30.md#group-filter-cost)
+
 ## 2026-11-29 · 按生成列分组，跳过无关备注
 
 生成列（CONS-05）、分组（QRY-07）和汇总函数（FUNC-02）三项保持部分实现。普通表的分组键、直接汇总参数以及数组中的若干虚拟列读取已与 PostgreSQL 18.6 对照。生成列作过滤条件、带引号的汇总参数和部分分区建表还有差异。[检查范围](test-report.md#grouped-input-read) · [计时](performance-report-2026-10-30.md#grouped-input-read-cost)

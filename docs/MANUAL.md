@@ -620,6 +620,30 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="department-filter"></a>
+### 按部门数出工时超过一小时的记录
+
+下面的工时表只需填写小时数，查询时会自动换算成分钟。一次查询可以同时列出每个部门的记录总数和超过 60 分钟的记录数。
+
+```sql
+CREATE TABLE timesheets (
+    department text COLLATE "C",
+    hours integer,
+    minutes integer GENERATED ALWAYS AS (hours * 60) VIRTUAL
+);
+INSERT INTO timesheets (department, hours) VALUES ('A', 2), ('A', 1), ('B', NULL);
+SELECT department, count(*) AS entries,
+       count(*) FILTER (WHERE minutes > 60) AS over_one_hour
+FROM timesheets GROUP BY department ORDER BY department;
+```
+
+| 部门 | 记录总数 | 超过 60 分钟 |
+|---|---:|---:|
+| A | 2 | 1 |
+| B | 1 | 0 |
+
+B 部门还没有填写工时，它的记录也会出现在报表中。[测试结果与限制](test-report.md#group-filter-values)
+
 <a id="department-minutes"></a>
 ### 按部门汇总自动换算的分钟数
 
