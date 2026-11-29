@@ -3,6 +3,29 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-29 search grouped heap free space and register map changes atomically",
+      "gap_ids": [
+        "STO-05"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/storage/FreeSpaceMap.cpp",
+        "src/storage/DerivedMapFile.h",
+        "src/storage/VisibilityMap.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/derived_map_search_test.cpp",
+        "tests/derived_map_peer_coherence_test.cpp",
+        "tests/derived_map_publication_test.cpp"
+      ],
+      "verification": [
+        "Matched 120 SQL responses across PostgreSQL 18.6 and both project builds. Verified 165 responses across crash recovery and cross-version reopens, allocation-failure retries and file replacement. Measured the page search, file checks and full SQL writes separately."
+      ]
+    },
+
+    {
       "issue": "2026-11-29 reuse integer index heap pages in ordered reads and mutation targeting",
       "gap_ids": [
         "P0-08",
@@ -14443,7 +14466,7 @@
     {"id":"STO-02","status":"partial","evidence":["docs/issue-sto-02-relation-storage-namespace.md","docs/code-review-progress.md","src/commands/TableManage.cpp","src/commands/DdlExecutor.cpp"],"tests":["tests/partition_test.cpp","tests/temp_restart_cleanup_test.cpp","tests/create_table_like_test.cpp","tests/drop_multiple_tables_protocol_e2e_test.py","scripts/build_tests.sh"],"commits":["1a76a3fb"]},
     {"id":"STO-03","status":"partial","evidence":["docs/issue-sto-03-page-identity.md","docs/postgresql-18-gap-audit.md","src/storage/PgPage.cpp","src/storage/PageAllocator.cpp","src/common/DataDirectory.cpp"],"tests":["tests/checksum_test.cpp","tests/checksum_verification_e2e_test.py","scripts/build.sh","scripts/build_tests.sh"],"commits":["11d1fa4d"]},
     {"id":"STO-04","status":"partial","evidence":["docs/issue-sto-04-buffer-invalidation-pins.md","docs/postgresql-18-gap-audit.md","src/storage/BufferPool.cpp"],"tests":["tests/buffer_pool_invalidate_all_pins_test.cpp","scripts/build.sh","scripts/build_tests.sh","tests/div14_feature_gate_test.py"],"commits":["019e5ee7"]},
-    {"id":"STO-05","status":"partial","evidence":["docs/issue-sto-05-vacuum-visibility-horizon.md","src/commands/TableManage.cpp"],"tests":["tests/parallel_vacuum_test.cpp","scripts/build.sh","scripts/build_one_test.sh"],"commits":["9a29e99a"]},
+    {"id":"STO-05","status":"partial","evidence":["docs/issue-sto-05-vacuum-visibility-horizon.md","src/commands/TableManage.cpp","src/storage/FreeSpaceMap.cpp","src/storage/DerivedMapFile.h","src/storage/VisibilityMap.cpp"],"tests":["tests/parallel_vacuum_test.cpp","scripts/build.sh","scripts/build_one_test.sh","tests/derived_map_search_test.cpp","tests/derived_map_peer_coherence_test.cpp","tests/derived_map_publication_test.cpp"],"commits":["9a29e99a","52b01365"]},
     {"id":"STO-06","status":"partial","evidence":["docs/issue-sto-06-toast-format-audit.md","src/commands/TableManage.cpp","src/commands/TableManage.h","src/commands/DdlExecutor.cpp","docs/issue-review-r90-toast-durable-id-reservations.md","docs/issue-review-r92-toast-missing-counter.md"],"tests":["tests/toast_test.cpp","tests/vacuum_toast_test.cpp","tests/bytea_large_toast_test.cpp","scripts/build_one_test.sh","tests/toast_id_publication_cost_test.cpp","tests/toast_id_reservation_test.cpp","tests/toast_missing_counter_test.cpp","tests/alter_column_toast_generation_test.cpp"],"commits":["4a4c7254"]},
     {"id":"WAL-01","status":"partial","evidence":["docs/issue-wal-01-resource-manager-coverage-audit.md","src/storage/WAL.h","src/commands/TableManage.cpp"],"tests":["tests/wal_basic_test.cpp","tests/redo_crash_recovery_test.cpp","tests/wal_full_page_write_test.cpp","scripts/build_one_test.sh","tests/cold_start_transaction_backup_protocol_e2e_test.py"],"commits":["060385a8"]},
     {"id":"WAL-02","status":"partial","evidence":["docs/issue-wal-02-insertion-segments-audit.md","src/storage/WAL.h","src/storage/WAL.cpp","src/commands/TableManage.cpp"],"tests":["tests/wal_basic_test.cpp","tests/redo_crash_recovery_test.cpp","tests/wal_full_page_write_test.cpp","tests/wal_truncate_test.cpp","tests/wal_timeline_archive_test.cpp","scripts/build_one_test.sh"]},

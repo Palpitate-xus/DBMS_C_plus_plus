@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 插入新行时怎样找空位
+
+PostgreSQL 为每个堆数据页记录大致的可用空间，在树的上层保存下层的最大值，这样能跳过放不下新行的页。SQLite 用空闲页列表记录整页可重新分配的位置，跟踪的空间单位不同。[PostgreSQL 空闲空间表](https://www.postgresql.org/docs/18/storage-fsm.html) · [SQLite 空闲页列表](https://www.sqlite.org/fileformat2.html#the_freelist)
+
+本库在内存中按每 64 页记录一组最大值，写入数据前仍会在选中的数据页上核对实际空间。旧版创建的数据目录可以直接打开。本机磁盘两轮测试中，追加并提交 64 行用时 64.97 和 89.93 毫秒，同轮 PostgreSQL 18.6 为 2.42 和 2.59 毫秒。[性能报告](performance-report-2026-10-30.md#map-search-cost)
+
 ## 2026-11-29 · 索引顺序和分页
 
 PostgreSQL 可以沿 B 树正向或反向读取，匹配排序条件时可在取够行数后停止。普通索引扫描仍需访问表以判断行是否对当前事务可见。SQLite 也能利用索引顺序省去排序，通过索引中保存的行号回表读取其他列。[PostgreSQL 索引与排序](https://www.postgresql.org/docs/18/indexes-ordering.html) · [PostgreSQL 索引扫描与行可见性](https://www.postgresql.org/docs/18/indexes-index-only-scans.html) · [SQLite 查询计划](https://www.sqlite.org/queryplanner.html)

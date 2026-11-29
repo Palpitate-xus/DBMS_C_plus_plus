@@ -620,6 +620,22 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="reuse-heap-space"></a>
+### 删除旧记录，再写入新记录
+
+`VACUUM` 可以清理其他事务也不再需要的旧记录，让表里的空间可供以后的写入使用。下面删除编号 2，再插入编号 4。最后一条查询会依次返回 1、3 和 4。
+
+```sql
+CREATE TABLE parcels (id integer PRIMARY KEY, note text);
+INSERT INTO parcels VALUES (1,'寄出'), (2,'已签收'), (3,'待发货');
+DELETE FROM parcels WHERE id = 2;
+VACUUM parcels;
+INSERT INTO parcels VALUES (4,'已签收');
+SELECT id FROM parcels ORDER BY id;
+```
+
+表文件的大小可能继续增长。能否复用某一页，还取决于这一页的可用空间能否容纳整条新记录。[多连接和重启测试](test-report.md#map-search-checks)
+
 <a id="first-rows-by-id"></a>
 ### 按编号取前几条记录
 
