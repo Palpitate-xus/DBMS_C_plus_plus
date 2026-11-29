@@ -3461,7 +3461,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
        !select->distinctOn.empty() || !select->windowDefs.empty() ||
        !select->locking.empty() || select->withTies)return false;
     bool candidate=false,tableDescriptor=false;
-    bool conditionalSeen = false;
+    bool boundProjectionSeen = false;
     std::function<bool(const Expr*)> ordinary=[&](const Expr* expression) {
         if(!expression)return true;
         if(expression->preparedSubquery || expression->type==ExprType::Subquery)return false;
@@ -3470,6 +3470,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             const auto spelling=call->schema.empty()?call->funcName:call->schema+"."+call->funcName;
             const bool parsedName=CatalogManager::parseQualifiedName(spelling,name,true);
             const bool settingCall = parsedName && isSessionSettingFunction(SQLParser::toLower(name.name));
+            const bool textCall = parsedName && name.name == "text";
             const bool typedArrayCall = parsedName &&
                 (SQLParser::toLower(name.name) == "array_fill" || SQLParser::toLower(name.name) == "array_sort");
             const bool scaleCall=parsedName && (SQLParser::toLower(name.name)=="starts_with" || SQLParser::toLower(name.name)=="ascii" || SQLParser::toLower(name.name)=="chr" || SQLParser::toLower(name.name)=="scale" || SQLParser::toLower(name.name)=="min_scale" || SQLParser::toLower(name.name)=="gcd" || SQLParser::toLower(name.name)=="lcm" || SQLParser::toLower(name.name)=="factorial");
@@ -3477,7 +3478,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             // names and boolean type precede the non-aggregate diagnostic.
             // Do not send it through the legacy name-only signature probe.
             if((call->hasOver || call->setReturning || call->distinct || call->filter ||
-                !call->orderBy.empty()) && !scaleCall && !settingCall && !typedArrayCall)return false;
+                !call->orderBy.empty()) && !scaleCall && !settingCall && !typedArrayCall && !textCall)return false;
             if(parsedName && (name.schema.empty() || name.schema=="pg_catalog")) {
                 // These are the established frontend aggregate/window/SRF
                 // roles, not a second overload or function-validity resolver.
@@ -3495,11 +3496,12 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                 // Route only this finite family through real declaration
                 // binding, including unknown parameters and invalid quoted
                 // case. Folding here admits analysis; it never picks a callee.
-                if (call->schema.empty() && name.name == "coalesce") conditionalSeen = true;
+                if (call->schema.empty() && name.name == "coalesce") boundProjectionSeen = true;
                 if (call->schema.empty() && (name.name == "coalesce" || name.name == "pg_typeof"))
                     candidate = tableDescriptor = true;
                 if (settingCall || typedArrayCall) candidate = true;
                 if (typedArrayCall) tableDescriptor = true;
+                if (textCall) boundProjectionSeen = candidate = tableDescriptor = true;
                 if(parsedName && (SQLParser::toLower(name.name)=="starts_with" || SQLParser::toLower(name.name)=="ascii" || SQLParser::toLower(name.name)=="chr" || SQLParser::toLower(name.name)=="strpos" || SQLParser::toLower(name.name)=="scale" || SQLParser::toLower(name.name)=="min_scale" || SQLParser::toLower(name.name)=="gcd" || SQLParser::toLower(name.name)=="lcm" || SQLParser::toLower(name.name)=="factorial"))candidate=true;
                 // Parse/Describe may bind a genuine quoted SQL callee even
                 // when no stored name exists. Do not apply this new entry to
@@ -3545,7 +3547,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
         if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(expression))return ordinary(unary->operand.get());
         if(const auto* cast=dynamic_cast<const CastExpr*>(expression))return ordinary(cast->operand.get());
         if(const auto* conditional=dynamic_cast<const CaseExpr*>(expression)) {
-            conditionalSeen = true;
+            boundProjectionSeen = true;
             candidate = tableDescriptor = true;
             if(!ordinary(conditional->switchExpr.get()) || !ordinary(conditional->elseExpr.get()))return false;
             for(const auto& arm:conditional->whenClauses)
@@ -3564,12 +3566,12 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
         return true;
     };
     if(!ordinary(select->whereClause.get()))return false;
-    conditionalSeen = false;
+    boundProjectionSeen = false;
     for(const auto& target:select->selectList)if(!ordinary(target.expr.get()))return false;
-    const bool conditionalProjection = conditionalSeen;
-    if (select->fromClause && select->fromClause->type != FromItem::Type::Table && !conditionalProjection)
+    const bool boundProjection = boundProjectionSeen;
+    if (select->fromClause && select->fromClause->type != FromItem::Type::Table && !boundProjection)
         return false;
-    if (!select->fromClause && needsTableDescriptor && !conditionalProjection) return false;
+    if (!select->fromClause && needsTableDescriptor && !boundProjection) return false;
     for(const auto& key:select->orderBy)if(!ordinary(key.expr.get()))return false;
     return needsTableDescriptor?tableDescriptor:candidate;
 }

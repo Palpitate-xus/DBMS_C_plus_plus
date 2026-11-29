@@ -40,7 +40,7 @@ int main() {
     const std::vector<std::tuple<std::string, uint32_t, std::string>> hints = {
         {"", 705, "7"}, {"smallint", 21, "7"}, {"integer[]", 1007, "{1,2}"}
     };
-    for (const auto* name : {"abs", "length", "upper", "lower"})
+    for (const auto* name : {"abs", "length", "upper", "lower", "text"})
         for (const auto& input : inputs)
             for (const auto& [hint, oid, payload] : hints)
                 for (bool isNull : {false, true}) {
@@ -175,5 +175,5 @@ int main() {
     }
     std::cout << "NATIVE_R62_OWNERSHIP_COMPLETE " << controls
               << " FAILURES " << failures << '\n';
-    return controls == 1322 && failures == 0 ? 0 : 1;
+    return controls == 1646 && failures == 0 ? 0 : 1;
 }

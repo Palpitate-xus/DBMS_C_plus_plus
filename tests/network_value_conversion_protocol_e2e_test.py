@@ -233,20 +233,76 @@ def main():
                     payload = bytes([2 if ip.version == 4 else 3, ip.network.prefixlen, 0, len(raw)]) + raw
                 else:
                     payload = address.encode()
-                parse = b"\0SELECT $1::text AS v\0" + struct.pack("!HI", 1, 869)
-                for binary_output in (False,True):
-                    bind = b"\0\0" + struct.pack("!HHHi", 1, int(binary_input), 1, -1 if payload is None else len(payload))
-                    bind += (payload or b"") + struct.pack("!HH", 1, int(binary_output))
-                    sock.sendall(client.typed(b"P",parse) + client.typed(b"B",bind) +
-                                 client.typed(b"D",b"P\0") + client.typed(b"E",b"\0"+struct.pack("!I",0)) + client.typed(b"S"))
-                    frames = client.read_until_ready(sock)
-                    fields = client.row_description_fields(frames) if any(k == b"T" for k,_ in frames) else []
-                    expected = None if ip is None else str(ip).encode()
-                    check(("address parameter as text",address,binary_input,binary_output),
-                          [k for k,_ in frames] == [b"1",b"2",b"T",b"D",b"C",b"Z"] and
-                          fields == [(b"v",0,0,25,-1,-1,int(binary_output))] and
-                          client.data_row_values(frames) == [[expected]] and
-                          frames[-2:] == [(b"C",b"SELECT 1\0"),(b"Z",b"I")], (fields,frames))
+                for expression in (b"$1::text", b"text($1)", b"pg_catalog.text($1)"):
+                    parse = b"\0SELECT " + expression + b" AS v\0" + struct.pack("!HI", 1, 869)
+                    for binary_output in (False,True):
+                        bind = b"\0\0" + struct.pack("!HHHi", 1, int(binary_input), 1, -1 if payload is None else len(payload))
+                        bind += (payload or b"") + struct.pack("!HH", 1, int(binary_output))
+                        sock.sendall(client.typed(b"P",parse) + client.typed(b"B",bind) +
+                                     client.typed(b"D",b"P\0") + client.typed(b"E",b"\0"+struct.pack("!I",0)) + client.typed(b"S"))
+                        frames = client.read_until_ready(sock)
+                        fields = client.row_description_fields(frames) if any(k == b"T" for k,_ in frames) else []
+                        expected = None if ip is None else str(ip).encode()
+                        check(("address parameter as text",expression,address,binary_input,binary_output),
+                              [k for k,_ in frames] == [b"1",b"2",b"T",b"D",b"C",b"Z"] and
+                              fields == [(b"v",0,0,25,-1,-1,int(binary_output))] and
+                              client.data_row_values(frames) == [[expected]] and
+                              frames[-2:] == [(b"C",b"SELECT 1\0"),(b"Z",b"I")], (fields,frames))
+        expect("function spelling preserves the mask and NULL", f"SELECT text(h),pg_catalog.text(n) FROM {addresses} ORDER BY id",
+               [["192.0.2.7/32","192.0.2.0/24"],["::1/128","::1/128"],[None,None]], [25,25])
+        schema = "text_lookup_" + uuid.uuid4().hex[:10]
+        expect("create function namespace", f"CREATE SCHEMA {schema}", [])
+        expect("create address domain", f"CREATE DOMAIN {schema}.host AS inet", [])
+        domain_rows = "domain_rows_" + uuid.uuid4().hex[:10]
+        expect("table with domain and address columns",
+               f"CREATE TEMP TABLE {domain_rows}(id int PRIMARY KEY, d {schema}.host, h inet)", [])
+        expect("stored domain values", f"INSERT INTO {domain_rows} VALUES (1,'::1','192.0.2.7'),(2,NULL,NULL)", [])
+        for arg, label in (("inet","user inet"),(f"{schema}.host","user domain"),("varchar","user varchar")):
+            expect("create " + label, f"CREATE FUNCTION {schema}.text(p {arg}) RETURNS text LANGUAGE SQL "
+                   f"AS $$ SELECT '{label}'::text $$", [])
+        for path, host in ((f"pg_catalog,{schema},public","192.0.2.7/32"),
+                           (f"{schema},pg_catalog,public","user inet")):
+            expect("use function path", "SET search_path TO " + path, [])
+            expect("exact overloads and type conversion priority",
+                   f"SELECT text('192.0.2.7'::inet),text('::1'::{schema}.host),"
+                   "pg_catalog.text('::1'::inet),text('plain'),text('v'::varchar),text(42)",
+                   [[host,"user domain","::1/128","plain","user varchar","42"]], [25]*6)
+            expect("domain column keeps its exact overload",
+                   f"SELECT text(d),text(h) FROM {domain_rows} ORDER BY id",
+                   [["user domain",host],["user domain", None if host == "192.0.2.7/32" else host]], [25,25])
+        expect("a function with a text parameter can have a different return type",
+               f"CREATE FUNCTION {schema}.text(p pg_catalog.text) RETURNS integer LANGUAGE SQL AS $$ SELECT 7 $$", [])
+        expect("an exact text parameter wins, an untyped literal is a conversion",
+               "SELECT text('x'::pg_catalog.text),text('x'),pg_catalog.text('x'::pg_catalog.text)",
+               [["7","x","x"]], [23,25,25])
+        expect("nested text function and explicit ordering",
+               f"SELECT upper(pg_catalog.text(h)) FROM {addresses} ORDER BY pg_catalog.text(h) COLLATE \"C\" NULLS FIRST",
+               [[None],["192.0.2.7/32"],["::1/128"]], [25])
+        expect("scalar text used as an ordered aggregate", "SELECT text(true ORDER BY 1)", [], state="42809")
+        expect("a type that shares the function name",
+               f"CREATE DOMAIN {schema}.text AS pg_catalog.text CHECK (VALUE <> 'blocked')", [])
+        expect("type conversion checks the selected domain",
+               f"SELECT {schema}.text('blocked')", [], state="23514")
+        expect("the domain and the built-in have different identities",
+               f"SELECT pg_typeof({schema}.text('ok'))::oid = '{schema}.text'::regtype::oid,"
+               f"pg_typeof(pg_catalog.text('ok'))::oid = '{schema}.text'::regtype::oid",
+               [["t","f"]], [16,16])
+        number_schema = schema + "_number"
+        expect("create numeric type namespace", f"CREATE SCHEMA {number_schema}", [])
+        expect("a type named text can store integers", f"CREATE DOMAIN {number_schema}.text AS integer", [])
+        sql = f"SELECT {number_schema}.text(7) AS v".encode()
+        for fmt in (0,1):
+            bind = b"\0\0" + struct.pack("!HHHH", 0, 0, 1, fmt)
+            sock.sendall(client.typed(b"P", b"\0" + sql + b"\0\0\0") + client.typed(b"B", bind) +
+                         client.typed(b"D", b"P\0") + client.typed(b"E", b"\0" + struct.pack("!I",0)) + client.typed(b"S"))
+            frames = client.read_until_ready(sock)
+            fields = client.row_description_fields(frames) if any(k == b"T" for k,_ in frames) else []
+            check(("type-name call describes its actual integer payload",fmt),
+                  [k for k,_ in frames] == [b"1",b"2",b"T",b"D",b"C",b"Z"] and
+                  fields == [(b"v",0,0,23,4,-1,fmt)] and
+                  client.data_row_values(frames) == [[struct.pack("!i",7) if fmt else b"7"]] and
+                  frames[-2:] == [(b"C",b"SELECT 1\0"),(b"Z",b"I")], frames)
+        expect("restore search path", "RESET search_path", [])
         print("NETWORK_CONVERSION_COMPLETE",checks,"FAILURES",len(failures),flush=True)
         assert not failures,failures
     finally:

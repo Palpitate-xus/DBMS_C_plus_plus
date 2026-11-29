@@ -14378,6 +14378,11 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         return CatalogManager::parseQualifiedName(definition.typeName, name, true) &&
             name.name == "pg_lsn" && (name.schema.empty() || name.schema == "pg_catalog");
     };
+    const auto catalogText = [](const ColumnDef& definition) {
+        CatalogManager::QualifiedName name;
+        return CatalogManager::parseQualifiedName(definition.typeName, name, true) &&
+            name.schema == "pg_catalog" && name.name == "text";
+    };
     const auto validateFunctionType = [&](const std::string& typeSpec,
                                           bool returnType) {
         if (trim(typeSpec).empty()) return false;
@@ -14388,7 +14393,7 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
             return !definition.isArray &&
                 (!tableFunction || !customFunctionType(definition.typeName).empty());
         }
-        const std::string base = toLower(trim(definition.typeName));
+        const std::string base = catalogText(definition) ? "text" : toLower(trim(definition.typeName));
         const std::string canonical =
             TypeRegistry::instance().normalizeTypeName(base);
         if (!canonical.empty()) {
@@ -14409,7 +14414,7 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         ColumnDef definition = columnDefFromAlterType("value", typeSpec, true);
         // A named type like pg_lsn can be shadowed. Resolve the original
         // declaration through the catalog before choosing a storage spelling.
-        if (logPositionTypeName(definition)) return typeSpec;
+        if (logPositionTypeName(definition) || catalogText(definition)) return typeSpec;
         std::string base = toLower(trim(definition.typeName));
         const std::string canonical =
             TypeRegistry::instance().normalizeTypeName(base);

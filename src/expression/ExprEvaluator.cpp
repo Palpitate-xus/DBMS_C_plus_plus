@@ -226,7 +226,7 @@ static bool isFixedFloat8ScalarName(const std::string& name) {
 }
 
 static bool isCoreOverloadedScalarName(const std::string& name) {
-    return name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || name=="scale" || name=="min_scale" || name=="gcd" || name=="lcm" || name=="factorial";
+    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || name=="scale" || name=="min_scale" || name=="gcd" || name=="lcm" || name=="factorial";
 }
 
 static bool isIntegralRoundingScalarName(const std::string& name) {
@@ -266,7 +266,7 @@ static bool isCollatableExprType(const std::string& typeName) {
     const std::string type = toLower(typeName);
     if (type.size() >= 2 && type.compare(type.size()-2,2,"[]") == 0)
         return isCollatableExprType(type.substr(0,type.size()-2));
-    return type == "text" || type == "unknown" || type == "varchar" ||
+    return type == "text" || type == "pg_catalog.text" || type == "unknown" || type == "varchar" ||
            type == "character varying" || type == "char" ||
            type == "character" || type == "bpchar" || type == "name";
 }
@@ -5864,6 +5864,16 @@ static ExprValue castBoundNetworkCharacter(const ExprValue& value, const Network
     return result;
 }
 
+static ExprValue declaredTextResult(const ExprValue& value, const std::string& input) {
+    ExprValue result("text", "", value.isNull);
+    if (!value.isNull) {
+        if (input == "inet") result = networkCharacterInput(value, false);
+        else result = castToCharacter(value, {CharacterCastKind::Text, false, 0});
+    }
+    result.collation = value.collation;
+    return result;
+}
+
 static ExprValue castPgLsn(const ExprValue& value, const std::string& sourceType) {
     pg_lsn_cast_detail::validate(sourceType, "pg_lsn");
     if (value.isNull) return ExprValue("pg_lsn", "", true);
@@ -7455,6 +7465,8 @@ struct SqlVersionFunction {
     }
 };
 struct ResolvedScalarFunction {
+    bool typeCoercion = false;
+    std::string literalBaseInput;
     bool found = false;
     bool stored = false;
     bool polymorphic = false;
@@ -7469,6 +7481,10 @@ struct ResolvedScalarFunction {
     // the actual typed cells arrive. Opaque callbacks keep their own rules.
     std::vector<std::string> deferredStoredPath;
     ScalarFunction deferredCatalogCallback;
+
+    bool catalogText() const {
+        return found && !stored && name == "text" && inputs.size() == 1;
+    }
 
     bool takesBuiltinWalPosition(size_t index) const {
         return inputs[index] == "pg_lsn" && (!stored ||
@@ -7489,6 +7505,12 @@ struct ScalarSignature {
 // ordinary function-local static destructors have run. Argument-dependent
 // array-search signatures remain local to each resolution below.
 const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
+    if (name == "text") {
+        static const auto* const signatures = new const std::vector<ScalarSignature>{
+            {{"inet"}, "pg_catalog.text"}, {{"boolean"}, "pg_catalog.text"}, {{"bpchar"}, "pg_catalog.text"},
+            {{"name"}, "pg_catalog.text"}, {{"\"char\""}, "pg_catalog.text"}, {{"xml"}, "pg_catalog.text"}};
+        return *signatures;
+    }
     if (isWalPositionFunction(name)) {
         static const auto* const signatures = new const std::vector<ScalarSignature>{{{}, "pg_catalog.pg_lsn"}};
         return *signatures;
@@ -7612,6 +7634,7 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
 }
 
 std::string scalarSignatureInputType(const std::string& type) {
+    if (type == "pg_catalog.text") return "text";
     const auto canonical=common_type_detail::canonical(type);
     // Native factories keep their raw-byte storage codecs. They share
     // BYTEA's overload identity, not its encoded textual datum format.
@@ -7725,6 +7748,72 @@ std::string scalarArgumentType(const Expr* argument, const std::string& database
     return scalarSignatureInputType(ExprHelper::inferParsedInputType(argument, {}, database, engine, &evaluator));
 }
 
+// A one-argument type name is considered after exact routines and before
+// implicit overloads. The lookup uses the routine path, which excludes
+// implicit temporary schemas. Function-based casts still need a real routine.
+bool functionCastToString(Oid source, Oid target) {
+    // Function-based edges touching the string category in PG 18 pg_cast.
+    // A binary or I/O cast may use function notation directly. These edges
+    // instead require selection of an actual routine of the requested name.
+    if (source == 25 || source == 1043)
+        return target == 2205 || target == 18 || target == 19 || target == 142;
+    if (source == 1042)
+        return target == 25 || target == 1043 || target == 18 || target == 19 || target == 142;
+    if (source == 18 || source == 19 || source == 650 || source == 869 || source == 16)
+        return target == 25 || target == 1042 || target == 1043;
+    return false;
+}
+
+std::string functionalTextTarget(const std::string& base, const Expr* argument,
+                                 const std::vector<std::string>& path, StorageEngine& engine,
+                                 const std::string& database, std::string& literalBaseInput) {
+    if (path.empty()) return {};
+    const auto sourceOid = mapBuiltinTypeNameToOid(base);
+    if (path.front() == "pg_catalog" && (sourceOid || base == "unknown"))
+        return sourceOid == 2249 || functionCastToString(sourceOid, 25) ? std::string{} : "pg_catalog.text";
+
+    const auto catalog = regtype_detail::metadata(engine, database);
+    const DeclaredTypeNamespace namespaces{path, {}};
+    DeclaredTypeBinding target;
+    try {
+        target = resolveDeclaredTypeName("text", &catalog, currentSession(), &namespaces);
+    } catch (const DbError& error) {
+        if (error.sqlState() == "42704") return {};
+        throw;
+    }
+    const auto row = [&](Oid oid) -> const PgTypeRow* {
+        for (const auto& type : catalog.types) if (type.oid == oid) return &type;
+        return nullptr;
+    };
+    const auto* type = row(target.typeOid);
+    if (!type || !type->typisdefined || type->typrelid) return {};
+    const auto declaration = type->oid == 25 ? std::string("pg_catalog.text") : target.typeName;
+    while (type && type->typtype == 'd') type = row(type->typbasetype);
+    if (!type) return {};
+    if (base == "unknown") {
+        const auto* literal = dynamic_cast<const LiteralExpr*>(argument);
+        if (!literal || literal->preparedSubquery)
+            return type->typcategory == 'S' ? declaration : std::string{};
+        // Analyze literal input with the base codec. The domain CHECK belongs
+        // to execution, including when the domain itself is named text.
+        for (const auto& ns : catalog.namespaces) if (ns.oid == type->typnamespace) {
+            literalBaseInput = quotedTypeIdentifier(ns.nspname) + "." + quotedTypeIdentifier(type->typname);
+            break;
+        }
+        return declaration;
+    }
+    const auto* source = row(sourceOid ? sourceOid : resolveDeclaredTypeName(base, &catalog, currentSession()).typeOid);
+    if (!source) return {};
+    if (source->oid == type->oid || compound_value_detail::binaryBuiltinArrayElementCast(source->oid, type->oid))
+        return declaration;
+    if (source->oid == 2249 || source->typrelid || source->typcategory == 'C') return {};
+    if ((source->typcategory == 'S' || type->typcategory == 'S') &&
+        !functionCastToString(source->oid, type->oid)) return declaration;
+    if ((source->oid == 114 && type->oid == 3802) || (source->oid == 3802 && type->oid == 114))
+        return declaration;
+    return {};
+}
+
 ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     const std::vector<std::string>& inputs,const FunctionCallExpr* call,
     const std::vector<std::string>& path,StorageEngine* engine,const std::string& database,
@@ -7788,7 +7877,21 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.clear();
         candidates.push_back(std::move(selected));
     } else {
+        if (name == "text" && inputs.size() == 1 && call->namedArgs.empty()) {
+            ResolvedScalarFunction cast;
+            const auto target = functionalTextTarget(baseType(inputs.front()), call->args.front().get(),
+                path, *engine, database, cast.literalBaseInput);
+            if (!target.empty()) {
+                cast.found = cast.typeCoercion = true;
+                cast.name = name;
+                cast.schema = "pg_catalog";
+                cast.inputs = {target};
+                cast.output = target;
+                candidates = {std::move(cast)};
+            }
+        }
         candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+            if (candidate.typeCoercion) return false;
             for (size_t i = 0; i < inputs.size(); ++i) {
                 if (common_type_detail::implicit(inputs[i], candidate.inputs[i])) continue;
                 if (i == 0 && candidate.polymorphic && inputs[i] == "text" &&
@@ -7874,7 +7977,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[](const auto& candidate){return candidate.polymorphic;}),candidates.end());
     if(candidates.size()>1)throw DbError("42725","function "+name+" is not unique");
     if(candidates.empty())return {};
-    if((name=="scale" || name=="min_scale" || name=="gcd" || name=="lcm" || name=="factorial" ||
+    if((name=="text" || name=="scale" || name=="min_scale" || name=="gcd" || name=="lcm" || name=="factorial" ||
         name=="format_type" || name=="pg_get_expr" || name=="pg_get_constraintdef" || name=="pg_get_indexdef" ||
         name=="obj_description" || name=="col_description" || name=="array_fill" || name=="array_sort" ||
         isSessionSettingFunction(name) || isWalPositionFunction(name) || name=="pg_wal_lsn_diff") && !candidates.front().stored &&
@@ -7913,7 +8016,10 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
             (void)castPgLsn(value, ExprHelper::canonicalResultTypeName(value.typeName));
             continue;
         }
-        CastExpr conversion;conversion.typeName=baseType(selected.inputs[i]);conversion.implicit=true;
+        if (selected.typeCoercion && selected.literalBaseInput.empty()) continue;
+        CastExpr conversion;
+        conversion.typeName = selected.typeCoercion ? selected.literalBaseInput : baseType(selected.inputs[i]);
+        conversion.implicit = !selected.typeCoercion;
         conversion.operand=std::make_unique<LiteralExpr>(*literal);
         pure.bindScalarFunctions(&conversion,engine);
         (void)pure.eval(&conversion,RowContext{});
@@ -7976,6 +8082,11 @@ struct BoundScalarRoutine {
     ResolvedScalarFunction resolved;
     const FunctionCallExpr* site;
 
+    ExprValue textResult(ExprValue value) const {
+        if (resolved.typeCoercion) return value;
+        return declaredTextResult(value, resolved.inputs.front());
+    }
+
     ExprValue invoke(const ResolvedScalarFunction& selected, const std::vector<ExprValue>& args) const {
         std::vector<std::string> values;
         std::vector<bool> nulls;
@@ -7993,6 +8104,8 @@ struct BoundScalarRoutine {
     ExprValue operator()(const std::vector<ExprValue>& args) const {
         // The bound call evaluates its inserted coercions before invoking us.
         // Storage cells may carry a base codec name even for a domain column.
+        if (resolved.catalogText() && args.size() == 1)
+            return textResult(args.front());
         if (resolved.stored && resolved.deferredStoredPath.empty() && args.size() == resolved.inputs.size())
             return invoke(resolved, args);
         std::vector<std::string> inputs;
@@ -8366,7 +8479,7 @@ std::string ExprEvaluator::scalarFunctionResultType(const FunctionCallExpr* call
         if(callback->second.target<DeclaredJsonArrayLengthScalarFunction>())return "integer";
         if(callback->second.target<DeclaredTsVectorScalarFunction>())return "tsvector";
         if (const auto* bound = callback->second.target<BoundScalarRoutine>())
-            return outputDeclaration(bound->resolved.routine);
+            return bound->resolved.catalogText() ? bound->resolved.output : outputDeclaration(bound->resolved.routine);
     }
     return {};
 }
@@ -8440,6 +8553,8 @@ std::string ExprEvaluator::scalarFunctionIdentity(const FunctionCallExpr* call,
     key += field(std::to_string(reinterpret_cast<uintptr_t>(engine)));
     key += field(database) + field(resolved.schema) + field(resolved.name);
     key += field(std::to_string(call->args.size())) + field(std::to_string(call->namedArgs.size()));
+    if (resolved.catalogText())
+        key += field(resolved.typeCoercion ? "cast" : "function") + field(resolved.inputs.front());
     if (resolved.stored) {
         for (const auto& type : resolved.routine.paramTypes)
             key += field(ExprHelper::canonicalResultTypeName(type));
@@ -8504,6 +8619,9 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
             for(size_t i=0;i<resolved.inputs.size();++i) {
                 const auto input=scalarArgumentType(function->args[i].get(), currentDB_, engine, *this);
                 if(input==resolved.inputs[i])continue;
+                // CIDR and domains over these address types retain every bit
+                // needed by network_show. Avoid a second parse and render.
+                if (resolved.catalogText() && !resolved.typeCoercion && resolved.inputs[i] == "inet") continue;
                 auto target = resolved.inputs[i];
                 if (resolved.takesBuiltinWalPosition(i)) {
                     if (auto* literal = dynamic_cast<LiteralExpr*>(function->args[i].get());
@@ -8517,17 +8635,17 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
                     }
                     target = "pg_catalog.pg_lsn";
                 }
-                auto cast=std::make_unique<CastExpr>();cast->typeName=std::move(target);cast->implicit=true;
+                auto cast=std::make_unique<CastExpr>();cast->typeName=std::move(target);cast->implicit=!resolved.typeCoercion;
                 cast->operand=std::move(function->args[i]);function->args[i]=std::move(cast);
             }
-            if (resolved.stored) {
+            if (resolved.stored || resolved.catalogText()) {
                 if (function->hasOver || function->distinct || function->filter ||
                     !function->orderBy.empty())
                     throw DbError("42809", "scalar routine used as an aggregate or window function");
                 std::string key = "__dbms_bound_routine_" + std::to_string(functionRegistry().size());
                 while (hasFunction(key)) key += '_';
                 registerFunction(key, BoundScalarRoutine{engine, currentDB_, resolved,function},
-                                 resolved.routine.provolatile);
+                                 resolved.stored ? resolved.routine.provolatile : volatility("text"));
                 function->funcName = key;
             } else if(!function->setReturning && !betweenSyntax(*function)) {
                 function->funcName = resolved.name;
@@ -8691,6 +8809,11 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
     if(e->setReturning)throw DbError("0A000","set-returning routine requires its query-host receiver");
     std::string name = toLower(e->funcName);
     const auto callback=functionRegistry().find(name);
+    if (callback != functionRegistry().end() && !name.empty() && name.front() == '_') {
+        const auto* bound = callback->second.target<BoundScalarRoutine>();
+        if (bound && bound->site == e && bound->resolved.catalogText() && e->args.size() == 1)
+            return bound->textResult(eval(e->args.front().get(), ctx));
+    }
     if (namespaceColumnReader_ && name == "pg_is_other_temp_schema" &&
         callback != functionRegistry().end() && callback->second.target<SqlTemporarySchemaFunction>() &&
         e->resolvedResultType == "boolean" && e->args.size() == 1 && e->namedArgs.empty() &&
@@ -8993,6 +9116,8 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         // genuine catalog callback reaches this coercion boundary.
         const auto resolved=resolveTypedScalar(name,inputs,e,{"pg_catalog"},owner,currentDB_,sortOrder);
         if(!resolved.found)throw DbError("42883","function does not exist: "+name);
+        if (resolved.typeCoercion)
+            return evalCast(argumentAt(0), ctx, args.front(), resolved.output);
         for(size_t i=0;i<args.size();++i) {
             const auto source = scalarSignatureInputType(args[i].typeName);
             if(source==resolved.inputs[i]) continue;
@@ -12313,6 +12438,10 @@ void ExprEvaluator::registerStatelessBuiltins() {
         const double value = std::fabs(scalarDoubleArgument(a[0]));
         return ExprValue(
             "double precision", formatFloatingCastValue(value), false);
+    };
+    functions_["text"] = [](const std::vector<ExprValue>& args) {
+        if (args.size() != 1) throw DbError("42883", "text requires one argument");
+        return declaredTextResult(args.front(), common_type_detail::canonical(args.front().typeName));
     };
     functions_["scale"] = [](const std::vector<ExprValue>& args) {
         if (args.size() != 1)
@@ -16049,6 +16178,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
 
     // Volatility metadata for builtins (safe default is 'v' set by registerFunction).
     volatility_["abs"] = 'i';
+    volatility_["text"] = 'i';
     volatility_["scale"] = 'i';
     volatility_["min_scale"] = 'i';
     volatility_["gcd"] = 'i';

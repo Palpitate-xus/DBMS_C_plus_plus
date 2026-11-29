@@ -23403,6 +23403,11 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
         }
         if(const auto* call=dynamic_cast<const dbms::FunctionCallExpr*>(value)) {
             if(call->sqlValue!=dbms::FunctionCallExpr::SqlValue::None)return true;
+            // The argument declaration and search_path decide between text(value)
+            // as a cast, a catalog function or an exact user-defined overload.
+            dbms::CatalogManager::QualifiedName conversionName;
+            if (dbms::CatalogManager::parseQualifiedName(call->funcName, conversionName, true) &&
+                conversionName.name == "text") return true;
             if (call->schema.empty() && (dbms::SQLParser::toLower(call->funcName) == "coalesce" ||
                 dbms::SQLParser::toLower(call->funcName) == "pg_typeof")) return true;
             // Structured aggregate keys cannot fall through a text adapter
