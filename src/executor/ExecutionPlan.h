@@ -336,7 +336,7 @@ private:
                            std::vector<bool>& nulls, bool& decoded);
     bool nextRow(std::string& raw, const TableSchema* projection,
                  const std::set<std::string>* selected,
-                 std::vector<std::string>* cells, std::vector<bool>* nulls);
+                 std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly = false);
     StorageEngine* engine_;
     std::string dbname_;
     std::string tablename_;

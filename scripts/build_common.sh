@@ -409,6 +409,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/enum_result_descriptor_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/values_count_expression_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/global_count_expression_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/stored_column_count_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/query_root_fetch_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/global_count_binding_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/prepared_window_host_protocol_e2e_test.py)

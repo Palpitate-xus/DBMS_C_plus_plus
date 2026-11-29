@@ -2991,6 +2991,8 @@ struct StoredPredicate {
     StoredComparison comparison = StoredComparison::Equal;
     std::variant<std::string, int64_t, IntegerInterval, StorageEngine::IntegerPartitionFilter> constant;
     std::optional<StoredIntegerField> integer = std::nullopt;
+
+    bool readsOnlyNullness() const { return input == Input::IsNull || input == Input::IsNotNull; }
 };
 
 using StoredPredicates = std::vector<StoredPredicate>;
@@ -3008,7 +3010,7 @@ static bool storedPredicateSchemaMatches(const StoredPredicates& predicates, con
         if (predicate.column >= schema.len()) return false;
         const auto& column = schema.cols[predicate.column];
         return column.dataName == predicate.name && column.dataType == predicate.type &&
-            !compositeEqualityType(column).empty() &&
+            column.generatedKind != 'v' && (predicate.readsOnlyNullness() || !compositeEqualityType(column).empty()) &&
             (!predicate.integer || storedIntegerField(schema, predicate.column) == predicate.integer);
     });
 }
@@ -4067,18 +4069,26 @@ static std::optional<QueryColumnBinding> preparedDirectOrderColumn(
 static std::optional<QueryColumnBinding> directPageOrder(
     const PreparedQuery& query, const SelectStmt& select, bool allowTies = false);
 
-static const ColumnRefExpr* boundStoredPredicateColumn(const Expr* expression,
-        const TableSchema& schema, size_t source) {
+static const ColumnRefExpr* boundStoredColumn(const Expr* expression, const TableSchema& schema, size_t source) {
     const auto* column = dynamic_cast<const ColumnRefExpr*>(expression);
     if (!column || column->preparedSubquery || column->generatedRead || !column->binding) return nullptr;
     const auto& binding = *column->binding;
-    const auto& declaration = binding.typeMetadata;
     if (binding.scopeDepth || binding.mergedUsing || binding.sourceOrdinal != source ||
-        binding.columnOrdinal >= schema.len() || !declaration || declaration->kind != DatumKind::Scalar ||
-        declaration->actualOid != declaration->codecOid || declaration->enumType) return nullptr;
+        binding.columnOrdinal >= schema.len()) return nullptr;
     const auto& field = schema.cols[binding.columnOrdinal];
-    if (field.dataName != column->column || compositeEqualityType(field).empty() ||
-        ExprHelper::canonicalResultTypeName(field.dataType) !=
+    return field.dataName == column->column && field.generatedKind != 'v' ? column : nullptr;
+}
+
+static const ColumnRefExpr* boundStoredPredicateColumn(const Expr* expression,
+        const TableSchema& schema, size_t source) {
+    const auto* column = boundStoredColumn(expression, schema, source);
+    if (!column) return nullptr;
+    const auto& binding = *column->binding;
+    const auto& declaration = binding.typeMetadata;
+    const auto& field = schema.cols[binding.columnOrdinal];
+    if (!declaration || declaration->kind != DatumKind::Scalar ||
+        declaration->actualOid != declaration->codecOid || declaration->enumType ||
+        compositeEqualityType(field).empty() || ExprHelper::canonicalResultTypeName(field.dataType) !=
             ExprHelper::canonicalResultTypeName(binding.declaredType)) return nullptr;
     return column;
 }
@@ -4179,7 +4189,8 @@ static std::optional<StoredPredicate> bindIntegerDisjunction(const BinaryOpExpr&
 // Keep the ordinary WHERE above the source for expressions and fallback.
 static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine* engine,
         const std::string& database, const TableSchema& schema, size_t source,
-        const std::vector<const Expr*>& residual, const PreparedQuery* query = nullptr) {
+        const std::vector<const Expr*>& residual, const PreparedQuery* query = nullptr,
+        bool allowPhysicalNullChecks = false) {
     using Input = StoredPredicate::Input;
     StoredPredicates filter;
     if (residual.empty()) return filter;
@@ -4247,6 +4258,13 @@ static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine* engin
         if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(clause)) {
             if (unary->op != "IS NULL" && unary->op != "IS NOT NULL") return {};
             const auto* column = localColumn(unary->operand.get());
+            if (!column && allowPhysicalNullChecks) {
+                const auto* field = boundStoredColumn(unary->operand.get(), schema, source);
+                // For row-valued IS NULL, PostgreSQL also inspects the fields.
+                if (field && field->binding->typeMetadata &&
+                    field->binding->typeMetadata->kind != DatumKind::Record)
+                    column = field;
+            }
             if (!column) column = boundStoredIntegerIdentity(unary->operand.get(), schema, source);
             if (!column) return {};
             filter.push_back(predicateFor(*column, unary->op == "IS NULL" ? Input::IsNull : Input::IsNotNull));
@@ -4321,7 +4339,7 @@ static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine* engin
 
 static std::optional<StoredPredicates> bindStoredWhere(StorageEngine& engine, const std::string& database,
         const TableSchema& schema, size_t source, const Expr* expression,
-        const PreparedQuery* query = nullptr) {
+        const PreparedQuery* query = nullptr, bool allowPhysicalNullChecks = false) {
     if (!expression) return StoredPredicates{};
     std::vector<const Expr*> terms{expression}, clauses;
     while (!terms.empty()) {
@@ -4335,7 +4353,7 @@ static std::optional<StoredPredicates> bindStoredWhere(StorageEngine& engine, co
         terms.push_back(binary->right.get());
         terms.push_back(binary->left.get());
     }
-    return bindStoredPredicates(&engine, database, schema, source, clauses, query);
+    return bindStoredPredicates(&engine, database, schema, source, clauses, query, allowPhysicalNullChecks);
 }
 
 class StoredFilterScanOp final : public Operator {
@@ -5689,10 +5707,10 @@ bool QueryPlanner::supportsStoredCountSelect(const SelectStmt& select) {
 
 static std::optional<StoredPredicates> bindStoredCountFilter(StorageEngine& engine,
         const std::string& database, const TableSchema& schema, size_t source, const FunctionCallExpr& call) {
-    auto filter = bindStoredWhere(engine, database, schema, source, call.filter.get());
+    auto filter = bindStoredWhere(engine, database, schema, source, call.filter.get(), nullptr, true);
     if (!filter) return {};
     if (const auto* column = dynamic_cast<const ColumnRefExpr*>(call.args.front().get())) {
-        if (!boundStoredPredicateColumn(column, schema, source)) return {};
+        if (!boundStoredColumn(column, schema, source)) return {};
         const auto ordinal = column->binding->columnOrdinal;
         filter->push_back({ordinal, column->column, schema.cols[ordinal].dataType,
             StoredPredicate::Input::IsNotNull, StoredComparison::Equal, {}});
@@ -5700,11 +5718,16 @@ static std::optional<StoredPredicates> bindStoredCountFilter(StorageEngine& engi
     return filter;
 }
 
+static bool supportsStoredCountHeap(const TableSchema& schema) {
+    return schema.physicalRelationId && schema.formatVersion == DATA_FILE_FORMAT_VERSION &&
+        schema.partitionType == TableSchema::PartitionType::None &&
+        !schema.rowLevelSecurity && !schema.forceRowLevelSecurity;
+}
+
 bool QueryPlanner::usesStoredCountSource(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal) {
-    if (!supportsStoredCountSelect(select) || !schema.physicalRelationId ||
-        !supportsStoredHeapPredicate(schema) || schema.rowLevelSecurity || schema.forceRowLevelSecurity ||
-        !bindStoredWhere(engine, database, schema, sourceOrdinal, select.whereClause.get())) return false;
+    if (!supportsStoredCountSelect(select) || !supportsStoredCountHeap(schema) ||
+        !bindStoredWhere(engine, database, schema, sourceOrdinal, select.whereClause.get(), nullptr, true)) return false;
     ExprEvaluator evaluator;
     evaluator.setCurrentDB(database);
     return std::all_of(select.selectList.begin(), select.selectList.end(), [&](const auto& item) {
@@ -5720,6 +5743,7 @@ class PreparedStoredCountOp final : public Operator {
     std::shared_ptr<PreparedSelectState> state_;
     StoredPredicates where_;
     std::vector<StoredPredicates> filters_;
+    bool nullChecksOnly_;
     std::vector<bool> impossibleFilters_;
     RowContext result_;
     bool opened_ = false, stored_ = false, emitted_ = false, emptyInput_ = false;
@@ -5729,7 +5753,13 @@ public:
                           std::shared_ptr<PreparedSelectState> state, StoredPredicates where,
                           std::vector<StoredPredicates> filters)
         : fallback_(std::move(fallback)), scan_(scan), state_(std::move(state)),
-          where_(std::move(where)), filters_(std::move(filters)) {}
+          where_(std::move(where)), filters_(std::move(filters)) {
+        const auto onlyNullChecks = [](const StoredPredicates& predicates) {
+            return std::all_of(predicates.begin(), predicates.end(),
+                [](const StoredPredicate& predicate) { return predicate.readsOnlyNullness(); });
+        };
+        nullChecksOnly_ = onlyNullChecks(where_) && std::all_of(filters_.begin(), filters_.end(), onlyNullChecks);
+    }
 
     ~PreparedStoredCountOp() override { try { close(); } catch (...) {} }
 
@@ -5742,7 +5772,7 @@ public:
         if (!fallback_->open()) return propagateChildError(fallback_.get(), "count input failed");
         const auto& schema = scan_->tbl_;
         stored_ = scan_->cursor_ && schema.physicalRelationId == state_->schema.physicalRelationId &&
-            supportsStoredHeapPredicate(schema) && storedPredicateSchemaMatches(where_, schema) &&
+            supportsStoredCountHeap(schema) && storedPredicateSchemaMatches(where_, schema) &&
             std::all_of(filters_.begin(), filters_.end(), [&](const auto& filter) {
                 return storedPredicateSchemaMatches(filter, schema);
             });
@@ -5770,7 +5800,7 @@ public:
             std::vector<int64_t> counts(filters_.size(), 0);
             std::string row;
             const auto& schema = scan_->tbl_;
-            while (!emptyInput_ && scan_->next(row)) {
+            while (!emptyInput_ && scan_->nextRow(row, nullptr, nullptr, nullptr, nullptr, nullChecksOnly_)) {
                 checkForQueryInterrupt();
                 const auto& bitmap = scan_->lastNulls_;
                 const auto match = [&](const StoredPredicates& predicates) -> std::optional<bool> {
@@ -7510,8 +7540,8 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     TableScanOp* countScan = nullptr;
     StoredPredicates countWhere;
     std::vector<StoredPredicates> countFilters;
-    if (sourceSchema.physicalRelationId && state->aggregates.size() == select->selectList.size() &&
-        supportsStoredCountSelect(*select) && supportsStoredHeapPredicate(sourceSchema)) {
+    if (state->aggregates.size() == select->selectList.size() &&
+        supportsStoredCountSelect(*select) && supportsStoredCountHeap(sourceSchema)) {
         // If a key range is too broad, its heap fallback still has the
         // ordinary count cursor. An accepted index page never opens that cursor.
         auto* countInput = source.get();
@@ -7520,8 +7550,12 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(countInput)) {
             countScan = filtered->tableScan();
             countWhere = filtered->predicates();
-        } else if (!select->whereClause && typeid(*countInput) == typeid(TableScanOp)) {
-            countScan = static_cast<TableScanOp*>(countInput);
+        } else if (typeid(*countInput) == typeid(TableScanOp)) {
+            if (auto where = bindStoredWhere(*engine, dbname, sourceSchema, state->sourceOrdinal,
+                                             select->whereClause.get(), nullptr, true)) {
+                countWhere = std::move(*where);
+                countScan = static_cast<TableScanOp*>(countInput);
+            }
         }
         if (countScan) {
             const auto origin = countScan->scanOrigin();
@@ -9162,7 +9196,7 @@ bool TableScanOp::nextForProjection(std::string& raw, const TableSchema& schema,
 
 bool TableScanOp::nextRow(std::string& outRow, const TableSchema* projection,
                           const std::set<std::string>* selected,
-                          std::vector<std::string>* cells, std::vector<bool>* nulls) {
+                          std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly) {
     NextInstrument rtInstr_(this);  // EXPLAIN ANALYZE per-node stats
     if (cursor_) {
         HeapScanRow row;
@@ -9176,7 +9210,7 @@ bool TableScanOp::nextRow(std::string& outRow, const TableSchema* projection,
         lastRid_ = row.rid; lastNulls_ = std::move(row.nulls);
         StorageEngine::bindNullRow(engine_, dbname_, tablename_, lastRid_, tbl_.len());
         bool ok = true;
-        if (readVisibleRowsOnly_) {
+        if (readVisibleRowsOnly_ || (nullChecksOnly && lastNulls_.size() == tbl_.len())) {
             outRow.clear();
         } else if (projection) {
             ok = detail::decodeStoredRowProjection(*engine_, dbname_, row.data,
