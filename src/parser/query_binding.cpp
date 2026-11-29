@@ -166,6 +166,67 @@ void validateBitCastTypes(const std::string& source, const std::string& target) 
     (void)evaluator.eval(&typeCheck,context);
 }
 
+// Same-type pg_catalog operator signatures and B-tree strategies in PostgreSQL 18.
+// Polymorphic operands use their bound declaration. A domain inherits its base.
+// A default B-tree family supplies <, <=, =, <>, >= and >. Only < and >
+// select an ordering strategy. Additional same-type operators can exist
+// without being valid sort operators (for example integer addition).
+struct SortOperatorSignature { bool defaultBtreeOrder; std::string_view nonOrdering; };
+
+static const SortOperatorSignature* builtinSortOperators(std::string_view family) {
+    static const std::map<std::string_view, SortOperatorSignature> signatures = {
+        {"\"char\"", {true, ""}},
+        {"aclitem", {false, " = "}},
+        {"anyarray", {true, " && <@ @> || "}},
+        {"anyenum", {true, ""}},
+        {"anyrange", {true, " && &< &> * + - -|- << <@ >> @> "}},
+        {"bigint", {true, " # % & * + - / | "}},
+        {"bit", {true, " # & | "}},
+        {"boolean", {true, ""}},
+        {"box", {false, " # && &< &<| &> < <-> << <<| <= <@ <^ = > >= >> >^ ?# @> |&> |>> ~= "}},
+        {"bytea", {true, " !~~ || ~~ "}},
+        {"character", {true, " ~<=~ ~>=~ "}},
+        {"cid", {false, " = "}},
+        {"circle", {false, " && &< &<| &> < <-> << <<| <= <> <@ = > >= >> @> |&> |>> ~= "}},
+        {"date", {true, " - "}},
+        {"double precision", {true, " * + - / ^ "}},
+        {"inet", {true, " & && - << <<= >> >>= | "}},
+        {"integer", {true, " # % & * + - / << >> | "}},
+        {"interval", {true, " + - "}},
+        {"jsonb", {true, " <@ @> || "}},
+        {"line", {false, " # <-> = ?# ?-| ?|| "}},
+        {"lseg", {false, " # ## < <-> <= <> = > >= ?# ?-| ?|| "}},
+        {"macaddr", {true, " & | "}},
+        {"macaddr8", {true, " & | "}},
+        {"money", {true, " + - / "}},
+        {"name", {true, ""}},
+        {"numeric", {true, " % * + - / ^ "}},
+        {"oid", {true, ""}},
+        {"oidvector", {true, ""}},
+        {"path", {false, " + < <-> <= = > >= ?# "}},
+        {"pg_lsn", {true, " - "}},
+        {"point", {false, " * + - / <-> << <<| <> <^ >> >^ ?- ?| |>> ~= "}},
+        {"polygon", {false, " && &< &<| &> <-> << <<| <@ >> @> |&> |>> ~= "}},
+        {"real", {true, " * + - / "}},
+        {"record", {true, " *<= *<> *= *>= "}},
+        {"smallint", {true, " # % & * + - / | "}},
+        {"text", {true, " !~ !~* !~~ !~~* @@ ^@ || ~ ~* ~<=~ ~>=~ ~~ ~~* "}},
+        {"tid", {true, ""}},
+        {"time", {true, " - "}},
+        {"timestamp", {true, " - "}},
+        {"timestamptz", {true, " - "}},
+        {"timetz", {true, ""}},
+        {"tsquery", {true, " && <-> <@ @> || "}},
+        {"tsvector", {true, " || "}},
+        {"uuid", {true, ""}},
+        {"varbit", {true, " || "}},
+        {"xid", {false, " <> = "}},
+        {"xid8", {true, ""}},
+    };
+    const auto rule = signatures.find(family);
+    return rule == signatures.end() ? nullptr : &rule->second;
+}
+
 class Binder {
 public:
     PreparedQuery result;
@@ -779,6 +840,55 @@ public:
             coerceCaseInput(right,rightType,binding->rightType);
         }
         return binding;
+    }
+    void bindSortOperator(SelectStmt::OrderByElem& key, const std::string& type, uint32_t oid,
+                          DatumTypePtr declared) const {
+        key.enumComparison = enumSortComparison(type, oid);
+        if (key.usingOp.empty()) return;
+        const auto& op = key.usingOp;
+        const auto dot = op.rfind('.');
+        if (dot != std::string::npos) {
+            const auto schema = op.substr(0, dot);
+            if (metadata.schemaExists && !metadata.schemaExists(schema))
+                throw DbError("3F000", "schema does not exist: " + schema);
+            throw DbError("42883", "operator does not exist: " + type + " " + op + " " + type);
+        }
+        const auto base = metadata.baseType ? metadata.baseType(type, oid) : type;
+        auto family = ExprHelper::canonicalResultTypeName(base);
+        if (!declared && metadata.datumType) declared = metadata.datumType(type, oid);
+        if (key.enumComparison) {
+            // anyenum requires an enum declaration for USING. A domain over it
+            // has default sort support, but cannot supply two anyenum operands.
+            const auto actual = declared ? declared->actualOid : oid;
+            if (actual && actual != key.enumComparison->enumTypeOid)
+                throw DbError("42883", "operator does not exist: " + type + " " + op + " " + type);
+            family = "anyenum";
+        } else if ((declared && declared->kind == DatumKind::Array) || common_type_detail::array(family)) {
+            family = "anyarray";
+        } else if (declared && declared->kind == DatumKind::Record) {
+            family = "record";
+        } else if (family == "unknown" || family == "character varying") {
+            family = "text";
+        } else if (family == "cidr") {
+            family = "inet";
+        } else if (const auto* entry = TypeRegistry::instance().findType(family)) {
+            if (entry->category == TypeCategory::Range) family = "anyrange";
+            if (entry->category == TypeCategory::ObjectReference) family = "oid";
+        }
+        if (const auto* rule = builtinSortOperators(family)) {
+            if (rule->defaultBtreeOrder && (op == "<" || op == ">")) return;
+            if ((family == "text" || family == "character") && (op == "~<~" || op == "~>~")) {
+                key.patternOrder = family == "character" ? SelectStmt::PatternOrder::BlankPadded : SelectStmt::PatternOrder::Text;
+                return;
+            }
+            if (family == "record" && (op == "*<" || op == "*>"))
+                throw DbError("0A000", "record image ordering is not supported");
+            const auto normalized = op == "!=" ? "<>" : op;
+            if ((rule->defaultBtreeOrder && (normalized == "=" || normalized == "<>" || normalized == "<=" || normalized == ">=")) ||
+                rule->nonOrdering.find(" " + normalized + " ") != std::string_view::npos)
+                throw DbError("42809", "operator is not a valid ordering operator: " + op);
+        }
+        throw DbError("42883", "operator does not exist: " + type + " " + op + " " + type);
     }
     std::optional<QueryComparisonBinding> enumSortComparison(const std::string& spelling,uint32_t typeOid) const {
         const auto type=metadata.enumType?metadata.enumType(spelling,typeOid):std::nullopt;
@@ -2994,7 +3104,7 @@ public:
             keys.push_back(ordinal);
             // The common output owns enum identity, including a genuine
             // catalog OID. No branch datum or namespace guess prepares it.
-            order.enumComparison=enumSortComparison(output[ordinal].type,output[ordinal].typeOid);
+            bindSortOperator(order, output[ordinal].type, output[ordinal].typeOid, output[ordinal].typeMetadata);
         }
         // Global set counts have their own empty current-query namespace.
         // The temporary ORDER output namespace and either branch FROM are
@@ -3238,16 +3348,22 @@ public:
                         [](unsigned char c){return c>='0' && c<='9';})) {
                         size_t ordinal=0;
                         for(char c:literal->value){if(ordinal>columns.size())break;ordinal=ordinal*10+size_t(c-'0');}
-                        if(valuesOrder && (!ordinal || ordinal>columns.size()))
+                        if((valuesOrder || !order.usingOp.empty()) && (!ordinal || ordinal>columns.size()))
                             throw DbError("42P10","ORDER BY position is not in select list");
                         if(ordinal && ordinal<=columns.size()) {
                             orderType=columns[ordinal-1].type;orderOid=columns[ordinal-1].typeOid;
                             orderOutput = &columns[ordinal-1];
                         }
-                    } else if(valuesOrder && literal && literal->typeName.empty() && !literal->preparedSubquery) {
+                    } else if((valuesOrder || !order.usingOp.empty()) && literal && literal->typeName.empty() && !literal->preparedSubquery) {
                         if(decimalIntegerConstant(literal->value))throw DbError("42P10","ORDER BY position is not in select list");
                         throw DbError("42601","non-integer constant in ORDER BY");
                     }
+                }
+                if (!order.usingOp.empty()) {
+                    const auto* sign = dynamic_cast<const UnaryOpExpr*>(order.expr.get());
+                    const auto* magnitude = sign && sign->op == "-" ? dynamic_cast<const LiteralExpr*>(sign->operand.get()) : nullptr;
+                    if (magnitude && magnitude->typeName.empty() && decimalIntegerConstant(magnitude->value))
+                        throw DbError("42P10", "ORDER BY position is not in select list");
                 }
                 if (ExprEvaluator::isCollatableType(orderType)) {
                     const auto rule = orderOutput
@@ -3256,7 +3372,9 @@ public:
                     if (rule.strength == CollationDerivation::Strength::Conflict)
                         throw DbError("42P22", "could not determine which collation to use for string comparison");
                 }
-                order.enumComparison=enumSortComparison(orderType,orderOid);
+                const auto declaration = order.usingOp.empty() ? nullptr :
+                    orderOutput ? orderOutput->typeMetadata : datumMetadata(orderType, order.expr.get());
+                bindSortOperator(order, orderType, orderOid, declaration);
             }
             if(!setBody) {
                 bindRowCount(select->offsetExpr,"OFFSET",orderScopes,select);

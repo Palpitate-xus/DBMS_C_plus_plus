@@ -859,12 +859,14 @@ struct SelectStmt : public Stmt {
 
     ExprPtr having;
 
+    enum class PatternOrder { None, Text, BlankPadded };
     struct OrderByElem {
         ExprPtr expr;
         bool asc = true;
         bool nullsFirst = false;   // NULLS FIRST / LAST (per column)
         std::string usingOp;       // ORDER BY col USING operator
         std::optional<QueryComparisonBinding> enumComparison;
+        PatternOrder patternOrder = PatternOrder::None;
     };
     std::vector<OrderByElem> orderBy;
     bool nullsFirst = false;       // legacy single flag

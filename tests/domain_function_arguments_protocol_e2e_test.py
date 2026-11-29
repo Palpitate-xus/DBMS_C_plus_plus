@@ -66,6 +66,12 @@ def run(wire, schema):
              enum_oid, (table_oid, 2), [done]),
             (f'SELECT s::text AS v FROM {table} ORDER BY b',
              25, (0, 0), [b'', done, None]),
+            (f'SELECT s AS v FROM {table} ORDER BY d::{step} USING >',
+             enum_oid, (table_oid, 2), [None, b'', done]),
+            (f'SELECT s AS v FROM {table} ORDER BY b USING OPERATOR(pg_catalog.>) NULLS LAST',
+             enum_oid, (table_oid, 2), [done, b'', None]),
+            (f'SELECT s AS v FROM (SELECT id,s FROM {table}) q ORDER BY 1 USING <,id',
+             enum_oid, (table_oid, 2), [done, b'', None]),
             (f'SELECT DISTINCT s FROM {table} ORDER BY s NULLS FIRST',
              enum_oid, (table_oid, 2), [None, done, b'']),
             (f'SELECT s AS v FROM {table} UNION ALL SELECT s FROM {table} ORDER BY 1',
@@ -82,6 +88,31 @@ def run(wire, schema):
                     (name, *origin, oid, -1 if oid == 25 else 4, -1, format_code)], (sql, frame)
             assert wire.client.data_row_values(frames) == [[v] for v in values], (sql, frames)
             assert frames[-2:] == [(b'C', f'SELECT {len(values)}'.encode() + b'\0'), (b'Z', b'T')]
+    # Pattern operators compare bytes even in a database with a different default collation.
+    labels = schema + '.sort_labels'
+    command(f'CREATE TABLE {labels}(id int, t text, c char(4))', 'CREATE TABLE')
+    command(f"INSERT INTO {labels} VALUES (1,'a','a'),(2,'Z','Z'),(3,'a ','a '),(4,NULL,NULL)", 'INSERT 0 4')
+    scalar(f"SELECT t || '' AS v FROM {labels} ORDER BY t USING ~<~ NULLS FIRST,id", [None, 'Z', 'a', 'a '])
+    scalar(f'SELECT c::text AS v FROM {labels} ORDER BY c USING ~>~ NULLS LAST FETCH FIRST 1 ROW WITH TIES',
+           ['a', 'a'])
+    scalar(f"""SELECT (t COLLATE "C"::text) || '' AS v FROM {labels}
+               ORDER BY t USING /* direction */ ~<~ NULLS FIRST,id""",
+           [None, 'Z', 'a', 'a '])
+    for sql, state in [
+            (f'SELECT id FROM {table} WHERE false ORDER BY s USING =', '42809'),
+            (f'SELECT id FROM {table} WHERE false ORDER BY d USING >', '42883'),
+            (f'SELECT id FROM {table} WHERE false ORDER BY s USING +', '42883'),
+            (f'SELECT id FROM {table} ORDER BY id USING OPERATOR({schema}.>)', '42883'),
+            (f'SELECT id FROM {table} ORDER BY id USING OPERATOR({schema}_missing.>)', '3F000'),
+            (f'SELECT id FROM {table} ORDER BY 9 USING =', '42P10'),
+            (f'SELECT id FROM {table} ORDER BY s USING > DESC', '42601')]:
+        command('SAVEPOINT sort_error', 'SAVEPOINT')
+        frames = wire.exchange(wire.parse(sql) + wire.packet(b'S'))
+        assert [k for k, _ in frames] == [b'E', b'Z'], (sql, frames)
+        assert wire.client.diagnostic_fields(frames[0][1])[b'C'] == state.encode(), (sql, frames)
+        assert frames[-1] == (b'Z', b'E'), (sql, frames)
+        command('ROLLBACK TO sort_error', 'ROLLBACK')
+        command('RELEASE sort_error', 'RELEASE')
     for source in (table, view):
         for expr, result_type, labels in [
                 ('COALESCE(d,d)', 'delivery', ['完成', '', None]),

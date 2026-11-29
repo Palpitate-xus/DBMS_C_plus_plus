@@ -103,6 +103,8 @@ struct QueryBindingMetadata {
     // Catalog overloads can require the original input OID even when a
     // domain and its base share the same runtime representation.
     std::function<std::string(const FunctionCallExpr*, const std::string&, uint32_t)> boundFunctionType;
+    // Resolve an explicitly qualified sort operator in the same catalog snapshot.
+    std::function<bool(const std::string&)> schemaExists;
 };
 struct PreparedQuery {
     struct Use { size_t begin, end, slot; };

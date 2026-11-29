@@ -9711,6 +9711,15 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         validatePreparedScalarArithmetic(syntax,session,parameterTypes);
                         validatePreparedIntegerInputs(syntax,session,parameterTypes);
                         inferProtocolRowCountParameters(syntax, session, parameterTypes);
+                        const auto* statement = syntax.parse().stmt.get();
+                        const auto* with = dynamic_cast<const WithStmt*>(statement);
+                        const auto* sorted = dynamic_cast<const SelectStmt*>(with ? with->statement.get() : statement);
+                        if (sorted && std::any_of(sorted->orderBy.begin(), sorted->orderBy.end(),
+                                [](const auto& key) { return !key.usingOp.empty(); })) {
+                            ProtocolSessionScope scope(session);
+                            (void)g_engine.prepareBoundQuery(session.currentDB, sql,
+                                protocolMetadataParameters(session, parameterTypes), true);
+                        }
                         validatePreparedBitScalarParameters(syntax,session,parameterTypes);
                         std::vector<PgColumnDescription> explainDescriptor;
                         (void)describePreparedHavingResult(syntax, session, explainDescriptor, parameterTypes);

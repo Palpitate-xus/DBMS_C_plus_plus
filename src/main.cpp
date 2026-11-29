@@ -23512,7 +23512,9 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
             explicitSignedFetch=tail.size()>2 && (tail[2]=="+" || tail[2]=="-");
         }
     }
-    bool required=select->withTies || explicitSignedFetch || (select->signedFetchCount && *select->signedFetchCount<0) ||
+    const bool explicitSort = any_of(select->orderBy.begin(), select->orderBy.end(),
+        [](const auto& key) { return !key.usingOp.empty(); });
+    bool required=explicitSort || select->withTies || explicitSignedFetch || (select->signedFetchCount && *select->signedFetchCount<0) ||
         requiresPreparedValue(select->whereClause.get());
     if (!required && dbms::primaryKeyExtremaTargets(*select)) {
         const auto table = resolveTableName(session, select->fromClause->tableName, true);
@@ -23996,7 +23998,7 @@ static bool handlePreparedSetQuery(const string& rawSql,Session& session,bool& h
         }
         for(const auto& row:select->valuesRows)for(const auto& value:row)if(!scalar(value.get()))return false;
         for(const auto& key:select->orderBy)
-            if(!key.usingOp.empty() || (select->setOp==dbms::SetOp::None && !scalar(key.expr.get())))return false;
+            if(select->setOp==dbms::SetOp::None && !scalar(key.expr.get()))return false;
         return scalar(select->whereClause.get()) && source(select->fromClause.get());
     };
     if (!append && !supported(root)) return false;

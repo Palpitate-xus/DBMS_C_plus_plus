@@ -43730,6 +43730,11 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             }
             return resolved;
         };
+        metadata.schemaExists = [&](const std::string& name) {
+            if (!catalogSnapshot) catalogSnapshot = catalogService_->metadataSnapshot(dbname, false);
+            return std::any_of(catalogSnapshot->namespaces.begin(), catalogSnapshot->namespaces.end(),
+                [&](const auto& ns) { return ns.nspname == name; });
+        };
         metadata.baseType = [&](const std::string& spelling,uint32_t typeOid) {
             if(!typeOid && TypeRegistry::instance().findType(spelling))
                 return ExprHelper::canonicalResultTypeName(spelling);

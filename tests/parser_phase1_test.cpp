@@ -542,6 +542,23 @@ int main() {
         assert(s->orderBy[0].nullsFirst);
         assert(!s->orderBy[1].nullsFirst);
         assert(!s->orderBy[1].asc);
+        for (const char* sql : {
+                "SELECT a,b FROM t ORDER BY a USING /* direction */ >, b USING OPERATOR(pg_catalog.~<~) NULLS FIRST",
+                "VALUES (1,2) ORDER BY 1 USING >, 2 USING ~<~ NULLS FIRST"}) {
+            auto parsed = parser.parseForBinding(sql);
+            auto* sorted = asSelect(parsed.stmt);
+            assert(parsed.isValid() && sorted && sorted->orderBy.size() == 2);
+            const auto& first = sorted->orderBy[0];
+            assert(first.usingOp == ">" && !first.asc && first.nullsFirst);
+            const auto& second = sorted->orderBy[1];
+            assert(second.usingOp == "~<~" && second.asc && second.nullsFirst);
+        }
+        for (const char* sql : {"SELECT a FROM t ORDER BY a USING > DESC",
+                                "SELECT a FROM t ORDER BY a USING >,",
+                                "VALUES (1) ORDER BY 1 USING OPERATOR(pg_catalog.)"}) {
+            auto invalid = parser.parseForBinding(sql);
+            assert(!invalid.isValid() && invalid.sqlState == "42601");
+        }
         std::cout << "[PARSER P1] ORDER BY NULLS OK\n";
     }
 

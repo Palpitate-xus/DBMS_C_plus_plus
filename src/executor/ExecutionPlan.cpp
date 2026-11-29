@@ -369,7 +369,13 @@ struct PreparedSelectState {
     std::vector<ExprPtr> starTargets;
     std::vector<bool> targetsBeforeSort;
     std::vector<size_t> targetOwners;
-    struct SortKey { Expr* expression; size_t target, priorKey; bool asc, nullsFirst; std::optional<QueryComparisonBinding> enumComparison; };
+    struct SortKey {
+        Expr* expression;
+        size_t target, priorKey;
+        bool asc, nullsFirst;
+        std::optional<QueryComparisonBinding> enumComparison;
+        SelectStmt::PatternOrder patternOrder;
+    };
     std::vector<SortKey> keys;
     static constexpr size_t noTarget = std::numeric_limits<size_t>::max();
     size_t sourceOrdinal = noTarget;
@@ -719,6 +725,8 @@ static bool projectionAlwaysDemandsWindow(const Expr* expression,
 // every later potential sorting stage must retain the same ORDER prefix.
 static bool prepareWindowOutputOrder(PreparedSelectState& state) {
     if(state.windowStages.empty() || state.keys.empty() || state.select().existsTargetPrunable)return false;
+    for (const auto& key : state.keys)
+        if (key.patternOrder != SelectStmt::PatternOrder::None) return false;
     struct Key {std::string expression,comparison;bool asc,nullsFirst;};
     const auto append=[](std::vector<Key>& keys,Key key) {
         if(std::none_of(keys.begin(),keys.end(),[&](const auto& old) {
@@ -1762,13 +1770,16 @@ class PreparedSortOp final : public Operator {
     Row current_;
     mutable OrdinarySortComparisons comparisons_;
     std::vector<std::optional<EnumSortRanks>> enumRanks_;
+    mutable std::vector<std::optional<SortTextComparison>> patternComparisons_;
     const Row& current() const {return budgeted_?current_:rows_.at(position_-1);}
     bool less(const Row& left,const Row& right) {
         for(size_t i=0;i<state_->keys.size();++i) {
             const auto& a=left.keys[i];const auto& b=right.keys[i];const auto& key=state_->keys[i];
             if(a.isNull || b.isNull) {if(a.isNull==b.isNull)continue;return a.isNull==key.nullsFirst;}
             int order;
-            if(a.typeName==b.typeName && left.integerKeys[i] && right.integerKeys[i]) {
+            if (!patternComparisons_.empty() && patternComparisons_[i]) {
+                order = patternComparisons_[i]->compare(a.value, b.value);
+            } else if(a.typeName==b.typeName && left.integerKeys[i] && right.integerKeys[i]) {
                 const auto x=*left.integerKeys[i],y=*right.integerKeys[i];order=(x>y)-(x<y);
             } else order=budgeted_?comparisons_.compare(i,state_->evaluator,a,b,key.enumComparison)
                 :comparePreparedOrderValues(state_->evaluator,a,b,key.enumComparison);
@@ -1869,6 +1880,10 @@ public:
         }
         for (size_t i = 0; i < state_->keys.size(); ++i) {
             const auto& key = state_->keys[i];
+            if (key.patternOrder != SelectStmt::PatternOrder::None) {
+                if (patternComparisons_.empty()) patternComparisons_.resize(state_->keys.size());
+                patternComparisons_[i].emplace("c", false, key.patternOrder == SelectStmt::PatternOrder::BlankPadded);
+            }
             if (!key.enumComparison) continue;
             if (enumRanks_.empty()) enumRanks_.resize(state_->keys.size());
             if (key.target != PreparedSelectState::noTarget) {
@@ -1998,6 +2013,10 @@ public:
         for(size_t i=0;i<state_->keys.size();++i) {
             const auto& a=left.at(i);const auto& b=right.at(i);
             if(a.isNull || b.isNull){if(a.isNull!=b.isNull)return false;continue;}
+            if (!patternComparisons_.empty() && patternComparisons_[i]) {
+                if (patternComparisons_[i]->compare(a.value, b.value)) return false;
+                continue;
+            }
             if(budgeted_) {if(comparisons_.compare(i,state_->evaluator,a,b,state_->keys[i].enumComparison))return false;continue;}
             if(const auto& comparison=state_->keys[i].enumComparison) {
                 if(state_->evaluator.comparePrepared(*comparison,a,b).asBool() || state_->evaluator.comparePrepared(*comparison,b,a).asBool())return false;
@@ -2594,7 +2613,7 @@ static bool supportsPreparedSelectShape(const SelectStmt& select, bool allowCtes
         return true;
     };
     for (const auto& target : select.selectList) if (!scalar(target.expr.get())) return false;
-    for (const auto& key : select.orderBy) if (!scalar(key.expr.get()) || !key.usingOp.empty()) return false;
+    for (const auto& key : select.orderBy) if (!scalar(key.expr.get())) return false;
     return scalar(select.whereClause.get()) && scalar(select.having.get());
 }
 
@@ -4971,9 +4990,9 @@ static OpPtr literalGiSTTableSource(StorageEngine* engine, const std::string& da
 
 static std::optional<QueryColumnBinding> preparedDirectOrderColumn(
         const PreparedQuery& query, const SelectStmt& select) {
-    if (select.orderBy.size() != 1 || select.orderBy.front().enumComparison ||
-        !select.orderBy.front().usingOp.empty()) return {};
+    if (select.orderBy.size() != 1) return {};
     const auto& order = select.orderBy.front();
+    if (order.enumComparison || (!order.usingOp.empty() && order.usingOp != "<" && order.usingOp != ">")) return {};
     const auto output = query.statementOutputs.find(&select);
     const auto projections = query.projectionBindings.find(&select);
     if (output == query.statementOutputs.end() || projections == query.projectionBindings.end()) return {};
@@ -7391,7 +7410,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
             }
         }
         keyIdentities.push_back(std::move(identity));
-        state->keys.push_back({order.expr.get(), target, priorKey, order.asc, order.nullsFirst,order.enumComparison});
+        state->keys.push_back({order.expr.get(), target, priorKey, order.asc, order.nullsFirst,order.enumComparison,order.patternOrder});
     }
     if (auto* inherited = dynamic_cast<InheritedTableScanOp*>(source.get()))
         inherited->prepareDemand(*state);
@@ -7905,7 +7924,13 @@ public:
             enumComparisons_.push_back(key.enumComparison);
         }
         textComparisons_.resize(columns_.size());
-        if (!projectKeys_) for (size_t key=0; key<columns_.size(); ++key) {
+        for (size_t key=0; key<columns_.size(); ++key) {
+            const auto pattern = order[key].patternOrder;
+            if (pattern != SelectStmt::PatternOrder::None) {
+                textComparisons_[key].emplace("c", false, pattern == SelectStmt::PatternOrder::BlankPadded);
+                continue;
+            }
+            if (projectKeys_) continue;
             const auto& field = output[columns_[key]];
             if (field.typeOid != 25 && field.typeOid != 1042 && field.typeOid != 1043) continue;
             const auto rule = field.collation ? field.collation->collation : ExpressionCollation{};

@@ -1163,6 +1163,22 @@ std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::st
             if (!cur.empty()) {
                 flush(i);
             }
+            constexpr std::string_view operatorChars = "+-*/<>=~!@#%^&|`?";
+            if (!tokens.empty() && operatorChars.find(c) != std::string_view::npos &&
+                sql.compare(i, 2, "--") != 0 && sql.compare(i, 2, "/*") != 0) {
+                const auto size = tokens.size();
+                const bool named = (tokens.back().size() == 5 && toLower(tokens.back()) == "using") ||
+                    (tokens.back() == "(" && size >= 2 && toLower(tokens[size-2]) == "operator") ||
+                    (tokens.back() == "." && size >= 4 && tokens[size-3] == "(" && toLower(tokens[size-4]) == "operator");
+                if (named) {
+                    size_t end = i + 1;
+                    while (end < sql.size() && operatorChars.find(sql[end]) != std::string_view::npos &&
+                           sql.compare(end, 2, "--") != 0 && sql.compare(end, 2, "/*") != 0) ++end;
+                    emit(sql.substr(i, end-i), i, end);
+                    i = end - 1;
+                    continue;
+                }
+            }
             // multi-char operators
             if (i + 1 < sql.size()) {
                 char next = sql[i + 1];
@@ -2780,36 +2796,37 @@ static ExprPtr parseAtTimeZoneExpr(const std::vector<std::string>& tokens, size_
 static ExprPtr parseCastExpr(const std::vector<std::string>& tokens, size_t& pos) {
     const size_t begin = pos;
     auto left = parsePostfixExpr(tokens, pos);
-    while (pos < tokens.size() && tokens[pos] == "::") {
-        ++pos;
-        auto bin = std::make_unique<BinaryOpExpr>();
-        bin->op = "::";
-        bin->left = std::move(left);
-        // CAST and :: consume one genuine declared-type envelope, not an
-        // arbitrary run of words that can absorb a target alias/operator.
-        ColumnDef declaration;
-        try {declaration=consumeDeclaredType(tokens,pos);}
-        catch(const DbError& error) {
-            if(error.sqlState()=="42601"){retainDeclarationSyntaxError(error);return nullptr;}
-            throw;
-        }
-        const std::string typeName=renderDeclaredType(declaration);
-        auto right = std::make_unique<LiteralExpr>();
-        right->value = typeName;
-        bin->right = std::move(right);
-        left = std::move(bin);
-    }
-    while (pos < tokens.size() && SQLParser::toLower(tokens[pos]) == "collate") {
-        ++pos;
-        if (pos >= tokens.size() || tokens[pos] == ")" || tokens[pos] == ",")
-            return nullptr;
-        std::string name;
-        if (!parseQualifiedObjectName(tokens, pos, name, true)) return nullptr;
-        auto collated = std::make_unique<UnaryOpExpr>();
-        collated->op = "COLLATE " + name;
-        collated->operand = std::move(left);
-        markSource(collated.get(), tokens, begin, pos);
-        left = std::move(collated);
+    while (pos < tokens.size()) {
+        if (tokens[pos] == "::") {
+            ++pos;
+            auto bin = std::make_unique<BinaryOpExpr>();
+            bin->op = "::";
+            bin->left = std::move(left);
+            // CAST and :: consume one genuine declared-type envelope, not an
+            // arbitrary run of words that can absorb a target alias/operator.
+            ColumnDef declaration;
+            try {declaration=consumeDeclaredType(tokens,pos);}
+            catch(const DbError& error) {
+                if(error.sqlState()=="42601"){retainDeclarationSyntaxError(error);return nullptr;}
+                throw;
+            }
+            const std::string typeName=renderDeclaredType(declaration);
+            auto right = std::make_unique<LiteralExpr>();
+            right->value = typeName;
+            bin->right = std::move(right);
+            left = std::move(bin);
+        } else if (SQLParser::toLower(tokens[pos]) == "collate") {
+            ++pos;
+            if (pos >= tokens.size() || tokens[pos] == ")" || tokens[pos] == ",")
+                return nullptr;
+            std::string name;
+            if (!parseQualifiedObjectName(tokens, pos, name, true)) return nullptr;
+            auto collated = std::make_unique<UnaryOpExpr>();
+            collated->op = "COLLATE " + name;
+            collated->operand = std::move(left);
+            markSource(collated.get(), tokens, begin, pos);
+            left = std::move(collated);
+        } else break;
     }
     return left;
 }
@@ -4297,6 +4314,47 @@ static bool parseSelectCountExpression(const std::vector<std::string>& tokens,
     return true;
 }
 
+// SELECT, VALUES and parenthesized set results use the same per-key modifiers.
+static std::string parseSortModifiers(const std::vector<std::string>& tokens, size_t& pos,
+                                      SelectStmt::OrderByElem& key) {
+    const auto at = [&](const char* word) { return pos < tokens.size() && SQLParser::toLower(tokens[pos]) == word; };
+    if (at("using")) {
+        ++pos;
+        const bool wrapped = at("operator");
+        std::string schema;
+        if (wrapped) {
+            ++pos;
+            if (pos == tokens.size() || tokens[pos++] != "(") return "expected '(' after OPERATOR";
+            if (pos + 1 < tokens.size() && tokens[pos + 1] == ".") {
+                if (!fromAliasIdentifier(tokens[pos])) return "expected operator schema";
+                schema = parseRoutineIdentifier(tokens[pos]);
+                pos += 2;
+            }
+        }
+        if (pos == tokens.size() || tokens[pos].find_first_not_of("+-*/<>=~!@#%^&|`?") != std::string::npos)
+            return "expected an operator after USING";
+        key.usingOp = tokens[pos++];
+        key.asc = key.usingOp != ">" && key.usingOp != "~>~";
+        if (!schema.empty() && schema != "pg_catalog") key.usingOp = schema + "." + key.usingOp;
+        if (wrapped && (pos == tokens.size() || tokens[pos++] != ")")) return "expected ')' after operator name";
+    } else if (at("asc") || at("desc")) {
+        key.asc = at("asc");
+        ++pos;
+    }
+    key.nullsFirst = !key.asc;
+    if (at("nulls")) {
+        ++pos;
+        if (!at("first") && !at("last")) return "NULLS requires FIRST or LAST";
+        key.nullsFirst = at("first");
+        ++pos;
+    }
+    if (at("using") || at("asc") || at("desc") || at("nulls")) return "multiple sort modifiers";
+    if (!key.usingOp.empty() && pos < tokens.size() && tokens[pos] != "," && tokens[pos] != ";" &&
+        tokens[pos] != ")" && !at("limit") && !at("offset") && !at("fetch") && !at("for") &&
+        !at("union") && !at("intersect") && !at("except")) return "unexpected token after sort operator";
+    return {};
+}
+
 static std::string parseQueryRootClauses(const std::vector<std::string>& tokens,
                                         size_t& pos, SelectStmt& statement) {
     const auto word = [&](size_t index) { return index < tokens.size() ? SQLParser::toLower(tokens[index]) : std::string{}; };
@@ -4310,20 +4368,19 @@ static std::string parseQueryRootClauses(const std::vector<std::string>& tokens,
             if (next == "limit" || next == "offset" || next == "fetch" || next == "for" || tokens[pos] == ";") break;
             auto expression = parseSimpleExpr(tokens, pos);
             if (!expression) return "ORDER BY requires an expression";
-            bool ascending = true;
-            if (word(pos) == "asc") ++pos;
-            else if (word(pos) == "desc") { ascending = false; ++pos; }
-            statement.orderBy.push_back({std::move(expression), ascending, !ascending, ""});
-            if (word(pos) == "nulls") {
-                ++pos;
-                if (word(pos) == "first") { statement.orderBy.back().nullsFirst = true; ++pos; }
-                else if (word(pos) == "last") { statement.orderBy.back().nullsFirst = false; ++pos; }
-                else return "NULLS requires FIRST or LAST";
+            SelectStmt::OrderByElem key{std::move(expression), true, false, ""};
+            if (auto error = parseSortModifiers(tokens, pos, key); !error.empty()) {
+                retainDeclarationSyntaxError(DbError("42601", error));
+                return error;
             }
+            statement.orderBy.push_back(std::move(key));
             if (pos < tokens.size() && tokens[pos] == ",") { ++pos; continue; }
             break;
         }
-        if (statement.orderBy.empty() || (pos && tokens[pos - 1] == ",")) return "ORDER BY requires an expression";
+        if (statement.orderBy.empty() || (pos && tokens[pos - 1] == ",")) {
+            retainDeclarationSyntaxError(DbError("42601", "ORDER BY requires an expression"));
+            return "ORDER BY requires an expression";
+        }
     }
     bool sawLimit = statement.limit.has_value() || statement.signedFetchCount.has_value() ||
         statement.signedLimitCount.has_value() || statement.limitExpr;
@@ -4934,23 +4991,18 @@ ParseResult SQLParser::parseSelect(const std::string& sql) {
                 || w == "intersect" || w == "except" || w == "for" || w == "fetch"
                 || w == ";") break;
             auto expr = parseSimpleExpr(tokens, pos);
-            if (bindingParse && !expr) { r.error = "ORDER BY requires an expression"; return r; }
-            bool asc = true;
-            if (pos < tokens.size() && toLower(tokens[pos]) == "asc") { asc = true; ++pos; }
-            else if (pos < tokens.size() && toLower(tokens[pos]) == "desc") { asc = false; ++pos; }
-            if (expr) stmt->orderBy.push_back({std::move(expr), asc, !asc, ""});
-            if (pos < tokens.size() && toLower(tokens[pos]) == "nulls") {
-                ++pos;
-                if (pos < tokens.size() && toLower(tokens[pos]) == "first") {
-                    stmt->orderBy.back().nullsFirst = true; ++pos;
-                } else if (pos < tokens.size() && toLower(tokens[pos]) == "last") {
-                    stmt->orderBy.back().nullsFirst = false; ++pos;
-                }
+            if (!expr) { r.error = "ORDER BY requires an expression"; return r; }
+            SelectStmt::OrderByElem key{std::move(expr), true, false, ""};
+            if (auto error = parseSortModifiers(tokens, pos, key); !error.empty()) {
+                retainDeclarationSyntaxError(DbError("42601", error));
+                r.error = error; return r;
             }
+            stmt->orderBy.push_back(std::move(key));
             if (pos < tokens.size() && tokens[pos] == ",") { ++pos; continue; }
             if (bindingParse) break;
         }
-        if (bindingParse && (stmt->orderBy.empty() || (pos && tokens[pos - 1] == ","))) {
+        if (stmt->orderBy.empty() || (pos && tokens[pos - 1] == ",")) {
+            retainDeclarationSyntaxError(DbError("42601", "ORDER BY requires an expression"));
             r.error = "ORDER BY requires an expression"; return r;
         }
     }
