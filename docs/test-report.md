@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="prepared-waiting-writers-tests"></a>
+## 2026-11-29 · 编号仍有连接等待时可以结束预备事务
+
+普通表用 `PREPARE TRANSACTION` 留下尚未提交的编号后，强制关闭程序并重新启动。在等待语句仍运行时执行 `COMMIT PREPARED`，后来的导入会跳过该编号。执行 `ROLLBACK PREPARED` 时，等待的写入可以使用该编号。等待方先写同表其他记录的用例也通过了，重新启动后数据与事务决定一致。旧版 `015764f9` 在有等待方时返回 `XX000`。[注册协议回归](../tests/on_conflict_constraint_protocol_e2e_test.py) · [PostgreSQL 18 两阶段提交](https://www.postgresql.org/docs/18/sql-prepare-transaction.html)
+
+正式构建 `0ae28dfe` 另通过了普通插入等待旧编号释放、40 轮四连接争用，以及同表两个预备事务重启后依次提交和回滚的用例。测试也确认了等待编号时修改表结构仍会超时，并覆盖本机直接调用的预备事务、原生逻辑解码和已有专用索引。[测试源码](../tests/on_conflict_constraint_protocol_e2e_test.py) · [性能对照](performance-report-2026-10-30.md#prepared-waiting-writers-cost)
+
+另测四个连接争着提交或回滚同一笔预备事务。`0ae28dfe` 在 96 轮中有 45 轮给出多次成功响应，部分轮次同时报告提交和回滚成功。PostgreSQL 18.6 每轮只有一个成功响应。同一编号的并发终结仍待修复。
+
 <a id="targeted-conflict-ignore-tests"></a>
 ## 2026-11-29 · 等另一笔写入结束后跳过重复编号
 
@@ -9,7 +18,7 @@
 
 目标编号冲突时可跳过该行。目标编号可用但主键重复时，整条语句撤销。检查约束、默认值、自动编号和列读取权限也通过了用例。跳过时会释放仅用于这次检查的锁，较早已写入的记录仍受保护。强制终止程序后，预备事务继续保护编号。等待超时并退出后，可以执行提交或回滚，之后重试写入并在再次重启后读取结果。[协议和恢复回归](../tests/on_conflict_constraint_protocol_e2e_test.py)
 
-重启后另一连接正在等待编号时，`COMMIT PREPARED` 在本库返回 `XX000`。同表两条不同记录由两个事务分别进入预备状态时，本库也复现了结束失败。PostgreSQL 18.6 通过了这两种用例。并发 `DO UPDATE` 仍可能用到旧记录。单条语句重复更新同一目标、等待中的冲突行改号后重试插入，都复现了 SQLSTATE 差异。[PostgreSQL 18.6 两阶段事务实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/twophase.c)
+在 `015764f9` 上，重启后另一连接正在等待编号时，`COMMIT PREPARED` 返回 `XX000`。同表两条不同记录由两个事务分别进入预备状态时，本库也复现了结束失败。PostgreSQL 18.6 通过了这两种用例。并发 `DO UPDATE` 仍可能用到旧记录。单条语句重复更新同一目标、等待中的冲突行改号后重试插入，都复现了 SQLSTATE 差异。[PostgreSQL 18.6 两阶段事务实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/twophase.c)
 
 <a id="immediate-unique-concurrency-tests"></a>
 ## 2026-11-29 · 两笔事务写同一个唯一编号
