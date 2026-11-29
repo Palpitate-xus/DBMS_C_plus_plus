@@ -8346,6 +8346,14 @@ static void renderProtocolTimestamptzRows(QueryResult& result, const Session& se
     }
 }
 
+bool appendResultRow(PostgresProtocol::DataRowBatch& batch, const QueryResult& result, size_t rowIndex) {
+    static const std::vector<bool> noNullBitmap;
+    const auto& nulls = rowIndex < result.nulls.size() ? result.nulls[rowIndex] : noNullBitmap;
+    const auto* typed = result.typedRows && rowIndex < result.typedRows->size()
+        ? &result.typedRows->at(rowIndex) : nullptr;
+    return batch.append(result.rows[rowIndex], nulls, typed);
+}
+
 void sendQueryResult(PostgresProtocol& protocol, const QueryResult& result,
                      char transactionStatus, bool sendReady = true) {
     for (const auto& notice : result.notices) {
@@ -8365,16 +8373,10 @@ void sendQueryResult(PostgresProtocol& protocol, const QueryResult& result,
             for (const auto& name : result.columns) columns.push_back(PgColumnDescription{name});
         }
         protocol.sendRowDescription(columns);
-        for (size_t rowIndex = 0; rowIndex < result.rows.size(); ++rowIndex) {
-            const auto& row = result.rows[rowIndex];
-            std::vector<std::string> normalized = row;
-            normalized.resize(result.columns.size());
-            const std::vector<bool> nulls = rowIndex < result.nulls.size()
-                ? result.nulls[rowIndex] : std::vector<bool>{};
-            const auto* typed=result.typedRows && rowIndex<result.typedRows->size()
-                ? &result.typedRows->at(rowIndex) : nullptr;
-            protocol.sendDataRow(normalized, columns, nulls, typed);
-        }
+        PostgresProtocol::DataRowBatch batch(protocol, columns);
+        for (size_t rowIndex = 0; rowIndex < result.rows.size(); ++rowIndex)
+            appendResultRow(batch, result, rowIndex);
+        batch.flush();
     }
     if (result.error) {
         protocol.sendErrorResponse("ERROR", result.sqlState, trimText(result.errorMessage));
@@ -10255,15 +10257,11 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         if (!portalState.resultFormats.empty()) columns[i].formatCode = static_cast<int16_t>(
                             portalState.resultFormats[portalState.resultFormats.size() == 1 ? 0 : i]);
                     applyTypedResultCodecMetadata(columns,result.typedRowDescriptor);
+                    PostgresProtocol::DataRowBatch batch(protocol, columns);
                     bool sent = true;
-                    for (size_t i = portalState.rowOffset; i < result.rows.size(); ++i) {
-                        auto row = result.rows[i]; row.resize(columns.size());
-                        const auto nulls = i < result.nulls.size() ? result.nulls[i] : std::vector<bool>{};
-                        const auto* typed=result.typedRows && i<result.typedRows->size()
-                            ? &result.typedRows->at(i) : nullptr;
-                        if (!protocol.sendDataRow(row, columns, nulls, typed)) { sent = false; break; }
-                    }
-                    if (!sent) {
+                    for (size_t i = portalState.rowOffset; i < result.rows.size() && sent; ++i)
+                        sent = appendResultRow(batch, result, i);
+                    if (!batch.flush() || !sent) {
                         sendExtendedProtocolError("0A000", "binary result type is not supported");
                         continue;
                     }
@@ -10301,26 +10299,15 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 const size_t batchSize = maxRows == 0
                                              ? remaining
                                              : std::min(remaining, static_cast<size_t>(maxRows));
+                PostgresProtocol::DataRowBatch batch(protocol, columns);
                 bool rowsSent = true;
-                for (size_t i = 0; i < batchSize; ++i) {
-                    const size_t rowIndex = portalState.rowOffset + i;
-                    const auto& row = result.rows[rowIndex];
-                    std::vector<std::string> normalized = row;
-                    normalized.resize(columns.size());
-                    const std::vector<bool> nulls =
-                        rowIndex < result.nulls.size()
-                            ? result.nulls[rowIndex]
-                            : std::vector<bool>{};
-                    const auto* typed=result.typedRows && rowIndex<result.typedRows->size()
-                        ? &result.typedRows->at(rowIndex) : nullptr;
-                    if (!protocol.sendDataRow(normalized, columns, nulls, typed)) {
-                        sendExtendedProtocolError("0A000", "binary result type is not supported");
-                        extendedQueryError = true;
-                        rowsSent = false;
-                        break;
-                    }
+                for (size_t i = 0; i < batchSize && rowsSent; ++i)
+                    rowsSent = appendResultRow(batch, result, portalState.rowOffset + i);
+                if (!batch.flush() || !rowsSent) {
+                    sendExtendedProtocolError("0A000", "binary result type is not supported");
+                    extendedQueryError = true;
+                    continue;
                 }
-                if (!rowsSent) continue;
                 portalState.rowOffset += batchSize;
                 if (portalState.rowOffset < result.rows.size()) {
                     protocol.sendPortalSuspended();

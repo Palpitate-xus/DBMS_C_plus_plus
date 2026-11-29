@@ -6,6 +6,68 @@ from struct import pack
 from compat import pg_diff_runner as runner
 
 
+def check_row_delivery(client, sock):
+    # Each Execute is followed only by Flush. A client can consume this slice
+    # before it requests more rows or sends Sync.
+    def command(sql, tag, ready=b"I"):
+        frames = client.simple_query(sock, sql)
+        assert frames == [(b"C", tag + b"\0"), (b"Z", ready)], (sql[:100], frames[:1])
+
+    def expect_rows(frames, expected, kinds):
+        actual = b"".join(kind for kind, _ in frames)
+        assert actual == kinds, (actual, kinds)
+        assert client.data_row_values(frames) == expected
+
+    table = "delivery_rows"
+    text = [None, "", "NULL", "昆明", "x" * 16385]
+    rows = list(enumerate(text, 1))
+    command(f"CREATE TABLE {table}(id integer, label text)", b"CREATE TABLE")
+    values = ",".join("(%d,%s)" % (i, "NULL" if v is None else "'" + v + "'") for i, v in rows)
+    frames = client.simple_query(sock, f"INSERT INTO {table} VALUES {values} RETURNING id,label")
+    encoded = [None if v is None else v.encode() for v in text]
+    expect_rows(frames, [[str(i).encode(), v] for i, v in enumerate(encoded, 1)], b"TDDDDDCZ")
+    assert frames[-2:] == [(b"C", b"INSERT 0 5\0"), (b"Z", b"I")]
+
+    command("BEGIN", b"BEGIN", b"T")
+    sql = f"SELECT id,label FROM {table} ORDER BY id".encode()
+    bind = b"rows\0\0" + pack("!HHHHH", 0, 0, 2, 1, 0)
+    typed = client.typed
+    setup = typed(b"P", b"\0" + sql + b"\0\0\0") + typed(b"B", bind) + typed(b"D", b"Prows\0")
+
+    def fetch(prefix, limit, stop_kind):
+        sock.sendall(prefix + typed(b"E", b"rows\0" + pack("!I", limit)) + typed(b"H"))
+        frames = []
+        while True:
+            kind, body = client.read_message(sock)
+            assert kind != b"E", client.diagnostic_fields(body)
+            frames.append((kind, body))
+            if kind == stop_kind:
+                return frames
+
+    frames = fetch(setup, 2, b"s")
+    expect_rows(frames, [[pack("!i", 1), None], [pack("!i", 2), b""]], b"12TDDs")
+    assert [(c[0], c[3], c[6]) for c in client.row_description_fields(frames)] == [
+        (b"id", 23, 1), (b"label", 25, 0)]
+    assert frames[-1] == (b"s", b"")
+    frames = fetch(b"", 0, b"C")
+    expect_rows(frames, [[pack("!i", i), encoded[i - 1]] for i in (3, 4, 5)], b"DDDC")
+    final_tag = frames[-1][1]
+    assert final_tag.startswith(b"SELECT ") and final_tag.endswith(b"\0")
+    sock.sendall(typed(b"S"))
+    assert client.read_until_ready(sock) == [(b"Z", b"T")]
+    command("COMMIT", b"COMMIT")
+    command(f"INSERT INTO {table} VALUES (6,'tail'),(7,'error')", b"INSERT 0 2")
+    failing = (f"WITH input AS (SELECT id,label FROM {table}) "
+               "SELECT label,42/(7-id) AS quotient FROM input")
+    frames = client.simple_query(sock, failing)
+    prefix = [[v, str(42 // (7 - i)).encode()] for i, v in enumerate(encoded + [b"tail"], 1)]
+    expect_rows(frames, prefix, b"TDDDDDDEZ")
+    assert client.diagnostic_fields(frames[-2][1])[b"C"] == b"22012"
+    assert frames[-1] == (b"Z", b"I")
+    command(f"DROP TABLE {table}", b"DROP TABLE")
+    return final_tag
+
+
 def main(verify_table_reads=True):
     client = runner.load_protocol_client()
     server = runner.start_ours(client)
@@ -53,6 +115,7 @@ def main(verify_table_reads=True):
         assert frames[1:-1] in ([], [(b"S", b"is_superuser\0" + value)]), (sql, frames)
 
     try:
+        check_row_delivery(client, sock)
         query(f"CREATE TABLE {table}(id integer PRIMARY KEY,label varchar(12),divisor integer)",
               b"CZ", ("CREATE TABLE",))
         query(f"INSERT INTO {table} VALUES (1,'first',2),(2,NULL,5),(3,'bad',0),(4,'later',1)",

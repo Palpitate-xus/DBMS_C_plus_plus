@@ -125,6 +125,24 @@ public:
                      const std::vector<bool>& nulls,
                      const std::vector<ExprValue>* owningValues);
 
+    // One result or Execute slice. Flush before sending its completion,
+    // suspension or error. A rejected row never enters the output stream.
+    class DataRowBatch {
+    public:
+        DataRowBatch(PostgresProtocol& protocol, const std::vector<PgColumnDescription>& columns)
+            : protocol_(protocol), columns_(columns) {}
+        DataRowBatch(const DataRowBatch&) = delete;
+        DataRowBatch& operator=(const DataRowBatch&) = delete;
+        bool append(const std::vector<std::string>& values, const std::vector<bool>& nulls,
+                    const std::vector<ExprValue>* owningValues);
+        bool flush();
+    private:
+        PostgresProtocol& protocol_;
+        const std::vector<PgColumnDescription>& columns_;
+        std::vector<uint8_t> bytes_;
+        bool writeFailed_ = false;
+    };
+
     static uint32_t readUInt32(const std::vector<uint8_t>& data, size_t offset);
     static uint16_t readUInt16(const std::vector<uint8_t>& data, size_t offset);
     static int32_t readInt32(const std::vector<uint8_t>& data, size_t offset);
@@ -134,6 +152,9 @@ public:
 private:
     SecureSocket& socket_;
 
+    static bool appendDataRow(std::vector<uint8_t>& packet, const std::vector<std::string>& values,
+                              const std::vector<PgColumnDescription>& columns, const std::vector<bool>& nulls,
+                              const std::vector<ExprValue>* owningValues);
     bool readExact(void* destination, size_t length);
     bool writeAll(const void* data, size_t length);
     bool sendMessage(char type, const std::vector<uint8_t>& body);

@@ -18,6 +18,7 @@
 #include "common/PgLsnCodec.h"
 #include "utils/interval.h"
 
+#include <arpa/inet.h>
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -517,7 +518,9 @@ bool PostgresProtocol::writeAll(const void* data, size_t length) {
     const auto* bytes = static_cast<const uint8_t*>(data);
     size_t written = 0;
     while (written < length) {
-        ssize_t n = socket_.send(bytes + written, length - written);
+        // SSL_write accepts an int even when a row spans several gigabytes.
+        const auto chunk = std::min(length - written, static_cast<size_t>(std::numeric_limits<int>::max()));
+        ssize_t n = socket_.send(bytes + written, chunk);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         written += static_cast<size_t>(n);
@@ -967,18 +970,54 @@ bool PostgresProtocol::sendDataRow(
     const std::vector<PgColumnDescription>& columns,
     const std::vector<bool>& nulls,
     const std::vector<ExprValue>* owningValues) {
-    if (values.size() > std::numeric_limits<uint16_t>::max()) return false;
-    if (columns.size() != values.size()) return false;
-    if (!nulls.empty() && nulls.size() != values.size()) return false;
-    std::vector<uint8_t> body;
-    appendUInt16(body, static_cast<uint16_t>(values.size()));
-    for (size_t i = 0; i < values.size(); ++i) {
-        const auto& value = values[i];
+    if (values.size() != columns.size()) return false;
+    std::vector<uint8_t> packet;
+    return appendDataRow(packet, values, columns, nulls, owningValues) &&
+           writeAll(packet.data(), packet.size());
+}
+
+bool PostgresProtocol::DataRowBatch::append(const std::vector<std::string>& values,
+                                           const std::vector<bool>& nulls,
+                                           const std::vector<ExprValue>* owningValues) {
+    if (writeFailed_) return false;
+    const auto start = bytes_.size();
+    if (!appendDataRow(bytes_, values, columns_, nulls, owningValues)) {
+        bytes_.resize(start);
+        return false;
+    }
+    constexpr size_t targetBytes = 8192;
+    return bytes_.size() < targetBytes || flush();
+}
+
+bool PostgresProtocol::DataRowBatch::flush() {
+    if (!bytes_.empty()) {
+        writeFailed_ = !protocol_.writeAll(bytes_.data(), bytes_.size());
+        bytes_.clear();
+    }
+    return !writeFailed_;
+}
+
+bool PostgresProtocol::appendDataRow(std::vector<uint8_t>& packet,
+                                     const std::vector<std::string>& values,
+                                     const std::vector<PgColumnDescription>& columns,
+                                     const std::vector<bool>& nulls,
+                                     const std::vector<ExprValue>* owningValues) {
+    const auto width = columns.size();
+    if (width > std::numeric_limits<uint16_t>::max() || (!nulls.empty() && nulls.size() != width))
+        return false;
+    const auto start = packet.size();
+    packet.push_back('D');
+    appendUInt32(packet, 0);
+    appendUInt16(packet, static_cast<uint16_t>(width));
+    // Legacy result rows are padded or truncated to the published descriptor.
+    // Their explicit NULL bitmap, when present, owns the nullness of each field.
+    const std::string empty;
+    for (size_t i = 0; i < width; ++i) {
+        const auto& value = i < values.size() ? values[i] : empty;
         const bool isNull = nulls.empty() ? value == "NULL" : nulls[i];
         if (isNull) {
-            appendInt32(body, -1);
+            appendInt32(packet, -1);
         } else {
-            std::vector<uint8_t> encoded;
             if (columns[i].formatCode == 0) {
                 std::string rendered;
                 std::string_view text = value;
@@ -998,23 +1037,29 @@ bool PostgresProtocol::sendDataRow(
                     }
                 }
                 if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;
-                encoded.assign(text.begin(), text.end());
+                appendInt32(packet, static_cast<int32_t>(text.size()));
+                packet.insert(packet.end(), text.begin(), text.end());
             } else if (columns[i].formatCode == 1) {
+                std::vector<uint8_t> encoded;
                 if (owningValues && columns[i].typeMetadata) {
                     // Validate new carriers only for a demanded non-NULL
                     // binary cell; text and SQL NULL retain their old path.
-                    if(owningValues->size()!=values.size() || owningValues->at(i).isNull)return false;
+                    if(owningValues->size()!=width || owningValues->at(i).isNull)return false;
                     if (!encodeOwnedBinaryValue(owningValues->at(i), columns[i], encoded)) return false;
                 } else if (!encodeBinaryValue(value, columns[i], encoded)) return false;
+                if (encoded.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;
+                appendInt32(packet, static_cast<int32_t>(encoded.size()));
+                packet.insert(packet.end(), encoded.begin(), encoded.end());
             } else {
                 return false;
             }
-            if (encoded.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;
-            appendInt32(body, static_cast<int32_t>(encoded.size()));
-            body.insert(body.end(), encoded.begin(), encoded.end());
         }
     }
-    return sendMessage('D', body);
+    const auto length = packet.size() - start - 1;
+    if (length > std::numeric_limits<uint32_t>::max()) return false;
+    const uint32_t networkLength = htonl(static_cast<uint32_t>(length));
+    std::memcpy(packet.data() + start + 1, &networkLength, sizeof(networkLength));
+    return true;
 }
 
 } // namespace dbms
