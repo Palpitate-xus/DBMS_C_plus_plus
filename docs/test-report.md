@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="deferred-key-index-checks"></a>
+## 2026-11-29 · 通过唯一索引检查提交时的外键
+
+用 `e0b36780` 的正常 CMake 构建与 PostgreSQL 18.6 对照客户端结果。外键值原生测试共通过 109 项。
+
+测试在临时数据库的索引中造出两条错误的映射，一条指向空值，另一条指向不同的编号。两种写入都在提交时被拒绝。移除有效记录的索引条目后，扫描表仍能找到该记录，提交成功。也核对了空字符串、SQL 空值和共享前缀的长字符串，以及切回延迟模式后删除之前已检查的键。[原生测试](../tests/foreign_key_full_value_test.cpp) · [客户端测试](../tests/autocommit_deferred_constraint_protocol_e2e_test.py)
+
+重新运行同一键和不同键的并发、改名、保存点和强制终止进程用例。提交和回滚的行为与上轮一致，重启后预备事务所持的键锁仍生效。[前一轮参考](#deferred-parent-keys) · [性能报告](performance-report-2026-10-30.md#deferred-key-index-cost)
+
 <a id="deferred-parent-keys"></a>
 ## 2026-11-29 · 普通表被引用键的延迟检查
 

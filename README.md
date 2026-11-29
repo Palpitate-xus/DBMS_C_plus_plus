@@ -26,9 +26,16 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 ## 最近更新
 
 <details>
+<summary>批量更改订单的配送区，保存更快了</summary>
+
+多笔订单换到已有的配送区时，数据库能直接找到对应的记录，省去反复查整张表的时间。
+
+</details>
+
+<details>
 <summary>可以一起改配送区编号和使用它的订单</summary>
 
-启用提交时检查后，可以先改配送区的编号，再改订单。两边都改好就能保存。如果还有订单用了旧编号，提交会失败，原来的数据会保留。
+把检查设为保存时进行，就能先改配送区编号，再改订单。如果保存时还有订单用了旧编号，这次修改会全部撤销。
 
 </details>
 
@@ -36,13 +43,6 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 <summary>改公式后，订单里的商品编号仍要有效</summary>
 
 如果修改商品编号的公式，数据库会检查算出的编号是否存在于商品表中。编号找不到时会报错，并保留原来的公式和数据。
-
-</details>
-
-<details>
-<summary>重算旧数据前，备份可以少读一遍文件</summary>
-
-改公式需要重算旧数据时，数据库先备份。有些文件现在可以边复制边检查，省去再读一遍。
 
 </details>
 

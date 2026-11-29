@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 从索引找到外键引用的记录
+
+PostgreSQL 保存外键查询的执行计划，让规划器为键值查询选择访问方式。SQLite 在写入时查索引并增减待处理的违约计数，也建议为引用列建索引以减少反向扫描。DuckDB 用 ART 索引维护主键、唯一和外键约束。[PostgreSQL 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L2304) · [SQLite 实现](https://github.com/sqlite/sqlite/blob/master/src/fkey.c#L290) · [SQLite 外键索引](https://www.sqlite.org/foreignkeys.html#fk_indexes) · [DuckDB 索引](https://duckdb.org/docs/current/guides/performance/indexing)
+
+本库延迟检查时借助已有的单列唯一索引定位记录，并核对当前事务能看到的完整行。缺失、过时或不合适的索引条目时仍扫描表。批量移动被引用键还要逐个核对已消失的键，扫描成本仍随规模增长。[测试报告](test-report.md#deferred-key-index-checks) · [各场景耗时](performance-report-2026-10-30.md#deferred-key-index-cost)
+
 ## 2026-11-29 · 外键什么时候检查，两个写入什么时候互相等待
 
 PostgreSQL 把处于延迟模式的 `NO ACTION` 加入事务检查，并对查到的键行申请 `FOR KEY SHARE`。SQLite 支持在提交时检查外键，写事务由数据库串行处理。DuckDB 使用 ART 索引维护主键，文档列出部分更新因过早检查外键而报错的情况。[PostgreSQL 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L344) · [SQLite 外键](https://www.sqlite.org/foreignkeys.html#fk_deferred) · [SQLite 写事务](https://www.sqlite.org/isolation.html) · [DuckDB 索引](https://duckdb.org/docs/current/sql/indexes#over-eager-constraint-checking-in-foreign-keys)

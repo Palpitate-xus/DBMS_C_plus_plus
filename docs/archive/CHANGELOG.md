@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 重算旧数据前，备份可以少读一遍文件
+
+改公式需要重算旧数据时，数据库先备份。有些文件现在可以边复制边检查，省去再读一遍。
+
+[测试结果](../test-report.md#transaction-backup-nested-file-tests) · [性能报告](../performance-report-2026-10-30.md#transaction-backup-nested-file-cost)
+
 ## 2026-11-29 · 单独改查询时用的公式或默认值更快了
 
 例如，单独改一列在查询时用的折扣公式，或改新订单默认填的数量，只需备份这次修改涉及的文件。

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 使用现有唯一索引核对延迟外键
+
+受测的普通单列唯一键可通过索引定位实际可见的编号，两轮实测覆盖多个订单共用编号和各用不同编号。外键（CONS-02）保持部分实现。批量移动旧键时的反向扫描、分区表和其他动作仍有差距。[测试报告](test-report.md#deferred-key-index-checks) · [耗时](performance-report-2026-10-30.md#deferred-key-index-cost)
+
 ## 2026-11-29 · 延迟检查普通表的被引用键
 
 普通表可把 `NO ACTION` 外键对被引用键的更新或删除推迟到提交。已核对提交前修复、改名、保存点、预备事务及恢复，还对照了整数、数值和复合键的并发写入。CONS-02 保持部分实现。分区表、更多比较规则及 `RESTRICT` 的错误代码仍有差距。[测试报告](test-report.md#deferred-parent-keys) · [性能报告](performance-report-2026-10-30.md#deferred-parent-keys-cost)
