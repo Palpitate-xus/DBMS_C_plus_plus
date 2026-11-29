@@ -448,6 +448,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/leading_query_comments_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/nested_sql_comments_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/continued_string_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/unicode_escape_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/unterminated_sql_comment_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/fromless_quoted_syntax_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/extended_quoted_alias_protocol_e2e_test.py)

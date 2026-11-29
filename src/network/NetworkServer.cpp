@@ -19,6 +19,7 @@
 #include "common/SqlTrivia.h"
 #include "common/SqlArrayText.h"
 #include "common/SqlSyntax.h"
+#include "common/Utf8.h"
 #include "commands/DmlExecutor.h"
 #include "commands/ViewWriteShape.h"
 #include "commands/CopyRelation.h"
@@ -848,46 +849,6 @@ std::string intervalProtocolParameterText(const std::vector<uint8_t>& raw,
     if (micros == INT64_MIN && days == INT32_MIN && months == INT32_MIN)
         return "-infinity";
     return formatIntervalInput(months, days, micros, true);
-}
-
-bool validUtf8(const std::string& value) {
-    for (size_t offset = 0; offset < value.size();) {
-        const uint8_t lead = static_cast<uint8_t>(value[offset]);
-        if (lead < 0x80) {
-            if (lead == 0) return false;
-            ++offset;
-            continue;
-        }
-        size_t length = 0;
-        uint32_t codepoint = 0;
-        if ((lead & 0xe0) == 0xc0) {
-            length = 2;
-            codepoint = lead & 0x1f;
-        } else if ((lead & 0xf0) == 0xe0) {
-            length = 3;
-            codepoint = lead & 0x0f;
-        } else if ((lead & 0xf8) == 0xf0) {
-            length = 4;
-            codepoint = lead & 0x07;
-        } else {
-            return false;
-        }
-        if (offset + length > value.size()) return false;
-        for (size_t index = 1; index < length; ++index) {
-            const uint8_t next = static_cast<uint8_t>(value[offset + index]);
-            if ((next & 0xc0) != 0x80) return false;
-            codepoint = (codepoint << 6) | (next & 0x3f);
-        }
-        if ((length == 2 && codepoint < 0x80) ||
-            (length == 3 && codepoint < 0x800) ||
-            (length == 4 && codepoint < 0x10000) ||
-            codepoint > 0x10ffff ||
-            (codepoint >= 0xd800 && codepoint <= 0xdfff)) {
-            return false;
-        }
-        offset += length;
-    }
-    return true;
 }
 
 bool prepareNameParameter(std::string& value, bool binary, std::string& error,
@@ -8733,7 +8694,8 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         // replacement cannot leave a portal bound to the previous database.
         session.openProtocolPortals = portals.size();
         session.failedTransactionBlock = transactionFailed;
-        const std::string lexicalError = SQLParser::lexicalError(sql);
+        std::string lexicalState;
+        const std::string lexicalError = SQLParser::lexicalError(sql, &lexicalState);
         if (!lexicalError.empty()) {
             if (g_engine.inTransaction()) {
                 (void)abortActiveTransaction();
@@ -8742,7 +8704,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             }
             QueryResult error;
             error.error = true;
-            error.sqlState = "42601";
+            error.sqlState = lexicalState;
             error.errorMessage = lexicalError;
             return error;
         }
@@ -9565,9 +9527,10 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 extendedQueryError = true;
                 continue;
             }
-            const std::string lexicalError = SQLParser::lexicalError(sql);
+            std::string lexicalState;
+            const std::string lexicalError = SQLParser::lexicalError(sql, &lexicalState);
             if (!lexicalError.empty()) {
-                sendExtendedProtocolError("42601", lexicalError);
+                sendExtendedProtocolError(lexicalState, lexicalError);
                 continue;
             }
             if (splitSimpleQueryStatements(sql).size() > 1) {

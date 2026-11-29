@@ -57,7 +57,7 @@ public:
     // rules inside an existing transaction or for unknown expression roles.
     static bool isDatabaseIndependentQuery(const Stmt& statement);
     static bool isSetTransactionStatement(const std::string& sql);
-    static std::string lexicalError(const std::string& sql);
+    static std::string lexicalError(const std::string& sql, std::string* state = nullptr);
     // Analysis preflight: independent WITH lists may shadow outer names,
     // but siblings must be distinct before any query/CTE executes.
     static std::optional<std::string> duplicateCteName(const std::string& sql);
@@ -81,7 +81,7 @@ public:
 private:
     bool parseIdentitySequenceOptions(const std::vector<std::string>& tokens,
                                      size_t& pos, ColumnDef& column);
-    static std::vector<std::string> tokenizeImpl(const std::string& sql, std::string* error);
+    static std::vector<std::string> tokenizeImpl(const std::string& sql, std::string* error, std::string* state = nullptr);
     // 各命令类型的解析实现
     ParseResult parseSelect(const std::string& sql);
     ParseResult parseInsert(const std::string& sql);

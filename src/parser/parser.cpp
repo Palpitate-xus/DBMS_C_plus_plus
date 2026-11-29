@@ -3,6 +3,9 @@
 #include "parser/ViewOptions.h"
 #include "catalog/catalog.h"
 #include "common/SqlSyntax.h"
+#include "common/Utf8.h"
+#include "parser/EscapedSqlToken.h"
+#include <unicode/utf8.h>
 #include "common/DbError.h"
 #include "common/IntegerTextCodec.h"
 #include "common/TimeoutSetting.h"
@@ -775,116 +778,211 @@ static bool isBitStringLiteralToken(const std::string& s) {
            s[1] == '\'' && s.back() == '\'';
 }
 
-static std::string normalizeEscapeStringToken(const std::string& token) {
-    // Convert E'...' into an equivalent standard-conforming quoted token so
-    // every downstream parser consumer sees the same decoded literal form.
-    if (token.size() < 3 || (token[0] != 'E' && token[0] != 'e') ||
-        token[1] != '\'' || token.back() != '\'') {
-        return token;
-    }
-    const auto hexValue = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    const auto appendCodePoint = [](std::string& output, uint32_t value) {
-        if (value <= 0x7f) {
-            output.push_back(static_cast<char>(value));
-        } else if (value <= 0x7ff) {
-            output.push_back(static_cast<char>(0xc0 | (value >> 6)));
-            output.push_back(static_cast<char>(0x80 | (value & 0x3f)));
-        } else if (value <= 0xffff) {
-            output.push_back(static_cast<char>(0xe0 | (value >> 12)));
-            output.push_back(
-                static_cast<char>(0x80 | ((value >> 6) & 0x3f)));
-            output.push_back(static_cast<char>(0x80 | (value & 0x3f)));
-        } else if (value <= 0x10ffff) {
-            output.push_back(static_cast<char>(0xf0 | (value >> 18)));
-            output.push_back(
-                static_cast<char>(0x80 | ((value >> 12) & 0x3f)));
-            output.push_back(
-                static_cast<char>(0x80 | ((value >> 6) & 0x3f)));
-            output.push_back(static_cast<char>(0x80 | (value & 0x3f)));
-        }
-    };
+namespace {
+int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
 
-    std::string decoded;
-    for (size_t i = 2; i + 1 < token.size(); ++i) {
-        const char c = token[i];
-        if (c == '\'' && i + 2 < token.size() && token[i + 1] == '\'') {
-            decoded.push_back('\'');
-            ++i;
-            continue;
-        }
-        if (c != '\\' || i + 2 >= token.size()) {
-            decoded.push_back(c);
-            continue;
-        }
-        const char escaped = token[++i];
+uint32_t readHex(std::string_view body, size_t& at, unsigned digits, const char* state) {
+    uint32_t value = 0;
+    for (unsigned n = 0; n < digits; ++n) {
+        const int digit = at < body.size() ? hexDigit(body[at]) : -1;
+        if (digit < 0) throw DbError(state, "invalid Unicode escape");
+        value = value * 16 + digit;
+        ++at;
+    }
+    return value;
+}
+
+void appendQuotedByte(std::string& out, char c, char quote) {
+    out.push_back(c);
+    if (c == quote) out.push_back(c);
+}
+
+void appendScalar(std::string& out, uint32_t value, char quote) {
+    if (value == 0 || value > 0x10ffff) throw DbError("42601", "invalid Unicode code point");
+    if (value >= 0xd800 && value <= 0xdfff) throw DbError("42601", "invalid Unicode surrogate pair");
+    if (value < 128) {
+        appendQuotedByte(out, static_cast<char>(value), quote);
+    } else {
+        uint8_t bytes[4];
+        int length = 0;
+        U8_APPEND_UNSAFE(bytes, length, value);
+        out.append(reinterpret_cast<const char*>(bytes), length);
+    }
+}
+
+uint32_t joinSurrogates(uint32_t high, uint32_t low) {
+    if (low < 0xdc00 || low > 0xdfff) throw DbError("42601", "invalid Unicode surrogate pair");
+    return 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00);
+}
+
+// Quote pairs in an ordinary run already have the spelling required by the
+// output token. Copy the whole run, including embedded quotes, in one append.
+void decodeEscapeSegment(std::string_view body, std::string& out, bool& checkBytes) {
+    size_t at = 0;
+    while (at < body.size()) {
+        const auto slash = body.find('\\', at);
+        out.append(body.substr(at, slash - at));
+        if (slash == body.npos) break;
+        at = slash + 1;
+        if (at == body.size()) break; // trailing backslash in an unterminated segment
+        const char escaped = body[at++];
+        char c = escaped;
         switch (escaped) {
-            case 'b': decoded.push_back('\b'); continue;
-            case 'f': decoded.push_back('\f'); continue;
-            case 'n': decoded.push_back('\n'); continue;
-            case 'r': decoded.push_back('\r'); continue;
-            case 't': decoded.push_back('\t'); continue;
-            default: break;
-        }
-        if (escaped >= '0' && escaped <= '7') {
-            unsigned int value = static_cast<unsigned int>(escaped - '0');
-            size_t digits = 1;
-            while (digits < 3 && i + 1 < token.size() - 1 &&
-                   token[i + 1] >= '0' && token[i + 1] <= '7') {
-                value = value * 8 +
-                        static_cast<unsigned int>(token[++i] - '0');
-                ++digits;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'u': case 'U': {
+                uint32_t value = readHex(body, at, escaped == 'u' ? 4 : 8, "22025");
+                if (value >= 0xd800 && value <= 0xdbff) {
+                    if (at + 1 >= body.size() || body[at] != '\\' ||
+                        (body[at + 1] != 'u' && body[at + 1] != 'U'))
+                        throw DbError("42601", "invalid Unicode surrogate pair");
+                    const unsigned width = body[at + 1] == 'u' ? 4 : 8;
+                    at += 2;
+                    value = joinSurrogates(value, readHex(body, at, width, "22025"));
+                }
+                appendScalar(out, value, '\'');
+                continue;
             }
-            decoded.push_back(static_cast<char>(value & 0xff));
+            default:
+                if (escaped >= '0' && escaped <= '7') {
+                    unsigned value = escaped - '0';
+                    for (unsigned n = 1; n < 3 && at < body.size() &&
+                         body[at] >= '0' && body[at] <= '7'; ++n)
+                        value = value * 8 + (body[at++] - '0');
+                    c = static_cast<char>(value & 0xff);
+                } else if (escaped == 'x' && at < body.size() && hexDigit(body[at]) >= 0) {
+                    int value = hexDigit(body[at++]);
+                    if (at < body.size() && hexDigit(body[at]) >= 0)
+                        value = value * 16 + hexDigit(body[at++]);
+                    c = static_cast<char>(value);
+                }
+                checkBytes = checkBytes || c == 0 || static_cast<unsigned char>(c) >= 128;
+        }
+        appendQuotedByte(out, c, '\'');
+    }
+}
+
+size_t readEscapeString(const std::string& sql, size_t quote, std::string& out) {
+    const size_t start = out.size();
+    out.push_back('\'');
+    bool checkBytes = false;
+    size_t lastEnd = 0;
+    const size_t end = visitSqlQuotedToken(sql, quote, true, [&](size_t first, size_t after) {
+        lastEnd = after;
+        decodeEscapeSegment(std::string_view(sql).substr(first + 1, after - first - 2), out, checkBytes);
+    });
+    if (end == std::string::npos) {
+        // An incomplete Unicode escape is reported as soon as it is read,
+        // even when the closing quote is also missing.
+        const size_t open = lastEnd ? nextSqlStringSegment(sql, lastEnd) : quote;
+        decodeEscapeSegment(std::string_view(sql).substr(open + 1), out, checkBytes);
+        throw DbError("42601", "unterminated quoted string");
+    }
+    if (checkBytes && !validUtf8(std::string_view(out).substr(start + 1)))
+        throw DbError("22021", "invalid byte sequence for encoding UTF8");
+    out.push_back('\'');
+    return end;
+}
+
+size_t readEscapeMarker(const std::string& sql, size_t at, char& marker) {
+    const size_t word = skipLeadingSqlTrivia(sql, at);
+    constexpr std::string_view keyword = "uescape";
+    if (word == std::string::npos || sql.size() - word < keyword.size()) return at;
+    for (size_t i = 0; i < keyword.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(sql[word + i])) != keyword[i]) return at;
+    const size_t after = word + keyword.size();
+    if (after < sql.size() && sqlIdentifierContinuation(sql[after])) return at;
+
+    size_t start = skipLeadingSqlTrivia(sql, after);
+    std::string spelling;
+    size_t end = std::string::npos;
+    if (start < sql.size() && sql[start] == '\'') {
+        end = visitSqlQuotedToken(sql, start, false, [&](size_t first, size_t stop) {
+            spelling.append(sql, first + 1, stop - first - 2);
+        });
+    } else if (start < sql.size() && (sql[start] == 'e' || sql[start] == 'E') &&
+               start + 1 < sql.size() && sql[start + 1] == '\'') {
+        end = readEscapeString(sql, start + 1, spelling);
+        spelling = spelling.substr(1, spelling.size() - 2);
+    } else if (start < sql.size() && sql[start] == '$') {
+        size_t pos = start + 1;
+        if (pos < sql.size() && !std::isdigit(static_cast<unsigned char>(sql[pos]))) {
+            while (pos < sql.size() && sql[pos] != '$' && sqlIdentifierContinuation(sql[pos])) ++pos;
+            if (pos < sql.size() && sql[pos] == '$') {
+                const std::string delimiter = sql.substr(start, pos - start + 1);
+                const auto close = sql.find(delimiter, pos + 1);
+                if (close != std::string::npos) {
+                    spelling = sql.substr(pos + 1, close - pos - 1);
+                    end = close + delimiter.size();
+                }
+            }
+        }
+    }
+    if (end == std::string::npos || spelling.size() != 1 || hexDigit(spelling[0]) >= 0 ||
+        spelling[0] == '+' || spelling[0] == '\'' || spelling[0] == '"' ||
+        std::isspace(static_cast<unsigned char>(spelling[0])))
+        throw DbError("42601", "invalid Unicode escape character");
+    marker = spelling[0];
+    return end;
+}
+
+uint32_t readMarkedCode(std::string_view body, size_t& at) {
+    const bool six = at < body.size() && body[at] == '+';
+    if (six) ++at;
+    return readHex(body, at, six ? 6 : 4, "42601");
+}
+} // namespace
+
+size_t readEscapedSqlToken(const std::string& sql, size_t start, std::string& out) {
+    if (sql[start] == 'E' || sql[start] == 'e') return readEscapeString(sql, start + 1, out);
+    const size_t firstQuote = start + 2;
+    const char quote = sql[firstQuote];
+    std::string joined;
+    std::string_view body;
+    const size_t end = visitSqlQuotedToken(sql, firstQuote, false, [&](size_t first, size_t after) {
+        const auto part = std::string_view(sql).substr(first + 1, after - first - 2);
+        if (first == firstQuote) {
+            body = part;
+        } else {
+            if (joined.empty()) joined.assign(body);
+            joined.append(part);
+        }
+    });
+    if (end == std::string::npos) throw DbError("42601", "unterminated Unicode quoted token");
+    if (!joined.empty()) body = joined;
+    if (quote == '"' && body.empty()) throw DbError("42601", "zero-length delimited identifier");
+    char marker = '\\';
+    const size_t after = readEscapeMarker(sql, end, marker);
+    out.push_back(quote);
+    size_t at = 0;
+    while (at < body.size()) {
+        const auto next = body.find(marker, at);
+        out.append(body.substr(at, next - at));
+        if (next == body.npos) break;
+        at = next + 1;
+        if (at < body.size() && body[at] == marker) {
+            out.push_back(marker);
+            ++at;
             continue;
         }
-        if (escaped == 'x') {
-            unsigned int value = 0;
-            size_t digits = 0;
-            while (digits < 2 && i + 1 < token.size() - 1) {
-                const int digit = hexValue(token[i + 1]);
-                if (digit < 0) break;
-                value = value * 16 + static_cast<unsigned int>(digit);
-                ++i;
-                ++digits;
-            }
-            if (digits != 0) {
-                decoded.push_back(static_cast<char>(value));
-                continue;
-            }
+        uint32_t value = readMarkedCode(body, at);
+        if (value >= 0xd800 && value <= 0xdbff) {
+            if (at == body.size() || body[at++] != marker)
+                throw DbError("42601", "invalid Unicode surrogate pair");
+            value = joinSurrogates(value, readMarkedCode(body, at));
         }
-        if (escaped == 'u' || escaped == 'U') {
-            const size_t required = escaped == 'u' ? 4 : 8;
-            uint32_t value = 0;
-            size_t digits = 0;
-            while (digits < required && i + 1 < token.size() - 1) {
-                const int digit = hexValue(token[i + 1]);
-                if (digit < 0) break;
-                value = value * 16 + static_cast<uint32_t>(digit);
-                ++i;
-                ++digits;
-            }
-            if (digits == required) {
-                appendCodePoint(decoded, value);
-                continue;
-            }
-        }
-        // PostgreSQL escape strings accept a backslash before an otherwise
-        // ordinary character as that character itself.
-        decoded.push_back(escaped);
+        appendScalar(out, value, quote);
     }
-
-    std::string normalized = "'";
-    for (char c : decoded) {
-        normalized.push_back(c);
-        if (c == '\'') normalized.push_back('\'');
-    }
-    normalized.push_back('\'');
-    return normalized;
+    out.push_back(quote);
+    return after;
 }
 
 std::string SQLParser::trim(const std::string& s) {
@@ -899,9 +997,9 @@ std::vector<std::string> SQLParser::tokenize(const std::string& sql) {
     return tokenizeImpl(sql, nullptr);
 }
 
-std::string SQLParser::lexicalError(const std::string& sql) {
+std::string SQLParser::lexicalError(const std::string& sql, std::string* state) {
     std::string error;
-    (void)tokenizeImpl(sql, &error);
+    (void)tokenizeImpl(sql, &error, state);
     return error;
 }
 
@@ -965,7 +1063,8 @@ std::optional<std::string> SQLParser::duplicateCteName(const std::string& sql) {
     return error.empty() ? duplicateCteNameInTokens(tokens) : std::nullopt;
 }
 
-std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::string* error) {
+std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::string* error, std::string* state) {
+    if (state) *state = "42601";
     std::vector<std::string> tokens;
     std::vector<std::pair<size_t, size_t>> spans;
     std::string cur;
@@ -1049,23 +1148,33 @@ std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::st
                 // SQL execution validates the complete raw input first.
             }
         }
+        const bool escaped = c == '\'' && (cur == "E" || cur == "e");
+        if (escaped || (cur.empty() && sqlUnicodeQuoteAt(sql, i))) {
+            const size_t begin = escaped ? curBegin : i;
+            cur.clear();
+            std::string literal;
+            try {
+                const size_t end = readEscapedSqlToken(sql, begin, literal);
+                emit(std::move(literal), begin, end);
+                i = end - 1;
+            } catch (const DbError& e) {
+                if (error) *error = e.message();
+                if (state) *state = e.sqlState();
+                return tokens;
+            }
+            continue;
+        }
         if (c == '\'' || c == '"') {
-            const bool escaped = c == '\'' && (cur == "E" || cur == "e");
             const bool bit = c == '\'' && (cur == "B" || cur == "b" || cur == "X" || cur == "x");
-            const size_t begin = escaped || bit ? curBegin : i;
-            if (!escaped && !bit) flush(i);
+            const size_t begin = bit ? curBegin : i;
+            if (!bit) flush(i);
             std::string literal = bit ? cur : std::string{};
             cur.clear();
-            const size_t end = visitSqlQuotedToken(sql, i, escaped, [&](size_t first, size_t after) {
+            const size_t end = visitSqlQuotedToken(sql, i, false, [&](size_t first, size_t after) {
                 const bool continuation = first != i;
                 if (continuation) literal.pop_back();
-                if (escaped) {
-                    const auto part = normalizeEscapeStringToken("E" + sql.substr(first, after - first));
-                    literal.append(part, continuation ? 1 : 0);
-                } else {
-                    const size_t from = first + (continuation ? 1 : 0);
-                    literal.append(sql, from, after - from);
-                }
+                const size_t from = first + (continuation ? 1 : 0);
+                literal.append(sql, from, after - from);
             });
             if (end == std::string::npos) {
                 if (error) {
@@ -1822,8 +1931,9 @@ ParseResult SQLParser::parse(const std::string& inputSql) {
     }
     const std::string sql = inputSql.substr(offset);
     BindingSourceScope sourceScope(offset);
-    const auto leadingTokens = tokenizeImpl(sql, &result.error);
-    if (!result.error.empty()) { result.sqlState = "42601"; return result; }
+    std::string lexicalState;
+    const auto leadingTokens = tokenizeImpl(sql, &result.error, &lexicalState);
+    if (!result.error.empty()) { result.sqlState = lexicalState; return result; }
     if (!executeArgumentSyntaxOnly) if (const auto duplicate = duplicateCteNameInTokens(leadingTokens)) {
         result.error = "WITH query name \"" + *duplicate +
             "\" specified more than once (SQLSTATE 42712)";
@@ -2187,8 +2297,9 @@ ExprPtr SQLParser::parseGeneratedDefinition(const std::string& source) {
     auto* previous=bindingParse;bindingParse=&context;
     struct Restore {BindingParseContext* p;~Restore(){bindingParse=p;}} restore{previous};
     std::string error;
-    const auto tokens=tokenizeImpl(source,&error);
-    if(!error.empty())throw DbError("42601",error);
+    std::string state;
+    const auto tokens=tokenizeImpl(source,&error,&state);
+    if(!error.empty())throw DbError(state,error);
     size_t position=0;
     try {
         auto result=parseExpr(tokens,position);

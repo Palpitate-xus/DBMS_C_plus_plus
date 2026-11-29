@@ -66,6 +66,7 @@
 #include "common/DatabaseMetadataWrite.h"
 #include "common/SqlTrivia.h"
 #include "common/SqlSyntax.h"
+#include "parser/EscapedSqlToken.h"
 #include "common/SqlConjunction.h"
 #include "common/FeatureGate.h"
 #include "common/NotificationManager.h"
@@ -977,18 +978,23 @@ static string legacySqlLexicalCopy(const string& sql) {
             if (after == string::npos) return sql; // syntax validation owns this
             out += ' ';
             i = after;
+        } else if ((i == 0 || !dbms::sqlIdentifierContinuation(sql[i - 1])) &&
+                   (dbms::sqlUnicodeQuoteAt(sql, i) ||
+                    (i + 1 < sql.size() && dbms::sqlEscapeStringAt(sql, i + 1)))) {
+            try {
+                i = dbms::readEscapedSqlToken(sql, i, out);
+            } catch (const dbms::DbError&) {
+                return sql; // checked raw parsing reports the original SQLSTATE
+            }
         } else if (sql[i] == '\'' || sql[i] == '"') {
             const size_t begin = i;
-            const bool escaped = dbms::sqlEscapeStringAt(sql, begin);
             bool continued = false;
-            i = dbms::visitSqlQuotedToken(sql, begin, escaped, [&](size_t first, size_t) {
+            i = dbms::visitSqlQuotedToken(sql, begin, false, [&](size_t first, size_t) {
                 continued = continued || first != begin;
             });
             if (i == string::npos) return sql;
             if (continued) {
-                const size_t tokenStart = escaped ? begin - 1 : begin;
-                if (escaped) out.pop_back(); // the canonical token already contains the decoded value
-                out += dbms::SQLParser::tokenize(sql.substr(tokenStart, i - tokenStart)).front();
+                out += dbms::SQLParser::tokenize(sql.substr(begin, i - begin)).front();
             } else {
                 out.append(sql, begin, i - begin);
             }
@@ -42350,8 +42356,9 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
         if (statementConstraintStatus != DBStatus::OK) error = true;
     };
     try {
-        const std::string lexicalError = dbms::SQLParser::lexicalError(rawSql);
-        if (!lexicalError.empty()) throw dbms::DbError("42601", lexicalError);
+        std::string lexicalState;
+        const std::string lexicalError = dbms::SQLParser::lexicalError(rawSql, &lexicalState);
+        if (!lexicalError.empty()) throw dbms::DbError(lexicalState, lexicalError);
         if (const auto duplicate = dbms::SQLParser::duplicateCteName(rawSql))
             throw dbms::DbError("42712", "WITH query name \"" + *duplicate +
                                "\" specified more than once");
