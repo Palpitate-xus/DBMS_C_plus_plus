@@ -117,8 +117,8 @@ uint8_t CommitLog::statusBits(Status s) {
     return static_cast<uint8_t>(s) & 0x03;
 }
 
-CommitLog::Status CommitLog::bitsToStatus(uint8_t bits) {
-    return static_cast<Status>(bits & 0x03);
+CommitLog::Status CommitLog::unpackStatus(uint8_t byte, TxnId xid) {
+    return static_cast<Status>((byte >> shiftForXid(xid)) & 0x03);
 }
 
 void CommitLog::loadSegment(uint64_t segNo) const {
@@ -315,19 +315,53 @@ bool CommitLog::saveSegment(uint64_t segNo, int heldLockFd) {
     return true;
 }
 
-CommitLog::Status CommitLog::getStatus(TxnId xid) const {
-    if (xid == INVALID_TXN_ID) return Status::InProgress;
-
-    std::lock_guard<std::mutex> lock(mutex_);
-    uint64_t segNo = segmentNumber(xid);
+const CommitLog::Segment& CommitLog::currentSegment(TxnId xid) const {
+    const auto segNo = segmentNumber(xid);
     ensureSegment(segNo);
     refreshSegmentIfChanged(segNo);
+    return segments_.at(segNo);
+}
 
-    const Segment& seg = segments_[segNo];
-    size_t off = byteOffset(xid);
-    uint8_t shift = shiftForXid(xid);
-    uint8_t bits = (seg.data[off] >> shift) & 0x03;
-    return bitsToStatus(bits);
+CommitLog::Status CommitLog::getStatus(TxnId xid) const {
+    if (xid == INVALID_TXN_ID) return Status::InProgress;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return unpackStatus(currentSegment(xid).data[byteOffset(xid)], xid);
+}
+
+CommitLog::Status CommitLog::HeapPageReader::getStatus(TxnId xid) {
+    if (xid == INVALID_TXN_ID) return Status::InProgress;
+    const auto block = xid / xidsPerBlock;
+    const auto offset = byteOffset(xid);
+    const auto index = offset % blockBytes;
+    const size_t slot = blocks_[recent_].number == block ? recent_ : 1 - recent_;
+    auto& entry = blocks_[slot];
+    if (entry.number == block) {
+        const auto status = unpackStatus(entry.bytes[index], xid);
+        if (status == Status::Committed || status == Status::Aborted) {
+            recent_ = slot;
+            return status;
+        }
+    }
+
+    auto& other = blocks_[1 - slot];
+    const auto previous = other.number;
+    entry.number = other.number = noBlock;
+    std::lock_guard<std::mutex> lock(log_.mutex_);
+    const auto& segment = log_.currentSegment(xid);
+    if (segment.fileIdentityValid && !segment.dirty) {
+        std::copy_n(segment.data.data() + (offset - index), blockBytes, entry.bytes.begin());
+        entry.number = block;
+        recent_ = slot;
+        if (previous != noBlock) {
+            // A peer may have replaced the segment. Both windows into that
+            // file must come from the newly validated bytes.
+            const auto otherXid = previous * xidsPerBlock;
+            if (segmentNumber(otherXid) == segmentNumber(xid))
+                std::copy_n(segment.data.data() + byteOffset(otherXid), blockBytes, other.bytes.begin());
+            other.number = previous;
+        }
+    }
+    return unpackStatus(segment.data[offset], xid);
 }
 
 void CommitLog::setStatus(TxnId xid, Status status) {

@@ -766,7 +766,9 @@ bool StorageEngine::ReadView::isVisible(uint64_t rowTxnId) const {
 }
 
 // Visibility using the current PostgreSQL-style HeapTupleHeader.
-bool StorageEngine::ReadView::isVisible(const char* rowBuffer, size_t len, uint32_t formatVersion) const {
+template<class StatusReader>
+static bool visibleHeapTuple(const StorageEngine::ReadView& view, StatusReader* commitLog,
+                             const char* rowBuffer, size_t len, uint32_t formatVersion) {
     if (len == 0) return false;
     if (!usesHeapTupleHeader(formatVersion)) return false;
 
@@ -779,8 +781,8 @@ bool StorageEngine::ReadView::isVisible(const char* rowBuffer, size_t len, uint3
     uint32_t cmax = htup->t_fields.t_cid;
     bool comboResolved = true;
     if ((htup->t_infomask & HEAP_COMBOCID) != 0) {
-        const auto combo = comboCommandIds.find(htup->t_fields.t_cid);
-        if (combo == comboCommandIds.end()) {
+        const auto combo = view.comboCommandIds.find(htup->t_fields.t_cid);
+        if (combo == view.comboCommandIds.end()) {
             comboResolved = false;
         } else {
             cmin = combo->second.first;
@@ -800,21 +802,21 @@ bool StorageEngine::ReadView::isVisible(const char* rowBuffer, size_t len, uint3
         xminVisible = true;
     } else if (xminInv) {
         xminVisible = false;
-    } else if (xmin == creatorTxnId) {
-        if (commandIdVisibility) {
+    } else if (xmin == view.creatorTxnId) {
+        if (view.commandIdVisibility) {
             // A command reads the transaction snapshot from its start.  Its
             // own inserts (cmin >= curcid) are not visible to sibling CTEs or
             // the outer query until the command counter advances.
             if (!comboResolved) return false;
-            xminVisible = cmin < currentCommandId;
+            xminVisible = cmin < view.currentCommandId;
         } else {
             xminVisible = true;
         }
-    } else if (activeTxnIds.count(xmin)) {
+    } else if (view.activeTxnIds.count(xmin)) {
         xminVisible = false; // transaction is still in progress
-    } else if (subTxnIds.count(xmin)) {
+    } else if (view.subTxnIds.count(xmin)) {
         xminVisible = false; // subtransaction in progress
-    } else if (xmin >= lowLimitId) {
+    } else if (xmin >= view.lowLimitId) {
         xminVisible = false;
     } else if (commitLog) {
         // CLOG is authoritative when it is available.  PITR can deliberately
@@ -837,18 +839,18 @@ bool StorageEngine::ReadView::isVisible(const char* rowBuffer, size_t len, uint3
     if (xmaxIsLock(htup)) return true;     // xmax is only a lock, not deletion
 
     bool xmaxVisible = false; // true means row is still visible (delete not committed)
-    if (xmax == creatorTxnId) {
-        if (commandIdVisibility) {
+    if (xmax == view.creatorTxnId) {
+        if (view.commandIdVisibility) {
             if (!comboResolved) return false;
             // A delete/update performed by this command is outside the
             // command snapshot, so the OLD version remains visible.
-            xmaxVisible = cmax >= currentCommandId;
+            xmaxVisible = cmax >= view.currentCommandId;
         } else {
             xmaxVisible = false; // current tx deleted it
         }
-    } else if (activeTxnIds.count(xmax) || subTxnIds.count(xmax)) {
+    } else if (view.activeTxnIds.count(xmax) || view.subTxnIds.count(xmax)) {
         xmaxVisible = true; // prepared/in-progress delete is not committed
-    } else if (xmax >= lowLimitId) {
+    } else if (xmax >= view.lowLimitId) {
         xmaxVisible = true;
     } else if (commitLog) {
         // As with xmin, a restored timeline's CLOG overrides stale source-
@@ -863,6 +865,10 @@ bool StorageEngine::ReadView::isVisible(const char* rowBuffer, size_t len, uint3
     }
 
     return xmaxVisible;
+}
+
+bool StorageEngine::ReadView::isVisible(const char* rowBuffer, size_t len, uint32_t formatVersion) const {
+    return visibleHeapTuple(*this, commitLog, rowBuffer, len, formatVersion);
 }
 
 static std::string trim(const std::string& s) {
@@ -10764,10 +10770,13 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
             if (!buffer) throw DbError("58030", "could not read heap page");
             guard.pinned = true;
             PageWrapper page(buffer, state->allocator->pageSize(), table.formatVersion);
+            std::optional<CommitLog::HeapPageReader> statuses;
+            if (state->view.commitLog) statuses.emplace(*state->view.commitLog);
             page.forEachLive([&](uint16_t slotId, const char* bytes, size_t length) {
                 checkForQueryInterrupt();
                 const auto payload = scanPayloadOffset(bytes, length, table.formatVersion, table.len());
-                if (!payload || !state->view.isVisible(bytes, length, table.formatVersion)) return;
+                if (!payload || !visibleHeapTuple(state->view, statuses ? &*statuses : nullptr,
+                                                  bytes, length, table.formatVersion)) return;
                 const size_t offset = *payload;
                 if (partitioned && !scanPayloadMatchesTuple(
                         table, bytes + offset, length - offset, castHeapHeader(bytes))) {

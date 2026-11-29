@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dbms_defs.h"
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -60,6 +61,28 @@ public:
     // 获取事务状态（未找到段文件时返回 InProgress）
     Status getStatus(TxnId xid) const;
 
+    // One instance per pinned heap page, discarded before yielding rows.
+    // Only finalized states from a published segment can satisfy later reads.
+    class HeapPageReader {
+    public:
+        explicit HeapPageReader(const CommitLog& log) : log_(log) {}
+        Status getStatus(TxnId xid);
+
+    private:
+        static constexpr size_t blockBytes = 64;
+        static constexpr TxnId xidsPerBlock = 4 * blockBytes;
+        static_assert(kSegmentFileSize % blockBytes == 0);
+        static constexpr TxnId noBlock = UINT64_MAX;
+        struct Block {
+            TxnId number = noBlock;
+            std::array<uint8_t, blockBytes> bytes{};
+        };
+        const CommitLog& log_;
+        // xmin and xmax can be far apart on updated or deleted heap tuples.
+        std::array<Block, 2> blocks_;
+        size_t recent_ = 0;
+    };
+
     // 设置单个事务状态
     void setStatus(TxnId xid, Status status);
 
@@ -95,6 +118,8 @@ private:
     };
     mutable std::unordered_map<uint64_t, Segment> segments_;
 
+    // The caller holds mutex_ while reading the returned segment.
+    const Segment& currentSegment(TxnId xid) const;
     std::string segmentPath(uint64_t segNo) const;
     void loadSegment(uint64_t segNo) const;
     void refreshSegmentIfChanged(uint64_t segNo) const;
@@ -107,7 +132,7 @@ private:
     static size_t byteOffset(TxnId xid);
     static uint8_t shiftForXid(TxnId xid);
     static uint8_t statusBits(Status s);
-    static Status bitsToStatus(uint8_t bits);
+    static Status unpackStatus(uint8_t byte, TxnId xid);
 };
 
 } // namespace dbms
