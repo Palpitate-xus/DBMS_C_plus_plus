@@ -3371,12 +3371,12 @@ static bool handleCommitPrepared(const string& sql, Session& s) {
     }
     auto res = g_engine.commitPrepared(xid);
     if (res == DBStatus::OK) {
-        dbms::advisoryLockManager().finishPrepared(xid);
         cout << "COMMIT PREPARED " << xid << endl;
         log(s.username, "commit prepared " + xid, getTime());
     } else if (res == DBStatus::TABLE_NOT_FOUND) {
-        cout << "Prepared transaction not found" << endl;
-        return true;
+        throw dbms::DbError("42704", "prepared transaction does not exist");
+    } else if (res == DBStatus::PREPARED_TRANSACTION_BUSY) {
+        throw dbms::DbError("55000", "prepared transaction is busy");
     } else {
         cout << "COMMIT PREPARED failed" << endl;
         return true;
@@ -3439,12 +3439,12 @@ static bool handleRollbackPrepared(const string& sql, Session& s) {
     }
     auto res = g_engine.rollbackPrepared(xid);
     if (res == DBStatus::OK) {
-        dbms::advisoryLockManager().finishPrepared(xid);
         cout << "ROLLBACK PREPARED " << xid << endl;
         log(s.username, "rollback prepared " + xid, getTime());
     } else if (res == DBStatus::TABLE_NOT_FOUND) {
-        cout << "Prepared transaction not found" << endl;
-        return true;
+        throw dbms::DbError("42704", "prepared transaction does not exist");
+    } else if (res == DBStatus::PREPARED_TRANSACTION_BUSY) {
+        throw dbms::DbError("55000", "prepared transaction is busy");
     } else {
         cout << "ROLLBACK PREPARED failed" << endl;
         return true;
@@ -5560,27 +5560,13 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
                     "NOTIFY (SQLSTATE 0A000)" << endl;
             return true;
         }
-        auto res = g_engine.prepareTransaction(xid);
+        auto res = g_engine.prepareTransaction(xid, advisoryOwner(s));
         if(res!=DBStatus::OK && !g_engine.inTransaction()) {
             s.searchPathTransaction.finish(s.searchPath,false);
             s.workMem.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
         }
         if (res == DBStatus::OK) {
-            if (!dbms::advisoryLockManager().prepareTransaction(
-                    advisoryOwner(s), xid)) {
-                (void)g_engine.rollbackPrepared(xid);
-                dbms::advisoryLockManager().releaseTransaction(
-                    advisoryOwner(s));
-                rollbackNotificationTransaction(s);
-                s.searchPathTransaction.finish(s.searchPath,false);
-                s.workMem.finish(false);
-                s.timeouts.finish(false, g_engine.getLockManager());
-                cout << "ERROR: advisory lock ownership could not be "
-                        "transferred to prepared transaction (SQLSTATE "
-                        "XX000)" << endl;
-                return true;
-            }
             s.searchPathTransaction.finish(s.searchPath,true);
             s.workMem.finish(true);
             s.timeouts.finish(true, g_engine.getLockManager());
@@ -5598,7 +5584,11 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
                 cout << "ERROR: no active transaction (SQLSTATE 25P01)" << endl;
             }
         } else if (res == DBStatus::DUPLICATE_KEY) {
-            cout << "Transaction ID already exists" << endl;
+            cout << "ERROR: transaction ID already exists (SQLSTATE 42710)" << endl;
+        } else if (res == DBStatus::INTERNAL_ERROR) {
+            dbms::advisoryLockManager().releaseTransaction(advisoryOwner(s));
+            rollbackNotificationTransaction(s);
+            cout << "ERROR: could not transfer advisory locks to prepared transaction (SQLSTATE XX000)" << endl;
         } else if (res == DBStatus::UNIQUE_VIOLATION ||
                    res == DBStatus::CHECK_VIOLATION ||
                    res == DBStatus::FOREIGN_KEY_VIOLATION ||

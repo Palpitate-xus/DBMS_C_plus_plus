@@ -1299,6 +1299,7 @@ public:
 
     // Two-phase commit (PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED)
     DBStatus prepareTransaction(const std::string& xid);
+    DBStatus prepareTransaction(const std::string& xid, std::optional<uint64_t> advisoryOwner);
     DBStatus commitPrepared(const std::string& xid);
     DBStatus rollbackPrepared(const std::string& xid);
     std::vector<std::string> listPreparedTransactions() const;
@@ -2864,6 +2865,10 @@ private:
     std::chrono::steady_clock::time_point lastBackgroundCheckpoint_;
 
     // Backend-local transaction and sequence state for lastval().
+    DBStatus finishPrepared(const std::string& xid, bool commit);
+    DBStatus commitPreparedRecord(const std::string& xid);
+    DBStatus rollbackPreparedRecord(const std::string& xid);
+
     struct TransactionContext {
         std::map<std::string, bool> constraintMode; // name -> deferred?
         std::map<uint64_t, std::vector<DeferredCheck>> deferredChecks;

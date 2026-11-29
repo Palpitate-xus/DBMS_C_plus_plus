@@ -153,6 +153,41 @@ def main():
         expect(second, "SELECT pg_try_advisory_lock(80);", [["t"]], [16])
         expect(second, "SELECT pg_advisory_unlock(80);", [["t"]], [16])
 
+        # One backend can finalize a name. Reusing it immediately must not
+        # release the advisory locks belonging to the next transaction.
+        gid = "advisory-racing-decision"
+        for turn in range(16):
+            assert query(first, "BEGIN")[1] is None
+            expect(first, "SELECT pg_advisory_xact_lock(81)", [[""]], [2278])
+            assert query(first, f"PREPARE TRANSACTION '{gid}'")[1] is None
+            expect(second, "SELECT pg_try_advisory_lock(81)", [["f"]], [16])
+
+            actions = (f"COMMIT PREPARED '{gid}'", f"ROLLBACK PREPARED '{gid}'")
+            if turn % 2:
+                actions = actions[::-1]
+            contenders = (second, third)
+            for connection, sql in zip(contenders, actions):
+                connection.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+            responses = []
+            for connection in contenders:
+                messages = client.read_until_ready(connection)
+                assert messages[-1] == (b"Z", b"I"), messages
+                _, status, _, _, tag, _ = runner.decode_wire_result(messages, include_types=True)
+                responses.append(status or tag)
+            assert sum(reply in ("COMMIT PREPARED", "ROLLBACK PREPARED") for reply in responses) == 1, responses
+            assert all(reply in ("COMMIT PREPARED", "ROLLBACK PREPARED", "42704", "55000")
+                       for reply in responses), responses
+            assert query(second, actions[0])[1] == "42704"
+            expect(second, "SELECT pg_try_advisory_lock(81)", [["t"]], [16])
+            expect(second, "SELECT pg_advisory_unlock(81)", [["t"]], [16])
+
+        assert query(first, "BEGIN")[1] is None
+        assert query(first, f"PREPARE TRANSACTION '{gid}'")[1] is None
+        assert query(second, "BEGIN")[1] is None
+        assert query(second, f"PREPARE TRANSACTION '{gid}'")[1] == "42710"
+        assert query(second, "ROLLBACK")[1] is None
+        assert query(third, f"ROLLBACK PREPARED '{gid}'")[1] is None
+
         # Session cleanup paths release locks without disturbing other owners.
         expect(first, "SELECT pg_advisory_lock(89);", [[""]], [2278])
         expect(first, "SELECT pg_advisory_unlock_all();", [[""]], [2278])

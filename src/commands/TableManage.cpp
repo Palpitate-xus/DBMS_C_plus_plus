@@ -47,6 +47,7 @@
 #include "common/NotificationManager.h"
 #include "common/QueryHostProvider.h"
 #include "process/OutputCapture.h"
+#include "process/AdvisoryLockManager.h"
 #include "common/sha256.h"
 #include "commands/BackupManifestCreationSha256.h"
 #include "commands/RestoreTransactionHorizon.h"
@@ -64377,6 +64378,50 @@ static bool validPreparedXid(const std::string& xid) {
     return true;
 }
 
+// One persistent lock file reserves a GID across backends and processes.
+// Each name uses its own byte range and the reservation lasts through the
+// terminal WAL record and removal of the prepared state file.
+class PreparedNameLock {
+public:
+    explicit PreparedNameLock(const std::string& xid) {
+        const auto path = preparedDir().parent_path() / ".prepared-names.lock";
+        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd_ < 0) {
+            if (errno == ENOENT) status_ = DBStatus::TABLE_NOT_FOUND;
+            return;
+        }
+        struct stat info {};
+        if (::fstat(fd_, &info) != 0 || !S_ISREG(info.st_mode)) return;
+
+        const auto digest = SHA256::digestBytes(xid);
+        uint64_t offset = 0;
+        for (size_t i = 0; i < sizeof(offset); ++i) offset = (offset << 8) | digest[i];
+        struct flock lock {};
+        lock.l_type = F_WRLCK;
+        lock.l_whence = SEEK_SET;
+        lock.l_start = static_cast<off_t>(offset & (static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - 1));
+        lock.l_len = 1;
+        int result;
+        do {
+            result = ::fcntl(fd_, F_OFD_SETLK, &lock);
+        } while (result < 0 && errno == EINTR);
+        if (result == 0) status_ = DBStatus::OK;
+        else if (errno == EACCES || errno == EAGAIN) status_ = DBStatus::PREPARED_TRANSACTION_BUSY;
+    }
+
+    ~PreparedNameLock() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+
+    PreparedNameLock(const PreparedNameLock&) = delete;
+    PreparedNameLock& operator=(const PreparedNameLock&) = delete;
+    DBStatus status() const { return status_; }
+
+private:
+    int fd_ = -1;
+    DBStatus status_ = DBStatus::IO_ERROR;
+};
+
 static bool writePreparedFileAtomically(const std::filesystem::path& target,
                                         const std::string& contents) {
     const auto parent = target.parent_path();
@@ -64660,6 +64705,11 @@ static PreparedTerminalState preparedTerminalState(
 }
 
 DBStatus StorageEngine::prepareTransaction(const std::string& xid) {
+    return prepareTransaction(xid, std::nullopt);
+}
+
+DBStatus StorageEngine::prepareTransaction(const std::string& xid,
+                                            std::optional<uint64_t> advisoryOwner) {
     if (transactionContext().rollbackPending) return DBStatus::IO_ERROR;
     if (!transactionContext().inTransaction) return DBStatus::INVALID_VALUE;
     if (!validPreparedXid(xid)) return DBStatus::INVALID_VALUE;
@@ -64713,6 +64763,10 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid) {
             transactionContext().deferredChecks.erase(it);
         }
     }
+
+    const PreparedNameLock reservation(xid);
+    if (reservation.status() == DBStatus::PREPARED_TRANSACTION_BUSY) return DBStatus::DUPLICATE_KEY;
+    if (reservation.status() != DBStatus::OK) return reservation.status();
 
     auto& preparingContext = transactionContext();
     for (const auto& entry : preparingContext.txnLog) {
@@ -64887,6 +64941,10 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid) {
     transactionContext().ddlUndoSizeAtBackup = 0;
     transactionContext().preserveBackupOnRollback = false;
     transactionContext().txnDB.clear();
+    if (advisoryOwner && !advisoryLockManager().prepareTransaction(*advisoryOwner, xid)) {
+        (void)rollbackPreparedRecord(xid);
+        return DBStatus::INTERNAL_ERROR;
+    }
     return DBStatus::OK;
 }
 
@@ -64909,8 +64967,23 @@ static bool canUseLivePreparedCaches(const StorageEngine& engine, const std::str
 }
 
 DBStatus StorageEngine::commitPrepared(const std::string& xid) {
-    if (transactionContext().inTransaction) return DBStatus::INVALID_VALUE;
-    if (!validPreparedXid(xid)) return DBStatus::INVALID_VALUE;
+    return finishPrepared(xid, true);
+}
+
+DBStatus StorageEngine::rollbackPrepared(const std::string& xid) {
+    return finishPrepared(xid, false);
+}
+
+DBStatus StorageEngine::finishPrepared(const std::string& xid, bool commit) {
+    if (transactionContext().inTransaction || !validPreparedXid(xid)) return DBStatus::INVALID_VALUE;
+    const PreparedNameLock reservation(xid);
+    if (reservation.status() != DBStatus::OK) return reservation.status();
+    const auto status = commit ? commitPreparedRecord(xid) : rollbackPreparedRecord(xid);
+    if (status == DBStatus::OK) advisoryLockManager().finishPrepared(xid);
+    return status;
+}
+
+DBStatus StorageEngine::commitPreparedRecord(const std::string& xid) {
     std::filesystem::path pfile = preparedPath(xid);
     if (!std::filesystem::exists(pfile)) return DBStatus::TABLE_NOT_FOUND;
 
@@ -65088,9 +65161,7 @@ DBStatus StorageEngine::commitPrepared(const std::string& xid) {
     return DBStatus::OK;
 }
 
-DBStatus StorageEngine::rollbackPrepared(const std::string& xid) {
-    if (transactionContext().inTransaction) return DBStatus::INVALID_VALUE;
-    if (!validPreparedXid(xid)) return DBStatus::INVALID_VALUE;
+DBStatus StorageEngine::rollbackPreparedRecord(const std::string& xid) {
     std::filesystem::path pfile = preparedPath(xid);
     if (!std::filesystem::exists(pfile)) return DBStatus::TABLE_NOT_FOUND;
 
