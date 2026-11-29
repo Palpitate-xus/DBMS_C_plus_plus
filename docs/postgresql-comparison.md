@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 核对同一次修改涉及的多个旧编号
+
+PostgreSQL 18.6 在事务结束前执行排队的检查。`NO ACTION` 先查旧键是否有新的父记录继续提供，再查子表是否仍引用旧键。SQLite 在父行变化时匹配子行并调整待处理的违约计数。DuckDB 为外键建立 ART 索引，供写入时检查。[PostgreSQL 排队检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L4945) · [PostgreSQL 外键查询](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L687) · [SQLite 外键实现](https://github.com/sqlite/sqlite/blob/master/src/fkey.c#L627) · [DuckDB 索引](https://duckdb.org/docs/current/guides/performance/indexing)
+
+本库用一次最新的可见性检查处理同一普通外键上连续排队的旧键。对需要扫描的常见唯一键，父表、子表各扫一次。判断范围只包括本次修改的旧键，保留 `NOT VALID` 外键早期数据的行为。[回归测试](test-report.md#deferred-parent-batch-tests) · [耗时对照](performance-report-2026-10-30.md#deferred-parent-batch-cost)
+
 ## 2026-11-29 · 从索引找到外键引用的记录
 
 PostgreSQL 保存外键查询的执行计划，让规划器为键值查询选择访问方式。SQLite 在写入时查索引并增减待处理的违约计数，也建议为引用列建索引以减少反向扫描。DuckDB 用 ART 索引维护主键、唯一和外键约束。[PostgreSQL 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L2304) · [SQLite 实现](https://github.com/sqlite/sqlite/blob/master/src/fkey.c#L290) · [SQLite 外键索引](https://www.sqlite.org/foreignkeys.html#fk_indexes) · [DuckDB 索引](https://duckdb.org/docs/current/guides/performance/indexing)

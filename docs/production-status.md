@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 一次核对多个旧编号
+
+连续改变同一普通外键引用的多个编号后，数据库可以合并检查。若还有记录引用已经消失的编号，提交会撤销整笔修改。对原先未验证的约束，检查限于这次改动的旧编号。[测试报告](test-report.md#deferred-parent-batch-tests) · [性能报告](performance-report-2026-10-30.md#deferred-parent-batch-cost)
+
 ## 2026-11-29 · 批量更新后可以通过索引核对编号
 
 提交时，受支持的单列唯一键可通过现有索引找到候选记录，再按当前可见性、真实空值和完整键值确认。查不到有效记录时继续扫描表。已核对短键、空字符串、长键、同一或不同编号的写入，以及失败后的回滚和预备事务恢复。[测试报告](test-report.md#deferred-key-index-checks) · [性能报告](performance-report-2026-10-30.md#deferred-key-index-cost)
