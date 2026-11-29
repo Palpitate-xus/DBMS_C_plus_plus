@@ -158,6 +158,24 @@ def check_concurrent_ignore_arbiter(client, runner, writer_sock, reader_sock):
     reader("SELECT id,k FROM oc_column ORDER BY id", "SELECT 2", (("1", "10"), ("3", "11")))
 
 
+def check_repeated_conflict_update(client, runner, sock):
+    query = partial(check_query, client, runner, sock)
+    query("CREATE TABLE oc_update_once(id int PRIMARY KEY,k int UNIQUE,n int)", "CREATE TABLE")
+    query("INSERT INTO oc_update_once VALUES(1,10,7)", "INSERT 0 1")
+    query("BEGIN", "BEGIN", ready=b"T")
+    query("INSERT INTO oc_update_once VALUES(9,99,99)", "INSERT 0 1", ready=b"T")
+    query("SAVEPOINT prior_update", "SAVEPOINT", ready=b"T")
+    sql = "INSERT INTO oc_update_once VALUES(2,10,8),(3,10,9) ON CONFLICT(k) DO UPDATE SET n=excluded.n"
+    query(sql + " WHERE excluded.n=8 RETURNING n", state="21000", ready=b"E")
+    query("ROLLBACK TO SAVEPOINT prior_update", "ROLLBACK", ready=b"T")
+    query("SELECT id,n FROM oc_update_once ORDER BY id", "SELECT 2", (("1", "7"), ("9", "99")), ready=b"T")
+    query(sql + " WHERE excluded.n=9 RETURNING n", "INSERT 0 1", (("9",),), ready=b"T")
+    query("COMMIT", "COMMIT")
+    query("INSERT INTO oc_update_once VALUES(4,40,40),(4,41,41) ON CONFLICT(id) DO UPDATE SET n=excluded.n",
+          state="21000")
+    query("SELECT id,n FROM oc_update_once ORDER BY id", "SELECT 2", (("1", "9"), ("9", "99")))
+
+
 def check_waiting_insert_keeps_definition(client, runner, writer_sock, reader_sock, ddl_sock):
     writer = partial(check_query, client, runner, writer_sock)
     reader = partial(check_query, client, runner, reader_sock)
@@ -340,6 +358,7 @@ def main():
             with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as ddl:
                 client.startup(ddl, "alice", "info")
                 check_waiting_insert_keeps_definition(client, runner, server["sock"], peer, ddl)
+        check_repeated_conflict_update(client, runner, server["sock"])
         check_ignore_arbiter_recovery(client, runner, server)
         print("[ON CONFLICT CONSTRAINT PROTOCOL E2E] passed")
     finally:

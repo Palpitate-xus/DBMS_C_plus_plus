@@ -3446,7 +3446,7 @@ bool loadConflictTargetRow(const std::string& currentDB,
                            const std::vector<std::string>& targetColumns,
                            const SqlRow& targetValues,
                            SqlRow& rowValues,
-                           bool* scanFailed = nullptr) {
+                           bool* scanFailed = nullptr, bool conflictUpdate = false) {
     if (scanFailed) *scanFailed = false;
     if (targetColumns.empty()) return false;
 
@@ -3467,6 +3467,22 @@ bool loadConflictTargetRow(const std::string& currentDB,
         }
         targetIndices.push_back(targetIndex);
     }
+
+    std::optional<StorageEngine::ReadView> conflictView;
+    if (conflictUpdate && table.formatVersion == DATA_FILE_FORMAT_VERSION &&
+        table.partitionType == TableSchema::PartitionType::None) {
+        if (const auto* snapshot = g_engine.getCurrentReadView(); snapshot && snapshot->commandIdVisibility) {
+            // Keep the statement's snapshot of other transactions while
+            // admitting this command's own new tuple versions for arbitration.
+            conflictView = *snapshot;
+            conflictView->commandIdVisibility = false;
+        }
+    }
+    const auto* view = conflictView ? &*conflictView : nullptr;
+    const auto checkRepeatedWrite = [](bool writtenByCommand) {
+        if (writtenByCommand)
+            throw DbError("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time");
+    };
 
     auto captureRow = [&](const std::string& rowBuffer, SqlRow& output) {
         output.clear();
@@ -3492,14 +3508,14 @@ bool loadConflictTargetRow(const std::string& currentDB,
             int64_t rid = 0;
             if (index->search(*targetValues.at(targetColumn), rid)) {
                 std::string rowBuffer;
-                PageAllocator* allocator =
-                    g_engine.getPageAllocator(currentDB, tableName);
-                if (allocator && g_engine.readVisibleRowByRid(
-                        currentDB, allocator, rid, rowBuffer, table)) {
+                bool writtenByCommand = false;
+                if (g_engine.readIndexedRowByRid(currentDB, tableName, rid, rowBuffer, table,
+                                                 view, nullptr, view ? &writtenByCommand : nullptr)) {
                     SqlRow candidate;
                     captureRow(rowBuffer, candidate);
                     if (conflictTargetMatches(
                             table, targetColumns, targetValues, candidate)) {
+                        checkRepeatedWrite(writtenByCommand);
                         rowValues = std::move(candidate);
                         return true;
                     }
@@ -3509,6 +3525,7 @@ bool loadConflictTargetRow(const std::string& currentDB,
     }
 
     bool found = false;
+    bool writtenByCommand = false;
     if (!g_engine.forEachRow(currentDB, tableName,
                         [&](uint32_t, uint16_t, const char* data, size_t len) {
         if (found) return;
@@ -3519,11 +3536,13 @@ bool loadConflictTargetRow(const std::string& currentDB,
                 table, targetColumns, targetValues, candidate)) {
             rowValues = std::move(candidate);
             found = true;
+            writtenByCommand = view && g_engine.currentScanRowWasWrittenByCommand(table, data, len);
         }
-    })) {
+    }, view)) {
         if (scanFailed) *scanFailed = true;
         return false;
     }
+    checkRepeatedWrite(writtenByCommand);
     return found;
 }
 
@@ -4072,7 +4091,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 bool targetScanFailed = false;
                 if (!loadConflictTargetRow(
                         s.currentDB, resolvedTable, table, conflictTarget,
-                        targetValues, targetRow, &targetScanFailed)) {
+                        targetValues, targetRow, &targetScanFailed, true)) {
                     if (targetScanFailed) {
                         std::cout << "ON CONFLICT target scan failed" << std::endl;
                     } else {

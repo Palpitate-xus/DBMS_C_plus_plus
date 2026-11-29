@@ -8507,6 +8507,26 @@ static bool scanPayloadMatchesTuple(const TableSchema& schema,
         (length != 0 || schema.len() == 0);
 }
 
+static bool tupleWasWrittenByCommand(const HeapTupleHeaderData& tuple,
+                                     const StorageEngine::ReadView& command) {
+    if (!command.commandIdVisibility || !command.creatorTxnId ||
+        tuple.t_fields.t_xmin != command.creatorTxnId) return false;
+    uint32_t insertedAt = tuple.t_fields.t_cid;
+    if (tuple.t_infomask & HEAP_COMBOCID) {
+        const auto resolved = command.comboCommandIds.find(insertedAt);
+        if (resolved == command.comboCommandIds.end()) return false;
+        insertedAt = resolved->second.first;
+    }
+    return insertedAt >= command.currentCommandId;
+}
+
+bool StorageEngine::currentScanRowWasWrittenByCommand(
+        const TableSchema& schema, const char* payload, size_t length) const {
+    const auto* tuple = g_scanHeapTuple;
+    return scanPayloadMatchesTuple(schema, payload, length, tuple) &&
+        tupleWasWrittenByCommand(*tuple, transactionContext().readView);
+}
+
 bool StorageEngine::captureCurrentScanNullBitmap(
     const TableSchema& schema, const char* payload, size_t length,
     std::vector<bool>& nulls) {
@@ -11147,7 +11167,15 @@ bool StorageEngine::readVisibleRowByRid(const std::string& dbname, PageAllocator
                                          const TableSchema& tbl,
                                          const ReadView* readView,
                                          bool* readFailed) const {
+    return readVisibleRowByRid(dbname, pa, rid, rowBuffer, tbl, readView, readFailed, nullptr);
+}
+
+bool StorageEngine::readVisibleRowByRid(const std::string& dbname, PageAllocator* pa,
+                                         int64_t rid, std::string& rowBuffer,
+                                         const TableSchema& tbl, const ReadView* readView,
+                                         bool* readFailed, bool* writtenByCommand) const {
     if (readFailed) *readFailed = false;
+    if (writtenByCommand) *writtenByCommand = false;
     if (!pa) {
         if (readFailed) *readFailed = true;
         return false;
@@ -11191,6 +11219,8 @@ bool StorageEngine::readVisibleRowByRid(const std::string& dbname, PageAllocator
     }
     if (visible) {
         rowBuffer = stripRowHeader(data, len, tbl.formatVersion, tbl.len());
+        if (writtenByCommand && usesHeapTupleHeader(tbl.formatVersion) && len >= sizeof(HeapTupleHeaderData))
+            *writtenByCommand = tupleWasWrittenByCommand(*castHeapHeader(data), transactionContext().readView);
     }
     return visible;
 }
@@ -11285,7 +11315,14 @@ bool StorageEngine::readIndexedRowByRid(const std::string& dbname,
                                         const TableSchema& tbl,
                                         const ReadView* readView,
                                         bool* readFailed) const {
+    return readIndexedRowByRid(dbname, tablename, rid, rowBuffer, tbl, readView, readFailed, nullptr);
+}
+
+bool StorageEngine::readIndexedRowByRid(const std::string& dbname, const std::string& tablename,
+                                        int64_t rid, std::string& rowBuffer, const TableSchema& tbl,
+                                        const ReadView* readView, bool* readFailed, bool* writtenByCommand) const {
     if (readFailed) *readFailed = false;
+    if (writtenByCommand) *writtenByCommand = false;
     uint32_t pageId = 0;
     uint16_t slotId = 0;
     decodeRid(rid, pageId, slotId);
@@ -11296,7 +11333,7 @@ bool StorageEngine::readIndexedRowByRid(const std::string& dbname,
     }
     PageAllocator* allocator = getPageAllocator(dbname, tablename);
     const bool visible = readVisibleRowByRid(
-        dbname, allocator, rid, rowBuffer, tbl, readView, readFailed);
+        dbname, allocator, rid, rowBuffer, tbl, readView, readFailed, writtenByCommand);
     lockManager_.pageUnlock(dbname, tablename, pageId);
     if (visible && transactionContext().inTransaction &&
         transactionContext().txnIsolationLevel == IsolationLevel::SERIALIZABLE &&

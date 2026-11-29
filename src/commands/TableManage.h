@@ -1727,6 +1727,8 @@ public:
     static bool captureCurrentScanNullBitmap(const TableSchema& schema,
                                              const char* payload, size_t length,
                                              std::vector<bool>& nulls);
+    bool currentScanRowWasWrittenByCommand(const TableSchema& schema,
+                                           const char* payload, size_t length) const;
     // Caller holds the relation's shared lock for the complete cursor lifetime.
     // Captures one MVCC view and heap extent, buffers at most one raw page,
     // and releases page locks/pins before returning any owned row. Partitioned
@@ -1778,6 +1780,10 @@ public:
                              const TableSchema& tbl,
                              const ReadView* readView = nullptr,
                              bool* readFailed = nullptr) const;
+
+    bool readIndexedRowByRid(const std::string& dbname, const std::string& tablename,
+                             int64_t rid, std::string& rowBuffer, const TableSchema& tbl,
+                             const ReadView* readView, bool* readFailed, bool* writtenByCommand) const;
 
     // Own the complete ordered prefix before exposing any row. An unavailable
     // prefix uses the caller's ordinary heap scan and sort.
@@ -2868,6 +2874,10 @@ private:
     DBStatus finishPrepared(const std::string& xid, bool commit);
     DBStatus commitPreparedRecord(const std::string& xid);
     DBStatus rollbackPreparedRecord(const std::string& xid);
+
+    bool readVisibleRowByRid(const std::string& dbname, PageAllocator* pa, int64_t rid,
+                             std::string& rowBuffer, const TableSchema& tbl, const ReadView* readView,
+                             bool* readFailed, bool* writtenByCommand) const;
 
     struct TransactionContext {
         std::map<std::string, bool> constraintMode; // name -> deferred?
