@@ -2,6 +2,32 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-11-29 Wait for a concurrent non-primary unique arbiter before skipping an insert",
+      "gap_ids": [
+        "CONS-01",
+        "DML-01",
+        "TXN-05"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/commands/DmlExecutor.cpp",
+        "src/commands/TableManage.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md",
+        "docs/postgresql-18-gap-audit.md"
+      ],
+      "tests": [
+        "tests/on_conflict_constraint_protocol_e2e_test.py",
+        "tests/unique_update_batch_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "PostgreSQL 18.6 agreed for single-column, named composite, and explicit composite index targets.",
+        "Isolation, binary parameters, privileges, unchanged command snapshots, and reuse after skipping passed.",
+        "The prepared row survived a forced restart and both decisions passed once the waiting statement timed out.",
+        "Concurrent DO UPDATE and ending an in-doubt transaction while a writer waits are still open."
+      ]
+    },
+    {
       "issue": "2026-11-29 Serialize ordinary INSERT and UPDATE on the same immediate UNIQUE key",
       "gap_ids": [
         "CONS-01"

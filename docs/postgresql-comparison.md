@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 导入时跳过正在写入的重复编号
+
+PostgreSQL 18.6 在读已提交下会等待竞争编号的事务，再决定是否插入。可重复读和可串行化还会检查冲突行是否在原来的快照里。SQLite 按每条记录处理 `ON CONFLICT`，并让写事务轮流执行。DuckDB 1.4 用乐观并发控制处理同时修改同一行的写入。[PostgreSQL 隔离规则](https://www.postgresql.org/docs/18/transaction-iso.html) · [SQLite 冲突处理](https://www.sqlite.org/lang_upsert.html) · [SQLite 并发写入](https://www.sqlite.org/isolation.html) · [DuckDB 并发](https://duckdb.org/docs/1.4/connect/concurrency)
+
+本库的受测修改把指定目标列的 `DO NOTHING` 判定放在唯一性检查里，并读取冲突编号的实际事务状态。原来的命令快照继续供语句里的其他查询使用。重启后有连接正在等预备事务时结束该事务，以及等到新记录后执行 `DO UPDATE`，仍有差距。[协议、权限与恢复测试](test-report.md#targeted-conflict-ignore-tests) · [性能对照](performance-report-2026-10-30.md#targeted-conflict-ignore-cost)
+
 ## 2026-11-29 · 并发写入时怎样核对编号
 
 PostgreSQL 18.6 在插入唯一索引时等待冲突事务，再检查对应记录。SQLite 同一时间只允许一笔写事务。DuckDB 1.4 在单进程内支持多个写入线程，同一行的并发修改由乐观并发控制处理。[PostgreSQL 唯一性检查](https://www.postgresql.org/docs/18/index-unique-checks.html) · [SQLite 隔离](https://www.sqlite.org/isolation.html) · [DuckDB 并发](https://www.duckdb.org/docs/1.4/connect/concurrency)

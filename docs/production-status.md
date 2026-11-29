@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 导入工单时可以跳过另一笔刚保存的编号
+
+指定工单编号为冲突目标时，数据库会等还在保存的同编号工单结束，再决定跳过还是添加新工单。已核对普通表的非主键唯一约束和普通唯一索引。更严格的隔离级别在看不到新提交的冲突行时，会要求重试事务。[操作示例](MANUAL.md#skip-duplicate-work-order-codes) · [测试结果](test-report.md#targeted-conflict-ignore-tests) · [性能报告](performance-report-2026-10-30.md#targeted-conflict-ignore-cost)
+
 ## 2026-11-29 · 两笔写入同时使用同一个唯一编号时会等待
 
 两笔事务同时给不同记录使用同一个唯一编号时，后来的写入会等待。如果先写入的那笔事务保存成功，后来的写入会收到重复编号错误。如果先写入的那笔事务撤销，后来的写入可以继续。[双连接和恢复测试](test-report.md#immediate-unique-concurrency-tests) · [性能对照](performance-report-2026-10-30.md#immediate-unique-concurrency-cost)

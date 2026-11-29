@@ -3347,6 +3347,20 @@ CREATE TABLE orders (
 );
 ```
 
+<a id="skip-duplicate-work-order-codes"></a>
+### 导入工单时跳过已占用的编号
+
+如果工单编号必须唯一，`ON CONFLICT (code) DO NOTHING` 会跳过编号已经占用的工单。下面的导入里，第二张工单的编号 10 已经存在，只有第三张工单会保存。
+
+```sql
+CREATE TABLE imported_work_orders (id int PRIMARY KEY, code int UNIQUE);
+INSERT INTO imported_work_orders VALUES (1, 10);
+INSERT INTO imported_work_orders VALUES (2, 10), (3, 20)
+    ON CONFLICT (code) DO NOTHING RETURNING id, code;
+```
+
+`RETURNING` 只返回 `(3, 20)`。如果另一笔事务还没确认同一个编号，默认隔离级别会等待。另一笔事务提交后跳过这条记录，撤销后便可继续插入。可重复读或可串行化事务如果发现编号属于自己看不到的较新记录，会收到 `40001`，需要重试整笔事务。其他列的约束仍会检查，例如编号可用但主键重复时会报错。[测试范围](test-report.md#targeted-conflict-ignore-tests)
+
 <a id="swap-work-order-codes"></a>
 ### 对调两张工单的编号
 

@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="targeted-conflict-ignore-tests"></a>
+## 2026-11-29 · 等另一笔写入结束后跳过重复编号
+
+在 PostgreSQL 18.6 和本库正式构建 `015764f9` 上核对普通非分区表。三种目标分别是单列唯一约束、具名复合唯一约束、显式复合唯一索引。默认隔离级别等待第一笔写入结束，再根据提交或撤销决定跳过或插入。可重复读和可串行化在旧快照看不到已提交的冲突行时返回 `40001`。核对了二进制参数、`RETURNING`、同一批写入里的重复编号和 `NULL`，以及语句里的独立查询是否仍读取原来的快照。[协议回归](../tests/on_conflict_constraint_protocol_e2e_test.py) · [PostgreSQL 18 隔离级别](https://www.postgresql.org/docs/18/transaction-iso.html)
+
+目标编号冲突时可跳过该行。目标编号可用但主键重复时，整条语句撤销。检查约束、默认值、自动编号和列读取权限也通过了用例。跳过时会释放仅用于这次检查的锁，较早已写入的记录仍受保护。强制终止程序后，预备事务继续保护编号。等待超时并退出后，可以执行提交或回滚，之后重试写入并在再次重启后读取结果。[协议和恢复回归](../tests/on_conflict_constraint_protocol_e2e_test.py)
+
+重启后另一连接正在等待编号时，`COMMIT PREPARED` 在本库返回 `XX000`。同表两条不同记录由两个事务分别进入预备状态时，本库也复现了结束失败。PostgreSQL 18.6 通过了这两种用例。并发 `DO UPDATE` 仍可能用到旧记录。单条语句重复更新同一目标、等待中的冲突行改号后重试插入，都复现了 SQLSTATE 差异。[PostgreSQL 18.6 两阶段事务实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/twophase.c)
+
 <a id="immediate-unique-concurrency-tests"></a>
 ## 2026-11-29 · 两笔事务写同一个唯一编号
 

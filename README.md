@@ -26,6 +26,13 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 ## 最近更新
 
 <details>
+<summary>导入工单遇到已占用的编号，可以跳过</summary>
+
+例如，甲正在保存编号 30 的工单，乙导入的一批工单也有编号 30。如果导入时选择跳过重复编号，数据库会等甲确认。甲保存成功后跳过这张，甲撤销后就能导入这张。
+
+</details>
+
+<details>
 <summary>两张工单同时填同一个编号，只能保存一张</summary>
 
 如果工单编号不能重复，甲给一张工单填了 30，还没确认保存，乙也给另一张工单填了 30，数据库会让乙先等。甲确认保存，乙就会收到重复编号提示。甲撤销，乙就能用 30。
@@ -36,13 +43,6 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 <summary>一次改多张工单的编号，少做重复检查</summary>
 
 一次修改多张工单的编号时，数据库会记住已经查过的信息。一项修改 96 张工单编号的本机测试中，用时少了约七成。
-
-</details>
-
-<details>
-<summary>工单改号后，原来的编号可以接着用</summary>
-
-一张工单正从 10 改成 11，另一张想用 10，数据库会先等改号完成。改号保存后，另一张就能用 10。改号撤销时，10 仍归原来的工单。
 
 </details>
 

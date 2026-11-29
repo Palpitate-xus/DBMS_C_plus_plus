@@ -1,10 +1,14 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 指定唯一编号的 DO NOTHING 等待后再决定
+
+普通非分区表上，以非主键唯一列、具名复合约束或普通复合唯一索引为目标的 `DO NOTHING` 已在正式构建 `015764f9` 上验证。读已提交等待写入结束，可重复读和可串行化核对原来的快照。另验证目标与其他约束的检查顺序、权限和重启后的编号保护。`CONS-01`、`DML-01` 和 `TXN-05` 仍为部分实现。主键、无目标形式的高隔离级别、并发 `DO UPDATE` 及预备事务在仍有等待连接时的结束路径均需后续验证和实现。[测试范围](test-report.md#targeted-conflict-ignore-tests)
+
 ## 2026-11-29 · 普通唯一约束防止并发提交重复编号
 
 以前的 `2c82560b` 在受测的 12 组普通 INSERT 和 UPDATE 配对中，有 10 组留下重复编号。新版 `1ca37b39` 通过了全部 12 组，另通过回滚后重试、复用刚删除的编号及预备事务重启测试。同一条 UPDATE 可以复用前面处理的行已腾出的编号。
 
-CONS-01 仍为部分实现。读已提交下，省略目标的 `ON CONFLICT DO NOTHING` 已能等待并正确跳过插入。指定目标列的并发 `ON CONFLICT(k)` 在等待后仍有差异。第一笔事务提交时，PostgreSQL 的 `DO NOTHING` 返回成功且插入零行，`DO UPDATE` 更新已有行。本库同一用例分别返回 `23505` 和 `XX000`，已存在的记录保留。可重复读下，PostgreSQL 对快照中看不到的后来提交行返回 `40001`，本库也存在上述两个错误代码差异。可延迟主键、分区唯一性和 `NULLS NOT DISTINCT` 仍有缺口。[双连接和恢复测试](test-report.md#immediate-unique-concurrency-tests) · [性能对照](performance-report-2026-10-30.md#immediate-unique-concurrency-cost)
+`1ca37b39` 在读已提交下支持省略目标的 `ON CONFLICT DO NOTHING` 等待后跳过插入。这个版本在指定目标列的并发用例中，`DO NOTHING` 和 `DO UPDATE` 分别返回 `23505` 和 `XX000`。同一用例在 PostgreSQL 18.6 中会分别跳过或更新已有行。可重复读下，PostgreSQL 18.6 对快照中看不到的后来提交行返回 `40001`。可延迟主键、分区唯一性和 `NULLS NOT DISTINCT` 仍有缺口。[双连接和恢复测试](test-report.md#immediate-unique-concurrency-tests) · [性能对照](performance-report-2026-10-30.md#immediate-unique-concurrency-cost)
 
 ## 2026-11-29 · 普通唯一键更新的耗时和并发差距
 
