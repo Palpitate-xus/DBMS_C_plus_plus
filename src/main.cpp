@@ -15967,6 +15967,7 @@ static std::string rewriteLateralOuterFrame(
                     }
                     for (const auto& arg : call->namedArgs) collect(arg.value.get());
                     collect(call->filter.get());
+                    for (const auto& key : call->aggregateOrderKeys) collect(key.expr.get());
                     if (!call->orderBy.empty()) {
                         dbms::SQLParser orderParser;
                         const auto order = orderParser.parse(

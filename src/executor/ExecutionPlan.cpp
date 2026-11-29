@@ -3051,6 +3051,12 @@ static bool matchesStoredComparison(StoredComparison comparison, int order) {
     return false;
 }
 
+static bool matchesIntegerIntervals(const StorageEngine::IntegerPartitionFilter& filter, int64_t value) {
+    const auto found = std::lower_bound(filter.intervals.begin(), filter.intervals.end(), value,
+        [](const IntegerInterval& interval, int64_t key) { return interval.second < key; });
+    return found != filter.intervals.end() && value >= found->first;
+}
+
 static std::optional<bool> storedPredicatesMatch(const StoredPredicates& predicates,
         StorageEngine& engine, const std::string& database, const TableSchema& schema,
         const std::string& row, const std::vector<bool>& nulls) {
@@ -3071,9 +3077,7 @@ static std::optional<bool> storedPredicatesMatch(const StoredPredicates& predica
             }
             const auto actual = predicate.integer->read(row);
             if (!actual) return {};
-            const auto found = std::lower_bound(filter.intervals.begin(), filter.intervals.end(), *actual,
-                [](const IntegerInterval& interval, int64_t value) { return interval.second < value; });
-            if (found == filter.intervals.end() || *actual < found->first) return false;
+            if (!matchesIntegerIntervals(filter, *actual)) return false;
             continue;
         }
         if (isNull) return false;
@@ -12908,11 +12912,12 @@ class GroupedFilters {
     struct Input {
         size_t index;
         std::string type;
-        GeneratedReadPtr generated;
     };
     struct Filter {
         Expr* expression = nullptr;
         std::optional<std::vector<Input>> inputs;
+        RowContext context;
+        std::optional<StorageEngine::IntegerPartitionFilter> integerRanges;
         std::vector<StorageEngine::Condition> conditions;
         std::vector<int8_t> results;
     };
@@ -12958,10 +12963,21 @@ public:
                     return true;
                 });
             if (known) {
+                filter.context = execution_->context();
                 filter.inputs.emplace();
-                for (size_t index : columns)
-                    filter.inputs->push_back({index, ExprHelper::canonicalResultTypeName(source_->columns[index].type),
-                                              execution_->generatedSourceRead(source_->ordinal, index)});
+                for (size_t index : columns) {
+                    if (auto read = execution_->generatedSourceRead(source_->ordinal, index))
+                        filter.context.setGeneratedBound(source_->ordinal, index, std::move(read), true);
+                    else filter.inputs->push_back({index, ExprHelper::canonicalResultTypeName(source_->columns[index].type)});
+                }
+                if (columns.size() == 1 && filter.inputs->size() == 1) {
+                    const auto& field = filter.inputs->front();
+                    if (field.type == compositeEqualityType(table.cols[field.index]) && storedIntegerField(table, field.index)) {
+                        size_t remaining = maxRangePredicateNodes;
+                        filter.integerRanges = integerKeyPredicate(filter.expression, source_->ordinal, field.index,
+                            field.type, &query, &remaining);
+                    }
+                }
             }
         }
     }
@@ -12987,17 +13003,26 @@ public:
         const auto it = filters_.find(&item);
         if (it == filters_.end()) return true;
         auto& filter = it->second;
+        if (filter.integerRanges) {
+            const size_t column = filter.inputs->front().index;
+            if (input.nulls.at(column)) return filter.integerRanges->matchesNull;
+            const auto& text = input.values.at(column);
+            int64_t value;
+            const auto* end = text.data() + text.size();
+            const auto parsed = std::from_chars(text.data(), end, value);
+            if (parsed.ec == std::errc{} && parsed.ptr == end)
+                return matchesIntegerIntervals(*filter.integerRanges, value);
+        }
         if (!filter.results.empty() && filter.results.at(index) >= 0) return filter.results[index] != 0;
         bool passes;
         if (filter.expression) {
-            auto context = execution_->context();
+            RowContext& context = filter.context;
             if (filter.inputs) {
-                for (const auto& field : *filter.inputs) {
-                    if (field.generated) context.setGeneratedBound(source_->ordinal, field.index, field.generated, true);
-                    else context.setBoundColumn(source_->ordinal, field.index,
+                for (const auto& field : *filter.inputs)
+                    context.setBoundColumn(source_->ordinal, field.index,
                         ExprValue(field.type, input.values.at(field.index), input.nulls.at(field.index)));
-                }
             } else {
+                context = execution_->context();
                 std::vector<ExprValue> values;
                 values.reserve(source_->columns.size());
                 for (size_t i = 0; i < source_->columns.size(); ++i)

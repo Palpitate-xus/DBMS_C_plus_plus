@@ -16627,6 +16627,25 @@ ExprValue ExprEvaluator::assignGenerated(const Expr* expression,const RowContext
     const auto& column=program.target;
     if(!program.assignmentState.empty())throw DbError(program.assignmentState,program.assignmentError);
     const std::string& target=program.assignmentType;
+    // A frozen builtin integer target already identifies its cast. Keep the
+    // integer codec (including narrowing and overflow) for typed integer input.
+    if (program.resultType && program.resultType->kind == DatumKind::Scalar &&
+        program.resultType->actualOid == program.resultType->codecOid && column.domainName.empty() &&
+        !column.isArray && !column.isUnsigned && !value.compound &&
+        (value.typeName == "smallint" || value.typeName == "integer" || value.typeName == "bigint")) {
+        std::optional<IntegerCastTarget> integer;
+        switch (program.resultType->actualOid) {
+            case 21: integer = IntegerCastTarget::SmallInt; break;
+            case 23: integer = IntegerCastTarget::Integer; break;
+            case 20: integer = IntegerCastTarget::BigInt; break;
+        }
+        if (integer) {
+            auto result = value.isNull ? ExprValue(integerCastTypeName(*integer), "", true)
+                                       : castToInteger(value, *integer);
+            result.collation = column.collation;
+            return result;
+        }
+    }
     ExprValue convertedInput;
     const ExprValue* input=&value;
     const bool characterArray=column.isArray && (column.dataType=="varchar" || column.dataType=="character varying" ||

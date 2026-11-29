@@ -121,6 +121,15 @@ def quoted_groups(client, sock):
         check(filtered, [('team', 23, 4), ('count', 20, 8)], [(1, 1), (2, 1)])
     finally:
         wire.command('RESET ROLE', 'RESET')
+    wire.command('INSERT INTO work(id,team,hours) VALUES(5,1,2),(6,1,NULL)', 'INSERT 0 2')
+    check('SELECT team,array_agg(id ORDER BY hours NULLS LAST,id DESC),'
+          "string_agg(id::text,',' ORDER BY hours DESC NULLS FIRST,id) "
+          'FROM work GROUP BY team ORDER BY team',
+          [('team', 23, 4), ('array_agg', 1007, -1), ('string_agg', 25, -1)],
+          [(1, [2, 5, 1, 6], '6,1,5,2'), (2, [4, 3], '3,4')])
+    check('SELECT team,count(*) FILTER (WHERE hours BETWEEN 0 AND 1 OR hours IS NULL),'
+          'count(*) FILTER (WHERE 1<hours AND hours<=2) FROM work GROUP BY team ORDER BY team',
+          [('team', 23, 4), ('count', 20, 8), ('count', 20, 8)], [(1, 2, 2), (2, 1, 0)])
     wire.command('DROP TABLE work', 'DROP TABLE')
     wire.command('DROP ROLE work_report_reader', 'DROP ROLE')
     wire.command('CREATE TABLE labels(id int,r int,"R" int GENERATED ALWAYS AS (id*2) VIRTUAL)', 'CREATE TABLE')

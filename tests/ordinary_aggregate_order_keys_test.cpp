@@ -29,6 +29,21 @@ int main() {
         assert(call->aggregateOrderKeys[1].ascending && !call->aggregateOrderKeys[1].nullsFirst);
         assert(dynamic_cast<ColumnRefExpr*>(call->aggregateOrderKeys[0].expr.get())->column == "k");
         ++checked;
+        for (const bool binding : {false, true}) {
+            const std::string sql = "SELECT array_agg(n ORDER BY k NULLS FIRST,n DESC),"
+                                    "string_agg(s,',' ORDER BY k NULLS FIRST,n DESC) FROM rows_";
+            auto parsed = binding ? parser.parseForBinding(sql) : parser.parse(sql);
+            const auto* statement = dynamic_cast<SelectStmt*>(parsed.stmt.get());
+            assert(parsed.success && statement && statement->selectList.size() == 2);
+            for (size_t i = 0; i < statement->selectList.size(); ++i) {
+                const auto* collection = dynamic_cast<FunctionCallExpr*>(statement->selectList[i].expr.get());
+                assert(collection && collection->args.size() == i + 1);
+                const auto& keys = collection->aggregateOrderKeys;
+                assert(keys.size() == 2 && keys[0].ascending && keys[0].nullsFirst && !keys[1].ascending);
+                assert(keys[0].expr->toString() == "k" && keys[1].expr->toString() == "n");
+                ++checked;
+            }
+        }
         auto pending = parser.parseForBinding("SELECT sum(1 ORDER BY 1 USING =)");
         select = dynamic_cast<SelectStmt*>(pending.stmt.get());
         call = select ? dynamic_cast<FunctionCallExpr*>(select->selectList.at(0).expr.get()) : nullptr;
@@ -116,6 +131,6 @@ int main() {
     check("SELECT sum(v ORDER BY k ASC)+0 FROM rows_", {{"0"}});
     check("SELECT sum(v ORDER BY k DESC)+0 FROM rows_", {{"1"}});
     check("SELECT sum(v ORDER BY k ASC)+sum(v ORDER BY k DESC) FROM rows_", {{"1"}});
-    assert(checked == 71);
+    assert(checked == 75);
     std::cout << "[ORDINARY AGGREGATE ORDER KEYS] checks=" << checked << '\n';
 }
