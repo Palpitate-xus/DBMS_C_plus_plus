@@ -15330,7 +15330,8 @@ bool indexedUniqueForeignKeyExists(StorageEngine& engine, const std::string& dat
 template<class FreshView, class Scan, class Match>
 DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table,
     const std::vector<size_t>& columns, const std::vector<std::string>& values,
-    const FreshView& freshView, const Scan& scan, const Match& match) {
+    const FreshView& freshView, const Scan& scan, const Match& match,
+    const StorageEngine::ReadView* conflictSnapshot = nullptr) {
     auto& locks = engine.getLockManager();
     const auto locked = lockConstraintKey(locks, table, columns,
         [&](size_t i) -> const std::string& { return values[i]; }, true);
@@ -15341,9 +15342,9 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
     for (;;) {
         const auto view = freshView();
         std::optional<Removal> removal;
-        bool duplicate = false;
+        DBStatus result = DBStatus::OK;
         if (!scan(view, [&](uint32_t page, uint16_t slot, const char* data, size_t len) {
-            if (duplicate) return;
+            if (result != DBStatus::OK) return;
             const int64_t rid = StorageEngine::encodeRid(page, slot);
             if (!match(rid, data, len)) return;
 
@@ -15360,9 +15361,15 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
                     return;
                 }
             }
-            duplicate = true;
+            if (conflictSnapshot && !tuple) {
+                result = DBStatus::CORRUPTED_DATA;
+            } else if (conflictSnapshot && !conflictSnapshot->isVisible(tuple->t_fields.t_xmin)) {
+                result = DBStatus::SERIALIZATION_FAILURE;
+            } else {
+                result = DBStatus::DUPLICATE_KEY;
+            }
         })) return DBStatus::IO_ERROR;
-        if (duplicate) return DBStatus::DUPLICATE_KEY;
+        if (result != DBStatus::OK) return result;
         if (!removal) return DBStatus::OK;
         if (!locks.rowLockShared(table.tablename, removal->first))
             return locks.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
@@ -32824,8 +32831,10 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
                                 const OwningSqlRow* arrayDomainInputs,
                                 const CopyInputOrder* copyInput,
                                 const SqlNewRowCheck* checkNewRow,
-                                InsertBatchSchema* batchSchema) {
+                                InsertBatchSchema* batchSchema,
+                                InsertConflictTarget* ignoreConflict) {
     if (conflictingRow) conflictingRow->clear();
+    if (ignoreConflict) ignoreConflict->skipped = false;
     const auto ownershipStatus = ensureDatabaseTransactionOwnership(dbname);
     if (ownershipStatus != DBStatus::OK) return ownershipStatus;
     std::map<std::string, std::string> values;
@@ -32850,6 +32859,7 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
     const size_t returnedRowStart = insertedRows ? insertedRows->size() : 0;
     const size_t returnedOwningStart = owningRows ? owningRows->size() : 0;
     if (!transactionContext().inTransaction) {
+        if (ignoreConflict) return DBStatus::INVALID_VALUE;
         bool usesLegacyPartitionRoute = false;
         if (tableExists(dbname, tablename)) {
             const TableSchema table = getTableSchema(dbname, tablename);
@@ -32923,7 +32933,7 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
     const DBStatus insertStatus =
         insertInternal(dbname, tablename, values, nullColumns, insertedRows,
                        identityOverride,owningRows,deferVirtualInputs,conflictingRow,arrayDomainInputs,
-            nullptr, copyInput, checkNewRow, batchSchema);
+            nullptr, copyInput, checkNewRow, batchSchema, nullptr, ignoreConflict);
     if (insertStatus != DBStatus::OK) {
         DBStatus rollbackStatus = DBStatus::OK;
         if (transactionContext().inTransaction && hasStatementSavepoint) {
@@ -32998,7 +33008,8 @@ DBStatus StorageEngine::insertInternal(
                                 const CopyInputOrder* copyInput,
                                 const SqlNewRowCheck* checkNewRow,
                                 InsertBatchSchema* batchSchema,
-                                const std::string* changedGeneration) {
+                                const std::string* changedGeneration,
+                                InsertConflictTarget* ignoreConflict) {
     noteTemporaryRelationAccess(dbname, tablename);
     const auto& context = transactionContext();
     const bool ownsDatabase = context.inTransaction && context.txnDB == dbname;
@@ -33064,6 +33075,14 @@ DBStatus StorageEngine::insertInternal(
         }
     } catch (...) { unlockTable(); throw; }
     const TableSchema& tbl = *table;
+    if (ignoreConflict && (ignoreConflict->relationId != tbl.physicalRelationId ||
+            tbl.partitionType != TableSchema::PartitionType::None ||
+            tbl.formatVersion != DATA_FILE_FORMAT_VERSION || ignoreConflict->columns.empty() ||
+            std::any_of(ignoreConflict->columns.begin(), ignoreConflict->columns.end(),
+                [&](size_t i) { return i >= tbl.len() || tbl.cols[i].generatedKind == 'v'; }))) {
+        unlockTable();
+        return DBStatus::SERIALIZATION_FAILURE;
+    }
 
     const auto heapRowWidth = heapHeaderRowWidth(tbl);
     if (!heapRowWidth) {
@@ -33191,10 +33210,81 @@ DBStatus StorageEngine::insertInternal(
         }
     }
 
-    // Uniqueness must be checked against the final NEW row, after BEFORE
-    // triggers and stored generated columns. Define the validator here so it
-    // can share the deferred-constraint bookkeeping, but invoke it only once
-    // that row image is complete below.
+    // Constraint checks below use the final candidate, including changes from
+    // BEFORE triggers and stored generated columns.
+    const auto checkUniqueKey = [&](const std::vector<size_t>& columns,
+                                    const std::vector<std::string>& values,
+                                    const ReadView* conflictSnapshot = nullptr) {
+        std::vector<bool> nulls(tbl.len());
+        const bool stored = tbl.formatVersion == DATA_FILE_FORMAT_VERSION &&
+            tbl.partitionType == TableSchema::PartitionType::None &&
+            std::none_of(columns.begin(), columns.end(), [&](size_t column) {
+                return tbl.cols[column].generatedKind == 'v';
+            });
+        return checkImmediateUniqueKey(*this, tbl, columns, values,
+            [&] { return foreignKeyReadView(); },
+            [&](const ReadView& view, const auto& visit) {
+                if (!stored) return forEachRow(dbname, tablename, visit, &view);
+                ReadView autocommitView, commandInternalView;
+                const auto* scanView = prepareRowScanView(dbname, tablename, &view, false,
+                    autocommitView, commandInternalView);
+                noteScanSiread(dbname, tablename);
+                auto* heap = getPageAllocator(dbname, tablename);
+                return heap && scanVisibleUniqueHeap(lockManager_, *heap, dbname, tablename, tbl,
+                    *scanView, [&](int64_t rid) { noteScanSiread(dbname, tablename, rid); }, visit);
+            },
+            [&](int64_t rid, const char* data, size_t len) {
+                const ScannedNullRowBinding binding(tbl, nulls, data, len);
+                const std::string row(data, len);
+                for (size_t i = 0; i < columns.size(); ++i) {
+                    const auto column = columns[i];
+                    const bool isNull = binding.active() ? nulls[column] :
+                        detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, rid, column);
+                    if (isNull || !constraintColumnValuesEqual(tbl.cols[column],
+                            extractColumnValue(row, tbl, column, dbname), values[i])) return false;
+                }
+                return true;
+            }, conflictSnapshot);
+    };
+
+    const auto isConflictKey = [&](const std::vector<size_t>& columns) {
+        return ignoreConflict && std::is_permutation(columns.begin(), columns.end(),
+            ignoreConflict->columns.begin(), ignoreConflict->columns.end());
+    };
+    const auto checkConflictArbiter = [&]() -> DBStatus {
+        const auto& columns = ignoreConflict->columns;
+        const auto& name = ignoreConflict->constraintName;
+        bool deferrable = false;
+        if (!name.empty()) {
+            deferrable = declaredConstraintTiming(tbl, name).has_value();
+        } else {
+            if (columns.size() == 1 && tbl.cols[columns.front()].isUnique) {
+                const auto defaultName = tablename + "_" + tbl.cols[columns.front()].dataName + "_key";
+                deferrable = declaredConstraintTiming(tbl, defaultName).has_value();
+            }
+            for (size_t i = 0; !deferrable && i < tbl.uniqueConstraintNames.size() &&
+                    i < tbl.uniqueConstraints.size(); ++i) {
+                if (isConflictKey(tbl.uniqueConstraints[i]))
+                    deferrable = declaredConstraintTiming(tbl, tbl.uniqueConstraintNames[i]).has_value();
+            }
+        }
+        if (deferrable) throw DbError("55000", "ON CONFLICT does not support deferrable unique constraints as arbiters");
+
+        std::vector<std::string> key;
+        key.reserve(columns.size());
+        for (const size_t i : columns) {
+            const auto& column = tbl.cols[i].dataName;
+            const auto value = actualValues.find(column);
+            if (value == actualValues.end() || actualNullColumns.count(column)) return DBStatus::OK;
+            key.push_back(value->second);
+        }
+        // The uniqueness check uses a current view. Higher isolation levels
+        // also require the conflicting tuple to belong to the transaction's
+        // original snapshot (or to this transaction itself).
+        const bool usesTransactionSnapshot = context.txnIsolationLevel == IsolationLevel::REPEATABLE_READ ||
+            context.txnIsolationLevel == IsolationLevel::SERIALIZABLE;
+        return checkUniqueKey(columns, key, usesTransactionSnapshot ? &context.readView : nullptr);
+    };
     const auto validateFinalUniqueKeys = [&]() -> DBStatus {
         if (tbl.hasPrimaryKey()) {
             std::vector<size_t> primaryColumns;
@@ -33271,40 +33361,6 @@ DBStatus StorageEngine::insertInternal(
             }
         }
 
-        const auto checkUniqueKey = [&](const std::vector<size_t>& columns,
-                                        const std::vector<std::string>& values) {
-            std::vector<bool> nulls(tbl.len());
-            const bool stored = tbl.formatVersion == DATA_FILE_FORMAT_VERSION &&
-                tbl.partitionType == TableSchema::PartitionType::None &&
-                std::none_of(columns.begin(), columns.end(), [&](size_t column) {
-                    return tbl.cols[column].generatedKind == 'v';
-                });
-            return checkImmediateUniqueKey(*this, tbl, columns, values,
-                [&] { return foreignKeyReadView(); },
-                [&](const ReadView& view, const auto& visit) {
-                    if (!stored) return forEachRow(dbname, tablename, visit, &view);
-                    ReadView autocommitView, commandInternalView;
-                    const auto* scanView = prepareRowScanView(dbname, tablename, &view, false,
-                        autocommitView, commandInternalView);
-                    noteScanSiread(dbname, tablename);
-                    auto* heap = getPageAllocator(dbname, tablename);
-                    return heap && scanVisibleUniqueHeap(lockManager_, *heap, dbname, tablename, tbl,
-                        *scanView, [&](int64_t rid) { noteScanSiread(dbname, tablename, rid); }, visit);
-                },
-                [&](int64_t rid, const char* data, size_t len) {
-                    const ScannedNullRowBinding binding(tbl, nulls, data, len);
-                    const std::string row(data, len);
-                    for (size_t i = 0; i < columns.size(); ++i) {
-                        const auto column = columns[i];
-                        const bool isNull = binding.active() ? nulls[column] :
-                            detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, rid, column);
-                        if (isNull || !constraintColumnValuesEqual(tbl.cols[column],
-                                extractColumnValue(row, tbl, column, dbname), values[i])) return false;
-                    }
-                    return true;
-                });
-        };
-
         // Deferrable declarations still queue their final key for the
         // corresponding statement or transaction boundary.
         for (size_t i = 0; i < tbl.len(); ++i) {
@@ -33317,6 +33373,7 @@ DBStatus StorageEngine::insertInternal(
             }
             const std::string constraintName = tablename + "_" + col.dataName + "_key";
             if (scheduleUnique(constraintName, i)) continue;
+            if (isConflictKey({i})) continue;
             const auto status = checkUniqueKey({i}, {value->second});
             if (status != DBStatus::OK) return status;
         }
@@ -33349,6 +33406,7 @@ DBStatus StorageEngine::insertInternal(
                 compositeKey.push_back(value->second);
             }
             if (containsNull || scheduleUnique(constraintName, columns.front())) continue;
+            if (isConflictKey(columns)) continue;
 
             const auto status = checkUniqueKey(columns, compositeKey);
             if (status != DBStatus::OK) return status;
@@ -33357,6 +33415,7 @@ DBStatus StorageEngine::insertInternal(
         const auto validateStandaloneUniqueIndex = [&]
             (const std::vector<size_t>& columns) -> DBStatus {
             if (columns.empty()) return DBStatus::CORRUPTED_DATA;
+            if (isConflictKey(columns)) return DBStatus::OK;
             std::vector<std::string> candidateValues;
             candidateValues.reserve(columns.size());
             for (const size_t columnIndex : columns) {
@@ -34108,7 +34167,7 @@ DBStatus StorageEngine::insertInternal(
         throw;
     }
 
-    const DBStatus uniqueStatus = validateFinalUniqueKeys();
+    const DBStatus uniqueStatus = ignoreConflict ? DBStatus::OK : validateFinalUniqueKeys();
     if (uniqueStatus != DBStatus::OK) {
         if (uniqueStatus == DBStatus::DUPLICATE_KEY && conflictingRow) {
             // EXCLUDED observes the actual candidate after DEFAULT/identity,
@@ -34133,6 +34192,7 @@ DBStatus StorageEngine::insertInternal(
     if (!changedGeneration && !rowPassesRLS(this, dbname, tablename, tbl, "INSERT", actualValues,
                       typeHints, true)) {
         unlockTable();
+        if (ignoreConflict) throw DbError("42501", "new row violates row-level security policy");
         return DBStatus::INVALID_VALUE;
     }
 
@@ -34206,6 +34266,34 @@ DBStatus StorageEngine::insertInternal(
             unlockTable();
             return err.empty() ? DBStatus::CHECK_VIOLATION
                                : DBStatus::INVALID_VALUE;
+        }
+    }
+
+    if (ignoreConflict) {
+        DBStatus status;
+        try {
+            // The arbiter columns require SELECT permission, so the proposed
+            // row must satisfy SELECT policies before the arbiter is probed.
+            if (!rowPassesRLS(this, dbname, tablename, tbl, "SELECT", actualValues, typeHints, false))
+                throw DbError("42501", "new row violates row-level security policy");
+            const auto beforeConflictCheck = lockManager_.captureCheckpoint();
+            status = checkConflictArbiter();
+            if (status == DBStatus::OK) status = validateFinalUniqueKeys();
+            else if (status == DBStatus::DUPLICATE_KEY) {
+                // A skipped row owns no key. Keep locks taken earlier by this
+                // transaction or by the candidate's BEFORE triggers.
+                lockManager_.rollbackToCheckpoint(beforeConflictCheck);
+                ignoreConflict->skipped = true;
+                unlockTable();
+                return DBStatus::OK;
+            }
+        } catch (...) {
+            unlockTable();
+            throw;
+        }
+        if (status != DBStatus::OK) {
+            unlockTable();
+            return status;
         }
     }
 

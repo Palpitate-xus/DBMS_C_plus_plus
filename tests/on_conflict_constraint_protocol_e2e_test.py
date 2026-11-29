@@ -2,7 +2,200 @@
 """Named ON CONFLICT arbiters, diagnostics, and wire recovery."""
 
 import importlib.util
+from functools import partial
 from pathlib import Path
+import select
+import signal
+import socket
+import struct
+import subprocess
+import time
+
+from unique_update_batch_protocol_e2e_test import check_query, check_reply
+
+
+def check_ignore_arbiter(client, runner, sock):
+    check = partial(check_query, client, runner, sock)
+    check("CREATE TABLE oc_priority(id int PRIMARY KEY,k int DEFAULT 10 UNIQUE,"
+          "v int DEFAULT 1 CHECK(v>0))", "CREATE TABLE")
+    check("INSERT INTO oc_priority VALUES(1,10,1),(2,20,2)", "INSERT 0 2")
+
+    # The explicit arbiter can suppress a proposed insert that would also
+    # duplicate an unrelated key. Without an arbiter match, the other key
+    # must still fail, including after an earlier successful input row.
+    check("INSERT INTO oc_priority VALUES(2,10,1) ON CONFLICT(k) DO NOTHING RETURNING id",
+          "INSERT 0 0")
+    check("INSERT INTO oc_priority VALUES(3,30,1),(2,31,1) ON CONFLICT(k) DO NOTHING",
+          state="23505")
+    check("INSERT INTO oc_priority VALUES(3,10,0) ON CONFLICT(k) DO NOTHING", state="23514")
+    check("INSERT INTO oc_priority DEFAULT VALUES ON CONFLICT(k) DO NOTHING", state="23502")
+    check("SELECT id,k FROM oc_priority ORDER BY id", "SELECT 2", (("1", "10"), ("2", "20")))
+
+    check("CREATE TABLE oc_default(id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,"
+          "k int DEFAULT 5 UNIQUE)", "CREATE TABLE")
+    check("INSERT INTO oc_default DEFAULT VALUES ON CONFLICT(k) DO NOTHING RETURNING id",
+          "INSERT 0 1", (("1",),))
+    check("INSERT INTO oc_default DEFAULT VALUES ON CONFLICT(k) DO NOTHING RETURNING id",
+          "INSERT 0 0")
+    check("INSERT INTO oc_default(k) VALUES(6) RETURNING id", "INSERT 0 1", (("3",),))
+
+    check("CREATE TABLE oc_delayed(k int CONSTRAINT k_delayed UNIQUE DEFERRABLE)", "CREATE TABLE")
+    check("INSERT INTO oc_delayed VALUES(NULL) ON CONFLICT ON CONSTRAINT k_delayed DO NOTHING",
+          state="55000")
+    check("INSERT INTO oc_delayed VALUES(2) ON CONFLICT(k) DO NOTHING", state="55000")
+
+    check("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", ready=b"T")
+    check("INSERT INTO oc_priority VALUES(3,30,1),(4,30,1),(5,NULL,1),(6,NULL,1) "
+          "ON CONFLICT(k) DO NOTHING RETURNING id", "INSERT 0 3", (("3",), ("5",), ("6",)), ready=b"T")
+    check("ROLLBACK", "ROLLBACK")
+
+
+def check_ignore_arbiter_permissions(client, runner, sock):
+    check = partial(check_query, client, runner, sock)
+    check("CREATE TABLE oc_acl(id int PRIMARY KEY,k int, visible boolean, CONSTRAINT oc_acl_k UNIQUE(k))",
+          "CREATE TABLE")
+    check("INSERT INTO oc_acl VALUES(1,10,false)", "INSERT 0 1")
+    check("CREATE ROLE oc_writer", "CREATE ROLE")
+    check("GRANT INSERT ON oc_acl TO oc_writer", "GRANT")
+    check("ALTER TABLE oc_acl ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    check("CREATE POLICY oc_insert ON oc_acl FOR INSERT WITH CHECK(true)", "CREATE POLICY")
+    check("CREATE POLICY oc_read ON oc_acl FOR SELECT USING(visible)", "CREATE POLICY")
+    check("SET ROLE oc_writer", "SET")
+    target = "INSERT INTO oc_acl VALUES(2,10,true) ON CONFLICT ON CONSTRAINT oc_acl_k DO NOTHING"
+    check(target, state="42501")
+    check("RESET ROLE", "RESET")
+    check("GRANT SELECT(k) ON oc_acl TO oc_writer", "GRANT")
+    check("SET ROLE oc_writer", "SET")
+    check(target, "INSERT 0 0")
+    check("INSERT INTO oc_acl VALUES(2,10,false) ON CONFLICT(k) DO NOTHING", state="42501")
+    check("INSERT INTO oc_acl VALUES(2,20,false) ON CONFLICT(k) DO NOTHING", state="42501")
+    check("INSERT INTO oc_acl VALUES(2,20,true) ON CONFLICT(k) DO NOTHING", "INSERT 0 1")
+    check("RESET ROLE", "RESET")
+
+
+def check_concurrent_ignore_arbiter(client, runner, writer_sock, reader_sock):
+    writer = partial(check_query, client, runner, writer_sock)
+    reader = partial(check_query, client, runner, reader_sock)
+    reader("SET lock_timeout='4s'", "SET")
+
+    cases = (
+        ("oc_column", "k int UNIQUE,j int", None, "(k)"),
+        ("oc_named", "k int,j int,CONSTRAINT oc_pair UNIQUE(k,j)", None, "ON CONSTRAINT oc_pair"),
+        ("oc_index", "k int,j int", "CREATE UNIQUE INDEX oc_k ON oc_index(k,j)", "(j,k)"),
+    )
+    for table, declaration, index, arbiter in cases:
+        writer(f"CREATE TABLE {table}(id int PRIMARY KEY,{declaration})", "CREATE TABLE")
+        if index:
+            writer(index, "CREATE INDEX")
+        for isolation, decision, extended in (
+            ("READ COMMITTED", "COMMIT", False),
+            ("READ COMMITTED", "ROLLBACK", False),
+            ("REPEATABLE READ", "COMMIT", True),
+            ("SERIALIZABLE", "COMMIT", False),
+        ):
+            writer(f"TRUNCATE {table}", "TRUNCATE TABLE")
+            reader(f"BEGIN ISOLATION LEVEL {isolation}", "BEGIN", ready=b"T")
+            reader(f"SELECT count(*) FROM {table}", "SELECT 1", (("0",),), ready=b"T")
+            writer("BEGIN", "BEGIN", ready=b"T")
+            writer(f"INSERT INTO {table} VALUES(1,10,20)", "INSERT 0 1", ready=b"T")
+
+            tail = f" ON CONFLICT {arbiter} DO NOTHING RETURNING id"
+            if extended:
+                sql = f"INSERT INTO {table} VALUES(2,$1,20)" + tail
+                parse = b"\0" + sql.encode() + b"\0" + struct.pack("!HI", 1, 23)
+                # One binary int4 parameter and binary RETURNING format.
+                bind = b"\0\0" + struct.pack("!HHHiIHH", 1, 1, 1, 4, 10, 1, 1)
+                reader_sock.sendall(client.typed(b"P", parse) + client.typed(b"B", bind) + client.typed(b"H"))
+                assert [client.read_message(reader_sock)[0] for _ in range(2)] == [b"1", b"2"], sql
+                reader_sock.sendall(client.typed(b"E", b"\0" + struct.pack("!I", 0)) + client.typed(b"S"))
+            else:
+                sql = f"INSERT INTO {table} VALUES(2,10,20)" + tail
+                reader_sock.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+
+            if select.select([reader_sock], [], [], 0.12)[0]:
+                raise AssertionError((sql, isolation, decision, client.read_message(reader_sock)))
+            writer(decision, decision)
+            messages = client.read_until_ready(reader_sock)
+            if decision == "ROLLBACK":
+                check_reply(runner, sql, messages, "INSERT 0 1", (("2",),), ready=b"T")
+                reader("COMMIT", "COMMIT")
+            elif isolation == "READ COMMITTED":
+                check_reply(runner, sql, messages, "INSERT 0 0", ready=b"T")
+                reader("COMMIT", "COMMIT")
+            else:
+                check_reply(runner, sql, messages, state="40001", ready=b"E")
+                reader("ROLLBACK", "ROLLBACK")
+            expected = "2" if decision == "ROLLBACK" else "1"
+            writer(f"SELECT id FROM {table}", "SELECT 1", ((expected,),))
+
+    # Skipping does not reserve this number until the end of the reader's
+    # transaction. After deleting the old row, the writer can immediately reuse it.
+    writer("SET lock_timeout='300ms'", "SET")
+    reader("BEGIN", "BEGIN", ready=b"T")
+    reader("INSERT INTO oc_column VALUES(2,10,20) ON CONFLICT(k) DO NOTHING", "INSERT 0 0", ready=b"T")
+    writer("DELETE FROM oc_column WHERE id=1", "DELETE 1")
+    writer("INSERT INTO oc_column VALUES(3,10,20)", "INSERT 0 1")
+    reader("COMMIT", "COMMIT")
+
+    reader("BEGIN", "BEGIN", ready=b"T")
+    reader("INSERT INTO oc_column VALUES(4,40,20)", "INSERT 0 1", ready=b"T")
+    reader("INSERT INTO oc_column VALUES(5,40,20) ON CONFLICT(k) DO NOTHING", "INSERT 0 0", ready=b"T")
+    writer("INSERT INTO oc_column VALUES(6,40,20)", state="55P03")
+    reader("ROLLBACK", "ROLLBACK")
+    writer("INSERT INTO oc_column VALUES(6,40,20)", "INSERT 0 1")
+
+    # The conflict needs a current view of this one key. A separate read in
+    # RETURNING must still observe the snapshot from the start of the command.
+    writer("TRUNCATE oc_column", "TRUNCATE TABLE")
+    writer("BEGIN", "BEGIN", ready=b"T")
+    writer("INSERT INTO oc_column VALUES(1,10,20)", "INSERT 0 1", ready=b"T")
+    sql = ("INSERT INTO oc_column VALUES(2,10,20),(3,11,20) ON CONFLICT(k) DO NOTHING "
+           "RETURNING id,(SELECT count(*) FROM oc_column WHERE id=1) AS seen")
+    reader_sock.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+    assert not select.select([reader_sock], [], [], 0.12)[0], sql
+    writer("COMMIT", "COMMIT")
+    check_reply(runner, sql, client.read_until_ready(reader_sock), "INSERT 0 1", (("3", "0"),))
+    reader("SELECT id,k FROM oc_column ORDER BY id", "SELECT 2", (("1", "10"), ("3", "11")))
+
+
+def check_ignore_arbiter_recovery(client, runner, server):
+    def restart():
+        server["process"].kill()
+        assert server["process"].wait(timeout=10) == -signal.SIGKILL
+        server["process"] = subprocess.Popen(
+            [runner.DBMS_MAIN, "--data-dir", server["dir"], "--server", str(server["port"]), "--insecure"],
+            cwd=server["dir"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                runner.reconnect_ours(server, client)
+                return partial(check_query, client, runner, server["sock"])
+            except OSError:
+                assert server["process"].poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+
+    check = partial(check_query, client, runner, server["sock"])
+    check("CREATE TABLE oc_recovery(id int PRIMARY KEY,k int UNIQUE)", "CREATE TABLE")
+    check("CHECKPOINT", "CHECKPOINT")
+    sql = "INSERT INTO oc_recovery VALUES(2,10) ON CONFLICT(k) DO NOTHING RETURNING id"
+    for decision in ("COMMIT PREPARED", "ROLLBACK PREPARED"):
+        check("TRUNCATE oc_recovery", "TRUNCATE TABLE")
+        check("BEGIN", "BEGIN", ready=b"T")
+        check("INSERT INTO oc_recovery VALUES (1,10)", "INSERT 0 1", ready=b"T")
+        check("PREPARE TRANSACTION 'oc_recovery_key'", "PREPARE TRANSACTION")
+        check = restart()
+        check("SELECT id FROM oc_recovery", "SELECT 0")
+        check("SET lock_timeout='250ms'", "SET")
+        check(sql, state="55P03")
+        check(f"{decision} 'oc_recovery_key'", decision)
+        if decision == "COMMIT PREPARED":
+            check(sql, "INSERT 0 0")
+            stored_id = "1"
+        else:
+            check(sql, "INSERT 0 1", (("2",),))
+            stored_id = "2"
+        check = restart()
+        check("SELECT id,k FROM oc_recovery", "SELECT 1", ((stored_id, "10"),))
 
 
 def main():
@@ -60,6 +253,12 @@ def main():
         assert state is None, message
         assert rows == [["1", "new"]], rows
         assert tag == "SELECT 1" and type_oids == [23, 25], (tag, type_oids)
+        check_ignore_arbiter(client, runner, server["sock"])
+        check_ignore_arbiter_permissions(client, runner, server["sock"])
+        with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
+            client.startup(peer, "alice", "info")
+            check_concurrent_ignore_arbiter(client, runner, server["sock"], peer)
+        check_ignore_arbiter_recovery(client, runner, server)
         print("[ON CONFLICT CONSTRAINT PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

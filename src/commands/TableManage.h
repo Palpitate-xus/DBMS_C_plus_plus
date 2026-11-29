@@ -828,6 +828,12 @@ public:
         TableSchema table_;
         bool materializedPopulation_ = false;
     };
+    struct InsertConflictTarget {
+        uint64_t relationId = 0;
+        std::vector<size_t> columns;
+        std::string constraintName;
+        bool skipped = false;
+    };
     // Optional conflictingRow is cleared on entry. On DUPLICATE_KEY it owns
     // the rejected candidate's normalized base/stored values, including real
     // defaults and identities; virtual columns keep their separate read owner.
@@ -843,7 +849,8 @@ public:
         const OwningSqlRow* arrayDomainInputs = nullptr,
         const CopyInputOrder* copyInput = nullptr,
         const SqlNewRowCheck* checkNewRow = nullptr,
-        InsertBatchSchema* batchSchema = nullptr);
+        InsertBatchSchema* batchSchema = nullptr,
+        InsertConflictTarget* ignoreConflict = nullptr);
     // INSERT INTO t DEFAULT VALUES — uses column defaults or NULL.
     DBStatus insertDefaultValues(const std::string& dbname,
                                  const std::string& tablename,
@@ -2611,7 +2618,8 @@ private:
         const CopyInputOrder* copyInput = nullptr,
         const SqlNewRowCheck* checkNewRow = nullptr,
         InsertBatchSchema* batchSchema = nullptr,
-        const std::string* changedGeneration = nullptr);
+        const std::string* changedGeneration = nullptr,
+        InsertConflictTarget* ignoreConflict = nullptr);
     DBStatus rewriteWithSchema(const std::string& dbname, const std::string& tablename,
                                const TableSchema& table, const std::vector<SqlRow>& rows,
                                const std::string* changedGeneration = nullptr);

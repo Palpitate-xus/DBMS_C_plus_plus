@@ -720,8 +720,8 @@ bool supportsConflict(const InsertStmt& stmt) {
     if (action.empty()) return true;
     if (action == "do nothing") {
         if (!hasArbiter) return !stmt.conflictWhere;
-        return !stmt.conflictWhere && !stmt.defaultValues &&
-               (stmt.selectSource != nullptr || !stmt.values.empty());
+        return !stmt.conflictWhere &&
+               (stmt.defaultValues || stmt.selectSource != nullptr || !stmt.values.empty());
     }
     return action == "do update" && hasArbiter &&
            !stmt.defaultValues &&
@@ -3659,7 +3659,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         }
     }
     std::shared_ptr<PreparedQuery> preparedInsert;
-    if (stmt.selectSource || !stmt.values.empty() || !stmt.returning.empty() || stmt.conflictWhere) {
+    if (stmt.selectSource || !stmt.values.empty() || !stmt.returning.empty() || stmt.conflictWhere ||
+            (stmt.defaultValues && (!stmt.conflictTarget.empty() || !stmt.conflictConstraint.empty()))) {
         // Prepare actual source descriptors and contextual target input before
         // opening a source, testing WHERE, or evaluating any volatile target.
         // The shared metadata callback distinguishes a direct unknown literal
@@ -3725,6 +3726,36 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             return false;
         }
     }
+
+    std::optional<StorageEngine::InsertConflictTarget> ignoreConflict;
+    if (ignoreDuplicate && !conflictTarget.empty() &&
+            table.partitionType == TableSchema::PartitionType::None &&
+            table.formatVersion == DATA_FILE_FORMAT_VERSION) {
+        std::vector<size_t> columns;
+        std::vector<size_t> primary = table.pkColIndices;
+        for (size_t i = 0; i < table.len(); ++i) {
+            const auto& column = table.cols[i];
+            if (table.pkColIndices.empty() && column.isPrimaryKey) primary.push_back(i);
+            if (column.generatedKind != 'v' &&
+                    std::find(conflictTarget.begin(), conflictTarget.end(), column.dataName) != conflictTarget.end())
+                columns.push_back(i);
+        }
+        // Non-primary unique writes already share the constraint-key lock.
+        // The primary key has its own locking and index path.
+        if (columns.size() == conflictTarget.size() && !sameColumnSet(columns, primary)) {
+            ignoreConflict.emplace(StorageEngine::InsertConflictTarget{
+                table.physicalRelationId, std::move(columns), identifier(stmt.conflictConstraint), false});
+        }
+    }
+
+    if (stmt.defaultValues && ignoreDuplicate && hasConflictArbiter && !ignoreConflict) {
+        fallback = true;
+        return false;
+    }
+    if (ignoreConflict && !sessionIsAdmin(s) && !isTempTable(s, requestedTable) &&
+            !g_engine.hasColumnPermission(s.currentDB, resolvedTable, effectiveSessionRole(s),
+                                          StorageEngine::TablePrivilege::Select, conflictTarget))
+        throw DbError("42501", "permission denied for table " + requestedTable);
 
     if (conflictUpdate) {
         if (!checkTablePrivilege(s, requestedTable,
@@ -3846,7 +3877,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         // atomic mutation and RETURNING owner below.
     }
 
-    if (stmt.defaultValues) {
+    if (stmt.defaultValues && !ignoreConflict) {
         if (!stmt.values.empty()) {
             std::cout << "SQL syntax error: invalid DEFAULT VALUES statement"
                       << std::endl;
@@ -3905,6 +3936,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         ? dynamic_cast<const InsertStmt*>(preparedInsert->ast.get()) : nullptr;
     if (!typedInsert) throw DbError("XX000","INSERT VALUES has no prepared statement");
     PreparedQueryExecution& execution = *insertExecution;
+    if (stmt.defaultValues) pendingRows.emplace_back();
     for (const auto& row : typedInsert->values)
         for (const auto& value : row)
             if (!isDefaultValue(value)) execution.prepareExpression(value.get());
@@ -3990,11 +4022,13 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             s.currentDB, resolvedTable, values,
             stmt.returning.empty() ? nullptr : &sqlInsertedRows,
             identityOverride,virtualRows.output(),true,
-            conflictUpdate || (ignoreDuplicate && !conflictTarget.empty()) ? &conflictingRow : nullptr,
+            conflictUpdate || (ignoreDuplicate && !conflictTarget.empty() && !ignoreConflict)
+                ? &conflictingRow : nullptr,
             converted == convertedDomainInputs.end() ? nullptr : &converted->second,
-            nullptr, nullptr, &batchSchema);
+            nullptr, nullptr, &batchSchema, ignoreConflict ? &*ignoreConflict : nullptr);
+        if (status == DBStatus::OK && ignoreConflict && ignoreConflict->skipped) continue;
         if (status == DBStatus::DUPLICATE_KEY) {
-            if (ignoreDuplicate) {
+            if (ignoreDuplicate && !ignoreConflict) {
                 if (conflictTarget.empty()) continue;
 
                 SqlRow targetValues;
