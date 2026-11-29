@@ -145,6 +145,21 @@ def run(wire, schema):
     command('ROLLBACK TO enum_input', 'ROLLBACK')
     command('RELEASE enum_input', 'RELEASE')
 
+    orders = schema + '.incoming_orders'
+    command(f'CREATE TABLE {orders}(id integer PRIMARY KEY, s {schema}.required_stage)', 'CREATE TABLE')
+    for stmt, sql, oids, formats, values, tag, rows in [
+            (b'add_order', f'INSERT INTO {orders} VALUES ($1,$2)', (23, required_oid),
+             (0, 1), (b'1', '完成'.encode()), b'INSERT 0 1', ['完成']),
+            (b'change_order', f'UPDATE {orders} SET s=$1 WHERE id=$2', (required_oid, 23),
+             (1, 0), (b'', b'1'), b'UPDATE 1', ['']),
+            (b'delete_order', f'DELETE FROM {orders} WHERE s::{step}=$1', (enum_oid,),
+             (1,), (b'',), b'DELETE 1', [])]:
+        response = wire.exchange(wire.parse(sql, stmt, oids) +
+                                 wire.bind(stmt, values, input_formats=formats) +
+                                 wire.execute() + wire.packet(b'S'))
+        assert response == [(b'1', b''), (b'2', b''), (b'C', tag + b'\0'), (b'Z', b'T')], response
+        scalar(f'SELECT s::text AS v FROM {orders}', rows)
+
     command(f'CREATE DOMAIN {schema}.required_number AS integer NOT NULL', 'CREATE DOMAIN')
     command(f'CREATE TABLE {schema}.shipments(id int PRIMARY KEY, code {schema}.required_number)',
             'CREATE TABLE')
