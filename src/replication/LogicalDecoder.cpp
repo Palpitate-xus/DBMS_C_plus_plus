@@ -1,11 +1,17 @@
 #include "replication/LogicalDecoder.h"
 #include "access/IndexFileUtil.h"
 #include "common/DbError.h"
+#include "common/DirectoryReader.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
+#include <optional>
 #include <sstream>
+#include <string_view>
 
 namespace dbms {
 
@@ -246,6 +252,57 @@ std::string serializePublication(const Publication& pub) {
     return out.str();
 }
 
+bool readPublicationEntry(int directory, const char* filename, std::string& content) {
+    struct File {
+        int fd;
+        ~File() { if (fd >= 0) ::close(fd); }
+    } file{-1};
+    do { file.fd = ::openat(directory, filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
+    while (file.fd < 0 && errno == EINTR);
+    struct stat status{};
+    if (file.fd < 0 || ::fstat(file.fd, &status) != 0 || !S_ISREG(status.st_mode)) return false;
+    char buffer[4096];
+    for (;;) {
+        const auto count = ::read(file.fd, buffer, sizeof(buffer));
+        if (count > 0) content.append(buffer, static_cast<size_t>(count));
+        else if (count == 0) return true;
+        else if (errno != EINTR) return false;
+    }
+}
+
+// Hold the catalog mutex while visiting. Even after a membership match, read
+// every definition so an unreadable publication still fails the whole lookup.
+template<class Visit>
+bool visitPublications(const std::string& dbname, Visit visit, std::string& error) {
+    error.clear();
+    std::error_code ec;
+    DirectoryReader directory(dbname, ec);
+    if (ec == std::errc::not_a_directory) {
+        // A non-directory at the database pathname historically lists as empty.
+        if (!fs::is_directory(dbname, ec) && !ec) return true;
+        error = "cannot inspect publication directory";
+        return false;
+    }
+    constexpr std::string_view suffix = ".publication";
+    while (const auto* entry = directory.next(ec)) {
+        const std::string_view name(entry->d_name);
+        if (name.size() <= suffix.size() || name.substr(name.size() - suffix.size()) != suffix) continue;
+        std::string content;
+        Publication pub;
+        if (!readPublicationEntry(directory.fd(), entry->d_name, content) ||
+            !parsePublicationFile(std::string(name.substr(0, name.size() - suffix.size())), content, pub, error)) {
+            error = "invalid publication file: " + std::string(name);
+            return false;
+        }
+        visit(std::move(pub), std::move(content));
+    }
+    if (ec) {
+        error = "cannot inspect publication directory";
+        return false;
+    }
+    return true;
+}
+
 template <typename Transform>
 bool rewritePublicationFiles(const std::string& dbname,
                              Transform&& transform,
@@ -256,45 +313,11 @@ bool rewritePublicationFiles(const std::string& dbname,
         std::string updated;
     };
     std::vector<PublicationRewrite> rewrites;
-    std::error_code filesystemError;
-    if (!fs::is_directory(dbname, filesystemError)) {
-        if (!filesystemError) return true;
-        error = "cannot inspect publication directory";
-        return false;
-    }
-    for (fs::directory_iterator it(dbname, filesystemError), end;
-         !filesystemError && it != end; it.increment(filesystemError)) {
-        const std::string filename = it->path().filename().string();
-        if (filename.size() <= 12 ||
-            filename.substr(filename.size() - 12) != ".publication") {
-            continue;
-        }
-        std::ifstream input(it->path(), std::ios::binary);
-        if (!input) {
-            error = "cannot read publication file";
-            return false;
-        }
-        std::string original((std::istreambuf_iterator<char>(input)),
-                             std::istreambuf_iterator<char>());
-        if (input.bad()) {
-            error = "cannot read publication file";
-            return false;
-        }
-        Publication publication;
-        std::string parseError;
-        if (!parsePublicationFile(filename.substr(0, filename.size() - 12),
-                                  original, publication, parseError)) {
-            error = "invalid publication file: " + filename;
-            return false;
-        }
-        if (!transform(publication)) continue;
-        rewrites.push_back(
-            {it->path(), std::move(original), serializePublication(publication)});
-    }
-    if (filesystemError) {
-        error = "cannot inspect publication directory";
-        return false;
-    }
+    if (!visitPublications(dbname, [&](Publication pub, std::string original) {
+            if (transform(pub))
+                rewrites.push_back({publicationPath(dbname, pub.name), std::move(original),
+                                    serializePublication(pub)});
+        }, error)) return false;
 
     for (size_t rewriteIndex = 0;
          rewriteIndex < rewrites.size(); ++rewriteIndex) {
@@ -351,10 +374,8 @@ bool PublicationCatalog::drop(const std::string& dbname, const std::string& name
         error = "publication \"" + name + "\" does not exist";
         return false;
     }
-    std::ifstream input(path, std::ios::binary);
-    std::string original((std::istreambuf_iterator<char>(input)),
-                         std::istreambuf_iterator<char>());
-    if (!input || input.bad()) {
+    std::string original;
+    if (!readPublicationEntry(AT_FDCWD, path.c_str(), original)) {
         error = "cannot read publication file";
         return false;
     }
@@ -397,14 +418,8 @@ bool PublicationCatalog::dropMany(const std::string& dbname,
             missing.push_back(name);
             continue;
         }
-        std::ifstream input(path, std::ios::binary);
-        if (!input) {
-            error = "cannot read publication \"" + name + "\"";
-            return false;
-        }
-        std::string bytes((std::istreambuf_iterator<char>(input)),
-                          std::istreambuf_iterator<char>());
-        if (input.bad()) {
+        std::string bytes;
+        if (!readPublicationEntry(AT_FDCWD, path.c_str(), bytes)) {
             error = "cannot read publication \"" + name + "\"";
             return false;
         }
@@ -443,25 +458,17 @@ bool PublicationCatalog::update(const std::string& dbname,
         error = "publication \"" + pub.name + "\" does not exist";
         return false;
     }
-    std::ifstream input(path, std::ios::binary);
-    std::string existing((std::istreambuf_iterator<char>(input)),
-                         std::istreambuf_iterator<char>());
+    std::string existing;
     Publication parsed;
     std::string parseError;
-    if (!input || input.bad() ||
+    if (!readPublicationEntry(AT_FDCWD, path.c_str(), existing) ||
         !parsePublicationFile(pub.name, existing, parsed, parseError)) {
         error = "invalid publication file: " + path.filename().string();
         return false;
     }
     if (!index_file::writeAtomically(path, serializePublication(pub))) {
-        bool restored = false;
-        std::ifstream current(path, std::ios::binary);
-        if (current) {
-            const std::string currentBytes(
-                (std::istreambuf_iterator<char>(current)),
-                std::istreambuf_iterator<char>());
-            restored = !current.bad() && currentBytes == existing;
-        }
+        std::string current;
+        bool restored = readPublicationEntry(AT_FDCWD, path.c_str(), current) && current == existing;
         if (!restored) restored = index_file::writeAtomically(path, existing);
         error = restored ? "cannot persist publication"
                          : "cannot persist publication; rollback failed";
@@ -488,12 +495,10 @@ bool PublicationCatalog::rename(const std::string& dbname,
         error = "publication \"" + newName + "\" already exists";
         return false;
     }
-    std::ifstream input(oldPath, std::ios::binary);
-    std::string existing((std::istreambuf_iterator<char>(input)),
-                         std::istreambuf_iterator<char>());
+    std::string existing;
     Publication parsed;
     std::string parseError;
-    if (!input || input.bad() ||
+    if (!readPublicationEntry(AT_FDCWD, oldPath.c_str(), existing) ||
         !parsePublicationFile(oldName, existing, parsed, parseError)) {
         error = "invalid publication file: " + oldPath.filename().string();
         return false;
@@ -530,44 +535,39 @@ std::vector<Publication> PublicationCatalog::list(const std::string& dbname) con
     return publications;
 }
 
+namespace {
+bool publicationMember(const std::string& dbname, const std::string& table,
+                       std::optional<LogicalChange::Op> operation) {
+    bool found = false;
+    std::string error;
+    const auto match = [&](const Publication& pub, const std::string&) {
+        if (found || (!pub.publishAllTables &&
+            std::find(pub.tables.begin(), pub.tables.end(), table) == pub.tables.end())) return;
+        if (!operation) {
+            found = true;
+        } else {
+            switch (*operation) {
+                case LogicalChange::Op::Insert: found = pub.publishInsert; break;
+                case LogicalChange::Op::Update: found = pub.publishUpdate; break;
+                case LogicalChange::Op::Delete: found = pub.publishDelete; break;
+                case LogicalChange::Op::Truncate: found = pub.publishTruncate; break;
+            }
+        }
+    };
+    if (!visitPublications(dbname, match, error))
+        throw DbError("58030", "cannot read publication metadata: " + error);
+    return found;
+}
+} // namespace
+
 bool PublicationCatalog::list(const std::string& dbname,
                               std::vector<Publication>& publications,
                               std::string& error) const {
     std::lock_guard<std::mutex> lock(mutex_);
     publications.clear();
     std::vector<Publication> pubs;
-    error.clear();
-    std::error_code ec;
-    if (!fs::is_directory(dbname, ec)) {
-        if (ec) {
-            error = "cannot inspect publication directory";
-            return false;
-        }
-        return true;
-    }
-    for (fs::directory_iterator it(dbname, ec), end;
-         !ec && it != end; it.increment(ec)) {
-        const auto& entry = *it;
-        const std::string fn = entry.path().filename().string();
-        if (fn.size() > 12 && fn.substr(fn.size() - 12) == ".publication") {
-            std::ifstream in(entry.path(), std::ios::binary);
-            std::string content((std::istreambuf_iterator<char>(in)),
-                                std::istreambuf_iterator<char>());
-            Publication publication;
-            std::string parseError;
-            if (!in || in.bad() ||
-                !parsePublicationFile(fn.substr(0, fn.size() - 12), content,
-                                      publication, parseError)) {
-                error = "invalid publication file: " + fn;
-                return false;
-            }
-            pubs.push_back(std::move(publication));
-        }
-    }
-    if (ec) {
-        error = "cannot inspect publication directory";
+    if (!visitPublications(dbname, [&](Publication&& pub, const std::string&) { pubs.push_back(std::move(pub)); }, error))
         return false;
-    }
     std::sort(pubs.begin(), pubs.end(),
               [](const Publication& a, const Publication& b) { return a.name < b.name; });
     publications = std::move(pubs);
@@ -622,40 +622,15 @@ bool PublicationCatalog::removeTable(const std::string& dbname,
 
 bool PublicationCatalog::publishes(const std::string& dbname,
                                    const std::string& table) const {
-    std::vector<Publication> publications;
-    std::string error;
-    if (!list(dbname, publications, error))
-        throw DbError("58030", "cannot read publication metadata: " + error);
-    for (const auto& pub : publications) {
-        if (pub.publishAllTables) return true;
-        if (std::find(pub.tables.begin(), pub.tables.end(), table) != pub.tables.end())
-            return true;
-    }
-    return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return publicationMember(dbname, table, std::nullopt);
 }
 
 bool PublicationCatalog::publishes(const std::string& dbname,
                                    const std::string& table,
                                    LogicalChange::Op operation) const {
-    std::vector<Publication> publications;
-    std::string error;
-    if (!list(dbname, publications, error))
-        throw DbError("58030", "cannot read publication metadata: " + error);
-    for (const auto& pub : publications) {
-        const bool member = pub.publishAllTables ||
-            std::find(pub.tables.begin(), pub.tables.end(), table) !=
-                pub.tables.end();
-        if (!member) continue;
-        if (operation == LogicalChange::Op::Insert && pub.publishInsert)
-            return true;
-        if (operation == LogicalChange::Op::Update && pub.publishUpdate)
-            return true;
-        if (operation == LogicalChange::Op::Delete && pub.publishDelete)
-            return true;
-        if (operation == LogicalChange::Op::Truncate && pub.publishTruncate)
-            return true;
-    }
-    return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return publicationMember(dbname, table, operation);
 }
 
 // ----------------------------------------------------------------------------

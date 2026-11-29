@@ -32,6 +32,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "common/DataDirectory.h"
+#include "common/DirectoryReader.h"
 #include "storage/VariableRow.h"
 #include "storage/StoredIntegerField.h"
 #include "common/SqlArrayText.h"
@@ -17162,28 +17163,30 @@ template <typename Visit>
 void visitSpecializedIndexColumns(const StorageEngine& engine, const std::string& dbname,
                                   const std::filesystem::path& dir, const std::string& tablename,
                                   Visit&& visit, std::optional<SpecializedIndexKind> only = {}) {
-    if (!std::filesystem::exists(dir)) return;
+    std::error_code error;
+    DirectoryReader entries(dir, error);
+    if (error == std::errc::no_such_file_or_directory) return;
     const std::string prefix = tablename + "_";
     const size_t first = only ? static_cast<size_t>(*only) : 0;
     const size_t end = only ? first + 1 : specializedIndexSuffixes.size();
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-        if (!entry.is_regular_file()) continue;
-        const auto name = entry.path().filename().string();
+    while (const auto* entry = entries.next(error)) {
+        if (!entries.regularFile(*entry)) continue;
+        const std::string_view name(entry->d_name);
         if (name.compare(0, prefix.size(), prefix) != 0) continue;
         for (size_t family = first; family < end; ++family) {
             const auto suffix = specializedIndexSuffixes[family];
             if (name.size() < prefix.size() + suffix.size() ||
                 name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
-            const auto column = std::string_view(name).substr(prefix.size(),
-                name.size() - prefix.size() - suffix.size());
+            const auto column = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
             // The existing SP-GiST reader excludes an empty column name.
             if ((!column.empty() || family != static_cast<size_t>(SpecializedIndexKind::SPGiST)) &&
-                ownsSpecializedIndexFile(engine, dbname, tablename, entry.path())) {
+                ownsSpecializedIndexFile(engine, dbname, tablename, dir / entry->d_name)) {
                 visit(family, column);
             }
             break;
         }
     }
+    if (error) throw std::filesystem::filesystem_error("read index directory", dir, error);
 }
 
 SpecializedIndexColumns collectSpecializedIndexColumns(const StorageEngine& engine,
