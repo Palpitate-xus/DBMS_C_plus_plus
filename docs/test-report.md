@@ -17,6 +17,8 @@ PostgreSQL 18.6 通过了 30 个双连接用例。先写入的连接分别尝试
 
 如果第一个连接在第二个连接开始等待前已经改号或删除，提交后第二个连接可以使用腾出的主键。若它先锁住记录，在第二个连接等待期间才改号，可重复读和可串行化会返回 `40001`。在本库正式构建 `b4139418` 上，前一笔写入尚未提交时，受测导入可提前返回 `XX000`。另一次改号尚未结束时，第二个连接提前写入旧主键，导致先写入的连接回滚时返回 `58030`。[PostgreSQL 唯一性保证](https://www.postgresql.org/docs/18/index-unique-checks.html) · [隔离级别](https://www.postgresql.org/docs/18/transaction-iso.html)
 
+另用普通 `INSERT` 和 `UPDATE` 对照 12 个双连接用例。PostgreSQL 18.6 等先写入、改号或删除的事务结束，之后根据编号是否仍被占用决定写入结果。正式构建 `f83df539` 在第一笔普通插入回滚前就返回重复编号。第一笔普通更新把主键 10 改到 20 时，第二笔普通插入可提前使用 10，随后第一次回滚返回 `58030`。主键修复还需覆盖普通改号的验证顺序。[按表大小的计时](performance-report-2026-10-30.md#unique-arbiter-scaling-baseline)
+
 <a id="reject-duplicate-updates-one-statement"></a>
 ## 2026-11-29 · 一批导入重复修改同一条记录时撤销整批
 
