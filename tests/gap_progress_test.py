@@ -49,6 +49,12 @@ class GapProgressTest(unittest.TestCase):
         self.ledger["items"][0]["evidence"] = ["docs/nonexistent-gap-evidence.md"]
         self.check_errors("missing evidence")
 
+    def test_deferred_gap_cannot_be_reported_as_active(self):
+        item = next(row for row in self.ledger["items"] if row["status"] == "deferred_by_user")
+        self.ledger["recent_updates"].append({"issue": "Example update", "gap_ids": [item["id"]],
+                                              "status": "partial"})
+        self.check_errors(f"deferred gap reported as active: {item['id']}")
+
     def test_invalid_status(self):
         self.ledger["items"][0]["status"] = "looks_done"
         self.check_errors("invalid status")

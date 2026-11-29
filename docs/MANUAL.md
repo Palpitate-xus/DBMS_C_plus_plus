@@ -3374,7 +3374,7 @@ INSERT INTO order_quantities VALUES (2, 10, 9)
     RETURNING old.quantity, new.quantity;
 ```
 
-如果另一笔事务还在修改编号 10 对应的记录，默认隔离级别会等对方完成，再用当前数量判断条件。启用行级权限后，数据库还会检查拟插入的记录、已有记录和修改结果。[并发测试](test-report.md#upsert-current-unique-row) · [行权限测试](test-report.md#upsert-row-policy-checks)
+如果另一笔事务还在修改编号 10 对应的记录，未启用行级权限的普通表在默认隔离级别下会等对方完成，再用当前数量判断条件。[并发测试](test-report.md#upsert-current-unique-row)
 
 <a id="swap-work-order-codes"></a>
 ### 对调两张工单的编号

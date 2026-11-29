@@ -24,6 +24,13 @@ def validate(audit, ledger, root):
         errors.append("duplicate progress IDs")
     if set(ids) != set(source):
         errors.append("audit/progress IDs differ")
+    deferred = {row.get("id") for row in rows if row.get("status") == "deferred_by_user"}
+    for update in ledger.get("recent_updates", []):
+        if update.get("status") in {"partial", "in_progress", "complete"}:
+            resumed = deferred.intersection(update.get("gap_ids", []))
+            if resumed:
+                errors.append(f"{update.get('issue')}: deferred gap reported as active: "
+                              f"{', '.join(sorted(resumed))}")
     for row in rows:
         item_id = row.get("id")
         state = row.get("status")

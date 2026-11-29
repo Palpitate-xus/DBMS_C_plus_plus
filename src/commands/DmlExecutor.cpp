@@ -3747,7 +3747,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
 
     std::optional<StorageEngine::InsertConflictTarget> conflictArbiter;
-    if ((ignoreDuplicate || conflictUpdate) && !conflictTarget.empty() &&
+    if ((ignoreDuplicate || (conflictUpdate && !table.rowLevelSecurity)) && !conflictTarget.empty() &&
             table.partitionType == TableSchema::PartitionType::None &&
             table.formatVersion == DATA_FILE_FORMAT_VERSION) {
         std::vector<size_t> columns;
@@ -4134,9 +4134,6 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                         continue;
                     }
                 }
-                if (lockedConflict && table.rowLevelSecurity)
-                    g_engine.checkInsertConflictUpdatePolicy(*lockedConflict);
-
                 SqlRow rowConflictUpdates = conflictUpdates;
                 for (const auto& [updateColumn, expression] : conflictExpressionUpdates) {
                     SqlCell value;

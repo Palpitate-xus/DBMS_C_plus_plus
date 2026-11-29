@@ -1,9 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
 
-## 2026-11-29 · 普通唯一编号导入的当前记录和行权限
+## 2026-11-29 · 按普通唯一编号导入时读取当前记录
 
-普通非分区表指定非主键唯一约束或索引时，`INSERT ... ON CONFLICT DO UPDATE` 可以等待冲突事务，再根据最新记录判断条件。行级权限覆盖拟插入值、匹配记录和修改结果。对照覆盖三种隔离级别、权限拒绝、超时、更新改号、外键和重启。`DML-02`、`CONS-01` 和 `SEC-08` 保持部分实现。主键、部分索引、分区表和更多权限组合仍需验证。[并发测试](test-report.md#upsert-current-unique-row) · [行权限测试](test-report.md#upsert-row-policy-checks)
+未启用行级权限的普通非分区表指定非主键唯一约束或索引时，`INSERT ... ON CONFLICT DO UPDATE` 可以等待冲突事务，再根据最新记录判断条件。对照覆盖三种隔离级别、超时、更新改号、外键和重启。`DML-02`、`CONS-01` 保持部分实现。主键、部分索引和分区表仍需验证。[并发测试](test-report.md#upsert-current-unique-row)
 
 ## 2026-11-29 · 导入时等原事务释放主键
 
@@ -15,7 +15,7 @@
 
 ## 2026-11-29 · 导入遇到已有记录时检查三份数据的行权限
 
-`a83ea858` 在指定非主键唯一列的 `ON CONFLICT DO UPDATE` 上复现了拟插入记录、已经存在的记录、更新结果之间的权限差距。对照还覆盖多行语句撤销和等待另一连接提交。`DML-02` 和 `SEC-08` 保持部分实现。[验证结果](test-report.md#upsert-row-policies-baseline)
+`a83ea858` 在指定非主键唯一列的 `ON CONFLICT DO UPDATE` 上复现了拟插入记录、已经存在的记录、更新结果之间的权限差距。对照还覆盖多行语句撤销和等待另一连接提交。`SEC-08` 按用户要求暂缓。[验证结果](test-report.md#upsert-row-policies-baseline)
 
 ## 2026-11-29 · 核对同一条批量写入何时会再次更新同一行
 

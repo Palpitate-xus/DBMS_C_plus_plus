@@ -237,41 +237,6 @@ def check_conflict_update_permissions(client, runner, sock):
     check("RESET ROLE", "RESET")
 
 
-def check_conflict_update_row_policies(client, runner, sock):
-    query = partial(check_query, client, runner, sock)
-    query("CREATE TABLE oc_rls_update(id int PRIMARY KEY,k int UNIQUE,n int CHECK(n>=0))", "CREATE TABLE")
-    query("INSERT INTO oc_rls_update VALUES(1,10,11),(2,20,13),(3,30,7),(4,40,NULL)", "INSERT 0 4")
-    query("CREATE ROLE oc_rls_importer", "CREATE ROLE")
-    for privilege in ("INSERT", "UPDATE", "SELECT"):
-        query(f"GRANT {privilege} ON oc_rls_update TO oc_rls_importer", "GRANT")
-    query("ALTER TABLE oc_rls_update ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
-    query("CREATE POLICY oc_rls_source ON oc_rls_update FOR INSERT WITH CHECK(n<>15 OR n IS NULL)",
-          "CREATE POLICY")
-    query("CREATE POLICY oc_rls_destination ON oc_rls_update FOR UPDATE USING(n<>11 OR n IS NULL) "
-          "WITH CHECK(n<>12 OR n IS NULL)", "CREATE POLICY")
-    query("CREATE POLICY oc_rls_visible ON oc_rls_update FOR SELECT USING((n>=0 AND n<>13) OR n IS NULL)",
-          "CREATE POLICY")
-    query("SET ROLE oc_rls_importer", "SET")
-    upsert = "INSERT INTO oc_rls_update VALUES(6,{},{}) ON CONFLICT(k) DO UPDATE SET n={}"
-    for key, proposed, assignment in ((50, -2, "excluded.n"), (10, 15, "excluded.n"),
-                                      (10, 8, "excluded.n"), (20, 8, "excluded.n"),
-                                      (30, 12, "excluded.n"), (30, 8, "13")):
-        query(upsert.format(key, proposed, assignment), state="42501")
-    query(upsert.format(20, 8, "excluded.n") + " WHERE oc_rls_update.n=99", "INSERT 0 0")
-    query(upsert.format(40, "NULL", "excluded.n") + " RETURNING old.n,new.n",
-          "INSERT 0 1", ((None, None),))
-    query("BEGIN", "BEGIN", ready=b"T")
-    query("INSERT INTO oc_rls_update VALUES(9,99,9)", "INSERT 0 1", ready=b"T")
-    query("SAVEPOINT keep_old_write", "SAVEPOINT", ready=b"T")
-    query("INSERT INTO oc_rls_update VALUES(5,30,8),(6,10,8) "
-          "ON CONFLICT(k) DO UPDATE SET n=excluded.n RETURNING id", state="42501", ready=b"E")
-    query("ROLLBACK TO SAVEPOINT keep_old_write", "ROLLBACK", ready=b"T")
-    query("COMMIT", "COMMIT")
-    query("RESET ROLE", "RESET")
-    query("SELECT id,n FROM oc_rls_update ORDER BY id", "SELECT 5",
-          (("1", "11"), ("2", "13"), ("3", "7"), ("4", None), ("9", "9")))
-
-
 def check_waiting_insert_keeps_definition(client, runner, writer_sock, reader_sock, ddl_sock):
     writer = partial(check_query, client, runner, writer_sock)
     reader = partial(check_query, client, runner, reader_sock)
@@ -457,7 +422,6 @@ def main():
                 check_waiting_insert_keeps_definition(client, runner, server["sock"], peer, ddl)
         check_repeated_conflict_update(client, runner, server["sock"])
         check_conflict_update_permissions(client, runner, server["sock"])
-        check_conflict_update_row_policies(client, runner, server["sock"])
         check_ignore_arbiter_recovery(client, runner, server)
         print("[ON CONFLICT CONSTRAINT PROTOCOL E2E] passed")
     finally:
