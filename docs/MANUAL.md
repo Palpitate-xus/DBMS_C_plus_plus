@@ -3361,6 +3361,21 @@ INSERT INTO imported_work_orders VALUES (2, 10), (3, 20)
 
 `RETURNING` 只返回 `(3, 20)`。如果另一笔事务还没确认同一个编号，默认隔离级别会等待。另一笔事务提交后跳过这条记录，撤销后便可继续插入。可重复读或可串行化事务如果发现编号属于自己看不到的较新记录，会收到 `40001`，需要重试整笔事务。其他列的约束仍会检查，例如编号可用但主键重复时会报错。[测试范围](test-report.md#targeted-conflict-ignore-tests)
 
+### 导入工单时有条件地更新已有记录
+
+下面的导入按唯一工单编号匹配，只在传入的数量更大时更新。`RETURNING` 返回旧数量 7 和新数量 9。
+
+```sql
+CREATE TABLE order_quantities (id int PRIMARY KEY, code int UNIQUE, quantity int);
+INSERT INTO order_quantities VALUES (1, 10, 7);
+INSERT INTO order_quantities VALUES (2, 10, 9)
+    ON CONFLICT (code) DO UPDATE SET quantity = excluded.quantity
+    WHERE order_quantities.quantity < excluded.quantity
+    RETURNING old.quantity, new.quantity;
+```
+
+如果另一笔事务还在修改编号 10 对应的记录，默认隔离级别会等对方完成，再用当前数量判断条件。启用行级权限后，数据库还会检查拟插入的记录、已有记录和修改结果。[并发测试](test-report.md#upsert-current-unique-row) · [行权限测试](test-report.md#upsert-row-policy-checks)
+
 <a id="swap-work-order-codes"></a>
 ### 对调两张工单的编号
 

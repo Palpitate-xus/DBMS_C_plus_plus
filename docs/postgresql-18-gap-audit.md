@@ -1,12 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+
+## 2026-11-29 · 普通唯一编号导入的当前记录和行权限
+
+普通非分区表指定非主键唯一约束或索引时，`INSERT ... ON CONFLICT DO UPDATE` 可以等待冲突事务，再根据最新记录判断条件。行级权限覆盖拟插入值、匹配记录和修改结果。对照覆盖三种隔离级别、权限拒绝、超时、更新改号、外键和重启。`DML-02`、`CONS-01` 和 `SEC-08` 保持部分实现。主键、部分索引、分区表和更多权限组合仍需验证。[并发测试](test-report.md#upsert-current-unique-row) · [行权限测试](test-report.md#upsert-row-policy-checks)
+
 ## 2026-11-29 · 导入时等原事务释放主键
 
 `b4139418` 在主键冲突的普通表用例仍会提前返回或报内部错误。并发改号时也复现了旧编号被提前复用、原事务无法回滚的问题。PostgreSQL 18.6 会等原事务结束再判断。`DML-02`、`CONS-01` 和 `TXN-05` 保持部分实现。[双连接对照](test-report.md#primary-conflict-wait-baseline)
 
 ## 2026-11-29 · 一条导入语句只能修改同一记录一次
 
-普通非分区表的 `INSERT ... ON CONFLICT DO UPDATE` 可以识别同一条语句刚写的行。再次尝试修改时会返回 `21000` 并撤销语句。普通主键、唯一约束和复合唯一索引的用例已通过。等待其他连接改变目标、行级权限、部分索引和分区仍需按各自场景验证。 `DML-02` 保持部分实现。[测试](test-report.md#reject-duplicate-updates-one-statement) · [性能](performance-report-2026-10-30.md#repeated-import-update-cost)
+普通非分区表的 `INSERT ... ON CONFLICT DO UPDATE` 可以识别同一条语句刚写的行。再次尝试修改时会返回 `21000` 并撤销语句。普通主键、唯一约束和复合唯一索引的用例已通过。主键并发、部分索引和分区仍需按各自场景验证。`DML-02` 保持部分实现。[测试](test-report.md#reject-duplicate-updates-one-statement) · [性能](performance-report-2026-10-30.md#repeated-import-update-cost)
 
 ## 2026-11-29 · 导入遇到已有记录时检查三份数据的行权限
 

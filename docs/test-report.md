@@ -2,6 +2,19 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+
+<a id="upsert-row-policy-checks"></a>
+## 2026-11-29 · 导入可能更新已有记录时检查行权限
+
+正式构建 `62a12d3e` 和 PostgreSQL 18.6 对照了普通非分区表内指定非主键唯一编号的 `ON CONFLICT DO UPDATE`。检查拟插入记录、当前匹配记录和更新后记录。四组测试覆盖带 NULL 的条件、语句中第二条记录触发错误后整批撤销、等待其他连接提交后读取新的行权限，以及行权限错误先于普通检查约束错误。违反策略时返回 `42501`。导入协议、一般 PostgreSQL 协议和相邻的 `MERGE` 回归均通过。[协议回归](../tests/on_conflict_constraint_protocol_e2e_test.py) · [性能](performance-report-2026-10-30.md#upsert-row-policy-cost)
+
+<a id="upsert-current-unique-row"></a>
+## 2026-11-29 · 导入按原事务结束后的记录决定是否更新
+
+正式构建 `f83df539` 在指定普通非分区表的非主键唯一约束或索引后，会先等待正在修改冲突记录的事务。提交后按最新记录判断 `WHERE`，并返回准确的修改前后值。原记录换号或被删除时，读已提交可以用空出来的编号插入。等待期间发现记录版本已不符合事务原快照时，可重复读和可串行化返回 `40001`。等待后重试仍使用原来计算出的序列默认值。
+
+与 PostgreSQL 18.6 对照了新写入提交或回滚、只有行锁、随后改号、锁等待超时、外键、其他唯一约束、列权限和 `RETURNING` 类型。另用本库验证了预备事务重启后可结束，以及原先提交或撤销的记录能按决定读回。简单和扩展协议回归均通过。普通主键仍需独立验证。[回归源码](../tests/on_conflict_constraint_protocol_e2e_test.py) · [性能](performance-report-2026-10-30.md#upsert-current-unique-row-cost)
+
 <a id="primary-conflict-wait-baseline"></a>
 ## 2026-11-29 · 导入等待另一笔事务修改主键的对照
 
@@ -14,7 +27,7 @@ PostgreSQL 18.6 通过了 30 个双连接用例。先写入的连接分别尝试
 
 正式构建 `b4139418` 和 PostgreSQL 18.6 的四种目标都返回 `21000`。覆盖主键、单列唯一约束、具名复合约束和显式复合唯一索引。语句第一次已经修改目标后，第二次即使附带为假的条件也会报错。如果第一次的条件为假，第二次可以修改。第一条改用另一个编号后，第二条也可以使用刚腾出的编号。同一事务的上一条语句修改的记录仍能继续更新。
 
-通过注册的协议用例核对出错后的保存点、语句结果和较早写入的数据。独立对照还覆盖回滚、重启以及主键索引和普通表扫描。对相同记录的并发更新仍需独立验证。[注册协议回归](../tests/on_conflict_constraint_protocol_e2e_test.py) · [性能](performance-report-2026-10-30.md#repeated-import-update-cost)
+通过注册的协议用例核对出错后的保存点、语句结果和较早写入的数据。独立对照还覆盖回滚、重启以及主键索引和普通表扫描。并发更新的测试按冲突目标单列。[注册协议回归](../tests/on_conflict_constraint_protocol_e2e_test.py) · [非主键唯一编号并发](#upsert-current-unique-row) · [主键并发对照](#primary-conflict-wait-baseline) · [性能](performance-report-2026-10-30.md#repeated-import-update-cost)
 
 <a id="rollback-batched-table-sync"></a>
 ## 2026-11-29 · 批量撤销时合并表文件同步
