@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 索引顺序和分页
+
+PostgreSQL 可以沿 B 树正向或反向读取，匹配排序条件时可在取够行数后停止。普通索引扫描仍需访问表以判断行是否对当前事务可见。SQLite 也能利用索引顺序省去排序，通过索引中保存的行号回表读取其他列。[PostgreSQL 索引与排序](https://www.postgresql.org/docs/18/indexes-ordering.html) · [PostgreSQL 索引扫描与行可见性](https://www.postgresql.org/docs/18/indexes-index-only-scans.html) · [SQLite 查询计划](https://www.sqlite.org/queryplanner.html)
+
+本库在读取同一数据页上的相邻整数索引项时，能够复用整页和已确定的事务状态。两轮本机磁盘测试中，取前 512 个编号分别用了 17.82 和 9.19 毫秒，同轮 PostgreSQL 18.6 分别用了 0.80 和 0.49 毫秒。[性能报告](performance-report-2026-10-30.md#integer-index-page-cost)
+
 ## 2026-11-29 · 哪些行已经提交，重启后如何继续
 
 PostgreSQL 18.6 在查询事务状态时会复用最近一次已提交或已中止的结果。SQLite 在 WAL 模式下让读事务持续看到开始读取时的数据。DuckDB 分批保存行的版本信息。三者都要避免把其他连接尚未提交的写入当成可见数据。[PostgreSQL 事务状态实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/transam.c) · [SQLite 隔离说明](https://www.sqlite.org/isolation.html) · [DuckDB 事务实现](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions)

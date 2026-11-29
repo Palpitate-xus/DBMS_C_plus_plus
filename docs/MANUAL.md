@@ -620,6 +620,19 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="first-rows-by-id"></a>
+### 按编号取前几条记录
+
+订单编号是整数主键时，可以按编号升序或降序取出一批订单。下面的查询会返回编号 103 和 101，订单 101 的备注为空。
+
+```sql
+CREATE TABLE delivery_orders (id bigint PRIMARY KEY, note text);
+INSERT INTO delivery_orders VALUES (101, NULL), (99, '已签收'), (103, '待发货');
+SELECT id, note FROM delivery_orders ORDER BY id DESC LIMIT 2;
+```
+
+只取编号时可以写 `SELECT id FROM delivery_orders ORDER BY id LIMIT 2`，结果是 99 和 101。[分页耗时和测试用表](performance-report-2026-10-30.md#integer-index-page-cost)
+
 <a id="decide-prepared"></a>
 ### 重启后提交或撤销已准备好的修改
 
