@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 核对同一条批量写入何时会再次更新同一行
+
+`a83ea858` 在四类冲突目标上未返回 PostgreSQL 用于重复更新的 `21000`。两连接对照还复现了等待后读取旧行、冲突编号释放后无法重试的差距。`DML-01` 和 `CONS-01` 保持部分实现。[复现 SQL 与对照结果](test-report.md#upsert-repeated-update-baseline)
+
 ## 2026-11-29 · 检查整数是否重复和返回整数最值
 
 普通表检查单列有符号整数是否唯一时，可直接比较已经存储的整数。读回刚保存的最小 `bigint` 时，按实际的空值标记解释该值。相关 `DML-01`、`CONS-01`、`TYPE-01` 保持部分实现。[测试与恢复](test-report.md#signed-integer-unique-tests) · [写入耗时](performance-report-2026-10-30.md#signed-integer-unique-cost)

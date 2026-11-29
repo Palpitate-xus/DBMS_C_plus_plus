@@ -18,6 +18,23 @@
 
 另测四个连接争着提交或回滚同一笔预备事务。`0ae28dfe` 在 96 轮中有 45 轮给出多次成功响应，部分轮次同时报告提交和回滚成功。PostgreSQL 18.6 每轮只有一个成功响应。同一编号的并发终结仍待修复。
 
+<a id="upsert-repeated-update-baseline"></a>
+## 2026-11-29 · 批量写入重复更新同一行的对照
+
+PostgreSQL 18.6 在主键、单列唯一约束、具名复合约束和显式复合唯一索引四类目标上均返回 `21000`。以 `a83ea858` 构建的本库在这四类用例上都返回内部错误 `XX000`。下例使用单列唯一约束。PostgreSQL 会撤销整条插入语句，订单 1 的数量仍为 7。[PostgreSQL 18.6 写入执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c)
+
+```sql
+CREATE TABLE work_orders (id integer PRIMARY KEY, code integer UNIQUE, quantity integer);
+INSERT INTO work_orders VALUES (1, 10, 7);
+INSERT INTO work_orders VALUES (2, 10, 8), (3, 10, 9)
+    ON CONFLICT(code) DO UPDATE SET quantity=excluded.quantity;
+SELECT id, quantity FROM work_orders ORDER BY id;
+```
+
+在 PostgreSQL 中，如果 `WHERE` 只允许第二条更新，语句会返回一条成功记录。第一条已更新时，即使第二条 `WHERE` 为假，也会返回 `21000`。若第一条改用另一编号，第二条能插入到刚空出的编号。同一事务的前一条语句写入的行仍可作为本条语句的目标。[数据库行为对照](postgresql-comparison.md#repeat-upsert-on-one-row)
+
+并发对照还复现了 `a83ea858` 的两个独立问题。等待别的事务更新后，条件判断仍可能读取旧值。等待期间冲突编号被移走时，写入可能报内部错误。PostgreSQL 18.6 在对应的读已提交用例中使用更新后的值，或复用已计算的默认值重试插入。
+
 <a id="targeted-conflict-ignore-tests"></a>
 ## 2026-11-29 · 等另一笔写入结束后跳过重复编号
 
