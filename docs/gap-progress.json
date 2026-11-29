@@ -3,6 +3,30 @@
   "recent_updates": [
 
     {
+      "issue": "2026-11-29 retain network prefixes in character conversions and assignments",
+      "gap_ids": [
+        "TYPE-10"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/parser/query_binding.cpp",
+        "src/expression/ExprEvaluator.cpp",
+        "src/commands/DmlExecutor.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/network_value_conversion_protocol_e2e_test.py",
+        "tests/inet_input_protocol_e2e_test.py",
+        "tests/network_address_input_codec_test.cpp"
+      ],
+      "verification": [
+        "PostgreSQL 18.6 differential results: queries 467/564, params 1296/1296, contexts 144/147, limits 194/194, writes 16/16, structured 288/324.",
+        "See the test report for remaining domain and function-call differences and the separate time-zone range input cases."
+      ]
+    },
+
+    {
       "issue": "2026-11-29 order by explicit operators and read integer primary keys backwards for a page",
       "gap_ids": [
         "QRY-10",
@@ -14156,7 +14180,7 @@
     {"id":"TYPE-07","status":"partial","evidence":["docs/code-review-progress.md","src/common/BooleanCodec.h","src/expression/ExprEvaluator.cpp","src/commands/TableManage.cpp","src/network/NetworkServer.cpp","docs/issue-plpgsql-lexical-and-source-comparisons.md"],"tests":["tests/fromless_structured_protocol_e2e_test.py","tests/boolean_update_test.cpp","tests/boolean_expression_test.cpp","tests/aggregate_bool_test.cpp","tests/boolean_literal_boundary_e2e_test.py","tests/postgres_protocol_test.py","tests/compat/pg_diff_runner.py","tests/distinct_source_query_protocol_e2e_test.py"],"commits":["655fdeb","1ff8757","b2c4d983"]},
     {"id":"TYPE-08","status":"partial","evidence":["docs/code-review-progress.md","src/catalog/catalog.h","src/catalog/catalog.cpp","src/catalog/systables.h","src/commands/DdlExecutor.cpp","src/commands/TableManage.cpp","src/executor/ExecutionPlan.cpp","src/main.cpp","src/network/NetworkServer.cpp","src/parser/query_binding.cpp"],"tests":["tests/enum_test.cpp","tests/enum_alter_test.cpp","tests/postgres_protocol_test.py","tests/catalog_resolve_test.cpp","tests/catalog_service_test.cpp","tests/catalog_persistence_failure_test.cpp","tests/catalog_snapshot_test.cpp","tests/domain_function_arguments_protocol_e2e_test.py","tests/typed_sort_spill_protocol_e2e_test.py"],"commits":["9431648","b9e0e88","95321ba","6757771","723a1aa","9b3ed5c","e0c7908","2a45a2b","23a8c12","15d1a2de","354190bb","7deb9428","423eff9e"]},
     {"id":"TYPE-09","status":"partial","evidence":["docs/code-review-progress.md","src/common/GeometryValue.h","src/common/GeometryValue.cpp","src/catalog/catalog.cpp","src/catalog/systables.cpp","src/commands/DdlExecutor.cpp","src/commands/TableManage.cpp","src/network/NetworkServer.cpp","src/network/PostgresProtocol.cpp","scripts/build_common.sh","docs/issue-geometric-typed-literals.md","docs/issue-geometric-equality-values.md","docs/issue-distinct-equality-dispatch.md"],"tests":["tests/geometric_test.cpp","tests/geometric_protocol_e2e_test.py","tests/inet_test.cpp","tests/postgres_protocol_test.py","tests/geometric_typed_literal_test.cpp","tests/geometric_typed_literal_protocol_e2e_test.py","tests/geometric_equality_value_test.cpp","tests/geometric_equality_protocol_e2e_test.py","tests/distinct_equality_operator_test.cpp","tests/distinct_equality_operator_protocol_e2e_test.py"],"commits":["c685d88","2bdf654","82a05110","e13e72b0","94da5b04"]},
-    {"id":"TYPE-10","status":"partial","evidence":["docs/code-review-progress.md","src/common/NetworkValue.h","src/catalog/catalog.cpp","src/catalog/systables.cpp","src/commands/DdlExecutor.cpp","src/commands/TableManage.cpp","src/expression/ExprEvaluator.cpp","src/expression/expr_helper.cpp","src/network/NetworkServer.cpp","src/network/PostgresProtocol.cpp","src/parser/parser.cpp"],"tests":["tests/inet_test.cpp","tests/macaddr_test.cpp","tests/network_types_protocol_e2e_test.py","tests/postgres_protocol_test.py"],"commits":["234be22"]},
+    {"id":"TYPE-10","status":"partial","evidence":["docs/code-review-progress.md","src/common/NetworkValue.h","src/catalog/catalog.cpp","src/catalog/systables.cpp","src/commands/DdlExecutor.cpp","src/commands/TableManage.cpp","src/expression/ExprEvaluator.cpp","src/expression/expr_helper.cpp","src/network/NetworkServer.cpp","src/network/PostgresProtocol.cpp","src/parser/parser.cpp","src/parser/query_binding.cpp","src/commands/DmlExecutor.cpp"],"tests":["tests/inet_test.cpp","tests/macaddr_test.cpp","tests/network_types_protocol_e2e_test.py","tests/postgres_protocol_test.py","tests/network_value_conversion_protocol_e2e_test.py","tests/inet_input_protocol_e2e_test.py","tests/network_address_input_codec_test.cpp"],"commits":["234be22","ece9e33e"]},
     {"id":"TYPE-11","status":"partial","evidence":["docs/code-review-progress.md","src/catalog/catalog.cpp","src/catalog/systables.cpp","src/commands/DdlExecutor.cpp","src/commands/TableManage.cpp","src/expression/ExprEvaluator.cpp","src/expression/expr_helper.cpp","src/network/NetworkServer.cpp","src/network/PostgresProtocol.cpp","src/parser/parser.cpp"],"tests":["tests/bit_test.cpp","tests/bit_protocol_e2e_test.py","tests/expression_evaluator_test.cpp","tests/parser_phase1_test.cpp","tests/type_registry_test.cpp","tests/postgres_protocol_test.py"],"commits":["536fb4c"]},
     {"id":"TYPE-12","status":"partial","evidence":["docs/code-review-progress.md","src/expression/ExprEvaluator.cpp","src/commands/TableManage.cpp","src/parser/parser.cpp"],"tests":["tests/tsearch_test.cpp","tests/fulltext_search_test.cpp"],"commits":["30b7d815","f9183491","59149cab"]},
   {"id":"TYPE-13","status":"complete","evidence":["docs/code-review-progress.md","docs/implementation-plan.md","docs/all-gaps-todo.md","src/types/uuid.h","src/commands/TableManage.cpp","src/expression/ExprEvaluator.cpp","src/expression/expr_helper.cpp","src/catalog/type_registry.cpp","src/catalog/catalog.cpp","src/main.cpp","src/network/NetworkServer.cpp"],"tests":["tests/uuid_test.cpp","tests/type_registry_test.cpp","tests/expression_evaluator_test.cpp","tests/postgres_protocol_test.py","tests/compact_rhs_type_binding_test.cpp"],"commits":["8db6c40","56021189"]},

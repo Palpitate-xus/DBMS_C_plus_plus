@@ -967,6 +967,25 @@ ABS/LENGTH/UPPER/LOWER也按实际callback拥有签名；C++ registerFunction同
 通用复合/域多态和完整binary I/O仍未完成，已确认的数组binary结果与ARRAY
 构造器规划问题也在该记录中列为独立待修复项。
 
+<a id="network-address-text"></a>
+### 把 IP 地址写成文字
+
+直接查看一个主机地址时，结果可以省略末尾的前缀长度。转换成文字后，IPv4 主机地址会带上 `/32`，IPv6 主机地址会带上 `/128`。如果原来指定了其他前缀长度，转换后会保留它。
+
+```sql
+CREATE TABLE access_log (id integer PRIMARY KEY, address inet);
+INSERT INTO access_log VALUES (1, '192.0.2.7'), (2, '::1'), (3, '192.0.2.7/24');
+SELECT address, address::text AS address_text FROM access_log ORDER BY id;
+```
+
+| address | address_text |
+|---|---|
+| 192.0.2.7 | 192.0.2.7/32 |
+| ::1 | ::1/128 |
+| 192.0.2.7/24 | 192.0.2.7/24 |
+
+`CAST(address AS varchar(10))` 先加上前缀长度，再保留前十个字符。第一行会得到 `192.0.2.7/`。 [测试结果](test-report.md#network-address-text-20261129)
+
 网络类型的格式、CAST源类型和协议验收范围见[R102输入检查](issue-review-r102-network-input-notation.md)
 与[R101 MAC检查](issue-review-r101-macaddr-input-and-widths.md)，不能据类型存在
 推断整个PostgreSQL网络函数族已完成。INET无掩码要求完整IPv4地址，`'10/8'`

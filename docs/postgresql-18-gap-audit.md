@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 将网络地址转换为字符列
+
+IPv4 和 IPv6 主机地址转换为 `text`、`varchar` 和 `char` 时会带上完整前缀长度。客户端测试覆盖每个合法的 IPv4 和 IPv6 前缀长度。网络类型一项（TYPE-10）仍为部分实现，函数调用和自定义域等剩余差异见测试报告。[查询示例](MANUAL.md#network-address-text) · [测试结果](test-report.md#network-address-text-20261129) · [性能报告](performance-report-2026-10-30.md#network-address-text-cost-20261129)
+
 ## 2026-11-29 · 指定排序运算符和倒序分页
 
 普通查询可以按内置运算符决定顺序和空值的位置。用整数主键倒序取前几行时可以提前停止读取。自定义复合类型的运算符查找、分组结果的排序等仍有差异，排序（QRY-10）、集合查询（QRY-06）和枚举（TYPE-08）仍为部分实现。[查询示例](MANUAL.md#reverse-order-status) · [测试结果](test-report.md#reverse-order-status-20261129) · [性能报告](performance-report-2026-10-30.md#reverse-order-status-cost-20261129)

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 读取网络地址与转换成文字
+
+PostgreSQL 18.6 对同一个地址有两种常用输出。直接读取 `inet` 列时，一个 IPv4 主机地址可以显示为 `192.0.2.7`。把它转换为文字时，PostgreSQL 会加上 `/32`。源码中的 `network_show` 实现了后者，字符长度限制随后作用于整个结果。DuckDB 的 inet 扩展也支持 IPv4、IPv6 和前缀长度。SQLite 的内置存储类型中没有专门的网络地址类型。 [PostgreSQL 网络地址函数](https://www.postgresql.org/docs/18/functions-net.html) · [PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/network.c) · [DuckDB inet 扩展](https://duckdb.org/docs/2.0/core_extensions/inet) · [SQLite 数据类型](https://sqlite.org/datatype3.html)
+
+本库现已核对直接读取、显式转成文字以及客户端以文本或二进制传参时的结果。以函数写法调用 `text(inet)` 和部分自定义域的列描述仍有差异。[查询示例](MANUAL.md#network-address-text) · [测试结果](test-report.md#network-address-text-20261129) · [性能报告](performance-report-2026-10-30.md#network-address-text-cost-20261129)
+
 ## 2026-11-29 · 指定排序运算符并倒序分页
 
 PostgreSQL 会检查 `ORDER BY x USING 操作符` 的操作符能否用于 B-tree 排序，并据此确定方向和默认的空值位置。SQLite 的排序语法支持 `ASC` 和 `DESC`，本机 SQLite 3.51.1 对 `SELECT 1 AS n ORDER BY n USING >` 返回语法错误。DuckDB 也支持显式指定方向和空值位置，默认空值排在最后。[PostgreSQL 排序语法](https://www.postgresql.org/docs/18/sql-select.html#SQL-ORDERBY) · [PostgreSQL 18.6 解析源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c) · [SQLite 排序](https://sqlite.org/lang_select.html#orderby) · [DuckDB 排序](https://duckdb.org/docs/2.0/sql/query_syntax/orderby)
