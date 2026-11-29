@@ -20,6 +20,8 @@ def main():
             "CREATE SCHEMA extrema_types;",
             "CREATE TYPE extrema_types.order_status AS ENUM ('queued','working','done');",
             "CREATE TABLE order_states(s extrema_types.order_status);",
+            "CREATE DOMAIN extrema_types.delivery_status AS extrema_types.order_status;",
+            "CREATE TABLE delivery_states(d extrema_types.delivery_status);",
             "CREATE FUNCTION aggregate_type_writer(v REAL) RETURNS REAL LANGUAGE plpgsql AS $$BEGIN INSERT INTO aggregate_type_effect VALUES(1); RETURN v; END;$$;",
         ):
             assert query(sql)[1] is None, sql
@@ -36,6 +38,7 @@ def main():
             ("SELECT sum(aggregate_type_writer(f)) FROM aggregate_types;", [700]),
             ("SELECT min(b ORDER BY i USING >) FILTER (WHERE i<4) AS smallest FROM aggregate_types;", [20]),
             ("SELECT min(s) AS earliest,max(DISTINCT s) AS latest FROM order_states;", [status_oid, status_oid]),
+            ("SELECT min(d::extrema_types.order_status) AS earliest FROM delivery_states;", [status_oid]),
         )):
             if index == 6:
                 assert query("INSERT INTO aggregate_types VALUES(NULL,NULL,NULL,NULL,1,NULL,NULL,NULL);")[1] is None
@@ -49,6 +52,11 @@ def main():
             assert [field[2] for field in fields] == [0] * len(oids), (sql, fields)
             if index == 7:
                 assert fields == [(b"smallest", 0, 0, 20, 8, -1, 0)], fields
+        sql = b"SELECT min(d) FROM delivery_states LIMIT 0"
+        server["sock"].sendall(client.typed(b"P", b"bad_enum_domain\0"+sql+b"\0\0\0") + client.typed(b"S"))
+        frames = client.read_until_ready(server["sock"])
+        assert [kind for kind, _ in frames] == [b"E", b"Z"], frames
+        assert client.diagnostic_fields(frames[0][1])[b"C"] == b"42883", frames
         effects = query("SELECT i FROM aggregate_type_effect;")
         assert effects[1] is None and effects[0] == [], effects
         print("[AGGREGATE RESULT TYPE DESCRIBE PROTOCOL E2E] passed")

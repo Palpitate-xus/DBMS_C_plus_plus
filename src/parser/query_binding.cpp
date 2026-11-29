@@ -564,6 +564,18 @@ public:
         if (result && (!sameDomain || count != inputs.size())) result->commonDomain.reset();
         return result;
     }
+    DatumTypePtr uniformEnumInput(const std::vector<std::pair<std::string,const Expr*>>& inputs) {
+        if (inputs.empty()) return {};
+        const auto& [type, node] = inputs.front();
+        const auto oid = expressionTypeOid(node);
+        if (!oid || oid == mapBuiltinTypeNameToOid(type)) return {};
+        if (!std::all_of(inputs.begin(), inputs.end(), [&](const auto& input) {
+            return expressionTypeOid(input.second) == oid;
+        })) return {};
+        const auto declared = datumMetadata(type, node);
+        return declared && declared->enumType && declared->kind == DatumKind::Scalar ? declared : nullptr;
+    }
+
     std::string declaredType(const std::string& spelling,const Expr* node) {
         const auto type=[&] {
             if(metadata.declaredType)return metadata.declaredType(spelling);
@@ -659,7 +671,9 @@ public:
     void bindEnumCast(const Expr* expression,const Expr* input,const std::string& spelling) {
         if(const auto type=enumType(spelling,expression)) {
             validateEnumLiteral(input,*type);
-            valueTypeOids[expression]=type->typeOid;
+            // A cast to a domain still has that domain's OID. Only the
+            // conversion of its label uses the underlying enum's identity.
+            if (!expressionTypeOid(expression)) valueTypeOids[expression] = type->typeOid;
             if(metadata.datumType) {
                 // Enum validation uses its base codec, while a previously
                 // resolved domain declaration remains the actual record field.
@@ -689,6 +703,22 @@ public:
     std::optional<QueryComparisonBinding> enumComparison(const std::string& rawOp,
         ExprPtr& left,ExprPtr& right,const std::string& leftType,const std::string& rightType) {
         const auto lhs=enumType(leftType,left.get()),rhs=enumType(rightType,right.get());
+        const auto domain = [&](const Expr* expr, const std::optional<QueryEnumType>& base) {
+            const auto oid = expressionTypeOid(expr);
+            return base && oid && oid != base->typeOid;
+        };
+        if (domain(left.get(), lhs) || domain(right.get(), rhs)) {
+            // IS [NOT] DISTINCT FROM a bare NULL is a null test, so it
+            // doesn't require a matching equality operator.
+            const auto bareNull = [](const Expr* expr) {
+                const auto* literal = dynamic_cast<const LiteralExpr*>(expr);
+                return literal && !literal->preparedSubquery && literal->typeName.empty() &&
+                    SQLParser::toLower(literal->value) == "null";
+            };
+            if (!((rawOp == "IS DISTINCT FROM" || rawOp == "IS NOT DISTINCT FROM") &&
+                  (bareNull(left.get()) || bareNull(right.get()))))
+                throw DbError("42883", "operator does not exist: " + leftType + " " + rawOp + " " + rightType);
+        }
         auto binding=enumComparisonBinding(rawOp,leftType,rightType,lhs,rhs);
         if (binding && !lhs) {
             validateEnumLiteral(left.get(),*rhs);
@@ -1622,15 +1652,22 @@ public:
                 call->resolvedResultType=declaredType(call->setReturning->elementType,call);
                 return call->resolvedResultType;
             }
-            const auto domains = call->schema.empty() && grammarOperation == "coalesce"
-                ? arrayDomainInputs(argumentTypes) : std::nullopt;
-            const auto type = domains ? selectCommonType(domains->baseTypes, "COALESCE")
+            const bool coalesce = call->schema.empty() && grammarOperation == "coalesce";
+            const auto commonEnum = coalesce && metadata.baseType ? uniformEnumInput(argumentTypes) : nullptr;
+            const auto domains = coalesce && !commonEnum ? arrayDomainInputs(argumentTypes) : std::nullopt;
+            const auto type = commonEnum ? metadata.baseType(first, commonEnum->actualOid)
+                : domains ? selectCommonType(domains->baseTypes, "COALESCE")
+                : metadata.boundFunctionType ? metadata.boundFunctionType(call, first,
+                    call->args.empty() ? 0 : expressionTypeOid(call->args.front().get()))
                 : metadata.functionType ? metadata.functionType(call) : std::string();
             // A callee's static result declaration owns a real catalog type,
             // just like CAST and CASE. Returning only its spelling loses the
             // OID at query-output/child boundaries; never run it to infer one.
             call->resolvedResultType=declaredType(type.empty() ? first : type,call);
-            if (domains && domains->commonDomain) {
+            if (commonEnum) {
+                valueTypeOids[call] = commonEnum->actualOid;
+                valueTypeMetadata[call] = commonEnum;
+            } else if (domains && domains->commonDomain) {
                 call->preservedArrayDomainOid = domains->commonDomain->actualOid;
                 valueTypeOids[call] = call->preservedArrayDomainOid;
                 valueTypeMetadata[call] = domains->commonDomain;
@@ -1779,6 +1816,12 @@ public:
                 if(elseType=="unknown")validateEnumLiteral(conditional->elseExpr.get(),*resultEnum);
                 for(size_t i=0;i<thenTypes.size();++i)if(thenTypes[i]=="unknown")
                     validateEnumLiteral(conditional->whenClauses[i].second.get(),*resultEnum);
+                if (const auto common = uniformEnumInput(modifierInputs)) {
+                    valueTypeOids[conditional] = common->actualOid;
+                    valueTypeMetadata[conditional] = common;
+                    valueTypeModifiers[conditional] = modifier;
+                    return type;
+                }
                 valueTypeOids[conditional]=resultEnum->typeOid;
             }
             if (domains && domains->commonDomain) {
@@ -1998,6 +2041,10 @@ public:
         }
         literal.typeName = scalar ? columns.front().type : use == SubqueryUse::Rows ? "record" : "boolean";
         if(scalar) {
+            const auto& output = columns.front();
+            if (output.typeMetadata && output.typeMetadata->kind == DatumKind::Scalar &&
+                output.typeMetadata->enumType && metadata.baseType)
+                literal.typeName = metadata.baseType(output.type, output.typeOid);
             valueTypeOids[&literal]=columns.front().typeOid;
             valueTypeModifiers[&literal]=columns.front().typeMod;
             valueTypeMetadata[&literal]=columns.front().typeMetadata;

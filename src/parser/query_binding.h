@@ -100,6 +100,9 @@ struct QueryBindingMetadata {
     ExpressionCollationLookup expressionCollation;
     std::function<std::map<std::string, ExpressionCollation>(const std::string&,
         const std::string&)> relationCollations;
+    // Catalog overloads can require the original input OID even when a
+    // domain and its base share the same runtime representation.
+    std::function<std::string(const FunctionCallExpr*, const std::string&, uint32_t)> boundFunctionType;
 };
 struct PreparedQuery {
     struct Use { size_t begin, end, slot; };

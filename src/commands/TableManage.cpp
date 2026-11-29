@@ -43660,7 +43660,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             }
             throw DbError("42P01", "relation \"" + spelling + "\" does not exist");
         };
-        const auto resolveOperatorType = [&](const std::string& spelling,uint32_t typeOid) -> const PgTypeRow* {
+        const auto resolveOperatorType = [&](const std::string& spelling,uint32_t typeOid, Oid* declaredOid = nullptr) -> const PgTypeRow* {
             if(!catalogSnapshot)catalogSnapshot=catalogService_->metadataSnapshot(dbname,false);
             const auto& catalog=*catalogSnapshot;
             const PgTypeRow* resolved=nullptr;
@@ -43707,6 +43707,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 if(typeOid)throw DbError("XX000","operator input type metadata is missing");
                 return nullptr;
             }
+            if (declaredOid) *declaredOid = resolved->oid;
             std::set<Oid> visited;
             while(resolved->typtype=='d') {
                 if(resolved->typbasetype==INVALID_OID)
@@ -43808,7 +43809,8 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             return QuerySetReturningBinding{role->kind, role->identity, role->resultType(inputs),
                 role->sourceColumnName ? role->sourceColumnName : ""};
         };
-        metadata.functionType = [&](const FunctionCallExpr* function) {
+        metadata.boundFunctionType = [&](const FunctionCallExpr* function, const std::string& firstType,
+                                         uint32_t firstOid) {
             CatalogManager::QualifiedName routine;
             const std::string spelling = function->schema.empty() ? function->funcName
                 : function->schema + "." + function->funcName;
@@ -43989,13 +43991,18 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                     const auto input = function->args.empty() ? std::string("unknown") :
                         ExprHelper::inferParsedInputType(function->args.front().get(), {}, dbname,
                                                        const_cast<StorageEngine*>(this));
-                    if ((aggregate == "min" || aggregate == "max") &&
-                        function->args.size() == 1 && function->namedArgs.empty()) {
-                        const auto* column = dynamic_cast<const ColumnRefExpr*>(function->args.front().get());
-                        const uint32_t oid = column && column->binding ? column->binding->typeOid : 0;
-                        if (oid && metadata.enumType) {
-                            const auto actual = metadata.enumType(input, oid);
-                            if (actual) return actual->typeName;
+                    if ((aggregate == "min" || aggregate == "max") && function->args.size() == 1 &&
+                        function->namedArgs.empty() && !common_type_detail::array(firstType) &&
+                        firstType != "unknown" && (!firstOid || firstOid != mapBuiltinTypeNameToOid(firstType))) {
+                        Oid declared = INVALID_OID;
+                        const auto* base = resolveOperatorType(firstType, firstOid, &declared);
+                        if (base && base->typtype == 'e') {
+                            // PostgreSQL's anyenum parameter requires an enum itself.
+                            // Ordinary enum operators have separate coercion rules.
+                            if (declared != base->oid)
+                                throw DbError("42883", "function " + name + " does not accept a domain over enum " +
+                                    metadata.baseType(firstType, base->oid));
+                            return metadata.baseType(firstType, base->oid);
                         }
                     }
                     return aggregate_type_detail::resultType(function, aggregate, input);

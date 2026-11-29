@@ -76,6 +76,8 @@
 #include <sstream>
 #include <thread>
 #include <typeinfo>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 extern dbms::Config g_config;
@@ -1134,6 +1136,9 @@ class PreparedAggregateOp final : public Operator {
         enum Kind { Buffered, Count, IntegerSum } kind = Buffered;
         std::optional<int64_t> value;
         std::optional<std::unordered_set<int64_t>> distinctIntegers;
+        // Label views refer to the immutable catalog order owned by state_.
+        std::optional<std::unordered_map<std::string_view, size_t>> enumRanks;
+        std::optional<size_t> selectedRank;
         std::vector<Entry> inputs;
     };
     std::vector<Accumulator> accumulators_;
@@ -1167,6 +1172,10 @@ class PreparedAggregateOp final : public Operator {
             return ExprValue("bigint", std::to_string(*accumulator.value));
         }
         const auto& aggregate = state_->aggregates[index];
+        if (accumulator.enumRanks) {
+            if (!accumulator.selectedRank) return ExprValue(aggregate.resultType, "", true);
+            return ExprValue(aggregate.resultType, aggregate.enumOrder->enumLabels.at(*accumulator.selectedRank));
+        }
         // A validated integer set can only have sort keys that reuse its
         // argument. Exact counts, sums and averages are independent of order.
         if (accumulator.distinctIntegers) {
@@ -1242,12 +1251,19 @@ public:
         for (size_t i = 0; i < state_->aggregates.size(); ++i) {
             const auto& aggregate = state_->aggregates[i];
             auto& accumulator = accumulators_[i];
+            const bool sortsOnlyArgument = std::all_of(aggregate.keyOwners.begin(), aggregate.keyOwners.end(),
+                [](size_t owner) { return owner == PreparedSelectState::noTarget - 1; });
+            if (aggregate.enumOrder && sortsOnlyArgument) {
+                const auto& labels = aggregate.enumOrder->enumLabels;
+                auto& ranks = accumulator.enumRanks.emplace();
+                ranks.reserve(labels.size());
+                for (size_t rank = 0; rank < labels.size(); ++rank) ranks.emplace(labels[rank], rank);
+                continue;
+            }
             if (aggregate.call->distinct) {
                 // Removing a duplicate before sorting is safe when all sort
                 // keys reuse the argument: those two entries are also peers.
-                if (!aggregate.enumOrder && isSignedIntegerOrderType(aggregate.argumentType) &&
-                    std::all_of(aggregate.keyOwners.begin(), aggregate.keyOwners.end(),
-                        [](size_t owner) { return owner == PreparedSelectState::noTarget - 1; }))
+                if (sortsOnlyArgument && isSignedIntegerOrderType(aggregate.argumentType))
                     accumulator.distinctIntegers.emplace();
                 continue;
             }
@@ -1283,6 +1299,16 @@ public:
                 input.value = literal && literal->value == "*" ? ExprValue("boolean", "t") :
                     state_->evaluate(aggregate.call->args.front().get(), row);
                 auto& accumulator = accumulators_[i];
+                if (accumulator.enumRanks) {
+                    if (input.value.isNull) continue;
+                    const auto found = accumulator.enumRanks->find(input.value.value);
+                    if (found == accumulator.enumRanks->end())
+                        throw DbError("22P02", "invalid input value for enum " + aggregate.resultType + ": " + input.value.value);
+                    auto& selected = accumulator.selectedRank;
+                    if (!selected || (aggregate.name == "min" ? found->second < *selected : found->second > *selected))
+                        selected = found->second;
+                    continue;
+                }
                 if (accumulator.distinctIntegers) {
                     if (input.value.isNull) continue;
                     const auto integer = input.value.typeName == aggregate.argumentType

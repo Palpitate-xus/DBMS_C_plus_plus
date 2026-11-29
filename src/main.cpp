@@ -23416,6 +23416,11 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
                call->args.size()==1 && call->namedArgs.empty() &&
                !call->hasOver && !call->setReturning && call->orderBy.empty() &&
                (aggregateName=="sum" || aggregateName=="count"))return true;
+            // Casts, scalar query arguments and filters need the bound MIN/MAX
+            // overload and result descriptor even when all input rows are absent.
+            if ((aggregateName == "min" || aggregateName == "max") && call->args.size() == 1 &&
+                select->groupBy.empty() && select->groupByElems.empty() &&
+                (call->filter || !dynamic_cast<const dbms::ColumnRefExpr*>(call->args.front().get()))) return true;
             // A direct SQL ABS column target must retain its identifier AST.
             // The legacy scalar adapter treats a double-quoted argument as
             // string data before resolving its source or stored NULL bit.

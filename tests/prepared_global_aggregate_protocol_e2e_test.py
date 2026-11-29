@@ -57,6 +57,26 @@ def main():
         for query in ('min(s),max(s)', 'min(DISTINCT s),max(DISTINCT s ORDER BY s DESC)'):
             check('SELECT ' + query + ' FROM job_updates', [['queued', 'done']], [status_oid]*2)
             check('SELECT ' + query + ' FROM job_updates WHERE false', [[None, None]], [status_oid]*2)
+        check('CREATE DOMAIN extrema_values.delivery_status AS extrema_values.job_status')
+        check('CREATE TABLE deliveries(d extrema_values.delivery_status)')
+        for suffix in ('', ' WHERE false', ' LIMIT 0'):
+            check('SELECT min(d) FROM deliveries' + suffix, state='42883')
+        check('SELECT max(DISTINCT d) FROM deliveries', state='42883')
+        check('SELECT min(CASE WHEN true THEN d ELSE d END) FROM deliveries', state='42883')
+        check('SELECT max(COALESCE(d,d)) FROM deliveries', state='42883')
+        check('SELECT max(CAST(NULL AS extrema_values.delivery_status)) FROM deliveries', state='42883')
+        check('SELECT max((SELECT d)) FROM deliveries', state='42883')
+        check("INSERT INTO deliveries VALUES ('done'),('queued'),(NULL),('queued')")
+        check('SELECT min(d::extrema_values.job_status),max(CAST(d AS extrema_values.job_status)) FROM deliveries',
+              [['queued','done']], [status_oid, status_oid])
+        check('SELECT min((SELECT s)) FROM job_updates', [['queued']], [status_oid])
+        check('SELECT count(*) FROM deliveries WHERE d=d', state='42883')
+        check('SELECT count(*) FROM deliveries WHERE d IS DISTINCT FROM NULL', [['3']], [20])
+        check('CREATE SEQUENCE enum_sort_calls')
+        check("SELECT min(s ORDER BY nextval('enum_sort_calls')) FROM job_updates", [['queued']], [status_oid])
+        check("SELECT currval('enum_sort_calls')", [['5']], [20])
+        check("SELECT min(d ORDER BY nextval('enum_sort_calls')) FROM deliveries", state='42883')
+        check("SELECT currval('enum_sort_calls')", [['5']], [20])
         check('CREATE TABLE aggregate_child_rows(id INT,v NUMERIC(20,2),b BOOL,t TEXT)')
         check("INSERT INTO aggregate_child_rows VALUES(1,10,true,'NULL'),(2,20,false,''),(3,NULL,NULL,NULL),(4,10,true,'z')")
         admission_cases = [
