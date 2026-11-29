@@ -1023,6 +1023,7 @@ void RowContext::copyGeneratedSource(const RowContext& source,size_t ordinal) {
 ExprPtr GeneratedColumnProgram::parseDefinition(const std::string& source) {
     return SQLParser::parseGeneratedDefinition(source);
 }
+static std::string sqlQuoteLiteral(const std::string& value);
 static std::string generatedAssignmentDeclaration(const Column& column) {
     std::string target=column.domainName.empty()?column.dataType:column.domainName;
     if(column.domainName.empty()) {
@@ -1192,9 +1193,18 @@ ExprValue ExprEvaluator::evaluateGenerated(const RowInputState::Input& input,con
         }
         if(auto* call=dynamic_cast<FunctionCallExpr*>(node)) {
             for(size_t i=0;i<call->args.size();++i) {
-                // Preserve the parser-owned EXTRACT field role.
-                if(i==0 && call->schema.empty() && toLower(call->funcName)=="extract")
-                    if(const auto* label=dynamic_cast<const ColumnRefExpr*>(call->args[i].get());label&&label->schema.empty()&&label->table.empty())continue;
+                // EXTRACT's field belongs to the syntax, independently of
+                // the input row and any similarly named column.
+                if (i == 0 && call->schema.empty() && toLower(call->funcName) == "extract") {
+                    const auto* field = dynamic_cast<const ColumnRefExpr*>(call->args[i].get());
+                    if (field && field->schema.empty() && field->table.empty()) {
+                        auto literal = std::make_unique<LiteralExpr>();
+                        literal->typeName = "text";
+                        literal->value = sqlQuoteLiteral(field->column);
+                        call->args[i] = std::move(literal);
+                        continue;
+                    }
+                }
                 bind(call->args[i].get());
             }
             for(auto& arg:call->namedArgs)bind(arg.value.get());bind(call->filter.get());return;

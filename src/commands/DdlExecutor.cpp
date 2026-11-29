@@ -1732,8 +1732,8 @@ static void validateDefaultBooleanLiteral(const Expr* argument) {
 // Resolve row-producing calls only when a default actually uses one. Plain
 // scalar defaults, including late-bound sequence references, need no query
 // catalog lookup here. Never execute a function to find out its role.
-static void validateDefaultFunction(const FunctionCallExpr& call, const std::string& database,
-                                    std::optional<ExprEvaluator>& resolver) {
+static void validateColumnFunction(const FunctionCallExpr& call, const std::string& database,
+                                    std::optional<ExprEvaluator>& resolver, const std::string& context) {
     const auto spelling = call.schema.empty() ? call.funcName : call.schema + "." + call.funcName;
     CatalogManager::QualifiedName name;
     if (!CatalogManager::parseQualifiedName(spelling, name, true)) return;
@@ -1754,7 +1754,7 @@ static void validateDefaultFunction(const FunctionCallExpr& call, const std::str
     const auto* first = call.args.empty() ? nullptr : dynamic_cast<const LiteralExpr*>(call.args.front().get());
     if (first && first->value == "*" && (call.distinct || grouping))
         throw DbError("42601", "syntax error at or near \"*\"");
-    if (grouping) throw DbError("42803", "grouping operations are not allowed in DEFAULT expressions");
+    if (grouping) throw DbError("42803", "grouping operations are not allowed in " + context + " expressions");
     if (!resolver) { resolver.emplace(); resolver->setCurrentDB(database); }
     if (resolver->hasScalarFunction(&call, &g_engine)) {
         if (call.hasOver)
@@ -1787,7 +1787,7 @@ static void validateDefaultFunction(const FunctionCallExpr& call, const std::str
     const auto rejectSet = [&]() {
         if (call.hasOver) throw DbError("42809", "OVER specified, but " + spelling +
             " is not a window function nor an aggregate function");
-        throw DbError("0A000", "set-returning functions are not allowed in DEFAULT expressions");
+        throw DbError("0A000", "set-returning functions are not allowed in " + context + " expressions");
     };
     if (subscripts) {
         if (!call.namedArgs.empty() || (types.size() != 2 && types.size() != 3) ||
@@ -1832,7 +1832,7 @@ static void validateDefaultFunction(const FunctionCallExpr& call, const std::str
                 throw DbError("42804", "argument of FILTER must be type boolean, not type " + type);
             validateDefaultBooleanLiteral(call.filter.get());
         }
-        if (!call.hasOver) throw DbError("42803", "aggregate functions are not allowed in DEFAULT expressions");
+        if (!call.hasOver) throw DbError("42803", "aggregate functions are not allowed in " + context + " expressions");
     } else {
         if (!call.hasOver && window == window_function::Kind::Ranking && name.name != "row_number" &&
             !call.args.empty() && call.namedArgs.empty())
@@ -1842,7 +1842,7 @@ static void validateDefaultFunction(const FunctionCallExpr& call, const std::str
         else if ((window == window_function::Kind::Nth || window == window_function::Kind::Offset) &&
                  call.args.size() > 1) validateDefaultIntegerLiteral(call.args[1].get());
     }
-    throw DbError("42P20", "window functions are not allowed in DEFAULT expressions");
+    throw DbError("42P20", "window functions are not allowed in " + context + " expressions");
 }
 
 // A default has no input row. Check the reached value syntax without running
@@ -1882,7 +1882,7 @@ static void validateColumnDefaultInputs(const std::string& definition, const std
             throw DbError("42P02", "there is no parameter " + parameter->toString());
         }
     }, [&](const FunctionCallExpr& call) {
-        validateDefaultFunction(call, database, resolver);
+        validateColumnFunction(call, database, resolver, "DEFAULT");
     });
 }
 
@@ -2806,36 +2806,34 @@ static void publishDependentViewRenames(
     const std::vector<ViewRenamePlan>& plans, DdlTransaction& transaction,
     StorageEngine& engine = g_engine);
 
-// A virtual column must have a built-in result type, even when its
-// expression only refers to built-in values. Resolve names in the same
-// namespace as SQL declarations, including quoted and schema-qualified types.
-static void checkVirtualColumnType(const std::string& dbname, const std::string& name,
-                                   const std::string& spelling) {
-    if (dbname.empty()) return;
+// Resolve a generation declaration in the normal type namespace, including
+// quoted and schema-qualified names. A missing type has no identity yet.
+static std::optional<bool> generatedTypeIsUserDefined(const std::string& dbname,
+                                                      const std::string& spelling) {
+    if (dbname.empty()) return std::nullopt;
     const auto* session = currentSession();
     const auto path = effectiveRelationSearchPath(session);
     if (!path.empty() && path.front() == "pg_catalog") {
         // A built-in found in the first namespace cannot be shadowed.
         try {
             (void)resolveDeclaredTypeName(spelling, nullptr, session);
-            return;
+            return false;
         } catch (const DbError& error) {
             if (error.sqlState() != "42704" && error.sqlState() != "3F000") throw;
         }
     }
     const auto snapshot = g_engine.catalogService().metadataSnapshot(dbname, false);
-    bool userDefined = false;
     try {
         const Oid oid = resolveDeclaredTypeName(spelling, &snapshot, session).typeOid;
         const auto& builtins = CatalogManager::builtinTypeRows();
-        userDefined = std::none_of(builtins.begin(), builtins.end(),
+        return std::none_of(builtins.begin(), builtins.end(),
                                    [oid](const PgTypeRow& type) { return type.oid == oid; });
     } catch (const DbError& error) {
         if (error.sqlState() != "42704" && error.sqlState() != "3F000") throw;
         // Older catalogs may store a composite definition or relation before
         // publishing its pg_type row. Unknown types keep the DDL diagnostic.
         CatalogManager::QualifiedName name;
-        if (!CatalogManager::parseQualifiedName(spelling, name, true)) return;
+        if (!CatalogManager::parseQualifiedName(spelling, name, true)) return std::nullopt;
         const auto search = name.schema.empty() ? path : std::vector<std::string>{name.schema};
         for (const auto& schema : search) {
             const auto ns = std::find_if(snapshot.namespaces.begin(), snapshot.namespaces.end(),
@@ -2844,17 +2842,160 @@ static void checkVirtualColumnType(const std::string& dbname, const std::string&
             const auto rel = std::find_if(snapshot.relations.begin(), snapshot.relations.end(),
                 [&](const auto& row) { return row.relnamespace == ns->oid && row.relname == name.name; });
             if (rel != snapshot.relations.end() && std::string_view("rpcvmf").find(rel->relkind) != std::string_view::npos) {
-                userDefined = schema != "pg_catalog";
-                break;
+                return schema != "pg_catalog";
             }
             if (schema == "public" && g_engine.isCompositeType(dbname, name.name)) {
-                userDefined = true;
-                break;
+                return true;
             }
         }
     }
-    if (userDefined)
+    return std::nullopt;
+}
+
+static void checkVirtualColumnType(const std::string& dbname, const std::string& name,
+                                   const std::string& spelling) {
+    if (generatedTypeIsUserDefined(dbname, spelling).value_or(false))
         throw DbError("0A000", "virtual generated column \"" + name + "\" cannot have a user-defined type");
+}
+
+// The evaluator's default of 'v' also covers unclassified builtins. These
+// calls have known dependence on the session, clock, or database state.
+static bool generationUsesMutableBuiltin(const std::string& name) {
+    static const std::set<std::string> mutableBuiltins = {
+        "clock_timestamp", "concat", "concat_ws", "currval", "current_database",
+        "current_schema", "current_schemas", "current_setting", "gen_random_uuid",
+        "lastval", "localtimestamp", "nextval", "now", "pg_backend_pid", "pg_notify",
+        "random", "set_config", "setseed", "setval", "statement_timestamp",
+        "timeofday", "to_json", "to_jsonb", "transaction_timestamp", "version"
+    };
+    return mutableBuiltins.count(name) != 0;
+}
+
+// Bind only the declaration. The table may not exist yet, and evaluating a
+// formula here would run functions or raise data-dependent errors during DDL.
+static std::string bindGenerationExpression(const std::string& definition, char kind,
+    const std::string& target, const TableSchema& table, const std::string& schema,
+    const std::string& relation, const std::string& database) {
+    auto expression = GeneratedColumnProgram::parseDefinition(definition);
+    std::set<const Expr*> labels;
+    std::vector<const ColumnRefExpr*> qualified;
+    std::optional<ExprEvaluator> resolver;
+    bool generatedInput = false, customInput = false, mutableCall = false;
+    const auto bindType = [&](const std::string& type) {
+        const auto user = generatedTypeIsUserDefined(database, type);
+        if (!user) throw DbError("42704", "type \"" + type + "\" does not exist");
+        customInput |= *user;
+    };
+    view_write::visitExpression(expression.get(), [&](const Expr& node) {
+        if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(&node)) {
+            if (labels.count(ref)) return;
+            if (ref->table.empty() && ref->schema.empty() && ref->column == "system_user" &&
+                ref->sourceBegin < ref->sourceEnd && ref->sourceEnd <= definition.size() &&
+                toLower(definition.substr(ref->sourceBegin, ref->sourceEnd - ref->sourceBegin)) == "system_user") {
+                mutableCall = true;
+                return;
+            }
+            const bool temporaryAlias = ref->schema == "pg_temp" &&
+                schema == activeTemporarySchema(currentSession());
+            if ((!ref->table.empty() && ref->table != relation) ||
+                (!ref->schema.empty() && ref->schema != schema && !temporaryAlias))
+                throw DbError("42P01", "missing FROM-clause entry for table \"" + ref->table + "\"");
+            if (!ref->table.empty()) qualified.push_back(ref);
+            const auto field = std::find_if(table.cols.begin(), table.cols.end(),
+                [&](const Column& column) { return column.dataName == ref->column; });
+            if (ref->isWildcard || ref->column == target ||
+                (field == table.cols.end() && ref->table.empty() && ref->column == relation)) {
+                generatedInput = true;
+                return;
+            }
+            if (field == table.cols.end()) {
+                if (ref->column == "tableoid") return;
+                if (system_attributes::reserved(ref->column))
+                    throw DbError("42P10", "cannot use system column in column generation expression");
+                throw DbError("42703", "column \"" + ref->column + "\" does not exist");
+            }
+            generatedInput |= field->generatedKind != 0;
+            customInput |= !field->domainName.empty() || !field->enumValues.empty();
+            if (kind == 'v' && !customInput && !mapBuiltinTypeNameToOid(field->dataType))
+                customInput = generatedTypeIsUserDefined(database, field->dataType).value_or(false);
+            std::string type = field->domainName.empty()
+                ? ExprHelper::canonicalResultTypeName(field->dataType) : field->domainName;
+            if (field->domainName.empty() && field->isArray && !common_type_detail::array(type))
+                type += "[]";
+            // All nodes belong to this fresh parse. Supply actual column types
+            // before resolving an overloaded function on its arguments.
+            const_cast<ColumnRefExpr*>(ref)->binding = QueryColumnBinding{0, 0,
+                static_cast<size_t>(field - table.cols.begin()), std::move(type)};
+        } else if (const auto* value = dynamic_cast<const LiteralExpr*>(&node)) {
+            if (value->parenthesizedQuery() || value->arraySubquery)
+                throw DbError("0A000", "cannot use subquery in column generation expression");
+            if (!value->typeName.empty()) bindType(value->typeName);
+        } else if (const auto* cast = dynamic_cast<const CastExpr*>(&node)) {
+            bindType(cast->typeName);
+        } else if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(&node)) {
+            if (binary->op == "::")
+                if (const auto* t = dynamic_cast<const LiteralExpr*>(binary->right.get())) bindType(t->value);
+        } else if (const auto* parameter = dynamic_cast<const ParameterExpr*>(&node)) {
+            throw DbError("42P02", "there is no parameter " + parameter->toString());
+        } else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(&node)) {
+            if (call->schema.empty() && toLower(call->funcName) == "extract" && !call->args.empty()) {
+                const auto* field = dynamic_cast<const ColumnRefExpr*>(call->args.front().get());
+                if (field && field->schema.empty() && field->table.empty()) labels.insert(field);
+            }
+        }
+    }, [&](const FunctionCallExpr& call) {
+        if (call.sqlValue != FunctionCallExpr::SqlValue::None) {
+            mutableCall = true;
+            return;
+        }
+        validateColumnFunction(call, database, resolver, "column generation");
+        if (!resolver) { resolver.emplace(); resolver->setCurrentDB(database); }
+        std::string identity;
+        try {
+            identity = resolver->scalarFunctionIdentity(&call, &g_engine);
+        } catch (const DbError& error) {
+            if (error.sqlState() != "42883" || call.args.size() != 1 || !call.namedArgs.empty())
+                throw;
+            const auto type = generatedTypeIsUserDefined(database,
+                call.schema.empty() ? call.funcName : call.schema + "." + call.funcName);
+            if (!type) throw;
+            customInput |= *type;
+            return;
+        }
+        if (identity.rfind("stored", 0) == 0) {
+            customInput = true;
+        } else if (identity.rfind("builtin", 0) == 0) {
+            CatalogManager::QualifiedName name;
+            if (!CatalogManager::parseQualifiedName(call.funcName, name, true)) return;
+            mutableCall |= generationUsesMutableBuiltin(name.name);
+            if ((name.name == "extract" || name.name == "date_part") && call.args.size() == 2) {
+                const auto input = ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(
+                    call.args[1].get(), {}, database, &g_engine, &*resolver));
+                mutableCall |= input == "timestamp with time zone" || input == "timestamptz";
+            }
+        }
+    });
+    if (generatedInput) throw DbError("42P17", "a generated column cannot reference a generated column or its own row");
+    if (mutableCall) throw DbError("42P17", "generation expression is not immutable");
+    if (kind == 'v' && customInput)
+        throw DbError("0A000", "virtual generated column cannot use a user-defined function or type");
+
+    // This is a reference to a field of the current row. Persist the field
+    // without the source qualifier so LIKE and INHERITS can reuse the formula.
+    if (qualified.empty()) return definition;
+    std::sort(qualified.begin(), qualified.end(), [](const auto* a, const auto* b) {
+        return a->sourceBegin > b->sourceBegin;
+    });
+    std::string bound = definition;
+    auto previous = definition.size();
+    for (const auto* ref : qualified) {
+        if (ref->sourceBegin >= ref->sourceEnd || ref->sourceEnd > previous)
+            throw DbError("XX000", "generation column reference lost its source position");
+        bound.replace(ref->sourceBegin, ref->sourceEnd - ref->sourceBegin,
+                      SQLParser::quoteIdentifier(ref->column));
+        previous = ref->sourceBegin;
+    }
+    return bound;
 }
 
 static bool generatedVirtualName(const TableSchema& table,const std::string& name) {
@@ -3114,6 +3255,12 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                                         s.compatibilityMode)) {
                     std::cout << "Invalid column type: " << typeError << std::endl;
                     return true;
+                }
+                if (column.generatedKind) {
+                    const auto logical = CatalogService::logicalName(tableName);
+                    column.generatedExpr = bindGenerationExpression(column.generatedExpr, column.generatedKind, name, existing,
+                        tableIsTemporary ? sessionTempSchemaName(s) : logical.schema.empty() ? "public" : logical.schema,
+                        requestedName.name, s.currentDB);
                 }
                 if (!column.defaultValue.empty() && column.defaultOrigin != Column::DefaultOrigin::Domain) {
                     validateColumnDefaultInputs(column.defaultValue, s.currentDB);
@@ -7527,6 +7674,17 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             }
             tbl.append(column);
         }
+    }
+
+    // CREATE sees all columns, including later ordinary declarations and merged parents.
+    for (const auto& definition : stmt->columns) {
+        if (!definition.generatedKind) continue;
+        const auto column = std::find_if(tbl.cols.begin(), tbl.cols.end(),
+            [&](const Column& item) { return item.dataName == definition.name; });
+        if (column == tbl.cols.end())
+            throw DbError("XX000", "generation declaration lost its target column");
+        column->generatedExpr = bindGenerationExpression(definition.generatedExpr,
+            definition.generatedKind, definition.name, tbl, targetSchema, targetName.name, s.currentDB);
     }
 
     // An inherited column may have been declared by an older server.

@@ -73,6 +73,51 @@ def check(client, sock):
             "CREATE TABLE")
     command("INSERT INTO gen_test_stored(id) VALUES(9)", "INSERT 0 1")
     rows("SELECT v::integer AS hours FROM gen_test_stored", [('hours', 23)], [(9,)])
+
+    command("CREATE TABLE gen_test_formula (id int, "
+            "total int GENERATED ALWAYS AS (quantity + 1), quantity int, "
+            "caption text GENERATED ALWAYS AS (substr(label, 1, 2)) STORED, label text)",
+            "CREATE TABLE")
+    command("INSERT INTO gen_test_formula(id,quantity,label) VALUES(1,3,'cargo')", "INSERT 0 1")
+    rows("SELECT total,caption FROM gen_test_formula", [('total', 23), ('caption', 25)], [(4, 'ca')])
+    command("CREATE TABLE gen_test_formula_date (day date, "
+            "yr int GENERATED ALWAYS AS (extract(year FROM day)::int))", "CREATE TABLE")
+    command("INSERT INTO gen_test_formula_date(day) VALUES('2026-11-29')", "INSERT 0 1")
+    rows("SELECT yr FROM gen_test_formula_date", [('yr', 23)], [(2026,)])
+    for kind in ("VIRTUAL", "STORED"):
+        for expression, state in (
+            ("unknown_column + 1", "42703"),
+            ("total + 1", "42P17"),
+            ("v + 1", "42P17"),
+            ("other.quantity", "42P01"),
+            ("xmin::text::int", "42P10"),
+            ("CASE WHEN false THEN unknown_column ELSE quantity END", "42703"),
+            ("(SELECT 1)", "0A000"),
+            ("sum(quantity)", "42803"),
+            ("row_number() OVER ()", "42P20"),
+            ("random()::int", "42P17"),
+            ("CAST(quantity AS no_such_type)", "42704"),
+        ):
+            error(f"ALTER TABLE gen_test_formula ADD COLUMN v int "
+                  f"GENERATED ALWAYS AS ({expression}) {kind}", state)
+    error("CREATE TABLE gen_test_formula_self (v int GENERATED ALWAYS AS (v + 1))", "42P17")
+    error("ALTER TABLE gen_test_formula ADD COLUMN earlier int[],"
+          "ADD COLUMN broken int GENERATED ALWAYS AS (later + 1), ADD COLUMN later int",
+          "42703")
+    rows("SELECT attname::text FROM pg_attribute WHERE attrelid='gen_test_formula'::regclass "
+         "AND attname IN ('earlier','broken','later')", [('attname', 25)], [])
+    error("ALTER TABLE gen_test_formula ADD COLUMN v int "
+          "GENERATED ALWAYS AS (CAST(quantity AS gen_test_hours)::int)", "0A000")
+    command("ALTER TABLE gen_test_formula ADD COLUMN v int "
+            "GENERATED ALWAYS AS (CAST(quantity AS gen_test_hours)::int) STORED", "ALTER TABLE")
+    rows("SELECT total,v FROM gen_test_formula", [('total', 23), ('v', 23)], [(4, 3)])
+    command('CREATE TABLE gen_test_qualified ("Shift hours" int, '
+            'minutes int GENERATED ALWAYS AS (gen_test_qualified."Shift hours" * 60))',
+            "CREATE TABLE")
+    command("CREATE TABLE gen_test_copied (LIKE gen_test_qualified INCLUDING GENERATED)",
+            "CREATE TABLE")
+    command('INSERT INTO gen_test_copied ("Shift hours") VALUES (2)', "INSERT 0 1")
+    rows("SELECT minutes FROM gen_test_copied", [('minutes', 23)], [(120,)])
     wire.command("ROLLBACK", "ROLLBACK")
 
 
