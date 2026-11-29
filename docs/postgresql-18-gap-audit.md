@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 导入时等原事务释放主键
+
+`b4139418` 在主键冲突的普通表用例仍会提前返回或报内部错误。并发改号时也复现了旧编号被提前复用、原事务无法回滚的问题。PostgreSQL 18.6 会等原事务结束再判断。`DML-02`、`CONS-01` 和 `TXN-05` 保持部分实现。[双连接对照](test-report.md#primary-conflict-wait-baseline)
+
 ## 2026-11-29 · 一条导入语句只能修改同一记录一次
 
 普通非分区表的 `INSERT ... ON CONFLICT DO UPDATE` 可以识别同一条语句刚写的行。再次尝试修改时会返回 `21000` 并撤销语句。普通主键、唯一约束和复合唯一索引的用例已通过。等待其他连接改变目标、行级权限、部分索引和分区仍需按各自场景验证。 `DML-02` 保持部分实现。[测试](test-report.md#reject-duplicate-updates-one-statement) · [性能](performance-report-2026-10-30.md#repeated-import-update-cost)

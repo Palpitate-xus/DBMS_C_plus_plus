@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 并发改号时何时可以使用旧主键
+
+PostgreSQL 18.6 的唯一索引可保留多个行版本。遇到同一个键时，检查会进入表文件，等待插入、更新或删除该版本的事务结束，再判断同一个键能否继续使用。SQLite 让写事务轮流执行。DuckDB 1.4 在进程内允许多个写入线程，并在同时修改同一行时报告冲突。本库旧版主键索引会立即切换到新编号，另一个连接在原事务结束前可能复用旧编号。[PostgreSQL 唯一索引](https://www.postgresql.org/docs/18/index-unique-checks.html) · [SQLite 隔离](https://www.sqlite.org/isolation.html) · [DuckDB 1.4 并发](https://duckdb.org/docs/1.4/connect/concurrency) · [本库双连接对照](test-report.md#primary-conflict-wait-baseline)
+
 <a id="upsert-row-policy-order"></a>
 ## 2026-11-29 · 导入遇到已有记录时怎样检查权限
 
