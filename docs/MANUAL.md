@@ -3086,6 +3086,21 @@ ALTER ROLE bob RENAME TO robert;
 
 ## 13. 存储过程与函数
 
+<a id="fallback-order-status"></a>
+### 没有实际发货状态时，显示计划状态
+
+`COALESCE(reported, planned)` 先看实际状态。如果实际状态是 `NULL`，就取计划状态。两列都是 `NULL` 时，结果也是 `NULL`。
+
+```sql
+CREATE TYPE parcel_state AS ENUM ('待发货', '已发货');
+CREATE DOMAIN reported_state AS parcel_state;
+CREATE TABLE shipments (id integer PRIMARY KEY, reported reported_state, planned parcel_state);
+INSERT INTO shipments VALUES (1, NULL, '待发货'), (2, '已发货', '待发货');
+SELECT id, COALESCE(reported, planned) AS stage FROM shipments ORDER BY id;
+```
+
+结果是订单 1“待发货”、订单 2“已发货”。这里实际状态的类型 `reported_state` 和计划状态的类型 `parcel_state` 共用同一组状态，查询的结果类型是 `parcel_state`。如果两个候选值都是 `reported_state`，在 SQL 里用 `pg_typeof` 检查会得到 `reported_state`。[测试结果](test-report.md#fallback-order-status-20261129)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 

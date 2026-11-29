@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 从两列中取第一个有值的状态
+
+PostgreSQL 在读表之前确定 `COALESCE` 的结果类型。若所有候选值都是同一个域，就保留这个域。混合域和基础类型时，按基础类型选择。执行时遇到第一个非空值就可以停止。SQLite 3.51.1 也取第一个非空值，但 `typeof(coalesce(NULL,7))` 返回 `integer`，`typeof(coalesce('已发货',7))` 返回 `text`。空字符串也算有值。DuckDB 同样逐行取第一个非空值，所有候选值为空时返回 `NULL`。[DuckDB 的空值处理](https://duckdb.org/docs/lts/sql/data_types/nulls) · [PostgreSQL 类型选择规则](https://www.postgresql.org/docs/18/typeconv-union-case.html) · [PostgreSQL 条件表达式](https://www.postgresql.org/docs/18/functions-conditional.html#FUNCTIONS-COALESCE-NVL-IFNULL) · [SQLite 内置函数](https://www.sqlite.org/lang_corefunc.html#coalesce) · [订单示例](MANUAL.md#fallback-order-status)
+
 ## 2026-11-29 · 两个函数同名时，怎样选中要调用的版本
 
 PostgreSQL 18.6 先查有没有函数与传入的参数类型完全相同。如果没有，再按域的基础类型寻找可用的版本。本库现在也按这个顺序处理订单状态列和带类型的参数。SQLite 按函数名、参数个数和文本编码登记应用函数。在 SQLite 3.51.1 上，用相同参数个数和编码再次登记同名函数，传整数或字符串都会调用后登记的版本。DuckDB 的 SQL 宏可以按参数类型或个数定义多个版本。[PostgreSQL 函数选择规则](https://www.postgresql.org/docs/18/typeconv-func.html) · [SQLite 应用函数](https://www.sqlite.org/appfunc.html) · [DuckDB 宏的多个版本](https://duckdb.org/docs/current/sql/statements/create_macro#overloading)

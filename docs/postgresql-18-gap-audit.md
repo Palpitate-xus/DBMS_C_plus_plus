@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 从实际状态和计划状态中选择
+
+`CASE` 和 `COALESCE` 可以保留同一标量域的类型，也能在域和它的基础枚举之间选择共同类型。客户端用二进制发送枚举参数时仍有差异。表达式类型选择（SQL-07）和域（TYPE-19）继续列为部分实现。[测试结果和余下差异](test-report.md#fallback-order-status-20261129) · [性能对照](performance-report-2026-10-30.md#fallback-order-status-cost-20261129)
+
 ## 2026-11-29 · 用同名函数读取两种订单状态
 
 同名函数能按参数声明区分枚举和基于它定义的域。默认参数、可变参数和复合类型仍需要进一步实现和验证。函数选择（SQL-09）和域（TYPE-19）继续列为部分实现。[验证结果和剩余差异](test-report.md#order-status-functions-20261129) · [性能报告](performance-report-2026-10-30.md#order-status-functions-cost-20261129)

@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 用计划发货状态补上缺失值
+
+客户端读取实际或计划状态时，可以识别列的订单状态类型。普通表、视图、子查询、常量和带类型参数共 402 项对照与 PostgreSQL 18.6 一致。客户端以二进制传入枚举参数，以及部分错误在何时返回，仍有差异。[测试结果](test-report.md#fallback-order-status-20261129) · [性能报告](performance-report-2026-10-30.md#fallback-order-status-cost-20261129)
+
 ## 2026-11-29 · 用同名函数读取两种订单状态
 
 从表、视图或带类型的查询参数传入订单状态时，普通状态和必填状态可以调用各自的函数。两条连接分别替换函数、回滚和按权限读取的 25 组结果与 PostgreSQL 18.6 一致。SQL 函数忽略参数时的约束检查和部分表达式的返回类型仍有差异。[测试结果](test-report.md#order-status-functions-20261129) · [性能报告](performance-report-2026-10-30.md#order-status-functions-cost-20261129)
