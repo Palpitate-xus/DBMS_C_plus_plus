@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 
-def check_referenced_actions(client, runner, sock, restrict_sqlstate="23503"):
+def action_runner(client, runner, sock):
     def run(sql, tag=None, rows=None, state=None, ready=b"T"):
         messages = client.simple_query(sock, sql)
         actual_rows, actual_state, _, _, _ = runner.decode_wire_result(messages)
@@ -16,6 +16,12 @@ def check_referenced_actions(client, runner, sock, restrict_sqlstate="23503"):
         assert tags == ([] if tag is None else [tag.encode() + b"\0"]), (sql, messages)
         if rows is not None:
             assert actual_rows == rows, (sql, actual_rows, rows)
+
+    return run
+
+
+def check_referenced_actions(client, runner, sock, restrict_sqlstate="23503"):
+    run = action_runner(client, runner, sock)
 
     run("CREATE TABLE deferred_parent(id int PRIMARY KEY, code int UNIQUE)", "CREATE TABLE", ready=b"I")
     run("CREATE TABLE deferred_child(id int PRIMARY KEY, code int, CONSTRAINT delayed_child_fk "
@@ -144,6 +150,100 @@ def check_referenced_actions(client, runner, sock, restrict_sqlstate="23503"):
     run("COMMIT", state="23503", ready=b"I")
     run("SELECT id,code FROM lookup_child ORDER BY id", "SELECT 4",
         [["1", "abcdefghijklmnopqrstA"], ["2", ""], ["3", "short"], ["4", None]], ready=b"I")
+
+
+def check_batched_parent_actions(client, runner, sock):
+    run = action_runner(client, runner, sock)
+
+    for sql, tag in (
+        ("CREATE TABLE batch_parent(id int PRIMARY KEY, a int, b numeric, UNIQUE(a,b))", "CREATE TABLE"),
+        ("CREATE TABLE batch_child(id int PRIMARY KEY, a int, b numeric)", "CREATE TABLE"),
+        ("INSERT INTO batch_parent VALUES(1,10,1),(2,20,2),(3,30,3)", "INSERT 0 3"),
+        ("INSERT INTO batch_child VALUES(1,10,1.00),(2,20,2.00),(3,30,3.00),"
+         "(4,70,7.00),(5,20,NULL)", "INSERT 0 5"),
+        ("ALTER TABLE batch_child ADD CONSTRAINT batch_fk FOREIGN KEY (a,b) "
+         "REFERENCES batch_parent(a,b) DEFERRABLE INITIALLY DEFERRED NOT VALID", "ALTER TABLE"),
+    ):
+        run(sql, tag, ready=b"I")
+
+    def repair_first_two():
+        run("INSERT INTO batch_parent VALUES(4,10,1.000)", "INSERT 0 1")
+        run("UPDATE batch_child SET a=120 WHERE id=2", "UPDATE 1")
+
+    run("BEGIN", "BEGIN")
+    run("UPDATE batch_parent SET a=a+100", "UPDATE 3")
+    run("SAVEPOINT before_repair", "SAVEPOINT")
+    repair_first_two()
+    run("SET CONSTRAINTS batch_fk IMMEDIATE", state="23503", ready=b"E")
+    run("ROLLBACK TO SAVEPOINT before_repair", "ROLLBACK")
+    repair_first_two()
+    run("DELETE FROM batch_child WHERE id=3", "DELETE 1")
+    run("SET CONSTRAINTS batch_fk IMMEDIATE", "SET CONSTRAINTS")
+    # Rolling back a successful drain must restore pending parent checks.
+    run("ROLLBACK TO SAVEPOINT before_repair", "ROLLBACK")
+    run("COMMIT", state="23503", ready=b"I")
+    run("SELECT a FROM batch_parent ORDER BY id", "SELECT 3", [["10"], ["20"], ["30"]], ready=b"I")
+
+    run("BEGIN", "BEGIN")
+    run("UPDATE batch_parent SET a=a+100", "UPDATE 3")
+    run("UPDATE batch_parent SET a=10 WHERE id=1", "UPDATE 1")
+    run("UPDATE batch_parent SET a=110 WHERE id=1", "UPDATE 1")
+    repair_first_two()
+    run("DELETE FROM batch_child WHERE id=3", "DELETE 1")
+    run("COMMIT", "COMMIT", ready=b"I")
+    run("SELECT id,a FROM batch_child ORDER BY id", "SELECT 4",
+        [["1", "10"], ["2", "120"], ["4", "70"], ["5", "20"]], ready=b"I")
+
+    run("CREATE TABLE batch_unique(id int PRIMARY KEY, code int UNIQUE)", "CREATE TABLE", ready=b"I")
+    run("CREATE TABLE batch_unique_child(id int PRIMARY KEY, code int REFERENCES batch_unique(code) "
+        "DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE", ready=b"I")
+    run("INSERT INTO batch_unique VALUES (1,10),(2,20)", "INSERT 0 2", ready=b"I")
+    run("INSERT INTO batch_unique_child VALUES (1,10),(2,20)", "INSERT 0 2", ready=b"I")
+    for repair in (False, True):
+        run("BEGIN", "BEGIN")
+        run("UPDATE batch_unique SET code=code+100", "UPDATE 2")
+        run("INSERT INTO batch_unique VALUES (3,10)", "INSERT 0 1")
+        if repair:
+            run("UPDATE batch_unique_child SET code=120 WHERE id=2", "UPDATE 1")
+            run("COMMIT", "COMMIT", ready=b"I")
+        else:
+            run("COMMIT", state="23503", ready=b"I")
+    run("SELECT code FROM batch_unique_child ORDER BY id", "SELECT 2", [["10"], ["120"]], ready=b"I")
+
+    run("CREATE TABLE batch_pk(id int PRIMARY KEY)", "CREATE TABLE", ready=b"I")
+    run("CREATE TABLE batch_pk_child(id int PRIMARY KEY, parent int, CONSTRAINT first_fk "
+        "FOREIGN KEY(parent) REFERENCES batch_pk DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE", ready=b"I")
+    run("INSERT INTO batch_pk VALUES (10),(20),(30)", "INSERT 0 3", ready=b"I")
+    run("INSERT INTO batch_pk_child VALUES (1,10),(2,20),(3,NULL)", "INSERT 0 3", ready=b"I")
+    for repair in (False, True):
+        run("BEGIN", "BEGIN")
+        run("DELETE FROM batch_pk", "DELETE 3")
+        run("INSERT INTO batch_pk VALUES (10)", "INSERT 0 1")
+        if repair:
+            run("DELETE FROM batch_pk_child WHERE id=2", "DELETE 1")
+            run("COMMIT", "COMMIT", ready=b"I")
+        else:
+            run("COMMIT", state="23503", ready=b"I")
+    run("SELECT id FROM batch_pk ORDER BY id", "SELECT 1", [["10"]], ready=b"I")
+
+    run("CREATE TABLE batch_second_child(parent int, CONSTRAINT second_fk FOREIGN KEY(parent) "
+        "REFERENCES batch_pk(id) DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE", ready=b"I")
+    run("INSERT INTO batch_pk VALUES(20)", "INSERT 0 1", ready=b"I")
+    run("INSERT INTO batch_second_child VALUES(20)", "INSERT 0 1", ready=b"I")
+    run("BEGIN", "BEGIN")
+    run("DELETE FROM batch_pk", "DELETE 2")
+    run("DELETE FROM batch_pk_child WHERE parent=10", "DELETE 1")
+    run("SET CONSTRAINTS first_fk IMMEDIATE", "SET CONSTRAINTS")
+    run("COMMIT", state="23503", ready=b"I")
+    run("SELECT id FROM batch_pk ORDER BY id", "SELECT 2", [["10"], ["20"]], ready=b"I")
+
+    run("CREATE TABLE batch_self(id int PRIMARY KEY, code int UNIQUE, parent int "
+        "REFERENCES batch_self(code) DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE", ready=b"I")
+    run("INSERT INTO batch_self VALUES(1,10,NULL),(2,20,10),(3,30,20)", "INSERT 0 3", ready=b"I")
+    run("BEGIN", "BEGIN")
+    run("DELETE FROM batch_self WHERE id<=2", "DELETE 2")
+    run("COMMIT", state="23503", ready=b"I")
+    run("DELETE FROM batch_self", "DELETE 3", ready=b"I")
 
 
 def check_reference_race(client, runner, parent, child):
@@ -300,6 +400,7 @@ def main():
         query("SELECT id FROM auto_child;", [], b"T")
         query("COMMIT;")
         check_referenced_actions(client, runner, server["sock"])
+        check_batched_parent_actions(client, runner, server["sock"])
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
             client.startup(peer, "alice", "info")
             check_reference_race(client, runner, server["sock"], peer)
