@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 导入遇到已有记录时检查三份数据的行权限
+
+`a83ea858` 在指定非主键唯一列的 `ON CONFLICT DO UPDATE` 上复现了拟插入记录、已经存在的记录、更新结果之间的权限差距。对照还覆盖多行语句撤销和等待另一连接提交。`DML-02` 和 `SEC-08` 保持部分实现。[验证结果](test-report.md#upsert-row-policies-baseline)
+
 ## 2026-11-29 · 核对同一条批量写入何时会再次更新同一行
 
 `a83ea858` 在四类冲突目标上未返回 PostgreSQL 用于重复更新的 `21000`。两连接对照还复现了等待后读取旧行、冲突编号释放后无法重试的差距。`DML-01` 和 `CONS-01` 保持部分实现。[复现 SQL 与对照结果](test-report.md#upsert-repeated-update-baseline)

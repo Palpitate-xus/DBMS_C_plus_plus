@@ -46,6 +46,13 @@ SELECT id, quantity FROM work_orders ORDER BY id;
 
 并发对照还复现了 `a83ea858` 的两个独立问题。等待别的事务更新后，条件判断仍可能读取旧值。等待期间冲突编号被移走时，写入可能报内部错误。PostgreSQL 18.6 在对应的读已提交用例中使用更新后的值，或复用已计算的默认值重试插入。
 
+<a id="upsert-row-policies-baseline"></a>
+## 2026-11-29 · 导入更新前后怎样检查行权限
+
+用普通角色对非分区表执行指定唯一列的 `ON CONFLICT DO UPDATE`。PostgreSQL 18.6 通过四组对照，分别核对写入前后的行权限、整批撤销、等到另一连接提交后的记录权限，以及权限检查与 `CHECK` 约束的先后顺序。受测语句中的冲突 `WHERE` 为假时，结果为 `INSERT 0 0`。需要更新的记录若不符合权限规则，则返回 `42501`。[PostgreSQL 18 行权限文档](https://www.postgresql.org/docs/18/sql-createpolicy.html)
+
+正式构建 `a83ea858` 在对应四组对照都出现差异。进一步逐项回滚并重试时，拟插入记录、旧记录或更新结果未通过 `SELECT` 规则的三种情况都返回了写入成功。触发 `INSERT WITH CHECK`、`UPDATE USING` 或 `UPDATE WITH CHECK` 拒绝的三个用例返回 `XX000`。同一输入同时不符合读取规则和 `CHECK` 约束时返回 `23514`。`DML-02` 和 `SEC-08` 仍为部分实现。[执行顺序](postgresql-comparison.md#upsert-row-policy-order)
+
 <a id="targeted-conflict-ignore-tests"></a>
 ## 2026-11-29 · 等另一笔写入结束后跳过重复编号
 

@@ -2,6 +2,11 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="upsert-row-policy-order"></a>
+## 2026-11-29 · 导入遇到已有记录时怎样检查权限
+
+PostgreSQL 18.6 先对拟插入记录应用 `INSERT` 和 `SELECT` 规则。冲突行满足 `DO UPDATE` 的 `WHERE` 时，再检查旧记录的 `UPDATE USING` 和 `SELECT` 规则，最后对写入的更新结果检查 `UPDATE WITH CHECK` 和 `SELECT`。这些检查仍适用于没有 `RETURNING` 的语句。旧记录的权限检查失败时，整条语句报错。[PostgreSQL 18.6 规则重写](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/rewrite/rowsecurity.c) · [PostgreSQL 18.6 写入执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c) · [本库对照](test-report.md#upsert-row-policies-baseline)
+
 <a id="repeat-upsert-on-one-row"></a>
 ## 2026-11-29 · 一批导入两次遇到同一张工单
 
