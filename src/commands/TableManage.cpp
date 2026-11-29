@@ -64764,6 +64764,10 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
         }
     }
 
+    const auto pdir = preparedDir();
+    std::error_code directoryError;
+    std::filesystem::create_directories(pdir, directoryError);
+    if (directoryError) return DBStatus::IO_ERROR;
     const PreparedNameLock reservation(xid);
     if (reservation.status() == DBStatus::PREPARED_TRANSACTION_BUSY) return DBStatus::DUPLICATE_KEY;
     if (reservation.status() != DBStatus::OK) return reservation.status();
@@ -64788,11 +64792,7 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
         return DBStatus::IO_ERROR;
     }
 
-    std::filesystem::path pdir = preparedDir();
-    if (!std::filesystem::exists(pdir)) {
-        std::filesystem::create_directories(pdir);
-    }
-    std::filesystem::path pfile = preparedPath(xid);
+    const auto pfile = pdir / xid;
     if (std::filesystem::exists(pfile)) return DBStatus::DUPLICATE_KEY;
 
     std::ostringstream prepared;
