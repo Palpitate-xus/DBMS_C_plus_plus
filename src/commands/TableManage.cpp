@@ -32200,7 +32200,15 @@ DBStatus StorageEngine::insertInternal(
         } else if (!replacement) {
             loaded = getTableSchema(dbname, tablename);
         }
-        generatedMetadata = freezeGeneratedStorageInput(*table, dbname, tablename, this);
+        // A nullable virtual column is absent from the heap row. Its input
+        // metadata is needed here only when validating a column or table constraint.
+        if (!table->additionalCheckConstraints.empty() ||
+            std::any_of(table->cols.begin(), table->cols.end(), [](const Column& column) {
+                return !column.domainName.empty() || !column.checkExpr.empty() ||
+                       (column.generatedKind == 'v' && !column.isNull);
+            })) {
+            generatedMetadata = freezeGeneratedStorageInput(*table, dbname, tablename, this);
+        }
     } catch (...) { unlockTable(); throw; }
     const TableSchema& tbl = *table;
 
