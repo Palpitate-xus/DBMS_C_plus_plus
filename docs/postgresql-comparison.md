@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 写入旧编号时等待哪笔事务
+
+PostgreSQL 18.6 检查唯一索引时会检查冲突记录的写入或删除事务。在实际检查需要等待时，先释放索引页锁，等原事务结束后再判断。SQLite 同一时刻只允许一个写入事务，实测 3.51.1 的 WAL 模式中，另一连接尝试写入相同或不同的编号均返回 `SQLITE_BUSY`。DuckDB 在同一进程允许多写入线程，修改同一行发生冲突时可直接给出错误。[PostgreSQL 唯一性检查](https://www.postgresql.org/docs/18/index-unique-checks.html) · [PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtinsert.c) · [SQLite 隔离](https://www.sqlite.org/isolation.html) · [DuckDB 并发](https://www.duckdb.org/docs/1.4/connect/concurrency)
+
+本库复用旧记录的行锁。只在相关编号的旧版本正被删除或替换时等待，然后用新视图重查。未提交的新插入行在可延迟模式下触发的等待仍有差距。[双连接和恢复测试](test-report.md#unique-reuse-concurrent) · [性能对照](performance-report-2026-10-30.md#unique-reuse-concurrent-cost)
+
 ## 2026-11-29 · 唯一编号什么时候检查
 
 PostgreSQL 18.6 写入可延迟的唯一索引时标记潜在重复，语句结束、提交或切换约束模式时复查。SQLite 3.51.1 的两行普通唯一编号交换触发唯一冲突，语句回滚。DuckDB 的文档列出分块重写索引列时可能过早遇到重复编号的情况。[PostgreSQL 检查时机](https://www.postgresql.org/docs/18/sql-set-constraints.html) · [PostgreSQL 复查实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/constraint.c#L23) · [SQLite 冲突处理](https://www.sqlite.org/lang_conflict.html) · [DuckDB 分块更新](https://duckdb.org/docs/lts/sql/indexes#constraint-checking-in-update-statements)

@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 修复并发复用已删除或已改号记录的旧编号
+
+普通表的可延迟唯一约束能等待另一事务完成删除或改号，再按提交或回滚结果决定旧编号能否复用。CONS-01 仍为部分实现。如果另一事务只插入一个尚未提交的新编号并推迟检查，PostgreSQL 18.6 的立即检查会等待，本库的立即检查会先接受写入。普通和可延迟的 `UNIQUE NULLS NOT DISTINCT` 建表语法均已复现差距，本库返回 `42601`。可延迟主键和分区唯一性仍需单独核对。[双连接和恢复测试](test-report.md#unique-reuse-concurrent) · [性能对照](performance-report-2026-10-30.md#unique-reuse-concurrent-cost)
+
 ## 2026-11-29 · 补齐普通表可延迟唯一约束的语句检查
 
-普通表的单列和多列 `UNIQUE` 可以设置为语句结束或提交时检查。已验证检查前的编号交换、真正的重复值、回滚、预备事务恢复和同编号并发写入。唯一约束（CONS-01）仍为部分实现。一笔事务删除记录或更换编号后尚未提交时，另一笔事务试图复用旧编号，PostgreSQL 18.6 等待原事务，本库立即报重复。可延迟主键、分区唯一性和 `NULLS NOT DISTINCT` 仍需单独核对。[协议、并发和恢复测试](test-report.md#deferrable-unique-statements) · [性能对照](performance-report-2026-10-30.md#deferrable-unique-cost)
+普通表的单列和多列 `UNIQUE` 可以设置为语句结束或提交时检查。已验证检查前的编号交换、真正的重复值、回滚、预备事务恢复和同编号并发写入。唯一约束（CONS-01）仍为部分实现。一笔事务删除记录或更换编号后尚未提交时，另一笔事务试图复用旧编号，PostgreSQL 18.6 等待原事务，旧版 `dbb50ba4` 会提前报重复。可延迟主键、分区唯一性和 `NULLS NOT DISTINCT` 仍需单独核对。[协议、并发和恢复测试](test-report.md#deferrable-unique-statements) · [性能对照](performance-report-2026-10-30.md#deferrable-unique-cost)
 
 ## 2026-11-29 · 合并同一外键的旧键检查
 
