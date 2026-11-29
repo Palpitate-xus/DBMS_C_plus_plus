@@ -221,6 +221,45 @@ def check_concurrent_conflict_update(client, runner, writer_sock, reader_sock):
     reader("RESET lock_timeout", "RESET")
 
 
+def check_primary_key_reuse_waits(client, runner, writer_sock, reader_sock):
+    writer = partial(check_query, client, runner, writer_sock)
+    reader = partial(check_query, client, runner, reader_sock)
+    writer("CREATE TABLE oc_primary_wait(id bigint PRIMARY KEY,n int)", "CREATE TABLE")
+    reader("SET lock_timeout='3s'", "SET")
+    for decision in ("COMMIT", "ROLLBACK"):
+        writer("TRUNCATE oc_primary_wait", "TRUNCATE TABLE")
+        writer("INSERT INTO oc_primary_wait VALUES(10,7)", "INSERT 0 1")
+        writer("BEGIN", "BEGIN", ready=b"T")
+        writer("UPDATE oc_primary_wait SET id=20 WHERE id=10", "UPDATE 1", ready=b"T")
+        sql = ("INSERT INTO oc_primary_wait VALUES(10,9) ON CONFLICT(id) "
+               "DO UPDATE SET n=excluded.n RETURNING old.n,new.n")
+        reader_sock.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+        assert not select.select([reader_sock], [], [], 0.15)[0], decision
+        writer(decision, decision)
+        old = None if decision == "COMMIT" else "7"
+        check_reply(runner, sql, client.read_until_ready(reader_sock), "INSERT 0 1", ((old, "9"),))
+        rows = (("10", "9"), ("20", "7")) if decision == "COMMIT" else (("10", "9"),)
+        reader("SELECT id,n FROM oc_primary_wait ORDER BY id", f"SELECT {len(rows)}", rows)
+    for decision in ("COMMIT", "ROLLBACK"):
+        writer("TRUNCATE oc_primary_wait", "TRUNCATE TABLE")
+        writer("INSERT INTO oc_primary_wait VALUES(10,7),(30,3)", "INSERT 0 2")
+        writer("BEGIN", "BEGIN", ready=b"T")
+        writer("UPDATE oc_primary_wait SET id=20 WHERE id=10", "UPDATE 1", ready=b"T")
+        sql = "UPDATE oc_primary_wait SET id=10 WHERE id=30 RETURNING n"
+        reader_sock.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+        assert not select.select([reader_sock], [], [], 0.15)[0], decision
+        writer(decision, decision)
+        reply = client.read_until_ready(reader_sock)
+        if decision == "COMMIT":
+            check_reply(runner, sql, reply, "UPDATE 1", (("3",),))
+            rows = (("10", "3"), ("20", "7"))
+        else:
+            check_reply(runner, sql, reply, state="23505")
+            rows = (("10", "7"), ("30", "3"))
+        reader("SELECT id,n FROM oc_primary_wait ORDER BY id", "SELECT 2", rows)
+    reader("RESET lock_timeout", "RESET")
+
+
 def check_conflict_update_permissions(client, runner, sock):
     check = partial(check_query, client, runner, sock)
     check("CREATE ROLE oc_current_writer", "CREATE ROLE")
@@ -417,6 +456,7 @@ def main():
             client.startup(peer, "alice", "info")
             check_concurrent_ignore_arbiter(client, runner, server["sock"], peer)
             check_concurrent_conflict_update(client, runner, server["sock"], peer)
+            check_primary_key_reuse_waits(client, runner, server["sock"], peer)
             with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as ddl:
                 client.startup(ddl, "alice", "info")
                 check_waiting_insert_keeps_definition(client, runner, server["sock"], peer, ddl)

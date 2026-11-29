@@ -3751,17 +3751,13 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             table.partitionType == TableSchema::PartitionType::None &&
             table.formatVersion == DATA_FILE_FORMAT_VERSION) {
         std::vector<size_t> columns;
-        std::vector<size_t> primary = table.pkColIndices;
         for (size_t i = 0; i < table.len(); ++i) {
             const auto& column = table.cols[i];
-            if (table.pkColIndices.empty() && column.isPrimaryKey) primary.push_back(i);
             if (column.generatedKind != 'v' &&
                     std::find(conflictTarget.begin(), conflictTarget.end(), column.dataName) != conflictTarget.end())
                 columns.push_back(i);
         }
-        // Non-primary unique writes already share the constraint-key lock.
-        // The primary key has its own locking and index path.
-        if (columns.size() == conflictTarget.size() && !sameColumnSet(columns, primary)) {
+        if (columns.size() == conflictTarget.size()) {
             conflictArbiter.emplace(StorageEngine::InsertConflictTarget{
                 table.physicalRelationId, std::move(columns), identifier(stmt.conflictConstraint),
                 false, conflictUpdate, std::nullopt});
