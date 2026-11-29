@@ -5,6 +5,66 @@ import importlib.util
 from pathlib import Path
 
 
+def quoted_groups(client, sock):
+    from session_setting_functions_protocol_e2e_test import Wire
+
+    wire = Wire(client, sock)
+    wire.command('CREATE TABLE shifts(a int,b int,"a+b" int,"Team code" int,n smallint)', 'CREATE TABLE')
+    wire.command('INSERT INTO shifts VALUES (1,3,9,2,1),(1,4,9,2,4),(2,2,7,1,2),(1,4,7,NULL,NULL)',
+                 'INSERT 0 4')
+
+    def query(sql, fmt):
+        if fmt is None:
+            return wire.send_statements(sql)
+        return wire.exchange(wire.parse(sql) + wire.bind(result_format=fmt) +
+                             wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+
+    def encode(value, width, fmt):
+        if value is None:
+            return None
+        if fmt == 1 and isinstance(value, int):
+            return value.to_bytes(width, "big", signed=True)
+        return str(value).encode()
+
+    def check(sql, fields, expected):
+        for fmt in (None, 0, 1):
+            messages = query(sql, fmt)
+            assert not any(kind == b"E" for kind, _ in messages), (sql, messages)
+            descriptor = [(f[0], f[3], f[4], f[6]) for f in client.row_description_fields(messages)]
+            assert descriptor == [(name.encode(), oid, width, fmt or 0) for name, oid, width in fields]
+            assert all(len(row) == len(fields) for row in expected)
+            values = [[encode(value, field[2], fmt) for value, field in zip(row, fields)] for row in expected]
+            assert client.data_row_values(messages) == values, (sql, messages)
+            assert messages[-2:] == [(b"C", f"SELECT {len(expected)}".encode() + b"\0"), (b"Z", b"I")]
+
+    check('SELECT a+b AS calculated,"a+b" AS stored,count(*) FROM shifts '
+          'GROUP BY a+b,"a+b" ORDER BY a+b,"a+b"',
+          [('calculated', 23, 4), ('stored', 23, 4), ('count', 20, 8)],
+          [(4, 7, 1), (4, 9, 1), (5, 7, 1), (5, 9, 1)])
+    check('SELECT "Team code" AS dept,bit_or(n) AS mask FROM shifts GROUP BY dept ORDER BY dept DESC NULLS LAST',
+          [('dept', 23, 4), ('mask', 21, 2)], [(2, 5), (1, 2), (None, None)])
+    check('SELECT "a+b","a+b",sum(n) FROM shifts GROUP BY "a+b" ORDER BY "a+b"',
+          [('a+b', 23, 4), ('a+b', 23, 4), ('sum', 20, 8)], [(7, 7, 2), (9, 9, 5)])
+    for sql, state in [('SELECT "a+b",count(*) FROM shifts GROUP BY a+b', '42803'),
+                       ('SELECT a AS b,count(*) FROM shifts GROUP BY b', '42803'),
+                       ('SELECT a AS k,b AS k,count(*) FROM shifts GROUP BY k', '42702'),
+                       ('SELECT a,count(*) FROM shifts GROUP BY 0', '42P10'),
+                       ('SELECT a,count(*) FROM shifts GROUP BY 30', '42P10'),
+                       ('SELECT sum(n) AS k FROM shifts GROUP BY k', '42803')]:
+        for fmt in (None, 0, 1):
+            messages = query(sql, fmt)
+            states = [client.diagnostic_fields(data)[b"C"] for kind, data in messages if kind == b"E"]
+            assert states == [state.encode()], (sql, messages)
+            assert messages[-1] == (b"Z", b"I")
+    wire.command('CREATE TABLE queues("Ticket" text COLLATE "C")', "CREATE TABLE")
+    wire.command("INSERT INTO queues VALUES ('2'),('10'),('02'),('Alpha'),('alpha'),(NULL)", "INSERT 0 6")
+    check('SELECT "Ticket",count(*) FROM queues GROUP BY "Ticket" ORDER BY "Ticket"',
+          [('Ticket', 25, -1), ('count', 20, 8)],
+          [(value, 1) for value in ("02", "10", "2", "Alpha", "alpha", None)])
+    wire.command("DROP TABLE queues", "DROP TABLE")
+    wire.command("DROP TABLE shifts", "DROP TABLE")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -28,6 +88,7 @@ def main():
         assert query("SELECT t,count(*) FROM typed_group GROUP BY t ORDER BY t;") == [["", "1"], ["0.50", "1"], ["0.500", "1"], ["NULL", "1"], [None, "1"]]
         assert query("SELECT v,count(*) FROM typed_group GROUP BY v HAVING count(*)=2 ORDER BY v;") == [["0.50", "2"], [None, "2"]]
         assert query("SELECT v,count(*) FROM typed_group GROUP BY GROUPING SETS ((v),()) ORDER BY count(*),v;") == [["2.00", "1"], ["0.50", "2"], [None, "2"], [None, "5"]]
+        quoted_groups(client, server["sock"])
         assert query("SELECT 42;") == [["42"]]
         print("[TYPED GROUP KEY PROTOCOL E2E] passed")
     finally:

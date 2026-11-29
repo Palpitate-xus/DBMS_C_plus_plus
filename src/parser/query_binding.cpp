@@ -2249,6 +2249,8 @@ public:
                 }
                 const bool aggregate=!call->hasOver && !call->resolvedResultType.empty() &&
                     metadata.aggregateFunction && metadata.aggregateFunction(call);
+                if (aggregate && forbidden && std::string_view(forbidden) == "GROUP BY")
+                    throw DbError("42803", "aggregate functions are not allowed in GROUP BY");
                 for(const auto& argument:call->args)
                     inspect(argument.get(),call->hasOver?"window function arguments":forbidden,aggregateInput || aggregate);
                 for(const auto& argument:call->namedArgs)
@@ -2297,12 +2299,14 @@ public:
                 ordinal && !ordinal->preparedSubquery && ordinal->typeName.empty() &&
                 !ordinal->value.empty() && std::all_of(ordinal->value.begin(),ordinal->value.end(),
                     [](unsigned char ch){return ch>='0' && ch<='9';})) {
-                size_t index=0;
-                for(char ch:ordinal->value) {
-                    if(index>select.selectList.size())break;
-                    index=index*10+static_cast<size_t>(ch-'0');
-                }
-                if(index && index<=select.selectList.size())producer=select.selectList[index-1].expr.get();
+                const auto& outputs = result.projectionBindings.at(&select);
+                int32_t index = 0;
+                const auto& digits = ordinal->value;
+                if (std::from_chars(digits.data(), digits.data() + digits.size(), index).ec != std::errc{})
+                    throw DbError("42601", "non-integer constant in GROUP BY");
+                if (!index || static_cast<size_t>(index) > outputs.size())
+                    throw DbError("42P10", "GROUP BY position is not in select list");
+                producer = outputs[static_cast<size_t>(index) - 1].expression;
             }
             inspect(producer,"GROUP BY",false);
         };
@@ -3298,6 +3302,49 @@ public:
                     columns.push_back(std::move(descriptor));
                 }
             }
+            const auto identity=[&](size_t ordinal) {
+                const auto& projection=projected.at(ordinal);
+                ColumnRefExpr source;
+                source.binding=projection.column;
+                const Expr* value=projection.column?static_cast<const Expr*>(&source):projection.expression;
+                if(metadata.outputExpressionIdentity)return metadata.outputExpressionIdentity(value,result,select);
+                return ExprHelper::preparedSortExpressionIdentity(value,result,[](const ColumnRefExpr& column) {
+                    if(!column.binding)throw DbError("XX000","output equality lost its source binding");
+                    const auto& binding=*column.binding;
+                    return std::to_string(binding.scopeDepth)+":"+std::to_string(binding.sourceOrdinal)+":"+
+                        std::to_string(binding.columnOrdinal)+":"+binding.declaredType;
+                },"",nullptr,false,select);
+            };
+            // SQL92 GROUP BY resolves a bare name against this query's inputs first,
+            // then its output list. Reuse the ordinal path for a resolved output.
+            const auto groupAlias = [&](ExprPtr& key) {
+                const auto* name = dynamic_cast<const ColumnRefExpr*>(key.get());
+                if (!name || !name->schema.empty() || !name->table.empty() || name->isWildcard) return;
+                for (const auto& range : scopes.front()) {
+                    if (!range.hiddenUnqualified.count(name->column) &&
+                        std::any_of(range.columns.begin(), range.columns.end(),
+                            [&](const auto& field) { return field.name == name->column; })) return;
+                }
+                const auto match = std::find_if(columns.begin(), columns.end(),
+                    [&](const auto& field) { return field.name == name->column; });
+                if (match == columns.end()) return;
+                const auto first = static_cast<size_t>(match - columns.begin());
+                std::optional<std::string> firstIdentity;
+                for (size_t i = first + 1; i < columns.size(); ++i) {
+                    if (columns[i].name != name->column) continue;
+                    if (!firstIdentity) firstIdentity = identity(first);
+                    if (identity(i) != *firstIdentity)
+                        throw DbError("42702", "GROUP BY \""+name->column+"\" is ambiguous");
+                }
+                auto ordinal = std::make_unique<LiteralExpr>();
+                ordinal->value = std::to_string(first + 1);
+                ordinal->sourceBegin = key->sourceBegin;
+                ordinal->sourceEnd = key->sourceEnd;
+                key = std::move(ordinal);
+            };
+            for (auto& key : select->groupBy) groupAlias(key);
+            for (auto& group : select->groupByElems)
+                for (auto& key : group.exprs) groupAlias(key);
             validateWindowPlacements(*select,scopes);
             const auto condition = [&] {
                 const auto* previous = windowWhereOwner;
@@ -3359,19 +3406,6 @@ public:
                 if(outputAlias) {
                     const auto output=std::find_if(columns.begin(),columns.end(),[&](const auto& col){return col.name==ref->column;});
                     const size_t first=static_cast<size_t>(output-columns.begin());
-                    const auto identity=[&](size_t ordinal) {
-                        const auto& projection=projected.at(ordinal);
-                        ColumnRefExpr source;
-                        source.binding=projection.column;
-                        const Expr* value=projection.column?static_cast<const Expr*>(&source):projection.expression;
-                        if(metadata.outputExpressionIdentity)return metadata.outputExpressionIdentity(value,result,select);
-                        return ExprHelper::preparedSortExpressionIdentity(value,result,[](const ColumnRefExpr& column) {
-                            if(!column.binding)throw DbError("XX000","output equality lost its source binding");
-                            const auto& binding=*column.binding;
-                            return std::to_string(binding.scopeDepth)+":"+std::to_string(binding.sourceOrdinal)+":"+
-                                std::to_string(binding.columnOrdinal)+":"+binding.declaredType;
-                        },"",nullptr,false,select);
-                    };
                     std::optional<std::string> firstIdentity;
                     for(size_t i=first+1;i<columns.size();++i)if(columns[i].name==ref->column) {
                         if(!firstIdentity)firstIdentity=identity(first);

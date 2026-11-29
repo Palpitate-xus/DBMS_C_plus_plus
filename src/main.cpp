@@ -106,6 +106,7 @@
 #include "process/MaintenanceProgress.h"
 #include "catalog/pg_sequence_query.h"
 #include "catalog/collation.h"
+#include "catalog/DefaultTextLocale.h"
 #include "catalog/systables.h"
 #include "catalog/type_registry.h"
 #include "process/SqlStats.h"
@@ -29089,7 +29090,21 @@ static bool executeInternal(const string& rawSql, Session& s,
                     prepareRuntimeValueDeclaration(s, effectiveRawSql));
                 auto* bound=dynamic_cast<dbms::SelectStmt*>(duplicateOrderAliasQuery->ast.get());
                 const bool windows=hasCurrentQueryWindows(bound);
-                if(!windows && !duplicateOrderAliasQuery->sortOutputOwners.empty()) {
+                // Group projection already copies repeated references to the same source cell.
+                const auto owners = duplicateOrderAliasQuery->sortOutputOwners.find(bound);
+                bool repeatedGroupColumns = bound && (!bound->groupBy.empty() || !bound->groupByElems.empty()) &&
+                    owners != duplicateOrderAliasQuery->sortOutputOwners.end();
+                if (repeatedGroupColumns) {
+                    const auto& projections = duplicateOrderAliasQuery->projectionBindings.at(bound);
+                    for (size_t i = 0; i < owners->second.size(); ++i) {
+                        if (owners->second[i] != i && !projections.at(i).column &&
+                            !dynamic_cast<const dbms::ColumnRefExpr*>(projections.at(i).expression)) {
+                            repeatedGroupColumns = false;
+                            break;
+                        }
+                    }
+                }
+                if(!windows && !repeatedGroupColumns && !duplicateOrderAliasQuery->sortOutputOwners.empty()) {
                     PreparedWithDmlRuntime runtime(s,duplicateOrderAliasQuery);auto result=runtime.runRead();
                     for(const auto& name:result.columns)cout<<name<<' ';cout<<'\n';
                     for(size_t i=0;i<result.rows.size();++i) {
@@ -34490,15 +34505,25 @@ static bool executeInternal(const string& rawSql, Session& s,
             visibleColumns.insert(tbl.cols[i].dataName);
             sourceRange.columns.emplace(tbl.cols[i].dataName, i);
         }
-        const auto sourceColumnName = [&](const string& expression) {
+        const auto columnReference = [](const string& expression) -> optional<dbms::ColumnRefExpr> {
             dbms::SQLParser parser;
             const auto parsed = parser.parse("SELECT " + expression);
             const auto* select = parsed.success
                 ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
             const auto* column = select && select->selectList.size() == 1
                 ? dynamic_cast<const dbms::ColumnRefExpr*>(select->selectList.front().expr.get()) : nullptr;
-            return column && sourceRange.contains(*column) && sourceRange.columns.count(column->column)
-                ? column->column : expression;
+            if (!column || column->isWildcard) return nullopt;
+            return *column;
+        };
+        const auto boundSourceColumn = [&](const string& expression) -> const dbms::Column* {
+            const auto column = columnReference(expression);
+            if (!column || !sourceRange.contains(*column)) return nullptr;
+            const auto found = sourceRange.columns.find(column->column);
+            return found == sourceRange.columns.end() ? nullptr : &tbl.cols[found->second];
+        };
+        const auto sourceColumnName = [&](const string& expression) {
+            const auto* column = boundSourceColumn(expression);
+            return column ? column->dataName : expression;
         };
         // The legacy comparison operator accepts physical column names.
         // Lower only a structurally bound column/literal comparison; raw
@@ -34606,23 +34631,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             size_t orderEnd = (limitPos != string::npos) ? limitPos
                             : (offsetPos != string::npos) ? offsetPos : sql.size();
             string orderRest = trim(sql.substr(orderPos + 8, orderEnd - orderPos - 8));
-            vector<string> orderParts;
-            {
-                // Split by comma at paren depth 0
-                int depth = 0;
-                string cur;
-                for (char c : orderRest) {
-                    if (c == '(') depth++;
-                    else if (c == ')') depth--;
-                    if (c == ',' && depth == 0) {
-                        orderParts.push_back(trim(cur));
-                        cur.clear();
-                    } else {
-                        cur += c;
-                    }
-                }
-                if (!trim(cur).empty()) orderParts.push_back(trim(cur));
-            }
+            const auto orderParts = splitSelectColumns(orderRest);
             for (const string& part : orderParts) {
                 string sortItem = part;
                 bool asc = true;
@@ -34916,9 +34925,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             if (!rollupKw.empty()) {
                 string inner = groupRest.substr(rollupKw.size() + 1);
                 if (!inner.empty() && inner.back() == ')') inner.pop_back();
-                stringstream gss(inner);
-                string part;
-                while (getline(gss, part, ',')) groupByCols.push_back(trim(part));
+                groupByCols = splitSelectColumns(inner);
                 // Generate grouping sets: (a,b,c), (a,b), (a), ()
                 for (size_t i = groupByCols.size(); i > 0; --i) {
                     vector<string> set;
@@ -34930,9 +34937,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             } else if (!cubeKw.empty()) {
                 string inner = groupRest.substr(cubeKw.size() + 1);
                 if (!inner.empty() && inner.back() == ')') inner.pop_back();
-                stringstream gss(inner);
-                string part;
-                while (getline(gss, part, ',')) groupByCols.push_back(trim(part));
+                groupByCols = splitSelectColumns(inner);
                 size_t n = groupByCols.size();
                 for (size_t mask = 0; mask < (1u << n); ++mask) {
                     vector<string> set;
@@ -34945,51 +34950,22 @@ static bool executeInternal(const string& rawSql, Session& s,
             } else if (!gsKw.empty()) {
                 string inner = groupRest.substr(gsKw.size() + 1);
                 if (!inner.empty() && inner.back() == ')') inner.pop_back();
-                size_t pos = 0;
                 set<string> seenCols;
-                while (pos < inner.size()) {
-                    while (pos < inner.size() && isspace(static_cast<unsigned char>(inner[pos]))) ++pos;
-                    if (pos >= inner.size()) break;
-                    if (inner[pos] == '(') {
-                        size_t end = pos + 1;
-                        while (end < inner.size() && inner[end] != ')') ++end;
-                        string setInner = inner.substr(pos + 1, end - pos - 1);
-                        vector<string> set;
-                        stringstream sss(setInner);
-                        string p;
-                        while (getline(sss, p, ',')) {
-                            string tp = trim(p);
-                            if (!tp.empty()) { set.push_back(tp); seenCols.insert(tp); }
-                        }
-                        groupingSets.push_back(set);
-                        pos = end + 1;
-                        while (pos < inner.size() && isspace(static_cast<unsigned char>(inner[pos]))) ++pos;
-                        if (pos < inner.size() && inner[pos] == ',') ++pos;
+                for (const auto& entry : splitSelectColumns(inner)) {
+                    vector<string> keys;
+                    if (!entry.empty() && entry.front() == '(' &&
+                        findMatchingParen(entry, 0) == entry.size() - 1) {
+                        keys = splitSelectColumns(trim(entry.substr(1, entry.size() - 2)));
                     } else {
-                        size_t end = pos;
-                        while (end < inner.size() && inner[end] != ',') ++end;
-                        string col = trim(inner.substr(pos, end - pos));
-                        if (!col.empty()) {
-                            groupingSets.push_back({col});
-                            seenCols.insert(col);
-                        }
-                        pos = end + 1;
+                        keys.push_back(entry);
                     }
-                }
-                // Preserve first-seen order for allGroupByCols
-                for (const auto& set : groupingSets) {
-                    for (const auto& c : set) {
-                        if (seenCols.count(c)) {
-                            groupByCols.push_back(c);
-                            seenCols.erase(c);
-                        }
-                    }
+                    for (const auto& key : keys)
+                        if (seenCols.insert(key).second) groupByCols.push_back(key);
+                    groupingSets.push_back(std::move(keys));
                 }
                 isGroupingSets = true;
             } else {
-                stringstream gss(groupRest);
-                string part;
-                while (getline(gss, part, ',')) groupByCols.push_back(trim(part));
+                groupByCols = splitSelectColumns(groupRest);
                 // PG semantics: GROUP BY may reference a SELECT-list alias
                 // ("SELECT dept AS d ... GROUP BY d").  Resolve each group
                 // column through the SELECT list's aliases before use.
@@ -34997,42 +34973,22 @@ static bool executeInternal(const string& rawSql, Session& s,
                     // "columns" holds the SELECT list (distinct already
                     // stripped).  Build alias -> expression map from it.
                     const string& selList = columns;
-                    std::map<string, string> aliasToExpr;
-                    for (const auto& itemRaw : splitSelectColumns(selList)) {
-                        string it = trim(itemRaw);
-                        // find " as <alias>" (case-insensitive keyword)
-                        string lower;
-                        lower.reserve(it.size());
-                        for (char ch : it)
-                            lower += static_cast<char>(tolower(static_cast<unsigned char>(ch)));
-                        size_t ap = findTextOutsideQuotes(lower, " as ");
-                        while (ap != string::npos) {
-                            string tail = trim(it.substr(ap + 4));
-                            if (!tail.empty() &&
-                                tail.find_first_of(" ,()+-*/%") == string::npos) {
-                                aliasToExpr[tail] = trim(it.substr(0, ap));
-                                break;
-                            }
-                            ap = findTextOutsideQuotes(lower, " as ", ap + 4);
-                        }
-                    }
-                    for (auto& gc : groupByCols) {
-                        // PostgreSQL resolves an ambiguous GROUP BY name
-                        // against input columns before SELECT-list aliases.
-                        if (visibleColumns.count(gc)) continue;
-                        auto it = aliasToExpr.find(gc);
-                        if (it != aliasToExpr.end()) gc = it->second;
-                    }
                     // PG semantics: GROUP BY <ordinal> references the N-th
                     // SELECT-list item.  Resolve the ordinal to that item's
                     // text (alias stripped) so expression grouping applies.
                     for (auto& gc : groupByCols) {
                         if (gc.empty() || gc.find_first_not_of("0123456789") != string::npos) continue;
-                        long n = 0;
-                        try { n = stol(gc); } catch (...) { continue; }
-                        if (n <= 0) continue;
+                        int32_t n = 0;
+                        if (std::from_chars(gc.data(), gc.data() + gc.size(), n).ec != std::errc{})
+                            throw dbms::DbError("42601", "non-integer constant in GROUP BY");
                         auto items = splitSelectColumns(selList);
-                        if (static_cast<size_t>(n) > items.size()) continue;
+                        if (selList == "*") {
+                            items.clear();
+                            for (size_t i = 0; i < tbl.len(); ++i)
+                                items.push_back(dbms::SQLParser::quoteIdentifier(tbl.cols[i].dataName));
+                        }
+                        if (!n || static_cast<size_t>(n) > items.size())
+                            throw dbms::DbError("42P10", "GROUP BY position is not in select list");
                         string pick = trim(items[static_cast<size_t>(n) - 1]);
                         string pickLower;
                         for (char ch : pick)
@@ -35081,6 +35037,22 @@ static bool executeInternal(const string& rawSql, Session& s,
             }
         }
 
+        bool checkedGroupAliases = false;
+        const auto expandGroupAlias = [&](string& key) {
+            if (selectAliasMap.empty() || boundSourceColumn(key)) return;
+            const auto name = columnReference(key);
+            if (!name || !name->schema.empty() || !name->table.empty()) return;
+            const auto match = selectAliasMap.find(name->column);
+            if (match == selectAliasMap.end()) return;
+            if (!checkedGroupAliases) {
+                (void)prepareWindowSourceQuery(s, effectiveRawSql);
+                checkedGroupAliases = true;
+            }
+            key = match->second;
+        };
+        for (auto& key : groupByCols) expandGroupAlias(key);
+        for (auto& groupingSet : groupingSets)
+            for (auto& key : groupingSet) expandGroupAlias(key);
         for (const auto& groupColumn : groupByCols) {
             string bindingError, bindingSqlState;
             if (!validateFromlessColumnBindings(
@@ -35094,12 +35066,22 @@ static bool executeInternal(const string& rawSql, Session& s,
         // The binder above checks the SQL-visible qualifier.  The storage
         // group operator uses physical column names, so lower a simple
         // qualified grouping key only after that scope check succeeds.
-        auto lowerGroupKey = [&](string& key) {
-            key = sourceColumnName(key);
+        // Keep executable SQL separate from the physical names used by the storage API.
+        // In particular, the column "a+b" and the expression a+b are different keys.
+        auto lowerGroupKeys = [&](vector<string>& keys) {
+            vector<string> expressions;
+            expressions.reserve(keys.size());
+            for (auto& key : keys) {
+                const auto* column = boundSourceColumn(key);
+                if (column) key = column->dataName;
+                expressions.push_back(column ? dbms::SQLParser::quoteIdentifier(key) : key);
+            }
+            return expressions;
         };
-        for (auto& key : groupByCols) lowerGroupKey(key);
+        const auto groupExpressions = lowerGroupKeys(groupByCols);
+        vector<vector<string>> setExpressions;
         for (auto& groupingSet : groupingSets)
-            for (auto& key : groupingSet) lowerGroupKey(key);
+            setExpressions.push_back(lowerGroupKeys(groupingSet));
         bool groupFunctionallyDependent = false;
         if (!groupByCols.empty()) {
             size_t primaryKeyColumns = 0;
@@ -35107,20 +35089,23 @@ static bool executeInternal(const string& rawSql, Session& s,
             for (size_t i = 0; i < tbl.len(); ++i) {
                 if (!tbl.cols[i].isPrimaryKey) continue;
                 ++primaryKeyColumns;
-                if (find(groupByCols.begin(), groupByCols.end(),
-                         tbl.cols[i].dataName) != groupByCols.end()) {
+                if (find(groupExpressions.begin(), groupExpressions.end(),
+                         dbms::SQLParser::quoteIdentifier(tbl.cols[i].dataName)) != groupExpressions.end()) {
                     ++groupedPrimaryKeyColumns;
                 }
             }
             groupFunctionallyDependent = primaryKeyColumns > 0 &&
                 primaryKeyColumns == groupedPrimaryKeyColumns;
             if (!groupFunctionallyDependent) {
-                const set<string> groupedNames(
-                    groupByCols.begin(), groupByCols.end());
+                set<string> groupedNames;
                 bool simpleGroupingKeys = true;
-                for (const auto& key : groupByCols)
-                    if (!visibleColumns.count(key))
+                for (size_t i = 0; i < groupByCols.size(); ++i) {
+                    if (visibleColumns.count(groupByCols[i]) &&
+                        groupExpressions[i] == dbms::SQLParser::quoteIdentifier(groupByCols[i]))
+                        groupedNames.insert(groupByCols[i]);
+                    else
                         simpleGroupingKeys = false;
+                }
                 for (const auto& rawItem : splitSelectColumns(columns)) {
                     string item = trim(rawItem);
                     const size_t asAt = findLastTextOutsideQuotes(
@@ -35128,9 +35113,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                     if (asAt != string::npos)
                         item = trim(item.substr(0, asAt));
                     string ungrouped;
-                    if (visibleColumns.count(item) &&
-                        !groupedNames.count(item)) {
-                        ungrouped = item;
+                    const auto* source = boundSourceColumn(item);
+                    if (source && !groupedNames.count(source->dataName)) {
+                        ungrouped = source->dataName;
                     } else if (simpleGroupingKeys) {
                         ungrouped = ungroupedProjectionColumn(
                             item, groupedNames, visibleColumns);
@@ -37235,6 +37220,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         bool nativePlainExprOrderHandled = false;
         dbms::DmlResult structuredAggregateResult;
         bool structuredAggregateRows = false;
+        bool groupedOrderHandled = false;
         vector<size_t> groupProjectionSources;
         bool groupProjectionComplete = false;
         if (havingPos != string::npos && groupPos == string::npos &&
@@ -37503,33 +37489,33 @@ static bool executeInternal(const string& rawSql, Session& s,
                     hasOtherGroupExtras = true;
             }
             vector<string> derivedGroupExpressions;
-            auto groupKeyIndex = [&](size_t expressionIndex) -> size_t {
-                vector<string> candidates;
-                if (expressionIndex < selectExprs.size() &&
-                    !selectExprs[expressionIndex].colName.empty()) {
-                    candidates.push_back(selectExprs[expressionIndex].colName);
+            vector<size_t> projectionKeys;
+            for (size_t i = 0; i < rawGroupBodies.size(); ++i) {
+                const auto& body = rawGroupBodies[i];
+                const auto* column = boundSourceColumn(body);
+                const auto sql = column ? dbms::SQLParser::quoteIdentifier(column->dataName) : body;
+                auto key = find(groupExpressions.begin(), groupExpressions.end(), sql);
+                if (key == groupExpressions.end() && !column && i < exprTypes.size() &&
+                    exprTypes[i] == 3 && selectExprs[i].funcName == "arith") {
+                    const auto identity = scalarOrderIdentity(body);
+                    key = find_if(groupExpressions.begin(), groupExpressions.end(), [&](const string& candidate) {
+                        return scalarOrderIdentity(candidate) == identity;
+                    });
                 }
-                if (expressionIndex < rawGroupBodies.size())
-                    candidates.push_back(rawGroupBodies[expressionIndex]);
-                for (const auto& candidate : candidates) {
-                    const auto found = find(
-                        groupByCols.begin(), groupByCols.end(), candidate);
-                    if (found != groupByCols.end())
-                        return static_cast<size_t>(found - groupByCols.begin());
-                }
-                return groupByCols.size();
-            };
+                projectionKeys.push_back(static_cast<size_t>(key - groupExpressions.begin()));
+            }
             size_t aggregateItemIndex = 0;
             size_t pureAggregateIndex = 0;
             size_t extraResultIndex = groupByCols.size() + pureAgg.size();
             groupProjectionComplete = true;
             for (size_t ei = 0; ei < exprTypes.size(); ++ei) {
-                const size_t keyIndex = groupKeyIndex(ei);
+                const size_t keyIndex = ei < projectionKeys.size() ? projectionKeys[ei] : groupByCols.size();
                 if (keyIndex < groupByCols.size()) {
                     const string& key = groupByCols[keyIndex];
-                    string type = groupExpressionProtocolType(key);
+                    string type = groupExpressionProtocolType(groupExpressions[keyIndex]);
                     for (size_t ci = 0; ci < tbl.len(); ++ci) {
-                        if (tbl.cols[ci].dataName == key) {
+                        if (tbl.cols[ci].dataName == key &&
+                            groupExpressions[keyIndex] == dbms::SQLParser::quoteIdentifier(key)) {
                             type = tbl.cols[ci].dataType;
                             break;
                         }
@@ -37636,40 +37622,104 @@ static bool executeInternal(const string& rawSql, Session& s,
                     std::move(groupProtocolTypes);
                 dbms::publishLastDmlResult(std::move(metadata));
             }
-            // GROUP BY over expressions: the select list projects the
-            // computed key as a scalar arith item ("v % 2 as parity").
-            // Such items are group-key projections — allow them through.
-            bool arithGroupKeyOnly = true;
-            {
-                // Every scalar item must be a projection of a GROUP BY
-                // expression: its text (alias stripped) must equal a group
-                // spec.  Computed straight from the SELECT list, which is
-                // the authoritative projection text.
-                size_t scalarSeen = 0;
-                for (const auto& itemRaw : splitSelectColumns(columns)) {
-                    string it3 = trim(itemRaw);
-                    size_t ap3 = findLastTextOutsideQuotes(
-                        toLower(it3), " as ");
-                    string body3 = ap3 == string::npos ? it3 : trim(it3.substr(0, ap3));
-                    if (body3.find('(') != string::npos ||
-                        body3.find_first_of("+-*/%") == string::npos) continue;
-                    ++scalarSeen;
-                    if (find(groupByCols.begin(), groupByCols.end(), body3) == groupByCols.end()) {
-                        arithGroupKeyOnly = false;
-                        break;
+            bool groupedScalarTargets = true;
+            for (size_t i = 0; i < exprTypes.size(); ++i) {
+                if (exprTypes[i] == 3 && (i >= projectionKeys.size() || projectionKeys[i] == groupByCols.size()))
+                    groupedScalarTargets = false;
+            }
+            struct GroupOrderKey {
+                size_t output;
+                const dbms::StorageEngine::OrderBySpec& spec;
+                string type;
+                optional<dbms::Column> text;
+                optional<dbms::collation::DefaultTextLocale> defaultLocale;
+            };
+            vector<GroupOrderKey> groupOrderKeys;
+            for (const auto& reference : orderKeyRefs) {
+                // A star can expand one SQL item into multiple output columns.
+                if (selectExprs.size() != rawGroupBodies.size()) break;
+                const auto& spec = reference.first ? exprOrderBySpecs[reference.second] : orderBySpecs[reference.second];
+                const auto& sql = orderKeySourceSql.at(reference);
+                size_t index = rawGroupBodies.size();
+                const auto name = columnReference(sql);
+                if (name && name->schema.empty() && name->table.empty()) {
+                    for (size_t i = 0; i < selectExprs.size(); ++i)
+                        if (selectExprs[i].displayName == name->column) { index = i; break; }
+                }
+                if (index == rawGroupBodies.size()) {
+                    const auto target = find(rawGroupBodies.begin(), rawGroupBodies.end(), sql);
+                    index = static_cast<size_t>(target - rawGroupBodies.begin());
+                }
+                if (index == rawGroupBodies.size() && !reference.first) {
+                    for (size_t i = 0; i < selectExprs.size(); ++i) {
+                        if (selectExprs[i].displayName == spec.colName || rawGroupBodies[i] == spec.colName) {
+                            index = i;
+                            break;
+                        }
                     }
                 }
-                if (scalarSeen == 0) arithGroupKeyOnly = false;
+                if (index == rawGroupBodies.size() && !sql.empty() &&
+                    sql.find_first_not_of("0123456789") == string::npos) {
+                    size_t number = 0;
+                    for (char digit : sql) {
+                        if (number > rawGroupBodies.size()) break;
+                        number = 10 * number + static_cast<size_t>(digit - '0');
+                    }
+                    if (number && number <= rawGroupBodies.size()) index = number - 1;
+                }
+                if (index == rawGroupBodies.size()) {
+                    const auto* column = boundSourceColumn(sql);
+                    for (size_t i = 0; column && i < projectionKeys.size(); ++i) {
+                        const auto key = projectionKeys[i];
+                        if (key < groupExpressions.size() &&
+                            groupExpressions[key] == dbms::SQLParser::quoteIdentifier(column->dataName)) {
+                            index = i;
+                            break;
+                        }
+                    }
+                }
+                if (index == rawGroupBodies.size() && reference.first) {
+                    for (size_t i = 0; i < projectionKeys.size(); ++i)
+                        if (projectionKeys[i] < groupExpressions.size() &&
+                            scalarOrderIdentity(sql) == scalarOrderIdentity(groupExpressions[projectionKeys[i]])) {
+                            index = i;
+                            break;
+                        }
+                }
+                if (index == rawGroupBodies.size()) { groupOrderKeys.clear(); break; }
+                const auto& types = structuredAggregateResult.columnTypes.empty()
+                    ? groupProtocolTypes : structuredAggregateResult.columnTypes;
+                GroupOrderKey key{index, spec, index < types.size()
+                    ? dbms::ExprHelper::canonicalResultTypeName(types[index]) : string{}, nullopt, nullopt};
+                if (!key.type.empty() && key.type != "unknown" && key.type.back() != ']' &&
+                    dbms::ExprEvaluator::isCollatableType(key.type)) {
+                    key.text.emplace();
+                    key.text->dataType = key.type;
+                    key.text->isVariableLength = true;
+                    if (index < rawGroupBodies.size()) {
+                        if (const auto* column = boundSourceColumn(rawGroupBodies[index])) key.text = *column;
+                    }
+                    if (!spec.collation.empty()) {
+                        key.text->collation = spec.collation;
+                        key.text->resolvedCollation = spec.collation;
+                    }
+                    // Reuse the locale across comparisons of unpadded text in the same sort.
+                    if (key.text->collation.empty() && key.text->enumValues.empty() &&
+                        (key.text->dataType == "text" || key.text->dataType == "varchar" ||
+                         key.text->dataType == "character varying" || key.text->dataType == "name"))
+                        key.defaultLocale.emplace();
+                }
+                groupOrderKeys.push_back(std::move(key));
             }
             const bool derivedGroupOnly =
                 !derivedGroupExpressions.empty() &&
                 !hasOtherGroupExtras && groupProjectionComplete;
             bool canUseVolcanoGroup = !noWait && !skipLocked &&
                                       !hasWindow &&
-                                      (!hasScalar || arithGroupKeyOnly ||
+                                      (!hasScalar || groupedScalarTargets ||
                                        derivedGroupOnly) &&
                                       distinctOnCols.empty() &&
-                                      (exprOrderBySpecs.empty() || arithGroupKeyOnly);
+                                      (exprOrderBySpecs.empty() || groupOrderKeys.size() == orderKeyRefs.size());
             // Simple output ORDER BY keys are applied below after grouping;
             // they do not require falling back to the legacy aggregates.
             vector<vector<string>> volcanoGroupConditions;
@@ -37697,9 +37747,6 @@ static bool executeInternal(const string& rawSql, Session& s,
                     if (tbl.cols[i].dataName == name) return true;
                 }
                 return false;
-            };
-            auto isGroupColumn = [&](const string& name) {
-                return find(groupByCols.begin(), groupByCols.end(), name) != groupByCols.end();
             };
             static const set<string> volcanoAggregateFunctions = {
                 "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
@@ -37733,8 +37780,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                     if (filter.empty()) canUseVolcanoGroup = false;
                 }
             }
-            for (const auto& itemRaw : splitSelectColumns(columns)) {
-                const string item = trim(itemRaw);
+            for (size_t i = 0; i < rawGroupItems.size(); ++i) {
+                if (projectionKeys[i] < groupByCols.size()) continue;
+                const string& item = rawGroupItems[i];
                 size_t lp = item.find('(');
                 size_t rp = item.rfind(')');
                 if (lp == string::npos || rp == string::npos || rp <= lp) {
@@ -37745,8 +37793,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     size_t asAt = findLastTextOutsideQuotes(
                         toLower(body), " as ");
                     if (asAt != string::npos) body = trim(body.substr(0, asAt));
-                    const bool groupMatch = isGroupColumn(item) || isGroupColumn(body) ||
-                        body.find_first_of("+-*/%") != string::npos ||
+                    const bool groupMatch = body.find_first_of("+-*/%") != string::npos ||
                         dependentAggregateIndex.count(body);
                     if (!groupMatch) canUseVolcanoGroup = false;
                     continue;
@@ -37783,8 +37830,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                 dbms::PlanContext ctx;
                 ctx.dbname = queryDb;
                 ctx.tablename = tname;
-                ctx.groupByCols = groupByCols;
-                ctx.groupingSets = isGroupingSets ? groupingSets : vector<vector<string>>{};
+                ctx.groupByCols = groupExpressions;
+                ctx.groupingSets = setExpressions;
                 ctx.aggregateItems = pureAgg;
                 ctx.havingConds = havingConds;
                 if (volcanoGroupBranches.size() == 1) {
@@ -37963,7 +38010,11 @@ static bool executeInternal(const string& rawSql, Session& s,
                     }
                     if (!canProject) break;
                 }
-                if (canProject) {
+                bool identityProjection = canProject && derivedGroupExpressions.empty() &&
+                    groupProjectionSources.size() == groupByCols.size() + pureAgg.size();
+                for (size_t i = 0; identityProjection && i < groupProjectionSources.size(); ++i)
+                    identityProjection = groupProjectionSources[i] == i;
+                if (canProject && !identityProjection) {
                     vector<vector<string>> projectedRows;
                     vector<vector<bool>> projectedNulls;
                     projectedRows.reserve(structuredAggregateResult.rows.size());
@@ -38003,7 +38054,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                         }
                         answers.push_back(std::move(rendered));
                     }
-                } else {
+                } else if (!canProject) {
                     structuredAggregateRows = false;
                 }
             }
@@ -38352,141 +38403,112 @@ static bool executeInternal(const string& rawSql, Session& s,
                 // cell (group column, select alias, or aggregate expression)
                 // and sort the result rows.  PG compares NULLS LAST (ASC) /
                 // NULLS FIRST (DESC) by default.
-                if (!orderBySpecs.empty()) {
-                    vector<pair<size_t, const dbms::StorageEngine::OrderBySpec*>> keys;
-                    bool allMapped = true;
-                    for (const auto& spec : orderBySpecs) {
-                        long idx = -1;
-                        for (size_t ei = 0; ei < selectExprs.size(); ++ei) {
-                            const string& dn = selectExprs[ei].displayName;
-                            if (!dn.empty() && dn == spec.colName) { idx = (long)ei; break; }
+                if (!groupOrderKeys.empty()) {
+                    groupedOrderHandled = true;
+                    const auto compareCells = [](const GroupOrderKey& key, const string& left, const string& right) {
+                        if (key.defaultLocale) return key.defaultLocale->compareDeterministic(left, right);
+                        if (key.text) {
+                            using Truth = dbms::StorageEngine::PredicateTruth;
+                            if (dbms::StorageEngine::compareValues(*key.text, left, false, right, false, "<") == Truth::True) return -1;
+                            if (dbms::StorageEngine::compareValues(*key.text, left, false, right, false, ">") == Truth::True) return 1;
+                            return 0;
                         }
-                        if (idx < 0) {
-                            for (size_t ei = 0; ei < selectExprs.size(); ++ei) {
-                                if (selectExprs[ei].colName == spec.colName) { idx = (long)ei; break; }
-                            }
+                        if (key.type == "pg_lsn") return dbms::pg_lsn::compare(left, right);
+                        if (key.type == "bit" || key.type == "bit varying") return left.compare(right);
+                        if (key.type == "smallint" || key.type == "integer" || key.type == "bigint") {
+                            int64_t a = 0, b = 0;
+                            const auto endA = left.data() + left.size(), endB = right.data() + right.size();
+                            const auto x = std::from_chars(left.data(), endA, a);
+                            const auto y = std::from_chars(right.data(), endB, b);
+                            if (x.ec == errc{} && x.ptr == endA && y.ec == errc{} && y.ptr == endB)
+                                return (a > b) - (a < b);
                         }
-                        if (idx < 0) { allMapped = false; break; }
-                        keys.push_back({(size_t)idx, &spec});
-                    }
-                    if (allMapped && !keys.empty()) {
-                        const bool exactRows = structuredAggregateRows &&
-                            structuredAggregateResult.rows.size() ==
-                                answers.size() &&
-                            structuredAggregateResult.nulls.size() ==
-                                answers.size();
-                        if (exactRows) {
-                            vector<size_t> order(answers.size());
-                            std::iota(order.begin(), order.end(), 0);
-                            std::stable_sort(order.begin(), order.end(),
-                                [&](size_t a, size_t b) {
-                                    for (const auto& key : keys) {
-                                        const bool aNull =
-                                            key.first >= structuredAggregateResult.nulls[a].size() ||
-                                            structuredAggregateResult.nulls[a][key.first];
-                                        const bool bNull =
-                                            key.first >= structuredAggregateResult.nulls[b].size() ||
-                                            structuredAggregateResult.nulls[b][key.first];
-                                        if (aNull != bNull)
-                                            return aNull == key.second->nullsFirst;
-                                        if (aNull) continue;
-                                        const string& av =
-                                            structuredAggregateResult.rows[a][key.first];
-                                        const string& bv =
-                                            structuredAggregateResult.rows[b][key.first];
-                                        int comparison = 0;
-                                        const auto& outputTypes = structuredAggregateResult.columnTypes.empty()
-                                            ? groupProtocolTypes : structuredAggregateResult.columnTypes;
-                                        const string outputType = key.first < outputTypes.size()
-                                            ? dbms::ExprHelper::canonicalResultTypeName(outputTypes[key.first]) : string();
-                                        if (outputType == "pg_lsn") {
-                                            comparison = dbms::pg_lsn::compare(av, bv);
-                                        } else if (outputType == "bit" || outputType == "bit varying") {
-                                            comparison = (av > bv) - (av < bv);
-                                        } else {
-                                        dbms::Numeric an(0), bn(0);
-                                        bool numericA = true, numericB = true;
-                                        try { an = dbms::Numeric(av); }
-                                        catch (...) { numericA = false; }
-                                        try { bn = dbms::Numeric(bv); }
-                                        catch (...) { numericB = false; }
-                                        if (numericA && numericB) {
-                                            comparison = an < bn ? -1
-                                                : (bn < an ? 1 : 0);
-                                        } else {
-                                            comparison = ciTextCompare(av, bv);
-                                        }
-                                        }
-                                        if (comparison != 0)
-                                            return key.second->ascending
-                                                ? comparison < 0
-                                                : comparison > 0;
-                                    }
-                                    return false;
-                                });
-                            auto oldAnswers = std::move(answers);
-                            auto oldRows = std::move(
-                                structuredAggregateResult.rows);
-                            auto oldNulls = std::move(
-                                structuredAggregateResult.nulls);
-                            answers.reserve(order.size());
-                            structuredAggregateResult.rows.reserve(order.size());
-                            structuredAggregateResult.nulls.reserve(order.size());
-                            for (size_t index : order) {
-                                answers.push_back(std::move(oldAnswers[index]));
-                                structuredAggregateResult.rows.push_back(
-                                    std::move(oldRows[index]));
-                                structuredAggregateResult.nulls.push_back(
-                                    std::move(oldNulls[index]));
-                            }
-                        } else {
-                        auto cellOf = [](const string& row, size_t want) -> string {
-                            vector<string> cells;
-                            size_t start = 0;
-                            while (start <= row.size()) {
-                                size_t sp = row.find(' ', start);
-                                if (sp == string::npos) { cells.push_back(row.substr(start)); break; }
-                                cells.push_back(row.substr(start, sp - start));
-                                start = sp + 1;
-                            }
-                            return want < cells.size() ? cells[want] : string();
-                        };
-                        auto nullish = [](const string& v) {
-                            return v == "NULL";
-                        };
-                        std::stable_sort(answers.begin(), answers.end(),
-                            [&](const string& a, const string& b) {
-                                for (const auto& k : keys) {
-                                    const string va = cellOf(a, k.first);
-                                    const string vb = cellOf(b, k.first);
-                                    const bool na = nullish(va), nb = nullish(vb);
-                                    if (na != nb) {
-                                        const bool aNull = na;
-                                        return k.second->ascending ? !aNull : aNull;
-                                    }
-                                    if (na) continue;
-                                    int cmp = 0;
-                                    const auto& outputTypes = structuredAggregateResult.columnTypes.empty()
-                                        ? groupProtocolTypes : structuredAggregateResult.columnTypes;
-                                    const string outputType = k.first < outputTypes.size()
-                                        ? dbms::ExprHelper::canonicalResultTypeName(outputTypes[k.first]) : string();
-                                    if (outputType == "pg_lsn") {
-                                        cmp = dbms::pg_lsn::compare(va, vb);
-                                    } else if (outputType == "bit" || outputType == "bit varying") {
-                                        cmp = (va > vb) - (va < vb);
-                                    } else {
-                                    dbms::Numeric na_(0), nb_(0);
-                                    bool numA = true, numB = true;
-                                    try { na_ = dbms::Numeric(va); } catch (...) { numA = false; }
-                                    try { nb_ = dbms::Numeric(vb); } catch (...) { numB = false; }
-                                    if (numA && numB) cmp = na_ < nb_ ? -1 : (nb_ < na_ ? 1 : 0);
-                                    else cmp = ciTextCompare(va, vb);
-                                    }
-                                    if (cmp != 0) return k.second->ascending ? cmp < 0 : cmp > 0;
+                        try {
+                            const dbms::Numeric a(left), b(right);
+                            return a < b ? -1 : (b < a ? 1 : 0);
+                        } catch (const std::exception&) {
+                            return ciTextCompare(left, right);
+                        }
+                    };
+                    const bool exactRows = structuredAggregateRows &&
+                        structuredAggregateResult.rows.size() ==
+                            answers.size() &&
+                        structuredAggregateResult.nulls.size() ==
+                            answers.size();
+                    if (exactRows) {
+                        vector<size_t> order(answers.size());
+                        std::iota(order.begin(), order.end(), 0);
+                        std::stable_sort(order.begin(), order.end(),
+                            [&](size_t a, size_t b) {
+                                for (const auto& key : groupOrderKeys) {
+                                    const bool aNull =
+                                        key.output >= structuredAggregateResult.nulls[a].size() ||
+                                        structuredAggregateResult.nulls[a][key.output];
+                                    const bool bNull =
+                                        key.output >= structuredAggregateResult.nulls[b].size() ||
+                                        structuredAggregateResult.nulls[b][key.output];
+                                    if (aNull != bNull)
+                                        return aNull == key.spec.nullsFirst;
+                                    if (aNull) continue;
+                                    const string& av =
+                                        structuredAggregateResult.rows[a][key.output];
+                                    const string& bv =
+                                        structuredAggregateResult.rows[b][key.output];
+                                    const int comparison = compareCells(key, av, bv);
+                                    if (comparison != 0)
+                                        return key.spec.ascending
+                                            ? comparison < 0
+                                            : comparison > 0;
                                 }
                                 return false;
                             });
+                        auto oldAnswers = std::move(answers);
+                        selectCapturedResultRows(structuredAggregateResult, order);
+                        auto oldRows = std::move(
+                            structuredAggregateResult.rows);
+                        auto oldNulls = std::move(
+                            structuredAggregateResult.nulls);
+                        answers.reserve(order.size());
+                        structuredAggregateResult.rows.reserve(order.size());
+                        structuredAggregateResult.nulls.reserve(order.size());
+                        for (size_t index : order) {
+                            answers.push_back(std::move(oldAnswers[index]));
+                            structuredAggregateResult.rows.push_back(
+                                std::move(oldRows[index]));
+                            structuredAggregateResult.nulls.push_back(
+                                std::move(oldNulls[index]));
                         }
+                    } else {
+                    auto cellOf = [](const string& row, size_t want) -> string {
+                        vector<string> cells;
+                        size_t start = 0;
+                        while (start <= row.size()) {
+                            size_t sp = row.find(' ', start);
+                            if (sp == string::npos) { cells.push_back(row.substr(start)); break; }
+                            cells.push_back(row.substr(start, sp - start));
+                            start = sp + 1;
+                        }
+                        return want < cells.size() ? cells[want] : string();
+                    };
+                    auto nullish = [](const string& v) {
+                        return v == "NULL";
+                    };
+                    std::stable_sort(answers.begin(), answers.end(),
+                        [&](const string& a, const string& b) {
+                            for (const auto& k : groupOrderKeys) {
+                                const string va = cellOf(a, k.output);
+                                const string vb = cellOf(b, k.output);
+                                const bool na = nullish(va), nb = nullish(vb);
+                                if (na != nb) {
+                                    const bool aNull = na;
+                                    return aNull == k.spec.nullsFirst;
+                                }
+                                if (na) continue;
+                                const int cmp = compareCells(k, va, vb);
+                                if (cmp != 0) return k.spec.ascending ? cmp < 0 : cmp > 0;
+                            }
+                            return false;
+                        });
                     }
                 }
         } else if (hasAgg) {
@@ -41269,7 +41291,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             }
         }
         // Post-query expression sorting
-        if (!exprOrderBySpecs.empty() && !structuredPlainRows &&
+        if (!exprOrderBySpecs.empty() && !structuredPlainRows && !groupedOrderHandled &&
             !structuredScalarExprOrderHandled && !nativePlainExprOrderHandled) {
             answers = g_engine.sortByExpression(s.currentDB, tname, std::move(answers), exprOrderBySpecs);
         }
@@ -41277,7 +41299,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         // "ORDER BY 1"): sort the projected rows by output cell, PG-style
         // NULLS LAST (ASC) / NULLS FIRST (DESC).  Bare table-column specs were
         // already consumed by the volcano SortOp and are skipped here.
-        {
+        if (!groupedOrderHandled) {
             vector<pair<size_t, const dbms::StorageEngine::OrderBySpec*>> outKeys;
             bool allMapped = true;
             auto outputIndex = [&](const string& raw, size_t& out) -> bool {
