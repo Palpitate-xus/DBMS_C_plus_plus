@@ -620,6 +620,20 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="department-checks"></a>
+### 按部门汇总检查记录
+
+下面的表记录了各部门完成的件数、工时和警告标记。标记 1 和 2 表示两类不同的警告。按每小时完成的件数排序时，要先排除工时为零的记录。
+
+```sql
+CREATE TABLE inspections (dept integer, jobs integer, hours integer, warnings smallint);
+INSERT INTO inspections VALUES (1,8,2,1), (1,9,0,4), (1,6,2,2), (2,3,0,NULL);
+SELECT dept, bit_or(warnings ORDER BY jobs / hours) FILTER (WHERE hours > 0) AS warnings
+FROM inspections GROUP BY dept ORDER BY dept;
+```
+
+部门 1 有两条符合条件的记录，合并警告标记后得到 3。部门 2 的记录全部被排除，汇总值为 NULL。删掉 `FILTER (WHERE hours > 0)` 会遇到除零错误。这个例子用排序演示表达式何时执行。如果只想合并警告标记，可以直接写 `bit_or(warnings)`。[测试结果](test-report.md#grouped-order-checks)
+
 <a id="export-access"></a>
 ### 按权限标记查找账号
 

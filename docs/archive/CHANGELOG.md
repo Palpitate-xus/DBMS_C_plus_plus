@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 分两行写的文字会完整保存
+
+在 SQL 里把单引号括起来的“待”和“发货”分两行写，现在能保存为“待发货”。以前查询可能只读到“待”。
+
+[操作示例](../MANUAL.md#continued-order-note) · [测试结果](../test-report.md#continued-text-checks) · [性能报告](../performance-report-2026-10-30.md#continued-text-cost)
+
 ## 2026-11-29 · 可以暂停记录订单表的改动
 
 暂停后，新订单仍会保存。恢复记录时可以选择只看新增订单，暂停期间的订单不会出现在这份记录里。

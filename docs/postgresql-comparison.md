@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 分组汇总时，排序表达式什么时候执行
+
+PostgreSQL 18.6 的执行器先检查每个汇总函数的过滤条件，再计算输入和排序表达式，随后才判断空值是否跳过。在本机 SQLite 3.51.1 上，用一个记录调用次数的函数作为排序键，过滤后留下的普通值和 NULL 各调用一次。DuckDB 的文档说明，对顺序不敏感的汇总函数可以忽略排序子句。[PostgreSQL 18.6 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c) · [PostgreSQL 汇总表达式](https://www.postgresql.org/docs/18/sql-expressions.html#SYNTAX-AGGREGATES) · [SQLite 汇总函数](https://sqlite.org/lang_aggfunc.html) · [DuckDB 汇总函数](https://duckdb.org/docs/stable/sql/functions/aggregates.html#order-by-clause-in-aggregate-functions)
+
+本库在按部门汇总整数标记时会执行所需的排序表达式。多个汇总函数取号时，先处理同一行的各次调用。按普通列分组可以直接读取已经解出的列值，省去逐行按名字查找的工作。带连接、带空格的表名和某些不引用外层行的子查询仍有差异。[SQL 示例](MANUAL.md#department-checks) · [对照结果](test-report.md#grouped-order-checks) · [两轮计时](performance-report-2026-10-30.md#grouped-order-cost)
+
 ## 2026-11-29 · 用整数保存和查询权限标记
 
 PostgreSQL 为三种有符号整数提供按位与、或、异或和取反。移位的右侧参数使用 `integer`。越界和负数移位的结果与平台有关，本次以 x86-64 上的 PostgreSQL 18.6 为基准。SQLite 3.51.1 在同一台机器上执行 `SELECT 1 << 64` 返回 0，PostgreSQL 的 `SELECT 1::bigint << 64` 返回 1。DuckDB 同样提供 `bit_and`、`bit_or` 和 `bit_xor` 三种汇总函数。[PostgreSQL 数学运算](https://www.postgresql.org/docs/18/functions-math.html) · [18.6 运算符定义](https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_operator.dat) · [SQLite 运算符](https://sqlite.org/lang_expr.html) · [DuckDB 汇总函数](https://duckdb.org/docs/stable/sql/functions/aggregates.html)
 
-本库采用与 PostgreSQL 一致的整数结果宽度，客户端可以按两、四或八字节读取。全表汇总时，按输入整数自身排序不会改变按位运算的结果。执行器可以逐行计算，并为要求去重的异或保留已见值。在全表汇总中使用其他表达式排序时，仍计算排序表达式。带 GROUP BY 时对部分排序表达式的处理仍有差异。[SQL 示例](MANUAL.md#export-access) · [测试结果](test-report.md#integer-bitwise-checks) · [性能报告](performance-report-2026-10-30.md#integer-bitwise-cost)
+本库采用与 PostgreSQL 一致的整数结果宽度，客户端可以按两、四或八字节读取。全表汇总时，按输入整数自身排序不会改变按位运算的结果。执行器可以逐行计算，并为要求去重的异或保留已见值。在全表汇总中使用其他表达式排序时，仍计算排序表达式。当时发现的两个分组排序问题已在后续版本修复。[分组排序复测](test-report.md#grouped-order-checks) · [SQL 示例](MANUAL.md#export-access) · [测试结果](test-report.md#integer-bitwise-checks) · [性能报告](performance-report-2026-10-30.md#integer-bitwise-cost)
 
 ## 2026-11-29 · SQL 如何读取字符编码
 

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 按部门汇总时检查过滤、排序和取号
+
+分组和汇总函数两项（QRY-07、FUNC-02）仍为部分实现。三种客户端读取方式下，本轮 96 项过滤和排序对照、36 项多汇总对照、36 项零行和常量错误对照均与 PostgreSQL 18.6 一致。两表连接后汇总、从分组查询写入，以及与外层行无关的排序子查询仍有差异。[测试结果](test-report.md#grouped-order-checks) · [性能报告](performance-report-2026-10-30.md#grouped-order-cost)
+
 ## 2026-11-29 · 整数权限标记和分组汇总
 
 `TYPE-02`、`FUNC-02`、`SQL-01` 仍为部分实现。这次修复了整数按位筛选、不同宽度的运算结果、分组汇总和参数类型判断。权限标记的 1,857 项表达式对照、74 项读写及参数场景、139 项汇总对照均与 PostgreSQL 18.6 一致。浮点数的特殊值、更多关键字列名以及聚合状态的合并和序列化仍需单独验证。[SQL 示例](MANUAL.md#export-access) · [测试结果](test-report.md#integer-bitwise-checks) · [性能报告](performance-report-2026-10-30.md#integer-bitwise-cost)
