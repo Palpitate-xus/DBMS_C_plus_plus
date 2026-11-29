@@ -395,7 +395,15 @@ struct QueryComparisonBinding {
 };
 
 // 二元操作符
+// Concrete network-to-character conversion fixed by SQL type resolution.
+struct NetworkCharacterCast {
+    uint16_t sourceOid = 0;
+    uint16_t targetOid = 0;
+    int32_t typeMod = -1;
+};
+
 struct BinaryOpExpr : public Expr {
+    NetworkCharacterCast networkCharacterCast;
     std::string op;        // =, <>, <, >, <=, >=, +, -, *, /, %, AND, OR, LIKE, ILIKE, IN, BETWEEN
     ExprPtr left;
     ExprPtr right;
@@ -522,6 +530,7 @@ struct FunctionCallExpr : public Expr {
 
 // CAST(expr AS type)
 struct CastExpr : public Expr {
+    NetworkCharacterCast networkCharacterCast;
     ExprPtr operand;
     std::string typeName;
     std::vector<std::string> typeMods;

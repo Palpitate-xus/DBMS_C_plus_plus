@@ -1305,6 +1305,8 @@ static bool isBitStringTypeName(const std::string& typeName) {
            lowered == "varbit";
 }
 
+static ExprValue castBoundNetworkCharacter(const ExprValue&, const NetworkCharacterCast&);
+
 static bool isInetTypeName(const std::string& typeName) {
     const std::string type = toLower(typeName);
     return type == "inet" || type == "cidr";
@@ -4106,6 +4108,8 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
     ExprValue l = eval(e->left.get(), ctx);
 
     if (op == "::") {
+        if (e->networkCharacterCast.sourceOid)
+            return castBoundNetworkCharacter(l, e->networkCharacterCast);
         // The parser's right literal carries declaration syntax, not a SQL
         // string value. Evaluating it would strip identifier quotes and turn
         // a named type ("bit", "char") into a different keyword declaration.
@@ -5838,6 +5842,28 @@ static ExprValue castToCharacter(const ExprValue& value,
     return ExprValue(resultType, std::move(converted), false);
 }
 
+// Scalar inet output may hide a full-width mask. Its SQL character cast
+// always includes the mask, including before applying a varchar/char length.
+static ExprValue networkCharacterInput(const ExprValue& value, bool cidr) {
+    NetworkAddressValue address;
+    if (!parseNetworkAddress(value.value, address, cidr))
+        throw DbError("22P02", "invalid network address in character cast");
+    return ExprValue("text", address.toString(true));
+}
+
+static ExprValue castBoundNetworkCharacter(const ExprValue& value, const NetworkCharacterCast& cast) {
+    const auto kind = cast.targetOid == 25 ? CharacterCastKind::Text :
+        cast.targetOid == 1043 ? CharacterCastKind::Varchar : CharacterCastKind::Char;
+    const char* type = kind == CharacterCastKind::Text ? "text" :
+        kind == CharacterCastKind::Varchar ? "character varying" : "character";
+    const bool limited = cast.typeMod >= 4;
+    const auto limit = limited ? static_cast<size_t>(cast.typeMod - 4) : 0;
+    ExprValue result = value.isNull ? ExprValue(type, "", true) :
+        castToCharacter(networkCharacterInput(value, cast.sourceOid == 650), {kind, limited, limit});
+    result.collation = value.collation;
+    return result;
+}
+
 static ExprValue castPgLsn(const ExprValue& value, const std::string& sourceType) {
     pg_lsn_cast_detail::validate(sourceType, "pg_lsn");
     if (value.isNull) return ExprValue("pg_lsn", "", true);
@@ -5863,6 +5889,8 @@ static ExprValue castToName(const ExprValue& value) {
 ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) const {
     if (e) {
         ExprValue v = eval(e->operand.get(), ctx);
+        if (e->networkCharacterCast.sourceOid)
+            return castBoundNetworkCharacter(v, e->networkCharacterCast);
         if (e->implicit && e->typeMods.empty()) {
             if (e->typeName == "pg_catalog.pg_lsn")
                 return castPgLsn(v, ExprHelper::canonicalResultTypeName(v.typeName));
@@ -5873,6 +5901,8 @@ ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) cons
             if (target == "character" || target == "bpchar" || target == "bit") {
                 if (target == "bit")
                     v = evalCast(nullptr,ctx,v,"bit varying");
+                else if (!v.isNull && (v.typeName == "inet" || v.typeName == "cidr"))
+                    v = networkCharacterInput(v, v.typeName == "cidr");
                 v.typeName = target;
                 return v;
             }
@@ -6619,9 +6649,30 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
     CharacterCastSpec characterSpec = parseCharacterCastSpec(target);
     if (namedFixedWithoutLength) characterSpec.hasLength = false;
     if (characterSpec.kind != CharacterCastKind::None) {
-        ExprValue result = walSource
-            ? castToCharacter(ExprValue(sourceType, pgLsnDisplayText(v.value)), characterSpec)
-            : castToCharacter(v, characterSpec);
+        std::string inputType = sourceType;
+        if (!v.typeName.empty() && v.typeName.front() == '"') {
+            const auto* column = dynamic_cast<const ColumnRefExpr*>(inputExpression);
+            const auto metadata = column && column->binding ? column->binding->typeMetadata : nullptr;
+            if (metadata && metadata->codecOid == 869) inputType = "inet";
+            else if (metadata && metadata->codecOid == 650) inputType = "cidr";
+            else if (!metadata) {
+                const auto* session = currentSession();
+                auto& engine = sqlValueEngine_ ? *sqlValueEngine_ : g_engine;
+                const auto& database = currentDB_.empty() && session ? session->currentDB : currentDB_;
+                const auto domain = engine.resolveDomainAncestry(database, v.typeName);
+                if (!domain.name.empty()) inputType = ExprHelper::canonicalResultTypeName(domain.baseType);
+            }
+        }
+        ExprValue converted;
+        const ExprValue* input = &v;
+        if (inputType == "inet" || inputType == "cidr") {
+            converted = networkCharacterInput(v, inputType == "cidr");
+            input = &converted;
+        } else if (walSource) {
+            converted = ExprValue(sourceType, pgLsnDisplayText(v.value));
+            input = &converted;
+        }
+        ExprValue result = castToCharacter(*input, characterSpec);
         result.collation = v.collation;
         return result;
     }

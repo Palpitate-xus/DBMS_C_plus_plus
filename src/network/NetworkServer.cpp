@@ -4020,11 +4020,9 @@ void validatePreparedScalarArithmetic(const ProtocolQuerySyntax& querySyntax,Ses
     parameterOids = std::move(inferred);
 }
 
-// Parse-time integer input transformation must use the same whole-query
-// binder as simple execution. This finite entry only owns actual integer
-// column/UNKNOWN literal comparisons in a single physical source SELECT.
-// Its catalog/schema probe is metadata-only: no row provider or routine runs.
-void validatePreparedIntegerInputs(const ProtocolQuerySyntax& querySyntax,Session& session,
+// Bind integer comparisons and length-qualified network-to-character casts
+// before ParseComplete. Only the real column declarations are inspected.
+void validatePreparedColumnInputs(const ProtocolQuerySyntax& querySyntax,Session& session,
                                    const std::vector<uint32_t>& parameterOids) {
     const auto& sql = querySyntax.sql();
     const auto& parsed = querySyntax.parse();
@@ -4040,20 +4038,31 @@ void validatePreparedIntegerInputs(const ProtocolQuerySyntax& querySyntax,Sessio
         return literal && !literal->preparedSubquery && literal->typeName.empty() &&
             ExprHelper::inferValuesResultType(literal->value)=="unknown";
     };
-    const auto integerColumn=[&](const Expr* value) {
-        const auto* column=dynamic_cast<const ColumnRefExpr*>(value);
-        if(!column)return false;
-        for(size_t i=0;i<physical.table.len();++i) {
-            const auto& candidate=physical.table.cols[i];
-            const auto type=ExprHelper::canonicalResultTypeName(candidate.dataType);
-            if(candidate.dataName==column->column && !candidate.isArray &&
-               (type=="smallint" || type=="integer" || type=="bigint"))return true;
+    const auto columnType = [&](const Expr* value) -> std::string {
+        const auto* column = dynamic_cast<const ColumnRefExpr*>(value);
+        if (column) for (const auto& field : physical.table.cols) {
+            if (field.dataName == column->column && !field.isArray)
+                return ExprHelper::canonicalResultTypeName(field.dataType);
         }
-        return false;
+        return {};
+    };
+    const auto integerColumn = [&](const Expr* value) {
+        const auto type = columnType(value);
+        return type == "smallint" || type == "integer" || type == "bigint";
+    };
+    const auto networkCharacterModifier = [&](const Expr* operand, const std::string& spelling) {
+        const auto input = columnType(operand);
+        if (input != "inet" && input != "cidr") return false;
+        const auto type = ExprHelper::canonicalResultTypeName(SQLParser::parseTypeSpecification(spelling).typeName);
+        return type == "text" || type == "character varying" || type == "character";
     };
     std::function<bool(const Expr*)> contains=[&](const Expr* value) {
         if(!value || value->preparedSubquery)return false;
         if(const auto* binary=dynamic_cast<const BinaryOpExpr*>(value)) {
+            if (binary->op == "::")
+                if (const auto* target = dynamic_cast<const LiteralExpr*>(binary->right.get());
+                    target && target->value.find('(') != std::string::npos &&
+                    networkCharacterModifier(binary->left.get(), target->value)) return true;
             static const std::set<std::string> comparisons={"=","<>","!=","<",">","<=",">=","IS DISTINCT FROM","IS NOT DISTINCT FROM"};
             if(comparisons.count(binary->op) &&
                ((integerColumn(binary->left.get()) && unknown(binary->right.get())) ||
@@ -4061,7 +4070,9 @@ void validatePreparedIntegerInputs(const ProtocolQuerySyntax& querySyntax,Sessio
             return contains(binary->left.get()) || (binary->op!="::" && contains(binary->right.get()));
         }
         if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(value))return contains(unary->operand.get());
-        if(const auto* cast=dynamic_cast<const CastExpr*>(value))return contains(cast->operand.get());
+        if(const auto* cast=dynamic_cast<const CastExpr*>(value))
+            return (!cast->typeMods.empty() && networkCharacterModifier(cast->operand.get(),cast->typeName)) ||
+                contains(cast->operand.get());
         if(const auto* call=dynamic_cast<const FunctionCallExpr*>(value)) {
             if(call->args.size()==3 && betweenSyntax(*call)) {
                 const bool integers=std::any_of(call->args.begin(),call->args.end(),[&](const auto& arg) {
@@ -9709,7 +9720,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         analyzePreparedOrderedAggregateOrExtremum(syntax,session,parameterTypes);
                         validatePreparedStoredSignatures(syntax,session,parameterTypes);
                         validatePreparedScalarArithmetic(syntax,session,parameterTypes);
-                        validatePreparedIntegerInputs(syntax,session,parameterTypes);
+                        validatePreparedColumnInputs(syntax,session,parameterTypes);
                         inferProtocolRowCountParameters(syntax, session, parameterTypes);
                         const auto* statement = syntax.parse().stmt.get();
                         const auto* with = dynamic_cast<const WithStmt*>(statement);

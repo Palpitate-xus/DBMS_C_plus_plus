@@ -3316,13 +3316,15 @@ ExprValue coerceEvaluatedAssignment(ExprValue value, const std::string& assignme
                                      const std::string& currentDB) {
     if (assignmentType.empty()) return value;
     const auto target=ExprHelper::canonicalResultTypeName(assignmentType);
-    if (target!="inet" && target!="cidr" && target!="oid") return value;
+    const bool character = target == "text" || target == "character varying" || target == "character";
+    if (!character && target!="inet" && target!="cidr" && target!="oid") return value;
     const auto source=ExprHelper::canonicalResultTypeName(value.typeName);
     if (source==target || (target!="oid" && source!="inet" && source!="cidr")) return value;
     ExprEvaluator evaluator;
     evaluator.setCurrentDB(currentDB);
     CastExpr cast;
-    cast.typeName=target;
+    // The destination column enforces its own assignment length after formatting.
+    cast.typeName=character ? "pg_catalog.text" : target;
     auto parameter=std::make_unique<ParameterExpr>();
     parameter->slot=0; parameter->declaredType=source;
     cast.operand=std::move(parameter);
@@ -3812,8 +3814,9 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                     throw DbError("XX000", "INSERT SELECT lost its structured row width");
                 SqlRow values;
                 for (size_t i = 0; i < cells.size(); ++i) {
-                    if (!targets[i]->isArray && targets[i]->dataType == "oid")
-                        cells[i] = coerceEvaluatedAssignment(std::move(cells[i]), "oid", s.currentDB);
+                    if (!targets[i]->isArray && (targets[i]->dataType == "oid" ||
+                        cells[i].typeName == "inet" || cells[i].typeName == "cidr"))
+                        cells[i] = coerceEvaluatedAssignment(std::move(cells[i]), targets[i]->dataType, s.currentDB);
                     if (cells[i].isNull) values[columns[i]] = std::nullopt;
                     else {
                         auto text = targets[i]->isArray && !targets[i]->domainName.empty()

@@ -407,7 +407,8 @@ public:
         const bool mac=(source=="macaddr" || source=="macaddr8") &&
                        (target=="macaddr" || target=="macaddr8");
         const bool network=(source=="inet" || source=="cidr") &&
-                           (target=="inet" || target=="cidr");
+                           (target=="inet" || target=="cidr" || target=="text" ||
+                            target=="varchar" || target=="bpchar");
         const bool oid = target == "oid" && source != "unknown" &&
                          common_type_detail::implicit(source, target);
         return source!=target && (mac || network || oid);
@@ -772,6 +773,29 @@ public:
         const auto value=pure.eval(literal,RowContext{});
         if(!value.isNull && std::find(type.labels.begin(),type.labels.end(),value.value)==type.labels.end())
             throw DbError("22P02","invalid input value for enum "+type.typeName+": "+value.value);
+    }
+    NetworkCharacterCast networkCharacterCast(const Expr* cast, const Expr* input,
+                                               const std::string& spelling) const {
+        const auto target = expressionTypeOid(cast);
+        if (target != 25 && target != 1042 && target != 1043) return {};
+        auto source = expressionTypeOid(input);
+        if (const auto* column = dynamic_cast<const ColumnRefExpr*>(input)) {
+            if (column->binding && column->binding->typeMetadata)
+                source = column->binding->typeMetadata->codecOid;
+        } else if (const auto declaration = valueTypeMetadata.find(input);
+                   declaration != valueTypeMetadata.end() && declaration->second) {
+            source = declaration->second->codecOid;
+        }
+        if (source != 869 && source != 650) return {};
+        const auto typmod = valueTypeModifiers.at(cast);
+        const auto modifiers = SQLParser::parseTypeSpecification(spelling).typeMods;
+        if (!modifiers.empty()) {
+            if (target == 25) throw DbError("42601", "type modifier is not allowed for type text");
+            if (modifiers.size() != 1) throw DbError("22023", "invalid character type modifier");
+            if (typmod <= 4 || typmod > 10485760 + 4)
+                throw DbError("22023", "character length must be between 1 and 10485760");
+        }
+        return {static_cast<uint16_t>(source), static_cast<uint16_t>(target), typmod};
     }
     void bindEnumCast(const Expr* expression,const Expr* input,const std::string& inputType,const std::string& spelling) {
         if(const auto type=enumType(spelling,expression)) {
@@ -1158,6 +1182,7 @@ public:
                 network_input_detail::validateUnknownInput(cast->operand.get(),cast->typeName);
             }
             validateDeclaredInput(cast, cast->typeName, type);
+            cast->networkCharacterCast = networkCharacterCast(cast, cast->operand.get(), declaration);
             bindEnumCast(cast,cast->operand.get(),input,cast->typeName);
             if(const auto geometry=geometric_input_detail::builtinType(cast->typeName);!geometry.empty())
                 return geometry;
@@ -1229,6 +1254,7 @@ public:
                     network_input_detail::validateUnknownInput(binary->left.get(),type->value);
                 }
                 validateDeclaredInput(binary, type->value, castType);
+                binary->networkCharacterCast = networkCharacterCast(binary, binary->left.get(), type->value);
                 bindEnumCast(binary,binary->left.get(),left,type->value);
                 if(const auto geometry=geometric_input_detail::builtinType(type->value);!geometry.empty())
                     return geometry;

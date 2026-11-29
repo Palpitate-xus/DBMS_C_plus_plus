@@ -40,6 +40,7 @@ inline ExprPtr cloneSyntaxExpression(const Expr* source) {
         target->operand = copy(node->operand); result = std::move(target);
     } else if (const auto* node = dynamic_cast<const BinaryOpExpr*>(source)) {
         auto target = std::make_unique<BinaryOpExpr>(); target->op = node->op;
+        target->networkCharacterCast = node->networkCharacterCast;
         target->arrayConcat = node->arrayConcat;
         target->comparison = node->comparison;
         target->rowComparison = node->rowComparison;
@@ -53,6 +54,7 @@ inline ExprPtr cloneSyntaxExpression(const Expr* source) {
     } else if (const auto* node = dynamic_cast<const CastExpr*>(source)) {
         auto target = std::make_unique<CastExpr>(); target->typeName = node->typeName;
         target->implicit = node->implicit;
+        target->networkCharacterCast = node->networkCharacterCast;
         target->typeMods = node->typeMods; target->operand = copy(node->operand); result = std::move(target);
     } else if (const auto* node = dynamic_cast<const CaseExpr*>(source)) {
         auto target = std::make_unique<CaseExpr>();

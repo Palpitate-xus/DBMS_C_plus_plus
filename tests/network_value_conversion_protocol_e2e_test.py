@@ -191,6 +191,62 @@ def main():
                        [],state="22P02")
             expect("EXCLUDED complete stored rows",f"SELECT id,v,h FROM {table} ORDER BY id",
                    [["1",None,initial],["2",canonical,incoming]],[23,650,869])
+        addresses = "network_output_" + uuid.uuid4().hex[:10]
+        expect("address column setup", f"CREATE TEMP TABLE {addresses}(id integer PRIMARY KEY,h inet,n cidr)", [])
+        expect("stored output values", f"INSERT INTO {addresses} VALUES (1,'192.0.2.7','192.0.2.0/24'),"
+               "(2,'::1','::1'),(3,NULL,NULL)", [])
+        expect("ordinary and explicit text output",
+               f"SELECT h,h::text,n,n::text FROM {addresses} ORDER BY id",
+               [["192.0.2.7","192.0.2.7/32","192.0.2.0/24","192.0.2.0/24"],
+                ["::1","::1/128","::1/128","::1/128"],[None,None,None,None]], [869,25,650,25])
+        expect("length applies to the address including its mask",
+               f"SELECT h::varchar(11),CAST(h AS char(10)) FROM {addresses} ORDER BY id",
+               [["192.0.2.7/3","192.0.2.7/"],["::1/128","::1/128   "],[None,None]], [1043,1042])
+        expect("qualified target and a comparison using the full address",
+               f"SELECT h::pg_catalog.text,h::text = '192.0.2.7/32' FROM {addresses} ORDER BY id",
+               [["192.0.2.7/32","t"],["::1/128","f"],[None,None]], [25,16])
+        exported = "exported_" + uuid.uuid4().hex[:10]
+        expect("character destinations", f"CREATE TEMP TABLE {exported}(id integer,t text,v varchar(50),c char(12))", [])
+        expect("assign network columns", f"INSERT INTO {exported} SELECT id,h,n,h FROM {addresses}", [])
+        expect("persisted network text", f"SELECT t,v,c FROM {exported} ORDER BY id",
+               [["192.0.2.7/32","192.0.2.0/24","192.0.2.7/32"],["::1/128","::1/128","::1/128     "],
+                [None,None,None]], [25,1043,1042])
+        expect("update a character column", f"UPDATE {exported} SET t='::1'::inet WHERE id=1 RETURNING t",
+               [["::1/128"]], [25])
+        expect("oversized address assignment fails", f"UPDATE {exported} SET c='2001:db8::1234'::inet WHERE id=1",
+               [], state="22001")
+        expect("rejected update preserves the old value", f"SELECT c FROM {exported} WHERE id=1",
+               [["192.0.2.7/32"]], [1042])
+        for declaration,state in (("varchar(0)","22023"),("text(3)","42601")):
+            sql = f"SELECT CAST(h AS {declaration}) FROM {addresses} WHERE false"
+            sock.sendall(client.typed(b"P",b"bad_network_cast\0"+sql.encode()+b"\0\0\0")+client.typed(b"S"))
+            frames = client.read_until_ready(sock)
+            check(("invalid network cast at Parse",declaration),[k for k,_ in frames] == [b"E",b"Z"] and
+                  client.diagnostic_fields(frames[0][1]).get(b"C") == state.encode() and frames[-1] == (b"Z",b"I"),frames)
+        for address in ("192.0.2.7","2001:db8::1","192.0.2.7/24",None):
+            ip = None if address is None else ipaddress.ip_interface(address)
+            for binary_input in (False,True):
+                if ip is None:
+                    payload = None
+                elif binary_input:
+                    raw = ip.ip.packed
+                    payload = bytes([2 if ip.version == 4 else 3, ip.network.prefixlen, 0, len(raw)]) + raw
+                else:
+                    payload = address.encode()
+                parse = b"\0SELECT $1::text AS v\0" + struct.pack("!HI", 1, 869)
+                for binary_output in (False,True):
+                    bind = b"\0\0" + struct.pack("!HHHi", 1, int(binary_input), 1, -1 if payload is None else len(payload))
+                    bind += (payload or b"") + struct.pack("!HH", 1, int(binary_output))
+                    sock.sendall(client.typed(b"P",parse) + client.typed(b"B",bind) +
+                                 client.typed(b"D",b"P\0") + client.typed(b"E",b"\0"+struct.pack("!I",0)) + client.typed(b"S"))
+                    frames = client.read_until_ready(sock)
+                    fields = client.row_description_fields(frames) if any(k == b"T" for k,_ in frames) else []
+                    expected = None if ip is None else str(ip).encode()
+                    check(("address parameter as text",address,binary_input,binary_output),
+                          [k for k,_ in frames] == [b"1",b"2",b"T",b"D",b"C",b"Z"] and
+                          fields == [(b"v",0,0,25,-1,-1,int(binary_output))] and
+                          client.data_row_values(frames) == [[expected]] and
+                          frames[-2:] == [(b"C",b"SELECT 1\0"),(b"Z",b"I")], (fields,frames))
         print("NETWORK_CONVERSION_COMPLETE",checks,"FAILURES",len(failures),flush=True)
         assert not failures,failures
     finally:
