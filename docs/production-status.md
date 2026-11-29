@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 保存后可以立即读回最小的整数
+
+写入最小的 `bigint` 后，`INSERT RETURNING` 会返回完整数字。用二进制参数写入时也已核对返回值和 NULL。数据库可以直接比较整数编号是否重复。[测试结果](test-report.md#signed-integer-unique-tests) · [性能报告](performance-report-2026-10-30.md#signed-integer-unique-cost)
+
 ## 2026-11-29 · 重启后，等着使用同一个编号的写入可以继续
 
 服务器重启后，应用可以确认或撤销原来留下的待确认改动。等同一个编号的应用收到结果后继续执行。已核对保留同一连接较早的写入，以及同表两笔待确认改动分别结束。[恢复与并发测试](test-report.md#prepared-waiting-writers-tests) · [性能报告](performance-report-2026-10-30.md#prepared-waiting-writers-cost)

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 检查整数是否重复和返回整数最值
+
+普通表检查单列有符号整数是否唯一时，可直接比较已经存储的整数。读回刚保存的最小 `bigint` 时，按实际的空值标记解释该值。相关 `DML-01`、`CONS-01`、`TYPE-01` 保持部分实现。[测试与恢复](test-report.md#signed-integer-unique-tests) · [写入耗时](performance-report-2026-10-30.md#signed-integer-unique-cost)
+
 ## 2026-11-29 · 有等待连接时结束普通预备事务
 
 `TXN-05` 保持部分实现。常规服务器的普通表上，等待立即唯一编号的 INSERT 会在等待期间释放该语句的表意向锁，同时保留数据库的表结构保护。两笔兼容的预备事务可以占用同一张表，重启后可分别决定提交或回滚。专用索引的整文件交接、不同存储引擎的缓存交接、并发发出最终决定及分区写入仍需继续核对。[恢复和并发用例](test-report.md#prepared-waiting-writers-tests) · [性能对照](performance-report-2026-10-30.md#prepared-waiting-writers-cost)

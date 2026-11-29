@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 直接比较已经存储的整数
+
+PostgreSQL 18.6 的 B 树直接比较 `bigint` 值。SQLite 3.51.0 对满足行布局条件的整数键走专门的比较函数。DuckDB 1.4 通过 ART 索引检查唯一性。本库在受测的单列有符号整数唯一约束上直接比较页中的数值。[PostgreSQL 比较函数](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtcompare.c) · [SQLite 比较函数](https://github.com/sqlite/sqlite/blob/version-3.51.0/src/vdbeaux.c) · [DuckDB 索引](https://duckdb.org/docs/1.4/sql/indexes) · [本库测试](test-report.md#signed-integer-unique-tests)
+
 ## 2026-11-29 · 完成预备事务后唤醒正在写入的连接
 
 PostgreSQL 18.6 记录最终决定、发布事务状态，再释放该预备事务持有的锁。本库的普通非分区表在受测的立即唯一键上支持等待时结束预备事务，并保留其他连接已经写入的记录。跨进程的存储缓存交接与专用索引仍需单独测试。[PostgreSQL 18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/twophase.c) · [本库验证](test-report.md#prepared-waiting-writers-tests)

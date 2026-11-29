@@ -2,6 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="signed-integer-unique-tests"></a>
+## 2026-11-29 · 写入整数最值、空值和重复编号
+
+正式构建 `a83ea858` 与 PostgreSQL 18.6 对照了 `smallint`、`integer`、`bigint` 的最小值、最大值、NULL 和带前导零的等价写法。覆盖不同列布局、同表多个 NULL、插入及更新重复编号、编号重新使用、存储的生成列和二进制输入输出。旧版在写入 `-9223372036854775808` 后用 `RETURNING` 立即读取时会返回空字符串。新版按行记录中的空值标记读取该列，文本和二进制结果都正确。[常规协议回归](../tests/unique_update_batch_protocol_e2e_test.py) · [插入耗时](performance-report-2026-10-30.md#signed-integer-unique-cost)
+
+另用 `0ae28dfe` 创建数据目录，再由新版打开，删除旧行并重新使用最小的 `bigint`。未提交时强制结束进程，重启读到原来的记录。提交后强制结束，再启动时读到新记录和存储的最小值。全套 PostgreSQL 协议入口和相邻约束测试同时通过。
+
 <a id="prepared-waiting-writers-tests"></a>
 ## 2026-11-29 · 编号仍有连接等待时可以结束预备事务
 
