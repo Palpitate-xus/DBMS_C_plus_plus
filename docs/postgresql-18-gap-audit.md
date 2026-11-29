@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 补齐普通表可延迟唯一约束的语句检查
+
+普通表的单列和多列 `UNIQUE` 可以设置为语句结束或提交时检查。已验证检查前的编号交换、真正的重复值、回滚、预备事务恢复和同编号并发写入。唯一约束（CONS-01）仍为部分实现。一笔事务删除记录或更换编号后尚未提交时，另一笔事务试图复用旧编号，PostgreSQL 18.6 等待原事务，本库立即报重复。可延迟主键、分区唯一性和 `NULLS NOT DISTINCT` 仍需单独核对。[协议、并发和恢复测试](test-report.md#deferrable-unique-statements) · [性能对照](performance-report-2026-10-30.md#deferrable-unique-cost)
+
 ## 2026-11-29 · 合并同一外键的旧键检查
 
 普通表连续改动同一外键的多个被引用键时，提交、预备事务及切回立即检查可以共享扫描。外键（CONS-02）仍为部分实现。分区表、按索引定位子表引用及其余外键动作还需核对。[测试报告](test-report.md#deferred-parent-batch-tests) · [性能报告](performance-report-2026-10-30.md#deferred-parent-batch-cost)
@@ -3061,7 +3065,7 @@ revalidation、其它sets、WALrewrite/PITR及所有剩余273内容继续。总�
 ## 9. 约束和数据完整性
 
 - [ ] **CONS-01** primary key/unique 支持完整多列、NULLS NOT DISTINCT、deferrable、partitioned table 和 concurrent conflict 语义。
-  - 已复现可延迟唯一约束的语句结束检查差距。对编号为 1 和 2 的两行执行 `UPDATE t SET k = 3 - k`，当约束是 `UNIQUE (k) DEFERRABLE INITIALLY IMMEDIATE` 时，PostgreSQL 18.6 允许交换，本库 `145b0277` 返回 `23505` 并保留原值。普通唯一约束在两端均拒绝这条语句。
+  - 修复前已复现可延迟唯一约束的语句结束检查差距。对编号为 1 和 2 的两行执行 `UPDATE t SET k = 3 - k`，当约束是 `UNIQUE (k) DEFERRABLE INITIALLY IMMEDIATE` 时，PostgreSQL 18.6 允许交换，本库 `145b0277` 返回 `23505` 并保留原值。普通唯一约束在两端均拒绝这条语句。
   - 显式执行 `SET CONSTRAINTS ALL IMMEDIATE` 后，带 `RETURNING` 的交换语句也复现同一差距。把两行改成相同编号时，两端都报错且不返回数据行。[PostgreSQL 唯一约束检查](https://www.postgresql.org/docs/18/index-unique-checks.html)
 - [ ] **CONS-02** foreign key 支持多列、MATCH FULL/PARTIAL、deferrable、循环 FK、partitioned table、各种 action 与并发 snapshot/locking 规则。
 - [ ] **CONS-03** CHECK 支持 immutable dependency、NOT VALID/VALIDATE、domain/table 语义和 partition constraint 证明。

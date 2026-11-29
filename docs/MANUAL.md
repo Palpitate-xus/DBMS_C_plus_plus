@@ -3347,6 +3347,24 @@ CREATE TABLE orders (
 );
 ```
 
+<a id="swap-work-order-codes"></a>
+### 对调两张工单的编号
+
+用 `DEFERRABLE INITIALLY IMMEDIATE` 让数据库在语句结束时检查编号是否重复。下面一条 `UPDATE` 就能对调编号 1 和 2。
+
+```sql
+CREATE TABLE work_orders (
+    id int PRIMARY KEY,
+    code int,
+    CONSTRAINT work_order_code UNIQUE (code) DEFERRABLE INITIALLY IMMEDIATE
+);
+INSERT INTO work_orders VALUES (1, 1), (2, 2);
+UPDATE work_orders SET code = 3 - code WHERE code IN (1, 2);
+SELECT id, code FROM work_orders ORDER BY id;
+```
+
+查询返回 `(1, 2)` 和 `(2, 1)`。如果语句结束时仍有重复编号，数据库会报错并撤销这次修改。需要用多条语句换编号时，可以在事务中先执行 `SET CONSTRAINTS work_order_code DEFERRED`，把检查推迟到提交时。[测试范围](test-report.md#deferrable-unique-statements)
+
 ### 把查询结果收进数组
 
 用 `ARRAY(SELECT ...)` 把子查询的一列收进数组。用子查询里的 `ORDER BY` 指定元素顺序。

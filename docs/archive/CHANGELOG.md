@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 可以一起改配送区编号和使用它的订单
+
+把检查设为保存时进行，就能先改配送区编号，再改订单。如果保存时还有订单用了旧编号，这次修改会全部撤销。
+
+[SQL 示例](../MANUAL.md#change-delivery-zone-code) · [测试结果](../test-report.md#deferred-parent-keys) · [性能报告](../performance-report-2026-10-30.md#deferred-parent-keys-cost)
+
 ## 2026-11-29 · 改公式后，订单里的商品编号仍要有效
 
 如果修改商品编号的公式，数据库会检查算出的编号是否存在于商品表中。编号找不到时会报错，并保留原来的公式和数据。

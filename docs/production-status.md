@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 一条语句可以交换两个唯一编号
+
+编号必须唯一时，可把检查安排在语句结束。这样可以一次交换多条记录的编号。如果交换后仍有重复，数据库撤销这次修改。同一约束下修改多行可以合用一次检查。[协议、并发和恢复测试](test-report.md#deferrable-unique-statements) · [性能对照](performance-report-2026-10-30.md#deferrable-unique-cost)
+
 ## 2026-11-29 · 一次核对多个旧编号
 
 连续改变同一普通外键引用的多个编号后，数据库可以合并检查。若还有记录引用已经消失的编号，提交会撤销整笔修改。对原先未验证的约束，检查限于这次改动的旧编号。[测试报告](test-report.md#deferred-parent-batch-tests) · [性能报告](performance-report-2026-10-30.md#deferred-parent-batch-cost)

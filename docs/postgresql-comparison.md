@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 唯一编号什么时候检查
+
+PostgreSQL 18.6 写入可延迟的唯一索引时标记潜在重复，语句结束、提交或切换约束模式时复查。SQLite 3.51.1 的两行普通唯一编号交换触发唯一冲突，语句回滚。DuckDB 的文档列出分块重写索引列时可能过早遇到重复编号的情况。[PostgreSQL 检查时机](https://www.postgresql.org/docs/18/sql-set-constraints.html) · [PostgreSQL 复查实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/constraint.c#L23) · [SQLite 冲突处理](https://www.sqlite.org/lang_conflict.html) · [DuckDB 分块更新](https://duckdb.org/docs/lts/sql/indexes#constraint-checking-in-update-statements)
+
+本库会在对应的语句或事务结束时，根据记录的最终版本成组核对单列和多列唯一约束。普通唯一编号仍逐行检查，读取扫到的记录时直接利用该行的空值标记。[协议、并发和恢复测试](test-report.md#deferrable-unique-statements) · [性能对照](performance-report-2026-10-30.md#deferrable-unique-cost)
+
 ## 2026-11-29 · 核对同一次修改涉及的多个旧编号
 
 PostgreSQL 18.6 在事务结束前执行排队的检查。`NO ACTION` 先查旧键是否有新的父记录继续提供，再查子表是否仍引用旧键。SQLite 在父行变化时匹配子行并调整待处理的违约计数。DuckDB 为外键建立 ART 索引，供写入时检查。[PostgreSQL 排队检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L4945) · [PostgreSQL 外键查询](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L687) · [SQLite 外键实现](https://github.com/sqlite/sqlite/blob/master/src/fkey.c#L627) · [DuckDB 索引](https://duckdb.org/docs/current/guides/performance/indexing)
