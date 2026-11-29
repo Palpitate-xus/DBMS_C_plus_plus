@@ -63026,6 +63026,16 @@ DBStatus StorageEngine::commitTransaction() {
     return DBStatus::OK;
 }
 
+template<class Transaction>
+static bool canDeferRollbackHeapSync(const StorageEngine& engine, const Transaction& transaction) {
+    // Backends in the managed server share the same heap buffers. The full
+    // rollback syncs those buffers before publishing ABORT, so each undo
+    // only needs to protect the changed page with WAL before marking it dirty.
+    return &engine == &::g_engine && !dataDirectory().empty() &&
+        transaction.rollbackRunning && transaction.ddlUndoActions.empty() &&
+        !transaction.transactionBackupDirty && !transaction.truncateUndo;
+}
+
 bool StorageEngine::undoVersionedUpdate(const TxnLogEntry& entry) {
     if (entry.op != TxnLogEntry::Op::Update ||
         entry.previousRowIdx < 0 || entry.rowIdx < 0 ||
@@ -63039,6 +63049,8 @@ bool StorageEngine::undoVersionedUpdate(const TxnLogEntry& entry) {
     PageAllocator* pa = getPageAllocator(dbname, tablename);
     const TableSchema tbl = getTableSchema(dbname, tablename);
     if (!pa || !usesHeapTupleHeader(tbl.formatVersion)) return false;
+    const bool deferHeapSync = !tbl.isUnlogged &&
+        canDeferRollbackHeapSync(*this, transactionContext());
 
     // Capture both physical images before changing the heap. UPDATE records
     // keep NEW as well as OLD so index repair remains possible when the NEW
@@ -63258,11 +63270,11 @@ bool StorageEngine::undoVersionedUpdate(const TxnLogEntry& entry) {
         getFSM(dbname, tablename)->setFreePercent(
             pageId, static_cast<uint8_t>(freePercent));
         getVM(dbname, tablename)->setAllVisible(pageId, false);
-        return pa->flush();
+        return deferHeapSync || pa->flush();
     };
 
     if (previousPageId == currentPageId) {
-        // Publish one WAL image and one heap write for both tuple changes.
+        // Record both tuple changes in one WAL page image.
         heapOk = undoPage(previousPageId, true, true);
     } else {
         const bool previousRestored = undoPage(previousPageId, true, false);
@@ -63413,6 +63425,7 @@ DBStatus StorageEngine::rollbackTransaction() {
     const bool databaseWideUndo =
         rollbackContext.transactionBackupDirty ||
         !rollbackContext.ddlUndoActions.empty();
+    const bool deferHeapSync = canDeferRollbackHeapSync(*this, rollbackContext);
     for (const auto& entry : rollbackContext.txnLog) {
         rollbackContext.specializedIndexTables.insert(entry.tableName);
     }
@@ -63668,7 +63681,7 @@ DBStatus StorageEngine::rollbackTransaction() {
                                     transactionContext().txnDB,
                                     it->tableName)->setAllVisible(
                                         pageId, false);
-                                if (!pa->flush()) rowUndoOk = false;
+                                if ((!deferHeapSync || tbl.isUnlogged) && !pa->flush()) rowUndoOk = false;
                             }
                         }
                     }

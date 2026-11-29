@@ -255,6 +255,28 @@ def check_ignore_arbiter_recovery(client, runner, server):
     check(read_pair, "SELECT 2", (("1", "11"), ("2", "20")))
 
 
+    check("CREATE TABLE oc_rollback_batch(id int PRIMARY KEY,k int UNIQUE,n int,pad text)", "CREATE TABLE")
+    check("INSERT INTO oc_rollback_batch SELECT i,i,i,repeat('a',900) FROM generate_series(1,28) g(i)",
+          "INSERT 0 28")
+    check("CREATE INDEX oc_rollback_range ON oc_rollback_batch USING brin(n) WITH(pages_per_range=1)",
+          "CREATE INDEX")
+    check("CHECKPOINT", "CHECKPOINT")
+    for prepared in (False, True):
+        check("BEGIN", "BEGIN", ready=b"T")
+        check("UPDATE oc_rollback_batch SET k=k+100,n=n+100,pad=repeat('b',901)", "UPDATE 28", ready=b"T")
+        check("INSERT INTO oc_rollback_batch VALUES(50,50,50,'undo')", "INSERT 0 1", ready=b"T")
+        if prepared:
+            check("PREPARE TRANSACTION 'oc_rollback_batch'", "PREPARE TRANSACTION")
+            check("ROLLBACK PREPARED 'oc_rollback_batch'", "ROLLBACK PREPARED")
+        else:
+            check("ROLLBACK", "ROLLBACK")
+        check = restart()
+        check("SELECT count(*),sum(k) FROM oc_rollback_batch", "SELECT 1", (("28", "406"),))
+        check("SELECT id,k,length(pad) FROM oc_rollback_batch WHERE n>=27 ORDER BY id", "SELECT 2",
+              (("27", "27", "900"), ("28", "28", "900")))
+        check("INSERT INTO oc_rollback_batch VALUES(100,1,100,'duplicate')", state="23505")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
