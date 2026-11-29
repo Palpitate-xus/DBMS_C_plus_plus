@@ -17,7 +17,7 @@ def check(client, sock):
         wire.command("ROLLBACK TO expected_error", "ROLLBACK", b"T")
         command("RELEASE expected_error", "RELEASE")
 
-    def rows(sql, fields, expected):
+    def rows(sql, fields, expected, state=b"T"):
         for fmt in (None, 0, 1):
             if fmt is None:
                 messages = wire.send_statements(sql)
@@ -29,7 +29,7 @@ def check(client, sock):
             encoded = [[v.to_bytes(4, 'big', signed=True) if oid == 23 and fmt == 1 else str(v).encode()
                         for (_, oid), v in zip(fields, row)] for row in expected]
             assert client.data_row_values(messages) == encoded, (sql, messages)
-            assert messages[-2:] == [(b"C", f"SELECT {len(expected)}\0".encode()), (b"Z", b"T")]
+            assert messages[-2:] == [(b"C", f"SELECT {len(expected)}\0".encode()), (b"Z", state)]
 
     command("CREATE DOMAIN gen_test_hours AS integer", "CREATE DOMAIN")
     command("CREATE TABLE gen_test_hours_log (id int, hours int, "
@@ -150,6 +150,36 @@ def check(client, sock):
          "ORDER BY attnum", [('col', 25), ('kind', 25)],
          [('on_read', 'v'), ('saved', '')])
     wire.command("ROLLBACK", "ROLLBACK")
+
+    wire.command("CREATE TABLE gen_test_autocommit (id int PRIMARY KEY, hours int DEFAULT 2, "
+                 "on_read int GENERATED ALWAYS AS (hours*2) NOT NULL, "
+                 "saved int GENERATED ALWAYS AS (hours*3) STORED)", "CREATE TABLE")
+    try:
+        wire.command("INSERT INTO gen_test_autocommit(id) VALUES (1)", "INSERT 0 1")
+        wire.command("ANALYZE gen_test_autocommit", "ANALYZE")
+        wire.query("ALTER TABLE gen_test_autocommit ALTER on_read SET EXPRESSION AS "
+                   "(CASE WHEN hours=2 THEN NULL ELSE hours END)", tag=None, state="23502")
+        rows("SELECT on_read,saved FROM gen_test_autocommit WHERE id=1",
+             [('on_read', 23), ('saved', 23)], [(4, 6)], b"I")
+        wire.command("ALTER TABLE gen_test_autocommit ALTER on_read SET EXPRESSION AS (hours*60)",
+                     "ALTER TABLE")
+        wire.command("ALTER TABLE gen_test_autocommit ALTER saved DROP EXPRESSION", "ALTER TABLE")
+        rows("SELECT on_read,saved FROM gen_test_autocommit WHERE id=1",
+             [('on_read', 23), ('saved', 23)], [(120, 6)], b"I")
+        rows("SELECT attname::text AS col FROM pg_stats WHERE schemaname='public' "
+             "AND tablename='gen_test_autocommit' ORDER BY col",
+             [('col', 25)], [('hours',), ('id',), ('saved',)], b"I")
+        extended = Wire(client, sock, extended=True)
+        extended.command("ALTER TABLE gen_test_autocommit ALTER hours SET DEFAULT 5", "ALTER TABLE")
+        wire.command("INSERT INTO gen_test_autocommit(id,saved) VALUES(2,17)", "INSERT 0 1")
+        wire.command("ALTER TABLE gen_test_autocommit ALTER hours DROP DEFAULT", "ALTER TABLE")
+        wire.query("INSERT INTO gen_test_autocommit(id,saved) VALUES(3,18)", tag=None, state="23502")
+        rows("SELECT id,hours,on_read,saved FROM gen_test_autocommit ORDER BY id",
+             [('id', 23), ('hours', 23), ('on_read', 23), ('saved', 23)], [(1, 2, 120, 6), (2, 5, 300, 17)], b"I")
+        rows("SELECT attname::text AS col FROM pg_attribute WHERE attrelid='gen_test_autocommit'::regclass "
+             "AND attnum>0 AND atthasdef ORDER BY col", [('col', 25)], [('on_read',)], b"I")
+    finally:
+        wire.command("DROP TABLE gen_test_autocommit", "DROP TABLE")
 
 
 def main():

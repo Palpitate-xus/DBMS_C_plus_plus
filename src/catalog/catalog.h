@@ -264,11 +264,11 @@ public:
     // Synchronization of an unchanged stored expression may retain its OID.
     Oid storeAttrdef(const PgAttrdefRow& row,
                     const std::vector<std::pair<Oid, Oid>>& references,
-                    bool replaceIdentity = true);
+                    bool replaceIdentity = true, bool deferOidWrites = false);
     std::optional<PgAttrdefRow> getAttrdef(Oid oid) const;
     std::optional<PgAttrdefRow> getAttrdefForColumn(Oid relation, int16_t column) const;
     std::vector<PgAttrdefRow> findAttrdefs(Oid relation) const;
-    bool dropAttrdef(Oid oid);
+    bool dropAttrdef(Oid oid, bool deferOidWrites = false);
 
     // Foreign key definitions and flags live in the owning table. This
     // catalog gives each definition a durable identity across renames.
@@ -312,6 +312,8 @@ public:
     bool persistDescriptions();
     bool persistViewRelations(bool changedDependencies);
     bool persistViewAttributes();
+    bool hasCompleteColumnDefinitionCatalog() const;
+    bool persistColumnDefinitions();
     void loadAll();
     enum class PublicationState { Current, CleanPeerChange, Conflict };
     // Pure serialized-model/generation check. This does not reload rows or
@@ -468,7 +470,7 @@ private:
 
     // 辅助函数
     std::string catalogFilePath(const std::string& tablename) const;
-    enum class WriteScope { All, Namespaces, Descriptions, Relations, RelationsAndDependencies, Attributes };
+    enum class WriteScope { All, Namespaces, Descriptions, Relations, RelationsAndDependencies, Attributes, ColumnDefinitions };
     CatalogImageSet serializeAllLocked(WriteScope scope = WriteScope::All) const;
     PersistResult persistAllImpl(bool reloadInPlace, WriteScope scope = WriteScope::All);
     void loadAllLocked();
@@ -489,7 +491,7 @@ private:
     const PgAuthIdRow*    findAuthIdUnlocked(Oid oid) const;
 
     std::vector<PgDependRow> findDependsUnlocked(Oid classid, Oid objid, int32_t objsubid = 0) const;
-    bool dropAttrdefUnlocked(Oid oid);
+    bool dropAttrdefUnlocked(Oid oid, bool deferOidWrites = false);
     void ensurePrimaryKeyIdentityUnlocked(Oid relation, Oid index);
     std::vector<PgDependRow> findRefsUnlocked(Oid refclassid, Oid refobjid, int32_t refobjsubid = 0) const;
     std::vector<PgDependRow> findAllDependentsUnlocked(Oid refclassid, Oid refobjid) const;

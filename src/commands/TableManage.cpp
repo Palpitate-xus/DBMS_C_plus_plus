@@ -2177,18 +2177,22 @@ constexpr const char* kCreateUndoCleanup = ".create_table_undo.cleanup";
 constexpr const char* kCreateUndoCleanupMember = "cleanup";
 constexpr const char* kCommentUndoMember = "annotations";
 constexpr const char* kViewUndoMember = "view_change";
+constexpr const char* kColumnUndoMember = "column_change";
 constexpr const char* kCommentsPath = ".comments";
 constexpr const char* kDescriptionPath = "pg_catalog/pg_description.cat";
 constexpr const char* kClassPath = "pg_catalog/pg_class.cat";
 constexpr const char* kAttributePath = "pg_catalog/pg_attribute.cat";
 constexpr const char* kDependPath = "pg_catalog/pg_depend.cat";
+constexpr const char* kAttrdefPath = "pg_catalog/pg_attrdef.cat";
+constexpr const char* kReusableOidPath = "pg_catalog/.oid_counter.free";
+constexpr const char* kAnalyzedStatisticsPath = ".analyzed_statistics";
 constexpr size_t kCreateUndoImageLimit = 256 * 1024 * 1024;
 // Keep allocator counters out of the undo image. They must never move
 // backwards after recovery even if the objects using those IDs disappear.
 const std::array<const char*, 12> kCreateUndoCatalogPaths = {
     "tlist.lst", ".inherits", kCommentsPath, ".exclusions", ".permissions",
     ".grant_chain", kClassPath, kAttributePath,
-    "pg_catalog/pg_attrdef.cat", kDependPath, "pg_catalog/pg_constraint.cat",
+    kAttrdefPath, kDependPath, "pg_catalog/pg_constraint.cat",
     kDescriptionPath};
 constexpr std::array<const char*, 2> kCommentUndoPaths = {kCommentsPath, kDescriptionPath};
 constexpr size_t kCreateUndoV2PathCount = 10;
@@ -2314,17 +2318,16 @@ bool viewUndoDirectories(const std::filesystem::path& database) {
     return true;
 }
 
-struct ViewUndoFile {
+struct MetadataUndoFile {
     std::optional<std::string> bytes;
     mode_t mode;
 };
-using ViewUndoFiles = std::map<std::string, ViewUndoFile>;
+using MetadataUndoFiles = std::map<std::string, MetadataUndoFile>;
 
-bool decodeViewUndo(const std::string& image, const std::string& binding, ViewUndoFiles& files) {
+template<class ValidatePath>
+bool decodeNamedUndo(const std::string& image, ValidatePath validPath, MetadataUndoFiles& files) {
     constexpr size_t digest = create_table_undo::digestBytes;
-    const bool columnRename = image.compare(0, 69, "CTUV2" + binding) == 0;
-    if (image.size() <= 69 + digest || (!columnRename && image.compare(0, 69, "CTUV1" + binding) != 0))
-        return false;
+    if (image.size() <= 69 + digest) return false;
     const auto payload = image.substr(0, image.size() - digest);
     if (SHA256::hash(payload) != image.substr(payload.size())) return false;
     size_t offset = 69;
@@ -2335,7 +2338,7 @@ bool decodeViewUndo(const std::string& image, const std::string& binding, ViewUn
         const auto path = payload.substr(offset, length);
         offset += length;
         uint64_t mode = 0, size = 0;
-        if (!validViewUndoPath(path, columnRename) || !relation_name_codec::read(payload, offset, 2, mode) ||
+        if (!validPath(path) || !relation_name_codec::read(payload, offset, 2, mode) ||
             mode > 0777 || !relation_name_codec::read(payload, offset, 8, size) ||
             (size == 0 && mode != 0) ||
             (size != 0 && size - 1 > payload.size() - offset)) return false;
@@ -2344,15 +2347,44 @@ bool decodeViewUndo(const std::string& image, const std::string& binding, ViewUn
             bytes = payload.substr(offset, size - 1);
             offset += size - 1;
         }
-        if (!files.emplace(path, ViewUndoFile{std::move(bytes), static_cast<mode_t>(mode)}).second)
+        if (!files.emplace(path, MetadataUndoFile{std::move(bytes), static_cast<mode_t>(mode)}).second)
             return false;
     }
-    return files.count(columnRename ? kAttributePath : kClassPath) == 1;
+    return true;
+}
+
+bool decodeViewUndo(const std::string& image, const std::string& binding, MetadataUndoFiles& files) {
+    const bool columnRename = image.compare(0, 69, "CTUV2" + binding) == 0;
+    return (columnRename || image.compare(0, 69, "CTUV1" + binding) == 0) &&
+        decodeNamedUndo(image, [=](const auto& path) { return validViewUndoPath(path, columnRename); }, files) &&
+        files.count(columnRename ? kAttributePath : kClassPath) == 1;
+}
+
+bool schemaUndoPath(std::string_view path) {
+    constexpr std::string_view suffix = ".stc";
+    return path.size() > suffix.size() && path.substr(path.size() - suffix.size()) == suffix &&
+        validStoredRelationName(std::string(path.substr(0, path.size() - suffix.size())));
+}
+
+bool decodeColumnUndo(const std::string& image, const std::string& binding, MetadataUndoFiles& files) {
+    const auto validPath = [](const auto& path) {
+        return path == kAttributePath || path == kAttrdefPath || path == kDependPath ||
+            path == kReusableOidPath || path == kAnalyzedStatisticsPath || schemaUndoPath(path);
+    };
+    if (image.compare(0, 69, "CTUT1" + binding) != 0 || !decodeNamedUndo(image, validPath, files) ||
+        files.size() != 6 || !files.count(kReusableOidPath) || !files.count(kAnalyzedStatisticsPath)) return false;
+    for (const auto* required : {kAttributePath, kAttrdefPath, kDependPath}) {
+        const auto file = files.find(required);
+        if (file == files.end() || !file->second.bytes) return false;
+    }
+    return std::any_of(files.begin(), files.end(), [](const auto& file) {
+        return schemaUndoPath(file.first) && file.second.bytes && !file.second.bytes->empty();
+    });
 }
 
 bool restoreViewUndo(const std::filesystem::path& database, const std::string& image,
                      const std::string& binding) {
-    ViewUndoFiles files;
+    MetadataUndoFiles files;
     if (!viewUndoDirectories(database) || !decodeViewUndo(image, binding, files)) return false;
     for (const auto& [path, before] : files) {
         if (!restoreCreateUndoPath(database / path, before.bytes, before.mode)) return false;
@@ -2360,19 +2392,52 @@ bool restoreViewUndo(const std::filesystem::path& database, const std::string& i
     return index_file::syncDirectory(database / ".views");
 }
 
+bool captureNamedUndoFile(const std::filesystem::path& directory, const std::string& path,
+                          std::string& image) {
+    const auto file = directory / path;
+    const auto error = [] { return DbError("58030", "could not read metadata before changing it"); };
+    struct stat attributes {};
+    if (::lstat(file.c_str(), &attributes) != 0) {
+        if (errno != ENOENT) throw error();
+    } else {
+        if (!S_ISREG(attributes.st_mode) || attributes.st_size < 0) throw error();
+        if ((attributes.st_mode & 07000) != 0) return false;
+    }
+    const auto overhead = 2 + path.size() + 2 + 8 + create_table_undo::digestBytes;
+    if (image.size() > kCreateUndoImageLimit - overhead ||
+        static_cast<uint64_t>(attributes.st_size) > kCreateUndoImageLimit - image.size() - overhead)
+        return false;
+    std::optional<std::string> bytes;
+    if (!readCreateUndoFile(file, kCreateUndoImageLimit - image.size() - overhead, bytes)) throw error();
+    relation_name_codec::append(image, path.size(), 2);
+    image += path;
+    relation_name_codec::append(image, bytes ? attributes.st_mode & 0777 : 0, 2);
+    relation_name_codec::append(image, bytes ? bytes->size() + 1 : 0, 8);
+    if (bytes) image += *bytes;
+    return true;
+}
+
 bool restoreCreateUndoFiles(const std::filesystem::path& database,
                               const std::filesystem::path& journal, bool requireCatalog = false) {
-    std::optional<std::string> catalog, comments, view, header;
+    std::optional<std::string> catalog, comments, view, column, header;
     if (!readCreateUndoFile(journal / "catalog", kCreateUndoImageLimit, catalog) ||
         !readCreateUndoFile(journal / kCommentUndoMember, kCreateUndoImageLimit, comments) ||
         !readCreateUndoFile(journal / kViewUndoMember, kCreateUndoImageLimit, view) ||
-        (!catalog && (requireCatalog || (!comments && !view))) ||
+        !readCreateUndoFile(journal / kColumnUndoMember, kCreateUndoImageLimit, column) ||
+        (!catalog && (requireCatalog || (!comments && !view && !column))) ||
         !readCreateUndoFile(journal / "header", create_table_undo::maxRecordBytes, header) || !header) return false;
 
     std::error_code directoryError;
     if (std::filesystem::symlink_status(database / "pg_catalog", directoryError).type() !=
             std::filesystem::file_type::directory || directoryError) return false;
     const auto binding = createUndoBinding(database, *header);
+    if (column) {
+        MetadataUndoFiles files;
+        if (catalog || comments || view || !decodeColumnUndo(*column, binding, files)) return false;
+        for (const auto& [path, before] : files)
+            if (!restoreCreateUndoPath(database / path, before.bytes, before.mode)) return false;
+        return true;
+    }
     if (view) return !catalog && !comments && restoreViewUndo(database, *view, binding);
     CreateUndoFiles oldCatalog, oldComments;
     if (catalog) {
@@ -2542,6 +2607,7 @@ bool removeRetiredCreateUndo(const std::filesystem::path& database) {
                 !bytes || *bytes != (name == "header" ? header : createUndoBinding(database, header)))
                 return false;
         } else if (name != "catalog" && name != kCommentUndoMember && name != kViewUndoMember &&
+                   name != kColumnUndoMember &&
                    name.rfind(".dbms_atomic_", 0) != 0) {
             std::optional<std::string> bytes;
             create_table_undo::Birth birth;
@@ -24300,8 +24366,12 @@ DBStatus StorageEngine::alterTableAddColumn(const std::string& dbname,
 }
 
 DBStatus StorageEngine::alterTableGenerationExpression(const std::string& dbname,
-        const std::string& tablename, const std::string& columnName, const std::string& expression) {
-    if (!detail::ownsDdlRewrite(*this, dbname, tablename))
+        const std::string& tablename, const std::string& columnName, const std::string& expression,
+        bool scopedUndo) {
+    const auto& transaction = transactionContext();
+    const bool journalOwned = scopedUndo && transaction.inTransaction && transaction.txnDB == dbname &&
+        transaction.createTableUndoFence && transaction.hasScopedMetadataUndo && !hasTransactionBackup();
+    if (!journalOwned && !detail::ownsDdlRewrite(*this, dbname, tablename))
         throw DbError("XX000", "changing a generation expression requires DDL rollback ownership");
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
     if (!lockManager_.lockExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
@@ -24320,6 +24390,10 @@ DBStatus StorageEngine::alterTableGenerationExpression(const std::string& dbname
         ? maintenanceRelation(*this, dbname, tablename) : INVALID_OID;
     const auto oldSchema = relation ? analyzed_statistics::capture_detail::schemaImage(schemaFile) : 0;
     const bool recompute = target->generatedKind == 's' && !expression.empty();
+    if (recompute && journalOwned) {
+        lockManager_.unlock(tablename);
+        throw DbError("XX000", "stored generation rewrite requires heap rollback ownership");
+    }
     int16_t invalidatedAttribute = 0;
     if (relation && recompute) {
         const auto attribute = catalogService_->get(dbname).getAttribute(relation, columnName);
@@ -54427,14 +54501,15 @@ bool StorageEngine::recoverCreateTableUndo(const std::string& dbname,
         return false;
 
     std::map<std::string, std::map<uint64_t, std::string>> births;
-    bool hasCatalog = false, hasComments = false, hasView = false;
+    bool hasCatalog = false, hasComments = false, hasView = false, hasColumn = false;
     for (const auto& entry : std::filesystem::directory_iterator(journal)) {
         const auto name = entry.path().filename().string();
         if (name == "catalog") hasCatalog = true;
         if (name == kCommentUndoMember) hasComments = true;
         if (name == kViewUndoMember) hasView = true;
+        if (name == kColumnUndoMember) hasColumn = true;
         if (name == "header" || name == "catalog" || name == kCommentUndoMember ||
-            name == kViewUndoMember || name == "retired" ||
+            name == kViewUndoMember || name == kColumnUndoMember || name == "retired" ||
             name == kCreateUndoCleanupMember ||
             name.rfind(".dbms_atomic_", 0) == 0)
             continue;
@@ -54448,7 +54523,8 @@ bool StorageEngine::recoverCreateTableUndo(const std::string& dbname,
     }
     create_table_undo::Header owner;
     if (!header || !create_table_undo::decodeHeader(*header, owner)) return false;
-    if (hasView && (hasCatalog || hasComments || !births.empty())) return false;
+    if ((hasView || hasColumn) && (hasCatalog || hasComments || !births.empty() || (hasView && hasColumn)))
+        return false;
     {
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         if (activeTransactions().count(owner.xid)) return false;
@@ -54461,17 +54537,20 @@ bool StorageEngine::recoverCreateTableUndo(const std::string& dbname,
         // A recycled or forked WAL history cannot rule out another commit
         // whose metadata changes are already in the before-image.
         if (wal->timelineId() != 1 || wal->earliestAvailableLsn() != 0 ||
-            (!hasComments && !hasView) || hasCatalog || !births.empty() ||
+            (!hasComments && !hasView && !hasColumn) || hasCatalog || !births.empty() ||
             std::any_of(excludedByTarget->begin(), excludedByTarget->end(),
                         [&](uint64_t xid) { return xid != owner.xid; })) return false;
     }
     const bool ownerExcluded = excludedByTarget && excludedByTarget->count(owner.xid);
     if (committed.count(owner.xid) || (aborted.count(owner.xid) && !ownerExcluded)) {
-        if (excludedByTarget && hasView) {
+        if (hasColumn || (excludedByTarget && hasView)) {
             std::optional<std::string> image;
-            ViewUndoFiles before;
-            if (!readCreateUndoFile(journal / kViewUndoMember, kCreateUndoImageLimit, image) ||
-                !image || !decodeViewUndo(*image, createUndoBinding(directory, *header), before)) return false;
+            MetadataUndoFiles before;
+            const auto binding = createUndoBinding(directory, *header);
+            if (!readCreateUndoFile(journal / (hasColumn ? kColumnUndoMember : kViewUndoMember),
+                                    kCreateUndoImageLimit, image) || !image ||
+                !(hasColumn ? decodeColumnUndo(*image, binding, before)
+                            : decodeViewUndo(*image, binding, before))) return false;
         } else if (excludedByTarget) {
             std::optional<std::string> comments;
             CreateUndoFiles before;
@@ -60868,30 +60947,59 @@ bool StorageEngine::prepareViewChangeUndo(const std::string& dbname,
     std::string image = (columnRename ? "CTUV2" : "CTUV1") + createUndoBinding(directory, header);
     for (const auto& path : paths) {
         if (!validViewUndoPath(path, columnRename)) throw error();
-        const auto file = directory / path;
-        struct stat attributes {};
-        if (::lstat(file.c_str(), &attributes) != 0) {
-            if (errno != ENOENT) throw error();
-        } else {
-            if (!S_ISREG(attributes.st_mode) || attributes.st_size < 0) throw error();
-            if ((attributes.st_mode & 07000) != 0) return false;
-        }
-        const auto overhead = 2 + path.size() + 2 + 8 + create_table_undo::digestBytes;
-        if (image.size() > kCreateUndoImageLimit - overhead ||
-            static_cast<uint64_t>(attributes.st_size) > kCreateUndoImageLimit - image.size() - overhead)
-            return false;
-        std::optional<std::string> bytes;
-        if (!readCreateUndoFile(file, kCreateUndoImageLimit - image.size() - overhead, bytes)) throw error();
-        relation_name_codec::append(image, path.size(), 2);
-        image += path;
-        relation_name_codec::append(image, bytes ? attributes.st_mode & 0777 : 0, 2);
-        relation_name_codec::append(image, bytes ? bytes->size() + 1 : 0, 8);
-        if (bytes) image += *bytes;
+        if (!captureNamedUndoFile(directory, path, image)) return false;
     }
     image += SHA256::hash(image);
     if ((anchor != 0 && !wal->XLogFlush(anchor)) ||
         !publishCreateUndo(directory, kViewUndoMember, image, header)) throw error();
     transactionContext().hasScopedMetadataUndo = true;
+    return true;
+}
+
+bool StorageEngine::prepareColumnChangeUndo(const std::string& dbname, const std::string& tableName) {
+    auto& context = transactionContext();
+    if (hasTransactionBackup() || context.createTableUndoFence || !context.ddlUndoActions.empty() ||
+        !context.txnLog.empty() || !context.savepoints.empty()) return false;
+    const auto path = tableName + ".stc";
+    if (!schemaUndoPath(path)) return false;
+    if (!beginCreateTableUndo(dbname))
+        throw DbError("58030", "could not acquire metadata ownership before changing a column");
+
+    const auto directory = dbPath(dbname);
+    const auto error = [] { return DbError("58030", "could not save metadata before changing a column"); };
+    if (!removeRetiredCreateUndo(directory)) throw error();
+    std::error_code fileError;
+    if (std::filesystem::symlink_status(directory / "pg_catalog", fileError).type() !=
+            std::filesystem::file_type::directory || fileError) throw error();
+    if (!pathEntryExists(directory / path, fileError) || fileError) throw error();
+
+    // Missing legacy catalog files still use the general publisher and its
+    // before-image, which can include catalog bootstrap or file repair.
+    for (const auto* file : {kAttributePath, kAttrdefPath, kDependPath}) {
+        if (!pathEntryExists(directory / file, fileError)) {
+            if (fileError) throw error();
+            return false;
+        }
+    }
+    auto* wal = getWAL(dbname);
+    if (!wal) throw error();
+    const auto anchor = wal->currentWriteLsn();
+    const auto header = create_table_undo::encodeHeader({context.currentTxnId, wal->timelineId(), anchor});
+    if (header.empty()) throw error();
+    std::string image = "CTUT1" + createUndoBinding(directory, header);
+    const std::array<std::string, 6> paths = {path, kAttributePath, kAttrdefPath, kDependPath,
+                                              kReusableOidPath, kAnalyzedStatisticsPath};
+    for (const auto& file : paths) {
+        if (!captureNamedUndoFile(directory, file, image)) return false;
+    }
+    image += SHA256::hash(image);
+    if ((anchor && !wal->XLogFlush(anchor)) ||
+        !publishCreateUndo(directory, kColumnUndoMember, image, header)) throw error();
+    context.hasScopedMetadataUndo = true;
+    registerDdlUndo([this, dbname, tableName] {
+        invalidateCachedSchema(dbname, tableName);
+        return true;
+    });
     return true;
 }
 

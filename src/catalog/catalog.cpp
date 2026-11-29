@@ -2105,7 +2105,7 @@ bool CatalogManager::removeAuthMember(Oid roleid, Oid member) {
 // ============================================================================
 
 Oid CatalogManager::storeAttrdef(const PgAttrdefRow& row,
-    const std::vector<std::pair<Oid, Oid>>& references, bool replaceIdentity) {
+    const std::vector<std::pair<Oid, Oid>>& references, bool replaceIdentity, bool deferOidWrites) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto relation = classByOid_.find(row.adrelid);
     auto attribute = std::find_if(attributes_.begin(), attributes_.end(), [&](const auto& a) {
@@ -2178,7 +2178,7 @@ Oid CatalogManager::storeAttrdef(const PgAttrdefRow& row,
         }), dependencies.end());
     }
     PgAttrdefRow replacement = row;
-    replacement.oid = oidGen_->allocate();
+    replacement.oid = oidGen_->allocate(deferOidWrites);
     const auto additions = dependenciesFor(replacement.oid);
     defaults.push_back(replacement); dependencies.insert(dependencies.end(), additions.begin(), additions.end());
     attrdefs_.swap(defaults); depends_.swap(dependencies);
@@ -2189,7 +2189,7 @@ Oid CatalogManager::storeAttrdef(const PgAttrdefRow& row,
     }
     // SET DEFAULT creates its new identity before the previous identity is
     // released, including replacement by an otherwise identical expression.
-    if (oldOid) oidGen_->deallocate(oldOid);
+    if (oldOid) oidGen_->deallocate(oldOid, deferOidWrites);
     return replacement.oid;
 }
 
@@ -2212,7 +2212,7 @@ std::vector<PgAttrdefRow> CatalogManager::findAttrdefs(Oid relation) const {
     return result;
 }
 
-bool CatalogManager::dropAttrdefUnlocked(Oid oid) {
+bool CatalogManager::dropAttrdefUnlocked(Oid oid, bool deferOidWrites) {
     const auto found = std::find_if(attrdefs_.begin(), attrdefs_.end(), [&](const auto& d) { return d.oid == oid; });
     if (found == attrdefs_.end()) return false;
     for (auto& a : attributes_) if (a.attrelid == found->adrelid && a.attnum == found->adnum && a.atthasdef) {
@@ -2220,12 +2220,12 @@ bool CatalogManager::dropAttrdefUnlocked(Oid oid) {
         persistence_->reuse.attributes.change();
     }
     attrdefs_.erase(found); removeDependRecordsUnlocked(PgClassOid_Attrdef, oid);
-    if (oidGen_) oidGen_->deallocate(oid);
+    if (oidGen_) oidGen_->deallocate(oid, deferOidWrites);
     return true;
 }
 
-bool CatalogManager::dropAttrdef(Oid oid) {
-    std::lock_guard<std::mutex> lock(mutex_); return dropAttrdefUnlocked(oid);
+bool CatalogManager::dropAttrdef(Oid oid, bool deferOidWrites) {
+    std::lock_guard<std::mutex> lock(mutex_); return dropAttrdefUnlocked(oid, deferOidWrites);
 }
 
 void CatalogManager::addDepend(const PgDependRow& row) {
@@ -3268,7 +3268,33 @@ CatalogImageSet CatalogManager::serializeAllLocked(WriteScope scope) const {
         if (scope == WriteScope::Namespaces) return result;
     }
 
-    if (scope == WriteScope::All || scope == WriteScope::Attributes) {
+    const auto persistDependencies = [&] {
+        // pg_depend
+        persist("depend", [&](std::ostream& out) {
+            for (const auto& r : depends_) {
+                writeOid(out, r.classid); out << ',';
+                writeOid(out, r.objid); out << ',';
+                out << r.objsubid << ',';
+                writeOid(out, r.refclassid); out << ',';
+                writeOid(out, r.refobjid); out << ',';
+                out << r.refobjsubid << ',';
+                out << r.deptype;
+                out << '\n';
+            }
+        });
+    };
+    const auto persistAttrdefs = [&] {
+        // Defaults retain executable bound SQL separately from the optional
+        // PostgreSQL node encoding. Hex fields preserve all original bytes.
+        persist("attrdef", [&](std::ostream& out) {
+            for (const auto& row : attrdefs_)
+                out << "A1," << row.oid << ',' << row.adrelid << ',' << row.adnum
+                    << ",X" << hexEncode(row.expression) << ",X" << hexEncode(row.adbin) << '\n';
+        });
+    };
+
+    if (scope == WriteScope::All || scope == WriteScope::Attributes ||
+        scope == WriteScope::ColumnDefinitions) {
         // pg_attribute
         persist("attribute", [&](std::ostream& out) {
             for (const auto& r : attributes_) {
@@ -3302,6 +3328,11 @@ CatalogImageSet CatalogManager::serializeAllLocked(WriteScope scope) const {
             }
         });
         if (scope == WriteScope::Attributes) return result;
+        if (scope == WriteScope::ColumnDefinitions) {
+            persistAttrdefs();
+            persistDependencies();
+            return result;
+        }
     }
 
     // pg_class
@@ -3347,19 +3378,7 @@ CatalogImageSet CatalogManager::serializeAllLocked(WriteScope scope) const {
 
     if (scope == WriteScope::Relations) return result;
 
-    // pg_depend
-    persist("depend", [&](std::ostream& out) {
-        for (const auto& r : depends_) {
-            writeOid(out, r.classid); out << ',';
-            writeOid(out, r.objid); out << ',';
-            out << r.objsubid << ',';
-            writeOid(out, r.refclassid); out << ',';
-            writeOid(out, r.refobjid); out << ',';
-            out << r.refobjsubid << ',';
-            out << r.deptype;
-            out << '\n';
-        }
-    });
+    persistDependencies();
     if (scope == WriteScope::RelationsAndDependencies) return result;
 
     // pg_type
@@ -3406,13 +3425,7 @@ CatalogImageSet CatalogManager::serializeAllLocked(WriteScope scope) const {
         for(const auto& row:procs_)writeRoutineCatalogRow(out,row);
     });
 
-    // Defaults retain executable bound SQL separately from the optional
-    // PostgreSQL node encoding. Hex fields preserve all original bytes.
-    persist("attrdef", [&](std::ostream& out) {
-        for (const auto& row : attrdefs_)
-            out << "A1," << row.oid << ',' << row.adrelid << ',' << row.adnum
-                << ",X" << hexEncode(row.expression) << ",X" << hexEncode(row.adbin) << '\n';
-    });
+    persistAttrdefs();
 
     persist("constraint", [&](std::ostream& out) {
         for (const auto& [owner, key] : foreignKeys_)
@@ -3527,6 +3540,19 @@ bool CatalogManager::persistViewRelations(bool changedDependencies) {
     return persistAllImpl(false, scope) == PersistResult::Published;
 }
 
+bool CatalogManager::hasCompleteColumnDefinitionCatalog() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !persistence_->baseline.empty() &&
+        std::all_of(persistence_->baseline.begin(), persistence_->baseline.end(), [&](const auto& image) {
+            const auto observed = persistence_->observed.find(image.first);
+            return observed != persistence_->observed.end() && observed->second.exists;
+        });
+}
+
+bool CatalogManager::persistColumnDefinitions() {
+    return persistAllImpl(false, WriteScope::ColumnDefinitions) == PersistResult::Published;
+}
+
 bool CatalogManager::persistViewAttributes() {
     return persistAllImpl(false, WriteScope::Attributes) == PersistResult::Published;
 }
@@ -3636,9 +3662,14 @@ CatalogManager::PersistResult CatalogManager::persistAllImpl(bool reloadInPlace,
         if (image.first == "namespace") invalidateNamespaceReads();
     }
     // Renaming a view cannot allocate a catalog object ID.
-    if (oidGen_ && scope != WriteScope::Relations && scope != WriteScope::RelationsAndDependencies &&
-        scope != WriteScope::Attributes &&
-        !oidGen_->persist()) ok = false;
+    if (oidGen_) {
+        if (scope == WriteScope::ColumnDefinitions) {
+            if (ok) ok = oidGen_->persist(true);
+        } else if (scope != WriteScope::Relations && scope != WriteScope::RelationsAndDependencies &&
+                   scope != WriteScope::Attributes && !oidGen_->persist()) {
+            ok = false;
+        }
+    }
     return ok ? PersistResult::Published : PersistResult::Failed;
 }
 

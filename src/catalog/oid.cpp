@@ -1,4 +1,5 @@
 #include "oid.h"
+#include "access/IndexFileUtil.h"
 #include "common/DbError.h"
 #include <algorithm>
 #include <filesystem>
@@ -90,21 +91,21 @@ void OidGenerator::persistFreeList() {
     }
 }
 
-Oid OidGenerator::allocate() {
+Oid OidGenerator::allocate(bool deferPersistence) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!freeList_.empty()) {
             auto it = freeList_.begin();
             Oid oid = *it;
             freeList_.erase(it);
-            persistFreeList();
+            if (!deferPersistence) persistFreeList();
             return oid;
         }
     }
 
     Oid oid = reserveOidRange(persistPath_, nextOid_, 1);
     // Lazy persist: write every 100 allocations
-    if (oid % 100 == 0) {
+    if (!deferPersistence && oid % 100 == 0) {
         (void)persist();
     }
     return oid;
@@ -121,7 +122,7 @@ Oid OidGenerator::peekNext() const {
     return nextOid_.load(std::memory_order_relaxed);
 }
 
-bool OidGenerator::persist() {
+bool OidGenerator::persist(bool includeFreeList) {
     std::lock_guard<std::mutex> lock(mutex_);
     // An older instance must not publish a counter below a range reserved by
     // another instance for this same file.
@@ -131,6 +132,25 @@ bool OidGenerator::persist() {
     watermark = std::max(watermark,
         static_cast<uint64_t>(nextOid_.load(std::memory_order_relaxed)));
     nextOid_.store(static_cast<Oid>(watermark), std::memory_order_relaxed);
+    if (includeFreeList) {
+        // The column undo journal protects the reusable IDs. The counter
+        // keeps its high-water mark across rollback and is replaced atomically.
+        const auto publish = [](const std::string& path, const std::string& bytes) {
+            struct stat attributes {};
+            std::optional<mode_t> mode;
+            if (::lstat(path.c_str(), &attributes) == 0) {
+                if (!S_ISREG(attributes.st_mode)) return false;
+                mode = attributes.st_mode & 0777;
+            } else if (errno != ENOENT) {
+                return false;
+            }
+            return index_file::writeAtomically(path, bytes, index_file::DirectorySync::RetryOnce, mode);
+        };
+        std::string freeIds;
+        for (Oid oid : freeList_) freeIds += std::to_string(oid) + '\n';
+        return publish(persistPath_, std::to_string(watermark) + '\n') &&
+               publish(freeListPath_, freeIds);
+    }
     std::ofstream out(persistPath_);
     if (!out) return false;
     out << nextOid_.load(std::memory_order_relaxed) << "\n";
@@ -146,13 +166,13 @@ void OidGenerator::setNext(Oid next) {
     (void)persist();
 }
 
-void OidGenerator::deallocate(Oid oid) {
+void OidGenerator::deallocate(Oid oid, bool deferPersistence) {
     if (oid < kFirstUserOid) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         freeList_.insert(oid);
     }
-    persistFreeList();
+        if (!deferPersistence) persistFreeList();
 }
 
 size_t OidGenerator::freeCount() const {

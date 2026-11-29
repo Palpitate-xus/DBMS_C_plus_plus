@@ -32,7 +32,7 @@ public:
     explicit OidGenerator(const std::string& persistPath);
 
     // 分配单个 OID（优先从空闲列表复用）
-    Oid allocate();
+    Oid allocate(bool deferPersistence = false);
 
     // 批量预留 OID（返回起始 OID，连续 count 个）
     // 批量分配不尝试复用空闲列表，以保证连续性。
@@ -42,13 +42,13 @@ public:
     Oid peekNext() const;
 
     // 显式持久化当前计数器（通常在事务提交时调用）
-    bool persist();
+    bool persist(bool includeFreeList = false);
 
     // 设置下一个 OID（用于恢复或测试）
     void setNext(Oid next);
 
     // 回收 OID（删除对象时调用）
-    void deallocate(Oid oid);
+    void deallocate(Oid oid, bool deferPersistence = false);
 
     // 当前可复用的 OID 数量
     size_t freeCount() const;

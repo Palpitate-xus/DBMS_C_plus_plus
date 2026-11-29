@@ -1929,9 +1929,11 @@ static bool omitsNullColumnDefault(CatalogManager& catalog, const PgAttributeRow
     return type && type->typtype != 'd';
 }
 
-static void clearColumnDefaultObject(CatalogManager& catalog, Oid relation, int16_t number) {
+static void clearColumnDefaultObject(CatalogManager& catalog, Oid relation, int16_t number,
+                                     bool deferOidWrites = false) {
     if (const auto previous = catalog.getAttrdefForColumn(relation, number)) {
-        if (!catalog.dropAttrdef(previous->oid)) throw DbError("XX001", "could not remove the prior default object");
+        if (!catalog.dropAttrdef(previous->oid, deferOidWrites))
+            throw DbError("XX001", "could not remove the prior default object");
         return;
     }
     auto attributes = catalog.findUserAttributes(relation);
@@ -3189,6 +3191,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
         if (source == Source::Missing) return skipMissing();
         if (source == Source::Error) return true;
     }
+    const bool standaloneColumnChange = !g_engine.inTransaction() && stmt->subCommands.size() == 1;
     DdlTransaction txn(s);
     txn.enableSnapshotRollback();
     const bool validateUnderLock = checkSource || changesOnlyColumnDefaultsOrAdds;
@@ -3219,6 +3222,11 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
     };
     const bool tableIsTemporary = s.tempTables.count(requestedName.name) != 0 &&
         tableName == tempTablePrefix(s, requestedName.name);
+    const auto prepareScopedColumnChange = [&](CatalogManager& catalog, const PgClassRow& relation) {
+        return standaloneColumnChange && !tableIsTemporary && relation.relkind == 'r' &&
+            !relation.relispartition && catalog.hasCompleteColumnDefinitionCatalog() &&
+            g_engine.prepareColumnChangeUndo(s.currentDB, tableName);
+    };
     std::string pendingTemporaryRename;
     std::set<std::string> droppedOwnedSequenceStorageNames;
 
@@ -3918,9 +3926,14 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                     const auto expression = drop ? std::string{} : bindGenerationExpression(
                         *sub.generationExpression, column->generatedKind, sub.name,
                         table, schema, requestedName.name, s.currentDB);
-                    prepareColumnChange();
-                    txn.markSnapshotDirty();
-                    {
+                    const bool scopedUndo = (drop || column->generatedKind == 'v') && attribute &&
+                        prepareScopedColumnChange(catalog, *relation);
+                    if (scopedUndo) {
+                        status = g_engine.alterTableGenerationExpression(
+                            s.currentDB, tableName, sub.name, expression, true);
+                    } else {
+                        prepareColumnChange();
+                        txn.markSnapshotDirty();
                         detail::DdlRewriteScope rewriting(txn, g_engine, s.currentDB, tableName, true);
                         status = g_engine.alterTableGenerationExpression(s.currentDB, tableName, sub.name, expression);
                     }
@@ -3930,7 +3943,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         throw DbError("XX001", "generation expression has no catalog attribute");
                     if (attribute) {
                         if (drop) {
-                            clearColumnDefaultObject(catalog, relation->oid, attribute->attnum);
+                            clearColumnDefaultObject(catalog, relation->oid, attribute->attnum, scopedUndo);
                             auto attributes = catalog.findAttributesByNum(relation->oid);
                             auto actual = std::find_if(attributes.begin(), attributes.end(),
                                 [&](const PgAttributeRow& row) { return row.attnum == attribute->attnum; });
@@ -3943,9 +3956,9 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                             row.adrelid = relation->oid;
                             row.adnum = attribute->attnum;
                             row.expression = expression;
-                            (void)catalog.storeAttrdef(row, {}, true);
+                            (void)catalog.storeAttrdef(row, {}, true, scopedUndo);
                         }
-                        if (!catalog.persistAll())
+                        if (!(scopedUndo ? catalog.persistColumnDefinitions() : catalog.persistAll()))
                             throw DbError("58030", "could not publish the generation expression");
                     }
                     break;
@@ -3996,18 +4009,27 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                                                   attribute ? attribute->atttypid : INVALID_OID, g_engine, &s);
                     }
                     const bool drop = !bound || (attribute && omitsNullColumnDefault(catalog, *attribute, *bound));
-                    prepareColumnChange();
-                    txn.markSnapshotDirty();
+                    const bool scopedUndo = attribute && prepareScopedColumnChange(catalog, *relation);
+                    if (!scopedUndo) {
+                        prepareColumnChange();
+                        txn.markSnapshotDirty();
+                    }
                     status = drop
                         ? g_engine.alterTableDropDefault(s.currentDB, tableName, sub.name)
                         : g_engine.alterTableSetDefault(s.currentDB, tableName, sub.name, bound->expression);
                     if (status == DBStatus::OK && attribute) {
-                        if (drop) clearColumnDefaultObject(catalog, relation->oid, attribute->attnum);
+                        if (drop) clearColumnDefaultObject(catalog, relation->oid, attribute->attnum, scopedUndo);
                         else {
                             PgAttrdefRow row; row.adrelid = relation->oid; row.adnum = attribute->attnum;
                             row.expression = bound->expression; row.adbin = bound->adbin;
-                            (void)catalog.storeAttrdef(row, bound->references, true);
+                            (void)catalog.storeAttrdef(row, bound->references, true, scopedUndo);
                         }
+                    }
+                    if (scopedUndo) {
+                        if (!alterStatusOk(status, "Column")) return true;
+                        if (!catalog.persistColumnDefinitions())
+                            throw DbError("58030", "could not publish the column default");
+                        break;
                     }
                 } else if (sub.setNotNull) {
                     status = g_engine.alterTableSetNotNull(s.currentDB, tableName, sub.name);

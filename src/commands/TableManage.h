@@ -156,7 +156,8 @@ public:
     DBStatus alterTableDropDefault(const std::string& dbname, const std::string& tablename,
                                    const std::string& colName);
     DBStatus alterTableGenerationExpression(const std::string& dbname, const std::string& tablename,
-                                            const std::string& columnName, const std::string& expression);
+                                            const std::string& columnName, const std::string& expression,
+                                            bool scopedUndo = false);
     DBStatus alterTableIdentity(const std::string& dbname,
                                 const std::string& tablename,
                                 const std::string& colName,
@@ -281,6 +282,7 @@ public:
     enum class ViewChange { Rename, Move, RenameColumn };
     bool prepareViewChangeUndo(const std::string& dbname, const std::vector<std::string>& viewNames,
                                ViewChange change, bool changeTriggers = false);
+    bool prepareColumnChangeUndo(const std::string& dbname, const std::string& tableName);
     DBStatus dropView(const std::string& dbname, const std::string& viewname);
     bool viewExists(const std::string& dbname, const std::string& viewname) const;
     std::string getViewSQL(const std::string& dbname, const std::string& viewname) const;
