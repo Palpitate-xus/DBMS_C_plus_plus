@@ -1,4 +1,5 @@
 #include "commands/DdlExecutor.h"
+#include "common/DbError.h"
 #include "Session.h"
 #include "catalog/type_registry.h"
 #include "table_schema.h"
@@ -231,10 +232,16 @@ static void test_like_duplicate_columns_are_rejected() {
     dbms::DdlExecutor ddl;
 
     assert(!ddl.executeSql("CREATE TABLE src (id INT, payload INT)", s));
-    assert(ddl.executeSql(
-        "CREATE TABLE duplicate_local (LIKE src, id INT)", s));
-    assert(ddl.executeSql(
-        "CREATE TABLE duplicate_like (LIKE src, LIKE src)", s));
+    for (const char* sql : {"CREATE TABLE duplicate_local (LIKE src, id INT)",
+                            "CREATE TABLE duplicate_like (LIKE src, LIKE src)"}) {
+        std::string state;
+        try {
+            ddl.executeSql(sql, s);
+        } catch (const dbms::DbError& error) {
+            state = error.sqlState();
+        }
+        assert(state == "42701");
+    }
     assert(!g_engine.tableExists(db, "duplicate_local"));
     assert(!g_engine.tableExists(db, "duplicate_like"));
 

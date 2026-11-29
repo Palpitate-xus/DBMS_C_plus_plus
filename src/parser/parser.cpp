@@ -8692,6 +8692,17 @@ ParseResult SQLParser::parseImportForeignSchema(const std::string&) {
 }
 
 // 从当前位置解析到匹配的 ')'，返回包含在内的 token 列表（不含外层括号）
+static char parseGeneratedKind(const std::vector<std::string>& tokens, size_t& pos) {
+    if (pos < tokens.size()) {
+        const auto kind = SQLParser::toLower(tokens[pos]);
+        if (kind == "stored" || kind == "virtual") {
+            ++pos;
+            return kind == "stored" ? 's' : 'v';
+        }
+    }
+    return 'v';
+}
+
 static std::vector<std::string> collectParenthesized(const std::vector<std::string>& tokens, size_t& pos) {
     std::vector<std::string> inner;
     const size_t begin = pos + 1;
@@ -9390,17 +9401,7 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                                         expr += t;
                                     }
                                     col.generatedExpr = expr;
-                                    col.generatedKind = 's'; // default to STORED if not specified
-                                    if (pos < tokens.size()) {
-                                        std::string gkw = toLower(tokens[pos]);
-                                        if (gkw == "stored") {
-                                            col.generatedKind = 's';
-                                            ++pos;
-                                        } else if (gkw == "virtual") {
-                                            col.generatedKind = 'v';
-                                            ++pos;
-                                        }
-                                    }
+                                    col.generatedKind = parseGeneratedKind(tokens, pos);
                                     col.constraints.push_back("GENERATED ALWAYS AS (" + expr + ") " +
                                                               (col.generatedKind == 'v' ? "VIRTUAL" : "STORED"));
                                 }
@@ -12505,16 +12506,7 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
                             expression += token;
                         }
                         sub.colDef.generatedExpr = std::move(expression);
-                        sub.colDef.generatedKind = 's';
-                        if (pos < tokens.size()) {
-                            const std::string kind = toLower(tokens[pos]);
-                            if (kind == "stored") {
-                                ++pos;
-                            } else if (kind == "virtual") {
-                                sub.colDef.generatedKind = 'v';
-                                ++pos;
-                            }
-                        }
+                        sub.colDef.generatedKind = parseGeneratedKind(tokens, pos);
                     } else {
                         return nullptr;
                     }

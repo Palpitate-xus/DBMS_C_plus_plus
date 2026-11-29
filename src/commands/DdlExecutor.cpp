@@ -2806,6 +2806,57 @@ static void publishDependentViewRenames(
     const std::vector<ViewRenamePlan>& plans, DdlTransaction& transaction,
     StorageEngine& engine = g_engine);
 
+// A virtual column must have a built-in result type, even when its
+// expression only refers to built-in values. Resolve names in the same
+// namespace as SQL declarations, including quoted and schema-qualified types.
+static void checkVirtualColumnType(const std::string& dbname, const std::string& name,
+                                   const std::string& spelling) {
+    if (dbname.empty()) return;
+    const auto* session = currentSession();
+    const auto path = effectiveRelationSearchPath(session);
+    if (!path.empty() && path.front() == "pg_catalog") {
+        // A built-in found in the first namespace cannot be shadowed.
+        try {
+            (void)resolveDeclaredTypeName(spelling, nullptr, session);
+            return;
+        } catch (const DbError& error) {
+            if (error.sqlState() != "42704" && error.sqlState() != "3F000") throw;
+        }
+    }
+    const auto snapshot = g_engine.catalogService().metadataSnapshot(dbname, false);
+    bool userDefined = false;
+    try {
+        const Oid oid = resolveDeclaredTypeName(spelling, &snapshot, session).typeOid;
+        const auto& builtins = CatalogManager::builtinTypeRows();
+        userDefined = std::none_of(builtins.begin(), builtins.end(),
+                                   [oid](const PgTypeRow& type) { return type.oid == oid; });
+    } catch (const DbError& error) {
+        if (error.sqlState() != "42704" && error.sqlState() != "3F000") throw;
+        // Older catalogs may store a composite definition or relation before
+        // publishing its pg_type row. Unknown types keep the DDL diagnostic.
+        CatalogManager::QualifiedName name;
+        if (!CatalogManager::parseQualifiedName(spelling, name, true)) return;
+        const auto search = name.schema.empty() ? path : std::vector<std::string>{name.schema};
+        for (const auto& schema : search) {
+            const auto ns = std::find_if(snapshot.namespaces.begin(), snapshot.namespaces.end(),
+                [&](const auto& row) { return row.nspname == schema; });
+            if (ns == snapshot.namespaces.end()) continue;
+            const auto rel = std::find_if(snapshot.relations.begin(), snapshot.relations.end(),
+                [&](const auto& row) { return row.relnamespace == ns->oid && row.relname == name.name; });
+            if (rel != snapshot.relations.end() && std::string_view("rpcvmf").find(rel->relkind) != std::string_view::npos) {
+                userDefined = schema != "pg_catalog";
+                break;
+            }
+            if (schema == "public" && g_engine.isCompositeType(dbname, name.name)) {
+                userDefined = true;
+                break;
+            }
+        }
+    }
+    if (userDefined)
+        throw DbError("0A000", "virtual generated column \"" + name + "\" cannot have a user-defined type");
+}
+
 static bool generatedVirtualName(const TableSchema& table,const std::string& name) {
     for(size_t i=0;i<table.len();++i)if(table.cols[i].dataName==name)return table.cols[i].generatedKind=='v';
     return false;
@@ -3084,6 +3135,26 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         schema, name.name, column, sub.colDef.identityOptions, nullptr, existing.isUnlogged));
                 }
                 txn.markSnapshotDirty();
+                if (column.isArray && column.domainName.empty() && column.enumValues.empty()) {
+                    // Reopening a physical array during the rewrite needs its
+                    // actual pg_attribute identity. The enclosing DDL lock and
+                    // rollback image cover both this declaration and the heap.
+                    auto& catalog = g_engine.catalogService().get(s.currentDB);
+                    const auto logical = CatalogService::logicalName(tableName);
+                    const auto ns = tableIsTemporary ? catalog.getTempNamespace(s.pid)
+                        : catalog.getNamespaceByName(logical.schema.empty() ? "public" : logical.schema);
+                    const auto relation = ns ? catalog.getClassByName(
+                        tableIsTemporary ? requestedName.name : logical.name, ns->oid) : std::nullopt;
+                    if (relation) {
+                        auto attributes = catalog.findAttributesByNum(relation->oid);
+                        if (attributes.size() >= MAX_COLUMNS)
+                            throw DbError("54011", "too many columns, including dropped columns");
+                        attributes.push_back(catalogAttributeForColumn(catalog, relation->oid,
+                            ns->oid, column, attributes.size()));
+                        if (!catalog.replaceAttributes(relation->oid, attributes) || !catalog.persistAll())
+                            throw DbError("58030", "could not publish the array column declaration");
+                    }
+                }
                 {
                     detail::DdlRewriteScope rewriting(txn, g_engine, s.currentDB, tableName);
                     status = g_engine.alterTableAddColumn(s.currentDB, tableName, column);
@@ -3711,6 +3782,8 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                     status = g_engine.alterTableDropNotNull(s.currentDB, tableName, sub.name);
                 } else if (!sub.dataType.empty()) {
                     ColumnDef cd = columnDefFromAlterType(sub.name, sub.dataType, true);
+                    if (generatedVirtualName(g_engine.getTableSchema(s.currentDB, tableName), sub.name))
+                        checkVirtualColumnType(s.currentDB, sub.name, cd.typeName);
                     Column column;
                     std::string error;
                     if (!columnDefToColumn(cd, s.currentDB, column, error,
@@ -5733,6 +5806,7 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
     col.generatedExpr = cd.generatedExpr;
     col.generatedKind = cd.generatedKind;
 
+    if (cd.generatedKind == 'v') checkVirtualColumnType(dbname, cd.name, cd.typeName);
     std::string baseType = toLower(cd.typeName);
     const bool serialType = baseType == "smallserial" || baseType == "serial2" ||
         baseType == "serial" || baseType == "serial4" ||
@@ -7079,6 +7153,9 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             if (!lc.includingGenerated) {
                 c.generatedExpr.clear();
                 c.generatedKind = 0;
+            } else if (c.generatedKind == 'v') {
+                checkVirtualColumnType(s.currentDB, c.dataName,
+                                       c.domainName.empty() ? c.dataType : c.domainName);
             }
             if (!lc.includingIdentity && c.identityKind != 0) {
                 c.isAutoIncrement = false;
@@ -7450,6 +7527,13 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             }
             tbl.append(column);
         }
+    }
+
+    // An inherited column may have been declared by an older server.
+    for (const auto& column : tbl.cols) {
+        if (column.generatedKind == 'v' && !locallyDeclaredColumnNames.count(column.dataName))
+            checkVirtualColumnType(s.currentDB, column.dataName,
+                                   column.domainName.empty() ? column.dataType : column.domainName);
     }
 
     // PARTITION BY (col) — wire partition metadata from AST to engine.

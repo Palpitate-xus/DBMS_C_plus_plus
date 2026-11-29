@@ -586,6 +586,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/explain_join_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/typed_count_distinct_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/typed_group_key_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/generated_column_kind_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/group_distinct_filter_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/aggregate_filter_clause_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/typed_select_distinct_protocol_e2e_test.py)
