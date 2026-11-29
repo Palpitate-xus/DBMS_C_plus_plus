@@ -1703,9 +1703,6 @@ std::string firstSqlKeyword(const std::string& sql) {
 std::vector<std::string> splitSimpleQueryStatements(const std::string& sql) {
     std::vector<std::string> statements;
     size_t statementStart = 0;
-    bool singleQuoted = false;
-    bool escapeSingleQuoted = false;
-    bool doubleQuoted = false;
     bool lineComment = false;
     int blockCommentDepth = 0;
     std::string dollarDelimiter;
@@ -1736,25 +1733,6 @@ std::vector<std::string> splitSimpleQueryStatements(const std::string& sql) {
             }
             continue;
         }
-        if (singleQuoted) {
-            if (escapeSingleQuoted && c == '\\' && i + 1 < sql.size()) {
-                ++i;
-            } else if (c == '\'' && i + 1 < sql.size() && sql[i + 1] == '\'') {
-                ++i;
-            } else if (c == '\'') {
-                singleQuoted = false;
-                escapeSingleQuoted = false;
-            }
-            continue;
-        }
-        if (doubleQuoted) {
-            if (c == '"' && i + 1 < sql.size() && sql[i + 1] == '"') {
-                ++i;
-            } else if (c == '"') {
-                doubleQuoted = false;
-            }
-            continue;
-        }
         if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
             lineComment = true;
             ++i;
@@ -1765,16 +1743,8 @@ std::vector<std::string> splitSimpleQueryStatements(const std::string& sql) {
             ++i;
             continue;
         }
-        if (c == '\'') {
-            singleQuoted = true;
-            escapeSingleQuoted = i > 0 &&
-                (sql[i - 1] == 'e' || sql[i - 1] == 'E') &&
-                (i < 2 || (!std::isalnum(static_cast<unsigned char>(sql[i - 2])) &&
-                           sql[i - 2] != '_' && sql[i - 2] != '$'));
-            continue;
-        }
-        if (c == '"') {
-            doubleQuoted = true;
+        if (c == '\'' || c == '"') {
+            i = dbms::sqlQuotedTokenEnd(sql, i) - 1;
             continue;
         }
         if (c == '$' &&

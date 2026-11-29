@@ -50,6 +50,11 @@ int main() {
           "SELECT 'a$1', \"a$2\", $$ $3 $$, $_tag$ $4 $_tag$, 8");
     valid("SELECT E'it\\'s $9', e'\\\\ $8', $1", 1, {"6"},
           "SELECT E'it\\'s $9', e'\\\\ $8', 6");
+    const std::string continued = "E'first '\n'it\\'s $17, ok'";
+    valid("SELECT " + continued + ", $1", 1, {"42"}, "SELECT " + continued + ", 42");
+    check(dbms::ps_splitExecuteArgs(continued + ", (1 + 2), $$x,y$$") ==
+          std::vector<std::string>{continued, "(1 + 2)", "$$x,y$$"},
+          "commas inside continued and dollar-quoted arguments");
     valid("SELECT a$0 /* $0 /* $99 */ */ + $1 -- $0\r\n", 1, {"5"},
           "SELECT a$0 /* $0 /* $99 */ */ + 5 -- $0\r\n");
     valid("SELECT a$tag$/**/,$1", 1, {"4"}, "SELECT a$tag$/**/,4");

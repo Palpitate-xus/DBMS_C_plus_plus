@@ -13,6 +13,67 @@ inline bool sqlIdentifierContinuation(unsigned char c) {
     return std::isalnum(c) || c == '_' || c == '$' || c >= 0x80;
 }
 
+inline bool sqlEscapeStringAt(const std::string& sql, size_t quote) {
+    return sql[quote] == '\'' && quote > 0 &&
+           (sql[quote - 1] == 'E' || sql[quote - 1] == 'e') &&
+           (quote == 1 || !sqlIdentifierContinuation(static_cast<unsigned char>(sql[quote - 2])));
+}
+
+// A continued literal must cross a CR or LF. A line comment is whitespace
+// here, but a block comment starts a separate token in PostgreSQL's scanner.
+inline size_t nextSqlStringSegment(const std::string& sql, size_t at) {
+    bool newline = false;
+    while (at < sql.size()) {
+        const char c = sql[at];
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            newline = newline || c == '\r' || c == '\n';
+            ++at;
+        } else if (c == '-' && at + 1 < sql.size() && sql[at + 1] == '-') {
+            at = sql.find_first_of("\r\n", at + 2);
+            if (at == std::string::npos) break;
+        } else {
+            if (newline && c == '\'') return at;
+            break;
+        }
+    }
+    return std::string::npos;
+}
+
+// Visit each complete quoted segment, retaining its delimiters and original
+// byte offsets. The E prefix governs escapes in every subsequent segment.
+template<class Visit>
+inline size_t visitSqlQuotedToken(const std::string& sql, size_t start, bool escaped, Visit visit) {
+    const char quote = sql[start];
+    size_t at = start + 1;
+    while (at < sql.size()) {
+        if (!escaped) {
+            at = sql.find(quote, at);
+            if (at == std::string::npos) break;
+        }
+        const char c = sql[at++];
+        if (escaped && c == '\\' && at < sql.size()) {
+            ++at;
+        } else if (c == quote) {
+            if (at < sql.size() && sql[at] == quote) {
+                ++at;
+                continue;
+            }
+            visit(start, at);
+            const auto next = quote == '\'' ? nextSqlStringSegment(sql, at) : std::string::npos;
+            if (next == std::string::npos) return at;
+            start = next;
+            at = start + 1;
+        }
+    }
+    return std::string::npos;
+}
+
+inline size_t sqlQuotedTokenEnd(const std::string& sql, size_t start) {
+    const auto end = visitSqlQuotedToken(sql, start, sqlEscapeStringAt(sql, start),
+                                         [](size_t, size_t) {});
+    return end == std::string::npos ? sql.size() : end;
+}
+
 // Mark quoted/comment bytes without changing the SQL, datum, or byte offsets.
 // This is a lexical boundary adapter, not a replacement for grammar analysis.
 inline std::vector<bool> sqlProtectedBytes(const std::string& sql) {
@@ -23,22 +84,7 @@ inline std::vector<bool> sqlProtectedBytes(const std::string& sql) {
             const size_t after = skipLeadingSqlTrivia(sql, i);
             i = after == std::string::npos ? sql.size() : after;
         } else if (sql[i] == '\'' || sql[i] == '"') {
-            const char quote = sql[i];
-            const bool escaped = quote == '\'' && i > 0 &&
-                (sql[i - 1] == 'e' || sql[i - 1] == 'E') &&
-                (i < 2 || !sqlIdentifierContinuation(static_cast<unsigned char>(sql[i - 2])));
-            ++i;
-            while (i < sql.size()) {
-                if (escaped && sql[i] == '\\') {
-                    i += std::min<size_t>(2, sql.size() - i);
-                } else if (sql[i] == quote) {
-                    ++i;
-                    if (i < sql.size() && sql[i] == quote) ++i;
-                    else break;
-                } else {
-                    ++i;
-                }
-            }
+            i = sqlQuotedTokenEnd(sql, i);
         } else if (sql[i] == '$' &&
                    (i == 0 || !sqlIdentifierContinuation(static_cast<unsigned char>(sql[i - 1])))) {
             size_t end = i + 1;

@@ -1730,6 +1730,7 @@ struct ParseResult {
     // may report this error without broadening legacy SELECT parse policy
     // or inspecting rendered SQL text.
     bool rowCountSyntaxError = false;
+    bool invalidOutputAlias = false;
 
     bool isValid() const { return success && stmt != nullptr; }
     SqlCommand command() const { return stmt ? stmt->command : SqlCommand::Unknown; }

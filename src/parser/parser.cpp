@@ -2,7 +2,7 @@
 #include "parser/BetweenSyntax.h"
 #include "parser/ViewOptions.h"
 #include "catalog/catalog.h"
-#include "common/SqlTrivia.h"
+#include "common/SqlSyntax.h"
 #include "common/DbError.h"
 #include "common/IntegerTextCodec.h"
 #include "common/TimeoutSetting.h"
@@ -29,6 +29,7 @@ struct BindingParseContext {
     size_t base = 0;
     size_t pendingBase = 0;
     bool fetchGrammarError = false;
+    bool invalidOutputAlias = false;
     std::unordered_map<const std::string*, TokenProvenance> tokens;
 };
 thread_local BindingParseContext* bindingParse = nullptr;
@@ -827,7 +828,6 @@ static std::string normalizeEscapeStringToken(const std::string& token) {
             case 'n': decoded.push_back('\n'); continue;
             case 'r': decoded.push_back('\r'); continue;
             case 't': decoded.push_back('\t'); continue;
-            case '\n': continue;
             default: break;
         }
         if (escaped >= '0' && escaped <= '7') {
@@ -973,6 +973,10 @@ std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::st
     bool hasPosition = false;
     bool hasOverlaps = false;
     const auto emit = [&](std::string value, size_t begin, size_t end) {
+        if (error && !tokens.empty() && (isStringLiteralToken(value) || isBitStringLiteralToken(value)) &&
+            (isStringLiteralToken(tokens.back()) || isBitStringLiteralToken(tokens.back()))) {
+            *error = "unexpected adjacent string constants";
+        }
         if (value.size() == 8) {
             const auto keyword = toLower(value);
             hasPosition = hasPosition || keyword == "position";
@@ -986,10 +990,6 @@ std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::st
     const auto flush = [&](size_t end) {
         if (!cur.empty()) { emit(cur, curBegin, end); cur.clear(); }
     };
-    bool inString = false;
-    bool inEscapeString = false;
-    char stringChar = 0;
-    bool inIdentifier = false; // "quoted identifier"
     const auto identifierContinuation = [](unsigned char c) {
         return std::isalnum(c) || c == '_' || c == '$' || c >= 0x80;
     };
@@ -1001,7 +1001,7 @@ std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::st
         // quotes/newlines/semicolons, so function bodies survive tokenization.
         // Token shape: $tag$<body>$tag$; stripQuotes()/body extraction can
         // split it because the delimiter is recorded verbatim at both ends.
-        if (!inString && !inIdentifier && c == '$' &&
+        if (c == '$' &&
             (i == 0 || !identifierContinuation(static_cast<unsigned char>(sql[i - 1])))) {
             // Parse $tag$ opener: '$', {alpha|_|digit}*, '$' (tag must not
             // start with a digit, matching PostgreSQL). Empty tag ($$) is the
@@ -1049,79 +1049,34 @@ std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::st
                 // SQL execution validates the complete raw input first.
             }
         }
-        if (inString) {
-            cur += c;
-            if (c == stringChar) {
-                // With standard_conforming_strings, only E strings treat
-                // backslashes as escapes. A plain trailing backslash must
-                // not hide the closing quote or a subsequent block comment.
-                size_t backslashCount = 0;
-                if (inEscapeString) {
-                    for (size_t j = cur.size() - 2; j + 1 > 0 && cur[j] == '\\'; --j) {
-                        ++backslashCount;
-                    }
-                }
-                if (backslashCount % 2 != 0) continue;
-                // An E-string escaped quote followed immediately by its
-                // closing quote is not a doubled-quote escape. Check the
-                // backslash first, then the ordinary doubled-quote rule.
-                if (i + 1 < sql.size() && sql[i + 1] == stringChar) {
-                    cur += sql[i + 1];
-                    ++i;
-                    continue;
-                }
-                inString = false;
-                emit(inEscapeString ? normalizeEscapeStringToken(cur) : cur, curBegin, i + 1);
-                cur.clear();
-                inEscapeString = false;
-            }
-            continue;
-        }
-        if (inIdentifier) {
-            cur += c;
-            if (c == '"') {
-                if (i + 1 < sql.size() && sql[i + 1] == '"') {
-                    cur += sql[++i];
-                    continue;
-                }
-                inIdentifier = false;
-                emit(cur, curBegin, i + 1);
-                cur.clear();
-            }
-            continue;
-        }
         if (c == '\'' || c == '"') {
-            if (c == '\'' && (cur == "E" || cur == "e")) {
-                inString = true;
-                inEscapeString = true;
-                stringChar = '\'';
-                cur += c;
-                continue;
+            const bool escaped = c == '\'' && (cur == "E" || cur == "e");
+            const bool bit = c == '\'' && (cur == "B" || cur == "b" || cur == "X" || cur == "x");
+            const size_t begin = escaped || bit ? curBegin : i;
+            if (!escaped && !bit) flush(i);
+            std::string literal = bit ? cur : std::string{};
+            cur.clear();
+            const size_t end = visitSqlQuotedToken(sql, i, escaped, [&](size_t first, size_t after) {
+                const bool continuation = first != i;
+                if (continuation) literal.pop_back();
+                if (escaped) {
+                    const auto part = normalizeEscapeStringToken("E" + sql.substr(first, after - first));
+                    literal.append(part, continuation ? 1 : 0);
+                } else {
+                    const size_t from = first + (continuation ? 1 : 0);
+                    literal.append(sql, from, after - from);
+                }
+            });
+            if (end == std::string::npos) {
+                if (error) {
+                    *error = c == '"' ? "unterminated quoted identifier" : "unterminated quoted string";
+                    return tokens;
+                }
+                emit(sql.substr(begin), begin, sql.size());
+                break;
             }
-            // PostgreSQL bit-string constants have no whitespace between the
-            // B/X introducer and the quote. Preserve the introducer in the
-            // token so the expression analyzer can distinguish them from
-            // ordinary unknown string literals.
-            if (c == '\'' &&
-                (cur == "B" || cur == "b" || cur == "X" || cur == "x")) {
-                inString = true;
-                inEscapeString = false;
-                stringChar = '\'';
-                cur += c;
-                continue;
-            }
-            if (!cur.empty()) {
-                flush(i);
-            }
-            if (c == '\'') {
-                inString = true;
-                inEscapeString = false;
-                stringChar = '\'';
-            } else {
-                inIdentifier = true;
-            }
-            if (cur.empty()) curBegin = i;
-            cur += c;
+            emit(std::move(literal), begin, end);
+            i = end - 1;
             continue;
         }
         if (std::isspace(static_cast<unsigned char>(c))) {
@@ -1229,10 +1184,6 @@ std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::st
         }
         if (cur.empty()) curBegin = i;
         cur += c;
-    }
-    if (error && (inString || inIdentifier)) {
-        *error = inIdentifier ? "unterminated quoted identifier" : "unterminated quoted string";
-        return tokens;
     }
     if (!cur.empty()) {
         emit(cur, curBegin, sql.size());
@@ -2098,6 +2049,7 @@ ParseResult SQLParser::parseForBinding(const std::string& sql) {
     bindingParse = &context;
     struct Restore { BindingParseContext* saved; ~Restore() { bindingParse = saved; } } restore{saved};
     auto parsed=parse(sql);
+    parsed.invalidOutputAlias = context.invalidOutputAlias;
     if(context.fetchGrammarError) {
         parsed.success=false;parsed.error="WITH TIES cannot be specified without ORDER BY clause";
     }
@@ -2151,6 +2103,25 @@ std::optional<std::string> SQLParser::parseRawSyntax(const std::string& sql) {
         parameter < tokens.size() &&
         findTimeoutParameter(toLower(parseRoutineIdentifier(tokens[parameter]))) &&
         (parameter + 1 == tokens.size() || tokens[parameter + 1].rfind('.', 0) != 0);
+    if (command == "select") {
+        for (size_t i = head + 2; i < tokens.size(); ++i) {
+            // A value after a comma, opening delimiter or equality operator
+            // starts an expression. Only reparse a potential alias position.
+            const auto& previous = tokens[i - 1];
+            if (previous == "," || previous == "(" || previous == "[" || previous == "=") continue;
+            const auto& token = tokens[i];
+            if (!isNumericToken(token) && !isStringLiteralToken(token) && !isBitStringLiteralToken(token))
+                continue;
+            try {
+                const auto parsed = parseForBinding(sql);
+                if (parsed.invalidOutputAlias) return parsed.error;
+            } catch (const DbError&) {
+                // Other parse or declaration failures belong to their existing
+                // diagnostic phase before execution of the affected statement.
+            }
+            break;
+        }
+    }
     if (!dropDomain && !timeoutUtility) return std::nullopt;
     // This audited owner only parses the target envelope/tail. It leaves
     // namespace existence, domain-kind checks and dependencies to execution.
@@ -3694,6 +3665,19 @@ static ExprPtr parseSimpleExpr(const std::vector<std::string>& tokens, size_t& p
     return parseExpr(tokens, pos);
 }
 
+// PostgreSQL 18 kwlist.h marks these words AS_LABEL. The other
+// keywords may name an output column without AS at the end of a target.
+static bool bareOutputLabel(const std::string& word) {
+    static const std::set<std::string> needsAs = {
+        "array", "as", "char", "character", "create", "day", "except", "fetch",
+        "filter", "for", "from", "grant", "group", "having", "hour", "intersect",
+        "into", "isnull", "limit", "minute", "month", "notnull", "offset", "on",
+        "order", "over", "overlaps", "precision", "returning", "second", "to",
+        "union", "varying", "where", "window", "with", "within", "without", "year"
+    };
+    return !needsAs.count(SQLParser::toLower(word));
+}
+
 // 解析单个 SELECT 项（expr [AS alias]）
 static SelectItem parseSelectItem(const std::vector<std::string>& tokens, size_t& pos) {
     SelectItem item;
@@ -3703,14 +3687,24 @@ static SelectItem parseSelectItem(const std::vector<std::string>& tokens, size_t
         if (found != bindingParse->tokens.end() && pos <= found->second.spans.size())
             item.sourceExpressionEnd = found->second.spans[pos - 1].second;
     }
-    if (pos < tokens.size() && SQLParser::toLower(tokens[pos]) == "as") {
+    if (pos == tokens.size()) return item;
+    const auto& token = tokens[pos];
+    if (SQLParser::toLower(token) == "as") {
         ++pos;
         if (pos < tokens.size()) item.alias = tokens[pos++];
-    } else if (pos < tokens.size() && !SQLParser::isKeyword(tokens[pos])
-               && tokens[pos] != "," && tokens[pos] != "from"
-               && tokens[pos] != ")" && tokens[pos] != ";") {
-        // Implicit alias (no AS keyword)
-        item.alias = tokens[pos++];
+    } else if (token != "," && token != ")" && token != ";") {
+        // Do not consume a keyword that still belongs to an expression or
+        // following clause in a grammar this parser has not yet exhausted.
+        const bool endOfTarget = pos + 1 == tokens.size() || tokens[pos + 1] == "," ||
+            tokens[pos + 1] == ")" || tokens[pos + 1] == ";" ||
+            SQLParser::toLower(tokens[pos + 1]) == "from";
+        if ((!SQLParser::isKeyword(token) || endOfTarget) && bareOutputLabel(token))
+            item.alias = tokens[pos++];
+    }
+    if (!item.alias.empty() && (isNumericToken(item.alias) || isStringLiteralToken(item.alias) ||
+                                isBitStringLiteralToken(item.alias))) {
+        if (bindingParse) bindingParse->invalidOutputAlias = true;
+        retainDeclarationSyntaxError(DbError("42601", "a column alias must be an identifier"));
     }
     return item;
 }
@@ -7379,9 +7373,8 @@ ParseResult SQLParser::parseSet(const std::string& sql) {
     const bool dedicatedTimeZone = pos + 1 < tokens.size() &&
         toLower(tokens[pos]) == "time" && toLower(tokens[pos + 1]) == "zone";
     if (genericTimeZone || dedicatedTimeZone || workMem || timeout) {
-        // Only this statement's scalar SET grammar needs local raw spans.
-        // Preserve newline string continuation; normalized execution SQL has
-        // already collapsed precisely the whitespace that matters here.
+        // Numeric SET values can contain adjacent numeric and punctuation
+        // tokens. Retain their raw offsets to distinguish intervening spaces.
         BindingParseContext context{sql};
         auto* previous = bindingParse;
         bindingParse = &context;
@@ -7423,35 +7416,9 @@ ParseResult SQLParser::parseSet(const std::string& sql) {
                 if (!std::isalnum(c) && c != '_' && c != '$' && c < 0x80) return false;
             return true;
         };
-        const auto continuation = [&](size_t before, size_t after) {
-            if (sql[spans[after].first] != '\'') return false;
-            const size_t begin = spans[before].second, limit = spans[after].first;
-            bool newline = false;
-            for (size_t i = begin; i < limit;) {
-                if (std::isspace(static_cast<unsigned char>(sql[i]))) {
-                    newline = newline || sql[i] == '\n' || sql[i] == '\r';
-                    ++i;
-                } else if (sql[i] == '-' && i + 1 < limit && sql[i + 1] == '-') {
-                    i += 2;
-                    while (i < limit && sql[i] != '\n' && sql[i] != '\r') ++i;
-                } else return false; // block comments do not continue Sconst
-            }
-            return newline;
-        };
         const auto stringValue = [&](size_t& at, std::string& result) {
             if (at == end || !isStringLiteralToken(values[at])) return false;
-            const size_t raw = spans[at].first;
-            const bool escape = (sql[raw] == 'e' || sql[raw] == 'E') &&
-                raw + 1 < sql.size() && sql[raw + 1] == '\'';
-            const bool canContinue = sql[raw] == '\'' || escape;
             result = values[at++];
-            while (canContinue && at < end && isStringLiteralToken(values[at]) &&
-                   continuation(at - 1, at)) {
-                const auto next = escape ? normalizeEscapeStringToken("E" + values[at]) : values[at];
-                result.pop_back();
-                result += next.substr(1);
-                ++at;
-            }
             return true;
         };
         if (dedicatedTimeZone && first == "interval") {
@@ -7537,12 +7504,7 @@ ParseResult SQLParser::parseSet(const std::string& sql) {
     if (pos < tokens.size() &&
         toLower(parseRoutineIdentifier(tokens[pos])) == "search_path" &&
         (pos + 1 == tokens.size() || tokens[pos + 1] != ".")) {
-        BindingParseContext context{sql};
-        auto* previous = bindingParse;
-        bindingParse = &context;
-        struct Restore { BindingParseContext* previous; ~Restore() { bindingParse = previous; } } restore{previous};
-        const auto values = tokenize(sql);
-        const auto& spans = context.tokens.at(values.data()).spans;
+        const auto& values = tokens;
         size_t end = values.size();
         if (end && values[end - 1] == ";") --end;
         size_t at = pos + 1;
@@ -7565,20 +7527,6 @@ ParseResult SQLParser::parseSet(const std::string& sql) {
             stmt->values = {"default"};
             r.success = true; r.stmt = std::move(stmt); return r;
         }
-        const auto continuation = [&](size_t before, size_t after) {
-            if (sql[spans[after].first] != '\'') return false;
-            bool newline = false;
-            for (size_t i = spans[before].second; i < spans[after].first;) {
-                if (std::isspace(static_cast<unsigned char>(sql[i]))) {
-                    newline = newline || sql[i] == '\n' || sql[i] == '\r';
-                    ++i;
-                } else if (sql[i] == '-' && i + 1 < spans[after].first && sql[i + 1] == '-') {
-                    i += 2;
-                    while (i < spans[after].first && sql[i] != '\n' && sql[i] != '\r') ++i;
-                } else return false;
-            }
-            return newline;
-        };
         const auto identifier = [](const std::string& token) {
             if (token.size() >= 2 && token.front() == '"' && token.back() == '"')
                 return token.size() > 2;
@@ -7592,19 +7540,7 @@ ParseResult SQLParser::parseSet(const std::string& sql) {
         for (;;) {
             std::string argument;
             if (isStringLiteralToken(values[at])) {
-                const size_t raw = spans[at].first;
-                const bool escape = (sql[raw] == 'e' || sql[raw] == 'E') &&
-                    raw + 1 < sql.size() && sql[raw + 1] == '\'';
-                const bool canContinue = escape || sql[raw] == '\'';
-                std::string literal = values[at++];
-                while (canContinue && at < end && isStringLiteralToken(values[at]) &&
-                       continuation(at - 1, at)) {
-                    const auto next = escape ? normalizeEscapeStringToken("E" + values[at]) : values[at];
-                    literal.pop_back();
-                    literal += next.substr(1);
-                    ++at;
-                }
-                argument = quoteIdentifier(stripQuotes(literal));
+                argument = quoteIdentifier(stripQuotes(values[at++]));
             } else if (identifier(values[at])) {
                 const bool quoted = values[at].front() == '"';
                 const std::string word = toLower(values[at]);

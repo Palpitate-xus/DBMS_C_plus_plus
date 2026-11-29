@@ -11,6 +11,7 @@
 
 #include "utils/prepared_stmts.h"
 #include "common/DbError.h"
+#include "common/SqlSyntax.h"
 #include "parser/query_binding.h"
 
 #include <algorithm>
@@ -33,9 +34,7 @@ bool collectDollarParameters(const std::string& sql,
                              std::string& error) {
     refs.clear();
     error.clear();
-    bool singleQuoted = false;
-    bool escapeSingleQuoted = false;
-    bool doubleQuoted = false;
+    if (sql.find('$') == std::string::npos) return true;
     bool lineComment = false;
     size_t blockCommentDepth = 0;
     std::string dollarDelimiter;
@@ -63,25 +62,6 @@ bool collectDollarParameters(const std::string& sql,
             }
             continue;
         }
-        if (singleQuoted) {
-            if (escapeSingleQuoted && c == '\\' && i + 1 < sql.size()) {
-                ++i;
-            } else if (c == '\'' && i + 1 < sql.size() && sql[i + 1] == '\'') {
-                ++i;
-            } else if (c == '\'') {
-                singleQuoted = false;
-                escapeSingleQuoted = false;
-            }
-            continue;
-        }
-        if (doubleQuoted) {
-            if (c == '"' && i + 1 < sql.size() && sql[i + 1] == '"') {
-                ++i;
-            } else if (c == '"') {
-                doubleQuoted = false;
-            }
-            continue;
-        }
         if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
             lineComment = true;
             ++i;
@@ -92,16 +72,8 @@ bool collectDollarParameters(const std::string& sql,
             ++i;
             continue;
         }
-        if (c == '\'') {
-            singleQuoted = true;
-            escapeSingleQuoted = i > 0 &&
-                (sql[i - 1] == 'e' || sql[i - 1] == 'E') &&
-                (i < 2 || (!std::isalnum(static_cast<unsigned char>(sql[i - 2])) &&
-                           sql[i - 2] != '_' && sql[i - 2] != '$'));
-            continue;
-        }
-        if (c == '"') {
-            doubleQuoted = true;
+        if (c == '\'' || c == '"') {
+            i = sqlQuotedTokenEnd(sql, i) - 1;
             continue;
         }
         // Consume an unquoted identifier as one token. A dollar sign is a
@@ -268,33 +240,20 @@ void ps_inferBoundParameterTypes(const PreparedQuery& query, std::vector<std::st
 // Split an EXECUTE argument list on top-level commas (quote/paren aware).
 std::vector<std::string> ps_splitExecuteArgs(const std::string& in) {
     std::vector<std::string> out;
-    std::string cur;
-    bool inS = false, inD = false;
+    const auto protectedBytes = sqlProtectedBytes(in);
+    size_t begin = 0;
     int depth = 0;
     for (size_t i = 0; i < in.size(); ++i) {
-        char c = in[i];
-        if (inS) {
-            cur += c;
-            if (c == '\'') {
-                if (i + 1 < in.size() && in[i + 1] == '\'') { cur += in[i + 1]; ++i; }
-                else inS = false;
-            }
-            continue;
+        if (protectedBytes[i]) continue;
+        const char c = in[i];
+        if (c == '(' || c == '[') ++depth;
+        else if ((c == ')' || c == ']') && depth > 0) --depth;
+        else if (c == ',' && depth == 0) {
+            out.push_back(ps_trim(in.substr(begin, i - begin)));
+            begin = i + 1;
         }
-        if (inD) {
-            cur += c;
-            if (c == '\\') { if (i + 1 < in.size()) cur += in[++i]; }
-            else if (c == '"') inD = false;
-            continue;
-        }
-        if (c == '\'') { inS = true; cur += c; continue; }
-        if (c == '"') { inD = true; cur += c; continue; }
-        if (c == '(' || c == '[') { ++depth; cur += c; continue; }
-        if (c == ')' || c == ']') { if (depth > 0) --depth; cur += c; continue; }
-        if (c == ',' && depth == 0) { out.push_back(ps_trim(cur)); cur.clear(); continue; }
-        cur += c;
     }
-    if (!cur.empty() || !out.empty()) out.push_back(ps_trim(cur));
+    if (!in.empty()) out.push_back(ps_trim(in.substr(begin)));
     return out;
 }
 

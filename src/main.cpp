@@ -978,21 +978,20 @@ static string legacySqlLexicalCopy(const string& sql) {
             out += ' ';
             i = after;
         } else if (sql[i] == '\'' || sql[i] == '"') {
-            const size_t begin = i++;
-            const char quote = sql[begin];
-            const bool escaped = quote == '\'' && begin > 0 &&
-                (sql[begin - 1] == 'e' || sql[begin - 1] == 'E') &&
-                (begin < 2 || !dbms::sqlIdentifierContinuation(
-                    static_cast<unsigned char>(sql[begin - 2])));
-            while (i < sql.size()) {
-                if (escaped && sql[i] == '\\') {
-                    i += std::min<size_t>(2, sql.size() - i);
-                } else if (sql[i++] == quote) {
-                    if (i < sql.size() && sql[i] == quote) ++i;
-                    else break;
-                }
+            const size_t begin = i;
+            const bool escaped = dbms::sqlEscapeStringAt(sql, begin);
+            bool continued = false;
+            i = dbms::visitSqlQuotedToken(sql, begin, escaped, [&](size_t first, size_t) {
+                continued = continued || first != begin;
+            });
+            if (i == string::npos) return sql;
+            if (continued) {
+                const size_t tokenStart = escaped ? begin - 1 : begin;
+                if (escaped) out.pop_back(); // the canonical token already contains the decoded value
+                out += dbms::SQLParser::tokenize(sql.substr(tokenStart, i - tokenStart)).front();
+            } else {
+                out.append(sql, begin, i - begin);
             }
-            out.append(sql, begin, i - begin);
         } else if (sql[i] == '$' && protectedBytes[i]) {
             const size_t tagEnd = sql.find('$', i + 1);
             if (tagEnd == string::npos) return sql;
@@ -9597,7 +9596,8 @@ static bool evaluateQueryRowCount(const string& expression, Session& s,
     }
 }
 
-static bool handleFromlessSelect(const string& sql, Session& s) {
+static bool handleFromlessSelect(const string& sql, Session& s,
+                                 const dbms::SelectStmt* parsed = nullptr) {
     string cols = trim(string(sql.substr(6)));
     if (!cols.empty() && cols.back() == ';') cols.pop_back();
     cols = trim(cols);
@@ -9954,7 +9954,8 @@ static bool handleFromlessSelect(const string& sql, Session& s) {
         }
         appendValue(std::move(value), isNull, std::move(typeName), std::move(actual),std::move(declaration));
     };
-    for (const string& item : items) {
+    for (size_t index = 0; index < items.size(); ++index) {
+        const string& item = items[index];
         if (item.empty()) {
             cout << "SQL syntax error: empty projection item" << endl;
             return true;
@@ -9981,6 +9982,18 @@ static bool handleFromlessSelect(const string& sql, Session& s) {
                         disp = tail;
                         expr = trim(item.substr(0, ai));
                     }
+                }
+            } else if (parsed && parsed->selectList.size() == items.size()) {
+                const auto& target = parsed->selectList[index];
+                // An implicit alias belongs to the result column. Evaluate
+                // the expression at its original offsets without the alias.
+                if (!target.alias.empty() && target.expr &&
+                    target.expr->sourceBegin < target.sourceExpressionEnd &&
+                    target.sourceExpressionEnd <= sql.size()) {
+                    expr = sql.substr(target.expr->sourceBegin,
+                                      target.sourceExpressionEnd - target.expr->sourceBegin);
+                    disp = target.alias.front() == '"' ? decodeQuotedIdentifier(target.alias)
+                                                       : toLower(target.alias);
                 }
             }
         }
@@ -19747,9 +19760,6 @@ static string expandSessionUserVariables(const string& input,
         if (equal != string::npos) assignmentEnd = equal + 1;
     }
 
-    bool singleQuoted = false;
-    bool doubleQuoted = false;
-    bool escapeString = false;
     bool lineComment = false;
     unsigned blockCommentDepth = 0;
     string dollarTag;
@@ -19787,27 +19797,6 @@ static string expandSessionUserVariables(const string& input,
             }
             continue;
         }
-        if (singleQuoted || doubleQuoted) {
-            output += c;
-            ++i;
-            const char quote = singleQuoted ? '\'' : '"';
-            if (singleQuoted && escapeString && c == '\\' &&
-                i < input.size()) {
-                output += input[i++];
-                continue;
-            }
-            if (c == quote) {
-                if (i < input.size() && input[i] == quote) {
-                    output += input[i++];
-                } else if (singleQuoted) {
-                    singleQuoted = false;
-                    escapeString = false;
-                } else {
-                    doubleQuoted = false;
-                }
-            }
-            continue;
-        }
         if (c == '-' && i + 1 < input.size() && input[i + 1] == '-') {
             output += "--";
             i += 2;
@@ -19821,14 +19810,9 @@ static string expandSessionUserVariables(const string& input,
             continue;
         }
         if (c == '\'' || c == '"') {
-            escapeString = c == '\'' && i > 0 &&
-                (input[i - 1] == 'e' || input[i - 1] == 'E') &&
-                (i < 2 || !std::isalnum(
-                    static_cast<unsigned char>(input[i - 2])));
-            output += c;
-            ++i;
-            singleQuoted = c == '\'';
-            doubleQuoted = c == '"';
+            const auto end = dbms::sqlQuotedTokenEnd(input, i);
+            output.append(input, i, end - i);
+            i = end;
             continue;
         }
         if (c == '$') {
@@ -29055,6 +29039,8 @@ static bool executeInternal(const string& rawSql, Session& s,
 
         dbms::SQLParser selectParser;
         const auto selectSyntax = selectParser.parseForBinding(effectiveRawSql);
+        if (selectSyntax.invalidOutputAlias)
+            throw dbms::DbError("42601", "a column alias must be an identifier");
         const auto* originalSelect = selectSyntax.isValid()
             ? dynamic_cast<const dbms::SelectStmt*>(selectSyntax.stmt.get()) : nullptr;
         shared_ptr<dbms::PreparedQuery> duplicateOrderAliasQuery;
@@ -29370,7 +29356,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             // canonical prepared provider above, never by a substring of
             // the projection (which also matched public.unnest and data).
             return handleFromlessSelect(
-                hasLeadingCte ? sql : effectiveRawSql, s);
+                hasLeadingCte ? sql : effectiveRawSql, s, hasLeadingCte ? nullptr : originalSelect);
         }
         string columns = trim(sql.substr(6, fromPos - 6));
         // Single-table alias detection (early): "from t [as] a ..." -- strip

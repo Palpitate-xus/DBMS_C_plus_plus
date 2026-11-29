@@ -33,5 +33,15 @@ int main() {
     assert(dbms::skipLeadingSqlTrivia("'/* literal */'") == 0);
     assert(dbms::skipLeadingSqlTrivia("\"-- identifier\"") == 0);
     assert(dbms::skipLeadingSqlTrivia("x /* not leading */") == 0);
+    const std::string parts = "'first' -- keep going\r\n' second'";
+    const auto tokens = dbms::SQLParser::tokenize("SELECT " + parts + ", $1");
+    assert((tokens == std::vector<std::string>{"SELECT", "'first second'", ",", "$1"}));
+    const auto parsed = dbms::SQLParser().parseForBinding("SELECT " + parts + " title, $1");
+    const auto* select = dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get());
+    assert(select && select->selectList.size() == 2);
+    const auto& first = select->selectList.front();
+    assert(first.alias == "title" && first.expr->sourceBegin == 7);
+    assert(first.sourceExpressionEnd == 7 + parts.size());
+    assert(select->selectList.back().expr->sourceBegin == 7 + parts.size() + 8);
     std::cout << "[SQL TRIVIA] passed\n";
 }
