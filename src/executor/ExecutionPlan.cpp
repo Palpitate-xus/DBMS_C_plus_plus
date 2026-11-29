@@ -352,6 +352,7 @@ struct PreparedSelectState {
     StorageEngine* engine;
     std::string dbname;
     TableSchema schema;
+    std::vector<std::string> physicalCellTypes;
     std::shared_ptr<PreparedQuery> query;
     SelectStmt* statement = nullptr;
     QueryRowDescriptor output;
@@ -480,8 +481,7 @@ struct PreparedSelectState {
             if(schema.cols[i].generatedKind=='v'){values.emplace_back();continue;}
             const auto& column = schema.cols[i];
             if (!projectedPhysicalColumns.empty() && !projectedPhysicalColumns[i]) {
-                values.emplace_back(ExprHelper::canonicalResultTypeName(column.dataType +
-                    (column.isArray ? "[]" : "")), "", true);
+                values.emplace_back(physicalCellTypes.at(i), "", true);
                 continue;
             }
             bool computedNull = false;
@@ -489,8 +489,7 @@ struct PreparedSelectState {
                 engine->extractColumnValue(raw, schema, i, dbname, true, &computedNull);
             const bool isNull = available ? nulls.at(i) : computedNull ||
                 (schema.cols[i].generatedKind != 'v' && source.lastColumnIsNull(i));
-            values.emplace_back(ExprHelper::canonicalResultTypeName(schema.cols[i].dataType +
-                (schema.cols[i].isArray ? "[]" : "")), std::move(value), isNull);
+            values.emplace_back(physicalCellTypes.at(i), std::move(value), isNull);
             if (physicalDeclaration && i < physicalDeclaration->size()) {
                 const auto& declaredField = physicalDeclaration->at(i).typeMetadata;
                 // The physical scan, persisted domain column and actual
@@ -1054,6 +1053,28 @@ static std::optional<int64_t> integerSortKey(const ExprValue& value) {
         return std::nullopt;
     return parsed;
 }
+
+// Both the key and its labels belong to the same prepared enum declaration.
+class EnumSortRanks {
+    std::unordered_map<std::string_view, int64_t> ranks_;
+    std::string baseType_, inputType_;
+public:
+    EnumSortRanks(const QueryComparisonBinding& order, const std::string& spelling,
+                  const DatumTypePtr& input) : baseType_(order.leftType) {
+        if (input && input->kind == DatumKind::Scalar && input->enumType && input->codecOid == order.enumTypeOid)
+            inputType_ = ExprHelper::canonicalResultTypeName(spelling);
+        ranks_.reserve(order.enumLabels.size());
+        for (size_t i = 0; i < order.enumLabels.size(); ++i)
+            ranks_.emplace(order.enumLabels[i], static_cast<int64_t>(i));
+    }
+    std::optional<int64_t> rank(const ExprValue& value) const {
+        if (value.isNull || (value.typeName != baseType_ && (inputType_.empty() || value.typeName != inputType_))) return {};
+        const auto found = ranks_.find(value.value);
+        // Leave an unknown label to the ordinary comparator if the sort needs it.
+        if (found == ranks_.end()) return {};
+        return found->second;
+    }
+};
 
 // A single typed comparison owner for top-level and inside-aggregate sorting.
 // Callers handle NULL placement/direction; this function never evaluates keys.
@@ -1740,13 +1761,14 @@ class PreparedSortOp final : public Operator {
     bool deferredPhysicalRows_ = false;
     Row current_;
     mutable OrdinarySortComparisons comparisons_;
+    std::vector<std::optional<EnumSortRanks>> enumRanks_;
     const Row& current() const {return budgeted_?current_:rows_.at(position_-1);}
     bool less(const Row& left,const Row& right) {
         for(size_t i=0;i<state_->keys.size();++i) {
             const auto& a=left.keys[i];const auto& b=right.keys[i];const auto& key=state_->keys[i];
             if(a.isNull || b.isNull) {if(a.isNull==b.isNull)continue;return a.isNull==key.nullsFirst;}
             int order;
-            if(!key.enumComparison && a.typeName==b.typeName && left.integerKeys[i] && right.integerKeys[i]) {
+            if(a.typeName==b.typeName && left.integerKeys[i] && right.integerKeys[i]) {
                 const auto x=*left.integerKeys[i],y=*right.integerKeys[i];order=(x>y)-(x<y);
             } else order=budgeted_?comparisons_.compare(i,state_->evaluator,a,b,key.enumComparison)
                 :comparePreparedOrderValues(state_->evaluator,a,b,key.enumComparison);
@@ -1845,6 +1867,19 @@ public:
             if (*select.limit <= std::numeric_limits<size_t>::max() - offset)
                 bound_ = offset + *select.limit;
         }
+        for (size_t i = 0; i < state_->keys.size(); ++i) {
+            const auto& key = state_->keys[i];
+            if (!key.enumComparison) continue;
+            if (enumRanks_.empty()) enumRanks_.resize(state_->keys.size());
+            if (key.target != PreparedSelectState::noTarget) {
+                const auto& field = state_->output.at(key.target);
+                enumRanks_[i].emplace(*key.enumComparison, field.type, field.typeMetadata);
+            } else if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(key.expression); ref && ref->binding) {
+                enumRanks_[i].emplace(*key.enumComparison, ref->binding->declaredType, ref->binding->typeMetadata);
+            } else {
+                enumRanks_[i].emplace(*key.enumComparison, "", nullptr);
+            }
+        }
         selectPhysicalKeyColumns();
     }
     ~PreparedSortOp() override {try{close();}catch(...) {}}
@@ -1928,8 +1963,10 @@ public:
             // Decode fixed-width keys once, after evaluating the original
             // expression. Comparisons and spill merges can reuse the key.
             row.integerKeys.reserve(row.keys.size());
-            for (const auto& value : row.keys)
-                row.integerKeys.push_back(integerSortKey(value));
+            for (size_t i = 0; i < row.keys.size(); ++i) {
+                row.integerKeys.push_back(!enumRanks_.empty() && enumRanks_[i]
+                    ? enumRanks_[i]->rank(row.keys[i]) : integerSortKey(row.keys[i]));
+            }
                 if (decodedKeys) row.context = {};
                 if (budgeted_) runs_->add(std::move(row));
                 else rows_.push_back(std::move(row));
@@ -2099,7 +2136,15 @@ public:
         const auto& select = state_->select();
         const bool ordinary = state_->aggregates.empty() && !select.having &&
             select.groupBy.empty() && select.groupByElems.empty();
-        for (const auto& value : values_) {
+        for (size_t i = 0; i < values_.size(); ++i) {
+            const auto& value = values_[i];
+            const auto& typeMetadata = state_->output.at(i).typeMetadata;
+            if (typeMetadata && typeMetadata->kind == DatumKind::Scalar && typeMetadata->enumType) {
+                // Each output position has one bound enum. Its exact label is an equality key.
+                if (value.isNull) key += "N;";
+                else key += "V" + std::to_string(value.value.size()) + ":" + value.value;
+                continue;
+            }
             if (isWalPositionOrderType(value.typeName)) {
                 key += value.isNull ? "N;" : pg_lsn::groupingKey(value.value);
                 continue;
@@ -7213,10 +7258,19 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
             state->sourceOrdinal = range.ordinal;
             if (range.columns.size() != state->schema.len())
                 throw DbError("0A000", "prepared plan requires a virtual or view source lowering");
-            for (size_t i = 0; i < range.columns.size(); ++i)
-                if (range.columns[i].name != state->schema.cols[i].dataName &&
-                    i>=select->fromClause->columnAliases.size())
+            state->physicalCellTypes.reserve(range.columns.size());
+            for (size_t i = 0; i < range.columns.size(); ++i) {
+                const auto& field = range.columns[i];
+                const auto& column = state->schema.cols[i];
+                if (field.name != column.dataName && i >= select->fromClause->columnAliases.size())
                     throw DbError("XX000", "prepared and physical source descriptors differ");
+                // A heap enum stores a label. Keep the type of this bound column,
+                // including its schema or domain, when constructing a source row.
+                const auto& type = field.typeMetadata;
+                const bool scalarEnum = type && type->kind == DatumKind::Scalar && type->enumType;
+                state->physicalCellTypes.push_back(ExprHelper::canonicalResultTypeName(
+                    scalarEnum ? field.type : column.dataType + (column.isArray ? "[]" : "")));
+            }
             break;
         }
         if (state->sourceOrdinal == PreparedSelectState::noTarget)
@@ -7795,6 +7849,7 @@ class PreparedSetSortOp final : public Operator {
     std::vector<std::pair<bool,bool>> directions_;
     std::vector<std::optional<QueryComparisonBinding>> enumComparisons_;
     std::vector<std::optional<SortTextComparison>> textComparisons_;
+    std::vector<std::optional<EnumSortRanks>> enumRanks_;
     size_t arity_;
     std::optional<size_t> bound_;
     KeyProjector projectKeys_;
@@ -7820,7 +7875,7 @@ class PreparedSetSortOp final : public Operator {
             if (auto& text = textComparisons_[key]) {
                 order = directions_[key].first ? text->compare(a.value, b.value)
                                                : text->compare(b.value, a.value);
-            } else if(integerCache_ && !enumComparisons_[key] && a.typeName==b.typeName &&
+            } else if(integerCache_ && a.typeName==b.typeName &&
                left.integerKeys.at(key) && right.integerKeys.at(key)) {
                 const auto x=*left.integerKeys[key],y=*right.integerKeys[key];
                 order=(x>y)-(x<y);
@@ -7859,10 +7914,17 @@ public:
                 (collation::isBinary(name) || name == "reverse" || name == "default" || name == "en_us.utf8")))
                 textComparisons_[key].emplace(name, rule.usesSystemLocale, field.typeOid == 1042);
         }
-        // Hidden VALUES keys already have a parallel cache vector. Ordinary
-        // set outputs need one only when their descriptor has an integer
-        // sort key. Text and record sorts do not allocate the cache.
-        integerCache_=bool(projectKeys_);
+        // Cache fixed-width order keys for integers, LSNs and enum positions.
+        for (size_t key = 0; key < columns_.size(); ++key) {
+            if (!enumComparisons_[key]) continue;
+            if (enumRanks_.empty()) enumRanks_.resize(columns_.size());
+            if (projectKeys_) enumRanks_[key].emplace(*enumComparisons_[key], "", nullptr);
+            else {
+                const auto& field = output.at(columns_[key]);
+                enumRanks_[key].emplace(*enumComparisons_[key], field.type, field.typeMetadata);
+            }
+        }
+        integerCache_ = bool(projectKeys_) || !enumRanks_.empty();
         if(!integerCache_)for(size_t key=0;key<columns_.size();++key) {
             const auto& type=output.at(columns_[key]).type;
             if (!enumComparisons_[key] &&
@@ -7917,8 +7979,8 @@ public:
                         row.integerKeys.resize(columns_.size());
                         for(size_t key=0;key<columns_.size();++key) {
                             const auto& value=projectKeys_?row.keys.at(columns_[key]):row.cells.at(columns_[key]);
-                            if (!enumComparisons_[key])
-                                row.integerKeys[key] = integerSortKey(value);
+                            row.integerKeys[key] = !enumRanks_.empty() && enumRanks_[key]
+                                ? enumRanks_[key]->rank(value) : integerSortKey(value);
                         }
                     }
                     runs_->add(std::move(row));

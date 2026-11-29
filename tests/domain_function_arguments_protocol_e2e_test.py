@@ -53,6 +53,35 @@ def run(wire, schema):
 
     enum_oid = int(wire.client.data_row_values(wire.send_statements(
         f"SELECT '{step}'::regtype::oid"))[0][0])
+    # Sorting uses each enum's own declaration, including through a derived table.
+    # A direct projection also tells the client which original column it returns.
+    table_oid = int(wire.client.data_row_values(wire.send_statements(
+        f"SELECT '{table}'::regclass::oid"))[0][0])
+    done = '完成'.encode()
+    for sql, oid, origin, values in [
+            (f'SELECT s AS v FROM {table} ORDER BY s', enum_oid, (table_oid, 2), [done, b'', None]),
+            (f'SELECT s AS v FROM (SELECT s FROM {table}) q ORDER BY 1 DESC',
+             enum_oid, (table_oid, 2), [None, b'', done]),
+            (f'WITH q AS (SELECT s FROM {table}) SELECT s AS v FROM q ORDER BY s LIMIT 1',
+             enum_oid, (table_oid, 2), [done]),
+            (f'SELECT s::text AS v FROM {table} ORDER BY b',
+             25, (0, 0), [b'', done, None]),
+            (f'SELECT DISTINCT s FROM {table} ORDER BY s NULLS FIRST',
+             enum_oid, (table_oid, 2), [None, done, b'']),
+            (f'SELECT s AS v FROM {table} UNION ALL SELECT s FROM {table} ORDER BY 1',
+             enum_oid, (0, 0), [done, done, b'', b'', None, None])]:
+        for fmt in (0, 1):
+            frames = wire.exchange(wire.parse(sql) + wire.packet(b'D', b'S\0') +
+                                   wire.bind(result_format=fmt) + wire.describe_portal() +
+                                   wire.execute() + wire.packet(b'S'))
+            assert [k for k, _ in frames] == [b'1', b't', b'T', b'2', b'T'] + [
+                b'D'] * len(values) + [b'C', b'Z'], (sql, frames)
+            name = b's' if sql.startswith('SELECT DISTINCT') else b'v'
+            for frame, format_code in [(frames[2], 0), (frames[4], fmt)]:
+                assert wire.client.row_description_fields([frame]) == [
+                    (name, *origin, oid, -1 if oid == 25 else 4, -1, format_code)], (sql, frame)
+            assert wire.client.data_row_values(frames) == [[v] for v in values], (sql, frames)
+            assert frames[-2:] == [(b'C', f'SELECT {len(values)}'.encode() + b'\0'), (b'Z', b'T')]
     for source in (table, view):
         for expr, result_type, labels in [
                 ('COALESCE(d,d)', 'delivery', ['完成', '', None]),

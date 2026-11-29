@@ -5068,23 +5068,27 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
                 return describePreparedResultShape(body, session, columns, types->second);
         }
     }
-    const auto describeViewWrite = [&] {
+    const auto describeBoundResult = [&](bool retainOrigins) {
         ProtocolSessionScope scope(session);
         const auto prepared = g_engine.prepareBoundQuery(session.currentDB, sql,
             protocolMetadataParameters(session, parameterOids), true);
+        if (retainOrigins && std::any_of(prepared.output.begin(), prepared.output.end(), [](const auto& field) {
+                return field.typeMetadata && field.typeMetadata->kind != DatumKind::Scalar;
+            })) return false;
         QueryResult shape;
         for (const auto& field : prepared.output) {
             shape.columns.push_back(field.name);
             shape.columnTypes.push_back(field.type);
         }
         columns = describeProtocolColumns(shape, sql, session, &prepared.output);
+        if (retainOrigins) retainPreparedProjectionOrigins(columns, prepared, session);
         return !columns.empty();
     };
     const auto* statement = syntax.parse().stmt.get();
     const auto* rootSelect = dynamic_cast<const SelectStmt*>(statement);
     if ((dynamic_cast<const WithStmt*>(statement) || (rootSelect && !rootSelect->ctes.empty())) &&
         view_write::targetsView(session, statement))
-        return describeViewWrite();
+        return describeBoundResult(false);
     if (describePreparedReturningDeclaration(sql, session, statement, columns, parameterOids)) return true;
     if (describeMaintenanceProgress(syntax, columns)) return true;
     if (describePreparedWindowHostResult(syntax,session,columns,parameterOids)) return true;
@@ -5099,6 +5103,19 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if (describePreparedHavingResult(syntax, session, columns, parameterOids)) return true;
     if (describePreparedConflictPredicateResult(syntax, session, columns, parameterOids)) return true;
     if(describePreparedRecursiveCteResult(syntax,session,columns,parameterOids))return true;
+    // ORDER BY can consume a different column than the one being returned.
+    // Describe an ordinary derived SELECT from its bound output, without opening it.
+    const auto* with = dynamic_cast<const WithStmt*>(statement);
+    const auto* sorted = with ? dynamic_cast<const SelectStmt*>(with->statement.get()) : rootSelect;
+    if (sorted && !sorted->orderBy.empty() && sorted->fromClause) {
+        const auto& definitions = with ? with->ctes : sorted->ctes;
+        const bool derived = sorted->fromClause->type == FromItem::Type::Subquery ||
+            (sorted->fromClause->type == FromItem::Type::Table && !definitions.empty());
+        if (derived && QueryPlanner::supportsPreparedSourceSelectPlan(*sorted) &&
+            std::all_of(definitions.begin(), definitions.end(), [](const auto& cte) {
+                return !cte.recursive && dynamic_cast<const SelectStmt*>(cte.query.get());
+            }) && describeBoundResult(true)) return true;
+    }
     auto betweenParameterOids = parameterOids;
     if (prepareProtocolRangeParameters(syntax, session, betweenParameterOids, &columns)) return true;
     if(describePreparedExplainResult(syntax,session,columns,parameterOids))return true;
@@ -5115,7 +5132,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if (((insert && !insert->returning.empty()) || (update && !update->returning.empty()) ||
          (remove && !remove->returning.empty())) &&
         view_write::targetsView(session, statement))
-        return describeViewWrite();
+        return describeBoundResult(false);
     if (const auto* shown = dynamic_cast<const SetStmt*>(parsed.stmt.get())) {
         const auto name = SQLParser::toLower(shown->name);
         if (shown->isShow && (name == "transaction_isolation" ||
