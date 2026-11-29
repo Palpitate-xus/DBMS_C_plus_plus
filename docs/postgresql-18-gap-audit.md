@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 有序的数组、字符串和整数筛选
+
+列出部门班次时已经可以同时指定工时空值位置和第二个排序列。汇总函数（FUNC-02）、分组查询（QRY-07）和生成列（CONS-05）仍为部分实现。已记录按列授权时的误拒绝，以及虚拟生成列允许用户自定义域类型的差异。[对照结果](test-report.md#shift-order-range) · [性能测试](performance-report-2026-10-30.md#shift-order-range-cost)
+
 ## 2026-11-29 · 分组汇总函数的筛选条件
 
 普通表中按生成列筛选后计数、求和及有序汇总的对照已更新。生成列（CONS-05）、分组（QRY-07）、汇总函数（FUNC-02）均保持部分实现。[具体查询与剩余差异](test-report.md#group-filter-values) · [性能报告](performance-report-2026-10-30.md#group-filter-cost)

@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-在 Linux 上装好编译依赖后，在项目根目录编译并查看版本号。[依赖列表](docs/PACKAGING.md#编译依赖)
+在 Linux 上安装编译依赖，然后在项目根目录运行以下命令。[依赖列表](docs/PACKAGING.md#编译依赖)
 
 ```sh
 cmake -S . -B build/cmake
@@ -12,7 +12,7 @@ cmake --build build/cmake --target dbms_main --parallel 2
 ./build/cmake/dbms_main --version
 ```
 
-用已有账号登录数据库后，试着建一张订单表，查出订购数量至少为 3 的订单。[启动和登录](docs/MANUAL.md#运行)
+首次使用请先按手册启动数据库并登录。下面的例子建一张订单表，再查出订购数量至少为 3 的订单。[启动和登录](docs/MANUAL.md#运行)
 
 ```sql
 CREATE TABLE orders (id integer PRIMARY KEY, quantity integer);
@@ -25,6 +25,13 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 [使用手册](docs/MANUAL.md#目录) · [文档目录](docs/README.md)
 
 ## 最近更新
+
+<details>
+<summary>汇总班次编号时，可以把工时未填的班次排在最后</summary>
+
+列出每个部门的班次编号时，可以先按工时排序，把没填工时的班次放在最后，再按编号排列工时相同的班次。以前这样写会报错。
+
+</details>
 
 <details>
 <summary>修复按工时筛选时漏算记录的问题</summary>
@@ -40,11 +47,4 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 </details>
 
-<details>
-<summary>列名里有加号，也能正确分组</summary>
-
-如果工时表有一列叫“早班+晚班”，现在可以按这列的值统计班次数。以前数据库有时会把列名里的加号当成加法。
-
-</details>
-
-[完整更新日志](CHANGELOG.md)
+[查看更早的更新](docs/archive/CHANGELOG.md)

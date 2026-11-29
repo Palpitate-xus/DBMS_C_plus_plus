@@ -55,13 +55,10 @@ def main():
     assert changelog.count("<details") == changelog.count("</details>") == 3
     assert changelog.startswith("# 更新日志\n")
     # Catch reports or older entries accidentally left visible between cards.
-    for section, destination in (
-        (readme.split("## 最近更新", 1)[1], "CHANGELOG.md"),
-        (changelog[len("# 更新日志"):], "docs/archive/CHANGELOG.md"),
-    ):
+    for section in (readme.split("## 最近更新", 1)[1], changelog[len("# 更新日志"):]):
         outside_cards = re.sub(r"^<details>\n.*?^</details>$", "", section, flags=re.M | re.S)
         link = re.fullmatch(r"\[([^\]\n]+)\]\(([^)]+)\)", outside_cards.strip())
-        assert link and link.group(2) == destination, outside_cards
+        assert link and link.group(2) == "docs/archive/CHANGELOG.md", outside_cards
     for stale_marker in (*canonical, "发行标识为 v", "当前状态（", "性能与并发硬化轮次",
                          "### 并发测试结果", "### 新增功能 (Phase"):
         assert stale_marker not in readme, "README retains %s" % stale_marker

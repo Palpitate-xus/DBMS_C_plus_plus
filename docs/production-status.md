@@ -6,6 +6,10 @@
 
 截至 2026-11-29，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
+## 2026-11-29 · 按工时排列部门班次
+
+部门报表可以先按工时、再按编号排列班次，并指定未填工时的位置。已对照普通查询、预编译查询和重启后的结果。只有列级读取权限的账号执行有序数组汇总时仍可能被误拒绝。[示例](MANUAL.md#department-shifts) · [测试与限制](test-report.md#shift-order-range) · [筛选耗时](performance-report-2026-10-30.md#shift-order-range-cost)
+
 ## 2026-11-29 · 按工时条件统计记录
 
 按部门筛选自动换算的工时后，可以计数和求和，未填工时的记录仍可单独统计。已核对不同账号可读的记录、提交和回滚后的计数，以及重启后的结果。[实际示例](MANUAL.md#department-filter) · [验证范围](test-report.md#group-filter-values)

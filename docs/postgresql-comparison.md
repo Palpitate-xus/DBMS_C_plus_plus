@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 汇总时按多列排序和按整数范围筛选
+
+PostgreSQL 允许在汇总函数里按多列排序，每列分别指定方向和空值位置。PostgreSQL 的执行器会在逐行读取之前把表达式整理为执行指令。SQLite 的虚拟机用比较指令读取寄存器中的值，DuckDB 的比较表达式执行器按数据类型筛选行。[PostgreSQL 汇总函数语法](https://www.postgresql.org/docs/18/sql-expressions.html#SYNTAX-AGGREGATES) · [PostgreSQL 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c) · [SQLite 指令](https://sqlite.org/opcode.html) · [DuckDB 比较执行器](https://github.com/duckdb/duckdb/blob/main/src/execution/expression_executor/execute_comparison.cpp)
+
+本库在查询开始时识别只涉及一个普通有符号整数列的范围条件。符合条件的写法可以直接比较整数和空值。对自动换算列，每条记录仍读取自己的值。收集数组和拼接字符串时，每个排序条件单独解析。[实际 SQL](MANUAL.md#department-shifts) · [结果与权限限制](test-report.md#shift-order-range) · [同机计时](performance-report-2026-10-30.md#shift-order-range-cost)
+
 ## 2026-11-29 · 汇总前按工时筛选
 
 PostgreSQL 18.6 在执行汇总函数时先判断筛选条件，通过后才计算参数和排序表达式。SQLite 3.51.1 的同类查询返回两个部门各一条，其执行指令先比较条件，再将记录计入汇总。DuckDB 的汇总执行器也为带条件的输入准备筛选数据。[PostgreSQL 执行代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c) · [SQLite 汇总函数](https://www.sqlite.org/lang_aggfunc.html) · [DuckDB 执行代码](https://github.com/duckdb/duckdb/blob/main/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp)

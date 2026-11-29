@@ -620,6 +620,20 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="department-shifts"></a>
+### 按工时列出各部门的班次
+
+下面的报表把班次编号合在一行里。先按工时从少到多排列，未填工时的放在最后。工时相同，编号大的排在前面。
+
+```sql
+CREATE TABLE shift_log (id integer PRIMARY KEY, department text COLLATE "C", hours integer);
+INSERT INTO shift_log VALUES (1, 'A', 2), (2, 'A', NULL), (3, 'A', 2), (4, 'B', 1);
+SELECT department, string_agg(id::text, ',' ORDER BY hours NULLS LAST, id DESC) AS shifts
+FROM shift_log GROUP BY department ORDER BY department;
+```
+
+A 部门的结果是 `3,1,2`，B 部门是 `4`。要把未填工时的班次移到最前面，把 `NULLS LAST` 改成 `NULLS FIRST`。[测试结果](test-report.md#shift-order-range)
+
 <a id="department-filter"></a>
 ### 按部门数出工时超过一小时的记录
 
