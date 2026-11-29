@@ -51,6 +51,64 @@ def run(wire, schema):
     command(f'CREATE VIEW {view} AS SELECT id,s,d,n,b FROM {table}', 'CREATE VIEW')
     command(f'SET LOCAL search_path = {schema}, public', 'SET')
 
+    enum_oid = int(wire.client.data_row_values(wire.send_statements(
+        f"SELECT '{step}'::regtype::oid"))[0][0])
+    for source in (table, view):
+        for expr, result_type, labels in [
+                ('COALESCE(d,d)', 'delivery', ['完成', '', None]),
+                ('COALESCE(n,n)', 'nested', ['完成', '', None]),
+                ('COALESCE(n,d,s)', 'step', ['完成', '', None]),
+                ("COALESCE(d,'queued')", 'step', ['完成', '', 'queued']),
+                ('CASE WHEN id=1 THEN d ELSE d END', 'delivery', ['完成', '', None])]:
+            scalar(f'SELECT pg_typeof({expr})::text AS v FROM {source} ORDER BY id', [result_type] * 3)
+            sql = f'SELECT {expr} AS v FROM {source} ORDER BY id'
+            for fmt in (0, 1):
+                frames = wire.exchange(wire.parse(sql) + wire.packet(b'D', b'S\0') +
+                                       wire.bind(result_format=fmt) + wire.describe_portal() +
+                                       wire.execute() + wire.packet(b'S'))
+                assert [kind for kind, _ in frames] == [
+                    b'1', b't', b'T', b'2', b'T', b'D', b'D', b'D', b'C', b'Z'], (sql, frames)
+                for frame, format_code in [(frames[2], 0), (frames[4], fmt)]:
+                    assert wire.client.row_description_fields([frame]) == [
+                        (b'v', 0, 0, enum_oid, 4, -1, format_code)], (sql, frame)
+                assert wire.client.data_row_values(frames) == [
+                    [None if label is None else label.encode()] for label in labels], (sql, frames)
+                assert frames[-2:] == [(b'C', b'SELECT 3\0'), (b'Z', b'T')]
+    reject(f'SELECT COALESCE(d,b) FROM {table} LIMIT 0', '42846')
+    reject(f'SELECT COALESCE(d,id) FROM {table} WHERE false', '42804')
+    reject(f"SELECT COALESCE(d,'missing') FROM {table} WHERE false", '22P02')
+    scalar(f'SELECT pg_typeof(COALESCE(q.d,q.d))::text AS v '
+           f'FROM (SELECT id,d FROM {view}) q ORDER BY id', ['delivery'] * 3)
+
+    domain_oid = int(wire.client.data_row_values(wire.send_statements(
+        f"SELECT '{delivery}'::regtype::oid"))[0][0])
+    for oid, expected_type in [(domain_oid, b'delivery'), (enum_oid, b'step')]:
+        statement = b'fallback_' + expected_type
+        sql = f'SELECT COALESCE($1,d) AS v, pg_typeof(COALESCE($1,d))::text AS t FROM {table} ORDER BY id'
+        frames = wire.exchange(wire.parse(sql, statement, (oid,)) +
+                               wire.packet(b'D', b'S' + statement + b'\0') + wire.packet(b'S'))
+        assert [k for k, _ in frames] == [b'1', b't', b'T', b'Z'], frames
+        assert frames[1][1] == b'\0\1' + oid.to_bytes(4, 'big'), frames
+        fields = [(b'v', 0, 0, enum_oid, 4, -1, 0), (b't', 0, 0, 25, -1, -1, 0)]
+        assert wire.client.row_description_fields(frames) == fields, frames
+        for value in ('完成'.encode(), b'', None):
+            frames = wire.exchange(wire.bind(statement, (value,), result_format=1) +
+                                   wire.describe_portal() + wire.execute() + wire.packet(b'S'))
+            assert [k for k, _ in frames] == [b'2', b'T', b'D', b'D', b'D', b'C', b'Z'], frames
+            assert wire.client.row_description_fields(frames) == [(*f[:-1], 1) for f in fields], frames
+            values = [value] * 3 if value is not None else ['完成'.encode(), b'', None]
+            assert wire.client.data_row_values(frames) == [[v, expected_type] for v in values], frames
+            assert frames[-2:] == [(b'C', b'SELECT 3\0'), (b'Z', b'T')], frames
+
+    command(f'CREATE DOMAIN {schema}.required_number AS integer NOT NULL', 'CREATE DOMAIN')
+    command(f'CREATE TABLE {schema}.shipments(id int PRIMARY KEY, code {schema}.required_number)',
+            'CREATE TABLE')
+    command(f'INSERT INTO {schema}.shipments VALUES (2,7)', 'INSERT 0 1')
+    joined = f'{table} j LEFT JOIN {schema}.shipments f ON j.id=f.id ORDER BY j.id'
+    for expr in ('COALESCE(f.code,f.code)', 'CASE WHEN j.id=1 THEN f.code ELSE f.code END'):
+        scalar(f'SELECT ({expr})::text AS v FROM {joined}', [None, '7', None])
+        scalar(f'SELECT pg_typeof({expr})::text AS v FROM {joined}', ['required_number'] * 3)
+
     for name in ('stage_name', 'min'):
         for declaration, label in ((delivery, 'domain'), (step, 'enum'), (archive, 'archive')):
             command(f'CREATE FUNCTION {schema}.{name}(p {declaration}) RETURNS text LANGUAGE SQL '

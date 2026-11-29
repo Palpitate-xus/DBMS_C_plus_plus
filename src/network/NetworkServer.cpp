@@ -2974,6 +2974,12 @@ void retainProtocolArrayConstructorModifiers(const std::string& sql,
 
 // A finite computed-output query host, separate from scalar-signature and
 // wire-parameter inference. Source columns retain their existing origin owner.
+bool conditionalResult(const Expr* value) {
+    if (dynamic_cast<const CaseExpr*>(value)) return true;
+    const auto* call = dynamic_cast<const FunctionCallExpr*>(value);
+    return call && call->schema.empty() && SQLParser::toLower(call->funcName) == "coalesce";
+}
+
 bool describePreparedOrdinarySourceResult(const ProtocolQuerySyntax& syntax, Session& session,
     std::vector<PgColumnDescription>& columns) {
     const auto& sql = syntax.sql();
@@ -3105,6 +3111,14 @@ bool describePreparedOrdinarySourceResult(const ProtocolQuerySyntax& syntax, Ses
     const auto prepared=g_engine.prepareBoundQuery(session.currentDB,sql,{},true);
     if(prepared.output.size()!=1)throw DbError("XX000","computed query output width differs from its descriptor");
     const auto& field=prepared.output.front();
+    if (conditionalResult(target) && field.typeMetadata && field.typeMetadata->kind == DatumKind::Scalar &&
+        field.typeOid && field.typeMetadata->actualOid == field.typeOid) {
+        QueryResult shape;
+        shape.columns.push_back(field.name);
+        shape.columnTypes.push_back(field.type);
+        columns = describeProtocolColumns(shape, sql, session, &prepared.output);
+        return true;
+    }
     const auto oid=mapBuiltinTypeNameToOid(field.type);
     // User/domain identities and their codecs retain their existing owners.
     // A same-spelled user type must never be relabeled as a physical builtin.
@@ -3402,9 +3416,9 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
        !select->valuesRows.empty() || !select->groupBy.empty() ||
        !select->groupByElems.empty() || select->having || select->distinct ||
        !select->distinctOn.empty() || !select->windowDefs.empty() ||
-       !select->locking.empty() || select->withTies ||
-       (select->fromClause && select->fromClause->type!=FromItem::Type::Table))return false;
+       !select->locking.empty() || select->withTies)return false;
     bool candidate=false,tableDescriptor=false;
+    bool conditionalSeen = false;
     std::function<bool(const Expr*)> ordinary=[&](const Expr* expression) {
         if(!expression)return true;
         if(expression->preparedSubquery || expression->type==ExprType::Subquery)return false;
@@ -3438,6 +3452,9 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                 // Route only this finite family through real declaration
                 // binding, including unknown parameters and invalid quoted
                 // case. Folding here admits analysis; it never picks a callee.
+                if (call->schema.empty() && name.name == "coalesce") conditionalSeen = true;
+                if (call->schema.empty() && (name.name == "coalesce" || name.name == "pg_typeof"))
+                    candidate = tableDescriptor = true;
                 if (settingCall || typedArrayCall) candidate = true;
                 if (typedArrayCall) tableDescriptor = true;
                 if(parsedName && (SQLParser::toLower(name.name)=="starts_with" || SQLParser::toLower(name.name)=="ascii" || SQLParser::toLower(name.name)=="chr" || SQLParser::toLower(name.name)=="strpos" || SQLParser::toLower(name.name)=="scale" || SQLParser::toLower(name.name)=="min_scale" || SQLParser::toLower(name.name)=="gcd" || SQLParser::toLower(name.name)=="lcm" || SQLParser::toLower(name.name)=="factorial"))candidate=true;
@@ -3485,6 +3502,8 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
         if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(expression))return ordinary(unary->operand.get());
         if(const auto* cast=dynamic_cast<const CastExpr*>(expression))return ordinary(cast->operand.get());
         if(const auto* conditional=dynamic_cast<const CaseExpr*>(expression)) {
+            conditionalSeen = true;
+            candidate = tableDescriptor = true;
             if(!ordinary(conditional->switchExpr.get()) || !ordinary(conditional->elseExpr.get()))return false;
             for(const auto& arm:conditional->whenClauses)
                 if(!ordinary(arm.first.get()) || !ordinary(arm.second.get()))return false;
@@ -3502,7 +3521,12 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
         return true;
     };
     if(!ordinary(select->whereClause.get()))return false;
+    conditionalSeen = false;
     for(const auto& target:select->selectList)if(!ordinary(target.expr.get()))return false;
+    const bool conditionalProjection = conditionalSeen;
+    if (select->fromClause && select->fromClause->type != FromItem::Type::Table && !conditionalProjection)
+        return false;
+    if (!select->fromClause && needsTableDescriptor && !conditionalProjection) return false;
     for(const auto& key:select->orderBy)if(!ordinary(key.expr.get()))return false;
     return needsTableDescriptor?tableDescriptor:candidate;
 }
@@ -5118,27 +5142,20 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         columns = describeProtocolColumns(shape, sql, session, &prepared.output);
         return !columns.empty();
     }
-    if(select && select->fromClause && select->fromClause->type==FromItem::Type::Table) {
-        // Ordinary parse above has no source spans. Bind projections that
-        // need actual column types or the original quoted routine identity.
-        const auto quotedSyntax=parser.parseForBinding(sql);
-        const auto* quotedSelect=quotedSyntax.isValid()
-            ?dynamic_cast<const SelectStmt*>(quotedSyntax.stmt.get()):nullptr;
-        if(quotedSelect && hasProtocolScalarSignatureCall(quotedSelect,session.currentDB,&sql,true)) {
-            // The same pure binder owns Parse validation and actual input
-            // types, including the element types selected by array calls.
-            auto* previous=currentSession();setCurrentSession(&session);
-            struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
-            const auto prepared=g_engine.prepareBoundQuery(session.currentDB,sql,
-                protocolMetadataParameters(session,parameterOids));
-            QueryResult shape;
-            for(const auto& field:prepared.output) {
-                shape.columns.push_back(field.name);
-                shape.columnTypes.push_back(field.type);
-            }
-            columns=describeProtocolColumns(shape,sql,session,&prepared.output);
-            return !columns.empty();
+    // The binding parser retains the original quoted names and source spans.
+    // Reuse its cached AST, including conditional expressions inside a cast.
+    if (select && hasProtocolScalarSignatureCall(statement, session.currentDB, &sql, true)) {
+        auto* previous=currentSession();setCurrentSession(&session);
+        struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
+        const auto prepared=g_engine.prepareBoundQuery(session.currentDB,sql,
+            protocolMetadataParameters(session,parameterOids));
+        QueryResult shape;
+        for(const auto& field:prepared.output) {
+            shape.columns.push_back(field.name);
+            shape.columnTypes.push_back(field.type);
         }
+        columns=describeProtocolColumns(shape,sql,session,&prepared.output);
+        return !columns.empty();
     }
     if (select && !select->fromClause && parameterOids.empty()) {
         // Query-host providers publish their genuine whole-bound static

@@ -497,7 +497,7 @@ struct FunctionCallExpr : public Expr {
     // inputs reuse this declaration, not protocol output's UNKNOWN fallback
     // or a second reconstruction of the routine's argument context.
     std::string resolvedResultType;
-    uint32_t preservedArrayDomainOid = 0;
+    DatumTypePtr commonResultMetadata;
 
     // Original typed ORDER expressions for the ordinary SUM/COUNT binding
     // receiver. These are not function arguments or rendered SQL literals.
@@ -546,7 +546,7 @@ struct CaseExpr : public Expr {
     std::vector<std::optional<QueryComparisonBinding>> simpleEnumComparisons;
     // Each WHEN compares the cached switch value using its own rule.
     std::vector<PredicateCollationBinding> simplePredicateCollations;
-    uint32_t preservedArrayDomainOid = 0;
+    DatumTypePtr commonResultMetadata;
     std::string resolvedResultType;
     CaseExpr() { type = ExprType::CaseExpr; }
     std::string toString() const override { return "CASE"; }

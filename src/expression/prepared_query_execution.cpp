@@ -79,7 +79,7 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
         target->simpleComparisonTypes = node->simpleComparisonTypes;
         target->simpleEnumComparisons = node->simpleEnumComparisons;
         target->resolvedResultType = node->resolvedResultType;
-        target->preservedArrayDomainOid = node->preservedArrayDomainOid;
+        target->commonResultMetadata = node->commonResultMetadata;
         target->switchExpr = copy(node->switchExpr); target->elseExpr = copy(node->elseExpr);
         for (const auto& arm : node->whenClauses) target->whenClauses.emplace_back(copy(arm.first),copy(arm.second));
         result = std::move(target);
@@ -89,7 +89,7 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
         target->sqlValue = node->sqlValue; target->sqlValuePrecision = node->sqlValuePrecision;
         target->setReturning = node->setReturning;
         target->resolvedResultType = node->resolvedResultType;
-        target->preservedArrayDomainOid = node->preservedArrayDomainOid;
+        target->commonResultMetadata = node->commonResultMetadata;
         target->identitySequenceOid = node->identitySequenceOid;
         target->distinct = node->distinct; target->orderBy = node->orderBy; target->hasOver = node->hasOver;
         for (const auto& key : node->aggregateOrderKeys)
@@ -285,6 +285,10 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         conditional->simpleEnumComparisons = std::move(enumComparisons);
         conditional->simplePredicateCollations = std::move(predicateCollations);
         if (conditional->whenClauses.empty()) {
+            // The surviving arm can carry the base type of a catalog declaration.
+            // Keep the bound CASE to return the common type, including for NULL.
+            if (conditional->commonResultMetadata && conditional->commonResultMetadata->kind == DatumKind::Scalar)
+                return std::nullopt;
             auto fallback = std::move(conditional->elseExpr);
             if (!fallback) fallback = constantExpression(ExprValue("unknown","",true),conditional);
             expression = withResultCollation(std::move(fallback), collation);
@@ -485,7 +489,7 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         // its real builtin identity before applying this rule; a quoted or
         // qualified stored function must retain ordinary argument demand.
         if (roles && roles->coalesce(call)) {
-            const auto type = roles->resultType(call); // full, unpruned metadata
+            const auto type = call->commonResultMetadata ? call->resolvedResultType : roles->resultType(call);
             const auto collation = ExprEvaluator::explicitCollationOf(call);
             bool knownPrefix = true;
             for (size_t i = 0; i < call->args.size(); ++i) {

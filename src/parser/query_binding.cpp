@@ -564,16 +564,60 @@ public:
         if (result && (!sameDomain || count != inputs.size())) result->commonDomain.reset();
         return result;
     }
-    DatumTypePtr uniformEnumInput(const std::vector<std::pair<std::string,const Expr*>>& inputs) {
-        if (inputs.empty()) return {};
-        const auto& [type, node] = inputs.front();
-        const auto oid = expressionTypeOid(node);
-        if (!oid || oid == mapBuiltinTypeNameToOid(type)) return {};
-        if (!std::all_of(inputs.begin(), inputs.end(), [&](const auto& input) {
-            return expressionTypeOid(input.second) == oid;
-        })) return {};
-        const auto declared = datumMetadata(type, node);
-        return declared && declared->enumType && declared->kind == DatumKind::Scalar ? declared : nullptr;
+    // Exact scalar domains survive only if every input has that declaration.
+    // For mixed inputs, use the catalog base types for common-type selection.
+    std::string catalogScalarCommonType(
+            const std::vector<std::pair<std::string,const Expr*>>& inputs,
+            const std::string& context) {
+        if (!metadata.datumType || !metadata.baseType || inputs.empty()) return {};
+        DatumTypePtr first;
+        bool uniform = true;
+        for (const auto& [type, node] : inputs) {
+            auto oid = expressionTypeOid(node);
+            if (!oid && dynamic_cast<const ParameterExpr*>(node) && type != "unknown") {
+                // A typed parameter may have a declaration before this expression
+                // has its own catalog identity.
+                if (const auto declaration = datumMetadata(type, node)) {
+                    oid = declaration->actualOid;
+                    valueTypeOids[node] = oid;
+                }
+            }
+            const auto actual = oid && oid != mapBuiltinTypeNameToOid(type) ? datumMetadata(type, node) : nullptr;
+            if (!actual || actual->kind != DatumKind::Scalar || !actual->codecOid ||
+                (!actual->enumType && actual->actualOid == actual->codecOid)) {
+                uniform = false;
+                continue;
+            }
+            if (!first) first = actual;
+            else if (first->actualOid != actual->actualOid) uniform = false;
+        }
+        if (!first) return {};
+        if (uniform && !first->qualifiedScalarName.empty()) return first->qualifiedScalarName;
+        std::vector<std::string> baseTypes;
+        baseTypes.reserve(inputs.size());
+        for (const auto& [type, node] : inputs)
+            baseTypes.push_back(metadata.baseType(type, expressionTypeOid(node)));
+        return selectCommonType(baseTypes, context);
+    }
+
+    void bindCommonScalarInput(ExprPtr& input, const std::string& spelling,
+            const std::string& type, const DatumTypePtr& result) {
+        if (!result) throw DbError("XX000", "conditional result type has no catalog declaration");
+        const auto oid = expressionTypeOid(input.get());
+        if (oid && oid == result->actualOid) return;
+        if (result->enumType) {
+            // Known enum inputs have already been matched by their base OID.
+            // UNKNOWN strings must be checked even in an arm that is never read.
+            if (spelling == "unknown") {
+                if (metadata.enumType && dynamic_cast<const LiteralExpr*>(input.get())) {
+                    const auto enumeration = metadata.enumType(type, result->codecOid);
+                    if (enumeration) validateEnumLiteral(input.get(), *enumeration);
+                }
+                inferMetadataInput(input.get(), type);
+            }
+            return;
+        }
+        coerceCaseInput(input, spelling, type);
     }
 
     std::string declaredType(const std::string& spelling,const Expr* node) {
@@ -1659,10 +1703,9 @@ public:
                 return call->resolvedResultType;
             }
             const bool coalesce = call->schema.empty() && grammarOperation == "coalesce";
-            const auto commonEnum = coalesce && metadata.baseType ? uniformEnumInput(argumentTypes) : nullptr;
-            const auto domains = coalesce && !commonEnum ? arrayDomainInputs(argumentTypes) : std::nullopt;
-            const auto type = commonEnum && !commonEnum->qualifiedScalarName.empty() ? commonEnum->qualifiedScalarName
-                : commonEnum ? metadata.baseType(first, commonEnum->actualOid)
+            const auto scalar = coalesce ? catalogScalarCommonType(argumentTypes, "COALESCE") : std::string{};
+            const auto domains = coalesce && scalar.empty() ? arrayDomainInputs(argumentTypes) : std::nullopt;
+            const auto type = !scalar.empty() ? scalar
                 : domains ? selectCommonType(domains->baseTypes, "COALESCE")
                 : metadata.boundFunctionType ? metadata.boundFunctionType(call, first,
                     call->args.empty() ? 0 : expressionTypeOid(call->args.front().get()))
@@ -1671,12 +1714,13 @@ public:
             // just like CAST and CASE. Returning only its spelling loses the
             // OID at query-output/child boundaries; never run it to infer one.
             call->resolvedResultType=declaredType(type.empty() ? first : type,call);
-            if (commonEnum) {
-                valueTypeOids[call] = commonEnum->actualOid;
-                valueTypeMetadata[call] = commonEnum;
+            if (!scalar.empty()) {
+                call->commonResultMetadata = datumMetadata(type, call);
+                for (size_t i = 0; i < call->args.size(); ++i)
+                    bindCommonScalarInput(call->args[i], argumentTypes[i].first, type, call->commonResultMetadata);
             } else if (domains && domains->commonDomain) {
-                call->preservedArrayDomainOid = domains->commonDomain->actualOid;
-                valueTypeOids[call] = call->preservedArrayDomainOid;
+                call->commonResultMetadata = domains->commonDomain;
+                valueTypeOids[call] = domains->commonDomain->actualOid;
                 valueTypeMetadata[call] = domains->commonDomain;
             } else if (domains) {
                 for (size_t i = 0; i < call->args.size(); ++i)
@@ -1799,42 +1843,25 @@ public:
             const auto elseType = expression(conditional->elseExpr,scopes);
             std::vector<std::string> resultTypes{elseType};
             resultTypes.insert(resultTypes.end(),thenTypes.begin(),thenTypes.end());
-            std::optional<QueryEnumType> resultEnum;
-            std::vector<bool> enumInputs(resultTypes.size(),false);
-            const auto collectEnum=[&](const Expr* value,const std::string& spelling,size_t position) {
-                if(const auto candidate=enumType(spelling,value)) {
-                    if(resultEnum && resultEnum->typeOid!=candidate->typeOid)
-                        throw DbError("42846","CASE cannot convert between distinct enum types");
-                    resultEnum=candidate;
-                    enumInputs[position]=true;
-                }
-            };
-            collectEnum(conditional->elseExpr.get(),elseType,0);
-            for(size_t i=0;i<thenTypes.size();++i)collectEnum(conditional->whenClauses[i].second.get(),thenTypes[i],i+1);
-            if(resultEnum)for(size_t i=0;i<resultTypes.size();++i)
-                if(enumInputs[i])resultTypes[i]=resultEnum->typeName;
             std::vector<std::pair<std::string,const Expr*>> modifierInputs{{elseType,conditional->elseExpr.get()}};
-            for(size_t i=0;i<thenTypes.size();++i)
-                modifierInputs.emplace_back(thenTypes[i],conditional->whenClauses[i].second.get());
-            const auto domains = resultEnum ? std::nullopt : arrayDomainInputs(modifierInputs);
-            const auto type = selectCommonType(domains ? domains->baseTypes : resultTypes,"CASE");
-            const auto modifier=commonModifier(modifierInputs,type);
-            if(resultEnum) {
-                if(elseType=="unknown")validateEnumLiteral(conditional->elseExpr.get(),*resultEnum);
-                for(size_t i=0;i<thenTypes.size();++i)if(thenTypes[i]=="unknown")
-                    validateEnumLiteral(conditional->whenClauses[i].second.get(),*resultEnum);
-                if (const auto common = uniformEnumInput(modifierInputs)) {
-                    conditional->resolvedResultType = common->qualifiedScalarName;
-                    valueTypeOids[conditional] = common->actualOid;
-                    valueTypeMetadata[conditional] = common;
-                    valueTypeModifiers[conditional] = modifier;
-                    return conditional->resolvedResultType.empty() ? type : conditional->resolvedResultType;
-                }
-                valueTypeOids[conditional]=resultEnum->typeOid;
+            for (size_t i = 0; i < thenTypes.size(); ++i)
+                modifierInputs.emplace_back(thenTypes[i], conditional->whenClauses[i].second.get());
+            const auto scalar = catalogScalarCommonType(modifierInputs, "CASE");
+            const auto domains = scalar.empty() ? arrayDomainInputs(modifierInputs) : std::nullopt;
+            const auto type = scalar.empty() ? selectCommonType(domains ? domains->baseTypes : resultTypes, "CASE") : scalar;
+            const auto modifier = commonModifier(modifierInputs, type);
+            if (!scalar.empty()) {
+                conditional->resolvedResultType = declaredType(type, conditional);
+                conditional->commonResultMetadata = datumMetadata(type, conditional);
+                bindCommonScalarInput(conditional->elseExpr, elseType, type, conditional->commonResultMetadata);
+                for (size_t i = 0; i < thenTypes.size(); ++i)
+                    bindCommonScalarInput(conditional->whenClauses[i].second, thenTypes[i], type, conditional->commonResultMetadata);
+                valueTypeModifiers[conditional] = modifier;
+                return conditional->resolvedResultType;
             }
             if (domains && domains->commonDomain) {
-                conditional->preservedArrayDomainOid = domains->commonDomain->actualOid;
-                valueTypeOids[conditional] = conditional->preservedArrayDomainOid;
+                conditional->commonResultMetadata = domains->commonDomain;
+                valueTypeOids[conditional] = domains->commonDomain->actualOid;
                 valueTypeMetadata[conditional] = domains->commonDomain;
                 valueTypeModifiers[conditional] = modifier;
                 return type;
@@ -1842,10 +1869,7 @@ public:
             coerceCaseInput(conditional->elseExpr,elseType,type,{},domains && domains->isDomain[0]);
             for (size_t i=0;i<thenTypes.size();++i)
                 coerceCaseInput(conditional->whenClauses[i].second,thenTypes[i],type,{},domains && domains->isDomain[i+1]);
-            // The common result owns a real catalog identity too. Preserve
-            // the existing enum owner; builtin CASE results must not become
-            // descriptor OID0 merely because their root is not a CAST.
-            const auto resultType=resultEnum?type:declaredType(type,conditional);
+            const auto resultType = declaredType(type, conditional);
             valueTypeModifiers[conditional]=modifier;
             return resultType;
         }

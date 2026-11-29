@@ -4817,6 +4817,8 @@ ExprValue ExprEvaluator::evalCase(const CaseExpr* e, const RowContext& ctx) cons
     if (!e) return ExprValue{};
     const auto resultCollation = resolvedExplicitResultCollation(e);
     auto withResultCollation = [&](ExprValue value) {
+        if (e->commonResultMetadata && e->commonResultMetadata->kind == DatumKind::Scalar)
+            value.typeName = e->resolvedResultType;
         applyResultCollation(value, resultCollation);
         return value;
     };
@@ -8670,10 +8672,10 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         const auto* argument = e->args.front().get();
         if (const auto* column = dynamic_cast<const ColumnRefExpr*>(argument); column && column->binding)
             oid = column->binding->typeOid;
-        else if (const auto* conditional = dynamic_cast<const CaseExpr*>(argument))
-            oid = conditional->preservedArrayDomainOid;
-        else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(argument))
-            oid = call->preservedArrayDomainOid;
+        else if (const auto* conditional = dynamic_cast<const CaseExpr*>(argument); conditional && conditional->commonResultMetadata)
+            oid = conditional->commonResultMetadata->actualOid;
+        else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(argument); call && call->commonResultMetadata)
+            oid = call->commonResultMetadata->actualOid;
         if (!oid) {
             const auto type = arrayExpressionType(argument,ctx,currentDB_,this,true,owner);
             oid = resolveDeclaredTypeName(type == "pg_lsn" ? "pg_catalog.pg_lsn" : type,
@@ -8693,6 +8695,21 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         // Send the real EXISTS consumer, not its multirow argument through
         // scalar evaluation/cardinality or the legacy text-table parser.
         return scalarSubqueryExecutor_(e, ctx);
+    }
+    if (name == "coalesce" && e->commonResultMetadata && e->commonResultMetadata->kind == DatumKind::Scalar) {
+        // Binding has checked the common type and inserted any conversions.
+        // A NULL produced by an outer join is valid even for a NOT NULL domain.
+        const auto finish = [&](ExprValue value) {
+            value.typeName = e->resolvedResultType;
+            if (!e->commonResultMetadata->enumType)
+                applyResultCollation(value, resolvedExplicitResultCollation(e));
+            return value;
+        };
+        for (const auto& argument : e->args) {
+            auto value = eval(argument.get(), ctx);
+            if (!value.isNull) return finish(std::move(value));
+        }
+        return finish(ExprValue(e->resolvedResultType, "", true));
     }
     // Fixed-result builtins can use the bound declaration during row
     // evaluation. Catalog callbacks still read the requested objects when

@@ -23398,6 +23398,8 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
         }
         if(const auto* call=dynamic_cast<const dbms::FunctionCallExpr*>(value)) {
             if(call->sqlValue!=dbms::FunctionCallExpr::SqlValue::None)return true;
+            if (call->schema.empty() && (dbms::SQLParser::toLower(call->funcName) == "coalesce" ||
+                dbms::SQLParser::toLower(call->funcName) == "pg_typeof")) return true;
             // Structured aggregate keys cannot fall through a text adapter
             // when the call is nested in an arithmetic/projection expression.
             // The existing whole-query shape gate still owns admissibility.

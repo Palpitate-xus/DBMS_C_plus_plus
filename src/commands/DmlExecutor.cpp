@@ -2003,7 +2003,7 @@ ExprPtr copyReturningExpression(const Expr* expression, const TableSchema& table
         target->simpleComparisonTypes = node->simpleComparisonTypes;
         target->simpleEnumComparisons = node->simpleEnumComparisons;
         target->resolvedResultType = node->resolvedResultType;
-        target->preservedArrayDomainOid = node->preservedArrayDomainOid;
+        target->commonResultMetadata = node->commonResultMetadata;
         target->switchExpr = copy(node->switchExpr); target->elseExpr = copy(node->elseExpr);
         for (const auto& arm : node->whenClauses)
             target->whenClauses.emplace_back(copy(arm.first), copy(arm.second));
@@ -2016,7 +2016,7 @@ ExprPtr copyReturningExpression(const Expr* expression, const TableSchema& table
         target->sqlValue = node->sqlValue; target->sqlValuePrecision = node->sqlValuePrecision;
         target->setReturning = node->setReturning;
         target->resolvedResultType = node->resolvedResultType;
-        target->preservedArrayDomainOid = node->preservedArrayDomainOid;
+        target->commonResultMetadata = node->commonResultMetadata;
         target->identitySequenceOid = node->identitySequenceOid;
         for (const auto& arg : node->args) target->args.push_back(copy(arg));
         result = std::move(target);
