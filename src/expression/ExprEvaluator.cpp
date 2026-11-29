@@ -6091,7 +6091,7 @@ ExprValue ExprEvaluator::castReferenceValue(const ExprValue& v,
     throw DbError("42846", "unsupported resolved scalar reference cast");
 }
 
-std::optional<ExprValue> ExprEvaluator::castToArrayDomain(const Expr* inputExpression,
+std::optional<ExprValue> ExprEvaluator::castToUserType(const Expr* inputExpression,
     const RowContext& context, const ExprValue& value, const std::string& qualifiedType) const {
     // The input resolver supplies an exact, schema-qualified custom type.
     // Builtin aliases and ordinary array casts do not enter this path.
@@ -6103,8 +6103,31 @@ std::optional<ExprValue> ExprEvaluator::castToArrayDomain(const Expr* inputExpre
     const auto database = currentDB_.empty() && session ? session->currentDB : currentDB_;
     auto& engine = sqlValueEngine_ ? *sqlValueEngine_ : g_engine;
     const auto ancestry = engine.resolveDomainAncestry(database, qualifiedType);
-    if (ancestry.name.empty() || !SQLParser::parseTypeSpecification(ancestry.baseType).isArray)
+    if (ancestry.name.empty()) {
+        const auto catalog = engine.catalogService().metadataSnapshot(database, false);
+        const auto type = resolveDeclaredTypeName(qualifiedType, &catalog, session);
+        for (const auto& row : catalog.types) if (row.oid == type.typeOid && row.typtype == 'e') {
+            if (!value.isNull && std::none_of(catalog.enumLabels.begin(), catalog.enumLabels.end(),
+                    [&](const auto& label) { return label.enumtypid == row.oid && label.enumlabel == value.value; }))
+                throw DbError("22P02", "invalid input value for enum " + qualifiedType + ": " + value.value);
+            return ExprValue(qualifiedType, value.value, value.isNull);
+        }
         return std::nullopt;
+    }
+    if (!SQLParser::parseTypeSpecification(ancestry.baseType).isArray) {
+        // A same-domain relabel does not check an already typed value again.
+        const auto* column = dynamic_cast<const ColumnRefExpr*>(inputExpression);
+        if (value.typeName == qualifiedType || (column && column->binding && column->binding->typeMetadata &&
+                column->binding->typeMetadata->qualifiedScalarName == qualifiedType)) {
+            auto relabeled = value;
+            relabeled.typeName = qualifiedType;
+            return relabeled;
+        }
+        auto converted = evalCast(inputExpression, context, value, ancestry.baseType);
+        engine.validateScalarDomainValue(database, ancestry, converted);
+        converted.typeName = qualifiedType;
+        return converted;
+    }
 
     const auto catalog = regtype_detail::metadata(engine, database);
     const auto domain = resolveDeclaredTypeName(qualifiedType, &catalog, session);
@@ -6154,8 +6177,8 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
                                   const ExprValue& v, const std::string& targetTypeName,
                                   bool domainBaseArrayInput) const {
     std::string target = ExprHelper::declaredTypeInput(targetTypeName,currentDB_,sqlValueEngine_);
-    if (auto domain = castToArrayDomain(inputExpression, context, v, target))
-        return std::move(*domain);
+    if (auto converted = castToUserType(inputExpression, context, v, target))
+        return std::move(*converted);
     if (!target.empty() && target.front() == '"') {
         CatalogManager::QualifiedName declaration;
         if (CatalogManager::parseQualifiedName(target, declaration, true) &&
@@ -7638,19 +7661,37 @@ const Expr* scalarArgument(const FunctionCallExpr& call, size_t position) {
                                      : call.namedArgs[position - call.args.size()].value.get();
 }
 
+// A column's storage spelling may be the unqualified name of its base type.
+std::string scalarArgumentType(const Expr* argument, const std::string& database,
+        StorageEngine* engine, const ExprEvaluator& evaluator) {
+    const auto* column = dynamic_cast<const ColumnRefExpr*>(argument);
+    if (column && column->binding && column->binding->typeMetadata) {
+        const auto& type = column->binding->typeMetadata->qualifiedScalarName;
+        if (!type.empty()) return type;
+    }
+    return scalarSignatureInputType(ExprHelper::inferParsedInputType(argument, {}, database, engine, &evaluator));
+}
+
 ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     const std::vector<std::string>& inputs,const FunctionCallExpr* call,
     const std::vector<std::string>& path,StorageEngine* engine,const std::string& database,
     const std::optional<ArraySortArgumentOrder>& sortOrder = std::nullopt) {
+    std::map<std::string, std::string> domainBases;
+    const auto baseType = [&](const std::string& declaration) -> const std::string& {
+        if (declaration.empty() || declaration.front() != '"' || declaration.find("\".\"") == std::string::npos ||
+            common_type_detail::array(declaration)) return declaration;
+        auto [entry, inserted] = domainBases.try_emplace(declaration, declaration);
+        if (inserted) {
+            const auto domain = engine->resolveDomainAncestry(database, declaration);
+            if (!domain.name.empty())
+                entry->second = scalarSignatureInputType(ExprHelper::declaredTypeInput(domain.baseType, database, engine));
+        }
+        return entry->second;
+    };
     std::vector<ResolvedScalarFunction> candidates;
     const auto append=[&](ResolvedScalarFunction candidate) {
         if(candidate.inputs.size()!=inputs.size() ||
            (!call->namedArgs.empty() && (!sortOrder || candidate.stored)))return;
-        for(size_t i=0;i<inputs.size();++i) {
-            const bool legacyArray=i==0 && candidate.polymorphic && inputs[i]=="text" &&
-                candidate.inputs[i]=="text[]" && legacyNativeTextArray(call);
-            if(!legacyArray && !common_type_detail::implicit(inputs[i],candidate.inputs[i]))return;
-        }
         // Identical signatures in later namespaces are hidden, not ambiguous.
         for(const auto& earlier:candidates)
             if(earlier.inputs==candidate.inputs && earlier.polymorphic==candidate.polymorphic)return;
@@ -7682,7 +7723,30 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
             }
         }
     }
+    // PostgreSQL selects a complete concrete match before looking through
+    // domains. With no exact match, only the source types lose their domain
+    // identity for ranking. The selected destination still owns its CHECKs.
+    const auto exact = std::find_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+        return !candidate.polymorphic && candidate.inputs == inputs &&
+            std::find(inputs.begin(), inputs.end(), "unknown") == inputs.end();
+    });
+    if (exact != candidates.end()) {
+        auto selected = std::move(*exact);
+        candidates.clear();
+        candidates.push_back(std::move(selected));
+    } else {
+        candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                if (common_type_detail::implicit(inputs[i], candidate.inputs[i])) continue;
+                if (i == 0 && candidate.polymorphic && inputs[i] == "text" &&
+                    candidate.inputs[i] == "text[]" && legacyNativeTextArray(call)) continue;
+                if (!common_type_detail::implicit(baseType(inputs[i]), baseType(candidate.inputs[i]))) return true;
+            }
+            return false;
+        }), candidates.end());
+    }
     const auto retainBest=[&](const auto& score) {
+        if (candidates.size() < 2) return;
         int best=-1;for(const auto& candidate:candidates)best=std::max(best,score(candidate));
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const auto& candidate){return score(candidate)!=best;}),candidates.end());
     };
@@ -7692,16 +7756,16 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     const auto inputCategory=[&](const auto& candidate,size_t index) {
         // The inferred TEXT/element type is a coercion target, not the
         // polymorphic declaration used to choose between overloads.
-        return placeholder(candidate,index)?'P':common_type_detail::category(candidate.inputs[index]);
+        return placeholder(candidate,index)?'P':common_type_detail::category(baseType(candidate.inputs[index]));
     };
     retainBest([&](const auto& candidate){
         int count=0;
         for(size_t i=0;i<inputs.size();++i)
-            if(!placeholder(candidate,i) && inputs[i]==candidate.inputs[i])++count;
+            if(!placeholder(candidate,i) && baseType(inputs[i])==candidate.inputs[i])++count;
         return count;
     });
     retainBest([&](const auto& candidate){int count=0;for(size_t i=0;i<inputs.size();++i)
-        if(!placeholder(candidate,i) && inputs[i]!="unknown" && common_type_detail::category(inputs[i])==inputCategory(candidate,i) && common_type_detail::preferred(candidate.inputs[i]))++count;return count;});
+        if(!placeholder(candidate,i) && inputs[i]!="unknown" && common_type_detail::category(baseType(inputs[i]))==inputCategory(candidate,i) && common_type_detail::preferred(candidate.inputs[i]))++count;return count;});
     // Analyze all UNKNOWN slots against the same candidate generation. A
     // sequential filter would pick (text,int) for the genuinely ambiguous
     // (int,int)/(int,text)/(text,int) call with two unknown arguments.
@@ -7737,14 +7801,14 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
             bool same=true,unknown=false;
             for(const auto& type:inputs) {
                 if(type=="unknown"){unknown=true;continue;}
-                if(known.empty())known=type;else if(type!=known)same=false;
+                if(known.empty())known=baseType(type);else if(baseType(type)!=known)same=false;
             }
             if(same && unknown && !known.empty()) {
                 std::vector<ResolvedScalarFunction> filtered;
                 for(const auto& candidate:candidates) {
                     bool match=true;
                     for(size_t i=0;i<inputs.size();++i)
-                        if(inputs[i]=="unknown" && !common_type_detail::implicit(known,candidate.inputs[i]))match=false;
+                        if(inputs[i]=="unknown" && !common_type_detail::implicit(known,baseType(candidate.inputs[i])))match=false;
                     if(match)filtered.push_back(candidate);
                 }
                 if(filtered.size()==1)candidates=std::move(filtered);
@@ -7796,7 +7860,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
             (void)castPgLsn(value, ExprHelper::canonicalResultTypeName(value.typeName));
             continue;
         }
-        CastExpr conversion;conversion.typeName=selected.inputs[i];conversion.implicit=true;
+        CastExpr conversion;conversion.typeName=baseType(selected.inputs[i]);conversion.implicit=true;
         conversion.operand=std::make_unique<LiteralExpr>(*literal);
         pure.bindScalarFunctions(&conversion,engine);
         (void)pure.eval(&conversion,RowContext{});
@@ -7816,8 +7880,7 @@ ResolvedScalarFunction resolveGenericStoredScalar(const std::string& name,
     if(!unbound) {
         std::vector<std::string> inputs;
         for(const auto& argument:call->args)
-            inputs.push_back(scalarSignatureInputType(ExprHelper::inferParsedInputType(
-                argument.get(),{},database,engine,&evaluator)));
+            inputs.push_back(scalarArgumentType(argument.get(), database, engine, evaluator));
         return resolveTypedScalar(name,inputs,call,path,engine,database);
     }
     ResolvedScalarFunction pending;
@@ -7860,7 +7923,25 @@ struct BoundScalarRoutine {
     ResolvedScalarFunction resolved;
     const FunctionCallExpr* site;
 
+    ExprValue invoke(const ResolvedScalarFunction& selected, const std::vector<ExprValue>& args) const {
+        std::vector<std::string> values;
+        std::vector<bool> nulls;
+        for(const auto& arg:args) {values.push_back(arg.value);nulls.push_back(arg.isNull);}
+        std::string value;
+        bool isNull = false;
+        std::optional<ExprValue> owningReturn;
+        if (!engine->callUDFDefinition(database, selected.routine, values, value, &isNull, &nulls,&owningReturn))
+            throw DbError("22023", "stored-function evaluation failed: " + selected.name);
+        if (owningReturn) return std::move(*owningReturn);
+        return ExprValue(ExprHelper::canonicalResultTypeName(selected.routine.returnType),
+                         value, isNull);
+    }
+
     ExprValue operator()(const std::vector<ExprValue>& args) const {
+        // The bound call evaluates its inserted coercions before invoking us.
+        // Storage cells may carry a base codec name even for a domain column.
+        if (resolved.stored && resolved.deferredStoredPath.empty() && args.size() == resolved.inputs.size())
+            return invoke(resolved, args);
         std::vector<std::string> inputs;
         for(size_t i=0;i<args.size();++i) {
             std::string type=scalarSignatureInputType(args[i].typeName);
@@ -7890,7 +7971,7 @@ struct BoundScalarRoutine {
         std::vector<ExprValue> converted;
         ExprEvaluator converter;converter.setCurrentDB(database);
         for(size_t i=0;i<args.size();++i) {
-            if(!common_type_detail::implicit(inputs[i],selected.inputs[i]))
+            if(resolved.deferredStoredPath.empty() && !common_type_detail::implicit(inputs[i],selected.inputs[i]))
                 throw DbError("42883","function does not exist: "+resolved.name);
             if(inputs[i]==selected.inputs[i]) {converted.push_back(args[i]);continue;}
             if (selected.takesBuiltinWalPosition(i)) {
@@ -7911,17 +7992,7 @@ struct BoundScalarRoutine {
             if(resolved.deferredCatalogCallback)return resolved.deferredCatalogCallback(converted);
             throw DbError("42883","function does not exist: "+resolved.name);
         }
-        std::vector<std::string> values;
-        std::vector<bool> nulls;
-        for(const auto& arg:converted) {values.push_back(arg.value);nulls.push_back(arg.isNull);}
-        std::string value;
-        bool isNull = false;
-        std::optional<ExprValue> owningReturn;
-        if (!engine->callUDFDefinition(database, selected.routine, values, value, &isNull, &nulls,&owningReturn))
-            throw DbError("22023", "stored-function evaluation failed: " + selected.name);
-        if (owningReturn) return std::move(*owningReturn);
-        return ExprValue(ExprHelper::canonicalResultTypeName(selected.routine.returnType),
-                         value, isNull);
+        return invoke(selected, converted);
     }
 };
 
@@ -7990,8 +8061,7 @@ ResolvedScalarFunction resolveScalarFunction(
             const size_t count = call->args.size() + (sortOrder ? call->namedArgs.size() : 0);
             for (size_t i = 0; i < count; ++i) {
                 const auto* argument = scalarArgument(*call, sortOrder ? (*sortOrder)[i] : i);
-                inputs.push_back(scalarSignatureInputType(ExprHelper::inferParsedInputType(
-                    argument, {}, database, engine, &evaluator)));
+                inputs.push_back(scalarArgumentType(argument, database, engine, evaluator));
             }
             return resolveTypedScalar(result.name, inputs, call, path, engine, database, sortOrder);
         }
@@ -8131,7 +8201,32 @@ ResolvedScalarFunction resolveScalarFunction(
                             const auto stored = std::find(path.begin(), path.end(), selected.schema);
                             if (pg < stored && query_function::exactInput(result.name, selected.inputs))
                                 return result;
+                            if (pg != path.end() && call->args.size() == 1 && selected.inputs.size() == 1 &&
+                                (result.name == "min" || result.name == "max")) {
+                                const auto actual = scalarArgumentType(call->args.front().get(), database, engine, evaluator);
+                                const auto& formal = selected.inputs.front();
+                                if (actual != formal && query_function::exactInput(result.name, {actual}))
+                                    return result;
+                                // A concrete enum and a domain over it can both match anyenum's
+                                // input. Without an exact stored signature neither candidate wins.
+                                if (actual != formal && actual.find("\".\"") != std::string::npos &&
+                                    formal.find("\".\"") != std::string::npos) {
+                                    const auto domain = engine->resolveDomainAncestry(database, formal);
+                                    if (!domain.name.empty() && scalarSignatureInputType(ExprHelper::declaredTypeInput(
+                                            domain.baseType, database, engine)) == actual) {
+                                        const auto catalog = engine->catalogService().metadataSnapshot(database, false);
+                                        const auto oid = resolveDeclaredTypeName(actual, &catalog, currentSession()).typeOid;
+                                        for (const auto& row : catalog.types)
+                                            if (row.oid == oid && row.typtype == 'e')
+                                                throw DbError("42725", "function " + result.name + " is not unique");
+                                    }
+                                }
+                            }
                         }
+                        if (selected.stored && selected.deferredStoredPath.empty() &&
+                            (call->distinct || call->filter || call->hasOver ||
+                             !call->orderBy.empty() || !call->aggregateOrderKeys.empty()))
+                            throw DbError("42809", result.name + " is not an aggregate or window function");
                         if(selected.found)return selected;
                         continue; // A later real catalog callback may still own the call.
                     }
@@ -8354,7 +8449,7 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
                 function->namedArgs.clear();
             }
             for(size_t i=0;i<resolved.inputs.size();++i) {
-                const auto input=scalarSignatureInputType(ExprHelper::inferParsedInputType(function->args[i].get(),{},currentDB_,engine,this));
+                const auto input=scalarArgumentType(function->args[i].get(), currentDB_, engine, *this);
                 if(input==resolved.inputs[i])continue;
                 auto target = resolved.inputs[i];
                 if (resolved.takesBuiltinWalPosition(i)) {
@@ -8375,7 +8470,7 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
             if (resolved.stored) {
                 if (function->hasOver || function->distinct || function->filter ||
                     !function->orderBy.empty())
-                    throw DbError("0A000", "scalar routine used as an aggregate or window function");
+                    throw DbError("42809", "scalar routine used as an aggregate or window function");
                 std::string key = "__dbms_bound_routine_" + std::to_string(functionRegistry().size());
                 while (hasFunction(key)) key += '_';
                 registerFunction(key, BoundScalarRoutine{engine, currentDB_, resolved,function},

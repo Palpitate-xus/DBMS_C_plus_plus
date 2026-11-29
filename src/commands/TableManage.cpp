@@ -1686,6 +1686,16 @@ DomainInputCheck checkScalarDomainInput(StorageEngine& engine,
 
 } // namespace
 
+void StorageEngine::validateScalarDomainValue(const std::string& database,
+        const DomainAncestry& ancestry, const ExprValue& value) {
+    Column base;
+    base.dataType = value.typeName;
+    base.collation = value.collation;
+    if (auto failure = checkScalarDomainInput(*this, database, ancestry, base,
+            stored_regtype_detail::storageText(value), value.isNull))
+        throw DbError(failure->state, failure->message);
+}
+
 void StorageEngine::validateArrayDomainValue(const std::string& database,
         const DomainAncestry& ancestry, const ExprValue& value,
         const DatumMetadataContext& metadata) {
@@ -44555,6 +44565,25 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
             if (owningReturn) *owningReturn=ExprValue(
                 ExprHelper::canonicalResultTypeName(udf.returnType),"",true);
             return true;
+        }
+        // A result that already has the exact builtin type and representation
+        // can be returned directly, including its collation. Other results
+        // still need the declared return type's normal conversion.
+        if (actualValue && !actualValue->isNull && actualValue->value == value &&
+            actualValue->typeName == sourceType && sourceType == udf.returnType) {
+            bool ready = udf.returnTypeOid == 25 && sourceType == "text";
+            const unsigned bits = udf.returnTypeOid == 21 && sourceType == "smallint" ? 16 :
+                udf.returnTypeOid == 23 && sourceType == "integer" ? 32 :
+                udf.returnTypeOid == 20 && sourceType == "bigint" ? 64 : 0;
+            if (bits) {
+                const auto parsed = parsePostgresIntegerText(value, bits);
+                ready = parsed.error == IntegerTextError::None && std::to_string(parsed.value) == value;
+            }
+            if (ready) {
+                returnValue = value;
+                if (owningReturn) *owningReturn = *actualValue;
+                return true;
+            }
         }
         const std::string binding = "__dbms_function_result";
         std::map<std::string, std::string> row{{binding, value}};

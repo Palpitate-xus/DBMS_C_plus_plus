@@ -547,6 +547,7 @@ struct CaseExpr : public Expr {
     // Each WHEN compares the cached switch value using its own rule.
     std::vector<PredicateCollationBinding> simplePredicateCollations;
     uint32_t preservedArrayDomainOid = 0;
+    std::string resolvedResultType;
     CaseExpr() { type = ExprType::CaseExpr; }
     std::string toString() const override { return "CASE"; }
 };

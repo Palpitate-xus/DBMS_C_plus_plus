@@ -78,6 +78,7 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
         auto target = std::make_unique<CaseExpr>();
         target->simpleComparisonTypes = node->simpleComparisonTypes;
         target->simpleEnumComparisons = node->simpleEnumComparisons;
+        target->resolvedResultType = node->resolvedResultType;
         target->preservedArrayDomainOid = node->preservedArrayDomainOid;
         target->switchExpr = copy(node->switchExpr); target->elseExpr = copy(node->elseExpr);
         for (const auto& arm : node->whenClauses) target->whenClauses.emplace_back(copy(arm.first),copy(arm.second));
@@ -215,6 +216,14 @@ bool ownsBuiltinCoalesce(const FunctionCallExpr* call, const ExprEvaluator& eval
         evaluator.scalarFunctionIdentity(&builtin, engine);
 }
 
+// Catalog-defined input can run domain checks. Its value must be produced
+// when the expression is reached, even when the operand is a literal.
+bool runtimeCastInput(const std::string& spelling) {
+    const auto declaration = ExprHelper::declaredTypeInput(spelling);
+    return declaration == "record" || (!declaration.empty() && declaration.front() == '"' &&
+        declaration.find("\".\"") != std::string::npos);
+}
+
 std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
     const ExprEvaluator& evaluator, const ConstantPlanningRoles* roles = nullptr) {
     if (!expression || expression->preparedSubquery) return std::nullopt;
@@ -291,7 +300,7 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         constant = simplifyCaseConstants(cast->operand,evaluator,roles).has_value();
         // record_in is STABLE, not IMMUTABLE. UNKNOWN input was checked by
         // binding; typed string I/O must wait for a reached runtime value.
-        if (ExprHelper::declaredTypeInput(cast->typeName) == "record") return std::nullopt;
+        if (runtimeCastInput(cast->typeName)) return std::nullopt;
     }
     else if (auto* binary = dynamic_cast<BinaryOpExpr*>(expression.get())) {
         const auto op = SQLParser::toLower(binary->op);
@@ -372,7 +381,7 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         const auto left = simplifyCaseConstants(binary->left,evaluator,roles);
         if (binary->op == "::") {
             const auto* target = dynamic_cast<const LiteralExpr*>(binary->right.get());
-            if (target && ExprHelper::declaredTypeInput(target->value) == "record") return std::nullopt;
+            if (target && runtimeCastInput(target->value)) return std::nullopt;
         }
         // Match boolean constant demand rather than folding a dead right arm.
         if (left && !left->isNull &&

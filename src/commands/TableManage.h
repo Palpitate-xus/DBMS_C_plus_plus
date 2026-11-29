@@ -389,6 +389,8 @@ public:
                                         const std::string& name) const;
     // Apply constraints to an already converted whole array. The caller owns
     // the actual declaration and value. Runtime SQL errors propagate intact.
+    void validateScalarDomainValue(const std::string& dbname,
+                                   const DomainAncestry& ancestry, const ExprValue& value);
     void validateArrayDomainValue(const std::string& dbname,
                                   const DomainAncestry& ancestry,
                                   const ExprValue& value,

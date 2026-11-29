@@ -3457,14 +3457,19 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                         tableDescriptor=true;
                     }
                 }
-                if(!call->schema.empty())candidate=true;
-                else if(parsedName && name.schema.empty() && !database.empty()) {
+                if (!call->schema.empty()) {
+                    candidate = true;
+                    if (needsTableDescriptor && parsedName && name.schema != "pg_catalog" &&
+                        g_engine.udfExists(database, name.name, name.schema))
+                        tableDescriptor = true;
+                } else if(parsedName && name.schema.empty() && !database.empty()) {
                     // A known stored name requires real argument binding even
                     // when its arity/types are wrong. An unbound column probe
                     // cannot decide that signature or suppress Parse errors.
                     for(const auto& schema:functionNamespaceSearchPath(g_engine,database))
                         if(schema!="pg_catalog" && g_engine.udfExists(database,name.name,schema)) {
                             candidate=true;
+                            tableDescriptor=true;
                             break;
                         }
                 }

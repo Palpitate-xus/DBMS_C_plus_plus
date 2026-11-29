@@ -1,4 +1,5 @@
 #include "Session.h"
+#include "common/DbError.h"
 #include "catalog/type_registry.h"
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
@@ -26,21 +27,34 @@ int main() {
     const auto reject = [&](const std::string& sql, const char* state) {
         std::ostringstream diagnostic;
         auto* previous = std::cout.rdbuf(diagnostic.rdbuf());
-        const bool failed = ddl.executeSql(sql, session);
+        bool failed;
+        std::string thrownState;
+        try {
+            failed = ddl.executeSql(sql, session);
+        } catch (const dbms::DbError& error) {
+            failed = true;
+            thrownState = error.sqlState();
+        }
         std::cout.rdbuf(previous);
         std::cout << "ROUTINE_ARRAY_REJECT " << diagnostic.str();
-        assert(failed && diagnostic.str().find(state) != std::string::npos);
+        assert(failed && (thrownState == state || diagnostic.str().find(state) != std::string::npos));
     };
-    reject("CREATE OR REPLACE FUNCTION f(p INT) RETURNS INT LANGUAGE plpgsql AS $$BEGIN RETURN 88; END$$", "42P13");
-    assert(g_engine.getUDF(database, "f").expression == stored.expression);
-    reject("CREATE OR REPLACE FUNCTION f(p TEXT[]) RETURNS INT LANGUAGE plpgsql AS $$BEGIN RETURN 88; END$$", "42P13");
+    // Different parameter types create distinct overloads. Changing only
+    // the result declaration of an existing signature is rejected.
+    assert(!ddl.executeSql("CREATE OR REPLACE FUNCTION f(p INT) RETURNS INT LANGUAGE plpgsql AS $$BEGIN RETURN 88; END$$", session));
+    assert(!ddl.executeSql("CREATE OR REPLACE FUNCTION f(p TEXT[]) RETURNS INT LANGUAGE plpgsql AS $$BEGIN RETURN 99; END$$", session));
+    assert(g_engine.getUDFOverloads(database, "f").size() == 3);
+    assert(g_engine.getUDFBySignature(database, "f", stored.paramTypeOids).expression == stored.expression);
     reject("CREATE OR REPLACE FUNCTION f(p INT[]) RETURNS INT[] LANGUAGE plpgsql AS $$BEGIN RETURN p; END$$", "42P13");
     assert(!ddl.executeSql("CREATE OR REPLACE FUNCTION f(p INTEGER[][]) RETURNS INTEGER LANGUAGE plpgsql AS $$BEGIN RETURN 78; END$$", session));
-    assert(dbms::ExprHelper::canonicalResultTypeName(g_engine.getUDF(database, "f").paramTypes[0]) == "integer[]");
+    assert(dbms::ExprHelper::canonicalResultTypeName(g_engine.getUDFBySignature(database, "f", stored.paramTypeOids).paramTypes[0]) == "integer[]");
     reject("CREATE FUNCTION invalid_array(p imaginary[]) RETURNS INT LANGUAGE plpgsql AS $$BEGIN RETURN 1; END$$", "42704");
     reject("CREATE FUNCTION invalid_void_array(p VOID[]) RETURNS INT LANGUAGE plpgsql AS $$BEGIN RETURN 1; END$$", "42704");
     assert(!g_engine.udfExists(database, "invalid_array") && !g_engine.udfExists(database, "invalid_void_array"));
-    assert(!ddl.executeSql("DROP FUNCTION f", session));
+    reject("DROP FUNCTION f", "42725");
+    assert(!ddl.executeSql("DROP FUNCTION f(integer[])", session));
+    assert(!ddl.executeSql("DROP FUNCTION f(integer)", session));
+    assert(!ddl.executeSql("DROP FUNCTION f(text[])", session));
     dbms::setCurrentSession(nullptr);
     cleanupTestDb(name); finalCleanupTestData();
     std::cout << "[ROUTINE ARRAY SIGNATURE] passed\n";

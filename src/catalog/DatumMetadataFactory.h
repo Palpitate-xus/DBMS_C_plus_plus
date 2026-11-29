@@ -1,5 +1,6 @@
 #pragma once
 #include "catalog/catalog.h"
+#include "catalog/declared_type.h"
 #include "catalog/type_registry.h"
 #include "parser/parser.h"
 #include "common/BuiltinDatumRoles.h"
@@ -119,6 +120,13 @@ public:
             }
         } else {
             result->kind=DatumKind::Scalar;
+            if (actual->typnamespace != 11) {
+                const auto ns = std::find_if(snapshot_.namespaces.begin(), snapshot_.namespaces.end(),
+                    [&](const auto& space) { return space.oid == actual->typnamespace; });
+                if (ns != snapshot_.namespaces.end())
+                    result->qualifiedScalarName = quotedTypeIdentifier(ns->nspname) + "." +
+                        quotedTypeIdentifier(actual->typname);
+            }
             result->enumType=base->typtype=='e';
             result->hasBinaryOutput=result->enumType || role;
         }

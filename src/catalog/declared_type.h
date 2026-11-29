@@ -26,6 +26,16 @@ inline DeclaredTypeNamespace freezeDeclaredTypeNamespace(const Session* session)
     return {effectiveRelationSearchPath(session), activeTemporarySchema(session)};
 }
 
+// A declaration keeps quoted names even when a display name could omit the quotes.
+inline std::string quotedTypeIdentifier(const std::string& name) {
+    std::string result = "\"";
+    for (char c : name) {
+        result += c;
+        if (c == '"') result += c;
+    }
+    return result + '"';
+}
+
 // A copied catalog generation owns named declarations; syntax aliases select
 // catalog builtins. No routine/value/row is consulted to resolve a type.
 inline DeclaredTypeBinding resolveDeclaredTypeName(const std::string& spelling,
@@ -46,9 +56,6 @@ inline DeclaredTypeBinding resolveDeclaredTypeName(const std::string& spelling,
     if(syntax!=syntaxAliases.end()) {requested.schema="pg_catalog";requested.name=syntax->second;}
     else if(!CatalogManager::parseQualifiedName(declaration.typeName,requested,true))
         throw DbError("42601","invalid declared type name");
-    const auto quote=[](const std::string& name) {
-        std::string result="\"";for(char c:name){result+=c;if(c=='\"')result+=c;}return result+'\"';
-    };
     DeclaredTypeBinding result;
     const PgTypeRow* modifierOwner=nullptr;
     const auto ownModifiers=[&](const PgTypeRow& type,const std::vector<PgTypeRow>& types) {
@@ -95,8 +102,8 @@ inline DeclaredTypeBinding resolveDeclaredTypeName(const std::string& spelling,
                 result.typeOid=type.oid;
                 result.typeName=schema=="pg_catalog"
                     ?builtinInput(type,catalog->types)
-                    :quote(schema)+"."+quote(type.typname);
-                if(result.typeName.empty())result.typeName=quote(schema)+"."+quote(type.typname);
+                    :quotedTypeIdentifier(schema)+"."+quotedTypeIdentifier(type.typname);
+                if(result.typeName.empty())result.typeName=quotedTypeIdentifier(schema)+"."+quotedTypeIdentifier(type.typname);
                 if(declaration.isArray) {
                     Oid arrayOid=type.typarray;
                     if(!arrayOid)for(const auto& candidate:catalog->types)

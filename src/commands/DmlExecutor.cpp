@@ -2002,6 +2002,7 @@ ExprPtr copyReturningExpression(const Expr* expression, const TableSchema& table
         auto target = std::make_unique<CaseExpr>();
         target->simpleComparisonTypes = node->simpleComparisonTypes;
         target->simpleEnumComparisons = node->simpleEnumComparisons;
+        target->resolvedResultType = node->resolvedResultType;
         target->preservedArrayDomainOid = node->preservedArrayDomainOid;
         target->switchExpr = copy(node->switchExpr); target->elseExpr = copy(node->elseExpr);
         for (const auto& arm : node->whenClauses)

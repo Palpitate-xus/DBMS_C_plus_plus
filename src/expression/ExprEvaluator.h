@@ -328,7 +328,7 @@ private:
     ExprValue evalCast(const Expr* inputExpression, const RowContext& context,
                        const ExprValue& value, const std::string& targetTypeName,
                        bool domainBaseArrayInput = false) const;
-    std::optional<ExprValue> castToArrayDomain(const Expr* inputExpression,
+    std::optional<ExprValue> castToUserType(const Expr* inputExpression,
         const RowContext& context, const ExprValue& value,
         const std::string& qualifiedType) const;
     ExprValue evalFunctionCall(const FunctionCallExpr* e, const RowContext& ctx,

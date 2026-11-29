@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <string>
 namespace dbms {
 // Copied catalog/analyzed declaration metadata only. No evaluator, AST,
 // Session, prepared execution, provider or parameter-frame is borrowed.
@@ -23,6 +24,8 @@ struct DatumType {
     // Continuous field declarations, including actual OIDs of NULL fields.
     // Every non-NULL anonymous record value retains its own actual layout.
     std::vector<DatumType> recordFields;
+    // Exact SQL spelling for a scalar declaration outside pg_catalog.
+    std::string qualifiedScalarName;
 };
 struct DatumArrayDimension {
     int32_t length = 0;

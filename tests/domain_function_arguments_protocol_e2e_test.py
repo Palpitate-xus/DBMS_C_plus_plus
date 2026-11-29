@@ -1,0 +1,160 @@
+"""Stored overloads use the declaration of a column, expression or parameter."""
+import socket
+import sys
+from contextlib import ExitStack
+from uuid import uuid4
+
+from session_setting_functions_protocol_e2e_test import Wire, runner
+
+
+def run(wire, schema):
+    def command(sql, tag):
+        wire.command(sql, tag, b'T')
+
+    def scalar(sql, values):
+        for mode in ('simple', 'text', 'binary'):
+            frames = wire.send_statements(sql) if mode == 'simple' else wire.exchange(
+                wire.parse(sql) + wire.bind(result_format=int(mode == 'binary')) +
+                wire.describe_portal() + wire.execute() + wire.packet(b'S'))
+            kinds = [kind for kind, _ in frames]
+            prefix = [] if mode == 'simple' else [b'1', b'2']
+            assert kinds == prefix + [b'T'] + [b'D'] * len(values) + [b'C', b'Z'], (sql, frames)
+            assert wire.client.row_description_fields(frames) == [
+                (b'v', 0, 0, 25, -1, -1, int(mode == 'binary'))], (sql, frames)
+            assert wire.client.data_row_values(frames) == [
+                [None if item is None else item.encode()] for item in values], (sql, frames)
+            assert frames[-2:] == [(b'C', f'SELECT {len(values)}'.encode() + b'\0'),
+                                   (b'Z', b'T')], (sql, frames)
+
+    def reject(sql, state):
+        command('SAVEPOINT before_error', 'SAVEPOINT')
+        wire.query(sql, tag=None, state=state, ready=b'E')
+        command('ROLLBACK TO before_error', 'ROLLBACK')
+        command('RELEASE before_error', 'RELEASE')
+
+    command('CREATE SCHEMA ' + schema, 'CREATE SCHEMA')
+    command('CREATE SCHEMA ' + schema + '_archive', 'CREATE SCHEMA')
+    step = schema + '.step'
+    delivery = schema + '.delivery'
+    nested = schema + '.nested'
+    archive = schema + '_archive.step'
+    table = schema + '.jobs'
+    view = schema + '.job_view'
+    command(f"CREATE TYPE {step} AS ENUM ('queued','完成','')", 'CREATE TYPE')
+    command(f"CREATE TYPE {archive} AS ENUM ('','完成','queued')", 'CREATE TYPE')
+    command(f'CREATE DOMAIN {delivery} AS {step}', 'CREATE DOMAIN')
+    command(f'CREATE DOMAIN {nested} AS {delivery}', 'CREATE DOMAIN')
+    command(f'CREATE TABLE {table}(id int PRIMARY KEY, s {step}, d {delivery}, n {nested}, b {archive})',
+            'CREATE TABLE')
+    command(f"INSERT INTO {table} VALUES(1,'完成','完成','完成','完成'),(2,'','','',''),(3,NULL,NULL,NULL,NULL)",
+            'INSERT 0 3')
+    command(f'CREATE VIEW {view} AS SELECT id,s,d,n,b FROM {table}', 'CREATE VIEW')
+    command(f'SET LOCAL search_path = {schema}, public', 'SET')
+
+    for name in ('stage_name', 'min'):
+        for declaration, label in ((delivery, 'domain'), (step, 'enum'), (archive, 'archive')):
+            command(f'CREATE FUNCTION {schema}.{name}(p {declaration}) RETURNS text LANGUAGE SQL '
+                    f"AS $$ SELECT '{label}'::text $$", 'CREATE FUNCTION')
+        for argument, label in [('d', 'domain'), ('s', 'enum'), ('b', 'archive'),
+                                (f's::{delivery}', 'domain'), (f'd::{step}', 'enum'),
+                                ('CASE WHEN id = 1 THEN d ELSE d END', 'domain'),
+                                ('COALESCE(d,d)', 'domain'), ('n', 'enum')]:
+            scalar(f'SELECT {schema}.{name}({argument}) AS v FROM {table} ORDER BY id', [label] * 3)
+        scalar(f'SELECT {name}(d) AS v FROM {view} ORDER BY id', ['domain'] * 3)
+        scalar(f'SELECT {name}(s) AS v FROM {table} WHERE false', [])
+
+    function = schema + '.stage_name'
+    reject(f'SELECT {function}(1::{step}) FROM {table} LIMIT 0', '42846')
+    reject(f'SELECT {function}(b::{step}) FROM {table}', '42846')
+    reject(f"SELECT {function}('other'::{step})", '22P02')
+    reject(f'SELECT pg_catalog.min(d) FROM {table}', '42883')
+
+    positive = schema + '.positive'
+    required = schema + '.required'
+    command(f'CREATE DOMAIN {positive} AS integer CHECK (VALUE > 0)', 'CREATE DOMAIN')
+    command(f'CREATE DOMAIN {required} AS {positive} NOT NULL', 'CREATE DOMAIN')
+    command(f'CREATE FUNCTION {schema}.quantity(p {required}) RETURNS text LANGUAGE plpgsql '
+            'AS $$ BEGIN RETURN p::text; END $$', 'CREATE FUNCTION')
+    scalar(f'SELECT {schema}.quantity(id) AS v FROM {table} ORDER BY id', ['1', '2', '3'])
+    reject(f'SELECT {schema}.quantity(0)', '23514')
+    reject(f'SELECT {schema}.quantity(NULL)', '23502')
+    reject(f'SELECT {schema}.quantity(1::bigint)', '42883')
+
+    # An empty result and a skipped CASE arm must not check an unused domain value.
+    scalar(f'SELECT {schema}.quantity(0) AS v FROM {table} WHERE false', [])
+    scalar(f"SELECT CASE WHEN false THEN {schema}.quantity(0) ELSE 'ok'::text END AS v", ['ok'])
+
+    # Verify both the binary return representation and the declared result type.
+    for language, body in [('sql', 'SELECT p'), ('plpgsql', 'BEGIN RETURN p; END')]:
+        for typ, oid, width, samples in [
+                ('smallint', 21, 2, [-32768, 32767]),
+                ('integer', 23, 4, [-2147483648, 2147483647]),
+                ('bigint', 20, 8, [-9223372036854775808, 9223372036854775807]),
+                ('text', 25, -1, ['', '完成'])]:
+            name = f'{schema}.return_{language}_{typ}'
+            command(f'CREATE FUNCTION {name}(p {typ}) RETURNS {typ} LANGUAGE {language} AS $$ {body} $$',
+                    'CREATE FUNCTION')
+            for value in [*samples, None]:
+                literal = 'NULL' if value is None else f"'{value}'"
+                sql = f'SELECT {name}({literal}::{typ}) AS v'
+                frames = wire.exchange(wire.parse(sql) + wire.bind(result_format=1) +
+                                       wire.describe_portal() + wire.execute() + wire.packet(b'S'))
+                assert [kind for kind, _ in frames] == [b'1', b'2', b'T', b'D', b'C', b'Z'], (sql, frames)
+                assert wire.client.row_description_fields(frames) == [
+                    (b'v', 0, 0, oid, width, -1, 1)], (sql, frames)
+                expected = None
+                if isinstance(value, str):
+                    expected = value.encode()
+                elif value is not None:
+                    expected = value.to_bytes(width, 'big', signed=True)
+                assert wire.client.data_row_values(frames) == [[expected]], (sql, frames)
+                assert frames[-2:] == [(b'C', b'SELECT 1\0'), (b'Z', b'T')], (sql, frames)
+
+    pair = schema + '.pair'
+    for declaration, label in ((f'{step},{positive}', 'by-status'),
+                               (f'{delivery},integer', 'by-quantity')):
+        command(f'CREATE FUNCTION {pair}({declaration}) RETURNS text LANGUAGE SQL '
+                f"AS $$ SELECT '{label}'::text $$", 'CREATE FUNCTION')
+    scalar(f'SELECT {pair}(d,id) AS v FROM {table} ORDER BY id', ['by-quantity'] * 3)
+    reject(f'SELECT {pair}(s,id) FROM {table} LIMIT 0', '42725')
+
+    for declaration, label in ((step, 'enum'), (delivery, 'domain'), (archive, 'archive')):
+        oid = int(wire.client.data_row_values(wire.send_statements(
+            f"SELECT '{declaration}'::regtype::oid"))[0][0])
+        statement = (label + '_parameter').encode()
+        frames = wire.exchange(wire.parse(f'SELECT {function}($1) AS v', statement, (oid,)) +
+                               wire.packet(b'D', b'S' + statement + b'\0') + wire.packet(b'S'))
+        assert [k for k, _ in frames] == [b'1', b't', b'T', b'Z'], frames
+        assert frames[1][1] == b'\0\1' + oid.to_bytes(4, 'big'), frames
+        for value in ('完成'.encode(), b'', None):
+            frames = wire.exchange(wire.bind(statement, (value,), result_format=1) +
+                                   wire.describe_portal() + wire.execute() + wire.packet(b'S'))
+            assert [k for k, _ in frames] == [b'2', b'T', b'D', b'C', b'Z'], frames
+            assert wire.client.data_row_values(frames) == [[label.encode()]], frames
+            assert frames[-1] == (b'Z', b'T')
+
+
+def main():
+    client = runner.load_protocol_client()
+    with ExitStack() as stack:
+        if sys.argv[1:] == ['--reference18']:
+            host, port, user, database, password = runner._reference_connection_settings()
+            sock = stack.enter_context(socket.create_connection((host, port), timeout=runner.wire_timeout()))
+            client.startup_reference(sock, user, database, password=password)
+            runner.verify_reference_version(client, sock)
+        else:
+            assert not sys.argv[1:]
+            server = runner.start_ours(client)
+            stack.callback(runner.stop_ours, server)
+            sock = server['sock']
+        wire = Wire(client, sock)
+        wire.command('BEGIN', 'BEGIN', b'T')
+        try:
+            run(wire, 'order_status_' + uuid4().hex[:10])
+        finally:
+            wire.command('ROLLBACK', 'ROLLBACK')
+    print('Domain function arguments passed')
+
+
+if __name__ == '__main__':
+    main()

@@ -668,8 +668,14 @@ public:
         if(!value.isNull && std::find(type.labels.begin(),type.labels.end(),value.value)==type.labels.end())
             throw DbError("22P02","invalid input value for enum "+type.typeName+": "+value.value);
     }
-    void bindEnumCast(const Expr* expression,const Expr* input,const std::string& spelling) {
+    void bindEnumCast(const Expr* expression,const Expr* input,const std::string& inputType,const std::string& spelling) {
         if(const auto type=enumType(spelling,expression)) {
+            if (inputType != "unknown") {
+                const auto source = enumType(inputType, input);
+                if (source ? source->typeOid != type->typeOid
+                           : common_type_detail::category(patternBaseType(inputType, input)) != 'S')
+                    throw DbError("42846", "cannot cast type " + inputType + " to " + spelling);
+            }
             validateEnumLiteral(input,*type);
             // A cast to a domain still has that domain's OID. Only the
             // conversion of its label uses the underlying enum's identity.
@@ -998,7 +1004,7 @@ public:
                 network_input_detail::validateUnknownInput(cast->operand.get(),cast->typeName);
             }
             validateDeclaredInput(cast, cast->typeName, type);
-            bindEnumCast(cast,cast->operand.get(),cast->typeName);
+            bindEnumCast(cast,cast->operand.get(),input,cast->typeName);
             if(const auto geometry=geometric_input_detail::builtinType(cast->typeName);!geometry.empty())
                 return geometry;
             return type;
@@ -1069,7 +1075,7 @@ public:
                     network_input_detail::validateUnknownInput(binary->left.get(),type->value);
                 }
                 validateDeclaredInput(binary, type->value, castType);
-                bindEnumCast(binary,binary->left.get(),type->value);
+                bindEnumCast(binary,binary->left.get(),left,type->value);
                 if(const auto geometry=geometric_input_detail::builtinType(type->value);!geometry.empty())
                     return geometry;
                 return castType; // grammar type, not a SQL value namespace
@@ -1655,7 +1661,8 @@ public:
             const bool coalesce = call->schema.empty() && grammarOperation == "coalesce";
             const auto commonEnum = coalesce && metadata.baseType ? uniformEnumInput(argumentTypes) : nullptr;
             const auto domains = coalesce && !commonEnum ? arrayDomainInputs(argumentTypes) : std::nullopt;
-            const auto type = commonEnum ? metadata.baseType(first, commonEnum->actualOid)
+            const auto type = commonEnum && !commonEnum->qualifiedScalarName.empty() ? commonEnum->qualifiedScalarName
+                : commonEnum ? metadata.baseType(first, commonEnum->actualOid)
                 : domains ? selectCommonType(domains->baseTypes, "COALESCE")
                 : metadata.boundFunctionType ? metadata.boundFunctionType(call, first,
                     call->args.empty() ? 0 : expressionTypeOid(call->args.front().get()))
@@ -1817,10 +1824,11 @@ public:
                 for(size_t i=0;i<thenTypes.size();++i)if(thenTypes[i]=="unknown")
                     validateEnumLiteral(conditional->whenClauses[i].second.get(),*resultEnum);
                 if (const auto common = uniformEnumInput(modifierInputs)) {
+                    conditional->resolvedResultType = common->qualifiedScalarName;
                     valueTypeOids[conditional] = common->actualOid;
                     valueTypeMetadata[conditional] = common;
                     valueTypeModifiers[conditional] = modifier;
-                    return type;
+                    return conditional->resolvedResultType.empty() ? type : conditional->resolvedResultType;
                 }
                 valueTypeOids[conditional]=resultEnum->typeOid;
             }

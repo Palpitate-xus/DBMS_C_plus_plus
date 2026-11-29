@@ -340,6 +340,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/update_source_bound_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/physical_array_element_descriptor_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/routine_array_signature_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/domain_function_arguments_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/qualified_routine_frontend_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/routine_creation_path_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/prepared_srf_unknown_input_known_gap.py)

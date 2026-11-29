@@ -450,6 +450,7 @@ std::string inferAstResultType(
     }
     if (dynamic_cast<const RowExpr*>(expression)) return "record";
     if (const auto* caseExpression = dynamic_cast<const CaseExpr*>(expression)) {
+        if (!caseExpression->resolvedResultType.empty()) return caseExpression->resolvedResultType;
         std::vector<std::string> types{
             caseExpression->elseExpr ? inferAstResultType(caseExpression->elseExpr.get(),typeHints,routineTypes)
                                      : "unknown"};
