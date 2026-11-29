@@ -18441,6 +18441,10 @@ static PublicationOptionParseResult parsePublicationOptions(
         }
         seenPublish = true;
         const string& token = tokens[i++];
+        if (token == "\"\"") {
+            error = "zero-length delimited identifier";
+            return PublicationOptionParseResult::SyntaxError;
+        }
         const string value = trim(token.front() == '"' ? decodeQuotedIdentifier(token) : stripQuotes(token));
         publication.publishInsert = publication.publishUpdate = false;
         publication.publishDelete = publication.publishTruncate = false;

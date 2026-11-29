@@ -325,6 +325,14 @@ def main():
             "WITH (publish_via_partition_root = true)",
             "publication partition-root option")
         assert not os.path.exists(invalid_publication_path)
+        expect_error(sock, 'CREATE PUBLICATION invalid_pub WITH (publish = "")',
+                     "42601", "empty quoted identifier in a new publication")
+        assert not os.path.exists(invalid_publication_path)
+        expect_command_tag(sock, "CREATE PUBLICATION paused_pub WITH (publish = '')",
+                           "create a paused publication")
+        paused_header = (Path(work_dir) / "info" / "paused_pub.publication").read_text().splitlines()[0]
+        assert paused_header.split()[1:] == ["0", "0", "0", "0", "0"]
+        expect_command_tag(sock, "DROP PUBLICATION paused_pub", "drop paused publication")
         expect_command_tag(sock, "CREATE TABLE pub_member (a INT)",
                            "publication member table")
         expect_command_tag(sock, "CREATE ROLE pub_owner",
@@ -365,7 +373,7 @@ def main():
             "ALTER PUBLICATION pub_gate SET (publish = 'insert, delete')",
             "restore publication operations")
         persisted_before_error = Path(publication_path).read_bytes()
-        for value in ("'merge'", "'insert, '", "',delete'", "'insert,,update'", "'\"INSERT\"'"):
+        for value in ("'merge'", "'insert, '", "',delete'", "'insert,,update'", "'\"INSERT\"'", '""'):
             expect_error(sock, "ALTER PUBLICATION pub_gate SET (publish = " + value + ")",
                          "42601", "invalid publication operation list")
         assert Path(publication_path).read_bytes() == persisted_before_error
