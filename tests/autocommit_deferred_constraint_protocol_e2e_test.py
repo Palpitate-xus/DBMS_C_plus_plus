@@ -125,6 +125,26 @@ def check_referenced_actions(client, runner, sock, restrict_sqlstate="23503"):
     run("COMMIT", "COMMIT", ready=b"I")
     run("SELECT id FROM renamed_parent", "SELECT 1", [["20"]], ready=b"I")
 
+    run("CREATE TABLE lookup_parent(id int PRIMARY KEY, code text UNIQUE)", "CREATE TABLE", ready=b"I")
+    run("CREATE TABLE lookup_child(id int PRIMARY KEY, code text REFERENCES lookup_parent(code) "
+        "DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE", ready=b"I")
+    run("INSERT INTO lookup_parent VALUES(1,'abcdefghijklmnopqrstA'),(2,''),(3,'short'),(4,NULL)",
+        "INSERT 0 4", ready=b"I")
+    run("BEGIN", "BEGIN")
+    run("INSERT INTO lookup_child VALUES(1,'abcdefghijklmnopqrstA'),(2,''),(3,'short'),(4,NULL)", "INSERT 0 4")
+    run("COMMIT", "COMMIT", ready=b"I")
+    run("BEGIN", "BEGIN")
+    run("UPDATE lookup_child SET code='abcdefghijklmnopqrstB' WHERE id=1", "UPDATE 1")
+    run("COMMIT", state="23503", ready=b"I")
+    run("BEGIN", "BEGIN")
+    run("INSERT INTO lookup_child VALUES(5,'short')", "INSERT 0 1")
+    run("SET CONSTRAINTS ALL IMMEDIATE", "SET CONSTRAINTS")
+    run("SET CONSTRAINTS ALL DEFERRED", "SET CONSTRAINTS")
+    run("DELETE FROM lookup_parent WHERE id=3", "DELETE 1")
+    run("COMMIT", state="23503", ready=b"I")
+    run("SELECT id,code FROM lookup_child ORDER BY id", "SELECT 4",
+        [["1", "abcdefghijklmnopqrstA"], ["2", ""], ["3", "short"], ["4", None]], ready=b"I")
+
 
 def check_reference_race(client, runner, parent, child):
     def run(sock, sql, *, tag=None, state=None, ready=b"I", rows=None):

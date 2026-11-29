@@ -15250,6 +15250,46 @@ DBStatus editQueuedForeignKeys(Context& context, Match matches, Change change) {
     return DBStatus::OK;
 }
 
+bool indexedUniqueForeignKeyExists(StorageEngine& engine, const std::string& database,
+    const TableSchema& parent, size_t columnIndex, const std::string& wanted,
+    const StorageEngine::ReadView& view) {
+    const auto& column = parent.cols[columnIndex];
+    if (!column.isUnique || column.generatedKind == 'v' ||
+        parent.formatVersion != DATA_FILE_FORMAT_VERSION ||
+        parent.partitionType != TableSchema::PartitionType::None ||
+        !foreignKeyHasCanonicalEquality(column)) return false;
+    const auto key = canonicalColumnKeyValue(column, wanted);
+    if (key.empty() || key.size() >= BP_KEY_LEN) return false;
+
+    auto* index = engine.getSecondaryIndex(database, parent.tablename, column.dataName);
+    if (!index || !index->isOpen()) return false;
+    std::vector<int64_t> candidates;
+    // An index miss cannot disprove the reference. Secondary entries are
+    // maintained before commit and older heaps may lack an entry.
+    if (!index->searchMultiChecked(key, candidates) || candidates.empty()) return false;
+    auto* heap = engine.getPageAllocator(database, parent.tablename);
+    if (!heap) return false;
+    auto& locks = engine.getLockManager();
+    std::string row;
+    std::vector<bool> nulls;
+    for (const auto rid : candidates) {
+        uint32_t page;
+        uint16_t slot;
+        StorageEngine::decodeRid(rid, page, slot);
+        if (!page || StorageEngine::encodeRid(page, slot) != rid) continue;
+        if (!locks.pageLockShared(database, parent.tablename, page)) return false;
+        HeapPageGuard guard{locks, *heap, database, parent.tablename, page};
+        if (!engine.readVisibleRowByRid(database, heap, rid, row, parent, &view)) continue;
+        // Hold the same page lock from the visibility check through the
+        // bitmap read, so the value and NULL bit belong to one version.
+        if (column.isNull &&
+            (!engine.readRowByRid(heap, rid, row, parent, &nulls) || nulls[columnIndex])) continue;
+        if (foreignKeyColumnValuesEqual(column,
+                engine.extractColumnValue(row, parent, columnIndex, database), wanted)) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 DBStatus StorageEngine::setConstraintMode(
@@ -15526,29 +15566,38 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc, DBStatus& failure)
             return status == DBStatus::OK;
         }
 
+        auto& engine = *const_cast<StorageEngine*>(this);
+        if (view && referencedColumns.size() == 1 &&
+            indexedUniqueForeignKeyExists(engine, dc.dbname, refTbl, referencedColumns.front(),
+                payloadValues.front(), *view)) {
+            noteScanSiread(dc.dbname, dc.refTable);
+            return true;
+        }
+
         bool found = false;
-        const bool scanOk = forEachRow(
+        std::vector<bool> nulls(refTbl.len());
+        const bool scanOk = forEachRowUsingSchema(
             dc.dbname, dc.refTable,
             [&](uint32_t pageId, uint16_t slotId, const char* data, size_t len) {
                 if (found) return;
+                const ScannedNullRowBinding binding(refTbl, nulls, data, len);
                 const std::string row(data, len);
                 for (size_t valueIndex = 0;
                      valueIndex < referencedColumns.size(); ++valueIndex) {
-                    if (dbms::detail::storedRowColumnIsNull(*this, dc.dbname, dc.refTable, refTbl,
-                            encodeRid(pageId, slotId), referencedColumns[valueIndex])) {
-                        return;
-                    }
-                    const Column& referencedColumn =
-                        refTbl.cols[referencedColumns[valueIndex]];
+                    const auto referenced = referencedColumns[valueIndex];
+                    const bool isNull = binding.active() ? nulls[referenced] :
+                        detail::storedRowColumnIsNull(*this, dc.dbname, dc.refTable, refTbl,
+                            encodeRid(pageId, slotId), referenced);
+                    if (isNull) return;
+                    const auto& referencedColumn = refTbl.cols[referenced];
                     if (!foreignKeyColumnValuesEqual(referencedColumn,
-                            const_cast<StorageEngine*>(this)->extractColumnValue(
-                                row, refTbl, referencedColumns[valueIndex], dc.dbname),
+                            engine.extractColumnValue(row, refTbl, referenced, dc.dbname),
                             payloadValues[valueIndex])) {
                         return;
                     }
                 }
                 found = true;
-            }, view ? &*view : nullptr);
+            }, view ? &*view : nullptr, {}, true, false, nullptr, &refTbl);
         return scanOk && found;
     }
     // CHECK constraint evaluation
@@ -27488,6 +27537,12 @@ bool StorageEngine::runDeferredParentForeignKeyCheck(const DeferredCheck& check)
         if (status == DBStatus::OK) return true;
         if (status != DBStatus::FOREIGN_KEY_VIOLATION) return false;
     } else {
+        if (referenced.size() == 1 &&
+            indexedUniqueForeignKeyExists(engine, check.dbname, parent, referenced.front(),
+                check.fkPayloadValues.front(), view)) {
+            noteScanSiread(check.dbname, check.refTable);
+            return true;
+        }
         bool parentFound = false;
         if (!findKey(parent, referenced, parentFound)) return false;
         if (parentFound) return true;
@@ -61506,10 +61561,14 @@ DBStatus StorageEngine::validateImmediateForeignKeyChecks() {
     if (!context.inTransaction) return DBStatus::OK;
     auto queued = context.deferredChecks.find(context.currentTxnId);
     if (queued == context.deferredChecks.end()) return DBStatus::OK;
+    std::map<std::tuple<std::string, std::string, std::string>, bool> immediateModes;
     const auto immediate = [&](const DeferredCheck& check) {
-        return check.isForeignKey() &&
-            !isConstraintCurrentlyDeferred(
-                check.dbname, check.tablename, check.constraintName);
+        if (!check.isForeignKey()) return false;
+        const auto [mode, inserted] = immediateModes.try_emplace(
+            {check.dbname, check.tablename, check.constraintName}, false);
+        if (inserted)
+            mode->second = !isConstraintCurrentlyDeferred(check.dbname, check.tablename, check.constraintName);
+        return mode->second;
     };
     for (const auto& check : queued->second) {
         if (!immediate(check)) continue;
