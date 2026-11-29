@@ -91,6 +91,48 @@ int main() {
         check("restored prepared lock blocks another process",competitor(first,target,false));
         manager.releasePreparedLocks(224);
         check("prepared release permits another process",competitor(first,target,true));
+
+        const std::string reference = std::string(1, '\0') + "id:42";
+        const int64_t key = -(int64_t{1} << 61) - 7;
+        const int64_t neighborKey = key + 1;
+        const auto keyAvailable = [&](int64_t slot, bool exclusive, bool expected) {
+            return process([&] {
+                Manager other;
+                other.setResourceNamespace(first);
+                const bool acquired = exclusive ? other.rowLockExclusiveNoWait(reference, slot)
+                                                : other.rowLockSharedNoWait(reference, slot);
+                return acquired == expected;
+            });
+        };
+        check("shared foreign-key lock", manager.rowLockSharedNoWait(reference, key));
+        check("another reader can check the same key", keyAvailable(key, false, true));
+        check("a writer conflicts on the same key", keyAvailable(key, true, false));
+        check("a writer can change a different key", keyAvailable(neighborKey, true, true));
+
+        const auto beforeUpgrade = manager.captureCheckpoint();
+        check("upgrade foreign-key lock", manager.rowLockExclusiveNoWait(reference, key));
+        check("upgrade blocks another reader", keyAvailable(key, false, false));
+        manager.rollbackToCheckpoint(beforeUpgrade);
+        check("savepoint restores shared foreign-key lock", keyAvailable(key, false, true));
+        check("savepoint retains conflict with writer", keyAvailable(key, true, false));
+
+        records.clear();
+        check("prepared record captures foreign-key resource and byte",
+            manager.getPreparedLockInfos(records) && records.size() == 1 &&
+            records.front().table == reference && records.front().rid == key);
+        check("suspend prepared foreign-key lock", manager.suspendCurrentLocksForPrepared(225));
+        check("prepared key holds its range", keyAvailable(key, true, false));
+        manager.releasePreparedLocks(225);
+        check("restore prepared foreign-key lock", manager.restorePreparedLocks(226, first, records));
+        check("restored lock protects the original key", keyAvailable(key, true, false));
+        check("restored lock leaves a different key free", keyAvailable(neighborKey, true, true));
+        manager.releasePreparedLocks(226);
+        check("release prepared foreign-key lock", keyAvailable(key, true, true));
+        const auto keyFiles = std::count_if(fs::directory_iterator(fs::path(first) / ".lockmgr"),
+            fs::directory_iterator(), [](const auto& e) {
+                return e.path().filename().string().rfind("foreign-key-", 0) == 0;
+            });
+        check("all tested keys share one lock file", keyFiles == 1);
     }
     // Only this invocation's mkdtemp-owned directory is removed.
     fs::remove_all(root);

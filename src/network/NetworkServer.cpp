@@ -5538,6 +5538,7 @@ std::string commandTagFor(const std::string& sql, const std::vector<std::string>
     if (startsWithSqlPhrase(sql, "alter default privileges")) return "ALTER DEFAULT PRIVILEGES";
     if (startsWithSqlPhrase(sql, "alter schema")) return "ALTER SCHEMA";
     if (startsWithSqlPhrase(sql, "alter view")) return "ALTER VIEW";
+    if (startsWithSqlPhrase(sql, "set constraints")) return "SET CONSTRAINTS";
     if (keyword == "create") {
         SQLParser parser;
         const auto parsed = parser.parseForBinding(sql);

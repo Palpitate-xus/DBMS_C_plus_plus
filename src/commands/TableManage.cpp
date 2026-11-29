@@ -6065,6 +6065,16 @@ static bool foreignKeyColumnValuesEqual(const Column& column,
     return false;
 }
 
+static bool foreignKeyHasCanonicalEquality(const Column& column) {
+    return columnUsesCanonicalEquality(column) && column.dataType != "inet" &&
+        column.dataType != "cidr" && column.dataType != "macaddr" &&
+        column.dataType != "macaddr8" &&
+        !(column.storageCodec == Column::StorageCodec::Legacy &&
+          (column.dataType == "date" || column.dataType == "time" ||
+           column.dataType == "timestamp" || column.dataType == "timestamptz" ||
+           column.dataType == "datetime"));
+}
+
 DBStatus checkSinglePrimaryKeyReference(StorageEngine& engine, const std::string& dbname,
         const std::string& relation, const TableSchema& table, size_t columnIndex,
         const std::string& value, const StorageEngine::ReadView* view) {
@@ -6082,7 +6092,7 @@ DBStatus checkSinglePrimaryKeyReference(StorageEngine& engine, const std::string
         bool found = false;
         if (!engine.forEachRow(dbname, relation, [&](uint32_t, uint16_t, const char* data, size_t length) {
                 if (!found) found = matches(std::string(data, length));
-            })) return DBStatus::IO_ERROR;
+            }, view)) return DBStatus::IO_ERROR;
         return found ? DBStatus::OK : DBStatus::FOREIGN_KEY_VIOLATION;
     }
     std::vector<int64_t> positions;
@@ -15158,6 +15168,90 @@ bool StorageEngine::checkExclusionConflict(const std::string& dbname, const std:
 // ========================================================================
 // Deferred constraint support (SET CONSTRAINTS / DEFERRABLE)
 // ========================================================================
+namespace {
+
+bool canDeferForeignKey(const TableSchema& table, const ForeignKey& key) {
+    if (key.name.empty() || (key.onUpdate != "noaction" && key.onDelete != "noaction"))
+        return false;
+    const auto param = table.storageParams.find("constraint." + key.name + ".deferrable");
+    return param != table.storageParams.end() && param->second == "1";
+}
+
+template<class Value>
+DBStatus lockDeferrableForeignKey(LockManager& locks, const TableSchema& parent,
+    const std::vector<size_t>& columns, Value valueAt, bool write) {
+    std::vector<std::pair<size_t, std::string>> key;
+    key.reserve(columns.size());
+    for (size_t i = 0; i < columns.size(); ++i) {
+        const auto& column = parent.cols[columns[i]];
+        // Only components with a canonical equality key can narrow the lock.
+        key.emplace_back(columns[i], foreignKeyHasCanonicalEquality(column)
+            ? canonicalColumnKeyValue(column, valueAt(i)) : std::string());
+    }
+    std::sort(key.begin(), key.end());
+    uint64_t hash = 14695981039346656037ULL;
+    const auto append = [&](unsigned char byte) {
+        hash ^= byte;
+        hash *= 1099511628211ULL;
+    };
+    const auto appendNumber = [&](uint64_t value) {
+        for (unsigned i = 0; i < 8; ++i) {
+            append(static_cast<unsigned char>(value));
+            value >>= 8;
+        }
+    };
+    for (const auto& [column, value] : key) {
+        appendNumber(column);
+        appendNumber(value.size());
+        for (unsigned char byte : value) append(byte);
+    }
+    // SQL relation names cannot contain NUL. The prefix keeps these keys
+    // separate from tuple and primary-key locks, including after PREPARE.
+    std::string resource(1, '\0');
+    resource += parent.physicalRelationId ? "id:" + std::to_string(parent.physicalRelationId)
+                                          : "name:" + parent.tablename;
+    const auto slot = -1 - static_cast<int64_t>(hash & ((uint64_t{1} << 62) - 1));
+    const bool acquired = write ? locks.rowLockExclusive(resource, slot)
+                                : locks.rowLockShared(resource, slot);
+    if (acquired) return DBStatus::OK;
+    return locks.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
+}
+
+template<class Frames, class Checks>
+DBStatus preserveDeferredCheckPrefixes(Frames& savepoints, const Checks& events) {
+    // Savepoints normally keep only a queue watermark. Save the old prefix
+    // before draining events or changing names that may be rolled back.
+    for (const auto& savepoint : savepoints) {
+        if (!savepoint.deferredCheckSnapshot && savepoint.deferredCheckSize > events.size())
+            return DBStatus::CORRUPTED_DATA;
+    }
+    for (auto& savepoint : savepoints) {
+        if (!savepoint.deferredCheckSnapshot && savepoint.deferredCheckSize != 0) {
+            savepoint.deferredCheckSnapshot.emplace(events.begin(),
+                events.begin() + static_cast<std::ptrdiff_t>(savepoint.deferredCheckSize));
+        }
+    }
+    return DBStatus::OK;
+}
+
+template<class Context, class Match, class Change>
+DBStatus editQueuedForeignKeys(Context& context, Match matches, Change change) {
+    auto pending = context.deferredChecks.find(context.currentTxnId);
+    if (pending == context.deferredChecks.end()) return DBStatus::OK;
+    auto& events = pending->second;
+    const auto affected = [&](const auto& event) {
+        return event.isForeignKey() && matches(event);
+    };
+    if (!std::any_of(events.begin(), events.end(), affected)) return DBStatus::OK;
+    const auto status = preserveDeferredCheckPrefixes(context.savepoints, events);
+    if (status != DBStatus::OK) return status;
+    change(events, affected);
+    if (events.empty()) context.deferredChecks.erase(pending);
+    return DBStatus::OK;
+}
+
+} // namespace
+
 DBStatus StorageEngine::setConstraintMode(
     const std::vector<std::string>& names, bool deferred) {
     auto& context = transactionContext();
@@ -15179,37 +15273,15 @@ DBStatus StorageEngine::setConstraintMode(
         // mutating any state: if one event fails, SET CONSTRAINTS itself
         // fails and every selected constraint remains in its previous mode.
         for (const auto& check : queued->second) {
-            if (!matches(check) || runDeferredCheck(check)) continue;
-            if (check.kind == DeferredCheck::Kind::Unique)
-                return DBStatus::UNIQUE_VIOLATION;
-            if (check.kind == DeferredCheck::Kind::ForeignKey)
-                return DBStatus::FOREIGN_KEY_VIOLATION;
-            if (check.kind == DeferredCheck::Kind::Exclude)
-                return DBStatus::EXCLUSION_VIOLATION;
-            return DBStatus::CHECK_VIOLATION;
+            if (!matches(check)) continue;
+            const auto status = deferredCheckStatus(check);
+            if (status != DBStatus::OK) return status;
         }
 
         auto& events = queued->second;
         if (std::any_of(events.begin(), events.end(), matches)) {
-            // Savepoints normally keep only an O(1) queue watermark. A drain
-            // is the exceptional operation that can delete an older prefix,
-            // so materialize that prefix lazily before changing the queue.
-            for (const auto& savepoint : context.savepoints) {
-                if (!savepoint.deferredCheckSnapshot.has_value() &&
-                    savepoint.deferredCheckSize > events.size()) {
-                    return DBStatus::CORRUPTED_DATA;
-                }
-            }
-            for (auto& savepoint : context.savepoints) {
-                if (savepoint.deferredCheckSnapshot.has_value() ||
-                    savepoint.deferredCheckSize == 0) {
-                    continue;
-                }
-                savepoint.deferredCheckSnapshot.emplace(
-                    events.begin(),
-                    events.begin() + static_cast<std::ptrdiff_t>(
-                        savepoint.deferredCheckSize));
-            }
+            const auto status = preserveDeferredCheckPrefixes(context.savepoints, events);
+            if (status != DBStatus::OK) return status;
         }
         events.erase(
             std::remove_if(events.begin(), events.end(), matches),
@@ -15250,7 +15322,19 @@ bool StorageEngine::isConstraintCurrentlyDeferred(const std::string& dbname,
     return isConstraintDeferred(constraintName, initiallyDeferred);
 }
 
-bool StorageEngine::runDeferredCheck(const DeferredCheck& dc) const {
+DBStatus StorageEngine::deferredCheckStatus(const DeferredCheck& check) const {
+    DBStatus failure = DBStatus::OK;
+    if (runDeferredCheck(check, failure)) return DBStatus::OK;
+    if (failure != DBStatus::OK) return failure;
+    if (check.isForeignKey()) return DBStatus::FOREIGN_KEY_VIOLATION;
+    if (check.kind == DeferredCheck::Kind::Unique) return DBStatus::UNIQUE_VIOLATION;
+    if (check.kind == DeferredCheck::Kind::Exclude) return DBStatus::EXCLUSION_VIOLATION;
+    return DBStatus::CHECK_VIOLATION;
+}
+
+bool StorageEngine::runDeferredCheck(const DeferredCheck& dc, DBStatus& failure) const {
+    if (dc.kind == DeferredCheck::Kind::ForeignKeyNoAction)
+        return runDeferredParentForeignKeyCheck(dc);
     if (dc.kind == DeferredCheck::Kind::Unique) {
         // Re-read the row at commit time. It may have been updated again or
         // deleted since this check was queued, so the captured payload/RID is
@@ -15366,6 +15450,9 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc) const {
         if (!tableExists(dc.dbname, dc.tablename)) return true;
         const TableSchema localTbl =
             getTableSchema(dc.dbname, dc.tablename);
+        const auto key = std::find_if(localTbl.fks.begin(), localTbl.fks.end(), [&](const ForeignKey& fk) {
+            return fk.name == dc.constraintName && fk.refTable == dc.refTable;
+        });
         int64_t currentRid = dc.rid;
         std::string currentRow;
         bool readFailed = false;
@@ -15376,11 +15463,11 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc) const {
         }
 
         const std::vector<std::string> localNames =
-            dc.fkLocalCols.empty()
+            key != localTbl.fks.end() ? key->colNames : dc.fkLocalCols.empty()
                 ? std::vector<std::string>{dc.uniqueCol}
                 : dc.fkLocalCols;
         const std::vector<std::string> referencedNames =
-            dc.fkRefCols.empty()
+            key != localTbl.fks.end() ? key->refCols : dc.fkRefCols.empty()
                 ? std::vector<std::string>{dc.refCol}
                 : dc.fkRefCols;
         if (localNames.empty() ||
@@ -15406,6 +15493,8 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc) const {
                 const_cast<StorageEngine*>(this)->extractColumnValue(
                     currentRow, localTbl, columnIndex, dc.dbname));
         }
+        // Hold the reference stable from the final check through publication.
+        std::optional<ReadView> view;
         // The referenced key must exist by commit time.
         if (!tableExists(dc.dbname, dc.refTable)) return false;
         const TableSchema refTbl = getTableSchema(dc.dbname, dc.refTable);
@@ -15422,6 +15511,20 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc) const {
             if (columnIndex >= refTbl.len()) return false;
             referencedColumns.push_back(columnIndex);
         }
+        if (key != localTbl.fks.end() && canDeferForeignKey(localTbl, *key)) {
+            failure = lockDeferrableForeignKey(lockManager_, refTbl, referencedColumns,
+                [&](size_t index) -> const std::string& { return payloadValues[index]; }, false);
+            if (failure != DBStatus::OK) return false;
+            view = foreignKeyReadView();
+        }
+
+        if (view && referencedColumns.size() == 1 &&
+            primary_key_index::singleKeyColumn(refTbl) == referencedColumns.front()) {
+            const auto status = checkSinglePrimaryKeyReference(*const_cast<StorageEngine*>(this),
+                dc.dbname, dc.refTable, refTbl, referencedColumns.front(), payloadValues.front(), &*view);
+            if (status != DBStatus::FOREIGN_KEY_VIOLATION) failure = status;
+            return status == DBStatus::OK;
+        }
 
         bool found = false;
         const bool scanOk = forEachRow(
@@ -15437,15 +15540,15 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc) const {
                     }
                     const Column& referencedColumn =
                         refTbl.cols[referencedColumns[valueIndex]];
-                    if (canonicalColumnKeyValue(referencedColumn,
+                    if (!foreignKeyColumnValuesEqual(referencedColumn,
                             const_cast<StorageEngine*>(this)->extractColumnValue(
-                                row, refTbl, referencedColumns[valueIndex], dc.dbname)) !=
-                        canonicalColumnKeyValue(referencedColumn, payloadValues[valueIndex])) {
+                                row, refTbl, referencedColumns[valueIndex], dc.dbname),
+                            payloadValues[valueIndex])) {
                         return;
                     }
                 }
                 found = true;
-            });
+            }, view ? &*view : nullptr);
         return scanOk && found;
     }
     // CHECK constraint evaluation
@@ -24153,7 +24256,14 @@ DBStatus StorageEngine::dropTable(const std::string& dbname,
     invalidateCatalogTableList(dbname);
     invalidateCatalogSchema(dbname, tablename);
     dbms::resetRuntimeTableStats(dbname, tablename);
-    return retirementCompleted ? DBStatus::OK : DBStatus::IO_ERROR;
+    if (!retirementCompleted) return DBStatus::IO_ERROR;
+    // Dropping the referencing table removes its constraints. If SQL later
+    // creates another table with the same name, it owns its own events.
+    return editQueuedForeignKeys(transactionContext(), [&](const auto& event) {
+        return event.dbname == dbname && event.tablename == tablename;
+    }, [](auto& events, const auto& matches) {
+        events.erase(std::remove_if(events.begin(), events.end(), matches), events.end());
+    });
 }
 
 DBStatus StorageEngine::truncateTable(const std::string& dbname,
@@ -24406,7 +24516,9 @@ DBStatus StorageEngine::alterTableGenerationExpression(const std::string& dbname
     const auto pending = transaction.deferredChecks.find(transaction.currentTxnId);
     if (recompute && pending != transaction.deferredChecks.end() &&
         std::any_of(pending->second.begin(), pending->second.end(), [&](const DeferredCheck& event) {
-            return event.tablename == tablename && event.kind == DeferredCheck::Kind::ForeignKey;
+            return event.kind == DeferredCheck::Kind::ForeignKeyNoAction
+                ? event.refTable == tablename
+                : event.kind == DeferredCheck::Kind::ForeignKey && event.tablename == tablename;
         })) {
         lockManager_.unlock(tablename);
         throw DbError("55006", "cannot rewrite a table with pending foreign-key checks");
@@ -26445,7 +26557,16 @@ DBStatus StorageEngine::alterTableRenameTable(const std::string& dbname,
         return DBStatus::IO_ERROR;
     }
 
-    return tableListPersisted ? DBStatus::OK : DBStatus::IO_ERROR;
+    if (!tableListPersisted) return DBStatus::IO_ERROR;
+    return editQueuedForeignKeys(transactionContext(), [&](const auto& event) {
+        return event.dbname == dbname && (event.tablename == oldName || event.refTable == oldName);
+    }, [&](auto& events, const auto& matches) {
+        for (auto& event : events) {
+            if (!matches(event)) continue;
+            if (event.tablename == oldName) event.tablename = newName;
+            if (event.refTable == oldName) event.refTable = newName;
+        }
+    });
 }
 
 DBStatus StorageEngine::alterTableOwner(const std::string& dbname,
@@ -26939,14 +27060,14 @@ public:
 // rethrow only after forEachRow has released its actual scan resources.
 template<class Visitor>
 bool forEachConstraintRow(StorageEngine& engine, const std::string& database,
-    const std::string& relation, Visitor&& visitor) {
+    const std::string& relation, Visitor&& visitor, const StorageEngine::ReadView* view = nullptr) {
     std::exception_ptr failure;
     const bool ok = engine.forEachRow(database, relation,
         [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
             if (failure) return;
             try { visitor(page, slot, data, length); }
             catch (...) { failure = std::current_exception(); }
-        });
+        }, view);
     if (failure) std::rethrow_exception(failure);
     return ok;
 }
@@ -27203,12 +27324,7 @@ DBStatus validateStoredForeignKeyRows(StorageEngine& engine, const std::string& 
     bool canonicalSafe = true;
     for (const size_t index : definition.referencedColumnIndices) {
         const auto& column = parent.cols[index];
-        canonicalSafe = canonicalSafe && columnUsesCanonicalEquality(column) &&
-            column.dataType != "inet" && column.dataType != "cidr" &&
-            column.dataType != "macaddr" && column.dataType != "macaddr8" &&
-            !(column.storageCodec == Column::StorageCodec::Legacy &&
-              (column.dataType == "date" || column.dataType == "time" ||
-               column.dataType == "timestamp" || column.dataType == "timestamptz" || column.dataType == "datetime"));
+        canonicalSafe = canonicalSafe && foreignKeyHasCanonicalEquality(column);
     }
     std::set<std::vector<std::string>> canonicalKeys;
     std::vector<std::vector<std::string>> comparisonKeys;
@@ -27313,6 +27429,72 @@ DBStatus validateGenerationForeignKeys(StorageEngine& engine, const std::string&
 }
 
 } // namespace
+
+void StorageEngine::queueDeferredParentForeignKeyCheck(const std::string& database,
+    const std::string& referencingTable, const ForeignKey& key, std::vector<std::string> oldKey) {
+    auto& context = transactionContext();
+    DeferredCheck check;
+    check.kind = DeferredCheck::Kind::ForeignKeyNoAction;
+    check.dbname = database;
+    check.tablename = referencingTable;
+    check.constraintName = key.name;
+    check.refTable = key.refTable;
+    check.fkPayloadValues = std::move(oldKey);
+    context.deferredChecks[context.currentTxnId].push_back(std::move(check));
+}
+
+bool StorageEngine::runDeferredParentForeignKeyCheck(const DeferredCheck& check) const {
+    if (!tableExists(check.dbname, check.tablename)) return true;
+    const auto child = getTableSchema(check.dbname, check.tablename);
+    const auto key = std::find_if(child.fks.begin(), child.fks.end(), [&](const ForeignKey& fk) {
+        return fk.name == check.constraintName && fk.refTable == check.refTable;
+    });
+    if (key == child.fks.end()) return true;
+    if (!tableExists(check.dbname, check.refTable)) return false;
+
+    const auto parent = getTableSchema(check.dbname, check.refTable);
+    ValidatedForeignKeyDefinition definition;
+    if (validateForeignKeyDefinition(child, parent, key->colNames, key->refCols, definition)
+            != DBStatus::OK ||
+        definition.referencedColumnIndices.size() != check.fkPayloadValues.size()) return false;
+
+    auto& engine = *const_cast<StorageEngine*>(this);
+    const auto view = foreignKeyReadView();
+    const auto findKey = [&](const TableSchema& table, const std::vector<size_t>& columns, bool& found) {
+        std::vector<bool> nulls(table.len());
+        return forEachConstraintRow(engine, check.dbname, table.tablename,
+            [&](uint32_t, uint16_t, const char* data, size_t length) {
+                if (found) return;
+                ScannedNullRowBinding binding(table, nulls, data, length);
+                const std::string row(data, length);
+                for (size_t i = 0; i < columns.size(); ++i) {
+                    bool isNull = false;
+                    const auto value = engine.extractColumnValue(row, table, columns[i], check.dbname, true, &isNull);
+                    if (isNull || !foreignKeyColumnValuesEqual(
+                            parent.cols[definition.referencedColumnIndices[i]], value,
+                            check.fkPayloadValues[i])) return;
+                }
+                found = true;
+            }, &view);
+    };
+
+    // NO ACTION permits a different parent row to supply the old key.
+    std::vector<size_t> primary;
+    if (!collectPrimaryKeyColumns(parent, primary)) return false;
+    const auto& referenced = definition.referencedColumnIndices;
+    if (referenced.size() == 1 && referenced == primary) {
+        const auto status = checkSinglePrimaryKeyReference(engine, check.dbname, check.refTable,
+            parent, referenced.front(), check.fkPayloadValues.front(), &view);
+        if (status == DBStatus::OK) return true;
+        if (status != DBStatus::FOREIGN_KEY_VIOLATION) return false;
+    } else {
+        bool parentFound = false;
+        if (!findKey(parent, referenced, parentFound)) return false;
+        if (parentFound) return true;
+    }
+    bool childFound = false;
+    return findKey(child, definition.localColumnIndices, childFound) && !childFound;
+}
 
 DBStatus StorageEngine::publishConstraintValidation(const std::string& database,
     const std::string& relation, const std::string& name, bool validated) {
@@ -27829,6 +28011,16 @@ DBStatus StorageEngine::alterTableDropConstraint(const std::string& dbname,
     if (!found) {
         for (size_t i = 0; i < tbl.fkLen(); ++i) {
             if (tbl.fks[i].name == name) {
+                const auto& context = transactionContext();
+                const auto pending = context.deferredChecks.find(context.currentTxnId);
+                if (pending != context.deferredChecks.end() &&
+                    std::any_of(pending->second.begin(), pending->second.end(), [&](const auto& event) {
+                        return event.isForeignKey() && event.dbname == dbname &&
+                            event.tablename == tablename && event.constraintName == name;
+                    })) {
+                    lockManager_.unlock(tablename);
+                    throw DbError("55006", "cannot drop a constraint with pending foreign-key checks");
+                }
                 tbl.fks.erase(tbl.fks.begin() + i);
                 found = true;
                 break;
@@ -27929,10 +28121,12 @@ DBStatus StorageEngine::alterTableRenameConstraint(const std::string& dbname,
             found = true;
         }
     }
+    bool renamedForeignKey = false;
     for (size_t i = 0; i < tbl.fkLen() && !found; ++i) {
         if (tbl.fks[i].name == oldName) {
             tbl.fks[i].name = newName;
             found = true;
+            renamedForeignKey = true;
         }
     }
     bool renamedPrimaryKey = false;
@@ -27970,6 +28164,18 @@ DBStatus StorageEngine::alterTableRenameConstraint(const std::string& dbname,
     }
     invalidateCatalogSchema(dbname, tablename);
     lockManager_.unlock(tablename);
+    if (!renamedForeignKey) return DBStatus::OK;
+    auto& context = transactionContext();
+    const auto status = editQueuedForeignKeys(context, [&](const auto& event) {
+        return event.dbname == dbname && event.tablename == tablename && event.constraintName == oldName;
+    }, [&](auto& events, const auto& matches) {
+        for (auto& event : events) {
+            if (matches(event)) event.constraintName = newName;
+        }
+    });
+    if (status != DBStatus::OK) return status;
+    if (const auto mode = context.constraintMode.find(oldName); mode != context.constraintMode.end())
+        context.constraintMode[newName] = mode->second;
     return DBStatus::OK;
 }
 
@@ -33756,6 +33962,16 @@ DBStatus StorageEngine::insertInternal(
             }
             referencedColumns.push_back(referencedColumn);
         }
+        std::optional<ReadView> referenceView;
+        if (canDeferForeignKey(tbl, fk)) {
+            const auto status = lockDeferrableForeignKey(lockManager_, refTbl, referencedColumns,
+                [&](size_t index) -> const std::string& { return actualValues.at(fk.colNames[index]); }, false);
+            if (status != DBStatus::OK) {
+                unlockTable();
+                return status;
+            }
+            referenceView = foreignKeyReadView();
+        }
 
         // The new tuple is also a candidate referenced row for an immediate
         // self-reference. It has not reached the heap/PK index yet, but all
@@ -33798,6 +34014,7 @@ DBStatus StorageEngine::insertInternal(
             const auto& context = transactionContext();
             const ReadView* view = context.inTransaction && context.txnDB == dbname
                 ? &context.readView : nullptr;
+            if (referenceView) view = &*referenceView;
             const auto status = checkSinglePrimaryKeyReference(*this, dbname, fk.refTable,
                 refTbl, referencedColumns.front(), actualValues.at(fk.colNames.front()), view);
             if (status != DBStatus::OK) {
@@ -33819,18 +34036,17 @@ DBStatus StorageEngine::insertInternal(
                     }
                     const Column& referencedColumn =
                         refTbl.cols[referencedColumns[valueIndex]];
-                    const std::string storedValue = canonicalColumnKeyValue(
-                        referencedColumn,
-                        extractColumnValue(row, refTbl,
-                                           referencedColumns[valueIndex],
-                                           dbname));
-                    const std::string localValue = canonicalColumnKeyValue(
-                        referencedColumn,
-                        actualValues.at(fk.colNames[valueIndex]));
-                    if (storedValue != localValue) return;
+                    const auto storedValue = extractColumnValue(
+                        row, refTbl, referencedColumns[valueIndex], dbname);
+                    const auto& localValue = actualValues.at(fk.colNames[valueIndex]);
+                    const bool equal = referenceView
+                        ? foreignKeyColumnValuesEqual(referencedColumn, storedValue, localValue)
+                        : canonicalColumnKeyValue(referencedColumn, storedValue) ==
+                          canonicalColumnKeyValue(referencedColumn, localValue);
+                    if (!equal) return;
                 }
                 found = true;
-            })) {
+            }, referenceView ? &*referenceView : nullptr)) {
                 unlockTable();
                 return DBStatus::IO_ERROR;
             }
@@ -37363,6 +37579,34 @@ DBStatus StorageEngine::removeInternal(
                         const auto& referencedColumnIndices =
                             definition.referencedColumnIndices;
 
+                        const bool guarded = fk.onDelete == "noaction" && canDeferForeignKey(otherTbl, fk);
+                        const bool deferred = guarded && isConstraintCurrentlyDeferred(dbname, otherTable, fk.name);
+                        if (guarded) {
+                            for (const auto& deleted : deletedReferencedRows) {
+                                BufferedNullRowBinding binding(tbl, deleted.nullColumns);
+                                std::vector<std::string> values;
+                                values.reserve(referencedColumnIndices.size());
+                                for (const auto column : referencedColumnIndices) {
+                                    bool isNull = false;
+                                    auto value = extractColumnValue(
+                                        deleted.row, tbl, column, dbname, true, &isNull);
+                                    if (isNull) break;
+                                    values.push_back(std::move(value));
+                                }
+                                if (values.size() != referencedColumnIndices.size()) continue;
+                                dependencyScanStatus = lockDeferrableForeignKey(lockManager_, tbl, referencedColumnIndices,
+                                    [&](size_t index) -> const std::string& { return values[index]; }, true);
+                                if (dependencyScanStatus != DBStatus::OK) break;
+                                if (deferred) {
+                                    queueDeferredParentForeignKeyCheck(dbname, otherTable, fk, std::move(values));
+                                }
+                            }
+                            if (dependencyScanStatus != DBStatus::OK) break;
+                        }
+                        if (deferred) continue;
+
+                        std::optional<ReadView> referenceView;
+                        if (guarded) referenceView = foreignKeyReadView();
                         if (!forEachRow(dbname, otherTable, [&](uint32_t opid, uint16_t osid, const char* data, size_t len) {
                             const std::string row(data, len);
                             const int64_t orid = encodeRid(opid, osid);
@@ -37390,24 +37634,16 @@ DBStatus StorageEngine::removeInternal(
                                     }
                                     const Column& referencedColumn =
                                         tbl.cols[referencedColumnIndex];
-                                    const std::string referencedValue =
-                                        canonicalColumnKeyValue(
-                                            referencedColumn,
-                                            [&] {
-                                                BufferedNullRowBinding binding(
-                                                    tbl, deleted.nullColumns);
-                                                return extractColumnValue(
-                                                    deleted.row, tbl,
-                                                    referencedColumnIndex,
-                                                    dbname);
-                                            }());
-                                    const std::string localValue =
-                                        canonicalColumnKeyValue(
-                                            referencedColumn,
-                                            extractColumnValue(
-                                                row, otherTbl,
-                                                localColumnIndex, dbname));
-                                    if (localValue != referencedValue) {
+                                    const auto referencedValue = [&] {
+                                        BufferedNullRowBinding binding(tbl, deleted.nullColumns);
+                                        return extractColumnValue(deleted.row, tbl, referencedColumnIndex, dbname);
+                                    }();
+                                    const auto localValue = extractColumnValue(row, otherTbl, localColumnIndex, dbname);
+                                    const bool equal = guarded
+                                        ? foreignKeyColumnValuesEqual(referencedColumn, localValue, referencedValue)
+                                        : canonicalColumnKeyValue(referencedColumn, localValue) ==
+                                          canonicalColumnKeyValue(referencedColumn, referencedValue);
+                                    if (!equal) {
                                         allMatch = false;
                                         break;
                                     }
@@ -37430,7 +37666,7 @@ DBStatus StorageEngine::removeInternal(
                                     restrictTables.insert(otherTable);
                                 }
                             }
-                        })) {
+                        }, referenceView ? &*referenceView : nullptr)) {
                             dependencyScanStatus = DBStatus::IO_ERROR;
                             break;
                         }
@@ -39491,6 +39727,8 @@ DBStatus StorageEngine::updateInternal(
                 oldReferencedValues.push_back(oldReferencedValue);
             }
             if (!referencedKeyChanged || !oldRowReferencesOldKey) continue;
+            if (foreignKey.onUpdate == "noaction" &&
+                isConstraintCurrentlyDeferred(dbname, tablename, foreignKey.name)) continue;
 
             if (foreignKey.onUpdate == "cascade") {
                 for (size_t valueIndex = 0;
@@ -39970,6 +40208,16 @@ DBStatus StorageEngine::updateInternal(
                         std::move(check));
                     continue;
                 }
+                std::optional<ReadView> referenceView;
+                if (canDeferForeignKey(tbl, foreignKey)) {
+                    const auto status = lockDeferrableForeignKey(lockManager_, referenced, referencedColumns,
+                        [&](size_t index) -> const std::string& { return localValues[index]; }, false);
+                    if (status != DBStatus::OK) {
+                        lockManager_.unlock(tablename);
+                        return status;
+                    }
+                    referenceView = foreignKeyReadView();
+                }
                 bool found = false;
                 // A row may update both its referenced key and its
                 // self-reference in one statement.
@@ -40006,7 +40254,7 @@ DBStatus StorageEngine::updateInternal(
                             }
                         }
                         found = true;
-                    });
+                    }, referenceView ? &*referenceView : nullptr);
                 if (!scanOk) {
                     lockManager_.unlock(tablename);
                     return DBStatus::IO_ERROR;
@@ -40432,24 +40680,14 @@ DBStatus StorageEngine::updateInternal(
                                 oldReferencedKeyHasNull || oldIsNull;
                             const std::string oldValue = oldIsNull
                                 ? std::string()
-                                : canonicalColumnKeyValue(
-                                      tbl.cols[referencedColumnIndex],
-                                      valueFromRowMap(
-                                          oldLogicalValues,
-                                          tbl.cols[referencedColumnIndex]
-                                              .dataName));
+                                : valueFromRowMap(oldLogicalValues, tbl.cols[referencedColumnIndex].dataName);
                             const std::string newValue = newIsNull
                                 ? std::string()
-                                : canonicalColumnKeyValue(
-                                      tbl.cols[referencedColumnIndex],
-                                      valueFromRowMap(
-                                          rowValues,
-                                          tbl.cols[referencedColumnIndex]
-                                              .dataName));
+                                : valueFromRowMap(rowValues, tbl.cols[referencedColumnIndex].dataName);
                             referencedKeyChanged = referencedKeyChanged ||
                                 oldIsNull != newIsNull ||
                                 (!oldIsNull && !newIsNull &&
-                                 oldValue != newValue);
+                                 !foreignKeyColumnValuesEqual(tbl.cols[referencedColumnIndex], oldValue, newValue));
                             oldReferencedValues.push_back(oldValue);
                         }
                         if (!referencedKeyChanged ||
@@ -40457,6 +40695,26 @@ DBStatus StorageEngine::updateInternal(
                             continue;
                         }
 
+                        const bool guarded = fk.onUpdate == "noaction" && canDeferForeignKey(otherTbl, fk);
+                        if (guarded) {
+                            dependencyScanStatus = lockDeferrableForeignKey(lockManager_, tbl, referencedColumnIndices,
+                                [&](size_t index) -> const std::string& { return oldReferencedValues[index]; }, true);
+                            if (dependencyScanStatus != DBStatus::OK) break;
+                        }
+                        if (guarded && isConstraintCurrentlyDeferred(dbname, otherTable, fk.name)) {
+                            queueDeferredParentForeignKeyCheck(dbname, otherTable, fk,
+                                std::move(oldReferencedValues));
+                            continue;
+                        }
+                        if (!guarded) {
+                            for (size_t i = 0; i < oldReferencedValues.size(); ++i) {
+                                oldReferencedValues[i] = canonicalColumnKeyValue(
+                                    tbl.cols[referencedColumnIndices[i]], oldReferencedValues[i]);
+                            }
+                        }
+
+                        std::optional<ReadView> referenceView;
+                        if (guarded) referenceView = foreignKeyReadView();
                         if (!forEachRow(dbname, otherTable, [&](uint32_t opid, uint16_t osid, const char* data, size_t len) {
                             const std::string oRow(data, len);
                             const int64_t orid = encodeRid(opid, osid);
@@ -40474,12 +40732,12 @@ DBStatus StorageEngine::updateInternal(
                                 const Column& referencedColumn =
                                     tbl.cols[
                                         referencedColumnIndices[valueIndex]];
-                                if (canonicalColumnKeyValue(
-                                        referencedColumn,
-                                        extractColumnValue(
-                                            oRow, otherTbl,
-                                            localColumnIndex, dbname)) !=
-                                    oldReferencedValues[valueIndex]) {
+                                const auto localValue = extractColumnValue(oRow, otherTbl, localColumnIndex, dbname);
+                                const auto& oldValue = oldReferencedValues[valueIndex];
+                                const bool equal = guarded
+                                    ? foreignKeyColumnValuesEqual(referencedColumn, localValue, oldValue)
+                                    : canonicalColumnKeyValue(referencedColumn, localValue) == oldValue;
+                                if (!equal) {
                                     matched = false;
                                     break;
                                 }
@@ -40522,7 +40780,7 @@ DBStatus StorageEngine::updateInternal(
                                     restrictTables.insert(otherTable);
                                 }
                             }
-                        })) {
+                        }, referenceView ? &*referenceView : nullptr)) {
                             dependencyScanStatus = DBStatus::IO_ERROR;
                             break;
                         }
@@ -56196,18 +56454,30 @@ bool StorageEngine::recoverAllDatabases() {
 // ReadView refresh (READ COMMITTED and its READ UNCOMMITTED alias)
 // ========================================================================
 void StorageEngine::refreshReadView() const {
-    if (!transactionContext().inTransaction) return;
+    auto& context = transactionContext();
+    if (!context.inTransaction) return;
+    fillCurrentReadView(context.readView);
+    context.snapshotAcquired = true;
+}
+
+void StorageEngine::fillCurrentReadView(ReadView& view) const {
+    const auto& context = transactionContext();
     std::lock_guard<std::mutex> lock(globalTxnMutex());
-    transactionContext().readView.creatorTxnId = transactionContext().currentTxnId;
-    transactionContext().readView.upLimitId = activeTransactions().empty() ? transactionContext().currentTxnId : *activeTransactions().begin();
-    transactionContext().readView.lowLimitId = TxnIdGenerator::instance().maxCommittedTxId() + 1;
-    transactionContext().readView.activeTxnIds = activeTransactions();
-    transactionContext().readView.activeTxnIds.erase(transactionContext().currentTxnId);
-    transactionContext().readView.subTxnIds.clear();
-    transactionContext().readView.subTxnIds.insert(transactionContext().txnSubTxnIds.begin(), transactionContext().txnSubTxnIds.end());
-    transactionContext().readView.commitLog = transactionContext().databaseOwnershipDeferred
-        ? nullptr : getCommitLog(transactionContext().txnDB);
-    transactionContext().snapshotAcquired = true;
+    view.creatorTxnId = context.currentTxnId;
+    view.upLimitId = activeTransactions().empty() ? context.currentTxnId : *activeTransactions().begin();
+    view.lowLimitId = TxnIdGenerator::instance().maxCommittedTxId() + 1;
+    view.activeTxnIds = activeTransactions();
+    view.activeTxnIds.erase(context.currentTxnId);
+    view.subTxnIds.clear();
+    view.subTxnIds.insert(context.txnSubTxnIds.begin(), context.txnSubTxnIds.end());
+    view.commitLog = context.databaseOwnershipDeferred ? nullptr : getCommitLog(context.txnDB);
+}
+
+StorageEngine::ReadView StorageEngine::foreignKeyReadView() const {
+    auto view = transactionContext().readView;
+    fillCurrentReadView(view);
+    view.commandIdVisibility = false;
+    return view;
 }
 
 void StorageEngine::ensureTransactionSnapshot() const {
@@ -61237,7 +61507,7 @@ DBStatus StorageEngine::validateImmediateForeignKeyChecks() {
     auto queued = context.deferredChecks.find(context.currentTxnId);
     if (queued == context.deferredChecks.end()) return DBStatus::OK;
     const auto immediate = [&](const DeferredCheck& check) {
-        return check.kind == DeferredCheck::Kind::ForeignKey &&
+        return check.isForeignKey() &&
             !isConstraintCurrentlyDeferred(
                 check.dbname, check.tablename, check.constraintName);
     };
@@ -61247,10 +61517,18 @@ DBStatus StorageEngine::validateImmediateForeignKeyChecks() {
         // checked index read, MVCC heap recheck and complete logical key
         // comparison cannot accept an invisible or merely prefix-equal row.
         bool primaryLookup = false;
-        if (check.tablename == check.refTable &&
+        if (check.kind == DeferredCheck::Kind::ForeignKey && check.tablename == check.refTable &&
             check.fkLocalCols.size() == 1 && check.fkRefCols.size() == 1 &&
             tableExists(check.dbname, check.tablename)) {
             const TableSchema table = getTableSchema(check.dbname, check.tablename);
+            const auto fk = std::find_if(table.fks.begin(), table.fks.end(), [&](const ForeignKey& key) {
+                return key.name == check.constraintName && key.refTable == check.refTable;
+            });
+            if (fk != table.fks.end() && canDeferForeignKey(table, *fk)) {
+                const auto status = deferredCheckStatus(check);
+                if (status != DBStatus::OK) return status;
+                continue;
+            }
             std::vector<size_t> primary = table.pkColIndices;
             if (primary.empty()) {
                 for (size_t i = 0; i < table.len(); ++i) {
@@ -61286,8 +61564,9 @@ DBStatus StorageEngine::validateImmediateForeignKeyChecks() {
                 if (status != DBStatus::OK) return status;
             }
         }
-        if (!primaryLookup && !runDeferredCheck(check)) {
-            return DBStatus::FOREIGN_KEY_VIOLATION;
+        if (!primaryLookup) {
+            const auto status = deferredCheckStatus(check);
+            if (status != DBStatus::OK) return status;
         }
     }
     // Keep deferred checks in their original order and remove successful
@@ -61867,15 +62146,8 @@ DBStatus StorageEngine::commitTransaction() {
         auto it = transactionContext().deferredChecks.find(transactionContext().currentTxnId);
         if (it != transactionContext().deferredChecks.end()) {
             for (const auto& dc : it->second) {
-                if (!runDeferredCheck(dc)) {
-                    const DBStatus violation =
-                        dc.kind == DeferredCheck::Kind::Unique
-                            ? DBStatus::UNIQUE_VIOLATION
-                        : dc.kind == DeferredCheck::Kind::ForeignKey
-                            ? DBStatus::FOREIGN_KEY_VIOLATION
-                        : dc.kind == DeferredCheck::Kind::Exclude
-                            ? DBStatus::EXCLUSION_VIOLATION
-                            : DBStatus::CHECK_VIOLATION;
+                const auto violation = deferredCheckStatus(dc);
+                if (violation != DBStatus::OK) {
                     rollbackTransaction();
                     return violation;
                 }
@@ -63979,15 +64251,8 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid) {
             transactionContext().currentTxnId);
         if (it != transactionContext().deferredChecks.end()) {
             for (const auto& dc : it->second) {
-                if (!runDeferredCheck(dc)) {
-                    const DBStatus violation =
-                        dc.kind == DeferredCheck::Kind::Unique
-                            ? DBStatus::UNIQUE_VIOLATION
-                        : dc.kind == DeferredCheck::Kind::ForeignKey
-                            ? DBStatus::FOREIGN_KEY_VIOLATION
-                        : dc.kind == DeferredCheck::Kind::Exclude
-                            ? DBStatus::EXCLUSION_VIOLATION
-                            : DBStatus::CHECK_VIOLATION;
+                const auto violation = deferredCheckStatus(dc);
+                if (violation != DBStatus::OK) {
                     rollbackTransaction();
                     return violation;
                 }

@@ -2492,11 +2492,11 @@ private:
     // key values exist in refTable. Captured payload fields are retained for
     // diagnostics and compatibility with older single-column queue producers.
     struct DeferredCheck {
-        enum class Kind { Check, Unique, ForeignKey, Exclude };
+        enum class Kind { Check, Unique, ForeignKey, Exclude, ForeignKeyNoAction };
         Kind kind = Kind::Check;
         std::string dbname;
         std::string tablename;
-        int64_t rid;
+        int64_t rid = -1;
         std::string constraintName;
         size_t colIdx = 0;
         // Additional table CHECK constraints are not tied to a Column slot.
@@ -2520,8 +2520,19 @@ private:
         std::vector<std::string> fkPayloadValues;
         std::vector<std::string> fkLocalCols;
         std::vector<std::string> fkRefCols;
+
+        bool isForeignKey() const {
+            return kind == Kind::ForeignKey || kind == Kind::ForeignKeyNoAction;
+        }
     };
-    bool runDeferredCheck(const DeferredCheck& dc) const;
+    DBStatus deferredCheckStatus(const DeferredCheck& check) const;
+    bool runDeferredCheck(const DeferredCheck& dc, DBStatus& failure) const;
+    void fillCurrentReadView(ReadView& view) const;
+    ReadView foreignKeyReadView() const;
+    bool runDeferredParentForeignKeyCheck(const DeferredCheck& check) const;
+    void queueDeferredParentForeignKeyCheck(const std::string& database,
+        const std::string& referencingTable, const ForeignKey& key,
+        std::vector<std::string> oldKey);
 
 public:
     // True when the named constraint on this table is currently deferred:

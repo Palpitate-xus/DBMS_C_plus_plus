@@ -5,8 +5,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
+#include <optional>
+#include <string_view>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -319,12 +323,36 @@ std::string LockManager::processLockPath(const std::string& resourceNamespace,
     return path.string();
 }
 
-static int setProcessLock(int fd, int operation) {
+struct ForeignKeyLockAddress {
+    std::string_view relation;
+    off_t offset;
+};
+
+static std::optional<ForeignKeyLockAddress> foreignKeyLockAddress(
+    std::string_view database, std::string_view kind, std::string_view resource) {
+    if (kind != "row" || resource.size() <= database.size() + 1 ||
+        resource.substr(0, database.size()) != database ||
+        resource[database.size()] != '\x1f') return std::nullopt;
+    resource.remove_prefix(database.size() + 1);
+    if (resource.front() != '\0') return std::nullopt;
+    resource.remove_prefix(1);
+    const auto separator = resource.rfind(':');
+    if (separator == std::string_view::npos || separator == 0) return std::nullopt;
+    int64_t slot = 0;
+    const auto end = resource.data() + resource.size();
+    const auto parsed = std::from_chars(resource.data() + separator + 1, end, slot);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || slot >= 0) return std::nullopt;
+    return ForeignKeyLockAddress{resource.substr(0, separator),
+        static_cast<off_t>(-(slot + 1) & (std::numeric_limits<off_t>::max() / 2))};
+}
+
+static int setProcessLock(int fd, int operation, off_t offset = 0) {
     // An unsuccessful flock conversion may drop the original shared lock.
     // Converting the same open-file-description lock keeps it on conflict.
     struct flock lock{};
     lock.l_type = operation == LOCK_EX ? F_WRLCK : operation == LOCK_SH ? F_RDLCK : F_UNLCK;
     lock.l_whence = SEEK_SET;
+    lock.l_start = offset;
     lock.l_len = 1;
     return ::fcntl(fd, F_OFD_SETLK, &lock);
 }
@@ -334,6 +362,8 @@ LockManager::ProcessLockResult LockManager::tryAcquireProcessLock(
     const std::string& kind, const std::string& resource, LockMode mode,
     bool restoringPrepared) {
     const bool exclusive = !lockModeUsesSharedPhysicalToken(mode);
+    const auto address = foreignKeyLockAddress(resourceNamespace, kind, resource);
+    const off_t offset = address ? address->offset : 0;
     if (!state.suspendedTransactions.empty() && !restoringPrepared) {
         // Prepared row-exclusive table ownership (IX) must keep blocking DDL
         // and conflicting row writers, but it does not block MVCC readers.
@@ -354,14 +384,14 @@ LockManager::ProcessLockResult LockManager::tryAcquireProcessLock(
             if (!state.holders.empty() &&
                 (state.holders.size() != 1 || state.holders.front() != std::this_thread::get_id()))
                 return ProcessLockResult::Busy;
-            if (setProcessLock(state.processLockFd, LOCK_EX) != 0) {
+            if (setProcessLock(state.processLockFd, LOCK_EX, offset) != 0) {
                 if (errno == EAGAIN || errno == EACCES)
                     return ProcessLockResult::Busy;
                 return ProcessLockResult::Error;
             }
             state.processLockMode = LockMode::Exclusive;
         } else if (processExclusive && !exclusive) {
-            if (setProcessLock(state.processLockFd, LOCK_SH) != 0) {
+            if (setProcessLock(state.processLockFd, LOCK_SH, offset) != 0) {
                 if (errno == EAGAIN || errno == EACCES) return ProcessLockResult::Busy;
                 return ProcessLockResult::Error;
             }
@@ -370,7 +400,10 @@ LockManager::ProcessLockResult LockManager::tryAcquireProcessLock(
         return ProcessLockResult::Acquired;
     }
 
-    const std::string path = processLockPath(resourceNamespace, kind, resource);
+    // Byte-range locking keeps a single on-disk file per referenced table.
+    const std::string path = address
+        ? processLockPath(resourceNamespace, "foreign-key", std::string(address->relation))
+        : processLockPath(resourceNamespace, kind, resource);
     if (path.empty()) return ProcessLockResult::Acquired;
     std::error_code ec;
     const auto databasePath = std::filesystem::path(path).parent_path().parent_path();
@@ -383,7 +416,7 @@ LockManager::ProcessLockResult LockManager::tryAcquireProcessLock(
     const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return ProcessLockResult::Error;
     const int operation = exclusive ? LOCK_EX : LOCK_SH;
-    if (setProcessLock(fd, operation) != 0) {
+    if (setProcessLock(fd, operation, offset) != 0) {
         const bool busy = errno == EAGAIN || errno == EACCES;
         ::close(fd);
         return busy ? ProcessLockResult::Busy : ProcessLockResult::Error;
@@ -408,7 +441,9 @@ void LockManager::releaseProcessLock(LockState& state) {
     // PREPARED may release it.
     if (!state.suspendedTransactions.empty()) return;
     if (state.processLockFd < 0) return;
-    (void)setProcessLock(state.processLockFd, LOCK_UN);
+    const auto address = foreignKeyLockAddress(
+        state.processLockNamespace, state.processLockKind, state.processLockResource);
+    (void)setProcessLock(state.processLockFd, LOCK_UN, address ? address->offset : 0);
     ::close(state.processLockFd);
     state.processLockFd = -1;
     state.processLockNamespace.clear();
