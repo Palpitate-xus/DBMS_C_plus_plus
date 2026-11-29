@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-11-29 · 按生成列分组，跳过无关备注
+
+生成列（CONS-05）、分组（QRY-07）和汇总函数（FUNC-02）三项保持部分实现。普通表的分组键、直接汇总参数以及数组中的若干虚拟列读取已与 PostgreSQL 18.6 对照。生成列作过滤条件、带引号的汇总参数和部分分区建表还有差异。[检查范围](test-report.md#grouped-input-read) · [计时](performance-report-2026-10-30.md#grouped-input-read-cost)
+
 ## 2026-11-29 · 分组列、别名和文本排序
 
 分组、汇总函数和排序仍为部分实现。分组列与加法的 213 项对照、相同语言设置的 60 项文本排序对照全部与 PostgreSQL 18.6 一致。使用未输出的分组列排序、把分组结果写入其他表，以及同名列干扰汇总函数内的加法仍需处理。[具体查询和限制](test-report.md#grouped-column-identities) · [性能报告](performance-report-2026-10-30.md#grouped-column-cost)

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-29 · 汇总时读取需要的列
+
+PostgreSQL 的虚拟生成列在读取时计算。它的哈希汇总代码会收集分组和输出需要的列。SQLite 3.51.1 运行手册中的工时查询，也得到 A 部门 120 分钟、B 部门 0 分钟，C 部门为空。其查询指令读取了表里的部门和小时数。DuckDB 同样支持在读取时计算虚拟列，并在优化器里删除未引用的列。[PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [PostgreSQL 18.6 汇总执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 生成列](https://www.sqlite.org/gencol.html) · [DuckDB 生成列](https://duckdb.org/docs/stable/sql/statements/create_table.html) · [DuckDB 未引用列的处理](https://github.com/duckdb/duckdb/blob/main/src/optimizer/remove_unused_columns.cpp)
+
+本库在直接扫描普通表、按存储列分组并汇总普通列时，可以跳过其余字段。分组或汇总用到虚拟列时，可以根据该行的基础字段计算所需的值。复杂过滤、生成列分区、带引号的汇总参数仍有已确认的差异。[手册](MANUAL.md#department-minutes) · [对照结果](test-report.md#grouped-input-read) · [计时](performance-report-2026-10-30.md#grouped-input-read-cost)
+
 ## 2026-11-29 · 按保存的列或按加法结果分组
 
 PostgreSQL 18.6 先尝试把 `GROUP BY` 中的名字解释为输入列，再查找输出别名。带双引号的 `"a+b"` 是一个列名，去掉引号的 `a+b` 是加法。SQLite 3.51.1 实测也会将这两种写法分成不同的组。DuckDB 的文档同样以分组表达式决定哪些行合在一起。[PostgreSQL 查询规则](https://www.postgresql.org/docs/18/sql-select.html#SQL-GROUPBY) · [PostgreSQL 18.6 对分组名字的处理](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c) · [SQLite 分组](https://sqlite.org/lang_select.html) · [DuckDB 分组](https://duckdb.org/docs/current/sql/query_syntax/groupby)

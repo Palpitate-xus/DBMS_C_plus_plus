@@ -620,6 +620,32 @@ SELECT id, quantity FROM orders WHERE quantity >= 3 ORDER BY id;
 
 查询会返回一行，订单编号是 2，数量是 5。
 
+<a id="department-minutes"></a>
+### 按部门汇总自动换算的分钟数
+
+填报工时时只需写入小时数。`minutes` 是虚拟生成列，查询它时，数据库会根据当前的小时数计算分钟数。
+
+```sql
+CREATE TABLE work_log (
+    department text COLLATE "C",
+    hours integer,
+    minutes integer GENERATED ALWAYS AS (hours * 60) VIRTUAL,
+    note text
+);
+INSERT INTO work_log (department, hours, note)
+VALUES ('A', 2, '上午'), ('A', NULL, '待补'), ('B', 0, '休息'), ('C', NULL, '待补');
+SELECT department, count(minutes), sum(minutes)
+FROM work_log GROUP BY department ORDER BY department;
+```
+
+| 部门 | 已填工时的记录数 | 总分钟数 |
+|---|---:|---:|
+| A | 1 | 120 |
+| B | 1 | 0 |
+| C | 0 | NULL |
+
+零小时算作一条已填写的记录。C 部门没有填写工时，所以合计为空。[测试结果和已知限制](test-report.md#grouped-input-read)
+
 <a id="shift-hour-groups"></a>
 ### 比较导入的工时和计算出的工时
 
