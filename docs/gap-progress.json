@@ -91,7 +91,7 @@
         "One successful terminal command for each of 120 four-connection races.",
         "Duplicate names, stale completion, crash retry and advisory lock ownership checked.",
         "The normal build at 0772483d also passes native first prepare in an empty working directory.",
-        "Wrong-role and cross-database finalization still differ from PostgreSQL. Parallel decisions for different prepared transactions sharing one table remain open."
+        "Prepared-transaction authorization is user-deferred. Parallel decisions for different prepared transactions sharing one table remain open."
       ]
     },
     {

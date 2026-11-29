@@ -27,7 +27,7 @@
 
 ## 2026-11-29 · 同一个预备事务只有一个最终决定
 
-预备、提交和回滚在同一个编号上使用同一把保护锁。状态文件和咨询锁都在释放编号前处理。`TXN-05` 仍为部分实现，同表不同编号的同时终结、所有者与所属数据库检查、分区写入仍需继续验证或实现。[并发与恢复](test-report.md#prepared-name-decisions) · [性能对照](performance-report-2026-10-30.md#prepared-name-decision-cost)
+预备、提交和回滚在同一个编号上使用同一把保护锁。状态文件和咨询锁都在释放编号前处理。删除状态文件失败时，旧编号仍可能挡住后续事务。`TXN-05` 保持部分实现，同表不同编号的同时终结和分区写入仍需继续验证或实现。[并发与恢复](test-report.md#prepared-name-decisions) · [编号复用对照](test-report.md#prepared-name-reuse-after-cleanup-failure) · [性能对照](performance-report-2026-10-30.md#prepared-name-decision-cost)
 
 ## 2026-11-29 · 检查整数是否重复和返回整数最值
 
