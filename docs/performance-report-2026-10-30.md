@@ -4,6 +4,19 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="truncate-locked-group-cost"></a>
+## 2026-11-30 · 同时清空两张表时等待锁的耗时
+
+在内存盘上创建 `books`、`orders` 和 `spare` 三张表，均有整数主键和文本列。前两张表各放 64 行，第 1 至 64 行的文本分别为该行编号重复 200 次。`spare` 为空。第一个连接在事务内执行 `LOCK TABLE orders IN ACCESS EXCLUSIVE MODE`，再用 `PREPARE TRANSACTION` 保持锁。第二个连接执行 `SET lock_timeout='20ms'`，按下表计时。每次从发出 SQL 到收到完整响应，显式事务的开始和撤销在计时之外。每项预热两次后测七次，取中位数。两轮颠倒三个版本的测试顺序，客户端和服务端固定在同一个逻辑 CPU。
+
+| SQL 和执行方式 | 修改前 `94c48610` | 修改后 `a861d29e` | PostgreSQL 18.6 |
+| --- | ---: | ---: | ---: |
+| 单独执行 `TRUNCATE books,orders`，等待超时 | 40.191 / 50.639 | 56.436 / 46.696 | 25.980 / 25.826 |
+| 在 `BEGIN` 中执行相同命令，等待超时 | 160.645 / 144.652 | 29.592 / 32.154 | 22.498 / 22.401 |
+| 单独执行 `TRUNCATE spare`，成功 | 20.287 / 19.124 | 16.838 / 16.467 | 2.428 / 24.954 |
+
+单位为毫秒，每格的两个数字分别对应第一轮和第二轮。显式事务现在会在复制回滚文件前发现冲突，两轮耗时都下降。自动提交遇到冲突时，第一轮变慢、第二轮变快。测试期间机器还在编译其他版本，成功清空空表的 PostgreSQL 对照也有较大波动。[数据与错误检查](test-report.md#truncate-locked-group)
+
 <a id="publication-name-lock-timing"></a>
 ## 2026-11-30 · 同步规则增加并发保护后的耗时
 

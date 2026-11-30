@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-30 · 清空表时等待其他事务
+
+清空一张或多张表时，`a861d29e` 和 PostgreSQL 18.6 都能报告锁等待超时，保留表里的数据。显式事务清空两张表遇到冲突，在本机两轮测试中本库耗时 30 和 32 毫秒，PostgreSQL 耗时 22 和 22 毫秒，等待上限均设为 20 毫秒。[操作和恢复测试](test-report.md#truncate-locked-group) · [全部计时](performance-report-2026-10-30.md#truncate-locked-group-cost) · [PostgreSQL 的表锁说明](https://www.postgresql.org/docs/18/sql-truncate.html)
+
 ## 2026-11-30 · 修改同一条同步规则
 
 `94c48610` 和 PostgreSQL 18.6 各完成 100 轮两人同时加表的测试，每轮都保留双方的改动。预备事务重启后也能阻止同名修改。本库仍可能在提交前使用新规则，撤销预备事务后也可能保留本应撤销的成员，`REPL-08` 仍为部分支持。[并发与重启](test-report.md#publication-name-writers) · [单连接耗时](performance-report-2026-10-30.md#publication-name-lock-timing)

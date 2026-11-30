@@ -200,6 +200,8 @@ TRUNCATE [TABLE] [ONLY] table_name [, ...]
 `RESTRICT` 为默认行为，会在存在外键依赖时拒绝并保持所有表不变；`CASCADE` 递归截断依赖表。`RESTART IDENTITY` 重置 identity 序列，`ONLY` 不截断继承子表。
 执行者必须是管理员或拥有待截断的每一张表（包括 CASCADE 自动纳入的依赖表）。
 
+同时清空多张表时，数据库会先锁住全部目标表。如果另一笔事务占用了其中一张，等到 `lock_timeout` 设定的时限会返回 `55P03`，其他表里的数据也会保留。[测试示例](test-report.md#truncate-locked-group)
+
 **示例**
 ```sql
 TRUNCATE TABLE staging, staging_archive;

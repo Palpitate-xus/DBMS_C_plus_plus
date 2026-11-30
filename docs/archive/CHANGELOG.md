@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-30 · 一次选 32 张表来同步，设置用时约减半
+
+在内存盘上一次选好东区的 32 张表，两轮测试中，保存这份名单分别用了 4.9 和 5.3 毫秒。旧版分别用了 11.5 和 11.7 毫秒。
+
+[测试结果](../test-report.md#publication-storage-names) · [性能对照](../performance-report-2026-10-30.md#publication-storage-lookup-cost)
+
 ## 2026-11-30 · 两张表同名时，可以指定同步哪一张
 
 如果东区和西区都有一张叫 `orders` 的表，可以写 `east.orders` 来同步东区的订单。只写 `orders` 时，数据库会按当前连接的搜索顺序选表。
