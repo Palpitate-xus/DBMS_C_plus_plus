@@ -1702,6 +1702,8 @@ DROP TABLE IF EXISTS users;
 DROP TABLE users CASCADE;
 ```
 
+普通继承表可以一起删除。比如 `DROP TABLE orders, regional_orders` 同时指定父表和它唯一的子表，两张表都能删除。只写父表并加上 `CASCADE` 会连同继承它的各层子表一起删除。请留意依赖这些表的视图也会删除，其他表中引用它们的外键会解除。[删除与恢复测试](test-report.md#drop-inherited-group)
+
 ### 截断表
 
 ```sql
@@ -1714,7 +1716,7 @@ TRUNCATE TABLE parent RESTART IDENTITY CASCADE;
 
 `RESTRICT` 是默认行为：如果有外键依赖，语句会在任何表修改前失败；`CASCADE` 会递归截断外键依赖表。`RESTART IDENTITY` 重置被截断表的 identity 序列，`ONLY` 不扩展到继承子表。
 
-比如订单明细表用外键引用订单表，而归档明细表只继承明细表的列。执行 `TRUNCATE orders CASCADE` 会清空订单和明细，归档明细会保留。当前多表命令中，给不同表分别指定 `ONLY` 或 `*` 仍有差异。如果误选普通视图、物化视图、序列或索引，命令会返回 `42809`，同一命令选中的表也会保留数据。`TRUNCATE ONLY` 不能单独清空分区父表。[继承表测试](test-report.md#truncate-cascade-inheritance) · [对象类型测试](test-report.md#truncate-table-kinds)
+比如订单明细表用外键引用订单表，而归档明细表只继承明细表的列。执行 `TRUNCATE orders CASCADE` 会清空订单和明细，归档明细会保留。可以对每张表单独指定范围。例如 `TRUNCATE ONLY orders, shipments *` 只清空订单表本身，同时清空发货表及其各层子表。如果误选普通视图、物化视图、序列或索引，命令会返回 `42809`，同一命令选中的表也会保留数据。`TRUNCATE ONLY` 不能单独清空分区父表。[继承表测试](test-report.md#truncate-cascade-inheritance) · [对象类型测试](test-report.md#truncate-table-kinds)
 
 子表仍继承某一列时，直接删除或改名该列会返回 `42P16`。给表增加父表时，直接或间接继承自身会返回 `42P07`。删除仍有子表的父表时，`DROP TABLE ... RESTRICT` 会返回 `2BP01`。[继承关系示例与测试](test-report.md#inheritance-parent-ddl)
 

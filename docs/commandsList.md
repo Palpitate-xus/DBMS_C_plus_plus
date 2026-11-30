@@ -173,7 +173,7 @@ CREATE TEMPORARY TABLE temp_results (
 
 **语法**
 ```sql
-DROP TABLE table_name
+DROP TABLE [IF EXISTS] table_name [, ...] [CASCADE | RESTRICT]
 ```
 
 **参数**
@@ -184,7 +184,10 @@ DROP TABLE table_name
 **示例**
 ```sql
 DROP TABLE temp_results;
+DROP TABLE orders, regional_orders;
 ```
+
+父表还有子表时，默认的 `RESTRICT` 会阻止单独删除父表。把所有相关子表一起列出，或明确指定 `CASCADE`，都可以删除整个继承层级。[依赖处理与恢复](test-report.md#drop-inherited-group)
 
 ---
 
@@ -192,15 +195,17 @@ DROP TABLE temp_results;
 
 **语法**
 ```sql
-TRUNCATE [TABLE] [ONLY] table_name [, ...]
+TRUNCATE [TABLE] target [, ...]
     [RESTART IDENTITY | CONTINUE IDENTITY]
     [CASCADE | RESTRICT]
+
+target = table_name [*] | ONLY table_name | ONLY (table_name)
 ```
 
 `RESTRICT` 为默认行为，会在存在外键依赖时拒绝并保持所有表不变；`CASCADE` 递归截断依赖表。`RESTART IDENTITY` 重置 identity 序列，`ONLY` 不截断继承子表。
 执行者必须是管理员或拥有待截断的每一张表（包括 CASCADE 自动纳入的依赖表）。
 
-比如订单明细表用外键引用订单表，而归档明细表只继承明细表的列。执行 `TRUNCATE orders CASCADE` 会清空订单和明细，归档明细会保留。当前多表命令中，给不同表分别指定 `ONLY` 或 `*` 仍有差异。如果误选普通视图、物化视图、序列或索引，命令会返回 `42809`，同一命令选中的表也会保留数据。`TRUNCATE ONLY` 不能单独清空分区父表。[继承表测试](test-report.md#truncate-cascade-inheritance) · [对象类型测试](test-report.md#truncate-table-kinds)
+比如订单明细表用外键引用订单表，而归档明细表只继承明细表的列。执行 `TRUNCATE orders CASCADE` 会清空订单和明细，归档明细会保留。可以对每张表单独指定范围。例如 `TRUNCATE ONLY orders, shipments *` 只清空订单表本身，同时清空发货表及其各层子表。如果误选普通视图、物化视图、序列或索引，命令会返回 `42809`，同一命令选中的表也会保留数据。`TRUNCATE ONLY` 不能单独清空分区父表。[继承表测试](test-report.md#truncate-cascade-inheritance) · [对象类型测试](test-report.md#truncate-table-kinds)
 
 同时清空多张表时，数据库会先锁住全部目标表。如果另一笔事务占用了其中一张，等到 `lock_timeout` 设定的时限会返回 `55P03`，其他表里的数据也会保留。[测试示例](test-report.md#truncate-locked-group)
 

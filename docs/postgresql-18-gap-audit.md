@@ -1,17 +1,21 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 多表清空和删除时如何处理继承关系
+
+`4f20b4ae` 支持在同一条清空命令里分别给每张表写 `ONLY` 或 `*`。普通继承表可以按任意先后顺序一起删除，也可以从父表级联删除。已检查保存点、预备事务持锁、同名临时表、外部视图、外键以及强制重启后的数据。分区表的完整行为和其他事务 DDL 仍待验证，`CAT-07`、`CAT-12`、`TXN-05` 保持部分实现。[多表清空](test-report.md#truncate-target-order) · [依赖与恢复](test-report.md#drop-inherited-group) · [耗时](performance-report-2026-10-30.md#inherited-target-list-cost)
+
 ## 2026-11-30 · 给表增加或移除父表
 
-`235253b6` 和 PostgreSQL 18.6 在循环继承、删除有子表的父表、删除或改名继承列时返回一致的错误。已检查父表数量、顺序以及重启后的查询结果。级联删除和一次指定多张表时的删除顺序仍待补齐，继承与事务 DDL 继续列为部分实现。[测试结果](test-report.md#inheritance-parent-ddl) · [耗时](performance-report-2026-10-30.md#inheritance-parent-ddl-cost)
+`235253b6` 和 PostgreSQL 18.6 在循环继承、删除有子表的父表、删除或改名继承列时返回一致的错误。已检查父表数量、顺序以及重启后的查询结果。该版本尚未处理普通继承表的级联删除和多表删除顺序，继承与事务 DDL 继续列为部分实现。[测试结果](test-report.md#inheritance-parent-ddl) · [耗时](performance-report-2026-10-30.md#inheritance-parent-ddl-cost)
 
 ## 2026-11-30 · 清空多层继承表前先检查父子关系
 
-`f756c158` 一次读取整个继承关系文件，遇到重复记录会在清空前报告错误。已核对多重继承、重复指定目标、回到保存点和三次强制重启后的数据。逐表指定 `ONLY` 的语法仍有差异，继承与事务 DDL 继续列为部分实现。[正确性与恢复](test-report.md#truncate-inheritance-graph-recovery) · [性能测试](performance-report-2026-10-30.md#truncate-inheritance-graph-cost)
+`f756c158` 一次读取整个继承关系文件，遇到重复记录会在清空前报告错误。已核对多重继承、重复指定目标、回到保存点和三次强制重启后的数据。该版本尚未处理逐表指定 `ONLY` 的语法，继承与事务 DDL 继续列为部分实现。[正确性与恢复](test-report.md#truncate-inheritance-graph-recovery) · [性能测试](performance-report-2026-10-30.md#truncate-inheritance-graph-cost)
 
 ## 2026-11-30 · 清空表时保护归档数据和物化视图
 
-`24460364` 修复了跟随外键时多清普通继承子表的问题。`67a31a28` 会在清空前识别视图、索引和序列，选错对象后可以回到保存点，保住事务先前的写入。`1efaa223` 缩短了本机磁盘上部分自动提交操作的备份时间。继承、事务化 DDL 和保存点三项仍为部分实现。多表命令中的逐表 `ONLY`、表名后的 `*` 和通过 SQL 创建独立分区仍有差距。[数据和重启测试](test-report.md#truncate-table-kinds) · [级联测试](test-report.md#truncate-cascade-inheritance) · [不同表大小的耗时](performance-report-2026-10-30.md#truncate-backup-overlap)
+`24460364` 修复了跟随外键时多清普通继承子表的问题。`67a31a28` 会在清空前识别视图、索引和序列，选错对象后可以回到保存点，保住事务先前的写入。`1efaa223` 缩短了本机磁盘上部分自动提交操作的备份时间。继承、事务化 DDL 和保存点三项仍为部分实现。这些版本尚未支持多表命令中逐表指定的 `ONLY` 和表名后的 `*`。通过 SQL 创建独立分区仍有差距。[数据和重启测试](test-report.md#truncate-table-kinds) · [级联测试](test-report.md#truncate-cascade-inheritance) · [不同表大小的耗时](performance-report-2026-10-30.md#truncate-backup-overlap)
 
 ## 2026-11-30 · 清空多张表时遇到锁冲突
 

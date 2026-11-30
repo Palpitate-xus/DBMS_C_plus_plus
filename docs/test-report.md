@@ -12,6 +12,22 @@
 
 本库在 `03a9ab1f` 的查询结果是 `42P01`，还没有提供该视图。仅加入视图的试验版本能列出表和列，但会提前显示另一连接未提交的退款表。仓库附有可重复运行的保存点对照，覆盖带逗号的列名、名为 `NULL` 的列、返回的空值和撤销后的成员。[SQL 测试](../tests/compat/known_gaps/publication_membership_savepoint.sql)
 
+<a id="truncate-target-order"></a>
+## 2026-11-30 · 同一条命令中为每张表选择清空范围
+
+在三层普通继承表中插入不同编号，再同时指定父表、子表或其他模式中的表。用简单查询和扩展查询分别测试了 9 条语句，覆盖 `ONLY (表名)`、表名后的 `*`、重复目标、有引号的名称、缺失表和选项顺序错误。每次既核对成功标签或 SQLSTATE，也逐表核对清空后和撤销后的数据。旧版在 18 次对照中有 14 次不同。`4f20b4ae` 全部与 PostgreSQL 18.6 一致。另在有共同后代的继承表上，改变目标顺序与写法的 48 次对照也全部一致。[协议测试](../tests/truncate_command_tag_protocol_e2e_test.py) · [PostgreSQL 命令说明](https://www.postgresql.org/docs/18/sql-truncate.html)
+
+<a id="drop-inherited-group"></a>
+## 2026-11-30 · 一起删除有继承关系的表
+
+分别给订单表建两个子表，再建一张同时继承这两个子表的日报表。PostgreSQL 18.6 与 `4f20b4ae` 在七组删除命令中，返回的 SQLSTATE、命令标签和剩余表名一致。级联删除一侧会删除日报表，另一侧的子表保留。依赖被删子表的视图也会删除，其他表里引用它的外键会解除，表和原有记录保留。还验证了带句点和双下划线的子表名、同名临时表、返回保存点以及整笔回滚。[可直接执行的 SQL 对照](../tests/compat/cases/drop_table_inheritance_group.sql)
+
+预备事务持有子表的读取锁时，`DROP TABLE` 单独删除子表或从父表级联删除均返回 `55P03`。回到保存点后，原来的记录仍可查询。释放锁后可以成功删除。如果文件中留有已经不存在的父表名，`DROP TABLE IF EXISTS` 不会误删仍然存在的子表。[锁与缺失表回归](../tests/drop_table_list_syntax_protocol_e2e_test.py)
+
+在 ext4 上，分别于级联删除尚未提交和已经提交时强制结束服务。第一次重启后，父表、子表、视图和外键都恢复，外键继续拒绝无效引用。第二次重启后，已删除的对象查不到，另一个父表和引用表的数据仍在。重新使用子表的名字建表，不会恢复旧继承关系。[性能对照](performance-report-2026-10-30.md#inherited-target-list-cost)
+
+设计测试时也核对了数据库之间的差异。PostgreSQL 对引用表解除外键并保留其记录。SQLite 在启用外键时，删除表前会隐式删除行，可能触发外键动作。DuckDB 的删除命令也提供依赖检查与级联选项。本次 SQL 的预期行数、目录和错误码来自 PostgreSQL 18.6 的实际运行。[PostgreSQL](https://www.postgresql.org/docs/18/sql-droptable.html) · [SQLite](https://www.sqlite.org/lang_droptable.html) · [DuckDB](https://duckdb.org/docs/stable/sql/statements/drop.html)
+
 <a id="inheritance-parent-ddl"></a>
 ## 2026-11-30 · 修改继承关系时拒绝循环和误删
 
