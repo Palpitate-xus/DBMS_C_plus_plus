@@ -3,6 +3,39 @@
 import importlib.util
 import json
 from pathlib import Path
+from functools import partial
+
+from unique_update_batch_protocol_e2e_test import check_query
+
+
+def check_qualified_publication(client, runner, sock):
+    check = partial(check_query, client, runner, sock)
+    check('CREATE SCHEMA east', 'CREATE SCHEMA')
+    check('CREATE TABLE shipments(id int PRIMARY KEY)', 'CREATE TABLE')
+    check('CREATE TABLE east."Quarter.End"(id int PRIMARY KEY)', 'CREATE TABLE')
+    check('CREATE TEMP TABLE shipments(id int PRIMARY KEY)', 'CREATE TABLE')
+    check('CREATE PUBLICATION bad_temp FOR TABLE shipments', state='22023')
+    check('SET search_path TO public,pg_temp', 'SET')
+    check('CREATE PUBLICATION shipping FOR TABLE shipments,public.shipments', 'CREATE PUBLICATION')
+    check('CREATE UNLOGGED TABLE scratch_shipments(id int)', 'CREATE TABLE')
+    check('ALTER PUBLICATION shipping SET TABLE east."Quarter.End",scratch_shipments', state='22023')
+    check('ALTER PUBLICATION shipping ADD TABLE absent.shipments', state='3F000')
+    check('ALTER PUBLICATION shipping ADD TABLE east.missing', state='42P01')
+    check('CREATE REPLICATION SLOT shipping_slot LOGICAL dbms_test_decoding', 'SELECT 1',
+          (('shipping_slot', '0'),))
+    check('INSERT INTO public.shipments VALUES(1)', 'INSERT 0 1')
+    check('INSERT INTO east."Quarter.End" VALUES(2)', 'INSERT 0 1')
+    check('ALTER PUBLICATION shipping SET TABLE east."Quarter.End"', 'ALTER PUBLICATION')
+    check('INSERT INTO public.shipments VALUES(3)', 'INSERT 0 1')
+    check('INSERT INTO east."Quarter.End" VALUES(4)', 'INSERT 0 1')
+    rows, state, _, _, tag, _ = runner.decode_wire_result(
+        client.simple_query(sock, 'SHOW LOGICAL CHANGES FOR SLOT shipping_slot'), include_types=True)
+    assert state is None and tag == 'SELECT 2', (state, tag, rows)
+    for (change,), (table, value) in zip(rows, (('shipments', 1), ('east__Quarter.End', 4)), strict=True):
+        expected = f'table {table}: INSERT: DBMS_TUPLE_V1:[["int","{value}"]] (xid '
+        assert change.startswith(expected), (expected, change)
+    check('DROP REPLICATION SLOT shipping_slot', 'DROP REPLICATION')
+    check('DROP PUBLICATION shipping', 'DROP PUBLICATION')
 
 
 def main():
@@ -112,6 +145,7 @@ def main():
         query("DROP PUBLICATION tuple_wire_pub")
         query("DROP TABLE tuple_wire")
         query("DROP TABLE tuple_generated")
+        check_qualified_publication(client, runner, server["sock"])
         print("LOGICAL_TUPLE_WIRE_COMPLETE", checks, "FAILURES", len(failures), flush=True)
         assert checks == 56 and not failures, failures
     finally:

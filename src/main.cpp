@@ -18496,6 +18496,47 @@ static PublicationOptionParseResult parsePublicationOptions(
     return PublicationOptionParseResult::Ok;
 }
 
+static vector<string> resolvePublicationTables(Session& session, const vector<string>& names,
+                                               bool checkEligibility) {
+    vector<string> tables;
+    if (names.empty()) return tables;
+    tables.reserve(names.size());
+    const auto& catalog = g_engine.catalogService().get(session.currentDB);
+    const auto searchPath = dbms::effectiveRelationSearchPath(&session);
+    std::unordered_set<string> seen;
+    for (const auto& spelling : names) {
+        dbms::CatalogManager::QualifiedName name;
+        if (!dbms::CatalogManager::parseQualifiedName(spelling, name, true) || name.name.empty())
+            throw dbms::DbError("42601", "invalid publication table name: " + spelling);
+        if (name.schema == "pg_temp") name.schema = sessionTempSchemaName(session);
+        if (!name.schema.empty() && !catalog.getNamespaceByName(name.schema))
+            throw dbms::DbError("3F000", "schema \"" + name.schema + "\" does not exist");
+        const auto path = name.schema.empty() ? searchPath : vector<string>{name.schema};
+        const auto relation = catalog.resolveRelationSnapshot(
+            dbms::SQLParser::quoteIdentifier(name.name), path);
+        if (!relation) throw dbms::DbError("42P01", "relation \"" + spelling + "\" does not exist");
+        if (relation->relkind == 'i' || relation->relkind == 'I')
+            throw dbms::DbError("42809", "cannot open relation \"" + spelling + "\"");
+        const auto space = catalog.getNamespace(relation->relnamespace);
+        if (!space) throw dbms::DbError("XX001", "publication relation has no namespace");
+        const bool ordinary = relation->relkind == 'r' || relation->relkind == 'p';
+        if (checkEligibility && (!ordinary || relation->relpersistence != 'p' || space->nspname == "pg_catalog"))
+            throw dbms::DbError("22023", "cannot add relation \"" + spelling + "\" to publication");
+
+        // Resolve the qualified spelling so legacy public storage names still work.
+        // DROP also accepts an existing member left by older versions.
+        const string reference = dbms::SQLParser::quoteIdentifier(space->nspname) + "." +
+            dbms::SQLParser::quoteIdentifier(name.name);
+        string physical = ordinary ? resolveTableName(session, reference, true) : reference;
+        if (ordinary && !g_engine.tableExists(session.currentDB, physical))
+            throw dbms::DbError("42P01", "relation \"" + spelling + "\" does not exist");
+        if (checkEligibility && g_engine.getTableSchema(session.currentDB, physical).isUnlogged)
+            throw dbms::DbError("22023", "cannot add relation \"" + spelling + "\" to publication");
+        if (seen.insert(physical).second) tables.push_back(std::move(physical));
+    }
+    return tables;
+}
+
 static bool handleCreatePublication(const string& sql, Session& s) {
     if (!checkAdmin(s)) return true;
     if (!checkDB(s)) return true;
@@ -18597,18 +18638,7 @@ static bool handleCreatePublication(const string& sql, Session& s) {
             return true;
         }
     }
-    for (const auto& t : pub.tables) {
-        if (!g_engine.tableExists(s.currentDB, t)) {
-            cout << "ERROR: table " << t << " does not exist" << endl;
-            return true;
-        }
-        if (g_engine.getTableSchema(s.currentDB, t).isUnlogged) {
-            cout << "ERROR: table " << t
-                 << " cannot be added to a publication because it is unlogged"
-                 << endl;
-            return true;
-        }
-    }
+    pub.tables = resolvePublicationTables(s, pub.tables, true);
     string error;
     if (!dbms::PublicationCatalog::instance().create(s.currentDB, pub, error)) {
         cout << "ERROR: " << error << endl;
@@ -18774,12 +18804,8 @@ static bool handleAlterPublication(const string& sql, Session& s) {
              << endl;
         return true;
     }
-    vector<string> tables;
-    for (const auto& item : splitTopLevelComma(tableList)) {
-        const string table = stripQuotes(trim(item));
-        if (!table.empty()) tables.push_back(table);
-    }
-    if (tables.empty()) {
+    const auto names = splitTopLevelComma(tableList);
+    if (names.empty() || any_of(names.begin(), names.end(), [](const string& name) { return trim(name).empty(); })) {
         cout << "SQL syntax error: ALTER PUBLICATION TABLE requires a table"
              << endl;
         return true;
@@ -18789,14 +18815,7 @@ static bool handleAlterPublication(const string& sql, Session& s) {
              << endl;
         return true;
     }
-    if (operation != MembershipAction::Drop) {
-        for (const auto& table : tables) {
-            if (!g_engine.tableExists(s.currentDB, table)) {
-                cout << "ERROR: table " << table << " does not exist" << endl;
-                return true;
-            }
-        }
-    }
+    const auto tables = resolvePublicationTables(s, names, operation != MembershipAction::Drop);
     if (operation == MembershipAction::Set) {
         publication->tables.clear();
     }
