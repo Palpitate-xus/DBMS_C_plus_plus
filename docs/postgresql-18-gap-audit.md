@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 清空多层继承表前先检查父子关系
+
+`f756c158` 一次读取整个继承关系文件，遇到重复记录会在清空前报告错误。已核对多重继承、重复指定目标、回到保存点和三次强制重启后的数据。逐表指定 `ONLY` 的语法仍有差异，继承与事务 DDL 继续列为部分实现。[正确性与恢复](test-report.md#truncate-inheritance-graph-recovery) · [性能测试](performance-report-2026-10-30.md#truncate-inheritance-graph-cost)
+
 ## 2026-11-30 · 清空表时保护归档数据和物化视图
 
 `24460364` 修复了跟随外键时多清普通继承子表的问题。`67a31a28` 会在清空前识别视图、索引和序列，选错对象后可以回到保存点，保住事务先前的写入。`1efaa223` 缩短了本机磁盘上部分自动提交操作的备份时间。继承、事务化 DDL 和保存点三项仍为部分实现。多表命令中的逐表 `ONLY`、表名后的 `*` 和通过 SQL 创建独立分区仍有差距。[数据和重启测试](test-report.md#truncate-table-kinds) · [级联测试](test-report.md#truncate-cascade-inheritance) · [不同表大小的耗时](performance-report-2026-10-30.md#truncate-backup-overlap)

@@ -1716,6 +1716,8 @@ TRUNCATE TABLE parent RESTART IDENTITY CASCADE;
 
 比如订单明细表用外键引用订单表，而归档明细表只继承明细表的列。执行 `TRUNCATE orders CASCADE` 会清空订单和明细，归档明细会保留。当前多表命令中，给不同表分别指定 `ONLY` 或 `*` 仍有差异。如果误选普通视图、物化视图、序列或索引，命令会返回 `42809`，同一命令选中的表也会保留数据。`TRUNCATE ONLY` 不能单独清空分区父表。[继承表测试](test-report.md#truncate-cascade-inheritance) · [对象类型测试](test-report.md#truncate-table-kinds)
 
+清空父表和子表前，数据库会检查保存的继承关系。如果同一条关系重复，或两个父表占用同一个父表编号，命令会返回 `XX001` 并保留数据。[恢复测试](test-report.md#truncate-inheritance-graph-recovery)
+
 ### 清理表占用的空间
 
 `VACUUM` 清理删除或更新留下的空间，供这张表后续写入时复用。没有额外存放长值时，可以省掉查找这些值的第二遍扫描。有外置长值时，数据库检查哪些值还被引用，再清理失去引用的值。
