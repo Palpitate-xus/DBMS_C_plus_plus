@@ -23,6 +23,8 @@
 
 ## 2026-11-30 · 查询哪些表正在同步
 
+指定普通父表时，项目会漏掉已有子表的写入。向父表及其后代各写入一行，PostgreSQL 18.6 的复制流收到了四行，项目版本 `d4975edc` 只收到父表的一行。`REPL-08` 保持部分实现。[实际复制结果和 SQL 对照](test-report.md#publication-ordinary-inheritance)
+
 在 `03a9ab1f` 上，查询 `pg_catalog.pg_publication_tables` 返回关系不存在。已用 PostgreSQL 18.6 核对另一连接在保存点、提交和撤销前后能看到的名单，`REPL-08` 保持部分实现。[两连接实测与 SQL 用例](test-report.md#publication-membership-session-visibility)
 
 ## 2026-11-30 · 修改同一条同步规则
