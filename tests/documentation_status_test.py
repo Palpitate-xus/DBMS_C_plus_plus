@@ -39,9 +39,15 @@ def main():
     quick_start, _ = rest.split("## 最近更新", 1)
     assert "<details" not in introduction + quick_start
     assert "SQL" in introduction and "psql" in introduction
-    assert "cmake --build" in quick_start
-    assert re.search(r"```sql\n.*?SELECT .*?\n```", quick_start, re.S)
-    assert "docs/MANUAL.md#运行" in quick_start and "docs/README.md" in quick_start
+    manual = read("docs/MANUAL.md")
+    for anchor, heading in (("编译", "### 编译"), ("运行", "### 运行"),
+                            ("first-query", '<a id="first-query"></a>')):
+        assert f"(docs/MANUAL.md#{anchor})" in quick_start
+        assert heading in manual
+    assert "(docs/README.md)" in quick_start
+    assert "cmake --build" in manual.split("### 编译", 1)[1].split("### 运行", 1)[0]
+    example = manual.split('<a id="first-query"></a>', 1)[1].split('<a id=', 1)[0]
+    assert re.search(r"```sql\n.*?SELECT .*?\n```", example, re.S)
 
     def cards(document):
         return re.findall(r"^<details>\n<summary>(.+)</summary>\n\n([^\n]+)",

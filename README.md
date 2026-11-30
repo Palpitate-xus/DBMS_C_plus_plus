@@ -4,20 +4,7 @@
 
 ## 快速开始
 
-装好[编译工具](docs/PACKAGING.md#编译依赖)后，在项目目录编译。
-
-```sh
-cmake -S . -B build/cmake
-cmake --build build/cmake --target dbms_main --parallel 2
-```
-
-按说明[启动并登录](docs/MANUAL.md#运行)，执行下面的查询会得到 `42`。
-
-```sql
-SELECT 6 * 7;
-```
-
-[建表并查询](docs/MANUAL.md#first-query) · [使用文档](docs/README.md) · [更新日志](CHANGELOG.md)
+[编译](docs/MANUAL.md#编译) · [启动并登录](docs/MANUAL.md#运行) · [建表并查询](docs/MANUAL.md#first-query) · [全部文档](docs/README.md)
 
 ## 最近更新
 
