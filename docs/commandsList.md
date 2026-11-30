@@ -827,6 +827,20 @@ BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 
 ---
 
+### LOCK TABLE
+
+在事务中可以指定表锁模式。下面的命令允许其他连接查询订单，同时阻止其他事务写入它。如果已经有冲突的锁，`NOWAIT` 会立即返回 `55P03`。省略 `NOWAIT` 时按连接的 `lock_timeout` 设置等待。
+
+```sql
+BEGIN;
+LOCK TABLE orders IN SHARE MODE NOWAIT;
+COMMIT;
+```
+
+默认的 PostgreSQL 模式支持 `ACCESS SHARE`、`ROW SHARE`、`ROW EXCLUSIVE`、`SHARE UPDATE EXCLUSIVE`、`SHARE`、`SHARE ROW EXCLUSIVE`、`EXCLUSIVE` 及 `ACCESS EXCLUSIVE`。回到保存点会恢复当时持有的锁。[两连接示例与冲突测试](test-report.md#relation-lock-modes-and-savepoints)
+
+---
+
 ### COMMIT
 
 **语法**

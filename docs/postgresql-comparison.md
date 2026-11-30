@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-30 · 查询同步名单和等待表锁
+
+本库已支持查询 `pg_publication_tables` 中按表选择和选择所有表的规则。测试覆盖两个连接、普通提交和撤销、保存点、重启后的预备事务和表改名。按列或按行选择、按模式发布、跨服务器订阅仍有差距。[名单实测](test-report.md#publication-membership-session-visibility) · [查询耗时](performance-report-2026-10-30.md#publication-and-lock-query-cost)
+
+PostgreSQL 为同一张表定义八种锁模式。SQLite 让写事务轮流执行，DuckDB 在一个进程内使用多版本数据和乐观并发控制。本库的普通 SQL 表锁按 PostgreSQL 实际行为核对，已验证 64 种模式组合以及保存点和重启后的持有期限。[表锁实测](test-report.md#relation-lock-modes-and-savepoints) · [PostgreSQL](https://www.postgresql.org/docs/18/explicit-locking.html) · [SQLite](https://www.sqlite.org/isolation.html) · [DuckDB](https://duckdb.org/docs/stable/connect/concurrency)
+
 ## 2026-11-30 · 清空表时等待其他事务
 
 清空一张或多张表时，`a861d29e` 和 PostgreSQL 18.6 都能报告锁等待超时，保留表里的数据。显式事务清空两张表遇到冲突，在本机两轮测试中本库耗时 30 和 32 毫秒，PostgreSQL 耗时 22 和 22 毫秒，等待上限均设为 20 毫秒。[操作和恢复测试](test-report.md#truncate-locked-group) · [全部计时](performance-report-2026-10-30.md#truncate-locked-group-cost) · [PostgreSQL 的表锁说明](https://www.postgresql.org/docs/18/sql-truncate.html)
@@ -18,7 +24,7 @@
 
 ## 2026-11-30 · 指定发布规则中的表
 
-PostgreSQL 将表的对象编号写入发布规则目录。本库先按目录中的模式和搜索路径解析表，再把解析出来的存储表名写入原有规则文件。测试覆盖同名表、改名和重新使用旧表名。发布规则的事务可见性仍待修复。[PostgreSQL 发布成员目录](https://www.postgresql.org/docs/18/catalog-pg-publication-rel.html) · [两库对照](test-report.md#publication-qualified-membership)
+PostgreSQL 将表的对象编号写入发布规则目录。旧版 `1498718b` 先按目录中的模式和搜索路径解析表，再把存储表名写入规则文件。当前版本也记录表的对象编号。测试覆盖同名表、改名和重新使用旧表名。发布规则的事务可见性仍待修复。[PostgreSQL 发布成员目录](https://www.postgresql.org/docs/18/catalog-pg-publication-rel.html) · [两库对照](test-report.md#publication-qualified-membership)
 
 用完整模式名一次指定 32 张表，本库 `1498718b` 两轮分别耗时 4.878 和 5.316 毫秒，PostgreSQL 18.6 耗时 0.903 和 1.292 毫秒。两边都在每次计时后核对实际成员。另在一笔等待最终确认的事务中切换同步表，PostgreSQL 在最终提交前对其他连接的写入继续使用旧规则，本库仍会提前采用新规则。[设置规则的性能对照](performance-report-2026-10-30.md#publication-storage-lookup-cost) · [预备事务的复制结果](test-report.md#publication-transaction-rollback-baseline)
 

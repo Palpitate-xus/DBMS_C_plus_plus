@@ -17,7 +17,20 @@
 
 另外测了读取者先开启事务、写入者随后提交的情况。两张表和发布规则都已存在，只修改规则里的成员。在读已提交、可重复读、可串行化三个隔离级别下，PostgreSQL 的 `pg_publication_tables` 都能显示刚提交的成员。直接查询底层 `pg_publication_rel` 时，可重复读和可串行化仍返回旧成员。这是对这次具体查询的实测结果。[PostgreSQL 18 视图说明](https://www.postgresql.org/docs/18/view-pg-publication-tables.html) · [18.6 发布成员读取源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_publication.c)
 
-本库在 `03a9ab1f` 的查询结果是 `42P01`，还没有提供该视图。仅加入视图的试验版本能列出表和列，但会提前显示另一连接未提交的退款表。仓库附有可重复运行的保存点对照，覆盖带逗号的列名、名为 `NULL` 的列、返回的空值和撤销后的成员。[SQL 测试](../tests/compat/known_gaps/publication_membership_savepoint.sql)
+旧版 `03a9ab1f` 没有这个视图。现在分别从修改名单的连接和另一个连接读取表名，检查了普通提交、回滚、保存点和两阶段提交。对已存在的订单表，手动交换两个连接的读写顺序后，两个连接看到的名单符合上述 PostgreSQL 结果。[SQL 对照](../tests/compat/cases/publication_membership_savepoint.sql) · [双连接及重启测试](../tests/publication_tables_protocol_e2e_test.py)
+
+同一条规则可以同时选择两个模式下的同名订单表。两种查询协议都返回五列，`attnames` 是有列名和类型信息的 `name[]`。用二进制读取名为 `NULL` 或含逗号的列时，列名能还原。零列表、只有存储生成列的表都返回空值。普通角色可以查看名单，同时对订单数据的读取仍受表权限约束。[视图说明](https://www.postgresql.org/docs/18/view-pg-publication-tables.html)
+
+也验证了把名单用 `INSERT INTO … SELECT` 写入普通表，以及删除订单表的一列后重新查询 `attnames`。曾有一个试验版本把系统视图误认作缺少定义的普通视图，导致删列失败。修正后，发布名单省略刚删除的列，原有的 242 项视图列依赖检查也通过。[名单查询测试](../tests/publication_tables_protocol_e2e_test.py) · [视图依赖测试](../tests/view_column_dependency_test.cpp)
+
+把一张表改名，或删除后用原名创建新表，再决定一笔已经准备好的名单修改。核对了实际复制输出、撤销以及重启，规则跟随原表的身份。还用旧版只存表名的规则文件启动新版，重复了改名和删除。故意损坏预备事务的名单文件后，提交返回 `58030`，两份规则都保留原状。恢复文件后重试成功，再次重启能读到新名单。[复制输出回归](../tests/logical_tuple_encoding_protocol_e2e_test.py) · [预备事务恢复测试](../tests/publication_tables_protocol_e2e_test.py)
+
+<a id="relation-lock-modes-and-savepoints"></a>
+## 2026-11-30 · 两个连接同时读写一张表时，哪些操作要等待
+
+让第一个连接分别持有 PostgreSQL 的八种表锁，让第二个连接用 `NOWAIT` 尝试每一种，逐一核对 64 个结果。能够共存时命令成功，发生冲突时返回 `55P03`。在事务中先读订单，再在保存点之后写订单和退款，回滚到保存点会保留先前的订单读取锁，释放后来取得的退款表锁。锁升级失败后也能回到保存点继续操作。[双连接及重启测试](../tests/relation_lock_modes_protocol_e2e_test.py)
+
+另外在 PostgreSQL 18.6 和本库分别试了全部 64 种先后加锁组合。每一组都在叠加锁后、回滚到保存点后各用另一连接测试八种请求，共 1,024 次结果一致。普通查询、插入、更新、删除及锁行查询在处理期间、预备后和释放后的 120 次检查也一致。强制结束服务后，第三个连接仍要等预备事务作出决定才能取得冲突的锁。此处验证了锁的冲突关系和持有期限，等待队列的公平性仍待验证。[PostgreSQL 表锁说明](https://www.postgresql.org/docs/18/explicit-locking.html) · [性能对照](performance-report-2026-10-30.md#publication-and-lock-query-cost)
 
 <a id="ordinary-inherited-dml"></a>
 ## 2026-11-30 · 更新或删除订单时，是否处理子表里的行

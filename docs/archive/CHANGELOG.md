@@ -2,6 +2,14 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-30 · 清空多张表时，可以逐张选择是否清空子表
+
+例如，`TRUNCATE ONLY orders, shipments *` 会清空订单表、发货表和发货表的所有子表。订单表的子表会保留原来的记录。 [清空范围测试](../test-report.md#truncate-target-order)
+
+## 2026-11-30 · 直接删除父表时，错误消息会指出哪张子表依赖它
+
+例如，只写 `DROP TABLE orders` 时，如果地区订单表仍然继承订单表，命令会停下来，并在错误消息中给出地区订单表的名字。两张表的数据都还在。 [功能测试](../test-report.md#inheritance-parent-ddl) · [性能测试](../performance-report-2026-10-30.md#inheritance-parent-ddl-cost)
+
 ## 2026-11-30 · 清空表前发现重复的父子关系，会保留原数据
 
 如果数据库文件把同一张子表登记了两次，以前清空父表仍可能报告成功。现在会先提示文件损坏，父表和子表里的记录都会保留。[恢复测试](../test-report.md#truncate-inheritance-graph-recovery) · [性能测试](../performance-report-2026-10-30.md#truncate-inheritance-graph-cost)
