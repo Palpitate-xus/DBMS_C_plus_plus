@@ -6019,8 +6019,10 @@ int64_t primaryKeyLockId(bool canonicalEquality, const std::string& key) {
 }
 
 DBStatus lockPrimaryKey(LockManager& locks, const std::string& relation,
-                        bool canonicalEquality, const std::string& key, bool noWait = false) {
+                        bool canonicalEquality, const std::string& key, bool noWait = false,
+                        LockManager::RowLockCheckpoint* checkpoint = nullptr) {
     const auto lockId = primaryKeyLockId(canonicalEquality, key);
+    if (checkpoint) *checkpoint = locks.captureRowLock(relation, lockId);
     const bool acquired = noWait ? locks.rowLockExclusiveNoWait(relation, lockId)
                                  : locks.rowLockExclusive(relation, lockId);
     if (acquired) return DBStatus::OK;
@@ -6158,19 +6160,21 @@ bool usesVersionedPrimaryKeyLocks(const TableSchema& table) {
 }
 
 DBStatus lockCompoundPrimaryKey(LockManager& locks, const std::string& relation,
-        bool canonicalEquality, const std::string& key, bool noWait = false) {
+        bool canonicalEquality, const std::string& key, bool noWait = false,
+        LockManager::RowLockCheckpoint* checkpoint = nullptr) {
     // Keep the logical lock stable when REINDEX replaces a prefix tree or
     // a prepared writer still holds a lock taken before the upgrade.
     return lockPrimaryKey(locks, relation, canonicalEquality,
-                          BPTree::normalizeKeyForComparison(key), noWait);
+                          BPTree::normalizeKeyForComparison(key), noWait, checkpoint);
 }
 
 DBStatus lockTablePrimaryKey(LockManager& locks, const TableSchema& table,
-        const std::vector<size_t>& columns, const std::string& key, bool noWait) {
+        const std::vector<size_t>& columns, const std::string& key, bool noWait,
+        LockManager::RowLockCheckpoint* checkpoint = nullptr) {
     const bool canonical = !constraintNeedsCollationComparison(table, columns);
     if (primary_key_index::isCompoundKey(table))
-        return lockCompoundPrimaryKey(locks, table.tablename, canonical, key, noWait);
-    return lockPrimaryKey(locks, table.tablename, canonical, key, noWait);
+        return lockCompoundPrimaryKey(locks, table.tablename, canonical, key, noWait, checkpoint);
+    return lockPrimaryKey(locks, table.tablename, canonical, key, noWait, checkpoint);
 }
 
 DBStatus checkCompoundPrimaryKey(StorageEngine& engine, const std::string& dbname,
@@ -15309,7 +15313,8 @@ bool canDeferForeignKey(const TableSchema& table, const ForeignKey& key) {
 
 template<class Value>
 DBStatus lockConstraintKey(LockManager& locks, const TableSchema& parent,
-    const std::vector<size_t>& columns, Value valueAt, bool write, bool noWait = false) {
+    const std::vector<size_t>& columns, Value valueAt, bool write, bool noWait = false,
+    LockManager::RowLockCheckpoint* checkpoint = nullptr) {
     std::vector<std::pair<size_t, std::string>> key;
     key.reserve(columns.size());
     for (size_t i = 0; i < columns.size(); ++i) {
@@ -15341,6 +15346,7 @@ DBStatus lockConstraintKey(LockManager& locks, const TableSchema& parent,
     resource += parent.physicalRelationId ? "id:" + std::to_string(parent.physicalRelationId)
                                           : "name:" + parent.tablename;
     const auto slot = -1 - static_cast<int64_t>(hash & ((uint64_t{1} << 62) - 1));
+    if (checkpoint) *checkpoint = locks.captureRowLock(resource, slot);
     const bool acquired = noWait
         ? (write ? locks.rowLockExclusiveNoWait(resource, slot) : locks.rowLockSharedNoWait(resource, slot))
         : (write ? locks.rowLockExclusive(resource, slot) : locks.rowLockShared(resource, slot));
@@ -15468,15 +15474,16 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
     const std::vector<size_t>& columns, const std::vector<std::string>& values,
     const FreshView& freshView, const Scan& scan, const Match& match,
     const StorageEngine::ReadView* conflictSnapshot = nullptr, bool* insertRelationLock = nullptr,
-    std::optional<UniqueConflictVersion>* updateConflict = nullptr, const std::string* primaryKey = nullptr) {
+    std::optional<UniqueConflictVersion>* updateConflict = nullptr, const std::string* primaryKey = nullptr,
+    LockManager::RowLockCheckpoint* keyCheckpoint = nullptr) {
     auto& locks = engine.getLockManager();
     const auto lockBeforeScan = [&](const auto& acquire) {
         return lockBeforeUniqueProbe(locks, table.tablename, insertRelationLock, acquire);
     };
     const auto locked = lockBeforeScan([&](bool noWait) {
-        if (primaryKey) return lockTablePrimaryKey(locks, table, columns, *primaryKey, noWait);
+        if (primaryKey) return lockTablePrimaryKey(locks, table, columns, *primaryKey, noWait, keyCheckpoint);
         return lockConstraintKey(locks, table, columns,
-            [&](size_t i) -> const std::string& { return values[i]; }, true, noWait);
+            [&](size_t i) -> const std::string& { return values[i]; }, true, noWait, keyCheckpoint);
     });
     if (locked != DBStatus::OK) return locked;
 
@@ -33400,7 +33407,7 @@ DBStatus StorageEngine::insertInternal(
                                     const std::vector<std::string>& values,
                                     const ReadView* conflictSnapshot = nullptr,
                                     std::optional<UniqueConflictVersion>* updateConflict = nullptr,
-                                    bool checkingPrimary = false) {
+                                    bool checkingPrimary = false, LockManager::RowLockCheckpoint* keyCheckpoint = nullptr) {
         std::vector<bool> nulls(tbl.len());
         const bool stored = tbl.formatVersion == DATA_FILE_FORMAT_VERSION &&
             tbl.partitionType == TableSchema::PartitionType::None &&
@@ -33464,7 +33471,7 @@ DBStatus StorageEngine::insertInternal(
                 }
                 return true;
             }, conflictSnapshot, stored && canReleaseInsertRelation ? &holdsInsertRelationLock : nullptr,
-                updateConflict, primaryKey ? &*primaryKey : nullptr);
+                updateConflict, primaryKey ? &*primaryKey : nullptr, keyCheckpoint);
     };
 
     const auto isConflictKey = [&](const std::vector<size_t>& columns) {
@@ -33510,17 +33517,18 @@ DBStatus StorageEngine::insertInternal(
         // Keep the proposed row, including evaluated defaults, throughout
         // arbitration. Release newly acquired key locks before blocking on a
         // tuple so its writer can move the key while we wait.
-        const auto beforeProbe = lockManager_.captureCheckpoint();
         for (;;) {
             checkForQueryInterrupt();
             std::optional<UniqueConflictVersion> candidate;
-            const auto status = checkUniqueKey(columns, key, nullptr, &candidate, primaryArbiter);
+            LockManager::RowLockCheckpoint keyCheckpoint;
+            const auto status = checkUniqueKey(columns, key, nullptr, &candidate, primaryArbiter, &keyCheckpoint);
             if (status != DBStatus::DUPLICATE_KEY) return status;
             if (!candidate) return DBStatus::CORRUPTED_DATA;
 
+            const auto rowCheckpoint = lockManager_.captureRowLock(tablename, candidate->rid);
             const bool waited = !lockManager_.rowLockExclusiveNoWait(tablename, candidate->rid);
             if (waited) {
-                lockManager_.rollbackToCheckpoint(beforeProbe);
+                if (!lockManager_.restoreRowLock(keyCheckpoint)) return DBStatus::LOCK_CONFLICT;
                 if (canReleaseInsertRelation) unlockTable();
                 if (!lockManager_.rowLockExclusive(tablename, candidate->rid))
                     return lockManager_.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
@@ -33573,7 +33581,8 @@ DBStatus StorageEngine::insertInternal(
             if (waited || !stillCurrent) {
                 // Reacquire the key before the row on the next probe. A
                 // different transaction may have taken the released key.
-                lockManager_.rollbackToCheckpoint(beforeProbe);
+                if (!lockManager_.restoreRowLock(rowCheckpoint) ||
+                    !lockManager_.restoreRowLock(keyCheckpoint)) return DBStatus::LOCK_CONFLICT;
                 continue;
             }
 
@@ -34574,7 +34583,11 @@ DBStatus StorageEngine::insertInternal(
             // row must satisfy SELECT policies before the arbiter is probed.
             if (!rowPassesRLS(this, dbname, tablename, tbl, "SELECT", actualValues, typeHints, false))
                 throw DbError("42501", "new row violates row-level security policy");
-            const auto beforeConflictCheck = lockManager_.captureCheckpoint();
+            // DO NOTHING can wait for multiple removals. Its checkpoint
+            // covers all of them; DO UPDATE restores only its probe locks.
+            std::optional<LockManager::LockCheckpoint> beforeConflictCheck;
+            if (!conflictArbiter->lockForUpdate)
+                beforeConflictCheck.emplace(lockManager_.captureCheckpoint());
             status = checkConflictArbiter();
             if (status == DBStatus::OK) status = validateFinalUniqueKeys();
             else if (status == DBStatus::DUPLICATE_KEY && conflictArbiter->lockForUpdate) {
@@ -34588,7 +34601,7 @@ DBStatus StorageEngine::insertInternal(
             } else if (status == DBStatus::DUPLICATE_KEY) {
                 // A skipped row owns no key. Keep locks taken earlier by this
                 // transaction or by the candidate's BEFORE triggers.
-                lockManager_.rollbackToCheckpoint(beforeConflictCheck);
+                lockManager_.rollbackToCheckpoint(*beforeConflictCheck);
                 conflictArbiter->skipped = true;
                 unlockTable();
                 return DBStatus::OK;

@@ -132,6 +132,27 @@ int main() {
     manager.unlockAll();
     std::cout << "[LOCK] row token ownership and cleanup OK\n";
 
+    // A conflict retry restores the earlier mode and releases only its
+    // newly acquired row. Another row already held by the writer stays locked.
+    assert(manager.rowLockShared("probe_rows", 1));
+    const auto shared = manager.captureRowLock("probe_rows", 1);
+    const auto absent = manager.captureRowLock("probe_rows", 2);
+    assert(manager.rowLockExclusive("probe_rows", 1));
+    assert(manager.rowLockExclusive("probe_rows", 2));
+    assert(manager.rowLockExclusive("probe_rows", 3));
+    assert(manager.restoreRowLock(absent));
+    assert(manager.restoreRowLock(shared));
+    std::thread probeObserver([&] {
+        assert(manager.rowLockSharedNoWait("probe_rows", 1));
+        assert(!manager.rowLockExclusiveNoWait("probe_rows", 1));
+        assert(manager.rowLockExclusiveNoWait("probe_rows", 2));
+        assert(!manager.rowLockSharedNoWait("probe_rows", 3));
+        manager.rowUnlockAll("probe_rows");
+    });
+    probeObserver.join();
+    manager.rowUnlockAll("probe_rows");
+    assert(manager.lockedRows("probe_rows").empty());
+
     // A waiter can hold the physical row mutex while publishing ownership.
     // Competing fast-path acquisitions must never block under rowMutex_ or
     // accumulate obsolete wait-for edges across handoffs.

@@ -1245,9 +1245,41 @@ bool LockManager::acquireSimpleLock(SimpleLockResource resource, const std::stri
     }
 }
 
+LockManager::RowLockCheckpoint LockManager::captureRowLock(const std::string& table, int64_t rid) const {
+    RowLockCheckpoint checkpoint;
+    checkpoint.resource_ = rowResourceKey(table, rid);
+    const auto self = std::this_thread::get_id();
+    std::lock_guard<std::mutex> guard(const_cast<std::mutex&>(rowMutex_));
+    const auto current = rowLocks_.find(checkpoint.resource_);
+    if (current != rowLocks_.end() &&
+        std::find(current->second.holders.begin(), current->second.holders.end(), self) != current->second.holders.end()) {
+        checkpoint.mode_ = current->second.exclusive ? LockMode::Exclusive : LockMode::Shared;
+    }
+    return checkpoint;
+}
+
+bool LockManager::restoreRowLock(const RowLockCheckpoint& checkpoint) {
+    if (checkpoint.resource_.empty()) return false;
+    if (!checkpoint.mode_) {
+        unlockRowResource(checkpoint.resource_);
+        return true;
+    }
+    const auto self = std::this_thread::get_id();
+    std::lock_guard<std::mutex> guard(rowMutex_);
+    removeWaitEdges(self);
+    const auto current = rowLocks_.find(checkpoint.resource_);
+    if (current == rowLocks_.end()) return false;
+    auto& state = current->second;
+    if (std::find(state.holders.begin(), state.holders.end(), self) == state.holders.end()) return false;
+    return restoreSimpleLockMode(state, *checkpoint.mode_);
+}
+
 void LockManager::rowUnlock(const std::string& table, int64_t rid) {
-    std::thread::id self = std::this_thread::get_id();
-    std::string key = rowResourceKey(table, rid);
+    unlockRowResource(rowResourceKey(table, rid));
+}
+
+void LockManager::unlockRowResource(const std::string& key) {
+    const auto self = std::this_thread::get_id();
     std::lock_guard<std::mutex> guard(rowMutex_);
     removeWaitEdges(self);
     auto it = rowLocks_.find(key);
@@ -1576,6 +1608,26 @@ LockManager::LockCheckpoint LockManager::captureCheckpoint() const {
     return checkpoint;
 }
 
+bool LockManager::restoreSimpleLockMode(LockState& state, LockMode target) {
+    const bool exclusive = target == LockMode::Exclusive;
+    if (state.exclusive == exclusive) return true;
+    if (exclusive && state.holders.size() != 1) return false;
+    const auto processResult = tryAcquireProcessLock(state, state.processLockNamespace,
+        state.processLockKind, state.processLockResource, target);
+    if (processResult != ProcessLockResult::Acquired) return false;
+    if (exclusive) {
+        state.mtx.unlock_shared();
+        --state.sharedCount;
+        state.mtx.lock();
+    } else {
+        state.mtx.unlock();
+        state.mtx.lock_shared();
+        ++state.sharedCount;
+    }
+    state.exclusive = exclusive;
+    return true;
+}
+
 void LockManager::rollbackToCheckpoint(const LockCheckpoint& checkpoint) {
     const std::thread::id self = std::this_thread::get_id();
     removeWaitEdges(self);
@@ -1664,31 +1716,7 @@ void LockManager::rollbackToCheckpoint(const LockCheckpoint& checkpoint) {
                 continue;
             }
             if (saved != checkpoint.rowLocks.end()) {
-                const LockMode currentMode = state.exclusive ? LockMode::Exclusive : LockMode::Shared;
-                const LockMode targetMode = checkpoint.rowModes.at(it->first);
-                if (currentMode != targetMode) {
-                    if (targetMode == LockMode::Exclusive && state.holders.size() != 1) {
-                        ++it;
-                        continue;
-                    }
-                    const auto processResult = tryAcquireProcessLock(
-                        state, state.processLockNamespace, state.processLockKind,
-                        state.processLockResource, targetMode);
-                    if (processResult != ProcessLockResult::Acquired) {
-                        ++it;
-                        continue;
-                    }
-                    if (currentMode == LockMode::Exclusive) {
-                        state.mtx.unlock(); state.exclusive = false;
-                    } else {
-                        state.mtx.unlock_shared(); --state.sharedCount;
-                    }
-                    if (targetMode == LockMode::Exclusive) {
-                        state.mtx.lock(); state.exclusive = true;
-                    } else {
-                        state.mtx.lock_shared(); ++state.sharedCount;
-                    }
-                }
+                (void)restoreSimpleLockMode(state, checkpoint.rowModes.at(it->first));
                 ++it;
                 continue;
             }
@@ -1718,31 +1746,7 @@ void LockManager::rollbackToCheckpoint(const LockCheckpoint& checkpoint) {
                 continue;
             }
             if (saved != checkpoint.pageLocks.end()) {
-                const LockMode currentMode = state.exclusive ? LockMode::Exclusive : LockMode::Shared;
-                const LockMode targetMode = checkpoint.pageModes.at(it->first);
-                if (currentMode != targetMode) {
-                    if (targetMode == LockMode::Exclusive && state.holders.size() != 1) {
-                        ++it;
-                        continue;
-                    }
-                    const auto processResult = tryAcquireProcessLock(
-                        state, state.processLockNamespace, state.processLockKind,
-                        state.processLockResource, targetMode);
-                    if (processResult != ProcessLockResult::Acquired) {
-                        ++it;
-                        continue;
-                    }
-                    if (currentMode == LockMode::Exclusive) {
-                        state.mtx.unlock(); state.exclusive = false;
-                    } else {
-                        state.mtx.unlock_shared(); --state.sharedCount;
-                    }
-                    if (targetMode == LockMode::Exclusive) {
-                        state.mtx.lock(); state.exclusive = true;
-                    } else {
-                        state.mtx.lock_shared(); ++state.sharedCount;
-                    }
-                }
+                (void)restoreSimpleLockMode(state, checkpoint.pageModes.at(it->first));
                 ++it;
                 continue;
             }

@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <sstream>
@@ -152,6 +153,15 @@ public:
     // Non-blocking variants: return false immediately if lock cannot be acquired
     [[nodiscard]] bool rowLockSharedNoWait(const std::string& table, int64_t rid);
     [[nodiscard]] bool rowLockExclusiveNoWait(const std::string& table, int64_t rid);
+    // A retry can undo one row-lock acquisition or mode change without
+    // inspecting the transaction's other locks.
+    class RowLockCheckpoint {
+        friend class LockManager;
+        std::string resource_;
+        std::optional<LockMode> mode_;
+    };
+    RowLockCheckpoint captureRowLock(const std::string& table, int64_t rid) const;
+    [[nodiscard]] bool restoreRowLock(const RowLockCheckpoint& checkpoint);
     void rowUnlock(const std::string& table, int64_t rid);
     void rowUnlockAll(const std::string& table);
     std::vector<int64_t> lockedRows(const std::string& table) const;
@@ -264,6 +274,8 @@ private:
         threadSettings_;
 
     bool acquireRowLock(const std::string& table, int64_t rid, LockMode mode, bool noWait);
+    void unlockRowResource(const std::string& key);
+    bool restoreSimpleLockMode(LockState& state, LockMode mode);
     enum class SimpleLockResource { Row, Page };
     bool acquireSimpleLock(SimpleLockResource resource, const std::string& dbname,
                            const std::string& key, LockMode mode, bool noWait,
