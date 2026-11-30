@@ -176,6 +176,34 @@ def check_repeated_conflict_update(client, runner, sock):
     query("SELECT id,n FROM oc_update_once ORDER BY id", "SELECT 2", (("1", "9"), ("9", "99")))
 
 
+def check_insert_select_rollback(client, runner, sock):
+    query = partial(check_query, client, runner, sock)
+    query("CREATE TABLE oc_import_parent(k int PRIMARY KEY)", "CREATE TABLE")
+    query("INSERT INTO oc_import_parent VALUES(1),(2)", "INSERT 0 2")
+    query("CREATE TABLE oc_import(id int PRIMARY KEY,k int NOT NULL UNIQUE,n int NOT NULL,"
+          "parent int REFERENCES oc_import_parent(k))", "CREATE TABLE")
+    query("CREATE TABLE oc_import_source(id int PRIMARY KEY,k int,n int,parent int)", "CREATE TABLE")
+    query("INSERT INTO oc_import VALUES(1,10,7,1)", "INSERT 0 1")
+    query("INSERT INTO oc_import_source VALUES(2,10,8,1),(3,11,9,2),(4,12,3,99)", "INSERT 0 3")
+
+    statement = "INSERT INTO oc_import SELECT id,k,n,parent FROM oc_import_source ORDER BY id ON CONFLICT(k) "
+    readback = "SELECT id,k,n,parent FROM oc_import ORDER BY id"
+    original = ("1", "10", "7", "1")
+    for action in ("DO NOTHING", "DO UPDATE SET n=excluded.n"):
+        query("BEGIN", "BEGIN", ready=b"T")
+        query("INSERT INTO oc_import VALUES(9,99,99,2)", "INSERT 0 1", ready=b"T")
+        query("SAVEPOINT before_import", "SAVEPOINT", ready=b"T")
+        query(statement + action + " RETURNING id,n", state="23503", ready=b"E")
+        query("ROLLBACK TO SAVEPOINT before_import", "ROLLBACK", ready=b"T")
+        query(readback, "SELECT 2", (original, ("9", "99", "99", "2")), ready=b"T")
+        query("ROLLBACK", "ROLLBACK")
+        query(readback, "SELECT 1", (original,))
+
+    query("DELETE FROM oc_import_source WHERE id=4", "DELETE 1")
+    query(statement + "DO UPDATE SET n=excluded.n RETURNING id,n", "INSERT 0 2", (("1", "8"), ("3", "9")))
+    query(readback, "SELECT 2", (("1", "10", "8", "1"), ("3", "11", "9", "2")))
+
+
 def check_concurrent_conflict_update(client, runner, writer_sock, reader_sock):
     writer = partial(check_query, client, runner, writer_sock)
     reader = partial(check_query, client, runner, reader_sock)
@@ -461,6 +489,7 @@ def main():
                 client.startup(ddl, "alice", "info")
                 check_waiting_insert_keeps_definition(client, runner, server["sock"], peer, ddl)
         check_repeated_conflict_update(client, runner, server["sock"])
+        check_insert_select_rollback(client, runner, server["sock"])
         check_conflict_update_permissions(client, runner, server["sock"])
         check_ignore_arbiter_recovery(client, runner, server)
         print("[ON CONFLICT CONSTRAINT PROTOCOL E2E] passed")

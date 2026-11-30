@@ -4029,7 +4029,10 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
     int inserted = 0;
     std::vector<ReturningRowImage> returningImages;
-    const bool statementHandlesFailure = !table.rowLevelSecurity && !ignoreDuplicate && !conflictUpdate;
+    // An explicit storage arbiter reports skipped or locked rows as success.
+    // Its remaining errors abort the entire INSERT statement.
+    const bool statementHandlesFailure = !table.rowLevelSecurity &&
+        (conflictArbiter.has_value() || (!ignoreDuplicate && !conflictUpdate));
     StorageEngine::InsertBatchSchema batchSchema(statementHandlesFailure);
     for (size_t inputIndex = 0; inputIndex < pendingRows.size(); ++inputIndex) {
         const auto& values = pendingRows[inputIndex];
