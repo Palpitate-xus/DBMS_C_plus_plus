@@ -18496,6 +18496,47 @@ static PublicationOptionParseResult parsePublicationOptions(
     return PublicationOptionParseResult::Ok;
 }
 
+// The publication file contains both its options and its member list. Hold
+// the name from the initial read through replacement, including across an
+// explicit transaction's decision. Ordinary table writes use other resources.
+class PublicationEditLocks {
+public:
+    PublicationEditLocks() = default;
+    PublicationEditLocks(const PublicationEditLocks&) = delete;
+    PublicationEditLocks& operator=(const PublicationEditLocks&) = delete;
+
+    void acquire(const string& database, vector<string> names) {
+        if (g_engine.inTransaction() && g_engine.isReadOnly())
+            throw dbms::DbError("25006", "cannot change a publication in a read-only transaction");
+        const auto status = g_engine.ensureDatabaseTransactionOwnership(database);
+        if (status != dbms::DBStatus::OK)
+            throw dbms::DbError(dbms::sqlstateForDBStatus(status), "could not acquire database transaction ownership");
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        resources_ = std::move(names);
+        // A slash cannot occur in a stored SQL relation name. The lock
+        // manager encodes the complete resource when creating its lock file.
+        for (auto& resource : resources_) resource.insert(0, "/publication/");
+        locks_.setResourceNamespace(database);
+        for (; acquired_ < resources_.size(); ++acquired_) {
+            if (!locks_.lockExclusive(resources_[acquired_]))
+                throw dbms::DbError(locks_.lastTableLockWasDeadlock() ? "40P01" : "55P03",
+                                    "could not obtain publication lock");
+        }
+        retain_ = g_engine.inTransaction();
+    }
+
+    ~PublicationEditLocks() {
+        if (!retain_)
+            while (acquired_ > 0) locks_.unlock(resources_[--acquired_]);
+    }
+private:
+    dbms::LockManager& locks_ = g_engine.getLockManager();
+    vector<string> resources_;
+    size_t acquired_ = 0;
+    bool retain_ = false;
+};
+
 static vector<string> resolvePublicationTables(Session& session, const vector<string>& names,
                                                bool checkEligibility) {
     vector<string> tables;
@@ -18563,6 +18604,8 @@ static bool handleCreatePublication(const string& sql, Session& s) {
         cout << "SQL syntax error: CREATE PUBLICATION requires a name" << endl;
         return true;
     }
+    PublicationEditLocks locks;
+    locks.acquire(s.currentDB, {name});
     dbms::Publication pub;
     pub.name = name;
     pub.owner = s.username;
@@ -18688,6 +18731,8 @@ static bool handleDropPublicationSql(const string& sql, Session& s) {
         cout << "ERROR: syntax error: DROP PUBLICATION requires a name" << endl;
         return true;
     }
+    PublicationEditLocks locks;
+    locks.acquire(s.currentDB, names);
     vector<string> missing;
     string error;
     if (!dbms::PublicationCatalog::instance().dropMany(
@@ -18724,6 +18769,18 @@ static bool handleAlterPublication(const string& sql, Session& s) {
         cout << "SQL syntax error: ALTER PUBLICATION requires an action" << endl;
         return true;
     }
+    const bool renaming = startsWithKeyword(action, "rename to");
+    string newName;
+    if (renaming) {
+        newName = stripQuotes(trim(action.substr(9)));
+        if (newName.empty()) {
+            cout << "ERROR: syntax error: ALTER PUBLICATION RENAME TO "
+                    "requires a name" << endl;
+            return true;
+        }
+    }
+    PublicationEditLocks locks;
+    locks.acquire(s.currentDB, renaming ? vector<string>{name, newName} : vector<string>{name});
     vector<dbms::Publication> publications;
     string publicationError;
     if (!dbms::PublicationCatalog::instance().list(
@@ -18740,13 +18797,7 @@ static bool handleAlterPublication(const string& sql, Session& s) {
         cout << "ERROR: publication \"" << name << "\" does not exist" << endl;
         return true;
     }
-    if (startsWithKeyword(action, "rename to")) {
-        const string newName = stripQuotes(trim(action.substr(9)));
-        if (newName.empty()) {
-            cout << "ERROR: syntax error: ALTER PUBLICATION RENAME TO "
-                    "requires a name" << endl;
-            return true;
-        }
+    if (renaming) {
         string error;
         if (!dbms::PublicationCatalog::instance().rename(
                 s.currentDB, name, newName, error)) {

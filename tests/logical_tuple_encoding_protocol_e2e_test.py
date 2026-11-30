@@ -2,6 +2,7 @@
 """Project logical preview: typed JSON cells preserve NULL and field boundaries."""
 import importlib.util
 import json
+import socket
 from pathlib import Path
 from functools import partial
 
@@ -56,6 +57,29 @@ def check_publication_storage_names(client, runner, server):
     finally:
         saved.rename(schema)
     check('DROP PUBLICATION literal_cargo', 'DROP PUBLICATION')
+
+
+def check_concurrent_publication(client, runner, server):
+    edit = partial(check_query, client, runner, server["sock"])
+    for name in ("labels", "charges"):
+        edit(f"CREATE TABLE {name}(id int PRIMARY KEY)", "CREATE TABLE")
+    edit("CREATE PUBLICATION tracked", "CREATE PUBLICATION")
+    edit("CREATE PUBLICATION independent", "CREATE PUBLICATION")
+    with socket.create_connection(("127.0.0.1", server["port"]), timeout=10) as sock:
+        client.startup(sock, "alice", "info")
+        peer = partial(check_query, client, runner, sock)
+        peer("SET lock_timeout='150ms'", "SET")
+        edit("BEGIN", "BEGIN", ready=b"T")
+        edit("ALTER PUBLICATION tracked ADD TABLE labels", "ALTER PUBLICATION", ready=b"T")
+        peer("ALTER PUBLICATION independent ADD TABLE charges", "ALTER PUBLICATION")
+        peer("INSERT INTO labels VALUES(7)", "INSERT 0 1")
+        peer("ALTER PUBLICATION tracked ADD TABLE charges", state="55P03")
+        edit("COMMIT", "COMMIT")
+        peer("ALTER PUBLICATION tracked ADD TABLE charges", "ALTER PUBLICATION")
+        edit("BEGIN READ ONLY", "BEGIN", ready=b"T")
+        edit("DROP PUBLICATION tracked", state="25006", ready=b"E")
+        edit("ROLLBACK", "ROLLBACK")
+        edit("ALTER PUBLICATION tracked DROP TABLE labels,charges", "ALTER PUBLICATION")
 
 
 def main():
@@ -167,6 +191,7 @@ def main():
         query("DROP TABLE tuple_generated")
         check_qualified_publication(client, runner, server["sock"])
         check_publication_storage_names(client, runner, server)
+        check_concurrent_publication(client, runner, server)
         print("LOGICAL_TUPLE_WIRE_COMPLETE", checks, "FAILURES", len(failures), flush=True)
         assert checks == 56 and not failures, failures
     finally:
