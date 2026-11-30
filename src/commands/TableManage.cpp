@@ -23792,6 +23792,55 @@ static DBStatus planTableResetFiles(
 }
 
 
+static bool canOverlapBackupDirectorySyncs(const std::filesystem::path& staging) {
+#if defined(__linux__)
+    // Memory filesystems do not need overlapping disk syncs. Keep their
+    // ordinary kernel copy path for nested files.
+    struct statfs info {};
+    return ::statfs(staging.c_str(), &info) == 0 &&
+        info.f_type != TMPFS_MAGIC && info.f_type != RAMFS_MAGIC;
+#else
+    (void)staging;
+    return false;
+#endif
+}
+
+template <size_t backgroundWorkers = 3, typename RunFile>
+static bool runBackupFileJobs(size_t count, const RunFile& runFile, size_t parallelFrom) {
+    if (count < parallelFrom) {
+        for (size_t index = 0; index < count; ++index)
+            if (!runFile(index)) return false;
+        return true;
+    }
+    // Each worker owns separate files and manifest entries. Wait for every
+    // worker before inspecting the stage or removing it after an error.
+    std::atomic<size_t> next{0};
+    std::atomic<bool> valid{true};
+    const auto worker = [&]() {
+        try {
+            while (valid.load(std::memory_order_relaxed)) {
+                const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= count) return;
+                if (!runFile(index)) break;
+            }
+        } catch (...) {
+            // The staging tree must not be published after a worker failed.
+        }
+        valid.store(false, std::memory_order_relaxed);
+    };
+    std::array<std::thread, backgroundWorkers> workers;
+    try {
+        for (auto& thread : workers) thread = std::thread(worker);
+    } catch (...) {
+        // The caller and any workers already started can finish the queue.
+    }
+    worker();
+    for (auto& thread : workers) {
+        if (thread.joinable()) thread.join();
+    }
+    return valid.load(std::memory_order_relaxed);
+}
+
 namespace {
 
 constexpr const char* kTruncateUndoDirectory = ".truncate_undo";
@@ -24152,23 +24201,30 @@ StorageEngine::TruncateUndoResult StorageEngine::beginStandaloneTruncateUndo(
         !std::filesystem::create_directory(undo->backup, error) || error)
         return TruncateUndoResult::Error;
 
-    for (const auto& path : files) {
-        const auto target = vacuum_full_backup::backupFile(undo->backup, undo->image.files.size());
-        vacuum_full_backup::File file;
+    // Threads write distinct backups and manifest entries. The manifest and
+    // pending marker are published only after every copy is durably complete.
+    undo->image.files.resize(files.size());
+    const auto copyFile = [&](size_t index) {
+        const auto& path = files[index];
+        const auto target = vacuum_full_backup::backupFile(undo->backup, index);
+        auto& file = undo->image.files[index];
         file.name = path.filename().string();
         bool present = false;
         struct stat original{};
-        if (!vacuum_full_backup::regularExists(path, present) ||
-            (present && (::lstat(path.c_str(), &original) != 0 || !S_ISREG(original.st_mode) ||
-                         !std::filesystem::copy_file(path, target, error) || error ||
-                         !vacuum_full_backup::syncFile(target))) ||
-            !vacuum_full_backup::digestFile(target, file) || file.present != present ||
-            (present && (file.mode != static_cast<uint32_t>(original.st_mode & 07777) ||
-                         file.size != static_cast<uint64_t>(original.st_size)))) {
-            std::filesystem::remove_all(undo->backup, error);
-            return TruncateUndoResult::Error;
-        }
-        undo->image.files.push_back(std::move(file));
+        std::error_code copyError;
+        if (!vacuum_full_backup::regularExists(path, present)) return false;
+        if (present && (::lstat(path.c_str(), &original) != 0 || !S_ISREG(original.st_mode) ||
+                        !std::filesystem::copy_file(path, target, copyError) || copyError ||
+                        !vacuum_full_backup::syncFile(target))) return false;
+        if (!vacuum_full_backup::digestFile(target, file) || file.present != present) return false;
+        return !present || (file.mode == static_cast<uint32_t>(original.st_mode & 07777) &&
+                            file.size == static_cast<uint64_t>(original.st_size));
+    };
+    const size_t parallelFrom = canOverlapBackupDirectorySyncs(undo->backup)
+        ? 4 : std::numeric_limits<size_t>::max();
+    if (!runBackupFileJobs(files.size(), copyFile, parallelFrom)) {
+        std::filesystem::remove_all(undo->backup, error);
+        return TruncateUndoResult::Error;
     }
     undo->manifest = encodeTruncateUndo(undo->image);
     if (undo->manifest.empty() ||
@@ -58086,55 +58142,6 @@ static bool copyAndSealBackupFile(const std::filesystem::path& source,
 
 constexpr size_t kParallelBackupFiles = 128;
 constexpr size_t kParallelTransactionBackupFiles = 16;
-
-static bool canOverlapBackupDirectorySyncs(const std::filesystem::path& staging) {
-#if defined(__linux__)
-    // Memory filesystems do not need overlapping disk syncs. Keep their
-    // ordinary kernel copy path for nested files.
-    struct statfs info {};
-    return ::statfs(staging.c_str(), &info) == 0 &&
-        info.f_type != TMPFS_MAGIC && info.f_type != RAMFS_MAGIC;
-#else
-    (void)staging;
-    return false;
-#endif
-}
-
-template <size_t backgroundWorkers = 3, typename RunFile>
-static bool runBackupFileJobs(size_t count, const RunFile& runFile, size_t parallelFrom) {
-    if (count < parallelFrom) {
-        for (size_t index = 0; index < count; ++index)
-            if (!runFile(index)) return false;
-        return true;
-    }
-    // Each worker owns separate files and manifest entries. Wait for every
-    // worker before inspecting the stage or removing it after an error.
-    std::atomic<size_t> next{0};
-    std::atomic<bool> valid{true};
-    const auto worker = [&]() {
-        try {
-            while (valid.load(std::memory_order_relaxed)) {
-                const size_t index = next.fetch_add(1, std::memory_order_relaxed);
-                if (index >= count) return;
-                if (!runFile(index)) break;
-            }
-        } catch (...) {
-            // The staging tree must not be published after a worker failed.
-        }
-        valid.store(false, std::memory_order_relaxed);
-    };
-    std::array<std::thread, backgroundWorkers> workers;
-    try {
-        for (auto& thread : workers) thread = std::thread(worker);
-    } catch (...) {
-        // The caller and any workers already started can finish the queue.
-    }
-    worker();
-    for (auto& thread : workers) {
-        if (thread.joinable()) thread.join();
-    }
-    return valid.load(std::memory_order_relaxed);
-}
 
 static bool collectManifestCreationEntries(
     const std::filesystem::path& root,
