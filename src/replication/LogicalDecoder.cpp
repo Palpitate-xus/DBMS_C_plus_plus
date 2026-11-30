@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <optional>
 #include <sstream>
@@ -141,7 +142,7 @@ PublicationCatalog& PublicationCatalog::instance() {
 }
 
 namespace {
-bool validPublicationName(const std::string& name) {
+bool validPublicationName(std::string_view name) {
     if (name.empty() || name == "." || name == "..") return false;
     for (const unsigned char ch : name) {
         if (ch == '\0' || ch < 0x20 || ch == 0x7f || ch == '/' ||
@@ -149,9 +150,7 @@ bool validPublicationName(const std::string& name) {
             return false;
         }
     }
-    const fs::path candidate(name);
-    return !candidate.is_absolute() && !candidate.has_parent_path() &&
-           candidate.filename().string() == name;
+    return true;
 }
 
 bool validatePublicationName(const std::string& name, std::string& error) {
@@ -164,61 +163,85 @@ fs::path publicationPath(const std::string& dbname, const std::string& name) {
     return fs::path(dbname) / (name + ".publication");
 }
 
-bool parsePublicationFile(const std::string& name, const std::string& content,
-                          Publication& pub, std::string& error) {
-    error.clear();
+struct PublicationFile {
+    std::string_view owner;
+    bool insert;
+    bool update;
+    bool remove;
+    bool truncate;
+    bool allTables;
+    std::string_view tables;
+};
+
+std::string_view takePublicationLine(std::string_view& lines) {
+    const size_t end = lines.find('\n');
+    const auto line = lines.substr(0, end);
+    lines.remove_prefix(end == std::string_view::npos ? lines.size() : end + 1);
+    return line;
+}
+
+bool parsePublicationView(std::string_view name, std::string_view content,
+                          PublicationFile& file, std::string& error) {
     if (!validPublicationName(name)) {
         error = "invalid publication filename";
         return false;
     }
-    Publication parsed;
-    parsed.name = name;
-    std::istringstream in(content);
-    std::string line;
-    if (!std::getline(in, line) || line.empty()) {
+    auto header = takePublicationLine(content);
+    constexpr std::string_view whitespace = " \t\r\f\v";
+    std::array<std::string_view, 6> fields;
+    size_t count = 0;
+    const auto skipSpace = [&] {
+        const size_t first = header.find_first_not_of(whitespace);
+        header.remove_prefix(first == std::string_view::npos ? header.size() : first);
+    };
+    skipSpace();
+    while (!header.empty() && count < fields.size()) {
+        const size_t end = header.find_first_of(whitespace);
+        fields[count++] = header.substr(0, end);
+        header.remove_prefix(fields[count - 1].size());
+        skipSpace();
+    }
+    if (!header.empty() || (count != 5 && count != 6)) {
         error = "invalid publication header";
         return false;
     }
-    std::vector<std::string> fields;
-    std::istringstream header(line);
-    std::string field;
-    while (header >> field) fields.push_back(field);
-    if (fields.size() != 5 && fields.size() != 6) {
-        error = "invalid publication header";
-        return false;
-    }
-    for (size_t index = 1; index < fields.size(); ++index) {
+    for (size_t index = 1; index < count; ++index) {
         if (fields[index] != "0" && fields[index] != "1") {
             error = "invalid publication flag";
             return false;
         }
     }
-    parsed.owner = fields[0];
-    parsed.publishInsert = fields[1] == "1";
-    parsed.publishUpdate = fields[2] == "1";
-    parsed.publishDelete = fields[3] == "1";
-    if (fields.size() == 6) {
-        parsed.publishTruncate = fields[4] == "1";
-        parsed.publishAllTables = fields[5] == "1";
-    } else {
-        // The five-field legacy header did not have truncate.  Loading it as
-        // disabled prevents an upgrade from broadening publication output.
-        parsed.publishTruncate = false;
-        parsed.publishAllTables = fields[4] == "1";
-    }
-    while (std::getline(in, line)) {
-        if (line.empty() || line.find('\0') != std::string::npos ||
-            line.find('\r') != std::string::npos) {
-            error = "invalid publication table entry";
-            return false;
-        }
-        parsed.tables.push_back(line);
-    }
-    if (in.bad()) {
-        error = "cannot read publication data";
+    if (!content.empty() && (content.front() == '\n' || content.find("\n\n") != std::string_view::npos ||
+        content.find('\0') != std::string_view::npos || content.find('\r') != std::string_view::npos)) {
+        error = "invalid publication table entry";
         return false;
     }
-    pub = std::move(parsed);
+    // A five-field header predates TRUNCATE and continues to exclude it.
+    file = {fields[0], fields[1] == "1", fields[2] == "1", fields[3] == "1",
+            count == 6 && fields[4] == "1", fields[count - 1] == "1", content};
+    return true;
+}
+
+Publication materializePublication(std::string_view name, PublicationFile file) {
+    Publication publication;
+    publication.name = name;
+    publication.owner = file.owner;
+    publication.publishInsert = file.insert;
+    publication.publishUpdate = file.update;
+    publication.publishDelete = file.remove;
+    publication.publishTruncate = file.truncate;
+    publication.publishAllTables = file.allTables;
+    while (!file.tables.empty())
+        publication.tables.emplace_back(takePublicationLine(file.tables));
+    return publication;
+}
+
+bool parsePublicationFile(const std::string& name, const std::string& content,
+                          Publication& pub, std::string& error) {
+    error.clear();
+    PublicationFile file{};
+    if (!parsePublicationView(name, content, file, error)) return false;
+    pub = materializePublication(name, file);
     return true;
 }
 
@@ -284,17 +307,19 @@ bool visitPublications(const std::string& dbname, Visit visit, std::string& erro
         return false;
     }
     constexpr std::string_view suffix = ".publication";
+    std::string content;
     while (const auto* entry = directory.next(ec)) {
-        const std::string_view name(entry->d_name);
-        if (name.size() <= suffix.size() || name.substr(name.size() - suffix.size()) != suffix) continue;
-        std::string content;
-        Publication pub;
+        const std::string_view filename(entry->d_name);
+        if (filename.size() <= suffix.size() || filename.substr(filename.size() - suffix.size()) != suffix) continue;
+        const auto name = filename.substr(0, filename.size() - suffix.size());
+        content.clear();
+        PublicationFile file{};
         if (!readPublicationEntry(directory.fd(), entry->d_name, content) ||
-            !parsePublicationFile(std::string(name.substr(0, name.size() - suffix.size())), content, pub, error)) {
-            error = "invalid publication file: " + std::string(name);
+            !parsePublicationView(name, content, file, error)) {
+            error = "invalid publication file: " + std::string(filename);
             return false;
         }
-        visit(std::move(pub), std::move(content));
+        visit(name, file, content);
     }
     if (ec) {
         error = "cannot inspect publication directory";
@@ -313,7 +338,8 @@ bool rewritePublicationFiles(const std::string& dbname,
         std::string updated;
     };
     std::vector<PublicationRewrite> rewrites;
-    if (!visitPublications(dbname, [&](Publication pub, std::string original) {
+    if (!visitPublications(dbname, [&](std::string_view name, PublicationFile file, std::string& original) {
+            auto pub = materializePublication(name, file);
             if (transform(pub))
                 rewrites.push_back({publicationPath(dbname, pub.name), std::move(original),
                                     serializePublication(pub)});
@@ -540,19 +566,21 @@ bool publicationMember(const std::string& dbname, const std::string& table,
                        std::optional<LogicalChange::Op> operation) {
     bool found = false;
     std::string error;
-    const auto match = [&](const Publication& pub, const std::string&) {
-        if (found || (!pub.publishAllTables &&
-            std::find(pub.tables.begin(), pub.tables.end(), table) == pub.tables.end())) return;
-        if (!operation) {
-            found = true;
-        } else {
+    const auto match = [&](std::string_view, PublicationFile file, const std::string&) {
+        if (found) return;
+        if (operation) {
+            bool enabled = false;
             switch (*operation) {
-                case LogicalChange::Op::Insert: found = pub.publishInsert; break;
-                case LogicalChange::Op::Update: found = pub.publishUpdate; break;
-                case LogicalChange::Op::Delete: found = pub.publishDelete; break;
-                case LogicalChange::Op::Truncate: found = pub.publishTruncate; break;
+                case LogicalChange::Op::Insert: enabled = file.insert; break;
+                case LogicalChange::Op::Update: enabled = file.update; break;
+                case LogicalChange::Op::Delete: enabled = file.remove; break;
+                case LogicalChange::Op::Truncate: enabled = file.truncate; break;
             }
+            if (!enabled) return;
         }
+        found = file.allTables;
+        while (!found && !file.tables.empty())
+            found = takePublicationLine(file.tables) == table;
     };
     if (!visitPublications(dbname, match, error))
         throw DbError("58030", "cannot read publication metadata: " + error);
@@ -566,7 +594,9 @@ bool PublicationCatalog::list(const std::string& dbname,
     std::lock_guard<std::mutex> lock(mutex_);
     publications.clear();
     std::vector<Publication> pubs;
-    if (!visitPublications(dbname, [&](Publication&& pub, const std::string&) { pubs.push_back(std::move(pub)); }, error))
+    if (!visitPublications(dbname, [&](std::string_view name, PublicationFile file, const std::string&) {
+            pubs.push_back(materializePublication(name, file));
+        }, error))
         return false;
     std::sort(pubs.begin(), pubs.end(),
               [](const Publication& a, const Publication& b) { return a.name < b.name; });
