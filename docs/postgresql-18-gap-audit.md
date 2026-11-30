@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 同步规则的事务可见性仍有差距
+
+在 `b35629e1` 上，回滚到保存点后，发布规则的创建、修改和删除仍然生效。另一个连接写入两张表时，复制预览可能按尚未提交的规则选错表。`REPL-08`、`TXN-05` 仍为部分实现。[双连接与实际复制输出](test-report.md#publication-transaction-rollback-baseline)
+
 ## 2026-11-30 · 预备事务结束后可以清理并重用编号
 
 已结束事务遗留的状态文件可以在重试或重用编号时清理。对一次清理失败、重启可见性和同名争用已有独立验证。`TXN-05` 仍为部分实现。[测试结果](test-report.md#prepared-terminal-name-reuse) · [计时](performance-report-2026-10-30.md#prepared-terminal-name-reuse-cost)
