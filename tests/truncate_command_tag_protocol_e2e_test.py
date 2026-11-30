@@ -72,6 +72,32 @@ def check_cascade_inheritance(check):
     check_rows(("items_archive", "unrelated"), b"I")
 
 
+def check_damaged_inheritance(client, runner, server):
+    check = partial(check_query, client, runner, server["sock"])
+    parent, child = "daily_sales", "retail_sales"
+    check(f"CREATE TABLE {parent}(id int PRIMARY KEY)", "CREATE TABLE")
+    check(f"CREATE TABLE {child}() INHERITS({parent})", "CREATE TABLE")
+    check(f"INSERT INTO {parent} VALUES(1)", "INSERT 0 1")
+    check(f"INSERT INTO {child} VALUES(2)", "INSERT 0 1")
+    graph = Path(server["dir"]) / "info" / ".inherits"
+    original = graph.read_bytes()
+    for extra_edge in (b"daily_sales|retail_sales", b"other_sales|retail_sales|1"):
+        check("BEGIN", "BEGIN", ready=b"T")
+        check("SAVEPOINT before_clear", "SAVEPOINT", ready=b"T")
+        graph.write_bytes(original.rstrip(b"\n") + b"\n" + extra_edge + b"\n")
+        try:
+            check(f"TRUNCATE {parent}", state="XX001", ready=b"E")
+        finally:
+            graph.write_bytes(original)
+        check("ROLLBACK TO before_clear", "ROLLBACK", ready=b"T")
+        check("COMMIT", "COMMIT")
+        check(f"SELECT id FROM {parent} WHERE id=1", "SELECT 1", [["1"]])
+        check(f"SELECT id FROM {child} WHERE id=2", "SELECT 1", [["2"]])
+    check(f"TRUNCATE {parent}", "TRUNCATE TABLE")
+    check(f"SELECT id FROM {parent}", "SELECT 0")
+    check(f"SELECT id FROM {child}", "SELECT 0")
+
+
 def check_table_kinds(check):
     check("CREATE SCHEMA reports", "CREATE SCHEMA")
     check("CREATE TABLE public.totals(id int PRIMARY KEY)", "CREATE TABLE")
@@ -131,6 +157,7 @@ def main():
         check = partial(check_query, client, runner, server["sock"])
         check_cascade_inheritance(check)
         check_table_kinds(check)
+        check_damaged_inheritance(client, runner, server)
         print("[TRUNCATE COMMAND TAG PROTOCOL E2E] tags, lock timeouts, rollback and inheritance passed")
     finally:
         runner.stop_ours(server)

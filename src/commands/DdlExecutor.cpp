@@ -5412,17 +5412,22 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
     for (const auto& rawName : stmt->tableNames) {
         const std::string name = resolveTruncateTarget(s, rawName);
         if (!targets.insert(name).second) continue;
-        if (stmt->only) {
-            if (g_engine.getTableSchema(s.currentDB, name).partitionType != TableSchema::PartitionType::None)
-                throw DbError("42809", "cannot truncate only a partitioned table");
-            continue;
-        }
-        std::vector<std::string> pending{name};
+        if (stmt->only && g_engine.getTableSchema(s.currentDB, name).partitionType != TableSchema::PartitionType::None)
+            throw DbError("42809", "cannot truncate only a partitioned table");
+    }
+    if (!stmt->only) {
+        const auto graph = inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits");
+        std::map<std::string_view, std::vector<std::string_view>> children;
+        for (const auto& edge : graph.edges) children[edge.parent].push_back(edge.child);
+
+        std::vector<std::string_view> pending(targets.begin(), targets.end());
         while (!pending.empty()) {
-            const auto parent = std::move(pending.back());
+            const auto parent = pending.back();
             pending.pop_back();
-            for (const auto& child : g_engine.getInheritedChildren(s.currentDB, parent)) {
-                if (targets.insert(child).second) pending.push_back(child);
+            const auto found = children.find(parent);
+            if (found == children.end()) continue;
+            for (const auto child : found->second) {
+                if (targets.emplace(child).second) pending.push_back(child);
             }
         }
     }
