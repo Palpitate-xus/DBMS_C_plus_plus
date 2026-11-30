@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 指定重复编号规则的导入共用撤销准备
+
+普通表明确指定一个唯一编号时，当前的跳过或更新路径可以为整批准备一次撤销。导入中途出现无效外键时已核对整批撤销、保存点之前的写入和结果行。`DML-02`、`TXN-05` 仍为部分实现。[功能验证](test-report.md#targeted-insert-statement-rollback) · [耗时](performance-report-2026-10-30.md#targeted-insert-statement-cost)
+
 ## 2026-11-30 · 写入时直接读取发布规则
 
 普通写入可以直接在文件内容中核对操作和表名。读写目录和检查损坏文件仍按原来的规则进行。发布列清单、行筛选和按模式发布仍待实现。 `REPL-08`、`DML-01` 为部分实现。[验证](test-report.md#publication-rule-read) · [耗时](performance-report-2026-10-30.md#publication-rule-read-cost)

@@ -16,6 +16,13 @@ cmake --build build/cmake --target dbms_main --parallel 2
 ## 最近更新
 
 <details>
+<summary>按编号批量导入时，减少重复的撤销准备</summary>
+
+导入时可以跳过已有编号的记录，也可以更新它们。数据库为整批统一准备撤销。如果有一条记录出错，这次导入的改动会一起撤销。
+
+</details>
+
+<details>
 <summary>批量写入时，减少处理同步规则的开销</summary>
 
 如果配置了很多规则，把其他表的数据同步到别处，写入当前表时会少做重复的规则整理。每份规则仍会检查。
@@ -26,13 +33,6 @@ cmake --build build/cmake --target dbms_main --parallel 2
 <summary>一批记录遇到重复编号时，更新更省时</summary>
 
 例如导入一批订单时，可以选择更新已有编号的订单。某一笔需要重试时，数据库只处理这次用到的编号和记录。
-
-</details>
-
-<details>
-<summary>撤销修改时，减少日志写盘次数</summary>
-
-如果一次修改把记录挪到了新位置，撤销时可以把两处恢复记录一起写到磁盘。
 
 </details>
 
