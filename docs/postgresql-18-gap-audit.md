@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 给表增加或移除父表
+
+`235253b6` 和 PostgreSQL 18.6 在循环继承、删除有子表的父表、删除或改名继承列时返回一致的错误。已检查父表数量、顺序以及重启后的查询结果。级联删除和一次指定多张表时的删除顺序仍待补齐，继承与事务 DDL 继续列为部分实现。[测试结果](test-report.md#inheritance-parent-ddl) · [耗时](performance-report-2026-10-30.md#inheritance-parent-ddl-cost)
+
 ## 2026-11-30 · 清空多层继承表前先检查父子关系
 
 `f756c158` 一次读取整个继承关系文件，遇到重复记录会在清空前报告错误。已核对多重继承、重复指定目标、回到保存点和三次强制重启后的数据。逐表指定 `ONLY` 的语法仍有差异，继承与事务 DDL 继续列为部分实现。[正确性与恢复](test-report.md#truncate-inheritance-graph-recovery) · [性能测试](performance-report-2026-10-30.md#truncate-inheritance-graph-cost)
