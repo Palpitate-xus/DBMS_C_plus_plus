@@ -2,6 +2,30 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-11-30 Reuse statement rollback for ordinary batched inserts",
+      "gap_ids": [
+        "DML-01",
+        "TXN-05"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/commands/DmlExecutor.cpp",
+        "src/commands/TableManage.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/insert_statement_atomicity_test.cpp",
+        "tests/insert_index_failure_savepoint_test.cpp",
+        "tests/insert_values_syntax_protocol_e2e_test.py",
+        "tests/foreign_key_insert_sqlstate_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "Check native failure, rollback, statement errors, typed insert and adjacent protocol operations.",
+        "Compare elapsed and CPU times for ordinary inserts on tmpfs and ext4."
+      ]
+    },
+    {
       "issue": "2026-11-29 Serialize ordinary primary-key writes and recover old reservations",
       "gap_ids": [
         "CONS-01",

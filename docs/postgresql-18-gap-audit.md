@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 一次撤销整条普通批量插入语句
+
+受测的普通表批量插入路径由外层语句保存撤销状态。整批失败时保留此前成功的语句结果。已核对直接写入、查询作为输入、索引写入失败及触发器异常。`DML-01` 和 `TXN-05` 保持部分实现。[验证范围](test-report.md#ordinary-batch-insert-rollback) · [耗时对照](performance-report-2026-10-30.md#ordinary-batch-insert-cost)
+
 ## 2026-11-29 · 让后来的写入等待确定主键是否可用
 
 受测普通表的主键插入、改号和删除在事务结束前会保留受影响的编号。`ON CONFLICT` 和普通更新使用相同的编号保护，旧版本写出的待确认状态也能在恢复时还原这项保护。`CONS-01`、`DML-02` 和 `TXN-05` 保持部分实现。[并发和恢复对照](test-report.md#primary-key-concurrent-writes)

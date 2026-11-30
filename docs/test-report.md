@@ -3,6 +3,11 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="ordinary-batch-insert-rollback"></a>
+## 2026-11-30 · 普通批量插入出错时仍能撤销整批
+
+正式构建 `65e380a0` 让一条普通批量插入语句负责整批撤销。协议回归覆盖 `VALUES`、`INSERT SELECT`、插入前检查、外键、冲突处理和普通主键并发。六项 C++ 回归覆盖整批撤销、索引写入失败、保存点、插入前后触发器失败和执行抛出异常。测试核对错误后的结果、已提交和此前保留的记录。现有客户端协议、重启恢复和 PostgreSQL 对照回归也通过。[原子性测试](../tests/insert_statement_atomicity_test.cpp) · [插入故障测试](../tests/insert_index_failure_savepoint_test.cpp) · [性能对照](performance-report-2026-10-30.md#ordinary-batch-insert-cost)
+
 <a id="primary-key-concurrent-writes"></a>
 ## 2026-11-29 · 主键等待并发写入结束后再判断是否重复
 
