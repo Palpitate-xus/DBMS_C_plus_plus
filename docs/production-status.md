@@ -7,6 +7,10 @@
 截至 2026-11-30，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
 
+## 2026-11-30 · 撤销时把两处恢复日志一起保存
+
+普通表的一条记录更新后换了位置，整批撤销可以把原位置和新位置的恢复日志一起同步。已验证同步失败重试、强制重启和同时写入同一张表。[恢复测试](test-report.md#paired-undo-wal-validation) · [写盘次数](performance-report-2026-10-30.md#paired-undo-wal-cost)
+
 ## 2026-11-30 · 一批新增记录共用一次撤销准备
 
 普通表的一条批量插入语句负责整批撤销。有一条写入失败，已写入的同批记录会一起撤销。已通过保存点、触发器和索引失败的回归。[功能测试](test-report.md#ordinary-batch-insert-rollback) · [性能对照](performance-report-2026-10-30.md#ordinary-batch-insert-cost)

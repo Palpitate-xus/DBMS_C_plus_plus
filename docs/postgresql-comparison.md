@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-30 · 回滚时怎样保存恢复信息
+
+PostgreSQL 18.6 在事务结束时记录撤销状态，并在后续维护中处理过期行版本。数据页写盘受日志持久化顺序保护。SQLite 的 WAL 读者按最后一条可用的提交记录确定当前可见内容。DuckDB 1.4.4 反向处理撤销缓冲区里的记录。本库的普通表撤销会恢复物理行位置，跨页改动可以一次同步两处恢复日志。[PostgreSQL 撤销流程](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xact.c) · [日志写入规则](https://www.postgresql.org/docs/18/wal-intro.html) · [SQLite WAL](https://www.sqlite.org/wal.html) · [DuckDB 撤销缓冲区](https://github.com/duckdb/duckdb/blob/v1.4.4/src/transaction/undo_buffer.cpp) · [本库验证](test-report.md#paired-undo-wal-validation)
+
 ## 2026-11-29 · 按事务寻找准备记录
 
 PostgreSQL 18.6 在共享事务表保存预备事务的准备日志位置，跨检查点时才把状态写进 `pg_twophase`。SQLite 的日志索引让读事务按各自的日志结束位置定位页。DuckDB 1.4.4 的恢复沿日志顺序处理，在找到已经持久化的检查点时可以跳过重放。本库沿当前日志已有的反向位置加快单笔预备事务的状态查找。[PostgreSQL 两阶段事务](https://www.postgresql.org/docs/18/two-phase.html) · [SQLite 日志索引](https://sqlite.org/wal.html#concurrency) · [DuckDB 日志重放](https://github.com/duckdb/duckdb/blob/v1.4.4/src/storage/wal_replay.cpp) · [本库验证](test-report.md#prepared-wal-tail-validation)

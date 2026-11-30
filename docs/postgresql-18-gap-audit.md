@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 跨页版本撤销共享日志同步
+
+受测的普通日志表完整回滚一条跨页版本更新时，可在一处持久化边界写好两个页的日志。任一页无法即时取得时采用已有的逐页处理。`TXN-05` 和 `WAL-05` 保持部分实现。[恢复、重试和并发](test-report.md#paired-undo-wal-validation) · [同步次数](performance-report-2026-10-30.md#paired-undo-wal-cost)
+
 ## 2026-11-30 · 一次撤销整条普通批量插入语句
 
 受测的普通表批量插入路径由外层语句保存撤销状态。整批失败时保留此前成功的语句结果。已核对直接写入、查询作为输入、索引写入失败及触发器异常。`DML-01` 和 `TXN-05` 保持部分实现。[验证范围](test-report.md#ordinary-batch-insert-rollback) · [耗时对照](performance-report-2026-10-30.md#ordinary-batch-insert-cost)
