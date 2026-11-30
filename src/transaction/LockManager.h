@@ -21,7 +21,11 @@ namespace dbms {
 // metadata locks, and deadlock detection via wait-for graph.
 class LockManager {
 public:
-    enum class LockMode { Shared, Exclusive, IntentShared, IntentExclusive, Metadata };
+    enum class LockMode { Shared, Exclusive, IntentShared, IntentExclusive, Metadata,
+                          RowShare, ShareUpdateExclusive, SqlShare, ShareRowExclusive, SqlExclusive };
+
+    static const char* modeName(LockMode mode);
+    static bool parseModeName(const std::string& name, LockMode& mode);
 
     ~LockManager();
 
@@ -38,6 +42,9 @@ public:
     // Acquire exclusive lock. Returns true on success, false if deadlock detected.
     [[nodiscard]] bool lockExclusive(const std::string& table);
     [[nodiscard]] bool lockTable(const std::string& table, LockMode mode, bool noWait = false);
+    // The caller balances one statement token with unlock(). A transaction
+    // keeps the same table mode until its savepoint or final decision.
+    [[nodiscard]] bool lockDataTable(const std::string& table, LockMode mode, bool inTransaction);
     [[nodiscard]] bool lastTableLockWasDeadlock() const;
     // Acquire a new exclusive token once. Existing ownership is never upgraded.
     [[nodiscard]] bool lockExclusiveNoWait(const std::string& table);
@@ -122,6 +129,7 @@ public:
     struct LockCheckpoint {
         std::map<std::string, size_t> tableCounts;
         std::map<std::string, LockMode> tableModes;
+        std::set<std::string> retainedTables;
         std::set<std::string> rowLocks;
         std::map<std::string, LockMode> rowModes;
         std::set<std::string> pageLocks;
@@ -219,10 +227,15 @@ private:
         // A thread may acquire the same logical table lock through nested
         // executor paths. Keep one underlying mutex token per thread and
         // balance nested calls with this count.
-        std::map<std::thread::id, size_t> holderCounts;
+        struct TableDepth {
+            size_t count = 0;
+            bool retained = false;
+        };
+        std::map<std::thread::id, TableDepth> holderCounts;
         // One process-wide advisory lock protects all local holders of this
         // resource. It is acquired on first local ownership and released
         // after the last local token leaves the state.
+        uint8_t tableModeMask = 0;
         int processLockFd = -1;
         LockMode processLockMode = LockMode::Shared;
         std::string processLockNamespace;
@@ -297,15 +310,20 @@ private:
     std::string processLockPath(const std::string& resourceNamespace,
                                 const std::string& kind,
                                 const std::string& resource) const;
+    bool acquireTable(const std::string& table, LockMode mode, bool noWait, uint64_t completingXid, bool retain = false);
     ProcessLockResult tryAcquireProcessLock(LockState& state,
                                              const std::string& resourceNamespace,
                                              const std::string& kind,
                                              const std::string& resource,
                                              LockMode mode,
-                                             bool restoringPrepared = false);
+                                             bool restoringPrepared = false, uint64_t completingXid = 0);
     ProcessLockResult tryAcquireProcessLock(LockState& state,
                                              const std::string& table,
                                              LockMode mode);
+    ProcessLockResult publishTableModes(LockState& state, const std::string& database,
+                                        const std::string& resource, uint8_t mask);
+    uint8_t tableModes(const LockState& state, std::thread::id exclude = {}) const;
+    void releaseUnusedTableModes(LockState& state);
     void releaseProcessLock(LockState& state);
     bool tryAcquireGapProcessLock(const std::string& table);
     bool tryAcquireGapProcessLock(const std::string& resourceNamespace,

@@ -11,6 +11,8 @@
 
 namespace dbms {
 
+class StorageEngine;
+
 // ============================================================================
 // Logical decoding (P2-5)
 //
@@ -70,14 +72,30 @@ struct Publication {
     bool publishTruncate = true;
     bool publishAllTables = false;  // FOR ALL TABLES
     std::vector<std::string> tables;
+    // Managed SQL members retain their pg_class identity across rename/drop.
+    // Entries without an identity use the original name-based representation.
+    std::map<std::string, uint32_t> tableOids;
 };
+
+// An absent image removes a previously visible rule. Entries follow statement
+// order; a savepoint retains the prefix it could see when it was taken.
+using PublicationEdits = std::vector<std::pair<std::string, std::optional<std::string>>>;
+enum class PublicationDecision { Pending, Commit, Abort, Error };
 
 // Catalog of publications per database, persisted as
 //   <db>/<name>.publication   (one JSON-ish line per table/flag)
 class PublicationCatalog {
 public:
     static PublicationCatalog& instance();
+    explicit PublicationCatalog(StorageEngine& engine) : engine_(engine) {}
 
+    // Bind pre-upgrade member names before editing the rule or its table.
+    void bindLegacyMembers(const std::string& db, const std::vector<std::string>& rules,
+                           const std::string& affectedTable = {}) const;
+
+    bool stage(const std::string& database, uint64_t xid, const PublicationEdits& edits);
+    bool compact(const std::string& database);
+    std::optional<uint32_t> journalFingerprint(const std::string& database, uint64_t xid) const;
     bool create(const std::string& dbname, const Publication& pub, std::string& error);
     bool update(const std::string& dbname, const Publication& pub,
                 std::string& error);
@@ -108,8 +126,8 @@ public:
                    LogicalChange::Op operation) const;
 
 private:
-    PublicationCatalog() = default;
-    mutable std::mutex mutex_;
+    StorageEngine& engine_;
+    inline static std::mutex mutex_;
 };
 
 // In-memory change stream per logical slot (bounded; subscribers drain via

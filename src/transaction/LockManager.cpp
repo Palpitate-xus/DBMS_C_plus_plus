@@ -1,4 +1,5 @@
 #include "LockManager.h"
+#include "TableLockModes.h"
 #include "common/TimeoutSetting.h"
 #include "common/sha256.h"
 
@@ -17,9 +18,31 @@
 namespace dbms {
 
 static bool lockModeUsesSharedPhysicalToken(LockManager::LockMode mode) {
-    return mode == LockManager::LockMode::Shared ||
-           mode == LockManager::LockMode::IntentShared ||
-           mode == LockManager::LockMode::IntentExclusive;
+    return mode != LockManager::LockMode::Exclusive && mode != LockManager::LockMode::Metadata;
+}
+
+static pg_table_lock::Mode pgMode(LockManager::LockMode mode) {
+    using Local = LockManager::LockMode;
+    using Mode = pg_table_lock::Mode;
+    switch (mode) {
+        case Local::Shared: case Local::IntentShared: return Mode::AccessShare;
+        case Local::RowShare: return Mode::RowShare;
+        case Local::IntentExclusive: return Mode::RowExclusive;
+        case Local::ShareUpdateExclusive: return Mode::ShareUpdateExclusive;
+        case Local::SqlShare: return Mode::Share;
+        case Local::ShareRowExclusive: return Mode::ShareRowExclusive;
+        case Local::SqlExclusive: return Mode::Exclusive;
+        case Local::Exclusive: case Local::Metadata: return Mode::AccessExclusive;
+    }
+    return Mode::AccessExclusive;
+}
+static LockManager::LockMode combinedMode(LockManager::LockMode held, LockManager::LockMode requested) {
+    const auto combined = pg_table_lock::combine(pgMode(held),pgMode(requested));
+    if (combined == pgMode(held)) return held;
+    if (combined == pgMode(requested)) return requested;
+    // The only incomparable pair is ROW EXCLUSIVE (or SHARE UPDATE EXCLUSIVE)
+    // with SHARE; together their conflict set equals SHARE ROW EXCLUSIVE.
+    return LockManager::LockMode::ShareRowExclusive;
 }
 
 static bool isCompatible(LockManager::LockMode requested,
@@ -75,7 +98,7 @@ bool LockManager::suspendCurrentLocksForPrepared(uint64_t txnId) {
         if (modeIt == state.holderModes.end()) return;
         const LockMode mode = modeIt->second;
         switch (mode) {
-            case LockMode::Shared: state.mtx.unlock_shared(); --state.sharedCount; break;
+            case LockMode::RowShare: case LockMode::ShareUpdateExclusive: case LockMode::SqlShare: case LockMode::ShareRowExclusive: case LockMode::SqlExclusive: case LockMode::Shared: state.mtx.unlock_shared(); --state.sharedCount; break;
             case LockMode::Exclusive: state.mtx.unlock(); state.exclusive = false; break;
             case LockMode::IntentShared: state.mtx.unlock_shared(); --state.intentSharedCount; break;
             case LockMode::IntentExclusive: state.mtx.unlock_shared(); --state.intentExclusiveCount; break;
@@ -135,11 +158,14 @@ void LockManager::releasePreparedLocks(uint64_t txnId) {
     {
         std::lock_guard<std::mutex> guard(globalMutex_);
         for (auto it = locks_.begin(); it != locks_.end(); ) {
-            it->second.suspendedTransactions.erase(txnId);
-            if (it->second.suspendedTransactions.empty() && it->second.holders.empty()) {
-                releaseProcessLock(it->second);
+            auto& state = it->second;
+            if (state.suspendedTransactions.erase(txnId)) releaseUnusedTableModes(state);
+            if (state.holders.empty() && state.suspendedTransactions.empty()) {
+                releaseProcessLock(state);
+                it = locks_.erase(it);
+            } else {
+                ++it;
             }
-            ++it;
         }
     }
     {
@@ -357,10 +383,73 @@ static int setProcessLock(int fd, int operation, off_t offset = 0) {
     return ::fcntl(fd, F_OFD_SETLK, &lock);
 }
 
+uint8_t LockManager::tableModes(const LockState& state, std::thread::id exclude) const {
+    uint8_t mask = 0;
+    for (const auto& [thread,mode] : state.holderModes)
+        if (thread != exclude) mask |= 1u << static_cast<unsigned>(pgMode(mode));
+    for (const auto& [xid, mode] : state.suspendedTransactions)
+        mask |= 1u << static_cast<unsigned>(pgMode(mode));
+    return mask;
+}
+static pg_table_lock::Tokens tableModeTokens(uint8_t mask) {
+    pg_table_lock::Tokens result{};
+    for (unsigned n = 0; n < 8; ++n) {
+        if (!(mask & (1u << n))) continue;
+        const auto next = pg_table_lock::tokens(static_cast<pg_table_lock::Mode>(n));
+        for (size_t i = 0; i < result.size(); ++i) result[i] = std::max(result[i],next[i]);
+    }
+    return result;
+}
+LockManager::ProcessLockResult LockManager::publishTableModes(
+    LockState& state, const std::string& database, const std::string& table, uint8_t mask) {
+    if (database.empty()) return ProcessLockResult::Acquired;
+    if (!mask) { releaseProcessLock(state); return ProcessLockResult::Acquired; }
+    if (state.tableModeMask == mask && state.processLockFd >= 0) return ProcessLockResult::Acquired;
+    const bool opening = state.processLockFd < 0;
+    int fd = state.processLockFd;
+    if (opening) {
+        const auto path = std::filesystem::path(processLockPath(database,"table",table));
+        std::error_code ec;
+        if (!std::filesystem::is_directory(path.parent_path().parent_path(),ec) || ec)
+            return ProcessLockResult::Error;
+        std::filesystem::create_directories(path.parent_path(),ec);
+        if (ec) return ProcessLockResult::Error;
+        fd = ::open(path.c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0644);
+        if (fd < 0) return ProcessLockResult::Error;
+    }
+    if (!pg_table_lock::change(fd,tableModeTokens(state.tableModeMask),tableModeTokens(mask))) {
+        const int e=errno;
+        if (opening) ::close(fd);
+        return e==EAGAIN || e==EACCES ? ProcessLockResult::Busy : ProcessLockResult::Error;
+    }
+    state.tableModeMask=mask;
+    if (opening) {
+        state.processLockFd=fd;
+        state.processLockKind="table";
+        state.processLockNamespace=database;
+        state.processLockResource=table;
+    }
+    return ProcessLockResult::Acquired;
+}
+void LockManager::releaseUnusedTableModes(LockState& state) {
+    if (state.processLockFd >= 0)
+        (void)publishTableModes(state,state.processLockNamespace,state.processLockResource,tableModes(state));
+}
+
 LockManager::ProcessLockResult LockManager::tryAcquireProcessLock(
     LockState& state, const std::string& resourceNamespace,
     const std::string& kind, const std::string& resource, LockMode mode,
-    bool restoringPrepared) {
+    bool restoringPrepared, uint64_t completingXid) {
+    if (kind == "table") {
+        if (!restoringPrepared) {
+            for (const auto& [xid,held] : state.suspendedTransactions)
+                if (xid != completingXid && !isCompatible(mode, held, false))
+                    return ProcessLockResult::Busy;
+        }
+        const uint8_t mask = tableModes(state,restoringPrepared ? std::thread::id{} : std::this_thread::get_id()) |
+            (1u << static_cast<unsigned>(pgMode(mode)));
+        return publishTableModes(state,resourceNamespace,resource,mask);
+    }
     const bool exclusive = !lockModeUsesSharedPhysicalToken(mode);
     const auto address = foreignKeyLockAddress(resourceNamespace, kind, resource);
     const off_t offset = address ? address->offset : 0;
@@ -446,6 +535,7 @@ void LockManager::releaseProcessLock(LockState& state) {
     (void)setProcessLock(state.processLockFd, LOCK_UN, address ? address->offset : 0);
     ::close(state.processLockFd);
     state.processLockFd = -1;
+    state.tableModeMask = 0;
     state.processLockNamespace.clear();
     state.processLockKind.clear();
     state.processLockResource.clear();
@@ -669,34 +759,48 @@ bool LockManager::hasCycle(std::thread::id start) {
 // ========================================================================
 
 static bool isCompatible(LockManager::LockMode requested, LockManager::LockMode held, bool sameThread) {
-    if (sameThread) return true; // Same thread can upgrade or re-acquire
-    switch (requested) {
-        case LockManager::LockMode::Shared:
-            return lockModeUsesSharedPhysicalToken(held);
-        case LockManager::LockMode::Exclusive:
-            return false;
-        case LockManager::LockMode::IntentShared:
-            return lockModeUsesSharedPhysicalToken(held);
-        case LockManager::LockMode::IntentExclusive:
-            return lockModeUsesSharedPhysicalToken(held);
-        case LockManager::LockMode::Metadata:
-            return false;
-    }
-    return false;
+    return sameThread || pg_table_lock::compatible(pgMode(requested), pgMode(held));
 }
 
-static const char* modeToStr(LockManager::LockMode mode) {
+const char* LockManager::modeName(LockMode mode) {
     switch (mode) {
         case LockManager::LockMode::Shared: return "shared";
         case LockManager::LockMode::Exclusive: return "exclusive";
         case LockManager::LockMode::IntentShared: return "IS";
         case LockManager::LockMode::IntentExclusive: return "IX";
         case LockManager::LockMode::Metadata: return "MDL";
+        case LockManager::LockMode::RowShare: return "RowShareLock";
+        case LockManager::LockMode::ShareUpdateExclusive: return "ShareUpdateExclusiveLock";
+        case LockManager::LockMode::SqlShare: return "ShareLock";
+        case LockManager::LockMode::ShareRowExclusive: return "ShareRowExclusiveLock";
+        case LockManager::LockMode::SqlExclusive: return "ExclusiveLock";
     }
     return "";
 }
 
+bool LockManager::parseModeName(const std::string& name, LockMode& mode) {
+    for (const auto candidate : {LockMode::Shared, LockMode::Exclusive, LockMode::IntentShared,
+            LockMode::IntentExclusive, LockMode::Metadata, LockMode::RowShare,
+            LockMode::ShareUpdateExclusive, LockMode::SqlShare, LockMode::ShareRowExclusive,
+            LockMode::SqlExclusive}) {
+        if (name == modeName(candidate)) {
+            mode = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool LockManager::lockTable(const std::string& table, LockMode mode, bool noWait) {
+    return acquireTable(table, mode, noWait, 0);
+}
+
+bool LockManager::lockDataTable(const std::string& table, LockMode mode, bool inTransaction) {
+    return acquireTable(table, mode, false, 0, inTransaction);
+}
+
+bool LockManager::acquireTable(const std::string& table, LockMode mode, bool noWait,
+                               uint64_t completingXid, bool retain) {
     auto& settings = threadSettings();
     settings.lastTableLockDeadlock = false;
     const std::thread::id self = std::this_thread::get_id();
@@ -710,22 +814,17 @@ bool LockManager::lockTable(const std::string& table, LockMode mode, bool noWait
         }
     };
 
-    auto isSharedMode = [](LockMode value) {
-        return value == LockMode::Shared || value == LockMode::IntentShared;
-    };
-    auto isReusable = [&](LockMode held, LockMode requested) {
-        if (held == LockMode::Exclusive || held == LockMode::Metadata) return true;
-        if (held == LockMode::IntentExclusive) {
-            return requested == LockMode::Shared ||
-                   requested == LockMode::IntentShared ||
-                   requested == LockMode::IntentExclusive;
+    const auto addStatementDepth = [retain](LockState::TableDepth& depth) {
+        ++depth.count;
+        if (retain && !depth.retained) {
+            ++depth.count;
+            depth.retained = true;
         }
-        return isSharedMode(held) && isSharedMode(requested);
     };
 
     auto releasePhysical = [](LockState& state, LockMode held) {
         switch (held) {
-            case LockMode::Shared:
+            case LockMode::RowShare: case LockMode::ShareUpdateExclusive: case LockMode::SqlShare: case LockMode::ShareRowExclusive: case LockMode::SqlExclusive: case LockMode::Shared:
                 state.mtx.unlock_shared();
                 --state.sharedCount;
                 break;
@@ -750,7 +849,7 @@ bool LockManager::lockTable(const std::string& table, LockMode mode, bool noWait
 
     auto acquirePhysical = [&](LockState& state) {
         switch (mode) {
-            case LockMode::Shared:
+            case LockMode::RowShare: case LockMode::ShareUpdateExclusive: case LockMode::SqlShare: case LockMode::ShareRowExclusive: case LockMode::SqlExclusive: case LockMode::Shared:
                 state.mtx.lock_shared();
                 ++state.sharedCount;
                 break;
@@ -806,15 +905,17 @@ bool LockManager::lockTable(const std::string& table, LockMode mode, bool noWait
 
             auto selfMode = state.holderModes.find(self);
             if (selfMode != state.holderModes.end()) {
-                if (isReusable(selfMode->second, mode)) {
-                    ++state.holderCounts[self];
+                mode = combinedMode(selfMode->second, mode);
+                if (selfMode->second == mode) {
+                    addStatementDepth(state.holderCounts.at(self));
                     removeWaitEdges(self);
                     return true;
                 }
             }
 
             if (inspect(state)) {
-                const auto processResult = tryAcquireProcessLock(state, table, mode);
+                const auto processResult = tryAcquireProcessLock(
+                    state, settings.resourceNamespace, "table", table, mode, false, completingXid);
                 if (processResult == ProcessLockResult::Acquired) {
                     if (selfMode != state.holderModes.end()) {
                         // Keep the old lock and its depth until the stronger
@@ -822,10 +923,11 @@ bool LockManager::lockTable(const std::string& table, LockMode mode, bool noWait
                         // under the same local registry mutex.
                         releasePhysical(state, selfMode->second);
                         selfMode->second = mode;
+                        if (retain) addStatementDepth(state.holderCounts.at(self));
                     } else {
                         state.holders.push_back(self);
                         state.holderModes.emplace(self, mode);
-                        state.holderCounts.emplace(self, 1);
+                        addStatementDepth(state.holderCounts[self]);
                     }
                     acquirePhysical(state);
                     return true;
@@ -896,7 +998,7 @@ bool LockManager::lockExclusiveNoWait(const std::string& table) {
         }
         state.holders.push_back(self);
         state.holderModes.emplace(self, LockMode::Exclusive);
-        state.holderCounts.emplace(self, 1);
+        state.holderCounts.emplace(self, LockState::TableDepth{1,false});
     } catch (...) {
         state.holders.clear();
         state.holderModes.erase(self);
@@ -920,52 +1022,13 @@ bool LockManager::lockIntentExclusive(const std::string& table) {
 bool LockManager::lockIntentExclusiveForPrepared(
     const std::string& table, uint64_t txnId) {
     if (txnId == 0) return false;
-    const std::thread::id self = std::this_thread::get_id();
-    bool hasPreparedOwnership = false;
+    bool suspendedHere = false;
     {
         std::lock_guard<std::mutex> guard(globalMutex_);
-        auto stateIt = locks_.find(resourceKey(table));
-        if (stateIt == locks_.end() ||
-            !stateIt->second.suspendedTransactions.count(txnId)) {
-            // Most DML releases its statement-level table token before
-            // PREPARE, so there may be no suspended table ownership to
-            // borrow. Fall through to ordinary acquisition below.
-        } else {
-            hasPreparedOwnership = true;
-            auto& state = stateIt->second;
-            auto held = state.holderCounts.find(self);
-            if (held != state.holderCounts.end()) {
-                ++held->second;
-                return true;
-            }
-            if (!state.holders.empty()) return false;
-            for (const auto& [preparedTxnId, mode] :
-                 state.suspendedTransactions) {
-                if (preparedTxnId != txnId && !isCompatible(LockMode::IntentExclusive, mode, false))
-                    return false;
-            }
-
-            // IX is represented by a shared physical token: it remains
-            // compatible with MVCC readers and other row writers, while an
-            // exclusive/metadata operation still has to wait for it.
-            if (state.processLockFd < 0 &&
-                !threadSettings().resourceNamespace.empty()) {
-                return false;
-            }
-
-            state.mtx.lock_shared();
-            ++state.intentExclusiveCount;
-            state.holders.push_back(self);
-            state.holderModes[self] = LockMode::IntentExclusive;
-            state.holderCounts[self] = 1;
-            removeWaitEdges(self);
-            return true;
-        }
+        const auto state = locks_.find(resourceKey(table));
+        suspendedHere = state != locks_.end() && state->second.suspendedTransactions.count(txnId) != 0;
     }
-    if (!hasPreparedOwnership) {
-        return lockTable(table, LockMode::IntentExclusive);
-    }
-    return false;
+    return acquireTable(table, LockMode::IntentExclusive, suspendedHere, txnId);
 }
 
 bool LockManager::lockMetadata(const std::string& table) {
@@ -986,13 +1049,14 @@ void LockManager::unlock(const std::string& table) {
     auto countIt = state.holderCounts.find(self);
     auto modeIt = state.holderModes.find(self);
     if (countIt == state.holderCounts.end() || modeIt == state.holderModes.end()) return;
-    if (countIt->second > 1) {
-        --countIt->second;
+    if (countIt->second.count == 1 && countIt->second.retained) return;
+    if (countIt->second.count > 1) {
+        --countIt->second.count;
         return;
     }
     const LockMode mode = modeIt->second;
     switch (mode) {
-        case LockMode::Shared:
+        case LockMode::RowShare: case LockMode::ShareUpdateExclusive: case LockMode::SqlShare: case LockMode::ShareRowExclusive: case LockMode::SqlExclusive: case LockMode::Shared:
             state.mtx.unlock_shared();
             --state.sharedCount;
             break;
@@ -1017,7 +1081,7 @@ void LockManager::unlock(const std::string& table) {
                         state.holders.end());
     state.holderModes.erase(modeIt);
     state.holderCounts.erase(countIt);
-    if (state.holders.empty()) releaseProcessLock(state);
+    releaseUnusedTableModes(state);
 }
 
 void LockManager::unlockAll() {
@@ -1030,7 +1094,7 @@ void LockManager::unlockAll() {
             auto modeIt = state.holderModes.find(self);
             if (modeIt != state.holderModes.end()) {
                 switch (modeIt->second) {
-                    case LockMode::Shared:
+                    case LockMode::RowShare: case LockMode::ShareUpdateExclusive: case LockMode::SqlShare: case LockMode::ShareRowExclusive: case LockMode::SqlExclusive: case LockMode::Shared:
                         state.mtx.unlock_shared();
                         state.sharedCount--;
                         break;
@@ -1055,7 +1119,7 @@ void LockManager::unlockAll() {
                 state.holderCounts.erase(self);
                 state.holders.erase(std::remove(state.holders.begin(), state.holders.end(), self),
                                     state.holders.end());
-                if (state.holders.empty()) releaseProcessLock(state);
+                releaseUnusedTableModes(state);
             }
         }
     }
@@ -1456,7 +1520,7 @@ std::vector<LockManager::LockHoldInfo> LockManager::getLockHolds() const {
             const auto& state = kv.second;
             for (const auto& holder : state.holders) {
                 auto modeIt = state.holderModes.find(holder);
-                std::string modeStr = modeToStr(
+                std::string modeStr = modeName(
                     (modeIt != state.holderModes.end()) ? modeIt->second : LockMode::Shared);
                 result.push_back({kv.first, tidToString(holder), modeStr});
             }
@@ -1584,7 +1648,8 @@ LockManager::LockCheckpoint LockManager::captureCheckpoint() const {
             const auto it = state.holderCounts.find(self);
             const auto mode = state.holderModes.find(self);
             if (it != state.holderCounts.end() && mode != state.holderModes.end()) {
-                checkpoint.tableCounts[key] = it->second;
+                checkpoint.tableCounts[key] = it->second.count;
+                if (it->second.retained) checkpoint.retainedTables.insert(key);
                 checkpoint.tableModes[key] = mode->second;
             }
         }
@@ -1654,10 +1719,12 @@ void LockManager::rollbackToCheckpoint(const LockCheckpoint& checkpoint) {
             const auto savedMode = checkpoint.tableModes.find(key);
             const LockMode targetMode = savedMode == checkpoint.tableModes.end()
                 ? modeIt->second : savedMode->second;
-            if (holder->second <= target && modeIt->second == targetMode) continue;
+            const bool retained = checkpoint.retainedTables.count(key) != 0;
+            if (holder->second.count <= target && holder->second.retained == retained &&
+                modeIt->second == targetMode) continue;
             if (target == 0) {
                 switch (modeIt->second) {
-                    case LockMode::Shared:
+                    case LockMode::RowShare: case LockMode::ShareUpdateExclusive: case LockMode::SqlShare: case LockMode::ShareRowExclusive: case LockMode::SqlExclusive: case LockMode::Shared:
                         state.mtx.unlock_shared();
                         --state.sharedCount;
                         break;
@@ -1682,7 +1749,7 @@ void LockManager::rollbackToCheckpoint(const LockCheckpoint& checkpoint) {
                                     state.holders.end());
                 state.holderModes.erase(self);
                 state.holderCounts.erase(self);
-                if (state.holders.empty()) releaseProcessLock(state);
+                releaseUnusedTableModes(state);
             } else {
                 // If a later operation upgraded the logical mode, restore the
                 // savepoint's mode before retaining its original depth.
@@ -1695,14 +1762,14 @@ void LockManager::rollbackToCheckpoint(const LockCheckpoint& checkpoint) {
                     if (processResult != ProcessLockResult::Acquired) continue;
                     const LockMode currentMode = modeIt->second;
                     switch (currentMode) {
-                        case LockMode::Shared: state.mtx.unlock_shared(); --state.sharedCount; break;
+                        case LockMode::RowShare: case LockMode::ShareUpdateExclusive: case LockMode::SqlShare: case LockMode::ShareRowExclusive: case LockMode::SqlExclusive: case LockMode::Shared: state.mtx.unlock_shared(); --state.sharedCount; break;
                         case LockMode::Exclusive: state.mtx.unlock(); state.exclusive = false; break;
                         case LockMode::IntentShared: state.mtx.unlock_shared(); --state.intentSharedCount; break;
                         case LockMode::IntentExclusive: state.mtx.unlock_shared(); --state.intentExclusiveCount; break;
                         case LockMode::Metadata: state.mtx.unlock(); state.metadata = false; break;
                     }
                     switch (targetMode) {
-                        case LockMode::Shared: state.mtx.lock_shared(); ++state.sharedCount; break;
+                        case LockMode::RowShare: case LockMode::ShareUpdateExclusive: case LockMode::SqlShare: case LockMode::ShareRowExclusive: case LockMode::SqlExclusive: case LockMode::Shared: state.mtx.lock_shared(); ++state.sharedCount; break;
                         case LockMode::Exclusive: state.mtx.lock(); state.exclusive = true; break;
                         case LockMode::IntentShared: state.mtx.lock_shared(); ++state.intentSharedCount; break;
                         case LockMode::IntentExclusive: state.mtx.lock_shared(); ++state.intentExclusiveCount; break;
@@ -1710,7 +1777,7 @@ void LockManager::rollbackToCheckpoint(const LockCheckpoint& checkpoint) {
                     }
                     modeIt->second = targetMode;
                 }
-                holder->second = target;
+                holder->second = LockState::TableDepth{target, retained};
             }
         }
     }

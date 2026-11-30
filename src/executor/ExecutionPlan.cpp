@@ -8,6 +8,7 @@
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
+#include "catalog/PgPublicationTables.h"
 #include "ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
 #include "expression/StoredRegtypeValue.h"
@@ -3548,9 +3549,7 @@ public:
         prefixRows_.clear();
         values_.clear();
         usedIndex_ = fallbackActive_ = false;
-        auto& locks = engine_->getLockManager();
-        locks.setResourceNamespace(database_);
-        if (!locks.lockShared(table_))
+        if (!engine_->lockDataRelation(database_, table_))
             throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
         locked_ = opened_ = true;
         schema_ = engine_->getTableSchema(database_, table_);
@@ -3729,8 +3728,7 @@ public:
         OpenInstrument instrumentation(this);
         clearError(); cursor_.reset(); lastNulls_.clear(); position_ = 0; rid_ = 0;
         usedSummary_ = false; statsRecorded_ = false; opened_ = true;
-        auto& locks = engine_->getLockManager(); locks.setResourceNamespace(database_);
-        if (!locks.lockShared(table_))
+        if (!engine_->lockDataRelation(database_, table_))
             throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
         locked_ = true;
         schema_ = engine_->getTableSchema(database_, table_);
@@ -4688,9 +4686,7 @@ public:
     bool open() override {
         OpenInstrument instrumentation(this);
         clearError(); active_ = nullptr; index_.reset(); heapFilter_.reset(); usedFallback_ = false;
-        auto& locks = engine_->getLockManager();
-        locks.setResourceNamespace(database_);
-        if (!locks.lockShared(table_)) throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
+        if (!engine_->lockDataRelation(database_, table_)) throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
         locked_ = true; opened_ = true;
         const auto schema = engine_->getTableSchema(database_, table_);
         engine_->noteQuerySnapshot();
@@ -6186,9 +6182,7 @@ public:
         clearError();
         usedIndex_ = false;
         prefixRows_ = prefixNodes_ = 0;
-        auto& locks = engine_.getLockManager();
-        locks.setResourceNamespace(database_);
-        if (!locks.lockShared(table_)) throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
+        if (!engine_.lockDataRelation(database_, table_)) throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
         locked_ = true;
         schema_ = engine_.getTableSchema(database_, table_);
         column_ = 0;
@@ -6996,7 +6990,7 @@ public:
         auto& manager = engine_.getLockManager();
         manager.setResourceNamespace(database_);
         for (auto& name : lockOrder) {
-            if (!manager.lockShared(name))
+            if (!engine_.lockDataRelation(database_, name))
                 throw DbError("55P03", "could not lock inherited relation " + name);
             locked_.push_back(std::move(name));
         }
@@ -8820,7 +8814,8 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                     cache->rows.push_back(row);return true;
                 });
         } else if (found->relationSchema == "pg_catalog" &&
-                   (found->relationName == foreign_key_catalog::name || found->relationName == roles_catalog::name)) {
+                   (found->relationName == foreign_key_catalog::name || found->relationName == roles_catalog::name ||
+                    found->relationName == publication_tables::name)) {
             for (const auto& output : found->columns) {
                 Column column;
                 column.dataName = output.name;
@@ -8828,17 +8823,26 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                 column.isVariableLength = true;
                 schema.append(column);
             }
-            const bool roles = found->relationName == roles_catalog::name;
-            const auto owner = roles ? std::nullopt : catalogOidLiteralFilter(*found, true, foreign_key_catalog::ownerAttribute);
-            const auto referenced = catalogOidLiteralFilter(*found, true,
-                roles ? roles_catalog::oidAttributeNumber : foreign_key_catalog::referencedAttribute);
-            const auto constraint = roles ? std::nullopt : catalogOidLiteralFilter(*found, true, foreign_key_catalog::oidAttribute);
+            std::function<PreparedQueryRows()> readRows;
+            if (found->relationName == publication_tables::name) {
+                readRows = [engine, database] { return publication_tables::rows(*engine, database); };
+            } else if (found->relationName == roles_catalog::name) {
+                const auto oid = catalogOidLiteralFilter(*found, true, roles_catalog::oidAttributeNumber);
+                readRows = [engine, oid, expiry = found->readsRoleExpiry] {
+                    return roles_catalog::rows(*engine, expiry, oid);
+                };
+            } else {
+                const auto owner = catalogOidLiteralFilter(*found, true, foreign_key_catalog::ownerAttribute);
+                const auto referenced = catalogOidLiteralFilter(*found, true, foreign_key_catalog::referencedAttribute);
+                const auto constraint = catalogOidLiteralFilter(*found, true, foreign_key_catalog::oidAttribute);
+                readRows = [engine, database, owner, referenced, constraint] {
+                    return foreign_key_catalog::rows(*engine, database, owner, referenced, constraint);
+                };
+            }
             auto rows = std::make_shared<std::optional<PreparedQueryRows>>();
             source = std::make_unique<PreparedSourceRowsOp>(found->columns,
-                [engine, database, rows, owner, referenced, constraint, roles, readExpiry = found->readsRoleExpiry]
-                (size_t index, std::vector<ExprValue>& row) {
-                    if (!*rows) *rows = roles ? roles_catalog::rows(*engine, readExpiry, referenced)
-                        : foreign_key_catalog::rows(*engine, database, owner, referenced, constraint);
+                [rows, readRows = std::move(readRows)](size_t index, std::vector<ExprValue>& row) {
+                    if (!*rows) *rows = readRows();
                     if (index >= (**rows).size()) return false;
                     row = (**rows)[index];
                     return true;
@@ -9026,9 +9030,7 @@ bool TableScanOp::open() {
     OpenInstrument startup(this);
     if (tableLockHeld_) close();
     clearError();
-    auto& lockManager = engine_->getLockManager();
-    lockManager.setResourceNamespace(dbname_);
-    if (!lockManager.lockShared(tablename_)) {
+    if (!engine_->lockDataRelation(dbname_, tablename_)) {
         throw DbError("55P03", "could not obtain lock on relation \"" +
             tablename_ + "\"");
     }
@@ -9330,9 +9332,7 @@ ParallelTableScanOp::ParallelTableScanOp(StorageEngine* engine,
     : engine_(engine), dbname_(dbname), tablename_(tablename), workers_(workers) {}
 
 bool ParallelTableScanOp::open() {
-    auto& lockManager = engine_->getLockManager();
-    lockManager.setResourceNamespace(dbname_);
-    if (!lockManager.lockShared(tablename_)) {
+    if (!engine_->lockDataRelation(dbname_, tablename_)) {
         throw DbError("55P03", "could not obtain lock on relation \"" +
             tablename_ + "\"");
     }
@@ -9602,7 +9602,7 @@ bool IndexScanOp::open() {
     } referenceGuard{referenceEqualityOid_};
     auto& lockManager = engine_->getLockManager();
     lockManager.setResourceNamespace(dbname_);
-    if (!lockManager.lockShared(tablename_)) {
+    if (!engine_->lockDataRelation(dbname_, tablename_)) {
         throw DbError("55P03", "could not obtain lock on relation \"" +
             tablename_ + "\"");
     }
@@ -9906,9 +9906,7 @@ BitmapHeapScanOp::BitmapHeapScanOp(
     : engine_(engine), dbname_(dbname), tablename_(tablename), conds_(conds) {}
 
 bool BitmapHeapScanOp::open() {
-    auto& lockManager = engine_->getLockManager();
-    lockManager.setResourceNamespace(dbname_);
-    if (!lockManager.lockShared(tablename_)) {
+    if (!engine_->lockDataRelation(dbname_, tablename_)) {
         throw DbError("55P03", "could not obtain lock on relation \"" +
             tablename_ + "\"");
     }
@@ -10076,9 +10074,7 @@ bool GiSTScanOp::open() {
     usedIndex_ = false;
     statsRecorded_ = false;
     rids_.clear(); rows_.clear(); pos_ = 0; lastRid_ = 0;
-    auto& locks = engine_->getLockManager();
-    locks.setResourceNamespace(dbname_);
-    if (!locks.lockShared(tablename_))
+    if (!engine_->lockDataRelation(dbname_, tablename_))
         throw DbError("55P03", "could not obtain lock on relation \"" + tablename_ + "\"");
     tableLockHeld_ = true;
     tbl_ = engine_->getTableSchema(dbname_, tablename_);
@@ -10231,9 +10227,7 @@ BitmapOrHeapScanOp::BitmapOrHeapScanOp(
     : engine_(engine), dbname_(dbname), tablename_(tablename), branches_(branches) {}
 
 bool BitmapOrHeapScanOp::open() {
-    auto& lockManager = engine_->getLockManager();
-    lockManager.setResourceNamespace(dbname_);
-    if (!lockManager.lockShared(tablename_)) {
+    if (!engine_->lockDataRelation(dbname_, tablename_)) {
         throw DbError("55P03", "could not obtain lock on relation \"" +
             tablename_ + "\"");
     }

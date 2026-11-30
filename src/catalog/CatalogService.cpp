@@ -1,3 +1,5 @@
+#include "catalog/DatumMetadataFactory.h"
+#include "expression/CompoundValueOps.h"
 #include "catalog/SystemAttributeDeclaration.h"
 #include "catalog/BuiltinTypeProperties.h"
 #include "catalog/SystemCatalogCollation.h"
@@ -18,6 +20,9 @@
 #include "catalog/PgCollationCatalog.h"
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgRolesCatalog.h"
+#include "catalog/PgPublicationTables.h"
+#include "common/SqlArrayText.h"
+#include "replication/LogicalDecoder.h"
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/description_catalog.h"
 #include "catalog/ExplicitIndexAttributes.h"
@@ -492,6 +497,7 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     const bool initializedSequenceCatalog=sequence_catalog::bootstrapRelation(*catalog,publishedSequenceCatalog);
     const bool initializedStatisticsView=analyzed_statistics::bootstrapView(*catalog);
     const bool initializedRoles=roles_catalog::bootstrap(*catalog);
+    const bool initializedPublicationTables = publication_tables::bootstrap(*catalog);
     const bool publishedSystemAttributes=system_attributes::published(directory);
     const bool initializedSystemAttributes=catalog->bootstrapSystemAttributes(publishedSystemAttributes);
     (void)catalog->bootstrapSystemCatalogCollations(true);
@@ -543,7 +549,7 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
         }
     }
     migrateLegacyPublicDottedSequences(engine, database, *catalog);
-    if((initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
+    if((initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
         throw DbError("58030","could not publish initialized system view identities");
     if (!publishedExplicitIndexAttributes && index_file::writeAtomicallyNoReplace(
             explicitIndexAttributesMarker, explicitIndexAttributesVersion) != index_file::WriteResult::OK)
@@ -1779,28 +1785,30 @@ std::optional<std::string> definition(const StorageEngine& engine, const std::st
 
 } // namespace foreign_key_catalog
 
-namespace roles_catalog {
+namespace {
 
-QueryRowDescriptor descriptor(const CatalogManager::MetadataSnapshot& catalog) {
-    const auto view = std::find_if(catalog.relations.begin(), catalog.relations.end(), [](const auto& row) {
+template<size_t N>
+QueryRowDescriptor systemViewDescriptor(const CatalogManager::MetadataSnapshot& catalog,
+        const std::string& name, const std::array<system_catalog::Field, N>& fields) {
+    const auto view = std::find_if(catalog.relations.begin(), catalog.relations.end(), [&](const auto& row) {
         return row.relnamespace == 11 && row.relname == name;
     });
     if (view == catalog.relations.end() || view->relkind != 'v' || view->relnatts != static_cast<int16_t>(fields.size()))
-        throw DbError("XX001", "missing pg_roles view declaration");
+        throw DbError("XX001", "missing " + name + " view declaration");
     const auto rowType = std::find_if(catalog.types.begin(), catalog.types.end(), [&](const auto& type) {
         return type.oid == view->reltype && type.typrelid == view->oid && type.typnamespace == 11 &&
             type.typname == name && type.typtype == 'c';
     });
-    if (rowType == catalog.types.end()) throw DbError("XX001", "invalid pg_roles row type");
+    if (rowType == catalog.types.end()) throw DbError("XX001", "invalid " + name + " row type");
     const auto arrayType = std::find_if(catalog.types.begin(), catalog.types.end(), [&](const auto& type) {
         return type.oid == rowType->typarray && type.typelem == rowType->oid && type.typnamespace == 11;
     });
-    if (arrayType == catalog.types.end()) throw DbError("XX001", "invalid pg_roles array type");
-    std::array<const PgAttributeRow*, fields.size()> attrs{};
+    if (arrayType == catalog.types.end()) throw DbError("XX001", "invalid " + name + " array type");
+    std::array<const PgAttributeRow*, N> attrs{};
     for (const auto& attr : catalog.attributes) {
         if (attr.attrelid != view->oid || attr.attnum <= 0) continue;
         const size_t index = attr.attnum - 1;
-        if (index >= attrs.size() || attrs[index]) throw DbError("XX001", "conflicting pg_roles field identity");
+        if (index >= attrs.size() || attrs[index]) throw DbError("XX001", "conflicting " + name + " field identity");
         attrs[index] = &attr;
     }
     std::vector<std::string> names;
@@ -1809,26 +1817,29 @@ QueryRowDescriptor descriptor(const CatalogManager::MetadataSnapshot& catalog) {
         const auto* attr = attrs[i];
         if (!attr || attr->attname != field.name || attr->atttypid != field.type || attr->attlen != field.size ||
             attr->attnotnull || attr->attisdropped || attr->atttypmod != -1)
-            throw DbError("XX001", "conflicting pg_roles field declaration");
+            throw DbError("XX001", "conflicting " + name + " field declaration");
         names.emplace_back(field.name);
     }
     auto result = system_catalog::ownedDescriptor(fields, names);
     for (auto& column : result) {
         column.physicalRelationOid = view->oid;
         if (column.typeOid == 1009) column.type = "text[]";
+        if (column.typeOid == 1003) column.type = "name[]";
     }
     return result;
 }
 
-bool bootstrap(CatalogManager& catalog) {
+template<size_t N>
+bool bootstrapSystemView(CatalogManager& catalog, const std::string& name,
+                         const std::array<system_catalog::Field, N>& fields) {
     const auto space = catalog.getNamespace(11);
-    if (!space || space->nspname != "pg_catalog") throw DbError("XX001", "missing pg_roles namespace");
+    if (!space || space->nspname != "pg_catalog") throw DbError("XX001", "missing " + name + " namespace");
     if (catalog.getClassByName(name, space->oid)) {
-        (void)descriptor(catalog.metadataSnapshot(false));
+        (void)systemViewDescriptor(catalog.metadataSnapshot(false), name, fields);
         return false;
     }
-    if (catalog.getTypeByName(name, space->oid) || catalog.getTypeByName("_pg_roles", space->oid))
-        throw DbError("XX001", "pg_roles type identity conflicts with a stored type");
+    if (catalog.getTypeByName(name, space->oid) || catalog.getTypeByName("_" + name, space->oid))
+        throw DbError("XX001", "" + name + " type identity conflicts with a stored type");
     PgClassRow view;
     view.oid = catalog.allocateOid();
     view.relname = name;
@@ -1850,7 +1861,7 @@ bool bootstrap(CatalogManager& catalog) {
     row.typarray = catalog.allocateOid();
     PgTypeRow array = row;
     array.oid = row.typarray;
-    array.typname = "_pg_roles";
+    array.typname = "_" + name;
     array.typtype = 'b';
     array.typcategory = 'A';
     array.typrelid = INVALID_OID;
@@ -1861,7 +1872,7 @@ bool bootstrap(CatalogManager& catalog) {
         const auto& field = fields[i];
         const auto type = catalog.getType(field.type);
         if (!type || type->typnamespace != space->oid || type->typlen != field.size)
-            throw DbError("XX001", "missing pg_roles field type");
+            throw DbError("XX001", "missing " + name + " field type");
         PgAttributeRow attr;
         attr.attrelid = view.oid;
         attr.attnum = i + 1;
@@ -1876,10 +1887,34 @@ bool bootstrap(CatalogManager& catalog) {
     }
     if (catalog.createClass(view) != view.oid || catalog.createType(row) != row.oid ||
         catalog.createType(array) != array.oid || !catalog.replaceAttributes(view.oid, attrs))
-        throw DbError("XX001", "could not initialize pg_roles view");
+        throw DbError("XX001", "could not initialize " + name + " view");
     catalog.addDepend({PgClassOid_Type, row.oid, 0, PgClassOid_Class, view.oid, 0, 'i'});
     catalog.addDepend({PgClassOid_Type, array.oid, 0, PgClassOid_Type, row.oid, 0, 'i'});
     return true;
+}
+
+} // namespace
+
+namespace publication_tables {
+
+QueryRowDescriptor descriptor(const CatalogManager::MetadataSnapshot& catalog) {
+    return systemViewDescriptor(catalog, name, fields);
+}
+
+bool bootstrap(CatalogManager& catalog) {
+    return bootstrapSystemView(catalog, name, fields);
+}
+
+} // namespace publication_tables
+
+namespace roles_catalog {
+
+QueryRowDescriptor descriptor(const CatalogManager::MetadataSnapshot& catalog) {
+    return systemViewDescriptor(catalog, name, fields);
+}
+
+bool bootstrap(CatalogManager& catalog) {
+    return bootstrapSystemView(catalog, name, fields);
 }
 
 std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, bool readExpiry, std::optional<Oid> roleOid) {
@@ -2037,6 +2072,133 @@ std::vector<ExprValue> readPartitionAncestors(const StorageEngine& engine,
         if (!parent) throw DbError("XX001", "partition has no stored parent");
         current = parent;
     }
+}
+
+
+std::vector<std::vector<ExprValue>> publication_tables::rows(
+        StorageEngine& engine, const std::string& database) {
+    const auto ownership = engine.catalogReadOwnership(database);
+    if (!ownership.mayReadCurrentFiles)
+        throw DbError("55P03", "publication membership read conflicts with an active database writer");
+    std::vector<Publication> publications;
+    std::string error;
+    if (!PublicationCatalog(engine).list(database, publications, error))
+        throw DbError("58030", "cannot read publications: " + error);
+    std::set<std::string> requested;
+    bool allTables = false;
+    for (const auto& pub : publications) {
+        allTables = allTables || pub.publishAllTables;
+        requested.insert(pub.tables.begin(), pub.tables.end());
+    }
+    if (!allTables && requested.empty()) return {};
+
+    const auto catalog = engine.catalogService().metadataSnapshot(database, false);
+    std::unordered_map<Oid, std::string> namespaces;
+    for (const auto& space : catalog.namespaces) namespaces.emplace(space.oid, space.nspname);
+    std::set<std::string> publicNames;
+    for (const auto& relation : catalog.relations) {
+        const auto space = namespaces.find(relation.relnamespace);
+        if (space != namespaces.end() && space->second == "public") publicNames.insert(relation.relname);
+    }
+
+    struct Table {
+        const PgClassRow* relation;
+        const std::string* schema;
+        TableSchema definition;
+        std::vector<const Table*> children;
+    };
+    std::map<std::string, Table> tables;
+    for (const auto& relation : catalog.relations) {
+        if ((relation.relkind != 'r' && relation.relkind != 'p') || relation.relpersistence != 'p') continue;
+        const auto space = namespaces.find(relation.relnamespace);
+        if (space == namespaces.end()) throw DbError("XX001", "publication table has no namespace");
+        const auto& schema = space->second;
+        if (schema == "pg_catalog" || schema == "information_schema" || schema == "pg_toast") continue;
+        std::string physical = schema == "public" ? relation.relname : schema + "__" + relation.relname;
+        if (!allTables && !relation.relispartition && !requested.count(physical) &&
+            !(schema == "public" && requested.count("public__" + physical))) continue;
+        auto definition = engine.readPersistedSchemaForCatalog(database, physical);
+        if (!definition && schema == "public") {
+            const auto legacy = "public__" + relation.relname;
+            if (!publicNames.count(legacy)) {
+                definition = engine.readPersistedSchemaForCatalog(database, legacy);
+                if (definition) physical = legacy;
+            }
+        }
+        if (!definition) throw DbError("XX001", "publication table has no stored definition: " + physical);
+        if (definition->isTemporary || definition->isUnlogged) continue;
+        if (!tables.emplace(physical, Table{&relation, &schema, std::move(*definition), {}}).second)
+            throw DbError("XX001", "ambiguous publication table storage name: " + physical);
+    }
+    const auto addChild = [&](Table& parent, const std::string& name) {
+        if (name.empty()) return;
+        const auto found = tables.find(name);
+        if (found != tables.end() && found->second.relation->relispartition)
+            parent.children.push_back(&found->second);
+    };
+    for (auto& entry : tables) {
+        auto& parent = entry.second;
+        const auto& def = parent.definition;
+        for (const auto& bound : def.rangePartitions) addChild(parent, bound.first);
+        for (const auto& bound : def.listPartitions) addChild(parent, bound.first);
+        addChild(parent, def.defaultPartitionName);
+        if (def.partitionType == TableSchema::PartitionType::Hash) {
+            for (const auto& child : tables)
+                if (child.second.relation->relispartition && namesPartition(def, child.first))
+                    parent.children.push_back(&child.second);
+        }
+    }
+
+    std::unordered_map<Oid, std::map<int16_t, std::string>> attributes;
+    for (const auto& field : catalog.attributes) {
+        if (field.attnum > 0 && !field.attisdropped && !field.attgenerated)
+            attributes[field.attrelid].emplace(field.attnum, field.attname);
+    }
+    DatumMetadataFactory types(catalog);
+    const auto namesType = types.type(1003);
+    if (!namesType || !namesType->arrayElement || namesType->arrayElement->actualOid != 19)
+        throw DbError("XX001", "invalid publication column name array type");
+    std::unordered_map<Oid, ExprValue> columnLists;
+    const auto columnsFor = [&](Oid relation) -> const ExprValue& {
+        auto [entry, inserted] = columnLists.try_emplace(relation, "name[]", "", true);
+        const auto fields = attributes.find(relation);
+        if (inserted && fields != attributes.end()) {
+            std::vector<ExprValue> elements;
+            elements.reserve(fields->second.size());
+            for (const auto& field : fields->second) elements.emplace_back("name", field.second);
+            std::vector<DatumArrayDimension> dimensions{{static_cast<int32_t>(elements.size()), 1}};
+            auto& names = entry->second;
+            names = ExprValue("name[]", compound_value_detail::render(elements, dimensions));
+            compound_value_detail::attach(names, std::move(elements), std::move(dimensions), namesType);
+        }
+        return entry->second;
+    };
+    std::vector<std::vector<ExprValue>> result;
+    for (const auto& pub : publications) {
+        checkForQueryInterrupt();
+        std::vector<const Table*> pending;
+        if (pub.publishAllTables) {
+            for (const auto& entry : tables) pending.push_back(&entry.second);
+        } else {
+            for (const auto& member : pub.tables) {
+                const auto found = tables.find(member);
+                if (found != tables.end()) pending.push_back(&found->second);
+            }
+        }
+        std::set<Oid> visited;
+        while (!pending.empty()) {
+            const auto& table = *pending.back();
+            pending.pop_back();
+            if (!visited.insert(table.relation->oid).second) continue;
+            if (table.definition.partitionType != TableSchema::PartitionType::None) {
+                pending.insert(pending.end(), table.children.begin(), table.children.end());
+                continue;
+            }
+            result.push_back({ExprValue("name",pub.name), ExprValue("name",*table.schema),
+                ExprValue("name",table.relation->relname), columnsFor(table.relation->oid), ExprValue("text","",true)});
+        }
+    }
+    return result;
 }
 
 } // namespace dbms

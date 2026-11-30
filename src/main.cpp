@@ -14,6 +14,7 @@
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
+#include "catalog/PgPublicationTables.h"
 #include "catalog/PgDefaultCatalog.h"
 #include "expression/ArrayDatumInput.h"
 #include "expression/StoredRegtypeValue.h"
@@ -3377,6 +3378,8 @@ static bool handleCommitPrepared(const string& sql, Session& s) {
         throw dbms::DbError("42704", "prepared transaction does not exist");
     } else if (res == DBStatus::PREPARED_TRANSACTION_BUSY) {
         throw dbms::DbError("55000", "prepared transaction is busy");
+    } else if (res == DBStatus::IO_ERROR) {
+        throw dbms::DbError("58030", "could not read or persist data for COMMIT PREPARED");
     } else {
         cout << "COMMIT PREPARED failed" << endl;
         return true;
@@ -3445,6 +3448,8 @@ static bool handleRollbackPrepared(const string& sql, Session& s) {
         throw dbms::DbError("42704", "prepared transaction does not exist");
     } else if (res == DBStatus::PREPARED_TRANSACTION_BUSY) {
         throw dbms::DbError("55000", "prepared transaction is busy");
+    } else if (res == DBStatus::IO_ERROR) {
+        throw dbms::DbError("58030", "could not read or persist data for ROLLBACK PREPARED");
     } else {
         cout << "ROLLBACK PREPARED failed" << endl;
         return true;
@@ -4280,67 +4285,90 @@ static bool handleCommentOn(const string& sql, Session& s, const string& rawSql)
 
 static bool handleLockTable(const string& sql, Session& s) {
     if (!checkDB(s)) return true;
-    const auto tokens = tokenize(trim(sql.substr(4)));
-    size_t pos = 0;
-    if (pos < tokens.size() && tokens[pos] == "table") ++pos;
-    const auto syntaxError = []() -> void {
+    using Mode = dbms::LockManager::LockMode;
+    const auto tokens = dbms::SQLParser::tokenize(sql);
+    size_t pos = 1;
+    const auto syntaxError = [] {
         throw dbms::DbError("42601", "invalid LOCK TABLE syntax");
     };
-    if (pos == tokens.size()) syntaxError();
-    const string requestedName = tokens[pos++];
-    bool canonical = false;
-    bool noWait = false;
-    auto mode = dbms::LockManager::LockMode::Exclusive;
-    if (pos == tokens.size() || tokens[pos] == "nowait") {
-        // The SQL default is ACCESS EXCLUSIVE, optionally followed by NOWAIT.
-        canonical = true;
-        if (pos < tokens.size()) {
-            noWait = true;
-            ++pos;
-        }
-    } else {
-        if (tokens[pos++] != "in") syntaxError();
-        if (pos < tokens.size() && tokens[pos] == "access") {
-            canonical = true;
-            ++pos;
-        }
-        if (pos == tokens.size()) syntaxError();
-        if (tokens[pos] == "share") {
-            mode = dbms::LockManager::LockMode::Shared;
-        } else if (tokens[pos] == "exclusive") {
-            mode = dbms::LockManager::LockMode::Exclusive;
-        } else {
-            syntaxError();
-        }
+    const auto take = [&](const string& word) {
+        if (pos >= tokens.size() || toLower(tokens[pos]) != word) return false;
         ++pos;
-        if (pos == tokens.size() || tokens[pos++] != "mode") syntaxError();
-        if (pos < tokens.size() && tokens[pos] == "nowait") {
-            noWait = true;
-            ++pos;
+        return true;
+    };
+    const auto identifier = [&](bool qualified) {
+        if (pos >= tokens.size()) syntaxError();
+        const auto& token = tokens[pos++];
+        if (token.size() >= 3 && token.front() == '"' && token.back() == '"') return token;
+        if (token.empty()) syntaxError();
+        const unsigned char first = token.front();
+        if (!(std::isalpha(first) || first == '_' || first >= 0x80) ||
+            (!qualified && !dbms::SQLParser::isColumnIdentifierKeyword(toLower(token))) ||
+            !std::all_of(token.begin() + 1, token.end(), [](unsigned char ch) {
+                return std::isalnum(ch) || ch == '_' || ch == '$' || ch >= 0x80;
+            })) syntaxError();
+        return token;
+    };
+    struct Target { string name; bool only; };
+    vector<Target> targets;
+    take("table");
+    do {
+        const bool only = take("only");
+        string name = identifier(false);
+        if (take(".")) name += "." + identifier(true);
+        if (take("*") && only) syntaxError();
+        targets.push_back({std::move(name), only});
+    } while (take(","));
+    Mode mode = Mode::Exclusive;
+    bool legacy = false;
+    string spelling = "access exclusive";
+    if (take("in")) {
+        spelling.clear();
+        while (pos < tokens.size() && toLower(tokens[pos]) != "mode") {
+            if (!spelling.empty()) spelling.push_back(' ');
+            spelling += toLower(tokens[pos++]);
         }
+        if (!take("mode")) syntaxError();
+        static const std::map<string, Mode> modes{
+            {"access share", Mode::Shared}, {"row share", Mode::RowShare},
+            {"row exclusive", Mode::IntentExclusive}, {"share update exclusive", Mode::ShareUpdateExclusive},
+            {"share", Mode::SqlShare}, {"share row exclusive", Mode::ShareRowExclusive},
+            {"exclusive", Mode::SqlExclusive}, {"access exclusive", Mode::Exclusive}
+        };
+        const auto entry = modes.find(spelling);
+        if (entry == modes.end()) syntaxError();
+        mode = entry->second;
+        legacy = dbms::isExtendedCompatMode(s.compatibilityMode) &&
+                 (spelling == "share" || spelling == "exclusive");
+        if (legacy) mode = spelling == "share" ? Mode::Shared : Mode::Exclusive;
     }
+    const bool noWait = take("nowait");
+    take(";");
     if (pos != tokens.size()) syntaxError();
-    if (canonical && !g_engine.inTransaction()) {
+    if (!legacy && !g_engine.inTransaction())
         throw dbms::DbError("25P01", "LOCK TABLE can only be used in transaction blocks");
-    }
 
-    const string tableName = resolveTableName(s, requestedName);
-    if (!g_engine.tableExists(s.currentDB, tableName)) {
-        throw dbms::DbError("42P01", "relation \"" + requestedName + "\" does not exist");
-    }
     auto& locks = g_engine.getLockManager();
-    if (!locks.lockTable(tableName, mode, noWait)) {
-        if (!noWait && locks.lastTableLockWasDeadlock()) {
-            throw dbms::DbError("40P01", "deadlock detected while locking relation \"" +
-                requestedName + "\"");
+    const auto lock = [&](const string& table, const string& spelling) {
+        if (!locks.lockTable(table, mode, noWait)) {
+            if (!noWait && locks.lastTableLockWasDeadlock())
+                throw dbms::DbError("40P01", "deadlock detected while locking relation \"" + spelling + "\"");
+            throw dbms::DbError("55P03", "could not obtain lock on relation \"" + spelling + "\"");
         }
-        throw dbms::DbError("55P03", "could not obtain lock on relation \"" +
-            requestedName + "\"");
+        if (!g_engine.tableExists(s.currentDB, table))
+            throw dbms::DbError("42P01", "relation \"" + spelling + "\" does not exist");
+    };
+    for (const auto& target : targets) {
+        const auto physical = resolveTableName(s, target.name, true);
+        if (!g_engine.tableExists(s.currentDB, physical))
+            throw dbms::DbError("42P01", "relation \"" + target.name + "\" does not exist");
+        lock(physical, target.name);
+        if (!target.only) {
+            for (const auto& child : dbms::inheritedTableDescendants(g_engine, s.currentDB, physical))
+                lock(child, child);
+        }
     }
-    cout << "Table " << tableName << " locked in "
-         << (canonical ? "access " : "")
-         << (mode == dbms::LockManager::LockMode::Shared ? "share" : "exclusive")
-         << " mode" << endl;
+    cout << "Table " << targets.front().name << " locked in " << spelling << " mode" << endl;
     return false;
 }
 
@@ -18513,7 +18541,7 @@ public:
             throw dbms::DbError(dbms::sqlstateForDBStatus(status), "could not acquire database transaction ownership");
         std::sort(names.begin(), names.end());
         names.erase(std::unique(names.begin(), names.end()), names.end());
-        resources_ = std::move(names);
+        resources_ = names;
         // A slash cannot occur in a stored SQL relation name. The lock
         // manager encodes the complete resource when creating its lock file.
         for (auto& resource : resources_) resource.insert(0, "/publication/");
@@ -18523,7 +18551,20 @@ public:
                 throw dbms::DbError(locks_.lastTableLockWasDeadlock() ? "40P01" : "55P03",
                                     "could not obtain publication lock");
         }
+        dbms::PublicationCatalog::instance().bindLegacyMembers(database, names);
         retain_ = g_engine.inTransaction();
+    }
+
+    void acquireMembers(vector<string> tables) {
+        std::sort(tables.begin(), tables.end());
+        tables.erase(std::unique(tables.begin(), tables.end()), tables.end());
+        for (auto& table : tables) {
+            resources_.push_back(std::move(table));
+            if (!locks_.lockTable(resources_.back(), dbms::LockManager::LockMode::ShareUpdateExclusive))
+                throw dbms::DbError(locks_.lastTableLockWasDeadlock() ? "40P01" : "55P03",
+                                    "could not obtain lock on publication member");
+            ++acquired_;
+        }
     }
 
     ~PublicationEditLocks() {
@@ -18538,7 +18579,7 @@ private:
 };
 
 static vector<string> resolvePublicationTables(Session& session, const vector<string>& names,
-                                               bool checkEligibility) {
+                                               bool checkEligibility, std::map<string, uint32_t>& identities) {
     vector<string> tables;
     if (names.empty()) return tables;
     tables.reserve(names.size());
@@ -18587,9 +18628,28 @@ static vector<string> resolvePublicationTables(Session& session, const vector<st
             if (ordinary && !g_engine.tableExists(session.currentDB, physical))
                 throw dbms::DbError("42P01", "relation \"" + spelling + "\" does not exist");
         }
-        if (seen.insert(physical).second) tables.push_back(std::move(physical));
+        if (seen.insert(physical).second) {
+            identities[physical] = relation->oid;
+            tables.push_back(std::move(physical));
+        }
     }
     return tables;
+}
+
+// Recheck the names after locking. A concurrent rename may have changed
+// which physical table a search-path or qualified name selects while waiting.
+static vector<string> lockPublicationTables(Session& session, PublicationEditLocks& locks,
+        const vector<string>& names, bool checkEligibility, std::map<string, uint32_t>& identities,
+        const vector<string>& previous = {}) {
+    auto resolved = resolvePublicationTables(session, names, checkEligibility, identities);
+    auto members = resolved;
+    members.insert(members.end(), previous.begin(), previous.end());
+    locks.acquireMembers(std::move(members));
+    std::map<string, uint32_t> lockedIdentities;
+    if (resolvePublicationTables(session, names, checkEligibility, lockedIdentities) != resolved ||
+        lockedIdentities != identities)
+        throw dbms::DbError("40001", "publication table changed while waiting for a lock");
+    return resolved;
 }
 
 static bool handleCreatePublication(const string& sql, Session& s) {
@@ -18695,7 +18755,7 @@ static bool handleCreatePublication(const string& sql, Session& s) {
             return true;
         }
     }
-    pub.tables = resolvePublicationTables(s, pub.tables, true);
+    pub.tables = lockPublicationTables(s, locks, pub.tables, true, pub.tableOids);
     string error;
     if (!dbms::PublicationCatalog::instance().create(s.currentDB, pub, error)) {
         cout << "ERROR: " << error << endl;
@@ -18880,9 +18940,13 @@ static bool handleAlterPublication(const string& sql, Session& s) {
              << endl;
         return true;
     }
-    const auto tables = resolvePublicationTables(s, names, operation != MembershipAction::Drop);
+    std::map<string, uint32_t> identities;
+    const vector<string> noPreviousMembers;
+    const auto tables = lockPublicationTables(s, locks, names, operation != MembershipAction::Drop, identities,
+        operation == MembershipAction::Set ? publication->tables : noPreviousMembers);
     if (operation == MembershipAction::Set) {
         publication->tables.clear();
+        publication->tableOids.clear();
     }
     for (const auto& table : tables) {
         auto member = find(
@@ -18893,9 +18957,11 @@ static bool handleAlterPublication(const string& sql, Session& s) {
                      << " is not part of publication " << name << endl;
                 return true;
             }
+            publication->tableOids.erase(table);
             publication->tables.erase(member);
         } else if (member == publication->tables.end()) {
             publication->tables.push_back(table);
+            publication->tableOids[table] = identities.at(table);
         } else if (operation == MembershipAction::Add) {
             cout << "ERROR: table " << table
                  << " is already part of publication " << name << endl;
@@ -21887,6 +21953,8 @@ class PreparedWithDmlRuntime {
                     catalogFilter(dbms::foreign_key_catalog::ownerAttribute),
                     catalogFilter(dbms::foreign_key_catalog::referencedAttribute),
                     catalogFilter(dbms::foreign_key_catalog::oidAttribute)));
+            } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::publication_tables::name) {
+                virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::publication_tables::rows(g_engine, session_.currentDB));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::roles_catalog::name) {
                 virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::roles_catalog::rows(g_engine, range.readsRoleExpiry,
                     dbms::catalogOidLiteralFilter(range, true, dbms::roles_catalog::oidAttributeNumber)));
@@ -25003,7 +25071,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             return handleCommentOn(sql, s, effectiveRawSql);
 
         case dbms::SqlCommand::Lock:
-            return handleLockTable(sql, s);
+            return handleLockTable(effectiveRawSql, s);
 
         case dbms::SqlCommand::Analyze:
             return handleAnalyze(sql, s);
@@ -41145,7 +41213,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                                 const auto display = g_engine.query(queryDb, source, group,
                                     physicalSelectCols, {}, forUpdate, noWait, skipLocked,
                                     s.timezoneOffsetMinutes, {}, &cells, &nulls, &rowIds,
-                                    {}, nullptr, &actualRoles);
+                                    {}, nullptr, &actualRoles, {}, rowLock);
                                 if (display.size() != cells.size() || cells.size() != nulls.size() ||
                                     cells.size() != rowIds.size() ||
                                     (!cells.empty() && actualRoles != sourceRoles))
@@ -41242,8 +41310,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                     condTokens.push_back(")");
                     for (auto& t : condTokens) t = modifyLogic(t, true);
                     auto groups = breakDownConditions(condTokens);
-                    if (tbl.partitionType != dbms::TableSchema::PartitionType::None &&
-                        !groups.empty()) {
+                    if ((tbl.partitionType != dbms::TableSchema::PartitionType::None ||
+                         (lockingRows && groups.size() > 1)) && !groups.empty()) {
                         answers = g_engine.query(
                             queryDb, tname, groups.front(), selectCols,
                             structuredPlainOrderSpecs, forUpdate, noWait, skipLocked,
@@ -41267,7 +41335,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                                 forUpdate, noWait, skipLocked,
                                 s.timezoneOffsetMinutes, distinctOnCols,
                                 &branchRows, &branchNulls, &branchRowIds, {}, nullptr,
-                                &branchRoles);
+                                &branchRoles, {}, rowLock);
                             if (plainStoredOutputRoles.empty())
                                 plainStoredOutputRoles = std::move(branchRoles);
                             else if (branchRoles != plainStoredOutputRoles)
@@ -41300,7 +41368,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                                 structuredPlainOrderSpecs,
                                 forUpdate, noWait, skipLocked,
                                 s.timezoneOffsetMinutes, distinctOnCols,
-                                nullptr, nullptr, &globallyOrderedRowIds);
+                                nullptr, nullptr, &globallyOrderedRowIds, {}, nullptr, nullptr, {}, rowLock);
                             map<int64_t, size_t> globalRank;
                             for (size_t i = 0;
                                  i < globallyOrderedRowIds.size(); ++i) {
@@ -41347,7 +41415,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                             auto part = g_engine.query(
                                 queryDb, tname, g, selectCols, structuredPlainOrderSpecs,
                                 forUpdate, noWait, skipLocked,
-                                s.timezoneOffsetMinutes, distinctOnCols);
+                                s.timezoneOffsetMinutes, distinctOnCols,
+                                nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, rowLock);
                             for (const auto& row : part) {
                                 if (seen.insert(row).second)
                                     answers.push_back(row);
@@ -41378,7 +41447,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                                     queryDb, childName, conditions, childSelectCols,
                                     orderBySpecs, forUpdate, noWait, skipLocked,
                                     s.timezoneOffsetMinutes, distinctOnCols,
-                                    &childCells, &childNulls, &childRowIds, {}, nullptr, &childRoles);
+                                    &childCells, &childNulls, &childRowIds, {}, nullptr, &childRoles, {}, rowLock);
                                 if (childAnswers.size() != childCells.size() ||
                                     childCells.size() != childNulls.size() ||
                                     childCells.size() != childRowIds.size())
@@ -41395,7 +41464,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                             if (condTokens.empty()) {
                                 if (structuredPlainRows) appendStructuredChild({});
                                 else {
-                                    auto childRows = g_engine.query(queryDb, childName, {}, childSelectCols, orderBySpecs, forUpdate, noWait, skipLocked, s.timezoneOffsetMinutes, distinctOnCols);
+                                    auto childRows = g_engine.query(queryDb, childName, {}, childSelectCols, orderBySpecs, forUpdate, noWait, skipLocked, s.timezoneOffsetMinutes, distinctOnCols,
+                                nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, rowLock);
                                     for (const auto& row : childRows) answers.push_back(row);
                                 }
                             } else {
@@ -41419,7 +41489,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                                         appendStructuredChild(g);
                                         continue;
                                     }
-                                    auto part = g_engine.query(queryDb, childName, g, childSelectCols, orderBySpecs, forUpdate, noWait, skipLocked, s.timezoneOffsetMinutes, distinctOnCols);
+                                    auto part = g_engine.query(queryDb, childName, g, childSelectCols, orderBySpecs, forUpdate, noWait, skipLocked, s.timezoneOffsetMinutes, distinctOnCols,
+                                nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, rowLock);
                                     for (const auto& row : part) {
                                         if (childSeen.insert(row).second) answers.push_back(row);
                                     }

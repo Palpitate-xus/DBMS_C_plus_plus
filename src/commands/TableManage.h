@@ -1192,6 +1192,11 @@ public:
 
     // Transaction operations
     bool inTransaction() const { return transactionContext().inTransaction; }
+    PublicationEdits* activePublicationEdits(const std::string& database) {
+        auto& tx = transactionContext();
+        return tx.inTransaction && tx.txnDB == database ? &tx.publicationEdits : nullptr;
+    }
+    PublicationDecision publicationDecision(const std::string& database, uint64_t xid) const;
     const std::string& transactionDatabase() const { return transactionContext().txnDB; }
     struct CatalogReadOwnership {
         bool mayReadCurrentFiles = false;
@@ -1927,6 +1932,13 @@ public:
                               const std::string& partitionName);
 
     // Lock manager access
+    bool lockDataRelation(const std::string& database, const std::string& table,
+                          LockManager::LockMode mode = LockManager::LockMode::Shared) const {
+        const auto& context = transactionContext();
+        lockManager_.setResourceNamespace(database);
+        return lockManager_.lockDataTable(table, mode, context.inTransaction && context.txnDB == database);
+    }
+
     LockManager& getLockManager() { return lockManager_; }
     const LockManager& getLockManager() const { return lockManager_; }
 
@@ -2924,6 +2936,8 @@ private:
         // that this reserved xid has never been used by a persistent change.
         std::optional<Lsn> transactionWalStart;
         bool commitPublicationRequired = false;
+        PublicationEdits publicationEdits;
+        bool publicationJournalAttempted = false;
         bool snapshotImported = false;
         bool snapshotAcquired = false;
         // Like PostgreSQL's FirstSnapshotSet: once used, a user subabort
@@ -2959,6 +2973,7 @@ private:
             size_t txnLogSize = 0;
             size_t ddlUndoSize = 0;
             size_t logicalChangeSize = 0;
+            size_t publicationEditSize = 0;
             // SET CONSTRAINTS IMMEDIATE can drain events that predate this
             // savepoint. Keep the common path O(1), but lazily snapshot the
             // prefix if a later mode switch is about to remove those events.

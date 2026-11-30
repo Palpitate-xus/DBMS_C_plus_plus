@@ -31,6 +31,7 @@
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
+#include "catalog/PgPublicationTables.h"
 #include "common/DataDirectory.h"
 #include "common/DirectoryReader.h"
 #include "storage/VariableRow.h"
@@ -24421,6 +24422,8 @@ DBStatus StorageEngine::dropTable(const std::string& dbname,
     noteTemporaryRelationAccess(dbname, tablename);
     if (!lockManager_.lockMetadata(tablename)) return DBStatus::LOCK_CONFLICT;
     ResourceUnlockGuard tableLockGuard(lockManager_, tablename);
+    if (currentSession())
+        PublicationCatalog(*this).bindLegacyMembers(dbname, {}, tablename);
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     auto& context = transactionContext();
     const auto pending = context.deferredChecks.find(context.currentTxnId);
@@ -24604,7 +24607,7 @@ DBStatus StorageEngine::dropTable(const std::string& dbname,
         return DBStatus::IO_ERROR;
     }
     std::string publicationError;
-    if (!PublicationCatalog::instance().removeTable(
+    if (!PublicationCatalog(*this).removeTable(
             dbname, tablename, publicationError)) {
         for (const auto& file : authorizationFiles) {
             if (file.changed) {
@@ -24778,7 +24781,7 @@ DBStatus StorageEngine::truncateTable(const std::string& dbname,
     // trustworthy logical-capture decision.
     try {
         if (!table.isUnlogged)
-            (void)PublicationCatalog::instance().publishes(
+            (void)PublicationCatalog(*this).publishes(
                 dbname, tablename, LogicalChange::Op::Truncate);
     } catch (const DbError& error) {
         if (error.sqlState() != "58030") throw;
@@ -24874,7 +24877,7 @@ void StorageEngine::bufferLogicalTruncate(const std::string& dbname,
         getTableSchema(dbname, tablename).isUnlogged) {
         return;
     }
-    if (!PublicationCatalog::instance().publishes(
+    if (!PublicationCatalog(*this).publishes(
             dbname, tablename, LogicalChange::Op::Truncate)) {
         return;
     }
@@ -26564,6 +26567,8 @@ DBStatus StorageEngine::alterTableRenameTable(const std::string& dbname,
     ResourceUnlockGuard firstLockGuard(lockManager_, firstLock);
     if (!lockManager_.lockMetadata(secondLock)) return DBStatus::LOCK_CONFLICT;
     ResourceUnlockGuard secondLockGuard(lockManager_, secondLock);
+    if (currentSession())
+        PublicationCatalog(*this).bindLegacyMembers(dbname, {}, oldName);
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
 
     const auto relationRoot = relationDirectory;
@@ -27037,7 +27042,7 @@ DBStatus StorageEngine::alterTableRenameTable(const std::string& dbname,
     }
 
     std::string publicationError;
-    if (!PublicationCatalog::instance().renameTable(
+    if (!PublicationCatalog(*this).renameTable(
             dbname, oldName, newName, publicationError)) {
         if (inheritanceChanged) {
             index_file::writeAtomically(
@@ -27303,7 +27308,7 @@ DBStatus StorageEngine::alterTableSetLogged(const std::string& dbname,
     if (!logged) {
         std::vector<Publication> publications;
         std::string publicationError;
-        if (!PublicationCatalog::instance().list(
+        if (!PublicationCatalog(*this).list(
                 dbname, publications, publicationError)) {
             lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
@@ -33271,7 +33276,7 @@ DBStatus StorageEngine::insertInternal(
     // different pages (and readers) proceed in parallel. Physical page state
     // is guarded by the per-page exclusive locks below plus the allocator /
     // FSM / VM internal mutexes, mirroring how UPDATE already sequences.
-    if (!replacement && !lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
+    if (!replacement && !lockDataRelation(dbname, tablename, LockManager::LockMode::IntentExclusive)) return DBStatus::LOCK_CONFLICT;
 
     // Partition UPDATE already owns the intent lock and read view.
     bool holdsInsertRelationLock = !replacement;
@@ -33328,7 +33333,7 @@ DBStatus StorageEngine::insertInternal(
     }
     bool captureLogicalInsert = false;
     try {
-        captureLogicalInsert = !replacement && !changedGeneration && !tbl.isUnlogged && PublicationCatalog::instance().publishes(
+        captureLogicalInsert = !replacement && !changedGeneration && !tbl.isUnlogged && PublicationCatalog(*this).publishes(
             dbname, tablename, LogicalChange::Op::Insert);
     } catch (const DbError& error) {
         if (error.sqlState() != "58030") throw;
@@ -33637,7 +33642,7 @@ DBStatus StorageEngine::insertInternal(
                 if (!lockManager_.rowLockExclusive(tablename, candidate->rid))
                     return lockManager_.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
                 if (canReleaseInsertRelation) {
-                    if (!lockManager_.lockIntentExclusive(tablename))
+                    if (!lockDataRelation(dbname, tablename, LockManager::LockMode::IntentExclusive))
                         return lockManager_.lastTableLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
                     holdsInsertRelationLock = true;
                 }
@@ -35526,7 +35531,7 @@ DBStatus StorageEngine::insertInternal(
                 // Embedded non-transactional callers still need the local
                 // heap/index compensation path. It expects the table intent
                 // lock that was released before running AFTER triggers.
-                if (!lockManager_.lockIntentExclusive(tablename)) {
+                if (!lockDataRelation(dbname, tablename, LockManager::LockMode::IntentExclusive)) {
                     return DBStatus::LOCK_CONFLICT;
                 }
                 return abortIndexUpdate();
@@ -37565,7 +37570,7 @@ DBStatus StorageEngine::lockMergeTargets(const std::string& dbname, const std::s
     const auto& transaction = transactionContext();
     if (!transaction.inTransaction || transaction.txnDB != dbname || transaction.readOnly)
         return DBStatus::INVALID_VALUE;
-    if (!lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
+    if (!lockDataRelation(dbname, tablename, LockManager::LockMode::IntentExclusive)) return DBStatus::LOCK_CONFLICT;
     ResourceUnlockGuard relationLock(lockManager_, tablename);
     const auto table = getTableSchema(dbname, tablename);
     if (!relationId || table.physicalRelationId != relationId ||
@@ -38119,7 +38124,7 @@ DBStatus StorageEngine::removeInternal(
         return DBStatus::INVALID_VALUE;
     }
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
-    if (!lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
+    if (!lockDataRelation(dbname, tablename, LockManager::LockMode::IntentExclusive)) return DBStatus::LOCK_CONFLICT;
 
     TableSchema tbl = getTableSchema(dbname, tablename);
     if (mutationCallbacks && mutationCallbacks->mergeLocks) {
@@ -38131,7 +38136,7 @@ DBStatus StorageEngine::removeInternal(
     }
     bool captureLogicalDelete = false;
     try {
-        captureLogicalDelete = !tbl.isUnlogged && PublicationCatalog::instance().publishes(
+        captureLogicalDelete = !tbl.isUnlogged && PublicationCatalog(*this).publishes(
             dbname, tablename, LogicalChange::Op::Delete);
     } catch (const DbError& error) {
         if (error.sqlState() != "58030") throw;
@@ -38330,7 +38335,7 @@ DBStatus StorageEngine::removeInternal(
                 std::sort(sortedTables.begin(), sortedTables.end());
                 std::vector<std::string> acquiredTables;
                 for (const auto& tableName : sortedTables) {
-                    if (!lockManager_.lockIntentExclusive(tableName)) {
+                    if (!lockDataRelation(dbname, tableName, LockManager::LockMode::IntentExclusive)) {
                         for (const auto& acquired : acquiredTables) {
                             lockManager_.unlock(acquired);
                         }
@@ -39535,7 +39540,7 @@ DBStatus StorageEngine::updateInternal(
     TableSchema tbl = getTableSchema(dbname, tablename);
     std::optional<ResourceUnlockGuard> partitionLock;
     if (tbl.partitionType != TableSchema::PartitionType::None) {
-        if (!lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
+        if (!lockDataRelation(dbname, tablename, LockManager::LockMode::IntentExclusive)) return DBStatus::LOCK_CONFLICT;
         partitionLock.emplace(lockManager_, tablename);
         auto lockedTable = getTableSchema(dbname, tablename);
         if (lockedTable.physicalRelationId != tbl.physicalRelationId ||
@@ -39545,7 +39550,7 @@ DBStatus StorageEngine::updateInternal(
     }
     bool captureLogicalUpdate = false;
     try {
-        captureLogicalUpdate = !tbl.isUnlogged && PublicationCatalog::instance().publishes(
+        captureLogicalUpdate = !tbl.isUnlogged && PublicationCatalog(*this).publishes(
             dbname, tablename, LogicalChange::Op::Update);
     } catch (const DbError& error) {
         if (error.sqlState() != "58030") throw;
@@ -39885,7 +39890,7 @@ DBStatus StorageEngine::updateInternal(
         return status;
     }
 
-    if (!lockManager_.lockIntentExclusive(tablename)) return DBStatus::LOCK_CONFLICT;
+    if (!lockDataRelation(dbname, tablename, LockManager::LockMode::IntentExclusive)) return DBStatus::LOCK_CONFLICT;
     holdsUpdateTableLock = true;
     if (mutationCallbacks && mutationCallbacks->mergeLocks) {
         const auto lockedTable = getTableSchema(dbname, tablename);
@@ -41461,7 +41466,7 @@ DBStatus StorageEngine::updateInternal(
                     referencingTables.begin(), referencingTables.end());
                 std::sort(sortedTables.begin(), sortedTables.end());
                 for (const auto& tableName : sortedTables) {
-                    if (!lockManager_.lockIntentExclusive(tableName)) {
+                    if (!lockDataRelation(dbname, tableName, LockManager::LockMode::IntentExclusive)) {
                         for (const auto& acquired : acquiredTables) {
                             lockManager_.unlock(acquired);
                         }
@@ -43377,24 +43382,10 @@ std::vector<std::string> StorageEngine::query(
             return result;
         }
     }
-    if (transactionContext().inTransaction) {
-        if (forUpdate) {
-            if (!lockManager_.lockIntentExclusive(tablename)) {
-                throw DbError("55P03", "could not obtain lock on relation \"" +
-                    tablename + "\"");
-            }
-        } else {
-            if (!lockManager_.lockIntentShared(tablename)) {
-                throw DbError("55P03", "could not obtain lock on relation \"" +
-                    tablename + "\"");
-            }
-        }
-    } else {
-        if (!lockManager_.lockShared(tablename)) {
-            throw DbError("55P03", "could not obtain lock on relation \"" +
-                tablename + "\"");
-        }
-    }
+    const auto tableMode = forUpdate || rowLock.shared
+        ? LockManager::LockMode::RowShare : LockManager::LockMode::Shared;
+    if (!lockDataRelation(dbname, tablename, tableMode))
+        throw DbError("55P03", "could not obtain lock on relation \"" + tablename + "\"");
     ResourceUnlockGuard tableLockGuard(lockManager_, tablename);
     if (!tableExists(dbname, tablename)) {
         return result;
@@ -44907,6 +44898,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             else if (requested.name == "pg_type" || requested.name == inheritance_catalog::name ||
                      requested.name == access_method_catalog::name || requested.name == collation_catalog::name ||
                      requested.name == foreign_key_catalog::name || requested.name == roles_catalog::name ||
+                     requested.name == publication_tables::name ||
                      requested.name == index_catalog::name || requested.name == description_catalog::name)
                 schemas = effectiveRelationSearchPath(session);
             else {
@@ -44928,8 +44920,9 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 if (schema == "pg_temp" && session) schema = sessionTempSchemaName(*session);
                 QueryRelationMetadata description{schema, requested.name, {}, {}};
                 if (schema == "pg_catalog") {
-                    if (requested.name == roles_catalog::name) {
-                        description.columns = roles_catalog::descriptor(catalog);
+                    if (requested.name == roles_catalog::name || requested.name == publication_tables::name) {
+                        description.columns = requested.name == roles_catalog::name
+                            ? roles_catalog::descriptor(catalog) : publication_tables::descriptor(catalog);
                         for (auto& column : description.columns)
                             column.typeMetadata = metadata.datumType(column.type, column.typeOid);
                         return description;
@@ -46686,9 +46679,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         const std::string& whereSql = subquery.predicate;
         auto& innerLocks = engine->getLockManager();
         innerLocks.setResourceNamespace(dbname);
-        const bool innerLocked = engine->inTransaction()
-            ? innerLocks.lockIntentShared(innerTbl)
-            : innerLocks.lockShared(innerTbl);
+        const bool innerLocked = engine->lockDataRelation(dbname, innerTbl);
         if (!innerLocked) {
             throw DbError("55P03", "could not lock EXISTS subquery relation");
         }
@@ -49395,9 +49386,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         if (!whereSql.empty() || !subAlias.empty() || !virtualCatalog) {
             auto& innerLocks = engine->getLockManager();
             innerLocks.setResourceNamespace(dbname);
-            const bool innerLocked = engine->inTransaction()
-                ? innerLocks.lockIntentShared(subTname)
-                : innerLocks.lockShared(subTname);
+            const bool innerLocked = engine->lockDataRelation(dbname, subTname);
             if (!innerLocked) {
                 throw DbError("55P03", "could not lock scalar subquery relation");
             }
@@ -50338,7 +50327,7 @@ std::vector<std::string> StorageEngine::queryExpr(
         transactionContext().querySnapshotUsed = true;
     }
     if (!tableExists(dbname, tablename)) return result;
-    if (!lockManager_.lockShared(tablename)) return result;
+    if (!lockDataRelation(dbname, tablename)) return result;
     ResourceUnlockGuard tableLockGuard(lockManager_, tablename);
 
     TableSchema tbl = getTableSchema(dbname, tablename);
@@ -51158,7 +51147,7 @@ std::vector<std::string> StorageEngine::aggregate(
     const std::vector<AggItem>& items) {
     std::vector<std::string> result;
     if (!tableExists(dbname, tablename)) return result;
-    if (!lockManager_.lockShared(tablename)) return result;
+    if (!lockDataRelation(dbname, tablename)) return result;
 
     TableSchema tbl = getTableSchema(dbname, tablename);
     PageAllocator* pa = getPageAllocator(dbname, tablename);
@@ -51804,7 +51793,7 @@ std::vector<std::string> StorageEngine::groupAggregate(
     const std::vector<std::string>& havingConds) {
     std::vector<std::string> result;
     if (!tableExists(dbname, tablename)) return result;
-    if (!lockManager_.lockShared(tablename)) return result;
+    if (!lockDataRelation(dbname, tablename)) return result;
 
     TableSchema tbl = getTableSchema(dbname, tablename);
 
@@ -52424,7 +52413,7 @@ std::vector<std::string> StorageEngine::groupAggregateSets(
     const std::vector<std::string>& havingConds) {
     std::vector<std::string> result;
     if (!tableExists(dbname, tablename)) return result;
-    if (!lockManager_.lockShared(tablename)) return result;
+    if (!lockDataRelation(dbname, tablename)) return result;
 
     TableSchema tbl = getTableSchema(dbname, tablename);
 
@@ -53562,14 +53551,14 @@ std::vector<std::string> StorageEngine::join(
 
     // Lock both tables in alphabetical order to avoid deadlock
     if (leftTable < rightTable) {
-        if (!lockManager_.lockShared(leftTable)) return result;
-        if (!lockManager_.lockShared(rightTable)) {
+        if (!lockDataRelation(dbname, leftTable)) return result;
+        if (!lockDataRelation(dbname, rightTable)) {
             lockManager_.unlock(leftTable);
             return result;
         }
     } else {
-        if (!lockManager_.lockShared(rightTable)) return result;
-        if (!lockManager_.lockShared(leftTable)) {
+        if (!lockDataRelation(dbname, rightTable)) return result;
+        if (!lockDataRelation(dbname, leftTable)) {
             lockManager_.unlock(rightTable);
             return result;
         }
@@ -53876,14 +53865,14 @@ std::vector<std::string> StorageEngine::leftJoin(
     if (!tableExists(dbname, leftTable) || !tableExists(dbname, rightTable)) return result;
 
     if (leftTable < rightTable) {
-        if (!lockManager_.lockShared(leftTable)) return result;
-        if (!lockManager_.lockShared(rightTable)) {
+        if (!lockDataRelation(dbname, leftTable)) return result;
+        if (!lockDataRelation(dbname, rightTable)) {
             lockManager_.unlock(leftTable);
             return result;
         }
     } else {
-        if (!lockManager_.lockShared(rightTable)) return result;
-        if (!lockManager_.lockShared(leftTable)) {
+        if (!lockDataRelation(dbname, rightTable)) return result;
+        if (!lockDataRelation(dbname, leftTable)) {
             lockManager_.unlock(rightTable);
             return result;
         }
@@ -54193,14 +54182,14 @@ std::vector<std::string> StorageEngine::rightJoin(
     if (!tableExists(dbname, leftTable) || !tableExists(dbname, rightTable)) return result;
 
     if (leftTable < rightTable) {
-        if (!lockManager_.lockShared(leftTable)) return result;
-        if (!lockManager_.lockShared(rightTable)) {
+        if (!lockDataRelation(dbname, leftTable)) return result;
+        if (!lockDataRelation(dbname, rightTable)) {
             lockManager_.unlock(leftTable);
             return result;
         }
     } else {
-        if (!lockManager_.lockShared(rightTable)) return result;
-        if (!lockManager_.lockShared(leftTable)) {
+        if (!lockDataRelation(dbname, rightTable)) return result;
+        if (!lockDataRelation(dbname, leftTable)) {
             lockManager_.unlock(rightTable);
             return result;
         }
@@ -54495,14 +54484,14 @@ std::vector<std::string> StorageEngine::crossJoin(
     if (!tableExists(dbname, leftTable) || !tableExists(dbname, rightTable)) return result;
 
     if (leftTable < rightTable) {
-        if (!lockManager_.lockShared(leftTable)) return result;
-        if (!lockManager_.lockShared(rightTable)) {
+        if (!lockDataRelation(dbname, leftTable)) return result;
+        if (!lockDataRelation(dbname, rightTable)) {
             lockManager_.unlock(leftTable);
             return result;
         }
     } else {
-        if (!lockManager_.lockShared(rightTable)) return result;
-        if (!lockManager_.lockShared(leftTable)) {
+        if (!lockDataRelation(dbname, rightTable)) return result;
+        if (!lockDataRelation(dbname, leftTable)) {
             lockManager_.unlock(rightTable);
             return result;
         }
@@ -55487,7 +55476,8 @@ bool StorageEngine::rebuildIndexesAfterRecovery(
 // ========================================================================
 
 struct PreparedTransactionRecord {
-    static constexpr int CURRENT_FORMAT = 6;
+    static constexpr int CURRENT_FORMAT = 7;
+    std::optional<uint32_t> publicationChecksum;
     static constexpr int MINIMUM_FORMAT = 2;
     int format = 0;
     uint64_t txnId = 0;
@@ -55611,28 +55601,6 @@ static void publishLogicalChanges(
         batch.changes.push_back(std::move(change));
     }
     ReplicationManager::instance().publishLogicalBatch(database, batch);
-}
-
-static const char* preparedLockModeName(LockManager::LockMode mode) {
-    switch (mode) {
-        case LockManager::LockMode::Shared: return "shared";
-        case LockManager::LockMode::Exclusive: return "exclusive";
-        case LockManager::LockMode::IntentShared: return "IS";
-        case LockManager::LockMode::IntentExclusive: return "IX";
-        case LockManager::LockMode::Metadata: return "MDL";
-    }
-    return nullptr;
-}
-
-static bool parsePreparedLockMode(const std::string& value,
-                                  LockManager::LockMode& mode) {
-    if (value == "shared") mode = LockManager::LockMode::Shared;
-    else if (value == "exclusive") mode = LockManager::LockMode::Exclusive;
-    else if (value == "IS") mode = LockManager::LockMode::IntentShared;
-    else if (value == "IX") mode = LockManager::LockMode::IntentExclusive;
-    else if (value == "MDL") mode = LockManager::LockMode::Metadata;
-    else return false;
-    return true;
 }
 
 static bool validPhysicalBackupSource(
@@ -62450,6 +62418,8 @@ DBStatus StorageEngine::beginTransaction(const std::string& dbname, bool ddlSnap
     context.transactionWalOwner.reset();
     context.transactionWalStart.reset();
     context.commitPublicationRequired = false;
+    context.publicationEdits.clear();
+    context.publicationJournalAttempted = false;
     bool deferOwnership = context.deferDatabaseBeginRequested && !ddlSnapshot;
     if (Session* session = currentSession()) {
         if (!session->tempTablesCreatedInTransaction.empty()) deferOwnership = false;
@@ -63220,6 +63190,15 @@ DBStatus StorageEngine::commitTransaction() {
         for (const auto& action : session->tempTableOnCommit)
             terminalTempAction = terminalTempAction || action.second != "preserve";
     }
+    if (!committingContext.publicationEdits.empty() || committingContext.publicationJournalAttempted) {
+        committingContext.publicationJournalAttempted = true;
+        committingContext.commitPublicationRequired = true;
+        if (!PublicationCatalog(*this).stage(committingDb, committingTxnId, committingContext.publicationEdits)) {
+            releaseCommitHeapPageLocks();
+            (void)rollbackTransaction();
+            return DBStatus::IO_ERROR;
+        }
+    }
     const bool noEffects = committingContext.transactionWalOwner.get() == wal &&
         committingContext.transactionWalStart.has_value() &&
         *committingContext.transactionWalStart == wal->currentWriteLsn() &&
@@ -63237,7 +63216,7 @@ DBStatus StorageEngine::commitTransaction() {
     const Lsn commitLsn = noEffects ? INVALID_LSN : walXactCommit(committingDb, committingTxnId);
     if (!noEffects && (commitLsn == INVALID_LSN || !wal->XLogFlush(commitLsn))) {
         releaseCommitHeapPageLocks();
-        if (committingContext.truncateUndo || committingContext.hasScopedMetadataUndo) {
+        if (committingContext.truncateUndo || committingContext.hasScopedMetadataUndo || committingContext.publicationJournalAttempted) {
             // A failed append or sync can leave a readable COMMIT record.
             // Keep the before-image and prevent a contradictory live undo.
             committingContext.scopedDdlCommitUncertain = true;
@@ -63374,7 +63353,11 @@ DBStatus StorageEngine::commitTransaction() {
     transactionContext().specializedIndexTables.clear();
     // Logical decoding: rollback discards buffered changes — subscribers
     // never see uncommitted work.
+    if (committingContext.publicationJournalAttempted)
+        (void)PublicationCatalog(*this).compact(committingDb);
     transactionContext().txnLogicalChanges.clear();
+    transactionContext().publicationEdits.clear();
+    transactionContext().publicationJournalAttempted = false;
     transactionContext().ddlUndoActions.clear();
     transactionContext().transactionBackupDirty = false;
     transactionContext().restoreBackupBeforeRowUndo = false;
@@ -64586,6 +64569,8 @@ DBStatus StorageEngine::rollbackTransaction() {
     // Logical decoding: rollback discards buffered changes — subscribers
     // never see uncommitted work.
     transactionContext().txnLogicalChanges.clear();
+    transactionContext().publicationEdits.clear();
+    transactionContext().publicationJournalAttempted = false;
     transactionContext().snapshotImported = false;
     transactionContext().snapshotAcquired = false;
     transactionContext().querySnapshotUsed = false;
@@ -64940,6 +64925,13 @@ static bool readPreparedRecord(const std::filesystem::path& path,
                     value > static_cast<int>(IsolationLevel::SERIALIZABLE)) return false;
                 record.isolation = static_cast<IsolationLevel>(value);
                 hasIsolation = true;
+            } else if (line.rfind("PUBLICATION_CHECKSUM ", 0) == 0) {
+                const std::string value = line.substr(21);
+                if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) return false;
+                size_t count = 0;
+                const auto crc = std::stoull(value,&count);
+                if (record.publicationChecksum || count != value.size() || crc > UINT32_MAX) return false;
+                record.publicationChecksum = static_cast<uint32_t>(crc);
             } else if (line.rfind("READONLY ", 0) == 0) {
                 const std::string value = line.substr(9);
                 if (value != "0" && value != "1") return false;
@@ -64952,13 +64944,14 @@ static bool readPreparedRecord(const std::filesystem::path& path,
                 std::string encodedTable;
                 if (kind == "TABLE") {
                     if (!(lockLine >> mode >> encodedTable) ||
-                        !parsePreparedLockMode(mode, lock.mode) ||
+                        !LockManager::parseModeName(mode, lock.mode) ||
                         !preparedHexDecode(encodedTable, lock.table)) return false;
                     lock.kind = LockManager::PreparedLockInfo::Kind::Table;
                 } else if (kind == "ROW") {
                     std::string rid;
                     if (!(lockLine >> mode >> encodedTable >> rid) ||
-                        !parsePreparedLockMode(mode, lock.mode) ||
+                        !LockManager::parseModeName(mode, lock.mode) ||
+                        (lock.mode != LockManager::LockMode::Shared && lock.mode != LockManager::LockMode::Exclusive) ||
                         !preparedHexDecode(encodedTable, lock.table)) return false;
                     size_t consumed = 0;
                     lock.rid = std::stoll(rid, &consumed);
@@ -64967,7 +64960,8 @@ static bool readPreparedRecord(const std::filesystem::path& path,
                 } else if (kind == "PAGE") {
                     std::string pageId;
                     if (!(lockLine >> mode >> encodedTable >> pageId) ||
-                        !parsePreparedLockMode(mode, lock.mode) ||
+                        !LockManager::parseModeName(mode, lock.mode) ||
+                        (lock.mode != LockManager::LockMode::Shared && lock.mode != LockManager::LockMode::Exclusive) ||
                         !preparedHexDecode(encodedTable, lock.table)) return false;
                     size_t consumed = 0;
                     const auto parsed = std::stoull(pageId, &consumed);
@@ -65088,7 +65082,8 @@ static bool readPreparedRecord(const std::filesystem::path& path,
         }
     }
     if (!input.eof()) return false;
-    return hasFormat && hasTxnId && hasDbname && hasIsolation && record.txnId != 0 &&
+    return (record.format >= 7) == record.publicationChecksum.has_value() &&
+           hasFormat && hasTxnId && hasDbname && hasIsolation && record.txnId != 0 &&
            !record.dbname.empty() && record.dbname.find('\n') == std::string::npos &&
            record.dbname.find('\r') == std::string::npos &&
            record.dbname.find('/') == std::string::npos &&
@@ -65104,7 +65099,7 @@ enum class PreparedTerminalState {
 };
 
 static std::optional<PreparedTerminalState> preparedDecisionFromWalTail(
-    const WALManager& wal, uint64_t xid) {
+    const WALManager& wal, uint64_t xid, Lsn decisionEnd = std::numeric_limits<Lsn>::max()) {
     const Lsn end = wal.currentWriteLsn();
     const auto timeline = wal.timelineId();
     const auto last = wal.lastRecordPosition();
@@ -65117,7 +65112,7 @@ static std::optional<PreparedTerminalState> preparedDecisionFromWalTail(
         const auto record = wal.ReadRecord(current);
         if (!record || record->header.xl_tot_len != next - current)
             return std::nullopt;
-        if (record->rmid() == RM_XACT_ID && record->header.xl_xid == xid) {
+        if (next <= decisionEnd && record->rmid() == RM_XACT_ID && record->header.xl_xid == xid) {
             const auto kind = record->info();
             if (kind == XLOG_XACT_PREPARE || kind == XLOG_XACT_COMMIT || kind == XLOG_XACT_ABORT) {
                 uint64_t recordedXid = 0;
@@ -65189,6 +65184,49 @@ static PreparedTerminalState preparedTerminalState(
         lsn += record->header.xl_tot_len;
     }
     return result;
+}
+
+PublicationDecision StorageEngine::publicationDecision(const std::string& db, uint64_t xid) const {
+    if (auto* clog = getCommitLog(db)) {
+        const auto state = clog->getStatus(xid);
+        if (state == CommitLog::Status::Committed) return PublicationDecision::Commit;
+        if (state == CommitLog::Status::Aborted) return PublicationDecision::Abort;
+    }
+    // A COMMIT being assembled in memory is not yet a durable decision.
+    auto* wal = getWAL(db);
+    if (!wal) return PublicationDecision::Error;
+    const Lsn end = wal->currentFlushLsn();
+    if (this == &::g_engine && !dataDirectory().empty()) {
+        // A durable PREPARE bounds this xid's terminal records. Unflushed
+        // records can be traversed to locate it, but cannot decide visibility.
+        if (const auto result = preparedDecisionFromWalTail(*wal, xid, end)) {
+            switch (*result) {
+                case PreparedTerminalState::Committed: return PublicationDecision::Commit;
+                case PreparedTerminalState::Aborted: return PublicationDecision::Abort;
+                case PreparedTerminalState::InDoubt: return PublicationDecision::Pending;
+                case PreparedTerminalState::Corrupt: return PublicationDecision::Error;
+            }
+        }
+    }
+    for (Lsn at = wal->earliestAvailableLsn(); at < end;) {
+        std::optional<XLogRecord> record;
+        if (!readWalRecord(*wal, at, record)) return PublicationDecision::Error;
+        // The final bytes of a switched segment can consist entirely of
+        // durable padding. The scanner advances at to the next segment.
+        if (at >= end) break;
+        if (!record) return PublicationDecision::Error;
+        const auto length = record->header.xl_tot_len;
+        if (!length || length > end - at) break;
+        if (record->rmid() == RM_XACT_ID &&
+            (record->info() == XLOG_XACT_COMMIT || record->info() == XLOG_XACT_ABORT)) {
+            uint64_t owner = 0;
+            if (!decodeXactWalRecord(*record, owner)) return PublicationDecision::Error;
+            if (owner == xid) return record->info() == XLOG_XACT_COMMIT ?
+                PublicationDecision::Commit : PublicationDecision::Abort;
+        }
+        at += length;
+    }
+    return PublicationDecision::Pending;
 }
 
 DBStatus StorageEngine::prepareTransaction(const std::string& xid) {
@@ -65299,7 +65337,7 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
     std::ostringstream prepared;
 
     // Transaction metadata
-    prepared << "PREPARED_FORMAT " << PreparedTransactionRecord::CURRENT_FORMAT << "\n";
+    prepared << "PREPARED_FORMAT " << (preparingContext.publicationEdits.empty() ? 6 : PreparedTransactionRecord::CURRENT_FORMAT) << "\n";
     prepared << "TXN_ID " << transactionContext().currentTxnId << "\n";
     prepared << "DBNAME " << preparedHexEncode(transactionContext().txnDB) << "\n";
     prepared << "ISOLATION " << static_cast<int>(transactionContext().txnIsolationLevel) << "\n";
@@ -65311,7 +65349,7 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
     std::vector<LockManager::PreparedLockInfo> locks;
     if (!lockManager_.getPreparedLockInfos(locks)) return DBStatus::CORRUPTED_DATA;
     for (const auto& lock : locks) {
-        const char* mode = preparedLockModeName(lock.mode);
+        const char* mode = LockManager::modeName(lock.mode);
         if (!mode || lock.dbname != transactionContext().txnDB || lock.table.empty()) {
             return DBStatus::CORRUPTED_DATA;
         }
@@ -65362,6 +65400,16 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
                  << preparedHexEncode(change.oldRow) << " "
                  << preparedHexEncode(change.newRow) << "\n";
     }
+    if (!preparingContext.publicationEdits.empty() || preparingContext.publicationJournalAttempted) {
+        preparingContext.publicationJournalAttempted = true;
+        if (!PublicationCatalog(*this).stage(preparingContext.txnDB, preparingContext.currentTxnId,
+                                                 preparingContext.publicationEdits)) return DBStatus::IO_ERROR;
+    }
+    if (!preparingContext.publicationEdits.empty()) {
+        auto crc = PublicationCatalog(*this).journalFingerprint(preparingContext.txnDB, preparingContext.currentTxnId);
+        if (!crc) return DBStatus::IO_ERROR;
+        prepared << "PUBLICATION_CHECKSUM " << *crc << "\n";
+    }
     if (!writePreparedFileAtomically(pfile, prepared.str())) {
         return DBStatus::IO_ERROR;
     }
@@ -65386,6 +65434,8 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
     // Clear transaction state but KEEP locks (2PC semantics)
     transactionContext().txnLog.clear();
     transactionContext().txnLogicalChanges.clear();
+    transactionContext().publicationEdits.clear();
+    transactionContext().publicationJournalAttempted = false;
     transactionContext().specializedIndexTables.clear();
     transactionContext().snapshotImported = false;
     transactionContext().snapshotAcquired = false;
@@ -65517,6 +65567,8 @@ DBStatus StorageEngine::commitPreparedRecord(const std::filesystem::path& pfile,
                                               const PreparedTransactionRecord& record) {
     const uint64_t savedTxnId = record.txnId;
     const std::string& savedDB = record.dbname;
+    if (record.publicationChecksum && PublicationCatalog(*this).journalFingerprint(savedDB,savedTxnId) != record.publicationChecksum)
+        return DBStatus::IO_ERROR;
 
     std::set<std::string> specializedTables;
     std::map<std::string, size_t> committedChanges;
@@ -65634,6 +65686,8 @@ DBStatus StorageEngine::commitPreparedRecord(const std::filesystem::path& pfile,
         }
     }
 
+    if (record.publicationChecksum) (void)PublicationCatalog(*this).compact(savedDB);
+
     // Normal commit logic
     TxnIdGenerator::instance().notifyCommit(savedTxnId);
     {
@@ -65729,6 +65783,7 @@ DBStatus StorageEngine::rollbackPreparedRecord(const std::filesystem::path& pfil
 
     DBStatus res = rollbackTransaction();
     if (res != DBStatus::OK) return res;
+    if (record.publicationChecksum) (void)PublicationCatalog(*this).compact(savedDB);
     lockManager_.releasePreparedLocks(savedTxnId);
     if (!removePreparedFileDurably(pfile)) {
         std::cerr << "[2PC] aborted with prepared metadata retained for recovery: "
@@ -65823,6 +65878,7 @@ DBStatus StorageEngine::createSavepoint(
         context.txnLog.size(),
         context.ddlUndoActions.size(),
         context.txnLogicalChanges.size(),
+        context.publicationEdits.size(),
         deferredCheckSize,
         std::nullopt,
         context.constraintMode,
@@ -65872,7 +65928,8 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
         ddlSpIdx > context.ddlUndoActions.size() ||
         (!target.deferredCheckSnapshot.has_value() &&
          target.deferredCheckSize > currentDeferredCheckSize) ||
-        logicalChangeSpIdx > context.txnLogicalChanges.size()) {
+        logicalChangeSpIdx > context.txnLogicalChanges.size() ||
+        target.publicationEditSize > context.publicationEdits.size()) {
         return DBStatus::INVALID_VALUE;
     }
 
@@ -66453,6 +66510,7 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
 
     transactionContext().txnLog.resize(txnLogSpIdx);
     transactionContext().txnLogicalChanges.resize(logicalChangeSpIdx);
+    transactionContext().publicationEdits.resize(target.publicationEditSize);
     if (target.deferredCheckSnapshot.has_value()) {
         if (target.deferredCheckSnapshot->empty()) {
             transactionContext().deferredChecks.erase(

@@ -32,6 +32,7 @@
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
+#include "catalog/PgPublicationTables.h"
 #include "catalog/ExplicitIndexAttributes.h"
 #include "catalog/RelationSearchPath.h"
 #include "catalog/systables.h"
@@ -13159,7 +13160,8 @@ static void dropColumnDependentViews(
         if (view.relkind != 'v') continue;
         // These catalog views have compiled sources and no stored user query.
         if (view.relnamespace == 11 &&
-            (view.relname == "pg_stats" || view.relname == roles_catalog::name)) continue;
+            (view.relname == "pg_stats" || view.relname == roles_catalog::name ||
+             view.relname == publication_tables::name)) continue;
         auto& dependencies = graph[view.oid];
         bool hasColumnIdentity = false;
         for (const auto& dependency : catalog.findDepends(PgClassOid_Class, view.oid)) {

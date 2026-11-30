@@ -1764,8 +1764,9 @@ bool isStandaloneDiscardAllStatement(const std::string& sql) {
 // Legacy SHARE/EXCLUSIVE spellings retain their established transaction
 // behavior. The canonical ACCESS modes and omitted default mode require a
 // transaction block; their full grammar remains the utility handler's job.
-bool isStandaloneCanonicalLockTableStatement(const std::string& sql) {
+bool isStandaloneCanonicalLockTableStatement(const std::string& sql, const Session& session) {
     if (SQLParser::classify(sql) != SqlCommand::Lock) return false;
+    if (!dbms::isExtendedCompatMode(session.compatibilityMode)) return true;
     auto tokens = SQLParser::tokenize(sql);
     if (!tokens.empty() && tokens.back() == ";") tokens.pop_back();
     if (!tokens.empty() && SQLParser::toLower(tokens.back()) == "nowait") tokens.pop_back();
@@ -10037,7 +10038,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             if (!portalIt->second.executed &&
                 (isStandaloneDiscardAllStatement(portalIt->second.sql) ||
                  isStandaloneCompatibilityModeSetting(portalIt->second.sql) ||
-                 isStandaloneCanonicalLockTableStatement(portalIt->second.sql)) &&
+                 isStandaloneCanonicalLockTableStatement(portalIt->second.sql, session)) &&
                 extendedImplicitTransaction && !extendedImplicitExecuted &&
                 !transactionFailed) {
                 // Finishing the planning transaction expires all its
@@ -10141,7 +10142,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     !SQLParser::isSetTransactionStatement(portalState.sql) &&
                     !isStandaloneDiscardAllStatement(portalState.sql) &&
                     !isStandaloneCompatibilityModeSetting(portalState.sql) &&
-                    !isStandaloneCanonicalLockTableStatement(portalState.sql)) {
+                    !isStandaloneCanonicalLockTableStatement(portalState.sql, session)) {
                     QueryResult beginResult = executeForProtocol("BEGIN");
                     if (beginResult.error) {
                         protocol.sendErrorResponse(

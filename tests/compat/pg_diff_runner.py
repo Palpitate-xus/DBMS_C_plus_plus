@@ -608,6 +608,24 @@ def reconnect_ours(server, client):
     server["sock"] = sock
 
 
+def restart_ours_after_crash(server, client):
+    """Kill the test server and reconnect to the same on-disk database."""
+    old = server["process"]
+    old.kill()
+    assert old.wait(timeout=10) < 0
+    server["process"] = subprocess.Popen(old.args, cwd=server["dir"],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            reconnect_ours(server, client)
+            return
+        except ConnectionRefusedError:
+            if server["process"].poll() is not None or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--case-dir", default=os.path.join(REPO, "tests", "compat", "cases"))
