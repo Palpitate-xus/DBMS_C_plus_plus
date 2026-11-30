@@ -6,6 +6,8 @@
 
 PostgreSQL 将表的对象编号写入发布规则目录。本库先按目录中的模式和搜索路径解析表，再把解析出来的存储表名写入原有规则文件。测试覆盖同名表、改名和重新使用旧表名。发布规则的事务可见性仍待修复。[PostgreSQL 发布成员目录](https://www.postgresql.org/docs/18/catalog-pg-publication-rel.html) · [两库对照](test-report.md#publication-qualified-membership)
 
+用完整模式名一次指定 32 张表，本库 `1498718b` 两轮分别耗时 4.878 和 5.316 毫秒，PostgreSQL 18.6 耗时 0.903 和 1.292 毫秒。两边都在每次计时后核对实际成员。另在一笔等待最终确认的事务中切换同步表，PostgreSQL 在最终提交前对其他连接的写入继续使用旧规则，本库仍会提前采用新规则。[设置规则的性能对照](performance-report-2026-10-30.md#publication-storage-lookup-cost) · [预备事务的复制结果](test-report.md#publication-transaction-rollback-baseline)
+
 ## 2026-11-30 · 结束后的事务编号可以复用
 
 PostgreSQL 从有效预备事务中按编号查找，已经移除的编号返回 `42704`。本库另外处理磁盘上遗留的状态文件，用事务状态和日志确认第一次决定，随后允许重用编号。已核对提交、撤销、重试和并发争用。[PostgreSQL 预备事务编号](https://www.postgresql.org/docs/18/sql-prepare-transaction.html) · [18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/twophase.c) · [本库验证](test-report.md#prepared-terminal-name-reuse)
