@@ -24,6 +24,8 @@
 
 预备事务持有子表的读取锁时，`DROP TABLE` 单独删除子表或从父表级联删除均返回 `55P03`。回到保存点后，原来的记录仍可查询。释放锁后可以成功删除。如果文件中留有已经不存在的父表名，`DROP TABLE IF EXISTS` 不会误删仍然存在的子表。[锁与缺失表回归](../tests/drop_table_list_syntax_protocol_e2e_test.py)
 
+直接从 C++ 调用执行器时，删除仍有子表的父表会返回失败，两张表都保留。加上 `CASCADE` 后会成功删除两张表，再用原名建表也不会恢复旧的继承关系。通过 SQL 客户端执行受限删除时，仍能收到依赖错误码 `2BP01`。[C++ 回归测试](../tests/alter_inherit_test.cpp) · [SQL 客户端测试](../tests/pg_inherits_protocol_e2e_test.py)
+
 在 ext4 上，分别于级联删除尚未提交和已经提交时强制结束服务。第一次重启后，父表、子表、视图和外键都恢复，外键继续拒绝无效引用。第二次重启后，已删除的对象查不到，另一个父表和引用表的数据仍在。重新使用子表的名字建表，不会恢复旧继承关系。[性能对照](performance-report-2026-10-30.md#inherited-target-list-cost)
 
 设计测试时也核对了数据库之间的差异。PostgreSQL 对引用表解除外键并保留其记录。SQLite 在启用外键时，删除表前会隐式删除行，可能触发外键动作。DuckDB 的删除命令也提供依赖检查与级联选项。本次 SQL 的预期行数、目录和错误码来自 PostgreSQL 18.6 的实际运行。[PostgreSQL](https://www.postgresql.org/docs/18/sql-droptable.html) · [SQLite](https://www.sqlite.org/lang_droptable.html) · [DuckDB](https://duckdb.org/docs/stable/sql/statements/drop.html)

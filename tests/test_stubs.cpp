@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include "Session.h"
+#include "catalog/catalog.h"
 #include "commands/TableManage.h"
 #include "common/Config.h"
 #include "common/DbError.h"
@@ -35,11 +36,14 @@ bool execute(const std::string& sql, Session& session) {
 // Stubs for DdlExecutor.cpp helpers that live in main.cpp
 bool checkAdmin(const Session& s) { (void)s; return true; }
 bool checkDB(const Session& s) { (void)s; return s.currentDB.empty() ? false : true; }
-std::string resolveTableName(Session& s, const std::string& name) {
-    const size_t dot = name.find('.');
-    if (dot != std::string::npos && dot > 0 && dot + 1 < name.size()) {
-        const std::string schema = name.substr(0, dot);
-        const std::string table = name.substr(dot + 1);
+std::string resolveTableName(Session& s, const std::string& spelling) {
+    dbms::CatalogManager::QualifiedName qualified;
+    if (!dbms::CatalogManager::parseQualifiedName(spelling, qualified, false))
+        return spelling;
+    const auto& name = qualified.name;
+    if (!qualified.schema.empty()) {
+        const auto& schema = qualified.schema;
+        const auto& table = qualified.name;
         if ((schema == "pg_temp" || schema.rfind("pg_temp_", 0) == 0) &&
             (s.tempTables.count(table) ||
              s.transientTempTables.count(table))) {
@@ -67,7 +71,7 @@ std::string resolveTableName(Session& s, const std::string& name) {
             }
             return physical;
         }
-        return name;
+        return spelling;
     }
     if (s.tempTables.count(name) || s.transientTempTables.count(name)) {
         return tempTablePrefix(s, name);

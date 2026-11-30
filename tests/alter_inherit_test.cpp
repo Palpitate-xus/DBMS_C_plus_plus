@@ -334,19 +334,19 @@ static void test_drop_removes_inheritance_edges() {
     assert(beforeDrop->findClass(parentOid)->relhassubclass);
 
     // Reusing the child's name without INHERITS must not resurrect the old
-    // edge. Dropping the parent must likewise detach a surviving child.
+    // edge. A restricted drop preserves both tables, and CASCADE drops both.
     assert(!ddl.executeSql("CREATE TABLE child (id INT, payload INT)", s));
     assert(g_engine.getInheritedChildren(db, "parent").empty());
     assert(!ddl.executeSql("ALTER TABLE child INHERIT parent", s));
     assert(catalog().findClass(parentOid)->relhassubclass);
     assert(ddl.executeSql("DROP TABLE parent", s));
-    assert(ddl.executeSql("DROP TABLE parent CASCADE", s));
     assert(g_engine.getInheritedChildren(db, "parent") ==
            std::vector<std::string>{"child"});
     assert(g_engine.tableExists(db, "parent"));
     assert(g_engine.tableExists(db, "child"));
-    assert(!ddl.executeSql("ALTER TABLE child NO INHERIT parent", s));
-    assert(!ddl.executeSql("DROP TABLE parent", s));
+    assert(!ddl.executeSql("DROP TABLE parent CASCADE", s));
+    assert(!g_engine.tableExists(db, "parent"));
+    assert(!g_engine.tableExists(db, "child"));
     assert(!ddl.executeSql("CREATE TABLE parent (id INT)", s));
     assert(g_engine.getInheritedChildren(db, "parent").empty());
 

@@ -314,6 +314,11 @@ std::string bindDomainCheck(const std::string& db, const std::string& check,
     return rewritten;
 }
 
+bool rejectDdlCommand(const char* state, const std::string& message) {
+    std::cout << "ERROR: " << message << " (SQLSTATE " << state << ")" << std::endl;
+    return true;
+}
+
 bool rejectMalformedDdlAst() {
     std::cout << "ERROR: malformed DDL statement (SQLSTATE XX000)"
               << std::endl;
@@ -3382,7 +3387,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         return true;
                     }
                     if (inherited) {
-                        throw DbError("42P16", "cannot drop inherited column \"" + sub.name + "\"");
+                        return rejectDdlCommand("42P16", "cannot drop inherited column \"" + sub.name + "\"");
                     }
                 }
                 // Resolve column dependencies before clearing comments or
@@ -3520,7 +3525,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         return true;
                     }
                     if (inherited) {
-                        throw DbError("42P16", "cannot rename inherited column \"" + sub.name + "\"");
+                        return rejectDdlCommand("42P16", "cannot rename inherited column \"" + sub.name + "\"");
                     }
                 }
                 std::vector<ViewRenamePlan> viewRenames;
@@ -4639,7 +4644,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 if (!resolvedParent) return true;
                 const auto& parentName = *resolvedParent;
                 if (parentName == tableName && sub.action == AlterTableStmt::Action::Inherit)
-                    throw DbError("42P07", "circular inheritance not allowed");
+                    return rejectDdlCommand("42P07", "circular inheritance not allowed");
 
                 if (sub.action == AlterTableStmt::Action::Inherit) {
                     const TableSchema childSchema =
@@ -4788,7 +4793,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                     std::set<std::string> descendants{tableName};
                     InheritanceTraversal(graph).includeDescendants(tableName, descendants);
                     if (descendants.count(parentName))
-                        throw DbError("42P07", "circular inheritance not allowed");
+                        return rejectDdlCommand("42P07", "circular inheritance not allowed");
                     int32_t highest = 0;
                     for (const auto& edge : graph.edges)
                         if (edge.child == tableName) highest = std::max(highest, edge.sequence);
@@ -9008,11 +9013,11 @@ static bool dropOwnedSequencesForColumn(
 }
 
 // Keep the complete DROP group locked until the outer transaction finishes.
-static void lockDropTable(const std::string& table) {
+static bool failedToLockDropTarget(const std::string& table) {
     auto& locks = g_engine.getLockManager();
-    if (!locks.lockMetadata(table))
-        throw DbError(locks.lastTableLockWasDeadlock() ? "40P01" : "55P03",
-                      "could not obtain lock on relation \"" + table + "\"");
+    if (locks.lockMetadata(table)) return false;
+    return rejectDdlCommand(locks.lastTableLockWasDeadlock() ? "40P01" : "55P03",
+                            "could not obtain lock on relation \"" + table + "\"");
 }
 
 static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
@@ -9124,15 +9129,14 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
         return true;
     }
 
-    if (plannedTables.empty()) lockDropTable(tname);
+    if (plannedTables.empty() && failedToLockDropTarget(tname)) return true;
     const auto inheritance = inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits");
     std::vector<std::string> inheritanceParents;
     for (const auto& edge : inheritance.edges) {
         if (edge.child == tname) inheritanceParents.push_back(edge.parent);
         if (edge.parent != tname) continue;
-        throw DbError("2BP01", "cannot drop table \"" + logicalName +
-                               "\" because table \"" + edge.child + "\" inherits from it");
-
+        return rejectDdlCommand("2BP01", "cannot drop table \"" + logicalName +
+                                "\" because table \"" + edge.child + "\" inherits from it");
     }
 
     // Foreign keys live in table storage metadata and are not necessarily
@@ -9385,7 +9389,7 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
     }
     DBStatus res = g_engine.dropTable(s.currentDB, tname);
     if (res == DBStatus::LOCK_CONFLICT)
-        throw DbError("55P03", "could not obtain database metadata lock for " + tname);
+        return rejectDdlCommand("55P03", "could not obtain database metadata lock for " + tname);
     if (res != DBStatus::OK) {
         std::cout << "DROP TABLE failed" << std::endl;
         return true;
@@ -9477,8 +9481,6 @@ static void orderInheritedDrops(Session& session, bool cascade, std::vector<Drop
     if (graph.edges.empty()) return;
     if (cascade) {
         std::set<std::string> expanded;
-        for (const auto& target : targets)
-            if (target.initiallyPresent) expanded.insert(target.physical);
         InheritanceTraversal traversal(graph);
         for (const auto& target : targets)
             if (target.initiallyPresent) traversal.includeDescendants(target.physical, expanded);
@@ -9553,7 +9555,8 @@ bool DdlExecutor::executeDropTable(const DropStmt* stmt, Session& s) {
     std::set<std::string> existing;
     for (const auto& target : targets)
         if (target.initiallyPresent) existing.insert(target.physical);
-    for (const auto& physical : existing) lockDropTable(physical);
+    for (const auto& physical : existing)
+        if (failedToLockDropTarget(physical)) return true;
     // A later target failure must restore the whole list, including session
     // temporary-name and sequence state changed by an earlier successful drop.
     txn.markSnapshotDirty();
