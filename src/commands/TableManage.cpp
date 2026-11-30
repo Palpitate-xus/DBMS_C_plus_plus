@@ -63535,14 +63535,20 @@ bool StorageEngine::undoVersionedUpdate(const TxnLogEntry& entry) {
             stripRowHeader(tuple, length, tbl.formatVersion, tbl.len()) ==
                 payload;
     };
-    const auto undoPage = [&](uint32_t pageId, bool restorePrevious,
-                              bool removeCurrent) {
-        if (!lockManager_.pageLockExclusive(dbname, tablename, pageId))
-            return false;
-        HeapPageGuard guard{lockManager_, *pa, dbname, tablename, pageId};
-        char* liveBuffer = pa->fetchPage(pageId);
-        if (!liveBuffer) return false;
-        guard.pinned = true;
+    struct UndoPage {
+        uint32_t id;
+        char* live = nullptr;
+        std::vector<char> image;
+        Lsn lsn = INVALID_LSN;
+    };
+    const auto pinUndoPage = [&](HeapPageGuard& guard, UndoPage& undo) {
+        undo.live = pa->fetchPage(undo.id);
+        guard.pinned = undo.live != nullptr;
+        return guard.pinned;
+    };
+    const auto stageUndoPage = [&](UndoPage& undo, bool restorePrevious, bool removeCurrent) {
+        const uint32_t pageId = undo.id;
+        char* liveBuffer = undo.live;
         PageWrapper page(liveBuffer, pa->pageSize(), tbl.formatVersion);
         if (!page.isValid()) return false;
 
@@ -63563,9 +63569,8 @@ bool StorageEngine::undoVersionedUpdate(const TxnLogEntry& entry) {
         }
         if (!restorePrevious && !currentPresent) return true;
 
-        std::vector<char> stagedBuffer(liveBuffer, liveBuffer + pa->pageSize());
-        PageWrapper stagedPage(stagedBuffer.data(), pa->pageSize(),
-                               tbl.formatVersion);
+        undo.image.assign(liveBuffer, liveBuffer + pa->pageSize());
+        PageWrapper stagedPage(undo.image.data(), pa->pageSize(), tbl.formatVersion);
         // Restore OLD in its original slot, preserving xmin and the null bitmap.
         if (restorePrevious) {
             std::string restored = replaceRowData(
@@ -63593,32 +63598,67 @@ bool StorageEngine::undoVersionedUpdate(const TxnLogEntry& entry) {
         const Lsn beforeLsn = walPageImage(
             dbname, tablename, pageId, liveBuffer, pa->pageSize(), true);
         if (beforeLsn == INVALID_LSN) return false;
-        const Lsn afterLsn = walPageImage(
-            dbname, tablename, pageId, stagedBuffer.data(),
-            pa->pageSize(), false);
+        undo.lsn = walPageImage(dbname, tablename, pageId, undo.image.data(),
+                                 pa->pageSize(), false);
+        return undo.lsn != INVALID_LSN;
+    };
+    const auto publishUndoPage = [&](const UndoPage& undo) {
+        if (undo.lsn == INVALID_LSN) return;
+        std::memcpy(undo.live, undo.image.data(), pa->pageSize());
+        setPageLsnAndChecksum(undo.live, undo.lsn);
+        pa->markDirty(undo.id);
+        PageWrapper page(undo.live, pa->pageSize(), tbl.formatVersion);
+        const auto freePercent = page.freeSpace() * 100 / pa->pageSize();
+        getFSM(dbname, tablename)->setFreePercent(undo.id, static_cast<uint8_t>(freePercent));
+        getVM(dbname, tablename)->setAllVisible(undo.id, false);
+    };
+    const auto flushUndoPages = [&](const UndoPage& first, const UndoPage* second = nullptr) {
+        const Lsn target = second && second->lsn != INVALID_LSN ? second->lsn : first.lsn;
+        if (target == INVALID_LSN) return true;
         WALManager* wal = getWAL(dbname);
-        if (afterLsn == INVALID_LSN || !wal ||
-            !wal->XLogFlush(afterLsn)) {
-            return false;
-        }
-        std::memcpy(liveBuffer, stagedBuffer.data(), pa->pageSize());
-        setPageLsnAndChecksum(liveBuffer, afterLsn);
-        pa->markDirty(pageId);
-        const size_t freePercent =
-            stagedPage.freeSpace() * 100 / pa->pageSize();
-        getFSM(dbname, tablename)->setFreePercent(
-            pageId, static_cast<uint8_t>(freePercent));
-        getVM(dbname, tablename)->setAllVisible(pageId, false);
+        if (!wal || !wal->XLogFlush(target)) return false;
+        publishUndoPage(first);
+        if (second) publishUndoPage(*second);
         return deferHeapSync || pa->flush();
+    };
+    const auto undoPage = [&](uint32_t pageId, bool restorePrevious, bool removeCurrent) {
+        if (!lockManager_.pageLockExclusive(dbname, tablename, pageId)) return false;
+        HeapPageGuard guard{lockManager_, *pa, dbname, tablename, pageId};
+        UndoPage undo{pageId, nullptr, {}, INVALID_LSN};
+        return pinUndoPage(guard, undo) && stageUndoPage(undo, restorePrevious, removeCurrent) &&
+            flushUndoPages(undo);
+    };
+    const auto tryUndoBothPages = [&]() -> std::optional<bool> {
+        // Take both locks without waiting. Contention releases the first lock
+        // and lets the single-page path wait with no other page pinned.
+        if (!lockManager_.pageLockExclusiveNoWait(dbname, tablename, previousPageId))
+            return std::nullopt;
+        HeapPageGuard previousGuard{lockManager_, *pa, dbname, tablename, previousPageId};
+        if (!lockManager_.pageLockExclusiveNoWait(dbname, tablename, currentPageId))
+            return std::nullopt;
+        HeapPageGuard currentGuard{lockManager_, *pa, dbname, tablename, currentPageId};
+        UndoPage previous{previousPageId, nullptr, {}, INVALID_LSN};
+        UndoPage current{currentPageId, nullptr, {}, INVALID_LSN};
+        if (!pinUndoPage(previousGuard, previous) || !pinUndoPage(currentGuard, current))
+            return std::nullopt;
+        // The second record follows the first in WAL. One flush covers both
+        // private images before either live page changes.
+        return stageUndoPage(previous, true, false) && stageUndoPage(current, false, true) &&
+            flushUndoPages(previous, &current);
     };
 
     if (previousPageId == currentPageId) {
         // Record both tuple changes in one WAL page image.
         heapOk = undoPage(previousPageId, true, true);
     } else {
-        const bool previousRestored = undoPage(previousPageId, true, false);
-        const bool currentRemoved = undoPage(currentPageId, false, true);
-        heapOk = previousRestored && currentRemoved;
+        const auto paired = deferHeapSync ? tryUndoBothPages() : std::nullopt;
+        if (paired) {
+            heapOk = *paired;
+        } else {
+            const bool previousRestored = undoPage(previousPageId, true, false);
+            const bool currentRemoved = undoPage(currentPageId, false, true);
+            heapOk = previousRestored && currentRemoved;
+        }
     }
 
     const auto containsRid = [](const std::vector<int64_t>& values,
