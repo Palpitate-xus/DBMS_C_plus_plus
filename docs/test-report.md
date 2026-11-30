@@ -10,6 +10,15 @@
 
 另在保存点之前向书目表插入编号 6。清空两张表失败后回到保存点并提交，原有编号 5、新编号 6 和订单编号 9 均可查询。释放锁后可以同时清空两张表，事务撤销后，两张表的记录都恢复。相关回归还覆盖重置序列、外键级联、多表清空中断和分区恢复。[协议回归](../tests/truncate_command_tag_protocol_e2e_test.py) · [恢复测试](../tests/truncate_recovery_test.cpp) · [性能对照](performance-report-2026-10-30.md#truncate-locked-group-cost)
 
+清空两张表前，数据库要先把回滚所需的文件写到磁盘。在 ext4 上让其中一个备份文件写入失败，另一次在同一位置结束服务进程。两次都保住了两张表的数据，用有唯一索引的列查询也能找到原记录，随后重试可以清空两张表。另有存储层测试检查备份写入失败时是否残留待恢复文件，并在撤销后重新读取大字段和索引。[恢复测试](../tests/truncate_recovery_test.cpp)
+
+<a id="truncate-cascade-inheritance-baseline"></a>
+## 2026-11-30 · 级联清空可能多清一张归档表
+
+例如，订单明细表用外键引用订单表，另有一张归档表通过 `INHERITS` 继承明细表。在版本 `a861d29e` 上执行 `TRUNCATE 订单表 CASCADE`，连归档表里的记录也被清空。相同数据在 PostgreSQL 18.6 上会保留归档记录。这个区别涉及普通表继承。对照用了六张各有一条记录的表，每条命令都检查了哪些记录还在。十种写法中有八种在保留的数据、错误码或语法支持上存在差异。[PostgreSQL 的 TRUNCATE 说明](https://www.postgresql.org/docs/18/sql-truncate.html)
+
+另测一张含一行数据的物化视图。该版本执行 `TRUNCATE totals` 和 `TRUNCATE public.totals` 都报告成功，随后查询视图得到零行。回滚后这一行恢复。PostgreSQL 18.6 对这两种写法都返回 `42809`，视图数据仍然可读。普通视图和主键索引在该版本返回 `42P01`，PostgreSQL 返回 `42809`。[外键级联耗时](performance-report-2026-10-30.md#truncate-cascade-chain-cost)
+
 <a id="publication-name-writers"></a>
 ## 2026-11-30 · 两个连接同时修改一条同步规则
 

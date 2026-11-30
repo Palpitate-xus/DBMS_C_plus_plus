@@ -1,4 +1,5 @@
 #include "commands/DdlExecutor.h"
+#include "common/DbError.h"
 #include "commands/TableManage.h"
 #include "parser/parser.h"
 #include "Session.h"
@@ -73,9 +74,7 @@ int main() {
     assert(rowCount(db, "independent") == 0);
     assert(rowCount(db, "independent_two") == 0);
 
-    // A failure after an earlier target was reset must restore the complete
-    // statement. Hold the second relation's metadata lock from another
-    // backend so the first reset succeeds before the second times out.
+    // A conflict on the second relation must leave both tables intact.
     assert(!ddl.executeSql("CREATE TABLE atomic_first (id INT)", s));
     assert(!ddl.executeSql("CREATE TABLE atomic_second (id INT)", s));
     assert(g_engine.insert(db, "atomic_first", {{"id", "21"}}) ==
@@ -96,8 +95,12 @@ int main() {
     locked.get_future().wait();
     locks.setResourceNamespace(db);
     locks.setLockTimeout(50);
-    assert(ddl.executeSql(
-        "TRUNCATE TABLE atomic_first, atomic_second", s));
+    try {
+        ddl.executeSql("TRUNCATE TABLE atomic_first, atomic_second", s);
+        assert(false && "expected a table lock timeout");
+    } catch (const dbms::DbError& error) {
+        assert(error.sqlState() == "55P03");
+    }
     release.set_value();
     holder.join();
     locks.setLockTimeout(0);

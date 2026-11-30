@@ -1,3 +1,4 @@
+// test_link_flags: -Wl,--wrap=fsync
 #include "Config.h"
 #include "TableManage.h"
 #include "access/BPTree.h"
@@ -9,7 +10,10 @@
 #include "storage/WAL.h"
 #include "transaction/TxnIdGenerator.h"
 
+#include <atomic>
 #include <cassert>
+#include <cerrno>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -22,12 +26,39 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unistd.h>
 #include <vector>
 
 dbms::Config g_config;
 
 using namespace dbms;
 namespace fs = std::filesystem;
+
+namespace {
+
+std::atomic<bool> failBackupSync{false};
+
+} // namespace
+
+extern "C" int __real_fsync(int descriptor);
+extern "C" int __wrap_fsync(int descriptor) {
+    if (failBackupSync.load(std::memory_order_relaxed)) {
+        char link[64], target[4096];
+        std::snprintf(link, sizeof link, "/proc/self/fd/%d", descriptor);
+        const auto length = ::readlink(link, target, sizeof target);
+        if (length > 0 && static_cast<size_t>(length) < sizeof target) {
+            const std::string_view path(target, static_cast<size_t>(length));
+            if (path.find("/.truncate_undo/") != std::string_view::npos &&
+                path.size() >= 6 && path.substr(path.size() - 6) == "/2.bak" &&
+                failBackupSync.exchange(false, std::memory_order_relaxed)) {
+                errno = EIO;
+                return -1;
+            }
+        }
+    }
+    return __real_fsync(descriptor);
+}
 
 namespace {
 
@@ -493,6 +524,15 @@ void testStandaloneTableUndo() {
                StorageEngine::TruncateUndoResult::Unsupported);
         assert(engine.rollbackTransaction() == DBStatus::OK);
         assert(fs::remove(legacyToast));
+
+        assert(engine.beginTransaction(database, true) == DBStatus::OK);
+        failBackupSync = true;
+        assert(engine.beginStandaloneTruncateUndo(database, "items") ==
+               StorageEngine::TruncateUndoResult::Error);
+        assert(!failBackupSync && !fs::exists(pending));
+        assert(fs::is_empty(pending.parent_path()));
+        assert(engine.rollbackTransaction() == DBStatus::OK);
+        assertFreshState(engine, payload, database);
 
         assert(engine.beginTransaction(database, true) == DBStatus::OK);
         assert(engine.beginStandaloneTruncateUndo(database, "items") ==
