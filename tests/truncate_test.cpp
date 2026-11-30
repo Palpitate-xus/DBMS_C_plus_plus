@@ -37,8 +37,15 @@ int main() {
         "TRUNCATE TABLE parent, child RESTART IDENTITY CASCADE");
     assert(parsed.success);
     const auto* truncate = dynamic_cast<const dbms::TruncateStmt*>(parsed.stmt.get());
-    assert(truncate && truncate->tableNames.size() == 2);
+    assert(truncate && truncate->targets.size() == 2);
     assert(truncate->restartIdentity && truncate->cascade);
+    auto mixed = dbms::SQLParser().parse("TRUNCATE ONLY (Main.Book), archive.logs *, ONLY journal");
+    assert(mixed.success);
+    const auto* targets = dynamic_cast<const dbms::TruncateStmt*>(mixed.stmt.get());
+    assert(targets && targets->targets.size() == 3);
+    assert(targets->targets[0].tableName == "main.book" && targets->targets[0].only);
+    assert(targets->targets[1].tableName == "archive.logs" && !targets->targets[1].only);
+    assert(targets->targets[2].tableName == "journal" && targets->targets[2].only);
     assert(!dbms::SQLParser().parse("TRUNCATE TABLE parent,").success);
     assert(!dbms::SQLParser().parse(
         "TRUNCATE TABLE parent RESTART IDENTITY CONTINUE IDENTITY").success);

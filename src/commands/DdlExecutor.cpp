@@ -2244,23 +2244,30 @@ static bool synchronizeTableHierarchyFlagsInCatalog(
     }
 }
 
-// The graph owns all strings used by the traversal. Keep it alive until every
-// selected table name has been copied into the result.
-static void includeInheritanceDescendants(const inheritance_graph::Image& graph,
-                                         std::set<std::string>& tables) {
-    std::map<std::string_view, std::vector<std::string_view>> children;
-    for (const auto& edge : graph.edges) children[edge.parent].push_back(edge.child);
-    std::vector<std::string_view> pending(tables.begin(), tables.end());
-    while (!pending.empty()) {
-        const auto parent = pending.back();
-        pending.pop_back();
-        const auto found = children.find(parent);
-        if (found == children.end()) continue;
-        for (const auto child : found->second) {
-            if (tables.emplace(child).second) pending.push_back(child);
+// One command may visit a shared descendant through several roots.
+class InheritanceTraversal {
+public:
+    explicit InheritanceTraversal(const inheritance_graph::Image& graph) {
+        for (const auto& edge : graph.edges) children_[edge.parent].push_back(edge.child);
+    }
+
+    void includeDescendants(const std::string& root, std::set<std::string>& selected) {
+        std::vector<std::string_view> pending{root};
+        while (!pending.empty()) {
+            const auto parent = pending.back();
+            pending.pop_back();
+            const auto found = children_.find(parent);
+            if (found == children_.end() || !expanded_.insert(found->first).second) continue;
+            for (const auto& child : found->second) {
+                selected.insert(child);
+                pending.push_back(child);
+            }
         }
     }
-}
+private:
+    std::map<std::string, std::vector<std::string>, std::less<>> children_;
+    std::set<std::string_view> expanded_;
+};
 
 static bool updateInheritanceColumnsInCatalog(
     CatalogManager& catalog, const std::string& dbname,
@@ -4779,7 +4786,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 }
                 if (sub.action == AlterTableStmt::Action::Inherit) {
                     std::set<std::string> descendants{tableName};
-                    includeInheritanceDescendants(graph, descendants);
+                    InheritanceTraversal(graph).includeDescendants(tableName, descendants);
                     if (descendants.count(parentName))
                         throw DbError("42P07", "circular inheritance not allowed");
                     int32_t highest = 0;
@@ -5378,7 +5385,7 @@ static std::string resolveTruncateTarget(Session& session, const std::string& sp
 }
 
 bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
-    if (!stmt || stmt->tableNames.empty()) {
+    if (!stmt || stmt->targets.empty()) {
         std::cout << "SQL syntax error: TRUNCATE requires at least one table" << std::endl;
         return true;
     }
@@ -5395,15 +5402,18 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         return true;
     }
     std::set<std::string> targets;
-    for (const auto& rawName : stmt->tableNames) {
-        const std::string name = resolveTruncateTarget(s, rawName);
+    std::optional<InheritanceTraversal> inheritance;
+    for (const auto& target : stmt->targets) {
+        const auto name = resolveTruncateTarget(s, target.tableName);
         if (!targets.insert(name).second) continue;
-        if (stmt->only && g_engine.getTableSchema(s.currentDB, name).partitionType != TableSchema::PartitionType::None)
-            throw DbError("42809", "cannot truncate only a partitioned table");
-    }
-    if (!stmt->only) {
-        const auto graph = inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits");
-        includeInheritanceDescendants(graph, targets);
+        if (target.only) {
+            if (g_engine.getTableSchema(s.currentDB, name).partitionType != TableSchema::PartitionType::None)
+                throw DbError("42809", "cannot truncate only a partitioned table");
+        } else {
+            if (!inheritance)
+                inheritance.emplace(inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits"));
+            inheritance->includeDescendants(name, targets);
+        }
     }
 
     // An ordinary inheritance child does not inherit its parent's foreign keys.
@@ -8997,6 +9007,14 @@ static bool dropOwnedSequencesForColumn(
     return true;
 }
 
+// Keep the complete DROP group locked until the outer transaction finishes.
+static void lockDropTable(const std::string& table) {
+    auto& locks = g_engine.getLockManager();
+    if (!locks.lockMetadata(table))
+        throw DbError(locks.lastTableLockWasDeadlock() ? "40P01" : "55P03",
+                      "could not obtain lock on relation \"" + table + "\"");
+}
+
 static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
                                   const std::set<std::string>& plannedTables = {}) {
     if (!stmt) return rejectMalformedDdlAst();
@@ -9106,26 +9124,15 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
         return true;
     }
 
+    if (plannedTables.empty()) lockDropTable(tname);
     const auto inheritance = inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits");
     std::vector<std::string> inheritanceParents;
     for (const auto& edge : inheritance.edges) {
         if (edge.child == tname) inheritanceParents.push_back(edge.parent);
         if (edge.parent != tname) continue;
-        if (stmt->cascade) {
-            // The catalog does not yet model inheritance dependencies in a
-            // drop plan.  Never detach surviving descendants silently under
-            // a command that PostgreSQL defines as recursively destructive.
-            std::cout
-                << "ERROR: DROP TABLE CASCADE for an inheritance hierarchy "
-                   "is not supported (SQLSTATE 0A000)"
-                << std::endl;
-        } else {
-            std::cout << "ERROR: cannot drop table \"" << logicalName
-                      << "\" because table \""
-                      << edge.child
-                      << "\" inherits from it (SQLSTATE 2BP01)" << std::endl;
-        }
-        return true;
+        throw DbError("2BP01", "cannot drop table \"" + logicalName +
+                               "\" because table \"" + edge.child + "\" inherits from it");
+
     }
 
     // Foreign keys live in table storage metadata and are not necessarily
@@ -9377,6 +9384,8 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
         }
     }
     DBStatus res = g_engine.dropTable(s.currentDB, tname);
+    if (res == DBStatus::LOCK_CONFLICT)
+        throw DbError("55P03", "could not obtain database metadata lock for " + tname);
     if (res != DBStatus::OK) {
         std::cout << "DROP TABLE failed" << std::endl;
         return true;
@@ -9425,8 +9434,89 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
     return false;
 }
 
+struct DropTableTarget {
+    std::string logical;
+    std::string physical;
+    bool initiallyPresent;
+};
+
+// A graph entry names storage. Resolve implicit descendants independently of
+// search_path, including quoted catalog names and pre-upgrade public storage.
+static std::string inheritedDropName(Session& session, const std::string& physical) {
+    for (const auto& name : session.tempTables)
+        if (tempTablePrefix(session, name) == physical)
+            return "pg_temp." + quoteSqlIdentifierPart(name);
+
+    auto& catalog = g_engine.catalogService().get(session.currentDB);
+    std::string result;
+    const auto consider = [&](const std::string& schema, const std::string& name) {
+        const auto space = catalog.getNamespaceByName(schema);
+        if (!space) return;
+        const auto relation = catalog.getClassByName(name, space->oid);
+        if (!relation || relation->relpersistence == 't' ||
+            (relation->relkind != 'r' && relation->relkind != 'p')) return;
+        const auto qualified = quoteSqlIdentifierPart(schema) + "." + quoteSqlIdentifierPart(name);
+        if (resolveTableName(session, qualified) != physical) return;
+        if (!result.empty())
+            throw DbError("XX001", "ambiguous storage name for inherited table: " + physical);
+        result = qualified;
+    };
+    consider("public", physical);
+    for (auto pos = physical.find("__"); pos != std::string::npos; pos = physical.find("__", pos + 1))
+        consider(physical.substr(0, pos), physical.substr(pos + 2));
+    if (!result.empty()) return result;
+    // Legacy ordinary tables can predate registration in pg_class.
+    if (physical.find("__") == std::string::npos && g_engine.tableExists(session.currentDB, physical))
+        return "public." + quoteSqlIdentifierPart(physical);
+    throw DbError("XX001", "cannot resolve inherited table storage: " + physical);
+}
+
+static void orderInheritedDrops(Session& session, bool cascade, std::vector<DropTableTarget>& targets,
+                               std::set<std::string>& planned) {
+    const auto graph = inheritance_graph::read(g_engine.dbPath(session.currentDB) / ".inherits");
+    if (graph.edges.empty()) return;
+    if (cascade) {
+        std::set<std::string> expanded;
+        for (const auto& target : targets)
+            if (target.initiallyPresent) expanded.insert(target.physical);
+        InheritanceTraversal traversal(graph);
+        for (const auto& target : targets)
+            if (target.initiallyPresent) traversal.includeDescendants(target.physical, expanded);
+        for (const auto& physical : expanded) {
+            if (planned.count(physical)) continue;
+            if (!g_engine.tableExists(session.currentDB, physical))
+                throw DbError("XX001", "inherited table storage is missing: " + physical);
+            targets.push_back({inheritedDropName(session, physical), physical, true});
+        }
+        planned.insert(expanded.begin(), expanded.end());
+    }
+    // Visit children before parents even if SQL lists a parent first.
+    std::map<std::string, size_t> positions;
+    for (size_t i = 0; i < targets.size(); ++i) positions.emplace(targets[i].physical, i);
+    std::vector<std::vector<size_t>> parents(targets.size());
+    std::vector<size_t> children(targets.size());
+    for (const auto& edge : graph.edges) {
+        const auto parent = positions.find(edge.parent);
+        const auto child = positions.find(edge.child);
+        if (parent == positions.end() || child == positions.end()) continue;
+        parents[child->second].push_back(parent->second);
+        ++children[parent->second];
+    }
+    std::vector<size_t> ready;
+    for (size_t i = 0; i < targets.size(); ++i)
+        if (children[i] == 0) ready.push_back(i);
+    for (size_t i = 0; i < ready.size(); ++i)
+        for (const auto parent : parents[ready[i]])
+            if (--children[parent] == 0) ready.push_back(parent);
+    if (ready.size() != targets.size()) throw DbError("XX001", "cycle in stored table inheritance");
+    std::vector<DropTableTarget> ordered;
+    ordered.reserve(targets.size());
+    for (const auto i : ready) ordered.push_back(std::move(targets[i]));
+    targets = std::move(ordered);
+}
+
 bool DdlExecutor::executeDropTable(const DropStmt* stmt, Session& s) {
-    if (!stmt || stmt->objectNames.size() <= 1)
+    if (!stmt || stmt->objectNames.empty() || (stmt->objectNames.size() == 1 && !stmt->cascade))
         return executeDropTableSingle(stmt, s);
     if (!checkAdmin(s) || !checkDB(s)) return true;
 
@@ -9451,12 +9541,7 @@ bool DdlExecutor::executeDropTable(const DropStmt* stmt, Session& s) {
     };
     std::unique_ptr<Session, decltype(restoreSession)> sessionGuard(&s, restoreSession);
 
-    struct Target {
-        std::string logical;
-        std::string physical;
-        bool initiallyPresent;
-    };
-    std::vector<Target> targets;
+    std::vector<DropTableTarget> targets;
     std::set<std::string> seen;
     for (const auto& logical : stmt->objectNames) {
         const std::string physical = resolveTableName(s, logical);
@@ -9464,6 +9549,11 @@ bool DdlExecutor::executeDropTable(const DropStmt* stmt, Session& s) {
             targets.push_back({logical, physical,
                 g_engine.tableExists(s.currentDB, physical)});
     }
+    orderInheritedDrops(s, stmt->cascade, targets, seen);
+    std::set<std::string> existing;
+    for (const auto& target : targets)
+        if (target.initiallyPresent) existing.insert(target.physical);
+    for (const auto& physical : existing) lockDropTable(physical);
     // A later target failure must restore the whole list, including session
     // temporary-name and sequence state changed by an earlier successful drop.
     txn.markSnapshotDirty();

@@ -562,7 +562,8 @@ static bool parseQualifiedObjectName(
 }
 
 static bool parseQualifiedIdentifier(const std::vector<std::string>& tokens,
-    size_t& pos, std::string& name, bool foldUnquoted = false) {
+    size_t& pos, std::string& name, bool foldUnquoted = false,
+    bool allowQualifiedKeyword = false) {
     const auto identifier=[](const std::string& token) {
         if(token.empty())return false;
         if(token.front()=='"')return token.size()>=2 && token.back()=='"';
@@ -573,7 +574,7 @@ static bool parseQualifiedIdentifier(const std::vector<std::string>& tokens,
         return true;
     };
     const auto first=pos;
-    if(!parseQualifiedObjectName(tokens,pos,name) || !identifier(tokens[first]) ||
+    if(!parseQualifiedObjectName(tokens,pos,name,allowQualifiedKeyword) || !identifier(tokens[first]) ||
        (pos>first+1 && !identifier(tokens[pos-1])))return false;
     CatalogManager::QualifiedName identity;
     if (!CatalogManager::parseQualifiedName(name, identity, true)) return false;
@@ -6768,89 +6769,46 @@ ParseResult SQLParser::parseTruncate(const std::string& sql) {
 
     auto stmt = std::make_unique<TruncateStmt>();
     size_t pos = 1;
-    if (pos < tokens.size() && toLower(tokens[pos]) == "table") ++pos;
-    if (pos < tokens.size() && toLower(tokens[pos]) == "only") {
-        stmt->only = true;
-        ++pos;
-    }
-
-    const auto isOption = [](const std::string& token) {
-        const std::string word = toLower(token);
-        return word == "restart" || word == "continue" || word == "cascade" ||
-               word == "restrict" || token == ";";
-    };
-    bool expectingTable = true;
-    while (pos < tokens.size() && !isOption(tokens[pos])) {
-        if (tokens[pos] == ",") {
-            if (expectingTable) {
-                r.error = "TRUNCATE has an empty table name";
-                return r;
-            }
-            expectingTable = true;
-            ++pos;
-            continue;
-        }
-        if (!expectingTable) {
-            r.error = "TRUNCATE table names must be comma-separated";
+    if (match(tokens, pos, "table")) ++pos;
+    for (;;) {
+        const bool only = match(tokens, pos, "only");
+        if (only) ++pos;
+        const bool parenthesized = only && match(tokens, pos, "(");
+        if (parenthesized) ++pos;
+        std::string name;
+        if (pos >= tokens.size() || !fromAliasIdentifier(tokens[pos]) ||
+            !parseQualifiedIdentifier(tokens, pos, name, true, true)) {
+            r.error = "TRUNCATE requires a table name";
             return r;
         }
-        std::string tableName = tokens[pos++];
-        if (pos + 1 < tokens.size() && tokens[pos] == ".") {
-            tableName += "." + tokens[pos + 1];
-            pos += 2;
-        }
-        stmt->tableNames.push_back(tableName);
-        expectingTable = false;
-    }
-    if (stmt->tableNames.empty() || expectingTable) {
-        r.error = "TRUNCATE requires at least one table";
-        return r;
-    }
-
-    bool identityOptionSeen = false;
-    while (pos < tokens.size()) {
-        const std::string word = toLower(tokens[pos++]);
-        if (word == ";") {
-            if (pos != tokens.size()) {
-                r.error = "TRUNCATE terminator must be last";
-                return r;
-            }
-            break;
-        }
-        if (word == "restart" || word == "continue") {
-            if (identityOptionSeen) {
-                r.error = "TRUNCATE cannot specify multiple identity options";
-                return r;
-            }
-            if (pos >= tokens.size() || toLower(tokens[pos]) != "identity") {
-                r.error = "TRUNCATE identity option requires IDENTITY";
+        if (parenthesized) {
+            if (!match(tokens, pos, ")")) {
+                r.error = "expected ')' after TRUNCATE table name";
                 return r;
             }
             ++pos;
-            identityOptionSeen = true;
-            stmt->restartIdentity = word == "restart";
-            continue;
         }
-        if (word == "cascade") {
-            if (stmt->restrict || stmt->cascade) {
-                r.error = "TRUNCATE cannot specify both CASCADE and RESTRICT";
-                return r;
-            }
-            stmt->cascade = true;
-            continue;
+        if (!only && match(tokens, pos, "*")) ++pos;
+        stmt->targets.push_back({std::move(name), only});
+        if (!match(tokens, pos, ",")) break;
+        ++pos;
+    }
+    if (match(tokens, pos, "restart") || match(tokens, pos, "continue")) {
+        stmt->restartIdentity = match(tokens, pos, "restart");
+        if (!match(tokens, ++pos, "identity")) {
+            r.error = "TRUNCATE identity option requires IDENTITY";
+            return r;
         }
-        if (word == "restrict") {
-            if (stmt->cascade || stmt->restrict) {
-                r.error = "TRUNCATE cannot specify both CASCADE and RESTRICT";
-                return r;
-            }
-            stmt->restrict = true;
-            continue;
-        }
-        r.error = "unsupported TRUNCATE option: " + tokens[pos - 1];
+        ++pos;
+    }
+    stmt->cascade = match(tokens, pos, "cascade");
+    stmt->restrict = match(tokens, pos, "restrict");
+    if (stmt->cascade || stmt->restrict) ++pos;
+    if (match(tokens, pos, ";")) ++pos;
+    if (pos != tokens.size()) {
+        r.error = "unexpected token after TRUNCATE table list: " + tokens[pos];
         return r;
     }
-
     r.success = true;
     r.stmt = std::move(stmt);
     return r;

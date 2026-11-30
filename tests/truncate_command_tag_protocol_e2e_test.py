@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 import socket
 
+from session_setting_functions_protocol_e2e_test import Wire
 from unique_update_batch_protocol_e2e_test import check_query
 
 
@@ -98,6 +99,48 @@ def check_damaged_inheritance(client, runner, server):
     check(f"SELECT id FROM {child}", "SELECT 0")
 
 
+def check_mixed_targets(client, sock):
+    plain = Wire(client, sock)
+    plain.command("CREATE SCHEMA past", "CREATE SCHEMA")
+    tables = ('parent_sales', 'child_sales', 'grandchild_sales', 'west_sales', 'past.cascade', 'past."Mi.x"')
+    definitions = ('(id int)', '() INHERITS(parent_sales)', '() INHERITS(child_sales)',
+                   '() INHERITS(parent_sales)', '(id int)', '(id int)')
+    for value, (name, definition) in enumerate(zip(tables, definitions, strict=True), 1):
+        plain.command(f"CREATE TABLE {name}{definition}", "CREATE TABLE")
+        plain.command(f"INSERT INTO {name} VALUES({value})", "INSERT 0 1")
+
+    def check_rows(survivors, ready):
+        for value, name in enumerate(tables, 1):
+            rows = [(str(value),)] if name in survivors else []
+            plain.query(f"SELECT id FROM {name} WHERE id={value}", rows=rows,
+                        tag=f"SELECT {len(rows)}", ready=ready)
+
+    archive = tables[4:]
+    cases = (
+        ("ONLY child_sales, parent_sales *", archive, None),
+        ("ONLY parent_sales, parent_sales *, child_sales", ("west_sales", *archive), None),
+        ("parent_sales *, ONLY (child_sales)", archive, None),
+        ('ONLY (parent_sales), child_sales *, ONLY (past."Mi.x")', ("west_sales", "past.cascade"), None),
+        ('past.CASCADE, ONLY west_sales', (*tables[:3], tables[-1]), None),
+        ("ONLY child_sales *, parent_sales", tables, "42601"),
+        ("parent_sales RESTRICT RESTART IDENTITY", tables, "42601"),
+        ('ONLY (parent_sales), ONLY (past."Mi.x"', tables, "42601"),
+        ("ONLY (parent_sales), past.absent", tables, "42P01"),
+    )
+    for extended in (False, True):
+        wire = Wire(client, sock, extended)
+        for targets, survivors, state in cases:
+            plain.command("BEGIN", "BEGIN", ready=b"T")
+            plain.command("SAVEPOINT before_clear", "SAVEPOINT", ready=b"T")
+            wire.query("TRUNCATE " + targets, state=state, tag=None if state else "TRUNCATE TABLE",
+                       ready=b"E" if state else b"T")
+            if state:
+                plain.command("ROLLBACK TO before_clear", "ROLLBACK", ready=b"T")
+            check_rows(survivors, b"T")
+            plain.command("ROLLBACK", "ROLLBACK")
+            check_rows(tables, b"I")
+
+
 def check_table_kinds(check):
     check("CREATE SCHEMA reports", "CREATE SCHEMA")
     check("CREATE TABLE public.totals(id int PRIMARY KEY)", "CREATE TABLE")
@@ -158,6 +201,7 @@ def main():
         check_cascade_inheritance(check)
         check_table_kinds(check)
         check_damaged_inheritance(client, runner, server)
+        check_mixed_targets(client, server["sock"])
         print("[TRUNCATE COMMAND TAG PROTOCOL E2E] tags, lock timeouts, rollback and inheritance passed")
     finally:
         runner.stop_ours(server)

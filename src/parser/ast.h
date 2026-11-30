@@ -1311,8 +1311,11 @@ struct AlterDefaultPrivilegesStmt : public Stmt {
 // set before changing storage, so RESTRICT cannot leave a partially truncated
 // statement behind and CASCADE can recursively include FK dependants.
 struct TruncateStmt : public Stmt {
-    std::vector<std::string> tableNames;
-    bool only = false;
+    struct Target {
+        std::string tableName;
+        bool only;
+    };
+    std::vector<Target> targets;
     bool restartIdentity = false;
     bool cascade = false;
     bool restrict = false;
