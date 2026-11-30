@@ -83,7 +83,8 @@ class DifferentialCleanupTest(unittest.TestCase):
         client = mock.Mock()
         client.startup.side_effect = RuntimeError("startup failed")
         with mock.patch.object(RUNNER.tempfile, "mkdtemp", side_effect=make_dir), \
-             mock.patch.object(RUNNER.socket, "socket", side_effect=[probe, wire]), \
+             mock.patch.object(RUNNER.socket, "socket", return_value=probe), \
+             mock.patch.object(RUNNER.socket, "create_connection", return_value=wire), \
              mock.patch.object(RUNNER.subprocess, "Popen", return_value=process):
             with self.assertRaisesRegex(RuntimeError, "startup failed"):
                 RUNNER.start_ours(client)
@@ -92,6 +93,26 @@ class DifferentialCleanupTest(unittest.TestCase):
         wire.close.assert_called_once()
         probe.close.assert_called_once()
         self.assertFalse(Path(created[0]).exists())
+
+    def test_connection_error_during_server_startup_uses_a_fresh_socket(self):
+        probe = mock.Mock()
+        probe.getsockname.return_value = ("127.0.0.1", 54321)
+        wire = mock.Mock()
+        process = mock.Mock()
+        process.poll.return_value = None
+        client = mock.Mock()
+        with mock.patch.object(RUNNER.socket, "socket", return_value=probe), \
+             mock.patch.object(RUNNER.socket, "create_connection",
+                               side_effect=[ConnectionAbortedError(), wire]) as connect, \
+             mock.patch.object(RUNNER.subprocess, "Popen", return_value=process), \
+             mock.patch.object(RUNNER.time, "sleep"):
+            server = RUNNER.start_ours(client)
+        try:
+            self.assertIs(server["sock"], wire)
+            client.startup.assert_called_once_with(wire, "alice", "info")
+            self.assertEqual(connect.call_count, 2)
+        finally:
+            RUNNER.stop_ours(server)
 
     def test_stuck_server_is_killed_and_temporary_data_removed(self):
         with tempfile.TemporaryDirectory(prefix="dbms-pgdiff-") as directory:

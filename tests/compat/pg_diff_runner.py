@@ -544,15 +544,13 @@ def start_ours(client):
             cwd=work_dir,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
-        sock = socket.socket()
-        sock.settimeout(wire_timeout())
-        deadline = time.time() + 20
+        deadline = time.monotonic() + 20
         while True:
             try:
-                sock.connect(("127.0.0.1", port))
+                sock = socket.create_connection(("127.0.0.1", port), timeout=wire_timeout())
                 break
             except OSError:
-                if time.time() >= deadline:
+                if process.poll() is not None or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
         client.startup(sock, "alice", "info")
