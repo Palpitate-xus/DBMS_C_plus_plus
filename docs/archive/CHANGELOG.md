@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-29 · 一批导入可以发现重复修改的订单
+
+如果一批数据里两条记录都想修改同一张订单，数据库会指出这次冲突，并撤销整批修改。
+
+[测试结果](../test-report.md#reject-duplicate-updates-one-statement) · [性能报告](../performance-report-2026-10-30.md#repeated-import-update-cost)
+
 ## 2026-11-29 · 撤销一批改动时，减少重复写盘
 
 一起撤销多笔订单的修改时，数据库会集中写盘。重启后仍能读到修改前的订单。

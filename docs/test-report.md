@@ -3,6 +3,13 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="primary-key-concurrent-writes"></a>
+## 2026-11-29 · 主键等待并发写入结束后再判断是否重复
+
+正式构建 `2be29ea8` 和 PostgreSQL 18.6 各通过 42 个双连接对照用例。30 个 `INSERT ... ON CONFLICT DO UPDATE` 用例覆盖读已提交、可重复读和可串行化。12 个普通 `INSERT` 和 `UPDATE` 用例覆盖先写入、改号和删除的事务提交或回滚。后来的语句先等待，根据结果写入、报 `23505`，或在较高隔离级别的部分冲突中报 `40001`。在冲突判断中重试时，序列默认值仍只求值一次。带 `RETURNING` 的用例同时核对了更新前后读到的值。
+
+另外核对 `smallint`、`bigint`、长文本、具名主键和复合主键，以及明确指定主键的 `DO NOTHING`。事务预备后强制重启，再提交或撤销。普通 `UPDATE` 和 `ON CONFLICT` 都能等旧编号释放。测试覆盖了使用新版写入和使用较早版本创建的待确认状态，并在决定后再次重启核对数据。已注册的冲突、唯一约束、客户端协议和非主键并发回归也通过。范围为受测的普通非分区表。[注册回归](../tests/on_conflict_constraint_protocol_e2e_test.py) · [性能对照](performance-report-2026-10-30.md#primary-key-write-scaling-cost)
+
 <a id="prepared-wal-tail-validation"></a>
 ## 2026-11-29 · 结束待确认事务时从最新日志查起
 
@@ -24,7 +31,7 @@ PostgreSQL 18.6 通过了 30 个双连接用例。先写入的连接分别尝试
 
 如果第一个连接在第二个连接开始等待前已经改号或删除，提交后第二个连接可以使用腾出的主键。若它先锁住记录，在第二个连接等待期间才改号，可重复读和可串行化会返回 `40001`。在本库正式构建 `b4139418` 上，前一笔写入尚未提交时，受测导入可提前返回 `XX000`。另一次改号尚未结束时，第二个连接提前写入旧主键，导致先写入的连接回滚时返回 `58030`。[PostgreSQL 唯一性保证](https://www.postgresql.org/docs/18/index-unique-checks.html) · [隔离级别](https://www.postgresql.org/docs/18/transaction-iso.html)
 
-另用普通 `INSERT` 和 `UPDATE` 对照 12 个双连接用例。PostgreSQL 18.6 等先写入、改号或删除的事务结束，之后根据编号是否仍被占用决定写入结果。正式构建 `f83df539` 在第一笔普通插入回滚前就返回重复编号。第一笔普通更新把主键 10 改到 20 时，第二笔普通插入可提前使用 10，随后第一次回滚返回 `58030`。主键修复还需覆盖普通改号的验证顺序。[按表大小的计时](performance-report-2026-10-30.md#unique-arbiter-scaling-baseline)
+另用普通 `INSERT` 和 `UPDATE` 对照 12 个双连接用例。PostgreSQL 18.6 等先写入、改号或删除的事务结束，之后根据编号是否仍被占用决定写入结果。正式构建 `f83df539` 在第一笔普通插入回滚前就返回重复编号。第一笔普通更新把主键 10 改到 20 时，第二笔普通插入可提前使用 10，随后第一次回滚返回 `58030`。[新版验证](#primary-key-concurrent-writes) · [按表大小的计时](performance-report-2026-10-30.md#unique-arbiter-scaling-baseline)
 
 <a id="reject-duplicate-updates-one-statement"></a>
 ## 2026-11-29 · 一批导入重复修改同一条记录时撤销整批

@@ -3376,6 +3376,8 @@ INSERT INTO order_quantities VALUES (2, 10, 9)
 
 如果另一笔事务还在修改编号 10 对应的记录，未启用行级权限的普通表在默认隔离级别下会等对方完成，再用当前数量判断条件。[并发测试](test-report.md#upsert-current-unique-row)
 
+在普通表中，若另一笔事务仍在改动主键，使用该编号的写入会等到对方提交或撤销。例如，另一笔事务把订单 `id` 从 10 改为 20 时，普通 `INSERT` 或 `UPDATE` 想使用 10 会先等待。对方提交后可以使用 10，对方撤销时原订单仍占用 10。[主键用例](test-report.md#primary-key-concurrent-writes)
+
 <a id="swap-work-order-codes"></a>
 ### 对调两张工单的编号
 
