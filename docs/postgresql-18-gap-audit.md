@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 清空多张表时遇到锁冲突
+
+`a861d29e` 在同一次清空操作中先锁住所有表。即使订单表被另一笔预备事务占用，书目表的数据也能保留。已验证单表、多表、保存点、回滚和恢复。事务与保存点事项 `TXN-05` 仍为部分实现。[功能测试](test-report.md#truncate-locked-group) · [性能对照](performance-report-2026-10-30.md#truncate-locked-group-cost)
+
 ## 2026-11-30 · 修改同一条同步规则
 
 `94c48610` 和 PostgreSQL 18.6 各完成 100 轮两人同时加表的测试，每轮都保留双方的改动。预备事务重启后也能阻止同名修改。本库仍可能在提交前使用新规则，撤销预备事务后也可能保留本应撤销的成员，`REPL-08` 仍为部分支持。[并发与重启](test-report.md#publication-name-writers) · [单连接耗时](performance-report-2026-10-30.md#publication-name-lock-timing)

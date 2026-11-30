@@ -2,6 +2,27 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-11-30 Acquire every TRUNCATE target before the first table reset",
+      "gap_ids": [
+        "TXN-05"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/commands/DdlExecutor.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/truncate_command_tag_protocol_e2e_test.py",
+        "tests/truncate_owned_sequence_restart_protocol_e2e_test.py",
+        "tests/truncate_recovery_test.cpp"
+      ],
+      "verification": [
+        "Matched PostgreSQL 18.6 SQLSTATE and transaction status after four lock timeouts on one or two tables. Checked prior writes, savepoint rollback, both tables after rollback, owned sequence reset and recovery.",
+        "Timed TRUNCATE with a prepared lock on the second table, plus successful uncontended truncation, on memory-backed storage and ext4."
+      ]
+    },
+    {
       "issue": "2026-11-30 Resolve publication members by schema and the session search path",
       "gap_ids": [
         "REPL-08"
