@@ -2,6 +2,10 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-30 · 清空表前发现重复的父子关系，会保留原数据
+
+如果数据库文件把同一张子表登记了两次，以前清空父表仍可能报告成功。现在会先提示文件损坏，父表和子表里的记录都会保留。[恢复测试](../test-report.md#truncate-inheritance-graph-recovery) · [性能测试](../performance-report-2026-10-30.md#truncate-inheritance-graph-cost)
+
 ## 2026-11-30 · 清空 64 行数据的表，两轮测试都更快
 
 清空表前，数据库要备份原数据，以便出错时恢复。现在几个备份文件可以同时写入。在本机磁盘上清空一张 64 行的表，两轮测试分别快了约 23% 和 15%。其他大小的表有快有慢。[查看性能报告](../performance-report-2026-10-30.md#truncate-backup-overlap)
