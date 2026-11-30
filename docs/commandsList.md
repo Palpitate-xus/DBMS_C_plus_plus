@@ -200,6 +200,8 @@ TRUNCATE [TABLE] [ONLY] table_name [, ...]
 `RESTRICT` 为默认行为，会在存在外键依赖时拒绝并保持所有表不变；`CASCADE` 递归截断依赖表。`RESTART IDENTITY` 重置 identity 序列，`ONLY` 不截断继承子表。
 执行者必须是管理员或拥有待截断的每一张表（包括 CASCADE 自动纳入的依赖表）。
 
+比如订单明细表用外键引用订单表，而归档明细表只继承明细表的列。执行 `TRUNCATE orders CASCADE` 会清空订单和明细，归档明细会保留。当前多表命令中，给不同表分别指定 `ONLY` 或 `*` 仍有差异。请勿对物化视图执行 `TRUNCATE`，当前版本可能清空它保存的查询结果。[测试和已知限制](test-report.md#truncate-cascade-inheritance)
+
 同时清空多张表时，数据库会先锁住全部目标表。如果另一笔事务占用了其中一张，等到 `lock_timeout` 设定的时限会返回 `55P03`，其他表里的数据也会保留。[测试示例](test-report.md#truncate-locked-group)
 
 **示例**

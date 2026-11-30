@@ -12,6 +12,13 @@
 
 清空两张表前，数据库要先把回滚所需的文件写到磁盘。在 ext4 上让其中一个备份文件写入失败，另一次在同一位置结束服务进程。两次都保住了两张表的数据，用有唯一索引的列查询也能找到原记录，随后重试可以清空两张表。另有存储层测试检查备份写入失败时是否残留待恢复文件，并在撤销后重新读取大字段和索引。[恢复测试](../tests/truncate_recovery_test.cpp)
 
+<a id="truncate-cascade-inheritance"></a>
+## 2026-11-30 · 清空订单和明细时保住归档记录
+
+版本 `24460364` 在 `TRUNCATE sales CASCADE` 中清空订单、订单的普通继承子表、引用订单的明细和引用明细的发货记录。明细的归档表里放了一行指向不存在的订单，证实归档表自身没有这条外键。清空后，归档记录和无关表的记录都保留了。改用 `ONLY sales CASCADE` 时，订单的继承子表也保留。整笔事务撤销后再检查，六张表的数据全部恢复。上述协议测试在本项目和 PostgreSQL 18.6 都通过。[回归测试](../tests/truncate_command_tag_protocol_e2e_test.py)
+
+同样的十种写法中，现在五种结果与 PostgreSQL 一致。默认和显式 `RESTRICT` 都会在有关联表时返回 `0A000`。剩下五种差异涉及多表命令中单独指定 `ONLY`、表名后的 `*` 或重复写同一个表名。物化视图的差异另见下方记录。[旧版结果](#truncate-cascade-inheritance-baseline) · [PostgreSQL 18.6 对外键的处理](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L1903-L1940)
+
 <a id="truncate-cascade-inheritance-baseline"></a>
 ## 2026-11-30 · 级联清空可能多清一张归档表
 

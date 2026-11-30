@@ -1714,6 +1714,8 @@ TRUNCATE TABLE parent RESTART IDENTITY CASCADE;
 
 `RESTRICT` 是默认行为：如果有外键依赖，语句会在任何表修改前失败；`CASCADE` 会递归截断外键依赖表。`RESTART IDENTITY` 重置被截断表的 identity 序列，`ONLY` 不扩展到继承子表。
 
+比如订单明细表用外键引用订单表，而归档明细表只继承明细表的列。执行 `TRUNCATE orders CASCADE` 会清空订单和明细，归档明细会保留。当前多表命令中，给不同表分别指定 `ONLY` 或 `*` 仍有差异。请勿对物化视图执行 `TRUNCATE`，当前版本可能清空它保存的查询结果。[测试和已知限制](test-report.md#truncate-cascade-inheritance)
+
 ### 清理表占用的空间
 
 `VACUUM` 清理删除或更新留下的空间，供这张表后续写入时复用。没有额外存放长值时，可以省掉查找这些值的第二遍扫描。有外置长值时，数据库检查哪些值还被引用，再清理失去引用的值。
