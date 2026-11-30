@@ -5355,93 +5355,89 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
                                     : StorageEngine::TruncateWalMode::Immediate;
     DdlTransaction txn(s);
     txn.enableSnapshotRollback();
-    const auto beginStandalone = [&] {
-        if (txn.begin(DdlTransaction::SnapshotTiming::BeforeChange)) return true;
+    // Freeze catalog membership while discovering the group and taking its locks.
+    if (!txn.begin(DdlTransaction::SnapshotTiming::BeforeChange)) {
         std::cout << "DDL transaction begin failed" << std::endl;
-        return false;
-    };
-
-    // Resolve explicitly grouped or cascading statements under exclusive
-    // ownership. Keep the existing planning path for a direct single target.
-    const bool planWithOwnership = standalone && (stmt->tableNames.size() > 1 || stmt->cascade);
-    if (planWithOwnership && !beginStandalone()) return true;
-
-    std::set<std::string> targets;
-    const auto planTargets = [&] {
-        targets.clear();
-        const auto addTargetWithChildren = [&](const std::string& rawName) {
-            std::vector<std::string> pending{rawName};
-            while (!pending.empty()) {
-                const std::string name = pending.back();
-                pending.pop_back();
-                if (!targets.insert(name).second || stmt->only) continue;
-                for (const auto& child : g_engine.getInheritedChildren(s.currentDB, name)) {
-                    pending.push_back(child);
-                }
-            }
-        };
-
-        for (const auto& rawName : stmt->tableNames) {
-            const std::string name = resolveTableName(s, rawName);
-            if (!g_engine.tableExists(s.currentDB, name)) {
-                std::cout << "Table " << name << " does not exist" << std::endl;
-                return false;
-            }
-            addTargetWithChildren(name);
-        }
-
-        // Expand FK dependants before mutating any table.  This makes RESTRICT
-        // statement-atomic and makes CASCADE recursive instead of only clearing
-        // the first level of references.
-        bool expanded = true;
-        while (expanded) {
-            expanded = false;
-            for (const auto& candidate : g_engine.getTableNames(s.currentDB)) {
-                if (targets.count(candidate)) continue;
-                const TableSchema table = g_engine.getTableSchema(s.currentDB, candidate);
-                bool dependsOnTarget = false;
-                for (size_t i = 0; i < table.fkLen(); ++i) {
-                    if (targets.count(table.fks[i].refTable)) {
-                        dependsOnTarget = true;
-                        break;
-                    }
-                }
-                if (!dependsOnTarget) continue;
-                if (!stmt->cascade) {
-                    std::cout << "cannot truncate table because table \"" << candidate
-                              << "\" references it; use CASCADE" << std::endl;
-                    return false;
-                }
-                addTargetWithChildren(candidate);
-                expanded = true;
-            }
-        }
-
-        for (const auto& name : targets) {
-            if (!g_engine.tableExists(s.currentDB, name)) {
-                std::cout << "TRUNCATE found missing inherited table \"" << name << "\""
-                          << std::endl;
-                return false;
-            }
-        }
-
-        const std::string actor = effectiveSessionRole(s);
-        for (const auto& name : targets) {
-            if (sessionIsAdmin(s)) continue;
-            const TableSchema table = g_engine.getTableSchema(s.currentDB, name);
-            if (table.owner != actor) {
-                std::cout << "permission denied to truncate table \"" << name << "\"" << std::endl;
-                return false;
-            }
-        }
         return true;
-    };
-    if (!planTargets()) return true;
-    if (standalone && !planWithOwnership) {
-        if (!beginStandalone()) return true;
-        // Inheritance can expand a single SQL name. Recompute that group
-        // under the same ownership as its file plan.
-        if (targets.size() > 1 && !planTargets()) return true;
+    }
+    std::set<std::string> targets;
+    for (const auto& rawName : stmt->tableNames) {
+        const std::string name = resolveTableName(s, rawName);
+        if (!g_engine.tableExists(s.currentDB, name)) {
+            std::cout << "ERROR: relation \"" << name << "\" does not exist (SQLSTATE 42P01)" << std::endl;
+            return true;
+        }
+        if (!targets.insert(name).second || stmt->only) continue;
+        std::vector<std::string> pending{name};
+        while (!pending.empty()) {
+            const auto parent = std::move(pending.back());
+            pending.pop_back();
+            for (const auto& child : g_engine.getInheritedChildren(s.currentDB, parent)) {
+                if (targets.insert(child).second) pending.push_back(child);
+            }
+        }
+    }
+
+    // An ordinary inheritance child does not inherit its parent's foreign keys.
+    // Cascade through actual references, scanning each table's schema at most once.
+    std::map<std::string, std::vector<std::string>> referencingTables;
+    std::vector<std::pair<std::string, std::string>> unresolvedReferences;
+    const auto names = g_engine.getTableNames(s.currentDB);
+    const std::set<std::string> physicalNames(names.begin(), names.end());
+    for (const auto& candidate : names) {
+        if (targets.count(candidate)) continue;
+        const auto table = g_engine.getTableSchema(s.currentDB, candidate);
+        for (size_t i = 0; i < table.fkLen(); ++i) {
+            std::string reference = table.fks[i].refTable;
+            if (!physicalNames.count(reference)) {
+                if (reference.find('.') == std::string::npos) {
+                    unresolvedReferences.emplace_back(reference, candidate);
+                    continue;
+                }
+                reference = resolveTableName(s, reference);
+            }
+            if (stmt->cascade) {
+                referencingTables[reference].push_back(candidate);
+            } else if (targets.count(reference)) {
+                std::cout << "ERROR: cannot truncate table because table \"" << candidate
+                          << "\" references it; use CASCADE (SQLSTATE 0A000)" << std::endl;
+                return true;
+            }
+        }
+    }
+    if (stmt->cascade) {
+        std::vector<std::string> pending(targets.begin(), targets.end());
+        while (!pending.empty()) {
+            const auto incoming = referencingTables.find(pending.back());
+            pending.pop_back();
+            if (incoming == referencingTables.end()) continue;
+            for (const auto& child : incoming->second) {
+                if (targets.insert(child).second) pending.push_back(child);
+            }
+        }
+    }
+    // Older files can contain a bare relation name without its original search path.
+    if (!unresolvedReferences.empty()) {
+        std::set<std::string> logicalNames;
+        for (const auto& name : targets) logicalNames.insert(CatalogService::logicalName(name).name);
+        for (const auto& [reference, owner] : unresolvedReferences) {
+            if (!targets.count(owner) && logicalNames.count(reference)) {
+                std::cout << "ERROR: ambiguous legacy foreign key target requires migration (SQLSTATE 0A000)" << std::endl;
+                return true;
+            }
+        }
+    }
+
+    const std::string actor = effectiveSessionRole(s);
+    for (const auto& name : targets) {
+        if (!g_engine.tableExists(s.currentDB, name)) {
+            std::cout << "TRUNCATE found missing inherited table \"" << name << "\"" << std::endl;
+            return true;
+        }
+        if (!sessionIsAdmin(s) && g_engine.getTableSchema(s.currentDB, name).owner != actor) {
+            std::cout << "permission denied to truncate table \"" << name << "\"" << std::endl;
+            return true;
+        }
     }
 
     std::vector<std::pair<std::string, int64_t>> ownedSequencesToRestart;
@@ -5483,10 +5479,6 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         }
     }
 
-    if (!standalone && !txn.begin(DdlTransaction::SnapshotTiming::BeforeChange)) {
-        std::cout << "DDL transaction begin failed" << std::endl;
-        return true;
-    }
     // Acquire every target before copying rollback files or changing a heap.
     // A conflict on the last table leaves the earlier tables untouched.
     auto& locks = g_engine.getLockManager();

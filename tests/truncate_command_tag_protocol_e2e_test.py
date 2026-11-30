@@ -42,6 +42,36 @@ def check_locked_group(client, runner, server):
         owner("SELECT id FROM orders", "SELECT 1", [["9"]])
 
 
+def check_cascade_inheritance(check):
+    tables = ("sales", "sales_archive", "items", "items_archive", "shipments", "unrelated")
+    for definition in (
+        "sales(id int PRIMARY KEY)",
+        "sales_archive() INHERITS(sales)",
+        "items(id int PRIMARY KEY, sale int REFERENCES sales(id))",
+        "items_archive() INHERITS(items)",
+        "shipments(id int PRIMARY KEY, item int REFERENCES items(id))",
+        "unrelated(id int)",
+    ):
+        check("CREATE TABLE " + definition, "CREATE TABLE")
+    for table, values in zip(tables, ("(1)", "(2)", "(3,1)", "(4,99)", "(5,3)", "(6)")):
+        check(f"INSERT INTO {table} VALUES{values}", "INSERT 0 1")
+
+    def check_rows(survivors, ready):
+        for number, table in enumerate(tables, start=1):
+            rows = [[str(number)]] if table in survivors else []
+            check(f"SELECT id FROM {table} WHERE id={number}", f"SELECT {len(rows)}", rows, ready=ready)
+
+    check("TRUNCATE sales RESTRICT", state="0A000")
+    check_rows(tables, b"I")
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("TRUNCATE ONLY sales CASCADE", "TRUNCATE TABLE", ready=b"T")
+    check_rows(("sales_archive", "items_archive", "unrelated"), b"T")
+    check("ROLLBACK", "ROLLBACK")
+    check_rows(tables, b"I")
+    check("TRUNCATE sales CASCADE", "TRUNCATE TABLE")
+    check_rows(("items_archive", "unrelated"), b"I")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -69,7 +99,8 @@ def main():
             assert rows == [] and tag == "TRUNCATE TABLE", (sql, rows, tag)
             assert query("SELECT count(*) FROM truncate_tag_a;")[0] == [["0"]]
         check_locked_group(client, runner, server)
-        print("[TRUNCATE COMMAND TAG PROTOCOL E2E] tags, lock timeouts and rollback passed")
+        check_cascade_inheritance(partial(check_query, client, runner, server["sock"]))
+        print("[TRUNCATE COMMAND TAG PROTOCOL E2E] tags, lock timeouts, rollback and inheritance passed")
     finally:
         runner.stop_ours(server)
 
