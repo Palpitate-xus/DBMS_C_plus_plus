@@ -82,6 +82,45 @@ def check_concurrent_publication(client, runner, server):
         edit("ALTER PUBLICATION tracked DROP TABLE labels,charges", "ALTER PUBLICATION")
 
 
+def check_table_ddl_during_prepared_publication(client, runner, server):
+    owner = partial(check_query, client, runner, server["sock"])
+    with socket.create_connection(("127.0.0.1", server["port"]), timeout=10) as sock:
+        client.startup(sock, "alice", "info")
+        peer = partial(check_query, client, runner, sock)
+        peer("SET compatibility_mode=extended", "SET")
+        peer("SET lock_timeout='500ms'", "SET")
+        for action in ("rename", "drop"):
+            original, added = f"{action}_bills", f"{action}_refunds"
+            for name in (original, added):
+                owner(f"CREATE TABLE {name}(id int PRIMARY KEY)", "CREATE TABLE")
+            owner(f"CREATE PUBLICATION feed FOR TABLE {original}", "CREATE PUBLICATION")
+            owner("BEGIN", "BEGIN", ready=b"T")
+            owner(f"ALTER PUBLICATION feed ADD TABLE {added}", "ALTER PUBLICATION", ready=b"T")
+            owner("PREPARE TRANSACTION 'feed_edit'", "PREPARE TRANSACTION")
+            if action == "rename":
+                peer(f"ALTER TABLE {original} RENAME TO invoices", "ALTER TABLE")
+            else:
+                peer(f"DROP TABLE {original}", "DROP TABLE")
+            peer(f"CREATE TABLE {original}(id int PRIMARY KEY)", "CREATE TABLE")
+            peer("COMMIT PREPARED 'feed_edit'", "COMMIT PREPARED")
+
+            peer("CREATE REPLICATION SLOT after_edit LOGICAL dbms_test_decoding",
+                 "SELECT 1", (("after_edit", "0"),))
+            peer(f"INSERT INTO {original} VALUES(1)", "INSERT 0 1")
+            peer(f"INSERT INTO {added} VALUES(2)", "INSERT 0 1")
+            expected = [(added, 2)]
+            if action == "rename":
+                peer("INSERT INTO invoices VALUES(3)", "INSERT 0 1")
+                expected.append(("invoices", 3))
+            rows, state, _, _, tag, _ = runner.decode_wire_result(
+                client.simple_query(sock, "SHOW LOGICAL CHANGES FOR SLOT after_edit"), include_types=True)
+            assert state is None and tag == f"SELECT {len(expected)}", (action, rows, state, tag)
+            for (change,), (table, value) in zip(rows, expected, strict=True):
+                assert change.startswith(f'table {table}: INSERT: DBMS_TUPLE_V1:[["int","{value}"]] (xid '), change
+            peer("DROP REPLICATION SLOT after_edit", "DROP REPLICATION")
+            peer("DROP PUBLICATION feed", "DROP PUBLICATION")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location("logical_tuple_runner", root / "tests/compat/pg_diff_runner.py")
@@ -192,6 +231,7 @@ def main():
         check_qualified_publication(client, runner, server["sock"])
         check_publication_storage_names(client, runner, server)
         check_concurrent_publication(client, runner, server)
+        check_table_ddl_during_prepared_publication(client, runner, server)
         print("LOGICAL_TUPLE_WIRE_COMPLETE", checks, "FAILURES", len(failures), flush=True)
         assert checks == 56 and not failures, failures
     finally:
