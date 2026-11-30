@@ -4394,6 +4394,8 @@ host    all       all       0.0.0.0/0       reject
 
 ## 22. 复制与高可用
 
+同一数据库中有多张同名表时，可以写 `CREATE PUBLICATION shipping FOR TABLE east.orders` 选择东区订单表，也可以用 `ALTER PUBLICATION shipping SET TABLE public.orders` 更换表。省略模式名时按当前连接的搜索路径选表。当前版本可能让其他连接提前使用未提交的规则，回滚规则也可能影响后续复制输出。[选表测试](test-report.md#publication-qualified-membership) · [事务限制](test-report.md#publication-transaction-rollback-baseline)
+
 本项目可以在本机预览已提交的表改动。用发布规则选择表和操作，再用复制槽读取结果。可用的预览格式为 `dbms_test_decoding` 和 `dbms_pgoutput_preview`。跨服务器传输、订阅端自动写入和同步确认仍待实现。[复制模块说明](../src/replication/README.md) · [兼容性说明](compatibility-contract.md)
 
 <a id="pause-publication"></a>

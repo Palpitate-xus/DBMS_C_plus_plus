@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-30 · 指定发布规则中的表
+
+PostgreSQL 将表的对象编号写入发布规则目录。本库先按目录中的模式和搜索路径解析表，再把解析出来的存储表名写入原有规则文件。测试覆盖同名表、改名和重新使用旧表名。发布规则的事务可见性仍待修复。[PostgreSQL 发布成员目录](https://www.postgresql.org/docs/18/catalog-pg-publication-rel.html) · [两库对照](test-report.md#publication-qualified-membership)
+
 ## 2026-11-30 · 结束后的事务编号可以复用
 
 PostgreSQL 从有效预备事务中按编号查找，已经移除的编号返回 `42704`。本库另外处理磁盘上遗留的状态文件，用事务状态和日志确认第一次决定，随后允许重用编号。已核对提交、撤销、重试和并发争用。[PostgreSQL 预备事务编号](https://www.postgresql.org/docs/18/sql-prepare-transaction.html) · [18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/twophase.c) · [本库验证](test-report.md#prepared-terminal-name-reuse)

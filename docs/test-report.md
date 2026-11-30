@@ -41,6 +41,13 @@
 
 正式构建 `0cea45b4` 验证了旧式五字段规则、表名包含空格、带或不带最后一个换行、改名以及移除成员。无效规则包括多余选项、无效开关、空行、回车和零字节。即使前面已找到匹配规则，后面的损坏仍会阻止读取。逻辑复制的提交、撤销和待确认写入均通过。使用旧格式规则强制重启，再核对数据和复制结果，也通过了对损坏文件返回 `58030` 的检查。[目录测试](../tests/publication_membership_read_error_test.cpp) · [写入故障测试](../tests/publication_write_preflight_test.cpp) · [性能对照](performance-report-2026-10-30.md#publication-rule-read-cost)
 
+<a id="publication-qualified-membership"></a>
+## 2026-11-30 · 按模式和搜索顺序选择同步表
+
+构建 `f3874122` 与 PostgreSQL 18.6 对照创建和修改发布规则。检查了 16 条语句的命令结果、最终成员和实际选中的同名表。可写 `east.ship` 和 `east."Quarter.End"`，省略模式名时按连接的搜索路径查找。同一张表在列表中出现两次只保存一次。临时表默认会遮住同名普通表，显式设定 `search_path TO public,pg_temp` 后可以选中普通表。加入临时表、物化视图、未记录日志的表、系统表和序列返回 `22023`，指定索引返回 `42809`，找不到模式或表分别返回 `3F000` 和 `42P01`。
+
+在本库强制重启后继续读同一条规则，在两个同名表中分别写入数据，再改名、删除和重建表。预览只包含原来被选中的东区表写入的 22 和改名后写入的 33，重新使用旧表名没有把新表加进规则。另验证了名为 `public__cargo` 的表在重启后仍可单独指定，`public.cargo` 不会匹配它。同一构建中，显式事务的规则回滚和跨连接可见性仍有差距，独立的并发回滚检查也复现了已知的页锁错误。[并发回滚测试](#concurrent-rollback-page-wait)[注册的协议回归](../tests/logical_tuple_encoding_protocol_e2e_test.py) · [事务对照](#publication-transaction-rollback-baseline) · [耗时](performance-report-2026-10-30.md#publication-qualified-membership-cost)
+
 <a id="publication-transaction-rollback-baseline"></a>
 ## 2026-11-30 · 回滚同步规则后，实际会同步哪张表
 
@@ -63,7 +70,7 @@
 <a id="publication-relation-baseline"></a>
 ### 指定发布表时的差距
 
-另用 PostgreSQL 18.6 和正式旧构建 `c633cd0f` 对照 16 条命令，其中 12 条的命令标签或错误码不同。有 `public.ship` 和 `east.ship` 两张表时，PostgreSQL 能直接添加 `east.ship`、按搜索路径添加 `ship`，也能使用带引号的表名 `east."Quarter.End"`。旧构建拒绝带模式的写法，并在搜索路径从 `east` 开始时仍选中 `public.ship`。PostgreSQL 对添加未记录日志的表返回 `22023`，旧构建允许通过 `ALTER PUBLICATION … ADD TABLE` 加入这类表。上述差距仍待发布表名解析修复。[PostgreSQL 发布规则](https://www.postgresql.org/docs/18/sql-createpublication.html)
+另用 PostgreSQL 18.6 和正式旧构建 `c633cd0f` 对照 16 条命令，其中 12 条的命令标签或错误码不同。有 `public.ship` 和 `east.ship` 两张表时，PostgreSQL 能直接添加 `east.ship`、按搜索路径添加 `ship`，也能使用带引号的表名 `east."Quarter.End"`。旧构建拒绝带模式的写法，并在搜索路径从 `east` 开始时仍选中 `public.ship`。PostgreSQL 对添加未记录日志的表返回 `22023`，旧构建允许通过 `ALTER PUBLICATION … ADD TABLE` 加入这类表。以上为旧版结果。[新版表名解析验证](#publication-qualified-membership)[PostgreSQL 发布规则](https://www.postgresql.org/docs/18/sql-createpublication.html)
 
 另用一张永久表和一张同名临时表对照。在默认搜索顺序下，PostgreSQL 18.6 找到临时表并返回 `22023`。把 `public` 明确放到 `pg_temp` 之前后，发布成功，成员是永久表。构建 `21aeef82` 在默认顺序下也返回了成功并记录永久表。对系统表和序列，PostgreSQL 返回 `22023`，对索引返回 `42809`，本库三项均返回 `42P01`。另在构建 `86b625a3` 用已填充的物化视图建发布，本库返回 `42P01`，PostgreSQL 返回 `22023`。PostgreSQL 的成员目录通过关系 OID 关联表。[PostgreSQL 发布成员目录](https://www.postgresql.org/docs/18/catalog-pg-publication-rel.html)
 

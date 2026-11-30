@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 通过模式名选择同步表
+
+`f3874122` 支持按模式或搜索顺序选择发布成员，已核对重启、改名和删除重建后的复制记录。`REPL-08` 保持部分实现，跨连接的规则可见性仍待修复。[功能测试](test-report.md#publication-qualified-membership) · [设置规则的开销](performance-report-2026-10-30.md#publication-qualified-membership-cost)
+
 ## 2026-11-30 · 同步规则的事务可见性仍有差距
 
 在 `b35629e1` 上，回滚到保存点后，发布规则的创建、修改和删除仍然生效。另一个连接写入两张表时，复制预览可能按尚未提交的规则选错表。`REPL-08`、`TXN-05` 仍为部分实现。[双连接与实际复制输出](test-report.md#publication-transaction-rollback-baseline)

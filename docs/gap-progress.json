@@ -2,6 +2,26 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-11-30 Resolve publication members by schema and the session search path",
+      "gap_ids": [
+        "REPL-08"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/main.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/logical_tuple_encoding_protocol_e2e_test.py",
+        "tests/publication_membership_read_error_test.cpp"
+      ],
+      "verification": [
+        "Compared PostgreSQL 18.6 member identities, commands and errors for schema-qualified names, shadowing and ineligible relations.",
+        "Verified actual logical change rows, restart, rename, DROP and reuse of the old relation name. Compared wall time for 1, 8 and 32 members."
+      ]
+    },
+    {
       "issue": "2026-11-30 Concurrent commit and rollback can report a stale page-lock dependency",
       "gap_ids": [
         "TXN-05"
