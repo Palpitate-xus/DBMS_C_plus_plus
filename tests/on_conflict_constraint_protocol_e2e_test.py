@@ -73,6 +73,29 @@ def check_ignore_arbiter_permissions(client, runner, sock):
     check("RESET ROLE", "RESET")
 
 
+def check_ignored_trigger_locks(client, runner, writer_sock, peer_sock):
+    writer = partial(check_query, client, runner, writer_sock)
+    peer = partial(check_query, client, runner, peer_sock)
+    writer('CREATE TABLE skip_locks(id int PRIMARY KEY,k int UNIQUE)', 'CREATE TABLE')
+    writer('CREATE TABLE skip_marks(id int PRIMARY KEY,n int)', 'CREATE TABLE')
+    writer('INSERT INTO skip_locks VALUES(1,10),(2,20)', 'INSERT 0 2')
+    writer('INSERT INTO skip_marks VALUES(1,0),(2,0)', 'INSERT 0 2')
+    action = 'UPDATE skip_marks SET n=n+1 WHERE id=1'
+    writer('CREATE TRIGGER mark_skipped BEFORE INSERT ON skip_locks FOR EACH ROW '+action, 'CREATE TRIGGER')
+    peer("SET lock_timeout='300ms'", 'SET')
+    writer('BEGIN','BEGIN',ready=b'T')
+    writer('UPDATE skip_marks SET n=4 WHERE id=2','UPDATE 1',ready=b'T')
+    writer('INSERT INTO skip_locks VALUES(3,10) ON CONFLICT(k) DO NOTHING RETURNING id',
+           'INSERT 0 0',ready=b'T')
+    for i in (1,2):
+        peer(f'UPDATE skip_marks SET n=9 WHERE id={i}',state='55P03')
+    peer('DELETE FROM skip_locks WHERE id=1', 'DELETE 1')
+    peer('UPDATE skip_locks SET k=10 WHERE id=2', 'UPDATE 1')
+    writer('COMMIT','COMMIT')
+    peer('SELECT id,n FROM skip_marks ORDER BY id','SELECT 2',(('1','1'),('2','4')))
+    peer('SELECT id,k FROM skip_locks','SELECT 1',(('2','10'),))
+
+
 def check_concurrent_ignore_arbiter(client, runner, writer_sock, reader_sock):
     writer = partial(check_query, client, runner, writer_sock)
     reader = partial(check_query, client, runner, reader_sock)
@@ -509,6 +532,7 @@ def main():
         check_ignore_arbiter_permissions(client, runner, server["sock"])
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as peer:
             client.startup(peer, "alice", "info")
+            check_ignored_trigger_locks(client, runner, server["sock"], peer)
             check_concurrent_ignore_arbiter(client, runner, server["sock"], peer)
             check_concurrent_conflict_update(client, runner, server["sock"], peer)
             check_primary_key_reuse_waits(client, runner, server["sock"], peer)

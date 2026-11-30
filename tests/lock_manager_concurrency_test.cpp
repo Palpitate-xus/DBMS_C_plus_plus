@@ -16,7 +16,43 @@
 
 using namespace dbms;
 
+// A peer owns page 2 and waits for page 1. Pause its next lock poll so
+// page 1 can be released before the peer refreshes its wait information.
+static void checkReleasedPageWait() {
+    LockManager locks;
+    locks.setLockTimeout(2000);
+    assert(locks.pageLockExclusive("", "orders", 1));
+    std::atomic<bool> paused{false};
+    std::atomic<bool> resume{false};
+    std::thread peer([&] {
+        assert(locks.pageLockExclusive("", "orders", 2));
+        unsigned polls = 0;
+        locks.setInterruptHandler([&] {
+            if (++polls != 2) return;
+            paused = true;
+            while (!resume.load()) std::this_thread::yield();
+        });
+        assert(locks.pageLockExclusive("", "orders", 1));
+        locks.clearInterruptHandler();
+        locks.pageUnlock("", "orders", 1);
+        locks.pageUnlock("", "orders", 2);
+    });
+    while (!paused.load()) std::this_thread::yield();
+    assert(locks.getLockWaits().size() == 1);
+    locks.pageUnlock("", "orders", 1);
+    const bool waitCleared = locks.getLockWaits().empty();
+    unsigned polls = 0;
+    locks.setInterruptHandler([&] { if (++polls == 2) resume = true; });
+    const bool acquired = locks.pageLockExclusive("", "orders", 2);
+    resume = true;
+    locks.clearInterruptHandler();
+    peer.join();
+    if (acquired) locks.pageUnlock("", "orders", 2);
+    assert(waitCleared && acquired && locks.getDeadlockLog().empty());
+}
+
 int main() {
+    checkReleasedPageWait();
     LockManager manager;
     manager.setLockTimeout(2000);
     manager.clearDeadlockLog();

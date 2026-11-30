@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <iostream>
+#include <future>
 #include <malloc.h>
 
 extern dbms::StorageEngine g_engine;
@@ -51,6 +52,59 @@ int main() {
         ++controls; failures += !passed;
         std::cout << "TABLE_SCAN " << label << " passed=" << passed << '\n';
     };
+    auto& locks = g_engine.getLockManager();
+    auto canWritePage = [&](uint32_t page) {
+        return std::async(std::launch::async, [&locks, &database, &schema, page] {
+            if (!locks.pageLockExclusiveNoWait(database, schema.tablename, page)) return false;
+            locks.pageUnlock(database, schema.tablename, page);
+            return true;
+        }).get();
+    };
+    const auto checkNested = [&](const char* label, const auto& inner) {
+        uint32_t held = 0;
+        assert(g_engine.forEachRow(database, schema.tablename,
+            [&](uint32_t page, uint16_t slot, const char*, size_t) {
+                if (held) return;
+                held = page;
+                check("outer scan protects row bytes", !canWritePage(page));
+                inner(page, slot);
+                check(label, !canWritePage(page));
+            }));
+        check("outer scan releases its own lock", held && canWritePage(held));
+    };
+    checkNested("nested table scan preserves outer page", [&](uint32_t, uint16_t) {
+        size_t visits = 0;
+        assert(g_engine.forEachRow(database, schema.tablename,
+            [&](uint32_t, uint16_t, const char*, size_t) { ++visits; }));
+        assert(visits == count);
+    });
+    checkNested("nested index fetch preserves outer page", [&](uint32_t page, uint16_t slot) {
+        std::string bytes;
+        assert(g_engine.readIndexedRowByRid(database, schema.tablename,
+            StorageEngine::encodeRid(page, slot), bytes, schema));
+    });
+    checkNested("nested cursor preserves outer page", [&](uint32_t, uint16_t) {
+        auto cursor = g_engine.beginHeapScan(database, schema.tablename, schema);
+        HeapScanRow result;
+        assert(cursor && cursor->next(result));
+    });
+
+    checkNested("nested page range preserves outer page", [&](uint32_t page, uint16_t) {
+        size_t visits = 0;
+        assert(g_engine.forEachRowPageRange(database, schema.tablename, page, page + 1,
+            [&](uint32_t, uint16_t, const char*, size_t) { ++visits; }));
+        assert(visits > 0);
+    });
+    struct StopRange {};
+    uint32_t interrupted = 0;
+    try {
+        g_engine.forEachRowPageRange(database, schema.tablename, 1, 2,
+            [&](uint32_t page, uint16_t, const char*, size_t) { interrupted = page; throw StopRange{}; });
+    } catch (const StopRange&) {}
+    const bool released = interrupted && canWritePage(interrupted);
+    check("throwing range callback releases its page", released);
+    if (!released && interrupted) locks.pageUnlock(database, schema.tablename, interrupted);
+
     TableScanOp scan(&g_engine, database, schema.tablename);
     const auto before = liveBytes();
     assert(scan.open());

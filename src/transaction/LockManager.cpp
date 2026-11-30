@@ -506,14 +506,15 @@ bool LockManager::isGapProcessLocked(const std::string& table) const {
 // Wait-for graph helpers
 // ========================================================================
 
-void LockManager::addWaitEdge(std::thread::id waiter, std::thread::id holder) {
+void LockManager::recordWait(std::thread::id waiter, WaitResource resource,
+                             const std::string& key, LockMode mode) {
     std::lock_guard<std::mutex> guard(waitMutex_);
-    waitFor_[waiter].insert(holder);
+    waitRequests_.insert_or_assign(waiter, WaitRequest{resource, key, mode});
 }
 
 void LockManager::removeWaitEdges(std::thread::id waiter) {
     std::lock_guard<std::mutex> guard(waitMutex_);
-    waitFor_.erase(waiter);
+    waitRequests_.erase(waiter);
 }
 
 void LockManager::setLockTimeout(int ms) {
@@ -602,49 +603,58 @@ static std::string nowIso8601() {
     return std::string(buf);
 }
 
+// Read requests and owners at the same instant. A waiter that has not polled
+// since an unlock can no longer depend on the previous owner of that resource.
+LockManager::WaitGraph LockManager::currentWaitGraphLocked() const {
+    WaitGraph graph;
+    for (const auto& [waiter, request] : waitRequests_) {
+        const auto& registry = request.resource == WaitResource::Table ? locks_ :
+                               request.resource == WaitResource::Row ? rowLocks_ : pageLocks_;
+        const auto entry = registry.find(request.key);
+        if (entry == registry.end()) continue;
+        const auto& state = entry->second;
+        for (const auto& holder : state.holders) {
+            if (holder == waiter) continue;
+            LockMode held = state.exclusive ? LockMode::Exclusive : LockMode::Shared;
+            if (request.resource == WaitResource::Table) {
+                const auto mode = state.holderModes.find(holder);
+                if (mode != state.holderModes.end()) held = mode->second;
+            }
+            if (!isCompatible(request.mode, held, false)) graph[waiter].insert(holder);
+        }
+    }
+    return graph;
+}
+
 bool LockManager::hasCycle(std::thread::id start) {
-    std::lock_guard<std::mutex> guard(waitMutex_);
-    std::set<std::thread::id> visited, recStack;
-    std::vector<std::thread::id> stack;
-    stack.push_back(start);
-    while (!stack.empty()) {
-        std::thread::id node = stack.back();
-        if (recStack.find(node) == recStack.end()) {
-            recStack.insert(node);
-            auto it = waitFor_.find(node);
-            if (it != waitFor_.end()) {
-                for (const auto& neighbor : it->second) {
-                    if (recStack.find(neighbor) != recStack.end()) {
-                        // Deadlock detected — record it before returning
-                        std::string desc = "cycle: " + tidToString(node) + " -> " + tidToString(neighbor);
-                        for (const auto& e : waitFor_) {
-                            desc += "; " + tidToString(e.first) + " waits for ";
-                            bool first = true;
-                            for (const auto& h : e.second) {
-                                if (!first) desc += ",";
-                                desc += tidToString(h);
-                                first = false;
-                            }
-                        }
-                        {
-                            std::lock_guard<std::mutex> dlGuard(deadlockMutex_);
-                            deadlockLog_.push_back({nowIso8601(), desc});
-                            if (deadlockLog_.size() > 100) deadlockLog_.erase(deadlockLog_.begin());
-                        }
-                        return true;
-                    }
-                    if (visited.find(neighbor) == visited.end()) {
-                        stack.push_back(neighbor);
+    std::scoped_lock guard(globalMutex_, rowMutex_, pageMutex_, waitMutex_);
+    const auto graph = currentWaitGraphLocked();
+    std::vector<std::thread::id> pending{start};
+    std::set<std::thread::id> visited{start};
+    while (!pending.empty()) {
+        const auto node = pending.back();
+        pending.pop_back();
+        const auto edges = graph.find(node);
+        if (edges == graph.end()) continue;
+        for (const auto& holder : edges->second) {
+            if (holder == start) {
+                std::string description = "cycle: " + tidToString(node) + " -> " + tidToString(start);
+                for (const auto& [waiter, owners] : graph) {
+                    description += "; " + tidToString(waiter) + " waits for ";
+                    bool first = true;
+                    for (const auto& owner : owners) {
+                        if (!first) description += ",";
+                        description += tidToString(owner);
+                        first = false;
                     }
                 }
+                std::lock_guard<std::mutex> logGuard(deadlockMutex_);
+                deadlockLog_.push_back({nowIso8601(), std::move(description)});
+                if (deadlockLog_.size() > 100) deadlockLog_.erase(deadlockLog_.begin());
+                waitRequests_.erase(start);
+                return true;
             }
-        } else {
-            recStack.erase(node);
-            visited.insert(node);
-            stack.pop_back();
-        }
-        if (!stack.empty() && visited.find(stack.back()) != visited.end()) {
-            stack.pop_back();
+            if (visited.insert(holder).second) pending.push_back(holder);
         }
     }
     return false;
@@ -777,7 +787,8 @@ bool LockManager::lockTable(const std::string& table, LockMode mode, bool noWait
                 ? LockMode::Shared : it->second;
             if (!isCompatible(mode, held, false)) {
                 compatible = false;
-                if (!noWait) addWaitEdge(self, holder);
+                if (!noWait) recordWait(self, WaitResource::Table, resourceKey(table), mode);
+                break;
             }
         }
         return compatible;
@@ -829,9 +840,9 @@ bool LockManager::lockTable(const std::string& table, LockMode mode, bool noWait
                 removeWaitEdges(self);
                 return false;
             }
-            cycle = std::chrono::steady_clock::now() >= deadlockCheckAt && hasCycle(self);
+            cycle = std::chrono::steady_clock::now() >= deadlockCheckAt;
         }
-        if (cycle) {
+        if (cycle && hasCycle(self)) {
             settings.lastTableLockDeadlock = true;
             removeWaitEdges(self);
             std::lock_guard<std::mutex> guard(globalMutex_);
@@ -1178,6 +1189,7 @@ bool LockManager::acquireSimpleLock(SimpleLockResource resource, const std::stri
             }
         }
 
+        bool waitingOnHolder = false;
         {
             // All transitions happen under the registry mutex. A polling
             // waiter holds no reference or physical token outside it.
@@ -1220,14 +1232,8 @@ bool LockManager::acquireSimpleLock(SimpleLockResource resource, const std::stri
             // promotions succeed. Competing local upgrades can now form a
             // detectable wait cycle rather than dropping each other's locks.
             if (!compatible && !noWait) {
-                for (const auto& holder : state.holders) {
-                    if (holder != self) addWaitEdge(self, holder);
-                }
-                if (hasCycle(self)) {
-                    if (!page) settings.lastRowLockDeadlock = true;
-                    removeWaitEdges(self);
-                    return false;
-                }
+                waitingOnHolder = true;
+                recordWait(self, page ? WaitResource::Page : WaitResource::Row, key, mode);
             }
             if (state.holders.empty() && state.suspendedTransactions.empty()) {
                 releaseProcessLock(state);
@@ -1236,6 +1242,10 @@ bool LockManager::acquireSimpleLock(SimpleLockResource resource, const std::stri
             if (noWait || result == ProcessLockResult::Error) return false;
         }
 
+        if (waitingOnHolder && hasCycle(self)) {
+            if (!page) settings.lastRowLockDeadlock = true;
+            return false;
+        }
         if (settings.lockTimeoutMs > 0 &&
             std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(settings.lockTimeoutMs)) {
             removeWaitEdges(self);
@@ -1426,8 +1436,8 @@ void LockManager::clearDeadlockLog() {
 
 std::vector<LockManager::LockWaitInfo> LockManager::getLockWaits() const {
     std::vector<LockWaitInfo> result;
-    std::lock_guard<std::mutex> guard(waitMutex_);
-    for (const auto& kv : waitFor_) {
+    std::scoped_lock guard(globalMutex_, rowMutex_, pageMutex_, waitMutex_);
+    for (const auto& kv : currentWaitGraphLocked()) {
         LockWaitInfo info;
         info.waiterTid = tidToString(kv.first);
         for (const auto& h : kv.second) {

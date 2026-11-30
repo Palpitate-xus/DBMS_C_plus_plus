@@ -257,7 +257,15 @@ private:
     mutable std::mutex gapMutex_;
 
     // Wait-for graph: thread A waits for thread B to release a lock
-    std::map<std::thread::id, std::set<std::thread::id>> waitFor_;
+    enum class WaitResource { Table, Row, Page };
+    struct WaitRequest {
+        WaitResource resource;
+        std::string key;
+        LockMode mode;
+    };
+    using WaitGraph = std::map<std::thread::id, std::set<std::thread::id>>;
+    std::map<std::thread::id, WaitRequest> waitRequests_;
+    WaitGraph currentWaitGraphLocked() const;
     mutable std::mutex waitMutex_;
 
     // Deadlock log
@@ -306,7 +314,7 @@ private:
     bool isGapProcessLocked(const std::string& table) const;
 
     // Record that 'waiter' is waiting for 'holder'
-    void addWaitEdge(std::thread::id waiter, std::thread::id holder);
+    void recordWait(std::thread::id waiter, WaitResource resource, const std::string& key, LockMode mode);
     // Remove all outgoing wait edges from 'waiter'
     void removeWaitEdges(std::thread::id waiter);
     // Detect cycle in wait-for graph starting from 'start'

@@ -10537,6 +10537,11 @@ struct HeapPageGuard {
     bool pinned = false;
     bool ownsLock = true;
 
+    bool acquireShared() {
+        ownsLock = false;
+        return locks.pageLockShared(db, table, page, &ownsLock);
+    }
+
     void release() {
         if (pinned) {
             allocator.unpinPage(page);
@@ -10556,8 +10561,8 @@ bool scanPinnedHeapPages(LockManager& locks, PageAllocator& allocator,
                          uint32_t format, uint32_t end, const VisitPage& visit) {
     for (uint32_t pageId = 1; pageId < end; ++pageId) {
         checkForQueryInterrupt();
-        if (!locks.pageLockShared(database, relation, pageId)) return false;
         HeapPageGuard pin{locks, allocator, database, relation, pageId};
+        if (!pin.acquireShared()) return false;
         char* buffer = allocator.fetchPage(pageId);
         if (!buffer) return false;
         pin.pinned = true;
@@ -10574,10 +10579,9 @@ bool visitIndexedUniqueHeapTuple(LockManager& locks, PageAllocator& allocator,
     uint32_t pageId = 0;
     uint16_t slot = 0;
     StorageEngine::decodeRid(rid, pageId, slot);
-    bool acquired = false;
-    if (!pageId || StorageEngine::encodeRid(pageId, slot) != rid ||
-        !locks.pageLockShared(database, table.tablename, pageId, &acquired)) return false;
-    HeapPageGuard pin{locks, allocator, database, table.tablename, pageId, false, acquired};
+    if (!pageId || StorageEngine::encodeRid(pageId, slot) != rid) return false;
+    HeapPageGuard pin{locks, allocator, database, table.tablename, pageId};
+    if (!pin.acquireShared()) return false;
     char* buffer = allocator.fetchPage(pageId);
     if (!buffer) return false;
     pin.pinned = true;
@@ -10802,9 +10806,8 @@ bool StorageEngine::forEachRowUsingSchema(
             reportSampleRange(pageCount);
             for (uint32_t pageId = 1; pageId < pageCount; ++pageId) {
                 checkForQueryInterrupt();
-                if (!lockManager_.pageLockShared(
-                        dbname, tablename, pageId)) return false;
                 HeapPageGuard pin{lockManager_, *ppa, dbname, tablename, pageId};
+                if (!pin.acquireShared()) return false;
                 char* buffer = ppa->fetchPage(pageId);
                 if (!buffer) return false;
                 pin.pinned = true;
@@ -10967,9 +10970,8 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
                 state->view.comboCommandIds.insert(current.readView.comboCommandIds.begin(),
                                                    current.readView.comboCommandIds.end());
             const auto pageId = state->page++;
-            if (!lockManager_.pageLockShared(dbname, tablename, pageId))
-                throw DbError("55P03", "could not obtain heap page lock");
             HeapPageGuard guard{lockManager_, *state->allocator, dbname, tablename, pageId};
+            if (!guard.acquireShared()) throw DbError("55P03", "could not obtain heap page lock");
             char* buffer = state->allocator->fetchPage(pageId);
             if (!buffer) throw DbError("58030", "could not read heap page");
             guard.pinned = true;
@@ -11157,18 +11159,15 @@ bool StorageEngine::forEachRowPageRange(
 
     for (uint32_t pid = std::max<uint32_t>(1, firstPage); pid < lastPage; ++pid) {
         checkForQueryInterrupt();
-        if (!lockManager_.pageLockShared(dbname, tablename, pid)) return false;
+        HeapPageGuard guard{lockManager_, *allocator, dbname, tablename, pid};
+        if (!guard.acquireShared()) return false;
         char* buf = allocator->fetchPage(pid);
-        if (!buf) {
-            lockManager_.pageUnlock(dbname, tablename, pid);
-            return false;
-        }
+        if (!buf) return false;
+        guard.pinned = true;
         PageWrapper page(buf, allocator->pageSize(), tbl.formatVersion);
         page.forEachLive([&emitRow, pid](uint16_t sid, const char* data, size_t len) {
             emitRow(pid, sid, data, len);
         });
-        allocator->unpinPage(pid);
-        lockManager_.pageUnlock(dbname, tablename, pid);
     }
     return true;
 }
@@ -11382,14 +11381,20 @@ bool StorageEngine::readIndexedRowByRid(const std::string& dbname, const std::st
     uint16_t slotId = 0;
     decodeRid(rid, pageId, slotId);
     (void)slotId;
-    if (!lockManager_.pageLockShared(dbname, tablename, pageId)) {
+    if (writtenByCommand) *writtenByCommand = false;
+    PageAllocator* allocator = getPageAllocator(dbname, tablename);
+    if (!allocator) {
         if (readFailed) *readFailed = true;
         return false;
     }
-    PageAllocator* allocator = getPageAllocator(dbname, tablename);
+    HeapPageGuard guard{lockManager_, *allocator, dbname, tablename, pageId};
+    if (!guard.acquireShared()) {
+        if (readFailed) *readFailed = true;
+        return false;
+    }
     const bool visible = readVisibleRowByRid(
         dbname, allocator, rid, rowBuffer, tbl, readView, readFailed, writtenByCommand);
-    lockManager_.pageUnlock(dbname, tablename, pageId);
+    guard.release();
     if (visible && transactionContext().inTransaction &&
         transactionContext().txnIsolationLevel == IsolationLevel::SERIALIZABLE &&
         dbname == transactionContext().txnDB) {
@@ -11684,9 +11689,8 @@ public:
               std::string& raw, std::vector<bool>& bitmap) {
         if (!buffer_ || guard_.page != pageId) {
             releasePage();
-            if (!guard_.locks.pageLockShared(guard_.db, guard_.table, pageId)) return false;
             guard_.page = pageId;
-            guard_.ownsLock = true;
+            if (!guard_.acquireShared()) return false;
             buffer_ = guard_.allocator.fetchPage(pageId);
             if (!buffer_) return false;
             guard_.pinned = true;
@@ -15412,8 +15416,8 @@ bool indexedUniqueForeignKeyExists(StorageEngine& engine, const std::string& dat
         uint16_t slot;
         StorageEngine::decodeRid(rid, page, slot);
         if (!page || StorageEngine::encodeRid(page, slot) != rid) continue;
-        if (!locks.pageLockShared(database, parent.tablename, page)) return false;
         HeapPageGuard guard{locks, *heap, database, parent.tablename, page};
+        if (!guard.acquireShared()) return false;
         if (!engine.readVisibleRowByRid(database, heap, rid, row, parent, &view)) continue;
         // Hold the same page lock from the visibility check through the
         // bitmap read, so the value and NULL bit belong to one version.
@@ -15476,7 +15480,8 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
     const FreshView& freshView, const Scan& scan, const Match& match,
     const StorageEngine::ReadView* conflictSnapshot = nullptr, bool* insertRelationLock = nullptr,
     std::optional<UniqueConflictVersion>* updateConflict = nullptr, const std::string* primaryKey = nullptr,
-    LockManager::RowLockCheckpoint* keyCheckpoint = nullptr) {
+    LockManager::RowLockCheckpoint* keyCheckpoint = nullptr,
+    std::vector<LockManager::RowLockCheckpoint>* removalCheckpoints = nullptr) {
     auto& locks = engine.getLockManager();
     const auto lockBeforeScan = [&](const auto& acquire) {
         return lockBeforeUniqueProbe(locks, table.tablename, insertRelationLock, acquire);
@@ -15527,6 +15532,8 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
         })) return DBStatus::IO_ERROR;
         if (result != DBStatus::OK) return result;
         if (!removal) return DBStatus::OK;
+        LockManager::RowLockCheckpoint checkpoint;
+        if (removalCheckpoints) checkpoint = locks.captureRowLock(table.tablename, removal->first);
         const auto waited = lockBeforeScan([&](bool noWait) {
             const bool lockedRow = noWait ? locks.rowLockSharedNoWait(table.tablename, removal->first)
                                           : locks.rowLockShared(table.tablename, removal->first);
@@ -15534,6 +15541,7 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
             return locks.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
         });
         if (waited != DBStatus::OK) return waited;
+        if (removalCheckpoints) removalCheckpoints->push_back(std::move(checkpoint));
         checkedRemovals.insert(*removal);
     }
 }
@@ -33408,7 +33416,9 @@ DBStatus StorageEngine::insertInternal(
                                     const std::vector<std::string>& values,
                                     const ReadView* conflictSnapshot = nullptr,
                                     std::optional<UniqueConflictVersion>* updateConflict = nullptr,
-                                    bool checkingPrimary = false, LockManager::RowLockCheckpoint* keyCheckpoint = nullptr) {
+                                    bool checkingPrimary = false,
+                                    LockManager::RowLockCheckpoint* keyCheckpoint = nullptr,
+                                    std::vector<LockManager::RowLockCheckpoint>* removalCheckpoints = nullptr) {
         std::vector<bool> nulls(tbl.len());
         const bool stored = tbl.formatVersion == DATA_FILE_FORMAT_VERSION &&
             tbl.partitionType == TableSchema::PartitionType::None &&
@@ -33499,7 +33509,7 @@ DBStatus StorageEngine::insertInternal(
                 }
                 return true;
             }, conflictSnapshot, stored && canReleaseInsertRelation ? &holdsInsertRelationLock : nullptr,
-                updateConflict, primaryKey ? &*primaryKey : nullptr, keyCheckpoint);
+                updateConflict, primaryKey ? &*primaryKey : nullptr, keyCheckpoint, removalCheckpoints);
     };
 
     const auto isConflictKey = [&](const std::vector<size_t>& columns) {
@@ -33538,9 +33548,19 @@ DBStatus StorageEngine::insertInternal(
         // original snapshot (or to this transaction itself).
         const bool usesTransactionSnapshot = context.txnIsolationLevel == IsolationLevel::REPEATABLE_READ ||
             context.txnIsolationLevel == IsolationLevel::SERIALIZABLE;
-        if (!conflictArbiter->lockForUpdate)
-            return checkUniqueKey(columns, key, usesTransactionSnapshot ? &context.readView : nullptr,
-                                  nullptr, primaryArbiter);
+        if (!conflictArbiter->lockForUpdate) {
+            LockManager::RowLockCheckpoint keyCheckpoint;
+            std::vector<LockManager::RowLockCheckpoint> removalCheckpoints;
+            const auto status = checkUniqueKey(columns, key, usesTransactionSnapshot ? &context.readView : nullptr,
+                                               nullptr, primaryArbiter, &keyCheckpoint, &removalCheckpoints);
+            if (status == DBStatus::DUPLICATE_KEY) {
+                // Keep locks acquired by earlier rows and by BEFORE triggers.
+                for (auto row = removalCheckpoints.rbegin(); row != removalCheckpoints.rend(); ++row)
+                    if (!lockManager_.restoreRowLock(*row)) return DBStatus::LOCK_CONFLICT;
+                if (!lockManager_.restoreRowLock(keyCheckpoint)) return DBStatus::LOCK_CONFLICT;
+            }
+            return status;
+        }
 
         // Keep the proposed row, including evaluated defaults, throughout
         // arbitration. Release newly acquired key locks before blocking on a
@@ -34611,11 +34631,6 @@ DBStatus StorageEngine::insertInternal(
             // row must satisfy SELECT policies before the arbiter is probed.
             if (!rowPassesRLS(this, dbname, tablename, tbl, "SELECT", actualValues, typeHints, false))
                 throw DbError("42501", "new row violates row-level security policy");
-            // DO NOTHING can wait for multiple removals. Its checkpoint
-            // covers all of them; DO UPDATE restores only its probe locks.
-            std::optional<LockManager::LockCheckpoint> beforeConflictCheck;
-            if (!conflictArbiter->lockForUpdate)
-                beforeConflictCheck.emplace(lockManager_.captureCheckpoint());
             status = checkConflictArbiter();
             if (status == DBStatus::OK) status = validateFinalUniqueKeys();
             else if (status == DBStatus::DUPLICATE_KEY && conflictArbiter->lockForUpdate) {
@@ -34627,9 +34642,6 @@ DBStatus StorageEngine::insertInternal(
                 unlockTable();
                 return DBStatus::OK;
             } else if (status == DBStatus::DUPLICATE_KEY) {
-                // A skipped row owns no key. Keep locks taken earlier by this
-                // transaction or by the candidate's BEFORE triggers.
-                lockManager_.rollbackToCheckpoint(*beforeConflictCheck);
                 conflictArbiter->skipped = true;
                 unlockTable();
                 return DBStatus::OK;
@@ -37071,20 +37083,11 @@ static std::optional<int64_t> matchCurrentIntegerPrimaryKey(
         return {};
     {
         auto& locks = engine.getLockManager();
-        const auto priorLocks = locks.captureCheckpoint();
-        struct RestoreLocks {
-            LockManager& manager;
-            const LockManager::LockCheckpoint& checkpoint;
-            ~RestoreLocks() { manager.rollbackToCheckpoint(checkpoint); }
-        } restore{locks, priorLocks};
-        if (!locks.pageLockShared(dbname, tablename, pageId)) return {};
+        HeapPageGuard pin{locks, *allocator, dbname, tablename, pageId};
+        if (!pin.acquireShared()) return {};
         auto* buffer = allocator->fetchPage(pageId);
         if (!buffer) return {};
-        struct UnpinPage {
-            PageAllocator& allocator;
-            uint32_t page;
-            ~UnpinPage() { allocator.unpinPage(page); }
-        } pin{*allocator, pageId};
+        pin.pinned = true;
         PageWrapper page(buffer, allocator->pageSize(), table.formatVersion);
         const char* tuple = nullptr;
         size_t length = 0;
