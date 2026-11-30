@@ -10574,9 +10574,10 @@ bool visitIndexedUniqueHeapTuple(LockManager& locks, PageAllocator& allocator,
     uint32_t pageId = 0;
     uint16_t slot = 0;
     StorageEngine::decodeRid(rid, pageId, slot);
+    bool acquired = false;
     if (!pageId || StorageEngine::encodeRid(pageId, slot) != rid ||
-        !locks.pageLockShared(database, table.tablename, pageId)) return false;
-    HeapPageGuard pin{locks, allocator, database, table.tablename, pageId};
+        !locks.pageLockShared(database, table.tablename, pageId, &acquired)) return false;
+    HeapPageGuard pin{locks, allocator, database, table.tablename, pageId, false, acquired};
     char* buffer = allocator.fetchPage(pageId);
     if (!buffer) return false;
     pin.pinned = true;
@@ -33448,6 +33449,33 @@ DBStatus StorageEngine::insertInternal(
                             const auto found = index->searchChecked(physicalKey, rid);
                             if (found == BPTree::SearchResult::Error) return false;
                             if (found == BPTree::SearchResult::NotFound || visitPosition(rid)) return true;
+                        }
+                    }
+                }
+                if (updateConflict && integerKey && !primaryKey && !tbl.rowLevelSecurity &&
+                    context.txnIsolationLevel == IsolationLevel::READ_COMMITTED) {
+                    const size_t ordinal = columns.front();
+                    const auto& column = tbl.cols[ordinal];
+                    const auto metadata = std::find_if(secondaryIndexMetadata.begin(), secondaryIndexMetadata.end(),
+                        [&](const auto& item) {
+                            return item.isUnique && !item.isExpression && item.whereCondition.empty() &&
+                                item.name == column.dataName;
+                        });
+                    if (metadata != secondaryIndexMetadata.end()) {
+                        auto* index = getSecondaryIndex(dbname, tablename, column.dataName);
+                        std::vector<int64_t> positions;
+                        const auto indexKey = canonicalColumnKeyValue(column, values.front());
+                        if (index && index->searchMultiChecked(indexKey, positions) && positions.size() == 1) {
+                            // The locked key can use a verified visible match. A miss, stale
+                            // entry or unreadable index still needs the authoritative heap.
+                            const auto exact = [&](uint32_t pageId, uint16_t slot, const char* data, size_t size) {
+                                if (dbms::isNull(g_scanHeapTuple, ordinal)) return;
+                                const auto number = integerKey->field.read({data, size});
+                                if (number && *number == integerKey->value)
+                                    visitTuple(pageId, slot, data, size);
+                            };
+                            if (visitIndexedUniqueHeapTuple(lockManager_, *heap, dbname, tbl, *scanView,
+                                                           positions.front(), exact) && *updateConflict) return true;
                         }
                     }
                 }

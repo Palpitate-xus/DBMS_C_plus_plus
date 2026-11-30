@@ -1,4 +1,5 @@
 #include "Session.h"
+#include "access/BPTree.h"
 #include "catalog/type_registry.h"
 #include "commands/DdlExecutor.h"
 #include "commands/DmlExecutor.h"
@@ -128,6 +129,39 @@ void test_single_column_index(dbms::DdlExecutor& ddl, Session& session,
         session));
     assert(g_engine.query(
                database, "unique_single", {}, {"id"}).size() == 4);
+}
+
+void test_stale_integer_index(dbms::DdlExecutor& ddl, Session& session,
+                              const std::string& database) {
+    assert(!ddl.executeSql(
+        "CREATE TABLE indexed_codes (id INT PRIMARY KEY, code BIGINT, value INT)", session));
+    assert(!ddl.executeSql(
+        "CREATE UNIQUE INDEX indexed_codes_key ON indexed_codes(code)", session));
+    assert(!runDml("INSERT INTO indexed_codes VALUES(1,10,101),(2,20,202)", session));
+    auto* index = g_engine.getSecondaryIndex(database, "indexed_codes", "code");
+    assert(index);
+    const auto target = index->searchMulti("10");
+    const auto other = index->searchMulti("20");
+    assert(target.size() == 1 && other.size() == 1 && target != other);
+
+    // Only the row with code 10 is a conflict. A missing entry or one that
+    // points at row 2 must still find row 1 and skip it under this predicate.
+    const auto checkSkipped = [&] {
+        assert(!runDml("INSERT INTO indexed_codes VALUES(3,10,999) ON CONFLICT(code) "
+                       "DO UPDATE SET value=excluded.value WHERE indexed_codes.id=2 "
+                       "RETURNING id,value", session));
+        expectReturning("INSERT 0 0", {});
+    };
+    assert(index->removeMulti("10", target.front()));
+    checkSkipped();
+    assert(index->insertMulti("10", other.front()));
+    checkSkipped();
+    assert(index->insertMulti("10", target.front()));
+    checkSkipped();
+    assert(index->removeMulti("10", other.front()));
+    assert(!runDml("INSERT INTO indexed_codes VALUES(3,10,999) ON CONFLICT(code) "
+                   "DO UPDATE SET value=excluded.value RETURNING id,value", session));
+    expectReturning("INSERT 0 1", {{"1", "999"}});
 }
 
 void test_floating_index(dbms::DdlExecutor& ddl, Session& session,
@@ -281,6 +315,7 @@ int main() {
         session));
 
     test_single_column_index(ddl, session, database);
+    test_stale_integer_index(ddl, session, database);
     test_floating_index(ddl, session, database);
     test_composite_index(ddl, session, database);
     test_named_constraint_target(ddl, session, database);
