@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 预备事务结束后可以清理并重用编号
+
+已结束事务遗留的状态文件可以在重试或重用编号时清理。对一次清理失败、重启可见性和同名争用已有独立验证。`TXN-05` 仍为部分实现。[测试结果](test-report.md#prepared-terminal-name-reuse) · [计时](performance-report-2026-10-30.md#prepared-terminal-name-reuse-cost)
+
 ## 2026-11-30 · 导入时利用整数唯一索引定位已有记录
 
 单列整数唯一索引可以加快普通表按已有编号导入更新。缺少索引项、索引项指错记录和保存点恢复均已验证。全新编号导入仍要检查表，部分对照变慢。`DML-02`、`CONS-01` 保持部分实现。[正确性](test-report.md#secondary-index-conflict-hit) · [计时](performance-report-2026-10-30.md#secondary-index-conflict-hit-cost)
@@ -59,7 +63,7 @@
 
 ## 2026-11-29 · 同一个预备事务只有一个最终决定
 
-预备、提交和回滚在同一个编号上使用同一把保护锁。状态文件和咨询锁都在释放编号前处理。删除状态文件失败时，旧编号仍可能挡住后续事务。`TXN-05` 保持部分实现，同表不同编号的同时终结和分区写入仍需继续验证或实现。[并发与恢复](test-report.md#prepared-name-decisions) · [编号复用对照](test-report.md#prepared-name-reuse-after-cleanup-failure) · [性能对照](performance-report-2026-10-30.md#prepared-name-decision-cost)
+预备、提交和回滚在同一个编号上使用同一把保护锁。状态文件和咨询锁都在释放编号前处理。该版在删除状态文件失败后，旧编号仍可能挡住后续事务。该情况已在 `b35629e1` 修复。`TXN-05` 保持部分实现，同表不同编号的同时终结和分区写入仍需继续验证或实现。[并发与恢复](test-report.md#prepared-name-decisions) · [编号复用对照](test-report.md#prepared-name-reuse-after-cleanup-failure) · [性能对照](performance-report-2026-10-30.md#prepared-name-decision-cost)
 
 ## 2026-11-29 · 检查整数是否重复和返回整数最值
 

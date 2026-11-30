@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-30 · 结束后的事务编号可以复用
+
+PostgreSQL 从有效预备事务中按编号查找，已经移除的编号返回 `42704`。本库另外处理磁盘上遗留的状态文件，用事务状态和日志确认第一次决定，随后允许重用编号。已核对提交、撤销、重试和并发争用。[PostgreSQL 预备事务编号](https://www.postgresql.org/docs/18/sql-prepare-transaction.html) · [18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/twophase.c) · [本库验证](test-report.md#prepared-terminal-name-reuse)
+
 ## 2026-11-30 · 用索引定位重复编号
 
 PostgreSQL 的唯一索引会核对表中的记录版本，遇到正在写入的事务时会等待并复查。SQLite 的普通索引可先找到行号，再按行号读取表中数据。DuckDB 用 ART 索引支持唯一约束和少量记录的精确查找。本库受测的整数编号导入借助索引定位候选，并且仍按事务可见性和实际列值确认冲突。三种实现各有不同的存储和并发规则。[PostgreSQL 唯一性检查](https://www.postgresql.org/docs/18/index-unique-checks.html) · [SQLite 索引查找](https://www.sqlite.org/queryplanner.html#lookup_by_index) · [DuckDB 索引](https://duckdb.org/docs/2.0/sql/indexes) · [本库结果](test-report.md#secondary-index-conflict-hit)

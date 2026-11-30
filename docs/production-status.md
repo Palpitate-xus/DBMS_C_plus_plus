@@ -7,6 +7,10 @@
 截至 2026-11-30，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
 
+## 2026-11-30 · 预备事务结束后可以清理并重用编号
+
+已结束事务遗留的状态文件可以在重试或重用编号时清理。对一次清理失败、重启可见性和同名争用已有独立验证。`TXN-05` 仍为部分实现。[测试结果](test-report.md#prepared-terminal-name-reuse) · [计时](performance-report-2026-10-30.md#prepared-terminal-name-reuse-cost)
+
 ## 2026-11-30 · 导入时利用整数唯一索引定位已有记录
 
 单列整数唯一索引可以加快普通表按已有编号导入更新。缺少索引项、索引项指错记录和保存点恢复均已验证。全新编号导入仍要检查表，部分对照变慢。`DML-02`、`CONS-01` 保持部分实现。[正确性](test-report.md#secondary-index-conflict-hit) · [计时](performance-report-2026-10-30.md#secondary-index-conflict-hit-cost)
