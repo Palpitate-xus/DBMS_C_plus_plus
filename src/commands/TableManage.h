@@ -838,6 +838,11 @@ public:
         uint64_t revision_ = 0;
         TableSchema table_;
         bool materializedPopulation_ = false;
+        bool statementHandlesFailure_ = false;
+
+    public:
+        explicit InsertBatchSchema(bool statementHandlesFailure = false)
+            : statementHandlesFailure_(statementHandlesFailure) {}
     };
     struct InsertConflictTarget {
         uint64_t relationId = 0;

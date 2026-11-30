@@ -33074,6 +33074,14 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
         }
     }
 
+    // A plain SQL INSERT stops at the first error and its enclosing
+    // statement rolls back all input rows. Let it own that single boundary.
+    if (batchSchema && batchSchema->statementHandlesFailure_) {
+        return insertInternal(dbname, tablename, values, nullColumns, insertedRows,
+            identityOverride, owningRows, deferVirtualInputs, conflictingRow, arrayDomainInputs,
+            nullptr, copyInput, checkNewRow, batchSchema, nullptr, conflictArbiter);
+    }
+
     static std::atomic<uint64_t> statementSavepointSequence{0};
     std::string statementSavepoint;
     auto& context = transactionContext();

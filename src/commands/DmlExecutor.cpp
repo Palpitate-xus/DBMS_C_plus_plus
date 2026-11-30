@@ -4029,7 +4029,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
     int inserted = 0;
     std::vector<ReturningRowImage> returningImages;
-    StorageEngine::InsertBatchSchema batchSchema;
+    const bool statementHandlesFailure = !table.rowLevelSecurity && !ignoreDuplicate && !conflictUpdate;
+    StorageEngine::InsertBatchSchema batchSchema(statementHandlesFailure);
     for (size_t inputIndex = 0; inputIndex < pendingRows.size(); ++inputIndex) {
         const auto& values = pendingRows[inputIndex];
         const auto converted = convertedDomainInputs.find(inputIndex);
