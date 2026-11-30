@@ -46,7 +46,7 @@
 
 构建 `f3874122` 与 PostgreSQL 18.6 对照创建和修改发布规则。检查了 16 条语句的命令结果、最终成员和实际选中的同名表。可写 `east.ship` 和 `east."Quarter.End"`，省略模式名时按连接的搜索路径查找。同一张表在列表中出现两次只保存一次。临时表默认会遮住同名普通表，显式设定 `search_path TO public,pg_temp` 后可以选中普通表。加入临时表、物化视图、未记录日志的表、系统表和序列返回 `22023`，指定索引返回 `42809`，找不到模式或表分别返回 `3F000` 和 `42P01`。
 
-在本库强制重启后继续读同一条规则，在两个同名表中分别写入数据，再改名、删除和重建表。预览只包含原来被选中的东区表写入的 22 和改名后写入的 33，重新使用旧表名没有把新表加进规则。另验证了名为 `public__cargo` 的表在重启后仍可单独指定，`public.cargo` 不会匹配它。同一构建中，显式事务的规则回滚和跨连接可见性仍有差距，独立的并发回滚检查也复现了已知的页锁错误。[并发回滚测试](#concurrent-rollback-page-wait)[注册的协议回归](../tests/logical_tuple_encoding_protocol_e2e_test.py) · [事务对照](#publication-transaction-rollback-baseline) · [耗时](performance-report-2026-10-30.md#publication-qualified-membership-cost)
+在本库强制重启后继续读同一条规则，在两个同名表中分别写入数据，再改名、删除和重建表。预览只包含原来被选中的东区表写入的 22 和改名后写入的 33，重新使用旧表名没有把新表加进规则。另验证了名为 `public__cargo` 的表在重启后仍可单独指定，`public.cargo` 不会匹配它。同一构建中，显式事务的规则回滚和跨连接可见性仍有差距，独立的并发回滚检查也复现了已知的页锁错误。[并发回滚测试](#concurrent-rollback-page-wait) · [注册的协议回归](../tests/logical_tuple_encoding_protocol_e2e_test.py) · [事务对照](#publication-transaction-rollback-baseline) · [耗时](performance-report-2026-10-30.md#publication-qualified-membership-cost)
 
 <a id="publication-transaction-rollback-baseline"></a>
 ## 2026-11-30 · 回滚同步规则后，实际会同步哪张表
@@ -67,10 +67,18 @@
 
 另在启用预备事务的 PostgreSQL 18.6 上，用两个连接逐一测试创建、修改和删除规则。第一个连接执行 `PREPARE TRANSACTION` 后，第二个连接查询 `pg_publication_tables`，三种操作都只看到原规则。第二个连接执行 `COMMIT PREPARED` 后才看到更改，执行 `ROLLBACK PREPARED` 后仍看到原规则。每种操作分别测试提交和撤销，共六例。在本库同一构建上，通过 SQL 执行同样的命令并读取数据库保存的发布规则文件。六例都在最终决定前写入了更改，三例撤销后文件也没有恢复。这个对照检查了文件内容，前一段的普通事务测试另行检查了实际复制输出。
 
+### 两个连接同时向同一条同步规则加表
+
+让两个连接分别把退款表和扣款表加入原本只含账单表的规则。每轮恢复初始规则，再发出两条命令，收到两个成功答复后核对三张表是否都在。各执行 100 轮，PostgreSQL 18.6 的 100 轮都保留了三张表，本库 `f3874122` 有 8 轮少了一张。本库核对保存的规则文件，PostgreSQL 核对 `pg_publication_tables`。
+
+另让第一个连接修改规则后暂缓提交。第二个连接能修改另一条规则，也能向账单表写入数据。它再修改第一条规则时，PostgreSQL 在设定的 160 毫秒锁等待期限后返回 `55P03`，第一个连接提交后重试成功。本库在第一个连接提交前就返回成功。PostgreSQL 修改发布规则时先锁住对应的发布对象，再重新读取它。[PostgreSQL 18.6 修改发布规则的实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/publicationcmds.c#L1417-L1439)
+
+在三个独立的 `BEGIN READ ONLY` 事务中分别创建、修改和删除规则，PostgreSQL 18.6 三次都返回 `25006`，本库 `f3874122` 三次都报告成功。
+
 <a id="publication-relation-baseline"></a>
 ### 指定发布表时的差距
 
-另用 PostgreSQL 18.6 和正式旧构建 `c633cd0f` 对照 16 条命令，其中 12 条的命令标签或错误码不同。有 `public.ship` 和 `east.ship` 两张表时，PostgreSQL 能直接添加 `east.ship`、按搜索路径添加 `ship`，也能使用带引号的表名 `east."Quarter.End"`。旧构建拒绝带模式的写法，并在搜索路径从 `east` 开始时仍选中 `public.ship`。PostgreSQL 对添加未记录日志的表返回 `22023`，旧构建允许通过 `ALTER PUBLICATION … ADD TABLE` 加入这类表。以上为旧版结果。[新版表名解析验证](#publication-qualified-membership)[PostgreSQL 发布规则](https://www.postgresql.org/docs/18/sql-createpublication.html)
+另用 PostgreSQL 18.6 和正式旧构建 `c633cd0f` 对照 16 条命令，其中 12 条的命令标签或错误码不同。有 `public.ship` 和 `east.ship` 两张表时，PostgreSQL 能直接添加 `east.ship`、按搜索路径添加 `ship`，也能使用带引号的表名 `east."Quarter.End"`。旧构建拒绝带模式的写法，并在搜索路径从 `east` 开始时仍选中 `public.ship`。PostgreSQL 对添加未记录日志的表返回 `22023`，旧构建允许通过 `ALTER PUBLICATION … ADD TABLE` 加入这类表。以上为旧版结果。[新版表名解析验证](#publication-qualified-membership) · [PostgreSQL 发布规则](https://www.postgresql.org/docs/18/sql-createpublication.html)
 
 另用一张永久表和一张同名临时表对照。在默认搜索顺序下，PostgreSQL 18.6 找到临时表并返回 `22023`。把 `public` 明确放到 `pg_temp` 之前后，发布成功，成员是永久表。构建 `21aeef82` 在默认顺序下也返回了成功并记录永久表。对系统表和序列，PostgreSQL 返回 `22023`，对索引返回 `42809`，本库三项均返回 `42P01`。另在构建 `86b625a3` 用已填充的物化视图建发布，本库返回 `42P01`，PostgreSQL 返回 `22023`。PostgreSQL 的成员目录通过关系 OID 关联表。[PostgreSQL 发布成员目录](https://www.postgresql.org/docs/18/catalog-pg-publication-rel.html)
 
