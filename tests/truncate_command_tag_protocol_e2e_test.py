@@ -72,6 +72,35 @@ def check_cascade_inheritance(check):
     check_rows(("items_archive", "unrelated"), b"I")
 
 
+def check_table_kinds(check):
+    check("CREATE SCHEMA reports", "CREATE SCHEMA")
+    check("CREATE TABLE public.totals(id int PRIMARY KEY)", "CREATE TABLE")
+    check("INSERT INTO public.totals VALUES(7)", "INSERT 0 1")
+    check("CREATE MATERIALIZED VIEW reports.totals AS SELECT id FROM public.totals", "SELECT 1")
+    check("CREATE MATERIALIZED VIEW reports.later AS SELECT id FROM public.totals WITH NO DATA",
+          "CREATE MATERIALIZED VIEW")
+    check("CREATE VIEW reports.current_totals AS SELECT id FROM public.totals", "CREATE VIEW")
+    check("CREATE SEQUENCE reports.counter", "CREATE SEQUENCE")
+    check("SET search_path=reports,public", "SET")
+    for name in ("totals", "reports.totals", "reports.later", "reports.current_totals",
+                 "reports.counter", "public.totals_pkey"):
+        check("TRUNCATE " + name, state="42809")
+    check("TRUNCATE reports.absent", state="42P01")
+    check("BEGIN", "BEGIN", ready=b"T")
+    check("INSERT INTO public.totals VALUES(8)", "INSERT 0 1", ready=b"T")
+    check("SAVEPOINT before_clear", "SAVEPOINT", ready=b"T")
+    check("TRUNCATE public.totals,reports.totals", state="42809", ready=b"E")
+    check("ROLLBACK TO before_clear", "ROLLBACK", ready=b"T")
+    check("COMMIT", "COMMIT")
+    check("SELECT id FROM public.totals ORDER BY id", "SELECT 2", [["7"], ["8"]])
+    check("SELECT id FROM reports.totals", "SELECT 1", [["7"]])
+    check("SET search_path=public,reports", "SET")
+    check("TRUNCATE totals", "TRUNCATE TABLE")
+    check("SELECT id FROM public.totals", "SELECT 0", [])
+    check("SELECT id FROM reports.totals", "SELECT 1", [["7"]])
+    check("RESET search_path", "RESET")
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -99,7 +128,9 @@ def main():
             assert rows == [] and tag == "TRUNCATE TABLE", (sql, rows, tag)
             assert query("SELECT count(*) FROM truncate_tag_a;")[0] == [["0"]]
         check_locked_group(client, runner, server)
-        check_cascade_inheritance(partial(check_query, client, runner, server["sock"]))
+        check = partial(check_query, client, runner, server["sock"])
+        check_cascade_inheritance(check)
+        check_table_kinds(check)
         print("[TRUNCATE COMMAND TAG PROTOCOL E2E] tags, lock timeouts, rollback and inheritance passed")
     finally:
         runner.stop_ours(server)

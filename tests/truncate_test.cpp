@@ -134,6 +134,28 @@ int main() {
     assert(explicitContinueRows.size() == 1 &&
            explicitContinueRows.front().find("3") == 0);
 
+    dbms::TableSchema readings;
+    readings.tablename = "readings";
+    readings.owner = s.username;
+    readings.partitionType = dbms::TableSchema::PartitionType::Range;
+    readings.partitionKey = "id";
+    readings.rangePartitions = {{"west", "10"}};
+    readings.rangePartitionLowerBounds = {"0"};
+    readings.defaultPartitionName = "east";
+    readings.append(dbms::makeIntColumn("id", false, 4));
+    assert(g_engine.createTable(db, readings) == dbms::DBStatus::OK);
+    assert(g_engine.insert(db, "readings", {{"id", "7"}}) == dbms::DBStatus::OK);
+    assert(g_engine.insert(db, "readings", {{"id", "12"}}) == dbms::DBStatus::OK);
+    try {
+        ddl.executeSql("TRUNCATE ONLY readings", s);
+        assert(false && "expected ONLY to reject a partitioned table");
+    } catch (const dbms::DbError& error) {
+        assert(error.sqlState() == "42809");
+    }
+    assert(rowCount(db, "readings") == 2);
+    assert(!ddl.executeSql("TRUNCATE readings", s));
+    assert(rowCount(db, "readings") == 0);
+
     cleanup(db);
     std::cout << "[TRUNCATE] typed multi-table/restrict/cascade/identity OK" << std::endl;
     return 0;

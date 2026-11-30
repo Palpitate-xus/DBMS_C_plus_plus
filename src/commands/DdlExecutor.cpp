@@ -5343,6 +5343,54 @@ bool DdlExecutor::executeAlterDefaultPrivileges(const AlterDefaultPrivilegesStmt
     return false;
 }
 
+// A query can read a materialized view through its backing table. TRUNCATE must
+// check the SQL object's kind before it opens any physical table for writing.
+static std::string resolveTruncateTarget(Session& session, const std::string& spelling) {
+    CatalogManager::QualifiedName name;
+    if (!CatalogManager::parseQualifiedName(spelling, name, true))
+        throw DbError("42601", "invalid TRUNCATE table name");
+    const auto& database = session.currentDB;
+    const auto temporary = sessionTempSchemaName(session);
+    if (name.schema == "pg_temp") name.schema = temporary;
+    auto& catalog = g_engine.catalogService().get(database);
+    if (!name.schema.empty() && name.schema != temporary &&
+        !catalog.getNamespaceByName(name.schema) && !g_engine.schemaExists(database, name.schema))
+        throw DbError("3F000", "schema \"" + name.schema + "\" does not exist");
+    const auto path = name.schema.empty() ? effectiveRelationSearchPath(&session)
+                                         : std::vector<std::string>{name.schema};
+    for (const auto& schema : path) {
+        const auto ns = catalog.getNamespaceByName(schema);
+        const auto relation = ns ? catalog.getClassByName(name.name, ns->oid) : std::nullopt;
+        if (relation && relation->relkind != 'r' && relation->relkind != 'p')
+            throw DbError("42809", "relation \"" + spelling + "\" is not a table");
+        if (schema == temporary) {
+            if (session.tempTables.count(name.name) || session.transientTempTables.count(name.name)) {
+                const auto physical = tempTablePrefix(session, name.name);
+                g_engine.noteTemporaryRelationAccess(database, physical);
+                return physical;
+            }
+            continue;
+        }
+        if (schema == "pg_catalog") {
+            if (relation) {
+                requireWritableBuiltinRelation(schema, name.name);
+                throw DbError("0A000", "truncating system catalogs is not supported");
+            }
+            continue;
+        }
+        const auto physical = schema == "public" ? name.name : schema + "__" + name.name;
+        if (!relation && (g_engine.viewExists(database, physical) ||
+            g_engine.viewExists(database, schema + "." + name.name) ||
+            g_engine.resolveMaterializedView(database, schema, name.name)))
+            throw DbError("42809", "relation \"" + spelling + "\" is not a table");
+        if (g_engine.tableExists(database, physical)) return physical;
+        if (schema == "public" && g_engine.tableExists(database, "public__" + name.name))
+            return "public__" + name.name;
+        if (relation) break;
+    }
+    throw DbError("42P01", "relation \"" + spelling + "\" does not exist");
+}
+
 bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
     if (!stmt || stmt->tableNames.empty()) {
         std::cout << "SQL syntax error: TRUNCATE requires at least one table" << std::endl;
@@ -5362,12 +5410,13 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
     }
     std::set<std::string> targets;
     for (const auto& rawName : stmt->tableNames) {
-        const std::string name = resolveTableName(s, rawName);
-        if (!g_engine.tableExists(s.currentDB, name)) {
-            std::cout << "ERROR: relation \"" << name << "\" does not exist (SQLSTATE 42P01)" << std::endl;
-            return true;
+        const std::string name = resolveTruncateTarget(s, rawName);
+        if (!targets.insert(name).second) continue;
+        if (stmt->only) {
+            if (g_engine.getTableSchema(s.currentDB, name).partitionType != TableSchema::PartitionType::None)
+                throw DbError("42809", "cannot truncate only a partitioned table");
+            continue;
         }
-        if (!targets.insert(name).second || stmt->only) continue;
         std::vector<std::string> pending{name};
         while (!pending.empty()) {
             const auto parent = std::move(pending.back());
