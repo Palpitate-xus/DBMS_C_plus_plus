@@ -5483,6 +5483,19 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         }
     }
 
+    if (!standalone && !txn.begin(DdlTransaction::SnapshotTiming::BeforeChange)) {
+        std::cout << "DDL transaction begin failed" << std::endl;
+        return true;
+    }
+    // Acquire every target before copying rollback files or changing a heap.
+    // A conflict on the last table leaves the earlier tables untouched.
+    auto& locks = g_engine.getLockManager();
+    for (const auto& name : targets) {
+        if (!locks.lockMetadata(name))
+            throw DbError(locks.lastTableLockWasDeadlock() ? "40P01" : "55P03",
+                          "could not obtain lock on relation \"" + name + "\"");
+    }
+
     bool tableUndo = false;
     if (standalone) {
         auto undo = StorageEngine::TruncateUndoResult::Unsupported;
@@ -5495,8 +5508,8 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
             std::cout << "TRUNCATE could not save its rollback data" << std::endl;
             return true;
         }
-    } else if (!txn.begin()) {
-        std::cout << "DDL transaction begin failed" << std::endl;
+    } else if (!txn.prepareSnapshot()) {
+        std::cout << "TRUNCATE could not save its rollback data" << std::endl;
         return true;
     }
     for (const auto& name : targets) {
@@ -5507,8 +5520,7 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         const DBStatus result = g_engine.truncateTable(s.currentDB, name, walMode);
         if (result != DBStatus::OK) {
             txn.rollback();
-            std::cout << "TRUNCATE failed for table " << name << std::endl;
-            return true;
+            throw DbError(sqlstateForDBStatus(result), "could not truncate table " + name);
         }
         if (stmt->restartIdentity) {
             const TableSchema table = g_engine.getTableSchema(s.currentDB, name);
