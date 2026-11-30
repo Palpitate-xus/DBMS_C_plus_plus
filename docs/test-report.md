@@ -3,6 +3,15 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="publication-membership-session-visibility"></a>
+## 2026-11-30 · 什么时候能查到刚加入同步名单的表
+
+在 PostgreSQL 18.6 上，两个连接先看到同一张订单表。一个连接把退款表加入名单后，在自己的事务里可以查到两张表，另一个连接仍只看到订单表。回到保存点会撤销随后加入的表。普通提交以及另一连接执行 `COMMIT PREPARED` 后，新成员才对其他连接可见。普通撤销和 `ROLLBACK PREPARED` 都保留原名单。测试在每个观察点分别发送简单查询和扩展查询，核对表名、返回行数和连接的事务状态。
+
+另外测了读取者先开启事务、写入者随后提交的情况。两张表和发布规则都已存在，只修改规则里的成员。在读已提交、可重复读、可串行化三个隔离级别下，PostgreSQL 的 `pg_publication_tables` 都能显示刚提交的成员。直接查询底层 `pg_publication_rel` 时，可重复读和可串行化仍返回旧成员。这是对这次具体查询的实测结果。[PostgreSQL 18 视图说明](https://www.postgresql.org/docs/18/view-pg-publication-tables.html) · [18.6 发布成员读取源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_publication.c)
+
+本库在 `03a9ab1f` 的查询结果是 `42P01`，还没有提供该视图。仅加入视图的试验版本能列出表和列，但会提前显示另一连接未提交的退款表。仓库附有可重复运行的保存点对照，覆盖带逗号的列名、名为 `NULL` 的列、返回的空值和撤销后的成员。[SQL 测试](../tests/compat/known_gaps/publication_membership_savepoint.sql)
+
 <a id="truncate-locked-group"></a>
 ## 2026-11-30 · 清空多张表时遇到锁冲突
 
