@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-30 · 用索引定位重复编号
+
+PostgreSQL 的唯一索引会核对表中的记录版本，遇到正在写入的事务时会等待并复查。SQLite 的普通索引可先找到行号，再按行号读取表中数据。DuckDB 用 ART 索引支持唯一约束和少量记录的精确查找。本库受测的整数编号导入借助索引定位候选，并且仍按事务可见性和实际列值确认冲突。三种实现各有不同的存储和并发规则。[PostgreSQL 唯一性检查](https://www.postgresql.org/docs/18/index-unique-checks.html) · [SQLite 索引查找](https://www.sqlite.org/queryplanner.html#lookup_by_index) · [DuckDB 索引](https://duckdb.org/docs/2.0/sql/indexes) · [本库结果](test-report.md#secondary-index-conflict-hit)
+
 ## 2026-11-30 · 写入时怎样判断要同步哪些改动
 
 PostgreSQL 18.6 把一张表是否发布各类操作及规则是否有效保存在关系缓存。发布选项改变后会使有关记录失效。SQLite 用数据库头中的模式版本号判断已准备的语句是否需要重新编译。DuckDB 的表目录条目按模式保存列和约束。本库目前逐份核对文件，读取内容时可以直接比较表名和操作。用发布规则变更通知复用结果仍待设计。[PostgreSQL 关系缓存](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/relcache.c) · [PostgreSQL 规则变更](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/publicationcmds.c) · [SQLite 模式版本号](https://www.sqlite.org/fileformat2.html#schema_cookie) · [DuckDB 表目录](https://github.com/duckdb/duckdb/blob/v1.4.4/src/catalog/catalog_entry/table_catalog_entry.cpp) · [本库测试](test-report.md#publication-rule-read)

@@ -1,29 +1,29 @@
 # 更新日志
 
 <details>
-<summary>按编号批量导入时，减少重复的撤销准备</summary>
+<summary>按订单编号更新已有订单更快了</summary>
 
-导入时可以跳过已有编号的记录，也可以更新它们。数据库为整批统一准备撤销。如果有一条记录出错，这次导入的改动会一起撤销。
+如果整数订单编号上建有唯一索引，导入时可以直接找到已有订单，再核对编号并更新。在 1,024 条记录中更新 16 条，内存盘和磁盘上的两轮测试都更快。
+
+2026-11-30 · [测试结果](docs/test-report.md#secondary-index-conflict-hit) · [性能对照](docs/performance-report-2026-10-30.md#secondary-index-conflict-hit-cost)
+
+</details>
+
+<details>
+<summary>一次导入许多新编号时，减少了重复工作</summary>
+
+导入订单时，即使选择了“遇到重复编号就更新”，也能更快地添加新订单。测试中一次添加 192 个新编号，两轮都更快。遇到错误仍会撤销整批修改。
 
 2026-11-30 · [测试结果](docs/test-report.md#targeted-insert-statement-rollback) · [性能对照](docs/performance-report-2026-10-30.md#targeted-insert-statement-cost)
 
 </details>
 
 <details>
-<summary>批量写入时，减少处理同步规则的开销</summary>
+<summary>同步规则多时，写入数据少复制表名</summary>
 
-如果配置了很多规则，把其他表的数据同步到别处，写入当前表时会少做重复的规则整理。每份规则仍会检查。
+比如只同步订单表，往商品表写入时也要查看同步规则。现在可以直接读取规则里的表名，省去反复复制。
 
 2026-11-30 · [测试结果](docs/test-report.md#publication-rule-read) · [性能对照](docs/performance-report-2026-10-30.md#publication-rule-read-cost)
-
-</details>
-
-<details>
-<summary>一批记录遇到重复编号时，更新更省时</summary>
-
-例如导入一批订单时，可以选择更新已有编号的订单。某一笔需要重试时，数据库只处理这次用到的编号和记录。
-
-2026-11-30 · [测试结果](docs/test-report.md#conflict-retry-locks) · [性能对照](docs/performance-report-2026-10-30.md#conflict-retry-lock-cost)
 
 </details>
 

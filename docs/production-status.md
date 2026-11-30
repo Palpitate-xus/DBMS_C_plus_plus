@@ -7,6 +7,10 @@
 截至 2026-11-30，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
 
+## 2026-11-30 · 导入时利用整数唯一索引定位已有记录
+
+单列整数唯一索引可以加快普通表按已有编号导入更新。缺少索引项、索引项指错记录和保存点恢复均已验证。全新编号导入仍要检查表，部分对照变慢。`DML-02`、`CONS-01` 保持部分实现。[正确性](test-report.md#secondary-index-conflict-hit) · [计时](performance-report-2026-10-30.md#secondary-index-conflict-hit-cost)
+
 ## 2026-11-30 · 指定重复编号规则的导入共用撤销准备
 
 普通表明确指定一个唯一编号时，当前的跳过或更新路径可以为整批准备一次撤销。导入中途出现无效外键时已核对整批撤销、保存点之前的写入和结果行。`DML-02`、`TXN-05` 仍为部分实现。[功能验证](test-report.md#targeted-insert-statement-rollback) · [耗时](performance-report-2026-10-30.md#targeted-insert-statement-cost)

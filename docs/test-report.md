@@ -3,6 +3,13 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="secondary-index-conflict-hit"></a>
+## 2026-11-30 · 按单列唯一索引找到需要更新的整数编号
+
+构建 `21aeef82` 在普通表的读已提交事务中，按显式创建的单列整数唯一索引处理 `ON CONFLICT (k) DO UPDATE`。遇到唯一候选后，重新读表确认编号、空值和行的可见性。索引没有给出可靠结果时继续查表。注册的原生用例主动移除正确的索引项，再分别造出指错行和指向两行的索引项，验证三种情况下均能找到真正的冲突记录并按条件跳过更新。恢复索引后，再验证正确记录的更新结果。[原生回归](../tests/on_conflict_unique_index_test.cpp)
+
+本库和 PostgreSQL 18.6 通过同一组双连接检查，覆盖另一笔事务插入、改值、改号、删除后分别提交或撤销，以及 `bigint` 最小值和空值。用旧版创建表和索引后强制重启至新版，验证改号、重用旧号、恢复保存点、提交后再次强制重启，再核对返回值、索引查询、整表数据和重复编号错误。另通过已有冲突写入、唯一约束、预备事务恢复和客户端协议回归。[协议回归](../tests/on_conflict_constraint_protocol_e2e_test.py) · [性能对照](performance-report-2026-10-30.md#secondary-index-conflict-hit-cost)
+
 <a id="targeted-insert-statement-rollback"></a>
 ## 2026-11-30 · 按明确的重复编号规则批量导入
 
@@ -17,6 +24,8 @@
 ### 指定发布表时的差距
 
 另用 PostgreSQL 18.6 和正式旧构建 `c633cd0f` 对照 16 条命令，其中 12 条的命令标签或错误码不同。有 `public.ship` 和 `east.ship` 两张表时，PostgreSQL 能直接添加 `east.ship`、按搜索路径添加 `ship`，也能使用带引号的表名 `east."Quarter.End"`。旧构建拒绝带模式的写法，并在搜索路径从 `east` 开始时仍选中 `public.ship`。PostgreSQL 对添加未记录日志的表返回 `22023`，旧构建允许通过 `ALTER PUBLICATION … ADD TABLE` 加入这类表。上述差距仍待发布表名解析修复。[PostgreSQL 发布规则](https://www.postgresql.org/docs/18/sql-createpublication.html)
+
+另用一张永久表和一张同名临时表对照。在默认搜索顺序下，PostgreSQL 18.6 找到临时表并返回 `22023`。把 `public` 明确放到 `pg_temp` 之前后，发布成功，成员是永久表。构建 `21aeef82` 在默认顺序下也返回了成功并记录永久表。对系统表和序列，PostgreSQL 返回 `22023`，对索引返回 `42809`，本库三项均返回 `42P01`。另在构建 `86b625a3` 用已填充的物化视图建发布，本库返回 `42P01`，PostgreSQL 返回 `22023`。PostgreSQL 的成员目录通过关系 OID 关联表。[PostgreSQL 发布成员目录](https://www.postgresql.org/docs/18/catalog-pg-publication-rel.html)
 
 <a id="conflict-retry-locks"></a>
 ## 2026-11-30 · 冲突更新重试时只恢复相关的锁
