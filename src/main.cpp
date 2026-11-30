@@ -3369,7 +3369,7 @@ static bool handleCommitPrepared(const string& sql, Session& s) {
         cout << "SQL syntax error: COMMIT PREPARED requires a transaction ID" << endl;
         return true;
     }
-    auto res = g_engine.commitPrepared(xid);
+    auto res = g_engine.finishPreparedStatement(xid, /*commit=*/true);
     if (res == DBStatus::OK) {
         cout << "COMMIT PREPARED " << xid << endl;
         log(s.username, "commit prepared " + xid, getTime());
@@ -3437,7 +3437,7 @@ static bool handleRollbackPrepared(const string& sql, Session& s) {
         cout << "SQL syntax error: ROLLBACK PREPARED requires a transaction ID" << endl;
         return true;
     }
-    auto res = g_engine.rollbackPrepared(xid);
+    auto res = g_engine.finishPreparedStatement(xid, /*commit=*/false);
     if (res == DBStatus::OK) {
         cout << "ROLLBACK PREPARED " << xid << endl;
         log(s.username, "rollback prepared " + xid, getTime());

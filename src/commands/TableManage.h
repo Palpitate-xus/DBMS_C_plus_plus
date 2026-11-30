@@ -45,6 +45,7 @@ class LocalExpressionSyntax;
 class CatalogService;
 class ScopedMaintenanceProgress;
 struct SavepointImageReceipt;
+struct PreparedTransactionRecord;
 namespace analyzed_statistics { struct Column; class ReadCache; }
 
 // Storage/index classes appear only as unique_ptr members in this header;
@@ -1320,6 +1321,7 @@ public:
     DBStatus prepareTransaction(const std::string& xid, std::optional<uint64_t> advisoryOwner);
     DBStatus commitPrepared(const std::string& xid);
     DBStatus rollbackPrepared(const std::string& xid);
+    DBStatus finishPreparedStatement(const std::string& xid, bool commit);
     std::vector<std::string> listPreparedTransactions() const;
 
     // Savepoint support
@@ -2888,10 +2890,12 @@ private:
     uint32_t backgroundCheckpointIntervalMs_ = 300000; // 5 minutes
     std::chrono::steady_clock::time_point lastBackgroundCheckpoint_;
 
-    // Backend-local transaction and sequence state for lastval().
-    DBStatus finishPrepared(const std::string& xid, bool commit);
-    DBStatus commitPreparedRecord(const std::string& xid);
-    DBStatus rollbackPreparedRecord(const std::string& xid);
+    DBStatus finishPrepared(const std::string& xid, bool commit, bool sqlStatement = false);
+    DBStatus finishPreparedRecord(const std::string& xid, bool commit, bool sqlStatement);
+    DBStatus commitPreparedRecord(const std::filesystem::path& path,
+                                  const PreparedTransactionRecord& record);
+    DBStatus rollbackPreparedRecord(const std::filesystem::path& path,
+                                    const PreparedTransactionRecord& record);
 
     bool readVisibleRowByRid(const std::string& dbname, PageAllocator* pa, int64_t rid,
                              std::string& rowBuffer, const TableSchema& tbl, const ReadView* readView,

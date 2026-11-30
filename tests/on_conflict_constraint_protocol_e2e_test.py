@@ -423,6 +423,33 @@ def check_ignore_arbiter_recovery(client, runner, server):
         check("INSERT INTO oc_rollback_batch VALUES(100,1,100,'duplicate')", state="23505")
 
 
+def check_finished_prepared_metadata(client, runner, server):
+    query = partial(check_query, client, runner, server["sock"])
+    query("CREATE TABLE oc_finished_prepared(id int PRIMARY KEY)", "CREATE TABLE")
+    name = "oc_finished_prepared"
+    path = Path(server["dir"]) / "info" / ".prepared" / name
+    prepare = f"PREPARE TRANSACTION '{name}'"
+    for value, first in ((1, "COMMIT PREPARED"), (2, "ROLLBACK PREPARED")):
+        query("BEGIN", "BEGIN", ready=b"T")
+        query(f"INSERT INTO oc_finished_prepared VALUES({value})", "INSERT 0 1", ready=b"T")
+        query(prepare, "PREPARE TRANSACTION")
+        metadata = path.read_bytes()
+        query(f"{first} '{name}'", first)
+        assert not path.exists()
+
+        # Simulate a file left by a failure after the transaction was durable.
+        path.write_bytes(metadata)
+        query(f"{first} '{name}'", state="42704")
+        assert not path.exists()
+        path.write_bytes(metadata)
+        query("BEGIN", "BEGIN", ready=b"T")
+        query(f"INSERT INTO oc_finished_prepared VALUES({value + 2})", "INSERT 0 1", ready=b"T")
+        query(prepare, "PREPARE TRANSACTION")
+        assert path.read_bytes() != metadata
+        query(f"ROLLBACK PREPARED '{name}'", "ROLLBACK PREPARED")
+    query("SELECT id FROM oc_finished_prepared", "SELECT 1", (("1",),))
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -492,6 +519,7 @@ def main():
         check_insert_select_rollback(client, runner, server["sock"])
         check_conflict_update_permissions(client, runner, server["sock"])
         check_ignore_arbiter_recovery(client, runner, server)
+        check_finished_prepared_metadata(client, runner, server)
         print("[ON CONFLICT CONSTRAINT PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

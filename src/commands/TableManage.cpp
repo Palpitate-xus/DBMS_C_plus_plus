@@ -65249,6 +65249,23 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
     if (reservation.status() == DBStatus::PREPARED_TRANSACTION_BUSY) return DBStatus::DUPLICATE_KEY;
     if (reservation.status() != DBStatus::OK) return reservation.status();
 
+    const auto pfile = pdir / xid;
+    std::error_code stateFileError;
+    const bool exists = std::filesystem::exists(pfile, stateFileError);
+    if (stateFileError) return DBStatus::IO_ERROR;
+    if (exists) {
+        PreparedTransactionRecord previous;
+        if (!readPreparedRecord(pfile, previous) || !databaseExists(previous.dbname))
+            return DBStatus::CORRUPTED_DATA;
+        const auto state = preparedTerminalState(*this, previous.dbname, previous.txnId);
+        if (state == PreparedTerminalState::InDoubt) return DBStatus::DUPLICATE_KEY;
+        if (state == PreparedTerminalState::Corrupt) return DBStatus::CORRUPTED_DATA;
+        // Name ownership spans cleanup and publication of the new transaction.
+        lockManager_.releasePreparedLocks(previous.txnId);
+        advisoryLockManager().finishPrepared(xid);
+        if (!removePreparedFileDurably(pfile)) return DBStatus::IO_ERROR;
+    }
+
     auto& preparingContext = transactionContext();
     for (const auto& entry : preparingContext.txnLog) {
         preparingContext.specializedIndexTables.insert(entry.tableName);
@@ -65268,9 +65285,6 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
             preparingContext.specializedIndexTables)) {
         return DBStatus::IO_ERROR;
     }
-
-    const auto pfile = pdir / xid;
-    if (std::filesystem::exists(pfile)) return DBStatus::DUPLICATE_KEY;
 
     std::ostringstream prepared;
 
@@ -65419,7 +65433,7 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
     transactionContext().preserveBackupOnRollback = false;
     transactionContext().txnDB.clear();
     if (advisoryOwner && !advisoryLockManager().prepareTransaction(*advisoryOwner, xid)) {
-        (void)rollbackPreparedRecord(xid);
+        (void)finishPreparedRecord(xid, /*commit=*/false, /*sqlStatement=*/false);
         return DBStatus::INTERNAL_ERROR;
     }
     return DBStatus::OK;
@@ -65451,39 +65465,48 @@ DBStatus StorageEngine::rollbackPrepared(const std::string& xid) {
     return finishPrepared(xid, false);
 }
 
-DBStatus StorageEngine::finishPrepared(const std::string& xid, bool commit) {
+DBStatus StorageEngine::finishPreparedStatement(const std::string& xid, bool commit) {
+    return finishPrepared(xid, commit, /*sqlStatement=*/true);
+}
+
+DBStatus StorageEngine::finishPrepared(const std::string& xid, bool commit, bool sqlStatement) {
     if (transactionContext().inTransaction || !validPreparedXid(xid)) return DBStatus::INVALID_VALUE;
     const PreparedNameLock reservation(xid);
     if (reservation.status() != DBStatus::OK) return reservation.status();
-    const auto status = commit ? commitPreparedRecord(xid) : rollbackPreparedRecord(xid);
+    const auto status = finishPreparedRecord(xid, commit, sqlStatement);
     if (status == DBStatus::OK) advisoryLockManager().finishPrepared(xid);
     return status;
 }
 
-DBStatus StorageEngine::commitPreparedRecord(const std::string& xid) {
-    std::filesystem::path pfile = preparedPath(xid);
-    if (!std::filesystem::exists(pfile)) return DBStatus::TABLE_NOT_FOUND;
+DBStatus StorageEngine::finishPreparedRecord(const std::string& xid, bool commit, bool sqlStatement) {
+    const auto path = preparedPath(xid);
+    std::error_code stateFileError;
+    const bool exists = std::filesystem::exists(path, stateFileError);
+    if (stateFileError) return DBStatus::IO_ERROR;
+    if (!exists) return DBStatus::TABLE_NOT_FOUND;
 
     PreparedTransactionRecord record;
-    if (!readPreparedRecord(pfile, record)) return DBStatus::CORRUPTED_DATA;
+    if (!readPreparedRecord(path, record) || !databaseExists(record.dbname))
+        return DBStatus::CORRUPTED_DATA;
+    const auto state = preparedTerminalState(*this, record.dbname, record.txnId);
+    if (state == PreparedTerminalState::Corrupt) return DBStatus::CORRUPTED_DATA;
+    if (state == PreparedTerminalState::InDoubt)
+        return commit ? commitPreparedRecord(path, record) : rollbackPreparedRecord(path, record);
+
+    lockManager_.releasePreparedLocks(record.txnId);
+    advisoryLockManager().finishPrepared(xid);
+    if (!removePreparedFileDurably(path)) {
+        std::cerr << "[2PC] could not remove terminal prepared metadata: " << path << std::endl;
+    }
+    if (sqlStatement) return DBStatus::TABLE_NOT_FOUND;
+    const auto requested = commit ? PreparedTerminalState::Committed : PreparedTerminalState::Aborted;
+    return state == requested ? DBStatus::OK : DBStatus::INVALID_VALUE;
+}
+
+DBStatus StorageEngine::commitPreparedRecord(const std::filesystem::path& pfile,
+                                              const PreparedTransactionRecord& record) {
     const uint64_t savedTxnId = record.txnId;
     const std::string& savedDB = record.dbname;
-    if (!databaseExists(savedDB)) return DBStatus::CORRUPTED_DATA;
-
-    const PreparedTerminalState priorState =
-        preparedTerminalState(*this, savedDB, savedTxnId);
-    if (priorState == PreparedTerminalState::Corrupt) {
-        return DBStatus::CORRUPTED_DATA;
-    }
-    if (priorState != PreparedTerminalState::InDoubt) {
-        lockManager_.releasePreparedLocks(savedTxnId);
-        if (!removePreparedFileDurably(pfile)) {
-            std::cerr << "[2PC] could not remove terminal prepared metadata: "
-                      << pfile << std::endl;
-        }
-        return priorState == PreparedTerminalState::Committed
-            ? DBStatus::OK : DBStatus::INVALID_VALUE;
-    }
 
     std::set<std::string> specializedTables;
     std::map<std::string, size_t> committedChanges;
@@ -65638,30 +65661,10 @@ DBStatus StorageEngine::commitPreparedRecord(const std::string& xid) {
     return DBStatus::OK;
 }
 
-DBStatus StorageEngine::rollbackPreparedRecord(const std::string& xid) {
-    std::filesystem::path pfile = preparedPath(xid);
-    if (!std::filesystem::exists(pfile)) return DBStatus::TABLE_NOT_FOUND;
-
-    PreparedTransactionRecord record;
-    if (!readPreparedRecord(pfile, record)) return DBStatus::CORRUPTED_DATA;
+DBStatus StorageEngine::rollbackPreparedRecord(const std::filesystem::path& pfile,
+                                              const PreparedTransactionRecord& record) {
     const uint64_t savedTxnId = record.txnId;
     const std::string& savedDB = record.dbname;
-    if (!databaseExists(savedDB)) return DBStatus::CORRUPTED_DATA;
-
-    const PreparedTerminalState priorState =
-        preparedTerminalState(*this, savedDB, savedTxnId);
-    if (priorState == PreparedTerminalState::Corrupt) {
-        return DBStatus::CORRUPTED_DATA;
-    }
-    if (priorState != PreparedTerminalState::InDoubt) {
-        lockManager_.releasePreparedLocks(savedTxnId);
-        if (!removePreparedFileDurably(pfile)) {
-            std::cerr << "[2PC] could not remove terminal prepared metadata: "
-                      << pfile << std::endl;
-        }
-        return priorState == PreparedTerminalState::Aborted
-            ? DBStatus::OK : DBStatus::INVALID_VALUE;
-    }
 
     std::set<std::string> specializedTables;
     for (const auto& entry : record.log) {
