@@ -102,6 +102,33 @@ PostgreSQL 18.6 在前两个阶段都允许向三张表插入数据。把账单�
 
 另用两条独立连接逐一检查 `LOCK TABLE` 的八种模式。第一个连接持锁，第二个使用 `NOWAIT` 请求一把锁。PostgreSQL 18.6 的 64 种组合均与其锁冲突表一致。本库同一版本中，第一条命令有四种模式返回 `42601`。在可以继续测试的 32 种组合中，有 18 种的成功或错误码与 PostgreSQL 不同。[PostgreSQL 表锁及冲突对照](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-TABLES)
 
+<a id="ordinary-table-lock-lifetime"></a>
+### 读写语句结束后，另一个连接能否锁表
+
+第一个连接开启事务，分别执行一次普通查询、插入、更新、删除或 `SELECT ... FOR UPDATE`。语句返回后，第二个连接开一个事务，执行 `LOCK TABLE orders IN ... MODE NOWAIT`，记录成功或错误码，然后回滚。每种操作依次检查事务尚未结束、已经预备、最终撤销三个阶段，每个阶段检查八种表锁。测试本库时，每次预备后都重启服务器再连接。
+
+| 第一个连接做了什么 | PostgreSQL 18.6 在事务结束前阻止的表锁 | 本库 `bceebddf` 上的实测差异举例 |
+| --- | --- | --- |
+| 普通查询 | `ACCESS EXCLUSIVE` | 查询返回后，另一连接可以立即取得这把锁。预备后重启也一样。 |
+| 插入、更新或删除 | `SHARE`、`SHARE ROW EXCLUSIVE`、`EXCLUSIVE`、`ACCESS EXCLUSIVE` | 三种写入返回后，另一连接都可以立即取得 `ACCESS EXCLUSIVE`。预备后重启能阻止这把锁，但仍允许 `SHARE`。 |
+| `SELECT ... FOR UPDATE` | `EXCLUSIVE`、`ACCESS EXCLUSIVE` | 普通事务和重启后的预备事务都允许这两种请求。 |
+
+最终撤销后，PostgreSQL 允许所有锁请求。两个数据库各运行 120 次请求，PostgreSQL 18.6 全部符合预期。本库有 60 次因四种模式的语法尚未支持而返回 `42601`，另有 18 次成功取得了应当冲突的锁。下面的例子可复现普通查询的差异。[PostgreSQL 表锁冲突表](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-TABLES)
+
+```sql
+-- 连接一，在已有的 orders 表上运行，保持事务开启
+BEGIN;
+SELECT id FROM orders WHERE id = 1;
+
+-- 连接二，PostgreSQL 返回 55P03，本库 bceebddf 成功
+BEGIN;
+LOCK TABLE orders IN ACCESS EXCLUSIVE MODE NOWAIT;
+ROLLBACK;
+
+-- 回到连接一
+ROLLBACK;
+```
+
 <a id="publication-relation-baseline"></a>
 ### 指定发布表时的差距
 
