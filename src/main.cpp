@@ -18523,15 +18523,29 @@ static vector<string> resolvePublicationTables(Session& session, const vector<st
         if (checkEligibility && (!ordinary || relation->relpersistence != 'p' || space->nspname == "pg_catalog"))
             throw dbms::DbError("22023", "cannot add relation \"" + spelling + "\" to publication");
 
-        // Resolve the qualified spelling so legacy public storage names still work.
-        // DROP also accepts an existing member left by older versions.
-        const string reference = dbms::SQLParser::quoteIdentifier(space->nspname) + "." +
-            dbms::SQLParser::quoteIdentifier(name.name);
-        string physical = ordinary ? resolveTableName(session, reference, true) : reference;
-        if (ordinary && !g_engine.tableExists(session.currentDB, physical))
-            throw dbms::DbError("42P01", "relation \"" + spelling + "\" does not exist");
-        if (checkEligibility && g_engine.getTableSchema(session.currentDB, physical).isUnlogged)
-            throw dbms::DbError("22023", "cannot add relation \"" + spelling + "\" to publication");
+        string physical;
+        if (ordinary && relation->relpersistence != 't') {
+            physical = space->nspname == "public" ? name.name : space->nspname + "__" + name.name;
+            auto stored = g_engine.readPersistedSchemaForCatalog(session.currentDB, physical);
+            // Older databases can store public.orders as public__orders.
+            // A separately registered public__orders belongs to a different relation.
+            if (!stored && space->nspname == "public") {
+                const string legacy = "public__" + name.name;
+                if (!catalog.getClassByName(legacy, space->oid)) {
+                    physical = legacy;
+                    stored = g_engine.readPersistedSchemaForCatalog(session.currentDB, physical);
+                }
+            }
+            if (!stored) throw dbms::DbError("42P01", "relation \"" + spelling + "\" does not exist");
+            if (checkEligibility && (stored->isUnlogged || stored->isTemporary))
+                throw dbms::DbError("22023", "cannot add relation \"" + spelling + "\" to publication");
+        } else {
+            const string reference = dbms::SQLParser::quoteIdentifier(space->nspname) + "." +
+                dbms::SQLParser::quoteIdentifier(name.name);
+            physical = ordinary ? resolveTableName(session, reference, true) : reference;
+            if (ordinary && !g_engine.tableExists(session.currentDB, physical))
+                throw dbms::DbError("42P01", "relation \"" + spelling + "\" does not exist");
+        }
         if (seen.insert(physical).second) tables.push_back(std::move(physical));
     }
     return tables;

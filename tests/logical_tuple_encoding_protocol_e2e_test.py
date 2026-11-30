@@ -38,6 +38,26 @@ def check_qualified_publication(client, runner, sock):
     check('DROP PUBLICATION shipping', 'DROP PUBLICATION')
 
 
+def check_publication_storage_names(client, runner, server):
+    check = partial(check_query, client, runner, server["sock"])
+    check('CREATE TABLE cargo(id int)', 'CREATE TABLE')
+    check('CREATE TABLE public__cargo(id int)', 'CREATE TABLE')
+    check("SELECT relname FROM pg_class WHERE relname LIKE '%cargo' ORDER BY 1",
+          'SELECT 2', (('cargo',), ('public__cargo',)))
+    directory = Path(server["dir"]) / 'info'
+    schema = directory / 'cargo.stc'
+    saved = directory / 'cargo.stc.saved'
+    schema.rename(saved)
+    try:
+        check('CREATE PUBLICATION missing_cargo FOR TABLE public.cargo', state='42P01')
+        check('CREATE PUBLICATION literal_cargo FOR TABLE public.public__cargo', 'CREATE PUBLICATION')
+        assert not (directory / 'missing_cargo.publication').exists()
+        assert (directory / 'literal_cargo.publication').read_text().splitlines()[1:] == ['public__cargo']
+    finally:
+        saved.rename(schema)
+    check('DROP PUBLICATION literal_cargo', 'DROP PUBLICATION')
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location("logical_tuple_runner", root / "tests/compat/pg_diff_runner.py")
@@ -146,6 +166,7 @@ def main():
         query("DROP TABLE tuple_wire")
         query("DROP TABLE tuple_generated")
         check_qualified_publication(client, runner, server["sock"])
+        check_publication_storage_names(client, runner, server)
         print("LOGICAL_TUPLE_WIRE_COMPLETE", checks, "FAILURES", len(failures), flush=True)
         assert checks == 56 and not failures, failures
     finally:
