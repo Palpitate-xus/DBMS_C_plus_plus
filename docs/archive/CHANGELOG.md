@@ -2,6 +2,18 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-30 · 批量添加记录时，减少重复工作
+
+数据库为整批记录统一准备撤销。如果添加到一半出错，已经添加的记录会一起撤销。
+
+[测试结果](../test-report.md#ordinary-batch-insert-rollback) · [性能对照](../performance-report-2026-10-30.md#ordinary-batch-insert-cost)
+
+## 2026-11-29 · 有人在改编号时，想用旧编号要先等
+
+比如订单正从 10 改为 11，另一笔写入想用 10 时会先等。改号保存后可以使用 10，改号撤销后 10 仍归原来的订单。
+
+[测试结果](../test-report.md#primary-key-concurrent-writes) · [性能对照](../performance-report-2026-10-30.md#primary-key-write-scaling-cost)
+
 ## 2026-11-29 · 结束待确认的写入时，少读旧日志
 
 日志里积累了很多其他写入时，确认或撤销一笔改动可以从最近的日志查起。

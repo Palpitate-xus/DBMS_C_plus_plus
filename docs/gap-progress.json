@@ -2,6 +2,54 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-11-30 Read publication rules without copying every table name",
+      "gap_ids": [
+        "REPL-08",
+        "DML-01"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/replication/LogicalDecoder.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/publication_membership_read_error_test.cpp",
+        "tests/publication_write_preflight_test.cpp",
+        "tests/logical_decoding_test.cpp",
+        "tests/logical_tuple_encoding_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "Validate legacy definitions and the complete byte stream, including after the first matching table.",
+        "Compare write commands, storage side effects, and replication output across transaction outcomes.",
+        "Measure allocation counts and paired batch inserts with and without publications."
+      ]
+    },
+    {
+      "issue": "2026-11-30 Limit conflict retries to the locks they acquired",
+      "gap_ids": [
+        "DML-02",
+        "CONS-01"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/commands/TableManage.cpp",
+        "src/transaction/LockManager.cpp",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/lock_manager_concurrency_test.cpp",
+        "tests/on_conflict_constraint_protocol_e2e_test.py",
+        "tests/unique_update_batch_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "Restore the previous lock mode and release only the newly held probe tokens.",
+        "Verify concurrent primary and secondary key writes and prepare/finish across restart.",
+        "Run paired conflicts and plain writes on tmpfs and ext4."
+      ]
+    },
+    {
       "issue": "2026-11-30 Flush both versioned rollback page images together",
       "gap_ids": [
         "TXN-05",

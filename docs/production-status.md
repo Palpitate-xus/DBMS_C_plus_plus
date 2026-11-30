@@ -7,6 +7,14 @@
 截至 2026-11-30，273 项功能要求中有 22 项完成、170 项部分实现、66 项待验证、15 项暂缓。各项结果和剩余范围见功能总账。以下更新报告给出各轮测试的实际范围。[功能总账](gap-progress.json) · [支持的功能和限制](compatibility-contract.md)
 
 
+## 2026-11-30 · 写入时直接读取发布规则
+
+普通写入可以直接在文件内容中核对操作和表名。读写目录和检查损坏文件仍按原来的规则进行。发布列清单、行筛选和按模式发布仍待实现。 `REPL-08`、`DML-01` 为部分实现。[验证](test-report.md#publication-rule-read) · [耗时](performance-report-2026-10-30.md#publication-rule-read-cost)
+
+## 2026-11-30 · 批量冲突更新减少锁状态整理
+
+已有主键或唯一编号发生冲突时，更新重试只恢复该次尝试涉及的行锁。单条写入、不同隔离级别的等待及旧版待确认写入重启通过。 `DML-02`、`CONS-01` 为部分实现。[验证](test-report.md#conflict-retry-locks) · [耗时](performance-report-2026-10-30.md#conflict-retry-lock-cost)
+
 ## 2026-11-30 · 撤销时把两处恢复日志一起保存
 
 普通表的一条记录更新后换了位置，整批撤销可以把原位置和新位置的恢复日志一起同步。已验证同步失败重试、强制重启和同时写入同一张表。[恢复测试](test-report.md#paired-undo-wal-validation) · [写盘次数](performance-report-2026-10-30.md#paired-undo-wal-cost)

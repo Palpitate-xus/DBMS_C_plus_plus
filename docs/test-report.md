@@ -3,6 +3,23 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="publication-rule-read"></a>
+## 2026-11-30 · 写入时直接检查发布规则
+
+正式构建 `0cea45b4` 验证了旧式五字段规则、表名包含空格、带或不带最后一个换行、改名以及移除成员。无效规则包括多余选项、无效开关、空行、回车和零字节。即使前面已找到匹配规则，后面的损坏仍会阻止读取。逻辑复制的提交、撤销和待确认写入均通过。使用旧格式规则强制重启，再核对数据和复制结果，也通过了对损坏文件返回 `58030` 的检查。[目录测试](../tests/publication_membership_read_error_test.cpp) · [写入故障测试](../tests/publication_write_preflight_test.cpp) · [性能对照](performance-report-2026-10-30.md#publication-rule-read-cost)
+
+<a id="publication-relation-baseline"></a>
+### 指定发布表时的差距
+
+另用 PostgreSQL 18.6 和正式旧构建 `c633cd0f` 对照 16 条命令，其中 12 条的命令标签或错误码不同。有 `public.ship` 和 `east.ship` 两张表时，PostgreSQL 能直接添加 `east.ship`、按搜索路径添加 `ship`，也能使用带引号的表名 `east."Quarter.End"`。旧构建拒绝带模式的写法，并在搜索路径从 `east` 开始时仍选中 `public.ship`。PostgreSQL 对添加未记录日志的表返回 `22023`，旧构建允许通过 `ALTER PUBLICATION … ADD TABLE` 加入这类表。上述差距仍待发布表名解析修复。[PostgreSQL 发布规则](https://www.postgresql.org/docs/18/sql-createpublication.html)
+
+<a id="conflict-retry-locks"></a>
+## 2026-11-30 · 冲突更新重试时只恢复相关的锁
+
+正式构建 `756d7ce0` 在尝试更新冲突行时，只记录编号和目标行当前的锁。等待另一笔写入期间先释放这次尝试新拿到的编号锁。若目标变了，重试前恢复这次尝试的锁。原生回归核对了原先的共享锁恢复为共享、临时取得的锁释放、无关行的锁仍由原事务持有。通过 30 组冲突写入、12 组普通主键写入、单列唯一索引的并发变更，以及已有和旧版待确认事务的重启测试。
+
+[原生锁测试](../tests/lock_manager_concurrency_test.cpp) · [性能对照](performance-report-2026-10-30.md#conflict-retry-lock-cost)
+
 <a id="paired-undo-wal-validation"></a>
 ## 2026-11-30 · 一次同步保护两处撤销日志
 

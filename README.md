@@ -16,23 +16,23 @@ cmake --build build/cmake --target dbms_main --parallel 2
 ## 最近更新
 
 <details>
+<summary>批量写入时，减少处理同步规则的开销</summary>
+
+如果配置了很多规则，把其他表的数据同步到别处，写入当前表时会少做重复的规则整理。每份规则仍会检查。
+
+</details>
+
+<details>
+<summary>一批记录遇到重复编号时，更新更省时</summary>
+
+例如导入一批订单时，可以选择更新已有编号的订单。某一笔需要重试时，数据库只处理这次用到的编号和记录。
+
+</details>
+
+<details>
 <summary>撤销修改时，减少日志写盘次数</summary>
 
 如果一次修改把记录挪到了新位置，撤销时可以把两处恢复记录一起写到磁盘。
-
-</details>
-
-<details>
-<summary>批量添加记录时，减少重复工作</summary>
-
-数据库为整批记录统一准备撤销。如果添加到一半出错，已经添加的记录会一起撤销。
-
-</details>
-
-<details>
-<summary>有人在改编号时，想用旧编号要先等</summary>
-
-比如订单正从 10 改为 11，另一笔写入想用 10 时会先等。改号保存后可以使用 10，改号撤销后 10 仍归原来的订单。
 
 </details>
 

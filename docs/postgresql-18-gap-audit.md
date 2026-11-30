@@ -1,6 +1,14 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 写入时直接读取发布规则
+
+普通写入可以直接在文件内容中核对操作和表名。读写目录和检查损坏文件仍按原来的规则进行。发布列清单、行筛选和按模式发布仍待实现。 `REPL-08`、`DML-01` 为部分实现。[验证](test-report.md#publication-rule-read) · [耗时](performance-report-2026-10-30.md#publication-rule-read-cost)
+
+## 2026-11-30 · 批量冲突更新减少锁状态整理
+
+已有主键或唯一编号发生冲突时，更新重试只恢复该次尝试涉及的行锁。单条写入、不同隔离级别的等待及旧版待确认写入重启通过。 `DML-02`、`CONS-01` 为部分实现。[验证](test-report.md#conflict-retry-locks) · [耗时](performance-report-2026-10-30.md#conflict-retry-lock-cost)
+
 ## 2026-11-30 · 跨页版本撤销共享日志同步
 
 受测的普通日志表完整回滚一条跨页版本更新时，可在一处持久化边界写好两个页的日志。任一页无法即时取得时采用已有的逐页处理。`TXN-05` 和 `WAL-05` 保持部分实现。[恢复、重试和并发](test-report.md#paired-undo-wal-validation) · [同步次数](performance-report-2026-10-30.md#paired-undo-wal-cost)
