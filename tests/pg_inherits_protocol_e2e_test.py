@@ -50,6 +50,15 @@ def main():
         parents(child, [(root, 1), (second, 2), (third, 3)])
         parents(grandchild, [(child, 1)])
         parents(root, [])
+        for sql, state in (
+            ("ALTER TABLE public.inh_a INHERIT inh_graph.inh_grand", "42P07"),
+            ("ALTER TABLE inh_graph.inh_c INHERIT inh_graph.inh_c", "42P07"),
+            ("DROP TABLE public.inh_a RESTRICT", "2BP01"),
+            ("ALTER TABLE inh_graph.inh_child DROP COLUMN id", "42P16"),
+            ("ALTER TABLE inh_graph.inh_child RENAME COLUMN id TO number", "42P16"),
+        ):
+            review.query(sql, state=state)
+        parents(child, [(root, 1), (second, 2), (third, 3)])
         review.query("SELECT p.relname,c.relname,i.inhseqno FROM pg_catalog.pg_inherits i "
                      "JOIN pg_catalog.pg_class p ON p.oid=i.inhparent "
                      "JOIN pg_catalog.pg_class c ON c.oid=i.inhrelid "
@@ -105,7 +114,7 @@ def main():
         command("SET search_path=public,pg_catalog", "SET")
         review.query("SELECT marker FROM pg_inherits", rows=[["91"]], oids=[23])
         review.query("SELECT count(*) FROM pg_catalog.pg_inherits", rows=[["0"]], oids=[20])
-        review.complete(37)
+        review.complete(43)
     finally:
         review.close()
 

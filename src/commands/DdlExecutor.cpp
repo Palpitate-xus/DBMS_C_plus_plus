@@ -2244,10 +2244,28 @@ static bool synchronizeTableHierarchyFlagsInCatalog(
     }
 }
 
+// The graph owns all strings used by the traversal. Keep it alive until every
+// selected table name has been copied into the result.
+static void includeInheritanceDescendants(const inheritance_graph::Image& graph,
+                                         std::set<std::string>& tables) {
+    std::map<std::string_view, std::vector<std::string_view>> children;
+    for (const auto& edge : graph.edges) children[edge.parent].push_back(edge.child);
+    std::vector<std::string_view> pending(tables.begin(), tables.end());
+    while (!pending.empty()) {
+        const auto parent = pending.back();
+        pending.pop_back();
+        const auto found = children.find(parent);
+        if (found == children.end()) continue;
+        for (const auto child : found->second) {
+            if (tables.emplace(child).second) pending.push_back(child);
+        }
+    }
+}
+
 static bool updateInheritanceColumnsInCatalog(
     CatalogManager& catalog, const std::string& dbname,
     const std::string& physicalChildName,
-    const std::string& physicalParentName, bool adding) {
+    const std::string& physicalParentName, bool adding, const inheritance_graph::Image& graph) {
     const auto qualifiedChild =
         CatalogService::logicalName(physicalChildName);
     const std::string childSchema = qualifiedChild.schema.empty()
@@ -2259,16 +2277,10 @@ static bool updateInheritanceColumnsInCatalog(
 
     auto attributes = catalog.findUserAttributes(childRelation->oid);
     std::map<std::string, int32_t> directParentCounts;
-    for (const auto& candidate : g_engine.getTableNames(dbname)) {
-        if (candidate == physicalChildName) continue;
-        const auto children =
-            g_engine.getInheritedChildren(dbname, candidate);
-        if (std::find(children.begin(), children.end(), physicalChildName) ==
-            children.end()) {
-            continue;
-        }
-        const TableSchema parent =
-            g_engine.getTableSchema(dbname, candidate);
+    for (const auto& edge : graph.edges) {
+        if (edge.child != physicalChildName) continue;
+        const auto parent = g_engine.getTableSchema(dbname, edge.parent);
+        if (parent.tablename != edge.parent) return false;
         for (size_t column = 0; column < parent.len(); ++column) {
             ++directParentCounts[parent.cols[column].dataName];
         }
@@ -2316,16 +2328,11 @@ static bool columnHasInheritanceParents(
         // The graph is authoritative for databases created by older builds,
         // whose pg_attribute rows always contained attinhcount=0.
         if (!inherited) {
-            for (const auto& candidate : g_engine.getTableNames(dbname)) {
-                if (candidate == physicalTableName) continue;
-                const auto children =
-                    g_engine.getInheritedChildren(dbname, candidate);
-                if (std::find(children.begin(), children.end(),
-                              physicalTableName) == children.end()) {
-                    continue;
-                }
-                const TableSchema parent =
-                    g_engine.getTableSchema(dbname, candidate);
+            const auto graph = inheritance_graph::read(g_engine.dbPath(dbname) / ".inherits");
+            for (const auto& edge : graph.edges) {
+                if (edge.child != physicalTableName) continue;
+                const auto parent = g_engine.getTableSchema(dbname, edge.parent);
+                if (parent.tablename != edge.parent) return false;
                 for (size_t column = 0; column < parent.len(); ++column) {
                     if (parent.cols[column].dataName == columnName) {
                         inherited = true;
@@ -3368,9 +3375,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         return true;
                     }
                     if (inherited) {
-                        std::cout << "ERROR: cannot drop inherited column \""
-                                  << sub.name << "\"" << std::endl;
-                        return true;
+                        throw DbError("42P16", "cannot drop inherited column \"" + sub.name + "\"");
                     }
                 }
                 // Resolve column dependencies before clearing comments or
@@ -3508,9 +3513,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         return true;
                     }
                     if (inherited) {
-                        std::cout << "ERROR: cannot rename inherited column \""
-                                  << sub.name << "\"" << std::endl;
-                        return true;
+                        throw DbError("42P16", "cannot rename inherited column \"" + sub.name + "\"");
                     }
                 }
                 std::vector<ViewRenamePlan> viewRenames;
@@ -4628,10 +4631,8 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 const auto resolvedParent = resolveInheritanceParent(s, sub.parentTable, tableName);
                 if (!resolvedParent) return true;
                 const auto& parentName = *resolvedParent;
-                if (parentName == tableName) {
-                    std::cout << "A table cannot inherit from itself" << std::endl;
-                    return true;
-                }
+                if (parentName == tableName && sub.action == AlterTableStmt::Action::Inherit)
+                    throw DbError("42P07", "circular inheritance not allowed");
 
                 if (sub.action == AlterTableStmt::Action::Inherit) {
                     const TableSchema childSchema =
@@ -4742,25 +4743,6 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         childChecks.erase(matching);
                     }
 
-                    // Adding parent -> child is cyclic if parent is already
-                    // reachable below child in the persisted graph.
-                    std::vector<std::string> pending{tableName};
-                    std::set<std::string> visited;
-                    while (!pending.empty()) {
-                        const std::string current = pending.back();
-                        pending.pop_back();
-                        if (!visited.insert(current).second) continue;
-                        for (const auto& descendant :
-                             g_engine.getInheritedChildren(
-                                 s.currentDB, current)) {
-                            if (descendant == parentName) {
-                                std::cout << "Inheritance cycle is not allowed"
-                                          << std::endl;
-                                return true;
-                            }
-                            pending.push_back(descendant);
-                        }
-                    }
                 }
 
                 const auto path =
@@ -4796,6 +4778,10 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                     return true;
                 }
                 if (sub.action == AlterTableStmt::Action::Inherit) {
+                    std::set<std::string> descendants{tableName};
+                    includeInheritanceDescendants(graph, descendants);
+                    if (descendants.count(parentName))
+                        throw DbError("42P07", "circular inheritance not allowed");
                     int32_t highest = 0;
                     for (const auto& edge : graph.edges)
                         if (edge.child == tableName) highest = std::max(highest, edge.sequence);
@@ -4815,7 +4801,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         if (!updateInheritanceColumnsInCatalog(
                                 catalog, s.currentDB, tableName, parentName,
                                 sub.action ==
-                                    AlterTableStmt::Action::Inherit) ||
+                                    AlterTableStmt::Action::Inherit, graph) ||
                             !updateTableHierarchyFlagsInCatalog(
                                 catalog, s.currentDB, parentName) ||
                             !catalog.persistAll()) {
@@ -5417,19 +5403,7 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
     }
     if (!stmt->only) {
         const auto graph = inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits");
-        std::map<std::string_view, std::vector<std::string_view>> children;
-        for (const auto& edge : graph.edges) children[edge.parent].push_back(edge.child);
-
-        std::vector<std::string_view> pending(targets.begin(), targets.end());
-        while (!pending.empty()) {
-            const auto parent = pending.back();
-            pending.pop_back();
-            const auto found = children.find(parent);
-            if (found == children.end()) continue;
-            for (const auto child : found->second) {
-                if (targets.emplace(child).second) pending.push_back(child);
-            }
-        }
+        includeInheritanceDescendants(graph, targets);
     }
 
     // An ordinary inheritance child does not inherit its parent's foreign keys.
@@ -9132,9 +9106,11 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
         return true;
     }
 
-    const auto directInheritanceChildren =
-        g_engine.getInheritedChildren(s.currentDB, tname);
-    if (!directInheritanceChildren.empty()) {
+    const auto inheritance = inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits");
+    std::vector<std::string> inheritanceParents;
+    for (const auto& edge : inheritance.edges) {
+        if (edge.child == tname) inheritanceParents.push_back(edge.parent);
+        if (edge.parent != tname) continue;
         if (stmt->cascade) {
             // The catalog does not yet model inheritance dependencies in a
             // drop plan.  Never detach surviving descendants silently under
@@ -9146,8 +9122,8 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
         } else {
             std::cout << "ERROR: cannot drop table \"" << logicalName
                       << "\" because table \""
-                      << directInheritanceChildren.front()
-                      << "\" inherits from it" << std::endl;
+                      << edge.child
+                      << "\" inherits from it (SQLSTATE 2BP01)" << std::endl;
         }
         return true;
     }
@@ -9196,18 +9172,6 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
                              "(SQLSTATE 2BP01)" << std::endl;
                 return true;
             }
-        }
-    }
-
-    std::vector<std::string> inheritanceParents;
-    for (const auto& candidate :
-         g_engine.getTableNames(s.currentDB)) {
-        if (candidate == tname) continue;
-        const auto children =
-            g_engine.getInheritedChildren(s.currentDB, candidate);
-        if (std::find(children.begin(), children.end(), tname) !=
-            children.end()) {
-            inheritanceParents.push_back(candidate);
         }
     }
 
