@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 清空表时保护归档数据和物化视图
+
+`24460364` 修复了跟随外键时多清普通继承子表的问题。`67a31a28` 会在清空前识别视图、索引和序列，选错对象后可以回到保存点，保住事务先前的写入。`1efaa223` 缩短了本机磁盘上部分自动提交操作的备份时间。继承、事务化 DDL 和保存点三项仍为部分实现。多表命令中的逐表 `ONLY`、表名后的 `*` 和通过 SQL 创建独立分区仍有差距。[数据和重启测试](test-report.md#truncate-table-kinds) · [级联测试](test-report.md#truncate-cascade-inheritance) · [不同表大小的耗时](performance-report-2026-10-30.md#truncate-backup-overlap)
+
 ## 2026-11-30 · 清空多张表时遇到锁冲突
 
 `a861d29e` 在同一次清空操作中先锁住所有表。即使订单表被另一笔预备事务占用，书目表的数据也能保留。已验证单表、多表、保存点、回滚和恢复。事务与保存点事项 `TXN-05` 仍为部分实现。[功能测试](test-report.md#truncate-locked-group) · [性能对照](performance-report-2026-10-30.md#truncate-locked-group-cost)
