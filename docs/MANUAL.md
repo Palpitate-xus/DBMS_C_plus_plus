@@ -4398,6 +4398,8 @@ host    all       all       0.0.0.0/0       reject
 
 本项目可以在本机预览已提交的表改动。用发布规则选择表和操作，再用复制槽读取结果。可用的预览格式为 `dbms_test_decoding` 和 `dbms_pgoutput_preview`。跨服务器传输、订阅端自动写入和同步确认仍待实现。[复制模块说明](../src/replication/README.md) · [兼容性说明](compatibility-contract.md)
 
+两个人同时修改同一条同步规则时，后来的修改会等待。若给当前连接设置了 `lock_timeout`，等待超时会返回 `55P03`。只读事务不能修改同步规则。当前版本在撤销预备事务后仍可能保留成员修改。[测试结果](test-report.md#publication-name-writers)
+
 <a id="pause-publication"></a>
 ### 暂停记录一张表的改动
 
