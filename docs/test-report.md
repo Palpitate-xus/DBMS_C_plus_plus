@@ -41,6 +41,13 @@
 
 正式构建 `0cea45b4` 验证了旧式五字段规则、表名包含空格、带或不带最后一个换行、改名以及移除成员。无效规则包括多余选项、无效开关、空行、回车和零字节。即使前面已找到匹配规则，后面的损坏仍会阻止读取。逻辑复制的提交、撤销和待确认写入均通过。使用旧格式规则强制重启，再核对数据和复制结果，也通过了对损坏文件返回 `58030` 的检查。[目录测试](../tests/publication_membership_read_error_test.cpp) · [写入故障测试](../tests/publication_write_preflight_test.cpp) · [性能对照](performance-report-2026-10-30.md#publication-rule-read-cost)
 
+<a id="publication-storage-names"></a>
+## 2026-11-30 · 同步规则遇到名字相似的表时如何选表
+
+在同一数据库创建 `cargo` 和 `public__cargo`，通过 SQL 确认目录中有两张表，再临时移走 `cargo` 的结构文件。此时为 `public.cargo` 创建同步规则，版本 `f3874122` 报告成功，保存的规则却指向另一张表 `public__cargo`。版本 `1498718b` 返回 `42P01`，没有写入错误的规则。明确指定 `public.public__cargo` 仍然成功。注册的测试在结束时放回结构文件。[协议回归](../tests/logical_tuple_encoding_protocol_e2e_test.py)
+
+另在一次性数据库内构造旧式文件布局，让目录中的 `cargo` 对应引擎以 `public__cargo` 为文件名写出的结构和数据。新旧版本都能选择这一张表。这个用例使用人工构造的布局。另用正常 SQL 建立名为 `public__cargo` 的表并强制重启，检查到只有明确指定它的规则能收到随后写入的记录。新版还通过了表名解析、数据回滚与重启、预备事务重试和复制输出检查。[表名解析与重启结果](#publication-qualified-membership) · [设置规则的耗时](performance-report-2026-10-30.md#publication-storage-lookup-cost)
+
 <a id="publication-qualified-membership"></a>
 ## 2026-11-30 · 按模式和搜索顺序选择同步表
 
