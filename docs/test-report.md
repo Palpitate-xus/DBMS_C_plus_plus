@@ -12,6 +12,13 @@
 
 另在旧版 `21aeef82` 和新版分别写入预备事务，在最终提交或撤销时让状态文件删除失败。确认旧文件仍在磁盘上后，立即强制结束进程。四组均用新版重启，随后把同一编号用于新事务并提交。再次强制重启后，旧事务的行符合第一次决定，新事务的行也已保存。
 
+<a id="concurrent-rollback-repair"></a>
+## 2026-11-30 · 两个连接修改同一张表时可以分别回滚和提交
+
+版本 `bceebddf` 在判断事务是否互相等待时，同时查看当前请求和实际持锁者。一个连接读到自己已经锁住的数据页时，内层读取结束后继续保留外层的锁。另在 `ON CONFLICT DO NOTHING` 跳过已有记录时，只撤销本次检查新取得的键锁，保留前面记录和触发器已经取得的锁。[锁等待回归](../tests/lock_manager_concurrency_test.cpp) · [嵌套读取回归](../tests/table_scan_streaming_test.cpp) · [导入与触发器回归](../tests/on_conflict_constraint_protocol_e2e_test.py)
+
+用两个连接修改同一张有整数主键、唯一编号和文本列的表。第一个连接两次修改前 12 行后回滚，另一个连接修改后 12 行并提交。交替调整发出回滚和提交的先后顺序，每轮核对全部 24 行的列值和文本长度，并通过唯一编号查找两条记录。新版 400 轮全部通过。每三轮强制结束并重启一次，133 次重启后重复核对。旧版同场景 400 轮中有 4 轮回滚报错。保留锁的读取、已有死锁、保存点、唯一索引、触发器和预备事务恢复也已单独验证。[旧版测试与错误](#concurrent-rollback-page-wait) · [操作耗时](performance-report-2026-10-30.md#concurrent-rollback-timing)
+
 <a id="nested-heap-page-lock-baseline"></a>
 ## 2026-11-30 · 内层读取提前释放了外层正在使用的页锁
 
@@ -85,6 +92,15 @@
 另让第一个连接修改规则后暂缓提交。第二个连接能修改另一条规则，也能向账单表写入数据。它再修改第一条规则时，PostgreSQL 在设定的 160 毫秒锁等待期限后返回 `55P03`，第一个连接提交后重试成功。本库在第一个连接提交前就返回成功。PostgreSQL 修改发布规则时先锁住对应的发布对象，再重新读取它。[PostgreSQL 18.6 修改发布规则的实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/publicationcmds.c#L1417-L1439)
 
 在三个独立的 `BEGIN READ ONLY` 事务中分别创建、修改和删除规则，PostgreSQL 18.6 三次都返回 `25006`，本库 `f3874122` 三次都报告成功。
+
+<a id="publication-member-lock-baseline"></a>
+### 修改同步规则时，哪些表还能写入或清空
+
+用两个连接把一条规则从账单表改为退款表，另有一张标签表始终不参与。分别在修改尚未提交、执行 `PREPARE TRANSACTION` 后、最终撤销后，用第二个连接对每张表插入一行、把它加入另一条新规则、清空它。每次添加成员都用独立的空规则，逐条核对命令标签或错误码。锁等待期限为 150 毫秒。
+
+PostgreSQL 18.6 在前两个阶段都允许向三张表插入数据。把账单或退款加入另一条规则、清空这两张表都返回 `55P03`。相同操作用于标签表则成功。撤销后所有操作成功。本库 `1498718b` 在修改尚未提交时允许把三张表加入其他规则，但清空任一张表都超时。事务进入预备状态后，三张表都能加入其他规则，也都能清空。PostgreSQL 在更换同步成员时，对新加入和被移除的表都取得 `ShareUpdateExclusiveLock`。[PostgreSQL 打开新成员](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/publicationcmds.c#L1548-L1578) · [PostgreSQL 处理要移除的成员](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/publicationcmds.c#L1240-L1256)
+
+另用两条独立连接逐一检查 `LOCK TABLE` 的八种模式。第一个连接持锁，第二个使用 `NOWAIT` 请求一把锁。PostgreSQL 18.6 的 64 种组合均与其锁冲突表一致。本库同一版本中，第一条命令有四种模式返回 `42601`。在可以继续测试的 32 种组合中，有 18 种的成功或错误码与 PostgreSQL 不同。[PostgreSQL 表锁及冲突对照](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-TABLES)
 
 <a id="publication-relation-baseline"></a>
 ### 指定发布表时的差距

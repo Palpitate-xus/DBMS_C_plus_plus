@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-11-30 · 同一张表上的并发回滚
+
+一名用户回滚、另一名用户提交时，本库 `bceebddf` 在同一张表的不同行上连续通过 400 轮验证，133 次重启后数据和唯一索引查询结果均正确。两轮同时提交与回滚的耗时分别为 30.963 和 29.345 毫秒，PostgreSQL 18.6 为 0.356 和 0.477 毫秒。显式表锁模式和同步规则修改期间的表锁仍有差距。[并发验证](test-report.md#concurrent-rollback-repair) · [性能对照](performance-report-2026-10-30.md#concurrent-rollback-timing) · [表锁对照](test-report.md#publication-member-lock-baseline)
+
 ## 2026-11-30 · 指定发布规则中的表
 
 PostgreSQL 将表的对象编号写入发布规则目录。本库先按目录中的模式和搜索路径解析表，再把解析出来的存储表名写入原有规则文件。测试覆盖同名表、改名和重新使用旧表名。发布规则的事务可见性仍待修复。[PostgreSQL 发布成员目录](https://www.postgresql.org/docs/18/catalog-pg-publication-rel.html) · [两库对照](test-report.md#publication-qualified-membership)

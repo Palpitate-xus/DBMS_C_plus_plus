@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-11-30 · 同一张表上的并发回滚
+
+一名用户回滚、另一名用户提交时，本库 `bceebddf` 在同一张表的不同行上连续通过 400 轮验证，133 次重启后数据和唯一索引查询结果均正确。两轮同时提交与回滚的耗时分别为 30.963 和 29.345 毫秒，PostgreSQL 18.6 为 0.356 和 0.477 毫秒。显式表锁模式和同步规则修改期间的表锁仍有差距。[并发验证](test-report.md#concurrent-rollback-repair) · [性能对照](performance-report-2026-10-30.md#concurrent-rollback-timing) · [表锁对照](test-report.md#publication-member-lock-baseline)
+
 ## 2026-11-30 · 通过模式名选择同步表
 
 按模式或搜索顺序选择发布成员后，已核对重启、改名和删除重建后的复制记录。`1498718b` 减少了设置多张表时重复读取目录的工作，并修复了表结构文件缺失时可能选错同名文件的问题。`REPL-08` 保持部分实现，跨连接的规则可见性仍待修复。[功能测试](test-report.md#publication-qualified-membership) · [设置规则的开销](performance-report-2026-10-30.md#publication-storage-lookup-cost)
