@@ -19,6 +19,13 @@
 
 本库在 `03a9ab1f` 的查询结果是 `42P01`，还没有提供该视图。仅加入视图的试验版本能列出表和列，但会提前显示另一连接未提交的退款表。仓库附有可重复运行的保存点对照，覆盖带逗号的列名、名为 `NULL` 的列、返回的空值和撤销后的成员。[SQL 测试](../tests/compat/known_gaps/publication_membership_savepoint.sql)
 
+<a id="ordinary-inherited-dml"></a>
+## 2026-11-30 · 更新或删除订单时，是否处理子表里的行
+
+在父表、两张地区子表和它们共同的日报表中各插入一行，四行的数量都是 2。PostgreSQL 18.6 执行 `UPDATE branch_orders SET qty=qty+1 WHERE qty=2` 后，四行都变成 3，返回 `UPDATE 4`。项目版本 `d4975edc` 返回 `UPDATE 1`，子表里的三行仍是 2。撤销后从东区子表删除匹配行，PostgreSQL 删除东区和日报表的两行，项目只删除东区的一行。
+
+简单查询和扩展查询各测了 5 种目标、2 种操作，逐表核对存储的值、返回的行、命令行数和撤销结果。20 次对照中有 14 次结果不同。仓库中的 SQL 可以重现其中的更新、删除和保存点结果。[SQL 对照](../tests/compat/known_gaps/inherited_update_delete.sql)
+
 <a id="truncate-target-order"></a>
 ## 2026-11-30 · 同一条命令中为每张表选择清空范围
 
