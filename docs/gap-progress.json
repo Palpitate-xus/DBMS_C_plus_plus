@@ -21,7 +21,8 @@
       ],
       "verification": [
         "642ec622 uses the same scan, group, sort and row bounds for inherited grouped SELECT and EXPLAIN ANALYZE. Tested five input rows across a diamond and three groups, a limit with offset, a nonexecuted LIMIT 0 and effects of a volatile FILTER.",
-        "Plain EXPLAIN did not execute the predicate. SQLSTATE 22012 was returned when analysis reached division by zero. Changes to child membership became visible in the same transaction and were undone at the savepoint. CASE probes passed."
+        "Plain EXPLAIN did not execute the predicate. SQLSTATE 22012 was returned when analysis reached division by zero. Changes to child membership became visible in the same transaction and were undone at the savepoint. CASE probes passed.",
+        "With 512 rows and 256 groups, ordinary page medians changed from 48.59 / 92.94 ms to 50.51 / 69.15 ms. PostgreSQL 18.6 took 2.51 / 3.69 ms. Both old ANALYZE runs wrongly produced zero output rows."
       ]
     },
     {

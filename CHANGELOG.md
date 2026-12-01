@@ -5,7 +5,7 @@
 
 总表和地区表一共存了五笔订单。查询按地区返回三组时，运行 `EXPLAIN ANALYZE` 也会显示三组，还能看到用了哪些表。
 
-2026-12-01 · [查询示例](docs/MANUAL.md#explain-inherited-groups) · [测试结果](docs/test-report.md#explain-inherited-groups-dec01)
+2026-12-01 · [查询示例](docs/MANUAL.md#explain-inherited-groups) · [测试结果](docs/test-report.md#explain-inherited-groups-dec01) · [查询耗时](docs/performance-report-2026-10-30.md#explain-inherited-groups-cost)
 
 </details>
 

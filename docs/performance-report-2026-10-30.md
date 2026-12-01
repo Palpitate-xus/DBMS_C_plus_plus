@@ -4,6 +4,41 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="explain-inherited-groups-cost"></a>
+## 2026-12-01 · 继承分组查询的排序、分页与计划开销
+
+16 张表一共 512 笔订单，分别组成 8 个和 256 个分组。所有查询都按汇总数量和地区排序，分页查询跳过两组，再取三组。旧版直接查询的行值正确，`EXPLAIN ANALYZE` 在两轮中均误报 0 行。表中只计入正确结果的耗时。
+
+两轮在同机 TCP 上交替运行三个服务，各轮先预热两次，再取七次的中位数，单位为毫秒。每次逐组核对普通查询的列名、笔数、总量和顺序。对分析命令解析 JSON，核对最后实际返回的行数。第二轮服务启动顺序相反，每次重复也交替查询顺序。
+
+| 分组数 | 命令 | 旧版 `c06b000f` | 新版 `642ec622` | PostgreSQL 18.6 |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | SELECT · 完整结果 | 33.70 / 33.75 | 32.30 / 30.56 | 2.35 / 1.61 |
+| 8 | EXPLAIN ANALYZE · 完整结果 | 误报 0 行 | 39.83 / 38.09 | 3.50 / 3.06 |
+| 8 | SELECT · 跳过两组后取三组 | 36.26 / 39.09 | 33.32 / 35.60 | 1.49 / 1.78 |
+| 8 | EXPLAIN ANALYZE · 跳过两组后取三组 | 误报 0 行 | 43.51 / 43.15 | 3.27 / 3.84 |
+| 256 | SELECT · 完整结果 | 48.53 / 52.10 | 47.91 / 53.50 | 7.62 / 7.29 |
+| 256 | EXPLAIN ANALYZE · 完整结果 | 误报 0 行 | 46.50 / 47.63 | 2.43 / 3.93 |
+| 256 | SELECT · 跳过两组后取三组 | 48.59 / 92.94 | 50.51 / 69.15 | 2.51 / 3.69 |
+| 256 | EXPLAIN ANALYZE · 跳过两组后取三组 | 误报 0 行 | 47.12 / 53.18 | 3.42 / 2.57 |
+
+256 个分组时，两轮分页查询从旧版的 48.59 / 92.94 毫秒变为 50.51 / 69.15 毫秒。同机 PostgreSQL 18.6 为 2.51 / 3.69 毫秒。
+
+8 个分组的分页查询两轮都更快。256 个分组的分页结果一轮变慢、一轮变快，旧版本身在两轮间也有较大波动。
+
+复测时创建 `explain_cost_0(zone int, qty int, note text)`，其余 15 张表继承这张总表。表号从 0 到 15，每张表的行号从 0 到 31。地区编号为 `(表号*32+行号)%分组数`，每笔数量为 `行号+2*表号+地区编号`，备注统一为 `parcel`。
+
+```sql
+SELECT zone, count(*), sum(qty) AS total
+FROM explain_cost_0
+GROUP BY zone
+HAVING zone = 0 OR sum(qty) > 2
+ORDER BY total DESC, zone
+LIMIT 3 OFFSET 2;
+```
+
+去掉最后一行即可测完整结果。测计划时在同一查询前加 `EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF, SUMMARY OFF)`。本库两版使用同一套 GCC 13 优化选项。[功能对照](test-report.md#explain-inherited-groups-dec01)
+
 <a id="inherited-having-cost"></a>
 ## 2026-12-01 · 直接在数据库筛选各地区的统计结果
 
