@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 触发器怎样看到整批改动
+
+PostgreSQL 18.6 按被改动的表和操作收集记录。同一条语句里的逐行和逐语句触发器可以共用这批记录。SQLite 只在逐行触发器中提供当前行的 `OLD` 和 `NEW`。DuckDB 的 `MERGE … RETURNING` 把改动直接返回给调用方，不是给触发器提供一张可查询的表。[PostgreSQL 如何收集记录](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/trigger.c#L4625-L4648) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html#description) · [DuckDB MERGE](https://duckdb.org/docs/stable/sql/statements/merge_into.html#returning)
+
+本库现在为受测的普通删除共用一批实际删除的记录，函数读取时不必先写入一张临时表。删除普通继承表时，也会收集这次删掉的子表行。普通单表插入和更新的逐语句触发器仍有差距。[功能测试](test-report.md#trigger-change-sets-20261201)
+
 ## 2026-12-01 · 删除或改号时，怎样找到有引用的表
 
 PostgreSQL 18.6 的外键触发器按约束编号取定义，并核对触发器关联的表。SQLite 说明了删除主表记录时如何在已知的引用表中找匹配记录，以及为什么建议给引用列建索引。DuckDB 1.4.4 从已绑定的约束直接获取另一张表，再检查常驻数据及事务中的索引。[PostgreSQL 约束读取](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/ri_triggers.c#L2072-L2207) · [SQLite 外键索引](https://sqlite.org/foreignkeys.html#fk_indexes) · [DuckDB 外键检查](https://raw.githubusercontent.com/duckdb/duckdb/v1.4.4/src/storage/data_table.cpp#L491-L553)

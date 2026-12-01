@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="trigger-change-sets-20261201"></a>
+## 2026-12-01 · 在触发器中核对整批删除的记录
+
+在本库的调试构建中，普通删除和 `ONLY` 分别通过 23 和 27 项检查，核对了零行删除、触发顺序、二进制返回值、撤销和强制重启。[单表和 ONLY 测试](../tests/trigger_delete_statement_protocol_e2e_test.py)
+
+逐行和逐语句触发器同时启用时，单表和继承表的 23、25 项检查覆盖了共同读取一批记录、未通过 `WHEN` 的行仍包含在结果中、事务撤销和已提交记录在重启后仍正确。另一个 C++ 测试直接核对了逐行与逐语句触发器使用的是同一个行集。继承表的 `OLD TABLE`、`NEW TABLE` 两种声明顺序各通过 29 项，核对列顺序不同的子表、真实空值、空字符串、文字 `NULL` 及重启后的行值。[逐行测试](../tests/trigger_delete_row_transition_protocol_e2e_test.py) · [共享记录测试](../tests/inherited_table_write_triggers_test.cpp) · [继承表测试](../tests/inherited_trigger_transition_protocol_e2e_test.py)
+
+PostgreSQL 18.6 与本库都通过了 27 项同名表检查、100 项读写和加锁检查，以及 31 项定义检查。在旧构建中，`MERGE INTO` 用同名普通表替代了本应只读的行集。新构建拒绝该写入，名称显式带 `public` 时仍能修改真实表。函数调用的另一个普通函数也仍读取真实表。旧构建曾允许 `BEFORE DELETE` 声明行集，新构建在创建时拒绝，并核对错误后的保存点恢复。[同名表测试](../tests/trigger_transition_alias_scope_protocol_e2e_test.py) · [MERGE 和加锁测试](../tests/trigger_transition_statement_boundaries_protocol_e2e_test.py) · [定义测试](../tests/trigger_transition_definition_protocol_e2e_test.py)
+
+六个正式测试在本库的调试构建共通过 314 项检查，PostgreSQL 18.6 共通过 309 项。两库按各自当前支持的写法声明函数返回类型，PostgreSQL 不执行本库的强制重启步骤。本库另通过 11 组既有客户端回归和两个 C++ 测试，并用客户端执行了手册中的例子，核对文本和二进制结果。未运行全仓测试。普通单表插入和更新在改动零行时没有执行应运行的逐语句触发器，本次没有修复。[兼容说明](compatibility-contract.md#trigger-change-sets-20261201)
+
 <a id="incoming-foreign-key-tables-20261201"></a>
 ## 2026-12-01 · 改表前后，删除和改号都使用当前外键
 

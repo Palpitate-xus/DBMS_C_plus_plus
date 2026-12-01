@@ -3837,6 +3837,39 @@ SELECT id FROM deleted_order_log;
 
 删除会处理三条订单，查询只返回订单 1。数据库在删掉一行后立即检查这一行的 `WHEN`，在整条删除语句结束时才执行通过条件的函数。这个例子使用本库目前支持的整数返回函数。PostgreSQL 的 `RETURNS trigger` 和用 `BEFORE DELETE` 返回空值来跳过删除的写法还未完整支持。此处验证的是从普通总表删除并访问子表的路径。[测试范围](test-report.md#inherited-delete-trigger-when-20261201)
 
+<a id="archive-deleted-orders"></a>
+### 一次记下这次删掉的所有订单
+
+`OLD TABLE` 让触发器在删除完成后看到这条语句删掉的所有行。下面用一次插入把它们存到记录表，空值仍是空值。
+
+```sql
+CREATE TABLE active_orders (id integer PRIMARY KEY, note text);
+CREATE TABLE archived_orders (id integer, note text);
+INSERT INTO active_orders VALUES (1, NULL), (2, 'NULL'), (3, 'keep');
+
+CREATE FUNCTION archive_removed_orders() RETURNS integer LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO archived_orders SELECT id, note FROM removed_orders;
+    RETURN 0;
+END
+$$;
+
+CREATE TRIGGER archive_removed_orders
+    AFTER DELETE ON active_orders
+    REFERENCING OLD TABLE AS removed_orders
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION archive_removed_orders();
+
+DELETE FROM active_orders WHERE id < 3;
+SELECT id, note, note IS NULL AS missing_note FROM archived_orders ORDER BY id;
+```
+
+结果中订单 1 的 `missing_note` 为真，订单 2 为假。没有删到记录时，函数仍运行，但 `removed_orders` 没有行。撤销删除也会撤销写入记录表的内容。
+
+`removed_orders` 只在这次触发的函数内可读，不是真实表。即使有一张同名普通表，函数里写 `removed_orders` 也只读本次删除的记录。要访问实际的表，请写出它的模式名，例如 `public.removed_orders`。
+
+对普通父表执行删除时，整批记录也可包含子表中实际删掉的行。若在父表上使用 `FOR EACH ROW`，通过 `WHEN` 条件的每次调用仍可读到整批记录，不只当前一行。普通继承子表不能声明带 `OLD TABLE` 的逐行触发器，但仍可使用逐语句触发器。当前受测的写法和限制见[兼容说明](compatibility-contract.md#trigger-change-sets-20261201)。
+
 ---
 
 ## 15. 分区表
