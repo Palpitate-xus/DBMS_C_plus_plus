@@ -23,7 +23,8 @@
       ],
       "verification": [
         "c06b000f matched PostgreSQL 18.6 for group keys, hidden aggregate calls, NULL and subtotal masks, FILTER, DISTINCT, ordered aggregates and functional dependence on a primary key.",
-        "Verified extended text and binary parameters, cold reads and two-session transaction visibility after rollback and forced restart. A HAVING subquery and CASE syntax still differ."
+        "Verified extended text and binary parameters, cold reads and two-session transaction visibility after rollback and forced restart. HAVING subqueries, CASE without a preceding WHERE clause and the separate EXPLAIN ANALYZE path still differ.",
+        "At 512 rows across 16 tables the corrected SQL took 38.98 / 45.67 ms; the original client-side workaround took 33.09 / 22.61 ms. Reusing computed SUM saved 1.38 / 4.13 ms in a paired build test."
       ]
     },
     {

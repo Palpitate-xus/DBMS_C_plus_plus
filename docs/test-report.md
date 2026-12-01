@@ -12,9 +12,9 @@
 
 按表达式分组时，筛选可以使用该表达式。汇总值可以使用加法、`DISTINCT`、`FILTER` 或排序，即使这个汇总值没有出现在结果里。使用 `ROLLUP` 时，同一笔订单供多个小计使用，但测试中的序列函数只执行五次，与五笔输入相符。分组包含主键时也对照了直接筛选同一行的名称，小计省略主键时则返回 `42803`。[扩展 SQL 对照](../tests/compat/cases/inherited_having_aggregates.sql)
 
-两连接测试还核对了事务提交、保存点撤销和强制停止服务后恢复。冷启动回归用相同的查询检查了子表金额和门店小计。[冷启动回归](../tests/inherited_table_source_protocol_e2e_test.py)
+另对一张总表和三张子表生成了 48 笔订单，用 90 条查询核对行值、列名和返回状态。两连接测试还核对了事务提交、保存点撤销和强制停止服务后恢复。冷启动回归用相同的查询检查了子表金额和门店小计。[冷启动回归](../tests/inherited_table_source_protocol_e2e_test.py) · [筛选耗时](performance-report-2026-10-30.md#inherited-having-cost)
 
-在 `HAVING` 里写子查询仍有差异。没有 `WHERE` 时，受测的两种 `CASE` 写法也会报错。带 `WHERE qty > 0` 的对照查询正常返回。[剩余用例](../tests/compat/known_gaps/inherited_group_having_nested.sql)
+在 `HAVING` 里写子查询仍有差异。没有 `WHERE` 时，受测的两种 `CASE` 写法也会报错。带 `WHERE qty > 0` 的对照查询正常返回。`EXPLAIN ANALYZE` 使用单独的执行路径。在一组含空值的订单测试中，直接查询返回 3 组，执行计划却显示 0 组。[剩余用例](../tests/compat/known_gaps/inherited_group_having_nested.sql)
 
 <a id="inherited-groups-dec01"></a>
 ## 2026-12-01 · 按地区统计分散在多张表里的订单
