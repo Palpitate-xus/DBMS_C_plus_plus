@@ -1,27 +1,27 @@
 # 更新日志
 
 <details>
-<summary>可以查询哪些表和列正在同步</summary>
+<summary>查看哪些表、哪些列会同步</summary>
 
-例如，订单和退款分别存在两张表里。查询 `pg_publication_tables` 可以看到一条同步规则选了哪些表，以及每张表会同步哪些列。其他连接要等到提交后，才会看到你刚改的名单。
+查询 `pg_publication_tables` 可以看到哪些表在同步名单里、每张表选了哪些列。比如，你把退款表加进名单，提交后其他连接就能看到它。
 
 2026-11-30 · [查询示例](docs/MANUAL.md#22-复制与高可用) · [测试结果](docs/test-report.md#publication-membership-session-visibility)
 
 </details>
 
 <details>
-<summary>回到保存点后，会释放后来加的表锁</summary>
+<summary>回到保存点时，后来锁住的表会解锁</summary>
 
-例如，先查询订单，设一个保存点，再写入退款表。回到保存点后，另一连接就可以独占退款表。先前查询订单时取得的锁会一直保留到事务结束。
+假设你先查了订单，设下保存点，然后写入退款表。用 `ROLLBACK TO` 回到保存点后，其他连接就可以独占退款表。订单表上的锁会保留到事务结束。
 
 2026-11-30 · [表锁测试](docs/test-report.md#relation-lock-modes-and-savepoints)
 
 </details>
 
 <details>
-<summary>父表和子表可以一起删除</summary>
+<summary>一条命令就能同时删除父表和子表</summary>
 
-例如，地区订单表继承了总订单表。现在可以在一条 `DROP TABLE` 命令里同时写出两张表的名字，先写哪张都可以。
+如果 `east_orders` 继承了 `orders`，执行 `DROP TABLE orders, east_orders` 就能一起删除这两张表。两个表名也可以交换顺序。
 
 2026-11-30 · [删除测试](docs/test-report.md#drop-inherited-group)
 
