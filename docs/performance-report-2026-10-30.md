@@ -4,6 +4,21 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="inherited-delete-trigger-when-cost-20261201"></a>
+## 2026-12-01 · 带逐行触发器的删除耗时
+
+在同一台主机上比较旧版 `ba9088d8`、本次改动的 GCC 13.3 优化构建和 PostgreSQL 18.6。总表为 `service_orders(id int PRIMARY KEY, qty int)`，子表声明 `(PRIMARY KEY(id)) INHERITS(service_orders)`，两表各 8 行，分别使用编号 0–7 和 8–15，数量均为 10。两张表各装一个无条件的 `BEFORE DELETE` 和 `AFTER DELETE` 逐行触发器。每个函数向 `order_check(id int, phase text)` 写入 `OLD.id` 和对应的 `B` 或 `A`。本库的函数返回整数，PostgreSQL 的函数返回删除前的行。
+
+每次先执行 `BEGIN`，再用 `DELETE FROM service_orders WHERE id < N`，从发送 DELETE 到收到完整回复计时。不计建表、检查结果和撤销。每次核对删除行数、剩余行、每笔删除的两条触发器记录，以及 `ROLLBACK` 恢复全部 16 行并清空记录。两版本地实例关闭自动清理和自动统计，参考实例关闭自动清理。各组预热两次后取七次中位数，交替执行版本，第二轮反转顺序。
+
+| 删除行数 | 旧版，毫秒 | 新版，毫秒 | PostgreSQL 18.6，毫秒 |
+| ---: | ---: | ---: | ---: |
+| 0 | 8.453 / 6.888 | 11.564 / 5.033 | 1.784 / 1.151 |
+| 2 | 25.598 / 34.404 | 25.709 / 23.239 | 1.207 / 1.718 |
+| 16 | 123.546 / 205.388 | 170.700 / 251.198 | 1.154 / 2.192 |
+
+删除 16 行时，新版两轮中位数都更慢，分别增加约 38% 和 22%。七次样本的范围分别是旧版 86–163 / 161–302 毫秒，新版 103–402 / 160–544 毫秒。没有删除或只删两行时，两轮趋势不一致。此改动修复的是触发器条件和运行顺序，不是提速。计时没有使用旧版少写一条审计记录的条件场景，避免把实际完成的工作量不同误当成速度差。[功能测试](test-report.md#inherited-delete-trigger-when-20261201)
+
 <a id="heap-delete-page-batch-cost-20261201"></a>
 ## 2026-12-01 · 普通表批量删除的日志量和耗时
 

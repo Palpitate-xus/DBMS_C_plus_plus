@@ -7980,8 +7980,9 @@ static bool queueInheritedAfterRowTrigger(const StorageEngine& engine,
     return true;
 }
 
-static std::string renderAfterUpdateTriggerAction(const StorageEngine::Trigger& trigger,
-        const std::map<std::string, std::string>& newValues) {
+static std::string renderRowTriggerAction(const StorageEngine::Trigger& trigger,
+        const std::string& operation, std::string_view prefix,
+        const std::map<std::string, std::string>& values) {
     std::string action = trigger.action;
     const auto replace = [&](const std::string& name, const std::string& value) {
         size_t pos = 0;
@@ -7990,26 +7991,27 @@ static std::string renderAfterUpdateTriggerAction(const StorageEngine::Trigger& 
             pos += value.size();
         }
     };
-    for (const auto& [name, value] : newValues) replace("NEW." + name, value);
+    for (const auto& [name, value] : values) replace(std::string(prefix) + name, value);
     replace("tg_name", trigger.name);
     replace("tg_when", trigger.timing);
     replace("tg_level", trigger.forEachRow ? "ROW" : "STATEMENT");
-    replace("tg_op", "UPDATE");
+    replace("tg_op", operation);
     replace("tg_relname", trigger.tableName);
     return action;
 }
 
 // Use the actual tuple images, not text replacement. The syntax cache is
 // scoped to this physical writer, while the values and NULL bits change per row.
-class InheritedUpdateTriggerPredicates {
+class InheritedRowTriggerPredicates {
     LocalExpressionSyntax syntax_;
     std::map<std::string, std::string> types_, collations_, values_;
     std::set<std::string> nulls_;
 public:
-    explicit InheritedUpdateTriggerPredicates(const TableSchema& table) {
+    explicit InheritedRowTriggerPredicates(const TableSchema& table, bool hasNewRow = true) {
         for (const auto& col : table.cols) {
             if (col.generatedKind == 'v') continue;
             for (const std::string_view version : {"old.", "new."}) {
+                if (version == "new." && !hasNewRow) continue;
                 const auto name = std::string(version) + col.dataName;
                 types_.emplace(name, col.dataType + (col.isArray ? "[]" : ""));
                 collations_.emplace(name, col.resolvedCollation.empty() ? col.collation : col.resolvedCollation);
@@ -8017,13 +8019,14 @@ public:
         }
     }
 
-    void bind(const StorageEngine::SqlRow& oldRow, const StorageEngine::SqlRow& newRow) {
+    void bind(const StorageEngine::SqlRow& oldRow, const StorageEngine::SqlRow* newRow = nullptr) {
         values_.clear();
         nulls_.clear();
         for (const auto& [name, type] : types_) {
-            const auto& image = name.compare(0, 4, "old.") == 0 ? oldRow : newRow;
-            const auto value = image.find(name.substr(4));
-            if (value == image.end()) throw DbError("XX000", "AFTER trigger lost a tuple field");
+            const auto* image = name.compare(0, 4, "old.") == 0 ? &oldRow : newRow;
+            if (!image) throw DbError("XX000", "trigger lost its NEW tuple");
+            const auto value = image->find(name.substr(4));
+            if (value == image->end()) throw DbError("XX000", "trigger lost a tuple field");
             if (!value->second) nulls_.insert(name);
             values_.emplace(name, value->second.value_or(""));
         }
@@ -8035,10 +8038,10 @@ public:
             values_, nulls_, types_, database, StorageEngine::getRLSUser(), &engine, collations_);
         if (!value.ok)
             throw DbError(value.sqlState.empty() ? "42601" : value.sqlState,
-                          "could not evaluate AFTER UPDATE trigger condition: " + value.error);
+                          "could not evaluate row trigger condition: " + value.error);
         if (value.isNull) return false;
         if (ExprHelper::canonicalResultTypeName(value.typeName) != "boolean")
-            throw DbError("42804", "AFTER UPDATE trigger condition must have type boolean");
+            throw DbError("42804", "row trigger condition must have type boolean");
         return ExprValue("boolean", value.value, false).asBool();
     }
 };
@@ -38834,6 +38837,72 @@ DBStatus StorageEngine::removeInternal(
     }
 
     const bool inheritedTriggers = mutationCallbacks && mutationCallbacks->inheritedTriggerQueue;
+    std::vector<Trigger> inheritedBeforeDelete, inheritedAfterDelete;
+    std::optional<InheritedRowTriggerPredicates> inheritedDeletePredicates;
+    if (triggerExecutor_ && inheritedTriggers) {
+        const auto reduceToRows = [](auto& triggers) {
+            triggers.erase(std::remove_if(triggers.begin(), triggers.end(),
+                [](const Trigger& trigger) { return !trigger.forEachRow; }), triggers.end());
+            std::sort(triggers.begin(), triggers.end(),
+                      [](const auto& a, const auto& b) { return a.name < b.name; });
+        };
+        inheritedBeforeDelete = filterTriggers(operationTriggers, tablename, "before", "delete");
+        inheritedAfterDelete = filterTriggers(operationTriggers, tablename, "after", "delete");
+        reduceToRows(inheritedBeforeDelete);
+        reduceToRows(inheritedAfterDelete);
+        const auto hasCondition = [](const auto& triggers) {
+            return std::any_of(triggers.begin(), triggers.end(),
+                [](const Trigger& trigger) { return !trigger.whenCondition.empty(); });
+        };
+        if (hasCondition(inheritedBeforeDelete) || hasCondition(inheritedAfterDelete))
+            inheritedDeletePredicates.emplace(tbl, false);
+    }
+
+    const auto executeInheritedDeleteRow = [&](const std::vector<Trigger>& triggers,
+                                                size_t rowIndex, bool deferred) {
+        if (triggers.empty()) return true;
+        if (inheritedDeletePredicates && std::any_of(triggers.begin(), triggers.end(),
+                [](const Trigger& trigger) { return !trigger.whenCondition.empty(); })) {
+            SqlRow oldRow;
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                const auto& col = tbl.cols[i];
+                if (col.generatedKind == 'v') continue;
+                const auto& nulls = nullColumnsToDelete[rowIndex];
+                const bool isNull = i < nulls.size() && nulls[i];
+                oldRow.emplace(col.dataName, isNull ? SqlCell{} : SqlCell{deletedColumnValue(rowIndex, i)});
+            }
+            inheritedDeletePredicates->bind(oldRow);
+        }
+        std::optional<std::map<std::string, std::string>> oldText;
+        for (const auto& trigger : triggers) {
+            checkForQueryInterrupt();
+            if (!trigger.whenCondition.empty() &&
+                !inheritedDeletePredicates->matches(trigger.whenCondition, dbname, *this)) continue;
+            if (!oldText) {
+                oldText.emplace();
+                for (size_t i = 0; i < tbl.len(); ++i)
+                    oldText->emplace(tbl.cols[i].dataName, deletedColumnValue(rowIndex, i));
+            }
+            auto action = renderRowTriggerAction(trigger, "DELETE", "OLD.", *oldText);
+            stageExecFunctionCtx(*this, trigger.name, trigger.timing, "DELETE", trigger.tableName,
+                                 true, nullptr, &*oldText, &tbl);
+            if (deferred)
+                queueInheritedAfterRowTrigger(*this, mutationCallbacks, action);
+            else if (triggerExecutor_(action))
+                return false;
+        }
+        return true;
+    };
+    const auto inheritedDeleteRow = [&](const auto& triggers, size_t rowIndex, bool deferred) {
+        try {
+            return executeInheritedDeleteRow(triggers, rowIndex, deferred);
+        } catch (...) {
+            // A row predicate or action may raise while the relation is
+            // still held. The statement owner rolls back the actual writes.
+            lockManager_.unlock(tablename);
+            throw;
+        }
+    };
     const auto visitDeletedRows = [&](const auto& invoke) {
         for (size_t i = 0; i < logicalRowsToDelete.size(); ++i) {
             if (logicalRowsToDelete[i].empty() && tbl.len()) continue;
@@ -38846,7 +38915,7 @@ DBStatus StorageEngine::removeInternal(
     // BEFORE DELETE triggers have access to OLD values (the row being deleted).
     // They cannot modify the row (deletion is immutable) but can perform side effects
     // such as logging to an audit table or raising an error to abort the delete.
-    if (triggerExecutor_) {
+    if (triggerExecutor_ && !inheritedTriggers) {
         auto beforeDeleteTriggers = filterTriggers(
             operationTriggers, tablename, "before", "delete");
         const auto rowTrigger = [&](const Trigger& trg, size_t rowIndex) {
@@ -38927,7 +38996,7 @@ DBStatus StorageEngine::removeInternal(
             }
             return true;
         };
-        if (!visitMutationTriggerFirings(beforeDeleteTriggers, inheritedTriggers, visitDeletedRows,
+        if (!visitMutationTriggerFirings(beforeDeleteTriggers, false, visitDeletedRows,
                                          rowTrigger, statementTrigger)) {
             lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
@@ -39012,6 +39081,10 @@ DBStatus StorageEngine::removeInternal(
     // Ordered physical positions put consecutive slots of a page together.
     // Leave single rows and operations with row triggers on the existing path.
     for (size_t delIdx = 0; delIdx < rowRids.size();) {
+        if (!inheritedDeleteRow(inheritedBeforeDelete, delIdx, false)) {
+            lockManager_.unlock(tablename);
+            return DBStatus::IO_ERROR;
+        }
         int64_t rid = rowRids[delIdx];
         uint32_t pageId; uint16_t slotId;
         decodeRid(rid, pageId, slotId);
@@ -39108,6 +39181,12 @@ DBStatus StorageEngine::removeInternal(
         getVM(dbname, tablename)->setAllVisible(pageId, false);
         pa->unpinPage(pageId);
         lockManager_.pageUnlock(dbname, tablename, pageId);
+        // Decide AFTER eligibility on this OLD tuple now, with no page
+        // pinned. The function runs from the enclosing statement's queue.
+        if (!inheritedDeleteRow(inheritedAfterDelete, delIdx, true)) {
+            lockManager_.unlock(tablename);
+            return DBStatus::IO_ERROR;
+        }
         ++delIdx;
     }
 
@@ -39308,7 +39387,7 @@ DBStatus StorageEngine::removeInternal(
     lockManager_.unlock(tablename);
 
     // Fire AFTER DELETE triggers
-    if (triggerExecutor_) {
+    if (triggerExecutor_ && !inheritedTriggers) {
         auto triggers = filterTriggers(
             operationTriggers, tablename, "after", "delete");
         const auto rowTrigger = [&](const Trigger& trg, size_t rowIndex) {
@@ -39357,7 +39436,7 @@ DBStatus StorageEngine::removeInternal(
             stageExecFunctionCtx(*this, trg.name, trg.timing,
                               "DELETE", trg.tableName,
                               trg.forEachRow, nullptr, &oldValues, &tbl);
-            if (!queueInheritedAfterRowTrigger(*this, mutationCallbacks, action) && triggerExecutor_(action)) {
+            if (triggerExecutor_(action)) {
                 return false;
             }
             return true;
@@ -39413,7 +39492,7 @@ DBStatus StorageEngine::removeInternal(
             }
             return true;
         };
-        if (!visitMutationTriggerFirings(triggers, inheritedTriggers, visitDeletedRows,
+        if (!visitMutationTriggerFirings(triggers, false, visitDeletedRows,
                                          rowTrigger, statementTrigger)) {
             return DBStatus::IO_ERROR;
         }
@@ -40231,7 +40310,7 @@ DBStatus StorageEngine::updateInternal(
         afterUpdateTriggers.begin(), afterUpdateTriggers.end(),
         [](const Trigger& trigger) { return trigger.forEachRow; });
     const bool queueAfterUpdateRows = inheritedTriggers && triggerExecutor_ && !afterUpdateTriggers.empty();
-    std::optional<InheritedUpdateTriggerPredicates> inheritedPredicates;
+    std::optional<InheritedRowTriggerPredicates> inheritedPredicates;
     if (queueAfterUpdateRows && std::any_of(afterUpdateTriggers.begin(), afterUpdateTriggers.end(),
             [](const auto& trigger) { return !trigger.whenCondition.empty(); }))
         inheritedPredicates.emplace(tbl);
@@ -42646,7 +42725,7 @@ DBStatus StorageEngine::updateInternal(
             }
             if (queueAfterUpdateRows) {
                 try {
-                    if (inheritedPredicates) inheritedPredicates->bind(oldValues, newValues);
+                    if (inheritedPredicates) inheritedPredicates->bind(oldValues, &newValues);
                     std::optional<std::map<std::string, std::string>> oldText, newText;
                     for (const auto& trigger : afterUpdateTriggers) {
                         checkForQueryInterrupt();
@@ -42667,7 +42746,7 @@ DBStatus StorageEngine::updateInternal(
                                 }
                             }
                         }
-                        auto action = renderAfterUpdateTriggerAction(trigger, *newText);
+                        auto action = renderRowTriggerAction(trigger, "UPDATE", "NEW.", *newText);
                         stageExecFunctionCtx(*this, trigger.name, trigger.timing,
                             "UPDATE", trigger.tableName, true, &*newText, &*oldText, &tbl);
                         queueInheritedAfterRowTrigger(*this, mutationCallbacks, action);
@@ -42736,7 +42815,7 @@ DBStatus StorageEngine::updateInternal(
                 }
                 if (!whenEvaluator_(cond, newValues, {})) return true;
             }
-            const auto action = renderAfterUpdateTriggerAction(trg, newValues);
+            const auto action = renderRowTriggerAction(trg, "UPDATE", "NEW.", newValues);
             stageExecFunctionCtx(*this, trg.name, trg.timing,
                               "UPDATE", trg.tableName,
                               trg.forEachRow, &newValues, oldImage, &tbl);

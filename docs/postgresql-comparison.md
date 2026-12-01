@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 删除一行后，何时检查触发器条件
+
+PostgreSQL 先删除当前行，再判断它的 `AFTER DELETE` 条件，只把满足条件的动作留到语句结束时执行。SQLite 也能在逐行删除触发器中用 `OLD` 读取删除前的值，但没有 PostgreSQL 的逐语句触发器。本库现对从普通父表和子表删除的受测路径使用真实的旧值和这套条件检查顺序。不会改成等全部行删完再补查条件，也不表示所有触发器写法已经一致。[PostgreSQL 触发器规则](https://www.postgresql.org/docs/18/trigger-definition.html) · [SQLite 触发器规则](https://www.sqlite.org/lang_createtrigger.html#description) · [本库对照测试](test-report.md#inherited-delete-trigger-when-20261201)
+
 ## 2026-12-01 · 批量删除怎样记录改动
 
 PostgreSQL 18.6 的删除日志记录包含行在页内的位置，按条件也会记录用于复制的旧键或页图像。SQLite 的日志按被改动的页记录，事务提交由带提交标记的帧确定。DuckDB 为批量删除组织行版本。本库仍使用原有页图像格式。在没有逐行删除触发器的受测普通表中，同一条语句改一页上的多行时，只写一次这一页改动后的内容，撤销仍按原来的行记录完成。[PostgreSQL 18.6 删除源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/access/heap/heapam.c#L2942-L2997) · [SQLite 日志格式](https://www.sqlite.org/fileformat.html#walformat) · [DuckDB 批量改动](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions) · [本库验证](test-report.md#heap-delete-page-batch-20261201)
@@ -10,7 +14,7 @@ PostgreSQL 18.6 的删除日志记录包含行在页内的位置，按条件也�
 
 PostgreSQL 的普通继承表默认包含子表，`ONLY` 限定到指定的表。SQLite 与 DuckDB 不使用这套 PostgreSQL 表继承语法。本库收集所有后代并逐表锁定，确认关系和列没有变化后才开始写入。返回行按总表的列组合，任何一张目标表发生错误都会撤销同一条命令的改动。[PostgreSQL 继承规则](https://www.postgresql.org/docs/18/ddl-inherit.html) · [实测结果](test-report.md#inherited-table-writes-20261201)
 
-PostgreSQL 在每行改完后检查 `AFTER` 触发器的 `WHEN`，只把条件为真的事件留到语句结束时执行。本库在受测继承更新中也采用这一顺序，条件读取的是实际修改前和修改后的值。删除触发器的条件仍有差异。[PostgreSQL 触发器规则](https://www.postgresql.org/docs/18/trigger-definition.html) · [两库对照](test-report.md#inherited-table-writes-20261201)
+PostgreSQL 在每行改完后检查 `AFTER` 触发器的 `WHEN`，只把条件为真的事件留到语句结束时执行。本库在受测继承更新中也采用这一顺序，条件读取的是实际修改前和修改后的值。该版本的删除触发器仍有差异，后续已修正范围见上节。[两库对照](test-report.md#inherited-table-writes-20261201)
 
 ## 2026-12-01 · 只取一页时，哪些数据还需要排序
 

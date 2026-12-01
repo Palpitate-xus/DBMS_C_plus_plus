@@ -6,7 +6,7 @@
 
 对普通表执行受测的 `UPDATE`、`DELETE`、`UPDATE … FROM` 或 `DELETE … USING` 时，默认也处理符合条件的后代。支持表名后的 `*` 和 `ONLY (表名)`。同一子表经多条关系被找到时只处理一次，按列名匹配子表里的实际列。返回列按命令指定的表确定，保存点和两阶段事务能一起撤销或保存多张表的改动。
 
-对这些继承更新，逐行的 `AFTER UPDATE … WHEN` 能比较 `OLD` 和 `NEW`，区分空值与文本，条件出错时整条更新撤销。带条件的逐行删除触发器仍有空值差异。分区表、行级权限以及更多触发器写法不在本轮验证范围内。[操作示例](MANUAL.md#update-and-delete-inherited-records) · [功能和恢复测试](test-report.md#inherited-table-writes-20261201)
+对这些继承更新，逐行的 `AFTER UPDATE … WHEN` 能比较 `OLD` 和 `NEW`。从普通父表删除且同时访问子表时，逐行的 `BEFORE DELETE` 和 `AFTER DELETE` 条件都能从 `OLD` 区分真实空值、空字符串与文字 `NULL`。`AFTER` 条件在每行删除之后判断，通过条件的函数在整条语句结束时运行。条件报错会撤销已做的改动。单表删除、`ONLY`、分区表、行级权限以及更广泛的触发器写法不在本轮触发器验证范围内。[继承表写入](MANUAL.md#update-and-delete-inherited-records) · [删除触发器示例](MANUAL.md#log-deleted-orders-without-notes) · [触发器测试](test-report.md#inherited-delete-trigger-when-20261201)
 
 <a id="deferred-parent-key-rules"></a>
 ## 2026-11-29 · 提交时检查被引用的键

@@ -42,20 +42,12 @@ int main() {
                     trigger.forEachRow = suffix != "statement";
                     trigger.enabled = suffix != "disabled";
                     if (phase == "after" && suffix == "z")
-                        trigger.whenCondition = event == "update" ? "NEW.id > 2" : "child_id_only";
+                        trigger.whenCondition = event == "update" ? "NEW.id > 2" : "OLD.id > 2";
                     assert(g_engine.createTrigger(database, trigger) == DBStatus::OK);
                 }
 
     using Event = std::pair<std::string, int>;
     std::vector<Event> observed;
-    g_engine.setWhenConditionEvaluator([](const std::string& condition, const auto& fresh,
-                                         const auto& prior) {
-        // Legacy DELETE continues to exercise its evaluator hook. UPDATE uses
-        // a SQL expression bound to the actual typed row images.
-        assert(condition == "child_id_only");
-        const auto& row = fresh.empty() ? prior : fresh;
-        return std::stoi(row.at("id")) > 2;
-    });
     g_engine.setTriggerExecutor([&](const std::string& action) {
         const auto& vars = g_engine.getExecFunctionCtx().vars;
         assert(action == vars.at("tg_name"));
@@ -112,7 +104,6 @@ int main() {
     compare("delete", true);
     assert(g_engine.query(database, "shipments", {}, {"id"}, {}).empty());
     assert(g_engine.query(database, "daily", {}, {"id"}, {}).empty());
-    g_engine.setWhenConditionEvaluator({});
     g_engine.setTriggerExecutor({});
     cleanupTestDb(name);
     finalCleanupTestData();

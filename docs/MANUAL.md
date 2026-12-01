@@ -3808,6 +3808,35 @@ CREATE TRIGGER check_age
 DROP TRIGGER update_modified ON users;
 ```
 
+<a id="log-deleted-orders-without-notes"></a>
+### 记下被删除且没有备注的订单
+
+这个例子从总表删除记录，但只为地区子表里没有备注的订单写一条记录。备注写成文字 `'NULL'` 或空字符串时，都不算空值。
+
+```sql
+CREATE TABLE dispatch_orders (id integer, note text);
+CREATE TABLE east_dispatch_orders () INHERITS (dispatch_orders);
+CREATE TABLE deleted_order_log (id integer);
+INSERT INTO east_dispatch_orders VALUES (1, NULL), (2, 'NULL'), (3, '');
+
+CREATE FUNCTION log_unnoted_order() RETURNS integer LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO deleted_order_log VALUES (OLD.id);
+    RETURN 0;
+END
+$$;
+
+CREATE TRIGGER log_unnoted_order
+    AFTER DELETE ON east_dispatch_orders
+    FOR EACH ROW WHEN (OLD.note IS NULL)
+    EXECUTE FUNCTION log_unnoted_order();
+
+DELETE FROM dispatch_orders;
+SELECT id FROM deleted_order_log;
+```
+
+删除会处理三条订单，查询只返回订单 1。数据库在删掉一行后立即检查这一行的 `WHEN`，在整条删除语句结束时才执行通过条件的函数。这个例子使用本库目前支持的整数返回函数。PostgreSQL 的 `RETURNS trigger` 和用 `BEFORE DELETE` 返回空值来跳过删除的写法还未完整支持。此处验证的是从普通总表删除并访问子表的路径。[测试范围](test-report.md#inherited-delete-trigger-when-20261201)
+
 ---
 
 ## 15. 分区表

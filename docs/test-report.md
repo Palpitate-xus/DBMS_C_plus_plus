@@ -2,6 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="inherited-delete-trigger-when-20261201"></a>
+## 2026-12-01 · 删除子表记录时，触发器能分清空值和文字
+
+在总表和列顺序不同的子表里放了四条记录。对照 PostgreSQL 18.6 的 75 项检查核对了真正的空值、文字 `NULL`、与字段名相同的文字、空字符串和 `CASE`。按序列号核对每行在删除后立即判断 `AFTER` 条件，通过条件的函数在整条语句结束时执行。旧版只留下三条审计记录，正确结果是四条。子表某行的条件除零后，回到保存点会恢复四条订单，并撤销触发器插入的记录。[客户端对照](../tests/inherited_delete_trigger_condition_protocol_e2e_test.py) · [实际函数执行顺序](../tests/inherited_table_write_trigger_order_test.cpp)
+
+优化构建另通过既有的触发器顺序、事务、返回行、外键动作及写日志失败等针对性测试。该次构建共跑了 16 组客户端测试和 15 个 C++ 测试，没有运行全仓测试。CMake 链接得到的程序与测试程序逐字节相同，并实际执行了手册中的例子。回归中本库使用当前支持的整数返回函数，PostgreSQL 使用 `RETURNS trigger`。本次不改变单表和 `ONLY` 路径，也不覆盖用 `BEFORE` 函数返回空值来跳过删除的能力或外键动作与用户触发器的完整先后顺序。[普通继承表测试](#inherited-table-writes-20261201) · [相同工作量的耗时](performance-report-2026-10-30.md#inherited-delete-trigger-when-cost-20261201)
+
 <a id="heap-delete-page-batch-20261201"></a>
 ## 2026-12-01 · 删除一批记录时合并同一页的日志
 
@@ -18,7 +25,7 @@
 
 另有 89 项对照核对了触发器只在所属表上逐行运行，同一行内按触发器名称顺序运行，而每条语句的触发器仅在命令指定的表上运行。两个 C++ 测试还核对了触发器读取的行及以父表列组织的记录集。新增 62 项对照核对更新触发器的 `OLD`、`NEW`、真实空值、文本 `'NULL'`、`CASE` 除零及回到保存点。用序列核对了每行在更新后立即判断 `WHEN`，而触发器函数仍在整条语句结束时执行。[运行顺序测试](../tests/inherited_table_write_trigger_order_protocol_e2e_test.py) · [条件与撤销测试](../tests/inherited_table_write_trigger_condition_protocol_e2e_test.py) · [父表记录集测试](../tests/inherited_table_write_triggers_test.cpp)
 
-触发器测试在本库使用当前支持的整数返回函数，在 PostgreSQL 使用 `RETURNS trigger`，并核对实际写进审计表的记录。优化构建通过了 10 组客户端测试和 8 个 C++ 测试，正常的 CMake 构建也链接出了与受测程序逐字节相同的文件。带条件的逐行删除触发器判断空值时仍可能得到不同结果，不能由更新测试推断它与 PostgreSQL 一致。这里没有运行全仓测试。[旧版对照](#ordinary-inherited-dml) · [耗时对照](performance-report-2026-10-30.md#inherited-table-write-cost-20261201)
+触发器测试在本库使用当前支持的整数返回函数，在 PostgreSQL 使用 `RETURNS trigger`，并核对实际写进审计表的记录。优化构建通过了 10 组客户端测试和 8 个 C++ 测试，正常的 CMake 构建也链接出了与受测程序逐字节相同的文件。该版的带条件删除触发器仍有空值差异，后续在受测的继承删除路径修正。这里没有运行全仓测试。[后续删除测试](#inherited-delete-trigger-when-20261201) · [旧版对照](#ordinary-inherited-dml) · [耗时对照](performance-report-2026-10-30.md#inherited-table-write-cost-20261201)
 
 <a id="disk-sort-page-prefix"></a>
 ## 2026-12-01 · 磁盘排序少保留无用行，分页结果不变
