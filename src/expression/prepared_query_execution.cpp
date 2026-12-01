@@ -813,6 +813,13 @@ const PreparedQuery::SourceRange& PreparedQueryExecution::sourceRange(size_t ord
     return *found;
 }
 
+const std::vector<const ColumnRefExpr*>& PreparedQueryExecution::childCorrelations(const Expr* child) const {
+    const auto found = children_.find(child);
+    if (found == children_.end())
+        throw DbError("XX000", "query child lost its prepared correlation descriptor");
+    return found->second.correlations;
+}
+
 RowContext PreparedQueryExecution::context() const {
     RowContext row; row.setParameters(query_->parameters); return row;
 }
@@ -1292,6 +1299,8 @@ void lowerAggregateColumns(ExprPtr& expression,
     else if (auto* binary = dynamic_cast<BinaryOpExpr*>(expression.get())) {
         lower(binary->left);
         if (binary->op != "::") lower(binary->right);
+    } else if (auto* comparison = dynamic_cast<QuantifiedComparisonExpr*>(expression.get())) {
+        lower(comparison->left); lower(comparison->right);
     } else if (auto* cast = dynamic_cast<CastExpr*>(expression.get())) lower(cast->operand);
     else if (auto* conditional = dynamic_cast<CaseExpr*>(expression.get())) {
         lower(conditional->switchExpr); lower(conditional->elseExpr);

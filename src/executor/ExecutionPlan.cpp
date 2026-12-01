@@ -6950,6 +6950,34 @@ bool compatibleInheritedField(const Column& parent, const Column& child) {
         parent.generatedKind == child.generatedKind;
 }
 
+// The same scalar child can read many groups. Keep its executable shape
+// when the real source can rebind, and read values again for every caller.
+static PreparedChildExecutor groupedScalarReader(PreparedChildCursorFactory factory) {
+    auto retained = std::make_shared<std::map<const Stmt*, std::unique_ptr<PreparedQueryCursor>>>();
+    return [factory = std::move(factory), retained](const Stmt* child, const RowContext& row, size_t limit) {
+        const auto found = retained->find(child);
+        auto fresh = found == retained->end() ? factory(child, row) : nullptr;
+        auto* cursor = found == retained->end() ? fresh.get() : found->second.get();
+        if (!cursor) throw DbError("XX000", "grouped scalar subquery lost its cursor");
+
+        PreparedQueryRows rows;
+        try {
+            if (!fresh) cursor->restart(row);
+            std::vector<ExprValue> value;
+            while (rows.size() < limit && cursor->next(value))
+                rows.push_back(std::move(value));
+            cursor->close();
+        } catch (...) {
+            const auto failure = std::current_exception();
+            try { cursor->close(); } catch (...) {}
+            retained->erase(child);
+            std::rethrow_exception(failure);
+        }
+        if (fresh && cursor->supportsRestart()) retained->emplace(child, std::move(fresh));
+        return rows;
+    };
+}
+
 class InheritedHaving;
 
 class InheritedTableScanOp final : public Operator {
@@ -7062,8 +7090,13 @@ public:
         return true;
     }
 
-    void prepareGroup(std::shared_ptr<PreparedQuery> query, SelectStmt& select) {
+    void prepareGroup(std::shared_ptr<PreparedQuery> query, SelectStmt& select,
+                      PreparedChildCursorFactory childCursorFactory) {
         groupExecution_ = std::make_shared<PreparedQueryExecution>(std::move(query), &engine_, database_);
+        if (childCursorFactory) {
+            groupExecution_->setChildCursorFactory(childCursorFactory, false);
+            groupExecution_->setQueryExecutor(groupedScalarReader(std::move(childCursorFactory)));
+        }
         groupPredicate_ = select.whereClause.get();
         if (groupPredicate_) {
             groupExecution_->prepareExpression(groupPredicate_);
@@ -7072,16 +7105,21 @@ public:
         // A grouping key need not appear in the SELECT list. Inputs to HAVING,
         // aggregate filters and aggregate-local ORDER BY can also be hidden.
         bool all = false;
+        const auto add = [&](const ColumnRefExpr& ref) {
+            if (!ref.binding || ref.binding->sourceOrdinal != sourceOrdinal_) return;
+            if (ref.binding->columnOrdinal >= parent_.len())
+                throw DbError("XX000", "grouping column is outside its parent descriptor");
+            selectField(ref.binding->columnOrdinal);
+        };
         const auto demand = [&](const auto& self, Expr* value) -> void {
             if (!value || all) return;
-            if (value->preparedSubquery) { all = true; return; }
+            if (value->preparedSubquery) {
+                for (const auto* ref : groupExecution_->childCorrelations(value)) add(*ref);
+                return;
+            }
             if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(value)) {
-                if (ref->isWildcard) { all = true; return; }
-                if (ref->binding && ref->binding->sourceOrdinal == sourceOrdinal_) {
-                    if (ref->binding->columnOrdinal >= parent_.len())
-                        throw DbError("XX000", "grouping column is outside its parent descriptor");
-                    selectField(ref->binding->columnOrdinal);
-                }
+                if (ref->isWildcard) all = true;
+                else add(*ref);
                 return;
             }
             prepared_window_detail::spec_detail::valueChildren(value, [&](Expr* child) { self(self, child); });
@@ -7122,6 +7160,9 @@ public:
     }
 
     PreparedQueryExecution& groupExecution() const { return *groupExecution_; }
+    void finishGroupChildren() {
+        if (groupExecution_) groupExecution_->closeChildCursors();
+    }
     size_t groupSourceOrdinal() const { return sourceOrdinal_; }
     void setHaving(std::shared_ptr<InheritedHaving> predicate) { having_ = std::move(predicate); }
     InheritedHaving* having() const { return having_.get(); }
@@ -13603,10 +13644,18 @@ public:
         if (!predicate_) return;
         evaluator_.setCurrentDB(origin.dbname);
 
+        std::map<size_t, size_t> columnKeys;
         for (const auto& key : keys.expressions) {
             const auto* expr = static_cast<const SelectStmt*>(key.stmt.get())->selectList[0].expr.get();
+            const auto* column = dynamic_cast<const ColumnRefExpr*>(expr);
+            if (column) {
+                const auto field = std::find_if(table.cols.begin(), table.cols.end(),
+                    [&](const auto& candidate) { return candidate.dataName == column->column; });
+                if (field != table.cols.end())
+                    columnKeys.emplace(static_cast<size_t>(field - table.cols.begin()), keyIdentities_.size());
+            }
             keyIdentities_.push_back(identity(expr, table));
-            allKeysAreColumns_ = allKeysAreColumns_ && dynamic_cast<const ColumnRefExpr*>(expr);
+            allKeysAreColumns_ = allKeysAreColumns_ && column;
         }
         std::vector<size_t> primaryKey;
         for (size_t i = 0; i < table.len(); ++i)
@@ -13623,8 +13672,25 @@ public:
         const auto& targets = plan.aggregateItems;
         const auto bind = [&](const auto& self, Expr* value) -> void {
             if (!value) return;
-            if (value->preparedSubquery)
-                throw DbError("0A000", "subqueries in inherited HAVING require a grouped outer scope");
+            if (value->preparedSubquery) {
+                for (const auto* ref : execution_.childCorrelations(value)) {
+                    const auto& binding = *ref->binding;
+                    if (binding.sourceOrdinal != source_.groupSourceOrdinal())
+                        throw DbError("42803", "HAVING subquery lost its grouping input");
+                    const auto key = columnKeys.find(binding.columnOrdinal);
+                    if (key != columnKeys.end()) {
+                        outerColumns_.emplace(binding.columnOrdinal,
+                            OuterColumn{binding.declaredType, key->second});
+                    } else if (groupsByPrimaryKey) {
+                        outerColumns_.emplace(binding.columnOrdinal,
+                            OuterColumn{binding.declaredType, std::nullopt});
+                    } else {
+                        throw DbError("42803", "subquery uses ungrouped column " +
+                            SQLParser::quoteIdentifier(ref->column) + " from outer query");
+                    }
+                }
+                return;
+            }
             if (auto* function = dynamic_cast<FunctionCallExpr*>(value)) {
                 auto name = aggregate_type_detail::builtinName(function);
                 if (function->schema.empty() && SQLParser::toLower(function->funcName) == "grouping") {
@@ -13689,7 +13755,8 @@ public:
                     column->binding->sourceOrdinal != source_.groupSourceOrdinal())
                     throw DbError("42803", "column " + SQLParser::quoteIdentifier(column->column) +
                         " must appear in the GROUP BY clause or be used in an aggregate function");
-                readsRepresentative_ = true;
+                outerColumns_.emplace(column->binding->columnOrdinal,
+                    OuterColumn{column->binding->declaredType, std::nullopt});
                 return;
             }
             prepared_window_detail::spec_detail::valueChildren(value, [&](Expr* child) { self(self, child); });
@@ -13712,14 +13779,25 @@ public:
 
     bool passes(const std::vector<size_t>& group, const std::vector<GroupInputRow>& rows,
         const std::vector<std::vector<ExprValue>>& keys, const std::vector<size_t>& active,
-        const std::vector<std::string>& result, const std::vector<bool>& nulls, bool parentOrder = false) {
+        const std::vector<std::string>& result, const std::vector<bool>& nulls) {
         if (!predicate_) return true;
-        auto context = readsRepresentative_ && !group.empty()
-            ? source_.aggregateInputContext(rows[group.front()].values, rows[group.front()].nulls)
-            : execution_.context();
+        auto context = execution_.context();
         const auto present = [&](size_t key) {
             return std::find(active.begin(), active.end(), key) != active.end();
         };
+        // The child sees the grouped row, including NULL extension. Decode
+        // only the physical fields picked during planning, and only for a
+        // group whose child can read an actual representative.
+        std::optional<RowContext> representative;
+        for (const auto& [ordinal, column] : outerColumns_) {
+            ExprValue value(column.type, "", true);
+            if (!group.empty() && (!column.key || present(*column.key))) {
+                if (!representative)
+                    representative = source_.aggregateInputContext(rows[group.front()].values, rows[group.front()].nulls);
+                value = execution_.readSourceColumn(*representative, source_.groupSourceOrdinal(), ordinal);
+            }
+            context.setBoundColumn(source_.groupSourceOrdinal(), ordinal, std::move(value));
+        }
         for (const auto& value : values_) {
             const auto& binding = value.binding;
             context.setBoundColumn(binding.sourceOrdinal, binding.columnOrdinal,
@@ -13860,7 +13938,11 @@ private:
     Expr* predicate_ = nullptr;
     ExprEvaluator evaluator_;
     bool allKeysAreColumns_ = true;
-    bool readsRepresentative_ = false;
+    struct OuterColumn {
+        std::string type;
+        std::optional<size_t> key;
+    };
+    std::map<size_t, OuterColumn> outerColumns_;
     std::vector<std::string> keyIdentities_;
     std::vector<GroupValue> values_;
     std::vector<Call> calls_;
@@ -13870,19 +13952,21 @@ private:
 
 OpPtr makeInheritedGroupPlan(StorageEngine& engine, const PlanContext& context,
     const TableSchema& parent, std::shared_ptr<PreparedQuery> query,
-    const std::vector<std::string>& descendants) {
+    const std::vector<std::string>& descendants, PreparedChildCursorFactory childCursorFactory) {
     auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
     if (!select || !select->fromClause || select->fromClause->only) return {};
     const auto range = std::find_if(query->sourceRanges.begin(), query->sourceRanges.end(),
         [&](const auto& r) { return r.owner == select && r.source == select->fromClause.get() && !r.mergedUsing; });
     if (range == query->sourceRanges.end()) throw DbError("XX000", "grouping lost its inherited source");
     auto source = makeInheritedScan(engine, context.dbname, parent, *range, descendants, false);
-    source->prepareGroup(std::move(query), *select);
+    const bool hasChildCursor = static_cast<bool>(childCursorFactory);
+    source->prepareGroup(std::move(query), *select, std::move(childCursorFactory));
     if (select->having) {
         const auto keys = bindGroupingKeys(parent, context.groupByCols);
         source->setHaving(std::make_shared<InheritedHaving>(*source, keys, context,
             parent, source->scanOrigin()));
     }
+    if (hasChildCursor) source->groupExecution().prepareChildCursors();
     return makeGroupedAggregate(std::move(source), parent, context, QueryPlanner::parallelWorkers());
 }
 
@@ -15266,6 +15350,8 @@ void GroupAggregateOp::close() {
     structuredRows_.clear();
     structuredNulls_.clear();
     pos_ = 0;
+    if (auto* inherited = dynamic_cast<InheritedTableScanOp*>(child_.get()))
+        inherited->finishGroupChildren();
 }
 
 // ========================================================================

@@ -101,6 +101,7 @@ public:
     // runtime/metadata parameter nodes may inherit the caller's row cells.
     RowContext context(const RowContext& caller) const;
     const PreparedQuery::SourceRange& sourceRange(size_t ordinal) const;
+    const std::vector<const ColumnRefExpr*>& childCorrelations(const Expr* child) const;
     void setSourceRow(RowContext& row, size_t ordinal,
                       std::vector<ExprValue> cells) const;
     void setSourceInputs(RowContext&,size_t,std::vector<ExprValue>,bool present) const;

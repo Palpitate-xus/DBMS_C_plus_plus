@@ -22619,6 +22619,31 @@ public:
         // the false default so pruning is not undone by child construction.
         return selectPlan(select,validation_.context(),queryFrames_,true,true);
     }
+    // A subquery in a group predicate reads through the same permission and
+    // source providers as a bound SELECT. The runtime owns each real child.
+    static dbms::PreparedChildCursorFactory groupChildCursorFactory(Session& session,
+            const shared_ptr<dbms::PreparedQuery>& query) {
+        auto runtime = make_shared<PreparedWithDmlRuntime>(session, query);
+        for (const auto& range : query->sourceRanges) {
+            if (range.viewQuery) {
+                const auto view = range.relationSchema.empty() || range.relationSchema == "public"
+                    ? range.relationName : range.relationSchema + "." + range.relationName;
+                if (!canReadWholeTable(session, view))
+                    throw dbms::DbError("42501", "permission denied for view source");
+            } else if (ordinaryPhysicalRange(range)) {
+                auto table = physical(range, session);
+                if (range.relationSchema.empty()) {
+                    if (const auto* cte = findQueryCteBinding(session, range.relationName)) table = *cte;
+                }
+                if (!canReadWholeTable(session, table))
+                    runtime->checkPhysicalSourcePermission(range.owner, range, table,
+                        g_engine.getTableSchema(session.currentDB, table));
+            }
+        }
+        return [runtime](const dbms::Stmt* child, const dbms::RowContext& row) {
+            return runtime->cursorFactory({})(child, row);
+        };
+    }
     // Bind aggregate predicates to the same role and protected child-query
     // reader as an ordinary SELECT, including when the input table is empty.
     static void bindGroupFilters(Session& session, const dbms::SelectStmt& select, const string& sql,
@@ -22647,27 +22672,8 @@ public:
             if (!from.columnAliases.empty()) filterSql += ")";
         }
         auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(session, direct ? filterSql : sql));
-        auto runtime = make_shared<PreparedWithDmlRuntime>(session, query);
-        for (const auto& range : query->sourceRanges) {
-            if (range.viewQuery) {
-                const auto view = range.relationSchema.empty() || range.relationSchema == "public"
-                    ? range.relationName : range.relationSchema + "." + range.relationName;
-                if (!canReadWholeTable(session, view))
-                    throw dbms::DbError("42501", "permission denied for view source");
-            } else if (ordinaryPhysicalRange(range)) {
-                auto table = physical(range, session);
-                if (range.relationSchema.empty()) {
-                    if (const auto* cte = findQueryCteBinding(session, range.relationName)) table = *cte;
-                }
-                if (!canReadWholeTable(session, table))
-                    runtime->checkPhysicalSourcePermission(query->ast.get(), range, table,
-                        g_engine.getTableSchema(session.currentDB, table));
-            }
-        }
         auto execution = make_shared<dbms::PreparedQueryExecution>(query, &g_engine, session.currentDB);
-        execution->setChildCursorFactory([runtime](const dbms::Stmt* child, const dbms::RowContext& row) {
-            return runtime->cursorFactory({})(child, row);
-        });
+        execution->setChildCursorFactory(groupChildCursorFactory(session, query));
         for (size_t i = 0; i < targets.size(); ++i) {
             auto& item = items.at(targets[i].first);
             item.filterExecution = execution;
@@ -38295,7 +38301,11 @@ static bool executeInternal(const string& rawSql, Session& s,
                 dbms::OpPtr plan;
                 if (!inheritedGroupSources.empty()) {
                     auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
-                    plan = dbms::makeInheritedGroupPlan(g_engine, ctx, tbl, std::move(query), inheritedGroupSources);
+                    dbms::PreparedChildCursorFactory children;
+                    if (query->statementOutputs.size() > 1)
+                        children = PreparedWithDmlRuntime::groupChildCursorFactory(s, query);
+                    plan = dbms::makeInheritedGroupPlan(g_engine, ctx, tbl, std::move(query),
+                        inheritedGroupSources, std::move(children));
                 }
                 if (!plan) plan = dbms::QueryPlanner::buildSelectPlan(&g_engine, ctx);
                 if (finiteParsedLimit && parsedLimit == 0) {

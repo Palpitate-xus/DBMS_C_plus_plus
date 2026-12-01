@@ -71,6 +71,36 @@ def quoted_groups(client, sock):
             [encode(2, 4, fmt), encode(1, 8, fmt)],
         ], messages
         assert messages[-2:] == [(b"C", b"SELECT 2\0"), (b"Z", b"I")], messages
+    wire.command('CREATE TABLE region_cutoff(region int,minimum int)', 'CREATE TABLE')
+    wire.command('INSERT INTO region_cutoff VALUES(1,9),(2,8),(NULL,4)', 'INSERT 0 3')
+    check('SELECT r.region,count(*),sum(qty) FROM region_groups r GROUP BY r.region '
+          'HAVING sum(qty)>(SELECT minimum FROM region_cutoff c '
+          'WHERE c.region IS NOT DISTINCT FROM r.region) ORDER BY r.region NULLS LAST',
+          group_fields, [(1, 2, 10), (None, 2, 5)])
+    check('SELECT r.region,count(*),sum(qty) FROM region_groups r GROUP BY r.region '
+          'HAVING sum(qty)>ANY (SELECT minimum FROM region_cutoff c WHERE c.region=r.region) '
+          'ORDER BY r.region', group_fields, [(1, 2, 10)])
+    sql = ('SELECT r.region,count(*),sum(qty) FROM region_groups r GROUP BY r.region '
+           'HAVING sum(qty)>(SELECT minimum+$1 FROM region_cutoff c '
+           'WHERE c.region IS NOT DISTINCT FROM r.region) ORDER BY r.region NULLS LAST')
+    for fmt in (0, 1):
+        parse = wire.parse(sql, oids=(23,))
+        for offset, expected in [(0, [(1, 2, 10), (None, 2, 5)]), (1, [])]:
+            messages = wire.exchange(parse +
+                                     wire.bind(arguments=(encode(offset, 4, fmt),), input_formats=(fmt,),
+                                               result_format=fmt) +
+                                     wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+            parse = b""
+            assert not any(kind == b"E" for kind, _ in messages), (sql, messages)
+            assert [(f[0], f[3], f[4], f[6]) for f in client.row_description_fields(messages)] == [
+                (name.encode(), oid, width, fmt) for name, oid, width in group_fields
+            ], messages
+            assert client.data_row_values(messages) == [
+                [encode(value, field[2], fmt) for value, field in zip(row, group_fields)] for row in expected
+            ], messages
+            assert messages[-2:] == [(b"C", f"SELECT {len(expected)}".encode() + b"\0"),
+                                    (b"Z", b"I")], messages
+    wire.command('DROP TABLE region_cutoff', 'DROP TABLE')
     check('SELECT a+b AS calculated,"a+b" AS stored,count(*) FROM shifts '
           'GROUP BY a+b,"a+b" ORDER BY a+b,"a+b"',
           [('calculated', 23, 4), ('stored', 23, 4), ('count', 20, 8)],

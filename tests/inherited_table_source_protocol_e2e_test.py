@@ -119,6 +119,10 @@ def steps(prefix):
     add('attach-totals', 'ALTER TABLE ' + local_totals + ' INHERIT ' + totals, setup=True, kind='ALTER TABLE')
     for value in ('2', '3'):
         add('insert-local-' + value, 'INSERT INTO ' + local_totals + '(id) VALUES(' + value + ')', setup=True)
+    thresholds = prefix + '_thresholds'
+    add('thresholds', 'CREATE TABLE ' + thresholds + '(amount integer PRIMARY KEY,minimum integer)', setup=True)
+    add('insert-threshold-one', 'INSERT INTO ' + thresholds + ' VALUES(12,2)', setup=True)
+    add('insert-threshold-two', 'INSERT INTO ' + thresholds + ' VALUES(13,1)', setup=True)
     commands.append({'restart': True})
     add('cold-parent', 'SELECT id,t' + ordered, values, [23,25], names)
     add('cold-upper', 'SELECT upper(t)' + ordered, upper, text_type, ['upper'])
@@ -138,11 +142,17 @@ def steps(prefix):
     add('cold-having-subtotal', 'SELECT id%2,count(*) FROM ' + parent +
         ' GROUP BY ROLLUP(id%2) HAVING grouping(id%2)=1 OR count(t)=2 ORDER BY count(*)',
         [['0', '3'], [None, '7']], [23,20], ['?column?','count'])
-    return commands, [parent, first, second, grandchild, diamond, reordered, wide_parent, wide_child, totals, local_totals], ['DROP SEQUENCE IF EXISTS ' + sequence]
+    add('cold-having-per-amount-limit', 'SELECT p.amount,count(*) FROM ' + totals +
+        ' p GROUP BY p.amount HAVING count(*) >= (SELECT t.minimum FROM ' + thresholds +
+        ' t WHERE t.amount=p.amount) ORDER BY p.amount',
+        [['13', '1']], [23,20], ['amount','count'])
+    tables = [parent, first, second, grandchild, diamond, reordered, wide_parent, wide_child,
+              totals, local_totals, thresholds]
+    return commands, tables, ['DROP SEQUENCE IF EXISTS ' + sequence]
 
 
 def main():
-    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=80)
+    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=84)
 
 
 if __name__ == '__main__':
