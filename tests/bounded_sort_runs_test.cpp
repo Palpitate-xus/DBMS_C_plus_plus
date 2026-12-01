@@ -175,7 +175,8 @@ int main() {
         ++checked; failures += !good;
         std::cout << "BOUNDED_SORT_RUNS " << label << " passed=" << good << " peak=" << observed.peak
                   << " creates=" << observed.creates << " maxfds=" << observed.maxFds
-                  << " reads=" << observed.readBytes << " merge_written=" << observed.mergeWritten << '\n';
+                  << " reads=" << observed.readBytes << " initial_written=" << observed.initialWritten
+                  << " merge_written=" << observed.mergeWritten << '\n';
     };
     {
         reset(); Runs runs(65536,{},Less{},std::nullopt,batchSort);
@@ -287,6 +288,46 @@ int main() {
         runs.close(); check("large LIMIT retains a byte budget instead of all rows",good && cleaned());
     }
     {
+        constexpr size_t count = 517, bound = 13, width = 8192;
+        const auto valueAt = [](size_t i, size_t bytes) { return row((i * 11) % 5, i, bytes, i % 71 != 0); };
+        std::vector<Row> expected;
+        for (size_t i = 0; i < count; ++i) expected.push_back(valueAt(i, 0));
+        std::sort(expected.begin(), expected.end(), [](const Row& a, const Row& b) {
+            if (a.isNull != b.isNull) return !a.isNull;
+            if (!a.isNull && a.key != b.key) return a.key < b.key;
+            return a.ordinal < b.ordinal;
+        });
+        reset(); Runs runs(65536, {}, Less{}, bound, batchSort);
+        for (size_t i = 0; i < count; ++i) runs.add(valueAt(i, width));
+        observed.inputDone = true;
+        runs.finish();
+        Row value;
+        bool exact = runs.spilled() && observed.creates == 2 && observed.truncates >= 1;
+        for (size_t i = 0; i < bound; ++i)
+            exact = runs.next(value) && same(value, valueAt(expected[i].ordinal, width)) && exact;
+        const auto reads = observed.reads;
+        exact = !runs.next(value) && reads == observed.reads && exact;
+        check("bounded multi-pass merge returns exact stable prefix", exact);
+        runs.close();
+        check("bounded multi-pass merge reads and writes less than two full passes",
+              cleaned() && observed.maxFds <= 2 && observed.mergeWritten < count * width &&
+              observed.readBytes < 2 * count * width);
+    }
+    {
+        reset(); Runs runs(2048, {}, Less{}, size_t{3}, batchSort);
+        runs.add(row(999, 0, 16384));
+        for (size_t i = 1; i <= 1000; ++i) runs.add(row(1000 - i, i, 16));
+        observed.inputDone = true; runs.finish();
+        Row value;
+        bool exact = runs.spilled();
+        for (size_t i = 0; i < 3; ++i)
+            exact = runs.next(value) && same(value, row(i, 1000 - i, 16)) && exact;
+        exact = !runs.next(value) && exact;
+        runs.close();
+        check("later initial runs spool only prefix after oversized row",
+              exact && cleaned() && observed.initialWritten < 32768 && observed.mergeWritten < 16384);
+    }
+    {
         reset(); Runs runs(2048,{},Less{},size_t(3),batchSort);
         for (size_t i=0;i<3;++i) runs.add(row(i,i,16));
         const auto before=observed.bytesCalls; runs.add(row(999,999,16384));
@@ -380,7 +421,7 @@ int main() {
         try { eight(runs); runs.finish(); } catch (const dbms::DbError& error) { exact=error.sqlState()=="58030"; }
         check("impossible on-disk run count rejected before allocation",terminal(runs) && exact && observed.triggered);
     }
-    assert(checked==21);
+    assert(checked==24);
     std::cout << "BOUNDED_SORT_RUNS_COMPLETE " << checked << " FAILURES " << failures << '\n';
     return failures?1:0;
 }

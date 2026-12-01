@@ -8,16 +8,17 @@ from compat import pg_diff_runner as runner
 from session_setting_functions_protocol_e2e_test import Wire
 
 
-def exercise(client, sock, reference=False, crash_restart=None):
+def exercise(client, sock, reference=False, crash_restart=None, wide=False):
     wire = Wire(client, sock)
-    quantity = 160
+    quantity = 337 if wide else 160
+    note_repetitions = 64 if wide else 16
     repeated = {0, 16, quantity - 1}
     records = []
     for index in range(quantity):
         zone = None if index == quantity - 1 else index
         special = index % 17
         memo = (None if special == 0 else "" if special == 1 else "NULL" if special == 2
-                else hashlib.sha256(str(index).encode()).hexdigest() * 16 + "\nπ\t")
+                else hashlib.sha256(str(index).encode()).hexdigest() * note_repetitions + "\nπ\t")
         records.append((zone, memo, 2 if index in repeated else 1))
 
     def literal(value):
@@ -98,29 +99,34 @@ def exercise(client, sock, reference=False, crash_restart=None):
         if analyze:
             assert root["actualRows"] == actual_rows, payload
 
-    wire.command("SET work_mem='4096kB'", "SET")
+    high_memory = "SET work_mem='16384kB'" if wide else "SET work_mem='4096kB'"
+    skip = 13 if wide else 68
+    page = f"{statement} LIMIT 4 OFFSET {skip}"
+    original = wanted[skip:skip + 4]
+    wire.command(high_memory, "SET")
     plan(statement, True, "memory", len(wanted))
     query(statement, wanted)
     wire.command("SET work_mem='64kB'", "SET")
     plan(statement, False)
-    for suffix, method, rows in (
+    cases = [
         ("", "external merge", wanted),
-        (" LIMIT 3 OFFSET 3", "memory", wanted[3:6]),
-        (" LIMIT 4 OFFSET 68", "external merge", wanted[68:72]),
-        (" LIMIT 0", None, [])
-    ):
+        (f" LIMIT 4 OFFSET {skip}", "external merge", original),
+        (" LIMIT 0", None, []),
+    ]
+    if not wide:
+        cases.append((" LIMIT 3 OFFSET 3", "memory", wanted[3:6]))
+    for suffix, method, rows in cases:
         plan(statement + suffix, True, method, len(rows))
         query(statement + suffix, rows)
-    wire.command("SET work_mem='4096kB'", "SET")
-    plan(statement + " LIMIT 4 OFFSET 68", True, "memory", 4)
-    query(statement + " LIMIT 4 OFFSET 68", wanted[68:72])
+    wire.command(high_memory, "SET")
+    plan(page, True, "memory", 4)
+    query(page, original)
     if crash_restart is not None:
-        page = statement + " LIMIT 4 OFFSET 68"
-        original = wanted[68:72]
-        newest = sorted(records + [(200, "after restart", 1)],
-                        key=lambda row: (-row[2], row[0] is None, -(row[0] or 0)))[68:72]
+        new_zone = quantity + 40
+        newest = sorted(records + [(new_zone, "after restart", 1)],
+                        key=lambda row: (-row[2], row[0] is None, -(row[0] or 0)))[skip:skip + 4]
         assert newest != original
-        insert = "INSERT INTO spill_rollup_child(zone,note) VALUES(200,'after restart')"
+        insert = f"INSERT INTO spill_rollup_child(zone,note) VALUES({new_zone},'after restart')"
         wire.command("SET work_mem='64kB'", "SET")
         wire.command("BEGIN", "BEGIN", b"T")
         wire.command(insert, "INSERT 0 1", b"T")
@@ -147,9 +153,10 @@ def main():
 
     try:
         exercise(client, server["sock"], crash_restart=restart)
+        exercise(client, server["sock"], crash_restart=restart, wide=True)
     finally:
         runner.stop_ours(server)
-    print("[INHERITED GROUP SORT SPILL] memory and disk results and descriptors match")
+    print("[INHERITED GROUP SORT SPILL] memory and disk results and descriptors match for both row widths")
 
 
 if __name__ == "__main__":

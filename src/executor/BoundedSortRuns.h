@@ -95,16 +95,19 @@ private:
         const auto start = writer_->position();
         const bool newRun = !presorted_ || !runCount_;
         if (newRun) writer_->scalar(RunHeader{});
-        for (const auto& row : rows_) {
+        // No row after the first N in any run can be among the global
+        // first N under the same ordering (including the input ordinal).
+        const size_t kept = bound_ ? std::min(rows_.size(), *bound_) : rows_.size();
+        for (size_t i = 0; i < kept; ++i) {
             checkForQueryInterrupt();
-            codec_.write(*writer_, row);
+            codec_.write(*writer_, rows_[i]);
         }
         writer_->flush();
         if (!presorted_) {
-            const RunHeader header{writer_->position() - start, rows_.size()};
+            const RunHeader header{writer_->position() - start, kept};
             writeAt(input_->fd(), start, reinterpret_cast<const char*>(&header), sizeof(header));
         }
-        spooledTotal_ = countSum(spooledTotal_, rows_.size());
+        spooledTotal_ = countSum(spooledTotal_, kept);
         if (newRun) ++runCount_;
         extent_ = writer_->position();
         std::vector<Row>().swap(rows_);
@@ -193,13 +196,18 @@ private:
         if (!scratch_) scratch_ = std::make_unique<File>();
         else scratch_->truncate();
         Writer target(scratch_->fd(), bufferSize_);
-        uint64_t offset = 0, newRuns = 0, seenRuns = 0, count = 0;
+        uint64_t offset = 0, newRuns = 0, seenRuns = 0, seenRows = 0, keptRows = 0;
         while (offset < extent_) {
             std::vector<Input> heads;
             std::vector<size_t> heap;
             const auto groupRows = loadHeads(offset, fanIn, heads, heap);
             seenRuns = countSum(seenRuns, heads.size());
-            count = countSum(count, groupRows);
+            seenRows = countSum(seenRows, groupRows);
+            // A merge group has the same prefix property as a single run.
+            // Keep its input and output row counts separate when it shrinks.
+            const auto kept = bound_ ? std::min<uint64_t>(groupRows, *bound_) : groupRows;
+            const bool shortened = kept < groupRows;
+            uint64_t leftToWrite = kept;
             const auto start = target.position();
             target.scalar(RunHeader{});
             const auto later = [&](size_t a, size_t b) { return checkedLess(heads[b].row, heads[a].row); };
@@ -209,20 +217,24 @@ private:
                 const auto index = heap.back(); heap.pop_back();
                 auto& head = heads[index];
                 codec_.write(target, head.row);
+                if (!head.left && head.reader->remaining())
+                    throw DbError("58030", "invalid sort temporary run row count");
+                if (!--leftToWrite && shortened) break; // Do not refill an unused head.
                 if (head.left) {
                     head.row = codec_.read(*head.reader); --head.left;
                     heap.push_back(index); std::push_heap(heap.begin(), heap.end(), later);
-                } else if (head.reader->remaining()) {
-                    throw DbError("58030", "invalid sort temporary run row count");
                 }
             }
-            const RunHeader header{target.position() - start, groupRows};
+            if (leftToWrite) throw DbError("58030", "sort temporary output count mismatch");
+            const RunHeader header{target.position() - start, kept};
             target.flush();
             writeAt(scratch_->fd(), start, reinterpret_cast<const char*>(&header), sizeof(header));
+            keptRows = countSum(keptRows, kept);
             ++newRuns;
         }
-        if (offset != extent_ || seenRuns != runCount_ || count != spooledTotal_)
+        if (offset != extent_ || seenRuns != runCount_ || seenRows != spooledTotal_)
             throw DbError("58030", "sort temporary output count mismatch");
+        spooledTotal_ = keptRows;
         extent_ = target.position(); runCount_ = newRuns;
         input_.swap(scratch_);
     }
