@@ -1,0 +1,26 @@
+-- Each named relation supplies its own virtual formula, including for rows in descendants.
+CREATE TABLE invoice_base(id int,units int,total int GENERATED ALWAYS AS(units+10) VIRTUAL);
+CREATE TABLE invoice_east(total int GENERATED ALWAYS AS(units+20) VIRTUAL,note text,units int,id int);
+ALTER TABLE invoice_east INHERIT invoice_base;
+CREATE TABLE invoice_port(total int GENERATED ALWAYS AS(units+30) VIRTUAL) INHERITS(invoice_east);
+INSERT INTO invoice_base(id,units) VALUES(1,1);
+INSERT INTO invoice_east(id,units) VALUES(2,2);
+INSERT INTO invoice_port(id,units) VALUES(3,3),(4,NULL);
+SELECT id,total FROM invoice_base ORDER BY id;
+SELECT id,total FROM invoice_east ORDER BY id;
+SELECT id,total FROM ONLY invoice_east ORDER BY id;
+SELECT id,total FROM invoice_port ORDER BY id;
+SELECT id FROM invoice_base WHERE total=12 ORDER BY id;
+SELECT id FROM invoice_base ORDER BY total DESC NULLS LAST,id;
+SELECT sum(total),count(total),count(*) FROM invoice_base;
+SELECT id,total FROM invoice_base WHERE total IS NULL ORDER BY id;
+SELECT b.id,b.total,e.total FROM invoice_base AS b LEFT JOIN invoice_east AS e ON b.id=e.id ORDER BY b.id;
+CREATE TABLE invoice_ratio(id int,ratio int GENERATED ALWAYS AS(12/id) VIRTUAL);
+CREATE TABLE invoice_ratio_child(ratio int GENERATED ALWAYS AS(id+40) VIRTUAL) INHERITS(invoice_ratio);
+INSERT INTO invoice_ratio_child(id) VALUES(0),(3);
+SELECT id FROM invoice_ratio ORDER BY id;
+SELECT CASE WHEN id=0 THEN -1 ELSE ratio END FROM invoice_ratio ORDER BY id;
+SELECT ratio FROM invoice_ratio LIMIT 0;
+SELECT ratio FROM invoice_ratio WHERE id=0;
+SELECT id,ratio FROM invoice_ratio_child ORDER BY id;
+DROP TABLE invoice_ratio_child,invoice_ratio,invoice_port,invoice_east,invoice_base;
