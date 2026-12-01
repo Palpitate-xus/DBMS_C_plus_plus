@@ -822,6 +822,9 @@ public:
         // consumer accept sparse rows and cannot inspect any other column.
         std::optional<std::set<std::string>> updateColumnDemand;
         SqlInheritedTriggerQueue* inheritedTriggerQueue = nullptr;
+        // A standalone SQL UPDATE owns statement-level trigger timing.
+        // Physical writes for cascades, MERGE and conflict handling do not.
+        bool ownsUpdateStatementTriggers = false;
     };
 
     using UpdateResolver = std::function<bool(
@@ -840,6 +843,7 @@ public:
                     OwningMutationRows* owningRows = nullptr,
         bool deferVirtualInputs = false);
     struct CopyInputOrder;
+    struct InsertTriggerStatement;
     // A statement can keep the target definition for successive rows while
     // it owns the database's shared metadata fence.
     class InsertBatchSchema {
@@ -852,11 +856,16 @@ public:
         TableSchema table_;
         bool materializedPopulation_ = false;
         bool statementHandlesFailure_ = false;
+        std::shared_ptr<InsertTriggerStatement> triggerStatement_;
 
     public:
         explicit InsertBatchSchema(bool statementHandlesFailure = false)
             : statementHandlesFailure_(statementHandlesFailure) {}
     };
+    // The logical INSERT calls these around its source and physical writes.
+    // Embedded, replacement, and conflict-update writers retain their own path.
+    bool beginInsertStatementTriggers(const std::string& database, const TableSchema&, InsertBatchSchema&);
+    void finishInsertStatementTriggers(InsertBatchSchema&);
     struct InsertConflictTarget {
         uint64_t relationId = 0;
         std::vector<size_t> columns;

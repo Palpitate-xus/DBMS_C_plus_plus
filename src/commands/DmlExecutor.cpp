@@ -3711,6 +3711,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
     std::shared_ptr<PreparedQuery> preparedInsert;
     if (stmt.selectSource || !stmt.values.empty() || !stmt.returning.empty() || stmt.conflictWhere ||
+            (stmt.defaultValues && table.partitionType == TableSchema::PartitionType::None &&
+             lower(stmt.conflictAction) != "do update") ||
             (stmt.defaultValues && (!stmt.conflictTarget.empty() || !stmt.conflictConstraint.empty()))) {
         // Prepare actual source descriptors and contextual target input before
         // opening a source, testing WHERE, or evaluating any volatile target.
@@ -3848,6 +3850,19 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         }
     }
 
+    const bool plainInsert = !conflictUpdate && table.partitionType == TableSchema::PartitionType::None;
+    const bool statementHandlesFailure = !table.rowLevelSecurity &&
+        (conflictArbiter.has_value() || (!ignoreDuplicate && !conflictUpdate));
+    std::optional<DmlStatementScope> statementScope;
+    StorageEngine::InsertBatchSchema batchSchema(statementHandlesFailure);
+    bool insertBeforeRan = false;
+    const auto startPlainInsert = [&] {
+        if (!plainInsert || statementScope) return;
+        statementScope.emplace(g_engine, s.currentDB);
+        if (!statementScope->ready())
+            throw DbError("58030", "could not start INSERT statement transaction");
+        insertBeforeRan = g_engine.beginInsertStatementTriggers(s.currentDB, table, batchSchema);
+    };
     std::vector<SqlRow> pendingRows;
     std::map<size_t, StorageEngine::OwningSqlRow> convertedDomainInputs;
     const auto retainArrayDomainInput = [&](size_t index, ExprValue& value) {
@@ -3881,6 +3896,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 return rejectAlwaysIdentityValue(i);
             }
         }
+        startPlainInsert();
         const bool directJoin = select->fromClause && select->fromClause->type == FromItem::Type::Join;
         auto plan = directJoin || supportsDmlJoinSource(*select)
             ? buildPreparedDmlJoinSource(preparedInsert, const_cast<SelectStmt*>(select), s, insertExecution)
@@ -3925,7 +3941,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         // atomic mutation and RETURNING owner below.
     }
 
-    if (stmt.defaultValues && !conflictArbiter) {
+    if (stmt.defaultValues && !conflictArbiter && !plainInsert) {
         if (!stmt.values.empty()) {
             std::cout << "SQL syntax error: invalid DEFAULT VALUES statement"
                       << std::endl;
@@ -3988,6 +4004,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     for (const auto& row : typedInsert->values)
         for (const auto& value : row)
             if (!isDefaultValue(value)) execution.prepareExpression(value.get());
+    startPlainInsert();
     pendingRows.reserve(stmt.values.size());
     for (const auto& row : typedInsert->values) {
         // An implicit target list names the physical prefix supplied by
@@ -4017,6 +4034,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             if (result.isUnknown()) {
                 // Returning false lets the legacy path retain ownership of
                 // expression forms not yet supported by ExprEvaluator.
+                if (insertBeforeRan)
+                    throw DbError("0A000", "prepared INSERT could not evaluate an input expression");
                 fallback = true;
                 return false;
             }
@@ -4053,8 +4072,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         }
     }
 
-    DmlStatementScope statementScope(g_engine, s.currentDB);
-    if (!statementScope.ready()) {
+    if (!statementScope) statementScope.emplace(g_engine, s.currentDB);
+    if (!statementScope->ready()) {
         std::cout << "Could not start INSERT statement transaction"
                   << std::endl;
         return true;
@@ -4063,9 +4082,6 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     std::vector<ReturningRowImage> returningImages;
     // An explicit storage arbiter reports skipped or locked rows as success.
     // Its remaining errors abort the entire INSERT statement.
-    const bool statementHandlesFailure = !table.rowLevelSecurity &&
-        (conflictArbiter.has_value() || (!ignoreDuplicate && !conflictUpdate));
-    StorageEngine::InsertBatchSchema batchSchema(statementHandlesFailure);
     for (size_t inputIndex = 0; inputIndex < pendingRows.size(); ++inputIndex) {
         const auto& values = pendingRows[inputIndex];
         const auto converted = convertedDomainInputs.find(inputIndex);
@@ -4230,12 +4246,18 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         ++inserted;
     }
 
-    std::cout << inserted << " row(s) inserted" << std::endl;
     if (!stmt.returning.empty()) {
         if (!returningExecution->publish(returningImages, "INSERT")) return true;
-        printReturningRows(g_lastDmlResult);
     }
-    if (!statementScope.finish()) {
+    try {
+        g_engine.finishInsertStatementTriggers(batchSchema);
+    } catch (...) {
+        clearLastDmlResult();
+        throw;
+    }
+    std::cout << inserted << " row(s) inserted" << std::endl;
+    if (!stmt.returning.empty()) printReturningRows(g_lastDmlResult);
+    if (!statementScope->finish()) {
         std::cout << "Could not finish INSERT statement transaction"
                   << std::endl;
         return true;
@@ -5097,6 +5119,7 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
     }
     StorageEngine::SqlMutationCallbacks callbacks;
     callbacks.recheckOnConcurrentUpdate = true;
+    callbacks.ownsUpdateStatementTriggers = true;
     if (arrayDomainTargets.empty() && table.partitionType == TableSchema::PartitionType::None)
         callbacks.updateColumnDemand = updateColumnDemand(*update, table);
     const auto* columnDemand = callbacks.updateColumnDemand ? &*callbacks.updateColumnDemand : nullptr;
@@ -8498,7 +8521,11 @@ private:
             auto& typed = transition.rows.emplace_back();
             typed.reserve(target_->columns.size());
             for (size_t i = 0; i < target_->columns.size(); ++i) {
-                auto value = execution_->readSourceColumn(row, target_->ordinal, i);
+                // A transition relation exposes the stored tuple, not a
+                // catalog scan that would evaluate a virtual column.
+                auto value = physicalColumn(i).generatedKind == 'v'
+                    ? ExprValue(transition.columns[i].type, "", true)
+                    : execution_->readSourceColumn(row, target_->ordinal, i);
                 cells.emplace(target_->columns[i].name, value.isNull ? structuredNullValue() : value.value);
                 typed.push_back(std::move(value));
             }

@@ -7974,14 +7974,11 @@ static bool visitMutationTriggerFirings(std::vector<StorageEngine::Trigger>& tri
     return true;
 }
 
-static bool queueInheritedAfterRowTrigger(const StorageEngine& engine,
-        const StorageEngine::SqlMutationCallbacks* callbacks, std::string& action) {
-    if (!callbacks || !callbacks->inheritedTriggerQueue) return false;
-    auto context = std::move(engine.getExecFunctionCtxMut());
-    engine.clearExecFunctionCtx();
-    callbacks->inheritedTriggerQueue->afterRows.push_back({std::move(action), std::move(context)});
-    return true;
-}
+struct RestoreMutationTriggerContext {
+    const StorageEngine& engine;
+    StorageEngine::TriggerCtx prior;
+    ~RestoreMutationTriggerContext() { engine.setExecFunctionCtx(std::move(prior)); }
+};
 
 static std::string renderRowTriggerAction(const StorageEngine::Trigger& trigger,
         const std::string& operation, std::string_view prefix,
@@ -8028,11 +8025,12 @@ class InheritedRowTriggerPredicates {
     std::map<std::string, std::string> types_, collations_, values_;
     std::set<std::string> nulls_;
 public:
-    explicit InheritedRowTriggerPredicates(const TableSchema& table, bool hasNewRow = true) {
+    explicit InheritedRowTriggerPredicates(const TableSchema& table,
+                                           bool hasNewRow = true, bool hasOldRow = true) {
         for (const auto& col : table.cols) {
             if (col.generatedKind == 'v') continue;
             for (const std::string_view version : {"old.", "new."}) {
-                if (version == "new." && !hasNewRow) continue;
+                if (version == "new." ? !hasNewRow : !hasOldRow) continue;
                 const auto name = std::string(version) + col.dataName;
                 types_.emplace(name, col.dataType + (col.isArray ? "[]" : ""));
                 collations_.emplace(name, col.resolvedCollation.empty() ? col.collation : col.resolvedCollation);
@@ -8066,6 +8064,97 @@ public:
         return ExprValue("boolean", value.value, false).asBool();
     }
 };
+
+struct StorageEngine::InsertTriggerStatement {
+    std::string database, relation;
+    uint64_t relationId = 0, transaction = 0;
+    std::vector<Trigger> rowTriggers, afterStatements;
+    SqlInheritedTriggerQueue queue;
+    std::shared_ptr<TriggerTransitionRelation> relationNew;
+    std::optional<InheritedRowTriggerPredicates> predicates;
+
+    void attach(TriggerCtx& ctx, const Trigger& trigger) const {
+        for (const auto& entry : trigger.transitions) {
+            CatalogManager::QualifiedName alias;
+            if (trigger.timing != "after" || entry.rfind("new ", 0) != 0)
+                throw DbError("42P17", "INSERT triggers can only reference NEW TABLE after writing");
+            if (!CatalogManager::parseQualifiedName(entry.substr(4), alias, true) || !alias.schema.empty())
+                throw DbError("XX001", "invalid INSERT transition table name");
+            if (!relationNew) throw DbError("XX000", "INSERT did not collect the requested transition table");
+            ctx.namedTransitionRows.emplace(std::move(alias.name), relationNew);
+        }
+    }
+
+    bool fire(StorageEngine& engine, const Trigger& trigger) const {
+        checkForQueryInterrupt();
+        if (!trigger.whenCondition.empty() &&
+            !engine.evaluateWhenCondition(trigger.whenCondition, {}, {})) return false;
+        RestoreMutationTriggerContext restore{engine, std::move(engine.getExecFunctionCtxMut())};
+        stageExecFunctionCtx(engine, trigger.name, trigger.timing, "INSERT", trigger.tableName,
+                             false, nullptr, nullptr);
+        attach(engine.getExecFunctionCtxMut(), trigger);
+        if (engine.executeTriggerAction(renderRowTriggerAction(trigger, "INSERT", "", {})))
+            throw DbError("58030", "INSERT statement trigger failed");
+        return true;
+    }
+};
+
+bool StorageEngine::beginInsertStatementTriggers(const std::string& database,
+                                                  const TableSchema& table, InsertBatchSchema& batch) {
+    if (!triggerExecutor_) return false;
+    auto scope = std::make_shared<InsertTriggerStatement>();
+    const auto owner = ensureDatabaseTransactionOwnership(database);
+    if (owner != DBStatus::OK)
+        throw DbError(sqlstateForDBStatus(owner), "could not establish INSERT trigger ownership");
+    if (!lockDataRelation(database, table.tablename, LockManager::LockMode::IntentExclusive))
+        throw DbError("55P03", "could not lock INSERT trigger target");
+    ResourceUnlockGuard lock(lockManager_, table.tablename);
+    std::vector<Trigger> definitions, before;
+    if (!tryGetAllTriggers(database, definitions))
+        throw DbError("XX001", "could not read INSERT trigger definitions");
+    scope->database = database;
+    scope->relation = table.tablename;
+    scope->relationId = table.physicalRelationId;
+    scope->transaction = currentTxnId();
+    bool needNew = false, needsPredicate = false;
+    for (auto& trigger : definitions) {
+        if (!trigger.enabled || trigger.event != "insert" || trigger.tableName != table.tablename) continue;
+        if (trigger.timing != "before" && trigger.timing != "after") continue;
+        if (trigger.timing == "after") {
+            needNew |= !trigger.transitions.empty();
+            needsPredicate |= trigger.forEachRow && !trigger.whenCondition.empty();
+        }
+        if (trigger.forEachRow) scope->rowTriggers.push_back(std::move(trigger));
+        else if (trigger.timing == "before") before.push_back(std::move(trigger));
+        else scope->afterStatements.push_back(std::move(trigger));
+    }
+    const auto byName = [](const auto& left, const auto& right) { return left.name < right.name; };
+    std::sort(before.begin(), before.end(), byName);
+    std::sort(scope->rowTriggers.begin(), scope->rowTriggers.end(), byName);
+    std::sort(scope->afterStatements.begin(), scope->afterStatements.end(), byName);
+    if (needNew) {
+        scope->relationNew = std::make_shared<TriggerTransitionRelation>();
+        scope->relationNew->columns = describeTriggerTransition(*this, database, table);
+    }
+    if (needsPredicate) scope->predicates.emplace(table, true, false);
+    bool fired = false;
+    for (const auto& trigger : before) fired |= scope->fire(*this, trigger);
+    batch.triggerStatement_ = std::move(scope);
+    return fired;
+}
+
+void StorageEngine::finishInsertStatementTriggers(InsertBatchSchema& batch) {
+    auto scope = std::move(batch.triggerStatement_);
+    if (!scope) return;
+    for (auto& invocation : scope->queue.afterRows) {
+        checkForQueryInterrupt();
+        RestoreMutationTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
+        setExecFunctionCtx(std::move(invocation.context));
+        if (triggerExecutor_(invocation.action))
+            throw DbError("58030", "INSERT row trigger failed");
+    }
+    for (const auto& trigger : scope->afterStatements) scope->fire(*this, trigger);
+}
 
 
 
@@ -33510,11 +33599,21 @@ DBStatus StorageEngine::insertInternal(
             return DBStatus::FEATURE_NOT_SUPPORTED;
         }
     }
-    std::vector<Trigger> operationTriggers;
-    if (!replacement && !changedGeneration && triggerExecutor_ && !tryGetAllTriggers(dbname, operationTriggers)) {
+    auto* insertStatement = !replacement && !changedGeneration && batchSchema
+        ? batchSchema->triggerStatement_.get() : nullptr;
+    if (insertStatement && (!ownsDatabase || insertStatement->database != dbname ||
+            insertStatement->relation != tablename || insertStatement->relationId != tbl.physicalRelationId ||
+            insertStatement->transaction != context.currentTxnId)) {
+        unlockTable();
+        return DBStatus::SERIALIZATION_FAILURE;
+    }
+    std::vector<Trigger> loadedTriggers;
+    if (!insertStatement && !replacement && !changedGeneration && triggerExecutor_ &&
+            !tryGetAllTriggers(dbname, loadedTriggers)) {
         unlockTable();
         return DBStatus::CORRUPTED_DATA;
     }
+    const auto& operationTriggers = insertStatement ? insertStatement->rowTriggers : loadedTriggers;
 
     // Deferrable UNIQUE/FK constraints currently deferred: their checks are
     // queued after the row lands (rid known).
@@ -34632,8 +34731,9 @@ DBStatus StorageEngine::insertInternal(
     // input boundary means SQL NULL, not an unbound column in a generated
     // expression or CHECK. Do not replace a supplied empty text value.
     const bool legacyFullImage=shouldEnforceRLS(tbl,StorageEngine::getRLSUser()) ||
-        !filterTriggers(operationTriggers,tablename,"before","insert").empty() ||
-        !filterTriggers(operationTriggers,tablename,"after","insert").empty();
+        (insertStatement ? !operationTriggers.empty() :
+            !filterTriggers(operationTriggers,tablename,"before","insert").empty() ||
+            !filterTriggers(operationTriggers,tablename,"after","insert").empty());
     for (size_t i = 0; i < tbl.len(); ++i) {
         const auto& column = tbl.cols[i];
         if(deferVirtualInputs && column.generatedKind=='v' && !legacyFullImage)continue;
@@ -35115,9 +35215,13 @@ DBStatus StorageEngine::insertInternal(
     }
 
     const auto captureInsertedValues = [&] {
-        if (insertedRows || owningRows || checkNewRow) {
+        auto* transition = insertStatement ? insertStatement->relationNew.get() : nullptr;
+        const bool needResult = insertedRows || owningRows || checkNewRow;
+        if (transition || needResult) {
             SqlRow returnedValues;
             std::shared_ptr<OwningRowImage> owning;
+            auto* transitionCells = transition ? &transition->rows.emplace_back() : nullptr;
+            if (transitionCells) transitionCells->reserve(tbl.len());
             std::vector<bool> nulls(tbl.len());
             std::optional<BufferedNullRowBinding> binding;
             if (usesHeapTupleHeader(tbl.formatVersion)) {
@@ -35129,16 +35233,25 @@ DBStatus StorageEngine::insertInternal(
                 binding.emplace(tbl, nulls);
             }
             for (size_t i = 0; i < tbl.len(); ++i) {
-                if (deferVirtualInputs && tbl.cols[i].generatedKind == 'v') continue;
-                if (nulls[i]) {
-                    returnedValues[tbl.cols[i].dataName] = std::nullopt;
-                } else {
-                    std::optional<ExprValue> value;
-                    bool computedNull=false;
-                    auto text=extractColumnValue(strippedRow,tbl,i,dbname,true,&computedNull,
-                        owningRows && tbl.cols[i].generatedKind=='v'?&value:nullptr);
-                    returnedValues[tbl.cols[i].dataName]=computedNull?SqlCell{}:SqlCell{std::move(text)};
-                    retainGeneratedValue(owning,false,tbl.cols[i].dataName,value);
+                const auto& column = tbl.cols[i];
+                const bool resultColumn = needResult && !(deferVirtualInputs && column.generatedKind == 'v');
+                const bool storedTransitionColumn = transitionCells && column.generatedKind != 'v';
+                if (transitionCells && !storedTransitionColumn)
+                    transitionCells->emplace_back(transition->columns[i].type, "", true);
+                if (!storedTransitionColumn && !resultColumn) continue;
+                std::optional<ExprValue> value;
+                bool computedNull = nulls[i];
+                auto cell = computedNull ? std::string{} : extractColumnValue(strippedRow, tbl, i,
+                    dbname, true, &computedNull,
+                    owningRows && column.generatedKind == 'v' ? &value : nullptr);
+                if (storedTransitionColumn) {
+                    if (value) transitionCells->push_back(*value);
+                    else transitionCells->emplace_back(transition->columns[i].type,
+                        resultColumn ? cell : std::move(cell), computedNull);
+                }
+                if (resultColumn) {
+                    returnedValues[column.dataName] = computedNull ? SqlCell{} : SqlCell{std::move(cell)};
+                    retainGeneratedValue(owning, false, column.dataName, value);
                 }
             }
             if (checkNewRow) (*checkNewRow)(returnedValues);
@@ -35594,8 +35707,32 @@ DBStatus StorageEngine::insertInternal(
     // Capture the logical values here so callers do not need a second query.
     captureInsertedValues();
 
-    // Fire AFTER INSERT triggers
-    if (triggerExecutor_) {
+    // The ordinary SQL statement publishes all row events before its
+    // AFTER STATEMENT triggers, with one complete NEW relation for both.
+    if (insertStatement) {
+        if (insertStatement->predicates) {
+            SqlRow row;
+            for (const auto& column : tbl.cols) {
+                if (column.generatedKind == 'v') continue;
+                row.emplace(column.dataName, actualNullColumns.count(column.dataName)
+                    ? SqlCell{} : SqlCell{actualValues.at(column.dataName)});
+            }
+            insertStatement->predicates->bind({}, &row);
+        }
+        for (const auto& trigger : operationTriggers) {
+            if (trigger.timing != "after") continue;
+            checkForQueryInterrupt();
+            if (insertStatement->predicates &&
+                !insertStatement->predicates->matches(trigger.whenCondition, dbname, *this)) continue;
+            RestoreMutationTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
+            stageExecFunctionCtx(*this, trigger.name, trigger.timing, "INSERT", trigger.tableName,
+                                 true, &actualValues, nullptr, &tbl);
+            auto& ctx = getExecFunctionCtxMut();
+            insertStatement->attach(ctx, trigger);
+            insertStatement->queue.afterRows.push_back({
+                renderRowTriggerAction(trigger, "INSERT", "NEW.", actualValues), std::move(ctx)});
+        }
+    } else if (triggerExecutor_) {
         auto triggers = filterTriggers(
             operationTriggers, tablename, "after", "insert");
         for (const auto& trg : triggers) {
@@ -39537,6 +39674,10 @@ DBStatus StorageEngine::removeInternal(
             auto& row = relation.rows.emplace_back();
             row.reserve(tbl.len());
             for (size_t i = 0; i < tbl.len(); ++i) {
+                if (tbl.cols[i].generatedKind == 'v') {
+                    row.emplace_back(relation.columns[i].type, "", true);
+                    continue;
+                }
                 bool isNull = i < nullColumnsToDelete[rowIndex].size() &&
                     nullColumnsToDelete[rowIndex][i];
                 std::optional<ExprValue> owning;
@@ -40337,6 +40478,81 @@ DBStatus StorageEngine::updateInternal(
         lockManager_.unlock(tablename);
         return DBStatus::CORRUPTED_DATA;
     }
+    const bool inheritedTriggers = mutationCallbacks && mutationCallbacks->inheritedTriggerQueue;
+    const bool ordinaryTriggers = triggerExecutor_ && mutationCallbacks &&
+        mutationCallbacks->ownsUpdateStatementTriggers && !inheritedTriggers;
+    std::vector<Trigger> beforeUpdateStatements, afterUpdateStatements;
+    std::shared_ptr<TriggerTransitionRelation> updateOld, updateNew;
+    SqlInheritedTriggerQueue localUpdateQueue;
+    auto* updateQueue = inheritedTriggers ? mutationCallbacks->inheritedTriggerQueue
+        : ordinaryTriggers ? &localUpdateQueue : nullptr;
+    const auto byName = [](const auto& left, const auto& right) { return left.name < right.name; };
+    const auto attachUpdateTransition = [&](TriggerCtx& ctx, const Trigger& trigger) {
+        for (const auto& entry : trigger.transitions) {
+            const bool old = entry.rfind("old ", 0) == 0;
+            CatalogManager::QualifiedName alias;
+            if (trigger.timing != "after" || (!old && entry.rfind("new ", 0) != 0))
+                throw DbError("42P17", "invalid UPDATE transition table definition");
+            if (!CatalogManager::parseQualifiedName(entry.substr(4), alias, true) || !alias.schema.empty())
+                throw DbError("XX001", "invalid UPDATE transition table name");
+            const auto& relation = old ? updateOld : updateNew;
+            if (!relation) throw DbError("XX000", "UPDATE did not collect the requested transition table");
+            ctx.namedTransitionRows.emplace(std::move(alias.name), relation);
+        }
+    };
+    struct RestoreUpdateTriggerContext {
+        const StorageEngine& engine;
+        TriggerCtx prior;
+        ~RestoreUpdateTriggerContext() { engine.setExecFunctionCtx(std::move(prior)); }
+    };
+    const auto runUpdateStatements = [&](const std::vector<Trigger>& triggers) {
+        for (const auto& trigger : triggers) {
+            checkForQueryInterrupt();
+            if (!trigger.whenCondition.empty() &&
+                !evaluateWhenCondition(trigger.whenCondition, {}, {})) continue;
+            RestoreUpdateTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
+            stageExecFunctionCtx(*this, trigger.name, trigger.timing, "UPDATE", trigger.tableName,
+                                 false, nullptr, nullptr);
+            attachUpdateTransition(getExecFunctionCtxMut(), trigger);
+            if (triggerExecutor_(renderRowTriggerAction(trigger, "UPDATE", "", {}))) return false;
+        }
+        return true;
+    };
+    if (ordinaryTriggers && !operationTriggers.empty()) {
+        try {
+            bool needOld = false, needNew = false;
+            for (const auto& trigger : operationTriggers) {
+                if (!trigger.enabled || trigger.event != "update" || trigger.tableName != tablename) continue;
+                if (trigger.timing == "before" && !trigger.forEachRow)
+                    beforeUpdateStatements.push_back(trigger);
+                if (trigger.timing != "after") continue;
+                if (!trigger.forEachRow) afterUpdateStatements.push_back(trigger);
+                for (const auto& entry : trigger.transitions) {
+                    needOld |= entry.rfind("old ", 0) == 0;
+                    needNew |= entry.rfind("new ", 0) == 0;
+                }
+            }
+            if (needOld || needNew) {
+                const auto columns = describeTriggerTransition(*this, dbname, tbl);
+                const auto makeTransition = [&] {
+                    auto table = std::make_shared<TriggerTransitionRelation>();
+                    table->columns = columns;
+                    return table;
+                };
+                if (needOld) updateOld = makeTransition();
+                if (needNew) updateNew = makeTransition();
+            }
+            std::sort(beforeUpdateStatements.begin(), beforeUpdateStatements.end(), byName);
+            std::sort(afterUpdateStatements.begin(), afterUpdateStatements.end(), byName);
+            if (!runUpdateStatements(beforeUpdateStatements)) {
+                lockManager_.unlock(tablename);
+                return DBStatus::IO_ERROR;
+            }
+        } catch (...) {
+            lockManager_.unlock(tablename);
+            throw;
+        }
+    }
     std::shared_ptr<PageAllocator> heapOwner;
     {
         std::lock_guard<std::recursive_mutex> cache(cacheMutex_);
@@ -40456,7 +40672,7 @@ DBStatus StorageEngine::updateInternal(
 
     if (matchIds.empty()) {
         lockManager_.unlock(tablename);
-        return DBStatus::OK;
+        return runUpdateStatements(afterUpdateStatements) ? DBStatus::OK : DBStatus::IO_ERROR;
     }
     if (context.inTransaction && dbname == context.txnDB) context.hasWrite = true;
     ActiveReferentialRows activeUpdateGuard(
@@ -40468,22 +40684,20 @@ DBStatus StorageEngine::updateInternal(
     const auto compositeIndexMetadata = getCompositeIndexes(dbname, tablename);
     auto beforeUpdateTriggers = filterTriggers(operationTriggers, tablename, "before", "update");
     auto afterUpdateTriggers = filterTriggers(operationTriggers, tablename, "after", "update");
-    const bool inheritedTriggers = mutationCallbacks && mutationCallbacks->inheritedTriggerQueue;
-    if (inheritedTriggers) {
+    if (updateQueue) {
         const auto removeStatementTriggers = [](auto& triggers) {
             triggers.erase(std::remove_if(triggers.begin(), triggers.end(),
                 [](const Trigger& trigger) { return !trigger.forEachRow; }), triggers.end());
         };
         removeStatementTriggers(beforeUpdateTriggers);
         removeStatementTriggers(afterUpdateTriggers);
-        const auto byName = [](const auto& a, const auto& b) { return a.name < b.name; };
         std::sort(beforeUpdateTriggers.begin(), beforeUpdateTriggers.end(), byName);
         std::sort(afterUpdateTriggers.begin(), afterUpdateTriggers.end(), byName);
     }
-    const bool captureTriggerRows = !inheritedTriggers && std::any_of(
+    const bool captureTriggerRows = !updateQueue && std::any_of(
         afterUpdateTriggers.begin(), afterUpdateTriggers.end(),
         [](const Trigger& trigger) { return trigger.forEachRow; });
-    const bool queueAfterUpdateRows = inheritedTriggers && triggerExecutor_ && !afterUpdateTriggers.empty();
+    const bool queueAfterUpdateRows = updateQueue && triggerExecutor_ && !afterUpdateTriggers.empty();
     std::optional<InheritedRowTriggerPredicates> inheritedPredicates;
     if (queueAfterUpdateRows && std::any_of(afterUpdateTriggers.begin(), afterUpdateTriggers.end(),
             [](const auto& trigger) { return !trigger.whenCondition.empty(); }))
@@ -40499,6 +40713,7 @@ DBStatus StorageEngine::updateInternal(
 
     std::vector<size_t> carryColumns;
     if (columnDemand && !exactRids && !owningRows && !captureLogicalUpdate &&
+        !updateOld && !updateNew &&
         beforeUpdateTriggers.empty() && afterUpdateTriggers.empty() &&
         context.inTransaction && dbname == context.txnDB && canCarryUntouchedUpdateFields(tbl) &&
         secondaryIndexMetadata.empty() && compositeIndexMetadata.empty() && hashIndexedCols.empty()) {
@@ -42845,6 +43060,31 @@ DBStatus StorageEngine::updateInternal(
         // value PostgreSQL exposes through UPDATE ... RETURNING: after the
         // row has been rebuilt and generated columns/BEFORE triggers applied,
         // without a second predicate query that could select a different row.
+        if (updateOld) {
+            auto& cells = updateOld->rows.emplace_back();
+            cells.reserve(tbl.len());
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                const auto& col = tbl.cols[i];
+                const bool isNull = col.generatedKind == 'v' ||
+                    (i < oldNullColumns.size() && oldNullColumns[i]);
+                cells.emplace_back(updateOld->columns[i].type,
+                    isNull ? std::string{} : oldLogicalValues.at(col.dataName), isNull);
+            }
+        }
+        if (updateNew) {
+            auto& cells = updateNew->rows.emplace_back();
+            cells.reserve(tbl.len());
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                bool isNull = tbl.cols[i].generatedKind == 'v' || newColumnIsNull(i);
+                const auto* decoded = isNull ? nullptr : retainedValue(i);
+                std::string value;
+                if (decoded) value = *decoded;
+                else if (!isNull) value = withNewRowNulls([&] {
+                    return extractColumnValue(strippedNewRow, tbl, i, dbname, true, &isNull);
+                });
+                cells.emplace_back(updateNew->columns[i].type, std::move(value), isNull);
+            }
+        }
         const bool captureOld = rowImages || (mutationCallbacks && mutationCallbacks->observed);
         if (updatedRows || captureOld || owningRows || queueAfterUpdateRows ||
             (mutationCallbacks && mutationCallbacks->checkNewRow)) {
@@ -42908,9 +43148,12 @@ DBStatus StorageEngine::updateInternal(
                             }
                         }
                         auto action = renderRowTriggerAction(trigger, "UPDATE", "NEW.", *newText);
+                        RestoreUpdateTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
                         stageExecFunctionCtx(*this, trigger.name, trigger.timing,
                             "UPDATE", trigger.tableName, true, &*newText, &*oldText, &tbl);
-                        queueInheritedAfterRowTrigger(*this, mutationCallbacks, action);
+                        auto& ctx = getExecFunctionCtxMut();
+                        if (ordinaryTriggers) attachUpdateTransition(ctx, trigger);
+                        updateQueue->afterRows.push_back({std::move(action), std::move(ctx)});
                     }
                 } catch (...) {
                     lockManager_.unlock(tablename);
@@ -42940,8 +43183,16 @@ DBStatus StorageEngine::updateInternal(
     }
     lockManager_.unlock(tablename);
 
+    for (auto& invocation : localUpdateQueue.afterRows) {
+        checkForQueryInterrupt();
+        RestoreUpdateTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
+        setExecFunctionCtx(std::move(invocation.context));
+        if (triggerExecutor_(invocation.action)) return DBStatus::IO_ERROR;
+    }
+    if (!runUpdateStatements(afterUpdateStatements)) return DBStatus::IO_ERROR;
+
     // Fire AFTER UPDATE triggers
-    if (triggerExecutor_ && !inheritedTriggers) {
+    if (triggerExecutor_ && !updateQueue) {
         const auto visitUpdatedRows = [&](const auto& invoke) {
             return std::all_of(matchIds.begin(), matchIds.end(), invoke);
         };
