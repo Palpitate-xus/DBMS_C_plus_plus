@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-01 Reuse a Bloom definition during one fenced INSERT batch",
+      "gap_ids": ["DML-01"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/insert_bloom_batch_protocol_e2e_test.py", "tests/insert_bloom_cleanup_test.cpp"],
+      "verification": [
+        "The before and after debug builds pass 50 targeted protocol checks, including nested index creation and removal, savepoint rollback, and two forced restarts. PostgreSQL 18.6 passes 40 shared checks using a B-tree instead.",
+        "For 64 inserted rows, opening the Bloom definition drops from 64 calls to one with or without a declared Bloom index. The persisted index format and per-row maintenance remain unchanged.",
+        "The missing Hash file protocol control still fails identically before and after this change. Neither the broader DML gap nor PostgreSQL Bloom extension support is complete."
+      ]
+    },
+    {
       "issue": "2026-12-01 Avoid reloading unrelated ordinary table definitions for incoming foreign keys",
       "gap_ids": ["CONS-02", "DML-02", "DML-03"],
       "status": "partial",

@@ -528,6 +528,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/returning_old_new_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/check_add_validation_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/insert_omitted_null_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/insert_bloom_batch_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/function_result_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/routine_body_metadata_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/procedure_replace_protocol_e2e_test.py)

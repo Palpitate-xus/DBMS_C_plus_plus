@@ -12870,17 +12870,30 @@ std::filesystem::path StorageEngine::bloomIndexMetaPath(const std::string& dbnam
     return dbPath(dbname) / (tablename + ".bloomidx");
 }
 
-std::vector<std::string> StorageEngine::getBloomIndexedColumns(const std::string& dbname,
-                                                               const std::string& tablename) const {
+static std::vector<std::string> readBloomIndexColumns(const std::filesystem::path& path,
+                                                     bool* reusable = nullptr) {
     std::vector<std::string> lines;
-    std::ifstream in(bloomIndexMetaPath(dbname, tablename));
+    std::ifstream in(path);
     if (in) {
         std::string line;
         while (std::getline(in, line)) {
             if (!line.empty()) lines.push_back(line);
         }
+        if (reusable) *reusable = in.eof() && !in.bad();
+    } else if (reusable) {
+        // Missing metadata means no Bloom indexes. Do not memoize an open
+        // error (including a dangling link) as if the file were absent.
+        std::error_code error;
+        const auto status = std::filesystem::symlink_status(path, error);
+        *reusable = status.type() == std::filesystem::file_type::not_found &&
+                    (!error || error == std::errc::no_such_file_or_directory);
     }
     return lines;
+}
+
+std::vector<std::string> StorageEngine::getBloomIndexedColumns(const std::string& dbname,
+                                                               const std::string& tablename) const {
+    return readBloomIndexColumns(bloomIndexMetaPath(dbname, tablename));
 }
 
 BloomIndex* StorageEngine::getBloomIndex(const std::string& dbname,
@@ -33515,6 +33528,7 @@ DBStatus StorageEngine::insertInternal(
                 batchSchema->revision_ != context.catalogSchemaRevision ||
                 batchSchema->table_.tablename != tablename) {
                 batchSchema->table_ = getTableSchema(dbname, tablename);
+                batchSchema->bloomColumns_.reset();
                 batchSchema->engine_ = this;
                 batchSchema->xid_ = context.currentTxnId;
                 batchSchema->commandId_ = context.currentCommandId;
@@ -35496,9 +35510,30 @@ DBStatus StorageEngine::insertInternal(
         }
     }
 
-    // This list also supplies the indexes updated after the heap write.
-    const auto bloomCols = replacement ? std::vector<std::string>{}
-                                       : getBloomIndexedColumns(dbname, tablename);
+    // Recheck ownership here, after expression and BEFORE trigger execution.
+    // The managed server owns the cluster's process lock. Its index DDL needs
+    // the exclusive database lock, which nested SQL can obtain by giving up
+    // the shared fence. Neither exclusive DDL nor embedded writers reuse this
+    // definition. Runtime index handles still check their backing generation.
+    std::vector<std::string> loadedBloomColumns;
+    const auto& bloomCols = [&]() -> const std::vector<std::string>& {
+        if (replacement) return loadedBloomColumns;
+        if (batchSchema && table == &batchSchema->table_ &&
+            context.inTransaction && context.txnDB == dbname &&
+            context.databaseSharedLock && context.databaseSharedLock->owns_lock() &&
+            batchSchema->xid_ == context.currentTxnId &&
+            batchSchema->commandId_ == context.currentCommandId &&
+            batchSchema->revision_ == context.catalogSchemaRevision &&
+            !dataDirectory().empty()) {
+            if (batchSchema->bloomColumns_) return *batchSchema->bloomColumns_;
+            bool reusable = false;
+            loadedBloomColumns = readBloomIndexColumns(bloomIndexMetaPath(dbname, tablename), &reusable);
+            if (reusable) return batchSchema->bloomColumns_.emplace(std::move(loadedBloomColumns));
+        } else {
+            loadedBloomColumns = getBloomIndexedColumns(dbname, tablename);
+        }
+        return loadedBloomColumns;
+    }();
     // Log for transaction rollback
     if (transactionContext().inTransaction && dbname == transactionContext().txnDB) {
         std::vector<bool> bloomNulls;
@@ -62969,6 +63004,10 @@ void StorageEngine::lockDatabaseForDdl() {
     auto& context = transactionContext();
     // A scoped DDL owner may opt in after BEGIN. Hold exclusive ownership
     // while the undo image is live, including between SQL statements.
+    // Expire statement metadata even if an upgrade fails and reacquires a
+    // shared lock. Another DDL owner might publish in the intervening gap.
+    if (context.databaseSharedLock && context.databaseSharedLock->owns_lock())
+        ++context.catalogSchemaRevision;
     context.databaseSharedLock.reset();
     if (!context.databaseExclusiveLock) {
         auto exclusive = std::make_unique<std::unique_lock<std::shared_mutex>>(

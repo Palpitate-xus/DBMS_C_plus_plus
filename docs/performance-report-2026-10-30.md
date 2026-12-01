@@ -4,6 +4,26 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="insert-bloom-definition-cost-20261201"></a>
+## 2026-12-01 · 插入一批记录时少查索引定义
+
+PostgreSQL 18.6 打开目标表的索引后，在本次写入中复用这些索引。SQLite 在插入程序的行循环前安排打开目标表及索引。DuckDB 将追加状态用于一批数据。本库只复用这一批记录共用的 Bloom 索引列名，不复用索引条目或跳过文件检查。[PostgreSQL 源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/executor/nodeModifyTable.c) · [SQLite 源码](https://raw.githubusercontent.com/sqlite/sqlite/master/src/insert.c) · [DuckDB 源码](https://raw.githubusercontent.com/duckdb/duckdb/main/src/execution/operator/persistent/physical_insert.cpp)
+
+创建 `bloom_source(id int PRIMARY KEY, note text)` 和空表 `bloom_target`，两表列相同。在来源表插入编号 1 到 64，备注按编号除以 4 的余数依次选 SQL 空值、文字 `NULL`、空字符串和 `repeat('abcd',150)`。分别在目标表不建 Bloom 索引和执行 `CREATE INDEX target_note ON bloom_target USING bloom(note)` 后测试。开始事务后，用 `INSERT INTO bloom_target SELECT id,note FROM bloom_source WHERE id<=n ORDER BY id` 写入 0、1、16 和 64 条。每次核对命令响应、目标表的全部二进制行值和回滚后的空表。
+
+用相同调试选项对比 `c4875099` 和本次改动。用 `strace -f -y -e trace=openat,newfstatat,read,close` 跟踪服务端，仅统计写入请求到收到完整回复期间，归属于 `bloom_target.bloomidx` 的调用。
+
+| 插入行数 | 无 Bloom 索引，打开文件次数 | 有 Bloom 索引，打开文件次数 | 有 Bloom 索引，读取文件次数 |
+| ---: | ---: | ---: | ---: |
+| 0 | 0 → 0 | 0 → 0 | 0 → 0 |
+| 1 | 1 → 1 | 1 → 1 | 2 → 2 |
+| 16 | 16 → 1 | 16 → 1 | 32 → 2 |
+| 64 | 64 → 1 | 64 → 1 | 128 → 2 |
+
+未建 Bloom 索引时，新版在第一次打开失败后多做一次文件状态检查，用来区分不存在和读失败。单行写入没有减少打开次数。这里统计系统调用，既不是磁盘读取次数，也不是查询耗时。正常优化构建的同工作量计时另行进行。[写入、索引和恢复测试](test-report.md#insert-bloom-definition-batch-20261201)
+
+下文的 64 行删除并归档场景也从打开归档表的 Bloom 索引定义 64 次减到 1 次。归档表没有 Bloom 索引，两版都核对了整批归档数据和回滚结果。[归档测试方法](#delete-trigger-change-set-cost-20261201)
+
 <a id="delete-shared-page-reads-20261201"></a>
 ## 2026-12-01 · 批量删除少重复取用同一页
 

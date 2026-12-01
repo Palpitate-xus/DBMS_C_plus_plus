@@ -2,26 +2,35 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="insert-bloom-definition-batch-20261201"></a>
+## 2026-12-01 · 批量插入仍使用当前的 Bloom 索引定义
+
+改动前后两个调试构建各通过 50 项客户端检查，核对二进制行值、空值与文字 `NULL`、另一条连接的可见范围、保存点撤销和两次强制重启。写入尚未提交时，另一条连接创建索引会等到超时，提交后可正常创建。测试另外读取实际索引文件，核对校验和、键、每个键对应的条目数及行位置不重复。索引创建、删除、重建、改列名和改表名后都使用当前定义。[回归测试](../tests/insert_bloom_batch_protocol_e2e_test.py) · [定义读取次数](performance-report-2026-10-30.md#insert-bloom-definition-cost-20261201)
+
+逐行触发器在第二条记录前创建或删除索引，验证同一批内后续记录不会沿用旧定义。撤销删除索引的那批写入后，原索引和原数据都恢复。PostgreSQL 18.6 用普通索引通过 40 项共同 SQL 检查，不用本库的 Bloom 文件和触发器改索引行为，也不跑本库的强制重启步骤。此项减少定义读取，不改变索引格式或补齐 PostgreSQL 的 Bloom 扩展功能。
+
+在 30 组针对性测试里，29 组通过。另一组主动移走 Hash 索引文件，期望主键查询仍返回一行，改动前后均在同一句查询收到 `XX001`，未跑到该测试的 Bloom 段。保留失败，不计入通过数。[缺失索引测试](../tests/missing_memory_index_protocol_e2e_test.py)
+
 <a id="delete-shared-page-recovery-20261201"></a>
 ## 2026-12-01 · 按页读取仍返回正确的删除记录
 
 相同的 64 行夹具分别测试无外键引用和有外键引用的情况，核对空值、文字 `NULL`、空字符串、长备注和二进制返回值。按页读取不改变保存点恢复或外键动作的规则。PostgreSQL 18.6 对应的 34 项删除检查和 116 项外键检查通过。[删除和重启测试](../tests/delete_page_batch_recovery_protocol_e2e_test.py) · [外键和重启测试](../tests/incoming_foreign_key_discovery_protocol_e2e_test.py) · [数据页取用次数](performance-report-2026-10-30.md#delete-shared-page-reads-20261201)
 
-本库调试构建通过了 33 项删除与强制重启检查和 116 项外键检查，也通过写两处日志失败、恢复原行和索引、行锁超时、死锁及回到保存点后的解锁测试。未运行全仓测试。
+本库调试构建通过了 33 项删除与强制重启检查和 116 项外键检查，也通过写两处日志失败、恢复原行和索引、行锁超时、死锁及回到保存点后的解锁测试。正常 CMake 优化构建随后通过 23 组针对性测试。未运行全仓测试。
 
 <a id="nested-insert-trigger-change-set-20261201"></a>
 ## 2026-12-01 · 删除后自动归档，两层触发器各读自己的记录
 
 本库调试构建与 PostgreSQL 18.6 各通过 47 项检查。删除触发器把四条带长备注、空值、空字符串和文字 `NULL` 的记录写入归档表。归档表的两次逐行调用和一次逐语句调用都读到本批四条记录，零行归档也运行逐语句触发器。核对两层触发顺序、同名真实表、二进制值、保存点撤销和本库的强制重启。归档触发器出错时，删除、归档和记录表里的副作用一起撤销。[客户端测试](../tests/trigger_nested_insert_transition_protocol_e2e_test.py) · [文件打开次数](performance-report-2026-10-30.md#nested-insert-trigger-reads-20261201)
 
-另通过 18 组客户端回归及四个 C++ 测试。此批没有改变既有来源计划的打开或关闭方式，也没有验证分区和视图归档表。
+另通过 18 组客户端回归及四个 C++ 测试。正常 CMake 优化构建随后通过这一批 23 组测试。此批没有改变既有来源计划的打开或关闭方式，也没有验证分区和视图归档表。
 
 <a id="insert-update-trigger-change-sets-20261201"></a>
 ## 2026-12-01 · 核对整批插入和更新的记录
 
 该版调试构建与 PostgreSQL 18.6 分别通过 181 项专项检查。普通单表更新和 `ONLY` 分别为 44、47 项，插入为 52 项，直接和继承表的计算列分别为 18、20 项。检查命令结果、真实空值、长文本、二进制行值、前后记录、同名真实表和触发顺序。[更新测试](../tests/trigger_update_transition_protocol_e2e_test.py) · [插入测试](../tests/trigger_insert_transition_protocol_e2e_test.py) · [计算列测试](../tests/trigger_transition_generated_protocol_e2e_test.py)
 
-含返回值的更新和插入测试覆盖了真正改动零行、明细记录、函数报错后回到保存点、撤销所有副作用，以及本库强制重启后的提交结果。插入另核对来源查询在 `BEFORE` 之后运行，整批里不会出现因 `DO NOTHING` 跳过的行。计算列对照确认在整批记录中不重新计算虚拟列，查询真实表或用 `RETURNING` 时仍返回公式结果。[用法和限制](compatibility-contract.md#trigger-change-sets-20261201) · [定义读取次数](performance-report-2026-10-30.md#insert-trigger-metadata-20261201)
+含返回值的更新和插入测试覆盖了真正改动零行、明细记录、函数报错后回到保存点、撤销所有副作用，以及本库强制重启后的提交结果。插入另核对来源查询在 `BEFORE` 之后运行，整批里不会出现因 `DO NOTHING` 跳过的行。计算列对照确认在整批记录中不重新计算虚拟列，查询真实表或用 `RETURNING` 时仍返回公式结果。正常 CMake 优化构建随后通过 35 组针对性测试。[用法和限制](compatibility-contract.md#trigger-change-sets-20261201) · [定义读取次数](performance-report-2026-10-30.md#insert-trigger-metadata-20261201)
 
 <a id="trigger-change-sets-20261201"></a>
 ## 2026-12-01 · 在触发器中核对整批删除的记录

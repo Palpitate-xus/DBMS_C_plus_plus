@@ -854,6 +854,7 @@ public:
         uint32_t commandId_ = 0;
         uint64_t revision_ = 0;
         TableSchema table_;
+        std::optional<std::vector<std::string>> bloomColumns_;
         bool materializedPopulation_ = false;
         bool statementHandlesFailure_ = false;
         std::shared_ptr<InsertTriggerStatement> triggerStatement_;
