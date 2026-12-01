@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-01 · 删除订单时，能分清没填备注和写了「NULL」
+
+如果你设置了从订单总表删除时只记下没填备注的订单，那么备注里写了 `NULL` 四个字母的订单不会被记下来。
+
+[操作示例](../MANUAL.md#log-deleted-orders-without-notes) · [测试结果](../test-report.md#inherited-delete-trigger-when-20261201) · [耗时对照](../performance-report-2026-10-30.md#inherited-delete-trigger-when-cost-20261201)
+
 ## 2026-12-01 · 批量清理旧记录时，可以少写日志
 
 例如，清理一批旧订单时，如果这些订单存放在一起，数据库可以把多次删除合在一笔日志里记。没提交的删除可以撤销，已提交的删除在重启后仍然有效。

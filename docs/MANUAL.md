@@ -3870,6 +3870,39 @@ SELECT id, note, note IS NULL AS missing_note FROM archived_orders ORDER BY id;
 
 对普通父表执行删除时，整批记录也可包含子表中实际删掉的行。若在父表上使用 `FOR EACH ROW`，通过 `WHEN` 条件的每次调用仍可读到整批记录，不只当前一行。普通继承子表不能声明带 `OLD TABLE` 的逐行触发器，但仍可使用逐语句触发器。当前受测的写法和限制见[兼容说明](compatibility-contract.md#trigger-change-sets-20261201)。
 
+<a id="record-stock-adjustments"></a>
+### 把整批库存改动记到一张表
+
+更新前的行在 `OLD TABLE` 中，更新后的行在 `NEW TABLE` 中。这个例子只改数量，所以可以按不会变化的商品编号配对。
+
+```sql
+CREATE TABLE stock (id integer PRIMARY KEY, qty integer);
+CREATE TABLE stock_changes (id integer, was integer, now_qty integer);
+INSERT INTO stock VALUES (1, 8), (2, 6);
+
+CREATE FUNCTION record_stock_changes() RETURNS integer LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO stock_changes
+        SELECT o.id, o.qty, n.qty
+        FROM stock_before o JOIN stock_after n ON o.id = n.id;
+    RETURN 0;
+END
+$$;
+
+CREATE TRIGGER record_stock_changes
+    AFTER UPDATE ON stock
+    REFERENCING OLD TABLE AS stock_before NEW TABLE AS stock_after
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION record_stock_changes();
+
+UPDATE stock SET qty = qty + 3;
+SELECT * FROM stock_changes ORDER BY id;
+```
+
+结果为 `(1, 8, 11)` 和 `(2, 6, 9)`。插入记录时可用 `REFERENCING NEW TABLE` 读取本次真正插入的行。若这条语句改动零行，触发器仍运行，但这批记录是空的。
+
+计算后保存到表里的列可从这批记录读取。不保存的虚拟计算列在这批记录中为空，直接查询实际表时仍按公式计算。[测试范围](test-report.md#insert-update-trigger-change-sets-20261201)
+
 ---
 
 ## 15. 分区表

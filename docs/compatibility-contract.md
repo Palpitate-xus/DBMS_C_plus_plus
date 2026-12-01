@@ -9,7 +9,9 @@
 
 受测的 PL/pgSQL 函数可以从这批记录查询或使用 `INSERT … SELECT` 复制。受测的 `MERGE` 可以把它作为来源，不能把它当成修改目标。显式写出模式名可访问同名普通表。显式要求锁住这批记录时返回 `0A000`。不支持的声明会在建触发器时拒绝，包括 `BEFORE` 声明行集、在普通继承子表上给逐行触发器声明行集，或者把已有这类逐行触发器的表改为继承子表。
 
-普通单表 `INSERT` 和 `UPDATE` 的逐语句触发器尚未补齐。本次也不覆盖分区写入、声明多种触发事件、约束触发器、需要锁住混合真实表来源的查询或带连接的 `MERGE` 来源子查询。[使用示例](MANUAL.md#archive-deleted-orders) · [功能与重启检查](test-report.md#trigger-change-sets-20261201)
+普通表的独立 `INSERT` 可读取实际插入的 `NEW TABLE`。这包括 `VALUES`、`SELECT`、`DEFAULT VALUES`，以及 `ON CONFLICT DO NOTHING` 未跳过的行。独立的单表 `UPDATE`、`UPDATE ONLY` 可同时读取前后的行。逐语句触发器在零行时也会运行，逐行触发器先于写入后的逐语句触发器执行。表中保存的计算列保持真实值，虚拟计算列在行集中为空，不影响直接查询或 `RETURNING`。[插入和更新测试](test-report.md#insert-update-trigger-change-sets-20261201)
+
+新增的普通表触发器行为不涵盖 `INSERT … ON CONFLICT DO UPDATE`、普通单表的 `UPDATE … FROM`、写入式 `WITH`、分区写入、约束触发器或声明多个触发事件。也未覆盖需要锁住混合真实表来源的查询或带连接的 `MERGE` 来源子查询。[删除示例](MANUAL.md#archive-deleted-orders) · [库存示例](MANUAL.md#record-stock-adjustments) · [删除和重启检查](test-report.md#trigger-change-sets-20261201)
 
 ## 2026-12-01 · 删除或改号时仍按原外键规则处理
 

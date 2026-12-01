@@ -2,6 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="insert-update-trigger-change-sets-20261201"></a>
+## 2026-12-01 · 核对整批插入和更新的记录
+
+最新调试构建与 PostgreSQL 18.6 分别通过 181 项专项检查。普通单表更新和 `ONLY` 分别为 44、47 项，插入为 52 项，直接和继承表的计算列分别为 18、20 项。检查命令结果、真实空值、长文本、二进制行值、前后记录、同名真实表和触发顺序。[更新测试](../tests/trigger_update_transition_protocol_e2e_test.py) · [插入测试](../tests/trigger_insert_transition_protocol_e2e_test.py) · [计算列测试](../tests/trigger_transition_generated_protocol_e2e_test.py)
+
+含返回值的更新和插入测试覆盖了真正改动零行、明细记录、函数报错后回到保存点、撤销所有副作用，以及本库强制重启后的提交结果。插入另核对来源查询在 `BEFORE` 之后运行，整批里不会出现因 `DO NOTHING` 跳过的行。计算列对照确认在整批记录中不重新计算虚拟列，查询真实表或用 `RETURNING` 时仍返回公式结果。[用法和限制](compatibility-contract.md#trigger-change-sets-20261201) · [定义读取次数](performance-report-2026-10-30.md#insert-trigger-metadata-20261201)
+
 <a id="trigger-change-sets-20261201"></a>
 ## 2026-12-01 · 在触发器中核对整批删除的记录
 
@@ -11,7 +18,7 @@
 
 PostgreSQL 18.6 与本库都通过了 27 项同名表检查、100 项读写和加锁检查，以及 31 项定义检查。在旧构建中，`MERGE INTO` 用同名普通表替代了本应只读的行集。新构建拒绝该写入，名称显式带 `public` 时仍能修改真实表。函数调用的另一个普通函数也仍读取真实表。旧构建曾允许 `BEFORE DELETE` 声明行集，新构建在创建时拒绝，并核对错误后的保存点恢复。[同名表测试](../tests/trigger_transition_alias_scope_protocol_e2e_test.py) · [MERGE 和加锁测试](../tests/trigger_transition_statement_boundaries_protocol_e2e_test.py) · [定义测试](../tests/trigger_transition_definition_protocol_e2e_test.py)
 
-六个正式测试在本库的调试构建共通过 314 项检查，PostgreSQL 18.6 共通过 309 项。两库按各自当前支持的写法声明函数返回类型，PostgreSQL 不执行本库的强制重启步骤。本库另通过 11 组既有客户端回归和两个 C++ 测试，并用客户端执行了手册中的例子，核对文本和二进制结果。未运行全仓测试。普通单表插入和更新在改动零行时没有执行应运行的逐语句触发器，本次没有修复。[兼容说明](compatibility-contract.md#trigger-change-sets-20261201)
+六个正式测试在该版调试构建共通过 314 项检查，PostgreSQL 18.6 共通过 309 项。正常 CMake 优化构建另通过这批客户端用例和两个 C++ 测试。两库按各自当前支持的写法声明函数返回类型，PostgreSQL 不执行本库的强制重启步骤。本库还通过 11 组既有客户端回归，并用客户端执行了手册中的例子，核对文本和二进制结果。未运行全仓测试。该版尚未处理普通单表插入、更新在改动零行时的逐语句触发器，后续测试见上节。[兼容说明](compatibility-contract.md#trigger-change-sets-20261201) · [删除耗时](performance-report-2026-10-30.md#delete-trigger-change-set-cost-20261201)
 
 <a id="incoming-foreign-key-tables-20261201"></a>
 ## 2026-12-01 · 改表前后，删除和改号都使用当前外键

@@ -6,7 +6,7 @@
 
 PostgreSQL 18.6 按被改动的表和操作收集记录。同一条语句里的逐行和逐语句触发器可以共用这批记录。SQLite 只在逐行触发器中提供当前行的 `OLD` 和 `NEW`。DuckDB 的 `MERGE … RETURNING` 把改动直接返回给调用方，不是给触发器提供一张可查询的表。[PostgreSQL 如何收集记录](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/trigger.c#L4625-L4648) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html#description) · [DuckDB MERGE](https://duckdb.org/docs/stable/sql/statements/merge_into.html#returning)
 
-本库现在为受测的普通删除共用一批实际删除的记录，函数读取时不必先写入一张临时表。删除普通继承表时，也会收集这次删掉的子表行。普通单表插入和更新的逐语句触发器仍有差距。[功能测试](test-report.md#trigger-change-sets-20261201)
+本库在受测的普通写入中共用一批实际改动的记录，函数读取时不必先写入一张临时表。逐语句触发器在找输入行之前运行其 `BEFORE` 动作，所有行处理完后运行其 `AFTER` 动作。受测的普通表写入也遵循 PostgreSQL 区分存储计算列和虚拟计算列的结果。当前仍未覆盖冲突转更新的一条语句同时触发两种事件，也未把大行集放到磁盘上。[PostgreSQL 执行顺序](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/executor/nodeModifyTable.c#L3739-L3798) · [删除测试](test-report.md#trigger-change-sets-20261201) · [普通写入测试](test-report.md#insert-update-trigger-change-sets-20261201)
 
 ## 2026-12-01 · 删除或改号时，怎样找到有引用的表
 
