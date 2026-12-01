@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-01 · 可以把各组小计排在总计前面
+
+例如，先列出各地区的订单数，再列一行总计。没填地区的订单也可以单独列出，仍会计入总数。
+
+[查询示例](../MANUAL.md#inherited-order-rollups) · [测试结果](../test-report.md#inherited-rollup-order-dec01) · [排序测试](../performance-report-2026-10-30.md#inherited-rollup-page-cost)
+
 ## 2026-12-01 · 每个地区可以用不同的最低订单数
 
 查询可以从另一张表读取各地区的要求。比如两个地区各有两笔订单，要求至少两笔的会显示，要求至少三笔的不会显示。

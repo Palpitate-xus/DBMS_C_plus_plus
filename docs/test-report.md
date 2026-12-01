@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="inherited-table-writes-20261201"></a>
+## 2026-12-01 · 从总表修改子表里的记录
+
+在总表、两个地区表和共同的日报表中分别写入一条记录。现在更新或删除总表时可以操作日报表中的记录，而且只处理一次。表名后的 `*` 包含子表，`ONLY (表名)` 排除子表。受测的文本和二进制客户端能收到实际变动的行、列名、类型和行数。子表有不同的列顺序和额外列时也能找到对应数据。子表的检查条件失败时，先改过的其他表也会恢复。用两条连接和强制重启核对了普通回滚、保存点、提交及撤销待确认的多表事务。项目执行了 117 项，PostgreSQL 18.6 的对应测试执行了 112 项，其余 5 项是本库的强制重启检查。[写入和恢复测试](../tests/inherited_table_write_protocol_e2e_test.py)
+
+另有 89 项对照核对了触发器只在所属表上逐行运行，同一行内按触发器名称顺序运行，而每条语句的触发器仅在命令指定的表上运行。两个 C++ 测试还核对了触发器读取的行及以父表列组织的记录集。新增 62 项对照核对更新触发器的 `OLD`、`NEW`、真实空值、文本 `'NULL'`、`CASE` 除零及回到保存点。用序列核对了每行在更新后立即判断 `WHEN`，而触发器函数仍在整条语句结束时执行。[运行顺序测试](../tests/inherited_table_write_trigger_order_protocol_e2e_test.py) · [条件与撤销测试](../tests/inherited_table_write_trigger_condition_protocol_e2e_test.py) · [父表记录集测试](../tests/inherited_table_write_triggers_test.cpp)
+
+触发器测试在本库使用当前支持的整数返回函数，在 PostgreSQL 使用 `RETURNS trigger`，并核对实际写进审计表的记录。优化构建通过了 10 组客户端测试和 8 个 C++ 测试，正常的 CMake 构建也链接出了与受测程序逐字节相同的文件。带条件的逐行删除触发器判断空值时仍可能得到不同结果，不能由更新测试推断它与 PostgreSQL 一致。这里没有运行全仓测试。[旧版对照](#ordinary-inherited-dml) · [耗时对照](performance-report-2026-10-30.md#inherited-table-write-cost-20261201)
+
 <a id="disk-sort-page-prefix"></a>
 ## 2026-12-01 · 磁盘排序少保留无用行，分页结果不变
 

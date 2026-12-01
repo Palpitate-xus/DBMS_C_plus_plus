@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-01 · 更新和删除普通继承表
+
+更新和删除总表时，现在会处理受测的子表记录。已核对同一子表只处理一次、`ONLY`、返回列、子表检查失败、多表回滚和重启恢复。更新触发器可按实际修改前后的值判断条件。带条件的删除触发器、完整的触发器函数声明和更多权限组合仍待补齐。 `CAT-12`、`DML-02`、`DML-03` 和 `DML-05` 保持部分支持。[验证范围](test-report.md#inherited-table-writes-20261201)
+
 ## 2026-12-01 · 磁盘排序仅保留当前页所需的候选行
 
 普通查询、集合查询和已接入的继承分组排序，在行数上限明确时不再把一定进不了结果的行写入中间临时文件。已核对输入错误、并列值、空值、文本和二进制结果，以及重启前后的分页。不改变汇总阶段的内存管理，也不将需要同列值并列结果的查询缩短到固定行数。`OPT-10` 与 `OPT-16` 保持部分支持。[测试与性能](test-report.md#disk-sort-page-prefix)
@@ -34,7 +38,7 @@
 
 ## 2026-12-01 · 同步普通父表及其已有子表
 
-`81cb46e3` 可按普通表继承关系建立或修改发布名单，支持 `ONLY` 和表名后的 `*`。已对照实际复制记录、名单变化、锁持续时间和重启后的提交或撤销。按列发布、按行筛选和跨服务器订阅仍有缺口，`REPL-08` 保持部分实现。对继承表执行 `UPDATE` 或 `DELETE` 是单独的事项，当前提交版仍会漏改子表。[复制结果](test-report.md#publication-inherited-members-dec01) · [设置名单的耗时](performance-report-2026-10-30.md#publication-ordinary-inheritance-cost) · [继承表写入问题](test-report.md#ordinary-inherited-dml)
+`81cb46e3` 可按普通表继承关系建立或修改发布名单，支持 `ONLY` 和表名后的 `*`。已对照实际复制记录、名单变化、锁持续时间和重启后的提交或撤销。按列发布、按行筛选和跨服务器订阅仍有缺口，`REPL-08` 保持部分实现。该版本更新或删除时仍会漏掉子表，后续版本已单独修复受测写法。[复制结果](test-report.md#publication-inherited-members-dec01) · [设置名单的耗时](performance-report-2026-10-30.md#publication-ordinary-inheritance-cost) · [继承表写入验证](test-report.md#inherited-table-writes-20261201)
 
 ## 2026-11-30 · 同步名单的可见性和表锁
 

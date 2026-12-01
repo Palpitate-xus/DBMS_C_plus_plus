@@ -7946,6 +7946,102 @@ ctx.vars["tg_relname"] = tgTable;
 eng.setExecFunctionCtx(std::move(ctx));
 }
 
+// Ordinary inheritance treats all physical writes as one SQL statement.
+// Keep one event for each matching trigger on each row, so a later trigger
+// on row one cannot be moved after the first trigger on row two.
+template<class Rows, class RowTrigger, class StatementTrigger>
+static bool visitMutationTriggerFirings(std::vector<StorageEngine::Trigger>& triggers,
+        bool inherited, const Rows& rows, const RowTrigger& row, const StatementTrigger& statement) {
+    if (inherited) {
+        triggers.erase(std::remove_if(triggers.begin(), triggers.end(),
+            [](const auto& trigger) { return !trigger.forEachRow; }), triggers.end());
+        if (triggers.empty()) return true;
+        std::sort(triggers.begin(), triggers.end(),
+                  [](const auto& a, const auto& b) { return a.name < b.name; });
+        return rows([&](const auto& item) {
+            return std::all_of(triggers.begin(), triggers.end(),
+                               [&](const auto& trigger) { return row(trigger, item); });
+        });
+    }
+    for (const auto& trigger : triggers) {
+        if (trigger.forEachRow) {
+            if (!rows([&](const auto& item) { return row(trigger, item); })) return false;
+        } else if (!statement(trigger)) return false;
+    }
+    return true;
+}
+
+static bool queueInheritedAfterRowTrigger(const StorageEngine& engine,
+        const StorageEngine::SqlMutationCallbacks* callbacks, std::string& action) {
+    if (!callbacks || !callbacks->inheritedTriggerQueue) return false;
+    auto context = std::move(engine.getExecFunctionCtxMut());
+    engine.clearExecFunctionCtx();
+    callbacks->inheritedTriggerQueue->afterRows.push_back({std::move(action), std::move(context)});
+    return true;
+}
+
+static std::string renderAfterUpdateTriggerAction(const StorageEngine::Trigger& trigger,
+        const std::map<std::string, std::string>& newValues) {
+    std::string action = trigger.action;
+    const auto replace = [&](const std::string& name, const std::string& value) {
+        size_t pos = 0;
+        while ((pos = action.find(name, pos)) != std::string::npos) {
+            action.replace(pos, name.size(), value);
+            pos += value.size();
+        }
+    };
+    for (const auto& [name, value] : newValues) replace("NEW." + name, value);
+    replace("tg_name", trigger.name);
+    replace("tg_when", trigger.timing);
+    replace("tg_level", trigger.forEachRow ? "ROW" : "STATEMENT");
+    replace("tg_op", "UPDATE");
+    replace("tg_relname", trigger.tableName);
+    return action;
+}
+
+// Use the actual tuple images, not text replacement. The syntax cache is
+// scoped to this physical writer, while the values and NULL bits change per row.
+class InheritedUpdateTriggerPredicates {
+    LocalExpressionSyntax syntax_;
+    std::map<std::string, std::string> types_, collations_, values_;
+    std::set<std::string> nulls_;
+public:
+    explicit InheritedUpdateTriggerPredicates(const TableSchema& table) {
+        for (const auto& col : table.cols) {
+            if (col.generatedKind == 'v') continue;
+            for (const std::string_view version : {"old.", "new."}) {
+                const auto name = std::string(version) + col.dataName;
+                types_.emplace(name, col.dataType + (col.isArray ? "[]" : ""));
+                collations_.emplace(name, col.resolvedCollation.empty() ? col.collation : col.resolvedCollation);
+            }
+        }
+    }
+
+    void bind(const StorageEngine::SqlRow& oldRow, const StorageEngine::SqlRow& newRow) {
+        values_.clear();
+        nulls_.clear();
+        for (const auto& [name, type] : types_) {
+            const auto& image = name.compare(0, 4, "old.") == 0 ? oldRow : newRow;
+            const auto value = image.find(name.substr(4));
+            if (value == image.end()) throw DbError("XX000", "AFTER trigger lost a tuple field");
+            if (!value->second) nulls_.insert(name);
+            values_.emplace(name, value->second.value_or(""));
+        }
+    }
+
+    bool matches(const std::string& condition, const std::string& database, StorageEngine& engine) {
+        if (condition.empty()) return true;
+        const auto value = ExprHelper::evalStringWithNullsSyntax(syntax_, condition,
+            values_, nulls_, types_, database, StorageEngine::getRLSUser(), &engine, collations_);
+        if (!value.ok)
+            throw DbError(value.sqlState.empty() ? "42601" : value.sqlState,
+                          "could not evaluate AFTER UPDATE trigger condition: " + value.error);
+        if (value.isNull) return false;
+        if (ExprHelper::canonicalResultTypeName(value.typeName) != "boolean")
+            throw DbError("42804", "AFTER UPDATE trigger condition must have type boolean");
+        return ExprValue("boolean", value.value, false).asBool();
+    }
+};
 
 
 
@@ -38737,6 +38833,15 @@ DBStatus StorageEngine::removeInternal(
         }
     }
 
+    const bool inheritedTriggers = mutationCallbacks && mutationCallbacks->inheritedTriggerQueue;
+    const auto visitDeletedRows = [&](const auto& invoke) {
+        for (size_t i = 0; i < logicalRowsToDelete.size(); ++i) {
+            if (logicalRowsToDelete[i].empty() && tbl.len()) continue;
+            if (!invoke(i)) return false;
+        }
+        return true;
+    };
+
     // Fire BEFORE DELETE triggers (row-level)
     // BEFORE DELETE triggers have access to OLD values (the row being deleted).
     // They cannot modify the row (deletion is immutable) but can perform side effects
@@ -38744,90 +38849,88 @@ DBStatus StorageEngine::removeInternal(
     if (triggerExecutor_) {
         auto beforeDeleteTriggers = filterTriggers(
             operationTriggers, tablename, "before", "delete");
-        for (const auto& trg : beforeDeleteTriggers) {
-            if (!trg.enabled) continue;
-            if (trg.forEachRow) {
-                for (size_t rowIndex = 0;
-                     rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
-                    const auto& row = logicalRowsToDelete[rowIndex];
-                    if (row.empty() && tbl.len()) continue;
-                    std::map<std::string, std::string> oldValues;
-                    for (size_t i = 0; i < tbl.len(); ++i) {
-                        oldValues[tbl.cols[i].dataName] =
-                            deletedColumnValue(rowIndex, i);
-                    }
-                    // Evaluate WHEN condition if present
-                    if (!trg.whenCondition.empty() && whenEvaluator_) {
-                        std::string cond = trg.whenCondition;
-                        for (const auto& [col, val] : oldValues) {
-                            std::string placeholder = "OLD." + col;
-                            size_t pos = 0;
-                            while ((pos = cond.find(placeholder, pos)) != std::string::npos) {
-                                cond.replace(pos, placeholder.size(), val);
-                                pos += val.size();
-                            }
-                        }
-                        if (!whenEvaluator_(cond, {}, oldValues)) continue;
-                    }
-                    std::string action = trg.action;
-                    for (const auto& [col, val] : oldValues) {
-                        std::string placeholder = "OLD." + col;
-                        size_t pos = 0;
-                        while ((pos = action.find(placeholder, pos)) != std::string::npos) {
-                            action.replace(pos, placeholder.size(), val);
-                            pos += val.size();
-                        }
-                    }
-                    {
-                        auto replaceVar = [&](const std::string& var, const std::string& val) {
-                            size_t pos = 0;
-                            while ((pos = action.find(var, pos)) != std::string::npos) {
-                                action.replace(pos, var.size(), val);
-                                pos += val.size();
-                            }
-                        };
-                        replaceVar("tg_name", trg.name);
-                        replaceVar("tg_when", trg.timing);
-                        replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
-                        replaceVar("tg_op", "DELETE");
-                        replaceVar("tg_relname", trg.tableName);
-                    }
-                    stageExecFunctionCtx(*this, trg.name, trg.timing,
-                                      "DELETE", trg.tableName,
-                                      trg.forEachRow, nullptr, &oldValues, &tbl);
-                    if (triggerExecutor_(action)) {
-                        lockManager_.unlock(tablename);
-                        return DBStatus::IO_ERROR;
+        const auto rowTrigger = [&](const Trigger& trg, size_t rowIndex) {
+            std::map<std::string, std::string> oldValues;
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                oldValues[tbl.cols[i].dataName] =
+                    deletedColumnValue(rowIndex, i);
+            }
+            // Evaluate WHEN condition if present
+            if (!trg.whenCondition.empty() && whenEvaluator_) {
+                std::string cond = trg.whenCondition;
+                for (const auto& [col, val] : oldValues) {
+                    std::string placeholder = "OLD." + col;
+                    size_t pos = 0;
+                    while ((pos = cond.find(placeholder, pos)) != std::string::npos) {
+                        cond.replace(pos, placeholder.size(), val);
+                        pos += val.size();
                     }
                 }
-            } else {
-                // Statement-level BEFORE DELETE
-                if (!trg.whenCondition.empty() && whenEvaluator_) {
-                    if (!whenEvaluator_(trg.whenCondition, {}, {})) continue;
-                }
-                std::string action = trg.action;
-                {
-                    auto replaceVar = [&](const std::string& var, const std::string& val) {
-                        size_t pos = 0;
-                        while ((pos = action.find(var, pos)) != std::string::npos) {
-                            action.replace(pos, var.size(), val);
-                            pos += val.size();
-                        }
-                    };
-                    replaceVar("tg_name", trg.name);
-                    replaceVar("tg_when", trg.timing);
-                    replaceVar("tg_level", "STATEMENT");
-                    replaceVar("tg_op", "DELETE");
-                    replaceVar("tg_relname", trg.tableName);
-                }
-                stageExecFunctionCtx(*this, trg.name, trg.timing,
-                                  "DELETE", trg.tableName,
-                                  trg.forEachRow, nullptr, nullptr);
-                if (triggerExecutor_(action)) {
-                    lockManager_.unlock(tablename);
-                    return DBStatus::IO_ERROR;
+                if (!whenEvaluator_(cond, {}, oldValues)) return true;
+            }
+            std::string action = trg.action;
+            for (const auto& [col, val] : oldValues) {
+                std::string placeholder = "OLD." + col;
+                size_t pos = 0;
+                while ((pos = action.find(placeholder, pos)) != std::string::npos) {
+                    action.replace(pos, placeholder.size(), val);
+                    pos += val.size();
                 }
             }
+            {
+                auto replaceVar = [&](const std::string& var, const std::string& val) {
+                    size_t pos = 0;
+                    while ((pos = action.find(var, pos)) != std::string::npos) {
+                        action.replace(pos, var.size(), val);
+                        pos += val.size();
+                    }
+                };
+                replaceVar("tg_name", trg.name);
+                replaceVar("tg_when", trg.timing);
+                replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
+                replaceVar("tg_op", "DELETE");
+                replaceVar("tg_relname", trg.tableName);
+            }
+            stageExecFunctionCtx(*this, trg.name, trg.timing,
+                              "DELETE", trg.tableName,
+                              trg.forEachRow, nullptr, &oldValues, &tbl);
+            if (triggerExecutor_(action)) {
+                return false;
+            }
+            return true;
+        };
+        const auto statementTrigger = [&](const Trigger& trg) {
+            // Statement-level BEFORE DELETE
+            if (!trg.whenCondition.empty() && whenEvaluator_) {
+                if (!whenEvaluator_(trg.whenCondition, {}, {})) return true;
+            }
+            std::string action = trg.action;
+            {
+                auto replaceVar = [&](const std::string& var, const std::string& val) {
+                    size_t pos = 0;
+                    while ((pos = action.find(var, pos)) != std::string::npos) {
+                        action.replace(pos, var.size(), val);
+                        pos += val.size();
+                    }
+                };
+                replaceVar("tg_name", trg.name);
+                replaceVar("tg_when", trg.timing);
+                replaceVar("tg_level", "STATEMENT");
+                replaceVar("tg_op", "DELETE");
+                replaceVar("tg_relname", trg.tableName);
+            }
+            stageExecFunctionCtx(*this, trg.name, trg.timing,
+                              "DELETE", trg.tableName,
+                              trg.forEachRow, nullptr, nullptr);
+            if (triggerExecutor_(action)) {
+                return false;
+            }
+            return true;
+        };
+        if (!visitMutationTriggerFirings(beforeDeleteTriggers, inheritedTriggers, visitDeletedRows,
+                                         rowTrigger, statementTrigger)) {
+            lockManager_.unlock(tablename);
+            return DBStatus::IO_ERROR;
         }
     }
 
@@ -39148,111 +39251,111 @@ DBStatus StorageEngine::removeInternal(
     if (triggerExecutor_) {
         auto triggers = filterTriggers(
             operationTriggers, tablename, "after", "delete");
-        for (const auto& trg : triggers) {
-            if (trg.forEachRow) {
-                for (size_t rowIndex = 0;
-                     rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
-                    const auto& row = logicalRowsToDelete[rowIndex];
-                    if (row.empty() && tbl.len()) continue;
-                    std::map<std::string, std::string> oldValues;
-                    for (size_t i = 0; i < tbl.len(); ++i) {
-                        oldValues[tbl.cols[i].dataName] =
-                            deletedColumnValue(rowIndex, i);
-                    }
-                    // Evaluate WHEN condition if present
-                    if (!trg.whenCondition.empty() && whenEvaluator_) {
-                        std::string cond = trg.whenCondition;
-                        for (const auto& [col, val] : oldValues) {
-                            std::string placeholder = "OLD." + col;
-                            size_t pos = 0;
-                            while ((pos = cond.find(placeholder, pos)) != std::string::npos) {
-                                cond.replace(pos, placeholder.size(), val);
-                                pos += val.size();
-                            }
-                        }
-                        if (!whenEvaluator_(cond, {}, oldValues)) continue;
-                    }
-                    std::string action = trg.action;
-                    for (const auto& [col, val] : oldValues) {
-                        std::string placeholder = "OLD." + col;
-                        size_t pos = 0;
-                        while ((pos = action.find(placeholder, pos)) != std::string::npos) {
-                            action.replace(pos, placeholder.size(), val);
-                            pos += val.size();
-                        }
-                    }
-                    // Trigger diagnostic variables
-                    {
-                        auto replaceVar = [&](const std::string& var, const std::string& val) {
-                            size_t pos = 0;
-                            while ((pos = action.find(var, pos)) != std::string::npos) {
-                                action.replace(pos, var.size(), val);
-                                pos += val.size();
-                            }
-                        };
-                        replaceVar("tg_name", trg.name);
-                        replaceVar("tg_when", trg.timing);
-                        replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
-                        replaceVar("tg_op", "DELETE");
-                        replaceVar("tg_relname", trg.tableName);
-                    }
-                    stageExecFunctionCtx(*this, trg.name, trg.timing,
-                                      "DELETE", trg.tableName,
-                                      trg.forEachRow, nullptr, &oldValues, &tbl);
-                    if (triggerExecutor_(action)) {
-                        return DBStatus::IO_ERROR;
+        const auto rowTrigger = [&](const Trigger& trg, size_t rowIndex) {
+            std::map<std::string, std::string> oldValues;
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                oldValues[tbl.cols[i].dataName] =
+                    deletedColumnValue(rowIndex, i);
+            }
+            // Evaluate WHEN condition if present
+            if (!trg.whenCondition.empty() && whenEvaluator_) {
+                std::string cond = trg.whenCondition;
+                for (const auto& [col, val] : oldValues) {
+                    std::string placeholder = "OLD." + col;
+                    size_t pos = 0;
+                    while ((pos = cond.find(placeholder, pos)) != std::string::npos) {
+                        cond.replace(pos, placeholder.size(), val);
+                        pos += val.size();
                     }
                 }
-            } else {
-                // Statement-level trigger: execute once
-                if (!trg.whenCondition.empty() && whenEvaluator_) {
-                    if (!whenEvaluator_(trg.whenCondition, {}, {})) continue;
-                }
-                std::string action = trg.action;
-                {
-                    auto replaceVar = [&](const std::string& var, const std::string& val) {
-                        size_t pos = 0;
-                        while ((pos = action.find(var, pos)) != std::string::npos) {
-                            action.replace(pos, var.size(), val);
-                            pos += val.size();
-                        }
-                    };
-                    replaceVar("tg_name", trg.name);
-                    replaceVar("tg_when", trg.timing);
-                    replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
-                    replaceVar("tg_op", "DELETE");
-                    replaceVar("tg_relname", trg.tableName);
-                }
-                stageExecFunctionCtx(*this, trg.name, trg.timing,
-                                  "DELETE", trg.tableName,
-                                  trg.forEachRow, nullptr, nullptr);
-                // Transition tables (REFERENCING OLD TABLE ...): stage the
-                // full pre-statement row set for the executor to
-                // materialize as a session temp table.
-                if (!trg.transitions.empty()) {
-                    auto& ctx = const_cast<StorageEngine*>(this)->getExecFunctionCtxMut();
-                    for (const auto& spec : trg.transitions) {
-                        if (spec.rfind("old ", 0) != 0) continue;
-                        std::string name = trim(spec.substr(4));
-                        std::vector<std::map<std::string, std::string>> rows;
-                        for (size_t rowIndex = 0;
-                             rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
-                            const auto& row = logicalRowsToDelete[rowIndex];
-                            if (row.empty() && tbl.len()) continue;
-                            std::map<std::string, std::string> m;
-                            for (size_t i = 0; i < tbl.len(); ++i) {
-                                m[tbl.cols[i].dataName] =
-                                    deletedColumnValue(rowIndex, i);
-                            }
-                            rows.push_back(std::move(m));
-                        }
-                        ctx.transitionRows[name] = std::move(rows);
-                    }
-                }
-                if (triggerExecutor_(action)) {
-                    return DBStatus::IO_ERROR;
+                if (!whenEvaluator_(cond, {}, oldValues)) return true;
+            }
+            std::string action = trg.action;
+            for (const auto& [col, val] : oldValues) {
+                std::string placeholder = "OLD." + col;
+                size_t pos = 0;
+                while ((pos = action.find(placeholder, pos)) != std::string::npos) {
+                    action.replace(pos, placeholder.size(), val);
+                    pos += val.size();
                 }
             }
+            // Trigger diagnostic variables
+            {
+                auto replaceVar = [&](const std::string& var, const std::string& val) {
+                    size_t pos = 0;
+                    while ((pos = action.find(var, pos)) != std::string::npos) {
+                        action.replace(pos, var.size(), val);
+                        pos += val.size();
+                    }
+                };
+                replaceVar("tg_name", trg.name);
+                replaceVar("tg_when", trg.timing);
+                replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
+                replaceVar("tg_op", "DELETE");
+                replaceVar("tg_relname", trg.tableName);
+            }
+            stageExecFunctionCtx(*this, trg.name, trg.timing,
+                              "DELETE", trg.tableName,
+                              trg.forEachRow, nullptr, &oldValues, &tbl);
+            if (!queueInheritedAfterRowTrigger(*this, mutationCallbacks, action) && triggerExecutor_(action)) {
+                return false;
+            }
+            return true;
+        };
+        const auto statementTrigger = [&](const Trigger& trg) {
+            // Statement-level trigger: execute once
+            if (!trg.whenCondition.empty() && whenEvaluator_) {
+                if (!whenEvaluator_(trg.whenCondition, {}, {})) return true;
+            }
+            std::string action = trg.action;
+            {
+                auto replaceVar = [&](const std::string& var, const std::string& val) {
+                    size_t pos = 0;
+                    while ((pos = action.find(var, pos)) != std::string::npos) {
+                        action.replace(pos, var.size(), val);
+                        pos += val.size();
+                    }
+                };
+                replaceVar("tg_name", trg.name);
+                replaceVar("tg_when", trg.timing);
+                replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
+                replaceVar("tg_op", "DELETE");
+                replaceVar("tg_relname", trg.tableName);
+            }
+            stageExecFunctionCtx(*this, trg.name, trg.timing,
+                              "DELETE", trg.tableName,
+                              trg.forEachRow, nullptr, nullptr);
+            // Transition tables (REFERENCING OLD TABLE ...): stage the
+            // full pre-statement row set for the executor to
+            // materialize as a session temp table.
+            if (!trg.transitions.empty()) {
+                auto& ctx = const_cast<StorageEngine*>(this)->getExecFunctionCtxMut();
+                for (const auto& spec : trg.transitions) {
+                    if (spec.rfind("old ", 0) != 0) continue;
+                    std::string name = trim(spec.substr(4));
+                    std::vector<std::map<std::string, std::string>> rows;
+                    for (size_t rowIndex = 0;
+                         rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
+                        const auto& row = logicalRowsToDelete[rowIndex];
+                        if (row.empty() && tbl.len()) continue;
+                        std::map<std::string, std::string> m;
+                        for (size_t i = 0; i < tbl.len(); ++i) {
+                            m[tbl.cols[i].dataName] =
+                                deletedColumnValue(rowIndex, i);
+                        }
+                        rows.push_back(std::move(m));
+                    }
+                    ctx.transitionRows[name] = std::move(rows);
+                }
+            }
+            if (triggerExecutor_(action)) {
+                return false;
+            }
+            return true;
+        };
+        if (!visitMutationTriggerFirings(triggers, inheritedTriggers, visitDeletedRows,
+                                         rowTrigger, statementTrigger)) {
+            return DBStatus::IO_ERROR;
         }
     }
 
@@ -40050,11 +40153,28 @@ DBStatus StorageEngine::updateInternal(
     auto hashIndexedCols = getHashIndexedColumns(dbname, tablename);
     const auto secondaryIndexMetadata = getIndexMetadata(dbname, tablename);
     const auto compositeIndexMetadata = getCompositeIndexes(dbname, tablename);
-    const auto beforeUpdateTriggers = filterTriggers(operationTriggers, tablename, "before", "update");
-    const auto afterUpdateTriggers = filterTriggers(operationTriggers, tablename, "after", "update");
-    const bool captureTriggerRows = std::any_of(
+    auto beforeUpdateTriggers = filterTriggers(operationTriggers, tablename, "before", "update");
+    auto afterUpdateTriggers = filterTriggers(operationTriggers, tablename, "after", "update");
+    const bool inheritedTriggers = mutationCallbacks && mutationCallbacks->inheritedTriggerQueue;
+    if (inheritedTriggers) {
+        const auto removeStatementTriggers = [](auto& triggers) {
+            triggers.erase(std::remove_if(triggers.begin(), triggers.end(),
+                [](const Trigger& trigger) { return !trigger.forEachRow; }), triggers.end());
+        };
+        removeStatementTriggers(beforeUpdateTriggers);
+        removeStatementTriggers(afterUpdateTriggers);
+        const auto byName = [](const auto& a, const auto& b) { return a.name < b.name; };
+        std::sort(beforeUpdateTriggers.begin(), beforeUpdateTriggers.end(), byName);
+        std::sort(afterUpdateTriggers.begin(), afterUpdateTriggers.end(), byName);
+    }
+    const bool captureTriggerRows = !inheritedTriggers && std::any_of(
         afterUpdateTriggers.begin(), afterUpdateTriggers.end(),
         [](const Trigger& trigger) { return trigger.forEachRow; });
+    const bool queueAfterUpdateRows = inheritedTriggers && triggerExecutor_ && !afterUpdateTriggers.empty();
+    std::optional<InheritedUpdateTriggerPredicates> inheritedPredicates;
+    if (queueAfterUpdateRows && std::any_of(afterUpdateTriggers.begin(), afterUpdateTriggers.end(),
+            [](const auto& trigger) { return !trigger.whenCondition.empty(); }))
+        inheritedPredicates.emplace(tbl);
     bool fullGeneratedRow=!deferVirtualInputs || enforceRls;
     fullGeneratedRow=fullGeneratedRow || !beforeUpdateTriggers.empty() || !afterUpdateTriggers.empty();
     for(const auto& metadata:secondaryIndexMetadata)fullGeneratedRow=fullGeneratedRow||secondaryMayReadVirtual(metadata,tbl);
@@ -42426,13 +42546,14 @@ DBStatus StorageEngine::updateInternal(
         // row has been rebuilt and generated columns/BEFORE triggers applied,
         // without a second predicate query that could select a different row.
         const bool captureOld = rowImages || (mutationCallbacks && mutationCallbacks->observed);
-        if (updatedRows || captureOld || owningRows || (mutationCallbacks && mutationCallbacks->checkNewRow)) {
+        if (updatedRows || captureOld || owningRows || queueAfterUpdateRows ||
+            (mutationCallbacks && mutationCallbacks->checkNewRow)) {
             SqlRow oldValues;
             SqlRow newValues;
             for (size_t i = 0; i < tbl.len(); ++i) {
                 if (!projectedColumns.empty() && !projectedColumns[i]) continue;
                 if(deferVirtualInputs && tbl.cols[i].generatedKind=='v')continue;
-                if (captureOld) {
+                if (captureOld || queueAfterUpdateRows) {
                     if ((tbl.cols[i].generatedKind=='v' && oldVirtualNulls[i]) ||
                         (tbl.cols[i].generatedKind!='v' && i<oldNullColumns.size() && oldNullColumns[i])) {
                         oldValues[tbl.cols[i].dataName] = std::nullopt;
@@ -42463,6 +42584,39 @@ DBStatus StorageEngine::updateInternal(
                     throw;
                 }
             }
+            if (queueAfterUpdateRows) {
+                try {
+                    if (inheritedPredicates) inheritedPredicates->bind(oldValues, newValues);
+                    std::optional<std::map<std::string, std::string>> oldText, newText;
+                    for (const auto& trigger : afterUpdateTriggers) {
+                        checkForQueryInterrupt();
+                        if (inheritedPredicates && !inheritedPredicates->matches(trigger.whenCondition, dbname, *this))
+                            continue;
+                        if (!oldText) {
+                            oldText.emplace(oldLogicalValues);
+                            newText.emplace();
+                            for (const auto& [name, cell] : newValues)
+                                newText->emplace(name, cell.value_or(""));
+                            if (deferVirtualInputs) {
+                                for (size_t i = 0; i < tbl.len(); ++i) {
+                                    const auto& column = tbl.cols[i];
+                                    if (column.generatedKind != 'v') continue;
+                                    newText->emplace(column.dataName, withNewRowNulls([&] {
+                                        return extractColumnValue(strippedNewRow, tbl, i, dbname, true);
+                                    }));
+                                }
+                            }
+                        }
+                        auto action = renderAfterUpdateTriggerAction(trigger, *newText);
+                        stageExecFunctionCtx(*this, trigger.name, trigger.timing,
+                            "UPDATE", trigger.tableName, true, &*newText, &*oldText, &tbl);
+                        queueInheritedAfterRowTrigger(*this, mutationCallbacks, action);
+                    }
+                } catch (...) {
+                    lockManager_.unlock(tablename);
+                    throw;
+                }
+            }
             if (updatedRows) updatedRows->push_back(newValues);
             if (mutationCallbacks && mutationCallbacks->observed)
                 mutationCallbacks->observed(rid, oldValues, newValues);
@@ -42487,98 +42641,81 @@ DBStatus StorageEngine::updateInternal(
     lockManager_.unlock(tablename);
 
     // Fire AFTER UPDATE triggers
-    if (triggerExecutor_) {
-        for (const auto& trg : afterUpdateTriggers) {
-            if (trg.forEachRow) {
-                for (int64_t rid : matchIds) {
-                    std::string oldRow, newRow;
-                    auto newRid = newVersionRids.find(rid);
-                    const int64_t triggerRid =
-                        newRid == newVersionRids.end() ? rid : newRid->second;
-                    if (!readRowByRid(pa, triggerRid, newRow, tbl)) {
-                        return DBStatus::IO_ERROR;
-                    }
-                    std::map<std::string, std::string> newValues;
-                    NullRowBinding nullBinding(
-                        this, dbname, tbl.tablename, triggerRid, tbl.len());
-                    for (size_t i = 0; i < tbl.len(); ++i) {
-                        newValues[tbl.cols[i].dataName] =
-                            extractColumnValue(newRow, tbl, i, dbname, true);
-                    }
-                    const std::map<std::string, std::string>* oldImage = nullptr;
-                    auto oit = oldImages.find(rid);
-                    if (oit != oldImages.end()) oldImage = &oit->second;
-                    // Evaluate WHEN condition if present
-                    if (!trg.whenCondition.empty() && whenEvaluator_) {
-                        std::string cond = trg.whenCondition;
-                        for (const auto& [col, val] : newValues) {
-                            std::string placeholder = "NEW." + col;
-                            size_t pos = 0;
-                            while ((pos = cond.find(placeholder, pos)) != std::string::npos) {
-                                cond.replace(pos, placeholder.size(), val);
-                                pos += val.size();
-                            }
-                        }
-                        if (!whenEvaluator_(cond, newValues, {})) continue;
-                    }
-                    std::string action = trg.action;
-                    for (const auto& [col, val] : newValues) {
-                        std::string placeholder = "NEW." + col;
-                        size_t pos = 0;
-                        while ((pos = action.find(placeholder, pos)) != std::string::npos) {
-                            action.replace(pos, placeholder.size(), val);
-                            pos += val.size();
-                        }
-                    }
-                    // Trigger diagnostic variables
-                    {
-                        auto replaceVar = [&](const std::string& var, const std::string& val) {
-                            size_t pos = 0;
-                            while ((pos = action.find(var, pos)) != std::string::npos) {
-                                action.replace(pos, var.size(), val);
-                                pos += val.size();
-                            }
-                        };
-                        replaceVar("tg_name", trg.name);
-                        replaceVar("tg_when", trg.timing);
-                        replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
-                        replaceVar("tg_op", "UPDATE");
-                        replaceVar("tg_relname", trg.tableName);
-                    }
-                    stageExecFunctionCtx(*this, trg.name, trg.timing,
-                                      "UPDATE", trg.tableName,
-                                      trg.forEachRow, &newValues, oldImage, &tbl);
-                    if (triggerExecutor_(action)) {
-                        return DBStatus::IO_ERROR;
-                    }
-                }
-            } else {
-                // Statement-level trigger: execute once
-                if (!trg.whenCondition.empty() && whenEvaluator_) {
-                    if (!whenEvaluator_(trg.whenCondition, {}, {})) continue;
-                }
-                std::string action = trg.action;
-                {
-                    auto replaceVar = [&](const std::string& var, const std::string& val) {
-                        size_t pos = 0;
-                        while ((pos = action.find(var, pos)) != std::string::npos) {
-                            action.replace(pos, var.size(), val);
-                            pos += val.size();
-                        }
-                    };
-                    replaceVar("tg_name", trg.name);
-                    replaceVar("tg_when", trg.timing);
-                    replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
-                    replaceVar("tg_op", "UPDATE");
-                    replaceVar("tg_relname", trg.tableName);
-                }
-                stageExecFunctionCtx(*this, trg.name, trg.timing,
-                                  "UPDATE", trg.tableName,
-                                  trg.forEachRow, nullptr, nullptr);
-                if (triggerExecutor_(action)) {
-                    return DBStatus::IO_ERROR;
-                }
+    if (triggerExecutor_ && !inheritedTriggers) {
+        const auto visitUpdatedRows = [&](const auto& invoke) {
+            return std::all_of(matchIds.begin(), matchIds.end(), invoke);
+        };
+        const auto rowTrigger = [&](const Trigger& trg, int64_t rid) {
+            std::string newRow;
+            auto newRid = newVersionRids.find(rid);
+            const int64_t triggerRid =
+                newRid == newVersionRids.end() ? rid : newRid->second;
+            if (!readRowByRid(pa, triggerRid, newRow, tbl)) {
+                return false;
             }
+            std::map<std::string, std::string> newValues;
+            NullRowBinding nullBinding(
+                this, dbname, tbl.tablename, triggerRid, tbl.len());
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                newValues[tbl.cols[i].dataName] =
+                    extractColumnValue(newRow, tbl, i, dbname, true);
+            }
+            const std::map<std::string, std::string>* oldImage = nullptr;
+            auto oit = oldImages.find(rid);
+            if (oit != oldImages.end()) oldImage = &oit->second;
+            // Evaluate WHEN condition if present
+            if (!trg.whenCondition.empty() && whenEvaluator_) {
+                std::string cond = trg.whenCondition;
+                for (const auto& [col, val] : newValues) {
+                    std::string placeholder = "NEW." + col;
+                    size_t pos = 0;
+                    while ((pos = cond.find(placeholder, pos)) != std::string::npos) {
+                        cond.replace(pos, placeholder.size(), val);
+                        pos += val.size();
+                    }
+                }
+                if (!whenEvaluator_(cond, newValues, {})) return true;
+            }
+            const auto action = renderAfterUpdateTriggerAction(trg, newValues);
+            stageExecFunctionCtx(*this, trg.name, trg.timing,
+                              "UPDATE", trg.tableName,
+                              trg.forEachRow, &newValues, oldImage, &tbl);
+            if (triggerExecutor_(action)) {
+                return false;
+            }
+            return true;
+        };
+        const auto statementTrigger = [&](const Trigger& trg) {
+            // Statement-level trigger: execute once
+            if (!trg.whenCondition.empty() && whenEvaluator_) {
+                if (!whenEvaluator_(trg.whenCondition, {}, {})) return true;
+            }
+            std::string action = trg.action;
+            {
+                auto replaceVar = [&](const std::string& var, const std::string& val) {
+                    size_t pos = 0;
+                    while ((pos = action.find(var, pos)) != std::string::npos) {
+                        action.replace(pos, var.size(), val);
+                        pos += val.size();
+                    }
+                };
+                replaceVar("tg_name", trg.name);
+                replaceVar("tg_when", trg.timing);
+                replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
+                replaceVar("tg_op", "UPDATE");
+                replaceVar("tg_relname", trg.tableName);
+            }
+            stageExecFunctionCtx(*this, trg.name, trg.timing,
+                              "UPDATE", trg.tableName,
+                              trg.forEachRow, nullptr, nullptr);
+            if (triggerExecutor_(action)) {
+                return false;
+            }
+            return true;
+        };
+        if (!visitMutationTriggerFirings(afterUpdateTriggers, false, visitUpdatedRows,
+                                         rowTrigger, statementTrigger)) {
+            return DBStatus::IO_ERROR;
         }
     }
 

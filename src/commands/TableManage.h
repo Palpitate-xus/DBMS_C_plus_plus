@@ -775,6 +775,16 @@ public:
         // Published only after checking every probe against the statement snapshot.
         std::map<int64_t, std::vector<size_t>> sourceOrdinals;
     };
+    // An inherited UPDATE/DELETE has one statement owner and may write
+    // several relations. Those writes can hand back owning AFTER ROW events
+    // so they run at the end of the logical statement, not after each table.
+    struct SqlInheritedTriggerQueue {
+        struct Invocation {
+            std::string action;
+            TriggerCtx context;
+        };
+        std::vector<Invocation> afterRows;
+    };
     // The physical target occurrence remains distinct even when two tuples
     // have identical nullable values. Optional callbacks preserve the legacy
     // mutation path (RLS/FKs/triggers/locks/indexes) and are never inherited by
@@ -810,6 +820,7 @@ public:
         // assignments, predicate and result. Its callbacks and result
         // consumer accept sparse rows and cannot inspect any other column.
         std::optional<std::set<std::string>> updateColumnDemand;
+        SqlInheritedTriggerQueue* inheritedTriggerQueue = nullptr;
     };
 
     using UpdateResolver = std::function<bool(

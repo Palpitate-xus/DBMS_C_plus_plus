@@ -2632,6 +2632,22 @@ bool tryDdlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
         std::cout << " (SQLSTATE 42601)" << std::endl;
         return true;
     }
+    // A trigger predicate is stored SQL, parsed again against OLD/NEW when a
+    // row is changed. The frontend's legacy CASE rewrite creates pseudo-
+    // tokens that are not SQL operators. Keep its normalized trigger name
+    // and action for compatibility, but save the predicate from original SQL.
+    if (parsedCmd == dbms::SqlCommand::CreateTrigger && !rawSql.empty() && rawSql != parseInput) {
+        auto* trigger = dynamic_cast<dbms::CreateTriggerStmt*>(r.stmt.get());
+        if (trigger && trigger->whenCondition) {
+            auto original = parser.parse(rawSql);
+            auto* originalTrigger = dynamic_cast<dbms::CreateTriggerStmt*>(original.stmt.get());
+            if (!original.success || !originalTrigger || !originalTrigger->whenCondition) {
+                std::cout << "SQL syntax error in CREATE TRIGGER condition (SQLSTATE 42601)" << std::endl;
+                return true;
+            }
+            trigger->whenCondition = std::move(originalTrigger->whenCondition);
+        }
+    }
     if (r.stmt->command == dbms::SqlCommand::AlterView &&
         dbms::isExtendedCompatMode(s.compatibilityMode)) {
         const auto* view = dynamic_cast<const dbms::AlterObjectStmt*>(r.stmt.get());

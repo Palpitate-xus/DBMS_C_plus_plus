@@ -5598,15 +5598,11 @@ ParseResult SQLParser::parseUpdate(const std::string& sql) {
     auto stmt = std::make_unique<UpdateStmt>();
     size_t pos = 1; // skip UPDATE
 
-    // UPDATE ONLY table — inheritance-restricted update
-    if (pos < tokens.size() && toLower(tokens[pos]) == "only") {
-        stmt->only = true;
-        ++pos;
-    }
-
     // Table name, optional [AS] alias (PG: UPDATE t [AS] x SET ...)
-    if (!parseQualifiedObjectName(tokens, pos, stmt->tableName)) {
+    if (!parseRelationTarget(tokens, pos, stmt->tableName, stmt->only) ||
+        (pos < tokens.size() && tokens[pos] == "*")) {
         r.error = "UPDATE requires a valid target table";
+        r.sqlState = "42601";
         return r;
     }
     std::string updateAlias;
@@ -5745,25 +5741,11 @@ ParseResult SQLParser::parseDelete(const std::string& sql) {
         return r;
     }
     ++pos;
-    if (pos < tokens.size() && toLower(tokens[pos]) == "only") {
-        stmt->only = true;
-        ++pos;
-    }
-
-    const bool parenthesizedOnly = stmt->only && pos < tokens.size() && tokens[pos] == "(";
-    if (parenthesizedOnly) ++pos;
-    // Table name
-    if (!parseQualifiedObjectName(tokens, pos, stmt->tableName)) {
+    if (!parseRelationTarget(tokens, pos, stmt->tableName, stmt->only) ||
+        (pos < tokens.size() && tokens[pos] == "*")) {
         r.error = "DELETE requires a valid target table";
+        r.sqlState = "42601";
         return r;
-    }
-    if (parenthesizedOnly) {
-        if (pos >= tokens.size() || tokens[pos] != ")") {
-            r.error = "DELETE ONLY requires a closing parenthesis after its target";
-            r.sqlState = "42601";
-            return r;
-        }
-        ++pos;
     }
 
     // PostgreSQL hides the original relation name once an alias is supplied.

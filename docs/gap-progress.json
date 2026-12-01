@@ -2,6 +2,22 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-01 UPDATE and DELETE visit ordinary inherited tables",
+      "gap_ids": ["CAT-12", "DML-02", "DML-03", "DML-05"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/DdlExecutor.cpp", "src/commands/TableManage.cpp",
+                   "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/inherited_table_write_protocol_e2e_test.py",
+                "tests/inherited_table_write_trigger_order_protocol_e2e_test.py",
+                "tests/inherited_table_write_trigger_condition_protocol_e2e_test.py",
+                "tests/inherited_table_write_trigger_order_test.cpp", "tests/inherited_table_write_triggers_test.cpp"],
+      "verification": [
+        "The optimized executable links the same verified source through CMake. In the main write/recovery case, 117 checks run locally and 112 on PostgreSQL 18.6. The five local-only steps verify forced restart.",
+        "The 89 trigger-order and 62 predicate/rollback checks compare actual audit rows with PostgreSQL 18.6. A typed AFTER UPDATE condition can read OLD and NEW and is evaluated per modified row before firing the queued events.",
+        "Row-level DELETE trigger predicates are not yet equivalent for NULL. This change is not full inheritance, trigger, row-security, or partitioned-write parity."
+      ]
+    },
+    {
       "issue": "2026-12-01 Keep only requested-page candidates in temporary sort runs",
       "gap_ids": ["OPT-10", "OPT-16"],
       "status": "partial",

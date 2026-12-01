@@ -2042,6 +2042,26 @@ FROM orders WHERE users.ID = orders.user_id;
 UPDATE users SET AGE = 18 WHERE AGE < 18 RETURNING *;
 ```
 
+<a id="update-and-delete-inherited-records"></a>
+#### 修改总表和子表里的记录
+
+一笔订单可以存在地区子表里。对总表执行更新或删除时，默认也会处理子表。加上 `ONLY`，就只处理命令里写明的那张表。
+
+```sql
+CREATE TABLE shipment_orders (id integer, quantity integer);
+CREATE TABLE east_shipments (district text) INHERITS (shipment_orders);
+INSERT INTO shipment_orders VALUES (1, 2);
+INSERT INTO east_shipments VALUES (2, 4, 'east');
+
+UPDATE shipment_orders SET quantity = quantity + 1
+WHERE id = 2 RETURNING id, quantity;
+
+DELETE FROM ONLY shipment_orders WHERE id = 2;
+DELETE FROM shipment_orders WHERE id = 2 RETURNING id;
+```
+
+更新返回订单 2，数量从 4 改成 5。第一条删除返回 `DELETE 0`，因为订单 2 不在总表里。第二条删除返回订单 2。子表即使同时继承多个上级，每笔记录也只处理一次。若某张子表的检查条件拒绝修改，前面已改过的记录也会撤销。[验证范围](test-report.md#inherited-table-writes-20261201)
+
 <a id="write-by-primary-key"></a>
 
 带 `WITH` 的更新和删除也可以按整数主键范围找目标行。下面假定 `orders.id` 是整数主键。

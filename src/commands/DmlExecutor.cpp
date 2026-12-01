@@ -7850,8 +7850,17 @@ class BoundDmlExecution {
     size_t viewProjectionCount_ = 0;
     bool projectsComputedTarget_ = false;
     StorageEngine::SqlNewRowCheck viewRowCheck_;
+    std::optional<std::vector<size_t>> inheritedColumns_;
+    std::optional<size_t> inheritedAffectedRows_;
+    struct InheritedTriggers {
+        StorageEngine::SqlInheritedTriggerQueue queue;
+        bool needOld = false, needNew = false;
+        std::vector<std::map<std::string, std::string>> oldRows, newRows;
+    };
+    InheritedTriggers* inheritedTriggers_ = nullptr;
 
     const Column& physicalColumn(size_t ordinal) const {
+        if (inheritedColumns_) return table_.cols[inheritedColumns_->at(ordinal)];
         if (!viewSource_) return table_.cols[ordinal];
         const auto physical = viewColumns_.at(ordinal);
         if (physical == computedViewColumn)
@@ -8111,7 +8120,9 @@ class BoundDmlExecution {
     std::vector<std::string> mutationCandidates(const Expr* where,
             StorageEngine::SqlMutationCallbacks& callbacks) const {
         auto candidates = integerEqualityCandidates(where);
-        if (!candidates.empty() || viewSource_) return candidates;
+        // The simple equality above maps the bound ordinal through
+        // physicalColumn(). Other probes use the original layout directly.
+        if (!candidates.empty() || viewSource_ || inheritedColumns_) return candidates;
 
         candidates = boundCompositePrimaryKeyCandidates(where, table_, target_->ordinal, query_.get());
         if (!candidates.empty()) return candidates;
@@ -8135,7 +8146,7 @@ class BoundDmlExecution {
         // Removing earlier targets must leave source evaluation ahead of all
         // joined WHERE and SET effects. The built-in readers fill their cache
         // on the first read, including any errors from later source rows.
-        if (!viewSource_ && source_.materializesOnFirstRead) {
+        if (!viewSource_ && !inheritedColumns_ && source_.materializesOnFirstRead) {
             auto conditions = boundCompositePrimaryKeyCandidates(where, table_, target_->ordinal, query_.get());
             if (!conditions.empty()) {
                 callbacks.targetPrimaryKeyProbe = std::move(conditions);
@@ -8171,6 +8182,11 @@ class BoundDmlExecution {
     DmlResult result(const std::vector<ReturningRowImage>& rows,const std::string& command,size_t count,
                      const std::vector<RowContext>* sources=nullptr,
                      const std::set<std::string>* columnDemand=nullptr) {
+        if (inheritedAffectedRows_) {
+            if (count > std::numeric_limits<size_t>::max() - *inheritedAffectedRows_)
+                throw DbError("54000", "too many affected rows in inherited mutation");
+            *inheritedAffectedRows_ += count;
+        }
         DmlResult output;output.available=true;
         output.commandTag=command=="INSERT"?"INSERT 0 "+std::to_string(count):command+" "+std::to_string(count);
         if (returning_->empty()) {
@@ -8396,7 +8412,7 @@ public:
         execution_->setQueryExecutor(reader);
         try {
             if(ownsChildCursors_)execution_->prepareChildCursors();
-            auto output=executeRows(reader);
+            auto output=executeTargetRelations(reader);
             for (const auto& filter : viewFilters_) {
                 if (filter.oldRow) filter.oldRow->closeChildCursors();
                 if (filter.newRow) filter.newRow->closeChildCursors();
@@ -8429,6 +8445,211 @@ public:
             {"relation",target_->relationName},{"alias",target_->name}};
     }
 private:
+    void captureInheritedTransitions(const SqlRow& oldRow, const SqlRow& newRow) const {
+        if (!inheritedTriggers_) return;
+        const auto project = [&](const SqlRow& values) {
+            std::map<std::string, std::string> cells;
+            auto row = context(values);
+            for (size_t i = 0; i < target_->columns.size(); ++i) {
+                const auto value = execution_->readSourceColumn(row, target_->ordinal, i);
+                cells.emplace(target_->columns[i].name, value.isNull ? structuredNullValue() : value.value);
+            }
+            return cells;
+        };
+        if (inheritedTriggers_->needOld) inheritedTriggers_->oldRows.push_back(project(oldRow));
+        if (inheritedTriggers_->needNew) inheritedTriggers_->newRows.push_back(project(newRow));
+    }
+
+    bool needsInheritedTransitions() const {
+        return inheritedTriggers_ && (inheritedTriggers_->needOld || inheritedTriggers_->needNew);
+    }
+
+    static void fireInheritedTrigger(std::string action, StorageEngine::TriggerCtx context) {
+        struct RestoreContext {
+            StorageEngine::TriggerCtx prior;
+            ~RestoreContext() { g_engine.setExecFunctionCtx(std::move(prior)); }
+        } restore{std::move(g_engine.getExecFunctionCtxMut())};
+        g_engine.setExecFunctionCtx(std::move(context));
+        if (g_engine.executeTriggerAction(action))
+            throw DbError("58030", "inherited mutation trigger failed");
+    }
+
+    static void fireInheritedStatementTriggers(const std::vector<StorageEngine::Trigger>& triggers,
+            const std::string& timing, const std::string& command, const InheritedTriggers& rows) {
+        for (const auto& trigger : triggers) {
+            if (trigger.timing != timing) continue;
+            checkForQueryInterrupt();
+            if (!trigger.whenCondition.empty() &&
+                !g_engine.evaluateWhenCondition(trigger.whenCondition, {}, {})) continue;
+            StorageEngine::TriggerCtx ctx;
+            ctx.vars = {{"tg_name", trigger.name}, {"tg_when", timing}, {"tg_op", command},
+                        {"tg_relname", trigger.tableName}, {"tg_level", "STATEMENT"}};
+            for (const auto& alias : trigger.transitions) {
+                if (alias.rfind("old ", 0) == 0) ctx.transitionRows.emplace(identifier(alias.substr(4)), rows.oldRows);
+                if (alias.rfind("new ", 0) == 0) ctx.transitionRows.emplace(identifier(alias.substr(4)), rows.newRows);
+            }
+            std::string action = trigger.action;
+            for (const auto& [name, value] : ctx.vars)
+                for (size_t pos = 0; (pos = action.find(name, pos)) != std::string::npos; pos += value.size())
+                    action.replace(pos, name.size(), value);
+            fireInheritedTrigger(std::move(action), std::move(ctx));
+        }
+    }
+
+    static bool compatibleInheritedWriteField(const Column& parent, const Column& child) {
+        return parent.dataType == child.dataType && parent.isArray == child.isArray &&
+            parent.isUnsigned == child.isUnsigned && parent.dsize == child.dsize &&
+            parent.isVariableLength == child.isVariableLength && parent.storageCodec == child.storageCodec &&
+            parent.typeMod == child.typeMod && parent.domainName == child.domainName &&
+            parent.enumValues == child.enumValues && parent.collation == child.collation &&
+            parent.generatedKind == child.generatedKind;
+    }
+
+    DmlResult executeTargetRelations(const PreparedChildExecutor& reader) {
+        const auto* update = dynamic_cast<const UpdateStmt*>(statement_);
+        const auto* deletion = dynamic_cast<const DeleteStmt*>(statement_);
+        if ((!update && !deletion) || (update && update->only) || (deletion && deletion->only) ||
+            viewSource_ || table_.partitionType != TableSchema::PartitionType::None)
+            return executeRows(reader);
+
+        const auto& database = session_.currentDB;
+        const auto children = inheritedTableDescendants(g_engine, database, physical_);
+        if (children.empty()) return executeRows(reader);
+        if (!g_engine.inTransaction() || g_engine.transactionDatabase() != database)
+            throw DbError("XX000", "inherited mutation requires a statement transaction");
+        const auto parentName = physical_;
+        std::vector<uint64_t> identities;
+        identities.reserve(children.size());
+        for (const auto& name : children) {
+            const auto child = g_engine.getTableSchema(database, name);
+            if (child.tablename != name)
+                throw DbError("40001", "inherited mutation target disappeared: " + name);
+            identities.push_back(child.physicalRelationId);
+        }
+
+        // Lock before the first write and preserve the existing statement
+        // transaction. A shared descendant is present once in children.
+        auto ordered = children;
+        ordered.push_back(parentName);
+        std::sort(ordered.begin(), ordered.end());
+        auto& locks = g_engine.getLockManager();
+        size_t held = 0;
+        struct Unlock {
+            LockManager& locks;
+            const std::string& database;
+            const std::vector<std::string>& names;
+            const size_t& held;
+            ~Unlock() {
+                locks.setResourceNamespace(database);
+                for (size_t i = held; i != 0; --i) locks.unlock(names[i - 1]);
+            }
+        } unlock{locks, database, ordered, held};
+        for (const auto& name : ordered) {
+            if (!g_engine.lockDataRelation(database, name, LockManager::LockMode::IntentExclusive))
+                throw DbError(locks.lastTableLockWasDeadlock() ? "40P01" : "55P03",
+                              "could not lock inherited mutation target " + name);
+            ++held;
+        }
+        if (inheritedTableDescendants(g_engine, database, parentName) != children)
+            throw DbError("40001", "inheritance links changed while locking mutation targets");
+        const auto parent = g_engine.getTableSchema(database, parentName);
+        if (parent.tablename != parentName || parent.physicalRelationId != table_.physicalRelationId ||
+            parent.len() != table_.len())
+            throw DbError("40001", "inherited mutation target changed");
+        for (size_t i = 0; i < parent.len(); ++i)
+            if (parent.cols[i].dataName != table_.cols[i].dataName ||
+                !compatibleInheritedWriteField(parent.cols[i], table_.cols[i]))
+                throw DbError("40001", "inherited mutation columns changed while locking");
+
+        struct ChildTarget {
+            TableSchema schema;
+            std::vector<size_t> columns;
+        };
+        std::vector<ChildTarget> targets;
+        targets.reserve(children.size());
+        for (size_t i = 0; i < children.size(); ++i) {
+            auto schema = g_engine.getTableSchema(database, children[i]);
+            if (schema.tablename != children[i] || schema.physicalRelationId != identities[i])
+                throw DbError("40001", "inherited mutation target changed: " + children[i]);
+            if (schema.partitionType != TableSchema::PartitionType::None)
+                throw DbError("0A000", "inherited mutation target cannot be a partition root");
+            std::map<std::string, size_t> byName;
+            for (size_t j = 0; j < schema.len(); ++j) byName.emplace(schema.cols[j].dataName, j);
+            std::vector<size_t> mapping;
+            mapping.reserve(parent.len());
+            for (const auto& column : parent.cols) {
+                const auto position = byName.find(column.dataName);
+                if (position == byName.end() ||
+                    !compatibleInheritedWriteField(column, schema.cols[position->second]))
+                    throw DbError("42804", "incompatible inherited column " + column.dataName);
+                mapping.push_back(position->second);
+            }
+            targets.push_back({std::move(schema), std::move(mapping)});
+        }
+
+        const std::string command = update ? "UPDATE" : "DELETE";
+        const std::string event = update ? "update" : "delete";
+        std::vector<StorageEngine::Trigger> parentTriggers;
+        if (!g_engine.tryGetAllTriggers(database, parentTriggers))
+            throw DbError("XX001", "could not read inherited mutation triggers");
+        parentTriggers.erase(std::remove_if(parentTriggers.begin(), parentTriggers.end(),
+            [&](const auto& trigger) {
+                return trigger.tableName != parentName || trigger.event != event || !trigger.enabled || trigger.forEachRow;
+            }), parentTriggers.end());
+        std::sort(parentTriggers.begin(), parentTriggers.end(),
+                  [](const auto& a, const auto& b) { return a.name < b.name; });
+        InheritedTriggers triggerRows;
+        for (const auto& trigger : parentTriggers) {
+            if (trigger.timing != "after") continue;
+            for (const auto& alias : trigger.transitions) {
+                triggerRows.needOld |= alias.rfind("old ", 0) == 0;
+                triggerRows.needNew |= update && alias.rfind("new ", 0) == 0;
+            }
+        }
+        struct RestoreTriggers {
+            InheritedTriggers*& owner;
+            ~RestoreTriggers() { owner = nullptr; }
+        } restoreTriggers{inheritedTriggers_};
+        inheritedTriggers_ = &triggerRows;
+        fireInheritedStatementTriggers(parentTriggers, "before", command, triggerRows);
+
+        inheritedAffectedRows_ = 0;
+        auto output = executeRows(reader);
+        struct RestoreTarget {
+            BoundDmlExecution& plan;
+            TableSchema schema;
+            std::string name;
+            ~RestoreTarget() {
+                plan.table_ = std::move(schema);
+                plan.physical_ = std::move(name);
+                plan.inheritedColumns_.reset();
+                plan.inheritedAffectedRows_.reset();
+            }
+        } restore{*this, std::move(table_), parentName};
+        const auto append = [](auto& destination, auto& source) {
+            destination.insert(destination.end(), std::make_move_iterator(source.begin()),
+                               std::make_move_iterator(source.end()));
+        };
+        for (auto& child : targets) {
+            physical_ = child.schema.tablename;
+            table_ = std::move(child.schema);
+            inheritedColumns_ = std::move(child.columns);
+            auto part = executeRows(reader);
+            if (output.columns != part.columns || output.typedRows.has_value() != part.typedRows.has_value())
+                throw DbError("XX000", "inherited mutation returned different result columns");
+            append(output.rows, part.rows);
+            append(output.nulls, part.nulls);
+            if (output.typedRows) append(*output.typedRows, *part.typedRows);
+        }
+        for (auto& invocation : triggerRows.queue.afterRows) {
+            checkForQueryInterrupt();
+            fireInheritedTrigger(std::move(invocation.action), std::move(invocation.context));
+        }
+        fireInheritedStatementTriggers(parentTriggers, "after", command, triggerRows);
+        output.commandTag = command + ' ' + std::to_string(*inheritedAffectedRows_);
+        return output;
+    }
+
     DmlResult executeRows(const PreparedChildExecutor& reader) {
         if (const auto* update = dynamic_cast<const UpdateStmt*>(statement_);
             update && update->only && table_.partitionType != TableSchema::PartitionType::None) {
@@ -8529,6 +8750,7 @@ private:
             };
             StorageEngine::SqlMutationCallbacks callbacks;
             callbacks.checkNewRow = viewRowCheck_;
+            if (inheritedTriggers_) callbacks.inheritedTriggerQueue = &inheritedTriggers_->queue;
             StorageEngine::JoinedSourceKeyProbe sourceProbe;
             setJoinedTargetPrimaryKeyProbe(where, callbacks, sourceProbe);
             callbacks.matches=[&](int64_t rid,const SqlRow& old) {
@@ -8604,7 +8826,9 @@ private:
                 if(found==chosen.end())throw DbError("XX000","UPDATE target lost its matched physical occurrence");
                 values=found->second.updates;return true;
             };
-            if(!returning_->empty())callbacks.observed=[&](int64_t rid,const SqlRow& old,const SqlRow& values) {
+            if(!returning_->empty() || needsInheritedTransitions())callbacks.observed=[&](int64_t rid,const SqlRow& old,const SqlRow& values) {
+                captureInheritedTransitions(old, values);
+                if (returning_->empty()) return;
                 const auto found=chosen.find(rid);
                 if(found==chosen.end())throw DbError("XX000","RETURNING target lost its matched physical occurrence");
                 changes.push_back({old,values,update?ReturningProjection::Source::New:ReturningProjection::Source::Old,{}});
@@ -8622,8 +8846,14 @@ private:
         StorageEngine::SqlMutationCallbacks callbacks;
         callbacks.recheckOnConcurrentUpdate = true;
         callbacks.checkNewRow = viewRowCheck_;
+        if (inheritedTriggers_) callbacks.inheritedTriggerQueue = &inheritedTriggers_->queue;
+        if (needsInheritedTransitions())
+            callbacks.observed = [&](int64_t, const SqlRow& old, const SqlRow& values) {
+                captureInheritedTransitions(old, values);
+            };
         if(auto* update=dynamic_cast<UpdateStmt*>(statement_)) {
-            if (!viewSource_) callbacks.updateColumnDemand = updateColumnDemand(*update, table_);
+            if (!viewSource_ && !inheritedColumns_ && !needsInheritedTransitions())
+                callbacks.updateColumnDemand = updateColumnDemand(*update, table_);
             const auto* columnDemand = callbacks.updateColumnDemand ? &*callbacks.updateColumnDemand : nullptr;
             std::vector<StorageEngine::UpdateRowImage> changes;
             StorageEngine::SqlUpdateMatcher matcher;
@@ -9295,9 +9525,11 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
     if(const auto* insert=dynamic_cast<const InsertStmt*>(parsed.stmt.get()))targetSpelling=&insert->tableName;
     else if(const auto* update=dynamic_cast<const UpdateStmt*>(parsed.stmt.get()))targetSpelling=&update->tableName;
     else if(const auto* remove=dynamic_cast<const DeleteStmt*>(parsed.stmt.get()))targetSpelling=&remove->tableName;
+    std::string targetName;
+    bool viewTarget = false;
     if(targetSpelling) {
-        bool viewTarget=false,materializedTarget=false;
-        const auto targetName=resolveTable(s,*targetSpelling,true,&viewTarget,&materializedTarget,true);
+        bool materializedTarget=false;
+        targetName=resolveTable(s,*targetSpelling,true,&viewTarget,&materializedTarget,true);
         if(materializedTarget) {
             if(!checkDatabase(s)){handled=true;return true;}
             auto prepared=std::make_shared<PreparedQuery>(
@@ -9322,12 +9554,19 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
         if (!stmt) return false;
         const bool hasDefault = std::any_of(stmt->setClauses.begin(), stmt->setClauses.end(),
             [](const auto& assignment) { return isDefaultValue(assignment.second); });
-        bool viewTarget=false;
-        if(stmt->fromClause && !stmt->only && stmt->whereCurrentOf.empty() && !hasDefault) {
+        const bool direct = !stmt->fromClause && stmt->whereCurrentOf.empty();
+        const bool inherited = direct && !stmt->only && !viewTarget && !s.currentDB.empty() &&
+            !targetName.empty() && !inheritedTableDescendants(g_engine, s.currentDB, targetName).empty();
+        if (!viewTarget && (inherited ||
+            (stmt->fromClause && !stmt->only && stmt->whereCurrentOf.empty() && !hasDefault))) {
             if(!checkDatabase(s)){handled=true;return true;}
-            (void)resolveTable(s,stmt->tableName,true,&viewTarget);
-        }
-        if(stmt->fromClause && !stmt->only && stmt->whereCurrentOf.empty() && !hasDefault && !viewTarget) {
+            if (inherited && !sessionIsAdmin(s) && !isTempTable(s, targetName)) {
+                std::vector<std::string> columns;
+                for (const auto& assignment : stmt->setClauses) columns.push_back(identifier(assignment.first));
+                if (!g_engine.hasColumnPermission(s.currentDB, targetName, effectiveSessionRole(s),
+                        StorageEngine::TablePrivilege::Update, columns))
+                    throw DbError("42501", "permission denied for UPDATE on restricted columns of table " + targetName);
+            }
             auto query=std::make_shared<PreparedQuery>(g_engine.prepareBoundQuery(
                 s.currentDB,rawSql.empty()?sql:rawSql));
             auto* update=dynamic_cast<UpdateStmt*>(query->ast.get());

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 从总表更新或删除子表数据
+
+PostgreSQL 的普通继承表默认包含子表，`ONLY` 限定到指定的表。SQLite 与 DuckDB 不使用这套 PostgreSQL 表继承语法。本库收集所有后代并逐表锁定，确认关系和列没有变化后才开始写入。返回行按总表的列组合，任何一张目标表发生错误都会撤销同一条命令的改动。[PostgreSQL 继承规则](https://www.postgresql.org/docs/18/ddl-inherit.html) · [实测结果](test-report.md#inherited-table-writes-20261201)
+
+PostgreSQL 在每行改完后检查 `AFTER` 触发器的 `WHEN`，只把条件为真的事件留到语句结束时执行。本库在受测继承更新中也采用这一顺序，条件读取的是实际修改前和修改后的值。删除触发器的条件仍有差异。[PostgreSQL 触发器规则](https://www.postgresql.org/docs/18/trigger-definition.html) · [两库对照](test-report.md#inherited-table-writes-20261201)
+
 ## 2026-12-01 · 只取一页时，哪些数据还需要排序
 
 PostgreSQL 18.6 允许执行器提示排序只需前 N 行，但排序可以忽略这个提示。SQLite 针对限定行数的排序会保留 `LIMIT + OFFSET` 个候选，遇到更靠前的行就替换当前最靠后的一行。DuckDB 的最终合并可以边生成结果边输出，拿够当前页便停止。[PostgreSQL 排序提示](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/sort/tuplesort.c#L773-L810) · [SQLite 行数限制](https://raw.githubusercontent.com/sqlite/sqlite/master/src/select.c#L843-L865) · [DuckDB 合并设计](https://duckdb.org/2025/09/24/sorting-again#merging)
