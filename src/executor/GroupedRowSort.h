@@ -4,14 +4,15 @@
 
 namespace dbms {
 
-// The input carries typed cells and a NULL bitmap. Compare returns a negative
-// value for an earlier row and zero for equal keys. A zero bound allows all rows.
+// Compare evaluates the already computed sort cells. Zero means equal keys;
+// an input ordinal is kept separately so ties survive the merge unchanged.
 class GroupedRowSort final : public Operator {
 public:
     using Compare = std::function<int(const std::vector<std::string>&, const std::vector<bool>&,
                                       const std::vector<std::string>&, const std::vector<bool>&)>;
 
     GroupedRowSort(OpPtr child, Compare compare, size_t bound);
+    ~GroupedRowSort() override;
     bool open() override;
     bool next(std::string& out) override;
     bool supportsStructuredRows() const override { return true; }
@@ -22,19 +23,13 @@ public:
     std::map<std::string, std::string> preparedPlanAttributes() const override;
 
 private:
-    struct Row {
-        std::string display;
-        std::vector<std::string> values;
-        std::vector<bool> nulls;
-        size_t inputOrdinal = 0;
-    };
-
+    struct State;
     OpPtr child_;
     Compare compare_;
-    size_t bound_;
-    std::vector<Row> rows_;
-    size_t position_ = 0;
+    const size_t bound_;
+    std::unique_ptr<State> state_;
     bool childOpen_ = false;
+    std::optional<bool> spilled_;
 };
 
 } // namespace dbms

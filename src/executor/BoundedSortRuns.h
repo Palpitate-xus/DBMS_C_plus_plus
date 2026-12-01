@@ -110,7 +110,7 @@ private:
         std::vector<Row>().swap(rows_);
         dynamicBytes_ = 0;
     }
-    void addImpl(Row row) {
+    void addImpl(Row&& row) {
         if (phase_ != Phase::Loading) throw DbError("XX000", "sort input is already closed");
         checkForQueryInterrupt();
         if (inputTotal_ == std::numeric_limits<uint64_t>::max())
@@ -306,6 +306,12 @@ public:
         presorted_ = true;
     }
     void add(Row row) {
+        try { addImpl(std::move(row)); }
+        catch (...) { close(); throw; }
+    }
+    // The row may be moved from when retained. A discarded Top-N input
+    // keeps its owning buffers, so a caller can fill them again next time.
+    void addReusable(Row& row) {
         try { addImpl(std::move(row)); }
         catch (...) { close(); throw; }
     }

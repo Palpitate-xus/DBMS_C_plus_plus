@@ -187,6 +187,24 @@ int main() {
         good = good && count == 12 && !runs.next(value) && observed.creates == 0;
         runs.close(); check("in-memory exact NULLs/binary payload/stable peers",good && cleaned());
     }
+    {
+        reset(); Runs runs(65536, {}, Less{}, size_t{2}, batchSort);
+        runs.add(row(1, 0, 64)); runs.add(row(3, 1, 64));
+        auto rejected = row(7, 2);
+        const auto buffer = rejected.payload.data();
+        runs.addReusable(rejected);
+        bool good = rejected.payload.data() == buffer && same(rejected, row(7, 2)) &&
+            observed.bytesCalls == 2;
+        rejected.key = 0;
+        const auto promoted = rejected;
+        runs.addReusable(rejected);
+        runs.finish(); Row value;
+        good = runs.next(value) && same(value, promoted) && good;
+        good = runs.next(value) && same(value, row(1, 0, 64)) && good;
+        good = !runs.next(value) && !runs.spilled() && observed.creates == 0 && good;
+        runs.close();
+        check("rejected TopN input retains its reusable payload buffer", good && cleaned());
+    }
     const auto unexpectedSort = [](std::vector<Row>&, const Less&) {
         throw dbms::DbError("XX000", "presorted rows entered the sorter");
     };
@@ -362,7 +380,7 @@ int main() {
         try { eight(runs); runs.finish(); } catch (const dbms::DbError& error) { exact=error.sqlState()=="58030"; }
         check("impossible on-disk run count rejected before allocation",terminal(runs) && exact && observed.triggered);
     }
-    assert(checked==20);
+    assert(checked==21);
     std::cout << "BOUNDED_SORT_RUNS_COMPLETE " << checked << " FAILURES " << failures << '\n';
     return failures?1:0;
 }
