@@ -38095,7 +38095,18 @@ static bool executeInternal(const string& rawSql, Session& s,
                 string func = toLower(trim(item.substr(0, lp)));
                 if (!volcanoAggregateFunctions.count(func)) canUseVolcanoGroup = false;
             }
+            vector<string> inheritedGroupSources;
+            if (canUseVolcanoGroup && !s.onlyNext && queryDb == s.currentDB &&
+                originalSelect && originalSelect->fromClause &&
+                originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
+                !originalSelect->fromClause->only && tbl.partitionType == dbms::TableSchema::PartitionType::None &&
+                !g_engine.getInheritedChildren(queryDb, tname).empty() && canReadWholeTable(s, tname)) {
+                auto descendants = dbms::inheritedTableDescendants(g_engine, queryDb, tname);
+                if (dbms::supportsInheritedTableSource(g_engine, queryDb, tbl, descendants))
+                    inheritedGroupSources = std::move(descendants);
+            }
             for (const auto& condition : havingConds) {
+                if (!inheritedGroupSources.empty()) break;
                 const string normalized = trim(condition);
                 const size_t rightParen = normalized.rfind(')');
                 dbms::SQLParser parser;
@@ -38138,15 +38149,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                         std::move(volcanoGroupBranches);
                 }
                 dbms::OpPtr plan;
-                if (!s.onlyNext && queryDb == s.currentDB && originalSelect && originalSelect->fromClause &&
-                    originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
-                    !originalSelect->fromClause->only && tbl.partitionType == dbms::TableSchema::PartitionType::None &&
-                    !g_engine.getInheritedChildren(queryDb, tname).empty() && canReadWholeTable(s, tname)) {
-                    const auto descendants = dbms::inheritedTableDescendants(g_engine, queryDb, tname);
-                    if (dbms::supportsInheritedTableSource(g_engine, queryDb, tbl, descendants)) {
-                        auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
-                        plan = dbms::makeInheritedGroupPlan(g_engine, ctx, tbl, std::move(query), descendants);
-                    }
+                if (!inheritedGroupSources.empty()) {
+                    auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
+                    plan = dbms::makeInheritedGroupPlan(g_engine, ctx, tbl, std::move(query), inheritedGroupSources);
                 }
                 if (!plan) plan = dbms::QueryPlanner::buildSelectPlan(&g_engine, ctx);
                 if (finiteParsedLimit && parsedLimit == 0) {

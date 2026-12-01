@@ -6950,6 +6950,8 @@ bool compatibleInheritedField(const Column& parent, const Column& child) {
         parent.generatedKind == child.generatedKind;
 }
 
+class InheritedHaving;
+
 class InheritedTableScanOp final : public Operator {
 public:
     InheritedTableScanOp(StorageEngine& engine, std::string database, TableSchema parent,
@@ -7092,6 +7094,8 @@ public:
         demand(demand, select.having.get());
         for (const auto& key : select.orderBy) demand(demand, key.expr.get());
         if (all) for (size_t i = 0; i < parent_.len(); ++i) selectField(i);
+        for (size_t i = 0; i < parent_.len(); ++i)
+            if (selected_.count(parent_.cols[i].dataName)) rowOrdinals_.push_back(i);
     }
 
     bool nextGroupRow(std::vector<std::string>& cells, std::vector<bool>& nulls) {
@@ -7115,6 +7119,16 @@ public:
             return true;
         }
         return false;
+    }
+
+    PreparedQueryExecution& groupExecution() const { return *groupExecution_; }
+    size_t groupSourceOrdinal() const { return sourceOrdinal_; }
+    void setHaving(std::shared_ptr<InheritedHaving> predicate) { having_ = std::move(predicate); }
+    InheritedHaving* having() const { return having_.get(); }
+
+    RowContext aggregateInputContext(const std::vector<std::string>& cells,
+                                     const std::vector<bool>& nulls) {
+        return boundContext(rowOrdinals_, cells, nulls, true);
     }
 
     ScanOrigin scanOrigin() const override {
@@ -7183,8 +7197,8 @@ private:
     }
 
     RowContext boundContext(const std::vector<size_t>& ordinals, std::vector<std::string> values,
-                            const std::vector<bool>& nulls) const {
-        RowContext context = outer_;
+                            const std::vector<bool>& nulls, bool parentOrder = false) const {
+        RowContext context = groupExecution_ ? groupExecution_->context(outer_) : outer_;
         for (size_t position = 0; position < ordinals.size(); ++position) {
             const auto i = ordinals[position];
             const auto& field = parent_.cols[i];
@@ -7195,7 +7209,8 @@ private:
             if (field.isArray && !field.domainName.empty() && metadata &&
                 metadata->kind == DatumKind::Array && metadata->actualOid != metadata->codecOid)
                 domainOid = metadata->actualOid;
-            ExprValue value(type, std::move(values[position]), nulls[position]);
+            const size_t offset = parentOrder ? i : position;
+            ExprValue value(type, std::move(values[offset]), nulls[offset]);
             if (stored_regtype_detail::columnType(field.dataType)) {
                 const auto catalog = regtype_detail::metadata(engine_, database_);
                 value = stored_regtype_detail::load(value.value, field.isArray, value.isNull,
@@ -7238,6 +7253,8 @@ private:
     std::map<size_t, GeneratedReadPtr> virtualReads_;
     std::shared_ptr<PreparedQueryExecution> groupExecution_;
     Expr* groupPredicate_ = nullptr;
+    std::shared_ptr<InheritedHaving> having_;
+    std::vector<size_t> rowOrdinals_;
     std::vector<std::string> names_;
     std::vector<uint64_t> generations_;
     std::set<std::string> selected_;
@@ -7294,19 +7311,6 @@ static OpPtr makeGroupedAggregate(OpPtr source, const TableSchema& table, const 
             context.aggregateItems, context.havingConds, workers);
     return std::make_unique<GroupAggregateOp>(std::move(source), table, context.groupByCols,
         context.groupingSets, context.aggregateItems, context.havingConds);
-}
-
-OpPtr makeInheritedGroupPlan(StorageEngine& engine, const PlanContext& context,
-    const TableSchema& parent, std::shared_ptr<PreparedQuery> query,
-    const std::vector<std::string>& descendants) {
-    auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
-    if (!select || !select->fromClause || select->fromClause->only) return {};
-    const auto range = std::find_if(query->sourceRanges.begin(), query->sourceRanges.end(),
-        [&](const auto& r) { return r.owner == select && r.source == select->fromClause.get() && !r.mergedUsing; });
-    if (range == query->sourceRanges.end()) throw DbError("XX000", "grouping lost its inherited source");
-    auto source = makeInheritedScan(engine, context.dbname, parent, *range, descendants, false);
-    source->prepareGroup(std::move(query), *select);
-    return makeGroupedAggregate(std::move(source), parent, context, QueryPlanner::parallelWorkers());
 }
 
 OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
@@ -13555,6 +13559,324 @@ static GroupingKeys bindGroupingKeys(const TableSchema& table, const std::vector
     return result;
 }
 
+namespace {
+
+// HAVING consumes a typed group row. Independent aggregate calls in the
+// predicate still consume input rows, before grouping-set NULL extension.
+class InheritedHaving {
+    struct GroupValue {
+        QueryColumnBinding binding;
+        size_t key;
+    };
+    struct Entry {
+        std::vector<ExprValue> arguments;
+        std::vector<ExprValue> keys;
+    };
+    struct Call {
+        const FunctionCallExpr* expression;
+        QueryColumnBinding binding;
+        std::string name;
+        std::string inputType;
+        std::optional<QueryComparisonBinding> valueOrder;
+        std::vector<size_t> maskKeys;
+        std::optional<size_t> sharedResult;
+        std::vector<std::optional<Entry>> inputs;
+    };
+
+public:
+    InheritedHaving(InheritedTableScanOp& source, const GroupingKeys& keys,
+        const PlanContext& plan, const TableSchema& table,
+        const Operator::ScanOrigin& origin)
+        : source_(source), execution_(source.groupExecution()), origin_(origin) {
+        auto& query = execution_.query();
+        const auto* select = static_cast<const SelectStmt*>(query.ast.get());
+        predicate_ = select->having.get();
+        if (!predicate_) return;
+        evaluator_.setCurrentDB(origin.dbname);
+
+        for (const auto& key : keys.expressions) {
+            const auto* expr = static_cast<const SelectStmt*>(key.stmt.get())->selectList[0].expr.get();
+            keyIdentities_.push_back(identity(expr, table));
+            allKeysAreColumns_ = allKeysAreColumns_ && dynamic_cast<const ColumnRefExpr*>(expr);
+        }
+        std::vector<size_t> primaryKey;
+        for (size_t i = 0; i < table.len(); ++i)
+            if (table.cols[i].isPrimaryKey) primaryKey.push_back(i);
+        const bool groupsByPrimaryKey = !primaryKey.empty() &&
+            std::all_of(primaryKey.begin(), primaryKey.end(), [&](size_t ordinal) {
+                if (std::find(keys.columns.begin(), keys.columns.end(), ordinal) == keys.columns.end())
+                    return false;
+                const auto name = SQLParser::quoteIdentifier(table.cols[ordinal].dataName);
+                return std::all_of(plan.groupingSets.begin(), plan.groupingSets.end(), [&](const auto& set) {
+                    return std::find(set.begin(), set.end(), name) != set.end();
+                });
+            });
+        const auto& targets = plan.aggregateItems;
+        const auto bind = [&](const auto& self, Expr* value) -> void {
+            if (!value) return;
+            if (value->preparedSubquery)
+                throw DbError("0A000", "subqueries in inherited HAVING require a grouped outer scope");
+            if (auto* function = dynamic_cast<FunctionCallExpr*>(value)) {
+                auto name = aggregate_type_detail::builtinName(function);
+                if (function->schema.empty() && SQLParser::toLower(function->funcName) == "grouping") {
+                    auto& call = calls_.emplace_back(Call{function,
+                        execution_.registerAggregateColumn(function, "integer"), "grouping", {}, {}, {}, {}, {}});
+                    for (const auto& arg : function->args) {
+                        const auto position = findKey(arg.get(), table);
+                        if (!position) throw DbError("42803", "arguments to GROUPING must be grouping expressions");
+                        call.maskKeys.push_back(*position);
+                    }
+                    return;
+                }
+                if (name.empty() && !function->hasOver) {
+                    CatalogManager::QualifiedName routine;
+                    if (CatalogManager::parseQualifiedName(function->schema.empty() ? function->funcName :
+                            function->schema + "." + function->funcName, routine, true) &&
+                        (routine.schema.empty() || routine.schema == "pg_catalog") &&
+                        (routine.name == "array_agg" || routine.name == "string_agg"))
+                        name = routine.name;
+                }
+                if (!name.empty() && !evaluator_.hasScalarFunction(function, origin.engine)) {
+                    if (function->args.empty()) throw DbError("42883", "aggregate requires an argument");
+                    const auto input = prepared_window_detail::spec_detail::inputType(
+                        function->args.front().get(), origin.engine, origin.dbname);
+                    auto order = prepared_window_detail::spec_detail::enumValueComparison(
+                        *function, name, input, query, origin.engine, origin.dbname);
+                    auto type = order ? order->leftType : function->resolvedResultType;
+                    if (type.empty() || type == "unknown")
+                        type = aggregate_type_detail::resultType(function, name, input);
+                    const auto binding = execution_.registerAggregateColumn(function, type);
+                    auto& call = calls_.emplace_back(Call{function, binding, name, input, std::move(order), {}, {}, {}});
+                    const auto* column = dynamic_cast<const ColumnRefExpr*>(function->args.front().get());
+                    const bool physicalInput = column && column->binding && !column->binding->scopeDepth &&
+                        column->binding->sourceOrdinal == source_.groupSourceOrdinal() &&
+                        table.cols.at(column->binding->columnOrdinal).generatedKind != 'v';
+                    const bool shareSum = name == "sum" && binding.declaredType == "bigint";
+                    if ((name == "count" || shareSum) && !function->distinct &&
+                        !function->filter && function->aggregateOrderKeys.empty() && (input == "*" || physicalInput)) {
+                        const auto arg = column ? table.cols.at(column->binding->columnOrdinal).dataName : "*";
+                        for (size_t i = 0; i < targets.size(); ++i)
+                            if (targets[i].func == name && targets[i].arg == arg &&
+                                targets[i].filterConds.empty() && !targets[i].filterExecution && targets[i].orderBy.empty()) {
+                                call.sharedResult = i;
+                                break;
+                            }
+                    }
+                    if (!call.sharedResult) {
+                        for (const auto& arg : function->args) if (input != "*") prepare(arg.get());
+                        for (const auto& key : function->aggregateOrderKeys) prepare(key.expr.get());
+                        prepare(function->filter.get());
+                    }
+                    return;
+                }
+            }
+            if (const auto position = findKey(value, table)) {
+                const auto type = prepared_window_detail::spec_detail::inputType(value, origin.engine, origin.dbname);
+                values_.push_back({execution_.registerWindowInputColumn(value, type), *position});
+                return;
+            }
+            if (const auto* column = dynamic_cast<const ColumnRefExpr*>(value); column && column->binding) {
+                if (!groupsByPrimaryKey || column->binding->scopeDepth ||
+                    column->binding->sourceOrdinal != source_.groupSourceOrdinal())
+                    throw DbError("42803", "column " + SQLParser::quoteIdentifier(column->column) +
+                        " must appear in the GROUP BY clause or be used in an aggregate function");
+                readsRepresentative_ = true;
+                return;
+            }
+            prepared_window_detail::spec_detail::valueChildren(value, [&](Expr* child) { self(self, child); });
+        };
+        bind(bind, predicate_);
+        prepare(predicate_);
+    }
+
+    void reuseInputs(size_t rowCount) {
+        releaseInputs();
+        for (auto& call : calls_)
+            if (call.maskKeys.empty() && !call.sharedResult &&
+                (call.inputType != "*" || call.expression->filter))
+                call.inputs.resize(rowCount);
+    }
+
+    void releaseInputs() {
+        for (auto& call : calls_) call.inputs.clear();
+    }
+
+    bool passes(const std::vector<size_t>& group, const std::vector<GroupInputRow>& rows,
+        const std::vector<std::vector<ExprValue>>& keys, const std::vector<size_t>& active,
+        const std::vector<std::string>& result, const std::vector<bool>& nulls, bool parentOrder = false) {
+        if (!predicate_) return true;
+        auto context = readsRepresentative_ && !group.empty()
+            ? source_.aggregateInputContext(rows[group.front()].values, rows[group.front()].nulls)
+            : execution_.context();
+        const auto present = [&](size_t key) {
+            return std::find(active.begin(), active.end(), key) != active.end();
+        };
+        for (const auto& value : values_) {
+            const auto& binding = value.binding;
+            context.setBoundColumn(binding.sourceOrdinal, binding.columnOrdinal,
+                group.empty() || !present(value.key) ? ExprValue(binding.declaredType, "", true)
+                                                     : keys[group.front()][value.key]);
+        }
+        for (auto& call : calls_) {
+            const auto& binding = call.binding;
+            ExprValue value;
+            if (!call.maskKeys.empty()) {
+                unsigned mask = 0;
+                for (size_t key : call.maskKeys) mask = (mask << 1) | unsigned(!present(key));
+                value = ExprValue(binding.declaredType, std::to_string(mask));
+            } else if (call.sharedResult) {
+                const size_t position = keyIdentities_.size() + *call.sharedResult;
+                value = ExprValue(binding.declaredType, result[position], nulls[position]);
+            } else {
+                value = aggregate(call, group, rows);
+            }
+            context.setBoundColumn(binding.sourceOrdinal, binding.columnOrdinal, std::move(value));
+        }
+        const auto keep = execution_.evaluate(predicate_, context);
+        return !keep.isNull && keep.asBool();
+    }
+
+private:
+    std::string identity(const Expr* value, const TableSchema& table) const {
+        return ExprHelper::scalarExpressionIdentity(value, [&](const ColumnRefExpr& column) {
+            if (!column.binding) return column.column;
+            const auto& binding = *column.binding;
+            if (binding.scopeDepth || binding.sourceOrdinal != source_.groupSourceOrdinal())
+                throw DbError("0A000", "HAVING input belongs to an outer query scope");
+            return table.cols.at(binding.columnOrdinal).dataName;
+        }, origin_.dbname, origin_.engine, [&](const Expr* expression) -> std::optional<std::string> {
+            const auto siteIdentity = [expression] {
+                return "grouped-execution-site:" + std::to_string(reinterpret_cast<uintptr_t>(expression));
+            };
+            if (expression->preparedSubquery) return siteIdentity();
+            if (const auto* call = dynamic_cast<const FunctionCallExpr*>(expression)) {
+                if (call->hasOver || call->filter || call->distinct || !call->aggregateOrderKeys.empty() ||
+                    !call->orderBy.empty() || !aggregate_type_detail::builtinName(call).empty() ||
+                    (call->schema.empty() && SQLParser::toLower(call->funcName) == "grouping"))
+                    return siteIdentity();
+            }
+            return {};
+        });
+    }
+
+    std::optional<size_t> findKey(const Expr* value, const TableSchema& table) const {
+        if (allKeysAreColumns_ && !dynamic_cast<const ColumnRefExpr*>(value)) return {};
+        const auto key = identity(value, table);
+        const auto match = std::find(keyIdentities_.begin(), keyIdentities_.end(), key);
+        if (match == keyIdentities_.end()) return {};
+        return static_cast<size_t>(match - keyIdentities_.begin());
+    }
+
+    void prepare(Expr* expression) {
+        if (!expression) return;
+        execution_.prepareExpression(expression);
+        execution_.planExpressionConstants(expression);
+    }
+
+    ExprValue aggregate(Call& call, const std::vector<size_t>& group,
+                        const std::vector<GroupInputRow>& rows) {
+        const auto& function = *call.expression;
+        if (call.inputType == "*" && !function.filter)
+            return ExprValue(call.binding.declaredType, std::to_string(group.size()));
+        const auto compareValue = [&](const ExprValue& left, const ExprValue& right) {
+            return comparePreparedOrderValues(evaluator_, left, right, call.valueOrder);
+        };
+        prepared_window_detail::AggregateState state(call.name, call.inputType,
+            call.binding.declaredType, evaluator_, compareValue);
+        const bool sorted = function.distinct || !function.aggregateOrderKeys.empty();
+        std::vector<Entry> entries;
+        const auto read = [&](size_t row, Entry& value) {
+            const auto context = source_.aggregateInputContext(rows[row].values, rows[row].nulls);
+            value.arguments.clear();
+            value.keys.clear();
+            if (function.filter) {
+                const auto keep = execution_.evaluate(function.filter.get(), context);
+                if (keep.isNull || !keep.asBool()) return;
+            }
+            if (call.inputType == "*") value.arguments.emplace_back("boolean", "t");
+            else for (const auto& arg : function.args)
+                value.arguments.push_back(execution_.evaluate(arg.get(), context));
+            for (const auto& key : function.aggregateOrderKeys)
+                value.keys.push_back(execution_.evaluate(key.expr.get(), context));
+        };
+        Entry entry;
+        for (size_t row : group) {
+            checkForQueryInterrupt();
+            const Entry* value = &entry;
+            if (call.inputs.empty()) {
+                read(row, entry);
+            } else {
+                // A source row can contribute to several grouping sets.
+                // FILTER, arguments and sort keys still belong to that row.
+                auto& input = call.inputs[row];
+                if (!input) read(row, input.emplace());
+                value = &*input;
+            }
+            if (value->arguments.empty()) continue;
+            if (!sorted) state.add(value->arguments);
+            else if (call.inputs.empty()) entries.push_back(std::move(entry));
+            else entries.push_back(*value);
+        }
+        const auto compareCell = [&](const ExprValue& a, const ExprValue& b, bool nullsFirst,
+                                     const std::optional<QueryComparisonBinding>& order) {
+            if (a.isNull || b.isNull) return a.isNull == b.isNull ? 0 : a.isNull == nullsFirst ? -1 : 1;
+            return comparePreparedOrderValues(evaluator_, a, b, order);
+        };
+        const auto compareArgs = [&](const Entry& a, const Entry& b) {
+            for (size_t i = 0; i < a.arguments.size(); ++i)
+                if (const auto cmp = compareCell(a.arguments[i], b.arguments[i], false, call.valueOrder))
+                    return cmp;
+            return 0;
+        };
+        interruptibleStableSort(entries.begin(), entries.end(), [&](const Entry& a, const Entry& b) {
+            for (size_t i = 0; i < function.aggregateOrderKeys.size(); ++i) {
+                const auto& key = function.aggregateOrderKeys[i];
+                if (const auto cmp = compareCell(a.keys[i], b.keys[i], key.nullsFirst, key.enumComparison))
+                    return a.keys[i].isNull || b.keys[i].isNull || key.ascending ? cmp < 0 : cmp > 0;
+            }
+            return function.distinct && compareArgs(a, b) < 0;
+        });
+        const Entry* previous = nullptr;
+        for (const auto& retained : entries) {
+            if (!function.distinct || !previous || compareArgs(*previous, retained) != 0)
+                state.add(retained.arguments);
+            previous = &retained;
+        }
+        return state.finish();
+    }
+
+    InheritedTableScanOp& source_;
+    PreparedQueryExecution& execution_;
+    Operator::ScanOrigin origin_;
+    Expr* predicate_ = nullptr;
+    ExprEvaluator evaluator_;
+    bool allKeysAreColumns_ = true;
+    bool readsRepresentative_ = false;
+    std::vector<std::string> keyIdentities_;
+    std::vector<GroupValue> values_;
+    std::vector<Call> calls_;
+};
+
+} // namespace
+
+OpPtr makeInheritedGroupPlan(StorageEngine& engine, const PlanContext& context,
+    const TableSchema& parent, std::shared_ptr<PreparedQuery> query,
+    const std::vector<std::string>& descendants) {
+    auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
+    if (!select || !select->fromClause || select->fromClause->only) return {};
+    const auto range = std::find_if(query->sourceRanges.begin(), query->sourceRanges.end(),
+        [&](const auto& r) { return r.owner == select && r.source == select->fromClause.get() && !r.mergedUsing; });
+    if (range == query->sourceRanges.end()) throw DbError("XX000", "grouping lost its inherited source");
+    auto source = makeInheritedScan(engine, context.dbname, parent, *range, descendants, false);
+    source->prepareGroup(std::move(query), *select);
+    if (select->having) {
+        const auto keys = bindGroupingKeys(parent, context.groupByCols);
+        source->setHaving(std::make_shared<InheritedHaving>(*source, keys, context,
+            parent, source->scanOrigin()));
+    }
+    return makeGroupedAggregate(std::move(source), parent, context, QueryPlanner::parallelWorkers());
+}
+
 // Group keys and aggregate arguments share the physical scan's captured NULL bitmap.
 // Retain complete input when an expression's physical fields cannot be determined.
 static std::vector<GroupInputRow> readGroupedInput(Operator& source, const TableSchema& table,
@@ -14540,6 +14862,8 @@ bool GroupAggregateOp::open() try {
     aggregateComparator.setCurrentDB(expressionOrigin.dbname);
 
     const auto keys = bindGroupingKeys(tbl_, groupByCols_);
+    auto* inheritedSource = dynamic_cast<InheritedTableScanOp*>(child_.get());
+    auto* inheritedHaving = inheritedSource ? inheritedSource->having() : nullptr;
     // GROUPING records whether a key is present in a subtotal, including
     // when the value of a present key is SQL NULL.
     std::map<size_t, std::vector<size_t>> maskKeys;
@@ -14605,6 +14929,7 @@ bool GroupAggregateOp::open() try {
 
     std::vector<std::vector<std::string>> effectiveSets = groupingSets_;
     if (effectiveSets.empty()) effectiveSets.push_back(groupByCols_);
+    if (inheritedHaving && effectiveSets.size() > 1) inheritedHaving->reuseInputs(input.size());
 
     auto parseNumber = [](const std::string& value, long double& out) {
         try {
@@ -14876,7 +15201,8 @@ bool GroupAggregateOp::open() try {
                 values.push_back(isNull ? std::string{} : std::move(value));
                 nulls.push_back(isNull);
             }
-            if (!havingPasses(group.second)) continue;
+            if (inheritedHaving ? !inheritedHaving->passes(group.second, input, groupingKeys,
+                    setKeyPos, values, nulls) : !havingPasses(group.second)) continue;
             std::string output;
             for (size_t i = 0; i < values.size(); ++i) {
                 if (i != 0) output.push_back(' ');
@@ -14887,6 +15213,7 @@ bool GroupAggregateOp::open() try {
             structuredNulls_.push_back(std::move(nulls));
         }
     }
+    if (inheritedHaving) inheritedHaving->releaseInputs();
     return true;
 }
 

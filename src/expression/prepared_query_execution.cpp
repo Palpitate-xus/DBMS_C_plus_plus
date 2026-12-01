@@ -1431,8 +1431,11 @@ QueryColumnBinding PreparedQueryExecution::registerWindowInputColumn(
     for (const auto& target : select->selectList) if (contains(target.expr.get())) { eligible = true; break; }
     if (!eligible) for (const auto& order : select->orderBy)
         if (contains(order.expr.get())) { eligible = true; break; }
+    // A grouped predicate consumes its materialized key just as a
+    // window expression consumes a computed input from an earlier stage.
+    if (!eligible) eligible = contains(select->having.get());
     if (!eligible)
-        throw DbError("XX000", "window input is outside its original projection/ORDER value scope");
+        throw DbError("XX000", "computed input is outside its original SELECT, ORDER BY or HAVING scope");
     auto [position, inserted] = windowInputColumns_.try_emplace(expression);
     if (inserted) {
         // This is an execution-private computed namespace, not a query

@@ -132,11 +132,17 @@ def steps(prefix):
         [['12', '1'], ['13', '1']], [23,20], ['amount','count'])
     add('cold-diamond-groups', 'SELECT count(*),count(t) FROM ' + parent + ' GROUP BY id % 2 ORDER BY id % 2',
         [['3', '2'], ['4', '4']], [20,20], ['count','count'])
+    add('cold-having-virtual-group', 'SELECT amount,count(*) FROM ' + totals +
+        ' GROUP BY amount HAVING amount=13 OR count(*)>1 ORDER BY amount',
+        [['13', '1']], [23,20], ['amount','count'])
+    add('cold-having-subtotal', 'SELECT id%2,count(*) FROM ' + parent +
+        ' GROUP BY ROLLUP(id%2) HAVING grouping(id%2)=1 OR count(t)=2 ORDER BY count(*)',
+        [['0', '3'], [None, '7']], [23,20], ['?column?','count'])
     return commands, [parent, first, second, grandchild, diamond, reordered, wide_parent, wide_child, totals, local_totals], ['DROP SEQUENCE IF EXISTS ' + sequence]
 
 
 def main():
-    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=78)
+    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=80)
 
 
 if __name__ == '__main__':

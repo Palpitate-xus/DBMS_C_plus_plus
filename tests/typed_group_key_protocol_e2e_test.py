@@ -52,6 +52,25 @@ def quoted_groups(client, sock):
           group_fields, [(1, 2, 10), (2, 1, 7), (None, 2, 5)])
     check('SELECT region,count(*),sum(qty) FROM ONLY region_groups GROUP BY region ORDER BY region NULLS LAST',
           group_fields, [(1, 1, 4), (None, 1, 5)])
+    check('SELECT region,count(*),sum(qty) FROM region_groups GROUP BY region '
+          'HAVING region=2 OR count(*)>1 ORDER BY region NULLS LAST',
+          group_fields, [(1, 2, 10), (2, 1, 7), (None, 2, 5)])
+    check('SELECT region,count(*),sum(qty) FROM region_groups GROUP BY ROLLUP(region) '
+          'HAVING grouping(region)=1 OR region IS NULL ORDER BY count(*)',
+          group_fields, [(None, 2, 5), (None, 5, 22)])
+    sql = ('SELECT region,count(*) FROM region_groups GROUP BY region '
+           'HAVING sum(qty) > $1 AND count(*) FILTER (WHERE qty > $2) > 0 ORDER BY region NULLS LAST')
+    for fmt in (0, 1):
+        args = (b'5', b'5') if not fmt else (b'\x00\x00\x00\x05',) * 2
+        messages = wire.exchange(wire.parse(sql, oids=(23, 23)) +
+                                 wire.bind(arguments=args, input_formats=(fmt,), result_format=fmt) +
+                                 wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        assert not any(kind == b"E" for kind, _ in messages), (sql, messages)
+        assert client.data_row_values(messages) == [
+            [encode(1, 4, fmt), encode(2, 8, fmt)],
+            [encode(2, 4, fmt), encode(1, 8, fmt)],
+        ], messages
+        assert messages[-2:] == [(b"C", b"SELECT 2\0"), (b"Z", b"I")], messages
     check('SELECT a+b AS calculated,"a+b" AS stored,count(*) FROM shifts '
           'GROUP BY a+b,"a+b" ORDER BY a+b,"a+b"',
           [('calculated', 23, 4), ('stored', 23, 4), ('count', 20, 8)],
