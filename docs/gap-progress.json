@@ -25,7 +25,8 @@
       ],
       "verification": [
         "9c0c2842 returns counts 2,2,1 over three physical heaps and visits a shared descendant once. Compared ordinary and virtual keys, hidden ordering, aggregate filters, rollups and GROUPING masks to PostgreSQL 18.6.",
-        "Checked concurrent commits under two isolation levels, savepoint rollback, and restart before and after commit. Group-key HAVING predicates and misplaced GROUPING still differ."
+        "Checked concurrent commits under two isolation levels, savepoint rollback, and restart before and after commit. Group-key HAVING predicates and misplaced GROUPING still differ.",
+        "Across 16 tables and 512 rows the single grouped query took 27.54 / 28.80 ms; separate queries merged at the client took 240.22 / 275.37 ms. PostgreSQL 18.6 took 1.96 / 2.66 ms for the single query."
       ]
     },
     {

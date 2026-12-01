@@ -10,6 +10,8 @@
 
 两个连接分别读写同一组订单，可重复读事务在提交前连续得到相同的笔数。读已提交事务能看见另一连接刚提交的订单。回到保存点后，刚添加的订单从统计里消失。本库还验证了两次强制终止服务后的数据：未提交的订单消失，已提交的解除继承关系仍生效。客户端分别用文本和二进制读取了分组键、空值和总数。[冷启动检查](../tests/inherited_table_source_protocol_e2e_test.py) · [客户端返回值](../tests/typed_group_key_protocol_e2e_test.py)
 
+另用 768 笔订单按门店和折扣分别分组，在允许使用 0、2、4 个并行工作线程的三种设置下核对了计数、总和及按笔数筛选的结果。优化构建还通过了查询绑定和六组分组相关的 C++ 测试。[查询耗时](performance-report-2026-10-30.md#inherited-group-cost)
+
 仍有两处差异。对普通继承表直接用 `HAVING shop='a'`、`HAVING shop IS NULL` 或把地区条件与计数用 `OR` 连起来，结果可能漏算或多算。有六笔订单、两笔未填门店时，PostgreSQL 在 `ROLLUP(shop) HAVING shop IS NULL` 下返回两行，笔数分别是 2 和 6，本库却返回三行。单独使用 `GROUPING` 而没有分组，或把它写进 `WHERE`，返回的错误也可能与 PostgreSQL 不同。[分组后筛选的复现](../tests/compat/known_gaps/inherited_group_having_keys.sql) · [错误位置的复现](../tests/compat/known_gaps/grouping_placement.sql)
 
 <a id="inherited-generation-dec01"></a>
