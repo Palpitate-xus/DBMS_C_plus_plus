@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 查看分组统计实际返回的行数
+
+PostgreSQL 把查询编译成一棵计划。普通 `EXPLAIN` 只显示计划，`EXPLAIN ANALYZE` 执行该计划并记录各节点实际输出的行数。DuckDB 也用实际查询来测每个执行步骤输出了几行。SQLite 的 `EXPLAIN QUERY PLAN` 给出扫描和分组要用的结构，例如分组用的临时 B 树。本库在受测继承分组中，让解释命令与普通查询使用同一套扫描、分组、排序和分页操作。[PostgreSQL 18.6 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/explain.c#L455-L580) · [DuckDB 分析查询](https://duckdb.org/docs/2.0/guides/meta/explain_analyze) · [SQLite 计划说明](https://www.sqlite.org/eqp.html)
+
+对照还覆盖了在 `HAVING` 子查询中读取外层地区的写法。PostgreSQL 检查引用的列能否从当前分组取得。按单值读取子查询时，零行得到空值，多行返回 `21000`。DuckDB 默认也拒绝多行，SQLite 文档指定取首行。本库的继承分组仍需接入子查询。[PostgreSQL 外层分组列检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c#L1459-L1488) · [PostgreSQL 单值子查询](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSubplan.c#L229-L279) · [DuckDB 子查询](https://duckdb.org/docs/2.0/sql/expressions/subqueries#scalar-subquery) · [SQLite 子查询](https://www.sqlite.org/lang_expr.html#subquery_expressions) · [复现](../tests/compat/known_gaps/inherited_group_having_nested.sql)
+
 ## 2026-12-01 · 汇总后的结果怎样筛选
 
 PostgreSQL 在准备好一个分组的汇总结果后检查 `HAVING`，再返回该组。SQLite 和 DuckDB 的文档同样把这个筛选放在分组后。本库在对普通继承表执行分组时，把分组键和汇总值作为带类型的值交给筛选表达式。比如 `HAVING shop IS NULL` 可以选中真实空门店组，也能选中把门店留空的小计或总计。[PostgreSQL 18.6 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c#L1305-L1317) · [SQLite 查询步骤](https://www.sqlite.org/lang_select.html#resultset) · [DuckDB HAVING](https://duckdb.org/docs/2.0/sql/query_syntax/having) · [实际对照](test-report.md#inherited-having-dec01)

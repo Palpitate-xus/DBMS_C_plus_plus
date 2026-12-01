@@ -1568,7 +1568,22 @@ HAVING region = 1 OR count(*) >= 2
 ORDER BY region NULLS LAST;
 ```
 
-这里返回地区 1 和地区 2，各两笔。分组时未填地区的订单会单独成组，判断它可以用 `HAVING region IS NULL`。分组后筛选里的子查询和部分带 `CASE` 的写法仍有差异。[分组后筛选测试](test-report.md#inherited-having-dec01)
+这里返回地区 1 和地区 2，各两笔。分组时未填地区的订单会单独成组，判断它可以用 `HAVING region IS NULL`。分组后筛选里的子查询仍有差异。[分组后筛选测试](test-report.md#inherited-having-dec01)
+
+<a id="explain-inherited-groups"></a>
+#### 查看按地区统计时用了哪些表
+
+用上面的订单表运行这条命令，会执行统计并显示计划。这个例子读取五笔订单，得到三组，然后跳过第一组并返回一组。
+
+```sql
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)
+SELECT region, count(*) FROM group_sales
+GROUP BY region
+ORDER BY region NULLS LAST
+LIMIT 1 OFFSET 1;
+```
+
+`Append` 列出参与统计的表，`GroupAggregate` 显示分页前有三组，末尾的 `Actual rows: 1` 表示查询实际返回一组。只查看计划时可以去掉 `ANALYZE`，这时不会读取订单或执行筛选里的序列函数。[验证结果与适用范围](test-report.md#explain-inherited-groups-dec01)
 
 <a id="zero-column-writes"></a>
 #### 没有列的表怎样写入数据

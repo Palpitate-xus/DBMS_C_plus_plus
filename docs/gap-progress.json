@@ -2,6 +2,29 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-01 Explain ordinary inherited grouping with the executing plan",
+      "gap_ids": [
+        "CAT-12",
+        "QRY-07",
+        "OPT-16"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/main.cpp",
+        "src/executor/ExecutionPlan.cpp",
+        "docs/test-report.md"
+      ],
+      "tests": [
+        "tests/explain_json_analyze_protocol_e2e_test.py",
+        "tests/compat/cases/inherited_having_aggregates.sql",
+        "tests/compat/known_gaps/inherited_group_having_nested.sql"
+      ],
+      "verification": [
+        "642ec622 uses the same scan, group, sort and row bounds for inherited grouped SELECT and EXPLAIN ANALYZE. Tested five input rows across a diamond and three groups, a limit with offset, a nonexecuted LIMIT 0 and effects of a volatile FILTER.",
+        "Plain EXPLAIN did not execute the predicate. SQLSTATE 22012 was returned when analysis reached division by zero. Changes to child membership became visible in the same transaction and were undone at the savepoint. CASE probes passed."
+      ]
+    },
+    {
       "issue": "2026-12-01 Apply HAVING to ordinary inherited groups",
       "gap_ids": [
         "CAT-12",

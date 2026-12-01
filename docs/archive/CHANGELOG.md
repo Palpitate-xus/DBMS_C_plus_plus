@@ -2,6 +2,10 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-01 · 把订单总表加入同步名单时，已有的地区表也会加入
+
+如果一张日报表同时属于两个地区，它在名单里只出现一次。以后新建的地区表可以单独加入。[用法示例](../MANUAL.md#publication-inherited-orders) · [复制测试](../test-report.md#publication-inherited-members-dec01) · [性能对照](../performance-report-2026-10-30.md#publication-ordinary-inheritance-cost)
+
 ## 2026-11-30 · 查看哪些表、哪些列会同步
 
 查询 `pg_publication_tables` 可以看到哪些表在同步名单里、每张表选了哪些列。把退款表加进名单后，其他连接从事务提交时就能看到它。[查询示例](../MANUAL.md#22-复制与高可用) · [测试结果](../test-report.md#publication-membership-session-visibility)

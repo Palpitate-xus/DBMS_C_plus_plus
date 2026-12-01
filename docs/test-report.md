@@ -3,6 +3,17 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="explain-inherited-groups-dec01"></a>
+## 2026-12-01 · 查看统计查询实际返回了几个分组
+
+在 `642ec622` 版，四张表共有五笔订单，其中一张同时继承两张地区表。普通查询和 `EXPLAIN ANALYZE` 都返回三组，旧版的计划显示零组。JSON 计划会列出实际参与的四张表，扫描节点输出五笔，分组节点输出三组。加上 `LIMIT 1 OFFSET 1` 后，分组仍有三组，末尾只返回一组。对没有选入结果的分组键排序，以及在小计与真实空值之间筛选，也都对照了 PostgreSQL 18.6 的实际行数。[协议回归](../tests/explain_json_analyze_protocol_e2e_test.py)
+
+普通 `EXPLAIN` 只生成计划，序列第一次取值仍是 1。`EXPLAIN ANALYZE` 执行带序列函数的筛选时，五笔订单各执行一次，序列到 6。`LIMIT 0` 不打开扫描，序列保持在 6。执行时遇到除零会返回 `22012`，客户端收到错误后可以再次查询。同一事务内解除两个继承关系后，结果降到两组。撤销到保存点后恢复三组。两连接的可重复读与读已提交、保存点写入撤销，以及两次强制停止后的重启都核对了实际行数。另用 48 笔订单组合了 90 条分页查询，逐条核对了查询结果和计划的最终行数。
+
+此前 `HAVING` 中的 `CASE` 写法可能在处理 SQL 时被改写。正式回归覆盖了两种分支写法，结果与 PostgreSQL 一致。仍有待支持的计划形状，包括 `SELECT DISTINCT`、动态行数限制和继承分组里的子查询。[CASE 对照](../tests/compat/cases/inherited_having_aggregates.sql)
+
+在还未支持的子查询场景中，用每个地区自己的门槛筛选总量，PostgreSQL 返回地区 1、地区 2 和空地区，本库返回 `0A000`。子查询使用未分组的外层数量列时，PostgreSQL 返回 `42803`。单值子查询遇到多行时返回 `21000`。[剩余子查询用例](../tests/compat/known_gaps/inherited_group_having_nested.sql)
+
 <a id="inherited-having-dec01"></a>
 ## 2026-12-01 · 统计完订单后，再筛选地区和笔数
 
@@ -14,7 +25,7 @@
 
 另对一张总表和三张子表生成了 48 笔订单，用 90 条查询核对行值、列名和返回状态。两连接测试还核对了事务提交、保存点撤销和强制停止服务后恢复。冷启动回归用相同的查询检查了子表金额和门店小计。[冷启动回归](../tests/inherited_table_source_protocol_e2e_test.py) · [筛选耗时](performance-report-2026-10-30.md#inherited-having-cost)
 
-在 `HAVING` 里写子查询仍有差异。没有 `WHERE` 时，受测的两种 `CASE` 写法也会报错。带 `WHERE qty > 0` 的对照查询正常返回。`EXPLAIN ANALYZE` 使用单独的执行路径。在一组含空值的订单测试中，直接查询返回 3 组，执行计划却显示 0 组。[剩余用例](../tests/compat/known_gaps/inherited_group_having_nested.sql)
+该版本在 `HAVING` 中使用子查询或部分 `CASE` 写法时有差异，继承分组的执行计划也可能报告错误的行数。后续版本修复了经测试的 `CASE` 写法和执行计划。子查询的用例继续跟踪。[执行计划测试](#explain-inherited-groups-dec01) · [子查询用例](../tests/compat/known_gaps/inherited_group_having_nested.sql)
 
 <a id="inherited-groups-dec01"></a>
 ## 2026-12-01 · 按地区统计分散在多张表里的订单
