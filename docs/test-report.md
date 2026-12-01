@@ -2,10 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="nested-insert-trigger-change-set-20261201"></a>
+## 2026-12-01 · 删除后自动归档，两层触发器各读自己的记录
+
+本库调试构建与 PostgreSQL 18.6 各通过 47 项检查。删除触发器把四条带长备注、空值、空字符串和文字 `NULL` 的记录写入归档表。归档表的两次逐行调用和一次逐语句调用都读到本批四条记录，零行归档也运行逐语句触发器。核对两层触发顺序、同名真实表、二进制值、保存点撤销和本库的强制重启。归档触发器出错时，删除、归档和记录表里的副作用一起撤销。[客户端测试](../tests/trigger_nested_insert_transition_protocol_e2e_test.py) · [文件打开次数](performance-report-2026-10-30.md#nested-insert-trigger-reads-20261201)
+
+另通过 18 组客户端回归及四个 C++ 测试。此批没有改变既有来源计划的打开或关闭方式，也没有验证分区和视图归档表。
+
 <a id="insert-update-trigger-change-sets-20261201"></a>
 ## 2026-12-01 · 核对整批插入和更新的记录
 
-最新调试构建与 PostgreSQL 18.6 分别通过 181 项专项检查。普通单表更新和 `ONLY` 分别为 44、47 项，插入为 52 项，直接和继承表的计算列分别为 18、20 项。检查命令结果、真实空值、长文本、二进制行值、前后记录、同名真实表和触发顺序。[更新测试](../tests/trigger_update_transition_protocol_e2e_test.py) · [插入测试](../tests/trigger_insert_transition_protocol_e2e_test.py) · [计算列测试](../tests/trigger_transition_generated_protocol_e2e_test.py)
+该版调试构建与 PostgreSQL 18.6 分别通过 181 项专项检查。普通单表更新和 `ONLY` 分别为 44、47 项，插入为 52 项，直接和继承表的计算列分别为 18、20 项。检查命令结果、真实空值、长文本、二进制行值、前后记录、同名真实表和触发顺序。[更新测试](../tests/trigger_update_transition_protocol_e2e_test.py) · [插入测试](../tests/trigger_insert_transition_protocol_e2e_test.py) · [计算列测试](../tests/trigger_transition_generated_protocol_e2e_test.py)
 
 含返回值的更新和插入测试覆盖了真正改动零行、明细记录、函数报错后回到保存点、撤销所有副作用，以及本库强制重启后的提交结果。插入另核对来源查询在 `BEFORE` 之后运行，整批里不会出现因 `DO NOTHING` 跳过的行。计算列对照确认在整批记录中不重新计算虚拟列，查询真实表或用 `RETURNING` 时仍返回公式结果。[用法和限制](compatibility-contract.md#trigger-change-sets-20261201) · [定义读取次数](performance-report-2026-10-30.md#insert-trigger-metadata-20261201)
 

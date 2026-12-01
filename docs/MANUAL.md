@@ -3870,6 +3870,8 @@ SELECT id, note, note IS NULL AS missing_note FROM archived_orders ORDER BY id;
 
 对普通父表执行删除时，整批记录也可包含子表中实际删掉的行。若在父表上使用 `FOR EACH ROW`，通过 `WHEN` 条件的每次调用仍可读到整批记录，不只当前一行。普通继承子表不能声明带 `OLD TABLE` 的逐行触发器，但仍可使用逐语句触发器。当前受测的写法和限制见[兼容说明](compatibility-contract.md#trigger-change-sets-20261201)。
 
+如果 `archived_orders` 本身也有插入触发器，它可以用自己的 `NEW TABLE` 读取刚归档的这批订单。它不会借用删除触发器的 `OLD TABLE` 名字。如果归档表上的触发器报错，这次删除和已经写入的归档记录都会撤销。[嵌套写入测试](test-report.md#nested-insert-trigger-change-set-20261201)
+
 <a id="record-stock-adjustments"></a>
 ### 把整批库存改动记到一张表
 

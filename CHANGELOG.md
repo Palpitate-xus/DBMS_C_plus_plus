@@ -5,7 +5,9 @@
 
 一次添加或更新多条订单时，自动记录功能可以拿到这批订单。比如修改商品数量时，可以把修改前后的数量存到同一张记录表。
 
-2026-12-01 · [使用示例](docs/MANUAL.md#record-stock-adjustments) · [测试结果](docs/test-report.md#insert-update-trigger-change-sets-20261201)
+删除后自动归档时，归档表也能一次处理整批订单。归档报错时，这次删除和已写入的归档记录都会撤销。
+
+2026-12-01 · [使用示例](docs/MANUAL.md#record-stock-adjustments) · [插入和更新测试](docs/test-report.md#insert-update-trigger-change-sets-20261201) · [自动归档测试](docs/test-report.md#nested-insert-trigger-change-set-20261201)
 
 </details>
 

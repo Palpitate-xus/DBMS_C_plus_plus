@@ -4,6 +4,11 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="nested-insert-trigger-reads-20261201"></a>
+## 2026-12-01 · 自动归档时，不再逐行重读触发器定义
+
+用下方的 64 行删除并归档场景。归档表不额外设触发器，以保证两版执行同样的工作。比较 `fdc557b8` 和 `339f8a1c` 的调试构建，从发送删除到收到完整回复，观察触发器定义文件的打开次数。旧版 65 次，新版 2 次。新版为外层删除和内层插入各读取一次定义。每次检查了真实归档行和回滚结果。文件打开次数不是耗时，不能据此换算提速比例。[嵌套写入测试](test-report.md#nested-insert-trigger-change-set-20261201) · [夹具和计时范围](#delete-trigger-change-set-cost-20261201)
+
 <a id="insert-trigger-metadata-20261201"></a>
 ## 2026-12-01 · 批量插入只读取一次触发器定义
 

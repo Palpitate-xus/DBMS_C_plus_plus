@@ -11,6 +11,8 @@
 
 普通表的独立 `INSERT` 可读取实际插入的 `NEW TABLE`。这包括 `VALUES`、`SELECT`、`DEFAULT VALUES`，以及 `ON CONFLICT DO NOTHING` 未跳过的行。独立的单表 `UPDATE`、`UPDATE ONLY` 可同时读取前后的行。逐语句触发器在零行时也会运行，逐行触发器先于写入后的逐语句触发器执行。表中保存的计算列保持真实值，虚拟计算列在行集中为空，不影响直接查询或 `RETURNING`。[插入和更新测试](test-report.md#insert-update-trigger-change-sets-20261201)
 
+在受测的触发器函数中，写入普通表的 `INSERT … SELECT` 也按一批处理。归档表触发器读取的是自己的插入记录，外层删除触发器继续读取自己的删除记录。[嵌套写入测试](test-report.md#nested-insert-trigger-change-set-20261201)
+
 新增的普通表触发器行为不涵盖 `INSERT … ON CONFLICT DO UPDATE`、普通单表的 `UPDATE … FROM`、写入式 `WITH`、分区写入、约束触发器或声明多个触发事件。也未覆盖需要锁住混合真实表来源的查询或带连接的 `MERGE` 来源子查询。[删除示例](MANUAL.md#archive-deleted-orders) · [库存示例](MANUAL.md#record-stock-adjustments) · [删除和重启检查](test-report.md#trigger-change-sets-20261201)
 
 ## 2026-12-01 · 删除或改号时仍按原外键规则处理
