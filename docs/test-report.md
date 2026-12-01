@@ -3,6 +3,19 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="inherited-having-dec01"></a>
+## 2026-12-01 · 统计完订单后，再筛选地区和笔数
+
+在 `c06b000f` 版，六笔订单分散在总表和地区表，其中两笔没填门店。`ROLLUP(shop) HAVING shop IS NULL` 返回空门店组和总计两行，笔数分别是 2 和 6，与 PostgreSQL 18.6 相同。还核对了空表小计、`ONLY`、`OR` 混合门店与笔数、筛选时用到的隐藏总和，以及 `GROUPING` 对真实空值和小计的区分。[基础对照 SQL](../tests/compat/cases/inherited_group_having_keys.sql)
+
+两种扩展协议输入分别以文本和二进制传入门店筛选所需的阈值，结果同样以文本和二进制核对。筛选内部使用的 `FILTER` 也按相同的参数读取子表订单。[参数与客户端结果](../tests/typed_group_key_protocol_e2e_test.py)
+
+按表达式分组时，筛选可以使用该表达式。汇总值可以使用加法、`DISTINCT`、`FILTER` 或排序，即使这个汇总值没有出现在结果里。使用 `ROLLUP` 时，同一笔订单供多个小计使用，但测试中的序列函数只执行五次，与五笔输入相符。分组包含主键时也对照了直接筛选同一行的名称，小计省略主键时则返回 `42803`。[扩展 SQL 对照](../tests/compat/cases/inherited_having_aggregates.sql)
+
+两连接测试还核对了事务提交、保存点撤销和强制停止服务后恢复。冷启动回归用相同的查询检查了子表金额和门店小计。[冷启动回归](../tests/inherited_table_source_protocol_e2e_test.py)
+
+在 `HAVING` 里写子查询仍有差异。没有 `WHERE` 时，受测的两种 `CASE` 写法也会报错。带 `WHERE qty > 0` 的对照查询正常返回。[剩余用例](../tests/compat/known_gaps/inherited_group_having_nested.sql)
+
 <a id="inherited-groups-dec01"></a>
 ## 2026-12-01 · 按地区统计分散在多张表里的订单
 
@@ -12,7 +25,7 @@
 
 另用 768 笔订单按门店和折扣分别分组，在允许使用 0、2、4 个并行工作线程的三种设置下核对了计数、总和及按笔数筛选的结果。优化构建还通过了查询绑定和六组分组相关的 C++ 测试。[查询耗时](performance-report-2026-10-30.md#inherited-group-cost)
 
-仍有两处差异。对普通继承表直接用 `HAVING shop='a'`、`HAVING shop IS NULL` 或把地区条件与计数用 `OR` 连起来，结果可能漏算或多算。有六笔订单、两笔未填门店时，PostgreSQL 在 `ROLLUP(shop) HAVING shop IS NULL` 下返回两行，笔数分别是 2 和 6，本库却返回三行。单独使用 `GROUPING` 而没有分组，或把它写进 `WHERE`，返回的错误也可能与 PostgreSQL 不同。[分组后筛选的复现](../tests/compat/known_gaps/inherited_group_having_keys.sql) · [错误位置的复现](../tests/compat/known_gaps/grouping_placement.sql)
+这个版本的分组后筛选和错误位置仍有差异。后续版本修复了常见的 `HAVING` 筛选。[分组后筛选测试](#inherited-having-dec01) · [错误位置的复现](../tests/compat/known_gaps/grouping_placement.sql)
 
 <a id="inherited-generation-dec01"></a>
 ## 2026-12-01 · 从哪张表查询订单金额

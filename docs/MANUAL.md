@@ -1559,7 +1559,16 @@ INSERT INTO group_port VALUES (4,2),(5,NULL);
 SELECT region, count(*) FROM group_sales GROUP BY region ORDER BY region NULLS LAST;
 ```
 
-只统计直接写入总表的订单时，把 `FROM group_sales` 换成 `FROM ONLY group_sales`，结果只有地区 1 的一笔。需要先选定地区再计数时，可以在 `GROUP BY` 前写 `WHERE region = 1`。当前版本把地区条件写进 `HAVING` 仍可能漏算。[分组测试](test-report.md#inherited-groups-dec01)
+只统计直接写入总表的订单时，把 `FROM group_sales` 换成 `FROM ONLY group_sales`，结果只有地区 1 的一笔。需要先选定地区再计数时，可以在 `GROUP BY` 前写 `WHERE region = 1`。如果要保留地区 1，以及其他至少有两笔订单的地区，可以在分组后使用 `HAVING`。
+
+```sql
+SELECT region, count(*) FROM group_sales
+GROUP BY region
+HAVING region = 1 OR count(*) >= 2
+ORDER BY region NULLS LAST;
+```
+
+这里返回地区 1 和地区 2，各两笔。分组时未填地区的订单会单独成组，判断它可以用 `HAVING region IS NULL`。分组后筛选里的子查询和部分带 `CASE` 的写法仍有差异。[分组后筛选测试](test-report.md#inherited-having-dec01)
 
 <a id="zero-column-writes"></a>
 #### 没有列的表怎样写入数据

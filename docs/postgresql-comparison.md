@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 汇总后的结果怎样筛选
+
+PostgreSQL 在准备好一个分组的汇总结果后检查 `HAVING`，再返回该组。SQLite 和 DuckDB 的文档同样把这个筛选放在分组后。本库在对普通继承表执行分组时，把分组键和汇总值作为带类型的值交给筛选表达式。比如 `HAVING shop IS NULL` 可以选中真实空门店组，也能选中把门店留空的小计或总计。[PostgreSQL 18.6 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c#L1305-L1317) · [SQLite 查询步骤](https://www.sqlite.org/lang_select.html#resultset) · [DuckDB HAVING](https://duckdb.org/docs/2.0/sql/query_syntax/having) · [实际对照](test-report.md#inherited-having-dec01)
+
 ## 2026-12-01 · 总表和地区表怎样一起分组统计
 
 在 PostgreSQL 18.6 实际运行 `EXPLAIN (COSTS OFF) SELECT zone,sum(qty) FROM deliveries GROUP BY zone`，计划先扫描总表和地区表，用 `Append` 汇集记录，再用一个 `HashAggregate` 按地区求和。同一地区分别在两张表有订单，结果中仍只有一行。写 `FROM ONLY deliveries` 时只统计总表本身。[PostgreSQL 表继承](https://www.postgresql.org/docs/18/ddl-inherit.html) · [PostgreSQL 分组与筛选](https://www.postgresql.org/docs/18/queries-table-expressions.html#QUERIES-GROUP)

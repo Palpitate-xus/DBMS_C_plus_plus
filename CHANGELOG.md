@@ -3,7 +3,7 @@
 <details>
 <summary>按地区统计订单时，会一起算上子表里的订单</summary>
 
-总表、地区表和下属门店一共存了五笔订单。按地区统计，两个地区各有两笔，没填地区的一笔单独成组。同一张表属于两个地区时，每笔订单只算一次。
+总表、地区表和下属门店一共存了五笔订单。按地区统计，两个地区各有两笔，没填地区的一笔单独成组。同一张表属于两个地区时，每笔订单只算一次。汇总后还可以用 `HAVING` 筛选地区或笔数。
 
 2026-12-01 · [查询示例](docs/MANUAL.md#group-inherited-orders) · [测试结果](docs/test-report.md#inherited-groups-dec01) · [查询耗时](docs/performance-report-2026-10-30.md#inherited-group-cost)
 

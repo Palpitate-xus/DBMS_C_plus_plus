@@ -1,9 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-12-01 · 从总表按地区统计，再用 HAVING 筛选
+
+对普通继承表分组后，可以按地区、笔数或总额过滤。已经与 PostgreSQL 18.6 核对真实空值、分组小计、只有筛选才用到的汇总值，以及文本和二进制参数。带子查询和部分带 `CASE` 的筛选仍有差异，`CAT-12` 和 `QRY-07` 继续列为部分支持。[测试与限制](test-report.md#inherited-having-dec01)
+
 ## 2026-12-01 · 总表按地区统计时合并子表订单
 
-`9c0c2842` 可从同一个总表统计多层地区表的订单。同一张表继承多个父表时，每笔订单只参与一次分组。普通列、计算列、只查总表、小计及保存点撤销已与 PostgreSQL 18.6 核对。`HAVING` 直接按地区筛选仍有差异，`CAT-12` 和 `QRY-07` 继续列为部分支持。[查询示例](MANUAL.md#group-inherited-orders) · [测试结果与限制](test-report.md#inherited-groups-dec01)
+`9c0c2842` 可从同一个总表统计多层地区表的订单。同一张表继承多个父表时，每笔订单只参与一次分组。普通列、计算列、只查总表、小计及保存点撤销已与 PostgreSQL 18.6 核对。该版本用 `HAVING` 直接按地区筛选时仍有差异，`CAT-12` 和 `QRY-07` 继续列为部分支持。[查询示例](MANUAL.md#group-inherited-orders) · [测试结果与限制](test-report.md#inherited-groups-dec01)
 
 ## 2026-12-01 · 普通父子表的生成列
 
