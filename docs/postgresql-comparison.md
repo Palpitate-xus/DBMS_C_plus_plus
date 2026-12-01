@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 分组小计怎样参与排序
+
+PostgreSQL 把排序表达式绑定到实际引用的列，再查找能否直接复用结果里的表达式。如果没找到，它可以加一个排序专用的值而不把它返回给客户端。SQLite 同样区分列号、输出别名和一般排序表达式，不过升序默认把空值放在前面。DuckDB 和 PostgreSQL 都能用小计标记区分真正的空值和被小计省略的地区。[PostgreSQL 18.6 排序绑定](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/parser/parse_clause.c#L2017-L2075) · [SQLite 排序规则](https://www.sqlite.org/lang_select.html#the_order_by_clause) · [DuckDB 小计标记](https://duckdb.org/docs/current/sql/query_syntax/grouping_sets)
+
+本库对受测继承分组复用已选中的小计标记，或者在需要时仅为排序产生它。分页时，排序最多保留跳过的组加上需要返回的组，但仍处理全部输入，以免漏掉应排进当前页的行。PostgreSQL 也可以用限制行数来缩小排序需要保留的结果。当前优化只限制分组后的排序，分组本身和无行数限制的排序不受这个上限约束。[PostgreSQL 18.6 限量排序](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/sort/tuplesort.c#L773-L807) · [本库的测试](test-report.md#inherited-rollup-order-dec01) · [性能对照](performance-report-2026-10-30.md#inherited-rollup-page-cost)
+
 ## 2026-12-01 · 每组从哪里读取自己的门槛
 
 PostgreSQL 先检查子查询能否从外层分组读取相应的列。单值子查询没找到记录时返回空值，找到两条或更多时返回 `21000`。对不依赖外层分组的单值子查询，PostgreSQL 可以计算一次并保存结果。SQLite 也在需要时重新运行相关子查询，不过单值形式找到多行时采用第一行。DuckDB 可以把相关子查询改写成连接与汇总，不必为每一组单独查一次。[PostgreSQL 外层分组列检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c#L1459-L1488) · [PostgreSQL 单值子查询](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSubplan.c#L229-L279) · [PostgreSQL 子查询规划](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/subselect.c#L353-L405) · [SQLite 子查询](https://www.sqlite.org/lang_expr.html#correlated_subqueries) · [DuckDB 相关子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)

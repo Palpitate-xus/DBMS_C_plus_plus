@@ -1589,6 +1589,19 @@ ORDER BY s.region;
 
 结果只留下地区 1 的两笔。未填写地区的订单找不到门槛，结果也不保留那一组。如果一个地区找到多条门槛，单值子查询会报错。该查询可直接运行，带这类子查询的继承分组暂不能用 `EXPLAIN` 检查。[子查询测试](test-report.md#inherited-having-subqueries-dec01)
 
+<a id="inherited-order-rollups"></a>
+#### 把总计放在地区统计后面
+
+用同一张订单总表统计地区和总计。地区没填的一笔订单和最后五笔的总计，地区列都为空。用 `GROUPING` 排序时，两行会放在正确的位置。
+
+```sql
+SELECT s.region, count(*) FROM group_sales AS s
+GROUP BY ROLLUP(s.region)
+ORDER BY GROUPING(s.region), s.region NULLS LAST;
+```
+
+结果依次是地区 1 的两笔、地区 2 的两笔、未填地区的一笔，以及总计五笔。这里不必把 `GROUPING(s.region)` 写进结果。想在列表中标出总计，可以加一列 `GROUPING(s.region) AS is_total`，总计这一行是 1，其他行是 0。末尾加 `LIMIT 2 OFFSET 2` 会跳过两个已填写的地区，只返回未填地区和总计。[排序和分页测试](test-report.md#inherited-rollup-order-dec01)
+
 <a id="explain-inherited-groups"></a>
 #### 查看按地区统计时用了哪些表
 

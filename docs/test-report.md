@@ -2,6 +2,19 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="inherited-rollup-order-dec01"></a>
+## 2026-12-01 · 先列各地区的订单，再列总计
+
+旧版写 `ORDER BY GROUPING(o.zone), o.zone NULLS LAST` 时，把地区为空的一组放在了地区 1 前面，`EXPLAIN` 也拒绝了这条查询。`830c7cce` 按实际引用的列匹配表达式，地区组、真实空值组和总计按指定顺序返回。未将 `GROUPING` 选入结果时也能排序。测试对照了 PostgreSQL 18.6 的反向排序、显式空值位置、两列小计、引号列名、与源列同名的输出别名、空输入和分页。非法分组参数仍报错，`DISTINCT` 不允许用未选入结果的小计标记排序。[SQL 对照](../tests/compat/cases/inherited_grouping_qualified_order.sql)
+
+用 `LIMIT 2 OFFSET 1` 时，JSON 执行计划显示分组步骤产生四组，排序向分页步骤交付三组，最后返回两组。即使只取一行，汇总过程中遇到除零仍然报错。文本和二进制客户端在执行前收到的小计标记类型都是 4 字节整数，实际返回的值也与类型一致。不显示小计标记时，客户端只收到选中的列。[计划测试](../tests/explain_json_analyze_protocol_e2e_test.py) · [客户端测试](../tests/typed_group_key_protocol_e2e_test.py)
+
+用两条连接验证了可重复读保留原来的页、读已提交能看见另一连接刚添加的地区，以及撤销到保存点后回到原来的结果。强制停止服务再启动，未提交的地区没有出现，已提交的仍能查询。冷启动也核对了用虚拟金额分组的页。独立的排序测试用 8,192 条分组结果检查了并列值、真实空值、重复打开和读取末尾时的错误。[冷启动测试](../tests/inherited_table_source_protocol_e2e_test.py) · [排序单元测试](../tests/grouped_row_sort_test.cpp) · [性能对照](performance-report-2026-10-30.md#inherited-rollup-page-cost)
+
+单独检查了普通表的排序。已有的排序仍按会话的 `work_mem` 设置使用内存或临时文件，普通排序、带类型的排序和会话设置分别通过 47、117 和 470 项协议检查。本轮新增的分组排序不使用这套临时文件机制。[普通排序测试](../tests/sort_spill_protocol_e2e_test.py) · [带类型的排序测试](../tests/typed_sort_spill_protocol_e2e_test.py)
+
+这轮还不能按任意未显示的汇总值或汇总表达式排序。继承分组带子查询时可直接执行，但带子查询的 `EXPLAIN` 仍未支持。[未支持的汇总排序复现](../tests/compat/known_gaps/inherited_order_hidden_aggregate.sql)
+
 <a id="inherited-having-subqueries-dec01"></a>
 ## 2026-12-01 · 按各地区自己的门槛筛选订单统计
 
@@ -11,7 +24,7 @@
 
 两连接测试中，可重复读一直使用旧门槛，读已提交可以看到另一连接刚保存的门槛，回到保存点后又能读到原门槛。强制终止服务后，未提交的门槛修改不生效，已提交的修改继续生效。冷启动协议用例还检查了以虚拟金额分组后读取门槛，同时核对返回值、列名和类型。最终优化构建通过了 13 组 `HAVING` 对照、继承与分组协议测试，相关的六组 C++ 测试也独立通过。[冷启动协议回归](../tests/inherited_table_source_protocol_e2e_test.py) · [查询耗时](performance-report-2026-10-30.md#inherited-having-subquery-cost)
 
-这轮支持的是直接执行的查询，带子查询的继承分组仍不能用 `EXPLAIN` 检查。另一个已有差异与子查询无关。在小计查询里直接写 `ORDER BY grouping(o.zone), o.zone NULLS LAST` 时，本库可能先显示空地区，改用输出别名排序可得到受测查询的正确顺序。[排序差异的复现](../tests/compat/known_gaps/inherited_grouping_qualified_order.sql)
+该版本支持的是直接执行的查询，带子查询的继承分组仍不能用 `EXPLAIN` 检查。当时直接按带表别名的小计标记排序还有差异，后续已修复并纳入回归。[排序测试](#inherited-rollup-order-dec01)
 
 更广的协议测试中，旧版和新版都在扩展协议下先返回布尔列的描述，再报告 `SELECT 1 IN (SELECT 1/0)` 的除零错误。PostgreSQL 18.6 在发送列描述前就返回相同的 `22012`。这项差异与继承分组无关，仍未修复。[协议测试](../tests/quantified_query_demand_protocol_e2e_test.py)
 
