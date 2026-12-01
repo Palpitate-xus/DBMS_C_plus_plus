@@ -22,7 +22,7 @@
         "tests/publication_tables_protocol_e2e_test.py",
         "tests/relation_lock_modes_protocol_e2e_test.py",
         "tests/compat/cases/publication_membership_savepoint.sql",
-        "tests/compat/known_gaps/publication_inherited_members.sql"
+        "tests/compat/cases/publication_inherited_members.sql"
       ],
       "verification": [
         "c7ac0957 exposes typed publication members, including savepoint and prepared decisions, and checked logical output across old-format upgrades, rename, drop and name reuse.",

@@ -39,6 +39,32 @@ def check_qualified_publication(client, runner, sock):
     check('DROP PUBLICATION shipping', 'DROP PUBLICATION')
 
 
+def check_inherited_publication(client, runner, sock):
+    check = partial(check_query, client, runner, sock)
+    check("CREATE TABLE orders(id int PRIMARY KEY)", "CREATE TABLE")
+    check("CREATE TABLE east_orders(PRIMARY KEY(id)) INHERITS(orders)", "CREATE TABLE")
+    check("CREATE TABLE west_orders(PRIMARY KEY(id)) INHERITS(orders)", "CREATE TABLE")
+    check("CREATE TABLE daily_orders(PRIMARY KEY(id)) INHERITS(east_orders, west_orders)",
+          "CREATE TABLE")
+    check("CREATE PUBLICATION orders_feed FOR TABLE orders", "CREATE PUBLICATION")
+    check("CREATE TABLE late_orders(PRIMARY KEY(id)) INHERITS(orders)", "CREATE TABLE")
+    check("CREATE REPLICATION SLOT orders_slot LOGICAL dbms_test_decoding", "SELECT 1",
+          [("orders_slot", "0")])
+    tables = ["orders", "east_orders", "west_orders", "daily_orders", "late_orders"]
+    for value, table in enumerate(tables, 1):
+        check(f"INSERT INTO {table} VALUES({value})", "INSERT 0 1")
+
+    rows, state, error, _, tag = runner.decode_wire_result(
+        client.simple_query(sock, "SHOW LOGICAL CHANGES FOR SLOT orders_slot"))
+    assert (state, tag) == (None, "SELECT 4"), (rows, error, tag)
+    for value, (table, (change,)) in enumerate(zip(tables[:4], rows, strict=True), 1):
+        payload = change.split(" (xid ", 1)[0]
+        assert payload == f'table {table}: INSERT: DBMS_TUPLE_V1:[["int","{value}"]]', change
+    check("DROP REPLICATION SLOT orders_slot", "DROP REPLICATION")
+    check("DROP PUBLICATION orders_feed", "DROP PUBLICATION")
+    check("DROP TABLE orders CASCADE", "DROP TABLE")
+
+
 def check_publication_storage_names(client, runner, server):
     check = partial(check_query, client, runner, server["sock"])
     check('CREATE TABLE cargo(id int)', 'CREATE TABLE')
@@ -228,6 +254,7 @@ def main():
         query("DROP PUBLICATION tuple_wire_pub")
         query("DROP TABLE tuple_wire")
         query("DROP TABLE tuple_generated")
+        check_inherited_publication(client, runner, server["sock"])
         check_qualified_publication(client, runner, server["sock"])
         check_publication_storage_names(client, runner, server)
         check_concurrent_publication(client, runner, server)

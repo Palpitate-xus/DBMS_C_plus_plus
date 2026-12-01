@@ -154,6 +154,75 @@ def check_column_names(client, server_socket):
           "SELECT 1", [("orders",)])
 
 
+def check_inherited_member_recovery(client, server):
+    query = ("SELECT schemaname,tablename FROM pg_catalog.pg_publication_tables "
+             "WHERE pubname='weekly_feed' ORDER BY schemaname,tablename")
+    parent = [("public", "weekly_orders")]
+    children = [("east", "orders.v2"), ("public", "daily_orders"), ("public", "west_orders")]
+    all_tables = sorted(parent + children)
+    edit = partial(check_query, client, runner, server["sock"])
+    edit("CREATE TABLE weekly_orders(id int)", "CREATE TABLE")
+    edit('CREATE TABLE east."orders.v2"() INHERITS(weekly_orders)', "CREATE TABLE")
+    edit("CREATE TABLE west_orders() INHERITS(weekly_orders)", "CREATE TABLE")
+    edit('CREATE TABLE daily_orders() INHERITS(east."orders.v2",west_orders)', "CREATE TABLE")
+    edit("CREATE PUBLICATION weekly_feed FOR TABLE ONLY (public.weekly_orders)", "CREATE PUBLICATION")
+    def check_child_lock(check):
+        check("SET lock_timeout='150ms'", "SET")
+        check("BEGIN", "BEGIN", ready=b"T")
+        check("LOCK TABLE ONLY daily_orders IN ROW EXCLUSIVE MODE", "LOCK TABLE", ready=b"T")
+        check("LOCK TABLE ONLY daily_orders IN SHARE UPDATE EXCLUSIVE MODE", state="55P03", ready=b"E")
+        check("ROLLBACK", "ROLLBACK")
+
+    for decision in ("ROLLBACK", "COMMIT"):
+        with socket.create_connection(("127.0.0.1", server["port"]), timeout=10) as peer:
+            client.startup(peer, "alice", "info")
+            observe = partial(check_query, client, runner, peer)
+            edit("BEGIN", "BEGIN", ready=b"T")
+            edit("ALTER PUBLICATION weekly_feed SET TABLE ONLY weekly_orders, "
+                 "weekly_orders *, ONLY west_orders", "ALTER PUBLICATION", ready=b"T")
+            edit(query, "SELECT 4", all_tables, ready=b"T")
+            observe(query, "SELECT 1", parent)
+            edit("SAVEPOINT keep_all", "SAVEPOINT", ready=b"T")
+            edit('ALTER PUBLICATION weekly_feed DROP TABLE east."orders.v2"', "ALTER PUBLICATION",
+                 ready=b"T")
+            edit(query, "SELECT 2", [*parent, ("public", "west_orders")], ready=b"T")
+            edit("ROLLBACK TO keep_all", "ROLLBACK", ready=b"T")
+            edit(query, "SELECT 4", all_tables, ready=b"T")
+            edit("PREPARE TRANSACTION 'weekly_edit'", "PREPARE TRANSACTION")
+            observe(query, "SELECT 1", parent)
+            check_child_lock(observe)
+
+        runner.restart_ours_after_crash(server, client)
+        edit = partial(check_query, client, runner, server["sock"])
+        edit(query, "SELECT 1", parent)
+        check_child_lock(edit)
+        edit(f"{decision} PREPARED 'weekly_edit'", f"{decision} PREPARED")
+        expected = all_tables if decision == "COMMIT" else parent
+        edit(query, f"SELECT {len(expected)}", expected)
+
+    edit("CREATE TABLE later_orders() INHERITS(weekly_orders)", "CREATE TABLE")
+    edit("ALTER PUBLICATION weekly_feed DROP TABLE weekly_orders", state="42704")
+    edit("ALTER PUBLICATION weekly_feed ADD TABLE ONLY west_orders", state="42710")
+    edit(query, "SELECT 4", all_tables)
+    edit("ALTER PUBLICATION weekly_feed ADD TABLE ONLY later_orders", "ALTER PUBLICATION")
+    expected = sorted([*all_tables, ("public", "later_orders")])
+    edit(query, "SELECT 5", expected)
+
+    data = Path(server["dir"], "info")
+    publication = data / "weekly_feed.publication"
+    stored = publication.read_bytes()
+    graph = data / ".inherits"
+    original = graph.read_bytes()
+    for extra in (original.splitlines()[0], b"weekly_orders|missing_orders"):
+        try:
+            graph.write_bytes(original + b"\n" + extra + b"\n")
+            edit("ALTER PUBLICATION weekly_feed SET TABLE weekly_orders", state="XX001")
+            assert publication.read_bytes() == stored
+        finally:
+            graph.write_bytes(original)
+        edit(query, "SELECT 5", expected)
+
+
 def check_prepared_recovery(client, server):
     q = partial(check_query, client, runner, server["sock"])
     q("CREATE TABLE outgoing(id int)", "CREATE TABLE")
@@ -204,6 +273,7 @@ def main():
             check_query(client, runner, server["sock"], "RESET search_path", "RESET")
             check_membership_transactions(client, runner, server["sock"], peer)
             check_membership_snapshots(client, runner, server["sock"], peer)
+        check_inherited_member_recovery(client, server)
         check_prepared_recovery(client, server)
     finally:
         runner.stop_ours(server)

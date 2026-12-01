@@ -1,4 +1,5 @@
 #include "parser.h"
+#include "parser/RelationTarget.h"
 #include "parser/BetweenSyntax.h"
 #include "parser/ViewOptions.h"
 #include "catalog/catalog.h"
@@ -6759,6 +6760,22 @@ ParseResult SQLParser::parseAlter(const std::string& sql) {
     return r;
 }
 
+bool parseRelationTarget(const std::vector<std::string>& tokens, size_t& pos,
+                         std::string& name, bool& only) {
+    only = pos < tokens.size() && SQLParser::toLower(tokens[pos]) == "only";
+    if (only) ++pos;
+    const bool parenthesized = only && pos < tokens.size() && tokens[pos] == "(";
+    if (parenthesized) ++pos;
+    if (pos >= tokens.size() || !fromAliasIdentifier(tokens[pos]) ||
+        !parseQualifiedIdentifier(tokens, pos, name, true, true)) return false;
+    if (parenthesized) {
+        if (pos >= tokens.size() || tokens[pos] != ")") return false;
+        ++pos;
+    }
+    if (!only && pos < tokens.size() && tokens[pos] == "*") ++pos;
+    return true;
+}
+
 ParseResult SQLParser::parseTruncate(const std::string& sql) {
     ParseResult r;
     const auto tokens = tokenize(sql);
@@ -6771,24 +6788,12 @@ ParseResult SQLParser::parseTruncate(const std::string& sql) {
     size_t pos = 1;
     if (match(tokens, pos, "table")) ++pos;
     for (;;) {
-        const bool only = match(tokens, pos, "only");
-        if (only) ++pos;
-        const bool parenthesized = only && match(tokens, pos, "(");
-        if (parenthesized) ++pos;
+        bool only;
         std::string name;
-        if (pos >= tokens.size() || !fromAliasIdentifier(tokens[pos]) ||
-            !parseQualifiedIdentifier(tokens, pos, name, true, true)) {
+        if (!parseRelationTarget(tokens, pos, name, only)) {
             r.error = "TRUNCATE requires a table name";
             return r;
         }
-        if (parenthesized) {
-            if (!match(tokens, pos, ")")) {
-                r.error = "expected ')' after TRUNCATE table name";
-                return r;
-            }
-            ++pos;
-        }
-        if (!only && match(tokens, pos, "*")) ++pos;
         stmt->targets.push_back({std::move(name), only});
         if (!match(tokens, pos, ",")) break;
         ++pos;

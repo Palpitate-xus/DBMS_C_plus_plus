@@ -1,3 +1,5 @@
+#include "commands/InheritedRelationNames.h"
+#include "parser/RelationTarget.h"
 #include "catalog/pg_owned_catalog_query.h"
 #include "catalog/RelationSearchPath.h"
 #include "parser/BetweenSyntax.h"
@@ -18578,28 +18580,34 @@ private:
     bool retain_ = false;
 };
 
-static vector<string> resolvePublicationTables(Session& session, const vector<string>& names,
+struct PublicationTableTarget {
+    string name;
+    bool only = false;
+};
+
+static vector<string> resolvePublicationTables(Session& session, const vector<PublicationTableTarget>& targets,
                                                bool checkEligibility, std::map<string, uint32_t>& identities) {
     vector<string> tables;
-    if (names.empty()) return tables;
-    tables.reserve(names.size());
-    const auto& catalog = g_engine.catalogService().get(session.currentDB);
+    if (targets.empty()) return tables;
+    tables.reserve(targets.size());
+    const auto catalog = g_engine.catalogService().acquire(session.currentDB);
     const auto searchPath = dbms::effectiveRelationSearchPath(&session);
     std::unordered_set<string> seen;
-    for (const auto& spelling : names) {
+    vector<string> roots;
+    const auto resolve = [&](const string& spelling, bool includeChildren) {
         dbms::CatalogManager::QualifiedName name;
         if (!dbms::CatalogManager::parseQualifiedName(spelling, name, true) || name.name.empty())
             throw dbms::DbError("42601", "invalid publication table name: " + spelling);
         if (name.schema == "pg_temp") name.schema = sessionTempSchemaName(session);
-        if (!name.schema.empty() && !catalog.getNamespaceByName(name.schema))
+        if (!name.schema.empty() && !catalog->getNamespaceByName(name.schema))
             throw dbms::DbError("3F000", "schema \"" + name.schema + "\" does not exist");
         const auto path = name.schema.empty() ? searchPath : vector<string>{name.schema};
-        const auto relation = catalog.resolveRelationSnapshot(
+        const auto relation = catalog->resolveRelationSnapshot(
             dbms::SQLParser::quoteIdentifier(name.name), path);
         if (!relation) throw dbms::DbError("42P01", "relation \"" + spelling + "\" does not exist");
         if (relation->relkind == 'i' || relation->relkind == 'I')
             throw dbms::DbError("42809", "cannot open relation \"" + spelling + "\"");
-        const auto space = catalog.getNamespace(relation->relnamespace);
+        const auto space = catalog->getNamespace(relation->relnamespace);
         if (!space) throw dbms::DbError("XX001", "publication relation has no namespace");
         const bool ordinary = relation->relkind == 'r' || relation->relkind == 'p';
         if (checkEligibility && (!ordinary || relation->relpersistence != 'p' || space->nspname == "pg_catalog"))
@@ -18613,7 +18621,7 @@ static vector<string> resolvePublicationTables(Session& session, const vector<st
             // A separately registered public__orders belongs to a different relation.
             if (!stored && space->nspname == "public") {
                 const string legacy = "public__" + name.name;
-                if (!catalog.getClassByName(legacy, space->oid)) {
+                if (!catalog->getClassByName(legacy, space->oid)) {
                     physical = legacy;
                     stored = g_engine.readPersistedSchemaForCatalog(session.currentDB, physical);
                 }
@@ -18628,11 +18636,15 @@ static vector<string> resolvePublicationTables(Session& session, const vector<st
             if (ordinary && !g_engine.tableExists(session.currentDB, physical))
                 throw dbms::DbError("42P01", "relation \"" + spelling + "\" does not exist");
         }
+        if (includeChildren && ordinary) roots.push_back(physical);
         if (seen.insert(physical).second) {
             identities[physical] = relation->oid;
             tables.push_back(std::move(physical));
         }
-    }
+    };
+    for (const auto& target : targets) resolve(target.name, !target.only);
+    for (const auto& descendant : dbms::additionalInheritedRelationNames(session, roots, seen))
+        resolve(descendant, false);
     return tables;
 }
 
@@ -18641,12 +18653,29 @@ static vector<string> resolvePublicationTables(Session& session, const vector<st
 static vector<string> lockPublicationTables(Session& session, PublicationEditLocks& locks,
         const vector<string>& names, bool checkEligibility, std::map<string, uint32_t>& identities,
         const vector<string>& previous = {}) {
-    auto resolved = resolvePublicationTables(session, names, checkEligibility, identities);
+    vector<PublicationTableTarget> targets;
+    targets.reserve(names.size());
+    for (const auto& item : names) {
+        const auto tokens = dbms::SQLParser::tokenize(item);
+        size_t pos = 0;
+        PublicationTableTarget target;
+        if (!dbms::parseRelationTarget(tokens, pos, target.name, target.only))
+            throw dbms::DbError("42601", "invalid publication table name: " + item);
+        if (pos < tokens.size()) {
+            if (tokens[pos] == "(")
+                throw dbms::DbError("0A000", "feature not supported: publication column lists");
+            if (dbms::SQLParser::toLower(tokens[pos]) == "where")
+                throw dbms::DbError("0A000", "feature not supported: publication row filters");
+            throw dbms::DbError("42601", "unexpected token after publication table name: " + tokens[pos]);
+        }
+        targets.push_back(std::move(target));
+    }
+    auto resolved = resolvePublicationTables(session, targets, checkEligibility, identities);
     auto members = resolved;
     members.insert(members.end(), previous.begin(), previous.end());
     locks.acquireMembers(std::move(members));
     std::map<string, uint32_t> lockedIdentities;
-    if (resolvePublicationTables(session, names, checkEligibility, lockedIdentities) != resolved ||
+    if (resolvePublicationTables(session, targets, checkEligibility, lockedIdentities) != resolved ||
         lockedIdentities != identities)
         throw dbms::DbError("40001", "publication table changed while waiting for a lock");
     return resolved;
@@ -18697,30 +18726,6 @@ static bool handleCreatePublication(const string& sql, Session& s) {
             if (table.empty()) {
                 cout << "ERROR: syntax error: FOR TABLE has an empty table name"
                      << endl;
-                return true;
-            }
-            if (findTopLevelKeyword(table, "where") != string::npos) {
-                cout << dbms::featureNotSupportedError(
-                    "publication row filters") << endl;
-                return true;
-            }
-            bool quoted = false;
-            bool hasColumnList = false;
-            for (size_t i = 0; i < table.size(); ++i) {
-                if (table[i] == '"') {
-                    if (quoted && i + 1 < table.size() && table[i + 1] == '"') {
-                        ++i;
-                    } else {
-                        quoted = !quoted;
-                    }
-                } else if (!quoted && table[i] == '(') {
-                    hasColumnList = true;
-                    break;
-                }
-            }
-            if (hasColumnList) {
-                cout << dbms::featureNotSupportedError(
-                    "publication column lists") << endl;
                 return true;
             }
             pub.tables.push_back(table);
@@ -18953,9 +18958,7 @@ static bool handleAlterPublication(const string& sql, Session& s) {
             publication->tables.begin(), publication->tables.end(), table);
         if (operation == MembershipAction::Drop) {
             if (member == publication->tables.end()) {
-                cout << "ERROR: table " << table
-                     << " is not part of publication " << name << endl;
-                return true;
+                throw dbms::DbError("42704", "relation \"" + table + "\" is not part of the publication");
             }
             publication->tableOids.erase(table);
             publication->tables.erase(member);
@@ -18963,9 +18966,7 @@ static bool handleAlterPublication(const string& sql, Session& s) {
             publication->tables.push_back(table);
             publication->tableOids[table] = identities.at(table);
         } else if (operation == MembershipAction::Add) {
-            cout << "ERROR: table " << table
-                 << " is already part of publication " << name << endl;
-            return true;
+            throw dbms::DbError("42710", "relation \"" + table + "\" is already member of publication \"" + name + "\"");
         }
     }
     string error;

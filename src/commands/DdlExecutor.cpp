@@ -1,3 +1,4 @@
+#include "commands/InheritedRelationNames.h"
 #include "commands/DomainCheck.h"
 #include "catalog/SystemAttributeDeclaration.h"
 #include "catalog/declared_type.h"
@@ -9447,7 +9448,7 @@ struct DropTableTarget {
 
 // A graph entry names storage. Resolve implicit descendants independently of
 // search_path, including quoted catalog names and pre-upgrade public storage.
-static std::string inheritedDropName(Session& session, const std::string& physical) {
+static std::string qualifiedInheritedName(Session& session, const std::string& physical) {
     for (const auto& name : session.tempTables)
         if (tempTablePrefix(session, name) == physical)
             return "pg_temp." + quoteSqlIdentifierPart(name);
@@ -9476,6 +9477,28 @@ static std::string inheritedDropName(Session& session, const std::string& physic
     throw DbError("XX001", "cannot resolve inherited table storage: " + physical);
 }
 
+std::vector<std::string> additionalInheritedRelationNames(
+    Session& session, const std::vector<std::string>& roots,
+    const std::unordered_set<std::string>& resolved) {
+    if (roots.empty()) return {};
+    const auto graph = inheritance_graph::read(g_engine.dbPath(session.currentDB) / ".inherits");
+    InheritanceTraversal traversal(graph);
+    std::set<std::string> descendants;
+    for (const auto& root : roots) traversal.includeDescendants(root, descendants);
+    std::vector<std::string> result;
+    result.reserve(descendants.size());
+    for (const auto& name : descendants) {
+        if (resolved.count(name)) continue;
+        // All non-public and temporary storage names contain "__". The caller
+        // binds the qualified name and checks the catalog identity under lock.
+        if (name.find("__") == std::string::npos && g_engine.tableExists(session.currentDB, name))
+            result.push_back("public." + quoteSqlIdentifierPart(name));
+        else
+            result.push_back(qualifiedInheritedName(session, name));
+    }
+    return result;
+}
+
 static void orderInheritedDrops(Session& session, bool cascade, std::vector<DropTableTarget>& targets,
                                std::set<std::string>& planned) {
     const auto graph = inheritance_graph::read(g_engine.dbPath(session.currentDB) / ".inherits");
@@ -9489,7 +9512,7 @@ static void orderInheritedDrops(Session& session, bool cascade, std::vector<Drop
             if (planned.count(physical)) continue;
             if (!g_engine.tableExists(session.currentDB, physical))
                 throw DbError("XX001", "inherited table storage is missing: " + physical);
-            targets.push_back({inheritedDropName(session, physical), physical, true});
+            targets.push_back({qualifiedInheritedName(session, physical), physical, true});
         }
         planned.insert(expanded.begin(), expanded.end());
     }
