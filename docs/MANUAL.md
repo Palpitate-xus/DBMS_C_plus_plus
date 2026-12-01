@@ -2212,6 +2212,8 @@ DELETE FROM users USING orders WHERE users.ID = orders.user_id;
 DELETE FROM users WHERE ACTIVE = FALSE RETURNING ID;
 ```
 
+普通表一次删除同一数据页的多条记录时，可以把该页的改动合成一条恢复日志。返回的行、撤销和提交后的恢复规则不变。带逐行删除触发器的表仍走原有路径。[故障和重启测试](test-report.md#heap-delete-page-batch-20261201)
+
 ### 删除分区表中的记录
 
 已有范围、列表或哈希分区的普通持久表可以执行单表 `DELETE`。例如，若 `events` 已建好分区，可以删除编号为 7 的记录，并显示删掉的列值。

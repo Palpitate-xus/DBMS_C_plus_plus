@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 批量删除怎样记录改动
+
+PostgreSQL 18.6 的删除日志记录包含行在页内的位置，按条件也会记录用于复制的旧键或页图像。SQLite 的日志按被改动的页记录，事务提交由带提交标记的帧确定。DuckDB 为批量删除组织行版本。本库仍使用原有页图像格式。在没有逐行删除触发器的受测普通表中，同一条语句改一页上的多行时，只写一次这一页改动后的内容，撤销仍按原来的行记录完成。[PostgreSQL 18.6 删除源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/access/heap/heapam.c#L2942-L2997) · [SQLite 日志格式](https://www.sqlite.org/fileformat.html#walformat) · [DuckDB 批量改动](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions) · [本库验证](test-report.md#heap-delete-page-batch-20261201)
+
 ## 2026-12-01 · 从总表更新或删除子表数据
 
 PostgreSQL 的普通继承表默认包含子表，`ONLY` 限定到指定的表。SQLite 与 DuckDB 不使用这套 PostgreSQL 表继承语法。本库收集所有后代并逐表锁定，确认关系和列没有变化后才开始写入。返回行按总表的列组合，任何一张目标表发生错误都会撤销同一条命令的改动。[PostgreSQL 继承规则](https://www.postgresql.org/docs/18/ddl-inherit.html) · [实测结果](test-report.md#inherited-table-writes-20261201)

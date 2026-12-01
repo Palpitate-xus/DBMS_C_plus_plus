@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-01 · 内存不够时，也能对分组统计结果排序
+
+例如，把订单总表和各地区的子表放在一起统计，再给各地区的结果排序。如果内存放不下，数据库会把部分结果暂存到磁盘，再继续排序。
+
+[查询示例](../MANUAL.md#inherited-group-sort-work-mem) · [测试结果](../test-report.md#inherited-group-spill-dec01) · [内存和耗时](../performance-report-2026-10-30.md#inherited-group-spill-cost)
+
 ## 2026-12-01 · 可以把各组小计排在总计前面
 
 例如，先列出各地区的订单数，再列一行总计。没填地区的订单也可以单独列出，仍会计入总数。

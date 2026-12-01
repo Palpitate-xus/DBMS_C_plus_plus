@@ -38947,11 +38947,79 @@ DBStatus StorageEngine::removeInternal(
         }
     }
 
-    // Delete rows via PageAllocator tombstones
-    size_t delIdx = 0;
-    for (int64_t rid : toDelete) {
+    const bool ownsDeleteTransaction = context.inTransaction && dbname == context.txnDB;
+    const bool transactionalDelete = ownsDeleteTransaction && usesHeapTupleHeader(tbl.formatVersion);
+    const bool canBatchDeletePages = transactionalDelete && std::none_of(
+        operationTriggers.begin(), operationTriggers.end(), [&](const Trigger& trigger) {
+            return trigger.enabled && trigger.forEachRow && trigger.tableName == tablename &&
+                trigger.event == "delete";
+        });
+    const bool needsUndoBloomNulls = ownsDeleteTransaction && !getBloomIndexedColumns(dbname, tablename).empty();
+    const auto recordDeletedRow = [&](size_t index) {
+        if (ownsDeleteTransaction && (!rowsToDelete[index].empty() || tbl.cols.empty())) {
+            logTxnDelete(tablename, rowRids[index], rowsToDelete[index],
+                needsUndoBloomNulls ? &nullColumnsToDelete[index] : nullptr);
+        }
+    };
+    const auto markDeleteVersion = [&](std::string& row, uint32_t pageId, uint16_t slotId) {
+        if (!markTupleDeletedByCurrentCommand(row.data(), row.size(), tbl.formatVersion))
+            return false;
+        auto* header = castHeapHeader(row.data());
+        if (header->t_infomask & HEAP_UPDATED) {
+            header->t_infomask &= ~HEAP_UPDATED;
+            setCtid(header, {pageId, static_cast<OffsetNumber>(slotId + 1)});
+        }
+        return true;
+    };
+    const auto deleteOnePage = [&](uint32_t pageId, size_t first, size_t end) {
+        HeapPageGuard guard{lockManager_, *pa, dbname, tablename, pageId};
+        char* live = pa->fetchPage(pageId);
+        if (!live) return DBStatus::IO_ERROR;
+        guard.pinned = true;
+        const auto pageSize = pa->pageSize();
+        // Change a private copy so a corrupt tuple or failed WAL append
+        // cannot leave half of this batch visible in the shared buffer.
+        std::vector<char> image(live, live + pageSize);
+        PageWrapper page(image.data(), pageSize, tbl.formatVersion);
+        const auto minLength = rowHeaderSize(tbl.formatVersion, tbl.len());
+        for (size_t i = first; i < end; ++i) {
+            const auto slot = static_cast<uint16_t>(rowRids[i] & UINT16_MAX);
+            const char* previous;
+            size_t length;
+            if (!page.read(slot, previous, length) || length < minLength)
+                return DBStatus::CORRUPTED_DATA;
+            std::string changed(previous, length);
+            uint16_t sameSlot = slot;
+            if (!markDeleteVersion(changed, pageId, slot) ||
+                !page.update(slot, changed.data(), changed.size(), sameSlot) || sameSlot != slot)
+                return DBStatus::CORRUPTED_DATA;
+        }
+        if (walPageImage(dbname, tablename, pageId, live, pageSize, true) == INVALID_LSN)
+            return DBStatus::IO_ERROR;
+        const Lsn after = walPageImage(dbname, tablename, pageId, image.data(), pageSize, false);
+        if (after == INVALID_LSN) return DBStatus::IO_ERROR;
+
+        std::memcpy(live, image.data(), pageSize);
+        setPageLsnAndChecksum(live, after);
+        pa->markDirty(pageId);
+        for (size_t i = first; i < end; ++i) recordDeletedRow(i);
+        getFSM(dbname, tablename)->setFreePercent(pageId,
+            static_cast<uint8_t>(page.freeSpace() * 100 / pageSize));
+        getVM(dbname, tablename)->setAllVisible(pageId, false);
+        return DBStatus::OK;
+    };
+
+    // Ordered physical positions put consecutive slots of a page together.
+    // Leave single rows and operations with row triggers on the existing path.
+    for (size_t delIdx = 0; delIdx < rowRids.size();) {
+        int64_t rid = rowRids[delIdx];
         uint32_t pageId; uint16_t slotId;
         decodeRid(rid, pageId, slotId);
+        size_t end = delIdx + 1;
+        if (canBatchDeletePages) {
+            while (end < rowRids.size() && (static_cast<uint64_t>(rowRids[end]) >> 32) == pageId)
+                ++end;
+        }
         if (!lockManager_.pageLockExclusive(dbname, tablename, pageId)) {
             if (transactionContext().inTransaction) {
                 lockManager_.unlock(tablename);
@@ -38961,6 +39029,15 @@ DBStatus StorageEngine::removeInternal(
                 lockManager_.unlockAllGaps();
             }
             return DBStatus::LOCK_CONFLICT;
+        }
+        if (end > delIdx + 1) {
+            const auto status = deleteOnePage(pageId, delIdx, end);
+            if (status != DBStatus::OK) {
+                lockManager_.unlock(tablename);
+                return status;
+            }
+            delIdx = end;
+            continue;
         }
         char* pageBuf = pa->fetchPage(pageId);
         if (!pageBuf) {
@@ -38988,25 +39065,14 @@ DBStatus StorageEngine::removeInternal(
             lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
         }
-        const bool transactionalDelete =
-            usesHeapTupleHeader(tbl.formatVersion) &&
-            transactionContext().inTransaction &&
-            dbname == transactionContext().txnDB;
         bool pageChanged = false;
         if (transactionalDelete) {
             std::string mutableRow(currentData, currentLen);
-            if (!markTupleDeletedByCurrentCommand(
-                    mutableRow.data(), mutableRow.size(),
-                    tbl.formatVersion)) {
+            if (!markDeleteVersion(mutableRow, pageId, slotId)) {
                 pa->unpinPage(pageId);
                 lockManager_.pageUnlock(dbname, tablename, pageId);
                 lockManager_.unlock(tablename);
                 return DBStatus::CORRUPTED_DATA;
-            }
-            auto* header = castHeapHeader(mutableRow.data());
-            if (header->t_infomask & HEAP_UPDATED) {
-                header->t_infomask &= ~HEAP_UPDATED;
-                setCtid(header, {pageId, static_cast<OffsetNumber>(slotId + 1)});
             }
             pageChanged = page.update(
                 slotId, mutableRow.data(), mutableRow.size());
@@ -39023,13 +39089,7 @@ DBStatus StorageEngine::removeInternal(
         // Publish the undo record only after the heap mutation succeeds. A
         // failed fetch/read/update must not make rollback re-add index keys
         // that this statement never removed.
-        if (transactionContext().inTransaction &&
-            dbname == transactionContext().txnDB &&
-            (!rowsToDelete[delIdx].empty() || tbl.cols.empty())) {
-            logTxnDelete(tablename, rid, rowsToDelete[delIdx],
-                getBloomIndexedColumns(dbname, tablename).empty()
-                    ? nullptr : &nullColumnsToDelete[delIdx]);
-        }
+        recordDeletedRow(delIdx);
 
         pa->markDirty(pageId);
         Lsn lsn = walPageImage(

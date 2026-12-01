@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-01 Write one ordinary batch DELETE after-image per heap page",
+      "gap_ids": ["DML-03", "TXN-05", "WAL-01"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/delete_page_batch_test.cpp", "tests/delete_page_batch_recovery_protocol_e2e_test.py"],
+      "verification": [
+        "The optimized native test reads the WAL and confirms one before and one after image for each of three affected pages. The old implementation logs 6, 6 and 3 after-images for the same rows.",
+        "Before/after append failures and a second-page append failure preserve the prior rows and primary index. Simple and binary clients verify row values, user savepoints, and forced restarts before and after commit.",
+        "The WAL format and single-row path remain. Enabled row DELETE triggers keep the existing per-row path. The broader WAL, transaction and PostgreSQL feature gaps remain partial."
+      ]
+    },
+    {
       "issue": "2026-12-01 UPDATE and DELETE visit ordinary inherited tables",
       "gap_ids": ["CAT-12", "DML-02", "DML-03", "DML-05"],
       "status": "partial",
