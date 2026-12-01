@@ -343,10 +343,19 @@ def main():
             "WITH (publish = 'insert')",
                            "create real publication")
         publication_path = os.path.join(work_dir, "info", "pub_gate.publication")
-        with open(publication_path, encoding="utf-8") as publication_file:
-            publication_lines = publication_file.read().splitlines()
-        assert publication_lines[0].split()[1:] == ["1", "0", "0", "0", "0"], \
-            publication_lines
+        oid_rows = data_row_values(simple_query(sock,
+            "SELECT relname,oid FROM pg_catalog.pg_class WHERE relname IN ('t6d','pub_member')"))
+        table_oids = {name.decode(): oid.decode() for name, oid in oid_rows}
+        assert set(table_oids) == {"t6d", "pub_member"}, oid_rows
+
+        def check_publication_file(flags, members):
+            header, *stored_members = Path(publication_path).read_text().splitlines()
+            options, member_ids = header.split("\tOIDS1=")
+            assert options.split() == ["alice", *flags.split()], header
+            assert stored_members == members, stored_members
+            assert member_ids.split(",") == [table_oids[name] for name in members], header
+
+        check_publication_file("1 0 0 0 0", ["t6d"])
         expect_command_tag(sock, "ALTER PUBLICATION pub_gate ADD TABLE pub_member",
                            "add publication member")
         with open(publication_path, encoding="utf-8") as publication_file:
@@ -356,18 +365,12 @@ def main():
             sock,
             "ALTER PUBLICATION pub_gate SET (publish = 'insert, delete')",
             "change publication operations")
-        with open(publication_path, encoding="utf-8") as publication_file:
-            publication_lines = publication_file.read().splitlines()
-        assert publication_lines[0].split()[1:] == ["1", "0", "1", "0", "0"], \
-            publication_lines
+        check_publication_file("1 0 1 0 0", ["t6d", "pub_member"])
         expect_command_tag(
             sock,
             "ALTER PUBLICATION pub_gate SET (publish = 'truncate')",
             "enable truncate publication operation")
-        with open(publication_path, encoding="utf-8") as publication_file:
-            publication_lines = publication_file.read().splitlines()
-        assert publication_lines[0].split()[1:] == ["0", "0", "0", "1", "0"], \
-            publication_lines
+        check_publication_file("0 0 0 1 0", ["t6d", "pub_member"])
         expect_command_tag(
             sock,
             "ALTER PUBLICATION pub_gate SET (publish = 'insert, delete')",
@@ -380,9 +383,7 @@ def main():
         for value in ("''", "'   '"):
             expect_command_tag(sock, "ALTER PUBLICATION pub_gate SET (publish = " + value + ")",
                                "pause publication")
-            paused = Path(publication_path).read_text().splitlines()
-            assert paused[0].split()[1:] == ["0", "0", "0", "0", "0"]
-            assert paused[1:] == ["t6d", "pub_member"]
+            check_publication_file("0 0 0 0 0", ["t6d", "pub_member"])
         expect_command_tag(sock, 'ALTER PUBLICATION pub_gate SET (publish = insert)',
                            "resume insert publication")
         expect_command_tag(sock, """ALTER PUBLICATION pub_gate SET (publish = '"insert",DELETE')""",
