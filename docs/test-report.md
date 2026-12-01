@@ -3,14 +3,21 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="publication-inherited-members-dec01"></a>
+## 2026-12-01 · 一条父表同步规则会收到哪些订单
+
+`81cb46e3` 和 PostgreSQL 18.6 都收到了四条按写入顺序排列的记录：总表第 1 条、东区第 2 条、西区第 3 条、日报表第 4 条。日报表同时继承东区和西区。建好发布规则后再建一张子表并写入第 5 条记录，两个系统的输出仍为前四条。PostgreSQL 读取 `pgoutput`，本库读取本地逻辑复制预览。另用同一份 SQL 对照创建、添加、替换和移除名单，逐句核对结果与错误码。[回归 SQL](../tests/compat/cases/publication_inherited_members.sql) · [实际复制记录测试](../tests/logical_tuple_encoding_protocol_e2e_test.py)
+
+两个连接分别查看修改前后的名单。回到保存点后，刚移除的两张表都回到名单中；预备事务遇到服务强制重启，提交后四张表均可见，撤销后只有原父表可见。另测 28 次锁请求，含父表、两张子表和日报表，在事务中、预备后和撤销后的结果全部与 PostgreSQL 18.6 一致。重复或缺失的继承记录等五种文件异常都使修改失败，原发布文件逐字保留。正式 CMake 构建通过 18 组协议、对照和恢复检查，以及 6 个原生回归程序。[双连接和重启测试](../tests/publication_tables_protocol_e2e_test.py) · [名单设置耗时](performance-report-2026-10-30.md#publication-ordinary-inheritance-cost)
+
 <a id="publication-ordinary-inheritance"></a>
 ## 2026-11-30 · 同步父表时是否包含已有的子表
 
 建一张订单表、两张地区子表和一张同时继承两个地区表的日报表。执行 `CREATE PUBLICATION tracker FOR TABLE root`，再创建第五张子表。每张表各插入一行后，PostgreSQL 18.6 的 `pgoutput` 收到了前四张表的记录，共同的日报表只出现一次，后来创建的子表没有加入。项目版本 `d4975edc` 的逻辑复制预览只收到父表的一行。显式写 `ONLY` 时 PostgreSQL 接受该命令，项目返回 `42P01`。
 
-随后尝试从这份名单移除父表。PostgreSQL 会先检查此时的子表，发现后来建的子表不在名单里，返回 `42704` 并保留原来的四张表。回到保存点再写 `DROP TABLE ONLY feed_orders`，名单就只剩原来的三张子表。项目的普通移除却报告成功。这些结果针对普通表继承。[可重复执行的 SQL 对照](../tests/compat/cases/publication_inherited_members.sql) · [PostgreSQL 发布语法](https://www.postgresql.org/docs/18/sql-createpublication.html)
+随后尝试从这份名单移除父表。PostgreSQL 会先检查此时的子表，发现后来建的子表不在名单里，返回 `42704` 并保留原来的四张表。回到保存点再写 `DROP TABLE ONLY feed_orders`，名单就只剩原来的三张子表。项目的普通移除却报告成功。这些是修复前的普通表继承结果。[可重复执行的 SQL 对照](../tests/compat/cases/publication_inherited_members.sql) · [PostgreSQL 发布语法](https://www.postgresql.org/docs/18/sql-createpublication.html)
 
-12 月 1 日在 PostgreSQL 18.6 上扩展了这组 SQL。先让规则只同步父表，再建一张不写 WAL 的子表（`CREATE UNLOGGED TABLE … INHERITS`）。尝试把整个父表家族加入名单会返回 `22023`，原名单仍然只有父表。删掉这张子表后，在同一条命令里同时写父表和子表，无论是替换、移除还是加入成员，共有的子表都只处理一次。测试每次读回实际名单，同时检查报错前后的数据。[SQL 用例](../tests/compat/cases/publication_inherited_members.sql)
+12 月 1 日在 PostgreSQL 18.6 上扩展了这组 SQL。先让规则只同步父表，再建一张不写 WAL 的子表（`CREATE UNLOGGED TABLE … INHERITS`）。尝试把整个父表家族加入名单会返回 `22023`，原名单仍然只有父表。删掉这张子表后，在同一条命令里同时写父表和子表，无论是替换、移除还是加入成员，共有的子表都只处理一次。测试每次读回实际名单，包括命令报错之后。[SQL 用例](../tests/compat/cases/publication_inherited_members.sql)
 
 <a id="publication-membership-session-visibility"></a>
 ## 2026-11-30 · 什么时候能查到刚加入同步名单的表

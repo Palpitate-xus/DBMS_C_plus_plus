@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-12-01 · 同步普通父表及其已有子表
+
+`81cb46e3` 可按普通表继承关系建立或修改发布名单，支持 `ONLY` 和表名后的 `*`。已对照实际复制记录、名单变化、锁持续时间和重启后的提交或撤销。按列发布、按行筛选和跨服务器订阅仍有缺口，`REPL-08` 保持部分实现。对继承表执行 `UPDATE` 或 `DELETE` 是单独的事项，当前提交版仍会漏改子表。[复制结果](test-report.md#publication-inherited-members-dec01) · [设置名单的耗时](performance-report-2026-10-30.md#publication-ordinary-inheritance-cost) · [继承表写入问题](test-report.md#ordinary-inherited-dml)
+
 ## 2026-11-30 · 同步名单的可见性和表锁
 
 `c7ac0957` 可列出同步的表及其列，支持查看自己未提交的修改，以及其他连接已提交的修改。预备事务在重启后仍可提交或撤销。普通表锁已验证八种模式的冲突、保存点升级与恢复。按列发布、行筛选、普通继承表的自动加入和锁等待队列的公平性仍有缺口。`REPL-08`、`TXN-05`、`TXN-06` 和 `TXN-07` 维持部分实现。[名单测试](test-report.md#publication-membership-session-visibility) · [表锁测试](test-report.md#relation-lock-modes-and-savepoints) · [与 PostgreSQL 的耗时对比](performance-report-2026-10-30.md#publication-and-lock-query-cost)

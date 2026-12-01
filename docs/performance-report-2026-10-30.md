@@ -4,6 +4,28 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="publication-ordinary-inheritance-cost"></a>
+## 2026-12-01 · 把一张父表和 31 张子表加入同步名单
+
+在 `public` 中建一张空的 `orders(id integer PRIMARY KEY)`，再用 `CREATE TABLE orders01() INHERITS(orders)` 这样的命令建地区子表，依次增加到 3、15、31 张。执行 `CREATE PUBLICATION rule` 后，每个样本先用 `ALTER PUBLICATION rule SET TABLE orders01` 重置名单。计时从客户端发出设置命令开始，到收到成功响应为止。随后按表名排序查询 `pg_publication_tables`，核对每个名字和行数。各版本都用本机 TCP 连接和内存盘，项目用 GCC 13、C++17、`-O2` 编译。每轮预热两次，取随后七次的中位数。第二轮反转服务启动顺序，每次轮换先测哪个版本。
+
+| 设置方法 | 名单行数 | 改进查找前（毫秒） | `81cb46e3`（毫秒） | PostgreSQL 18.6（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 只写父表名 | 4 | 3.55 / 4.47 | 2.57 / 3.05 | 0.74 / 0.89 |
+| 只写父表名 | 16 | 13.54 / 12.27 | 4.62 / 6.24 | 2.82 / 2.55 |
+| 只写父表名 | 32 | 21.11 / 18.78 | 6.76 / 6.66 | 4.98 / 3.47 |
+| 逐一写出全部表名 | 32 | 8.89 / 7.23 | 7.99 / 6.89 | 4.21 / 3.91 |
+| 只选一张没有子表的地区表 | 1（共 32 张表） | 2.00 / 3.01 | 2.83 / 3.07 | 0.55 / 0.56 |
+
+32 张表只写父表名时，两轮分别快了约 68% 和 65%。单选地区表两轮都略慢。此前的提交版 `c7ac0957` 单选一张地区表用时 1.74 / 2.88 毫秒，逐一写出 32 张表用时 7.06 / 6.23 毫秒；该版本只写父表名会漏掉 31 张子表。
+
+```sql
+ALTER PUBLICATION rule SET TABLE orders;
+SELECT tablename FROM pg_publication_tables WHERE pubname='rule' ORDER BY tablename;
+```
+
+要复现表中“改进查找前”的对照，从 `81cb46e3` 出发，在 `additionalInheritedRelationNames` 中对每张尚未处理的子表调用 `qualifiedInheritedName(session, name)`，其余代码相同。正式版可以直接确定一部分普通表属于 `public`，并照常在加锁后核对表的身份。对“只写父表名、共 32 张表”单独用 `strace -f -e trace=openat,newfstatat,statx` 统计服务进程，文件打开或状态查询从两次均 3469 次降到 416 / 431 次，其中只读打开表结构文件两边均为 63 次。本次计时覆盖设置名单的命令。跨服务器复制仍待实现。[功能与恢复测试](test-report.md#publication-inherited-members-dec01)
+
 <a id="publication-and-lock-query-cost"></a>
 ## 2026-11-30 · 查看同步名单，以及在同一张表上连续读写
 

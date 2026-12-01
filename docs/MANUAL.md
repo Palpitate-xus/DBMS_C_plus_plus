@@ -4411,6 +4411,18 @@ WHERE pubname = 'shipping'
 ORDER BY schemaname, tablename;
 ```
 
+<a id="publication-inherited-orders"></a>
+### 把订单表和地区子表一起加入同步名单
+
+如果各地区的订单表用 `INHERITS (orders)` 继承总表，写父表名会把当时已有的子表和更下层的表一起加入。只想同步总表时，可以写 `ONLY orders`。新建地区子表后，要把它加入已有名单，可以单独执行下面的第二条命令。
+
+```sql
+CREATE PUBLICATION order_feed FOR TABLE orders;
+ALTER PUBLICATION order_feed ADD TABLE ONLY north_orders;
+```
+
+这个例子里，`north_orders` 是在第一条命令执行后才建的子表。两张地区表共同拥有的子表只会加入一次。用 `ALTER PUBLICATION order_feed SET TABLE orders` 可以按执行当天的继承关系列出整组表，替换原有名单。[复制测试](test-report.md#publication-inherited-members-dec01)
+
 修改名单的连接可以立即看到自己的修改。其他连接要等到提交后才看到新名单。回滚或回到保存点会撤销相应的修改。两阶段事务执行 `PREPARE TRANSACTION` 后仍使用原名单，直到有连接执行 `COMMIT PREPARED`。[双连接测试](test-report.md#publication-membership-session-visibility)
 
 本项目可以在本机预览已提交的表改动。用发布规则选择表和操作，再用复制槽读取结果。可用的预览格式为 `dbms_test_decoding` 和 `dbms_pgoutput_preview`。跨服务器传输、订阅端自动写入和同步确认仍待实现。[复制模块说明](../src/replication/README.md) · [兼容性说明](compatibility-contract.md)

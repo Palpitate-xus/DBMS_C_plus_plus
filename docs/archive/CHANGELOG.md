@@ -2,6 +2,10 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-30 · 一条命令就能同时删除父表和子表
+
+如果 `east_orders` 继承了 `orders`，执行 `DROP TABLE orders, east_orders` 就能一起删除这两张表。两个表名也可以交换顺序。[删除测试](../test-report.md#drop-inherited-group)
+
 ## 2026-11-30 · 清空多张表时，可以逐张选择是否清空子表
 
 例如，`TRUNCATE ONLY orders, shipments *` 会清空订单表、发货表和发货表的所有子表。订单表的子表会保留原来的记录。 [清空范围测试](../test-report.md#truncate-target-order)

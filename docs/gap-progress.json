@@ -2,6 +2,30 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-01 Publish existing ordinary inheritance descendants",
+      "gap_ids": [
+        "REPL-08"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/main.cpp",
+        "src/commands/DdlExecutor.cpp",
+        "src/parser/RelationTarget.h",
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
+      ],
+      "tests": [
+        "tests/compat/cases/publication_inherited_members.sql",
+        "tests/publication_tables_protocol_e2e_test.py",
+        "tests/logical_tuple_encoding_protocol_e2e_test.py"
+      ],
+      "verification": [
+        "81cb46e3 matched PostgreSQL 18.6 for all four logical rows, overlapping membership lists, unlogged children and 28 relation lock checks. Prepared commit and rollback survived restarts.",
+        "The 32-table recursive SET returned the same 32 names in both runs. The optimized build took 6.760 and 6.661 milliseconds, compared with 21.105 and 18.784 before the public-name lookup change.",
+        "Column lists, row filters, full partition publication and streaming subscriptions remain open."
+      ]
+    },
+    {
       "issue": "2026-11-30 Publication membership visibility and transaction table lock modes",
       "gap_ids": [
         "REPL-08",
