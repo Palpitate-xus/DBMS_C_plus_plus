@@ -6914,6 +6914,25 @@ std::vector<std::string> inheritedTableDescendants(StorageEngine& engine,
     return relations;
 }
 
+// A virtual field has no heap cell. Collect the base fields of its frozen
+// definition before granting the table scan permission to omit other fields.
+static bool addRequiredStorageColumn(const TableSchema& table, size_t index, std::set<std::string>& selected) {
+    const auto& field = table.cols[index];
+    if (field.generatedKind != 'v') {
+        selected.insert(field.dataName);
+        return true;
+    }
+    const auto dependencies = ExprHelper::referencedColumns(field.generatedExpr);
+    if (!dependencies) return false;
+    for (const auto& name : *dependencies) {
+        const auto base = std::find_if(table.cols.begin(), table.cols.end(),
+            [&](const Column& column) { return column.dataName == name; });
+        if (base == table.cols.end() || base->generatedKind == 'v') return false;
+        selected.insert(name);
+    }
+    return true;
+}
+
 namespace {
 bool supportsInheritedHeap(const TableSchema& schema) {
     return schema.formatVersion == DATA_FILE_FORMAT_VERSION &&
@@ -6937,17 +6956,10 @@ public:
                          const PreparedQuery::SourceRange& range, std::vector<std::string> names,
                          std::vector<uint64_t> generations, size_t sourceOrdinal, bool allColumns)
         : engine_(engine), database_(std::move(database)), parent_(std::move(parent)),
-          declaration_(range.columns), names_(std::move(names)),
+          declaration_(range.columns), generated_(range.generatedRelation), names_(std::move(names)),
           generations_(std::move(generations)), sourceOrdinal_(sourceOrdinal) {
-        for (size_t i = 0; i < parent_.len(); ++i) {
-            if (parent_.cols[i].generatedKind == 'v') {
-                if (!range.generatedRelation || range.generatedRelation->columns.size() != parent_.len() ||
-                    !range.generatedRelation->columns[i])
-                    throw DbError("XX000", "inheritance scan lost its virtual column declaration");
-                virtualReads_.emplace_back(i, bindGeneratedColumn(range.generatedRelation->columns[i], sourceOrdinal_));
-            }
-            if (allColumns) selectField(i);
-        }
+        if (allColumns)
+            for (size_t i = 0; i < parent_.len(); ++i) selectField(i);
     }
 
     ~InheritedTableScanOp() override { try { close(); } catch (...) {} }
@@ -7132,20 +7144,26 @@ private:
         const auto& field = parent_.cols[ordinal];
         if (field.generatedKind != 'v') {
             selected_.insert(field.dataName);
-        } else {
-            // A virtual expression reads the named parent's fields, even when
-            // the row came from a child with a different physical layout.
+            return;
+        }
+        if (virtualReads_.count(ordinal)) return;
+        if (!generated_ || generated_->columns.size() != parent_.len() || !generated_->columns[ordinal])
+            throw DbError("XX000", "inheritance scan lost its virtual column declaration");
+        virtualReads_.emplace(ordinal, bindGeneratedColumn(generated_->columns[ordinal], sourceOrdinal_));
+        // Use the named parent's formula. Unrecognized expressions retain
+        // every physical input so the evaluator can report its usual errors.
+        if (!addRequiredStorageColumn(parent_, ordinal, selected_))
             for (const auto& input : parent_.cols)
                 if (input.generatedKind != 'v') selected_.insert(input.dataName);
-        }
     }
 
     struct Source { TableSchema schema; std::vector<size_t> parentOrdinals; };
-    std::vector<std::pair<size_t, GeneratedReadPtr>> virtualReads_;
     StorageEngine& engine_;
     std::string database_;
     TableSchema parent_;
     QueryRowDescriptor declaration_;
+    GeneratedRelationPtr generated_;
+    std::map<size_t, GeneratedReadPtr> virtualReads_;
     std::vector<std::string> names_;
     std::vector<uint64_t> generations_;
     std::set<std::string> selected_;
@@ -12901,25 +12919,6 @@ struct GroupInputRow {
     std::vector<bool> nulls;
 };
 
-// A virtual field has no heap cell. Collect the base fields of its frozen
-// definition before granting the table scan permission to omit other fields.
-static bool addGroupedStorageColumn(const TableSchema& table, size_t index, std::set<std::string>& selected) {
-    const auto& field = table.cols[index];
-    if (field.generatedKind != 'v') {
-        selected.insert(field.dataName);
-        return true;
-    }
-    const auto dependencies = ExprHelper::referencedColumns(field.generatedExpr);
-    if (!dependencies) return false;
-    for (const auto& name : *dependencies) {
-        const auto base = std::find_if(table.cols.begin(), table.cols.end(),
-            [&](const Column& column) { return column.dataName == name; });
-        if (base == table.cols.end() || base->generatedKind == 'v') return false;
-        selected.insert(name);
-    }
-    return true;
-}
-
 // Keep each SQL predicate bound in the query scope that resolved its columns, aliases
 // and parameters. GROUPING SETS may reuse an input row for several subtotals.
 class GroupedFilters {
@@ -12971,7 +12970,7 @@ public:
                     columns.insert(index);
                     if (table.cols[index].generatedKind != 'v') return true;
                     std::set<std::string> bases;
-                    if (!addGroupedStorageColumn(table, index, bases)) return false;
+                    if (!addRequiredStorageColumn(table, index, bases)) return false;
                     for (size_t i = 0; i < table.len(); ++i)
                         if (bases.count(table.cols[i].dataName)) columns.insert(i);
                     return true;
@@ -13007,7 +13006,7 @@ public:
             if (source.owner == select && source.source == select->fromClause.get() && !source.mergedUsing)
                 return visitBoundInputColumns(call->filter.get(), table, source.ordinal,
                     [&](const ColumnRefExpr& column) {
-                        return addGroupedStorageColumn(table, column.binding->columnOrdinal, selected);
+                        return addRequiredStorageColumn(table, column.binding->columnOrdinal, selected);
                     });
         }
         return false;
@@ -13475,7 +13474,7 @@ static std::vector<GroupInputRow> readGroupedInput(Operator& source, const Table
             const auto column = std::find_if(table.cols.begin(), table.cols.end(),
                 [&](const Column& c) { return c.dataName == arg; });
             if (column == table.cols.end()) { selected.clear(); break; }
-            if (!addGroupedStorageColumn(table, static_cast<size_t>(column - table.cols.begin()), selected)) {
+            if (!addRequiredStorageColumn(table, static_cast<size_t>(column - table.cols.begin()), selected)) {
                 selected.clear();
                 break;
             }
