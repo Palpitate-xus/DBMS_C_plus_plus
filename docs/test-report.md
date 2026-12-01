@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="inherited-group-spill-dec01"></a>
+## 2026-12-01 · 订单统计排序超出额度时可改用临时文件
+
+`c9b0b938` 用 163 笔分散在总表和地区表的订单对照了 PostgreSQL 18.6。备注含空值、空字符串、文字 `NULL` 和较长的多字节文本。全部结果和分页结果的顺序、列名、类型和行值，在普通查询、扩展文本及二进制三种方式下都一致。[客户端对照](../tests/inherited_group_sort_spill_protocol_e2e_test.py)
+
+设为 4 MB 时，这组完整结果在内存里排序。设为 64 kB 时，完整结果和跳过 68 组后取 4 组的查询会分批写临时文件。只跳过 3 组再取 3 组仍在内存里完成。普通 `EXPLAIN` 以及分析 `LIMIT 0` 时，都不会显示未经执行的排序方式。两个连接分别设置内存额度，互不影响。回到保存点后，会恢复该连接的排序内存额度和可见结果。
+
+强制结束数据库再启动时，未提交的地区没有出现在页面中，已提交的地区仍然可见。单独的排序测试也核对了内存与磁盘两种路径的并列次序，处理比内存额度还大的单行，以及磁盘写满、读取失败和取消后的文件清理。另一次测试在临时文件仍打开时强制结束私有进程，未留下临时文件名。[磁盘与清理测试](../tests/grouped_row_sort_spill_test.cpp) · [分页缓存测试](../tests/bounded_sort_runs_test.cpp)
+
+这项改动限于已有继承分组计划的排序步骤，分组计算本身仍可能需要额外内存。没有恢复此前暂缓的普通聚合内部排序、去重和计算列调查。[内存和耗时](performance-report-2026-10-30.md#inherited-group-spill-cost) · [范围记录](deferred-scope.md)
+
 <a id="inherited-rollup-order-dec01"></a>
 ## 2026-12-01 · 先列各地区的订单，再列总计
 
@@ -9,9 +20,9 @@
 
 用 `LIMIT 2 OFFSET 1` 时，JSON 执行计划显示分组步骤产生四组，排序向分页步骤交付三组，最后返回两组。即使只取一行，汇总过程中遇到除零仍然报错。文本和二进制客户端在执行前收到的小计标记类型都是 4 字节整数，实际返回的值也与类型一致。不显示小计标记时，客户端只收到选中的列。[计划测试](../tests/explain_json_analyze_protocol_e2e_test.py) · [客户端测试](../tests/typed_group_key_protocol_e2e_test.py)
 
-用两条连接验证了可重复读保留原来的页、读已提交能看见另一连接刚添加的地区，以及撤销到保存点后回到原来的结果。强制停止服务再启动，未提交的地区没有出现，已提交的仍能查询。冷启动也核对了用虚拟金额分组的页。独立的排序测试用 8,192 条分组结果检查了并列值、真实空值、重复打开和读取末尾时的错误。[冷启动测试](../tests/inherited_table_source_protocol_e2e_test.py) · [排序单元测试](../tests/grouped_row_sort_test.cpp) · [性能对照](performance-report-2026-10-30.md#inherited-rollup-page-cost)
+用两条连接验证了可重复读保留原来的页、读已提交能看见另一连接刚添加的地区，以及撤销到保存点后回到原来的结果。强制停止服务再启动，未提交的地区没有出现，已提交的仍能查询。冷启动也核对了用虚拟金额分组的页。独立的排序测试用 8,192 条分组结果检查了并列值、真实空值、重复打开和读取末尾时的错误。优化构建也通过了 13 组分组筛选对照与相邻的执行计划测试。[冷启动测试](../tests/inherited_table_source_protocol_e2e_test.py) · [排序单元测试](../tests/grouped_row_sort_test.cpp) · [性能对照](performance-report-2026-10-30.md#inherited-rollup-page-cost)
 
-单独检查了普通表的排序。已有的排序仍按会话的 `work_mem` 设置使用内存或临时文件，普通排序、带类型的排序和会话设置分别通过 47、117 和 470 项协议检查。本轮新增的分组排序不使用这套临时文件机制。[普通排序测试](../tests/sort_spill_protocol_e2e_test.py) · [带类型的排序测试](../tests/typed_sort_spill_protocol_e2e_test.py)
+单独检查了普通表的排序。已有的排序仍按会话的 `work_mem` 设置使用内存或临时文件，普通排序、带类型的排序和会话设置分别通过 47、117 和 470 项协议检查。该版本的分组排序当时不使用临时文件，后续已接入。[普通排序测试](../tests/sort_spill_protocol_e2e_test.py) · [分组磁盘排序](#inherited-group-spill-dec01)
 
 这轮还不能按任意未显示的汇总值或汇总表达式排序。继承分组带子查询时可直接执行，但带子查询的 `EXPLAIN` 仍未支持。[未支持的汇总排序复现](../tests/compat/known_gaps/inherited_order_hidden_aggregate.sql)
 

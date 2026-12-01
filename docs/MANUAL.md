@@ -1602,6 +1602,23 @@ ORDER BY GROUPING(s.region), s.region NULLS LAST;
 
 结果依次是地区 1 的两笔、地区 2 的两笔、未填地区的一笔，以及总计五笔。这里不必把 `GROUPING(s.region)` 写进结果。想在列表中标出总计，可以加一列 `GROUPING(s.region) AS is_total`，总计这一行是 1，其他行是 0。末尾加 `LIMIT 2 OFFSET 2` 会跳过两个已填写的地区，只返回未填地区和总计。[排序和分页测试](test-report.md#inherited-rollup-order-dec01)
 
+<a id="inherited-group-sort-work-mem"></a>
+#### 控制订单统计排序用多少内存
+
+可以在事务里给排序设置一个临时的内存额度。下面的查询仍然按同样的顺序返回各地区和总计。事务结束后会恢复之前的设置。
+
+```sql
+BEGIN;
+SET LOCAL work_mem = '64kB';
+EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF)
+SELECT s.region, count(*) FROM group_sales AS s
+GROUP BY ROLLUP(s.region)
+ORDER BY GROUPING(s.region), s.region NULLS LAST;
+COMMIT;
+```
+
+这个小例子里，排序步骤显示 `"sortMethod": "memory"`。结果较大且超出额度时，排序会分批写临时文件，计划显示 `"sortMethod": "external merge"`。普通 `EXPLAIN` 不执行查询，不会创建这些文件。这个额度约束的是排序步骤，不是整个查询的内存总量。读表和汇总本身仍可能使用额外内存。[内存和磁盘对照](test-report.md#inherited-group-spill-dec01)
+
 <a id="explain-inherited-groups"></a>
 #### 查看按地区统计时用了哪些表
 

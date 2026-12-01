@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 结果太多时，排序怎样使用临时文件
+
+PostgreSQL 按排序步骤使用 `work_mem`。放不下时会把数据分批排好写进临时文件，再从各批中选出下一行。SQLite 的完整排序也按内存额度生成临时批次，但它的额度来源不是 PostgreSQL 的会话参数。DuckDB 也能一批批合并并输出，分页不必等最后一次合并全部完成。[PostgreSQL 内存设置](https://www.postgresql.org/docs/18/runtime-config-resource.html#GUC-WORK-MEM) · [PostgreSQL 18.6 排序实现](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/sort/tuplesort.c#L5-L50) · [SQLite 排序实现](https://raw.githubusercontent.com/sqlite/sqlite/master/src/vdbesort.c#L68-L93) · [DuckDB 排序设计](https://duckdb.org/2025/09/24/sorting-again#merging)
+
+本库让继承分组的排序使用已有的分批合并机制。能在额度内装下的小页仍只保留需要的候选行。临时文件保存已经算好的值和各列的空值标记，不会重复计算汇总。本轮不限制汇总本身的内存，也不改变普通聚合内部的计算方式。[测试与范围](test-report.md#inherited-group-spill-dec01)
+
 ## 2026-12-01 · 分组小计怎样参与排序
 
 PostgreSQL 把排序表达式绑定到实际引用的列，再查找能否直接复用结果里的表达式。如果没找到，它可以加一个排序专用的值而不把它返回给客户端。SQLite 同样区分列号、输出别名和一般排序表达式，不过升序默认把空值放在前面。DuckDB 和 PostgreSQL 都能用小计标记区分真正的空值和被小计省略的地区。[PostgreSQL 18.6 排序绑定](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/parser/parse_clause.c#L2017-L2075) · [SQLite 排序规则](https://www.sqlite.org/lang_select.html#the_order_by_clause) · [DuckDB 小计标记](https://duckdb.org/docs/current/sql/query_syntax/grouping_sets)
