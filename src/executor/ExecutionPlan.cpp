@@ -7173,6 +7173,15 @@ public:
 
     std::string preparedPlanNodeName() const override { return "Append"; }
 
+    std::map<std::string, std::string> preparedPlanAttributes() const override {
+        std::string relations;
+        for (const auto& name : names_) {
+            if (!relations.empty()) relations += ", ";
+            relations += SQLParser::quoteIdentifier(name);
+        }
+        return {{"relations", std::move(relations)}};
+    }
+
 private:
     const std::vector<size_t>* readProjection(std::vector<std::string>& values, std::vector<bool>& nulls) {
         checkForQueryInterrupt();

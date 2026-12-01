@@ -40,5 +40,7 @@ SELECT currval('order_checks');
 SELECT zone,count(*) FROM orders_seq GROUP BY zone HAVING qty>1 LIMIT 0;
 SELECT zone,count(*) FROM orders_seq WHERE qty<0 GROUP BY zone HAVING qty>1;
 SELECT zone FROM orders_seq GROUP BY zone HAVING zone IS NULL;
+SELECT zone,count(*) FROM orders_seq GROUP BY zone HAVING (CASE WHEN zone IS NULL THEN false ELSE zone=1 END) AND count(*)>1 ORDER BY zone;
+SELECT zone,count(*) FROM orders_seq GROUP BY zone HAVING (CASE WHEN zone=1 THEN true ELSE false END) AND count(*)>1 ORDER BY zone;
 DROP SEQUENCE order_checks;
 DROP TABLE orders_seq_coast,orders_seq;

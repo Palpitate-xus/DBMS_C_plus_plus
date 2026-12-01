@@ -243,6 +243,7 @@ StorageEngine g_engine;
 static thread_local unsigned executeDepth = 0;
 static thread_local string* pendingExplainOutput = nullptr;
 static thread_local unsigned pendingExplainDepth = 0;
+static thread_local bool preparingInheritedGroupExplain = false;
 // Only the procedural host sets this scope. Ordinary recursive execution
 // (including a top-level procedure/DO block) is not a function-body marker.
 static thread_local unsigned storedFunctionHostDepth = 0;
@@ -1073,8 +1074,8 @@ static string sqlProcessor(string raw, bool /*normalizeBooleanLiterals*/ = false
     // projection binder. Keep WHERE and following clauses intact too: an
     // evaluator-only case_when call cannot preserve lazy stored-function arms.
     const size_t fromKeyword = findTopLevelKeyword(raw, "from", 0);
-    const size_t predicateKeyword = std::min(findTopLevelKeyword(raw, "where", 0),
-                                           findTopLevelKeyword(raw, "order", 0));
+    const size_t predicateKeyword = std::min({findTopLevelKeyword(raw, "where", 0),
+        findTopLevelKeyword(raw, "having", 0), findTopLevelKeyword(raw, "order", 0)});
     const auto caseCommand = dbms::SQLParser::classify(raw);
     if (hasNullSafeComparison(raw, true)) {
         // Null-safe comparison operands stay genuine expressions, including
@@ -5784,6 +5785,9 @@ struct ExplainStatementOptions : dbms::QueryPlanner::ExplainOptions {
     std::optional<std::chrono::steady_clock::time_point> planningStart;
 };
 
+static bool executeInternal(const string& rawSql, Session& s,
+    const dbms::SessionSettingProjection* settingProjection, dbms::OpPtr* groupPlan = nullptr);
+
 static bool executePreparedInputQuery(const string& sql, const vector<string>& arguments,
     const vector<string>& parameterTypes, Session& session,
     const ExplainStatementOptions* explain, bool json);
@@ -6176,6 +6180,48 @@ static bool explainNeedsTypedPlan(const dbms::SelectStmt& select) {
     return typed(select.whereClause.get());
 }
 
+static void visitWindowValueChildren(const dbms::Expr*, const function<void(const dbms::Expr*)>&);
+
+// A direct inherited group uses the regular SELECT planner. Restrict the
+// plan-only entry to statements whose frontend cannot execute nested SQL
+// or evaluate a dynamic row count before it has built the group operator.
+static bool canPlanInheritedGroupForExplain(const dbms::SelectStmt& select, const string& sql) {
+    if (!select.ctes.empty() || select.setOp != dbms::SetOp::None || !select.locking.empty() ||
+        !select.windowDefs.empty() || select.distinct || !select.distinctOn.empty() || select.withTies ||
+        findTopLevelKeyword(sql, "into", 0) != string::npos)
+        return false;
+    const auto staticCount = [](const dbms::Expr* expr) {
+        if (!expr) return true;
+        const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(expr);
+        return literal && literal->typeName.empty() && !literal->preparedSubquery &&
+            (!literal->value.empty() && (literal->value.find_first_not_of("0123456789") == string::npos ||
+                                        toLower(literal->value) == "null"));
+    };
+    if (!staticCount(select.limitExpr.get()) || !staticCount(select.offsetExpr.get())) return false;
+    const auto leaf = [](const auto& self, const dbms::Expr* value) -> bool {
+        if (!value) return true;
+        if (value->preparedSubquery || value->type == dbms::ExprType::Subquery ||
+            value->type == dbms::ExprType::Parameter) return false;
+        if (const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(value);
+                literal && literal->parenthesizedQuery()) return false;
+        if (const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(value);
+                call && (call->hasOver || call->setReturning || toLower(call->funcName) == "exists"))
+            return false;
+        bool safe = true;
+        visitWindowValueChildren(value, [&](const dbms::Expr* child) {
+            if (safe) safe = self(self, child);
+        });
+        return safe;
+    };
+    const auto safe = [&](const dbms::Expr* expr) { return leaf(leaf, expr); };
+    for (const auto& target : select.selectList) if (!safe(target.expr.get())) return false;
+    for (const auto& order : select.orderBy) if (!safe(order.expr.get())) return false;
+    for (const auto& key : select.groupBy) if (!safe(key.get())) return false;
+    for (const auto& set : select.groupByElems)
+        for (const auto& key : set.exprs) if (!safe(key.get())) return false;
+    return safe(select.whereClause.get()) && safe(select.having.get());
+}
+
 static bool handleExplain(const string& sql, Session& s) {
     if (!checkDB(s)) return true;
     ExplainStatementOptions opts;
@@ -6250,6 +6296,31 @@ static bool handleExplain(const string& sql, Session& s) {
        dynamic_cast<dbms::UpdateStmt*>(explained.stmt.get()) || dynamic_cast<dbms::DeleteStmt*>(explained.stmt.get())))
         return explainPreparedDmlQuery(s,inner,opts,isJson);
     auto* explainedSelect = explained.success ? dynamic_cast<dbms::SelectStmt*>(explained.stmt.get()) : nullptr;
+    if (explainedSelect && (!explainedSelect->groupBy.empty() || !explainedSelect->groupByElems.empty()) &&
+        explainedSelect->fromClause && explainedSelect->fromClause->type == dbms::FromItem::Type::Table &&
+        !explainedSelect->fromClause->only && explainedSelect->ctes.empty()) {
+        const auto table = resolveTableName(s, explainedSelect->fromClause->tableName, true);
+        const auto schema = g_engine.getTableSchema(s.currentDB, table);
+        if (schema.tablename == table && schema.partitionType == dbms::TableSchema::PartitionType::None &&
+            !g_engine.getInheritedChildren(s.currentDB, table).empty()) {
+            if (!canPlanInheritedGroupForExplain(*explainedSelect, inner))
+                throw dbms::DbError("0A000", "EXPLAIN requires additional planning for this inherited grouping query");
+            dbms::OpPtr plan;
+            {
+                struct PlanningScope {
+                    bool previous = std::exchange(preparingInheritedGroupExplain, true);
+                    ~PlanningScope() { preparingInheritedGroupExplain = previous; }
+                } scope;
+                auto query = unwrapParenthesizedQuery(inner);
+                const auto begin = dbms::skipLeadingSqlTrivia(query);
+                if (begin == string::npos)
+                    throw dbms::DbError("42601", "unterminated comment in explained query");
+                if (executeInternal(query.substr(begin), s, nullptr, &plan)) return true;
+            }
+            if (!plan) throw dbms::DbError("0A000", "EXPLAIN requires an executable inherited grouping plan");
+            return publishExplainPlan([&] { return std::move(plan); }, inner, s, opts, isJson, table, false);
+        }
+    }
     if (explainedSelect) {
         if (hasValuesOperand(explainedSelect))
             return explainPreparedReadQuery(s, inner, opts, isJson);
@@ -24417,8 +24488,69 @@ static bool handlePreparedQuantifiedDml(const string& rawSql,Session& session,bo
     dbms::publishLastDmlResult(std::move(result));return false;
 }
 
+class GroupedRowSort final : public dbms::Operator {
+public:
+    struct Row {
+        string display;
+        vector<string> values;
+        vector<bool> nulls;
+    };
+    using Less = function<bool(const Row&, const Row&)>;
+
+    GroupedRowSort(dbms::OpPtr child, Less less) : child_(std::move(child)), less_(std::move(less)) {}
+    bool open() override {
+        OpenInstrument instrument(this);
+        clearError();
+        rows_.clear();
+        position_ = 0;
+        childOpen_ = true;
+        if (!child_->open()) return propagateChildError(child_.get(), "could not open grouped rows");
+        Row row;
+        while (child_->next(row.display)) {
+            dbms::checkForQueryInterrupt();
+            if (!child_->lastStructuredRow(row.values, row.nulls))
+                throw dbms::DbError("XX000", "group sort requires value and NULL columns");
+            rows_.push_back(std::move(row));
+        }
+        if (child_->hasError()) return propagateChildError(child_.get(), "could not read grouped rows");
+        std::stable_sort(rows_.begin(), rows_.end(), [&](const Row& left, const Row& right) {
+            dbms::checkForQueryInterrupt();
+            return less_(left, right);
+        });
+        return true;
+    }
+    bool next(string& out) override {
+        NextInstrument instrument(this);
+        if (position_ == rows_.size()) return false;
+        out = std::move(rows_[position_++].display);
+        instrument.emitted = true;
+        return true;
+    }
+    bool supportsStructuredRows() const override { return true; }
+    bool lastStructuredRow(vector<string>& cells, vector<bool>& nulls) const override {
+        if (!position_) return false;
+        cells = rows_[position_ - 1].values;
+        nulls = rows_[position_ - 1].nulls;
+        return true;
+    }
+    void close() override {
+        rows_.clear();
+        position_ = 0;
+        if (std::exchange(childOpen_, false)) child_->close();
+    }
+    string preparedPlanNodeName() const override { return "Sort"; }
+    vector<dbms::Operator*> preparedPlanChildren() const override { return {child_.get()}; }
+
+private:
+    dbms::OpPtr child_;
+    Less less_;
+    vector<Row> rows_;
+    size_t position_ = 0;
+    bool childOpen_ = false;
+};
+
 static bool executeInternal(const string& rawSql, Session& s,
-                            const dbms::SessionSettingProjection* settingProjection) {
+                            const dbms::SessionSettingProjection* settingProjection, dbms::OpPtr* groupPlan) {
     // Check for pg_terminate_backend / pg_cancel_backend flags
     if (s.terminateRequested) {
         cout << "ERROR: session terminated" << endl;
@@ -29763,12 +29895,18 @@ static bool executeInternal(const string& rawSql, Session& s,
 
         size_t parsedLimit = 0, parsedOffset = 0;
         bool finiteParsedLimit = false;
+        const auto requireStaticExplainBound = [&](const string& value) {
+            if (groupPlan && value.find_first_not_of("0123456789") != string::npos &&
+                toLower(value) != "null")
+                throw dbms::DbError("0A000", "EXPLAIN for inherited grouping requires literal row bounds");
+        };
         if (limitPos != string::npos) {
             const size_t end = offsetPos != string::npos &&
                 offsetPos > limitPos ? offsetPos : sql.size();
             string expression = trim(
                 sql.substr(limitPos + 5, end - limitPos - 5));
             if (toLower(expression) != "all") {
+                requireStaticExplainBound(expression);
                 bool isNull = false;
                 string error, sqlState;
                 string unboundColumn;
@@ -29808,6 +29946,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             bool isNull = false;
             string error, sqlState;
             string unboundColumn;
+            requireStaticExplainBound(expression);
             if (!evaluateQueryRowCount(
                     expression, s, parsedOffset, isNull,
                     error, sqlState, &unboundColumn, true)) {
@@ -37423,6 +37562,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         dbms::DmlResult structuredAggregateResult;
         bool structuredAggregateRows = false;
         bool groupedOrderHandled = false;
+        bool groupedBoundsApplied = false;
         vector<size_t> groupProjectionSources;
         bool groupProjectionComplete = false;
         if (havingPos != string::npos && groupPos == string::npos &&
@@ -37813,10 +37953,12 @@ static bool executeInternal(const string& rawSql, Session& s,
                 }
                 groupProjectionComplete = false;
             }
-            for (const auto& header : groupProtocolColumns)
-                cout << renderLegacyHeader(header) << ' ';
-            cout << '\n';
-            if (shouldPublishQueryMetadata() && !groupProtocolColumns.empty() &&
+            if (!groupPlan) {
+                for (const auto& header : groupProtocolColumns)
+                    cout << renderLegacyHeader(header) << ' ';
+                cout << '\n';
+            }
+            if (!groupPlan && shouldPublishQueryMetadata() && !groupProtocolColumns.empty() &&
                 groupProtocolColumns.size() == groupProtocolTypes.size()) {
                 dbms::DmlResult metadata;
                 metadata.available = true;
@@ -37837,7 +37979,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             struct GroupOrderKey {
                 size_t output;
                 optional<size_t> hiddenGroup;
-                const dbms::StorageEngine::OrderBySpec& spec;
+                dbms::StorageEngine::OrderBySpec spec;
                 string type;
                 optional<dbms::Column> text;
                 optional<dbms::collation::DefaultTextLocale> defaultLocale;
@@ -37958,35 +38100,29 @@ static bool executeInternal(const string& rawSql, Session& s,
                     return ciTextCompare(left, right);
                 }
             };
+            const auto lessGroupRows = [compareCells](const auto& keys, bool beforeProjection,
+                    const auto& sources, const auto& av, const auto& an, const auto& bv, const auto& bn) {
+                for (const auto& key : keys) {
+                    const size_t index = beforeProjection
+                        ? (key.hiddenGroup ? *key.hiddenGroup : sources.at(key.output))
+                        : key.output;
+                    const bool aNull = index >= an.size() || an[index];
+                    const bool bNull = index >= bn.size() || bn[index];
+                    if (aNull != bNull) return aNull == key.spec.nullsFirst;
+                    if (aNull) continue;
+                    if (const int comparison = compareCells(key, av[index], bv[index]))
+                        return key.spec.ascending ? comparison < 0 : comparison > 0;
+                }
+                return false;
+            };
             const auto sortStructuredGroups = [&](bool beforeProjection) {
                 vector<size_t> order(answers.size());
                 std::iota(order.begin(), order.end(), 0);
                 std::stable_sort(order.begin(), order.end(),
                     [&](size_t a, size_t b) {
-                        for (const auto& key : groupOrderKeys) {
-                            const size_t index = beforeProjection
-                                ? (key.hiddenGroup ? *key.hiddenGroup : groupProjectionSources.at(key.output))
-                                : key.output;
-                            const bool aNull =
-                                index >= structuredAggregateResult.nulls[a].size() ||
-                                structuredAggregateResult.nulls[a][index];
-                            const bool bNull =
-                                index >= structuredAggregateResult.nulls[b].size() ||
-                                structuredAggregateResult.nulls[b][index];
-                            if (aNull != bNull)
-                                return aNull == key.spec.nullsFirst;
-                            if (aNull) continue;
-                            const string& av =
-                                structuredAggregateResult.rows[a][index];
-                            const string& bv =
-                                structuredAggregateResult.rows[b][index];
-                            const int comparison = compareCells(key, av, bv);
-                            if (comparison != 0)
-                                return key.spec.ascending
-                                    ? comparison < 0
-                                    : comparison > 0;
-                        }
-                        return false;
+                        return lessGroupRows(groupOrderKeys, beforeProjection, groupProjectionSources,
+                            structuredAggregateResult.rows[a], structuredAggregateResult.nulls[a],
+                            structuredAggregateResult.rows[b], structuredAggregateResult.nulls[b]);
                     });
                 auto oldAnswers = std::move(answers);
                 selectCapturedResultRows(structuredAggregateResult, order);
@@ -38125,6 +38261,14 @@ static bool executeInternal(const string& rawSql, Session& s,
                 }
             }
 
+            const bool completeGroupPlan = !inheritedGroupSources.empty() && groupProjectionComplete &&
+                derivedGroupExpressions.empty() && !isDistinct && !queryFetchWithTies &&
+                !groupProjectionSources.empty() && groupOrderKeys.size() == orderKeyRefs.size() &&
+                all_of(groupProjectionSources.begin(), groupProjectionSources.end(),
+                    [&](size_t source) { return source < groupByCols.size() + pureAgg.size(); });
+            if (groupPlan && !completeGroupPlan)
+                throw dbms::DbError("0A000", "EXPLAIN requires a fully planned inherited grouping query");
+
             if (!canUseVolcanoGroup &&
                 volcanoGroupConditions.size() > 1) {
                 cout << "ERROR: this grouped OR predicate is not yet "
@@ -38155,11 +38299,27 @@ static bool executeInternal(const string& rawSql, Session& s,
                 }
                 if (!plan) plan = dbms::QueryPlanner::buildSelectPlan(&g_engine, ctx);
                 if (finiteParsedLimit && parsedLimit == 0) {
-                    auto bound = std::make_shared<dbms::PreparedQuery>(
+                    auto bound = make_shared<dbms::PreparedQuery>(
                         prepareWindowSourceQuery(s, effectiveRawSql));
                     dbms::PreparedQueryExecution constants(bound, &g_engine, queryDb);
                     constants.planStatementConstants(bound->ast.get());
-                    plan = std::make_unique<dbms::LimitOp>(std::move(plan), 0);
+                }
+                if (completeGroupPlan && !groupOrderKeys.empty()) {
+                    plan = make_unique<GroupedRowSort>(std::move(plan),
+                        [keys = groupOrderKeys, sources = groupProjectionSources, lessGroupRows]
+                        (const GroupedRowSort::Row& left, const GroupedRowSort::Row& right) {
+                            return lessGroupRows(keys, true, sources, left.values, left.nulls, right.values, right.nulls);
+                        });
+                    groupedOrderHandled = true;
+                }
+                if (completeGroupPlan && parsedOffset)
+                    plan = make_unique<dbms::OffsetOp>(std::move(plan), parsedOffset);
+                if (finiteParsedLimit && (completeGroupPlan || parsedLimit == 0))
+                    plan = make_unique<dbms::LimitOp>(std::move(plan), parsedLimit);
+                groupedBoundsApplied = completeGroupPlan;
+                if (groupPlan) {
+                    *groupPlan = std::move(plan);
+                    return false;
                 }
                 auto execution = dbms::QueryPlanner::executePlanChecked(std::move(plan));
                 execution.throwIfFailed();
@@ -38327,7 +38487,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     groupProjectionSources.size() == groupByCols.size() + pureAgg.size();
                 for (size_t i = 0; identityProjection && i < groupProjectionSources.size(); ++i)
                     identityProjection = groupProjectionSources[i] == i;
-                if (canProject && any_of(groupOrderKeys.begin(), groupOrderKeys.end(),
+                if (canProject && !groupedOrderHandled && any_of(groupOrderKeys.begin(), groupOrderKeys.end(),
                         [](const auto& key) { return key.hiddenGroup.has_value(); })) {
                     sortStructuredGroups(true);
                     groupedOrderHandled = true;
@@ -41979,7 +42139,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             slicedNulls = &structuredAggregateResult.nulls;
             slicedOwning = &structuredAggregateResult.typedRows;
         }
-        if (slicedRows && slicedNulls) {
+        if (!groupedBoundsApplied && slicedRows && slicedNulls) {
             size_t count = 0, offset = 0;
             const bool finiteLimit = parseLimitOffset(count, offset);
             if (queryFetchWithTies && !canSliceStructuredPlain) {
@@ -42060,7 +42220,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     if (slicedOwning && *slicedOwning) (*slicedOwning)->resize(retained);
                 }
             }
-        } else {
+        } else if (!groupedBoundsApplied) {
             if (queryFetchWithTies) {
                 throw dbms::DbError(
                     "0A000", "FETCH WITH TIES requires structured plain rows");
@@ -42494,6 +42654,8 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
         }
         ~CurrentSessionScope() { dbms::setCurrentSession(previous); }
     } currentSessionScope(s);
+    if (preparingInheritedGroupExplain)
+        throw dbms::DbError("0A000", "a nested query cannot execute during inherited group planning");
     const size_t commandOffset = dbms::skipLeadingSqlTrivia(inputSql);
     if (commandOffset == std::string::npos) {
         throw dbms::DbError("42601", "unterminated block comment");
