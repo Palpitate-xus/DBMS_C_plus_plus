@@ -23,7 +23,8 @@
         "c9b0b938 uses the effective work_mem captured on sort open, retains a small page in memory when it fits, and sorts larger results in anonymous temporary files. It carries the original row values, NULL flags and stable tie order through the merge.",
         "Compared full and paged results with PostgreSQL 18.6, including text and binary output; checked a 64 KiB session, a 4 MiB session, saving and rolling back the local memory setting, LIMIT 0, and restarts before and after commit.",
         "Verified write and read errors, cancellation, releasing files on close, reuse of a discarded candidate's buffers, and forced exit with an anonymous sort file still open. Sorts can spill without making the preceding grouping operation obey a total memory cap. R177 remains deferred.",
-        "In the paired 16384-row sort test at 64 KiB, peak process resident memory fell from 24488 / 24148 KiB to 14976 / 14976 KiB. Total sort time improved in only one round; the small in-memory page was slightly slower in both."
+        "In the paired 16384-row sort test at 64 KiB, peak process resident memory fell from 24488 / 24148 KiB to 14976 / 14976 KiB. Total sort time improved in only one round; the small in-memory page was slightly slower in both.",
+        "The GCC 13.3 O2 executable matched the CMake artifact and passed the protocol, snapshot, restart, plan and 13 HAVING checks. The complete TCP query matrix covers 512 and 2048 groups, two memory budgets and three page shapes. With 2048 groups at 64 KiB, the deep page took 221.98 / 174.60 ms versus 87.76 / 101.17 ms without work_mem-based spilling."
       ]
     },
     {

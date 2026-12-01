@@ -11,6 +11,8 @@
 
 强制结束数据库再启动时，未提交的地区没有出现在页面中，已提交的地区仍然可见。单独的排序测试也核对了内存与磁盘两种路径的并列次序，处理比内存额度还大的单行，以及磁盘写满、读取失败和取消后的文件清理。另一次测试在临时文件仍打开时强制结束私有进程，未留下临时文件名。[磁盘与清理测试](../tests/grouped_row_sort_spill_test.cpp) · [分页缓存测试](../tests/bounded_sort_runs_test.cpp)
 
+GCC 13.3 的优化构建重复通过了客户端、两连接、执行计划和重启测试，以及 13 组 `HAVING` 对照。又用 512 和 2,048 个地区核对了完整结果、浅分页和深分页。较低内存额度下，2,048 个地区的深分页比未设此上限的旧版慢。[整条查询的耗时](performance-report-2026-10-30.md#inherited-group-spill-query-cost)
+
 这项改动限于已有继承分组计划的排序步骤，分组计算本身仍可能需要额外内存。没有恢复此前暂缓的普通聚合内部排序、去重和计算列调查。[内存和耗时](performance-report-2026-10-30.md#inherited-group-spill-cost) · [范围记录](deferred-scope.md)
 
 <a id="inherited-rollup-order-dec01"></a>
