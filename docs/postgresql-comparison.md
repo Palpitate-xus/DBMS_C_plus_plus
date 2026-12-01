@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 只取一页时，哪些数据还需要排序
+
+PostgreSQL 18.6 允许执行器提示排序只需前 N 行，但排序可以忽略这个提示。SQLite 针对限定行数的排序会保留 `LIMIT + OFFSET` 个候选，遇到更靠前的行就替换当前最靠后的一行。DuckDB 的最终合并可以边生成结果边输出，拿够当前页便停止。[PostgreSQL 排序提示](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/sort/tuplesort.c#L773-L810) · [SQLite 行数限制](https://raw.githubusercontent.com/sqlite/sqlite/master/src/select.c#L843-L865) · [DuckDB 合并设计](https://duckdb.org/2025/09/24/sorting-again#merging)
+
+本库在需要写临时文件时，也把行数限制用于写入各批以及中间合并。排在任意一批前 N 行之后的行，至少有 N 行排在它前面，所以不可能入选全局前 N 行。这样可以少读写临时文件，输入、并列顺序和最终结果保持不变。这个做法不代表三个数据库的磁盘排序实现相同。[测试对照](test-report.md#disk-sort-page-prefix) · [读写量和查询耗时](performance-report-2026-10-30.md#disk-sort-page-prefix-cost)
+
 ## 2026-12-01 · 结果太多时，排序怎样使用临时文件
 
 PostgreSQL 按排序步骤使用 `work_mem`。放不下时会把数据分批排好写进临时文件，再从各批中选出下一行。SQLite 的完整排序也按内存额度生成临时批次，但它的额度来源不是 PostgreSQL 的会话参数。DuckDB 也能一批批合并并输出，分页不必等最后一次合并全部完成。[PostgreSQL 内存设置](https://www.postgresql.org/docs/18/runtime-config-resource.html#GUC-WORK-MEM) · [PostgreSQL 18.6 排序实现](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/sort/tuplesort.c#L5-L50) · [SQLite 排序实现](https://raw.githubusercontent.com/sqlite/sqlite/master/src/vdbesort.c#L68-L93) · [DuckDB 排序设计](https://duckdb.org/2025/09/24/sorting-again#merging)

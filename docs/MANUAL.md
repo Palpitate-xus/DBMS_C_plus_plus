@@ -1619,6 +1619,11 @@ COMMIT;
 
 这个小例子里，排序步骤显示 `"sortMethod": "memory"`。结果较大且超出额度时，排序会分批写临时文件，计划显示 `"sortMethod": "external merge"`。普通 `EXPLAIN` 不执行查询，不会创建这些文件。这个额度约束的是排序步骤，不是整个查询的内存总量。读表和汇总本身仍可能使用额外内存。[内存和磁盘对照](test-report.md#inherited-group-spill-dec01)
 
+<a id="disk-sort-pages"></a>
+#### 只取一页时，减少排序写临时文件
+
+例如在上面的排序语句后加 `LIMIT 4 OFFSET 13`，排序只需要前 17 行。如果必须使用临时文件，每批数据、每次合并都只留最靠前的 17 行，因为更靠后的行不可能进入全体前 17 行。数据库仍会读完该读的数据并计算排序值。没有指定取多少行，或要求保留和末行并列的结果时，不能这样缩短每批数据。[分页实测](test-report.md#disk-sort-page-prefix)
+
 <a id="explain-inherited-groups"></a>
 #### 查看按地区统计时用了哪些表
 

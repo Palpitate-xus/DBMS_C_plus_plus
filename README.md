@@ -18,6 +18,13 @@ cmake --build build/cmake --target dbms_main --parallel 2
 ## 最近更新
 
 <details>
+<summary>只查一页时，排序可以少写临时文件</summary>
+
+如果结果太多，需要分批存到磁盘，数据库会在合并时去掉排在这一页之后的行。返回的内容和顺序不变。
+
+</details>
+
+<details>
 <summary>内存不够也能给各地区的统计结果排序</summary>
 
 把分表里的订单放在一起统计时，如果排序用的内存不够，数据库会把部分结果暂存到磁盘。只看一小页而且内存够用时，排序不需要写临时文件。
@@ -28,13 +35,6 @@ cmake --build build/cmake --target dbms_main --parallel 2
 <summary>各地区的订单统计可以排在总计前面</summary>
 
 没填地区的订单可以单独列出，也会计入总数。按页查看时，整份结果仍然先列各地区的统计，最后列总计。
-
-</details>
-
-<details>
-<summary>每个地区可以用不同的最低订单数</summary>
-
-查询可以从另一张表读取各地区的要求。比如两个地区各有两笔订单，要求至少两笔的会显示，要求至少三笔的不会显示。
 
 </details>
 

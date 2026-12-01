@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-01 · 每个地区可以用不同的最低订单数
+
+查询可以从另一张表读取各地区的要求。比如两个地区各有两笔订单，要求至少两笔的会显示，要求至少三笔的不会显示。
+
+[查询示例](../MANUAL.md#inherited-group-thresholds) · [测试结果](../test-report.md#inherited-having-subqueries-dec01) · [查询耗时](../performance-report-2026-10-30.md#inherited-having-subquery-cost)
+
 ## 2026-12-01 · 查看统计查询实际返回了几个分组
 
 总表和地区表一共存了五笔订单，按地区统计后得到三组。现在可以看到这次查询读了哪些表、用了多少时间、最后返回了几组。
