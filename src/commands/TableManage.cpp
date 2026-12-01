@@ -38196,6 +38196,59 @@ DBStatus StorageEngine::mutatePartitionRows(
     return DBStatus::OK;
 }
 
+struct IncomingForeignKeyTables {
+    std::vector<std::string> inspect;
+    std::set<std::string> lock;
+};
+
+template <class Transaction>
+static IncomingForeignKeyTables findIncomingForeignKeyTables(
+        const StorageEngine& storage, const std::string& database, const std::string& targetName,
+        const TableSchema& target, const Transaction& txn, std::mutex& schemaMutex) {
+    IncomingForeignKeyTables result;
+    const auto names = storage.getTableNames(database);
+    const bool fenced = target.len() != 0 && target.tablename == targetName &&
+        txn.inTransaction && txn.txnDB == database &&
+        ((txn.databaseSharedLock && txn.databaseSharedLock->owns_lock()) ||
+         (txn.databaseExclusiveLock && txn.databaseExclusiveLock->owns_lock()));
+    const auto referencesTarget = [&](const TableSchema& table) {
+        return std::any_of(table.fks.begin(), table.fks.end(),
+            [&](const ForeignKey& key) { return key.refTable == targetName; });
+    };
+    bool frozenDefinitions = false;
+    std::vector<std::optional<bool>> cachedMatches;
+    if (fenced) {
+        // getTableSchema already validated the target. Its transaction
+        // snapshot, when present, stores the actual foreign key definitions.
+        // Reconstructing domains and defaults never changes those definitions.
+        // This probe only needs the names, not the rest of each table schema.
+        std::lock_guard<std::mutex> guard(schemaMutex);
+        if (txn.catalogSnapshot) {
+            frozenDefinitions = true;
+            const auto& schemas = txn.catalogSnapshot->schemas;
+            cachedMatches.resize(names.size());
+            for (size_t i = 0; i < names.size(); ++i) {
+                const auto found = schemas.find(std::make_pair(database, names[i]));
+                if (found != schemas.end()) cachedMatches[i] = referencesTarget(found->second);
+            }
+        }
+    }
+    for (size_t i = 0; i < names.size(); ++i) {
+        const auto& name = names[i];
+        if (!frozenDefinitions && name == targetName) continue;
+        auto hasReference = frozenDefinitions ? cachedMatches[i] : std::optional<bool>{};
+        if (!hasReference.has_value())
+            hasReference = referencesTarget(storage.getTableSchema(database, name));
+        if (!*hasReference) continue;
+        if (frozenDefinitions) result.inspect.push_back(name);
+        if (name != targetName) result.lock.insert(name);
+    }
+    // Some native or DDL rollback paths can lack a frozen schema snapshot.
+    // Preserve the complete second inspection in that case.
+    if (!frozenDefinitions) result.inspect = names;
+    return result;
+}
+
 DBStatus StorageEngine::removeInternal(
     const std::string& dbname, const std::string& tablename,
     const std::vector<std::string>& conditions,
@@ -38411,27 +38464,15 @@ DBStatus StorageEngine::removeInternal(
                 std::set<std::string> restrictTables;
                 DBStatus dependencyScanStatus = DBStatus::OK;
 
-                auto allTables = getTableNames(dbname);
                 // The exact RIDs collected below stay meaningful only while
                 // writers are excluded from every referencing relation. Take
                 // those relation locks before the scan so a concurrent UPDATE
                 // cannot change the FK or recycle a slot between discovery and
                 // the referential action.
-                std::set<std::string> cascadeTables;
-                for (const auto& otherTable : allTables) {
-                    if (otherTable == tablename) continue;
-                    const TableSchema otherTbl =
-                        getTableSchema(dbname, otherTable);
-                    for (size_t fi = 0; fi < otherTbl.fkLen(); ++fi) {
-                        if (otherTbl.fks[fi].refTable == tablename) {
-                            cascadeTables.insert(otherTable);
-                            break;
-                        }
-                    }
-                }
+                const auto candidates = findIncomingForeignKeyTables(
+                    *this, dbname, tablename, tbl, context, catalogSnapshotMutex_);
                 std::vector<std::string> sortedTables(
-                    cascadeTables.begin(), cascadeTables.end());
-                std::sort(sortedTables.begin(), sortedTables.end());
+                    candidates.lock.begin(), candidates.lock.end());
                 std::vector<std::string> acquiredTables;
                 for (const auto& tableName : sortedTables) {
                     if (!lockDataRelation(dbname, tableName, LockManager::LockMode::IntentExclusive)) {
@@ -38447,7 +38488,7 @@ DBStatus StorageEngine::removeInternal(
                     acquiredTables.push_back(tableName);
                 }
 
-                for (const auto& otherTable : allTables) {
+                for (const auto& otherTable : candidates.inspect) {
                     if (dependencyScanStatus != DBStatus::OK) break;
                     TableSchema otherTbl = getTableSchema(dbname, otherTable);
                     for (size_t fi = 0; fi < otherTbl.fkLen(); ++fi) {
@@ -41707,23 +41748,10 @@ DBStatus StorageEngine::updateInternal(
             std::vector<std::string> sortedTables;
             std::vector<std::string> acquiredTables;
             {
-                auto allTables = getTableNames(dbname);
                 DBStatus dependencyScanStatus = DBStatus::OK;
-                std::set<std::string> referencingTables;
-                for (const auto& otherTable : allTables) {
-                    if (otherTable == tablename) continue;
-                    const TableSchema otherTbl =
-                        getTableSchema(dbname, otherTable);
-                    for (size_t fi = 0; fi < otherTbl.fkLen(); ++fi) {
-                        if (otherTbl.fks[fi].refTable == tablename) {
-                            referencingTables.insert(otherTable);
-                            break;
-                        }
-                    }
-                }
-                sortedTables.assign(
-                    referencingTables.begin(), referencingTables.end());
-                std::sort(sortedTables.begin(), sortedTables.end());
+                const auto candidates = findIncomingForeignKeyTables(
+                    *this, dbname, tablename, tbl, context, catalogSnapshotMutex_);
+                sortedTables.assign(candidates.lock.begin(), candidates.lock.end());
                 for (const auto& tableName : sortedTables) {
                     if (!lockDataRelation(dbname, tableName, LockManager::LockMode::IntentExclusive)) {
                         for (const auto& acquired : acquiredTables) {
@@ -41738,7 +41766,7 @@ DBStatus StorageEngine::updateInternal(
                     acquiredTables.push_back(tableName);
                 }
 
-                for (const auto& otherTable : allTables) {
+                for (const auto& otherTable : candidates.inspect) {
                     if (dependencyScanStatus != DBStatus::OK) break;
                     TableSchema otherTbl = getTableSchema(dbname, otherTable);
                     for (size_t fi = 0; fi < otherTbl.fkLen(); ++fi) {

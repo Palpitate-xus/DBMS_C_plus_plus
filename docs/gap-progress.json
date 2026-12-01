@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-01 Avoid reloading unrelated ordinary table definitions for incoming foreign keys",
+      "gap_ids": ["CONS-02", "DML-02", "DML-03"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/incoming_foreign_key_discovery_protocol_e2e_test.py", "tests/foreign_key_statement_visibility_protocol_e2e_test.py"],
+      "verification": [
+        "The old build, optimized candidate and PostgreSQL 18.6 pass the same 116 checks, including a renamed and replaced constraint, rollback to the original constraint, cascade, SET NULL and self reference.",
+        "The local test also verifies active rules and changed rows after forced restarts. Live referencing relations are still locked and rechecked before the existing actions.",
+        "This skips redundant table definition work in fenced transactions. It does not introduce a reverse index, new foreign key actions or more permissive DDL locking."
+      ]
+    },
+    {
       "issue": "2026-12-01 Inherited DELETE evaluates trigger predicates on each actual OLD row",
       "gap_ids": ["DML-03", "DML-05"],
       "status": "partial",

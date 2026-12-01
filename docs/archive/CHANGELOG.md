@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-01 · 从总表也能修改或删除子表里的记录
+
+例如，从订单总表发出修改或删除命令，也会处理地区子表中符合条件的订单。只想改总表时，加上 `ONLY`。
+
+[操作示例](../MANUAL.md#update-and-delete-inherited-records) · [测试结果](../test-report.md#inherited-table-writes-20261201) · [耗时对照](../performance-report-2026-10-30.md#inherited-table-write-cost-20261201)
+
 ## 2026-12-01 · 只查前几条时，排序少写磁盘
 
 例如，按价格找最便宜的 20 件商品。如果排序需要用磁盘，数据库可以少写一些排在后面的商品。查到的商品和顺序不变。

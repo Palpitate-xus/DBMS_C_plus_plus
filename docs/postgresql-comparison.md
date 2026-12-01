@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 删除或改号时，怎样找到有引用的表
+
+PostgreSQL 18.6 的外键触发器按约束编号取定义，并核对触发器关联的表。SQLite 说明了删除主表记录时如何在已知的引用表中找匹配记录，以及为什么建议给引用列建索引。DuckDB 1.4.4 从已绑定的约束直接获取另一张表，再检查常驻数据及事务中的索引。[PostgreSQL 约束读取](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/ri_triggers.c#L2072-L2207) · [SQLite 外键索引](https://sqlite.org/foreignkeys.html#fk_indexes) · [DuckDB 外键检查](https://raw.githubusercontent.com/duckdb/duckdb/v1.4.4/src/storage/data_table.cpp#L491-L553)
+
+本库没有改成 PostgreSQL 的外键触发器体系。事务已锁住数据库定义时，先用已有的表定义找出可能引用目标的表，再按原顺序锁定这些表并重新读取定义。不能依赖事务内的定义时沿用完整检查。这个改动去掉的是无关表的重复定义读取，仍会遍历表名，也没有改变如何查找引用行。[功能测试](test-report.md#incoming-foreign-key-tables-20261201) · [耗时对照](performance-report-2026-10-30.md#incoming-foreign-key-tables-cost-20261201)
+
 ## 2026-12-01 · 删除一行后，何时检查触发器条件
 
 PostgreSQL 先删除当前行，再判断它的 `AFTER DELETE` 条件，只把满足条件的动作留到语句结束时执行。SQLite 也能在逐行删除触发器中用 `OLD` 读取删除前的值，但没有 PostgreSQL 的逐语句触发器。本库现对从普通父表和子表删除的受测路径使用真实的旧值和这套条件检查顺序。不会改成等全部行删完再补查条件，也不表示所有触发器写法已经一致。[PostgreSQL 触发器规则](https://www.postgresql.org/docs/18/trigger-definition.html) · [SQLite 触发器规则](https://www.sqlite.org/lang_createtrigger.html#description) · [本库对照测试](test-report.md#inherited-delete-trigger-when-20261201)
