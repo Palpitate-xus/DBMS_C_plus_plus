@@ -8796,6 +8796,13 @@ private:
             if(lower(insert->override_)=="user")override=StorageEngine::IdentityOverride::User;
             std::vector<SqlRow> images;size_t count=0;
             StorageEngine::InsertBatchSchema batchSchema;
+            // Plain bound INSERT (for example in a stored routine) uses the
+            // same statement-local trigger owner as the ordinary SQL entry.
+            // This does not change the source plan, its open/close lifetime,
+            // or view and partition writes.
+            const bool ownTriggers = !viewSource_ && table_.partitionType == TableSchema::PartitionType::None &&
+                g_engine.inTransaction() && g_engine.transactionDatabase() == session_.currentDB;
+            if (ownTriggers) g_engine.beginInsertStatementTriggers(session_.currentDB, table_, batchSchema);
             const auto write=[&](SqlRow row) {
                 for(const auto& value:insert->preparedDefaults) {
                     const auto& column=physicalColumn(value.first).dataName;
@@ -8830,7 +8837,9 @@ private:
                     write(row);
                 }
             }
-            return result(insertedReturningImages(images,&virtualRows),"INSERT",count);
+            auto output = result(insertedReturningImages(images,&virtualRows),"INSERT",count);
+            if (ownTriggers) g_engine.finishInsertStatementTriggers(batchSchema);
+            return output;
         }
         std::vector<SqlRow> images;size_t count=0;
         if(hasSource_) {

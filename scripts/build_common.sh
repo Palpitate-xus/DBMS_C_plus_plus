@@ -211,6 +211,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/trigger_delete_statement_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/trigger_delete_row_transition_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/trigger_insert_transition_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/trigger_nested_insert_transition_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/trigger_update_transition_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/trigger_transition_generated_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_trigger_transition_protocol_e2e_test.py)
