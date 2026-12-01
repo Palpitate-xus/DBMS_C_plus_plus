@@ -9,9 +9,11 @@
 
 扩展对照还核对了空地区与总计、虚拟列的分组、两层子查询、`EXISTS` 跳过不需要的结果表达式、`ANY` 和 `ALL` 对汇总值及多列比较的处理，以及按列授权。完全不读取外层分组的序列查询只执行一次，读取地区的序列查询则为每组执行一次。`LIMIT 0` 不会读取数据，但仍检查访问门槛表的权限。两次执行同一条参数化语句，门槛分别提高 0 和 1，文本与二进制参数和结果均通过对照。[扩展 SQL 对照](../tests/compat/cases/inherited_having_child_advanced.sql) · [带参数的协议回归](../tests/typed_group_key_protocol_e2e_test.py)
 
-两连接测试中，可重复读一直使用旧门槛，读已提交可以看到另一连接刚保存的门槛，回到保存点后又能读到原门槛。强制终止服务后，未提交的门槛修改不生效，已提交的修改继续生效。冷启动协议用例还检查了以虚拟金额分组后读取门槛，同时核对返回值、列名和类型。[冷启动协议回归](../tests/inherited_table_source_protocol_e2e_test.py)
+两连接测试中，可重复读一直使用旧门槛，读已提交可以看到另一连接刚保存的门槛，回到保存点后又能读到原门槛。强制终止服务后，未提交的门槛修改不生效，已提交的修改继续生效。冷启动协议用例还检查了以虚拟金额分组后读取门槛，同时核对返回值、列名和类型。最终优化构建通过了 13 组 `HAVING` 对照、继承与分组协议测试，相关的六组 C++ 测试也独立通过。[冷启动协议回归](../tests/inherited_table_source_protocol_e2e_test.py) · [查询耗时](performance-report-2026-10-30.md#inherited-having-subquery-cost)
 
 这轮支持的是直接执行的查询，带子查询的继承分组仍不能用 `EXPLAIN` 检查。另一个已有差异与子查询无关。在小计查询里直接写 `ORDER BY grouping(o.zone), o.zone NULLS LAST` 时，本库可能先显示空地区，改用输出别名排序可得到受测查询的正确顺序。[排序差异的复现](../tests/compat/known_gaps/inherited_grouping_qualified_order.sql)
+
+更广的协议测试中，旧版和新版都在扩展协议下先返回布尔列的描述，再报告 `SELECT 1 IN (SELECT 1/0)` 的除零错误。PostgreSQL 18.6 在发送列描述前就返回相同的 `22012`。这项差异与继承分组无关，仍未修复。[协议测试](../tests/quantified_query_demand_protocol_e2e_test.py)
 
 <a id="explain-inherited-groups-dec01"></a>
 ## 2026-12-01 · 查看统计查询实际返回了几个分组

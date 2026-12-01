@@ -13,7 +13,8 @@
         "src/executor/ExecutionPlan.cpp",
         "src/expression/prepared_query_execution.cpp",
         "src/main.cpp",
-        "docs/test-report.md"
+        "docs/test-report.md",
+        "docs/performance-report-2026-10-30.md"
       ],
       "tests": [
         "tests/compat/cases/inherited_group_having_nested.sql",
@@ -25,6 +26,7 @@
       "verification": [
         "edcdc281 matches PostgreSQL 18.6 for scalar, EXISTS, ANY, ALL and row comparisons in ordinary inherited grouped SELECT. Added checks for grouped outer columns, NULL subtotals, permissions, and scalar SQLSTATE 21000 and grouping SQLSTATE 42803.",
         "Checked text and binary parameters and results, one execution of an independent sequence query, repeatable read and read committed visibility, savepoint rollback, and restart before and after a threshold change commits.",
+        "Reusing the executable child reduced 32-group lookup medians from 102.63 / 116.05 ms to 72.55 / 76.04 ms in paired optimized builds. The 8-group result was mixed.",
         "EXPLAIN for grouped subqueries and general decorrelation remain incomplete. The previous qualified NULL ordering mismatch on subtotal queries remains reproducible without a subquery."
       ]
     },

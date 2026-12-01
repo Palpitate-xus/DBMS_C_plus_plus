@@ -6,7 +6,7 @@
 
 PostgreSQL 先检查子查询能否从外层分组读取相应的列。单值子查询没找到记录时返回空值，找到两条或更多时返回 `21000`。对不依赖外层分组的单值子查询，PostgreSQL 可以计算一次并保存结果。SQLite 也在需要时重新运行相关子查询，不过单值形式找到多行时采用第一行。DuckDB 可以把相关子查询改写成连接与汇总，不必为每一组单独查一次。[PostgreSQL 外层分组列检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c#L1459-L1488) · [PostgreSQL 单值子查询](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSubplan.c#L229-L279) · [PostgreSQL 子查询规划](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/subselect.c#L353-L405) · [SQLite 子查询](https://www.sqlite.org/lang_expr.html#correlated_subqueries) · [DuckDB 相关子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)
 
-本库在受测的普通继承分组中遵循 PostgreSQL 的列和行数检查。不依赖外层的子查询结果可以在同一条语句内使用多次，依赖地区的门槛则按组重新读取。能重新接收分组值的子查询会沿用已经准备好的读取步骤，但没有改写成一次连接。带子查询的继承分组暂不能用 `EXPLAIN` 查看。[查询对照](test-report.md#inherited-having-subqueries-dec01)
+本库在受测的普通继承分组中遵循 PostgreSQL 的列和行数检查。不依赖外层的子查询结果可以在同一条语句内使用多次，依赖地区的门槛则按组重新读取。能重新接收分组值的子查询会沿用已经准备好的读取步骤，但没有改写成一次连接。512 笔订单分成 32 组时，直接查询两轮耗时 84.76 和 74.34 毫秒，PostgreSQL 18.6 分别为 2.98 和 2.65 毫秒。带子查询的继承分组暂不能用 `EXPLAIN` 查看。[查询对照](test-report.md#inherited-having-subqueries-dec01) · [计时与复测方法](performance-report-2026-10-30.md#inherited-having-subquery-cost)
 
 ## 2026-12-01 · 查看分组统计实际返回的行数
 
