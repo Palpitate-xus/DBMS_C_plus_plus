@@ -2,6 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="delete-shared-page-recovery-20261201"></a>
+## 2026-12-01 · 按页读取仍返回正确的删除记录
+
+相同的 64 行夹具分别测试无外键引用和有外键引用的情况，核对空值、文字 `NULL`、空字符串、长备注和二进制返回值。按页读取不改变保存点恢复或外键动作的规则。PostgreSQL 18.6 对应的 34 项删除检查和 116 项外键检查通过。[删除和重启测试](../tests/delete_page_batch_recovery_protocol_e2e_test.py) · [外键和重启测试](../tests/incoming_foreign_key_discovery_protocol_e2e_test.py) · [数据页取用次数](performance-report-2026-10-30.md#delete-shared-page-reads-20261201)
+
+本库调试构建通过了 33 项删除与强制重启检查和 116 项外键检查，也通过写两处日志失败、恢复原行和索引、行锁超时、死锁及回到保存点后的解锁测试。未运行全仓测试。
+
 <a id="nested-insert-trigger-change-set-20261201"></a>
 ## 2026-12-01 · 删除后自动归档，两层触发器各读自己的记录
 

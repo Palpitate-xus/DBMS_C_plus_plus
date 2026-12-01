@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 批量删除怎样避免重复取用数据
+
+SQLite 通过页缓存取得 B 树记录，DuckDB 让执行算子一次处理一组值。这里采用的是更局部的做法。本库保留现有行锁和外键检查，锁定本次真正要删除的行后，把同一页中选中的行一次复制出来，不改变各行在结果里的内容。[SQLite 页缓存](https://www3.sqlite.org/matrix/fileio.html) · [DuckDB 执行格式](https://duckdb.org/docs/current/internals/vector) · [实际取用次数](performance-report-2026-10-30.md#delete-shared-page-reads-20261201)
+
 ## 2026-12-01 · 触发器怎样看到整批改动
 
 PostgreSQL 18.6 按被改动的表和操作收集记录。同一条语句里的逐行和逐语句触发器可以共用这批记录。SQLite 只在逐行触发器中提供当前行的 `OLD` 和 `NEW`。DuckDB 的 `MERGE … RETURNING` 把改动直接返回给调用方，不是给触发器提供一张可查询的表。[PostgreSQL 如何收集记录](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/trigger.c#L4625-L4648) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html#description) · [DuckDB MERGE](https://duckdb.org/docs/stable/sql/statements/merge_into.html#returning)

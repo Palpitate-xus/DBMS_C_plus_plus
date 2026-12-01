@@ -11390,22 +11390,9 @@ bool StorageEngine::readRowByRid(PageAllocator* pa, int64_t rid, std::string& ro
     return readRowByRid(pa, rid, rowBuffer, tbl, nullptr);
 }
 
-bool StorageEngine::readRowByRid(PageAllocator* pa, int64_t rid,
-                                  std::string& rowBuffer,
-                                  const TableSchema& tbl,
-                                  std::vector<bool>* nullColumns) const {
-    if (!pa) return false;
-    uint32_t pageId = 0;
-    uint16_t slotId = 0;
-    decodeRid(rid, pageId, slotId);
-    char* buf = pa->fetchPage(pageId);
-    if (!buf) return false;
-    struct PagePin {
-        PageAllocator& allocator;
-        uint32_t page;
-        ~PagePin() { allocator.unpinPage(page); }
-    } pin{*pa, pageId};
-    PageWrapper page(buf, pa->pageSize(), tbl.formatVersion);
+static bool copyHeapRowPayload(PageWrapper& page, uint16_t slotId,
+                              const TableSchema& tbl, std::string& rowBuffer,
+                              std::vector<bool>* nullColumns) {
     const char* data = nullptr;
     size_t len = 0;
     bool ok = page.read(slotId, data, len);
@@ -11427,6 +11414,25 @@ bool StorageEngine::readRowByRid(PageAllocator* pa, int64_t rid,
     // as soon as its pin count reaches zero.
     rowBuffer = stripRowHeader(data, len, tbl.formatVersion, tbl.len());
     return true;
+}
+
+bool StorageEngine::readRowByRid(PageAllocator* pa, int64_t rid,
+                                  std::string& rowBuffer,
+                                  const TableSchema& tbl,
+                                  std::vector<bool>* nullColumns) const {
+    if (!pa) return false;
+    uint32_t pageId = 0;
+    uint16_t slotId = 0;
+    decodeRid(rid, pageId, slotId);
+    char* buf = pa->fetchPage(pageId);
+    if (!buf) return false;
+    struct PagePin {
+        PageAllocator& allocator;
+        uint32_t page;
+        ~PagePin() { allocator.unpinPage(page); }
+    } pin{*pa, pageId};
+    PageWrapper page(buf, pa->pageSize(), tbl.formatVersion);
+    return copyHeapRowPayload(page, slotId, tbl, rowBuffer, nullColumns);
 }
 
 bool StorageEngine::readVisibleRowByRid(const std::string& dbname, PageAllocator* pa,
@@ -38686,23 +38692,26 @@ DBStatus StorageEngine::removeInternal(
 
     // Check foreign key references and apply ON DELETE actions
     {
-        struct DeletedReferencedRow {
-            std::string row;
-            std::vector<bool> nullColumns;
-        };
-        std::vector<DeletedReferencedRow> deletedReferencedRows;
-        deletedReferencedRows.reserve(toDelete.size());
-        for (int64_t rid : toDelete) {
-            DeletedReferencedRow deleted;
-            if (!readRowByRid(
-                    pa, rid, deleted.row, tbl, &deleted.nullColumns)) {
-                lockManager_.unlock(tablename);
-                return DBStatus::IO_ERROR;
+        const auto candidates = findIncomingForeignKeyTables(
+            *this, dbname, tablename, tbl, context, catalogSnapshotMutex_);
+        // Only the FK consumer needs this preliminary image. The regular
+        // write still reads the locked versions below, after any cascade.
+        if (!candidates.inspect.empty() || !candidates.lock.empty()) {
+            struct DeletedReferencedRow {
+                std::string row;
+                std::vector<bool> nullColumns;
+            };
+            std::vector<DeletedReferencedRow> deletedReferencedRows;
+            deletedReferencedRows.reserve(toDelete.size());
+            for (int64_t rid : toDelete) {
+                DeletedReferencedRow deleted;
+                if (!readRowByRid(pa, rid, deleted.row, tbl, &deleted.nullColumns)) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::IO_ERROR;
+                }
+                deletedReferencedRows.push_back(std::move(deleted));
             }
-            deletedReferencedRows.push_back(std::move(deleted));
-        }
 
-        if (!deletedReferencedRows.empty()) {
                 // Scan all other tables for FK references and collect actions
                 struct CascadeAction { std::string table; int64_t rid; };
                 struct SetNullAction { std::string table; int64_t rid; std::vector<size_t> colIndices; };
@@ -38716,8 +38725,6 @@ DBStatus StorageEngine::removeInternal(
                 // those relation locks before the scan so a concurrent UPDATE
                 // cannot change the FK or recycle a slot between discovery and
                 // the referential action.
-                const auto candidates = findIncomingForeignKeyTables(
-                    *this, dbname, tablename, tbl, context, catalogSnapshotMutex_);
                 std::vector<std::string> sortedTables(
                     candidates.lock.begin(), candidates.lock.end());
                 std::vector<std::string> acquiredTables;
@@ -38978,15 +38985,46 @@ DBStatus StorageEngine::removeInternal(
     std::vector<std::vector<bool>> nullColumnsToDelete;
     rowsToDelete.reserve(toDelete.size());
     nullColumnsToDelete.reserve(toDelete.size());
-    for (int64_t rid : rowRids) {
-        std::string row;
-        std::vector<bool> nullColumns;
-        if (!readRowByRid(pa, rid, row, tbl, &nullColumns)) {
-            lockManager_.unlock(tablename);
-            return DBStatus::IO_ERROR;
+    const bool groupReads = context.inTransaction && context.txnDB == dbname &&
+        usesHeapTupleHeader(tbl.formatVersion);
+    for (size_t first = 0; first < rowRids.size();) {
+        checkForQueryInterrupt();
+        const auto pageId = static_cast<uint32_t>(static_cast<uint64_t>(rowRids[first]) >> 32);
+        size_t end = first + 1;
+        if (groupReads)
+            while (end < rowRids.size() && (static_cast<uint64_t>(rowRids[end]) >> 32) == pageId)
+                ++end;
+        if (end == first + 1) {
+            if (!readRowByRid(pa, rowRids[first], rowsToDelete.emplace_back(), tbl,
+                              &nullColumnsToDelete.emplace_back())) {
+                lockManager_.unlock(tablename);
+                return DBStatus::IO_ERROR;
+            }
+        } else {
+            // Copy the selected slots together. Never run expressions,
+            // TOAST reads or row triggers while the page is pinned.
+            const auto readPage = [&] {
+                HeapPageGuard pageGuard{lockManager_, *pa, dbname, tablename, pageId};
+                if (!pageGuard.acquireShared()) return DBStatus::LOCK_CONFLICT;
+                char* data = pa->fetchPage(pageId);
+                if (!data) return DBStatus::IO_ERROR;
+                pageGuard.pinned = true;
+                PageWrapper page(data, pa->pageSize(), tbl.formatVersion);
+                for (size_t i = first; i < end; ++i) {
+                    const auto selectedSlot = static_cast<uint16_t>(rowRids[i] & UINT16_MAX);
+                    if (!copyHeapRowPayload(page, selectedSlot, tbl, rowsToDelete.emplace_back(),
+                                            &nullColumnsToDelete.emplace_back()))
+                        return DBStatus::IO_ERROR;
+                }
+                return DBStatus::OK;
+            };
+            const auto status = readPage();
+            if (status != DBStatus::OK) {
+                lockManager_.unlock(tablename);
+                return status;
+            }
         }
-        rowsToDelete.push_back(std::move(row));
-        nullColumnsToDelete.push_back(std::move(nullColumns));
+        first = end;
     }
 
     // Resolve every OLD image while its external chunks still exist.  The
