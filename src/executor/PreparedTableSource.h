@@ -55,6 +55,9 @@ std::vector<std::string> inheritedTableDescendants(StorageEngine& engine,
     const std::string& database, const std::string& parent);
 bool supportsInheritedTableSource(StorageEngine& engine, const std::string& database,
     const TableSchema& parent, const std::vector<std::string>& descendants);
+OpPtr makeInheritedGroupPlan(StorageEngine& engine, const PlanContext& context,
+    const TableSchema& parent, std::shared_ptr<PreparedQuery> query,
+    const std::vector<std::string>& descendants);
 OpPtr makeInheritedTableSource(StorageEngine& engine, const std::string& database,
     const TableSchema& parent, const PreparedQuery::SourceRange& range,
     const std::vector<std::string>& descendants, bool allColumns = false);

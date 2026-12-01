@@ -1,0 +1,13 @@
+CREATE TABLE mask_sales (shop int, qty int);
+INSERT INTO mask_sales VALUES (1,2),(NULL,3);
+SELECT shop,grouping(shop) FROM mask_sales GROUP BY shop ORDER BY shop;
+SELECT shop,grouping(shop) FROM mask_sales GROUP BY 1 ORDER BY shop;
+SELECT shop AS region,grouping(shop) FROM mask_sales GROUP BY region ORDER BY region;
+SELECT shop,qty,grouping(qty,shop) FROM mask_sales GROUP BY CUBE(shop,qty) ORDER BY grouping(qty,shop),shop NULLS LAST,qty NULLS LAST;
+SELECT grouping(qty) FROM mask_sales GROUP BY shop;
+SELECT grouping() FROM mask_sales GROUP BY shop;
+SELECT grouping(DISTINCT shop) FROM mask_sales GROUP BY shop;
+SELECT grouping(shop) FILTER (WHERE true) FROM mask_sales GROUP BY shop;
+SELECT grouping(shop) OVER () FROM mask_sales GROUP BY shop;
+SELECT grouping(shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop,shop) FROM mask_sales GROUP BY shop;
+DROP TABLE mask_sales;

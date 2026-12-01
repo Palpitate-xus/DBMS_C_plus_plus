@@ -239,6 +239,7 @@ public:
     size_t assignmentOuterCount = 0;
     std::set<size_t> assignmentOuterReferences;
     std::vector<const Stmt*> statementOwners;
+    std::map<const Stmt*, std::vector<const FunctionCallExpr*>> groupingCalls;
     std::vector<const Ctes*> cteScopes;
     std::map<const Stmt*, std::vector<const Expr*>> projectionLeaves;
     std::map<const Expr*,uint32_t> valueTypeOids;
@@ -1690,7 +1691,9 @@ public:
                 return call->resolvedResultType;
             }
             std::vector<size_t> functionReferences;
-            const bool collectReferences=!expressionContexts.empty();
+            const auto grammarOperation = SQLParser::toLower(call->funcName);
+            const bool groupingOperation = call->schema.empty() && grammarOperation == "grouping";
+            const bool collectReferences = groupingOperation || !expressionContexts.empty();
             if(collectReferences)columnReferences.push_back(&functionReferences);
             struct RestoreFunctionReferences {
                 std::vector<std::vector<size_t>*>& stack;bool active;
@@ -1710,7 +1713,6 @@ public:
                     call->args.pop_back();
                 }
             }
-            const auto grammarOperation = SQLParser::toLower(call->funcName);
             if (betweenSyntax(*call) && call->args.size() == 3) {
                 for (const auto& argument : call->args)
                     between_input_detail::validateLiteralCasts(argument.get());
@@ -1834,9 +1836,15 @@ public:
             // OVER. Unused window definitions belong to a later stage.
             if (!clause || std::string_view(clause) != "VALUES") window(call->over, scopes);
             const auto* owner = dynamic_cast<const SelectStmt*>(statementOwner);
-            if (collectReferences && call->schema.empty() && grammarOperation == "grouping") {
-                if (const auto* aggregateClause = restrictedClause(aggregateOwner(scopes, functionReferences)))
-                    throw DbError("42803", std::string("grouping operations are not allowed in ") + aggregateClause);
+            if (groupingOperation) {
+                if (call->args.size() > 31) throw DbError("54023", "GROUPING must have fewer than 32 arguments");
+                const auto* level = aggregateOwner(scopes, functionReferences);
+                if (const auto* clauseName = restrictedClause(level))
+                    throw DbError("42803", std::string("grouping operations are not allowed in ") + clauseName);
+                if (!level) throw DbError("42803", "GROUPING requires a grouped query");
+                groupingCalls[level].push_back(call);
+                call->resolvedResultType = declaredType("integer", call);
+                return call->resolvedResultType;
             }
             if (owner && owner->functionSourceProducer && metadata.aggregateFunction &&
                 metadata.aggregateFunction(call)) {
@@ -3310,11 +3318,7 @@ public:
                     columns.push_back(std::move(descriptor));
                 }
             }
-            const auto identity=[&](size_t ordinal) {
-                const auto& projection=projected.at(ordinal);
-                ColumnRefExpr source;
-                source.binding=projection.column;
-                const Expr* value=projection.column?static_cast<const Expr*>(&source):projection.expression;
+            const auto expressionKey = [&](const Expr* value) {
                 if(metadata.outputExpressionIdentity)return metadata.outputExpressionIdentity(value,result,select);
                 return ExprHelper::preparedSortExpressionIdentity(value,result,[](const ColumnRefExpr& column) {
                     if(!column.binding)throw DbError("XX000","output equality lost its source binding");
@@ -3322,6 +3326,13 @@ public:
                     return std::to_string(binding.scopeDepth)+":"+std::to_string(binding.sourceOrdinal)+":"+
                         std::to_string(binding.columnOrdinal)+":"+binding.declaredType;
                 },"",nullptr,false,select);
+            };
+            const auto identity=[&](size_t ordinal) {
+                const auto& projection=projected.at(ordinal);
+                ColumnRefExpr source;
+                source.binding=projection.column;
+                const Expr* value=projection.column?static_cast<const Expr*>(&source):projection.expression;
+                return expressionKey(value);
             };
             // SQL92 GROUP BY resolves a bare name against this query's inputs first,
             // then its output list. Reuse the ordinal path for a resolved output.
@@ -3473,6 +3484,28 @@ public:
                 for (auto& row : select->valuesRows) for (auto& value : row) expression(value, scopes);
             if (select->setOpRhs)
                 return setColumns(*select,std::move(columns),bindSetOperand(*select->setOpRhs,outer,ctes),outer);
+            if (const auto found = groupingCalls.find(select); found != groupingCalls.end()) {
+                std::set<std::string> keys;
+                const auto addKey = [&](const Expr* value) {
+                    const auto* ordinal = dynamic_cast<const LiteralExpr*>(value);
+                    if (ordinal && ordinal->typeName.empty() && decimalIntegerConstant(ordinal->value)) {
+                        size_t number = 0;
+                        const auto& text = ordinal->value;
+                        if (std::from_chars(text.data(), text.data()+text.size(), number).ec == std::errc{} &&
+                            number && number <= projected.size()) {
+                            keys.insert(identity(number - 1));
+                            return;
+                        }
+                    }
+                    keys.insert(expressionKey(value));
+                };
+                for (const auto& key : select->groupBy) addKey(key.get());
+                for (const auto& set : select->groupByElems) for (const auto& key : set.exprs) addKey(key.get());
+                for (const auto* call : found->second) for (const auto& arg : call->args)
+                    if (!keys.count(expressionKey(arg.get())))
+                        throw DbError("42803", "arguments to GROUPING must be grouping expressions of the associated query level");
+                groupingCalls.erase(found);
+            }
             return columns;
         }
         if (auto* insert = dynamic_cast<InsertStmt*>(&node)) {

@@ -42,6 +42,16 @@ def quoted_groups(client, sock):
             assert client.data_row_values(messages) == values, (sql, messages)
             assert messages[-2:] == [(b"C", f"SELECT {len(expected)}".encode() + b"\0"), (b"Z", b"I")]
 
+    wire.command('CREATE TABLE region_groups(region int,qty int)', 'CREATE TABLE')
+    wire.command('CREATE TABLE coastal_groups(qty int,region int)', 'CREATE TABLE')
+    wire.command('ALTER TABLE coastal_groups INHERIT region_groups', 'ALTER TABLE')
+    wire.command('INSERT INTO region_groups VALUES(1,4),(NULL,5)', 'INSERT 0 2')
+    wire.command('INSERT INTO coastal_groups(region,qty) VALUES(1,6),(2,7),(NULL,NULL)', 'INSERT 0 3')
+    group_fields = [('region', 23, 4), ('count', 20, 8), ('sum', 20, 8)]
+    check('SELECT region,count(*),sum(qty) FROM region_groups GROUP BY region ORDER BY region NULLS LAST',
+          group_fields, [(1, 2, 10), (2, 1, 7), (None, 2, 5)])
+    check('SELECT region,count(*),sum(qty) FROM ONLY region_groups GROUP BY region ORDER BY region NULLS LAST',
+          group_fields, [(1, 1, 4), (None, 1, 5)])
     check('SELECT a+b AS calculated,"a+b" AS stored,count(*) FROM shifts '
           'GROUP BY a+b,"a+b" ORDER BY a+b,"a+b"',
           [('calculated', 23, 4), ('stored', 23, 4), ('count', 20, 8)],

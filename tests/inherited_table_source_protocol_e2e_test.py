@@ -128,11 +128,15 @@ def steps(prefix):
     add('cold-sequence', "SELECT nextval('" + sequence + "')", [['6']], [20], ['nextval'])
     add('cold-parent-formula', 'SELECT amount FROM ' + totals + ' ORDER BY id', [['12'], ['13']], [23], ['amount'])
     add('cold-child-formula', 'SELECT amount FROM ' + local_totals + ' ORDER BY id', [['22'], ['23']], [23], ['amount'])
+    add('cold-virtual-groups', 'SELECT amount,count(*) FROM ' + totals + ' GROUP BY amount ORDER BY amount',
+        [['12', '1'], ['13', '1']], [23,20], ['amount','count'])
+    add('cold-diamond-groups', 'SELECT count(*),count(t) FROM ' + parent + ' GROUP BY id % 2 ORDER BY id % 2',
+        [['3', '2'], ['4', '4']], [20,20], ['count','count'])
     return commands, [parent, first, second, grandchild, diamond, reordered, wide_parent, wide_child, totals, local_totals], ['DROP SEQUENCE IF EXISTS ' + sequence]
 
 
 def main():
-    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=76)
+    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=78)
 
 
 if __name__ == '__main__':

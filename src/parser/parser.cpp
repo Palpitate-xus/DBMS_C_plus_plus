@@ -3566,6 +3566,12 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
                 ++k2;
             }
         }
+        const bool groupingOperation = func->schema.empty() && fnLow == "grouping";
+        const auto invalidGroupingSyntax = [] {
+            const DbError error("42601", "GROUPING requires a comma-separated list of expressions");
+            retainDeclarationSyntaxError(error);
+            throw error;
+        };
         const bool arraySortCall = (fnLow == "array_sort" || func->funcName == "\"array_sort\"") &&
             (func->schema.empty() || SQLParser::toLower(func->schema) == "pg_catalog" ||
              func->schema == "\"pg_catalog\"");
@@ -3605,12 +3611,14 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
                 break;
             }
             if (SQLParser::toLower(tokens[pos]) == "distinct") {
+                if (groupingOperation) invalidGroupingSyntax();
                 func->distinct = true;
                 ++pos;
                 continue;
             }
             // ORDER BY inside aggregate (e.g., ARRAY_AGG(x ORDER BY y))
             if (SQLParser::toLower(tokens[pos]) == "order") {
+                if (groupingOperation) invalidGroupingSyntax();
                 // Keep the input and sort keys separate even when a stored
                 // scalar has the same name. Binding resolves its actual role.
                 CatalogManager::QualifiedName routine;
@@ -3724,6 +3732,11 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
             }
         }
         if (pos < tokens.size() && tokens[pos] == ")") ++pos;
+
+        if (groupingOperation && (func->args.empty() || !func->namedArgs.empty() ||
+            (pos < tokens.size() && (SQLParser::toLower(tokens[pos]) == "filter" ||
+                                     SQLParser::toLower(tokens[pos]) == "over"))))
+            invalidGroupingSyntax();
 
         // FILTER (WHERE ...)
         if (pos + 2 < tokens.size() && SQLParser::toLower(tokens[pos]) == "filter"

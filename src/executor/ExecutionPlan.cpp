@@ -7049,56 +7049,76 @@ public:
     bool next(std::string& raw) override {
         NextInstrument instrument(this);
         hasRow_ = false;
-        checkForQueryInterrupt();
-        while (source_ < sources_.size()) {
-            const auto& part = sources_[source_];
-            // The outer SQL command owns the same ReadView for every heap.
-            if (!cursor_) cursor_ = engine_.beginHeapScan(database_, part.schema.tablename, part.schema);
-            HeapScanRow row;
-            if (!cursor_->next(row)) {
-                cursor_.reset();
-                ++source_;
-                recordTableScan(database_, part.schema.tablename, std::exchange(rowsRead_, 0), false, true);
-                continue;
-            }
-            std::vector<std::string> values;
-            std::vector<bool> nulls;
-            if (!selected_.empty() && !detail::decodeStoredRowProjection(engine_, database_, row.data, part.schema,
-                    row.nulls, selected_, values, nulls))
-                throw DbError("58030", "could not read inherited row values");
-            RowContext context = outer_;
-            for (size_t position = 0; position < part.parentOrdinals.size(); ++position) {
-                const auto i = part.parentOrdinals[position];
-                const auto& field = parent_.cols[i];
-                const auto& metadata = declaration_[i].typeMetadata;
-                const auto type = ExprHelper::canonicalResultTypeName(field.dataType +
-                    (field.isArray ? "[]" : ""));
-                uint32_t domainOid = 0;
-                if (field.isArray && !field.domainName.empty() && metadata &&
-                    metadata->kind == DatumKind::Array && metadata->actualOid != metadata->codecOid)
-                    domainOid = metadata->actualOid;
-                ExprValue value(type, std::move(values[position]), nulls[position]);
-                if (stored_regtype_detail::columnType(field.dataType)) {
-                    const auto catalog = regtype_detail::metadata(engine_, database_);
-                    value = stored_regtype_detail::load(value.value, field.isArray, value.isNull,
-                        catalog, currentSession(), metadata, field.dataType, domainOid);
-                } else if (field.isArray &&
-                           !compound_value_detail::decodeArrayStorageInput(value, metadata, {}, domainOid) && domainOid) {
-                    throw DbError("XX001", "could not decode inherited array domain value");
+        std::vector<std::string> values;
+        std::vector<bool> nulls;
+        const auto* ordinals = readProjection(values, nulls);
+        if (!ordinals) return false;
+        row_ = boundContext(*ordinals, std::move(values), nulls);
+        hasRow_ = true;
+        raw.clear();
+        instrument.emitted = true;
+        return true;
+    }
+
+    void prepareGroup(std::shared_ptr<PreparedQuery> query, SelectStmt& select) {
+        groupExecution_ = std::make_shared<PreparedQueryExecution>(std::move(query), &engine_, database_);
+        groupPredicate_ = select.whereClause.get();
+        if (groupPredicate_) {
+            groupExecution_->prepareExpression(groupPredicate_);
+            groupExecution_->planExpressionConstants(groupPredicate_);
+        }
+        // A grouping key need not appear in the SELECT list. Inputs to HAVING,
+        // aggregate filters and aggregate-local ORDER BY can also be hidden.
+        bool all = false;
+        const auto demand = [&](const auto& self, Expr* value) -> void {
+            if (!value || all) return;
+            if (value->preparedSubquery) { all = true; return; }
+            if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(value)) {
+                if (ref->isWildcard) { all = true; return; }
+                if (ref->binding && ref->binding->sourceOrdinal == sourceOrdinal_) {
+                    if (ref->binding->columnOrdinal >= parent_.len())
+                        throw DbError("XX000", "grouping column is outside its parent descriptor");
+                    selectField(ref->binding->columnOrdinal);
                 }
-                value.collation = field.collation;
-                context.setBoundColumn(sourceOrdinal_, i, std::move(value));
+                return;
             }
-            for (const auto& [ordinal, read] : virtualReads_)
-                context.setGeneratedBound(sourceOrdinal_, ordinal, read, true);
-            row_ = std::move(context);
-            hasRow_ = true;
-            ++rowsRead_;
-            raw.clear();
+            prepared_window_detail::spec_detail::valueChildren(value, [&](Expr* child) { self(self, child); });
+        };
+        for (const auto& item : select.selectList) demand(demand, item.expr.get());
+        for (const auto& key : select.groupBy) demand(demand, key.get());
+        for (const auto& set : select.groupByElems)
+            for (const auto& key : set.exprs) demand(demand, key.get());
+        demand(demand, groupPredicate_);
+        demand(demand, select.having.get());
+        for (const auto& key : select.orderBy) demand(demand, key.expr.get());
+        if (all) for (size_t i = 0; i < parent_.len(); ++i) selectField(i);
+    }
+
+    bool nextGroupRow(std::vector<std::string>& cells, std::vector<bool>& nulls) {
+        NextInstrument instrument(this);
+        std::vector<std::string> values;
+        std::vector<bool> bits;
+        while (const auto* ordinals = readProjection(values, bits)) {
+            if (groupPredicate_) {
+                const auto row = boundContext(*ordinals, values, bits);
+                const auto keep = groupExecution_->evaluate(groupPredicate_, row);
+                if (keep.isNull || !keep.asBool()) continue;
+            }
+            cells.resize(parent_.len());
+            nulls.assign(parent_.len(), true);
+            for (size_t j = 0; j < ordinals->size(); ++j) {
+                const size_t i = (*ordinals)[j];
+                cells[i] = std::move(values[j]);
+                nulls[i] = bits[j];
+            }
             instrument.emitted = true;
             return true;
         }
         return false;
+    }
+
+    ScanOrigin scanOrigin() const override {
+        return groupExecution_ ? ScanOrigin{&engine_, database_, parent_.tablename, 0} : ScanOrigin{};
     }
 
     bool supportsPreparedContexts() const override { return true; }
@@ -7140,6 +7160,58 @@ public:
     std::string preparedPlanNodeName() const override { return "Append"; }
 
 private:
+    const std::vector<size_t>* readProjection(std::vector<std::string>& values, std::vector<bool>& nulls) {
+        checkForQueryInterrupt();
+        while (source_ < sources_.size()) {
+            const auto& part = sources_[source_];
+            // The outer SQL command owns the same ReadView for every heap.
+            if (!cursor_) cursor_ = engine_.beginHeapScan(database_, part.schema.tablename, part.schema);
+            HeapScanRow row;
+            if (!cursor_->next(row)) {
+                cursor_.reset();
+                ++source_;
+                recordTableScan(database_, part.schema.tablename, std::exchange(rowsRead_, 0), false, true);
+                continue;
+            }
+            if (!selected_.empty() && !detail::decodeStoredRowProjection(engine_, database_, row.data, part.schema,
+                    row.nulls, selected_, values, nulls))
+                throw DbError("58030", "could not read inherited row values");
+            ++rowsRead_;
+            return &part.parentOrdinals;
+        }
+        return nullptr;
+    }
+
+    RowContext boundContext(const std::vector<size_t>& ordinals, std::vector<std::string> values,
+                            const std::vector<bool>& nulls) const {
+        RowContext context = outer_;
+        for (size_t position = 0; position < ordinals.size(); ++position) {
+            const auto i = ordinals[position];
+            const auto& field = parent_.cols[i];
+            const auto& metadata = declaration_[i].typeMetadata;
+            const auto type = ExprHelper::canonicalResultTypeName(field.dataType +
+                (field.isArray ? "[]" : ""));
+            uint32_t domainOid = 0;
+            if (field.isArray && !field.domainName.empty() && metadata &&
+                metadata->kind == DatumKind::Array && metadata->actualOid != metadata->codecOid)
+                domainOid = metadata->actualOid;
+            ExprValue value(type, std::move(values[position]), nulls[position]);
+            if (stored_regtype_detail::columnType(field.dataType)) {
+                const auto catalog = regtype_detail::metadata(engine_, database_);
+                value = stored_regtype_detail::load(value.value, field.isArray, value.isNull,
+                    catalog, currentSession(), metadata, field.dataType, domainOid);
+            } else if (field.isArray &&
+                       !compound_value_detail::decodeArrayStorageInput(value, metadata, {}, domainOid) && domainOid) {
+                throw DbError("XX001", "could not decode inherited array domain value");
+            }
+            value.collation = field.collation;
+            context.setBoundColumn(sourceOrdinal_, i, std::move(value));
+        }
+        for (const auto& [ordinal, read] : virtualReads_)
+            context.setGeneratedBound(sourceOrdinal_, ordinal, read, true);
+        return context;
+    }
+
     void selectField(size_t ordinal) {
         const auto& field = parent_.cols[ordinal];
         if (field.generatedKind != 'v') {
@@ -7164,6 +7236,8 @@ private:
     QueryRowDescriptor declaration_;
     GeneratedRelationPtr generated_;
     std::map<size_t, GeneratedReadPtr> virtualReads_;
+    std::shared_ptr<PreparedQueryExecution> groupExecution_;
+    Expr* groupPredicate_ = nullptr;
     std::vector<std::string> names_;
     std::vector<uint64_t> generations_;
     std::set<std::string> selected_;
@@ -7190,7 +7264,7 @@ bool supportsInheritedTableSource(StorageEngine& engine, const std::string& data
     return true;
 }
 
-OpPtr makeInheritedTableSource(StorageEngine& engine, const std::string& database,
+static std::unique_ptr<InheritedTableScanOp> makeInheritedScan(StorageEngine& engine, const std::string& database,
     const TableSchema& parent, const PreparedQuery::SourceRange& range,
     const std::vector<std::string>& descendants, bool allColumns) {
     if (range.mergedUsing || range.columns.size() != parent.len())
@@ -7203,6 +7277,36 @@ OpPtr makeInheritedTableSource(StorageEngine& engine, const std::string& databas
         generations.push_back(engine.getTableSchema(database, name).physicalRelationId);
     return std::make_unique<InheritedTableScanOp>(engine, database, parent,
         range, std::move(relations), std::move(generations), range.ordinal, allColumns);
+}
+
+OpPtr makeInheritedTableSource(StorageEngine& engine, const std::string& database,
+    const TableSchema& parent, const PreparedQuery::SourceRange& range,
+    const std::vector<std::string>& descendants, bool allColumns) {
+    return makeInheritedScan(engine, database, parent, range, descendants, allColumns);
+}
+
+static OpPtr makeGroupedAggregate(OpPtr source, const TableSchema& table, const PlanContext& context,
+                                  int workers) {
+    const bool hasGroupingMask = std::any_of(context.aggregateItems.begin(), context.aggregateItems.end(),
+        [](const auto& item) { return item.func == "grouping"; });
+    if (workers > 1 && context.groupingSets.empty() && context.havingConds.empty() && !hasGroupingMask)
+        return std::make_unique<ParallelGroupAggregateOp>(std::move(source), table, context.groupByCols,
+            context.aggregateItems, context.havingConds, workers);
+    return std::make_unique<GroupAggregateOp>(std::move(source), table, context.groupByCols,
+        context.groupingSets, context.aggregateItems, context.havingConds);
+}
+
+OpPtr makeInheritedGroupPlan(StorageEngine& engine, const PlanContext& context,
+    const TableSchema& parent, std::shared_ptr<PreparedQuery> query,
+    const std::vector<std::string>& descendants) {
+    auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
+    if (!select || !select->fromClause || select->fromClause->only) return {};
+    const auto range = std::find_if(query->sourceRanges.begin(), query->sourceRanges.end(),
+        [&](const auto& r) { return r.owner == select && r.source == select->fromClause.get() && !r.mergedUsing; });
+    if (range == query->sourceRanges.end()) throw DbError("XX000", "grouping lost its inherited source");
+    auto source = makeInheritedScan(engine, context.dbname, parent, *range, descendants, false);
+    source->prepareGroup(std::move(query), *select);
+    return makeGroupedAggregate(std::move(source), parent, context, QueryPlanner::parallelWorkers());
 }
 
 OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
@@ -13456,6 +13560,12 @@ static GroupingKeys bindGroupingKeys(const TableSchema& table, const std::vector
 static std::vector<GroupInputRow> readGroupedInput(Operator& source, const TableSchema& table,
         const GroupingKeys& keys, const std::vector<StorageEngine::AggItem>& items,
         const std::vector<std::string>& having) {
+    if (auto* inherited = dynamic_cast<InheritedTableScanOp*>(&source)) {
+        std::vector<GroupInputRow> input;
+        GroupInputRow row;
+        while (inherited->nextGroupRow(row.values, row.nulls)) input.push_back(std::move(row));
+        return input;
+    }
     std::set<std::string> selected;
     std::vector<size_t> ordinals;
     auto* scan = dynamic_cast<TableScanOp*>(&source);
@@ -14430,6 +14540,33 @@ bool GroupAggregateOp::open() try {
     aggregateComparator.setCurrentDB(expressionOrigin.dbname);
 
     const auto keys = bindGroupingKeys(tbl_, groupByCols_);
+    // GROUPING records whether a key is present in a subtotal, including
+    // when the value of a present key is SQL NULL.
+    std::map<size_t, std::vector<size_t>> maskKeys;
+    const auto keyIdentity = [&](const Expr* value) {
+        return ExprHelper::scalarExpressionIdentity(value,
+            [](const ColumnRefExpr& column) { return column.column; }, expressionOrigin.dbname, expressionOrigin.engine);
+    };
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (items_[i].func != "grouping") continue;
+        SQLParser parser;
+        const auto parsed = parser.parse("SELECT grouping(" + items_[i].arg + ")");
+        const auto* select = parsed.success ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
+        const auto* call = select && select->selectList.size() == 1
+            ? dynamic_cast<const FunctionCallExpr*>(select->selectList[0].expr.get()) : nullptr;
+        if (!call || call->args.empty()) throw DbError("42601", "GROUPING requires a grouping expression");
+        if (call->args.size() > 31) throw DbError("54023", "GROUPING must have fewer than 32 arguments");
+        for (const auto& arg : call->args) {
+            const auto identity = keyIdentity(arg.get());
+            const auto found = std::find_if(keys.expressions.begin(), keys.expressions.end(), [&](const auto& key) {
+                const auto* keySelect = static_cast<const SelectStmt*>(key.stmt.get());
+                return keyIdentity(keySelect->selectList[0].expr.get()) == identity;
+            });
+            if (found == keys.expressions.end())
+                throw DbError("42803", "arguments to GROUPING must be grouping expressions");
+            maskKeys[i].push_back(static_cast<size_t>(found - keys.expressions.begin()));
+        }
+    }
     const auto input = readGroupedInput(*child_, tbl_, keys, items_, havingConds_);
     if (child_->hasError()) return propagateChildError(child_.get(), "aggregate child failed");
     child_->close();
@@ -14450,7 +14587,7 @@ bool GroupAggregateOp::open() try {
 
     static const std::set<std::string> supported = {
         "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
-        "bit_and", "bit_or", "bit_xor", "string_agg", "array_agg"
+        "bit_and", "bit_or", "bit_xor", "string_agg", "array_agg", "grouping"
     };
     for (const auto& item : items_) {
         std::string func = item.func;
@@ -14697,6 +14834,15 @@ bool GroupAggregateOp::open() try {
             setKeyPos.push_back(keyPos);
         }
 
+        std::map<size_t, std::string> masks;
+        for (const auto& [item, positions] : maskKeys) {
+            unsigned mask = 0;
+            for (size_t position : positions) {
+                const bool absent = std::find(setKeyPos.begin(), setKeyPos.end(), position) == setKeyPos.end();
+                mask = (mask << 1) | unsigned(absent);
+            }
+            masks.emplace(item, std::to_string(mask));
+        }
         std::map<std::string, std::vector<size_t>> groups;
         if (setIndices.empty()) groups[""] = {};
         for (size_t rowId = 0; rowId < input.size(); ++rowId) {
@@ -14723,10 +14869,10 @@ bool GroupAggregateOp::open() try {
                     groupKeyValue(group.second.front(), gi).value);
                 nulls.push_back(isNull);
             }
-            for (const auto& item : items_) {
+            for (size_t i = 0; i < items_.size(); ++i) {
                 bool isNull = false;
-                std::string value = computeAggregate(
-                    group.second, item, &isNull);
+                const auto mask = masks.find(i);
+                std::string value = mask == masks.end() ? computeAggregate(group.second, items_[i], &isNull) : mask->second;
                 values.push_back(isNull ? std::string{} : std::move(value));
                 nulls.push_back(isNull);
             }
@@ -15508,18 +15654,7 @@ OpPtr QueryPlanner::buildSelectPlan(StorageEngine* engine, const PlanContext& in
     }
 
     if (!ctx.groupByCols.empty()) {
-        const auto& tbl = table;
-        if (ctx.groupingSets.empty() && !rlsApplies && parallelWorkers_ > 1) {
-            // Worker threads partition the buffered child rows into local
-            // group buckets; results are merged and finalized once.
-            root = std::make_unique<ParallelGroupAggregateOp>(
-                std::move(root), tbl, ctx.groupByCols,
-                ctx.aggregateItems, ctx.havingConds, parallelWorkers_);
-        } else {
-            root = std::make_unique<GroupAggregateOp>(
-                std::move(root), tbl, ctx.groupByCols, ctx.groupingSets,
-                ctx.aggregateItems, ctx.havingConds);
-        }
+        root = makeGroupedAggregate(std::move(root), table, ctx, rlsApplies ? 1 : parallelWorkers_);
     } else if (!ctx.aggregateItems.empty()) {
         const auto& tbl = table;
         if (!rlsApplies && parallelWorkers_ > 1) {
