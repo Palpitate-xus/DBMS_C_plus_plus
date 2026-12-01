@@ -67,6 +67,19 @@ def inherited_groups(expect, query_rows, reference=False):
            "HAVING zone IS NULL ORDER BY zone", 1)
     actual("SELECT zone,count(*) FROM explain_sales GROUP BY ROLLUP(zone) "
            "HAVING grouping(zone)=1 OR zone IS NULL ORDER BY count(*)", 2)
+    mask_order = ("SELECT t.zone,count(*) FROM explain_sales AS t GROUP BY ROLLUP(t.zone) "
+                  "ORDER BY GROUPING(t.zone) DESC,t.zone DESC NULLS LAST")
+    assert query_rows(mask_order) == [[None, "5"], ["2", "1"], ["1", "2"], [None, "2"]]
+    assert query_rows(mask_order + " LIMIT 2 OFFSET 1") == [["2", "1"], ["1", "2"]]
+    explain(mask_order + " LIMIT 2 OFFSET 1")
+    plan = actual(mask_order + " LIMIT 2 OFFSET 1", 2)
+    if not reference:
+        sort = find_node(plan, "Sort")
+        assert sort["actualRows"] == 3 and sort["sortBound"] == "3", plan
+        assert find_node(plan, "GroupAggregate")["actualRows"] == 4, plan
+    assert expect("EXPLAIN (ANALYZE, FORMAT JSON) "
+                  "SELECT t.zone,count(*) FROM explain_sales t GROUP BY ROLLUP(t.zone) "
+                  "HAVING sum(danger)>0 ORDER BY grouping(t.zone) DESC,t.zone LIMIT 1", "22012") == ""
     actual("SELECT zone,count(*) FROM explain_sales GROUP BY zone "
            "HAVING (CASE WHEN zone IS NULL THEN false ELSE zone=1 END) AND count(*)>1 "
            "ORDER BY zone", 1)

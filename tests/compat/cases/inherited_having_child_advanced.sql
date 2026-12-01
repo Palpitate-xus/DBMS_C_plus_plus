@@ -6,7 +6,7 @@ INSERT INTO child_region(zone,qty) VALUES (1,6),(3,3),(NULL,7);
 CREATE TABLE child_limits(zone int, min_qty int, note text COLLATE "C");
 INSERT INTO child_limits VALUES (1,9,'first'),(2,10,'second'),(3,NULL,'third'),(NULL,11,NULL);
 SELECT o.zone,count(*) FROM child_orders o GROUP BY o.zone HAVING sum(qty) > (SELECT min_qty FROM child_limits t WHERE t.zone IS NOT DISTINCT FROM o.zone) ORDER BY o.zone NULLS LAST;
-SELECT o.zone,count(*),grouping(o.zone) AS rollup_stage FROM child_orders o GROUP BY ROLLUP(o.zone) HAVING sum(qty) > (SELECT min_qty FROM child_limits t WHERE t.zone IS NOT DISTINCT FROM o.zone) ORDER BY rollup_stage,zone NULLS LAST;
+SELECT o.zone,count(*),grouping(o.zone) AS rollup_stage FROM child_orders o GROUP BY ROLLUP(o.zone) HAVING sum(qty) > (SELECT min_qty FROM child_limits t WHERE t.zone IS NOT DISTINCT FROM o.zone) ORDER BY grouping(o.zone),o.zone NULLS LAST;
 SELECT o.zone,count(*) FROM child_orders o GROUP BY o.zone HAVING EXISTS (SELECT 1/0 FROM child_limits t WHERE t.zone=o.zone AND min_qty>=9) ORDER BY o.zone;
 SELECT o.zone,count(*) FROM child_orders o GROUP BY o.zone HAVING NOT EXISTS (SELECT NULL FROM child_limits t WHERE t.zone=o.zone AND min_qty>=9) ORDER BY o.zone NULLS LAST;
 SELECT o.zone,count(*) FROM child_orders o GROUP BY o.zone HAVING sum(qty) > ANY (SELECT min_qty FROM child_limits t WHERE t.zone=o.zone) ORDER BY o.zone;

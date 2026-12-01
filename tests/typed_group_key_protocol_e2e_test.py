@@ -58,6 +58,12 @@ def quoted_groups(client, sock):
     check('SELECT region,count(*),sum(qty) FROM region_groups GROUP BY ROLLUP(region) '
           'HAVING grouping(region)=1 OR region IS NULL ORDER BY count(*)',
           group_fields, [(None, 2, 5), (None, 5, 22)])
+    check('SELECT r.region,count(*),sum(qty),grouping(region) AS level FROM region_groups r '
+          'GROUP BY ROLLUP(r.region) ORDER BY GROUPING(r.region),r.region NULLS LAST',
+          group_fields + [('level', 23, 4)], [(1, 2, 10, 0), (2, 1, 7, 0), (None, 2, 5, 0), (None, 5, 22, 1)])
+    check('SELECT r.region,count(*),sum(qty) FROM region_groups r GROUP BY ROLLUP(r.region) '
+          'ORDER BY GROUPING(r.region) DESC,r.region NULLS LAST LIMIT 2 OFFSET 1',
+          group_fields, [(1, 2, 10), (2, 1, 7)])
     sql = ('SELECT region,count(*) FROM region_groups GROUP BY region '
            'HAVING sum(qty) > $1 AND count(*) FILTER (WHERE qty > $2) > 0 ORDER BY region NULLS LAST')
     for fmt in (0, 1):

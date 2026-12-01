@@ -3265,12 +3265,18 @@ bool describePreparedWindowHostResult(const ProtocolQuerySyntax& syntax, Session
     return !columns.empty();
 }
 
-bool describePreparedHavingResult(const ProtocolQuerySyntax& querySyntax, Session& session,
+bool describePreparedGroupedResult(const ProtocolQuerySyntax& querySyntax, Session& session,
     std::vector<PgColumnDescription>& columns, const std::vector<uint32_t>& parameterOids = {}) {
     const auto& sql = querySyntax.sql();
     const auto& parsed = querySyntax.parse();
     const auto* select = parsed.isValid() ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
-    if (!select || !select->having) return false;
+    if (!select) return false;
+    const bool projectsGrouping = std::any_of(select->selectList.begin(), select->selectList.end(),
+        [](const auto& item) {
+            const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
+            return call && call->schema.empty() && SQLParser::toLower(call->funcName) == "grouping";
+        });
+    if (!select->having && !projectsGrouping) return false;
     const auto prepared = g_engine.prepareBoundQuery(session.currentDB, sql,
         protocolMetadataParameters(session, parameterOids));
     QueryResult shape;
@@ -5050,7 +5056,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if (describePreparedBitNegation(syntax,session,columns,parameterOids)) return true;
     if (parameterOids.empty() && describePreparedDerivedIntegerJoin(syntax,session,columns)) return true;
     if (analyzePreparedOrderedAggregateOrExtremum(syntax, session, parameterOids, &columns)) return true;
-    if (describePreparedHavingResult(syntax, session, columns, parameterOids)) return true;
+    if (describePreparedGroupedResult(syntax, session, columns, parameterOids)) return true;
     if (describePreparedConflictPredicateResult(syntax, session, columns, parameterOids)) return true;
     if(describePreparedRecursiveCteResult(syntax,session,columns,parameterOids))return true;
     // ORDER BY can consume a different column than the one being returned.
@@ -9677,7 +9683,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         }
                         validatePreparedBitScalarParameters(syntax,session,parameterTypes);
                         std::vector<PgColumnDescription> explainDescriptor;
-                        (void)describePreparedHavingResult(syntax, session, explainDescriptor, parameterTypes);
+                        (void)describePreparedGroupedResult(syntax, session, explainDescriptor, parameterTypes);
                         (void)describePreparedConflictPredicateResult(syntax, session, explainDescriptor, parameterTypes);
                         (void)describePreparedRecursiveCteResult(syntax,session,explainDescriptor,parameterTypes);
                         (void)describePreparedExplainResult(syntax,session,explainDescriptor,parameterTypes);

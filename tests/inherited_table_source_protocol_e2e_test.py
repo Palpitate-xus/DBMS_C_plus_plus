@@ -146,13 +146,16 @@ def steps(prefix):
         ' p GROUP BY p.amount HAVING count(*) >= (SELECT t.minimum FROM ' + thresholds +
         ' t WHERE t.amount=p.amount) ORDER BY p.amount',
         [['13', '1']], [23,20], ['amount','count'])
+    add('cold-rollup-page', 'SELECT p.amount,count(*) FROM ' + totals +
+        ' p GROUP BY ROLLUP(p.amount) ORDER BY grouping(p.amount) DESC,p.amount LIMIT 2 OFFSET 1',
+        [['12', '1'], ['13', '1']], [23,20], ['amount','count'])
     tables = [parent, first, second, grandchild, diamond, reordered, wide_parent, wide_child,
               totals, local_totals, thresholds]
     return commands, tables, ['DROP SEQUENCE IF EXISTS ' + sequence]
 
 
 def main():
-    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=84)
+    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=85)
 
 
 if __name__ == '__main__':

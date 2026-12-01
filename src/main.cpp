@@ -56,6 +56,7 @@
 #include "transaction/StatementInterruptGuard.h"
 #include "ExecutionPlan.h"
 #include "executor/PreparedTableSource.h"
+#include "executor/GroupedRowSort.h"
 #include "NetworkServer.h"
 #include "network/CopyQuery.h"
 #include "network/ConnectionPool.h"
@@ -24494,67 +24495,6 @@ static bool handlePreparedQuantifiedDml(const string& rawSql,Session& session,bo
     dbms::publishLastDmlResult(std::move(result));return false;
 }
 
-class GroupedRowSort final : public dbms::Operator {
-public:
-    struct Row {
-        string display;
-        vector<string> values;
-        vector<bool> nulls;
-    };
-    using Less = function<bool(const Row&, const Row&)>;
-
-    GroupedRowSort(dbms::OpPtr child, Less less) : child_(std::move(child)), less_(std::move(less)) {}
-    bool open() override {
-        OpenInstrument instrument(this);
-        clearError();
-        rows_.clear();
-        position_ = 0;
-        childOpen_ = true;
-        if (!child_->open()) return propagateChildError(child_.get(), "could not open grouped rows");
-        Row row;
-        while (child_->next(row.display)) {
-            dbms::checkForQueryInterrupt();
-            if (!child_->lastStructuredRow(row.values, row.nulls))
-                throw dbms::DbError("XX000", "group sort requires value and NULL columns");
-            rows_.push_back(std::move(row));
-        }
-        if (child_->hasError()) return propagateChildError(child_.get(), "could not read grouped rows");
-        std::stable_sort(rows_.begin(), rows_.end(), [&](const Row& left, const Row& right) {
-            dbms::checkForQueryInterrupt();
-            return less_(left, right);
-        });
-        return true;
-    }
-    bool next(string& out) override {
-        NextInstrument instrument(this);
-        if (position_ == rows_.size()) return false;
-        out = std::move(rows_[position_++].display);
-        instrument.emitted = true;
-        return true;
-    }
-    bool supportsStructuredRows() const override { return true; }
-    bool lastStructuredRow(vector<string>& cells, vector<bool>& nulls) const override {
-        if (!position_) return false;
-        cells = rows_[position_ - 1].values;
-        nulls = rows_[position_ - 1].nulls;
-        return true;
-    }
-    void close() override {
-        rows_.clear();
-        position_ = 0;
-        if (std::exchange(childOpen_, false)) child_->close();
-    }
-    string preparedPlanNodeName() const override { return "Sort"; }
-    vector<dbms::Operator*> preparedPlanChildren() const override { return {child_.get()}; }
-
-private:
-    dbms::OpPtr child_;
-    Less less_;
-    vector<Row> rows_;
-    size_t position_ = 0;
-    bool childOpen_ = false;
-};
-
 static bool executeInternal(const string& rawSql, Session& s,
                             const dbms::SessionSettingProjection* settingProjection, dbms::OpPtr* groupPlan) {
     // Check for pg_terminate_backend / pg_cancel_backend flags
@@ -37984,29 +37924,137 @@ static bool executeInternal(const string& rawSql, Session& s,
             }
             struct GroupOrderKey {
                 size_t output;
-                optional<size_t> hiddenGroup;
+                optional<size_t> hiddenCell;
                 dbms::StorageEngine::OrderBySpec spec;
                 string type;
                 optional<dbms::Column> text;
                 optional<dbms::collation::DefaultTextLocale> defaultLocale;
             };
             vector<GroupOrderKey> groupOrderKeys;
-            for (const auto& reference : orderKeyRefs) {
+            vector<dbms::StorageEngine::AggItem> hiddenGroupingMasks;
+            map<vector<string>, size_t> hiddenMaskSlots;
+            shared_ptr<dbms::PreparedQuery> boundGroup;
+            const dbms::SelectStmt* boundGroupSelect = nullptr;
+            const auto groupingCall = [](const dbms::Expr* expression) -> const dbms::FunctionCallExpr* {
+                const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(expression);
+                return call && call->schema.empty() && dbms::SQLParser::toLower(call->funcName) == "grouping"
+                    ? call : nullptr;
+            };
+            if (originalSelect && originalSelect->fromClause &&
+                originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
+                originalSelect->orderBy.size() == orderKeyRefs.size() &&
+                any_of(originalSelect->orderBy.begin(), originalSelect->orderBy.end(), [&](const auto& order) {
+                    return groupingCall(order.expr.get()) != nullptr;
+                })) {
+                // SQL strings here have already been through legacy SELECT
+                // normalization. Bind the unmodified tree so GROUPING(o.x)
+                // can share an output slot with GROUPING(x), not just with
+                // one spelling of the same expression.
+                boundGroup = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
+                boundGroupSelect = static_cast<const dbms::SelectStmt*>(boundGroup->ast.get());
+            }
+            const auto maskKey = [&](const dbms::FunctionCallExpr& mask) {
+                vector<string> key;
+                key.reserve(mask.args.size());
+                for (const auto& argument : mask.args) {
+                    key.push_back(dbms::ExprHelper::scalarExpressionIdentity(argument.get(),
+                        [](const dbms::ColumnRefExpr& column) {
+                            if (!column.binding || column.binding->scopeDepth)
+                                throw dbms::DbError("42803", "GROUPING requires a key from this query");
+                            return to_string(column.binding->sourceOrdinal) + ":" +
+                                to_string(column.binding->columnOrdinal);
+                        }, queryDb, &g_engine));
+                }
+                return key;
+            };
+            for (size_t orderIndex = 0; orderIndex < orderKeyRefs.size(); ++orderIndex) {
+                const auto& reference = orderKeyRefs[orderIndex];
                 // A star can expand one SQL item into multiple output columns.
                 if (selectExprs.size() != rawGroupBodies.size()) break;
-                const auto& spec = reference.first ? exprOrderBySpecs[reference.second] : orderBySpecs[reference.second];
+                auto spec = reference.first ? exprOrderBySpecs[reference.second] : orderBySpecs[reference.second];
                 const auto& sql = orderKeySourceSql.at(reference);
                 size_t index = rawGroupBodies.size();
+                optional<size_t> hiddenCell;
+                const auto* boundOrder = boundGroupSelect ? &boundGroupSelect->orderBy.at(orderIndex) : nullptr;
+                const auto* sortMask = boundOrder ? groupingCall(boundOrder->expr.get()) : nullptr;
+                bool boundColumnOrder = false;
+                if (boundOrder && (boundOrder->usingOp.empty() ||
+                    (sortMask && (boundOrder->usingOp == "<" || boundOrder->usingOp == ">")))) {
+                    spec.ascending = boundOrder->asc;
+                    spec.nullsFirst = boundOrder->nullsFirst;
+                }
+                if (sortMask) {
+                    auto key = maskKey(*sortMask);
+                    if (boundGroupSelect->selectList.size() == rawGroupBodies.size()) {
+                        for (size_t i = 0; i < rawGroupBodies.size(); ++i) {
+                            const auto* targetMask = groupingCall(boundGroupSelect->selectList[i].expr.get());
+                            if (targetMask && maskKey(*targetMask) == key) { index = i; break; }
+                        }
+                    }
+                    if (index == rawGroupBodies.size()) {
+                        auto [slot, added] = hiddenMaskSlots.emplace(std::move(key),
+                            groupByCols.size() + pureAgg.size() + hiddenGroupingMasks.size());
+                        hiddenCell = slot->second;
+                        if (added) {
+                            const auto* original = groupingCall(originalSelect->orderBy.at(orderIndex).expr.get());
+                            if (!original) throw dbms::DbError("XX000", "GROUPING lost its original order expression");
+                            dbms::StorageEngine::AggItem item;
+                            item.func = "grouping";
+                            for (const auto& argument : original->args) {
+                                const auto begin = argument->sourceBegin, end = argument->sourceEnd;
+                                if (begin >= end || end > effectiveRawSql.size())
+                                    throw dbms::DbError("XX000", "GROUPING lost its original arguments");
+                                if (!item.arg.empty()) item.arg += ", ";
+                                item.arg += effectiveRawSql.substr(begin, end - begin);
+                            }
+                            hiddenGroupingMasks.push_back(std::move(item));
+                        }
+                    }
+                } else if (boundOrder && boundGroupSelect->selectList.size() == rawGroupBodies.size()) {
+                    if (const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(boundOrder->expr.get());
+                            column && column->binding && !column->binding->scopeDepth) {
+                        boundColumnOrder = true;
+                        const auto& binding = *column->binding;
+                        for (size_t i = 0; i < rawGroupBodies.size(); ++i) {
+                            const auto* target = dynamic_cast<const dbms::ColumnRefExpr*>(
+                                boundGroupSelect->selectList[i].expr.get());
+                            if (target && target->binding && !target->binding->scopeDepth &&
+                                target->binding->sourceOrdinal == binding.sourceOrdinal &&
+                                target->binding->columnOrdinal == binding.columnOrdinal) {
+                                index = i;
+                                break;
+                            }
+                        }
+                        if (index == rawGroupBodies.size() && binding.columnOrdinal < tbl.len()) {
+                            const auto key = find(groupExpressions.begin(), groupExpressions.end(),
+                                dbms::SQLParser::quoteIdentifier(tbl.cols[binding.columnOrdinal].dataName));
+                            if (key != groupExpressions.end()) hiddenCell = key - groupExpressions.begin();
+                        }
+                    } else if (const auto* ordinal = dynamic_cast<const dbms::LiteralExpr*>(boundOrder->expr.get());
+                            ordinal && ordinal->typeName.empty() && !ordinal->value.empty() &&
+                            ordinal->value.find_first_not_of("0123456789") == string::npos) {
+                        const auto* end = ordinal->value.data() + ordinal->value.size();
+                        size_t position = 0;
+                        const auto parsed = std::from_chars(ordinal->value.data(), end, position);
+                        if (parsed.ec != errc{} || parsed.ptr != end || !position || position > rawGroupBodies.size())
+                            throw dbms::DbError("42P10", "ORDER BY position is not in select list");
+                        index = position - 1;
+                    }
+                }
+                if (boundColumnOrder && index == rawGroupBodies.size() && !hiddenCell)
+                    throw dbms::DbError(groupFunctionallyDependent ? "0A000" : "42803",
+                        "ORDER BY requires a grouped or projected column");
                 const auto name = columnReference(sql);
-                if (name && name->schema.empty() && name->table.empty()) {
+                if (index == rawGroupBodies.size() && !hiddenCell &&
+                    name && name->schema.empty() && name->table.empty()) {
                     for (size_t i = 0; i < selectExprs.size(); ++i)
                         if (selectExprs[i].displayName == name->column) { index = i; break; }
                 }
-                if (index == rawGroupBodies.size()) {
+                if (index == rawGroupBodies.size() && !hiddenCell) {
                     const auto target = find(rawGroupBodies.begin(), rawGroupBodies.end(), sql);
                     index = static_cast<size_t>(target - rawGroupBodies.begin());
                 }
-                if (index == rawGroupBodies.size() && !reference.first) {
+                if (index == rawGroupBodies.size() && !hiddenCell && !reference.first) {
                     for (size_t i = 0; i < selectExprs.size(); ++i) {
                         if (selectExprs[i].displayName == spec.colName || rawGroupBodies[i] == spec.colName) {
                             index = i;
@@ -38014,7 +38062,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                         }
                     }
                 }
-                if (index == rawGroupBodies.size() && !sql.empty() &&
+                if (index == rawGroupBodies.size() && !hiddenCell && !sql.empty() &&
                     sql.find_first_not_of("0123456789") == string::npos) {
                     size_t number = 0;
                     for (char digit : sql) {
@@ -38023,7 +38071,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     }
                     if (number && number <= rawGroupBodies.size()) index = number - 1;
                 }
-                if (index == rawGroupBodies.size()) {
+                if (index == rawGroupBodies.size() && !hiddenCell) {
                     const auto* column = boundSourceColumn(sql);
                     for (size_t i = 0; column && i < projectionKeys.size(); ++i) {
                         const auto key = projectionKeys[i];
@@ -38034,7 +38082,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                         }
                     }
                 }
-                if (index == rawGroupBodies.size() && reference.first) {
+                if (index == rawGroupBodies.size() && !hiddenCell && reference.first) {
                     for (size_t i = 0; i < projectionKeys.size(); ++i)
                         if (projectionKeys[i] < groupExpressions.size() &&
                             scalarOrderIdentity(sql) == scalarOrderIdentity(groupExpressions[projectionKeys[i]])) {
@@ -38042,29 +38090,29 @@ static bool executeInternal(const string& rawSql, Session& s,
                             break;
                         }
                 }
-                optional<size_t> hiddenGroup;
-                if (index == rawGroupBodies.size()) {
+                if (index == rawGroupBodies.size() && !hiddenCell) {
                     const auto* column = boundSourceColumn(sql);
                     for (size_t i = 0; i < groupExpressions.size(); ++i) {
                         if ((column && groupExpressions[i] == dbms::SQLParser::quoteIdentifier(column->dataName)) ||
                             (!column && reference.first && scalarOrderIdentity(sql) == scalarOrderIdentity(groupExpressions[i]))) {
-                            hiddenGroup = i;
+                            hiddenCell = i;
                             break;
                         }
                     }
-                    if (!hiddenGroup) { groupOrderKeys.clear(); break; }
+                    if (!hiddenCell) { groupOrderKeys.clear(); break; }
                 }
                 const auto& types = structuredAggregateResult.columnTypes.empty()
                     ? groupProtocolTypes : structuredAggregateResult.columnTypes;
-                const auto type = hiddenGroup ? groupExpressionProtocolType(groupExpressions[*hiddenGroup])
+                const auto type = sortMask ? string("integer")
+                    : hiddenCell ? groupExpressionProtocolType(groupExpressions[*hiddenCell])
                     : index < types.size() ? types[index] : string{};
-                GroupOrderKey key{index, hiddenGroup, spec, dbms::ExprHelper::canonicalResultTypeName(type), nullopt, nullopt};
+                GroupOrderKey key{index, hiddenCell, spec, dbms::ExprHelper::canonicalResultTypeName(type), nullopt, nullopt};
                 if (!key.type.empty() && key.type != "unknown" && key.type.back() != ']' &&
                     dbms::ExprEvaluator::isCollatableType(key.type)) {
                     key.text.emplace();
                     key.text->dataType = key.type;
                     key.text->isVariableLength = true;
-                    if (hiddenGroup) {
+                    if (hiddenCell) {
                         if (const auto* column = boundSourceColumn(sql)) key.text = *column;
                     } else if (index < rawGroupBodies.size()) {
                         if (const auto* column = boundSourceColumn(rawGroupBodies[index])) key.text = *column;
@@ -38106,29 +38154,29 @@ static bool executeInternal(const string& rawSql, Session& s,
                     return ciTextCompare(left, right);
                 }
             };
-            const auto lessGroupRows = [compareCells](const auto& keys, bool beforeProjection,
+            const auto compareGroupRows = [compareCells](const auto& keys, bool beforeProjection,
                     const auto& sources, const auto& av, const auto& an, const auto& bv, const auto& bn) {
                 for (const auto& key : keys) {
                     const size_t index = beforeProjection
-                        ? (key.hiddenGroup ? *key.hiddenGroup : sources.at(key.output))
+                        ? (key.hiddenCell ? *key.hiddenCell : sources.at(key.output))
                         : key.output;
                     const bool aNull = index >= an.size() || an[index];
                     const bool bNull = index >= bn.size() || bn[index];
-                    if (aNull != bNull) return aNull == key.spec.nullsFirst;
+                    if (aNull != bNull) return aNull == key.spec.nullsFirst ? -1 : 1;
                     if (aNull) continue;
                     if (const int comparison = compareCells(key, av[index], bv[index]))
-                        return key.spec.ascending ? comparison < 0 : comparison > 0;
+                        return (comparison < 0) == key.spec.ascending ? -1 : 1;
                 }
-                return false;
+                return 0;
             };
             const auto sortStructuredGroups = [&](bool beforeProjection) {
                 vector<size_t> order(answers.size());
                 std::iota(order.begin(), order.end(), 0);
                 std::stable_sort(order.begin(), order.end(),
                     [&](size_t a, size_t b) {
-                        return lessGroupRows(groupOrderKeys, beforeProjection, groupProjectionSources,
+                        return compareGroupRows(groupOrderKeys, beforeProjection, groupProjectionSources,
                             structuredAggregateResult.rows[a], structuredAggregateResult.nulls[a],
-                            structuredAggregateResult.rows[b], structuredAggregateResult.nulls[b]);
+                            structuredAggregateResult.rows[b], structuredAggregateResult.nulls[b]) < 0;
                     });
                 auto oldAnswers = std::move(answers);
                 selectCapturedResultRows(structuredAggregateResult, order);
@@ -38274,6 +38322,13 @@ static bool executeInternal(const string& rawSql, Session& s,
                     [&](size_t source) { return source < groupByCols.size() + pureAgg.size(); });
             if (groupPlan && !completeGroupPlan)
                 throw dbms::DbError("0A000", "EXPLAIN requires a fully planned inherited grouping query");
+            if (isDistinct && boundGroupSelect && any_of(groupOrderKeys.begin(), groupOrderKeys.end(),
+                    [](const auto& key) { return key.hiddenCell.has_value(); }))
+                throw dbms::DbError("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list");
+            if (!hiddenGroupingMasks.empty() &&
+                (!canUseVolcanoGroup || !groupProjectionComplete || !derivedGroupExpressions.empty() ||
+                 groupOrderKeys.size() != orderKeyRefs.size()))
+                throw dbms::DbError("0A000", "ORDER BY GROUPING requires a fully bound group projection");
 
             if (!canUseVolcanoGroup &&
                 volcanoGroupConditions.size() > 1) {
@@ -38288,6 +38343,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                 ctx.groupByCols = groupExpressions;
                 ctx.groupingSets = setExpressions;
                 ctx.aggregateItems = pureAgg;
+                ctx.aggregateItems.insert(ctx.aggregateItems.end(), hiddenGroupingMasks.begin(),
+                    hiddenGroupingMasks.end());
                 ctx.havingConds = havingConds;
                 if (!groupedFilters.empty())
                     PreparedWithDmlRuntime::bindGroupFilters(s, *originalSelect, effectiveRawSql,
@@ -38300,7 +38357,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                 }
                 dbms::OpPtr plan;
                 if (!inheritedGroupSources.empty()) {
-                    auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
+                    auto query = boundGroup ? std::move(boundGroup)
+                        : make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
                     dbms::PreparedChildCursorFactory children;
                     if (query->statementOutputs.size() > 1)
                         children = PreparedWithDmlRuntime::groupChildCursorFactory(s, query);
@@ -38315,11 +38373,13 @@ static bool executeInternal(const string& rawSql, Session& s,
                     constants.planStatementConstants(bound->ast.get());
                 }
                 if (completeGroupPlan && !groupOrderKeys.empty()) {
-                    plan = make_unique<GroupedRowSort>(std::move(plan),
-                        [keys = groupOrderKeys, sources = groupProjectionSources, lessGroupRows]
-                        (const GroupedRowSort::Row& left, const GroupedRowSort::Row& right) {
-                            return lessGroupRows(keys, true, sources, left.values, left.nulls, right.values, right.nulls);
-                        });
+                    const size_t sortBound = finiteParsedLimit && parsedLimit &&
+                        parsedOffset <= numeric_limits<size_t>::max() - parsedLimit ? parsedLimit + parsedOffset : 0;
+                    plan = make_unique<dbms::GroupedRowSort>(std::move(plan),
+                        [keys = groupOrderKeys, sources = groupProjectionSources, compareGroupRows]
+                        (const auto& av, const auto& an, const auto& bv, const auto& bn) {
+                            return compareGroupRows(keys, true, sources, av, an, bv, bn);
+                        }, sortBound);
                     groupedOrderHandled = true;
                 }
                 if (completeGroupPlan && parsedOffset)
@@ -38493,12 +38553,12 @@ static bool executeInternal(const string& rawSql, Session& s,
                     }
                     if (!canProject) break;
                 }
-                bool identityProjection = canProject && derivedGroupExpressions.empty() &&
+                bool identityProjection = canProject && derivedGroupExpressions.empty() && hiddenGroupingMasks.empty() &&
                     groupProjectionSources.size() == groupByCols.size() + pureAgg.size();
                 for (size_t i = 0; identityProjection && i < groupProjectionSources.size(); ++i)
                     identityProjection = groupProjectionSources[i] == i;
                 if (canProject && !groupedOrderHandled && any_of(groupOrderKeys.begin(), groupOrderKeys.end(),
-                        [](const auto& key) { return key.hiddenGroup.has_value(); })) {
+                        [](const auto& key) { return key.hiddenCell.has_value(); })) {
                     sortStructuredGroups(true);
                     groupedOrderHandled = true;
                 }
@@ -38892,7 +38952,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                 // and sort the result rows.  PG compares NULLS LAST (ASC) /
                 // NULLS FIRST (DESC) by default.
                 if (!groupedOrderHandled && !groupOrderKeys.empty() &&
-                    none_of(groupOrderKeys.begin(), groupOrderKeys.end(), [](const auto& key) { return key.hiddenGroup.has_value(); })) {
+                    none_of(groupOrderKeys.begin(), groupOrderKeys.end(), [](const auto& key) { return key.hiddenCell.has_value(); })) {
                     groupedOrderHandled = true;
                     const bool exactRows = structuredAggregateRows &&
                         structuredAggregateResult.rows.size() ==

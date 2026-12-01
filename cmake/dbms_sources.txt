@@ -1,6 +1,7 @@
 src/main.cpp
 src/commands/TableManage.cpp
 src/executor/ExecutionPlan.cpp
+src/executor/GroupedRowSort.cpp
 src/storage/BufferPool.cpp
 src/storage/PageCrypto.cpp
 src/storage/PageAllocator.cpp
