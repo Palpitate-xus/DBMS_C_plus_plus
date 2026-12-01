@@ -1,45 +1,30 @@
 # DBMS C++
 
-DBMS C++ 是一个用 C++ 编写的关系型数据库。你可以用 SQL 建表、写入和查询数据，也可以用 PostgreSQL 的 `psql` 客户端连接。
+DBMS C++ 是一个用 C++ 编写的关系型数据库。可以用 SQL 建表、写入和查询数据，也可以用 `psql` 连接。
 
-## 快速开始
-
-在 Linux 上装好[编译依赖](docs/PACKAGING.md#编译依赖)，然后下载并编译。
-
-```sh
-git clone https://github.com/Palpitate-xus/DBMS_C_plus_plus.git
-cd DBMS_C_plus_plus
-cmake -S . -B build/cmake
-cmake --build build/cmake --target dbms_main --parallel 2
-```
-
-编译后，按手册[启动数据库](docs/MANUAL.md#运行)，然后[运行第一条查询](docs/MANUAL.md#first-query)。
+[编译并启动](docs/MANUAL.md#1-快速开始) · [试一条查询](docs/MANUAL.md#first-query) · [支持哪些功能](docs/compatibility-contract.md) · [全部文档](docs/README.md)
 
 ## 最近更新
 
 <details>
-<summary>只查一页时，排序可以少写临时文件</summary>
+<summary>只看一页时，排序少写临时文件</summary>
 
-如果结果太多，需要分批存到磁盘，数据库会在合并时去掉排在这一页之后的行。返回的内容和顺序不变。
-
-</details>
-
-<details>
-<summary>内存不够也能给各地区的统计结果排序</summary>
-
-把分表里的订单放在一起统计时，如果排序用的内存不够，数据库会把部分结果暂存到磁盘。只看一小页而且内存够用时，排序不需要写临时文件。
+例如，按价格排序只取前 20 件商品。如果排序需要用磁盘，数据库会少写一些排在后面的商品。查到的商品和顺序不变。
 
 </details>
 
 <details>
-<summary>各地区的订单统计可以排在总计前面</summary>
+<summary>内存不够时，也能对分组统计结果排序</summary>
 
-没填地区的订单可以单独列出，也会计入总数。按页查看时，整份结果仍然先列各地区的统计，最后列总计。
+例如，把订单总表和各地区的子表放在一起统计，再给各地区的结果排序。如果内存放不下，数据库会把部分结果暂存到磁盘，再继续排序。
 
 </details>
 
-[查看更新日志和历史记录](CHANGELOG.md)
+<details>
+<summary>可以把各组小计排在总计前面</summary>
 
-## 文档
+例如，先列出各地区的订单数，再列一行总计。没填地区的订单也可以单独列出，仍会计入总数。
 
-[使用手册](docs/MANUAL.md#1-快速开始) · [支持的功能和限制](docs/compatibility-contract.md) · [全部文档](docs/README.md)
+</details>
+
+[查看更新日志](CHANGELOG.md)
