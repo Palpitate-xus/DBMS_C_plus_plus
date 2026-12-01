@@ -1,40 +1,45 @@
 # DBMS C++
 
-DBMS C++ 是一个用 C++ 编写的关系型数据库。你可以在终端里用 SQL 建表、写入和查询数据，也可以用 PostgreSQL 客户端 `psql` 连接。
+DBMS C++ 是一个用 C++ 编写的关系型数据库。你可以用 SQL 建表、写入和查询数据，也可以用 PostgreSQL 的 `psql` 客户端连接。
 
 ## 快速开始
 
-在 Linux 上安装[编译依赖](docs/PACKAGING.md#编译依赖)后，从项目根目录运行：
+在 Linux 上装好[编译依赖](docs/PACKAGING.md#编译依赖)，然后下载并编译。
 
 ```sh
+git clone https://github.com/Palpitate-xus/DBMS_C_plus_plus.git
+cd DBMS_C_plus_plus
 cmake -S . -B build/cmake
 cmake --build build/cmake --target dbms_main --parallel 2
-./build/cmake/dbms_main --version
 ```
 
-[完整编译步骤](docs/MANUAL.md#编译) · [启动数据库](docs/MANUAL.md#运行) · [用 SQL 查询订单](docs/MANUAL.md#first-query) · [文档目录](docs/README.md)
+编译后，按手册[启动数据库](docs/MANUAL.md#运行)，然后[运行第一条查询](docs/MANUAL.md#first-query)。
 
 ## 最近更新
 
 <details>
-<summary>订单统计太多时，排序会分批处理</summary>
+<summary>内存不够也能给各地区的统计结果排序</summary>
 
-地区很多时，如果全部统计结果排不进当前的内存额度，数据库会先写临时文件，再合并结果。只看一小页时，只要内存够用就不写盘。
-
-</details>
-
-<details>
-<summary>先列各地区的订单，再列总计</summary>
-
-五笔订单里有一笔没填地区。查询可以把这笔单独列在地区统计里，再另列全部五笔的总计。按页查看时也保持这个顺序。
+把分表里的订单放在一起统计时，如果排序用的内存不够，数据库会把部分结果暂存到磁盘。只看一小页而且内存够用时，排序不需要写临时文件。
 
 </details>
 
 <details>
-<summary>按各地区自己的门槛筛选订单统计</summary>
+<summary>各地区的订单统计可以排在总计前面</summary>
 
-两个地区各有两笔订单。地区 1 要求至少两笔，地区 2 要求至少三笔。查询可以从另一张表读取这两个要求，结果只留下地区 1。
+没填地区的订单可以单独列出，也会计入总数。按页查看时，整份结果仍然先列各地区的统计，最后列总计。
 
 </details>
 
-[查看更早的更新](docs/archive/CHANGELOG.md)
+<details>
+<summary>每个地区可以用不同的最低订单数</summary>
+
+查询可以从另一张表读取各地区的要求。比如两个地区各有两笔订单，要求至少两笔的会显示，要求至少三笔的不会显示。
+
+</details>
+
+[查看更新日志和历史记录](CHANGELOG.md)
+
+## 文档
+
+[使用手册](docs/MANUAL.md#1-快速开始) · [支持的功能和限制](docs/compatibility-contract.md) · [全部文档](docs/README.md)
