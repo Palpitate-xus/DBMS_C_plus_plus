@@ -1,10 +1,10 @@
 # DBMS C++
 
-DBMS C++ 是一个关系型数据库。你可以在终端里建表、写入数据、运行 SQL 查询，也可以用 PostgreSQL 客户端 `psql` 连接。
+DBMS C++ 是一个用 C++ 编写的关系型数据库。你可以在终端里用 SQL 建表、写入和查询数据，也可以用 PostgreSQL 客户端 `psql` 连接。
 
 ## 快速开始
 
-在 Linux 上，从项目根目录运行下面三条命令即可编译并查看版本。
+在 Linux 上安装[编译依赖](docs/PACKAGING.md#编译依赖)后，从项目根目录运行：
 
 ```sh
 cmake -S . -B build/cmake
@@ -12,21 +12,21 @@ cmake --build build/cmake --target dbms_main --parallel 2
 ./build/cmake/dbms_main --version
 ```
 
-[编译前需要安装什么](docs/MANUAL.md#编译) · [启动数据库](docs/MANUAL.md#运行) · [写入并查询第一笔订单](docs/MANUAL.md#first-query) · [全部文档](docs/README.md)
+[完整编译步骤](docs/MANUAL.md#编译) · [启动数据库](docs/MANUAL.md#运行) · [用 SQL 查询订单](docs/MANUAL.md#first-query) · [文档目录](docs/README.md)
 
 ## 最近更新
 
 <details>
-<summary>总表和地区表可以用各自的金额公式</summary>
+<summary>查同一笔订单时，总表和地区表可以按各自的规则算金额</summary>
 
-同一笔地区订单，查总表时可以按总表的规则算金额，查地区表时可以用当地规则。如果金额在写入时就已算好，两边都会读到存下来的值。
+例如，地区表按当地价格算出 22 元，总表按统一价格算出 12 元。如果写入订单时就把金额存下来，从两张表查到的都是 22 元。
 
 </details>
 
 <details>
-<summary>同步订单表时，也会同步已有的地区子表</summary>
+<summary>把订单总表加入同步名单时，已有的地区表也会加入</summary>
 
-把订单表加入同步名单时，已有的地区子表也会加入。如果一张日报表同时属于两个地区，它的每条改动只会出现一次。后来新建的子表可以单独加入。
+如果一张日报表同时属于两个地区，它在名单里只出现一次。以后新建的地区表可以单独加入。
 
 </details>
 
