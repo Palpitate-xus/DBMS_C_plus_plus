@@ -1,0 +1,12 @@
+CREATE TABLE group_sales(id int,region int,amount int GENERATED ALWAYS AS(region+10) VIRTUAL);
+CREATE TABLE group_east() INHERITS(group_sales);
+CREATE TABLE group_port() INHERITS(group_east);
+INSERT INTO group_sales(id,region) VALUES(1,1);
+INSERT INTO group_east(id,region) VALUES(2,2),(3,1);
+INSERT INTO group_port(id,region) VALUES(4,2),(5,NULL);
+SELECT region,count(*) FROM group_sales GROUP BY region ORDER BY region NULLS LAST;
+SELECT amount,count(*) FROM group_sales GROUP BY amount ORDER BY amount NULLS LAST;
+SELECT count(*) FROM group_sales GROUP BY amount ORDER BY amount NULLS LAST;
+SELECT region,count(*),sum(amount) FROM group_sales GROUP BY region ORDER BY region NULLS LAST;
+SELECT region,count(*) FROM ONLY group_sales GROUP BY region ORDER BY region NULLS LAST;
+DROP TABLE group_port,group_east,group_sales;
