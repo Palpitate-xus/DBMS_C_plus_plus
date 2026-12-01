@@ -13,6 +13,7 @@
 #include "catalog/CatalogService.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
+#include "commands/TriggerTransitionScope.h"
 #include "commands/StoredRowNull.h"
 #include "commands/ViewWriteShape.h"
 #include "common/DbError.h"
@@ -2247,6 +2248,10 @@ struct StructuredSourceRelation {
     GeneratedRelationPtr generation;
     std::optional<QueryRowDescriptor> queryDescriptor;
     PreparedQueryRows queryRows;
+    TriggerTransitionRelationPtr triggerTransition;
+    const PreparedQueryRows& typedRows() const {
+        return triggerTransition ? triggerTransition->rows : queryRows;
+    }
 };
 
 using StructuredSourceCell = std::variant<const std::map<std::string, std::string>*,
@@ -2552,9 +2557,36 @@ StructuredRelationResult collectStructuredRelations(
     std::vector<StructuredSourceRelation>& sources,
     std::vector<Expr*>& joinPredicates,
     MergeReturningSourceStore* returningStore=nullptr,
-    const std::string* resolvedTable=nullptr) {
+    const std::string* resolvedTable=nullptr, bool routineTransitions = false) {
     if (!item) return StructuredRelationResult::Unsupported;
     if (item->type == FromItem::Type::Table) {
+        if (routineTransitions) if (auto named = routineTriggerTransition(g_engine, s.currentDB, item->tableName)) {
+            StructuredSourceRelation source;
+            source.qualifier = item->alias.empty() ? named->name : identifier(item->alias);
+            if (source.qualifier == targetQualifier ||
+                std::any_of(sources.begin(), sources.end(), [&](const auto& other) {
+                    return source.qualifier == other.qualifier;
+                }))
+                throw DbError("42712", "table name specified more than once: " + source.qualifier);
+            source.queryDescriptor.emplace(std::move(named->columns));
+            source.triggerTransition = std::move(named->triggerTransition);
+            auto& fields = *source.queryDescriptor;
+            if (item->columnAliases.size() > fields.size())
+                throw DbError("42P10", "MERGE source has fewer columns than column aliases");
+            for (size_t i = 0; i < item->columnAliases.size(); ++i)
+                fields[i].name = identifier(item->columnAliases[i]);
+            if (returningStore) for (size_t i = 0; i < fields.size(); ++i) {
+                const auto& name = fields[i].name;
+                if (!returningStore->expands(source.qualifier) &&
+                    !returningStore->references.count({"", source.qualifier, name}) &&
+                    !returningStore->references.count({"", "", name})) continue;
+                auto& capture = returningStore->sources[sources.size()];
+                capture.occurrence = item;
+                capture.columns.insert(i);
+            }
+            sources.push_back(std::move(source));
+            return StructuredRelationResult::Success;
+        }
         const std::string requestedName = identifier(item->tableName);
         if (requestedName.empty()) return StructuredRelationResult::Unsupported;
         const std::string resolvedName = resolvedTable ? *resolvedTable : resolveTable(s, requestedName);
@@ -2621,10 +2653,10 @@ StructuredRelationResult collectStructuredRelations(
     if (!item->usingCols.empty()) return StructuredRelationResult::Unsupported;
     const size_t sourceCount = sources.size();
     const auto leftResult = collectStructuredRelations(
-        item->left.get(), s, targetQualifier, sources, joinPredicates,returningStore);
+        item->left.get(), s, targetQualifier, sources, joinPredicates,returningStore,nullptr,routineTransitions);
     if (leftResult != StructuredRelationResult::Success) return leftResult;
     const auto rightResult = collectStructuredRelations(
-        item->right.get(), s, targetQualifier, sources, joinPredicates,returningStore);
+        item->right.get(), s, targetQualifier, sources, joinPredicates,returningStore,nullptr,routineTransitions);
     if (rightResult != StructuredRelationResult::Success) return rightResult;
     if (item->joinCondition) joinPredicates.push_back(item->joinCondition.get());
     if (sources.size() <= sourceCount) return StructuredRelationResult::Unsupported;
@@ -5371,7 +5403,7 @@ static ReturningSourceCellsPtr mergeReturningSourceCells(
         const auto& relation = relations.at(source);
         if (relation.queryDescriptor) {
             ExprValue value(binding.declaredType, "", true);
-            if (positions) value = relation.queryRows.at(positions->at(source)).at(binding.columnOrdinal);
+            if (positions) value = relation.typedRows().at(positions->at(source)).at(binding.columnOrdinal);
             result->push_back({binding, std::move(value), {}, positions != nullptr});
             continue;
         }
@@ -5707,6 +5739,8 @@ ExprValue convertMergeAssignmentValue(ExprValue value, const Column& target,
 bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     fallback = false;
     if (!checkDatabase(s)) return true;
+    if (routineTriggerTransition(g_engine, s.currentDB, stmt.targetTable))
+        throw DbError("0A000", "cannot modify a trigger transition relation");
 
     // MERGE is deliberately owned by the typed executor. Unsupported shapes
     // must fail before the statement scope below is opened; returning them to
@@ -5773,7 +5807,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     if (stmt.source->type == FromItem::Type::Subquery &&
         dynamic_cast<const SelectStmt*>(stmt.source->subquery.get())) {
         sourceSql = stmt.source->subquerySql;
-    } else if (stmt.source->type == FromItem::Type::Table) {
+    } else if (stmt.source->type == FromItem::Type::Table &&
+               !routineTriggerTransition(g_engine, s.currentDB, stmt.source->tableName)) {
         resolvedSource = resolveTable(s, stmt.source->tableName, true, &directView);
         if (directView)
             sourceSql = std::string("SELECT * FROM ") + (stmt.source->only ? "ONLY " : "") + stmt.source->tableName;
@@ -5789,8 +5824,17 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     std::vector<Expr*> sourceJoinPredicates;
     std::shared_ptr<PreparedQuery> sourceQuery;
     if (!sourceSql.empty()) {
+        const auto namedRelation = [&](const std::string& spelling) {
+            return routineTriggerTransition(g_engine, s.currentDB, spelling);
+        };
         sourceQuery = std::make_shared<PreparedQuery>(
-            g_engine.prepareBoundQuery(s.currentDB, sourceSql, {}, true));
+            g_engine.prepareBoundQuery(s.currentDB, sourceSql, {}, true, namedRelation));
+        if (std::any_of(sourceQuery->sourceRanges.begin(), sourceQuery->sourceRanges.end(),
+                [](const auto& range) { return bool(range.triggerTransition); })) {
+            const auto* select = dynamic_cast<const SelectStmt*>(sourceQuery->ast.get());
+            if (select && supportsDmlJoinSource(*select, sourceQuery.get()))
+                return unsupported("source join cannot yet read a trigger transition relation");
+        }
         for (const auto& [statement, output] : sourceQuery->statementOutputs) {
             const auto* select = dynamic_cast<const SelectStmt*>(statement);
             if (!select) return unsupported("source query cannot contain data-modifying WITH queries");
@@ -5831,7 +5875,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
     } else {
         const auto status = collectStructuredRelations(stmt.source.get(), s, targetQualifier,
-            sources, sourceJoinPredicates, returningStore.get(), resolvedSource ? &*resolvedSource : nullptr);
+            sources, sourceJoinPredicates, returningStore.get(), resolvedSource ? &*resolvedSource : nullptr, true);
         if (status == StructuredRelationResult::Error) return true;
         if (status != StructuredRelationResult::Success || sources.empty())
             return unsupported("source must be a table, an INNER/CROSS table join, or a SELECT/VALUES query");
@@ -5866,7 +5910,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                     if (returningSourceBindings) tuplePositions.pop_back();
                 }
             };
-            if (sources[index].queryDescriptor) visitRows(sources[index].queryRows);
+            if (sources[index].queryDescriptor) visitRows(sources[index].typedRows());
             else visitRows(sources[index].rows);
             return;
         }
@@ -7856,6 +7900,7 @@ class BoundDmlExecution {
         StorageEngine::SqlInheritedTriggerQueue queue;
         bool needOld = false, needNew = false;
         std::vector<std::map<std::string, std::string>> oldRows, newRows;
+        std::shared_ptr<TriggerTransitionRelation> oldTransition, newTransition;
     };
     InheritedTriggers* inheritedTriggers_ = nullptr;
 
@@ -8447,17 +8492,22 @@ public:
 private:
     void captureInheritedTransitions(const SqlRow& oldRow, const SqlRow& newRow) const {
         if (!inheritedTriggers_) return;
-        const auto project = [&](const SqlRow& values) {
+        const auto project = [&](const SqlRow& values, TriggerTransitionRelation& transition) {
             std::map<std::string, std::string> cells;
             auto row = context(values);
+            auto& typed = transition.rows.emplace_back();
+            typed.reserve(target_->columns.size());
             for (size_t i = 0; i < target_->columns.size(); ++i) {
-                const auto value = execution_->readSourceColumn(row, target_->ordinal, i);
+                auto value = execution_->readSourceColumn(row, target_->ordinal, i);
                 cells.emplace(target_->columns[i].name, value.isNull ? structuredNullValue() : value.value);
+                typed.push_back(std::move(value));
             }
             return cells;
         };
-        if (inheritedTriggers_->needOld) inheritedTriggers_->oldRows.push_back(project(oldRow));
-        if (inheritedTriggers_->needNew) inheritedTriggers_->newRows.push_back(project(newRow));
+        if (inheritedTriggers_->oldTransition)
+            inheritedTriggers_->oldRows.push_back(project(oldRow, *inheritedTriggers_->oldTransition));
+        if (inheritedTriggers_->newTransition)
+            inheritedTriggers_->newRows.push_back(project(newRow, *inheritedTriggers_->newTransition));
     }
 
     bool needsInheritedTransitions() const {
@@ -8485,8 +8535,16 @@ private:
             ctx.vars = {{"tg_name", trigger.name}, {"tg_when", timing}, {"tg_op", command},
                         {"tg_relname", trigger.tableName}, {"tg_level", "STATEMENT"}};
             for (const auto& alias : trigger.transitions) {
-                if (alias.rfind("old ", 0) == 0) ctx.transitionRows.emplace(identifier(alias.substr(4)), rows.oldRows);
-                if (alias.rfind("new ", 0) == 0) ctx.transitionRows.emplace(identifier(alias.substr(4)), rows.newRows);
+                if (alias.rfind("old ", 0) == 0) {
+                    const auto name = identifier(alias.substr(4));
+                    ctx.transitionRows.emplace(name, rows.oldRows);
+                    if (rows.oldTransition) ctx.namedTransitionRows.emplace(name, rows.oldTransition);
+                }
+                if (alias.rfind("new ", 0) == 0) {
+                    const auto name = identifier(alias.substr(4));
+                    ctx.transitionRows.emplace(name, rows.newRows);
+                    if (rows.newTransition) ctx.namedTransitionRows.emplace(name, rows.newTransition);
+                }
             }
             std::string action = trigger.action;
             for (const auto& [name, value] : ctx.vars)
@@ -8592,6 +8650,13 @@ private:
         std::vector<StorageEngine::Trigger> parentTriggers;
         if (!g_engine.tryGetAllTriggers(database, parentTriggers))
             throw DbError("XX001", "could not read inherited mutation triggers");
+        const bool parentRowNeedsOld = deletion && std::any_of(parentTriggers.begin(), parentTriggers.end(),
+            [&](const auto& trigger) {
+                return trigger.tableName == parentName && trigger.event == "delete" && trigger.enabled &&
+                    trigger.forEachRow && trigger.timing == "after" &&
+                    std::any_of(trigger.transitions.begin(), trigger.transitions.end(),
+                        [](const auto& alias) { return alias.rfind("old ", 0) == 0; });
+            });
         parentTriggers.erase(std::remove_if(parentTriggers.begin(), parentTriggers.end(),
             [&](const auto& trigger) {
                 return trigger.tableName != parentName || trigger.event != event || !trigger.enabled || trigger.forEachRow;
@@ -8599,6 +8664,7 @@ private:
         std::sort(parentTriggers.begin(), parentTriggers.end(),
                   [](const auto& a, const auto& b) { return a.name < b.name; });
         InheritedTriggers triggerRows;
+        triggerRows.needOld = parentRowNeedsOld;
         for (const auto& trigger : parentTriggers) {
             if (trigger.timing != "after") continue;
             for (const auto& alias : trigger.transitions) {
@@ -8606,6 +8672,19 @@ private:
                 triggerRows.needNew |= update && alias.rfind("new ", 0) == 0;
             }
         }
+        const auto makeTransition = [&] {
+            auto input = std::make_shared<TriggerTransitionRelation>();
+            input->columns = target_->columns;
+            for (auto& column : input->columns) {
+                column.physicalRelationOid = 0;
+                column.physicalAttributeNumber = 0;
+                column.identity = 0;
+                column.generated = false;
+            }
+            return input;
+        };
+        if (triggerRows.needOld) triggerRows.oldTransition = makeTransition();
+        if (triggerRows.needNew) triggerRows.newTransition = makeTransition();
         struct RestoreTriggers {
             InheritedTriggers*& owner;
             ~RestoreTriggers() { owner = nullptr; }
@@ -8643,6 +8722,14 @@ private:
         }
         for (auto& invocation : triggerRows.queue.afterRows) {
             checkForQueryInterrupt();
+            for (auto& [alias, relation] : invocation.context.namedTransitionRows) {
+                if (relation) continue;
+                if (invocation.context.vars.at("tg_relname") != parentName)
+                    throw DbError("0A000", "row triggers with transition relations are not supported on inheritance children");
+                if (!triggerRows.oldTransition)
+                    throw DbError("XX000", "inherited DELETE lost its transition rows");
+                relation = triggerRows.oldTransition;
+            }
             fireInheritedTrigger(std::move(invocation.action), std::move(invocation.context));
         }
         fireInheritedStatementTriggers(parentTriggers, "after", command, triggerRows);

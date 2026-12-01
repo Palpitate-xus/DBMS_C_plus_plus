@@ -511,7 +511,8 @@ public:
         // the engine for statement-level triggers and materialized as session
         // temp tables by the executor before the action runs.
         std::map<std::string, std::vector<std::map<std::string, std::string>>> transitionRows;
-        bool empty() const { return vars.empty() && transitionRows.empty(); }
+        std::map<std::string, TriggerTransitionRelationPtr> namedTransitionRows;
+        bool empty() const { return vars.empty() && transitionRows.empty() && namedTransitionRows.empty(); }
     };
     bool callUDFWithCtx(const std::string& dbname, const std::string& funcname,
                         const std::vector<std::string>& argValues,

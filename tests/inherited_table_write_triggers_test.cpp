@@ -45,11 +45,14 @@ int main() {
                         trigger.transitions.push_back("old previous");
                         if (event == "update") trigger.transitions.push_back("new changed");
                     }
+                    if (table == "shipments" && event == "delete" && row && timing == "after")
+                        trigger.transitions.push_back("old batch");
                     assert(g_engine.createTrigger(database, trigger) == DBStatus::OK);
                 }
 
     std::string failAction;
     std::vector<std::string> actions;
+    TriggerTransitionRelationPtr rowTransition;
     size_t expectedRows = 2;
     g_engine.setTriggerExecutor([&](const std::string& action) {
         actions.push_back(action);
@@ -60,29 +63,51 @@ int main() {
         if (row) {
             const auto owner = vars.at("tg_relname");
             assert(vars.at("old.id") == (owner == "shipments" ? "1" : "2"));
+            if (action == "shipments_delete_row_after") {
+                rowTransition = ctx.namedTransitionRows.at("batch");
+                assert(rowTransition && rowTransition->rows.size() == expectedRows);
+            }
             if (vars.at("tg_op") == "UPDATE")
                 assert(vars.at("new.qty") == (owner == "shipments" ? "5" : "9"));
         }
         if (action == "shipments_update_statement_after" || action == "shipments_delete_statement_after") {
             const auto verify = [&](const char* alias, const char* first, const char* second) {
                 const auto& rows = ctx.transitionRows.at(alias);
+                const auto& typed = *ctx.namedTransitionRows.at(alias);
                 assert(rows.size() == expectedRows);
+                assert(typed.rows.size() == expectedRows);
+                assert(typed.columns.size() == 2);
+                assert(typed.columns[0].name == "id" && typed.columns[0].typeOid == 23);
+                assert(typed.columns[1].name == "qty" && typed.columns[1].typeOid == 23);
+                assert(typed.columns[0].physicalRelationOid == 0);
                 if (!rows.empty()) {
                     const std::map<std::string, std::string> root{{"id", "1"}, {"qty", first}};
                     const std::map<std::string, std::string> child{{"id", "2"}, {"qty", second}};
                     assert(rows.at(0) == root && rows.at(1) == child);
+                    assert(typed.rows[0].size() == 2 && typed.rows[1].size() == 2);
+                    assert(!typed.rows[0][0].isNull && typed.rows[0][0].value == "1");
+                    assert(!typed.rows[1][0].isNull && typed.rows[1][0].value == "2");
+                    assert(!typed.rows[0][1].isNull && typed.rows[0][1].value == first);
+                    assert(!typed.rows[1][1].isNull && typed.rows[1][1].value == second);
                 }
             };
             if (action == "shipments_update_statement_after") {
                 verify("previous", "4", "8");
                 verify("changed", "5", "9");
-            } else verify("previous", "5", "9");
+            } else {
+                verify("previous", "5", "9");
+                if (expectedRows)
+                    assert(rowTransition == ctx.namedTransitionRows.at("previous"));
+                else
+                    assert(!rowTransition);
+            }
         }
         g_engine.clearExecFunctionCtx();
         return action == failAction;
     });
     const auto apply = [&](const std::string& sql, const std::string& tag, bool mustFail = false) {
         actions.clear();
+        rowTransition.reset();
         bool handled = false;
         bool failed = false;
         clearLastDmlResult();

@@ -21,11 +21,19 @@ struct QueryOutputColumn {
     std::shared_ptr<const CollationDerivation> collation;
 };
 using QueryRowDescriptor = std::vector<QueryOutputColumn>;
+// A trigger's transition relation owns its invocation's complete, typed
+// input rows. The descriptor is independent of cardinality, including zero.
+struct TriggerTransitionRelation {
+    QueryRowDescriptor columns;
+    std::vector<std::vector<ExprValue>> rows;
+};
+using TriggerTransitionRelationPtr = std::shared_ptr<const TriggerTransitionRelation>;
 struct QueryRelationMetadata {
     std::string schema, name;
     QueryRowDescriptor columns;
     std::string viewSql;
     GeneratedRelationPtr generatedRelation;
+    TriggerTransitionRelationPtr triggerTransition;
 };
 struct QueryBindingDatum {
     std::string identity, name, type;
@@ -131,6 +139,7 @@ struct PreparedQuery {
         GeneratedRelationPtr generatedRelation;
         bool readsCatalogExpression = false;
         bool readsRoleExpiry = false;
+        TriggerTransitionRelationPtr triggerTransition;
     };
     std::string source;
     StmtPtr ast;

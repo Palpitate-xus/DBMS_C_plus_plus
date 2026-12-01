@@ -21981,6 +21981,8 @@ class PreparedWithDmlRuntime {
                     node->planName = "Subquery Scan";
                     if (cursor->plan()) node->planChildren.push_back(cursor->plan());
                 }
+            } else if (range.triggerTransition) {
+                node->planName = "Trigger Transition Scan";
             } else if(range.viewQuery) {
                 const auto view = range.relationSchema.empty() || range.relationSchema == "public"
                     ? range.relationName : range.relationSchema + "." + range.relationName;
@@ -22129,6 +22131,12 @@ class PreparedWithDmlRuntime {
                         [&](const auto& candidate) { return candidate.oid == *lookupOid; });
                     if (entry != entries.end()) {
                         cells = dbms::collation_catalog::cells(*entry);
+                        found = true;
+                    }
+                }
+                else if (const auto& transition = rangePointer->triggerTransition) {
+                    if (index < transition->rows.size()) {
+                        cells = transition->rows[index];
                         found = true;
                     }
                 }
@@ -43067,6 +43075,37 @@ int main(int argc, char* argv[]) {
         // Unsupported graph admission is pure, before any source/effect opens.
         if (options.preparedQuery) {
             const auto* child = dynamic_cast<const dbms::SelectStmt*>(options.preparedStatement);
+            const bool transitionInput = any_of(options.preparedQuery->sourceRanges.begin(),
+                options.preparedQuery->sourceRanges.end(),
+                [](const auto& range) { return bool(range.triggerTransition); });
+            if (transitionInput && options.purpose == dbms::PlPgsqlQueryOptions::Purpose::StoredFunction &&
+                options.preparedStatement == options.preparedQuery->ast.get()) {
+                QueryCteScope functionNamespace(*activeSession, false);
+                PreparedWithDmlRuntime runtime(*activeSession, options.preparedQuery, true);
+                auto executed = child ? runtime.runRead(options.maxRows, options.captureOwningFirstRow)
+                    : dynamic_cast<const dbms::WithStmt*>(options.preparedStatement)
+                        ? runtime.run() : runtime.runDml();
+                result.columnCount = executed.columns.size();
+                result.columnTypes = std::move(executed.columnTypes);
+                result.rowCount = executed.rows.size();
+                if (!executed.rows.empty()) {
+                    if (executed.rows.front().size() != result.columnCount ||
+                        executed.nulls.empty() || executed.nulls.front().size() != result.columnCount)
+                        throw dbms::DbError("XX000", "trigger function query lost its typed row");
+                    for (size_t i = 0; i < result.columnCount; ++i)
+                        result.firstRow.push_back(executed.nulls.front()[i] ? std::nullopt :
+                            std::optional<string>{std::move(executed.rows.front()[i])});
+                } else if (!child && result.columnCount == 0) {
+                    const auto space = executed.commandTag.rfind(' ');
+                    if (space != std::string::npos)
+                        std::from_chars(executed.commandTag.data() + space + 1,
+                            executed.commandTag.data() + executed.commandTag.size(), result.rowCount);
+                }
+                if (options.captureOwningFirstRow && executed.typedRows && !executed.typedRows->empty())
+                    result.firstOwningRow = std::move(executed.typedRows->front());
+                result.ok = true;
+                return result;
+            }
             if (child && options.purpose == dbms::PlPgsqlQueryOptions::Purpose::StoredFunction &&
                 options.preparedStatement == options.preparedQuery->ast.get()) {
                 QueryCteScope functionNamespace(*activeSession, false);
@@ -43279,10 +43318,12 @@ int main(int argc, char* argv[]) {
                         if (a.size() >= 2 && a.front() == '\'' && a.back() == '\'')
                             a = a.substr(1, a.size() - 2);
                     }
+                    auto ctx = std::move(g_engine.getExecFunctionCtxMut());
+                    g_engine.clearExecFunctionCtx();
                     std::string rv;
                     bool ok = g_engine.callUDFWithCtx(
                         triggerSession.currentDB, fname, args,
-                        g_engine.getExecFunctionCtx(), rv);
+                        ctx, rv);
                     g_engine.clearExecFunctionCtx();
                     dbms::setCurrentSession(activeSession);
                     resultScope.complete(!ok);
@@ -43294,6 +43335,20 @@ int main(int argc, char* argv[]) {
         // sets as session temp tables named after the REFERENCING alias so
         // the action SQL can query them; drop them after the action runs.
         auto& ctx = g_engine.getExecFunctionCtxMut();
+        // Preserve the legacy direct-SQL trigger syntax. Stored routine
+        // actions already returned above using the typed invocation scope.
+        for (const auto& [alias, transition] : ctx.namedTransitionRows) {
+            auto [legacy, inserted] = ctx.transitionRows.try_emplace(alias);
+            if (!inserted) continue;
+            auto& rows = legacy->second;
+            rows.reserve(transition->rows.size());
+            for (const auto& row : transition->rows) {
+                auto& cells = rows.emplace_back();
+                for (size_t i = 0; i < row.size(); ++i)
+                    cells.emplace(transition->columns.at(i).name,
+                                  row[i].isNull ? std::string{} : row[i].value);
+            }
+        }
         std::vector<std::string> createdAliases;
         for (const auto& kv : ctx.transitionRows) {
             const std::string& alias = kv.first;

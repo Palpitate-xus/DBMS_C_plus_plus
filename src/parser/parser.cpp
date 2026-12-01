@@ -10627,21 +10627,16 @@ StmtPtr SQLParser::parseCreateTrigger(const std::vector<std::string>& tokens, si
     while (match(tokens, pos, "referencing")) {
         ++pos;
         bool parsedAny = false;
-        while (pos + 1 < tokens.size() && match(tokens, pos, "new") &&
-               match(tokens, pos + 1, "table")) {
+        // Both orders are legal. Stopping after OLD used to leave the
+        // following NEW clause to be parsed as part of the trigger action.
+        while (pos + 1 < tokens.size() && match(tokens, pos + 1, "table") &&
+               (match(tokens, pos, "new") || match(tokens, pos, "old"))) {
+            const bool afterImage = match(tokens, pos, "new");
             pos += 2;
             if (match(tokens, pos, "as")) ++pos;
             if (pos < tokens.size()) {
-                stmt->transitionTableNames.push_back("new " + tokens[pos++]);
-                parsedAny = true;
-            }
-        }
-        while (pos + 1 < tokens.size() && match(tokens, pos, "old") &&
-               match(tokens, pos + 1, "table")) {
-            pos += 2;
-            if (match(tokens, pos, "as")) ++pos;
-            if (pos < tokens.size()) {
-                stmt->transitionTableNames.push_back("old " + tokens[pos++]);
+                stmt->transitionTableNames.push_back(
+                    std::string(afterImage ? "new " : "old ") + tokens[pos++]);
                 parsedAny = true;
             }
         }

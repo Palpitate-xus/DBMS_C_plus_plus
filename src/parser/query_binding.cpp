@@ -55,6 +55,7 @@ struct Range {
     std::shared_ptr<PreparedQuery> viewQuery;
     GeneratedRelationPtr generatedRelation;
     bool scalarFunctionRange = false;
+    TriggerTransitionRelationPtr triggerTransition;
 };
 using Namespace = std::vector<Range>;
 bool incompleteNamespaceCatalog(const Range& range) {
@@ -240,6 +241,7 @@ public:
     std::set<size_t> assignmentOuterReferences;
     std::vector<const Stmt*> statementOwners;
     std::map<const Stmt*, std::vector<const FunctionCallExpr*>> groupingCalls;
+    std::set<const Stmt*> implicitTransitionLocks;
     std::vector<const Ctes*> cteScopes;
     std::map<const Stmt*, std::vector<const Expr*>> projectionLeaves;
     std::map<const Expr*,uint32_t> valueTypeOids;
@@ -295,6 +297,7 @@ public:
             range.schema, range.name, range.columns, range.mergedUsing,
             range.relationSchema, range.relationName, range.cteStatement,
             range.hiddenUnqualified, range.viewQuery,range.generatedRelation});
+        result.sourceRanges.back().triggerTransition = range.triggerTransition;
         return range;
     }
 
@@ -1831,6 +1834,8 @@ public:
                 key.enumComparison = enumSortComparison(type, expressionTypeOid(key.expr.get()));
             }
             const auto* statementOwner = statementOwners.empty() ? nullptr : statementOwners.back();
+            const bool transitionLock = !implicitTransitionLocks.empty() &&
+                implicitTransitionLocks.count(statementOwner);
             const auto* clause = restrictedClause(statementOwner);
             // For VALUES, resolve the routine's signature before rejecting
             // OVER. Unused window definitions belong to a later stage.
@@ -1862,6 +1867,8 @@ public:
             }
             call->setReturning=metadata.setReturning?metadata.setReturning(call):std::nullopt;
             if(call->setReturning) {
+                if (transitionLock)
+                    throw DbError("0A000", "row locking is not allowed with set-returning functions");
                 if(!allowSetReturning)throw DbError("0A000","set-returning functions are not allowed in this expression context");
                 if (!call->namedArgs.empty()) {
                     call->args.push_back(std::move(call->namedArgs.front().value));
@@ -1883,6 +1890,11 @@ public:
             // just like CAST and CASE. Returning only its spelling loses the
             // OID at query-output/child boundaries; never run it to infer one.
             call->resolvedResultType=declaredType(type.empty() ? first : type,call);
+            if (transitionLock) {
+                if (call->hasOver) throw DbError("0A000", "row locking is not allowed with window functions");
+                if (metadata.aggregateFunction && metadata.aggregateFunction(call))
+                    throw DbError("0A000", "row locking is not allowed with aggregate functions");
+            }
             if (!scalar.empty()) {
                 call->commonResultMetadata = datumMetadata(type, call);
                 for (size_t i = 0; i < call->args.size(); ++i)
@@ -2693,11 +2705,18 @@ public:
             : std::optional<QueryRelationMetadata>{};
         if (!owned && !metadata.relation) throw DbError("42P01", "relation does not exist: " + source);
         const auto description = owned ? *owned : metadata.relation(source);
+        if (writeTarget && description.triggerTransition)
+            throw DbError("0A000", "cannot modify a trigger transition relation");
         if (writeTarget) requireWritableBuiltinRelation(description.schema, description.name);
         Range range{alias.empty() ? description.schema : "", alias.empty() ? description.name : identifier(alias), description.columns};
         range.relationSchema = description.schema;
         range.relationName = description.name;
         range.generatedRelation=description.generatedRelation;
+        range.triggerTransition = description.triggerTransition;
+        if (range.triggerTransition) {
+            range.relationSchema.clear();
+            range.relationName.clear();
+        }
         if (!description.viewSql.empty()) {
             // Preparing a view does not inherit the caller's PL datums or
             // SQL ranges. The retained child owns all of its AST identities.
@@ -3259,6 +3278,29 @@ public:
             }
             auto scopes = outer;
             scopes.insert(scopes.begin(), from(select->fromClause.get(), outer, ctes));
+            if (!select->locking.empty() && std::any_of(scopes.front().begin(), scopes.front().end(),
+                    [](const auto& range) { return bool(range.triggerTransition); })) {
+                bool implicitOnly = true;
+                for (const auto& lock : select->locking) for (const auto& spelling : lock.tables) {
+                    implicitOnly = false;
+                    CatalogManager::QualifiedName name;
+                    if (!CatalogManager::parseQualifiedName(spelling, name, true) || !name.schema.empty())
+                        throw DbError("42601", "row locking requires unqualified relation names");
+                    if (std::any_of(scopes.front().begin(), scopes.front().end(), [&](const auto& range) {
+                            return range.triggerTransition && range.name == name.name;
+                        }))
+                        throw DbError("0A000", "cannot lock a trigger transition relation");
+                }
+                // An implicit lock clause does not mark named row stores.
+                // Discard it only if it cannot mark any physical source.
+                if (implicitOnly && std::all_of(scopes.front().begin(), scopes.front().end(),
+                        [](const auto& range) { return range.triggerTransition || range.mergedUsing; })) {
+                    if (select->distinct || !select->distinctOn.empty() || !select->groupBy.empty() ||
+                        !select->groupByElems.empty() || select->having)
+                        throw DbError("0A000", "row locking is not allowed with DISTINCT, GROUP BY or HAVING");
+                    implicitTransitionLocks.insert(select);
+                }
+            }
             auto& projected = result.projectionBindings[select]; projected.clear();
             auto columns = project(select->selectList, scopes, &projectionLeaves[select], &projected);
             if (select->command == SqlCommand::Values && !select->valuesRows.empty()) {
@@ -3506,6 +3548,7 @@ public:
                         throw DbError("42803", "arguments to GROUPING must be grouping expressions of the associated query level");
                 groupingCalls.erase(found);
             }
+            if (implicitTransitionLocks.erase(select)) select->locking.clear();
             return columns;
         }
         if (auto* insert = dynamic_cast<InsertStmt*>(&node)) {
@@ -3843,6 +3886,11 @@ public:
             throw DbError("0A000","view declaration is missing its actual catalog columns");
         Range range{alias.empty()?description.schema:"",alias.empty()?description.name:identifier(alias),description.columns};
         range.relationSchema=description.schema;range.relationName=description.name;
+        range.triggerTransition=description.triggerTransition;
+        if(range.triggerTransition) {
+            range.relationSchema.clear();
+            range.relationName.clear();
+        }
         // The stored view's own catalog declaration is authoritative. Do not
         // reprepare its non-output predicates or drill through its origin.
         return range;

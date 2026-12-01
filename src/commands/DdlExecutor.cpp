@@ -4815,6 +4815,16 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                     InheritanceTraversal(graph).includeDescendants(tableName, descendants);
                     if (descendants.count(parentName))
                         return rejectDdlCommand("42P07", "circular inheritance not allowed");
+                    std::vector<StorageEngine::Trigger> triggers;
+                    if (!g_engine.tryGetAllTriggers(s.currentDB, triggers))
+                        return rejectDdlCommand("XX001", "could not read inheritance child triggers");
+                    for (const auto& trigger : triggers) {
+                        if (trigger.tableName == tableName && trigger.forEachRow &&
+                            !trigger.transitions.empty())
+                            return rejectDdlCommand("0A000",
+                                "row trigger " + quoteSqlIdentifierPart(trigger.name) +
+                                " with transition tables prevents this table from becoming an inheritance child");
+                    }
                     int32_t highest = 0;
                     for (const auto& edge : graph.edges)
                         if (edge.child == tableName) highest = std::max(highest, edge.sequence);
@@ -14700,6 +14710,45 @@ bool DdlExecutor::executeCreateTrigger(const CreateTriggerStmt* stmt, Session& s
     if (stmt->whenCondition) trg.whenCondition = stmt->whenCondition->toString();
     trg.forEachRow = stmt->forEachRow;
     trg.transitions = stmt->transitionTableNames;
+
+    if (!trg.transitions.empty()) {
+        if (isView)
+            return rejectDdlCommand("42809", "triggers on views cannot have transition tables");
+        if (trg.forEachRow) {
+            const auto graph = inheritance_graph::read(
+                std::filesystem::path(g_engine.dbPath(s.currentDB)) / ".inherits");
+            if (std::any_of(graph.edges.begin(), graph.edges.end(),
+                    [&](const auto& edge) { return edge.child == tname; }))
+                return rejectDdlCommand("0A000",
+                    "row triggers with transition tables are not supported on inheritance children");
+        }
+        if (trg.timing != "after")
+            return rejectDdlCommand("42P17", "transition tables require an AFTER trigger");
+        if (trg.event == "truncate")
+            return rejectDdlCommand("0A000", "TRUNCATE triggers cannot have transition tables");
+        if (trg.event == "update" && stmt->events.size() > 1)
+            return rejectDdlCommand("0A000", "triggers with column lists cannot have transition tables");
+        std::optional<std::string> oldName, newName;
+        for (const auto& entry : trg.transitions) {
+            const bool old = entry.rfind("old ", 0) == 0;
+            const bool fresh = entry.rfind("new ", 0) == 0;
+            CatalogManager::QualifiedName alias;
+            if ((!old && !fresh) ||
+                !CatalogManager::parseQualifiedName(entry.substr(4), alias, true) ||
+                !alias.schema.empty())
+                return rejectDdlCommand("42601", "invalid transition table alias");
+            auto& name = old ? oldName : newName;
+            if (old && trg.event != "delete" && trg.event != "update")
+                return rejectDdlCommand("42P17", "OLD TABLE requires a DELETE or UPDATE trigger");
+            if (fresh && trg.event != "insert" && trg.event != "update")
+                return rejectDdlCommand("42P17", "NEW TABLE requires an INSERT or UPDATE trigger");
+            if (name)
+                return rejectDdlCommand("42P17", "the same transition table role cannot be specified twice");
+            name = std::move(alias.name);
+        }
+        if (oldName && newName && *oldName == *newName)
+            return rejectDdlCommand("42P17", "OLD TABLE and NEW TABLE aliases must be different");
+    }
 
     // PostgreSQL only permits INSTEAD OF triggers on views, and they are
     // row-level triggers.  Enforce this at DDL time so the DML executor never

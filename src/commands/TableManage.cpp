@@ -6,6 +6,7 @@
 #include "expression/LocalExpressionSyntax.h"
 #include "parser/BetweenSyntax.h"
 #include "TableManage.h"
+#include "commands/TriggerTransitionScope.h"
 #include "expression/ArrayDatumInput.h"
 #include "commands/HeapScanCursor.h"
 #include "commands/CreatedDatabaseCatalog.h"
@@ -7893,6 +7894,7 @@ StorageEngine::UDFInfo StorageEngine::moveUDF(const std::string& dbname,
 }
 
 // Defined near applyScalarFunc; shared by scalar dispatch and callUDF.
+using TriggerTransitionBindings = std::map<std::string, TriggerTransitionRelationPtr>;
 static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                         const std::string& funcName,
                         const std::vector<std::string>& argValues,
@@ -7902,7 +7904,8 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                         const std::map<std::string, std::string>* extraVars = nullptr,
                         bool* returnIsNull = nullptr,
                         const std::vector<bool>* argNulls = nullptr,
-                        std::optional<ExprValue>* owningReturn = nullptr);
+                        std::optional<ExprValue>* owningReturn = nullptr,
+                        const TriggerTransitionBindings* transitions = nullptr);
 
 // Stage EXECUTE FUNCTION context for the imminent trigger firing: NEW/OLD
 // row values (dotted lowercase keys) plus TG_* diagnostics.  Consumed by
@@ -8000,6 +8003,24 @@ static std::string renderRowTriggerAction(const StorageEngine::Trigger& trigger,
     return action;
 }
 
+static QueryRowDescriptor describeTriggerTransition(const StorageEngine& engine,
+        const std::string& database, const TableSchema& table) {
+    const auto declarations = engine.prepareDatumMetadataContext(database, table.tablename);
+    QueryRowDescriptor output;
+    output.reserve(table.cols.size());
+    for (const auto& column : table.cols) {
+        auto type = ExprHelper::canonicalResultTypeName(column.dataType);
+        if (column.isArray) type += "[]";
+        const auto declared = declarations->columns.find(column.dataName);
+        const auto datum = declared != declarations->columns.end() ? declared->second
+            : declarations->declaration(column.domainName.empty() ? type : column.domainName, 0);
+        if (!datum) throw DbError("XX001", "transition relation lost the type of column " + column.dataName);
+        output.push_back({column.dataName, std::move(type), false, 0,
+                          datum->actualOid, column.typeMod, datum});
+    }
+    return output;
+}
+
 // Use the actual tuple images, not text replacement. The syntax cache is
 // scoped to this physical writer, while the values and NULL bits change per row.
 class InheritedRowTriggerPredicates {
@@ -8083,9 +8104,12 @@ bool StorageEngine::callUDFWithCtx(const std::string& dbname,
     }
     if(!selected)return false;
     const auto& udf=*selected;
+    // A nested firing can replace the pending trigger context. Keep the
+    // invocation's owning relations alive and distinct from that slot.
+    const auto transitions = ctx.namedTransitionRows;
     return evalUDFBody(udf, funcname, argValues,
                        const_cast<StorageEngine*>(this), dbname, returnValue,
-                       &ctx.vars, returnIsNull, argNulls);
+                       &ctx.vars, returnIsNull, argNulls, nullptr, &transitions);
 }
 
 std::vector<std::string> StorageEngine::getUDFNames(const std::string& dbname) const {
@@ -38309,6 +38333,90 @@ DBStatus StorageEngine::removeInternal(
         lockManager_.unlock(tablename);
         return DBStatus::CORRUPTED_DATA;
     }
+    auto* inheritedDeleteQueue = mutationCallbacks ? mutationCallbacks->inheritedTriggerQueue : nullptr;
+    const bool inheritedTriggers = inheritedDeleteQueue != nullptr;
+    // Ordinary SQL DELETE, including ONLY, has a statement transaction to
+    // undo changes if a condition or action raises. Keep the legacy path for
+    // native calls and mutation paths without this owner.
+    const bool typedDeleteRows = inheritedTriggers ||
+        (mutationCallbacks && !mutationCallbacks->mergeLocks && context.inTransaction);
+    std::vector<const Trigger*> beforeDeleteRows, afterDeleteRows;
+    std::vector<const Trigger*> beforeDeleteStatement, afterDeleteStatement;
+    if (typedDeleteRows && triggerExecutor_) {
+        for (const auto& trigger : operationTriggers) {
+            if (!trigger.enabled || trigger.tableName != tablename || trigger.event != "delete") continue;
+            if (trigger.timing == "before") {
+                if (trigger.forEachRow) beforeDeleteRows.push_back(&trigger);
+                else if (!inheritedTriggers) beforeDeleteStatement.push_back(&trigger);
+            } else if (trigger.timing == "after") {
+                if (trigger.forEachRow) afterDeleteRows.push_back(&trigger);
+                else if (!inheritedTriggers) afterDeleteStatement.push_back(&trigger);
+            }
+        }
+        for (auto* triggers : {&beforeDeleteRows, &afterDeleteRows,
+                               &beforeDeleteStatement, &afterDeleteStatement})
+            std::sort(triggers->begin(), triggers->end(),
+                      [](const auto* a, const auto* b) { return a->name < b->name; });
+    }
+    struct RestoreDeleteTriggerContext {
+        const StorageEngine& engine;
+        TriggerCtx prior;
+        ~RestoreDeleteTriggerContext() { engine.setExecFunctionCtx(std::move(prior)); }
+    };
+    std::shared_ptr<TriggerTransitionRelation> oldDeleteTransition;
+    const auto loadDeleteTransition = [&](const auto& populate) {
+        if (!oldDeleteTransition) {
+            auto relation = std::make_shared<TriggerTransitionRelation>();
+            relation->columns = describeTriggerTransition(*this, dbname, tbl);
+            populate(*relation);
+            oldDeleteTransition = std::move(relation);
+        }
+        return oldDeleteTransition;
+    };
+    const auto noteDeleteAliases = [](TriggerCtx& ctx, const Trigger& trigger) {
+        for (const auto& transition : trigger.transitions) {
+            if (transition.rfind("old ", 0) != 0)
+                throw DbError("42P17", "DELETE triggers can only reference OLD TABLE");
+            CatalogManager::QualifiedName alias;
+            if (!CatalogManager::parseQualifiedName(trim(transition.substr(4)), alias, true) ||
+                !alias.schema.empty())
+                throw DbError("XX001", "invalid stored transition relation name");
+            // AFTER row events are queued before the full row set is
+            // ready. The physical or logical statement owner binds it.
+            ctx.namedTransitionRows.emplace(std::move(alias.name), nullptr);
+        }
+    };
+    const auto runDirectDeleteStatement = [&](const auto& triggers, const auto& populateTransition) {
+        for (const auto* entry : triggers) {
+            const auto& trigger = *entry;
+            checkForQueryInterrupt();
+            if (!trigger.whenCondition.empty() && whenEvaluator_ &&
+                !whenEvaluator_(trigger.whenCondition, {}, {})) continue;
+            auto action = renderRowTriggerAction(trigger, "DELETE", "OLD.", {});
+            RestoreDeleteTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
+            stageExecFunctionCtx(*this, trigger.name, trigger.timing, "DELETE", trigger.tableName,
+                                 false, nullptr, nullptr);
+            auto& ctx = getExecFunctionCtxMut();
+            noteDeleteAliases(ctx, trigger);
+            for (auto& [alias, relation] : ctx.namedTransitionRows)
+                relation = loadDeleteTransition(populateTransition);
+            if (triggerExecutor_(action)) return false;
+        }
+        return true;
+    };
+    const auto noDeletedRows = [](auto&) {};
+    // Statement triggers run even if the scan will find no matching rows.
+    if (!beforeDeleteStatement.empty()) {
+        try {
+            if (!runDirectDeleteStatement(beforeDeleteStatement, noDeletedRows)) {
+                lockManager_.unlock(tablename);
+                return DBStatus::IO_ERROR;
+            }
+        } catch (...) {
+            lockManager_.unlock(tablename);
+            throw;
+        }
+    }
     std::shared_ptr<PageAllocator> heapOwner;
     {
         std::lock_guard<std::recursive_mutex> cache(cacheMutex_);
@@ -38428,6 +38536,8 @@ DBStatus StorageEngine::removeInternal(
 
     if (toDelete.empty()) {
         lockManager_.unlock(tablename);
+        if (!runDirectDeleteStatement(afterDeleteStatement, noDeletedRows))
+            return DBStatus::IO_ERROR;
         return DBStatus::OK;
     }
     // Selection, predicate evaluation and concurrent-row rechecks may
@@ -38877,33 +38987,21 @@ DBStatus StorageEngine::removeInternal(
         }
     }
 
-    const bool inheritedTriggers = mutationCallbacks && mutationCallbacks->inheritedTriggerQueue;
-    std::vector<Trigger> inheritedBeforeDelete, inheritedAfterDelete;
-    std::optional<InheritedRowTriggerPredicates> inheritedDeletePredicates;
-    if (triggerExecutor_ && inheritedTriggers) {
-        const auto reduceToRows = [](auto& triggers) {
-            triggers.erase(std::remove_if(triggers.begin(), triggers.end(),
-                [](const Trigger& trigger) { return !trigger.forEachRow; }), triggers.end());
-            std::sort(triggers.begin(), triggers.end(),
-                      [](const auto& a, const auto& b) { return a.name < b.name; });
-        };
-        inheritedBeforeDelete = filterTriggers(operationTriggers, tablename, "before", "delete");
-        inheritedAfterDelete = filterTriggers(operationTriggers, tablename, "after", "delete");
-        reduceToRows(inheritedBeforeDelete);
-        reduceToRows(inheritedAfterDelete);
-        const auto hasCondition = [](const auto& triggers) {
-            return std::any_of(triggers.begin(), triggers.end(),
-                [](const Trigger& trigger) { return !trigger.whenCondition.empty(); });
-        };
-        if (hasCondition(inheritedBeforeDelete) || hasCondition(inheritedAfterDelete))
-            inheritedDeletePredicates.emplace(tbl, false);
-    }
+    SqlInheritedTriggerQueue localDeleteQueue;
+    auto& deleteQueue = inheritedDeleteQueue ? *inheritedDeleteQueue : localDeleteQueue;
+    std::optional<InheritedRowTriggerPredicates> deletePredicates;
+    const auto hasCondition = [](const auto& triggers) {
+        return std::any_of(triggers.begin(), triggers.end(),
+            [](const auto* trigger) { return !trigger->whenCondition.empty(); });
+    };
+    const bool hasBeforeCondition = hasCondition(beforeDeleteRows);
+    const bool hasAfterCondition = hasCondition(afterDeleteRows);
+    if (hasBeforeCondition || hasAfterCondition) deletePredicates.emplace(tbl, false);
 
-    const auto executeInheritedDeleteRow = [&](const std::vector<Trigger>& triggers,
-                                                size_t rowIndex, bool deferred) {
+    const auto executeDeleteRowTriggers = [&](const std::vector<const Trigger*>& triggers,
+                                               size_t rowIndex, bool deferred, bool hasCondition) {
         if (triggers.empty()) return true;
-        if (inheritedDeletePredicates && std::any_of(triggers.begin(), triggers.end(),
-                [](const Trigger& trigger) { return !trigger.whenCondition.empty(); })) {
+        if (hasCondition) {
             SqlRow oldRow;
             for (size_t i = 0; i < tbl.len(); ++i) {
                 const auto& col = tbl.cols[i];
@@ -38912,13 +39010,14 @@ DBStatus StorageEngine::removeInternal(
                 const bool isNull = i < nulls.size() && nulls[i];
                 oldRow.emplace(col.dataName, isNull ? SqlCell{} : SqlCell{deletedColumnValue(rowIndex, i)});
             }
-            inheritedDeletePredicates->bind(oldRow);
+            deletePredicates->bind(oldRow);
         }
         std::optional<std::map<std::string, std::string>> oldText;
-        for (const auto& trigger : triggers) {
+        for (const auto* entry : triggers) {
+            const auto& trigger = *entry;
             checkForQueryInterrupt();
             if (!trigger.whenCondition.empty() &&
-                !inheritedDeletePredicates->matches(trigger.whenCondition, dbname, *this)) continue;
+                !deletePredicates->matches(trigger.whenCondition, dbname, *this)) continue;
             if (!oldText) {
                 oldText.emplace();
                 for (size_t i = 0; i < tbl.len(); ++i)
@@ -38927,16 +39026,20 @@ DBStatus StorageEngine::removeInternal(
             auto action = renderRowTriggerAction(trigger, "DELETE", "OLD.", *oldText);
             stageExecFunctionCtx(*this, trigger.name, trigger.timing, "DELETE", trigger.tableName,
                                  true, nullptr, &*oldText, &tbl);
-            if (deferred)
-                queueInheritedAfterRowTrigger(*this, mutationCallbacks, action);
-            else if (triggerExecutor_(action))
+            if (deferred) {
+                noteDeleteAliases(getExecFunctionCtxMut(), trigger);
+                auto context = std::move(getExecFunctionCtxMut());
+                clearExecFunctionCtx();
+                deleteQueue.afterRows.push_back({std::move(action), std::move(context)});
+            } else if (triggerExecutor_(action))
                 return false;
         }
         return true;
     };
-    const auto inheritedDeleteRow = [&](const auto& triggers, size_t rowIndex, bool deferred) {
+    const auto fireDeleteRowTriggers = [&](const auto& triggers, size_t rowIndex,
+                                           bool deferred, bool hasCondition) {
         try {
-            return executeInheritedDeleteRow(triggers, rowIndex, deferred);
+            return executeDeleteRowTriggers(triggers, rowIndex, deferred, hasCondition);
         } catch (...) {
             // A row predicate or action may raise while the relation is
             // still held. The statement owner rolls back the actual writes.
@@ -38956,7 +39059,7 @@ DBStatus StorageEngine::removeInternal(
     // BEFORE DELETE triggers have access to OLD values (the row being deleted).
     // They cannot modify the row (deletion is immutable) but can perform side effects
     // such as logging to an audit table or raising an error to abort the delete.
-    if (triggerExecutor_ && !inheritedTriggers) {
+    if (triggerExecutor_ && !typedDeleteRows) {
         auto beforeDeleteTriggers = filterTriggers(
             operationTriggers, tablename, "before", "delete");
         const auto rowTrigger = [&](const Trigger& trg, size_t rowIndex) {
@@ -39122,7 +39225,7 @@ DBStatus StorageEngine::removeInternal(
     // Ordered physical positions put consecutive slots of a page together.
     // Leave single rows and operations with row triggers on the existing path.
     for (size_t delIdx = 0; delIdx < rowRids.size();) {
-        if (!inheritedDeleteRow(inheritedBeforeDelete, delIdx, false)) {
+        if (!fireDeleteRowTriggers(beforeDeleteRows, delIdx, false, hasBeforeCondition)) {
             lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
         }
@@ -39224,7 +39327,7 @@ DBStatus StorageEngine::removeInternal(
         lockManager_.pageUnlock(dbname, tablename, pageId);
         // Decide AFTER eligibility on this OLD tuple now, with no page
         // pinned. The function runs from the enclosing statement's queue.
-        if (!inheritedDeleteRow(inheritedAfterDelete, delIdx, true)) {
+        if (!fireDeleteRowTriggers(afterDeleteRows, delIdx, true, hasAfterCondition)) {
             lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
         }
@@ -39427,8 +39530,38 @@ DBStatus StorageEngine::removeInternal(
     }
     lockManager_.unlock(tablename);
 
-    // Fire AFTER DELETE triggers
-    if (triggerExecutor_ && !inheritedTriggers) {
+    const auto populate = [&](TriggerTransitionRelation& relation) {
+        relation.rows.reserve(logicalRowsToDelete.size());
+        for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
+            if (logicalRowsToDelete[rowIndex].empty() && tbl.len()) continue;
+            auto& row = relation.rows.emplace_back();
+            row.reserve(tbl.len());
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                bool isNull = i < nullColumnsToDelete[rowIndex].size() &&
+                    nullColumnsToDelete[rowIndex][i];
+                std::optional<ExprValue> owning;
+                auto value = isNull ? std::string{} :
+                    deletedColumnValue(rowIndex, i, true, &owning, &isNull);
+                auto cell = owning ? std::move(*owning) :
+                    ExprValue(relation.columns[i].type, std::move(value), isNull);
+                row.push_back(std::move(cell));
+            }
+        }
+    };
+    // For a single physical table the row actions belong to this statement.
+    // The enclosing logical command owns them for inherited DELETE instead.
+    for (auto& event : localDeleteQueue.afterRows) {
+        checkForQueryInterrupt();
+        for (auto& [alias, relation] : event.context.namedTransitionRows)
+            relation = loadDeleteTransition(populate);
+        RestoreDeleteTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
+        setExecFunctionCtx(std::move(event.context));
+        if (triggerExecutor_(event.action)) return DBStatus::IO_ERROR;
+    }
+    if (!runDirectDeleteStatement(afterDeleteStatement, populate)) return DBStatus::IO_ERROR;
+
+    // Retained native trigger route.
+    if (triggerExecutor_ && !typedDeleteRows) {
         auto triggers = filterTriggers(
             operationTriggers, tablename, "after", "delete");
         const auto rowTrigger = [&](const Trigger& trg, size_t rowIndex) {
@@ -44674,6 +44807,7 @@ struct StoredFunctionFrame {
     std::string database;
     const Session* session;
     char volatility;
+    const TriggerTransitionBindings* transitions;
 };
 thread_local std::vector<StoredFunctionFrame> storedFunctionFrames;
 
@@ -44715,6 +44849,26 @@ bool storedFunctionReadOnlyQuery(const std::string& sql) {
     return true;
 }
 } // namespace
+
+std::optional<QueryRelationMetadata> routineTriggerTransition(const StorageEngine& engine,
+        const std::string& database, const std::string& spelling) {
+    if (storedFunctionFrames.empty()) return {};
+    const auto& frame = storedFunctionFrames.back();
+    if (frame.engine != &engine || frame.database != database ||
+        frame.session != currentSession() || !frame.transitions || frame.transitions->empty())
+        return {};
+    CatalogManager::QualifiedName name;
+    if (!CatalogManager::parseQualifiedName(spelling, name, true) || !name.schema.empty()) return {};
+    const auto found = frame.transitions->find(name.name);
+    if (found == frame.transitions->end()) return {};
+    if (!found->second)
+        throw DbError("XX000", "trigger transition relation was not finalized");
+    QueryRelationMetadata result;
+    result.name = name.name;
+    result.columns = found->second->columns;
+    result.triggerTransition = found->second;
+    return result;
+}
 
 PlPgsqlQueryResult StorageEngine::plpgsqlQuery(const std::string& dbname,
                                              const std::string& sql,
@@ -45847,7 +46001,10 @@ PreparedQuery StorageEngine::prepareBoundQuery(const std::string& dbname,
 PreparedAssignmentQuery StorageEngine::prepareBoundAssignmentQuery(const std::string& dbname,
         const std::string& sql, const std::vector<QueryRelationMetadata>& outer,
         const QueryRowDescriptor& targets) const {
-    return withQueryBindingMetadata(dbname, sql, false, {},
+    const auto namedRelation = [&](const std::string& name) {
+        return routineTriggerTransition(*this, dbname, name);
+    };
+    return withQueryBindingMetadata(dbname, sql, false, namedRelation,
         [&](const QueryBindingMetadata& metadata, const auto&) {
             return prepareAssignmentQuery(sql, outer, targets, metadata);
         });
@@ -45960,10 +46117,18 @@ PlPgsqlQueryResult StorageEngine::plpgsqlQueryPrepared(const std::string& dbname
             command != SqlCommand::Insert && command != SqlCommand::Update && command != SqlCommand::Delete &&
             command != SqlCommand::Explain && command != SqlCommand::CreateTable)
             return plpgsqlQuery(dbname, sql, options);
-        auto prepared = std::make_shared<PreparedQuery>(prepareBoundQuery(dbname, sql, bindings));
+        const auto* transitions = functionBody ? storedFunctionFrames.back().transitions : nullptr;
+        const auto namedRelation = [&](const std::string& spelling) {
+            return routineTriggerTransition(*this, dbname, spelling);
+        };
+        auto prepared = std::make_shared<PreparedQuery>(transitions && !transitions->empty()
+            ? prepareBoundQuery(dbname, sql, bindings, false, namedRelation)
+            : prepareBoundQuery(dbname, sql, bindings));
         // No catalog/cache mutex is retained while SQL or a called routine
         // executes. A nested DDL command can upgrade the transaction fence.
-        if (command == SqlCommand::Select || command == SqlCommand::Values) {
+        if (command == SqlCommand::Select || command == SqlCommand::Values ||
+            std::any_of(prepared->sourceRanges.begin(), prepared->sourceRanges.end(),
+                [](const auto& range) { return bool(range.triggerTransition); })) {
             // Both procedural expressions and SELECT INTO need the actual
             // prepared owner, typed cells and child identities. Re-rendering
             // and reparsing would discard correlation and subquery metadata.
@@ -46225,7 +46390,8 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                         const std::map<std::string, std::string>* extraVars,
                         bool* returnIsNull,
                         const std::vector<bool>* argNulls,
-                        std::optional<ExprValue>* owningReturn) {
+                        std::optional<ExprValue>* owningReturn,
+                        const TriggerTransitionBindings* transitions) {
     if (owningReturn) owningReturn->reset();
     // SQL dispatched by a stored body can invoke that body again. Each
     // interpreter owns a separate step budget, so also bound the native
@@ -46252,11 +46418,11 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
     } callScope(budget, position);
     struct FunctionScope {
         FunctionScope(const StorageEngine* engine, const std::string& database,
-                      char volatility) {
-            storedFunctionFrames.push_back({engine, database, currentSession(), volatility});
+                      char volatility, const TriggerTransitionBindings* transitions) {
+            storedFunctionFrames.push_back({engine, database, currentSession(), volatility, transitions});
         }
         ~FunctionScope() { storedFunctionFrames.pop_back(); }
-    } functionScope(engine, dbname, udf.provolatile);
+    } functionScope(engine, dbname, udf.provolatile, transitions);
     // Native callers have no SQL dispatcher to supply the outer statement
     // boundary. Own one function-call transaction only in that case; a
     // server query/trigger/nested function always reuses its caller's owner.

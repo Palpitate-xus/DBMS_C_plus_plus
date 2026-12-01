@@ -9009,6 +9009,19 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                     if(!cache->cursor->next(row)){cache->cursor->close();cache->eof=true;return false;}
                     cache->rows.push_back(row);return true;
                 });
+        } else if (found->triggerTransition) {
+            for (const auto& output : found->columns) {
+                Column column;
+                column.dataName = output.name;
+                column.dataType = output.type;
+                schema.append(column);
+            }
+            source = std::make_unique<PreparedSourceRowsOp>(found->columns,
+                [transition = found->triggerTransition](size_t index, std::vector<ExprValue>& row) {
+                    if (index >= transition->rows.size()) return false;
+                    row = transition->rows[index];
+                    return true;
+                });
         } else if (found->relationSchema == "pg_catalog" &&
                    (found->relationName == foreign_key_catalog::name || found->relationName == roles_catalog::name ||
                     found->relationName == publication_tables::name)) {
