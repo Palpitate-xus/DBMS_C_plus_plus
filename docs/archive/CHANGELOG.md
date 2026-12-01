@@ -2,6 +2,10 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-11-30 · 查看哪些表、哪些列会同步
+
+查询 `pg_publication_tables` 可以看到哪些表在同步名单里、每张表选了哪些列。把退款表加进名单后，其他连接从事务提交时就能看到它。[查询示例](../MANUAL.md#22-复制与高可用) · [测试结果](../test-report.md#publication-membership-session-visibility)
+
 ## 2026-11-30 · 回到保存点时，后来锁住的表会解锁
 
 先查订单，设下保存点，然后写入退款表。用 `ROLLBACK TO` 回到保存点后，其他连接就可以独占退款表。订单表上的锁会保留到事务结束。[表锁测试](../test-report.md#relation-lock-modes-and-savepoints)

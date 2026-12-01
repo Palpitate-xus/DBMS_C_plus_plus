@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 总表和地区表怎样一起分组统计
+
+在 PostgreSQL 18.6 实际运行 `EXPLAIN (COSTS OFF) SELECT zone,sum(qty) FROM deliveries GROUP BY zone`，计划先扫描总表和地区表，用 `Append` 汇集记录，再用一个 `HashAggregate` 按地区求和。同一地区分别在两张表有订单，结果中仍只有一行。写 `FROM ONLY deliveries` 时只统计总表本身。[PostgreSQL 表继承](https://www.postgresql.org/docs/18/ddl-inherit.html) · [PostgreSQL 分组与筛选](https://www.postgresql.org/docs/18/queries-table-expressions.html#QUERIES-GROUP)
+
+SQLite 的查询说明也将筛选放在分组前，并将分组键为空的记录分到同一组。DuckDB 的并行汇总实现允许多个线程分别统计，再合并相同分组的结果。对于本项目，父子表列顺序可以不同，读取记录时先匹配列名，再对整批记录分组。[SQLite 查询文档](https://www.sqlite.org/lang_select.html) · [DuckDB 并行汇总实现](https://duckdb.org/2022/03/07/aggregate-hashtable)
+
 ## 2026-12-01 · 从父表查金额时，用哪张表的公式
 
 在 PostgreSQL 18.6 中，如果总表把金额定义为数量加 10，地区表把金额定义为数量加 20，那么地区表里数量为 2 的同一笔订单，从总表查得到 12，从地区表查得到 22。这适用于查询时计算的列（`VIRTUAL`）。如果两列都在写入时计算（`STORED`），订单写进地区表时就存下 22，两边查到的都是 22。[PostgreSQL 18 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html)

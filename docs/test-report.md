@@ -3,6 +3,15 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="inherited-groups-dec01"></a>
+## 2026-12-01 · 按地区统计分散在多张表里的订单
+
+同样五笔订单，旧版只数出总表里的一笔。`9c0c2842` 和 PostgreSQL 18.6 都返回三组，笔数依次为 2、2、1。另一组测试用了四张表，其中一张同时继承两张地区表。同一笔订单只计一次，即使各表的列顺序不同，按金额筛选、求和、去重、排序、分页和生成小计也得到相同结果。空地区与空字符串分开，小计还能与地区恰好为空的一组区分。[五笔订单](../tests/compat/cases/inherited_grouping.sql) · [四张表的逐句对照](../tests/compat/cases/inherited_grouping_branches.sql) · [小计标记](../tests/compat/cases/grouping_arguments.sql)
+
+两个连接分别读写同一组订单，可重复读事务在提交前连续得到相同的笔数。读已提交事务能看见另一连接刚提交的订单。回到保存点后，刚添加的订单从统计里消失。本库还验证了两次强制终止服务后的数据：未提交的订单消失，已提交的解除继承关系仍生效。客户端分别用文本和二进制读取了分组键、空值和总数。[冷启动检查](../tests/inherited_table_source_protocol_e2e_test.py) · [客户端返回值](../tests/typed_group_key_protocol_e2e_test.py)
+
+仍有两处差异。对普通继承表直接用 `HAVING shop='a'`、`HAVING shop IS NULL` 或把地区条件与计数用 `OR` 连起来，结果可能漏算或多算。单独使用 `GROUPING` 而没有分组，或把它写进 `WHERE`，返回的错误也可能与 PostgreSQL 不同。[分组后筛选的复现](../tests/compat/known_gaps/inherited_group_having_keys.sql) · [错误位置的复现](../tests/compat/known_gaps/grouping_placement.sql)
+
 <a id="inherited-generation-dec01"></a>
 ## 2026-12-01 · 从哪张表查询订单金额
 
@@ -10,7 +19,7 @@
 
 建表、连接已有父表和多重继承的 99 组组合，另加 8 组默认值和表达式写法，对照了命令结果、错误码和成功写入后的值。最终版 `dc698926` 再次核对全部 107 组。另检查了保存点撤销、提交前后强制终止服务、重启后解除继承并继续写入。生成列查询在简单协议、扩展协议文本和二进制三种返回方式下核对了整数和空值。另一个包含 76 条命令的用例在本库冷重启后和独立的 PostgreSQL 18.6 服务上都通过。[建表对照](../tests/compat/cases/inherited_generated_columns.sql) · [协议测试](../tests/generated_column_kind_protocol_e2e_test.py) · [重启测试](../tests/inherited_table_source_protocol_e2e_test.py)
 
-按地区分组仍有差异。五笔订单中，两个地区各有两笔，还有一笔未填地区。PostgreSQL 分别数出 2、2、1 笔，本库只数出总表自身的 1 笔。普通地区列和计算列都能复现。[分组复现](../tests/compat/known_gaps/inherited_grouping.sql)
+在 dc698926 版，按地区分组仍有差异。五笔订单中，两个地区各有两笔，还有一笔未填地区。PostgreSQL 分别数出 2、2、1 笔，本库只数出总表自身的 1 笔。普通地区列和计算列都能复现。[分组复现](../tests/compat/cases/inherited_grouping.sql)
 
 <a id="publication-inherited-members-dec01"></a>
 ## 2026-12-01 · 一条父表同步规则会收到哪些订单

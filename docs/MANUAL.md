@@ -1541,7 +1541,25 @@ SELECT amount FROM orders_total;  -- 12
 SELECT amount FROM orders_east;   -- 22
 ```
 
-如果两处定义都改用 `STORED`，写入地区表时就会存下 22，两条查询都返回 22。如果子表继承的两个父表给同一列定义了不同公式，请在建子表时明确写出公式。对普通继承表使用 `GROUP BY` 时，当前版本仍可能漏算子表记录。[对照测试](test-report.md#inherited-generation-dec01)
+如果两处定义都改用 `STORED`，写入地区表时就会存下 22，两条查询都返回 22。如果子表继承的两个父表给同一列定义了不同公式，请在建子表时明确写出公式。[对照测试](test-report.md#inherited-generation-dec01)
+
+<a id="group-inherited-orders"></a>
+#### 从总表按地区统计订单
+
+下面五笔订单分散在总表、地区表和门店表。查总表时，相同地区的订单会合并计数。地区 1 和 2 各有两笔，还有一笔没有填写地区。
+
+```sql
+CREATE TABLE group_sales (id integer, region integer);
+CREATE TABLE group_east () INHERITS (group_sales);
+CREATE TABLE group_port () INHERITS (group_east);
+INSERT INTO group_sales VALUES (1,1);
+INSERT INTO group_east VALUES (2,2),(3,1);
+INSERT INTO group_port VALUES (4,2),(5,NULL);
+
+SELECT region, count(*) FROM group_sales GROUP BY region ORDER BY region NULLS LAST;
+```
+
+只统计直接写入总表的订单时，把 `FROM group_sales` 换成 `FROM ONLY group_sales`，结果只有地区 1 的一笔。需要先选定地区再计数时，可以在 `GROUP BY` 前写 `WHERE region = 1`。当前版本把地区条件写进 `HAVING` 仍可能漏算。[分组测试](test-report.md#inherited-groups-dec01)
 
 <a id="zero-column-writes"></a>
 #### 没有列的表怎样写入数据

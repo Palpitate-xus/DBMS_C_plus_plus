@@ -1,9 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-12-01 · 总表按地区统计时合并子表订单
+
+`9c0c2842` 可从同一个总表统计多层地区表的订单。同一张表继承多个父表时，每笔订单只参与一次分组。普通列、计算列、只查总表、小计及保存点撤销已与 PostgreSQL 18.6 核对。`HAVING` 直接按地区筛选仍有差异，`CAT-12` 和 `QRY-07` 继续列为部分支持。[查询示例](MANUAL.md#group-inherited-orders) · [测试结果与限制](test-report.md#inherited-groups-dec01)
+
 ## 2026-12-01 · 普通父子表的生成列
 
-`392bf3ab` 支持父子表为同一列使用不同的公式。总表查询可读取多层子表的记录，按查询指定的表计算虚拟列。使用 `STORED` 时读取写入时保存的结果。按地区分组仍会漏算子表记录，目录与生成列两项继续列为部分支持。[建表与查询测试](test-report.md#inherited-generation-dec01) · [性能测试](performance-report-2026-10-30.md#inherited-generation-cost)
+`392bf3ab` 支持父子表为同一列使用不同的公式。总表查询可读取多层子表的记录，按查询指定的表计算虚拟列。使用 `STORED` 时读取写入时保存的结果。该版本按地区分组时会漏算子表记录，目录与生成列两项继续列为部分支持。[建表与查询测试](test-report.md#inherited-generation-dec01) · [性能测试](performance-report-2026-10-30.md#inherited-generation-cost)
 
 ## 2026-12-01 · 同步普通父表及其已有子表
 
