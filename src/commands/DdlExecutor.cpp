@@ -75,6 +75,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 extern dbms::StorageEngine g_engine;
 
@@ -84,6 +85,17 @@ bool checkDB(const Session& s);
 std::string resolveTableName(Session& s, const std::string& name);
 
 namespace dbms {
+
+static std::string quoteSqlIdentifierPart(
+    const std::string& part) {
+    std::string quoted = "\"";
+    for (char ch : part) {
+        quoted += ch;
+        if (ch == '"') quoted += '"';
+    }
+    quoted += '"';
+    return quoted;
+}
 
 namespace {
 
@@ -4653,18 +4665,14 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         g_engine.getTableSchema(s.currentDB, tableName);
                     const TableSchema parentSchema =
                         g_engine.getTableSchema(s.currentDB, parentName);
-                    for (size_t parentColumn = 0;
-                         parentColumn < parentSchema.len(); ++parentColumn) {
+                    std::unordered_map<std::string_view, const Column*> childColumns;
+                    childColumns.reserve(childSchema.len());
+                    for (size_t i = 0; i < childSchema.len(); ++i)
+                        childColumns.emplace(childSchema.cols[i].dataName, &childSchema.cols[i]);
+                    for (size_t parentColumn = 0; parentColumn < parentSchema.len(); ++parentColumn) {
                         const Column& expected = parentSchema.cols[parentColumn];
-                        const Column* actual = nullptr;
-                        for (size_t childColumn = 0;
-                             childColumn < childSchema.len(); ++childColumn) {
-                            if (childSchema.cols[childColumn].dataName ==
-                                expected.dataName) {
-                                actual = &childSchema.cols[childColumn];
-                                break;
-                            }
-                        }
+                        const auto found = childColumns.find(expected.dataName);
+                        const Column* actual = found == childColumns.end() ? nullptr : found->second;
                         const bool sameTemporalStorageType = actual && !actual->isArray &&
                             !expected.isArray && actual->dataType == "time" && expected.dataType == "time" &&
                             !actual->isVariableLength && !expected.isVariableLength &&
@@ -4690,18 +4698,13 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                                       << std::endl;
                             return true;
                         }
-                        const bool parentGenerated =
-                            !expected.generatedExpr.empty();
-                        const bool childGenerated =
-                            !actual->generatedExpr.empty();
-                        if (parentGenerated != childGenerated ||
-                            (parentGenerated &&
-                             (expected.generatedKind != actual->generatedKind ||
-                              expected.generatedExpr != actual->generatedExpr))) {
-                            std::cout << "Child column " << expected.dataName
-                                      << " has incompatible generation expression"
-                                      << std::endl;
-                            return true;
+                        if (expected.generatedKind != actual->generatedKind) {
+                            const std::string column = "column " + quoteSqlIdentifierPart(expected.dataName);
+                            if (!actual->generatedKind)
+                                return rejectDdlCommand("42804", column + " in child table must be a generated column");
+                            if (!expected.generatedKind)
+                                return rejectDdlCommand("42804", column + " in child table must not be a generated column");
+                            return rejectDdlCommand("42804", column + " inherits from generated column of different kind");
                         }
                     }
 
@@ -6833,17 +6836,6 @@ static std::string canonicalSequenceReferenceName(
     return name;
 }
 
-static std::string quoteSqlIdentifierPart(
-    const std::string& part) {
-    std::string quoted = "\"";
-    for (char ch : part) {
-        quoted += ch;
-        if (ch == '"') quoted += '"';
-    }
-    quoted += '"';
-    return quoted;
-}
-
 static std::string storedOwnedTableReference(
     const std::string& schema, const std::string& relation) {
     const auto needsQuoting = [](const std::string& part) {
@@ -7631,12 +7623,63 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
                 std::move(additional));
             return true;
         };
+        std::map<std::string, std::string> generatedOrigins;
+        std::set<std::string> localGenerationOverrides;
+        for (const auto& column : localSchema.cols)
+            if (column.generatedKind) localGenerationOverrides.insert(column.dataName);
+
+        const auto boundGenerationIdentity = [&](const std::string& definition, const std::string& parent) {
+            auto query = g_engine.prepareBoundQuery(s.currentDB, "SELECT (" + definition + ") FROM " + parent);
+            const auto* select = dynamic_cast<const SelectStmt*>(query.ast.get());
+            if (!select || select->selectList.size() != 1)
+                throw DbError("XX001", "invalid inherited generation expression");
+            return ExprHelper::preparedSortExpressionIdentity(select->selectList.front().expr.get(), query,
+                [](const ColumnRefExpr& column) {
+                    if (!column.binding) throw DbError("XX001", "unbound inherited generation column");
+                    return std::to_string(column.binding->typeOid) + ":" + column.column;
+                }, s.currentDB, &g_engine, false, select);
+        };
+        std::set<std::string> conflictingGenerationExpressions;
+        const char* mergeState = "XX000";
         auto mergeColumn = [&](Column& target, const Column& incoming,
-                               bool localDeclaration) {
+                               const std::string* parent) {
+            const bool localDeclaration = parent == nullptr;
             if (!columnsHaveCompatibleTypes(target, incoming)) {
                 mergeError = "inherited column \"" + incoming.dataName +
                     "\" has an incompatible type";
                 return false;
+            }
+            const std::string& name = incoming.dataName;
+            const bool inheritedGenerated = target.generatedKind != 0;
+            if (!localDeclaration && target.generatedKind != incoming.generatedKind) {
+                mergeState = "42804";
+                mergeError = "inherited column " + quoteSqlIdentifierPart(name) + " has a generation conflict";
+                return false;
+            }
+            if (localDeclaration) {
+                if (incoming.generatedKind && target.generatedKind != incoming.generatedKind) {
+                    mergeState = "42611";
+                    mergeError = inheritedGenerated
+                        ? "column " + quoteSqlIdentifierPart(name) + " inherits from generated column of different kind"
+                        : "child column " + quoteSqlIdentifierPart(name) + " specifies generation expression";
+                    return false;
+                }
+                if (inheritedGenerated && (incoming.isAutoIncrement || incoming.identityKind ||
+                                           incoming.defaultOrigin == Column::DefaultOrigin::Column)) {
+                    mergeState = "42611";
+                    mergeError = "column " + quoteSqlIdentifierPart(name) + " inherits from generated column but specifies " +
+                                 (incoming.identityKind ? "identity" : "default");
+                    return false;
+                }
+                if (incoming.generatedKind) {
+                    target.generatedExpr = incoming.generatedExpr;
+                    conflictingGenerationExpressions.erase(name);
+                }
+            } else if (inheritedGenerated && target.generatedExpr != incoming.generatedExpr &&
+                       !localGenerationOverrides.count(name) && !conflictingGenerationExpressions.count(name) &&
+                       boundGenerationIdentity(target.generatedExpr, generatedOrigins.at(name)) !=
+                           boundGenerationIdentity(incoming.generatedExpr, *parent)) {
+                conflictingGenerationExpressions.insert(name);
             }
             target.isNull = target.isNull && incoming.isNull;
             if (!incoming.defaultValue.empty()) {
@@ -7650,17 +7693,6 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
                         "\" has conflicting default values";
                     return false;
                 }
-            }
-            if (!incoming.generatedExpr.empty()) {
-                if (!target.generatedExpr.empty() &&
-                    (target.generatedExpr != incoming.generatedExpr ||
-                     target.generatedKind != incoming.generatedKind)) {
-                    mergeError = "inherited generated column \"" +
-                        incoming.dataName + "\" has conflicting expressions";
-                    return false;
-                }
-                target.generatedExpr = incoming.generatedExpr;
-                target.generatedKind = incoming.generatedKind;
             }
             if (!mergeCheckConstraint(target, incoming)) return false;
             if (localDeclaration) {
@@ -7704,15 +7736,15 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
                 inheritedColumnNames.insert(inherited.dataName);
                 if (existing != mergedColumns.end()) {
                     if (!mergeColumn(
-                            merged.cols[existing->second], inherited, false)) {
-                        std::cout << "ERROR: " << mergeError << std::endl;
-                        return true;
+                            merged.cols[existing->second], inherited, &parentRaw)) {
+                        return rejectDdlCommand(mergeState, mergeError);
                     }
                     continue;
                 }
                 if (merged.len() >= MAX_COLUMNS)
                     throw DbError("54011", "tables can have at most " + std::to_string(MAX_COLUMNS) + " columns");
                 mergedColumns[inherited.dataName] = merged.len();
+                if (inherited.generatedKind) generatedOrigins.emplace(inherited.dataName, parentRaw);
                 merged.append(inherited);
             }
             merged.additionalCheckConstraints.insert(
@@ -7729,9 +7761,8 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
                     throw DbError("42701", "column \"" + local.dataName + "\" specified more than once");
                 }
                 if (!mergeColumn(
-                        merged.cols[existing->second], local, true)) {
-                    std::cout << "ERROR: " << mergeError << std::endl;
-                    return true;
+                        merged.cols[existing->second], local, nullptr)) {
+                    return rejectDdlCommand(mergeState, mergeError);
                 }
                 localColumnMap[i] = existing->second;
                 continue;
@@ -7742,6 +7773,9 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             mergedColumns[local.dataName] = merged.len();
             merged.append(local);
         }
+        if (!conflictingGenerationExpressions.empty())
+            return rejectDdlCommand("42611", "column " + quoteSqlIdentifierPart(*conflictingGenerationExpressions.begin()) +
+                                              " inherits conflicting generation expressions");
         for (const size_t localIndex : localSchema.pkColIndices) {
             if (localIndex >= localColumnMap.size()) {
                 std::cout << "ERROR: invalid local primary key metadata"

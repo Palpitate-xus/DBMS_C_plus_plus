@@ -224,8 +224,10 @@ static void test_inherit_requires_parent_constraints() {
     assert(!ddl.executeSql(
         "CREATE TABLE generated_child (base INT, derived INT "
         "GENERATED ALWAYS AS (base + 2) STORED)", s));
-    assert(ddl.executeSql(
+    assert(!ddl.executeSql(
         "ALTER TABLE generated_child INHERIT generated_parent", s));
+    const auto attached = g_engine.getTableSchema(db, "generated_child");
+    assert(attached.cols[1].generatedExpr.find('2') != std::string::npos);
     assert(!ddl.executeSql(
         "CREATE TABLE matching_generated_child (base INT, derived INT "
         "GENERATED ALWAYS AS (base + 1) STORED)", s));

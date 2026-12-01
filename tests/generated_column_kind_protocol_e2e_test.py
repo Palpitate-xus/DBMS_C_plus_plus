@@ -32,6 +32,19 @@ def check(client, sock):
             assert client.data_row_values(messages) == encoded, (sql, messages)
             assert messages[-2:] == [(b"C", f"SELECT {len(expected)}\0".encode()), (b"Z", state)]
 
+    command("CREATE TABLE gen_parent(id int, units int, "
+            "amount int GENERATED ALWAYS AS (units+10) VIRTUAL)", "CREATE TABLE")
+    command("CREATE TABLE gen_child(amount int GENERATED ALWAYS AS (units+20) VIRTUAL, "
+            "units int, id int)", "CREATE TABLE")
+    command("ALTER TABLE gen_child INHERIT gen_parent", "ALTER TABLE")
+    command("INSERT INTO gen_parent(id,units) VALUES(1,7)", "INSERT 0 1")
+    command("INSERT INTO gen_child(id,units) VALUES(2,8),(3,NULL)", "INSERT 0 2")
+    output = [('id', 23), ('amount', 23)]
+    rows("SELECT id,amount FROM gen_parent ORDER BY id", output, [(1,17), (2,18), (3,None)])
+    rows("SELECT id,amount FROM gen_child ORDER BY id", output, [(2,28), (3,None)])
+    rows("SELECT id,amount FROM ONLY gen_parent", output, [(1,17)])
+    rows("SELECT id,amount FROM gen_parent WHERE amount=18", output, [(2,18)])
+
     command("CREATE DOMAIN gen_test_hours AS integer", "CREATE DOMAIN")
     command("CREATE TABLE gen_test_hours_log (id int, hours int, "
             "rate int GENERATED ALWAYS AS (60/hours), "

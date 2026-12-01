@@ -111,6 +111,14 @@ def steps(prefix):
     add('volatile-global-page', 'SELECT id,nextval(\'' + sequence + '\')' + source + ' ORDER BY id LIMIT 2 OFFSET 1',
         [['2','3'], ['3','4']], [23,20], ['id','nextval'])
     add('volatile-count', "SELECT nextval('" + sequence + "')", [['5']], [20], ['nextval'])
+    totals, local_totals = prefix + '_totals', prefix + '_local_totals'
+    add('totals', 'CREATE TABLE ' + totals +
+        '(id integer,amount integer GENERATED ALWAYS AS(id+10) VIRTUAL)', setup=True)
+    add('local-totals', 'CREATE TABLE ' + local_totals +
+        '(amount integer GENERATED ALWAYS AS(id+20) VIRTUAL,id integer)', setup=True)
+    add('attach-totals', 'ALTER TABLE ' + local_totals + ' INHERIT ' + totals, setup=True, kind='ALTER TABLE')
+    for value in ('2', '3'):
+        add('insert-local-' + value, 'INSERT INTO ' + local_totals + '(id) VALUES(' + value + ')', setup=True)
     commands.append({'restart': True})
     add('cold-parent', 'SELECT id,t' + ordered, values, [23,25], names)
     add('cold-upper', 'SELECT upper(t)' + ordered, upper, text_type, ['upper'])
@@ -118,11 +126,13 @@ def steps(prefix):
     add('cold-page', 'SELECT id,t' + source + ' ORDER BY id LIMIT 3 OFFSET 2', values[2:5], [23,25], names)
     add('cold-zero-demand', 'SELECT id' + source + " WHERE nextval('" + sequence + "')>0 ORDER BY id LIMIT 0", [], int_type, ['id'])
     add('cold-sequence', "SELECT nextval('" + sequence + "')", [['6']], [20], ['nextval'])
-    return commands, [parent, first, second, grandchild, diamond, reordered, wide_parent, wide_child], ['DROP SEQUENCE IF EXISTS ' + sequence]
+    add('cold-parent-formula', 'SELECT amount FROM ' + totals + ' ORDER BY id', [['12'], ['13']], [23], ['amount'])
+    add('cold-child-formula', 'SELECT amount FROM ' + local_totals + ' ORDER BY id', [['22'], ['23']], [23], ['amount'])
+    return commands, [parent, first, second, grandchild, diamond, reordered, wide_parent, wide_child, totals, local_totals], ['DROP SEQUENCE IF EXISTS ' + sequence]
 
 
 def main():
-    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=69)
+    run(steps, entry_file=__file__, cohort='inherited_table_source', expected_checks=76)
 
 
 if __name__ == '__main__':

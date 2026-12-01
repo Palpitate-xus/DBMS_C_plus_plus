@@ -6928,19 +6928,26 @@ bool compatibleInheritedField(const Column& parent, const Column& child) {
         parent.isVariableLength == child.isVariableLength && parent.storageCodec == child.storageCodec &&
         parent.typeMod == child.typeMod && parent.domainName == child.domainName &&
         parent.enumValues == child.enumValues && parent.collation == child.collation &&
-        parent.generatedKind == child.generatedKind && parent.generatedKind != 'v';
+        parent.generatedKind == child.generatedKind;
 }
 
 class InheritedTableScanOp final : public Operator {
 public:
     InheritedTableScanOp(StorageEngine& engine, std::string database, TableSchema parent,
-                         QueryRowDescriptor declaration, std::vector<std::string> names,
+                         const PreparedQuery::SourceRange& range, std::vector<std::string> names,
                          std::vector<uint64_t> generations, size_t sourceOrdinal, bool allColumns)
         : engine_(engine), database_(std::move(database)), parent_(std::move(parent)),
-          declaration_(std::move(declaration)), names_(std::move(names)),
+          declaration_(range.columns), names_(std::move(names)),
           generations_(std::move(generations)), sourceOrdinal_(sourceOrdinal) {
-        if (allColumns)
-            for (size_t i = 0; i < parent_.len(); ++i) selected_.insert(parent_.cols[i].dataName);
+        for (size_t i = 0; i < parent_.len(); ++i) {
+            if (parent_.cols[i].generatedKind == 'v') {
+                if (!range.generatedRelation || range.generatedRelation->columns.size() != parent_.len() ||
+                    !range.generatedRelation->columns[i])
+                    throw DbError("XX000", "inheritance scan lost its virtual column declaration");
+                virtualReads_.emplace_back(i, bindGeneratedColumn(range.generatedRelation->columns[i], sourceOrdinal_));
+            }
+            if (allColumns) selectField(i);
+        }
     }
 
     ~InheritedTableScanOp() override { try { close(); } catch (...) {} }
@@ -6975,7 +6982,7 @@ public:
         visit(visit, state.select().whereClause.get());
         visit(visit, state.select().having.get());
         for (size_t i = 0; i < parent_.len(); ++i)
-            if (allColumns || demand[i]) selected_.insert(parent_.cols[i].dataName);
+            if (allColumns || demand[i]) selectField(i);
     }
 
     bool open() override {
@@ -7070,6 +7077,8 @@ public:
                 value.collation = field.collation;
                 context.setBoundColumn(sourceOrdinal_, i, std::move(value));
             }
+            for (const auto& [ordinal, read] : virtualReads_)
+                context.setGeneratedBound(sourceOrdinal_, ordinal, read, true);
             row_ = std::move(context);
             hasRow_ = true;
             ++rowsRead_;
@@ -7119,7 +7128,20 @@ public:
     std::string preparedPlanNodeName() const override { return "Append"; }
 
 private:
+    void selectField(size_t ordinal) {
+        const auto& field = parent_.cols[ordinal];
+        if (field.generatedKind != 'v') {
+            selected_.insert(field.dataName);
+        } else {
+            // A virtual expression reads the named parent's fields, even when
+            // the row came from a child with a different physical layout.
+            for (const auto& input : parent_.cols)
+                if (input.generatedKind != 'v') selected_.insert(input.dataName);
+        }
+    }
+
     struct Source { TableSchema schema; std::vector<size_t> parentOrdinals; };
+    std::vector<std::pair<size_t, GeneratedReadPtr>> virtualReads_;
     StorageEngine& engine_;
     std::string database_;
     TableSchema parent_;
@@ -7142,9 +7164,7 @@ private:
 bool supportsInheritedTableSource(StorageEngine& engine, const std::string& database,
     const TableSchema& parent,
     const std::vector<std::string>& descendants) {
-    if (descendants.empty() || parent.len() == 0 || !supportsInheritedHeap(parent) ||
-        std::any_of(parent.cols.begin(), parent.cols.end(),
-                    [](const Column& column) { return column.generatedKind == 'v'; })) return false;
+    if (descendants.empty() || parent.len() == 0 || !supportsInheritedHeap(parent)) return false;
     for (const auto& descendant : descendants) {
         const auto schema = engine.getTableSchema(database, descendant);
         if (schema.tablename != descendant || !supportsInheritedHeap(schema)) return false;
@@ -7164,7 +7184,7 @@ OpPtr makeInheritedTableSource(StorageEngine& engine, const std::string& databas
     for (const auto& name : descendants)
         generations.push_back(engine.getTableSchema(database, name).physicalRelationId);
     return std::make_unique<InheritedTableScanOp>(engine, database, parent,
-        range.columns, std::move(relations), std::move(generations), range.ordinal, allColumns);
+        range, std::move(relations), std::move(generations), range.ordinal, allColumns);
 }
 
 OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
