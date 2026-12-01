@@ -2,6 +2,33 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-01 Read per-group thresholds from subqueries in inherited HAVING",
+      "gap_ids": [
+        "CAT-12",
+        "QRY-04",
+        "QRY-07"
+      ],
+      "status": "partial",
+      "evidence": [
+        "src/executor/ExecutionPlan.cpp",
+        "src/expression/prepared_query_execution.cpp",
+        "src/main.cpp",
+        "docs/test-report.md"
+      ],
+      "tests": [
+        "tests/compat/cases/inherited_group_having_nested.sql",
+        "tests/compat/cases/inherited_having_child_advanced.sql",
+        "tests/typed_group_key_protocol_e2e_test.py",
+        "tests/inherited_table_source_protocol_e2e_test.py",
+        "tests/compat/known_gaps/inherited_grouping_qualified_order.sql"
+      ],
+      "verification": [
+        "edcdc281 matches PostgreSQL 18.6 for scalar, EXISTS, ANY, ALL and row comparisons in ordinary inherited grouped SELECT. Added checks for grouped outer columns, NULL subtotals, permissions, and scalar SQLSTATE 21000 and grouping SQLSTATE 42803.",
+        "Checked text and binary parameters and results, one execution of an independent sequence query, repeatable read and read committed visibility, savepoint rollback, and restart before and after a threshold change commits.",
+        "EXPLAIN for grouped subqueries and general decorrelation remain incomplete. The previous qualified NULL ordering mismatch on subtotal queries remains reproducible without a subquery."
+      ]
+    },
+    {
       "issue": "2026-12-01 Explain ordinary inherited grouping with the executing plan",
       "gap_ids": [
         "CAT-12",
@@ -17,7 +44,7 @@
       "tests": [
         "tests/explain_json_analyze_protocol_e2e_test.py",
         "tests/compat/cases/inherited_having_aggregates.sql",
-        "tests/compat/known_gaps/inherited_group_having_nested.sql"
+        "tests/compat/cases/inherited_group_having_nested.sql"
       ],
       "verification": [
         "642ec622 uses the same scan, group, sort and row bounds for inherited grouped SELECT and EXPLAIN ANALYZE. Tested five input rows across a diamond and three groups, a limit with offset, a nonexecuted LIMIT 0 and effects of a volatile FILTER.",
@@ -43,7 +70,7 @@
         "tests/compat/cases/inherited_having_aggregates.sql",
         "tests/typed_group_key_protocol_e2e_test.py",
         "tests/inherited_table_source_protocol_e2e_test.py",
-        "tests/compat/known_gaps/inherited_group_having_nested.sql"
+        "tests/compat/cases/inherited_group_having_nested.sql"
       ],
       "verification": [
         "c06b000f matched PostgreSQL 18.6 for group keys, hidden aggregate calls, NULL and subtotal masks, FILTER, DISTINCT, ordered aggregates and functional dependence on a primary key.",

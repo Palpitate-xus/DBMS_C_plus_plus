@@ -1,29 +1,29 @@
 # 更新日志
 
 <details>
+<summary>按各地区自己的门槛筛选订单统计</summary>
+
+两个地区各有两笔订单。地区 1 要求至少两笔，地区 2 要求至少三笔。查询可以从另一张表读取这两个要求，结果只留下地区 1。
+
+2026-12-01 · [查询示例](docs/MANUAL.md#inherited-group-thresholds) · [测试结果](docs/test-report.md#inherited-having-subqueries-dec01)
+
+</details>
+
+<details>
 <summary>查看统计查询实际返回了几个分组</summary>
 
-总表和地区表一共存了五笔订单。查询按地区返回三组时，运行 `EXPLAIN ANALYZE` 也会显示三组，还能看到用了哪些表。
+总表和地区表一共存了五笔订单，按地区统计后得到三组。现在可以看到这次查询读了哪些表、用了多少时间、最后返回了几组。
 
 2026-12-01 · [查询示例](docs/MANUAL.md#explain-inherited-groups) · [测试结果](docs/test-report.md#explain-inherited-groups-dec01) · [查询耗时](docs/performance-report-2026-10-30.md#explain-inherited-groups-cost)
 
 </details>
 
 <details>
-<summary>按地区统计订单时，会一起算上子表里的订单</summary>
+<summary>统计订单时，也会算上地区表和门店表里的订单</summary>
 
-总表、地区表和下属门店一共存了五笔订单。按地区统计，两个地区各有两笔，没填地区的一笔单独成组。同一张表属于两个地区时，每笔订单只算一次。汇总后还可以用 `HAVING` 筛选地区或笔数。
+总表、地区表和门店表一共存了五笔订单。按地区统计，两个地区各有两笔，没填地区的一笔单独算。同一张门店表即使归两个地区管理，每笔订单也只算一次。
 
 2026-12-01 · [查询示例](docs/MANUAL.md#group-inherited-orders) · [筛选测试](docs/test-report.md#inherited-having-dec01) · [查询耗时](docs/performance-report-2026-10-30.md#inherited-having-cost)
-
-</details>
-
-<details>
-<summary>查同一笔订单时，总表和地区表可以按各自的规则算金额</summary>
-
-例如，地区表按当地价格算出 22 元，总表按统一价格算出 12 元。如果写入订单时就把金额存下来，从两张表查到的都是 22 元。
-
-2026-12-01 · [订单示例](docs/MANUAL.md#inherited-order-formulas) · [测试结果](docs/test-report.md#inherited-generation-dec01) · [查询耗时](docs/performance-report-2026-10-30.md#inherited-generation-cost)
 
 </details>
 

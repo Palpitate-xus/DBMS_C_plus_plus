@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="inherited-having-subqueries-dec01"></a>
+## 2026-12-01 · 按各地区自己的门槛筛选订单统计
+
+从 `edcdc281` 开始，普通继承表可以先按地区汇总，再从另一张表取出该地区的门槛。在原有六个查询里，常量门槛、地区门槛、不读取地区的汇总门槛、是否存在、引用未分组列和查到多个门槛，均与 PostgreSQL 18.6 一致。读取单个门槛时，没找到得到空值，找到多条返回 `21000`。分组没有提供的列不能在内层使用，返回 `42803`，即使外层写了 `LIMIT 0`。[基础 SQL 对照](../tests/compat/cases/inherited_group_having_nested.sql)
+
+扩展对照还核对了空地区与总计、虚拟列的分组、两层子查询、`EXISTS` 跳过不需要的结果表达式、`ANY` 和 `ALL` 对汇总值及多列比较的处理，以及按列授权。完全不读取外层分组的序列查询只执行一次，读取地区的序列查询则为每组执行一次。`LIMIT 0` 不会读取数据，但仍检查访问门槛表的权限。两次执行同一条参数化语句，门槛分别提高 0 和 1，文本与二进制参数和结果均通过对照。[扩展 SQL 对照](../tests/compat/cases/inherited_having_child_advanced.sql) · [带参数的协议回归](../tests/typed_group_key_protocol_e2e_test.py)
+
+两连接测试中，可重复读一直使用旧门槛，读已提交可以看到另一连接刚保存的门槛，回到保存点后又能读到原门槛。强制终止服务后，未提交的门槛修改不生效，已提交的修改继续生效。冷启动协议用例还检查了以虚拟金额分组后读取门槛，同时核对返回值、列名和类型。[冷启动协议回归](../tests/inherited_table_source_protocol_e2e_test.py)
+
+这轮支持的是直接执行的查询，带子查询的继承分组仍不能用 `EXPLAIN` 检查。另一个已有差异与子查询无关。在小计查询里直接写 `ORDER BY grouping(o.zone), o.zone NULLS LAST` 时，本库可能先显示空地区，改用输出别名排序可得到受测查询的正确顺序。[排序差异的复现](../tests/compat/known_gaps/inherited_grouping_qualified_order.sql)
 
 <a id="explain-inherited-groups-dec01"></a>
 ## 2026-12-01 · 查看统计查询实际返回了几个分组
@@ -12,7 +22,7 @@
 
 此前 `HAVING` 中的 `CASE` 写法可能在处理 SQL 时被改写。正式回归覆盖了两种分支写法，结果与 PostgreSQL 一致。仍有待支持的计划形状，包括 `SELECT DISTINCT`、动态行数限制和继承分组里的子查询。[CASE 对照](../tests/compat/cases/inherited_having_aggregates.sql)
 
-在还未支持的子查询场景中，用每个地区自己的门槛筛选总量，PostgreSQL 返回地区 1、地区 2 和空地区，本库返回 `0A000`。子查询使用未分组的外层数量列时，PostgreSQL 返回 `42803`。单值子查询遇到多行时返回 `21000`。[剩余子查询用例](../tests/compat/known_gaps/inherited_group_having_nested.sql)
+在该版本，直接查询各地区自己的门槛时，PostgreSQL 返回地区 1、地区 2 和空地区，本库返回 `0A000`。后续版本已让直接查询与 PostgreSQL 一致，带子查询的执行计划仍未支持。[子查询测试](#inherited-having-subqueries-dec01)
 
 <a id="inherited-having-dec01"></a>
 ## 2026-12-01 · 统计完订单后，再筛选地区和笔数
@@ -25,7 +35,7 @@
 
 另对一张总表和三张子表生成了 48 笔订单，用 90 条查询核对行值、列名和返回状态。两连接测试还核对了事务提交、保存点撤销和强制停止服务后恢复。冷启动回归用相同的查询检查了子表金额和门店小计。[冷启动回归](../tests/inherited_table_source_protocol_e2e_test.py) · [筛选耗时](performance-report-2026-10-30.md#inherited-having-cost)
 
-该版本在 `HAVING` 中使用子查询或部分 `CASE` 写法时有差异，继承分组的执行计划也可能报告错误的行数。后续版本修复了经测试的 `CASE` 写法和执行计划。子查询的用例继续跟踪。[执行计划测试](#explain-inherited-groups-dec01) · [子查询用例](../tests/compat/known_gaps/inherited_group_having_nested.sql)
+该版本在 `HAVING` 中使用子查询或部分 `CASE` 写法时有差异，继承分组的执行计划也可能报告错误的行数。后续版本修复了受测的直接查询及不带子查询的执行计划。[执行计划测试](#explain-inherited-groups-dec01) · [子查询测试](#inherited-having-subqueries-dec01)
 
 <a id="inherited-groups-dec01"></a>
 ## 2026-12-01 · 按地区统计分散在多张表里的订单

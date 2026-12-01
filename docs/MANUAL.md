@@ -1568,7 +1568,26 @@ HAVING region = 1 OR count(*) >= 2
 ORDER BY region NULLS LAST;
 ```
 
-这里返回地区 1 和地区 2，各两笔。分组时未填地区的订单会单独成组，判断它可以用 `HAVING region IS NULL`。分组后筛选里的子查询仍有差异。[分组后筛选测试](test-report.md#inherited-having-dec01)
+这里返回地区 1 和地区 2，各两笔。分组时未填地区的订单会单独成组，判断它可以用 `HAVING region IS NULL`。[分组后筛选测试](test-report.md#inherited-having-dec01)
+
+<a id="inherited-group-thresholds"></a>
+#### 用各地区自己的最低笔数筛选
+
+在上面的例子里，可以把最低笔数另存一张表。地区 1 至少要有两笔，地区 2 至少要有三笔。先按地区数订单，再从门槛表读取该地区的最低笔数。
+
+```sql
+CREATE TABLE group_targets (region integer PRIMARY KEY, min_orders integer);
+INSERT INTO group_targets VALUES (1, 2), (2, 3);
+
+SELECT s.region, count(*) FROM group_sales AS s
+GROUP BY s.region
+HAVING count(*) >= (
+    SELECT t.min_orders FROM group_targets AS t WHERE t.region = s.region
+)
+ORDER BY s.region;
+```
+
+结果只留下地区 1 的两笔。未填写地区的订单找不到门槛，结果也不保留那一组。如果一个地区找到多条门槛，单值子查询会报错。该查询可直接运行，带这类子查询的继承分组暂不能用 `EXPLAIN` 检查。[子查询测试](test-report.md#inherited-having-subqueries-dec01)
 
 <a id="explain-inherited-groups"></a>
 #### 查看按地区统计时用了哪些表

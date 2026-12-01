@@ -2,11 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 每组从哪里读取自己的门槛
+
+PostgreSQL 先检查子查询能否从外层分组读取相应的列。单值子查询没找到记录时返回空值，找到两条或更多时返回 `21000`。对不依赖外层分组的单值子查询，PostgreSQL 可以计算一次并保存结果。SQLite 也在需要时重新运行相关子查询，不过单值形式找到多行时采用第一行。DuckDB 可以把相关子查询改写成连接与汇总，不必为每一组单独查一次。[PostgreSQL 外层分组列检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c#L1459-L1488) · [PostgreSQL 单值子查询](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSubplan.c#L229-L279) · [PostgreSQL 子查询规划](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/subselect.c#L353-L405) · [SQLite 子查询](https://www.sqlite.org/lang_expr.html#correlated_subqueries) · [DuckDB 相关子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)
+
+本库在受测的普通继承分组中遵循 PostgreSQL 的列和行数检查。不依赖外层的子查询结果可以在同一条语句内使用多次，依赖地区的门槛则按组重新读取。能重新接收分组值的子查询会沿用已经准备好的读取步骤，但没有改写成一次连接。带子查询的继承分组暂不能用 `EXPLAIN` 查看。[查询对照](test-report.md#inherited-having-subqueries-dec01)
+
 ## 2026-12-01 · 查看分组统计实际返回的行数
 
 PostgreSQL 把查询编译成一棵计划。普通 `EXPLAIN` 只显示计划，`EXPLAIN ANALYZE` 执行该计划并记录各节点实际输出的行数。DuckDB 也用实际查询来测每个执行步骤输出了几行。SQLite 的 `EXPLAIN QUERY PLAN` 给出扫描和分组要用的结构，例如分组用的临时 B 树。本库在受测继承分组中，让解释命令与普通查询使用同一套扫描、分组、排序和分页操作。[PostgreSQL 18.6 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/explain.c#L455-L580) · [DuckDB 分析查询](https://duckdb.org/docs/2.0/guides/meta/explain_analyze) · [SQLite 计划说明](https://www.sqlite.org/eqp.html)
-
-对照还覆盖了在 `HAVING` 子查询中读取外层地区的写法。PostgreSQL 检查引用的列能否从当前分组取得。按单值读取子查询时，零行得到空值，多行返回 `21000`。DuckDB 默认也拒绝多行，SQLite 文档指定取首行。本库的继承分组仍需接入子查询。[PostgreSQL 外层分组列检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c#L1459-L1488) · [PostgreSQL 单值子查询](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSubplan.c#L229-L279) · [DuckDB 子查询](https://duckdb.org/docs/2.0/sql/expressions/subqueries#scalar-subquery) · [SQLite 子查询](https://www.sqlite.org/lang_expr.html#subquery_expressions) · [复现](../tests/compat/known_gaps/inherited_group_having_nested.sql)
 
 ## 2026-12-01 · 汇总后的结果怎样筛选
 
