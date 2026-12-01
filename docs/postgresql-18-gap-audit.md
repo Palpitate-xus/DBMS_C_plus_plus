@@ -1,6 +1,10 @@
 # PostgreSQL 18 功能差距审计
 
 
+## 2026-12-01 · 普通父子表的生成列
+
+`392bf3ab` 支持父子表为同一列使用不同的公式。总表查询可读取多层子表的记录，按查询指定的表计算虚拟列。使用 `STORED` 时读取写入时保存的结果。按地区分组仍会漏算子表记录，目录与生成列两项继续列为部分支持。[建表与查询测试](test-report.md#inherited-generation-dec01) · [性能测试](performance-report-2026-10-30.md#inherited-generation-cost)
+
 ## 2026-12-01 · 同步普通父表及其已有子表
 
 `81cb46e3` 可按普通表继承关系建立或修改发布名单，支持 `ONLY` 和表名后的 `*`。已对照实际复制记录、名单变化、锁持续时间和重启后的提交或撤销。按列发布、按行筛选和跨服务器订阅仍有缺口，`REPL-08` 保持部分实现。对继承表执行 `UPDATE` 或 `DELETE` 是单独的事项，当前提交版仍会漏改子表。[复制结果](test-report.md#publication-inherited-members-dec01) · [设置名单的耗时](performance-report-2026-10-30.md#publication-ordinary-inheritance-cost) · [继承表写入问题](test-report.md#ordinary-inherited-dml)

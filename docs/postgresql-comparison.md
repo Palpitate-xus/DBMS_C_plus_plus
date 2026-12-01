@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-01 · 从父表查金额时，用哪张表的公式
+
+在 PostgreSQL 18.6 中，如果总表把金额定义为数量加 10，地区表把金额定义为数量加 20，那么地区表里数量为 2 的同一笔订单，从总表查得到 12，从地区表查得到 22。这适用于查询时计算的列（`VIRTUAL`）。如果两列都在写入时计算（`STORED`），订单写进地区表时就存下 22，两边查到的都是 22。[PostgreSQL 18 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html)
+
+PostgreSQL 在合并父表定义时，会记下同名列之间的公式冲突，等读完子表定义再判断。比如东西两区的金额算法不同，子表可以明确写出自己的公式。SQLite 也区分写入时计算和查询时计算，DuckDB 2.0 文档列出的实现支持查询时计算。普通父子表的公式选择以 PostgreSQL 为对照。[PostgreSQL 18.6 建表源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L2943-L2968) · [SQLite 生成列](https://www.sqlite.org/gencol.html) · [DuckDB 生成列](https://duckdb.org/docs/2.0/sql/statements/create_table#generated-columns)
+
 ## 2026-11-30 · 查询同步名单和等待表锁
 
 本库已支持查询 `pg_publication_tables` 中按表选择和选择所有表的规则。测试覆盖两个连接、普通提交和撤销、保存点、重启后的预备事务和表改名。按列或按行选择、按模式发布、跨服务器订阅仍有差距。[名单实测](test-report.md#publication-membership-session-visibility) · [查询耗时](performance-report-2026-10-30.md#publication-and-lock-query-cost)

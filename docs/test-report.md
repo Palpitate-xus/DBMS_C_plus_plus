@@ -3,6 +3,15 @@
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
 
+<a id="inherited-generation-dec01"></a>
+## 2026-12-01 · 从哪张表查询订单金额
+
+`392bf3ab` 和 PostgreSQL 18.6 对同一批订单返回相同的行、列名、类型和错误码。表有三层，地区表的列顺序与总表相反。实测覆盖筛选、排序、左连接、分页、相关子查询、无分组的求和与计数，以及空值。另有一张表用除法算金额，查询编号、跳过的 `CASE` 分支和 `LIMIT 0` 均能避开除零。真正读取除零的金额时返回 `22012`。[逐句对照](../tests/compat/cases/inherited_virtual_generation.sql)
+
+建表、连接已有父表和多重继承的 99 组组合，另加 8 组默认值和表达式写法，对照了命令结果、错误码和成功写入后的值。最终版 `dc698926` 再次核对全部 107 组。另检查了保存点撤销、提交前后强制终止服务、重启后解除继承并继续写入。生成列查询在简单协议、扩展协议文本和二进制三种返回方式下核对了整数和空值。另一个包含 76 条命令的用例在本库冷重启后和独立的 PostgreSQL 18.6 服务上都通过。[建表对照](../tests/compat/cases/inherited_generated_columns.sql) · [协议测试](../tests/generated_column_kind_protocol_e2e_test.py) · [重启测试](../tests/inherited_table_source_protocol_e2e_test.py)
+
+按地区分组仍有差异。五笔订单中，两个地区各有两笔，还有一笔未填地区。PostgreSQL 分别数出 2、2、1 笔，本库只数出总表自身的 1 笔。普通地区列和计算列都能复现。[分组复现](../tests/compat/known_gaps/inherited_grouping.sql)
+
 <a id="publication-inherited-members-dec01"></a>
 ## 2026-12-01 · 一条父表同步规则会收到哪些订单
 

@@ -1524,6 +1524,25 @@ WHERE objoid = 'shop.orders'::regclass::oid AND classoid = 1259;
 
 ### 修改表
 
+<a id="inherited-order-formulas"></a>
+#### 总表和地区表使用不同的金额公式
+
+下面这笔订单存放在地区表。金额是查询时计算的列（`VIRTUAL`），总表按小计加 10，地区表按小计加 20。
+
+```sql
+CREATE TABLE orders_total (
+    subtotal integer, amount integer GENERATED ALWAYS AS (subtotal + 10) VIRTUAL
+);
+CREATE TABLE orders_east (
+    amount integer GENERATED ALWAYS AS (subtotal + 20) VIRTUAL
+) INHERITS (orders_total);
+INSERT INTO orders_east (subtotal) VALUES (2);
+SELECT amount FROM orders_total;  -- 12
+SELECT amount FROM orders_east;   -- 22
+```
+
+如果两处定义都改用 `STORED`，写入地区表时就会存下 22，两条查询都返回 22。如果子表继承的两个父表给同一列定义了不同公式，请在建子表时明确写出公式。对普通继承表使用 `GROUP BY` 时，当前版本仍可能漏算子表记录。[对照测试](test-report.md#inherited-generation-dec01)
+
 <a id="zero-column-writes"></a>
 #### 没有列的表怎样写入数据
 
