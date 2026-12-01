@@ -10,6 +10,8 @@
 
 随后尝试从这份名单移除父表。PostgreSQL 会先检查此时的子表，发现后来建的子表不在名单里，返回 `42704` 并保留原来的四张表。回到保存点再写 `DROP TABLE ONLY feed_orders`，名单就只剩原来的三张子表。项目的普通移除却报告成功。这些结果针对普通表继承。[可重复执行的 SQL 对照](../tests/compat/known_gaps/publication_inherited_members.sql) · [PostgreSQL 发布语法](https://www.postgresql.org/docs/18/sql-createpublication.html)
 
+12 月 1 日在 PostgreSQL 18.6 上扩展了这组 SQL。先让规则只同步父表，再建一张不写 WAL 的子表（`CREATE UNLOGGED TABLE … INHERITS`）。尝试把整个父表家族加入名单会返回 `22023`，原名单仍然只有父表。删掉这张子表后，在同一条命令里同时写父表和子表，无论是替换、移除还是加入成员，共有的子表都只处理一次。测试每次读回实际名单，同时检查报错前后的数据。[SQL 用例](../tests/compat/known_gaps/publication_inherited_members.sql)
+
 <a id="publication-membership-session-visibility"></a>
 ## 2026-11-30 · 什么时候能查到刚加入同步名单的表
 

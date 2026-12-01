@@ -14,6 +14,16 @@ SELECT tablename FROM pg_catalog.pg_publication_tables WHERE pubname='feed_with_
 ALTER PUBLICATION feed_with_children DROP TABLE ONLY feed_orders;
 SELECT tablename FROM pg_catalog.pg_publication_tables WHERE pubname='feed_with_children' ORDER BY 1;
 ROLLBACK;
+CREATE UNLOGGED TABLE feed_unlogged() INHERITS(feed_orders);
+ALTER PUBLICATION feed_parent_only SET TABLE feed_orders;
+SELECT tablename FROM pg_catalog.pg_publication_tables WHERE pubname='feed_parent_only' ORDER BY 1;
+DROP TABLE feed_unlogged;
+ALTER PUBLICATION feed_parent_only SET TABLE ONLY feed_east,feed_orders,ONLY feed_orders;
+SELECT tablename FROM pg_catalog.pg_publication_tables WHERE pubname='feed_parent_only' ORDER BY 1;
+ALTER PUBLICATION feed_parent_only DROP TABLE ONLY feed_east,feed_orders;
+SELECT tablename FROM pg_catalog.pg_publication_tables WHERE pubname='feed_parent_only' ORDER BY 1;
+ALTER PUBLICATION feed_parent_only ADD TABLE feed_orders *,ONLY feed_east;
+SELECT tablename FROM pg_catalog.pg_publication_tables WHERE pubname='feed_parent_only' ORDER BY 1;
 DROP PUBLICATION feed_with_children;
 DROP PUBLICATION feed_parent_only;
 DROP TABLE feed_orders CASCADE;
