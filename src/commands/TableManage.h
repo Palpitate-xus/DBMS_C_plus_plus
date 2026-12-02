@@ -856,6 +856,7 @@ public:
         TableSchema table_;
         std::optional<std::vector<std::string>> bloomColumns_;
         std::optional<uint64_t> emptyPublicationGeneration_;
+        std::optional<uint64_t> emptySpecializedGeneration_;
         bool materializedPopulation_ = false;
         bool statementHandlesFailure_ = false;
         std::shared_ptr<InsertTriggerStatement> triggerStatement_;
@@ -2329,7 +2330,8 @@ private:
                                    bool clearDirtyState = true);
     bool rebuildAllSpecializedIndexes(const std::string& dbname);
     bool markSpecializedIndexesBeforeMutation(
-        const std::string& dbname, const std::string& tablename);
+        const std::string& dbname, const std::string& tablename,
+        std::optional<uint64_t>* emptyGeneration = nullptr);
     bool maintainSpecializedIndexesAfterMutation(
         const std::string& dbname, const std::string& tablename);
     bool specializedIndexesNeedHeapFallback(

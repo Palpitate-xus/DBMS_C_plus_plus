@@ -17986,12 +17986,12 @@ constexpr std::array<std::string_view, static_cast<size_t>(SpecializedIndexKind:
 using SpecializedIndexColumns = std::array<std::vector<std::string>, specializedIndexSuffixes.size()>;
 
 template <typename Visit>
-void visitSpecializedIndexColumns(const StorageEngine& engine, const std::string& dbname,
+bool visitSpecializedIndexColumns(const StorageEngine& engine, const std::string& dbname,
                                   const std::filesystem::path& dir, const std::string& tablename,
                                   Visit&& visit, std::optional<SpecializedIndexKind> only = {}) {
     std::error_code error;
     DirectoryReader entries(dir, error);
-    if (error == std::errc::no_such_file_or_directory) return;
+    if (error == std::errc::no_such_file_or_directory) return false;
     const std::string prefix = tablename + "_";
     const size_t first = only ? static_cast<size_t>(*only) : 0;
     const size_t end = only ? first + 1 : specializedIndexSuffixes.size();
@@ -18013,6 +18013,7 @@ void visitSpecializedIndexColumns(const StorageEngine& engine, const std::string
         }
     }
     if (error) throw std::filesystem::filesystem_error("read index directory", dir, error);
+    return true;
 }
 
 SpecializedIndexColumns collectSpecializedIndexColumns(const StorageEngine& engine,
@@ -20507,7 +20508,8 @@ bool StorageEngine::rebuildAllSpecializedIndexes(
 }
 
 bool StorageEngine::markSpecializedIndexesBeforeMutation(
-    const std::string& dbname, const std::string& tablename) {
+    const std::string& dbname, const std::string& tablename,
+    std::optional<uint64_t>* emptyGeneration) {
     try {
         const auto dirtyPath =
             specializedIndexDirtyPath(*this, dbname, tablename);
@@ -20517,8 +20519,20 @@ bool StorageEngine::markSpecializedIndexesBeforeMutation(
 
         bool hasSpecializedIndex = alreadyDirty;
         if (!hasSpecializedIndex) {
-            visitSpecializedIndexColumns(*this, dbname, relationDir(dbname, tablename), tablename,
+            // Only the absence of definitions can be reused. An existing
+            // dirty marker is checked above for every write, regardless of
+            // what this statement previously observed in the index directory.
+            const auto generation = emptyGeneration
+                ? DatabaseMetadataWrite::quiescentGeneration() : std::nullopt;
+            if (emptyGeneration && generation && *emptyGeneration == generation) return true;
+            if (emptyGeneration) emptyGeneration->reset();
+            const bool scanned = visitSpecializedIndexColumns(
+                *this, dbname, relationDir(dbname, tablename), tablename,
                 [&](size_t, std::string_view) { hasSpecializedIndex = true; });
+            if (emptyGeneration && scanned && !hasSpecializedIndex && generation &&
+                DatabaseMetadataWrite::quiescentGeneration() == generation) {
+                *emptyGeneration = generation;
+            }
         }
         if (!hasSpecializedIndex) return true;
 
@@ -33530,6 +33544,7 @@ DBStatus StorageEngine::insertInternal(
                 batchSchema->table_ = getTableSchema(dbname, tablename);
                 batchSchema->bloomColumns_.reset();
                 batchSchema->emptyPublicationGeneration_.reset();
+                batchSchema->emptySpecializedGeneration_.reset();
                 batchSchema->engine_ = this;
                 batchSchema->xid_ = context.currentTxnId;
                 batchSchema->commandId_ = context.currentCommandId;
@@ -33564,17 +33579,19 @@ DBStatus StorageEngine::insertInternal(
         unlockTable();
         return DBStatus::INVALID_VALUE;
     }
+    const auto keepsBatchDefinitionFence = [&] {
+        return this == &::g_engine && !dataDirectory().empty() && batchSchema &&
+            table == &batchSchema->table_ && context.inTransaction && context.txnDB == dbname &&
+            context.databaseSharedLock && context.databaseSharedLock->owns_lock() &&
+            batchSchema->xid_ == context.currentTxnId &&
+            batchSchema->commandId_ == context.currentCommandId &&
+            batchSchema->revision_ == context.catalogSchemaRevision;
+    };
     bool captureLogicalInsert = false;
     try {
         if (!replacement && !changedGeneration && !tbl.isUnlogged) {
             PublicationCatalog catalog(*this);
-            const bool fencedBatch = this == &::g_engine && !dataDirectory().empty() &&
-                batchSchema && table == &batchSchema->table_ && ownsDatabase &&
-                context.databaseSharedLock && context.databaseSharedLock->owns_lock() &&
-                batchSchema->xid_ == context.currentTxnId &&
-                batchSchema->commandId_ == context.currentCommandId &&
-                batchSchema->revision_ == context.catalogSchemaRevision;
-            captureLogicalInsert = fencedBatch
+            captureLogicalInsert = keepsBatchDefinitionFence()
                 ? catalog.publishesInsert(dbname, tablename, batchSchema->emptyPublicationGeneration_)
                 : catalog.publishes(dbname, tablename, LogicalChange::Op::Insert);
         }
@@ -35324,7 +35341,8 @@ DBStatus StorageEngine::insertInternal(
     if (!pa) {
         return failBeforeHeapInsert(DBStatus::IO_ERROR);
     }
-    if (!markSpecializedIndexesBeforeMutation(dbname, tablename)) {
+    if (!markSpecializedIndexesBeforeMutation(dbname, tablename,
+            !changedGeneration && keepsBatchDefinitionFence() ? &batchSchema->emptySpecializedGeneration_ : nullptr)) {
         return failBeforeHeapInsert(DBStatus::IO_ERROR);
     }
     uint32_t pageId = 0;
@@ -35529,13 +35547,7 @@ DBStatus StorageEngine::insertInternal(
     std::vector<std::string> loadedBloomColumns;
     const auto& bloomCols = [&]() -> const std::vector<std::string>& {
         if (replacement) return loadedBloomColumns;
-        if (batchSchema && table == &batchSchema->table_ &&
-            context.inTransaction && context.txnDB == dbname &&
-            context.databaseSharedLock && context.databaseSharedLock->owns_lock() &&
-            batchSchema->xid_ == context.currentTxnId &&
-            batchSchema->commandId_ == context.currentCommandId &&
-            batchSchema->revision_ == context.catalogSchemaRevision &&
-            !dataDirectory().empty()) {
+        if (keepsBatchDefinitionFence()) {
             if (batchSchema->bloomColumns_) return *batchSchema->bloomColumns_;
             bool reusable = false;
             loadedBloomColumns = readBloomIndexColumns(bloomIndexMetaPath(dbname, tablename), &reusable);
@@ -40766,21 +40778,29 @@ DBStatus StorageEngine::updateInternal(
     auto hashIndexedCols = getHashIndexedColumns(dbname, tablename);
     const auto secondaryIndexMetadata = getIndexMetadata(dbname, tablename);
     const auto compositeIndexMetadata = getCompositeIndexes(dbname, tablename);
-    const auto bloomXid = context.currentTxnId;
-    const auto bloomCommand = context.currentCommandId;
-    const auto bloomRevision = context.catalogSchemaRevision;
-    const bool managedBloomRead = this == &::g_engine && !dataDirectory().empty() &&
+    const auto definitionXid = context.currentTxnId;
+    const auto definitionCommand = context.currentCommandId;
+    const auto definitionRevision = context.catalogSchemaRevision;
+    const bool managedDefinitions = this == &::g_engine && !dataDirectory().empty() &&
         context.inTransaction && context.txnDB == dbname &&
         context.databaseSharedLock && context.databaseSharedLock->owns_lock();
+    const auto keepsUpdateDefinitionFence = [&] {
+        return managedDefinitions && context.inTransaction && context.txnDB == dbname &&
+            context.currentTxnId == definitionXid && context.currentCommandId == definitionCommand &&
+            context.catalogSchemaRevision == definitionRevision &&
+            context.databaseSharedLock && context.databaseSharedLock->owns_lock();
+    };
+    std::optional<uint64_t> emptySpecializedGeneration;
+    const auto markUpdateSpecialized = [&] {
+        return markSpecializedIndexesBeforeMutation(dbname, tablename,
+            keepsUpdateDefinitionFence() ? &emptySpecializedGeneration : nullptr);
+    };
     std::optional<std::vector<std::string>> updateBloomColumns;
     std::vector<std::string> loadedBloomColumns;
     const auto readUpdateBloomColumns = [&]() -> const std::vector<std::string>& {
         // Resolving row expressions or running BEFORE triggers can reenter
         // DDL. Recheck at each use, including after the row's callbacks.
-        if (managedBloomRead && context.inTransaction && context.txnDB == dbname &&
-            context.currentTxnId == bloomXid && context.currentCommandId == bloomCommand &&
-            context.catalogSchemaRevision == bloomRevision &&
-            context.databaseSharedLock && context.databaseSharedLock->owns_lock()) {
+        if (keepsUpdateDefinitionFence()) {
             if (updateBloomColumns) return *updateBloomColumns;
             bool reusable = false;
             loadedBloomColumns = readBloomIndexColumns(bloomIndexMetaPath(dbname, tablename), &reusable);
@@ -42371,8 +42391,7 @@ DBStatus StorageEngine::updateInternal(
                 return DBStatus::FOREIGN_KEY_VIOLATION;
             }
 
-            bool cascadeMarkersOk =
-                markSpecializedIndexesBeforeMutation(dbname, tablename);
+            bool cascadeMarkersOk = markUpdateSpecialized();
             for (const auto& tableName : sortedTables) {
                 if (!markSpecializedIndexesBeforeMutation(
                         dbname, tableName)) {
@@ -42473,7 +42492,7 @@ DBStatus StorageEngine::updateInternal(
         // passed. Physical versions can share a value from the same column
         // when its complete logical bytes agree. Older versions keep their
         // references until the heap and TOAST vacuum can reclaim them.
-        if (!markSpecializedIndexesBeforeMutation(dbname, tablename)) {
+        if (!markUpdateSpecialized()) {
             lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
         }

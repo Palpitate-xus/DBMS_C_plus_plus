@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="specialized-index-directory-cost-20261202"></a>
+## 2026-12-02 · 没有特殊索引的表，批量写入少扫目录
+
+PostgreSQL 复用数据表的索引清单，SQLite 在插入程序的行循环前安排打开表及索引，DuckDB 初始化追加状态后处理一批行。本库仍从磁盘查找全文、GIN、GiST、SP-GiST 和 BRIN 文件，只在当前语句读完目录并确认没有这些索引后复用这个结果。有进程内的元数据写入者在活动时，继续完整扫描。新的写入者获取权限时也会使此前的结果失效。[PostgreSQL 源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/cache/relcache.c) · [SQLite 源码](https://raw.githubusercontent.com/sqlite/sqlite/master/src/insert.c#L1241-L1249) · [DuckDB 源码](https://raw.githubusercontent.com/duckdb/duckdb/main/src/storage/data_table.cpp) · [恢复与并发验证](test-report.md#specialized-index-directory-20261202)
+
+用相同调试构建选项对比 `e0e5143e` 和本次改动。沿用下文的订单及来源表，不设复制规则。目标表分别不建特殊索引和用 `CREATE INDEX measured_qty ON measure_order USING brin(qty)` 建索引。分别写入 0、16 和 64 条，核对完整的表值、记录表仍为空以及回滚后的数据。用 `strace -f -y` 只统计写入请求到完整响应之间，对数据库目录的 `getdents64` 调用。
+
+| 操作 | 写入行数 | 不建特殊索引 | 有 BRIN 索引 |
+| --- | ---: | ---: | ---: |
+| 插入 | 0 | 0 → 0 | 0 → 0 |
+| 插入 | 16 | 34 → 4 | 4 → 4 |
+| 插入 | 64 | 130 → 4 | 4 → 4 |
+| 更新 | 0 | 2 → 2 | 2 → 2 |
+| 更新 | 16 | 36 → 6 | 6 → 6 |
+| 更新 | 64 | 132 → 6 | 6 → 6 |
+
+无论是否有 BRIN 索引，64 行的两种操作都仍检查真实的恢复标记 64 次，并向恢复日志发出 65 次 `pwrite64`。这是同一组数据实际调用的次数，不是耗时或磁盘读取量。正常优化构建的耗时对照另行进行。
+
 <a id="empty-publication-insert-cost-20261202"></a>
 ## 2026-12-02 · 未设置复制时，批量插入不用反复扫目录
 

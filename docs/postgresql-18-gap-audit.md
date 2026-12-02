@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-02 · 批量写入减少对特殊索引文件的查找
+
+经验证没有需要重建的特殊索引时，批量插入和更新可复用目录查找结果。元数据修改期间不复用，仍为每行检查已有恢复标记。核对了有 BRIN 索引、在批内新建索引、回滚和重启恢复。本次没有改变索引格式与持久化协议，`IDX-15` 保持部分支持。[功能验证](test-report.md#specialized-index-directory-20261202) · [目录读取次数](performance-report-2026-10-30.md#specialized-index-directory-cost-20261202)
+
 ## 2026-12-02 · 未配置复制的批量写入少扫目录
 
 受测的批量插入可以复用第一次确认没有发布规则的结果。仍核对第二个连接提交规则、保存点、两阶段提交、损坏文件和重启后的实际记录。此改动不增加发布列清单、行筛选或跨服务器复制能力。`DML-01` 和 `REPL-08` 保持部分支持。[测试范围](test-report.md#empty-publication-insert-20261202) · [目录读取次数](performance-report-2026-10-30.md#empty-publication-insert-cost-20261202)

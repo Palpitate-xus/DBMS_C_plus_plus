@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
 
 namespace dbms {
 
@@ -26,11 +27,11 @@ public:
         auto& registry = entries();
         std::lock_guard<std::mutex> lock(registry.mutex);
         auto [it, inserted] = registry.owners.try_emplace(path_, Owner{thread, 0});
-        (void)inserted;
         if (it->second.thread != thread) {
             contended_ = true;
             return;
         }
+        if (inserted && registry.generation != UINT64_MAX) ++registry.generation;
         ++it->second.count;
         acquired_ = true;
     }
@@ -49,6 +50,16 @@ public:
     bool acquired() const { return acquired_; }
     bool contended() const { return contended_; }
 
+    // A reader can reuse an observation only if two such samples agree.
+    // A publisher revokes previous samples before mutating any file. While
+    // any writer is active, even a reentrant reader must not save a sample.
+    static std::optional<uint64_t> quiescentGeneration() {
+        auto& registry = entries();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        if (!registry.owners.empty() || registry.generation == UINT64_MAX) return std::nullopt;
+        return registry.generation;
+    }
+
 private:
     struct Owner {
         uint64_t thread;
@@ -57,6 +68,7 @@ private:
     struct Registry {
         std::mutex mutex;
         std::map<std::filesystem::path, Owner> owners;
+        uint64_t generation = 0;
     };
     static Registry& entries() {
         static auto& registry = *new Registry;
