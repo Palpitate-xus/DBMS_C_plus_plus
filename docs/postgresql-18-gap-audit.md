@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-01 · 批量修改复用当前的 Bloom 索引定义
+
+受测的批量更新不再为每行重复打开定义文件。若触发器在批内建索引，更新会用实际的旧键清理刚建立的索引，回滚和重启后仍核对实际文件。PostgreSQL 会拒绝在当前正在更新的表上做同类索引创建。本库这次修复没有消除该差异，`IDX-15` 保持部分支持。[测试范围](test-report.md#update-bloom-definition-batch-20261201) · [定义读取次数](performance-report-2026-10-30.md#update-bloom-definition-cost-20261201)
+
 ## 2026-12-01 · 批量插入复用当前的 Bloom 索引定义
 
 在受测的批量写入中，同一批记录复用索引列名。批内触发器创建或删除索引时，后续记录使用新定义。已核对不同连接、保存点、强制重启以及实际索引文件。这是本库的写入优化，不增加 PostgreSQL Bloom 扩展功能。`DML-01` 保持部分支持。[功能测试](test-report.md#insert-bloom-definition-batch-20261201) · [定义读取次数](performance-report-2026-10-30.md#insert-bloom-definition-cost-20261201)

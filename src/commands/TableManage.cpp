@@ -40755,6 +40755,30 @@ DBStatus StorageEngine::updateInternal(
     auto hashIndexedCols = getHashIndexedColumns(dbname, tablename);
     const auto secondaryIndexMetadata = getIndexMetadata(dbname, tablename);
     const auto compositeIndexMetadata = getCompositeIndexes(dbname, tablename);
+    const auto bloomXid = context.currentTxnId;
+    const auto bloomCommand = context.currentCommandId;
+    const auto bloomRevision = context.catalogSchemaRevision;
+    const bool managedBloomRead = this == &::g_engine && !dataDirectory().empty() &&
+        context.inTransaction && context.txnDB == dbname &&
+        context.databaseSharedLock && context.databaseSharedLock->owns_lock();
+    std::optional<std::vector<std::string>> updateBloomColumns;
+    std::vector<std::string> loadedBloomColumns;
+    const auto readUpdateBloomColumns = [&]() -> const std::vector<std::string>& {
+        // Resolving row expressions or running BEFORE triggers can reenter
+        // DDL. Recheck at each use, including after the row's callbacks.
+        if (managedBloomRead && context.inTransaction && context.txnDB == dbname &&
+            context.currentTxnId == bloomXid && context.currentCommandId == bloomCommand &&
+            context.catalogSchemaRevision == bloomRevision &&
+            context.databaseSharedLock && context.databaseSharedLock->owns_lock()) {
+            if (updateBloomColumns) return *updateBloomColumns;
+            bool reusable = false;
+            loadedBloomColumns = readBloomIndexColumns(bloomIndexMetaPath(dbname, tablename), &reusable);
+            if (reusable) return updateBloomColumns.emplace(std::move(loadedBloomColumns));
+        } else {
+            loadedBloomColumns = getBloomIndexedColumns(dbname, tablename);
+        }
+        return loadedBloomColumns;
+    };
     auto beforeUpdateTriggers = filterTriggers(operationTriggers, tablename, "before", "update");
     auto afterUpdateTriggers = filterTriggers(operationTriggers, tablename, "after", "update");
     if (updateQueue) {
@@ -40780,7 +40804,7 @@ DBStatus StorageEngine::updateInternal(
     for(const auto& metadata:secondaryIndexMetadata)fullGeneratedRow=fullGeneratedRow||secondaryMayReadVirtual(metadata,tbl);
     for(const auto& metadata:compositeIndexMetadata)fullGeneratedRow=fullGeneratedRow||compositeMayReadVirtual(metadata,tbl);
     for(const auto& name:hashIndexedCols)fullGeneratedRow=fullGeneratedRow||indexColumnIsVirtual(name,tbl);
-    for(const auto& name:getBloomIndexedColumns(dbname,tablename))fullGeneratedRow=fullGeneratedRow||indexColumnIsVirtual(name,tbl);
+    for(const auto& name:readUpdateBloomColumns())fullGeneratedRow=fullGeneratedRow||indexColumnIsVirtual(name,tbl);
     for(size_t i=0;i<tbl.len();++i)if(tbl.cols[i].generatedKind=='v' && (tbl.cols[i].isPrimaryKey || tbl.cols[i].isUnique))fullGeneratedRow=true;
     for(const auto& key:tbl.uniqueConstraints)for(const auto i:key)if(i<tbl.len() && tbl.cols[i].generatedKind=='v')fullGeneratedRow=true;
 
@@ -40804,7 +40828,7 @@ DBStatus StorageEngine::updateInternal(
             visitSpecializedIndexColumns(*this, dbname, relationDir(dbname, tbl), tablename,
                 [&](size_t, std::string_view) { hasSpecializedIndex = true; });
             if (!canCarryUntouchedUpdateFields(locked) || !sameUpdateFieldLayout(tbl, locked) ||
-                hasSpecializedIndex || !getBloomIndexedColumns(dbname, tablename).empty() ||
+                hasSpecializedIndex || !readUpdateBloomColumns().empty() ||
                 !getExclusionConstraints(dbname, tablename).empty()) carryColumns.clear();
         }
     }
@@ -40870,28 +40894,16 @@ DBStatus StorageEngine::updateInternal(
         }
 
         if (captureTriggerRows) oldImages.emplace(rid, oldLogicalValues);
-        // Save old PK and indexed column values before modification
+        // Save the old PK and the Hash keys used by the existing Hash path.
         std::string oldPK = tbl.buildPKValue(oldLogicalValues);
-        std::map<std::string, std::string> oldIdxVals;
-        // Also save hash-indexed column values
+        std::map<std::string, std::string> oldHashValues;
         for (const auto& colname : hashIndexedCols) {
             size_t colIdx = tbl.len();
             for (size_t i = 0; i < tbl.len(); ++i) {
                 if (tbl.cols[i].dataName == colname) { colIdx = i; break; }
             }
             if (colIdx < tbl.len()) {
-                oldIdxVals[colname] = canonicalKeyValueFromRowMap(
-                    oldLogicalValues, tbl, colname);
-            }
-        }
-        // Also save bloom-indexed column values
-        for (const auto& colname : getBloomIndexedColumns(dbname, tablename)) {
-            size_t colIdx = tbl.len();
-            for (size_t i = 0; i < tbl.len(); ++i) {
-                if (tbl.cols[i].dataName == colname) { colIdx = i; break; }
-            }
-            if (colIdx < tbl.len()) {
-                oldIdxVals[colname] = canonicalKeyValueFromRowMap(
+                oldHashValues[colname] = canonicalKeyValueFromRowMap(
                     oldLogicalValues, tbl, colname);
             }
         }
@@ -42432,6 +42444,20 @@ DBStatus StorageEngine::updateInternal(
             }
         }
 
+        // Use the same post-callback definition for undo and index writes.
+        // A BEFORE trigger can create a Bloom index on this table. Its build
+        // includes the current row's OLD key, so we must still remove that
+        // key even though no Bloom index existed at the start of this row.
+        const auto& bloomIdxCols = readUpdateBloomColumns();
+        if (std::any_of(bloomIdxCols.begin(), bloomIdxCols.end(), [&](const auto& name) {
+                return !oldLogicalValues.count(name) || !rowValues.count(name);
+            })) {
+            // A reentrant definition change must not turn an unprojected
+            // value into a guessed empty key.
+            lockManager_.unlock(tablename);
+            return DBStatus::CORRUPTED_DATA;
+        }
+
         // Allocate new external values only after every pre-write check has
         // passed. Physical versions can share a value from the same column
         // when its complete logical bytes agree. Older versions keep their
@@ -42492,8 +42518,7 @@ DBStatus StorageEngine::updateInternal(
         std::optional<size_t> updateLogIndex;
         if (transactionContext().inTransaction &&
             dbname == transactionContext().txnDB) {
-            const bool hasBloom =
-                !getBloomIndexedColumns(dbname, tablename).empty();
+            const bool hasBloom = !bloomIdxCols.empty();
             logTxnUpdate(tablename, rid, row,
                          hasBloom ? &oldNullColumns : nullptr,
                          hasBloom ? &newRowNulls : nullptr);
@@ -42991,8 +43016,8 @@ DBStatus StorageEngine::updateInternal(
             if (!hidx || !hidx->isOpen()) {
                 return indexMaintenanceFailure();
             }
-            auto itOld = oldIdxVals.find(colname);
-            std::string oldVal = (itOld != oldIdxVals.end()) ? itOld->second : "";
+            auto itOld = oldHashValues.find(colname);
+            std::string oldVal = (itOld != oldHashValues.end()) ? itOld->second : "";
             std::string newVal = canonicalKeyValueFromRowMap(
                 rowValues, tbl, colname);
             // Generated columns and BEFORE triggers can change an indexed
@@ -43025,7 +43050,6 @@ DBStatus StorageEngine::updateInternal(
         }
 
         // Update bloom indexes (same old/new swap semantics).
-        auto bloomIdxCols = getBloomIndexedColumns(dbname, tablename);
         for (const auto& colname : bloomIdxCols) {
             size_t colIdx = tbl.len();
             for (size_t i = 0; i < tbl.len(); ++i) {
@@ -43039,10 +43063,9 @@ DBStatus StorageEngine::updateInternal(
             if (!bidx || !bidx->isOpen()) {
                 return indexMaintenanceFailure();
             }
-            auto itOld = oldIdxVals.find(colname);
-            std::string oldVal = (itOld != oldIdxVals.end()) ? itOld->second : "";
-            std::string newVal = canonicalKeyValueFromRowMap(
-                rowValues, tbl, colname);
+            const auto& bloomColumn = tbl.cols[colIdx];
+            const std::string oldVal = canonicalColumnKeyValue(bloomColumn, oldLogicalValues.at(colname));
+            const std::string newVal = canonicalColumnKeyValue(bloomColumn, rowValues.at(colname));
             if (tbl.cols[colIdx].generatedKind == 'v') {
                 if (oldVal != newVal) {
                     if (!oldVal.empty() &&

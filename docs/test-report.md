@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="update-bloom-definition-batch-20261201"></a>
+## 2026-12-01 · 批量修改仍使用正确的 Bloom 索引值
+
+普通更新核对全行的二进制结果、SQL 空值、文字 `NULL`、空字符串、长备注、其他连接在提交前看到的行、保存点以及强制重启。另在第二条记录的 `BEFORE` 触发器内创建索引。旧程序返回了正确的三条行值，但索引文件多留一项旧键 `during`。新程序只保留三个正确的索引条目。随后在批内删除索引，撤销后再强制重启，索引和原值均恢复。也核对批内创建索引后撤销，旧数据恢复且新索引不再存在。[回归测试](../tests/update_bloom_batch_protocol_e2e_test.py)
+
+本库调试构建通过了 39 项检查。PostgreSQL 18.6 用普通索引通过 23 项共享用例，其中另一条连接试图删除正在使用的索引时，会在等待超时后收到 `55P03`。另外 6 项 PostgreSQL 独立检查确认，同类触发器试图在当前表上新建索引会报 `55006`，此前更新的行也会撤销。这是两库的行为差别，本次修复的是本库已经允许的索引操作，未改变 PostgreSQL 兼容范围。[PostgreSQL 索引创建源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/indexcmds.c#L715-L720) · [文件访问次数](performance-report-2026-10-30.md#update-bloom-definition-cost-20261201)
+
+该调试构建另通过了包含上述专项在内的 35 组针对性测试，覆盖触发器报错后的撤销、更新时保留长字段、计算列索引、索引重建和 COPY。未运行全仓测试。
+
 <a id="insert-bloom-definition-batch-20261201"></a>
 ## 2026-12-01 · 批量插入仍使用当前的 Bloom 索引定义
 

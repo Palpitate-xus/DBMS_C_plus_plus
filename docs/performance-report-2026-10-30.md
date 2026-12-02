@@ -4,6 +4,19 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="update-bloom-definition-cost-20261201"></a>
+## 2026-12-01 · 更新一批记录时少读索引定义
+
+沿用下文两轮插入和更新对照的订单表和 64 条数据。目标表分别不建 Bloom 索引和执行 `CREATE INDEX measured_note ON measure_order USING bloom(note)`。同样的调试选项构建两个程序，在默认隔离级别用 `UPDATE measure_order SET qty=qty+1 WHERE id<n` 修改 0、16 和 64 条。每次检查命令响应、全部行、记录表仍为空，以及回滚后的原值。跟踪范围只包括更新请求到完整回复，不含回滚或行值验证。以下统计同一份 `measure_order.bloomidx` 定义文件。[创建与回滚测试](test-report.md#update-bloom-definition-batch-20261201)
+
+| 更新行数 | 无 Bloom 索引，打开次数 | 有 Bloom 索引，打开次数 | 有 Bloom 索引，读取次数 |
+| ---: | ---: | ---: | ---: |
+| 0 | 0 → 0 | 0 → 0 | 0 → 0 |
+| 16 | 50 → 1 | 50 → 1 | 100 → 2 |
+| 64 | 194 → 1 | 194 → 1 | 388 → 2 |
+
+没有 Bloom 索引时，第一次打开失败后额外检查一次文件状态，区分文件不存在和无法打开。正式优化构建的耗时对照还未完成，这些计数不是磁盘读写次数或耗时。保持每行更新索引和写日志的规则。有触发器在批内更改索引时，后续写入使用新的定义，不沿用第一次读到的结果。
+
 <a id="insert-bloom-definition-cost-20261201"></a>
 ## 2026-12-01 · 插入一批记录时少查索引定义
 

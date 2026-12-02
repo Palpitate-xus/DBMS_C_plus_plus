@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-01 Reuse Bloom definitions and remove the actual old key after reentrant UPDATE index creation",
+      "gap_ids": ["IDX-15"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/update_bloom_batch_protocol_e2e_test.py"],
+      "verification": [
+        "The debug build passes 39 protocol checks. The previous build leaves an old Bloom key alongside three correct entries if a BEFORE trigger creates the index while updating the second row. The new build has only the expected entries and restores them after savepoint rollback and forced restart.",
+        "The same 64-row update opens the target Bloom definition once rather than 194 times, both when a Bloom index exists and when it does not.",
+        "PostgreSQL 18.6 passes 23 shared checks with a B-tree and six additional checks for its active-table CREATE INDEX rejection. The local trigger DDL rules and overall index durability gap are not reclassified."
+      ]
+    },
+    {
       "issue": "2026-12-01 Reuse a Bloom definition during one fenced INSERT batch",
       "gap_ids": ["DML-01"],
       "status": "partial",
