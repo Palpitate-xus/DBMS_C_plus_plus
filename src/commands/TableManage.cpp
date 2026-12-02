@@ -33529,6 +33529,7 @@ DBStatus StorageEngine::insertInternal(
                 batchSchema->table_.tablename != tablename) {
                 batchSchema->table_ = getTableSchema(dbname, tablename);
                 batchSchema->bloomColumns_.reset();
+                batchSchema->emptyPublicationGeneration_.reset();
                 batchSchema->engine_ = this;
                 batchSchema->xid_ = context.currentTxnId;
                 batchSchema->commandId_ = context.currentCommandId;
@@ -33565,8 +33566,18 @@ DBStatus StorageEngine::insertInternal(
     }
     bool captureLogicalInsert = false;
     try {
-        captureLogicalInsert = !replacement && !changedGeneration && !tbl.isUnlogged && PublicationCatalog(*this).publishes(
-            dbname, tablename, LogicalChange::Op::Insert);
+        if (!replacement && !changedGeneration && !tbl.isUnlogged) {
+            PublicationCatalog catalog(*this);
+            const bool fencedBatch = this == &::g_engine && !dataDirectory().empty() &&
+                batchSchema && table == &batchSchema->table_ && ownsDatabase &&
+                context.databaseSharedLock && context.databaseSharedLock->owns_lock() &&
+                batchSchema->xid_ == context.currentTxnId &&
+                batchSchema->commandId_ == context.currentCommandId &&
+                batchSchema->revision_ == context.catalogSchemaRevision;
+            captureLogicalInsert = fencedBatch
+                ? catalog.publishesInsert(dbname, tablename, batchSchema->emptyPublicationGeneration_)
+                : catalog.publishes(dbname, tablename, LogicalChange::Op::Insert);
+        }
     } catch (const DbError& error) {
         if (error.sqlState() != "58030") throw;
         unlockTable();

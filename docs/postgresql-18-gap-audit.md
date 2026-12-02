@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-02 · 未配置复制的批量写入少扫目录
+
+受测的批量插入可以复用第一次确认没有发布规则的结果。仍核对第二个连接提交规则、保存点、两阶段提交、损坏文件和重启后的实际记录。此改动不增加发布列清单、行筛选或跨服务器复制能力。`DML-01` 和 `REPL-08` 保持部分支持。[测试范围](test-report.md#empty-publication-insert-20261202) · [目录读取次数](performance-report-2026-10-30.md#empty-publication-insert-cost-20261202)
+
 ## 2026-12-01 · 批量修改复用当前的 Bloom 索引定义
 
 受测的批量更新不再为每行重复打开定义文件。若触发器在批内建索引，更新会用实际的旧键清理刚建立的索引，回滚和重启后仍核对实际文件。PostgreSQL 会拒绝在当前正在更新的表上做同类索引创建。本库这次修复没有消除该差异，`IDX-15` 保持部分支持。[测试范围](test-report.md#update-bloom-definition-batch-20261201) · [定义读取次数](performance-report-2026-10-30.md#update-bloom-definition-cost-20261201)

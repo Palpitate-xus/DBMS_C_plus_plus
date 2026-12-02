@@ -126,6 +126,12 @@ public:
                    LogicalChange::Op operation) const;
 
 private:
+    friend class StorageEngine;
+    // For an INSERT batch in the managed cluster whose database metadata
+    // fence and command are still current. Only a wholly empty catalog is
+    // reusable. A negative membership result in a nonempty catalog isn't.
+    bool publishesInsert(const std::string& dbname, const std::string& table,
+                         std::optional<uint64_t>& emptyGeneration) const;
     StorageEngine& engine_;
     inline static std::mutex mutex_;
 };

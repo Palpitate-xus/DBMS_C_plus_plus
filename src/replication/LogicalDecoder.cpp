@@ -447,6 +447,12 @@ bool decodePublicationJournal(PublicationJournalId id, std::string_view bytes,
     images = std::move(decoded);
     return true;
 }
+// Guarded by PublicationCatalog's mutex. Only CREATE or staging new edits
+// can add publication state to an empty directory. Compaction, rename and
+// the other edits already require a base or journal file. Physical restore
+// is covered separately by the caller's continuous database fence.
+uint64_t publicationDirectoryGeneration = 0;
+
 bool pendingPublicationFiles(DirectoryReader& directory, std::vector<PublicationJournalId>& files,
                              std::vector<std::string>* baseNames = nullptr) {
     std::error_code ec;
@@ -505,9 +511,11 @@ bool stagePublicationImages(const std::string& db, uint64_t xid, const Publicati
 // of the base files. A failure leaves the caller's overlay untouched.
 template<class Decision>
 bool collectPublicationImages(DirectoryReader& directory, Decision decide,
-                             PublicationImages& images, std::vector<std::string>* baseNames = nullptr) {
+                             PublicationImages& images, std::vector<std::string>* baseNames = nullptr,
+                             bool* noJournalFiles = nullptr) {
     std::vector<PublicationJournalId> files;
     if (!pendingPublicationFiles(directory, files, baseNames)) return false;
+    if (noJournalFiles) *noJournalFiles = files.empty();
     PublicationImages result;
     for (const auto id : files) {
         std::string bytes;
@@ -573,8 +581,10 @@ bool compactPublicationImages(const std::string& db, Decision decide) {
 // Hold the catalog mutex while visiting. Even after a membership match, read
 // every definition so an unreadable publication still fails the whole lookup.
 template<class Visit>
-bool visitPublications(StorageEngine& engine, const std::string& dbname, Visit visit, std::string& error) {
+bool visitPublications(StorageEngine& engine, const std::string& dbname, Visit visit, std::string& error,
+                       bool* whollyEmpty = nullptr) {
     error.clear();
+    if (whollyEmpty) *whollyEmpty = false;
     std::error_code ec;
     DirectoryReader directory(dbname, ec);
     if (ec == std::errc::not_a_directory) {
@@ -590,12 +600,15 @@ bool visitPublications(StorageEngine& engine, const std::string& dbname, Visit v
     }
     PublicationImages staged;
     std::vector<std::string> baseNames;
+    bool noJournalFiles = false;
     if (!collectPublicationImages(directory, [&](uint64_t xid) { return engine.publicationDecision(dbname,xid); },
-                                  staged, &baseNames)) {
+                                  staged, &baseNames, whollyEmpty ? &noJournalFiles : nullptr)) {
         error = "cannot read publication transaction journal";
         return false;
     }
-    if (auto* edits = engine.activePublicationEdits(dbname))
+    const auto* edits = engine.activePublicationEdits(dbname);
+    if (whollyEmpty) *whollyEmpty = baseNames.empty() && noJournalFiles && (!edits || edits->empty());
+    if (edits)
         for (const auto& [name,image] : *edits) staged[name] = image;
     std::string content;
     for (const auto& name : baseNames) {
@@ -804,6 +817,7 @@ void PublicationCatalog::bindLegacyMembers(const std::string& db,
 
 bool PublicationCatalog::stage(const std::string& database, uint64_t xid, const PublicationEdits& edits) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!edits.empty()) ++publicationDirectoryGeneration;
     PublicationImages final;
     for (const auto& [name,image] : edits) final[name] = image;
     return stagePublicationImages(database,xid,final);
@@ -835,6 +849,7 @@ bool PublicationCatalog::create(const std::string& dbname, const Publication& pu
     if (!validatePublicationName(pub.name, error)) return false;
     if (!validatePublicationDefinition(pub, error)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    ++publicationDirectoryGeneration;
     if (auto* edits = engine_.activePublicationEdits(dbname)) {
         PublicationImages snapshot;
         if (!publicationSnapshot(engine_, dbname,snapshot,error)) return false;
@@ -1123,7 +1138,8 @@ std::vector<Publication> PublicationCatalog::list(const std::string& dbname) con
 
 namespace {
 bool publicationMember(StorageEngine& engine_, const std::string& dbname, const std::string& table,
-                       std::optional<LogicalChange::Op> operation, std::mutex& mutex) {
+                       std::optional<LogicalChange::Op> operation, std::mutex& mutex,
+                       std::optional<uint64_t>* emptyGeneration = nullptr) {
     bool found = false;
     std::vector<uint32_t> memberIds;
     std::string error;
@@ -1152,8 +1168,16 @@ bool publicationMember(StorageEngine& engine_, const std::string& dbname, const 
     };
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (!visitPublications(engine_, dbname, match, error))
+        if (emptyGeneration) {
+            const auto* ownEdits = engine_.activePublicationEdits(dbname);
+            if (*emptyGeneration == publicationDirectoryGeneration && (!ownEdits || ownEdits->empty()))
+                return false;
+            emptyGeneration->reset();
+        }
+        bool whollyEmpty = false;
+        if (!visitPublications(engine_, dbname, match, error, emptyGeneration ? &whollyEmpty : nullptr))
             throw DbError("58030", "cannot read publication metadata: " + error);
+        if (emptyGeneration && whollyEmpty) *emptyGeneration = publicationDirectoryGeneration;
     }
     if (found || memberIds.empty()) return found;
     const auto catalog = engine_.catalogService().acquire(dbname);
@@ -1245,6 +1269,11 @@ bool PublicationCatalog::publishes(const std::string& dbname,
                                    const std::string& table,
                                    LogicalChange::Op operation) const {
     return publicationMember(engine_, dbname, table, operation, mutex_);
+}
+
+bool PublicationCatalog::publishesInsert(const std::string& dbname, const std::string& table,
+                                         std::optional<uint64_t>& emptyGeneration) const {
+    return publicationMember(engine_, dbname, table, LogicalChange::Op::Insert, mutex_, &emptyGeneration);
 }
 
 // ----------------------------------------------------------------------------
