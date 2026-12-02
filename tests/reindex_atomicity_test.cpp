@@ -4,6 +4,7 @@
 #include "storage/PageCrypto.h"
 #include "test_utils.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -11,6 +12,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -266,69 +268,78 @@ void test_reindex_preserves_inflight_transaction_state() {
     const std::string testName = "reindex_inflight_transaction";
     const std::string database = testDbPath(testName);
     cleanupTestDb(testName);
-    std::vector<TestRow> rows = {{"1", "alpha", "one"}};
-    createIndexedTable(database, rows);
+    const TestRow first = {"1", "alpha", "one"};
+    const TestRow second = {"2", "bravo", "two"};
+    createIndexedTable(database, {first});
 
-    std::promise<void> insertedPromise;
-    std::future<void> inserted = insertedPromise.get_future();
-    std::promise<void> commitPromise;
-    std::shared_future<void> mayCommit = commitPromise.get_future().share();
-    std::thread writer([&] {
-        assert(g_engine.beginTransaction(database) == DBStatus::OK);
-        assert(g_engine.insert(
-                   database, "t",
-                   {{"id", "2"}, {"tag", "bravo"}, {"part", "two"}}) ==
-               DBStatus::OK);
-        insertedPromise.set_value();
-        mayCommit.wait();
-        assert(g_engine.commitTransaction() == DBStatus::OK);
-    });
-    inserted.wait();
+    const auto threadName = [](std::thread::id id) {
+        std::ostringstream out;
+        out << id;
+        return out.str();
+    };
+    const auto rebuildAfter = [&](const auto& write, bool commit) {
+        std::promise<void> written;
+        std::promise<void> release;
+        auto mayFinish = release.get_future();
+        std::thread writer([&] {
+            assert(g_engine.beginTransaction(database) == DBStatus::OK);
+            assert(write() == DBStatus::OK);
+            written.set_value();
+            mayFinish.wait();
+            assert((commit ? g_engine.commitTransaction()
+                           : g_engine.rollbackTransaction()) == DBStatus::OK);
+        });
+        const std::string writerName = threadName(writer.get_id());
+        written.get_future().wait();
 
-    std::promise<void> reindexStartedPromise;
-    std::future<void> reindexStarted = reindexStartedPromise.get_future();
-    auto reindexResult = std::async(std::launch::async, [&] {
-        reindexStartedPromise.set_value();
-        return g_engine.reindex(database, "t");
-    });
-    reindexStarted.wait();
-    const auto reindexState = reindexResult.wait_for(5s);
-    commitPromise.set_value();
-    writer.join();
-    assert(reindexState == std::future_status::ready);
-    assert(reindexResult.get() == DBStatus::OK);
+        std::promise<std::string> reindexStarted;
+        auto reindexResult = std::async(std::launch::async, [&] {
+            reindexStarted.set_value(threadName(std::this_thread::get_id()));
+            return g_engine.reindex(database, "t");
+        });
+        const auto reindexName = reindexStarted.get_future().get();
+        // Plain REINDEX must not publish a new generation while a conflicting
+        // write transaction is open. Require a real wait edge rather than
+        // treating a slow or unscheduled worker as proof of blocking.
+        bool waitingForWriter = false;
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (std::chrono::steady_clock::now() < deadline &&
+               reindexResult.wait_for(0ms) != std::future_status::ready) {
+            for (const auto& wait : g_engine.getLockManager().getLockWaits()) {
+                if (wait.waiterTid == reindexName &&
+                    std::find(wait.holderTids.begin(), wait.holderTids.end(), writerName)
+                        != wait.holderTids.end()) {
+                    waitingForWriter = true;
+                    break;
+                }
+            }
+            if (waitingForWriter) break;
+            std::this_thread::sleep_for(2ms);
+        }
+        release.set_value();
+        writer.join();
+        assert(waitingForWriter);
+        assert(reindexResult.wait_for(10s) == std::future_status::ready);
+        assert(reindexResult.get() == DBStatus::OK);
+        assertNoReindexArtifacts(database);
+    };
 
-    rows.push_back({"2", "bravo", "two"});
-    assertIndexed(database, rows);
+    const auto insertSecond = [&] {
+        return g_engine.insert(database, "t", {{"id", second.id}, {"tag", second.tag},
+                                               {"part", second.part}});
+    };
+    const auto deleteSecond = [&] { return g_engine.remove(database, "t", {"=id 2"}); };
 
-    // Active DELETE has already removed its keys even though its old heap
-    // version remains snapshot-visible. The maintenance view must exclude it
-    // so a later COMMIT cannot leave stale entries behind.
-    std::promise<void> deletedPromise;
-    std::future<void> deleted = deletedPromise.get_future();
-    std::promise<void> deleteCommitPromise;
-    std::shared_future<void> mayCommitDelete =
-        deleteCommitPromise.get_future().share();
-    std::thread deleter([&] {
-        assert(g_engine.beginTransaction(database) == DBStatus::OK);
-        assert(g_engine.remove(database, "t", {"=id 2"}) == DBStatus::OK);
-        deletedPromise.set_value();
-        mayCommitDelete.wait();
-        assert(g_engine.commitTransaction() == DBStatus::OK);
-    });
-    deleted.wait();
-
-    auto deleteReindexResult = std::async(std::launch::async, [&] {
-        return g_engine.reindex(database, "t");
-    });
-    const auto deleteReindexState = deleteReindexResult.wait_for(5s);
-    deleteCommitPromise.set_value();
-    deleter.join();
-    assert(deleteReindexState == std::future_status::ready);
-    assert(deleteReindexResult.get() == DBStatus::OK);
-
-    assertIndexed(database, {rows.front()});
-    assertNotIndexed(database, rows.back());
+    rebuildAfter(insertSecond, false);
+    assertIndexed(database, {first});
+    assertNotIndexed(database, second);
+    rebuildAfter(insertSecond, true);
+    assertIndexed(database, {first, second});
+    rebuildAfter(deleteSecond, false);
+    assertIndexed(database, {first, second});
+    rebuildAfter(deleteSecond, true);
+    assertIndexed(database, {first});
+    assertNotIndexed(database, second);
     cleanupTestDb(testName);
 }
 
