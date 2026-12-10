@@ -1,4 +1,5 @@
 #include "access/BPTree.h"
+#include "catalog/CatalogService.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
 #include "storage/PageCrypto.h"
@@ -16,6 +17,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/stat.h>
 
 extern dbms::StorageEngine g_engine;
 
@@ -343,6 +345,77 @@ void test_reindex_preserves_inflight_transaction_state() {
     cleanupTestDb(testName);
 }
 
+void test_standalone_reindex_allows_prepared_writer_to_finish() {
+    using dbms::DBStatus;
+    using namespace std::chrono_literals;
+
+    const std::string testName = "reindex_prepared_writer";
+    const std::string database = testDbPath(testName);
+    cleanupTestDb(testName);
+    const TestRow first = {"1", "alpha", "one"};
+    const TestRow pending = {"2", "bravo", "two"};
+    createIndexedTable(database, {first});
+    assert(g_engine.createBrinIndex(database, "t", "id", 2) == DBStatus::OK);
+    // SQL prepares have already loaded the catalog. Mirror that state for
+    // this direct StorageEngine fixture before its exclusive rebuild starts.
+    (void)g_engine.catalogService().get(database);
+    assert(g_engine.catalogService().has(database));
+    const auto primaryPath = std::filesystem::path(database) / "t.idx";
+    const auto dirtyPath = std::filesystem::path(database) / "t.specialized_index_dirty";
+
+    for (bool commit : {false, true}) {
+        const std::string xid = commit ? "reindex_before_prepared_commit"
+                                       : "reindex_before_prepared_rollback";
+        assert(g_engine.beginTransaction(database) == DBStatus::OK);
+        assert(g_engine.insert(database, "t", {{"id", pending.id}, {"tag", pending.tag},
+                                               {"part", pending.part}}) == DBStatus::OK);
+        assert(g_engine.prepareTransaction(xid) == DBStatus::OK);
+        assert(std::filesystem::exists(dirtyPath));
+        struct stat before {};
+        assert(::stat(primaryPath.c_str(), &before) == 0);
+
+        std::promise<void> waiting;
+        auto enteredWait = waiting.get_future();
+        auto result = std::async(std::launch::async, [&] {
+            auto& locks = g_engine.getLockManager();
+            locks.setLockTimeout(5000);
+            int polls = 0;
+            // The lock manager invokes the handler during each acquisition
+            // attempt. Repeated polls prove the reindex reached the held
+            // table lock even though prepared holders aren't live threads.
+            locks.setInterruptHandler([&] {
+                if (++polls == 4) waiting.set_value();
+            });
+            auto status = g_engine.tryStandaloneReindex(database, [] {
+                return std::make_pair(std::string("t"),
+                    dbms::StorageEngine::NamedIndexInfo{"t_pkey", "primary", {}});
+            });
+            locks.clearInterruptHandler();
+            return status;
+        });
+        assert(enteredWait.wait_for(5s) == std::future_status::ready);
+        assert(result.wait_for(0s) != std::future_status::ready);
+        const auto finished = commit ? g_engine.commitPrepared(xid)
+                                     : g_engine.rollbackPrepared(xid);
+        if (finished != DBStatus::OK) {
+            std::cerr << "Prepared writer could not finish before reindex, status "
+                      << static_cast<int>(finished) << '\n';
+        }
+        assert(finished == DBStatus::OK);
+        assert(!std::filesystem::exists(dirtyPath));
+        assert(result.wait_for(5s) == std::future_status::ready);
+        assert(result.get() == DBStatus::OK);
+        struct stat after {};
+        assert(::stat(primaryPath.c_str(), &after) == 0);
+        assert(before.st_ino != after.st_ino);
+        assertIndexed(database, {first});
+        if (commit) assertIndexed(database, {pending});
+        else assertNotIndexed(database, pending);
+        assertNoReindexArtifacts(database);
+    }
+    cleanupTestDb(testName);
+}
+
 void test_tde_sidecars_follow_rebuilt_indexes() {
     using dbms::DBStatus;
     using dbms::PageCrypto;
@@ -478,6 +551,7 @@ int main() {
     test_missing_live_index_generation_is_rebuilt();
     test_peer_cache_reopens_replaced_generation();
     test_reindex_preserves_inflight_transaction_state();
+    test_standalone_reindex_allows_prepared_writer_to_finish();
     test_tde_sidecars_follow_rebuilt_indexes();
     test_interrupted_tde_swap_recovers_on_startup();
     finalCleanupTestData();

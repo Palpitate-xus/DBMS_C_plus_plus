@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="reindex-prepared-wait-20261210"></a>
+## 2026-12-10 · 重建索引等待时，已准备好的事务仍能结束
+
+目标表含普通 B-tree 和 BRIN 索引。第一条连接插入记录并执行 `PREPARE TRANSACTION`，第二条连接发起重建。确认重建进入等待后，第一条连接分别尝试 `COMMIT PREPARED` 和 `ROLLBACK PREPARED`。旧版两种决定都返回 `58030`。新版和 PostgreSQL 18.6 都先完成这笔事务，再完成重建。提交后能查询到新记录，撤销后查不到。原生回归还检查准备阶段的标记、决定后的标记清理、索引实际换代和同表索引内容。[原生回归](../tests/reindex_atomicity_test.cpp) · [PostgreSQL 的取锁顺序](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/indexcmds.c#L2753-L2843)
+
+另在事务准备后强制退出并冷启动，再做同样的等待、提交和撤销验证，两种结果均正确。调试构建通过 15 组相关回归，包含索引换代的 12 个恢复场景，其中 9 个实际强制退出。这里没有把调试耗时当作发布版性能结果。[恢复回归](../tests/reindex_access_methods_recovery_test.cpp)
+
+另设 200 毫秒的锁等待上限。其他表的写入事务保持打开时，本库重建仍返回 `55P03`，而 PostgreSQL 18.6 的重建可以执行。目标表正被写入时，两库均返回 `55P03`。测试把本库重建停在同步临时索引的位置，也复现了此时其他表的新写入会超时。全库锁范围仍未缩小。
+
 <a id="standalone-reindex-recovery-20261210"></a>
 ## 2026-12-10 · 不备份整库的单索引重建仍可恢复
 

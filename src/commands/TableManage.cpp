@@ -17236,13 +17236,36 @@ std::optional<DBStatus> StorageEngine::tryStandaloneReindex(
     if (databaseRollbackPending(dbname) || pendingCreateUndo(database) ||
         pendingTruncateUndo(database)) return DBStatus::IO_ERROR;
     PhysicalCatalogOwnership ownership(context, mutex, lock);
+    const auto rebuild = [&](const std::string& table, const NamedIndexInfo& target)
+            -> std::optional<DBStatus> {
+        const auto status = reindexSelected(dbname, table, &target, nullptr, true);
+        if (status == DBStatus::FEATURE_NOT_SUPPORTED) return std::nullopt;
+        return status;
+    };
+    std::string waitingTable;
+    {
+        const DatabaseMetadataWrite metadataWrite(database);
+        if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
+        const auto [table, target] = bind();
+        lockManager_.setResourceNamespace(dbname);
+        if (lockManager_.lockTable(table, LockManager::LockMode::Metadata, true)) {
+            ResourceUnlockGuard tableLockGuard(lockManager_, table);
+            return rebuild(table, target);
+        }
+        waitingTable = table;
+    }
+    // A prepared writer retains its table mode but needs to publish index
+    // maintenance before releasing it. Do not hold the metadata writer
+    // while waiting for the relation: that would prevent its completion.
+    if (!lockManager_.lockMetadata(waitingTable)) return DBStatus::LOCK_CONFLICT;
+    ResourceUnlockGuard tableLockGuard(lockManager_, waitingTable);
     const DatabaseMetadataWrite metadataWrite(database);
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
     const auto [table, target] = bind();
-    lockManager_.setResourceNamespace(dbname);
-    const auto status = reindexSelected(dbname, table, &target, nullptr, true);
-    if (status == DBStatus::FEATURE_NOT_SUPPORTED) return std::nullopt;
-    return status;
+    // Some native metadata publishers do not acquire the database lock.
+    // Rebind after the wait, and never rebuild under another table's lock.
+    if (table != waitingTable) return DBStatus::LOCK_CONFLICT;
+    return rebuild(table, target);
 }
 
 DBStatus StorageEngine::reindexSelected(const std::string& dbname,

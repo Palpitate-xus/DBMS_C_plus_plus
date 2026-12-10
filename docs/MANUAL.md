@@ -3356,7 +3356,7 @@ SHOW INDEX FROM users;
 
 表上有多个索引时，`REINDEX INDEX` 按索引名重建其中一个。例如，`REINDEX INDEX public.idx_name;` 只重建 `public` 里的 `idx_name`。省略架构名时，按当前搜索路径找索引。要重建同一张表上的所有索引，用 `REINDEX TABLE users;`。
 
-重建会等待正在使用该表的写入事务。本库的单索引重建还会持有用于保护事务回滚的数据库锁，不能视为与 PostgreSQL 的锁范围相同。暂不支持并发重建或重建整个分区索引。[功能测试](test-report.md#reindex-single-target-20261210)
+重建会等待目标表的写入事务结束。独立重建正在等待时，已经执行过 `PREPARE TRANSACTION` 的事务仍可提交或撤销，之后重建才会继续。本库仍使用较宽的数据库锁，同库其他表的写入也可能等待或超时。暂不支持并发重建或重建整个分区索引。[锁等待测试](test-report.md#reindex-prepared-wait-20261210) · [索引选择测试](test-report.md#reindex-single-target-20261210)
 
 对没有虚拟列的表，单独执行一条不涉及索引表达式或筛选条件的 `REINDEX INDEX` 时，不会先备份整个数据库。数据库仍先生成并同步新索引，再替换旧文件。事务内重建、一次请求中共用事务的多条语句，以及需要计算索引表达式或筛选条件的重建，继续保留原来的事务备份。[崩溃恢复测试](test-report.md#standalone-reindex-recovery-20261210)
 
