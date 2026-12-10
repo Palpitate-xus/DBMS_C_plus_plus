@@ -4766,27 +4766,34 @@ static bool handleSecurityLabel(const string& sql, Session& s) {
 }
 
 static bool handleReindex(const string& sql, Session& s) {
+    auto tokens = dbms::SQLParser::tokenize(sql);
+    if (!tokens.empty() && tokens.back() == ";") tokens.pop_back();
+    if (tokens.size() < 2)
+        throw dbms::DbError("42601", "expected INDEX or TABLE after REINDEX");
+    const auto kind = dbms::SQLParser::toLower(tokens[1]);
+    if (kind != "index" && kind != "table")
+        throw dbms::DbError("0A000", "only REINDEX INDEX and REINDEX TABLE are supported");
+    if (tokens.size() > 2 && dbms::SQLParser::toLower(tokens[2]) == "concurrently")
+        throw dbms::DbError("0A000", "REINDEX CONCURRENTLY is not supported");
+    if (tokens.size() != 3 && (tokens.size() != 5 || tokens[3] != "."))
+        throw dbms::DbError("42601", "REINDEX requires exactly one relation name");
+    string name = tokens[2];
+    if (tokens.size() == 5) name += "." + tokens[4];
+    dbms::CatalogManager::QualifiedName qualified;
+    if (!dbms::CatalogManager::parseQualifiedName(name, qualified, true) || qualified.name.empty())
+        throw dbms::DbError("42601", "invalid REINDEX relation name");
+    if (kind == "index") return dbms::DdlExecutor{}.executeReindexIndex(name, s);
     if (!checkAdmin(s)) return true;
     if (!checkDB(s)) return true;
-    string rest = trim(sql.substr(7));
-    if (rest.substr(0, 5) == "table") {
-        string tname = trim(rest.substr(5));
-        tname = resolveTableName(s, tname);
-        if (!g_engine.tableExists(s.currentDB, tname)) {
-            cout << "Table " << tname << " not exist" << endl;
-            return true;
-        }
-        auto res = g_engine.reindex(s.currentDB, tname);
-        if (res != DBStatus::OK) {
-            cout << "Reindex failed" << endl;
-            return true;
-        }
-        cout << "Reindex succeeded" << endl;
-        log(s.username, "reindex table " + tname, getTime());
-        return false;
-    }
-    cout << "SQL syntax error: REINDEX TABLE tablename" << endl;
-    return true;
+    const auto table = resolveTableName(s, name);
+    if (!g_engine.tableExists(s.currentDB, table))
+        throw dbms::DbError("42P01", "relation \"" + name + "\" does not exist");
+    const auto status = g_engine.reindex(s.currentDB, table);
+    if (status != DBStatus::OK)
+        throw dbms::DbError(dbms::sqlstateForDBStatus(status), "could not rebuild indexes of \"" + name + "\"");
+    cout << "Reindex succeeded" << endl;
+    log(s.username, "reindex table " + table, getTime());
+    return false;
 }
 
 static bool bindProcedureStatement(
@@ -25174,7 +25181,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             return handleSecurityLabel(sql, s);
 
         case dbms::SqlCommand::Reindex:
-            return handleReindex(sql, s);
+            return handleReindex(effectiveRawSql, s);
 
         case dbms::SqlCommand::Call:
             return handleCallProcedure(sql, s);

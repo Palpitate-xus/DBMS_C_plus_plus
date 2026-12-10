@@ -17200,6 +17200,19 @@ DBStatus StorageEngine::dropCompositeIndex(const std::string& dbname,
 DBStatus StorageEngine::reindex(const std::string& dbname,
                                  const std::string& tablename,
                                  size_t* rebuiltCount) {
+    return reindexSelected(dbname, tablename, nullptr, rebuiltCount);
+}
+
+DBStatus StorageEngine::reindexIndex(const std::string& dbname,
+                                     const std::string& tablename,
+                                     const NamedIndexInfo& target) {
+    return reindexSelected(dbname, tablename, &target, nullptr);
+}
+
+DBStatus StorageEngine::reindexSelected(const std::string& dbname,
+                                        const std::string& tablename,
+                                        const NamedIndexInfo* target,
+                                        size_t* rebuiltCount) {
     if (rebuiltCount) *rebuiltCount = 0;
     const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
@@ -17212,15 +17225,26 @@ DBStatus StorageEngine::reindex(const std::string& dbname,
     if (!tableExists(dbname, tablename)) {
         return DBStatus::TABLE_NOT_FOUND;
     }
-    return rebuildTableIndexes(dbname, getTableSchema(dbname, tablename),
-                               relationDir(dbname, tablename),
-                               IndexRebuildSource::Heap, rebuiltCount);
+    const auto table = getTableSchema(dbname, tablename);
+    if (target) {
+        if (table.partitionType != TableSchema::PartitionType::None)
+            return DBStatus::FEATURE_NOT_SUPPORTED;
+        if (target->accessMethod == "primary") {
+            if (!table.hasPrimaryKey()) return DBStatus::CORRUPTED_DATA;
+        } else {
+            const auto current = getNamedIndex(dbname, tablename, target->name);
+            if (!current || current->accessMethod != target->accessMethod ||
+                current->key != target->key) return DBStatus::CORRUPTED_DATA;
+        }
+    }
+    return rebuildTableIndexes(dbname, table, relationDir(dbname, tablename),
+                               IndexRebuildSource::Heap, rebuiltCount, target);
 }
 
 DBStatus StorageEngine::rebuildTableIndexes(
     const std::string& dbname, const TableSchema& tbl,
     const std::filesystem::path& reindexRelationRoot, IndexRebuildSource source,
-    size_t* rebuiltCount) {
+    size_t* rebuiltCount, const NamedIndexInfo* target) {
     const auto& tablename = tbl.tablename;
     const bool emptyHeap = source == IndexRebuildSource::EmptyHeap;
 
@@ -17357,8 +17381,23 @@ DBStatus StorageEngine::rebuildTableIndexes(
     };
 
     std::vector<bool> scanNulls(tbl.len(), false);
-    const auto secondaryIndexes = getIndexMetadata(dbname, tablename);
-    const auto compositeIndexes = getCompositeIndexes(dbname, tablename);
+    const bool rebuildPrimary = !target || target->accessMethod == "primary";
+    const bool rebuildSecondary = !target || target->accessMethod == "btree";
+    const bool rebuildComposite = !target || target->accessMethod == "composite";
+    auto secondaryIndexes = rebuildSecondary ? getIndexMetadata(dbname, tablename)
+                                             : std::vector<IndexMetadata>{};
+    auto compositeIndexes = rebuildComposite ? getCompositeIndexes(dbname, tablename)
+                                             : std::vector<CompositeIndexInfo>{};
+    if (target) {
+        const auto otherIndex = [&](const auto& metadata) { return metadata.name != target->key; };
+        secondaryIndexes.erase(std::remove_if(secondaryIndexes.begin(), secondaryIndexes.end(),
+                                              otherIndex), secondaryIndexes.end());
+        compositeIndexes.erase(std::remove_if(compositeIndexes.begin(), compositeIndexes.end(),
+                                              otherIndex), compositeIndexes.end());
+        if ((rebuildSecondary && secondaryIndexes.size() != 1) ||
+            (rebuildComposite && compositeIndexes.size() != 1))
+            return DBStatus::CORRUPTED_DATA;
+    }
     const std::string tableKey = dbname + "/" + tablename;
 
     // Build every replacement beside the live files. The metadata lock keeps
@@ -17374,7 +17413,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
     // the old successful low-fanout resource policy without attempting and
     // retrying a partially built fast path.
     constexpr size_t maxSinglePassTrees = 8;
-    bool singlePassEligible = secondaryIndexes.size() < maxSinglePassTrees &&
+    bool singlePassEligible = !target && secondaryIndexes.size() < maxSinglePassTrees &&
         compositeIndexes.size() < maxSinglePassTrees &&
         1 + secondaryIndexes.size() + compositeIndexes.size() <= maxSinglePassTrees &&
         (!secondaryIndexes.empty() || !compositeIndexes.empty());
@@ -17533,27 +17572,29 @@ DBStatus StorageEngine::rebuildTableIndexes(
                 return finishFailure(DBStatus::IO_ERROR);
         }
     } else {
-    BPTree* primary = createPending(
-        indexPath(dbname, tablename), tableKey, true);
-    if (!primary) return finishFailure(DBStatus::IO_ERROR);
-    bool primaryWriteFailed = false;
-    if (tbl.hasPrimaryKey() &&
-        !forEachRow(dbname, tablename,
-                    [&](uint32_t pageId, uint16_t slotId,
-                        const char* data, size_t len) {
-            if (primaryWriteFailed) return;
-            ScannedNullRowBinding scanNullOwner(tbl, scanNulls, data, len);
-            const std::string row(data, len);
-            const std::string key = primaryIndexKeyFromRow(*this, dbname, tbl, *primary, row);
-            if (!key.empty()) {
-                primaryWriteFailed = !primary_key_index::insert(
-                    tbl, *primary, key, encodeRid(pageId, slotId));
-            }
-        }, nullptr, {}, false, true)) {
-        return finishFailure(DBStatus::IO_ERROR);
-    }
-    if (primaryWriteFailed || !finishTree(primary)) {
-        return finishFailure(DBStatus::IO_ERROR);
+    if (rebuildPrimary) {
+        BPTree* primary = createPending(
+            indexPath(dbname, tablename), tableKey, true);
+        if (!primary) return finishFailure(DBStatus::IO_ERROR);
+        bool primaryWriteFailed = false;
+        if (tbl.hasPrimaryKey() &&
+            !forEachRow(dbname, tablename,
+                        [&](uint32_t pageId, uint16_t slotId,
+                            const char* data, size_t len) {
+                if (primaryWriteFailed) return;
+                ScannedNullRowBinding scanNullOwner(tbl, scanNulls, data, len);
+                const std::string row(data, len);
+                const std::string key = primaryIndexKeyFromRow(*this, dbname, tbl, *primary, row);
+                if (!key.empty()) {
+                    primaryWriteFailed = !primary_key_index::insert(
+                        tbl, *primary, key, encodeRid(pageId, slotId));
+                }
+            }, nullptr, {}, false, true)) {
+            return finishFailure(DBStatus::IO_ERROR);
+        }
+        if (primaryWriteFailed || !finishTree(primary)) {
+            return finishFailure(DBStatus::IO_ERROR);
+        }
     }
 
     // Ordinary and expression secondary indexes recompute partial-index
@@ -17635,10 +17676,12 @@ DBStatus StorageEngine::rebuildTableIndexes(
 
     }
 
-    DBStatus auxiliaryStatus;
+    DBStatus auxiliaryStatus = DBStatus::OK;
     try {
-        auxiliaryStatus = stageReindexAuxiliaryIndexes(
-            dbname, tbl, reindexRelationRoot, source, reserveAuxiliary);
+        if (!target || !(rebuildPrimary || rebuildSecondary || rebuildComposite)) {
+            auxiliaryStatus = stageReindexAuxiliaryIndexes(
+                dbname, tbl, reindexRelationRoot, source, reserveAuxiliary, target);
+        }
     } catch (...) {
         // No auxiliary file has been published. Preserve the original error
         // after removing this attempt's private replacements.
@@ -17646,6 +17689,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         throw;
     }
     if (auxiliaryStatus != DBStatus::OK) return finishFailure(auxiliaryStatus);
+    if (target && pending.size() != 1) return finishFailure(DBStatus::CORRUPTED_DATA);
 
     // A B+ tree and its TDE authentication sidecar are one logical file. Keep
     // the old pair as a rollback generation and publish a durable swap plan
@@ -17810,7 +17854,9 @@ DBStatus StorageEngine::rebuildTableIndexes(
         return finishFailure(DBStatus::IO_ERROR);
     }
     swapMarkerPublished = false;
-    if ((emptyHeap || std::any_of(pending.begin(), pending.end(),
+    // A one-index rebuild does not prove that sibling access methods are
+    // current. Their table-wide dirty marker must remain in force.
+    if (!target && (emptyHeap || std::any_of(pending.begin(), pending.end(),
                    [](const auto& index) { return !index.swap.paired; })) &&
         !clearSpecializedIndexDirty(*this, dbname, tablename)) return DBStatus::IO_ERROR;
 
@@ -20182,7 +20228,8 @@ DBStatus StorageEngine::stageReindexAuxiliaryIndexes(
     const std::string& dbname, const TableSchema& table,
     const std::filesystem::path& root, IndexRebuildSource source,
     const std::function<std::optional<std::filesystem::path>(
-        const std::filesystem::path&, const std::string&, const std::string&)>& reserve) {
+        const std::filesystem::path&, const std::string&, const std::string&)>& reserve,
+    const NamedIndexInfo* target) {
     const auto& tablename = table.tablename;
     const bool emptyHeap = source == IndexRebuildSource::EmptyHeap;
     struct Definition { std::string method, column; size_t ordinal; std::filesystem::path target; };
@@ -20206,58 +20253,62 @@ DBStatus StorageEngine::stageReindexAuxiliaryIndexes(
         definitions.emplace(std::make_pair(method, column), Definition{method, column, ordinal, path});
         return true;
     };
-    for (const auto& column : getHashIndexedColumns(dbname, tablename))
-        if (!add("hash", column)) return DBStatus::CORRUPTED_DATA;
-    for (const auto& column : getBloomIndexedColumns(dbname, tablename))
-        if (!add("bloom", column)) return DBStatus::CORRUPTED_DATA;
-    const std::string prefix = tablename + "_";
-    constexpr std::pair<std::string_view, std::string_view> files[]{
-        {"fulltext", ".fti"}, {"gin", ".gin"}, {"gist", ".gist"},
-        {"spgist", ".spgist"}, {"brin", ".brin"}};
-    std::error_code scanError;
-    for (std::filesystem::directory_iterator it(root, scanError), end;
-         !scanError && it != end; it.increment(scanError)) {
-        const bool regular = it->is_regular_file(scanError);
-        if (scanError) break;
-        if (!regular) continue;
-        const auto name = it->path().filename().string();
-        if (name.rfind(prefix, 0) != 0) continue;
-        for (const auto& file : files) {
-            const auto suffix = file.second;
-            if (name.size() > prefix.size() + suffix.size() &&
-                name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 &&
-                name.size() - prefix.size() - suffix.size() > 0) {
-                const auto column = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
-                // A longer table name can share this filename prefix. Only
-                // this schema's actual columns are native definitions here;
-                // persisted named/hash/bloom declarations remain strict.
-                const bool owned = std::any_of(table.cols.begin(), table.cols.end(),
-                    [&](const auto& candidate) { return candidate.dataName == column; });
-                if (owned && ownsSpecializedIndexFile(*this, dbname, tablename, it->path(), &table) &&
-                    !add(std::string(file.first), column)) return DBStatus::CORRUPTED_DATA;
+    if (target) {
+        if (!add(target->accessMethod, target->key)) return DBStatus::CORRUPTED_DATA;
+    } else {
+        for (const auto& column : getHashIndexedColumns(dbname, tablename))
+            if (!add("hash", column)) return DBStatus::CORRUPTED_DATA;
+        for (const auto& column : getBloomIndexedColumns(dbname, tablename))
+            if (!add("bloom", column)) return DBStatus::CORRUPTED_DATA;
+        const std::string prefix = tablename + "_";
+        constexpr std::pair<std::string_view, std::string_view> files[]{
+            {"fulltext", ".fti"}, {"gin", ".gin"}, {"gist", ".gist"},
+            {"spgist", ".spgist"}, {"brin", ".brin"}};
+        std::error_code scanError;
+        for (std::filesystem::directory_iterator it(root, scanError), end;
+             !scanError && it != end; it.increment(scanError)) {
+            const bool regular = it->is_regular_file(scanError);
+            if (scanError) break;
+            if (!regular) continue;
+            const auto name = it->path().filename().string();
+            if (name.rfind(prefix, 0) != 0) continue;
+            for (const auto& file : files) {
+                const auto suffix = file.second;
+                if (name.size() > prefix.size() + suffix.size() &&
+                    name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+                    name.size() - prefix.size() - suffix.size() > 0) {
+                    const auto column = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+                    // A longer table name can share this filename prefix. Only
+                    // this schema's actual columns are native definitions here;
+                    // persisted named/hash/bloom declarations remain strict.
+                    const bool owned = std::any_of(table.cols.begin(), table.cols.end(),
+                        [&](const auto& candidate) { return candidate.dataName == column; });
+                    if (owned && ownsSpecializedIndexFile(*this, dbname, tablename, it->path(), &table) &&
+                        !add(std::string(file.first), column)) return DBStatus::CORRUPTED_DATA;
+                }
             }
         }
-    }
-    if (scanError) return DBStatus::IO_ERROR;
+        if (scanError) return DBStatus::IO_ERROR;
 
-    // SQL names survive a missing data file. Read their actual persisted AM
-    // and key, without re-registering names or allocating catalog identities.
-    std::string names;
-    if (!readIndexMetadata(namedIndexMetaPath(*this, dbname, tablename), names))
-        return DBStatus::IO_ERROR;
-    std::istringstream named(names);
-    std::string line;
-    while (std::getline(named, line)) {
-        const auto first = line.find('\t');
-        const auto second = first == std::string::npos ? first : line.find('\t', first + 1);
-        if (first == std::string::npos || second == std::string::npos || first == 0 ||
-            second <= first + 1 || second + 1 == line.size() || line.find('\t', second + 1) != std::string::npos)
-            return DBStatus::CORRUPTED_DATA;
-        const auto method = line.substr(first + 1, second - first - 1);
-        if (method == "btree" || method == "composite") continue;
-        if (!add(method, line.substr(second + 1))) return DBStatus::CORRUPTED_DATA;
+        // SQL names survive a missing data file. Read their actual persisted AM
+        // and key, without re-registering names or allocating catalog identities.
+        std::string names;
+        if (!readIndexMetadata(namedIndexMetaPath(*this, dbname, tablename), names))
+            return DBStatus::IO_ERROR;
+        std::istringstream named(names);
+        std::string line;
+        while (std::getline(named, line)) {
+            const auto first = line.find('\t');
+            const auto second = first == std::string::npos ? first : line.find('\t', first + 1);
+            if (first == std::string::npos || second == std::string::npos || first == 0 ||
+                second <= first + 1 || second + 1 == line.size() || line.find('\t', second + 1) != std::string::npos)
+                return DBStatus::CORRUPTED_DATA;
+            const auto method = line.substr(first + 1, second - first - 1);
+            if (method == "btree" || method == "composite") continue;
+            if (!add(method, line.substr(second + 1))) return DBStatus::CORRUPTED_DATA;
+        }
+        if (named.bad()) return DBStatus::IO_ERROR;
     }
-    if (named.bad()) return DBStatus::IO_ERROR;
 
     struct Build {
         Definition definition;

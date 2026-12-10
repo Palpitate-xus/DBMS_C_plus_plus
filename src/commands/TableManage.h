@@ -1517,6 +1517,10 @@ public:
     // Reindex: rebuild all indexes for a table
     DBStatus reindex(const std::string& dbname, const std::string& tablename,
                      size_t* rebuiltCount = nullptr);
+    // Rebuild the bound catalog index only. "primary" selects the heap's
+    // built-in primary tree rather than a name-map entry.
+    DBStatus reindexIndex(const std::string& dbname, const std::string& tablename,
+                          const NamedIndexInfo& target);
     BPTree* getCompositeIndexTree(const std::string& dbname, const std::string& tablename,
                                   const std::string& indexName) const;
     // Build composite key from row buffer
@@ -2259,11 +2263,14 @@ private:
         bool contained, GiSTOrderingRole ordering = GiSTOrderingRole::SqlScalar) const;
 
     enum class IndexRebuildSource { Heap, EmptyHeap };
+    DBStatus reindexSelected(const std::string& dbname, const std::string& tablename,
+                             const NamedIndexInfo* target, size_t* rebuiltCount);
     DBStatus rebuildTableIndexes(const std::string& dbname,
                                  const TableSchema& table,
                                  const std::filesystem::path& relationRoot,
                                  IndexRebuildSource source,
-                                 size_t* rebuiltCount = nullptr);
+                                 size_t* rebuiltCount = nullptr,
+                                 const NamedIndexInfo* target = nullptr);
 
     // Build existing auxiliary AM definitions into private replacement files.
     // The reserving REINDEX owner controls publication and cache invalidation.
@@ -2271,7 +2278,8 @@ private:
         const std::string& dbname, const TableSchema& table,
         const std::filesystem::path& relationRoot, IndexRebuildSource source,
         const std::function<std::optional<std::filesystem::path>(
-            const std::filesystem::path&, const std::string&, const std::string&)>& reserve);
+            const std::filesystem::path&, const std::string&, const std::string&)>& reserve,
+        const NamedIndexInfo* target);
 
     const ReadView* prepareRowScanView(
         const std::string& dbname, const std::string& tablename,

@@ -3351,6 +3351,13 @@ REINDEX INDEX idx_name;
 SHOW INDEX FROM users;
 ```
 
+<a id="rebuild-one-index"></a>
+### 只重建一个索引
+
+表上有多个索引时，`REINDEX INDEX` 按索引名重建其中一个。例如，`REINDEX INDEX public.idx_name;` 只重建 `public` 里的 `idx_name`。省略架构名时，按当前搜索路径找索引。要重建同一张表上的所有索引，用 `REINDEX TABLE users;`。
+
+重建会等待正在使用该表的写入事务。本库的单索引重建还会持有用于保护事务回滚的数据库锁，不能视为与 PostgreSQL 的锁范围相同。暂不支持并发重建或重建整个分区索引。[功能测试](test-report.md#reindex-single-target-20261210)
+
 ### 写入后的索引维护
 
 全文、GIN、GiST、SP-GiST 和 BRIN 索引由数据库维护。检查这些索引文件时，数据库把目录遍历合并成一次。下面的 BRIN 索引随表数据变化更新，查询返回 `1, 15`。

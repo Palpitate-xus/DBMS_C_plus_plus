@@ -37,6 +37,7 @@ public:
 
     // 便捷入口：解析并执行 SQL。
     bool executeSql(const std::string& sql, Session& s);
+    bool executeReindexIndex(const std::string& spelling, Session& s);
 
 private:
     bool executeCreateTable(const CreateTableStmt* stmt, Session& s);
