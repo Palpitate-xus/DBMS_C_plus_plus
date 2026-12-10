@@ -3767,6 +3767,17 @@ SELECT (example_types.pass_item(ROW(7, '已发货')::example_types.item_info)).i
 
 结果是整数 `7`。这个写法也能从 `ROW(...)::类型` 读取字段，不需要额外定义函数。带空格或需要保留大小写的字段名用双引号，例如 `(值)."商品 编号"`。如果整个值是 SQL 空值，读取其中一个字段也得到空值。[验证范围](test-report.md#composite-field-read-20261210)
 
+<a id="expand-composite-fields"></a>
+### 把函数返回的一组值显示成多列
+
+如果希望商品编号和备注各占一列，把 `.item_id` 换成 `.*`。
+
+```sql
+SELECT (example_types.pass_item(ROW(7, '已发货')::example_types.item_info)).*;
+```
+
+结果有 `item_id` 和 `note` 两列，分别是 `7` 和 `已发货`。如果是在查询里直接用 `ROW(...)` 组合一组值，也可以用同样的写法。用 `.*` 展开函数调用时，函数可能对每列运行一次。如果函数会修改数据或分配编号，不能把这条查询当成只调用一次。[测试与限制](test-report.md#composite-expansion-20261210)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 

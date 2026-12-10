@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-10 · 给一组字段起名，供函数重复使用
+
+用 `CREATE TYPE` 给「商品编号和备注」起名叫「商品信息」。以后写函数时，可以直接声明要接收或返回商品信息，不必再列一遍字段。重启后这些定义仍然有效。
+
+[使用方法](../MANUAL.md#composite-function-declaration) · [测试结果](../test-report.md#composite-type-catalog-20261210) · [耗时对照](../performance-report-2026-10-30.md#composite-type-catalog-cost-20261210)
+
 ## 2026-12-10 · 保存时跳过没改过的类型和函数定义
 
 数据库会沿用上次整理好的内容，省去重复工作。另一个连接修改了定义，或文件需要恢复时，数据库仍会检查并处理变化。

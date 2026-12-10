@@ -17,6 +17,7 @@
 #include "expression/common_type.h"
 #include "expression/equality_type.h"
 #include "expression/expr_helper.h"
+#include "expression/LocalExpressionSyntax.h"
 #include "expression/array_type.h"
 #include "expression/arithmetic_type.h"
 #include "expression/aggregate_type.h"
@@ -241,6 +242,9 @@ public:
     size_t assignmentOuterCount = 0;
     std::set<size_t> assignmentOuterReferences;
     std::vector<const Stmt*> statementOwners;
+    // Bound metadata uses AST addresses. Keep replaced projection wrappers
+    // alive during binding even when their child expressions move out.
+    std::vector<ExprPtr> retiredCompositeProjections;
     std::map<const Stmt*, std::vector<const FunctionCallExpr*>> groupingCalls;
     std::set<const Stmt*> implicitTransitionLocks;
     std::vector<const Ctes*> cteScopes;
@@ -801,6 +805,21 @@ public:
         if (const auto* builtin = type_display::builtinRow(field.actualOid))
             return ExprHelper::canonicalResultTypeName(builtin->typname);
         throw DbError("0A000", "composite field has no supported output declaration");
+    }
+
+    static BinaryOpExpr* compositeStar(Expr* expression) {
+        auto* access = dynamic_cast<BinaryOpExpr*>(expression);
+        if (!access || access->op != ".") return nullptr;
+        const auto* token = dynamic_cast<const LiteralExpr*>(access->right.get());
+        return token && token->value == "*" ? access : nullptr;
+    }
+
+    static RowExpr* directCompositeConstructor(Expr* expression) {
+        if (auto* cast = dynamic_cast<CastExpr*>(expression)) expression = cast->operand.get();
+        else if (auto* cast = dynamic_cast<BinaryOpExpr*>(expression); cast && cast->op == "::")
+            expression = cast->left.get();
+        auto* row = dynamic_cast<RowExpr*>(expression);
+        return row && row->constructor ? row : nullptr;
     }
 
     std::string bindCompositeField(BinaryOpExpr& access, const std::string& receiverType) {
@@ -1367,7 +1386,10 @@ public:
             const auto& castContext = castTarget && !pg_lsn_cast_detail::positionArray(castType)
                 ? castTarget->value : castType;
             const auto left = expression(binary->left, scopes, castContext);
-            if (binary->op == ".") return bindCompositeField(*binary, left);
+            if (binary->op == ".") {
+                if (compositeStar(binary)) throw DbError("0A000", "row expansion via * is not supported here");
+                return bindCompositeField(*binary, left);
+            }
             if (binary->op == "::") {
                 const auto* type = dynamic_cast<const LiteralExpr*>(binary->right.get());
                 if (!type) throw DbError("42601", "cast requires a type name");
@@ -2676,11 +2698,113 @@ public:
         });
     }
 
+    using ExpandedCompositeTarget = std::pair<SelectItem, QueryOutputColumn>;
+
+    std::vector<ExpandedCompositeTarget> expandCompositeTarget(BinaryOpExpr& star,
+                                                                const std::vector<Namespace>& scopes) {
+        const auto clone = [](const Expr* source) {
+            try { return local_expression_syntax_detail::cloneSyntaxExpression(source); }
+            catch (const local_expression_syntax_detail::SyntaxCloneUnsupported&) {
+                throw DbError("0A000", "row expansion cannot copy this expression");
+            }
+        };
+        // Keep pristine syntax for independent evaluations of a computed
+        // record. A direct constructor instead donates its bound children.
+        auto receiver = std::move(star.left);
+        auto syntax = dynamic_cast<RowExpr*>(receiver.get()) ? ExprPtr{} : clone(receiver.get());
+        const auto inputType = expression(receiver, scopes);
+        const auto declaration = datumMetadata(inputType, receiver.get());
+        auto* row = directCompositeConstructor(receiver.get());
+        const bool anonymous = inputType == "record" && row;
+        if (!anonymous && (!declaration || declaration->kind != DatumKind::Record))
+            throw DbError("42809", "type " + inputType + " is not composite");
+        if (!anonymous && declaration->actualOid == 2249 && declaration->recordAttributes.empty())
+            throw DbError("42809", "record type has not been registered");
+        const bool direct = anonymous || (row && row->typeMetadata && row->resultMetadata &&
+            row->typeMetadata->actualOid == declaration->actualOid &&
+            row->resultMetadata->type == row->typeMetadata);
+        const size_t width = anonymous ? row->elements.size() : declaration->recordAttributes.size();
+        std::vector<ExpandedCompositeTarget> entries;
+        entries.reserve(width);
+
+        // Cloning a receiver deliberately makes independent evaluation sites,
+        // not additional byte ranges in the original unexpanded SQL string.
+        for (size_t i = 0; i < width; ++i) {
+            QueryOutputColumn column;
+            if (anonymous) {
+                const auto* child = row->elements[i].get();
+                column.name = "f" + std::to_string(i + 1);
+                column.type = row->fieldTypes.at(i);
+                if (common_type_detail::canonical(column.type) == "unknown")
+                    throw DbError("XX000", "failed to find conversion function from unknown to text");
+                column.typeMetadata = datumMetadata(column.type, child);
+                column.typeOid = column.typeMetadata ? column.typeMetadata->actualOid : expressionTypeOid(child);
+                column.typeMod = expressionTypeModifier(child);
+            } else {
+                const auto& field = declaration->recordFields.at(i);
+                const auto& attribute = declaration->recordAttributes[i];
+                column.name = attribute.name;
+                column.type = recordFieldOutput(field);
+                column.typeOid = field.actualOid;
+                column.typeMod = attribute.typeMod;
+                column.typeMetadata = DatumTypePtr(declaration, &field);
+            }
+            SelectItem item;
+            item.alias = quotedTypeIdentifier(column.name); // SELECT (row).* AS name does not rename fields
+            if (direct) {
+                item.expr = std::move(row->elements.at(i));
+                if (anonymous && ExprEvaluator::isCollatableType(column.type))
+                    setResultCollation(column, resultCollation(item.expr.get()));
+            } else {
+                auto access = std::make_unique<BinaryOpExpr>();
+                access->op = ".";
+                if (i == 0) access->left = std::move(receiver);
+                else {
+                    access->left = clone(syntax.get());
+                    const auto uses = result.uses.size(), aliases = result.projectionAliases.size();
+                    (void)expression(access->left, scopes);
+                    result.uses.resize(uses);
+                    result.projectionAliases.resize(aliases);
+                }
+                auto name = std::make_unique<LiteralExpr>();
+                name->value = item.alias;
+                access->right = std::move(name);
+                access->compositeField = CompositeFieldBinding{i, declaration->actualOid, column.type};
+                access->sourceBegin = star.sourceBegin;
+                access->sourceEnd = star.sourceEnd;
+                item.expr = std::move(access);
+            }
+            valueTypeOids[item.expr.get()] = column.typeOid;
+            valueTypeModifiers[item.expr.get()] = column.typeMod;
+            valueTypeMetadata[item.expr.get()] = column.typeMetadata;
+            entries.emplace_back(std::move(item), std::move(column));
+        }
+        if (receiver) retiredCompositeProjections.push_back(std::move(receiver));
+        return entries;
+    }
+
     QueryRowDescriptor project(std::vector<SelectItem>& items, const std::vector<Namespace>& scopes,
                               std::vector<const Expr*>* leaves = nullptr,
                               std::vector<PreparedQuery::ProjectionBinding>* bindings = nullptr) {
         QueryRowDescriptor columns;
-        for (auto& item : items) {
+        const bool expands = leaves && bindings && std::any_of(items.begin(), items.end(),
+            [](const auto& item) { return compositeStar(item.expr.get()) != nullptr; });
+        std::vector<SelectItem> transformed;
+        if (expands) transformed.reserve(items.size());
+        for (auto& raw : items) {
+            if (expands) {
+                if (auto* star = compositeStar(raw.expr.get())) {
+                    for (auto& [target, column] : expandCompositeTarget(*star, scopes)) {
+                        leaves->push_back(target.expr.get());
+                        bindings->push_back({target.expr.get(), std::nullopt});
+                        columns.push_back(std::move(column));
+                        transformed.push_back(std::move(target));
+                    }
+                    continue;
+                }
+                transformed.push_back(std::move(raw));
+            }
+            auto& item = expands ? transformed.back() : raw;
             if (!item.expr) throw DbError("42601", "query projection has no expression");
             if (item.expr && item.expr->type == ExprType::Literal &&
                 static_cast<LiteralExpr*>(item.expr.get())->value == "*") {
@@ -2769,6 +2893,7 @@ public:
                 bindings->push_back({item.expr.get(),column ? column->binding : std::nullopt});
             }
         }
+        if (expands) items = std::move(transformed);
         return columns;
     }
     void addReturningTransitions(const ReturningOptions& options, const Range& target,

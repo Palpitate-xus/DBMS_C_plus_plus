@@ -4,6 +4,31 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="composite-expansion-cost-20261210"></a>
+## 2026-12-10 · 用一条查询把多字段值展开成列
+
+PostgreSQL 18.6 为一般表达式生成多个字段读取，各自保留一个待求值的表达式。如果确认是直接写出的 `ROW` 且类型匹配，后续可以直接取相应表达式。DuckDB 也提供 `STRUCT.*` 和 `unnest` 展开字段，SQLite 的行值不支持这样的输出。这里按同样的列顺序展开，直接写出的 `ROW` 使用准备好的各字段，不先组装整行。展开一般函数结果时，每个字段仍独立调用，以保留可观察的执行次数。[PostgreSQL 的展开](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/parser/parse_target.c#L1330-L1413) · [PostgreSQL 的字段简化](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/optimizer/util/clauses.c#L3233-L3250) · [DuckDB 的字段展开](https://duckdb.org/docs/1.4/sql/data_types/struct) · [SQLite 的行值](https://www.sqlite.org/rowvalue.html#syntax)
+
+用 `8fee4612` 与新版的 C++17 `-O0` 构建对照。两版客户端和服务端固定在同一个逻辑 CPU。每轮使用新库，两版同时保持可连接，交替执行下面的查询。每项预热三次、计时七次，两轮调换启动先后，共 84 次计时。核对完整的行值、空值、列名和类型编号。将 `generate_series` 的上限改成 512 即可复测另一组。
+
+```sql
+CREATE TYPE perf_item AS (id int, note varchar(4));
+CREATE TABLE perf_rows(id int PRIMARY KEY, note text);
+INSERT INTO perf_rows
+SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE 'abcdef' END
+FROM generate_series(1,128) AS i;
+SELECT (ROW(id,note)::perf_item).id, (ROW(id,note)::perf_item).note
+FROM perf_rows ORDER BY id;
+SELECT (ROW(id,note)::perf_item).* FROM perf_rows ORDER BY id;
+```
+
+| 表行数 | 逐项读取，旧版两轮（毫秒） | 逐项读取，新版两轮（毫秒） | 直接展开，新版两轮（毫秒） |
+| ---: | ---: | ---: | ---: |
+| 128 | 181.911 / 172.957 | 215.144 / 179.737 | 132.606 / 115.037 |
+| 512 | 534.787 / 573.554 | 513.137 / 731.444 | 341.246 / 382.765 |
+
+这个负载中，改用 `.*` 比旧版逐项读取的中位数少约 27% 至 36%，比同一新版逐项读取少约 33% 至 48%。原写法在新版仍有升有降，不能把结果当成对所有查询的提速。旧版不能正确执行 `.*`，未计入报错用时。首次计时尝试在连接前失败，没有样本。打开编译优化后的复测尚未完成。[正确性和恢复测试](test-report.md#composite-expansion-20261210)
+
 <a id="composite-field-cost-20261210"></a>
 ## 2026-12-10 · 只读一个字段时，不再组装整行
 

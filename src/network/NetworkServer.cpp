@@ -5210,7 +5210,9 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             shape.columnTypes.push_back(field.type);
         }
         columns=describeProtocolColumns(shape,sql,session,&prepared.output);
-        return !columns.empty();
+        // This binder owns a SELECT result, even when (ROW()).* expands to
+        // no columns. An empty RowDescription is distinct from NoData.
+        return true;
     }
     if (select && !select->fromClause && parameterOids.empty()) {
         // Query-host providers publish their genuine whole-bound static

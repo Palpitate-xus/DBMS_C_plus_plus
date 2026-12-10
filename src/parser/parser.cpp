@@ -2932,15 +2932,21 @@ static ExprPtr parsePostfixExpr(const std::vector<std::string>& tokens, size_t& 
     while (pos < tokens.size() && (tokens[pos] == "[" || (parenthesized && tokens[pos] == "."))) {
         if (tokens[pos] == ".") {
             ++pos;
-            if (pos >= tokens.size() || !identifierToken(tokens[pos])) return nullptr;
+            if (pos >= tokens.size() || (tokens[pos] != "*" && !identifierToken(tokens[pos]))) return nullptr;
             auto name = std::make_unique<LiteralExpr>();
             name->value = tokens[pos++]; // identifier grammar, not a value expression
+            const bool star = name->value == "*";
             auto field = std::make_unique<BinaryOpExpr>();
             field->op = ".";
             field->left = std::move(left);
             field->right = std::move(name);
             markSource(field.get(), tokens, begin, pos);
             left = std::move(field);
+            if (star && pos < tokens.size() && (tokens[pos] == "." || tokens[pos] == "[")) {
+                const DbError error("42601", "improper use of * in composite indirection");
+                retainDeclarationSyntaxError(error);
+                throw error;
+            }
             continue;
         }
         ++pos;

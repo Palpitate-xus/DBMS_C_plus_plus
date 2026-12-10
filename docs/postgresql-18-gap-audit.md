@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-10 · 把复合值展开成多列
+
+普通 `SELECT` 支持 `(表达式).*`，按声明顺序展开受测的自定义类型或无名 `ROW`。客户端读取到的是各列的实际名称、类型和长度限制。直接写出的 `ROW` 按字段求值，不组装整行。一般的计算结果按 PostgreSQL 18.6 的展开规则为各输出列独立求值。`VALUES`、`ROW` 内部和 `RETURNING` 中的展开、字段赋值及任意 `record` 的推导仍不在本次范围，`TYPE-17`、`PROTO-04` 和 `PROTO-05` 状态不变。[使用示例](MANUAL.md#expand-composite-fields) · [测试](test-report.md#composite-expansion-20261210) · [耗时](performance-report-2026-10-30.md#composite-expansion-cost-20261210)
+
 ## 2026-12-10 · 读取自定义类型的一个字段
 
-`(表达式).字段` 现在可以从受测的自定义类型值、查询结果和 SQL 函数返回值读取字段。字段在准备查询时按当前定义查找，保留输出类型、长度限制和空值。普通 `ROW` 构造的字段可以通过 `f1`、`f2` 等名称读取。读取单个字段的这部分已补齐，整行展开、单字段赋值、任意 `record` 类型和依赖对象的变更规则仍有差距，`TYPE-17`、`PROTO-04` 和 `PROTO-05` 的状态不变。[使用示例](MANUAL.md#read-composite-field) · [测试结果](test-report.md#composite-field-read-20261210) · [耗时](performance-report-2026-10-30.md#composite-field-cost-20261210)
+`(表达式).字段` 现在可以从受测的自定义类型值、查询结果和 SQL 函数返回值读取字段。字段在准备查询时按当前定义查找，保留输出类型、长度限制和空值。普通 `ROW` 构造的字段可以通过 `f1`、`f2` 等名称读取。单字段赋值、任意 `record` 类型和依赖对象的变更规则仍有差距，`TYPE-17`、`PROTO-04` 和 `PROTO-05` 的状态不变。[使用示例](MANUAL.md#read-composite-field) · [测试结果](test-report.md#composite-field-read-20261210) · [耗时](performance-report-2026-10-30.md#composite-field-cost-20261210)
 
 ## 2026-12-10 · 用 `ROW` 构造自定义复合值，并在 SQL 函数之间传递
 
