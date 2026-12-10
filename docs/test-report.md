@@ -45,7 +45,7 @@
 
 目标表含普通 B-tree 和 BRIN 索引。第一条连接插入记录并执行 `PREPARE TRANSACTION`，第二条连接发起重建。确认重建进入等待后，第一条连接分别尝试 `COMMIT PREPARED` 和 `ROLLBACK PREPARED`。旧版两种决定都返回 `58030`。新版和 PostgreSQL 18.6 都先完成这笔事务，再完成重建。提交后能查询到新记录，撤销后查不到。原生回归还检查准备阶段的标记、决定后的标记清理、索引实际换代和同表索引内容。[原生回归](../tests/reindex_atomicity_test.cpp) · [PostgreSQL 的取锁顺序](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/indexcmds.c#L2753-L2843)
 
-另在事务准备后强制退出并冷启动，再做同样的等待、提交和撤销验证，两种结果均正确。调试构建通过 15 组相关回归，包含索引换代的 12 个恢复场景，其中 9 个实际强制退出。这里没有把调试耗时当作发布版性能结果。[恢复回归](../tests/reindex_access_methods_recovery_test.cpp)
+另在事务准备后强制退出并冷启动，再做同样的等待、提交和撤销验证，两种结果均正确。调试构建和 `7cec3fba` 的 `-O2` 构建各通过 15 组相关回归，包含索引换代的 12 个恢复场景，其中 9 个实际强制退出。优化构建也复查了强制重启后的准备事务提交和撤销。[恢复回归](../tests/reindex_access_methods_recovery_test.cpp) · [无竞争耗时复测](performance-report-2026-10-30.md#reindex-prepared-wait-cost-20261210)
 
 当时另设 200 毫秒的锁等待上限。其他表的写入事务保持打开时，本库重建原先返回 `55P03`，而 PostgreSQL 18.6 的重建可以执行。目标表正被写入时，两库均返回 `55P03`。随后的修改已放宽部分锁的范围，见[其他表写入测试](#reindex-other-table-writes-20261210)。
 
