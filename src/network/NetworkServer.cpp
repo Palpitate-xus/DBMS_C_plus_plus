@@ -1884,6 +1884,7 @@ struct ProtocolPhysicalSource {
     };
     std::vector<Projection> projections;
     std::set<Oid> scalarEnumOids;
+    std::set<Oid> namedRecordOids;
 };
 
 ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parsed, const Session& session,
@@ -1992,6 +1993,7 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
                         for (const auto& candidate : catalog.types)
                             if (candidate.oid == valueAttribute.atttypid) { type = &candidate; break; }
                         if (type && type->typtype == 'e') result.scalarEnumOids.insert(type->oid);
+                        if (type && type->typtype == 'c') result.namedRecordOids.insert(type->oid);
                         if (!type || type->typtype != 'd') break;
                         if (ancestry.size() >= 64 || !ancestry.insert(type->oid).second ||
                             type->typbasetype == INVALID_OID)
@@ -2465,7 +2467,7 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
         const std::vector<const Expr*>* projectionExpressions = nullptr) {
     std::vector<PgColumnDescription> descriptions;
     descriptions.reserve(result.columns.size());
-    std::optional<QueryRowDescriptor> physicalEnumOutput;
+    std::optional<QueryRowDescriptor> physicalDeclaredOutput;
 
     const auto valuesDeclaration=protocolValuesDeclaration(sql,session,{},preparedOutput);
     if(valuesDeclaration && valuesDeclaration->size()!=result.columns.size())
@@ -2619,12 +2621,13 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
                     }
                     if (temporalPrecisionMatchesPhysical)
                         description.typeModifier = column.typeMod;
-                    if (!column.isArray && source.scalarEnumOids.count(attribute.atttypid)) {
+                    if (!column.isArray && (source.scalarEnumOids.count(attribute.atttypid) ||
+                                            source.namedRecordOids.count(attribute.atttypid))) {
                         // Only this AST's genuine physical projection and
                         // matched catalog attribute can supply the identity.
                         // An output alias or type spelling cannot select it.
-                        if (!physicalEnumOutput) physicalEnumOutput.emplace(result.columns.size());
-                        auto& field = (*physicalEnumOutput)[columnIndex];
+                        if (!physicalDeclaredOutput) physicalDeclaredOutput.emplace(result.columns.size());
+                        auto& field = (*physicalDeclaredOutput)[columnIndex];
                         field.typeOid = attribute.atttypid;
                         field.typeMod = attribute.atttypmod;
                     }
@@ -2667,7 +2670,7 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
         }
     }
     retainProtocolArrayConstructorModifiers(sql,session,descriptions,nullptr);
-    if (physicalEnumOutput) applyBoundProtocolDescriptor(descriptions, *physicalEnumOutput, session);
+    if (physicalDeclaredOutput) applyBoundProtocolDescriptor(descriptions, *physicalDeclaredOutput, session);
     if (preparedOutput) applyBoundProtocolDescriptor(descriptions, *preparedOutput, session);
     else if (viewOutput) applyBoundProtocolDescriptor(descriptions, *viewOutput, session);
     else if (valuesDeclaration) applyBoundProtocolDescriptor(descriptions, *valuesDeclaration, session);

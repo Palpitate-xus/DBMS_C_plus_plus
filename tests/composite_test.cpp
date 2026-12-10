@@ -3,7 +3,7 @@
 // A column whose type is a user CREATE TYPE ... AS (...) composite is now
 // recognized (previously fell back to varchar). Its "(v1,v2,...)" row literal is
 // validated against the type's field count and numeric field types, and
-// canonicalized (whitespace trimmed, fields quoted only where needed).
+// canonicalized without removing whitespace from character fields.
 // ============================================================================
 
 #include "commands/DdlExecutor.h"
@@ -56,9 +56,9 @@ static void test_composite_column() {
     }
     assert(found);
 
-    // Valid row literal, whitespace trimmed.
+    // Text spaces are data. The integer's surrounding spaces are not.
     assert(g_engine.insert(db, "t", {{"id","1"}, {"a","( main st , 12345 )"}}) == dbms::DBStatus::OK);
-    assert(fetchOne(db, "t", {"=id 1"}, "a") == "(main st,12345)");
+    assert(fetchOne(db, "t", {"=id 1"}, "a") == "(\" main st \",12345)");
     // NULL field (empty).
     assert(g_engine.insert(db, "t", {{"id","2"}, {"a","(,99)"}}) == dbms::DBStatus::OK);
     assert(fetchOne(db, "t", {"=id 2"}, "a") == "(,99)");
@@ -73,6 +73,10 @@ static void test_composite_column() {
     assert(g_engine.insert(db, "t", {{"id","6"}, {"a","(street,notanumber)"}}) == dbms::DBStatus::INVALID_VALUE);
     // Missing parentheses rejected.
     assert(g_engine.insert(db, "t", {{"id","7"}, {"a","main st,12345"}}) == dbms::DBStatus::INVALID_VALUE);
+    // Quoted empty text and an absent integer are distinct.
+    assert(g_engine.insert(db, "t", {{"id","8"}, {"a","(\"\",)"}}) == dbms::DBStatus::OK);
+    assert(fetchOne(db, "t", {"=id 8"}, "a") == "(\"\",)");
+    assert(g_engine.insert(db, "t", {{"id","9"}, {"a","(street,2147483648)"}}) == dbms::DBStatus::INVALID_VALUE);
 
     cleanup(db);
     std::cout << "[COMPOSITE] column validation OK" << std::endl;

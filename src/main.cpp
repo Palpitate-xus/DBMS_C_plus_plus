@@ -22835,6 +22835,11 @@ public:
         // a target. Top-level writing CTEs are legal; nested ones still fail
         // through validate(). Do not install the root definitions twice.
         auto plan=selectPlan(readRoot_,validation_.context(),frames,true,planRootConstants);
+        const auto& readColumns = output(readRoot_);
+        const bool recordOutput = any_of(readColumns.begin(), readColumns.end(), [](const auto& field) {
+            return field.typeMetadata && field.typeMetadata->kind == dbms::DatumKind::Record &&
+                field.typeMetadata->actualOid != 2249;
+        });
         const auto command=[&] {
             // A Simple Query that reached the planned read receiver can
             // deliver its descriptor and any rows completed before failure.
@@ -22857,7 +22862,7 @@ public:
                 dbms::DmlResult prefix;prefix.available=true;prefix.runtimeErrorMetadata=true;
                 prefix.metadataOnly=!evaluated.structuredRowsAvailable;
                 prefix.rowDescriptor=output(readRoot_);
-                if(derivedArrayResult)
+                if(derivedArrayResult || recordOutput)
                     dbms::attachPreparedProjectionOrigins(prefix.rowDescriptor,*query_,session_);
                 if(captureTyped)prefix.typedRowDescriptor=prefix.rowDescriptor;
                 for(const auto& column:prefix.rowDescriptor) {
@@ -22874,7 +22879,7 @@ public:
             if(!evaluated.structuredRowsAvailable)throw dbms::DbError("XX000","prepared CASE query lost typed rows");
             dbms::DmlResult result;result.available=true;
             result.rowDescriptor=output(readRoot_);
-            if(derivedArrayResult)
+            if(derivedArrayResult || recordOutput)
                 dbms::attachPreparedProjectionOrigins(result.rowDescriptor,*query_,session_);
             if(captureTyped)result.typedRowDescriptor=result.rowDescriptor;
             for(const auto& column:output(readRoot_)) {
@@ -34780,6 +34785,19 @@ static bool executeInternal(const string& rawSql, Session& s,
             !isTempTable(s, tnameOrig) && !checkTablePermission(s, tname, dbms::StorageEngine::TablePrivilege::Select)) return true;
 
         TableSchema tbl = g_engine.getTableSchema(queryDb, tname);
+        if (queryDb == s.currentDB && originalSelect && originalSelect->fromClause &&
+            originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
+            any_of(tbl.cols.begin(), tbl.cols.end(), [&](const auto& column) {
+                return column.isVariableLength && !column.isArray && column.domainName.empty() &&
+                    !dbms::TypeRegistry::instance().findType(column.dataType) &&
+                    g_engine.isCompositeType(queryDb, column.dataType);
+            }) && dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*originalSelect)) {
+            // Plain column/star projections and key-only ORDER BY can need
+            // the true stored record even though their syntax is scalar.
+            auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(queryDb, effectiveRawSql));
+            executePreparedReadReceiver(s, query);
+            return false;
+        }
         // Decode the raw FROM tokens exactly once. Expr column components
         // are already canonical and must never be normalized a second time.
         dbms::CatalogManager::QualifiedName relationName, aliasName;

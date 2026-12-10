@@ -7,6 +7,7 @@
 #include "common/DbError.h"
 #include "expression/ArrayDatumInput.h"
 #include "expression/CompoundValueOps.h"
+#include "expression/StoredRecordValue.h"
 #include "parser/BetweenSyntax.h"
 #include "expression/expr_helper.h"
 #include "expression/aggregate_type.h"
@@ -847,6 +848,21 @@ RowContext PreparedQueryExecution::context(const RowContext& caller) const {
     return row;
 }
 
+static bool physicalRecordSource(const PreparedQuery::SourceRange& range) {
+    return !range.relationName.empty() && !range.viewQuery && !range.cteStatement &&
+        !range.triggerTransition && !range.mergedUsing &&
+        (!range.source || range.source->type == FromItem::Type::Table);
+}
+
+static void loadPhysicalRecordColumn(ExprValue& cell, const QueryOutputColumn& column,
+                                     const std::string& boundType) {
+    const auto& type = column.typeMetadata;
+    if (!type || type->kind != DatumKind::Record || type->actualOid != column.typeOid ||
+        type->actualOid == 2249) return;
+    stored_record_detail::load(cell, type);
+    cell.typeName = boundType;
+}
+
 void PreparedQueryExecution::setSourceRow(RowContext& row, size_t ordinal,
     std::vector<ExprValue> cells) const {
     const auto& source = sourceRange(ordinal);
@@ -861,9 +877,11 @@ void PreparedQueryExecution::setSourceRow(RowContext& row, size_t ordinal,
         declaration = sourceColumnTypes_.emplace(ordinal, std::move(types)).first;
     }
     row.clearAttachedSource(ordinal);
+    const bool physical = physicalRecordSource(source);
     for (size_t i = 0; i < cells.size(); ++i) {
         auto& cell = cells[i];
         const auto& type = declaration->second[i];
+        if (physical) loadPhysicalRecordColumn(cell, source.columns[i], type);
         if (cell.typeName != type) {
             if (!cell.typeName.empty() && ExprHelper::canonicalResultTypeName(cell.typeName) != type)
                 throw DbError("XX000", "prepared source cell type differs from its descriptor");
@@ -908,10 +926,12 @@ void PreparedQueryExecution::setSourceInputs(RowContext& row,size_t source,
     if(cells.size()!=range.columns.size() || range.generatedRelation->columns.size()!=cells.size())
         throw DbError("XX000","generated source inputs lost the real declaration width");
     row.clearAttachedSource(source);
+    const bool physical = physicalRecordSource(range);
     for(size_t i=0;i<cells.size();++i) {
         if(auto read=generatedSourceRead(source,i)){row.setGeneratedBound(source,i,std::move(read),present);continue;}
         auto cell=present?std::move(cells[i]):nullExtendedSourceCell(range.columns[i]);
         const auto declared=ExprHelper::canonicalResultTypeName(range.columns[i].type);
+        if (physical) loadPhysicalRecordColumn(cell, range.columns[i], declared);
         if(!cell.typeName.empty() && ExprHelper::canonicalResultTypeName(cell.typeName)!=declared)
             throw DbError("XX000","stored generated-source input changed its actual declaration");
         cell.typeName=declared;row.setBoundColumn(source,i,std::move(cell));

@@ -5,6 +5,8 @@
 #include "ArrayDatumInput.h"
 #include "expression/CompoundValueOps.h"
 #include "expression/RecordOrder.h"
+#include "expression/StoredRecordValue.h"
+#include "common/SqlRecordText.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "expression/LocalExpressionSyntax.h"
 #include "catalog/DatumMetadataFactory.h"
@@ -2640,6 +2642,58 @@ static int compareValuesImpl(const ExprValue&, const ExprValue&, bool equalityOn
 static const DatumType* recordDeclaration(const ExprValue& value) {
     const auto* type = value.compound ? value.compound->type.get() : nullptr;
     return type && type->kind == DatumKind::Record ? type : nullptr;
+}
+
+static std::string storedFieldTypeName(const DatumType& type) {
+    if (!type.qualifiedScalarName.empty()) return type.qualifiedScalarName;
+    if (type.kind == DatumKind::Record) return "record";
+    if (type.kind == DatumKind::Array && type.arrayElement)
+        return storedFieldTypeName(*type.arrayElement) + "[]";
+    if (type.codecOid == 18) return "\"char\"";
+    if (const auto* builtin = type_display::builtinRow(type.codecOid))
+        return ExprHelper::canonicalResultTypeName(builtin->typname);
+    throw DbError("0A000", "stored record field has no supported type declaration");
+}
+
+static void loadStoredRecord(ExprValue& value, const DatumTypePtr& declaration, unsigned depth) {
+    if (!declaration || declaration->kind != DatumKind::Record || value.isNull || value.recordFields)
+        return;
+    if (depth >= 128) throw DbError("54001", "stored record nesting limit exceeded");
+    if (!value.value.empty() && value.value.back() == sql_record_text::escapedStorageTag)
+        value.value.pop_back(); // an INSERT/UPDATE row image can own the physical bytes
+    auto text = sql_record_text::parse(value.value, declaration->recordFields.size());
+    if (!text) throw DbError("XX001", "stored composite does not match its declared fields");
+    std::vector<ExprValue> fields;
+    fields.reserve(text->size());
+    for (size_t i = 0; i < text->size(); ++i) {
+        const auto& field = declaration->recordFields[i];
+        const auto& spelling = storedFieldTypeName(field);
+        auto& token = (*text)[i];
+        fields.emplace_back(spelling, token ? std::move(*token) : std::string{}, !token);
+        if (fields.back().isNull) continue;
+        if (field.kind == DatumKind::Record) {
+            // Alias the immutable layout. Every row owns its values, not
+            // another copy of the catalog definition for its nested fields.
+            loadStoredRecord(fields.back(), DatumTypePtr(declaration, &field), depth + 1);
+        } else if (field.kind == DatumKind::Array) {
+            if (!field.arrayElement || field.arrayElement->kind != DatumKind::Scalar ||
+                field.arrayElement->codecOid == 2205 || field.arrayElement->codecOid == 2206 ||
+                !compound_value_detail::decodeArrayStorageInput(fields.back(), DatumTypePtr(declaration, &field)))
+                throw DbError("0A000", "stored composite array field has no supported element codec");
+        } else if (field.codecOid == 2205 || field.codecOid == 2206) {
+            // The legacy record text stores names, not immutable object IDs.
+            // Resolving a name now could bind a different renamed object.
+            throw DbError("0A000", "stored composite reference field has no persisted object identity");
+        }
+    }
+    auto data = std::make_shared<CompoundDatum>();
+    data->type = declaration;
+    value.compound = std::move(data);
+    value.recordFields.emplace(std::move(fields));
+}
+
+void stored_record_detail::load(ExprValue& value, const DatumTypePtr& declaration) {
+    loadStoredRecord(value, declaration, 0);
 }
 
 // Only select codecs with typed comparison implementations. Having a text
@@ -9833,19 +9887,7 @@ static ExprValue evaluateRowConstructor(const ExprEvaluator& evaluator, const Ro
                  ExprHelper::inferValuesResultType(literal->value) == "unknown")
             field.typeName = "unknown";
         if (render && i) result.value += ',';
-        if (render && !field.isNull) {
-            const bool quote = field.value.empty() ||
-                std::any_of(field.value.begin(), field.value.end(), [](unsigned char c) {
-                    return c == ',' || c == '(' || c == ')' || c == '"' ||
-                        c == '\\' || std::isspace(c);
-                });
-            if (quote) result.value += '"';
-            for (char c : field.value) {
-                if (quote && (c == '"' || c == '\\')) result.value += c;
-                result.value += c;
-            }
-            if (quote) result.value += '"';
-        }
+        if (render && !field.isNull) sql_record_text::appendField(result.value, field.value);
         result.recordFields->push_back(std::move(field));
     }
     if (render) result.value += ')';

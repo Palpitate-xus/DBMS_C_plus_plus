@@ -3083,6 +3083,10 @@ public:
                                                 : command + " " + std::to_string(rows.size());
         const auto& descriptor = execution_.query().statementOutputs.at(statement_);
         const bool captureTyped = typedResultCaptureRequested();
+        if (std::any_of(descriptor.begin(), descriptor.end(), [](const auto& column) {
+            return column.typeMetadata && column.typeMetadata->kind == DatumKind::Record &&
+                column.typeMetadata->actualOid != 2249;
+        })) output.rowDescriptor = descriptor;
         if(captureTyped) {
             output.typedRowDescriptor = descriptor;
             output.typedRows.emplace();

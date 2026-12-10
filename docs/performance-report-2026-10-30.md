@@ -4,6 +4,31 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="stored-composite-read-cost-20261210"></a>
+## 2026-12-10 · 读出保存在同一列里的多个字段
+
+PostgreSQL 按值中记录的类型编号找到各字段的定义。DuckDB 要求同一列的结构有固定字段。SQLite 的行值用于表达式，不是可保存的列类型。本库沿用已有的变长存储，读取时按目录中的字段定义还原值，而不从显示文本猜测字段类型。[PostgreSQL 的复合值读取](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/rowtypes.c#L95-L130) · [DuckDB 的结构类型](https://duckdb.org/docs/1.4/sql/data_types/struct) · [SQLite 的行值](https://www.sqlite.org/rowvalue.html#syntax)
+
+用以下表结构分别写入 128 和 512 行。每 32 行一次 `INSERT … VALUES`。`k` 从 1 递增，`id` 为 `10000 + k`，每第五行的 `note` 为 `NULL`，其余为 `note` 后接 80 个 `x`。用 `ROW(id,note)::perf_item` 写入 `info`，再把同一个编号和备注也写入另外两列，供第二、三条查询对照。
+
+```sql
+CREATE TYPE perf_item AS (id integer, note text);
+CREATE TABLE perf_rows (k int PRIMARY KEY, info perf_item, id integer, note text);
+
+SELECT k, info::text AS shown FROM perf_rows ORDER BY k;
+SELECT k, (info).id AS id, (info).note AS note FROM perf_rows ORDER BY k;
+SELECT k, id, note FROM perf_rows ORDER BY k;
+```
+
+新旧版均为 C++17 `-O0` 构建，使用独立数据库，服务端和客户端固定在同一个逻辑 CPU。旧版 SHA-256 为 `541497a8f9e249c5b728de19c2034f7310d320224d39b5327fcbfc1ae44d8874`，新版见[功能测试](test-report.md#stored-composite-values-20261210)。每组按交替次序运行两轮，每轮预热三次、计时七次，共 112 次计时。每次都核对行数、行值、列名、类型编号和命令结果。时间为客户端从发出请求到收到完整响应的耗时。
+
+| 行数 | 旧版转文本 | 新版转文本 | 新版读取组内字段 | 新版读取独立列 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 134.210 / 136.659 | 93.139 / 96.982 | 62.871 / 55.235 | 56.844 / 58.337 |
+| 512 | 503.460 / 435.665 | 325.006 / 265.270 | 167.533 / 144.626 | 175.996 / 165.376 |
+
+表中为两轮中位数，单位毫秒。结果完全相同的转文本查询，新版在这组负载中少用约 29% 至 39% 的时间。旧版不能读取组内字段，因此后两列仅对照新版的两种写法，128 行两轮有升有降。该试验不代表单字段提取一定比独立列快，也没有测量优化构建、并发、磁盘冷读、写入或 PostgreSQL 的耗时。
+
 <a id="composite-comparison-cost-20261210"></a>
 ## 2026-12-10 · 比较一组值不需要把整组拼成文字
 

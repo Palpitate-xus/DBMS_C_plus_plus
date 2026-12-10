@@ -39,6 +39,7 @@
 #include "storage/VariableRow.h"
 #include "storage/StoredIntegerField.h"
 #include "common/SqlArrayText.h"
+#include "common/SqlRecordText.h"
 #include "expression/StoredRegtypeValue.h"
 #include "common/BooleanCodec.h"
 #include "common/CharacterColumn.h"
@@ -14201,70 +14202,67 @@ static bool normalizeModifiedColumn(const Column& column, const std::string& val
 }
 
 // ========================================================================
-// Composite-type row literal: "(v1,v2,...)". Validates the field count against
-// the composite type definition, checks numeric fields parse, and re-emits the
-// canonical form (whitespace trimmed, fields quoted only where required). An
-// empty field is treated as NULL.
-// ========================================================================
+// A physical composite slot remains variable-length record text, not a new
+// heap format. Preserve quoted empty strings and whitespace in text fields.
 static bool normalizeComposite(const std::string& in, const StorageEngine::CompositeType& ct,
                                std::string& out) {
-    std::string s = trim(in);
-    if (s.size() < 2 || s.front() != '(' || s.back() != ')') return false;
-    std::string body = s.substr(1, s.size() - 2);
-
-    std::vector<std::string> vals;
-    std::string cur;
-    bool inq = false;
-    for (size_t i = 0; i < body.size(); ++i) {
-        char c = body[i];
-        if (inq) {
-            if (c == '"') {
-                if (i + 1 < body.size() && body[i + 1] == '"') { cur += '"'; ++i; }
-                else inq = false;
-            } else if (c == '\\' && i + 1 < body.size()) { cur += body[i + 1]; ++i; }
-            else cur += c;
-        } else {
-            if (c == '"') inq = true;
-            else if (c == ',') { vals.push_back(cur); cur.clear(); }
-            else cur += c;
+    auto values = sql_record_text::parse(in, ct.fields.size());
+    if (!values) return false;
+    for (size_t i = 0; i < values->size(); ++i) {
+        if (!(*values)[i]) continue;
+        auto& value = *(*values)[i];
+        auto type = toLowerUtf8(ct.fields[i].second);
+        const auto modifier = type.find('(');
+        if (modifier != std::string::npos) type.resize(modifier);
+        type = trim(type);
+        if (type == "int" || type == "integer" || type == "int2" || type == "int4" ||
+            type == "int8" || type == "smallint" || type == "bigint") {
+            const auto number = parseStoredInteger(trim(value));
+            if (!number) return false;
+            if ((type == "int2" || type == "smallint") && (*number < INT16_MIN || *number > INT16_MAX))
+                return false;
+            if ((type == "int" || type == "int4" || type == "integer") &&
+                (*number < INT32_MIN || *number > INT32_MAX)) return false;
+            value = std::to_string(*number);
+        } else if (type == "numeric" || type == "decimal" || type == "real" ||
+                   type == "float" || type == "float4" || type == "float8" ||
+                   type == "double" || type == "double precision") {
+            // Match the existing numeric admission and avoid using a floating
+            // rendering to serialize an exact decimal.
+            const auto spelling = trim(value);
+            try {
+                size_t used = 0;
+                if (type == "numeric" || type == "decimal") (void)Numeric::fromString(spelling);
+                else {
+                    std::stod(spelling, &used);
+                    if (used != spelling.size()) return false;
+                }
+            } catch (...) { return false; }
+            value = spelling;
         }
     }
-    vals.push_back(cur);
-    if (inq) return false;
-    if (vals.size() != ct.fields.size()) return false;
-
-    std::string result = "(";
-    for (size_t k = 0; k < vals.size(); ++k) {
-        std::string v = trim(vals[k]);
-        std::string ftype = toLowerUtf8(ct.fields[k].second);
-        size_t par = ftype.find('(');
-        if (par != std::string::npos) ftype = ftype.substr(0, par);
-        ftype = trim(ftype);
-        if (!v.empty()) {
-            bool ok = true;
-            if (ftype == "int" || ftype == "integer" || ftype == "int2" || ftype == "int4" ||
-                ftype == "int8" || ftype == "smallint" || ftype == "bigint") {
-                try { size_t p = 0; std::stoll(v, &p); ok = (p == v.size()); } catch (...) { ok = false; }
-            } else if (ftype == "numeric" || ftype == "decimal" || ftype == "real" ||
-                       ftype == "float" || ftype == "float4" || ftype == "float8" ||
-                       ftype == "double" || ftype == "double precision") {
-                try { size_t p = 0; std::stod(v, &p); ok = (p == v.size()); } catch (...) { ok = false; }
-            }
-            if (!ok) return false;
-        }
-        if (k) result += ",";
-        bool needQuote = !v.empty() && v.find_first_of(",()\"\\") != std::string::npos;
-        if (needQuote) {
-            result += '"';
-            for (char c : v) { if (c == '"') result += "\"\""; else result += c; }
-            result += '"';
-        } else {
-            result += v;
-        }
-    }
-    result += ")";
-    out = result;
+    out = sql_record_text::render(*values);
+    if (out.find('\\') != std::string::npos) out += sql_record_text::escapedStorageTag;
     return true;
+}
+
+// Keep the physical escape discriminator off SQL output and normalize old
+// literal backslashes without treating them as new SQL backslash escapes.
+static std::string displayStoredComposite(StorageEngine& engine, const std::string& db,
+                                          const Column& column, std::string value) {
+    if (db.empty() || !column.isVariableLength || column.isArray || value.empty() ||
+        value.front() != '(' || value.find('\\') == std::string::npos ||
+        TypeRegistry::instance().findType(column.dataType))
+        return value;
+    const auto type = engine.getCompositeType(db, column.dataType);
+    if (type.name.empty()) return value;
+    if (value.back() == sql_record_text::escapedStorageTag) {
+        value.pop_back();
+        return value;
+    }
+    const auto fields = sql_record_text::parse(value, type.fields.size(), true);
+    if (!fields) throw DbError("XX001", "invalid legacy stored composite value");
+    return sql_record_text::render(*fields);
 }
 
 // ---------------------------------------------------------------------
@@ -14668,7 +14666,7 @@ std::string StorageEngine::extractColumnValue(const std::string& rowBuffer,
     // a stored TOAST pointer; do not scan the directory a second time.
     if (col.isVariableLength && detail::hasResolvedVariableMarker(
             rowBuffer, tbl.fixedDataSize(), tbl.varColCount())) {
-        return val;
+        return displayStoredComposite(*valueEngine, valueDb, col, std::move(val));
     }
     if (!valueDb.empty() && col.isVariableLength) {
         uint64_t toastId = 0;
@@ -14678,10 +14676,10 @@ std::string StorageEngine::extractColumnValue(const std::string& rowBuffer,
                     valueDb, tbl.tablename, toastId,
                     toastColumnByteLimit(col), resolved))
                 return "";
-            return resolved;
+            return displayStoredComposite(*valueEngine, valueDb, col, std::move(resolved));
         }
     }
-    return val;
+    return displayStoredComposite(*valueEngine, valueDb, col, std::move(val));
 }
 
 std::string StorageEngine::buildCompositeKey(const std::string& rowBuffer,
@@ -23262,7 +23260,7 @@ bool detail::decodeStoredRowProjection(StorageEngine& engine,
                 return false;
             value = std::move(resolved);
         }
-        cells[j] = std::move(value);
+        cells[j] = displayStoredComposite(engine, database, schema.cols[i], std::move(value));
     }
     for (size_t j = 0; j < indexes.size(); ++j)
         if (!bitmap[j] && !schema.cols[indexes[j]].isVariableLength)

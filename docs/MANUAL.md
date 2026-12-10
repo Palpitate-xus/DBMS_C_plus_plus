@@ -3811,6 +3811,25 @@ ORDER BY ROW(id, note)::example_types.item_info;
 
 升序时，编号 `2` 的两行都排在 `10` 前面。同一编号下，没填备注的行排在有备注的行后面。整个值是 `NULL` 时，比较结果仍是 `NULL`。没有指定类型、直接用两组 `ROW(...)` 作比较时，空字段按 SQL 的空值规则处理，结果可能不同。[验证范围](test-report.md#composite-comparison-20261210)
 
+<a id="store-composite-fields"></a>
+### 把一组值保存到表里
+
+先用 `CREATE TYPE` 给商品编号和备注这一组值起名，再把它用作表的一列。写入时用 `ROW(...)::类型名`，读取时可以用 `(列名).字段名` 或 `(列名).*`。
+
+```sql
+CREATE TYPE saved_item_info AS (item_id integer, note text);
+CREATE TABLE saved_items (id integer PRIMARY KEY, info saved_item_info);
+
+INSERT INTO saved_items VALUES
+    (1, ROW(10, ' 已发货 ')::saved_item_info),
+    (2, ROW(2, '')::saved_item_info),
+    (3, ROW(2, NULL)::saved_item_info);
+
+SELECT id, (info).item_id, (info).note FROM saved_items ORDER BY info, id;
+```
+
+输出的 `id` 依次是 `2`、`3`、`1`。空字符串排在 `NULL` 之前，第一条写入记录的备注仍带两端的空格。旧版如果已经把空字符串改成 `NULL` 或删掉了空格，读取时无法补回原来的内容。[验证范围](test-report.md#stored-composite-values-20261210)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 
