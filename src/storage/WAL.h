@@ -285,8 +285,8 @@ private:
     bool persistTimeline();
     bool refreshCurrentLsnFromDisk();
 
-    // Verify the on-disk append offset still matches currentLsn_ with a
-    // single stat (called under the WAL file lock). When another process
+    // Verify that the named tail and adjacent segment agree with currentLsn_
+    // under the WAL file lock. When another process
     // appended in between, the caller rebuilds state from disk.
     bool validateAppendOffset();
     // Walk the retained chain once, filling lastRecordLsn_/lastRecordTotLen_.
@@ -319,8 +319,10 @@ private:
     // Ensure a segment file exists up to the given segment number.
     bool ensureSegment(uint32_t segNo);
 
-    // Append bytes to the WAL stream at currentLsn_.
-    bool appendBytes(const char* buf, size_t len);
+    // A record wholly inside the cached tail can validate and append using
+    // the same named-file metadata. StaleTail never changes any file.
+    enum class AppendResult { Written, StaleTail, Failed };
+    AppendResult appendBytes(const char* buf, size_t len, bool verifyCachedTail);
 
     // fsync a segment file.
     bool syncSegment(uint32_t segNo);

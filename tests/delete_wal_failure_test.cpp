@@ -1,56 +1,16 @@
 #include "access/BPTree.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
-#include "storage/WAL.h"
 #include "test_utils.h"
+#include "wal_tail_failure_fixture.h"
 
 #include <cassert>
-#include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <string>
 
 extern dbms::StorageEngine g_engine;
 
 namespace {
-
-class WalTailFailure {
-public:
-    explicit WalTailFailure(const std::string& database) {
-        wal_ = g_engine.getWAL(database);
-        assert(wal_ != nullptr);
-        const dbms::Lsn end = wal_->currentWriteLsn();
-        assert(end > 0);
-        const uint32_t segment = static_cast<uint32_t>(
-            end / dbms::WALManager::kSegmentSize);
-        path_ = wal_->segmentPath(segment);
-        originalSize_ = std::filesystem::file_size(path_);
-    }
-
-    void inject() {
-        assert(!injected_);
-        std::ofstream output(path_, std::ios::binary | std::ios::app);
-        assert(output);
-        output.put(static_cast<char>(0x5a));
-        output.flush();
-        assert(output.good());
-        injected_ = true;
-    }
-
-    void restore() {
-        assert(injected_);
-        std::filesystem::resize_file(path_, originalSize_);
-        injected_ = false;
-    }
-
-    bool injected() const { return injected_; }
-
-private:
-    dbms::WALManager* wal_ = nullptr;
-    std::filesystem::path path_;
-    uintmax_t originalSize_ = 0;
-    bool injected_ = false;
-};
 
 void test_delete_stops_when_page_wal_fails() {
     const std::string database = testDbPath("delete_wal_failure");
@@ -69,18 +29,17 @@ void test_delete_stops_when_page_wal_fails() {
                "break_wal", "before", "delete", "t", "break_wal", "",
                false, true, {}}) == dbms::DBStatus::OK);
     assert(g_engine.createTrigger(database, {
-               "repair_wal", "after", "delete", "t", "repair_wal", "",
+               "observe_after", "after", "delete", "t", "observe_after", "",
                false, true, {}}) == dbms::DBStatus::OK);
 
-    WalTailFailure failure(database);
+    WalTailFailure failure(g_engine, database);
     bool beforeFired = false;
     bool afterFired = false;
     g_engine.setTriggerExecutor([&](const std::string& action) {
         if (action == "break_wal") {
             failure.inject();
             beforeFired = true;
-        } else if (action == "repair_wal") {
-            failure.restore();
+        } else if (action == "observe_after") {
             afterFired = true;
         }
         return false;
@@ -89,12 +48,11 @@ void test_delete_stops_when_page_wal_fails() {
     const dbms::DBStatus status =
         g_engine.remove(database, "t", {"=id 1"});
     g_engine.setTriggerExecutor({});
-    if (failure.injected()) failure.restore();
 
     assert(beforeFired);
     assert(!afterFired);
     assert(status == dbms::DBStatus::IO_ERROR);
-    assert(!g_engine.inTransaction());
+    failure.verifyFailureAndFinishRollback();
     assert(g_engine.query(database, "t", {"=id 1"}, {"id"}).size() == 1);
     int64_t rid = -1;
     dbms::BPTree* primary = g_engine.getPKIndex(database, "t");

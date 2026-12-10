@@ -8,12 +8,11 @@
 #include "storage/PageWrapper.h"
 #include "storage/WAL.h"
 #include "test_utils.h"
+#include "wal_tail_failure_fixture.h"
 
 #include <array>
 #include <cassert>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -36,44 +35,6 @@ extern "C" dbms::Lsn __wrap__ZN4dbms10WALManager10XLogInsertEhhmRKSt6vectorIcSaI
 }
 
 namespace {
-
-class WalTailFailure {
-public:
-    explicit WalTailFailure(const std::string& database) {
-        wal_ = g_engine.getWAL(database);
-        assert(wal_ != nullptr);
-        const dbms::Lsn end = wal_->currentWriteLsn();
-        assert(end > 0);
-        const uint32_t segment = static_cast<uint32_t>(
-            end / dbms::WALManager::kSegmentSize);
-        path_ = wal_->segmentPath(segment);
-        originalSize_ = std::filesystem::file_size(path_);
-    }
-
-    void inject() {
-        assert(!injected_);
-        std::ofstream output(path_, std::ios::binary | std::ios::app);
-        assert(output);
-        output.put(static_cast<char>(0x5a));
-        output.flush();
-        assert(output.good());
-        injected_ = true;
-    }
-
-    void restore() {
-        assert(injected_);
-        std::filesystem::resize_file(path_, originalSize_);
-        injected_ = false;
-    }
-
-    bool injected() const { return injected_; }
-
-private:
-    dbms::WALManager* wal_ = nullptr;
-    std::filesystem::path path_;
-    uintmax_t originalSize_ = 0;
-    bool injected_ = false;
-};
 
 void assertOriginal(const std::string& database, const std::string& original,
                     const std::string& changed) {
@@ -122,18 +83,17 @@ void test_update_stops_before_heap_when_wal_fails(bool reclaimedPage) {
                "break_wal", "before", "update", "t", "break_wal", "",
                true, true, {}}) == dbms::DBStatus::OK);
     assert(g_engine.createTrigger(database, {
-               "repair_wal", "after", "update", "t", "repair_wal", "",
+               "observe_after", "after", "update", "t", "observe_after", "",
                false, true, {}}) == dbms::DBStatus::OK);
 
-    WalTailFailure failure(database);
+    WalTailFailure failure(g_engine, database);
     bool beforeFired = false;
     bool afterFired = false;
     g_engine.setTriggerExecutor([&](const std::string& action) {
         if (action == "break_wal") {
             failure.inject();
             beforeFired = true;
-        } else if (action == "repair_wal") {
-            if (failure.injected()) failure.restore();
+        } else if (action == "observe_after") {
             afterFired = true;
         }
         return false;
@@ -142,12 +102,11 @@ void test_update_stops_before_heap_when_wal_fails(bool reclaimedPage) {
     const dbms::DBStatus status = g_engine.update(
         database, "t", {{"value", changed}}, {"=id 1"});
     g_engine.setTriggerExecutor({});
-    if (failure.injected()) failure.restore();
 
     assert(beforeFired);
     assert(!afterFired);
     assert(status == dbms::DBStatus::IO_ERROR);
-    assert(!g_engine.inTransaction());
+    failure.verifyFailureAndFinishRollback();
     assertOriginal(database, original, changed);
     if (reclaimedPage) {
         auto* pages = g_engine.getPageAllocator(database, "t");

@@ -1487,16 +1487,18 @@ bool WALManager::closeWriteFd() {
     return true;
 }
 
-bool WALManager::appendBytes(const char* buf, size_t len) {
-    if (!ensureOpen()) return false;
-    if (len == 0) return true;
+WALManager::AppendResult WALManager::appendBytes(const char* buf, size_t len,
+                                                 bool verifyCachedTail) {
+    if (!ensureOpen()) return AppendResult::Failed;
+    if (len == 0) return AppendResult::Written;
     const Lsn start = currentLsn_;
-    if (len > std::numeric_limits<Lsn>::max() - start) return false;
+    if (len > std::numeric_limits<Lsn>::max() - start) return AppendResult::Failed;
     const uint64_t first = start / kSegmentSize;
     const uint64_t last = (start + len - 1) / kSegmentSize;
     constexpr size_t capacity = kMaxRecordPayload / kSegmentSize + 2;
     if (last > std::numeric_limits<uint32_t>::max() ||
-        last - first + 1 > capacity) return false;
+        last - first + 1 > capacity) return AppendResult::Failed;
+    const auto wrongSegment = verifyCachedTail ? AppendResult::StaleTail : AppendResult::Failed;
 
     struct AppendSegment {
         std::filesystem::path path;
@@ -1520,15 +1522,22 @@ bool WALManager::appendBytes(const char* buf, size_t len) {
         struct stat status{};
         if (::stat(segment.path.c_str(), &status) == 0) {
             if (!S_ISREG(status.st_mode) || status.st_size != segment.size)
-                return false;
+                return wrongSegment;
             segment.existed = true;
             segment.device = status.st_dev;
             segment.inode = status.st_ino;
         } else if (errno != ENOENT) {
-            return false;
+            return wrongSegment;
         } else if (segment.size != 0) {
-            return false;
+            return wrongSegment;
         }
+    }
+    if (verifyCachedTail && first != std::numeric_limits<uint32_t>::max()) {
+        // A partial tail cannot have a later named segment, even an empty
+        // one left by a failed append. Check this while holding the file lock.
+        struct stat adjacent{};
+        if (::stat(segmentPath(static_cast<uint32_t>(first + 1)).c_str(), &adjacent) == 0 ||
+            errno != ENOENT) return AppendResult::StaleTail;
     }
     const auto sync = [](int fd) {
         int result;
@@ -1564,7 +1573,7 @@ bool WALManager::appendBytes(const char* buf, size_t len) {
         // A failed cleanup cannot be trusted by the hot append fast path.
         // Reopening must validate the actual on-disk stream before reuse.
         if (!ok) open_ = false;
-        return false;
+        return AppendResult::Failed;
     };
 
     size_t written = 0;
@@ -1572,10 +1581,18 @@ bool WALManager::appendBytes(const char* buf, size_t len) {
         auto& segment = segments[i];
         const uint32_t number = static_cast<uint32_t>(first + i);
         struct stat cached{};
-        if (writeFdValid_ && writeFd_ >= 0 && writeFdSeg_ == number &&
+        const bool sameFile = writeFdValid_ && writeFd_ >= 0 && writeFdSeg_ == number &&
             segment.existed && ::fstat(writeFd_, &cached) == 0 &&
             cached.st_dev == segment.device && cached.st_ino == segment.inode &&
-            cached.st_size == segment.size) {
+            cached.st_size == segment.size;
+        // The fast path encoded xl_prev from this descriptor's cached
+        // history. A replacement of the same length still requires a rescan.
+        if (verifyCachedTail && !sameFile) {
+            // A replaced file does not inherit the old file's fsync proof.
+            lastSyncedLsn_ = 0;
+            return AppendResult::StaleTail;
+        }
+        if (sameFile) {
             segment.fd = writeFd_;
             writeFd_ = -1;
             writeFdValid_ = false;
@@ -1612,7 +1629,7 @@ bool WALManager::appendBytes(const char* buf, size_t len) {
     segments[count - 1].fd = -1;
     writeFdSeg_ = static_cast<uint32_t>(last);
     writeFdValid_ = true;
-    return true;
+    return AppendResult::Written;
 }
 
 bool WALManager::readBytes(uint64_t offset, char* buf, size_t len) const {
@@ -1654,71 +1671,68 @@ bool WALManager::syncSegment(uint32_t segNo) {
 
 Lsn WALManager::XLogInsert(uint8_t rmid, uint8_t info, uint64_t xid,
                            const std::vector<char>& data) {
+    static_assert(sizeof(XLogRecHeader) + kMaxRecordPayload + MAXALIGN - 1 <=
+                  std::numeric_limits<uint32_t>::max());
+    if (data.size() > kMaxRecordPayload) return INVALID_LSN;
+    const uint32_t totalLen = static_cast<uint32_t>(alignLen(
+        sizeof(XLogRecHeader) + data.size(), MAXALIGN));
+
     std::lock_guard<std::mutex> processLock(*dirMutex_);
     // Lock acquisition verifies the directory both before and after flock.
     // A cold writer or a writer with an incomplete rollback still reopens.
     if (!open_ && !ensureOpen()) return INVALID_LSN;
     const int walLock = acquireWalFileLock();
     if (walLock < 0) return INVALID_LSN;
-    // Tail/adjacent-segment guard: if another process appended behind our back,
-    // rebuild the tail state from disk instead of silently overwriting.
-    if (!validateAppendOffset()) {
-        if (!refreshCurrentLsnFromDisk() || !scanWalTail()) {
-            releaseWalFileLock(walLock);
-            return INVALID_LSN;
-        }
+    struct Unlock {
+        int fd;
+        ~Unlock() { WALManager::releaseWalFileLock(fd); }
+    } unlock{walLock};
+
+    const auto refreshTail = [&]() {
+        const Lsn previousEnd = currentLsn_;
         // The stream moved; the cached write fd may point at a removed or
         // rewritten segment. Force a reopen on next append.
         closeWriteFd();
-    }
-
-    if (data.size() > kMaxRecordPayload ||
-        data.size() > std::numeric_limits<uint32_t>::max() - sizeof(XLogRecHeader)) {
-        releaseWalFileLock(walLock);
-        return INVALID_LSN;
-    }
-    uint32_t payloadLen = static_cast<uint32_t>(data.size());
-    const uint64_t alignedLen = alignLen(sizeof(XLogRecHeader) + payloadLen, MAXALIGN);
-    if (alignedLen > std::numeric_limits<uint32_t>::max()) {
-        releaseWalFileLock(walLock);
-        return INVALID_LSN;
-    }
-    uint32_t totalLen = static_cast<uint32_t>(alignedLen);
-
-    // The tail record is maintained incrementally; no chain re-walk here.
-    // LSN 0 is a valid record position, so presence is tracked separately.
-    if (currentLsn_ != 0 && !hasLastRecord_) {
-        // e.g. after switchWal() in another process left the tail cache
-        // empty; rebuild it from the record chain instead of failing.
-        if (!scanWalTail()) {
-            releaseWalFileLock(walLock);
-            return INVALID_LSN;
-        }
-    }
-    const Lsn previousLsn = lastRecordLsn_;
-
-    XLogRecHeader header;
-    header.xl_prev = previousLsn;
-    header.xl_tot_len = totalLen;
-    header.xl_info = (static_cast<uint32_t>(rmid) << 8) | info;
-    header.xl_xid = xid;
-    header.xl_crc = 0;
-
+        earliestSegValid_ = false;
+        if (refreshCurrentLsnFromDisk() && scanWalTail()) return true;
+        // refreshCurrentLsnFromDisk updates the offset before scanWalTail
+        // proves it. Don't publish that position or any fsync proof for the
+        // now unvalidated stream, and require a full reopen on retry.
+        currentLsn_.store(previousEnd, std::memory_order_relaxed);
+        lastSyncedLsn_ = 0;
+        open_ = false;
+        return false;
+    };
     std::string record;
     record.reserve(totalLen);
-    record.append(reinterpret_cast<const char*>(&header), sizeof(header));
-    record.append(data.data(), data.size());
+    record.resize(sizeof(XLogRecHeader));
+    if (!data.empty()) record.append(data.data(), data.size());
     record.resize(totalLen, '\0');
 
-    XLogRecHeader* h = reinterpret_cast<XLogRecHeader*>(record.data());
-    h->xl_crc = computeCrc(record.data(), record.size());
-
+    const auto append = [&](bool verifyCachedTail) {
+        XLogRecHeader header{lastRecordLsn_, totalLen,
+                             (static_cast<uint32_t>(rmid) << 8) | info, xid, 0};
+        std::memcpy(record.data(), &header, sizeof(header));
+        header.xl_crc = computeCrc(record.data(), record.size());
+        std::memcpy(record.data(), &header, sizeof(header));
+        return appendBytes(record.data(), record.size(), verifyCachedTail);
+    };
     Lsn recLsn = currentLsn_;
-    uint32_t prevSeg = segmentNumber(recLsn);
-    if (!appendBytes(record.data(), record.size())) {
-        releaseWalFileLock(walLock);
-        return INVALID_LSN;
+    const uint32_t offset = segmentOffset(recLsn);
+    const bool inCachedTail = hasLastRecord_ && offset != 0 &&
+        totalLen <= kSegmentSize - offset && writeFdValid_ && writeFd_ >= 0 &&
+        writeFdSeg_ == segmentNumber(recLsn);
+    auto result = inCachedTail ? append(true) : AppendResult::StaleTail;
+    if (result == AppendResult::StaleTail) {
+        // Slow path for cold or crossing appends, or after a peer changed
+        // the warm tail. Rebuild xl_prev before writing a byte.
+        if ((inCachedTail || !validateAppendOffset()) && !refreshTail()) return INVALID_LSN;
+        if (currentLsn_ != 0 && !hasLastRecord_ && !scanWalTail()) return INVALID_LSN;
+        recLsn = currentLsn_;
+        result = append(false);
     }
+    if (result != AppendResult::Written) return INVALID_LSN;
+    uint32_t prevSeg = segmentNumber(recLsn);
     // Advance the incremental tail state together with the LSN.
     lastRecordLsn_ = recLsn;
     hasLastRecord_ = true;
@@ -1729,7 +1743,6 @@ Lsn WALManager::XLogInsert(uint8_t rmid, uint8_t info, uint64_t xid,
         // The previous segment is now complete; mark it ready for archiving.
         markSegmentReadyForArchiveLocked(prevSeg);
     }
-    releaseWalFileLock(walLock);
     return recLsn;
 }
 

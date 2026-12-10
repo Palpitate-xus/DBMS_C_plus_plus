@@ -55512,10 +55512,11 @@ WALManager* StorageEngine::getWAL(const std::string& dbname) const {
         (context.databaseSharedLock && context.databaseSharedLock->owns_lock());
     if (context.inTransaction && context.txnDB == dbname && ownsDatabaseLock &&
         context.transactionWalOwner) {
-        // Public namespace validity gates new ownership, not the terminal
-        // work of an owner whose open physical directory is unchanged.
-        // Reject a different inode rather than redirecting this xid to it.
-        return context.transactionWalOwner->isOpen()
+        // Keep the physical owner even after an append invalidates its
+        // cached tail. The next WAL operation can validate and reopen that
+        // stream (for example, on a rollback retry). Never redirect this xid
+        // to a different directory generation.
+        return context.transactionWalOwner->refersToCurrentDirectory()
             ? context.transactionWalOwner.get() : nullptr;
     }
     // A peer's cached background work can outlive DROP DATABASE. It must

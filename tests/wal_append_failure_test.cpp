@@ -270,6 +270,55 @@ bool foreignTail(const Template& source,const fs::path& directory,bool cold){
     const auto before=image(directory);const auto result=wal->XLogInsert(dbms::RM_HEAP_ID,dbms::XLOG_HEAP_INSERT,92,{'F'});
     const bool good=result==dbms::INVALID_LSN && image(directory)==before;wal.reset();fs::remove_all(directory);return good;
 }
+
+bool replacedWarmTail(const fs::path& directory, bool corrupt) {
+    WALManager live(directory / "live");
+    require(live.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 81, {'a'}) == 0,
+            "old first record");
+    require(live.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 82,
+                           std::vector<char>(36, 'b')) == 32, "old second record");
+    require(live.currentWriteLsn() == 96 && live.XLogFlush(96), "old durable tail");
+
+    const std::vector<char> first(20, 'c'), second(20, 'd');
+    fs::path replacement;
+    {
+        WALManager seed(directory / "seed");
+        require(seed.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 83, first) == 0 &&
+                seed.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 84, second) == 48 &&
+                seed.currentWriteLsn() == 96, "replacement chain at same offset");
+        replacement = seed.segmentPath(0);
+    }
+    if (corrupt) {
+        const int fd = ::open(replacement.c_str(), O_WRONLY);
+        require(fd >= 0 && ::pwrite(fd, "!", 1, 95) == 1 && ::close(fd) == 0,
+                "damage the final record without changing its length");
+    }
+    const auto path = live.segmentPath(0);
+    const auto saved = directory / "original";
+    const auto oldBytes = fileBytes(path);
+    fs::create_hard_link(path, saved); // Observe the old cached fd's inode after rename.
+    fs::rename(replacement, path);
+    const auto replacedBytes = image(path.parent_path());
+    const auto result = live.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 85, {'e'});
+    bool good = fileBytes(saved) == oldBytes && prefixPreserved(replacedBytes, image(path.parent_path())) &&
+                live.currentFlushLsn() == 0;
+    if (corrupt) {
+        const auto retry = live.XLogInsert(dbms::RM_HEAP_ID, dbms::XLOG_HEAP_INSERT, 86, {'f'});
+        WALManager reader(path.parent_path());
+        good = good && result == dbms::INVALID_LSN && retry == dbms::INVALID_LSN &&
+               !reader.ensureOpen(false) && image(path.parent_path()) == replacedBytes;
+    } else {
+        WALManager reader(path.parent_path());
+        good = good && result == 96 && live.XLogFlush(result) && reader.ensureOpen(false) &&
+               recordEquals(reader, 0, 0, first, 83) &&
+               recordEquals(reader, 48, 0, second, 84) &&
+               recordEquals(reader, 96, 48, {'e'}, 85);
+    }
+    std::cout << "WAL_APPEND_REPLACED_TAIL corrupt=" << corrupt
+              << " accepted=" << (result != dbms::INVALID_LSN) << " good=" << good << '\n';
+    return good;
+}
+
 bool adjacentFlushBoundary(const fs::path& directory) {
     auto wal = std::make_unique<WALManager>(directory);
     require(wal->ensureOpen(), "boundary open");
@@ -395,6 +444,8 @@ int main(int argc, char** argv) {
         }
         check(adjacentFlushBoundary(path()), "flush at durable prefix boundary");
         if (!boundaryOnly) {
+            check(replacedWarmTail(path(), false), "named replacement resets cached chain and durability");
+            check(replacedWarmTail(path(), true), "damaged replacement refuses repeated appends");
             check(reopenFlush(path(), FlushFault::File), "reopen requires successful file sync");
             check(reopenFlush(path(), FlushFault::Directory), "directory sync failure leaves boundary unchanged");
             check(reopenFlush(path(), FlushFault::Interrupted), "interrupted fsync is retried");
@@ -402,6 +453,6 @@ int main(int argc, char** argv) {
             check(flushCompleteRecords(path(), true), "never publish a partly flushed cross-segment record");
             check(flushTimeline(path()), "switch advances a synced segment and a different timeline starts unknown");
         }
-        require(controls == (boundaryOnly ? 1U : 253U), "complete append inventory");fs::remove_all(root);std::cout<<"WAL_APPEND_FAILURE_NATIVE_COMPLETE "<<controls<<" FAILURES "<<failures<<'\n';return failures?1:0;
+        require(controls == (boundaryOnly ? 1U : 255U), "complete append inventory");fs::remove_all(root);std::cout<<"WAL_APPEND_FAILURE_NATIVE_COMPLETE "<<controls<<" FAILURES "<<failures<<'\n';return failures?1:0;
     }catch(const std::exception& error){armed=false;std::cerr<<"WAL_APPEND_DRIVER_EXCEPTION "<<error.what()<<'\n';fs::remove_all(root);return 120;}
 }

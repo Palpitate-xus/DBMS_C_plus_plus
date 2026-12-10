@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-02 Validate a warm WAL segment once before appending",
+      "gap_ids": ["WAL-02", "WAL-07"],
+      "status": "partial",
+      "evidence": ["src/storage/WAL.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/wal_append_failure_test.cpp", "tests/insert_wal_failure_test.cpp", "tests/update_wal_failure_test.cpp", "tests/delete_wal_failure_test.cpp"],
+      "verification": [
+        "Both WAL builds pass the original 253 component controls. The modified build also passes both same-length replacement controls, which fail on the baseline.",
+        "64 same-segment appends cut the named tail stat count from 128 to 64. Output WAL bytes, the adjacent-segment checks and the number of writes are identical.",
+        "For 64-row SQL INSERT and UPDATE, named tail calls drop from 130 to 65 with and without a BRIN index. All 18 focused debug regressions pass. DML fault checks reproduce the old corrupt ABORT append and verify refusal plus rollback retry in the same physical directory.",
+        "No record format, synchronization policy or PostgreSQL WAL equivalence claim; the broader coverage remains partial."
+      ]
+    },
+    {
       "issue": "2026-12-02 Avoid repeated specialized-index directory scans during batch writes",
       "gap_ids": ["IDX-15"],
       "status": "partial",
