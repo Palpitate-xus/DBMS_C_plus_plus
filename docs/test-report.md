@@ -56,6 +56,8 @@
 
 客户端测试另确认，事务内或同一请求中的后续失败仍可撤销重建，单条带条件或表达式的索引重建仍可执行。最终调试构建通过 14 组相关协议与原生回归，其中恢复用例独立复跑通过。首次冷启动对照误拿建部分索引之前的目录作预期，修正为该索引已经提交后的目录后复跑，生产程序未改。[协议测试](../tests/reindex_index_protocol_e2e_test.py) · [进程恢复测试](../tests/reindex_access_methods_recovery_test.cpp)
 
+优化构建 `b431948e` 也通过同样 14 组回归，包括进程强制结束后的索引和事务恢复。[优化构建耗时对照](performance-report-2026-10-30.md#standalone-reindex-cost-20261210)
+
 <a id="reindex-single-target-20261210"></a>
 ## 2026-12-10 · 按名称重建单个索引
 
