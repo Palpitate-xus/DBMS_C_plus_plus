@@ -3,9 +3,9 @@
 <details>
 <summary>2026-12-10 · 修复一个索引，不用重建整张表的索引</summary>
 
-指定索引名字即可重建它，其他索引不动。单独重建普通索引时，也不用先备份整个数据库。如果是在一笔事务里重建，撤销这笔事务也会撤销重建。
+指定索引名字即可重建它，其他索引不动。单独重建普通索引时，不用先备份整个数据库。生成新索引期间，其他表可以继续写入。如果是在一笔事务里重建，撤销这笔事务也会撤销重建。
 
-[使用方法](docs/MANUAL.md#rebuild-one-index) · [故障恢复测试](docs/test-report.md#standalone-reindex-recovery-20261210) · [性能对照](docs/performance-report-2026-10-30.md#standalone-reindex-cost-20261210)
+[使用方法](docs/MANUAL.md#rebuild-one-index) · [写入测试](docs/test-report.md#reindex-other-table-writes-20261210) · [故障恢复测试](docs/test-report.md#standalone-reindex-recovery-20261210) · [性能对照](docs/performance-report-2026-10-30.md#standalone-reindex-cost-20261210)
 
 </details>
 

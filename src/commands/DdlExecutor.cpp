@@ -10118,7 +10118,8 @@ bool DdlExecutor::executeReindexIndex(const std::string& spelling, Session& s) {
         } else if (relation->relam != access_method_catalog::btreeOid) {
             throw DbError("XX001", "primary index access method does not match its catalog entry");
         }
-        return std::make_pair(std::move(physical), std::move(target));
+        return StorageEngine::ReindexBinding{
+            std::move(physical), std::move(target), index->table.oid, relation->oid};
     };
     const auto checkStatus = [&](DBStatus status) {
         if (status != DBStatus::OK)
@@ -10134,11 +10135,11 @@ bool DdlExecutor::executeReindexIndex(const std::string& spelling, Session& s) {
         // target again under its own DDL fence before saving its undo image.
         if (!txn.begin(DdlTransaction::SnapshotTiming::BeforeChange))
             throw DbError("58030", "could not start index rebuild");
-        const auto [physical, target] = bind();
+        const auto binding = bind();
         if (!txn.prepareSnapshot())
             throw DbError("58030", "could not prepare index rebuild rollback");
         txn.markSnapshotDirty();
-        checkStatus(g_engine.reindexIndex(s.currentDB, physical, target));
+        checkStatus(g_engine.reindexIndex(s.currentDB, binding.table, binding.target));
         if (!txn.commit()) return true;
     }
     std::cout << "Reindex succeeded" << std::endl;

@@ -1,8 +1,10 @@
 #include "access/BPTree.h"
 #include "catalog/CatalogService.h"
 #include "catalog/type_registry.h"
+#include "common/DbError.h"
 #include "commands/TableManage.h"
 #include "storage/PageCrypto.h"
+#include "Session.h"
 #include "test_utils.h"
 
 #include <algorithm>
@@ -387,8 +389,7 @@ void test_standalone_reindex_allows_prepared_writer_to_finish() {
                 if (++polls == 4) waiting.set_value();
             });
             auto status = g_engine.tryStandaloneReindex(database, [] {
-                return std::make_pair(std::string("t"),
-                    dbms::StorageEngine::NamedIndexInfo{"t_pkey", "primary", {}});
+                return dbms::StorageEngine::ReindexBinding{"t", {"t_pkey", "primary", {}}};
             });
             locks.clearInterruptHandler();
             return status;
@@ -413,6 +414,89 @@ void test_standalone_reindex_allows_prepared_writer_to_finish() {
         else assertNotIndexed(database, pending);
         assertNoReindexArtifacts(database);
     }
+    cleanupTestDb(testName);
+}
+
+void test_standalone_reindex_stages_without_excluding_other_tables() {
+    using dbms::DBStatus;
+    using namespace std::chrono_literals;
+
+    const std::string testName = "reindex_private_phase";
+    const std::string database = testDbPath(testName);
+    cleanupTestDb(testName);
+    const TestRow row = {"1", "alpha", "one"};
+    createIndexedTable(database, {row});
+    dbms::TableSchema other;
+    other.tablename = "other";
+    other.append(dbms::makeIntColumn("id", false, 4, true));
+    assert(g_engine.createTable(database, other) == DBStatus::OK);
+    assert(g_engine.createBrinIndex(database, "other", "id", 2) == DBStatus::OK);
+
+    const auto primaryPath = std::filesystem::path(database) / "t.idx";
+    for (int trial = 0; trial != 3; ++trial) {
+        struct stat before {};
+        assert(::stat(primaryPath.c_str(), &before) == 0);
+        auto interrupt = std::make_shared<SessionInterruptState>();
+        std::promise<void> staged;
+        auto stagedFile = staged.get_future();
+        std::promise<void> release;
+        auto resume = release.get_future();
+        auto result = std::async(std::launch::async, [&] {
+            bool signaled = false;
+            auto& locks = g_engine.getLockManager();
+            dbms::setCurrentQueryInterruptState(interrupt);
+            locks.setInterruptHandler([&] {
+                if (signaled) return;
+                for (const auto& entry : std::filesystem::directory_iterator(database)) {
+                    if (entry.path().filename().string().rfind("t.idx.reindex.tmp.", 0) != 0)
+                        continue;
+                    signaled = true;
+                    staged.set_value();
+                    resume.wait();
+                    return;
+                }
+            });
+            DBStatus status = DBStatus::IO_ERROR;
+            try {
+                status = g_engine.tryStandaloneReindex(database, [] {
+                    return dbms::StorageEngine::ReindexBinding{"t", {"t_pkey", "primary", {}}};
+                }).value_or(DBStatus::FEATURE_NOT_SUPPORTED);
+                assert(trial != 2 && "cancelled rebuild returned without reporting cancellation");
+            } catch (const dbms::DbError& error) {
+                assert(trial == 2 && error.sqlState() == "57014");
+            }
+            locks.clearInterruptHandler();
+            dbms::setCurrentQueryInterruptState({});
+            return status;
+        });
+        assert(stagedFile.wait_for(10s) == std::future_status::ready);
+        if (trial == 0) {
+            assert(g_engine.beginTransaction(database) == DBStatus::OK);
+            assert(g_engine.insert(database, "other", {{"id", "7"}}) == DBStatus::OK);
+            assert(g_engine.commitTransaction() == DBStatus::OK);
+            auto& locks = g_engine.getLockManager();
+            locks.setResourceNamespace(database);
+            assert(!locks.lockTable("t", dbms::LockManager::LockMode::IntentExclusive, true));
+        } else if (trial == 1) {
+            // The legacy mapping API can change metadata without taking a
+            // table lock. A staged build must not publish stale definitions.
+            assert(g_engine.registerIndexName(database, "t", "tag_btree", "btree", "tag"));
+        } else {
+            interrupt->cancelRequested.store(true, std::memory_order_release);
+        }
+        assert(result.wait_for(0s) != std::future_status::ready);
+        release.set_value();
+        assert(result.wait_for(10s) == std::future_status::ready);
+        assert(result.get() == (trial == 0 ? DBStatus::OK :
+                               trial == 1 ? DBStatus::LOCK_CONFLICT : DBStatus::IO_ERROR));
+        struct stat after {};
+        assert(::stat(primaryPath.c_str(), &after) == 0);
+        assert((before.st_ino != after.st_ino) == (trial == 0));
+        assertIndexed(database, {row});
+        assertNoReindexArtifacts(database);
+    }
+    int64_t rid = -1;
+    assert(g_engine.getPKIndex(database, "other")->search("7", rid));
     cleanupTestDb(testName);
 }
 
@@ -552,6 +636,7 @@ int main() {
     test_peer_cache_reopens_replaced_generation();
     test_reindex_preserves_inflight_transaction_state();
     test_standalone_reindex_allows_prepared_writer_to_finish();
+    test_standalone_reindex_stages_without_excluding_other_tables();
     test_tde_sidecars_follow_rebuilt_indexes();
     test_interrupted_tde_swap_recovers_on_startup();
     finalCleanupTestData();

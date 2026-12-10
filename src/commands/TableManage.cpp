@@ -11041,7 +11041,18 @@ bool StorageEngine::forEachRowUsingSchema(
         return true;
     }
 
-    PageAllocator* pa = getPageAllocator(dbname, tablename);
+    PageAllocator* pa;
+    std::shared_ptr<PageAllocator> heapOwner;
+    if (indexMaintenanceView) {
+        // Physical maintenance can scan outside the engine cache mutex.
+        // Pin the actual allocator generation before another caller can
+        // evict the cache entry.
+        std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
+        pa = getPageAllocator(dbname, tablename);
+        if (pa) heapOwner = pageAllocators_.at(dbname + "/" + tablename);
+    } else {
+        pa = getPageAllocator(dbname, tablename);
+    }
     if (!pa) return false;
     const uint32_t np = pa->numPages();
     reportSampleRange(np);
@@ -12568,6 +12579,8 @@ bool StorageEngine::registerIndexName(const std::string& dbname,
         indexName.find_first_of("\t\r\n") != std::string::npos ||
         accessMethod.find_first_of("\t\r\n") != std::string::npos ||
         key.find_first_of("\t\r\n") != std::string::npos) return false;
+    const DatabaseMetadataWrite writer(dbPath(dbname));
+    if (!writer.acquired()) return false;
     std::vector<NamedIndexInfo> entries;
     std::string contents;
     const auto path = namedIndexMetaPath(*this, dbname, tablename);
@@ -12637,6 +12650,8 @@ std::optional<StorageEngine::NamedIndexInfo> StorageEngine::getNamedIndex(
 bool StorageEngine::unregisterIndexName(const std::string& dbname,
                                         const std::string& tablename,
                                         const std::string& indexName) {
+    const DatabaseMetadataWrite writer(dbPath(dbname));
+    if (!writer.acquired()) return false;
     const auto path = namedIndexMetaPath(*this, dbname, tablename);
     std::string contents;
     if (!readIndexMetadata(path, contents)) return false;
@@ -17209,18 +17224,81 @@ DBStatus StorageEngine::reindexIndex(const std::string& dbname,
     return reindexSelected(dbname, tablename, &target, nullptr);
 }
 
+struct StorageEngine::StandaloneReindexBuild {
+    enum class FileCheck { Identity, Content };
+    struct File {
+        std::filesystem::path path;
+        FileCheck check;
+        std::optional<FileImageGeneration> generation;
+    };
+
+    const std::filesystem::path& database;
+    const std::function<ReindexBinding()>& bind;
+    std::optional<DatabaseMetadataWrite> writer;
+    std::vector<File> inputs;
+    std::filesystem::path targetPath;
+    uint32_t tableOid = 0;
+    uint32_t indexOid = 0;
+    bool busy = false;
+
+    StandaloneReindexBuild(const std::filesystem::path& root,
+                           const std::function<ReindexBinding()>& binder)
+        : database(root), bind(binder) {}
+
+    DBStatus acquireMetadata() {
+        writer.emplace(database);
+        if (writer->acquired()) return DBStatus::OK;
+        busy = writer->contended();
+        return busy ? DBStatus::LOCK_CONFLICT : DBStatus::IO_ERROR;
+    }
+
+    static bool readGeneration(const std::filesystem::path& path,
+                               std::optional<FileImageGeneration>& generation) {
+        struct stat status {};
+        if (::lstat(path.c_str(), &status) != 0) {
+            if (errno != ENOENT) return false;
+            generation.reset();
+            return true;
+        }
+        if (!S_ISREG(status.st_mode)) return false;
+        generation = FileImageGeneration::from(status);
+        return true;
+    }
+
+    bool remember(const std::filesystem::path& path, FileCheck check = FileCheck::Content) {
+        File input{path, check, {}};
+        if (!readGeneration(path, input.generation)) return false;
+        inputs.push_back(std::move(input));
+        return true;
+    }
+
+    DBStatus validateInputs() const {
+        for (const auto& input : inputs) {
+            std::optional<FileImageGeneration> current;
+            if (!readGeneration(input.path, current)) return DBStatus::IO_ERROR;
+            if (!current && !input.generation) continue;
+            if (!current || !input.generation) return DBStatus::LOCK_CONFLICT;
+            const auto& previous = *input.generation;
+            if (input.check == FileCheck::Content ? !(*current == previous)
+                : current->device != previous.device || current->inode != previous.inode) {
+                return DBStatus::LOCK_CONFLICT;
+            }
+        }
+        return DBStatus::OK;
+    }
+};
+
 std::optional<DBStatus> StorageEngine::tryStandaloneReindex(
     const std::string& dbname,
-    const std::function<std::pair<std::string, NamedIndexInfo>()>& bind) {
+    const std::function<ReindexBinding()>& bind) {
     auto& context = transactionContext();
     if (context.inTransaction || context.databaseSharedLock ||
         context.databaseExclusiveLock) return std::nullopt;
 
-    // Acquire the real database lock first, as the transaction-backed DDL
-    // path does. Reuse physical catalog ownership rather than opening a
-    // dummy transaction just to bind an index to its owning table.
+    // Keep the database alive and exclude whole-database replacements, but
+    // take the actual write exclusion on the owning table.
     const auto mutex = databaseTxnLockFor(dbname);
-    std::unique_lock<std::shared_mutex> lock(*mutex, std::defer_lock);
+    std::shared_lock<std::shared_mutex> lock(*mutex, std::defer_lock);
     const int timeout = lockManager_.getLockTimeout();
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout);
@@ -17236,51 +17314,67 @@ std::optional<DBStatus> StorageEngine::tryStandaloneReindex(
     if (databaseRollbackPending(dbname) || pendingCreateUndo(database) ||
         pendingTruncateUndo(database)) return DBStatus::IO_ERROR;
     PhysicalCatalogOwnership ownership(context, mutex, lock);
-    const auto rebuild = [&](const std::string& table, const NamedIndexInfo& target)
-            -> std::optional<DBStatus> {
-        const auto status = reindexSelected(dbname, table, &target, nullptr, true);
-        if (status == DBStatus::FEATURE_NOT_SUPPORTED) return std::nullopt;
-        return status;
-    };
-    std::string waitingTable;
-    {
-        const DatabaseMetadataWrite metadataWrite(database);
-        if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
-        const auto [table, target] = bind();
-        lockManager_.setResourceNamespace(dbname);
-        if (lockManager_.lockTable(table, LockManager::LockMode::Metadata, true)) {
+    lockManager_.setResourceNamespace(dbname);
+    std::optional<std::chrono::steady_clock::time_point> retryDeadline;
+    for (;;) {
+        checkForQueryInterrupt();
+        if (databaseRollbackPending(dbname) || pendingCreateUndo(database) ||
+            pendingTruncateUndo(database)) return DBStatus::IO_ERROR;
+        StandaloneReindexBuild build(database, bind);
+        const auto prepare = [&](const ReindexBinding& selection) {
+            build.tableOid = selection.tableOid;
+            build.indexOid = selection.indexOid;
+            return reindexSelected(dbname, selection.table, &selection.target, nullptr, &build);
+        };
+        const auto attempt = [&] {
+            if (const auto status = build.acquireMetadata(); status != DBStatus::OK) return status;
+            const auto binding = bind();
+            const auto& table = binding.table;
+            if (!lockManager_.lockTable(table, LockManager::LockMode::Metadata, true)) {
+                // A prepared writer must be able to publish index maintenance
+                // before releasing its relation mode.
+                build.writer.reset();
+                if (!lockManager_.lockMetadata(table)) return DBStatus::LOCK_CONFLICT;
+                ResourceUnlockGuard tableLockGuard(lockManager_, table);
+                if (const auto status = build.acquireMetadata(); status != DBStatus::OK) return status;
+                const auto current = bind();
+                if (current.table != table) return DBStatus::LOCK_CONFLICT;
+                return prepare(current);
+            }
             ResourceUnlockGuard tableLockGuard(lockManager_, table);
-            return rebuild(table, target);
+            return prepare(binding);
+        };
+        const auto status = attempt();
+        if (status == DBStatus::FEATURE_NOT_SUPPORTED) return std::nullopt;
+        if (!build.busy) return status;
+        // A native metadata writer may itself need this table. Retry only
+        // after discarding private work and dropping the table lock.
+        build.writer.reset();
+        if (timeout > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!retryDeadline) retryDeadline = now + std::chrono::milliseconds(timeout);
+            if (now >= *retryDeadline) return DBStatus::LOCK_CONFLICT;
         }
-        waitingTable = table;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    // A prepared writer retains its table mode but needs to publish index
-    // maintenance before releasing it. Do not hold the metadata writer
-    // while waiting for the relation: that would prevent its completion.
-    if (!lockManager_.lockMetadata(waitingTable)) return DBStatus::LOCK_CONFLICT;
-    ResourceUnlockGuard tableLockGuard(lockManager_, waitingTable);
-    const DatabaseMetadataWrite metadataWrite(database);
-    if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
-    const auto [table, target] = bind();
-    // Some native metadata publishers do not acquire the database lock.
-    // Rebind after the wait, and never rebuild under another table's lock.
-    if (table != waitingTable) return DBStatus::LOCK_CONFLICT;
-    return rebuild(table, target);
 }
 
 DBStatus StorageEngine::reindexSelected(const std::string& dbname,
                                         const std::string& tablename,
                                         const NamedIndexInfo* target,
-                                        size_t* rebuiltCount, bool standalone) {
+                                        size_t* rebuiltCount, StandaloneReindexBuild* standalone) {
     if (rebuiltCount) *rebuiltCount = 0;
-    const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
-    if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
-    if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
-    if (!lockManager_.lockMetadata(tablename)) {
-        return DBStatus::LOCK_CONFLICT;
+    std::optional<DatabaseMetadataWrite> metadataWrite;
+    std::optional<ResourceUnlockGuard> tableLock;
+    std::unique_lock<std::recursive_mutex> cacheLock(cacheMutex_, std::defer_lock);
+    if (!standalone) {
+        metadataWrite.emplace(dbPath(dbname));
+        if (!metadataWrite->acquired()) return DBStatus::LOCK_CONFLICT;
+        if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
+        if (!lockManager_.lockMetadata(tablename)) return DBStatus::LOCK_CONFLICT;
+        tableLock.emplace(lockManager_, tablename);
+        cacheLock.lock();
     }
-    ResourceUnlockGuard tableLockGuard(lockManager_, tablename);
-    std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     if (!tableExists(dbname, tablename)) {
         return DBStatus::TABLE_NOT_FOUND;
     }
@@ -17303,7 +17397,7 @@ DBStatus StorageEngine::reindexSelected(const std::string& dbname,
 DBStatus StorageEngine::rebuildTableIndexes(
     const std::string& dbname, const TableSchema& tbl,
     const std::filesystem::path& reindexRelationRoot, IndexRebuildSource source,
-    size_t* rebuiltCount, const NamedIndexInfo* target, bool standalone) {
+    size_t* rebuiltCount, const NamedIndexInfo* target, StandaloneReindexBuild* standalone) {
     const auto& tablename = tbl.tablename;
     const bool emptyHeap = source == IndexRebuildSource::EmptyHeap;
 
@@ -17321,7 +17415,10 @@ DBStatus StorageEngine::rebuildTableIndexes(
         dbPath(dbname) /
         ("." + tablename + std::string(kReindexSwapMarkerSuffix));
     bool swapMarkerPublished = false;
+    bool discardPrivateFiles = true;
     const auto cleanupPending = [&]() {
+        if (!discardPrivateFiles || swapMarkerPublished) return;
+        discardPrivateFiles = false;
         for (auto& index : pending) {
             if (index.tree) index.tree->close();
             removeRegularFileIfPresent(index.swap.temporary);
@@ -17329,6 +17426,10 @@ DBStatus StorageEngine::rebuildTableIndexes(
                 removeRegularFileIfPresent(reindexSidecar(index.swap.temporary));
         }
     };
+    struct CleanupPrivateOnExit {
+        const decltype(cleanupPending)& run;
+        ~CleanupPrivateOnExit() { run(); }
+    } cleanupOnExit{cleanupPending};
     const auto evictLiveCaches = [&]() {
         for (const auto& index : pending) {
             if (index.swap.paired) {
@@ -17369,6 +17470,29 @@ DBStatus StorageEngine::rebuildTableIndexes(
         }
         return status;
     };
+    const auto beginPrivateBuild = [&](const std::filesystem::path& path,
+                                       const ReindexSwapEntry& swap) {
+        if (!standalone) return true;
+        // Stage one exact target from the definition selected under the
+        // metadata fence. In-place heap or B-tree checkpoint writeback does
+        // not change that identity. Auxiliary builders read options from the
+        // live header, so require its complete generation to stay current.
+        using Check = StandaloneReindexBuild::FileCheck;
+        if (!standalone->remember(schemaPath(dbname, tablename)) ||
+            !standalone->remember(secondaryIndexMetaPath(dbname, tablename)) ||
+            !standalone->remember(namedIndexMetaPath(*this, dbname, tablename)) ||
+            !standalone->remember(dataPath(dbname, tablename), Check::Identity) ||
+            !standalone->remember(swap.target, swap.paired ? Check::Identity : Check::Content) ||
+            (swap.paired && !standalone->remember(reindexSidecar(swap.target), Check::Identity))) {
+            return false;
+        }
+        // The swap uses absolute paths for crash recovery. The ownership
+        // check must keep the original spelling used by the engine's
+        // relation locator, which can be relative to the data directory.
+        standalone->targetPath = path;
+        standalone->writer.reset();
+        return true;
+    };
     const auto createPending = [&](const std::filesystem::path& target,
                                    std::string cacheKey,
                                    bool primary) -> BPTree* {
@@ -17394,7 +17518,8 @@ DBStatus StorageEngine::rebuildTableIndexes(
             !removeRegularFileIfPresent(
                 reindexSidecar(index.swap.temporary)) ||
             !removeRegularFileIfPresent(index.swap.backup) ||
-            !removeRegularFileIfPresent(reindexSidecar(index.swap.backup))) {
+            !removeRegularFileIfPresent(reindexSidecar(index.swap.backup)) ||
+            !beginPrivateBuild(target, index.swap)) {
             return nullptr;
         }
         index.tree = std::make_unique<BPTree>(index.swap.temporary);
@@ -17428,7 +17553,8 @@ DBStatus StorageEngine::rebuildTableIndexes(
         if (!inspectRegularFile(index.swap.target, targetExists) ||
             !validReindexSwapEntry(index.swap, reindexRelationRoot, tablename) ||
             !removeRegularFileIfPresent(index.swap.temporary) ||
-            !removeRegularFileIfPresent(index.swap.backup)) return {};
+            !removeRegularFileIfPresent(index.swap.backup) ||
+            !beginPrivateBuild(target, index.swap)) return {};
         const auto temporary = index.swap.temporary;
         pending.push_back(std::move(index));
         return temporary;
@@ -17762,6 +17888,34 @@ DBStatus StorageEngine::rebuildTableIndexes(
     if (auxiliaryStatus != DBStatus::OK) return finishFailure(auxiliaryStatus);
     if (target && pending.size() != 1) return finishFailure(DBStatus::CORRUPTED_DATA);
 
+    std::unique_lock<std::recursive_mutex> publishLock(cacheMutex_, std::defer_lock);
+    struct ReleasePublication {
+        StandaloneReindexBuild* state;
+        ~ReleasePublication() { if (state) state->writer.reset(); }
+    } releasePublication{standalone};
+    if (standalone) {
+        // Do not hold the common cache lock or the metadata writer over the
+        // heap scan and private index fsync. Recheck identities before any
+        // live-file changes, since native index maintenance can publish
+        // metadata without owning the database lifecycle lock.
+        if (const auto status = standalone->acquireMetadata(); status != DBStatus::OK)
+            return finishFailure(status);
+        if (databaseRollbackPending(dbname) || pendingCreateUndo(standalone->database) ||
+            pendingTruncateUndo(standalone->database)) return finishFailure(DBStatus::IO_ERROR);
+        const auto current = standalone->bind();
+        if (current.table != tablename || current.target.name != target->name ||
+            current.target.accessMethod != target->accessMethod || current.target.key != target->key ||
+            current.tableOid != standalone->tableOid || current.indexOid != standalone->indexOid)
+            return finishFailure(DBStatus::LOCK_CONFLICT);
+        if (const auto status = standalone->validateInputs(); status != DBStatus::OK)
+            return finishFailure(status);
+        const auto& swap = pending.front().swap;
+        if (const auto status = checkIndexFileDestination(
+                *this, dbname, tbl, standalone->targetPath, swap.paired);
+            status != DBStatus::OK) return finishFailure(status);
+        publishLock.lock();
+    }
+
     // A B+ tree and its TDE authentication sidecar are one logical file. Keep
     // the old pair as a rollback generation and publish a durable swap plan
     // before the first rename. Startup can then repair a crash at any point
@@ -17925,6 +18079,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         return finishFailure(DBStatus::IO_ERROR);
     }
     swapMarkerPublished = false;
+    discardPrivateFiles = false;
     // A one-index rebuild does not prove that sibling access methods are
     // current. Their table-wide dirty marker must remain in force.
     if (!target && (emptyHeap || std::any_of(pending.begin(), pending.end(),

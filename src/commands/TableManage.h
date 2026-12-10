@@ -1525,9 +1525,15 @@ public:
     // boundary if it does not evaluate SQL expressions. The binder runs
     // under the same database ownership as the rebuild. No value means the
     // caller should use the regular transactional path.
+    struct ReindexBinding {
+        std::string table;
+        NamedIndexInfo target;
+        uint32_t tableOid = 0;
+        uint32_t indexOid = 0;
+    };
     std::optional<DBStatus> tryStandaloneReindex(
         const std::string& dbname,
-        const std::function<std::pair<std::string, NamedIndexInfo>()>& bind);
+        const std::function<ReindexBinding()>& bind);
     BPTree* getCompositeIndexTree(const std::string& dbname, const std::string& tablename,
                                   const std::string& indexName) const;
     // Build composite key from row buffer
@@ -2270,16 +2276,17 @@ private:
         bool contained, GiSTOrderingRole ordering = GiSTOrderingRole::SqlScalar) const;
 
     enum class IndexRebuildSource { Heap, EmptyHeap };
+    struct StandaloneReindexBuild;
     DBStatus reindexSelected(const std::string& dbname, const std::string& tablename,
                              const NamedIndexInfo* target, size_t* rebuiltCount,
-                             bool standalone = false);
+                             StandaloneReindexBuild* standalone = nullptr);
     DBStatus rebuildTableIndexes(const std::string& dbname,
                                  const TableSchema& table,
                                  const std::filesystem::path& relationRoot,
                                  IndexRebuildSource source,
                                  size_t* rebuiltCount = nullptr,
                                  const NamedIndexInfo* target = nullptr,
-                                 bool standalone = false);
+                                 StandaloneReindexBuild* standalone = nullptr);
 
     // Build existing auxiliary AM definitions into private replacement files.
     // The reserving REINDEX owner controls publication and cache invalidation.
