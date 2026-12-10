@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-10 · 按类型比较自定义多字段值
+
+本库用字段值和实际类型编号实现受测的六种普通比较运算及普通 `ORDER BY`。检查类型或列数的错误只在比较确实需要时发生。不同数值、文字、空值及嵌套用途已对照 PostgreSQL 18.6。尚未覆盖所有复合字段类型、强制二进制表示比较、直接构造且删除槽位不同的 `IS DISTINCT FROM`、记录索引和分组排序。`TYPE-17`、`QRY-10`、`PROTO-04` 仍为部分实现。[使用示例](MANUAL.md#compare-composite-fields) · [测试](test-report.md#composite-comparison-20261210)
+
 ## 2026-12-10 · 把复合值展开成多列
 
 普通 `SELECT` 支持 `(表达式).*`，按声明顺序展开受测的自定义类型或无名 `ROW`。客户端读取到的是各列的实际名称、类型和长度限制。直接写出的 `ROW` 按字段求值，不组装整行。一般的计算结果按 PostgreSQL 18.6 的展开规则为各输出列独立求值。[使用示例](MANUAL.md#expand-composite-fields) · [测试](test-report.md#composite-expansion-20261210) · [耗时](performance-report-2026-10-30.md#composite-expansion-cost-20261210)

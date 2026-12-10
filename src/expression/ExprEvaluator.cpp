@@ -4,6 +4,7 @@
 #include "expression/IdentityValue.h"
 #include "ArrayDatumInput.h"
 #include "expression/CompoundValueOps.h"
+#include "expression/RecordOrder.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "expression/LocalExpressionSyntax.h"
 #include "catalog/DatumMetadataFactory.h"
@@ -2634,36 +2635,178 @@ int ExprEvaluator::compareArrayValues(const ExprValue& left, const ExprValue& ri
     return 0;
 }
 
+static int compareValuesImpl(const ExprValue&, const ExprValue&, bool equalityOnly);
+
+static const DatumType* recordDeclaration(const ExprValue& value) {
+    const auto* type = value.compound ? value.compound->type.get() : nullptr;
+    return type && type->kind == DatumKind::Record ? type : nullptr;
+}
+
+// Only select codecs with typed comparison implementations. Having a text
+// output function is not evidence that a type has an equality or ordering op.
+static const char* recordScalarComparatorType(Oid oid) {
+    switch (oid) {
+        case 16: return "boolean";
+        case 17: return "bytea";
+        case 18: return "\"char\"";
+        case 19: return "name";
+        case 20: return "bigint";
+        case 21: return "smallint";
+        case 23: return "integer";
+        case 25: return "text";
+        case 26: return "oid";
+        case 650: return "cidr";
+        case 700: return "real";
+        case 701: return "double precision";
+        case 774: return "macaddr8";
+        case 790: return "money";
+        case 829: return "macaddr";
+        case 869: return "inet";
+        case 1042: return "bpchar";
+        case 1043: return "varchar";
+        case 1082: return "date";
+        case 1083: return "time";
+        case 1114: return "timestamp";
+        case 1184: return "timestamptz";
+        case 1186: return "interval";
+        case 1266: return "timetz";
+        case 1560: return "bit";
+        case 1562: return "bit varying";
+        case 1700: return "numeric";
+        case 2205: return "regclass";
+        case 2206: return "regtype";
+        case 2950: return "uuid";
+        case 3220: return "pg_lsn";
+        case 3802: return "jsonb";
+        default: return nullptr;
+    }
+}
+
+struct RecordFieldComparatorType {
+    Oid actualOid, codecOid;
+    DatumKind kind;
+    bool enumType;
+    const DatumType* arrayElement;
+};
+
+static RecordFieldComparatorType recordFieldDeclaration(const DatumType* record, size_t index,
+                                                       const ExprValue& value) {
+    const auto* field = record ? &record->recordFields[index] :
+        value.compound ? value.compound->type.get() : nullptr;
+    if (field) return {field->actualOid, field->codecOid, field->kind, field->enumType, field->arrayElement.get()};
+    // Some native callers build anonymous ROW values without a catalog. The
+    // SQL path supplies the actual field OID even when the value is NULL.
+    const auto oid = mapBuiltinTypeNameToOid(common_type_detail::canonical(value.typeName));
+    return {oid, oid, oid == 2249 ? DatumKind::Record : DatumKind::Scalar, false, nullptr};
+}
+
+static int compareRecordValues(const ExprValue& a, const ExprValue& b, bool equalityOnly, unsigned depth = 0) {
+    if (depth == 128) throw DbError("54001", "composite comparison nesting limit exceeded");
+    const auto* aType = recordDeclaration(a);
+    const auto* bType = recordDeclaration(b);
+    if (!a.recordFields || !b.recordFields)
+        throw DbError("0A000", "record datum has no typed field descriptor");
+    const auto& first = *a.recordFields;
+    const auto& second = *b.recordFields;
+    if ((aType && aType->recordFields.size() != first.size()) ||
+        (bType && bType->recordFields.size() != second.size()))
+        throw DbError("42804", "composite value does not match the declared field layout");
+
+    for (size_t i = 0; i < std::min(first.size(), second.size()); ++i) {
+        if ((i & 127U) == 0) checkForQueryInterrupt();
+        const auto& x = first[i];
+        const auto& y = second[i];
+        const auto lhs = recordFieldDeclaration(aType, i, x);
+        const auto rhs = recordFieldDeclaration(bType, i, y);
+        if (lhs.actualOid != rhs.actualOid)
+            throw DbError("42804", "cannot compare dissimilar column types " + x.typeName +
+                          " and " + y.typeName + " at record column " + std::to_string(i + 1));
+        const auto* scalar = recordScalarComparatorType(lhs.codecOid);
+        const bool array = lhs.kind == DatumKind::Array && lhs.arrayElement &&
+            lhs.arrayElement->kind == DatumKind::Scalar && !lhs.arrayElement->enumType &&
+            lhs.arrayElement->actualOid == lhs.arrayElement->codecOid &&
+            recordScalarComparatorType(lhs.arrayElement->codecOid);
+        if (!lhs.actualOid || (!scalar && !array && lhs.kind != DatumKind::Record && !lhs.enumType))
+            throw DbError("42883", std::string("could not identify ") +
+                          (equalityOnly ? "an equality operator" : "a comparison function") +
+                          " for type " + x.typeName);
+        // Defined separately from bare ROW-pair semantics. Check the reached
+        // field's type and operator even if both NULL; unreachable fields
+        // and unequal widths are not errors after a decisive earlier field.
+        if (x.isNull != y.isNull) return x.isNull ? 1 : -1;
+        if (x.isNull) continue;
+
+        int order;
+        if (lhs.kind == DatumKind::Record) {
+            order = compareRecordValues(x, y, equalityOnly, depth + 1);
+        } else if (array) {
+            order = ExprEvaluator::compareArrayValues(x, y);
+        } else if (lhs.enumType) {
+            const auto* session = currentSession();
+            const auto catalog = g_engine.catalogService().metadataSnapshot(
+                session ? session->currentDB : std::string{}, false);
+            std::optional<float> xRank, yRank;
+            for (const auto& label : catalog.enumLabels) if (label.enumtypid == lhs.codecOid) {
+                if (label.enumlabel == x.value) xRank = label.enumsortorder;
+                if (label.enumlabel == y.value) yRank = label.enumsortorder;
+                if (xRank && yRank) break;
+            }
+            if (!xRank || !yRank) throw DbError("22P02", "invalid enum datum in composite comparison");
+            order = (*xRank > *yRank) - (*xRank < *yRank);
+        } else if (lhs.codecOid == 20 || lhs.codecOid == 21 || lhs.codecOid == 23) {
+            const auto integer = [](const ExprValue& value) {
+                int64_t result;
+                const auto end = value.value.data() + value.value.size();
+                const auto parsed = std::from_chars(value.value.data(), end, result);
+                if (parsed.ec != std::errc{} || parsed.ptr != end)
+                    throw DbError("22P02", "invalid integer datum in composite comparison");
+                return result;
+            };
+            const auto left = integer(x), right = integer(y);
+            order = (left > right) - (left < right);
+        } else if (lhs.codecOid == 700) {
+            order = compareOrderedFloats(parseRealCastValue(x), parseRealCastValue(y));
+        } else if (lhs.codecOid == 701) {
+            order = compareOrderedFloats(parseDoubleCastValue(x), parseDoubleCastValue(y));
+        } else if ((lhs.codecOid == 25 || lhs.codecOid == 1043 || lhs.codecOid == 1042 || lhs.codecOid == 19) &&
+                   x.collation.empty() && y.collation.empty() && !x.collationUsesSystemLocale &&
+                   !y.collationUsesSystemLocale && x.value == y.value) {
+            // Equal bytes in default text order are already a tie. Avoid a
+            // locale comparison for every such field in a sorting run.
+            order = 0;
+        } else {
+            // Casts already checked the datum. Domains retain their OID in
+            // the layout, and use their base comparator without recasting.
+            const bool same = x.typeName == scalar && y.typeName == scalar;
+            if (same) order = compareValuesImpl(x, y, equalityOnly);
+            else {
+                auto baseLeft = x, baseRight = y;
+                baseLeft.typeName = baseRight.typeName = scalar;
+                order = compareValuesImpl(baseLeft, baseRight, equalityOnly);
+            }
+        }
+        if (order) return order;
+    }
+    if (first.size() != second.size())
+        throw DbError("42804", "cannot compare record types with different numbers of columns");
+    return 0;
+}
+
+int record_order::compare(const ExprValue& a, const ExprValue& b) {
+    return compareRecordValues(a, b, false);
+}
+
 static int compareValuesImpl(const ExprValue& a, const ExprValue& b, bool equalityOnly) {
     if (a.isNull || b.isNull) return 0; // caller handles NULL
 
+    const bool firstRecord = a.recordFields.has_value() || recordDeclaration(a) || a.typeName == "record";
+    const bool secondRecord = b.recordFields.has_value() || recordDeclaration(b) || b.typeName == "record";
+    if (firstRecord || secondRecord) {
+        if (!firstRecord || !secondRecord) throw DbError("42883", "record comparison requires two record datums");
+        return compareRecordValues(a, b, equalityOnly);
+    }
     std::string ta = toLower(a.typeName);
     std::string tb = toLower(b.typeName);
-    if (ta == "record" || tb == "record") {
-        if (ta != "record" || tb != "record")
-            throw DbError("42883", "record comparison requires two record datums");
-        if (!a.recordFields || !b.recordFields)
-            throw DbError("0A000", "record datum has no typed field descriptor");
-        const auto& first = *a.recordFields;
-        const auto& second = *b.recordFields;
-        for (size_t i = 0; i < std::min(first.size(), second.size()); ++i) {
-            const auto left = common_type_detail::canonical(first[i].typeName);
-            const auto right = common_type_detail::canonical(second[i].typeName);
-            if (left == "unknown" || right == "unknown")
-                throw DbError("42883", "could not identify a comparison function for type unknown");
-            if (left != right) throw DbError("42804", "cannot compare dissimilar record field types");
-            (void)ExprEvaluator::resolveComparison("<", left, right);
-            // Operator lookup belongs to the reached field descriptor, even
-            // when both values are NULL. Earlier unequal fields still exit.
-            if (first[i].isNull != second[i].isNull) return first[i].isNull ? 1 : -1;
-            if (first[i].isNull) continue;
-            const int comparison = compareValuesImpl(first[i], second[i], false);
-            if (comparison) return comparison;
-        }
-        if (first.size() != second.size())
-            throw DbError("42804", "cannot compare record types with different numbers of columns");
-        return 0;
-    }
     if((ta=="oid" || regtype_cast_detail::reference(ta)) &&
        (tb=="oid" || regtype_cast_detail::reference(tb))) {
         const auto identity=[](const ExprValue& value) {
@@ -4004,6 +4147,21 @@ static bool alreadyCoercedNamedRow(const Expr* expression, const ExprValue& valu
         row->typeMetadata->actualOid != 2249 && !row->typeMetadata->qualifiedScalarName.empty();
 }
 
+static const RowExpr* coercedNamedRowOperand(const Expr* expression) {
+    const Expr* operand = nullptr;
+    if (expression->type == ExprType::CastExpr) operand = static_cast<const CastExpr*>(expression)->operand.get();
+    else if (expression->type == ExprType::BinaryOp) {
+        const auto* cast = static_cast<const BinaryOpExpr*>(expression);
+        if (cast->op == "::") operand = cast->left.get();
+    }
+    const auto* row = operand && operand->type == ExprType::RowExpr ? static_cast<const RowExpr*>(operand) : nullptr;
+    return row && row->constructor && row->typeMetadata && row->resultMetadata &&
+           row->resultMetadata->type == row->typeMetadata && row->typeMetadata->actualOid != 2249 &&
+           !row->typeMetadata->qualifiedScalarName.empty() ? row : nullptr;
+}
+
+static ExprValue evaluateRowConstructor(const ExprEvaluator&, const RowExpr&, const RowContext&, bool render);
+
 ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& ctx) const {
     if (!e || !e->left || !e->right) return ExprValue{};
     std::string op = toLower(e->op);
@@ -4189,6 +4347,19 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
         if (!r.isNull && r.asBool()) return ExprValue("boolean", "t", false);
         if (l.isNull || r.isNull) return ExprValue("boolean", "", true);
         return ExprValue("boolean", r.asBool() ? "t" : "f", false);
+    }
+
+    // Comparison only consumes the typed fields. A pair of bound named ROW
+    // constructors can skip building their printable text, but still must
+    // evaluate every field of both operands before comparing any pair.
+    if (e->left->type == ExprType::CastExpr || e->left->type == ExprType::BinaryOp) {
+        if (const auto* left = coercedNamedRowOperand(e->left.get()); left && rowOperations.count(op)) {
+            if (const auto* right = coercedNamedRowOperand(e->right.get())) {
+                const auto a = evaluateRowConstructor(*this, *left, ctx, false);
+                const auto b = evaluateRowConstructor(*this, *right, ctx, false);
+                return applyComparison(op, a, b);
+            }
+        }
     }
 
     ExprValue l = eval(e->left.get(), ctx);
@@ -9643,26 +9814,26 @@ std::vector<ExprValue> ExprEvaluator::arrayElements(const ExprValue& array) {
     return compound_value_detail::elements(array);
 }
 
-ExprValue ExprEvaluator::evalRowExpr(const RowExpr* row, const RowContext& context) const {
-    if (!row || !row->constructor) return ExprValue("unknown", "", true);
-    ExprValue result(row->typeMetadata && !row->typeMetadata->qualifiedScalarName.empty()
-        ? row->typeMetadata->qualifiedScalarName : "record", "(", false);
-    result.compound=row->resultMetadata;
-    if(!result.compound && row->typeMetadata) {
-        auto metadata=std::make_shared<CompoundDatum>();metadata->type=row->typeMetadata;
+static ExprValue evaluateRowConstructor(const ExprEvaluator& evaluator, const RowExpr& row,
+                                        const RowContext& context, bool render) {
+    ExprValue result(row.typeMetadata && !row.typeMetadata->qualifiedScalarName.empty()
+        ? row.typeMetadata->qualifiedScalarName : "record", render ? "(" : "", false);
+    result.compound=row.resultMetadata;
+    if(!result.compound && row.typeMetadata) {
+        auto metadata=std::make_shared<CompoundDatum>();metadata->type=row.typeMetadata;
         result.compound=std::move(metadata);
     }
     result.recordFields.emplace();
-    result.recordFields->reserve(row->elements.size());
-    for (size_t i = 0; i < row->elements.size(); ++i) {
-        auto field = eval(row->elements[i].get(), context);
-        if (i < row->fieldTypes.size()) field.typeName = row->fieldTypes[i];
-        else if (const auto* literal = dynamic_cast<const LiteralExpr*>(row->elements[i].get());
+    result.recordFields->reserve(row.elements.size());
+    for (size_t i = 0; i < row.elements.size(); ++i) {
+        auto field = evaluator.eval(row.elements[i].get(), context);
+        if (i < row.fieldTypes.size()) field.typeName = row.fieldTypes[i];
+        else if (const auto* literal = dynamic_cast<const LiteralExpr*>(row.elements[i].get());
                  literal && literal->typeName.empty() && !literal->preparedSubquery &&
                  ExprHelper::inferValuesResultType(literal->value) == "unknown")
             field.typeName = "unknown";
-        if (i) result.value += ',';
-        if (!field.isNull) {
+        if (render && i) result.value += ',';
+        if (render && !field.isNull) {
             const bool quote = field.value.empty() ||
                 std::any_of(field.value.begin(), field.value.end(), [](unsigned char c) {
                     return c == ',' || c == '(' || c == ')' || c == '"' ||
@@ -9677,8 +9848,13 @@ ExprValue ExprEvaluator::evalRowExpr(const RowExpr* row, const RowContext& conte
         }
         result.recordFields->push_back(std::move(field));
     }
-    result.value += ')';
+    if (render) result.value += ')';
     return result;
+}
+
+ExprValue ExprEvaluator::evalRowExpr(const RowExpr* row, const RowContext& context) const {
+    if (!row || !row->constructor) return ExprValue("unknown", "", true);
+    return evaluateRowConstructor(*this, *row, context, true);
 }
 
 template <typename RightValue>

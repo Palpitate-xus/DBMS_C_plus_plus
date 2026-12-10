@@ -4,6 +4,43 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="composite-comparison-cost-20261210"></a>
+## 2026-12-10 · 比较一组值不需要把整组拼成文字
+
+PostgreSQL 18.6 跳过已删除的字段，按实际类型查找逐列比较方法，同一调用可以复用已找到的方法。DuckDB 的结构也按字段顺序比较，空字段比非空大，但它对不同结构的转换规则不同。SQLite 的行值比较把空字段视为未知。这里保留 PostgreSQL 区分无名 `ROW` 与自定义类型的行为，比较两组直接写出的自定义类型值时，不再把两组字段分别拼成显示文本。[PostgreSQL 的复合比较](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/rowtypes.c#L817-L976) · [DuckDB 的结构比较](https://duckdb.org/docs/1.4/sql/data_types/struct#comparison-and-ordering) · [SQLite 的行值比较](https://www.sqlite.org/rowvalue.html#row_value_comparisons)
+
+下面给出 128 行的负载。把 `generate_series` 上限改成 512，比较中的分界值改成 `10513`，可复测第二组。编号宽度相同、分界值不会恰好等于任何编号，因此旧版虽然按文字比较，也返回相同结果。旧版不支持直接按自定义类型值排序，排序的两种写法只在新版对照。
+
+```sql
+CREATE TYPE perf_pair AS (id integer, note text);
+CREATE TABLE perf_rows(id integer PRIMARY KEY, note text);
+INSERT INTO perf_rows
+SELECT 10000 + 2*i, CASE WHEN i%5=0 THEN NULL ELSE repeat('ab,c "x" ',128) END
+FROM generate_series(1,128) AS i;
+SET work_mem='16MB';
+
+SELECT id, ROW(id,note)::perf_pair < ROW(10129,'pivot')::perf_pair AS ok
+FROM perf_rows ORDER BY id;
+SELECT id FROM perf_rows ORDER BY id%13,note NULLS LAST,id;
+SELECT id FROM perf_rows ORDER BY ROW(id%13,note)::perf_pair,id;
+```
+
+各版本均使用 C++17 `-O0` 构建。四版的客户端和服务端固定在同一个逻辑 CPU，各使用新库，交替执行。在倒换启动和执行次序的两轮中，每项先预热三次，再计时七次，共 196 次计时。每次都检查完整行值、顺序、列名、类型编号及命令结果。时间包含普通查询的发送和接收。
+
+| 比较查询行数 | 旧版按文字 | 按字段比较、仍拼接显示文本 | 初版按字段比较 | 最终版 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 104.308 / 113.753 | 100.152 / 143.624 | 110.463 / 115.989 | 122.085 / 117.619 |
+| 512 | 325.004 / 332.112 | 346.269 / 389.202 | 340.031 / 386.281 | 278.069 / 331.616 |
+
+表中是两轮中位数，单位毫秒。与按字段比较但仍拼接显示文本的候选相比，512 行两轮用时少约 15% 至 20%，128 行有升有降。与旧版相比，128 行两轮都较慢，512 行一轮少约 14%，另一轮基本持平。旧版在编号宽度不同等情况下会返回错的结果，这些报错或错误结果没有用来计算提速。
+
+| 排序行数 | 新版分别列出排序字段 | 初版按整组排序 | 最终版按整组排序 |
+| ---: | ---: | ---: | ---: |
+| 128 | 69.313 / 61.655 | 134.815 / 144.326 | 107.349 / 120.963 |
+| 512 | 191.430 / 184.047 | 501.123 / 576.283 | 382.186 / 383.150 |
+
+最终版在默认文字规则下遇到相同内容时，不再重复调用文字排序方法。此负载按整组值排序的用时比初版少约 16% 至 34%。如果字段已经独立可用，直接写 `ORDER BY id%13,note NULLS LAST,id` 仍更快。以上仅是本机调试构建的这几条查询，带编译优化的复测尚未完成。[正确性与恢复测试](test-report.md#composite-comparison-20261210)
+
 <a id="composite-list-expansion-cost-20261210"></a>
 ## 2026-12-10 · 展开字段时省去重复转换
 

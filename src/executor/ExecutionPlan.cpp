@@ -13,6 +13,7 @@
 #include "parser/BetweenSyntax.h"
 #include "expression/StoredRegtypeValue.h"
 #include "expression/ArrayDatumInput.h"
+#include "expression/RecordOrder.h"
 #include "executor/PreparedTableSource.h"
 #include "executor/CompositeKeyLookup.h"
 #include "executor/EqualityStatistics.h"
@@ -1762,6 +1763,9 @@ public:
             if(evaluator.comparePrepared(*enumeration,b,a).asBool())return 1;
             return 0;
         }
+        // Strip neither the field values nor their declarations. The sort-run
+        // codec owns both, so in-memory comparisons and merge passes agree.
+        if (a.recordFields && b.recordFields) return record_order::compare(a, b);
         auto& entry=entries_.at(index);
         if(!entry.ready || entry.leftType!=a.typeName || entry.rightType!=b.typeName ||
            entry.leftCollation!=a.collation || entry.rightCollation!=b.collation) {

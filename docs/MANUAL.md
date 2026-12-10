@@ -3795,6 +3795,22 @@ SELECT ROW((ROW(7, '已发货'::text)).*, true);
 
 无名 `ROW` 中的字符串建议写明类型，例如上面的 `::text`，避免展开到 `VALUES` 时因类型不明报错。这里介绍的是查询中的 `VALUES`。`INSERT … VALUES` 和 `RETURNING` 中直接使用 `.*` 不在此次支持范围。[测试与限制](test-report.md#composite-list-expansion-20261210)
 
+<a id="compare-composite-fields"></a>
+### 比较或排序一组值
+
+沿用上面的商品信息类型。下面的比较先看商品编号，`2` 小于 `10`，所以结果是真。如果编号一样，才看备注。
+
+```sql
+SELECT ROW(2, NULL)::example_types.item_info
+     < ROW(10, '已发货')::example_types.item_info;
+
+SELECT id, note
+FROM (VALUES (10, '已发货'::text), (2, NULL), (2, '待发货')) AS items(id, note)
+ORDER BY ROW(id, note)::example_types.item_info;
+```
+
+升序时，编号 `2` 的两行都排在 `10` 前面。同一编号下，没填备注的行排在有备注的行后面。整个值是 `NULL` 时，比较结果仍是 `NULL`。没有指定类型、直接用两组 `ROW(...)` 作比较时，空字段按 SQL 的空值规则处理，结果可能不同。[验证范围](test-report.md#composite-comparison-20261210)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 
