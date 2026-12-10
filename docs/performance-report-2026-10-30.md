@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="oid-counter-receipt-cost-20261210"></a>
+## 2026-12-10 · 普通读写不再重写未变的编号文件
+
+PostgreSQL 18.6 分段预留对象编号并记入恢复日志。DuckDB 1.4.3 的目录对象从数据库管理器取进程内编号。SQLite 的自动递增记录的是各表的行号，不是这类对象编号。本库不改变编号格式，只在确认上一次保存的编号和文件都没变后，省去重复写入。[PostgreSQL 源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/access/transam/varsup.c#L558-L562) · [DuckDB 源码](https://raw.githubusercontent.com/duckdb/duckdb/v1.4.3/src/include/duckdb/main/database_manager.hpp#L89-L106) · [SQLite 行号说明](https://sqlite.org/autoinc.html)
+
+比较调试构建 `f3a3cd5d` 与本次改动。用客户端查询一张 16 行的表，并逐条插入、修改和删除单行。跟踪期间，上述四种操作和单独的 `BEGIN` 原先各打开编号文件并写一次，现在只查一次文件状态。已有事务中的查询和不读表的 `SELECT 1` 仍不写编号文件。建表分配了新编号，仍有真实写入，且核对了编号前进。这里统计的是系统调用，不是磁盘实际写入次数。
+
+另外在本机同一个逻辑 CPU 上进行未挂跟踪工具的对照。两轮倒换版本次序，各操作每轮每版先预热两次，再计时七次，共 112 次。表中为两轮客户端用时中位数，单位毫秒。
+
+| 操作 | 修改前两轮 | 修改后两轮 |
+| --- | ---: | ---: |
+| 查询一行 | 24.905 / 20.353 | 22.118 / 18.161 |
+| 插入一行 | 42.445 / 39.519 | 41.126 / 33.813 |
+| 修改一行 | 50.809 / 38.604 | 40.130 / 44.833 |
+| 删除一行 | 37.839 / 37.635 | 41.876 / 35.340 |
+
+查询和插入的两轮中位数均较低，修改和删除有升有降。这是小表调试构建的客户端测量，不能据此声称所有 SQL 都提速。[回滚和重启验证](test-report.md#oid-counter-receipt-20261210)
+
 <a id="reindex-publication-cost-20261210"></a>
 ## 2026-12-10 · 最后替换索引文件时，也减少其他表的等待
 

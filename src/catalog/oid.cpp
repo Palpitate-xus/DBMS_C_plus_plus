@@ -2,21 +2,36 @@
 #include "access/IndexFileUtil.h"
 #include "common/DbError.h"
 #include <algorithm>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <unordered_map>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace dbms {
 
 namespace {
+struct CounterReceipt {
+    uint64_t next;
+    struct stat generation;
+};
+
+struct CounterState {
+    uint64_t watermark = 0;
+    std::optional<CounterReceipt> saved;
+};
+
 // Physical DDL rollback can restore an older counter file, but active
 // backends still hold object identities allocated after that snapshot.
 // Preserve the allocation watermark independently of transactional files.
 struct OidWatermarkState {
     std::mutex mutex;
-    std::unordered_map<std::string, uint64_t> values;
+    std::unordered_map<std::string, CounterState> values;
 };
 
 OidWatermarkState& oidWatermarkState() {
@@ -37,7 +52,7 @@ std::string oidCounterKey(const std::string& path) {
 Oid rememberOidWatermark(const std::string& path, Oid next) {
     auto& state = oidWatermarkState();
     std::lock_guard<std::mutex> lock(state.mutex);
-    auto& watermark = state.values[oidCounterKey(path)];
+    auto& watermark = state.values[oidCounterKey(path)].watermark;
     watermark = std::max(watermark, static_cast<uint64_t>(next));
     return static_cast<Oid>(watermark);
 }
@@ -46,7 +61,7 @@ Oid reserveOidRange(const std::string& path, std::atomic<Oid>& next,
                     uint32_t count) {
     auto& state = oidWatermarkState();
     std::lock_guard<std::mutex> lock(state.mutex);
-    auto& watermark = state.values[oidCounterKey(path)];
+    auto& watermark = state.values[oidCounterKey(path)].watermark;
     const uint64_t start = std::max(watermark,
         static_cast<uint64_t>(next.load(std::memory_order_relaxed)));
     const uint64_t end = start + count;
@@ -56,6 +71,43 @@ Oid reserveOidRange(const std::string& path, std::atomic<Oid>& next,
     watermark = end;
     next.store(static_cast<Oid>(end), std::memory_order_relaxed);
     return static_cast<Oid>(start);
+}
+
+bool matchesReceipt(const std::optional<CounterReceipt>& saved, uint64_t next,
+                    const struct stat& current) {
+    if (!saved || saved->next != next || !S_ISREG(current.st_mode)) return false;
+    const auto& last = saved->generation;
+    return last.st_dev == current.st_dev && last.st_ino == current.st_ino &&
+        last.st_mode == current.st_mode && last.st_size == current.st_size &&
+        last.st_mtim.tv_sec == current.st_mtim.tv_sec &&
+        last.st_mtim.tv_nsec == current.st_mtim.tv_nsec &&
+        last.st_ctim.tv_sec == current.st_ctim.tv_sec &&
+        last.st_ctim.tv_nsec == current.st_ctim.tv_nsec;
+}
+
+bool writeCounter(const std::string& path, uint64_t next,
+                  std::optional<CounterReceipt>& saved) {
+    saved.reset();
+    const auto bytes = std::to_string(next) + '\n';
+    // Preserve the ordinary counter write and its durability policy. Take the
+    // receipt from the descriptor actually written, not from a later lookup
+    // of a name that a physical restore might have replaced.
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) return false;
+    size_t written = 0;
+    while (written != bytes.size()) {
+        const auto result = ::write(fd, bytes.data() + written, bytes.size() - written);
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0) break;
+        written += static_cast<size_t>(result);
+    }
+    struct stat generation {};
+    const bool captured = written == bytes.size() &&
+        ::fstat(fd, &generation) == 0 && S_ISREG(generation.st_mode) &&
+        generation.st_size == static_cast<off_t>(bytes.size());
+    if (::close(fd) != 0 || written != bytes.size()) return false;
+    if (captured) saved = CounterReceipt{next, generation};
+    return true;
 }
 } // namespace
 
@@ -128,10 +180,12 @@ bool OidGenerator::counterIsCurrent() const {
     std::lock_guard<std::mutex> watermarkLock(state.mutex);
     const auto found = state.values.find(oidCounterKey(persistPath_));
     const auto local = static_cast<uint64_t>(nextOid_.load(std::memory_order_relaxed));
-    const auto wanted = found == state.values.end() ? local : std::max(local, found->second);
+    const auto wanted = found == state.values.end() ? local : std::max(local, found->second.watermark);
     struct stat attributes {};
     if (::lstat(persistPath_.c_str(), &attributes) != 0 || !S_ISREG(attributes.st_mode))
         return false;
+    if (found != state.values.end() && matchesReceipt(found->second.saved, wanted, attributes))
+        return true;
     std::ifstream in(persistPath_);
     uint64_t persisted = 0;
     if (!(in >> persisted) || persisted != wanted) return false;
@@ -145,11 +199,13 @@ bool OidGenerator::persist(bool includeFreeList) {
     // another instance for this same file.
     auto& state = oidWatermarkState();
     std::lock_guard<std::mutex> watermarkLock(state.mutex);
-    auto& watermark = state.values[oidCounterKey(persistPath_)];
+    auto& counter = state.values[oidCounterKey(persistPath_)];
+    auto& watermark = counter.watermark;
     watermark = std::max(watermark,
         static_cast<uint64_t>(nextOid_.load(std::memory_order_relaxed)));
     nextOid_.store(static_cast<Oid>(watermark), std::memory_order_relaxed);
     if (includeFreeList) {
+        counter.saved.reset();
         // The column undo journal protects the reusable IDs. The counter
         // keeps its high-water mark across rollback and is replaced atomically.
         const auto publish = [](const std::string& path, const std::string& bytes) {
@@ -168,11 +224,13 @@ bool OidGenerator::persist(bool includeFreeList) {
         return publish(persistPath_, std::to_string(watermark) + '\n') &&
                publish(freeListPath_, freeIds);
     }
-    std::ofstream out(persistPath_);
-    if (!out) return false;
-    out << nextOid_.load(std::memory_order_relaxed) << "\n";
-    out.flush();
-    return out.good();
+    if (counter.saved && counter.saved->next == watermark) {
+        struct stat current {};
+        if (::lstat(persistPath_.c_str(), &current) == 0 &&
+            matchesReceipt(counter.saved, watermark, current))
+            return true;
+    }
+    return writeCounter(persistPath_, watermark, counter.saved);
 }
 
 void OidGenerator::setNext(Oid next) {
