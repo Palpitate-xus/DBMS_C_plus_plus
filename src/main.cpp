@@ -18158,7 +18158,6 @@ static bool handleAlterType(const string& sql, Session& s) {
         return handleAlterCompatObject(sql, s);
     }
 
-    const auto originalType=ct;
     std::string renamedAttribute, newAttributeName;
     const auto attributeName = [](const string& spelling) {
         auto tokens = dbms::SQLParser::tokenize(spelling);
@@ -18170,8 +18169,13 @@ static bool handleAlterType(const string& sql, Session& s) {
         return name.name;
     };
     dbms::DdlTransaction txn(s);
-    if(!txn.enableSnapshotRollback() || !txn.begin())
+    if(!txn.enableSnapshotRollback() || !txn.begin(dbms::DdlTransaction::SnapshotTiming::BeforeChange))
         throw dbms::DbError("58030","could not begin composite alteration");
+    auto lockedType = g_engine.getCompositeType(s.currentDB, typeName);
+    if (lockedType.name.empty() || lockedType.schema != ct.schema || lockedType.localName != ct.localName)
+        throw dbms::DbError("42704", "type is no longer available: " + spelling);
+    ct = std::move(lockedType);
+    const auto originalType=ct;
     string message;
     if (startsWithKeyword(action, "rename to")) {
         string remaining=trim(action.substr(9));
@@ -18194,8 +18198,7 @@ static bool handleAlterType(const string& sql, Session& s) {
         string attrName = attributeName(parts.front());
         for (const auto& f : ct.fields) {
             if (f.first == attrName) {
-                cout << "Attribute " << attrName << " already exists" << endl;
-                return true;
+                throw dbms::DbError("42701", "composite attribute already exists: " + attrName);
             }
         }
         size_t attrPos = fieldDef.find(parts.front());
@@ -18224,13 +18227,12 @@ static bool handleAlterType(const string& sql, Session& s) {
                 cout << "Attribute " << attrName << " not found, skipping" << endl;
                 return false;
             }
-            cout << "Attribute " << attrName << " not found" << endl;
-            return true;
+            throw dbms::DbError("42703", "composite attribute does not exist: " + attrName);
         }
         ct.fields.erase(it);
-        if (ct.fields.empty()) {
-            cout << "Composite type must keep at least one attribute" << endl;
-            return true;
+        if (ct.fields.empty() && ct.schema.empty()) {
+            ct.schema = "public"; // the earlier owner check admitted only unambiguous dot-free V1 names
+            ct.localName = typeName;
         }
         message = "Type " + typeName + " attribute " + attrName + " dropped";
     } else if (startsWithKeyword(action, "rename attribute")) {
@@ -18241,22 +18243,20 @@ static bool handleAlterType(const string& sql, Session& s) {
             return true;
         }
         string attrName = attributeName(trim(clause.substr(0, toPos)));
-        string newAttrName = attributeName(trim(clause.substr(toPos + 2)));
+        string newAttrName = attributeName(stripTrailingDropBehavior(trim(clause.substr(toPos + 2))));
         if (attrName.empty() || newAttrName.empty()) {
             cout << "SQL syntax error: ALTER TYPE name RENAME ATTRIBUTE attr TO newattr" << endl;
             return true;
         }
         for (const auto& f : ct.fields) {
             if (f.first == newAttrName) {
-                cout << "Attribute " << newAttrName << " already exists" << endl;
-                return true;
+                throw dbms::DbError("42701", "composite attribute already exists: " + newAttrName);
             }
         }
         auto it = std::find_if(ct.fields.begin(), ct.fields.end(),
                                [&](const auto& f) { return f.first == attrName; });
         if (it == ct.fields.end()) {
-            cout << "Attribute " << attrName << " not found" << endl;
-            return true;
+            throw dbms::DbError("42703", "composite attribute does not exist: " + attrName);
         }
         it->first = newAttrName;
         renamedAttribute = attrName;
@@ -18268,8 +18268,12 @@ static bool handleAlterType(const string& sql, Session& s) {
         if (typePos == string::npos) {
             return handleAlterCompatObject(sql, s);
         }
-        string attrName = attributeName(trim(clause.substr(0, typePos)));
-        string newType = trim(clause.substr(typePos + 4));
+        auto attributeClause = trim(clause.substr(0, typePos));
+        const auto attrSpelling = takeTypeName(attributeClause);
+        if (!attributeClause.empty() && toLowerSql(attributeClause) != "set data")
+            throw dbms::DbError("42601", "expected SET DATA TYPE or TYPE in composite alteration");
+        string attrName = attributeName(attrSpelling);
+        string newType = stripTrailingDropBehavior(trim(clause.substr(typePos + 4)));
         if (attrName.empty() || newType.empty()) {
             cout << "SQL syntax error: ALTER TYPE name ALTER ATTRIBUTE attr TYPE type" << endl;
             return true;
@@ -18277,8 +18281,7 @@ static bool handleAlterType(const string& sql, Session& s) {
         auto it = std::find_if(ct.fields.begin(), ct.fields.end(),
                                [&](const auto& f) { return f.first == attrName; });
         if (it == ct.fields.end()) {
-            cout << "Attribute " << attrName << " not found" << endl;
-            return true;
+            throw dbms::DbError("42703", "composite attribute does not exist: " + attrName);
         }
         it->second = newType;
         message = "Type " + typeName + " attribute " + attrName + " type changed";
@@ -18286,21 +18289,14 @@ static bool handleAlterType(const string& sql, Session& s) {
         return handleAlterCompatObject(sql, s);
     }
 
-    txn.markSnapshotDirty();
-    auto res = g_engine.alterCompositeType(s.currentDB, typeName, ct);
-    if (res == DBStatus::TABLE_ALREADY_EXISTS) {
-        cout << "Type " << ct.name << " already exists" << endl;
-        return true;
-    }
-    if (res == DBStatus::TABLE_NOT_FOUND) {
-        cout << "Type " << typeName << " not exist" << endl;
-        return true;
-    }
-    if (res != DBStatus::OK) {
-        cout << "Alter type failed (SQLSTATE " << dbms::sqlstateForDBStatus(res) << ")" << endl;
-        return true;
-    }
-    dbms::updateCompositeTypeCatalog(g_engine, s, ct, &originalType, renamedAttribute, newAttributeName);
+    dbms::updateCompositeTypeCatalog(g_engine, s, ct, &originalType, renamedAttribute, newAttributeName, &txn, [&] {
+        if (!txn.prepareSnapshot())
+            throw dbms::DbError("58030", "could not capture the composite alteration preimage");
+        txn.markSnapshotDirty();
+        const auto status = g_engine.alterCompositeType(s.currentDB, typeName, ct);
+        if (status != DBStatus::OK)
+            throw dbms::DbError(dbms::sqlstateForDBStatus(status), "could not change the composite definition");
+    });
     txn.recordUpdate(dbms::DdlObjectKind::Type,typeName);
     if(!txn.commit())return true;
     cout << message << endl;

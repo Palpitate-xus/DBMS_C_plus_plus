@@ -3856,6 +3856,18 @@ SELECT id, (info).item_id, (info).note FROM saved_items WHERE id >= 4 ORDER BY i
 
 第一条查询返回 `(7,"待发货,已核对")`。写入的两行分别是编号 `8`、空备注，以及编号 `9`、未填备注。含逗号的备注用双引号围起来。字段长度或类型不对会报错，例如整数不能填成 `abc`。还没写成文本时，直接用 `ROW(...)` 通常更容易读。[测试范围](test-report.md#named-record-input-20261210)
 
+<a id="rename-composite-attribute"></a>
+### 给已存数据的字段改名
+
+沿用前面的商品表。把 `item_id` 改名为 `product_id` 后，可以用新名字查到原来的编号。列里的内容没有改变。
+
+```sql
+ALTER TYPE saved_item_info RENAME ATTRIBUTE item_id TO product_id;
+SELECT id, (info).product_id FROM saved_items WHERE id = 1;
+```
+
+目前已被表使用的类型可以改字段名，但还不能直接增删字段或改变字段类型。没有存入表的类型可以调整字段，也可以用 `CREATE TYPE placeholder AS ()` 建立没有字段的类型。`'()'::placeholder` 是一个存在但没有字段的值，不等于 `NULL`。[测试范围](test-report.md#composite-layout-ddl-20261210)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 

@@ -4,6 +4,36 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="composite-layout-ddl-cost-20261210"></a>
+## 2026-12-10 · 先检查能否改字段类型，再准备回滚
+
+PostgreSQL 查目录中引用该类型的对象，并沿数组、域和嵌套类型继续查表列。DuckDB 用 `ALTER TABLE` 修改结构列，必要时通过 `USING` 表达式转换已有数据。SQLite 把表结构保存在 SQL 文本中，改动后重新解析确认仍然有效。本库在同一数据库锁下检查实际类型和列，拒绝修改时不先复制数据文件。[PostgreSQL 的依赖查找](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/tablecmds.c#L6534-L6685) · [DuckDB 修改结构列](https://duckdb.org/docs/1.4/sql/statements/alter_table#handling-structs) · [SQLite 的结构变更](https://www.sqlite.org/lang_altertable.html#alter_table_drop_column)
+
+旧版与新版分别准备 0 行和 512 行的同结构表。每 32 行批量写入，`k` 从 1 开始，`info.n` 等于 `k`，备注是连续 240 个 `s`。下面第一条 `ALTER` 在两个版本都返回 `0A000`，这是拒绝操作的耗时。另一组在没有引用的独立类型上来回改字段名，作为成功操作的对照。
+
+```sql
+CREATE TYPE perf_rec AS (n integer, note text);
+CREATE TYPE perf_unbound AS (a integer);
+CREATE TABLE perf_rows (k int PRIMARY KEY, info perf_rec);
+
+ALTER TYPE perf_rec ALTER ATTRIBUTE n TYPE bigint;
+ALTER TYPE perf_unbound RENAME ATTRIBUTE a TO b;
+ALTER TYPE perf_unbound RENAME ATTRIBUTE b TO a;
+```
+
+两版同为 C++17 `-O0`。旧版 SHA-256 为 `27b1318a44aca258b049a27190c84820c75fb64ec8a1400508e151630171f4db`。服务端和客户端固定在同一个逻辑 CPU，每次轮换起始测试项，第二轮反转两种操作的先后。每项每轮预热三次、计时七次，一共 112 次计时。拒绝后逐次核对错误码、类型编号、字段类型和全部表数据，成功操作核对实际字段名。检查不计入耗时。[新版构建与功能测试](test-report.md#composite-layout-ddl-20261210)
+
+| 表行数 | 轮次 | 拒绝改类型中位耗时，旧 → 新 | 成功改名中位耗时，旧 → 新 |
+| ---: | ---: | ---: | ---: |
+| 0 | 1 | 510.44 → 47.30 ms | 161.75 → 174.91 ms |
+| 0 | 2 | 902.90 → 114.41 ms | 298.70 → 276.33 ms |
+| 512 | 1 | 1500.55 → 65.56 ms | 535.26 → 612.60 ms |
+| 512 | 2 | 1601.13 → 77.87 ms | 567.24 → 545.87 ms |
+
+这四组里，被拒绝的改类型耗时下降 87%–96%。成功改名的对照有升有降，不能据此说成功操作变快。这些数字来自单机调试构建，受文件系统和机器负载影响，不代表查询或写入的速度。
+
+另外跟踪只含一行的拒绝操作。与事务备份路径相关的文件调用，旧版有 585 条，新版为零。这个跟踪单独运行，不计入计时。成功的改名仍保留用于回滚的保护。
+
 <a id="named-record-input-cost-20261210"></a>
 ## 2026-12-10 · 从固定文本或表中的文本读入一组值
 

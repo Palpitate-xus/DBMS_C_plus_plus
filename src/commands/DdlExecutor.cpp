@@ -78,6 +78,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 extern dbms::StorageEngine g_engine;
 
@@ -2838,6 +2839,7 @@ struct ViewRenamePlan {
     std::string definition;
     std::string query;
     bool changed = false;
+    bool materialized = false;
     ViewRelationDependencies dependencies;
     std::vector<ViewSourceBinding> references;
     std::map<size_t, std::set<std::string>> joinKeys;
@@ -2859,6 +2861,10 @@ static void publishDependentViewRenames(
     CatalogManager& catalog, const std::string& database,
     const std::vector<ViewRenamePlan>& plans, DdlTransaction& transaction,
     StorageEngine& engine = g_engine);
+static std::vector<ViewRenamePlan> planCompositeFieldViewRenames(
+    StorageEngine& engine, CatalogManager& catalog, const std::string& database,
+    const CatalogManager::MetadataSnapshot& metadata, Oid recordType, size_t ordinal,
+    const std::string& oldName, const std::string& newName);
 
 // Resolve a generation declaration in the normal type namespace, including
 // quoted and schema-qualified names. A missing type has no identity yet.
@@ -11721,11 +11727,58 @@ bool hasCompositeDependents(const CatalogManager::MetadataSnapshot& metadata,
     }));
 }
 
+// Walk reverse type containment by catalog identity. An unused enclosing
+// composite/array/domain isn't itself a stored value. A physical column in
+// the closure is, even when its table currently has no rows.
+void requireSafeCompositeLayoutChange(const CatalogManager::MetadataSnapshot& metadata,
+                                      const PgTypeRow& type) {
+    std::unordered_map<Oid, std::vector<Oid>> enclosing;
+    std::unordered_map<Oid, const PgClassRow*> relations;
+    std::unordered_map<Oid, std::vector<const PgAttributeRow*>> consumers;
+    for (const auto& relation : metadata.relations) relations.emplace(relation.oid, &relation);
+    for (const auto& step : metadata.types) {
+        if (step.typbasetype) enclosing[step.typbasetype].push_back(step.oid);
+        if (step.typcategory == 'A' && step.typelem) enclosing[step.typelem].push_back(step.oid);
+    }
+    for (const auto& attribute : metadata.attributes) {
+        if (attribute.attnum <= 0 || attribute.attisdropped || !attribute.atttypid) continue;
+        consumers[attribute.atttypid].push_back(&attribute);
+    }
+    std::unordered_set<Oid> seen;
+    std::vector<Oid> pending{type.oid};
+    if (type.typarray) pending.push_back(type.typarray);
+    while (!pending.empty()) {
+        const auto oid = pending.back(); pending.pop_back();
+        if (!seen.insert(oid).second) continue;
+        if (const auto more = enclosing.find(oid); more != enclosing.end())
+            pending.insert(pending.end(), more->second.begin(), more->second.end());
+        if (const auto found = consumers.find(oid); found != consumers.end()) {
+            for (const auto* column : found->second) {
+                const auto owner = relations.find(column->attrelid);
+                if (owner == relations.end()) throw DbError("XX001", "composite field owner is missing");
+                const auto& relation = *owner->second;
+                if (relation.relkind == 'c') {
+                    if (relation.reltype) pending.push_back(relation.reltype);
+                    continue;
+                }
+                // Ordinary tables (including TEMP), materialized views,
+                // partitions and persisted index keys rely on this layout.
+                // A logical view's SQL text can also construct the old shape.
+                if (relation.relkind == 'r' || relation.relkind == 'p' || relation.relkind == 'm' ||
+                    relation.relkind == 'i' || relation.relkind == 'I' || relation.relkind == 'v')
+                    throw DbError("0A000", "cannot alter type \"" + type.typname + "\" because column \"" +
+                                  relation.relname + "." + column->attname + "\" uses it");
+            }
+        }
+    }
+}
+
 } // namespace
 
 void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
     const StorageEngine::CompositeType& current, const StorageEngine::CompositeType* previous,
-    const std::string& renamedAttribute, const std::string& newAttributeName) {
+    const std::string& renamedAttribute, const std::string& newAttributeName,
+    DdlTransaction* alteration, const std::function<void()>& beforePublish) {
     auto& catalog = engine.catalogService().get(session.currentDB);
     const auto [schema, name] = compositeOwner(current);
     const auto [oldSchema, oldName] = previous ? compositeOwner(*previous) : compositeOwner(current);
@@ -11748,8 +11801,10 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
         throw DbError("42710", "composite type name conflicts with a catalog object");
 
     const auto metadata = catalog.metadataSnapshot(false);
-    if (oldType && hasCompositeDependents(metadata, *oldType, name != oldName))
-        throw DbError("0A000", "cannot yet alter a composite type with stored dependents");
+    if (previous && !oldType && !previous->schema.empty())
+        throw DbError("XX001", "composite type has no catalog identity");
+    if (oldType && name != oldName && hasCompositeDependents(metadata, *oldType, true))
+        throw DbError("0A000", "cannot yet rename a composite type with stored dependents");
     std::vector<PgAttributeRow> attributes;
     if (oldRelation) {
         for (const auto& attribute : metadata.attributes)
@@ -11760,6 +11815,19 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
         });
     }
     const auto attributeCount = attributes.size();
+    std::vector<ViewRenamePlan> viewRenames;
+    if (oldType && !renamedAttribute.empty()) {
+        size_t ordinal = 0;
+        const auto found = std::find_if(attributes.begin(), attributes.end(), [&](const auto& field) {
+            if (field.attisdropped) return false;
+            if (field.attname == renamedAttribute) return true;
+            ++ordinal;
+            return false;
+        });
+        if (found == attributes.end()) throw DbError("XX001", "renamed composite attribute is missing");
+        viewRenames = planCompositeFieldViewRenames(engine, catalog, session.currentDB, metadata,
+                                                     oldType->oid, ordinal, renamedAttribute, newAttributeName);
+    }
     std::set<std::string> names;
     std::set<int16_t> retained;
     for (const auto& [field, spelling] : current.fields) {
@@ -11828,6 +11896,10 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
         attr.attname = "........pg.dropped." + std::to_string(attr.attnum) + "........";
     }
 
+    if (oldType && name == oldName && renamedAttribute.empty())
+        requireSafeCompositeLayoutChange(metadata, *oldType);
+    if (beforePublish) beforePublish();
+
     PgClassRow relation = oldRelation.value_or(PgClassRow{});
     PgTypeRow type = oldType.value_or(PgTypeRow{});
     PgTypeRow array = oldArray.value_or(PgTypeRow{});
@@ -11854,10 +11926,10 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
     }
     array.typcategory = 'A'; array.typelem = type.oid; array.typalign = 'd'; array.typstorage = 'x';
     array.typinput = 750; array.typoutput = 751; array.typreceive = 2400; array.typsend = 2401;
-    if (oldType) {
+    if (oldType && name != oldName) {
         if (!catalog.updateClass(relation.oid, relation) || !catalog.updateType(type.oid, type) ||
             !catalog.updateType(array.oid, array)) throw DbError("58030", "could not update composite catalog identity");
-    } else {
+    } else if (!oldType) {
         catalog.createClass(relation);
         catalog.createType(type);
         catalog.createType(array);
@@ -11867,6 +11939,10 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
     for (auto& attr : attributes) attr.attrelid = relation.oid;
     if (!catalog.replaceAttributes(relation.oid, attributes) || !catalog.persistAll())
         throw DbError("58030", "could not save composite field catalog");
+    if (!viewRenames.empty()) {
+        if (!alteration) throw DbError("XX000", "composite field rename has no DDL owner");
+        publishDependentViewRenames(catalog, session.currentDB, viewRenames, *alteration, engine);
+    }
 }
 
 bool DdlExecutor::executeCreateType(const CreateObjectStmt* stmt, Session& s) {
@@ -12049,7 +12125,7 @@ bool DdlExecutor::executeCreateType(const CreateObjectStmt* stmt, Session& s) {
     ct.name = typeName;
     ct.schema = typeSchema;
     ct.localName = stmt->objectName;
-    if (!declaration || declaration->fields.empty()) {
+    if (!declaration) {
         std::cout << "CREATE TYPE requires field list" << std::endl;
         return true;
     }
@@ -12335,7 +12411,8 @@ static ViewRelationDependencies boundViewRelationDependencies(
     const CatalogManager& catalog, const std::string& database, const PreparedQuery& prepared,
     const std::function<void(const ColumnRefExpr&)>& onColumn = {},
     StorageEngine& engine = g_engine,
-    const std::function<void(const FunctionCallExpr&)>& onCall = {}) {
+    const std::function<void(const FunctionCallExpr&)>& onCall = {},
+    const std::function<void(const BinaryOpExpr&)>& onField = {}) {
     ViewRelationDependencies dependencies;
     std::map<size_t, const PreparedQuery::SourceRange*> sources;
     std::map<size_t, std::vector<PgAttributeRow>> attributes;
@@ -12416,6 +12493,9 @@ static ViewRelationDependencies boundViewRelationDependencies(
                 }
             } else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(&node)) {
                 if (onCall) onCall(*call);
+            } else if (onField) {
+                if (const auto* field = dynamic_cast<const BinaryOpExpr*>(&node); field && field->compositeField)
+                    onField(*field);
             }
         });
     };
@@ -12756,7 +12836,8 @@ static ViewRelationDependencies inspectViewBindings(
     const PreparedQuery& query, std::vector<ViewSourceBinding>& references,
     const std::function<void(const ColumnRefExpr&)>& onColumn = {},
     StorageEngine& engine = g_engine,
-    const std::function<void(const FunctionCallExpr&)>& onCall = {}) {
+    const std::function<void(const FunctionCallExpr&)>& onCall = {},
+    const std::function<void(const BinaryOpExpr&)>& onField = {}) {
     std::vector<std::pair<ViewEditSpan, ViewSourceBinding>> ordered;
     std::optional<CatalogManager::MetadataSnapshot> sequenceMetadata;
     if (mayReferenceSequence(query.source)) sequenceMetadata = catalog.metadataSnapshot(false);
@@ -12776,7 +12857,7 @@ static ViewRelationDependencies inspectViewBindings(
                 if (reference) sequenceDependencies.insert(reference->oid);
             }
             if (onCall) onCall(call);
-        });
+        }, onField);
     for (const auto oid : sequenceDependencies) dependencies.emplace(oid, 0);
     for (const auto& [_, fields] : query.projectionBindings) {
         for (const auto& field : fields) {
@@ -13213,6 +13294,124 @@ static std::vector<ViewRenamePlan> planDependentViewRenames(
     return plans;
 }
 
+static std::vector<ViewRenamePlan> planCompositeFieldViewRenames(
+    StorageEngine& engine, CatalogManager& catalog, const std::string& database,
+    const CatalogManager::MetadataSnapshot& metadata, Oid recordType, size_t ordinal,
+    const std::string& oldName, const std::string& newName) {
+    using Name = CatalogManager::QualifiedName;
+    std::vector<ViewRenamePlan> plans;
+    const auto isOldField = [&](const std::string& token) {
+        Name field;
+        return CatalogManager::parseQualifiedName(token, field, true) && field.schema.empty() && field.name == oldName;
+    };
+    for (const auto& view : metadata.relations) {
+        if ((view.relkind != 'v' && view.relkind != 'm') || view.relnamespace == 11) continue;
+        ViewRenamePlan plan;
+        plan.oid = view.oid;
+        plan.materialized = view.relkind == 'm';
+        std::string stored;
+        if (plan.materialized) {
+            const auto space = catalog.getNamespace(view.relnamespace);
+            const auto resolved = space ? engine.resolveMaterializedView(database, space->nspname, view.relname) : std::nullopt;
+            if (!resolved) throw DbError("XX001", "materialized view definition is missing");
+            plan.name = resolved->storageName;
+            stored = engine.getMaterializedViewSQL(database, plan.name);
+        } else {
+            std::string error;
+            if (!catalogViewStorageName(catalog, view, plan.name, error)) throw DbError("XX001", error);
+            stored = engine.getViewSQL(database, plan.name);
+        }
+        plan.query = viewDefinitionQuery(stored);
+        if (plan.query.empty()) throw DbError("XX001", "view definition is missing");
+        const auto tokens = SQLParser::tokenize(plan.query);
+        bool candidate = false;
+        for (size_t i = 1; i < tokens.size(); ++i)
+            if (tokens[i-1] == "." && (tokens[i] == "*" || isOldField(tokens[i]))) { candidate = true; break; }
+        if (!candidate) continue;
+
+        const auto prepared = engine.prepareBoundQuery(database, plan.query, {}, true);
+        std::map<ViewEditSpan, std::string> edits;
+        std::set<ViewEditSpan> stars;
+        std::set<const Expr*> changed;
+        plan.dependencies = inspectViewBindings(catalog, database, prepared, plan.references, {}, engine, {},
+            [&](const BinaryOpExpr& field) {
+                const auto& binding = *field.compositeField;
+                if (binding.recordOid != recordType || binding.ordinal != ordinal) return;
+                const auto* token = field.right.get();
+                if (token && token->sourceBegin == std::string::npos) {
+                    stars.emplace(field.sourceBegin, field.sourceEnd);
+                    return;
+                }
+                if (!token || token->sourceBegin >= token->sourceEnd || token->sourceEnd > plan.query.size() ||
+                    !isOldField(plan.query.substr(token->sourceBegin, token->sourceEnd - token->sourceBegin)))
+                    throw DbError("0A000", "cannot rename a composite field expanded by a stored view");
+                edits.emplace(ViewEditSpan{token->sourceBegin, token->sourceEnd}, SQLParser::quoteIdentifier(newName));
+                changed.insert(&field);
+            });
+        if (edits.empty() && stars.empty()) continue;
+        for (const auto& edge : catalog.findDepends(PgClassOid_Class, plan.oid))
+            if (edge.refclassid == PgClassOid_Class && !plan.dependencies.count({edge.refobjid, edge.refobjsubid}))
+                throw DbError("0A000", "view source no longer matches its recorded dependency");
+        std::map<ViewEditSpan, std::string> starFields;
+        for (const auto& statement : prepared.statementOutputs) {
+            const auto* select = dynamic_cast<const SelectStmt*>(statement.first);
+            if (!select) continue;
+            for (const auto& target : select->selectList) {
+                const auto* expanded = dynamic_cast<const BinaryOpExpr*>(target.expr.get());
+                if (expanded && expanded->compositeField && expanded->right &&
+                    expanded->right->sourceBegin == std::string::npos) {
+                    const ViewEditSpan span{expanded->sourceBegin, expanded->sourceEnd};
+                    if (stars.count(span)) {
+                        if (span.first >= span.second || span.second > plan.query.size() || target.alias.empty())
+                            throw DbError("0A000", "expanded view field has no source position");
+                        auto raw = plan.query.substr(span.first, span.second - span.first);
+                        const auto protectedBytes = sqlProtectedBytes(raw);
+                        size_t dot = raw.rfind('.');
+                        while (dot != std::string::npos && protectedBytes[dot]) {
+                            if (dot == 0) { dot = std::string::npos; break; }
+                            dot = raw.rfind('.', dot - 1);
+                        }
+                        const auto star = dot == std::string::npos ? dot : skipLeadingSqlTrivia(raw, dot + 1);
+                        if (star == std::string::npos || star + 1 != raw.size() || raw[star] != '*')
+                            throw DbError("0A000", "expanded view field does not match its source");
+                        auto& replacement = starFields[span];
+                        if (!replacement.empty()) replacement += ", ";
+                        const auto replaceName = expanded->compositeField->ordinal == ordinal &&
+                            expanded->compositeField->recordOid == recordType;
+                        const auto field = replaceName ? SQLParser::quoteIdentifier(newName) : target.alias;
+                        replacement += raw.substr(0, dot + 1) + field + " AS " + target.alias;
+                    }
+                }
+                if (!target.alias.empty() || !changed.count(target.expr.get())) continue;
+                if (target.sourceExpressionEnd > plan.query.size())
+                    throw DbError("0A000", "view field target has no source position");
+                edits.emplace(ViewEditSpan{target.sourceExpressionEnd, target.sourceExpressionEnd},
+                              " AS " + SQLParser::quoteIdentifier(oldName));
+            }
+        }
+        for (const auto& span : stars) {
+            const auto found = starFields.find(span);
+            if (found == starFields.end())
+                throw DbError("0A000", "cannot rename a composite field expanded outside a view projection");
+            edits.emplace(span, std::move(found->second));
+        }
+        plan.output = prepared.output;
+        plan.joinKeys = viewJoinKeys(prepared);
+        const auto suffix = stored.substr(plan.query.size());
+        size_t previous = plan.query.size();
+        for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
+            const auto [begin, end] = it->first;
+            if (end > previous) throw DbError("0A000", "view field reference positions overlap");
+            plan.query.replace(begin, end - begin, it->second);
+            previous = begin;
+        }
+        plan.changed = true;
+        plan.definition = plan.query + suffix;
+        plans.push_back(std::move(plan));
+    }
+    return plans;
+}
+
 static void publishDependentViewRenames(
     CatalogManager& catalog, const std::string& database,
     const std::vector<ViewRenamePlan>& plans, DdlTransaction& transaction,
@@ -13222,10 +13421,11 @@ static void publishDependentViewRenames(
     bool updatedDependencies = false;
     for (const auto& plan : plans) {
         if (!plan.changed) continue;
-        if (!engine.viewExists(database, plan.name) ||
-            !index_file::writeAtomically(engine.viewPath(database, plan.name), plan.definition))
+        const bool exists = plan.materialized ? engine.isMaterializedView(database, plan.name) : engine.viewExists(database, plan.name);
+        const auto path = plan.materialized ? engine.viewsDir(database) / (plan.name + ".mview") : engine.viewPath(database, plan.name);
+        if (!exists || !index_file::writeAtomically(path, plan.definition))
             throw DbError("58030", "could not save the dependent view definition");
-        transaction.recordUpdate(DdlObjectKind::View, plan.name);
+        transaction.recordUpdate(plan.materialized ? DdlObjectKind::MaterializedView : DdlObjectKind::View, plan.name);
     }
     for (const auto& plan : plans) {
         const auto updated = engine.prepareBoundQuery(database, plan.query, {}, true);

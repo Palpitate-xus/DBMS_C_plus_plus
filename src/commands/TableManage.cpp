@@ -68718,7 +68718,7 @@ static std::filesystem::path compositeTypePath(const std::string& dbname) {
 
 static bool validCompositeTypeDefinition(
     const StorageEngine::CompositeType& type) {
-    if (!validMetadataObjectName(type.name) || type.fields.empty() ||
+    if (!validMetadataObjectName(type.name) || (type.fields.empty() && type.schema.empty()) ||
         type.fields.size() > MAX_COMPOSITE_FIELDS) {
         return false;
     }
@@ -68778,6 +68778,11 @@ static DBStatus loadCompositeTypes(
         if (!header(type.name) || (version2 &&
             (!header(type.schema) || !header(type.localName))))
             return DBStatus::CORRUPTED_DATA;
+        // Empty named types use an explicit end marker. A truncated field
+        // record must not be reinterpreted as a deliberate zero-field type.
+        const bool emptyFields = version2 && line.compare(position, std::string::npos, "~") == 0;
+        if (emptyFields) position = line.size();
+        else if (position == line.size()) return DBStatus::CORRUPTED_DATA;
         while (position < line.size()) {
             const size_t nextSeparator = line.find('|', position);
             const std::string field = nextSeparator == std::string::npos
@@ -68819,6 +68824,7 @@ static std::string serializeCompositeTypes(
             serialized << COMPOSITE_METADATA_V2_PREFIX << domainHex(type.name)
                        << '|' << domainHex(type.schema) << '|' << domainHex(type.localName);
         else serialized << type.name;
+        if (version2 && type.fields.empty()) serialized << "|~";
         for (const auto& field : type.fields) {
             serialized << '|' << (version2 ? domainHex(field.first) : field.first)
                        << ':' << (version2 ? domainHex(field.second) : field.second);

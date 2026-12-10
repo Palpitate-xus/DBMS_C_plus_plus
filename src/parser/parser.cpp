@@ -2935,7 +2935,9 @@ static ExprPtr parsePostfixExpr(const std::vector<std::string>& tokens, size_t& 
             ++pos;
             if (pos >= tokens.size() || (tokens[pos] != "*" && !identifierToken(tokens[pos]))) return nullptr;
             auto name = std::make_unique<LiteralExpr>();
+            const auto fieldToken = pos;
             name->value = tokens[pos++]; // identifier grammar, not a value expression
+            markSource(name.get(), tokens, fieldToken, pos);
             const bool star = name->value == "*";
             auto field = std::make_unique<BinaryOpExpr>();
             field->op = ".";
