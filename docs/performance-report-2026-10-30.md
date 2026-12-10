@@ -4,6 +4,37 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="composite-attribute-batch-cost-20261210"></a>
+## 2026-12-10 · 一次修改多个字段的耗时
+
+PostgreSQL 把同一条命令里的字段操作分组，先删除、再改类型、最后添加。DuckDB 在表上修改结构列，SQLite 的记录格式允许读取比当前定义更短的旧行。本次只合并本库未被表使用的字段修改，不改变已存记录的格式。[PostgreSQL 的处理顺序](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/tablecmds.c#L141-L151) · [DuckDB 结构列](https://duckdb.org/docs/1.4/sql/statements/alter_table#handling-structs) · [SQLite 记录格式](https://www.sqlite.org/fileformat2.html#record_format)
+
+每次从 `CREATE TYPE perf_attribute_pair AS (a int, b int)` 开始。分开执行时，以下三条语句放在同一个客户端请求中。合并版也只发送一个请求。两者都已开启同样的事务，计时从发出请求到服务器返回进入就绪状态，不包含开事务、读取校验结果和回滚。每次验证修改后的字段编号、字段类型和实际值，再回滚并检查原定义。
+
+```sql
+ALTER TYPE perf_attribute_pair DROP ATTRIBUTE a;
+ALTER TYPE perf_attribute_pair ALTER ATTRIBUTE b TYPE bigint;
+ALTER TYPE perf_attribute_pair ADD ATTRIBUTE c text;
+
+ALTER TYPE perf_attribute_pair
+    DROP ATTRIBUTE a, ALTER ATTRIBUTE b TYPE bigint, ADD ATTRIBUTE c text;
+```
+
+两版均为 C++17 `-O0`，服务端和客户端固定在同一个逻辑 CPU。另建一张与该类型无关的表 `perf_unrelated (id int PRIMARY KEY, note text)`，分别留下 0 或 512 行，用来观察其他表的数据量对回滚备份的影响。每 32 行写入一批，`id` 从 1 递增，`note` 是 240 个 `s`。三种方式轮换起始顺序，第二轮反向，每项每轮预热三次、计时七次。合并版的对照还包括新版发出同样的三条分开语句。旧版程序 SHA-256 为 `6013930ff00bbd1c6cacd6c6f08df7ebc9bb3cbcea60fde5f6b2415591cda7b2`。[新版构建与正确性测试](test-report.md#composite-attribute-batch-20261210)
+
+84 次计时得到以下中位耗时。
+
+| 无关表行数 | 轮次 | 旧版分开 | 新版分开 | 新版合并 |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 1 | 749.14 ms | 717.51 ms | 247.30 ms |
+| 0 | 2 | 767.76 ms | 747.43 ms | 285.51 ms |
+| 512 | 1 | 1289.94 ms | 1341.47 ms | 403.33 ms |
+| 512 | 2 | 1056.21 ms | 1066.90 ms | 368.76 ms |
+
+在同一个新版里，合并比发三条分开语句省约 62%–70% 的时间。分开语句在新旧版之间有升有降，未证明单条语句本身变快。结果只适用于这个单机调试测试，不能推断查询或写入的速度。
+
+另用文件系统跟踪核对回滚备份。两版分开执行时都准备 1 份事务备份和 2 份额外的语句备份。新版合并执行仍准备 1 份事务备份，但不再准备这 2 份额外备份。这次跟踪不计入耗时。
+
 <a id="composite-layout-ddl-cost-20261210"></a>
 ## 2026-12-10 · 先检查能否改字段类型，再准备回滚
 

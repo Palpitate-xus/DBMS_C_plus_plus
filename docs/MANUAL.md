@@ -3868,6 +3868,22 @@ SELECT id, (info).product_id FROM saved_items WHERE id = 1;
 
 目前已被表使用的类型可以改字段名，但还不能直接增删字段或改变字段类型。没有存入表的类型可以调整字段，也可以用 `CREATE TYPE placeholder AS ()` 建立没有字段的类型。`'()'::placeholder` 是一个存在但没有字段的值，不等于 `NULL`。[测试范围](test-report.md#composite-layout-ddl-20261210)
 
+<a id="batch-composite-attributes"></a>
+### 一次添加、删除和修改字段
+
+这个类型还没有被表使用。可以在一条命令里添加金额，删掉旧备注，并把编号改成大整数。
+
+```sql
+CREATE TYPE order_note_draft AS (code integer, note text);
+ALTER TYPE order_note_draft
+    ADD ATTRIBUTE amount numeric(8,2),
+    ALTER ATTRIBUTE code SET DATA TYPE bigint,
+    DROP ATTRIBUTE note;
+SELECT '(42,19.95)'::order_note_draft;
+```
+
+查询返回 `(42,19.95)`。数据库先处理删除，再处理类型变更，最后添加新字段。如果有一项失败，整个定义不变。字段改名仍需要单独一条命令。[测试范围](test-report.md#composite-attribute-batch-20261210)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 

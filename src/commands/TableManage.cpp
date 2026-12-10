@@ -68729,7 +68729,12 @@ static bool validCompositeTypeDefinition(
          type.name != (type.schema == "public" ? type.localName
              : type.schema + "." + type.localName))) return false;
     for (const auto& field : type.fields) {
-        if (!validMetadataObjectName(field.first) || field.second.empty() ||
+        // V2 hex-encodes names. Its field names are not paths and commas,
+        // colons and bars in a quoted field are not sidecar separators.
+        const bool validFieldName = type.schema.empty() ? validMetadataObjectName(field.first) :
+            !field.first.empty() && validStoredIdentifier(field.first, MAX_TABLE_NAME_LEN) &&
+            field.first.find_first_of("\r\n") == std::string::npos;
+        if (!validFieldName || field.second.empty() ||
             field.second.find('|') != std::string::npos ||
             field.second.find('\n') != std::string::npos ||
             field.second.find('\r') != std::string::npos) {

@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-10 Apply composite attribute lists atomically in catalog pass order",
+      "gap_ids": ["TYPE-17", "CAT-02", "CAT-07", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/main.cpp", "src/commands/DdlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/composite_attribute_batch_protocol_e2e_test.py"],
+      "verification": [
+        "A shared PostgreSQL 18.6 fixture checks mixed drops, type changes and additions, non-reused dropped positions, quoted field names, SQLSTATE and actual binary field types.",
+        "Local savepoint and crash recovery protect the definition. Structural changes to stored values and explicit COLLATE remain outside this verified scope."
+      ]
+    },
+    {
       "issue": "2026-12-10 Rename stored composite fields and validate layout changes before mutation",
       "gap_ids": ["TYPE-17", "CAT-02", "CAT-06", "CAT-07"],
       "status": "partial",

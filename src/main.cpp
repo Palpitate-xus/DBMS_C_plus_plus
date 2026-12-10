@@ -18176,6 +18176,11 @@ static bool handleAlterType(const string& sql, Session& s) {
         throw dbms::DbError("42704", "type is no longer available: " + spelling);
     ct = std::move(lockedType);
     const auto originalType=ct;
+    std::set<string> droppedAttributes;
+    const auto findAttribute = [&](const string& name) {
+        return std::find_if(ct.fields.begin(), ct.fields.end(),
+                            [&](const auto& field) { return field.first == name; });
+    };
     string message;
     if (startsWithKeyword(action, "rename to")) {
         string remaining=trim(action.substr(9));
@@ -18188,103 +18193,113 @@ static bool handleAlterType(const string& sql, Session& s) {
         ct.localName=renamed.name;
         ct.name=ct.schema=="public"?ct.localName:ct.schema+"."+ct.localName;
         message = "Type " + typeName + " renamed to " + ct.name;
-    } else if (startsWithKeyword(action, "add attribute")) {
-        string fieldDef = trim(action.substr(13));
-        auto parts = dbms::SQLParser::tokenize(fieldDef);
-        if (parts.size() < 2) {
-            cout << "SQL syntax error: ALTER TYPE name ADD ATTRIBUTE attr type" << endl;
-            return true;
-        }
-        string attrName = attributeName(parts.front());
-        for (const auto& f : ct.fields) {
-            if (f.first == attrName) {
-                throw dbms::DbError("42701", "composite attribute already exists: " + attrName);
-            }
-        }
-        size_t attrPos = fieldDef.find(parts.front());
-        if (attrPos == string::npos) throw dbms::DbError("42601", "invalid composite attribute declaration");
-        string attrType = trim(fieldDef.substr(attrPos + parts.front().size()));
-        attrType = stripTrailingDropBehavior(attrType);
-        ct.fields.emplace_back(attrName, attrType);
-        message = "Type " + typeName + " attribute " + attrName + " added";
-    } else if (startsWithKeyword(action, "drop attribute")) {
-        string clause = trim(action.substr(14));
-        bool ifExists = false;
-        if (startsWithKeyword(clause, "if exists")) {
-            ifExists = true;
-            clause = trim(clause.substr(9));
-        }
-        clause = stripTrailingDropBehavior(clause);
-        string attrName = attributeName(clause);
-        if (attrName.empty()) {
-            cout << "SQL syntax error: ALTER TYPE name DROP ATTRIBUTE attr" << endl;
-            return true;
-        }
-        auto it = std::find_if(ct.fields.begin(), ct.fields.end(),
-                               [&](const auto& f) { return f.first == attrName; });
-        if (it == ct.fields.end()) {
-            if (ifExists) {
-                cout << "Attribute " << attrName << " not found, skipping" << endl;
-                return false;
-            }
-            throw dbms::DbError("42703", "composite attribute does not exist: " + attrName);
-        }
-        ct.fields.erase(it);
-        if (ct.fields.empty() && ct.schema.empty()) {
-            ct.schema = "public"; // the earlier owner check admitted only unambiguous dot-free V1 names
-            ct.localName = typeName;
-        }
-        message = "Type " + typeName + " attribute " + attrName + " dropped";
     } else if (startsWithKeyword(action, "rename attribute")) {
         string clause = trim(action.substr(16));
-        size_t toPos = findTopLevelSqlKeyword(clause, "to");
-        if (toPos == string::npos) {
-            cout << "SQL syntax error: ALTER TYPE name RENAME ATTRIBUTE attr TO newattr" << endl;
-            return true;
-        }
-        string attrName = attributeName(trim(clause.substr(0, toPos)));
-        string newAttrName = attributeName(stripTrailingDropBehavior(trim(clause.substr(toPos + 2))));
-        if (attrName.empty() || newAttrName.empty()) {
-            cout << "SQL syntax error: ALTER TYPE name RENAME ATTRIBUTE attr TO newattr" << endl;
-            return true;
-        }
-        for (const auto& f : ct.fields) {
-            if (f.first == newAttrName) {
-                throw dbms::DbError("42701", "composite attribute already exists: " + newAttrName);
-            }
-        }
-        auto it = std::find_if(ct.fields.begin(), ct.fields.end(),
-                               [&](const auto& f) { return f.first == attrName; });
-        if (it == ct.fields.end()) {
+        const auto toPos = dbms::findTopLevelSqlKeyword(clause, "to");
+        if (toPos == string::npos)
+            throw dbms::DbError("42601", "expected TO in composite attribute rename");
+        const auto attrName = attributeName(trim(clause.substr(0, toPos)));
+        const auto newAttrName = attributeName(stripTrailingDropBehavior(trim(clause.substr(toPos + 2))));
+        if (findAttribute(newAttrName) != ct.fields.end())
+            throw dbms::DbError("42701", "composite attribute already exists: " + newAttrName);
+        const auto it = findAttribute(attrName);
+        if (it == ct.fields.end())
             throw dbms::DbError("42703", "composite attribute does not exist: " + attrName);
-        }
         it->first = newAttrName;
         renamedAttribute = attrName;
         newAttributeName = newAttrName;
         message = "Type " + typeName + " attribute " + attrName + " renamed to " + newAttrName;
-    } else if (startsWithKeyword(action, "alter attribute")) {
-        string clause = trim(action.substr(15));
-        size_t typePos = findTopLevelSqlKeyword(clause, "type");
-        if (typePos == string::npos) {
-            return handleAlterCompatObject(sql, s);
+    } else if (startsWithKeyword(action, "add attribute") || startsWithKeyword(action, "drop attribute") ||
+               startsWithKeyword(action, "alter attribute")) {
+        struct AttributeEdit {
+            std::string name;
+            std::string type;
+            bool ifExists = false;
+        };
+        std::vector<AttributeEdit> drops, changes, additions;
+        auto parseEdit = [&](string clause) {
+            if (startsWithKeyword(clause, "drop attribute")) {
+                clause = trim(clause.substr(14));
+                const bool ifExists = startsWithKeyword(clause, "if exists");
+                if (ifExists) clause = trim(clause.substr(9));
+                drops.push_back({attributeName(stripTrailingDropBehavior(clause)), {}, ifExists});
+                return;
+            }
+            const bool add = startsWithKeyword(clause, "add attribute");
+            if (!add && !startsWithKeyword(clause, "alter attribute"))
+                throw dbms::DbError("42601", "expected ADD, DROP or ALTER ATTRIBUTE");
+            clause = trim(clause.substr(add ? 13 : 15));
+            const auto name = attributeName(takeTypeName(clause));
+            if (!add) {
+                if (startsWithKeyword(clause, "set data type")) clause = trim(clause.substr(13));
+                else if (startsWithKeyword(clause, "type")) clause = trim(clause.substr(4));
+                else throw dbms::DbError("42601", "expected SET DATA TYPE or TYPE in composite alteration");
+            }
+            clause = stripTrailingDropBehavior(clause);
+            if (clause.empty()) throw dbms::DbError("42601", "missing composite attribute type");
+            if (dbms::findTopLevelSqlKeyword(clause, "collate") != string::npos)
+                throw dbms::DbError("0A000", "explicit composite attribute collation is not supported");
+            (add ? additions : changes).push_back({name, std::move(clause)});
+        };
+        // Split at statement-level commas only. A quoted field name, a type
+        // modifier list, or an array bound may have its own punctuation.
+        const auto protectedBytes = dbms::sqlProtectedBytes(action);
+        std::vector<char> close;
+        size_t begin = 0;
+        for (size_t i = 0; i < action.size(); ++i) {
+            if (protectedBytes[i]) continue;
+            const auto ch = action[i];
+            if (ch == '(' || ch == '[') close.push_back(ch == '(' ? ')' : ']');
+            else if (ch == ')' || ch == ']') {
+                if (close.empty() || close.back() != ch)
+                    throw dbms::DbError("42601", "unbalanced composite attribute declaration");
+                close.pop_back();
+            } else if (ch == ',' && close.empty()) {
+                parseEdit(trim(action.substr(begin, i - begin)));
+                begin = i + 1;
+            }
         }
-        auto attributeClause = trim(clause.substr(0, typePos));
-        const auto attrSpelling = takeTypeName(attributeClause);
-        if (!attributeClause.empty() && toLowerSql(attributeClause) != "set data")
-            throw dbms::DbError("42601", "expected SET DATA TYPE or TYPE in composite alteration");
-        string attrName = attributeName(attrSpelling);
-        string newType = stripTrailingDropBehavior(trim(clause.substr(typePos + 4)));
-        if (attrName.empty() || newType.empty()) {
-            cout << "SQL syntax error: ALTER TYPE name ALTER ATTRIBUTE attr TYPE type" << endl;
-            return true;
+        if (!close.empty()) throw dbms::DbError("42601", "unbalanced composite attribute declaration");
+        parseEdit(trim(action.substr(begin)));
+        const auto missing = [](const string& name) {
+            return dbms::DbError("42703", "composite attribute does not exist: " + name);
+        };
+        // A type change refers to a column of the original relation, never to
+        // one added later in the statement. PostgreSQL executes drops first,
+        // then type changes, and only then appends new attribute slots.
+        for (const auto& edit : changes)
+            if (findAttribute(edit.name) == ct.fields.end()) throw missing(edit.name);
+        for (const auto& edit : drops) {
+            const auto it = findAttribute(edit.name);
+            if (it == ct.fields.end()) {
+                if (edit.ifExists) {
+                    cout << "Attribute " << edit.name << " not found, skipping" << endl;
+                    continue;
+                }
+                throw missing(edit.name);
+            }
+            droppedAttributes.insert(edit.name);
+            ct.fields.erase(it);
         }
-        auto it = std::find_if(ct.fields.begin(), ct.fields.end(),
-                               [&](const auto& f) { return f.first == attrName; });
-        if (it == ct.fields.end()) {
-            throw dbms::DbError("42703", "composite attribute does not exist: " + attrName);
+        std::set<string> changed;
+        for (const auto& edit : changes) {
+            const auto it = findAttribute(edit.name);
+            if (it == ct.fields.end()) throw missing(edit.name);
+            if (!changed.insert(edit.name).second)
+                throw dbms::DbError("0A000", "cannot alter the type of a composite attribute twice: " + edit.name);
+            it->second = edit.type;
         }
-        it->second = newType;
-        message = "Type " + typeName + " attribute " + attrName + " type changed";
+        for (const auto& edit : additions) {
+            if (findAttribute(edit.name) != ct.fields.end())
+                throw dbms::DbError("42701", "composite attribute already exists: " + edit.name);
+            ct.fields.emplace_back(edit.name, edit.type);
+        }
+        if (droppedAttributes.empty() && changes.empty() && additions.empty()) return false;
+        if (ct.fields.empty() && ct.schema.empty()) {
+            ct.schema = "public"; // the earlier owner check admitted only unambiguous dot-free V1 names
+            ct.localName = typeName;
+        }
+        message = "Type " + typeName + " attributes changed";
     } else {
         return handleAlterCompatObject(sql, s);
     }
@@ -18296,7 +18311,7 @@ static bool handleAlterType(const string& sql, Session& s) {
         const auto status = g_engine.alterCompositeType(s.currentDB, typeName, ct);
         if (status != DBStatus::OK)
             throw dbms::DbError(dbms::sqlstateForDBStatus(status), "could not change the composite definition");
-    });
+    }, droppedAttributes);
     txn.recordUpdate(dbms::DdlObjectKind::Type,typeName);
     if(!txn.commit())return true;
     cout << message << endl;

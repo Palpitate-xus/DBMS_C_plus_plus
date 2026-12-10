@@ -2,6 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="composite-attribute-batch-20261210"></a>
+## 2026-12-10 · 同一条命令里的多项字段修改
+
+同一份客户端测试对照 PostgreSQL 18.6。旧版在首条合并修改上报 `42601`。新版一起新增、删除和修改字段时，检查带逗号的字段名、定点数精度、执行次序和实际字段编号。删掉再加同名同类型的字段，旧位置仍登记为已删除，新字段拿到新位置。还检查格式错误、未知类型、重复操作，以及改变已被表使用的字段类型时不会留下前一项修改。
+
+测试检查二进制结果的字段顺序、类型编号和字节。失败的事务回滚到保存点以后恢复原定义。提交后强制重启可以读回新定义，未提交时强制重启则找回上一次提交的定义。[客户端测试](../tests/composite_attribute_batch_protocol_e2e_test.py) · [使用示例](MANUAL.md#batch-composite-attributes) · [耗时对照](performance-report-2026-10-30.md#composite-attribute-batch-cost-20261210)
+
+在单独的 PostgreSQL 对照里，已存记录删掉备注又新增同名字段后，原备注不会出现在新字段，旧行的同名字段为空。本库还不支持这一操作，不能用未存数据的测试代替。[PostgreSQL `ALTER TYPE`](https://www.postgresql.org/docs/18/sql-altertype.html)
+
+本库通过 19 项相关回归，包括 12 项客户端测试和 7 项 C++ 测试。手册示例原样执行通过。调试程序 SHA-256 为 `7a8dd7cdf97aa9be263b60c176409078bfcf38fa788271f923005a2a3f7940d1`。
+
 <a id="composite-layout-ddl-20261210"></a>
 ## 2026-12-10 · 给已存数据的字段改名
 

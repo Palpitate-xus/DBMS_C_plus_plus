@@ -2,6 +2,7 @@
 
 #include "commands/TableManage.h"
 #include <functional>
+#include <set>
 
 namespace dbms {
 
@@ -13,6 +14,7 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
     const StorageEngine::CompositeType& current,
     const StorageEngine::CompositeType* previous = nullptr,
     const std::string& renamedAttribute = {}, const std::string& newAttributeName = {},
-    DdlTransaction* alteration = nullptr, const std::function<void()>& beforePublish = {});
+    DdlTransaction* alteration = nullptr, const std::function<void()>& beforePublish = {},
+    const std::set<std::string>& droppedAttributes = {});
 
 } // namespace dbms

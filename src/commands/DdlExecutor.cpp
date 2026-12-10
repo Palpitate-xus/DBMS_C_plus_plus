@@ -11778,7 +11778,8 @@ void requireSafeCompositeLayoutChange(const CatalogManager::MetadataSnapshot& me
 void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
     const StorageEngine::CompositeType& current, const StorageEngine::CompositeType* previous,
     const std::string& renamedAttribute, const std::string& newAttributeName,
-    DdlTransaction* alteration, const std::function<void()>& beforePublish) {
+    DdlTransaction* alteration, const std::function<void()>& beforePublish,
+    const std::set<std::string>& droppedAttributes) {
     auto& catalog = engine.catalogService().get(session.currentDB);
     const auto [schema, name] = compositeOwner(current);
     const auto [oldSchema, oldName] = previous ? compositeOwner(*previous) : compositeOwner(current);
@@ -11834,7 +11835,11 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
         if (!names.insert(field).second) throw DbError("42701", "duplicate composite attribute: " + field);
         const auto& oldField = field == newAttributeName ? renamedAttribute : field;
         const auto prior = std::find_if(attributes.begin(), attributes.begin() + attributeCount,
-            [&](const auto& entry) { return !entry.attisdropped && entry.attname == oldField; });
+            [&](const auto& entry) {
+                // DROP followed by ADD under the same name is a new slot,
+                // even when the new field has exactly the same declaration.
+                return !entry.attisdropped && entry.attname == oldField && !droppedAttributes.count(oldField);
+            });
         const auto source = previous ? std::find_if(previous->fields.begin(), previous->fields.end(),
             [&](const auto& entry) { return entry.first == oldField && entry.second == spelling; }) : current.fields.end();
         if (prior != attributes.begin() + attributeCount && previous && source != previous->fields.end()) {

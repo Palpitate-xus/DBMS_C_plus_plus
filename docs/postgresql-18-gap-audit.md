@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-10 · 一条命令里的多项字段修改
+
+未被依赖列使用的类型支持在一条 `ALTER TYPE` 中新增、删除和改类型。受测的执行顺序、删后重加的新位置、失败时不留半套定义，以及输出的字段类型与 PostgreSQL 18.6 一致。`TYPE-17` 与 `CAT-02` 仍是部分实现。已存值的布局演进、显式字段排序规则和一般依赖处理仍未补齐。[示例](MANUAL.md#batch-composite-attributes) · [测试](test-report.md#composite-attribute-batch-20261210)
+
 ## 2026-12-10 · 字段改名与改变字段类型分开处理
 
 字段改名保持字段位置及类型编号。改变字段类型时，按实际目录身份检查表列是否直接或通过其他类型使用它。没有依赖表的类型能调整形状，也能创建和保存不含字段的值。已存值的增删字段、带依赖对象时给类型本身改名，以及完整依赖清理仍有差距。`TYPE-17`、`CAT-02` 保持部分实现。[示例](MANUAL.md#rename-composite-attribute) · [测试](test-report.md#composite-layout-ddl-20261210)
