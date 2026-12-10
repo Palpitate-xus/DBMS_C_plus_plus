@@ -4,6 +4,22 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="composite-type-catalog-cost-20261210"></a>
+## 2026-12-10 · 登记复合类型字段的耗时
+
+PostgreSQL 18.6 为复合类型挂接真实关系编号，创建函数时把参数和返回声明解析为类型编号。DuckDB 在绑定 `CREATE TYPE` 时登记引用的类型，SQLite 的值类型规则没有对应的复合声明流程。本库同时保存旧字段文件和新目录记录，创建函数时同一个类型拼写只查找一次。[PostgreSQL 复合类型登记](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/catalog/heap.c#L988-L1035) · [PostgreSQL 函数声明](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/functioncmds.c#L1104-L1136) · [DuckDB 类型绑定](https://raw.githubusercontent.com/duckdb/duckdb/v1.4.3/src/planner/binder/statement/bind_create.cpp#L543-L555) · [SQLite 类型规则](https://sqlite.org/datatype3.html)
+
+用本机调试构建与 `c67cd872` 对照，在同一个逻辑 CPU 上分别运行两版的客户端和服务端。每轮改用一份新库，先执行 `CREATE TYPE t AS (n int)`，然后 `ALTER TYPE t ADD ATTRIBUTE note varchar(12)`，最后删除类型。另以 `CREATE FUNCTION f(p int) RETURNS int LANGUAGE SQL AS $$SELECT p$$` 作不涉及复合类型的对照，创建后删除再开始下一次。各项每轮预热两次再测七次，两轮倒换次序，共 112 次。下表为两轮中位数，单位毫秒。
+
+| 操作 | 改动前 | 改动后 |
+| --- | ---: | ---: |
+| 创建复合类型 | 361.632 / 296.841 | 385.356 / 422.107 |
+| 增加字段 | 311.609 / 258.780 | 296.618 / 299.491 |
+| 删除复合类型 | 299.453 / 287.156 | 336.844 / 359.830 |
+| 声明参数为 `int` 的函数 | 305.569 / 299.531 | 316.687 / 277.646 |
+
+创建和删除两轮均变慢。两版 SQL 命令都能完成，但新版还维护可在启动后核对的类型、关系和字段。旧版不能建立接收这些类型的函数，不能给那部分报错语句计算加速比例。当前结果只覆盖本机调试构建的这几条语句，不表示函数查询或整库变慢。[正确性和恢复检查](test-report.md#composite-type-catalog-20261210)
+
 <a id="type-routine-image-cost-20261210"></a>
 ## 2026-12-10 · 不再反复生成未变化的类型和函数目录
 

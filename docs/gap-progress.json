@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-10 Register standalone composite types for function declarations",
+      "gap_ids": ["CAT-02", "TYPE-16", "TYPE-17"],
+      "status": "partial",
+      "evidence": ["src/commands/DdlExecutor.cpp", "src/main.cpp", "docs/MANUAL.md", "docs/test-report.md"],
+      "tests": ["tests/composite_type_catalog_protocol_e2e_test.py", "tests/composite_namespace_owner_protocol_e2e_test.py", "tests/custom_scalar_routine_declaration_protocol_e2e_test.py"],
+      "verification": [
+        "CREATE TYPE stores real type, descriptor relation, field and array identities. ALTER retains the base identities and does not reuse a dropped attribute slot. Failed creation, savepoint rollback and cold restart are checked through real SQL.",
+        "The original 956-observation custom-type declaration protocol suite passes with PostgreSQL 18.6 and the candidate. The baseline differs at 162 points. The 570-control native suite also passes, including cold registration of a provably owned legacy sidecar.",
+        "The catalog-focused SQL fixture matches PostgreSQL 18.6 and checks routine invocation with a typed NULL, DROP TYPE RESTRICT and a supported dependent-routine CASCADE. Non-null ROW casts, arbitrary composite array values and full dependency handling remain open."
+      ]
+    },
+    {
       "issue": "2026-12-10 Avoid a database snapshot for a standalone physical index rebuild",
       "gap_ids": ["IDX-15"],
       "status": "partial",
@@ -11,7 +23,7 @@
         "The standalone path binds and installs one index under the real database lock and leaves the existing swap recovery in charge. Explicit and implicit transaction blocks, index expressions and partial predicates retain transactional rollback.",
         "Three exact standalone SIGKILL windows for B-tree and BRIN use one real marker entry and no full snapshot. The predicate index control keeps its snapshot. Cold recovery, sibling access methods and the 96-row typed fixture pass.",
         "The matched baseline has a full snapshot at a named BRIN crash point. Fourteen focused checks pass on the candidate. No change to lock equivalence or concurrent index rebuild coverage.",
-        "For the same standalone SQL, the 128-row system-call fixture creates 0 backup files instead of 77. Both 128- and 512-row debug timings improve in both rounds. Normal optimized timing is pending."
+        "For the same standalone SQL, the 128-row system-call fixture creates 0 backup files instead of 77. Both 128- and 512-row debug timings improve in both rounds. In the same optimized fixture, the four medians are 62% to 79% lower."
       ]
     },
     {

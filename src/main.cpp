@@ -96,6 +96,7 @@
 #include "Config.h"
 #include "parser/parser.h"
 #include "commands/DdlExecutor.h"
+#include "commands/CompositeTypeCatalog.h"
 #include "commands/DdlTransaction.h"
 #include "commands/DmlExecutor.h"
 #include "commands/ViewWriteShape.h"
@@ -18157,6 +18158,8 @@ static bool handleAlterType(const string& sql, Session& s) {
         return handleAlterCompatObject(sql, s);
     }
 
+    const auto originalType=ct;
+    std::string renamedAttribute, newAttributeName;
     dbms::DdlTransaction txn(s);
     if(!txn.enableSnapshotRollback() || !txn.begin())
         throw dbms::DbError("58030","could not begin composite alteration");
@@ -18246,6 +18249,8 @@ static bool handleAlterType(const string& sql, Session& s) {
             return true;
         }
         it->first = newAttrName;
+        renamedAttribute = attrName;
+        newAttributeName = newAttrName;
         message = "Type " + typeName + " attribute " + attrName + " renamed to " + newAttrName;
     } else if (startsWithKeyword(action, "alter attribute")) {
         string clause = trim(action.substr(15));
@@ -18285,6 +18290,7 @@ static bool handleAlterType(const string& sql, Session& s) {
         cout << "Alter type failed (SQLSTATE " << dbms::sqlstateForDBStatus(res) << ")" << endl;
         return true;
     }
+    dbms::updateCompositeTypeCatalog(g_engine, s, ct, &originalType, renamedAttribute, newAttributeName);
     txn.recordUpdate(dbms::DdlObjectKind::Type,typeName);
     if(!txn.commit())return true;
     cout << message << endl;

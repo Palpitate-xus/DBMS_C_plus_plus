@@ -8,6 +8,7 @@
 #include "expression/expr_helper.h"
 #include "process/OutputCapture.h"
 #include "test_utils.h"
+#include <algorithm>
 #include <array>
 #include <iostream>
 #include <memory>
@@ -135,8 +136,8 @@ int main() {
 
     // Full core: 3 kinds * 8 spellings * 2 languages * 3 positions = 144.
     // The second control checks actual stored declarations, not a guessed
-    // result type. Composites intentionally keep their real .types owner;
-    // adding their absent pg_type/value codec is outside this DDL repair.
+    // result type. Composites retain their real .types owner and the catalog
+    // identity created by CREATE TYPE, without inferring it from a routine.
     size_t core=0;
     for(const auto& kind:kinds)for(const auto& spelling:spellings(kind))
         for(const auto* language:{"sql","plpgsql"})for(const auto position:{Argument,Result,Both}) {
@@ -227,10 +228,25 @@ int main() {
     const auto coldDatabase=testDbPath("custom_scalar_routine_declaration_cold");
     checks.test("cold real database",[&]{require(g_engine.createDatabase(coldDatabase)==DBStatus::OK,"cold createDatabase failed");});
     session.currentDB=coldDatabase;session.searchPath="public, pg_catalog";
-    checks.test("cold real sidecar composite DDL",[&]{succeeds(ddl,session,"CREATE TYPE public.r164_cold AS (v INTEGER)");});
-    checks.test("cold composite has no fabricated catalog",[&]{require(!g_engine.catalogService().has(coldDatabase),"composite DDL bootstrapped catalog");require(g_engine.isCompositeType(coldDatabase,"r164_cold"),"missing real composite sidecar");});
+    checks.test("cold legacy sidecar composite",[&]{
+        StorageEngine::CompositeType type;
+        type.name="r164_cold";type.fields={{"v","integer"}};
+        require(g_engine.createCompositeType(coldDatabase,type)==DBStatus::OK,"create legacy sidecar failed");
+    });
+    checks.test("cold legacy composite is still sidecar-only",[&]{
+        require(!g_engine.catalogService().has(coldDatabase),"low-level sidecar initialized catalog");
+        require(g_engine.isCompositeType(coldDatabase,"r164_cold"),"missing real composite sidecar");
+    });
     checks.test("cold qualified scalar composite routine",[&]{succeeds(ddl,session,declaration("r164_cold_routine","sql",Both,"public.r164_cold"));});
-    checks.test("cold routine actual identity without bootstrap",[&]{metadata(coldDatabase,"r164_cold_routine","sql",Both,identity("public","r164_cold"));require(!g_engine.catalogService().has(coldDatabase) && !g_engine.inTransaction(),"declaration fabricated catalog or leaked owner");});
+    checks.test("first routine registers proven legacy owner and field identities",[&]{
+        metadata(coldDatabase,"r164_cold_routine","sql",Both,identity("public","r164_cold"));
+        const auto disk=CatalogManager::readMetadataSnapshot((g_engine.dbPath(coldDatabase)/"pg_catalog").string());
+        const auto type=std::find_if(disk.types.begin(),disk.types.end(),[](const auto& row){return row.typname=="r164_cold";});
+        require(type!=disk.types.end() && type->typtype=='c' && type->typrelid && type->typarray,"missing persistent composite identity");
+        const auto field=std::find_if(disk.attributes.begin(),disk.attributes.end(),[&](const auto& row){return row.attrelid==type->typrelid && row.attnum==1;});
+        require(field!=disk.attributes.end() && field->attname=="v" && field->atttypid==23,"composite field identity is wrong");
+        require(!g_engine.inTransaction(),"declaration leaked transaction owner");
+    });
     checks.test("cold database cleanup",[&]{require(g_engine.dropDatabase(coldDatabase)==DBStatus::OK,"cold dropDatabase failed");});
     session.currentDB=database;session.searchPath="public, pg_catalog";
 

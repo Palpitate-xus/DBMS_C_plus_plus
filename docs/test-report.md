@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="composite-type-catalog-20261210"></a>
+## 2026-12-10 · 函数可以声明独立定义的复合类型
+
+旧版建立了字段文件，却没有登记对应的类型编号，导致函数声明报 `42704`。新测试分别读三张系统目录，核对类型、无数据文件的关系、数组编号和字段属性。在 `ALTER TYPE` 后，未删除的字段保留原序号，新增字段不会接替已删除的序号。失败的建类型语句不会占用名称，保存点内新增的字段在回滚后也不会留下。独立的类型目录检查和 332 项命名空间协议检查都与 PostgreSQL 18.6 对照通过。[目录协议测试](../tests/composite_type_catalog_protocol_e2e_test.py) · [命名空间测试](../tests/composite_namespace_owner_protocol_e2e_test.py)
+
+本库另做了提交后强制结束和冷启动，确认改名后的类型和数组编号未变，函数仍能用对应类型的空值调用。`DROP TYPE` 会拒绝仍被函数引用的类型，受测的 `CASCADE` 同时删除该函数和类型的目录记录。新建同名类型得到新编号。回滚 `DROP SCHEMA` 会恢复同一架构内的类型和函数，跨架构的函数仍依赖该类型时，`DROP SCHEMA ... CASCADE` 会拒绝删除。用 `ROW(7,'hi')::value_probe` 构造非空复合值仍返回 `42846`，不计作通过。[执行方法](MANUAL.md#composite-function-declaration) · [耗时对照](performance-report-2026-10-30.md#composite-type-catalog-cost-20261210)
+
+原有自定义类型函数协议的 956 项全部通过，PostgreSQL 18.6 也通过同一份测试。旧版的 162 个差异不再出现。16 个相关调试测试入口均有通过结果，其中 570 项原生测试第一次复验读错目录路径，更正路径后用同一二进制复跑通过。该原生测试也确认有明确归属的旧字段文件可以在首次声明函数时登记，字段编号和类型编号确实写入目录。[原有协议测试](../tests/custom_scalar_routine_declaration_protocol_e2e_test.py) · [原生测试](../tests/custom_scalar_routine_declaration_test.cpp)
+
 <a id="type-routine-images-20261210"></a>
 ## 2026-12-10 · 省去重复整理，仍能保存类型和函数的变化
 

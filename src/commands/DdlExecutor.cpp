@@ -11,6 +11,7 @@
 #include "commands/DdlExecutor.h"
 #include "commands/DmlExecutor.h"
 #include "commands/DdlTransaction.h"
+#include "commands/CompositeTypeCatalog.h"
 #include "commands/InheritanceGraph.h"
 #include "common/DatabaseMetadataWrite.h"
 #include "commands/DdlRewrite.h"
@@ -5710,6 +5711,10 @@ SchemaNamespaceResult createSchemaNamespace(StorageEngine& engine,
     return {DBStatus::IO_ERROR, error.what(), {}};
 }
 
+namespace {
+bool routineUsesType(const PgProcRow& proc, Oid type, Oid array);
+}
+
 SchemaNamespaceResult dropSchemaNamespace(StorageEngine& engine,
     const std::string& database, const std::string& name, bool cascade,
     Session* sqlSession) try {
@@ -5868,6 +5873,15 @@ SchemaNamespaceResult dropSchemaNamespace(StorageEngine& engine,
     for (const auto& object : plan.objectsToDrop) {
         if (object.first == PgClassOid_Type) droppedTypes.insert(object.second);
         if (object.first == PgClassOid_Class) droppedRelations.insert(object.second);
+    }
+    for (const auto& type : metadata.types) {
+        if (type.typtype != 'c' || !droppedTypes.count(type.oid)) continue;
+        const auto relation = catalog.getClass(type.typrelid);
+        if (!relation || relation->relkind != 'c') continue;
+        for (const auto& routine : metadata.routines) {
+            if (routine.pronamespace != namespaceOid && routineUsesType(routine, type.oid, type.typarray))
+                return {DBStatus::FEATURE_NOT_SUPPORTED, "cannot yet cascade a composite type to a routine in another schema", {}};
+        }
     }
     std::vector<Oid> additionalDomains;
     bool expanded;
@@ -11678,6 +11692,182 @@ bool DdlExecutor::executeDropDomain(const DropStmt* stmt, Session& s) {
 // CREATE / DROP TYPE
 // ----------------------------------------------------------------------------
 
+namespace {
+
+std::pair<std::string, std::string> compositeOwner(const StorageEngine::CompositeType& type) {
+    if (!type.schema.empty()) return {type.schema, type.localName};
+    if (type.name.find('.') != std::string::npos)
+        throw DbError("XX001", "ambiguous legacy composite namespace identity");
+    return {"public", type.name};
+}
+
+bool routineUsesType(const PgProcRow& proc, Oid type, Oid array) {
+    const auto matches = [=](Oid oid) { return oid == type || (array && oid == array); };
+    return matches(proc.prorettype) ||
+        std::any_of(proc.proargtypes.begin(), proc.proargtypes.end(), matches) ||
+        std::any_of(proc.proallargtypes.begin(), proc.proallargtypes.end(), matches);
+}
+
+bool hasCompositeDependents(const CatalogManager::MetadataSnapshot& metadata,
+    const PgTypeRow& type, bool includeRoutines) {
+    return std::any_of(metadata.attributes.begin(), metadata.attributes.end(), [&](const auto& row) {
+        return row.attrelid != type.typrelid && !row.attisdropped &&
+            (row.atttypid == type.oid || (type.typarray && row.atttypid == type.typarray));
+    }) || std::any_of(metadata.types.begin(), metadata.types.end(), [&](const auto& row) {
+        return row.typbasetype == type.oid || (type.typarray && row.typbasetype == type.typarray);
+    }) || (includeRoutines && std::any_of(metadata.routines.begin(), metadata.routines.end(), [&](const auto& row) {
+        return routineUsesType(row, type.oid, type.typarray);
+    }));
+}
+
+} // namespace
+
+void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
+    const StorageEngine::CompositeType& current, const StorageEngine::CompositeType* previous,
+    const std::string& renamedAttribute, const std::string& newAttributeName) {
+    auto& catalog = engine.catalogService().get(session.currentDB);
+    const auto [schema, name] = compositeOwner(current);
+    const auto [oldSchema, oldName] = previous ? compositeOwner(*previous) : compositeOwner(current);
+    const auto space = catalog.getNamespaceByName(schema);
+    if (!space || oldSchema != schema) throw DbError("3F000", "composite type namespace does not exist");
+    const auto oldType = catalog.getTypeByName(oldName, space->oid);
+    const auto oldRelation = oldType ? catalog.getClass(oldType->typrelid) : std::nullopt;
+    const auto oldArray = oldType ? catalog.getType(oldType->typarray) : std::nullopt;
+    if (oldType && (!oldRelation || !oldArray || oldType->typtype != 'c' ||
+        oldRelation->relkind != 'c' || oldRelation->reltype != oldType->oid ||
+        oldRelation->relname != oldName || oldRelation->relnamespace != space->oid ||
+        oldArray->typelem != oldType->oid || oldArray->typcategory != 'A' ||
+        oldArray->typnamespace != space->oid))
+        throw DbError(previous ? "XX001" : "42710", "conflicting composite type catalog identity");
+    if (oldType && !previous) throw DbError("42710", "composite type already exists in the catalog");
+    const auto typeConflict = catalog.getTypeByName(name, space->oid);
+    const auto relationConflict = catalog.getClassByName(name, space->oid);
+    if ((typeConflict && (!oldType || typeConflict->oid != oldType->oid)) ||
+        (relationConflict && (!oldRelation || relationConflict->oid != oldRelation->oid)))
+        throw DbError("42710", "composite type name conflicts with a catalog object");
+
+    const auto metadata = catalog.metadataSnapshot(false);
+    if (oldType && hasCompositeDependents(metadata, *oldType, name != oldName))
+        throw DbError("0A000", "cannot yet alter a composite type with stored dependents");
+    std::vector<PgAttributeRow> attributes;
+    if (oldRelation) {
+        for (const auto& attribute : metadata.attributes)
+            if (attribute.attrelid == oldRelation->oid && attribute.attnum > 0)
+                attributes.push_back(attribute);
+        std::sort(attributes.begin(), attributes.end(), [](const auto& a, const auto& b) {
+            return a.attnum < b.attnum;
+        });
+    }
+    const auto attributeCount = attributes.size();
+    std::set<std::string> names;
+    std::set<int16_t> retained;
+    for (const auto& [field, spelling] : current.fields) {
+        if (!names.insert(field).second) throw DbError("42701", "duplicate composite attribute: " + field);
+        const auto& oldField = field == newAttributeName ? renamedAttribute : field;
+        const auto prior = std::find_if(attributes.begin(), attributes.begin() + attributeCount,
+            [&](const auto& entry) { return !entry.attisdropped && entry.attname == oldField; });
+        const auto source = previous ? std::find_if(previous->fields.begin(), previous->fields.end(),
+            [&](const auto& entry) { return entry.first == oldField && entry.second == spelling; }) : current.fields.end();
+        if (prior != attributes.begin() + attributeCount && previous && source != previous->fields.end()) {
+            prior->attname = field;
+            retained.insert(prior->attnum);
+            continue;
+        }
+        const auto binding = resolveDeclaredTypeName(spelling, &metadata, &session);
+        const auto type = catalog.getType(binding.typeOid);
+        if (!type || !type->typisdefined || type->typtype == 'p')
+            throw DbError("42P16", "invalid composite field type: " + spelling);
+        // Reject recursive named records through a composite, its array, or a
+        // domain before the Datum descriptor recursively walks its fields.
+        std::set<Oid> examined;
+        std::vector<Oid> pending{type->oid};
+        while (oldType && !pending.empty()) {
+            const Oid oid = pending.back(); pending.pop_back();
+            if (!oid || !examined.insert(oid).second) continue;
+            if (oid == oldType->oid) throw DbError("42P16", "composite type cannot contain itself");
+            const auto step = catalog.getType(oid);
+            if (!step) throw DbError("XX001", "missing composite field type");
+            pending.push_back(step->typbasetype);
+            pending.push_back(step->typelem);
+            if (step->typtype == 'c') for (const auto& attribute : metadata.attributes)
+                if (attribute.attrelid == step->typrelid && !attribute.attisdropped && attribute.attnum > 0)
+                    pending.push_back(attribute.atttypid);
+        }
+        auto definition = SQLParser::parseTypeSpecification(spelling);
+        if (type->typnamespace == 11) {
+            CatalogManager::QualifiedName declared;
+            if (CatalogManager::parseQualifiedName(definition.typeName, declared, true) && declared.schema == "pg_catalog")
+                definition.typeName = declared.name;
+        }
+        PgAttributeRow attr;
+        attr.attname = field;
+        attr.atttypid = type->oid;
+        attr.attlen = type->typlen;
+        attr.attbyval = type->typbyval;
+        attr.attalign = type->typalign;
+        attr.attstorage = type->typstorage;
+        attr.attcollation = type->typcollation;
+        attr.attndims = definition.isArray ? 1 : 0;
+        if (!declaredColumnTypeMod(definition, attr.atttypmod) && !definition.typeMods.empty())
+            throw DbError("22023", "invalid composite field type modifier: " + spelling);
+        if (prior != attributes.begin() + attributeCount) {
+            attr.attnum = prior->attnum;
+            *prior = attr;
+        } else {
+            if (attributes.size() >= 1600) throw DbError("54011", "too many composite attributes");
+            attr.attnum = static_cast<int16_t>(attributes.size() + 1);
+            attributes.push_back(attr);
+        }
+        retained.insert(attr.attnum);
+    }
+    for (auto& attr : attributes) {
+        if (retained.count(attr.attnum) || attr.attisdropped) continue;
+        attr.attisdropped = true;
+        attr.atttypid = INVALID_OID;
+        attr.attname = "........pg.dropped." + std::to_string(attr.attnum) + "........";
+    }
+
+    PgClassRow relation = oldRelation.value_or(PgClassRow{});
+    PgTypeRow type = oldType.value_or(PgTypeRow{});
+    PgTypeRow array = oldArray.value_or(PgTypeRow{});
+    if (!oldType) {
+        relation.oid = catalog.allocateOid();
+        type.oid = catalog.allocateOid();
+        array.oid = catalog.allocateOid();
+        if (const auto owner = authCatalog().getAuthIdByName(effectiveSessionRole(session)))
+            relation.relowner = type.typowner = array.typowner = owner->oid;
+    }
+    relation.relname = type.typname = name;
+    relation.relnamespace = type.typnamespace = array.typnamespace = space->oid;
+    relation.relkind = 'c';
+    relation.reltype = type.oid;
+    type.typtype = 'c'; type.typcategory = 'C'; type.typalign = 'd'; type.typstorage = 'x';
+    type.typrelid = relation.oid; type.typarray = array.oid;
+    type.typinput = 2290; type.typoutput = 2291; type.typreceive = 2402; type.typsend = 2403;
+    if (!oldArray || name != oldName) {
+        array.typname = '_' + name;
+        while (const auto collision = catalog.getTypeByName(array.typname, space->oid)) {
+            if (collision->oid == array.oid) break;
+            array.typname.insert(array.typname.begin(), '_');
+        }
+    }
+    array.typcategory = 'A'; array.typelem = type.oid; array.typalign = 'd'; array.typstorage = 'x';
+    array.typinput = 750; array.typoutput = 751; array.typreceive = 2400; array.typsend = 2401;
+    if (oldType) {
+        if (!catalog.updateClass(relation.oid, relation) || !catalog.updateType(type.oid, type) ||
+            !catalog.updateType(array.oid, array)) throw DbError("58030", "could not update composite catalog identity");
+    } else {
+        catalog.createClass(relation);
+        catalog.createType(type);
+        catalog.createType(array);
+        catalog.addDepend({PgClassOid_Class, relation.oid, 0, PgClassOid_Type, type.oid, 0, 'i'});
+        catalog.addDepend({PgClassOid_Type, array.oid, 0, PgClassOid_Type, type.oid, 0, 'i'});
+    }
+    for (auto& attr : attributes) attr.attrelid = relation.oid;
+    if (!catalog.replaceAttributes(relation.oid, attributes) || !catalog.persistAll())
+        throw DbError("58030", "could not save composite field catalog");
+}
+
 bool DdlExecutor::executeCreateType(const CreateObjectStmt* stmt, Session& s) {
     if (!stmt) return rejectMalformedDdlAst();
     if (!checkAdmin(s)) return true;
@@ -11882,6 +12072,7 @@ bool DdlExecutor::executeCreateType(const CreateObjectStmt* stmt, Session& s) {
         std::cout << "CREATE TYPE failed" << std::endl;
         return true;
     }
+    updateCompositeTypeCatalog(g_engine, s, ct);
     txn.recordCreate(DdlObjectKind::Type, ct.name);
     if (!txn.commit()) return true;
     std::cout << "CREATE TYPE succeeded" << std::endl;
@@ -11953,6 +12144,27 @@ bool DdlExecutor::executeDropType(const DropStmt* stmt, Session& s) {
         targetType->typcategory == 'A' && elementType->typarray == targetType->oid)
         throw DbError("2BP01", "cannot drop an automatic array type independently of its element type");
 
+    const bool registeredComposite = targetType && targetType->typtype == 'c' && !composite.name.empty();
+    std::vector<std::pair<std::string, PgProcRow>> compositeRoutines;
+    if (registeredComposite) {
+        const auto metadata = typeCatalogOwner->metadataSnapshot(false);
+        if (hasCompositeDependents(metadata, *targetType, false))
+            throw DbError(stmt->cascade ? "0A000" : "2BP01", "other types or columns depend on the composite type");
+        for (const auto& routine : metadata.routines) {
+            if (!routineUsesType(routine, targetType->oid, targetType->typarray)) continue;
+            if (!stmt->cascade) throw DbError("2BP01", "a routine depends on the composite type");
+            const auto owner = typeCatalogOwner->getNamespace(routine.pronamespace);
+            if (!owner || routine.prokind != 'f' || !typeCatalogOwner->findRefs(PgClassOid_Proc, routine.oid, -1).empty())
+                throw DbError("0A000", "cannot cascade to this dependent routine");
+            compositeRoutines.emplace_back(owner->nspname, routine);
+        }
+        const auto relation = typeCatalogOwner->getClass(targetType->typrelid);
+        const auto array = typeCatalogOwner->getType(targetType->typarray);
+        if (!relation || relation->relkind != 'c' || relation->reltype != targetType->oid ||
+            !array || array->typelem != targetType->oid)
+            throw DbError("XX001", "invalid composite type catalog identity");
+    }
+
     CatalogManager::DropPlan defaultPlan;
     std::set<std::pair<Oid, Oid>> defaultObjects;
     if (targetType) {
@@ -12020,6 +12232,12 @@ bool DdlExecutor::executeDropType(const DropStmt* stmt, Session& s) {
     }
 
     txn.markSnapshotDirty();
+    for (const auto& [schema, routine] : compositeRoutines) {
+        if (g_engine.dropUDFBySignature(s.currentDB, routine.proname, routine.proargtypes, schema) != DBStatus::OK ||
+            !typeCatalogOwner->dropProc(routine.oid))
+            throw DbError("58030", "could not drop dependent composite routine");
+        txn.recordDrop(DdlObjectKind::Function, routine.proname, schema);
+    }
     for (const auto& action : defaultActions)
         if (!dropPhysicalCascadeAction(g_engine, s.currentDB, action))
             throw DbError("58030", "could not clear a default depending on the type");
@@ -12103,6 +12321,9 @@ bool DdlExecutor::executeDropType(const DropStmt* stmt, Session& s) {
             : std::nullopt;
         if (catalogType) {
             const Oid typeOid = catalogType->oid;
+            if (registeredComposite && (!catalog.dropClass(catalogType->typrelid) ||
+                !catalog.dropType(catalogType->typarray)))
+                throw DbError("58030", "could not remove composite type descriptor");
             if (!catalog.dropType(typeOid) || !catalog.persistAll()) {
                 std::cout << "DROP TYPE catalog cleanup failed" << std::endl;
                 return true;
@@ -15013,7 +15234,11 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
     // Enum/composite getters consume decoded physical names (public is
     // compact); domains consume SQL identities. Neither lookup manufactures
     // catalog rows, including for legacy sidecar-only composites.
+    std::map<std::string, StorageEngine::CompositeType> compositeDeclarations;
+    std::map<std::string, std::string> resolvedCustomTypes;
     const auto customFunctionType = [&](const std::string& spelling) {
+        if (const auto cached = resolvedCustomTypes.find(spelling); cached != resolvedCustomTypes.end())
+            return cached->second;
         CatalogManager::QualifiedName requested;
         if (!CatalogManager::parseQualifiedName(spelling, requested, true))
             return std::string{};
@@ -15042,13 +15267,15 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
                 ? requested.name : schema + "." + requested.name;
             if (!g_engine.getDomain(s.currentDB, identity).name.empty() ||
                 !g_engine.getEnumType(s.currentDB, physical).name.empty())
-                return identity;
+                return resolvedCustomTypes.emplace(spelling, identity).first->second;
             const auto composite=g_engine.getCompositeType(s.currentDB,physical);
             // V1 declarations retain their legacy non-destructive physical
             // lookup contract; they do not certify an unavailable owner.
             if (!composite.name.empty() && (composite.schema.empty() ||
-                (composite.schema==schema && composite.localName==requested.name)))
-                return identity;
+                (composite.schema==schema && composite.localName==requested.name))) {
+                compositeDeclarations.emplace(identity, composite);
+                return resolvedCustomTypes.emplace(spelling, identity).first->second;
+            }
         }
         return std::string{};
     };
@@ -15131,7 +15358,21 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
     } else {
         if(!validateFunctionType(stmt->returnType,true))
             throw DbError("42704","unsupported function return type: "+stmt->returnType);
+        std::vector<std::string> declarations;
+        declarations.reserve(stmt->params.size());
+        for (const auto& parameter : stmt->params)
+            declarations.push_back(canonicalFunctionType(parameter.second));
+        const auto resultDeclaration = canonicalFunctionType(stmt->returnType);
         auto& catalog=g_engine.catalogService().get(s.currentDB);
+        for (const auto& entry : compositeDeclarations) {
+            const auto& composite = entry.second;
+            const auto [schema, typeName] = compositeOwner(composite);
+            const auto space = catalog.getNamespaceByName(schema);
+            if (!space || !catalog.getTypeByName(typeName, space->oid)) {
+                txn.markSnapshotDirty();
+                updateCompositeTypeCatalog(g_engine, s, composite);
+            }
+        }
         const auto metadata=catalog.metadataSnapshot();
         const auto canonical=[&](const std::string& specification) {
             return resolveDeclaredTypeName(specification,&metadata,&s);
@@ -15140,12 +15381,12 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
             return type.typeOid == pg_lsn::oid ? std::string("pg_catalog.pg_lsn") : type.typeName;
         };
         std::vector<std::string> names,types;
-        for(const auto& parameter:stmt->params) {
-            const auto declared=canonical(canonicalFunctionType(parameter.second));
-            names.push_back(parameter.first);types.push_back(storedType(declared));
+        for(size_t i=0;i<stmt->params.size();++i) {
+            const auto declared=canonical(declarations[i]);
+            names.push_back(stmt->params[i].first);types.push_back(storedType(declared));
             functionInputs.push_back(declared.typeOid);
         }
-        const auto output=canonical(canonicalFunctionType(stmt->returnType));
+        const auto output=canonical(resultDeclaration);
         const auto existing=g_engine.getUDFBySignature(s.currentDB,stmt->funcName,functionInputs,functionSchema);
         replacedExisting=!existing.expression.empty();
         if(replacedExisting && !stmt->replace)
