@@ -43,6 +43,8 @@ public:
 
     // 显式持久化当前计数器（通常在事务提交时调用）
     bool persist(bool includeFreeList = false);
+    // A reader can prove persist() would not advance or repair the counter.
+    bool counterIsCurrent() const;
 
     // 设置下一个 OID（用于恢复或测试）
     void setNext(Oid next);

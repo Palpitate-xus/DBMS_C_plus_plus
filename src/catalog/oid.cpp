@@ -122,6 +122,23 @@ Oid OidGenerator::peekNext() const {
     return nextOid_.load(std::memory_order_relaxed);
 }
 
+bool OidGenerator::counterIsCurrent() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& state = oidWatermarkState();
+    std::lock_guard<std::mutex> watermarkLock(state.mutex);
+    const auto found = state.values.find(oidCounterKey(persistPath_));
+    const auto local = static_cast<uint64_t>(nextOid_.load(std::memory_order_relaxed));
+    const auto wanted = found == state.values.end() ? local : std::max(local, found->second);
+    struct stat attributes {};
+    if (::lstat(persistPath_.c_str(), &attributes) != 0 || !S_ISREG(attributes.st_mode))
+        return false;
+    std::ifstream in(persistPath_);
+    uint64_t persisted = 0;
+    if (!(in >> persisted) || persisted != wanted) return false;
+    in >> std::ws;
+    return in.eof() && !in.bad();
+}
+
 bool OidGenerator::persist(bool includeFreeList) {
     std::lock_guard<std::mutex> lock(mutex_);
     // An older instance must not publish a counter below a range reserved by

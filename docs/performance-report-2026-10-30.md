@@ -4,12 +4,17 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="reindex-publication-cost-20261210"></a>
+## 2026-12-10 · 最后替换索引文件时，也减少其他表的等待
+
+比较 `1bb4e2ee` 与本次改动。把 B-tree 重建停在同步换盘恢复记录的同一位置。旧版在普通表和 BRIN 表上的新写入均超过 200 毫秒的锁等待上限。新版在同步仍停着时完成了这两张表的查询、插入、更新和删除，已有的 BRIN 表事务也在同步恢复之前提交或撤销。这个试验证明操作不会等这一步完成，不衡量磁盘速度，也不保证其他阶段都不等待。带虚拟列的对照仍需等待，之后能完成事务。[并发与目录验证](test-report.md#reindex-publication-writes-20261210)
+
 <a id="reindex-other-table-cost-20261210"></a>
 ## 2026-12-10 · 单索引重建减少其他表的等待
 
 普通重建时，PostgreSQL 先锁索引所在的表，再锁需要替换的索引。SQLite 同时只有一个写事务，DuckDB 1.4 则允许同进程的多个线程写不冲突的数据。本库沿用自己的文件恢复流程，将耗时较长的扫描和构建留在目标表的锁内，只在确认定义和替换文件时再协调共享元数据。[PostgreSQL 18.6 源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/commands/indexcmds.c#L2759-L2843) · [SQLite 事务](https://www.sqlite.org/lang_transaction.html) · [DuckDB 1.4 并发](https://duckdb.org/docs/1.4/connect/concurrency)
 
-在独立连接中分别保持普通表和 BRIN 表的插入事务未提交，使用 200 毫秒锁等待上限重建第三张表的索引。旧版 `7cec3fba` 两次都在超时后返回 `55P03`，新版的调试构建分别用时 54.8 和 37.7 毫秒并成功。两版均验证了目标表有写入时会超时。超时和成功不是同一操作结果，不能用两者的耗时计算提速比例。另有暂停同步文件的测试，直接证明其他表的写入可与构建阶段重叠，最后替换时仍可能等待。[并发验证](test-report.md#reindex-other-table-writes-20261210)
+在独立连接中分别保持普通表和 BRIN 表的插入事务未提交，使用 200 毫秒锁等待上限重建第三张表的索引。旧版 `7cec3fba` 两次都在超时后返回 `55P03`，改动后的调试构建分别用时 54.8 和 37.7 毫秒并成功。两版均验证了目标表有写入时会超时。超时和成功不是同一操作结果，不能用两者的耗时计算提速比例。另有暂停同步文件的测试，证明其他表的写入可与构建阶段重叠。[并发验证](test-report.md#reindex-other-table-writes-20261210)
 
 另对比两个调试构建，无竞争时执行相同的 `REINDEX INDEX`。两轮交换次序，各组合先预热两次再计时七次，共 56 次计时。每次确认只有指定的索引换了文件，并核对表的完整查询结果。下表是客户端耗时中位数，单位毫秒。
 

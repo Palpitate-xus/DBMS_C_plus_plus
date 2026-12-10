@@ -3562,11 +3562,21 @@ CatalogManager::PersistResult CatalogManager::persistAllImpl(bool reloadInPlace,
     const auto catalogPath = std::filesystem::weakly_canonical(dbPath_, pathError);
     if (pathError) return PersistResult::Failed;
     const DatabaseMetadataWrite writer(catalogPath.parent_path());
-    if (!writer.acquired())
-        return writer.contended() ? PersistResult::Busy : PersistResult::Failed;
+    const bool verifyOnly = !writer.acquired();
+    std::optional<DatabaseMetadataWrite> observer;
+    if (verifyOnly) {
+        if (!writer.contended()) return PersistResult::Failed;
+        if (reloadInPlace || scope != WriteScope::All) return PersistResult::Busy;
+        // Transaction admission need not queue behind index file replacement
+        // if every catalog image and the OID counter are already current.
+        // A structural writer precludes even this read-only check.
+        observer.emplace(catalogPath.parent_path(), DatabaseMetadataWrite::ObserveCatalog{});
+        if (!observer->acquired()) return PersistResult::Busy;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     std::lock_guard<std::mutex> publicationLock(persistence_->publication->mutex);
     auto images = serializeAllLocked(scope).files;
+    if (verifyOnly && images != persistence_->baseline) return PersistResult::Busy;
     const bool scoped = scope != WriteScope::All;
     // A scoped write still checks the entire generation. The full
     // publisher owns missing-file repair and peer reload, if either is needed.
@@ -3605,6 +3615,7 @@ CatalogManager::PersistResult CatalogManager::persistAllImpl(bool reloadInPlace,
 #if defined(__linux__) && defined(O_PATH)
     if (useDirectoryFd && !directory.stillNamesDirectory()) return PersistResult::Failed;
 #endif
+    if (verifyOnly && (peerChanged || missingImage)) return PersistResult::Busy;
     if (scoped && (peerChanged || missingImage)) return PersistResult::RefreshRequired;
     if (peerChanged) {
         // No cross-cache merge is implied: retain unsaved local changes on a
@@ -3627,13 +3638,14 @@ CatalogManager::PersistResult CatalogManager::persistAllImpl(bool reloadInPlace,
             known->second.generation == current[image.first] &&
             known->second.image == image.second) {
             // A series of edits can restore the exact published image.
-            if (reusable && reusable->state == CatalogImageReuse::Changed) {
+            if (!verifyOnly && reusable && reusable->state == CatalogImageReuse::Changed) {
                 const auto saved = persistence_->baseline.find(image.first);
                 if (saved != persistence_->baseline.end() && saved->second == image.second)
                     reusable->save();
             }
             continue;
         }
+        if (verifyOnly) return PersistResult::Busy;
 
 #if defined(__linux__) && defined(O_PATH)
         if (useDirectoryFd && !directory.stillNamesDirectory()) return PersistResult::Failed;
@@ -3661,6 +3673,8 @@ CatalogManager::PersistResult CatalogManager::persistAllImpl(bool reloadInPlace,
         if (reusable) reusable->save();
         if (image.first == "namespace") invalidateNamespaceReads();
     }
+    if (verifyOnly)
+        return !oidGen_ || oidGen_->counterIsCurrent() ? PersistResult::Published : PersistResult::Busy;
     // Renaming a view cannot allocate a catalog object ID.
     if (oidGen_) {
         if (scope == WriteScope::ColumnDefinitions) {

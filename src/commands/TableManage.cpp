@@ -17415,6 +17415,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         dbPath(dbname) /
         ("." + tablename + std::string(kReindexSwapMarkerSuffix));
     bool swapMarkerPublished = false;
+    bool liveCachesDetached = false;
     bool discardPrivateFiles = true;
     const auto cleanupPending = [&]() {
         if (!discardPrivateFiles || swapMarkerPublished) return;
@@ -17458,7 +17459,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
             // Recovery may publish a replacement even when the marker's
             // directory fsync was the operation that failed. Never leave a
             // cached descriptor pointing at the generation recovery replaced.
-            evictLiveCaches();
+            if (!liveCachesDetached) evictLiveCaches();
             std::vector<ReindexSwapEntry> entries;
             entries.reserve(pending.size());
             for (const auto& index : pending) entries.push_back(index.swap);
@@ -17913,6 +17914,8 @@ DBStatus StorageEngine::rebuildTableIndexes(
         if (const auto status = checkIndexFileDestination(
                 *this, dbname, tbl, standalone->targetPath, swap.paired);
             status != DBStatus::OK) return finishFailure(status);
+        if (!standalone->writer->narrowToIndex(swap.target))
+            return finishFailure(DBStatus::LOCK_CONFLICT);
         publishLock.lock();
     }
 
@@ -17996,6 +17999,16 @@ DBStatus StorageEngine::rebuildTableIndexes(
         swapEntries.push_back(index.swap);
     }
 
+    if (standalone) {
+        // Once the old generation is flushed, detach it from this engine.
+        // The table lock keeps its users away and the exact-file fence
+        // protects ownership. Neither operation needs the common cache
+        // mutex held during the marker sync, renames or directory syncs.
+        evictLiveCaches();
+        liveCachesDetached = true;
+        publishLock.unlock();
+    }
+
     // fsync on each tree makes its bytes durable, but a newly created temp
     // filename is not crash-stable until its containing directory is synced.
     // The marker must never outlive the only recoverable replacement files.
@@ -18020,7 +18033,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
 
     // No reader can hold a table lock while the metadata lock is held. Close
     // every descriptor for the live generations before renaming them.
-    evictLiveCaches();
+    if (!liveCachesDetached) evictLiveCaches();
 
     for (const auto& entry : swapEntries) {
         std::error_code error;
@@ -18117,11 +18130,70 @@ static std::vector<std::string> tokenizeText(const std::string& text) {
     return tokens;
 }
 
+namespace {
+class IndexFileWriteFence {
+public:
+    template<class Resolve>
+    IndexFileWriteFence(StorageEngine& engine, const std::string& database,
+                        const std::string& table, bool refreshing, Resolve resolve)
+        : path_(refreshing && !hasVirtualColumns(engine.getTableSchema(database, table))
+                    ? resolve() : std::filesystem::path{}),
+          refreshing_(refreshing) {
+        const auto root = engine.dbPath(database);
+        writer_.emplace(root, path_);
+        if (!refreshing_ || !path_.empty()) return;
+        const int timeout = engine.getLockManager().getLockTimeout();
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout);
+        while (writer_->contended()) {
+            {
+                const DatabaseMetadataWrite observer(root, DatabaseMetadataWrite::ObserveCatalog{});
+                // Do not wait behind a structural writer. It may need the
+                // table mode held by this transaction. Exact-file publishers
+                // have already taken their relation locks while observers
+                // never need one. Neither can be waiting for this table.
+                if (!observer.acquired()) return;
+            }
+            checkForQueryInterrupt();
+            if (timeout > 0 && std::chrono::steady_clock::now() >= deadline) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            writer_.emplace(root);
+        }
+    }
+
+    bool acquired() const { return writer_->acquired(); }
+    bool allows(const std::filesystem::path& path, const TableSchema& table) const {
+        if (!refreshing_) return true;
+        struct stat status {};
+        // A virtual column may invoke user SQL. Preserve the structural
+        // fence for that builder, and don't stage a missing definition.
+        return (path_.empty() || (path == path_ && !hasVirtualColumns(table))) &&
+            ::lstat(path.c_str(), &status) == 0 && S_ISREG(status.st_mode);
+    }
+private:
+    static bool hasVirtualColumns(const TableSchema& table) {
+        return std::any_of(table.cols.begin(), table.cols.end(),
+                           [](const auto& col) { return col.generatedKind == 'v'; });
+    }
+
+    std::filesystem::path path_;
+    std::optional<DatabaseMetadataWrite> writer_;
+    bool refreshing_;
+};
+}  // namespace
+
 DBStatus StorageEngine::createFullTextIndex(const std::string& dbname,
                                              const std::string& tablename,
                                              const std::string& colname) {
+    return writeFullTextIndex(dbname, tablename, colname, IndexFileWrite::Create);
+}
+
+DBStatus StorageEngine::writeFullTextIndex(
+    const std::string& dbname, const std::string& tablename, const std::string& colname,
+    IndexFileWrite mode) {
     if (hasPartitionHeapWrites(dbname, tablename)) return DBStatus::FEATURE_NOT_SUPPORTED;
-    const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
+    const IndexFileWriteFence metadataWrite(*this, dbname, tablename, mode == IndexFileWrite::Refresh,
+        [&] { return fullTextIndexPath(dbname, tablename, colname); });
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
     TableSchema tbl = getTableSchema(dbname, tablename);
@@ -18133,6 +18205,7 @@ DBStatus StorageEngine::createFullTextIndex(const std::string& dbname,
     if (colIdx >= tbl.len()) return DBStatus::INVALID_VALUE;
 
     auto path = fullTextIndexPath(dbname, tablename, colname);
+    if (!metadataWrite.allows(path, tbl)) return DBStatus::LOCK_CONFLICT;
     const auto pathStatus = checkIndexFileDestination(*this, dbname, tbl, path);
     if (pathStatus != DBStatus::OK) return pathStatus;
     std::map<std::string, std::set<int64_t>> inverted;
@@ -18414,8 +18487,15 @@ static std::string serializeGinIndex(
 DBStatus StorageEngine::createGinIndex(const std::string& dbname,
                                         const std::string& tablename,
                                         const std::string& colname) {
+    return writeGinIndex(dbname, tablename, colname, IndexFileWrite::Create);
+}
+
+DBStatus StorageEngine::writeGinIndex(
+    const std::string& dbname, const std::string& tablename, const std::string& colname,
+    IndexFileWrite mode) {
     if (hasPartitionHeapWrites(dbname, tablename)) return DBStatus::FEATURE_NOT_SUPPORTED;
-    const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
+    const IndexFileWriteFence metadataWrite(*this, dbname, tablename, mode == IndexFileWrite::Refresh,
+        [&] { return ginIndexPath(dbname, tablename, colname); });
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
     TableSchema tbl = getTableSchema(dbname, tablename);
@@ -18427,6 +18507,7 @@ DBStatus StorageEngine::createGinIndex(const std::string& dbname,
     if (colIdx >= tbl.len()) return DBStatus::INVALID_VALUE;
 
     auto path = ginIndexPath(dbname, tablename, colname);
+    if (!metadataWrite.allows(path, tbl)) return DBStatus::LOCK_CONFLICT;
     const auto pathStatus = checkIndexFileDestination(*this, dbname, tbl, path);
     if (pathStatus != DBStatus::OK) return pathStatus;
     std::map<std::string, std::set<int64_t>> inverted;
@@ -18793,8 +18874,15 @@ static bool gistFileOwnerIsUnique(const StorageEngine& engine,
 DBStatus StorageEngine::createGiSTIndex(const std::string& dbname,
                                          const std::string& tablename,
                                          const std::string& colname) {
+    return writeGiSTIndex(dbname, tablename, colname, IndexFileWrite::Create);
+}
+
+DBStatus StorageEngine::writeGiSTIndex(
+    const std::string& dbname, const std::string& tablename, const std::string& colname,
+    IndexFileWrite mode) {
     if (hasPartitionHeapWrites(dbname, tablename)) return DBStatus::FEATURE_NOT_SUPPORTED;
-    const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
+    const IndexFileWriteFence metadataWrite(*this, dbname, tablename, mode == IndexFileWrite::Refresh,
+        [&] { return giSTIndexPath(dbname, tablename, colname); });
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
     TableSchema tbl = getTableSchema(dbname, tablename);
@@ -18806,6 +18894,7 @@ DBStatus StorageEngine::createGiSTIndex(const std::string& dbname,
     if (colIdx >= tbl.len()) return DBStatus::INVALID_VALUE;
 
     auto path = giSTIndexPath(dbname, tablename, colname);
+    if (!metadataWrite.allows(path, tbl)) return DBStatus::LOCK_CONFLICT;
     const auto pathStatus = checkIndexFileDestination(*this, dbname, tbl, path);
     if (pathStatus != DBStatus::OK) return pathStatus;
     std::string entryPayload;
@@ -19659,8 +19748,15 @@ std::vector<std::string> StorageEngine::getGiSTIndexedColumns(const std::string&
 DBStatus StorageEngine::createSPGiSTIndex(const std::string& dbname,
                                            const std::string& tablename,
                                            const std::string& colname) {
+    return writeSPGiSTIndex(dbname, tablename, colname, IndexFileWrite::Create);
+}
+
+DBStatus StorageEngine::writeSPGiSTIndex(
+    const std::string& dbname, const std::string& tablename, const std::string& colname,
+    IndexFileWrite mode) {
     if (hasPartitionHeapWrites(dbname, tablename)) return DBStatus::FEATURE_NOT_SUPPORTED;
-    const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
+    const IndexFileWriteFence metadataWrite(*this, dbname, tablename, mode == IndexFileWrite::Refresh,
+        [&] { return spGiSTIndexPath(dbname, tablename, colname); });
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
@@ -19674,6 +19770,7 @@ DBStatus StorageEngine::createSPGiSTIndex(const std::string& dbname,
         return DBStatus::INVALID_VALUE;
 
     auto path = spGiSTIndexPath(dbname, tablename, colname);
+    if (!metadataWrite.allows(path, tbl)) return DBStatus::LOCK_CONFLICT;
     const auto pathStatus = checkIndexFileDestination(*this, dbname, tbl, path);
     if (pathStatus != DBStatus::OK) return pathStatus;
     std::string entryPayload;
@@ -20127,12 +20224,17 @@ DBStatus StorageEngine::createBrinIndex(const std::string& dbname,
                                          const std::string& tablename,
                                          const std::string& colname,
                                          size_t pagesPerRange) {
+    return writeBrinIndex(dbname, tablename, colname, pagesPerRange, IndexFileWrite::Create);
+}
+
+DBStatus StorageEngine::writeBrinIndex(
+    const std::string& dbname, const std::string& tablename, const std::string& colname,
+    size_t pagesPerRange, IndexFileWrite mode) {
     if (hasPartitionHeapWrites(dbname, tablename)) return DBStatus::FEATURE_NOT_SUPPORTED;
-    const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
+    const IndexFileWriteFence metadataWrite(*this, dbname, tablename, mode == IndexFileWrite::Refresh,
+        [&] { return brinIndexPath(dbname, tablename, colname); });
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
-    if (pagesPerRange == 0) pagesPerRange = 64;
-    if (pagesPerRange > std::numeric_limits<uint32_t>::max()) return DBStatus::INVALID_VALUE;
     TableSchema tbl = getTableSchema(dbname, tablename);
     size_t colIdx = tbl.len();
     for (size_t i = 0; i < tbl.len(); ++i) {
@@ -20141,8 +20243,12 @@ DBStatus StorageEngine::createBrinIndex(const std::string& dbname,
     if (colIdx >= tbl.len()) return DBStatus::INVALID_VALUE;
 
     auto path = brinIndexPath(dbname, tablename, colname);
+    if (!metadataWrite.allows(path, tbl)) return DBStatus::LOCK_CONFLICT;
     const auto pathStatus = checkIndexFileDestination(*this, dbname, tbl, path);
     if (pathStatus != DBStatus::OK) return pathStatus;
+    if (mode == IndexFileWrite::Refresh) pagesPerRange = brinConfiguredRangeWidth(path);
+    if (pagesPerRange == 0) pagesPerRange = 64;
+    if (pagesPerRange > std::numeric_limits<uint32_t>::max()) return DBStatus::INVALID_VALUE;
     brin_index_format::TypedIndex index;
     index.pagesPerRange = static_cast<uint32_t>(pagesPerRange);
     index.heapPages = 1;
@@ -20720,34 +20826,33 @@ bool StorageEngine::rebuildSpecializedIndexes(
 
         bool rebuilt = true;
         for (const auto& column : fullTextColumns) {
-            if (createFullTextIndex(dbname, tablename, column) !=
+            if (writeFullTextIndex(dbname, tablename, column, IndexFileWrite::Refresh) !=
                 DBStatus::OK) {
                 rebuilt = false;
                 break;
             }
         }
         for (const auto& column : ginColumns) {
-            if (rebuilt && createGinIndex(dbname, tablename, column) !=
+            if (rebuilt && writeGinIndex(dbname, tablename, column, IndexFileWrite::Refresh) !=
                                DBStatus::OK) {
                 rebuilt = false;
             }
         }
         for (const auto& column : gistColumns) {
-            if (rebuilt && createGiSTIndex(dbname, tablename, column) !=
+            if (rebuilt && writeGiSTIndex(dbname, tablename, column, IndexFileWrite::Refresh) !=
                                DBStatus::OK) {
                 rebuilt = false;
             }
         }
         for (const auto& column : spgistColumns) {
-            if (rebuilt && createSPGiSTIndex(dbname, tablename, column) !=
+            if (rebuilt && writeSPGiSTIndex(dbname, tablename, column, IndexFileWrite::Refresh) !=
                                DBStatus::OK) {
                 rebuilt = false;
             }
         }
         for (const auto& column : brinColumns) {
-            const auto width = brinConfiguredRangeWidth(brinIndexPath(dbname, tablename, column));
-            if (rebuilt && createBrinIndex(
-                               dbname, tablename, column, width) !=
+            if (rebuilt && writeBrinIndex(
+                               dbname, tablename, column, 0, IndexFileWrite::Refresh) !=
                                DBStatus::OK) {
                 rebuilt = false;
             }

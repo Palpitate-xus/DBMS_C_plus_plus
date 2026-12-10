@@ -44,6 +44,45 @@ int main() {
     }
     const auto after = DatabaseMetadataWrite::quiescentGeneration();
     assert(after && after != before);
+
+    const auto database = root / "left";
+    const auto index = database / "a.idx";
+    std::filesystem::create_directory_symlink(database, root / "same-left");
+    {
+        DatabaseMetadataWrite replacement(database);
+        assert(replacement.acquired());
+        {
+            const DatabaseMetadataWrite nested(database);
+            assert(nested.acquired());
+            assert(!replacement.narrowToIndex(index));
+        }
+        assert(replacement.narrowToIndex(index));
+        assert(!DatabaseMetadataWrite::quiescentGeneration());
+        auto check = std::async(std::launch::async, [&] {
+            const DatabaseMetadataWrite catalogReader(database, DatabaseMetadataWrite::ObserveCatalog{});
+            const DatabaseMetadataWrite alias(root / "same-left", root / "same-left" / "a.idx");
+            const DatabaseMetadataWrite samePath(database, database / "." / "a.idx");
+            const DatabaseMetadataWrite different(database, database / "b.idx");
+            const DatabaseMetadataWrite changeDefinition(database);
+            assert(catalogReader.acquired() && different.acquired());
+            assert(!alias.acquired() && alias.contended());
+            assert(!samePath.acquired() && samePath.contended());
+            assert(!changeDefinition.acquired() && changeDefinition.contended());
+            assert(!DatabaseMetadataWrite::quiescentGeneration());
+        });
+        check.get();
+    }
+    const auto replaced = DatabaseMetadataWrite::quiescentGeneration();
+    assert(replaced && replaced != after);
+    {
+        const DatabaseMetadataWrite observer(database, DatabaseMetadataWrite::ObserveCatalog{});
+        const DatabaseMetadataWrite writer(database);
+        assert(observer.acquired());
+        assert(!writer.acquired() && writer.contended());
+        assert(DatabaseMetadataWrite::quiescentGeneration() == replaced);
+    }
+    const DatabaseMetadataWrite structural(database);
+    assert(structural.acquired());
     std::filesystem::remove_all(root);
-    std::cout << "[METADATA GENERATION] nested, contended and independent publishers checked\n";
+    std::cout << "[METADATA GENERATION] structural, exact-file and catalog observer fences checked\n";
 }

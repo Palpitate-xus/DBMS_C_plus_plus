@@ -3356,7 +3356,7 @@ SHOW INDEX FROM users;
 
 表上有多个索引时，`REINDEX INDEX` 按索引名重建其中一个。例如，`REINDEX INDEX public.idx_name;` 只重建 `public` 里的 `idx_name`。省略架构名时，按当前搜索路径找索引。要重建同一张表上的所有索引，用 `REINDEX TABLE users;`。
 
-重建会等待目标表的写入事务结束。独立重建正在等待时，已经执行过 `PREPARE TRANSACTION` 的事务仍可提交或撤销。单独重建普通索引时，扫描数据和生成新索引期间，其他表可以继续写入。最后替换索引文件时，其他表的操作仍可能等待。对目标表的读取和写入仍可能被挡住。事务内重建、带表达式或条件的索引仍采用原有方式。暂不支持并发重建或重建整个分区索引。[其他表的写入测试](test-report.md#reindex-other-table-writes-20261210) · [索引选择测试](test-report.md#reindex-single-target-20261210)
+重建会等待目标表的写入事务结束。独立重建正在等待时，已经执行过 `PREPARE TRANSACTION` 的事务仍可提交或撤销。单独重建普通索引时，其他表通常可以继续查询和写入，包括最后替换文件时。需要更新系统目录，或维护含虚拟列的表上的索引时，仍可能等待。目标表的读写仍可能被挡住，事务内重建以及带表达式或条件的索引仍采用原有方式。暂不支持并发重建或重建整个分区索引。[换文件时的读写测试](test-report.md#reindex-publication-writes-20261210) · [索引选择测试](test-report.md#reindex-single-target-20261210)
 
 对没有虚拟列的表，单独执行一条不涉及索引表达式或筛选条件的 `REINDEX INDEX` 时，不会先备份整个数据库。数据库仍先生成并同步新索引，再替换旧文件。事务内重建、一次请求中共用事务的多条语句，以及需要计算索引表达式或筛选条件的重建，继续保留原来的事务备份。[崩溃恢复测试](test-report.md#standalone-reindex-recovery-20261210)
 

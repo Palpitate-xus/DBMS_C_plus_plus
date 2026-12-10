@@ -1,3 +1,4 @@
+// test_link_flags: -Wl,--wrap=fsync
 #include "access/BPTree.h"
 #include "catalog/CatalogService.h"
 #include "catalog/type_registry.h"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -17,11 +19,41 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <sys/stat.h>
+#include <unistd.h>
 
 extern dbms::StorageEngine g_engine;
+extern "C" int __real_fsync(int fd);
+
+namespace {
+
+struct MarkerWait {
+    std::promise<void>& reached;
+    std::future<void>& resume;
+};
+thread_local MarkerWait* markerWait = nullptr;
+
+} // namespace
+
+extern "C" int __wrap_fsync(int fd) {
+    if (markerWait) {
+        char descriptor[64], path[4096];
+        std::snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", fd);
+        const auto length = ::readlink(descriptor, path, sizeof(path));
+        if (length > 0 &&
+            std::string_view(path, static_cast<size_t>(length)).find("/.t.reindex_swap.tmp.") !=
+                std::string_view::npos) {
+            auto& gate = *markerWait;
+            markerWait = nullptr;
+            gate.reached.set_value();
+            gate.resume.wait();
+        }
+    }
+    return __real_fsync(fd);
+}
 
 namespace {
 
@@ -500,6 +532,57 @@ void test_standalone_reindex_stages_without_excluding_other_tables() {
     cleanupTestDb(testName);
 }
 
+void test_standalone_reindex_marker_does_not_stop_unrelated_commits() {
+    using dbms::DBStatus;
+    using namespace std::chrono_literals;
+
+    const std::string testName = "reindex_publish_phase";
+    const std::string database = testDbPath(testName);
+    cleanupTestDb(testName);
+    const TestRow row = {"1", "alpha", "one"};
+    createIndexedTable(database, {row});
+    dbms::TableSchema other;
+    other.tablename = "other";
+    other.append(dbms::makeIntColumn("id", false, 4, true));
+    assert(g_engine.createTable(database, other) == DBStatus::OK);
+    assert(g_engine.createBrinIndex(database, "other", "id", 2) == DBStatus::OK);
+    // Exercise admission with a real, already durable cached catalog.
+    (void)g_engine.catalogService().get(database);
+    assert(g_engine.catalogService().persistAll(database));
+
+    std::promise<void> reached, release;
+    auto atMarker = reached.get_future();
+    auto resume = release.get_future();
+    auto reindex = std::async(std::launch::async, [&] {
+        MarkerWait gate{reached, resume};
+        markerWait = &gate;
+        const auto result = g_engine.tryStandaloneReindex(database, [] {
+            return dbms::StorageEngine::ReindexBinding{"t", {"t_pkey", "primary", {}}};
+        });
+        markerWait = nullptr;
+        return result;
+    });
+    assert(atMarker.wait_for(10s) == std::future_status::ready);
+
+    auto writer = std::async(std::launch::async, [&] {
+        assert(g_engine.beginTransaction(database) == DBStatus::OK);
+        assert(g_engine.insert(database, "other", {{"id", "3"}}) == DBStatus::OK);
+        return g_engine.commitTransaction();
+    });
+    const bool committedBeforeFsync = writer.wait_for(5s) == std::future_status::ready;
+    assert(reindex.wait_for(0s) != std::future_status::ready);
+    release.set_value();
+    assert(committedBeforeFsync && "unrelated BRIN transaction must finish while marker is unsynced");
+    assert(writer.get() == DBStatus::OK);
+    assert(reindex.wait_for(10s) == std::future_status::ready);
+    assert(reindex.get() == DBStatus::OK);
+    int64_t rid = -1;
+    assert(g_engine.getPKIndex(database, "other")->search("3", rid));
+    assertIndexed(database, {row});
+    assertNoReindexArtifacts(database);
+    cleanupTestDb(testName);
+}
+
 void test_tde_sidecars_follow_rebuilt_indexes() {
     using dbms::DBStatus;
     using dbms::PageCrypto;
@@ -637,6 +720,7 @@ int main() {
     test_reindex_preserves_inflight_transaction_state();
     test_standalone_reindex_allows_prepared_writer_to_finish();
     test_standalone_reindex_stages_without_excluding_other_tables();
+    test_standalone_reindex_marker_does_not_stop_unrelated_commits();
     test_tde_sidecars_follow_rebuilt_indexes();
     test_interrupted_tde_swap_recovers_on_startup();
     finalCleanupTestData();

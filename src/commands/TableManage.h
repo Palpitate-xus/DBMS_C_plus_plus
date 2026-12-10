@@ -2276,6 +2276,17 @@ private:
         bool contained, GiSTOrderingRole ordering = GiSTOrderingRole::SqlScalar) const;
 
     enum class IndexRebuildSource { Heap, EmptyHeap };
+    enum class IndexFileWrite { Create, Refresh };
+    DBStatus writeFullTextIndex(const std::string& dbname, const std::string& tablename,
+                               const std::string& colname, IndexFileWrite mode);
+    DBStatus writeGinIndex(const std::string& dbname, const std::string& tablename,
+                               const std::string& colname, IndexFileWrite mode);
+    DBStatus writeGiSTIndex(const std::string& dbname, const std::string& tablename,
+                               const std::string& colname, IndexFileWrite mode);
+    DBStatus writeSPGiSTIndex(const std::string& dbname, const std::string& tablename,
+                               const std::string& colname, IndexFileWrite mode);
+    DBStatus writeBrinIndex(const std::string& dbname, const std::string& tablename,
+                               const std::string& colname, size_t pagesPerRange, IndexFileWrite mode);
     struct StandaloneReindexBuild;
     DBStatus reindexSelected(const std::string& dbname, const std::string& tablename,
                              const NamedIndexInfo* target, size_t* rebuiltCount,
