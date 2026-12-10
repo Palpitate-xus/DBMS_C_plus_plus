@@ -9,7 +9,7 @@
 
 独立的 C++ 测试检查同一数据库的重入、其他线程竞争以及不同数据库各自的元数据写入。只要仍有写入者，就不使用先前的空目录结果。PostgreSQL 18.6 通过 21 项对应 SQL 检查，不使用本库的磁盘标记或触发器内索引创建方式。[并发检查](../tests/database_metadata_generation_test.cpp) · [目录读取次数](performance-report-2026-10-30.md#specialized-index-directory-cost-20261202)
 
-本次调试构建还通过了共 18 组相关回归（含上面的专项测试）。旧的索引重建测试要求写入事务尚未结束时就能完成重建，改动前后各单独复跑两次，均在这个断言失败。新断言要求观察到重建线程正在等写入事务，再分别检查插入和删除提交、撤销后的主键、普通索引和复合索引。两个调试构建均通过。PostgreSQL 18.6 的四个对应场景中，`pg_locks` 显示重建请求在等待表的 `ShareLock`，写入事务结束后才完成，结果与预期一致。这里只对照写入等待，没有验证两库对读取使用相同的锁。[本库回归](../tests/reindex_atomicity_test.cpp) · [PostgreSQL 的 REINDEX 说明](https://www.postgresql.org/docs/18/sql-reindex.html)
+调试构建和正常 CMake 优化构建均通过 18 组相关回归（含上面的专项测试）。旧的索引重建测试要求写入事务尚未结束时就能完成重建，改动前后各单独复跑两次，均在这个断言失败。新断言要求观察到重建线程正在等写入事务，再分别检查插入和删除提交、撤销后的主键、普通索引和复合索引。两个调试构建均通过。PostgreSQL 18.6 的四个对应场景中，`pg_locks` 显示重建请求在等待表的 `ShareLock`，写入事务结束后才完成，结果与预期一致。这里只对照写入等待，没有验证两库对读取使用相同的锁。[本库回归](../tests/reindex_atomicity_test.cpp) · [PostgreSQL 的 REINDEX 说明](https://www.postgresql.org/docs/18/sql-reindex.html)
 
 <a id="empty-publication-insert-20261202"></a>
 ## 2026-12-02 · 批量写入不会漏记新开启的复制
