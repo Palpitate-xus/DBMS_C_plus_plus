@@ -34,23 +34,22 @@ def main():
     # snapshot. Actual build/header/changelog/package version checks remain in
     # version_consistency_test.py.
     headings = re.findall(r"^## (.+)$", readme, re.MULTILINE)
-    assert headings and headings[0] == "快速开始" and "最近更新" in headings, headings
-    introduction, rest = readme.split("## 快速开始", 1)
-    quick_start, _ = rest.split("## 最近更新", 1)
-    assert "<details" not in introduction + quick_start
-    assert "SQL" in introduction and "psql" in introduction
+    assert headings == ["最近更新"], headings
+    introduction, updates = readme.split("## 最近更新", 1)
+    assert "<details" not in introduction
+    assert "psql" in introduction
     manual = read("docs/MANUAL.md")
-    for anchor, heading in (("编译", "### 编译"), ("运行", "### 运行"),
+    for anchor, heading in (("1-快速开始", "## 1. 快速开始"),
                             ("first-query", '<a id="first-query"></a>')):
-        assert f"(docs/MANUAL.md#{anchor})" in quick_start
+        assert f"(docs/MANUAL.md#{anchor})" in introduction
         assert heading in manual
-    assert "(docs/README.md)" in quick_start
+    assert "(docs/README.md)" in introduction
     assert "cmake --build" in manual.split("### 编译", 1)[1].split("### 运行", 1)[0]
     example = manual.split('<a id="first-query"></a>', 1)[1].split('<a id=', 1)[0]
     assert re.search(r"```sql\n.*?SELECT .*?\n```", example, re.S)
 
     def cards(document):
-        return re.findall(r"^<details>\n<summary>(.+)</summary>\n\n([^\n]+)",
+        return re.findall(r"^<details>\n<summary>(.+)</summary>\n\n[^\n]+",
                           document, re.MULTILINE)
 
     latest = cards(readme)
@@ -61,10 +60,11 @@ def main():
     assert changelog.count("<details") == changelog.count("</details>") == 3
     assert changelog.startswith("# 更新日志\n")
     # Catch reports or older entries accidentally left visible between cards.
-    for section in (readme.split("## 最近更新", 1)[1], changelog[len("# 更新日志"):]):
+    for section, target in ((updates, "CHANGELOG.md"),
+                            (changelog[len("# 更新日志"):], "docs/archive/CHANGELOG.md")):
         outside_cards = re.sub(r"^<details>\n.*?^</details>$", "", section, flags=re.M | re.S)
         link = re.fullmatch(r"\[([^\]\n]+)\]\(([^)]+)\)", outside_cards.strip())
-        assert link and link.group(2) == "docs/archive/CHANGELOG.md", outside_cards
+        assert link and link.group(2) == target, outside_cards
     for stale_marker in (*canonical, "发行标识为 v", "当前状态（", "性能与并发硬化轮次",
                          "### 并发测试结果", "### 新增功能 (Phase"):
         assert stale_marker not in readme, "README retains %s" % stale_marker
