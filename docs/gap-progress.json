@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-10 Convert SQL text into actual fields of registered composite types",
+      "gap_ids": ["TYPE-17", "PROTO-04", "PROTO-05"],
+      "status": "partial",
+      "evidence": ["src/common/SqlRecordText.h", "src/expression/NamedRecordInput.h", "src/parser/query_binding.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/named_record_input_protocol_e2e_test.py", "tests/sql_record_text_test.cpp"],
+      "verification": [
+        "A shared PostgreSQL 18.6 fixture checks SQL text conversions, actual nested field OIDs, integer overflow, character limits, binary output, and ordinary INSERT and UPDATE inputs through text and Parse-only requests.",
+        "The local fixture preserves assigned values and actual type identities across savepoint rollback and crash restart. Named composite Bind input, domain fields, enum arrays and object references are not included."
+      ]
+    },
+    {
       "issue": "2026-12-10 Update one or more fields of an ordinary stored named composite",
       "gap_ids": ["TYPE-17", "PROTO-04", "PROTO-05"],
       "status": "partial",

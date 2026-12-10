@@ -14,17 +14,17 @@ inline bool whitespace(char ch) {
     return std::isspace(static_cast<unsigned char>(ch));
 }
 
-// A closed parenthesis ends this level. Nested records are quoted field
-// contents and decoded separately against their own declaration.
-inline std::optional<Fields> parse(std::string_view text, size_t width, bool legacyBackslashes = false) {
+// Visit fields in input order. A SQL converter can report a field's input
+// error before syntax later in the record is inspected. Physical readers
+// below simply collect the bytes without performing SQL conversions.
+template<class FieldVisitor>
+bool scan(std::string_view text, size_t width, FieldVisitor&& fieldVisitor, bool legacyBackslashes = false) {
     size_t pos = 0;
     while (pos < text.size() && whitespace(text[pos])) ++pos;
-    if (pos == text.size() || text[pos++] != '(') return {};
-    Fields fields;
-    fields.reserve(width);
+    if (pos == text.size() || text[pos++] != '(') return false;
     for (size_t i = 0; i < width; ++i) {
-        if (pos == text.size()) return {};
-        if (text[pos] == ',' || text[pos] == ')') fields.emplace_back();
+        if (pos == text.size()) return false;
+        if (text[pos] == ',' || text[pos] == ')') fieldVisitor(i, std::nullopt);
         else {
             std::string field;
             bool quoted = false;
@@ -33,7 +33,7 @@ inline std::optional<Fields> parse(std::string_view text, size_t width, bool leg
                 if (!quoted && (ch == ',' || ch == ')')) break;
                 ++pos;
                 if (ch == '\\' && !legacyBackslashes) {
-                    if (pos == text.size()) return {};
+                    if (pos == text.size()) return false;
                     field += text[pos++];
                 } else if (ch == '"') {
                     if (quoted && pos < text.size() && text[pos] == '"') {
@@ -41,14 +41,22 @@ inline std::optional<Fields> parse(std::string_view text, size_t width, bool leg
                     } else quoted = !quoted;
                 } else field += ch;
             }
-            if (quoted) return {};
-            fields.emplace_back(std::move(field));
+            if (quoted || pos == text.size()) return false;
+            fieldVisitor(i, std::move(field));
         }
-        if (i + 1 < width && (pos == text.size() || text[pos++] != ',')) return {};
+        if (i + 1 < width && (pos == text.size() || text[pos++] != ',')) return false;
     }
-    if (pos == text.size() || text[pos++] != ')') return {};
+    if (pos == text.size() || text[pos++] != ')') return false;
     while (pos < text.size() && whitespace(text[pos])) ++pos;
-    if (pos != text.size()) return {};
+    return pos == text.size();
+}
+
+inline std::optional<Fields> parse(std::string_view text, size_t width, bool legacyBackslashes = false) {
+    Fields fields;
+    fields.reserve(width);
+    if (!scan(text, width, [&](size_t, std::optional<std::string> field) {
+            fields.push_back(std::move(field));
+        }, legacyBackslashes)) return {};
     return fields;
 }
 

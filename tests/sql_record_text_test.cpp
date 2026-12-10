@@ -6,6 +6,7 @@
 using dbms::sql_record_text::Fields;
 using dbms::sql_record_text::parse;
 using dbms::sql_record_text::render;
+using dbms::sql_record_text::scan;
 
 int main() {
     size_t controls = 0;
@@ -29,5 +30,18 @@ int main() {
           "new doubled backslashes decode to their original lengths");
     for (const auto* invalid : {"(1)", "(1,2,3)", "(1,2)surplus", "(1,\"abc)", "(1,2\\)", "1,2)"})
         check(!parse(invalid, 2), "invalid delimiters or field count were accepted");
+    Fields visited;
+    const auto collect = [&](size_t i, std::optional<std::string> field) {
+        if (i != visited.size()) throw std::runtime_error("field input order");
+        visited.push_back(std::move(field));
+    };
+    check(!scan("(32)", 2, collect) && visited == Fields{"32"},
+          "earlier fields must be visible before a missing-field error");
+    visited.clear();
+    check(!scan("(32,\"unfinished)", 2, collect) && visited == Fields{"32"},
+          "an unfinished field must not reach its input converter");
+    visited.clear();
+    check(scan("(a\\,b,)", 2, collect) && visited == Fields{"a,b", std::nullopt},
+          "unquoted escape and absent field reach the converter distinctly");
     std::cout << "SQL_RECORD_TEXT_COMPLETE " << controls << '\n';
 }

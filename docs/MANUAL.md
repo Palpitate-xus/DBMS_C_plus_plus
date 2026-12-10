@@ -3843,6 +3843,19 @@ RETURNING id, (info).item_id, (info).note;
 
 如果整组值原来是 `NULL`，只写入备注时，其他字段仍是 `NULL`。一次修改多个字段时，等号右边读取的是修改前的值。这里介绍的是直接更新普通表，暂不包括通过视图更新、`UPDATE … FROM` 或把单个字段设成 `DEFAULT`。[测试范围](test-report.md#composite-field-update-20261210)
 
+<a id="input-composite-text"></a>
+### 从文本读入一组值
+
+如果已经有一段按字段写好的文本，可以用 `CAST` 或 `::` 转成自定义类型。下面用前面的商品信息类型。商品编号会按整数读取，所以 `007` 会变成 `7`。
+
+```sql
+SELECT CAST('(007,"待发货,已核对")' AS saved_item_info) AS info;
+INSERT INTO saved_items VALUES (4, '(8,"")'), (5, '(9,)');
+SELECT id, (info).item_id, (info).note FROM saved_items WHERE id >= 4 ORDER BY id;
+```
+
+第一条查询返回 `(7,"待发货,已核对")`。写入的两行分别是编号 `8`、空备注，以及编号 `9`、未填备注。含逗号的备注用双引号围起来。字段长度或类型不对会报错，例如整数不能填成 `abc`。还没写成文本时，直接用 `ROW(...)` 通常更容易读。[测试范围](test-report.md#named-record-input-20261210)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 

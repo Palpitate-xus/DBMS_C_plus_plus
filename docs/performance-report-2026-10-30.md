@@ -4,6 +4,32 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="named-record-input-cost-20261210"></a>
+## 2026-12-10 · 从固定文本或表中的文本读入一组值
+
+PostgreSQL 按类型目录查找各字段的输入方法，并保留这些查找结果，避免每项都重新查询目录。DuckDB 的结构类型转换可以按字段名对应。SQLite 的行值用于比较和多列赋值，不是可以从文本读入的列类型。本库准备查询时确定各字段类型。对支持的固定文字输入，只转换一次，之后每行使用已转换的值；从表里读取的文字仍会逐行转换。[PostgreSQL 的复合值输入](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/rowtypes.c#L104-L155) · [DuckDB 的结构转换](https://duckdb.org/docs/1.4/sql/data_types/struct) · [SQLite 的行值](https://www.sqlite.org/rowvalue.html#syntax)
+
+分别准备 128 和 512 行。`k` 从 1 递增，其他列每行都相同。`n` 为 `243`，`note` 为 `note` 后接 80 个 `x`，`ok` 为 `true`。`line` 是同样内容的文本，把数字写成 `+00243`，布尔值写成 `yes`。每次用 `INSERT … VALUES` 写 32 行。下面第三条查询里的文字与 `line` 完全相同；不要用拼接表达式替代文字常量，否则测到的是运行时转换。
+
+```sql
+CREATE TYPE perf_rec AS (n smallint, note text, ok boolean);
+CREATE TABLE perf_rows (k int PRIMARY KEY, n smallint, note text, ok boolean, line text);
+
+SELECT k, ROW(n,note,ok)::perf_rec AS shown FROM perf_rows ORDER BY k;
+SELECT k, CAST(line AS perf_rec) AS shown FROM perf_rows ORDER BY k;
+SELECT k, CAST('(+00243,notexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,yes)' AS perf_rec) AS shown
+FROM perf_rows ORDER BY k;
+```
+
+新旧版均为 C++17 `-O0`，使用独立数据库，服务端和客户端固定在同一个逻辑 CPU。旧版 SHA-256 为 `e0187904dbc4f482f7d3b97a07a04761a6fc642bed99aefafcb0666fd8ee5448`，新版见[功能测试](test-report.md#named-record-input-20261210)。交替执行两轮，每轮预热三次、计时七次，共 112 次计时。每次均核对全部结果、列名、类型编号和返回行数。下表是从发出普通查询到收到完整结果的两轮中位数，单位毫秒。
+
+| 行数 | 旧版 `ROW` | 新版 `ROW` | 新版读表中文字 | 新版读固定文字 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 133.814 / 127.707 | 113.437 / 118.599 | 87.409 / 85.825 | 61.221 / 48.081 |
+| 512 | 378.348 / 393.496 | 392.322 / 385.126 | 278.259 / 281.657 | 132.941 / 119.364 |
+
+在结果相同的负载下，固定文字比逐行转换少用约 30% 至 58% 的时间。旧版文字转换没有返回正确类型，因此不能作为同等工作的基线。相同的 `ROW` 查询在 512 行两轮有升有降。此处只比较调试构建的普通查询，不代表不同内容需要逐行转换时也有相同收益，也不代表优化构建、并发或 PostgreSQL 的查询速度。
+
 <a id="composite-field-update-cost-20261210"></a>
 ## 2026-12-10 · 改一个字段与重写整组值的耗时
 

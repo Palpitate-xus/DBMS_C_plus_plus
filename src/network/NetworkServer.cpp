@@ -27,6 +27,7 @@
 #include "executor/ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
 #include "parser/CompositeExpansionSyntax.h"
+#include "parser/UpdateAssignmentTarget.h"
 #include "TableManage.h"
 #include "permissions.h"
 #include "PostgresProtocol.h"
@@ -3406,6 +3407,18 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
     bool candidate=false,tableDescriptor=false;
     bool boundProjectionSeen = false;
     std::shared_ptr<CatalogManager> routineTypes;
+    DatumMetadataContextPtr recordTypes;
+    const auto markRecordCast = [&](const std::string& spelling) {
+        if (!sourceSql || database.empty()) return;
+        CatalogManager::QualifiedName name;
+        if (!CatalogManager::parseQualifiedName(spelling, name, true) || name.schema == "pg_catalog" ||
+            (name.schema.empty() && spelling.find('"') == std::string::npos && mapBuiltinTypeNameToOid(name.name)))
+            return;
+        if (!recordTypes) recordTypes = g_engine.prepareDatumMetadataContext(database);
+        const auto type = recordTypes->declaration(spelling, 0);
+        if (type && type->kind == DatumKind::Record && type->actualOid == type->codecOid && type->actualOid != 2249)
+            boundProjectionSeen = candidate = tableDescriptor = true;
+    };
     const auto storedDescriptor = [&](const std::string& schema, const std::string& name) {
         const auto overloads = g_engine.getUDFOverloads(database, name, schema);
         if (needsTableDescriptor && !select->fromClause) for (const auto& routine : overloads) {
@@ -3504,12 +3517,18 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                 boundProjectionSeen = candidate = tableDescriptor = true;
                 return ordinary(binary->left.get());
             }
+            if (binary->op == "::")
+                if (const auto* spelling = dynamic_cast<const LiteralExpr*>(binary->right.get()))
+                    markRecordCast(spelling->value);
             return ordinary(binary->left.get()) && (binary->op=="::" || ordinary(binary->right.get()));
         }
         if(const auto* quantified=dynamic_cast<const QuantifiedComparisonExpr*>(expression))
             return ordinary(quantified->left.get()) && ordinary(quantified->right.get());
         if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(expression))return ordinary(unary->operand.get());
-        if(const auto* cast=dynamic_cast<const CastExpr*>(expression))return ordinary(cast->operand.get());
+        if(const auto* cast=dynamic_cast<const CastExpr*>(expression)) {
+            markRecordCast(cast->typeName);
+            return ordinary(cast->operand.get());
+        }
         if(const auto* conditional=dynamic_cast<const CaseExpr*>(expression)) {
             boundProjectionSeen = true;
             candidate = tableDescriptor = true;
@@ -3988,6 +4007,68 @@ void validatePreparedScalarArithmetic(const ProtocolQuerySyntax& querySyntax,Ses
     }
     (void)g_engine.prepareBoundQuery(session.currentDB,sql,protocolMetadataParameters(session,inferred));
     parameterOids = std::move(inferred);
+}
+
+// An ordinary INSERT/UPDATE text input to an actual composite column is a
+// field conversion during analysis, even for an UPDATE with no output or no
+// matching rows. This accepts no Bind payload and opens no data row.
+void validatePreparedRecordTextAssignments(const ProtocolQuerySyntax& syntax, Session& session,
+                                             const std::vector<uint32_t>& parameterOids) {
+    if (!parameterOids.empty() || session.currentDB.empty()) return;
+    const auto* statement = syntax.parse().stmt.get();
+    const auto input = [](const Expr* expr) {
+        if (!expr || expr->preparedSubquery) return false;
+        if (const auto* literal = dynamic_cast<const LiteralExpr*>(expr))
+            return !literal->value.empty() && literal->value.front() == '\'';
+        if (dynamic_cast<const CastExpr*>(expr)) return true;
+        const auto* cast = dynamic_cast<const BinaryOpExpr*>(expr);
+        return cast && cast->op == "::";
+    };
+    const std::string* table = nullptr;
+    std::set<std::string> names;
+    std::set<size_t> positions;
+    const auto remember = [&](const std::string& spelling) {
+        CatalogManager::QualifiedName column;
+        if (CatalogManager::parseQualifiedName(spelling, column, true) && column.schema.empty())
+            names.insert(column.name);
+    };
+    if (const auto* insert = dynamic_cast<const InsertStmt*>(statement)) {
+        if (insert->values.empty() || insert->selectSource || !insert->conflictAction.empty()) return;
+        table = &insert->tableName;
+        for (const auto& row : insert->values) for (size_t i = 0; i < row.size(); ++i) {
+            if (!input(row[i].get())) continue;
+            if (insert->columns.empty()) positions.insert(i);
+            else if (i < insert->columns.size()) remember(insert->columns[i]);
+        }
+    } else if (const auto* update = dynamic_cast<const UpdateStmt*>(statement)) {
+        if (update->fromClause || !update->whereCurrentOf.empty()) return;
+        table = &update->tableName;
+        for (const auto& [spelling, value] : update->setClauses) if (input(value.get())) {
+            const auto path = update_target_detail::path(spelling);
+            remember(path.empty() ? spelling : path.front());
+        }
+    }
+    if (!table || (names.empty() && positions.empty())) return;
+    CatalogManager::QualifiedName target;
+    if (!CatalogManager::parseQualifiedName(*table, target, true)) return;
+    auto path = target.schema.empty() ? effectiveRelationSearchPath(&session)
+        : std::vector<std::string>{target.schema == "pg_temp" ? sessionTempSchemaName(session) : target.schema};
+    auto catalog = g_engine.catalogService().acquire(session.currentDB);
+    const auto relation = catalog->resolveRelationSnapshot(target.name, path);
+    if (!relation || relation->relkind != 'r') return;
+    const auto attributes = catalog->findAttributesByNum(relation->oid);
+    size_t ordinal = 0;
+    for (const auto& column : attributes) {
+        if (column.attnum < 1 || column.attisdropped) continue;
+        const bool assigned = names.count(column.attname) || positions.count(ordinal);
+        ++ordinal;
+        if (!assigned) continue;
+        const auto type = catalog->getType(column.atttypid);
+        if (!type || type->typtype != 'c') continue;
+        ProtocolSessionScope scope(session);
+        (void)g_engine.prepareBoundQuery(session.currentDB, syntax.sql());
+        return;
+    }
 }
 
 // Bind integer comparisons and length-qualified network-to-character casts
@@ -9720,6 +9801,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         analyzePreparedOrderedAggregateOrExtremum(syntax,session,parameterTypes);
                         validatePreparedStoredSignatures(syntax,session,parameterTypes);
                         validatePreparedScalarArithmetic(syntax,session,parameterTypes);
+                        validatePreparedRecordTextAssignments(syntax,session,parameterTypes);
                         validatePreparedColumnInputs(syntax,session,parameterTypes);
                         inferProtocolRowCountParameters(syntax, session, parameterTypes);
                         const auto* statement = syntax.parse().stmt.get();

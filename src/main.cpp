@@ -23676,6 +23676,14 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
     // namespace or a discarded preparation-time operand coercion.
     dbms::ExprEvaluator routineMetadata;routineMetadata.setCurrentDB(session.currentDB);
     bool comparisonCandidate=false;
+    dbms::DatumMetadataContextPtr recordCastMetadata;
+    const auto namedRecordInput=[&](const string& type) {
+        if (type.empty() || type.front() != '"' || type.find("\".\"") == string::npos) return false;
+        if (!recordCastMetadata) recordCastMetadata = g_engine.prepareDatumMetadataContext(session.currentDB);
+        const auto declaration = recordCastMetadata->declaration(type, 0);
+        return declaration && declaration->kind == dbms::DatumKind::Record &&
+            declaration->actualOid == declaration->codecOid;
+    };
     function<bool(const dbms::Expr*)> requiresPreparedValue=[&](const dbms::Expr* value) {
         if(!value)return false;
         if(containsPreparedPattern(value))return true;
@@ -23695,14 +23703,14 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
             if(binary->comparison && binary->comparison->enumTypeOid)return true;
             if(binary->op=="::")if(const auto* target=dynamic_cast<const dbms::LiteralExpr*>(binary->right.get())) {
                 const auto type=dbms::ExprHelper::declaredTypeInput(target->value,session.currentDB);
-                if(type=="regtype" || type=="record")return true;
+                if(type=="regtype" || type=="record" || namedRecordInput(type))return true;
             }
             return requiresPreparedValue(binary->left.get()) || (binary->op!="::" && requiresPreparedValue(binary->right.get()));
         }
         if(const auto* unary=dynamic_cast<const dbms::UnaryOpExpr*>(value))return unary->op=="+" || unary->op=="-" || requiresPreparedValue(unary->operand.get());
         if(const auto* cast=dynamic_cast<const dbms::CastExpr*>(value)) {
             const auto type=dbms::ExprHelper::declaredTypeInput(cast->typeName,session.currentDB);
-            return type=="regtype" || type=="record" || requiresPreparedValue(cast->operand.get());
+            return type=="regtype" || type=="record" || namedRecordInput(type) || requiresPreparedValue(cast->operand.get());
         }
         if(const auto* call=dynamic_cast<const dbms::FunctionCallExpr*>(value)) {
             if(call->sqlValue!=dbms::FunctionCallExpr::SqlValue::None)return true;

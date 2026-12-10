@@ -29,6 +29,7 @@
 #include "parser/CompositeExpansionSyntax.h"
 #include "parser/UpdateAssignmentTarget.h"
 #include "expression/RecordFieldUpdate.h"
+#include "expression/NamedRecordInput.h"
 #include "expression/regtype_cast.h"
 #include "expression/pg_lsn_cast.h"
 #include "expression/record_cast.h"
@@ -255,6 +256,7 @@ public:
     std::map<const Expr*,uint32_t> valueTypeOids;
     std::map<const Expr*,DatumTypePtr> valueTypeMetadata;
     std::map<const Expr*,int32_t> valueTypeModifiers;
+    std::map<Oid, std::shared_ptr<const NamedRecordInputPlan>> recordInputs;
     std::map<const Expr*,Oid> literalRelationOids;
     const QueryRowDescriptor* setOrderScope = nullptr;
     size_t setCollationDepth = 0;
@@ -810,6 +812,103 @@ public:
         throw DbError("0A000", "composite field has no supported output declaration");
     }
 
+    static bool namedRecordInputType(const DatumTypePtr& type) {
+        return type && type->kind == DatumKind::Record && type->actualOid == type->codecOid &&
+            type->actualOid != 2249 && !type->qualifiedScalarName.empty();
+    }
+
+    std::shared_ptr<const NamedRecordInputPlan> namedRecordInputPlan(DatumTypePtr declaration,
+                                                                    unsigned depth = 0) {
+        if (depth >= 128) throw DbError("54001", "composite text input nesting limit exceeded");
+        if (const auto prior = recordInputs.find(declaration->actualOid); prior != recordInputs.end())
+            return prior->second;
+        auto plan = std::make_shared<NamedRecordInputPlan>();
+        auto record = std::make_shared<CompoundDatum>();
+        record->type = declaration;
+        plan->recordMetadata = std::move(record);
+        plan->fields.reserve(declaration->recordFields.size());
+        for (const auto& member : declaration->recordFields) {
+            auto& field = plan->fields.emplace_back();
+            field.resultType = recordFieldOutput(member);
+            const DatumTypePtr type(declaration, &member);
+            if (member.actualOid != member.codecOid) {
+                plan->literalInputAvailable = false;
+                continue;
+            }
+            if (namedRecordInputType(type)) {
+                field.record = namedRecordInputPlan(type, depth + 1);
+                if (!field.record->literalInputAvailable) plan->literalInputAvailable = false;
+            } else if (member.enumType) {
+                const auto labels = metadata.enumType
+                    ? metadata.enumType(member.qualifiedScalarName, member.actualOid) : std::nullopt;
+                if (!labels) throw DbError("XX000", "composite enum field lost its declared labels");
+                field.enumLabels = labels->labels;
+            } else {
+                const auto* scalar = member.kind == DatumKind::Array ? member.arrayElement.get() : &member;
+                if (!scalar || scalar->kind != DatumKind::Scalar || scalar->enumType ||
+                    scalar->actualOid != scalar->codecOid || !type_display::builtinRow(scalar->codecOid) ||
+                    scalar->codecOid == 19 || scalar->codecOid == 2205 || scalar->codecOid == 2206) {
+                    plan->literalInputAvailable = false;
+                    continue;
+                }
+                field.inputType = recordFieldInput(member);
+                if ((member.codecOid == 1042 || member.codecOid == 1043) && member.effectiveTypeMod > 4)
+                    field.characterLimit = static_cast<size_t>(member.effectiveTypeMod - 4);
+            }
+        }
+        recordInputs.emplace(declaration->actualOid, plan);
+        return plan;
+    }
+
+    void bindNamedRecordText(ExprPtr& node, ExprPtr* operand, DatumTypePtr target,
+                             const std::string& source, const std::string& spelling, bool assignment = false) {
+        if (!namedRecordInputType(target)) return;
+        const auto* originalValue = operand ? operand->get() : node.get();
+        if (expressionTypeOid(originalValue) == target->actualOid || source == target->qualifiedScalarName)
+            return;
+        const auto base = common_type_detail::canonical(metadata.baseType
+            ? metadata.baseType(source, expressionTypeOid(originalValue)) : source);
+        if (base != "unknown" && (assignment || (base != "text" && base != "varchar" && base != "bpchar" && base != "name")))
+            throw DbError(assignment ? "42804" : "42846", "cannot convert type " + source + " to " + target->qualifiedScalarName);
+        auto input = std::make_unique<NamedRecordInputCast>();
+        input->sourceBegin = node->sourceBegin;
+        input->sourceEnd = node->sourceEnd;
+        input->typeName = spelling;
+        input->inputPlan = namedRecordInputPlan(target);
+        input->operand = operand ? std::move(*operand) : std::move(node);
+        if (base == "unknown" && input->inputPlan->literalInputAvailable) {
+            const auto* literal = dynamic_cast<const LiteralExpr*>(input->operand.get());
+            if (literal && !literal->preparedSubquery && literal->typeName.empty() &&
+                !literal->value.empty() && (literal->value.front() == '\'' || SQLParser::toLower(literal->value) == "null")) {
+                ExprEvaluator evaluator;
+                input->convertedLiteral = evaluator.eval(input.get(), RowContext{});
+            }
+        }
+        valueTypeOids[input.get()] = target->actualOid;
+        valueTypeModifiers[input.get()] = -1;
+        valueTypeMetadata[input.get()] = target;
+        if (node) retiredCompositeProjections.push_back(std::move(node));
+        node = std::move(input);
+    }
+
+    bool bindNamedRecordAssignment(ExprPtr& node, DatumTypePtr target, const std::string& inputType,
+                                   const std::vector<Namespace>& scopes) {
+        if (!namedRecordInputType(target)) return false;
+        auto* row = dynamic_cast<RowExpr*>(node.get());
+        if (row && row->constructor) {
+            auto cast = std::make_unique<CastExpr>();
+            cast->typeName = target->qualifiedScalarName;
+            cast->sourceBegin = node->sourceBegin; cast->sourceEnd = node->sourceEnd;
+            cast->operand = std::move(node);
+            bindCastExpression(*cast, scopes, &inputType);
+            node = std::move(cast);
+        } else {
+            const auto spelling = target->qualifiedScalarName;
+            bindNamedRecordText(node, nullptr, std::move(target), inputType, spelling, true);
+        }
+        return true;
+    }
+
     std::vector<size_t> bindRecordWritePath(const QueryOutputColumn& column,
                                             const std::vector<std::string>& names) {
         const auto* current = column.typeMetadata.get();
@@ -835,6 +934,7 @@ public:
 
     void coerceRecordWrite(ExprPtr& input, const std::string& sourceType,
                            DatumTypePtr field, const std::vector<Namespace>& scopes) {
+        if (bindNamedRecordAssignment(input, field, sourceType, scopes)) return;
         const auto sourceOid = expressionTypeOid(input.get());
         if (sourceOid == field->actualOid && expressionTypeModifier(input.get()) == field->effectiveTypeMod)
             return;
@@ -982,7 +1082,7 @@ public:
         return true;
     }
     std::string bindCastExpression(CastExpr& expressionNode, const std::vector<Namespace>& scopes,
-                                   const std::string* analyzedInput = nullptr) {
+                                   const std::string* analyzedInput = nullptr, std::string* inputType = nullptr) {
         auto* cast = &expressionNode;
         std::string declaration=cast->typeName;
         const bool array=declaration.size()>=2 && declaration.compare(declaration.size()-2,2,"[]")==0;
@@ -998,10 +1098,14 @@ public:
             if(array)declaration+="[]";
         }
         const auto type=declaredType(declaration,cast);
-        if (bindNamedRecord(cast->operand, cast, scopes, analyzedInput != nullptr)) return type;
+        if (bindNamedRecord(cast->operand, cast, scopes, analyzedInput != nullptr)) {
+            if (inputType) *inputType = type;
+            return type;
+        }
         const auto& arrayInput = pg_lsn_cast_detail::positionArray(type) ? type : cast->typeName;
         const auto input = analyzedInput ? *analyzedInput :
             expression(cast->operand, scopes, type=="bit[]"?declaration:arrayInput);
+        if (inputType) *inputType = input;
         if(common_type_detail::canonical(input)=="unknown")inferMetadataInput(cast->operand.get(),type);
         validateWalPositionCast(input, type, cast);
         validateBitCastTypes(input,type);
@@ -1413,8 +1517,14 @@ public:
             if (low == "null" || tokens.front().front() == '\'') return "unknown";
             return ExprHelper::inferValuesResultType(literal->value);
         }
-        case ExprType::CastExpr:
-            return bindCastExpression(*static_cast<CastExpr*>(node.get()), scopes);
+        case ExprType::CastExpr: {
+            auto& cast = *static_cast<CastExpr*>(node.get());
+            std::string input;
+            const auto type = bindCastExpression(cast, scopes, nullptr, &input);
+            if (const auto declaration = valueTypeMetadata.find(node.get()); declaration != valueTypeMetadata.end())
+                bindNamedRecordText(node, &cast.operand, declaration->second, input, cast.typeName);
+            return type;
+        }
         case ExprType::UnaryOp: {
             auto* unary = static_cast<UnaryOpExpr*>(node.get());
             const auto type = expression(unary->operand, scopes);
@@ -1490,6 +1600,11 @@ public:
                 validateIntervalInputCast(left,castType);
                 validateRegtypeInputCast(left,castType);
                 validateRecordInputCast(left,castType,binary->left.get());
+                if (const auto declaration = valueTypeMetadata.find(node.get()); declaration != valueTypeMetadata.end() &&
+                    namedRecordInputType(declaration->second)) {
+                    bindNamedRecordText(node, &binary->left, declaration->second, left, type->value);
+                    return castType;
+                }
                 geometric_input_detail::validateUnknownInput(binary->left.get(),type->value);
                 if (const auto mac=macaddr_input_detail::builtinType(type->value);!mac.empty()) {
                     macaddr_input_detail::validateCast(left,mac);
@@ -3955,7 +4070,8 @@ public:
                             if (assignments[i].generated || (assignments[i].identity == 'a' && insert->override_.empty()))
                                 throw DbError("428C9", "cannot insert a non-DEFAULT value into column " + assignments[i].name);
                             if (metadata.assignmentInput) metadata.assignmentInput(assignments[i],row[i].get(),types[i]);
-                            coerceTypedAssignment(row[i],types[i],assignments[i].type);
+                            if (!bindNamedRecordAssignment(row[i], assignments[i].typeMetadata, types[i], outer))
+                                coerceTypedAssignment(row[i],types[i],assignments[i].type);
                     }
             }
             if (insert->selectSource) {
@@ -4145,7 +4261,8 @@ public:
                         [&](const auto& candidate) { return candidate.name == name; });
                     if (metadata.assignmentInput)
                         metadata.assignmentInput(*column,update->setClauses[i].second.get(),assignmentTypes[i]);
-                    coerceTypedAssignment(update->setClauses[i].second,assignmentTypes[i],column->type);
+                    if (!bindNamedRecordAssignment(update->setClauses[i].second, column->typeMetadata, assignmentTypes[i], scopes))
+                        coerceTypedAssignment(update->setClauses[i].second,assignmentTypes[i],column->type);
                 }
             if (!fieldPaths.empty()) {
                 std::vector<std::pair<std::string, ExprPtr>> assignments;

@@ -7,6 +7,7 @@
 #include "expression/RecordOrder.h"
 #include "expression/StoredRecordValue.h"
 #include "expression/RecordFieldUpdate.h"
+#include "expression/NamedRecordInput.h"
 #include "common/SqlRecordText.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "expression/LocalExpressionSyntax.h"
@@ -6226,16 +6227,71 @@ static ExprValue castToName(const ExprValue& value) {
     return ExprValue("name", std::string(pg_name::clip(input)));
 }
 
+static void validateCharacterInputLength(const std::string& text, size_t limit,
+                                         const std::string& declaration) {
+    if (limit && utf8CharCount(text) > limit &&
+        text.find_first_not_of(' ', utf8ByteAt(text, limit)) != std::string::npos)
+        throw DbError("22001", "value too long for type " + declaration);
+}
+
+template<class ConvertField>
+static ExprValue readNamedRecord(const NamedRecordInputPlan& input, std::string_view spelling,
+                                 const ConvertField& convert) {
+    ExprValue result(input.recordMetadata->type->qualifiedScalarName, "(");
+    result.compound = input.recordMetadata;
+    auto& values = result.recordFields.emplace();
+    values.reserve(input.fields.size());
+    if (!sql_record_text::scan(spelling, input.fields.size(), [&](size_t i, std::optional<std::string> token) {
+            const auto& field = input.fields[i];
+            const auto& type = input.recordMetadata->type->recordFields[i];
+            if (type.actualOid != type.codecOid)
+                throw DbError("0A000", "composite text input for domain fields is not implemented");
+            if (i) result.value += ',';
+            if (!token) {
+                values.emplace_back(field.resultType, "", true);
+                return;
+            }
+            if (field.record) values.push_back(readNamedRecord(*field.record, *token, convert));
+            else if (field.enumLabels) {
+                const auto& labels = *field.enumLabels;
+                if (std::find(labels.begin(), labels.end(), *token) == labels.end())
+                    throw DbError("22P02", "invalid input value for enum " + field.resultType + ": " + *token);
+                values.emplace_back(field.resultType, std::move(*token));
+            } else if (type.codecOid == 25) values.emplace_back("text", std::move(*token));
+            else {
+                if (field.inputType.empty())
+                    throw DbError("0A000", "stored composite field has no supported text input codec");
+                checkForQueryInterrupt();
+                validateCharacterInputLength(*token, field.characterLimit, field.inputType);
+                values.push_back(convert(field.inputType, ExprValue("unknown", std::move(*token)),
+                    type.kind == DatumKind::Array));
+            }
+            sql_record_text::appendField(result.value, values.back().value);
+        })) throw DbError("22P02", "malformed record literal: \"" + std::string(spelling) + "\"");
+    result.value += ')';
+    return result;
+}
+
 ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) const {
     if (e) {
+        const auto* record = dynamic_cast<const NamedRecordInputCast*>(e);
+        if (record && record->convertedLiteral) return *record->convertedLiteral;
         ExprValue v = eval(e->operand.get(), ctx);
+        if (record) {
+            const auto& plan = *record->inputPlan;
+            if (v.isNull) {
+                ExprValue null(plan.recordMetadata->type->qualifiedScalarName, "", true);
+                null.compound = plan.recordMetadata;
+                return null;
+            }
+            return readNamedRecord(plan, v.value, [&](const std::string& type, const ExprValue& value, bool array) {
+                return evalCast(nullptr, ctx, value, type, array);
+            });
+        }
         if (const auto* assignment = e->implicit && !v.isNull
                 ? dynamic_cast<const RecordFieldAssignmentCast*>(e) : nullptr;
-            assignment && assignment->characterLimit && utf8CharCount(v.value) > assignment->characterLimit) {
-            const auto boundary = utf8ByteAt(v.value, assignment->characterLimit);
-            if (v.value.find_first_not_of(' ', boundary) != std::string::npos)
-                throw DbError("22001", "value too long for type " + e->typeName);
-        }
+            assignment && assignment->characterLimit)
+            validateCharacterInputLength(v.value, assignment->characterLimit, e->typeName);
         if (alreadyCoercedNamedRow(e->operand.get(), v))
             return v; // the binder already attached and converted the named row's fields
         if (e->networkCharacterCast.sourceOid)

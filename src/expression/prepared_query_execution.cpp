@@ -8,6 +8,7 @@
 #include "expression/ArrayDatumInput.h"
 #include "expression/CompoundValueOps.h"
 #include "expression/RecordFieldUpdate.h"
+#include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordValue.h"
 #include "parser/BetweenSyntax.h"
 #include "expression/expr_helper.h"
@@ -76,7 +77,12 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
         target->left=copy(node->left);target->right=copy(node->right);result=std::move(target);
     } else if (const auto* node = dynamic_cast<const CastExpr*>(source)) {
         std::unique_ptr<CastExpr> target;
-        if (const auto* field = dynamic_cast<const RecordFieldAssignmentCast*>(node)) {
+        if (const auto* record = dynamic_cast<const NamedRecordInputCast*>(node)) {
+            auto text = std::make_unique<NamedRecordInputCast>();
+            text->inputPlan = record->inputPlan;
+            text->convertedLiteral = record->convertedLiteral;
+            target = std::move(text);
+        } else if (const auto* field = dynamic_cast<const RecordFieldAssignmentCast*>(node)) {
             auto assignment = std::make_unique<RecordFieldAssignmentCast>();
             assignment->characterLimit = field->characterLimit;
             target = std::move(assignment);
@@ -320,7 +326,7 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         constant = simplifyCaseConstants(cast->operand,evaluator,roles).has_value();
         // record_in is STABLE, not IMMUTABLE. UNKNOWN input was checked by
         // binding; typed string I/O must wait for a reached runtime value.
-        if (runtimeCastInput(cast->typeName)) return std::nullopt;
+        if (dynamic_cast<const NamedRecordInputCast*>(cast) || runtimeCastInput(cast->typeName)) return std::nullopt;
     }
     else if (auto* binary = dynamic_cast<BinaryOpExpr*>(expression.get())) {
         const auto op = SQLParser::toLower(binary->op);
