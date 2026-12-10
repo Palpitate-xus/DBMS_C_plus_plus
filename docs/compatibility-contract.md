@@ -4,7 +4,9 @@
 
 ## 2026-12-10 · 把一组值展开成多列
 
-在 `SELECT` 的输出列表中，`(表达式).*` 按顺序输出每个字段。已删除的字段不占输出位置，整个值为空时各列都为空。直接写 `ROW(...)` 时，每项计算一次。对普通函数返回值，展开成两列时函数可能调用两次。此次不涵盖 `VALUES`、`ROW` 内部或 `RETURNING` 中的 `.*`。[用法](MANUAL.md#expand-composite-fields) · [测试](test-report.md#composite-expansion-20261210)
+在 `SELECT` 的输出列表中，`(表达式).*` 按顺序输出每个字段。已删除的字段不占输出位置，整个值为空时各列都为空。直接写 `ROW(...)` 时，每项计算一次。对普通函数返回值，展开成两列时函数可能调用两次。[用法](MANUAL.md#expand-composite-fields) · [测试](test-report.md#composite-expansion-20261210)
+
+查询中的 `VALUES` 和用来组合字段的 `ROW(...)` 也能展开 `(表达式).*`。先展开再检查每行的列数和目标类型。零字段的 `ROW()` 可以不贡献任何列。`INSERT … VALUES`、`RETURNING` 和普通函数参数列表尚未涵盖。[用法](MANUAL.md#expand-fields-in-values-and-row) · [测试](test-report.md#composite-list-expansion-20261210)
 
 ## 2026-12-10 · 从多个值中只取一个字段
 

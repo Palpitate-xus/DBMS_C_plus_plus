@@ -4,7 +4,9 @@
 
 ## 2026-12-10 · 用一条查询把一组值拆成多列
 
-在受测的普通 `SELECT` 中，`(表达式).*` 与 PostgreSQL 18.6 都按声明顺序输出字段，保留实际列名和类型。直接写出的 `ROW` 不必先组装再拆开。在两库的计数例子中，展开一个返回两列的普通函数会调用它两次。其他位置的展开和修改单个字段仍未补齐。[测试范围](test-report.md#composite-expansion-20261210) · [耗时](performance-report-2026-10-30.md#composite-expansion-cost-20261210)
+在受测的普通 `SELECT` 中，`(表达式).*` 与 PostgreSQL 18.6 都按声明顺序输出字段，保留实际列名和类型。直接写出的 `ROW` 不必先组装再拆开。在两库的计数例子中，展开一个返回两列的普通函数会调用它两次。[测试范围](test-report.md#composite-expansion-20261210) · [耗时](performance-report-2026-10-30.md#composite-expansion-cost-20261210)
+
+受测的查询 `VALUES` 和 `ROW(...)` 也能先展开字段，再检查列数或转换成指定类型。两库核对了零列、空值及二进制结果。`INSERT … VALUES`、`RETURNING` 中的展开和修改单个字段仍未补齐。[测试范围](test-report.md#composite-list-expansion-20261210) · [耗时](performance-report-2026-10-30.md#composite-list-expansion-cost-20261210)
 
 ## 2026-12-10 · 可以读取一组值里的单个字段
 

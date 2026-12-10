@@ -26,6 +26,7 @@
 #include "expression/network_input.h"
 #include "expression/between_input.h"
 #include "parser/BetweenSyntax.h"
+#include "parser/CompositeExpansionSyntax.h"
 #include "expression/regtype_cast.h"
 #include "expression/pg_lsn_cast.h"
 #include "expression/record_cast.h"
@@ -807,13 +808,6 @@ public:
         throw DbError("0A000", "composite field has no supported output declaration");
     }
 
-    static BinaryOpExpr* compositeStar(Expr* expression) {
-        auto* access = dynamic_cast<BinaryOpExpr*>(expression);
-        if (!access || access->op != ".") return nullptr;
-        const auto* token = dynamic_cast<const LiteralExpr*>(access->right.get());
-        return token && token->value == "*" ? access : nullptr;
-    }
-
     static RowExpr* directCompositeConstructor(Expr* expression) {
         if (auto* cast = dynamic_cast<CastExpr*>(expression)) expression = cast->operand.get();
         else if (auto* cast = dynamic_cast<BinaryOpExpr*>(expression); cast && cast->op == "::")
@@ -865,7 +859,7 @@ public:
     // A ROW constructor supplies live fields in declaration order. The
     // catalog descriptor has already excluded dropped attribute slots.
     bool bindNamedRecord(ExprPtr& operand, const Expr* cast,
-                         const std::vector<Namespace>& scopes) {
+                         const std::vector<Namespace>& scopes, bool operandBound = false) {
         auto* row = dynamic_cast<RowExpr*>(operand.get());
         if (!row || !row->constructor) return false;
         const auto found = valueTypeMetadata.find(cast);
@@ -873,6 +867,9 @@ public:
         const auto& target = found->second;
         if (!target || target->kind != DatumKind::Record || target->qualifiedScalarName.empty() ||
             target->codecOid != target->actualOid || target->codecOid == 2249) return false;
+        auto expanded = operandBound ? std::vector<std::optional<std::string>>{}
+                                     : expandCompositeArguments(row->elements, scopes, true);
+        auto priorTypes = operandBound ? std::move(row->fieldTypes) : std::vector<std::string>{};
         if (row->elements.size() != target->recordFields.size())
             throw DbError("42846", "wrong number of fields for composite type " + target->qualifiedScalarName);
 
@@ -880,13 +877,36 @@ public:
         row->fieldTypes.clear();
         for (size_t i = 0; i < row->elements.size(); ++i) {
             auto& field = row->elements[i];
+            const auto& destination = declaration->recordFields[i];
+            const auto* input = operandBound ? &priorTypes.at(i) :
+                (!expanded.empty() && expanded[i] ? &*expanded[i] : nullptr);
+            if (!expanded.empty() && input && common_type_detail::canonical(*input) == "unknown") {
+                // An expanded UNKNOWN is a field expression, not a direct
+                // literal of the outer ROW. PostgreSQL's explicit string
+                // conversion still works; other targets lack a cast path.
+                const auto* base = type_display::builtinRow(destination.codecOid);
+                if (destination.actualOid != 705 && (!base || base->typcategory != 'S'))
+                    throw DbError("XX000", "failed to find conversion function from unknown to " +
+                                          recordFieldOutput(destination));
+            }
+            // A bound, unchanged scalar declaration has already applied its
+            // input conversion. Keep that value rather than re-casting it
+            // through the outer ROW. Domains and modifier changes must still
+            // go through the ordinary conversion.
+            if (input && destination.kind == DatumKind::Scalar && destination.actualOid == destination.codecOid &&
+                type_display::builtinRow(destination.actualOid) &&
+                expressionTypeOid(field.get()) == destination.actualOid &&
+                expressionTypeModifier(field.get()) == destination.effectiveTypeMod) {
+                row->fieldTypes.push_back(*input);
+                continue;
+            }
             auto conversion = std::make_unique<CastExpr>();
-            conversion->typeName = recordFieldInput(declaration->recordFields[i]);
+            conversion->typeName = recordFieldInput(destination);
             conversion->sourceBegin = field->sourceBegin;
             conversion->sourceEnd = field->sourceEnd;
             conversion->operand = std::move(field);
+            row->fieldTypes.push_back(bindCastExpression(*conversion, scopes, input));
             field = std::move(conversion);
-            row->fieldTypes.push_back(expression(field, scopes));
         }
         row->typeMetadata = declaration;
         auto owned = std::make_shared<CompoundDatum>();
@@ -896,6 +916,51 @@ public:
         valueTypeMetadata[row] = declaration;
         return true;
     }
+    std::string bindCastExpression(CastExpr& expressionNode, const std::vector<Namespace>& scopes,
+                                   const std::string* analyzedInput = nullptr) {
+        auto* cast = &expressionNode;
+        std::string declaration=cast->typeName;
+        const bool array=declaration.size()>=2 && declaration.compare(declaration.size()-2,2,"[]")==0;
+        if(!cast->typeMods.empty()) {
+            if(array)declaration.resize(declaration.size()-2);
+            if (SQLParser::toLower(declaration) == "interval")
+                declaration = interval_type_detail::render(declaration, cast->typeMods);
+            else {
+                declaration+='(';
+                for(size_t i=0;i<cast->typeMods.size();++i)declaration+=(i?",":"")+cast->typeMods[i];
+                declaration+=')';
+            }
+            if(array)declaration+="[]";
+        }
+        const auto type=declaredType(declaration,cast);
+        if (bindNamedRecord(cast->operand, cast, scopes, analyzedInput != nullptr)) return type;
+        const auto& arrayInput = pg_lsn_cast_detail::positionArray(type) ? type : cast->typeName;
+        const auto input = analyzedInput ? *analyzedInput :
+            expression(cast->operand, scopes, type=="bit[]"?declaration:arrayInput);
+        if(common_type_detail::canonical(input)=="unknown")inferMetadataInput(cast->operand.get(),type);
+        validateWalPositionCast(input, type, cast);
+        validateBitCastTypes(input,type);
+        validateInternalCharInputCast(input,type);
+        validateIntervalInputCast(input,type);
+        validateRegtypeInputCast(input,type);
+        validateRecordInputCast(input,type,cast->operand.get());
+        geometric_input_detail::validateUnknownInput(cast->operand.get(),cast->typeName);
+        if (const auto mac=macaddr_input_detail::builtinType(cast->typeName);!mac.empty()) {
+            macaddr_input_detail::validateCast(input,mac);
+            macaddr_input_detail::validateUnknownInput(cast->operand.get(),cast->typeName);
+        }
+        if (const auto network=network_input_detail::builtinType(cast->typeName);!network.empty()) {
+            network_input_detail::validateCast(input,network);
+            network_input_detail::validateUnknownInput(cast->operand.get(),cast->typeName);
+        }
+        validateDeclaredInput(cast, cast->typeName, type);
+        cast->networkCharacterCast = networkCharacterCast(cast, cast->operand.get(), declaration);
+        bindEnumCast(cast,cast->operand.get(),input,cast->typeName);
+        if(const auto geometry=geometric_input_detail::builtinType(cast->typeName);!geometry.empty())
+            return geometry;
+        return type;
+    }
+
     std::optional<QueryEnumType> enumType(const std::string& spelling,const Expr* node) const {
         return metadata.enumType?metadata.enumType(spelling,expressionTypeOid(node)):std::nullopt;
     }
@@ -1283,48 +1348,8 @@ public:
             if (low == "null" || tokens.front().front() == '\'') return "unknown";
             return ExprHelper::inferValuesResultType(literal->value);
         }
-        case ExprType::CastExpr: {
-            auto* cast = static_cast<CastExpr*>(node.get());
-            std::string declaration=cast->typeName;
-            const bool array=declaration.size()>=2 && declaration.compare(declaration.size()-2,2,"[]")==0;
-            if(!cast->typeMods.empty()) {
-                if(array)declaration.resize(declaration.size()-2);
-                if (SQLParser::toLower(declaration) == "interval")
-                    declaration = interval_type_detail::render(declaration, cast->typeMods);
-                else {
-                    declaration+='(';
-                    for(size_t i=0;i<cast->typeMods.size();++i)declaration+=(i?",":"")+cast->typeMods[i];
-                    declaration+=')';
-                }
-                if(array)declaration+="[]";
-            }
-            const auto type=declaredType(declaration,cast);
-            if (bindNamedRecord(cast->operand, cast, scopes)) return type;
-            const auto& arrayInput = pg_lsn_cast_detail::positionArray(type) ? type : cast->typeName;
-            const auto input=expression(cast->operand, scopes, type=="bit[]"?declaration:arrayInput);
-            if(common_type_detail::canonical(input)=="unknown")inferMetadataInput(cast->operand.get(),type);
-            validateWalPositionCast(input, type, cast);
-            validateBitCastTypes(input,type);
-            validateInternalCharInputCast(input,type);
-            validateIntervalInputCast(input,type);
-            validateRegtypeInputCast(input,type);
-            validateRecordInputCast(input,type,cast->operand.get());
-            geometric_input_detail::validateUnknownInput(cast->operand.get(),cast->typeName);
-            if (const auto mac=macaddr_input_detail::builtinType(cast->typeName);!mac.empty()) {
-                macaddr_input_detail::validateCast(input,mac);
-                macaddr_input_detail::validateUnknownInput(cast->operand.get(),cast->typeName);
-            }
-            if (const auto network=network_input_detail::builtinType(cast->typeName);!network.empty()) {
-                network_input_detail::validateCast(input,network);
-                network_input_detail::validateUnknownInput(cast->operand.get(),cast->typeName);
-            }
-            validateDeclaredInput(cast, cast->typeName, type);
-            cast->networkCharacterCast = networkCharacterCast(cast, cast->operand.get(), declaration);
-            bindEnumCast(cast,cast->operand.get(),input,cast->typeName);
-            if(const auto geometry=geometric_input_detail::builtinType(cast->typeName);!geometry.empty())
-                return geometry;
-            return type;
-        }
+        case ExprType::CastExpr:
+            return bindCastExpression(*static_cast<CastExpr*>(node.get()), scopes);
         case ExprType::UnaryOp: {
             auto* unary = static_cast<UnaryOpExpr*>(node.get());
             const auto type = expression(unary->operand, scopes);
@@ -2264,10 +2289,14 @@ public:
         }
         case ExprType::RowExpr: {
             auto* row = static_cast<RowExpr*>(node.get());
+            auto expanded = row->constructor ? expandCompositeArguments(row->elements, scopes, true, true)
+                                             : std::vector<std::optional<std::string>>{};
             row->fieldTypes.clear();
             std::vector<DatumTypePtr> fields;
-            for (auto& element : row->elements) {
-                const auto type=expression(element, scopes);row->fieldTypes.push_back(type);
+            for (size_t i = 0; i < row->elements.size(); ++i) {
+                auto& element = row->elements[i];
+                const auto type = !expanded.empty() && expanded[i] ? *expanded[i] : expression(element, scopes);
+                row->fieldTypes.push_back(type);
                 fields.push_back(datumMetadata(type,element.get()));
             }
             if (row->constructor) valueTypeOids[row] = mapBuiltinTypeNameToOid("record");
@@ -2701,7 +2730,7 @@ public:
     using ExpandedCompositeTarget = std::pair<SelectItem, QueryOutputColumn>;
 
     std::vector<ExpandedCompositeTarget> expandCompositeTarget(BinaryOpExpr& star,
-                                                                const std::vector<Namespace>& scopes) {
+            const std::vector<Namespace>& scopes, bool allowUnknown = false) {
         const auto clone = [](const Expr* source) {
             try { return local_expression_syntax_detail::cloneSyntaxExpression(source); }
             catch (const local_expression_syntax_detail::SyntaxCloneUnsupported&) {
@@ -2735,7 +2764,7 @@ public:
                 const auto* child = row->elements[i].get();
                 column.name = "f" + std::to_string(i + 1);
                 column.type = row->fieldTypes.at(i);
-                if (common_type_detail::canonical(column.type) == "unknown")
+                if (!allowUnknown && common_type_detail::canonical(column.type) == "unknown")
                     throw DbError("XX000", "failed to find conversion function from unknown to text");
                 column.typeMetadata = datumMetadata(column.type, child);
                 column.typeOid = column.typeMetadata ? column.typeMetadata->actualOid : expressionTypeOid(child);
@@ -2781,6 +2810,29 @@ public:
         }
         if (receiver) retiredCompositeProjections.push_back(std::move(receiver));
         return entries;
+    }
+
+    // Flatten the expression list before widths or target casts are checked.
+    // A returned type marks a bound child; ordinary arguments still go through
+    // their original context, and bound subqueries/parameters are not rebound.
+    std::vector<std::optional<std::string>> expandCompositeArguments(std::vector<ExprPtr>& items,
+            const std::vector<Namespace>& scopes, bool allowUnknown, bool bindOthers = false) {
+        if (!hasCompositeStar(items)) return {};
+        std::vector<ExprPtr> expanded;
+        std::vector<std::optional<std::string>> types;
+        for (auto& item : items) {
+            if (auto* star = compositeStar(item.get())) {
+                for (auto& [target, column] : expandCompositeTarget(*star, scopes, allowUnknown)) {
+                    expanded.push_back(std::move(target.expr));
+                    types.emplace_back(std::move(column.type));
+                }
+            } else {
+                types.emplace_back(bindOthers ? std::optional<std::string>(expression(item, scopes)) : std::nullopt);
+                expanded.push_back(std::move(item));
+            }
+        }
+        items = std::move(expanded);
+        return types;
     }
 
     QueryRowDescriptor project(std::vector<SelectItem>& items, const std::vector<Namespace>& scopes,
@@ -3280,9 +3332,16 @@ public:
     std::vector<std::string> bindValuesRow(std::vector<ExprPtr>& row,
             const std::vector<Namespace>& scopes, const Stmt* owner, bool allowDefault) {
         ExpressionScope context(expressionContexts, owner, "VALUES");
+        auto expanded = !allowDefault ? expandCompositeArguments(row, scopes, false, true)
+                                      : std::vector<std::optional<std::string>>{};
         std::vector<std::string> types;
         types.reserve(row.size());
-        for (auto& value : row) {
+        for (size_t i = 0; i < row.size(); ++i) {
+            auto& value = row[i];
+            if (!expanded.empty() && expanded[i]) {
+                types.push_back(std::move(*expanded[i]));
+                continue;
+            }
             const auto* literal = allowDefault ? dynamic_cast<const LiteralExpr*>(value.get()) : nullptr;
             const bool defaultValue = literal && !literal->preparedSubquery && literal->typeName.empty() &&
                 SQLParser::toLower(literal->value) == "default";
@@ -3550,13 +3609,14 @@ public:
             auto columns = project(select->selectList, scopes, &projectionLeaves[select], &projected);
             if (select->command == SqlCommand::Values && !select->valuesRows.empty()) {
                 columns.clear();
-                const size_t width=select->valuesRows.front().size();
+                size_t width=0;
                 std::vector<std::vector<std::string>> inputs;
                 // VALUES transforms every row before choosing a column's
                 // common type. A late routine/name error cannot be hidden by
                 // premature conversion of an earlier UNKNOWN string.
                 for(auto& row:select->valuesRows) {
                     auto types = bindValuesRow(row, scopes, select, false);
+                    if(inputs.empty())width=types.size();
                     if(row.size()!=width)throw DbError("42601","VALUES lists must all be the same length");
                     inputs.push_back(std::move(types));
                 }

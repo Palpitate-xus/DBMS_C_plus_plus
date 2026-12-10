@@ -2,7 +2,9 @@
 
 ## 2026-12-10 · 把复合值展开成多列
 
-普通 `SELECT` 支持 `(表达式).*`，按声明顺序展开受测的自定义类型或无名 `ROW`。客户端读取到的是各列的实际名称、类型和长度限制。直接写出的 `ROW` 按字段求值，不组装整行。一般的计算结果按 PostgreSQL 18.6 的展开规则为各输出列独立求值。`VALUES`、`ROW` 内部和 `RETURNING` 中的展开、字段赋值及任意 `record` 的推导仍不在本次范围，`TYPE-17`、`PROTO-04` 和 `PROTO-05` 状态不变。[使用示例](MANUAL.md#expand-composite-fields) · [测试](test-report.md#composite-expansion-20261210) · [耗时](performance-report-2026-10-30.md#composite-expansion-cost-20261210)
+普通 `SELECT` 支持 `(表达式).*`，按声明顺序展开受测的自定义类型或无名 `ROW`。客户端读取到的是各列的实际名称、类型和长度限制。直接写出的 `ROW` 按字段求值，不组装整行。一般的计算结果按 PostgreSQL 18.6 的展开规则为各输出列独立求值。[使用示例](MANUAL.md#expand-composite-fields) · [测试](test-report.md#composite-expansion-20261210) · [耗时](performance-report-2026-10-30.md#composite-expansion-cost-20261210)
+
+查询 `VALUES` 和 `ROW(...)` 内也能按实际字段数展开，即使一行没有任何字段。给外层 `ROW` 指定类型时，已经匹配的内置标量可直接使用，类型或长度限制不同时仍要转换。写入用的 `VALUES`、`RETURNING`、字段赋值及任意 `record` 的推导仍有差距，`TYPE-17`、`PROTO-04` 和 `PROTO-05` 保持部分实现。[使用示例](MANUAL.md#expand-fields-in-values-and-row) · [测试](test-report.md#composite-list-expansion-20261210) · [耗时](performance-report-2026-10-30.md#composite-list-expansion-cost-20261210)
 
 ## 2026-12-10 · 读取自定义类型的一个字段
 

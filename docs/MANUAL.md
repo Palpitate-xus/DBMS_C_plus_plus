@@ -3778,6 +3778,23 @@ SELECT (example_types.pass_item(ROW(7, '已发货')::example_types.item_info)).*
 
 结果有 `item_id` 和 `note` 两列，分别是 `7` 和 `已发货`。如果是在查询里直接用 `ROW(...)` 组合一组值，也可以用同样的写法。用 `.*` 展开函数调用时，函数可能对每列运行一次。如果函数会修改数据或分配编号，不能把这条查询当成只调用一次。[测试与限制](test-report.md#composite-expansion-20261210)
 
+<a id="expand-fields-in-values-and-row"></a>
+### 把一组值放进 `VALUES` 或另一组 `ROW`
+
+`VALUES` 可以直接写出几行查询结果。下面第一行从一组值拆出商品编号和备注，第二行直接写这两列。每行展开后的列数必须一样。
+
+```sql
+VALUES ((ROW(7, '已发货'::text)).*), (8, '待发货'::text);
+```
+
+如果还想加上是否发货，可以把拆出的两项放进新的 `ROW`。下面这条查询返回一组值，里面依次是商品编号、备注和 `true`。
+
+```sql
+SELECT ROW((ROW(7, '已发货'::text)).*, true);
+```
+
+无名 `ROW` 中的字符串建议写明类型，例如上面的 `::text`，避免展开到 `VALUES` 时因类型不明报错。这里介绍的是查询中的 `VALUES`。`INSERT … VALUES` 和 `RETURNING` 中直接使用 `.*` 不在此次支持范围。[测试与限制](test-report.md#composite-list-expansion-20261210)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 

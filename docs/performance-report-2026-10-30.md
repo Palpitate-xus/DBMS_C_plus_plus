@@ -4,6 +4,51 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="composite-list-expansion-cost-20261210"></a>
+## 2026-12-10 · 展开字段时省去重复转换
+
+PostgreSQL 18.6 让 `VALUES` 和 `ROW` 共用表达式列表的展开规则。`VALUES` 在展开后才检查各行列数，再按列选共同类型。DuckDB 允许用 `STRUCT.*` 或 `unnest` 展开结构，SQLite 的行值主要用于比较和多列赋值。这里沿用 PostgreSQL 的列顺序和检查时机。给外层 `ROW` 指定类型时，已经是同一种内置类型、长度限制也相同的字段直接复用。不同长度或自定义域仍要走原来的转换和检查。[PostgreSQL 的列表展开](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/parser/parse_target.c#L193-L260) · [PostgreSQL 的 `VALUES` 检查](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/parser/analyze.c#L1472-L1499) · [DuckDB 的结构](https://duckdb.org/docs/1.4/sql/data_types/struct) · [SQLite 的行值](https://www.sqlite.org/rowvalue.html#syntax)
+
+用旧版 `10c07bf1`、仍重复转换相同字段的候选和最终版本做对照。三版使用相同的 C++17 `-O0` 编译设置，客户端和数据库进程固定在同一个逻辑 CPU。三版同时保持可查询，交替执行，每项预热三次，计时七次。两轮调换启动和执行顺序。计时包含一次普通查询的发送和接收，确认每次返回的完整行值、列名、类型编号和命令结果都正确。
+
+用下面的表来复测组合 `ROW`。将 `128` 换成 `512` 可得到第二组负载。
+
+```sql
+CREATE TYPE perf_item AS (id int, note varchar(4));
+CREATE TABLE perf_rows(id int PRIMARY KEY, note text);
+INSERT INTO perf_rows
+SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE 'abcdef' END
+FROM generate_series(1,128) AS i;
+SELECT ROW(id,note)::perf_item AS item FROM perf_rows ORDER BY id;
+SELECT ROW((ROW(id,note)::perf_item).*)::perf_item AS item FROM perf_rows ORDER BY id;
+```
+
+`VALUES` 对照使用同一类型，不访问上面的表。生成 128 或 512 行，每行的 `i` 从 1 开始，第五、十、十五等行的备注用 `NULL`，其他行用 `'abcdef'`。每个列表作为一条语句执行。
+
+```python
+n = 128
+expr = []
+for i in range(1, n + 1):
+    note = "NULL" if i % 5 == 0 else "'abcdef'"
+    expr.append(f"(ROW({i},{note})::perf_item)")
+print("VALUES " + ", ".join(f"({e}.id,{e}.note)" for e in expr) + ";")
+print("VALUES " + ", ".join(f"({e}.*)" for e in expr) + ";")
+```
+
+| `VALUES` 行数 | 旧版逐项读取，两轮中位数（毫秒） | 新版逐项读取，两轮中位数（毫秒） | 新版直接展开，两轮中位数（毫秒） |
+| ---: | ---: | ---: | ---: |
+| 128 | 771.092 / 838.935 | 753.231 / 908.389 | 320.267 / 413.476 |
+| 512 | 2794.339 / 2631.816 | 2886.918 / 2481.586 | 978.083 / 1006.073 |
+
+与旧版逐项读取相比，改用 `.*` 的中位耗时少约 51% 至 65%。与同一新版的逐项读取相比，少约 54% 至 66%。旧版无法正确执行 `.*`，没有把它的报错用时纳入对照。维持逐项读取的原写法时，两版有升有降。
+
+| 读取行数 | 直接组合 `ROW`，新版两轮（毫秒） | 展开再组合，仍重复转换的候选两轮（毫秒） | 展开再组合，新版两轮（毫秒） |
+| ---: | ---: | ---: | ---: |
+| 128 | 175.051 / 110.497 | 151.727 / 144.494 | 191.575 / 143.915 |
+| 512 | 268.868 / 236.838 | 463.771 / 345.221 | 281.306 / 226.812 |
+
+展开后再组合的查询在 512 行时，省去重复转换后中位数少约 34% 至 39%。128 行的一轮基本持平，另一轮反而慢约 26%。如果已经有独立的字段，可以直接写 `ROW(id,note)`。共 168 次计时，只代表这些查询的调试构建。带编译优化的复测尚未完成，不能据此估计全库提速。[正确性与恢复测试](test-report.md#composite-list-expansion-20261210)
+
 <a id="composite-expansion-cost-20261210"></a>
 ## 2026-12-10 · 用一条查询把多字段值展开成列
 

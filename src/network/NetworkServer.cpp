@@ -26,6 +26,7 @@
 #include "commands/CopyRelation.h"
 #include "executor/ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
+#include "parser/CompositeExpansionSyntax.h"
 #include "TableManage.h"
 #include "permissions.h"
 #include "PostgresProtocol.h"
@@ -3619,7 +3620,7 @@ void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Ses
     if(!select)return;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
-    if(hasProtocolScalarSignatureCall(select,session.currentDB,&sql)) {
+    if(hasExpandedValues(*select) || hasProtocolScalarSignatureCall(select,session.currentDB,&sql)) {
         // This runs before ParseComplete and statement publication. Failure
         // cannot leave a named object behind or be hidden by Describe TEXT.
         (void)g_engine.prepareBoundQuery(session.currentDB,sql,protocolMetadataParameters(session,parameterOids));
@@ -4721,7 +4722,7 @@ bool describePreparedLogicalValuesResult(const std::string& sql,Session& session
         if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(expression))return child(unary->operand.get());
         if(const auto* binary=dynamic_cast<const BinaryOpExpr*>(expression))
             return child(binary->left.get()) &&
-                (binary->op=="::" || binary->op=="[:]" || child(binary->right.get()));
+                (binary->op=="::" || binary->op=="[:]" || binary->op=="." || child(binary->right.get()));
         if(const auto* array=dynamic_cast<const ArrayExpr*>(expression))
             return std::all_of(array->elements.begin(),array->elements.end(),[&](const auto& member){return child(member.get());});
         if(const auto* record=dynamic_cast<const RowExpr*>(expression))
@@ -5063,6 +5064,11 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     };
     const auto* statement = syntax.parse().stmt.get();
     const auto* rootSelect = dynamic_cast<const SelectStmt*>(statement);
+    if (rootSelect && hasExpandedValues(*rootSelect)) {
+        // The bound width, including a zero-width VALUES row, owns Describe.
+        describeBoundResult(false);
+        return true;
+    }
     const auto namedRowProjection = [](const SelectItem& item) {
         const Expr* operand = nullptr;
         std::string type;

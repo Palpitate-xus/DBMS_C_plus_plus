@@ -2,6 +2,7 @@
 #include "parser/RelationTarget.h"
 #include "parser/BetweenSyntax.h"
 #include "parser/CompositeTypeSyntax.h"
+#include "parser/CompositeExpansionSyntax.h"
 #include "parser/ViewOptions.h"
 #include "catalog/catalog.h"
 #include "common/SqlSyntax.h"
@@ -6158,7 +6159,8 @@ ParseResult SQLParser::parseValues(const std::string& sql) {
     auto stmt = std::make_unique<SelectStmt>();
     stmt->command = SqlCommand::Values;
     size_t pos = 1; // skip VALUES
-    size_t expectedColumns = 0;
+    bool rawWidthsMatch = true;
+    bool expandsFields = false;
 
     const auto fail = [&](const std::string& message) {
         ParseResult failed;
@@ -6206,11 +6208,9 @@ ParseResult SQLParser::parseValues(const std::string& sql) {
             }
         }
 
-        if (expectedColumns == 0) {
-            expectedColumns = row.size();
-        } else if (row.size() != expectedColumns) {
-            return fail("VALUES lists must all be the same length");
-        }
+        expandsFields = expandsFields || hasCompositeStar(row);
+        if (!stmt->valuesRows.empty() && row.size() != stmt->valuesRows.front().size())
+            rawWidthsMatch = false;
         stmt->valuesRows.push_back(std::move(row));
 
         if (pos == tokens.size()) break;
@@ -6223,6 +6223,11 @@ ParseResult SQLParser::parseValues(const std::string& sql) {
         }
         break;
     }
+
+    // If any row expands fields, keep all width checks in analysis so an
+    // earlier row's expansion error is not hidden by a later width mismatch.
+    if (!expandsFields && !rawWidthsMatch)
+        return fail("VALUES lists must all be the same length");
 
     // VALUES is a genuine query primary. Its trailing query clauses belong
     // to this same node, including inside a parenthesized set operand. Keep
