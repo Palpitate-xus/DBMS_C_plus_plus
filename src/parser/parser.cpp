@@ -5663,12 +5663,21 @@ ParseResult SQLParser::parseUpdate(const std::string& sql) {
             r.error = "unexpected comma in UPDATE SET clause";
             return r;
         }
-        if (pos + 1 >= tokens.size() || tokens[pos + 1] != "=") {
+        std::string col = tokens[pos++];
+        while (pos < tokens.size() && tokens[pos] == ".") {
+            if (++pos == tokens.size() || tokens[pos].empty() ||
+                (tokens[pos].front() != '"' && !std::isalpha(static_cast<unsigned char>(tokens[pos].front())) &&
+                 tokens[pos].front() != '_' && static_cast<unsigned char>(tokens[pos].front()) < 128)) {
+                r.error = "expected a field name after dot in UPDATE SET clause";
+                return r;
+            }
+            col += '.' + tokens[pos++];
+        }
+        if (pos >= tokens.size() || tokens[pos] != "=") {
             r.error = "expected column = expression in UPDATE SET clause";
             return r;
         }
-        std::string col = tokens[pos];
-        pos += 2;
+        ++pos;
         const size_t expressionBegin = pos;
         ExprPtr expr;
         if (pos < tokens.size() && toLower(tokens[pos]) == "default") {

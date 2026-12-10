@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-10 · 普通表的内部字段可以单独更新
+
+普通表接受受测的 `UPDATE … SET 列.字段`，包括嵌套字段、整组为空时写入单个字段，以及顺序更新同一列的多个字段。`TYPE-17` 仍为部分实现。通过视图修改、`UPDATE … FROM`、数组下标组合、带约束的复合域、其他写入语句及所有字段转换尚未覆盖。[示例](MANUAL.md#update-composite-field) · [测试](test-report.md#composite-field-update-20261210)
+
 ## 2026-12-10 · 普通表中的复合值保留字段和类型
 
 受测的普通表用现有变长列格式保存复合值。读取时用实际目录定义还原各字段，不把字符串的样子当成类型依据。旧的反斜杠表示和新版写入可以在同一表共存。对象引用字段、任意复合值输入、复合索引和依赖表的类型变更仍有差距。`TYPE-17`、`PROTO-04` 和 `PROTO-05` 保持部分实现。[使用示例](MANUAL.md#store-composite-fields) · [测试](test-report.md#stored-composite-values-20261210)
@@ -16,7 +20,7 @@
 
 ## 2026-12-10 · 读取自定义类型的一个字段
 
-`(表达式).字段` 现在可以从受测的自定义类型值、查询结果和 SQL 函数返回值读取字段。字段在准备查询时按当前定义查找，保留输出类型、长度限制和空值。普通 `ROW` 构造的字段可以通过 `f1`、`f2` 等名称读取。单字段赋值、任意 `record` 类型和依赖对象的变更规则仍有差距，`TYPE-17`、`PROTO-04` 和 `PROTO-05` 的状态不变。[使用示例](MANUAL.md#read-composite-field) · [测试结果](test-report.md#composite-field-read-20261210) · [耗时](performance-report-2026-10-30.md#composite-field-cost-20261210)
+`(表达式).字段` 现在可以从受测的自定义类型值、查询结果和 SQL 函数返回值读取字段。字段在准备查询时按当前定义查找，保留输出类型、长度限制和空值。普通 `ROW` 构造的字段可以通过 `f1`、`f2` 等名称读取。任意 `record` 类型和依赖对象的变更规则仍有差距，`TYPE-17`、`PROTO-04` 和 `PROTO-05` 的状态不变。[读取示例](MANUAL.md#read-composite-field) · [读取测试](test-report.md#composite-field-read-20261210) · [读取耗时](performance-report-2026-10-30.md#composite-field-cost-20261210) · [后续写入测试](test-report.md#composite-field-update-20261210)
 
 ## 2026-12-10 · 用 `ROW` 构造自定义复合值，并在 SQL 函数之间传递
 

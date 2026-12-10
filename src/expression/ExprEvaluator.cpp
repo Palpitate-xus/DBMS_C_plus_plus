@@ -6,6 +6,7 @@
 #include "expression/CompoundValueOps.h"
 #include "expression/RecordOrder.h"
 #include "expression/StoredRecordValue.h"
+#include "expression/RecordFieldUpdate.h"
 #include "common/SqlRecordText.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "expression/LocalExpressionSyntax.h"
@@ -6228,6 +6229,13 @@ static ExprValue castToName(const ExprValue& value) {
 ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) const {
     if (e) {
         ExprValue v = eval(e->operand.get(), ctx);
+        if (const auto* assignment = e->implicit && !v.isNull
+                ? dynamic_cast<const RecordFieldAssignmentCast*>(e) : nullptr;
+            assignment && assignment->characterLimit && utf8CharCount(v.value) > assignment->characterLimit) {
+            const auto boundary = utf8ByteAt(v.value, assignment->characterLimit);
+            if (v.value.find_first_not_of(' ', boundary) != std::string::npos)
+                throw DbError("22001", "value too long for type " + e->typeName);
+        }
         if (alreadyCoercedNamedRow(e->operand.get(), v))
             return v; // the binder already attached and converted the named row's fields
         if (e->networkCharacterCast.sourceOid)
@@ -9896,6 +9904,51 @@ static ExprValue evaluateRowConstructor(const ExprEvaluator& evaluator, const Ro
 
 ExprValue ExprEvaluator::evalRowExpr(const RowExpr* row, const RowContext& context) const {
     if (!row || !row->constructor) return ExprValue("unknown", "", true);
+    if (const auto* update = dynamic_cast<const RecordFieldUpdate*>(row)) {
+        if (!row->typeMetadata || !row->resultMetadata || row->elements.size() != update->paths.size() + 1)
+            throw DbError("XX000", "invalid bound composite field assignment");
+        auto result = eval(row->elements.front().get(), context);
+        const auto render = [](ExprValue& value) {
+            value.value.clear();
+            value.value += '(';
+            for (size_t i = 0; i < value.recordFields->size(); ++i) {
+                const auto& field = (*value.recordFields)[i];
+                if (i) value.value += ',';
+                if (!field.isNull) sql_record_text::appendField(value.value, field.value);
+            }
+            value.value += ')';
+        };
+        for (size_t i = 0; i < update->paths.size(); ++i) {
+            auto assigned = eval(row->elements[i+1].get(), context);
+            const auto& path = update->paths[i];
+            auto* value = &result;
+            const auto* type = row->typeMetadata.get();
+            std::vector<ExprValue*> changed;
+            changed.reserve(path.size());
+            for (const auto ordinal : path) {
+                if (value->isNull) {
+                    value->isNull = false;
+                    value->recordFields.emplace();
+                    value->recordFields->reserve(type->recordFields.size());
+                    for (const auto& field : type->recordFields)
+                        value->recordFields->emplace_back(storedFieldTypeName(field), "", true);
+                    auto declaration = std::make_shared<CompoundDatum>();
+                    declaration->type = DatumTypePtr(row->typeMetadata, type);
+                    value->compound = std::move(declaration);
+                    value->typeName = storedFieldTypeName(*type);
+                }
+                if (!value->recordFields || ordinal >= value->recordFields->size())
+                    throw DbError("XX001", "composite assignment lost its stored field layout");
+                if (value != &result) changed.push_back(value);
+                value = &(*value->recordFields)[ordinal];
+                type = &type->recordFields.at(ordinal);
+            }
+            *value = std::move(assigned);
+            for (auto it = changed.rbegin(); it != changed.rend(); ++it) render(**it);
+        }
+        render(result);
+        return result;
+    }
     return evaluateRowConstructor(*this, *row, context, true);
 }
 

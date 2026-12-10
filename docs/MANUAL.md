@@ -3830,6 +3830,19 @@ SELECT id, (info).item_id, (info).note FROM saved_items ORDER BY info, id;
 
 输出的 `id` 依次是 `2`、`3`、`1`。空字符串排在 `NULL` 之前，第一条写入记录的备注仍带两端的空格。旧版如果已经把空字符串改成 `NULL` 或删掉了空格，读取时无法补回原来的内容。[验证范围](test-report.md#stored-composite-values-20261210)
 
+<a id="update-composite-field"></a>
+### 只改其中一个字段
+
+沿用上面的表。`SET info.note` 只更新备注，商品编号仍是 `10`。不用在 `ROW(...)` 里把其他字段抄一遍。
+
+```sql
+UPDATE saved_items SET info.note = '已签收'
+WHERE id = 1
+RETURNING id, (info).item_id, (info).note;
+```
+
+如果整组值原来是 `NULL`，只写入备注时，其他字段仍是 `NULL`。一次修改多个字段时，等号右边读取的是修改前的值。这里介绍的是直接更新普通表，暂不包括通过视图更新、`UPDATE … FROM` 或把单个字段设成 `DEFAULT`。[测试范围](test-report.md#composite-field-update-20261210)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 

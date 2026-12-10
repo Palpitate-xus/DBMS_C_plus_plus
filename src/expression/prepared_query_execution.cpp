@@ -7,6 +7,7 @@
 #include "common/DbError.h"
 #include "expression/ArrayDatumInput.h"
 #include "expression/CompoundValueOps.h"
+#include "expression/RecordFieldUpdate.h"
 #include "expression/StoredRecordValue.h"
 #include "parser/BetweenSyntax.h"
 #include "expression/expr_helper.h"
@@ -74,7 +75,13 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
         target->rowComparisons = node->rowComparisons;
         target->left=copy(node->left);target->right=copy(node->right);result=std::move(target);
     } else if (const auto* node = dynamic_cast<const CastExpr*>(source)) {
-        auto target = std::make_unique<CastExpr>(); target->typeName = node->typeName;
+        std::unique_ptr<CastExpr> target;
+        if (const auto* field = dynamic_cast<const RecordFieldAssignmentCast*>(node)) {
+            auto assignment = std::make_unique<RecordFieldAssignmentCast>();
+            assignment->characterLimit = field->characterLimit;
+            target = std::move(assignment);
+        } else target = std::make_unique<CastExpr>();
+        target->typeName = node->typeName;
         target->implicit = node->implicit;
         target->networkCharacterCast = node->networkCharacterCast;
         target->typeMods = node->typeMods; target->operand = copy(node->operand); result = std::move(target);
@@ -129,7 +136,12 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
         for (const auto& arg : node->elements) target->elements.push_back(copy(arg));
         result = std::move(target);
     } else if (const auto* node = dynamic_cast<const RowExpr*>(source)) {
-        auto target = std::make_unique<RowExpr>();
+        std::unique_ptr<RowExpr> target;
+        if (const auto* field = dynamic_cast<const RecordFieldUpdate*>(node)) {
+            auto assignment = std::make_unique<RecordFieldUpdate>();
+            assignment->paths = field->paths;
+            target = std::move(assignment);
+        } else target = std::make_unique<RowExpr>();
         target->constructor = node->constructor;
         target->fieldTypes = node->fieldTypes;
         target->typeMetadata = node->typeMetadata;

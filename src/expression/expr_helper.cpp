@@ -2,6 +2,7 @@
 #include "expression/LocalExpressionSyntax.h"
 #include "expression/IdentityValue.h"
 #include "expression/StoredRegtypeValue.h"
+#include "expression/RecordFieldUpdate.h"
 #include "expr_helper.h"
 #include "expression/ArrayDatumInput.h"
 #include "expression/aggregate_type.h"
@@ -1608,6 +1609,16 @@ std::string ExprHelper::preparedSortExpressionIdentity(
         expressionKey = [&](const Expr* node) {
             return scalarExpressionIdentity(node, boundColumn, currentDB, functionEngine,
                 [&](const Expr* nested) -> std::optional<std::string> {
+                    if (const auto* update = dynamic_cast<const RecordFieldUpdate*>(nested)) {
+                        std::string key = "record-field-update" + field(std::to_string(update->typeMetadata->actualOid));
+                        key += field(expressionKey(update->elements.front().get()));
+                        for (size_t i = 0; i < update->paths.size(); ++i) {
+                            std::string path;
+                            for (const auto slot : update->paths[i]) path += field(std::to_string(slot));
+                            key += field(path) + field(expressionKey(update->elements[i + 1].get()));
+                        }
+                        return key;
+                    }
                     if(const auto* operand=noOpCast(nested))return expressionKey(operand);
                     if(parsedWindowSyntax)if(const auto* cast=dynamic_cast<const CastExpr*>(nested))
                         if(cast->implicit)return expressionKey(cast->operand.get());

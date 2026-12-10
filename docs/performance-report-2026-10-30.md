@@ -4,6 +4,31 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="composite-field-update-cost-20261210"></a>
+## 2026-12-10 · 改一个字段与重写整组值的耗时
+
+PostgreSQL 按目录查找目标字段，把右侧转换成字段声明的类型，再生成一条字段更新操作。DuckDB 提供 `struct_update` 返回改过的整组值。SQLite 可以用一组值同时赋给几个表列，但不是修改一列内的字段。本库把目标字段编号解析一次，逐行只转换新赋的值，保留未改字段。底层仍保存更新后的整组值，并非原地覆盖几个字节。[PostgreSQL 的字段赋值](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/parser/parse_target.c#L724-L792) · [DuckDB 的字段更新](https://duckdb.org/docs/1.4/sql/data_types/struct#adding-or-updating-fields-of-structs) · [SQLite 的整组赋值](https://www.sqlite.org/rowvalue.html#row_values_in_update_statements)
+
+在独立数据库各准备 32 或 128 行，`k` 从 1 递增，`n` 从 `100000 + k` 开始。每五行的第五行备注为 `NULL`，其余是 `note` 后接 80 个 `x`。每次写入 32 行，再用两种方式各把所有编号加一。计时不包含后续检查，但每次更新后都查回全部行，核对编号、备注、列名、类型和行数。
+
+```sql
+CREATE TYPE perf_info AS (n int, note text);
+CREATE TABLE perf_rows (k int PRIMARY KEY, info perf_info);
+
+UPDATE perf_rows SET info=ROW((info).n+1,(info).note)::perf_info WHERE k>=1;
+UPDATE perf_rows SET info.n=(info).n+1 WHERE k>=1;
+SELECT k,(info).n,(info).note FROM perf_rows ORDER BY k;
+```
+
+新旧版均使用 C++17 `-O0`。旧版 SHA-256 为 `eae3427c3eef498d173d4b38cd29bcf91c5d8ca3595436942e9835ed041dc9ab`，新版见[功能测试](test-report.md#composite-field-update-20261210)。客户端和三个服务端固定在同一个逻辑 CPU，交替执行。两轮倒换启动次序，每项每轮预热三次、计时七次，共 84 次。表中为请求到响应的两轮耗时中位数，单位毫秒。
+
+| 行数 | 旧版重写整组 | 新版重写整组 | 新版只改一个字段 |
+| ---: | ---: | ---: | ---: |
+| 32 | 245.830 / 246.532 | 242.143 / 254.651 | 217.807 / 206.951 |
+| 128 | 872.985 / 892.201 | 926.278 / 1013.177 | 730.169 / 781.316 |
+
+新版只改一个字段比同版重写整组少用约 10% 至 23% 的时间。旧版不支持只改一个字段，没有把报错耗时算进去。同样的整组重写，新版在 32 行两轮有快有慢，在 128 行两轮慢约 6% 和 14%。这里只报告这组调试构建的结果，不据此推断慢在哪里，也不代表优化构建、并发写入或 PostgreSQL 的耗时。
+
 <a id="stored-composite-read-cost-20261210"></a>
 ## 2026-12-10 · 读出保存在同一列里的多个字段
 

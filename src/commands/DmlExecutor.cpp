@@ -21,6 +21,7 @@
 #include "common/SqlSyntax.h"
 #include "expression/ExprEvaluator.h"
 #include "expression/IdentityValue.h"
+#include "expression/RecordFieldUpdate.h"
 #include "expression/StoredRegtypeValue.h"
 #include "expression/assignment_input.h"
 #include "expression/expr_helper.h"
@@ -29,6 +30,7 @@
 #include "executor/PreparedTableSource.h"
 #include "executor/CompositeKeyLookup.h"
 #include "parser/parser.h"
+#include "parser/UpdateAssignmentTarget.h"
 #include "permissions.h"
 #include "storage/StoredIntegerField.h"
 #include "types/numeric.h"
@@ -3238,7 +3240,13 @@ static bool collectUpdateColumnDemand(const Expr* expression,
         return supported.count(lower(unary->op)) &&
             collectUpdateColumnDemand(unary->operand.get(), table, columns);
     }
+    if (const auto* update = dynamic_cast<const RecordFieldUpdate*>(expression)) {
+        return std::all_of(update->elements.begin(), update->elements.end(), [&](const auto& child) {
+            return collectUpdateColumnDemand(child.get(), table, columns);
+        });
+    }
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression)) {
+        if (binary->compositeField) return collectUpdateColumnDemand(binary->left.get(), table, columns);
         static const std::set<std::string> supported = {
             "+", "-", "*", "/", "%", "=", "<>", "!=", "<", ">", "<=", ">=", "and", "or"
         };
@@ -4685,6 +4693,8 @@ bool rejectDuplicateUpdateAssignments(const UpdateStmt& statement, Session& sess
     std::set<std::string> targets;
     std::string duplicate;
     for (const auto& assignment : statement.setClauses) {
+        const auto path = update_target_detail::path(assignment.first);
+        if (!path.empty()) continue; // the binder merges field writes after validating all RHS sites
         const auto name = identifier(assignment.first);
         if (!targets.insert(name).second && duplicate.empty()) duplicate = name;
     }
@@ -4972,18 +4982,20 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
     const TableSchema table = g_engine.getTableSchema(s.currentDB, resolvedTable);
     CapturedVirtualRows virtualRows(table,!stmt.returning.empty());
     std::vector<std::string> columns;
+    std::set<std::string> explicitDefaults;
     std::set<std::string> arrayDomainTargets;
     for (const auto& assignment : stmt.setClauses) {
-        const auto column = identifier(assignment.first);
+        const auto path = update_target_detail::path(assignment.first);
+        const auto column = identifier(path.empty() ? assignment.first : path.front());
+        if (path.empty() && isDefaultValue(assignment.second)) explicitDefaults.insert(column);
         const auto declaration = std::find_if(table.cols.begin(), table.cols.end(),
             [&](const auto& field) { return field.dataName == column; });
         if (declaration == table.cols.end())
             throw DbError("42703", "column does not exist: " + column);
         if (declaration->isArray && !declaration->domainName.empty())
             arrayDomainTargets.insert(column);
-        if (std::find(columns.begin(), columns.end(), column) != columns.end())
-            throw DbError("42601", "multiple assignments to column " + column);
-        columns.push_back(column);
+        if (std::find(columns.begin(), columns.end(), column) == columns.end())
+            columns.push_back(column);
     }
     if (columns.empty()) throw DbError("42601", "empty UPDATE SET clause");
     if (!sessionIsAdmin(s) && !isTempTable(s, requestedTable) &&
@@ -5059,9 +5071,9 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
     // structural constants before row demand, including arguments of a
     // volatile default, without invoking that routine. Non-DEFAULT legacy
     // consumers keep their existing planning entry in this narrow change.
-    for (size_t i=0;i<stmt.setClauses.size();++i)
-        if (isDefaultValue(stmt.setClauses[i].second))
-            execution.planExpressionConstants(update->setClauses[i].second.get());
+    for (auto& assignment : update->setClauses)
+        if (!explicitDefaults.empty() && explicitDefaults.count(identifier(assignment.first)))
+            execution.planExpressionConstants(assignment.second.get());
     if (update->whereClause) {
         const auto type = ExprHelper::canonicalResultTypeName(
             ExprHelper::inferParsedResultType(update->whereClause.get(), {},
@@ -9665,6 +9677,12 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
             rejectPreparedMaterializedTarget(prepared->ast.get(),s,prepared);
             throw DbError("XX000","materialized target lost its prepared identity");
         }
+        if (viewTarget) {
+            const auto* update = dynamic_cast<const UpdateStmt*>(parsed.stmt.get());
+            if (update && std::any_of(update->setClauses.begin(), update->setClauses.end(),
+                    [](const auto& assignment) { return !update_target_detail::path(assignment.first).empty(); }))
+                throw DbError("0A000", "field assignment through a view is not implemented");
+        }
         if (viewTarget && executeProjectedViewDml(*parsed.stmt, s, targetName, rawSql.empty() ? sql : rawSql)) {
             handled = true;
             return false;
@@ -9685,6 +9703,9 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
         const bool direct = !stmt->fromClause && stmt->whereCurrentOf.empty();
         const bool inherited = direct && !stmt->only && !viewTarget && !s.currentDB.empty() &&
             !targetName.empty() && !inheritedTableDescendants(g_engine, s.currentDB, targetName).empty();
+        if ((inherited || !direct) && std::any_of(stmt->setClauses.begin(), stmt->setClauses.end(),
+                [](const auto& assignment) { return !update_target_detail::path(assignment.first).empty(); }))
+            throw DbError("0A000", "field assignment requires an ordinary target-only UPDATE");
         if (!viewTarget && (inherited ||
             (stmt->fromClause && !stmt->only && stmt->whereCurrentOf.empty() && !hasDefault))) {
             if(!checkDatabase(s)){handled=true;return true;}

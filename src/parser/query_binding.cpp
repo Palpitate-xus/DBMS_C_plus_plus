@@ -27,6 +27,8 @@
 #include "expression/between_input.h"
 #include "parser/BetweenSyntax.h"
 #include "parser/CompositeExpansionSyntax.h"
+#include "parser/UpdateAssignmentTarget.h"
+#include "expression/RecordFieldUpdate.h"
 #include "expression/regtype_cast.h"
 #include "expression/pg_lsn_cast.h"
 #include "expression/record_cast.h"
@@ -806,6 +808,69 @@ public:
         if (const auto* builtin = type_display::builtinRow(field.actualOid))
             return ExprHelper::canonicalResultTypeName(builtin->typname);
         throw DbError("0A000", "composite field has no supported output declaration");
+    }
+
+    std::vector<size_t> bindRecordWritePath(const QueryOutputColumn& column,
+                                            const std::vector<std::string>& names) {
+        const auto* current = column.typeMetadata.get();
+        std::vector<size_t> ordinals;
+        if (names.size() > 128) throw DbError("54001", "composite field assignment nesting limit exceeded");
+        ordinals.reserve(names.size() - 1);
+        for (size_t i = 1; i < names.size(); ++i) {
+            if (!current || current->kind != DatumKind::Record || current->actualOid == 2249)
+                throw DbError("42804", "cannot assign to field " + names[i] + " of a non-composite value");
+            if (current->actualOid != current->codecOid)
+                throw DbError("0A000", "assignment through a domain over a composite type is not implemented");
+            const auto name = identifier(names[i]);
+            const auto& attrs = current->recordAttributes;
+            const auto attr = std::find_if(attrs.begin(), attrs.end(),
+                [&](const auto& a) { return a.name == name; });
+            if (attr == attrs.end()) throw DbError("42703", "composite field does not exist: " + name);
+            const auto ordinal = static_cast<size_t>(attr - attrs.begin());
+            ordinals.push_back(ordinal);
+            current = &current->recordFields.at(ordinal);
+        }
+        return ordinals;
+    }
+
+    void coerceRecordWrite(ExprPtr& input, const std::string& sourceType,
+                           DatumTypePtr field, const std::vector<Namespace>& scopes) {
+        const auto sourceOid = expressionTypeOid(input.get());
+        if (sourceOid == field->actualOid && expressionTypeModifier(input.get()) == field->effectiveTypeMod)
+            return;
+        const auto type = recordFieldOutput(*field);
+        const auto source = common_type_detail::canonical(metadata.baseType
+            ? metadata.baseType(sourceType, sourceOid) : sourceType);
+        const auto* codec = type_display::builtinRow(field->codecOid);
+        const auto target = common_type_detail::canonical(codec ? codec->typname : type);
+        if (source != "unknown" && sourceOid != field->actualOid &&
+            !common_type_detail::implicit(source, target) &&
+            !(common_type_detail::category(source)=='N' && common_type_detail::category(target)=='N') &&
+            !(field->kind==DatumKind::Scalar && common_type_detail::category(target)=='S') &&
+            !(field->kind==DatumKind::Record && source=="record" && directCompositeConstructor(input.get())))
+            throw DbError("42804", "subfield is of type " + type + " but expression is of type " + sourceType);
+
+        auto cast = std::make_unique<RecordFieldAssignmentCast>();
+        cast->typeName = recordFieldInput(*field);
+        cast->implicit = true;
+        cast->sourceBegin = input->sourceBegin;
+        cast->sourceEnd = input->sourceEnd;
+        cast->operand = std::move(input);
+        if ((field->codecOid == 1042 || field->codecOid == 1043) && field->effectiveTypeMod > 4)
+            cast->characterLimit = static_cast<size_t>(field->effectiveTypeMod - 4);
+        bindCastExpression(*cast, scopes, &sourceType);
+        // Type input for a genuine unknown literal is required even with no
+        // matching rows. Do not evaluate a variable, function, or typed cast.
+        if (source == "unknown" && field->kind == DatumKind::Scalar && codec &&
+            field->actualOid == field->codecOid && !field->enumType) {
+            const auto* literal = dynamic_cast<const LiteralExpr*>(cast->operand.get());
+            if (literal && literal->typeName.empty() && !literal->preparedSubquery &&
+                !literal->value.empty() && literal->value.front() == '\'') {
+                ExprEvaluator evaluator;
+                (void)evaluator.eval(cast.get(), RowContext{});
+            }
+        }
+        input = std::move(cast);
     }
 
     static RowExpr* directCompositeConstructor(Expr* expression) {
@@ -4017,24 +4082,33 @@ public:
             auto scopes = outer; scopes.insert(scopes.begin(), std::move(ranges));
             std::vector<std::string> assignmentTypes;
             std::vector<std::string> explicitIdentityAssignments;
+            std::map<size_t, std::vector<size_t>> fieldPaths;
+            std::map<std::string, size_t> columnsByName;
             for (auto& value : update->setClauses) {
-                const auto name = identifier(value.first);
-                const auto& target = scopes.front().front().columns;
-                if (std::none_of(target.begin(), target.end(), [&](const auto& column) { return column.name == name; }))
+                const auto names = update_target_detail::path(value.first);
+                const auto name = identifier(names.empty() ? value.first : names.front());
+                const auto assignmentColumn = std::find_if(target.columns.begin(),target.columns.end(),
+                    [&](const auto& item){return item.name==name;});
+                if (assignmentColumn == target.columns.end())
                     throw DbError("42703", "UPDATE target column does not exist: " + name);
                 const auto* literal=dynamic_cast<const LiteralExpr*>(value.second.get());
                 const bool isDefault = literal && !literal->preparedSubquery &&
                     literal->typeName.empty() && SQLParser::toLower(literal->value)=="default";
-                const auto assignmentColumn = std::find_if(target.begin(),target.end(),
-                    [&](const auto& item){return item.name==name;});
+                if (!names.empty()) {
+                    if (isDefault) throw DbError("0A000", "cannot set a subfield to DEFAULT");
+                    if (target.viewQuery || target.cteStatement || target.relationName.empty() ||
+                        update->fromClause || !update->whereCurrentOf.empty() || assignmentColumn->generated)
+                        throw DbError("0A000", "field assignment requires an ordinary stored composite column");
+                    const auto index = assignmentTypes.size();
+                    columnsByName.emplace(name, static_cast<size_t>(assignmentColumn - target.columns.begin()));
+                    fieldPaths.emplace(index, bindRecordWritePath(*assignmentColumn, names));
+                }
                 if (assignmentColumn->identity == 'a' && !isDefault)
                     explicitIdentityAssignments.push_back(name);
                 if ((metadata.updateDefault || metadata.identityDefault) && isDefault) {
                     const auto& range=scopes.front().front();
-                    const auto column=std::find_if(target.begin(),target.end(),
-                        [&](const auto& item){return item.name==name;});
-                    const auto targetType=ExprHelper::canonicalResultTypeName(column->type);
-                    value.second=targetDefault(range,*column);
+                    const auto targetType=ExprHelper::canonicalResultTypeName(assignmentColumn->type);
+                    value.second=targetDefault(range,*assignmentColumn);
                     if(!value.second) {
                         auto null=std::make_unique<LiteralExpr>();null->value="NULL";
                         value.second=std::move(null);
@@ -4057,6 +4131,15 @@ public:
             }
             auto output = returning(update->returning,update->returningOptions,scopes.front().front(),scopes);
             for (size_t i=0;i<update->setClauses.size();++i) {
+                    if (const auto write = fieldPaths.find(i); write != fieldPaths.end()) {
+                        const auto names = update_target_detail::path(update->setClauses[i].first);
+                        const auto& column = target.columns[columnsByName.at(identifier(names.front()))];
+                        const auto* field = column.typeMetadata.get();
+                        for (size_t index : write->second) field = &field->recordFields.at(index);
+                        coerceRecordWrite(update->setClauses[i].second,assignmentTypes[i],
+                            DatumTypePtr(column.typeMetadata,field),scopes);
+                        continue;
+                    }
                     const auto name = identifier(update->setClauses[i].first);
                     const auto column = std::find_if(target.columns.begin(),target.columns.end(),
                         [&](const auto& candidate) { return candidate.name == name; });
@@ -4064,6 +4147,45 @@ public:
                         metadata.assignmentInput(*column,update->setClauses[i].second.get(),assignmentTypes[i]);
                     coerceTypedAssignment(update->setClauses[i].second,assignmentTypes[i],column->type);
                 }
+            if (!fieldPaths.empty()) {
+                std::vector<std::pair<std::string, ExprPtr>> assignments;
+                std::map<std::string, RecordFieldUpdate*> records;
+                std::set<std::string> whole;
+                for (size_t i = 0; i < update->setClauses.size(); ++i) {
+                    auto& assignment = update->setClauses[i];
+                    const auto path = fieldPaths.find(i);
+                    if (path == fieldPaths.end()) {
+                        const auto name = identifier(assignment.first);
+                        if (records.count(name)) throw DbError("42601", "multiple assignments to column " + name);
+                        whole.insert(name);
+                        assignments.push_back(std::move(assignment));
+                        continue;
+                    }
+                    const auto names = update_target_detail::path(assignment.first);
+                    const auto name = identifier(names.front());
+                    if (whole.count(name)) throw DbError("42601", "multiple assignments to column " + name);
+                    auto& record = records[name];
+                    if (!record) {
+                        auto expressionTree = std::make_unique<RecordFieldUpdate>();
+                        const auto ordinal = columnsByName.at(name);
+                        const auto& column = target.columns[ordinal];
+                        auto base = std::make_unique<ColumnRefExpr>();
+                        base->column = name;
+                        base->binding = QueryColumnBinding{0, target.occurrence, ordinal, column.type,
+                            false, column.typeOid, column.typeMetadata};
+                        expressionTree->elements.emplace_back(std::move(base));
+                        expressionTree->typeMetadata = column.typeMetadata;
+                        auto retainedType = std::make_shared<CompoundDatum>();
+                        retainedType->type = column.typeMetadata;
+                        expressionTree->resultMetadata = std::move(retainedType);
+                        record = expressionTree.get();
+                        assignments.emplace_back(names.front(), std::move(expressionTree));
+                    }
+                    record->paths.push_back(path->second);
+                    record->elements.push_back(std::move(assignment.second));
+                }
+                update->setClauses = std::move(assignments);
+            }
             if (!explicitIdentityAssignments.empty())
                 throw DbError("428C9", "column can only be updated to DEFAULT: " + explicitIdentityAssignments.front());
             return output;
