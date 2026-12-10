@@ -14246,10 +14246,69 @@ static bool normalizeComposite(const std::string& in, const StorageEngine::Compo
     return true;
 }
 
+static const std::vector<uint16_t>* compositeReadWidths(const TableSchema& table, size_t column) {
+    if (!table.compositeReadWidths) return nullptr;
+    const auto found = table.compositeReadWidths->find(column);
+    return found == table.compositeReadWidths->end() ? nullptr : &found->second;
+}
+
+// This decoder is for physical rows only. SQL input still uses the exact
+// width of the current declaration. The approved widths cannot be inferred
+// from punctuation alone: one change can append several fields at once.
+static std::string projectStoredComposite(std::string value, const std::vector<uint16_t>& widths) {
+    uint64_t toastId = 0;
+    if (value.empty() || StorageEngine::parseToastMarker(value, toastId)) return value;
+    const auto invalid = [] { return DbError("XX001", "invalid stored composite layout"); };
+    const bool escaped = value.back() == sql_record_text::escapedStorageTag;
+    if (escaped) value.pop_back();
+    if (value.size() < 2 || value.front() != '(' || value.back() != ')') throw invalid();
+    size_t width = value.size() == 2 && widths.front() == 0 ? 0 : 1;
+    const auto end = value.size() - 1;
+    if (!escaped && value.find('"') == std::string::npos) {
+        // Ordinary numeric and short text fields do not require the
+        // character-by-character quote scanner. Find only their separators.
+        if (value.find('(', 1) != std::string::npos || value.find(')') != end) throw invalid();
+        for (auto comma = value.find(',', 1); comma != std::string::npos; comma = value.find(',', comma + 1))
+            if (++width > widths.back()) throw invalid();
+    } else {
+        bool quoted = false;
+        for (size_t i = 1; i < end; ++i) {
+            const char c = value[i];
+            if (c == '\\' && escaped) {
+                if (++i == end) throw invalid();
+            } else if (c == '"') {
+                if (quoted && i + 1 < end && value[i + 1] == '"') ++i;
+                else quoted = !quoted;
+            } else if (!quoted) {
+                if (c == ',' && ++width > widths.back()) throw invalid();
+                if (c == ')' || c == '(') throw invalid();
+            }
+        }
+        if (quoted) throw invalid();
+    }
+    if (!std::binary_search(widths.begin(), widths.end(), width)) throw invalid();
+    if (!escaped && value.find('\\') != std::string::npos) {
+        auto fields = sql_record_text::parse(value, width, true);
+        if (!fields) throw invalid();
+        fields->resize(widths.back());
+        return sql_record_text::render(*fields);
+    }
+    if (width < widths.back()) {
+        // One empty slot and zero fields have the same spelling, but both
+        // become all-NULL when the first definition was empty.
+        value.insert(value.size() - 1, widths.back() - std::max<size_t>(width, 1), ',');
+    }
+    return value;
+}
+
+static DBStatus attachCompositeReadWidths(const std::string&, TableSchema&);
+
 // Keep the physical escape discriminator off SQL output and normalize old
 // literal backslashes without treating them as new SQL backslash escapes.
 static std::string displayStoredComposite(StorageEngine& engine, const std::string& db,
-                                          const Column& column, std::string value) {
+                                          const Column& column, std::string value,
+                                          const std::vector<uint16_t>* widths = nullptr) {
+    if (widths) return projectStoredComposite(std::move(value), *widths);
     if (db.empty() || !column.isVariableLength || column.isArray || value.empty() ||
         value.front() != '(' || value.find('\\') == std::string::npos ||
         TypeRegistry::instance().findType(column.dataType))
@@ -14388,7 +14447,8 @@ void detail::decodeStoredRowInputs(StorageEngine& engine,
 
 
 std::string StorageEngine::extractColumnValueStatic(const std::string& rowBuffer,
-                                                     const TableSchema& tbl, size_t colIdx) {
+                                                     const TableSchema& tbl, size_t colIdx,
+                                                     bool projectComposite) {
     if (colIdx >= tbl.len()) return "";
     const Column& col = tbl.cols[colIdx];
 
@@ -14420,7 +14480,12 @@ std::string StorageEngine::extractColumnValueStatic(const std::string& rowBuffer
         const auto span = detail::variableFieldSpan(
             rowBuffer, tbl.fixedDataSize(), tbl.varColCount(),
             tbl.getVarColIndex(colIdx));
-        return rowBuffer.substr(span.offset, span.length);
+        auto value = rowBuffer.substr(span.offset, span.length);
+        if (projectComposite) {
+            if (const auto* widths = compositeReadWidths(tbl, colIdx))
+                return projectStoredComposite(std::move(value), *widths);
+        }
+        return value;
     }
 
     // Fixed-length column
@@ -14660,13 +14725,14 @@ std::string StorageEngine::extractColumnValue(const std::string& rowBuffer,
         return text;
     }
 
-    std::string val = extractColumnValueStatic(rowBuffer, tbl, colIdx);
+    std::string val = extractColumnValueStatic(rowBuffer, tbl, colIdx, false);
+    const auto* compositeWidths = compositeReadWidths(tbl, colIdx);
     // The value getter already validated the complete directory. Only its
     // encoding marker is needed here to avoid interpreting resolved text as
     // a stored TOAST pointer; do not scan the directory a second time.
     if (col.isVariableLength && detail::hasResolvedVariableMarker(
             rowBuffer, tbl.fixedDataSize(), tbl.varColCount())) {
-        return displayStoredComposite(*valueEngine, valueDb, col, std::move(val));
+        return displayStoredComposite(*valueEngine, valueDb, col, std::move(val), compositeWidths);
     }
     if (!valueDb.empty() && col.isVariableLength) {
         uint64_t toastId = 0;
@@ -14676,10 +14742,10 @@ std::string StorageEngine::extractColumnValue(const std::string& rowBuffer,
                     valueDb, tbl.tablename, toastId,
                     toastColumnByteLimit(col), resolved))
                 return "";
-            return displayStoredComposite(*valueEngine, valueDb, col, std::move(resolved));
+            return displayStoredComposite(*valueEngine, valueDb, col, std::move(resolved), compositeWidths);
         }
     }
-    return displayStoredComposite(*valueEngine, valueDb, col, std::move(val));
+    return displayStoredComposite(*valueEngine, valueDb, col, std::move(val), compositeWidths);
 }
 
 std::string StorageEngine::buildCompositeKey(const std::string& rowBuffer,
@@ -23197,7 +23263,7 @@ std::optional<std::string> StorageEngine::expandToastRow(
             values.emplace_back();
             continue;
         }
-        std::string val = extractColumnValueStatic(rowBuffer, tbl, i);
+        std::string val = extractColumnValueStatic(rowBuffer, tbl, i, false);
         uint64_t toastId = 0;
         if (parseToastMarker(val, toastId)) {
             std::string resolved;
@@ -23251,7 +23317,7 @@ bool detail::decodeStoredRowProjection(StorageEngine& engine,
         const size_t i = indexes[j];
         bitmap[j] = storedNulls[i];
         if (bitmap[j] || !schema.cols[i].isVariableLength) continue;
-        auto value = StorageEngine::extractColumnValueStatic(raw, schema, i);
+        auto value = StorageEngine::extractColumnValueStatic(raw, schema, i, false);
         uint64_t toastId = 0;
         if (StorageEngine::parseToastMarker(value, toastId)) {
             std::string resolved;
@@ -23260,7 +23326,8 @@ bool detail::decodeStoredRowProjection(StorageEngine& engine,
                 return false;
             value = std::move(resolved);
         }
-        cells[j] = displayStoredComposite(engine, database, schema.cols[i], std::move(value));
+        cells[j] = displayStoredComposite(engine, database, schema.cols[i], std::move(value),
+                                          compositeReadWidths(schema, i));
     }
     for (size_t j = 0; j < indexes.size(); ++j)
         if (!bitmap[j] && !schema.cols[indexes[j]].isVariableLength)
@@ -31682,6 +31749,12 @@ TableSchema StorageEngine::getTableSchema(const std::string& dbname,
         }
     }
     if (transactionSchema) return withDomainIdentity(std::move(*transactionSchema));
+    const auto withCompositeLayouts = [&](TableSchema schema) {
+        const auto status = attachCompositeReadWidths(dbname, schema);
+        if (status != DBStatus::OK)
+            throw DbError(sqlstateForDBStatus(status), "could not read composite storage layouts");
+        return schema;
+    };
 
     // Parsed-schema cache: DML reads the schema several times per row
     // (row encode, index lookups, WAL page images). Only the first read
@@ -31689,7 +31762,7 @@ TableSchema StorageEngine::getTableSchema(const std::string& dbname,
     // transaction's catalog snapshot: later DDL by another engine instance
     // is masked by that snapshot for the rest of this transaction.
     if (auto cached = getCachedSchema(dbname, tablename)) {
-        TableSchema result = withDomainIdentity(*cached);
+        TableSchema result = withCompositeLayouts(withDomainIdentity(*cached));
         std::lock_guard<std::mutex> lock(catalogSnapshotMutex_);
         if (transactionContext().catalogSnapshot) {
             transactionContext().catalogSnapshot->schemas[std::make_pair(dbname, tablename)] = result;
@@ -31762,7 +31835,7 @@ TableSchema StorageEngine::getTableSchema(const std::string& dbname,
         schemaCache_[dbname + "/" + tablename] = std::move(entry);
     }
 
-    tbl = withDomainIdentity(std::move(tbl));
+    tbl = withCompositeLayouts(withDomainIdentity(std::move(tbl)));
     {
         std::lock_guard<std::mutex> lock(catalogSnapshotMutex_);
         if (transactionContext().catalogSnapshot) {
@@ -68723,6 +68796,11 @@ static bool validCompositeTypeDefinition(
         return false;
     }
     if (type.schema.empty() != type.localName.empty()) return false;
+    if (!type.previousWidths.empty()) {
+        if (type.schema.empty() || type.previousWidths.back() >= type.fields.size()) return false;
+        for (size_t i = 1; i < type.previousWidths.size(); ++i)
+            if (type.previousWidths[i - 1] >= type.previousWidths[i]) return false;
+    }
     if (!type.schema.empty() &&
         (!validMetadataObjectName(type.schema) ||
          !validMetadataObjectName(type.localName) ||
@@ -68748,6 +68826,7 @@ static bool validCompositeTypeDefinition(
 // accidentally claim this version marker. Owner and fields share one atomic
 // file; a rewrite preserves every V1 record's unavailable owner as unavailable.
 static constexpr const char* COMPOSITE_METADATA_V2_PREFIX = "DBMS_COMPOSITE_V2:";
+static constexpr const char* COMPOSITE_METADATA_V3_PREFIX = "DBMS_COMPOSITE_V3:";
 
 static DBStatus loadCompositeTypes(
     const std::filesystem::path& path,
@@ -68767,25 +68846,43 @@ static DBStatus loadCompositeTypes(
     while (std::getline(input, line)) {
         if (line.empty()) continue;
         StorageEngine::CompositeType type;
-        const bool version2 = line.rfind(COMPOSITE_METADATA_V2_PREFIX,0) == 0;
-        // Atomic V2 writers always terminate records. Do not accept a torn
+        const bool version3 = line.rfind(COMPOSITE_METADATA_V3_PREFIX,0) == 0;
+        const bool owned = version3 || line.rfind(COMPOSITE_METADATA_V2_PREFIX,0) == 0;
+        // Atomic owned writers always terminate records. Do not accept a torn
         // last line merely because its surviving hex bytes happen to parse.
-        if (version2 && input.eof()) return DBStatus::CORRUPTED_DATA;
-        size_t position = version2 ? std::char_traits<char>::length(COMPOSITE_METADATA_V2_PREFIX) : 0;
+        if (owned && input.eof()) return DBStatus::CORRUPTED_DATA;
+        size_t position = owned ? std::char_traits<char>::length(
+            version3 ? COMPOSITE_METADATA_V3_PREFIX : COMPOSITE_METADATA_V2_PREFIX) : 0;
         const auto header = [&](std::string& value) {
             const auto separator = line.find('|',position);
             if (separator == std::string::npos || separator == position) return false;
             const auto encoded = line.substr(position,separator-position);
             position = separator+1;
-            if (version2) return domainUnhex(encoded,value);
+            if (owned) return domainUnhex(encoded,value);
             value = encoded;return true;
         };
-        if (!header(type.name) || (version2 &&
+        if (!header(type.name) || (owned &&
             (!header(type.schema) || !header(type.localName))))
             return DBStatus::CORRUPTED_DATA;
+        if (version3) {
+            const auto end = line.find('|', position);
+            if (end == std::string::npos || end == position) return DBStatus::CORRUPTED_DATA;
+            while (position < end) {
+                const auto comma = std::min(end, line.find(',', position));
+                uint16_t width = 0;
+                const auto parsed = std::from_chars(line.data() + position, line.data() + comma, width);
+                if (parsed.ec != std::errc{} || parsed.ptr != line.data() + comma ||
+                    width >= MAX_COMPOSITE_FIELDS || (comma + 1 == end) ||
+                    (comma - position > 1 && line[position] == '0') ||
+                    (!type.previousWidths.empty() && type.previousWidths.back() >= width))
+                    return DBStatus::CORRUPTED_DATA;
+                type.previousWidths.push_back(width);
+                position = comma + 1;
+            }
+        }
         // Empty named types use an explicit end marker. A truncated field
         // record must not be reinterpreted as a deliberate zero-field type.
-        const bool emptyFields = version2 && line.compare(position, std::string::npos, "~") == 0;
+        const bool emptyFields = owned && line.compare(position, std::string::npos, "~") == 0;
         if (emptyFields) position = line.size();
         else if (position == line.size()) return DBStatus::CORRUPTED_DATA;
         while (position < line.size()) {
@@ -68799,7 +68896,7 @@ static DBStatus loadCompositeTypes(
                 return DBStatus::CORRUPTED_DATA;
             }
             std::string fieldName=field.substr(0,colon),fieldType=field.substr(colon+1);
-            if (version2) {
+            if (owned) {
                 std::string decodedName,decodedType;
                 if (!domainUnhex(fieldName,decodedName) || !domainUnhex(fieldType,decodedType))
                     return DBStatus::CORRUPTED_DATA;
@@ -68813,26 +68910,58 @@ static DBStatus loadCompositeTypes(
         }
         if (!validCompositeTypeDefinition(type) ||
             !physicalNames.insert(type.name).second ||
-            (version2 && !owners.emplace(type.schema,type.localName).second))
+            (owned && !owners.emplace(type.schema,type.localName).second))
             return DBStatus::CORRUPTED_DATA;
         types.push_back(std::move(type));
     }
     return input.bad() ? DBStatus::IO_ERROR : DBStatus::OK;
 }
 
+static DBStatus attachCompositeReadWidths(const std::string& database, TableSchema& schema) {
+    const auto isNamedValueCandidate = [](const Column& c) {
+        return c.isVariableLength && !c.isArray && c.domainName.empty() &&
+            TypeRegistry::instance().findType(c.dataType) == nullptr;
+    };
+    if (std::none_of(schema.cols.begin(), schema.cols.end(), isNamedValueCandidate)) return DBStatus::OK;
+    std::vector<StorageEngine::CompositeType> types;
+    const auto status = loadCompositeTypes(compositeTypePath(database), types);
+    if (status != DBStatus::OK) return status;
+    std::shared_ptr<TableSchema::CompositeReadWidths> layouts;
+    for (const auto& type : types) {
+        if (type.previousWidths.empty()) continue;
+        for (size_t i = 0; i < schema.len(); ++i) {
+            if (schema.cols[i].dataType != type.name || !isNamedValueCandidate(schema.cols[i])) continue;
+            if (!layouts) layouts = std::make_shared<TableSchema::CompositeReadWidths>();
+            auto& widths = (*layouts)[i];
+            widths = type.previousWidths;
+            widths.push_back(static_cast<uint16_t>(type.fields.size()));
+        }
+    }
+    schema.compositeReadWidths = std::move(layouts);
+    return DBStatus::OK;
+}
+
 static std::string serializeCompositeTypes(
     const std::vector<StorageEngine::CompositeType>& types) {
     std::ostringstream serialized;
     for (const auto& type : types) {
-        const bool version2 = !type.schema.empty();
-        if (version2)
-            serialized << COMPOSITE_METADATA_V2_PREFIX << domainHex(type.name)
+        const bool owned = !type.schema.empty();
+        if (owned)
+            serialized << (type.previousWidths.empty() ? COMPOSITE_METADATA_V2_PREFIX : COMPOSITE_METADATA_V3_PREFIX)
+                       << domainHex(type.name)
                        << '|' << domainHex(type.schema) << '|' << domainHex(type.localName);
         else serialized << type.name;
-        if (version2 && type.fields.empty()) serialized << "|~";
+        if (!type.previousWidths.empty()) {
+            const char* sep = "|";
+            for (const auto width : type.previousWidths) {
+                serialized << sep << width;
+                sep = ",";
+            }
+        }
+        if (owned && type.fields.empty()) serialized << "|~";
         for (const auto& field : type.fields) {
-            serialized << '|' << (version2 ? domainHex(field.first) : field.first)
-                       << ':' << (version2 ? domainHex(field.second) : field.second);
+            serialized << '|' << (owned ? domainHex(field.first) : field.first)
+                       << ':' << (owned ? domainHex(field.second) : field.second);
         }
         serialized << '\n';
     }
@@ -68894,8 +69023,14 @@ DBStatus StorageEngine::alterCompositeType(const std::string& dbname, const std:
         }
     }
     if (!found) return DBStatus::TABLE_NOT_FOUND;
-    return index_file::writeAtomically(path, serializeCompositeTypes(types))
-        ? DBStatus::OK : DBStatus::IO_ERROR;
+    if (!index_file::writeAtomically(path, serializeCompositeTypes(types))) return DBStatus::IO_ERROR;
+    // Table bytes are unchanged, but any table's derived read shape may
+    // have changed while this transaction held the DDL lock.
+    std::lock_guard<std::mutex> lock(catalogSnapshotMutex_);
+    auto& context = transactionContext();
+    ++context.catalogSchemaRevision;
+    if (context.catalogSnapshot) context.catalogSnapshot->schemas.clear();
+    return DBStatus::OK;
 }
 
 DBStatus StorageEngine::dropCompositeType(const std::string& dbname, const std::string& name) {

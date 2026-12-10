@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -152,6 +153,11 @@ struct TableSchema {
     std::string owner; // role that owns the relation; empty for engine-internal tables
     std::vector<Column> cols;
     std::vector<ForeignKey> fks;
+
+    // Statement-local read shapes for append-evolved composite columns.
+    // The type sidecar, not the table's physical schema, owns these widths.
+    using CompositeReadWidths = std::map<size_t, std::vector<uint16_t>>;
+    std::shared_ptr<const CompositeReadWidths> compositeReadWidths;
 
     size_t len() const { return cols.size(); }
     size_t fkLen() const { return fks.size(); }

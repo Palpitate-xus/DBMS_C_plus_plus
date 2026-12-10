@@ -2,13 +2,19 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-10 · 旧数据可以补上空字段
+
+两库都通过了普通表直接使用的类型追加字段测试。已存行不重写，新增字段读为 `NULL`，新的写入则要采用新的定义。PostgreSQL 在更多依赖场景下支持字段增删，本库目前没有实现已存行删除字段，以及数组、域或嵌套值的布局变化。[测试范围](test-report.md#stored-composite-append-20261210) · [读取耗时](performance-report-2026-10-30.md#stored-composite-append-cost-20261210)
+
+单独在 PostgreSQL 18.6 验证过，追加后旧视图的 `.*` 仍只输出原来的列，嵌套值、数组和域里的新字段也会留空。删除仍被视图和表达式索引引用的字段时，`RESTRICT` 报 `2BP01`，`CASCADE` 则删除这些依赖对象。重新添加同名字段不会找回原值。这些行为是后续对照目标，不是本轮兼容范围。[PostgreSQL `ALTER TYPE`](https://www.postgresql.org/docs/18/sql-altertype.html)
+
 ## 2026-12-10 · 同一条命令可以增删和修改多个字段
 
-对于未被依赖列使用的类型，两库都能一起处理多个字段，顺序为删除、类型修改、新增。删掉再加同名字段会分配新位置。PostgreSQL 还允许给已经存入表的值增删字段，本库仍拒绝这类修改，以免按新位置误读已有内容。[测试范围](test-report.md#composite-attribute-batch-20261210) · [耗时对照](performance-report-2026-10-30.md#composite-attribute-batch-cost-20261210)
+对于未被依赖列使用的类型，两库都能一起处理多个字段，顺序为删除、类型修改、新增。删掉再加同名字段会分配新位置。已存字段的删除仍与 PostgreSQL 有差距。[测试范围](test-report.md#composite-attribute-batch-20261210) · [耗时对照](performance-report-2026-10-30.md#composite-attribute-batch-cost-20261210)
 
 ## 2026-12-10 · 改字段名不会丢掉已经存入表的值
 
-受测的改名保留原值、字段位置和类型编号。没有字段的值也能创建和保存，并与整体为空区分。真正改变字段类型时，两库都拒绝受测的直接表列及嵌套、数组和域依赖。PostgreSQL 还允许给已存的多字段值增删字段，本库暂未兼容这部分布局变化。[测试范围](test-report.md#composite-layout-ddl-20261210)
+受测的改名保留原值、字段位置和类型编号。没有字段的值也能创建和保存，并与整体为空区分。真正改变字段类型时，两库都拒绝受测的直接表列及嵌套、数组和域依赖。[测试范围](test-report.md#composite-layout-ddl-20261210)
 
 ## 2026-12-10 · 可以从 SQL 文本读入一组值
 

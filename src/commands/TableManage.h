@@ -411,6 +411,9 @@ public:
         // a namespace by splitting its decoded physical name on a dot.
         std::string schema;
         std::string localName;
+        // Earlier compact value widths, permitted only while every new
+        // live layout extends the older one with trailing fields.
+        std::vector<uint16_t> previousWidths;
     };
     DBStatus createCompositeType(const std::string& dbname, const CompositeType& ct);
     DBStatus alterCompositeType(const std::string& dbname, const std::string& name,
@@ -1713,7 +1716,8 @@ public:
     static bool stringToBuffer(const std::string& src, char* dst, size_t len);
     // extractColumnValue with optional dbname for TOAST resolution
     static std::string extractColumnValueStatic(const std::string& rowBuffer,
-                                                 const TableSchema& tbl, size_t colIdx);
+                                                 const TableSchema& tbl, size_t colIdx,
+                                                 bool projectComposite = true);
     std::string extractColumnValue(const std::string& rowBuffer,
                                    const TableSchema& tbl, size_t colIdx,
                                    const std::string& dbname = "",

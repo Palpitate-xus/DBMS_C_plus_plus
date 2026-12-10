@@ -4,6 +4,38 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="stored-composite-append-cost-20261210"></a>
+## 2026-12-10 · 不重写旧行时，读新增字段的耗时
+
+PostgreSQL 读取较短的旧行时会补上缺失值，SQLite 的行记录也允许值比定义少。DuckDB 则在表上直接修改结构列。本库把每次原先合法的字段数记在类型定义里，旧的行文件不重写。为防止把不完整的记录当成历史形状，读取旧记录时检查其字段数是否确实出现过。[PostgreSQL 的缺失字段读取](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/common/heaptuple.c#L1344-L1349) · [SQLite 的记录格式](https://www.sqlite.org/fileformat2.html#record_format) · [DuckDB 修改结构列](https://duckdb.org/docs/1.4/sql/statements/alter_table#handling-structs)
+
+这是读取的对照，不把旧版拒绝的 `ALTER` 当成新版成功操作的基线。旧版和最终版各有一张从一开始就有四个字段的表，插入时后两项为 `NULL`。首个候选版和最终版另外各用两个字段写入所有行，再追加后两项。首个候选版逐字符检查旧记录，最终版遇到不带引号的普通记录时只查找字段分隔位置。四组都查询同样的结果，检查每行的值和类型编号。
+
+```sql
+CREATE TYPE perf_pair AS (n integer, note text);
+CREATE TABLE perf_rows (k int PRIMARY KEY, p perf_pair);
+-- 一开始就有四个字段的两组，在 CREATE TYPE 中也声明 amount 和 flag。
+ALTER TYPE perf_pair ADD ATTRIBUTE amount bigint, ADD ATTRIBUTE flag boolean;
+SELECT k, (p).n, (p).amount, (p).flag FROM perf_rows ORDER BY k;
+```
+
+分别写 128 行和 512 行，每批 32 行。`k` 从 1 递增，`n` 等于 `k`，`note` 是连续 120 个 `s`。三个程序均为 C++17 `-O0`，客户端和服务端固定在同一个逻辑 CPU。四组轮换起始顺序，第二轮反向，每项每轮预热三次，计时七次。计时只包含发查询到收齐响应，不包含建表、写入、追加和校验。旧版 SHA-256 为 `7a8dd7cdf97aa9be263b60c176409078bfcf38fa788271f923005a2a3f7940d1`，首个候选版为 `5f4723017aeaa6caf5b26af38142562dba9ece63a26c1a5814e6dbcaa40dc9a2`。[功能范围和最终版构建](test-report.md#stored-composite-append-20261210)
+
+112 次查询计时的中位耗时如下。
+
+| 行数 | 轮次 | 旧版完整行 | 最终版完整行 | 首个候选版旧行 | 最终版旧行 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 1 | 63.21 ms | 66.68 ms | 59.01 ms | 66.30 ms |
+| 128 | 2 | 64.12 ms | 86.81 ms | 60.52 ms | 65.34 ms |
+| 512 | 1 | 149.68 ms | 161.60 ms | 163.38 ms | 162.70 ms |
+| 512 | 2 | 275.06 ms | 282.43 ms | 229.44 ms | 297.54 ms |
+
+在 512 行的两轮里，最终版读取旧行比读取内容相同的完整行分别多耗时 0.7% 和 5.4%。128 行及不同程序的对照波动较大，没有证据表明这项改动能稳定缩短整个查询的耗时。
+
+另外用两个候选版的实际 C++ 代码，反复从同一行的数据字节取出值。字段之一是连续 120 个 `s`，另一组在这段文字里多放一个逗号，必须带引号。固定在同一个逻辑 CPU，交替顺序，每组每轮读取 40 万次，预热两轮后取七轮的 CPU 时间中位数。无引号时每次耗时从 1.82 降到 0.98 微秒，带引号时从 1.47 升到 1.78 微秒。这是内存中单个字段的读取，不含查询、磁盘和网络。
+
+文件对照另行执行。追加前后分别做检查点，确认旧表的数据文件编号、长度和 SHA-256 一致。追加仍保留现有的事务备份保护，这项结果不等于不需要磁盘 I/O。[文件与恢复检查](test-report.md#stored-composite-append-20261210)
+
 <a id="composite-attribute-batch-cost-20261210"></a>
 ## 2026-12-10 · 一次修改多个字段的耗时
 

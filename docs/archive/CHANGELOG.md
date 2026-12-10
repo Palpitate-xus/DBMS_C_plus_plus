@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-10 · 多项信息可以一起从文本读入
+
+可以把商品编号和备注写成 `(7,待发货)` 后一起读入。编号会按数字检查，备注里的空格会保留，没填备注和填空字符串也不会混在一起。
+
+[使用示例](../MANUAL.md#input-composite-text) · [测试结果](../test-report.md#named-record-input-20261210) · [查询耗时](../performance-report-2026-10-30.md#named-record-input-cost-20261210)
+
 ## 2026-12-10 · 可以只改备注，不必重写编号
 
 用 `UPDATE … SET info.note = …` 就能只改备注，编号不会变。如果原来整组没填，可以先填备注，其他字段继续留空。

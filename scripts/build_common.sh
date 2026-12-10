@@ -94,6 +94,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/named_record_input_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/composite_layout_ddl_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/composite_attribute_batch_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/stored_composite_append_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/domain_drop_target_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/composite_namespace_owner_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/whole_scalar_parameter_inference_protocol_e2e_test.py)

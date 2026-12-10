@@ -11730,8 +11730,9 @@ bool hasCompositeDependents(const CatalogManager::MetadataSnapshot& metadata,
 // Walk reverse type containment by catalog identity. An unused enclosing
 // composite/array/domain isn't itself a stored value. A physical column in
 // the closure is, even when its table currently has no rows.
-void requireSafeCompositeLayoutChange(const CatalogManager::MetadataSnapshot& metadata,
-                                      const PgTypeRow& type) {
+bool requireSafeCompositeLayoutChange(StorageEngine& engine, CatalogManager& catalog,
+    const std::string& database, const CatalogManager::MetadataSnapshot& metadata,
+    const PgTypeRow& type, bool appendOnly) {
     std::unordered_map<Oid, std::vector<Oid>> enclosing;
     std::unordered_map<Oid, const PgClassRow*> relations;
     std::unordered_map<Oid, std::vector<const PgAttributeRow*>> consumers;
@@ -11745,6 +11746,7 @@ void requireSafeCompositeLayoutChange(const CatalogManager::MetadataSnapshot& me
         consumers[attribute.atttypid].push_back(&attribute);
     }
     std::unordered_set<Oid> seen;
+    std::set<Oid> admissibleTables;
     std::vector<Oid> pending{type.oid};
     if (type.typarray) pending.push_back(type.typarray);
     while (!pending.empty()) {
@@ -11761,16 +11763,65 @@ void requireSafeCompositeLayoutChange(const CatalogManager::MetadataSnapshot& me
                     if (relation.reltype) pending.push_back(relation.reltype);
                     continue;
                 }
+                if (appendOnly && oid == type.oid && relation.relkind == 'r' &&
+                    relation.relpersistence == 'p' && !relation.relispartition && !relation.reloftype &&
+                    !relation.relhassubclass && !column->attinhcount && !relation.relchecks &&
+                    !relation.relhastriggers && !relation.relhasrules && !relation.relrowsecurity) {
+                    // A direct heap column can project older prefixes. Do not
+                    // reinterpret a stored key, saved expression, or a view
+                    // which might depend on the old whole-record shape.
+                    std::string physical, error;
+                    if (!catalogTableStorageName(catalog, relation, physical, error))
+                        throw DbError("XX001", error);
+                    const auto schema = engine.getTableSchema(database, physical);
+                    const auto foundColumn = std::find_if(schema.cols.begin(), schema.cols.end(),
+                        [&](const auto& c) { return c.dataName == column->attname; });
+                    if (foundColumn == schema.cols.end())
+                        throw DbError("XX001", "stored composite column is missing");
+                    const auto ordinal = static_cast<size_t>(foundColumn - schema.cols.begin());
+                    const auto contains = [&](const std::vector<size_t>& keys) {
+                        return std::find(keys.begin(), keys.end(), ordinal) != keys.end();
+                    };
+                    bool safe = foundColumn->isVariableLength && !foundColumn->isArray &&
+                        foundColumn->domainName.empty() && !foundColumn->isPrimaryKey && !foundColumn->isUnique &&
+                        !contains(schema.pkColIndices) &&
+                        std::none_of(schema.uniqueConstraints.begin(), schema.uniqueConstraints.end(), contains) &&
+                        schema.fks.empty() && schema.additionalCheckConstraints.empty() &&
+                        schema.partitionType == TableSchema::PartitionType::None &&
+                        std::none_of(schema.cols.begin(), schema.cols.end(), [](const auto& c) {
+                            return !c.defaultValue.empty() || !c.generatedExpr.empty() || !c.checkExpr.empty();
+                        });
+                    if (safe && !admissibleTables.count(relation.oid)) {
+                        const auto identities = catalog.constraintIdentities(relation.oid, {}, {});
+                        const auto primary = identities.primary.find(relation.oid);
+                        const auto primaryIndex = primary == identities.primary.end() ? INVALID_OID : primary->second.index;
+                        for (const auto& edge : catalog.findAllDependents(PgClassOid_Class, relation.oid)) {
+                            if (edge.classid != PgClassOid_Class || edge.objid == primaryIndex) continue;
+                            const auto object = relations.find(edge.objid);
+                            if (object != relations.end() && (object->second->relkind == 'i' || object->second->relkind == 'I' ||
+                                object->second->relkind == 'v' || object->second->relkind == 'm')) { safe = false; break; }
+                        }
+                        safe = safe && engine.getIndexMetadata(database, physical).empty() &&
+                            engine.getCompositeIndexes(database, physical).empty() &&
+                            engine.getExclusionConstraints(database, physical).empty();
+                    }
+                    if (safe) {
+                        admissibleTables.insert(relation.oid);
+                        continue;
+                    }
+                }
                 // Ordinary tables (including TEMP), materialized views,
                 // partitions and persisted index keys rely on this layout.
                 // A logical view's SQL text can also construct the old shape.
                 if (relation.relkind == 'r' || relation.relkind == 'p' || relation.relkind == 'm' ||
+                    relation.relkind == 'f' ||
                     relation.relkind == 'i' || relation.relkind == 'I' || relation.relkind == 'v')
                     throw DbError("0A000", "cannot alter type \"" + type.typname + "\" because column \"" +
                                   relation.relname + "." + column->attname + "\" uses it");
             }
         }
     }
+    return !admissibleTables.empty();
 }
 
 } // namespace
@@ -11778,8 +11829,8 @@ void requireSafeCompositeLayoutChange(const CatalogManager::MetadataSnapshot& me
 void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
     const StorageEngine::CompositeType& current, const StorageEngine::CompositeType* previous,
     const std::string& renamedAttribute, const std::string& newAttributeName,
-    DdlTransaction* alteration, const std::function<void()>& beforePublish,
-    const std::set<std::string>& droppedAttributes) {
+    DdlTransaction* alteration, const std::function<void(const StorageEngine::CompositeType&)>& beforePublish,
+    const std::set<std::string>& droppedAttributes, bool appendOnly) {
     auto& catalog = engine.catalogService().get(session.currentDB);
     const auto [schema, name] = compositeOwner(current);
     const auto [oldSchema, oldName] = previous ? compositeOwner(*previous) : compositeOwner(current);
@@ -11901,9 +11952,22 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
         attr.attname = "........pg.dropped." + std::to_string(attr.attnum) + "........";
     }
 
-    if (oldType && name == oldName && renamedAttribute.empty())
-        requireSafeCompositeLayoutChange(metadata, *oldType);
-    if (beforePublish) beforePublish();
+    std::optional<StorageEngine::CompositeType> physical;
+    if (oldType && name == oldName && renamedAttribute.empty()) {
+        const bool stored = requireSafeCompositeLayoutChange(engine, catalog, session.currentDB, metadata, *oldType, appendOnly);
+        if (stored || !current.previousWidths.empty()) {
+            if (!previous || !beforePublish || current.schema.empty())
+                throw DbError("0A000", "cannot update a stored composite without a named layout owner");
+            physical = current;
+            if (appendOnly) {
+                if (current.fields.size() <= previous->fields.size() ||
+                    !std::equal(previous->fields.begin(), previous->fields.end(), current.fields.begin()))
+                    throw DbError("XX001", "composite append did not retain its original prefix");
+                physical->previousWidths.push_back(static_cast<uint16_t>(previous->fields.size()));
+            } else physical->previousWidths.clear(); // no stored consumers reached this point
+        }
+    }
+    if (beforePublish) beforePublish(physical ? *physical : current);
 
     PgClassRow relation = oldRelation.value_or(PgClassRow{});
     PgTypeRow type = oldType.value_or(PgTypeRow{});
