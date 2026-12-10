@@ -191,12 +191,15 @@ struct CatalogPersistenceState {
     // saved image still goes through the same physical generation checks.
     struct Reuse {
         CatalogImageReuse descriptions, attributes, relations, dependencies;
+        CatalogImageReuse types, routines;
 
         CatalogImageReuse* find(std::string_view name) {
             if (name == "description") return &descriptions;
             if (name == "attribute") return &attributes;
             if (name == "class") return &relations;
             if (name == "depend") return &dependencies;
+            if (name == "type") return &types;
+            if (name == "proc") return &routines;
             return nullptr;
         }
     } reuse;
@@ -1634,6 +1637,7 @@ Oid CatalogManager::createType(const PgTypeRow& row) {
     Oid oid = (row.oid != INVALID_OID) ? row.oid : oidGen_->allocate();
     PgTypeRow r = row;
     r.oid = oid;
+    persistence_->reuse.types.change();
     moveAutomaticArrayName(r, types_, typeByOid_);
     size_t idx = types_.size();
     types_.push_back(r);
@@ -1656,12 +1660,16 @@ Oid CatalogManager::createType(const PgTypeRow& row) {
 
 const PgTypeRow* CatalogManager::findType(Oid oid) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return findTypeUnlocked(oid);
+    const auto* found = findTypeUnlocked(oid);
+    if (found) persistence_->reuse.types.state = CatalogImageReuse::Borrowed;
+    return found;
 }
 
 const PgTypeRow* CatalogManager::findTypeByName(const std::string& name, Oid nspOid) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return findTypeByNameUnlocked(name, nspOid);
+    const auto* found = findTypeByNameUnlocked(name, nspOid);
+    if (found) persistence_->reuse.types.state = CatalogImageReuse::Borrowed;
+    return found;
 }
 
 bool CatalogManager::updateType(Oid oid, const PgTypeRow& row) {
@@ -1672,6 +1680,7 @@ bool CatalogManager::updateType(Oid oid, const PgTypeRow& row) {
     PgTypeRow replacement = row;
     replacement.oid = oid;
     const bool promotedEnum = types_[found->second].typtype != 'e' && replacement.typtype == 'e';
+    persistence_->reuse.types.change();
     types_[found->second] = std::move(replacement);
     if (promotedEnum) {
         persistence_->reuse.dependencies.change();
@@ -1694,6 +1703,7 @@ bool CatalogManager::dropTypeUnlocked(Oid oid) {
     }
     size_t idx = it->second;
     removeDependRecordsUnlocked(PgClassOid_Type, oid);
+    persistence_->reuse.types.change();
     if (idx + 1 < types_.size()) {
         types_[idx] = std::move(types_.back());
         typeByOid_[types_[idx].oid] = idx;
@@ -1839,6 +1849,7 @@ Oid CatalogManager::createProc(const PgProcRow& row) {
     PgProcRow r = row;
     r.oid = oid;
     size_t idx = procs_.size();
+    persistence_->reuse.routines.change();
     procs_.push_back(r);
     procByOid_[oid] = idx;
     if (r.pronamespace != INVALID_OID) {
@@ -1874,13 +1885,16 @@ bool CatalogManager::updateProc(const PgProcRow& row) {
             depends_.push_back(dep);
         }
     }
+    persistence_->reuse.routines.change();
     procs_[found->second]=row;
     return true;
 }
 
 const PgProcRow* CatalogManager::findProc(Oid oid) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return findProcUnlocked(oid);
+    const auto* found = findProcUnlocked(oid);
+    if (found) persistence_->reuse.routines.state = CatalogImageReuse::Borrowed;
+    return found;
 }
 
 std::vector<const PgProcRow*> CatalogManager::findProcsByName(const std::string& name, Oid nspOid) const {
@@ -1891,6 +1905,7 @@ std::vector<const PgProcRow*> CatalogManager::findProcsByName(const std::string&
             result.push_back(&p);
         }
     }
+    if (!result.empty()) persistence_->reuse.routines.state = CatalogImageReuse::Borrowed;
     return result;
 }
 
@@ -1917,6 +1932,7 @@ bool CatalogManager::dropProcUnlocked(Oid oid) {
     if (it == procByOid_.end() || it->second >= procs_.size()) return false;
     size_t idx = it->second;
     removeDependRecordsUnlocked(PgClassOid_Proc, oid);
+    persistence_->reuse.routines.change();
     if (idx + 1 < procs_.size()) {
         procs_[idx] = std::move(procs_.back());
         procByOid_[procs_[idx].oid] = idx;
@@ -2995,7 +3011,10 @@ bool CatalogManager::bootstrapBuiltinTypeProperties(bool requireCurrent) {
     // No in-memory edit escapes until the complete staged image validates.
     if(systemAttributesMaterialized_)system_attributes::validateAll(classes_,replacementAttributes,replacementTypes);
     types_.swap(replacementTypes);attributes_.swap(replacementAttributes);
-    if (changed) persistence_->reuse.attributes.change();
+    if (changed) {
+        persistence_->reuse.attributes.change();
+        persistence_->reuse.types.change();
+    }
     return changed;
 }
 
@@ -3100,6 +3119,7 @@ bool CatalogManager::bootstrapSystemCatalogCollations(bool requireCurrent) {
 void CatalogManager::bootstrapSystemTypes() {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto& definitions=builtinTypeRows();
+    persistence_->reuse.types.change();
     for(const auto& definition:definitions) {
         if(typeByOid_.count(definition.oid))continue;
         typeByOid_[definition.oid]=types_.size();
@@ -3693,6 +3713,7 @@ void CatalogManager::loadAll() {
     loadAllLocked();
     // The disk baseline has already been recorded. Repairs remain real dirty
     // rows until persistAll publishes them; read-only consumers allocate none.
+    persistence_->reuse.types.change();
     persistence_->reuse.dependencies.change();
     ensureEnumArrays(types_, typeByOid_, depends_, oidGen_.get());
 }
@@ -4283,6 +4304,8 @@ void CatalogManager::loadAllLocked() {
         persistence_->reuse.attributes.save();
         persistence_->reuse.relations.save();
         persistence_->reuse.dependencies.save();
+        persistence_->reuse.types.save();
+        persistence_->reuse.routines.save();
         invalidateNamespaceReads();
     }
     systemAttributesMaterialized_=systemAttributesExpected;

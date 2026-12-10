@@ -41,10 +41,90 @@ static bool unchanged(const struct stat& a, const struct stat& b) {
         a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
 }
 
+static void checkTypeAndRoutineImages(const fs::path& root) {
+    CatalogManager owner(root.string());
+    const auto nsp = owner.createNamespace("public", 1);
+    PgTypeRow type;
+    type.typname = "saved_type";
+    type.typnamespace = nsp;
+    type.oid = owner.createType(type);
+    PgProcRow proc;
+    proc.proname = "saved_routine";
+    proc.pronamespace = nsp;
+    proc.prosrc = "SELECT 1";
+    proc.oid = owner.createProc(proc);
+    assert(owner.persistAll());
+
+    const auto typePath = root / "pg_type.cat";
+    const auto procPath = root / "pg_proc.cat";
+    const auto savedType = identity(typePath);
+    const auto savedProc = identity(procPath);
+    assert(owner.getType(type.oid)->typname == type.typname);
+    assert(owner.getProc(proc.oid)->prosrc == proc.prosrc);
+    assert(!owner.hasUnpublishedChanges());
+    assert(owner.persistCurrent() == CatalogManager::PersistResult::Published);
+    assert(unchanged(savedType, identity(typePath)));
+    assert(unchanged(savedProc, identity(procPath)));
+
+    CatalogManager peer(root.string());
+    assert(peer.persistAll());
+    type.typname = "renamed_type";
+    proc.prosrc = "SELECT 2\n";
+    assert(owner.updateType(type.oid, type));
+    assert(owner.updateProc(proc));
+    assert(owner.hasUnpublishedChanges());
+    assert(owner.persistCurrent() == CatalogManager::PersistResult::Published);
+    assert(peer.persistCurrent() == CatalogManager::PersistResult::RefreshRequired);
+    assert(peer.persistAll());
+    assert(peer.getType(type.oid)->typname == type.typname);
+    assert(peer.getProc(proc.oid)->prosrc == proc.prosrc);
+
+    // A row lent before a successful publish can still change again later.
+    auto* lentType = const_cast<PgTypeRow*>(owner.findTypeByName(type.typname, nsp));
+    const auto candidates = owner.findProcsByName(proc.proname, nsp);
+    assert(lentType && candidates.size() == 1);
+    auto* lentProc = const_cast<PgProcRow*>(candidates.front());
+    for (int value : {31, 32}) {
+        lentType->typtypmod = value;
+        lentProc->procost = static_cast<float>(value);
+        assert(owner.hasUnpublishedChanges());
+        assert(owner.persistCurrent() == CatalogManager::PersistResult::Published);
+        assert(peer.persistAll());
+        assert(peer.getType(type.oid)->typtypmod == value);
+        assert(peer.getProc(proc.oid)->procost == static_cast<float>(value));
+    }
+    CatalogManager conflict(root.string());
+    assert(conflict.persistAll());
+    auto* conflictType = const_cast<PgTypeRow*>(conflict.findType(type.oid));
+    auto* conflictProc = const_cast<PgProcRow*>(conflict.findProc(proc.oid));
+    assert(conflictType && conflictProc);
+    conflictType->typtypmod = 33;
+    conflictProc->procost = 33;
+    assert(owner.dropProc(proc.oid));
+    assert(owner.dropType(type.oid));
+    assert(owner.persistAll());
+    assert(!conflict.persistAll());
+    assert(conflict.getType(type.oid)->typtypmod == 33);
+    assert(conflict.getProc(proc.oid)->procost == 33);
+    conflict.loadAll();
+    assert(!conflict.getType(type.oid) && !conflict.getProc(proc.oid));
+
+    // Repairing a missing image must still write its last proven contents.
+    fs::remove(typePath);
+    fs::remove(procPath);
+    assert(owner.persistAll());
+    assert(fs::is_regular_file(typePath) && fs::is_regular_file(procPath));
+    CatalogManager cold(root.string());
+    assert(!cold.getType(type.oid) && !cold.getProc(proc.oid));
+}
+
 int main() {
     char directory[] = "/tmp/dbms-catalog-clean-XXXXXX";
     assert(::mkdtemp(directory));
     const fs::path root(directory);
+    const auto imageRoot = root / "type-and-routine";
+    fs::create_directory(imageRoot);
+    checkTypeAndRoutineImages(imageRoot);
     {
         CatalogManager owner(root.string());
         const Oid nsp = owner.createNamespace("public", 1);
