@@ -345,6 +345,7 @@ std::string inferAstResultType(
     }
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression)) {
         const std::string op = toLower(binary->op);
+        if (op == ".") return binary->compositeField ? binary->compositeField->type : "unknown";
         if (op == "::") {
             if (const auto* target =
                     dynamic_cast<const LiteralExpr*>(binary->right.get())) {
@@ -1944,6 +1945,18 @@ std::pair<std::string,int> ExprHelper::projectionLabel(const Expr* expression,
         operand=binary->left.get();
         if(const auto* declaration=dynamic_cast<const LiteralExpr*>(binary->right.get()))type=declaration->value;
     }
+    else if(const auto* access=dynamic_cast<const BinaryOpExpr*>(expression);access && access->op==".") {
+        const auto* token=dynamic_cast<const LiteralExpr*>(access->right.get());
+        CatalogManager::QualifiedName name;
+        if(token && CatalogManager::parseQualifiedName(token->value,name,true)) return {name.name,2};
+    }
+    else if(const auto* subscript=dynamic_cast<const BinaryOpExpr*>(expression);
+            subscript && (subscript->op=="[]" || subscript->op=="[:]")) {
+        const auto* receiver=dynamic_cast<const BinaryOpExpr*>(subscript->left.get());
+        while(receiver && (receiver->op=="[]" || receiver->op=="[:]"))
+            receiver=dynamic_cast<const BinaryOpExpr*>(receiver->left.get());
+        if(receiver && receiver->op==".") return projectionLabel(receiver,declaredType);
+    }
     if(!type.empty()) {
         const auto inherited=projectionLabel(operand,declaredType);
         return inherited.second==2?inherited:std::make_pair(typeLabel(type),1);
@@ -2092,6 +2105,9 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             visit(cast->operand.get(),context);return;
         }
         if (auto* binary = dynamic_cast<BinaryOpExpr*>(node)) {
+            if (binary->op==".") {
+                visit(binary->left.get(),{}); return;
+            }
             if (binary->op=="::") {
                 const auto* target = dynamic_cast<const LiteralExpr*>(binary->right.get());
                 visit(binary->left.get(),target ? target->value : std::string()); return;

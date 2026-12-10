@@ -402,12 +402,19 @@ struct NetworkCharacterCast {
     int32_t typeMod = -1;
 };
 
+struct CompositeFieldBinding {
+    size_t ordinal = 0;
+    uint32_t recordOid = 0;
+    std::string type;
+};
+
 struct BinaryOpExpr : public Expr {
     NetworkCharacterCast networkCharacterCast;
     std::string op;        // =, <>, <, >, <=, >=, +, -, *, /, %, AND, OR, LIKE, ILIKE, IN, BETWEEN
     ExprPtr left;
     ExprPtr right;
     std::optional<ArrayConcatBinding> arrayConcat;
+    std::optional<CompositeFieldBinding> compositeField;
     std::optional<QueryComparisonBinding> comparison;
     std::unique_ptr<PredicateCollationBinding> predicateCollation;
     std::vector<PredicateCollationBinding> predicateListCollations;
@@ -417,6 +424,8 @@ struct BinaryOpExpr : public Expr {
     std::vector<std::vector<QueryComparisonBinding>> rowComparisons;
     BinaryOpExpr() { type = ExprType::BinaryOp; }
     std::string toString() const override {
+        if (op == ".") return "(" + (left ? left->toString() : "?") + ")." +
+            (right ? right->toString() : "?");
         return (left ? left->toString() : "?") + " " + op + " " +
                (right ? right->toString() : "?");
     }

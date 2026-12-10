@@ -3495,8 +3495,13 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             for(const auto& argument:call->namedArgs)if(!ordinary(argument.value.get()))return false;
             return true;
         }
-        if(const auto* binary=dynamic_cast<const BinaryOpExpr*>(expression))
+        if(const auto* binary=dynamic_cast<const BinaryOpExpr*>(expression)) {
+            if(binary->op==".") {
+                boundProjectionSeen = candidate = tableDescriptor = true;
+                return ordinary(binary->left.get());
+            }
             return ordinary(binary->left.get()) && (binary->op=="::" || ordinary(binary->right.get()));
+        }
         if(const auto* quantified=dynamic_cast<const QuantifiedComparisonExpr*>(expression))
             return ordinary(quantified->left.get()) && ordinary(quantified->right.get());
         if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(expression))return ordinary(unary->operand.get());

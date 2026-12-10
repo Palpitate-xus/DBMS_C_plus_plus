@@ -3756,6 +3756,17 @@ SELECT example_types.pass_item(ROW(7, '已发货')::example_types.item_info);
 
 字段已删除时，`ROW(...)` 不必为它留空。直接删除仍被函数引用的类型会报错。可先删除函数，或在受支持的简单依赖情况下用 `DROP TYPE example_types.item_info CASCADE` 一并删除。把任意文本或客户端传入的整个二进制复合值解析成这种类型，仍不在本次支持范围。[字段转换和二进制结果](test-report.md#named-row-values-20261210) · [类型编号、撤销和重启](test-report.md#composite-type-catalog-20261210)
 
+<a id="read-composite-field"></a>
+### 只读取函数结果中的一个字段
+
+沿用上面的商品信息类型和函数。如果只要商品编号，在函数调用外加一对括号，再写 `.item_id`。
+
+```sql
+SELECT (example_types.pass_item(ROW(7, '已发货')::example_types.item_info)).item_id;
+```
+
+结果是整数 `7`。这个写法也能从 `ROW(...)::类型` 读取字段，不需要额外定义函数。带空格或需要保留大小写的字段名用双引号，例如 `(值)."商品 编号"`。如果整个值是 SQL 空值，读取其中一个字段也得到空值。[验证范围](test-report.md#composite-field-read-20261210)
+
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态
 

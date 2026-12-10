@@ -18160,6 +18160,15 @@ static bool handleAlterType(const string& sql, Session& s) {
 
     const auto originalType=ct;
     std::string renamedAttribute, newAttributeName;
+    const auto attributeName = [](const string& spelling) {
+        auto tokens = dbms::SQLParser::tokenize(spelling);
+        if (tokens.size() == 2 && tokens.back() == ";") tokens.pop_back();
+        dbms::CatalogManager::QualifiedName name;
+        if (tokens.size() != 1 || !dbms::CatalogManager::parseQualifiedName(tokens.front(), name, true) ||
+            !name.schema.empty() || name.name.empty())
+            throw dbms::DbError("42601", "expected a single composite attribute name");
+        return name.name;
+    };
     dbms::DdlTransaction txn(s);
     if(!txn.enableSnapshotRollback() || !txn.begin())
         throw dbms::DbError("58030","could not begin composite alteration");
@@ -18177,20 +18186,21 @@ static bool handleAlterType(const string& sql, Session& s) {
         message = "Type " + typeName + " renamed to " + ct.name;
     } else if (startsWithKeyword(action, "add attribute")) {
         string fieldDef = trim(action.substr(13));
-        vector<string> parts = tokenize(fieldDef);
+        auto parts = dbms::SQLParser::tokenize(fieldDef);
         if (parts.size() < 2) {
             cout << "SQL syntax error: ALTER TYPE name ADD ATTRIBUTE attr type" << endl;
             return true;
         }
-        string attrName = parts[0];
+        string attrName = attributeName(parts.front());
         for (const auto& f : ct.fields) {
             if (f.first == attrName) {
                 cout << "Attribute " << attrName << " already exists" << endl;
                 return true;
             }
         }
-        size_t attrPos = fieldDef.find(attrName);
-        string attrType = trim(fieldDef.substr(attrPos + attrName.size()));
+        size_t attrPos = fieldDef.find(parts.front());
+        if (attrPos == string::npos) throw dbms::DbError("42601", "invalid composite attribute declaration");
+        string attrType = trim(fieldDef.substr(attrPos + parts.front().size()));
         attrType = stripTrailingDropBehavior(attrType);
         ct.fields.emplace_back(attrName, attrType);
         message = "Type " + typeName + " attribute " + attrName + " added";
@@ -18202,7 +18212,7 @@ static bool handleAlterType(const string& sql, Session& s) {
             clause = trim(clause.substr(9));
         }
         clause = stripTrailingDropBehavior(clause);
-        string attrName = firstCompatNameToken(clause);
+        string attrName = attributeName(clause);
         if (attrName.empty()) {
             cout << "SQL syntax error: ALTER TYPE name DROP ATTRIBUTE attr" << endl;
             return true;
@@ -18230,8 +18240,8 @@ static bool handleAlterType(const string& sql, Session& s) {
             cout << "SQL syntax error: ALTER TYPE name RENAME ATTRIBUTE attr TO newattr" << endl;
             return true;
         }
-        string attrName = firstCompatNameToken(trim(clause.substr(0, toPos)));
-        string newAttrName = firstCompatNameToken(trim(clause.substr(toPos + 2)));
+        string attrName = attributeName(trim(clause.substr(0, toPos)));
+        string newAttrName = attributeName(trim(clause.substr(toPos + 2)));
         if (attrName.empty() || newAttrName.empty()) {
             cout << "SQL syntax error: ALTER TYPE name RENAME ATTRIBUTE attr TO newattr" << endl;
             return true;
@@ -18258,7 +18268,7 @@ static bool handleAlterType(const string& sql, Session& s) {
         if (typePos == string::npos) {
             return handleAlterCompatObject(sql, s);
         }
-        string attrName = firstCompatNameToken(trim(clause.substr(0, typePos)));
+        string attrName = attributeName(trim(clause.substr(0, typePos)));
         string newType = trim(clause.substr(typePos + 4));
         if (attrName.empty() || newType.empty()) {
             cout << "SQL syntax error: ALTER TYPE name ALTER ATTRIBUTE attr TYPE type" << endl;
@@ -23674,6 +23684,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
         }
         if(scalarQueryRoles(value).first)return true;
         if(const auto* binary=dynamic_cast<const dbms::BinaryOpExpr*>(value)) {
+            if (binary->op == ".") return true; // requires the record declaration, even for a typed NULL
             static const set<string> operators={"=","<>","!=","<",">","<=",">=","IS DISTINCT FROM","IS NOT DISTINCT FROM"};
             comparisonCandidate=comparisonCandidate || operators.count(binary->op);
             if(binary->comparison && binary->comparison->enumTypeOid)return true;

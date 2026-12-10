@@ -74,6 +74,7 @@ int main() {
     };
     check("SELECT ROW(1,'a'),ROW(),ROW(NULL,'')",{{"(1,a)","()","(,\"\")"}});
     check("SELECT (1,'a')",{{"(1,a)"}});
+    check("SELECT (ROW(1,'a'::text)).f2, (ROW(ROW(8,9))).f1.f2", {{"a", "9"}});
     check("SELECT ROW(ROW(1,'a'),ARRAY[1,2])",{{"(\"(1,a)\",\"{1,2}\")"}});
     check("SELECT CASE WHEN true THEN ROW(1,'a') ELSE ROW(2,'b') END",{{"(1,a)"}});
     check("SELECT ROW(1,2)<ROW(2,1),ROW(2,1)>ROW(1,2)",{{"t","t"}});
@@ -100,6 +101,7 @@ int main() {
         ++checked;
     }
     for (const auto& invalid : {std::pair<const char*,const char*>{"SELECT ROW(1)=ROW(1,2)","42601"},
+         {"SELECT (ROW(1)).f2","42703"},{"SELECT (42).anything","42809"},
          {"SELECT ROW()=ROW()","0A000"},{"SELECT \"ROW\"(1)","42883"},
          {"SELECT pg_catalog.ROW(1)","42883"},
          {"SELECT ROW(1)::INT WHERE false","42846"},

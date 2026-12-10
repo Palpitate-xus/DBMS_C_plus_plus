@@ -4,6 +4,34 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="composite-field-cost-20261210"></a>
+## 2026-12-10 · 只读一个字段时，不再组装整行
+
+PostgreSQL 18.6 在分析时确定字段位置、类型和长度限制。符合条件的 `ROW` 读取还可以变成直接取其中的一个表达式。DuckDB 也会提前解析 STRUCT 字段名并保存下标，SQLite 的行值不提供这类按名读取。这里先确定真实字段位置。直接读取查询里写出的 `ROW` 时，字段仍按原顺序计算，但不创建整行的显示文本和字段数组。从函数获得的整行值则直接取已保存的字段，不解析显示文本。[PostgreSQL 字段绑定](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/parser/parse_func.c#L1889-L1917) · [PostgreSQL 优化](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/optimizer/util/clauses.c#L3233-L3250) · [DuckDB 字段绑定](https://raw.githubusercontent.com/duckdb/duckdb/v1.4.3/src/function/scalar/struct/struct_extract.cpp#L44-L78) · [SQLite 行值语法](https://www.sqlite.org/rowvalue.html#syntax)
+
+单测表达式求值时，两份 C++17 `-O0` 构建只替换这一个实现文件。每批执行 12,000 次 `(ROW(1,2, …,16)).f9` 的已绑定表达式，并逐次核对整数 `9`。固定同一个逻辑 CPU，做两轮，第二轮倒换次序。每版每轮预热两批，再测七批。原先组装整行的两轮中位数为 332.016 和 331.893 毫秒。只取字段后为 259.080 和 268.346 毫秒，用时少约 22% 和 19%。这项测量不含打开表、准备 SQL 或收发网络数据，不能作为整条查询的提速比例。
+
+用于复测的表和两条查询如下。每次在新库内填入 128 或 512 行，查询检查完整行值和返回类型。计时从客户端发送语句到接收结果，两轮倒换版本次序，每项先预热两次，再计时七次。客户端和服务端固定在同一个逻辑 CPU。
+
+```sql
+CREATE TYPE perf_item AS (id int, note varchar(4));
+CREATE TABLE field_perf_rows (id int PRIMARY KEY, note text);
+INSERT INTO field_perf_rows SELECT i, 'abcdef' FROM generate_series(1,128) AS i;
+SELECT id AS output FROM field_perf_rows ORDER BY id;
+SELECT (ROW(id,note)::perf_item).id AS output FROM field_perf_rows ORDER BY id;
+```
+
+整条查询使用调试构建。旧版 `dba0aeaf` 只作直接查列的对照，因为它没有正确支持字段读取。整行对照与新版只有字段求值的实现不同。共计时 140 次，下表是两轮各自的客户端中位数，单位毫秒。
+
+| 行数 | 直接查列，旧版 | 直接查列，整行对照版 | 直接查列，新版 | 字段查询，先组装整行 | 字段查询，只取字段 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 34.994 / 33.141 | 34.250 / 34.241 | 29.277 / 33.390 | 94.622 / 89.012 | 89.262 / 104.681 |
+| 512 | 43.403 / 50.101 | 62.665 / 53.508 | 61.041 / 63.380 | 300.384 / 228.041 | 293.827 / 281.286 |
+
+两种行数的字段查询都是第一轮略快、第二轮变慢。直接查询 512 行也出现 41% 和 27% 的耗时增加，而且只替换字段求值的整行对照版也变慢，不能把这处差异归因于省去组装的代码。
+
+为核对直接查询的变慢，在另一个固定逻辑 CPU 上同时启动三版，填入同样的 512 行。每个查询轮流执行三版或两版，每次轮换先测的版本。两轮各预热三次、计时九次，共 90 次，每次检查完整结果和返回类型。直接查列的旧版为 103.711 / 45.807 毫秒，整行对照版为 99.204 / 38.161 毫秒，新版为 101.674 / 40.580 毫秒，没有重现原来的变慢。字段查询仍有升有降，整行对照为 312.215 / 202.602 毫秒，新版为 281.563 / 234.873 毫秒。这些结果不能证明整条查询稳定提速，编译优化开启后的复测尚未完成。[功能与恢复测试](test-report.md#composite-field-read-20261210)
+
 <a id="named-row-value-cost-20261210"></a>
 ## 2026-12-10 · 把查询结果组成自定义多字段值的耗时
 

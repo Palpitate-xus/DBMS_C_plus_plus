@@ -115,6 +115,7 @@ public:
                         fields.push_back(&field);
                 std::sort(fields.begin(),fields.end(),[](const auto* a,const auto* b){return a->attnum<b->attnum;});
                 for(const auto* field:fields) {
+                    result->recordAttributes.push_back({field->attname, field->atttypmod});
                     const auto declaration=attribute(*field);
                     if(!declaration) {
                         DatumType missing;missing.actualOid=field->atttypid;

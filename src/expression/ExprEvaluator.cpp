@@ -4007,6 +4007,43 @@ static bool alreadyCoercedNamedRow(const Expr* expression, const ExprValue& valu
 ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& ctx) const {
     if (!e || !e->left || !e->right) return ExprValue{};
     std::string op = toLower(e->op);
+    if (op == ".") {
+        if (!e->compositeField) throw DbError("0A000", "composite field selection requires a bound row type");
+        const auto& field = *e->compositeField;
+        const auto* constructor = dynamic_cast<const RowExpr*>(e->left.get());
+        if (!constructor) {
+            const Expr* operand = nullptr;
+            if (const auto* cast = dynamic_cast<const CastExpr*>(e->left.get())) operand = cast->operand.get();
+            else if (const auto* cast = dynamic_cast<const BinaryOpExpr*>(e->left.get()); cast && cast->op == "::")
+                operand = cast->left.get();
+            const auto* typed = dynamic_cast<const RowExpr*>(operand);
+            if (typed && typed->typeMetadata && typed->typeMetadata->actualOid == field.recordOid &&
+                typed->resultMetadata && typed->resultMetadata->type == typed->typeMetadata &&
+                !typed->typeMetadata->qualifiedScalarName.empty()) constructor = typed;
+        }
+        if (constructor && constructor->constructor && field.ordinal < constructor->elements.size()) {
+            // The prepared conversions are in the ROW's children. Keep their
+            // errors and evaluation order, but a direct selection uses no
+            // record text, field vector, or whole-row result allocation.
+            ExprValue result;
+            for (size_t i = 0; i < constructor->elements.size(); ++i) {
+                auto value = eval(constructor->elements[i].get(), ctx);
+                if (i == field.ordinal) result = std::move(value);
+            }
+            result.typeName = field.type;
+            return result;
+        }
+        auto row = eval(e->left.get(), ctx);
+        if (row.isNull) return ExprValue(field.type, "", true);
+        if (!row.recordFields || field.ordinal >= row.recordFields->size() ||
+            (row.compound && row.compound->type && row.compound->type->actualOid != field.recordOid))
+            throw DbError("42804", "composite value does not match the declared field layout");
+        // The row owns the original binary payload and null state. Do not
+        // extract fields from the display string or rerun the receiver.
+        auto value = std::move((*row.recordFields)[field.ordinal]);
+        value.typeName = field.type;
+        return value;
+    }
     const auto* rowLeft = dynamic_cast<const RowExpr*>(e->left.get());
     const auto* rowRight = dynamic_cast<const RowExpr*>(e->right.get());
     static const std::set<std::string> rowOperations = {"=","<>","!=","<",">","<=",">="};

@@ -1990,6 +1990,7 @@ ExprPtr copyReturningExpression(const Expr* expression, const TableSchema& table
         target->operand = copy(node->operand); result = std::move(target);
     } else if (const auto* node = dynamic_cast<const BinaryOpExpr*>(expression)) {
         auto target = std::make_unique<BinaryOpExpr>(); target->op = node->op;
+        target->compositeField = node->compositeField;
         target->arrayConcat = node->arrayConcat;
         target->comparison = node->comparison;
         target->rowComparison = node->rowComparison;

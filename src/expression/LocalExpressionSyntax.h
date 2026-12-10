@@ -41,6 +41,7 @@ inline ExprPtr cloneSyntaxExpression(const Expr* source) {
     } else if (const auto* node = dynamic_cast<const BinaryOpExpr*>(source)) {
         auto target = std::make_unique<BinaryOpExpr>(); target->op = node->op;
         target->networkCharacterCast = node->networkCharacterCast;
+        target->compositeField = node->compositeField;
         target->arrayConcat = node->arrayConcat;
         target->comparison = node->comparison;
         target->rowComparison = node->rowComparison;

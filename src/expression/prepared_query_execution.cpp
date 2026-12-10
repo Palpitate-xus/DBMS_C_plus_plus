@@ -61,6 +61,7 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
     } else if (const auto* node = dynamic_cast<const BinaryOpExpr*>(source)) {
         auto target = std::make_unique<BinaryOpExpr>(); target->op = node->op;
         target->networkCharacterCast = node->networkCharacterCast;
+        target->compositeField = node->compositeField;
         target->arrayConcat = node->arrayConcat;
         target->comparison = node->comparison;
         target->rowComparison = node->rowComparison;

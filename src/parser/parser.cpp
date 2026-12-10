@@ -1,6 +1,7 @@
 #include "parser.h"
 #include "parser/RelationTarget.h"
 #include "parser/BetweenSyntax.h"
+#include "parser/CompositeTypeSyntax.h"
 #include "parser/ViewOptions.h"
 #include "catalog/catalog.h"
 #include "common/SqlSyntax.h"
@@ -562,21 +563,22 @@ static bool parseQualifiedObjectName(
     return true;
 }
 
+static bool identifierToken(const std::string& token) {
+    if(token.empty())return false;
+    if(token.front()=='"')return token.size()>=2 && token.back()=='"';
+    const auto first=static_cast<unsigned char>(token.front());
+    if(!std::isalpha(first) && first!='_' && first<128)return false;
+    for(const unsigned char c:token)
+        if(!std::isalnum(c) && c!='_' && c!='$' && c<128)return false;
+    return true;
+}
+
 static bool parseQualifiedIdentifier(const std::vector<std::string>& tokens,
     size_t& pos, std::string& name, bool foldUnquoted = false,
     bool allowQualifiedKeyword = false) {
-    const auto identifier=[](const std::string& token) {
-        if(token.empty())return false;
-        if(token.front()=='"')return token.size()>=2 && token.back()=='"';
-        const auto first=static_cast<unsigned char>(token.front());
-        if(!std::isalpha(first) && first!='_' && first<128)return false;
-        for(const unsigned char c:token)
-            if(!std::isalnum(c) && c!='_' && c!='$' && c<128)return false;
-        return true;
-    };
     const auto first=pos;
-    if(!parseQualifiedObjectName(tokens,pos,name,allowQualifiedKeyword) || !identifier(tokens[first]) ||
-       (pos>first+1 && !identifier(tokens[pos-1])))return false;
+    if(!parseQualifiedObjectName(tokens,pos,name,allowQualifiedKeyword) || !identifierToken(tokens[first]) ||
+       (pos>first+1 && !identifierToken(tokens[pos-1])))return false;
     CatalogManager::QualifiedName identity;
     if (!CatalogManager::parseQualifiedName(name, identity, true)) return false;
     if (foldUnquoted) {
@@ -2916,8 +2918,10 @@ static ExprPtr parseCastExpr(const std::vector<std::string>& tokens, size_t& pos
     return left;
 }
 
-// Postfix: array subscript [ ], IS NULL/NOT NULL (as postfix)
+// Postfix indirection: subscripts and fields of parenthesized values.
 static ExprPtr parsePostfixExpr(const std::vector<std::string>& tokens, size_t& pos) {
+    const size_t begin = pos;
+    const bool parenthesized = pos < tokens.size() && tokens[pos] == "(";
     auto left = parsePrimaryExpr(tokens, pos);
     if (!left) return {};
 
@@ -2925,7 +2929,20 @@ static ExprPtr parsePostfixExpr(const std::vector<std::string>& tokens, size_t& 
     // Index  -> BinaryOpExpr op "[]"  right = index expression
     // Slice  -> BinaryOpExpr op "[:]" right = LiteralExpr "lower[:upper]"
     //           (empty side = open bound, e.g. [2:], [:3])
-    while (pos < tokens.size() && tokens[pos] == "[") {
+    while (pos < tokens.size() && (tokens[pos] == "[" || (parenthesized && tokens[pos] == "."))) {
+        if (tokens[pos] == ".") {
+            ++pos;
+            if (pos >= tokens.size() || !identifierToken(tokens[pos])) return nullptr;
+            auto name = std::make_unique<LiteralExpr>();
+            name->value = tokens[pos++]; // identifier grammar, not a value expression
+            auto field = std::make_unique<BinaryOpExpr>();
+            field->op = ".";
+            field->left = std::move(left);
+            field->right = std::move(name);
+            markSource(field.get(), tokens, begin, pos);
+            left = std::move(field);
+            continue;
+        }
         ++pos;
         // Detect slice form: scan for a top-level ':' before ']'.
         {
@@ -2979,6 +2996,16 @@ static ExprPtr parsePostfixExpr(const std::vector<std::string>& tokens, size_t& 
     // comparisons in PostgreSQL ("a = b IS NULL" is "(a = b) IS NULL"),
     // so it is handled at parseComparisonExpr and above. Keeping it here
     // would grab the right operand of a comparison first.
+
+    if (!parenthesized && pos < tokens.size() && tokens[pos] == "." &&
+        (dynamic_cast<const FunctionCallExpr*>(left.get()) || dynamic_cast<const RowExpr*>(left.get()) ||
+         dynamic_cast<const CastExpr*>(left.get()))) {
+        // A qualified function name was consumed by the primary expression.
+        // A dot after its arguments is not an output alias or a qualification.
+        const DbError error("42601", "field selection from a computed value requires parentheses");
+        retainDeclarationSyntaxError(error);
+        throw error;
+    }
 
     return left;
 }
@@ -10281,35 +10308,19 @@ StmtPtr SQLParser::parseCreateType(const std::vector<std::string>& tokens, size_
     else if (pos + 1 < tokens.size() && toLower(tokens[pos]) == "as" && tokens[pos + 1] == "(") {
         pos += 2; // consume 'as' and '('
         stmt->options["type_kind"] = "composite";
-        // Reconstruct a "name type" string per field; fields separated by ';'
-        // so that type modifiers containing commas (e.g. numeric(10,2)) survive.
-        auto appendTok = [](std::string& out, const std::string& tok) {
-            bool noSpaceBefore = (tok == "(" || tok == ")" || tok == ",");
-            bool prevNoSpaceAfter = !out.empty() && (out.back() == '(' || out.back() == ',');
-            if (!out.empty() && !noSpaceBefore && !prevNoSpaceAfter) out += " ";
-            out += tok;
-        };
-        std::string fields;
+        auto composite = std::make_unique<CreateCompositeTypeStmt>(std::move(*stmt));
         while (pos < tokens.size() && tokens[pos] != ")") {
-            if (tokens[pos] == ",") { ++pos; continue; }
-            std::string fname = tokens[pos++];
-            std::string ftype;
-            int depth = 0;
-            while (pos < tokens.size() &&
-                   (depth > 0 || (tokens[pos] != "," && tokens[pos] != ")"))) {
-                const std::string& t = tokens[pos];
-                if (t == "(") ++depth;
-                else if (t == ")") --depth;
-                appendTok(ftype, t);
-                ++pos;
-            }
-            if (!fname.empty() && !ftype.empty()) {
-                if (!fields.empty()) fields += ";";
-                fields += fname + " " + ftype;
-            }
+            CatalogManager::QualifiedName field;
+            if (!identifierToken(tokens[pos]) ||
+                !CatalogManager::parseQualifiedName(tokens[pos++], field, true) || !field.schema.empty())
+                return nullptr;
+            auto type = consumeDeclaredType(tokens, pos);
+            composite->fields.emplace_back(std::move(field.name), renderDeclaredType(type));
+            if (pos >= tokens.size() || tokens[pos] != ",") break;
+            if (++pos == tokens.size() || tokens[pos] == ")") return nullptr;
         }
-        if (pos < tokens.size() && tokens[pos] == ")") ++pos;
-        stmt->options["fields"] = fields;
+        if (pos >= tokens.size() || tokens[pos++] != ")") return nullptr;
+        return composite;
     }
     // CREATE TYPE name AS RANGE (subtype = subtype_name, ...)
     if (!stmt->options.count("type_kind") && pos + 2 < tokens.size() &&

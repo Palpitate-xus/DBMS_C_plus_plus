@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-10 · 可以读取一组值里的单个字段
+
+本库与 PostgreSQL 18.6 都能用 `(表达式).字段` 读取受测的自定义类型、函数结果和嵌套字段。两库核对了字段名、类型、长度限制、空值和二进制结果。PostgreSQL 能进一步省去计算没有被读取的字段，本库对直接写在查询里的 `ROW` 只省去组装整行，仍会计算各项。字段赋值、整行展开等能力还没有补齐。[验证范围](test-report.md#composite-field-read-20261210) · [耗时](performance-report-2026-10-30.md#composite-field-cost-20261210)
+
 ## 2026-12-01 · 批量删除怎样避免重复取用数据
 
 SQLite 通过页缓存取得 B 树记录，DuckDB 让执行算子一次处理一组值。这里采用的是更局部的做法。本库保留现有行锁和外键检查，锁定本次真正要删除的行后，把同一页中选中的行一次复制出来，不改变各行在结果里的内容。[SQLite 页缓存](https://www3.sqlite.org/matrix/fileio.html) · [DuckDB 执行格式](https://duckdb.org/docs/current/internals/vector) · [实际取用次数](performance-report-2026-10-30.md#delete-shared-page-reads-20261201)

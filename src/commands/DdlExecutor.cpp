@@ -25,6 +25,7 @@
 #include "commands/SequenceParameters.h"
 #include "process/StatementNotice.h"
 #include "parser/parser.h"
+#include "parser/CompositeTypeSyntax.h"
 #include "parser/ViewOptions.h"
 #include "executor/ExecutionPlan.h"
 #include "commands/ViewWriteShape.h"
@@ -12043,29 +12044,16 @@ bool DdlExecutor::executeCreateType(const CreateObjectStmt* stmt, Session& s) {
         return false;
     }
 
-    // Composite type (existing behavior)
+    const auto* declaration = dynamic_cast<const CreateCompositeTypeStmt*>(stmt);
     StorageEngine::CompositeType ct;
     ct.name = typeName;
     ct.schema = typeSchema;
     ct.localName = stmt->objectName;
-    auto it = stmt->options.find("fields");
-    if (it != stmt->options.end()) {
-        std::stringstream ss(it->second);
-        std::string item;
-        // Fields are ';'-separated so that type modifiers like numeric(10,2)
-        // (which contain commas) are preserved intact.
-        while (std::getline(ss, item, ';')) {
-            item = trim(item);
-            size_t sp = item.find(' ');
-            if (sp != std::string::npos) {
-                ct.fields.emplace_back(trim(item.substr(0, sp)), trim(item.substr(sp + 1)));
-            }
-        }
-    }
-    if (ct.fields.empty()) {
+    if (!declaration || declaration->fields.empty()) {
         std::cout << "CREATE TYPE requires field list" << std::endl;
         return true;
     }
+    ct.fields = declaration->fields;
     txn.markSnapshotDirty();
     DBStatus res = g_engine.createCompositeType(s.currentDB, ct);
     if (res != DBStatus::OK) {

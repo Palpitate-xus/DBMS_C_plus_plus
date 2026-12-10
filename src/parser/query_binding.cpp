@@ -793,6 +793,56 @@ public:
         return "pg_catalog." + quotedTypeIdentifier(builtin->typname);
     }
 
+    static std::string recordFieldOutput(const DatumType& field) {
+        if (!field.qualifiedScalarName.empty()) return field.qualifiedScalarName;
+        if (field.kind == DatumKind::Array && field.arrayElement)
+            return recordFieldOutput(*field.arrayElement) + "[]";
+        if (field.actualOid == 18) return "\"char\"";
+        if (const auto* builtin = type_display::builtinRow(field.actualOid))
+            return ExprHelper::canonicalResultTypeName(builtin->typname);
+        throw DbError("0A000", "composite field has no supported output declaration");
+    }
+
+    std::string bindCompositeField(BinaryOpExpr& access, const std::string& receiverType) {
+        const auto* token = dynamic_cast<const LiteralExpr*>(access.right.get());
+        CatalogManager::QualifiedName name;
+        if (!token || !CatalogManager::parseQualifiedName(token->value, name, true) || !name.schema.empty())
+            throw DbError("42601", "field selection requires a field name");
+        const auto declaration = datumMetadata(receiverType, access.left.get());
+        // For a literal anonymous ROW the prepared children own its shape.
+        // A bare RECORD OID, in contrast, is not a usable tuple descriptor.
+        const auto* row = dynamic_cast<const RowExpr*>(access.left.get());
+        if (row && row->constructor && (!declaration || declaration->actualOid == 2249)) {
+            for (size_t ordinal = 0; ordinal < row->elements.size(); ++ordinal) {
+                if (name.name != "f" + std::to_string(ordinal + 1)) continue;
+                const auto& fieldType = row->fieldTypes.at(ordinal);
+                const auto* field = row->elements[ordinal].get();
+                auto type = datumMetadata(fieldType, field);
+                valueTypeOids[&access] = type ? type->actualOid : expressionTypeOid(field);
+                valueTypeModifiers[&access] = expressionTypeModifier(field);
+                valueTypeMetadata[&access] = std::move(type);
+                access.compositeField = CompositeFieldBinding{ordinal, 2249, fieldType};
+                return fieldType;
+            }
+            throw DbError("42703", "could not identify column \"" + name.name + "\" in record data type");
+        }
+        if (!declaration || declaration->kind != DatumKind::Record)
+            throw DbError("42809", "column notation ." + name.name + " applied to type " + receiverType +
+                          ", which is not a composite type");
+        for (size_t ordinal = 0; ordinal < declaration->recordAttributes.size(); ++ordinal) {
+            const auto& attribute = declaration->recordAttributes[ordinal];
+            if (attribute.name != name.name) continue;
+            const auto& field = declaration->recordFields.at(ordinal);
+            const auto type = recordFieldOutput(field);
+            valueTypeOids[&access] = field.actualOid;
+            valueTypeModifiers[&access] = attribute.typeMod;
+            valueTypeMetadata[&access] = DatumTypePtr(declaration, &field);
+            access.compositeField = CompositeFieldBinding{ordinal, declaration->actualOid, type};
+            return type;
+        }
+        throw DbError("42703", "column \"" + name.name + "\" not found in data type " + receiverType);
+    }
+
     // A ROW constructor supplies live fields in declaration order. The
     // catalog descriptor has already excluded dropped attribute slots.
     bool bindNamedRecord(ExprPtr& operand, const Expr* cast,
@@ -1317,6 +1367,7 @@ public:
             const auto& castContext = castTarget && !pg_lsn_cast_detail::positionArray(castType)
                 ? castTarget->value : castType;
             const auto left = expression(binary->left, scopes, castContext);
+            if (binary->op == ".") return bindCompositeField(*binary, left);
             if (binary->op == "::") {
                 const auto* type = dynamic_cast<const LiteralExpr*>(binary->right.get());
                 if (!type) throw DbError("42601", "cast requires a type name");
@@ -2203,7 +2254,12 @@ public:
                 if(record) {
                     auto declaration=std::make_shared<DatumType>(*record);
                     declaration->recordFields.clear();
-                    for(const auto& field:fields)declaration->recordFields.push_back(*field);
+                    declaration->recordAttributes.clear();
+                    for(size_t i=0;i<fields.size();++i) {
+                        declaration->recordFields.push_back(*fields[i]);
+                        if(row->constructor) declaration->recordAttributes.push_back({"f"+std::to_string(i+1),
+                            expressionTypeModifier(row->elements[i].get())});
+                    }
                     row->typeMetadata=declaration;
                     auto wrapper=std::make_shared<CompoundDatum>();wrapper->type=std::move(declaration);
                     row->resultMetadata=std::move(wrapper);
