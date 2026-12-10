@@ -47,6 +47,9 @@ struct QueryBindingDatum {
     // SQL-function argument names yield to a matching SQL range column;
     // PL/pgSQL locals retain the existing ambiguity check by default.
     bool columnPrecedence = false;
+    // Optional caller-owned runtime record. Preparation copies it into the
+    // resulting query; the pointer never escapes that call.
+    const ExprValue* owningRuntimeValue = nullptr;
 };
 struct QueryEnumType {
     std::string identity, typeName;

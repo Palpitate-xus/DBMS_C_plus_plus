@@ -3401,6 +3401,22 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
        !select->locking.empty() || select->withTies)return false;
     bool candidate=false,tableDescriptor=false;
     bool boundProjectionSeen = false;
+    std::shared_ptr<CatalogManager> routineTypes;
+    const auto storedDescriptor = [&](const std::string& schema, const std::string& name) {
+        const auto overloads = g_engine.getUDFOverloads(database, name, schema);
+        if (needsTableDescriptor && !select->fromClause) for (const auto& routine : overloads) {
+            if (!routine.returnTypeOid || routine.returnType.empty() || routine.returnType.front() != '"') continue;
+            if (!routineTypes) routineTypes = g_engine.catalogService().acquire(database);
+            const auto type = routineTypes->getType(routine.returnTypeOid);
+            if (type && type->typtype == 'c') {
+                // Preserve the same declaration in simple and extended
+                // output. Whole binding, not this name probe, picks overload.
+                boundProjectionSeen = true;
+                break;
+            }
+        }
+        return !overloads.empty();
+    };
     std::function<bool(const Expr*)> ordinary=[&](const Expr* expression) {
         if(!expression)return true;
         if(expression->preparedSubquery || expression->type==ExprType::Subquery)return false;
@@ -3461,14 +3477,14 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                 if (!call->schema.empty()) {
                     candidate = true;
                     if (needsTableDescriptor && parsedName && name.schema != "pg_catalog" &&
-                        g_engine.udfExists(database, name.name, name.schema))
+                        storedDescriptor(name.schema, name.name))
                         tableDescriptor = true;
                 } else if(parsedName && name.schema.empty() && !database.empty()) {
                     // A known stored name requires real argument binding even
                     // when its arity/types are wrong. An unbound column probe
                     // cannot decide that signature or suppress Parse errors.
                     for(const auto& schema:functionNamespaceSearchPath(g_engine,database))
-                        if(schema!="pg_catalog" && g_engine.udfExists(database,name.name,schema)) {
+                        if(schema!="pg_catalog" && storedDescriptor(schema,name.name)) {
                             candidate=true;
                             tableDescriptor=true;
                             break;
@@ -5042,6 +5058,24 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     };
     const auto* statement = syntax.parse().stmt.get();
     const auto* rootSelect = dynamic_cast<const SelectStmt*>(statement);
+    const auto namedRowProjection = [](const SelectItem& item) {
+        const Expr* operand = nullptr;
+        std::string type;
+        if (const auto* cast = dynamic_cast<const CastExpr*>(item.expr.get())) {
+            operand = cast->operand.get(); type = cast->typeName;
+        } else if (const auto* cast = dynamic_cast<const BinaryOpExpr*>(item.expr.get()); cast && cast->op == "::") {
+            operand = cast->left.get();
+            if (const auto* spelling = dynamic_cast<const LiteralExpr*>(cast->right.get())) type = spelling->value;
+        }
+        const auto* row = dynamic_cast<const RowExpr*>(operand);
+        CatalogManager::QualifiedName name;
+        return row && row->constructor && CatalogManager::parseQualifiedName(type, name, true) &&
+            name.schema != "pg_catalog" && (!name.schema.empty() || !mapBuiltinTypeNameToOid(name.name));
+    };
+    // The legacy text shape does not know a ROW cast's catalog type. Bind
+    // the descriptor without executing its fields or changing portal policy.
+    if (rootSelect && std::any_of(rootSelect->selectList.begin(), rootSelect->selectList.end(), namedRowProjection))
+        return describeBoundResult(false);
     if ((dynamic_cast<const WithStmt*>(statement) || (rootSelect && !rootSelect->ctes.empty())) &&
         view_write::targetsView(session, statement))
         return describeBoundResult(false);

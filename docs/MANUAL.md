@@ -3741,20 +3741,20 @@ SELECT id, COALESCE(reported, planned) AS stage FROM shipments ORDER BY id;
 结果是订单 1“待发货”、订单 2“已发货”。这里实际状态的类型 `reported_state` 和计划状态的类型 `parcel_state` 共用同一组状态，查询的结果类型是 `parcel_state`。如果两个候选值都是 `reported_state`，在 SQL 里用 `pg_typeof` 检查会得到 `reported_state`。[测试结果](test-report.md#fallback-order-status-20261129)
 
 <a id="composite-function-declaration"></a>
-### 在函数声明里使用多字段类型
+### 在函数里使用多字段类型
 
-`CREATE TYPE ... AS (...)` 可以把几个字段放在一个类型里。创建函数时，可以用它声明参数或返回类型。下面的函数不读取参数的字段，传入对应类型的空值时返回 `42`。
+`CREATE TYPE ... AS (...)` 可以把几个字段放在一个类型里。先用 `ROW(...)` 按声明顺序给出字段，再用 `::类型名` 转换。下面的 SQL 函数把这个值原样返回，得到 `(7,已发货)`。
 
 ```sql
 CREATE SCHEMA example_types;
 CREATE TYPE example_types.item_info AS (item_id integer, note varchar(12));
-CREATE FUNCTION example_types.check_item(p example_types.item_info)
-RETURNS integer LANGUAGE SQL AS $$SELECT 42$$;
+CREATE FUNCTION example_types.pass_item(p example_types.item_info)
+RETURNS example_types.item_info LANGUAGE SQL AS $$SELECT p$$;
 
-SELECT example_types.check_item(NULL::example_types.item_info);
+SELECT example_types.pass_item(ROW(7, '已发货')::example_types.item_info);
 ```
 
-直接删除仍被函数引用的类型会报错。可先删除函数，或使用 `DROP TYPE example_types.item_info CASCADE` 一并删除只依赖该类型的简单标量函数。若还有表列、其他类型等依赖，暂不支持这一删除方式。用 `ROW(...)` 构造这种类型的非空值也仍有限制。[类型编号、撤销和重启测试](test-report.md#composite-type-catalog-20261210)
+字段已删除时，`ROW(...)` 不必为它留空。直接删除仍被函数引用的类型会报错。可先删除函数，或在受支持的简单依赖情况下用 `DROP TYPE example_types.item_info CASCADE` 一并删除。把任意文本或客户端传入的整个二进制复合值解析成这种类型，仍不在本次支持范围。[字段转换和二进制结果](test-report.md#named-row-values-20261210) · [类型编号、撤销和重启](test-report.md#composite-type-catalog-20261210)
 
 <a id="order-status-functions"></a>
 ### 用同名函数显示两种订单状态

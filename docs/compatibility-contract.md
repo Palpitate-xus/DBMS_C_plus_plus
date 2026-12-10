@@ -208,7 +208,7 @@
 
 `pg_catalog.format_type(oid, integer)` 返回 `text`，用列目录中的类型编号和修饰值显示名称、长度和精度。覆盖内置的常见标量、数组和目录登记的枚举及域。查找普通类型名时使用当前连接的搜索路径和真实类型编号。空类型编号返回 SQL `NULL`，编号 `0` 返回 `-`，不存在的编号返回 `???`。自定义类型的修饰值输出函数和未登记到 `pg_type` 的用户复合类型仍待补齐。 [查询示例](MANUAL.md#查询列的类型) · [测试记录](test-report.md#format-type-20261124)
 
-独立 `CREATE TYPE ... AS (...)` 创建的复合类型有自己的目录编号和字段记录，能写进函数的参数或返回声明。它不代表支持任意复合值输入，`ROW(...)` 转成这种非空值、实际数组值以及有其他依赖时的部分修改和删除仍有限制。[示例与边界](MANUAL.md#composite-function-declaration) · [验证](test-report.md#composite-type-catalog-20261210)
+独立 `CREATE TYPE ... AS (...)` 创建的复合类型有自己的目录编号和字段记录。可以用 `ROW(...)` 构造，再按实际字段类型转换。受测的 SQL 函数可以传递和返回真实字段，普通查询与二进制结果保留类型编号。任意复合文本或客户端二进制输入、复合数组及有其他依赖时的部分修改和删除仍有限制。[示例与边界](MANUAL.md#composite-function-declaration) · [验证](test-report.md#named-row-values-20261210)
 
 ## 2026-11-24 · 列出普通表及其访问方式
 

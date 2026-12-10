@@ -84,6 +84,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/generic_stored_signature_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/custom_scalar_routine_declaration_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/composite_type_catalog_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/composite_row_value_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/domain_drop_target_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/composite_namespace_owner_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/whole_scalar_parameter_inference_protocol_e2e_test.py)

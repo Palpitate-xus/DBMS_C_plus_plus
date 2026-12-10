@@ -7,6 +7,7 @@
 #include "commands/AnalyzedRangeInput.h"
 #include "expression/LocalExpressionSyntax.h"
 #include "catalog/DatumMetadataFactory.h"
+#include "commands/StoredRoutineValues.h"
 #include "catalog/FormatType.h"
 #include "catalog/PgDefaultExpression.h"
 #include "catalog/PgForeignKeyCatalog.h"
@@ -3997,6 +3998,12 @@ static ExprValue implicitRuntimeValue(const ExprEvaluator& evaluator,ExprValue v
 
 using compound_value_detail::asBaseArray;
 
+static bool alreadyCoercedNamedRow(const Expr* expression, const ExprValue& value) {
+    const auto* row = dynamic_cast<const RowExpr*>(expression);
+    return row && row->typeMetadata && value.compound && value.compound->type == row->typeMetadata &&
+        row->typeMetadata->actualOid != 2249 && !row->typeMetadata->qualifiedScalarName.empty();
+}
+
 ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& ctx) const {
     if (!e || !e->left || !e->right) return ExprValue{};
     std::string op = toLower(e->op);
@@ -4150,6 +4157,8 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
     ExprValue l = eval(e->left.get(), ctx);
 
     if (op == "::") {
+        if (alreadyCoercedNamedRow(e->left.get(), l))
+            return l; // the binder already attached and converted the named row's fields
         if (e->networkCharacterCast.sourceOid)
             return castBoundNetworkCharacter(l, e->networkCharacterCast);
         // The parser's right literal carries declaration syntax, not a SQL
@@ -5957,6 +5966,8 @@ static ExprValue castToName(const ExprValue& value) {
 ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) const {
     if (e) {
         ExprValue v = eval(e->operand.get(), ctx);
+        if (alreadyCoercedNamedRow(e->operand.get(), v))
+            return v; // the binder already attached and converted the named row's fields
         if (e->networkCharacterCast.sourceOid)
             return castBoundNetworkCharacter(v, e->networkCharacterCast);
         if (e->implicit && e->typeMods.empty()) {
@@ -6196,6 +6207,15 @@ std::optional<ExprValue> ExprEvaluator::castToUserType(const Expr* inputExpressi
     // The input resolver supplies an exact, schema-qualified custom type.
     // Builtin aliases and ordinary array casts do not enter this path.
     if (qualifiedType.empty() || qualifiedType.front() != '"') return std::nullopt;
+    if (value.compound && value.compound->type && value.recordFields) {
+        const auto& row = *value.compound->type;
+        if (row.kind == DatumKind::Record && row.actualOid && row.actualOid == row.codecOid &&
+            row.qualifiedScalarName == qualifiedType && row.recordFields.size() == value.recordFields->size()) {
+            auto result = value; // real named fields and identity already belong to this value
+            result.typeName = qualifiedType;
+            return result;
+        }
+    }
     CatalogManager::QualifiedName name;
     if (!CatalogManager::parseQualifiedName(qualifiedType, name, true) ||
         name.schema.empty() || name.schema == "pg_catalog") return std::nullopt;
@@ -8152,7 +8172,13 @@ struct BoundScalarRoutine {
         std::string value;
         bool isNull = false;
         std::optional<ExprValue> owningReturn;
-        if (!engine->callUDFDefinition(database, selected.routine, values, value, &isNull, &nulls,&owningReturn))
+        const bool owningRows = selected.routine.language == "sql" &&
+            std::any_of(args.begin(), args.end(), [](const auto& arg) { return arg.recordFields.has_value(); });
+        const bool ok = owningRows
+            ? callSqlRoutineWithOwningRows(*engine, database, selected.routine, args, values, nulls,
+                                           value, isNull, owningReturn)
+            : engine->callUDFDefinition(database, selected.routine, values, value, &isNull, &nulls, &owningReturn);
+        if (!ok)
             throw DbError("22023", "stored-function evaluation failed: " + selected.name);
         if (owningReturn) return std::move(*owningReturn);
         return ExprValue(ExprHelper::canonicalResultTypeName(selected.routine.returnType),
@@ -9582,7 +9608,8 @@ std::vector<ExprValue> ExprEvaluator::arrayElements(const ExprValue& array) {
 
 ExprValue ExprEvaluator::evalRowExpr(const RowExpr* row, const RowContext& context) const {
     if (!row || !row->constructor) return ExprValue("unknown", "", true);
-    ExprValue result("record", "(", false);
+    ExprValue result(row->typeMetadata && !row->typeMetadata->qualifiedScalarName.empty()
+        ? row->typeMetadata->qualifiedScalarName : "record", "(", false);
     result.compound=row->resultMetadata;
     if(!result.compound && row->typeMetadata) {
         auto metadata=std::make_shared<CompoundDatum>();metadata->type=row->typeMetadata;

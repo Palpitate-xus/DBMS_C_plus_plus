@@ -134,5 +134,24 @@ int main() {
     assert((*values[0].recordFields)[1].typeName == "unknown");
     assert((*values[0].recordFields)[2].isNull);
     assert(!cursor->next(values)); cursor->close(); ++checked;
+
+    // SQL-body preparation owns a copy even when the same argument is
+    // referenced twice and the supplying invocation releases its values.
+    const auto owned = [&] {
+        ExprValue row("record", "(9,)");
+        row.recordFields = std::vector<ExprValue>{ExprValue("integer", "9"), ExprValue("text", "", true)};
+        QueryBindingDatum bound{"routine:0", "argument", "record", {}, true, row.value,
+            1, ParameterOrigin::RuntimeCell, true, &row};
+        auto prepared = g_engine.prepareBoundQuery(db, "SELECT argument, $1", {bound});
+        row.recordFields->front().value = "42";
+        bound.origin = ParameterOrigin::StatementInput;
+        const auto ordinary = g_engine.prepareBoundQuery(db, "SELECT $1", {bound});
+        assert(ordinary.parameters.size() == 1 && !ordinary.parameters.front().recordFields);
+        ++checked;
+        return prepared;
+    }();
+    assert(owned.parameters.size() == 1 && owned.uses.size() == 2 && owned.uses[0].slot == owned.uses[1].slot);
+    assert(owned.parameters.front().recordFields && owned.parameters.front().recordFields->front().value == "9");
+    assert(owned.parameters.front().recordFields->at(1).isNull); ++checked;
     std::cout << "[ROW CONSTRUCTOR] role/typed fields/record output/repeated graph checks=" << checked << '\n';
 }

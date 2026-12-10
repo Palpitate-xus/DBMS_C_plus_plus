@@ -18,6 +18,7 @@
 #include "common/PgLsnCodec.h"
 #include "commands/RelationSchemaMove.h"
 #include "commands/RoutineStore.h"
+#include "commands/StoredRoutineValues.h"
 #include "commands/SchemaNamespace.h"
 #include "commands/SequenceStorageName.h"
 #include "catalog/PgSequenceCatalog.h"
@@ -7905,7 +7906,8 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                         bool* returnIsNull = nullptr,
                         const std::vector<bool>* argNulls = nullptr,
                         std::optional<ExprValue>* owningReturn = nullptr,
-                        const TriggerTransitionBindings* transitions = nullptr);
+                        const TriggerTransitionBindings* transitions = nullptr,
+                        const std::vector<ExprValue>* owningArgs = nullptr);
 
 // Stage EXECUTE FUNCTION context for the imminent trigger firing: NEW/OLD
 // row values (dotted lowercase keys) plus TG_* diagnostics.  Consumed by
@@ -8177,6 +8179,16 @@ bool StorageEngine::callUDFDefinition(const std::string& dbname,const UDFInfo& f
     const std::vector<bool>* nulls,std::optional<ExprValue>* owningReturn) const {
     return evalUDFBody(function,function.name,values,const_cast<StorageEngine*>(this),
         dbname,result,nullptr,returnIsNull,nulls,owningReturn);
+}
+
+bool callSqlRoutineWithOwningRows(StorageEngine& engine, const std::string& database,
+    const StorageEngine::UDFInfo& routine, const std::vector<ExprValue>& args,
+    const std::vector<std::string>& text, const std::vector<bool>& nulls,
+    std::string& result, bool& isNull, std::optional<ExprValue>& owningResult) {
+    if (routine.language != "sql" || args.size() != text.size() || args.size() != nulls.size())
+        throw DbError("XX000", "invalid owned SQL routine arguments");
+    return evalUDFBody(routine,routine.name,text,&engine,database,result,nullptr,
+                       &isNull,&nulls,&owningResult,nullptr,&args);
 }
 
 bool StorageEngine::callUDFWithCtx(const std::string& dbname,
@@ -47150,7 +47162,8 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                         bool* returnIsNull,
                         const std::vector<bool>* argNulls,
                         std::optional<ExprValue>* owningReturn,
-                        const TriggerTransitionBindings* transitions) {
+                        const TriggerTransitionBindings* transitions,
+                        const std::vector<ExprValue>* owningArgs) {
     if (owningReturn) owningReturn->reset();
     // SQL dispatched by a stored body can invoke that body again. Each
     // interpreter owns a separate step budget, so also bound the native
@@ -47389,6 +47402,14 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
             udf.paramTypes[i], {udf.name}, !name.empty(),
             null ? std::nullopt : std::optional<std::string>{funcArgs[i]},
             i + 1, ParameterOrigin::RuntimeCell, true});
+        if (owningArgs && (*owningArgs)[i].recordFields) {
+            const auto& arg = (*owningArgs)[i];
+            const auto descriptor = arg.compound ? arg.compound->type : DatumTypePtr{};
+            if (!descriptor || descriptor->kind != DatumKind::Record ||
+                i >= udf.paramTypeOids.size() || descriptor->actualOid != udf.paramTypeOids[i])
+                throw DbError("42804", "SQL routine argument has the wrong composite type");
+            parameters.back().owningRuntimeValue = &arg;
+        }
     }
     auto prepared = std::make_shared<PreparedQuery>(engine->prepareBoundQuery(dbname, sql, parameters, true));
     if (prepared->output.size() != 1)

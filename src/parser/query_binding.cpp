@@ -8,6 +8,7 @@
 #include "expression/unary_type.h"
 #include "parser/parser.h"
 #include "catalog/catalog.h"
+#include "catalog/FormatType.h"
 #include "catalog/declared_type.h"
 #include "common/DbError.h"
 #include "common/OidInput.h"
@@ -335,8 +336,12 @@ public:
         if (node->sourceBegin == std::string::npos || node->sourceEnd > result.source.size())
             throw DbError("XX000", "parameter reference has no source provenance");
         auto [position, inserted] = slots.emplace(datum.identity, result.parameters.size());
-        if (inserted) result.parameters.emplace_back(datum.type,
-            datum.value.value_or(""), !datum.value.has_value());
+        if (inserted) {
+            if (datum.owningRuntimeValue && datum.origin == ParameterOrigin::RuntimeCell)
+                result.parameters.push_back(*datum.owningRuntimeValue);
+            else result.parameters.emplace_back(datum.type,
+                datum.value.value_or(""), !datum.value.has_value());
+        }
         auto bound = std::make_unique<ParameterExpr>();
         bound->slot = position->second;
         bound->declaredType = datum.origin==ParameterOrigin::MetadataPlaceholder
@@ -765,6 +770,63 @@ public:
         if (relation && expressionTypeOid(source) == 2205)
             literalRelationOids.emplace(source, *relation);
     }
+
+    static std::string recordFieldInput(const DatumType& field) {
+        if (!field.qualifiedScalarName.empty()) return field.qualifiedScalarName;
+        if (field.kind == DatumKind::Array && field.arrayElement) {
+            if (field.arrayElement->enumType)
+                throw DbError("0A000", "enum array composite input is not supported");
+            auto element = *field.arrayElement;
+            if (field.effectiveTypeMod >= 0) element.effectiveTypeMod = field.effectiveTypeMod;
+            return recordFieldInput(element) + "[]";
+        }
+        const auto* builtin = type_display::builtinRow(field.actualOid);
+        if (!builtin) throw DbError("0A000", "composite field has no supported input declaration");
+        // These grammar keywords select fixed physical builtins and use the
+        // evaluator's catalog-free integer conversion path on every row.
+        if (field.actualOid == 21) return "smallint";
+        if (field.actualOid == 23) return "integer";
+        if (field.actualOid == 20) return "bigint";
+        if (field.effectiveTypeMod >= 0)
+            if (const auto name = type_display::sqlBuiltinName(field.actualOid, field.effectiveTypeMod))
+                return *name;
+        return "pg_catalog." + quotedTypeIdentifier(builtin->typname);
+    }
+
+    // A ROW constructor supplies live fields in declaration order. The
+    // catalog descriptor has already excluded dropped attribute slots.
+    bool bindNamedRecord(ExprPtr& operand, const Expr* cast,
+                         const std::vector<Namespace>& scopes) {
+        auto* row = dynamic_cast<RowExpr*>(operand.get());
+        if (!row || !row->constructor) return false;
+        const auto found = valueTypeMetadata.find(cast);
+        if (found == valueTypeMetadata.end()) return false;
+        const auto& target = found->second;
+        if (!target || target->kind != DatumKind::Record || target->qualifiedScalarName.empty() ||
+            target->codecOid != target->actualOid || target->codecOid == 2249) return false;
+        if (row->elements.size() != target->recordFields.size())
+            throw DbError("42846", "wrong number of fields for composite type " + target->qualifiedScalarName);
+
+        const auto declaration = target; // binding child expressions may update the metadata map
+        row->fieldTypes.clear();
+        for (size_t i = 0; i < row->elements.size(); ++i) {
+            auto& field = row->elements[i];
+            auto conversion = std::make_unique<CastExpr>();
+            conversion->typeName = recordFieldInput(declaration->recordFields[i]);
+            conversion->sourceBegin = field->sourceBegin;
+            conversion->sourceEnd = field->sourceEnd;
+            conversion->operand = std::move(field);
+            field = std::move(conversion);
+            row->fieldTypes.push_back(expression(field, scopes));
+        }
+        row->typeMetadata = declaration;
+        auto owned = std::make_shared<CompoundDatum>();
+        owned->type = declaration;
+        row->resultMetadata = std::move(owned);
+        valueTypeOids[row] = declaration->actualOid;
+        valueTypeMetadata[row] = declaration;
+        return true;
+    }
     std::optional<QueryEnumType> enumType(const std::string& spelling,const Expr* node) const {
         return metadata.enumType?metadata.enumType(spelling,expressionTypeOid(node)):std::nullopt;
     }
@@ -1168,6 +1230,7 @@ public:
                 if(array)declaration+="[]";
             }
             const auto type=declaredType(declaration,cast);
+            if (bindNamedRecord(cast->operand, cast, scopes)) return type;
             const auto& arrayInput = pg_lsn_cast_detail::positionArray(type) ? type : cast->typeName;
             const auto input=expression(cast->operand, scopes, type=="bit[]"?declaration:arrayInput);
             if(common_type_detail::canonical(input)=="unknown")inferMetadataInput(cast->operand.get(),type);
@@ -1250,6 +1313,7 @@ public:
             auto* binary = static_cast<BinaryOpExpr*>(node.get());
             const auto* castTarget = binary->op=="::" ? dynamic_cast<const LiteralExpr*>(binary->right.get()) : nullptr;
             const auto castType=castTarget?declaredType(castTarget->value,binary):std::string();
+            if (castTarget && bindNamedRecord(binary->left, binary, scopes)) return castType;
             const auto& castContext = castTarget && !pg_lsn_cast_detail::positionArray(castType)
                 ? castTarget->value : castType;
             const auto left = expression(binary->left, scopes, castContext);

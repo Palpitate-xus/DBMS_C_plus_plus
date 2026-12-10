@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-10 Coerce ROW constructors to registered composite types and keep the owned fields in SQL routines",
+      "gap_ids": ["TYPE-17", "PROTO-04", "PROTO-05"],
+      "status": "partial",
+      "evidence": ["src/parser/query_binding.cpp", "src/expression/ExprEvaluator.cpp", "src/commands/TableManage.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md"],
+      "tests": ["tests/composite_row_value_protocol_e2e_test.py", "tests/row_constructor_protocol_e2e_test.py"],
+      "verification": [
+        "Delivery uses position and real field types, including modifiers, nested records, NULLs and dropped field slots. It checks statement and portal descriptions, typed binary bytes, SQL argument and return identity, and a PL/pgSQL body that constructs a result.",
+        "The same fixture passes on PostgreSQL 18.6. On this product a real cold restart retains named result identities and values, and a savepoint rollback restores the original field layout. Field selection, generic composite text/binary wire input, and full composite array and dependency behavior remain open."
+      ]
+    },
+    {
       "issue": "2026-12-10 Register standalone composite types for function declarations",
       "gap_ids": ["CAT-02", "TYPE-16", "TYPE-17"],
       "status": "partial",

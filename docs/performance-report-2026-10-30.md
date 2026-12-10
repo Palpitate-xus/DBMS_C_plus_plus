@@ -4,6 +4,20 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="named-row-value-cost-20261210"></a>
+## 2026-12-10 · 把查询结果组成自定义多字段值的耗时
+
+PostgreSQL 18.6 按目标类型的字段顺序准备 `ROW` 转换，跳过已删除字段。DuckDB 绑定 STRUCT 转换时准备每个子字段的转换，无字段名时按位置对应。SQLite 的行值主要用于比较、`IN` 和 `UPDATE` 赋值，不等同于可声明的复合类型。本库按真实目录准备字段转换，查询执行时复用该定义。字段已经绑定到内置整数时，可直接用原有数值转换，不必再按名字查该整数类型。[PostgreSQL 源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/parser/parse_coerce.c#L947-L1073) · [DuckDB 源码](https://raw.githubusercontent.com/duckdb/duckdb/v1.4.3/src/function/cast/struct_cast.cpp#L7-L52) · [SQLite 行值](https://www.sqlite.org/rowvalue.html)
+
+对照 `51c300a0` 和本次调试构建。填入 `128` 或 `512` 行 `(id, 'abcdef')`。原查询是 `SELECT ROW(id,CAST(label AS varchar(4))) FROM perf_rows ORDER BY id`，新查询使用 `SELECT ROW(id,label)::perf_pair FROM perf_rows ORDER BY id`，其中 `perf_pair` 有 `integer` 与 `varchar(4)` 两个字段。服务端和客户端使用同一逻辑 CPU。两个版本每轮各用一个新库，两轮倒换版本次序。每项预热两次，再计时七次，共 84 次。核对全部文本与真实返回类型编号。下表为两轮客户端耗时中位数，单位毫秒。
+
+| 表行数 | 原查询，旧版 | 原查询，新版 | 自定义类型，新版 |
+| ---: | ---: | ---: | ---: |
+| 128 | 93.668 / 91.550 | 92.124 / 74.492 | 104.971 / 80.376 |
+| 512 | 243.982 / 219.349 | 215.110 / 206.100 | 249.118 / 207.013 |
+
+原查询在这两轮没有变慢。转换成自定义类型仍比直接输出无名的 `ROW` 多做一些工作。旧版直接拒绝该转换，不能以报错时间计算加速比例。优化构建仍需复测，以上结果不能外推到普通表查询。[协议与恢复检查](test-report.md#named-row-values-20261210)
+
 <a id="composite-type-catalog-cost-20261210"></a>
 ## 2026-12-10 · 登记复合类型字段的耗时
 

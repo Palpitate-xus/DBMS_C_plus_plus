@@ -105,6 +105,10 @@ public:
             result->kind=DatumKind::Record;
             result->hasBinaryOutput=true;
             if(base->typtype=='c') {
+                const auto space = std::find_if(snapshot_.namespaces.begin(), snapshot_.namespaces.end(),
+                    [&](const auto& row) { return row.oid == actual->typnamespace; });
+                if (space != snapshot_.namespaces.end() && space->nspname != "pg_catalog")
+                    result->qualifiedScalarName = quotedTypeIdentifier(space->nspname) + "." + quotedTypeIdentifier(actual->typname);
                 std::vector<const PgAttributeRow*> fields;
                 for(const auto& field:snapshot_.attributes)
                     if(field.attrelid==base->typrelid && field.attnum>0 && !field.attisdropped)
