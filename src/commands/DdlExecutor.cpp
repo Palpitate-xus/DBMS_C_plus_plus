@@ -10069,66 +10069,78 @@ bool DdlExecutor::executeCreateIndex(const CreateIndexStmt* stmt, Session& s) {
 
 bool DdlExecutor::executeReindexIndex(const std::string& spelling, Session& s) {
     if (!checkAdmin(s) || !checkDB(s)) return true;
-    CatalogManager::QualifiedName name;
-    if (!CatalogManager::parseQualifiedName(spelling, name, true) || name.name.empty())
+    CatalogManager::QualifiedName requested;
+    if (!CatalogManager::parseQualifiedName(spelling, requested, true) || requested.name.empty())
         throw DbError("42601", "invalid index name");
 
-    DdlTransaction txn(s);
-    txn.enableSnapshotRollback();
-    // Bind the SQL index to its actual owner while the DDL fence excludes
-    // DROP, RENAME and replacement of either catalog identity.
-    if (!txn.begin(DdlTransaction::SnapshotTiming::BeforeChange))
-        throw DbError("58030", "could not start index rebuild");
-    const auto catalog = g_engine.catalogService().acquire(s.currentDB);
-    if (name.schema == "pg_temp") name.schema = sessionTempSchemaName(s);
-    if (!name.schema.empty() && !catalog->getNamespaceByName(name.schema))
-        throw DbError("3F000", "schema \"" + name.schema + "\" does not exist");
-    const auto path = name.schema.empty() ? effectiveRelationSearchPath(&s)
-                                          : std::vector<std::string>{name.schema};
-    const auto relation = catalog->resolveRelationSnapshot(SQLParser::quoteIdentifier(name.name), path);
-    if (!relation) throw DbError("42P01", "relation \"" + spelling + "\" does not exist");
-    if (relation->relkind == 'I')
-        throw DbError("0A000", "rebuilding a partitioned index is not supported");
-    if (relation->relkind != 'i')
-        throw DbError("42809", "\"" + spelling + "\" is not an index");
-    const auto index = catalog->registeredIndex(relation->oid, {});
-    if (!index) throw DbError("XX001", "index has no registered owning relation");
-    if ((index->table.relkind != 'r' && index->table.relkind != 'm') ||
-        index->table.relispartition || index->schema == "pg_catalog")
-        throw DbError("0A000", "rebuilding this index is not supported");
-    if (index->table.relpersistence == 't' && index->schema != sessionTempSchemaName(s))
-        throw DbError("0A000", "cannot reindex a temporary table of another session");
+    const auto bind = [&] {
+        auto name = requested;
+        const auto catalog = g_engine.catalogService().acquire(s.currentDB);
+        if (name.schema == "pg_temp") name.schema = sessionTempSchemaName(s);
+        if (!name.schema.empty() && !catalog->getNamespaceByName(name.schema))
+            throw DbError("3F000", "schema \"" + name.schema + "\" does not exist");
+        const auto path = name.schema.empty() ? effectiveRelationSearchPath(&s)
+                                              : std::vector<std::string>{name.schema};
+        const auto relation = catalog->resolveRelationSnapshot(SQLParser::quoteIdentifier(name.name), path);
+        if (!relation) throw DbError("42P01", "relation \"" + spelling + "\" does not exist");
+        if (relation->relkind == 'I')
+            throw DbError("0A000", "rebuilding a partitioned index is not supported");
+        if (relation->relkind != 'i')
+            throw DbError("42809", "\"" + spelling + "\" is not an index");
+        const auto index = catalog->registeredIndex(relation->oid, {});
+        if (!index) throw DbError("XX001", "index has no registered owning relation");
+        if ((index->table.relkind != 'r' && index->table.relkind != 'm') ||
+            index->table.relispartition || index->schema == "pg_catalog")
+            throw DbError("0A000", "rebuilding this index is not supported");
+        if (index->table.relpersistence == 't' && index->schema != sessionTempSchemaName(s))
+            throw DbError("0A000", "cannot reindex a temporary table of another session");
 
-    std::string physical, error;
-    if (!catalogTableStorageName(*catalog, index->table, physical, error))
-        throw DbError("XX001", error);
-    if (index->table.relkind == 'm') physical = StorageEngine::materializedViewPrefix(physical);
-    if (!g_engine.tableExists(s.currentDB, physical) && index->schema == "public" &&
-        index->table.relkind == 'r') {
-        const std::string legacy = "public__" + physical;
-        if (!catalog->getClassByName(legacy, index->table.relnamespace) &&
-            g_engine.tableExists(s.currentDB, legacy)) physical = legacy;
-    }
-    if (!g_engine.tableExists(s.currentDB, physical))
-        throw DbError("XX001", "index owner storage is missing");
+        std::string physical, error;
+        if (!catalogTableStorageName(*catalog, index->table, physical, error))
+            throw DbError("XX001", error);
+        if (index->table.relkind == 'm') physical = StorageEngine::materializedViewPrefix(physical);
+        if (!g_engine.tableExists(s.currentDB, physical) && index->schema == "public" &&
+            index->table.relkind == 'r') {
+            const std::string legacy = "public__" + physical;
+            if (!catalog->getClassByName(legacy, index->table.relnamespace) &&
+                g_engine.tableExists(s.currentDB, legacy)) physical = legacy;
+        }
+        if (!g_engine.tableExists(s.currentDB, physical))
+            throw DbError("XX001", "index owner storage is missing");
 
-    StorageEngine::NamedIndexInfo target{relation->relname, "primary", {}};
-    if (!index->primary) {
-        const auto named = g_engine.getNamedIndex(s.currentDB, physical, relation->relname);
-        if (!named || !relation->relam ||
-            access_method_catalog::indexOid(named->accessMethod) != relation->relam)
-            throw DbError("XX001", "index definition does not match its catalog entry");
-        target = *named;
-    } else if (relation->relam != access_method_catalog::btreeOid) {
-        throw DbError("XX001", "primary index access method does not match its catalog entry");
+        StorageEngine::NamedIndexInfo target{relation->relname, "primary", {}};
+        if (!index->primary) {
+            const auto named = g_engine.getNamedIndex(s.currentDB, physical, relation->relname);
+            if (!named || !relation->relam ||
+                access_method_catalog::indexOid(named->accessMethod) != relation->relam)
+                throw DbError("XX001", "index definition does not match its catalog entry");
+            target = *named;
+        } else if (relation->relam != access_method_catalog::btreeOid) {
+            throw DbError("XX001", "primary index access method does not match its catalog entry");
+        }
+        return std::make_pair(std::move(physical), std::move(target));
+    };
+    const auto checkStatus = [&](DBStatus status) {
+        if (status != DBStatus::OK)
+            throw DbError(sqlstateForDBStatus(status), "could not rebuild index \"" + spelling + "\"");
+    };
+
+    if (const auto standalone = g_engine.tryStandaloneReindex(s.currentDB, bind)) {
+        checkStatus(*standalone);
+    } else {
+        DdlTransaction txn(s);
+        txn.enableSnapshotRollback();
+        // In an explicit transaction or an expression rebuild, resolve the
+        // target again under its own DDL fence before saving its undo image.
+        if (!txn.begin(DdlTransaction::SnapshotTiming::BeforeChange))
+            throw DbError("58030", "could not start index rebuild");
+        const auto [physical, target] = bind();
+        if (!txn.prepareSnapshot())
+            throw DbError("58030", "could not prepare index rebuild rollback");
+        txn.markSnapshotDirty();
+        checkStatus(g_engine.reindexIndex(s.currentDB, physical, target));
+        if (!txn.commit()) return true;
     }
-    if (!txn.prepareSnapshot())
-        throw DbError("58030", "could not prepare index rebuild rollback");
-    txn.markSnapshotDirty();
-    const auto status = g_engine.reindexIndex(s.currentDB, physical, target);
-    if (status != DBStatus::OK)
-        throw DbError(sqlstateForDBStatus(status), "could not rebuild index \"" + spelling + "\"");
-    if (!txn.commit()) return true;
     std::cout << "Reindex succeeded" << std::endl;
     return false;
 }

@@ -1521,6 +1521,13 @@ public:
     // built-in primary tree rather than a name-map entry.
     DBStatus reindexIndex(const std::string& dbname, const std::string& tablename,
                           const NamedIndexInfo& target);
+    // A standalone rebuild may use the physical swap as its durability
+    // boundary if it does not evaluate SQL expressions. The binder runs
+    // under the same database ownership as the rebuild. No value means the
+    // caller should use the regular transactional path.
+    std::optional<DBStatus> tryStandaloneReindex(
+        const std::string& dbname,
+        const std::function<std::pair<std::string, NamedIndexInfo>()>& bind);
     BPTree* getCompositeIndexTree(const std::string& dbname, const std::string& tablename,
                                   const std::string& indexName) const;
     // Build composite key from row buffer
@@ -2264,13 +2271,15 @@ private:
 
     enum class IndexRebuildSource { Heap, EmptyHeap };
     DBStatus reindexSelected(const std::string& dbname, const std::string& tablename,
-                             const NamedIndexInfo* target, size_t* rebuiltCount);
+                             const NamedIndexInfo* target, size_t* rebuiltCount,
+                             bool standalone = false);
     DBStatus rebuildTableIndexes(const std::string& dbname,
                                  const TableSchema& table,
                                  const std::filesystem::path& relationRoot,
                                  IndexRebuildSource source,
                                  size_t* rebuiltCount = nullptr,
-                                 const NamedIndexInfo* target = nullptr);
+                                 const NamedIndexInfo* target = nullptr,
+                                 bool standalone = false);
 
     // Build existing auxiliary AM definitions into private replacement files.
     // The reserving REINDEX owner controls publication and cache invalidation.

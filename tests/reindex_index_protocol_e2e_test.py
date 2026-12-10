@@ -80,6 +80,27 @@ def check_writer_conflict(query, peer):
     peer(ROW_SQL, "SELECT 4", ROWS)
 
 
+def check_transactional_fallback(query, client, sock, root):
+    wanted = root / FILES["Wanted"]
+    original = wanted.read_bytes()
+    sql = 'REINDEX INDEX "Wanted"; REINDEX INDEX rx_missing'
+    frames = client.simple_query(sock, sql)
+    assert (b"C", b"REINDEX\x00") in frames
+    errors = [client.diagnostic_fields(body).get(b"C") for kind, body in frames if kind == b"E"]
+    assert errors == [b"42P01"] and frames[-1] == (b"Z", b"I"), frames
+    assert wanted.read_bytes() == original
+    query(ROW_SQL, "SELECT 4", ROWS)
+
+    query("CREATE TABLE rx_filtered(id int PRIMARY KEY, qty int, note text)", "CREATE TABLE")
+    query("INSERT INTO rx_filtered VALUES(1,0,'low'),(2,20,'high')", "INSERT 0 2")
+    query("CREATE INDEX rx_partial ON rx_filtered(qty) WHERE qty>=10", "CREATE INDEX")
+    query("CREATE INDEX rx_expression ON rx_filtered((upper(note)))", "CREATE INDEX")
+    query("REINDEX INDEX rx_partial", "REINDEX")
+    query("REINDEX INDEX rx_expression", "REINDEX")
+    query("SELECT id,qty,note FROM rx_filtered WHERE qty>=10",
+          "SELECT 1", [("2", "20", "high")])
+
+
 def file_generations(root, files):
     result = {}
     for key, filename in files.items():
@@ -147,6 +168,7 @@ def main():
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=15) as other:
             client.startup(other, "alice", "info")
             check_writer_conflict(query, partial(check_query, client, runner, other))
+        check_transactional_fallback(query, client, server["sock"], root)
 
         # The definition is still visible when a recoverable index file is
         # missing. REINDEX must not substitute a full-table rebuild.

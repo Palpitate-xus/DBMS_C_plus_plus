@@ -30,6 +30,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -326,11 +327,27 @@ void worker(const std::string& phase, const fs::path& root, bool mixed) {
         need(g_engine.checkpoint(DB), "normal seed checkpoint before process closes"); return;
     }
     need(g_engine.recoverAllDatabases(), "real public startup recovery");
-    const auto expected = loadExpected(expectedPath);
+    // The predicate control creates a committed index after cloning the
+    // seed. Cold recovery should preserve that catalog, not the seed's.
+    const bool predicateCold = phase == "cold" && root.filename() == "single-partial-kill-marker-durable";
+    const auto expected = loadExpected(predicateCold ? root / "partial.expected" : expectedPath);
     if (phase == "cold") { verify(mixed, &expected); need(g_engine.checkpoint(DB), "normal recovered checkpoint"); return; }
     verify(mixed, &expected);
-    action = phase; fired = false; armed = true;
-    const auto status = g_engine.reindex(DB, TABLE);
+    const bool single = phase.rfind("single-", 0) == 0;
+    const bool paired = phase.rfind("single-btree-", 0) == 0;
+    const bool partial = phase.rfind("single-partial-", 0) == 0;
+    if (partial) {
+        need(!DdlExecutor{}.executeSql("CREATE INDEX rx_partial ON items(n) WHERE id>=0",
+                                      session), "actual predicate index DDL");
+        saveExpected(root / "partial.expected", verify(mixed));
+    }
+    action = partial ? phase.substr(15) : paired ? phase.substr(13) : single ? phase.substr(7) : phase;
+    fired = false; armed = true;
+    const auto status = single
+        ? (DdlExecutor{}.executeReindexIndex(partial ? "rx_partial" : paired ? "rx_btree" : "rx_brin",
+                                             session)
+           ? DBStatus::IO_ERROR : DBStatus::OK)
+        : g_engine.reindex(DB, TABLE);
     armed = false;
     const bool failure = phase == "fail-private-fsync" || phase == "fail-live-rename";
     need(status == (failure ? DBStatus::IO_ERROR : DBStatus::OK), "actual ordinary REINDEX status");
@@ -402,9 +419,31 @@ void parent(const fs::path& executable) {
     spawn(executable, legacy, cluster, "kill-marker-durable", false, true);
     need(bytes(legacy / "actual-marker.txt").rfind("DBMS_REINDEX_SWAP_V1\n", 0) == 0, "all-paired normal producer retains exact legacy V1 role");
     spawn(executable, legacy, cluster, "cold", false, false); ++cases; ++intentional;
-    need(cases == 8 && intentional == 5, "fixed complete recovery cohort");
+
+    for (const auto& phase : {"single-kill-bare-backup", "single-kill-bare-publish",
+                              "single-btree-kill-marker-durable", "single-partial-kill-marker-durable"}) {
+        const auto caseRoot = root / phase; fs::create_directory(caseRoot);
+        const auto singleCluster = caseRoot / "cluster"; cloneClosed(mixedCluster, singleCluster);
+        spawn(executable, caseRoot, singleCluster, phase, true, true);
+        const auto actual = bytes(caseRoot / "actual-marker.txt");
+        const bool partial = std::string_view(phase).rfind("single-partial-", 0) == 0;
+        const bool paired = partial || std::string_view(phase).rfind("single-btree-", 0) == 0;
+        need(actual.rfind(paired ? "DBMS_REINDEX_SWAP_V1\n1\n" : "DBMS_REINDEX_SWAP_V2\n1\n", 0) == 0 &&
+             actual.find(partial ? "items_n.idx" : paired ? "items_txt.idx" : "items_n.brin") != std::string::npos,
+             "one exact selected index in real swap marker");
+        need(fs::is_regular_file(singleCluster / DB / ".items.reindex_swap"),
+             "standalone index crash retained its real marker");
+        bool hasBackup = false;
+        for (const auto& entry : fs::directory_iterator(singleCluster))
+            if (entry.path().filename().string().find(".txn_backup.") != std::string::npos)
+                hasBackup = true;
+        need(hasBackup == partial, "only the predicate rebuild has the database-wide undo image");
+        spawn(executable, caseRoot, singleCluster, "cold", true, false);
+        ++cases; ++intentional;
+    }
+    need(cases == 12 && intentional == 9, "fixed complete recovery cohort");
     std::cout << "REINDEX_AM_RECOVERY_COMPLETE controls=" << cases << " intentional_sigkill=" << intentional
-              << " normal_workers=13 workers=18 physical_rows=" << ROWS << " fabricated_markers=0 owned=" << root << '\n';
+              << " normal_workers=17 workers=26 physical_rows=" << ROWS << " fabricated_markers=0 owned=" << root << '\n';
 }
 } // namespace
 

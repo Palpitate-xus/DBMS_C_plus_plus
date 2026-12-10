@@ -4,6 +4,22 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="standalone-reindex-cost-20261210"></a>
+## 2026-12-10 · 单条重建普通索引不再备份整个数据库
+
+PostgreSQL 重建索引时为目标分配新的物理文件，并根据事务结果保留或清理对应版本。SQLite 的回滚日志则保存即将覆盖的页面。本库在无需计算索引表达式的独立重建中，沿用已同步的索引换代计划，不为派生索引再复制一遍数据库。事务内或需要表达式求值的重建仍保留现有备份。[PostgreSQL 重建源码](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/catalog/index.c#L3581-L3588) · [PostgreSQL 文件清理](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/catalog/storage.c#L185-L211) · [SQLite 回滚日志](https://raw.githubusercontent.com/sqlite/sqlite/master/src/pager.c#L23-L60)
+
+比较 `22841073` 和本次的 CMake 调试构建。沿用下文的五索引表，两版都只执行 `REINDEX INDEX public."Wanted"`。在 128 行的跟踪对照中，备份目录里创建的文件从 77 个降到 0，`fsync` 从 103 次降到 10 次，`rename` 从 11 次降到 5 次。两版都只替换目标索引，核对同表的其他索引及完整行值。
+
+不挂跟踪工具另测两轮，每轮倒换次序，每组先预热两次后计时七次，共 56 个计时点。表中是两轮客户端耗时的中位数，单位毫秒。
+
+| 表行数 | 改动前 | 改动后 |
+| ---: | ---: | ---: |
+| 128 | 209.114 / 225.007 | 85.472 / 84.924 |
+| 512 | 517.971 / 512.737 | 295.132 / 283.344 |
+
+这一夹具中中位数分别下降约 59% / 62% 和 43% / 45%。正常优化构建仍需复验，不外推到在事务中、带表达式、数据规模不同或并发执行的重建。[崩溃与事务测试](test-report.md#standalone-reindex-recovery-20261210)
+
 <a id="reindex-single-target-cost-20261210"></a>
 ## 2026-12-10 · 重建一个索引与重建整张表的对照
 

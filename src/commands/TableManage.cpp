@@ -17209,10 +17209,46 @@ DBStatus StorageEngine::reindexIndex(const std::string& dbname,
     return reindexSelected(dbname, tablename, &target, nullptr);
 }
 
+std::optional<DBStatus> StorageEngine::tryStandaloneReindex(
+    const std::string& dbname,
+    const std::function<std::pair<std::string, NamedIndexInfo>()>& bind) {
+    auto& context = transactionContext();
+    if (context.inTransaction || context.databaseSharedLock ||
+        context.databaseExclusiveLock) return std::nullopt;
+
+    // Acquire the real database lock first, as the transaction-backed DDL
+    // path does. Reuse physical catalog ownership rather than opening a
+    // dummy transaction just to bind an index to its owning table.
+    const auto mutex = databaseTxnLockFor(dbname);
+    std::unique_lock<std::shared_mutex> lock(*mutex, std::defer_lock);
+    const int timeout = lockManager_.getLockTimeout();
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout);
+    checkForQueryInterrupt();
+    while (!lock.try_lock()) {
+        checkForQueryInterrupt();
+        if (timeout > 0 && std::chrono::steady_clock::now() >= deadline)
+            return DBStatus::LOCK_CONFLICT;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!databaseExists(dbname)) return DBStatus::DATABASE_NOT_FOUND;
+    const auto database = dbPath(dbname);
+    if (databaseRollbackPending(dbname) || pendingCreateUndo(database) ||
+        pendingTruncateUndo(database)) return DBStatus::IO_ERROR;
+    PhysicalCatalogOwnership ownership(context, mutex, lock);
+    const DatabaseMetadataWrite metadataWrite(database);
+    if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
+    const auto [table, target] = bind();
+    lockManager_.setResourceNamespace(dbname);
+    const auto status = reindexSelected(dbname, table, &target, nullptr, true);
+    if (status == DBStatus::FEATURE_NOT_SUPPORTED) return std::nullopt;
+    return status;
+}
+
 DBStatus StorageEngine::reindexSelected(const std::string& dbname,
                                         const std::string& tablename,
                                         const NamedIndexInfo* target,
-                                        size_t* rebuiltCount) {
+                                        size_t* rebuiltCount, bool standalone) {
     if (rebuiltCount) *rebuiltCount = 0;
     const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
@@ -17238,13 +17274,13 @@ DBStatus StorageEngine::reindexSelected(const std::string& dbname,
         }
     }
     return rebuildTableIndexes(dbname, table, relationDir(dbname, tablename),
-                               IndexRebuildSource::Heap, rebuiltCount, target);
+                               IndexRebuildSource::Heap, rebuiltCount, target, standalone);
 }
 
 DBStatus StorageEngine::rebuildTableIndexes(
     const std::string& dbname, const TableSchema& tbl,
     const std::filesystem::path& reindexRelationRoot, IndexRebuildSource source,
-    size_t* rebuiltCount, const NamedIndexInfo* target) {
+    size_t* rebuiltCount, const NamedIndexInfo* target, bool standalone) {
     const auto& tablename = tbl.tablename;
     const bool emptyHeap = source == IndexRebuildSource::EmptyHeap;
 
@@ -17398,6 +17434,18 @@ DBStatus StorageEngine::rebuildTableIndexes(
             (rebuildComposite && compositeIndexes.size() != 1))
             return DBStatus::CORRUPTED_DATA;
     }
+    // Before staging any files, prove the standalone builder can't call
+    // user SQL or change anything except the selected derived index. An
+    // expression, a partial predicate or a virtual column keeps the regular
+    // transaction, including its rollback of possible evaluation effects.
+    if (standalone &&
+        (std::any_of(tbl.cols.begin(), tbl.cols.end(),
+                    [](const auto& c) { return c.generatedKind == 'v'; }) ||
+         std::any_of(secondaryIndexes.begin(), secondaryIndexes.end(),
+                    [](const auto& i) { return i.isExpression || !i.whereCondition.empty(); }) ||
+         std::any_of(compositeIndexes.begin(), compositeIndexes.end(),
+                    [](const auto& i) { return !i.whereCondition.empty(); })))
+        return DBStatus::FEATURE_NOT_SUPPORTED;
     const std::string tableKey = dbname + "/" + tablename;
 
     // Build every replacement beside the live files. The metadata lock keeps

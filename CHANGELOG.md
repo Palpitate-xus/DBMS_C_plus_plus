@@ -3,9 +3,9 @@
 <details>
 <summary>2026-12-10 · 可以只重建需要修复的那个索引</summary>
 
-一张表有多个索引时，可以按名字重建其中一个，不必把其他索引也重建一遍。
+一张表有多个索引时，可以按名字重建其中一个。单独重建普通索引时，也不用先备份整个数据库。事务里的重建仍保留回滚保护。
 
-[使用方法](docs/MANUAL.md#rebuild-one-index) · [测试结果](docs/test-report.md#reindex-single-target-20261210)
+[使用方法](docs/MANUAL.md#rebuild-one-index) · [故障恢复测试](docs/test-report.md#standalone-reindex-recovery-20261210) · [性能对照](docs/performance-report-2026-10-30.md#standalone-reindex-cost-20261210)
 
 </details>
 
