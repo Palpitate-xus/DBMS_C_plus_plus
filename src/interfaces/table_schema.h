@@ -148,16 +148,24 @@ struct CheckConstraint {
     bool initiallyDeferred = false;
 };
 
+struct CompositeReadLayout {
+    // Approved widths of untagged values. Slot layout 0 describes their
+    // longest prefix. Later layouts are identified by a physical row tag.
+    std::vector<uint16_t> compactWidths;
+    std::vector<std::vector<uint16_t>> slotLayouts;
+    std::string writeTag;
+};
+
 struct TableSchema {
     std::string tablename;
     std::string owner; // role that owns the relation; empty for engine-internal tables
     std::vector<Column> cols;
     std::vector<ForeignKey> fks;
 
-    // Statement-local read shapes for append-evolved composite columns.
-    // The type sidecar, not the table's physical schema, owns these widths.
-    using CompositeReadWidths = std::map<size_t, std::vector<uint16_t>>;
-    std::shared_ptr<const CompositeReadWidths> compositeReadWidths;
+    // Statement-local read/write shapes. The durable history belongs to
+    // the type sidecar, not to any individual table's physical schema.
+    using CompositeReadLayouts = std::map<size_t, CompositeReadLayout>;
+    std::shared_ptr<const CompositeReadLayouts> compositeReadLayouts;
 
     size_t len() const { return cols.size(); }
     size_t fkLen() const { return fks.size(); }

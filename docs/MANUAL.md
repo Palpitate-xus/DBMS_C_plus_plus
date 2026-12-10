@@ -3866,7 +3866,7 @@ ALTER TYPE saved_item_info RENAME ATTRIBUTE item_id TO product_id;
 SELECT id, (info).product_id FROM saved_items WHERE id = 1;
 ```
 
-已被表使用的类型可以改字段名，符合下列条件的表也支持追加字段。直接删除已存的字段或改变其类型仍不支持。没有被表引用的类型可以调整字段。`CREATE TYPE placeholder AS ()` 建立没有字段的类型，`'()'::placeholder` 是一个存在但没有字段的值，不等于 `NULL`。[测试范围](test-report.md#composite-layout-ddl-20261210)
+已被表使用的类型可以改字段名，符合下列条件的表也支持追加和删除字段。直接改变已存字段的类型仍不支持。没有被表引用的类型可以调整字段。`CREATE TYPE placeholder AS ()` 建立没有字段的类型，`'()'::placeholder` 是一个存在但没有字段的值，不等于 `NULL`。[测试范围](test-report.md#composite-layout-ddl-20261210)
 
 <a id="append-stored-composite"></a>
 ### 给已有数据追加字段
@@ -3882,6 +3882,18 @@ SELECT (info).order_id, (info).note, (info).shipped_at FROM dispatch_records;
 ```
 
 可以在一条命令里追加多个字段。旧行不需要重写，但新写入的值必须按新的字段数填写。当前支持持久的普通表直接使用这个类型，且没有相关的额外索引、视图、默认值、约束表达式或触发器。把这个类型用在已存的数组、域或另一个多字段类型里时，仍不能这样改。[测试范围](test-report.md#stored-composite-append-20261210)
+
+<a id="drop-stored-composite"></a>
+### 删除旧字段或换成一个同名空字段
+
+沿用上面的订单表。下面把旧备注去掉，再增加一个同名字段。查询仍返回原来的编号 `42`，但新备注是 `NULL`，不会带回「待发货」。
+
+```sql
+ALTER TYPE dispatch_info DROP ATTRIBUTE note, ADD ATTRIBUTE note text;
+SELECT (info).order_id, (info).note FROM dispatch_records;
+```
+
+如果不需要新备注，单写 `DROP ATTRIBUTE note` 即可。删除不会立即擦除旧数据文件中的字节。支持的表与上面的追加相同，依赖视图和索引的自动清理尚未支持。[测试范围](test-report.md#stored-composite-drop-20261210)
 
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段

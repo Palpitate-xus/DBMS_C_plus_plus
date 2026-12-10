@@ -18177,7 +18177,7 @@ static bool handleAlterType(const string& sql, Session& s) {
     ct = std::move(lockedType);
     const auto originalType=ct;
     std::set<string> droppedAttributes;
-    bool appendOnly = false;
+    bool onlyShapeEdits = false;
     const auto findAttribute = [&](const string& name) {
         return std::find_if(ct.fields.begin(), ct.fields.end(),
                             [&](const auto& field) { return field.first == name; });
@@ -18296,7 +18296,7 @@ static bool handleAlterType(const string& sql, Session& s) {
             ct.fields.emplace_back(edit.name, edit.type);
         }
         if (droppedAttributes.empty() && changes.empty() && additions.empty()) return false;
-        appendOnly = droppedAttributes.empty() && changes.empty() && !additions.empty();
+        onlyShapeEdits = changes.empty() && (!droppedAttributes.empty() || !additions.empty());
         if (ct.fields.empty() && ct.schema.empty()) {
             ct.schema = "public"; // the earlier owner check admitted only unambiguous dot-free V1 names
             ct.localName = typeName;
@@ -18314,7 +18314,7 @@ static bool handleAlterType(const string& sql, Session& s) {
         const auto status = g_engine.alterCompositeType(s.currentDB, typeName, physical);
         if (status != DBStatus::OK)
             throw dbms::DbError(dbms::sqlstateForDBStatus(status), "could not change the composite definition");
-    }, droppedAttributes, appendOnly);
+    }, droppedAttributes, onlyShapeEdits);
     txn.recordUpdate(dbms::DdlObjectKind::Type,typeName);
     if(!txn.commit())return true;
     cout << message << endl;

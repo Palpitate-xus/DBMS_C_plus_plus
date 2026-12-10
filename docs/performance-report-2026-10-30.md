@@ -4,6 +4,33 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="stored-composite-drop-cost-20261210"></a>
+## 2026-12-10 · 删除字段后读旧行和新行
+
+PostgreSQL 保留字段的内部位置，输出时跳过已删除的字段。SQLite 删除表列时会重写内容以清除该列，DuckDB 提供直接变更结构列的语句。本库在删除后仍保留原行字节。各版本的字段位置保存在类型定义中，新行带上所用的版本，因此数据项数相同的旧行和新行也不会混淆。[PostgreSQL 的复合值输出](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/rowtypes.c#L704-L733) · [SQLite 删除列](https://www.sqlite.org/lang_altertable.html#alter_table_drop_column) · [DuckDB 修改结构列](https://duckdb.org/docs/1.4/sql/statements/alter_table#handling-structs)
+
+三组读取相同的逻辑结果。旧版直接创建最终字段顺序 `(kept text, n integer)`，每行 `n` 为空。新版两组均从 `(n integer, kept text)` 开始，执行以下删除和新增。一组在修改后插入 `n` 为空的新行，另一组先写入 `n=k` 的旧行再修改，新的 `n` 应该读成空。每次检查所有行及实际类型编号。旧版本不允许执行这个删除操作，不用失败的语句耗时对比成功的删除。
+
+```sql
+CREATE TYPE perf_pair AS (n integer, kept text);
+CREATE TABLE perf_rows (k int PRIMARY KEY, p perf_pair);
+ALTER TYPE perf_pair DROP ATTRIBUTE n, ADD ATTRIBUTE n integer;
+SELECT k, (p).kept, (p).n FROM perf_rows ORDER BY k;
+```
+
+128 和 512 行各测两轮，每 32 行写入一次，`k` 从 1 递增，`kept` 填 120 个 `s`。两版均为 C++17 `-O0`，客户端和服务端固定在一个逻辑 CPU。三组轮换执行顺序，第二轮反向，每组每轮预热三次并计时七次。计时为发出查询到收齐响应，不含建表、删字段、写入或结果校验。旧版 SHA-256 为 `329299eee7e2ce676c50dd1f8a528a8190f17e5f74f69eae1aec313a1cef299e`。[新版构建与正确性测试](test-report.md#stored-composite-drop-20261210)
+
+84 次查询计时的中位耗时如下。
+
+| 行数 | 轮次 | 旧版完整行 | 新版写入的新行 | 新版读取的旧行 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1 | 57.99 ms | 51.30 ms | 50.80 ms |
+| 128 | 2 | 44.86 ms | 34.70 ms | 40.47 ms |
+| 512 | 1 | 192.21 ms | 174.94 ms | 144.52 ms |
+| 512 | 2 | 156.57 ms | 155.64 ms | 164.09 ms |
+
+旧行和新行间的耗时差随轮次变化。这组单机测试不能证明完整查询稳定提速。两次删字段前后各做检查点并核对数据文件，确认不重写旧行。删除仍保留现有的事务备份保护，不代表删除操作没有磁盘开销。[文件与恢复检查](test-report.md#stored-composite-drop-20261210)
+
 <a id="stored-composite-append-cost-20261210"></a>
 ## 2026-12-10 · 不重写旧行时，读新增字段的耗时
 

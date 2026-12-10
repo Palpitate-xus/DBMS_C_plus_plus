@@ -411,9 +411,12 @@ public:
         // a namespace by splitting its decoded physical name on a dot.
         std::string schema;
         std::string localName;
-        // Earlier compact value widths, permitted only while every new
-        // live layout extends the older one with trailing fields.
+        // Earlier untagged widths, each a prefix of the longest untagged layout.
         std::vector<uint16_t> previousWidths;
+        // When a stored field is first removed, publish the untagged slot
+        // order followed by the new layout. New values identify an immutable
+        // layout by index. Positions are catalog attnums, never field names.
+        std::vector<std::vector<uint16_t>> slotLayouts;
     };
     DBStatus createCompositeType(const std::string& dbname, const CompositeType& ct);
     DBStatus alterCompositeType(const std::string& dbname, const std::string& name,

@@ -16,6 +16,6 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
     const std::string& renamedAttribute = {}, const std::string& newAttributeName = {},
     DdlTransaction* alteration = nullptr,
     const std::function<void(const StorageEngine::CompositeType&)>& beforePublish = {},
-    const std::set<std::string>& droppedAttributes = {}, bool appendOnly = false);
+    const std::set<std::string>& droppedAttributes = {}, bool onlyShapeEdits = false);
 
 } // namespace dbms

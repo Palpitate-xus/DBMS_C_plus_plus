@@ -11732,7 +11732,7 @@ bool hasCompositeDependents(const CatalogManager::MetadataSnapshot& metadata,
 // the closure is, even when its table currently has no rows.
 bool requireSafeCompositeLayoutChange(StorageEngine& engine, CatalogManager& catalog,
     const std::string& database, const CatalogManager::MetadataSnapshot& metadata,
-    const PgTypeRow& type, bool appendOnly) {
+    const PgTypeRow& type, bool onlyShapeEdits) {
     std::unordered_map<Oid, std::vector<Oid>> enclosing;
     std::unordered_map<Oid, const PgClassRow*> relations;
     std::unordered_map<Oid, std::vector<const PgAttributeRow*>> consumers;
@@ -11763,11 +11763,11 @@ bool requireSafeCompositeLayoutChange(StorageEngine& engine, CatalogManager& cat
                     if (relation.reltype) pending.push_back(relation.reltype);
                     continue;
                 }
-                if (appendOnly && oid == type.oid && relation.relkind == 'r' &&
+                if (onlyShapeEdits && oid == type.oid && relation.relkind == 'r' &&
                     relation.relpersistence == 'p' && !relation.relispartition && !relation.reloftype &&
                     !relation.relhassubclass && !column->attinhcount && !relation.relchecks &&
                     !relation.relhastriggers && !relation.relhasrules && !relation.relrowsecurity) {
-                    // A direct heap column can project older prefixes. Do not
+                    // A direct heap column can project old field positions. Do not
                     // reinterpret a stored key, saved expression, or a view
                     // which might depend on the old whole-record shape.
                     std::string physical, error;
@@ -11830,7 +11830,7 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
     const StorageEngine::CompositeType& current, const StorageEngine::CompositeType* previous,
     const std::string& renamedAttribute, const std::string& newAttributeName,
     DdlTransaction* alteration, const std::function<void(const StorageEngine::CompositeType&)>& beforePublish,
-    const std::set<std::string>& droppedAttributes, bool appendOnly) {
+    const std::set<std::string>& droppedAttributes, bool onlyShapeEdits) {
     auto& catalog = engine.catalogService().get(session.currentDB);
     const auto [schema, name] = compositeOwner(current);
     const auto [oldSchema, oldName] = previous ? compositeOwner(*previous) : compositeOwner(current);
@@ -11867,6 +11867,19 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
         });
     }
     const auto attributeCount = attributes.size();
+    const auto liveSlots = [](const auto& fields) {
+        std::vector<uint16_t> slots;
+        for (const auto& field : fields)
+            if (!field.attisdropped) slots.push_back(static_cast<uint16_t>(field.attnum));
+        return slots;
+    };
+    std::vector<uint16_t> oldSlots;
+    if (oldType && (onlyShapeEdits || !current.slotLayouts.empty())) {
+        oldSlots = liveSlots(attributes);
+        if (!previous || oldSlots.size() != previous->fields.size() ||
+            (!current.slotLayouts.empty() && current.slotLayouts.back() != oldSlots))
+            throw DbError("XX001", "composite definition and recorded field positions disagree");
+    }
     std::vector<ViewRenamePlan> viewRenames;
     if (oldType && !renamedAttribute.empty()) {
         size_t ordinal = 0;
@@ -11954,17 +11967,25 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
 
     std::optional<StorageEngine::CompositeType> physical;
     if (oldType && name == oldName && renamedAttribute.empty()) {
-        const bool stored = requireSafeCompositeLayoutChange(engine, catalog, session.currentDB, metadata, *oldType, appendOnly);
-        if (stored || !current.previousWidths.empty()) {
+        const bool stored = requireSafeCompositeLayoutChange(engine, catalog, session.currentDB, metadata, *oldType, onlyShapeEdits);
+        if (stored || !current.previousWidths.empty() || !current.slotLayouts.empty()) {
             if (!previous || !beforePublish || current.schema.empty())
                 throw DbError("0A000", "cannot update a stored composite without a named layout owner");
             physical = current;
-            if (appendOnly) {
+            if (onlyShapeEdits && (!current.slotLayouts.empty() || (stored && !droppedAttributes.empty()))) {
+                if (physical->slotLayouts.empty()) physical->slotLayouts.push_back(oldSlots);
+                physical->slotLayouts.push_back(liveSlots(attributes));
+            } else if (onlyShapeEdits && droppedAttributes.empty()) {
                 if (current.fields.size() <= previous->fields.size() ||
                     !std::equal(previous->fields.begin(), previous->fields.end(), current.fields.begin()))
                     throw DbError("XX001", "composite append did not retain its original prefix");
                 physical->previousWidths.push_back(static_cast<uint16_t>(previous->fields.size()));
-            } else physical->previousWidths.clear(); // no stored consumers reached this point
+            } else {
+                // No stored consumers reached this branch. A later column
+                // must not treat a change of type as an old compatible layout.
+                physical->previousWidths.clear();
+                physical->slotLayouts.clear();
+            }
         }
     }
     if (beforePublish) beforePublish(physical ? *physical : current);

@@ -2,6 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="stored-composite-drop-20261210"></a>
+## 2026-12-10 · 删除旧字段后不读回旧值
+
+旧版在首条删除并新增同名字段的语句上报 `0A000`。新版与 PostgreSQL 18.6 运行同一份测试，核对字段数未变时的新旧位置、两次形状变化后的旧行、新行、二进制类型编号和数据、`COPY` 导出、空字符串、带引号和反斜杠的文字，以及长度恰好为 1024 字节的新值。删光全部字段后，空记录与整个值为 `NULL` 仍有区别。[客户端测试](../tests/stored_composite_drop_protocol_e2e_test.py)
+
+本库用上一个提交的程序先写入两种旧行，再升级运行同一测试。保存点撤销会同时恢复原字段和撤销新写入的行。提交并强制重启后，读回新定义；在未提交状态强制重启则找回原定义和数据。另验证 `COPY` 导入、删除表里的普通列后重建数据、再重启的组合路径。
+
+两次删除各自在变更前后检查文件。每次的文件标识、长度和 SHA-256 均一致。另故意把元数据改成重用已删除的位置，或截断结尾，均得到 `XX001`。恢复有效定义后原行可以正常读回。21 项相关回归通过，包括 14 项客户端测试和 7 项 C++ 测试，手册示例原样执行通过。调试程序 SHA-256 为 `20c1ea3cb89497f85eb840a9548de1e4ea413fcc745b26695fa08e7ea2ca6f61`。[使用示例](MANUAL.md#drop-stored-composite) · [读取耗时](performance-report-2026-10-30.md#stored-composite-drop-cost-20261210)
+
 <a id="stored-composite-append-20261210"></a>
 ## 2026-12-10 · 给已存数据追加字段
 
@@ -9,7 +18,7 @@
 
 用旧版先写入记录，再启动新版，整套读取和恢复测试同样通过。追加前后在同一事务查询，保存点撤销后看回原定义。已提交的追加历经强制重启仍有效，未提交的追加在重启后不生效。另做文件核对，测试表的数据文件编号、长度和 SHA-256 在追加前后均不变。把目录改成只认可一个并未储存的旧字段数时，原行报 `XX001`，没有静默补空。
 
-最终版通过 20 项相关回归，包括 13 项客户端测试和 7 项 C++ 测试。调试程序 SHA-256 为 `329299eee7e2ce676c50dd1f8a528a8190f17e5f74f69eae1aec313a1cef299e`。手册示例原样执行通过。仍拒绝对已有值删字段，也仍限制带额外索引、相关视图、触发器、默认或约束表达式的持久表，以及继承表、分区表和已存复合数组、域或嵌套值。[使用示例](MANUAL.md#append-stored-composite) · [读取耗时](performance-report-2026-10-30.md#stored-composite-append-cost-20261210)
+该版通过 20 项相关回归，包括 13 项客户端测试和 7 项 C++ 测试。调试程序 SHA-256 为 `329299eee7e2ce676c50dd1f8a528a8190f17e5f74f69eae1aec313a1cef299e`。手册示例原样执行通过。这次追加字段的验证不包括删除、带额外索引或相关视图的持久表，以及继承表、分区表和已存复合数组、域或嵌套值。[使用示例](MANUAL.md#append-stored-composite) · [读取耗时](performance-report-2026-10-30.md#stored-composite-append-cost-20261210) · [后来补做的字段删除测试](#stored-composite-drop-20261210)
 
 <a id="composite-attribute-batch-20261210"></a>
 ## 2026-12-10 · 同一条命令里的多项字段修改
@@ -18,7 +27,7 @@
 
 测试检查二进制结果的字段顺序、类型编号和字节。失败的事务回滚到保存点以后恢复原定义。提交后强制重启可以读回新定义，未提交时强制重启则找回上一次提交的定义。[客户端测试](../tests/composite_attribute_batch_protocol_e2e_test.py) · [使用示例](MANUAL.md#batch-composite-attributes) · [耗时对照](performance-report-2026-10-30.md#composite-attribute-batch-cost-20261210)
 
-在单独的 PostgreSQL 对照里，已存记录删掉备注又新增同名字段后，原备注不会出现在新字段，旧行的同名字段为空。本库还不支持这一操作，不能用未存数据的测试代替。[PostgreSQL `ALTER TYPE`](https://www.postgresql.org/docs/18/sql-altertype.html)
+在单独的 PostgreSQL 对照里，已存记录删掉备注又新增同名字段后，原备注不会出现在新字段，旧行的同名字段为空。不能用未存数据的测试代替这个验证，本库后来补做了已存行对照。[PostgreSQL `ALTER TYPE`](https://www.postgresql.org/docs/18/sql-altertype.html) · [已存行对照](#stored-composite-drop-20261210)
 
 本库通过 19 项相关回归，包括 12 项客户端测试和 7 项 C++ 测试。手册示例原样执行通过。调试程序 SHA-256 为 `7a8dd7cdf97aa9be263b60c176409078bfcf38fa788271f923005a2a3f7940d1`。
 

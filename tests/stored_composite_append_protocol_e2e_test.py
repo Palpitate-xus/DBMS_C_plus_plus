@@ -145,7 +145,7 @@ def main():
         if server:
             # Unsupported variants must not touch either the older rows or
             # any widths already approved for the plain heap column.
-            sql(alter + "DROP ATTRIBUTE note, ADD ATTRIBUTE note text", None, error="0A000")
+            sql(alter + "ALTER ATTRIBUTE note TYPE varchar(20), ADD ATTRIBUTE extra text", None, error="0A000")
             create("VIEW", "append_dependent_v45", f"AS SELECT (p).* FROM {table}")
             sql(alter + "ADD ATTRIBUTE after_view int", None, error="0A000")
             drop("VIEW", "append_dependent_v45")
