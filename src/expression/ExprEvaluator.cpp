@@ -1,5 +1,6 @@
 #include "expression/BitwiseOperator.h"
 #include "ExprEvaluator.h"
+#include "executor/TemporalWindowRange.h"
 #include "commands/DdlTransaction.h"
 #include "expression/IdentityValue.h"
 #include "ArrayDatumInput.h"
@@ -2567,6 +2568,73 @@ static std::optional<ComparableTimestamp> parseComparableTimestamp(
         micros = 0;
     }
     return ComparableTimestamp{0, seconds * 1000000LL + micros};
+}
+
+window_temporal_detail::Key window_temporal_detail::decode(const ExprValue& value) {
+    using namespace temporal_storage_detail;
+    if (value.typeName == "time" || value.typeName == "time without time zone") {
+        if (const auto micros = parseTimeMicros(value.value)) return {*micros, 0};
+    } else {
+        if (value.value == "infinity") return {0, 1};
+        if (value.value == "-infinity") return {0, -1};
+        if (value.typeName == "date") {
+            const Date date(value.value.c_str());
+            if (date.year) return {(date.convert() - Date(2000, 1, 1).convert()) * MicrosPerDay, 0};
+        } else if (const auto micros = parseTimestampMicros(value.value)) return {*micros, 0};
+    }
+    throw DbError("22007", "invalid temporal value in window order");
+}
+
+window_temporal_detail::Key window_temporal_detail::boundary(const ExprValue& base,
+    const ExprValue& distance, bool subtract) {
+    using namespace temporal_storage_detail;
+    const auto offset = parseIntervalInput(distance.value);
+    if (const auto state = intervalInputSqlState(offset); !state.empty())
+        throw DbError(state, "invalid interval in window frame");
+    const auto key = decode(base);
+    const int direction = subtract ? -1 : 1;
+    const bool clock = base.typeName == "time" || base.typeName == "time without time zone";
+    const __int128 signMicros = clock ? offset.micros :
+        (static_cast<__int128>(offset.months) * 30 + offset.days) * MicrosPerDay + offset.micros;
+    if (signMicros < 0) throw DbError("22013", "invalid preceding or following size in window function");
+    if (clock) {
+        // Time frames do not wrap through midnight. Their in_range owner
+        // ignores the day and month fields, as ordinary TIME arithmetic does.
+        const __int128 shifted = key.micros + static_cast<__int128>(direction) * offset.micros;
+        if (shifted > MicrosPerDay) return {0, 1};
+        if (shifted < 0) return {0, -1};
+        return {static_cast<int64_t>(shifted), 0};
+    }
+    if (key.infinity) return key;
+    if (subtract && (offset.months == INT32_MIN || offset.days == INT32_MIN || offset.micros == INT64_MIN))
+        throw DbError("22015", "interval out of range");
+    // RANGE uses a timestamp threshold even when the sorted value is DATE.
+    // Check its PostgreSQL range independently of the text/storage range.
+    const auto checked = [](__int128 micros) {
+        constexpr int64_t minTimestamp = -211813488000000000LL; // Julian day zero
+        constexpr int64_t endTimestamp = 9223371331200000000LL; // 294277-01-01
+        if (micros < minTimestamp || micros >= endTimestamp)
+            throw DbError("22008", "timestamp out of range");
+        return static_cast<int64_t>(micros);
+    };
+    int64_t shifted = key.micros;
+    if (offset.months) {
+        const int64_t pgEpoch = civilToDays(2000, 1, 1);
+        int64_t dayIndex = shifted / MicrosPerDay;
+        int64_t timeOfDay = shifted % MicrosPerDay;
+        if (timeOfDay < 0) { --dayIndex; timeOfDay += MicrosPerDay; }
+        const auto [year, month, day] = daysToCivil(pgEpoch + dayIndex);
+        const int64_t dest = year * 12 + month - 1 + direction * offset.months;
+        const int64_t destYear = dest / 12 - (dest % 12 < 0);
+        const unsigned destMonth = static_cast<unsigned>(dest - destYear * 12 + 1);
+        const int64_t monthStart = civilToDays(destYear, destMonth, 1);
+        const int64_t nextMonth = destMonth == 12 ? civilToDays(destYear + 1, 1, 1)
+                                                 : civilToDays(destYear, destMonth + 1, 1);
+        const int64_t destDay = monthStart + std::min<int64_t>(day, nextMonth - monthStart) - 1;
+        shifted = checked(static_cast<__int128>(destDay - pgEpoch) * MicrosPerDay + timeOfDay);
+    }
+    shifted = checked(shifted + static_cast<__int128>(direction) * offset.days * MicrosPerDay);
+    return {checked(shifted + static_cast<__int128>(direction) * offset.micros), 0};
 }
 
 static __int128 preparedIntervalValue(const ExprValue& value) {

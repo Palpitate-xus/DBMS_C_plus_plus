@@ -265,6 +265,8 @@ class PreparedWindowOp final : public Operator {
     window_detail::RowStore payloads_;
     Layout layout_;
     WindowFrame frame_;
+    WindowFrame::OffsetFloor temporalFloor_;
+    std::optional<size_t> temporalPartition_;
     Exclusion exclusion_=Exclusion::None;
     std::vector<size_t> active_;
     struct ResultAlias {size_t producer,slot;bool last=false;};
@@ -509,13 +511,24 @@ class PreparedWindowOp final : public Operator {
         return state_->evaluator.eval(&expression,row);
     }
     Frame bounds(size_t position) {
+        WindowFrame::OffsetFloor* floor=nullptr;
+        if(frame_.temporalRange()) {
+            const size_t partition=layout_.partition(position).first;
+            if(temporalPartition_!=partition) {
+                temporalPartition_=partition;
+                temporalFloor_={partition,partition};
+            }
+            // Calendar shifts can reverse at a clamped month end. Neither
+            // PostgreSQL's frame head nor its tail revisits earlier rows.
+            floor=&temporalFloor_;
+        }
         for(;;) {
             const auto result=layout_.frameBounds(position,frame_,[&](size_t source) {
                 const auto& row=input_.at(source);
                 if(orderIndexes_.empty())throw DbError("XX000","RANGE frame lost its actual order key");
                 return row.keys.at(orderIndexes_.front());
             },stage_.spec.order.empty()?true:stage_.spec.order.front().asc,
-              stage_.spec.order.empty()?false:stage_.spec.order.front().nullsFirst);
+              stage_.spec.order.empty()?false:stage_.spec.order.front().nullsFirst,floor);
             if(result.headComplete)return result;
             read();
         }
@@ -778,6 +791,7 @@ public:
         opened_=false;available_=false;initialized_=false;eof_=false;sorted_=false;reuseKeys_=false;position_=0;
         payloads_.close();input_.clear();layout_=Layout{};active_.clear();resultAliases_.clear();transitions_.clear();current_=RowContext{};
         currentKeys_.clear();keyComparisons_.reset();valueComparisons_.reset();
+        temporalPartition_.reset();
         std::vector<std::optional<uint32_t>>().swap(keyTypeOids_);
         if(childOpened_){childOpened_=false;child_->close();}
     }

@@ -270,13 +270,14 @@ public:
     // offsets. Offset initialization/evaluation belongs to the execution owner.
     template<class Key>
     Frame frameBounds(size_t current, const WindowFrame& frame, Key key,
-                      bool ascending = true, bool nullsFirst = false) const {
+                      bool ascending = true, bool nullsFirst = false,
+                      WindowFrame::OffsetFloor* temporalFloor = nullptr) const {
         using Bound = WindowFrame::Bound;
         const auto span = partition(current);
         if (frame.mode == "groups") return groupsFrame(current, span, frame);
         const auto bounds = frame.bounds(current, span.first, span.last,
             [&](size_t p) { const auto group = peers(p); return std::make_pair(group.first, group.last); },
-            [&](size_t p) { return key(sourceAt(p)); }, ascending, nullsFirst, true);
+            [&](size_t p) { return key(sourceAt(p)); }, ascending, nullsFirst, true, temporalFloor);
         Frame result{bounds.first, bounds.second, true, true};
         if (partitionComplete(current)) return result;
         const auto known = [&](Bound kind, const ExprValue& distance, bool end, size_t boundary) {

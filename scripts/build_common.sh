@@ -68,6 +68,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/window_internal_namespace_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/window_frame_boundaries_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/window_indexed_frames_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/temporal_window_range_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/window_frame_initialization_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/order_by_duplicate_alias_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/window_aggregate_arguments_protocol_e2e_test.py)

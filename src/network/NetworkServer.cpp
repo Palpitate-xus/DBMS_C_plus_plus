@@ -4406,6 +4406,65 @@ void inferProtocolRowCountParameters(const ProtocolQuerySyntax& syntax, Session&
     oids = std::move(inferred);
 }
 
+// A window's ORDER BY type owns the declaration of a bare RANGE offset.
+// Ask the ordinary metadata binder before publishing the parameter OID;
+// this does not create a plan, read a Bind value or open a window source.
+void inferProtocolIntervalFrameParameters(const ProtocolQuerySyntax& syntax, Session& session,
+                                           std::vector<uint32_t>& oids) {
+    if (std::find(oids.begin(), oids.end(), 0) == oids.end()) return;
+    const auto frameParameter = [](const WindowDef& window) {
+        return window.frameMode == "range" && (dynamic_cast<const ParameterExpr*>(window.frameStart.get()) ||
+                                                dynamic_cast<const ParameterExpr*>(window.frameEnd.get()));
+    };
+    const auto hasFrame = [&](const auto& visit, const Expr* expr) -> bool {
+        if (const auto* call = dynamic_cast<const FunctionCallExpr*>(expr)) {
+            if (call->hasOver && frameParameter(call->over)) return true;
+            for (const auto& arg : call->args) if (visit(visit, arg.get())) return true;
+            for (const auto& arg : call->namedArgs) if (visit(visit, arg.value.get())) return true;
+        } else if (const auto* cast = dynamic_cast<const CastExpr*>(expr)) return visit(visit, cast->operand.get());
+        else if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expr)) return visit(visit, unary->operand.get());
+        else if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expr))
+            return visit(visit, binary->left.get()) || (binary->op != "::" && visit(visit, binary->right.get()));
+        else if (const auto* branch = dynamic_cast<const CaseExpr*>(expr)) {
+            if (visit(visit, branch->switchExpr.get()) || visit(visit, branch->elseExpr.get())) return true;
+            for (const auto& arm : branch->whenClauses)
+                if (visit(visit, arm.first.get()) || visit(visit, arm.second.get())) return true;
+        } else if (const auto* row = dynamic_cast<const RowExpr*>(expr)) {
+            for (const auto& cell : row->elements) if (visit(visit, cell.get())) return true;
+        } else if (const auto* array = dynamic_cast<const ArrayExpr*>(expr)) {
+            for (const auto& cell : array->elements) if (visit(visit, cell.get())) return true;
+        }
+        return false;
+    };
+    const auto hasSelect = [&](const auto& visit, const Stmt* statement) -> bool {
+        if (const auto* with = dynamic_cast<const WithStmt*>(statement)) {
+            for (const auto& cte : with->ctes) if (visit(visit, cte.query.get())) return true;
+            return visit(visit, with->statement.get());
+        }
+        const auto* select = dynamic_cast<const SelectStmt*>(statement);
+        if (!select) return false;
+        for (const auto& window : select->windowDefs) if (frameParameter(window)) return true;
+        for (const auto& target : select->selectList) if (hasFrame(hasFrame, target.expr.get())) return true;
+        for (const auto& key : select->orderBy) if (hasFrame(hasFrame, key.expr.get())) return true;
+        for (const auto& cte : select->ctes) if (visit(visit, cte.query.get())) return true;
+        const auto hasSource = [&](const auto& descend, const FromItem* from) -> bool {
+            return from && (visit(visit, from->subquery.get()) || descend(descend, from->left.get()) ||
+                            descend(descend, from->right.get()));
+        };
+        return hasSource(hasSource, select->fromClause.get()) || visit(visit, select->setOpLhs.get()) ||
+            visit(visit, select->setOpRhs.get());
+    };
+    const auto& parsed = syntax.parse();
+    if (!parsed.isValid() || !hasSelect(hasSelect, parsed.stmt.get())) return;
+    ProtocolSessionScope scope(session);
+    const auto prepared=g_engine.prepareBoundQuery(session.currentDB,syntax.sql(),
+        protocolMetadataParameters(session,oids));
+    std::vector<std::string> types(oids.size());
+    ps_inferBoundParameterTypes(prepared,types);
+    for (size_t i=0;i<oids.size();++i)
+        if (!oids[i] && ExprHelper::canonicalResultTypeName(types[i])=="interval") oids[i]=1186;
+}
+
 std::string lowerProtocolRowCounts(const ProtocolQuerySyntax& syntax, const ProtocolRowCounts& counts,
     const std::vector<uint32_t>& oids, const std::vector<std::string>& decoded,
     std::optional<DbError>& error) {
@@ -9839,6 +9898,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         validatePreparedRecordTextAssignments(syntax,session,parameterTypes);
                         validatePreparedColumnInputs(syntax,session,parameterTypes);
                         inferProtocolRowCountParameters(syntax, session, parameterTypes);
+                        inferProtocolIntervalFrameParameters(syntax, session, parameterTypes);
                         const auto* statement = syntax.parse().stmt.get();
                         const auto* with = dynamic_cast<const WithStmt*>(statement);
                         const auto* sorted = dynamic_cast<const SelectStmt*>(with ? with->statement.get() : statement);

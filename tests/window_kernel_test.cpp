@@ -329,7 +329,23 @@ int main() {
     check(frameIs(rangeFrame,64999,65003) && indexedKeyReads<=36,
         "large RANGE boundary uses logarithmic sorted key reads at exact inclusive bounds");
 
-    constexpr size_t expectedChecks = 226;
+    namespace temporal = dbms::window_temporal_detail;
+    const auto monthEnd = temporal::boundary(ExprValue("date","2024-01-31"),ExprValue("interval","1 mon"),false);
+    check(monthEnd.compare(temporal::decode(ExprValue("date","2024-02-29")))==0,
+        "calendar window boundary clamps to a leap-year month end");
+    const auto nextMicro = temporal::boundary(ExprValue("timestamp","1999-12-31 23:59:59.999999"),
+        ExprValue("interval","00:00:00.000002"),false);
+    check(nextMicro.compare(temporal::decode(ExprValue("timestamp","2000-01-01 00:00:00.000001")))==0,
+        "temporal RANGE retains microseconds across the timestamp epoch");
+    const auto afterMidnight = temporal::boundary(ExprValue("time","23:30:00"),ExprValue("interval","-1 day 01:00:00"),false);
+    check(afterMidnight.compare(temporal::decode(ExprValue("time","24:00:00")))>0,
+        "clock window arithmetic ignores interval days and does not wrap at midnight");
+    check(state([&] { (void)temporal::boundary(ExprValue("date","2024-02-29"),
+        ExprValue("interval","1 mon -31 days"),false); }, "22013"), "negative calendar offset uses interval comparison");
+    check(state([&] { (void)temporal::boundary(ExprValue("date","2024-02-29"),
+        ExprValue("interval","4000000 mons"),false); }, "22008"), "calendar threshold overflow has the datetime SQLSTATE");
+
+    constexpr size_t expectedChecks = 231;
     std::cout << "WINDOW_KERNEL_COMPLETE " << checks << " FAILURES " << failures << '\n';
     if (checks != expectedChecks) std::cerr << "WINDOW_KERNEL_COUNT expected " << expectedChecks << " actual " << checks << '\n';
     return checks == expectedChecks && failures == 0 ? 0 : 1;

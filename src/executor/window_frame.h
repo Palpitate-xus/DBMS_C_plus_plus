@@ -4,6 +4,8 @@
 #include "expression/ExprEvaluator.h"
 #include "types/numeric.h"
 #include "common/DbError.h"
+#include "executor/TemporalWindowRange.h"
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <utility>
@@ -20,6 +22,10 @@ struct WindowFrame {
 
     bool prepared() const { return start != Bound::Unspecified; }
     static bool offsetBound(Bound bound) {return bound==Bound::Preceding || bound==Bound::Following;}
+    bool temporalRange() const {
+        return mode=="range" && ((offsetBound(start) && startOffset.typeName=="interval") ||
+                                 (offsetBound(end) && endOffset.typeName=="interval"));
+    }
     void validateOffsets() const {
         const auto validate=[&](Bound kind,const ExprValue& value) {
             if(!offsetBound(kind))return;
@@ -34,8 +40,10 @@ struct WindowFrame {
 
     using Peers = std::function<std::pair<size_t,size_t>(size_t)>;
     using Key = std::function<ExprValue(size_t)>;
+    struct OffsetFloor { size_t head = 0, tail = 0; };
     std::pair<size_t,size_t> bounds(size_t current,size_t first,size_t last,
-        const Peers& peers,const Key& key,bool ascending,bool nullsFirst,bool orderedKeys=false) const {
+        const Peers& peers,const Key& key,bool ascending,bool nullsFirst,bool orderedKeys=false,
+        OffsetFloor* temporalFloor=nullptr) const {
         const auto boundary=[&](Bound kind,const ExprValue& distance,bool isEnd) -> size_t {
             if(kind==Bound::UnboundedPreceding)return first;
             if(kind==Bound::UnboundedFollowing)return last;
@@ -75,8 +83,11 @@ struct WindowFrame {
             }
             if(mode!="range")throw DbError("XX000","unknown window frame mode");
             const auto value=key(current);
+            const bool temporal=distance.typeName=="interval";
+            const size_t earliest=temporal && temporalFloor
+                ? std::clamp(isEnd?temporalFloor->tail:temporalFloor->head,first,last) : first;
             if(value.isNull) {
-                const auto group=peers(current);return isEnd?group.second:group.first;
+                const auto group=peers(current);return std::max(earliest,isEnd?group.second:group.first);
             }
             const bool subtract=(kind==Bound::Preceding)==ascending;
             const bool floating=value.typeName=="real" || value.typeName=="float4" ||
@@ -89,7 +100,7 @@ struct WindowFrame {
                     const int cmp=compare(candidate)*(ascending?1:-1);
                     return isEnd?cmp<=0:cmp<0;
                 };
-                size_t position=first;
+                size_t position=earliest;
                 if (orderedKeys) {
                     // The typed layout supplies already evaluated, sorted
                     // keys. Only the buffered prefix is searched here.
@@ -104,6 +115,12 @@ struct WindowFrame {
                 }
                 return position;
             };
+            if(temporal) {
+                const auto limit=window_temporal_detail::boundary(value,distance,subtract);
+                return findBoundary([&](const ExprValue& candidate) {
+                    return window_temporal_detail::decode(candidate).compare(limit);
+                });
+            }
             if(floating) {
                 const double offset=distance.asDouble();
                 if(offset<0)throw DbError("22013","frame offset must not be negative");
@@ -128,6 +145,9 @@ struct WindowFrame {
         };
         const size_t begin=boundary(start,startOffset,false);
         const size_t endPosition=boundary(end,endOffset,true);
+        // The executor retains the un-clipped tail. A window can be empty
+        // with the tail before the head, independently of the next row.
+        if(temporalFloor)*temporalFloor={begin,endPosition};
         return {begin,endPosition<begin?begin:endPosition};
     }
 };

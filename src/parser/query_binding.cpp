@@ -1,4 +1,5 @@
 #include "expression/BitwiseOperator.h"
+#include "executor/TemporalWindowRange.h"
 #include "catalog/SystemCatalogRows.h"
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/RelationSearchPath.h"
@@ -2938,6 +2939,7 @@ public:
                 if(integralOrder && (integer || base=="unknown"))target=base=="unknown"?ordering:base;
                 else if(ordering=="numeric" && (number || base=="unknown"))target="numeric";
                 else if((ordering=="real" || ordering=="double precision") && (number || base=="unknown"))target="double precision";
+                else if(window_temporal_detail::acceptsInterval(ordering) && (base=="interval" || base=="unknown"))target="interval";
                 else throw DbError("0A000","RANGE offset is not supported for column type "+ordering+" and offset type "+source);
             } else if(!number && base!="unknown")
                 throw DbError("42804","argument of window frame must be type bigint, not "+source);

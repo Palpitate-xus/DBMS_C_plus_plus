@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 按真正的日期或时间算范围
+
+受测 `DATE`、不带时区的 `TIMESTAMP` 和 `TIME` 可以直接写带 `INTERVAL` 距离的 `RANGE`。日期和时间戳按日历计算边界，保留微秒。月末截断时，按 PostgreSQL 的受测行为保留已经推进的窗口位置。仍用同一个执行节点处理内存内和落盘的窗口值。不以部分支持推断时区或任意时间类型的支持。[用法](MANUAL.md#calendar-window-range) · [测试](test-report.md#temporal-window-range-20261211) · [耗时](performance-report-2026-10-30.md#temporal-window-range-cost-20261211)
+
 ## 2026-12-11 · 直接定位窗口范围和成员
 
 已排序的窗口可用现有分组位置定位 `GROUPS` 边界。带数值距离的 `RANGE` 对已经读入且排好的键二分查找，只构造一次边界。排除行后按最多三个连续区间定位第一条、最后一条或第 N 条。没有 `FILTER` 的 `count(*)` 直接合计区间长度。其他聚合仍按原顺序求值，窗口的存储额度、读入边界和预编译生命周期没有扩大支持承诺。[用法](MANUAL.md#nearby-window-rows) · [测试](test-report.md#window-indexed-frames-20261211) · [耗时](performance-report-2026-10-30.md#window-indexed-frames-cost-20261211)

@@ -4160,6 +4160,21 @@ ORDER BY ARRAY[ROW(weight, id)];
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
 
+<a id="calendar-window-range"></a>
+### 按日期算最近七天的销量
+
+每笔订单都可以显示当天和前六天的总销量。按日期划分范围，所以缺少订单的日期不用补数据，同一天的订单也不会因为编号不同而被分开。
+
+```sql
+SELECT id, sale_day,
+       sum(quantity) OVER (ORDER BY sale_day RANGE BETWEEN
+         INTERVAL '6 days' PRECEDING AND CURRENT ROW) AS recent_quantity
+FROM sales
+ORDER BY sale_day, id;
+```
+
+`DATE` 和不带时区的 `TIMESTAMP` 可用月份、天和更小的时间单位。按 `TIME` 排序时，范围只比较时钟部分，不会绕过午夜。不带时区的时间点和日历日期并不等同于跨时区的天数计算。[验证范围](test-report.md#temporal-window-range-20261211)
+
 <a id="nearby-window-rows"></a>
 ### 统计附近有多少条记录
 

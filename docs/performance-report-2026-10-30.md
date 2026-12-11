@@ -4,6 +4,29 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="temporal-window-range-cost-20261211"></a>
+## 2026-12-11 · 按日期划分窗口的耗时
+
+PostgreSQL 和 DuckDB 都允许窗口范围使用日期距离。PostgreSQL 的日期、时间戳和普通时钟使用各自的边界比较。SQLite 的 `RANGE` 对非数值排序值只按值相等处理，不提供同样的日历区间语义。新版直接接受时间间隔，用真实日历月和微秒构造边界，再在已有的排序结果里查找，而不把月份简化为固定天数。[PostgreSQL 窗口说明](https://www.postgresql.org/docs/18/sql-expressions.html#SYNTAX-WINDOW-FUNCTIONS) · [PostgreSQL 时间范围比较](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/timestamp.c#L3670-L3706) · [SQLite 窗口范围](https://www.sqlite.org/windowfunctions.html#frame_type) · [DuckDB 窗口范围](https://duckdb.org/docs/stable/sql/functions/window_functions#framing)
+
+旧版不能执行原生日期范围，因此用相同结果的整数天数写法做对照。新旧程序均由 GCC 13.3、C++17、`-O0` 构建，客户端和查询固定在同一个 CPU。表 `temporal_range_cost(id int,d date)` 有 1,024 行，按 `id=(j*53)%1024` 打乱输入，日期为 2024-01-01 加 `id/4` 的整数天数，每 128 行一条 `INSERT ... VALUES`。工作额度是 `16MB`。每项预热两次，交替执行顺序计七次，从发送查询到收到就绪消息。每次校验行值及次序、列类型和命令标签。
+
+```sql
+SELECT id,count(*) OVER (ORDER BY (d - DATE '2000-01-01') RANGE BETWEEN
+  7 PRECEDING AND CURRENT ROW) AS n FROM temporal_range_cost ORDER BY id;
+SELECT id,count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL '7 days' PRECEDING
+  AND CURRENT ROW) AS n FROM temporal_range_cost ORDER BY id;
+SELECT id,row_number() OVER (ORDER BY id) AS n FROM temporal_range_cost ORDER BY id;
+```
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 先把日期换算成整数天数 | 1,034.03 ms | 951.18 ms |
+| 直接按日期划窗口 | 不支持 | 593.62 ms |
+| 只算行号的对照 | 165.16 ms | 174.90 ms |
+
+这组数据上，直接按日期写的新版查询比旧版整数换算的写法少用约 43% 的时间。这里比较的是结果一致的两种写法，不是两版对同一条原生 SQL 的速度比。新旧整数写法和行号对照也有波动，不能把这组结果推广到其他数据或生产构建。原始计时留在本地构建目录。[正确性验证](test-report.md#temporal-window-range-20261211)
+
 <a id="window-indexed-frames-cost-20261211"></a>
 ## 2026-12-11 · 少扫窗口里的行
 
