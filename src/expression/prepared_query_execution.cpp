@@ -7,6 +7,7 @@
 #include "common/DbError.h"
 #include "expression/ArrayDatumInput.h"
 #include "expression/LogarithmFunctions.h"
+#include "expression/DegreeTrigonometry.h"
 #include "expression/CompoundValueOps.h"
 #include "expression/RecordFieldUpdate.h"
 #include "expression/NamedRecordInput.h"
@@ -578,11 +579,11 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
             ?roles->immutableBuiltin(call):std::string{};
         if(!builtin.empty()) {
             FunctionCallExpr operation;operation.funcName=builtin;operation.schema="pg_catalog";
-            // Unary logarithms use the same type for input and result. The
-            // two-argument LOG has only the NUMERIC overload. Preserve that
-            // selected overload when replaying evaluated constant arguments.
+            // These math overloads share the input and result type, except
+            // FACTORIAL, which takes BIGINT and returns NUMERIC.
             const auto target=builtin=="factorial" ? std::string{"bigint"} :
-                (builtin=="abs" || builtin=="gcd" || builtin=="lcm" || isLogarithmScalarName(builtin))
+                (builtin=="abs" || builtin=="gcd" || builtin=="lcm" ||
+                 isLogarithmScalarName(builtin) || isDegreeTrigScalarName(builtin))
                     ?roles->resultType(call):std::string{};
             for(size_t i=0;i<constants.size();++i) {
                 auto value=constants[i];
@@ -1688,14 +1689,16 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
             CatalogManager::QualifiedName name;
             if(!CatalogManager::parseQualifiedName(call->funcName,name,true))return {};
             const bool logarithm = isLogarithmScalarName(name.name);
-            if((!logarithm && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
+            const bool degreeTrig = isDegreeTrigScalarName(name.name);
+            if((!logarithm && !degreeTrig && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
                (logarithm && call->args.size()!=1 && !(name.name=="log" && call->args.size()==2)) ||
+               (degreeTrig && call->args.size()!=(name.name=="atan2d" ? 2u : 1u)) ||
                ((name.name=="gcd" || name.name=="lcm") && call->args.size()!=2) ||
                ((name.name=="abs" || name.name=="factorial") && call->args.size()!=1) ||
                (name.name=="array_position" && call->args.size()!=2 && call->args.size()!=3) ||
                (name.name=="array_positions" && call->args.size()!=2) ||
                !call->namedArgs.empty() || call->hasOver || call->filter ||
-               call->distinct || !call->orderBy.empty() || (logarithm && !call->aggregateOrderKeys.empty()) ||
+               call->distinct || !call->orderBy.empty() || ((logarithm || degreeTrig) && !call->aggregateOrderKeys.empty()) ||
                !evaluator_.hasScalarFunction(call,engine_))return {};
             FunctionCallExpr builtin;builtin.funcName=name.name;builtin.schema="pg_catalog";
             for(const auto& argument:call->args) {
@@ -1703,12 +1706,12 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
                 declaration->declaredType=ExprHelper::inferParsedInputType(argument.get(),{},database_,engine_);
                 declaration->origin=ParameterOrigin::MetadataPlaceholder;builtin.args.push_back(std::move(declaration));
             }
-            if((logarithm || name.name=="array_position" || name.name=="array_positions" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial") &&
+            if((logarithm || degreeTrig || name.name=="array_position" || name.name=="array_positions" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial") &&
                evaluator_.scalarFunctionIdentity(call,engine_).rfind("builtin",0)!=0)return {};
-            if(logarithm) {
+            if(logarithm || degreeTrig) {
                 const auto type=ExprHelper::canonicalResultTypeName(
                     ExprHelper::inferParsedResultType(call,{},database_,engine_));
-                if((type!="numeric" && type!="double precision") ||
+                if((type!="double precision" && (!logarithm || type!="numeric")) ||
                    evaluator_.scalarFunctionVolatility(call,engine_)!='i')return {};
             }
             if(name.name=="gcd" || name.name=="lcm") {

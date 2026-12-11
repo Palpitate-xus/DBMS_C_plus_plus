@@ -2950,6 +2950,17 @@ GROUP BY p.category;
 
 实际计划中的 `integerDistinctSort` 显示是否使用 `external merge`（临时文件归并）。`integerDistinctSpoolRows` 统计交给这道排序处理的记录，可能包含重复值，并不是最终不同值的个数。其他类型、仍需保留输入顺序的汇总函数和其他执行路径不一定有同样的内存限制。[测试结果](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
 
+<a id="degree-trigonometry"></a>
+### 直接用角度算三角函数
+
+`sind`、`cosd`、`tand` 和 `cotd` 的输入是角度。`asind`、`acosd`、`atand` 和 `atan2d(y, x)` 返回角度。普通的 `sin`、`cos` 等函数仍用弧度。
+
+```sql
+SELECT sind(30), cosd(90), tand(45), atan2d(1, -1);
+```
+
+这条查询返回 0.5、0、1、135。结果是双精度浮点数，非特殊角度仍是近似值。反正弦和反余弦的输入在 -1 到 1 之外会报错。任一参数是 `NULL` 时，结果是 `NULL`。[测试结果](test-report.md#degree-trigonometry-20261211)
+
 <a id="constant-logarithms"></a>
 ### 对固定数字求对数
 

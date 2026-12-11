@@ -4,6 +4,29 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="degree-trigonometry-cost-20261211"></a>
+## 2026-12-11 · 直接按角度算正弦的耗时
+
+PostgreSQL 提供直接使用角度的三角函数，使常用角度得到精确值。SQLite 和 DuckDB 的数学函数文档则列了单独的角度换算。这里用两种 SQL 写法比较，不把换算写法当成任意角度的等价替代。比如 `cosd(90)` 返回 0，`cos(radians(90))` 可能返回一个非常小但不为 0 的数。[PostgreSQL 数学函数](https://www.postgresql.org/docs/18/functions-math.html) · [SQLite 数学函数](https://sqlite.org/lang_mathfunc.html) · [DuckDB 数学函数](https://duckdb.org/docs/stable/sql/functions/numeric)
+
+测试表 `trig_cost(id int NOT NULL,x double precision NOT NULL)` 有 192 行。按 `id=(53*k)%192` 打乱写入，`k` 从 0 到 191，每批 32 行。`id%4` 分别对应角度 0、90、-90、10。两版都用 GCC 13.3、C++17、`-O0`。客户端与服务端在同一 CPU 上，各预热两轮，用轮换和反转顺序测九轮，每次核对 192 个结果的值、类型、行序及命令标签。旧版为 `9ca40f9e`。
+
+```sql
+SELECT sin(radians(x)) AS v FROM trig_cost ORDER BY id;
+SELECT sin(radians(90)) AS v FROM trig_cost ORDER BY id;
+SELECT sind(x) AS v FROM trig_cost ORDER BY id;
+SELECT sind(90) AS v FROM trig_cost ORDER BY id;
+```
+
+| 写法 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 逐行换单位再算 | 552.20 ms | 558.66 ms |
+| 逐行直接按角度算 | 不支持 | 114.27 ms |
+| 固定角度先写单位换算 | 1923.49 ms | 1796.32 ms |
+| 固定角度直接算 | 不支持 | 48.51 ms |
+
+在同一个新版中，使用列值和固定角度的两组对照分别少用约 80% 和 97% 的时间。直接写角度少了一层函数调用，固定值还可在执行前算一次。这组计时包含查询准备、排序和返回 192 行，不能用来推断数学函数本身快了多少，也不代表其他查询有同样提升。
+
 <a id="numeric-log-planning-cost-20261211"></a>
 ## 2026-12-11 · 固定数字的对数只计算一次
 

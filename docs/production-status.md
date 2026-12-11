@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 三角函数可以直接使用角度
+
+可在查询、默认值和生成列中使用八个按角度计算的三角函数。先把超大角度缩到一圈内再计算，避免换算弧度时丢失决定结果的低位。对能确定的固定参数，普通查询只算一次。不改弧度函数或存储格式。[用法](MANUAL.md#degree-trigonometry) · [验证](test-report.md#degree-trigonometry-20261211) · [耗时](performance-report-2026-10-30.md#degree-trigonometry-cost-20261211)
+
 ## 2026-12-11 · 固定对数在读表前计算
 
 受支持的内置 `ln`、`log` 和 `log10` 经过名称及重载解析后，只折叠结构上确定的固定参数。普通查询可复用计算结果，逐行错误仍按执行顺序返回。已有数值精度限制、计算算法、存储格式以及保留计划和游标的生命周期都不变。[用法](MANUAL.md#constant-logarithms) · [验证](test-report.md#numeric-log-planning-20261211) · [耗时](performance-report-2026-10-30.md#numeric-log-planning-cost-20261211)

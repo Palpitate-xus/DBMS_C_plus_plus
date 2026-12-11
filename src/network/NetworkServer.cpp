@@ -23,6 +23,7 @@
 #include "common/Utf8.h"
 #include "expression/BitwiseOperator.h"
 #include "expression/LogarithmFunctions.h"
+#include "expression/DegreeTrigonometry.h"
 #include "expression/NumericScaleFunctions.h"
 #include "commands/DmlExecutor.h"
 #include "commands/ViewWriteShape.h"
@@ -3474,13 +3475,13 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             const bool typedArrayCall = parsedName &&
                 (SQLParser::toLower(name.name) == "array_fill" || SQLParser::toLower(name.name) == "array_sort");
             const auto folded = SQLParser::toLower(name.name);
-            const bool logarithmCall = parsedName && isLogarithmScalarName(folded);
+            const bool plannedMathCall = parsedName && (isLogarithmScalarName(folded) || isDegreeTrigScalarName(folded));
             const bool scaleCall=parsedName && (folded=="starts_with" || folded=="ascii" || folded=="chr" || isNumericScaleScalarName(folded) || folded=="gcd" || folded=="lcm" || folded=="factorial");
             // These finite declared calls need whole-query transformation: FILTER's
             // names and boolean type precede the non-aggregate diagnostic.
             // Do not send it through the legacy name-only signature probe.
             if((call->hasOver || call->setReturning || call->distinct || call->filter ||
-                !call->orderBy.empty()) && !scaleCall && !settingCall && !typedArrayCall && !textCall && !logarithmCall)return false;
+                !call->orderBy.empty()) && !scaleCall && !settingCall && !typedArrayCall && !textCall && !plannedMathCall)return false;
             if(parsedName && (name.schema.empty() || name.schema=="pg_catalog")) {
                 // These are the established frontend aggregate/window/SRF
                 // roles, not a second overload or function-validity resolver.
@@ -3504,7 +3505,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                 if (settingCall || typedArrayCall) candidate = true;
                 if (typedArrayCall) tableDescriptor = true;
                 if (textCall) boundProjectionSeen = candidate = tableDescriptor = true;
-                if(scaleCall || logarithmCall || (parsedName && folded=="strpos"))candidate=true;
+                if(scaleCall || plannedMathCall || (parsedName && folded=="strpos"))candidate=true;
                 // Parse/Describe may bind a genuine quoted SQL callee even
                 // when no stored name exists. Do not apply this new entry to
                 // the source-free wire-parameter inference caller: it has no
@@ -3890,7 +3891,8 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
     CatalogManager::QualifiedName functionName;
     const bool parsedName = CatalogManager::parseQualifiedName(call->funcName, functionName, true);
     const bool namedSort = parsedName && functionName.name == "array_sort";
-    const bool logarithm = parsedName && isLogarithmScalarName(functionName.name);
+    const bool plannedMath = parsedName &&
+        (isLogarithmScalarName(functionName.name) || isDegreeTrigScalarName(functionName.name));
     if ((!namedSort && !call->namedArgs.empty()) || (call->args.empty() && call->namedArgs.empty())) return;
     const auto belowCasts = [](const Expr* value) -> const Expr* {
         for (;;) {
@@ -3902,8 +3904,8 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
     };
     const bool allowsLiteralInputs = parsedName &&
         (isSessionSettingFunction(functionName.name) || functionName.name == "array_fill" ||
-         namedSort || logarithm);
-    if (logarithm) {
+         namedSort || plannedMath);
+    if (plannedMath) {
         bool hasParameter = false;
         for (const auto& argument : call->args) {
             const auto* input = belowCasts(argument.get());
@@ -3936,7 +3938,7 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
     for(const auto& argument:boundCall->args) {
         const auto* cast=dynamic_cast<const CastExpr*>(argument.get());
         const auto* parameter=dynamic_cast<const ParameterExpr*>(
-            logarithm ? belowCasts(argument.get()) : cast?cast->operand.get():argument.get());
+            plannedMath ? belowCasts(argument.get()) : cast?cast->operand.get():argument.get());
         if (!parameter) {
             if (allowsLiteralInputs) continue;
             throw DbError("XX000", "scalar parameter lost its source");
@@ -3953,9 +3955,9 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
         const auto position=std::stoul(spelling.substr(1));
         if(!position || position>parameterOids.size())throw DbError("42P02","invalid scalar parameter");
         if(parameterOids[position-1])continue; // explicitly supplied OIDs own their inputs
-        // A logarithm overload can insert a widening cast around an explicit
+        // A math overload can insert a widening cast around an explicit
         // cast. The wire parameter must use the inner, analyzed declaration.
-        const auto type=logarithm && !parameter->declaredType.empty() &&
+        const auto type=plannedMath && !parameter->declaredType.empty() &&
             ExprHelper::canonicalResultTypeName(parameter->declaredType)!="unknown"
             ? parameter->declaredType : cast?cast->typeName:parameter->declaredType;
         if(type.empty() || ExprHelper::canonicalResultTypeName(type)=="unknown")return;
@@ -5949,6 +5951,7 @@ std::string whereUnknownFunctionError(const std::string& sql,
         "age", "justify_days", "justify_hours", "now", "current_date",
         "current_time", "current_timestamp", "random", "mod", "cbrt",
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "cot",
+        "sind", "cosd", "tand", "asind", "acosd", "atand", "atan2d", "cotd",
         "degrees", "radians", "pi", "sinh", "cosh", "tanh",
         "asinh", "acosh", "atanh", "div", "count", "sum", "avg",
         "min", "max", "string_agg", "array_agg", "bool_and", "bool_or",

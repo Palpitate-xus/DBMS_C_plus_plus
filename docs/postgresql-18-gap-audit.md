@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 新增直接使用角度的三角函数
+
+补齐八个角度制函数的 SQL 调用和双精度浮点结果。核对普通及预编译查询、空表的报错、同名函数、事务回退和强制重启。常用角度有精确值，未要求一般角度跨平台逐位一致。这里只关闭这八个函数本身的缺口，`FUNC-01`、`OPT-03` 和 `PROTO-04` 仍为部分实现；不改变保留计划和游标的生命周期。[验证](test-report.md#degree-trigonometry-20261211) · [耗时](performance-report-2026-10-30.md#degree-trigonometry-cost-20261211)
+
 ## 2026-12-11 · 对数常量由查询规划处理
 
 内置 `ln`、`log` 和 `log10` 的固定参数可以在执行前计算。保留空值、精确小数和浮点重载，逐行计算仍返回实际执行到错误前的结果。`OPT-03` 和 `SQL-11` 保持部分实现。没有接入任意不可变函数，也没有统一扩展协议 Bind 和 Execute 的规划阶段。[验证](test-report.md#numeric-log-planning-20261211) · [耗时](performance-report-2026-10-30.md#numeric-log-planning-cost-20261211)

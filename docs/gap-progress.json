@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Add all eight degree-based trigonometric functions",
+      "gap_ids": ["FUNC-01", "OPT-03", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/expression/ExprEvaluator.cpp", "src/expression/prepared_query_execution.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/degree_trigonometry_protocol_e2e_test.py", "tests/float8_scalar_signature_protocol_e2e_test.py", "tests/trigonometric_subnormal_protocol_e2e_test.py"],
+      "verification": [
+        "Register all eight double precision functions, reduce large inputs in degrees and preserve exact common values, special values, normal overload resolution and builtin-only constant planning.",
+        "Pass 175 local and 176 PostgreSQL 18.6 controls, including real binary values and local forced recovery. In the related group 20 of 21 entrypoints pass. The existing float8 wire fixture reports the same 108 row-description differences in both revisions.",
+        "In a 192-result same-version comparison, row-dependent native SIND measured 114.27 ms versus 558.66 ms for the radian expression. With a fixed angle the corresponding medians were 48.51 and 1796.32 ms."
+      ]
+    },
+    {
       "issue": "2026-12-11 Fold reachable builtin logarithms with constant inputs before simple query output",
       "gap_ids": ["OPT-03", "SQL-11", "FUNC-01"],
       "status": "partial",
@@ -301,35 +313,38 @@
     },
     {
       "issue": "2026-12-11 Delegate TRUNCATE and read only storage foreign-key definitions when planning",
-      "gap_ids": ["SEC-06", "SEC-07", "CAT-12", "CONS-02"],
+      "gap_ids": ["CAT-12", "CONS-02"],
       "status": "partial",
       "evidence": ["src/commands/DdlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
       "tests": ["tests/truncate_privilege_protocol_e2e_test.py", "tests/truncate_command_tag_protocol_e2e_test.py"],
       "verification": [
         "Apply distinct table permissions to explicit and foreign-key cascade targets, ordinary inheritance rules to implicit descendants, and owner checks to sequences before a restart.",
-        "Read actual foreign-key definitions under the database metadata fence without loading unrelated logical columns. Preserve rollback and startup recovery, and reject unreadable definitions before truncation."
+        "Read actual foreign-key definitions under the database metadata fence without loading unrelated logical columns. Preserve rollback and startup recovery, and reject unreadable definitions before truncation.",
+        "Historical permission evidence does not resume deferred SEC-06 or SEC-07."
       ]
     },
     {
       "issue": "2026-12-11 Select one table grantor and report partly available privileges",
-      "gap_ids": ["SEC-06", "PROTO-08"],
+      "gap_ids": ["PROTO-08"],
       "status": "partial",
       "evidence": ["src/catalog/catalog.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
       "tests": ["tests/table_grant_authority_protocol_e2e_test.py", "tests/table_privilege_list_protocol_e2e_test.py"],
       "verification": [
         "Select one eligible role per table from a breadth-first inherited-role snapshot. Apply only that role's mask and report 01007 or 01006. Retain 42501 when the actor lacks table access.",
-        "Verify stored provenance through actual delegated revocation, role changes, protocol notices and crash rollback. Per-column revoke warnings and multiple independent grantors remain separate."
+        "Verify stored provenance through actual delegated revocation, role changes, protocol notices and crash rollback. Per-column revoke warnings and multiple independent grantors remain separate.",
+        "Historical permission evidence does not resume deferred SEC-06."
       ]
     },
     {
       "issue": "2026-12-11 Apply ordinary table privilege lists as one recoverable change",
-      "gap_ids": ["SEC-06", "TXN-05"],
+      "gap_ids": ["TXN-05"],
       "status": "partial",
       "evidence": ["src/main.cpp", "src/commands/TableManage.cpp", "src/commands/DmlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
       "tests": ["tests/table_privilege_list_protocol_e2e_test.py", "tests/qualified_table_grant_protocol_e2e_test.py"],
       "verification": [
         "Resolve ordinary table privilege, target and role lists before editing permission files. Verify actual reads, writes, grant option, restricted and cascading revocation, savepoint rollback and startup recovery.",
-        "Coalesce writes without changing the permission file format. Mixed scopes and multiple independent grantors remain beyond the supported subset."
+        "Coalesce writes without changing the permission file format. Mixed scopes and multiple independent grantors remain beyond the supported subset.",
+        "Historical permission evidence does not resume deferred SEC-06."
       ]
     },
     {

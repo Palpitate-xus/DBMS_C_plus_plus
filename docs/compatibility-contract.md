@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 支持八个使用角度的三角函数
+
+`sind`、`cosd`、`tand`、`cotd`、`asind`、`acosd`、`atand` 和 `atan2d` 接受 `double precision`，结果仍为同类型。支持普通隐式数值转换，不把显式声明的 `text` 当成数字。校对了常用角度的精确值、无穷、`NaN`、正负零、空值和越界错误。其他角度的末位可能随数学库而异，不承诺浮点结果逐位一致。[用法](MANUAL.md#degree-trigonometry) · [对照](test-report.md#degree-trigonometry-20261211)
+
 ## 2026-12-11 · 常量对数先计算，逐行错误仍由执行处理
 
 普通查询中可以在规划阶段折叠受支持的内置 `ln`、`log` 和 `log10`，保持实际选中的 `numeric` 或 `double precision` 重载。无效的固定输入在普通查询返回列描述之前报错，不能用空表或 `LIMIT 0` 隐藏。已确定不会执行的 `CASE` 和 `COALESCE` 分支仍跳过，列和用户函数不当成固定值执行。扩展协议的 Parse/Describe 不执行这一步，也不承诺错误在 Bind 和 Execute 间的阶段与 PostgreSQL 完全一致。[对照](test-report.md#numeric-log-planning-20261211)

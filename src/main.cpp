@@ -23,6 +23,7 @@
 #include "catalog/PgDefaultCatalog.h"
 #include "expression/ArrayDatumInput.h"
 #include "expression/LogarithmFunctions.h"
+#include "expression/DegreeTrigonometry.h"
 #include "expression/NumericScaleFunctions.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRegtypeValue.h"
@@ -5538,7 +5539,7 @@ static bool handleCopy(const string& sql, Session& s) {
     return true;
 }
 
-enum class ValueBindingSite { Any, ConstantScalar, Window, Bitwise, Logarithm };
+enum class ValueBindingSite { Any, ConstantScalar, Window, Bitwise, PlannedMath };
 static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite site = ValueBindingSite::Any);
 
 static bool hasDirectPreparedRowCount(const dbms::Stmt* root) {
@@ -6843,7 +6844,7 @@ static bool isFixedFloat8ScalarName(const string& name) {
     static const set<string> names={
         "sin","cos","tan","asin","acos","atan","sinh","cosh","tanh",
         "asinh","acosh","atanh","degrees","radians","cot","cbrt","atan2","pi"};
-    return names.count(name)!=0;
+    return dbms::isDegreeTrigScalarName(name) || names.count(name)!=0;
 }
 
 static bool isStringLengthScalarName(const string& name) {
@@ -6853,7 +6854,7 @@ static bool isStringLengthScalarName(const string& name) {
 
 static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite site) {
     const bool constantScalarOnly = site == ValueBindingSite::ConstantScalar;
-    const bool logarithmOnly = site == ValueBindingSite::Logarithm;
+    const bool plannedMathOnly = site == ValueBindingSite::PlannedMath;
     const bool windowOnly = site == ValueBindingSite::Window;
     const bool masksOnly = site == ValueBindingSite::Bitwise;
     const bool includeMasks = site == ValueBindingSite::Any || masksOnly;
@@ -6866,23 +6867,23 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite 
     expression=[&](const dbms::Expr* value)->bool {
         if(!value)return false;
         if(const auto* literal=dynamic_cast<const dbms::LiteralExpr*>(value);
-                literal && !logarithmOnly && !masksOnly && !windowOnly && !constantScalarOnly && literal->typeName.empty() && toLower(literal->value)=="default")
+                literal && !plannedMathOnly && !masksOnly && !windowOnly && !constantScalarOnly && literal->typeName.empty() && toLower(literal->value)=="default")
             return true;
         if(value->preparedSubquery && statement(value->preparedSubquery.get()))return true;
         if(const auto* call=dynamic_cast<const dbms::FunctionCallExpr*>(value)) {
-            if(!logarithmOnly && !masksOnly && call->hasOver && !constantScalarOnly)return true;
+            if(!plannedMathOnly && !masksOnly && call->hasOver && !constantScalarOnly)return true;
             dbms::CatalogManager::QualifiedName routine;
             if (includeMasks && dbms::bitwise::aggregateOperator(call->funcName)) return true;
-            if(logarithmOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
-               dbms::isLogarithmScalarName(toLower(routine.name)))return true;
-            if(!logarithmOnly && !masksOnly && !windowOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
+            if(plannedMathOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
+               (dbms::isLogarithmScalarName(toLower(routine.name)) || dbms::isDegreeTrigScalarName(toLower(routine.name))))return true;
+            if(!plannedMathOnly && !masksOnly && !windowOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
                (routine.name=="abs" || (toLower(routine.name)=="starts_with" || toLower(routine.name)=="ascii" || toLower(routine.name)=="chr" || dbms::isNumericScaleScalarName(toLower(routine.name)) || toLower(routine.name)=="gcd" || toLower(routine.name)=="lcm" || toLower(routine.name)=="factorial") || routine.name=="array_position" || routine.name=="array_positions" || (!constantScalarOnly &&
                 (declaredScalars.count(routine.name) || toLower(routine.name)=="strpos" || isFixedFloat8ScalarName(routine.name) ||
                  isStringLengthScalarName(routine.name)))))
                 return true; // Validate real overloads even if no row/branch will execute.
             for(const auto& argument:call->args)if(expression(argument.get()))return true;
             for(const auto& argument:call->namedArgs)if(expression(argument.value.get()))return true;
-            if(logarithmOnly)
+            if(plannedMathOnly)
                 for(const auto& key:call->aggregateOrderKeys)if(expression(key.expr.get()))return true;
             for(const auto& key:call->over.partitionBy)if(expression(key.get()))return true;
             for(const auto& key:call->over.orderBy)if(expression(key.first.get()))return true;
@@ -6927,7 +6928,7 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite 
             for(const auto& cell:row)if(expression(cell.get()))return true;
         return expression(select->whereClause.get()) || expression(select->having.get()) ||
             source(select->fromClause.get()) || statement(select->setOpLhs.get()) || statement(select->setOpRhs.get()) ||
-            ((windowOnly || includeMasks || logarithmOnly) && (expression(select->limitExpr.get()) || expression(select->offsetExpr.get())));
+            ((windowOnly || includeMasks || plannedMathOnly) && (expression(select->limitExpr.get()) || expression(select->offsetExpr.get())));
     };
     return statement(root);
 }
@@ -29624,18 +29625,18 @@ static bool executeInternal(const string& rawSql, Session& s,
         // DEFAULT as an ordinary string. Preserve the original source and
         // declaration priority; quoted/qualified columns are not DEFAULT.
         {
-            const bool hasLogarithm = requiresParsedValueBinding(selectSyntax.stmt.get(), ValueBindingSite::Logarithm);
-            if(hasLogarithm || requiresParsedValueBinding(selectSyntax.stmt.get()) ||
+            const bool hasPlannedMath = requiresParsedValueBinding(selectSyntax.stmt.get(), ValueBindingSite::PlannedMath);
+            if(hasPlannedMath || requiresParsedValueBinding(selectSyntax.stmt.get()) ||
                requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::Window)) {
                 auto query=make_shared<dbms::PreparedQuery>(prepareRuntimeValueDeclaration(s, effectiveRawSql));
                 validateWindowQueryPlacements(query->ast.get());
-                if(hasLogarithm && supportsPreparedViewRead(*query)) {
+                if(hasPlannedMath && supportsPreparedViewRead(*query)) {
                     // Use the same plan for the constant check and execution.
                     // A reached per-row error still belongs to the receiver.
                     executePreparedReadReceiver(s,query);
                     return false;
                 }
-                if(hasLogarithm || requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::ConstantScalar)) {
+                if(hasPlannedMath || requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::ConstantScalar)) {
                     // Some legacy CAST/text receivers can return an empty
                     // source without opening a native plan. Run the same pure
                     // constant planner first; never execute a source/provider

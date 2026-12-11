@@ -129,6 +129,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/float_overload_default_restart_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/angle_conversion_range_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/trigonometric_subnormal_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/degree_trigonometry_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/floating_value_subnormal_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/floating_integer_cast_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/real_widening_protocol_e2e_test.py)

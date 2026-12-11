@@ -1,4 +1,5 @@
 #include "expression/BitwiseOperator.h"
+#include "expression/DegreeTrigonometry.h"
 #include "expression/NumericScaleFunctions.h"
 #include "ExprEvaluator.h"
 #include "executor/TemporalWindowRange.h"
@@ -232,7 +233,7 @@ static bool isFixedFloat8ScalarName(const std::string& name) {
     static const std::set<std::string> names={
         "sin","cos","tan","asin","acos","atan","sinh","cosh","tanh",
         "asinh","acosh","atanh","degrees","radians","cot","cbrt","atan2","pi"};
-    return names.count(name)!=0;
+    return isDegreeTrigScalarName(name) || names.count(name)!=0;
 }
 
 static bool isCoreOverloadedScalarName(const std::string& name) {
@@ -8228,7 +8229,7 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="width_bucket"){ static const auto* const value = new const std::vector<ScalarSignature>{
         {{"numeric","numeric","numeric","integer"},"integer"},
         {{"double precision","double precision","double precision","integer"},"integer"}}; return *value; }
-    if(name=="atan2"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision","double precision"},"double precision"}}; return *value; }
+    if(name=="atan2" || name=="atan2d"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision","double precision"},"double precision"}}; return *value; }
     if(name=="pi"){ static const auto* const value = new const std::vector<ScalarSignature>{{{},"double precision"}}; return *value; }
     if(isFixedFloat8ScalarName(name)){ static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision"},"double precision"}}; return *value; }
     { static const auto* const value = new const std::vector<ScalarSignature>{}; return *value; }
@@ -13631,6 +13632,81 @@ void ExprEvaluator::registerStatelessBuiltins() {
         return ExprValue("double precision",
                          float8Text(std::atan2(parseDoubleCastValue(a[0]), parseDoubleCastValue(a[1]))), false);
     };
+    // Reduce in degrees before converting to radians. Converting a huge angle
+    // first loses the low bits that decide its quadrant. Handle common exact
+    // values directly instead of trying to round a result near an axis.
+    constexpr double radiansInDegree = 0.0174532925199432957692;
+    constexpr double quarterPi = 0.78539816339744830962;
+    const auto sineOfAcuteDegree = [radiansInDegree](double x) {
+        if (x == 0.0) return x; // Preserve the sign of a zero input.
+        if (x == 30.0) return 0.5;
+        if (x == 90.0) return 1.0;
+        return x <= 45.0 ? std::sin(x * radiansInDegree)
+                         : std::cos((90.0 - x) * radiansInDegree);
+    };
+    const auto forwardDegree = [radiansInDegree, sineOfAcuteDegree](double x, std::string_view op) {
+        if (std::isnan(x)) return x;
+        if (!std::isfinite(x)) throw DbError("22003", "input is out of range");
+        const double reduced = std::abs(x) < 360.0 ? x : std::fmod(x, 360.0);
+        double angle = std::abs(reduced);
+        bool negativeSine = reduced < 0.0;
+        if (angle > 180.0) {
+            angle = 360.0 - angle;
+            negativeSine = !negativeSine;
+        }
+        const bool negativeCosine = angle > 90.0;
+        if (negativeCosine) angle = 180.0 - angle;
+        if (op == "sind") {
+            const double sine = sineOfAcuteDegree(reduced == 0.0 ? reduced : angle);
+            return negativeSine ? -sine : sine;
+        }
+        if (op == "cosd") {
+            const double cosine = angle <= 45.0 ? std::cos(angle * radiansInDegree)
+                                               : sineOfAcuteDegree(90.0 - angle);
+            return negativeCosine ? -cosine : cosine;
+        }
+        const bool cotangent = op == "cotd";
+        const bool negative = negativeSine != negativeCosine;
+        double magnitude;
+        if (angle == 45.0) {
+            magnitude = 1.0;
+        } else {
+            // tan at the complement avoids precision loss near the pole
+            // and keeps both TAN and COT to a single libm call.
+            const bool nearAxis = angle <= 45.0;
+            const double smallTangent = std::tan((nearAxis ? angle : 90.0 - angle) * radiansInDegree);
+            magnitude = nearAxis == cotangent ? 1.0 / smallTangent : smallTangent;
+        }
+        if (magnitude == 0.0) return 0.0;
+        return negative || (cotangent && reduced == 0.0 && std::signbit(reduced))
+            ? -magnitude : magnitude;
+    };
+    const auto inverseDegree = [quarterPi](double x, std::string_view op) {
+        if (op == "atand") return (std::atan(x) / quarterPi) * 45.0;
+        if (std::isnan(x)) return x;
+        if (std::abs(x) > 1.0) throw DbError("22003", "input is out of range");
+        if (op == "acosd") {
+            if (x == 0.5) return 60.0;
+            if (x == -0.5) return 120.0;
+            return (std::acos(x) / quarterPi) * 45.0;
+        }
+        if (std::abs(x) == 0.5) return std::copysign(30.0, x);
+        return (std::asin(x) / quarterPi) * 45.0;
+    };
+    for (const auto name : degreeTrigNames) {
+        functions_[std::string(name)] = [name, float8Text, forwardDegree, inverseDegree, quarterPi](
+            const std::vector<ExprValue>& a) {
+            if (a.empty() || a[0].isNull ||
+                (name == "atan2d" && (a.size() < 2 || a[1].isNull)))
+                return ExprValue("double precision", "", true);
+            const double x = parseDoubleCastValue(a[0]);
+            const double value = name == "atan2d"
+                ? (std::atan2(x, parseDoubleCastValue(a[1])) / quarterPi) * 45.0
+                : name.front() == 'a' ? inverseDegree(x, name) : forwardDegree(x, name);
+            return ExprValue("double precision", float8Text(value), false);
+        };
+        volatility_[std::string(name)] = 'i';
+    }
     // power(a, b): PG numeric-power semantics. Both args integral and the
     // result exact -> bare integer; otherwise 16 fractional digits (PG's
     // numeric exp/ln presentation, e.g. power(2.5,2) -> 6.2500000000000000).
