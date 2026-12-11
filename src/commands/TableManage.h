@@ -525,9 +525,9 @@ public:
         std::set<std::string> nullVars;
         bool hasOld = false;
         bool hasNew = false;
-        // Set only around the synchronous BEFORE INSERT call.
-        const TableSchema* insertTable = nullptr;
-        PlPgsqlTriggerResult* insertResult = nullptr;
+        // Set only around a synchronous BEFORE ROW call that consumes its result.
+        const TableSchema* beforeRowTable = nullptr;
+        PlPgsqlTriggerResult* beforeRowResult = nullptr;
         bool empty() const { return vars.empty() && transitionRows.empty() && namedTransitionRows.empty() && nullVars.empty(); }
     };
     bool callUDFWithCtx(const std::string& dbname, const std::string& funcname,
@@ -811,6 +811,7 @@ public:
         std::function<bool(int64_t, const SqlRow&)> matches;
         std::function<bool(int64_t, const SqlRow&, SqlRow&)> resolve;
         std::function<void(int64_t, const SqlRow&, const SqlRow&)> observed;
+        std::function<void(int64_t)> suppressedUpdate;
         // An actual typed assignment producer may retain already converted
         // array-domain values for this row alongside their physical text.
         std::function<bool(int64_t, const SqlRow&, SqlRow&, OwningSqlRow&)> resolveArrayDomains;

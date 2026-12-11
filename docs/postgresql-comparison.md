@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 更新前修改记录，更新后计算生成列
+
+PostgreSQL 把前一个触发器返回的行交给同一行的下一个触发器，最后再计算存储生成列。SQLite 的文档指出，写入前的触发器直接修改或删除该语句要访问的行会使后续行为不确定。DuckDB 的 `MERGE` 示例用 `WHEN` 和 `UPDATE SET` 表达筛选和取值规则。[PostgreSQL 触发顺序](https://www.postgresql.org/docs/18/trigger-definition.html) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into)
+
+本库让更新、合并更新和冲突转更新共享写入前结果的处理。生成列在触发器完成后计算，实际写入的记录才进入审计和返回结果。[验证](test-report.md#before-update-trigger-result-20261211)
+
 ## 2026-12-11 · 写入前的触发函数可修改或跳过一行
 
 PostgreSQL 执行同一行的写入前触发器时，将返回的行交给下一个触发器。返回空值时跳过剩余触发器和该行写入。SQLite 的 `RAISE(IGNORE)` 可放弃当前语句的剩余工作，已经执行的变更不回滚。DuckDB 的 `MERGE` 示例用 `USING` 准备来源数据，再按 `WHEN` 条件选择动作。[PostgreSQL 触发函数](https://www.postgresql.org/docs/18/plpgsql-trigger.html) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into)

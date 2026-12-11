@@ -4371,13 +4371,16 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 }
                 StorageEngine::SqlMutationCallbacks callbacks;
                 callbacks.insertConflictRow = lockedConflict;
+                bool skippedUpdate = false;
+                callbacks.suppressedUpdate = [&](int64_t) { skippedUpdate = true; };
                 const DBStatus updateStatus = g_engine.updateRows(
                     s.currentDB, resolvedTable, rowConflictUpdates, {},
                     &updatedRows, {}, targetMatcher, nullptr,
                     stmt.returning.empty() ? nullptr : &updateImages,
-                    lockedConflict ? &callbacks : nullptr, conflictVirtualRows.output(), true);
+                    &callbacks, conflictVirtualRows.output(), true);
                 if (updateStatus != DBStatus::OK)
                     throw DbError(sqlstateForDBStatus(updateStatus), "ON CONFLICT DO UPDATE failed");
+                if (skippedUpdate && updatedRows.empty()) continue;
                 if (updatedRows.size() != 1) {
                     std::cout << "ON CONFLICT DO UPDATE failed" << std::endl;
                     return true;
@@ -6119,7 +6122,7 @@ public:
                 continue;
             }
             if (trigger.forEachRow && trigger.timing == "before") {
-                if (trigger.event == "insert") events_.try_emplace(trigger.event);
+                if (trigger.event == "insert" || trigger.event == "update") events_.try_emplace(trigger.event);
                 else if (!descendants.empty())
                     throw DbError("0A000", "BEFORE ROW triggers on inherited MERGE targets are not supported");
                 continue;
@@ -7318,6 +7321,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         std::vector<StorageEngine::UpdateRowImage> images;
         CapturedVirtualRows generated(table, returning);
         size_t count = 0;
+        size_t suppressed = 0;
+        if (triggerUpdate) callbacks.suppressedUpdate = [&](int64_t) { ++suppressed; };
         const auto status = g_engine.updateRows(s.currentDB, table.tablename, {}, {}, nullptr, resolver,
             updateMatcher, &count, returning ? &images : nullptr,
             physical.usedIndex || needsArrayDomainAssignments || callbacks.mergeLocks || triggerUpdate ? &callbacks : nullptr,
@@ -7325,8 +7330,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         callbacks.observed = {};
         callbacks.resolve = {};
         callbacks.resolveArrayDomains = {};
+        callbacks.suppressedUpdate = {};
         if (status != DBStatus::OK) return mutationFailure("UPDATE", status);
-        if (count != physical.expectedUpdates) rowChanged();
+        if (count + suppressed != physical.expectedUpdates) rowChanged();
         updated += count;
         for (size_t i = 0; i < images.size(); ++i) {
             auto& row = images[i];

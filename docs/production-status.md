@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 更新库存时可保留原值或补齐缺项
+
+普通表在更新前可按规则修改待写入的值，或跳过该条更新。合并更新不同仓库的记录时，各仓库可使用各自的规则。[用法](MANUAL.md#before-update-stock-rules) · [验证](test-report.md#before-update-trigger-result-20261211)
+
 ## 2026-12-11 · 写入库存前可以补齐数量或跳过编号
 
 普通表新增记录前，可以逐行修改待写入的值。选择跳过一行时，返回结果和写入数都只包含实际写入的记录。批量导入与合并插入也可使用该规则。[用法](MANUAL.md#before-insert-stock-rules) · [测试](test-report.md#before-insert-trigger-result-20261211)

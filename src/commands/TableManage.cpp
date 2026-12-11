@@ -8146,7 +8146,8 @@ struct RestoreMutationTriggerContext {
 
 static std::string renderRowTriggerAction(const StorageEngine::Trigger& trigger,
         const std::string& operation, std::string_view prefix,
-        const std::map<std::string, std::string>& values) {
+        const std::map<std::string, std::string>& values,
+        const std::map<std::string, std::string>* oldValues = nullptr) {
     std::string action = trigger.action;
     const auto replace = [&](const std::string& name, const std::string& value) {
         size_t pos = 0;
@@ -8156,12 +8157,30 @@ static std::string renderRowTriggerAction(const StorageEngine::Trigger& trigger,
         }
     };
     for (const auto& [name, value] : values) replace(std::string(prefix) + name, value);
+    if (oldValues) for (const auto& [name, value] : *oldValues) replace("OLD." + name, value);
     replace("tg_name", trigger.name);
     replace("tg_when", trigger.timing);
     replace("tg_level", trigger.forEachRow ? "ROW" : "STATEMENT");
     replace("tg_op", operation);
     replace("tg_relname", trigger.tableName);
     return action;
+}
+
+static bool fireBeforeWriteTrigger(const StorageEngine& engine, const TableSchema& table,
+        const StorageEngine::Trigger& trigger, const std::string& operation,
+        const std::map<std::string, std::string>& newValues, const std::set<std::string>& newNulls,
+        PlPgsqlTriggerResult& result, const std::map<std::string, std::string>* oldValues = nullptr,
+        const std::set<std::string>* oldNulls = nullptr) {
+    checkForQueryInterrupt();
+    RestoreMutationTriggerContext restore{engine, std::move(engine.getExecFunctionCtxMut())};
+    stageExecFunctionCtx(engine, trigger.name, trigger.timing, operation, trigger.tableName,
+                        true, &newValues, oldValues, &table);
+    auto& context = engine.getExecFunctionCtxMut();
+    context.beforeRowTable = &table;
+    context.beforeRowResult = &result;
+    for (const auto& name : newNulls) bindNullTriggerColumn(context, "new.", name);
+    if (oldNulls) for (const auto& name : *oldNulls) bindNullTriggerColumn(context, "old.", name);
+    return engine.executeTriggerAction(renderRowTriggerAction(trigger, operation, "NEW.", newValues, oldValues));
 }
 
 static QueryRowDescriptor describeTriggerTransition(const StorageEngine& engine,
@@ -36067,42 +36086,8 @@ DBStatus StorageEngine::insertInternal(
                 predicates->bind({}, &newRow);
                 if (!predicates->matches(trg.whenCondition, dbname, *this)) continue;
             }
-            std::string action = trg.action;
-            // Substitute NEW.column placeholders
-            for (const auto& [col, val] : actualValues) {
-                std::string placeholder = "NEW." + col;
-                size_t pos = 0;
-                while ((pos = action.find(placeholder, pos)) != std::string::npos) {
-                    action.replace(pos, placeholder.size(), val);
-                    pos += val.size();
-                }
-            }
-            // Substitute trigger diagnostic variables
-            {
-                auto replaceVar = [&](const std::string& var, const std::string& val) {
-                    size_t pos = 0;
-                    while ((pos = action.find(var, pos)) != std::string::npos) {
-                        action.replace(pos, var.size(), val);
-                        pos += val.size();
-                    }
-                };
-                replaceVar("tg_name", trg.name);
-                replaceVar("tg_when", trg.timing);
-                replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
-                replaceVar("tg_op", "INSERT");
-                replaceVar("tg_relname", trg.tableName);
-            }
-            // Execute the trigger action
-            RestoreMutationTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
-            stageExecFunctionCtx(*this, trg.name, trg.timing,
-                              "INSERT", trg.tableName,
-                              trg.forEachRow, &actualValues, nullptr, &tbl);
             PlPgsqlTriggerResult decision;
-            auto& ctx = getExecFunctionCtxMut();
-            ctx.insertTable = &tbl;
-            ctx.insertResult = &decision;
-            for (const auto& column : actualNullColumns) bindNullTriggerColumn(ctx, "new.", column);
-            if (triggerExecutor_(action)) {
+            if (fireBeforeWriteTrigger(*this, tbl, trg, "INSERT", actualValues, actualNullColumns, decision)) {
                 unlockTable();
                 return DBStatus::IO_ERROR;
             }
@@ -42392,7 +42377,7 @@ DBStatus StorageEngine::updateInternal(
                                      const std::set<std::string>& sourceNullColumns,
                                      std::map<size_t, std::string>& prepared,
                                      std::set<size_t>& preparedNullColumns,
-                                     bool allowGeneratedColumns) -> DBStatus {
+                                     bool finalValues) -> DBStatus {
         prepared.clear();
         preparedNullColumns.clear();
         for (const auto& kv : source) {
@@ -42402,13 +42387,15 @@ DBStatus StorageEngine::updateInternal(
                     found = true;
                     const Column& col = tbl.cols[i];
                     // GENERATED ALWAYS AS ... columns cannot be directly updated.
-                    if (!allowGeneratedColumns &&
+                    if (!finalValues &&
                         !col.generatedExpr.empty()) {
                         return DBStatus::INVALID_VALUE;
                     }
                     const bool isNullMarker =
                         sourceNullColumns.count(kv.first) != 0;
-                    if ((!col.isNull || domainRequired[i]) && isNullMarker) {
+                    // A domain's input conversion happens before row triggers.
+                    // A column constraint checks the image returned by them.
+                    if (isNullMarker && (domainRequired[i] || (finalValues && !col.isNull))) {
                         return DBStatus::NULL_NOT_ALLOWED;
                     }
                     if (isNullMarker) {
@@ -42955,6 +42942,13 @@ DBStatus StorageEngine::updateInternal(
     };
     auto beforeUpdateTriggers = filterTriggers(operationTriggers, tablename, "before", "update");
     auto afterUpdateTriggers = filterTriggers(operationTriggers, tablename, "after", "update");
+    std::sort(beforeUpdateTriggers.begin(), beforeUpdateTriggers.end(), byName);
+    const bool hasBeforeUpdateRows = std::any_of(beforeUpdateTriggers.begin(), beforeUpdateTriggers.end(),
+        [](const auto& trigger) { return trigger.forEachRow; });
+    std::optional<InheritedRowTriggerPredicates> beforeUpdatePredicates;
+    if (std::any_of(beforeUpdateTriggers.begin(), beforeUpdateTriggers.end(),
+            [](const auto& trigger) { return trigger.forEachRow && !trigger.whenCondition.empty(); }))
+        beforeUpdatePredicates.emplace(tbl);
     if (updateQueue) {
         const auto removeStatementTriggers = [](auto& triggers) {
             triggers.erase(std::remove_if(triggers.begin(), triggers.end(),
@@ -42962,7 +42956,6 @@ DBStatus StorageEngine::updateInternal(
         };
         removeStatementTriggers(beforeUpdateTriggers);
         removeStatementTriggers(afterUpdateTriggers);
-        std::sort(beforeUpdateTriggers.begin(), beforeUpdateTriggers.end(), byName);
         std::sort(afterUpdateTriggers.begin(), afterUpdateTriggers.end(), byName);
     }
     const bool captureTriggerRows = !updateQueue && std::any_of(
@@ -43017,6 +43010,13 @@ DBStatus StorageEngine::updateInternal(
     std::vector<std::pair<int64_t, std::vector<std::string>>> statementPrimaryKeys;
     std::vector<bool> uniqueScanNulls(tbl.len());
     std::vector<bool> oldVirtualNulls(tbl.len());
+    const auto updateTypeHints = buildTypeHints(tbl);
+    std::vector<size_t> storedGeneratedColumns;
+    for (size_t i = 0; i < tbl.len(); ++i) {
+        const auto& column = tbl.cols[i];
+        if (!column.generatedExpr.empty() && column.generatedKind != 'v') storedGeneratedColumns.push_back(i);
+    }
+    size_t writtenRows = 0;
     for (int64_t rid : matchIds) {
         std::string row;
         std::vector<bool> oldNullColumns;
@@ -43144,177 +43144,123 @@ DBStatus StorageEngine::updateInternal(
             assignedColumnIndices.insert(kv.first);
             if (assignsNull) assignedNullColumnIndices.insert(kv.first);
         }
-        // Compute type hints for generated column / check evaluation
-        auto updateTypeHints = buildTypeHints(tbl);
+        if (hasBeforeUpdateRows) {
+            std::set<std::string> oldTriggerNulls, newTriggerNulls;
+            for (size_t i = 0; i < tbl.len(); ++i) {
+                const auto& column = tbl.cols[i];
+                const bool wasNull = (i < oldNullColumns.size() && oldNullColumns[i]) || oldVirtualNulls[i];
+                if (wasNull) oldTriggerNulls.insert(column.dataName);
+                const bool isNull = assignedColumnIndices.count(i)
+                    ? assignedNullColumnIndices.count(i) != 0 : wasNull;
+                if (isNull || !column.generatedExpr.empty()) newTriggerNulls.insert(column.dataName);
+            }
+            const auto applyField = [&](size_t index, const std::optional<std::string>& value) {
+                const auto& column = tbl.cols[index];
+                if (!column.generatedExpr.empty()) return;
+                rowValues[column.dataName] = value.value_or("");
+                convertedDomains.erase(column.dataName);
+                assignedColumnIndices.insert(index);
+                if (value) {
+                    assignedNullColumnIndices.erase(index);
+                    newTriggerNulls.erase(column.dataName);
+                } else {
+                    assignedNullColumnIndices.insert(index);
+                    newTriggerNulls.insert(column.dataName);
+                }
+            };
+            const auto applyNamedField = [&](const std::string& name, const std::optional<std::string>& value) {
+                for (size_t i = 0; i < tbl.len(); ++i) {
+                    if (tbl.cols[i].dataName == name) {
+                        applyField(i, value);
+                        break;
+                    }
+                }
+            };
+            std::optional<SqlRow> oldPredicateRow;
+            bool suppressed = false;
+            bool fired = false;
+            try {
+                for (const auto& trigger : beforeUpdateTriggers) {
+                    if (!trigger.forEachRow) continue;
+                    if (!trigger.whenCondition.empty()) {
+                        if (!oldPredicateRow) oldPredicateRow = joinSqlRow(oldLogicalValues, oldTriggerNulls);
+                        const auto currentNew = joinSqlRow(rowValues, newTriggerNulls);
+                        beforeUpdatePredicates->bind(*oldPredicateRow, &currentNew);
+                        if (!beforeUpdatePredicates->matches(trigger.whenCondition, dbname, *this)) continue;
+                    }
+                    PlPgsqlTriggerResult result;
+                    fired = true;
+                    if (fireBeforeWriteTrigger(*this, tbl, trigger, "UPDATE", rowValues, newTriggerNulls, result,
+                                               &oldLogicalValues, &oldTriggerNulls)) {
+                        lockManager_.unlock(tablename);
+                        return DBStatus::IO_ERROR;
+                    }
+                    using ReturnedRow = PlPgsqlTriggerResult::Row;
+                    if (result.row == ReturnedRow::Null) {
+                        suppressed = true;
+                        break;
+                    }
+                    if (result.row != ReturnedRow::Unspecified) {
+                        if (result.row == ReturnedRow::Old) {
+                            for (size_t i = 0; i < tbl.len(); ++i) {
+                                const auto& name = tbl.cols[i].dataName;
+                                applyField(i, oldTriggerNulls.count(name)
+                                    ? std::nullopt : std::optional<std::string>{oldLogicalValues.at(name)});
+                            }
+                        }
+                        for (const auto& [name, value] : result.assigned) applyNamedField(name, value);
+                    } else {
+                        // The storage API also accepts legacy SQL row assignments.
+                        for (const auto& assignment : parseTriggerRowAssignments(trigger.action)) {
+                            std::string value;
+                            bool isNull = false;
+                            if (!evalTriggerRowAssignment(*this, dbname, tbl,
+                                    assignment.expression, rowValues, newTriggerNulls,
+                                    &oldLogicalValues, &oldTriggerNulls, value, isNull)) {
+                                lockManager_.unlock(tablename);
+                                return DBStatus::INVALID_VALUE;
+                            }
+                            applyNamedField(assignment.column,
+                                isNull ? std::nullopt : std::optional<std::string>{std::move(value)});
+                        }
+                    }
+                }
+                if (suppressed) {
+                    if (mutationCallbacks && mutationCallbacks->suppressedUpdate)
+                        mutationCallbacks->suppressedUpdate(rid);
+                    continue;
+                }
+                if (fired && context.inTransaction && context.txnDB == dbname) {
+                    const auto current = lockMutationRow(lockManager_, dbname, tablename, tbl, *pa,
+                        context.readView, rid, false, false);
+                    if (current.status != DBStatus::OK) {
+                        lockManager_.unlock(tablename);
+                        return current.status;
+                    }
+                    if (!current.rid)
+                        throw DbError("27000", "tuple to be updated was already modified by an operation triggered by the current command");
+                }
+            } catch (...) {
+                lockManager_.unlock(tablename);
+                throw;
+            }
+        }
 
-        // Recompute STORED generated columns after updates (VIRTUAL are query-time only).
-        for (size_t i = 0; i < tbl.len(); ++i) {
-            const Column& col = tbl.cols[i];
-            if (col.generatedExpr.empty() || col.generatedKind == 'v') continue;
-            std::string computed;
-            bool assignsNull = false;
+        for (size_t i : storedGeneratedColumns) {
+            const auto& column = tbl.cols[i];
+            std::string value;
+            bool isNull = false;
             if (!evalExpressionSqlValue(
-                    col.generatedExpr, rowValues, updateTypeHints, dbname,
-                    computed, assignsNull, nullptr, this, stored_regtype_detail::scalarType(col.dataType), &tbl)) {
+                    column.generatedExpr, rowValues, updateTypeHints, dbname,
+                    value, isNull, nullptr, this, stored_regtype_detail::scalarType(column.dataType), &tbl)) {
                 lockManager_.unlock(tablename);
                 return DBStatus::INVALID_VALUE;
             }
-            rowValues[col.dataName] =
-                assignsNull ? std::string() : computed;
-            convertedDomains.erase(col.dataName);
+            rowValues[column.dataName] = isNull ? std::string() : std::move(value);
+            convertedDomains.erase(column.dataName);
             assignedColumnIndices.insert(i);
-            if (assignsNull) assignedNullColumnIndices.insert(i);
+            if (isNull) assignedNullColumnIndices.insert(i);
             else assignedNullColumnIndices.erase(i);
-        }
-        // Validate ENUM columns in updates
-        for (const auto& kv : colUpdates) {
-            const Column& col = tbl.cols[kv.first];
-            if (!col.enumValues.empty() &&
-                colUpdateNullColumns.count(kv.first) == 0 &&
-                !kv.second.empty()) {
-                bool valid = false;
-                for (const auto& label : col.enumValues) {
-                    if (label == kv.second) { valid = true; break; }
-                }
-                if (!valid) {
-                    lockManager_.unlock(tablename);
-                    return DBStatus::INVALID_VALUE;
-                }
-            }
-        }
-        // Fire BEFORE UPDATE triggers (row-level)
-        // BEFORE UPDATE triggers have access to both OLD (current row) and NEW (pending update) values.
-        // They can modify NEW column values via "SET col = val" in the trigger action.
-        if (triggerExecutor_) {
-            std::set<std::string> oldTriggerNulls, newTriggerNulls;
-            for (size_t i = 0; i < tbl.len(); ++i) {
-                const bool wasNull = i < oldNullColumns.size() && oldNullColumns[i];
-                if (wasNull) oldTriggerNulls.insert(tbl.cols[i].dataName);
-                const bool isNull = assignedColumnIndices.count(i)
-                    ? assignedNullColumnIndices.count(i) != 0 : wasNull;
-                if (isNull) newTriggerNulls.insert(tbl.cols[i].dataName);
-            }
-            // BEFORE triggers must see the logical OLD image, never the
-            // physical TOAST reference stored in the heap tuple.
-            const std::map<std::string, std::string>& oldRowValues =
-                oldLogicalValues;
-            for (const auto& trg : beforeUpdateTriggers) {
-                if (!trg.enabled) continue;
-                if (!trg.forEachRow) continue;
-                // Evaluate WHEN condition if present
-                if (!trg.whenCondition.empty() && whenEvaluator_) {
-                    std::string cond = trg.whenCondition;
-                    for (const auto& [col, val] : rowValues) {
-                        std::string placeholder = "NEW." + col;
-                        size_t pos = 0;
-                        while ((pos = cond.find(placeholder, pos)) != std::string::npos) {
-                            cond.replace(pos, placeholder.size(), val);
-                            pos += val.size();
-                        }
-                    }
-                    for (const auto& [col, val] : oldRowValues) {
-                        std::string placeholder = "OLD." + col;
-                        size_t pos = 0;
-                        while ((pos = cond.find(placeholder, pos)) != std::string::npos) {
-                            cond.replace(pos, placeholder.size(), val);
-                            pos += val.size();
-                        }
-                    }
-                    if (!whenEvaluator_(cond, rowValues, oldRowValues)) continue;
-                }
-                std::string action = trg.action;
-                // Substitute NEW.column and OLD.column placeholders
-                for (const auto& [col, val] : rowValues) {
-                    std::string placeholder = "NEW." + col;
-                    size_t pos = 0;
-                    while ((pos = action.find(placeholder, pos)) != std::string::npos) {
-                        action.replace(pos, placeholder.size(), val);
-                        pos += val.size();
-                    }
-                }
-                for (const auto& [col, val] : oldRowValues) {
-                    std::string placeholder = "OLD." + col;
-                    size_t pos = 0;
-                    while ((pos = action.find(placeholder, pos)) != std::string::npos) {
-                        action.replace(pos, placeholder.size(), val);
-                        pos += val.size();
-                    }
-                }
-                // Substitute trigger diagnostic variables
-                {
-                    auto replaceVar = [&](const std::string& var, const std::string& val) {
-                        size_t pos = 0;
-                        while ((pos = action.find(var, pos)) != std::string::npos) {
-                            action.replace(pos, var.size(), val);
-                            pos += val.size();
-                        }
-                    };
-                    replaceVar("tg_name", trg.name);
-                    replaceVar("tg_when", trg.timing);
-                    replaceVar("tg_level", trg.forEachRow ? "ROW" : "STATEMENT");
-                    replaceVar("tg_op", "UPDATE");
-                    replaceVar("tg_relname", trg.tableName);
-                }
-                stageExecFunctionCtx(*this, trg.name, trg.timing,
-                                  "UPDATE", trg.tableName,
-                                  trg.forEachRow, &rowValues, &oldRowValues, &tbl);
-                if (triggerExecutor_(action)) {
-                    lockManager_.unlock(tablename);
-                    return DBStatus::IO_ERROR;
-                }
-                // Parse only explicit row assignments from the original action;
-                // arbitrary SQL may contain equals signs of its own.
-                {
-                    for (const auto& assignment :
-                         parseTriggerRowAssignments(trg.action)) {
-                        std::string val;
-                        bool evaluatedNull = false;
-                        if (!evalTriggerRowAssignment(*this, dbname, tbl,
-                                assignment.expression, rowValues, newTriggerNulls,
-                                &oldRowValues, &oldTriggerNulls, val, evaluatedNull)) {
-                            lockManager_.unlock(tablename);
-                            return DBStatus::INVALID_VALUE;
-                        }
-                        for (size_t i = 0; i < tbl.len(); ++i) {
-                            if (tbl.cols[i].dataName == assignment.column) {
-                                const bool assignsNull = evaluatedNull;
-                                rowValues[assignment.column] =
-                                    assignsNull ? std::string() : val;
-                                convertedDomains.erase(assignment.column);
-                                assignedColumnIndices.insert(i);
-                                if (assignsNull) {
-                                    assignedNullColumnIndices.insert(i);
-                                    newTriggerNulls.insert(assignment.column);
-                                } else {
-                                    assignedNullColumnIndices.erase(i);
-                                    newTriggerNulls.erase(assignment.column);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            // Re-apply generated column computation after BEFORE trigger modifications
-            auto updateTypeHints2 = buildTypeHints(tbl);
-            for (size_t i = 0; i < tbl.len(); ++i) {
-                const Column& col = tbl.cols[i];
-                if (col.generatedExpr.empty() || col.generatedKind == 'v') continue;
-                std::string computed;
-                bool assignsNull = false;
-                if (!evalExpressionSqlValue(
-                        col.generatedExpr, rowValues, updateTypeHints2,
-                        dbname, computed, assignsNull, nullptr, this, stored_regtype_detail::scalarType(col.dataType), &tbl)) {
-                    lockManager_.unlock(tablename);
-                    return DBStatus::INVALID_VALUE;
-                }
-                rowValues[col.dataName] =
-                    assignsNull ? std::string() : computed;
-                convertedDomains.erase(col.dataName);
-                assignedColumnIndices.insert(i);
-                if (assignsNull) assignedNullColumnIndices.insert(i);
-                else assignedNullColumnIndices.erase(i);
-            }
         }
 
         // BEFORE triggers and generated expressions own the final NEW image.
@@ -45048,6 +44994,7 @@ DBStatus StorageEngine::updateInternal(
             pa->unpinPage(pageId);
             lockManager_.pageUnlock(dbname, tablename, pageId);
         }
+        ++writtenRows;
         if (captureTriggerRows) newVersionRids.emplace(rid, actualRid);
 
         if (versionedUpdate) {
@@ -45511,7 +45458,8 @@ DBStatus StorageEngine::updateInternal(
     // Fire AFTER UPDATE triggers
     if (triggerExecutor_ && !updateQueue) {
         const auto visitUpdatedRows = [&](const auto& invoke) {
-            return std::all_of(matchIds.begin(), matchIds.end(), invoke);
+            return std::all_of(newVersionRids.begin(), newVersionRids.end(),
+                [&](const auto& entry) { return invoke(entry.first); });
         };
         const auto rowTrigger = [&](const Trigger& trg, int64_t rid) {
             std::string newRow;
@@ -45587,11 +45535,12 @@ DBStatus StorageEngine::updateInternal(
         }
     }
 
-    recordModification(dbname, tablename, matchIds.size());
-    dbms::recordTableMutation(dbname, tablename, dbms::TableMutation::Update,
-                              matchIds.size());
-    maybeAutoAnalyze(dbname, tablename);
-    if (affectedRows) *affectedRows = matchIds.size();
+    if (writtenRows) {
+        recordModification(dbname, tablename, writtenRows);
+        dbms::recordTableMutation(dbname, tablename, dbms::TableMutation::Update, writtenRows);
+        maybeAutoAnalyze(dbname, tablename);
+    }
+    if (affectedRows) *affectedRows = writtenRows;
     return DBStatus::OK;
 }
 
@@ -49304,7 +49253,7 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
         if (isTriggerFunction) {
             const auto& timing = params.at("tg_when");
             const auto& level = params.at("tg_level");
-            if ((timing == "before" && level == "ROW" && !triggerContext->insertResult) || timing == "instead of")
+            if ((timing == "before" && level == "ROW" && !triggerContext->beforeRowResult) || timing == "instead of")
                 throw DbError("0A000", "this row trigger cannot return a replacement row yet");
             triggerCall.emplace();
             host.trigger = &*triggerCall;
@@ -49312,7 +49261,7 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
             triggerCall->hasNew = triggerContext->hasNew;
             if (level == "ROW") {
                 TableSchema loaded;
-                const auto* table = triggerContext->insertTable;
+                const auto* table = triggerContext->beforeRowTable;
                 if (!table) {
                     loaded = engine->getTableSchema(dbname, params.at("tg_relname"));
                     table = &loaded;
@@ -49398,7 +49347,7 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
         if (!PlPgsql::run(udf.expression, params, host, rv, err, notice,
                           &plpgsqlIsNull, &nullParams, &sqlState, &plpgsqlReturnType,
                           owningReturn ? &plpgsqlOwningReturn : nullptr,
-                          isTriggerFunction ? triggerContext->insertResult : nullptr)) {
+                          isTriggerFunction ? triggerContext->beforeRowResult : nullptr)) {
             if (!sqlState.empty()) throw DbError(sqlState, err);
             return false;
         }

@@ -2396,6 +2396,28 @@ INSERT INTO received_stock VALUES (101, NULL), (0, 5) RETURNING sku, quantity;
 
 示例只写入 101 号商品，数量为 1。`MERGE` 的插入分支以及 `COPY FROM STDIN` 也可以用这类规则。[支持范围](compatibility-contract.md#before-insert-trigger-result) · [测试](test-report.md#before-insert-trigger-result-20261211)
 
+<a id="before-update-stock-rules"></a>
+
+#### 更新库存前补齐数量
+
+`BEFORE UPDATE` 触发器可以读取修改前的 `OLD` 和待保存的 `NEW`。下面沿用前面的 `received_stock`。收到空值时，取原来的库存数量。收到负数时跳过这次更新。
+
+```sql
+CREATE FUNCTION check_stock_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.quantity < 0 THEN RETURN NULL; END IF;
+    NEW.quantity := coalesce(NEW.quantity, OLD.quantity);
+    RETURN NEW;
+END $$;
+CREATE TRIGGER check_stock_change BEFORE UPDATE ON received_stock
+    FOR EACH ROW EXECUTE FUNCTION check_stock_change();
+
+UPDATE received_stock SET quantity = NULL WHERE sku = 101 RETURNING sku, quantity;
+UPDATE received_stock SET quantity = -1 WHERE sku = 101 RETURNING sku, quantity;
+```
+
+第一条更新返回 101 号商品和数量 1。第二条更新返回零行。这类规则也能用于 `MERGE` 的更新分支，改动仓库子表时执行该子表的行级触发器。[支持范围](compatibility-contract.md#before-update-trigger-result) · [测试](test-report.md#before-update-trigger-result-20261211)
+
 如果已有 `confirmed_stock` 视图，可以把第一条示例的来源改成 `USING confirmed_stock AS s`。普通视图按合并语句开始时可见的数据计算。物化视图读取上次刷新保存的结果，底表变动后可以用 `REFRESH MATERIALIZED VIEW` 更新它。用 `WITH NO DATA` 创建且尚未填充的物化视图返回 `55000`。 [视图来源测试](test-report.md#merge-view-source-20261128)
 
 `RETURNING s.*` 可以一次取回来源的所有列，其中 `s` 是来源别名。查询中有两个同名的输出列时，星号仍会按位置返回两列。普通的 `BY SOURCE` 动作没有配对来源，各来源列返回 SQL 空值。`RETURNING *` 先返回来源列，再返回目标列。只需要目标列时写 `RETURNING t.*`，其中 `t` 是目标别名。 [返回列测试](test-report.md#merge-returning-star-20261128)

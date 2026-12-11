@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 合并库存时直接修改各仓库的库存表
+
+已有商品在原来的仓库表里修改或删除，新商品写进总表。也可以选择只合并总表中的记录。
+
+[用法示例](../MANUAL.md#merge-update-warehouse-tables) · [测试结果](../test-report.md#merge-inherited-target-20261211) · [耗时对照](../performance-report-2026-10-30.md#merge-inherited-target-cost-20261211)
+
 ## 2026-12-11 · 各仓库的库存可以一起读入
 
 合并时填一次总库存表的名字，就能读入它下面各仓库的库存。按仓库编号和商品编号一起查找时，数据库也能更快找到对应记录。
