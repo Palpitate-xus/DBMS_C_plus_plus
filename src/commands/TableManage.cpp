@@ -31,6 +31,7 @@
 #include "common/DatabaseMetadataWrite.h"
 #include "process/StatsPersistence.h"
 #include "commands/InheritanceGraph.h"
+#include "commands/SessionTemporaryRelation.h"
 #include "catalog/PgInheritanceCatalog.h"
 #include "catalog/PgAccessMethodCatalog.h"
 #include "catalog/PgCollationCatalog.h"
@@ -259,24 +260,8 @@ static std::string unescapeString(const std::string& s) {
 // namespace.  The numeric backend component makes this predicate unambiguous
 // and lets startup remove both catalog entries and orphaned relation forks
 // left behind by a crashed backend.
-static std::string_view sessionTempPhysicalPrefix(std::string_view name) {
-    constexpr std::string_view prefix = "__tmp_";
-    constexpr size_t prefixLen = prefix.size();
-    if (name.compare(0, prefixLen, prefix) != 0) return {};
-
-    const size_t separator = name.find('_', prefixLen);
-    if (separator == prefixLen || separator == std::string::npos ||
-        separator + 1 >= name.size()) {
-        return {};
-    }
-    for (size_t i = prefixLen; i < separator; ++i) {
-        if (name[i] < '0' || name[i] > '9') return {};
-    }
-    return name.substr(0, separator + 1);
-}
-
 static bool isSessionTempPhysicalName(const std::string& name) {
-    return !sessionTempPhysicalPrefix(name).empty();
+    return !dbms::session_temp::physicalPrefix(name).empty();
 }
 
 // Physical backups contain a complete database layout but are not active
@@ -30714,6 +30699,31 @@ std::vector<std::string> StorageEngine::getTableNames(const std::string& dbname)
 
 bool StorageEngine::cleanupStaleSessionTemporaryFiles() {
     for (const auto& dbname : getDatabaseNames()) {
+        // WAL recovery has finished and no backend is active. Remove these
+        // edges even if cleanup already removed the heap or the table-list
+        // entry on a previous boot. Backend ids can be reused after restart.
+        const auto inheritancePath = dbPath(dbname) / ".inherits";
+        std::optional<inheritance_graph::Image> inheritance;
+        try {
+            inheritance.emplace(inheritance_graph::read(inheritancePath));
+        } catch (const DbError&) {
+            // Leave unreadable or invalid metadata untouched. Statements
+            // that use it still report the existing inheritance error.
+        }
+        if (inheritance) {
+            auto& graph = *inheritance;
+            const auto retained = std::remove_if(graph.edges.begin(), graph.edges.end(), [](const auto& edge) {
+                return isSessionTempPhysicalName(edge.parent) || isSessionTempPhysicalName(edge.child);
+            });
+            if (retained != graph.edges.end()) {
+                graph.edges.erase(retained, graph.edges.end());
+                if (!index_file::writeAtomically(inheritancePath, inheritance_graph::serialize(graph.edges))) {
+                    std::cerr << "[TEMP] restart could not clean inheritance edges for " << dbname << std::endl;
+                    return false;
+                }
+            }
+        }
+
         const auto names = getTableNames(dbname);
         bool tableListChanged = false;
         for (const auto& name : names) {
@@ -59179,7 +59189,7 @@ bool StorageEngine::recoverAllDatabases() {
                     if (!relationBirths.emplace(event.relationId,
                             std::make_pair(record->header.xl_xid, historyLsn)).second)
                         return false;
-                    const auto prefix = sessionTempPhysicalPrefix(event.name);
+                    const auto prefix = session_temp::physicalPrefix(event.name);
                     if (!prefix.empty()) {
                         if (physicalRelations.count(event.relationId) != 0) {
                             std::cerr << "[recovery] temporary relation birth conflicts with "
@@ -59339,7 +59349,7 @@ bool StorageEngine::recoverAllDatabases() {
                             const auto temp = temporaryBirthPrefixes.find(*identity);
                             if (temp != temporaryBirthPrefixes.end()) {
                                 if (recordLsn <= relationBirths.at(*identity).second ||
-                                    sessionTempPhysicalPrefix(tableName) != temp->second ||
+                                    session_temp::physicalPrefix(tableName) != temp->second ||
                                     inDoubtPreparedXids.count({dbname, recXid})) {
                                     std::cerr << "[recovery] conflicting temporary relation image for "
                                               << *identity << " in " << dbname << '\n';
@@ -59360,7 +59370,7 @@ bool StorageEngine::recoverAllDatabases() {
                                 birth->second.first == recXid && birth->second.second < recordLsn &&
                                 !committedXids.count(recXid) &&
                                 !inDoubtPreparedXids.count({dbname, recXid})) return true;
-                            const auto tempPrefix = sessionTempPhysicalPrefix(tableName);
+                            const auto tempPrefix = session_temp::physicalPrefix(tableName);
                             if (!tempPrefix.empty() && birth == relationBirths.end() &&
                                 recoveryTarget == 0 && wal->earliestAvailableLsn() != 0 &&
                                 !inDoubtPreparedXids.count({dbname, recXid})) {
@@ -59376,7 +59386,7 @@ bool StorageEngine::recoverAllDatabases() {
                                 }
                                 const auto archived = archivedCreateNames->find(*identity);
                                 if (archived != archivedCreateNames->end() &&
-                                    sessionTempPhysicalPrefix(archived->second) == tempPrefix) return true;
+                                    session_temp::physicalPrefix(archived->second) == tempPrefix) return true;
                             }
                             std::cerr << "[recovery] missing live physical relation identity "
                                       << *identity << " in " << dbname << '\n';
@@ -70937,11 +70947,12 @@ std::vector<std::string> StorageEngine::getInheritedChildren(const std::string& 
     if (!std::filesystem::exists(inhPath)) return children;
     std::ifstream ifs(inhPath);
     if (!ifs) return children;
+    const session_temp::RelationVisibility visible(currentSession());
     std::string line;
     while (std::getline(ifs, line)) {
         if (line.empty()) continue;
         const auto link = inheritance_graph::parse(line);
-        if (link.parent == parentName) children.emplace_back(link.child);
+        if (link.parent == parentName && visible.includes(link.child)) children.emplace_back(link.child);
     }
     return children;
 }

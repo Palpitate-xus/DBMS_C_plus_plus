@@ -4371,7 +4371,7 @@ static bool handleLockTable(const string& sql, Session& s) {
             throw dbms::DbError("42P01", "relation \"" + target.name + "\" does not exist");
         lock(physical, target.name);
         if (!target.only) {
-            for (const auto& child : dbms::inheritedTableDescendants(g_engine, s.currentDB, physical))
+            for (const auto& child : dbms::storedInheritanceDescendantsForLock(g_engine, s.currentDB, physical))
                 lock(child, child);
         }
     }
@@ -41557,7 +41557,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                 if (captureStructuredPlain && needsReferenceOutput && !s.onlyNext &&
                     distinctOnCols.empty() && !structuredPlainOrderSpecs.empty() &&
                     exprOrderBySpecs.empty())
-                    inheritedOrderChildren = g_engine.getInheritedChildren(queryDb, tname);
+                    inheritedOrderChildren = dbms::inheritedTableDescendants(g_engine, queryDb, tname);
                 if (!inheritedOrderChildren.empty()) {
                     // Resolve every key before opening a source. Keep an
                     // unsupported expression on its established path.
@@ -41910,11 +41910,11 @@ static bool executeInternal(const string& rawSql, Session& s,
                     }
                 }
                 nativePlainExprOrderHandled = !exprOrderBySpecs.empty();
-                // Inheritance: UNION rows from child tables
+                // Inheritance: append rows from each visible descendant once.
                 // (SELECT ... FROM ONLY suppresses this — Session::onlyNext)
                 if (!inheritedStructuredOrderHandled && !corrAggHandled &&
                     !s.onlyNext && queryDb != "information_schema" && queryDb != "pg_catalog") {
-                    auto children = g_engine.getInheritedChildren(queryDb, tname);
+                    auto children = dbms::inheritedTableDescendants(g_engine, queryDb, tname);
                     if (!children.empty()) {
                         set<string> childSelectCols = selectCols;
                         if (selectAll) {

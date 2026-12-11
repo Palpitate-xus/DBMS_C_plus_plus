@@ -13,6 +13,7 @@
 #include "commands/DdlTransaction.h"
 #include "commands/CompositeTypeCatalog.h"
 #include "commands/InheritanceGraph.h"
+#include "commands/SessionTemporaryRelation.h"
 #include "common/DatabaseMetadataWrite.h"
 #include "commands/DdlRewrite.h"
 #include "commands/SchemaNamespace.h"
@@ -2239,6 +2240,15 @@ static std::optional<std::string> resolveInheritanceParent(
     return physicalName;
 }
 
+// Dependency and catalog maintenance must see the full stored topology,
+// even when a data statement in this session cannot visit a child.
+static bool hasStoredInheritanceChildren(const std::string& database, const std::string& parent) {
+    const auto graph = inheritance_graph::read(g_engine.dbPath(database) / ".inherits");
+    return std::any_of(graph.edges.begin(), graph.edges.end(), [&parent](const auto& edge) {
+        return edge.parent == parent;
+    });
+}
+
 static bool updateTableHierarchyFlagsInCatalog(
     CatalogManager& catalog, const std::string& dbname,
     const std::string& physicalTableName,
@@ -2258,8 +2268,7 @@ static bool updateTableHierarchyFlagsInCatalog(
         g_engine.getTableSchema(dbname, physicalTableName);
     replacement.relhassubclass =
         tableSchemaHasPartitionChildren(table) ||
-        !g_engine.getInheritedChildren(
-            dbname, physicalTableName).empty();
+        hasStoredInheritanceChildren(dbname, physicalTableName);
     if (isPartition.has_value()) {
         replacement.relispartition = *isPartition;
     }
@@ -3966,7 +3975,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                                                     : std::nullopt;
                     if (drop && attribute && attribute->attinhcount > 0)
                         throw DbError("42P16", "cannot drop generation expression from inherited column");
-                    if ((drop || !stmt->only) && !g_engine.getInheritedChildren(s.currentDB, tableName).empty())
+                    if ((drop || !stmt->only) && hasStoredInheritanceChildren(s.currentDB, tableName))
                         throw DbError("0A000", "changing generation expressions through a parent table is not supported");
                     if (table.partitionType != TableSchema::PartitionType::None ||
                         (relation && relation->relispartition))
@@ -5408,15 +5417,6 @@ bool DdlExecutor::executeAlterDefaultPrivileges(const AlterDefaultPrivilegesStmt
     return false;
 }
 
-static bool isPhysicalTruncateTempName(std::string_view name) {
-    constexpr std::string_view prefix = "__tmp_";
-    if (name.substr(0, prefix.size()) != prefix) return false;
-    const auto separator = name.find('_', prefix.size());
-    return separator != std::string_view::npos && separator > prefix.size() && separator + 1 < name.size() &&
-        std::all_of(name.begin() + prefix.size(), name.begin() + separator,
-                    [](unsigned char ch) { return ch >= '0' && ch <= '9'; });
-}
-
 // A query can read a materialized view through its backing table. TRUNCATE must
 // check the SQL object's kind before it opens any physical table for writing.
 static std::string resolveTruncateTarget(Session& session, const std::string& spelling) {
@@ -5453,7 +5453,7 @@ static std::string resolveTruncateTarget(Session& session, const std::string& sp
             continue;
         }
         const auto physical = schema == "public" ? name.name : schema + "__" + name.name;
-        if (isPhysicalTruncateTempName(physical)) continue; // only a session namespace can name a temporary table
+        if (!session_temp::physicalPrefix(physical).empty()) continue;
         if (!relation && (g_engine.viewExists(database, physical) ||
             g_engine.viewExists(database, schema + "." + name.name) ||
             g_engine.resolveMaterializedView(database, schema, name.name)))
@@ -5512,17 +5512,11 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
             inheritance->includeDescendants(name, targets);
         }
     }
-    const auto sessionPrefix = tempTablePrefix(s, "");
-    const auto hiddenTemporary = [&](const std::string& name) {
-        if (!isPhysicalTruncateTempName(name)) return false;
-        if (name.rfind(sessionPrefix, 0) != 0) return true;
-        const auto local = name.substr(sessionPrefix.size());
-        return !s.tempTables.count(local) && !s.transientTempTables.count(local);
-    };
+    const session_temp::RelationVisibility visible(&s);
     // Inheritance lists include session-local descendants. Like PostgreSQL,
     // a parent command must never clear another session's temporary table.
     for (auto it = targets.begin(); it != targets.end();) {
-        if (hiddenTemporary(*it)) it = targets.erase(it);
+        if (!visible.includes(*it)) it = targets.erase(it);
         else ++it;
     }
 
@@ -5531,7 +5525,9 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
     std::map<std::string, std::vector<std::string>> referencingTables;
     std::vector<std::pair<std::string, std::string>> unresolvedReferences;
     auto names = g_engine.getTableNames(s.currentDB);
-    names.erase(std::remove_if(names.begin(), names.end(), hiddenTemporary), names.end());
+    names.erase(std::remove_if(names.begin(), names.end(), [&visible](const auto& name) {
+        return !visible.includes(name);
+    }), names.end());
     const std::set<std::string> physicalNames(names.begin(), names.end());
     for (auto [candidate, reference] : g_engine.truncateForeignKeyReferences(s.currentDB, names, targets)) {
         if (!physicalNames.count(reference)) {

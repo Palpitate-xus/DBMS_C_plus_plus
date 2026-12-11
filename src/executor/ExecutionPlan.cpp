@@ -1,5 +1,7 @@
 #include "common/OidInput.h"
 #include "commands/InheritanceGraph.h"
+#include "commands/InheritedRelationNames.h"
+#include "commands/SessionTemporaryRelation.h"
 #include "catalog/SystemCatalogRows.h"
 #include "catalog/CatalogAttributeScan.h"
 #include "catalog/PgDefaultCatalog.h"
@@ -7123,8 +7125,8 @@ static std::vector<bool> projectedPrimaryKeyReadColumns(const PreparedSelectStat
     return {};
 }
 
-std::vector<std::string> inheritedTableDescendants(StorageEngine& engine,
-    const std::string& database, const std::string& parent) {
+static std::vector<std::string> collectInheritedDescendants(StorageEngine& engine,
+    const std::string& database, const std::string& parent, bool dataAccess) {
     const auto path = engine.dbPath(database) / ".inherits";
     std::error_code error;
     const auto status = std::filesystem::symlink_status(path, error);
@@ -7133,11 +7135,15 @@ std::vector<std::string> inheritedTableDescendants(StorageEngine& engine,
         throw DbError("58030", "could not inspect inheritance links");
     std::ifstream input(path);
     if (!input) throw DbError("58030", "could not read inheritance links");
+    const session_temp::RelationVisibility visible(dataAccess ? currentSession() : nullptr);
     std::map<std::string, std::vector<std::string>> edges;
     std::string line;
     while (std::getline(input, line)) {
         if (line.empty()) continue;
         const auto link = inheritance_graph::parse(line);
+        // Prune session-private nodes before planning, acquiring relation
+        // locks or examining a descendant's contents.
+        if (dataAccess && (!visible.includes(link.child) || !visible.includes(link.parent))) continue;
         edges[std::string(link.parent)].emplace_back(link.child);
     }
     if (input.bad()) throw DbError("58030", "could not finish reading inheritance links");
@@ -7151,6 +7157,16 @@ std::vector<std::string> inheritedTableDescendants(StorageEngine& engine,
     }
     relations.erase(relations.begin());
     return relations;
+}
+
+std::vector<std::string> inheritedTableDescendants(StorageEngine& engine,
+    const std::string& database, const std::string& parent) {
+    return collectInheritedDescendants(engine, database, parent, true);
+}
+
+std::vector<std::string> storedInheritanceDescendantsForLock(StorageEngine& engine,
+    const std::string& database, const std::string& parent) {
+    return collectInheritedDescendants(engine, database, parent, false);
 }
 
 // A virtual field has no heap cell. Collect the base fields of its frozen

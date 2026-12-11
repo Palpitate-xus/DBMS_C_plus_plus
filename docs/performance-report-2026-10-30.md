@@ -4,6 +4,25 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="inherited-session-visibility-cost-20261211"></a>
+## 2026-12-11 · 查父表时不打开其他连接的临时子表
+
+PostgreSQL 18.6 在展开普通继承时跳过其他连接的临时表。SQLite 与 DuckDB 也把临时表限定在创建它的连接内，这里比较的是可见范围，不是继承实现。新版在整理父子关系时就排除其他连接的临时表，不再为它们准备扫描或写入。[PostgreSQL 18.6 的继承展开](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/inherit.c) · [SQLite 临时数据库](https://sqlite.org/tempfiles.html#temp_databases) · [DuckDB 建表](https://duckdb.org/docs/stable/sql/statements/create_table)
+
+和旧版 `09bfa56f` 比较。父表 `perf_stock(id int PRIMARY KEY, qty int)` 有 96 行，`id` 从 0 到 95，`qty` 为 `id` 的三倍。两条其他连接分别创建一半的临时子表，总数取 0、8、28，不向它们写入记录。执行单点查询 `SELECT qty FROM perf_stock WHERE id=17`、`SELECT count(*) FROM perf_stock`，以及 `UPDATE perf_stock SET qty=qty+1 WHERE id=17 RETURNING qty`。测量从发送命令到接收回复的耗时，并核对每个结果与两版一致。更新的值每次在计时之外改回 `51`。
+
+GCC 13.3 C++17 `-O0`。同一逻辑 CPU 46，两轮交替执行，单轮每种语句在每个版本上预热两次、计时八次。
+
+以下是两轮各自的中位耗时，单位为毫秒。
+
+| 其他连接的空临时子表数 | 按编号查一行，旧版 → 新版 | 统计行数，旧版 → 新版 | 更新一行，旧版 → 新版 |
+| ---: | ---: | ---: | ---: |
+| 0 | 21.9 / 23.1 → 18.4 / 27.4 | 28.7 / 28.2 → 19.2 / 27.6 | 34.6 / 48.5 → 34.6 / 46.0 |
+| 8 | 66.4 / 77.4 → 29.0 / 25.5 | 51.1 / 51.6 → 29.7 / 32.5 | 76.4 / 79.3 → 42.8 / 47.4 |
+| 28 | 164.9 / 127.5 → 51.3 / 46.8 | 65.3 / 67.0 → 49.3 / 45.2 | 172.3 / 187.8 → 84.0 / 100.8 |
+
+有 28 张其他连接的空临时子表时，查一行少约 63%–69%，更新一行少约 46%–51%，统计行数少约 24%–32%。没有这些子表时，两轮的单点查询一快一慢，不能据此断定普通查找变快。这是本机调试版在该场景下的耗时，不代表发布版或其他查询的吞吐量。[正确性与恢复](test-report.md#inherited-session-visibility-20261211)
+
 <a id="truncate-privilege-cost-20261211"></a>
 ## 2026-12-11 · 清空前检查引用关系时，跳过无关表的字段类型查找
 

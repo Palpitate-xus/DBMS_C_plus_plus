@@ -56,6 +56,12 @@ static bool validDatabase(bool unlogged) {
     std::ofstream(fs::path(database) / "__tmp_2_broken.stc", std::ios::binary) << "incomplete";
     std::ofstream(fs::path(database) / "__tmp_2147483648_orphan.dt", std::ios::binary) << "orphan";
     std::ofstream(fs::path(database) / "__tmp_1_partial.toast", std::ios::binary) << "toast";
+    const auto graph = fs::path(database) / ".inherits";
+    const std::string durable = "__tmp_text_keep|survivor\n__tmp_12|survivor|3\n";
+    // The retired child with no table-list entry and its own parent should
+    // be removed as well. Retain the exact persistent names and ordinals.
+    std::ofstream(graph, std::ios::binary) << durable << "survivor|__tmp_1_partial\n"
+        << "__tmp_2_broken|__tmp_2147483648_orphan\nsurvivor|__tmp_3_no_forks\n";
     bool success = false;
     try {
         StorageEngine restarted;
@@ -69,6 +75,7 @@ static bool validDatabase(bool unlogged) {
         for (const auto& file : {"__tmp_1_partial.dt", "__tmp_1_partial.toast", "__tmp_2_broken.dt",
                                  "__tmp_2_broken.stc", "__tmp_2147483648_orphan.dt"})
             assert(!fs::exists(fs::path(database) / file));
+        assert(readFile(graph) == durable);
         assert(restarted.dropDatabase(database) == DBStatus::OK);
         success = true;
     } catch (const std::exception& error) {
