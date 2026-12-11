@@ -86,6 +86,7 @@ struct StoredBtreePage {
     std::vector<Row> rows;
     size_t indexNodes = 0;
     size_t heapRowsFetched = 0;
+    size_t retainedTupleBytes = 0;
 };
 
 // A total predicate on fixed-width heap fields and the stored NULL bitmap.
@@ -94,7 +95,8 @@ using StoredBtreePageFilter = std::function<std::optional<bool>(const std::strin
 
 std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const StoredBtreeRange& range,
-    const StoredBtreeOrder& order, size_t byteBudget, const StoredBtreePageFilter& filter = {});
+    const StoredBtreeOrder& order, size_t byteBudget, const StoredBtreePageFilter& filter,
+    const std::vector<bool>& projectedColumns);
 
 // Query admission and source construction use the same bound order and range.
 bool mayUseStoredBtreePage(StorageEngine& engine, const std::string& database,

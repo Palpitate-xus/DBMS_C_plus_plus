@@ -23763,7 +23763,7 @@ std::string StorageEngine::resolveToastValues(const std::string& dbname,
     return std::move(rowBuffer);
 }
 
-std::optional<std::string> StorageEngine::expandToastRow(
+static std::optional<std::string> expandStoredToastRow(StorageEngine& engine,
     const std::string& dbname, const std::string& tablename,
     const std::string& rowBuffer, const TableSchema& tbl, bool* ok,
     const std::vector<bool>& projectedColumns) {
@@ -23787,13 +23787,13 @@ std::optional<std::string> StorageEngine::expandToastRow(
             values.emplace_back();
             continue;
         }
-        std::string val = extractColumnValueStatic(rowBuffer, tbl, i, false);
+        std::string val = StorageEngine::extractColumnValueStatic(rowBuffer, tbl, i, false);
         uint64_t toastId = 0;
-        if (parseToastMarker(val, toastId)) {
+        if (StorageEngine::parseToastMarker(val, toastId)) {
             std::string resolved;
-            if (!readToast(dbname, tablename, toastId,
-                           toastColumnByteLimit(tbl.cols[i]) + compositePhysicalExtra(tbl, i),
-                           resolved)) {
+            if (!engine.readToast(dbname, tablename, toastId,
+                                  toastColumnByteLimit(tbl.cols[i]) + compositePhysicalExtra(tbl, i),
+                                  resolved)) {
                 if (ok) *ok = false;
                 return std::nullopt;
             }
@@ -23812,6 +23812,13 @@ std::optional<std::string> StorageEngine::expandToastRow(
     auto result = buildResolvedVariableRow(std::string_view(rowBuffer.data(), fixedSize), values);
     if (!result && ok) *ok = false;
     return result;
+}
+
+std::optional<std::string> StorageEngine::expandToastRow(
+    const std::string& dbname, const std::string& tablename,
+    const std::string& rowBuffer, const TableSchema& tbl, bool* ok,
+    const std::vector<bool>& projectedColumns) {
+    return expandStoredToastRow(*this, dbname, tablename, rowBuffer, tbl, ok, projectedColumns);
 }
 
 bool detail::decodeStoredRowProjection(StorageEngine& engine,
@@ -38107,7 +38114,8 @@ std::optional<std::vector<int64_t>> readStoredBtreeRange(StorageEngine& engine,
 
 std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const StoredBtreeRange& range,
-    const StoredBtreeOrder& order, size_t byteBudget, const StoredBtreePageFilter& filter) {
+    const StoredBtreeOrder& order, size_t byteBudget, const StoredBtreePageFilter& filter,
+    const std::vector<bool>& projectedColumns) {
     const auto* column = storedBtreeRangeColumn(schema, range.column);
     if (!column || engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE ||
         engine.rlsAppliesTo(database, schema.tablename) ||
@@ -38159,11 +38167,25 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
         if (!std::equal(entry.key.begin(), entry.key.end(), physical.begin(), physical.end())) return {};
         return row;
     };
+    // The caller and its row decoder share this bound projection. An empty
+    // mask retains the complete tuple for any consumer without that proof.
+    const bool useProjection = !projectedColumns.empty() && projectedColumns.size() == schema.len();
+    bool readVariableValues = !useProjection;
+    if (useProjection)
+        for (size_t i = 0; i < schema.len(); ++i)
+            readVariableValues |= projectedColumns[i] && schema.cols[i].isVariableLength;
     size_t rowBytes = 0;
     const auto keep = [&](StoredBtreePage::Row&& row, size_t indexBytes) {
-        bool toastOk = false;
-        row.data = engine.resolveToastValues(database, schema.tablename, row.data, schema, &toastOk);
-        if (!toastOk) throw DbError("XX001", "TOAST value read failed");
+        if (readVariableValues) {
+            bool toastOk = false;
+            detail::ScopedStoredRowNullBitmap nullOwner(schema, row.nulls);
+            if (!useProjection)
+                row.data = engine.resolveToastValues(database, schema.tablename, std::move(row.data), schema, &toastOk);
+            else if (auto expanded = expandStoredToastRow(engine, database, schema.tablename, row.data, schema,
+                                                          &toastOk, projectedColumns))
+                row.data = std::move(*expanded);
+            if (!toastOk) throw DbError("XX001", "TOAST value read failed");
+        }
         const size_t bytes = row.data.capacity() + (row.nulls.capacity() + 7) / 8;
         if (bytes > byteBudget - rowBytes) return false;
         rowBytes += bytes;
@@ -38172,6 +38194,7 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
     };
     const auto finish = [&]() -> std::optional<StoredBtreePage> {
         if (engine.indexReadSnapshotFence(database) != fence) return {};
+        result.retainedTupleBytes = rowBytes;
         recordTableScan(database, schema.tablename, result.heapRowsFetched, true, false);
         return std::move(result);
     };

@@ -7413,19 +7413,22 @@ public:
     StoredBtreeRangeScanOp(StorageEngine& engine, std::string database,
                           const TableSchema& schema, StoredBtreeRange range, OpPtr fallback,
                           std::optional<StoredBtreeOrder> order = std::nullopt, bool partialOrder = false,
-                          StoredPredicates predicates = {})
+                          StoredPredicates predicates = {}, std::vector<bool> projectedColumns = {})
         : engine_(engine), database_(std::move(database)), table_(schema.tablename),
           relationId_(schema.physicalRelationId), range_(std::move(range)), fallback_(std::move(fallback)),
-          order_(order), partialOrder_(partialOrder), predicates_(std::move(predicates)) {}
+          order_(order), partialOrder_(partialOrder), predicates_(std::move(predicates)),
+          projectedColumns_(std::move(projectedColumns)) {}
 
     ~StoredBtreeRangeScanOp() override { try { close(); } catch (...) {} }
+
+    bool projectsStoredColumns() const { return order_ && !projectedColumns_.empty(); }
 
     bool open() override {
         OpenInstrument instrument(this);
         close();
         clearError();
         usedIndex_ = false;
-        prefixRows_ = prefixNodes_ = heapFetched_ = 0;
+        prefixRows_ = prefixNodes_ = heapFetched_ = retainedTupleBytes_ = 0;
         if (!engine_.lockDataRelation(database_, table_)) throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
         locked_ = true;
         schema_ = engine_.getTableSchema(database_, table_);
@@ -7440,11 +7443,13 @@ public:
                 if (!predicates_.empty()) filter = [&](const std::string& row, const std::vector<bool>& nulls) {
                     return storedPredicatesMatch(predicates_, engine_, database_, schema_, row, nulls);
                 };
-                page_ = readStoredBtreePage(engine_, database_, schema_, range_, *order_, sortWorkMemBytes(), filter);
+                page_ = readStoredBtreePage(engine_, database_, schema_, range_, *order_, sortWorkMemBytes(),
+                                            filter, projectedColumns_);
                 if (page_) {
                     prefixRows_ = page_->rows.size();
                     prefixNodes_ = page_->indexNodes;
                     heapFetched_ = page_->heapRowsFetched;
+                    retainedTupleBytes_ = page_->retainedTupleBytes;
                     usedIndex_ = true;
                     return true;
                 }
@@ -7545,6 +7550,7 @@ public:
         if (order_ && usedIndex_) {
             attributes.emplace("heapRowsFetched", std::to_string(heapFetched_));
             attributes.emplace("indexNodesVisited", std::to_string(prefixNodes_));
+            attributes.emplace("retainedTupleBytes", std::to_string(retainedTupleBytes_));
             if (!predicates_.empty()) attributes.emplace("rowsRemovedByIndexFilter", std::to_string(heapFetched_ - prefixRows_));
             if (partialOrder_) attributes.emplace("orderedPrefixKeys", "1");
             if (order_->cursorLeading) attributes.emplace("indexCursor", "true");
@@ -7567,11 +7573,12 @@ private:
     std::optional<StoredBtreeOrder> order_;
     const bool partialOrder_;
     StoredPredicates predicates_;
+    std::vector<bool> projectedColumns_;
     std::optional<StoredBtreePage> page_;
     TableSchema schema_;
     std::vector<int64_t> rids_;
     size_t position_ = 0, column_ = 0;
-    size_t prefixRows_ = 0, prefixNodes_ = 0, heapFetched_ = 0;
+    size_t prefixRows_ = 0, prefixNodes_ = 0, heapFetched_ = 0, retainedTupleBytes_ = 0;
     int64_t lastRid_ = 0;
     bool locked_ = false, fallbackOpened_ = false, usedIndex_ = false;
 };
@@ -7948,7 +7955,8 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
             leading && integerPageRelation(*query, *select, *leading)) {
             if (auto page = btreePageSpec(*engine, database, *select, *leading, schema, *query)) {
                 return std::make_unique<StoredBtreeRangeScanOp>(*engine, database, schema,
-                    std::move(page->range), heap(), page->order, page->partialOrder, std::move(page->filter));
+                    std::move(page->range), heap(), page->order, page->partialOrder, std::move(page->filter),
+                    projectedColumns);
             }
         }
         if (select->locking.empty() && select->fromClause && select->fromClause->type == FromItem::Type::Table) {
@@ -8222,11 +8230,11 @@ static bool visitBoundInputColumns(Expr* expression, const TableSchema& schema, 
     return complete;
 }
 
-static std::vector<bool> projectedPrimaryKeyReadColumns(const PreparedSelectState& state) {
+static std::vector<bool> projectedIndexReadColumns(const PreparedSelectState& state) {
     const auto& select = *state.statement;
     const auto& schema = state.schema;
     if (state.sourceContexts || state.sourceOrdinal == PreparedSelectState::noTarget ||
-        !schema.hasPrimaryKey() || !schema.hasVariableLength() || schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
+        !schema.hasVariableLength() || schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
         !state.aggregates.empty() || !state.windows.empty() || !select.locking.empty() || select.having ||
         !select.groupBy.empty() || !select.groupByElems.empty() || select.limitExpr || select.offsetExpr ||
         (!select.whereClause && state.keys.empty())) return {};
@@ -9135,10 +9143,12 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     const bool orderedWindow=!state->distinctOnKeys && prepareWindowOutputOrder(*state);
     prepareWindowResultSharing(*state,!state->keys.empty() && !orderedWindow);
     if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
-        state->projectedPhysicalColumns = projectedPrimaryKeyReadColumns(*state);
+        state->projectedPhysicalColumns = projectedIndexReadColumns(*state);
     source = makePreparedTableSource(engine, dbname, state->query, select,
                                     sourceSchema, std::move(source), state->projectedPhysicalColumns);
-    if (!dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get())) state->projectedPhysicalColumns.clear();
+    const auto* btreeSource = dynamic_cast<const StoredBtreeRangeScanOp*>(source.get());
+    if (!dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get()) &&
+        !(btreeSource && btreeSource->projectsStoredColumns())) state->projectedPhysicalColumns.clear();
     state->preparePhysicalProjection();
     if (state->physicalProjection) {
         if (typeid(*source) == typeid(TableScanOp))

@@ -4160,6 +4160,24 @@ ORDER BY ARRAY[ROW(weight, id)];
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
 
+<a id="list-events-without-body"></a>
+### 日志列表只显示编号和时间
+
+日志列表不需要显示整段正文时，写出页面真正需要的列，点开具体日志后再查正文。
+
+```sql
+CREATE TABLE log_entries (id integer PRIMARY KEY, created_at timestamp NOT NULL, body text);
+CREATE INDEX log_entries_created_at ON log_entries(created_at);
+INSERT INTO log_entries VALUES
+  (1, '2025-01-01 09:00:00', repeat('第一条日志。', 3000)),
+  (2, '2025-01-01 09:00:01', repeat('第二条日志。', 3000));
+
+SELECT id, created_at FROM log_entries ORDER BY created_at DESC LIMIT 1;
+SELECT body FROM log_entries WHERE id = 2;
+```
+
+第一条查询返回编号 `2` 和时间 `2025-01-01 09:00:01`。如果这次查询使用时间索引读取少量记录，它不需要读单独保存的正文。需要正文、按正文排序或写 `SELECT *` 时，数据库仍会读取相应内容。[验证范围](test-report.md#ordered-page-projection-20261211)
+
 <a id="filtered-event-pages"></a>
 ### 只看某台设备的日志
 

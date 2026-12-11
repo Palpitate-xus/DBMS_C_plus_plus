@@ -4,6 +4,36 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="ordered-page-projection-cost-20261211"></a>
+## 2026-12-11 · 取一页日志时省下读取大正文的成本
+
+PostgreSQL 可以把长值放到表行之外，需要用到时再读回来。SQLite 的覆盖索引可以直接提供查询所需的全部列，连表行也不用访问。DuckDB 读取 Parquet 时只加载查询实际使用的列。本轮仍访问表行核对可见性和排序键，只跳过不使用的外置长字段，不是覆盖索引或列式扫描。[PostgreSQL 长值存储](https://www.postgresql.org/docs/18/storage-toast.html) · [SQLite 覆盖索引](https://www.sqlite.org/queryplanner.html#covidx) · [DuckDB 按列读取](https://duckdb.org/docs/stable/data/parquet/overview#partial-reading)
+
+测试表 `page_projection_cost(id int,t timestamp NOT NULL,summary text,body text)` 有 192 行，每 48 行插入一批，从 `j=0` 到 `191` 按 `id=(53*j)%192` 打乱写入。相邻两个编号共享时点 `2025-01-01 00:00:00` 加 `floor(id/2)` 微秒。概要为 8,192 个 `a` 后接编号，正文为 45,000 个 `b` 后接编号。建立 `t` 单列索引，旧版为 `8784b455`。两版用相同 GCC 13.3、C++17 和 `-O0` 编译，客户端与服务器固定在同一 CPU。每项先预热两次，再反转执行顺序交替测九次，每次核对返回的行、顺序、类型和命令标签。
+
+```sql
+SET work_mem='64kB';
+SELECT id FROM page_projection_cost ORDER BY t DESC,id DESC LIMIT 4;
+SELECT id,length(summary) AS n FROM page_projection_cost ORDER BY t DESC,id DESC LIMIT 4;
+SET work_mem='16MB';
+SELECT id FROM page_projection_cost ORDER BY t DESC,id DESC LIMIT 4;
+SELECT id,length(body) AS n FROM page_projection_cost ORDER BY t DESC,id DESC LIMIT 4;
+SELECT id,length(summary) AS n,length(body) AS m
+FROM page_projection_cost ORDER BY t DESC,id DESC LIMIT 4;
+```
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 | 旧版 → 新版主要读取路径的表行 |
+| --- | ---: | ---: | ---: |
+| 只查编号，64 KB | 408.04 ms | 25.37 ms | 192 → 5 |
+| 查编号和概要长度，64 KB | 497.83 ms | 44.46 ms | 192 → 5 |
+| 只查编号，16 MB | 30.42 ms | 30.32 ms | 5 → 5 |
+| 查编号和正文长度，16 MB | 47.63 ms | 43.08 ms | 5 → 5 |
+| 查编号、概要长度和正文长度，16 MB | 54.76 ms | 45.22 ms | 5 → 5 |
+
+在 64 KB 限制下，旧版尝试用索引但最终扫表。新版只核对五行，其中一行用于确认同一时间的记录已经取全。新版只查编号时，暂存的行和空值标记共 258 字节，只查概要长度时为 41,235 字节，两项都能继续使用索引。这个数字不是整条查询的内存峰值。在 16 MB 对照中，两版都使用索引，耗时样本有重叠，不能据此断定加载正文更快。
+
+另做两轮跟踪，不计入耗时。只查编号且同样用索引时，长字段数据和索引文件上的系统调用从 50 次降到 0 次。只查正文长度时从 50 次降到 25 次，两列都查仍为 50 次。跟踪中未见这些文件的 `pread64`，不能把系统调用次数当成磁盘读取次数。
+
 <a id="filtered-btree-page-cost-20261211"></a>
 ## 2026-12-11 · 筛选设备后取一页日志
 
