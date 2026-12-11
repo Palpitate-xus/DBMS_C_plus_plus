@@ -3627,6 +3627,10 @@ StorageEngine::StorageEngine()
     // Initialize it before any engine finishes construction, so its lifetime
     // encloses every engine and the workers joined by their destructors.
     (void)maintenanceRegistry();
+    // Rebuilding typed indexes during WAL recovery reads persisted type
+    // declarations. Allow those reads during replay while leaving catalog
+    // bootstrap and upgrades below, after recovery.
+    catalogService_ = std::make_unique<CatalogService>(*this);
     if (!recoverAllDatabases()) {
         throw std::runtime_error(
             "WAL crash recovery failed; startup aborted to protect data");
@@ -3635,7 +3639,6 @@ StorageEngine::StorageEngine()
         throw std::runtime_error(
             "stale session-temporary relation cleanup failed; startup aborted");
     }
-    catalogService_ = std::make_unique<CatalogService>(*this);
     for (const auto& dbname : getDatabaseNames()) {
         // Upgrade legacy public sequences whose quoted relation names contain
         // a dot before any SQL statement can take a DDL snapshot or create
@@ -37489,6 +37492,7 @@ std::optional<BoundStoredRecordArrayLookup> bindStoredRecordArrayLookup(
         const TableSchema& schema, const Expr* predicate, size_t sourceOrdinal) {
     constexpr size_t maxInputs = 16;
     BoundStoredRecordArrayLookup lookup{};
+    lookup.physicalRelationId = schema.physicalRelationId;
     const auto add = [&](const ColumnRefExpr* ref, const Expr* input) {
         if (!ref || ref->generatedRead || ref->generatedBaseDeclaration || !ref->binding ||
             ref->binding->scopeDepth || ref->binding->mergedUsing || ref->binding->sourceOrdinal != sourceOrdinal ||
@@ -38581,6 +38585,36 @@ static bool canProbeCurrentMutationKey(const TableSchema& table,
         context.readView.commandIdVisibility && !context.commandInternalRelations.count(tablename) &&
         allocator && !dataDirectory().empty() && !table.isUnlogged &&
         !isSessionTemporaryRelation(tablename);
+}
+
+template<typename Context>
+static bool collectCurrentMutationRecordArray(StorageEngine& engine, const std::string& dbname,
+        const std::string& tablename, const TableSchema& table, Context& context,
+        uint64_t ownerBeforeWrite, PageAllocator* allocator,
+        const StorageEngine::SqlMutationCallbacks* callbacks, bool hasMatcher, std::set<int64_t>& targets) {
+    if (!hasMatcher || !callbacks || !callbacks->recordArrayLookup || callbacks->matches ||
+        callbacks->recheckJoinedTarget || !callbacks->recheckOnConcurrentUpdate ||
+        !canProbeCurrentMutationKey(table, tablename, context, ownerBeforeWrite, allocator) ||
+        table.formatVersion != DATA_FILE_FORMAT_VERSION ||
+        table.partitionType != TableSchema::PartitionType::None) return false;
+    const auto& lookup = *callbacks->recordArrayLookup;
+    if (!lookup.physicalRelationId || lookup.physicalRelationId != table.physicalRelationId) return false;
+    const auto* session = currentSession();
+    const size_t workMemKb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const size_t byteBudget = std::min(workMemKb, std::numeric_limits<size_t>::max() / 1024) * 1024;
+    try {
+        const auto rows = readStoredRecordArrayLookup(engine, dbname, table, lookup, byteBudget);
+        if (!rows) return false;
+        // No SQL decision or row image escapes. The normal mutation path
+        // checks WHERE, locks the rows and rechecks any replacement version.
+        for (const auto& row : *rows) targets.insert(row.rid);
+        context.hasRead = true;
+        context.querySnapshotUsed = true;
+        return true;
+    } catch (...) {
+        engine.getLockManager().unlock(tablename);
+        throw;
+    }
 }
 
 template<typename Context>
@@ -39840,8 +39874,10 @@ DBStatus StorageEngine::removeInternal(
         if (const auto status = matchCurrentMutationPrimaryKey(*this, dbname, tablename, tbl, conds,
                 context, ownerBeforeWrite, cacheMutex_, pa, transactionRegistry(), mutationCallbacks, toDelete))
             scanFailed = *status != DBStatus::OK;
-        else if (!conds.empty() || !collectCurrentMutationKeyRange(*this, dbname, tablename, tbl, context,
-                     ownerBeforeWrite, pa, mutationCallbacks, toDelete)) {
+        else if (!conds.empty() || (!collectCurrentMutationRecordArray(*this, dbname, tablename, tbl, context,
+                     ownerBeforeWrite, pa, mutationCallbacks, bool(deleteMatcher), toDelete) &&
+                 !collectCurrentMutationKeyRange(*this, dbname, tablename, tbl, context,
+                     ownerBeforeWrite, pa, mutationCallbacks, toDelete))) {
             const auto collected = collectIntegerHeapTargets(
                 *this, dbname, tablename, tbl, mutationCallbacks, bool(deleteMatcher),
                 context.inTransaction && context.txnDB == dbname, context.txnIsolationLevel,
@@ -41873,7 +41909,9 @@ DBStatus StorageEngine::updateInternal(
                        context, ownerBeforeWrite, cacheMutex_, pa, transactionRegistry(), mutationCallbacks, matchIds)) {
             scanFailed = *status != DBStatus::OK;
         } else if (conds.empty()) {
-            if (!collectCurrentMutationKeyRange(*this, dbname, tablename, tbl, context,
+            if (!collectCurrentMutationRecordArray(*this, dbname, tablename, tbl, context,
+                    ownerBeforeWrite, pa, mutationCallbacks, bool(updateMatcher), matchIds) &&
+                !collectCurrentMutationKeyRange(*this, dbname, tablename, tbl, context,
                     ownerBeforeWrite, pa, mutationCallbacks, matchIds)) {
                 const auto collected = collectIntegerHeapTargets(
                     *this, dbname, tablename, tbl, mutationCallbacks, bool(updateMatcher),

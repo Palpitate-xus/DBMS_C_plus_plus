@@ -14,6 +14,7 @@
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
 #include "commands/TriggerTransitionScope.h"
+#include "commands/StoredRecordArrayPoint.h"
 #include "commands/StoredRowNull.h"
 #include "commands/ViewWriteShape.h"
 #include "common/DbError.h"
@@ -5235,6 +5236,9 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
                 candidates.push_back("apicond =" + table.partitionKey + " " + std::to_string(equality->value));
             }
         }
+        const auto recordArrayLookup = candidates.empty()
+            ? bindStoredRecordArrayLookup(table, update->whereClause.get(), targetOrdinal) : std::nullopt;
+        if (recordArrayLookup) callbacks.recordArrayLookup = &*recordArrayLookup;
         const DBStatus status = g_engine.updateRows(
             s.currentDB, resolvedTable, constantUpdates, candidates,
             stmt.returning.empty() ? nullptr : &updatedRows, resolver, matcher,
@@ -8203,7 +8207,8 @@ class BoundDmlExecution {
         return {"apicond ="+stored.dataName+" "+std::to_string(number)};
     }
     std::vector<std::string> mutationCandidates(const Expr* where,
-            StorageEngine::SqlMutationCallbacks& callbacks) const {
+            StorageEngine::SqlMutationCallbacks& callbacks,
+            std::optional<BoundStoredRecordArrayLookup>& lookup) const {
         auto candidates = integerEqualityCandidates(where);
         // The simple equality above maps the bound ordinal through
         // physicalColumn(). Other probes use the original layout directly.
@@ -8219,6 +8224,10 @@ class BoundDmlExecution {
                 *query_, where, table_, target_->ordinal);
         if (!callbacks.integerPrimaryKeyRange)
             callbacks.integerHeapEquality = boundIntegerHeapEquality(where, table_, target_->ordinal);
+        if (!callbacks.integerPrimaryKeyRange && !callbacks.integerHeapEquality) {
+            lookup = bindStoredRecordArrayLookup(table_, where, target_->ordinal);
+            if (lookup) callbacks.recordArrayLookup = &*lookup;
+        }
         return {};
     }
     void setJoinedTargetPrimaryKeyProbe(const Expr* where, StorageEngine::SqlMutationCallbacks& callbacks,
@@ -8986,6 +8995,7 @@ private:
         StorageEngine::SqlMutationCallbacks callbacks;
         callbacks.recheckOnConcurrentUpdate = true;
         callbacks.checkNewRow = viewRowCheck_;
+        std::optional<BoundStoredRecordArrayLookup> recordArrayLookup;
         if (inheritedTriggers_) callbacks.inheritedTriggerQueue = &inheritedTriggers_->queue;
         if (needsInheritedTransitions())
             callbacks.observed = [&](int64_t, const SqlRow& old, const SqlRow& values) {
@@ -9008,7 +9018,7 @@ private:
                 }
                 return true;
             };
-            const auto candidates = mutationCandidates(update->whereClause.get(), callbacks);
+            const auto candidates = mutationCandidates(update->whereClause.get(), callbacks, recordArrayLookup);
             const auto status=g_engine.updateRows(session_.currentDB,physical_,{}, candidates,returning_->empty()?nullptr:&images,
                 resolver,matcher,&count,returning_->empty()?nullptr:&changes,&callbacks,virtualRows.output(),true);
             if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH UPDATE failed");
@@ -9019,7 +9029,7 @@ private:
         if (remove->whereClause || !viewFilters_.empty()) {
             matcher = [&](const SqlRow& old) { return matches(remove->whereClause.get(), old); };
         }
-        const auto candidates = mutationCandidates(remove->whereClause.get(), callbacks);
+        const auto candidates = mutationCandidates(remove->whereClause.get(), callbacks, recordArrayLookup);
         const auto status=g_engine.removeRows(session_.currentDB,physical_,candidates,returning_->empty()?nullptr:&images,matcher,&count,&callbacks,virtualRows.output(),true);
         if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH DELETE failed");
         return result(deletedReturningImages(images,&virtualRows),"DELETE",count);

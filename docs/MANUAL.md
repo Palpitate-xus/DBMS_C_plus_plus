@@ -4066,6 +4066,25 @@ ORDER BY id;
 
 如果没找到相等的值，但括号里有 `NULL`，`IN` 和 `NOT IN` 的结果都不是确定的真或假，在 `WHERE` 中不会选中该行。对于同一列上的少量清单常量，`IN` 和用 `OR` 连接的等值条件可以合用新版索引。条件引用别的列、旧快照可能看到旧版本或候选太多时，数据库会查表。这里不包括子查询形式的 `IN`，也不表示 `NOT IN` 能用这项索引加速。[测试范围](test-report.md#record-array-list-20261211)
 
+<a id="change-orders-by-record-array"></a>
+### 按包裹清单修改或删除订单
+
+继续使用已建立唯一索引的 `weighed_orders`。更新示例返回 `4`，删除示例返回 `1` 和 `4`。两段示例都撤回改动，便于重新运行。
+
+```sql
+BEGIN;
+UPDATE weighed_orders SET items = '{"(3,布袋)"}'
+WHERE items = '{"(2.0,布袋)"}' RETURNING id;
+ROLLBACK;
+
+BEGIN;
+DELETE FROM weighed_orders
+WHERE items IN ('{"(1.00,纸箱)"}', '{"(2.000,布袋)"}') RETURNING id;
+ROLLBACK;
+```
+
+普通单表写入也可以用新版索引初筛。数据库仍会锁定命中的行，核对原条件，并检查权限与约束。在默认隔离级别，如果等锁期间订单发生变化，还是检查修改后的订单。旧索引、旧快照、前面已写过的事务，以及需要行级权限的写入使用原路径。本节不涉及带 `FROM` 的更新、带 `USING` 的删除或分区写入。[测试范围](test-report.md#record-array-mutation-20261211)
+
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段
 

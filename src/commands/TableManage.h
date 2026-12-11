@@ -38,6 +38,7 @@ struct SessionInterruptState;
 
 namespace dbms {
 struct ExpressionCollation;
+struct BoundStoredRecordArrayLookup;
 struct QueryReturningOrigin;
 class PreparedQueryExecution;
 class LocalExpressionSyntax;
@@ -834,6 +835,9 @@ public:
         // A standalone SQL UPDATE owns statement-level trigger timing.
         // Physical writes for cascades, MERGE and conflict handling do not.
         bool ownsUpdateStatementTriggers = false;
+        // Bound, row-local WHERE condition. The statement owns the lookup
+        // and its expressions until the synchronous write returns.
+        const BoundStoredRecordArrayLookup* recordArrayLookup = nullptr;
     };
 
     using UpdateResolver = std::function<bool(

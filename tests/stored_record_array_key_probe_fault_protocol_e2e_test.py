@@ -78,6 +78,7 @@ def main():
             sql(lookup + 'FOR UPDATE', 'SELECT 1', rows=one)
             sql(no_match + 'FOR SHARE', 'SELECT 0', rows=[])
             sql(batch_lookup, 'SELECT 1', rows=one)
+            sql("""DELETE FROM probe_items WHERE parts IN ('{"(44.0,missing)"}', NULL)""", 'DELETE 0')
             # A fresh key has no position in either bucket. A current,
             # quiescent probe must not scan an unrelated damaged record.
             sql("""INSERT INTO probe_items VALUES (3,'{"(7.0,new)"}')""", 'INSERT 0 1')
@@ -124,6 +125,9 @@ def main():
         if typed:
             sql(lookup + 'FOR UPDATE', 'SELECT 1', rows=one)
             sql(batch_lookup, 'SELECT 1', rows=one)
+            # Fallback must reach the actual match and reject the assignment,
+            # rather than silently reporting a successful zero-row UPDATE.
+            sql("""UPDATE probe_items SET k=NULL WHERE parts IN ('{"(1.000,hit)"}', NULL)""", state='23502')
         sql('SELECT k FROM probe_items ORDER BY k', 'SELECT 2', rows=both)
         sql('REINDEX INDEX probe_unique', 'REINDEX')
         sql(hit, state='23505')

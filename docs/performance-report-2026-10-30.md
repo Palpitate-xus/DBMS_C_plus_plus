@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="record-array-mutation-cost-20261211"></a>
+## 2026-12-11 · 用已有清单索引找要改或要删的行
+
+PostgreSQL 把行的查找交给写入节点下的查询计划。在默认隔离级别，等到其他事务提交后还要检查更新版本的筛选条件。SQLite 会尝试把同列的多个 `OR` 等值比较改成 `IN`，DuckDB 也会尝试用单列 ART 索引处理等值或 `IN`。本库复用已有的清单候选读法，只交出核对过的行位置，原来的更新和删除流程仍检查条件、处理行锁和写入数据。[PostgreSQL 执行器](https://www.postgresql.org/docs/18/executor.html) · [PostgreSQL 隔离](https://www.postgresql.org/docs/18/transaction-iso.html#XACT-READ-COMMITTED) · [SQLite 的 `OR` 优化](https://sqlite.org/optoverview.html#or_optimizations) · [DuckDB 索引扫描](https://duckdb.org/docs/current/guides/performance/indexing)
+
+在同样有清单唯一索引的表上，比较 `d3ef4d69` 与新版执行相同 SQL 的时间。主键 `k` 从 `1` 到表行数，`mark` 初始为 `0`。每行存四项 `(n numeric, label text)` 清单。`n` 从 `k` 到 `k+3`，保存两位小数。`label` 由 `parcel-`、从 `0` 开始的项编号、一个连字符和 110 个 `x` 构成。`UPDATE` 用 `IN` 选中三张清单并把标记加一，列表含一个等值的重复项、一个未命中项和 `NULL`。`DELETE` 用 `OR` 连接五个清单等值条件。三个匹配位置在首行附近、中间和末行附近轮换，查询中的清单数值写四位小数，重复项写两位。普通整数主键 `UPDATE` 作为对照。每次核对 `RETURNING k,mark` 的所有结果，每条写入在单独的事务内执行，随后撤回，以确保相同的初始数据。只计写入语句和返回结果的时间，不计 `BEGIN`、`ROLLBACK` 的耗时。
+
+两版使用 GCC 13.3 C++17 `-O0`，客户端和服务端都固定在逻辑 CPU 46，`work_mem=32MB`。每个表规模交换两轮初始顺序，每轮预热两次、计时 12 次，命中位置和执行次序轮换。每轮末尾的数据检查确认未留下写入变化。
+
+下表是两轮的中位耗时，单位为毫秒。每格用 `/` 分隔两轮结果。
+
+| 表行数 | `UPDATE` 用 `IN`，旧版 → 新版 | `DELETE` 用 `OR`，旧版 → 新版 | 整数主键 `UPDATE`，旧版 → 新版 |
+| ---: | ---: | ---: | ---: |
+| 512 | 373.6 / 298.1 → 96.0 / 62.7 | 408.9 / 344.6 → 81.3 / 56.0 | 28.5 / 20.2 → 25.8 / 17.3 |
+| 2048 | 1021.8 / 1124.5 → 66.2 / 65.8 | 1206.3 / 1225.1 → 50.0 / 48.6 | 20.0 / 22.2 → 22.3 / 22.1 |
+
+512 行时，更新少用约 74%–79% 的时间，删除少用约 80%–84%。2,048 行时，更新少用约 94%，删除少用约 96%。整数主键对照两轮有波动，不能据此推断普遍加速。这里测的是本机单连接、调试版对少量匹配行的写入，不代表生产构建、提交吞吐量或 PostgreSQL 的性能。[正确性与恢复测试](test-report.md#record-array-mutation-20261211)
+
 <a id="record-array-list-cost-20261211"></a>
 ## 2026-12-11 · 组合多张清单的等值查找
 

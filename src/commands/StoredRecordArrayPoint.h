@@ -13,6 +13,7 @@ struct Expr;
 struct NamedRecordInputCast;
 
 struct BoundStoredRecordArrayLookup {
+    uint64_t physicalRelationId;
     size_t ordinal;
     std::string column;
     DatumTypePtr declaration;

@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Reuse typed record-array candidates for UPDATE and DELETE and repair crash recovery",
+      "gap_ids": ["DML-02", "DML-03", "IDX-15", "TXN-06", "WAL-01"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_record_array_mutation_protocol_e2e_test.py", "tests/stored_record_array_key_probe_fault_protocol_e2e_test.py"],
+      "verification": [
+        "Supply only complete verified row IDs from the settled snapshot. Preserve original typed WHERE, locks, updated-version checks, constraints, and transactional writes.",
+        "Initialize catalog reads before index rebuild on startup without moving bootstrap or upgrades ahead of recovery. Check access counters, ordinary and stale snapshots, legacy indexes, wrong-RID fallback, and startup after committed and uncommitted deletes."
+      ]
+    },
+    {
       "issue": "2026-12-11 Compare record-array list members and batch same-column point lookups",
       "gap_ids": ["QRY-06", "IDX-15", "TYPE-16", "TYPE-17"],
       "status": "partial",
