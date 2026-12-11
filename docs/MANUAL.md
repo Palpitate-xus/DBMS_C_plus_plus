@@ -5144,6 +5144,22 @@ REINDEX INDEX orders_one_waiting;
 
 这项优化适用于只用一个整数列作唯一键的部分索引。在能安全确认当前记录的情况下，数据库用索引判断新编号是否已存在。遇到并发写入或索引无法确认覆盖范围时，会继续查表。[支持范围](compatibility-contract.md#partial-unique-integer-probe-scope) · [耗时对照](performance-report-2026-10-30.md#partial-unique-integer-probe-cost-20261211)
 
+<a id="partial-unique-batch-inserts"></a>
+
+### 一次导入多笔新订单
+
+例如，建一张订单表，让数据库只检查未发货订单的编号，再用一条 `INSERT` 导入三笔新订单。
+
+```sql
+CREATE TABLE waiting_orders (id integer, order_no bigint, shipped boolean);
+CREATE UNIQUE INDEX waiting_orders_number ON waiting_orders(order_no) WHERE NOT shipped;
+
+INSERT INTO waiting_orders VALUES
+    (1, 80101, false), (2, 80102, false), (3, 80103, false);
+```
+
+也可以用 `COPY waiting_orders FROM STDIN` 导入。如果同一批里的两个未发货订单用了同一个编号，数据库会撤销这一批写入。使用 `COPY` 时也会撤销已写入的行。[支持范围](compatibility-contract.md#partial-unique-batch-inserts-scope) · [测试与耗时](test-report.md#partial-unique-batch-inserts-20261211)
+
 ### 查看部分索引的条件
 
 部分索引只收录满足 `WHERE` 条件的记录。先查询 `orders_stock_idx` 的索引编号，再将第二条查询中的编号换成查到的值。

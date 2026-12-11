@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 批量插入时在索引中检查新编号
+
+PostgreSQL 的 B 树负责插入时查重，可以检查当前事务刚写入的行，并等待其他事务结束后重新查重。`COPY` 减少了批量载入的逐条语句开销。SQLite 从索引 B 树判断键是否存在，同一数据库同时只有一个写事务。DuckDB 的 ART 索引会增加载入时的维护开销，其文档建议在可行时先载入再建索引。[PostgreSQL 查重](https://www.postgresql.org/docs/18/index-unique-checks.html) · [PostgreSQL 导入](https://www.postgresql.org/docs/18/populate.html) · [SQLite 查重](https://sqlite.org/opcode.html#NoConflict) · [SQLite 写事务](https://sqlite.org/lang_transaction.html) · [DuckDB 索引](https://duckdb.org/docs/2.0/guides/performance/indexing)
+
+本库允许同一事务里已经完成索引写入的连续插入记录通过索引查重。不同事务发生竞争或前面有更新、删除时仍查表。当前只覆盖具备完整标记的单列整数部分唯一索引，范围对照和本库前后耗时见报告。[验证](test-report.md#partial-unique-batch-inserts-20261211) · [性能](performance-report-2026-10-30.md#partial-unique-batch-inserts-cost-20261211)
+
 ## 2026-12-11 · 用索引确认新键尚未使用
 
 PostgreSQL 将查重放进 B 树插入过程，在可能含相同键的叶页上检查，并在等待其他事务后重新查找。SQLite 用 `NoConflict` 指令从索引 B 树判断键是否存在，同一个数据库同时只允许一个写入事务。DuckDB 使用 ART 支持约束，文档列出了索引更新拆成删除和插入时的代价。[PostgreSQL B 树插入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtinsert.c) · [PostgreSQL 查重规则](https://www.postgresql.org/docs/18/index-unique-checks.html) · [SQLite 指令](https://sqlite.org/opcode.html#NoConflict) · [SQLite 事务](https://sqlite.org/lang_transaction.html) · [DuckDB 索引](https://duckdb.org/docs/2.0/sql/indexes)

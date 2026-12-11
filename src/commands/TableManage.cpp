@@ -3681,13 +3681,9 @@ StorageEngine::TransactionContext& StorageEngine::transactionContext() const {
     return *context;
 }
 
-template<typename Context, typename Registry>
-static std::optional<uint64_t> currentIndexSnapshotFence(
-        const Context& context, const std::string& dbname, bool hadWrites, Registry& registry) {
-    const bool currentReader = context.inTransaction && context.txnDB == dbname &&
-        context.currentTxnId != 0 && context.snapshotAcquired && !hadWrites &&
-        context.txnLog.empty() && context.ddlUndoActions.empty() &&
-        !context.transactionBackupDirty && context.readView.activeTxnIds.empty();
+template<typename Registry>
+static std::optional<uint64_t> settledIndexSnapshotFence(const std::string& dbname,
+        uint64_t ownerXid, std::optional<uint64_t> snapshotXmax, Registry& registry) {
     // BEGIN allocates its durable XID before it becomes an active owner.
     // The high-water mark alone cannot spot an already allocated writer
     // that registers, changes an index and aborts between two probes.
@@ -3696,13 +3692,20 @@ static std::optional<uint64_t> currentIndexSnapshotFence(
     if (!admission.owns_lock()) return {};
     std::lock_guard<std::mutex> lock(registry.txnMutex);
     const uint64_t fence = TxnIdGenerator::instance().maxCommittedTxId();
-    if (context.inTransaction &&
-        (!currentReader || context.readView.lowLimitId != fence + 1))
-        return std::nullopt;
+    if (snapshotXmax && *snapshotXmax != fence + 1) return {};
     for (const auto& [xid, database] : registry.databases)
-        if (database == dbname && !(currentReader && xid == context.currentTxnId))
-            return std::nullopt;
+        if (database == dbname && xid != ownerXid) return {};
     return fence;
+}
+
+template<typename Context, typename Registry>
+static std::optional<uint64_t> currentIndexSnapshotFence(
+        const Context& context, const std::string& dbname, bool hadWrites, Registry& registry) {
+    if (!context.inTransaction) return settledIndexSnapshotFence(dbname, 0, std::nullopt, registry);
+    if (context.txnDB != dbname || !context.currentTxnId || !context.snapshotAcquired || hadWrites ||
+        !context.txnLog.empty() || !context.ddlUndoActions.empty() || context.transactionBackupDirty ||
+        !context.readView.activeTxnIds.empty()) return {};
+    return settledIndexSnapshotFence(dbname, context.currentTxnId, context.readView.lowLimitId, registry);
 }
 
 std::optional<uint64_t> StorageEngine::indexReadSnapshotFence(
@@ -34730,7 +34733,7 @@ DBStatus StorageEngine::insertInternal(
                                 const std::string* changedGeneration,
                                 InsertConflictTarget* conflictArbiter) {
     noteTemporaryRelationAccess(dbname, tablename);
-    const auto& context = transactionContext();
+    auto& context = transactionContext();
     const bool ownsDatabase = context.inTransaction && context.txnDB == dbname;
     const bool materializedPopulation = !replacement && batchSchema &&
         batchSchema->materializedPopulation_ && ownsDatabase &&
@@ -35011,10 +35014,14 @@ DBStatus StorageEngine::insertInternal(
                     noteScanSiread(dbname, tablename, encodeRid(pageId, slot));
                     return visit(pageId, slot, data, size);
                 };
+                const auto canProbeIndex = [&] {
+                    return holdsInsertRelationLock && this == &::g_engine && !dataDirectory().empty() &&
+                        ownsDatabase && context.inTransaction && context.txnDB == dbname &&
+                        context.databaseSharedLock && context.databaseSharedLock->owns_lock() &&
+                        !tbl.isUnlogged && !isSessionTemporaryRelation(tablename) && scanView->commitLog;
+                };
                 const auto fenceAt = [&]() -> std::optional<uint64_t> {
-                    if (!holdsInsertRelationLock || this != &::g_engine || dataDirectory().empty() ||
-                        !ownsDatabase || !context.databaseSharedLock || !context.databaseSharedLock->owns_lock() ||
-                        tbl.isUnlogged || isSessionTemporaryRelation(tablename) || !scanView->commitLog) return {};
+                    if (!canProbeIndex()) return {};
                     const auto fence = currentIndexSnapshotFence(context, dbname, false, transactionRegistry());
                     if (!fence || scanView->lowLimitId != *fence + 1) return {};
                     return fence;
@@ -35048,7 +35055,17 @@ DBStatus StorageEngine::insertInternal(
                     context.txnIsolationLevel == IsolationLevel::READ_COMMITTED) {
                     const size_t ordinal = columns.front();
                     const auto& column = tbl.cols[ordinal];
-                    const auto fence = predicate.empty() ? std::nullopt : fenceAt();
+                    const auto insertFenceAt = [&]() -> std::optional<uint64_t> {
+                        // This uniqueness view sees earlier rows of the same command. Only
+                        // admit a prefix whose INSERTs finished installing their index entries.
+                        if (!canProbeIndex() || !context.currentTxnId || scanView->creatorTxnId != context.currentTxnId ||
+                            scanView->commandIdVisibility || !scanView->activeTxnIds.empty() || !scanView->subTxnIds.empty() ||
+                            context.txnLog.size() != context.indexedInsertLogEnd || !context.ddlUndoActions.empty() ||
+                            context.transactionBackupDirty || context.rollbackRunning || context.rollbackPending) return {};
+                        return settledIndexSnapshotFence(dbname, context.currentTxnId, scanView->lowLimitId,
+                                                         transactionRegistry());
+                    };
+                    const auto fence = predicate.empty() ? std::nullopt : insertFenceAt();
                     BPTree* index = nullptr;
                     if (updateConflict) {
                         const auto metadata = std::find_if(secondaryIndexMetadata.begin(), secondaryIndexMetadata.end(),
@@ -35077,7 +35094,7 @@ DBStatus StorageEngine::insertInternal(
                         const auto indexKey = canonicalColumnKeyValue(column, values.front());
                         const bool found = !indexKey.empty() && index->searchMultiChecked(indexKey, positions);
                         // A settled view has no eager removal to conceal an older heap version.
-                        if (found && positions.empty() && covered && fenceAt() == fence) return true;
+                        if (found && positions.empty() && covered && insertFenceAt() == fence) return true;
                         if (found && updateConflict && positions.size() == 1) {
                             // Verify positive candidates in the heap before treating them as conflicts.
                             const auto exact = [&](uint32_t pageId, uint16_t slot, const char* data, size_t size) {
@@ -36868,6 +36885,8 @@ DBStatus StorageEngine::insertInternal(
         return loadedBloomColumns;
     }();
     // Log for transaction rollback
+    const auto rowInsertXid = context.currentTxnId;
+    const auto logBeforeInsert = context.txnLog.size();
     if (transactionContext().inTransaction && dbname == transactionContext().txnDB) {
         std::vector<bool> bloomNulls;
         if (!bloomCols.empty()) {
@@ -37051,6 +37070,12 @@ DBStatus StorageEngine::insertInternal(
     }
     if (!maintainSpecializedIndexesAfterMutation(dbname, tablename)) {
         return abortIndexUpdate();
+    }
+    if (context.inTransaction && context.txnDB == dbname && context.currentTxnId == rowInsertXid && !heapFork &&
+        context.indexedInsertLogEnd == logBeforeInsert && context.txnLog.size() == logBeforeInsert + 1) {
+        const auto& entry = context.txnLog.back();
+        if (entry.op == TxnLogEntry::Op::Insert && entry.rowIdx == rid && entry.tableName == tablename)
+            context.indexedInsertLogEnd = context.txnLog.size();
     }
     // Logical decoding: buffer the change for streaming at commit.
     if (captureLogicalInsert) {
@@ -44790,6 +44815,7 @@ DBStatus StorageEngine::updateInternal(
                 // directly.  Abort the transaction to undo earlier rows from
                 // the same multi-row UPDATE statement.
                 discardNewToast();
+                transactionContext().indexedInsertLogEnd.reset();
                 transactionContext().txnLog.erase(
                     transactionContext().txnLog.begin() +
                     static_cast<std::ptrdiff_t>(*updateLogIndex));
@@ -65757,7 +65783,7 @@ DBStatus StorageEngine::beginTransaction(const std::string& dbname, bool ddlSnap
     // Capture catalog snapshot for consistent catalog view within transaction
     captureCatalogSnapshot();
 
-    transactionContext().txnLog.clear();
+    transactionContext().clearMutationLog();
     transactionContext().specializedIndexTables.clear();
     // Constraint modes are transaction-local. Clearing at BEGIN is also a
     // fail-safe against state left by a transaction-free SET CONSTRAINTS or
@@ -66585,7 +66611,7 @@ DBStatus StorageEngine::commitTransaction() {
         transactionRegistry().ssiOutEdges.clear();
         transactionRegistry().ssiInEdges.clear();
     }
-    transactionContext().txnLog.clear();
+    transactionContext().clearMutationLog();
     transactionContext().txnHeapWritebackPages.clear();
     transactionContext().specializedIndexTables.clear();
     // Logical decoding: rollback discards buffered changes — subscribers
@@ -67800,7 +67826,7 @@ DBStatus StorageEngine::rollbackTransaction() {
     }
 
     transactionContext().deferredChecks.erase(transactionContext().currentTxnId);
-    transactionContext().txnLog.clear();
+    transactionContext().clearMutationLog();
     transactionContext().ddlUndoActions.clear();
     transactionContext().specializedIndexTables.clear();
     // Logical decoding: rollback discards buffered changes — subscribers
@@ -67974,6 +68000,7 @@ bool StorageEngine::restoreTransactionBackup(const std::string& dbname,
             // ROLLBACK would remove restored rows (or undo the same DDL twice).
             // Keep the earlier prefix: it is still needed to roll back changes
             // that were present when this mid-transaction image was captured.
+            context.indexedInsertLogEnd.reset();
             context.txnLog.resize(context.txnLogSizeAtBackup);
             context.ddlUndoActions.resize(context.ddlUndoSizeAtBackup);
             clearCatalogSnapshot();
@@ -68669,7 +68696,7 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
     // way after a restart.
 
     // Clear transaction state but KEEP locks (2PC semantics)
-    transactionContext().txnLog.clear();
+    transactionContext().clearMutationLog();
     transactionContext().txnLogicalChanges.clear();
     transactionContext().publicationEdits.clear();
     transactionContext().publicationJournalAttempted = false;
@@ -68933,7 +68960,7 @@ DBStatus StorageEngine::commitPreparedRecord(const std::filesystem::path& pfile,
         activeTransactionDatabases().erase(savedTxnId);
     }
 
-    transactionContext().txnLog.clear();
+    transactionContext().clearMutationLog();
     transactionContext().specializedIndexTables.clear();
     transactionContext().savepoints.clear();
     (void)discardOwnedPhysicalBackup(
@@ -68998,7 +69025,7 @@ DBStatus StorageEngine::rollbackPreparedRecord(const std::filesystem::path& pfil
             ? preparedBackup.string() : std::string{};
     transactionContext().txnIsolationLevel = record.isolation;
     transactionContext().inTransaction = true;
-    transactionContext().txnLog.clear();
+    transactionContext().clearMutationLog();
     transactionContext().specializedIndexTables.clear();
     transactionContext().txnLog.reserve(record.log.size());
     for (const auto& entry : record.log) {
@@ -69175,6 +69202,8 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
     // transaction image, then row/catalog undo below moves from that image's
     // log boundary back to the requested savepoint. Changes after either
     // image are already absent physically and must not be replayed again.
+    // Suppress the proof while heap rows and index entries are being undone.
+    auto indexedInsertLogEnd = std::exchange(context.indexedInsertLogEnd, std::nullopt);
     bool restoredSavepointImage = false;
     const bool unchangedImage = !target.ddlBackupPath.empty() &&
         txnLogSpIdx == context.txnLog.size() && ddlSpIdx == context.ddlUndoActions.size() &&
@@ -69187,6 +69216,7 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
         }
         context.txnLog.resize(txnLogSpIdx);
         context.ddlUndoActions.resize(ddlSpIdx);
+        indexedInsertLogEnd.reset();
         restoredSavepointImage = true;
     } else if (target.ddlBackupPath.empty() && context.transactionBackupDirty) {
         const size_t snapshotTxnLogSize = context.txnLogSizeAtBackup;
@@ -69203,6 +69233,7 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
         captureCatalogSnapshot();
         context.txnLog.resize(snapshotTxnLogSize);
         context.ddlUndoActions.resize(snapshotDdlUndoSize);
+        indexedInsertLogEnd.reset();
     }
 
     bool rowUndoOk = true;
@@ -69806,6 +69837,7 @@ DBStatus StorageEngine::rollbackToSavepoint(const std::string& name) {
         session->tempTablesCreatedInTransaction =
             target.tempTablesCreatedInTransaction;
     }
+    if (indexedInsertLogEnd) context.indexedInsertLogEnd = std::min(*indexedInsertLogEnd, txnLogSpIdx);
     return DBStatus::OK;
 }
 

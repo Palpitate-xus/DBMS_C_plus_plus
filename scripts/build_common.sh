@@ -389,6 +389,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/unique_partial_index_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/partial_conflict_target_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/partial_unique_integer_probe_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/partial_unique_integer_batch_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/mixed_timestamp_comparison_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/mixed_timestamp_index_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/date_index_protocol_e2e_test.py)

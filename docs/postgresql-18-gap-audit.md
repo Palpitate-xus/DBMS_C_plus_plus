@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 批量插入可连续通过索引检查新整数键
+
+普通持久表在读已提交下可复用已完整写入的插入记录，继续用有覆盖标记的单列整数部分唯一索引检查新键。多行 `INSERT`、`COPY FROM STDIN` 和按条件处理冲突的插入均在核对范围内。索引未完成写入或事务视图无法确认时继续查表。`CONS-01`、`DML-02`、`DML-06` 和 `IDX-15` 维持部分状态。[测试](test-report.md#partial-unique-batch-inserts-20261211) · [性能](performance-report-2026-10-30.md#partial-unique-batch-inserts-cost-20261211)
+
 ## 2026-12-11 · 新整数键可以通过部分唯一索引查重
 
 新建和重建的普通单列整数部分唯一索引，在当前事务视图稳定时，可以用有完整覆盖的索引确认新键尚未使用。已核对旧格式升级、索引内容错配、未提交事务、准备事务、强制重启和恢复后的重复检查。并发下的索引空结果证明、已有写入的批内复用和其他键类型仍需扩展，`CONS-01`、`IDX-15`、`DML-02` 保持部分实现。[验证](test-report.md#partial-unique-integer-probe-20261211) · [耗时](performance-report-2026-10-30.md#partial-unique-integer-probe-cost-20261211)

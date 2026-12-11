@@ -3135,6 +3135,13 @@ private:
         std::shared_ptr<std::shared_mutex> databaseTxnMutex;
         std::unique_ptr<std::shared_lock<std::shared_mutex>> databaseSharedLock;
         std::unique_ptr<std::unique_lock<std::shared_mutex>> databaseExclusiveLock;
+        // Only the contiguous prefix of fully indexed ordinary INSERTs is
+        // eligible for a negative partial-unique lookup in this transaction.
+        std::optional<size_t> indexedInsertLogEnd = 0;
+        void clearMutationLog() {
+            txnLog.clear();
+            indexedInsertLogEnd = 0;
+        }
     };
 
     mutable std::mutex transactionContextsMutex_;

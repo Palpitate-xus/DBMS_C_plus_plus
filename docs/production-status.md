@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 一次导入多笔新订单时查重更快
+
+普通表用单列整数的部分唯一索引查重时，数据库可以继续用这份索引检查批里后面的新编号。前面的行须已写完索引。遇到并发事务或本事务已经更新、删除记录时，仍会查表。[用法](MANUAL.md#partial-unique-batch-inserts) · [验证](test-report.md#partial-unique-batch-inserts-20261211) · [性能](performance-report-2026-10-30.md#partial-unique-batch-inserts-cost-20261211)
+
 ## 2026-12-11 · 导入新订单时查重更快
 
 普通表上新建或重建的单列整数部分唯一索引，可以在事务视图稳定时确认一个新编号尚未使用。旧索引、并发写入和索引定义无法核对时，仍会通过表查重。[用法](MANUAL.md#partial-unique-integer-probe) · [验证](test-report.md#partial-unique-integer-probe-20261211) · [耗时](performance-report-2026-10-30.md#partial-unique-integer-probe-cost-20261211)

@@ -2,6 +2,24 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="partial-unique-batch-inserts-20261211"></a>
+
+## 2026-12-11 · 批量导入时检查新订单编号
+
+专项测试比较普通插入、按条件更新冲突行和文本 `COPY`。检查同一批里的新行互相查重、已插入的行继续参加同一事务中的查重，以及空值和索引范围外的行。批内重复普通插入返回 `23505`，同一条 `ON CONFLICT DO UPDATE` 语句两次写到同一个冲突键返回 `21000`，两种失败均撤销已写入的行。
+
+保存点覆盖失败的批次，以及更新和删除后重新使用旧编号再回滚的场景。测试还检查 `COPY` 中途报错后的撤销、本地进程被强制终止后的恢复，以及实际提交的记录在恢复后仍用于查重。
+
+专项用例通过本库 39 项检查和 PostgreSQL 18.6 的 40 项检查。参考端用显式回滚收尾，本库用强制重启核对恢复。原有部分索引测试的 77 项本地检查通过，包括并发等待、准备事务恢复及旧文件的安全回退。
+
+五组 C++ 测试通过，覆盖唯一索引、冲突处理、插入语句原子性、树结构损坏和重建恢复。相关协议测试共 22 组，通过 21 组。时间类型转换在 1,806 个用例中仍有 51 个与 PostgreSQL 结果不同，失败输出与上一版完全相同。[时间类型转换用例](../tests/temporal_value_cast_protocol_e2e_test.py)
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/partial_unique_integer_batch_protocol_e2e_test.py
+```
+
+[专项测试](../tests/partial_unique_integer_batch_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#partial-unique-batch-inserts-cost-20261211)
+
 <a id="partial-unique-integer-probe-20261211"></a>
 
 ## 2026-12-11 · 通过部分唯一索引检查新整数编号

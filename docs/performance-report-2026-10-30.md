@@ -4,6 +4,37 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="partial-unique-batch-inserts-cost-20261211"></a>
+
+## 2026-12-11 · 一次导入 24 个新整数编号
+
+用同一个测试表与索引比较本次改动和上一版 `ecf8f7c3`。两版使用 GCC 13.3、C++17、`-O0`，客户端和服务端都固定到同一逻辑 CPU。表结构和批次如下。
+
+```sql
+CREATE TABLE orders(id int, order_no bigint, shipped boolean, note text, pad char(900) DEFAULT 'x');
+-- 先用 COPY 写入 4096 行，再建立索引并收集统计。
+CREATE UNIQUE INDEX orders_waiting ON orders(order_no) WHERE NOT shipped;
+ANALYZE orders;
+```
+
+种子行按 `id = (53*k) % 4096` 的顺序写入，`order_no = id + 1000`，`note = 'seed'`，只有能被 4 整除的编号对应未发货订单。每批的新行用 `id` 5000 到 5023，`order_no` 9000 到 9023，`shipped = false`，`note = 'new'`。对照三种写入方式。
+
+- 普通 `INSERT ... VALUES` 在同一条语句里写入 24 行。
+- 文本 `COPY orders(id,order_no,shipped,note) FROM STDIN` 用制表符分隔字段，发送一条数据消息和一条结束消息。
+- 同样的多行 `INSERT` 加上 `ON CONFLICT(order_no) WHERE NOT shipped DO UPDATE SET note=excluded.note`。这一批的编号均不存在。
+
+各操作在默认读已提交级别用隐式事务。耗时从发送 SQL 开始，到收到 `ReadyForQuery` 为止，包含 `COPY` 握手和数据传输。每次计时后单独查询并逐行核对 24 条结果，再删除本批行。预热两轮，两版交替先后顺序运行九轮，同时轮换三种操作的先后顺序。
+
+固定在逻辑 CPU 45。下表为中位耗时，括号内是九轮的最小值到最大值，单位为毫秒。
+
+| 写入方式 | 上一版 | 本次 | 中位耗时之比 |
+| --- | ---: | ---: | ---: |
+| 多行 `INSERT` | 2,519.19（2,149.51–3,200.68） | 229.57（154.13–1,031.75） | 10.97 倍 |
+| 文本 `COPY` | 2,802.07（2,154.27–3,706.05） | 220.00（147.80–947.00） | 12.74 倍 |
+| 带 `DO UPDATE` 的多行 `INSERT` | 2,770.84（2,431.69–3,461.42） | 210.35（165.28–1,876.03） | 13.17 倍 |
+
+新版带 `DO UPDATE` 的一次写入达到 1,876.03 毫秒，表中保留了这次较慢的样本。这组对照只测单连接、已有索引、整批新编号的本地测试构建，未测并发导入或实际更新已有记录的吞吐率。[正确性检查](test-report.md#partial-unique-batch-inserts-20261211)
+
 <a id="partial-unique-integer-probe-cost-20261211"></a>
 
 ## 2026-12-11 · 导入新整数编号的查重耗时
