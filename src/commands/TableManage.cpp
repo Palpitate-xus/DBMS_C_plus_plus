@@ -42,6 +42,7 @@
 #include "common/SqlRecordText.h"
 #include "expression/StoredRegtypeValue.h"
 #include "expression/StoredRecordArrayKeys.h"
+#include "expression/StoredRecordArrayKeyHead.h"
 #include "executor/BoundedSortRuns.h"
 #include "executor/TypedSortSpill.h"
 #include "common/BooleanCodec.h"
@@ -6220,9 +6221,24 @@ public:
         return result;
     }
 
-    bool matches(size_t i, std::string existing, const ExprValue& candidate) const {
-        if (typed(i))
+    auto heads(const Key& key) const {
+        std::vector<std::optional<record_array_key_head::Key>> result;
+        result.reserve(key.size());
+        for (size_t i = 0; i < key.size(); ++i)
+            result.push_back(typed(i) ? record_array_key_head::fromDecoded(key[i], *declarations_[i]->arrayElement)
+                                      : std::nullopt);
+        return result;
+    }
+
+    bool matches(size_t i, std::string existing, const ExprValue& candidate,
+                 const std::optional<record_array_key_head::Key>& head) const {
+        if (typed(i)) {
+            if (head) {
+                const auto other = record_array_key_head::fromStorage(existing, *declarations_[i]->arrayElement);
+                if (other && !(*other == *head)) return false;
+            }
             return ExprEvaluator::compareArrayValues(prepare(i, std::move(existing)), candidate) == 0;
+        }
         return constraintColumnValuesEqual(table_.cols[columns_[i]], existing, candidate.value);
     }
 
@@ -16070,9 +16086,9 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
         std::optional<Removal> removal;
         DBStatus result = DBStatus::OK;
         if (!scan(view, [&](uint32_t page, uint16_t slot, const char* data, size_t len) {
-            if (result != DBStatus::OK) return;
+            if (result != DBStatus::OK) return true;
             const int64_t rid = StorageEngine::encodeRid(page, slot);
-            if (!match(rid, data, len)) return;
+            if (!match(rid, data, len)) return false;
 
             // UPDATE and DELETE hold the old heap row's lock until their
             // final status is published. Wait outside the page scan.
@@ -16080,7 +16096,7 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
             if (updateConflict) {
                 if (tuple) updateConflict->emplace(UniqueConflictVersion{rid, tuple->t_fields.t_xmin});
                 result = tuple ? DBStatus::DUPLICATE_KEY : DBStatus::CORRUPTED_DATA;
-                return;
+                return true;
             }
             if (tuple && view.commitLog && table.partitionType == TableSchema::PartitionType::None &&
                 !xmaxInvalid(tuple) && !xmaxIsLock(tuple)) {
@@ -16089,7 +16105,7 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
                 if (xid && xid != view.creatorTxnId && !checkedRemovals.count(candidate) &&
                     view.commitLog->getStatus(static_cast<TxnId>(xid)) != CommitLog::Status::Aborted) {
                     if (!removal) removal = candidate;
-                    return;
+                    return false;
                 }
             }
             if (conflictSnapshot && !tuple) {
@@ -16099,6 +16115,7 @@ DBStatus checkImmediateUniqueKey(StorageEngine& engine, const TableSchema& table
             } else {
                 result = DBStatus::DUPLICATE_KEY;
             }
+            return true;
         })) return DBStatus::IO_ERROR;
         if (result != DBStatus::OK) return result;
         if (!removal) return DBStatus::OK;
@@ -16921,6 +16938,58 @@ static bool compositeIndexEntryFromBuffer(
         engine,table,rowBuffer,dbname,!compositeMayReadVirtual(metadata,table));
     return compositeIndexEntry(
         metadata, table, values, dbname, entry, &engine);
+}
+
+template<class Visit>
+static bool probeRecordArrayUniqueIndex(StorageEngine& engine, PageAllocator& heap,
+        const std::string& database, const TableSchema& table, const StorageEngine::ReadView& view,
+        const std::vector<size_t>& columns,
+        const std::map<std::string, std::string>& values,
+        const std::vector<StorageEngine::IndexMetadata>& secondary,
+        const std::vector<StorageEngine::CompositeIndexInfo>& composite, const Visit& visit) {
+    BPTree* tree = nullptr;
+    std::string key;
+    if (columns.size() == 1) {
+        const auto& column = table.cols[columns.front()];
+        for (const auto& index : secondary) {
+            if (!index.isUnique || index.isExpression || !index.whereCondition.empty() ||
+                index.name != column.dataName) continue;
+            tree = engine.getSecondaryIndex(database, table.tablename, index.name);
+            key = canonicalColumnKeyValue(column, valueFromRowMap(values, index.name));
+            break;
+        }
+    } else {
+        std::vector<std::string> names;
+        names.reserve(columns.size());
+        for (size_t ordinal : columns) names.push_back(table.cols[ordinal].dataName);
+        for (const auto& index : composite) {
+            if (!index.isUnique || !index.whereCondition.empty() ||
+                !std::is_permutation(names.begin(), names.end(), index.columns.begin(), index.columns.end())) continue;
+            tree = engine.getCompositeIndexTree(database, table.tablename, index.name);
+            key = buildCompositeKeyFromRowMap(values, table, index.columns);
+            break;
+        }
+    }
+    if (!tree || key.empty()) return false;
+    const auto prefix = BPTree::normalizeKeyForComparison(key);
+    constexpr size_t maxProbeRows = 16, maxProbePages = 12;
+    std::vector<int64_t> positions;
+    if (tree->readOrderedKeyRange(prefix, prefix, maxProbeRows, maxProbePages, positions) !=
+            BPTree::LeafEntriesResult::Complete) return false;
+
+    // This legacy key can only supply a candidate, never prove absence.
+    // Volatile row versions, read failures, misses and different spellings
+    // return to the visibility-aware heap scan under the same logical lock.
+    for (const auto rid : positions) {
+        bool decided = false;
+        const auto check = [&](uint32_t page, uint16_t slot, const char* data, size_t size) {
+            decided = visit(page, slot, data, size);
+        };
+        if (!visitIndexedUniqueHeapTuple(engine.getLockManager(), heap, database, table, view, rid, check))
+            return false;
+        if (decided) return true;
+    }
+    return false;
 }
 
 // Validate an affected UNIQUE declaration before publishing its ordinary
@@ -34626,6 +34695,8 @@ DBStatus StorageEngine::insertInternal(
         const auto primaryKey = checkingPrimary ? std::optional{tbl.buildPKValue(actualValues)} : std::nullopt;
         const StoredUniqueKeyComparison comparison(*this, dbname, tbl, columns, !checkingPrimary);
         const auto typedKey = comparison.typed() ? comparison.prepare(values) : StoredUniqueKeyComparison::Key{};
+        const auto keyHeads = comparison.heads(typedKey);
+        const bool probeTyped = std::any_of(keyHeads.begin(), keyHeads.end(), [](const auto& head) { return !!head; });
         return checkImmediateUniqueKey(*this, tbl, columns, values,
             [&] { return foreignKeyReadView(); },
             [&](const ReadView& view, const auto& visit) {
@@ -34638,8 +34709,11 @@ DBStatus StorageEngine::insertInternal(
                 if (!heap) return false;
                 const auto visitTuple = [&](uint32_t pageId, uint16_t slot, const char* data, size_t size) {
                     noteScanSiread(dbname, tablename, encodeRid(pageId, slot));
-                    visit(pageId, slot, data, size);
+                    return visit(pageId, slot, data, size);
                 };
+                if (probeTyped && (!updateConflict || !tbl.rowLevelSecurity) &&
+                    probeRecordArrayUniqueIndex(*this, *heap, dbname, tbl, *scanView, columns,
+                        actualValues, secondaryIndexMetadata, compositeIndexMetadata, visitTuple)) return true;
                 if (primaryKey && !constraintNeedsCollationComparison(tbl, columns)) {
                     auto* index = getPKIndex(dbname, tablename);
                     if (!index || !index->isOpen()) return false;
@@ -34707,7 +34781,7 @@ DBStatus StorageEngine::insertInternal(
                     auto existing = comparison.typed(i)
                         ? detail::readStoredProjectionText(*this, dbname, tbl, column, row)
                         : extractColumnValue(row, tbl, column, dbname);
-                    if (comparison.typed() ? !comparison.matches(i, std::move(existing), typedKey[i]) :
+                    if (comparison.typed() ? !comparison.matches(i, std::move(existing), typedKey[i], keyHeads[i]) :
                             !constraintColumnValuesEqual(tbl.cols[column], existing, values[i])) return false;
                 }
                 return true;
@@ -42772,6 +42846,8 @@ DBStatus StorageEngine::updateInternal(
             }
             if (!keyChanged) return DBStatus::OK;
             const auto typedKey = comparison.typed() ? comparison.prepare(newValues) : StoredUniqueKeyComparison::Key{};
+            const auto keyHeads = comparison.heads(typedKey);
+            const bool probeTyped = std::any_of(keyHeads.begin(), keyHeads.end(), [](const auto& head) { return !!head; });
 
             const auto timing = declaredConstraintTiming(tbl, constraintName);
             if (context.inTransaction && context.txnDB == dbname && timing &&
@@ -42815,7 +42891,8 @@ DBStatus StorageEngine::updateInternal(
                     auto existing = comparison.typed(valueIndex)
                         ? detail::readStoredProjectionText(*this, dbname, tbl, columnIndex, otherRow)
                         : extractColumnValue(otherRow, tbl, columnIndex, dbname);
-                    if (comparison.typed() ? !comparison.matches(valueIndex, std::move(existing), typedKey[valueIndex]) :
+                    if (comparison.typed() ? !comparison.matches(valueIndex, std::move(existing), typedKey[valueIndex],
+                                                                  keyHeads[valueIndex]) :
                             !constraintColumnValuesEqual(tbl.cols[columnIndex], existing, newValues[valueIndex])) return false;
                 }
                 return true;
@@ -42834,6 +42911,12 @@ DBStatus StorageEngine::updateInternal(
                 noteScanSiread(dbname, tablename);
                 auto* heap = getPageAllocator(dbname, tablename);
                 if (!heap || heap != pa) return false;
+                if (probeTyped && probeRecordArrayUniqueIndex(*this, *heap, dbname, tbl, *scanView, columns,
+                        rowValues, secondaryIndexMetadata, compositeIndexMetadata,
+                        [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
+                            noteScanSiread(dbname, tablename, encodeRid(page, slot));
+                            return visit(page, slot, data, length);
+                        })) return true;
                 return scanVisibleUniqueHeap(lockManager_, *heap, dbname, tablename, tbl, *scanView,
                     [&](int64_t rid) { noteScanSiread(dbname, tablename, rid); }, visit);
             };
@@ -42850,6 +42933,7 @@ DBStatus StorageEngine::updateInternal(
             bool duplicate = false;
             if (!scan(*view, [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
                     if (!duplicate && checkRow(encodeRid(page, slot), data, length)) duplicate = true;
+                    return duplicate;
                 })) return DBStatus::IO_ERROR;
             if (duplicate) return DBStatus::DUPLICATE_KEY;
             if (!alreadyRecordedForRow) statementPrimaryKeys.emplace_back(rid, std::move(newValues));

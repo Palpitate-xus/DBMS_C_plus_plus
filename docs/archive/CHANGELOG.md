@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 给包裹清单排序时，2 公斤排在 10 公斤前面
+
+查询按数字比较重量，不按写法比较。所以两张清单如果只差 `1.0` 和 `1.00` 这两种写法，也会被视为相同。
+
+[使用说明](../MANUAL.md#compare-whole-record-arrays) · [测试结果](../test-report.md#stored-record-array-comparison-20261211) · [查询耗时](../performance-report-2026-10-30.md#stored-record-array-comparison-cost-20261211)
+
 ## 2026-12-11 · 给包裹加上重量，照样能按订单编号快速查找
 
 包裹清单里多了一个重量字段，原来用于按订单编号快速查找的索引不用删掉重建。

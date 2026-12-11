@@ -15,10 +15,13 @@ def main():
     client = runner.load_protocol_client()
     reference = '--reference18' in sys.argv
     upgrade = os.environ.get('DBMS_RECORD_UNIQUE_UPGRADE_FROM')
+    modern_upgrade = os.environ.get('DBMS_RECORD_UNIQUE_MODERN_UPGRADE_FROM')
+    assert not (upgrade and modern_upgrade)
+    source = upgrade or modern_upgrade
     destination = os.path.abspath(runner.DBMS_MAIN)
     server = None
     if reference:
-        assert not upgrade
+        assert not source
         host, port, user, database, password = runner._reference_connection_settings()
 
         def connect():
@@ -29,8 +32,8 @@ def main():
         sock = connect()
         runner.verify_reference_version(client, sock)
     else:
-        if upgrade:
-            runner.DBMS_MAIN = os.path.abspath(upgrade)
+        if source:
+            runner.DBMS_MAIN = os.path.abspath(source)
         server = runner.start_ours(client)
 
         def connect():
@@ -74,6 +77,24 @@ def main():
 
     try:
         create('TYPE', item, 'AS (n numeric, label text)')
+        if modern_upgrade:
+            create('TABLE', 'typed_probe_upgraded', f'(k int PRIMARY KEY, bucket int, parts {item}[])')
+            create('UNIQUE INDEX', 'typed_probe_upgraded_key', 'ON typed_probe_upgraded(bucket,parts)')
+            sql(f'INSERT INTO typed_probe_upgraded VALUES (1,1,{one})', 'INSERT 0 1')
+            sql('CHECKPOINT', 'CHECKPOINT')
+            sql('BEGIN', 'BEGIN', ready=b'T')
+            sql(f'INSERT INTO typed_probe_upgraded VALUES (2,2,{two})', 'INSERT 0 1', ready=b'T')
+            sql("PREPARE TRANSACTION 'typed_probe_upgraded_pending'", 'PREPARE TRANSACTION')
+            server['process'].args[0] = destination
+            restart()
+            sql("SET lock_timeout='300ms'", 'SET')
+            sql(f'INSERT INTO typed_probe_upgraded VALUES (3,1,{one})', state='23505')
+            sql(f'INSERT INTO typed_probe_upgraded VALUES (3,1,{equivalent})', state='23505')
+            sql(f'INSERT INTO typed_probe_upgraded VALUES (3,2,{two})', state='55P03')
+            sql("COMMIT PREPARED 'typed_probe_upgraded_pending'", 'COMMIT PREPARED')
+            sql(f'INSERT INTO typed_probe_upgraded VALUES (3,2,{two})', state='23505')
+            order('typed_probe_upgraded', [1, 2])
+            sql('RESET lock_timeout', 'RESET')
         if upgrade:
             create('TABLE', 'typed_unique_legacy', f'(k int PRIMARY KEY, parts {item}[])')
             create('UNIQUE INDEX', 'typed_unique_legacy_key', 'ON typed_unique_legacy(parts)')
@@ -145,6 +166,12 @@ def main():
         sql('ALTER TABLE typed_unique_build ADD CONSTRAINT typed_unique_build_check UNIQUE(parts)', state='23505')
         sql('DELETE FROM typed_unique_build WHERE k=129', 'DELETE 1')
         create('UNIQUE INDEX', 'typed_unique_build_key', 'ON typed_unique_build(parts)')
+        # The legacy prefix for these rows is shared by more than the
+        # candidate budget. Neither a true hit nor a distinct tail may
+        # depend on only the first rows in that run.
+        sql(f"INSERT INTO typed_unique_build VALUES (129,ARRAY[ROW(1.0,repeat('x',220)||'1')::{item}])", state='23505')
+        sql(f"INSERT INTO typed_unique_build VALUES (129,ARRAY[ROW(1.0,repeat('x',220)||'new')::{item}])", 'INSERT 0 1')
+        sql('DELETE FROM typed_unique_build WHERE k=129', 'DELETE 1')
         sql('REINDEX INDEX typed_unique_build_key', 'REINDEX')
         order('typed_unique_build', range(1, 129))
 
@@ -157,6 +184,14 @@ def main():
         sql(f'INSERT INTO typed_unique_rows VALUES (3,{one},0) ON CONFLICT (parts) DO NOTHING', 'INSERT 0 0')
         sql(f'INSERT INTO typed_unique_rows VALUES (3,{one},7) ON CONFLICT (parts) DO UPDATE SET mark=excluded.mark RETURNING k,mark',
             'INSERT 0 1', [['1','7']])
+        for spelling in ('+01e0', '0001.0000', '10e-1'):
+            exponent = literal(array_body(f'({spelling},x)'))
+            sql(f'INSERT INTO typed_unique_rows VALUES (3,{exponent},0) ON CONFLICT (parts) DO NOTHING', 'INSERT 0 0')
+        negative_small = literal(array_body('(-0.001e-3,x)'))
+        alternate_small = literal(array_body('(-.0000010,x)'))
+        sql(f'INSERT INTO typed_unique_rows VALUES (9,{negative_small},0)', 'INSERT 0 1')
+        sql(f'INSERT INTO typed_unique_rows VALUES (7,{alternate_small},0)', state='23505')
+        sql('DELETE FROM typed_unique_rows WHERE k=9', 'DELETE 1')
         sql(f"INSERT INTO typed_unique_rows VALUES (3,{different_start},0),(4,'{{NULL}}',0),(5,NULL,0),(6,NULL,0)", 'INSERT 0 4')
         sql("INSERT INTO typed_unique_rows VALUES (7,'{NULL}',0)", state='23505')
         sql('REINDEX INDEX typed_unique_rows_key', 'REINDEX')
@@ -206,6 +241,35 @@ def main():
                 sql('COMMIT', 'COMMIT')
             waiting.result(timeout=runner.wire_timeout())
         order('typed_unique_concurrent', [1])
+
+        with connect() as other:
+            sql('BEGIN ISOLATION LEVEL REPEATABLE READ', 'BEGIN', ready=b'T')
+            sql('SELECT k FROM typed_unique_concurrent ORDER BY k', 'SELECT 1', [['1']], ready=b'T')
+            sql(f'INSERT INTO typed_unique_concurrent VALUES (2,{two})', 'INSERT 0 1', connection=other)
+            sql(f'INSERT INTO typed_unique_concurrent VALUES (3,{two}) ON CONFLICT (parts) DO NOTHING',
+                state='40001', ready=b'E')
+            sql('ROLLBACK', 'ROLLBACK')
+            order('typed_unique_concurrent', [1, 2])
+
+        # A pending DELETE can already remove the physical index entry.
+        # A missing raw key must not allow a duplicate before its decision.
+        with connect() as other, ThreadPoolExecutor(max_workers=1) as workers:
+            retry = f'INSERT INTO typed_unique_concurrent VALUES (3,{two})'
+            for decision in ('ROLLBACK', 'COMMIT'):
+                sql('BEGIN', 'BEGIN', ready=b'T')
+                sql('DELETE FROM typed_unique_concurrent WHERE k=2', 'DELETE 1', ready=b'T')
+                should_fail = decision == 'ROLLBACK'
+                waiting = workers.submit(sql, retry, tag=None if should_fail else 'INSERT 0 1',
+                                         state='23505' if should_fail else None, connection=other)
+                try:
+                    waiting.result(timeout=.2)
+                    raise AssertionError('physical index miss bypassed a pending DELETE')
+                except TimeoutError:
+                    pass
+                finally:
+                    sql(decision, decision)
+                waiting.result(timeout=runner.wire_timeout())
+            order('typed_unique_concurrent', [1, 3])
 
         create('TYPE', 'typed_unique_json_item', 'AS (payload json)')
         create('TABLE', 'typed_unique_json', '(k int PRIMARY KEY, bucket int, parts typed_unique_json_item[])')
