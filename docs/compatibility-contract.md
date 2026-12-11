@@ -2,13 +2,21 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="partial-conflict-target-scope"></a>
+
+## 2026-12-11 · 导入时用条件选择检查重复的索引
+
+普通表支持 `ON CONFLICT (键列) WHERE 条件 DO UPDATE` 和 `DO NOTHING`。索引键列按集合匹配，条件可以用受支持的整数比较、布尔条件、空值判断及逻辑组合证明索引适用。已绑定的整数和布尔参数可以参与判断。整列唯一索引也可以匹配相同的键列。找不到适用索引时返回 `42P10`。
+
+检查一条待写入记录时，使用各个已选索引自己的条件。指定的冲突目标不会消除其他唯一检查。`DO UPDATE SET` 后的 `WHERE` 仍用来决定要不要改掉那条已有记录。复杂目标表达式、表达式键、自定义排序规则和运算符类，以及分区和启用行级权限的更新场景仍待补齐。[用法](MANUAL.md#partial-conflict-target) · [验证](test-report.md#partial-conflict-target-20261211)
+
 <a id="unique-partial-index-scope"></a>
 
 ## 2026-12-11 · 只对符合条件的记录查重
 
 普通持久表支持使用一个或多个普通列作为部分唯一 B 树的键。`WHERE` 可以使用受支持的整数和布尔比较、空值判断及其逻辑组合。记录满足 `WHERE` 才参加查重，参与比较的任一键列为 SQL 空值时可以保留多条。`INCLUDE` 列只随索引定义记录。建索引、重建、插入和更新都检查这条规则。
 
-无目标的 `ON CONFLICT DO NOTHING` 可以跳过此类冲突。如果指定目标列，却只有部分唯一索引，返回 `42P10`。带条件的冲突目标推导、表达式键、自定义排序规则和运算符类、`NULLS NOT DISTINCT`、并发创建及分区场景仍待实现或验证。[用法](MANUAL.md#unique-partial-index) · [验证](test-report.md#unique-partial-index-20261211)
+无目标的 `ON CONFLICT DO NOTHING` 可以跳过此类冲突。指定目标列时，可以附上条件选择部分唯一索引。表达式键、自定义排序规则和运算符类、`NULLS NOT DISTINCT`、并发创建及分区场景仍待实现或验证。[用法](MANUAL.md#unique-partial-index) · [验证](test-report.md#unique-partial-index-20261211)
 
 <a id="partial-btree-query-scope"></a>
 

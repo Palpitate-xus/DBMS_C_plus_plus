@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 重复导入未发货订单时可以更新旧记录
+
+导入普通表时，可以指定仅检查符合条件的订单编号，并在已有订单时跳过或更新。并发写入会等待另一个事务提交或回滚，再检查该写入应该更新旧行还是插入新行。[用法](MANUAL.md#partial-conflict-target) · [验证](test-report.md#partial-conflict-target-20261211) · [耗时](performance-report-2026-10-30.md#partial-conflict-target-cost-20261211)
+
 ## 2026-12-11 · 可以只检查未发货订单的编号
 
 普通表的部分唯一索引按建索引时指定的条件查重。记录改成满足条件时，也要检查是否有重复的键。已经验证提交与回滚时的并发等待、批量导入回滚、重建、强制重启和列改名。[用法](MANUAL.md#unique-partial-index) · [验证](test-report.md#unique-partial-index-20261211) · [耗时](performance-report-2026-10-30.md#unique-partial-index-cost-20261211)

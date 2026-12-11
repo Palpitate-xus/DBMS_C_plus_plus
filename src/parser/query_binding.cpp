@@ -4288,6 +4288,10 @@ public:
                                            assignments[i].type,assignments[i].typeMod);
             }
             auto scopes = outer; scopes.insert(scopes.begin(), {target});
+            if (insert->conflictTargetPredicate) {
+                const std::vector<Namespace> targetScope{{target}};
+                expression(insert->conflictTargetPredicate, targetScope);
+            }
             auto conflictScopes = scopes;
             if (SQLParser::toLower(insert->conflictAction) == "do update") {
                 // EXCLUDED is a logical transition row with the complete
@@ -5155,6 +5159,7 @@ void Binder::rebase(Stmt& root, size_t offset) {
         } else if (auto* insert = dynamic_cast<InsertStmt*>(&statement)) {
             for (auto& row : insert->values) for (auto& value : row) expr(value);
             if (insert->selectSource) stmt(*insert->selectSource);
+            expr(insert->conflictTargetPredicate);
             for (auto& value : insert->conflictUpdateSet) expr(value.second);
             expr(insert->conflictWhere); items(insert->returning);
         } else if (auto* update = dynamic_cast<UpdateStmt*>(&statement)) {

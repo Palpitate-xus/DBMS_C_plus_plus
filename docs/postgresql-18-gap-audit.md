@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 按部分唯一索引处理导入冲突
+
+普通表可以用冲突目标的 `WHERE` 选择部分唯一索引，并按已选索引的实际行条件执行跳过或更新。受测的范围包含多个同时匹配的索引、不同索引的独立冲突、并发事务、重建与强制重启。`DML-02`、`IDX-10` 和 `CONS-01` 保持部分实现。任意表达式、指定排序规则、分区和完整的并发推测插入仍待补齐。[验证](test-report.md#partial-conflict-target-20261211) · [耗时](performance-report-2026-10-30.md#partial-conflict-target-cost-20261211)
+
 ## 2026-12-11 · 唯一 B 树可以只覆盖符合条件的记录
 
-普通列可组合成部分唯一键。创建、重建及写入时，只对索引条件为真的记录检查重复。单列索引可以与同列普通索引共存，覆盖条件成立时可用于受支持的查找。`CONS-01`、`IDX-10` 和 `IDX-15` 保持部分实现。带条件的冲突目标、表达式唯一键、`NULLS NOT DISTINCT` 和并发创建仍待补齐。[验证](test-report.md#unique-partial-index-20261211) · [耗时](performance-report-2026-10-30.md#unique-partial-index-cost-20261211)
+普通列可组合成部分唯一键。创建、重建及写入时，只对索引条件为真的记录检查重复。单列索引可以与同列普通索引共存，覆盖条件成立时可用于受支持的查找。`CONS-01`、`IDX-10` 和 `IDX-15` 保持部分实现。表达式唯一键、`NULLS NOT DISTINCT` 和并发创建仍待补齐。[验证](test-report.md#unique-partial-index-20261211) · [耗时](performance-report-2026-10-30.md#unique-partial-index-cost-20261211)
 
 ## 2026-12-11 · 查询满足条件时使用部分 B 树
 

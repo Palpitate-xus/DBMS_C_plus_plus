@@ -13,12 +13,15 @@
 #include "catalog/CatalogService.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
+#include "commands/PartialBtreePredicate.h"
 #include "commands/TriggerTransitionScope.h"
 #include "commands/StoredRecordArrayPoint.h"
 #include "commands/StoredRowNull.h"
 #include "commands/ViewWriteShape.h"
+#include "common/BooleanCodec.h"
 #include "common/DbError.h"
 #include "common/Config.h"
+#include "common/IntegerTextCodec.h"
 #include "common/SqlSyntax.h"
 #include "expression/ExprEvaluator.h"
 #include "expression/IdentityValue.h"
@@ -724,9 +727,8 @@ bool supportsConflict(const InsertStmt& stmt) {
     const std::string action = lower(stmt.conflictAction);
     const bool hasArbiter = !stmt.conflictTarget.empty() ||
         !stmt.conflictConstraint.empty();
-    // DO NOTHING may be target-less or explicitly constrained; DO UPDATE is
-    // admitted for materialized VALUES/SELECT input and is constraint-backed by
-    // buildConflictUpdatePlan().
+    // DO NOTHING may omit the target. DO UPDATE requires an inferred key or
+    // a named constraint and an input this bridge can materialize.
     if (action.empty()) return true;
     if (action == "do nothing") {
         if (!hasArbiter) return !stmt.conflictWhere;
@@ -734,8 +736,8 @@ bool supportsConflict(const InsertStmt& stmt) {
                (stmt.defaultValues || stmt.selectSource != nullptr || !stmt.values.empty());
     }
     return action == "do update" && hasArbiter &&
-           !stmt.defaultValues &&
-           (stmt.selectSource != nullptr || !stmt.values.empty());
+           ((stmt.defaultValues && stmt.conflictTargetPredicate) ||
+            stmt.selectSource != nullptr || !stmt.values.empty());
 }
 
 bool supportsInsert(const InsertStmt& stmt) {
@@ -1001,12 +1003,106 @@ bool sameColumnSet(const std::vector<size_t>& left,
     return lhs == rhs;
 }
 
+std::unique_ptr<LiteralExpr> conflictTargetLiteralCast(const Expr* expression) {
+    if (!expression || expression->preparedSubquery) return {};
+    const Expr* operand;
+    std::string spelling;
+    if (const auto* cast = dynamic_cast<const CastExpr*>(expression)) {
+        if (!cast->typeMods.empty()) return {};
+        operand = cast->operand.get();
+        spelling = cast->typeName;
+    } else {
+        const auto* postfix = dynamic_cast<const BinaryOpExpr*>(expression);
+        if (!postfix || postfix->op != "::") return {};
+        const auto* type = dynamic_cast<const LiteralExpr*>(postfix->right.get());
+        if (!type) return {};
+        operand = postfix->left.get();
+        spelling = type->value;
+    }
+    CatalogManager::QualifiedName name;
+    if (!CatalogManager::parseQualifiedName(spelling, name, true)) return {};
+    const auto type = ExprHelper::canonicalResultTypeName(name.name);
+    if (name.schema != "pg_catalog" && (!name.schema.empty() || spelling != type)) return {};
+    const auto* input = dynamic_cast<const LiteralExpr*>(operand);
+    const bool literal = input && !input->preparedSubquery && input->typeName.empty();
+    auto text = literal ? input->value : std::string{};
+    const bool quoted = text.size() >= 2 && text.front() == '\'' && text.back() == '\'';
+    if (quoted) text = text.substr(1, text.size() - 2);
+    auto folded = std::make_unique<LiteralExpr>();
+    if (type == "boolean") {
+        std::optional<bool> value;
+        if (quoted) value = parsePostgresBoolean(text);
+        else if (const auto boolean = partial_btree::booleanLiteral(input)) value = *boolean != 0;
+        if (!value) return {};
+        folded->value = *value ? "true" : "false";
+    } else {
+        const auto oid = partial_btree::integerOid(type);
+        if (!oid) return {};
+        if (!quoted) {
+            const auto value = index_predicate::integerLiteral(operand);
+            if (!value) return {};
+            text = std::to_string(*value);
+        }
+        const auto parsed = parsePostgresIntegerText(text, oid == 21 ? 16 : oid == 23 ? 32 : 64);
+        if (parsed.error != IntegerTextError::None) return {};
+        folded->value = std::to_string(parsed.value);
+    }
+    return folded;
+}
+
+std::optional<partial_btree::Atom> conflictTargetCastComparison(const BinaryOpExpr* binary,
+    const TableSchema& table, size_t source) {
+    if (!binary || binary->preparedSubquery || binary->predicateCollation || binary->rowComparison)
+        return {};
+    const auto* left = dynamic_cast<const ColumnRefExpr*>(binary->left.get());
+    const auto* field = left ? left : dynamic_cast<const ColumnRefExpr*>(binary->right.get());
+    if (!field) return {};
+    auto literal = conflictTargetLiteralCast(left ? binary->right.get() : binary->left.get());
+    if (!literal) return {};
+    // Wire and SQL prepared inputs arrive as typed literal casts. Retain the
+    // original comparison identity and give the proof the decoded primitive.
+    BinaryOpExpr folded;
+    folded.op = binary->op;
+    folded.comparison = binary->comparison;
+    (left ? folded.left : folded.right) = std::make_unique<ColumnRefExpr>(*field);
+    (left ? folded.right : folded.left) = std::move(literal);
+    return partial_btree::atom(&folded, table, source);
+}
+
+std::optional<partial_btree::Alternatives> conflictTargetFacts(const Expr* input,
+    const TableSchema& table, size_t source, size_t depth = 0) {
+    if (!input || input->preparedSubquery || depth >= 32) return {};
+    if (const auto literal = partial_btree::booleanLiteral(input))
+        return *literal ? partial_btree::Alternatives(1) : partial_btree::Alternatives{};
+    if (const auto atom = partial_btree::atom(input, table, source))
+        return partial_btree::Alternatives{{{atom->column, atom->values}}};
+    const auto* binary = dynamic_cast<const BinaryOpExpr*>(input);
+    if (const auto atom = conflictTargetCastComparison(binary, table, source))
+        return partial_btree::Alternatives{{{atom->column, atom->values}}};
+    const bool both = partial_btree::junction(binary, "and");
+    if (!both && !partial_btree::junction(binary, "or")) return {};
+    auto left = conflictTargetFacts(binary->left.get(), table, source, depth + 1);
+    auto right = conflictTargetFacts(binary->right.get(), table, source, depth + 1);
+    if (both) {
+        // Unproved conjuncts can only narrow the target. Every branch of an
+        // OR still needs proof before it can choose a partial index.
+        if (!left) return right;
+        if (!right) return left;
+        if (!partial_btree::conjoin(*left, *right)) return {};
+    } else {
+        if (!left || !right || left->size() + right->size() > partial_btree::maxAlternatives) return {};
+        left->insert(left->end(), std::make_move_iterator(right->begin()), std::make_move_iterator(right->end()));
+    }
+    return left;
+}
+
 bool resolveConflictTarget(const InsertStmt& stmt, const TableSchema& table,
                            const std::string& currentDB,
                            const std::string& tableName,
                            std::vector<std::string>& targetColumns,
-                           bool* namedConstraintFound = nullptr,
-                           bool* matchingPartialIndex = nullptr) {
+                           bool* namedConstraintFound, bool* matchingPartialIndex,
+                           const std::optional<partial_btree::Alternatives>& targetFacts,
+                           std::vector<std::string>& partialPredicates) {
     if (namedConstraintFound) *namedConstraintFound = false;
     if (matchingPartialIndex) *matchingPartialIndex = false;
     targetColumns.clear();
@@ -1151,6 +1247,20 @@ bool resolveConflictTarget(const InsertStmt& stmt, const TableSchema& table,
     // Standalone CREATE UNIQUE INDEX definitions live in the index sidecar,
     // not TableSchema.  They participate in PostgreSQL-style conflict target
     // inference just like table-level UNIQUE constraints.
+    const auto coversTarget = [&](const std::string& predicate) {
+        if (predicate.empty()) {
+            partialPredicates.clear();
+            return true;
+        }
+        *matchingPartialIndex = true;
+        if (!targetFacts || targetFacts->empty()) return false;
+        const auto required = GeneratedColumnProgram::parseDefinition(predicate);
+        if (std::all_of(targetFacts->begin(), targetFacts->end(), [&](const auto& branch) {
+                return partial_btree::implies(required.get(), table, branch) == true;
+            }) && std::find(partialPredicates.begin(), partialPredicates.end(), predicate) == partialPredicates.end())
+            partialPredicates.push_back(predicate);
+        return false;
+    };
     for (const auto& index :
          g_engine.getIndexMetadata(currentDB, tableName)) {
         if (!index.isUnique || index.isExpression) {
@@ -1161,8 +1271,7 @@ bool resolveConflictTarget(const InsertStmt& stmt, const TableSchema& table,
             if (table.cols[columnIndex].dataName == index.name &&
                 targetIndices.size() == 1 &&
                 targetIndices.front() == columnIndex) {
-                if (index.whereCondition.empty()) return true;
-                if (matchingPartialIndex) *matchingPartialIndex = true;
+                if (coversTarget(index.whereCondition)) return true;
             }
         }
     }
@@ -1186,18 +1295,15 @@ bool resolveConflictTarget(const InsertStmt& stmt, const TableSchema& table,
         }
         if (!indexColumns.empty() &&
             sameColumnSet(targetIndices, indexColumns)) {
-            if (index.whereCondition.empty()) return true;
-            if (matchingPartialIndex) *matchingPartialIndex = true;
+            if (coversTarget(index.whereCondition)) return true;
         }
     }
-    return false;
+    return !partialPredicates.empty();
 }
 
 bool buildConflictUpdatePlan(const InsertStmt& stmt, const InsertStmt& boundStmt,
                              const TableSchema& table,
                              const std::string& currentDB,
-                             const std::string& physicalTable,
-                             std::vector<std::string>& targetColumns,
                              const std::string& targetTable,
                              SqlRow& updates,
                              std::map<std::string, const Expr*>& expressionUpdates,
@@ -1205,11 +1311,6 @@ bool buildConflictUpdatePlan(const InsertStmt& stmt, const InsertStmt& boundStmt
                              std::set<std::string>& whereExcludedColumns) {
     if (lower(stmt.conflictAction) != "do update" ||
         stmt.conflictUpdateSet.empty()) {
-        return false;
-    }
-
-    if (!resolveConflictTarget(stmt, table, currentDB, physicalTable,
-                               targetColumns)) {
         return false;
     }
 
@@ -3256,7 +3357,8 @@ static bool collectUpdateColumnDemand(const Expr* expression,
         });
     }
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression)) {
-        if (binary->compositeField) return collectUpdateColumnDemand(binary->left.get(), table, columns);
+        if (binary->compositeField || binary->op == "::")
+            return collectUpdateColumnDemand(binary->left.get(), table, columns);
         static const std::set<std::string> supported = {
             "+", "-", "*", "/", "%", "=", "<>", "!=", "<", ">", "<=", ">=", "and", "or"
         };
@@ -3627,6 +3729,16 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         return true;
     }
 
+    std::optional<DmlStatementScope> statementScope;
+    if (stmt.conflictTargetPredicate) {
+        statementScope.emplace(g_engine, s.currentDB);
+        if (!statementScope->ready())
+            throw DbError("58030", "could not start INSERT statement transaction");
+        // Keep the inferred definitions stable through the physical write.
+        const auto status = g_engine.ensureDatabaseTransactionOwnership(s.currentDB);
+        if (status != DBStatus::OK)
+            throw DbError(sqlstateForDBStatus(status), "could not acquire database transaction ownership");
+    }
     const TableSchema table = g_engine.getTableSchema(s.currentDB, resolvedTable);
     if (table.tablename != resolvedTable)
         throw DbError("42P01", "could not open INSERT target " + requestedTable);
@@ -3735,6 +3847,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
     std::shared_ptr<PreparedQuery> preparedInsert;
     if (stmt.selectSource || !stmt.values.empty() || !stmt.returning.empty() || stmt.conflictWhere ||
+            stmt.conflictTargetPredicate ||
             (stmt.defaultValues && table.partitionType == TableSchema::PartitionType::None &&
              lower(stmt.conflictAction) != "do update") ||
             (stmt.defaultValues && (!stmt.conflictTarget.empty() || !stmt.conflictConstraint.empty()))) {
@@ -3779,13 +3892,28 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     std::map<std::string, const Expr*> conflictExpressionUpdates;
     std::map<std::string, std::set<std::string>> conflictExpressionSources;
     std::set<std::string> conflictWhereExcludedColumns;
+    std::set<std::string> conflictTargetReads;
+    std::vector<std::string> partialPredicates;
 
     if (conflictUpdate || (ignoreDuplicate && hasConflictArbiter)) {
         bool namedConstraintFound = false;
         bool matchingPartialIndex = false;
+        std::optional<partial_btree::Alternatives> targetFacts;
+        if (stmt.conflictTargetPredicate) {
+            const auto* bound = preparedInsert ? dynamic_cast<const InsertStmt*>(preparedInsert->ast.get()) : nullptr;
+            if (!bound || !bound->conflictTargetPredicate)
+                throw DbError("XX000", "ON CONFLICT lost its bound target predicate");
+            const auto source = std::find_if(preparedInsert->sourceRanges.begin(), preparedInsert->sourceRanges.end(),
+                [&](const auto& range) { return range.owner == bound && !range.source && !range.relationName.empty(); });
+            if (source == preparedInsert->sourceRanges.end())
+                throw DbError("XX000", "ON CONFLICT lost its target relation");
+            if (!collectUpdateColumnDemand(bound->conflictTargetPredicate.get(), table, conflictTargetReads))
+                throw DbError("0A000", "unsupported ON CONFLICT target predicate");
+            targetFacts = conflictTargetFacts(bound->conflictTargetPredicate.get(), table, source->ordinal);
+        }
         if (!resolveConflictTarget(stmt, table, s.currentDB, resolvedTable,
-                                   conflictTarget, &namedConstraintFound, &matchingPartialIndex)) {
-            if (matchingPartialIndex)
+                conflictTarget, &namedConstraintFound, &matchingPartialIndex, targetFacts, partialPredicates)) {
+            if (stmt.conflictTargetPredicate || matchingPartialIndex)
                 throw DbError("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification");
             if (!stmt.conflictConstraint.empty()) {
                 const std::string constraint = identifier(
@@ -3821,18 +3949,23 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         if (columns.size() == conflictTarget.size()) {
             conflictArbiter.emplace(StorageEngine::InsertConflictTarget{
                 table.physicalRelationId, std::move(columns), identifier(stmt.conflictConstraint),
-                false, conflictUpdate, std::nullopt});
+                false, conflictUpdate, std::nullopt, std::move(partialPredicates)});
         }
     }
+    if (stmt.conflictTargetPredicate && !conflictArbiter)
+        throw DbError("0A000", "ON CONFLICT with a target predicate requires a supported ordinary table");
 
     if (stmt.defaultValues && ignoreDuplicate && hasConflictArbiter && !conflictArbiter) {
         fallback = true;
         return false;
     }
-    if (conflictArbiter && !sessionIsAdmin(s) && !isTempTable(s, requestedTable) &&
-            !g_engine.hasColumnPermission(s.currentDB, resolvedTable, effectiveSessionRole(s),
-                                          StorageEngine::TablePrivilege::Select, conflictTarget))
-        throw DbError("42501", "permission denied for table " + requestedTable);
+    if (conflictArbiter && !sessionIsAdmin(s) && !isTempTable(s, requestedTable)) {
+        conflictTargetReads.insert(conflictTarget.begin(), conflictTarget.end());
+        const std::vector<std::string> columns(conflictTargetReads.begin(), conflictTargetReads.end());
+        if (!g_engine.hasColumnPermission(s.currentDB, resolvedTable, effectiveSessionRole(s),
+                                           StorageEngine::TablePrivilege::Select, columns))
+            throw DbError("42501", "permission denied for table " + requestedTable);
+    }
 
     if (conflictUpdate) {
         if (!checkTablePrivilege(s, requestedTable,
@@ -3841,8 +3974,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         }
         const auto* boundInsert = preparedInsert ? dynamic_cast<const InsertStmt*>(preparedInsert->ast.get()) : nullptr;
         if (!boundInsert) throw DbError("XX000", "ON CONFLICT has no bound INSERT");
-        if (!buildConflictUpdatePlan(stmt, *boundInsert, table, s.currentDB, resolvedTable,
-                                     conflictTarget, requestedTable,
+        if (!buildConflictUpdatePlan(stmt, *boundInsert, table, s.currentDB, requestedTable,
                                      conflictUpdates,
                                      conflictExpressionUpdates, conflictExpressionSources,
                                      conflictWhereExcludedColumns)) {
@@ -3880,14 +4012,15 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     const bool plainInsert = !conflictUpdate && table.partitionType == TableSchema::PartitionType::None;
     const bool statementHandlesFailure = !table.rowLevelSecurity &&
         (conflictArbiter.has_value() || (!ignoreDuplicate && !conflictUpdate));
-    std::optional<DmlStatementScope> statementScope;
     StorageEngine::InsertBatchSchema batchSchema(statementHandlesFailure);
     bool insertBeforeRan = false;
+    bool insertBeforeStarted = false;
     const auto startPlainInsert = [&] {
-        if (!plainInsert || statementScope) return;
-        statementScope.emplace(g_engine, s.currentDB);
+        if (!plainInsert || insertBeforeStarted) return;
+        if (!statementScope) statementScope.emplace(g_engine, s.currentDB);
         if (!statementScope->ready())
             throw DbError("58030", "could not start INSERT statement transaction");
+        insertBeforeStarted = true;
         insertBeforeRan = g_engine.beginInsertStatementTriggers(s.currentDB, table, batchSchema);
     };
     std::vector<SqlRow> pendingRows;
@@ -9720,6 +9853,8 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
         const auto* stmt = dynamic_cast<const InsertStmt*>(parsed.stmt.get());
         if (!stmt) return false;
         error = executeInsert(*stmt, s, fallback, rawSql.empty() ? sql : rawSql);
+        if (fallback && stmt->conflictTargetPredicate)
+            throw DbError("0A000", "unsupported INSERT with an ON CONFLICT target predicate");
     } else if (parsedCmd == SqlCommand::Update) {
         const auto* stmt = dynamic_cast<const UpdateStmt*>(parsed.stmt.get());
         if (!stmt) return false;

@@ -4,6 +4,36 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="partial-conflict-target-cost-20261211"></a>
+
+## 2026-12-11 · 重复导入未发货订单的耗时
+
+测试表为 `orders(id int, order_no int, shipped boolean, note text, pad char(900) DEFAULT 'x')`。分别测量 1,024 行和 4,096 行。每组用 `COPY` 按 `id = (53*k) % N` 的顺序导入 `N` 行，`order_no = id + 1000`，`note` 为 `seed`，`id` 能被 4 整除时才标记为未发货。再添加一笔已发货订单，复用测试编号 1684。
+
+```sql
+INSERT INTO orders(id, order_no, shipped, note) VALUES (2048, 1684, true, 'shipped');
+CREATE UNIQUE INDEX orders_waiting ON orders(order_no) WHERE NOT shipped;
+ANALYZE orders;
+
+INSERT INTO orders(id, order_no, shipped, note) VALUES (4096, 1684, false, 'new-0')
+ON CONFLICT(order_no) WHERE NOT shipped DO UPDATE SET note=excluded.note RETURNING id,note;
+INSERT INTO orders(id, order_no, shipped, note) VALUES (4097, 9001, false, 'inserted')
+ON CONFLICT(order_no) WHERE NOT shipped DO UPDATE SET note=excluded.note RETURNING id,note;
+```
+
+两组运行相同的 SQL 和索引定义，均用 GCC 13.3、C++17 和 `-O0` 构建。对照组在 `checkUniqueKey` 同时要求 `predicate.empty()` 才能尝试整数索引查找，因而通过扫描表查找部分唯一索引的冲突。正式版本尝试直接从索引定位候选，再核对记录和可见性。固定客户端和服务端到同一 CPU，预热两轮，再交替先后顺序记录九轮请求到就绪消息的耗时。逐次检查两个写入的返回值，并核对编号 1684 的已发货订单仍保留原样。每轮删除编号 9001 的测试记录并核对已删除。[功能测试](test-report.md#partial-conflict-target-20261211)
+
+表中为中位耗时，括号内是九次测量的最小值到最大值，单位为毫秒。
+
+| 种子行数 | 操作 | 从表查找 | 先尝试索引 |
+| ---: | --- | ---: | ---: |
+| 1,024 | 更新已有未发货订单 | 64.56（48.53–180.99） | 52.22（32.63–85.54） |
+| 1,024 | 插入新编号 | 84.68（53.87–241.47） | 64.12（46.28–160.90） |
+| 4,096 | 更新已有未发货订单 | 163.03（135.42–290.15） | 65.96（40.66–71.31） |
+| 4,096 | 插入新编号 | 158.09（136.75–188.00） | 158.25（126.89–267.71） |
+
+4,096 行时，更新已有编号的中位耗时降低约 60%。插入新编号仍要查表，较大规模的两组中位数接近，较小规模的样本耗时有较大波动。计时覆盖本机预热后的单条写入。两组程序的 SHA-256 前缀为 `f7cce734` 和 `e0e2f1b7`。
+
 <a id="unique-partial-index-cost-20261211"></a>
 
 ## 2026-12-11 · 只检查部分记录时的写入耗时

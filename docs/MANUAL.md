@@ -5117,6 +5117,21 @@ CREATE UNIQUE INDEX orders_one_waiting ON orders (order_no) WHERE NOT shipped;
 
 如果编号 420 已有一笔未发货订单，新增同编号的未发货订单或把同编号订单改回未发货都会收到 `23505`。已发货或发货状态为空的订单可以重复使用该编号。未发货订单的编号为空时也可以保留多条。这个索引可以和同一列上的普通索引一起使用。[支持范围](compatibility-contract.md#unique-partial-index-scope) · [测试结果](test-report.md#unique-partial-index-20261211)
 
+<a id="partial-conflict-target"></a>
+
+### 重新导入时更新同编号的未发货订单
+
+假设 `orders` 表还用 `note` 列保存备注。建好 `orders_one_waiting` 索引后，可以重复导入同一笔未发货订单并更新备注。
+
+```sql
+INSERT INTO orders (order_no, shipped, note)
+VALUES (420, false, '等待确认地址')
+ON CONFLICT (order_no) WHERE NOT shipped
+DO UPDATE SET note = excluded.note;
+```
+
+如果编号 420 的未发货订单已经存在，这条语句会更新它的备注。如果没有，就会插入一笔未发货订单。`ON CONFLICT` 后的 `WHERE` 用来选择索引。要让符合条件的重复记录保持原样，可以把最后一行改成 `DO NOTHING`。[支持范围](compatibility-contract.md#partial-conflict-target-scope) · [测试结果](test-report.md#partial-conflict-target-20261211)
+
 ### 查看部分索引的条件
 
 部分索引只收录满足 `WHERE` 条件的记录。先查询 `orders_stock_idx` 的索引编号，再将第二条查询中的编号换成查到的值。

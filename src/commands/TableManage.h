@@ -889,6 +889,7 @@ public:
         bool skipped = false;
         bool lockForUpdate = false;
         std::optional<LockedInsertConflictRow> lockedUpdate;
+        std::vector<std::string> partialPredicates;
     };
     // Optional conflictingRow is cleared on entry. On DUPLICATE_KEY it owns
     // the rejected candidate's normalized base/stored values, including real

@@ -1560,6 +1560,7 @@ std::string ExprHelper::preparedSortExpressionIdentity(
             } else if (const auto* insert = dynamic_cast<const InsertStmt*>(statement)) {
                 gatherStatement(insert->selectSource.get()); gatherItems(insert->returning);
                 for (const auto& row : insert->values) for (const auto& value : row) gatherExpression(value.get());
+                gatherExpression(insert->conflictTargetPredicate.get());
                 for (const auto& set : insert->conflictUpdateSet) gatherExpression(set.second.get());
                 gatherExpression(insert->conflictWhere.get());
             } else if (const auto* update = dynamic_cast<const UpdateStmt*>(statement)) {
@@ -1745,6 +1746,7 @@ std::string ExprHelper::preparedSortExpressionIdentity(
                 for (const auto& column : insert->columns) key += field(column);
                 for (const auto& row : insert->values) { std::string values; for (const auto& value : row) values += field(expressionKey(value.get())); key += field(values); }
                 key += field(statementKey(insert->selectSource.get())) + field(insert->conflictAction) + field(insert->conflictConstraint) +
+                    field(expressionKey(insert->conflictTargetPredicate.get())) +
                     field(expressionKey(insert->conflictWhere.get())) + field(insert->defaultValues ? "defaults" : "values") + field(insert->override_) +
                     field(itemsKey(insert->returning)) + field(returningKey(insert->returningOptions));
                 for (const auto& column : insert->conflictTarget) key += field(column);

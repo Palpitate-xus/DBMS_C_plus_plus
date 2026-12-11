@@ -1021,6 +1021,7 @@ struct InsertStmt : public Stmt {
     // input are retained. Identity/generated storage mechanisms are not
     // ordinary defaults. No expression is parsed or inferred from row data.
     std::vector<std::pair<size_t, ExprPtr>> preparedDefaults;
+    ExprPtr conflictTargetPredicate;           // ON CONFLICT (columns) WHERE ... DO ...
 
     InsertStmt() : Stmt(SqlCommand::Insert) {}
     std::string toString() const override { return "INSERT"; }

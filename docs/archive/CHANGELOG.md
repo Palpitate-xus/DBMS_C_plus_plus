@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 可以按当地日期快速查找日志
+
+可以给日志建立按纽约日期查找的索引。查询某一天时，数据库会按纽约的零点划分日期，夏令时切换的那天也一样。
+
+[用法示例](../MANUAL.md#date-trunc-expression-index) · [测试结果](../test-report.md#date-trunc-expression-index-20261211) · [耗时对照](../performance-report-2026-10-30.md#date-trunc-expression-index-cost-20261211)
+
 ## 2026-12-11 · 用具体时间查订单日期，也能用索引
 
 UTC 的 6 月 30 日 16:00 是北京时间的 7 月 1 日零点。按北京时间用这个时刻查订单日期，数据库可以用索引找到 7 月 1 日的订单。

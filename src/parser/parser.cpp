@@ -5500,6 +5500,14 @@ ParseResult SQLParser::parseInsert(const std::string& sql) {
                 r.error = "ON CONFLICT requires a non-empty inference target";
                 return r;
             }
+            if (pos < tokens.size() && toLower(tokens[pos]) == "where") {
+                ++pos;
+                stmt->conflictTargetPredicate = parseSimpleExpr(tokens, pos);
+                if (!stmt->conflictTargetPredicate) {
+                    r.error = "ON CONFLICT target WHERE requires an expression";
+                    return r;
+                }
+            }
         }
         if (pos + 1 < tokens.size() && toLower(tokens[pos]) == "do"
             && toLower(tokens[pos + 1]) == "nothing") {

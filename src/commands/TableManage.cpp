@@ -34947,7 +34947,7 @@ DBStatus StorageEngine::insertInternal(
     // Constraint checks below use the final candidate, including changes from
     // BEFORE triggers and stored generated columns.
     std::vector<size_t> primaryArbiterColumns;
-    const bool primaryArbiter = conflictArbiter && tbl.hasPrimaryKey() &&
+    const bool primaryArbiter = conflictArbiter && conflictArbiter->partialPredicates.empty() && tbl.hasPrimaryKey() &&
         collectPrimaryKeyColumns(tbl, primaryArbiterColumns) &&
         std::is_permutation(primaryArbiterColumns.begin(), primaryArbiterColumns.end(),
                             conflictArbiter->columns.begin(), conflictArbiter->columns.end());
@@ -35024,16 +35024,27 @@ DBStatus StorageEngine::insertInternal(
                     context.txnIsolationLevel == IsolationLevel::READ_COMMITTED) {
                     const size_t ordinal = columns.front();
                     const auto& column = tbl.cols[ordinal];
+                    BPTree* index = nullptr;
                     const auto metadata = std::find_if(secondaryIndexMetadata.begin(), secondaryIndexMetadata.end(),
                         [&](const auto& item) {
-                            return item.isUnique && !item.isExpression && item.whereCondition.empty() &&
+                            return item.isUnique && !item.isExpression && item.whereCondition == predicate &&
                                 item.name == column.dataName;
                         });
-                    if (metadata != secondaryIndexMetadata.end()) {
-                        auto* index = getSecondaryIndex(dbname, tablename, column.dataName);
+                    if (metadata != secondaryIndexMetadata.end())
+                        index = getSecondaryIndex(dbname, tablename, column.dataName);
+                    else if (!predicate.empty()) {
+                        const auto named = std::find_if(compositeIndexMetadata.begin(), compositeIndexMetadata.end(),
+                            [&](const auto& item) {
+                                return item.isUnique && item.whereCondition == predicate && item.columns.size() == 1 &&
+                                    item.columns.front() == column.dataName;
+                            });
+                        if (named != compositeIndexMetadata.end())
+                            index = getCompositeIndexTree(dbname, tablename, named->name);
+                    }
+                    if (index) {
                         std::vector<int64_t> positions;
                         const auto indexKey = canonicalColumnKeyValue(column, values.front());
-                        if (index && index->searchMultiChecked(indexKey, positions) && positions.size() == 1) {
+                        if (index->searchMultiChecked(indexKey, positions) && positions.size() == 1) {
                             // The locked key can use a verified visible match. A miss, stale
                             // entry or unreadable index still needs the authoritative heap.
                             const auto exact = [&](uint32_t pageId, uint16_t slot, const char* data, size_t size) {
@@ -35084,10 +35095,11 @@ DBStatus StorageEngine::insertInternal(
     const auto checkConflictArbiter = [&]() -> DBStatus {
         const auto& columns = conflictArbiter->columns;
         const auto& name = conflictArbiter->constraintName;
+        const auto& predicates = conflictArbiter->partialPredicates;
         bool deferrable = false;
         if (!name.empty()) {
             deferrable = declaredConstraintTiming(tbl, name).has_value();
-        } else {
+        } else if (predicates.empty()) {
             if (columns.size() == 1 && tbl.cols[columns.front()].isUnique) {
                 const auto defaultName = tablename + "_" + tbl.cols[columns.front()].dataName + "_key";
                 deferrable = declaredConstraintTiming(tbl, defaultName).has_value();
@@ -35108,6 +35120,28 @@ DBStatus StorageEngine::insertInternal(
             if (value == actualValues.end() || actualNullColumns.count(column)) return DBStatus::OK;
             key.push_back(value->second);
         }
+        std::vector<const std::string*> activePredicates;
+        for (const auto& predicate : predicates)
+            if (uniqueIndexIncludes(predicate, tbl, actualValues, dbname, *this))
+                activePredicates.push_back(&predicate);
+
+        const auto probe = [&](const ReadView* snapshot, std::optional<UniqueConflictVersion>* candidate,
+                               LockManager::RowLockCheckpoint& keyCheckpoint,
+                               std::vector<LockManager::RowLockCheckpoint>* removalCheckpoints = nullptr) {
+            if (predicates.empty())
+                return checkUniqueKey(columns, key, snapshot, candidate, primaryArbiter,
+                                      &keyCheckpoint, removalCheckpoints);
+            // Each applicable index uses the same column key lock. Keep the
+            // checkpoint from the first probe so a retry restores its old state.
+            auto* checkpoint = &keyCheckpoint;
+            for (const auto* predicate : activePredicates) {
+                const auto status = checkUniqueKey(columns, key, snapshot, candidate, false,
+                                                   checkpoint, removalCheckpoints, *predicate);
+                if (status != DBStatus::OK) return status;
+                checkpoint = nullptr;
+            }
+            return DBStatus::OK;
+        };
         // The uniqueness check uses a current view. Higher isolation levels
         // also require the conflicting tuple to belong to the transaction's
         // original snapshot (or to this transaction itself).
@@ -35116,8 +35150,8 @@ DBStatus StorageEngine::insertInternal(
         if (!conflictArbiter->lockForUpdate) {
             LockManager::RowLockCheckpoint keyCheckpoint;
             std::vector<LockManager::RowLockCheckpoint> removalCheckpoints;
-            const auto status = checkUniqueKey(columns, key, usesTransactionSnapshot ? &context.readView : nullptr,
-                                               nullptr, primaryArbiter, &keyCheckpoint, &removalCheckpoints);
+            const auto status = probe(usesTransactionSnapshot ? &context.readView : nullptr,
+                                      nullptr, keyCheckpoint, &removalCheckpoints);
             if (status == DBStatus::DUPLICATE_KEY) {
                 // Keep locks acquired by earlier rows and by BEFORE triggers.
                 for (auto row = removalCheckpoints.rbegin(); row != removalCheckpoints.rend(); ++row)
@@ -35134,7 +35168,7 @@ DBStatus StorageEngine::insertInternal(
             checkForQueryInterrupt();
             std::optional<UniqueConflictVersion> candidate;
             LockManager::RowLockCheckpoint keyCheckpoint;
-            const auto status = checkUniqueKey(columns, key, nullptr, &candidate, primaryArbiter, &keyCheckpoint);
+            const auto status = probe(nullptr, &candidate, keyCheckpoint);
             if (status != DBStatus::DUPLICATE_KEY) return status;
             if (!candidate) return DBStatus::CORRUPTED_DATA;
 
@@ -35348,7 +35382,12 @@ DBStatus StorageEngine::insertInternal(
         const auto validateStandaloneUniqueIndex = [&]
             (const std::vector<size_t>& columns, const std::string& predicate) -> DBStatus {
             if (columns.empty()) return DBStatus::CORRUPTED_DATA;
-            if (predicate.empty() && isConflictKey(columns)) return DBStatus::OK;
+            if (isConflictKey(columns)) {
+                const auto& predicates = conflictArbiter->partialPredicates;
+                if (predicate.empty() ? predicates.empty() :
+                    std::find(predicates.begin(), predicates.end(), predicate) != predicates.end())
+                    return DBStatus::OK;
+            }
             std::vector<std::string> candidateValues;
             candidateValues.reserve(columns.size());
             for (const size_t columnIndex : columns) {
