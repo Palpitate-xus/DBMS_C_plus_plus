@@ -1,29 +1,49 @@
 # DBMS C++
 
-一个用 C++ 编写的关系数据库。用 SQL 建表、写入和查询数据，也能用 `psql` 连接。
+一个用 C++ 写的关系数据库。可以用 SQL 建表、查询和修改数据，也可以用 `psql` 连接。支持一部分 PostgreSQL 功能，但不能直接替换 PostgreSQL。
 
-[安装和启动](docs/MANUAL.md#1-快速开始) · [试一条查询](docs/MANUAL.md#first-query) · [使用文档](docs/README.md)
+## 快速开始
+
+在 Linux 上装好[编译依赖](docs/PACKAGING.md#编译依赖)，下载并编译。
+
+```bash
+git clone https://github.com/Palpitate-xus/DBMS_C_plus_plus.git
+cd DBMS_C_plus_plus
+./scripts/build.sh
+```
+
+按[启动和登录步骤](docs/MANUAL.md#运行)连接数据库后，可以试着查一笔订单。
+
+```sql
+CREATE TABLE orders (id integer PRIMARY KEY, quantity integer);
+INSERT INTO orders (id, quantity) VALUES (1, 2), (2, 5);
+SELECT id, quantity FROM orders WHERE quantity >= 3;
+```
+
+结果只有一行，订单编号是 2，数量是 5。
+
+[使用文档](docs/README.md) · [支持的功能和限制](docs/compatibility-contract.md)
 
 ## 最近更新
 
 <details>
-<summary>大型报表计算排名和累计时，可以少占一些内存 · 2026-12-11</summary>
+<summary>大报表算排名时少占内存 · 2026-12-11</summary>
 
-排名、累计和查上一行都可能用到前后的记录。记录太宽或太多时，数据库可以先放进临时文件，需要哪行再读回来。
-
-</details>
-
-<details>
-<summary>报表算完小计，可以直接排名 · 2026-12-11</summary>
-
-按商品类别汇总销量后，同一条查询就能给各类别排名，或按日期算累计销量。用来筛掉小计的条件会先执行，被筛掉的类别不会参与排名。
+算排名或累计销量时，报表太大就把一部分记录暂存在磁盘，用到时再读回来。
 
 </details>
 
 <details>
-<summary>统计金额时，可以边读边算 · 2026-12-11</summary>
+<summary>算完分类小计就能排名 · 2026-12-11</summary>
 
-把订单和商品连起来做报表时，用小数存储的金额可以边读边加，算平均值也不用先保存每笔金额。要先去掉相同金额时，数据多了可以分批处理。
+一条查询就能先算出每类商品的总销量，再按销量给各类商品排名。被筛掉的类别不参与排名。
+
+</details>
+
+<details>
+<summary>金额可以边读边算 · 2026-12-11</summary>
+
+如果订单金额用小数保存，报表可以边读边算总额和平均值，不必把每笔金额都留在内存里。
 
 </details>
 
