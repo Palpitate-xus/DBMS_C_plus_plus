@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 合并读取各级子表并按多个编号匹配
+
+PostgreSQL 18 的 `MERGE` 先连接来源和目标，按候选行决定执行哪条 `WHEN`。命名来源的默认范围包括继承子表，`ONLY` 限于表本身。其连接规划可使用哈希连接。DuckDB 的哈希连接也能处理多项等值条件。SQLite 用嵌套循环执行连接，可按索引选择循环次序，按唯一键增改则有独立的 `UPSERT` 语句。[PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL 连接计划](https://www.postgresql.org/docs/18/using-explain.html) · [DuckDB 哈希连接](https://github.com/duckdb/duckdb/blob/main/src/execution/join/physical_hash_join.cpp) · [SQLite 连接](https://www.sqlite.org/optoverview.html#joins) · [SQLite UPSERT](https://www.sqlite.org/lang_upsert.html)
+
+本库用已有的查询扫描读取普通继承来源，多列整数候选按整组键组织。超出内存预算、含额外表达式或不能核对列身份时使用原来的检查。物理更新、回滚及重查沿用已有写入路径。[验证](test-report.md#merge-inherited-source-20261211) · [性能](performance-report-2026-10-30.md#merge-inherited-source-cost-20261211)
+
 ## 2026-12-11 · 批量插入时在索引中检查新编号
 
 PostgreSQL 的 B 树负责插入时查重，可以检查当前事务刚写入的行，并等待其他事务结束后重新查重。`COPY` 减少了批量载入的逐条语句开销。SQLite 从索引 B 树判断键是否存在，同一数据库同时只有一个写事务。DuckDB 的 ART 索引会增加载入时的维护开销，其文档建议在可行时先载入再建索引。[PostgreSQL 查重](https://www.postgresql.org/docs/18/index-unique-checks.html) · [PostgreSQL 导入](https://www.postgresql.org/docs/18/populate.html) · [SQLite 查重](https://sqlite.org/opcode.html#NoConflict) · [SQLite 写事务](https://sqlite.org/lang_transaction.html) · [DuckDB 索引](https://duckdb.org/docs/2.0/guides/performance/indexing)

@@ -590,6 +590,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/tablespace_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/comment_security_label_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/merge_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/merge_inherited_source_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/update_delete_from_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/unique_update_batch_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/returning_old_new_protocol_e2e_test.py)

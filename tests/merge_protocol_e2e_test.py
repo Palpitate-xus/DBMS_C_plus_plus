@@ -286,6 +286,7 @@ def check_select_source(runner, client, sock):
           "(SELECT x.id FROM merge_query_input AS x WHERE x.units=22) AS s "
           "ON t.id=s.id WHEN MATCHED THEN UPDATE SET label=t.label", state="42501")
     check("RESET ROLE", tag="RESET")
+    check("REVOKE SELECT(id) ON merge_query_input FROM merge_query_reader", tag="REVOKE")
     check("GRANT SELECT ON merge_query_input TO merge_query_reader", tag="GRANT")
     check("SET ROLE merge_query_reader", tag="SET")
     check(access, tag="MERGE 1")
@@ -301,7 +302,8 @@ def check_select_source_rejections(runner, client, sock):
           "SELECT k FROM counter) AS s ON t.id=s.k WHEN MATCHED THEN DELETE", state="0A000")
     check("MERGE INTO merge_query_target AS t USING "
           "(SELECT id AS k,SUM(units) AS v FROM merge_query_input GROUP BY id) AS s "
-          "ON t.id=s.k WHEN MATCHED THEN DELETE", state="0A000")
+          "ON t.id=s.k WHEN MATCHED AND s.v>11 THEN UPDATE SET amount=t.amount RETURNING t.id,s.v",
+          rows=[("2", "22"), ("5", "55")], names=("id", "v"), types=(23, 20), tag="MERGE 2")
     check("SELECT id FROM merge_query_target ORDER BY id",
           rows=[("1",), ("2",), ("5",), ("6",), ("11",), ("12",)],
           names=("id",), types=(23,), tag="SELECT 6")

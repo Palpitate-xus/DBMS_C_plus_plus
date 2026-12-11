@@ -2,6 +2,20 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Read inherited MERGE sources and match complete integer tuples",
+      "gap_ids": ["DML-04", "QRY-12"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/executor/PreparedTableSource.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_inherited_source_protocol_e2e_test.py", "tests/merge_protocol_e2e_test.py", "tests/merge_returning_source_owning_test.cpp"],
+      "verification": [
+        "Read a directly named ordinary inheritance source under the same statement snapshot using the existing inheritance scan. Read shared descendants once, honor ONLY, preserve parent output descriptions and reject unsupported inherited relation shapes before writing.",
+        "Use a work_mem-bounded lookup over complete signed integer tuples for ON conditions consisting entirely of plain equalities. Preserve target row order, duplicate matches, NULL semantics and the full condition on locked-row rechecks.",
+        "Pass the PostgreSQL 18.6 and local protocol fixture including binary output, a concurrent change of the second join key, a stale snapshot, statement rollback and local forced restart. Pass the existing MERGE suite, seven related protocol suites and three native suites.",
+        "Correct the stale GROUP BY expectation in the existing MERGE fixture. Confirm ordinary grouped query and view sources on the predecessor and PostgreSQL 18.6.",
+        "In nine paired rounds with 1,024 target and 48 source rows, the skewed match-only median fell from 6,215.98 to 54.93 ms and the skewed update median from 6,738.04 to 146.35 ms. The selective first-key, low work_mem and equivalent parent-plus-child source controls have overlapping observed ranges."
+      ]
+    },
+    {
       "issue": "2026-12-11 Check new keys through partial unique indexes throughout an insert batch",
       "gap_ids": ["CONS-01", "DML-02", "DML-06", "IDX-15"],
       "status": "partial",

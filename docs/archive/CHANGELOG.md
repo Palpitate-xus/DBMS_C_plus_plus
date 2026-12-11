@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 再次导入同一笔未发货订单时可以更新原订单
+
+导入时可以按编号更新已有的未发货订单。同一编号的已发货订单会保留原样。
+
+[用法示例](../MANUAL.md#partial-conflict-target) · [测试结果](../test-report.md#partial-conflict-target-20261211) · [耗时对照](../performance-report-2026-10-30.md#partial-conflict-target-cost-20261211)
+
 ## 2026-12-11 · 同一编号只允许一笔未发货订单
 
 可以要求未发货订单的编号不能重复。订单改回未发货时，如果已有同编号的未发货订单，数据库就会拒绝这次修改。

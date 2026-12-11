@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · MERGE 按普通来源表的继承关系读取，并按多个整数列匹配
+
+直接指定来源父表时读取当前语句可见的各级子表，用 `ONLY` 限于父表。共用父表的多个分支不会让同一后代被重复处理。整数等值组合可用于缩小候选，更新和删除仍使用原有锁与完整条件重查。`DML-04`、`QRY-12` 保持部分实现。[测试](test-report.md#merge-inherited-source-20261211) · [性能](performance-report-2026-10-30.md#merge-inherited-source-cost-20261211)
+
 ## 2026-12-11 · 批量插入可连续通过索引检查新整数键
 
 普通持久表在读已提交下可复用已完整写入的插入记录，继续用有覆盖标记的单列整数部分唯一索引检查新键。多行 `INSERT`、`COPY FROM STDIN` 和按条件处理冲突的插入均在核对范围内。索引未完成写入或事务视图无法确认时继续查表。`CONS-01`、`DML-02`、`DML-06` 和 `IDX-15` 维持部分状态。[测试](test-report.md#partial-unique-batch-inserts-20261211) · [性能](performance-report-2026-10-30.md#partial-unique-batch-inserts-cost-20261211)
@@ -835,7 +839,7 @@ IPv4 和 IPv6 主机地址转换为 `text`、`varchar` 和 `char` 时会带上�
 
 ## 2026-11-28 · 用 SELECT 的结果合并数据
 
-`MERGE USING (SELECT ...)` 读取查询生成的带类型行，已验证筛选、排序、左连接、只读 `WITH` 和 `UNION ALL`，以及来源权限、行级规则、语句回滚和二进制参数。带 `GROUP BY` 或递归 `WITH` 的来源查询、可更新视图、直接书写的外连接来源和并发语义仍有缺口。`DML-04`、`DML-05` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#merge-select-20261128) · [性能报告](performance-report-2026-10-30.md#merge-select-cost-20261128)
+`MERGE USING (SELECT ...)` 读取查询生成的带类型行，已验证筛选、排序、左连接、只读 `WITH` 和 `UNION ALL`，以及来源权限、行级规则、语句回滚和二进制参数。递归 `WITH` 的来源查询、可更新视图、直接书写的外连接来源和并发语义仍有缺口。`DML-04`、`DML-05` 和 `PROTO-04` 保持部分实现。 [测试报告](test-report.md#merge-select-20261128) · [性能报告](performance-report-2026-10-30.md#merge-select-cost-20261128)
 
 ## 2026-11-27 · MERGE 按整数键找候选
 

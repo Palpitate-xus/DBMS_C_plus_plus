@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-inherited-source-scope"></a>
+
+## 2026-12-11 · 合并时可以直接读取来源表和各级子表
+
+`MERGE INTO target USING parent` 读取普通持久父表和各级继承子表。`USING parent *` 的范围相同，`USING ONLY parent` 只读父表。子表多出来的列不会进入来源结果，`RETURNING` 保持父表列的顺序、类型和来源信息。具有多个父表的同一子表只读一次。受测角色拥有父表的读取权限。直接使用有继承关系的来源表时，启用行级访问规则、旧存储格式和分区来源返回 `0A000`。当前覆盖普通单表写入目标，目标继承和分区路径仍待支持或验证。
+
+来源和目标以多组普通有符号整数等值相连时，可用整组整数找候选。完整 `ON` 继续用于核对候选和并发目标重查。带其他条件或超出 `work_mem` 的查询使用原有匹配路径。[用法](MANUAL.md#merge-inherited-inventory) · [验证](test-report.md#merge-inherited-source-20261211)
+
 <a id="partial-unique-batch-inserts-scope"></a>
 
 ## 2026-12-11 · 批量导入可继续从部分唯一索引查重
@@ -371,7 +379,7 @@
 
 ## 2026-11-28 · 合并可以使用视图作为来源
 
-`MERGE USING view_name` 支持简单视图、受支持的嵌套视图及已填充的物化视图。普通视图也可以作为 `USING (SELECT ...)` 的读取来源。已验证来源别名及列别名、计算列、带引号的名称、读取目标表时的语句快照和真实视图列的二进制描述。刷新物化视图后，后续合并读取刷新结果。未填充的物化视图返回 `55000`。带分组的来源查询仍返回 `0A000`。 [验证范围](test-report.md#merge-view-source-20261128)
+`MERGE USING view_name` 支持简单视图、受支持的嵌套视图及已填充的物化视图。普通视图也可以作为 `USING (SELECT ...)` 的读取来源。已验证来源别名及列别名、计算列、带引号的名称、读取目标表时的语句快照和真实视图列的二进制描述。刷新物化视图后，后续合并读取刷新结果。未填充的物化视图返回 `55000`。受测的普通按列分组及 `HAVING` 也可用于来源视图。 [验证范围](test-report.md#merge-view-source-20261128) · [2026-12-11 复核](test-report.md#merge-inherited-source-20261211)
 
 ## 2026-11-28 · 合并可以用星号返回来源列
 
@@ -413,7 +421,7 @@
 
 ## 2026-11-28 · 合并前可以查询来源数据
 
-`MERGE USING (SELECT ...)` 可筛选来源数据并在 `RETURNING` 中取回实际来源列。已验证的查询包括排序和整数行数限制、左连接、只读 `WITH` 和 `UNION ALL`。写入型或递归 `WITH` 及 `GROUP BY` 在来源中返回 `0A000`。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-select-20261128)
+`MERGE USING (SELECT ...)` 可筛选来源数据并在 `RETURNING` 中取回实际来源列。已验证的查询包括排序和整数行数限制、左连接、只读 `WITH` 和 `UNION ALL`。已复核按普通列 `GROUP BY` 求和。写入型或递归 `WITH` 在来源中返回 `0A000`。 [用法](MANUAL.md#merge) · [验证范围](test-report.md#merge-select-20261128)
 
 <a id="heap-wal-page-format"></a>
 ## 2026-11-27 · 页日志的空白省略与版本边界

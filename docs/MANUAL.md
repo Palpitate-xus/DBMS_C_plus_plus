@@ -2302,7 +2302,29 @@ RETURNING OLD.quantity AS previous_quantity, NEW.quantity AS quantity;
 
 插入分支可以省略列名。比如表的前两列是 `id` 和 `quantity`，`INSERT VALUES (s.id)` 会填入 `id`，其余列按表定义补值。可以用 `INSERT (id, quantity) VALUES (s.id, DEFAULT)` 让指定列用默认值，也可以写 `INSERT DEFAULT VALUES` 让整行由表定义补齐。`OVERRIDING SYSTEM VALUE` 可以把指定值写入自动编号列，`OVERRIDING USER VALUE` 让数据库重新编号。 [默认值与身份列测试](test-report.md#merge-insert-actions-20261128)
 
-`USING` 可以直接接普通表、普通视图、已有数据的物化视图或受支持的内连接和交叉连接，也可以接括号中的 `VALUES` 或 `SELECT`。已验证来源查询的筛选、排序、整数行数限制、左连接、只读 `WITH`、对全部筛选行的聚合及 `UNION ALL`。带 `GROUP BY`、`WITH RECURSIVE` 或写入型 `WITH` 的来源查询会报错。 [来源查询测试](test-report.md#merge-select-20261128)
+`USING` 可以直接接普通表、普通视图、已有数据的物化视图或受支持的内连接和交叉连接，也可以接括号中的 `VALUES` 或 `SELECT`。已验证来源查询的筛选、排序、整数行数限制、左连接、只读 `WITH`、按普通列分组求和及 `UNION ALL`。带 `WITH RECURSIVE` 或写入型 `WITH` 的来源查询会报错。 [来源查询测试](test-report.md#merge-select-20261128)
+
+<a id="merge-inherited-inventory"></a>
+
+#### 从各仓库的子表合并库存
+
+如果各仓库的数据存在同一张来源表的子表里，用 `USING` 指定父表就能读取父表和各级子表里的记录。下面将北仓的一笔记录写入总库存。匹配时同时核对仓库编号和商品编号。
+
+```sql
+CREATE TABLE incoming_stock_by_warehouse (warehouse int, sku bigint, quantity int);
+CREATE TABLE incoming_stock_north () INHERITS (incoming_stock_by_warehouse);
+CREATE TABLE warehouse_inventory (warehouse int, sku bigint, quantity int,
+                                  PRIMARY KEY (warehouse, sku));
+INSERT INTO incoming_stock_north VALUES (1, 101, 4);
+
+MERGE INTO warehouse_inventory AS t
+USING incoming_stock_by_warehouse AS s
+ON t.warehouse = s.warehouse AND t.sku = s.sku
+WHEN MATCHED THEN UPDATE SET quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT VALUES (s.warehouse, s.sku, s.quantity);
+```
+
+写成 `USING ONLY incoming_stock_by_warehouse AS s` 就只读取父表中的记录。`RETURNING s.*` 按父表定义返回来源列。[支持范围](compatibility-contract.md#merge-inherited-source-scope) · [测试与耗时](test-report.md#merge-inherited-source-20261211)
 
 如果已有 `confirmed_stock` 视图，可以把第一条示例的来源改成 `USING confirmed_stock AS s`。普通视图按合并语句开始时可见的数据计算。物化视图读取上次刷新保存的结果，底表变动后可以用 `REFRESH MATERIALIZED VIEW` 更新它。用 `WITH NO DATA` 创建且尚未填充的物化视图返回 `55000`。 [视图来源测试](test-report.md#merge-view-source-20261128)
 

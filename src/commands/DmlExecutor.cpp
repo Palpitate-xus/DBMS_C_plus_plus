@@ -5753,12 +5753,9 @@ struct MergeIntegerCandidates {
     std::vector<size_t> nullTargets;
 };
 
-static std::optional<MergeIntegerJoin> mergeIntegerJoin(
-    const Expr* condition, const TableSchema& target, const std::string& targetQualifier,
+static std::optional<MergeIntegerJoin> mergeIntegerEquality(
+    const BinaryOpExpr* equality, const TableSchema& target, const std::string& targetQualifier,
     const std::vector<StructuredSourceRelation>& sources) {
-    auto* equality = dynamic_cast<const BinaryOpExpr*>(condition);
-    while (equality && lower(equality->op) == "and")
-        equality = dynamic_cast<const BinaryOpExpr*>(equality->left.get());
     if (!equality || equality->op != "=" || equality->comparison || equality->predicateCollation ||
         equality->preparedSubquery || equality->rowComparison)
         return {};
@@ -5766,7 +5763,18 @@ static std::optional<MergeIntegerJoin> mergeIntegerJoin(
     auto right = mergeIntegerColumn(equality->right.get(), target, targetQualifier, sources);
     if (!left || !right || left->source.has_value() == right->source.has_value()) return {};
     if (left->source) std::swap(left, right);
-    return MergeIntegerJoin{std::move(*left), std::move(*right), equality != condition};
+    return MergeIntegerJoin{std::move(*left), std::move(*right), false};
+}
+
+static std::optional<MergeIntegerJoin> mergeIntegerJoin(
+    const Expr* condition, const TableSchema& target, const std::string& targetQualifier,
+    const std::vector<StructuredSourceRelation>& sources) {
+    auto* equality = dynamic_cast<const BinaryOpExpr*>(condition);
+    while (equality && lower(equality->op) == "and")
+        equality = dynamic_cast<const BinaryOpExpr*>(equality->left.get());
+    auto join = mergeIntegerEquality(equality, target, targetQualifier, sources);
+    if (join) join->trailingPredicate = equality != condition;
+    return join;
 }
 
 static std::optional<MergeIntegerCandidates> mergeIntegerCandidates(
@@ -5780,6 +5788,63 @@ static std::optional<MergeIntegerCandidates> mergeIntegerCandidates(
         if (!readMergeInteger(targetRows[i], join.target, key)) return {};
         if (key) candidates.targets[*key].push_back(i);
         else if (join.trailingPredicate) candidates.nullTargets.push_back(i);
+    }
+    return candidates;
+}
+
+using MergeIntegerTupleKey = std::vector<int64_t>;
+
+enum class MergeTupleRead { Key, Null, Unsupported };
+
+template<typename Row>
+static MergeTupleRead readMergeIntegerTuple(const Row& row,
+        const std::vector<MergeIntegerJoin>& columns, MergeIntegerColumn MergeIntegerJoin::* side,
+        MergeIntegerTupleKey& key) {
+    key.clear();
+    bool hasNull = false;
+    for (const auto& join : columns) {
+        std::optional<int64_t> part;
+        if (!readMergeInteger(row, join.*side, part)) return MergeTupleRead::Unsupported;
+        hasNull |= !part;
+        key.push_back(part.value_or(0));
+    }
+    return hasNull ? MergeTupleRead::Null : MergeTupleRead::Key;
+}
+
+struct MergeIntegerTupleCandidates {
+    std::vector<MergeIntegerJoin> columns;
+    std::map<MergeIntegerTupleKey, std::vector<size_t>> targets;
+};
+
+static std::optional<MergeIntegerTupleCandidates> mergeIntegerTupleCandidates(const Session& session,
+        const Expr* condition, const TableSchema& schema, const std::string& qualifier,
+        const std::vector<StructuredSourceRelation>& sources,
+        const std::vector<std::map<std::string, std::string>>& rows) {
+    MergeIntegerTupleCandidates candidates;
+    const auto collectKeys = [&](const auto& collect, const Expr* expression) -> bool {
+        const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression);
+        if (binary && lower(binary->op) == "and")
+            return collect(collect, binary->left.get()) && collect(collect, binary->right.get());
+        auto join = mergeIntegerEquality(binary, schema, qualifier, sources);
+        if (!join) return false;
+        candidates.columns.push_back(std::move(*join));
+        return true;
+    };
+    // Every term must be a plain integer equality. Any other term may still
+    // need to run on a pair with an UNKNOWN equality, including a NULL key.
+    if (!collectKeys(collectKeys, condition) || candidates.columns.size() < 2) return {};
+    const size_t kb = session.workMem.effective(g_config.workMemKb);
+    const size_t budget = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
+    // Allow for the tree node, separately allocated tuple and row list.
+    const size_t rowBytes = 192 + candidates.columns.size() * sizeof(int64_t);
+    if (rows.size() > budget / rowBytes) return {};
+    MergeIntegerTupleKey key;
+    key.reserve(candidates.columns.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if ((i & 127U) == 0) checkForQueryInterrupt();
+        const auto status = readMergeIntegerTuple(rows[i], candidates.columns, &MergeIntegerJoin::target, key);
+        if (status == MergeTupleRead::Unsupported) return {};
+        if (status == MergeTupleRead::Key) candidates.targets[key].push_back(i);
     }
     return candidates;
 }
@@ -5996,19 +6061,32 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     std::optional<std::string> resolvedSource;
     std::string sourceSql;
     bool directView = false;
+    std::vector<std::string> sourceDescendants;
+    std::optional<TableSchema> inheritedSource;
     if (stmt.source->type == FromItem::Type::Subquery &&
         dynamic_cast<const SelectStmt*>(stmt.source->subquery.get())) {
         sourceSql = stmt.source->subquerySql;
     } else if (stmt.source->type == FromItem::Type::Table &&
                !routineTriggerTransition(g_engine, s.currentDB, stmt.source->tableName)) {
         resolvedSource = resolveTable(s, stmt.source->tableName, true, &directView);
-        if (directView)
+        if (!directView && !stmt.source->only && g_engine.tableExists(s.currentDB, *resolvedSource)) {
+            sourceDescendants = inheritedTableDescendants(g_engine, s.currentDB, *resolvedSource);
+            if (!sourceDescendants.empty()) {
+                if (!checkTablePrivilege(s, identifier(stmt.source->tableName),
+                                         StorageEngine::TablePrivilege::Select)) return true;
+                inheritedSource = g_engine.getTableSchema(s.currentDB, *resolvedSource);
+                if (!supportsInheritedTableSource(g_engine, s.currentDB, *inheritedSource, sourceDescendants))
+                    return unsupported("inherited source requires compatible ordinary tables");
+            }
+        }
+        if (directView || inheritedSource)
             sourceSql = std::string("SELECT * FROM ") + (stmt.source->only ? "ONLY " : "") + stmt.source->tableName;
     }
     std::set<ReturningSourceKey> returningReferences;
     for (const auto& item : stmt.returning) {
         if (isStarProjection(item.expr.get())) returningReferences.emplace("", "", "*");
-        else returningSourceReferences(item.expr.get(), stmt.source.get(), returningReferences, directView);
+        else returningSourceReferences(item.expr.get(), stmt.source.get(), returningReferences,
+                                       directView || inheritedSource.has_value());
     }
     std::unique_ptr<MergeReturningSourceStore> returningStore;
     if(!returningReferences.empty())returningStore=std::make_unique<MergeReturningSourceStore>(returningReferences);
@@ -6037,7 +6115,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         checkPreparedDmlSources(*sourceQuery, s);
         auto& source = sources.emplace_back();
         source.qualifier = identifier(stmt.source->alias);
-        if (directView && stmt.source->alias.empty()) {
+        if ((directView || inheritedSource) && stmt.source->alias.empty()) {
             CatalogManager::QualifiedName name;
             if (!CatalogManager::parseQualifiedName(stmt.source->tableName, name, true))
                 throw DbError("42601", "invalid MERGE source relation name");
@@ -6414,7 +6492,19 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     }
 
     if (sourceQuery) {
-        auto plan = buildPreparedDmlSourceQuery(sourceQuery, s);
+        OpPtr plan;
+        if (inheritedSource) {
+            auto* select = static_cast<SelectStmt*>(sourceQuery->ast.get());
+            const auto range = std::find_if(sourceQuery->sourceRanges.begin(), sourceQuery->sourceRanges.end(),
+                [&](const auto& entry) { return entry.owner == select && entry.source == select->fromClause.get(); });
+            if (range == sourceQuery->sourceRanges.end())
+                throw DbError("XX000", "MERGE inherited source lost its parent declaration");
+            auto scan = makeInheritedTableSource(g_engine, s.currentDB, *inheritedSource, *range, sourceDescendants);
+            plan = QueryPlanner::buildPreparedSelectPlan(&g_engine, s.currentDB, sourceQuery, select,
+                                                        *inheritedSource, std::move(scan));
+        } else {
+            plan = buildPreparedDmlSourceQuery(sourceQuery, s);
+        }
         auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), sourceQuery->output);
         auto& rows = sources.front().queryRows;
         std::vector<ExprValue> row;
@@ -6449,9 +6539,15 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         return unsupported("target relation could not be read");
     }
 
-    const auto candidateIndex = integerJoin && !targetRows.empty()
+    const auto tupleCandidates = integerJoin && integerJoin->trailingPredicate &&
+            !targetRows.empty() && sourceRows.size() > 1
+        ? mergeIntegerTupleCandidates(s, stmt.joinCondition.get(), targetSchema, targetQualifier, sources, targetRows)
+        : std::nullopt;
+    const auto candidateIndex = !tupleCandidates && integerJoin && !targetRows.empty()
         ? mergeIntegerCandidates(*integerJoin, targetRows) : std::nullopt;
     const std::vector<size_t> noCandidates;
+    MergeIntegerTupleKey tupleKey;
+    if (tupleCandidates) tupleKey.reserve(tupleCandidates->columns.size());
     std::vector<size_t> candidatesWithNulls;
     std::vector<std::vector<size_t>> sourceMatches(sourceRows.size());
     std::vector<bool> targetMatched(targetRows.size(), false);
@@ -6471,7 +6567,16 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         };
         const std::vector<size_t>* candidates = nullptr;
         std::optional<int64_t> key;
-        if (candidateIndex && readMergeInteger(sourceRows[sourceIndex], integerJoin->source, key)) {
+        if (tupleCandidates) {
+            const auto status = readMergeIntegerTuple(sourceRows[sourceIndex], tupleCandidates->columns,
+                                                      &MergeIntegerJoin::source, tupleKey);
+            if (status == MergeTupleRead::Key) {
+                const auto bucket = tupleCandidates->targets.find(tupleKey);
+                candidates = bucket == tupleCandidates->targets.end() ? &noCandidates : &bucket->second;
+            } else if (status == MergeTupleRead::Null) {
+                candidates = &noCandidates;
+            }
+        } else if (candidateIndex && readMergeInteger(sourceRows[sourceIndex], integerJoin->source, key)) {
             if (key) {
                 const auto bucket = candidateIndex->targets.find(*key);
                 candidates = bucket == candidateIndex->targets.end() ? &noCandidates : &bucket->second;
