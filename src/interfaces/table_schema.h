@@ -160,6 +160,8 @@ struct CompositeReadLayout {
     std::optional<uint16_t> embeddedLegacyGeneration;
     // Children are in current live-field order, after mapping older slots.
     std::vector<std::shared_ptr<const CompositeReadLayout>> children;
+    // Set only for an array node. Its non-NULL elements share one plan.
+    std::shared_ptr<const CompositeReadLayout> arrayElement;
     size_t physicalOverhead = 0;
 };
 

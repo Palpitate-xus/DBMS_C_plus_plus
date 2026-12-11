@@ -1886,6 +1886,7 @@ struct ProtocolPhysicalSource {
     std::vector<Projection> projections;
     std::set<Oid> scalarEnumOids;
     std::set<Oid> namedRecordOids;
+    std::map<Oid, Oid> namedRecordArrayOids;
 };
 
 ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parsed, const Session& session,
@@ -1985,16 +1986,31 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
             if (!g_engine.tableExists(session.currentDB, physical)) return result;
             result.table = g_engine.getTableSchema(session.currentDB, physical);
             result.relationOid = relation.oid; actualSchema = schema;
+            const auto findType = [&](Oid oid) -> const PgTypeRow* {
+                for (const auto& candidate : catalog.types)
+                    if (candidate.oid == oid) return &candidate;
+                return nullptr;
+            };
             for (const auto& attribute : catalog.attributes)
                 if (attribute.attrelid == relation.oid && attribute.attnum > 0 && !attribute.attisdropped) {
                     auto valueAttribute = attribute;
                     std::set<Oid> ancestry;
                     for (;;) {
-                        const PgTypeRow* type = nullptr;
-                        for (const auto& candidate : catalog.types)
-                            if (candidate.oid == valueAttribute.atttypid) { type = &candidate; break; }
+                        const auto* type = findType(valueAttribute.atttypid);
                         if (type && type->typtype == 'e') result.scalarEnumOids.insert(type->oid);
                         if (type && type->typtype == 'c') result.namedRecordOids.insert(type->oid);
+                        if (type && type->oid >= OidGenerator::kFirstUserOid && ancestry.empty() &&
+                            attribute.attndims > 0) {
+                            // A legacy column may have the element OID.
+                            const auto* element = type->typtype == 'c' ? type : findType(type->typelem);
+                            const auto* array = element == type ? findType(type->typarray) : type;
+                            if (element && array && isNamedRecordArray(*array, *element) &&
+                                std::any_of(catalog.relations.begin(), catalog.relations.end(), [&](const auto& owner) {
+                                    return owner.oid == element->typrelid && owner.reltype == element->oid &&
+                                        owner.relkind == 'c';
+                                }))
+                                result.namedRecordArrayOids.emplace(type->oid, array->oid);
+                        }
                         if (!type || type->typtype != 'd') break;
                         if (ancestry.size() >= 64 || !ancestry.insert(type->oid).second ||
                             type->typbasetype == INVALID_OID)
@@ -2631,6 +2647,15 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
                         auto& field = (*physicalDeclaredOutput)[columnIndex];
                         field.typeOid = attribute.atttypid;
                         field.typeMod = attribute.atttypmod;
+                    }
+                    if (column.isArray && column.domainName.empty()) {
+                        const auto array = source.namedRecordArrayOids.find(attribute.atttypid);
+                        if (array != source.namedRecordArrayOids.end()) {
+                            if (!physicalDeclaredOutput) physicalDeclaredOutput.emplace(result.columns.size());
+                            auto& field = (*physicalDeclaredOutput)[columnIndex];
+                            field.typeOid = array->second;
+                            field.typeMod = attribute.atttypmod;
+                        }
                     }
                     break;
                 }

@@ -150,8 +150,13 @@ def main():
             sql(alter + "ADD ATTRIBUTE after_view int", None, error="0A000")
             drop("VIEW", "append_dependent_v45")
             create("TABLE", "append_array_rows_v45", f"(p {rec}[])")
-            sql(alter + "ADD ATTRIBUTE after_array int", None, error="0A000")
+            sql(f"INSERT INTO append_array_rows_v45 VALUES (ARRAY[ROW(9,'array',NULL,NULL,NULL)::{rec}])",
+                "INSERT 0 1")
+            sql(alter + "ADD ATTRIBUTE after_array int", "ALTER TYPE")
+            sql("SELECT (p[1]).n,(p[1]).after_array FROM append_array_rows_v45", "SELECT 1",
+                [['9', None]], [23, 23])
             drop("TABLE", "append_array_rows_v45")
+            sql(alter + "DROP ATTRIBUTE after_array", "ALTER TYPE")
             sql(selection, "SELECT 5", final, [23, rec_oid])
         print("Stored prefixes, SQL input, binary output, COPY and crash recovery verified.")
     finally:

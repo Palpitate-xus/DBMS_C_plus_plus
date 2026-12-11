@@ -145,6 +145,13 @@ struct PgTypeRow {
     std::string toString() const;
 };
 
+inline bool isNamedRecordArray(const PgTypeRow& array, const PgTypeRow& element) {
+    return element.typtype == 'c' && element.typrelid && array.oid &&
+        element.typarray == array.oid && array.typelem == element.oid &&
+        array.typtype == 'b' && array.typcategory == 'A' && array.typsend == 2401 &&
+        element.typnamespace == array.typnamespace;
+}
+
 // ---------------------------------------------------------------------------
 // pg_enum — enum labels. Label OIDs are stable object identities; sort order
 // may be renumbered when a value is inserted between existing labels.

@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace dbms::sql_array_text {
@@ -150,8 +151,8 @@ class Parser {
 
     // Both consumers follow the same grammar. In selection mode the scan
     // checks the entire shape and syntax but keeps only the matching span.
-    template<bool renderAll>
-    Shape body(size_t depth, Literal* output, Selection* selection, bool matched) {
+    template<bool renderAll, class Transform>
+    Shape body(size_t depth, Literal* output, Selection* selection, bool matched, Transform transform) {
         if(depth>=maxDimensions)throw DbError("54000","number of array dimensions exceeds the maximum allowed (6)");
         whitespace();
         if(position_==input_.size() || input_[position_]!='{')malformed();
@@ -177,15 +178,17 @@ class Parser {
                 Shape childShape;
                 if constexpr(renderAll) {
                     Literal child;
-                    childShape=body<true>(depth+1,&child,nullptr,false);
+                    childShape=body<true>(depth+1,&child,nullptr,false,transform);
                     output->elements.push_back(std::move(child.body));
-                } else childShape=body<false>(depth+1,nullptr,selection,matchesElement);
+                } else childShape=body<false>(depth+1,nullptr,selection,matchesElement,nullptr);
                 if(!count)children=childShape;
                 else if(!(children==childShape))malformed();
             } else {
                 const auto field=scalar();
                 if constexpr(renderAll) {
-                    const auto value=field.decode();
+                    auto value=field.decode();
+                    if constexpr(!std::is_same_v<Transform,std::nullptr_t>)
+                        if(value) (*transform)(*value);
                     output->elements.push_back(value?quote(*value):"NULL");
                 } else {
                     if(matchesElement && depth+1==selection->subscripts.size()) {
@@ -246,10 +249,11 @@ class Parser {
     }
 public:
     explicit Parser(const std::string& input):input_(input){}
-    Literal parse() {
+    template<class Transform = std::nullptr_t>
+    Literal parse(Transform transform = nullptr) {
         const auto declared=declaredShape();
         Literal output;
-        const auto shape=finish(declared,body<true>(0,&output,nullptr,false));
+        const auto shape=finish(declared,body<true>(0,&output,nullptr,false,transform));
         if(!shape.rank) {
             output.body="{}";output.elements.clear();
         } else {
@@ -260,12 +264,16 @@ public:
     std::optional<SelectedElement> subscript(const std::vector<int32_t>& subscripts) {
         const auto declared=declaredShape();
         Selection selection{subscripts,declared,std::nullopt};
-        const auto shape=finish(declared,body<false>(0,nullptr,&selection,true));
+        const auto shape=finish(declared,body<false>(0,nullptr,&selection,true,nullptr));
         if(!shape.rank || shape.rank!=subscripts.size() || !selection.selected)return std::nullopt;
         return SelectedElement{selection.selectedIndex,selection.selected->decode()};
     }
 };
 inline Literal parse(const std::string& input){return Parser(input).parse();}
+template<class Transform>
+std::string mapElements(const std::string& input, Transform transform) {
+    return render(Parser(input).parse(&transform));
+}
 inline std::optional<SelectedElement> subscript(const std::string& input,const std::vector<int32_t>& subscripts) {
     return Parser(input).subscript(subscripts);
 }

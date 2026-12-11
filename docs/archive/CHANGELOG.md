@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 可以直接查清单里某个包裹的备注
+
+比如只查第一个包裹的备注，不用取回整张清单。如果没有第一个包裹，查询会返回空值。
+
+[使用示例](../MANUAL.md#read-record-array-item) · [测试结果](../test-report.md#stored-record-array-subscript-20261211) · [读取耗时](../performance-report-2026-10-30.md#stored-record-array-subscript-cost-20261211)
+
 ## 2026-12-11 · 一列里的细项也能增删
 
 如果一列同时保存包裹和收件人信息，现在可以单独在收件人信息里增删字段。旧记录会保留没删掉的内容，新加的字段则留空。

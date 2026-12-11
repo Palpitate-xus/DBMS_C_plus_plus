@@ -61,6 +61,7 @@
 #include "replication/LogicalDecoder.h"
 #include "permissions.h"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cctype>
@@ -11752,6 +11753,7 @@ bool hasCompositeDependents(const CatalogManager::MetadataSnapshot& metadata,
 struct StoredShapeDependents {
     bool any = false;
     bool embedded = false;
+    bool throughArray = false;
 };
 
 // Walk reverse type containment by catalog identity. An unused enclosing
@@ -11760,32 +11762,45 @@ struct StoredShapeDependents {
 StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, CatalogManager& catalog,
     const std::string& database, const CatalogManager::MetadataSnapshot& metadata,
     const PgTypeRow& type, bool onlyShapeEdits) {
-    std::unordered_map<Oid, std::vector<Oid>> enclosing;
+    enum class ShapePath { Record, Array, Unsupported };
+    std::unordered_map<Oid, std::vector<std::pair<Oid, ShapePath>>> enclosing;
+    std::unordered_map<Oid, const PgTypeRow*> types;
+    std::unordered_map<Oid, Oid> recordArrays;
     std::unordered_map<Oid, const PgClassRow*> relations;
     std::unordered_map<Oid, std::vector<const PgAttributeRow*>> consumers;
     for (const auto& relation : metadata.relations) relations.emplace(relation.oid, &relation);
+    for (const auto& step : metadata.types) types.emplace(step.oid, &step);
     for (const auto& step : metadata.types) {
-        if (step.typbasetype) enclosing[step.typbasetype].push_back(step.oid);
-        if (step.typcategory == 'A' && step.typelem) enclosing[step.typelem].push_back(step.oid);
+        if (step.typbasetype) enclosing[step.typbasetype].emplace_back(step.oid, ShapePath::Unsupported);
+        if (step.typcategory == 'A' && step.typelem) {
+            const auto element = types.find(step.typelem);
+            const bool record = element != types.end() && isNamedRecordArray(step, *element->second);
+            enclosing[step.typelem].emplace_back(step.oid, record ? ShapePath::Array : ShapePath::Unsupported);
+            if (record) recordArrays.emplace(step.typelem, step.oid);
+        }
     }
     for (const auto& attribute : metadata.attributes) {
         if (attribute.attnum <= 0 || attribute.attisdropped || !attribute.atttypid) continue;
-        consumers[attribute.atttypid].push_back(&attribute);
+        auto oid = attribute.atttypid;
+        // Upgraded tables can still have the element OID plus attndims.
+        if (attribute.attndims > 0)
+            if (const auto array = recordArrays.find(oid); array != recordArrays.end()) oid = array->second;
+        consumers[oid].push_back(&attribute);
     }
-    std::unordered_set<Oid> seenRecords, seenOtherShapes;
+    std::array<std::unordered_set<Oid>, 3> seen;
     std::unordered_map<Oid, bool> ownedRecords;
     std::set<Oid> admissibleTables;
     StoredShapeDependents stored;
-    std::vector<std::pair<Oid, bool>> pending{{type.oid, true}};
-    if (type.typarray) pending.emplace_back(type.typarray, false);
+    std::vector<std::pair<Oid, ShapePath>> pending{{type.oid, ShapePath::Record}};
     while (!pending.empty()) {
-        const auto [oid, namedRecordPath] = pending.back(); pending.pop_back();
-        auto& seen = namedRecordPath ? seenRecords : seenOtherShapes;
-        if (!seen.insert(oid).second) continue;
+        const auto [oid, path] = pending.back(); pending.pop_back();
+        const bool supportedPath = path != ShapePath::Unsupported;
+        if (!seen[static_cast<size_t>(path)].insert(oid).second) continue;
         // A relation can contain the same type both directly and through an
         // array or a domain. The supported path cannot mask the other path.
         if (const auto more = enclosing.find(oid); more != enclosing.end())
-            for (const auto parent : more->second) pending.emplace_back(parent, false);
+            for (const auto& [parent, edge] : more->second)
+                pending.emplace_back(parent, supportedPath ? edge : ShapePath::Unsupported);
         if (const auto found = consumers.find(oid); found != consumers.end()) {
             for (const auto* column : found->second) {
                 const auto owner = relations.find(column->attrelid);
@@ -11793,7 +11808,7 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
                 const auto& relation = *owner->second;
                 if (relation.relkind == 'c') {
                     if (relation.reltype) {
-                        bool supported = namedRecordPath && onlyShapeEdits;
+                        bool supported = supportedPath && onlyShapeEdits;
                         if (supported) {
                             const auto [entry, fresh] = ownedRecords.emplace(relation.oid, false);
                             if (fresh) {
@@ -11808,11 +11823,11 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
                             }
                             supported = entry->second;
                         }
-                        pending.emplace_back(relation.reltype, supported);
+                        pending.emplace_back(relation.reltype, supported ? path : ShapePath::Unsupported);
                     }
                     continue;
                 }
-                if (onlyShapeEdits && namedRecordPath && relation.relkind == 'r' &&
+                if (onlyShapeEdits && supportedPath && relation.relkind == 'r' &&
                     relation.relpersistence == 'p' && !relation.relispartition && !relation.reloftype &&
                     !relation.relhassubclass && !column->attinhcount && !relation.relchecks &&
                     !relation.relhastriggers && !relation.relhasrules && !relation.relrowsecurity) {
@@ -11831,7 +11846,9 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
                     const auto contains = [&](const std::vector<size_t>& keys) {
                         return std::find(keys.begin(), keys.end(), ordinal) != keys.end();
                     };
-                    bool safe = foundColumn->isVariableLength && !foundColumn->isArray &&
+                    const auto declaration = types.find(oid);
+                    const bool arrayColumn = declaration != types.end() && declaration->second->typcategory == 'A';
+                    bool safe = foundColumn->isVariableLength && foundColumn->isArray == arrayColumn &&
                         foundColumn->domainName.empty() && !foundColumn->isPrimaryKey && !foundColumn->isUnique &&
                         !contains(schema.pkColIndices) &&
                         std::none_of(schema.uniqueConstraints.begin(), schema.uniqueConstraints.end(), contains) &&
@@ -11857,7 +11874,8 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
                     if (safe) {
                         admissibleTables.insert(relation.oid);
                         stored.any = true;
-                        stored.embedded = stored.embedded || oid != type.oid;
+                        stored.embedded = stored.embedded || (path == ShapePath::Record && oid != type.oid);
+                        stored.throughArray = stored.throughArray || path == ShapePath::Array;
                         continue;
                     }
                 }
@@ -12023,10 +12041,13 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
             if (!previous || !beforePublish || current.schema.empty())
                 throw DbError("0A000", "cannot update a stored composite without a named layout owner");
             physical = current;
-            if (onlyShapeEdits && (!current.slotLayouts.empty() || stored.embedded || (stored.any && !droppedAttributes.empty()))) {
+            if (onlyShapeEdits && (!current.slotLayouts.empty() || stored.embedded || stored.throughArray ||
+                                  (stored.any && !droppedAttributes.empty()))) {
                 if (physical->slotLayouts.empty()) physical->slotLayouts.push_back(oldSlots);
                 if (stored.embedded && !physical->embeddedLegacyGeneration)
                     physical->embeddedLegacyGeneration = static_cast<uint16_t>(physical->slotLayouts.size() - 1);
+                if (stored.throughArray && !physical->arrayLegacyGeneration)
+                    physical->arrayLegacyGeneration = static_cast<uint16_t>(physical->slotLayouts.size() - 1);
                 physical->slotLayouts.push_back(liveSlots(attributes));
             } else if (onlyShapeEdits && droppedAttributes.empty()) {
                 if (current.fields.size() <= previous->fields.size() ||
@@ -12039,6 +12060,7 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
                 physical->previousWidths.clear();
                 physical->slotLayouts.clear();
                 physical->embeddedLegacyGeneration.reset();
+                physical->arrayLegacyGeneration.reset();
             }
         }
     }

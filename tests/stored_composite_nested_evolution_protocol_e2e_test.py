@@ -149,17 +149,16 @@ def main():
             sql(f'ALTER TYPE {leaf} DROP ATTRIBUTE kept', 'ALTER TYPE', tx=b'T')
             sql(f"UPDATE {table} SET p.branch.part.n=52 WHERE k=1", 'UPDATE 1', tx=b'T')
             restart()
-            # Both paths reach the same container. A permitted direct member
-            # must not silence an unsupported array/domain member elsewhere.
+            # All paths reach the same container. Permitted direct and array
+            # members must not silence the unsupported domain member.
             create('DOMAIN', 'nested_domain_v47', f'AS {leaf}')
-            for kind, other_type in [('array', f'{leaf}[]'), ('domain', 'nested_domain_v47')]:
-                wrapper = f'nested_mixed_{kind}_v47'
-                rows = wrapper + '_rows'
-                create('TYPE', wrapper, f'AS (ok {leaf}, not_supported {other_type})')
-                create('TABLE', rows, f'(p {wrapper})')
-                sql(f'ALTER TYPE {leaf} ADD ATTRIBUTE should_fail bigint', None, error='0A000')
-                drop('TABLE', rows)
-                drop('TYPE', wrapper)
+            wrapper = 'nested_mixed_domain_v47'
+            rows = wrapper + '_rows'
+            create('TYPE', wrapper, f'AS (ok {leaf}, items {leaf}[], not_supported nested_domain_v47)')
+            create('TABLE', rows, f'(p {wrapper})')
+            sql(f'ALTER TYPE {leaf} ADD ATTRIBUTE should_fail bigint', None, error='0A000')
+            drop('TABLE', rows)
+            drop('TYPE', wrapper)
         sql(ids, 'SELECT 1', [[str(x) for x in (table_oid,leaf_oid,alt_oid,mid_oid,root_oid)]])
         sql(all_rows, 'SELECT 4', final, [23,root_oid])
         print('Nested layouts, distinct type identities, wire data and recovery verified.')

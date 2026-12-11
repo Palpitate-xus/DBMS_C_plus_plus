@@ -3897,7 +3897,7 @@ ALTER TYPE dispatch_info ADD ATTRIBUTE shipped_at timestamp;
 SELECT (info).order_id, (info).note, (info).shipped_at FROM dispatch_records;
 ```
 
-可以在一条命令里追加多个字段。旧行不需要重写，但新写入的值必须按新的字段数填写。当前支持持久的普通表，且没有相关的额外索引、视图、默认值、约束表达式或触发器。已存数组或域里的值暂不支持这样改。[测试范围](test-report.md#stored-composite-append-20261210)
+可以在一条命令里追加多个字段。旧行不需要重写，但新写入的值必须按新的字段数填写。当前支持持久的普通表，且没有相关的额外索引、视图、默认值、约束表达式或触发器。清单里的记录可以按下文示例修改，域暂不支持。[测试范围](test-report.md#stored-composite-append-20261210) · [修改清单项](#change-record-array-fields)
 
 <a id="drop-stored-composite"></a>
 ### 删除旧字段或换成一个同名空字段
@@ -3927,7 +3927,7 @@ SELECT ((info).recipient).name, ((info).recipient).note, ((info).recipient).phon
 FROM dispatch_nested_records;
 ```
 
-支持在已存的多层记录中操作，表的限制与普通字段增删相同。本节不适用于内层记录放在数组或域中的情况。[测试范围](test-report.md#stored-composite-nested-20261211)
+支持在已存的多层记录中操作，表的限制与普通字段增删相同。清单里的记录见下方示例，放入域的记录暂不支持这样改。[测试范围](test-report.md#stored-composite-nested-20261211) · [修改清单项](#change-record-array-fields)
 
 <a id="read-record-array-item"></a>
 ### 读取清单里某一项的字段
@@ -3942,9 +3942,26 @@ INSERT INTO order_packages VALUES
 SELECT (items[1]).note FROM order_packages WHERE id = 1;
 ```
 
-查询返回「玻璃杯」。这里的清单从 `1` 开始编号。若没有这一项，或这项的备注本来就为空，则返回 `NULL`。这不包括改动清单里各项的定义。[测试范围](test-report.md#stored-record-array-subscript-20261211)
+查询返回「玻璃杯」。这里的清单从 `1` 开始编号。若没有这一项，或这项的备注本来就为空，则返回 `NULL`。[测试范围](test-report.md#stored-record-array-subscript-20261211)
 
-只查一项时，数据库仍会检查整张清单的结构，但不再为其他项构造临时值。[测试结果](test-report.md#array-item-scan-20261211) · [查询耗时](performance-report-2026-10-30.md#array-item-scan-cost-20261211)
+如果没有修改过清单各项的字段，查询只为选中的那一项构造值。修改字段后，读取已有清单时还需要按新定义整理各项。[测试结果](test-report.md#array-item-scan-20261211) · [查询耗时](performance-report-2026-10-30.md#array-item-scan-cost-20261211)
+
+<a id="change-record-array-fields"></a>
+### 给清单里的每一项增删字段
+
+下面的清单从 `0` 开始编号。删掉旧备注、重新加上同名备注并新增重量后，旧包裹的编号仍是 `7`，其余三列是 `NULL`。
+
+```sql
+CREATE TYPE parcel_list_item AS (number integer, note text);
+CREATE TABLE parcel_lists (id integer PRIMARY KEY, items parcel_list_item[]);
+INSERT INTO parcel_lists VALUES (1, '[0:1]={"(7,旧备注)",NULL}');
+ALTER TYPE parcel_list_item
+    DROP ATTRIBUTE note, ADD ATTRIBUTE note text, ADD ATTRIBUTE weight integer;
+SELECT (items[0]).number, (items[0]).note, (items[0]).weight, (items[1]).number
+FROM parcel_lists WHERE id = 1;
+```
+
+原下标、顺序和空项都保留。也可以改放在普通多字段记录内部的清单。表有额外索引、引用它的视图、默认值或检查约束时，本库仍拒绝此类修改。已经存在的字段不能用此办法更改数据类型。旧程序不支持读取采用新布局的目录，不要拿旧版程序打开变更后的数据目录。[测试范围](test-report.md#stored-record-array-evolution-20261211)
 
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段

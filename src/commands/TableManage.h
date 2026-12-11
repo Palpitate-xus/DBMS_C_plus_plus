@@ -418,6 +418,8 @@ public:
         // layout by index. Positions are catalog attnums, never field names.
         std::vector<std::vector<uint16_t>> slotLayouts;
         std::optional<uint16_t> embeddedLegacyGeneration;
+        // Arrays may first be used after ordinary nested rows have evolved.
+        std::optional<uint16_t> arrayLegacyGeneration;
     };
     DBStatus createCompositeType(const std::string& dbname, const CompositeType& ct);
     DBStatus alterCompositeType(const std::string& dbname, const std::string& name,

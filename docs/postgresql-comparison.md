@@ -2,9 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 可以修改已存清单内的记录字段
+
+本库和 PostgreSQL 18.6 实测可在受测命名记录数组中增删字段，包括含两维下标和放在其他记录里的数组。旧项的新字段为空，删除再添加同名字段不会找回旧值。本库仍拒绝有相关额外索引、视图和域等依赖的情况。实测 PostgreSQL 甚至允许部分有普通数组索引的表修改，不能把这次进展当成完整兼容。[使用示例](MANUAL.md#change-record-array-fields) · [测试结果](test-report.md#stored-record-array-evolution-20261211) · [读取和修改耗时](performance-report-2026-10-30.md#stored-record-array-evolution-cost-20261211)
+
 ## 2026-12-11 · 优化读取单个数组元素
 
-本库的文字数组读取只为目标元素构造值，仍检查整份数组的格式、维数及起始下标。六维读取和空项规则已经与 PostgreSQL 18.6 对照。这一改动保留现有存储格式，不能据此判断两库整体性能差距。[测试结果](test-report.md#array-item-scan-20261211) · [查询耗时](performance-report-2026-10-30.md#array-item-scan-cost-20261211)
+未更改元素字段定义的文字数组只为目标元素构造值，仍检查整份数组的格式、维数及起始下标。六维读取和空项规则已经与 PostgreSQL 18.6 对照。这一改动保留现有存储格式，不能据此判断两库整体性能差距。[测试结果](test-report.md#array-item-scan-20261211) · [查询耗时](performance-report-2026-10-30.md#array-item-scan-cost-20261211)
 
 ## 2026-12-11 · 带索引的整数数组可以换用大整数
 
@@ -16,19 +20,19 @@
 
 ## 2026-12-11 · 普通表里可以增删内层字段
 
-普通表里的受测多层命名记录可以新增或删去内层字段。对照覆盖内外层分别变化，以及两个命名空间里同名类型不受彼此改动影响。数组和域内的布局变化、依赖视图和索引的自动处理仍未实现。[测试](test-report.md#stored-composite-nested-20261211) · [读取耗时](performance-report-2026-10-30.md#stored-composite-nested-cost-20261211)
+普通表里的受测多层命名记录可以新增或删去内层字段。对照覆盖内外层分别变化，以及两个命名空间里同名类型不受彼此改动影响。当时未包括数组和域，数组另见本页最新对照。[测试](test-report.md#stored-composite-nested-20261211) · [读取耗时](performance-report-2026-10-30.md#stored-composite-nested-cost-20261211)
 
-对受测的记录数组列和无约束的域列，PostgreSQL 允许在记录类型上加字段，并在旧行里补空。本库对两种变更都返回 `0A000`。[PostgreSQL 数组](https://www.postgresql.org/docs/18/arrays.html) · [PostgreSQL 复合类型](https://www.postgresql.org/docs/18/rowtypes.html)
+对受测的记录数组列和无约束的域列，PostgreSQL 允许在记录类型上加字段，并在旧行里补空。本库原先对两种变更都返回 `0A000`，现在仍不支持域的这一用法。[PostgreSQL 数组](https://www.postgresql.org/docs/18/arrays.html) · [PostgreSQL 复合类型](https://www.postgresql.org/docs/18/rowtypes.html)
 
 ## 2026-12-10 · 普通表可以删掉已存字段
 
-对普通表直接使用的类型，两库都能删掉旧字段并保留其他值。即使同一条命令加了同名字段，旧值也不会被当成新字段的值。字段删光后，空记录和整组 `NULL` 仍有区别。本库暂不支持对已存数组或域这样改，也不会自动删除依赖的视图和索引。[测试范围](test-report.md#stored-composite-drop-20261210) · [读取耗时](performance-report-2026-10-30.md#stored-composite-drop-cost-20261210)
+对普通表直接使用的类型，两库都能删掉旧字段并保留其他值。即使同一条命令加了同名字段，旧值也不会被当成新字段的值。字段删光后，空记录和整组 `NULL` 仍有区别。域、依赖视图和索引的自动处理仍有差距。[测试范围](test-report.md#stored-composite-drop-20261210) · [读取耗时](performance-report-2026-10-30.md#stored-composite-drop-cost-20261210)
 
 ## 2026-12-10 · 旧数据可以补上空字段
 
-两库都通过了普通表直接使用的类型追加字段测试。已存行不重写，新增字段读为 `NULL`，新的写入则要采用新的定义。PostgreSQL 在更多依赖场景下支持字段增删，本库还没有实现已存数组或域的布局变化。[测试范围](test-report.md#stored-composite-append-20261210) · [读取耗时](performance-report-2026-10-30.md#stored-composite-append-cost-20261210)
+两库都通过了普通表直接使用的类型追加字段测试。已存行不重写，新增字段读为 `NULL`，新的写入则要采用新的定义。PostgreSQL 在更多依赖场景下支持字段增删，本节不涵盖数组和域。[测试范围](test-report.md#stored-composite-append-20261210) · [读取耗时](performance-report-2026-10-30.md#stored-composite-append-cost-20261210)
 
-单独在 PostgreSQL 18.6 验证过，追加后旧视图的 `.*` 仍只输出原来的列，嵌套值、数组和域里的新字段也会留空。删除仍被视图和表达式索引引用的字段时，`RESTRICT` 报 `2BP01`，`CASCADE` 则删除这些依赖对象。重新添加同名字段不会找回原值。本库已验证直接存入表的嵌套记录，视图、表达式索引、数组和域的这些行为仍是后续对照目标。[PostgreSQL `ALTER TYPE`](https://www.postgresql.org/docs/18/sql-altertype.html)
+单独在 PostgreSQL 18.6 验证过，追加后旧视图的 `.*` 仍只输出原来的列，嵌套值、数组和域里的新字段也会留空。删除仍被视图和表达式索引引用的字段时，`RESTRICT` 报 `2BP01`，`CASCADE` 则删除这些依赖对象。重新添加同名字段不会找回原值。视图、表达式索引和域的这些行为仍是后续对照目标。[PostgreSQL `ALTER TYPE`](https://www.postgresql.org/docs/18/sql-altertype.html)
 
 ## 2026-12-10 · 同一条命令可以增删和修改多个字段
 

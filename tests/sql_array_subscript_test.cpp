@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 using dbms::DbError;
+using dbms::sql_array_text::mapElements;
 using dbms::sql_array_text::parse;
 using dbms::sql_array_text::subscript;
 
@@ -31,6 +32,7 @@ int main() {
         };
         check([&] { (void)parse(input); });
         check([&] { (void)subscript(input,indexes); });
+        check([&] { (void)mapElements(input, [](std::string&) {}); });
     };
 
     const std::string tokens = R"array({ null, "NULL", "",\NULL,"comma, brace} and \"quote\"", c\,d ,\ ,"café\\漢", spaced words  })array";
@@ -54,6 +56,14 @@ int main() {
     expect(matrix,{-2,4},1,std::nullopt);
     expect(matrix,{-1,3},2,"c");
     expect(matrix,{-1,4},3,"d");
+    if (mapElements(matrix, [](std::string& element) { element += ','; }) !=
+        R"array([-2:-1][3:4]={{"a,",NULL},{"c,","d,"}})array")
+        throw std::runtime_error("element mapping lost dimensions or NULL");
+    if (mapElements(R"array({NULL,"NULL",""})array", [](std::string& element) { element += 'x'; }) != "{NULL,NULLx,x}")
+        throw std::runtime_error("element mapping confused SQL NULL and literal text");
+    if (mapElements("{{},{}}", [](std::string&) { throw std::runtime_error("unexpected empty-array member"); }) != "{}")
+        throw std::runtime_error("element mapping changed the empty array");
+    controls += 3;
     noMatch(matrix,{-3,4});
     noMatch(matrix,{-2,5});
     noMatch(matrix,{-2});
