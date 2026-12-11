@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 查询时可以临时给表的列改名
+
+用 `FROM orders AS o(order_number)` 可以在这条查询里用 `order_number` 称呼表的第一列，不会改动表本身。
+
+[用法示例](../MANUAL.md#table-column-alias-list) · [测试结果](../test-report.md#table-column-alias-list-20261211) · [耗时对照](../performance-report-2026-10-30.md#wide-table-description-cost-20261211)
+
 ## 2026-12-11 · 查询视图时，客户端能认出列的来源
 
 客户端可以认出结果里的字段来自哪个视图。给字段换个显示名，也不会认错来源。

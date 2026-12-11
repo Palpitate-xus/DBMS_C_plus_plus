@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Evaluate immutable date_trunc once and validate generated time expressions",
+      "gap_ids": ["FUNC-01", "TYPE-06", "QRY-07", "CONS-05", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/expression/ExprEvaluator.cpp", "src/expression/prepared_query_execution.cpp", "src/expression/TimestampSessionCast.h", "src/commands/DdlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/date_trunc_protocol_e2e_test.py", "tests/generated_column_kind_protocol_e2e_test.py", "tests/trigger_transition_generated_protocol_e2e_test.py"],
+      "verification": [
+        "Resolve the concrete volatility for date_trunc. Ordinary queries evaluate immutable constant calls before reading rows. Generated column definitions reject calls and checked casts that rely on session settings.",
+        "Pass 98 local checks including forced recovery and 99 PostgreSQL 18.6 checks, with identical tested frame ordering for literal errors and runtime row errors. Eighteen related test entries pass locally.",
+        "On the verified 192-row query, the median time falls from 147.33 to 54.09 ms with a fixed plain timestamp and from 211.83 to 46.93 ms with a fixed zoned timestamp and explicit zone. The three control ranges overlap."
+      ]
+    },
+    {
       "issue": "2026-12-11 Fix calendar truncation on stored temporal values",
       "gap_ids": ["FUNC-01", "TYPE-06", "QRY-07", "PROTO-04"],
       "status": "partial",

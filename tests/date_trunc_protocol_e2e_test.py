@@ -26,6 +26,7 @@ def main():
         sock = server["sock"]
     wire = Wire(client, sock)
     table = "trunc_events_" + uuid.uuid4().hex[:12]
+    generated = table + "_generated"
     checks = 0
 
     def query(sql, rows=(), fields=None, *, tag=None, state=None, ready=b"I", error_frames=b"EZ"):
@@ -86,22 +87,24 @@ def main():
         value("date_trunc('nonsense', NULL::interval)", None, 1186)
         value("date_trunc('nonsense', timestamptz 'infinity', NULL)", None, 1184)
 
-        for expr, state, runtime in (
-            (f"date_trunc(' day',{stamp})", "22023", True),
-            ("date_trunc('day', '2026-05-06 12:34:56')", "42725", False),
-            ("date_trunc('nonsense',timestamp '-infinity')", "22023", True),
-            ("date_trunc('timezone',timestamp 'infinity')", "0A000", True),
-            ("date_trunc('week',interval '1 month')", "0A000", True),
-            ("date_trunc('week',interval 'infinity')", "0A000", True),
-            ("date_trunc('minute',true)", "42883", False),
-            (f"date_trunc(1,{stamp})", "42883", False),
-            (f"date_trunc({stamp})", "42883", False),
-            ("date_trunc('day',timestamptz 'infinity','Bad/Zone')", "22023", True),
-            (f"date_trunc('second',{stamp}) OVER ()", "42809", False),
+        for expr, state in (
+            (f"date_trunc(' day',{stamp})", "22023"),
+            ("date_trunc('day', '2026-05-06 12:34:56')", "42725"),
+            ("date_trunc('nonsense',timestamp '-infinity')", "22023"),
+            ("date_trunc('timezone',timestamp 'infinity')", "0A000"),
+            ("date_trunc('week',interval '1 month')", "0A000"),
+            ("date_trunc('week',interval 'infinity')", "0A000"),
+            ("date_trunc('minute',true)", "42883"),
+            (f"date_trunc(1,{stamp})", "42883"),
+            (f"date_trunc({stamp})", "42883"),
+            ("date_trunc('day',timestamptz 'infinity','Bad/Zone')", "22023"),
+            (f"date_trunc('second',{stamp}) OVER ()", "42809"),
         ):
-            query(f"SELECT {expr} AS v", state=state, error_frames=b"TEZ" if runtime and not reference else b"EZ")
+            query(f"SELECT {expr} AS v", state=state)
 
         summer = "timestamptz '2024-03-10 03:45:56.123456-04'"
+        query(f"SELECT date_trunc('bad',{summer}) AS v", state="22023", error_frames=b"TEZ")
+        query(f"SELECT date_trunc('bad',{summer},'UTC') AS v", state="22023")
         value(f"date_trunc('day',{summer},'America/New_York')", "2024-03-10 05:00:00+00", 1184)
         value(f"date_trunc('hour',{summer},'Asia/Kathmandu')", "2024-03-10 07:15:00+00", 1184)
         value("date_trunc('hour',timestamptz '2024-11-03 01:42:00-04','America/New_York')",
@@ -109,16 +112,26 @@ def main():
         value("date_trunc('hour',timestamptz '2024-11-03 01:42:00-05','America/New_York')",
               "2024-11-03 06:00:00+00", 1184)
         query("SET TIME ZONE 'America/New_York'", tag="SET")
-        value(f"date_trunc('day',{summer})", "2024-03-10 00:00:00-05", 1184)
+        local_day = f"date_trunc('day',{summer})"
+        value(local_day, "2024-03-10 00:00:00-05", 1184)
         value(f"date_trunc('day',{summer},'UTC')", "2024-03-09 19:00:00-05", 1184)
         query("SET TIME ZONE 'UTC'", tag="SET")
+        value(local_day, "2024-03-10 00:00:00+00", 1184)
 
         query(f"CREATE TABLE {table}(id int PRIMARY KEY, ts timestamp)", tag="CREATE TABLE")
+        query(f"SELECT date_trunc('bad',{stamp}) FROM {table}", state="22023")
+        query(f"SELECT date_trunc('bad',{summer},'UTC') FROM {table}", state="22023")
+        query(f"SELECT date_trunc('bad',{summer}) AS v FROM {table}", fields=[("v", 1184)])
+        query(f"SELECT date_trunc('bad',{stamp},'UTC') AS v FROM {table}", fields=[("v", 1184)])
+        query(f"SELECT date_trunc('bad',CAST({stamp} AS timestamptz),'UTC') AS v FROM {table}",
+              fields=[("v", 1184)])
         query(f"INSERT INTO {table} VALUES (2,'1999-12-31 23:59:59.999999'), (1,'2026-05-06 12:34:56.123456'),"
               " (3,NULL), (4,'2026-05-06 12:34:46')", tag="INSERT 0 4")
         direct = f"SELECT date_trunc('minute',ts) AS v FROM {table} ORDER BY id"
         rows = [("2026-05-06 12:34:00",), ("1999-12-31 23:59:00",), (None,), ("2026-05-06 12:34:00",)]
         query(direct, rows, [("v", 1114)])
+        query(f"SELECT CASE WHEN false THEN date_trunc('bad',{stamp}) ELSE {stamp} END AS v "
+              f"FROM {table} WHERE id=1", [("2026-05-06 12:34:56.123456",)], [("v", 1114)])
         query(f"SELECT id FROM {table} ORDER BY date_trunc('minute',ts), id",
               [("2",), ("1",), ("4",), ("3",)], [("id", 23)])
         query(f"SELECT id FROM {table} WHERE date_trunc('minute',ts) = timestamp '2026-05-06 12:34:00' ORDER BY id",
@@ -148,6 +161,37 @@ def main():
         binary(b"duration", (b"ms", struct.pack("!qii", -1234567, 2, -14)),
                [[struct.pack("!qii", -1234000, 2, -14)]], field, (1,))
 
+        for source_type, formula in (
+            ("timestamptz", "date_trunc('day',ts)"), ("date", "date_trunc('day',ts)"),
+            ("timestamp", "date_trunc('day',ts,'UTC')"),
+            ("timestamp", "date_trunc('day',ts::timestamptz,'UTC')"),
+            ("timestamp", "date_trunc('day',CAST(ts AS timestamptz),'UTC')"),
+        ):
+            query(f"CREATE TABLE {generated}_bad (ts {source_type}, "
+                  f"v timestamptz GENERATED ALWAYS AS ({formula}) STORED)", state="42P17")
+        query(f"CREATE TABLE {generated} (id int PRIMARY KEY, ts timestamp, instant timestamptz, duration interval, "
+              "minute timestamp GENERATED ALWAYS AS (date_trunc('minute', ts)) VIRTUAL, "
+              "midnight timestamptz GENERATED ALWAYS AS (date_trunc('day', instant, 'America/New_York')) STORED, "
+              "elapsed interval GENERATED ALWAYS AS (date_trunc('minute', duration)) STORED)", tag="CREATE TABLE")
+        query(f"INSERT INTO {generated}(id,ts,instant,duration) VALUES (1,{stamp},{summer},interval '61.5 seconds'), (2,NULL,NULL,NULL)",
+              tag="INSERT 0 2")
+        saved = f"SELECT minute,midnight,elapsed FROM {generated} ORDER BY id"
+        saved_fields = [("minute", 1114), ("midnight", 1184), ("elapsed", 1186)]
+        saved_rows = [("2026-05-06 12:34:00", "2024-03-10 05:00:00+00", "00:01:00"), (None, None, None)]
+        query(saved, saved_rows, saved_fields)
+        query("SET TIME ZONE 'America/New_York'", tag="SET")
+        query(saved, [("2026-05-06 12:34:00", "2024-03-10 00:00:00-05", "00:01:00"), (None, None, None)], saved_fields)
+        query("SET TIME ZONE 'UTC'", tag="SET")
+
+        schema = table + "_fn"
+        query(f"CREATE SCHEMA {schema}", tag="CREATE SCHEMA")
+        query(f"CREATE FUNCTION {schema}.date_trunc(text,timestamp) RETURNS timestamp LANGUAGE SQL IMMUTABLE "
+              "AS $$SELECT timestamp '2030-01-01 11:22:33'$$", tag="CREATE FUNCTION")
+        query(f"SET search_path TO {schema},pg_catalog,public", tag="SET")
+        value(f"date_trunc('bad',{stamp})", "2030-01-01 11:22:33")
+        query(f"SELECT pg_catalog.date_trunc('bad',{stamp}) AS v", state="22023")
+        query("SET search_path TO pg_catalog,public", tag="SET")
+
         query("BEGIN", tag="BEGIN", ready=b"T")
         query("SAVEPOINT before_error", tag="SAVEPOINT", ready=b"T")
         query(f"INSERT INTO {table} VALUES (5,'2026-05-07')", tag="INSERT 0 1", ready=b"T")
@@ -156,6 +200,7 @@ def main():
         query("ROLLBACK TO before_error", tag="ROLLBACK", ready=b"T")
         query(direct, rows, [("v", 1114)], ready=b"T")
         query(f"INSERT INTO {table} VALUES (6,'2026-05-08')", tag="INSERT 0 1", ready=b"T")
+        query(f"UPDATE {generated} SET instant=timestamptz '2024-12-21 08:00:00+00' WHERE id=1", tag="UPDATE 1", ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -163,6 +208,7 @@ def main():
             query("ROLLBACK", tag="ROLLBACK")
         query(direct, rows, [("v", 1114)])
         query(grouped, buckets, [("b", 1114), ("count", 20)])
+        query(saved, saved_rows, saved_fields)
         print(f"{checks} date_trunc checks passed ({'PostgreSQL 18.6' if reference else 'local forced recovery'})")
     finally:
         if server:

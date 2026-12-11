@@ -2980,6 +2980,8 @@ ORDER BY day_start;
 
 用 `'hour'` 或 `'minute'` 可以统计每小时或每分钟的记录。带时区的输入省略第三个参数时，按当前连接设置的时区划分。输出也按当前连接的时区显示。`timestamp` 输入按原来的日期和时钟划分，返回 `timestamp`。[测试结果](test-report.md#date-trunc-20261211)
 
+生成列的值需要独立于当前连接的设置。对于本身就是 `timestamptz` 的列，可以在生成列表达式中指定时区，例如 `date_trunc('day', occurred_at, 'America/New_York')`。使用连接时区的写法，以及先把无时区时间按连接时区解释的写法，都会在建表时报错。[生成列测试](test-report.md#date-trunc-fold-20261211)
+
 <a id="date-bin"></a>
 
 ### 按固定时长汇总记录

@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="date-trunc-fold-cost-20261211"></a>
+
+## 2026-12-11 · 固定的时间换算只算一次
+
+PostgreSQL 按参数类型区分可提前计算的 `date_trunc` 和依赖连接时区的写法。DuckDB 也在查询优化时计算可确定的常量表达式。SQLite 会按日期函数的参数判断它能否用于生成列，例如使用 `localtime` 时需要读取环境设置。[PostgreSQL 函数规则](https://www.postgresql.org/docs/18/xfunc-volatility.html) · [PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [DuckDB 查询优化](https://duckdb.org/docs/current/internals/overview) · [SQLite 日期函数规则](https://sqlite.org/deterministic.html#special_case_processing_for_date_time_functions)
+
+复用下节的 192 行 `trunc_cost` 表和写入顺序。两版均用 GCC 13.3、C++17、`-O0` 构建，连接时区为 UTC。执行 `SELECT <表达式> AS v FROM trunc_cost ORDER BY id`，客户端和服务端固定到同一 CPU。预热两轮，轮换并反转查询顺序测九轮，每次核对 192 个值、顺序、列类型和查询结束标记。
+
+| 表达式 | `b6a3ceca` 中位耗时 | 当前中位耗时 |
+| --- | ---: | ---: |
+| `date_trunc('minute', timestamp '2024-05-17 03:45:56.123456')` | 147.33 ms | 54.09 ms |
+| `date_trunc('day', timestamptz '2024-03-10 03:45:56.123456-04', 'America/New_York')` | 211.83 ms | 46.93 ms |
+| 同一时刻按连接时区截成天 | 173.61 ms | 145.86 ms |
+| `date_trunc('minute', ts)` | 88.58 ms | 83.64 ms |
+| `id` | 21.78 ms | 22.12 ms |
+
+测得固定时间的两种写法耗时分别下降约 63% 和 78%。按连接时区、按列计算和只读取编号的测量区间分别有重叠。这组数据只用于说明本机的小表测试。[测试结果](test-report.md#date-trunc-fold-20261211)
+
 <a id="date-trunc-cost-20261211"></a>
 
 ## 2026-12-11 · 按分钟计算时间边界

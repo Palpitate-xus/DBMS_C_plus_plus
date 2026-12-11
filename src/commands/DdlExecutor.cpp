@@ -59,6 +59,7 @@
 #include "common/scram_sha256.h"
 #include "expression/expr_helper.h"
 #include "expression/StoredRegtypeValue.h"
+#include "expression/TimestampSessionCast.h"
 #include "network/NetworkServer.h"
 #include "replication/LogicalDecoder.h"
 #include "permissions.h"
@@ -2963,12 +2964,24 @@ static std::string bindGenerationExpression(const std::string& definition, char 
     auto expression = GeneratedColumnProgram::parseDefinition(definition);
     std::set<const Expr*> labels;
     std::vector<const ColumnRefExpr*> qualified;
+    std::vector<std::pair<const Expr*, std::string>> casts;
     std::optional<ExprEvaluator> resolver;
     bool generatedInput = false, customInput = false, mutableCall = false;
     const auto bindType = [&](const std::string& type) {
         const auto user = generatedTypeIsUserDefined(database, type);
         if (!user) throw DbError("42704", "type \"" + type + "\" does not exist");
         customInput |= *user;
+    };
+    const auto baseType = [&](std::string type) {
+        if (type.find('.') != std::string::npos) {
+            const auto domain = g_engine.resolveDomainAncestry(database, type);
+            if (!domain.name.empty()) type = domain.baseType;
+        }
+        return ExprHelper::canonicalResultTypeName(type);
+    };
+    const auto inputType = [&](const Expr* input) {
+        return baseType(ExprHelper::inferParsedInputType(input, {}, database, &g_engine,
+                                                       resolver ? &*resolver : nullptr));
     };
     view_write::visitExpression(expression.get(), [&](const Expr& node) {
         if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(&node)) {
@@ -3016,9 +3029,13 @@ static std::string bindGenerationExpression(const std::string& definition, char 
             if (!value->typeName.empty()) bindType(value->typeName);
         } else if (const auto* cast = dynamic_cast<const CastExpr*>(&node)) {
             bindType(cast->typeName);
+            casts.emplace_back(cast->operand.get(), cast->typeName);
         } else if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(&node)) {
             if (binary->op == "::")
-                if (const auto* t = dynamic_cast<const LiteralExpr*>(binary->right.get())) bindType(t->value);
+                if (const auto* t = dynamic_cast<const LiteralExpr*>(binary->right.get())) {
+                    bindType(t->value);
+                    casts.emplace_back(binary->left.get(), t->value);
+                }
         } else if (const auto* parameter = dynamic_cast<const ParameterExpr*>(&node)) {
             throw DbError("42P02", "there is no parameter " + parameter->toString());
         } else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(&node)) {
@@ -3052,6 +3069,11 @@ static std::string bindGenerationExpression(const std::string& definition, char 
             CatalogManager::QualifiedName name;
             if (!CatalogManager::parseQualifiedName(call.funcName, name, true)) return;
             mutableCall |= generationUsesMutableBuiltin(name.name);
+            if (name.name == "date_trunc") {
+                mutableCall |= resolver->scalarFunctionVolatility(&call, &g_engine) != 'i';
+                if (call.args.size() == 3)
+                    mutableCall |= timestampCastUsesSessionSettings(inputType(call.args[1].get()), "timestamptz");
+            }
             if ((name.name == "extract" || name.name == "date_part") && call.args.size() == 2) {
                 const auto input = ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(
                     call.args[1].get(), {}, database, &g_engine, &*resolver));
@@ -3060,7 +3082,9 @@ static std::string bindGenerationExpression(const std::string& definition, char 
         }
     });
     if (generatedInput) throw DbError("42P17", "a generated column cannot reference a generated column or its own row");
-    if (mutableCall) throw DbError("42P17", "generation expression is not immutable");
+    if (mutableCall || std::any_of(casts.begin(), casts.end(), [&](const auto& cast) {
+            return timestampCastUsesSessionSettings(inputType(cast.first), baseType(cast.second));
+        })) throw DbError("42P17", "generation expression is not immutable");
     if (kind == 'v' && customInput)
         throw DbError("0A000", "virtual generated column cannot use a user-defined function or type");
 

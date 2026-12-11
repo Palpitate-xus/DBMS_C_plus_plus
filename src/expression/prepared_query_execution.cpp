@@ -12,6 +12,7 @@
 #include "expression/RecordFieldUpdate.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordValue.h"
+#include "expression/TimestampSessionCast.h"
 #include "parser/BetweenSyntax.h"
 #include "expression/expr_helper.h"
 #include "expression/aggregate_type.h"
@@ -179,12 +180,13 @@ ExprPtr withResultCollation(ExprPtr expression, ExpressionCollation collation) {
     return collate;
 }
 
-ExprPtr constantExpression(const ExprValue& value, const Expr* source) {
+ExprPtr constantExpression(const ExprValue& value, const Expr* source,
+                           bool canonicalTemporal = false) {
     auto literal = std::make_unique<LiteralExpr>();
     literal->typeName = value.typeName;
     static const std::set<std::string> primitiveTypes={"unknown","boolean","smallint","integer","bigint",
         "numeric","real","double precision","text","character varying","character","bit","bit varying","pg_lsn"};
-    literal->analyzedPrimitiveConstant=primitiveTypes.count(ExprHelper::canonicalResultTypeName(value.typeName)) &&
+    literal->analyzedPrimitiveConstant=(canonicalTemporal || primitiveTypes.count(ExprHelper::canonicalResultTypeName(value.typeName))) &&
         !value.objectOid && value.elementOids.empty() && !value.recordFields;
     const bool analyzedPrimitive=literal->analyzedPrimitiveConstant;
     if (value.isNull) literal->value = "NULL";
@@ -330,6 +332,9 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         // record_in is STABLE, not IMMUTABLE. UNKNOWN input was checked by
         // binding; typed string I/O must wait for a reached runtime value.
         if (dynamic_cast<const NamedRecordInputCast*>(cast) || runtimeCastInput(cast->typeName)) return std::nullopt;
+        if (constant && timestampCastUsesSessionSettings(ExprHelper::canonicalResultTypeName(
+                ExprHelper::inferParsedInputType(cast->operand.get())),
+                ExprHelper::canonicalResultTypeName(cast->typeName))) return std::nullopt;
     }
     else if (auto* binary = dynamic_cast<BinaryOpExpr*>(expression.get())) {
         const auto op = SQLParser::toLower(binary->op);
@@ -410,7 +415,9 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         const auto left = simplifyCaseConstants(binary->left,evaluator,roles);
         if (binary->op == "::") {
             const auto* target = dynamic_cast<const LiteralExpr*>(binary->right.get());
-            if (target && runtimeCastInput(target->value)) return std::nullopt;
+            if (target && (runtimeCastInput(target->value) || (left && timestampCastUsesSessionSettings(
+                    ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(binary->left.get())),
+                    ExprHelper::canonicalResultTypeName(target->value))))) return std::nullopt;
         }
         // Match boolean constant demand rather than folding a dead right arm.
         if (left && !left->isNull &&
@@ -581,9 +588,10 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
             FunctionCallExpr operation;operation.funcName=builtin;operation.schema="pg_catalog";
             // Keep the overload's selected declarations. FACTORIAL takes
             // BIGINT, and DATE_BIN has an INTERVAL before its two timestamps.
+            const bool dateTrunc = builtin == "date_trunc";
             const auto target=builtin=="factorial" ? std::string{"bigint"} :
                 (builtin=="abs" || builtin=="gcd" || builtin=="lcm" ||
-                 isLogarithmScalarName(builtin) || isDegreeTrigScalarName(builtin) || builtin=="date_bin")
+                 isLogarithmScalarName(builtin) || isDegreeTrigScalarName(builtin) || builtin=="date_bin" || dateTrunc)
                     ?roles->resultType(call):std::string{};
             for(size_t i=0;i<constants.size();++i) {
                 auto value=constants[i];
@@ -599,7 +607,8 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
                 // not the literal evaluator's temporary VARCHAR datum.
                 // FACTORIAL differs: its input is BIGINT, not its NUMERIC
                 // result. Keep the declaration selected before folding.
-                const auto argumentTarget = builtin=="date_bin" && i==0 ? "interval" : target;
+                const auto argumentTarget = dateTrunc && i != 1 ? "text" :
+                    builtin=="date_bin" && i==0 ? "interval" : target;
                 if(!argumentTarget.empty() && ExprHelper::canonicalResultTypeName(value.typeName)!=argumentTarget) {
                     auto cast=std::make_unique<CastExpr>();cast->typeName=argumentTarget;cast->implicit=true;
                     cast->operand=std::move(argument);argument=std::move(cast);
@@ -607,7 +616,7 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
                 operation.args.push_back(std::move(argument));
             }
             const auto value=evaluator.eval(&operation,RowContext{});
-            expression=constantExpression(value,expression.get());return value;
+            expression=constantExpression(value,expression.get(),dateTrunc);return value;
         }
         return std::nullopt;
     } else if (auto* array = dynamic_cast<ArrayExpr*>(expression.get())) {
@@ -1692,16 +1701,18 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
             const bool logarithm = isLogarithmScalarName(name.name);
             const bool degreeTrig = isDegreeTrigScalarName(name.name);
             const bool dateBin = name.name=="date_bin";
-            if((!logarithm && !degreeTrig && !dateBin && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
+            const bool dateTrunc = name.name=="date_trunc";
+            if((!logarithm && !degreeTrig && !dateBin && !dateTrunc && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
                (logarithm && call->args.size()!=1 && !(name.name=="log" && call->args.size()==2)) ||
                (degreeTrig && call->args.size()!=(name.name=="atan2d" ? 2u : 1u)) ||
                (dateBin && call->args.size()!=3) ||
+               (dateTrunc && call->args.size()!=2 && call->args.size()!=3) ||
                ((name.name=="gcd" || name.name=="lcm") && call->args.size()!=2) ||
                ((name.name=="abs" || name.name=="factorial") && call->args.size()!=1) ||
                (name.name=="array_position" && call->args.size()!=2 && call->args.size()!=3) ||
                (name.name=="array_positions" && call->args.size()!=2) ||
                !call->namedArgs.empty() || call->hasOver || call->filter ||
-               call->distinct || !call->orderBy.empty() || ((logarithm || degreeTrig || dateBin) && !call->aggregateOrderKeys.empty()) ||
+               call->distinct || !call->orderBy.empty() || !call->aggregateOrderKeys.empty() ||
                !evaluator_.hasScalarFunction(call,engine_))return {};
             FunctionCallExpr builtin;builtin.funcName=name.name;builtin.schema="pg_catalog";
             for(const auto& argument:call->args) {
@@ -1709,8 +1720,17 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
                 declaration->declaredType=ExprHelper::inferParsedInputType(argument.get(),{},database_,engine_);
                 declaration->origin=ParameterOrigin::MetadataPlaceholder;builtin.args.push_back(std::move(declaration));
             }
-            if((logarithm || degreeTrig || dateBin || name.name=="array_position" || name.name=="array_positions" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial") &&
+            if((logarithm || degreeTrig || dateBin || dateTrunc || name.name=="array_position" || name.name=="array_positions" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial") &&
                evaluator_.scalarFunctionIdentity(call,engine_).rfind("builtin",0)!=0)return {};
+            if (dateTrunc) {
+                if (evaluator_.scalarFunctionVolatility(call,engine_) != 'i') return {};
+                // An implicit date/timestamp to timestamptz cast uses the
+                // session zone even when the truncation has an explicit one.
+                if (call->args.size() == 3) {
+                    const auto source = ExprHelper::inferParsedInputType(call->args[1].get(),{},database_,engine_);
+                    if (source != "timestamptz" && source != "unknown") return {};
+                }
+            }
             if(dateBin) {
                 const auto type=ExprHelper::canonicalResultTypeName(
                     ExprHelper::inferParsedResultType(call,{},database_,engine_));

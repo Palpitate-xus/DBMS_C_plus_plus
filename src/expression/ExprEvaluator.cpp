@@ -8088,6 +8088,7 @@ struct ResolvedScalarFunction {
     StorageEngine::UDFInfo routine;
     std::vector<std::string> inputs;
     std::string output;
+    char declaredVolatility = '\0';
     // A legacy row caller has no query-owned argument declarations yet.
     // Retain the whole candidate path, not an arity-selected callee, until
     // the actual typed cells arrive. Opaque callbacks keep their own rules.
@@ -8110,6 +8111,7 @@ struct ResolvedScalarFunction {
 struct ScalarSignature {
     std::vector<std::string> inputs;
     std::string output;
+    char volatility = '\0';
 };
 // These declarations are immutable and bounded by the built-in name set.
 // Keep each allocated table alive for the process lifetime, just like the
@@ -8244,8 +8246,8 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
         {{"interval","timestamp","timestamp"},"timestamp"},
         {{"interval","timestamptz","timestamptz"},"timestamptz"}}; return *value; }
     if(name=="date_trunc"){ static const auto* const value = new const std::vector<ScalarSignature>{
-        {{"text","timestamp"},"timestamp"}, {{"text","timestamptz"},"timestamptz"},
-        {{"text","timestamptz","text"},"timestamptz"}, {{"text","interval"},"interval"}}; return *value; }
+        {{"text","timestamp"},"timestamp",'i'}, {{"text","timestamptz"},"timestamptz",'s'},
+        {{"text","timestamptz","text"},"timestamptz",'i'}, {{"text","interval"},"interval",'i'}}; return *value; }
     if(name=="atan2" || name=="atan2d"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision","double precision"},"double precision"}}; return *value; }
     if(name=="pi"){ static const auto* const value = new const std::vector<ScalarSignature>{{{},"double precision"}}; return *value; }
     if(isFixedFloat8ScalarName(name)){ static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision"},"double precision"}}; return *value; }
@@ -8466,6 +8468,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
                 ResolvedScalarFunction candidate;candidate.found=true;candidate.name=name;candidate.schema=ns;
                 candidate.polymorphic=isArraySearchScalarName(name) || name=="array_fill" || name=="array_sort";
                 candidate.inputs=signature.inputs;candidate.output=signature.output;
+                candidate.declaredVolatility=signature.volatility;
                 if (name=="array_sort" && !inputs.empty() &&
                     inputs.front()!="unknown" && !array_detail::isArray(inputs.front())) continue;
                 if ((name=="array_fill" || name=="array_sort") && !inputs.empty())
@@ -9073,6 +9076,7 @@ char ExprEvaluator::scalarFunctionVolatility(const FunctionCallExpr* call,
         throw DbError("42883", "function does not exist: " +
             (call ? call->funcName : std::string{}));
     if (resolved.stored) return resolved.routine.provolatile;
+    if (resolved.declaredVolatility) return resolved.declaredVolatility;
     // Syntax wrappers have no callback of their own; their volatility is
     // entirely that of their operand expressions, analyzed by the caller.
     return hasFunction(resolved.name) ? volatility(resolved.name) : 'i';
@@ -9272,7 +9276,7 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
                     std::string key = "__dbms_bound_temporal_" + std::to_string(functionRegistry().size());
                     while (hasFunction(key)) key += '_';
                     registerFunction(key, BoundTemporalScalarFunction{function, resolved.name, resolved.inputs, callback->second},
-                                     volatility(resolved.name));
+                                     resolved.declaredVolatility ? resolved.declaredVolatility : volatility(resolved.name));
                     function->funcName = std::move(key);
                 }
             } else if (resolved.stored || resolved.catalogText()) {
