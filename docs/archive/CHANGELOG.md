@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 整数清单可以改成存更大的数
+
+改完后，原来的数字、顺序和空项都保留。如果改回去时有数字放不下，这次修改会被拒绝，原数据不变。
+
+[使用示例](../MANUAL.md#alter-indexed-array-type) · [测试结果](../test-report.md#indexed-array-rewrite-20261211) · [实际耗时](../performance-report-2026-10-30.md#indexed-array-rewrite-cost-20261211)
+
 ## 2026-12-11 · 可以直接查清单里某个包裹的备注
 
 比如只查第一个包裹的备注，不用取回整张清单。如果没有第一个包裹，查询会返回空值。

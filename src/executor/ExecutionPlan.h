@@ -358,6 +358,7 @@ private:
     bool prunedPartitions_ = false;
     bool scanPartitionsOnDemand_ = false;
     bool readVisibleRowsOnly_ = false;
+    bool readProjectedInputs_ = false;
     bool lastBufferedNullsValid_ = false;
     size_t pos_ = 0;
     int64_t lastRid_ = 0;

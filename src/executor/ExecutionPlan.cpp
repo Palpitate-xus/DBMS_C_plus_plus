@@ -388,6 +388,7 @@ struct PreparedSelectState {
     size_t sourceOrdinal = noTarget;
     bool sourceContexts = false;
     std::vector<bool> projectedPhysicalColumns;
+    std::shared_ptr<const ProjectedColumnSource> physicalProjection;
     std::vector<size_t> functionProjectionColumns;
     Operator* logicalSource = nullptr; // Owned by the actual operator graph.
     std::vector<const PreparedQuery::SourceRange*> visibleRanges;
@@ -422,6 +423,94 @@ struct PreparedSelectState {
             return std::to_string(sourceOrdinal) + ":" + std::to_string(ordinal) + ":" +
                 column.binding->declaredType + ":" + std::to_string(physical.dsize) + ":" + physical.collation;
         }, dbname, engine, false, windows.empty()?nullptr:statement);
+    }
+    void preparePhysicalProjection() {
+        if (sourceContexts || sourceOrdinal == noTarget ||
+            schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
+            schema.partitionType != TableSchema::PartitionType::None ||
+            std::any_of(schema.cols.begin(), schema.cols.end(), [](const Column& column) {
+                return column.generatedKind == 'v';
+            })) return;
+        const auto range = std::find_if(query->sourceRanges.begin(), query->sourceRanges.end(), [&](const auto& input) {
+            return input.owner == statement && input.ordinal == sourceOrdinal;
+        });
+        if (range == query->sourceRanges.end() || range->columns.size() != schema.len() ||
+            range->generatedRelation) return;
+        std::vector<DatumTypePtr> elements;
+        for (size_t i = 0; i < schema.len(); ++i) {
+            auto element = detail::storedRecordArrayElementDeclaration(schema, i, range->columns[i].typeMetadata);
+            if (!element) continue;
+            if (elements.empty()) elements.resize(schema.len());
+            elements[i] = std::move(element);
+        }
+        if (elements.empty()) return;
+
+        auto snapshot = std::make_shared<const TableSchema>(schema);
+        auto reader = std::make_shared<ProjectedColumnSource>();
+        reader->inputWidth = 2; // private tuple bytes and the captured NULL bitmap
+        reader->outputWidth = schema.len();
+        const auto fetch = [snapshot](const ProjectedColumnSource::Cells& input, size_t ordinal) {
+            if (!input || input->size() != 2 || input->at(1).value.size() != snapshot->len() ||
+                ordinal >= snapshot->len())
+                throw DbError("XX000", "prepared physical input lost its stored row");
+            const auto& bits = input->at(1).value;
+            return std::vector<bool>(bits.cbegin(), bits.cend());
+        };
+        reader->read = [snapshot, fetch, db = dbname, owner = engine, fields = range->columns,
+                        types = physicalCellTypes](const auto& input, ProjectedColumnSite site) {
+            const auto i = site.column;
+            const auto nulls = fetch(input, i);
+            detail::ScopedStoredRowNullBitmap bound(*snapshot, nulls);
+            const auto& column = snapshot->cols[i];
+            const auto& field = fields[i];
+            const auto& declared = field.typeMetadata;
+            const bool isNull = nulls[i];
+            auto text = isNull ? std::string{} :
+                detail::readStoredProjectionText(*owner, db, *snapshot, i, input->at(0).value);
+            ExprValue value(types[i], std::move(text), isNull);
+            if (stored_regtype_detail::columnType(column.dataType)) {
+                const auto catalog = regtype_detail::metadata(*owner, db);
+                const uint32_t validated = column.isArray && !column.domainName.empty() && declared &&
+                    declared->kind == DatumKind::Array && declared->actualOid != declared->codecOid ? declared->actualOid : 0;
+                value = stored_regtype_detail::load(value.value, column.isArray, isNull, catalog,
+                    currentSession(), declared, column.dataType, validated);
+            } else if (column.isArray) {
+                const uint32_t validated = !column.domainName.empty() && declared &&
+                    declared->kind == DatumKind::Array && declared->actualOid != declared->codecOid ? declared->actualOid : 0;
+                if (!compound_value_detail::decodeArrayStorageInput(value, declared, {}, validated) && validated)
+                    throw DbError("XX001", "could not decode stored array domain value");
+            } else if (declared && declared->kind == DatumKind::Record &&
+                       declared->actualOid == field.typeOid && declared->actualOid != 2249) {
+                stored_record_detail::load(value, declared);
+            }
+            value.collation = column.collation;
+            value.typeName = ExprHelper::canonicalResultTypeName(field.type);
+            return value;
+        };
+        reader->recordArray = [snapshot, fetch, db = dbname, owner = engine, elements = std::move(elements)]
+            (const auto& input, size_t i) -> std::optional<StoredRecordArrayRead> {
+            if (i >= elements.size() || !elements[i]) return {};
+            return StoredRecordArrayRead{elements[i], [snapshot, fetch, db, owner, input, i](const auto& indexes) {
+                const auto nulls = fetch(input, i);
+                detail::ScopedStoredRowNullBitmap bound(*snapshot, nulls);
+                return detail::readStoredRecordArrayElement(*owner, db, *snapshot, i, input->at(0).value, indexes);
+            }};
+        };
+        physicalProjection = std::move(reader);
+    }
+    RowContext physicalContext(const std::string& raw, const std::vector<bool>& nulls) const {
+        if (!physicalProjection || nulls.size() != schema.len() || raw.empty())
+            throw DbError("XX000", "prepared projection requires its actual stored tuple");
+        auto inputs = std::make_shared<std::vector<ExprValue>>();
+        inputs->reserve(2);
+        inputs->emplace_back("bytea", raw);
+        std::string packed;
+        packed.reserve(nulls.size());
+        for (bool absent : nulls) packed.push_back(absent ? '\1' : '\0');
+        inputs->emplace_back("bytea", std::move(packed));
+        auto row = execution->context(outerRow);
+        row.setProjectedSource(sourceOrdinal, {physicalProjection, std::move(inputs)});
+        return row;
     }
     std::vector<ExprValue> cells(Operator& source, const std::string& raw,
                                  const std::vector<bool>* storedNulls = nullptr) const {
@@ -537,6 +626,16 @@ struct PreparedSelectState {
             return execution->context(row);
         }
         if (sourceContexts) throw DbError("XX000", "logical source lost its bound row context");
+        if (physicalProjection && !raw.empty()) {
+            const auto origin = source.scanOrigin();
+            if (origin.engine == engine && origin.dbname == dbname && origin.tablename == schema.tablename) {
+                std::vector<bool> bitmap;
+                if (source.lastStoredNullBitmap(bitmap) && bitmap.size() == schema.len())
+                    return physicalContext(raw, bitmap);
+                if (auto stored = detail::storedRowNullBitmap(*engine, dbname, origin.tablename, schema, origin.rid))
+                    return physicalContext(raw, *stored);
+            }
+        }
         return context(cells(source, raw));
     }
     ExprValue evaluate(const Expr* expression, const RowContext& row) const {
@@ -1910,6 +2009,10 @@ class PreparedSortOp final : public Operator {
     }
     void materializeCurrent() {
         if (current_.deferredNulls.empty()) return;
+        if (state_->physicalProjection) {
+            current_.context = state_->physicalContext(current_.raw, current_.deferredNulls);
+            return;
+        }
         const auto& schema = state_->schema;
         detail::ScopedStoredRowNullBitmap nullOwner(schema, current_.deferredNulls);
         bool ok = false;
@@ -2025,13 +2128,14 @@ public:
                         value.collation = field.collation;
                         row.context.setBoundColumn(state_->sourceOrdinal, column, std::move(value));
                     }
-                } else if (!budgeted_ && !state_->sourceContexts && !child_->supportsPreparedContexts()) {
+                } else if (!budgeted_ && !state_->physicalProjection && !state_->sourceContexts && !child_->supportsPreparedContexts()) {
                     row.cells=state_->cells(*child_,raw);row.context=state_->context(row.cells);
                 } else {
                     row.context=state_->context(*child_,raw);
                     // WindowAgg emits the genuine owning context. Its
                     // display row is empty and cannot be decoded as storage.
-                    if (!budgeted_ && !state_->sourceContexts && state_->windows.empty())
+                    if (!budgeted_ && !state_->sourceContexts && state_->windows.empty() &&
+                            !row.context.projectedSource(state_->sourceOrdinal))
                         row.cells=state_->cells(*child_,raw);
                 }
                 row.raw = std::move(raw);
@@ -2127,7 +2231,7 @@ public:
     bool lastStructuredValues(std::vector<ExprValue>& values) const override {
         if(!available_ || state_->sourceContexts)return false;
         values.clear();
-        if(!budgeted_)values=current().cells;
+        if(!budgeted_ && !current().context.projectedSource(state_->sourceOrdinal))values=current().cells;
         else if(state_->sourceOrdinal!=PreparedSelectState::noTarget)
             for(size_t i=0;i<state_->schema.len();++i)values.push_back(state_->execution->readSourceColumn(current().context,state_->sourceOrdinal,i));
         return true;
@@ -2135,7 +2239,8 @@ public:
     bool lastStructuredRow(std::vector<std::string>& cells,std::vector<bool>& nulls) const override {
         if(!available_)return false;
         cells.clear();nulls.clear();
-        if(budgeted_ && !state_->sourceContexts && state_->sourceOrdinal!=PreparedSelectState::noTarget) {
+        if((budgeted_ || current().context.projectedSource(state_->sourceOrdinal)) &&
+                !state_->sourceContexts && state_->sourceOrdinal!=PreparedSelectState::noTarget) {
             for(size_t i=0;i<state_->schema.len();++i) {
                 const auto value=state_->execution->readSourceColumn(current().context,state_->sourceOrdinal,i);
                 cells.push_back(value.value);nulls.push_back(value.isNull);
@@ -7755,6 +7860,9 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     source = makePreparedTableSource(engine, dbname, state->query, select,
                                     sourceSchema, std::move(source), state->projectedPhysicalColumns);
     if (!dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get())) state->projectedPhysicalColumns.clear();
+    state->preparePhysicalProjection();
+    if (state->physicalProjection && typeid(*source) == typeid(TableScanOp))
+        static_cast<TableScanOp&>(*source).readProjectedInputs_ = true;
     if (select->selectList.empty() && !select->whereClause && !select->having &&
         state->keys.empty() && state->aggregates.empty() && state->windowStages.empty() &&
         typeid(*source) == typeid(TableScanOp)) {
@@ -9474,6 +9582,8 @@ bool TableScanOp::nextRow(std::string& outRow, const TableSchema* projection,
         } else if (projection) {
             ok = detail::decodeStoredRowProjection(*engine_, dbname_, row.data,
                     *projection, lastNulls_, *selected, *cells, *nulls);
+            outRow = std::move(row.data);
+        } else if (readProjectedInputs_) {
             outRow = std::move(row.data);
         } else {
             // The cursor already captured this exact tuple's physical NULL

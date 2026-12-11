@@ -3027,7 +3027,8 @@ static ExprEvalResult evalStringImpl(
     const std::map<std::string, ExprValue>* outputCoercionValues = nullptr,
     const DatumMetadataContext* datumMetadata = nullptr,
     LocalExpressionSyntax* syntax = nullptr,
-    const std::function<std::optional<std::string>(const std::string&)>* lazyReader = nullptr) {
+    const std::function<std::optional<std::string>(const std::string&)>* lazyReader = nullptr,
+    const ExprEvaluator::NamedRecordArrayReader* arrayReader = nullptr) {
 
     // The parser retains the actual declared-type grammar. Rewriting a
     // keyword/string pair into :: changes bare BIT/CHAR length semantics and
@@ -3133,6 +3134,19 @@ static ExprEvalResult evalStringImpl(
         }
     };
     visitValueReferences(select->selectList[0].expr.get());
+    if (lazyReader && (!completeValueReferences || implicitInputs)) {
+        // A SQL child or a whole-row reference may consume context outside
+        // the direct column-read hook. Keep its original owning row input.
+        std::map<std::string, std::string> fetched;
+        std::set<std::string> absent;
+        for (const auto& entry : typeHints) {
+            auto value = (*lazyReader)(entry.first);
+            if (!value) absent.insert(entry.first);
+            fetched.emplace(entry.first, value ? std::move(*value) : std::string{});
+        }
+        return evalStringImpl(exprSql, fetched, typeHints, &absent, currentDB, currentUser,
+            functionEngine, collationHints, captureOwningValue, outputCoercionValues, datumMetadata, syntax);
+    }
     // A helper caller can supply qualified or bare keys. Resolve the same
     // spelling for storage conversion, input binding and AST substitution.
     const auto findInput = [](const auto& inputs, const ColumnRefExpr& reference) {
@@ -3164,7 +3178,7 @@ static ExprEvalResult evalStringImpl(
     }
     const auto& inputs = lazyReader ? typeHints : row;
     const bool bindNamedInputsOnly = completeValueReferences && !implicitInputs &&
-        !datumMetadata && !outputCoercionValues;
+        (!datumMetadata || (lazyReader && !datumMetadata->generatedSource)) && !outputCoercionValues;
 
     RowContext ctx;
     std::map<std::string, std::string> bindings;
@@ -3353,6 +3367,12 @@ static ExprEvalResult evalStringImpl(
             preparedMetadata?&*preparedMetadata:nullptr,captureOwningValue?&outputDeclaration:nullptr);
         evaluator.bindScalarFunctions(select->selectList[0].expr.get(), functionEngine);
         if (lazyReader) {
+            if (arrayReader && *arrayReader)
+                evaluator.setNamedRecordArrayReader([&](const std::string& key) {
+                    const auto origin = lazyOrigins.find(key);
+                    return origin == lazyOrigins.end()
+                        ? std::optional<ExprEvaluator::NamedRecordArray>{} : (*arrayReader)(origin->second);
+                });
             // Install the value provider only after declaration analysis.
             // RowContext's private slots stay metadata-only, and generated
             // reads keep their existing priority in readNamedColumn.
@@ -3471,10 +3491,11 @@ ExprEvalResult ExprHelper::evalStringWithLazyColumns(
     StorageEngine* functionEngine,
     const std::map<std::string, std::string>& collationHints,
     bool captureOwningValue,
-    const DatumMetadataContext* datumMetadata) {
+    const DatumMetadataContext* datumMetadata,
+    const ExprEvaluator::NamedRecordArrayReader& arrayReader) {
     return evalStringImpl(
         exprSql, {}, typeHints, nullptr, currentDB, currentUser, functionEngine,
-        &collationHints, captureOwningValue, nullptr, datumMetadata, nullptr, &columnReader);
+        &collationHints, captureOwningValue, nullptr, datumMetadata, nullptr, &columnReader, &arrayReader);
 }
 
 ExprEvalResult ExprHelper::evalStringWithNullsSyntax(

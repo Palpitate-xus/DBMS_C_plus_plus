@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 普通查询只读用到的值
+
+在受测普通表上，只算某列时不必读取其他列。直接选清单的一项时，旧记录按当前字段定义读取，但不用把所有记录逐一整理。与 PostgreSQL 18.6 对照的是查询结果，计时比较的是本库改动前后的版本。对复杂来源和整列输出的成本不能从本轮推断。[测试结果](test-report.md#stored-array-projection-demand-20261211) · [查询耗时](performance-report-2026-10-30.md#stored-array-projection-demand-cost-20261211)
+
 ## 2026-12-11 · 可以修改已存清单内的记录字段
 
 本库和 PostgreSQL 18.6 实测可在受测命名记录数组中增删字段，包括含两维下标和放在其他记录里的数组。旧项的新字段为空，删除再添加同名字段不会找回旧值。本库仍拒绝有相关额外索引、视图和域等依赖的情况。实测 PostgreSQL 甚至允许部分有普通数组索引的表修改，不能把这次进展当成完整兼容。[使用示例](MANUAL.md#change-record-array-fields) · [测试结果](test-report.md#stored-record-array-evolution-20261211) · [读取和修改耗时](performance-report-2026-10-30.md#stored-record-array-evolution-cost-20261211)

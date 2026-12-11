@@ -90,6 +90,17 @@ void decodeStoredRowInputs(StorageEngine& engine, const std::string& database,
                           std::vector<bool>& nulls,
                           const std::vector<bool>& projectedColumns = {});
 
+// A bound physical source can share the logical element declaration without
+// turning the raw array or its storage generation markers into SQL values.
+DatumTypePtr storedRecordArrayElementDeclaration(
+    const TableSchema& schema, size_t ordinal, const DatumTypePtr& type);
+std::string readStoredProjectionText(
+    StorageEngine& engine, const std::string& database, const TableSchema& schema,
+    size_t ordinal, const std::string& raw);
+std::optional<std::string> readStoredRecordArrayElement(
+    StorageEngine& engine, const std::string& database, const TableSchema& schema,
+    size_t ordinal, const std::string& raw, const std::vector<int32_t>& subscripts);
+
 // A scan/decoder already owns this physical schema under its relation lock.
 // Reading the tuple bitmap must not re-resolve domains or reload the catalog
 // for every cell. Unbound native callers still resolve their schema first.

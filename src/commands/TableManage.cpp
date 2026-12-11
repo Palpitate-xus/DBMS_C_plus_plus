@@ -47794,6 +47794,65 @@ static bool scalarArgColumnIsNull(const std::string& arg,
     }
     return false;
 }
+// The array grammar still checks the complete shape. Only the selected
+// record crosses the physical-to-current-layout boundary.
+DatumTypePtr detail::storedRecordArrayElementDeclaration(
+    const TableSchema& schema, size_t ordinal, const DatumTypePtr& type) {
+    if (ordinal >= schema.len()) return {};
+    const auto& column = schema.cols[ordinal];
+    if (!column.isArray || !column.isVariableLength || column.generatedKind == 'v' ||
+        !column.domainName.empty() || !type || type->kind != DatumKind::Array ||
+        !type->actualOid || type->actualOid != type->codecOid || !type->arrayElement) return {};
+    const auto& element = type->arrayElement;
+    if (element->kind != DatumKind::Record || !element->actualOid || element->actualOid == 2249 ||
+        element->actualOid != element->codecOid || element->qualifiedScalarName.empty()) return {};
+    return element;
+}
+
+static std::string readProjectionBytes(
+    StorageEngine& engine, const std::string& database, const TableSchema& table,
+    size_t ordinal, const std::string& row) {
+    auto text = StorageEngine::extractColumnValueStatic(row, table, ordinal, false);
+    uint64_t toastId = 0;
+    if (table.cols[ordinal].isVariableLength && StorageEngine::parseToastMarker(text, toastId) &&
+        !detail::hasResolvedVariableMarker(row, table.fixedDataSize(), table.varColCount())) {
+        std::string resolved;
+        if (!engine.readToast(database, table.tablename, toastId,
+                toastColumnByteLimit(table.cols[ordinal]) + compositePhysicalExtra(table, ordinal), resolved))
+            throw DbError("58030", "TOAST value read failed");
+        text = std::move(resolved);
+    }
+    return text;
+}
+
+std::string detail::readStoredProjectionText(
+    StorageEngine& engine, const std::string& database, const TableSchema& table,
+    size_t ordinal, const std::string& row) {
+    return displayStoredComposite(engine, database, table.cols.at(ordinal),
+        readProjectionBytes(engine, database, table, ordinal, row), compositeReadLayout(table, ordinal));
+}
+
+std::optional<std::string> detail::readStoredRecordArrayElement(
+    StorageEngine& engine, const std::string& database, const TableSchema& table,
+    size_t ordinal, const std::string& row,
+    const std::vector<int32_t>& subscripts) {
+    const auto* layout = compositeReadLayout(table, ordinal);
+    if (layout && !layout->arrayElement)
+        throw DbError("XX000", "stored array read lost its physical declaration");
+    const auto text = readProjectionBytes(engine, database, table, ordinal, row);
+    if (text.empty()) return {};
+    try {
+        auto selected = sql_array_text::subscript(text, subscripts);
+        if (!selected || !selected->value) return {};
+        if (!layout) return std::move(selected->value);
+        return projectStoredComposite(std::move(*selected->value), *layout->arrayElement, 1);
+    } catch (const DbError& error) {
+        if (layout && (error.sqlState() == "22P02" || error.sqlState() == "2202E"))
+            throw DbError("XX001", "invalid stored composite layout");
+        throw;
+    }
+}
+
 static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
                                     const std::string& rowBuffer,
                                     const TableSchema& tbl,
@@ -47819,6 +47878,55 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         }
         if (knownNull) *knownNull = value.isNull;
         return value.isNull ? std::string("NULL") : value.value;
+    };
+    const auto projectionColumn = [&](size_t i) -> std::optional<std::string> {
+        bool isNull = false;
+        auto value = engine && !dbname.empty()
+            ? engine->extractColumnValue(rowBuffer, tbl, i, dbname, true, &isNull)
+            : StorageEngine::extractColumnValueStatic(rowBuffer, tbl, i);
+        if (isNull || (!engine && value.empty())) return {};
+        return value;
+    };
+    const auto projectionOrdinal = [&](const std::string& name) {
+        return static_cast<size_t>(std::find_if(tbl.cols.begin(), tbl.cols.end(),
+            [&](const Column& column) { return column.dataName == name; }) - tbl.cols.begin());
+    };
+    const auto projectionArray = [&](const std::string& name) -> std::optional<ExprEvaluator::NamedRecordArray> {
+        if (!datumMetadata || !datumMetadata->storedColumns.count(name)) return {};
+        const auto ordinal = projectionOrdinal(name);
+        const auto declared = datumMetadata->columns.find(name);
+        if (declared == datumMetadata->columns.end()) return {};
+        auto element = detail::storedRecordArrayElementDeclaration(tbl, ordinal, declared->second);
+        if (!element) return {};
+        return ExprEvaluator::NamedRecordArray{std::move(element), [&, ordinal](const auto& subscripts) {
+            return detail::readStoredRecordArrayElement(*engine, dbname, tbl, ordinal, rowBuffer, subscripts);
+        }};
+    };
+    const auto rowValues = [&](auto& values, auto& nulls) {
+        for (size_t i = 0; i < tbl.len(); ++i) {
+            const auto& name = tbl.cols[i].dataName;
+            auto value = projectionColumn(i);
+            if (!value) nulls.insert(name);
+            values.emplace(name, value ? std::move(*value) : std::string{});
+        }
+    };
+    const auto evaluateProjection = [&](const std::string& sql,
+                                       const std::map<std::string, std::string>& hints) {
+        const bool owning = owningValue || owningDeclaration;
+        if (engine && !dbname.empty() &&
+            !(datumMetadata && datumMetadata->generatedSource) &&
+            std::none_of(tbl.cols.begin(), tbl.cols.end(), [](const Column& c) { return c.generatedKind == 'v'; })) {
+            return ExprHelper::evalStringWithLazyColumns(sql, hints,
+                [&](const std::string& name) -> std::optional<std::string> {
+                    const auto i = projectionOrdinal(name);
+                    return i < tbl.len() ? projectionColumn(i) : std::optional<std::string>{};
+                }, dbname, expr.sessionUser, engine, {}, owning, datumMetadata, projectionArray);
+        }
+        std::map<std::string, std::string> values;
+        std::set<std::string> nulls;
+        rowValues(values, nulls);
+        return ExprHelper::evalStringWithNulls(sql, values, nulls, hints, dbname,
+            expr.sessionUser, engine, {}, owning, nullptr, datumMetadata);
     };
     auto scaleOf = [](const std::string& v) -> int {
         size_t dot = v.find('.');
@@ -48372,19 +48480,8 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
     // by the projection parser; evaluate through ExprHelper with the row
     // bound as column context.
     if (expr.funcName == "expreval" && !expr.funcArgs.empty()) {
-        std::map<std::string, std::string> rowCtx;
         const auto typeHints = buildTypeHints(tbl);
-        std::set<std::string> nullColumns;
-        for (size_t i = 0; i < tbl.len(); ++i) {
-            bool valueIsNull = false;
-            std::string v = engine && !dbname.empty()
-                ? engine->extractColumnValue(
-                      rowBuffer, tbl, i, dbname, true, &valueIsNull)
-                : StorageEngine::extractColumnValueStatic(rowBuffer, tbl, i);
-            rowCtx[tbl.cols[i].dataName] = v;
-            if (valueIsNull || (!engine && v.empty()))
-                nullColumns.insert(tbl.cols[i].dataName);
-        }
+        const auto evaluate = [&](const std::string& sql) { return evaluateProjection(sql, typeHints); };
         SQLParser betweenParser;
         const auto parsedBetween = betweenParser.parse("SELECT " + expr.funcArgs[0]);
         const auto* betweenSelect = parsedBetween.success
@@ -48393,8 +48490,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
             containsBetweenExpression(betweenSelect->selectList.front().expr.get())) {
             // BETWEEN's AND is grammar, not a separately rendered boolean
             // arm. Keep the complete typed AST and UNKNOWN input provenance.
-            const auto value = ExprHelper::evalStringWithNulls(expr.funcArgs[0],
-                rowCtx, nullColumns, typeHints, dbname, expr.sessionUser, engine, {}, (owningValue!=nullptr || owningDeclaration!=nullptr),nullptr,datumMetadata);
+            const auto value = evaluate(expr.funcArgs[0]);
             if (!value.ok) {
                 const auto failure = plpgsqlScalarResult(value);
                 throw DbError(failure.sqlState, failure.message);
@@ -48417,8 +48513,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
                 ? dynamic_cast<const SelectStmt*>(parsedCase.stmt.get()) : nullptr;
             if (caseSelect && caseSelect->selectList.size() == 1 &&
                 dynamic_cast<const CaseExpr*>(caseSelect->selectList.front().expr.get())) {
-                const auto result = ExprHelper::evalStringWithNulls(
-                    expr.funcArgs[0], rowCtx, nullColumns, typeHints, dbname, expr.sessionUser, engine, {}, (owningValue!=nullptr || owningDeclaration!=nullptr),nullptr,datumMetadata);
+                const auto result = evaluate(expr.funcArgs[0]);
                 if (!result.ok) throw std::runtime_error(result.error);
                 return publishScalarResult(result);
             }
@@ -48474,9 +48569,9 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
                 std::string col = src0.substr(0, cut);
                 while (!col.empty() && isspace(static_cast<unsigned char>(col.back()))) col.pop_back();
                 while (col.size() > 1 && col.front() == '(' && col.back() == ')') col = col.substr(1, col.size() - 2);
-                auto it = rowCtx.find(col);
-                if (it != rowCtx.end()) {
-                    const bool isNull = nullColumns.count(col) != 0;
+                const auto ordinal = projectionOrdinal(col);
+                if (ordinal < tbl.len()) {
+                    const bool isNull = !projectionColumn(ordinal);
                     return (isNull == wantNull) ? "t" : "f";
                 }
                 return "f";
@@ -48562,9 +48657,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
                         if (!ok2) break;
                         a2 = a2.substr(1, a2.size() - 2);
                     }
-                    auto r3 = dbms::ExprHelper::evalStringWithNulls(
-                        a2, rowCtx, nullColumns, typeHints, dbname,
-                        expr.sessionUser, engine, {}, (owningValue!=nullptr || owningDeclaration!=nullptr),nullptr,datumMetadata);
+                    auto r3 = evaluate(a2);
                     if (!r3.ok) { anyNull = true; continue; }
                     if (r3.isNull) { anyNull = true; continue; }
                     const std::string& v = r3.value;
@@ -48587,6 +48680,9 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
                 lowAtom.find(" between ") != std::string::npos ||
                 lowAtom.find(" not between ") != std::string::npos;
             if (isBetween) {
+                std::map<std::string, std::string> rowCtx;
+                std::set<std::string> nullColumns;
+                rowValues(rowCtx, nullColumns);
                 std::string colPart;
                 if (lowAtom.rfind("between", 0) == 0) colPart = atom.substr(7);
                 else if (lowAtom.rfind("notbetween", 0) == 0) colPart = atom.substr(10);
@@ -48606,9 +48702,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
                 }
             }
         }
-        auto r2 = dbms::ExprHelper::evalStringWithNulls(
-            evalSrc, rowCtx, nullColumns, typeHints, dbname,
-            expr.sessionUser, engine, {}, (owningValue!=nullptr || owningDeclaration!=nullptr),nullptr,datumMetadata);
+        auto r2 = evaluate(evalSrc);
         if (!r2.ok) {
             // PG aborts the statement when a projection expression
             // errors (e.g. undefined function 42883); surface the
@@ -48673,27 +48767,12 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         // Ordinary column arithmetic needs the same typed AST path as casts,
         // constraints and JOIN predicates. A double/string accumulator loses
         // integer width, REAL rounding, SQL NULL and arithmetic error states.
-        std::map<std::string, std::string> values;
-        std::map<std::string, std::string> types;
-        std::set<std::string> nulls;
-        for (size_t column = 0; column < tbl.len(); ++column) {
-            bool isNull = false;
-            const auto value = engine && !dbname.empty()
-                ? engine->extractColumnValue(rowBuffer, tbl, column, dbname, true, &isNull)
-                : StorageEngine::extractColumnValueStatic(rowBuffer, tbl, column);
-            const auto& name = tbl.cols[column].dataName;
-            values[name] = value;
-            types[name] = tbl.cols[column].dataType +
-                (tbl.cols[column].isArray ? "[]" : "");
-            if (isNull || (!engine && value.empty())) nulls.insert(name);
-        }
         std::string expression;
         for (const auto& argument : expr.funcArgs) {
             if (!expression.empty()) expression += ' ';
             expression += argument;
         }
-        const auto result = ExprHelper::evalStringWithNulls(
-            expression, values, nulls, types, dbname, expr.sessionUser, engine, {}, (owningValue!=nullptr || owningDeclaration!=nullptr),nullptr,datumMetadata);
+        const auto result = evaluateProjection(expression, buildTypeHints(tbl));
         if (!result.ok) {
             const auto error = plpgsqlScalarResult(result);
             throw DbError(error.sqlState, error.message);

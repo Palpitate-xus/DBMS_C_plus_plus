@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Read requested columns and stored record-array elements on demand",
+      "gap_ids": ["QRY-01", "TYPE-16", "TYPE-17"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "src/executor/ExecutionPlan.cpp", "src/expression/ExprEvaluator.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_array_projection_demand_protocol_e2e_test.py", "tests/lazy_scalar_columns_test.cpp", "tests/stored_record_array_evolution_protocol_e2e_test.py"],
+      "verification": [
+        "A private checksummed heap shows that unselected values and unselected record generations are skipped, while requested invalid records and missing TOAST data still fail. The same reader survives an observed sort spill and old-directory recovery.",
+        "PostgreSQL 18.6 checks values and descriptor behavior. Paired timings use identical evolved declarations and result rows; whole-array consumers, other source shapes and the rest of these feature families remain separate."
+      ]
+    },
+    {
       "issue": "2026-12-11 Evolve fields in stored named-record arrays",
       "gap_ids": ["TYPE-16", "TYPE-17", "CAT-02", "CAT-07", "STO-03", "PROTO-04"],
       "status": "partial",

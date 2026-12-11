@@ -186,7 +186,8 @@ public:
         StorageEngine* functionEngine = nullptr,
         const std::map<std::string, std::string>& collationHints = {},
         bool captureOwningValue = false,
-        const DatumMetadataContext* datumMetadata = nullptr);
+        const DatumMetadataContext* datumMetadata = nullptr,
+        const ExprEvaluator::NamedRecordArrayReader& arrayReader = {});
 
     // Same row-local semantics, with a caller-owned pristine syntax cache.
     static ExprEvalResult evalStringWithNullsSyntax(

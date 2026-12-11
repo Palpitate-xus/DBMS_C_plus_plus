@@ -21616,15 +21616,29 @@ class PreparedWithDmlRuntime {
             dbms::mayUseStoredBtreePage(g_engine, session_.currentDB, *query_, *select);
         const bool extrema = select == readRoot_ && descendants.empty() && dbms::primaryKeyExtremaTargets(*select).has_value();
         const bool emptyProjection = select->selectList.empty();
+        const bool possibleStoredArrayProjection = select == readRoot_ &&
+            any_of(range.columns.begin(), range.columns.end(), [](const auto& field) {
+                const auto& type = field.typeMetadata;
+                return type && type->kind == dbms::DatumKind::Array && type->arrayElement &&
+                    type->arrayElement->kind == dbms::DatumKind::Record && type->actualOid == type->codecOid;
+            });
         if (descendants.empty() && !emptyProjection && !extrema &&
+            !possibleStoredArrayProjection &&
             (select != readRoot_ || (!select->whereClause && !storedCount && !orderedPrimaryPage && !orderedBtreePage))) return {};
         auto parent=g_engine.getTableSchema(session_.currentDB,table);
         if (parent.tablename != table) return {};
         const bool declaredFilter = select == readRoot_ &&
             dbms::QueryPlanner::usesDeclaredFilterCollations(*select, parent);
         if (descendants.empty()) {
+            bool storedArrayProjection = false;
+            if (possibleStoredArrayProjection && range.columns.size() == parent.len() &&
+                parent.formatVersion == dbms::DATA_FILE_FORMAT_VERSION &&
+                parent.partitionType == dbms::TableSchema::PartitionType::None)
+                for (size_t i = 0; i < range.columns.size() && !storedArrayProjection; ++i)
+                    storedArrayProjection = bool(dbms::detail::storedRecordArrayElementDeclaration(
+                        parent, i, range.columns[i].typeMetadata));
             if (!emptyProjection && !(extrema && dbms::primaryKeyExtremaTargets(*select, &parent)) &&
-                !declaredFilter && !orderedBtreePage && !(orderedPrimaryPage && parent.hasVariableLength()) &&
+                !storedArrayProjection && !declaredFilter && !orderedBtreePage && !(orderedPrimaryPage && parent.hasVariableLength()) &&
                 !(storedCount && dbms::QueryPlanner::usesStoredCountSource(
                     g_engine, session_.currentDB, *select, parent, range.ordinal)))
                 return {};

@@ -103,11 +103,16 @@ struct ProjectedColumnSite {
     size_t column;
     const Expr* reference;
 };
+struct StoredRecordArrayRead {
+    DatumTypePtr element;
+    std::function<std::optional<std::string>(const std::vector<int32_t>&)> elementAt;
+};
 struct ProjectedColumnSource {
     using Cells = std::shared_ptr<const std::vector<ExprValue>>;
     size_t inputWidth;
     size_t outputWidth;
     std::function<ExprValue(const Cells&, ProjectedColumnSite)> read;
+    std::function<std::optional<StoredRecordArrayRead>(const Cells&, size_t)> recordArray;
 };
 struct RowInputState {
     struct Input {GeneratedReadPtr read;bool present=false;};
@@ -201,6 +206,13 @@ public:
     using NamedColumnReader = std::function<std::optional<ExprValue>(const std::string&)>;
     void setNamedColumnReader(NamedColumnReader reader) {
         namedColumnReader_ = std::move(reader);
+    }
+    // A row-scoped source can resolve an exact stored record array without
+    // building its logical text. No source or physical bytes enter a datum.
+    using NamedRecordArray = StoredRecordArrayRead;
+    using NamedRecordArrayReader = std::function<std::optional<NamedRecordArray>(const std::string&)>;
+    void setNamedRecordArrayReader(NamedRecordArrayReader reader) {
+        namedRecordArrayReader_ = std::move(reader);
     }
     void setProjectedReferenceResolver(std::function<const Expr*(const Expr*)> resolver) {
         projectedReference_ = std::move(resolver);
@@ -305,6 +317,7 @@ private:
     ExprValue evalSqlValue(const FunctionCallExpr*,const RowContext&) const;
     ScalarSubqueryExecutor scalarSubqueryExecutor_;
     NamedColumnReader namedColumnReader_;
+    NamedRecordArrayReader namedRecordArrayReader_;
     std::function<const Expr*(const Expr*)> projectedReference_;
     NamespaceColumnReader namespaceColumnReader_;
     QuantifiedExecutor quantifiedExecutor_;

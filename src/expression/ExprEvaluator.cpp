@@ -4338,6 +4338,35 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
             indexes.push_back(item->right.get());receiver=item->left.get();
         }
         std::reverse(indexes.begin(),indexes.end());
+        if (namedRecordArrayReader_ || ctx.hasAttachedInputs()) {
+            const auto* column = dynamic_cast<const ColumnRefExpr*>(receiver);
+            if (column && !column->isWildcard && !column->generatedRead && !column->generatedBaseDeclaration) {
+                std::optional<StoredRecordArrayRead> source;
+                if (column->binding && !column->binding->mergedUsing) {
+                    const auto& binding = *column->binding;
+                    if (const auto* bound = ctx.projectedSource(binding.sourceOrdinal);
+                            bound && bound->source->recordArray && binding.columnOrdinal < bound->source->outputWidth)
+                        source = bound->source->recordArray(bound->cells, binding.columnOrdinal);
+                } else if (!column->binding && namedRecordArrayReader_ && column->schema.empty() && column->table.empty()) {
+                    source = namedRecordArrayReader_(column->column);
+                }
+                if (source) {
+                    std::vector<int32_t> subscripts;
+                    subscripts.reserve(indexes.size());
+                    bool null = false;
+                    for (const auto* index : indexes) {
+                        const auto value = eval(index, ctx);
+                        if (value.isNull) null = true;
+                        else subscripts.push_back(parseInt32Argument(value));
+                    }
+                    auto value = null ? std::optional<std::string>{} : source->elementAt(subscripts);
+                    ExprValue result(source->element->qualifiedScalarName,
+                        value ? std::move(*value) : std::string{}, !value);
+                    stored_record_detail::load(result, source->element);
+                    return result;
+                }
+            }
+        }
         const auto array=eval(receiver,ctx);
         const auto type=ExprHelper::canonicalResultTypeName(array.typeName);
         const auto declaration = compound_value_detail::storedRecordArrayElement(array);

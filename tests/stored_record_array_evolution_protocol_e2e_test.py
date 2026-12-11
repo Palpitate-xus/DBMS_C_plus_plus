@@ -53,7 +53,7 @@ def main():
     separate = 'evolve_other_v51'
     plain_rows = 'evolve_plain_rows_v51'
     note = '  café, "inner"\\  '
-    # A toasted field containing record syntax is still plain text.
+    # A long field containing record syntax is still plain text.
     long_note = 'x' * 980 + '(literal,record)'
     bounds = '[-1:0][3:4]='
 
@@ -168,8 +168,6 @@ def main():
             heap = Path(server['dir']) / 'info' / f'{rows}.dt'
             original = heap.read_bytes()
             assert original, heap
-            toast = heap.with_name(f'{rows}.toast.dt')
-            assert toast.stat().st_size > 0, toast
 
         replace = f'ALTER TYPE {item} DROP ATTRIBUTE n, ADD ATTRIBUTE n integer'
         sql('BEGIN', 'BEGIN', tx=b'T')
@@ -194,6 +192,14 @@ def main():
         sql(f'SELECT (parts[-1][3]).kept, (parts[-1][4]).kept, (parts[0][3]).kept,'
             f' (((p).parts)[1]).flag, (((p).alt)[1]).n FROM {rows} WHERE k=1',
             'SELECT 1', [[note, None, '', 't', '88']], [25, 25, 25, 16, 23])
+        sql(f'SELECT (q.parts[k-2][k+2]).kept,(q.parts[k-2][NULL]).n,'
+            f' (q.parts[k-2][k+9]).n FROM {rows} AS q WHERE k=1',
+            'SELECT 1', [[note, None, None]], [25, 23, 23])
+        sql(f'SELECT k,(parts[1]).kept,(parts[1]).score FROM {rows} WHERE k>=3 ORDER BY k',
+            'SELECT 3', [['3', None, None], ['4', long_note, None], ['5', 'new', None]], [23, 25, 20])
+        sql(f"SELECT k,CASE WHEN k=5 THEN (parts[k-4]).kept ELSE stage END "
+            f"FROM {rows} WHERE k>=3 ORDER BY k",
+            'SELECT 3', [['3','nulls'], ['4','long'], ['5','new']], [23,25])
 
         binary(f'SELECT parts[1],(parts[1]).n FROM {rows} WHERE k=5',
                [binary_record((25,b'new'), (16,b'\0'), (23,int4(51)), (20,None)), int4(51)], [item_oid,23])

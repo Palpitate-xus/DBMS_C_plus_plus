@@ -3944,7 +3944,7 @@ SELECT (items[1]).note FROM order_packages WHERE id = 1;
 
 查询返回「玻璃杯」。这里的清单从 `1` 开始编号。若没有这一项，或这项的备注本来就为空，则返回 `NULL`。[测试范围](test-report.md#stored-record-array-subscript-20261211)
 
-如果没有修改过清单各项的字段，查询只为选中的那一项构造值。修改字段后，读取已有清单时还需要按新定义整理各项。[测试结果](test-report.md#array-item-scan-20261211) · [查询耗时](performance-report-2026-10-30.md#array-item-scan-cost-20261211)
+直接从普通表的清单列按下标取一项，数据库仍检查清单格式，但只为选中的记录整理字段，即使清单的字段定义改过也一样。查询整列、先做切片或从另一组记录内取得清单时，仍可能读全。[测试结果](test-report.md#stored-array-projection-demand-20261211) · [查询耗时](performance-report-2026-10-30.md#stored-array-projection-demand-cost-20261211)
 
 <a id="change-record-array-fields"></a>
 ### 给清单里的每一项增删字段

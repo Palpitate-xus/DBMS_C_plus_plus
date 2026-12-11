@@ -98,6 +98,56 @@ int main() {
         const auto fallback = evaluator.readNamedColumn("fallback", context);
         need(!fallback.isNull && fallback.value == "7" && readCalls == 1,
              "unhandled runtime name retains the normal eager fallback");
+
+        auto item = std::make_shared<DatumType>();
+        item->actualOid = item->codecOid = 12002;
+        item->kind = DatumKind::Record;
+        item->qualifiedScalarName = "public.lazy_item";
+        DatumType field;
+        field.actualOid = field.codecOid = 23;
+        field.qualifiedScalarName = "integer";
+        item->recordFields.push_back(field);
+        context.set("items", ExprValue("public.lazy_item[]", "", true));
+        context.set("x", ExprValue("integer", "-2"));
+        context.set("y", ExprValue("integer", "3"));
+        unsigned itemCalls = 0;
+        evaluator.setNamedColumnReader([&](const std::string& key) -> std::optional<ExprValue> {
+            if (key == "items") throw std::runtime_error("array read when only an item was wanted");
+            ++readCalls;
+            return std::nullopt;
+        });
+        evaluator.setNamedRecordArrayReader([&](const std::string& key) -> std::optional<ExprEvaluator::NamedRecordArray> {
+            if (key != "items") return {};
+            return ExprEvaluator::NamedRecordArray{item, [&](const auto& indexes) -> std::optional<std::string> {
+                ++itemCalls;
+                need(indexes.size() == 2 && indexes[0] == -2, "preserve multidimensional index order");
+                return indexes[1] == 3 ? std::optional<std::string>("(91)") : std::nullopt;
+            }};
+        });
+        auto receiver = std::make_unique<ColumnRefExpr>();
+        receiver->column = "items";
+        auto left = std::make_unique<BinaryOpExpr>();
+        left->op = "[]";
+        left->left = std::move(receiver);
+        auto x = std::make_unique<ColumnRefExpr>();
+        x->column = "x";
+        left->right = std::move(x);
+        BinaryOpExpr subscript;
+        subscript.op = "[]";
+        subscript.left = std::move(left);
+        auto y = std::make_unique<ColumnRefExpr>();
+        y->column = "y";
+        subscript.right = std::move(y);
+        auto selected = evaluator.eval(&subscript, context);
+        need(selected.value == "(91)" && selected.compound && selected.compound->type == item &&
+            selected.recordFields && selected.recordFields->at(0).value == "91" &&
+            itemCalls == 1 && readCalls == 3, "read just one record, preserving OID and field metadata");
+        context.set("y", ExprValue("integer", "9"));
+        need(evaluator.eval(&subscript, context).isNull && itemCalls == 2 && readCalls == 5,
+             "out-of-bounds result is NULL and still does not fetch the array");
+        context.set("y", ExprValue("integer", "", true));
+        need(evaluator.eval(&subscript, context).isNull && itemCalls == 2 && readCalls == 7,
+             "a NULL index does not fetch an item");
         std::cout << "LAZY_SCALAR_COLUMNS_PASS checks=" << checked << '\n';
         return 0;
     } catch (const std::exception& error) {
