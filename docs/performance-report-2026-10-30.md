@@ -4,6 +4,27 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="temporal-order-cost-20261211"></a>
+## 2026-12-11 · 精确到微秒的排序耗时
+
+PostgreSQL 按排序表达式的类型比较实际值，时间戳可直接比较整数时间值。DuckDB 新版排序也先准备便于比较的键，再排列记录。SQLite 没有独立的日期和时间存储类型，按存入的文字、实数或整数比较。本项目复用原有整数排序键和读写临时文件的机制，让时间值在排序前转换一次，不再在每次比较时重复解析文字。[PostgreSQL 排序规则](https://www.postgresql.org/docs/18/queries-order.html) · [PostgreSQL 时间戳实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/timestamp.c) · [DuckDB 排序改造](https://duckdb.org/2025/09/24/sorting-again) · [SQLite 日期类型](https://sqlite.org/datatype3.html#date_and_time_datatype)
+
+测试表 `temporal_order_cost(id int,t timestamp,w timetz)` 有 1,152 行，以 `id=(53*j)%1152` 打乱输入，每 128 行一批。`t` 从 2001-01-01 00:00:00 起每行加一微秒。`w` 的钟面小时为 `9+id%6`，时区偏移为 `id%6` 小时，小数秒等于 `floor(id/6)` 微秒。这样每组六行换算后时钟相同，但仍需要按保留的偏移区分。`work_mem` 为 16 MB。新旧均用 GCC 13.3、C++17、`-O0`，客户端和服务固定在同一 CPU。每项预热两次、交替计时七次，每次核对全部行顺序、列类型和命令标签。
+
+```sql
+SELECT id FROM temporal_order_cost ORDER BY w,id;
+SELECT id FROM temporal_order_cost ORDER BY t,id;
+SELECT id FROM temporal_order_cost ORDER BY id+0;
+```
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 按带偏移的时钟排序 | 197.58 ms | 193.92 ms |
+| 按含微秒的时间戳排序 | 报错 `0A000` | 137.60 ms |
+| 按整数表达式排序 | 202.99 ms | 172.61 ms |
+
+带偏移时钟的中位耗时少了约 2%，两版样本的波动明显大于这个差值，不能据此判断稳定提速。主要收益是旧版报错的微秒排序现在可以正常执行。这组端到端数据不代表发布版或更大工作负载的速度。
+
 <a id="zoned-window-range-cost-20261211"></a>
 ## 2026-12-11 · 带时区的窗口距离耗时
 

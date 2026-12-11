@@ -4160,6 +4160,24 @@ ORDER BY ARRAY[ROW(weight, id)];
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
 
+<a id="sort-by-event-time"></a>
+### 按发生时间排日志
+
+直接用时间列排序，不必先把它转成文字。时间相同时，可以再按记录编号排序。
+
+```sql
+CREATE TABLE event_logs (id integer PRIMARY KEY, occurred_at timestamptz);
+INSERT INTO event_logs VALUES
+  (1, '2024-03-10 09:00:00.000002+00:00'),
+  (2, '2024-03-10 09:00:00.000001+00:00'),
+  (3, NULL);
+
+SELECT id FROM event_logs
+ORDER BY occurred_at NULLS LAST, id;
+```
+
+结果是 `2, 1, 3`。前两条只差一微秒，缺少时间的记录最后显示。带时区的时间戳按实际发生的时刻比较，不按显示出来的时钟比较。[测试范围](test-report.md#temporal-order-20261211)
+
 <a id="zoned-window-range"></a>
 ### 当地的一天和固定 24 小时
 

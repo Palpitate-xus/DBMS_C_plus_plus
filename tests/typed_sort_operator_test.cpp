@@ -309,6 +309,54 @@ int main(){
         good=good && !plan->next(raw);plan->close();return good && cleaned();
     });
 
+    for (const bool useSet : {false, true}) for (const bool spill : {false, true})
+        check(useSet ? "set timestamp sort preserves microseconds across runs" :
+                       "ordinary timestamp sort preserves microseconds across runs", [&] {
+            session.workMem.assign(spill ? 64 : 16384, false);
+            const auto valuesByTime = [](int parity) {
+                std::string sql = "VALUES ";
+                for (int j = 0; j < 32; ++j) {
+                    const auto id = (j * 11) % 32 * 2 + parity;
+                    if (j) sql += ',';
+                    sql += "(" + std::to_string(id) + ",'2000-01-01 00:00:00." +
+                        std::to_string(100000 + id) + "'::timestamp,'" + std::string(4096, 'a' + id % 23) + "')";
+                }
+                return sql;
+            };
+            std::string sql = "SELECT id,t,payload FROM (" + valuesByTime(0) + ") q(id,t,payload)";
+            if (useSet)
+                sql += " UNION ALL SELECT id,t,payload FROM (" + valuesByTime(1) + ") q(id,t,payload)";
+            sql += " ORDER BY t DESC";
+            std::shared_ptr<PreparedQuery> query;
+            auto plan = actualPlan(db, sql, query);
+            if (!plan || !(useSet ? plan->preparedPlanNodeName() == "Sort" : sorted(plan.get()) != nullptr) ||
+                !plan->open()) return false;
+            bool good = true;
+            bool first = true;
+            std::string raw;
+            for (int id = useSet ? 63 : 62; id >= 0; id -= useSet ? 1 : 2) {
+                std::vector<ExprValue> actual;
+                if (!plan->next(raw) || !plan->lastStructuredValues(actual) || actual.size() != 3) {
+                    good = false;
+                    break;
+                }
+                if (first) {
+                    good = spill ? observed.creates > 0 && descriptors() == 1 : observed.creates == 0;
+                    first = false;
+                }
+                auto fraction = std::to_string(100000 + id);
+                while (fraction.back() == '0') fraction.pop_back();
+                good = good && actual[0].value == std::to_string(id) && actual[1].typeName == "timestamp" &&
+                    actual[1].value == "2000-01-01 00:00:00." + fraction &&
+                    actual[2].value == std::string(4096, 'a' + id % 23);
+            }
+            good = good && !plan->next(raw) && !plan->hasError();
+            if (spill) good = good && observed.reads > 0 && observed.writes > 0;
+            plan->close();
+            session.workMem.assign(64, false);
+            return good && cleaned();
+        });
+
     TableSchema table;table.tablename="physical_rows";table.append(makeIntColumn("id",false,2));table.append(makeTextColumn("payload",false));
     if(g_engine.createTable(db,table)!=DBStatus::OK || g_engine.beginTransaction(db)!=DBStatus::OK)return 2;
     // The first source row is individually wider than the row workspace;
@@ -349,7 +397,7 @@ int main(){
     });
     const bool dropped=g_engine.dropDatabase(db)==DBStatus::OK;
     g_config.workMemKb=originalBudget;setCurrentSession(previous);
-    assert(checked==17);
+    assert(checked==21);
     std::cout<<"TYPED_SORT_OPERATOR_COMPLETE "<<checked<<" FAILURES "<<failures+!dropped<<'\n';
     return failures || !dropped?1:0;
 }

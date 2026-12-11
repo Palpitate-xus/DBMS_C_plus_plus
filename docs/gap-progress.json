@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Compare temporal ORDER BY values at microsecond precision",
+      "gap_ids": ["QRY-10", "TYPE-06", "QRY-06"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/temporal_order_protocol_e2e_test.py", "tests/temporal_heap_microseconds_protocol_e2e_test.py", "tests/typed_sort_operator_test.cpp"],
+      "verification": [
+        "Prepare one chronological numeric key per temporal sort value, preserving microseconds, timestamp infinities, UTC equality and TIMETZ offset ties.",
+        "Cover ordinary and set ordering, explicit NULL placement, ties, DISTINCT ON, memory and external merge without changing the storage format.",
+        "Pass 42 local checks and 36 on PostgreSQL 18.6. Fix all 18 previously failing temporal sort checks in the 408-check heap regression."
+      ]
+    },
+    {
       "issue": "2026-12-11 Support finite zoned window RANGE offsets across offset changes",
       "gap_ids": ["QRY-08", "TYPE-06"],
       "status": "partial",

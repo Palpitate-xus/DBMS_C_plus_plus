@@ -1246,6 +1246,62 @@ static std::optional<int64_t> integerSortKey(const ExprValue& value) {
     return parsed;
 }
 
+enum class TemporalSortKind { None, Date, Timestamp, ZonedTimestamp, Clock, ZonedClock };
+
+static TemporalSortKind temporalSortKind(std::string_view type) {
+    if (type == "date") return TemporalSortKind::Date;
+    if (type == "timestamp" || type == "timestamp without time zone") return TemporalSortKind::Timestamp;
+    if (type == "timestamptz" || type == "timestamp with time zone") return TemporalSortKind::ZonedTimestamp;
+    if (type == "time" || type == "time without time zone") return TemporalSortKind::Clock;
+    if (type == "timetz" || type == "time with time zone") return TemporalSortKind::ZonedClock;
+    return TemporalSortKind::None;
+}
+
+// Decode the SQL datum, not the legacy seconds used by some storage codecs.
+// This also makes both representations of the same instant the same key.
+static std::optional<int64_t> temporalSortKey(TemporalSortKind kind, const std::string& value) {
+    using namespace temporal_storage_detail;
+    switch (kind) {
+        case TemporalSortKind::Date: {
+            if (value == "-infinity") return TIMESTAMP_NEGATIVE_INFINITY;
+            if (value == "infinity") return TIMESTAMP_POSITIVE_INFINITY;
+            const Date date(value.c_str());
+            if (date.year) return date.convert();
+            break;
+        }
+        case TemporalSortKind::Timestamp:
+        case TemporalSortKind::ZonedTimestamp:
+            return parseTimestampMicros(value);
+        case TemporalSortKind::Clock:
+            return parseTimeMicros(value);
+        case TemporalSortKind::ZonedClock:
+            if (const auto clock = parseZonedClock(value)) return zonedClockOrderKey(*clock);
+            break;
+        case TemporalSortKind::None:
+            break;
+    }
+    return std::nullopt;
+}
+
+static std::optional<int64_t> fixedSortKey(const ExprValue& value) {
+    if (value.isNull) return std::nullopt;
+    if (const auto kind = temporalSortKind(value.typeName); kind != TemporalSortKind::None)
+        return temporalSortKey(kind, value.value);
+    return integerSortKey(value);
+}
+
+static TemporalSortKind commonTemporalSortKind(const ExprValue& left, const ExprValue& right) {
+    const auto kind = temporalSortKind(left.typeName);
+    return left.typeName == right.typeName || kind == temporalSortKind(right.typeName)
+        ? kind : TemporalSortKind::None;
+}
+
+static int compareTemporalSortKeys(TemporalSortKind kind, const ExprValue& left, const ExprValue& right) {
+    const auto a = temporalSortKey(kind, left.value), b = temporalSortKey(kind, right.value);
+    if (!a || !b) throw DbError("22007", "invalid temporal sort key");
+    return (*a > *b) - (*a < *b);
+}
+
 // Both the key and its labels belong to the same prepared enum declaration.
 class EnumSortRanks {
     std::unordered_map<std::string_view, int64_t> ranks_;
@@ -1287,13 +1343,10 @@ static int comparePreparedOrderValues(ExprEvaluator& evaluator,
     if (left.recordFields && right.recordFields) return record_order::compare(left, right);
     if (isWalPositionOrderType(left.typeName) && isWalPositionOrderType(right.typeName))
         return pg_lsn::compare(left.value, right.value);
+    if (const auto kind = commonTemporalSortKind(left, right); kind != TemporalSortKind::None)
+        return compareTemporalSortKeys(kind, left, right);
     const auto type = ExprHelper::canonicalResultTypeName(left.typeName);
     const auto rightType = ExprHelper::canonicalResultTypeName(right.typeName);
-    if (type == "timetz" && rightType == "timetz") {
-        const auto order = temporal_storage_detail::compareZonedClocks(left.value, right.value);
-        if (!order) throw DbError("22007", "invalid time with time zone sort key");
-        return *order;
-    }
     if ((type == rightType && supportsPreparedArrayOrder(type)) ||
         sameNamedRecordArray(left, right) || sameAnonymousRecordArray(left, right))
         return ExprEvaluator::compareArrayValues(left, right);
@@ -2541,7 +2594,8 @@ class OrdinarySortComparisons {
     struct Entry {
         bool ready=false;
         std::string leftType,rightType,leftCollation,rightCollation;
-        enum class Kind { Storage,Expression,Oid,ReferenceArray,Array,ZonedClock,WalPosition } kind=Kind::Storage;
+        enum class Kind { Storage,Expression,Oid,ReferenceArray,Array,WalPosition } kind=Kind::Storage;
+        TemporalSortKind temporal = TemporalSortKind::None;
         std::optional<Column> column;
         std::optional<QueryComparisonBinding> binding;
         std::optional<SortTextComparison> text;
@@ -2570,6 +2624,7 @@ public:
             const auto type=ExprHelper::canonicalResultTypeName(a.typeName);
             const bool same=type==ExprHelper::canonicalResultTypeName(b.typeName);
             if (same) next.structured = StructuredSortComparison::bind(type);
+            next.temporal = commonTemporalSortKind(a, b);
             if (same && (type == "text" || type == "character varying") &&
                 a.collation == b.collation &&
                 (a.collation.empty() || collation::isBinary(a.collation))) {
@@ -2579,7 +2634,6 @@ public:
             } else if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
                 next.kind = Entry::Kind::WalPosition;
             else if(same && type=="oid")next.kind=Entry::Kind::Oid;
-            else if(same && type=="timetz")next.kind=Entry::Kind::ZonedClock;
             else if(same && (type=="regtype[]" || type=="regclass[]"))
                 next.kind=Entry::Kind::ReferenceArray;
             else if (same && supportsPreparedArrayOrder(type))
@@ -2588,7 +2642,7 @@ public:
                              type=="real" || type=="double precision")) {
                 next.kind=Entry::Kind::Expression;
                 next.binding=ExprEvaluator::resolveComparison("<",type,type);
-            } else if (!next.structured) {
+            } else if (!next.structured && next.temporal == TemporalSortKind::None) {
                 next.column.emplace();
                 const auto error=TypeRegistry::instance().resolveColumnType(*next.column,a.typeName,{},false);
                 if(!error.empty())throw DbError("0A000","unsupported prepared sort type: "+a.typeName);
@@ -2608,11 +2662,7 @@ public:
             return pg_lsn::compare(a.value, b.value);
         if (entry.kind == Entry::Kind::Array)
             return ExprEvaluator::compareArrayValues(a, b);
-        if (entry.kind == Entry::Kind::ZonedClock) {
-            const auto order = temporal_storage_detail::compareZonedClocks(a.value, b.value);
-            if (!order) throw DbError("22007", "invalid time with time zone sort key");
-            return *order;
-        }
+        if (entry.temporal != TemporalSortKind::None) return compareTemporalSortKeys(entry.temporal, a, b);
         if(entry.kind==Entry::Kind::Expression) {
             if(evaluator.comparePrepared(*entry.binding,a,b).asBool())return -1;
             if(evaluator.comparePrepared(*entry.binding,b,a).asBool())return 1;
@@ -2880,7 +2930,7 @@ public:
             row.integerKeys.reserve(row.keys.size());
             for (size_t i = 0; i < row.keys.size(); ++i) {
                 row.integerKeys.push_back(!enumRanks_.empty() && enumRanks_[i]
-                    ? enumRanks_[i]->rank(row.keys[i]) : integerSortKey(row.keys[i]));
+                    ? enumRanks_[i]->rank(row.keys[i]) : fixedSortKey(row.keys[i]));
             }
                 if (decodedKeys) row.context = {};
                 if (budgeted_) runs_->add(std::move(row));
@@ -2929,6 +2979,10 @@ public:
                 continue;
             }
             if(const auto comparison=comparePreparedIdentityKeys(state_->evaluator,a,b)) {if(*comparison)return false;continue;}
+            if (const auto kind = commonTemporalSortKind(a, b); kind != TemporalSortKind::None) {
+                if (compareTemporalSortKeys(kind, a, b)) return false;
+                continue;
+            }
             if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName)) {
                 if (pg_lsn::compare(a.value, b.value)) return false;
                 continue;
@@ -9364,6 +9418,11 @@ public:
             const int order = pg_lsn::compare(a.value, b.value);
             return ascending ? order : -order;
         }
+        if (!enumeration)
+            if (const auto kind = commonTemporalSortKind(a, b); kind != TemporalSortKind::None) {
+                const int order = compareTemporalSortKeys(kind, a, b);
+                return ascending ? order : -order;
+            }
         auto& entry = signature(key, a, b);
         if (!enumeration && entry.structured) return ascending ? entry.structured->compare(a.value, b.value)
                                                               : entry.structured->compare(b.value, a.value);
@@ -9376,6 +9435,9 @@ public:
         const std::optional<QueryComparisonBinding>& enumeration) {
         if (!enumeration && isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
             return pg_lsn::compare(a.value, b.value) == 0;
+        if (!enumeration)
+            if (const auto kind = commonTemporalSortKind(a, b); kind != TemporalSortKind::None)
+                return compareTemporalSortKeys(kind, a, b) == 0;
         auto& entry = signature(key, a, b);
         if (!enumeration && entry.structured) return entry.structured->compare(a.value, b.value) == 0;
         auto row=context(a,b);
@@ -9471,7 +9533,7 @@ public:
                 (collation::isBinary(name) || name == "reverse" || name == "default" || name == "en_us.utf8")))
                 textComparisons_[key].emplace(name, rule.usesSystemLocale, field.typeOid == 1042);
         }
-        // Cache fixed-width order keys for integers, LSNs and enum positions.
+        // Cache fixed-width order keys, including temporal datums and enum positions.
         for (size_t key = 0; key < columns_.size(); ++key) {
             if (!enumComparisons_[key]) continue;
             if (enumRanks_.empty()) enumRanks_.resize(columns_.size());
@@ -9485,7 +9547,8 @@ public:
         if(!integerCache_)for(size_t key=0;key<columns_.size();++key) {
             const auto& type=output.at(columns_[key]).type;
             if (!enumComparisons_[key] &&
-                (isSignedIntegerOrderType(type) || isWalPositionOrderType(type)))
+                (isSignedIntegerOrderType(type) || isWalPositionOrderType(type) ||
+                 temporalSortKind(type) != TemporalSortKind::None))
                 integerCache_=true;
         }
         evaluator_.setCurrentDB(database);
@@ -9537,7 +9600,7 @@ public:
                         for(size_t key=0;key<columns_.size();++key) {
                             const auto& value=projectKeys_?row.keys.at(columns_[key]):row.cells.at(columns_[key]);
                             row.integerKeys[key] = !enumRanks_.empty() && enumRanks_[key]
-                                ? enumRanks_[key]->rank(value) : integerSortKey(value);
+                                ? enumRanks_[key]->rank(value) : fixedSortKey(value);
                         }
                     }
                     runs_->add(std::move(row));
