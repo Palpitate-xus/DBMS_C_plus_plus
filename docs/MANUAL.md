@@ -3961,7 +3961,22 @@ SELECT (items[0]).number, (items[0]).note, (items[0]).weight, (items[1]).number
 FROM parcel_lists WHERE id = 1;
 ```
 
-原下标、顺序和空项都保留。也可以改放在普通多字段记录内部的清单。表有额外索引、引用它的视图、默认值或检查约束时，本库仍拒绝此类修改。已经存在的字段不能用此办法更改数据类型。旧程序不支持读取采用新布局的目录，不要拿旧版程序打开变更后的数据目录。[测试范围](test-report.md#stored-record-array-evolution-20261211)
+原下标、顺序和空项都保留。也可以改放在普通多字段记录内部的清单。表有引用它的视图、默认值或检查约束时，本库仍拒绝此类修改。已经存在的字段不能用此办法更改数据类型。旧程序不支持读取采用新布局的目录，不要拿旧版程序打开变更后的数据目录。[测试范围](test-report.md#stored-record-array-evolution-20261211)
+
+<a id="change-record-fields-with-indexes"></a>
+### 保留不使用清单的索引
+
+沿用上面的 `parcel_list_item`。下面的索引用运单号查找，与包裹的内容无关。给清单新增体积字段后，无需重建这个索引。
+
+```sql
+CREATE TABLE parcel_dispatch (id int PRIMARY KEY, tracking_no int, items parcel_list_item[]);
+CREATE UNIQUE INDEX parcel_dispatch_tracking ON parcel_dispatch(tracking_no);
+INSERT INTO parcel_dispatch VALUES (1, 189, ARRAY[ROW(7, '纸箱', 2)::parcel_list_item]);
+ALTER TYPE parcel_list_item ADD ATTRIBUTE volume int;
+SELECT (items[1]).number, (items[1]).volume FROM parcel_dispatch WHERE tracking_no = 189;
+```
+
+查询返回 `7` 和 `NULL`。如果索引用该清单或记录作为查找键、附带列，或索引条件依赖它，数据库仍会拒绝修改。不能判断是否无关的条件也会被拒绝。[测试范围](test-report.md#stored-record-index-dependencies-20261211)
 
 <a id="read-whole-record-array"></a>
 ### 让应用程序读回整张清单

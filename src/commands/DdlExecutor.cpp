@@ -34,6 +34,7 @@
 #include "catalog/PgCollationCatalog.h"
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgIndexCatalog.h"
+#include "catalog/PgIndexPredicate.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
 #include "catalog/ExplicitIndexAttributes.h"
@@ -11756,6 +11757,90 @@ struct StoredShapeDependents {
     bool throughArray = false;
 };
 
+// Evaluate the whole set of affected columns against an index's physical
+// definition. Ownership edges registered by CREATE INDEX are relation-level
+// and by themselves say nothing about which values the index stores or uses.
+static bool storedShapeLeavesIndexesUnchanged(StorageEngine& engine, CatalogManager& catalog,
+    const std::string& database, const PgClassRow& relation, const TableSchema& table,
+    const std::set<std::string>& changed) {
+    const auto& physical = table.tablename;
+    const auto unchanged = [&](const std::string& name) {
+        return !changed.count(name) && std::any_of(table.cols.begin(), table.cols.end(),
+            [&](const auto& field) { return field.dataName == name; });
+    };
+    std::optional<std::vector<PgAttributeRow>> unaffectedFields;
+    const auto predicate = [&](const std::string& expression) {
+        if (expression.empty()) return true;
+        if (!unaffectedFields) {
+            unaffectedFields = catalog.findUserAttributes(relation.oid);
+            auto& fields = *unaffectedFields;
+            fields.erase(std::remove_if(fields.begin(), fields.end(),
+                [&](const auto& field) { return !unchanged(field.attname); }), fields.end());
+        }
+        // The catalog's exact predicate grammar accepts column references
+        // and built-in comparisons/boolean operations only. An opaque call,
+        // cast, or subquery might import the changed shape without naming a
+        // column, so proof by a textual search would not be sufficient.
+        try { (void)index_predicate::compile(expression, *unaffectedFields); }
+        catch (const DbError& error) {
+            if (error.sqlState() == "0A000") return false;
+            throw;
+        }
+        return true;
+    };
+    using PhysicalKey = std::pair<std::string, std::string>; // method and stored key/name
+    std::set<PhysicalKey> physicalKeys;
+    const auto keyIsIndependent = [&](const StorageEngine::IndexMetadata& index) {
+        if (!index.isExpression) return unchanged(index.name);
+        // Storage only maintains these two expression index functions. Bind
+        // their real input spelling, not a substring of the entire index.
+        if (index.exprFunc != "UPPER" && index.exprFunc != "LOWER") return false;
+        const auto open = index.name.find('(');
+        const auto close = index.name.rfind(')');
+        return open != std::string::npos && close == index.name.size() - 1 && close > open + 1 &&
+            unchanged(trim(index.name.substr(open + 1, close - open - 1)));
+    };
+    for (const auto& index : engine.getIndexMetadata(database, physical)) {
+        if (!keyIsIndependent(index) || !std::all_of(index.includeCols.begin(), index.includeCols.end(), unchanged) ||
+            !predicate(index.whereCondition) || !physicalKeys.emplace("btree", index.name).second)
+            return false;
+    }
+    for (const auto& index : engine.getCompositeIndexes(database, physical)) {
+        if (index.columns.empty() || !std::all_of(index.columns.begin(), index.columns.end(), unchanged) ||
+            !std::all_of(index.includeCols.begin(), index.includeCols.end(), unchanged) ||
+            !predicate(index.whereCondition) || !physicalKeys.emplace("composite", index.name).second)
+            return false;
+    }
+    using ListColumns = std::vector<std::string>(StorageEngine::*)(const std::string&, const std::string&) const;
+    static constexpr std::pair<const char*, ListColumns> methods[] = {
+        {"hash", &StorageEngine::getHashIndexedColumns}, {"bloom", &StorageEngine::getBloomIndexedColumns},
+        {"gin", &StorageEngine::getGinIndexedColumns}, {"gist", &StorageEngine::getGiSTIndexedColumns},
+        {"brin", &StorageEngine::getBrinIndexedColumns}, {"spgist", &StorageEngine::getSPGiSTIndexedColumns},
+        {"fulltext", &StorageEngine::getFullTextIndexedColumns},
+    };
+    for (const auto& [method, list] : methods)
+        for (const auto& key : (engine.*list)(database, physical))
+            if (!unchanged(key) || !physicalKeys.emplace(method, key).second) return false;
+    if (!engine.getExclusionConstraints(database, physical).empty()) return false;
+
+    std::set<Oid> registered;
+    for (const auto& index : catalog.registeredIndexes(relation.oid, {})) {
+        registered.insert(index.index.oid);
+        if (index.primary) continue; // its keys were checked on the actual table declaration
+        const auto named = engine.getNamedIndex(database, physical, index.index.relname);
+        if (!named || access_method_catalog::indexOid(named->accessMethod) != index.index.relam ||
+            physicalKeys.erase({named->accessMethod, named->key}) != 1) return false;
+    }
+    if (!physicalKeys.empty()) return false;
+    for (const auto& edge : catalog.findAllDependents(PgClassOid_Class, relation.oid)) {
+        if (edge.classid != PgClassOid_Class) continue;
+        const auto object = catalog.getClass(edge.objid);
+        if (object && (object->relkind == 'I' || object->relkind == 'v' || object->relkind == 'm' ||
+                       (object->relkind == 'i' && !registered.count(edge.objid)))) return false;
+    }
+    return true;
+}
+
 // Walk reverse type containment by catalog identity. An unused enclosing
 // composite/array/domain isn't itself a stored value. A physical column in
 // the closure is, even when its table currently has no rows.
@@ -11789,8 +11874,17 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
     }
     std::array<std::unordered_set<Oid>, 3> seen;
     std::unordered_map<Oid, bool> ownedRecords;
-    std::set<Oid> admissibleTables;
+    struct TableConsumers {
+        const PgClassRow* relation;
+        TableSchema schema;
+        std::set<std::string> changed;
+    };
+    std::map<Oid, TableConsumers> tableConsumers;
     StoredShapeDependents stored;
+    const auto unsupported = [&](const PgClassRow& relation, const std::string& column) {
+        throw DbError("0A000", "cannot alter type \"" + type.typname + "\" because column \"" +
+                      relation.relname + "." + column + "\" uses it");
+    };
     std::vector<std::pair<Oid, ShapePath>> pending{{type.oid, ShapePath::Record}};
     while (!pending.empty()) {
         const auto [oid, path] = pending.back(); pending.pop_back();
@@ -11834,10 +11928,18 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
                     // A heap column can project positions through named records. Do not
                     // reinterpret a stored key, saved expression, or a view
                     // which might depend on the old whole-record shape.
-                    std::string physical, error;
-                    if (!catalogTableStorageName(catalog, relation, physical, error))
-                        throw DbError("XX001", error);
-                    const auto schema = engine.getTableSchema(database, physical);
+                    auto consumer = tableConsumers.find(relation.oid);
+                    if (consumer == tableConsumers.end()) {
+                        std::string physical, error;
+                        if (!catalogTableStorageName(catalog, relation, physical, error))
+                            throw DbError("XX001", error);
+                        auto schema = engine.getTableSchema(database, physical);
+                        if (schema.tablename != physical)
+                            throw DbError("XX001", "stored composite table is missing");
+                        consumer = tableConsumers.emplace(relation.oid,
+                            TableConsumers{&relation, std::move(schema), {}}).first;
+                    }
+                    const auto& schema = consumer->second.schema;
                     const auto foundColumn = std::find_if(schema.cols.begin(), schema.cols.end(),
                         [&](const auto& c) { return c.dataName == column->attname; });
                     if (foundColumn == schema.cols.end())
@@ -11848,7 +11950,7 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
                     };
                     const auto declaration = types.find(oid);
                     const bool arrayColumn = declaration != types.end() && declaration->second->typcategory == 'A';
-                    bool safe = foundColumn->isVariableLength && foundColumn->isArray == arrayColumn &&
+                    const bool safe = foundColumn->isVariableLength && foundColumn->isArray == arrayColumn &&
                         foundColumn->domainName.empty() && !foundColumn->isPrimaryKey && !foundColumn->isUnique &&
                         !contains(schema.pkColIndices) &&
                         std::none_of(schema.uniqueConstraints.begin(), schema.uniqueConstraints.end(), contains) &&
@@ -11857,22 +11959,8 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
                         std::none_of(schema.cols.begin(), schema.cols.end(), [](const auto& c) {
                             return !c.defaultValue.empty() || !c.generatedExpr.empty() || !c.checkExpr.empty();
                         });
-                    if (safe && !admissibleTables.count(relation.oid)) {
-                        const auto identities = catalog.constraintIdentities(relation.oid, {}, {});
-                        const auto primary = identities.primary.find(relation.oid);
-                        const auto primaryIndex = primary == identities.primary.end() ? INVALID_OID : primary->second.index;
-                        for (const auto& edge : catalog.findAllDependents(PgClassOid_Class, relation.oid)) {
-                            if (edge.classid != PgClassOid_Class || edge.objid == primaryIndex) continue;
-                            const auto object = relations.find(edge.objid);
-                            if (object != relations.end() && (object->second->relkind == 'i' || object->second->relkind == 'I' ||
-                                object->second->relkind == 'v' || object->second->relkind == 'm')) { safe = false; break; }
-                        }
-                        safe = safe && engine.getIndexMetadata(database, physical).empty() &&
-                            engine.getCompositeIndexes(database, physical).empty() &&
-                            engine.getExclusionConstraints(database, physical).empty();
-                    }
                     if (safe) {
-                        admissibleTables.insert(relation.oid);
+                        consumer->second.changed.insert(column->attname);
                         stored.any = true;
                         stored.embedded = stored.embedded || (path == ShapePath::Record && oid != type.oid);
                         stored.throughArray = stored.throughArray || path == ShapePath::Array;
@@ -11885,10 +11973,15 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
                 if (relation.relkind == 'r' || relation.relkind == 'p' || relation.relkind == 'm' ||
                     relation.relkind == 'f' ||
                     relation.relkind == 'i' || relation.relkind == 'I' || relation.relkind == 'v')
-                    throw DbError("0A000", "cannot alter type \"" + type.typname + "\" because column \"" +
-                                  relation.relname + "." + column->attname + "\" uses it");
+                    unsupported(relation, column->attname);
             }
         }
+    }
+    for (const auto& [owner, consumer] : tableConsumers) {
+        (void)owner;
+        if (!storedShapeLeavesIndexesUnchanged(engine, catalog, database, *consumer.relation,
+                                               consumer.schema, consumer.changed))
+            unsupported(*consumer.relation, *consumer.changed.begin());
     }
     return stored;
 }

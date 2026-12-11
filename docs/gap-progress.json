@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Preserve independent indexes while evolving stored record shapes",
+      "gap_ids": ["TYPE-16", "TYPE-17", "CAT-02", "CAT-07"],
+      "status": "partial",
+      "evidence": ["src/commands/DdlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_record_index_dependencies_protocol_e2e_test.py"],
+      "verification": [
+        "PostgreSQL 18.6 and this engine retain the independent indexes' identities while changing a stored type on two tables. This engine also checks actual heap/index bytes, indexed lookups, uniqueness, rollback and two upgraded directories.",
+        "Indexes with affected keys, stored include columns, affected predicates or indirectly affected record types still reject the shape change. General index key rewrites, dependent views and unsupported predicates remain separate."
+      ]
+    },
+    {
       "issue": "2026-12-11 Send whole stored named-record arrays in ordinary binary results",
       "gap_ids": ["TYPE-16", "TYPE-17", "PROTO-04"],
       "status": "partial",

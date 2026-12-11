@@ -4,6 +4,26 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="stored-record-index-dependencies-cost-20261211"></a>
+## 2026-12-11 · 保留无关索引时的字段修改耗时
+
+PostgreSQL 将列定义变更和物理索引是否必须重建分开处理。用同一测试对照时，修改清单字段并不会改变受测无关索引的身份。SQLite 拒绝删除有索引依赖的表列，DuckDB 也会对相关索引执行依赖检查。它们的命令和类型不同，但都说明不能只看表上“有没有索引”。本库按实际使用的表列检查索引键、附带列及条件，确认不依赖新布局后原样保留。确实受影响的索引仍不开通，以免沿用错误的键或顺序。[PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html) · [SQLite 删除列](https://sqlite.org/lang_altertable.html#altertabdropcol) · [DuckDB ALTER TABLE](https://duckdb.org/docs/lts/sql/statements/alter_table)
+
+用 `21f76083` 与新版的 C++17 `-O0` 构建，在同一逻辑 CPU 上比较完成同一修改的两种方法。建立 `shape_cost_rows(k int PRIMARY KEY, code int, grp int, flag int, token int, parts shape_cost_parcel[])`，其中 `shape_cost_parcel` 为 `(n int, tag text)`。每行的第二项为空，其他为 `(序号,box-两位序号-abcdef)`。对第 `k` 行取 `code=k*7`、`grp=k % 13`、`token=k*5`，`k` 可被 3 整除时 `flag=-1`，否则为 `1`。三个索引分别是 `code` 唯一索引、`(grp,k) WHERE flag>0` 和 `token` 的哈希索引。
+
+旧版必须在一个事务里先删三个索引、修改字段、再重建三个索引。新版同一事务只执行 `ALTER TYPE`。新增 `weight int` 和删除它交替运行。计时从 `BEGIN` 前到收到 `COMMIT` 结果，不含事后验证。两轮交换建表顺序并调整执行先后。每轮预热一组新增和删除，之后每种动作计时四次。每次核对原索引键查找、结果和索引编号。旧流程会重新分配编号，因此比较的是完成同一字段修改的工作量，并非两次完全相同的命令。
+
+共 64 次计时。表中为两轮的中位耗时，单位是毫秒。
+
+| 行数 × 每行项数 | 动作 | 旧版删掉再重建 | 新版保留索引 |
+| --- | --- | ---: | ---: |
+| 128 × 8 | 增加字段 | 2,196.9 / 2,431.8 | 354.2 / 322.9 |
+| 128 × 8 | 删除字段 | 2,181.9 / 2,351.3 | 278.2 / 330.3 |
+| 768 × 16 | 增加字段 | 4,622.9 / 4,580.4 | 571.0 / 544.5 |
+| 768 × 16 | 删除字段 | 4,773.3 / 4,620.5 | 525.5 / 514.9 |
+
+两种规模下完成这组操作的耗时减少约 84%–89%。收益来自省掉无关索引的删除和重建，不是说单条 `ALTER TYPE` 的内部计算都变快，也不代表常规查询或相关索引重建的速度。调试构建的数字不能直接用作上线估算。[功能测试](test-report.md#stored-record-index-dependencies-20261211)
+
 <a id="stored-record-array-binary-cost-20261211"></a>
 ## 2026-12-11 · 读取整张清单的二进制结果
 

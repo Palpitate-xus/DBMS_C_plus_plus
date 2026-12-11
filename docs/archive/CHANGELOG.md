@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 可以给清单里的每一项增删字段
+
+比如给每个包裹加一个重量。旧包裹的重量留空，其他内容不变。删掉备注后再加一个同名备注，也不会带回旧值。
+
+[使用示例](../MANUAL.md#change-record-array-fields) · [测试结果](../test-report.md#stored-record-array-evolution-20261211) · [实际耗时](../performance-report-2026-10-30.md#stored-record-array-evolution-cost-20261211)
+
 ## 2026-12-11 · 只查清单里的一项，不再整理其他项
 
 如果清单各项的字段定义没有改过，只取第一个包裹时，数据库会检查清单格式，但不会逐项整理其他包裹的信息。

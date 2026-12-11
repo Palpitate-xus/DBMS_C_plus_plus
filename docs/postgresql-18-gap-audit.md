@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 普通表有无关索引时也能改变记录字段
+
+合并同一命名类型在普通列、清单和内层记录中的全部实际使用位置，再检查各索引的键、附带列和条件。无关索引的对象编号、文件和查询结果不变。索引实际使用变更列，或条件无法证明无关时仍拒绝。`TYPE-16`、`TYPE-17`、`CAT-02`、`CAT-07` 保持部分实现。相关索引重建、依赖视图、域和字段类型变更未完成。[验证](test-report.md#stored-record-index-dependencies-20261211) · [耗时](performance-report-2026-10-30.md#stored-record-index-dependencies-cost-20261211)
+
 ## 2026-12-11 · 普通表的记录数组可返回整列二进制结果
 
 客户端按二进制读取普通表的命名记录数组时，保留实际类型、数组维度、起始下标、空项及记录字段。覆盖改过字段的老行、嵌套数组、实际磁盘排序和两种旧目录升级。`TYPE-16`、`TYPE-17`、`PROTO-04` 保持部分实现。二进制输入、域、编解码能力不足的字段、任意来源和依赖索引仍有缺口。[验证](test-report.md#stored-record-array-binary-20261211) · [耗时](performance-report-2026-10-30.md#stored-record-array-binary-cost-20261211)
@@ -10,7 +14,7 @@
 
 ## 2026-12-11 · 已存数组的命名记录可以增删字段
 
-按目录中的真实类型和字段位置整理数组元素，包括内外层使用不同旧定义的情况。验证保留边界、空项、数组类型编号、提交和崩溃撤销，且已有表文件内容不变。普通记录数组的索引依赖和域仍未完成。`TYPE-16`、`TYPE-17`、`CAT-02`、`CAT-07`、`STO-03`、`PROTO-04` 原状态不变。[示例](MANUAL.md#change-record-array-fields) · [测试](test-report.md#stored-record-array-evolution-20261211)
+按目录中的真实类型和字段位置整理数组元素，包括内外层使用不同旧定义的情况。验证保留边界、空项、数组类型编号、提交和崩溃撤销，且已有表文件内容不变。直接依赖受影响记录的索引和域仍未完成。`TYPE-16`、`TYPE-17`、`CAT-02`、`CAT-07`、`STO-03`、`PROTO-04` 原状态不变。[示例](MANUAL.md#change-record-array-fields) · [测试](test-report.md#stored-record-array-evolution-20261211)
 
 ## 2026-12-11 · 带索引的普通表修改数组列类型
 
