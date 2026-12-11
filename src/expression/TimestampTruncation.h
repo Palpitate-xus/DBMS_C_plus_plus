@@ -16,6 +16,9 @@ using temporal_storage_detail::postgresEpochSeconds;
 enum class Unit { Microsecond, Millisecond, Second, Minute, Hour, Day, Week,
                   Month, Quarter, Year, Decade, Century, Millennium, Unsupported };
 
+int64_t zoneOffsetSeconds(const std::string* zone, int64_t micros, bool local);
+int64_t truncateMicros(int64_t micros, Unit unit, const std::string* zone, int64_t offset);
+
 inline std::string normalizeField(const std::string& input) {
     auto field = input.substr(0, 63);
     for (char& ch : field) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));

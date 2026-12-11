@@ -6,6 +6,7 @@
 #include "expression/LocalExpressionSyntax.h"
 #include "expression/TimestampSessionCast.h"
 #include "expression/TimestampTruncation.h"
+#include "expression/TimestampTruncationIndex.h"
 #include "parser/BetweenSyntax.h"
 #include "TableManage.h"
 #include "commands/TriggerTransitionScope.h"
@@ -16801,6 +16802,24 @@ static bool partialIndexIncludes(
     return error.empty();
 }
 
+static bool timestampTruncationIndexKey(const timestamp_truncation::IndexExpression& expression,
+                                       const std::string& value, std::string& key) {
+    using namespace timestamp_truncation;
+    if (value.empty()) return true;
+    const auto micros = temporal_storage_detail::parseTimestampMicros(value);
+    if (!micros) return false;
+    const auto* zone = expression.zone ? &*expression.zone : nullptr;
+    try {
+        const auto offset = zoneOffsetSeconds(zone, isInfiniteTimestamp(*micros) ? 0 : *micros, false);
+        const auto result = truncateMicros(*micros, *findUnit(normalizeField(expression.field)), zone, offset);
+        if (temporal_storage_detail::formatTimestampMicros(result).empty()) return false;
+        key = orderedTemporalKey(result);
+        return true;
+    } catch (const DbError&) {
+        return false;
+    }
+}
+
 static bool expressionIndexEntry(
     const StorageEngine::IndexMetadata& metadata,
     const TableSchema& table,
@@ -16812,6 +16831,18 @@ static bool expressionIndexEntry(
     included = false;
     key.clear();
     if (!metadata.isExpression) return false;
+
+    if (const auto expression = timestamp_truncation::IndexExpression::read(metadata.name)) {
+        if (std::none_of(table.cols.begin(), table.cols.end(),
+                [&](const auto& column) { return expression->matches(column); })) return false;
+        if (!partialIndexIncludes(metadata.whereCondition, table, values,
+                                  dbname, included, functionEngine)) return false;
+        if (!included) return true;
+        if (!timestampTruncationIndexKey(*expression, valueFromRowMap(values, expression->column), key))
+            return false;
+        included = !key.empty();
+        return true;
+    }
 
     const size_t leftParen = metadata.name.find('(');
     const size_t rightParen = metadata.name.rfind(')');
@@ -16942,7 +16973,11 @@ static bool indexColumnIsVirtual(const std::string& name,const TableSchema& tabl
     return true; // unknown metadata retains the exact full-map fallback
 }
 static bool secondaryMayReadVirtual(const StorageEngine::IndexMetadata& metadata,const TableSchema& table) {
-    if(metadata.isExpression?indexExpressionMayReadVirtual(metadata.name,table):indexColumnIsVirtual(metadata.name,table))return true;
+    const auto truncation = metadata.isExpression
+        ? timestamp_truncation::IndexExpression::read(metadata.name) : std::nullopt;
+    if (truncation ? indexColumnIsVirtual(truncation->column, table) :
+            metadata.isExpression ? indexExpressionMayReadVirtual(metadata.name,table) :
+                                    indexColumnIsVirtual(metadata.name,table)) return true;
     return indexExpressionMayReadVirtual(metadata.whereCondition,table);
 }
 static bool compositeMayReadVirtual(const StorageEngine::CompositeIndexInfo& metadata,const TableSchema& table) {
@@ -16972,6 +17007,20 @@ static bool secondaryIndexEntryFromBuffer(
     const std::string& rowBuffer,
     const std::string& dbname,
     EvaluatedIndexEntry& entry) {
+    if (metadata.isExpression && metadata.whereCondition.empty()) {
+        if (const auto expression = timestamp_truncation::IndexExpression::read(metadata.name)) {
+            const auto column = std::find_if(table.cols.begin(), table.cols.end(),
+                [&](const auto& field) { return expression->matches(field); });
+            if (column == table.cols.end()) return false;
+            const auto value = engine.extractColumnValue(rowBuffer, table,
+                static_cast<size_t>(column - table.cols.begin()), dbname, true);
+            entry = {};
+            entry.name = metadata.name;
+            if (!timestampTruncationIndexKey(*expression, value, entry.key)) return false;
+            entry.included = !entry.key.empty();
+            return true;
+        }
+    }
     const auto values = indexRowValuesFromBuffer(
         engine,table,rowBuffer,dbname,!secondaryMayReadVirtual(metadata,table));
     return secondaryIndexEntry(
@@ -17180,7 +17229,13 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
     std::string exprFunc;
     size_t colIdx = tbl.len();
 
-    if (isExpression) {
+    const auto truncation = timestamp_truncation::IndexExpression::read(expression);
+    if (truncation) {
+        exprFunc = "DATE_TRUNC_V1";
+        actualColname = truncation->column;
+        for (size_t i = 0; i < tbl.len(); ++i)
+            if (truncation->matches(tbl.cols[i])) { colIdx = i; break; }
+    } else if (isExpression) {
         // Parse expression like "UPPER(name)"
         size_t lp = expression.find('(');
         size_t rp = expression.rfind(')');
@@ -17234,6 +17289,14 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
     }
 
     const std::string physicalIndexKey = isExpression ? expression : actualColname;
+    if (truncation) {
+        const auto indexes = getIndexMetadata(dbname, tablename);
+        if (std::any_of(indexes.begin(), indexes.end(),
+                [&](const auto& index) { return index.name == physicalIndexKey; })) {
+            lockManager_.unlock(tablename);
+            return DBStatus::INVALID_VALUE;
+        }
+    }
     const auto physicalPath = secondaryIndexPath(dbname, tablename, physicalIndexKey);
     const auto pathStatus = checkIndexFileDestination(*this, dbname, tbl, physicalPath, true);
     if (pathStatus != DBStatus::OK) {
@@ -27534,7 +27597,12 @@ DBStatus StorageEngine::alterTableRenameColumn(const std::string& dbname,
                 std::string newKey = oldKey;
                 const bool expression = line.compare(0, 5, "EXPR:") == 0;
                 const size_t keyStart = expression ? 5 : 0;
-                if (expression) {
+                if (auto truncation = timestamp_truncation::IndexExpression::read(oldKey); expression && truncation) {
+                    if (truncation->column == oldName) {
+                        truncation->column = newName;
+                        newKey = truncation->key();
+                    }
+                } else if (expression) {
                     const auto left = oldKey.find('(');
                     const auto right = oldKey.rfind(')');
                     if (left == std::string::npos || right == std::string::npos || right <= left)
@@ -37531,22 +37599,26 @@ bool StorageEngine::anyRowMatches(const std::string& dbname,
 }
 
 static bool completeStoredRangeIndex(StorageEngine& engine, const std::string& database,
-                                     const TableSchema& schema, const Column& key) {
+                                     const TableSchema& schema, const Column& key,
+                                     const std::string& expressionIndex = {}) {
     if (schema.formatVersion != DATA_FILE_FORMAT_VERSION || !schema.physicalRelationId ||
         schema.isTemporary || schema.tablespace != "pg_default" ||
         schema.partitionType != TableSchema::PartitionType::None)
         return false;
     const auto primaryColumn = primary_key_index::singleKeyColumn(schema);
-    const bool primary = primaryColumn && schema.cols[*primaryColumn].dataName == key.dataName;
-    const auto stem = primary ? schema.tablename : schema.tablename + "_" + key.dataName;
+    const bool primary = expressionIndex.empty() && primaryColumn &&
+        schema.cols[*primaryColumn].dataName == key.dataName;
+    const auto& physicalKey = expressionIndex.empty() ? key.dataName : expressionIndex;
+    const auto stem = primary ? schema.tablename : schema.tablename + "_" + physicalKey;
     if (!primary) {
         const auto indexes = engine.getIndexMetadata(database, schema.tablename);
         const auto matching = std::find_if(indexes.begin(), indexes.end(), [&](const auto& index) {
-            return index.name == key.dataName;
+            return index.name == physicalKey;
         });
-        if (matching == indexes.end() || matching->isExpression || !matching->whereCondition.empty() ||
+        if (matching == indexes.end() || matching->isExpression != !expressionIndex.empty() ||
+            !matching->whereCondition.empty() ||
             std::any_of(std::next(matching), indexes.end(), [&](const auto& index) {
-                return index.name == key.dataName;
+                return index.name == physicalKey;
             }) || engine.tableExists(database, stem)) return false;
     }
     // Some legacy filenames can name two secondary indexes or a primary
@@ -37842,12 +37914,12 @@ static std::optional<int64_t> dateOrderMicros(const std::string& value) {
 
 StoredBtreeRange StoredBtreeRange::fullDomain(std::string column, Key key) {
     if (key == Key::ObjectNumber)
-        return {std::move(column), 0, std::numeric_limits<Oid>::max(), key};
+        return {std::move(column), 0, std::numeric_limits<Oid>::max(), key, false, {}};
     if (key == Key::Clock)
-        return {std::move(column), 0, temporal_storage_detail::MicrosPerDay, key};
+        return {std::move(column), 0, temporal_storage_detail::MicrosPerDay, key, false, {}};
     if (key == Key::Date)
-        return {std::move(column), dateMicros(Date(1, 1, 1)), dateMicros(Date(9999, 12, 31)), key};
-    return {std::move(column), INT64_MIN, INT64_MAX, key};
+        return {std::move(column), dateMicros(Date(1, 1, 1)), dateMicros(Date(9999, 12, 31)), key, false, {}};
+    return {std::move(column), INT64_MIN, INT64_MAX, key, false, {}};
 }
 
 bool StoredBtreeRange::matches(const std::string& value) const {
@@ -38096,7 +38168,7 @@ std::optional<int64_t> storedBtreeCursorKey(StorageEngine& engine, const std::st
 
 static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& database,
         const TableSchema& schema, const Expr* predicate, std::optional<size_t> sourceOrdinal,
-        StoredBtreeRange& range, const PreparedQuery* query = nullptr) {
+        StoredBtreeRange& range, const PreparedQuery* query = nullptr, bool expressionKeys = false) {
     if (!predicate || predicate->preparedSubquery) return false;
     const auto columnOf = [&](const Expr* expression) -> const Column* {
         const auto* ref = dynamic_cast<const ColumnRefExpr*>(expression);
@@ -38132,8 +38204,8 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(predicate)) {
         const auto& op = binary->op;
         if (op == "AND" || op == "and")
-            return collectStoredBtreeBounds(engine, database, schema, binary->left.get(), sourceOrdinal, range, query) &&
-                   collectStoredBtreeBounds(engine, database, schema, binary->right.get(), sourceOrdinal, range, query);
+            return collectStoredBtreeBounds(engine, database, schema, binary->left.get(), sourceOrdinal, range, query, expressionKeys) &&
+                   collectStoredBtreeBounds(engine, database, schema, binary->right.get(), sourceOrdinal, range, query, expressionKeys);
         if ((!isOrderedRangeOp(op) && op != "=") || binary->rowComparison || binary->predicateCollation) return false;
         if (sourceOrdinal && query) {
             const auto* leftCall = truncation(binary->left.get());
@@ -38149,13 +38221,11 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
                     comparison->identity != "builtin-comparison:" + op + "(" + type + "," + type + ")")) return false;
                 try {
                     const auto field = constantTruncationText(call->args[0].get(), *query);
-                    if (!field || (oid == 1184 && constantTruncationText(call->args[2].get(), *query) != "UTC"))
-                        return false;
+                    const auto zone = oid == 1184 ? constantTruncationText(call->args[2].get(), *query) : std::nullopt;
+                    if (!field || (oid == 1184 && !zone)) return false;
                     using namespace timestamp_truncation;
                     const auto unit = findUnit(normalizeField(*field));
-                    // Decade truncation can leave the supported civil range
-                    // for early years. It must evaluate every reached row.
-                    if (!unit || *unit == Unit::Unsupported || *unit == Unit::Decade) return false;
+                    if (!unit || *unit == Unit::Unsupported) return false;
                     ExprEvaluator evaluator;
                     evaluator.setCurrentDB(database);
                     if (evaluator.scalarFunctionIdentity(call, &engine).rfind("builtin", 0) != 0) return false;
@@ -38165,7 +38235,29 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
                     const auto key = keyOf(*column, leftCall ? binary->right.get() : binary->left.get());
                     const auto operation = leftCall || op == "=" ? op :
                         std::string(op.front() == '<' ? ">" : "<") + op.substr(1);
-                    return key && addStoredTruncationBound(range, *column, operation, *key, *unit);
+                    if (!key) return false;
+                    if (expressionKeys && (range.column.empty() || !range.expressionIndex.empty())) {
+                        const auto indexes = engine.getIndexMetadata(database, schema.tablename);
+                        const auto found = std::find_if(indexes.begin(), indexes.end(), [&](const auto& index) {
+                            if (!index.isExpression || !index.whereCondition.empty() ||
+                                (!range.expressionIndex.empty() && range.expressionIndex != index.name)) return false;
+                            const auto indexed = IndexExpression::read(index.name);
+                            return indexed && indexed->matches(*column) && indexed->zone == zone &&
+                                findUnit(normalizeField(indexed->field)) == unit;
+                        });
+                        if (found != indexes.end()) {
+                            const bool ok = operation == "="
+                                ? addStoredBtreeBound(range, *column, ">=", *key) &&
+                                  addStoredBtreeBound(range, *column, "<=", *key)
+                                : addStoredBtreeBound(range, *column, operation, *key);
+                            if (ok) range.expressionIndex = found->name;
+                            return ok;
+                        }
+                    }
+                    // Only the plain-column derivation needs to invert the
+                    // truncation. Decade can fail at the oldest civil years.
+                    return range.expressionIndex.empty() && (!zone || *zone == "UTC") &&
+                        *unit != Unit::Decade && addStoredTruncationBound(range, *column, operation, *key, *unit);
                 } catch (const DbError&) {
                     return false; // Keep the original predicate's reached errors.
                 }
@@ -38173,7 +38265,7 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
         }
         const auto* left = columnOf(binary->left.get());
         const auto* column = left ? left : columnOf(binary->right.get());
-        if (!column) return false;
+        if (!column || !range.expressionIndex.empty()) return false;
         if (sourceOrdinal && query && addMixedTimestampBounds(range, engine, database,
                 *column, *binary, left != nullptr, *query)) return true;
         if (op == "=" && !ordinaryDateColumn(*column)) return false;
@@ -38193,7 +38285,7 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
     const auto between = call ? betweenSyntax(*call) : std::nullopt;
     if (!between || between->negated || call->args.size() != 3) return false;
     const auto* column = columnOf(call->args[0].get());
-    if (!column) return false;
+    if (!column || !range.expressionIndex.empty()) return false;
     auto lower = keyOf(*column, call->args[1].get());
     auto upper = keyOf(*column, call->args[2].get());
     if (!lower || !upper) return false;
@@ -38213,7 +38305,7 @@ std::optional<StoredBtreeRange> storedBtreeRange(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const Expr* predicate,
     size_t sourceOrdinal, bool includeFullDomain, const PreparedQuery* query) {
     StoredBtreeRange range;
-    if (collectStoredBtreeBounds(engine, database, schema, predicate, sourceOrdinal, range, query) &&
+    if (collectStoredBtreeBounds(engine, database, schema, predicate, sourceOrdinal, range, query, !includeFullDomain) &&
         (includeFullDomain || hasSelectiveStoredBtreeBound(range))) return range;
     return {};
 }
@@ -38311,13 +38403,21 @@ std::optional<std::vector<int64_t>> readStoredBtreeRange(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const StoredBtreeRange& range) {
     const auto* column = storedBtreeRangeColumn(schema, range.column);
     if (!column || engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE ||
-        engine.rlsAppliesTo(database, schema.tablename) ||
-        !completeStoredBtreeIndex(engine, database, schema, *column, range.key)) return {};
+        engine.rlsAppliesTo(database, schema.tablename)) return {};
+    if (range.expressionIndex.empty()) {
+        if (!completeStoredBtreeIndex(engine, database, schema, *column, range.key)) return {};
+    } else {
+        const auto expression = timestamp_truncation::IndexExpression::read(range.expressionIndex);
+        if (!expression || !expression->matches(*column) ||
+            !completeStoredRangeIndex(engine, database, schema, *column, range.expressionIndex)) return {};
+    }
     const auto fence = engine.indexReadSnapshotFence(database);
     if (!fence) return {};
     if (range.lower > range.upper) return std::vector<int64_t>{};
     const auto primary = primary_key_index::singleKeyColumn(schema);
-    const auto* index = primary && &schema.cols[*primary] == column
+    const auto* index = !range.expressionIndex.empty()
+        ? engine.getSecondaryIndex(database, schema.tablename, range.expressionIndex)
+        : primary && &schema.cols[*primary] == column
         ? engine.getPKIndex(database, schema.tablename)
         : engine.getSecondaryIndex(database, schema.tablename, range.column);
     if (!index) throw DbError("XX001", "could not open B-tree index for relation \"" + schema.tablename + "\"");
@@ -38853,7 +38953,7 @@ std::set<int64_t> StorageEngine::filterRows(const std::string& dbname,
                         // A partial index is only a subset.  Until predicate
                         // implication is proven, using it as a complete
                         // equality source could silently omit matching rows.
-                        if (!meta.isExpression ||
+                        if (!meta.isExpression || (meta.exprFunc != "UPPER" && meta.exprFunc != "LOWER") ||
                             !meta.whereCondition.empty()) continue;
                         // Normalize: compare uppercase versions
                         std::string queryExpr = c.colName;

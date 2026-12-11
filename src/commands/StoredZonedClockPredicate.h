@@ -30,6 +30,7 @@ struct StoredBtreeRange {
     int64_t upper = INT64_MAX;
     Key key = Key::ZonedClock;
     bool needsPredicateRecheck = false;
+    std::string expressionIndex;
 
     static StoredBtreeRange fullDomain(std::string column, Key key);
     bool matches(const std::string& value) const;

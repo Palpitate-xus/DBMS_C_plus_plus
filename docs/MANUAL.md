@@ -3044,6 +3044,23 @@ WHERE date_trunc('minute', occurred_at) = timestamp '2026-12-11 08:15:00';
 
 筛选能命中少量记录时，这个索引最有用。时间列是 `timestamptz` 时，这条索引读取路径支持 `date_trunc` 的第三个参数明确写为 `'UTC'`。[验证](test-report.md#date-trunc-index-range-20261211)
 
+<a id="date-trunc-expression-index"></a>
+
+### 给按当地日期查日志的条件建索引
+
+假设 `occurred_at` 是 `timestamptz`。下面的索引保存每条日志所属的纽约日期的起点。查询使用同一个写法，可以找到纽约当地 2024 年 3 月 10 日的日志。当天进入夏令时，零点是 UTC 05:00，次日零点是 UTC 04:00。
+
+```sql
+CREATE INDEX event_log_ny_day_idx ON event_log
+    (date_trunc('day', occurred_at, 'America/New_York'));
+
+SELECT * FROM event_log
+WHERE date_trunc('day', occurred_at, 'America/New_York')
+      = timestamptz '2024-03-10 05:00:00+00';
+```
+
+如果列的类型是 `timestamp`，可以写 `date_trunc('day', occurred_at)`。对于 `timestamptz` 列，建索引必须指定固定时区，省略时区会返回 `42P17`。数据库在写入和修改记录时更新索引，可用 `REINDEX INDEX event_log_ny_day_idx` 重建。索引适合只命中少量记录的查询。[验证范围](compatibility-contract.md#date-trunc-expression-index-scope) · [测试结果](test-report.md#date-trunc-expression-index-20261211)
+
 <a id="date-bin"></a>
 
 ### 按固定时长汇总记录

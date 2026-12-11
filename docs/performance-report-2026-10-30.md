@@ -4,6 +4,47 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="date-trunc-expression-index-cost-20261211"></a>
+
+## 2026-12-11 · 按当地日期查询与维护索引的耗时
+
+建表 `measurements(id int PRIMARY KEY, t timestamp, z timestamptz, pad char(900) NOT NULL DEFAULT 'x')`，导入 768 行。编号 `i` 对应自 2023 年 3 月 12 日起第 `i` 天。每行的 `t` 和 `z` 都写入对应日期的 `12:34:56.789123`，`z` 带 `+00`。按 `id = (53*k) % 768` 的顺序导入，以 UTC 作为连接时区，导入完成后运行 `ANALYZE`。
+
+```sql
+CREATE INDEX measure_local ON measurements (date_trunc('day', t));
+CREATE INDEX measure_zone ON measurements (date_trunc('day', z, 'America/New_York'));
+
+SELECT id FROM measurements
+WHERE date_trunc('day', t) = timestamp '2024-03-11 00:00:00'
+ORDER BY id;
+
+SELECT id FROM measurements
+WHERE date_trunc('day', z, 'America/New_York') >= timestamptz '2024-03-11 04:00:00+00'
+  AND date_trunc('day', z, 'America/New_York') < timestamptz '2024-03-12 04:00:00+00'
+ORDER BY id;
+```
+
+旧版为 `4f1946c7`，与实际用于编译对照的程序逐字节核对。两版以 GCC 13.3、C++17 和 `-O0` 编译。比较三个独立数据目录，分别运行旧版、新版无表达式索引和新版有上述两个索引。客户端和服务端固定到同一个 CPU。预热两轮后，轮换并反转执行顺序做九轮计时。每次核对返回编号 365、列类型和结束标记。
+
+写入测量在每轮中依次插入编号 9999，将其两列时间从 2024 年 3 月 11 日同一中午移到次日，再删除该行。每条写入单独计时，其后的值核对另外执行。读写耗时均从发出 SQL 到收到服务端的就绪消息。
+
+| 查询 | 旧版 | 新版无表达式索引 | 新版有表达式索引 |
+| --- | ---: | ---: | ---: |
+| 按当地日期做等值查找 | 492.32 ms | 500.43 ms | 29.41 ms |
+| 按纽约日界做范围查找 | 997.97 ms | 987.43 ms | 46.03 ms |
+
+表中为九轮中位数。两条查询用上新索引后，各从扫描 768 行变为读取一条候选。新索引组全部查询用时分别为 24.82–33.53 ms 和 42.51–54.99 ms。新版无索引的等值查找中位数增加约 1.6%，范围查找降低约 1.1%，两组的测量区间均与旧版重叠。
+
+| 单行写入 | 旧版 | 新版无表达式索引 | 新版有两个表达式索引 |
+| --- | ---: | ---: | ---: |
+| 插入 | 43.60 ms | 36.21 ms | 41.00 ms |
+| 更新两列时间 | 41.65 ms | 36.17 ms | 40.54 ms |
+| 删除 | 36.19 ms | 32.05 ms | 37.18 ms |
+
+同一新版维护两个索引后，三种写入的中位耗时分别增加约 13%、12% 和 16%。有索引组的插入及更新最长单次为 177.98 ms 和 154.02 ms。准备数据时依次建两个索引，各测到一次 10.30 秒和 2.76 秒，其中包含普通 DDL 发布开销。
+
+首次导入触及测试工具默认的 15 秒等待，本轮使用 90 秒重跑，计时从导入以后开始。测量对应旧版程序 `cf2bbc4a…` 和新版程序 `9d817d3e…`。结果限于本机小表、命中一行的查询，以及这组已预热的单行写入。发布优化级别的耗时和更大数据量仍需测量。[功能测试](test-report.md#date-trunc-expression-index-20261211)
+
 <a id="date-column-index-cost-20261211"></a>
 
 ## 2026-12-11 · 确定时间落在日期索引的哪一天

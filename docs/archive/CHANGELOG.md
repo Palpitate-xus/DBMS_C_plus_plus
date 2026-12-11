@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 当地时间可以和 UTC 时间直接比较
+
+把数据库连接的时区设为纽约后，查询会把冬天的当地零点和 UTC 的早上 5 点当成同一时刻。
+
+[用法示例](../MANUAL.md#compare-local-and-zoned-time) · [测试结果](../test-report.md#mixed-timestamp-comparison-20261211) · [耗时对照](../performance-report-2026-10-30.md#mixed-timestamp-comparison-cost-20261211)
+
 ## 2026-12-11 · 按时间段找记录可以用已有索引
 
 查找某分钟或某个日期内的少量记录时，数据库可以用时间列已有的索引，直接跳到对应的时间范围。

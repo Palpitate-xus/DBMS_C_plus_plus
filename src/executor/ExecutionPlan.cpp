@@ -7499,8 +7499,10 @@ public:
             }
             lastRid_ = rid;
             StorageEngine::bindNullRow(&engine_, database_, table_, rid, schema_.len());
-            if (lastColumnIsNull(column_) || !range_.matches(engine_.extractColumnValue(
-                    row, schema_, column_, database_, true))) continue;
+            // Expression keys hold the result of the function, not the
+            // timestamp stored in the heap. The SQL filter above rechecks it.
+            if (lastColumnIsNull(column_) || (range_.expressionIndex.empty() &&
+                    !range_.matches(engine_.extractColumnValue(row, schema_, column_, database_, true)))) continue;
             bool toastOk = false;
             row = engine_.resolveToastValues(database_, table_, row, schema_, &toastOk);
             if (!toastOk) {
@@ -7544,6 +7546,7 @@ public:
         if (error) std::rethrow_exception(error);
     }
     std::string preparedPlanNodeName() const override {
+        if (!range_.expressionIndex.empty()) return "TemporalExpressionIndexScan";
         if (range_.key == StoredBtreeRange::Key::ObjectNumber) return order_ ? "OidIndexPage" : "OidRangeScan";
         if (range_.key == StoredBtreeRange::Key::ZonedClock) return order_ ? "ZonedClockIndexPage" : "ZonedClockRangeScan";
         return order_ ? "TemporalIndexPage" : "TemporalRangeScan";

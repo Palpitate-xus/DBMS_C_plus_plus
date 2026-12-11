@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 给固定时区的时间段建索引
+
+PostgreSQL 18.6 可以为不可变的表达式建立索引，并在写入时维护已经算好的键。SQLite 用查询表达式和索引表达式的结构匹配来选择索引。DuckDB 的 ART 扫描要求索引是单个原始列，而它还可利用每组数据的最小值和最大值剪枝。本库把内置 `date_trunc` 的受支持写法绑定到具体列、时间单位和固定时区，并把计算出的时间保存到 B 树。[PostgreSQL 表达式索引](https://www.postgresql.org/docs/18/indexes-expressional.html) · [PostgreSQL 建索引规则](https://www.postgresql.org/docs/18/sql-createindex.html) · [SQLite 表达式索引](https://sqlite.org/expridx.html) · [DuckDB 索引](https://duckdb.org/docs/2.0/guides/performance/indexing)
+
+两库都拒绝依赖连接时区的写法，受测的固定时区支持从索引查找。当前实现仍缺任意表达式、唯一键、并发创建及部分索引条件推导。PostgreSQL 可以在空表上建立常量单位无效的定义，直到写入时才报错。本库在建索引时校验单位和时区。[用法](MANUAL.md#date-trunc-expression-index) · [验证](test-report.md#date-trunc-expression-index-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-expression-index-cost-20261211)
+
 ## 2026-12-11 · 窗口计算可以从临时文件读取整行
 
 PostgreSQL 18.6 的窗口节点使用可回读的临时行存储，并按 `work_mem` 决定何时写盘。SQLite 也会为一部分窗口帧暂存整个分区。DuckDB 把窗口行改放在可由缓冲区管理的数据页中。本库将已求值的排序键与整行数据分开，先让后者按会话预算暂存，回读使用原来的行号和少量缓存，不重新执行输入。[PostgreSQL WindowAgg](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeWindowAgg.c) · [SQLite 窗口实现](https://github.com/sqlite/sqlite/blob/master/src/window.c) · [DuckDB 窗口实现](https://duckdb.org/2025/02/14/window-flying#out-of-memory-operation)
@@ -1448,7 +1454,7 @@ PostgreSQL 的 `pg_index` 记录索引与表的对象编号，分开记录键列
 
 PostgreSQL 根据索引编号读取索引目录，再用当前的表名、列名、访问方式和附带列生成建索引语句。SQLite 的 `sqlite_schema` 保存建索引 SQL，`PRAGMA index_xinfo` 提供索引列。DuckDB 的 `duckdb_indexes()` 可以列出显式索引及其定义。 [PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c) · [SQLite 结构目录](https://www.sqlite.org/schematab.html) · [SQLite 索引列](https://www.sqlite.org/pragma.html#pragma_index_xinfo) · [DuckDB 索引信息](https://duckdb.org/docs/current/sql/meta/duckdb_table_functions#duckdb_indexes)
 
-本项目从实际索引编号和依赖关系找到所属表，只读取该表保存的索引定义。可以还原普通表上显式创建的普通 B 树、唯一 B 树及哈希索引。表达式索引仍待补齐。 [使用说明](MANUAL.md#查询索引的定义) · [性能报告](performance-report-2026-10-30.md#index-definition-cost-20261124)
+本项目从实际索引编号和依赖关系找到所属表，只读取该表保存的索引定义。可以还原普通表上显式创建的普通 B 树、唯一 B 树及哈希索引，也可读回受支持的 `date_trunc` 表达式。 [使用说明](MANUAL.md#查询索引的定义) · [性能报告](performance-report-2026-10-30.md#index-definition-cost-20261124)
 
 <a id="array-subquery-comparison-20261124"></a>
 ## 2026-11-24 · 把查询结果收进数组

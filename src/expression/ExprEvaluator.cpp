@@ -2081,6 +2081,26 @@ static bool parseTimeZoneOffset(const std::string& name, long long& offsetMinute
     return true;
 }
 
+int64_t timestamp_truncation::zoneOffsetSeconds(const std::string* zone, int64_t micros, bool local) {
+    if (!zone || *zone == "UTC") return 0;
+    const auto seconds = postgresEpochSeconds() + floorTo(micros, MicrosPerSecond) / MicrosPerSecond;
+    if (const auto named = dbms::ianaCalendarOffsetSeconds(*zone, seconds, local)) return *named;
+    long long minutes;
+    if (parseTimeZoneOffset(*zone, minutes)) return minutes * 60;
+    throw DbError("22023", "time zone \"" + *zone + "\" not recognized");
+}
+
+int64_t timestamp_truncation::truncateMicros(int64_t micros, Unit unit,
+    const std::string* zone, int64_t offset) {
+    if (isInfiniteTimestamp(micros)) return micros;
+    const auto truncated = boundary(micros + offset * MicrosPerSecond, unit);
+    if (!truncated) throw DbError("22008", "timestamp out of range");
+    // A calendar boundary can be on the other side of a DST transition.
+    // During an ambiguous hour, keep the input occurrence.
+    if (unit >= Unit::Day) offset = zoneOffsetSeconds(zone, *truncated, true);
+    return *truncated - offset * MicrosPerSecond;
+}
+
 static long long timezoneOffsetAt(const std::string& name,
                                   const std::string& input,
                                   bool localTime) {
@@ -16748,19 +16768,11 @@ void ExprEvaluator::registerStatelessBuiltins() {
         const auto* session = currentSession();
         static const std::string utc = "UTC";
         const auto& zone = a.size() == 3 ? a[2].value : (session ? session->timeZone : utc);
-        const auto epoch = postgresEpochSeconds();
-        const auto offsetAt = [&](int64_t micros, bool local) -> int64_t {
-            if (!zoned || zone == utc) return 0;
-            const auto seconds = epoch + floorTo(micros, MicrosPerSecond) / MicrosPerSecond;
-            if (const auto named = dbms::ianaCalendarOffsetSeconds(zone, seconds, local)) return *named;
-            long long minutes;
-            if (parseTimeZoneOffset(zone, minutes)) return minutes * 60;
-            throw DbError("22023", "time zone \"" + zone + "\" not recognized");
-        };
         const auto sourceMicros = interval ? std::optional<int64_t>{} : parseTimestampMicros(source);
         if (!interval && !sourceMicros) throw DbError("22007", "invalid timestamp input");
         const bool infinite = source == "infinity" || source == "-infinity";
-        auto offset = offsetAt(infinite ? 0 : sourceMicros.value_or(0), false);
+        const auto* truncationZone = zoned ? &zone : nullptr;
+        const auto offset = zoneOffsetSeconds(truncationZone, infinite ? 0 : sourceMicros.value_or(0), false);
 
         const auto field = normalizeField(a[0].value);
         const auto found = findUnit(field);
@@ -16792,12 +16804,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
             return ExprValue(type, formatIntervalInput(parts.months, parts.days, parts.micros, true), false);
         }
 
-        const auto truncated = boundary(*sourceMicros + offset * MicrosPerSecond, unit);
-        if (!truncated) throw DbError("22008", "timestamp out of range");
-        // Day and calendar boundaries can be on the other side of a DST
-        // transition. During an ambiguous hour, keep the input occurrence.
-        if (unit >= Unit::Day) offset = offsetAt(*truncated, true);
-        auto value = formatTimestampMicros(*truncated - offset * MicrosPerSecond, zoned);
+        auto value = formatTimestampMicros(truncateMicros(*sourceMicros, unit, truncationZone, offset), zoned);
         if (value.empty()) throw DbError("22008", "timestamp out of range");
         return ExprValue(type, std::move(value), false);
     };

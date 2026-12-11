@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 为固定时区的 `date_trunc` 结果建索引
+
+普通单键 B 树可以保存本地时间或指定时区的时间段起点。索引表达式参与写入、回滚和重建，并在系统目录中提供定义、键类型及原列依赖。受支持的谓词按结果查找少量候选。将 `IDX-10` 更新为部分实现，`IDX-03`、`OPT-04` 和 `CAT-03` 仍为部分实现。任意表达式、唯一索引、条件推导、完整目录投影和跨类型的表达式范围仍待验证或实现。[验证](test-report.md#date-trunc-expression-index-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-expression-index-cost-20261211)
+
 ## 2026-12-11 · 日期列支持混合时间类型的索引查找
 
 为普通单列日期索引统一键格式，使用同一个日期范围规划器处理时间、带时区时间和日期常量。新建索引和重建索引可以按日期定位，旧索引继续提供原有查询路径。`TYPE-06`、`IDX-03`、`OPT-04` 仍为部分实现。公元前、日期列的无穷值、多列索引和任意时间表达式索引仍待补齐。[验证](test-report.md#date-column-index-20261211) · [耗时](performance-report-2026-10-30.md#date-column-index-cost-20261211)
@@ -14,7 +18,7 @@
 
 ## 2026-12-11 · 时间截断条件可以导航到普通 B 树范围
 
-受支持的条件按时间段反推原列边界，使用现有的时间微秒索引定位候选行。等值、自左或自右比较及适用的多个范围条件使用同一套边界。`IDX-03`、`OPT-04`、`TYPE-06` 和 `QRY-07` 仍为部分实现。`CREATE INDEX ... (date_trunc(...))`、任意时区截断条件的索引定位及完整表达式索引维护仍待实现。[验证](test-report.md#date-trunc-index-range-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-index-range-cost-20261211)
+受支持的条件按时间段反推原列边界，使用现有的时间微秒索引定位候选行。等值、自左或自右比较及适用的多个范围条件使用同一套边界。`IDX-03`、`OPT-04`、`TYPE-06` 和 `QRY-07` 仍为部分实现。后续已增加了固定时区的独立表达式索引。[验证](test-report.md#date-trunc-index-range-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-index-range-cost-20261211)
 
 ## 2026-12-11 · 区分依赖连接时区的 `date_trunc` 调用
 

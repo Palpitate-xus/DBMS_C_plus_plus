@@ -31,6 +31,7 @@
 #include "catalog/RelationSearchPath.h"
 #include "expression/regclass_input.h"
 #include "expression/expr_helper.h"
+#include "expression/TimestampTruncationIndex.h"
 #include "common/DbError.h"
 #include "common/TemporalStorageCodec.h"
 #include "common/QueryHostProvider.h"
@@ -983,8 +984,40 @@ namespace {
 struct RegisteredIndexLayout {
     std::string physicalTable, method, predicate;
     std::vector<std::string> keys, includes;
+    std::optional<timestamp_truncation::IndexExpression> truncation;
     bool unique = false, descending = false, expression = false, partitioned = false;
 };
+
+std::string truncationIndexSql(const timestamp_truncation::IndexExpression& expression, bool qualify) {
+    const auto literal = [](const std::string& input) {
+        std::string result = input.find('\\') == std::string::npos ? "'" : "E'";
+        for (char ch : input) {
+            if (ch == '\'' || ch == '\\') result.push_back(ch);
+            result.push_back(ch);
+        }
+        return result + "'::text";
+    };
+    std::string result = qualify ? "pg_catalog.date_trunc(" : "date_trunc(";
+    result += literal(expression.field) + ", " + SQLParser::quoteIdentifier(expression.column);
+    if (expression.zone) result += ", " + literal(*expression.zone);
+    return result + ')';
+}
+
+std::string truncationIndexNode(const timestamp_truncation::IndexExpression& expression,
+                                const std::vector<PgAttributeRow>& fields) {
+    ColumnRefExpr column;
+    column.column = expression.column;
+    const auto arg = index_predicate::encode(&column, fields);
+    const auto text = [](const std::string& input) {
+        return pg_const_node::encode({25, -1, 100, -1, false, pg_const_node::varlena(input)});
+    };
+    const auto builtin = expression.zone ? "1284" : "2020";
+    auto args = text(expression.field) + ' ' + arg.text;
+    if (expression.zone) args += ' ' + text(*expression.zone);
+    return "({FUNCEXPR :funcid " + std::string(builtin) + " :funcresulttype " + std::to_string(arg.type) +
+        " :funcretset false :funcvariadic false :funcformat 0 :funccollid 0 :inputcollid 100 :args (" +
+        args + ") :location -1})";
+}
 
 std::vector<std::string> primaryKeyColumns(const TableSchema& table) {
     std::vector<std::string> result;
@@ -1036,6 +1069,8 @@ RegisteredIndexLayout readIndexLayout(const StorageEngine& engine, const std::st
             [&](const auto& entry) { return entry.name == named->key; });
         if (definition == definitions.end()) throw DbError("XX001", "B-tree definition is missing");
         result.expression = definition->isExpression;
+        if (result.expression)
+            result.truncation = timestamp_truncation::IndexExpression::read(definition->name);
         result.keys.push_back(definition->name);
         result.includes = definition->includeCols;
         result.unique = definition->isUnique;
@@ -1072,6 +1107,9 @@ RegisteredIndexLayout readIndexLayout(const StorageEngine& engine, const std::st
                 throw DbError("XX001", "index column is missing from its owning table");
     };
     if (!result.expression) validateColumns(result.keys);
+    if (result.truncation && std::none_of(table->cols.begin(), table->cols.end(),
+            [&](const auto& column) { return result.truncation->matches(column); }))
+        throw DbError("XX001", "date_trunc index input column has changed");
     if (!allowMissingIncludes) validateColumns(result.includes);
     return result;
 }
@@ -1103,7 +1141,7 @@ std::vector<PgAttributeRow> explicitIndexAttributes(const CatalogManager& catalo
     const CatalogManager::RegisteredIndex& index, const RegisteredIndexLayout& layout,
     bool legacy = false) {
     std::vector<PgAttributeRow> attributes;
-    if (layout.partitioned || layout.expression) return attributes;
+    if (layout.partitioned || (layout.expression && !layout.truncation)) return attributes;
     attributes.reserve(layout.keys.size() + layout.includes.size());
     std::set<std::string> names;
     const auto append = [&](const std::vector<std::string>& columns, bool included) {
@@ -1136,7 +1174,17 @@ std::vector<PgAttributeRow> explicitIndexAttributes(const CatalogManager& catalo
         }
         return true;
     };
-    append(layout.keys, false);
+    if (layout.truncation) {
+        const auto source = catalog.getAttribute(index.table.oid, layout.truncation->column);
+        if (!source || source->attnum <= 0 || source->attisdropped)
+            throw DbError("XX001", "date_trunc index input column is missing");
+        auto field = makeIndexAttribute(*source, "date_trunc", index.index.oid, 1, false);
+        field.atttypmod = -1;
+        names.insert(field.attname);
+        attributes.push_back(std::move(field));
+    } else {
+        append(layout.keys, false);
+    }
     if (!append(layout.includes, true)) attributes.clear();
     return attributes;
 }
@@ -1154,12 +1202,28 @@ void initializeExplicitIndexAttributes(const StorageEngine& engine, const std::s
 }
 
 bool usesIndexColumn(const RegisteredIndexLayout& layout, const std::string& column) {
-    if (layout.expression || layout.partitioned) return false;
+    if (layout.partitioned || (layout.expression && !layout.truncation)) return false;
+    if (layout.truncation && layout.truncation->column == column) return true;
     if (std::find(layout.keys.begin(), layout.keys.end(), column) != layout.keys.end() ||
         std::find(layout.includes.begin(), layout.includes.end(), column) != layout.includes.end()) return true;
     const auto referenced = ExprHelper::referencesColumn(layout.predicate, column);
     if (!referenced) throw DbError("XX001", "cannot read index condition dependencies");
     return *referenced;
+}
+
+void addTruncationIndexDependency(CatalogManager& catalog, const RegisteredIndexLayout& layout,
+                                   Oid index, Oid owner) {
+    if (!layout.truncation) return;
+    const auto column = catalog.getAttribute(owner, layout.truncation->column);
+    if (!column || column->attnum <= 0 || column->attisdropped)
+        throw DbError("XX001", "date_trunc index dependency is missing");
+    PgDependRow edge;
+    edge.classid = edge.refclassid = PgClassOid_Class;
+    edge.objid = index;
+    edge.refobjid = owner;
+    edge.refobjsubid = column->attnum;
+    edge.deptype = 'a';
+    catalog.addDepend(edge);
 }
 } // namespace
 
@@ -1172,6 +1236,7 @@ void index_catalog::registerExplicitAttributes(const StorageEngine& engine, cons
     const auto attributes = explicitIndexAttributes(catalog, *index, layout);
     if (!attributes.empty() && !catalog.replaceAttributes(oid, attributes))
         throw DbError("XX001", "could not register index columns");
+    addTruncationIndexDependency(catalog, layout, oid, index->table.oid);
 }
 
 void index_catalog::rebuildExplicitColumnIndexes(const StorageEngine& engine, const std::string& database,
@@ -1191,6 +1256,7 @@ void index_catalog::rebuildExplicitColumnIndexes(const StorageEngine& engine, co
         edge.refobjid = owner;
         edge.deptype = 'a';
         catalog.addDepend(edge);
+        addTruncationIndexDependency(catalog, layout, oid, owner);
         for (auto& field : attributes) field.attrelid = oid;
         if (!catalog.replaceAttributes(oid, attributes)) throw DbError("XX001", "could not register rebuilt index columns");
     }
@@ -1337,15 +1403,26 @@ std::optional<std::string> CatalogService::indexDefinition(const std::string& da
         throw DbError("0A000", "index definitions require an ordinary table");
     const auto layout = readIndexLayout(engine_, database, *index);
     if (layout.partitioned) throw DbError("0A000", "partitioned index definitions are not supported");
-    if (layout.expression) throw DbError("0A000", "expression index definitions are not supported");
+    if (layout.expression && !layout.truncation)
+        throw DbError("0A000", "expression index definition is not supported");
     if (layout.method != "btree" && layout.method != "hash")
         throw DbError("0A000", "index definition for this access method is not supported");
     const auto& keys = layout.keys;
     const auto& includes = layout.includes;
+    std::string expression;
+    if (layout.truncation) {
+        const auto path = effectiveRelationSearchPath(session);
+        const auto temporary = activeTemporarySchema(session);
+        const auto first = std::find_if(path.begin(), path.end(), [&](const auto& schema) {
+            return schema != temporary && schema.rfind("pg_temp_", 0) != 0;
+        });
+        expression = truncationIndexSql(*layout.truncation, first != path.end() && *first != "pg_catalog");
+    }
 
     if (column != 0) {
         if (column < 0 || static_cast<size_t>(column) > keys.size() + includes.size()) return std::string{};
         const size_t ordinal = static_cast<size_t>(column - 1);
+        if (!ordinal && layout.truncation) return expression;
         return SQLParser::quoteIdentifier(ordinal < keys.size() ? keys[ordinal] : includes[ordinal - keys.size()]);
     }
     std::string sql = layout.unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ";
@@ -1358,7 +1435,8 @@ std::optional<std::string> CatalogService::indexDefinition(const std::string& da
             sql += SQLParser::quoteIdentifier(names[i]);
         }
     };
-    append(keys);
+    if (layout.truncation) sql += expression;
+    else append(keys);
     if (layout.descending) sql += " DESC";
     sql += ')';
     if (!includes.empty()) {
@@ -1375,7 +1453,7 @@ std::optional<std::string> CatalogService::indexDefinition(const std::string& da
 }
 
 std::vector<std::vector<ExprValue>> CatalogService::indexRows(const std::string& database,
-    std::optional<Oid> owner, std::optional<Oid> index, bool includePredicate) const {
+    std::optional<Oid> owner, std::optional<Oid> index, bool includeExpressions) const {
     const auto ownership = engine_.catalogReadOwnership(database);
     const auto catalog = readCatalog(database, ownership.mayReadCurrentFiles);
     if (!catalog.manager && catalog.path.empty()) return {};
@@ -1395,13 +1473,15 @@ std::vector<std::vector<ExprValue>> CatalogService::indexRows(const std::string&
             const auto found = params.find(key);
             return found != params.end() && found->second == entry.index.relname;
         };
-        std::string predicate;
-        if (includePredicate && !layout.predicate.empty()) {
+        std::string predicate, expression;
+        if (includeExpressions && (!layout.predicate.empty() || layout.truncation)) {
             const auto [position, first] = attributes.try_emplace(entry.table.oid);
             if (first) position->second = relationAttributes(catalog, entry.table.oid);
-            predicate = index_predicate::compile(layout.predicate, position->second);
+            if (!layout.predicate.empty()) predicate = index_predicate::compile(layout.predicate, position->second);
+            if (layout.truncation) expression = truncationIndexNode(*layout.truncation, position->second);
         }
         const bool predicateIsNull = predicate.empty();
+        const bool expressionIsNull = expression.empty();
         // Explicit indexes are registered only after the build completes.
         // Their catalog identity is removed when the DDL drops the index.
         rows.push_back({ExprValue("oid", std::to_string(entry.index.oid)), ExprValue("oid", std::to_string(entry.table.oid)),
@@ -1409,6 +1489,7 @@ std::vector<std::vector<ExprValue>> CatalogService::indexRows(const std::string&
             ExprValue("smallint", std::to_string(layout.keys.size())), flag(layout.unique), flag(false),
             flag(entry.primary), flag(false), flag(true), flag(namesIndex("cluster_on")), flag(true), flag(false), flag(true),
             flag(true), flag(entry.table.relreplident == 'i' && namesIndex("replica_identity_index")),
+            ExprValue("pg_node_tree", std::move(expression), expressionIsNull),
             ExprValue("pg_node_tree", std::move(predicate), predicateIsNull)});
     }
     return rows;

@@ -9605,11 +9605,17 @@ StmtPtr SQLParser::parseCreateIndex(const std::vector<std::string>& tokens, size
                 }
                 elem.expr = std::make_unique<LiteralExpr>();
                 static_cast<LiteralExpr*>(elem.expr.get())->value = exprStr;
-            } else if (pos + 1 < tokens.size() && tokens[pos + 1] == "(") {
+            } else if ((pos + 1 < tokens.size() && tokens[pos + 1] == "(") ||
+                       (pos + 3 < tokens.size() && tokens[pos + 1] == "." && tokens[pos + 3] == "(")) {
                 // PostgreSQL permits a function call without an extra pair
                 // of expression parentheses. Preserve the same source role
                 // as the parenthesized form; this does not evaluate the call.
-                std::string source = tokens[pos++] + "(";
+                std::string source = tokens[pos++];
+                if (tokens[pos] == ".") {
+                    source += '.' + tokens[pos + 1];
+                    pos += 2;
+                }
+                source += '(';
                 const auto inner = collectParenthesized(tokens, pos);
                 for (const auto& token : inner) {
                     if (source.back() != '(') source += ' ';

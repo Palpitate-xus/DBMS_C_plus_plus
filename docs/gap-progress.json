@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Index date_trunc results in a fixed time zone",
+      "gap_ids": ["IDX-10", "IDX-03", "OPT-04", "CAT-03"],
+      "status": "partial",
+      "evidence": ["src/commands/DdlExecutor.cpp", "src/expression/TimestampTruncationIndex.h", "src/commands/TableManage.cpp", "src/executor/ExecutionPlan.cpp", "src/catalog/CatalogService.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/date_trunc_expression_index_protocol_e2e_test.py", "tests/pg_index_predicate_protocol_e2e_test.py", "tests/date_trunc_index_range_protocol_e2e_test.py"],
+      "verification": [
+        "Build and maintain typed B-tree keys for date_trunc on a timestamp column, with a fixed zone when the column stores timestamptz. Reject the session-zone form with SQLSTATE 42P17.",
+        "Pass 91 local protocol and plan checks and 65 PostgreSQL 18.6 checks. Verify copy, writes with concurrent readers, savepoint rollback, forced recovery, REINDEX, column rename and drop, and the index definition and typed catalog entry. Of 27 related test entries, 26 pass and the cast fixture reports the same 51 differences in both builds.",
+        "Both selective tests read one candidate instead of 768. For the same new build with and without the indexes, medians fall from 500.43 to 29.41 ms and from 987.43 to 46.03 ms. Maintaining both indexes adds about 12 to 16 percent to the three measured write medians.",
+        "Keep general expression keys, unique and concurrent builds, and partial-index implication open."
+      ]
+    },
+    {
       "issue": "2026-12-11 Search single-column DATE indexes using calendar days",
       "gap_ids": ["TYPE-06", "IDX-03", "OPT-04"],
       "status": "partial",
@@ -16629,7 +16642,7 @@
     {"id":"IDX-07","status":"unverified","evidence":[]},
     {"id":"IDX-08","status":"unverified","evidence":[]},
     {"id":"IDX-09","status":"unverified","evidence":[]},
-    {"id":"IDX-10","status":"unverified","evidence":[]},
+    {"id":"IDX-10","status":"partial","evidence":["src/commands/DdlExecutor.cpp","src/commands/TableManage.cpp","src/catalog/CatalogService.cpp","docs/test-report.md"],"tests":["tests/date_trunc_expression_index_protocol_e2e_test.py","tests/pg_index_predicate_protocol_e2e_test.py"]},
     {"id":"IDX-11","status":"unverified","evidence":[]},
     {"id":"IDX-12","status":"unverified","evidence":[]},
     {"id":"IDX-13","status":"unverified","evidence":[]},

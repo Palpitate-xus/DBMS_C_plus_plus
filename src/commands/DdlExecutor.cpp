@@ -20,6 +20,7 @@
 #include "commands/ColumnDefaultBinding.h"
 #include "common/QueryHostProvider.h"
 #include "expression/QueryFunctionType.h"
+#include "expression/TimestampTruncationIndex.h"
 #include "expression/function_namespace.h"
 #include "commands/SequenceStorageName.h"
 #include "commands/IdentitySequenceOptions.h"
@@ -4150,6 +4151,12 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                                             s.compatibilityMode)) {
                         std::cout << "Invalid column type: " << error << std::endl;
                         return true;
+                    }
+                    for (const auto& index : g_engine.getIndexMetadata(s.currentDB, tableName)) {
+                        const auto expression = index.isExpression
+                            ? timestamp_truncation::IndexExpression::read(index.name) : std::nullopt;
+                        if (expression && expression->column == sub.name && !expression->matches(column))
+                            throw DbError("0A000", "cannot change the timestamp type used by a date_trunc index");
                     }
                     int32_t varcharModifier = -1;
                     if (declaredColumnTypeMod(cd, varcharModifier)) {
@@ -9785,6 +9792,80 @@ bool DdlExecutor::executeDropTable(const DropStmt* stmt, Session& s) {
 // CREATE INDEX
 // ----------------------------------------------------------------------------
 
+static std::optional<timestamp_truncation::IndexExpression> bindTimestampTruncationIndex(
+    const std::string& source, const TableSchema& table,
+    const std::string& database, const std::string& indexName) {
+    const auto expression = GeneratedColumnProgram::parseDefinition(source);
+    const auto* call = dynamic_cast<const FunctionCallExpr*>(expression.get());
+    CatalogManager::QualifiedName name;
+    if (!call || !CatalogManager::parseQualifiedName(call->funcName, name, true) ||
+        name.name != "date_trunc") return {};
+    const auto unsupported = [] {
+        return DbError("0A000", "date_trunc index requires literal settings and a timestamp column");
+    };
+    if ((call->args.size() != 2 && call->args.size() != 3) || !call->namedArgs.empty() ||
+        call->filter || call->distinct || call->hasOver || !call->orderBy.empty() ||
+        !call->aggregateOrderKeys.empty())
+        throw unsupported();
+    auto* ref = dynamic_cast<ColumnRefExpr*>(call->args[1].get());
+    if (!ref || ref->isWildcard) throw unsupported();
+    const auto relation = CatalogService::logicalName(table.tablename);
+    if ((!ref->table.empty() && ref->table != relation.name) ||
+        (!ref->schema.empty() && ref->schema != (relation.schema.empty() ? "public" : relation.schema)))
+        throw DbError("42P01", "missing FROM-clause entry for table \"" + ref->table + "\"");
+    const auto column = std::find_if(table.cols.begin(), table.cols.end(),
+        [&](const auto& field) { return field.dataName == ref->column; });
+    if (column == table.cols.end()) throw DbError("42703", "column \"" + ref->column + "\" does not exist");
+    if (column->generatedKind == 'v')
+        throw DbError("0A000", "indexes on virtual generated columns are not supported");
+    auto type = ExprHelper::canonicalResultTypeName(column->dataType);
+    if (column->isArray) type += "[]";
+    if (!column->domainName.empty()) type = column->domainName;
+    ref->binding = QueryColumnBinding{0, 0, static_cast<size_t>(column - table.cols.begin()), type};
+    ExprEvaluator resolver;
+    resolver.setCurrentDB(database);
+    const auto identity = resolver.scalarFunctionIdentity(call, &g_engine);
+    if (resolver.scalarFunctionVolatility(call, &g_engine) != 'i' ||
+        (call->args.size() == 3 && timestampCastUsesSessionSettings(type, "timestamptz")))
+        throw DbError("42P17", "functions in index expression must be marked IMMUTABLE");
+    if (identity.rfind("builtin", 0) != 0) throw unsupported();
+    const auto text = [&](const Expr* input) {
+        std::string type;
+        if (const auto* cast = dynamic_cast<const CastExpr*>(input)) {
+            if (!cast->typeMods.empty()) throw unsupported();
+            type = cast->typeName;
+            input = cast->operand.get();
+        } else if (const auto* cast = dynamic_cast<const BinaryOpExpr*>(input); cast && cast->op == "::") {
+            const auto* target = dynamic_cast<const LiteralExpr*>(cast->right.get());
+            if (!target) throw unsupported();
+            type = target->value;
+            input = cast->left.get();
+        }
+        if (!type.empty() && ((type != "text" && type != "pg_catalog.text") ||
+                             generatedTypeIsUserDefined(database, type) != false))
+            throw unsupported();
+        const auto* literal = dynamic_cast<const LiteralExpr*>(input);
+        if (!literal || literal->arraySubquery || literal->value.size() < 2 ||
+            literal->value.front() != '\'' || literal->value.back() != '\'' ||
+            (!literal->typeName.empty() && literal->typeName != "text" && literal->typeName != "unknown"))
+            throw unsupported();
+        return resolver.eval(input, RowContext{}).value;
+    };
+    using namespace timestamp_truncation;
+    IndexExpression result{text(call->args[0].get()), column->dataName, {}, indexName};
+    if (call->args.size() == 3) result.zone = text(call->args[2].get());
+    if (!result.matches(*column)) throw unsupported();
+    const auto field = normalizeField(result.field);
+    const auto unit = findUnit(field);
+    if (!unit || *unit == Unit::Unsupported) {
+        const std::string display = result.zone ? "timestamp with time zone" : "timestamp without time zone";
+        throw DbError(unit ? "0A000" : "22023", "unit \"" + field +
+            (unit ? "\" not supported for type " : "\" not recognized for type ") + display);
+    }
+    if (result.zone) zoneOffsetSeconds(&*result.zone, 0, false);
+    return result;
+}
+
 bool DdlExecutor::executeCreateIndex(const CreateIndexStmt* stmt, Session& s) {
     if (!stmt) return rejectMalformedDdlAst();
     if (!stmt->compatibilityShortcut.empty() &&
@@ -9955,20 +10036,34 @@ bool DdlExecutor::executeCreateIndex(const CreateIndexStmt* stmt, Session& s) {
     std::vector<std::string> includeCols = stmt->includeCols;
 
     std::string indexExpression;
+    std::string am = toLower(stmt->accessMethod);
     if (stmt->columns.size() == 1 && stmt->columns.front().expr) {
         const auto* stored = dynamic_cast<const LiteralExpr*>(stmt->columns.front().expr.get());
-        // The index parser's parenthesized form stores source text, rather
-        // than a SQL string datum. Pass that text to the existing limited
-        // UPPER/LOWER builder and use its exact key for catalog/drop identity.
+        // The parser preserves the expression's SQL text for binding.
         indexExpression = stored ? stored->value : stmt->columns.front().expr->toString();
         const auto left = indexExpression.find('(');
         const auto right = indexExpression.rfind(')');
         if (left != std::string::npos && right != std::string::npos && right > left + 1 &&
             generatedVirtualName(generatedIndexTarget, trim(indexExpression.substr(left + 1, right - left - 1))))
             throw DbError("0A000", "indexes on virtual generated columns are not supported");
+        if (auto expression = bindTimestampTruncationIndex(
+                indexExpression, generatedIndexTarget, s.currentDB, idxName)) {
+            const auto ownerName = CatalogService::logicalName(tname);
+            const auto owner = g_engine.catalogService().get(s.currentDB).resolveRelationSnapshot(
+                ownerName.name, {ownerName.schema.empty() ? "public" : ownerName.schema});
+            if ((!am.empty() && am != "btree") || stmt->unique || stmt->concurrently ||
+                stmt->nullsNotDistinct || indexingSessionTemp ||
+                generatedIndexTarget.partitionType != TableSchema::PartitionType::None ||
+                (owner && owner->relispartition))
+                throw DbError("0A000", "date_trunc index requires an ordinary non-unique B-tree build");
+            const auto definitions = g_engine.getIndexMetadata(s.currentDB, tname);
+            for (size_t suffix = 1; std::any_of(definitions.begin(), definitions.end(), [&](const auto& entry) {
+                return entry.name == expression->key();
+            }); ++suffix) expression->indexName = idxName + '-' + std::to_string(suffix);
+            indexExpression = expression->key();
+        }
     }
     DBStatus res;
-    std::string am = toLower(stmt->accessMethod);
     if (!stmt->options.empty() && !am.empty() && am != "brin")
         throw DbError("0A000", "storage parameters for this index access method are not implemented");
     if (!stmt->options.empty() && am.empty())
