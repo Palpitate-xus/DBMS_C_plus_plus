@@ -10930,15 +10930,22 @@ bool scanPinnedHeapPages(LockManager& locks, PageAllocator& allocator,
 template<class VisitRow>
 bool visitVisibleIndexedHeapTuple(LockManager& locks, PageAllocator& allocator,
         const std::string& database, const TableSchema& table, const StorageEngine::ReadView& view,
-        int64_t rid, const VisitRow& visit) {
+        int64_t rid, const VisitRow& visit, bool* readFailed = nullptr) {
+    if (readFailed) *readFailed = false;
     uint32_t pageId = 0;
     uint16_t slot = 0;
     StorageEngine::decodeRid(rid, pageId, slot);
     if (!pageId || StorageEngine::encodeRid(pageId, slot) != rid) return false;
     HeapPageGuard pin{locks, allocator, database, table.tablename, pageId};
-    if (!pin.acquireShared()) return false;
+    if (!pin.acquireShared()) {
+        if (readFailed) *readFailed = true;
+        return false;
+    }
     char* buffer = allocator.fetchPage(pageId);
-    if (!buffer) return false;
+    if (!buffer) {
+        if (readFailed) *readFailed = true;
+        return false;
+    }
     pin.pinned = true;
     PageWrapper page(buffer, allocator.pageSize(), table.formatVersion);
     const char* data = nullptr;
@@ -38139,10 +38146,16 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
     const auto [lower, upper] = storedBtreeDiskBounds(range);
     constexpr size_t maxNodes = 64;
     using Result = BPTree::LeafEntriesResult;
-    struct RestoreBinding {
-        StorageEngine::NullRowBindingState previous = StorageEngine::captureNullRowBinding();
-        ~RestoreBinding() { StorageEngine::restoreNullRowBinding(std::move(previous)); }
-    } restore;
+    StorageEngine::ReadView autocommitView;
+    const auto* view = engine.getCurrentReadView();
+    if (!view) {
+        // The fence admits a current snapshot without another transaction
+        // owning this database. The final fence check still precedes output.
+        autocommitView.lowLimitId = autocommitView.upLimitId = *fence + 1;
+        view = &autocommitView;
+    }
+    if (view->lowLimitId != *fence + 1) return {};
+    PageAllocator* allocator = nullptr;
     std::unordered_set<int64_t> seen;
     const auto readCandidate = [&](const BPTree::LeafEntry& entry) -> std::optional<StoredBtreePage::Row> {
         checkForQueryInterrupt();
@@ -38150,15 +38163,24 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
         StoredBtreePage::Row row{entry.value, {}, {}};
         bool failed = false;
         ++result.heapRowsFetched;
-        if (!engine.readIndexedRowByRid(database, schema.tablename, row.rid, row.data, schema, nullptr, &failed)) {
+        if (!allocator) {
+            allocator = engine.getPageAllocator(database, schema.tablename);
+            if (!allocator) throw DbError("XX001", "indexed heap fetch failed");
+            if (view == &autocommitView) autocommitView.commitLog = engine.getCommitLog(database);
+        }
+        if (!view->commitLog) return {};
+        // Capture the payload and SQL NULLs from the very same pinned tuple.
+        // Copy everything needed before releasing the page and decoding keys.
+        if (!visitVisibleIndexedHeapTuple(engine.getLockManager(), *allocator, database, schema, *view,
+                row.rid, [&](uint32_t, uint16_t, const char* payload, size_t length) {
+                    if (engine.captureCurrentScanNullBitmap(schema, payload, length, row.nulls))
+                        row.data.assign(payload, length);
+                }, &failed) || row.nulls.size() != schema.len()) {
             if (failed) throw DbError("XX001", "indexed heap fetch failed");
             return {};
         }
-        StorageEngine::bindNullRow(&engine, database, schema.tablename, row.rid, schema.len());
-        row.nulls.resize(schema.len());
-        for (size_t i = 0; i < schema.len(); ++i)
-            row.nulls[i] = detail::storedRowColumnIsNull(engine, database, schema.tablename, schema, row.rid, i);
         if (row.nulls[ordinal]) return {};
+        detail::ScopedStoredRowNullBitmap nulls(schema, row.nulls);
         const auto value = engine.extractColumnValue(row.data, schema, ordinal, database, true);
         if (!range.matches(value)) return {};
         const auto physical = BPTree::normalizeKeyForComparison(primary
@@ -38193,6 +38215,7 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
         return indexBytes + result.rows.capacity() * rowSize <= byteBudget - rowBytes;
     };
     const auto finish = [&]() -> std::optional<StoredBtreePage> {
+        if (allocator && !allocator->bufferPool()->refersToCurrentFiles()) return {};
         if (engine.indexReadSnapshotFence(database) != fence) return {};
         result.retainedTupleBytes = rowBytes;
         recordTableScan(database, schema.tablename, result.heapRowsFetched, true, false);

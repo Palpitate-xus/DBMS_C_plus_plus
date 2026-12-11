@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>日志字段多，翻页少做重复检查 · 2026-12-11</summary>
+
+读取一条日志时，顺便记下哪些字段没填，不用为每一列再去查一次。没填的值仍然和 0、空文字分开。
+
+[测试结果](docs/test-report.md#ordered-page-null-bitmap-20261211) · [耗时对照](docs/performance-report-2026-10-30.md#ordered-page-null-bitmap-cost-20261211)
+
+</details>
+
+<details>
 <summary>查日志列表，不必读大段正文 · 2026-12-11</summary>
 
 按时间查最新几条日志时，如果只看编号和时间，数据库可以跳过长正文。点开某条日志时，再查正文就行。
@@ -15,15 +24,6 @@
 查最新几条日志时，数据库会跳过其他设备的记录，继续找够这一页。不匹配的日志不会占掉名额。
 
 [用法示例](docs/MANUAL.md#filtered-event-pages) · [测试结果](docs/test-report.md#filtered-btree-page-20261211) · [耗时对照](docs/performance-report-2026-10-30.md#filtered-btree-page-cost-20261211)
-
-</details>
-
-<details>
-<summary>从上一页的最后一条接着查 · 2026-12-11</summary>
-
-记住上一页最后一条的时间和编号，就能继续往后查。时间相同的日志也不会漏掉。
-
-[用法示例](docs/MANUAL.md#seek-page-after-cursor) · [测试结果](docs/test-report.md#row-cursor-page-20261211) · [耗时对照](docs/performance-report-2026-10-30.md#row-cursor-page-cost-20261211)
 
 </details>
 

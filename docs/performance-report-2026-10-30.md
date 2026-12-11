@@ -4,6 +4,31 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="ordered-page-null-bitmap-cost-20261211"></a>
+## 2026-12-11 · 多列日志翻页时减少重复检查
+
+PostgreSQL 把空值标记放在表行头部，SQLite 用行头的字段类型编号标记空值，DuckDB 则按一批列值维护空值标记。本轮仍用本库已有的行头标记，只让字段内容和标记在同一次读取中取得，不改变磁盘格式。[PostgreSQL 表行布局](https://www.postgresql.org/docs/18/storage-page-layout.html#STORAGE-TUPLE-LAYOUT) · [SQLite 记录格式](https://www.sqlite.org/fileformat.html#record_format) · [DuckDB 列值与空值标记](https://duckdb.org/docs/current/clients/c/vector#duckdb_vector_get_validity)
+
+测试表各存 256 行，包含 `id int NOT NULL`、`t timestamp NOT NULL` 和 `p0` 到 `p23` 共 24 个整数列。两张表用 `id=(53*j)%256` 打乱写入，每批 64 行。时刻为 `2025-01-01 00:00:00` 加 `floor(id/2)` 微秒，`pj` 的值为 `id*100+j`。在允许空值的表中，`(id+j)%4=0` 时改为 `NULL`。两表都只在 `t` 上建立单列索引。旧版基于 `4790e69a`，两版用相同 GCC 13.3、C++17 和 `-O0` 构建，客户端和服务固定在同一 CPU。各查询预热两次，反转执行顺序交替测十一轮，并核对每次返回的所有字段、类型、顺序和命令标签。
+
+```sql
+SELECT id,p5,p6,p13,p14,p21 FROM wide_cost ORDER BY t DESC,id DESC LIMIT 6;
+SELECT id,p5,p6,p13,p14,p21 FROM wide_cost WHERE p5 IS NULL ORDER BY t DESC,id DESC LIMIT 1;
+SELECT id,p5,p6,p13,p14,p21 FROM solid_cost ORDER BY t DESC,id DESC LIMIT 6;
+```
+
+初次试验中，旧版取 16 条时已经回退到全表扫描。本轮用更小的页长，使对照查询在两版上走同一条索引路径，单独观察重复检查的成本。
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 | 两版都核对的表行 |
+| --- | ---: | ---: | ---: |
+| 取 6 条，表有 24 个可空列 | 42.11 ms | 39.21 ms | 7 |
+| 筛选空值后取 1 条 | 38.66 ms | 34.83 ms | 6 |
+| 取 6 条，列均不可空 | 36.37 ms | 37.53 ms | 7 |
+
+两组可空列查询的中位耗时下降约 7% 和 10%，不可空列的对照上升约 3%。各组旧版和新版的耗时范围都有重叠。这组实验能明确证明文件身份检查减少，但不能据此承诺所有分页查询都变快。
+
+独立的原生用例使用索引核对六行，并实际执行每次文件身份检查。允许空值的 25 列表从 151 次降到 3 次。所有列都不允许空值的对照表从 7 次降到 3 次。这些是文件身份检查次数，不是磁盘读取次数。[原生用例](../tests/ordered_page_null_bitmap_cost_test.cpp)
+
 <a id="ordered-page-projection-cost-20261211"></a>
 ## 2026-12-11 · 取一页日志时省下读取大正文的成本
 

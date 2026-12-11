@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Capture ordered-page values and NULLs from the same visible heap tuple",
+      "gap_ids": ["STO-04", "IDX-03"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/ordered_page_null_bitmap_protocol_e2e_test.py", "tests/ordered_page_null_bitmap_cost_test.cpp"],
+      "verification": [
+        "Use the existing heap page guard and visibility check to capture matching row bytes and NULL bits, then confirm file identity and the snapshot fence before emission.",
+        "Pass 31 local protocol checks and match 16 comparable PostgreSQL 18.6 results. Keep an older snapshot readable across a concurrent update and recover the last committed values after forced restart.",
+        "An actual six-row native page against 24 nullable fields reduces file validations from 151 to 3. If the heap is moved after the last accepted row, the new page is discarded. No file format change or index-only scan."
+      ]
+    },
+    {
       "issue": "2026-12-11 Read only needed external values in ordered index pages",
       "gap_ids": ["STO-06", "OPT-01", "IDX-03"],
       "status": "partial",

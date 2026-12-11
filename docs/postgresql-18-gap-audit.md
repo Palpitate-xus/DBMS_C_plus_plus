@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 小页读取复用可见表行的空值标记
+
+时间与 OID 索引先定位候选行，再在一次持页读取中复制已经核对可见性的字段内容及空值标记。不改变索引完整性、事务可见性、磁盘页布局或不能使用索引时的回退。`IDX-03` 和 `STO-04` 仍为部分实现，这不是 PostgreSQL 的可见性图或通用只读索引扫描。[验证](test-report.md#ordered-page-null-bitmap-20261211) · [耗时](performance-report-2026-10-30.md#ordered-page-null-bitmap-cost-20261211)
+
 ## 2026-12-11 · 小页查询跳过不用的长字段
 
 时间、带时区的时刻及 OID 索引小页可按查询引用列读取单独存储的长字段，仍核对表行可见性和首排序键，不是只读索引，也不改变长字段的文件格式。查询计划（`OPT-01`）及长字段存储（`STO-06`）仍为部分实现。普通范围扫描、全表扫描和 PostgreSQL 对长字段按片段读取的能力不在本轮范围内。[验证](test-report.md#ordered-page-projection-20261211) · [耗时](performance-report-2026-10-30.md#ordered-page-projection-cost-20261211)
