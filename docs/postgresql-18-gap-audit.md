@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 普通表权限按单一授权角色裁剪
+
+受测 `GRANT` 和 `REVOKE` 按表选择一个最合适的授权角色，允许部分权限并返回正确的表级警告。复用一次权限扫描和角色关系读取。`SEC-06`、`PROTO-08` 仍为部分实现。尚未覆盖撤销的逐列警告、完整的成员选项和多个独立授权来源。[验证](test-report.md#table-grant-authority-20261211) · [耗时](performance-report-2026-10-30.md#table-grant-authority-cost-20261211)
+
 ## 2026-12-11 · 普通表级权限列表
 
 显式表级读写权限可以同时指定多张表和多个角色。受测的回滚、保存点、级联和重启使用现有元数据恢复流程，合并写入没有改变原有权限文件格式。`SEC-06` 仍为部分实现。其他对象种类、混合列级授权、多个独立授权来源以及更细的锁仍有差距。[验证](test-report.md#table-privilege-lists-20261211) · [耗时](performance-report-2026-10-30.md#table-privilege-lists-cost-20261211)

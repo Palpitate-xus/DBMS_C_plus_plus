@@ -2101,6 +2101,32 @@ std::vector<PgAuthMembersRow> CatalogManager::findAuthMemberships(Oid member) co
     return result;
 }
 
+std::vector<std::string> CatalogManager::inheritedPrivilegeRoleNames(const std::string& actor) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto named = authIdByName_.find(actor);
+    const auto* entry = named == authIdByName_.end() ? nullptr : findAuthIdUnlocked(named->second);
+    if (!entry || !entry->rolinherit) return {actor};
+    std::unordered_map<Oid, std::vector<Oid>> memberships;
+    for (const auto& edge : authMembers_) memberships[edge.member].push_back(edge.roleid);
+    std::unordered_set<Oid> seen{entry->oid};
+    std::vector<Oid> pending{entry->oid};
+    std::vector<std::string> result{actor};
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const auto found = memberships.find(pending[i]);
+        if (found == memberships.end()) continue;
+        auto& roles = found->second;
+        std::sort(roles.begin(), roles.end());
+        for (const auto role : roles) {
+            if (!seen.insert(role).second) continue;
+            if (const auto* inherited = findAuthIdUnlocked(role)) {
+                pending.push_back(role);
+                result.push_back(inherited->rolname);
+            }
+        }
+    }
+    return result;
+}
+
 bool CatalogManager::removeAuthMember(Oid roleid, Oid member) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = std::remove_if(authMembers_.begin(), authMembers_.end(),

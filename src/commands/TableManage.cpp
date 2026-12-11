@@ -60,6 +60,7 @@
 #include "common/NotificationManager.h"
 #include "common/QueryHostProvider.h"
 #include "process/OutputCapture.h"
+#include "process/StatementNotice.h"
 #include "process/AdvisoryLockManager.h"
 #include "common/sha256.h"
 #include "commands/BackupManifestCreationSha256.h"
@@ -71124,47 +71125,115 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
         }
     }
 
-    // Resolve all authority against the original image, not permissions
-    // that an earlier entry in this statement is about to install.
-    std::map<Key, std::string> requested;
+    // Resolve authority once from the original ACL and membership graph.
+    // PostgreSQL selects one grantor per relation, not one per privilege.
+    // A role with part of the requested mask must not borrow the remaining
+    // bits from other roles and record a provenance none of them holds.
+    constexpr unsigned allBits = 15;
+    const auto rightBit = [](std::string_view right) -> unsigned {
+        if (right == "select") return 1;
+        if (right == "insert") return 2;
+        if (right == "update") return 4;
+        if (right == "delete") return 8;
+        if (right == "all") return allBits;
+        return 0;
+    };
+    const auto bitCount = [](unsigned mask) {
+        unsigned count = 0;
+        for (; mask; mask &= mask - 1) ++count;
+        return count;
+    };
+    unsigned desired = 0;
+    std::vector<std::pair<std::string, unsigned>> rights;
+    for (const auto privilege : privileges) {
+        const auto name = privToStr(privilege);
+        const auto bit = rightBit(name);
+        if (!bit || bit == allBits) throw DbError("0A000", "unsupported ordinary table privilege");
+        desired |= bit;
+        rights.emplace_back(name, bit);
+    }
+    for (const auto& grantee : grantees)
+        if (isGrant && grantOption && grantee == "public")
+            throw DbError("0LP01", "grant options can only be granted to roles");
+
+    struct TableAuthority {
+        std::string owner;
+        bool anyAccess = false;
+        std::map<size_t, unsigned> options;
+    };
+    std::map<std::string, TableAuthority> authority;
     for (const auto& table : tables) {
-        const auto schema = getTableSchema(dbname, table);
-        const auto& owner = schema.owner;
-        const bool ownerAuthority = administrator || (!owner.empty() && aclGranteeMatches(owner, actor));
-        for (const auto privilege : privileges) {
-            if (privilege != TablePrivilege::Select && privilege != TablePrivilege::Insert &&
-                privilege != TablePrivilege::Update && privilege != TablePrivilege::Delete)
-                throw DbError("0A000", "unsupported ordinary table privilege");
-            const auto name = privToStr(privilege);
-            std::string grantor = ownerAuthority && !owner.empty() ? owner : actor;
-            if (!ownerAuthority) {
-                // A column-scoped grant option is not authority to grant
-                // access to the entire table. An inherited option records
-                // the granting role, not a grant with no provenance.
-                const auto canGrant = [&](const auto& entry) {
-                    const auto& [role, object, right] = entry.first;
-                    return object == table && (right == name || right == "all") &&
-                        entry.second.size() == 1 && entry.second.count(GRANT_OPTION_MARK) &&
-                        role != "public" && aclGranteeMatches(role, actor);
-                };
-                const auto direct = permissions.find({actor, table, name});
-                if (direct == permissions.end() || !canGrant(*direct)) {
-                    const auto role = std::find_if(permissions.begin(), permissions.end(), canGrant);
-                    if (role == permissions.end())
-                        throw DbError("42501", "permission denied for table " + table);
-                    grantor = std::get<0>(role->first);
-                }
-            }
-            if (!representable(grantor)) throw DbError("0A000", "the table privilege file cannot represent the grantor");
-            for (const auto& grantee : grantees) {
-                if (!isGrant && !owner.empty() && grantee == owner)
-                    throw DbError("0A000", "revoking a table owner's privileges is not supported");
-                if (isGrant && grantOption && grantee == "public")
-                    throw DbError("0LP01", "grant options can only be granted to roles");
-                requested.try_emplace({grantee, table, name}, grantor);
+        const auto [entry, inserted] = authority.try_emplace(table);
+        if (inserted) entry->second.owner = getTableSchema(dbname, table).owner;
+    }
+    std::vector<std::string> roles;
+    std::unordered_map<std::string, size_t> roleOrder;
+    bool globalAccess = false;
+    if (!administrator) {
+        roles = authCatalog().inheritedPrivilegeRoleNames(actor);
+        for (size_t i = 0; i < roles.size(); ++i) roleOrder.emplace(roles[i], i);
+        for (const auto& [key, scope] : permissions) {
+            const auto& [role, object, right] = key;
+            const auto target = authority.find(object);
+            if (target == authority.end() && object != "*") continue;
+            const auto rank = roleOrder.find(role);
+            if (rank == roleOrder.end() && role != "public") continue;
+            const auto bit = rightBit(right);
+            if (!bit) continue;
+            const bool tableOption = scope.size() == 1 && scope.count(GRANT_OPTION_MARK);
+            if (target == authority.end()) {
+                globalAccess = true; // database-wide grants do not confer object grant options here
+            } else if (scope.empty() || tableOption) {
+                target->second.anyAccess = true;
+                if (tableOption && rank != roleOrder.end() && role != "public")
+                    target->second.options[rank->second] |= bit & desired;
             }
         }
     }
+    std::vector<StatementNotice> warnings;
+    std::map<Key, std::string> requested;
+    std::set<std::string> inspected;
+    for (const auto& table : tables) {
+        if (!inspected.insert(table).second) continue;
+        auto& target = authority.at(table);
+        const auto& owner = target.owner;
+        std::string grantor = actor;
+        unsigned allowed = 0;
+        if (administrator || owner == actor) {
+            grantor = owner.empty() ? actor : owner;
+            allowed = desired;
+        } else {
+            if (const auto rank = roleOrder.find(owner); rank != roleOrder.end())
+                target.options[rank->second] = desired;
+            for (const auto& [rank, mask] : target.options) {
+                if (bitCount(mask) <= bitCount(allowed)) continue;
+                allowed = mask;
+                grantor = roles[rank];
+                if (allowed == desired) break;
+            }
+        }
+        const auto logical = CatalogService::logicalName(table).name;
+        if (!allowed && !target.anyAccess && !globalAccess)
+            throw DbError("42501", "permission denied for table " + logical);
+        if (allowed != desired) {
+            const std::string prefix = allowed ? "not all privileges " : "no privileges ";
+            warnings.push_back({"WARNING", isGrant ? "01007" : "01006", prefix +
+                (isGrant ? "were granted for \"" : "could be revoked for \"") + logical + '"'});
+        }
+        if (!allowed) continue;
+        if (!representable(grantor)) throw DbError("0A000", "the table privilege file cannot represent the grantor");
+        for (const auto& [right, bit] : rights) {
+            if (!(allowed & bit)) continue;
+            for (const auto& grantee : grantees) {
+                if (!isGrant && !owner.empty() && grantee == owner)
+                    throw DbError("0A000", "revoking a table owner's privileges is not supported");
+                requested.try_emplace({grantee, table, right}, grantor);
+            }
+        }
+    }
+    const auto emitWarnings = [&] {
+        for (auto& warning : warnings) emitStatementNotice(std::move(warning));
+    };
 
     bool changed = false;
     if (isGrant) {
@@ -71196,7 +71265,7 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
             if (found == permissions.end() || (grantOption && !found->second.count(GRANT_OPTION_MARK))) continue;
             const auto origins = parents.find(key);
             if (origins == parents.end()) {
-                if (!administrator && !tableOwnerMatches(*this, dbname, table, actor)) continue;
+                if (!administrator && grantor != authority.at(table).owner) continue;
             } else if (!origins->second.count(grantor)) continue;
             else if (origins->second.size() != 1)
                 throw DbError("0A000", "revoking a privilege with multiple grantors is not supported");
@@ -71230,7 +71299,10 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
         }
         changed = !roots.empty();
     }
-    if (!changed) return;
+    if (!changed) {
+        emitWarnings();
+        return;
+    }
 
     std::ostringstream aclBytes, chainBytes;
     for (const auto& [key, columns] : permissions) {
@@ -71259,6 +71331,7 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
         if (!undo()) (void)rollbackTransaction();
         throw DbError("58030", "could not publish table privileges");
     }
+    emitWarnings();
 }
 
 void StorageEngine::grant(const std::string& dbname, const std::string& tablename,

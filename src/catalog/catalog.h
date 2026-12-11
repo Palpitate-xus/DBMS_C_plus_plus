@@ -364,6 +364,9 @@ public:
     bool updateAuthMember(Oid oid, const PgAuthMembersRow& row);
     std::vector<PgAuthMembersRow> findAuthMembers(Oid roleid) const;
     std::vector<PgAuthMembersRow> findAuthMemberships(Oid member) const;
+    // Actor first, followed by inherited roles in breadth-first order. Read
+    // one generation of the role graph and return names, not credentials.
+    std::vector<std::string> inheritedPrivilegeRoleNames(const std::string& actor) const;
     bool removeAuthMember(Oid roleid, Oid member);
 
     // =====================================================================

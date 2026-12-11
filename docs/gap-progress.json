@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Select one table grantor and report partly available privileges",
+      "gap_ids": ["SEC-06", "PROTO-08"],
+      "status": "partial",
+      "evidence": ["src/catalog/catalog.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/table_grant_authority_protocol_e2e_test.py", "tests/table_privilege_list_protocol_e2e_test.py"],
+      "verification": [
+        "Select one eligible role per table from a breadth-first inherited-role snapshot. Apply only that role's mask and report 01007 or 01006. Retain 42501 when the actor lacks table access.",
+        "Verify stored provenance through actual delegated revocation, role changes, protocol notices and crash rollback. Per-column revoke warnings and multiple independent grantors remain separate."
+      ]
+    },
+    {
       "issue": "2026-12-11 Apply ordinary table privilege lists as one recoverable change",
       "gap_ids": ["SEC-06", "TXN-05"],
       "status": "partial",

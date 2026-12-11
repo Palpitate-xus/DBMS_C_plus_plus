@@ -3702,6 +3702,25 @@ REVOKE UPDATE ON TABLE order_review, shipment_review FROM order_reader, shift_re
 
 ---
 
+<a id="partly-available-table-privileges"></a>
+### 只有一部分权限可以转授时
+
+示例先允许值班角色把查看权限转授给别人。它试图同时授予查看和修改时，只有查看生效，客户端会收到警告 `01007`。
+
+```sql
+CREATE TABLE reviewed_order (id int);
+CREATE ROLE order_duty;
+CREATE ROLE order_viewer;
+GRANT SELECT ON reviewed_order TO order_duty WITH GRANT OPTION;
+SET ROLE order_duty;
+GRANT SELECT, UPDATE ON reviewed_order TO order_viewer;
+RESET ROLE;
+```
+
+每张表挑一个能处理最多请求权限的角色，不把不同角色的资格合起来。如果只持有普通访问权限，没有转授资格，命令不会改动权限，也会给出警告。如果完全没有表权限，返回 `42501`。撤销中的相应表级警告为 `01006`。本节不包括 PostgreSQL 额外逐列发出的撤销警告，也不改变角色继承方式或同一权限来自多个授权人的限制。[测试范围](test-report.md#table-grant-authority-20261211)
+
+---
+
 ## 12. 角色管理
 
 ```sql

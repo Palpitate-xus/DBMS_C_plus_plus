@@ -2,9 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 授权时使用实际可用的资格
+
+普通表的 `GRANT` 和 `REVOKE` 能按表选择一个授权角色，并对超出其资格的权限发出表级警告。以实际读写和定向撤销来核对选中的角色。尚不覆盖 PostgreSQL 隐式撤销列权限时额外发出的每列警告，角色成员选项和多个授权来源也仍有差距。[验证](test-report.md#table-grant-authority-20261211) · [耗时](performance-report-2026-10-30.md#table-grant-authority-cost-20261211)
+
 ## 2026-12-11 · 同一条命令可以更改多项表权限
 
-受测的普通 `GRANT` 和 `REVOKE` 可以处理多种表权限、多张表、多个角色、再授权及级联撤销。仍保留本库的文件存储和数据库级元数据锁。没有补齐 PostgreSQL 的全部对象权限、同一权限的多条授予路径或缺少部分再授权资格时的警告行为。[验证范围](test-report.md#table-privilege-lists-20261211) · [耗时对照](performance-report-2026-10-30.md#table-privilege-lists-cost-20261211)
+受测的普通 `GRANT` 和 `REVOKE` 可以处理多种表权限、多张表、多个角色、再授权及级联撤销。仍保留本库的文件存储和数据库级元数据锁。该轮尚未补齐 PostgreSQL 的全部对象权限和同一权限的多条授予路径。表级的部分授权警告见上方后续记录。[验证范围](test-report.md#table-privilege-lists-20261211) · [耗时对照](performance-report-2026-10-30.md#table-privilege-lists-cost-20261211)
 
 ## 2026-12-11 · 写入可以和查询一样先找清单候选
 
