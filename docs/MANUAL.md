@@ -1853,6 +1853,24 @@ TRUNCATE TABLE parent RESTART IDENTITY CASCADE;
 
 清空父表和子表前，数据库会检查保存的继承关系。如果同一条关系重复，或两个父表占用同一个父表编号，命令会返回 `XX001` 并保留数据。[恢复测试](test-report.md#truncate-inheritance-graph-recovery)
 
+<a id="grant-table-truncate-privilege"></a>
+#### 只授权清空指定表
+
+示例让值班角色清空导入暂存表，不授予查询或逐行删除权限。最后撤销授权。
+
+```sql
+CREATE TABLE import_staging (id int);
+INSERT INTO import_staging VALUES (1);
+CREATE ROLE import_cleaner;
+GRANT TRUNCATE ON TABLE import_staging TO import_cleaner;
+SET ROLE import_cleaner;
+TRUNCATE TABLE import_staging;
+RESET ROLE;
+REVOKE TRUNCATE ON TABLE import_staging FROM import_cleaner;
+```
+
+显式列出的表和由外键 `CASCADE` 加入的表都要有清空权限。自动包含的继承子表不另查它自己的权限。如果还要用 `RESTART IDENTITY` 重置编号，执行角色还要拥有相应序列。`TRUNCATE` 也可以作为新建表的默认权限授予角色。[测试范围](test-report.md#truncate-privilege-20261211)
+
 ### 清理表占用的空间
 
 `VACUUM` 清理删除或更新留下的空间，供这张表后续写入时复用。没有额外存放长值时，可以省掉查找这些值的第二遍扫描。有外置长值时，数据库检查哪些值还被引用，再清理失去引用的值。
@@ -3698,7 +3716,7 @@ GRANT SELECT, UPDATE ON TABLE order_review, shipment_review TO order_reader, shi
 REVOKE UPDATE ON TABLE order_review, shipment_review FROM order_reader, shift_reader;
 ```
 
-列表支持表级 `SELECT`、`INSERT`、`UPDATE` 和 `DELETE`。可以用 `WITH GRANT OPTION` 让接收者再授权，也可以用 `REVOKE GRANT OPTION FOR` 只收回再授权的资格。已有下游授权时，默认拒绝撤销，指定 `CASCADE` 则一并收回。普通事务和保存点可撤回受测的列表更改。这里不包括把表级与列级权限混在一起、多来源的同一权限，或从旧版 `ALL` 授权中只扣除其中一项。现有权限文件也不能保存含空白或 `|` 的表名和角色名。[测试范围](test-report.md#table-privilege-lists-20261211)
+列表支持表级 `SELECT`、`INSERT`、`UPDATE`、`DELETE` 和 `TRUNCATE`。可以用 `WITH GRANT OPTION` 让接收者再授权，也可以用 `REVOKE GRANT OPTION FOR` 只收回再授权的资格。已有下游授权时，默认拒绝撤销，指定 `CASCADE` 则一并收回。普通事务和保存点可撤回受测的列表更改。这里不包括把表级与列级权限混在一起、多来源的同一权限，或从旧版 `ALL` 授权中只扣除其中一项。现有权限文件也不能保存含空白或 `|` 的表名和角色名。[测试范围](test-report.md#table-privilege-lists-20261211) · [清空权限示例](#grant-table-truncate-privilege)
 
 ---
 

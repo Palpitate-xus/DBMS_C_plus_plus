@@ -7662,7 +7662,7 @@ static bool executeTablePrivilegeList(Session& session, const string& sql, bool 
     const auto unsupported = [] { return dbms::DbError("0A000", "table privilege list contains an unsupported privilege or column scope"); };
     using Privilege = dbms::StorageEngine::TablePrivilege;
     static const map<string, Privilege> ordinary = {{"select", Privilege::Select}, {"insert", Privilege::Insert},
-        {"update", Privilege::Update}, {"delete", Privilege::Delete}};
+        {"update", Privilege::Update}, {"delete", Privilege::Delete}, {"truncate", Privilege::Truncate}};
     const auto on = std::find_if(tokens.begin(), tokens.end(), [](const auto& token) { return toLower(token) == "on"; });
     if (pos >= end || on == tokens.end() || on + 1 == tokens.end()) return false;
     const string object = toLower(*(on + 1));

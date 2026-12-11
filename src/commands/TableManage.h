@@ -1898,7 +1898,16 @@ public:
     VisibilityMap* getVM(const std::string& dbname, const std::string& tablename) const;
 
     // Table-level permissions
-    enum class TablePrivilege { Select, Insert, Update, Delete, All, Usage, Execute };
+    enum class TablePrivilege { Select, Insert, Update, Delete, All, Usage, Execute, Truncate };
+    // Named table grants only. The legacy database-wide wildcard is not
+    // authority to clear an arbitrary table.
+    std::set<std::string> tableTruncateGrants(const std::string& dbname,
+        const std::set<std::string>& roles) const;
+    // Storage foreign-key definitions under the TRUNCATE metadata fence.
+    // Do not hydrate unrelated types, domains or composite layouts.
+    std::vector<std::pair<std::string, std::string>> truncateForeignKeyReferences(
+        const std::string& dbname, const std::vector<std::string>& names,
+        const std::set<std::string>& targets) const;
     void applyTablePrivileges(const std::string& dbname,
         const std::vector<std::string>& tables, const std::vector<std::string>& grantees,
         const std::set<TablePrivilege>& privileges, const std::string& actor, bool administrator,

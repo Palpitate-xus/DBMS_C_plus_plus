@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="truncate-privilege-cost-20261211"></a>
+## 2026-12-11 · 清空前检查引用关系时，跳过无关表的字段类型查找
+
+PostgreSQL 通过外键目录查找引用关系，不扫描被清空表的记录。SQLite 在不带筛选等条件的删除中可以采用整表清空优化，DuckDB 的 `TRUNCATE` 则是无条件 `DELETE` 的别名。本库继续使用已有的物理清空和恢复流程，外键检查改用持锁期间的物理表定义，不为无关表加载域和复合类型信息。[PostgreSQL 18 清空表](https://www.postgresql.org/docs/18/sql-truncate.html) · [PostgreSQL 18.6 外键查找](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c) · [SQLite 的清空优化](https://www.sqlite.org/lang_delete.html#the_truncate_optimization) · [DuckDB 的删除与清空](https://duckdb.org/docs/current/sql/statements/delete)
+
+用相同 SQL 对照旧版 `6a79d5d0` 和新版。目标表 `clean_target(id int PRIMARY KEY, n int)` 在 `n` 上建普通索引，每次补回 12 行，`id` 从 0 到 11，`n` 为 `id` 的三倍。另建保留表 `clean_noise_parent(id int PRIMARY KEY)` 并写入 `1`。分别建立 8 或 64 张无关表，每张有整数主键、一个默认值为 `3` 的整数域字段，以及一个引用保留表主键的外键。在第一张无关表中写入主键 `5`、外键 `1`。每次核对清空前后的行数，每轮结束核对保留表和第一张无关表的记录。以管理员执行 `TRUNCATE clean_target`，从发送命令计时到收到完整回复，不计建表、填入或查询核对。
+
+均用 GCC 13.3 C++17 `-O0` 构建。两个版本在同一台机器的逻辑 CPU 46 上交替执行。两轮各预热两次、计时八次。
+
+两轮的中位耗时如下，单位为毫秒。
+
+| 无关表数 | 第一轮旧版 → 新版 | 第二轮旧版 → 新版 |
+| ---: | ---: | ---: |
+| 8 | 173.9 → 147.3 | 169.7 → 153.5 |
+| 64 | 324.2 → 286.9 | 328.9 → 324.7 |
+
+8 张无关表时两轮少约 10%–15%。64 张时分别少约 11.5% 和 1.3%，后一轮差距很小，不能据此断定表越多提升越大。这只测本机调试版本的清空命令，不代表普通查询或发布版的吞吐量。[正确性与恢复测试](test-report.md#truncate-privilege-20261211)
+
 <a id="table-grant-authority-cost-20261211"></a>
 ## 2026-12-11 · 在多份授权记录中只找一次资格
 

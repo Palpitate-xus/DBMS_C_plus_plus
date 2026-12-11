@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Delegate TRUNCATE and read only storage foreign-key definitions when planning",
+      "gap_ids": ["SEC-06", "SEC-07", "CAT-12", "CONS-02"],
+      "status": "partial",
+      "evidence": ["src/commands/DdlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/truncate_privilege_protocol_e2e_test.py", "tests/truncate_command_tag_protocol_e2e_test.py"],
+      "verification": [
+        "Apply distinct table permissions to explicit and foreign-key cascade targets, ordinary inheritance rules to implicit descendants, and owner checks to sequences before a restart.",
+        "Read actual foreign-key definitions under the database metadata fence without loading unrelated logical columns. Preserve rollback and startup recovery, and reject unreadable definitions before truncation."
+      ]
+    },
+    {
       "issue": "2026-12-11 Select one table grantor and report partly available privileges",
       "gap_ids": ["SEC-06", "PROTO-08"],
       "status": "partial",

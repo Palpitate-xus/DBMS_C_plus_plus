@@ -5360,6 +5360,7 @@ bool DdlExecutor::executeAlterDefaultPrivileges(const AlterDefaultPrivilegesStmt
         else if (privilege == "insert") privileges.push_back(TablePrivilege::Insert);
         else if (privilege == "update") privileges.push_back(TablePrivilege::Update);
         else if (privilege == "delete") privileges.push_back(TablePrivilege::Delete);
+        else if (privilege == "truncate") privileges.push_back(TablePrivilege::Truncate);
         else if (privilege == "all") privileges.push_back(TablePrivilege::All);
         else {
             std::cout << "ERROR: invalid table privilege \"" << rawPrivilege << "\"" << std::endl;
@@ -5373,6 +5374,7 @@ bool DdlExecutor::executeAlterDefaultPrivileges(const AlterDefaultPrivilegesStmt
             case TablePrivilege::Insert: return std::string("insert");
             case TablePrivilege::Update: return std::string("update");
             case TablePrivilege::Delete: return std::string("delete");
+            case TablePrivilege::Truncate: return std::string("truncate");
             case TablePrivilege::All: return std::string("all");
             default: return std::string();
         }
@@ -5388,7 +5390,7 @@ bool DdlExecutor::executeAlterDefaultPrivileges(const AlterDefaultPrivilegesStmt
             if (stmt->revoke) {
                 const std::vector<std::string> names =
                     privilege == TablePrivilege::All
-                        ? std::vector<std::string>{"select", "insert", "update", "delete", "all"}
+                        ? std::vector<std::string>{"select", "insert", "update", "delete", "truncate", "all"}
                         : std::vector<std::string>{privilegeName(privilege)};
                 for (const auto& name : names) {
                     g_engine.removeDefaultPrivilege(s.currentDB, owner, schema, objectType,
@@ -5404,6 +5406,15 @@ bool DdlExecutor::executeAlterDefaultPrivileges(const AlterDefaultPrivilegesStmt
     std::cout << "ALTER DEFAULT PRIVILEGES " << (stmt->revoke ? "revoked" : "granted")
               << " for role " << owner << " in schema " << schema << std::endl;
     return false;
+}
+
+static bool isPhysicalTruncateTempName(std::string_view name) {
+    constexpr std::string_view prefix = "__tmp_";
+    if (name.substr(0, prefix.size()) != prefix) return false;
+    const auto separator = name.find('_', prefix.size());
+    return separator != std::string_view::npos && separator > prefix.size() && separator + 1 < name.size() &&
+        std::all_of(name.begin() + prefix.size(), name.begin() + separator,
+                    [](unsigned char ch) { return ch >= '0' && ch <= '9'; });
 }
 
 // A query can read a materialized view through its backing table. TRUNCATE must
@@ -5442,6 +5453,7 @@ static std::string resolveTruncateTarget(Session& session, const std::string& sp
             continue;
         }
         const auto physical = schema == "public" ? name.name : schema + "__" + name.name;
+        if (isPhysicalTruncateTempName(physical)) continue; // only a session namespace can name a temporary table
         if (!relation && (g_engine.viewExists(database, physical) ||
             g_engine.viewExists(database, schema + "." + name.name) ||
             g_engine.resolveMaterializedView(database, schema, name.name)))
@@ -5471,10 +5483,25 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         std::cout << "DDL transaction begin failed" << std::endl;
         return true;
     }
-    std::set<std::string> targets;
+    const bool administrator = sessionIsAdmin(s);
+    std::set<std::string> actorRoles, truncateGrants;
+    if (!administrator) {
+        const auto roles = authCatalog().inheritedPrivilegeRoleNames(effectiveSessionRole(s));
+        actorRoles.insert(roles.begin(), roles.end());
+        truncateGrants = g_engine.tableTruncateGrants(s.currentDB, actorRoles);
+    }
+    const auto checkTruncatePrivilege = [&](const std::string& name) {
+        if (administrator || truncateGrants.count(name) ||
+            actorRoles.count(g_engine.getTableSchema(s.currentDB, name).owner)) return;
+        throw DbError("42501", "permission denied for table " + CatalogService::logicalName(name).name);
+    };
+    std::set<std::string> targets, permissionChecked;
     std::optional<InheritanceTraversal> inheritance;
     for (const auto& target : stmt->targets) {
         const auto name = resolveTruncateTarget(s, target.tableName);
+        // A later explicit name still needs permission even if an earlier
+        // parent already added it through inheritance.
+        if (permissionChecked.insert(name).second) checkTruncatePrivilege(name);
         if (!targets.insert(name).second) continue;
         if (target.only) {
             if (g_engine.getTableSchema(s.currentDB, name).partitionType != TableSchema::PartitionType::None)
@@ -5485,32 +5512,41 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
             inheritance->includeDescendants(name, targets);
         }
     }
+    const auto sessionPrefix = tempTablePrefix(s, "");
+    const auto hiddenTemporary = [&](const std::string& name) {
+        if (!isPhysicalTruncateTempName(name)) return false;
+        if (name.rfind(sessionPrefix, 0) != 0) return true;
+        const auto local = name.substr(sessionPrefix.size());
+        return !s.tempTables.count(local) && !s.transientTempTables.count(local);
+    };
+    // Inheritance lists include session-local descendants. Like PostgreSQL,
+    // a parent command must never clear another session's temporary table.
+    for (auto it = targets.begin(); it != targets.end();) {
+        if (hiddenTemporary(*it)) it = targets.erase(it);
+        else ++it;
+    }
 
     // An ordinary inheritance child does not inherit its parent's foreign keys.
     // Cascade through actual references, scanning each table's schema at most once.
     std::map<std::string, std::vector<std::string>> referencingTables;
     std::vector<std::pair<std::string, std::string>> unresolvedReferences;
-    const auto names = g_engine.getTableNames(s.currentDB);
+    auto names = g_engine.getTableNames(s.currentDB);
+    names.erase(std::remove_if(names.begin(), names.end(), hiddenTemporary), names.end());
     const std::set<std::string> physicalNames(names.begin(), names.end());
-    for (const auto& candidate : names) {
-        if (targets.count(candidate)) continue;
-        const auto table = g_engine.getTableSchema(s.currentDB, candidate);
-        for (size_t i = 0; i < table.fkLen(); ++i) {
-            std::string reference = table.fks[i].refTable;
-            if (!physicalNames.count(reference)) {
-                if (reference.find('.') == std::string::npos) {
-                    unresolvedReferences.emplace_back(reference, candidate);
-                    continue;
-                }
-                reference = resolveTableName(s, reference);
+    for (auto [candidate, reference] : g_engine.truncateForeignKeyReferences(s.currentDB, names, targets)) {
+        if (!physicalNames.count(reference)) {
+            if (reference.find('.') == std::string::npos) {
+                unresolvedReferences.emplace_back(reference, candidate);
+                continue;
             }
-            if (stmt->cascade) {
-                referencingTables[reference].push_back(candidate);
-            } else if (targets.count(reference)) {
-                std::cout << "ERROR: cannot truncate table because table \"" << candidate
-                          << "\" references it; use CASCADE (SQLSTATE 0A000)" << std::endl;
-                return true;
-            }
+            reference = resolveTableName(s, reference);
+        }
+        if (stmt->cascade) {
+            referencingTables[reference].push_back(candidate);
+        } else if (targets.count(reference)) {
+            std::cout << "ERROR: cannot truncate table because table \"" << candidate
+                      << "\" references it; use CASCADE (SQLSTATE 0A000)" << std::endl;
+            return true;
         }
     }
     if (stmt->cascade) {
@@ -5520,7 +5556,10 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
             pending.pop_back();
             if (incoming == referencingTables.end()) continue;
             for (const auto& child : incoming->second) {
-                if (targets.insert(child).second) pending.push_back(child);
+                if (targets.insert(child).second) {
+                    checkTruncatePrivilege(child);
+                    pending.push_back(child);
+                }
             }
         }
     }
@@ -5536,14 +5575,9 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         }
     }
 
-    const std::string actor = effectiveSessionRole(s);
     for (const auto& name : targets) {
         if (!g_engine.tableExists(s.currentDB, name)) {
             std::cout << "TRUNCATE found missing inherited table \"" << name << "\"" << std::endl;
-            return true;
-        }
-        if (!sessionIsAdmin(s) && g_engine.getTableSchema(s.currentDB, name).owner != actor) {
-            std::cout << "permission denied to truncate table \"" << name << "\"" << std::endl;
             return true;
         }
     }
@@ -5554,6 +5588,12 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
             CatalogManager& catalog = g_engine.catalogService().get(s.currentDB);
             std::set<std::string> plannedSequences;
             for (const auto& name : targets) {
+                if (!administrator) {
+                    const auto stored = g_engine.getTableSchema(s.currentDB, name);
+                    if (!actorRoles.count(stored.owner) && std::any_of(stored.cols.begin(), stored.cols.end(),
+                            [](const Column& col) { return col.isAutoIncrement && col.identitySequenceOid == 0; }))
+                        throw DbError("42501", "must own the table to restart its legacy anonymous sequence");
+                }
                 const auto tableName = CatalogService::logicalName(name);
                 const std::string schema = tableName.schema.empty() ? "public" : tableName.schema;
                 const auto ns = catalog.getNamespaceByName(schema);
@@ -5565,6 +5605,11 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
                         (dependency.deptype != 'a' && dependency.deptype != 'i')) continue;
                     const auto sequence = catalog.getClass(dependency.objid);
                     if (!sequence || sequence->relkind != 'S') continue;
+                    if (!administrator) {
+                        const auto owner = authCatalog().getAuthId(sequence->relowner);
+                        if (!owner || !actorRoles.count(owner->rolname))
+                            throw DbError("42501", "must be owner of sequence " + sequence->relname);
+                    }
                     const auto sequenceNamespace = catalog.getNamespace(sequence->relnamespace);
                     if (!sequenceNamespace) {
                         std::cout << "ERROR: owned sequence namespace is missing (SQLSTATE XX001)" << std::endl;
@@ -5580,6 +5625,8 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
                     ownedSequencesToRestart.emplace_back(storageName, info.start);
                 }
             }
+        } catch (const DbError&) {
+            throw;
         } catch (const std::exception& error) {
             std::cout << "ERROR: cannot plan owned sequence restart: " << error.what()
                       << " (SQLSTATE XX001)" << std::endl;

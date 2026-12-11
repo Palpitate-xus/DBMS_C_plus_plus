@@ -32399,6 +32399,26 @@ TableSchema StorageEngine::getTableSchema(const std::string& dbname,
     return tbl;
 }
 
+std::vector<std::pair<std::string, std::string>> StorageEngine::truncateForeignKeyReferences(
+        const std::string& dbname, const std::vector<std::string>& names,
+        const std::set<std::string>& targets) const {
+    const auto& txn = transactionContext();
+    if (!txn.inTransaction || txn.txnDB != dbname || !txn.databaseExclusiveLock ||
+        !txn.databaseExclusiveLock->owns_lock())
+        throw DbError("55000", "TRUNCATE foreign key inspection requires the database metadata lock");
+    std::vector<std::pair<std::string, std::string>> references;
+    for (const auto& name : names) {
+        if (targets.count(name)) continue;
+        // The persisted-schema reader distinguishes a missing file from a
+        // zero-column table and checks the physical file generation on reuse.
+        const auto schema = readPersistedSchemaForCatalog(dbname, name);
+        if (!schema)
+            throw DbError("XX001", "cannot inspect foreign keys of table \"" + name + "\"");
+        for (const auto& key : schema->fks) references.emplace_back(name, key.refTable);
+    }
+    return references;
+}
+
 int64_t StorageEngine::parseInt(const std::string& s) {
     if (s.empty() || s.length() > 20) return INF;
     const char* begin = s.data();
@@ -69491,6 +69511,7 @@ void StorageEngine::applyDefaultPrivileges(const std::string& dbname, const std:
         else if (p == "insert") priv = TablePrivilege::Insert;
         else if (p == "update") priv = TablePrivilege::Update;
         else if (p == "delete") priv = TablePrivilege::Delete;
+        else if (p == "truncate") priv = TablePrivilege::Truncate;
         else if (p == "all") priv = TablePrivilege::All;
         else if (p == "usage") priv = TablePrivilege::Usage;
         else if (p == "execute") priv = TablePrivilege::Execute;
@@ -71009,6 +71030,7 @@ static std::string privToStr(StorageEngine::TablePrivilege p) {
         case StorageEngine::TablePrivilege::All: return "all";
         case StorageEngine::TablePrivilege::Usage: return "usage";
         case StorageEngine::TablePrivilege::Execute: return "execute";
+        case StorageEngine::TablePrivilege::Truncate: return "truncate";
     }
     return "";
 }
@@ -71072,6 +71094,27 @@ static bool colsEmptyIgnoreGrant(const std::string& colsStr) {
     return true;
 }
 
+std::set<std::string> StorageEngine::tableTruncateGrants(const std::string& dbname,
+        const std::set<std::string>& roles) const {
+    std::optional<std::string> bytes;
+    if (!readCreateUndoFile(permPath(dbname), kCreateUndoImageLimit, bytes))
+        throw DbError("58030", "could not read table privileges for TRUNCATE");
+    std::set<std::string> result;
+    if (!bytes) return result;
+    std::istringstream input(*bytes);
+    for (std::string line; std::getline(input, line);) {
+        if (line.empty()) continue;
+        std::istringstream fields(line);
+        std::string role, table, privilege, scope;
+        if (!(fields >> role >> table >> privilege)) throw DbError("XX001", "invalid table privilege file");
+        if (table == "*" || (privilege != "truncate" && privilege != "all") ||
+            (role != "public" && !roles.count(role))) continue;
+        std::getline(fields >> std::ws, scope);
+        if (scope.empty() || scope == GRANT_OPTION_MARK) result.insert(std::move(table));
+    }
+    return result;
+}
+
 void StorageEngine::applyTablePrivileges(const std::string& dbname,
         const std::vector<std::string>& tables, const std::vector<std::string>& grantees,
         const std::set<TablePrivilege>& privileges, const std::string& actor, bool administrator,
@@ -71129,12 +71172,13 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
     // PostgreSQL selects one grantor per relation, not one per privilege.
     // A role with part of the requested mask must not borrow the remaining
     // bits from other roles and record a provenance none of them holds.
-    constexpr unsigned allBits = 15;
+    constexpr unsigned allBits = 31;
     const auto rightBit = [](std::string_view right) -> unsigned {
         if (right == "select") return 1;
         if (right == "insert") return 2;
         if (right == "update") return 4;
         if (right == "delete") return 8;
+        if (right == "truncate") return 16;
         if (right == "all") return allBits;
         return 0;
     };
@@ -71564,7 +71608,7 @@ bool StorageEngine::hasPermission(const std::string& dbname, const std::string& 
         if (t == tablename && (p == "all" || p == target)) {
             if (colsEmptyIgnoreGrant(cols)) return true;
         }
-        if (t == "*" && (p == "all" || p == target)) hasDbLevel = true;
+        if (t == "*" && priv != TablePrivilege::Truncate && (p == "all" || p == target)) hasDbLevel = true;
     }
     return hasDbLevel;
 }

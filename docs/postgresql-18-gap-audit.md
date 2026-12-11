@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 普通表的 `TRUNCATE` 权限和外键检查
+
+显式授予、转授、撤销和默认清空权限接入受测普通表。按显式目标、继承子表和外键级联目标分别检查，重置时核对序列所有权。外键规划仍读取实际表定义，但不加载无关列的逻辑信息。`SEC-06`、`SEC-07`、`CAT-12` 和 `CONS-02` 仍是部分实现。[验证](test-report.md#truncate-privilege-20261211) · [耗时](performance-report-2026-10-30.md#truncate-privilege-cost-20261211)
+
 ## 2026-12-11 · 普通表权限按单一授权角色裁剪
 
 受测 `GRANT` 和 `REVOKE` 按表选择一个最合适的授权角色，允许部分权限并返回正确的表级警告。复用一次权限扫描和角色关系读取。`SEC-06`、`PROTO-08` 仍为部分实现。尚未覆盖撤销的逐列警告、完整的成员选项和多个独立授权来源。[验证](test-report.md#table-grant-authority-20261211) · [耗时](performance-report-2026-10-30.md#table-grant-authority-cost-20261211)

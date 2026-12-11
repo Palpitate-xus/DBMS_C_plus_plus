@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 清空表和重置序列分别授权
+
+可以只授予普通表的 `TRUNCATE` 权限。受测显式目标、继承子表和外键级联目标按 PostgreSQL 的不同规则检查。清空并重置序列仍要求执行者拥有序列。本轮未扩展 PostgreSQL 的分区级联、清空触发器或锁粒度。[验证](test-report.md#truncate-privilege-20261211) · [耗时](performance-report-2026-10-30.md#truncate-privilege-cost-20261211)
+
 ## 2026-12-11 · 授权时使用实际可用的资格
 
 普通表的 `GRANT` 和 `REVOKE` 能按表选择一个授权角色，并对超出其资格的权限发出表级警告。以实际读写和定向撤销来核对选中的角色。尚不覆盖 PostgreSQL 隐式撤销列权限时额外发出的每列警告，角色成员选项和多个授权来源也仍有差距。[验证](test-report.md#table-grant-authority-20261211) · [耗时](performance-report-2026-10-30.md#table-grant-authority-cost-20261211)
