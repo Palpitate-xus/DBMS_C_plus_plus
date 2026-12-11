@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="anonymous-compound-equality-cost-20261211"></a>
+## 2026-12-11 · 去重只保留需要返回的值
+
+PostgreSQL 按行值而不是显示字符串去重，普通交集和差集与带 `ALL` 的版本对重复次数的处理不同。DuckDB 的集合运算也有这个区别。SQLite 同样按值去重，但没有 PostgreSQL 的记录数组类型。新版复用已有的记录及数组比较，标量仍走原来的键。普通 `SELECT DISTINCT` 不再给每条重复输入另存一份输出数据，也不提前拼接这些行的显示文本。[PostgreSQL 去重](https://www.postgresql.org/docs/18/queries-select-lists.html#QUERIES-DISTINCT) · [PostgreSQL 集合运算](https://www.postgresql.org/docs/18/queries-union.html) · [DuckDB 集合运算](https://duckdb.org/docs/current/sql/query_syntax/setops) · [SQLite 去重](https://www.sqlite.org/lang_select.html#removal_of_duplicate_rows_distinct_processing)
+
+同代 GCC 13.3、C++17、`-O0` 对照固定到同一 CPU。2,048 行按 `i*53%2048` 打乱写入，`k=id%32`，每个 `k` 对应一段长 `2048+k` 字节的相同文本。两端均设置 `work_mem='16MB'`。测 `SELECT DISTINCT k+0 AS k,payload FROM equal_cost`，以及不去重、只读 `id<32` 的对照。另用 `EXPLAIN ANALYZE` 确认两端能通过类型化去重节点执行，计时则直接发送 SQL，逐行核对 32 项结果及列类型。预热后两轮各七次，交替新旧顺序。每次计时到客户端收到就绪消息。这只比较新旧结果相同的标量去重查询。
+
+| 查询 | 轮次 | 旧版中位数 | 新版中位数 | 耗时变化 |
+| --- | ---: | ---: | ---: | ---: |
+| 2,048 行去重 | 1 | 1,135.76 ms | 1,174.36 ms | +3.40% |
+| 2,048 行去重 | 2 | 1,132.63 ms | 1,245.67 ms | +9.98% |
+| 读 32 行的对照 | 1 | 158.67 ms | 162.64 ms | +2.50% |
+| 读 32 行的对照 | 2 | 157.61 ms | 193.12 ms | +22.53% |
+
+普通去重在两轮都没有提速，读不去重的对照也变慢。不能用这一组测量判断差异的原因。新版才给出正确结果的记录数组去重和集合查询没有等价旧版耗时，不用报错或错答案的耗时计算提速。
+
+另用同一份数据重复三次，只计服务端在一条请求期间成功调用 `malloc`、`calloc` 和 `realloc` 时申请的字节。原语句的总申请量几乎不变，中位数从 73,309,228 到 73,331,437 字节。改用新旧结果仍相同的 `SELECT DISTINCT CASE WHEN k>=0 THEN k ELSE 0 END AS k,payload FROM equal_cost`，使直接 SQL 走类型化投影，新版中位数从 89,951,594 降到 81,258,859 字节，少约 9.7%。成功分配次数从 143,379 降到 139,049，少约 3.0%。这组中的不去重对照中位数相同。累计申请量不等于峰值内存，带计数的运行未用于速度对照。原始计时和分配数据只保存于本地。[正确性验证](test-report.md#anonymous-compound-equality-20261211)
+
 <a id="anonymous-record-array-sort-cost-20261211"></a>
 ## 2026-12-11 · 记录数组排序和窗口编号
 

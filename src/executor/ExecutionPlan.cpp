@@ -2964,6 +2964,50 @@ public:
 };
 
 namespace {
+// Scalar fields keep their framed canonical key. Record fields and arrays
+// retain their typed values instead of being identified by display bytes.
+struct PreparedEqualityKey {
+    std::string scalar;
+    std::vector<ExprValue> ordered;
+};
+
+struct PreparedEqualityKeyLess {
+    bool operator()(const PreparedEqualityKey& a, const PreparedEqualityKey& b) const {
+        if (a.scalar != b.scalar) return a.scalar < b.scalar;
+        for (size_t i = 0; i < std::min(a.ordered.size(), b.ordered.size()); ++i) {
+            const auto& left = a.ordered[i];
+            const auto& right = b.ordered[i];
+            const int comparison = left.recordFields && right.recordFields
+                ? record_order::compare(left, right)
+                : ExprEvaluator::compareArrayValues(left, right);
+            if (comparison) return comparison < 0;
+        }
+        return a.ordered.size() < b.ordered.size();
+    }
+};
+
+static bool anonymousCompoundEquality(Oid oid) {
+    return oid == 2249 || oid == 2287;
+}
+
+static void appendAnonymousEqualityKey(PreparedEqualityKey& key, Oid oid, const ExprValue& value) {
+    if (value.isNull) {
+        key.scalar += "N;";
+        return;
+    }
+    if ((oid == 2249 && !value.recordFields) ||
+        (oid == 2287 && !record_order::isAnonymousArray(value)))
+        throw DbError("XX000", "anonymous compound comparison lost its typed value");
+    key.scalar += "A;";
+    key.ordered.push_back(value);
+}
+
+static void appendPreparedCellDisplay(std::string& display, const ExprValue& value) {
+    if (value.isNull) display += "NULL";
+    else display += value.value;
+    display += ' ';
+}
+
 class PreparedProjectOp final : public Operator {
     OpPtr child_;
     std::shared_ptr<PreparedSelectState> state_;
@@ -2985,14 +3029,19 @@ public:
         childOpened_ = true;
         return child_->open();
     }
-    bool next(std::string& row) override {
+    bool next(std::string& row) override { return project(&row); }
+    bool nextValues() { return project(nullptr); }
+    std::vector<ExprValue> takeValues() { return std::move(values_); }
+
+private:
+    bool project(std::string* row) {
         NextInstrument instrumentation(this);
         std::string raw;
         if (!child_->next(raw)) {
             if (child_->hasError()) return propagateChildError(child_.get(), "prepared projection child failed");
             return false;
         }
-        values_.clear(); row.clear();
+        values_.clear(); if (row) row->clear();
         if (state_->targets.empty()) {
             instrumentation.emitted = true;
             return true;
@@ -3005,7 +3054,7 @@ public:
             for (const auto column : state_->functionProjectionColumns) {
                 const auto& value = source.boundColumn(occurrence, column);
                 values_.push_back(value);
-                row += value.isNull ? "NULL " : value.value + " ";
+                if (row) appendPreparedCellDisplay(*row, value);
             }
             instrumentation.emitted = true;
             return true;
@@ -3022,10 +3071,11 @@ public:
             // A bare NULL's unknown type resolves to text at a SELECT output
             // boundary. Keep declared typed NULLs (parameters/casts) intact.
             if (values_.back().typeName == "unknown") values_.back().typeName = "text";
-            row += values_.back().isNull ? "NULL " : values_.back().value + " ";
+            if (row) appendPreparedCellDisplay(*row, values_.back());
         }
         instrumentation.emitted = true; return true;
     }
+public:
     bool supportsStructuredRows() const override { return true; }
     bool lastStructuredValues(std::vector<ExprValue>& values) const override {
         values = values_;
@@ -3036,14 +3086,20 @@ public:
         for (const auto& value : values_) { cells.push_back(value.value); nulls.push_back(value.isNull); }
         return true;
     }
-    std::string typedKey(std::vector<ExprValue>& arrays) const {
-        std::string key;
+    PreparedEqualityKey typedKey() const {
+        PreparedEqualityKey result;
+        auto& key = result.scalar;
         const auto& select = state_->select();
         const bool ordinary = state_->aggregates.empty() && !select.having &&
             select.groupBy.empty() && select.groupByElems.empty();
         for (size_t i = 0; i < values_.size(); ++i) {
             const auto& value = values_[i];
-            const auto& typeMetadata = state_->output.at(i).typeMetadata;
+            const auto& field = state_->output.at(i);
+            const auto& typeMetadata = field.typeMetadata;
+            if (anonymousCompoundEquality(field.typeOid)) {
+                appendAnonymousEqualityKey(result, field.typeOid, value);
+                continue;
+            }
             if (typeMetadata && typeMetadata->kind == DatumKind::Scalar && typeMetadata->enumType) {
                 // Each output position has one bound enum. Its exact label is an equality key.
                 if (value.isNull) key += "N;";
@@ -3069,7 +3125,7 @@ public:
                     // Keep the position of the array in the framed row key.
                     // The typed array is compared separately, including its bounds.
                     key += "A;";
-                    arrays.push_back(value);
+                    result.ordered.push_back(value);
                 }
                 continue;
             }
@@ -3095,7 +3151,7 @@ public:
             column.collation = value.collation;
             key += StorageEngine::groupingValueKey(column, value.value, value.isNull);
         }
-        return key;
+        return result;
     }
     void close() override {
         const auto restore = [&]() noexcept {
@@ -3216,24 +3272,7 @@ public:
 
 class PreparedDistinctOp final : public Operator {
     OpPtr child_;
-    struct Row {
-        std::string text;
-        std::vector<std::string> cells;
-        std::vector<bool> nulls;
-        std::vector<ExprValue> values;
-    };
-    using ArrayKey = std::pair<std::string, std::vector<ExprValue>>;
-    struct ArrayKeyLess {
-        bool operator()(const ArrayKey& a, const ArrayKey& b) const {
-            if (a.first != b.first) return a.first < b.first;
-            for (size_t i = 0; i < std::min(a.second.size(), b.second.size()); ++i) {
-                const int comparison = ExprEvaluator::compareArrayValues(a.second[i], b.second[i]);
-                if (comparison) return comparison < 0;
-            }
-            return a.second.size() < b.second.size();
-        }
-    };
-    std::vector<Row> rows_;
+    std::vector<std::vector<ExprValue>> rows_;
     size_t position_ = 0;
 public:
     explicit PreparedDistinctOp(OpPtr child) : child_(std::move(child)) {}
@@ -3242,18 +3281,15 @@ public:
         clearError(); rows_.clear(); position_ = 0;
         if (!child_->open()) return false;
         std::set<std::string> seen;
-        std::set<ArrayKey, ArrayKeyLess> seenArrays;
+        std::set<PreparedEqualityKey, PreparedEqualityKeyLess> seenOrdered;
         auto* project = dynamic_cast<PreparedProjectOp*>(child_.get());
-        Row row;
-        while (child_->next(row.text)) {
-            if (!project || !child_->lastStructuredRow(row.cells, row.nulls) ||
-                !child_->lastStructuredValues(row.values))
-                throw DbError("XX000", "prepared DISTINCT lost typed projection");
-            std::vector<ExprValue> arrays;
-            auto key = project->typedKey(arrays);
-            const bool first = arrays.empty() ? seen.insert(std::move(key)).second
-                : seenArrays.emplace(std::move(key), std::move(arrays)).second;
-            if (first) rows_.push_back(row);
+        if (!project) throw DbError("XX000", "prepared DISTINCT lost typed projection");
+        while (project->nextValues()) {
+            checkForQueryInterrupt();
+            auto key = project->typedKey();
+            const bool first = key.ordered.empty() ? seen.insert(std::move(key.scalar)).second
+                : seenOrdered.insert(std::move(key)).second;
+            if (first) rows_.push_back(project->takeValues());
         }
         if (child_->hasError()) return propagateChildError(child_.get(), "prepared DISTINCT child failed");
         return true;
@@ -3261,17 +3297,24 @@ public:
     bool next(std::string& row) override {
         NextInstrument instrumentation(this);
         if (position_ == rows_.size()) return false;
-        row = rows_[position_++].text; instrumentation.emitted = true; return true;
+        row.clear();
+        for (const auto& value : rows_[position_++]) appendPreparedCellDisplay(row, value);
+        instrumentation.emitted = true; return true;
     }
     bool supportsStructuredRows() const override { return true; }
     bool lastStructuredValues(std::vector<ExprValue>& values) const override {
         if (!position_ || position_ > rows_.size()) return false;
-        values = rows_[position_ - 1].values;
+        values = rows_[position_ - 1];
         return true;
     }
     bool lastStructuredRow(std::vector<std::string>& cells, std::vector<bool>& nulls) const override {
         if (!position_ || position_ > rows_.size()) return false;
-        cells = rows_[position_ - 1].cells; nulls = rows_[position_ - 1].nulls; return true;
+        cells.clear(); nulls.clear();
+        for (const auto& value : rows_[position_ - 1]) {
+            cells.push_back(value.value);
+            nulls.push_back(value.isNull);
+        }
+        return true;
     }
     void close() override { rows_.clear(); position_ = 0; child_->close(); }
     std::string preparedPlanNodeName() const override { return "TypedDistinct"; }
@@ -9059,6 +9102,7 @@ class PreparedSetMatchOp final : public Operator {
     struct KeyColumn {
         Column storage;
         std::optional<QueryComparisonBinding> floatingEquality;
+        Oid compound = 0;
         bool caseInsensitive = false;
     };
     std::unique_ptr<PreparedAppendOp> child_;
@@ -9072,33 +9116,45 @@ class PreparedSetMatchOp final : public Operator {
 
     bool load() {
         std::unordered_map<std::string, size_t> groups;
+        std::map<PreparedEqualityKey, size_t, PreparedEqualityKeyLess> orderedGroups;
+        size_t groupCount = 0;
         std::vector<size_t> rightCounts;
         std::string display;
         while (child_->next(display)) {
             const auto& values = child_->values();
-            std::string key;
+            checkForQueryInterrupt();
+            PreparedEqualityKey key;
             for (size_t i = 0; i < values.size(); ++i) {
                 const auto& column = keyColumns_[i];
                 const auto& value = values[i];
-                if (column.floatingEquality && !value.isNull) {
+                if (column.compound) {
+                    appendAnonymousEqualityKey(key, column.compound, value);
+                } else if (column.floatingEquality && !value.isNull) {
                     const auto material = ExprEvaluator::comparisonHashKey(*column.floatingEquality, value, true);
-                    key += "V" + std::to_string(material.size()) + ":" + material;
+                    key.scalar += "V" + std::to_string(material.size()) + ":" + material;
                 } else if (column.caseInsensitive && !value.isNull) {
-                    key += StorageEngine::groupingValueKey(column.storage,
+                    key.scalar += StorageEngine::groupingValueKey(column.storage,
                         collation::caseInsensitiveKey(value.value), false);
                 } else {
-                    key += StorageEngine::groupingValueKey(column.storage, value.value, value.isNull);
+                    key.scalar += StorageEngine::groupingValueKey(column.storage, value.value, value.isNull);
                 }
             }
 
-            if (operation_ != SetOp::Union && child_->currentBranch() == 1) {
-                const auto match = groups.find(key);
-                if (match != groups.end()) ++rightCounts[match->second];
-                continue;
-            }
-            const auto [entry, inserted] = groups.try_emplace(std::move(key), groups.size());
-            if (inserted && operation_ != SetOp::Union) rightCounts.push_back(0);
-            if (inserted || all_) rows_.push_back({child_->takeValues(), entry->second});
+            const auto accept = [&](auto& index, auto&& value) {
+                if (operation_ != SetOp::Union && child_->currentBranch() == 1) {
+                    const auto match = index.find(value);
+                    if (match != index.end()) ++rightCounts[match->second];
+                    return;
+                }
+                const auto [entry, inserted] = index.try_emplace(std::move(value), groupCount);
+                if (inserted) {
+                    ++groupCount;
+                    if (operation_ != SetOp::Union) rightCounts.push_back(0);
+                }
+                if (inserted || all_) rows_.push_back({child_->takeValues(), entry->second});
+            };
+            if (key.ordered.empty()) accept(groups, std::move(key.scalar));
+            else accept(orderedGroups, std::move(key));
         }
         if (child_->hasError()) return propagateChildError(child_.get(), "typed set input failed");
         if (operation_ != SetOp::Union) {
@@ -9122,6 +9178,11 @@ public:
         keyColumns_.reserve(output.size());
         for (const auto& field : output) {
             KeyColumn column;
+            if (anonymousCompoundEquality(field.typeOid)) {
+                column.compound = field.typeOid;
+                keyColumns_.push_back(std::move(column));
+                continue;
+            }
             const auto error = TypeRegistry::instance().resolveColumnType(column.storage, field.type, {}, false);
             if (!error.empty()) throw DbError("0A000", "unsupported set comparison type: " + field.type);
             if (field.typeOid == 1042) column.storage.dataType = "char";
@@ -9733,6 +9794,7 @@ bool QueryPlanner::supportsPreparedSetEquality(const QueryRowDescriptor& output)
             case 16: case 20: case 21: case 23: case 25: // bool, integers, text
             case 700: case 701: case 1042: case 1043:   // floats, char, varchar
             case 1700: case 2950:                      // numeric, uuid
+            case 2249: case 2287:                      // record and record[]
             case pg_lsn::oid:
                 return true;
             default:

@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Preserve typed anonymous compound equivalence in DISTINCT, set matching and grouped counts",
+      "gap_ids": ["TYPE-16", "TYPE-17", "QRY-06", "QRY-07"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/parser/GroupingQueryShape.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/anonymous_compound_set_equality_protocol_e2e_test.py"],
+      "verification": [
+        "Keep record fields and array shape in duplicate keys. Compare numeric values, not their display scales. Retain the existing scalar hash path and preserve actual set multiplicities.",
+        "Test compound grouping keys whose value is not projected, incompatible reached fields, binary row values and post-crash visibility. Do not claim a bounded in-memory equality index."
+      ]
+    },
+    {
       "issue": "2026-12-11 Order owning anonymous record arrays without comparing display strings",
       "gap_ids": ["TYPE-16", "TYPE-17", "QRY-06", "QRY-08"],
       "status": "partial",

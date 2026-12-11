@@ -52,6 +52,12 @@ inline bool groupingOrderHasRecordArray(const Expr* value) {
     });
 }
 
+inline bool groupingHasRecordConstructor(const Expr* value) {
+    return groupingExpressionContains(value, [](const Expr& expr) {
+        return dynamic_cast<const RowExpr*>(&expr) != nullptr;
+    });
+}
+
 inline bool hasGroupedFromChild(const FromItem* from) {
     return from && (usesComposedGrouping(from->subquery.get(), true) ||
         hasGroupedFromChild(from->left.get()) || hasGroupedFromChild(from->right.get()));
@@ -65,14 +71,17 @@ inline bool usesComposedGrouping(const Stmt* statement, bool derived) {
     if (!select->windowDefs.empty()) return true;
     if (select->groupingClause && (derived || !select->fromClause ||
             select->fromClause->type != FromItem::Type::Table ||
+            std::any_of(select->groupBy.begin(), select->groupBy.end(),
+                [](const auto& key) { return groupingHasRecordConstructor(key.get()); }) ||
             std::any_of(select->selectList.begin(), select->selectList.end(),
-                [](const auto& item) { return groupingProjectionHasWindow(item.expr.get()); }) ||
+                [](const auto& item) {
+                    // A key alias or ordinal can refer to this projection.
+                    return groupingProjectionHasWindow(item.expr.get()) || groupingHasRecordConstructor(item.expr.get());
+                }) ||
             std::any_of(select->orderBy.begin(), select->orderBy.end(),
                 [](const auto& item) {
                     return groupingProjectionHasWindow(item.expr.get()) || groupingOrderHasRecordArray(item.expr.get());
-                }) ||
-            (!select->orderBy.empty() && std::any_of(select->selectList.begin(), select->selectList.end(),
-                [](const auto& item) { return groupingOrderHasRecordArray(item.expr.get()); })))) return true;
+                }))) return true;
     return hasGroupedFromChild(select->fromClause.get()) ||
         usesComposedGrouping(select->setOpLhs.get(), true) ||
         usesComposedGrouping(select->setOpRhs.get(), true) ||

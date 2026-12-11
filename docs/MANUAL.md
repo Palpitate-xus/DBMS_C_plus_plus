@@ -4159,6 +4159,19 @@ ORDER BY ARRAY[ROW(weight, id)];
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
 
+<a id="deduplicate-inline-record-arrays"></a>
+### 合并清单时忽略金额写法的差别
+
+两张清单有相同的包裹数量，金额分别写作 `1.0` 和 `1.00`。合并后只有一条，因为金额相等。
+
+```sql
+SELECT ARRAY[ROW(1.0, 2)] AS items
+UNION
+SELECT ARRAY[ROW(1.00, 2)];
+```
+
+`SELECT DISTINCT`、`INTERSECT` 和 `EXCEPT` 也按字段比较。用 `ALL` 时仍按各边实际出现的次数计算。空清单、清单里的空项、字段没填和整份清单为 `NULL` 不混为一谈。内容相同但起始下标不同的数组仍不同。[测试范围](test-report.md#anonymous-compound-equality-20261211)
+
 <a id="unique-record-arrays"></a>
 ### 不允许重复的包裹清单
 

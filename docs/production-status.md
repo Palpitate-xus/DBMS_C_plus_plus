@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 按真实字段识别重复的清单
+
+对受测查询临时构造的记录和数组，`SELECT DISTINCT`、`UNION`、`INTERSECT`、`EXCEPT` 用实际类型、字段和数组形状识别重复项。只查询各组数量时，分组也会按这个条件返回结果。实现仍在内存里记录不同的键，尚未给去重表设写盘上限。`DISTINCT ON` 和全量类型比较尚未补齐。[测试范围](test-report.md#anonymous-compound-equality-20261211) · [性能报告](performance-report-2026-10-30.md#anonymous-compound-equality-cost-20261211)
+
 ## 2026-12-11 · 按查询里拼出的记录数组排序
 
 `ARRAY[ROW(...)]` 可以作为普通查询、分组合计、合并结果或窗口的排序键。比较从数组第一项的实际字段开始，不把数字转成文本来排。记录字段、空记录和整个空值的顺序按各自的规则处理。匿名记录的文本输入、任意自定义字段类型和索引排序不在本次覆盖范围内。`TYPE-16`、`TYPE-17`、`QRY-06`、`QRY-08` 仍为部分实现。[测试](test-report.md#anonymous-record-array-sort-20261211) · [性能报告](performance-report-2026-10-30.md#anonymous-record-array-sort-cost-20261211)

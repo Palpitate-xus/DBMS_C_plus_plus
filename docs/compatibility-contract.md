@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 查询构造的记录和记录数组去重
+
+`DISTINCT` 和集合运算按实际字段识别重复值。十进制显示位数不参与相等判断，数组的形状和起始下标仍会参与。集合运算的 `ALL` 保留相应的出现次数。不涉及 `DISTINCT ON`、任意自定义字段类型或去重表的写盘上限。[使用示例](MANUAL.md#deduplicate-inline-record-arrays) · [测试范围](test-report.md#anonymous-compound-equality-20261211)
+
 ## 2026-12-11 · 查询临时构造的记录数组排序
 
 由 `ARRAY[ROW(...)]` 产生的记录数组用实际类型、字段和数组形状比较。受测普通排序、分页、分组、合并及窗口键支持该写法，达到内存额度时排序可用临时文件。外层 `NULLS FIRST` 或 `NULLS LAST` 不改变数组和记录内部的空值顺序。这不增加匿名记录的文本输入支持，也不是任意类型组合、索引或所有运算符的支持承诺。[使用示例](MANUAL.md#order-inline-record-arrays) · [测试范围](test-report.md#anonymous-record-array-sort-20261211)
