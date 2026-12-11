@@ -2,9 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 按时间和编号取一页
+
+多列排序可以利用第一列的单列时间或 OID 索引。到达页边界后先读完第一列相同的记录，才比较后续列。低内存、并列值太多、空值不在索引中或旧快照等情况下继续查表。这不是完整的逐组流式排序，也不改变索引格式。涉及表达式的排序键继续走原有路径，避免改变表达式的求值行为。[用法](MANUAL.md#page-events-with-ties) · [验证](test-report.md#ordered-prefix-page-20261211) · [耗时](performance-report-2026-10-30.md#ordered-prefix-page-cost-20261211)
+
 ## 2026-12-11 · 时间索引可直接读一小页
 
-用现有索引按微秒找到时间端点，再核对当前页需要的记录及边界并列值。不改旧索引的编码。只有 `LIMIT + OFFSET` 不超过 512 时才考虑这条路径。无法确认当前事务看到的数据与索引相符、索引没有本页需要的空值、需要读取大量并列行或只能找到部分索引时，仍按原计划读取。此项不涵盖多列索引排序。[用法](MANUAL.md#latest-events-with-index) · [验证](test-report.md#temporal-index-page-20261211) · [耗时](performance-report-2026-10-30.md#temporal-index-page-cost-20261211)
+用现有索引按微秒找到时间端点，再核对当前页需要的记录及边界并列值。不改旧索引的编码。只有 `LIMIT + OFFSET` 不超过 512 时才考虑这条路径。无法确认当前事务看到的数据与索引相符、索引没有本页需要的空值、需要读取大量并列行或只能找到部分索引时，仍按原计划读取。[用法](MANUAL.md#latest-events-with-index) · [验证](test-report.md#temporal-index-page-20261211) · [耗时](performance-report-2026-10-30.md#temporal-index-page-cost-20261211)
 
 ## 2026-12-11 · 按实际时间值排顺序
 

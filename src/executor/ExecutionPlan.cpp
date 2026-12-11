@@ -6180,11 +6180,10 @@ static OpPtr literalGiSTTableSource(StorageEngine* engine, const std::string& da
     return {};
 }
 
-static std::optional<QueryColumnBinding> preparedDirectOrderColumn(
-        const PreparedQuery& query, const SelectStmt& select) {
-    if (select.orderBy.size() != 1) return {};
-    const auto& order = select.orderBy.front();
-    if (order.enumComparison || (!order.usingOp.empty() && order.usingOp != "<" && order.usingOp != ">")) return {};
+static std::optional<QueryColumnBinding> preparedOrderColumn(
+        const PreparedQuery& query, const SelectStmt& select, const SelectStmt::OrderByElem& order) {
+    if (order.enumComparison || order.patternOrder != SelectStmt::PatternOrder::None ||
+        (!order.usingOp.empty() && order.usingOp != "<" && order.usingOp != ">")) return {};
     const auto output = query.statementOutputs.find(&select);
     const auto projections = query.projectionBindings.find(&select);
     if (output == query.statementOutputs.end() || projections == query.projectionBindings.end()) return {};
@@ -6202,6 +6201,12 @@ static std::optional<QueryColumnBinding> preparedDirectOrderColumn(
     const auto parsed = std::from_chars(literal->value.data(), end, ordinal);
     if (parsed.ec != std::errc{} || parsed.ptr != end || !ordinal || ordinal > output->second.size()) return {};
     return projections->second.at(ordinal - 1).column;
+}
+
+static std::optional<QueryColumnBinding> preparedDirectOrderColumn(
+        const PreparedQuery& query, const SelectStmt& select) {
+    if (select.orderBy.size() != 1) return {};
+    return preparedOrderColumn(query, select, select.orderBy.front());
 }
 
 static bool hasCardinalityChangingTargets(const SelectStmt& select) {
@@ -7217,7 +7222,39 @@ OpPtr description_catalog::makeCountSource(StorageEngine& engine, const std::str
 struct BtreePageSpec {
     StoredBtreeRange range;
     StoredBtreeOrder order;
+    bool partialOrder;
 };
+
+static std::optional<QueryColumnBinding> btreePageLeadingColumn(const PreparedQuery& query,
+                                                                const SelectStmt& select) {
+    if (!select.fromClause || select.fromClause->type != FromItem::Type::Table ||
+        select.orderBy.empty() || !simplePageDemand(select, true)) return {};
+    auto key = preparedOrderColumn(query, select, select.orderBy.front());
+    return key && storedBtreePageKey(key->typeOid) ? key : std::nullopt;
+}
+
+// A discarded row must not skip evaluation of an ORDER BY expression. The
+// additional keys are direct ordinary datums from this table, not runtime
+// expressions, generated reads, domain values or custom comparisons.
+static bool ordinaryBtreeSortSuffix(const PreparedQuery& query, const SelectStmt& select,
+                                    const QueryColumnBinding& leading, const TableSchema& schema) {
+    for (size_t i = 1; i < select.orderBy.size(); ++i) {
+        const auto key = preparedOrderColumn(query, select, select.orderBy[i]);
+        if (!key || key->scopeDepth || key->mergedUsing || key->sourceOrdinal != leading.sourceOrdinal ||
+            key->columnOrdinal >= schema.len() || !key->typeMetadata ||
+            key->typeMetadata->actualOid != key->typeOid || key->typeMetadata->codecOid != key->typeOid) return false;
+        const auto& column = schema.cols[key->columnOrdinal];
+        if (column.isArray || column.generatedKind || !column.domainName.empty()) return false;
+        switch (key->typeOid) {
+            case 16: case 20: case 21: case 23: case 25: case 26: case 1042: case 1043:
+            case 1082: case 1083: case 1114: case 1184: case 1266:
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
 
 static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
         const std::string& database, const SelectStmt& select,
@@ -7229,10 +7266,15 @@ static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
         key.typeMetadata->actualOid != key.typeOid || key.typeMetadata->codecOid != key.typeOid)
         return {};
     const auto& column = schema.cols[key.columnOrdinal];
-    if (!completeStoredBtreeIndex(engine, database, schema, column, *kind)) return {};
+    const bool partialOrder = select.orderBy.size() > 1;
+    if ((partialOrder && !ordinaryBtreeSortSuffix(query, select, key, schema)) ||
+        !completeStoredBtreeIndex(engine, database, schema, column, *kind)) return {};
     const auto& order = select.orderBy.front();
+    // The full sort still owns LIMIT, OFFSET and SQL WITH TIES. On an
+    // incomplete order, it must see every leading-key peer at that boundary
+    // even for an ordinary LIMIT: any of those rows can win on a later key.
     BtreePageSpec page{StoredBtreeRange::fullDomain(column.dataName, *kind),
-        {*count, !order.asc, order.nullsFirst, false, select.withTies}};
+        {*count, !order.asc, order.nullsFirst, false, select.withTies || partialOrder}, partialOrder};
     if (select.whereClause) {
         const auto* test = dynamic_cast<const UnaryOpExpr*>(select.whereClause.get());
         const auto* reference = test && test->op == "IS NOT NULL" && !test->preparedSubquery
@@ -7254,8 +7296,8 @@ static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
 
 bool mayUseStoredBtreePage(StorageEngine& engine, const std::string& database,
                                const PreparedQuery& query, const SelectStmt& select) {
-    const auto key = directPageOrder(query, select, true);
-    if (!key || !storedBtreePageKey(key->typeOid)) return false;
+    const auto key = btreePageLeadingColumn(query, select);
+    if (!key) return false;
     const auto* relation = integerPageRelation(query, select, *key);
     if (!relation) return false;
     const auto table = relation->relationSchema.empty() || relation->relationSchema == "public" ? relation->relationName
@@ -7270,9 +7312,10 @@ class StoredBtreeRangeScanOp final : public Operator {
 public:
     StoredBtreeRangeScanOp(StorageEngine& engine, std::string database,
                           const TableSchema& schema, StoredBtreeRange range, OpPtr fallback,
-                          std::optional<StoredBtreeOrder> order = std::nullopt)
+                          std::optional<StoredBtreeOrder> order = std::nullopt, bool partialOrder = false)
         : engine_(engine), database_(std::move(database)), table_(schema.tablename),
-          relationId_(schema.physicalRelationId), range_(std::move(range)), fallback_(std::move(fallback)), order_(order) {}
+          relationId_(schema.physicalRelationId), range_(std::move(range)), fallback_(std::move(fallback)),
+          order_(order), partialOrder_(partialOrder) {}
 
     ~StoredBtreeRangeScanOp() override { try { close(); } catch (...) {} }
 
@@ -7395,6 +7438,7 @@ public:
         if (order_ && usedIndex_) {
             attributes.emplace("heapRowsFetched", std::to_string(prefixRows_));
             attributes.emplace("indexNodesVisited", std::to_string(prefixNodes_));
+            if (partialOrder_) attributes.emplace("orderedPrefixKeys", "1");
         }
         return attributes;
     }
@@ -7412,6 +7456,7 @@ private:
     StoredBtreeRange range_;
     OpPtr fallback_;
     std::optional<StoredBtreeOrder> order_;
+    const bool partialOrder_;
     std::optional<StoredBtreePage> page_;
     TableSchema schema_;
     std::vector<int64_t> rids_;
@@ -7789,12 +7834,11 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
         return filtered ? std::move(filtered) : std::move(source);
     };
     if (physical && typeid(*physical) == typeid(TableScanOp) && physical->tableName() == schema.tablename) {
-        const auto orderKey = directPageOrder(*query, *select, true);
-        if (orderKey && storedBtreePageKey(orderKey->typeOid) &&
-            integerPageRelation(*query, *select, *orderKey)) {
-            if (auto page = btreePageSpec(*engine, database, *select, *orderKey, schema, *query)) {
+        if (const auto leading = btreePageLeadingColumn(*query, *select);
+            leading && integerPageRelation(*query, *select, *leading)) {
+            if (auto page = btreePageSpec(*engine, database, *select, *leading, schema, *query)) {
                 return std::make_unique<StoredBtreeRangeScanOp>(*engine, database, schema,
-                    std::move(page->range), heap(), page->order);
+                    std::move(page->range), heap(), page->order, page->partialOrder);
             }
         }
         if (select->locking.empty() && select->fromClause && select->fromClause->type == FromItem::Type::Table) {
@@ -7817,7 +7861,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
                 }
             }
         }
-        const auto& key = orderKey;
+        const auto key = directPageOrder(*query, *select, true);
         if (!select->withTies && key && integerPageRelation(*query, *select, *key) && eligibleIntegerPageKey(schema, *key)) {
             if (auto bounds = integerPageBounds(*query, *select, *key, schema)) {
                 auto fallback = bounds->hasDisjunction ? heap() : std::move(source);

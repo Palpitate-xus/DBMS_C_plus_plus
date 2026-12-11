@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Preserve index boundary peers for small pages ordered by multiple columns",
+      "gap_ids": ["IDX-03", "QRY-10", "OPT-01"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/ordered_prefix_page_protocol_e2e_test.py", "tests/temporal_index_page_protocol_e2e_test.py", "tests/timetz_ordered_page_protocol_e2e_test.py", "tests/oid_ordered_page_protocol_e2e_test.py"],
+      "verification": [
+        "Retain the entire leading-key peer group at the page boundary and keep suffix comparison, OFFSET and WITH TIES on the original typed sort path.",
+        "Pass 58 checks locally and 35 comparable checks on PostgreSQL 18.6. Cover old snapshots, crash recovery, bounded memory and fallback for expression suffixes. Reuse an existing on-disk index without rebuilding it.",
+        "Three measured queries reduce heap reads from 768 rows to 7.",
+        "Keep general incremental sorting, composite cursor conditions and multicolumn index planning open."
+      ]
+    },
+    {
       "issue": "2026-12-11 Use existing microsecond B-trees for small chronological pages",
       "gap_ids": ["IDX-03", "QRY-10", "OPT-01", "TYPE-06"],
       "status": "partial",

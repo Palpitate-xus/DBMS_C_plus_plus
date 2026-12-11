@@ -64,7 +64,7 @@ def main():
         ids(base + " WHERE t>'24:00:00-15:59:59' ORDER BY t LIMIT 3", [], 0)
         ids(base + " WHERE t BETWEEN '11:00:00+00' AND '11:00:00+00' ORDER BY t LIMIT 3", [5], 1)
         ids(base + " ORDER BY t FETCH FIRST 2 ROWS WITH TIES", [3, 6], 3)
-        ids(base + " ORDER BY t,id LIMIT 2", [3, 6])
+        ids(base + " ORDER BY t,id LIMIT 2", [3, 6], 3)
         review.query(base + " ORDER BY t LIMIT 0", rows=[], oids=[23])
 
         for ordering in ("clock", "1"):

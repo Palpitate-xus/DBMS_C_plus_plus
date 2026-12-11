@@ -2,9 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 用单列索引缩小多列排序的范围
+
+排在第一位的列有完整的时间或 OID 索引，且后续排序条件是支持的普通列时，可用已有索引挑出包含边界并列值的一小批记录，再按所有排序条件取页。`LIMIT`、`OFFSET` 和 `FETCH … WITH TIES` 以完整排序条件为准。任意表达式、多列游标条件和一般的多列索引规划不属于这项支持。[用法](MANUAL.md#page-events-with-ties) · [对照](test-report.md#ordered-prefix-page-20261211)
+
 ## 2026-12-11 · 按时间索引取一页
 
-普通表的 `TIME`、`TIMESTAMP` 和 `TIMESTAMPTZ` 列，可用兼容的单列 B 树快速取少量排好序的行。可比较有限的同类型上下界，也可查到时间戳的无限值。若索引不能覆盖需要的空值、数据可见性不一致或排序涉及多列，继续按原查询查表。现有索引文件格式不变。[用法](MANUAL.md#latest-events-with-index) · [对照](test-report.md#temporal-index-page-20261211)
+普通表的 `TIME`、`TIMESTAMP` 和 `TIMESTAMPTZ` 列，可用兼容的单列 B 树快速取少量排好序的行。可比较同类型上下界，也可查到时间戳的无限值。若索引不能覆盖需要的空值或不能保证数据可见性，继续按原查询查表。现有索引文件格式不变。多列排序中利用第一列索引的情况见上一节。[用法](MANUAL.md#latest-events-with-index) · [对照](test-report.md#temporal-index-page-20261211)
 
 ## 2026-12-11 · 时间排序保留微秒
 

@@ -72,7 +72,7 @@ def main():
         ids(base + " WHERE t > 'infinity' ORDER BY t LIMIT 2", [], 0)
         ids(base + " WHERE t < '-infinity' ORDER BY t LIMIT 2", [], 0)
         ids(base + " ORDER BY t FETCH FIRST 2 ROWS WITH TIES", [1, 2], 3)
-        ids(base + " ORDER BY t,id DESC LIMIT 2", [1, 2], None)
+        ids(base + " ORDER BY t,id DESC LIMIT 2", [1, 2], 3)
         ids(base + " ORDER BY t LIMIT 700", [1, 2, 3, 4, 5, 6], None)
 
         statement = base + " WHERE t < $1 ORDER BY t DESC LIMIT 2"

@@ -4,6 +4,30 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="ordered-prefix-page-cost-20261211"></a>
+## 2026-12-11 · 同一时刻也按编号分页的耗时
+
+PostgreSQL 的增量排序可以从已经按第一列排好的输入开始，SQLite 同样可把后续排序限制在首列相同的一组内。DuckDB 用前 N 条优化控制需要保留的记录数。这次复用现有单列索引读取有界范围，到达页边界时读完首列相同的一组，再交给现有排序处理全部排序条件，没有另写一套多列比较器。[PostgreSQL 执行计划说明](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 按部分键排序](https://www.sqlite.org/queryplanner.html#partialsort) · [DuckDB 查询优化器](https://duckdb.org/2024/11/14/optimizers)
+
+表 `temporal_page_cost(id int PRIMARY KEY,t timestamptz NOT NULL)` 有 768 行。每三个相邻编号共享同一时刻，时刻从 2025-01-01 00:00:00 UTC 每组增加一微秒。编号以 `id=(53*j)%768` 打乱，每 96 行插入一批，建好时间列的单列索引后再计时。两版均为 GCC 13.3、C++17 和 `-O0` 构建。会话时区为 UTC，`work_mem` 为 16 MB，客户端和服务固定在同一 CPU。各项预热两次，交替执行七次，每次核对完整结果和类型。
+
+```sql
+SELECT id FROM temporal_page_cost ORDER BY t DESC,id DESC LIMIT 5;
+SELECT id FROM temporal_page_cost WHERE t < '2025-01-01 00:00:00.000128+00:00'
+ORDER BY t DESC,id DESC LIMIT 5;
+SELECT id FROM temporal_page_cost ORDER BY t DESC,id DESC LIMIT 3 OFFSET 2;
+SELECT id FROM temporal_page_cost ORDER BY id+0 LIMIT 5;
+```
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 | 旧版和新版读到的表行 |
+| --- | ---: | ---: | ---: |
+| 最新五条，时间相同则按编号排 | 53.26 ms | 22.00 ms | 768 → 7 |
+| 指定时间以前的最新五条 | 86.44 ms | 26.32 ms | 768 → 7 |
+| 跳过两条再取三条 | 56.91 ms | 19.10 ms | 768 → 7 |
+| 按整数表达式取五条 | 82.95 ms | 81.43 ms | 未对照 |
+
+新版在三个时间查询中都访问了 2 个索引节点，回表读取了页边界前的两组共 6 行，以及下一组的首行，用来确认边界。与旧版的同一查询相比，三个中位耗时分别降低约 59%、70% 和 66%。整数排序用作对照，未见明显变化。这些结果不代表所有多列排序都会提速。
+
 <a id="temporal-index-page-cost-20261211"></a>
 ## 2026-12-11 · 时间索引取前八条的耗时
 

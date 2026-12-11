@@ -71,7 +71,7 @@ def main():
         page(base + " WHERE k > '4294967295' ORDER BY k LIMIT 3", [], 0)
         page(base + " WHERE k BETWEEN '0xffffffff' AND '0xffffffff' ORDER BY k LIMIT 2", [9], 1)
         page(base + " ORDER BY k FETCH FIRST 2 ROWS WITH TIES", [1, 2], 3)
-        page(base + " ORDER BY k,id LIMIT 2", [1, 2])
+        page(base + " ORDER BY k,id LIMIT 2", [1, 2], 3)
         review.query(base + " ORDER BY k LIMIT 0", rows=[], oids=[23])
         for sort in ("object_number", "1"):
             page(f"SELECT k AS object_number FROM oid_page_pk ORDER BY {sort} DESC LIMIT 2",
