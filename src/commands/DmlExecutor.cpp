@@ -6127,9 +6127,7 @@ public:
                 continue;
             }
             if (trigger.forEachRow && trigger.timing == "before") {
-                if (trigger.event == "insert" || trigger.event == "update") events_.try_emplace(trigger.event);
-                else if (!descendants.empty())
-                    throw DbError("0A000", "BEFORE ROW triggers on inherited MERGE targets are not supported");
+                events_.try_emplace(trigger.event);
                 continue;
             }
             auto& event = events_[trigger.event];
@@ -7237,12 +7235,15 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         std::vector<SqlRow> rows;
         CapturedVirtualRows generated(table, returning);
         size_t count = 0;
+        size_t suppressed = 0;
+        if (triggerDelete) callbacks.suppressedDeletes = &suppressed;
         const auto status = g_engine.removeRows(s.currentDB, table.tablename, {}, returning ? &rows : nullptr,
             deleteMatcher, &count, physical.usedIndex || callbacks.mergeLocks || triggerDelete ? &callbacks : nullptr,
             generated.output(), true);
         callbacks.observed = {};
+        callbacks.suppressedDeletes = nullptr;
         if (status != DBStatus::OK) return mutationFailure("DELETE", status);
-        if (count != physical.expectedDeletes) rowChanged();
+        if (count + suppressed != physical.expectedDeletes) rowChanged();
         deleted += count;
         for (size_t i = 0; i < rows.size(); ++i) {
             if (returningSourceBindings && !useLockedTargets)

@@ -813,6 +813,7 @@ public:
         std::function<bool(int64_t, const SqlRow&, SqlRow&)> resolve;
         std::function<void(int64_t, const SqlRow&, const SqlRow&)> observed;
         std::function<void(int64_t)> suppressedUpdate;
+        size_t* suppressedDeletes = nullptr;
         // An actual typed assignment producer may retain already converted
         // array-domain values for this row alongside their physical text.
         std::function<bool(int64_t, const SqlRow&, SqlRow&, OwningSqlRow&)> resolveArrayDomains;

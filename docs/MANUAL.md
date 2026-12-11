@@ -4831,6 +4831,33 @@ CREATE TRIGGER check_age
 DROP TRIGGER update_modified ON users;
 ```
 
+<a id="keep-protected-orders"></a>
+### 清理订单时保留受保护的记录
+
+保护标记为真时，写入前触发器返回 `NULL`，当前订单会留下。其他订单返回 `OLD` 并继续删除。计数、`RETURNING` 和删除后归档只包含实际删掉的订单。
+
+```sql
+CREATE TABLE cleanup_orders (id integer PRIMARY KEY, protected boolean NOT NULL);
+INSERT INTO cleanup_orders VALUES (101, true), (102, false);
+
+CREATE FUNCTION keep_protected_orders() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.protected THEN
+        RETURN NULL;
+    END IF;
+    RETURN OLD;
+END
+$$;
+
+CREATE TRIGGER keep_protected_orders BEFORE DELETE ON cleanup_orders
+    FOR EACH ROW EXECUTE FUNCTION keep_protected_orders();
+
+DELETE FROM cleanup_orders WHERE id IN (101, 102) RETURNING id;
+SELECT id FROM cleanup_orders;
+```
+
+删除结果返回订单 102，接下来的查询仍能查到订单 101。[支持范围](compatibility-contract.md#before-delete-trigger-result)
+
 <a id="log-deleted-orders-without-notes"></a>
 ### 记下被删除且没有备注的订单
 
@@ -4842,10 +4869,10 @@ CREATE TABLE east_dispatch_orders () INHERITS (dispatch_orders);
 CREATE TABLE deleted_order_log (id integer);
 INSERT INTO east_dispatch_orders VALUES (1, NULL), (2, 'NULL'), (3, '');
 
-CREATE FUNCTION log_unnoted_order() RETURNS integer LANGUAGE plpgsql AS $$
+CREATE FUNCTION log_unnoted_order() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO deleted_order_log VALUES (OLD.id);
-    RETURN 0;
+    RETURN OLD;
 END
 $$;
 
@@ -4858,7 +4885,7 @@ DELETE FROM dispatch_orders;
 SELECT id FROM deleted_order_log;
 ```
 
-删除会处理三条订单，查询只返回订单 1。数据库在删掉一行后立即检查这一行的 `WHEN`，在整条删除语句结束时才执行通过条件的函数。这个例子使用本库目前支持的整数返回函数。PostgreSQL 的 `RETURNS trigger` 和用 `BEFORE DELETE` 返回空值来跳过删除的写法还未完整支持。此处验证的是从普通总表删除并访问子表的路径。[测试范围](test-report.md#inherited-delete-trigger-when-20261201)
+删除会处理三条订单，查询只返回订单 1。数据库在删掉一行后立即检查这一行的 `WHEN`，在整条删除语句结束时才执行通过条件的函数。此处验证的是从普通总表删除并访问子表的路径。[测试范围](test-report.md#inherited-delete-trigger-when-20261201)
 
 <a id="archive-deleted-orders"></a>
 ### 一次记下这次删掉的所有订单

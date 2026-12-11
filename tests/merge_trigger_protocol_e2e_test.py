@@ -156,14 +156,6 @@ def exercise(client, wire, reference, server):
     wire.query(stock, tag="SELECT 4", rows=stored, fields=[("id", 23), ("units", 23)])
     wire.query(audit, tag="SELECT 10", rows=before + empty, fields=audit_fields)
 
-    if not reference:
-        q("CREATE TRIGGER before_child_delete BEFORE DELETE ON regional FOR EACH ROW "
-          "EXECUTE FUNCTION record_event()", "CREATE TRIGGER")
-        wire.query(merge, tag=None, state="0A000")
-        wire.query(stock, tag="SELECT 4", rows=stored, fields=[("id", 23), ("units", 23)])
-        wire.query(audit, tag="SELECT 10", rows=before + empty, fields=audit_fields)
-        q("DROP TRIGGER before_child_delete ON regional", "DROP TRIGGER")
-
     q("CREATE TABLE before_input(k int,n int)", "CREATE TABLE")
     q("CREATE TABLE before_destination(k int,n int)", "CREATE TABLE")
     q(f"CREATE FUNCTION seed_input() RETURNS {routine_type} LANGUAGE plpgsql AS $$ BEGIN "

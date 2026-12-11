@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="before-delete-trigger-result-20261211"></a>
+
+## 2026-12-11 · 删除规则保留受保护的订单
+
+专项使用普通协议和扩展协议与 PostgreSQL 18.6 对照。测试检查触发器按名字执行、返回空值时停止该行后续触发器、改写函数内的 `OLD` 不改变返回的实际旧值，以及删除后的审计与变更表只收到删掉的记录。两种形式的单表删除、`DELETE USING`、继承删除和继承 `MERGE` 都有覆盖。上一版 `eae0ff53` 在第一个返回空值的触发器上报 `0A000`。
+
+测试还核对主键与唯一索引、被跳过的父记录不会检查引用或删除子记录、允许删除的父记录仍触发级联，以及级联删除时子表触发器可以保留当前记录。函数自行更新同一目标后仍返回 `OLD` 时得到 `27000`。等待行锁的删除读取另一连接提交后的保护标记。保存点回滚后可继续写入，强制重启后订单和审计都回到已提交状态。两个删除示例已按手册执行。
+
+本库另通过 21 组相关协议回归和 4 个原生测试。专项最后一次并行运行的两个本地实例均在发送 SQL 前连接被拒绝，串行重跑普通协议和扩展协议均通过。
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/trigger_delete_result_protocol_e2e_test.py
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/trigger_delete_result_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/trigger_delete_result_protocol_e2e_test.py) · [性能报告](performance-report-2026-10-30.md#before-delete-trigger-cost-20261211)
+
 <a id="merge-repeated-trigger-target-20261211"></a>
 
 ## 2026-12-11 · 同一库存记录匹配两条来源

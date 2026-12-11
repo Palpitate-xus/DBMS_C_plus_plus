@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 删除前的逐行规则
+
+PostgreSQL 的行级 `BEFORE DELETE` 返回空值时保留该行并结束该行余下的触发器。返回一条记录会继续删除实际目标，删除结果只计算实际写入。SQLite 的 `RAISE(IGNORE)` 会结束当前触发器及触发它的语句的剩余工作。DuckDB 用 `DELETE WHERE` 或 `MERGE WHEN MATCHED AND ... THEN DELETE` 筛选目标，`RETURNING` 可带回实际删除的数据。[PostgreSQL 触发器](https://www.postgresql.org/docs/18/trigger-definition.html) · [PostgreSQL 删除](https://www.postgresql.org/docs/18/sql-delete.html) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into)
+
+本库在已验证的普通表和继承目标中按实际删除发布结果。外键引用检查和级联使用实际接受的删除记录。没有逐行触发器时仍可按页批量删除。[验证](test-report.md#before-delete-trigger-result-20261211)
+
 ## 2026-12-11 · 合并在一次实际写入后才判定重复修改
 
 PostgreSQL 在实际更新或删除后发现另一条候选仍试图修改同一目标时，会报告基数错误。写入前触发器可以放弃当次写入，尚未修改的行仍可被后续候选处理。DuckDB 的 `MERGE` 通过 `WHEN` 条件选择写入动作并可返回实际动作。SQLite 的 `RAISE(IGNORE)` 允许触发器放弃当前语句的剩余工作。[PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL 触发函数](https://www.postgresql.org/docs/18/plpgsql-trigger.html) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html)

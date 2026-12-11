@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 写入库存前可以先修改或跳过记录
+
+可以在新增库存前补齐缺少的数量，也可以按规则跳过某条记录。合并和批量导入时也可以这样处理。
+
+[用法示例](../MANUAL.md#before-insert-stock-rules) · [测试结果](../test-report.md#before-insert-trigger-result-20261211) · [耗时对照](../performance-report-2026-10-30.md#before-insert-trigger-cost-20261211)
+
 ## 2026-12-11 · 库存合并可以自动记下每笔改动
 
 开启记录后，可以查到每次合并增加、修改或删除了哪些库存记录，也能看到各仓库的改动。

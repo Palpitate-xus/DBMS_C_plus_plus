@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 删除前可以按规则保留一条记录
+
+普通表、继承目标以及合并删除分支支持删除前跳过当前行。结果、归档及外键动作使用实际删除的记录。`CAT-18`、`DML-03`、`DML-04` 和 `QRY-13` 仍为部分实现。[测试](test-report.md#before-delete-trigger-result-20261211) · [性能](performance-report-2026-10-30.md#before-delete-trigger-cost-20261211)
+
 ## 2026-12-11 · 合并跳过一条候选后可继续处理同一目标
 
 合并按实际写入确定是否已修改同一目标，同一条记录可以先跳过更新再被更新或删除。已对照语句回滚、赋值和返回表达式的执行、继承目标并发重查。`DML-04`、`CAT-18` 和 `QRY-13` 仍为部分实现。[测试](test-report.md#merge-repeated-trigger-target-20261211) · [性能](performance-report-2026-10-30.md#merge-repeated-trigger-cost-20261211)
@@ -320,7 +324,7 @@
 
 ## 2026-12-01 · 普通继承删除按行检查触发器条件
 
-对从普通父表删除且涉及子表的操作，已经核对 `OLD` 列的真实空值、空字符串、同名文字和不同列顺序。每行删除后立即判断 `AFTER` 条件，条件为真的函数留到语句结束时运行。仍不覆盖用 `BEFORE` 函数返回空值跳过删除、外键动作与触发器的完整顺序，以及单表或分区表的同类行为。 `DML-03`、`DML-05` 保持部分支持。[验证范围](test-report.md#inherited-delete-trigger-when-20261201)
+对从普通父表删除且涉及子表的操作，已经核对 `OLD` 列的真实空值、空字符串、同名文字和不同列顺序。每行删除后立即判断 `AFTER` 条件，条件为真的函数留到语句结束时运行。后续专项覆盖了用 `BEFORE` 函数返回空值跳过单表或继承删除。分区表及外键动作与触发器的完整顺序仍待验证。`DML-03`、`DML-05` 保持部分支持。[当时的验证](test-report.md#inherited-delete-trigger-when-20261201) · [删除前保留记录](test-report.md#before-delete-trigger-result-20261211)
 
 ## 2026-12-01 · 普通表按页合并批量删除日志
 

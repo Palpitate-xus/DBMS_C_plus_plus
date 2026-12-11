@@ -8174,7 +8174,7 @@ static bool fireBeforeWriteTrigger(const StorageEngine& engine, const TableSchem
     checkForQueryInterrupt();
     RestoreMutationTriggerContext restore{engine, std::move(engine.getExecFunctionCtxMut())};
     stageExecFunctionCtx(engine, trigger.name, trigger.timing, operation, trigger.tableName,
-                        true, &newValues, oldValues, &table);
+                        true, operation == "DELETE" ? nullptr : &newValues, oldValues, &table);
     auto& context = engine.getExecFunctionCtxMut();
     context.beforeRowTable = &table;
     context.beforeRowResult = &result;
@@ -40660,8 +40660,8 @@ DBStatus StorageEngine::removeInternal(
     // Ordinary SQL DELETE, including ONLY, has a statement transaction to
     // undo changes if a condition or action raises. Keep the legacy path for
     // native calls and mutation paths without this owner.
-    const bool typedDeleteRows = inheritedTriggers ||
-        (mutationCallbacks && !mutationCallbacks->mergeLocks && context.inTransaction);
+    const bool typedDeleteRows = inheritedTriggers || (context.inTransaction &&
+        (mutationCallbacks ? !mutationCallbacks->mergeLocks : exactRids != nullptr));
     std::vector<const Trigger*> beforeDeleteRows, afterDeleteRows;
     std::vector<const Trigger*> beforeDeleteStatement, afterDeleteStatement;
     if (typedDeleteRows && triggerExecutor_) {
@@ -40867,12 +40867,14 @@ DBStatus StorageEngine::removeInternal(
     // Selection, predicate evaluation and concurrent-row rechecks may
     // leave no rows to change. Keep any writes made by an invoked routine,
     // while letting an otherwise unchanged transaction publish no commit.
-    if (context.inTransaction && dbname == context.txnDB) context.hasWrite = true;
+    const bool hasBeforeDelete = !beforeDeleteRows.empty();
+    if (!hasBeforeDelete && context.inTransaction && dbname == context.txnDB) context.hasWrite = true;
     ActiveReferentialRows activeDeleteGuard(
         referentialContext.activeDeletes, std::move(activeDeleteKeys));
 
-    // Check foreign key references and apply ON DELETE actions
-    {
+    const auto applyDeleteForeignKeys = [&](const std::vector<std::string>* oldRows = nullptr,
+                                            const std::vector<std::vector<bool>>* oldNulls = nullptr) {
+        if (toDelete.empty()) return DBStatus::OK;
         const auto candidates = findIncomingForeignKeyTables(
             *this, dbname, tablename, tbl, context, catalogSnapshotMutex_);
         // Only the FK consumer needs this preliminary image. The regular
@@ -40886,7 +40888,11 @@ DBStatus StorageEngine::removeInternal(
             deletedReferencedRows.reserve(toDelete.size());
             for (int64_t rid : toDelete) {
                 DeletedReferencedRow deleted;
-                if (!readRowByRid(pa, rid, deleted.row, tbl, &deleted.nullColumns)) {
+                if (oldRows) {
+                    const size_t index = deletedReferencedRows.size();
+                    deleted.row = (*oldRows)[index];
+                    deleted.nullColumns = (*oldNulls)[index];
+                } else if (!readRowByRid(pa, rid, deleted.row, tbl, &deleted.nullColumns)) {
                     lockManager_.unlock(tablename);
                     return DBStatus::IO_ERROR;
                 }
@@ -41158,10 +41164,15 @@ DBStatus StorageEngine::removeInternal(
                     return DBStatus::IO_ERROR;
                 }
         }
+        return DBStatus::OK;
+    };
+    if (!hasBeforeDelete) {
+        const auto status = applyDeleteForeignKeys();
+        if (status != DBStatus::OK) return status;
     }
 
     // Pre-read row data for index removal (before tombstone)
-    const std::vector<int64_t> rowRids(toDelete.begin(), toDelete.end());
+    std::vector<int64_t> rowRids(toDelete.begin(), toDelete.end());
     std::vector<std::string> rowsToDelete;
     std::vector<std::vector<bool>> nullColumnsToDelete;
     rowsToDelete.reserve(toDelete.size());
@@ -41269,78 +41280,82 @@ DBStatus StorageEngine::removeInternal(
                                   columnIndex, dbname, computeVirtual,valueIsNull,owningValue);
     };
 
-    std::vector<std::vector<EvaluatedIndexEntry>> deleteSecondaryValues(
-        logicalRowsToDelete.size());
-    const auto deleteIndexMetadata = getIndexMetadata(dbname, tablename);
-    for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
-        if (logicalRowsToDelete[rowIndex].empty() && tbl.len()) continue;
-        NullRowBinding nullBinding(
-            this, dbname, tablename, rowRids[rowIndex], tbl.len());
-        for (const auto& metadata : deleteIndexMetadata) {
-            EvaluatedIndexEntry entry;
-            if (!secondaryIndexEntryFromBuffer(
-                    *this, metadata, tbl, logicalRowsToDelete[rowIndex],
-                    dbname, entry)) {
-                lockManager_.unlock(tablename);
-                return DBStatus::CORRUPTED_DATA;
-            }
-            deleteSecondaryValues[rowIndex].push_back(std::move(entry));
-        }
-    }
-    std::vector<std::vector<EvaluatedIndexEntry>> deleteCompositeValues(
-        logicalRowsToDelete.size());
-    const auto deleteCompositeMetadata = getCompositeIndexes(dbname, tablename);
-    for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
-        if (logicalRowsToDelete[rowIndex].empty() && tbl.len()) continue;
-        NullRowBinding nullBinding(
-            this, dbname, tablename, rowRids[rowIndex], tbl.len());
-        for (const auto& metadata : deleteCompositeMetadata) {
-            EvaluatedIndexEntry entry;
-            if (!compositeIndexEntryFromBuffer(
-                    *this, metadata, tbl, logicalRowsToDelete[rowIndex],
-                    dbname, entry)) {
-                lockManager_.unlock(tablename);
-                return DBStatus::CORRUPTED_DATA;
-            }
-            deleteCompositeValues[rowIndex].push_back(std::move(entry));
-        }
-    }
-
-    // DELETE RETURNING observes the target OLD rows before tombstones are
-    // installed.  BEFORE DELETE triggers cannot mutate OLD, so capture maps
-    // here and never re-query a row after DELETE.
-    if (deletedRows || owningRows || (mutationCallbacks && mutationCallbacks->observed)) {
-        if (deletedRows) deletedRows->clear();
-        if (owningRows) owningRows->clear();
-        for (size_t rowIndex = 0;
-             rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
-            const auto& row = logicalRowsToDelete[rowIndex];
-            if (row.empty() && tbl.len()) continue;
-            SqlRow values;
-            std::shared_ptr<OwningRowImage> owning;
-            for (size_t i = 0; i < tbl.len(); ++i) {
-                if(deferVirtualInputs && tbl.cols[i].generatedKind=='v')continue;
-                const bool physicallyNull =
-                    tbl.cols[i].generatedKind != 'v' &&
-                    rowIndex < nullColumnsToDelete.size() &&
-                    i < nullColumnsToDelete[rowIndex].size() &&
-                    nullColumnsToDelete[rowIndex][i];
-                if (physicallyNull) {
-                    values[tbl.cols[i].dataName] = std::nullopt;
-                } else {
-                    std::optional<ExprValue> value;
-                    bool computedNull=false;
-                    auto text=deletedColumnValue(rowIndex,i,true,
-                        owningRows && tbl.cols[i].generatedKind=='v'?&value:nullptr,&computedNull);
-                    values[tbl.cols[i].dataName]=computedNull?SqlCell{}:SqlCell{std::move(text)};
-                    retainGeneratedValue(owning,true,tbl.cols[i].dataName,value);
+    std::vector<std::vector<EvaluatedIndexEntry>> deleteSecondaryValues, deleteCompositeValues;
+    const auto prepareDeletedRows = [&] {
+        deleteSecondaryValues.resize(logicalRowsToDelete.size());
+        const auto deleteIndexMetadata = getIndexMetadata(dbname, tablename);
+        for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
+            if (logicalRowsToDelete[rowIndex].empty() && tbl.len()) continue;
+            NullRowBinding nullBinding(this, dbname, tablename, rowRids[rowIndex], tbl.len());
+            BufferedNullRowBinding bufferedNulls(tbl, nullColumnsToDelete[rowIndex]);
+            for (const auto& metadata : deleteIndexMetadata) {
+                EvaluatedIndexEntry entry;
+                if (!secondaryIndexEntryFromBuffer(
+                        *this, metadata, tbl, logicalRowsToDelete[rowIndex],
+                        dbname, entry)) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::CORRUPTED_DATA;
                 }
+                deleteSecondaryValues[rowIndex].push_back(std::move(entry));
             }
-            if (mutationCallbacks && mutationCallbacks->observed)
-                mutationCallbacks->observed(rowRids[rowIndex], values, {});
-            if (deletedRows) deletedRows->push_back(std::move(values));
-            if (owningRows) owningRows->push_back(std::move(owning));
         }
+        deleteCompositeValues.resize(logicalRowsToDelete.size());
+        const auto deleteCompositeMetadata = getCompositeIndexes(dbname, tablename);
+        for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
+            if (logicalRowsToDelete[rowIndex].empty() && tbl.len()) continue;
+            NullRowBinding nullBinding(this, dbname, tablename, rowRids[rowIndex], tbl.len());
+            BufferedNullRowBinding bufferedNulls(tbl, nullColumnsToDelete[rowIndex]);
+            for (const auto& metadata : deleteCompositeMetadata) {
+                EvaluatedIndexEntry entry;
+                if (!compositeIndexEntryFromBuffer(
+                        *this, metadata, tbl, logicalRowsToDelete[rowIndex],
+                        dbname, entry)) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::CORRUPTED_DATA;
+                }
+                deleteCompositeValues[rowIndex].push_back(std::move(entry));
+            }
+        }
+
+        // Publish only the OLD images confirmed for deletion.
+        if (deletedRows || owningRows || (mutationCallbacks && mutationCallbacks->observed)) {
+            if (deletedRows) deletedRows->clear();
+            if (owningRows) owningRows->clear();
+            for (size_t rowIndex = 0;
+                 rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
+                const auto& row = logicalRowsToDelete[rowIndex];
+                if (row.empty() && tbl.len()) continue;
+                SqlRow values;
+                std::shared_ptr<OwningRowImage> owning;
+                for (size_t i = 0; i < tbl.len(); ++i) {
+                    if(deferVirtualInputs && tbl.cols[i].generatedKind=='v')continue;
+                    const bool physicallyNull =
+                        tbl.cols[i].generatedKind != 'v' &&
+                        rowIndex < nullColumnsToDelete.size() &&
+                        i < nullColumnsToDelete[rowIndex].size() &&
+                        nullColumnsToDelete[rowIndex][i];
+                    if (physicallyNull) {
+                        values[tbl.cols[i].dataName] = std::nullopt;
+                    } else {
+                        std::optional<ExprValue> value;
+                        bool computedNull=false;
+                        auto text=deletedColumnValue(rowIndex,i,true,
+                            owningRows && tbl.cols[i].generatedKind=='v'?&value:nullptr,&computedNull);
+                        values[tbl.cols[i].dataName]=computedNull?SqlCell{}:SqlCell{std::move(text)};
+                        retainGeneratedValue(owning,true,tbl.cols[i].dataName,value);
+                    }
+                }
+                if (mutationCallbacks && mutationCallbacks->observed)
+                    mutationCallbacks->observed(rowRids[rowIndex], values, {});
+                if (deletedRows) deletedRows->push_back(std::move(values));
+                if (owningRows) owningRows->push_back(std::move(owning));
+            }
+        }
+        return DBStatus::OK;
+    };
+    if (!hasBeforeDelete) {
+        const auto status = prepareDeletedRows();
+        if (status != DBStatus::OK) return status;
     }
 
     SqlInheritedTriggerQueue localDeleteQueue;
@@ -41355,7 +41370,8 @@ DBStatus StorageEngine::removeInternal(
     if (hasBeforeCondition || hasAfterCondition) deletePredicates.emplace(tbl, false);
 
     const auto executeDeleteRowTriggers = [&](const std::vector<const Trigger*>& triggers,
-                                               size_t rowIndex, bool deferred, bool hasCondition) {
+                                               size_t rowIndex, bool deferred, bool hasCondition,
+                                               bool* suppressed, bool* fired) {
         if (triggers.empty()) return true;
         if (hasCondition) {
             SqlRow oldRow;
@@ -41369,6 +41385,7 @@ DBStatus StorageEngine::removeInternal(
             deletePredicates->bind(oldRow);
         }
         std::optional<std::map<std::string, std::string>> oldText;
+        std::set<std::string> oldNulls;
         for (const auto* entry : triggers) {
             const auto& trigger = *entry;
             checkForQueryInterrupt();
@@ -41376,30 +41393,41 @@ DBStatus StorageEngine::removeInternal(
                 !deletePredicates->matches(trigger.whenCondition, dbname, *this)) continue;
             if (!oldText) {
                 oldText.emplace();
-                for (size_t i = 0; i < tbl.len(); ++i)
-                    oldText->emplace(tbl.cols[i].dataName, deletedColumnValue(rowIndex, i));
+                const auto& nulls = nullColumnsToDelete[rowIndex];
+                for (size_t i = 0; i < tbl.len(); ++i) {
+                    const auto& column = tbl.cols[i];
+                    if (i < nulls.size() && nulls[i] && column.generatedKind != 'v')
+                        oldNulls.insert(column.dataName);
+                    oldText->emplace(column.dataName, deletedColumnValue(rowIndex, i));
+                }
+            }
+            if (!deferred) {
+                *fired = true;
+                PlPgsqlTriggerResult result;
+                if (fireBeforeWriteTrigger(*this, tbl, trigger, "DELETE", {}, {}, result, &*oldText, &oldNulls))
+                    return false;
+                if (result.row == PlPgsqlTriggerResult::Row::Null) {
+                    *suppressed = true;
+                    return true;
+                }
+                continue;
             }
             auto action = renderRowTriggerAction(trigger, "DELETE", "OLD.", *oldText);
             stageExecFunctionCtx(*this, trigger.name, trigger.timing, "DELETE", trigger.tableName,
                                  true, nullptr, &*oldText, &tbl);
-            const auto& nulls = nullColumnsToDelete[rowIndex];
-            for (size_t i = 0; i < tbl.len() && i < nulls.size(); ++i)
-                if (nulls[i] && tbl.cols[i].generatedKind != 'v')
-                    bindNullTriggerColumn(getExecFunctionCtxMut(), "old.", tbl.cols[i].dataName);
-            if (deferred) {
-                noteDeleteAliases(getExecFunctionCtxMut(), trigger);
-                auto context = std::move(getExecFunctionCtxMut());
-                clearExecFunctionCtx();
-                deleteQueue.afterRows.push_back({std::move(action), std::move(context), rowRids[rowIndex]});
-            } else if (triggerExecutor_(action))
-                return false;
+            for (const auto& name : oldNulls) bindNullTriggerColumn(getExecFunctionCtxMut(), "old.", name);
+            noteDeleteAliases(getExecFunctionCtxMut(), trigger);
+            auto context = std::move(getExecFunctionCtxMut());
+            clearExecFunctionCtx();
+            deleteQueue.afterRows.push_back({std::move(action), std::move(context), rowRids[rowIndex]});
         }
         return true;
     };
     const auto fireDeleteRowTriggers = [&](const auto& triggers, size_t rowIndex,
-                                           bool deferred, bool hasCondition) {
+                                           bool deferred, bool hasCondition,
+                                           bool* suppressed = nullptr, bool* fired = nullptr) {
         try {
-            return executeDeleteRowTriggers(triggers, rowIndex, deferred, hasCondition);
+            return executeDeleteRowTriggers(triggers, rowIndex, deferred, hasCondition, suppressed, fired);
         } catch (...) {
             // A row predicate or action may raise while the relation is
             // still held. The statement owner rolls back the actual writes.
@@ -41510,7 +41538,7 @@ DBStatus StorageEngine::removeInternal(
     // Delete TOAST entries only after BEFORE DELETE triggers succeed.  Keep
     // old chunks until COMMIT in an explicit transaction so rollback can
     // restore the logged tuple and its external values.
-    if (!markSpecializedIndexesBeforeMutation(dbname, tablename)) {
+    if (!hasBeforeDelete && !markSpecializedIndexesBeforeMutation(dbname, tablename)) {
         lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
     }
@@ -41582,14 +41610,56 @@ DBStatus StorageEngine::removeInternal(
         return DBStatus::OK;
     };
 
-    // Ordered physical positions put consecutive slots of a page together.
-    // Leave single rows and operations with row triggers on the existing path.
-    for (size_t delIdx = 0; delIdx < rowRids.size();) {
-        if (!fireDeleteRowTriggers(beforeDeleteRows, delIdx, false, hasBeforeCondition)) {
+    const auto validateDeleteTarget = [&](int64_t rid) {
+        const auto current = lockMutationRow(lockManager_, dbname, tablename, tbl, *pa,
+            context.readView, rid, false, false);
+        if (current.status != DBStatus::OK || !current.rid) {
             lockManager_.unlock(tablename);
-            return DBStatus::IO_ERROR;
+            if (current.modifiedByCurrentTransaction)
+                throw DbError("27000", "tuple to be deleted was already modified by an operation triggered by the current command");
+            return current.status == DBStatus::OK ? DBStatus::SERIALIZATION_FAILURE : current.status;
         }
-        int64_t rid = rowRids[delIdx];
+        return DBStatus::OK;
+    };
+    bool firstAcceptedDelete = true;
+    bool recheckBeforeTrigger = false;
+    // Ordered positions put consecutive slots of a page together. Row
+    // triggers decide individually, while the no-trigger path batches pages.
+    for (size_t delIdx = 0; delIdx < rowRids.size();) {
+        const int64_t rid = rowRids[delIdx];
+        if (hasBeforeDelete) {
+            if (recheckBeforeTrigger) {
+                const auto status = validateDeleteTarget(rid);
+                if (status != DBStatus::OK) return status;
+            }
+            bool suppressed = false;
+            bool fired = false;
+            if (!fireDeleteRowTriggers(beforeDeleteRows, delIdx, false, hasBeforeCondition, &suppressed, &fired)) {
+                lockManager_.unlock(tablename);
+                return DBStatus::IO_ERROR;
+            }
+            recheckBeforeTrigger |= fired || hasAfterCondition;
+            if (suppressed) {
+                if (mutationCallbacks && mutationCallbacks->suppressedDeletes)
+                    ++*mutationCallbacks->suppressedDeletes;
+                referentialContext.activeDeletes.erase(ssiRidKey(dbname, tablename, rid));
+                toDelete.erase(rid);
+                ++delIdx;
+                continue;
+            }
+            if (fired) {
+                const auto status = validateDeleteTarget(rid);
+                if (status != DBStatus::OK) return status;
+            }
+            if (firstAcceptedDelete) {
+                if (ownsDeleteTransaction) context.hasWrite = true;
+                if (!markSpecializedIndexesBeforeMutation(dbname, tablename)) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::IO_ERROR;
+                }
+                firstAcceptedDelete = false;
+            }
+        }
         uint32_t pageId; uint16_t slotId;
         decodeRid(rid, pageId, slotId);
         size_t end = delIdx + 1;
@@ -41692,6 +41762,36 @@ DBStatus StorageEngine::removeInternal(
             return DBStatus::IO_ERROR;
         }
         ++delIdx;
+    }
+
+    if (toDelete.size() != rowRids.size()) {
+        // Keep the RID and all of its OLD images at the same position for
+        // index cleanup, logical logging, and transition tables.
+        size_t kept = 0;
+        auto accepted = toDelete.begin();
+        for (size_t i = 0; i < rowRids.size() && accepted != toDelete.end(); ++i) {
+            if (rowRids[i] != *accepted) continue;
+            if (kept != i) {
+                rowRids[kept] = rowRids[i];
+                logicalRowsToDelete[kept] = std::move(logicalRowsToDelete[i]);
+                nullColumnsToDelete[kept] = std::move(nullColumnsToDelete[i]);
+            }
+            ++kept;
+            ++accepted;
+        }
+        rowRids.resize(kept);
+        logicalRowsToDelete.resize(kept);
+        nullColumnsToDelete.resize(kept);
+    }
+    if (hasBeforeDelete) {
+        if (toDelete.empty()) {
+            if (deletedRows) deletedRows->clear();
+            if (owningRows) owningRows->clear();
+            lockManager_.unlock(tablename);
+            return runDirectDeleteStatement(afterDeleteStatement, noDeletedRows) ? DBStatus::OK : DBStatus::IO_ERROR;
+        }
+        const auto status = prepareDeletedRows();
+        if (status != DBStatus::OK) return status;
     }
 
     // Every expected index entry must be removed successfully. Continuing
@@ -41857,6 +41957,12 @@ DBStatus StorageEngine::removeInternal(
                 ++bidx_i;
             }
         }
+    }
+    if (hasBeforeDelete) {
+        // A row kept by a trigger cannot cause a foreign-key action or
+        // constraint check. Use only the OLD images of the accepted rows.
+        const auto status = applyDeleteForeignKeys(&logicalRowsToDelete, &nullColumnsToDelete);
+        if (status != DBStatus::OK) return status;
     }
     if (!maintainSpecializedIndexesAfterMutation(dbname, tablename)) {
         lockManager_.unlock(tablename);
