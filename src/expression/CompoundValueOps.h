@@ -1,5 +1,6 @@
 #pragma once
 #include "expression/ExprEvaluator.h"
+#include "expression/StoredRecordValue.h"
 #include "expression/common_type.h"
 #include "common/SqlArrayText.h"
 #include <algorithm>
@@ -33,10 +34,21 @@ inline std::vector<DatumArrayDimension> dimensions(const sql_array_text::Literal
 inline const std::vector<ExprValue>* owningElements(const ExprValue& value) {
     return value.compound && value.compound->arrayElements?&*value.compound->arrayElements:nullptr;
 }
+inline DatumTypePtr storedRecordArrayElement(const ExprValue& value) {
+    const auto& data = value.compound;
+    if (!data || !data->storedRecordArrayText || !data->type ||
+        data->type->kind != DatumKind::Array || data->type->actualOid != data->type->codecOid)
+        return {};
+    const auto& element = data->type->arrayElement;
+    return element && element->kind == DatumKind::Record && element->actualOid == element->codecOid &&
+        element->actualOid != 2249 && !element->qualifiedScalarName.empty() ? element : DatumTypePtr{};
+}
 inline std::vector<ExprValue> textElements(const ExprValue& value,
     const sql_array_text::Literal& literal, const std::vector<DatumArrayDimension>& dims) {
     const auto type=common_type_detail::canonical(value.typeName);
-    const auto element=common_type_detail::array(type)?type.substr(0,type.size()-2):std::string("unknown");
+    const auto declaration = storedRecordArrayElement(value);
+    const auto element = declaration ? declaration->qualifiedScalarName :
+        common_type_detail::array(type) ? type.substr(0,type.size()-2) : std::string("unknown");
     std::vector<ExprValue> result;
     const auto count=elementCount(dims);result.reserve(count);
     const auto visit=[&](const auto& self,const sql_array_text::Literal& part,size_t depth)->void {
@@ -49,6 +61,7 @@ inline std::vector<ExprValue> textElements(const ExprValue& value,
                 throw DbError("0A000","input of anonymous composite types is not implemented");
             ExprValue cell(element,null?std::string{}:unquote(token),null);
             if(result.size()<value.elementOids.size())cell.objectOid=value.elementOids[result.size()];
+            if (declaration) stored_record_detail::load(cell, declaration);
             cell.collation=value.collation;result.push_back(std::move(cell));
         }
     };

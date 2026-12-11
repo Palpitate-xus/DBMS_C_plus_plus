@@ -41,6 +41,22 @@ inline bool decodeArrayStorageInput(ExprValue& input,const DatumTypePtr& declara
     if (owningElements(input)) return true;
     if(!declaration || declaration->kind!=DatumKind::Array || !declaration->arrayElement ||
        !declaration->arrayElement->actualOid)return false;
+    // This caller owns the physical declaration. Keep the array text as-is
+    // until an operation actually needs its elements. In particular a single
+    // subscript does not decode fields in every other record in the array.
+    const auto& elementType = *declaration->arrayElement;
+    if (declaration->actualOid == declaration->codecOid &&
+        elementType.kind == DatumKind::Record && elementType.actualOid == elementType.codecOid &&
+        elementType.actualOid != 2249 && !elementType.qualifiedScalarName.empty()) {
+        if (input.compound && input.compound->storedRecordArrayText && input.compound->type == declaration)
+            return true;
+        auto data = std::make_shared<CompoundDatum>();
+        data->type = declaration;
+        data->storedRecordArrayText = true;
+        data->arrayNullBitmap = storedBitmap;
+        input.compound = std::move(data);
+        return true;
+    }
     // Keep unsupported/invalid optional capture from replacing a real datum.
     ExprValue candidate=input;
     struct Job {ExprValue* value;DatumTypePtr type;std::optional<bool> bitmap;};

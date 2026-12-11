@@ -4,6 +4,22 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="stored-record-array-subscript-cost-20261211"></a>
+## 2026-12-11 · 读取清单中的单项
+
+PostgreSQL 按实际数组边界找到目标位置并取出有类型的元素。DuckDB 可以直接按名读取 `STRUCT` 字段。SQLite 的 JSON 提取也能只取一个位置或字段，但那是 JSON 接口，不是命名记录的数组。本库继续使用原来的数组文字存储。读取单项时，复用第一次解析找到的元素，只拆开选中的记录，不逐项拆开全部记录。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/arrayfuncs.c#L1770-L1813) · [DuckDB 读取字段](https://duckdb.org/docs/current/sql/data_types/struct#retrieving-from-structs) · [SQLite 提取 JSON 值](https://www.sqlite.org/json1.html#the_and_operators)
+
+用同一单机 ext4、同一逻辑 CPU 和 GCC 13.3、C++17、`-O0` 调试构建，对照旧提交 `807ba5c3`。两版都建立 `speed_arr_item(i integer, kept text)` 和 `speed_arr_rows(k integer PRIMARY KEY, parts speed_arr_item[], ints integer[])`。每行放 16 项，从 `(1,box-01-abcdefgh)` 到 `(16,box-16-abcdefgh)`，`ints` 为 1 到 16。三条查询分别把 `parts[12]` 转成文字、把整列 `parts` 转成文字、直接读取 `ints[12]`。都用 `SELECT k, CASE WHEN k>0 THEN 表达式 ELSE NULL::返回类型 END AS item FROM speed_arr_rows ORDER BY k`，逐次核对结果内容、列名和类型编号。两轮次序相反，每组每轮预热三次、计时七次。以下是 168 次完整客户端请求的中位数，时间单位为毫秒。
+
+| 行数 | 轮次 | 单项文字，旧 → 新 | 整列文字，旧 → 新 | 整数对照，旧 → 新 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1 | 143.94 → 123.53 | 108.01 → 104.59 | 82.16 → 74.97 |
+| 128 | 2 | 117.81 → 121.95 | 88.26 → 100.46 | 78.57 → 67.32 |
+| 512 | 1 | 410.88 → 498.78 | 320.17 → 319.72 | 233.88 → 217.26 |
+| 512 | 2 | 378.67 → 411.95 | 299.85 → 311.17 | 212.26 → 179.09 |
+
+读单项文字从快约 14% 到慢约 21%，512 行两轮都变慢。整列有升有降，整数对照四组都较快，不能据此推断其他查询。旧版读不出单项的真实字段，无法对这条新查询做等价计时。这次改动补上了正确的读法，没有证明整体提速。[测试与构建校验值](test-report.md#stored-record-array-subscript-20261211)
+
 <a id="stored-composite-nested-cost-20261211"></a>
 ## 2026-12-11 · 增删内层字段之后的读取耗时
 

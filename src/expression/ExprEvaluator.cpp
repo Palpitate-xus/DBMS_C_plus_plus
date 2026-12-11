@@ -2678,7 +2678,7 @@ static void loadStoredRecord(ExprValue& value, const DatumTypePtr& declaration, 
             // another copy of the catalog definition for its nested fields.
             loadStoredRecord(fields.back(), DatumTypePtr(declaration, &field), depth + 1);
         } else if (field.kind == DatumKind::Array) {
-            if (!field.arrayElement || field.arrayElement->kind != DatumKind::Scalar ||
+            if (!field.arrayElement || field.arrayElement->kind == DatumKind::Array ||
                 field.arrayElement->codecOid == 2205 || field.arrayElement->codecOid == 2206 ||
                 !compound_value_detail::decodeArrayStorageInput(fields.back(), DatumTypePtr(declaration, &field)))
                 throw DbError("0A000", "stored composite array field has no supported element codec");
@@ -4340,7 +4340,9 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
         std::reverse(indexes.begin(),indexes.end());
         const auto array=eval(receiver,ctx);
         const auto type=ExprHelper::canonicalResultTypeName(array.typeName);
-        const auto element=common_type_detail::array(type)?type.substr(0,type.size()-2):"unknown";
+        const auto declaration = compound_value_detail::storedRecordArrayElement(array);
+        const auto element = declaration ? declaration->qualifiedScalarName :
+            common_type_detail::array(type) ? type.substr(0,type.size()-2) : "unknown";
         std::vector<int32_t> subscripts;bool null=array.isNull;
         for(const auto* index:indexes) {
             const auto value=eval(index,ctx);
@@ -4364,19 +4366,25 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
         }
         const auto literal=sql_array_text::parse(array.value);
         if(subscripts.size()!=literal.dimensions.size())return ExprValue(element,"",true);
-        std::string current=literal.body;
+        const auto* fields = &literal.elements;
+        sql_array_text::Literal nested;
+        std::string current;
         size_t flatIndex=0;
         for(size_t dimension=0;dimension<subscripts.size();++dimension) {
             const auto& metadata=literal.dimensions[dimension];
             const int64_t offset=int64_t(subscripts[dimension])-metadata.lower;
             if(offset<0 || offset>=metadata.length)return ExprValue(element,"",true);
             flatIndex=flatIndex*metadata.length+static_cast<size_t>(offset);
-            const auto fields=sql_array_text::parse(current).elements;
-            current=fields.at(static_cast<size_t>(offset));
+            current=fields->at(static_cast<size_t>(offset));
+            if (dimension + 1 < subscripts.size()) {
+                nested = sql_array_text::parse(current);
+                fields = &nested.elements;
+            }
         }
         const bool isNull=current=="NULL";
         ExprValue result(element,isNull?std::string{}:arrayElemUnquote(current),isNull);
         if(flatIndex<array.elementOids.size())result.objectOid=array.elementOids[flatIndex];
+        if (declaration) stored_record_detail::load(result, declaration);
         return result;
     }
     auto arrayConcat = e->arrayConcat;

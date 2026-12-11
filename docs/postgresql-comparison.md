@@ -2,11 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 可以读取已存数组中某一项的字段
+
+旧版能把数组原样读回来，但 `(parts[1]).kept` 会报 `42804`。新版与 PostgreSQL 18.6 对照通过，检查了两个同名类型、下标和空值规则，以及查询结果中的字段类型。直接把整个数组作为二进制结果返回，并不在本轮范围内。[测试结果](test-report.md#stored-record-array-subscript-20261211) · [读取耗时](performance-report-2026-10-30.md#stored-record-array-subscript-cost-20261211)
+
 ## 2026-12-11 · 普通表里可以增删内层字段
 
 普通表里的受测多层命名记录可以新增或删去内层字段。对照覆盖内外层分别变化，以及两个命名空间里同名类型不受彼此改动影响。数组和域内的布局变化、依赖视图和索引的自动处理仍未实现。[测试](test-report.md#stored-composite-nested-20261211) · [读取耗时](performance-report-2026-10-30.md#stored-composite-nested-cost-20261211)
 
-进一步对照了数组和域。两库都能写入并原样读回受测的记录数组。在 PostgreSQL 18.6 中，`(parts[1]).kept` 可以读取第一项的字段，本库在这条查询上报 `42804`。对受测的记录数组列和无约束的域列，PostgreSQL 允许在记录类型上加字段，并在旧行里补空。本库对两种变更都返回 `0A000`。[PostgreSQL 数组](https://www.postgresql.org/docs/18/arrays.html) · [PostgreSQL 复合类型](https://www.postgresql.org/docs/18/rowtypes.html)
+对受测的记录数组列和无约束的域列，PostgreSQL 允许在记录类型上加字段，并在旧行里补空。本库对两种变更都返回 `0A000`。[PostgreSQL 数组](https://www.postgresql.org/docs/18/arrays.html) · [PostgreSQL 复合类型](https://www.postgresql.org/docs/18/rowtypes.html)
 
 ## 2026-12-10 · 普通表可以删掉已存字段
 

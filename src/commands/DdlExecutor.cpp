@@ -1286,6 +1286,17 @@ static PgAttributeRow catalogAttributeForColumn(
         attribute.atttypid = array->oid;
         declaredType = array;
     }
+    if (column.isArray && column.domainName.empty() && declaredType->typtype == 'c') {
+        const auto owner = cat.getClass(declaredType->typrelid);
+        const auto array = cat.getType(declaredType->typarray);
+        if (!owner || owner->reltype != declaredType->oid || !array || !array->typisdefined ||
+            array->typtype != 'b' || array->typcategory != 'A' || array->typlen != -1 ||
+            array->typnamespace != declaredType->typnamespace || array->typelem != declaredType->oid ||
+            array->typsend != 2401)
+            throw DbError("XX001", "record array column has no genuine catalog pair");
+        attribute.atttypid = array->oid;
+        declaredType = array;
+    }
     // PostgreSQL attlen copies the declared type, not this engine's heap
     // codec width (DATE/TIME/TIMETZ/INTERVAL deliberately use other layouts).
     // Legacy physical arrays can still name their element plus attndims.

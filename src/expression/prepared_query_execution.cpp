@@ -872,11 +872,21 @@ static bool physicalRecordSource(const PreparedQuery::SourceRange& range) {
         (!range.source || range.source->type == FromItem::Type::Table);
 }
 
-static void loadPhysicalRecordColumn(ExprValue& cell, const QueryOutputColumn& column,
-                                     const std::string& boundType) {
+static void loadPhysicalCompoundColumn(ExprValue& cell, const QueryOutputColumn& column,
+                                       const std::string& boundType) {
     const auto& type = column.typeMetadata;
-    if (!type || type->kind != DatumKind::Record || type->actualOid != column.typeOid ||
-        type->actualOid == 2249) return;
+    if (!type) return;
+    if (type->kind == DatumKind::Array) {
+        const auto& element = type->arrayElement;
+        // Older catalog attributes stored element_oid + attndims. The
+        // attribute factory has verified the catalog array/element pair.
+        // This physical range can mark raw text without a string type guess.
+        if (element && element->kind == DatumKind::Record &&
+            (column.typeOid == type->actualOid || column.typeOid == element->actualOid))
+            (void)compound_value_detail::decodeArrayStorageInput(cell, type);
+        return;
+    }
+    if (type->kind != DatumKind::Record || type->actualOid != column.typeOid || type->actualOid == 2249) return;
     stored_record_detail::load(cell, type);
     cell.typeName = boundType;
 }
@@ -899,7 +909,7 @@ void PreparedQueryExecution::setSourceRow(RowContext& row, size_t ordinal,
     for (size_t i = 0; i < cells.size(); ++i) {
         auto& cell = cells[i];
         const auto& type = declaration->second[i];
-        if (physical) loadPhysicalRecordColumn(cell, source.columns[i], type);
+        if (physical) loadPhysicalCompoundColumn(cell, source.columns[i], type);
         if (cell.typeName != type) {
             if (!cell.typeName.empty() && ExprHelper::canonicalResultTypeName(cell.typeName) != type)
                 throw DbError("XX000", "prepared source cell type differs from its descriptor");
@@ -949,7 +959,7 @@ void PreparedQueryExecution::setSourceInputs(RowContext& row,size_t source,
         if(auto read=generatedSourceRead(source,i)){row.setGeneratedBound(source,i,std::move(read),present);continue;}
         auto cell=present?std::move(cells[i]):nullExtendedSourceCell(range.columns[i]);
         const auto declared=ExprHelper::canonicalResultTypeName(range.columns[i].type);
-        if (physical) loadPhysicalRecordColumn(cell, range.columns[i], declared);
+        if (physical) loadPhysicalCompoundColumn(cell, range.columns[i], declared);
         if(!cell.typeName.empty() && ExprHelper::canonicalResultTypeName(cell.typeName)!=declared)
             throw DbError("XX000","stored generated-source input changed its actual declaration");
         cell.typeName=declared;row.setBoundColumn(source,i,std::move(cell));

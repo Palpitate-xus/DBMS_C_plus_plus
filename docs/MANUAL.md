@@ -3913,6 +3913,21 @@ FROM dispatch_nested_records;
 
 支持在已存的多层记录中操作，表的限制与普通字段增删相同。本节不适用于内层记录放在数组或域中的情况。[测试范围](test-report.md#stored-composite-nested-20261211)
 
+<a id="read-record-array-item"></a>
+### 读取清单里某一项的字段
+
+订单里存了一张包裹清单。下面的查询只要第一个包裹的备注，不需要把清单里的每个包裹都列出来。
+
+```sql
+CREATE TYPE shipping_line AS (number integer, note text);
+CREATE TABLE order_packages (id integer PRIMARY KEY, items shipping_line[]);
+INSERT INTO order_packages VALUES
+    (1, ARRAY[ROW(1, '玻璃杯')::shipping_line, ROW(2, '纸箱')::shipping_line]);
+SELECT (items[1]).note FROM order_packages WHERE id = 1;
+```
+
+查询返回「玻璃杯」。这里的清单从 `1` 开始编号。若没有这一项，或这项的备注本来就为空，则返回 `NULL`。这不包括改动清单里各项的定义。[测试范围](test-report.md#stored-record-array-subscript-20261211)
+
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段
 

@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Read fields from named composite array items using real catalog identities",
+      "gap_ids": ["TYPE-16", "TYPE-17", "CAT-02", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DdlExecutor.cpp", "src/expression/ArrayDatumInput.h", "src/expression/ExprEvaluator.cpp", "src/expression/prepared_query_execution.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_record_array_subscript_protocol_e2e_test.py", "tests/explicit_array_bounds_protocol_e2e_test.py"],
+      "verification": [
+        "The shared PostgreSQL 18.6 fixture checks typed fields after physical subscripts, distinct same-named records, bounds and NULLs, binary output and new catalog OIDs. Local runs also verify previous-build rows and old attributes, transaction undo and forced restart.",
+        "Twenty of twenty-one related suites pass. The same six explicit-array-bounds failures occur before and after the change. Whole-array binary output, standalone element metadata on all paths, and changes to stored array item declarations remain outside this verified scope. Read timings do not establish a general speedup."
+      ]
+    },
+    {
       "issue": "2026-12-11 Evolve nested stored composite fields using stable catalog positions",
       "gap_ids": ["TYPE-17", "CAT-02", "CAT-07", "STO-03"],
       "status": "partial",

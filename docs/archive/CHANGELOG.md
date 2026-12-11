@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-10 · 加字段不用重填旧数据
+
+给订单信息加上「发货时间」时，已有订单不用重填。新字段在旧记录里留空。
+
+[使用示例](../MANUAL.md#append-stored-composite) · [测试结果](../test-report.md#stored-composite-append-20261210) · [读取耗时](../performance-report-2026-10-30.md#stored-composite-append-cost-20261210)
+
 ## 2026-12-10 · 可以一次改好多个字段
 
 还没被表使用的一组字段，可以在同一条命令里添加金额、删掉旧备注，并把编号改成能存更大数字的类型。有一项出错，原来的定义不变。

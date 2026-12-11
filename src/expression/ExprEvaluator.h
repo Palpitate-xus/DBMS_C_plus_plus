@@ -83,6 +83,9 @@ struct CompoundDatum {
     DatumTypePtr type;
     std::optional<std::vector<ExprValue>> arrayElements;
     std::vector<DatumArrayDimension> dimensions;
+    // Heap text for a named record array, certified by the physical input
+    // decoder. Array operations can decode only the requested records.
+    bool storedRecordArrayText = false;
     // Wire array flags can retain a NULL bitmap even after a NULL-free slice.
     // Missing means no physical bitmap provenance; any actual NULL still
     // requires a bitmap. Producers with known provenance retain it explicitly.
