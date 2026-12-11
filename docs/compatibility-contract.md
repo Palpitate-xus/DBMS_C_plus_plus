@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 常量对数先计算，逐行错误仍由执行处理
+
+普通查询中可以在规划阶段折叠受支持的内置 `ln`、`log` 和 `log10`，保持实际选中的 `numeric` 或 `double precision` 重载。无效的固定输入在普通查询返回列描述之前报错，不能用空表或 `LIMIT 0` 隐藏。已确定不会执行的 `CASE` 和 `COALESCE` 分支仍跳过，列和用户函数不当成固定值执行。扩展协议的 Parse/Describe 不执行这一步，也不承诺错误在 Bind 和 Execute 间的阶段与 PostgreSQL 完全一致。[对照](test-report.md#numeric-log-planning-20261211)
+
 ## 2026-12-11 · 精确小数去掉末尾的零
 
 `trim_scale(numeric)` 返回 `numeric`，只去掉小数部分无意义的零，不改变数值或原来保存的字段定义。`NULL`、`NaN` 和正负无穷保留各自的行为。整数可以按已有隐式转换规则传入，显式声明为浮点数或文本的值不能直接传入。现有 `numeric` 精度和标度限制不变。[用法](MANUAL.md#trim-decimal-zeros) · [对照](test-report.md#numeric-trim-scale-20261211)

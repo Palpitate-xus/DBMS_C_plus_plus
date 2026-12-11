@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 固定对数在读表前计算
+
+受支持的内置 `ln`、`log` 和 `log10` 经过名称及重载解析后，只折叠结构上确定的固定参数。普通查询可复用计算结果，逐行错误仍按执行顺序返回。已有数值精度限制、计算算法、存储格式以及保留计划和游标的生命周期都不变。[用法](MANUAL.md#constant-logarithms) · [验证](test-report.md#numeric-log-planning-20261211) · [耗时](performance-report-2026-10-30.md#numeric-log-planning-cost-20261211)
+
 ## 2026-12-11 · 支持 `trim_scale(numeric)`
 
 精确小数可以去掉末尾补齐的零，而不必组合计算小数位和舍入函数。支持列、算式、预编译参数和保存的默认值。不会转成浮点数，也不会改变数据文件格式。[用法](MANUAL.md#trim-decimal-zeros) · [验证](test-report.md#numeric-trim-scale-20261211) · [耗时](performance-report-2026-10-30.md#numeric-trim-scale-cost-20261211)

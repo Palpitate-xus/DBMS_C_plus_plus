@@ -13425,7 +13425,8 @@ void ExprEvaluator::registerStatelessBuiltins() {
                     throw DbError("22003", "value out of range: overflow or underflow");
             }
         } else {
-            if (argument <= 0.0) throw DbError("2201E", "invalid argument for logarithm");
+            if (argument == 0.0) throw DbError("2201E", "cannot take logarithm of zero");
+            if (argument < 0.0) throw DbError("2201E", "cannot take logarithm of a negative number");
             result = baseTen ? std::log10(argument) : std::log(argument);
             if ((std::isinf(result) && !std::isinf(argument)) ||
                 (result == 0.0 && argument != 1.0))

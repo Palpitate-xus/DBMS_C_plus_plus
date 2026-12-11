@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Fold reachable builtin logarithms with constant inputs before simple query output",
+      "gap_ids": ["OPT-03", "SQL-11", "FUNC-01"],
+      "status": "partial",
+      "evidence": ["src/expression/prepared_query_execution.cpp", "src/main.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/numeric_log_constant_protocol_e2e_test.py", "tests/numeric_log_default_restart_protocol_e2e_test.py", "tests/prepared_constant_planning_test.cpp"],
+      "verification": [
+        "Fold proven builtin logarithms with genuine constant inputs. Reuse the typed read receiver, preserve runtime row prefixes and leave user routines and unreachable branches unexecuted during planning.",
+        "Pass 71 targeted controls locally and on PostgreSQL 18.6. The previously failing restart fixture passes 52 local controls and 49 reference controls without changing its assertions.",
+        "With 96 results, median wall time is 713.28 to 37.84 ms for a constant logarithm, and 416.04 to 218.00 ms for the column-input control. No claim of full extended-protocol planning-stage parity."
+      ]
+    },
+    {
       "issue": "2026-12-11 Add PostgreSQL-compatible trim_scale for exact NUMERIC values",
       "gap_ids": ["TYPE-01", "FUNC-01"],
       "status": "partial",

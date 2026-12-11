@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 对数常量由查询规划处理
+
+内置 `ln`、`log` 和 `log10` 的固定参数可以在执行前计算。保留空值、精确小数和浮点重载，逐行计算仍返回实际执行到错误前的结果。`OPT-03` 和 `SQL-11` 保持部分实现。没有接入任意不可变函数，也没有统一扩展协议 Bind 和 Execute 的规划阶段。[验证](test-report.md#numeric-log-planning-20261211) · [耗时](performance-report-2026-10-30.md#numeric-log-planning-cost-20261211)
+
 ## 2026-12-11 · `trim_scale` 直接返回精确小数
 
 新增 `trim_scale(numeric)`，只去掉小数末尾的零，仍以 `numeric` 输出。覆盖标量、表列、组合算式、预编译参数和保存的默认值。`TYPE-01`、`FUNC-01` 继续列为部分实现，未扩大现有精度上限或变更数值存储格式。[验证](test-report.md#numeric-trim-scale-20261211) · [耗时](performance-report-2026-10-30.md#numeric-trim-scale-cost-20261211)

@@ -2950,6 +2950,19 @@ GROUP BY p.category;
 
 实际计划中的 `integerDistinctSort` 显示是否使用 `external merge`（临时文件归并）。`integerDistinctSpoolRows` 统计交给这道排序处理的记录，可能包含重复值，并不是最终不同值的个数。其他类型、仍需保留输入顺序的汇总函数和其他执行路径不一定有同样的内存限制。[测试结果](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
 
+<a id="constant-logarithms"></a>
+### 对固定数字求对数
+
+如果一列结果都是同一个固定数字的对数，数据库可以直接复用算好的值。用表里的字段作为参数时，仍按行计算。
+
+```sql
+SELECT ln(2::numeric) AS natural_log;
+SELECT log(2, 8) AS base_two_log;
+SELECT ln(-1::numeric);
+```
+
+前两条返回 `0.6931471805599453` 和 `3.0000000000000000`。最后一条会先报错，不返回表头。对固定的负数取对数，即使加上 `LIMIT 0`，也会报这个错。[测试结果](test-report.md#numeric-log-planning-20261211)
+
 <a id="trim-decimal-zeros"></a>
 ### 去掉小数末尾多余的零
 

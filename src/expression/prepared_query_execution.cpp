@@ -6,6 +6,7 @@
 #include "common/Config.h"
 #include "common/DbError.h"
 #include "expression/ArrayDatumInput.h"
+#include "expression/LogarithmFunctions.h"
 #include "expression/CompoundValueOps.h"
 #include "expression/RecordFieldUpdate.h"
 #include "expression/NamedRecordInput.h"
@@ -577,6 +578,12 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
             ?roles->immutableBuiltin(call):std::string{};
         if(!builtin.empty()) {
             FunctionCallExpr operation;operation.funcName=builtin;operation.schema="pg_catalog";
+            // Unary logarithms use the same type for input and result. The
+            // two-argument LOG has only the NUMERIC overload. Preserve that
+            // selected overload when replaying evaluated constant arguments.
+            const auto target=builtin=="factorial" ? std::string{"bigint"} :
+                (builtin=="abs" || builtin=="gcd" || builtin=="lcm" || isLogarithmScalarName(builtin))
+                    ?roles->resultType(call):std::string{};
             for(size_t i=0;i<constants.size();++i) {
                 auto value=constants[i];
                 // A SQL UNKNOWN string remains UNKNOWN while resolving a
@@ -591,9 +598,6 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
                 // not the literal evaluator's temporary VARCHAR datum.
                 // FACTORIAL differs: its input is BIGINT, not its NUMERIC
                 // result. Keep the declaration selected before folding.
-                const auto target=builtin=="factorial" ? std::string{"bigint"} :
-                    (builtin=="abs" || builtin=="gcd" || builtin=="lcm")
-                        ?roles->resultType(call):std::string{};
                 if(!target.empty() && ExprHelper::canonicalResultTypeName(value.typeName)!=target) {
                     auto cast=std::make_unique<CastExpr>();cast->typeName=target;cast->implicit=true;
                     cast->operand=std::move(argument);argument=std::move(cast);
@@ -1682,22 +1686,31 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
         },
         [&](const FunctionCallExpr* call)->std::string {
             CatalogManager::QualifiedName name;
-            if(!CatalogManager::parseQualifiedName(call->funcName,name,true) ||
-               (name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
+            if(!CatalogManager::parseQualifiedName(call->funcName,name,true))return {};
+            const bool logarithm = isLogarithmScalarName(name.name);
+            if((!logarithm && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
+               (logarithm && call->args.size()!=1 && !(name.name=="log" && call->args.size()==2)) ||
                ((name.name=="gcd" || name.name=="lcm") && call->args.size()!=2) ||
                ((name.name=="abs" || name.name=="factorial") && call->args.size()!=1) ||
                (name.name=="array_position" && call->args.size()!=2 && call->args.size()!=3) ||
                (name.name=="array_positions" && call->args.size()!=2) ||
                !call->namedArgs.empty() || call->hasOver || call->filter ||
-               call->distinct || !call->orderBy.empty() || !evaluator_.hasScalarFunction(call,engine_))return {};
+               call->distinct || !call->orderBy.empty() || (logarithm && !call->aggregateOrderKeys.empty()) ||
+               !evaluator_.hasScalarFunction(call,engine_))return {};
             FunctionCallExpr builtin;builtin.funcName=name.name;builtin.schema="pg_catalog";
             for(const auto& argument:call->args) {
                 auto declaration=std::make_unique<ParameterExpr>();
                 declaration->declaredType=ExprHelper::inferParsedInputType(argument.get(),{},database_,engine_);
                 declaration->origin=ParameterOrigin::MetadataPlaceholder;builtin.args.push_back(std::move(declaration));
             }
-            if((name.name=="array_position" || name.name=="array_positions" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial") &&
+            if((logarithm || name.name=="array_position" || name.name=="array_positions" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial") &&
                evaluator_.scalarFunctionIdentity(call,engine_).rfind("builtin",0)!=0)return {};
+            if(logarithm) {
+                const auto type=ExprHelper::canonicalResultTypeName(
+                    ExprHelper::inferParsedResultType(call,{},database_,engine_));
+                if((type!="numeric" && type!="double precision") ||
+                   evaluator_.scalarFunctionVolatility(call,engine_)!='i')return {};
+            }
             if(name.name=="gcd" || name.name=="lcm") {
                 const auto type=ExprHelper::canonicalResultTypeName(
                     ExprHelper::inferParsedResultType(call,{},database_,engine_));

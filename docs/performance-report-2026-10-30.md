@@ -4,6 +4,26 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="numeric-log-planning-cost-20261211"></a>
+## 2026-12-11 · 固定数字的对数只计算一次
+
+PostgreSQL 可以在规划时计算固定的不可变函数，SQLite 可以把固定的确定性函数移出循环，DuckDB 也有将固定表达式换成结果的优化。本轮只将确认身份的内置对数函数接入本库已有的常量计算，不改变对数的数学实现。[PostgreSQL 函数可变性](https://www.postgresql.org/docs/18/xfunc-volatility.html) · [SQLite 函数标志](https://www.sqlite.org/c3ref/c_deterministic.html) · [DuckDB 优化器](https://duckdb.org/2024/11/14/optimizers)
+
+测试表 `log_cost(id int NOT NULL,n numeric NOT NULL)` 有 96 行，以 `id=(53*j)%96` 打乱写入，每批 32 行。每行的 `n` 都保存精确值 `2.0000000000000000000000000000000001`。两版均以 GCC 13.3、C++17 和 `-O0` 构建，客户端和服务端固定在同一 CPU。旧版为 `80cd9b08`。各查询先预热两轮，再反转顺序交替测九轮，逐次验证 96 个结果、类型和命令标签。
+
+```sql
+SELECT ln(CAST('2.0000000000000000000000000000000001' AS numeric)) AS v
+FROM log_cost ORDER BY id;
+SELECT ln(n) AS v FROM log_cost ORDER BY id;
+```
+
+| 96 行查询 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 对固定数字求对数 | 713.28 ms | 37.84 ms |
+| 用列值逐行求对数 | 416.04 ms | 218.00 ms |
+
+固定数字查询在本组样本里少用约 95% 的时间。列值对照也变快，该类查询走了有类型的执行路径，但仍按行求对数，不能把这组收益归到常量计算。计时包含通过协议返回 96 行的时间，不是只计数学函数内部耗时。
+
 <a id="numeric-trim-scale-cost-20261211"></a>
 ## 2026-12-11 · 去掉小数末尾的零，不必重复计算
 

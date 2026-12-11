@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 查日志列表，不必读大段正文
+
+按时间查最新几条日志时，如果只看编号和时间，数据库可以跳过长正文。点开某条日志时，再查正文就行。
+
+[用法示例](../MANUAL.md#list-events-without-body) · [测试结果](../test-report.md#ordered-page-projection-20261211) · [耗时对照](../performance-report-2026-10-30.md#ordered-page-projection-cost-20261211)
+
 ## 2026-12-11 · 翻日志可以只看一台设备
 
 查最新几条日志时，数据库会跳过其他设备的记录，继续找够这一页。不匹配的日志不会占掉名额。
