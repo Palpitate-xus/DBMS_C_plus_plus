@@ -36,6 +36,28 @@ inline bool nullWord(std::string_view value) {
         (value[1] == 'u' || value[1] == 'U') && (value[2] == 'l' || value[2] == 'L') &&
         (value[3] == 'l' || value[3] == 'L');
 }
+// The source string must live unchanged while this view is used.
+struct ElementSpan {
+    std::string_view bytes;
+    bool quoted, escaped;
+    bool isNull() const { return !quoted && !escaped && nullWord(bytes); }
+    std::optional<std::string> decode() const {
+        if (isNull()) return std::nullopt;
+        if (!escaped) return std::string(bytes);
+        std::string result;
+        result.reserve(bytes.size());
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            if (bytes[i] == '\\') ++i;
+            result += bytes[i];
+        }
+        return result;
+    }
+};
+struct FlatArray {
+    std::vector<Dimension> dimensions;
+    std::vector<ElementSpan> elements;
+    bool hasNull = false;
+};
 inline std::string quote(const std::string& value) {
     bool quoted=value.empty() || nullWord(value);
     for(unsigned char ch:value)quoted=quoted || space(ch) || ch==',' || ch=='{' || ch=='}' || ch=='"' || ch=='\\';
@@ -61,6 +83,7 @@ inline std::string render(const Literal& literal) {
 
 class Parser {
     static constexpr size_t maxDimensions = 6;
+    enum class Read { Render, Select, Flat };
     struct Shape {
         std::array<Dimension, maxDimensions> dimensions{};
         size_t rank = 0;
@@ -69,25 +92,10 @@ class Parser {
                                                     other.dimensions.begin());
         }
     };
-    struct Scalar {
-        std::string_view bytes;
-        bool quoted, escaped;
-        std::optional<std::string> decode() const {
-            if (!quoted && !escaped && nullWord(bytes)) return std::nullopt;
-            if (!escaped) return std::string(bytes);
-            std::string result;
-            result.reserve(bytes.size());
-            for (size_t i = 0; i < bytes.size(); ++i) {
-                if (bytes[i] == '\\') ++i;
-                result += bytes[i];
-            }
-            return result;
-        }
-    };
     struct Selection {
         const std::vector<int32_t>& subscripts;
         const Shape& declared;
-        std::optional<Scalar> selected;
+        std::optional<ElementSpan> selected;
         size_t flatIndex = 0, selectedIndex = 0;
         bool includes(size_t depth, size_t position) const {
             if (depth >= subscripts.size()) return false;
@@ -112,7 +120,7 @@ class Parser {
         }
         return static_cast<int32_t>(negative?-static_cast<int64_t>(magnitude):static_cast<int64_t>(magnitude));
     }
-    Scalar scalar() {
+    ElementSpan scalar() {
         bool escaped=false;
         const bool quoted=input_[position_]=='"';
         size_t first=position_,last=position_;
@@ -149,10 +157,11 @@ class Parser {
         return {std::string_view(input_).substr(first,last-first),quoted,escaped};
     }
 
-    // Both consumers follow the same grammar. In selection mode the scan
-    // checks the entire shape and syntax but keeps only the matching span.
-    template<bool renderAll, class Transform>
-    Shape body(size_t depth, Literal* output, Selection* selection, bool matched, Transform transform) {
+    // All consumers follow the same grammar and boundary checks. A flat
+    // read keeps spans in row-major order without rebuilding nested literals.
+    template<Read mode, class Transform>
+    Shape body(size_t depth, Literal* output, Selection* selection, FlatArray* flat,
+               bool matched, Transform transform) {
         if(depth>=maxDimensions)throw DbError("54000","number of array dimensions exceeds the maximum allowed (6)");
         whitespace();
         if(position_==input_.size() || input_[position_]!='{')malformed();
@@ -162,7 +171,7 @@ class Parser {
         bool nested=false;
         if(position_<input_.size() && input_[position_]=='}') {
             ++position_;
-            if constexpr(renderAll)output->body="{}";
+            if constexpr(mode==Read::Render)output->body="{}";
             Shape empty;
             empty.rank=1;
             return empty;
@@ -173,29 +182,32 @@ class Parser {
             const bool childArray=input_[position_]=='{';
             if(count && nested!=childArray)malformed();
             bool matchesElement=false;
-            if constexpr(!renderAll)matchesElement=matched && selection->includes(depth,count);
+            if constexpr(mode==Read::Select)matchesElement=matched && selection->includes(depth,count);
             if(childArray) {
                 Shape childShape;
-                if constexpr(renderAll) {
+                if constexpr(mode==Read::Render) {
                     Literal child;
-                    childShape=body<true>(depth+1,&child,nullptr,false,transform);
+                    childShape=body<mode>(depth+1,&child,nullptr,nullptr,false,transform);
                     output->elements.push_back(std::move(child.body));
-                } else childShape=body<false>(depth+1,nullptr,selection,matchesElement,nullptr);
+                } else childShape=body<mode>(depth+1,nullptr,selection,flat,matchesElement,nullptr);
                 if(!count)children=childShape;
                 else if(!(children==childShape))malformed();
             } else {
                 const auto field=scalar();
-                if constexpr(renderAll) {
+                if constexpr(mode==Read::Render) {
                     auto value=field.decode();
                     if constexpr(!std::is_same_v<Transform,std::nullptr_t>)
                         if(value) (*transform)(*value);
                     output->elements.push_back(value?quote(*value):"NULL");
-                } else {
+                } else if constexpr(mode==Read::Select) {
                     if(matchesElement && depth+1==selection->subscripts.size()) {
                         selection->selected=field;
                         selection->selectedIndex=selection->flatIndex;
                     }
                     ++selection->flatIndex;
+                } else {
+                    flat->hasNull = flat->hasNull || field.isNull();
+                    flat->elements.push_back(field);
                 }
             }
             ++count;nested=childArray;whitespace();
@@ -207,7 +219,7 @@ class Parser {
         }
         if(count>static_cast<size_t>(std::numeric_limits<int32_t>::max()))
             throw DbError("54000","array size exceeds the maximum allowed");
-        if constexpr(renderAll) {
+        if constexpr(mode==Read::Render) {
             output->body="{";
             for(size_t i=0;i<count;++i){if(i)output->body+=',';output->body+=output->elements[i];}
             output->body+='}';
@@ -253,7 +265,7 @@ public:
     Literal parse(Transform transform = nullptr) {
         const auto declared=declaredShape();
         Literal output;
-        const auto shape=finish(declared,body<true>(0,&output,nullptr,false,transform));
+        const auto shape=finish(declared,body<Read::Render>(0,&output,nullptr,nullptr,false,transform));
         if(!shape.rank) {
             output.body="{}";output.elements.clear();
         } else {
@@ -264,12 +276,21 @@ public:
     std::optional<SelectedElement> subscript(const std::vector<int32_t>& subscripts) {
         const auto declared=declaredShape();
         Selection selection{subscripts,declared,std::nullopt};
-        const auto shape=finish(declared,body<false>(0,nullptr,&selection,true,nullptr));
+        const auto shape=finish(declared,body<Read::Select>(0,nullptr,&selection,nullptr,true,nullptr));
         if(!shape.rank || shape.rank!=subscripts.size() || !selection.selected)return std::nullopt;
         return SelectedElement{selection.selectedIndex,selection.selected->decode()};
     }
+    FlatArray flat() {
+        const auto declared=declaredShape();
+        FlatArray output;
+        const auto shape=finish(declared,body<Read::Flat>(0,nullptr,nullptr,&output,false,nullptr));
+        output.dimensions.assign(shape.dimensions.begin(),shape.dimensions.begin()+shape.rank);
+        return output;
+    }
 };
 inline Literal parse(const std::string& input){return Parser(input).parse();}
+inline FlatArray parseFlat(const std::string& input) { return Parser(input).flat(); }
+inline FlatArray parseFlat(std::string&&) = delete;
 template<class Transform>
 std::string mapElements(const std::string& input, Transform transform) {
     return render(Parser(input).parse(&transform));

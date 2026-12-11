@@ -2,6 +2,7 @@
 
 #include "commands/TableManage.h"
 #include "executor/SortSpill.h"
+#include "expression/CompoundValueOps.h"
 #include "expression/ExprEvaluator.h"
 
 #include <limits>
@@ -70,13 +71,13 @@ struct ValueHeader {
     uint64_t type=0,value=0,collation=0,elements=0,fields=0,arrayValues=0,dimensions=0;
     uint32_t oid=0,validatedArrayDomainOid=0;
     uint8_t isNull=0,hasOid=0,hasFields=0,hasCompound=0,hasArray=0,hasType=0;
-    uint8_t bitmapPresent=0,bitmap=0;
+    uint8_t bitmapPresent=0,bitmap=0,storedRecordArrayText=0;
     uint8_t collationUsesSystemLocale=0;
 };
 struct ElementHeader {uint32_t oid=0;uint8_t present=0;};
 struct TypeHeader {
     uint64_t fields=0;
-    uint32_t actual=0,codec=0;
+    uint32_t actual=0,codec=0,nameLength=0;
     int32_t modifier=-1;
     int16_t size=-1;
     uint8_t kind=0,enumType=0,output=0,element=0;
@@ -120,6 +121,7 @@ inline size_t typeBytes(const DatumType& root) {
     visitTypes(root,[&](const DatumType& type) {
         bytes=addBytes(bytes,multiplyBytes(type.recordFields.capacity(),sizeof(DatumType)));
         if(type.arrayElement)bytes=addBytes(bytes,sizeof(DatumType)+2*sizeof(void*));
+        if(!type.qualifiedScalarName.empty())bytes=addBytes(bytes,type.qualifiedScalarName.capacity()+1);
     });
     return bytes;
 }
@@ -198,7 +200,10 @@ inline void writeType(sort_detail::Writer& writer,const DatumType& type) {
         TypeHeader h{};std::memset(static_cast<void*>(&h),0,sizeof(h));
         h.actual=node.actualOid;h.codec=node.codecOid;h.size=node.codecSize;h.modifier=node.effectiveTypeMod;
         h.kind=static_cast<uint8_t>(node.kind);h.enumType=node.enumType;h.output=node.hasBinaryOutput;
+        if(node.qualifiedScalarName.size()>UINT32_MAX)invalid("datum type name extent");
+        h.nameLength=static_cast<uint32_t>(node.qualifiedScalarName.size());
         h.element=bool(node.arrayElement);h.fields=node.recordFields.size();writer.scalar(h);
+        if(h.nameLength)writer.append(node.qualifiedScalarName.data(),h.nameLength);
     });
 }
 struct TypeNode {DatumType value;uint64_t fields;bool element;};
@@ -206,11 +211,13 @@ inline TypeNode readTypeNode(sort_detail::Reader& reader) {
     const auto h=reader.scalar<TypeHeader>();
     if(h.kind>static_cast<uint8_t>(DatumKind::Array) || h.enumType>1 || h.output>1 || h.element>1)invalid("datum type flags");
     uint64_t remaining=reader.remaining();
+    requireCount(h.nameLength,1,std::string{}.max_size(),remaining);
     requireCount(h.fields,sizeof(TypeHeader),std::vector<DatumType>{}.max_size(),remaining);
     requireCount(h.element,sizeof(TypeHeader),1,remaining);
     DatumType type;type.actualOid=h.actual;type.codecOid=h.codec;type.codecSize=h.size;
     type.effectiveTypeMod=h.modifier;type.kind=static_cast<DatumKind>(h.kind);
     type.enumType=h.enumType;type.hasBinaryOutput=h.output;type.recordFields.reserve(static_cast<size_t>(h.fields));
+    if(h.nameLength)type.qualifiedScalarName=readString(reader,h.nameLength);
     return {std::move(type),h.fields,h.element!=0};
 }
 inline DatumTypePtr readType(sort_detail::Reader& reader) {
@@ -245,6 +252,7 @@ inline void writeValue(sort_detail::Writer& writer,const ExprValue& value) {
             h.validatedArrayDomainOid=data.validatedArrayDomainOid;
             h.arrayValues=data.arrayElements?data.arrayElements->size():0;h.dimensions=data.dimensions.size();
             h.bitmapPresent=data.arrayNullBitmap.has_value();h.bitmap=data.arrayNullBitmap.value_or(false);
+            h.storedRecordArrayText=data.storedRecordArrayText;
         }
         writer.scalar(h);writer.append(cell.typeName.data(),cell.typeName.size());
         writer.append(cell.value.data(),cell.value.size());writer.append(cell.collation.data(),cell.collation.size());
@@ -263,8 +271,11 @@ struct ValueNode {
 inline ValueNode readNode(sort_detail::Reader& reader) {
     const auto h=reader.scalar<ValueHeader>();
     if(h.isNull>1 || h.hasOid>1 || h.hasFields>1 || h.hasCompound>1 || h.hasArray>1 || h.hasType>1 || h.bitmapPresent>1 || h.bitmap>1 ||
-       h.collationUsesSystemLocale>1 || (!h.hasOid && h.oid) || (!h.hasFields && h.fields) || (!h.hasArray && h.arrayValues) ||
+       h.collationUsesSystemLocale>1 || h.storedRecordArrayText>1 ||
+       (!h.hasOid && h.oid) || (!h.hasFields && h.fields) || (!h.hasArray && h.arrayValues) ||
        (!h.bitmapPresent && h.bitmap) || (!h.hasCompound && (h.hasArray || h.hasType || h.dimensions || h.bitmapPresent)) ||
+       (h.storedRecordArrayText && (!h.hasCompound || !h.hasType || h.isNull || h.hasFields || h.hasArray ||
+                                  h.hasOid || h.dimensions || h.validatedArrayDomainOid)) ||
        (h.validatedArrayDomainOid && (!h.hasCompound || !h.hasType || h.hasFields ||
             h.hasOid || h.hasArray==h.isNull)) || h.dimensions>6)
         invalid("value flags");
@@ -307,7 +318,10 @@ inline ValueNode readNode(sort_detail::Reader& reader) {
             data->arrayElements.emplace();data->arrayElements->reserve(static_cast<size_t>(h.arrayValues));
         } else if(h.dimensions || h.arrayValues)invalid("array payload presence");
         if(h.bitmapPresent)data->arrayNullBitmap=h.bitmap!=0;
+        data->storedRecordArrayText=h.storedRecordArrayText!=0;
         value.compound=data;
+        if(data->storedRecordArrayText && !compound_value_detail::storedRecordArrayElement(value))
+            invalid("stored record array identity");
     }
     return {std::move(value),h.fields,h.arrayValues,std::move(data)};
 }

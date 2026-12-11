@@ -249,7 +249,36 @@ int main() {
             copy.recordFields->size() == 1025 && copy.recordFields->capacity() == 1025 &&
             codec::valueBytes(copy) <= codec::valueBytes(capacity));
     }
-    assert(checked == 51);
+    {
+        auto record = std::make_shared<DatumType>();
+        record->kind = DatumKind::Record;
+        record->actualOid = record->codecOid = 16253;
+        record->hasBinaryOutput = true;
+        record->qualifiedScalarName = "example.\"mixed case\"";
+        auto array = std::make_shared<DatumType>();
+        array->kind = DatumKind::Array;
+        array->actualOid = array->codecOid = 16254;
+        array->arrayElement = record;
+        auto data = std::make_shared<CompoundDatum>();
+        data->type = array;
+        data->storedRecordArrayText = true;
+        ExprValue cell("example.\"mixed case\"[]", "[-7:-6]={(),NULL}");
+        cell.compound = data;
+        sort_detail::File file; sort_detail::Writer writer(file.fd(), 17);
+        codec::writeValue(writer, cell); writer.flush();
+        sort_detail::Reader reader(file.fd(), 0, writer.position(), 19);
+        const auto copy = codec::readValue(reader);
+        const auto stored = compound_value_detail::storedRecordArrayElement(copy);
+        check("stored array retains certified storage text and named declaration", sameValue(cell, copy) &&
+            copy.compound && !copy.compound->arrayElements && stored && stored->actualOid == record->actualOid &&
+            stored->qualifiedScalarName == record->qualifiedScalarName && !reader.remaining());
+        check("temporary codec rejects storage marker without array declaration", malformed([&](auto& bad) {
+            codec::ValueHeader header{};
+            header.hasType = header.hasCompound = header.storedRecordArrayText = 1;
+            bad.scalar(header); codec::writeType(bad, *record);
+        }, readCell));
+    }
+    assert(checked == 53);
     std::cout << "TYPED_SORT_SPILL_CODEC_COMPLETE " << checked << " FAILURES " << failures << '\n';
     return failures ? 1 : 0;
 }

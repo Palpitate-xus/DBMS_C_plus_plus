@@ -1,6 +1,7 @@
 #include "PostgresProtocol.h"
 #include "expression/ExprEvaluator.h"
 #include "expression/CompoundValueOps.h"
+#include "commands/TableManage.h"
 #include "common/DateType.h"
 #include "common/InternalCharCodec.h"
 #include "common/TemporalStorageCodec.h"
@@ -981,9 +982,14 @@ bool PostgresProtocol::DataRowBatch::append(const std::vector<std::string>& valu
                                            const std::vector<ExprValue>* owningValues) {
     if (writeFailed_) return false;
     const auto start = bytes_.size();
-    if (!appendDataRow(bytes_, values, columns_, nulls, owningValues)) {
+    try {
+        if (!appendDataRow(bytes_, values, columns_, nulls, owningValues)) {
+            bytes_.resize(start);
+            return false;
+        }
+    } catch (const DbError&) {
         bytes_.resize(start);
-        return false;
+        throw;
     }
     constexpr size_t targetBytes = 8192;
     return bytes_.size() < targetBytes || flush();

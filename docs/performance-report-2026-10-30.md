@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="stored-record-array-binary-cost-20261211"></a>
+## 2026-12-11 · 读取整张清单的二进制结果
+
+PostgreSQL 18.6 先发送数组维度、下标和元素的类型，再逐项写入。复合记录保留未删除字段的类型，即便字段为空也写入类型编号。DuckDB 的 C 接口从已保留类型的子列和有效位读取清单与记录。SQLite 的 JSONB 可避免反复解析 JSON，但它不是 PostgreSQL 的二进制格式。本库先按现在的定义整理旧字段，然后由编码器扫描一次清单，记下各项位置，再逐项读取字段。编码器不重建各层数组文本，也不用同时保存所有已解码的记录。[PostgreSQL 数组发送](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/arrayfuncs.c#L1457-L1554) · [PostgreSQL 记录发送](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/rowtypes.c#L641-L758) · [DuckDB C 接口](https://duckdb.org/docs/current/clients/c/vector) · [SQLite JSONB](https://sqlite.org/json1.html#jsonb)
+
+完整查询用 `050bf96a` 和新版的同机 C++17 `-O0` 构建。建表 `bench_package_rows(k int PRIMARY KEY, parts bench_package_item[])`，类型起初为 `(n int, tag text)`。每行清单用二维下标，第二维从 `3` 起有 6 项，第一维从 `-2` 起。每行第二项为空，其他项为 `(序号,box-补足两位的序号-商品-abcdef)`。插入后给 `bench_package_item` 加 `active boolean`，随后重复 `SELECT k,parts FROM bench_package_rows ORDER BY k`。两版使用同一逻辑 CPU，交换建表顺序，轮换三种请求的顺序。每种请求每轮预热两次、计时五次，逐次验证所有列、类型编号和结果字节。旧版对相同二进制请求返回 `0A000`，所以只把它的文本结果作为可比的旧版对照。
+
+合计 60 次计时。每格为两轮的客户端中位耗时，单位为毫秒。大小仅统计结果行数据包，不含结果列说明和结束消息。
+
+| 行数 × 每行项数 | 旧版文本 | 新版文本 | 新版二进制 | 文本字节 | 二进制字节 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 96 × 12 | 61.7 / 70.3 | 63.4 / 72.4 | 116.0 / 113.2 | 33,687 | 64,032 |
+| 384 × 24 | 152.9 / 137.5 | 158.5 / 108.0 | 419.1 / 369.5 | 269,844 | 514,176 |
+
+这个数据里，二进制结果带有每项和每个字段的长度与类型，约是文本包的 1.9 倍，耗时也更长。新增的是程序直接读取各字段的能力，没有测到端到端提速。旧版文本和新版文本的结果大小相同，耗时没有一致变化。两版是调试构建，数字也不代表 PostgreSQL 性能。
+
+另用 C++17 `-O2` 单独对比一个解析步骤。共同输入是 128 个带负下标、引号、反斜杠、UTF-8 和空项的清单，形状为 `8 × 12` 或 `4 × 8 × 12`。基线先构造标准文本，再按层解析其中的子清单并解出每项。新版直接扫描同一正文得到位置，再解出每项。逐组比较形状、项数和内容的摘要。固定逻辑 CPU，每种方式每轮读取 2,048 个清单，先预热一轮，再交替顺序采八轮。中位耗时从 293.2 降到 50.7 毫秒、从 1,417.9 降到 166.3 毫秒。这只衡量解析，不含旧字段整理、整数编码、网络或客户端读取。[功能测试](test-report.md#stored-record-array-binary-20261211)
+
 <a id="stored-array-projection-demand-cost-20261211"></a>
 ## 2026-12-11 · 只读普通查询用到的列和清单项
 

@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Send whole stored named-record arrays in ordinary binary results",
+      "gap_ids": ["TYPE-16", "TYPE-17", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/network/OwnedBinaryDatum.inc", "src/common/SqlArrayText.h", "src/executor/TypedSortSpill.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_record_array_evolution_protocol_e2e_test.py", "tests/stored_array_projection_demand_protocol_e2e_test.py", "tests/array_binary_result_test.cpp", "tests/typed_sort_spill_codec_test.cpp"],
+      "verification": [
+        "Compare complete array and record result frames to PostgreSQL 18.6, including evolving stored records and each server's own type IDs. Repeat after two old-directory upgrades and after committed and uncommitted changes followed by forced restart.",
+        "Real spilled sorts retain stored array identity. A corrupt row emits no partial frame and preserves the previous accepted result prefix. Binary inputs, enum arrays and other compound source families are not claimed."
+      ]
+    },
+    {
       "issue": "2026-12-11 Read requested columns and stored record-array elements on demand",
       "gap_ids": ["QRY-01", "TYPE-16", "TYPE-17"],
       "status": "partial",

@@ -1,5 +1,6 @@
 #include "network/PostgresProtocol.h"
 #include "catalog/catalog.h"
+#include "expression/ArrayDatumInput.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -47,7 +48,8 @@ Bytes array(uint32_t oid, const std::vector<Bytes>& elements,
 }
 
 void check(uint32_t oid, const std::string& literal, const Bytes& expected,
-           bool sqlNull = false, bool accepted = true, int16_t format = 1) {
+           bool sqlNull = false, bool accepted = true, int16_t format = 1,
+           const dbms::DatumTypePtr& declaration = {}, const std::vector<dbms::ExprValue>* typed = nullptr) {
     ++controls;
     int fds[2];
     require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
@@ -59,8 +61,9 @@ void check(uint32_t oid, const std::string& literal, const Bytes& expected,
     dbms::PgColumnDescription column;
     column.typeOid = oid;
     column.formatCode = format;
+    column.typeMetadata = declaration;
     const std::string context = "control " + std::to_string(controls) + " oid " + std::to_string(oid) + " " + literal;
-    const bool sent = protocol.sendDataRow({literal}, {column}, {sqlNull});
+    const bool sent = protocol.sendDataRow({literal}, {column}, {sqlNull}, typed);
     require(sent == accepted, context + " acceptance");
     if (!accepted) {
         uint8_t byte = 0;
@@ -131,6 +134,30 @@ int main() {
     check(1007, "{1}", {}, false, false, 2);
     check(1007, "{1,2}", {'{','1',',','2','}'}, false, true, 0);
     check(1009, "NULL", {}, true, true, 0);
-    require(controls == 190, "control coverage");
+    auto item = std::make_shared<dbms::DatumType>();
+    item->actualOid = item->codecOid = 17001;
+    item->kind = dbms::DatumKind::Record;
+    item->hasBinaryOutput = true;
+    item->qualifiedScalarName = "public.parcel_item";
+    item->recordFields.emplace_back();
+    item->recordFields.back().actualOid = item->recordFields.back().codecOid = 23;
+    item->recordFields.back().hasBinaryOutput = true;
+    auto recordArray = std::make_shared<dbms::DatumType>();
+    recordArray->actualOid = recordArray->codecOid = 17002;
+    recordArray->kind = dbms::DatumKind::Array;
+    recordArray->hasBinaryOutput = true;
+    recordArray->arrayElement = item;
+    std::vector<dbms::ExprValue> carried{{"public.parcel_item[]", "[-1:0]={(1),NULL}"}};
+    check(17002, carried[0].value, {}, false, false, 1, recordArray, &carried);
+    require(dbms::compound_value_detail::decodeArrayStorageInput(carried[0], recordArray), "storage origin");
+    check(17002, carried[0].value, array(17001, {hex("00000001000000170000000400000001"),{}},
+          {false,true}, {{2,-1}}), false, true, 1, recordArray, &carried);
+    auto wrongArray = std::make_shared<dbms::DatumType>(*recordArray);
+    wrongArray->actualOid = wrongArray->codecOid = 17003;
+    check(17003, carried[0].value, {}, false, false, 1, wrongArray, &carried);
+    carried[0].value = "{}";
+    check(17003, "{}", {}, false, false, 1, wrongArray, &carried);
+    check(17002, "{}", array(17001, {}, {}, {}), false, true, 1, recordArray, &carried);
+    require(controls == 195, "control coverage");
     std::cout << "[ARRAY BINARY RESULT] all " << controls << " native controls passed\n";
 }

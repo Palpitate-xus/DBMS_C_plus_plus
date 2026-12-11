@@ -1,5 +1,6 @@
-// Actual owning datums and immutable declaration metadata only. There is no
-// catalog/search_path lookup, text-to-record reconstruction or execution owner.
+// Actual owning datums and immutable declaration metadata only. A certified
+// heap array can load a child from its own storage text and declaration here.
+// Arbitrary rendered text, name lookup, and execution owners are not inputs.
 // An iterative stack avoids consuming the C++ stack for nested records/arrays.
 bool encodeOwnedBinaryDatum(const ExprValue& root,const DatumType& declaration,
                             const PgColumnDescription& presentation,
@@ -11,10 +12,18 @@ bool encodeOwnedBinaryDatum(const ExprValue& root,const DatumType& declaration,
         const DatumType* declaration;
         const DatumType* layout=nullptr;
         const std::vector<ExprValue>* children=nullptr;
-        size_t index=0,lengthOffset=absent;
+        // Certified heap arrays retain spans into the input, not an owning
+        // tree of every decoded record. Only the child being sent owns fields.
+        std::unique_ptr<sql_array_text::FlatArray> flat;
+        std::unique_ptr<ExprValue> storedElement;
+        size_t index=0,count=0,lengthOffset;
         bool started=false;
+        Frame(const ExprValue* value_, const DatumType* declaration_, size_t offset,
+              std::unique_ptr<ExprValue> owned={})
+            : value(value_), declaration(declaration_), storedElement(std::move(owned)), lengthOffset(offset) {}
     };
-    std::vector<Frame> pending{{&root,&declaration}};
+    std::vector<Frame> pending;
+    pending.emplace_back(&root,&declaration,absent);
     // Reuse a single scalar codec buffer; existing scalar encoders may assign
     // rather than append. Never let that overwrite a parent's wire header.
     std::vector<uint8_t> scalarBytes;
@@ -95,37 +104,67 @@ bool encodeOwnedBinaryDatum(const ExprValue& root,const DatumType& declaration,
                    frame.value->recordFields->size()!=type.recordFields.size() ||
                    type.recordFields.size()>maximum)return false;
                 frame.children=&*frame.value->recordFields;
-                appendRawUInt32(encoded,static_cast<uint32_t>(frame.children->size()));
+                frame.count=frame.children->size();
+                appendRawUInt32(encoded,static_cast<uint32_t>(frame.count));
             } else {
                 const auto& data=frame.value->compound;
-                if(!data || !data->arrayElements || !type.arrayElement ||
-                   !type.arrayElement->actualOid || !type.arrayElement->hasBinaryOutput ||
-                   data->dimensions.size()>6)return false;
+                if(!data || !type.arrayElement || !type.arrayElement->actualOid || !type.arrayElement->hasBinaryOutput)
+                    return false;
                 // A non-NULL array resolves its element output role before
                 // visiting elements, including an empty or all-NULL array.
-                size_t count=data->dimensions.empty()?0:1;
-                for(const auto& dimension:data->dimensions) {
+                bool nullItem;
+                if(data->arrayElements) {
+                    frame.children=&*data->arrayElements;
+                    frame.count=frame.children->size();
+                    nullItem=std::any_of(frame.children->begin(),frame.children->end(),
+                        [](const ExprValue& value){return value.isNull;});
+                } else {
+                    const auto stored=compound_value_detail::storedRecordArrayElement(*frame.value);
+                    if(!stored || type.kind!=DatumKind::Array || type.actualOid!=data->type->actualOid ||
+                       type.codecOid!=data->type->codecOid || type.arrayElement->kind!=DatumKind::Record ||
+                       type.arrayElement->actualOid!=stored->actualOid || type.arrayElement->codecOid!=stored->codecOid)
+                        return false;
+                    try {
+                        frame.flat=std::make_unique<sql_array_text::FlatArray>(sql_array_text::parseFlat(frame.value->value));
+                    } catch(const DbError& error) {
+                        if(error.sqlState()=="22P02" || error.sqlState()=="2202E")
+                            throw DbError("XX001","invalid stored composite array");
+                        throw;
+                    }
+                    frame.count=frame.flat->elements.size();
+                    nullItem=frame.flat->hasNull;
+                }
+                const auto rank=frame.flat?frame.flat->dimensions.size():data->dimensions.size();
+                if(rank>6)return false;
+                const auto dimensionAt=[&](size_t i) {
+                    if(frame.flat) {
+                        const auto& dimension=frame.flat->dimensions[i];
+                        return DatumArrayDimension{dimension.length,dimension.lower};
+                    }
+                    return data->dimensions[i];
+                };
+                size_t count=rank?1:0;
+                for(size_t i=0;i<rank;++i) {
+                    const auto dimension=dimensionAt(i);
                     if(dimension.length<=0 || count>maximum/static_cast<size_t>(dimension.length))return false;
                     const int64_t upper=static_cast<int64_t>(dimension.lower)+dimension.length-1;
                     if(upper<INT32_MIN || upper>INT32_MAX)return false;
                     count*=static_cast<size_t>(dimension.length);
                 }
-                if(count!=data->arrayElements->size())return false;
-                frame.children=&*data->arrayElements;
-                const bool nullItem=std::any_of(frame.children->begin(),frame.children->end(),
-                    [](const ExprValue& value){return value.isNull;});
+                if(count!=frame.count)return false;
                 const bool bitmap=data->arrayNullBitmap.value_or(nullItem);
                 if(nullItem && !bitmap)return false;
-                appendRawUInt32(encoded,static_cast<uint32_t>(data->dimensions.size()));
+                appendRawUInt32(encoded,static_cast<uint32_t>(rank));
                 appendRawUInt32(encoded,bitmap?1:0);
                 appendRawUInt32(encoded,type.arrayElement->actualOid);
-                for(const auto& dimension:data->dimensions) {
+                for(size_t i=0;i<rank;++i) {
+                    const auto dimension=dimensionAt(i);
                     appendRawUInt32(encoded,static_cast<uint32_t>(dimension.length));
                     appendRawUInt32(encoded,static_cast<uint32_t>(dimension.lower));
                 }
             }
         }
-        if(frame.index==frame.children->size()) {
+        if(frame.index==frame.count) {
             if(!finish())return false;
             continue;
         }
@@ -138,10 +177,22 @@ bool encodeOwnedBinaryDatum(const ExprValue& root,const DatumType& declaration,
             // but do not request or invoke that field's output codec.
             appendRawUInt32(encoded,childType->actualOid);
         } else childType=frame.layout->arrayElement.get();
-        const auto* child=&frame.children->at(index);
-        if(child->isNull) {appendRawUInt32(encoded,UINT32_MAX);continue;}
+        std::unique_ptr<ExprValue> storedChild;
+        const ExprValue* child;
+        if(frame.flat) {
+            if((index&127U)==0)checkForQueryInterrupt();
+            auto bytes=frame.flat->elements[index].decode();
+            if(!bytes) {appendRawUInt32(encoded,UINT32_MAX);continue;}
+            const auto& element=frame.value->compound->type->arrayElement;
+            storedChild=std::make_unique<ExprValue>(element->qualifiedScalarName,std::move(*bytes));
+            stored_record_detail::load(*storedChild,element);
+            child=storedChild.get();
+        } else {
+            child=&frame.children->at(index);
+            if(child->isNull) {appendRawUInt32(encoded,UINT32_MAX);continue;}
+        }
         const size_t lengthOffset=encoded.size();appendRawUInt32(encoded,0);
-        pending.push_back({child,childType,nullptr,nullptr,0,lengthOffset,false});
+        pending.emplace_back(child,childType,lengthOffset,std::move(storedChild));
     }
     return encoded.size()<=maximum;
 }

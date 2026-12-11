@@ -3963,6 +3963,11 @@ FROM parcel_lists WHERE id = 1;
 
 原下标、顺序和空项都保留。也可以改放在普通多字段记录内部的清单。表有额外索引、引用它的视图、默认值或检查约束时，本库仍拒绝此类修改。已经存在的字段不能用此办法更改数据类型。旧程序不支持读取采用新布局的目录，不要拿旧版程序打开变更后的数据目录。[测试范围](test-report.md#stored-record-array-evolution-20261211)
 
+<a id="read-whole-record-array"></a>
+### 让应用程序读回整张清单
+
+沿用上面建好的 `parcel_lists`，用 `SELECT items FROM parcel_lists WHERE id = 1` 读取整张包裹清单。`psql` 仍按文字显示。如果应用程序的数据库驱动支持自定义类型，并请求二进制结果，服务端会按原类型发送清单和每项的字段。编号仍是整数，空清单、空项和整列为 `NULL` 仍可区分。旧项按现在的字段定义返回，下标从 `0` 开始时也会保留。此处只涉及读取结果，不表示客户端可以用二进制格式上传同样的数据。[测试范围](test-report.md#stored-record-array-binary-20261211)
+
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段
 

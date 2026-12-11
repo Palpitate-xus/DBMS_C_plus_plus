@@ -1,12 +1,16 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 普通表的记录数组可返回整列二进制结果
+
+客户端按二进制读取普通表的命名记录数组时，保留实际类型、数组维度、起始下标、空项及记录字段。覆盖改过字段的老行、嵌套数组、实际磁盘排序和两种旧目录升级。`TYPE-16`、`TYPE-17`、`PROTO-04` 保持部分实现。二进制输入、域、编解码能力不足的字段、任意来源和依赖索引仍有缺口。[验证](test-report.md#stored-record-array-binary-20261211) · [耗时](performance-report-2026-10-30.md#stored-record-array-binary-cost-20261211)
+
 ## 2026-12-11 · 普通查询按需读取列和清单项
 
-算术和受测普通表达式在需要值时才读列。普通单表中，直接下标读取已改字段的记录数组时不再整理其他项。实际类型编号、空值、边界和二进制单项输出已对照 PostgreSQL 18.6。排序强制用到磁盘时也核对全部结果。复杂来源、改变索引键定义、整列二进制输出及任意展开仍未完成。`QRY-01`、`TYPE-16`、`TYPE-17` 的原状态不变。[验证](test-report.md#stored-array-projection-demand-20261211) · [耗时](performance-report-2026-10-30.md#stored-array-projection-demand-cost-20261211)
+算术和受测普通表达式在需要值时才读列。普通单表中，直接下标读取已改字段的记录数组时不再整理其他项。实际类型编号、空值、边界和二进制单项输出已对照 PostgreSQL 18.6。排序强制用到磁盘时也核对全部结果。复杂来源、改变索引键定义及任意展开仍未完成。`QRY-01`、`TYPE-16`、`TYPE-17` 的原状态不变。[验证](test-report.md#stored-array-projection-demand-20261211) · [耗时](performance-report-2026-10-30.md#stored-array-projection-demand-cost-20261211)
 
 ## 2026-12-11 · 已存数组的命名记录可以增删字段
 
-按目录中的真实类型和字段位置整理数组元素，包括内外层使用不同旧定义的情况。验证保留边界、空项、数组类型编号、提交和崩溃撤销，且已有表文件内容不变。普通记录数组的索引依赖、域以及整列二进制输出仍未完成。`TYPE-16`、`TYPE-17`、`CAT-02`、`CAT-07`、`STO-03`、`PROTO-04` 原状态不变。[示例](MANUAL.md#change-record-array-fields) · [测试](test-report.md#stored-record-array-evolution-20261211)
+按目录中的真实类型和字段位置整理数组元素，包括内外层使用不同旧定义的情况。验证保留边界、空项、数组类型编号、提交和崩溃撤销，且已有表文件内容不变。普通记录数组的索引依赖和域仍未完成。`TYPE-16`、`TYPE-17`、`CAT-02`、`CAT-07`、`STO-03`、`PROTO-04` 原状态不变。[示例](MANUAL.md#change-record-array-fields) · [测试](test-report.md#stored-record-array-evolution-20261211)
 
 ## 2026-12-11 · 带索引的普通表修改数组列类型
 
@@ -14,7 +18,7 @@
 
 ## 2026-12-11 · 从已存数组选出单条记录的字段
 
-新建列在目录中采用实际数组类型。旧列按原目录中的元素和数组关系读回，不改原文件。`TYPE-16`、`TYPE-17`、`CAT-02`、`PROTO-04` 原状态不变。完整数组的二进制输出、各项定义的修改和部分数组展开查询仍有差距。[测试结果](test-report.md#stored-record-array-subscript-20261211)
+新建列在目录中采用实际数组类型。旧列按原目录中的元素和数组关系读回，不改原文件。`TYPE-16`、`TYPE-17`、`CAT-02`、`PROTO-04` 原状态不变。带依赖对象的字段定义修改和部分数组展开查询仍有差距。[测试结果](test-report.md#stored-record-array-subscript-20261211)
 
 ## 2026-12-11 · 普通表的多层记录可改变内层字段
 

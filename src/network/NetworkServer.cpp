@@ -10340,6 +10340,27 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                                             notice.sqlState);
             }
             result.notices.clear();
+            const auto sendExecuteRows = [&](const std::vector<PgColumnDescription>& columns,
+                                             size_t first, size_t count) {
+                PostgresProtocol::DataRowBatch batch(protocol, columns);
+                bool sent = true;
+                try {
+                    for (size_t i = 0; i < count && sent; ++i)
+                        sent = appendResultRow(batch, result, first + i);
+                } catch (const DbError& error) {
+                    // A valid binary format can still encounter bad bytes in
+                    // a stored value. Keep previously accepted rows, not the
+                    // partial DataRow from the failed value.
+                    (void)batch.flush();
+                    sendExtendedProtocolError(error.sqlState(), error.message());
+                    return false;
+                }
+                if (!batch.flush() || !sent) {
+                    sendExtendedProtocolError("0A000", "binary result type is not supported");
+                    return false;
+                }
+                return true;
+            };
             if (result.error) {
                 // An unbounded Execute can deliver the typed SELECT prefix
                 // accepted before a runtime error, without a success tag.
@@ -10360,14 +10381,8 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         if (!portalState.resultFormats.empty()) columns[i].formatCode = static_cast<int16_t>(
                             portalState.resultFormats[portalState.resultFormats.size() == 1 ? 0 : i]);
                     applyTypedResultCodecMetadata(columns,result.typedRowDescriptor);
-                    PostgresProtocol::DataRowBatch batch(protocol, columns);
-                    bool sent = true;
-                    for (size_t i = portalState.rowOffset; i < result.rows.size() && sent; ++i)
-                        sent = appendResultRow(batch, result, i);
-                    if (!batch.flush() || !sent) {
-                        sendExtendedProtocolError("0A000", "binary result type is not supported");
+                    if (!sendExecuteRows(columns, portalState.rowOffset, result.rows.size() - portalState.rowOffset))
                         continue;
-                    }
                     portalState.rowOffset = result.rows.size();
                 }
                 protocol.sendErrorResponse("ERROR", result.sqlState, result.errorMessage);
@@ -10402,15 +10417,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 const size_t batchSize = maxRows == 0
                                              ? remaining
                                              : std::min(remaining, static_cast<size_t>(maxRows));
-                PostgresProtocol::DataRowBatch batch(protocol, columns);
-                bool rowsSent = true;
-                for (size_t i = 0; i < batchSize && rowsSent; ++i)
-                    rowsSent = appendResultRow(batch, result, portalState.rowOffset + i);
-                if (!batch.flush() || !rowsSent) {
-                    sendExtendedProtocolError("0A000", "binary result type is not supported");
-                    extendedQueryError = true;
-                    continue;
-                }
+                if (!sendExecuteRows(columns, portalState.rowOffset, batchSize)) continue;
                 portalState.rowOffset += batchSize;
                 if (portalState.rowOffset < result.rows.size()) {
                     protocol.sendPortalSuspended();
