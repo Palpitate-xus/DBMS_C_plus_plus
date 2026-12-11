@@ -4160,6 +4160,19 @@ ORDER BY ARRAY[ROW(weight, id)];
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
 
+<a id="order-by-computed-text"></a>
+### 按拼接后的文字排序
+
+先把联系人的姓和名拼起来，再按拼好的名字排序。
+
+```sql
+SELECT last_name || ', ' || first_name AS display_name, id
+FROM contacts
+ORDER BY display_name, id;
+```
+
+也可以写 `ORDER BY 1, id`，意思是先按第一列排，名字相同时再按编号排。如果同名输入列和输出别名同时存在，`ORDER BY display_name` 指的是输出。要按表中的原列排，可以写 `ORDER BY contacts.display_name`。如果要严格按字节顺序排，可以在整个名字表达式后写 `COLLATE "C"`。[测试范围](test-report.md#projected-text-order-20261211)
+
 <a id="first-row-per-group"></a>
 ### 每组只取一条
 

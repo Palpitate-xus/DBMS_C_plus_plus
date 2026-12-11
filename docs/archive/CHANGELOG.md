@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 清单里的数字按大小排序
+
+把重量和编号放进一份清单后，可以按重量排。重量是 2 的会排在重量是 10 的前面。
+
+[使用说明](../MANUAL.md#order-inline-record-arrays) · [测试结果](../test-report.md#anonymous-record-array-sort-20261211) · [性能报告](../performance-report-2026-10-30.md#anonymous-record-array-sort-cost-20261211)
+
 ## 2026-12-11 · 强制退出后，查询临时文件不会一直堆着
 
 大查询有时会把中间结果暂存到磁盘。新版会自动释放这些文件，也会在重启时清理旧版可能留下的空临时文件。

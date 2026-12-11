@@ -394,13 +394,10 @@ def main():
         assert slice_rows == [[None], ["NULL"], ["LINE1\nLINE2"]], \
             slice_rows
 
-        alias_values = [
-            None if row[1] is None else row[1].upper()
-            for row in expected
-        ]
-        alias_expected = [[value] for value in sorted(
-            (value for value in alias_values if value is not None),
-            key=str.casefold)] + [[None]]
+        # Match PostgreSQL with en_US.utf8, the same default as the earlier
+        # plain-alias check. Python case folding is not a collation.
+        alias_expected = [[""], ["HELLO WORLD"], [" LEAD "],
+                          ["LINE1\nLINE2"], ["NULL"], ['SAY "HI"'], [None]]
         alias_sql = (
             "SELECT upper(v) AS rendered FROM exact_table_rows "
             "ORDER BY rendered;")
@@ -409,13 +406,8 @@ def main():
         assert alias_state is None, (alias_state, alias_message)
         assert alias_rows == alias_expected, (alias_rows, alias_expected)
 
-        ordinal_values = [
-            None if row[1] is None else row[1] + "!"
-            for row in expected
-        ]
-        ordinal_expected = [[value] for value in sorted(
-            (value for value in ordinal_values if value is not None),
-            key=str.casefold, reverse=True)] + [[None]]
+        ordinal_expected = [['say "hi"!'], ["NULL!"], ["line1\nline2!"],
+                            [" lead !"], ["hello world!"], ["!"], [None]]
         ordinal_sql = (
             "SELECT v || '!' AS rendered FROM exact_table_rows "
             "ORDER BY 1 DESC NULLS LAST;")

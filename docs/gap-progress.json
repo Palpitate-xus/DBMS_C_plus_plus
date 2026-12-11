@@ -2,8 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Preserve the typed sort for projected text concatenation",
+      "gap_ids": ["SQL-10", "TYPE-04", "QRY-10"],
+      "status": "partial",
+      "evidence": ["src/main.cpp", "src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/projected_text_order_protocol_e2e_test.py", "tests/table_structured_protocol_e2e_test.py"],
+      "verification": [
+        "Keep sort admission when the syntactic array probe resolves to text. Compare binary text keys with one cached comparison per key signature.",
+        "Compare alias and ordinal sorts, per-key collations, repeat binding, small sort budgets and recovered visibility against appropriate PostgreSQL or native evidence."
+      ]
+    },
+    {
       "issue": "2026-12-11 Select the first typed row in each DISTINCT ON group",
-      "gap_ids": ["QRY-06", "QRY-08", "TYPE-16", "TYPE-17"],
+      "gap_ids": ["QRY-06", "QRY-08", "QRY-09", "TYPE-16", "TYPE-17"],
       "status": "partial",
       "evidence": ["src/parser/query_binding.cpp", "src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
       "tests": ["tests/distinct_on_order_protocol_e2e_test.py"],

@@ -21190,7 +21190,11 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
                 stringProjection = false;
             }
         }
-        if (descendants.empty() && !roles.first && !scalarOrder && !possibleArray && !needsDomainCast && !needsRelationCast &&
+        // A syntactic concatenation can be an array, JSONB, tsvector or
+        // ordinary text. Keep sort admission independent of that probe:
+        // binding can rule out the array receiver without removing ORDER BY.
+        if (descendants.empty() && !roles.first && !scalarOrder &&
+            (!possibleArray || !candidate->orderBy.empty()) && !needsDomainCast && !needsRelationCast &&
             !fromlessDemand && !possibleBitNegation && !physicalLimitDemand && !stringProjection &&
             !stringPredicate && !explicitPredicateCollation && !explicitBetween) {
             const auto schema = g_engine.getTableSchema(session.currentDB, physical);
@@ -21239,7 +21243,7 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
             };
             possibleRangeAlternatives = schema.hasPrimaryKey() &&
                 hasRangeAlternatives(hasRangeAlternatives, candidate->whereClause.get());
-            if (!typedSortDemand && !declaredPredicateCollations && !possibleRangeAlternatives && !storedCastProjection &&
+            if (!possibleArray && !typedSortDemand && !declaredPredicateCollations && !possibleRangeAlternatives && !storedCastProjection &&
                 none_of(schema.cols.begin(), schema.cols.end(),
                         [](const dbms::Column& column) { return column.isArray; })) return false;
         }

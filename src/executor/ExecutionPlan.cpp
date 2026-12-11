@@ -2571,8 +2571,11 @@ public:
             const bool same=type==ExprHelper::canonicalResultTypeName(b.typeName);
             if (same) next.structured = StructuredSortComparison::bind(type);
             if (same && (type == "text" || type == "character varying") &&
-                a.collation.empty() && b.collation.empty()) {
-                next.text.emplace("", false, false);
+                a.collation == b.collation &&
+                (a.collation.empty() || collation::isBinary(a.collation))) {
+                // All explicit built-in binary rules compare exact bytes.
+                // A missing rule still means the database's default locale.
+                next.text.emplace(a.collation, false, false);
             } else if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
                 next.kind = Entry::Kind::WalPosition;
             else if(same && type=="oid")next.kind=Entry::Kind::Oid;

@@ -4,6 +4,30 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="projected-text-order-cost-20261211"></a>
+## 2026-12-11 · 拼接文字后的排序耗时
+
+PostgreSQL 先分清排序引用的是输入列、输出列名还是输出列编号，再按每个排序键的规则比较。SQLite 和 DuckDB 也把按字节比较与其他文字排序规则分开。新版让文字拼接保留已有的类型化排序，显式使用内置字节规则的文本键则直接比较字节，不在每次比较时重新解析规则或调用两次通用比较。[PostgreSQL 排序](https://www.postgresql.org/docs/18/queries-order.html) · [PostgreSQL 文字排序规则](https://www.postgresql.org/docs/18/collation.html) · [SQLite 规则](https://www.sqlite.org/datatype3.html#collating_sequences) · [DuckDB 规则](https://duckdb.org/docs/preview/sql/expressions/collations)
+
+同代 GCC 13.3、C++17、`-O0` 构建在同一个 CPU 上对照。表 `text_order_cost(id int,v text,c text COLLATE "C")` 按 `i=(j*53)%1024` 的顺序写入 1,024 行，每 128 行一条 `INSERT ... VALUES`。`id=i`，`v`、`c` 均为 `key`、两位十进制 `i%64` 和 192 个 `x` 拼成的文字。`16MB`、`64kB` 各自预热两次，再交替新旧执行顺序各计七次。每次验证行次序、值、列类型、返回标签和连接就绪消息。只比较新旧答案相同的输入。
+
+```sql
+SELECT v || '' AS k,id FROM text_order_cost ORDER BY k,id;
+SELECT upper(c) AS k,id FROM text_order_cost ORDER BY k,id;
+SELECT v AS k,id FROM text_order_cost WHERE id < 32 ORDER BY id;
+```
+
+| 查询 | 排序预算 | 第一轮旧版 → 新版 | 第二轮旧版 → 新版 |
+| --- | ---: | ---: | ---: |
+| 按拼接文字排序 | 16MB | 515.43 → 307.92 ms（-40.26%） | 855.30 → 631.70 ms（-26.14%） |
+| 按转换后的大写文字排序（`C`） | 16MB | 359.48 → 309.62 ms（-13.87%） | 523.33 → 321.78 ms（-38.51%） |
+| 只取 32 行的对照 | 16MB | 66.60 → 63.03 ms（-5.35%） | 89.46 → 66.75 ms（-25.39%） |
+| 按拼接文字排序 | 64kB | 410.16 → 398.14 ms（-2.93%） | 403.66 → 356.45 ms（-11.70%） |
+| 按转换后的大写文字排序（`C`） | 64kB | 494.37 → 415.38 ms（-15.98%） | 404.92 → 387.85 ms（-4.21%） |
+| 只取 32 行的对照 | 64kB | 73.00 → 80.68 ms（+10.52%） | 58.56 → 44.72 ms（-23.63%） |
+
+两轮用独立进程和数据目录重新跑。同一个拼接查询在 `16MB` 下耗时少了约 26% 到 40%。不做文字排序的对照本身也有明显波动，不能把上述百分比解释为通用提速或承诺磁盘排序的收益。冒烟查询中旧版答错或报错的输入没有参加计时。原始数据只放在本地构建目录。[正确性和临时文件验证](test-report.md#projected-text-order-20261211)
+
 <a id="ordered-distinct-on-cost-20261211"></a>
 ## 2026-12-11 · 每组选第一条的耗时
 
