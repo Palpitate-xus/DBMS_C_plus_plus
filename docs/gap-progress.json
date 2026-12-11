@@ -2,6 +2,20 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Resolve stored trigger routines once per invocation and reuse PL/pgSQL body syntax",
+      "gap_ids": ["CAT-18", "FUNC-06", "QRY-13"],
+      "status": "partial",
+      "evidence": ["src/main.cpp", "src/commands/TableManage.cpp", "src/utils/plpgsql.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/trigger_delete_result_protocol_e2e_test.py", "tests/plpgsql_test.cpp", "tests/trigger_nested_result_isolation_protocol_e2e_test.py"],
+      "verification": [
+        "Reuse resolved trigger definitions while the SQL statement holds shared database catalog ownership and its revision matches. Discard reuse across commands or catalog revision changes. A trigger can replace its own routine and the next row reads the new definition.",
+        "Reuse up to 16 immutable syntax trees by full source per thread. Rebind actual types and values at each call. Check nested execution across eviction, replacement, savepoint rollback and crash recovery, with PostgreSQL 18.6 as the wire reference.",
+        "A file-open trace recorded 64 to 1 read-only opens of the same routine for 32 individual trigger calls. The intermediate single-lookup build made 32 opens.",
+        "In two nine-round paired runs, the median for deleting 32 of 64 candidates fell from 317.622 to 241.079 ms and from 276.443 to 246.941 ms. When retaining all 64 it fell from 224.203 to 165.403 ms and from 222.107 to 162.752 ms. Ordinary deletion medians changed in opposite directions.",
+        "Keep embedded SQL plan caching and catalog-wide invalidation open."
+      ]
+    },
+    {
       "issue": "2026-12-11 Honor BEFORE DELETE trigger results for ordinary and inherited SQL writes",
       "gap_ids": ["CAT-18", "DML-03", "DML-04", "QRY-13"],
       "status": "partial",

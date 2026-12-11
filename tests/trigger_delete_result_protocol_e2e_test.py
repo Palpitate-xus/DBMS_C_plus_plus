@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Compare row-level BEFORE DELETE results, actual writes, and recovery."""
 
+import select
 import socket
+import struct
 import sys
 
 from compat import pg_diff_runner as runner
@@ -156,6 +158,87 @@ def concurrent_delete(writer, waiter, client, reference):
     writer.query("SELECT id FROM moving", rows=[("1",)])
 
 
+def replacement_rule_sql(protect_marked):
+    condition = "OLD.protected" if protect_marked else "NOT OLD.protected"
+    return ("CREATE OR REPLACE FUNCTION replacement_rule() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            f"IF {condition} THEN RETURN NULL; END IF; RETURN OLD; END $$")
+
+
+def define_replacement_rule(wire, protect_marked, ready=b"I"):
+    wire.command(replacement_rule_sql(protect_marked), "CREATE FUNCTION", ready)
+
+
+def replacement_delete(wire, deleted):
+    wire.query("DELETE FROM replacement_orders RETURNING id", tag="DELETE 1", ready=b"T",
+               fields=[("id", 23)], rows=[(str(deleted),)])
+
+
+def routine_replacement(wire):
+    # Same source text can start with different argument and result types.
+    for name, sql_type in (("carry_text", "text"), ("carry_integer", "integer")):
+        wire.command(f"CREATE FUNCTION {name}(input {sql_type}) RETURNS {sql_type} LANGUAGE plpgsql "
+                     "AS $$ BEGIN RETURN input; END $$", "CREATE FUNCTION")
+    select = "SELECT carry_text('002') AS txt,carry_integer(2) AS num,carry_text(NULL) AS empty"
+    wire.query(select, rows=[("002", "2", None)], fields=[("txt", 25), ("num", 23), ("empty", 25)])
+    if wire.extended:
+        messages = wire.exchange(wire.parse(select) + wire.bind(result_format=1) + wire.describe_portal() +
+                                 wire.execute() + wire.packet(b"S"))
+        assert messages[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")], messages
+        assert wire.client.data_row_values(messages) == [[b"002", struct.pack("!i", 2), None]], messages
+
+    q = wire.command
+    q("CREATE TABLE replacement_orders(id int PRIMARY KEY, protected bool)", "CREATE TABLE")
+    q("INSERT INTO replacement_orders VALUES(1,true),(2,false)", "INSERT 0 2")
+    define_replacement_rule(wire, protect_marked=True)
+    q("CREATE TRIGGER replacement_rule BEFORE DELETE ON replacement_orders FOR EACH ROW "
+      "EXECUTE FUNCTION replacement_rule()", "CREATE TRIGGER")
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_replace", "SAVEPOINT", b"T")
+    replacement_delete(wire, 2)
+    q("ROLLBACK TO before_replace", "ROLLBACK", b"T")
+    define_replacement_rule(wire, protect_marked=False, ready=b"T")
+    replacement_delete(wire, 1)
+    q("ROLLBACK TO before_replace", "ROLLBACK", b"T")
+    replacement_delete(wire, 2)
+    q("ROLLBACK", "ROLLBACK")
+    define_replacement_rule(wire, protect_marked=False)
+
+    q("CREATE TABLE live_rules(id int PRIMARY KEY, replace_now bool)", "CREATE TABLE")
+    q("INSERT INTO live_rules VALUES(1,true),(2,false)", "INSERT 0 2")
+    q("""CREATE FUNCTION live_rule() RETURNS trigger LANGUAGE plpgsql AS $outer$
+       BEGIN
+          IF OLD.replace_now THEN
+             CREATE OR REPLACE FUNCTION live_rule() RETURNS trigger LANGUAGE plpgsql AS $inner$
+               BEGIN RETURN OLD; END
+             $inner$;
+             RETURN NULL;
+          END IF;
+          RETURN NULL;
+       END
+       $outer$""", "CREATE FUNCTION")
+    q("CREATE TRIGGER live_rule BEFORE DELETE ON live_rules FOR EACH ROW EXECUTE FUNCTION live_rule()",
+      "CREATE TRIGGER")
+    # The first row replaces the function and keeps itself. The second
+    # invocation must observe the new body within that same command.
+    wire.query("DELETE FROM live_rules RETURNING id", tag="DELETE 1", rows=[("2",)], fields=[("id", 23)])
+    wire.query("SELECT id FROM live_rules ORDER BY id", rows=[("1",)])
+
+
+def concurrent_routine_replacement(writer, waiter, client):
+    writer.command("BEGIN", "BEGIN", b"T")
+    replacement_delete(writer, 1)
+    waiter.command("SET lock_timeout=8000", "SET")
+    sql = replacement_rule_sql(protect_marked=True)
+    waiter.sock.sendall(waiter.packet(b"Q", sql.encode() + b"\0"))
+    assert not select.select([waiter.sock], [], [], 0.15)[0], "routine replacement bypassed the shared database lock"
+    writer.query("DELETE FROM replacement_orders RETURNING id", tag="DELETE 0", ready=b"T", fields=[("id", 23)])
+    writer.command("COMMIT", "COMMIT")
+    waiter.check(sql, client.read_until_ready(waiter.sock), tag="CREATE FUNCTION")
+    writer.command("BEGIN", "BEGIN", b"T")
+    replacement_delete(writer, 2)
+    writer.command("ROLLBACK", "ROLLBACK")
+
+
 def main():
     args = set(sys.argv[1:])
     assert args <= {"--reference18", "--extended"}
@@ -175,7 +258,10 @@ def main():
         stock, stock_rows, audit, audit_rows = ordinary_delete(wire)
         inherited_merge(wire, reference)
         foreign_keys_and_self_change(wire)
+        routine_replacement(wire)
         wire.command("BEGIN", "BEGIN", b"T")
+        define_replacement_rule(wire, protect_marked=True, ready=b"T")
+        replacement_delete(wire, 2)
         wire.query("DELETE FROM dispatch d USING remove_request r WHERE d.id=r.code RETURNING d.id",
                    tag="DELETE 1", fields=[("id", 23)], rows=[("4",)], ready=b"T")
         if server:
@@ -186,12 +272,18 @@ def main():
             wire.command("ROLLBACK", "ROLLBACK")
         wire.query(stock, tag="SELECT 4", rows=stock_rows)
         wire.query(audit, tag="SELECT 8", rows=audit_rows)
+        wire.command("BEGIN", "BEGIN", b"T")
+        replacement_delete(wire, 1)
+        wire.command("ROLLBACK", "ROLLBACK")
         with socket.create_connection((host, port), timeout=runner.wire_timeout()) as peer:
             if reference:
                 client.startup_reference(peer, user, database, password)
             else:
                 client.startup(peer, "alice", "info")
-            concurrent_delete(wire, Wire(client, peer), client, reference)
+            waiter = Wire(client, peer)
+            concurrent_delete(wire, waiter, client, reference)
+            if not reference:
+                concurrent_routine_replacement(wire, waiter, client)
         print(f"BEFORE DELETE result checks passed ({'PostgreSQL 18.6' if reference else 'local'})")
     finally:
         if server:

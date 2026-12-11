@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 减少重复执行触发函数时的读取和解析
+
+同一条命令持有目录锁时复用已经读取的触发函数定义，定义变化后重新查找。后端按完整函数体文本复用已解析的结构，调用本身持有运行中的函数体并绑定实际参数。`CAT-18`、`FUNC-06` 和 `QRY-13` 保持部分实现。函数内部语句的计划缓存和依赖管理仍待补齐。[测试](test-report.md#plpgsql-body-reuse-20261211) · [性能](performance-report-2026-10-30.md#plpgsql-body-reuse-cost-20261211)
+
 ## 2026-12-11 · 删除前可以按规则保留一条记录
 
 普通表、继承目标以及合并删除分支支持删除前跳过当前行。结果、归档及外键动作使用实际删除的记录。`CAT-18`、`DML-03`、`DML-04` 和 `QRY-13` 仍为部分实现。[测试](test-report.md#before-delete-trigger-result-20261211) · [性能](performance-report-2026-10-30.md#before-delete-trigger-cost-20261211)

@@ -43684,61 +43684,58 @@ int main(int argc, char* argv[]) {
                 }
             }
         } resultScope;
-        Session triggerSession = *activeSession;
-        triggerSession.preparedStmts.clear();
-        triggerSession.preparedStmtTypes.clear();
-        triggerSession.preparedStmtParameterOids.clear();
-        triggerSession.preparedStmtResultTypes.clear();
         // EXECUTE FUNCTION actions are stored as "name(args)".  Those are
         // not executable SQL: dispatch them through the UDF runtime (SQL
         // expression or PL/pgSQL interpreter) instead of the SQL pipeline.
-        std::string action = actionSql;
-        for (char& ch : action)
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        size_t lp = action.find('(');
-        if (lp != std::string::npos && action.back() == ')' && lp > 0 &&
-            action.find(' ', lp) == std::string::npos) {
+        const size_t lp = actionSql.find('(');
+        if (lp != std::string::npos && actionSql.back() == ')' && lp > 0 &&
+            actionSql.find(' ', lp) == std::string::npos) {
             bool nameOk = true;
             for (size_t i = 0; i < lp; ++i) {
-                if (!std::isalnum(static_cast<unsigned char>(action[i])) &&
-                    action[i] != '_') { nameOk = false; break; }
+                if (!std::isalnum(static_cast<unsigned char>(actionSql[i])) &&
+                    actionSql[i] != '_') { nameOk = false; break; }
             }
-            std::string fname = actionSql.substr(0, lp);
-            if (nameOk && triggerSession.currentDB.empty() == false) {
-                if (g_engine.udfExists(triggerSession.currentDB,fname)) {
-                    // Literal arguments only: split on top-level commas and
-                    // strip surrounding quotes.
-                    std::string inner = actionSql.substr(lp + 1, actionSql.size() - lp - 2);
-                    std::vector<std::string> args;
-                    std::string cur;
-                    int depth = 0;
-                    for (size_t i = 0; i < inner.size(); ++i) {
-                        char ch = inner[i];
-                        if (ch == '(') ++depth;
-                        else if (ch == ')') --depth;
-                        if (ch == ',' && depth == 0) {
-                            args.push_back(trim(cur));
-                            cur.clear();
-                        } else cur += ch;
-                    }
-                    if (!trim(cur).empty() || !args.empty()) args.push_back(trim(cur));
-                    for (auto& a : args) {
-                        if (a.size() >= 2 && a.front() == '\'' && a.back() == '\'')
-                            a = a.substr(1, a.size() - 2);
-                    }
-                    auto ctx = std::move(g_engine.getExecFunctionCtxMut());
-                    g_engine.clearExecFunctionCtx();
-                    std::string rv;
-                    bool ok = g_engine.callUDFWithCtx(
-                        triggerSession.currentDB, fname, args,
-                        ctx, rv);
+            if (nameOk && !activeSession->currentDB.empty()) {
+                // Literal arguments only: split on top-level commas and
+                // strip surrounding quotes.
+                const std::string_view inner(actionSql.data() + lp + 1, actionSql.size() - lp - 2);
+                std::vector<std::string> args;
+                std::string cur;
+                int depth = 0;
+                for (char ch : inner) {
+                    if (ch == '(') ++depth;
+                    else if (ch == ')') --depth;
+                    if (ch == ',' && depth == 0) {
+                        args.push_back(trim(cur));
+                        cur.clear();
+                    } else cur += ch;
+                }
+                if (!trim(cur).empty() || !args.empty()) args.push_back(trim(cur));
+                for (auto& a : args) {
+                    if (a.size() >= 2 && a.front() == '\'' && a.back() == '\'')
+                        a = a.substr(1, a.size() - 2);
+                }
+                auto ctx = std::move(g_engine.getExecFunctionCtxMut());
+                g_engine.clearExecFunctionCtx();
+                const std::string database = activeSession->currentDB;
+                std::string rv;
+                bool routineExists = false;
+                const bool ok = g_engine.callUDFWithCtx(database, actionSql.substr(0, lp),
+                    args, ctx, rv, nullptr, nullptr, &routineExists);
+                if (routineExists) {
                     g_engine.clearExecFunctionCtx();
                     dbms::setCurrentSession(activeSession);
                     resultScope.complete(!ok);
                     return !ok;
                 }
+                g_engine.setExecFunctionCtx(std::move(ctx));
             }
         }
+        Session triggerSession = *activeSession;
+        triggerSession.preparedStmts.clear();
+        triggerSession.preparedStmtTypes.clear();
+        triggerSession.preparedStmtParameterOids.clear();
+        triggerSession.preparedStmtResultTypes.clear();
         // Transition tables (REFERENCING ...): materialize the staged row
         // sets as session temp tables named after the REFERENCING alias so
         // the action SQL can query them; drop them after the action runs.

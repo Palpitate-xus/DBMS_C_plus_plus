@@ -121,6 +121,23 @@ int main() {
     }
     std::cout << "[PLPGSQL] raise notice OK" << std::endl;
 
+    // A host callback can re-enter this same body and then run enough other
+    // bodies to evict it while the outer interpreter is still running.
+    {
+        const std::string source = "BEGIN RAISE NOTICE 'interpreter callback'; RETURN input; END;";
+        const auto afterNotice = [&](const std::string&, const std::string&) {
+            assert(run(source, {{"input", "inner"}}) == "inner");
+            for (unsigned i = 0; i < 24; ++i) {
+                const auto value = std::to_string(i);
+                assert(run("BEGIN RETURN " + value + "; END;") == value);
+            }
+        };
+        std::string value, error;
+        assert(PlPgsql::run(source, {{"input", "outer"}}, nativeHost(), value, error, afterNotice));
+        assert(value == "outer");
+        assert(run(source, {{"input", "separate"}}) == "separate");
+    }
+
     // 7. RAISE ERROR aborts
     assert(runErr("BEGIN RAISE ERROR 'boom'; END;").find("boom") != std::string::npos);
     std::cout << "[PLPGSQL] raise error aborts OK" << std::endl;

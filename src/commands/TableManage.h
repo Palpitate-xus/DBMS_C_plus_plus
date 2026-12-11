@@ -535,7 +535,8 @@ public:
                         const TriggerCtx& ctx,
                         std::string& returnValue,
                         bool* returnIsNull = nullptr,
-                        const std::vector<bool>* argNulls = nullptr) const;
+                        const std::vector<bool>* argNulls = nullptr,
+                        bool* routineExists = nullptr) const;
     // Installed before backend threads start. Stored-function SQL executes
     // through the embedding dispatcher's query boundary, with structured
     // values/NULLs rather than formatted CLI text. Native users without a
@@ -3112,6 +3113,8 @@ private:
         std::vector<uint64_t> txnSubTxnIds;       // current transaction's subtransaction IDs
         std::optional<CatalogSnapshot> catalogSnapshot;
         uint64_t catalogSchemaRevision = 0;
+        uint64_t triggerRoutineRevision = 0;
+        std::map<std::pair<std::string, size_t>, std::shared_ptr<const UDFInfo>> triggerRoutines;
         std::set<std::string> txnReadRids;        // relation-qualified RIDs
         std::set<std::string> txnWrittenRids;     // relation-qualified RIDs
         std::set<std::string> txnReadRelations;  // coarse SIREAD relation coverage

@@ -16,12 +16,14 @@
 #include "expression/expr_helper.h"
 #include "parser/parser.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <list>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -973,6 +975,58 @@ struct Parser {
         }
     }
 };
+
+static std::shared_ptr<const BlockStmt> parseBody(const std::string& source,
+                                                 std::string& error, std::string* sqlState) {
+    Parser parser(source);
+    auto program = std::make_shared<BlockStmt>();
+    const auto fail = [&](const std::string& fallback) {
+        error = parser.error.empty() ? fallback : parser.error;
+        if (sqlState) *sqlState = parser.errorSqlState;
+        return std::shared_ptr<const BlockStmt>{};
+    };
+    if (parser.sc.matchOp("<<")) {
+        program->label = parser.sc.ident();
+        if (program->label.empty() || !parser.sc.matchOp(">>")) return fail("invalid block label");
+    }
+    parser.sc.matchKeyword("declare");
+    if (!parser.parseDeclares(program->declarations)) return fail("DECLARE parse failed");
+    if (!parser.parseCompoundInto(program->body)) return fail("body parse failed");
+    parser.sc.matchKeyword("end");
+    if (!program->label.empty() && parser.sc.peekChar() != ';' && !parser.sc.eof() &&
+        parser.sc.ident() != program->label) return fail("END label does not match block");
+    return program;
+}
+
+static std::shared_ptr<const BlockStmt> findParsedBody(const std::string& source,
+                                                      std::string& error, std::string* sqlState) {
+    constexpr size_t maxSourceBytes = 16 * 1024;
+    constexpr size_t maxEntries = 16;
+    if (source.size() > maxSourceBytes) return parseBody(source, error, sqlState);
+
+    // The tree owns only syntax. Keep variable values, type resolution and
+    // prepared SQL in the invocation. Comparing the full source also handles
+    // replacements and rollbacks with the same routine OID.
+    struct Entry {
+        std::string source;
+        std::shared_ptr<const BlockStmt> program;
+    };
+    static thread_local std::list<Entry> recent;
+    const auto found = std::find_if(recent.begin(), recent.end(), [&](const Entry& entry) {
+        return entry.source == source;
+    });
+    if (found != recent.end()) {
+        recent.splice(recent.begin(), recent, found);
+        return recent.front().program;
+    }
+    auto program = parseBody(source, error, sqlState);
+    if (program) {
+        recent.push_front({source, program});
+        if (recent.size() > maxEntries) recent.pop_back();
+    }
+    // A recursive invocation may evict this entry while the caller is active.
+    return program;
+}
 
 // silence unused warning for the placeholder
 static void touchUnused() {}
@@ -2183,50 +2237,15 @@ bool PlPgsql::run(const std::string& body,
     if (returnType) *returnType = "unknown";
     if (returnIsNull) *returnIsNull = false;
 
-    Parser parser(body);
-    std::vector<Declaration> defaults;
-    std::string rootLabel;
-    if (parser.sc.matchOp("<<")) {
-        rootLabel = parser.sc.ident();
-        if (rootLabel.empty() || !parser.sc.matchOp(">>")) {
-            error = "invalid block label"; if (errorSqlState) *errorSqlState = "42601"; return false;
-        }
-    }
-    parser.sc.matchKeyword("declare");  // optional leading DECLARE section
-    if (!parser.parseDeclares(defaults)) {
-        error = parser.error.empty() ? "DECLARE parse failed" : parser.error;
-        if (errorSqlState) *errorSqlState = parser.errorSqlState;
-        return false;
-    }
-    CompoundStmt program;
-    if (!parser.parseCompoundInto(program)) {
-        error = parser.error.empty() ? "body parse failed" : parser.error;
-        if (errorSqlState) *errorSqlState = parser.errorSqlState;
-        return false;
-    }
-    // trailing END (of BEGIN block): tolerate optional "end;" / "end;"
-    parser.sc.matchKeyword("end");
-    if (!rootLabel.empty() && parser.sc.peekChar() != ';' && !parser.sc.eof()) {
-        if (parser.sc.ident() != rootLabel) {
-            error = "END label does not match block"; if (errorSqlState) *errorSqlState = "42601"; return false;
-        }
-    }
-    parser.sc.matchOp(";");
-    if (!parser.sc.eof() && !trimCopy(parser.sc.src.substr(parser.sc.pos)).empty()) {
-        // tolerate trailing whitespace only
-        std::string rest = trimCopy(parser.sc.src.substr(parser.sc.pos));
-        lowerCopy(rest);
-        if (rest == ";" || rest.empty()) {
-            // ok
-        }
-    }
+    const auto program = findParsedBody(body, error, errorSqlState);
+    if (!program) return false;
 
     std::function<void(const std::string&, const std::string&)> sink = notice;
     Interp interp(host, params, sink);
     interp.captureOwningReturn=owningReturn!=nullptr;
     if (nullParams) interp.nullVars.insert(nullParams->begin(), nullParams->end());
-    interp.pushScope(rootLabel, defaults);
-    for (const auto& d : defaults) {
+    interp.pushScope(program->label, program->declarations);
+    for (const auto& d : program->declarations) {
         if (!d.type.empty()) interp.variableTypes[d.name] = d.type;
         interp.vars[d.name] = "null"; interp.nullVars.insert(d.name);
         if (trimCopy(d.defaultExpr).empty()) {
@@ -2254,7 +2273,7 @@ bool PlPgsql::run(const std::string& body,
             return false;
         }
     }
-    if (!interp.execCompound(program)) {
+    if (!interp.execCompound(program->body)) {
         error = interp.error.empty() ? "runtime error" : interp.error;
         if (errorSqlState) *errorSqlState = interp.errorSqlState.empty() ? "XX000" : interp.errorSqlState;
         return false;

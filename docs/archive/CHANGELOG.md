@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 更新库存前可以补齐数量或保留原记录
+
+例如，收到的更新缺少数量时，可以沿用原来的数量。按规则跳过的记录不会算作已更新。
+
+[用法示例](../MANUAL.md#before-update-stock-rules) · [测试结果](../test-report.md#before-update-trigger-result-20261211) · [耗时对照](../performance-report-2026-10-30.md#before-update-trigger-cost-20261211)
+
 ## 2026-12-11 · 写入库存前可以先修改或跳过记录
 
 可以在新增库存前补齐缺少的数量，也可以按规则跳过某条记录。合并和批量导入时也可以这样处理。

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 重复使用已解析的函数体
+
+PostgreSQL 在每个连接中复用已解析的 PL/pgSQL 函数体，并在首次执行内部 SQL 时准备该语句。SQLite 将触发器编译成独立的字节码子程序，每次调用分配自己的运行状态。DuckDB 的预备语句也能复用解析和规划工作。[PostgreSQL 函数缓存](https://www.postgresql.org/docs/18/plpgsql-implementation.html#PLPGSQL-PLAN-CACHING) · [SQLite 触发器子程序](https://sqlite.org/opcode.html) · [DuckDB 性能指南](https://www.duckdb.org/docs/1.4/guides/performance/how_to_tune_workloads#prepared-statements)
+
+本库按函数体的完整文本复用最近使用的语句结构。同一条命令持有目录锁时也可复用已读取的触发函数定义，目录变化后重新读取。每次执行都绑定当前的行值、参数和类型，内部的 SQL 继续按正常路径解析和绑定。[测试](test-report.md#plpgsql-body-reuse-20261211) · [耗时](performance-report-2026-10-30.md#plpgsql-body-reuse-cost-20261211)
+
 ## 2026-12-11 · 删除前的逐行规则
 
 PostgreSQL 的行级 `BEFORE DELETE` 返回空值时保留该行并结束该行余下的触发器。返回一条记录会继续删除实际目标，删除结果只计算实际写入。SQLite 的 `RAISE(IGNORE)` 会结束当前触发器及触发它的语句的剩余工作。DuckDB 用 `DELETE WHERE` 或 `MERGE WHEN MATCHED AND ... THEN DELETE` 筛选目标，`RETURNING` 可带回实际删除的数据。[PostgreSQL 触发器](https://www.postgresql.org/docs/18/trigger-definition.html) · [PostgreSQL 删除](https://www.postgresql.org/docs/18/sql-delete.html) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into)

@@ -8402,14 +8402,39 @@ bool StorageEngine::callUDFWithCtx(const std::string& dbname,
                                    const TriggerCtx& ctx,
                                    std::string& returnValue,
                                    bool* returnIsNull,
-                                   const std::vector<bool>* argNulls) const {
-    std::optional<UDFInfo> selected;
-    for(auto& value:getUDFOverloads(dbname,funcname))if(value.paramNames.size()==argValues.size()) {
-        if(selected)throw DbError("42725","untyped trigger call has multiple matching signatures");
-        selected=std::move(value);
+                                   const std::vector<bool>* argNulls,
+                                   bool* routineExists) const {
+    auto& transaction = transactionContext();
+    // SQL schema writers require exclusive database ownership. Nested DDL
+    // that releases the shared lock also changes the catalog revision.
+    const bool reuseDefinition = routineExists && transaction.inTransaction && transaction.txnDB == dbname &&
+        transaction.readView.commandIdVisibility && transaction.databaseSharedLock &&
+        transaction.databaseSharedLock->owns_lock() && transaction.triggerRoutineRevision == transaction.catalogSchemaRevision;
+    std::pair<std::string, size_t> signature;
+    std::shared_ptr<const UDFInfo> cached;
+    if (reuseDefinition) {
+        signature = {funcname, argValues.size()};
+        if (const auto found = transaction.triggerRoutines.find(signature); found != transaction.triggerRoutines.end()) {
+            cached = found->second;
+            *routineExists = true;
+        }
     }
-    if(!selected)return false;
-    const auto& udf=*selected;
+    std::optional<UDFInfo> uncached;
+    if (!cached) {
+        auto candidates = getUDFOverloads(dbname, funcname);
+        if (routineExists) *routineExists = !candidates.empty();
+        for (auto& value : candidates) {
+            if (value.paramNames.size() != argValues.size()) continue;
+            if (uncached) throw DbError("42725", "untyped trigger call has multiple matching signatures");
+            uncached = std::move(value);
+        }
+        if (!uncached) return false;
+        if (reuseDefinition && transaction.triggerRoutines.size() < 16 && uncached->expression.size() <= 16 * 1024) {
+            cached = std::make_shared<UDFInfo>(std::move(*uncached));
+            transaction.triggerRoutines.emplace(std::move(signature), cached);
+        }
+    }
+    const auto& udf = cached ? *cached : *uncached;
     // A nested firing can replace the pending trigger context. Keep the
     // invocation's owning relations alive and distinct from that slot.
     const auto transitions = ctx.namedTransitionRows;
@@ -65692,6 +65717,8 @@ bool StorageEngine::beginSqlCommand() {
     if (context.rollbackPending && !context.rollbackRunning) return false;
     if (!context.inTransaction) return false;
     context.commandInternalRelations.clear();
+    context.triggerRoutines.clear();
+    context.triggerRoutineRevision = context.catalogSchemaRevision;
     // PostgreSQL READ COMMITTED takes one snapshot per command.  Complex SQL
     // can call query/queryExpr repeatedly; refreshing in those helpers would
     // let later scans observe commits that happened midway through the same
@@ -65710,6 +65737,7 @@ bool StorageEngine::finishSqlCommand() {
     if (!context.inTransaction) return false;
     context.readView.commandIdVisibility = false;
     context.commandInternalRelations.clear();
+    context.triggerRoutines.clear();
     return advanceSqlCommandCounter();
 }
 

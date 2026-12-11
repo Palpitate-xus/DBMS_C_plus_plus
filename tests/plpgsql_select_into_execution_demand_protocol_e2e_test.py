@@ -53,8 +53,10 @@ def main():
     controls = [
         ("ordinary_counted", "SELECT counted(id) FROM demand_rows ORDER BY id", [["1"], ["2"], ["3"]], None, 3),
         ("ordinary_cast", "SELECT CAST(payload AS INT) FROM demand_rows ORDER BY id", [], "22P02", 0),
-        ("ordinary_div_second", "SELECT div_second(id) FROM demand_rows ORDER BY id", [], "22012", 0),
-        ("ordinary_div_third", "SELECT div_third(id) FROM demand_rows ORDER BY id", [], "22012", 0),
+        # PostgreSQL 18.6 sends rows already evaluated by the volatile
+        # projection before the later ErrorResponse, without CommandComplete.
+        ("ordinary_div_second", "SELECT div_second(id) FROM demand_rows ORDER BY id", [["-12"]], "22012", 0),
+        ("ordinary_div_third", "SELECT div_third(id) FROM demand_rows ORDER BY id", [["-6"], ["-12"]], "22012", 0),
     ]
     # Independent PG 17.2 probes also cover demand through qualification,
     # offsets, compound expressions, mixed sort projections and derived input.
