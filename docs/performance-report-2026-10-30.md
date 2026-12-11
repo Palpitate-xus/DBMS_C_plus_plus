@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="date-trunc-index-range-cost-20261211"></a>
+
+## 2026-12-11 · 用时间索引查找一个时间段
+
+PostgreSQL 和 SQLite 可在查询使用的表达式上建立索引。PostgreSQL 18.6 的 2,000 行对照中，只有普通时间索引时仍扫描整张表，建好 `date_trunc` 表达式索引后读取一条匹配记录。SQLite 3.51.1 上用 `strftime` 表达同类查询，也在建好匹配的表达式索引后改用索引。DuckDB 的 ART 扫描适用范围是无表达式的单列索引。本库这次把受支持的日历条件换算成原时间列的上下界，读已有 B 树的相应范围。[PostgreSQL 表达式索引](https://www.postgresql.org/docs/18/indexes-expressional.html) · [SQLite 表达式索引](https://www.sqlite.org/expridx.html) · [DuckDB 索引用法](https://duckdb.org/docs/current/guides/performance/indexing)
+
+本地对照使用 1,024 行 `ticks(id integer NOT NULL, ts timestamp NOT NULL)`。第 `i` 行是 `1999-12-31 09:31:03` 加 `45*i` 秒与 `(4059*i)%1000000` 微秒。以 `id=(53*k)%1024` 的顺序导入，建 `ticks(ts)` 的普通索引并运行 `ANALYZE`。筛选 `1999-12-31 14:18:00` 开始的一分钟，按 `id` 返回编号和原时间。也测量了手写范围和两版删除时间索引后执行同一条 `date_trunc` 查询的耗时。
+
+对照版本是 `bbb5790c`，两版用 GCC 13.3、C++17 和 `-O0` 构建。客户端和数据库固定在同一 CPU，先预热两轮，再轮换并反转查询顺序测九轮。每次核对返回的完整时间和编号、结果类型及命令结束标记。
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 有普通时间索引，按 `date_trunc` 筛选 | 621.55 ms | 28.12 ms |
+| 有普通时间索引，手写时间上下界 | 943.63 ms | 819.62 ms |
+| 删除时间索引后，按 `date_trunc` 筛选 | 611.10 ms | 715.16 ms |
+
+本机这条有索引的查询从扫描 1,024 行变为从索引读取 1 行，中位耗时下降约 95%。手写范围在该测试形状下仍走旧的全表扫描。无索引时两版均扫描全表，新版中位耗时更高，两版测量区间重叠，分别为 573.89–1,515.80 ms 和 565.08–1,428.66 ms。[测试结果](test-report.md#date-trunc-index-range-20261211)
+
 <a id="date-trunc-fold-cost-20261211"></a>
 
 ## 2026-12-11 · 固定的时间换算只算一次

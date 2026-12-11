@@ -2982,6 +2982,22 @@ ORDER BY day_start;
 
 生成列的值需要独立于当前连接的设置。对于本身就是 `timestamptz` 的列，可以在生成列表达式中指定时区，例如 `date_trunc('day', occurred_at, 'America/New_York')`。使用连接时区的写法，以及先把无时区时间按连接时区解释的写法，都会在建表时报错。[生成列测试](test-report.md#date-trunc-fold-20261211)
 
+<a id="date-trunc-index-range"></a>
+
+### 用时间列的索引查找一个时间段
+
+假设 `occurred_at` 是 `timestamp`。下面的查询可以让数据库先到时间索引里找 `08:15` 到 `08:16` 之间的记录，再核对查询条件。
+
+```sql
+CREATE INDEX event_log_time_idx ON event_log (occurred_at);
+
+SELECT *
+FROM event_log
+WHERE date_trunc('minute', occurred_at) = timestamp '2026-12-11 08:15:00';
+```
+
+筛选能命中少量记录时，这个索引最有用。时间列是 `timestamptz` 时，这条索引读取路径支持 `date_trunc` 的第三个参数明确写为 `'UTC'`。[验证](test-report.md#date-trunc-index-range-20261211)
+
 <a id="date-bin"></a>
 
 ### 按固定时长汇总记录

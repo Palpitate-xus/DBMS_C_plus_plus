@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 用已有时间索引查找时间段
+
+当 `date_trunc` 条件对应原时间列的一小段范围时，数据库可以先用普通时间索引找到候选行。跨分钟、跨季度和跨年的边界按原 SQL 规则核对。[用法](MANUAL.md#date-trunc-index-range) · [验证](test-report.md#date-trunc-index-range-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-index-range-cost-20261211)
+
 ## 2026-12-11 · 固定的时间换算只算一次
 
 普通查询中的固定时间可以在读表前计算。空表上的无效固定参数也会报错。带时区的时间可用明确指定时区的公式生成统计用的日期列。[用法](MANUAL.md#date-trunc) · [验证](test-report.md#date-trunc-fold-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-fold-cost-20261211)

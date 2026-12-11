@@ -4,6 +4,7 @@
 #include "catalog/PgDefaultCatalog.h"
 #include "catalog/RelationSearchPath.h"
 #include "expression/LocalExpressionSyntax.h"
+#include "expression/TimestampTruncation.h"
 #include "parser/BetweenSyntax.h"
 #include "TableManage.h"
 #include "commands/TriggerTransitionScope.h"
@@ -37819,6 +37820,44 @@ static bool addStoredBtreeBound(StoredBtreeRange& range, const Column& column,
     return true;
 }
 
+static std::optional<std::string> constantTruncationText(const Expr* input,
+                                                         const PreparedQuery& query) {
+    if (!input || input->preparedSubquery) return std::nullopt;
+    if (const auto* parameter = dynamic_cast<const ParameterExpr*>(input)) {
+        if (parameter->origin != ParameterOrigin::StatementInput || parameter->declaredType != "text" ||
+            parameter->slot >= query.parameters.size()) return std::nullopt;
+        const auto& value = query.parameters[parameter->slot];
+        if (value.typeName == "text" && !value.isNull) return value.value;
+        return std::nullopt;
+    }
+    const auto* literal = dynamic_cast<const LiteralExpr*>(input);
+    if (!literal || literal->arraySubquery || literal->value.size() < 2 || literal->value.front() != '\'' ||
+        literal->value.back() != '\'' || (!literal->typeName.empty() && literal->typeName != "text" &&
+                                         literal->typeName != "unknown")) return std::nullopt;
+    return ExprEvaluator().eval(input, RowContext{}).value;
+}
+
+static bool addStoredTruncationBound(StoredBtreeRange& range, const Column& column,
+                                    std::string_view op, int64_t key, timestamp_truncation::Unit unit) {
+    if (isInfiniteTimestamp(key)) {
+        return op == "=" ? addStoredBtreeBound(range, column, ">=", key) &&
+            addStoredBtreeBound(range, column, "<=", key) : addStoredBtreeBound(range, column, op, key);
+    }
+    const auto bucket = timestamp_truncation::boundary(key, unit);
+    if (!bucket) return false;
+    const auto next = timestamp_truncation::nextBoundary(*bucket, unit);
+    const bool aligned = *bucket == key;
+    if (op == "=") {
+        // No input rounds to a point inside a bucket. Intersecting these
+        // bounds produces an empty range while retaining the physical key.
+        return addStoredBtreeBound(range, column, ">=", aligned ? *bucket : next) &&
+               addStoredBtreeBound(range, column, "<", next);
+    }
+    if (op == ">=" || op == ">")
+        return addStoredBtreeBound(range, column, ">=", op == ">=" && aligned ? *bucket : next);
+    return addStoredBtreeBound(range, column, "<", op == "<" && aligned ? *bucket : next);
+}
+
 static bool oidRangeLiteral(StorageEngine& engine, const std::string& database, const Expr* input) {
     if (!input || input->preparedSubquery) return false;
     const auto builtin = [&](const std::string& spelling) {
@@ -37966,12 +38005,58 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
         const auto value = constantStoredZonedClockInput(engine, database, input);
         return value ? storedZonedClockOrder(*value) : std::nullopt;
     };
+    const auto truncation = [&](const Expr* expression) -> const FunctionCallExpr* {
+        const auto* call = dynamic_cast<const FunctionCallExpr*>(expression);
+        if (!call || call->preparedSubquery || call->hasOver || call->setReturning || call->filter || call->distinct ||
+            !call->orderBy.empty() || !call->aggregateOrderKeys.empty() || !call->namedArgs.empty() ||
+            (call->args.size() != 2 && call->args.size() != 3)) return nullptr;
+        CatalogManager::QualifiedName name;
+        return CatalogManager::parseQualifiedName(call->funcName, name, true) && name.name == "date_trunc"
+            ? call : nullptr;
+    };
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(predicate)) {
         const auto& op = binary->op;
         if (op == "AND" || op == "and")
             return collectStoredBtreeBounds(engine, database, schema, binary->left.get(), sourceOrdinal, range, query) &&
                    collectStoredBtreeBounds(engine, database, schema, binary->right.get(), sourceOrdinal, range, query);
-        if (!isOrderedRangeOp(op) || binary->rowComparison || binary->predicateCollation) return false;
+        if ((!isOrderedRangeOp(op) && op != "=") || binary->rowComparison || binary->predicateCollation) return false;
+        if (sourceOrdinal && query) {
+            const auto* leftCall = truncation(binary->left.get());
+            const auto* call = leftCall ? leftCall : truncation(binary->right.get());
+            if (call) {
+                const auto* column = columnOf(call->args[1].get());
+                const auto oid = column ? storedTemporalRangeType(*column) : 0;
+                if (oid != (call->args.size() == 3 ? 1184u : 1114u)) return false;
+                const std::string type = oid == 1114 ? "timestamp" : "timestamptz";
+                const auto& comparison = binary->comparison;
+                if (comparison && (!comparison->strict || comparison->enumTypeOid || !comparison->collation.empty() ||
+                    comparison->collationUsesSystemLocale ||
+                    comparison->identity != "builtin-comparison:" + op + "(" + type + "," + type + ")")) return false;
+                try {
+                    const auto field = constantTruncationText(call->args[0].get(), *query);
+                    if (!field || (oid == 1184 && constantTruncationText(call->args[2].get(), *query) != "UTC"))
+                        return false;
+                    using namespace timestamp_truncation;
+                    const auto unit = findUnit(normalizeField(*field));
+                    // Decade truncation can leave the supported civil range
+                    // for early years. It must evaluate every reached row.
+                    if (!unit || *unit == Unit::Unsupported || *unit == Unit::Decade) return false;
+                    ExprEvaluator evaluator;
+                    evaluator.setCurrentDB(database);
+                    if (evaluator.scalarFunctionIdentity(call, &engine).rfind("builtin", 0) != 0) return false;
+                    // The ordinary temporal comparison leaves its binding
+                    // implicit. Decode only the same type or an UNKNOWN SQL
+                    // literal that the builtin comparison coerces to it.
+                    const auto key = keyOf(*column, leftCall ? binary->right.get() : binary->left.get());
+                    const auto operation = leftCall || op == "=" ? op :
+                        std::string(op.front() == '<' ? ">" : "<") + op.substr(1);
+                    return key && addStoredTruncationBound(range, *column, operation, *key, *unit);
+                } catch (const DbError&) {
+                    return false; // Keep the original predicate's reached errors.
+                }
+            }
+        }
+        if (op == "=") return false;
         const auto* left = columnOf(binary->left.get());
         const auto* column = left ? left : columnOf(binary->right.get());
         if (!column) return false;

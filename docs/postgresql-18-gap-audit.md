@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 时间截断条件可以导航到普通 B 树范围
+
+受支持的条件按时间段反推原列边界，使用现有的时间微秒索引定位候选行。等值、自左或自右比较及适用的多个范围条件使用同一套边界。`IDX-03`、`OPT-04`、`TYPE-06` 和 `QRY-07` 仍为部分实现。`CREATE INDEX ... (date_trunc(...))`、任意时区截断条件的索引定位及完整表达式索引维护仍待实现。[验证](test-report.md#date-trunc-index-range-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-index-range-cost-20261211)
+
 ## 2026-12-11 · 区分依赖连接时区的 `date_trunc` 调用
 
 普通查询在读表前计算可确定的 `date_trunc` 调用，核对固定参数错误的报文顺序。生成列拒绝依赖连接时区的调用及受测的显式和隐式时间转换。`FUNC-01`、`TYPE-06`、`QRY-07`、`CONS-05` 和 `PROTO-04` 均为部分实现。现有日期范围、完整表达式索引规则及计划复用仍需独立验证。[验证](test-report.md#date-trunc-fold-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-fold-cost-20261211)

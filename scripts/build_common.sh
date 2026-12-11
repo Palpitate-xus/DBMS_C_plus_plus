@@ -383,6 +383,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/temporal_heap_microseconds_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/temporal_order_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/temporal_index_page_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/date_trunc_index_range_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/ordered_prefix_page_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/row_cursor_page_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/filtered_btree_page_protocol_e2e_test.py)

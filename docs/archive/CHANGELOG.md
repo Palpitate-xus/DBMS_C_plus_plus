@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 可以按固定时长汇总记录
+
+用 `date_bin()` 可以把记录按 15 分钟、90 秒等时长分组，也可以自己指定从几点开始划分。
+
+[用法示例](../MANUAL.md#date-bin) · [测试结果](../test-report.md#date-bin-20261211) · [耗时对照](../performance-report-2026-10-30.md#date-bin-cost-20261211)
+
 ## 2026-12-11 · 查询时可以临时给表的列改名
 
 用 `FROM orders AS o(order_number)` 可以在这条查询里用 `order_number` 称呼表的第一列，不会改动表本身。

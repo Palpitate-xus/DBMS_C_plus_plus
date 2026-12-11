@@ -1,3 +1,4 @@
+#include "expression/TimestampTruncation.h"
 #include "expression/BitwiseOperator.h"
 #include "expression/DegreeTrigonometry.h"
 #include "expression/NumericScaleFunctions.h"
@@ -16683,6 +16684,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
 
     functions_["date_trunc"] = [](const std::vector<ExprValue>& a) {
         using namespace temporal_storage_detail;
+        using namespace timestamp_truncation;
         if (a.size() != 2 && a.size() != 3)
             throw DbError("42883", "function date_trunc requires two or three arguments");
         const auto type = common_type_detail::canonical(a[1].typeName);
@@ -16694,10 +16696,6 @@ void ExprEvaluator::registerStatelessBuiltins() {
         const auto* session = currentSession();
         static const std::string utc = "UTC";
         const auto& zone = a.size() == 3 ? a[2].value : (session ? session->timeZone : utc);
-        const auto floorTo = [](int64_t value, int64_t width) {
-            const int64_t remainder = value % width;
-            return value - (remainder < 0 ? remainder + width : remainder);
-        };
         const auto epoch = postgresEpochSeconds();
         const auto offsetAt = [&](int64_t micros, bool local) -> int64_t {
             if (!zoned || zone == utc) return 0;
@@ -16712,50 +16710,23 @@ void ExprEvaluator::registerStatelessBuiltins() {
         const bool infinite = source == "infinity" || source == "-infinity";
         auto offset = offsetAt(infinite ? 0 : sourceMicros.value_or(0), false);
 
-        enum class Unit { Microsecond, Millisecond, Second, Minute, Hour, Day, Week,
-                          Month, Quarter, Year, Decade, Century, Millennium, Unsupported };
-        static const std::unordered_map<std::string, Unit> units = {
-            {"microsecon", Unit::Microsecond}, {"us", Unit::Microsecond},
-            {"usec", Unit::Microsecond}, {"usecs", Unit::Microsecond}, {"useconds", Unit::Microsecond},
-            {"millisecon", Unit::Millisecond}, {"ms", Unit::Millisecond},
-            {"msec", Unit::Millisecond}, {"msecs", Unit::Millisecond}, {"mseconds", Unit::Millisecond},
-            {"s", Unit::Second}, {"sec", Unit::Second}, {"secs", Unit::Second},
-            {"second", Unit::Second}, {"seconds", Unit::Second},
-            {"m", Unit::Minute}, {"min", Unit::Minute}, {"mins", Unit::Minute},
-            {"minute", Unit::Minute}, {"minutes", Unit::Minute},
-            {"h", Unit::Hour}, {"hr", Unit::Hour}, {"hrs", Unit::Hour},
-            {"hour", Unit::Hour}, {"hours", Unit::Hour},
-            {"d", Unit::Day}, {"day", Unit::Day}, {"days", Unit::Day},
-            {"w", Unit::Week}, {"week", Unit::Week}, {"weeks", Unit::Week},
-            {"mon", Unit::Month}, {"mons", Unit::Month}, {"month", Unit::Month}, {"months", Unit::Month},
-            {"qtr", Unit::Quarter}, {"quarter", Unit::Quarter},
-            {"y", Unit::Year}, {"yr", Unit::Year}, {"yrs", Unit::Year},
-            {"year", Unit::Year}, {"years", Unit::Year},
-            {"dec", Unit::Decade}, {"decs", Unit::Decade}, {"decade", Unit::Decade}, {"decades", Unit::Decade},
-            {"c", Unit::Century}, {"cent", Unit::Century}, {"century", Unit::Century}, {"centuries", Unit::Century},
-            {"mil", Unit::Millennium}, {"mils", Unit::Millennium},
-            {"millennia", Unit::Millennium}, {"millennium", Unit::Millennium},
-            {"timezone", Unit::Unsupported}, {"timezone_h", Unit::Unsupported}, {"timezone_m", Unit::Unsupported},
-        };
-        const auto field = toLower(a[0].value.substr(0, 63));
-        const auto found = units.find(field.substr(0, 10));
+        const auto field = normalizeField(a[0].value);
+        const auto found = findUnit(field);
         const char* displayType = interval ? "interval" :
             zoned ? "timestamp with time zone" : "timestamp without time zone";
-        if (found == units.end())
+        if (!found)
             throw DbError("22023", "unit \"" + field + "\" not recognized for type " + displayType);
-        const auto unit = found->second;
+        const auto unit = *found;
         if (unit == Unit::Unsupported || (interval && unit == Unit::Week))
             throw DbError("0A000", "unit \"" + field + "\" not supported for type " + displayType);
         if (infinite) return ExprValue(type, source, false);
 
-        constexpr int64_t timeWidths[] = {1, 1000, MicrosPerSecond, 60 * MicrosPerSecond,
-                                          3600 * MicrosPerSecond, MicrosPerDay};
         if (interval) {
             auto parts = parseIntervalInput(source);
             if (const auto error = intervalInputSqlState(parts); !error.empty())
                 throw DbError(error, "invalid interval input");
             if (unit < Unit::Day) {
-                const auto width = timeWidths[static_cast<int>(unit)];
+                const auto width = timeWidth(unit);
                 parts.micros = parts.micros / width * width;
             } else {
                 parts.micros = 0;
@@ -16769,29 +16740,12 @@ void ExprEvaluator::registerStatelessBuiltins() {
             return ExprValue(type, formatIntervalInput(parts.months, parts.days, parts.micros, true), false);
         }
 
-        auto boundary = *sourceMicros + offset * MicrosPerSecond;
-        if (unit <= Unit::Day) {
-            boundary = floorTo(boundary, timeWidths[static_cast<int>(unit)]);
-        } else if (unit == Unit::Week) {
-            // The timestamp epoch was a Saturday, five days after Monday.
-            boundary = floorTo(boundary + 5 * MicrosPerDay, 7 * MicrosPerDay) - 5 * MicrosPerDay;
-        } else {
-            const auto days = floorTo(boundary, MicrosPerDay) / MicrosPerDay;
-            auto date = DISCONV(epoch / 86400 + days);
-            if (!date.year) throw DbError("22008", "timestamp out of range");
-            if (unit >= Unit::Year) date.month = 1;
-            if (unit == Unit::Quarter) date.month = (date.month - 1) / 3 * 3 + 1;
-            if (unit == Unit::Decade) date.year = date.year / 10 * 10;
-            if (unit == Unit::Century) date.year = (date.year - 1) / 100 * 100 + 1;
-            if (unit == Unit::Millennium) date.year = (date.year - 1) / 1000 * 1000 + 1;
-            if (!date.year) throw DbError("22008", "timestamp out of range");
-            date.day = 1;
-            boundary = date.convert() * MicrosPerDay - epoch * MicrosPerSecond;
-        }
+        const auto truncated = boundary(*sourceMicros + offset * MicrosPerSecond, unit);
+        if (!truncated) throw DbError("22008", "timestamp out of range");
         // Day and calendar boundaries can be on the other side of a DST
         // transition. During an ambiguous hour, keep the input occurrence.
-        if (unit >= Unit::Day) offset = offsetAt(boundary, true);
-        auto value = formatTimestampMicros(boundary - offset * MicrosPerSecond, zoned);
+        if (unit >= Unit::Day) offset = offsetAt(*truncated, true);
+        auto value = formatTimestampMicros(*truncated - offset * MicrosPerSecond, zoned);
         if (value.empty()) throw DbError("22008", "timestamp out of range");
         return ExprValue(type, std::move(value), false);
     };

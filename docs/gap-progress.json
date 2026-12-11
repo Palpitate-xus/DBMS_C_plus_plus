@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Seek existing timestamp B-trees for date_trunc filters",
+      "gap_ids": ["IDX-03", "OPT-04", "TYPE-06", "QRY-07"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "src/expression/ExprEvaluator.cpp", "src/expression/TimestampTruncation.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/date_trunc_index_range_protocol_e2e_test.py", "tests/date_trunc_protocol_e2e_test.py", "tests/temporal_index_page_protocol_e2e_test.py"],
+      "verification": [
+        "Derive physical range bounds from the same truncation code as the SQL evaluator. Use ordinary timestamp indexes for supported comparisons and keep the original predicate and snapshot checks.",
+        "Pass 96 local wire and plan checks with forced recovery, 75 PostgreSQL 18.6 checks, and 156 seeded comparisons of complete sorted result sets over 318 rows. Twenty-one related local test entries also passed.",
+        "In the measured 1,024-row query, one indexed row replaces a full heap scan and median time falls from 621.55 to 28.12 ms. The unindexed control median rises from 611.10 to 715.16 ms with overlapping ranges. Expression-index DDL and mixed time-zone comparisons remain open."
+      ]
+    },
+    {
       "issue": "2026-12-11 Evaluate immutable date_trunc once and validate generated time expressions",
       "gap_ids": ["FUNC-01", "TYPE-06", "QRY-07", "CONS-05", "PROTO-04"],
       "status": "partial",
