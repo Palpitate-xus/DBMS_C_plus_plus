@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Evolve nested stored composite fields using stable catalog positions",
+      "gap_ids": ["TYPE-17", "CAT-02", "CAT-07", "STO-03"],
+      "status": "partial",
+      "evidence": ["src/commands/DdlExecutor.cpp", "src/commands/TableManage.cpp", "src/interfaces/table_schema.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_composite_nested_evolution_protocol_e2e_test.py", "tests/stored_composite_drop_protocol_e2e_test.py", "tests/stored_composite_append_protocol_e2e_test.py"],
+      "verification": [
+        "The shared PostgreSQL 18.6 fixture verifies old and new layouts at three record levels, an unrelated same-named type, nested updates, binary output and CSV. Local tests verify real previous-build data, savepoint rollback and both committed and abandoned crash recovery.",
+        "Independent file checks verify an unchanged heap, strict rejection of an impossible embedded generation, and the logical byte limit after restart. Composite arrays and domains, dependent view and index changes, and changes to stored field types remain outside this verified scope. End-to-end read timings do not establish a speedup."
+      ]
+    },
+    {
       "issue": "2026-12-10 Drop and replace stored direct composite fields using stable catalog slots",
       "gap_ids": ["TYPE-17", "CAT-02", "CAT-07", "STO-03"],
       "status": "partial",

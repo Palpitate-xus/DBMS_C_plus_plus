@@ -417,6 +417,7 @@ public:
         // order followed by the new layout. New values identify an immutable
         // layout by index. Positions are catalog attnums, never field names.
         std::vector<std::vector<uint16_t>> slotLayouts;
+        std::optional<uint16_t> embeddedLegacyGeneration;
     };
     DBStatus createCompositeType(const std::string& dbname, const CompositeType& ct);
     DBStatus alterCompositeType(const std::string& dbname, const std::string& name,

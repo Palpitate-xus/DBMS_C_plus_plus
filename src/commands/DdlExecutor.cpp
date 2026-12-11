@@ -11727,10 +11727,15 @@ bool hasCompositeDependents(const CatalogManager::MetadataSnapshot& metadata,
     }));
 }
 
+struct StoredShapeDependents {
+    bool any = false;
+    bool embedded = false;
+};
+
 // Walk reverse type containment by catalog identity. An unused enclosing
 // composite/array/domain isn't itself a stored value. A physical column in
 // the closure is, even when its table currently has no rows.
-bool requireSafeCompositeLayoutChange(StorageEngine& engine, CatalogManager& catalog,
+StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, CatalogManager& catalog,
     const std::string& database, const CatalogManager::MetadataSnapshot& metadata,
     const PgTypeRow& type, bool onlyShapeEdits) {
     std::unordered_map<Oid, std::vector<Oid>> enclosing;
@@ -11745,29 +11750,51 @@ bool requireSafeCompositeLayoutChange(StorageEngine& engine, CatalogManager& cat
         if (attribute.attnum <= 0 || attribute.attisdropped || !attribute.atttypid) continue;
         consumers[attribute.atttypid].push_back(&attribute);
     }
-    std::unordered_set<Oid> seen;
+    std::unordered_set<Oid> seenRecords, seenOtherShapes;
+    std::unordered_map<Oid, bool> ownedRecords;
     std::set<Oid> admissibleTables;
-    std::vector<Oid> pending{type.oid};
-    if (type.typarray) pending.push_back(type.typarray);
+    StoredShapeDependents stored;
+    std::vector<std::pair<Oid, bool>> pending{{type.oid, true}};
+    if (type.typarray) pending.emplace_back(type.typarray, false);
     while (!pending.empty()) {
-        const auto oid = pending.back(); pending.pop_back();
+        const auto [oid, namedRecordPath] = pending.back(); pending.pop_back();
+        auto& seen = namedRecordPath ? seenRecords : seenOtherShapes;
         if (!seen.insert(oid).second) continue;
+        // A relation can contain the same type both directly and through an
+        // array or a domain. The supported path cannot mask the other path.
         if (const auto more = enclosing.find(oid); more != enclosing.end())
-            pending.insert(pending.end(), more->second.begin(), more->second.end());
+            for (const auto parent : more->second) pending.emplace_back(parent, false);
         if (const auto found = consumers.find(oid); found != consumers.end()) {
             for (const auto* column : found->second) {
                 const auto owner = relations.find(column->attrelid);
                 if (owner == relations.end()) throw DbError("XX001", "composite field owner is missing");
                 const auto& relation = *owner->second;
                 if (relation.relkind == 'c') {
-                    if (relation.reltype) pending.push_back(relation.reltype);
+                    if (relation.reltype) {
+                        bool supported = namedRecordPath && onlyShapeEdits;
+                        if (supported) {
+                            const auto [entry, fresh] = ownedRecords.emplace(relation.oid, false);
+                            if (fresh) {
+                                const auto ns = catalog.getNamespace(relation.relnamespace);
+                                if (ns) {
+                                    const auto key = ns->nspname == "public" ? relation.relname :
+                                        ns->nspname + "." + relation.relname;
+                                    const auto declaration = engine.getCompositeType(database, key);
+                                    entry->second = declaration.schema == ns->nspname &&
+                                        declaration.localName == relation.relname;
+                                }
+                            }
+                            supported = entry->second;
+                        }
+                        pending.emplace_back(relation.reltype, supported);
+                    }
                     continue;
                 }
-                if (onlyShapeEdits && oid == type.oid && relation.relkind == 'r' &&
+                if (onlyShapeEdits && namedRecordPath && relation.relkind == 'r' &&
                     relation.relpersistence == 'p' && !relation.relispartition && !relation.reloftype &&
                     !relation.relhassubclass && !column->attinhcount && !relation.relchecks &&
                     !relation.relhastriggers && !relation.relhasrules && !relation.relrowsecurity) {
-                    // A direct heap column can project old field positions. Do not
+                    // A heap column can project positions through named records. Do not
                     // reinterpret a stored key, saved expression, or a view
                     // which might depend on the old whole-record shape.
                     std::string physical, error;
@@ -11807,6 +11834,8 @@ bool requireSafeCompositeLayoutChange(StorageEngine& engine, CatalogManager& cat
                     }
                     if (safe) {
                         admissibleTables.insert(relation.oid);
+                        stored.any = true;
+                        stored.embedded = stored.embedded || oid != type.oid;
                         continue;
                     }
                 }
@@ -11821,7 +11850,7 @@ bool requireSafeCompositeLayoutChange(StorageEngine& engine, CatalogManager& cat
             }
         }
     }
-    return !admissibleTables.empty();
+    return stored;
 }
 
 } // namespace
@@ -11967,13 +11996,15 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
 
     std::optional<StorageEngine::CompositeType> physical;
     if (oldType && name == oldName && renamedAttribute.empty()) {
-        const bool stored = requireSafeCompositeLayoutChange(engine, catalog, session.currentDB, metadata, *oldType, onlyShapeEdits);
-        if (stored || !current.previousWidths.empty() || !current.slotLayouts.empty()) {
+        const auto stored = requireSafeCompositeLayoutChange(engine, catalog, session.currentDB, metadata, *oldType, onlyShapeEdits);
+        if (stored.any || !current.previousWidths.empty() || !current.slotLayouts.empty()) {
             if (!previous || !beforePublish || current.schema.empty())
                 throw DbError("0A000", "cannot update a stored composite without a named layout owner");
             physical = current;
-            if (onlyShapeEdits && (!current.slotLayouts.empty() || (stored && !droppedAttributes.empty()))) {
+            if (onlyShapeEdits && (!current.slotLayouts.empty() || stored.embedded || (stored.any && !droppedAttributes.empty()))) {
                 if (physical->slotLayouts.empty()) physical->slotLayouts.push_back(oldSlots);
+                if (stored.embedded && !physical->embeddedLegacyGeneration)
+                    physical->embeddedLegacyGeneration = static_cast<uint16_t>(physical->slotLayouts.size() - 1);
                 physical->slotLayouts.push_back(liveSlots(attributes));
             } else if (onlyShapeEdits && droppedAttributes.empty()) {
                 if (current.fields.size() <= previous->fields.size() ||
@@ -11985,6 +12016,7 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
                 // must not treat a change of type as an old compatible layout.
                 physical->previousWidths.clear();
                 physical->slotLayouts.clear();
+                physical->embeddedLegacyGeneration.reset();
             }
         }
     }

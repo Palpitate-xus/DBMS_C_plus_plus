@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="stored-composite-nested-cost-20261211"></a>
+## 2026-12-11 · 增删内层字段之后的读取耗时
+
+增删内层字段后不需要重写测试表的数据文件。PostgreSQL 在输出记录时按类型描述读取各位置，省略已删除的字段。SQLite 的旧行可以比现有表定义短，读取时补齐末尾缺少的列。DuckDB 可以用 `ALTER TABLE` 增删 `STRUCT` 的字段。本库沿用紧凑的记录格式，用实际类型和字段位置读出多层记录，并给新写入的内层值记录布局编号。这些实现并非同一种存储格式，也不比较三种数据库的速度。[PostgreSQL 18.6 记录输出](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/rowtypes.c#L747-L760) · [SQLite 数据记录格式](https://sqlite.org/fileformat2.html#record_format) · [DuckDB 修改 STRUCT](https://duckdb.org/docs/1.4/sql/data_types/struct#updating-the-schema)
+
+比较同一个读取请求，旧版不执行内层布局修改，直接按最终定义建表。新版分别在写入前、写入后执行删除再加同名字段。每次请求校验返回的行、列名和类型编号。单机 ext4，Intel Xeon E5-2678 v3，GCC 13.3、C++17、`-O0`，服务和客户端固定在同一个逻辑 CPU。每种情况各预热 3 次、测量 7 次，每轮轮换查询的起始顺序，两轮的建表顺序相反。共 84 次计时，从发送 SQL 到收到结束响应。旧版为 `d1097588`。[两版测试结果及程序校验值](test-report.md#stored-composite-nested-20261211)
+
+| 行数 | 轮次 | 旧版，按最终定义写入 | 新版，先改定义再写入 | 新版，先写入再改定义 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1 | 69.71 ms | 79.87 ms | 80.05 ms |
+| 128 | 2 | 57.43 ms | 54.86 ms | 51.84 ms |
+| 512 | 1 | 135.85 ms | 146.44 ms | 163.56 ms |
+| 512 | 2 | 204.34 ms | 183.39 ms | 177.10 ms |
+
+表中为中位数。新版从快约 13% 到慢约 20%，而 512 行的旧版中位数两轮相差约 50%。这组数据不能证明读查询变快，也不能确定固定的开销比例。文件核对只证明这次字段变更没有重写受测的数据文件，不代表整条命令没有备份或同步开销。
+
+复测时，定义 `perf_pair` 的字段为 `(n integer, kept text)`，`perf_wrapper` 为 `(part perf_pair, label text)`，表为 `perf_rows(k integer PRIMARY KEY, p perf_wrapper)`。分批每次写入 32 行，`k` 从 1 递增，`kept` 为 120 个 `s`，`label` 为 `box`。两组新版执行 `ALTER TYPE perf_pair DROP ATTRIBUTE n, ADD ATTRIBUTE n integer`，分别先改再写（写入时 `n` 为空）和先写再改（写入时 `n=k`）。旧版直接定义 `(kept text, n integer)` 并写入空的 `n`。三组都运行 `SELECT k, ((p).part).kept, ((p).part).n FROM perf_rows ORDER BY k`，每一行的 `n` 都应为 `NULL`。
+
 <a id="stored-composite-drop-cost-20261210"></a>
 ## 2026-12-10 · 删除字段后读旧行和新行
 

@@ -2,15 +2,21 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 普通表里可以增删内层字段
+
+普通表里的受测多层命名记录可以新增或删去内层字段。对照覆盖内外层分别变化，以及两个命名空间里同名类型不受彼此改动影响。数组和域内的布局变化、依赖视图和索引的自动处理仍未实现。[测试](test-report.md#stored-composite-nested-20261211) · [读取耗时](performance-report-2026-10-30.md#stored-composite-nested-cost-20261211)
+
+进一步对照了数组和域。两库都能写入并原样读回受测的记录数组。在 PostgreSQL 18.6 中，`(parts[1]).kept` 可以读取第一项的字段，本库在这条查询上报 `42804`。对受测的记录数组列和无约束的域列，PostgreSQL 允许在记录类型上加字段，并在旧行里补空。本库对两种变更都返回 `0A000`。[PostgreSQL 数组](https://www.postgresql.org/docs/18/arrays.html) · [PostgreSQL 复合类型](https://www.postgresql.org/docs/18/rowtypes.html)
+
 ## 2026-12-10 · 普通表可以删掉已存字段
 
-对普通表直接使用的类型，两库都能删掉旧字段并保留其他值。即使同一条命令加了同名字段，旧值也不会被当成新字段的值。字段删光后，空记录和整组 `NULL` 仍有区别。本库暂不支持对已存数组、域和嵌套值这样改，也不会自动删除依赖的视图和索引。[测试范围](test-report.md#stored-composite-drop-20261210) · [读取耗时](performance-report-2026-10-30.md#stored-composite-drop-cost-20261210)
+对普通表直接使用的类型，两库都能删掉旧字段并保留其他值。即使同一条命令加了同名字段，旧值也不会被当成新字段的值。字段删光后，空记录和整组 `NULL` 仍有区别。本库暂不支持对已存数组或域这样改，也不会自动删除依赖的视图和索引。[测试范围](test-report.md#stored-composite-drop-20261210) · [读取耗时](performance-report-2026-10-30.md#stored-composite-drop-cost-20261210)
 
 ## 2026-12-10 · 旧数据可以补上空字段
 
-两库都通过了普通表直接使用的类型追加字段测试。已存行不重写，新增字段读为 `NULL`，新的写入则要采用新的定义。PostgreSQL 在更多依赖场景下支持字段增删，本库还没有实现已存数组、域或嵌套值的布局变化。[测试范围](test-report.md#stored-composite-append-20261210) · [读取耗时](performance-report-2026-10-30.md#stored-composite-append-cost-20261210)
+两库都通过了普通表直接使用的类型追加字段测试。已存行不重写，新增字段读为 `NULL`，新的写入则要采用新的定义。PostgreSQL 在更多依赖场景下支持字段增删，本库还没有实现已存数组或域的布局变化。[测试范围](test-report.md#stored-composite-append-20261210) · [读取耗时](performance-report-2026-10-30.md#stored-composite-append-cost-20261210)
 
-单独在 PostgreSQL 18.6 验证过，追加后旧视图的 `.*` 仍只输出原来的列，嵌套值、数组和域里的新字段也会留空。删除仍被视图和表达式索引引用的字段时，`RESTRICT` 报 `2BP01`，`CASCADE` 则删除这些依赖对象。重新添加同名字段不会找回原值。这些行为是后续对照目标，不是本轮兼容范围。[PostgreSQL `ALTER TYPE`](https://www.postgresql.org/docs/18/sql-altertype.html)
+单独在 PostgreSQL 18.6 验证过，追加后旧视图的 `.*` 仍只输出原来的列，嵌套值、数组和域里的新字段也会留空。删除仍被视图和表达式索引引用的字段时，`RESTRICT` 报 `2BP01`，`CASCADE` 则删除这些依赖对象。重新添加同名字段不会找回原值。本库已验证直接存入表的嵌套记录，视图、表达式索引、数组和域的这些行为仍是后续对照目标。[PostgreSQL `ALTER TYPE`](https://www.postgresql.org/docs/18/sql-altertype.html)
 
 ## 2026-12-10 · 同一条命令可以增删和修改多个字段
 

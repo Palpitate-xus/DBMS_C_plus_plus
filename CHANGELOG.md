@@ -1,9 +1,18 @@
 # 更新日志
 
 <details>
+<summary>一列里的细项也能增删 · 2026-12-11</summary>
+
+如果一列同时保存包裹和收件人信息，现在可以单独在收件人信息里增删字段。旧记录会保留没删掉的内容，新加的字段则留空。
+
+[使用示例](docs/MANUAL.md#change-nested-composite) · [测试结果](docs/test-report.md#stored-composite-nested-20261211) · [读取耗时](docs/performance-report-2026-10-30.md#stored-composite-nested-cost-20261211)
+
+</details>
+
+<details>
 <summary>删掉的字段不会带回旧值 · 2026-12-10</summary>
 
-普通表可以从已存的一组数据里删掉用不着的字段，其余内容不变。删掉「备注」再加一个同名字段时，新「备注」会留空，不会带回旧内容。
+比如删掉地址里的「备注」，再加一个同名的「备注」。旧记录里的新备注会留空，其他内容不变。
 
 [使用示例](docs/MANUAL.md#drop-stored-composite) · [测试结果](docs/test-report.md#stored-composite-drop-20261210) · [读取耗时](docs/performance-report-2026-10-30.md#stored-composite-drop-cost-20261210)
 
@@ -12,18 +21,9 @@
 <details>
 <summary>加字段不用重填旧数据 · 2026-12-10</summary>
 
-给已经存入普通表的一组数据追加字段时，旧记录里的新字段会留空，原来的编号和备注不变。不需要重写表里的行。这个改动不包括删除字段。
+给订单信息加上「发货时间」时，已有订单不用重填。新字段在旧记录里留空。
 
 [使用示例](docs/MANUAL.md#append-stored-composite) · [测试结果](docs/test-report.md#stored-composite-append-20261210) · [读取耗时](docs/performance-report-2026-10-30.md#stored-composite-append-cost-20261210)
-
-</details>
-
-<details>
-<summary>可以一次改好多个字段 · 2026-12-10</summary>
-
-还没被表使用的一组字段，可以在同一条命令里添加金额、删掉旧备注，并把编号改成能存更大数字的类型。有一项出错，原来的定义不变。
-
-[使用示例](docs/MANUAL.md#batch-composite-attributes) · [测试结果](docs/test-report.md#composite-attribute-batch-20261210) · [变更耗时](docs/performance-report-2026-10-30.md#composite-attribute-batch-cost-20261210)
 
 </details>
 

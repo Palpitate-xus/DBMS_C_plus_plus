@@ -4,6 +4,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -154,6 +155,12 @@ struct CompositeReadLayout {
     std::vector<uint16_t> compactWidths;
     std::vector<std::vector<uint16_t>> slotLayouts;
     std::string writeTag;
+    // A pre-upgrade embedded value may have been written after this type
+    // already evolved at the top level. Its untagged order is independent.
+    std::optional<uint16_t> embeddedLegacyGeneration;
+    // Children are in current live-field order, after mapping older slots.
+    std::vector<std::shared_ptr<const CompositeReadLayout>> children;
+    size_t physicalOverhead = 0;
 };
 
 struct TableSchema {

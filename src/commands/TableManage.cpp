@@ -14287,10 +14287,23 @@ static std::optional<size_t> compactCompositeWidth(const std::string& value, boo
 
 // Project physical bytes only. A tagged value has an exact immutable slot
 // order, even when its width equals several other historical layouts.
-static std::string projectStoredComposite(std::string value, const CompositeReadLayout& layout) {
+static std::string projectStoredComposite(std::string value, const CompositeReadLayout& layout,
+                                          unsigned depth = 0) {
+    if (depth >= 128) throw DbError("54001", "stored record nesting limit exceeded");
     uint64_t toastId = 0;
-    if (value.empty() || StorageEngine::parseToastMarker(value, toastId)) return value;
+    if (!depth && (value.empty() || StorageEngine::parseToastMarker(value, toastId))) return value;
+    if (value.empty()) throw DbError("XX001", "stored nested record has no payload");
     const auto invalid = [] { return DbError("XX001", "invalid stored composite layout"); };
+    const auto renderChildren = [&](sql_record_text::Fields fields) {
+        if (!layout.children.empty()) {
+            if (fields.size() != layout.children.size()) throw invalid();
+            for (size_t i = 0; i < fields.size(); ++i) {
+                if (fields[i] && layout.children[i])
+                    fields[i] = projectStoredComposite(std::move(*fields[i]), *layout.children[i], depth + 1);
+            }
+        }
+        return sql_record_text::render(fields);
+    };
     const auto mapSlots = [&](const std::vector<uint16_t>& sourceSlots, sql_record_text::Fields fields) {
         const auto& currentSlots = layout.slotLayouts.back();
         sql_record_text::Fields projected(currentSlots.size());
@@ -14300,7 +14313,7 @@ static std::string projectStoredComposite(std::string value, const CompositeRead
             if (dest < currentSlots.size() && currentSlots[dest] == sourceSlots[i])
                 projected[dest++] = std::move(fields[i]);
         }
-        return sql_record_text::render(projected);
+        return renderChildren(std::move(projected));
     };
     const bool tagged = !layout.slotLayouts.empty() && value.back() != ')' &&
         value.back() != sql_record_text::escapedStorageTag;
@@ -14313,7 +14326,7 @@ static std::string projectStoredComposite(std::string value, const CompositeRead
         if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
             !generation || generation >= layout.slotLayouts.size()) throw invalid();
         value.resize(marker);
-        if (generation + 1 == layout.slotLayouts.size()) {
+        if (generation + 1 == layout.slotLayouts.size() && layout.children.empty()) {
             const auto width = layout.slotLayouts.back().size();
             if (compactCompositeWidth(value, true, width == 0, width) != width) throw invalid();
             return value;
@@ -14324,21 +14337,34 @@ static std::string projectStoredComposite(std::string value, const CompositeRead
         return mapSlots(sourceSlots, std::move(*fields));
     }
 
-    const bool escaped = value.back() == sql_record_text::escapedStorageTag;
-    if (escaped) value.pop_back();
+    const bool explicitEscapeTag = value.back() == sql_record_text::escapedStorageTag;
+    if (explicitEscapeTag) value.pop_back();
+    // An enclosing record already decoded its quoting, leaving canonical
+    // SQL text for its child. Prior to embedded evolution, untagged children
+    // used the then-current declaration, not the old top-level prefix.
+    const bool escaped = explicitEscapeTag || depth;
+    if (depth && !layout.slotLayouts.empty()) {
+        const auto generation = layout.embeddedLegacyGeneration.value_or(
+            static_cast<uint16_t>(layout.slotLayouts.size() - 1));
+        const auto& sourceSlots = layout.slotLayouts.at(generation);
+        auto fields = sql_record_text::parse(value, sourceSlots.size());
+        if (!fields) throw invalid();
+        return mapSlots(sourceSlots, std::move(*fields));
+    }
     const auto& widths = layout.compactWidths;
-    const auto width = compactCompositeWidth(value, escaped, widths.front() == 0, widths.back());
-    if (!width || !std::binary_search(widths.begin(), widths.end(), *width)) throw invalid();
+    const auto width = compactCompositeWidth(value, escaped, (depth ? widths.back() : widths.front()) == 0, widths.back());
+    if (!width || (depth ? *width != widths.back() : !std::binary_search(widths.begin(), widths.end(), *width)))
+        throw invalid();
     if (!layout.slotLayouts.empty()) {
         auto fields = sql_record_text::parse(value, *width, !escaped);
         if (!fields) throw invalid();
         return mapSlots(layout.slotLayouts.front(), std::move(*fields));
     }
-    if (!escaped && value.find('\\') != std::string::npos) {
-        auto fields = sql_record_text::parse(value, *width, true);
+    if (!layout.children.empty() || (!escaped && value.find('\\') != std::string::npos)) {
+        auto fields = sql_record_text::parse(value, *width, !escaped);
         if (!fields) throw invalid();
         fields->resize(widths.back());
-        return sql_record_text::render(*fields);
+        return renderChildren(std::move(*fields));
     }
     if (*width < widths.back()) {
         value.insert(value.size() - 1, widths.back() - std::max<size_t>(*width, 1), ',');
@@ -14346,21 +14372,33 @@ static std::string projectStoredComposite(std::string value, const CompositeRead
     return value;
 }
 
-static bool tagCompositeStorageValue(std::string& value, const CompositeReadLayout* layout) {
-    if (!layout || layout->writeTag.empty() || value.empty()) return true;
+static bool tagCompositeStorageValue(std::string& value, const CompositeReadLayout* layout, unsigned depth = 0) {
+    if (!layout || !layout->physicalOverhead || (!depth && value.empty())) return true;
+    if (depth >= 128 || value.empty()) return false;
     if (value.back() == sql_record_text::escapedStorageTag) value.pop_back();
-    const auto width = layout->slotLayouts.back().size();
-    if (compactCompositeWidth(value, true, width == 0, width) != width) return false;
-    value += layout->writeTag;
+    const auto width = layout->slotLayouts.empty() ? layout->compactWidths.back() : layout->slotLayouts.back().size();
+    if (layout->children.empty()) {
+        if (compactCompositeWidth(value, true, width == 0, width) != width) return false;
+    } else {
+        auto fields = sql_record_text::parse(value, width);
+        if (!fields || fields->size() != layout->children.size()) return false;
+        for (size_t i = 0; i < fields->size(); ++i) {
+            auto& field = (*fields)[i];
+            if (field && !tagCompositeStorageValue(*field, layout->children[i].get(), depth + 1)) return false;
+        }
+        value = sql_record_text::render(*fields);
+    }
+    if (!layout->writeTag.empty() && (!depth || layout->embeddedLegacyGeneration)) value += layout->writeTag;
+    else if (!depth && value.find('\\') != std::string::npos) value += sql_record_text::escapedStorageTag;
     return true;
 }
 
 static size_t compositePhysicalExtra(const TableSchema& table, size_t column) {
     const auto* layout = compositeReadLayout(table, column);
-    return layout ? layout->writeTag.size() : 0;
+    return layout ? layout->physicalOverhead : 0;
 }
 
-static DBStatus attachCompositeReadLayouts(const std::string&, TableSchema&);
+static DBStatus attachCompositeReadLayouts(const std::string&, const CatalogService*, TableSchema&);
 
 // Keep the physical escape discriminator off SQL output and normalize old
 // literal backslashes without treating them as new SQL backslash escapes.
@@ -23238,9 +23276,10 @@ static bool prepareStoredToastValues(StorageEngine& engine,
         const bool retainExisting = retained && (*retained)[i];
         if (!retainExisting && tbl.compositeReadLayouts) {
             const auto* layout = compositeReadLayout(tbl, i);
-            if (layout && !layout->writeTag.empty() &&
+            if (layout && layout->physicalOverhead &&
                 (it->second.size() > variableColumnByteLimit(col) ||
-                 !tagCompositeStorageValue(it->second, layout))) {
+                 !tagCompositeStorageValue(it->second, layout) ||
+                 it->second.size() > variableColumnByteLimit(col) + layout->physicalOverhead)) {
                 discardAllocated();
                 return false;
             }
@@ -31819,7 +31858,7 @@ TableSchema StorageEngine::getTableSchema(const std::string& dbname,
     }
     if (transactionSchema) return withDomainIdentity(std::move(*transactionSchema));
     const auto withCompositeLayouts = [&](TableSchema schema) {
-        const auto status = attachCompositeReadLayouts(dbname, schema);
+        const auto status = attachCompositeReadLayouts(dbname, catalogService_.get(), schema);
         if (status != DBStatus::OK)
             throw DbError(sqlstateForDBStatus(status), "could not read composite storage layouts");
         return schema;
@@ -33410,7 +33449,7 @@ static std::string buildRowBuffer(const TableSchema& tbl,
                 size_t maxLen = col.isArray && col.dataType != "pg_lsn" &&
                     !isRangeType(col.dataType) && !stored_regtype_detail::scalarType(col.dataType) ? 1024 :
                     variableColumnByteLimit(col);
-                if (layout) maxLen += layout->writeTag.size();
+                if (layout) maxLen += layout->physicalOverhead;
                 if (val.size() > maxLen) val.resize(maxLen);
                 varDataList.push_back(std::move(val));
             } else {
@@ -68892,6 +68931,9 @@ static bool validCompositeTypeDefinition(
     if (!type.slotLayouts.empty() &&
         (type.schema.empty() || !validCompositeSlotLayouts(type.slotLayouts) ||
          type.slotLayouts.back().size() != type.fields.size())) return false;
+    if (type.embeddedLegacyGeneration &&
+        (type.slotLayouts.empty() || size_t(*type.embeddedLegacyGeneration) + 1 >= type.slotLayouts.size()))
+        return false;
     if (!type.previousWidths.empty()) {
         const auto compactWidth = type.slotLayouts.empty() ? type.fields.size() : type.slotLayouts.front().size();
         if (type.schema.empty() || type.previousWidths.back() >= compactWidth) return false;
@@ -68925,6 +68967,7 @@ static bool validCompositeTypeDefinition(
 static constexpr const char* COMPOSITE_METADATA_V2_PREFIX = "DBMS_COMPOSITE_V2:";
 static constexpr const char* COMPOSITE_METADATA_V3_PREFIX = "DBMS_COMPOSITE_V3:";
 static constexpr const char* COMPOSITE_METADATA_V4_PREFIX = "DBMS_COMPOSITE_V4:";
+static constexpr const char* COMPOSITE_METADATA_V5_PREFIX = "DBMS_COMPOSITE_V5:";
 
 static bool parseCompositeNumbers(std::string_view section, std::vector<uint16_t>& numbers, bool allowEmpty) {
     if (section == "~") return allowEmpty;
@@ -68962,13 +69005,15 @@ static DBStatus loadCompositeTypes(
     while (std::getline(input, line)) {
         if (line.empty()) continue;
         StorageEngine::CompositeType type;
-        const bool version4 = line.rfind(COMPOSITE_METADATA_V4_PREFIX,0) == 0;
+        const bool version5 = line.rfind(COMPOSITE_METADATA_V5_PREFIX,0) == 0;
+        const bool version4 = version5 || line.rfind(COMPOSITE_METADATA_V4_PREFIX,0) == 0;
         const bool version3 = line.rfind(COMPOSITE_METADATA_V3_PREFIX,0) == 0;
         const bool owned = version4 || version3 || line.rfind(COMPOSITE_METADATA_V2_PREFIX,0) == 0;
         // Atomic owned writers always terminate records. Do not accept a torn
         // last line merely because its surviving hex bytes happen to parse.
         if (owned && input.eof()) return DBStatus::CORRUPTED_DATA;
-        size_t position = owned ? std::char_traits<char>::length(version4 ? COMPOSITE_METADATA_V4_PREFIX :
+        size_t position = owned ? std::char_traits<char>::length(version5 ? COMPOSITE_METADATA_V5_PREFIX :
+            version4 ? COMPOSITE_METADATA_V4_PREFIX :
             version3 ? COMPOSITE_METADATA_V3_PREFIX : COMPOSITE_METADATA_V2_PREFIX) : 0;
         const auto header = [&](std::string& value) {
             const auto separator = line.find('|',position);
@@ -69000,6 +69045,15 @@ static DBStatus loadCompositeTypes(
                     return DBStatus::CORRUPTED_DATA;
                 position = separator + 1;
             }
+        }
+        if (version5) {
+            const auto end = line.find('|', position);
+            std::vector<uint16_t> generation;
+            if (end == std::string::npos || !parseCompositeNumbers(
+                    std::string_view(line).substr(position, end - position), generation, false) || generation.size() != 1)
+                return DBStatus::CORRUPTED_DATA;
+            type.embeddedLegacyGeneration = generation.front();
+            position = end + 1;
         }
         // Empty named types use an explicit end marker. A truncated field
         // record must not be reinterpreted as a deliberate zero-field type.
@@ -69038,31 +69092,138 @@ static DBStatus loadCompositeTypes(
     return input.bad() ? DBStatus::IO_ERROR : DBStatus::OK;
 }
 
-static DBStatus attachCompositeReadLayouts(const std::string& database, TableSchema& schema) {
+static DBStatus attachCompositeReadLayouts(const std::string& database, const CatalogService* catalog, TableSchema& schema) {
     const auto isNamedValueCandidate = [](const Column& c) {
         return c.isVariableLength && !c.isArray && c.domainName.empty() &&
             TypeRegistry::instance().findType(c.dataType) == nullptr;
     };
+    schema.compositeReadLayouts.reset();
     if (std::none_of(schema.cols.begin(), schema.cols.end(), isNamedValueCandidate)) return DBStatus::OK;
-    std::vector<StorageEngine::CompositeType> types;
+    using Definition = StorageEngine::CompositeType;
+    std::vector<Definition> types;
     const auto status = loadCompositeTypes(compositeTypePath(database), types);
     if (status != DBStatus::OK) return status;
-    std::shared_ptr<TableSchema::CompositeReadLayouts> layouts;
-    for (const auto& type : types) {
-        if (type.previousWidths.empty() && type.slotLayouts.empty()) continue;
-        for (size_t i = 0; i < schema.len(); ++i) {
-            if (schema.cols[i].dataType != type.name || !isNamedValueCandidate(schema.cols[i])) continue;
-            if (!layouts) layouts = std::make_shared<TableSchema::CompositeReadLayouts>();
-            auto& layout = (*layouts)[i];
-            layout.compactWidths = type.previousWidths;
-            layout.compactWidths.push_back(static_cast<uint16_t>(
-                type.slotLayouts.empty() ? type.fields.size() : type.slotLayouts.front().size()));
-            layout.slotLayouts = type.slotLayouts;
-            if (!layout.slotLayouts.empty())
-                layout.writeTag = COMPOSITE_LAYOUT_TAG + std::to_string(layout.slotLayouts.size() - 1);
+    const auto hasHistory = [](const Definition& type) {
+        return !type.previousWidths.empty() || !type.slotLayouts.empty();
+    };
+    std::unordered_map<std::string, const Definition*> physical;
+    for (const auto& type : types) physical.emplace(type.name, &type);
+    std::vector<std::pair<size_t, const Definition*>> roots;
+    for (size_t i = 0; i < schema.len(); ++i) {
+        if (!isNamedValueCandidate(schema.cols[i])) continue;
+        if (const auto found = physical.find(schema.cols[i].dataType); found != physical.end())
+            roots.emplace_back(i, found->second);
+    }
+    if (roots.empty()) return DBStatus::OK;
+
+    const auto makeLayout = [](const Definition& type) {
+        CompositeReadLayout layout;
+        layout.compactWidths = type.previousWidths;
+        layout.compactWidths.push_back(static_cast<uint16_t>(
+            type.slotLayouts.empty() ? type.fields.size() : type.slotLayouts.front().size()));
+        layout.slotLayouts = type.slotLayouts;
+        layout.embeddedLegacyGeneration = type.embeddedLegacyGeneration;
+        if (!layout.slotLayouts.empty()) {
+            layout.writeTag = COMPOSITE_LAYOUT_TAG + std::to_string(layout.slotLayouts.size() - 1);
+            layout.physicalOverhead = layout.writeTag.size();
+        }
+        return layout;
+    };
+    auto layouts = std::make_shared<TableSchema::CompositeReadLayouts>();
+    if (std::none_of(types.begin(), types.end(), [](const auto& t) { return t.embeddedLegacyGeneration.has_value(); })) {
+        // The existing top-level-only layouts need no walk of pg_attribute.
+        for (const auto& [i, type] : roots)
+            if (hasHistory(*type)) layouts->emplace(i, makeLayout(*type));
+    } else {
+        // Crash recovery can decode heap rows to rebuild indexes before the
+        // catalog service exists. Read the restored catalog without publishing
+        // it, and apply the same identity and layout checks as normal reads.
+        const auto metadata = catalog ? catalog->metadataSnapshot(database, false)
+            : CatalogManager::readMetadataSnapshot(
+                (compositeTypePath(database).parent_path() / "pg_catalog").string(), false);
+        std::unordered_map<std::string, Oid> spaces;
+        std::map<std::pair<Oid, std::string>, const PgTypeRow*> names;
+        std::unordered_map<Oid, const PgClassRow*> recordRelations;
+        std::unordered_map<Oid, std::vector<const PgAttributeRow*>> attributes;
+        for (const auto& ns : metadata.namespaces) spaces.emplace(ns.nspname, ns.oid);
+        for (const auto& row : metadata.types)
+            if (row.typtype == 'c' && row.typrelid) names.emplace(std::make_pair(row.typnamespace, row.typname), &row);
+        for (const auto& rel : metadata.relations)
+            if (rel.relkind == 'c') recordRelations.emplace(rel.oid, &rel);
+        for (const auto& field : metadata.attributes)
+            if (field.attnum > 0 && !field.attisdropped && recordRelations.count(field.attrelid))
+                attributes[field.attrelid].push_back(&field);
+
+        std::unordered_map<const Definition*, Oid> identities;
+        std::unordered_map<Oid, std::pair<const Definition*, const PgTypeRow*>> named;
+        for (const auto& type : types) {
+            const auto space = spaces.find(type.schema.empty() ? "public" : type.schema);
+            const auto local = type.localName.empty() ? type.name : type.localName;
+            if (space == spaces.end()) continue;
+            const auto name = names.find({space->second, local});
+            if (name == names.end()) continue;
+            const auto* row = name->second;
+            const auto relation = recordRelations.find(row->typrelid);
+            if (relation == recordRelations.end() || relation->second->reltype != row->oid ||
+                relation->second->relnamespace != row->typnamespace || relation->second->relname != row->typname)
+                continue;
+            identities.emplace(&type, row->oid);
+            named.emplace(row->oid, std::make_pair(&type, row));
+        }
+        using Plan = std::shared_ptr<const CompositeReadLayout>;
+        std::unordered_map<Oid, Plan> plans;
+        std::unordered_set<Oid> active;
+        const auto planFor = [&](auto&& visit, Oid oid, unsigned depth) -> Plan {
+            if (const auto found = plans.find(oid); found != plans.end()) return found->second;
+            if (depth >= 128 || !active.insert(oid).second)
+                throw DbError("XX001", "invalid composite containment metadata");
+            const auto& [definition, declaration] = named.at(oid);
+            auto& members = attributes[declaration->typrelid];
+            std::sort(members.begin(), members.end(), [](const auto* a, const auto* b) { return a->attnum < b->attnum; });
+            if (members.size() != definition->fields.size())
+                throw DbError("XX001", "stored composite field count disagrees with the catalog");
+            std::vector<Plan> children(members.size());
+            bool hasChild = false;
+            for (size_t i = 0; i < members.size(); ++i) {
+                const auto& field = *members[i];
+                if (field.attname != definition->fields[i].first || (!definition->slotLayouts.empty() &&
+                        definition->slotLayouts.back()[i] != field.attnum))
+                    throw DbError("XX001", "stored composite field order disagrees with the catalog");
+                if (named.count(field.atttypid)) {
+                    children[i] = visit(visit, field.atttypid, depth + 1);
+                    hasChild = hasChild || bool(children[i]);
+                }
+            }
+            Plan plan;
+            if (hasHistory(*definition) || hasChild) {
+                auto layout = makeLayout(*definition);
+                if (hasChild) {
+                    // Derived schema data is bounded even for a declaration
+                    // which repeats a child many times. The heap writer still
+                    // checks the actual encoded byte length before storing it.
+                    constexpr size_t maximumOverhead = std::numeric_limits<uint16_t>::max();
+                    for (const auto& child : children) if (child)
+                        layout.physicalOverhead = std::min(maximumOverhead, layout.physicalOverhead + child->physicalOverhead);
+                    if (layout.physicalOverhead && layout.writeTag.empty() && layout.physicalOverhead < maximumOverhead)
+                        ++layout.physicalOverhead; // a possible root escape tag
+                    layout.children = std::move(children);
+                }
+                plan = std::make_shared<const CompositeReadLayout>(std::move(layout));
+            }
+            active.erase(oid);
+            plans.emplace(oid, plan);
+            return plan;
+        };
+        for (const auto& [i, type] : roots) {
+            const auto identity = identities.find(type);
+            if (identity == identities.end()) {
+                if (hasHistory(*type) || !type->schema.empty()) return DBStatus::CORRUPTED_DATA;
+                continue;
+            }
+            if (const auto plan = planFor(planFor, identity->second, 0)) layouts->emplace(i, *plan);
         }
     }
-    schema.compositeReadLayouts = std::move(layouts);
+    if (!layouts->empty()) schema.compositeReadLayouts = std::move(layouts);
     return DBStatus::OK;
 }
 
@@ -69079,7 +69240,8 @@ static std::string serializeCompositeTypes(
     for (const auto& type : types) {
         const bool owned = !type.schema.empty();
         if (owned)
-            serialized << (!type.slotLayouts.empty() ? COMPOSITE_METADATA_V4_PREFIX :
+            serialized << (type.embeddedLegacyGeneration ? COMPOSITE_METADATA_V5_PREFIX :
+                           !type.slotLayouts.empty() ? COMPOSITE_METADATA_V4_PREFIX :
                            type.previousWidths.empty() ? COMPOSITE_METADATA_V2_PREFIX : COMPOSITE_METADATA_V3_PREFIX)
                        << domainHex(type.name)
                        << '|' << domainHex(type.schema) << '|' << domainHex(type.localName);
@@ -69095,6 +69257,7 @@ static std::string serializeCompositeTypes(
                 writeNumbers(type.slotLayouts[i]);
             }
         }
+        if (type.embeddedLegacyGeneration) serialized << '|' << *type.embeddedLegacyGeneration;
         if (owned && type.fields.empty()) serialized << "|~";
         for (const auto& field : type.fields) {
             serialized << '|' << (owned ? domainHex(field.first) : field.first)

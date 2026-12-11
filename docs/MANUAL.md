@@ -3881,7 +3881,7 @@ ALTER TYPE dispatch_info ADD ATTRIBUTE shipped_at timestamp;
 SELECT (info).order_id, (info).note, (info).shipped_at FROM dispatch_records;
 ```
 
-可以在一条命令里追加多个字段。旧行不需要重写，但新写入的值必须按新的字段数填写。当前支持持久的普通表直接使用这个类型，且没有相关的额外索引、视图、默认值、约束表达式或触发器。把这个类型用在已存的数组、域或另一个多字段类型里时，仍不能这样改。[测试范围](test-report.md#stored-composite-append-20261210)
+可以在一条命令里追加多个字段。旧行不需要重写，但新写入的值必须按新的字段数填写。当前支持持久的普通表，且没有相关的额外索引、视图、默认值、约束表达式或触发器。已存数组或域里的值暂不支持这样改。[测试范围](test-report.md#stored-composite-append-20261210)
 
 <a id="drop-stored-composite"></a>
 ### 删除旧字段或换成一个同名空字段
@@ -3894,6 +3894,24 @@ SELECT (info).order_id, (info).note FROM dispatch_records;
 ```
 
 如果不需要新备注，单写 `DROP ATTRIBUTE note` 即可。删除不会立即擦除旧数据文件中的字节。支持的表与上面的追加相同，依赖视图和索引的自动清理尚未支持。[测试范围](test-report.md#stored-composite-drop-20261210)
+
+<a id="change-nested-composite"></a>
+### 增删内层字段
+
+一条包裹记录可以包含一组收件人信息。给收件人加电话、删掉旧备注再加一个同名备注后，姓名仍在，电话和新备注都留空。
+
+```sql
+CREATE TYPE dispatch_contact AS (name text, note text);
+CREATE TYPE dispatch_package AS (recipient dispatch_contact, label text);
+CREATE TABLE dispatch_nested_records (id int PRIMARY KEY, info dispatch_package);
+INSERT INTO dispatch_nested_records VALUES
+    (1, ROW(ROW('王敏', '旧备注')::dispatch_contact, '纸箱')::dispatch_package);
+ALTER TYPE dispatch_contact DROP ATTRIBUTE note, ADD ATTRIBUTE note text, ADD ATTRIBUTE phone text;
+SELECT ((info).recipient).name, ((info).recipient).note, ((info).recipient).phone
+FROM dispatch_nested_records;
+```
+
+支持在已存的多层记录中操作，表的限制与普通字段增删相同。本节不适用于内层记录放在数组或域中的情况。[测试范围](test-report.md#stored-composite-nested-20261211)
 
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段
