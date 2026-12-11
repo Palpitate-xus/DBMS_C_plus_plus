@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Group joined, derived and FROM-less inputs in one typed plan",
+      "gap_ids": ["QRY-07"],
+      "status": "partial",
+      "evidence": ["src/parser/GroupingQueryShape.h", "src/executor/ExecutionPlan.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/composed_grouping_protocol_e2e_test.py"],
+      "verification": [
+        "Run grouping after the bound row source, preserve true and subtotal NULL, and retain or deduplicate grouping rules independently from output rows.",
+        "Keep typed portal metadata, aggregate input evaluation and HAVING on the correct sides of grouping. Verify plan counts and visibility after crash rollback."
+      ]
+    },
+    {
       "issue": "2026-12-11 Combine grouping sets and remove repeated definitions before aggregation",
       "gap_ids": ["QRY-07"],
       "status": "partial",

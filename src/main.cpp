@@ -1,4 +1,5 @@
 #include "parser/GroupingSetSyntax.h"
+#include "parser/GroupingQueryShape.h"
 #include "commands/InheritedRelationNames.h"
 #include "parser/RelationTarget.h"
 #include "catalog/pg_owned_catalog_query.h"
@@ -6079,6 +6080,7 @@ static bool hasValuesOperand(const dbms::Stmt* statement) {
         (query->setOp != dbms::SetOp::None &&
          (hasValuesOperand(query->setOpLhs.get()) || hasValuesOperand(query->setOpRhs.get()))));
 }
+
 // The later statement-owned provider keeps lexical CTE producers alive while
 // this exact tree is analyzed, and completes write CTEs only after success.
 static bool explainPreparedReadQuery(Session&,const string&,
@@ -6308,6 +6310,8 @@ static bool handleExplain(const string& sql, Session& s) {
        dynamic_cast<dbms::UpdateStmt*>(explained.stmt.get()) || dynamic_cast<dbms::DeleteStmt*>(explained.stmt.get())))
         return explainPreparedDmlQuery(s,inner,opts,isJson);
     auto* explainedSelect = explained.success ? dynamic_cast<dbms::SelectStmt*>(explained.stmt.get()) : nullptr;
+    if (dbms::usesComposedGrouping(explainedSelect))
+        return explainPreparedReadQuery(s, inner, opts, isJson);
     const bool explicitGrouping = explainedSelect && any_of(explainedSelect->groupByElems.begin(),
         explainedSelect->groupByElems.end(), [](const auto& item) {
             return item.kind != dbms::SelectStmt::GroupByElem::Kind::Plain;
@@ -22622,7 +22626,8 @@ class PreparedWithDmlRuntime {
             // still require their own parameterized lifetime contract.
             // This cursor reads each output from a set source once. Join
             // inputs still own any rows they need to revisit internally.
-            const bool retainSourceRows = !streamResults_ && !hasSetQuerySource(select->fromClause.get());
+            const bool retainSourceRows = !select->groupingClause && !streamResults_ &&
+                !hasSetQuerySource(select->fromClause.get());
             source=make_unique<DmlSourceContextsOp>(std::move(node),
                 select->ctes.empty() && physicalSources(select->fromClause.get()), retainSourceRows);
         }
@@ -23253,7 +23258,8 @@ static bool executePreparedInputQuery(const string& sql, const vector<string>& a
     auto* read = dynamic_cast<dbms::SelectStmt*>(query->ast.get());
     const bool boundCounts = read && bindExecutedRowCounts(*read, *query, session.currentDB,
         !explain || explain->analyze);
-    const bool nativeRead = read && dbms::QueryPlanner::supportsPreparedSelectPlan(*read);
+    const bool nativeRead = read && (dbms::QueryPlanner::supportsPreparedSelectPlan(*read) ||
+        (dbms::usesComposedGrouping(read) && dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*read)));
     if (explain) {
         if (!nativeRead) throw dbms::DbError("0A000", "EXPLAIN EXECUTE requires a supported SELECT plan");
         return explainPreparedReadQuery(session, sql, *explain, json, std::move(query));
@@ -29535,6 +29541,11 @@ static bool executeInternal(const string& rawSql, Session& s,
             throw dbms::DbError("42601", "a column alias must be an identifier");
         const auto* originalSelect = selectSyntax.isValid()
             ? dynamic_cast<const dbms::SelectStmt*>(selectSyntax.stmt.get()) : nullptr;
+        if (dbms::usesComposedGrouping(originalSelect)) {
+            auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
+            executePreparedReadReceiver(s, query);
+            return false;
+        }
         shared_ptr<dbms::PreparedQuery> duplicateOrderAliasQuery;
         {
             const auto* select = originalSelect;
@@ -29642,7 +29653,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         // volatile target, CTE or an empty group can hide the error.
         {
             const auto* select = originalSelect;
-            if (select && select->having) {
+            if (select && select->having && !select->groupingClause) {
                 auto query = make_shared<dbms::PreparedQuery>(
                     prepareRuntimeValueDeclaration(s, effectiveRawSql));
                 const auto* bound = static_cast<const dbms::SelectStmt*>(query->ast.get());

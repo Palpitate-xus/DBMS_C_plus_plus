@@ -127,6 +127,10 @@ public:
         const std::string& type, bool includeWindowArguments = false);
     std::optional<QueryColumnBinding> windowInputColumn(const Expr* expression) const;
     bool windowInputColumnDemanded(const Expr* expression) const;
+    // An output ordinal can use the same AST occurrence both below and
+    // above grouping. Keep its input program before lowering the output.
+    void preserveGroupingInput(Expr* expression);
+    ExprValue evaluateGroupingInput(const Expr* expression, const RowContext& row) const;
     // Explicit planning phase, after whole-query binding and before any
     // source/child is opened. Fold structural constants in execution-owned
     // copies, including explicitly resolved pure builtin operations. User
@@ -173,6 +177,7 @@ private:
     std::map<const Expr*, Child> children_;
     std::set<const Expr*> prepared_;
     std::map<const Expr*, ExprPtr> compiled_;
+    std::map<const Expr*, ExprPtr> groupingInputs_;
     std::map<const Expr*, QueryColumnBinding> aggregateColumns_;
     std::map<const Expr*, QueryColumnBinding> windowInputColumns_;
     std::map<const SelectStmt*, std::set<size_t>> plannedOutputOrdinals_;

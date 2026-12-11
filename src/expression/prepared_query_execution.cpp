@@ -2027,6 +2027,19 @@ ExprValue PreparedQueryExecution::evaluate(const Expr* expression, const RowCont
     }
 }
 
+void PreparedQueryExecution::preserveGroupingInput(Expr* expression) {
+    if (groupingInputs_.count(expression)) return;
+    prepareExpression(expression);
+    auto input = compiled_.extract(expression);
+    groupingInputs_.insert(std::move(input));
+    prepared_.erase(expression);
+}
+
+ExprValue PreparedQueryExecution::evaluateGroupingInput(const Expr* expression, const RowContext& row) const {
+    const auto input = groupingInputs_.find(expression);
+    return input == groupingInputs_.end() ? evaluate(expression, row) : evaluator_.eval(input->second.get(), row);
+}
+
 static bool sameQuantifiedType(const std::string& actual, const std::string& declared) {
     return actual == declared || ExprHelper::canonicalResultTypeName(actual) ==
         ExprHelper::canonicalResultTypeName(declared);

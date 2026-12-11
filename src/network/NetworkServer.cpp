@@ -1,3 +1,4 @@
+#include "parser/GroupingQueryShape.h"
 #include "commands/CopyInputOrder.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "catalog/pg_owned_catalog_query.h"
@@ -5173,6 +5174,12 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     };
     const auto* statement = syntax.parse().stmt.get();
     const auto* rootSelect = dynamic_cast<const SelectStmt*>(statement);
+    if (usesComposedGrouping(rootSelect)) {
+        // This SELECT has a typed grouped stream. Bind its descriptor also
+        // for empty output and for a grouped query in a derived source.
+        describeBoundResult(false);
+        return true;
+    }
     if (rootSelect && hasExpandedValues(*rootSelect)) {
         // The bound width, including a zero-width VALUES row, owns Describe.
         describeBoundResult(false);

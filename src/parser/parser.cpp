@@ -5056,7 +5056,7 @@ ParseResult SQLParser::parseSelect(const std::string& sql) {
             r.error = "GROUP requires BY";
             return r;
         }
-        const auto group = grouping_syntax::Reader(tokens).read(pos);
+        auto group = grouping_syntax::Reader(tokens).read(pos);
         size_t setCount = 1;
         for (const auto& item : group.items)
             setCount = grouping_syntax::checkedProduct(setCount, grouping_syntax::rawCount(item));
@@ -5081,6 +5081,7 @@ ParseResult SQLParser::parseSelect(const std::string& sql) {
         if (group.quantified && std::all_of(stmt->groupByElems.begin(), stmt->groupByElems.end(),
                 [](const auto& marker) { return marker.kind == Marker::Plain; }))
             stmt->groupByElems.front().kind = Marker::GroupingSets;
+        stmt->groupingClause = std::make_shared<const grouping_syntax::Clause>(std::move(group));
     }
 
     // HAVING

@@ -13,6 +13,8 @@
 #include "catalog/PgPublicationTables.h"
 #include "ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
+#include "parser/GroupingQueryShape.h"
+#include "parser/GroupingSetSyntax.h"
 #include "expression/StoredRegtypeValue.h"
 #include "expression/ArrayDatumInput.h"
 #include "expression/RecordOrder.h"
@@ -279,6 +281,39 @@ struct PreparedSelectState {
         std::optional<QueryComparisonBinding> enumOrder;
     };
     std::vector<Aggregate> aggregates;
+    struct GroupKey {
+        Expr* expression;
+        std::string type;
+        std::optional<QueryColumnBinding> inputColumn;
+        std::optional<QueryComparisonBinding> equality;
+        std::vector<Expr*> targets;
+        std::vector<QueryColumnBinding> outputColumns;
+    };
+    struct GroupMask {
+        FunctionCallExpr* call;
+        std::vector<size_t> keys;
+        QueryColumnBinding column;
+    };
+    std::vector<GroupKey> groupKeys;
+    grouping_syntax::Sets groupSets;
+    std::vector<GroupMask> groupMasks;
+    std::vector<QueryColumnBinding> groupDependentColumns;
+    std::set<size_t> groupDependentRanges;
+    std::vector<const Expr*> groupedChildren;
+
+    void requireGroupedColumn(const ColumnRefExpr& column) {
+        const auto& binding = *column.binding;
+        const auto matches = [&](const QueryColumnBinding& entry) {
+            return entry.sourceOrdinal == binding.sourceOrdinal && entry.columnOrdinal == binding.columnOrdinal;
+        };
+        for (const auto& key : groupKeys)
+            if (key.inputColumn && matches(*key.inputColumn)) return;
+        if (!groupDependentRanges.count(binding.sourceOrdinal))
+            throw DbError("42803", "column " + SQLParser::quoteIdentifier(column.column) +
+                " must appear in GROUP BY or be used in an aggregate function");
+        if (std::none_of(groupDependentColumns.begin(), groupDependentColumns.end(), matches))
+            groupDependentColumns.push_back(binding);
+    }
     std::vector<prepared_window_detail::Producer> windows;
     std::vector<prepared_window_detail::Stage> windowStages;
     std::vector<size_t> windowBaseOwners,windowSortedOwners,windowBaseOrder,windowSortedOrder;
@@ -666,6 +701,25 @@ struct PreparedSelectState {
             for (const auto& key : aggregate.call->aggregateOrderKeys)
                 execution->prepareExpression(key.expr.get());
         }
+        if (!groupSets.empty()) {
+            for (const auto* child : groupedChildren)
+                for (const auto* reference : execution->childCorrelations(child))
+                    if (execution->sourceRange(reference->binding->sourceOrdinal).owner == statement)
+                        requireGroupedColumn(*reference);
+            for (auto& key : groupKeys) if (!key.inputColumn && !key.targets.empty()) {
+                if (planRootConstants && !executionProvider)
+                    execution->planExpressionConstants(key.expression);
+                execution->preserveGroupingInput(key.expression);
+            }
+            for (auto& key : groupKeys) {
+                key.outputColumns.clear();
+                for (auto* target : key.targets)
+                    key.outputColumns.push_back(execution->registerWindowInputColumn(target, key.type));
+                if (!key.inputColumn) execution->prepareExpression(key.expression);
+            }
+            for (auto& mask : groupMasks)
+                mask.column = execution->registerAggregateColumn(mask.call, "integer");
+        }
         // Window values use the existing execution-owned computed-column
         // registry. Their original AST sites and statement inputs stay intact.
         for (auto& window : windows)
@@ -765,6 +819,7 @@ struct PreparedSelectState {
             return containsVolatile(quantified->left.get()) || containsVolatile(quantified->right.get());
         if (auto* call = dynamic_cast<const FunctionCallExpr*>(expression)) {
             if(std::any_of(windows.begin(),windows.end(),[&](const auto& window){return window.call==call;}))return false;
+            if (call->schema.empty() && SQLParser::toLower(call->funcName) == "grouping") return false;
             if (std::any_of(aggregates.begin(), aggregates.end(),
                     [&](const auto& aggregate) { return aggregate.call == call; })) return false;
             if (evaluator.scalarFunctionVolatility(call, engine) == 'v') return true;
@@ -1288,7 +1343,21 @@ class PreparedAggregateOp final : public Operator {
         std::optional<size_t> selectedRank;
         std::vector<Entry> inputs;
     };
-    std::vector<Accumulator> accumulators_;
+    using Accumulators = std::vector<Accumulator>;
+    Accumulators accumulators_;
+    struct Group {
+        std::vector<ExprValue> keys, dependent, reductions;
+        Accumulators accumulators;
+    };
+    struct GroupSet {
+        std::vector<size_t> keys;
+        std::unordered_multimap<std::string, size_t> lookup;
+        std::vector<Group> groups;
+    };
+    std::vector<GroupSet> sets_;
+    std::vector<size_t> setOrder_, demanded_;
+    size_t nextSet_ = 0, nextGroup_ = 0;
+    bool loaded_ = false;
     RowContext result_;
     bool emitted_ = false, opened_ = false;
 
@@ -1312,8 +1381,8 @@ class PreparedAggregateOp final : public Operator {
         RowContext row; row.setParameters({value});
         return state_->evaluator.eval(&expression, row);
     }
-    ExprValue finish(size_t index) {
-        auto& accumulator = accumulators_[index];
+    ExprValue finish(Accumulators& accumulators, size_t index) {
+        auto& accumulator = accumulators[index];
         const auto& aggregate = state_->aggregates[index];
         if (accumulator.kind != Accumulator::Buffered) {
             if (!accumulator.value) return ExprValue(aggregate.resultType, "", true);
@@ -1392,15 +1461,11 @@ class PreparedAggregateOp final : public Operator {
                 aggregate.resultType == "interval" ? "double precision" : aggregate.resultType));
         return value;
     }
-public:
-    PreparedAggregateOp(OpPtr child, std::shared_ptr<PreparedSelectState> state)
-        : child_(std::move(child)), state_(std::move(state)) {}
-    bool open() override {
-        OpenInstrument instrument(this); clearError(); emitted_ = false;
-        accumulators_.assign(state_->aggregates.size(), {});
+    Accumulators newAccumulators() const {
+        Accumulators accumulators(state_->aggregates.size());
         for (size_t i = 0; i < state_->aggregates.size(); ++i) {
             const auto& aggregate = state_->aggregates[i];
-            auto& accumulator = accumulators_[i];
+            auto& accumulator = accumulators[i];
             const bool sortsOnlyArgument = std::all_of(aggregate.keyOwners.begin(), aggregate.keyOwners.end(),
                 [](size_t owner) { return owner == PreparedSelectState::noTarget - 1; });
             if (aggregate.enumOrder && sortsOnlyArgument) {
@@ -1436,111 +1501,287 @@ public:
                 accumulator.kind = Accumulator::IntegerSum;
             }
         }
+        return accumulators;
+    }
+
+    std::optional<Entry> evaluateInput(size_t i, const RowContext& row) {
+        const auto& aggregate = state_->aggregates[i];
+        if (aggregate.call->filter) {
+            const auto filter = state_->evaluate(aggregate.call->filter.get(), row);
+            if (filter.isNull || !filter.asBool()) return std::nullopt;
+        }
+        const auto* literal = dynamic_cast<const LiteralExpr*>(aggregate.call->args.front().get());
+        Entry input;
+        input.value = literal && literal->value == "*" ? ExprValue("boolean", "t") :
+            state_->evaluate(aggregate.call->args.front().get(), row);
+        for (size_t key = 0; key < aggregate.call->aggregateOrderKeys.size(); ++key) {
+            const auto owner = aggregate.keyOwners.at(key);
+            if (owner == PreparedSelectState::noTarget - 1)
+                input.keys.push_back(input.value);
+            else if (owner != PreparedSelectState::noTarget)
+                input.keys.push_back(input.keys.at(owner));
+            else input.keys.push_back(state_->evaluate(aggregate.call->aggregateOrderKeys[key].expr.get(), row));
+        }
+        return input;
+    }
+
+    void addInput(size_t i, Accumulator& accumulator, Entry input) {
+        const auto& aggregate = state_->aggregates[i];
+        if (accumulator.enumRanks) {
+            if (input.value.isNull) return;
+            const auto found = accumulator.enumRanks->find(input.value.value);
+            if (found == accumulator.enumRanks->end())
+                throw DbError("22P02", "invalid input value for enum " + aggregate.resultType + ": " + input.value.value);
+            auto& selected = accumulator.selectedRank;
+            if (!selected || (aggregate.name == "min" ? found->second < *selected : found->second > *selected))
+                selected = found->second;
+            return;
+        }
+        if (accumulator.distinctIntegers) {
+            if (input.value.isNull) return;
+            const auto integer = input.value.typeName == aggregate.argumentType
+                ? integerSortKey(input.value) : std::nullopt;
+            if (integer) {
+                if (!accumulator.distinctIntegers->insert(*integer).second) return;
+            } else {
+                // The retained first occurrences can be passed to SQL
+                // equality if a later runtime value needs coercion.
+                accumulator.distinctIntegers.reset();
+            }
+        }
+        if (accumulator.kind == Accumulator::Count) {
+            if (!input.value.isNull) incrementAggregateCount(*accumulator.value);
+            return;
+        }
+        if (accumulator.kind == Accumulator::IntegerBits) {
+            if (input.value.isNull) return;
+            const auto integer = integerSortKey(input.value);
+            if (!integer) throw DbError("22P02", "invalid integer bitwise aggregate input");
+            auto& bits = accumulator.value;
+            bits = bits ? bitwise::apply(bitwise::aggregateOperator(aggregate.name), *bits,
+                                         *integer, bitwise::width(aggregate.resultType)) : *integer;
+            return;
+        }
+        if (accumulator.kind == Accumulator::IntegerSum) {
+            if (input.value.isNull) return;
+            const auto integer = input.value.typeName == aggregate.argumentType
+                ? integerSortKey(input.value) : std::nullopt;
+            int64_t sum;
+            if (integer && !__builtin_add_overflow(accumulator.value.value_or(0), *integer, &sum)) {
+                accumulator.value = sum;
+                return;
+            }
+            // Let the ordinary cast/add path handle unusual representations and overflow
+            // at finalization, in the same order as the other buffered aggregates.
+            if (accumulator.value)
+                accumulator.inputs.push_back({ExprValue("bigint", std::to_string(*accumulator.value)), {}});
+            accumulator.kind = Accumulator::Buffered;
+        }
+        accumulator.inputs.push_back(std::move(input));
+    }
+
+    // Canonical hashes find the usual case in constant time. Only types
+    // without a certified hash need a typed equality check within a bucket.
+    Group& findGroup(GroupSet& set, const std::vector<ExprValue>& values,
+                     const std::vector<std::string>& hashes, const RowContext* row) {
+        std::string hash;
+        for (const auto key : set.keys) hash += hashes[key];
+        const auto matches = set.lookup.equal_range(hash);
+        for (auto match = matches.first; match != matches.second; ++match) {
+            auto& group = set.groups[match->second];
+            bool equal = true;
+            for (size_t i = 0; i < set.keys.size(); ++i) {
+                const auto& key = state_->groupKeys[set.keys[i]];
+                if (!key.equality || key.equality->hashable) continue;
+                const auto& a = values[set.keys[i]];
+                const auto& b = group.keys[i];
+                if (a.isNull && b.isNull) continue;
+                const auto& binding = *key.equality;
+                if (a.isNull || b.isNull || !state_->evaluator.comparePrepared(binding,
+                    state_->evaluator.coerceComparison(binding, a, true),
+                    state_->evaluator.coerceComparison(binding, b, false)).asBool()) {
+                    equal = false;
+                    break;
+                }
+            }
+            if (equal) return group;
+            checkForQueryInterrupt();
+        }
+        set.lookup.emplace(std::move(hash), set.groups.size());
+        auto& group = set.groups.emplace_back();
+        for (const auto key : set.keys) group.keys.push_back(values[key]);
+        if (row) for (const auto& column : state_->groupDependentColumns)
+            group.dependent.push_back(state_->execution->readSourceColumn(*row, column.sourceOrdinal, column.columnOrdinal));
+        group.accumulators = newAccumulators();
+        return group;
+    }
+
+    bool loadGroups() {
+        std::string raw;
+        std::vector<ExprValue> values;
+        std::vector<std::string> hashes;
+        std::vector<std::pair<size_t, Entry>> inputs;
+        while (child_->next(raw)) {
+            checkForQueryInterrupt();
+            const auto row = state_->context(*child_, raw);
+            values.clear();
+            hashes.clear();
+            for (const auto& key : state_->groupKeys) {
+                const auto& binding = key.inputColumn;
+                auto& value = values.emplace_back(binding ? state_->execution->readSourceColumn(
+                    row, binding->sourceOrdinal, binding->columnOrdinal, key.expression)
+                    : state_->execution->evaluateGroupingInput(key.expression, row));
+                if (value.isNull) hashes.emplace_back("N;");
+                else if (!key.equality) hashes.push_back("V" + std::to_string(value.value.size()) + ":" + value.value);
+                else if (!key.equality->hashable) hashes.emplace_back("V;");
+                else {
+                    const auto normalized = state_->evaluator.coerceComparison(*key.equality, value, true);
+                    const auto integer = isSignedIntegerOrderType(normalized.typeName)
+                        ? integerSortKey(normalized) : std::nullopt;
+                    std::string field;
+                    if (integer) {
+                        const auto digits = std::to_string(*integer);
+                        field = "V" + std::to_string(digits.size()) + ":" + digits;
+                    } else field = ExprEvaluator::comparisonHashKey(*key.equality, normalized, true);
+                    hashes.push_back("V" + std::to_string(field.size()) + ":" + field);
+                }
+            }
+            inputs.clear();
+            // FILTER, argument and ORDER keys run once per logical input
+            // row, not once per set. NULL extension belongs to the output.
+            for (const auto i : demanded_) if (auto value = evaluateInput(i, row))
+                inputs.emplace_back(i, std::move(*value));
+            for (auto& set : sets_) {
+                checkForQueryInterrupt();
+                auto& group = findGroup(set, values, hashes, &row);
+                for (const auto& entry : inputs)
+                    addInput(entry.first, group.accumulators[entry.first], entry.second);
+            }
+        }
+        if (child_->hasError()) return propagateChildError(child_.get(), "prepared grouped input failed");
+        for (auto& set : sets_) {
+            if (set.keys.empty() && set.groups.empty()) findGroup(set, {}, {}, nullptr);
+            set.lookup.clear();
+        }
+        return true;
+    }
+
+    bool passesHaving() const {
+        if (!state_->select().having) return true;
+        const auto having = state_->evaluate(state_->select().having.get(), result_);
+        return !having.isNull && having.asBool();
+    }
+
+    void buildGroupedResult(const GroupSet& set, Group& group) {
+        result_ = state_->execution->context(state_->outerRow);
+        size_t active = 0;
+        for (size_t i = 0; i < state_->groupKeys.size(); ++i) {
+            const auto& key = state_->groupKeys[i];
+            const bool present = active < set.keys.size() && set.keys[active] == i;
+            const auto cell = present ? group.keys[active++] : ExprValue(key.type, "", true);
+            if (key.inputColumn)
+                result_.setBoundColumn(key.inputColumn->sourceOrdinal, key.inputColumn->columnOrdinal, cell);
+            for (const auto& column : key.outputColumns)
+                result_.setBoundColumn(column.sourceOrdinal, column.columnOrdinal, cell);
+        }
+        for (size_t i = 0; i < group.dependent.size(); ++i) {
+            const auto& column = state_->groupDependentColumns[i];
+            result_.setBoundColumn(column.sourceOrdinal, column.columnOrdinal, group.dependent[i]);
+        }
+        if (!group.accumulators.empty()) {
+            for (size_t i = 0; i < state_->aggregates.size(); ++i)
+                group.reductions.push_back(finish(group.accumulators, i));
+            Accumulators{}.swap(group.accumulators);
+        }
+        for (size_t i = 0; i < state_->aggregates.size(); ++i) {
+            const auto& column = state_->aggregates[i].column;
+            result_.setBoundColumn(column.sourceOrdinal, column.columnOrdinal, group.reductions[i]);
+        }
+        for (const auto& mask : state_->groupMasks) {
+            uint32_t bits = 0;
+            for (const auto index : mask.keys)
+                bits = (bits << 1) | !std::binary_search(set.keys.begin(), set.keys.end(), index);
+            result_.setBoundColumn(mask.column.sourceOrdinal, mask.column.columnOrdinal,
+                ExprValue("integer", std::to_string(bits)));
+        }
+    }
+
+public:
+    PreparedAggregateOp(OpPtr child, std::shared_ptr<PreparedSelectState> state)
+        : child_(std::move(child)), state_(std::move(state)) {}
+    bool open() override {
+        OpenInstrument instrument(this); clearError(); emitted_ = loaded_ = false;
+        demanded_.clear();
+        for (size_t i = 0; i < state_->aggregates.size(); ++i)
+            if (state_->select().existsTargetPrunable ||
+                state_->execution->aggregateColumnDemanded(state_->aggregates[i].call)) demanded_.push_back(i);
+        if (state_->groupSets.empty()) accumulators_ = newAccumulators();
+        else {
+            std::map<grouping_syntax::Set, size_t> distinctSets;
+            for (const auto& keys : state_->groupSets) {
+                const auto [position, inserted] = distinctSets.try_emplace(keys, sets_.size());
+                if (inserted) sets_.push_back({keys, {}, {}});
+                // ALL preserves each output, even though identical rules
+                // can share a single set of aggregate transitions.
+                setOrder_.push_back(position->second);
+            }
+        }
         opened_ = true; return child_->open();
     }
     bool next(std::string& display) override {
         NextInstrument instrument(this);
+        if (!sets_.empty()) {
+            if (!loaded_) {
+                if (!loadGroups()) return false;
+                loaded_ = true;
+            }
+            emitted_ = false;
+            while (nextSet_ < setOrder_.size()) {
+                checkForQueryInterrupt();
+                auto& set = sets_[setOrder_[nextSet_]];
+                if (nextGroup_ == set.groups.size()) { ++nextSet_; nextGroup_ = 0; continue; }
+                buildGroupedResult(set, set.groups[nextGroup_++]);
+                if (!passesHaving()) continue;
+                display.clear(); emitted_ = instrument.emitted = true; return true;
+            }
+            return false;
+        }
         if (emitted_) return false;
         emitted_ = true;
         std::string raw;
         while (child_->next(raw)) {
             checkForQueryInterrupt();
             const auto row = state_->context(*child_, raw);
-            for (size_t i = 0; i < state_->aggregates.size(); ++i) {
-                const auto& aggregate = state_->aggregates[i];
-                if (!state_->select().existsTargetPrunable &&
-                    !state_->execution->aggregateColumnDemanded(aggregate.call)) continue;
-                if (aggregate.call->filter) {
-                    const auto filter = state_->evaluate(aggregate.call->filter.get(), row);
-                    if (filter.isNull || !filter.asBool()) continue;
-                }
-                const auto* literal = dynamic_cast<const LiteralExpr*>(aggregate.call->args.front().get());
-                Entry input;
-                input.value = literal && literal->value == "*" ? ExprValue("boolean", "t") :
-                    state_->evaluate(aggregate.call->args.front().get(), row);
-                auto& accumulator = accumulators_[i];
-                if (accumulator.enumRanks) {
-                    if (input.value.isNull) continue;
-                    const auto found = accumulator.enumRanks->find(input.value.value);
-                    if (found == accumulator.enumRanks->end())
-                        throw DbError("22P02", "invalid input value for enum " + aggregate.resultType + ": " + input.value.value);
-                    auto& selected = accumulator.selectedRank;
-                    if (!selected || (aggregate.name == "min" ? found->second < *selected : found->second > *selected))
-                        selected = found->second;
-                    continue;
-                }
-                if (accumulator.distinctIntegers) {
-                    if (input.value.isNull) continue;
-                    const auto integer = input.value.typeName == aggregate.argumentType
-                        ? integerSortKey(input.value) : std::nullopt;
-                    if (integer) {
-                        if (!accumulator.distinctIntegers->insert(*integer).second) continue;
-                    } else {
-                        // The retained first occurrences can be passed to SQL
-                        // equality if a later runtime value needs coercion.
-                        accumulator.distinctIntegers.reset();
-                    }
-                }
-                if (accumulator.kind == Accumulator::Count) {
-                    if (!input.value.isNull) incrementAggregateCount(*accumulator.value);
-                    continue;
-                }
-                if (accumulator.kind == Accumulator::IntegerBits) {
-                    if (input.value.isNull) continue;
-                    const auto integer = integerSortKey(input.value);
-                    if (!integer) throw DbError("22P02", "invalid integer bitwise aggregate input");
-                    auto& bits = accumulator.value;
-                    bits = bits ? bitwise::apply(bitwise::aggregateOperator(aggregate.name), *bits,
-                                                 *integer, bitwise::width(aggregate.resultType)) : *integer;
-                    continue;
-                }
-                if (accumulator.kind == Accumulator::IntegerSum) {
-                    if (input.value.isNull) continue;
-                    const auto integer = input.value.typeName == aggregate.argumentType
-                        ? integerSortKey(input.value) : std::nullopt;
-                    int64_t sum;
-                    if (integer && !__builtin_add_overflow(accumulator.value.value_or(0), *integer, &sum)) {
-                        accumulator.value = sum;
-                        continue;
-                    }
-                    // Let the ordinary cast/add path handle unusual representations and overflow
-                    // at finalization, in the same order as the other buffered aggregates.
-                    if (accumulator.value)
-                        accumulator.inputs.push_back({ExprValue("bigint", std::to_string(*accumulator.value)), {}});
-                    accumulator.kind = Accumulator::Buffered;
-                }
-                for (size_t key = 0; key < aggregate.call->aggregateOrderKeys.size(); ++key) {
-                    const auto owner = aggregate.keyOwners.at(key);
-                    if (owner == PreparedSelectState::noTarget - 1)
-                        input.keys.push_back(input.value);
-                    else if (owner != PreparedSelectState::noTarget)
-                        input.keys.push_back(input.keys.at(owner));
-                    else input.keys.push_back(state_->evaluate(aggregate.call->aggregateOrderKeys[key].expr.get(), row));
-                }
-                accumulator.inputs.push_back(std::move(input));
-            }
+            for (const auto i : demanded_) if (auto input = evaluateInput(i, row))
+                addInput(i, accumulators_[i], std::move(*input));
         }
         if (child_->hasError()) return propagateChildError(child_.get(), "prepared aggregate input failed");
         result_ = state_->execution->context(state_->outerRow);
         for (size_t i = 0; i < state_->aggregates.size(); ++i) {
             const auto& column = state_->aggregates[i].column;
-            result_.setBoundColumn(column.sourceOrdinal, column.columnOrdinal, finish(i));
+            result_.setBoundColumn(column.sourceOrdinal, column.columnOrdinal, finish(accumulators_, i));
         }
-        if (state_->select().having) {
-            const auto having = state_->evaluate(state_->select().having.get(), result_);
-            if (having.isNull || !having.asBool()) return false;
-        }
+        if (!passesHaving()) return false;
         display.clear(); instrument.emitted = true; return true;
     }
     void close() override {
-        accumulators_.clear(); emitted_ = false;
+        accumulators_.clear(); sets_.clear(); setOrder_.clear(); demanded_.clear();
+        nextSet_ = nextGroup_ = 0; loaded_ = emitted_ = false;
         if (opened_) { opened_ = false; child_->close(); }
     }
     bool supportsPreparedContexts() const override { return true; }
     bool lastPreparedContext(RowContext& row) const override {
-        if (!emitted_) return false; row = result_; return true;
+        if (!emitted_) return false;
+        row = result_;
+        return true;
     }
-    std::string preparedPlanNodeName() const override { return "Aggregate"; }
+    std::string preparedPlanNodeName() const override {
+        return state_->groupSets.empty() ? "Aggregate" : "TypedGroupAggregate";
+    }
+    std::map<std::string, std::string> preparedPlanAttributes() const override {
+        if (state_->groupSets.empty()) return {};
+        return {{"groupingSets", std::to_string(state_->groupSets.size())}};
+    }
     std::vector<Operator*> preparedPlanChildren() const override { return {child_.get()}; }
 };
 
@@ -2772,7 +3013,7 @@ static bool supportsPreparedSelectShape(const SelectStmt& select, bool allowCtes
         (!selectBodyOnly && (select.setOp != SetOp::None || select.setOpLhs || select.setOpRhs ||
                             select.limitExpr || select.offsetExpr)) ||
         (selectBodyOnly && (select.setOp == SetOp::None || select.setOpLhs || !select.setOpRhs)) ||
-        !select.groupBy.empty() || !select.groupByElems.empty() ||
+        ((!select.groupBy.empty() || !select.groupByElems.empty()) && !select.groupingClause) ||
         !select.distinctOn.empty() ||
         !select.locking.empty() || (select.withTies && ((select.distinct && !select.existsTargetPrunable) || selectBodyOnly))) return false;
     if (!sourceContexts && select.fromClause && select.fromClause->type != FromItem::Type::Table &&
@@ -2878,9 +3119,13 @@ bool QueryPlanner::usesDeclaredFilterCollations(const SelectStmt& select, const 
 }
 
 bool QueryPlanner::supportsPreparedSelectPlan(const SelectStmt& select) {
+    if (select.groupingClause && !usesComposedGrouping(&select)) return false;
     return supportsPreparedSelectShape(select, false);
 }
 bool QueryPlanner::supportsPreparedSourceSelectPlan(const SelectStmt& select, bool selectBodyOnly) {
+    // This is an admission probe for top-level dispatchers. A grouped heap
+    // child of an already selected typed plan can still be built internally.
+    if (select.groupingClause && !selectBodyOnly && !usesComposedGrouping(&select)) return false;
     return supportsPreparedSelectShape(select, true, true, selectBodyOnly);
 }
 
@@ -2891,7 +3136,7 @@ static bool preparedAggregateRole(const FunctionCallExpr* call, const PreparedSe
 
 static void visitPreparedAggregateExpression(Expr* expression,
     const std::function<bool(Expr*)>& visit) {
-    if (!expression || expression->preparedSubquery || !visit(expression)) return;
+    if (!expression || !visit(expression) || expression->preparedSubquery) return;
     const auto child = [&](Expr* value) { visitPreparedAggregateExpression(value, visit); };
     if (auto* call = dynamic_cast<FunctionCallExpr*>(expression)) {
         for (auto& argument : call->args) child(argument.get());
@@ -2900,7 +3145,9 @@ static void visitPreparedAggregateExpression(Expr* expression,
         child(call->filter.get());
     } else if (auto* unary = dynamic_cast<UnaryOpExpr*>(expression)) child(unary->operand.get());
     else if (auto* binary = dynamic_cast<BinaryOpExpr*>(expression)) {
-        child(binary->left.get()); if (binary->op != "::") child(binary->right.get());
+        child(binary->left.get()); if (binary->op != "::" && binary->op != "COLLATE") child(binary->right.get());
+    } else if (auto* quantified = dynamic_cast<QuantifiedComparisonExpr*>(expression)) {
+        child(quantified->left.get()); child(quantified->right.get());
     } else if (auto* cast = dynamic_cast<CastExpr*>(expression)) child(cast->operand.get());
     else if (auto* conditional = dynamic_cast<CaseExpr*>(expression)) {
         child(conditional->switchExpr.get()); child(conditional->elseExpr.get());
@@ -2973,7 +3220,7 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
     for (auto& target : state.select().selectList) gather(target.expr.get());
     gather(state.select().having.get());
     for (auto& key : state.select().orderBy) gather(key.expr.get());
-    if (state.aggregates.empty() && !state.select().having) return;
+    if (state.select().groupingClause || (state.aggregates.empty() && !state.select().having)) return;
     const auto grouped = [&](Expr* root) {
         visitPreparedAggregateExpression(root, [&](Expr* expression) {
             if (auto* call = dynamic_cast<FunctionCallExpr*>(expression);
@@ -2987,6 +3234,132 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
     for (auto& target : state.select().selectList) grouped(target.expr.get());
     grouped(state.select().having.get());
     for (auto& key : state.select().orderBy) grouped(key.expr.get());
+}
+
+// Bind the grouping tree against the same expression and range identities as
+// the typed row producer. The parser's key occurrences are not set identities.
+static void prepareGroupingRoles(PreparedSelectState& state) {
+    auto& select = state.select();
+    if (!select.groupingClause) return;
+    const auto& clause = *select.groupingClause;
+    const auto matchingColumn = [](const ColumnRefExpr* value) -> std::optional<QueryColumnBinding> {
+        return value && value->binding && !value->binding->scopeDepth ? value->binding : std::nullopt;
+    };
+    const auto inputRange = [&](size_t ordinal) -> const PreparedQuery::SourceRange& {
+        const auto& range = state.query->sourceRanges.at(ordinal);
+        if (range.ordinal != ordinal) throw DbError("XX000", "grouping range identity changed");
+        return range;
+    };
+    std::map<std::string, size_t> keyIds;
+    std::vector<size_t> occurrences;
+    for (auto& key : select.groupBy) {
+        Expr* value = key.get();
+        bool negative = false;
+        if (const auto* sign = dynamic_cast<const UnaryOpExpr*>(value); sign && (sign->op == "-" || sign->op == "+")) {
+            value = sign->operand.get();
+            negative = sign->op == "-";
+        }
+        if (const auto* literal = dynamic_cast<const LiteralExpr*>(value);
+                literal && literal->typeName.empty() && !literal->preparedSubquery) {
+            auto digits = std::string_view(literal->value);
+            if (!digits.empty() && (digits.front() == '-' || digits.front() == '+')) {
+                negative = negative || digits.front() == '-';
+                digits.remove_prefix(1);
+            }
+            int32_t ordinal = 0;
+            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), ordinal);
+            if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size())
+                throw DbError("42601", "non-integer constant in GROUP BY");
+            if (negative || ordinal <= 0 || static_cast<size_t>(ordinal) > state.targets.size())
+                throw DbError("42P10", "GROUP BY position is not in select list");
+            value = state.targets[static_cast<size_t>(ordinal - 1)];
+        } else value = key.get();
+        visitPreparedAggregateExpression(value, [&](Expr* input) {
+            const auto* call = dynamic_cast<const FunctionCallExpr*>(input);
+            if (call && (preparedAggregateRole(call, state) ||
+                (call->schema.empty() && SQLParser::toLower(call->funcName) == "grouping")))
+                throw DbError("42803", "aggregate functions are not allowed in GROUP BY");
+            return true;
+        });
+        const auto [found, inserted] = keyIds.try_emplace(state.identity(value), state.groupKeys.size());
+        occurrences.push_back(found->second);
+        if (!inserted) continue;
+        const auto column = matchingColumn(dynamic_cast<const ColumnRefExpr*>(value));
+        const auto type = prepared_window_detail::spec_detail::inputType(value, state.engine, state.dbname);
+        const auto declaration = column ? inputRange(column->sourceOrdinal).columns.at(column->columnOrdinal).typeMetadata : nullptr;
+        const bool enumKey = declaration && declaration->kind == DatumKind::Scalar && declaration->enumType;
+        auto& group = state.groupKeys.emplace_back(PreparedSelectState::GroupKey{value, type, column, {}, {}, {}});
+        if (!enumKey) group.equality = ExprEvaluator::resolveComparison("=", type, type);
+        if (column && group.equality) {
+            const auto& field = inputRange(column->sourceOrdinal).columns.at(column->columnOrdinal);
+            if (field.collation) {
+                group.equality->collation = field.collation->collation.comparisonName;
+                group.equality->collationUsesSystemLocale = field.collation->collation.usesSystemLocale;
+                // Do not use a byte-based canonical hash for equality
+                // whose collation implementation compares different bytes.
+                if (group.equality->collationUsesSystemLocale) group.equality->hashable = false;
+            }
+        }
+    }
+    state.groupSets = grouping_syntax::expand(clause, occurrences);
+    std::map<size_t, std::set<size_t>> commonColumns;
+    for (size_t i = 0; i < state.groupKeys.size(); ++i) {
+        if (const auto& column = state.groupKeys[i].inputColumn;
+            column && !column->mergedUsing && std::all_of(state.groupSets.begin(), state.groupSets.end(),
+                [&](const auto& set) { return std::binary_search(set.begin(), set.end(), i); }))
+            commonColumns[column->sourceOrdinal].insert(column->columnOrdinal);
+    }
+    for (const auto& [ordinal, grouped] : commonColumns) {
+        const auto& range = inputRange(ordinal);
+        if (range.relationName.empty() || range.cteStatement || range.viewQuery || !range.source ||
+            range.source->type != FromItem::Type::Table) continue;
+        const auto physical = range.relationSchema.empty() || range.relationSchema == "public" ? range.relationName
+            : range.relationSchema + "__" + range.relationName;
+        const auto schema = state.engine->getTableSchema(state.dbname, physical);
+        auto primary = schema.pkColIndices;
+        if (primary.empty()) for (size_t i = 0; i < schema.cols.size(); ++i)
+            if (schema.cols[i].isPrimaryKey) primary.push_back(i);
+        if (!primary.empty() && std::all_of(primary.begin(), primary.end(),
+                [&](size_t position) { return grouped.count(position); }))
+            state.groupDependentRanges.insert(ordinal);
+    }
+    // No aggregate input is visited here: it still reads the original row,
+    // not the grouped output. GROUPING() distinguishes a missing key from
+    // a present key whose actual value was SQL NULL.
+    const auto validate = [&](Expr* root) {
+        visitPreparedAggregateExpression(root, [&](Expr* value) {
+            if (auto* call = dynamic_cast<FunctionCallExpr*>(value)) {
+                if (preparedAggregateRole(call, state)) return false;
+                if (call->schema.empty() && SQLParser::toLower(call->funcName) == "grouping") {
+                    auto& mask = state.groupMasks.emplace_back(PreparedSelectState::GroupMask{call, {}, {}});
+                    if (call->args.empty()) throw DbError("42601", "GROUPING needs at least one argument");
+                    if (call->args.size() > 31) throw DbError("54023", "too many GROUPING arguments");
+                    for (const auto& arg : call->args) {
+                        const auto key = keyIds.find(state.identity(arg.get()));
+                        if (key == keyIds.end()) throw DbError("42803", "GROUPING argument is not a grouping expression");
+                        mask.keys.push_back(key->second);
+                    }
+                    return false;
+                }
+            }
+            if (const auto match = keyIds.find(state.identity(value)); match != keyIds.end()) {
+                auto& key = state.groupKeys.at(match->second);
+                if (!key.inputColumn && std::find(key.targets.begin(), key.targets.end(), value) == key.targets.end())
+                    key.targets.push_back(value);
+                return false;
+            }
+            if (value->preparedSubquery) {
+                state.groupedChildren.push_back(value);
+                return false;
+            }
+            if (const auto* column = dynamic_cast<const ColumnRefExpr*>(value); matchingColumn(column))
+                state.requireGroupedColumn(*column);
+            return true;
+        });
+    };
+    for (auto* target : state.targets) validate(target);
+    validate(select.having.get());
+    for (auto& key : state.keys) if (key.target == PreparedSelectState::noTarget) validate(key.expression);
 }
 
 static bool isSingleColumnPrimaryKey(const TableSchema&, const std::string&);
@@ -7258,6 +7631,7 @@ public:
                 [&](Expr* child) { self(self, child); });
         };
         for (auto* target : state.targets) visit(visit, target);
+        for (const auto& key : state.groupKeys) visit(visit, key.expression);
         for (const auto& key : state.keys)
             if (key.target == PreparedSelectState::noTarget) visit(visit, key.expression);
         visit(visit, state.select().whereClause.get());
@@ -7804,6 +8178,8 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     state->evaluator.setCurrentDB(dbname);
     prepareAggregateRoles(*state);
     state->windows=prepared_window_detail::collect(*select,*state->query,engine,dbname);
+    if (select->groupingClause && !state->windows.empty())
+        throw DbError("0A000", "window functions over this grouped stream are not yet supported");
     state->windowStages=prepared_window_detail::stages(*select,*state->query,state->windows,engine,dbname);
     if (sourceSchema.partitionType != TableSchema::PartitionType::None &&
         !selectBodyOnly && select->limit && !select->withTies && select->orderBy.empty() &&
@@ -7965,13 +8341,14 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         keyIdentities.push_back(std::move(identity));
         state->keys.push_back({order.expr.get(), target, priorKey, order.asc, order.nullsFirst,order.enumComparison,order.patternOrder});
     }
+    prepareGroupingRoles(*state);
     if (auto* inherited = dynamic_cast<InheritedTableScanOp*>(source.get()))
         inherited->prepareDemand(*state);
     // All bindings and collation checks precede opening any source or
     // evaluating a volatile expression. The retained parameter cells remain
     // typed, including NULL, and are supplied directly to the evaluator.
     const bool ordinarySort = !state->keys.empty() && !select->distinct && state->windows.empty() &&
-        state->aggregates.empty() && !select->having;
+        state->groupSets.empty() && state->aggregates.empty() && !select->having;
     const bool primaryKeyOrder = ordinarySort && ordersByIntegerPrimaryKey(*state);
     for (size_t i = 0; i < state->targets.size(); ++i) {
         auto* target = state->targets[i];
@@ -7985,7 +8362,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     state->prepareExecution();
     const bool orderedWindow=prepareWindowOutputOrder(*state);
     prepareWindowResultSharing(*state,!state->keys.empty() && !orderedWindow);
-    if (typeid(*source) == typeid(TableScanOp))
+    if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
         state->projectedPhysicalColumns = projectedPrimaryKeyReadColumns(*state);
     source = makePreparedTableSource(engine, dbname, state->query, select,
                                     sourceSchema, std::move(source), state->projectedPhysicalColumns);
@@ -7997,7 +8374,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         else if (auto* lookup = dynamic_cast<StoredRecordArrayPointScanOp*>(source.get()))
             lookup->deferStoredProjection().readProjectedInputs_ = true;
     }
-    if (select->selectList.empty() && !select->whereClause && !select->having &&
+    if (!select->groupingClause && select->selectList.empty() && !select->whereClause && !select->having &&
         state->keys.empty() && state->aggregates.empty() && state->windowStages.empty() &&
         typeid(*source) == typeid(TableScanOp)) {
         static_cast<TableScanOp&>(*source).readVisibleRowsOnly_ = true;
@@ -8057,7 +8434,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         descriptionCount->bindOutput(state);
     } else {
         if (select->whereClause) root = std::make_unique<PreparedFilterOp>(std::move(root), state);
-        if (!state->aggregates.empty() || select->having)
+        if (!state->groupSets.empty() || !state->aggregates.empty() || select->having)
             root = std::make_unique<PreparedAggregateOp>(std::move(root), state);
     }
     if (countScan)

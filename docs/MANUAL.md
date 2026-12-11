@@ -2907,6 +2907,22 @@ SELECT DEPT, TEAM, COUNT(*) FROM employees GROUP BY CUBE (DEPT, TEAM);
 SELECT DEPT, COUNT(*) FROM employees GROUP BY GROUPING SETS ((DEPT), ());
 ```
 
+<a id="group-joined-rows"></a>
+
+### 用两张表算小计和总计
+
+假设 `orders` 记录每笔订单的商品和数量，`products` 记录商品类别，可以直接统计每类商品的订购量，再加一行总计。
+
+```sql
+SELECT p.category, sum(o.quantity) AS units, GROUPING(p.category) AS is_total
+FROM orders AS o
+JOIN products AS p ON p.id = o.product_id
+GROUP BY ROLLUP(p.category)
+ORDER BY is_total, p.category NULLS LAST;
+```
+
+`WHERE` 先筛掉不计入报表的记录，`HAVING` 再筛掉不符合条件的小计。有些连接记录的类别本来就是空值，`is_total` 仍只在总计行显示 1。没有 `FROM` 的查询先从一行开始，`WHERE false` 可以把它筛掉。空分组 `()` 仍能返回一行总计，例如 `SELECT count(*) WHERE false GROUP BY ()` 返回 0。[测试报告](test-report.md#composed-grouping-20261211)
+
 <a id="distinct-grouping-sets"></a>
 
 多套小计规则可以放在同一个 `GROUP BY` 中。如果它们都生成部门小计，`GROUP BY DISTINCT` 可以只算一次。

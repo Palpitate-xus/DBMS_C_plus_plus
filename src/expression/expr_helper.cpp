@@ -1,4 +1,5 @@
 #include "expression/BitwiseOperator.h"
+#include "parser/GroupingSetSyntax.h"
 #include "expression/LocalExpressionSyntax.h"
 #include "expression/IdentityValue.h"
 #include "expression/StoredRegtypeValue.h"
@@ -1408,7 +1409,8 @@ std::string ExprHelper::scalarExpressionIdentity(
             if (function->hasOver || function->filter || function->distinct || !function->orderBy.empty() ||
                 !function->aggregateOrderKeys.empty())
                 throw DbError("0A000", "aggregate/window identity requires a prepared query");
-            const std::string routine = function->setReturning?function->setReturning->identity:
+            const bool grouping = function->schema.empty() && toLower(function->funcName) == "grouping";
+            const std::string routine = grouping ? "sql-grouping-mask" : function->setReturning ? function->setReturning->identity :
                 evaluator.scalarFunctionIdentity(function, functionEngine);
             std::string result = "function" + field(routine);
             for (size_t i = 0; i < function->args.size(); ++i) {
@@ -1630,7 +1632,8 @@ std::string ExprHelper::preparedSortExpressionIdentity(
                     const auto spelling = call->schema.empty() ? call->funcName : call->schema + "." + call->funcName;
                     if (!CatalogManager::parseQualifiedName(spelling, name, true)) throw DbError("0A000", "function identity requires a canonical name");
                     std::string routine;
-                    if(parsedWindowSyntax)routine="parsed-function"+field(name.schema)+field(name.name);
+                    if (call->schema.empty() && toLower(call->funcName) == "grouping") routine = "sql-grouping-mask";
+                    else if(parsedWindowSyntax)routine="parsed-function"+field(name.schema)+field(name.name);
                     else if (evaluator.hasScalarFunction(call, functionEngine)) routine = evaluator.scalarFunctionIdentity(call, functionEngine);
                     else if (!aggregate_type_detail::builtinName(call).empty())
                         routine = "builtin-aggregate" + field(name.name);
@@ -1700,7 +1703,16 @@ std::string ExprHelper::preparedSortExpressionIdentity(
                 for (const auto& value : select->distinctOn) key += field(expressionKey(value.get()));
                 key += field("group");
                 for (const auto& value : select->groupBy) key += field(expressionKey(value.get()));
-                for (const auto& group : select->groupByElems) {
+                if (select->groupingClause) {
+                    const auto& group = *select->groupingClause;
+                    key += field(group.distinct ? "distinct-sets" : "all-sets");
+                    const auto append = [&](const auto& self, const grouping_syntax::Item& item) -> void {
+                        key += field(std::to_string(static_cast<int>(item.kind))) +
+                            field(std::to_string(item.key)) + field(std::to_string(item.items.size()));
+                        for (const auto& child : item.items) self(self, child);
+                    };
+                    for (const auto& item : group.items) append(append, item);
+                } else for (const auto& group : select->groupByElems) {
                     key += field(std::to_string(static_cast<int>(group.kind)));
                     for (const auto& value : group.exprs) key += field(expressionKey(value.get()));
                 }

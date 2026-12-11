@@ -4,6 +4,34 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="composed-grouping-cost-20261211"></a>
+## 2026-12-11 · 连接后直接算小计
+
+表 `bench_l(k int, v int)` 分别放 192 和 768 行，第 `i` 行写入 `(i % 16, i)`。`bench_r(k int PRIMARY KEY, v int)` 写入 16 行，键为 0 到 15。连接条件为 `l.k = r.k`，两边都核对输出为 16 行小计加一行总计，每行比较键、`GROUPING()` 标记和计数。旧版直接分组返回错误结果，因此旧版用先保存连接结果的等结果写法比较。
+
+```sql
+WITH m AS (SELECT l.k FROM bench_l l JOIN bench_r r ON l.k = r.k)
+SELECT k, GROUPING(k) AS g, count(*) AS n FROM m
+GROUP BY GROUPING SETS ((k), ()) ORDER BY g, k;
+
+SELECT l.k, GROUPING(l.k) AS g, count(*) AS n
+FROM bench_l l JOIN bench_r r ON l.k = r.k
+GROUP BY DISTINCT ROLLUP(l.k), ROLLUP(l.k), ROLLUP(l.k),
+                  ROLLUP(l.k), ROLLUP(l.k), ROLLUP(l.k)
+ORDER BY g, l.k;
+```
+
+新版也测显式写出两套规则的版本，把 `GROUP BY DISTINCT ...` 替换成 `GROUP BY GROUPING SETS ((l.k), ())`。旧版为 `e241a0d7`。两边用 GCC 13.3、C++17、`-O0` 构建，客户端与本地服务用同一个逻辑 CPU。每轮交错运行三个版本，各预热 2 次，再取 6 次端到端耗时的中位数。[正确性与恢复](test-report.md#composed-grouping-20261211)
+
+| 连接输入行数 | 轮次 | 旧版先保存连接结果 | 新版直接组合规则 | 新版直接写两套规则 |
+| ---: | ---: | ---: | ---: | ---: |
+| 192 | 1 | 884.5 ms | 146.8 ms | 135.1 ms |
+| 192 | 2 | 1276.8 ms | 165.5 ms | 163.0 ms |
+| 768 | 1 | 2649.5 ms | 302.3 ms | 259.6 ms |
+| 768 | 2 | 2662.8 ms | 324.1 ms | 288.7 ms |
+
+四轮中，新版直接组合规则比旧版等结果写法少用约 83%–89% 的时间。手写两条规则更快一些，区别主要出现在 768 行两轮；实测不代表所有连接或分组查询会同幅提速。
+
 <a id="distinct-grouping-sets-cost-20261211"></a>
 ## 2026-12-11 · 报表不用重复计算同一种小计
 

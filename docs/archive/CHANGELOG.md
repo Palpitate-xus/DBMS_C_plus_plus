@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 查总表时，不再读到别人的临时表
+
+读写一张有子表的共享表时，数据库只纳入当前连接创建的临时子表。异常重启后也会清掉已消失临时表的继承关系，不影响永久表。
+
+[使用说明](../MANUAL.md#session-local-inheritance) · [测试结果](../test-report.md#inherited-session-visibility-20261211) · [耗时对照](../performance-report-2026-10-30.md#inherited-session-visibility-cost-20261211)
+
 ## 2026-12-11 · 可以只授予清空指定表的权限
 
 可以只给某人清空整张表的权限，不用同时允许查看、逐行删除或重置自动编号。检查哪些表引用了目标表时，也不再重复查无关表的字段类型。

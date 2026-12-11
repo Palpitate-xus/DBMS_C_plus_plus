@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 连接及无表查询的分组
+
+受测连接、派生表和无表输入可与实际分组运算组成同一份执行计划。聚合用原始输入，只有缺少分组键的小计才补上空值。仍未覆盖通用连接分组后的窗口函数、全部聚合例程及分组键类型。新路径的分组状态还不能像 PostgreSQL 那样在内存不足时分批写盘。`QRY-07` 保持部分实现。[PostgreSQL 聚合实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [验证](test-report.md#composed-grouping-20261211) · [耗时](performance-report-2026-10-30.md#composed-grouping-cost-20261211)
+
 ## 2026-12-11 · 分组规则组合支持 `DISTINCT` 和 `ALL`
 
 组合和嵌套的分组定义经过同一套语法及展开，`DISTINCT` 用绑定后的表达式去掉重复定义。空分组仍计算总计，按所有实际分组共同保留的主键判断其他列能否直接使用。`QRY-07` 仍为部分实现，未声明任意来源和所有聚合组合等价。[验证](test-report.md#distinct-grouping-sets-20261211) · [耗时](performance-report-2026-10-30.md#distinct-grouping-sets-cost-20261211)

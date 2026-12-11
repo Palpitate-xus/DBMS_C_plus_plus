@@ -13,6 +13,8 @@
 
 namespace dbms {
 
+namespace grouping_syntax { struct Clause; }
+
 // ============================================================================
 // SQL 命令类型枚举
 // Phase 1：替代 execute() 中的字符串前缀匹配
@@ -874,6 +876,9 @@ struct SelectStmt : public Stmt {
         std::vector<ExprPtr> exprs;
     };
     std::vector<GroupByElem> groupByElems;
+    // The tree refers to occurrences in groupBy. Retain it for plans that
+    // group a stream from joins, derived sources or a zero-column Result.
+    std::shared_ptr<const grouping_syntax::Clause> groupingClause;
 
     ExprPtr having;
 
