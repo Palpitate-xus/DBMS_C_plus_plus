@@ -17,6 +17,7 @@ constexpr uint16_t kCompletePrimaryPrefixesFormat = 0xC554;
 constexpr uint16_t kCompositePrimaryFingerprintFormat = 0xC555;
 constexpr uint16_t kCompositePrimaryRangeFormat = 0xC556;
 constexpr uint16_t kRecordArrayCandidateFormat = 0xC557;
+constexpr uint16_t kDateKeyFormat = 0xC558;
 
 constexpr bool usesPageBoundChecksum(uint16_t format) {
     return format == kPageBoundChecksumFormat ||
@@ -24,7 +25,8 @@ constexpr bool usesPageBoundChecksum(uint16_t format) {
            format == kCompletePrimaryPrefixesFormat ||
            format == kCompositePrimaryFingerprintFormat ||
            format == kCompositePrimaryRangeFormat ||
-           format == kRecordArrayCandidateFormat;
+           format == kRecordArrayCandidateFormat ||
+           format == kDateKeyFormat;
 }
 
 struct FileHeader {

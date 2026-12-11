@@ -6174,8 +6174,8 @@ static bool probesPreparedIntegerJoin(const dbms::SelectStmt& select) {
     return simpleJoinSelectBody(select) && leaf(join->left.get()) && leaf(join->right.get());
 }
 
-static bool usesBoundMixedTimestampComparison(const dbms::SelectStmt& select, const string& database) {
-    const auto usesTimeZone = [&](const dbms::Expr* expression) {
+static bool usesBoundCalendarComparison(const dbms::SelectStmt& select, const string& database) {
+    const auto needsTypedComparison = [&](const dbms::Expr* expression, bool singleTable) {
         return dbms::groupingExpressionContains(expression, [&](const dbms::Expr& node) {
             const auto* comparison = dynamic_cast<const dbms::BinaryOpExpr*>(&node);
             if (!comparison || !dbms::isTimestampComparisonOperator(comparison->op)) return false;
@@ -6183,17 +6183,21 @@ static bool usesBoundMixedTimestampComparison(const dbms::SelectStmt& select, co
                 return dbms::ExprHelper::inferParsedInputType(operand.get(), {}, database, &g_engine);
             };
             const auto left = type(comparison->left), right = type(comparison->right);
-            return left != "unknown" && right != "unknown" &&
-                dbms::timestampComparisonUsesSessionSettings(left, right);
+            if (left == "unknown" || right == "unknown") return false;
+            if (dbms::timestampComparisonUsesSessionSettings(left, right)) return true;
+            return singleTable && dbms::isLocalTimestampType(left) && dbms::isLocalTimestampType(right) &&
+                (left == "date" || right == "date") &&
+                (dynamic_cast<const dbms::ColumnRefExpr*>(comparison->left.get()) ||
+                 dynamic_cast<const dbms::ColumnRefExpr*>(comparison->right.get()));
         });
     };
     const auto joins = [&](const auto& visit, const dbms::FromItem* from) -> bool {
         if (!from || from->type != dbms::FromItem::Type::Join) return false;
-        return usesTimeZone(from->joinCondition.get()) || visit(visit, from->left.get()) ||
+        return needsTypedComparison(from->joinCondition.get(), false) || visit(visit, from->left.get()) ||
             visit(visit, from->right.get());
     };
     return joins(joins, select.fromClause.get()) || (select.fromClause &&
-        select.fromClause->type == dbms::FromItem::Type::Table && usesTimeZone(select.whereClause.get()));
+        select.fromClause->type == dbms::FromItem::Type::Table && needsTypedComparison(select.whereClause.get(), true));
 }
 
 static bool explainNeedsTypedPlan(const dbms::SelectStmt& select) {
@@ -6408,7 +6412,7 @@ static bool handleExplain(const string& sql, Session& s) {
             });
         if (select->selectList.empty() || usesDemandedLogicalRead(*prepared) || hasPreparedViewSource(*prepared) ||
             readsDescriptions || (integerJoinProbe && canRunPreparedIntegerJoin(*prepared, s)) ||
-            usesBoundMixedTimestampComparison(*select, s.currentDB))
+            usesBoundCalendarComparison(*select, s.currentDB))
             return explainPreparedReadQuery(s,inner,opts,isJson,std::move(prepared));
         // Scalar query children acquire their AST role during pure binding;
         // do not mistake their parser envelope literal for a physical target.
@@ -21792,21 +21796,21 @@ class PreparedWithDmlRuntime {
                 for (size_t i = 0; i < range.columns.size() && !storedArrayProjection; ++i)
                     storedArrayProjection = bool(dbms::detail::storedRecordArrayElementDeclaration(
                         parent, i, range.columns[i].typeMetadata));
-            bool mixedIndexRange = false;
-            if (select == readRoot_ && usesBoundMixedTimestampComparison(*select, session_.currentDB)) {
+            bool calendarIndexRange = false;
+            if (select == readRoot_ && usesBoundCalendarComparison(*select, session_.currentDB)) {
                 if (const auto bound = dbms::storedBtreeRange(g_engine, session_.currentDB, parent,
                         select->whereClause.get(), range.ordinal, false, query_.get())) {
                     for (size_t i = 0; i < parent.len(); ++i) {
                         const auto& column = parent.cols[i];
                         if (bound->column != column.dataName) continue;
-                        mixedIndexRange = dbms::completeStoredBtreeIndex(g_engine, session_.currentDB,
+                        calendarIndexRange = dbms::completeStoredBtreeIndex(g_engine, session_.currentDB,
                             parent, column, bound->key);
                         break;
                     }
                 }
             }
             if (!emptyProjection && !(extrema && dbms::primaryKeyExtremaTargets(*select, &parent)) &&
-                !storedArrayProjection && !declaredFilter && !orderedBtreePage && !mixedIndexRange &&
+                !storedArrayProjection && !declaredFilter && !orderedBtreePage && !calendarIndexRange &&
                 !(orderedPrimaryPage && parent.hasVariableLength()) &&
                 !(storedCount && dbms::QueryPlanner::usesStoredCountSource(
                     g_engine, session_.currentDB, *select, parent, range.ordinal)))
@@ -24237,7 +24241,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
         [](const auto& range) { return range.source && bool(range.viewQuery); });
     const bool integerJoinRequired = integerJoinProbe && canRunPreparedIntegerJoin(*query, session);
     const auto& boundSelect = static_cast<const dbms::SelectStmt&>(*query->ast);
-    const bool mixedTimeRequired = usesBoundMixedTimestampComparison(boundSelect, session.currentDB);
+    const bool mixedTimeRequired = usesBoundCalendarComparison(boundSelect, session.currentDB);
     const bool inheritanceRequired=!integerJoinRequired && inheritanceProbe && PreparedWithDmlRuntime::readsNestedInheritance(*query,session);
     const bool demandedLogicalRead = derivedProbe && usesDemandedLogicalRead(*query);
     const auto arrayColumn=[](const dbms::QueryOutputColumn& column) {

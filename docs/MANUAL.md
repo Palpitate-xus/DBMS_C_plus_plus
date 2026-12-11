@@ -3012,6 +3012,22 @@ WHERE occurred_at = timestamp '2024-03-10 02:30:00';
 
 如果索引列存的是当地时间，同一个实际时刻可能匹配多个当地时间。纽约开始夏令时的那天，当地的 `02:30` 和 `03:30` 都会匹配 UTC 的 `07:30`。数据库先从索引读取可能匹配的记录，再按 SQL 条件核对。[测试结果](test-report.md#mixed-timestamp-index-20261211)
 
+<a id="date-column-index"></a>
+
+### 用时间查找日期列
+
+`date` 列存的是日期。和 `timestamp` 比较时，把日期当成当天零点。和 `timestamptz` 比较时，先按连接时区确定当地零点对应的实际时刻。
+
+```sql
+SET TIME ZONE 'America/New_York';
+CREATE INDEX orders_day_idx ON orders (order_day);
+
+SELECT id FROM orders
+WHERE order_day = timestamptz '2000-01-01 05:00:00+00';
+```
+
+在纽约时区，这条查询找的是 `2000-01-01` 那天的记录。日期索引会统一 `2000-1-1` 和 `2000-01-01` 的写法。旧版创建的索引可以用 `REINDEX INDEX orders_day_idx` 重建，日期主键可用 `REINDEX TABLE orders` 重建。[测试结果](test-report.md#date-column-index-20261211)
+
 <a id="date-trunc-index-range"></a>
 
 ### 用时间列的索引查找一个时间段

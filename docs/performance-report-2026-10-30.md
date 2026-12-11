@@ -4,6 +4,25 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="date-column-index-cost-20261211"></a>
+
+## 2026-12-11 · 确定时间落在日期索引的哪一天
+
+PostgreSQL 的 B 树支持日期与时间的跨类型比较，DuckDB 也按连接时区把日期换算为当地零点。SQLite 的日期函数可返回固定的 `YYYY-MM-DD` 文本。本库先按连接时区确定时间边界，再把微秒区间收窄到实际存在的日期索引键。精确到某天零点后多一微秒的等值查找可以直接得出空结果。[PostgreSQL 时间比较](https://www.postgresql.org/docs/18/functions-datetime.html) · [PostgreSQL 索引规则](https://www.postgresql.org/docs/18/xindex.html) · [DuckDB 日期转换](https://duckdb.org/docs/2.0/guides/sql_features/timestamps.html) · [SQLite 日期函数](https://www.sqlite.org/lang_datefunc.html)
+
+测试表 `measurements(id int, d date, pad char(900) NOT NULL DEFAULT 'x')` 有 768 行。编号 `i` 对应从 `1999-01-01` 起经过的天数，按 `id=(53*k)%768` 的顺序导入，建 `d` 列索引并运行 `ANALYZE`。在纽约时区查找 `2000-01-01`，一条查询与无时区的零点比较，另一条用两个实际时刻限定一天的范围。两条查询都按编号排序并核对只返回编号 365。
+
+对照版本为 `0e2d18f0`。两版均以 GCC 13.3、C++17 和 `-O0` 编译。客户端和服务端固定在同一 CPU，先预热两轮，再轮换并反转顺序测九轮。逐次核对返回行、列类型和结束标记，最后删除日期索引重复对照。[测试结果](test-report.md#date-column-index-20261211)
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 有索引，按零点查日期 | 814.66 ms | 19.96 ms |
+| 有索引，按两个实际时刻查日期 | 560.83 ms | 25.64 ms |
+| 无索引，按零点查日期 | 620.33 ms | 320.50 ms |
+| 无索引，按两个实际时刻查日期 | 474.26 ms | 542.86 ms |
+
+两条有索引的查询都从扫描 768 行变为读取一条候选。删除索引后两版都扫描了 768 行。无索引的实际时刻范围查询在这轮的中位耗时增加了约 14%，两版的测量区间重叠，分别为 462.47–662.57 ms 和 464.06–755.62 ms。
+
 <a id="mixed-timestamp-index-cost-20261211"></a>
 
 ## 2026-12-11 · 用普通时间索引查找对应时刻

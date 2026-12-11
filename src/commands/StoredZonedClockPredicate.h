@@ -24,7 +24,7 @@ std::optional<std::string> constantStoredZonedClockInput(StorageEngine& engine,
 void validateStoredZonedClockComparisonInput(const Column& column, const std::string& value);
 
 struct StoredBtreeRange {
-    enum class Key { ZonedClock, ObjectNumber, Clock, Timestamp, ZonedTimestamp };
+    enum class Key { ZonedClock, ObjectNumber, Clock, Timestamp, ZonedTimestamp, Date };
     std::string column;
     int64_t lower = INT64_MIN;
     int64_t upper = INT64_MAX;
@@ -39,6 +39,7 @@ inline std::optional<StoredBtreeRange::Key> storedBtreePageKey(Oid oid) {
     using Key = StoredBtreeRange::Key;
     switch (oid) {
         case 26: return Key::ObjectNumber;
+        case 1082: return Key::Date;
         case 1083: return Key::Clock;
         case 1114: return Key::Timestamp;
         case 1184: return Key::ZonedTimestamp;

@@ -39,6 +39,8 @@ public:
     bool openWithCompletePrimaryPrefixes();
     bool openWithCompositePrimaryFingerprints();
     bool openWithCompositePrimaryRanges();
+    bool openWithDateKeys();
+    bool usesDateKeys() const;
     // Switch a new, empty tree before it has acquired any leaf entries.
     bool enableRecordArrayCandidates(const std::vector<uint8_t>& fields);
     bool usesRecordArrayCandidates() const;

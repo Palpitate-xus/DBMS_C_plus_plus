@@ -1076,6 +1076,11 @@ static bool fixedObjectNumber(const Column& column) {
         (column.dataType == "oid" || stored_regtype_detail::scalarType(column.dataType));
 }
 
+static bool ordinaryDateColumn(const Column& column) {
+    return column.dataType == "date" && column.dsize == DATE_SIZE && !column.isVariableLength &&
+        !column.isArray && !column.generatedKind && column.domainName.empty();
+}
+
 static std::string orderedOidKey(Oid oid) {
     // The same eight hex digits serve both equality and ordered searches.
     std::string key(8, '0');
@@ -6058,6 +6063,10 @@ DBStatus lockSinglePrimaryKey(LockManager& locks, const std::string& relation,
 bool constraintColumnValuesEqual(const Column& column,
                                  const std::string& left,
                                  const std::string& right) {
+    if (ordinaryDateColumn(column)) {
+        const Date a(left.c_str()), b(right.c_str());
+        return a.year && b.year && a == b;
+    }
     if (!columnUsesBinaryCollation(column)) {
         return textValuesEqual(column, left, right);
     }
@@ -6309,6 +6318,12 @@ DBStatus lockTablePrimaryKey(LockManager& locks, const TableSchema& table,
     const bool canonical = !constraintNeedsCollationComparison(table, columns);
     if (primary_key_index::isCompoundKey(table))
         return lockCompoundPrimaryKey(locks, table.tablename, canonical, key, noWait, checkpoint);
+    if (columns.size() == 1 && ordinaryDateColumn(table.cols[columns.front()])) {
+        const bool separator = !key.empty() && key.back() == '\x01';
+        const auto date = str(Date(key.substr(0, key.size() - separator).c_str()));
+        if (!date.empty()) return lockPrimaryKey(locks, table.tablename, canonical,
+            separator ? date + '\x01' : date, noWait, checkpoint);
+    }
     return lockPrimaryKey(locks, table.tablename, canonical, key, noWait, checkpoint);
 }
 
@@ -11929,7 +11944,7 @@ static std::string primaryIndexKeyFromRow(StorageEngine& engine, const std::stri
 BPTree* StorageEngine::loadBtreeIndex(
         std::map<std::string, std::shared_ptr<BPTree>>& cache,
         const std::string& key, const std::filesystem::path& path,
-        bool createIfMissing, bool signedIntegerKeys) const {
+        bool createIfMissing, bool dateKeys) const {
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     auto it = cache.find(key);
     if (it != cache.end()) {
@@ -11951,7 +11966,7 @@ BPTree* StorageEngine::loadBtreeIndex(
         // and unlogged-relation metadata; only the ownership key canonicalizes.
         tree = std::make_shared<BPTree>(path);
         const bool opened = !createIfMissing ? tree->openExisting()
-            : signedIntegerKeys ? tree->openWithSignedIntegerKeys() : tree->open();
+            : dateKeys ? tree->openWithDateKeys() : tree->open();
         if (!opened) return nullptr;
         slot->owner = tree;
     }
@@ -11996,6 +12011,8 @@ static bool openNewPrimaryIndex(BPTree& index, const TableSchema& table) {
         return index.openWithCompositePrimaryFingerprints();
     if (primary_key_index::isSingleTextKey(table))
         return index.openWithCompletePrimaryPrefixes();
+    const auto primary = primary_key_index::singleKeyColumn(table);
+    if (primary && ordinaryDateColumn(table.cols[*primary])) return index.openWithDateKeys();
     if (signedIntegerPrimaryKeyColumn(table)) return index.openWithSignedIntegerKeys();
     return index.open();
 }
@@ -17058,12 +17075,13 @@ static bool probeRecordArrayUniqueIndex(StorageEngine& engine, PageAllocator& he
 
 // Validate an affected UNIQUE declaration before publishing its ordinary
 // prefix tree. Spill full logical keys under work_mem, never normalized
-// prefixes or hashes. Non-record indexes keep their existing build path.
-static std::optional<DBStatus> validateStoredRecordUniqueIndex(StorageEngine& engine,
+// prefixes or hashes. Date rebuilds can encounter duplicate keys in the old
+// index's different spellings of a date. Validate the stored dates first.
+static std::optional<DBStatus> validateStoredIndexUniqueKeys(StorageEngine& engine,
         const std::string& database, const TableSchema& table,
-        const std::vector<size_t>& columns, bool rebuild = false) {
+        const std::vector<size_t>& columns, bool rebuild = false, bool checkDateKeys = false) {
     const StoredUniqueKeyComparison comparison(engine, database, table, columns);
-    if (!comparison.typed()) return {};
+    if (!comparison.typed() && !checkDateKeys) return {};
     using Key = StoredUniqueKeyComparison::Key;
     struct Codec {
         size_t count;
@@ -17250,7 +17268,7 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
     if (unique) {
         try {
             const std::vector<size_t> columns{colIdx};
-            typedValidation = validateStoredRecordUniqueIndex(*this, dbname, tbl, columns);
+            typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, columns);
             if (typedValidation == DBStatus::OK && includeCols.empty())
                 keySpec = StoredUniqueKeyComparison(*this, dbname, tbl, columns).singleIndexSpec();
         }
@@ -17264,7 +17282,7 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
     // Build index from existing data using page-based iteration
     BPTree* idx = loadBtreeIndex(
         secondaryIndexCache_, dbname + "/" + tablename + "/" + physicalIndexKey,
-        physicalPath, true);
+        physicalPath, true, !isExpression && whereCondition.empty() && ordinaryDateColumn(tbl.cols[colIdx]));
     if (!idx) {
         lockManager_.unlock(tablename);
         return DBStatus::INVALID_VALUE;
@@ -17576,7 +17594,7 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
 
     std::optional<DBStatus> typedValidation;
     if (unique) {
-        try { typedValidation = validateStoredRecordUniqueIndex(*this, dbname, tbl, columnIndices); }
+        try { typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, columnIndices); }
         catch (...) { lockManager_.unlock(tablename); throw; }
         if (typedValidation && *typedValidation != DBStatus::OK) {
             lockManager_.unlock(tablename);
@@ -18063,9 +18081,15 @@ DBStatus StorageEngine::rebuildTableIndexes(
         return true;
     };
     std::map<std::string, record_array_index_key::Spec> recordIndexSpecs;
+    const auto dateIndex = [&](const StorageEngine::IndexMetadata& metadata) {
+        return !metadata.isExpression && metadata.whereCondition.empty() &&
+            std::any_of(tbl.cols.begin(), tbl.cols.end(), [&](const auto& column) {
+                return column.dataName == metadata.name && ordinaryDateColumn(column);
+            });
+    };
     const auto createPending = [&](const std::filesystem::path& target,
                                    std::string cacheKey,
-                                   bool primary) -> BPTree* {
+                                   bool primary, bool dateKeys = false) -> BPTree* {
         if (checkIndexFileDestination(*this, dbname, tbl, target, true) != DBStatus::OK) {
             return nullptr;
         }
@@ -18093,7 +18117,8 @@ DBStatus StorageEngine::rebuildTableIndexes(
             return nullptr;
         }
         index.tree = std::make_unique<BPTree>(index.swap.temporary);
-        const bool opened = primary ? openNewPrimaryIndex(*index.tree, tbl) : index.tree->open();
+        const bool opened = primary ? openNewPrimaryIndex(*index.tree, tbl) :
+            dateKeys ? index.tree->openWithDateKeys() : index.tree->open();
         const auto keySpec = recordIndexSpecs.find(index.cacheKey);
         if (!opened || (keySpec != recordIndexSpecs.end() &&
                 !index.tree->enableRecordArrayCandidates(keySpec->second))) {
@@ -18172,7 +18197,8 @@ DBStatus StorageEngine::rebuildTableIndexes(
     // logical key. Validate exactly the versions that the replacement will
     // index, before staging or replacing any live files.
     const std::string tableKey = dbname + "/" + tablename;
-    const auto validateUnique = [&](const auto& names, const std::string* singleName = nullptr) {
+    const auto validateUnique = [&](const auto& names, const std::string* singleName = nullptr,
+                                    bool checkDateKeys = false) {
         std::vector<size_t> columns;
         columns.reserve(names.size());
         for (const auto& name : names) {
@@ -18181,16 +18207,24 @@ DBStatus StorageEngine::rebuildTableIndexes(
             if (column == tbl.cols.end()) return DBStatus::CORRUPTED_DATA;
             columns.push_back(static_cast<size_t>(column - tbl.cols.begin()));
         }
-        const auto checked = validateStoredRecordUniqueIndex(*this, dbname, tbl, columns, true);
+        const auto checked = validateStoredIndexUniqueKeys(*this, dbname, tbl, columns, true, checkDateKeys);
         if (checked == DBStatus::OK && singleName) {
             auto spec = StoredUniqueKeyComparison(*this, dbname, tbl, columns).singleIndexSpec();
             if (!spec.empty()) recordIndexSpecs.emplace(tableKey + "/" + *singleName, std::move(spec));
         }
         return checked.value_or(DBStatus::OK);
     };
+    if (rebuildPrimary) {
+        const auto primary = primary_key_index::singleKeyColumn(tbl);
+        if (primary && ordinaryDateColumn(tbl.cols[*primary])) {
+            const auto checked = validateUnique(std::array<std::string,1>{tbl.cols[*primary].dataName}, nullptr, true);
+            if (checked != DBStatus::OK) return checked;
+        }
+    }
     for (const auto& metadata : secondaryIndexes) if (metadata.isUnique && !metadata.isExpression) {
         const auto* name = metadata.includeCols.empty() && metadata.whereCondition.empty() ? &metadata.name : nullptr;
-        if (const auto status = validateUnique(std::array<std::string,1>{metadata.name}, name); status != DBStatus::OK)
+        if (const auto status = validateUnique(std::array<std::string,1>{metadata.name}, name, dateIndex(metadata));
+                status != DBStatus::OK)
             return status;
     }
     for (const auto& metadata : compositeIndexes) if (metadata.isUnique) {
@@ -18260,7 +18294,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         for (const auto& metadata : secondaryIndexes) {
             if (!finishTree(createPending(
                     secondaryIndexPath(dbname, tablename, metadata.name),
-                    tableKey + "/" + metadata.name, false))) {
+                    tableKey + "/" + metadata.name, false, dateIndex(metadata)))) {
                 return finishFailure(DBStatus::IO_ERROR);
             }
         }
@@ -18280,7 +18314,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         for (const auto& metadata : secondaryIndexes) {
             BPTree* tree = createPending(
                 secondaryIndexPath(dbname, tablename, metadata.name),
-                tableKey + "/" + metadata.name, false);
+                tableKey + "/" + metadata.name, false, dateIndex(metadata));
             if (!tree) return finishFailure(DBStatus::IO_ERROR);
             secondaryTrees.push_back(tree);
         }
@@ -18400,7 +18434,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
             tableKey + "/" + metadata.name;
         BPTree* tree = createPending(
             secondaryIndexPath(dbname, tablename, metadata.name),
-            cacheKey, false);
+            cacheKey, false, dateIndex(metadata));
         if (!tree) return finishFailure(DBStatus::IO_ERROR);
 
         bool metadataValid = true;
@@ -29470,7 +29504,7 @@ DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
     // metadata without this scan leaves a table that advertises uniqueness
     // while retaining duplicate keys from before the ALTER statement.
     std::optional<DBStatus> typedValidation;
-    try { typedValidation = validateStoredRecordUniqueIndex(*this, dbname, tbl, colIndices); }
+    try { typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, colIndices); }
     catch (...) { lockManager_.unlock(tablename); throw; }
     if (typedValidation && *typedValidation != DBStatus::OK) {
         lockManager_.unlock(tablename);
@@ -37750,6 +37784,7 @@ static bool ordinaryOidColumn(const Column& column) {
 }
 
 static Oid storedTemporalRangeType(const Column& column) {
+    if (ordinaryDateColumn(column)) return 1082;
     if (column.isArray || column.isVariableLength || column.generatedKind || !column.domainName.empty() ||
         column.storageCodec != Column::StorageCodec::TemporalMicros || column.dsize != sizeof(int64_t)) return 0;
     if (column.dataType == "time") return 1083;
@@ -37769,7 +37804,15 @@ bool completeStoredBtreeIndex(StorageEngine& engine, const std::string& database
     if (storedBtreePageKey(storedBtreeRangeType(column)) != key) return false;
     if (key == StoredBtreeRange::Key::ZonedClock)
         return completeStoredZonedClockIndex(engine, database, schema, column);
-    return completeStoredRangeIndex(engine, database, schema, column);
+    if (!completeStoredRangeIndex(engine, database, schema, column)) return false;
+    if (key != StoredBtreeRange::Key::Date) return true;
+    // Legacy DATE indexes may contain input spellings such as 2000-1-1.
+    // Never treat them as a chronological interval, even for a point seek.
+    const auto primary = primary_key_index::singleKeyColumn(schema);
+    const auto* tree = primary && &schema.cols[*primary] == &column
+        ? engine.getPKIndex(database, schema.tablename)
+        : engine.getSecondaryIndex(database, schema.tablename, column.dataName);
+    return tree && tree->usesDateKeys();
 }
 
 static const Column* storedBtreeRangeColumn(const TableSchema& schema, const std::string& name) {
@@ -37784,11 +37827,26 @@ static std::optional<int64_t> storedZonedClockOrder(std::string_view input) {
     return temporal_storage_detail::zonedClockOrderKey(*clock);
 }
 
+static int64_t dateMicros(Date date) {
+    static const auto epoch = Date(2000, 1, 1).convert();
+    return (date.convert() - epoch) * temporal_storage_detail::MicrosPerDay;
+}
+
+static std::optional<int64_t> dateOrderMicros(const std::string& value) {
+    if (value == "infinity") return TIMESTAMP_POSITIVE_INFINITY;
+    if (value == "-infinity") return TIMESTAMP_NEGATIVE_INFINITY;
+    const Date date(value.c_str());
+    if (!date.year) return {};
+    return dateMicros(date);
+}
+
 StoredBtreeRange StoredBtreeRange::fullDomain(std::string column, Key key) {
     if (key == Key::ObjectNumber)
         return {std::move(column), 0, std::numeric_limits<Oid>::max(), key};
     if (key == Key::Clock)
         return {std::move(column), 0, temporal_storage_detail::MicrosPerDay, key};
+    if (key == Key::Date)
+        return {std::move(column), dateMicros(Date(1, 1, 1)), dateMicros(Date(9999, 12, 31)), key};
     return {std::move(column), INT64_MIN, INT64_MAX, key};
 }
 
@@ -37799,6 +37857,7 @@ bool StoredBtreeRange::matches(const std::string& value) const {
     }
     const auto number = key == Key::ZonedClock ? storedZonedClockOrder(value) :
         key == Key::Clock ? temporal_storage_detail::parseTimeMicros(value) :
+        key == Key::Date ? dateOrderMicros(value) :
         temporal_storage_detail::parseTimestampMicros(value);
     return number && lower <= *number && *number <= upper;
 }
@@ -37916,11 +37975,7 @@ static std::optional<int64_t> constantStoredTemporalOrder(StorageEngine& engine,
         inputOid == 1082 ? "date" : inputOid == 1114 ? "timestamp" : "timestamptz";
     const auto decode = [&](const std::string& value) {
         using namespace temporal_storage_detail;
-        if (inputOid == 1082 && value != "infinity" && value != "-infinity") {
-            const Date date(value.c_str());
-            if (!date.year) return std::optional<int64_t>{};
-            return std::optional<int64_t>{(date.convert() - Date(2000, 1, 1).convert()) * MicrosPerDay};
-        }
+        if (type == "date") return dateOrderMicros(value);
         return inputOid ? parseTimestampMicros(value) : temporalColumnMicros(column, value);
     };
     if (const auto* parameter = dynamic_cast<const ParameterExpr*>(input)) {
@@ -37965,6 +38020,7 @@ static std::optional<int64_t> constantStoredTemporalOrder(StorageEngine& engine,
         if (literal == input && unknown) {
             // Compare an unknown literal to the column's type, without its
             // typmod. A threshold must not be rounded like an inserted value.
+            if (type == "date") return dateOrderMicros(SQLParser::toLower(trim(value.value)));
             std::string canonical;
             if (!normalizeTemporalColumn(column, value.value, canonical, false)) return {};
             return temporalColumnMicros(column, canonical);
@@ -37980,14 +38036,14 @@ static bool addMixedTimestampBounds(StoredBtreeRange& range, StorageEngine& engi
         const std::string& database, const Column& column, const BinaryOpExpr& comparison,
         bool columnOnLeft, const PreparedQuery& query) {
     const auto columnOid = storedTemporalRangeType(column);
-    if (columnOid != 1114 && columnOid != 1184) return false;
+    if (columnOid != 1082 && columnOid != 1114 && columnOid != 1184) return false;
     const auto* input = columnOnLeft ? comparison.right.get() : comparison.left.get();
     const auto type = ExprHelper::inferParsedInputType(input, {}, database);
     const Oid inputOid = isZonedTimestampType(type) ? 1184 : type == "date" ? 1082 :
         isLocalTimestampType(type) ? 1114 : 0;
-    if (columnOid == 1184 ? (inputOid != 1082 && inputOid != 1114) : inputOid != 1184) return false;
+    if (!inputOid || inputOid == columnOid) return false;
     if (comparison.comparison) {
-        const std::string columnType = columnOid == 1114 ? "timestamp" : "timestamptz";
+        const std::string columnType = columnOid == 1082 ? "date" : columnOid == 1114 ? "timestamp" : "timestamptz";
         const auto& binding = *comparison.comparison;
         const auto expected = "builtin-comparison:" + comparison.op + "(" +
             (columnOnLeft ? columnType + "," + type : type + "," + columnType) + ")";
@@ -37997,7 +38053,8 @@ static bool addMixedTimestampBounds(StoredBtreeRange& range, StorageEngine& engi
     const auto key = constantStoredTemporalOrder(engine, database, column, input, &query, inputOid);
     if (!key) return false;
     auto lower = *key, upper = *key;
-    if (const auto* session = currentSession(); session && !isInfiniteTimestamp(*key)) {
+    if (const auto* session = currentSession(); session && !isInfiniteTimestamp(*key) &&
+            (columnOid == 1184 || inputOid == 1184)) {
         using namespace temporal_storage_detail;
         const auto seconds = postgresEpochSeconds() + *key / MicrosPerSecond - (*key % MicrosPerSecond < 0);
         const auto& zone = session->timeZone;
@@ -38119,7 +38176,7 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
         if (!column) return false;
         if (sourceOrdinal && query && addMixedTimestampBounds(range, engine, database,
                 *column, *binary, left != nullptr, *query)) return true;
-        if (op == "=") return false;
+        if (op == "=" && !ordinaryDateColumn(*column)) return false;
         std::string type = ordinaryOidColumn(*column) ? "oid" : "timetz";
         if (storedTemporalRangeType(*column))
             type = column->dataType == "datetime" ? "timestamp" : column->dataType;
@@ -38127,6 +38184,8 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
         if (binary->comparison && (!binary->comparison->strict || binary->comparison->enumTypeOid ||
             binary->comparison->identity != "builtin-comparison:" + op + operands)) return false;
         const auto key = keyOf(*column, left ? binary->right.get() : binary->left.get());
+        if (op == "=") return key && addStoredBtreeBound(range, *column, ">=", *key) &&
+            addStoredBtreeBound(range, *column, "<=", *key);
         const auto operation = left ? op : std::string(op.front() == '<' ? ">" : "<") + op.substr(1);
         return key && addStoredBtreeBound(range, *column, operation, *key);
     }
@@ -38200,7 +38259,19 @@ std::optional<StoredBtreeRange> storedBtreeRange(StorageEngine& engine,
     return hasSelectiveStoredBtreeBound(range) ? std::optional<StoredBtreeRange>(std::move(range)) : std::nullopt;
 }
 
-static std::pair<std::string,std::string> storedBtreeDiskBounds(const StoredBtreeRange& range) {
+static std::optional<std::pair<std::string,std::string>> storedBtreeDiskBounds(const StoredBtreeRange& range) {
+    if (range.key == StoredBtreeRange::Key::Date) {
+        // DATE has one stored key per civil day. An inclusive microsecond
+        // interval can contain no midnights, or round inward by a full day.
+        constexpr auto day = temporal_storage_detail::MicrosPerDay;
+        const auto first = range.lower / day + (range.lower % day > 0);
+        const auto last = range.upper / day - (range.upper % day < 0);
+        if (first > last) return {};
+        static const auto epoch = Date(2000, 1, 1).convert();
+        auto upper = str(DISCONV(epoch + last));
+        upper.append(BP_KEY_LEN - upper.size(), '\xFF');
+        return std::make_pair(str(DISCONV(epoch + first)), std::move(upper));
+    }
     const auto encode = [&](int64_t key) {
         return range.key == StoredBtreeRange::Key::ObjectNumber
             ? orderedOidKey(static_cast<Oid>(key)) : orderedTemporalKey(key);
@@ -38209,7 +38280,7 @@ static std::pair<std::string,std::string> storedBtreeDiskBounds(const StoredBtre
     // The single-column primary layout may append a delimiter. The range
     // bounds cover the complete physical key for either layout.
     upper.append(BP_KEY_LEN - upper.size(), '\xFF');
-    return {encode(range.lower), std::move(upper)};
+    return std::make_pair(encode(range.lower), std::move(upper));
 }
 
 static double storedBtreeHeapCost(StorageEngine& engine, const std::string& database,
@@ -38252,7 +38323,9 @@ std::optional<std::vector<int64_t>> readStoredBtreeRange(StorageEngine& engine,
     if (!index) throw DbError("XX001", "could not open B-tree index for relation \"" + schema.tablename + "\"");
     constexpr size_t maxRows = 512;
     constexpr size_t maxNodes = 64;
-    const auto [lower, upper] = storedBtreeDiskBounds(range);
+    const auto bounds = storedBtreeDiskBounds(range);
+    if (!bounds) return std::vector<int64_t>{};
+    const auto& [lower, upper] = *bounds;
     std::vector<int64_t> candidates;
     checkForQueryInterrupt();
     const auto result = index->readOrderedKeyRange(lower, upper, maxRows, maxNodes, candidates);
@@ -38288,7 +38361,9 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
     const size_t candidateLimit = std::min(StoredBtreeOrder::maxRows,
         byteBudget / ((filter ? 2 : 1) * entrySize + rowSize));
     if (!order.count || order.count > candidateLimit) return {};
-    const auto [lower, upper] = storedBtreeDiskBounds(range);
+    const auto bounds = storedBtreeDiskBounds(range);
+    if (!bounds) return result;
+    const auto& [lower, upper] = *bounds;
     constexpr size_t maxNodes = 64;
     using Result = BPTree::LeafEntriesResult;
     StorageEngine::ReadView autocommitView;
@@ -38373,7 +38448,9 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
             if (!order.excludesNulls || *cursor != (order.descending ? range.upper : range.lower)) return {};
             auto equal = range;
             equal.lower = equal.upper = *cursor;
-            cursorKey = storedBtreeDiskBounds(equal).first;
+            const auto bounds = storedBtreeDiskBounds(equal);
+            if (!bounds) return {};
+            cursorKey = bounds->first;
         }
         size_t counted = 0;
         std::optional<decltype(BPTree::LeafEntry::key)> boundary;
@@ -38439,7 +38516,9 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
         if (!order.excludesNulls || *cursor != (order.descending ? range.upper : range.lower)) return {};
         auto equal = range;
         equal.lower = equal.upper = *cursor;
-        const auto [lo, hi] = storedBtreeDiskBounds(equal);
+        const auto bounds = storedBtreeDiskBounds(equal);
+        if (!bounds) return {};
+        const auto& [lo, hi] = *bounds;
         std::vector<BPTree::LeafEntry> peers;
         const auto budget = candidateLimit - required;
         const auto probe = index->readOrderedKeyPrefix(lo, hi, budget + 1, maxNodes,

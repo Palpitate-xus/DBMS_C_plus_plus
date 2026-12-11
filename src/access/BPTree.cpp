@@ -1,4 +1,5 @@
 #include "BPTree.h"
+#include "common/DateType.h"
 #include "common/RecordArrayIndexKey.h"
 
 #include <algorithm>
@@ -108,6 +109,12 @@ std::optional<std::string> BPTree::keyForStorage(const std::string& key) const {
         header_.reserved == bptree_format::kCompositePrimaryRangeFormat) {
         if (key.size() != BP_KEY_LEN) return std::nullopt;
         return key;
+    }
+    if (header_.reserved == bptree_format::kDateKeyFormat) {
+        const bool primarySeparator = !key.empty() && key.back() == '\x01';
+        const auto date = str(Date(key.substr(0, key.size() - primarySeparator).c_str()));
+        if (date.empty()) return std::nullopt;
+        return normalizeKey(primarySeparator ? date + '\x01' : date);
     }
     if (header_.reserved != bptree_format::kSignedIntegerKeyFormat) {
         return normalizeKey(key);
@@ -248,6 +255,15 @@ bool BPTree::openWithCompositePrimaryFingerprints() {
 
 bool BPTree::openWithCompositePrimaryRanges() {
     return openInternal(true, bptree_format::kCompositePrimaryRangeFormat);
+}
+
+bool BPTree::openWithDateKeys() {
+    return openInternal(true, bptree_format::kDateKeyFormat);
+}
+
+bool BPTree::usesDateKeys() const {
+    std::shared_lock<std::shared_mutex> lock(treeMutex_);
+    return bp_ && bp_->isOpen() && header_.reserved == bptree_format::kDateKeyFormat;
 }
 
 bool BPTree::enableRecordArrayCandidates(const std::vector<uint8_t>& fields) {
@@ -1018,7 +1034,7 @@ bool BPTree::allValuesChecked(std::vector<int64_t>& values) const {
 
 static bool ordinaryBtreeKeyFormat(uint16_t format) {
     return !format || format == bptree_format::kContentChecksumFormat ||
-        format == bptree_format::kPageBoundChecksumFormat;
+        format == bptree_format::kPageBoundChecksumFormat || format == bptree_format::kDateKeyFormat;
 }
 
 BPTree::LeafEntriesResult BPTree::readRecordArrayCandidates(const std::string& key,

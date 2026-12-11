@@ -2498,7 +2498,7 @@ private:
     BPTree* loadBtreeIndex(
         std::map<std::string, std::shared_ptr<BPTree>>& cache,
         const std::string& key, const std::filesystem::path& path,
-        bool createIfMissing, bool signedIntegerKeys = false) const;
+        bool createIfMissing, bool dateKeys = false) const;
     void closeAllIndexes();
 
     // TOAST relation + index caches

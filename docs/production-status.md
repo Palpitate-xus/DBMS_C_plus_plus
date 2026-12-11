@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 用时间查日期可以走日期索引
+
+查询会按连接时区确定当地零点，查找与指定时间匹配的日期。日期索引会统一补零和未补零的写法，旧索引重建后可以使用这个查找方式。[用法](MANUAL.md#date-column-index) · [验证](test-report.md#date-column-index-20261211) · [耗时](performance-report-2026-10-30.md#date-column-index-cost-20261211)
+
 ## 2026-12-11 · 跨时区筛选可以使用普通时间索引
 
 直接用另一种时间类型的固定值筛选时，数据库可从普通 B 树读取少量候选记录。夏令时切换附近会核对候选是否符合原条件，再应用排序和条数限制。[用法](MANUAL.md#mixed-timestamp-index) · [验证](test-report.md#mixed-timestamp-index-20261211) · [耗时](performance-report-2026-10-30.md#mixed-timestamp-index-cost-20261211)
