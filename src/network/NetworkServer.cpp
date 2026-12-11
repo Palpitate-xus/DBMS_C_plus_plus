@@ -3545,7 +3545,8 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                 (SQLParser::toLower(name.name) == "array_fill" || SQLParser::toLower(name.name) == "array_sort");
             const auto folded = SQLParser::toLower(name.name);
             const bool plannedMathCall = parsedName &&
-                (isLogarithmScalarName(folded) || isDegreeTrigScalarName(folded) || folded=="date_bin");
+                (isLogarithmScalarName(folded) || isDegreeTrigScalarName(folded) ||
+                 folded=="date_bin" || folded=="date_trunc");
             const bool scaleCall=parsedName && (folded=="starts_with" || folded=="ascii" || folded=="chr" || isNumericScaleScalarName(folded) || folded=="gcd" || folded=="lcm" || folded=="factorial");
             // These finite declared calls need whole-query transformation: FILTER's
             // names and boolean type precede the non-aggregate diagnostic.
@@ -3964,7 +3965,8 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
     const bool parsedName = CatalogManager::parseQualifiedName(call->funcName, functionName, true);
     const bool namedSort = parsedName && functionName.name == "array_sort";
     const bool plannedMath = parsedName &&
-        (isLogarithmScalarName(functionName.name) || isDegreeTrigScalarName(functionName.name) || functionName.name=="date_bin");
+        (isLogarithmScalarName(functionName.name) || isDegreeTrigScalarName(functionName.name) ||
+         functionName.name=="date_bin" || functionName.name=="date_trunc");
     if ((!namedSort && !call->namedArgs.empty()) || (call->args.empty() && call->namedArgs.empty())) return;
     const auto belowCasts = [](const Expr* value) -> const Expr* {
         for (;;) {

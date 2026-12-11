@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · `date_trunc` 按时间精度或日历截断
+
+`date_trunc(text, timestamp)`、`date_trunc(text, timestamptz)` 和 `date_trunc(text, interval)` 返回与第二个参数相同的类型。`date_trunc(text, timestamptz, text)` 使用第三个参数指定时区。分组和预编译结果使用相应的时间类型。带时区的时间在天及更大的单位上重新计算边界处的时区偏移；按小时截断秋季重复时段时保留输入所属的那一次。计算范围受本库现有日期范围和时区数据约束。[验证](test-report.md#date-trunc-20261211)
+
 ## 2026-12-11 · `date_bin` 按固定时间间隔划分时刻
 
 支持 `date_bin(interval, timestamp, timestamp)` 和相应的 `timestamptz` 重载。返回区间左端，起点之前也向较早的边界取整，保留微秒。月和年不能用作固定时长，零和负时长报错。带时区的时间按实际瞬间计算，输出仍按会话时区显示。现有日期范围和输入限制不变。[验证](test-report.md#date-bin-20261211)

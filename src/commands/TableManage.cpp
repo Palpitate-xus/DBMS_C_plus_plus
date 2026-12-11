@@ -51666,7 +51666,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         return std::to_string(d1 - d2);
     }
     if (expr.funcName == "justify_hours" || expr.funcName == "justify_days" ||
-        expr.funcName == "justify_interval") {
+        expr.funcName == "justify_interval" || expr.funcName == "date_trunc") {
         // Preserve the typed datum, NULL bitmap and full-width fields. The
         // evaluator owns normalization; reparsing row text here used to lose
         // fractional seconds, double-negate time and turn NULL into zero.
@@ -51735,19 +51735,6 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         if (m > 0) { if (has) out += " "; out += std::to_string(m) + (m == 1 ? " mon" : " mons"); has = true; }
         if (d > 0 || !has) { if (has) out += " "; out += std::to_string(d) + (d == 1 ? " day" : " days"); }
         return out;
-    }
-    if (expr.funcName == "date_trunc" && expr.funcArgs.size() >= 2) {
-        std::string unit = getVal(expr.funcArgs[0]);
-        for (char& c : unit) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        std::string dstr = getVal(expr.funcArgs[1]);
-        Date d(dstr.c_str());
-        if (d.year == 0) return "";
-        Date result = d;
-        if (unit == "year") { result.month = 1; result.day = 1; }
-        else if (unit == "month") { result.day = 1; }
-        else if (unit == "day") { /* unchanged */ }
-        else return "";
-        return str(result);
     }
     if (expr.funcName == "date_format" && expr.funcArgs.size() >= 2) {
         std::string dstr = getVal(expr.funcArgs[0]);

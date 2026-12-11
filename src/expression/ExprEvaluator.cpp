@@ -237,7 +237,7 @@ static bool isFixedFloat8ScalarName(const std::string& name) {
 }
 
 static bool isCoreOverloadedScalarName(const std::string& name) {
-    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin";
+    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc";
 }
 
 static bool isIntegralRoundingScalarName(const std::string& name) {
@@ -7387,9 +7387,10 @@ struct DeclaredCoreScalarFunction {
     }
 };
 
-struct BoundDateBinFunction {
+struct BoundTemporalScalarFunction {
     const FunctionCallExpr* site;
-    std::string timestampType;
+    std::string name;
+    std::vector<std::string> inputs;
     ScalarFunction builtin;
 
     ExprValue operator()(const std::vector<ExprValue>& args) const {
@@ -8242,6 +8243,9 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="date_bin"){ static const auto* const value = new const std::vector<ScalarSignature>{
         {{"interval","timestamp","timestamp"},"timestamp"},
         {{"interval","timestamptz","timestamptz"},"timestamptz"}}; return *value; }
+    if(name=="date_trunc"){ static const auto* const value = new const std::vector<ScalarSignature>{
+        {{"text","timestamp"},"timestamp"}, {{"text","timestamptz"},"timestamptz"},
+        {{"text","timestamptz","text"},"timestamptz"}, {{"text","interval"},"interval"}}; return *value; }
     if(name=="atan2" || name=="atan2d"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision","double precision"},"double precision"}}; return *value; }
     if(name=="pi"){ static const auto* const value = new const std::vector<ScalarSignature>{{{},"double precision"}}; return *value; }
     if(isFixedFloat8ScalarName(name)){ static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision"},"double precision"}}; return *value; }
@@ -8592,7 +8596,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[](const auto& candidate){return candidate.polymorphic;}),candidates.end());
     if(candidates.size()>1)throw DbError("42725","function "+name+" is not unique");
     if(candidates.empty())return {};
-    if((name=="text" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" ||
+    if((name=="text" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc" ||
         name=="format_type" || name=="pg_get_expr" || name=="pg_get_constraintdef" || name=="pg_get_indexdef" ||
         name=="obj_description" || name=="col_description" || name=="array_fill" || name=="array_sort" ||
         isSessionSettingFunction(name) || isWalPositionFunction(name) || name=="pg_wal_lsn_diff") && !candidates.front().stored &&
@@ -9259,15 +9263,16 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
                 auto cast=std::make_unique<CastExpr>();cast->typeName=std::move(target);cast->implicit=!resolved.typeCoercion;
                 cast->operand=std::move(function->args[i]);function->args[i]=std::move(cast);
             }
-            if (resolved.name == "date_bin" && !resolved.stored && resolved.inputs.size() == 3) {
-                const auto callback = functionRegistry().find("date_bin");
+            if ((resolved.name == "date_bin" || resolved.name == "date_trunc") && !resolved.stored) {
+                const auto callback = functionRegistry().find(resolved.name);
                 if (callback != functionRegistry().end() &&
                     callback->second.target<DeclaredCoreScalarFunction>()) {
                     // This exact runtime site already has a proven builtin
                     // declaration and the selected implicit coercions.
-                    std::string key = "__dbms_bound_date_bin_" + std::to_string(functionRegistry().size());
+                    std::string key = "__dbms_bound_temporal_" + std::to_string(functionRegistry().size());
                     while (hasFunction(key)) key += '_';
-                    registerFunction(key, BoundDateBinFunction{function, resolved.output, callback->second}, 'i');
+                    registerFunction(key, BoundTemporalScalarFunction{function, resolved.name, resolved.inputs, callback->second},
+                                     volatility(resolved.name));
                     function->funcName = std::move(key);
                 }
             } else if (resolved.stored || resolved.catalogText()) {
@@ -9445,20 +9450,20 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         const auto* bound = callback->second.target<BoundScalarRoutine>();
         if (bound && bound->site == e && bound->resolved.catalogText() && e->args.size() == 1)
             return bound->textResult(eval(e->args.front().get(), ctx));
-        if (const auto* bin = callback->second.target<BoundDateBinFunction>();
-            bin && bin->site == e && e->args.size() == 3) {
-            const char* timestamp = bin->timestampType == "timestamptz" ? "timestamptz" : "timestamp";
+        if (const auto* temporal = callback->second.target<BoundTemporalScalarFunction>();
+            temporal && temporal->site == e && e->args.size() == temporal->inputs.size()) {
             std::vector<ExprValue> values;
-            values.reserve(3);
+            values.reserve(e->args.size());
             for (const auto& argument : e->args) values.push_back(eval(argument.get(), ctx));
             // As with other scalar callbacks, a native replacement installed
             // during argument evaluation keeps its own call semantics.
-            const auto live = functionRegistry().find("date_bin");
-            if (live == functionRegistry().end()) throw DbError("42883", "function does not exist: date_bin");
+            const auto live = functionRegistry().find(temporal->name);
+            if (live == functionRegistry().end())
+                throw DbError("42883", "function does not exist: " + temporal->name);
             if (!live->second.target<DeclaredCoreScalarFunction>())
                 return live->second(values);
             for (size_t i = 0; i < values.size(); ++i) {
-                const auto* target = i == 0 ? "interval" : timestamp;
+                const auto& target = temporal->inputs[i];
                 if (values[i].typeName != target &&
                     scalarSignatureInputType(values[i].typeName) != target)
                     values[i] = evalCast(nullptr, ctx, values[i], target);
@@ -16672,171 +16677,121 @@ void ExprEvaluator::registerStatelessBuiltins() {
     };
     volatility_["date_bin"] = 'i';
 
-    // date_trunc(field, source) -> truncate timestamp to the given precision
     functions_["date_trunc"] = [](const std::vector<ExprValue>& a) {
-        if (a.size() < 2)
-            return ExprValue("timestamp", "", true);
-        const std::string sourceType = toLower(a[1].typeName);
-        const bool dateInput = sourceType == "date";
-        const bool intervalInput =
-            sourceType.find("interval") != std::string::npos;
-        const bool withTimeZone = sourceType == "timestamptz" ||
-            sourceType == "timestamp with time zone";
-        const std::string resultType = intervalInput ? "interval" :
-            (dateInput || withTimeZone ? "timestamptz" : "timestamp");
-        if (a[0].isNull || a[1].isNull)
-            return ExprValue(resultType, "", true);
-        std::string field = toLower(a[0].value);
-        const std::string& src = a[1].value;
-        if (intervalInput) {
-            const IntervalParts parsed = parseIntervalText(src);
-            if (!parsed.ok) return ExprValue("interval", "", true);
-            long long months = parsed.months;
-            long long days = parsed.days;
-            long long micros = parsed.micros;
-            if (field == "millennium") {
-                months = months / 12000 * 12000;
-                days = micros = 0;
-            } else if (field == "century") {
-                months = months / 1200 * 1200;
-                days = micros = 0;
-            } else if (field == "decade") {
-                months = months / 120 * 120;
-                days = micros = 0;
-            } else if (field == "year") {
-                months = months / 12 * 12;
-                days = micros = 0;
-            } else if (field == "quarter") {
-                months = months / 3 * 3;
-                days = micros = 0;
-            } else if (field == "month") {
-                days = micros = 0;
-            } else if (field == "day") {
-                micros = 0;
-            } else if (field == "hour") {
-                micros = micros / 3600000000LL * 3600000000LL;
-            } else if (field == "minute") {
-                micros = micros / 60000000LL * 60000000LL;
-            } else if (field == "second") {
-                micros = micros / 1000000LL * 1000000LL;
-            } else if (field == "milliseconds") {
-                micros = micros / 1000LL * 1000LL;
-            } else if (field != "microseconds") {
-                if (field == "week" || field == "timezone" ||
-                    field == "timezone_hour" ||
-                    field == "timezone_minute") {
-                    throw std::runtime_error(
-                        "unit \"" + field +
-                        "\" not supported for type interval "
-                        "(SQLSTATE 0A000)");
-                }
-                throw std::runtime_error(
-                    "unit \"" + field +
-                    "\" not recognized for type interval "
-                    "(SQLSTATE 22023)");
-            }
-            return ExprValue(
-                "interval", intervalToText(months, days, micros), false);
-        }
-        const auto parsedTimestamp =
-            parseComparableTimestamp(src, withTimeZone);
-        if (!parsedTimestamp)
-            return ExprValue(resultType, "", true);
-        if (parsedTimestamp->infinity != 0) {
-            return ExprValue(resultType,
-                             parsedTimestamp->infinity > 0
-                                 ? "infinity" : "-infinity",
-                             false);
-        }
-        int64_t fractionalMicros =
-            parsedTimestamp->micros % 1000000LL;
-        const std::string calendarSource = formatTimestampSeconds(
-            parsedTimestamp->micros / 1000000LL);
-        if (calendarSource.empty())
-            return ExprValue(resultType, "", true);
-        auto num = [&](size_t off, size_t len) -> int {
-            if (calendarSource.size() < off + len) return 0;
-            int v = 0;
-            for (size_t i = off; i < off + len; ++i) {
-                char c = calendarSource[i];
-                if (c < '0' || c > '9') return 0;
-                v = v * 10 + (c - '0');
-            }
-            return v;
+        using namespace temporal_storage_detail;
+        if (a.size() != 2 && a.size() != 3)
+            throw DbError("42883", "function date_trunc requires two or three arguments");
+        const auto type = common_type_detail::canonical(a[1].typeName);
+        const bool zoned = type == "timestamptz";
+        const bool interval = type == "interval";
+        if (std::any_of(a.begin(), a.end(), [](const auto& value) { return value.isNull; }))
+            return ExprValue(type, "", true);
+        const auto& source = a[1].value;
+        const auto* session = currentSession();
+        static const std::string utc = "UTC";
+        const auto& zone = a.size() == 3 ? a[2].value : (session ? session->timeZone : utc);
+        const auto floorTo = [](int64_t value, int64_t width) {
+            const int64_t remainder = value % width;
+            return value - (remainder < 0 ? remainder + width : remainder);
         };
-        int y = num(0, 4), mo = num(5, 2), d = num(8, 2);
-        int h = num(11, 2), mi = num(14, 2), se = num(17, 2);
-        if (field == "millennium") {
-            y = (y - 1) / 1000 * 1000 + 1;
-            mo = 1; d = 1; h = mi = se = 0;
-        }
-        else if (field == "century") {
-            y = (y - 1) / 100 * 100 + 1;
-            mo = 1; d = 1; h = mi = se = 0;
-        }
-        else if (field == "decade") {
-            y = y / 10 * 10;
-            if (y == 0)
-                return ExprValue(resultType, "", true); // BC unsupported
-            mo = 1; d = 1; h = mi = se = 0;
-        }
-        else if (field == "year") { mo = 1; d = 1; h = mi = se = 0; }
-        else if (field == "quarter") { mo = mo > 0 ? (mo - 1) / 3 * 3 + 1 : 1; d = 1; h = mi = se = 0; }
-        else if (field == "month") { d = 1; h = mi = se = 0; }
-        else if (field == "week") {
-            static const int monthOffsets[] = {
-                0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4
-            };
-            const int adjustedYear = y - (mo < 3 ? 1 : 0);
-            const int sundayBased =
-                (adjustedYear + adjustedYear / 4 - adjustedYear / 100 +
-                 adjustedYear / 400 + monthOffsets[mo - 1] + d) % 7;
-            int daysToMonday = (sundayBased + 6) % 7;
-            while (daysToMonday-- > 0) {
-                if (d > 1) {
-                    --d;
-                    continue;
+        const auto epoch = postgresEpochSeconds();
+        const auto offsetAt = [&](int64_t micros, bool local) -> int64_t {
+            if (!zoned || zone == utc) return 0;
+            const auto seconds = epoch + floorTo(micros, MicrosPerSecond) / MicrosPerSecond;
+            if (const auto named = dbms::ianaCalendarOffsetSeconds(zone, seconds, local)) return *named;
+            long long minutes;
+            if (parseTimeZoneOffset(zone, minutes)) return minutes * 60;
+            throw DbError("22023", "time zone \"" + zone + "\" not recognized");
+        };
+        const auto sourceMicros = interval ? std::optional<int64_t>{} : parseTimestampMicros(source);
+        if (!interval && !sourceMicros) throw DbError("22007", "invalid timestamp input");
+        const bool infinite = source == "infinity" || source == "-infinity";
+        auto offset = offsetAt(infinite ? 0 : sourceMicros.value_or(0), false);
+
+        enum class Unit { Microsecond, Millisecond, Second, Minute, Hour, Day, Week,
+                          Month, Quarter, Year, Decade, Century, Millennium, Unsupported };
+        static const std::unordered_map<std::string, Unit> units = {
+            {"microsecon", Unit::Microsecond}, {"us", Unit::Microsecond},
+            {"usec", Unit::Microsecond}, {"usecs", Unit::Microsecond}, {"useconds", Unit::Microsecond},
+            {"millisecon", Unit::Millisecond}, {"ms", Unit::Millisecond},
+            {"msec", Unit::Millisecond}, {"msecs", Unit::Millisecond}, {"mseconds", Unit::Millisecond},
+            {"s", Unit::Second}, {"sec", Unit::Second}, {"secs", Unit::Second},
+            {"second", Unit::Second}, {"seconds", Unit::Second},
+            {"m", Unit::Minute}, {"min", Unit::Minute}, {"mins", Unit::Minute},
+            {"minute", Unit::Minute}, {"minutes", Unit::Minute},
+            {"h", Unit::Hour}, {"hr", Unit::Hour}, {"hrs", Unit::Hour},
+            {"hour", Unit::Hour}, {"hours", Unit::Hour},
+            {"d", Unit::Day}, {"day", Unit::Day}, {"days", Unit::Day},
+            {"w", Unit::Week}, {"week", Unit::Week}, {"weeks", Unit::Week},
+            {"mon", Unit::Month}, {"mons", Unit::Month}, {"month", Unit::Month}, {"months", Unit::Month},
+            {"qtr", Unit::Quarter}, {"quarter", Unit::Quarter},
+            {"y", Unit::Year}, {"yr", Unit::Year}, {"yrs", Unit::Year},
+            {"year", Unit::Year}, {"years", Unit::Year},
+            {"dec", Unit::Decade}, {"decs", Unit::Decade}, {"decade", Unit::Decade}, {"decades", Unit::Decade},
+            {"c", Unit::Century}, {"cent", Unit::Century}, {"century", Unit::Century}, {"centuries", Unit::Century},
+            {"mil", Unit::Millennium}, {"mils", Unit::Millennium},
+            {"millennia", Unit::Millennium}, {"millennium", Unit::Millennium},
+            {"timezone", Unit::Unsupported}, {"timezone_h", Unit::Unsupported}, {"timezone_m", Unit::Unsupported},
+        };
+        const auto field = toLower(a[0].value.substr(0, 63));
+        const auto found = units.find(field.substr(0, 10));
+        const char* displayType = interval ? "interval" :
+            zoned ? "timestamp with time zone" : "timestamp without time zone";
+        if (found == units.end())
+            throw DbError("22023", "unit \"" + field + "\" not recognized for type " + displayType);
+        const auto unit = found->second;
+        if (unit == Unit::Unsupported || (interval && unit == Unit::Week))
+            throw DbError("0A000", "unit \"" + field + "\" not supported for type " + displayType);
+        if (infinite) return ExprValue(type, source, false);
+
+        constexpr int64_t timeWidths[] = {1, 1000, MicrosPerSecond, 60 * MicrosPerSecond,
+                                          3600 * MicrosPerSecond, MicrosPerDay};
+        if (interval) {
+            auto parts = parseIntervalInput(source);
+            if (const auto error = intervalInputSqlState(parts); !error.empty())
+                throw DbError(error, "invalid interval input");
+            if (unit < Unit::Day) {
+                const auto width = timeWidths[static_cast<int>(unit)];
+                parts.micros = parts.micros / width * width;
+            } else {
+                parts.micros = 0;
+                if (unit >= Unit::Month) {
+                    constexpr int monthWidths[] = {1, 3, 12, 120, 1200, 12000};
+                    const auto width = monthWidths[static_cast<int>(unit) - static_cast<int>(Unit::Month)];
+                    parts.months = parts.months / width * width;
+                    parts.days = 0;
                 }
-                if (--mo == 0) {
-                    mo = 12;
-                    if (--y == 0)
-                        return ExprValue(resultType, "", true);
-                }
-                d = 31;
-                while (Date(y, mo, d).year == 0) --d;
             }
-            h = mi = se = 0;
+            return ExprValue(type, formatIntervalInput(parts.months, parts.days, parts.micros, true), false);
         }
-        else if (field == "day") { h = mi = se = 0; }
-        else if (field == "hour") { mi = se = 0; }
-        else if (field == "minute") { se = 0; }
-        else if (field == "second" || field == "milliseconds" ||
-                 field == "microseconds") { /* keep */ }
-        else {
-            throw std::runtime_error(
-                "unit \"" + field +
-                "\" not recognized for date_trunc (SQLSTATE 22023)");
+
+        auto boundary = *sourceMicros + offset * MicrosPerSecond;
+        if (unit <= Unit::Day) {
+            boundary = floorTo(boundary, timeWidths[static_cast<int>(unit)]);
+        } else if (unit == Unit::Week) {
+            // The timestamp epoch was a Saturday, five days after Monday.
+            boundary = floorTo(boundary + 5 * MicrosPerDay, 7 * MicrosPerDay) - 5 * MicrosPerDay;
+        } else {
+            const auto days = floorTo(boundary, MicrosPerDay) / MicrosPerDay;
+            auto date = DISCONV(epoch / 86400 + days);
+            if (!date.year) throw DbError("22008", "timestamp out of range");
+            if (unit >= Unit::Year) date.month = 1;
+            if (unit == Unit::Quarter) date.month = (date.month - 1) / 3 * 3 + 1;
+            if (unit == Unit::Decade) date.year = date.year / 10 * 10;
+            if (unit == Unit::Century) date.year = (date.year - 1) / 100 * 100 + 1;
+            if (unit == Unit::Millennium) date.year = (date.year - 1) / 1000 * 1000 + 1;
+            if (!date.year) throw DbError("22008", "timestamp out of range");
+            date.day = 1;
+            boundary = date.convert() * MicrosPerDay - epoch * MicrosPerSecond;
         }
-        if (field == "milliseconds") {
-            fractionalMicros = fractionalMicros / 1000 * 1000;
-        } else if (field != "microseconds") {
-            fractionalMicros = 0;
-        }
-        char buf[40];
-        std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d", y, mo, d, h, mi, se);
-        // PG date_trunc over a date input promotes to timestamptz and
-        // renders with the zone suffix (+00); timestamp input stays plain.
-        std::string res = buf;
-        if (fractionalMicros != 0) {
-            std::string fraction = std::to_string(fractionalMicros);
-            fraction.insert(fraction.begin(), 6 - fraction.size(), '0');
-            while (!fraction.empty() && fraction.back() == '0')
-                fraction.pop_back();
-            res += "." + fraction;
-        }
-        if (dateInput || withTimeZone) res += "+00";
-        return ExprValue(resultType, res, false);
+        // Day and calendar boundaries can be on the other side of a DST
+        // transition. During an ambiguous hour, keep the input occurrence.
+        if (unit >= Unit::Day) offset = offsetAt(boundary, true);
+        auto value = formatTimestampMicros(boundary - offset * MicrosPerSecond, zoned);
+        if (value.empty()) throw DbError("22008", "timestamp out of range");
+        return ExprValue(type, std::move(value), false);
     };
+    volatility_["date_trunc"] = 's';
     // to_char(value, fmt): format a date/timestamp/time or number as text. The
     // input is treated as temporal when its declared type is date/time/timestamp
     // or its value looks like 'YYYY-MM-DD...' / 'HH:MM:SS'; otherwise numeric.

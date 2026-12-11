@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 查询视图时，客户端能认出列的来源
+
+客户端可以认出结果里的字段来自哪个视图。给字段换个显示名，也不会认错来源。
+
+[用法示例](../MANUAL.md#ordinary-view-column-origin) · [测试结果](../test-report.md#ordinary-view-column-origin-20261211) · [耗时对照](../performance-report-2026-10-30.md#ordinary-view-column-origin-cost-20261211)
+
 ## 2026-12-11 · 三角函数可以直接用角度
 
 不用先把角度换成弧度。用 `sind(30)` 得到 0.5，用 `cosd(90)` 得到 0。

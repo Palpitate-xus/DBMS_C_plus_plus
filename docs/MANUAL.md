@@ -2962,6 +2962,24 @@ GROUP BY p.category;
 
 实际计划中的 `integerDistinctSort` 显示是否使用 `external merge`（临时文件归并）。`integerDistinctSpoolRows` 统计交给这道排序处理的记录，可能包含重复值，并不是最终不同值的个数。其他类型、仍需保留输入顺序的汇总函数和其他执行路径不一定有同样的内存限制。[测试结果](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
 
+<a id="date-trunc"></a>
+
+### 按当地日期汇总日志
+
+假设 `occurred_at` 是 `timestamptz`，下面的查询按纽约的当地日期统计日志。
+
+```sql
+SET TIME ZONE 'America/New_York';
+
+SELECT date_trunc('day', occurred_at, 'America/New_York') AS day_start,
+       count(*) AS events
+FROM event_log
+GROUP BY day_start
+ORDER BY day_start;
+```
+
+用 `'hour'` 或 `'minute'` 可以统计每小时或每分钟的记录。带时区的输入省略第三个参数时，按当前连接设置的时区划分。输出也按当前连接的时区显示。`timestamp` 输入按原来的日期和时钟划分，返回 `timestamp`。[测试结果](test-report.md#date-trunc-20261211)
+
 <a id="date-bin"></a>
 
 ### 按固定时长汇总记录

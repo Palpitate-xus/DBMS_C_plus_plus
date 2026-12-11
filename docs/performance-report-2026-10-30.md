@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="date-trunc-cost-20261211"></a>
+
+## 2026-12-11 · 按分钟计算时间边界
+
+PostgreSQL 的 `date_trunc` 按选定的日历单位计算，DuckDB 同样提供类型化的 `date_trunc`，SQLite 可用 `start of day` 等日期修饰语表达部分场景。本库从微秒值直接计算分钟边界，按天及更大单位截断带时区的时间时，在边界处核对时区偏移。对同一个查询中的函数调用复用已选的参数类型。[PostgreSQL 日期时间函数](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-TRUNC) · [DuckDB 日期时间单位](https://duckdb.org/docs/current/sql/functions/datepart) · [SQLite 日期时间修饰语](https://www.sqlite.org/lang_datefunc.html#modifiers)
+
+测试表 `trunc_cost(id integer NOT NULL, ts timestamp NOT NULL)` 有 192 行。每行时间从 `2024-05-17 00:00:00` 起，加 `i%8` 分钟、`(13*i)%60` 秒和 `4059*i` 微秒，其中 `i` 是编号。用 `id=(53*k)%192` 的顺序每批写 32 行，再执行 `SELECT <表达式> AS v FROM trunc_cost ORDER BY id`。旧版 `3f7a7ee8` 的直接写法返回了 192 个空字符串，计时对照采用两版都能正确返回结果的 `CASE WHEN ts IS NULL THEN NULL::timestamp ELSE date_trunc('minute',ts) END`。
+
+两版用 GCC 13.3、C++17 和 `-O0` 构建。客户端与服务端固定在同一 CPU，先预热两轮，再轮换并反转顺序测九轮。每次核对完整结果、顺序、类型和查询结束标记。
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| `CASE` 写法 | 141.62 ms | 85.93 ms |
+| `date_trunc('minute', ts)` | — | 74.51 ms |
+| 只查询 `id` | 21.66 ms | 20.26 ms |
+
+新版直接写法较旧版 `CASE` 写法的中位耗时低约 47%。直接写法的九次测量为 66.20–103.16 ms，旧版 `CASE` 为 119.40–188.91 ms。该结果限于本机这组 192 行的排序查询。[测试结果](test-report.md#date-trunc-20261211)
+
 <a id="date-bin-cost-20261211"></a>
 ## 2026-12-11 · 按固定起点把记录划分到时间段
 

@@ -6876,7 +6876,8 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite 
             if (includeMasks && dbms::bitwise::aggregateOperator(call->funcName)) return true;
             if(plannedMathOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
                (dbms::isLogarithmScalarName(toLower(routine.name)) ||
-                dbms::isDegreeTrigScalarName(toLower(routine.name)) || toLower(routine.name)=="date_bin"))return true;
+                dbms::isDegreeTrigScalarName(toLower(routine.name)) || toLower(routine.name)=="date_bin" ||
+                toLower(routine.name)=="date_trunc"))return true;
             if(!plannedMathOnly && !masksOnly && !windowOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
                (routine.name=="abs" || (toLower(routine.name)=="starts_with" || toLower(routine.name)=="ascii" || toLower(routine.name)=="chr" || dbms::isNumericScaleScalarName(toLower(routine.name)) || toLower(routine.name)=="gcd" || toLower(routine.name)=="lcm" || toLower(routine.name)=="factorial") || routine.name=="array_position" || routine.name=="array_positions" || (!constantScalarOnly &&
                 (declaredScalars.count(routine.name) || toLower(routine.name)=="strpos" || isFixedFloat8ScalarName(routine.name) ||

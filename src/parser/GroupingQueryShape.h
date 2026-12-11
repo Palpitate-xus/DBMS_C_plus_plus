@@ -60,7 +60,7 @@ inline bool groupingHasRecordConstructor(const Expr* value) {
     });
 }
 
-inline bool groupingUsesDateBin(const Expr* value) {
+inline bool groupingUsesTemporalTruncation(const Expr* value) {
     return groupingExpressionContains(value, [](const Expr& expr) {
         const auto* call = dynamic_cast<const FunctionCallExpr*>(&expr);
         if (!call) return false;
@@ -69,10 +69,12 @@ inline bool groupingUsesDateBin(const Expr* value) {
         std::string_view name = call->funcName;
         if (const auto dot = name.rfind('.'); dot != std::string_view::npos)
             name.remove_prefix(dot + 1);
-        constexpr std::string_view dateBin = "date_bin";
-        return name == "\"date_bin\"" || (name.size() == dateBin.size() &&
-            std::equal(name.begin(), name.end(), dateBin.begin(),
-                [](unsigned char left, char right) { return std::tolower(left) == right; }));
+        if (name == "\"date_bin\"" || name == "\"date_trunc\"") return true;
+        const auto sameName = [&](std::string_view target) {
+            return std::equal(name.begin(), name.end(), target.begin(), target.end(),
+                [](unsigned char left, char right) { return std::tolower(left) == right; });
+        };
+        return sameName("date_bin") || sameName("date_trunc");
     });
 }
 
@@ -90,23 +92,23 @@ inline bool usesComposedGrouping(const Stmt* statement, bool derived) {
     if (select->groupingClause && (derived || !select->fromClause ||
             select->fromClause->type != FromItem::Type::Table ||
             !select->distinctOn.empty() ||
-            groupingUsesDateBin(select->having.get()) ||
+            groupingUsesTemporalTruncation(select->having.get()) ||
             std::any_of(select->groupByElems.begin(), select->groupByElems.end(), [](const auto& elem) {
                 return std::any_of(elem.exprs.begin(), elem.exprs.end(),
-                    [](const auto& key) { return groupingUsesDateBin(key.get()); });
+                    [](const auto& key) { return groupingUsesTemporalTruncation(key.get()); });
             }) ||
             std::any_of(select->groupBy.begin(), select->groupBy.end(),
-                [](const auto& key) { return groupingHasRecordConstructor(key.get()) || groupingUsesDateBin(key.get()); }) ||
+                [](const auto& key) { return groupingHasRecordConstructor(key.get()) || groupingUsesTemporalTruncation(key.get()); }) ||
             std::any_of(select->selectList.begin(), select->selectList.end(),
                 [](const auto& item) {
                     // A key alias or ordinal can refer to this projection.
                     return groupingProjectionHasWindow(item.expr.get()) || groupingHasRecordConstructor(item.expr.get()) ||
-                        groupingUsesDateBin(item.expr.get());
+                        groupingUsesTemporalTruncation(item.expr.get());
                 }) ||
             std::any_of(select->orderBy.begin(), select->orderBy.end(),
                 [](const auto& item) {
                     return groupingProjectionHasWindow(item.expr.get()) || groupingOrderHasRecordArray(item.expr.get()) ||
-                        groupingUsesDateBin(item.expr.get());
+                        groupingUsesTemporalTruncation(item.expr.get());
                 }))) return true;
     return hasGroupedFromChild(select->fromClause.get()) ||
         usesComposedGrouping(select->setOpLhs.get(), true) ||
