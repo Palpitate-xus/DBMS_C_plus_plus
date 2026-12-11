@@ -154,11 +154,16 @@ def main():
         # spill. The full grand total consumes exactly one value per input.
         check.query(wire, 'CREATE SEQUENCE sg_args', 'CREATE SEQUENCE')
         check.query(wire, 'CREATE SEQUENCE sg_filter', 'CREATE SEQUENCE')
+        if reference:
+            # PG 18.6's low-memory mixed plan on these wide keys can invoke
+            # nextval again for deferred groups. Use its sorted plan as the
+            # single-evaluation reference, while still forcing spill locally.
+            check.query(wire, 'SET enable_hashagg=off', 'SET')
         sequence_groups = 72  # Enough to spill without hundreds of extra durable sequence writes.
         items = sequence_groups * 2
         sequence_sql = ("SELECT GROUPING(l.k) AS g,"
                         "sum(nextval('sg_args')) FILTER (WHERE nextval('sg_filter')>0) AS s" +
-                        SOURCE + f'WHERE l.k<{sequence_groups} GROUP BY ROLLUP(l.k)')
+                        SOURCE + f"WHERE l.k<{sequence_groups} GROUP BY ROLLUP((l.k, repeat('k',1536)))")
         check.query(wire, 'SELECT s FROM (' + sequence_sql + ') totals WHERE g=1', 'SELECT 1',
                     [(items * (items+1) // 2,)], [('s',1700)])
         for seq in ('sg_args', 'sg_filter'):
@@ -167,6 +172,8 @@ def main():
             plan(sequence_sql, sequence_groups+1, True, ordered=False)
             for seq in ('sg_args','sg_filter'):
                 check.query(wire, f"SELECT currval('{seq}') AS n", 'SELECT 1', [(2*items,)], [('n',20)])
+        else:
+            check.query(wire, 'RESET enable_hashagg', 'RESET')
 
         # FD-dependent columns must retain their actual typed value across
         # partitions, including SQL NULL and the text 'NULL'.

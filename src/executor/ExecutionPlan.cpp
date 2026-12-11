@@ -26,6 +26,7 @@
 #include "executor/SortSpill.h"
 #include "executor/BoundedSortRuns.h"
 #include "executor/GroupedAggregationSpill.h"
+#include "executor/PreparedIntegerReduction.h"
 #include "executor/TypedSortSpill.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordArrayKeys.h"
@@ -1313,37 +1314,34 @@ static void incrementAggregateCount(int64_t& count) {
     ++count;
 }
 
-// Integer inputs have zero decimal scale. Flush a partial sum to Numeric
-// only when the next addition would overflow the native accumulator.
-static Numeric sumDistinctIntegers(const std::unordered_set<int64_t>& integers) {
-    Numeric total;
-    int64_t subtotal = 0;
-    for (int64_t input : integers) {
-        checkForQueryInterrupt();
-        int64_t next;
-        if (__builtin_add_overflow(subtotal, input, &next)) {
-            total += Numeric(subtotal);
-            subtotal = input;
-        } else {
-            subtotal = next;
-        }
-    }
-    return total + Numeric(subtotal);
-}
-
 class PreparedAggregateOp final : public Operator {
     OpPtr child_;
     std::shared_ptr<PreparedSelectState> state_;
     struct Entry { ExprValue value; std::vector<ExprValue> keys; };
+    using Kind = integer_reduction_detail::Kind;
     struct Accumulator {
-        enum Kind { Buffered, Count, IntegerSum, IntegerBits } kind = Buffered;
-        std::optional<int64_t> value;
-        std::optional<std::unordered_set<int64_t>> distinctIntegers;
+        integer_reduction_detail::State running;
+        std::unique_ptr<std::unordered_set<int64_t>> distinctIntegers;
+        size_t distinctBytes = 0;
+        bool externalDistinct = false;
         // Label views refer to the immutable catalog order owned by state_.
         std::optional<std::unordered_map<std::string_view, size_t>> enumRanks;
         std::optional<size_t> selectedRank;
         std::vector<Entry> inputs;
     };
+    struct IntegerRow { uint64_t set, group, slot; int64_t value; };
+    struct IntegerCodec {
+        size_t bytes(const IntegerRow&) const { return sizeof(IntegerRow); }
+        void write(sort_detail::Writer& writer, const IntegerRow& row) const { writer.scalar(row); }
+        IntegerRow read(sort_detail::Reader& reader) const { return reader.scalar<IntegerRow>(); }
+    };
+    struct IntegerLess {
+        bool operator()(const IntegerRow& a, const IntegerRow& b) const {
+            // Ties are identical records. The reducer below visits them once.
+            return std::tie(a.set,a.group,a.slot,a.value) < std::tie(b.set,b.group,b.slot,b.value);
+        }
+    };
+    using IntegerRuns = sort_detail::BoundedRuns<IntegerRow, IntegerCodec, IntegerLess>;
     using Accumulators = std::vector<Accumulator>;
     using Inputs = std::vector<std::pair<size_t, Entry>>;
     struct SpillHeader {
@@ -1361,6 +1359,13 @@ class PreparedAggregateOp final : public Operator {
     };
     std::vector<GroupSet> sets_;
     std::vector<size_t> setOrder_, demanded_;
+    std::vector<Kind> kinds_;
+    std::vector<bool> deduplicateIntegers_;
+    std::unique_ptr<IntegerRuns> integerRuns_;
+    size_t integerSortBudget_ = 0, distinctBytes_ = 0;
+    uint64_t integerSpoolRows_ = 0;
+    bool integerSpilled_ = false;
+    bool batchAdmissionClosed_ = false;
     std::vector<group_spill_detail::Batch> pending_;
     size_t groupBudget_ = 0, spillBuffer_ = 0, groupBytes_ = 0, peakGroupBytes_ = 0;
     uint64_t spillBytes_ = 0, spilledRows_ = 0, batches_ = 0;
@@ -1414,27 +1419,21 @@ class PreparedAggregateOp final : public Operator {
     ExprValue finish(Accumulators& accumulators, size_t index) {
         auto& accumulator = accumulators[index];
         const auto& aggregate = state_->aggregates[index];
-        if (accumulator.kind != Accumulator::Buffered) {
-            if (!accumulator.value) return ExprValue(aggregate.resultType, "", true);
-            return ExprValue(aggregate.resultType, std::to_string(*accumulator.value));
+        const auto kind = kinds_[index];
+        const auto& reduction = accumulator.running;
+        if (kind == Kind::Count) return ExprValue("bigint", std::to_string(reduction.count));
+        if (kind != Kind::Buffered) {
+            if (!reduction.count) return ExprValue(aggregate.resultType, "", true);
+            if (kind == Kind::All || kind == Kind::Any)
+                return ExprValue("boolean", reduction.value ? "t" : "f");
+            if (kind == Kind::Mean)
+                return ExprValue(aggregate.resultType, integer_reduction_detail::average(reduction));
+            return ExprValue(aggregate.resultType, integer_reduction_detail::exactSum(
+                reduction, aggregate.resultType == "bigint"));
         }
         if (accumulator.enumRanks) {
             if (!accumulator.selectedRank) return ExprValue(aggregate.resultType, "", true);
             return ExprValue(aggregate.resultType, aggregate.enumOrder->enumLabels.at(*accumulator.selectedRank));
-        }
-        // A validated integer set can only have sort keys that reuse its
-        // argument. Exact counts, sums and averages are independent of order.
-        if (accumulator.distinctIntegers) {
-            const auto& keys = *accumulator.distinctIntegers;
-            if (keys.size() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
-                throw DbError("22003", "aggregate count out of range");
-            if (aggregate.name == "count") return ExprValue("bigint", std::to_string(keys.size()));
-            if (aggregate.name == "sum" || aggregate.name == "avg") {
-                if (keys.empty()) return ExprValue(aggregate.resultType, "", true);
-                Numeric total = sumDistinctIntegers(keys);
-                if (aggregate.name == "avg") total /= Numeric(static_cast<int64_t>(keys.size()));
-                return ExprValue(aggregate.resultType, total.toString());
-            }
         }
         auto& inputs = accumulator.inputs;
         if (!aggregate.call->aggregateOrderKeys.empty()) {
@@ -1458,7 +1457,7 @@ class PreparedAggregateOp final : public Operator {
         std::vector<ExprValue> distinct;
         for (const auto& input : inputs) {
             if (input.value.isNull) continue;
-            if (aggregate.call->distinct && !accumulator.distinctIntegers && !aggregate.enumOrder) {
+            if (aggregate.call->distinct && !aggregate.enumOrder) {
                 if (std::any_of(distinct.begin(), distinct.end(), [&](const auto& previous) {
                         return binary("=", previous, input.value).asBool(); })) continue;
                 distinct.push_back(input.value);
@@ -1491,45 +1490,45 @@ class PreparedAggregateOp final : public Operator {
                 aggregate.resultType == "interval" ? "double precision" : aggregate.resultType));
         return value;
     }
+    Kind chooseReduction(const PreparedSelectState::Aggregate& aggregate) const {
+        if (aggregate.enumOrder) return Kind::Buffered;
+        const bool integer = isSignedIntegerOrderType(aggregate.argumentType);
+        // Preserve the old ordering operator for other types. Even for an
+        // order-independent reduction, invalid or volatile ORDER expressions
+        // must not silently disappear. Integer comparison is already bound.
+        for (size_t i = 0; i < aggregate.keyOwners.size(); ++i) {
+            const auto& key = aggregate.call->aggregateOrderKeys[i];
+            if (aggregate.keyOwners[i] == PreparedSelectState::noTarget - 1 && integer) continue;
+            const auto type = ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(
+                key.expr.get(), {}, state_->dbname, state_->engine));
+            if (!isSignedIntegerOrderType(type)) return Kind::Buffered;
+        }
+        if (aggregate.name == "count" && (!aggregate.call->distinct || integer)) return Kind::Count;
+        if (integer) {
+            if (aggregate.name == "sum") return Kind::Sum;
+            if (aggregate.name == "avg") return Kind::Mean;
+            if (aggregate.name == "min") return Kind::Minimum;
+            if (aggregate.name == "max") return Kind::Maximum;
+            if (bitwise::aggregateOperator(aggregate.name)) return Kind::Bits;
+        }
+        if (aggregate.argumentType == "boolean") {
+            if (aggregate.name == "bool_and" || aggregate.name == "every") return Kind::All;
+            if (aggregate.name == "bool_or") return Kind::Any;
+        }
+        return Kind::Buffered;
+    }
+
     Accumulators newAccumulators() const {
         Accumulators accumulators(state_->aggregates.size());
-        for (size_t i = 0; i < state_->aggregates.size(); ++i) {
+        for (const auto i : demanded_) {
             const auto& aggregate = state_->aggregates[i];
-            auto& accumulator = accumulators[i];
             const bool sortsOnlyArgument = std::all_of(aggregate.keyOwners.begin(), aggregate.keyOwners.end(),
                 [](size_t owner) { return owner == PreparedSelectState::noTarget - 1; });
-            if (aggregate.enumOrder && sortsOnlyArgument) {
-                const auto& labels = aggregate.enumOrder->enumLabels;
-                auto& ranks = accumulator.enumRanks.emplace();
-                ranks.reserve(labels.size());
-                for (size_t rank = 0; rank < labels.size(); ++rank) ranks.emplace(labels[rank], rank);
-                continue;
-            }
-            // AND and OR are idempotent. XOR only needs a set for DISTINCT.
-            // An ORDER key that reuses the signed integer argument has no
-            // extra expression to evaluate, and ordering cannot affect these reductions.
-            if (sortsOnlyArgument && bitwise::aggregateOperator(aggregate.name) &&
-                bitwise::width(aggregate.resultType)) {
-                accumulator.kind = Accumulator::IntegerBits;
-                if (aggregate.call->distinct && aggregate.name == "bit_xor")
-                    accumulator.distinctIntegers.emplace();
-                continue;
-            }
-            if (aggregate.call->distinct) {
-                // Removing a duplicate before sorting is safe when all sort
-                // keys reuse the argument: those two entries are also peers.
-                if (sortsOnlyArgument && isSignedIntegerOrderType(aggregate.argumentType))
-                    accumulator.distinctIntegers.emplace();
-                continue;
-            }
-            if (!aggregate.call->aggregateOrderKeys.empty()) continue;
-            if (aggregate.name == "count") {
-                accumulator.kind = Accumulator::Count;
-                accumulator.value = 0;
-            } else if (aggregate.name == "sum" && aggregate.resultType == "bigint" &&
-                       (aggregate.argumentType == "integer" || aggregate.argumentType == "smallint")) {
-                accumulator.kind = Accumulator::IntegerSum;
-            }
+            if (!aggregate.enumOrder || !sortsOnlyArgument) continue;
+            const auto& labels = aggregate.enumOrder->enumLabels;
+            auto& ranks = accumulators[i].enumRanks.emplace();
+            ranks.reserve(labels.size());
+            for (size_t rank = 0; rank < labels.size(); ++rank) ranks.emplace(labels[rank], rank);
         }
         return accumulators;
     }
@@ -1546,19 +1545,157 @@ class PreparedAggregateOp final : public Operator {
             state_->evaluate(aggregate.call->args.front().get(), row);
         for (size_t key = 0; key < aggregate.call->aggregateOrderKeys.size(); ++key) {
             const auto owner = aggregate.keyOwners.at(key);
-            if (owner == PreparedSelectState::noTarget - 1)
+            if (kinds_[i] != Kind::Buffered) {
+                if (owner == PreparedSelectState::noTarget)
+                    (void)state_->evaluate(aggregate.call->aggregateOrderKeys[key].expr.get(), row);
+            } else if (owner == PreparedSelectState::noTarget - 1) {
                 input.keys.push_back(input.value);
-            else if (owner != PreparedSelectState::noTarget)
+            } else if (owner != PreparedSelectState::noTarget) {
                 input.keys.push_back(input.keys.at(owner));
-            else input.keys.push_back(state_->evaluate(aggregate.call->aggregateOrderKeys[key].expr.get(), row));
+            } else input.keys.push_back(state_->evaluate(aggregate.call->aggregateOrderKeys[key].expr.get(), row));
         }
         return input;
     }
 
-    void addInput(size_t i, Accumulator& accumulator, Entry input, bool grouped = false) {
+    int64_t exactInteger(const ExprValue& value, const std::string& type) const {
+        // Physical and analyzed integer values normally arrive in this
+        // canonical form. Accept an explicitly signed spelling too.
+        if (value.typeName == type) if (const auto direct = integerSortKey(value)) return *direct;
+        const auto normalized = cast(value, type);
+        auto spelling = std::string_view(normalized.value);
+        while (!spelling.empty() && std::isspace(static_cast<unsigned char>(spelling.front()))) spelling.remove_prefix(1);
+        while (!spelling.empty() && std::isspace(static_cast<unsigned char>(spelling.back()))) spelling.remove_suffix(1);
+        if (!spelling.empty() && spelling.front() == '+') {
+            spelling.remove_prefix(1);
+            if (!spelling.empty() && spelling.front() == '-')
+                throw DbError("22P02", "invalid integer aggregate input");
+        }
+        if (spelling.empty()) throw DbError("22P02", "invalid integer aggregate input");
+        int64_t result = 0;
+        const auto end = spelling.data() + spelling.size();
+        const auto converted = std::from_chars(spelling.data(), end, result);
+        if (converted.ptr != end || converted.ec == std::errc::invalid_argument)
+            throw DbError("22P02", "invalid integer aggregate input");
+        if (converted.ec == std::errc::result_out_of_range ||
+            (type == "smallint" && (result < INT16_MIN || result > INT16_MAX)) ||
+            (type == "integer" && (result < INT32_MIN || result > INT32_MAX)))
+            throw DbError("22003", "integer aggregate input out of range");
+        return result;
+    }
+
+    void reduceFixed(size_t i, Accumulator& accumulator, int64_t value) const {
+        auto& running = accumulator.running;
+        switch (kinds_[i]) {
+        case Kind::Count:
+            running.increment();
+            return;
+        case Kind::Sum:
+        case Kind::Mean:
+            running.increment();
+            running.value += value;
+            return;
+        case Kind::Minimum:
+            if (!running.count || value < running.value) running.value = value;
+            break;
+        case Kind::Maximum:
+            if (!running.count || value > running.value) running.value = value;
+            break;
+        case Kind::Bits: {
+            const auto& aggregate = state_->aggregates[i];
+            running.value = running.count ? bitwise::apply(bitwise::aggregateOperator(aggregate.name),
+                static_cast<int64_t>(running.value), value, bitwise::width(aggregate.resultType)) : value;
+            break;
+        }
+        case Kind::All: running.value = (!running.count || running.value) && value; break;
+        case Kind::Any: running.value = (running.count && running.value) || value; break;
+        case Kind::Buffered: throw DbError("XX000", "integer reduction lost its bound aggregate");
+        }
+        running.count = 1;
+    }
+
+    void spoolInteger(size_t set, size_t group, size_t i, int64_t value) {
+        if (!integerRuns_) integerRuns_ = std::make_unique<IntegerRuns>(integerSortBudget_,
+            IntegerCodec{}, IntegerLess{}, std::nullopt,
+            [](auto& rows, const auto& less) { interruptibleStableSort(rows.begin(), rows.end(), less); });
+        integerRuns_->add(IntegerRow{set, group, i, value});
+        if (integerSpoolRows_ == UINT64_MAX) throw DbError("54000", "too many integer distinct inputs");
+        ++integerSpoolRows_;
+    }
+
+    void addDistinctInteger(size_t i, Accumulator& accumulator, int64_t value,
+                            size_t set, size_t group, bool grouped) {
+        if (accumulator.externalDistinct) { spoolInteger(set, group, i, value); return; }
+        if (distinctBytes_ >= integerSortBudget_ || (grouped && groupBytes_ >= groupBudget_)) {
+            // Migrate only actual first occurrences. One shared sorter for
+            // this batch avoids a file/buffer pair per independent group.
+            if (accumulator.distinctIntegers) {
+                if (accumulator.distinctIntegers->count(value)) return;
+                for (const auto existing : *accumulator.distinctIntegers)
+                    spoolInteger(set, group, i, existing);
+                accumulator.distinctIntegers.reset();
+                distinctBytes_ -= accumulator.distinctBytes;
+                if (grouped) groupBytes_ -= accumulator.distinctBytes;
+                accumulator.distinctBytes = 0;
+            }
+            accumulator.externalDistinct = true;
+            accumulator.running = {};
+            spoolInteger(set, group, i, value);
+            return;
+        }
+        size_t owned = 0;
+        if (!accumulator.distinctIntegers) {
+            accumulator.distinctIntegers = std::make_unique<std::unordered_set<int64_t>>();
+            owned = sizeof(std::unordered_set<int64_t>);
+        }
+        auto& seen = *accumulator.distinctIntegers;
+        const auto buckets = seen.bucket_count();
+        if (!seen.insert(value).second) return;
+        owned += sizeof(int64_t) + 2 * sizeof(void*) + (seen.bucket_count() - buckets) * sizeof(void*);
+        accumulator.distinctBytes += owned;
+        distinctBytes_ += owned;
+        if (grouped) chargeGroup(owned);
+        reduceFixed(i, accumulator, value);
+    }
+
+    void finishIntegerDistinct() {
+        if (!integerRuns_) return;
+        integerRuns_->finish();
+        integerSpilled_ = integerSpilled_ || integerRuns_->spilled();
+        std::optional<IntegerRow> previous;
+        IntegerRow row;
+        while (integerRuns_->next(row)) {
+            if (previous) {
+                if (IntegerLess{}(row, *previous)) typed_sort_detail::invalid("integer distinct order");
+                if (!IntegerLess{}(*previous, row)) continue;
+            }
+            if (row.slot >= kinds_.size() || !deduplicateIntegers_[row.slot])
+                typed_sort_detail::invalid("integer distinct aggregate");
+            Accumulator* target;
+            if (sets_.empty()) {
+                if (row.set || row.group) typed_sort_detail::invalid("integer distinct global group");
+                target = &accumulators_[row.slot];
+            } else {
+                if (row.set >= sets_.size() || row.group >= sets_[row.set].groups.size())
+                    typed_sort_detail::invalid("integer distinct group");
+                target = &sets_[row.set].groups[row.group].accumulators[row.slot];
+            }
+            if (!target->externalDistinct) typed_sort_detail::invalid("integer distinct owner");
+            reduceFixed(row.slot, *target, row.value);
+            previous = row;
+        }
+        integerRuns_.reset();
+    }
+
+    void addInput(size_t i, Accumulator& accumulator, Entry input,
+                  size_t set, size_t group, bool grouped) {
         const auto& aggregate = state_->aggregates[i];
+        const auto kind = kinds_[i];
+        if (kind == Kind::Buffered && !accumulator.enumRanks) {
+            retainInput(accumulator, std::move(input), grouped);
+            return;
+        }
+        if (input.value.isNull) return;
         if (accumulator.enumRanks) {
-            if (input.value.isNull) return;
             const auto found = accumulator.enumRanks->find(input.value.value);
             if (found == accumulator.enumRanks->end())
                 throw DbError("22P02", "invalid input value for enum " + aggregate.resultType + ": " + input.value.value);
@@ -1567,51 +1704,11 @@ class PreparedAggregateOp final : public Operator {
                 selected = found->second;
             return;
         }
-        if (accumulator.distinctIntegers) {
-            if (input.value.isNull) return;
-            const auto integer = input.value.typeName == aggregate.argumentType
-                ? integerSortKey(input.value) : std::nullopt;
-            if (integer) {
-                auto& distinct = *accumulator.distinctIntegers;
-                const auto buckets = distinct.bucket_count();
-                if (!distinct.insert(*integer).second) return;
-                if (grouped) chargeGroup(typed_sort_detail::addBytes(sizeof(int64_t) + 2 * sizeof(void*),
-                    typed_sort_detail::multiplyBytes(distinct.bucket_count() - buckets, sizeof(void*))));
-            } else {
-                // The retained first occurrences can be passed to SQL
-                // equality if a later runtime value needs coercion.
-                accumulator.distinctIntegers.reset();
-            }
-        }
-        if (accumulator.kind == Accumulator::Count) {
-            if (!input.value.isNull) incrementAggregateCount(*accumulator.value);
-            return;
-        }
-        if (accumulator.kind == Accumulator::IntegerBits) {
-            if (input.value.isNull) return;
-            const auto integer = integerSortKey(input.value);
-            if (!integer) throw DbError("22P02", "invalid integer bitwise aggregate input");
-            auto& bits = accumulator.value;
-            bits = bits ? bitwise::apply(bitwise::aggregateOperator(aggregate.name), *bits,
-                                         *integer, bitwise::width(aggregate.resultType)) : *integer;
-            return;
-        }
-        if (accumulator.kind == Accumulator::IntegerSum) {
-            if (input.value.isNull) return;
-            const auto integer = input.value.typeName == aggregate.argumentType
-                ? integerSortKey(input.value) : std::nullopt;
-            int64_t sum;
-            if (integer && !__builtin_add_overflow(accumulator.value.value_or(0), *integer, &sum)) {
-                accumulator.value = sum;
-                return;
-            }
-            // Let the ordinary cast/add path handle unusual representations and overflow
-            // at finalization, in the same order as the other buffered aggregates.
-            if (accumulator.value)
-                retainInput(accumulator, {ExprValue("bigint", std::to_string(*accumulator.value)), {}}, grouped);
-            accumulator.kind = Accumulator::Buffered;
-        }
-        retainInput(accumulator, std::move(input), grouped);
+        const auto value = kind == Kind::All || kind == Kind::Any ? int64_t(input.value.asBool()) :
+            kind == Kind::Count && !deduplicateIntegers_[i] ? int64_t{0} :
+            exactInteger(input.value, aggregate.argumentType);
+        if (deduplicateIntegers_[i]) addDistinctInteger(i, accumulator, value, set, group, grouped);
+        else reduceFixed(i, accumulator, value);
     }
 
     // Canonical keys identify the usual case without per-key comparison.
@@ -1682,7 +1779,10 @@ class PreparedAggregateOp final : public Operator {
                     std::optional<uint64_t> route = std::nullopt) {
         auto& set = sets_[setId];
         auto* group = findGroup(set, hash, cell);
-        if (!group && groupBytes_ >= groupBudget_) {
+        if (!group && (batchAdmissionClosed_ || groupBytes_ >= groupBudget_)) {
+            // After any group has been deferred, freeing a resident DISTINCT
+            // set cannot reopen admission and split a deferred group in two.
+            batchAdmissionClosed_ = true;
             const auto partition = route ? *route : distribution(setId, hash);
             overflow.append(partition, [&](sort_detail::Writer& writer) {
                 writer.scalar(SpillHeader{setId, partition, hash.size(), inputs.size()});
@@ -1701,13 +1801,20 @@ class PreparedAggregateOp final : public Operator {
         // Keep updating a resident group, even when one of its own
         // variable-size aggregate states grows past the budget.
         if (!group) group = &createGroup(set, std::move(hash), cell, dependent());
+        const size_t groupId = group - set.groups.data();
         for (const auto& [index, entry] : inputs)
-            addInput(index, group->accumulators[index], entry, true);
+            addInput(index, group->accumulators[index], entry, setId, groupId, true);
     }
 
     void finishBatch(group_spill_detail::Partitions& overflow) {
         overflow.finish(pending_, spillBytes_, spilledRows_);
-        for (auto& set : sets_) decltype(set.lookup){}.swap(set.lookup);
+        finishIntegerDistinct();
+        distinctBytes_ = 0;
+        for (auto& set : sets_) {
+            decltype(set.lookup){}.swap(set.lookup);
+            for (auto& group : set.groups)
+                for (auto& aggregate : group.accumulators) aggregate.distinctIntegers.reset();
+        }
         ++batches_;
     }
 
@@ -1775,6 +1882,7 @@ class PreparedAggregateOp final : public Operator {
     void loadSpilledBatch() {
         for (auto& set : sets_) std::vector<Group>().swap(set.groups);
         groupBytes_ = nextSet_ = nextGroup_ = 0;
+        batchAdmissionClosed_ = false;
         auto batch = std::move(pending_.back());
         pending_.pop_back();
         group_spill_detail::Partitions overflow(batch.nextBit, spillBuffer_);
@@ -1804,7 +1912,7 @@ class PreparedAggregateOp final : public Operator {
                     typed_sort_detail::invalid("group spill aggregate index");
                 auto value = typed_sort_detail::readValue(reader);
                 auto& entry = inputs.emplace_back(index, Entry{std::move(value), {}}).second;
-                readValues(state_->aggregates[index].keyOwners.size(), entry.keys);
+                readValues(kinds_[index] == Kind::Buffered ? state_->aggregates[index].keyOwners.size() : 0, entry.keys);
             }
             accumulate(h.set, std::move(hash), [&](size_t i) -> const ExprValue& { return keys[i]; },
                 [&]() -> const auto& { return dependent; }, inputs, overflow, h.hash);
@@ -1863,6 +1971,20 @@ public:
         spillBytes_ = spilledRows_ = batches_ = 0;
         const size_t budget = sortWorkMemBytes();
         groupBudget_ = budget - budget / 4;
+        integerSortBudget_ = std::max<size_t>(1, budget / 4);
+        integerRuns_.reset();
+        distinctBytes_ = integerSpoolRows_ = 0;
+        integerSpilled_ = false;
+        batchAdmissionClosed_ = false;
+        kinds_.clear();
+        deduplicateIntegers_.clear();
+        for (const auto& aggregate : state_->aggregates) {
+            const auto kind = chooseReduction(aggregate);
+            kinds_.push_back(kind);
+            deduplicateIntegers_.push_back(aggregate.call->distinct &&
+                (kind == Kind::Count || kind == Kind::Sum || kind == Kind::Mean ||
+                 (kind == Kind::Bits && aggregate.name == "bit_xor")));
+        }
         spillBuffer_ = std::clamp(budget / 128, size_t{64}, size_t{65536});
         for (size_t i = 0; i < state_->aggregates.size(); ++i)
             if (state_->select().existsTargetPrunable ||
@@ -1908,9 +2030,10 @@ public:
             checkForQueryInterrupt();
             const auto row = state_->context(*child_, raw);
             for (const auto i : demanded_) if (auto input = evaluateInput(i, row))
-                addInput(i, accumulators_[i], std::move(*input));
+                addInput(i, accumulators_[i], std::move(*input), 0, 0, false);
         }
         if (child_->hasError()) return propagateChildError(child_.get(), "prepared aggregate input failed");
+        finishIntegerDistinct();
         result_ = state_->execution->context(state_->outerRow);
         for (size_t i = 0; i < state_->aggregates.size(); ++i) {
             const auto& column = state_->aggregates[i].column;
@@ -1920,6 +2043,7 @@ public:
         display.clear(); instrument.emitted = true; return true;
     }
     void close() override {
+        integerRuns_.reset();
         accumulators_.clear(); sets_.clear(); setOrder_.clear(); demanded_.clear(); pending_.clear();
         nextSet_ = nextGroup_ = 0; loaded_ = emitted_ = false;
         if (opened_) { opened_ = false; child_->close(); }
@@ -1934,8 +2058,13 @@ public:
         return state_->groupSets.empty() ? "Aggregate" : "TypedGroupAggregate";
     }
     std::map<std::string, std::string> preparedPlanAttributes() const override {
-        if (state_->groupSets.empty()) return {};
-        std::map<std::string, std::string> result{{"groupingSets", std::to_string(state_->groupSets.size())}};
+        std::map<std::string, std::string> result;
+        if (!state_->groupSets.empty())
+            result.emplace("groupingSets", std::to_string(state_->groupSets.size()));
+        if (integerSpoolRows_) {
+            result.emplace("integerDistinctSort", integerSpilled_ ? "external merge" : "memory");
+            result.emplace("integerDistinctSpoolRows", std::to_string(integerSpoolRows_));
+        }
         if (batches_) {
             result.emplace("groupMethod", spillBytes_ ? "hash batches" : "hash memory");
             result.emplace("groupBatches", std::to_string(batches_));

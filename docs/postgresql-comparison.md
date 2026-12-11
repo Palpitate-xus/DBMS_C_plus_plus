@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 不保存每一行也能统计整数
+
+PostgreSQL 18.6 的 `AVG(bigint)` 累计整数总和和计数，并在最后计算平均值。它的普通聚合可以把需要去重的输入交给排序器。SQLite 的 `avg()` 返回浮点结果，不能直接用来对照 PostgreSQL 的十进制输出。DuckDB 也把统计实现分成更新状态和产出结果，在支持时再合并各份状态。[PostgreSQL 整数平均值](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c) · [PostgreSQL 去重聚合](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 汇总函数](https://www.sqlite.org/lang_aggfunc.html) · [DuckDB 汇总状态](https://github.com/duckdb/duckdb/blob/main/extension/core_functions/aggregate/README.md)
+
+本库用精确的整数累计值完成受支持的分组统计。整数去重先用小集合，放不下时，同一批的各组和各项统计共享一套外部排序。不改变查询返回类型，不等同于 PostgreSQL 的通用类型与排序支持，也未引入并行合并。[验证](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
+
 ## 2026-12-11 · 内存放不下的分组分批计算
 
 PostgreSQL 18.6 在哈希聚合达到预算后，继续更新已在内存中的组，把新组的行按哈希分批写入磁带。DuckDB 通过缓冲区统一管理可写盘的聚合分区，SQLite 的一些分组使用临时 B 树。本库在已支持的组合查询上采用前一种思路，把已经求值的输入分批写到临时文件，并给分组后的排序用现有分批归并。哈希无法分开时，每轮至少完整算出一个组。不会在回读时再次调用可能改变状态的函数。[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [DuckDB](https://duckdb.org/2024/03/29/external-aggregation) · [SQLite](https://www.sqlite.org/eqp.html#temporary_sorting_b_trees) · [验证](test-report.md#composed-group-spill-20261211) · [性能报告](performance-report-2026-10-30.md#composed-group-spill-cost-20261211)

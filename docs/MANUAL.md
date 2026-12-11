@@ -2937,7 +2937,15 @@ FROM orders AS o JOIN products AS p ON p.id = o.product_id
 GROUP BY p.category;
 ```
 
-实际执行计划里的 `groupMethod` 会显示 `hash memory`（在内存中算完）或 `hash batches`（写临时文件后分批算）。`groupSpillBytes` 是本次累计写入量，`groupPeakBytes` 是分组节点估算的峰值，不是服务器进程总内存。分批管的是同时存多少组，单组中需要保留大量待去重或待排序的值时仍可能超过预算。[测试结果](test-report.md#composed-group-spill-20261211)
+实际执行计划里的 `groupMethod` 会显示 `hash memory`（组没分批）或 `hash batches`（写临时文件后分批算）。`groupSpillBytes` 是分批累计写入量，`groupPeakBytes` 是分组节点估算的峰值，不是服务器进程总内存。[测试结果](test-report.md#composed-group-spill-20261211)
+
+<a id="joined-group-integer-reductions"></a>
+
+### 整数总和与平均值可以边读边算
+
+在这条分组路径中，整数列的 `SUM` 和 `AVG` 不用保存每条记录的数值，仅更新总和和计数。空值不参加统计。像 `SUM(DISTINCT o.quantity)` 这样先去重再统计的整数查询，当不同的值在内存中放不下时，可以分批排序再去重，无须让分组本身也分批。
+
+实际计划中的 `integerDistinctSort` 显示是否使用 `external merge`（临时文件归并）。`integerDistinctSpoolRows` 统计交给这道排序处理的记录，可能包含重复值，并不是最终不同值的个数。其他类型、仍需保留输入顺序的汇总函数和其他执行路径不一定有同样的内存限制。[测试结果](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
 
 <a id="distinct-grouping-sets"></a>
 

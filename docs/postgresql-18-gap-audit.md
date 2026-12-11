@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 分组后的整数累计和去重减少内存使用
+
+已接入的连接和派生查询能边读边算整数总和与平均值。受支持的整数统计需要去重时，可在一个组内分批排序。空集合返回值、整数边界和过滤条件与 PostgreSQL 18.6 对照。`QRY-07` 仍为部分实现，其他类型的排序去重、保留全部聚合输入的函数和通用并行聚合不在本次范围。[验证](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
+
 ## 2026-12-11 · 组合分组可以分批写盘
 
 连接及派生查询上的类型化分组根据 `work_mem` 让新的组分批写入临时文件。无论哈希能否把键分开，都能保留按实际 SQL 键分组的结果。还不等同于 PostgreSQL 的通用分组计划、临时磁带额度管理和所有类型、累计值的内存约束。`QRY-07` 仍为部分实现。[验证](test-report.md#composed-group-spill-20261211) · [性能报告](performance-report-2026-10-30.md#composed-group-spill-cost-20261211)

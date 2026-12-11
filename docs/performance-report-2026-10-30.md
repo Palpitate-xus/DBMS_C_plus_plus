@@ -4,6 +4,41 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="prepared-integer-reductions-cost-20261211"></a>
+## 2026-12-11 · 连接后算整数总和、平均值与去重
+
+建 `bench_int_l(n bigint, ref int)` 与 `bench_int_r(id int PRIMARY KEY)`。右表只有 `(1)`，左表分别放 1,024 或 4,096 行。设总行数为 N，第 i 行写入 `(i % (N / 2) - N / 4, 1)`，i 从 0 开始。不同值各出现两次。以普通协议运行下面的查询，只计执行和接收结果的时间，不计准备数据。在每种组合中核对总和分别为 `-N / 2` 和 `-N / 4`，平均值均为 `-0.5000`，去重计数为 `N / 2`。
+
+```sql
+SET work_mem = '64kB';
+
+SELECT sum(l.n), round(avg(l.n), 4)
+FROM bench_int_l l JOIN bench_int_r r ON l.ref = r.id
+GROUP BY ();
+
+SELECT sum(DISTINCT l.n), round(avg(DISTINCT l.n), 4), count(DISTINCT l.n)
+FROM bench_int_l l JOIN bench_int_r r ON l.ref = r.id
+GROUP BY ();
+```
+
+用 `EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF)` 单独读取 `TypedGroupAggregate` 节点的 `groupPeakBytes`。两个版本都只需要一批组。新版在去重测试中用外部归并，排序器分别收到 3,072 和 12,288 条带统计项编号的记录。下表只计分组节点估算的峰值，不计连接、排序器缓冲或整个进程的内存。
+
+| 输入行数 | 普通统计旧版 | 普通统计新版 | 去重统计旧版 | 去重统计新版 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 528.63 KiB | 0.57 KiB | 445.48 KiB | 16.74 KiB |
+| 4,096 | 2,112.63 KiB | 0.57 KiB | 1,784.04 KiB | 16.74 KiB |
+
+与 `ddc469ed` 对照。两个版本都用 GCC 13.3、C++17 和 `-O0`，本地客户端和服务器固定在同一逻辑 CPU。每轮每种查询和版本先暖两次，再交错测六次，表中是各自的中位数。
+
+| 输入行数 | 轮次 | 普通统计旧版 | 普通统计新版 | 去重统计旧版 | 去重统计新版 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 1 | 830.0 ms | 240.0 ms | 265.7 ms | 291.9 ms |
+| 1,024 | 2 | 819.3 ms | 259.2 ms | 265.3 ms | 299.9 ms |
+| 4,096 | 1 | 2,944.3 ms | 816.6 ms | 861.5 ms | 1,046.5 ms |
+| 4,096 | 2 | 2,942.5 ms | 804.6 ms | 784.8 ms | 1,035.6 ms |
+
+两个规模上，普通统计分别少花约 68%–71% 和 72%–73% 的时间。去重统计把可见的分组状态压到约 17 KiB，但此设置下写盘使它慢约 10%–32%。这是单组、小内存和 `-O0` 构建的对照，不代表发布构建、其他查询或与 PostgreSQL 的速度差距。[正确性与恢复测试](test-report.md#prepared-integer-reductions-20261211)
+
 <a id="composed-group-spill-cost-20261211"></a>
 ## 2026-12-11 · 分组太多时分批计算
 
