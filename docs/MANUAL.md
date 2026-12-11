@@ -4146,6 +4146,19 @@ SELECT id FROM weighed_orders ORDER BY items, id;
 
 第一条查询返回 `1, 2`，第二条返回 `1, 2, 4, 3`。数据库依次比较清单里的记录和每条记录的字段，内容相同时还会区分清单的大小、维数和下标。受测查询及 `UPDATE`、`DELETE` 条件使用实际字段比较，不把已有索引里的文本键当成结果。查询仍不能用相关索引直接得到清单的排列顺序。[测试范围](test-report.md#stored-record-array-comparison-20261211)
 
+<a id="order-inline-record-arrays"></a>
+### 按查询里临时拼出的清单排序
+
+不必先创建一种包裹类型。下例把重量和编号放进一条记录，再把记录放进数组作为排序键。
+
+```sql
+SELECT id
+FROM (VALUES (1, 10), (2, 2), (3, NULL)) AS parcels(id, weight)
+ORDER BY ARRAY[ROW(weight, id)];
+```
+
+结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
+
 <a id="unique-record-arrays"></a>
 ### 不允许重复的包裹清单
 

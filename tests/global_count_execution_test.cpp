@@ -82,7 +82,13 @@ struct Data {
         }
     }
 };
-QueryRowDescriptor descriptor() {return {{"id","integer"},{"k","bigint"},{"payload","text"},{"rec","record",false,0,2249},{"o","regtype",false,0,2206},{"arr","regtype[]",false,0,2211}};}
+QueryRowDescriptor descriptor() {
+    QueryRowDescriptor fields = {{"id","integer"},{"k","bigint"},{"payload","text",false,0,25},
+        {"rec","record",false,0,2249},{"o","regtype",false,0,2206},{"arr","regtype[]",false,0,2211}};
+    fields[2].collation=std::make_shared<const CollationDerivation>(
+        CollationDerivation{CollationDerivation::Strength::Implicit,{"pg_catalog.C","c",false}});
+    return fields;
+}
 // This is a genuine logical source; descriptor provenance is empty. The
 // planner supplies its real carrier and owns all projection/append nodes.
 class Source final:public Operator {
@@ -111,7 +117,7 @@ Synthetic synthetic(const std::string& database,const std::string& tail,const st
         auto source=std::make_unique<Source>(data,index,provider);
         return QueryPlanner::buildPreparedSelectPlan(&g_engine,database,query,select,schema,std::move(source),{},{},{},false,false,std::move(provider),body);
     };
-    auto plan=QueryPlanner::buildPreparedUnionAllPlan(&g_engine,database,query,static_cast<SelectStmt*>(query->ast.get()),branch,{},{},false,false);
+    auto plan=QueryPlanner::buildPreparedSetPlan(&g_engine,database,query,static_cast<SelectStmt*>(query->ast.get()),branch,{},{},false,false);
     return {data,query,QueryPlanner::makePreparedCursor(std::move(plan),query->output)};
 }
 Rows wanted(const Data& data,size_t offset=0,std::optional<size_t> cap={}) {

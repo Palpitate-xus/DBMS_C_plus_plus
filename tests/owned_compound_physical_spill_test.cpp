@@ -204,12 +204,13 @@ Fixture prepare(const std::string& db,const std::string& text) {
     }
     bool source=false;
     for(const auto& range:f.query->sourceRanges)if(range.owner==f.query->ast.get() && range.relationName==table) {
-        if(source)throw DbError("XX000","ambiguous actual source range");source=true;f.sourceOrdinal=range.ordinal;
+        if(source)throw DbError("XX000","ambiguous actual source range");
+        source=true;f.sourceOrdinal=range.ordinal;
         if(range.columns.size()!=3)
             throw DbError("XX000","actual physical source width missing");
-        // Keep the source's raw legacy attribute identity. For this genuine
-        // INTEGER[] table the catalog stores the element atttypid plus
-        // attndims, while typed output metadata resolves the actual array.
+        // This is a newly created SQL table, so its persisted attribute
+        // identifies the array itself. Old scalar-plus-rank catalog upgrades
+        // are exercised separately in physical_array_catalog_upgrade_test.
         const auto snapshot=g_engine.catalogService().metadataSnapshot(db);
         const auto ns=std::find_if(snapshot.namespaces.begin(),snapshot.namespaces.end(),
             [&](const auto& value){return value.nspname==range.relationSchema;});
@@ -220,16 +221,17 @@ Fixture prepare(const std::string& db,const std::string& text) {
         const auto attribute=std::find_if(snapshot.attributes.begin(),snapshot.attributes.end(),
             [&](const auto& value){return value.attrelid==relation->oid && value.attnum==2 &&
                 !value.attisdropped && value.attname==range.columns[1].name;});
-        if(attribute==snapshot.attributes.end() || attribute->attndims!=1 ||
+        if(attribute==snapshot.attributes.end() || attribute->atttypid!=1007 || attribute->attndims!=1 ||
            range.columns[1].typeOid!=attribute->atttypid)
-            throw DbError("XX000","raw physical array attribute identity changed");
-        const auto element=std::find_if(snapshot.types.begin(),snapshot.types.end(),
-            [&](const auto& value){return value.oid==attribute->atttypid;});
-        if(element==snapshot.types.end())throw DbError("XX000","actual array element catalog row missing");
+            throw DbError("XX000","physical array attribute identity missing");
         const auto array=std::find_if(snapshot.types.begin(),snapshot.types.end(),
-            [&](const auto& value){return value.oid==element->typarray;});
+            [&](const auto& value){return value.oid==attribute->atttypid;});
+        if(array==snapshot.types.end() || array->typelem!=23)
+            throw DbError("XX000","actual array catalog row missing");
+        const auto element=std::find_if(snapshot.types.begin(),snapshot.types.end(),
+            [&](const auto& value){return value.oid==array->typelem;});
         const auto& declaration=range.columns[1].typeMetadata;
-        if(array==snapshot.types.end() || array->typelem!=element->oid ||
+        if(element==snapshot.types.end() || element->typarray!=array->oid ||
            !declaration || declaration->kind!=DatumKind::Array ||
            declaration->actualOid!=1007 || declaration->codecOid!=1007 ||
            declaration->actualOid!=array->oid || declaration->codecOid!=array->oid ||
@@ -419,10 +421,15 @@ int main() {
             f.cursor->close();good=restored(outer,StorageEngine::captureNullRowBinding()) && good;}
         caller.close();return good;
     });
+    check("anonymous record array orders the real rows across disk runs",[&] {
+        auto f=prepare(db,sql("ORDER BY ARRAY[ROW(owned_spill_rows.id,a)] ASC,padding DESC"));
+        const auto rows=consume(f);f.cursor->close();
+        return rowsGood(rows,domainOid,true) && spilled();
+    });
     saved.clear();
     const bool dropped=g_engine.dropDatabase(db)==DBStatus::OK;
     g_config.workMemKb=originalBudget;setCurrentSession(previous);
-    if(checked!=12 || !dropped)++failed;
+    if(checked!=13 || !dropped)++failed;
     std::cout<<"OWNED_COMPOUND_PHYSICAL_SPILL_COMPLETE "<<checked<<" FAILURES "<<failed<<'\n';
     return failed?1:0;
 }

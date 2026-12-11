@@ -2587,6 +2587,18 @@ static int compareOrderedFloats(double left, double right) {
 static int compareValuesImpl(const ExprValue&, const ExprValue&, bool equalityOnly);
 static int compareRecordValues(const ExprValue&, const ExprValue&, bool equalityOnly, unsigned depth = 0);
 
+static bool anonymousRecordArrayType(Oid actual, Oid codec, const DatumType* element) {
+    return actual == 2287 && codec == 2287 && element && element->kind == DatumKind::Record &&
+        element->actualOid == 2249 && element->codecOid == 2249;
+}
+
+bool record_order::isAnonymousArray(const ExprValue& value) {
+    if (!compound_value_detail::owningElements(value) || !value.compound->type) return false;
+    const auto& type = *value.compound->type;
+    return type.kind == DatumKind::Array &&
+        anonymousRecordArrayType(type.actualOid, type.codecOid, type.arrayElement.get());
+}
+
 static int compareArrayValuesImpl(const ExprValue& left, const ExprValue& right, bool equalityOnly,
                                   unsigned recordDepth = 0) {
     if (left.isNull || right.isNull) return 0; // callers own whole-array NULL ordering
@@ -2607,11 +2619,13 @@ static int compareArrayValuesImpl(const ExprValue& left, const ExprValue& right,
     const auto& b = contents(right, decodedRight);
     const auto& x = *a.arrayElements;
     const auto& y = *b.arrayElements;
+    const bool anonymousRecords = record_order::isAnonymousArray(left) &&
+        record_order::isAnonymousArray(right);
     const auto sameFloatingType = [](const ExprValue& lhs, const ExprValue& rhs) {
         return lhs.typeName == rhs.typeName && (lhs.typeName == "real" || lhs.typeName == "double precision");
     };
     const auto compareElement = [&](const ExprValue& lhs, const ExprValue& rhs) {
-        return lhs.recordFields && rhs.recordFields
+        return anonymousRecords || (lhs.recordFields && rhs.recordFields)
             ? compareRecordValues(lhs, rhs, equalityOnly, recordDepth)
             : compareValuesImpl(lhs, rhs, equalityOnly);
     };
@@ -2794,11 +2808,14 @@ static int compareRecordValues(const ExprValue& a, const ExprValue& b, bool equa
         const bool namedArray = lhs.kind == DatumKind::Array && lhs.actualOid == lhs.codecOid && lhs.arrayElement &&
             lhs.arrayElement->kind == DatumKind::Record && lhs.arrayElement->actualOid != 2249 &&
             lhs.arrayElement->actualOid == lhs.arrayElement->codecOid && !lhs.arrayElement->qualifiedScalarName.empty();
+        const bool anonymousArray = lhs.kind == DatumKind::Array &&
+            anonymousRecordArrayType(lhs.actualOid, lhs.codecOid, lhs.arrayElement);
         const bool scalarArray = lhs.kind == DatumKind::Array && lhs.arrayElement &&
             lhs.arrayElement->kind == DatumKind::Scalar && !lhs.arrayElement->enumType &&
             lhs.arrayElement->actualOid == lhs.arrayElement->codecOid &&
             recordScalarComparatorType(lhs.arrayElement->codecOid);
-        if (!lhs.actualOid || (!scalar && !scalarArray && !namedArray && lhs.kind != DatumKind::Record && !lhs.enumType))
+        if (!lhs.actualOid || (!scalar && !scalarArray && !namedArray && !anonymousArray &&
+                              lhs.kind != DatumKind::Record && !lhs.enumType))
             throw DbError("42883", std::string("could not identify ") +
                           (equalityOnly ? "an equality operator" : "a comparison function") +
                           " for type " + x.typeName);
@@ -2811,7 +2828,9 @@ static int compareRecordValues(const ExprValue& a, const ExprValue& b, bool equa
         int order;
         if (lhs.kind == DatumKind::Record) {
             order = compareRecordValues(x, y, equalityOnly, depth + 1);
-        } else if (namedArray) {
+        } else if (namedArray || anonymousArray) {
+            if (anonymousArray && !(record_order::isAnonymousArray(x) && record_order::isAnonymousArray(y)))
+                throw DbError("XX000", "anonymous record array lost its typed elements");
             order = compareArrayValuesImpl(x, y, equalityOnly, depth + 1);
         } else if (scalarArray) {
             order = ExprEvaluator::compareArrayValues(x, y);

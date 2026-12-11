@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="anonymous-record-array-sort-cost-20261211"></a>
+## 2026-12-11 · 记录数组排序和窗口编号
+
+PostgreSQL 根据数组元素的类型选择比较函数，再逐项比较，元素相同时才比较数组形状。记录比较会在到达相应字段时检查字段类型。DuckDB 也逐字段比较嵌套类型，但固定长度的 `ARRAY` 和定形的 `STRUCT` 不是 PostgreSQL 的匿名记录数组。SQLite 在值上区分存储类型，不提供这套记录数组语义。本项目复用已有的数组和记录比较，不从输出字符串猜测字段。[PostgreSQL 数组比较](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/arrayfuncs.c#L3780-L3908) · [PostgreSQL 记录比较](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/rowtypes.c#L810-L1010) · [DuckDB 数组](https://duckdb.org/docs/current/sql/data_types/array) · [DuckDB 结构体](https://duckdb.org/docs/current/sql/data_types/struct) · [SQLite 类型](https://www.sqlite.org/datatype3.html)
+
+端到端对照用 2,048 行、512 字节附带列和 `work_mem='16MB'`。新旧服务端由同一套 GCC 13.3、C++17 和 `-O0` 对象构建，固定在同一 CPU。输入编号为 0 到 2,047，按 `i*53%2048` 打乱写入。比较字段是 `k=(id*17)%251`、整数数组 `a={(id*31)%109,id%27}` 和 `id`。比较 `row_number() OVER (ORDER BY ARRAY[ROW(k,a,id)])` 和不打包成记录数组的对照 `row_number() OVER (ORDER BY k,a,id)`，结果再按编号读回。另测没有窗口的 `ORDER BY ARRAY[ROW(k,a,id)]`。预热后分两轮，每轮每个角色六次，交替请求顺序。从客户端发出 SQL 到收到就绪消息计时，核对全部结果、类型和行数。旧版普通排序报错，不拿它的失败耗时计算提速。
+
+| 查询 | 轮次 | 旧版中位数 | 新版中位数 | 耗时变化 |
+| --- | ---: | ---: | ---: | ---: |
+| 用记录数组给窗口编号 | 1 | 2,232.97 ms | 1,513.03 ms | −32.24% |
+| 用记录数组给窗口编号 | 2 | 2,261.43 ms | 1,730.11 ms | −23.50% |
+| 用原来的分列方式给窗口编号 | 1 | 1,061.58 ms | 1,114.84 ms | +5.02% |
+| 用原来的分列方式给窗口编号 | 2 | 1,348.69 ms | 1,368.84 ms | +1.49% |
+| 按记录数组直接排序 | 1 | 不支持 | 1,448.31 ms | 不可比 |
+| 按记录数组直接排序 | 2 | 不支持 | 1,364.02 ms | 不可比 |
+
+这组用记录数组的窗口查询在两轮都更快，但分列对照略慢，且其旧版两轮相差约 27%。没有测发布版优化构建上的比例，也不能推断其他查询或 PostgreSQL 的速度。原始计时保留在本地，不进入 Git。[验证与范围](test-report.md#anonymous-record-array-sort-20261211)
+
 <a id="query-scratch-cost-20261211"></a>
 ## 2026-12-11 · 创建查询临时文件的成本
 

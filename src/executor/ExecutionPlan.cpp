@@ -1215,6 +1215,11 @@ static bool sameNamedRecordArray(const ExprValue& a, const ExprValue& b) {
     return namedRecordArrayElement(left) && namedRecordArrayElement(right) && left->actualOid == right->actualOid;
 }
 
+static bool sameAnonymousRecordArray(const ExprValue& a, const ExprValue& b) {
+    return a.compound && b.compound && record_order::isAnonymousArray(a) &&
+        record_order::isAnonymousArray(b);
+}
+
 static bool isWalPositionOrderType(std::string_view type) {
     return type == "pg_lsn" || type == "pg_catalog.pg_lsn";
 }
@@ -1286,7 +1291,8 @@ static int comparePreparedOrderValues(ExprEvaluator& evaluator,
         if (!order) throw DbError("22007", "invalid time with time zone sort key");
         return *order;
     }
-    if ((type == rightType && supportsPreparedArrayOrder(type)) || sameNamedRecordArray(left, right))
+    if ((type == rightType && supportsPreparedArrayOrder(type)) ||
+        sameNamedRecordArray(left, right) || sameAnonymousRecordArray(left, right))
         return ExprEvaluator::compareArrayValues(left, right);
     if ((type == "real" || type == "double precision") &&
         type == rightType) {
@@ -2551,7 +2557,8 @@ public:
         // Strip neither the field values nor their declarations. The sort-run
         // codec owns both, so in-memory comparisons and merge passes agree.
         if (a.recordFields && b.recordFields) return record_order::compare(a, b);
-        if (sameNamedRecordArray(a, b)) return ExprEvaluator::compareArrayValues(a, b);
+        if (sameNamedRecordArray(a, b) || sameAnonymousRecordArray(a, b))
+            return ExprEvaluator::compareArrayValues(a, b);
         auto& entry=entries_.at(index);
         if(!entry.ready || entry.leftType!=a.typeName || entry.rightType!=b.typeName ||
            entry.leftCollation!=a.collation || entry.rightCollation!=b.collation) {
@@ -2905,7 +2912,7 @@ public:
             }
             const auto type = ExprHelper::canonicalResultTypeName(a.typeName);
             if ((supportsPreparedArrayOrder(type) && type == ExprHelper::canonicalResultTypeName(b.typeName)) ||
-                sameNamedRecordArray(a, b)) {
+                sameNamedRecordArray(a, b) || sameAnonymousRecordArray(a, b)) {
                 if (ExprEvaluator::compareArrayValues(a, b)) return false;
                 continue;
             }
@@ -9236,6 +9243,10 @@ public:
     void reset(size_t keys = 0) { std::vector<Entry> fresh(keys); entries_.swap(fresh); }
     int compare(size_t key, ExprEvaluator& evaluator, const ExprValue& a, const ExprValue& b,
         bool ascending, const std::optional<QueryComparisonBinding>& enumeration) {
+        if (!enumeration && sameAnonymousRecordArray(a, b)) {
+            const int order = ExprEvaluator::compareArrayValues(a, b);
+            return ascending ? order : -order;
+        }
         if (!enumeration && isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName)) {
             const int order = pg_lsn::compare(a.value, b.value);
             return ascending ? order : -order;
