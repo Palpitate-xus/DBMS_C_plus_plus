@@ -2028,11 +2028,14 @@ static void synchronizeDefaultObjects(CatalogManager& catalog, const std::string
             throw DbError("XX001", "could not remove obsolete attribute default");
 }
 
+enum class AttributeSync { Complete, StageRewrite, FinishRewrite };
+
 static bool synchronizeTableAttributesInCatalog(
     const std::string& dbname, const std::string& physicalTableName,
     const std::map<std::string, int32_t>* declaredVarcharMods = nullptr,
     StorageEngine& engine = g_engine, Oid actualRelation = INVALID_OID,
-    const std::set<std::string>& declaredDefaults = {}) {
+    const std::set<std::string>& declaredDefaults = {},
+    AttributeSync sync = AttributeSync::Complete) {
     try {
         CatalogManager& catalog = engine.catalogService().get(dbname);
         const auto qualifiedName =
@@ -2057,32 +2060,31 @@ static bool synchronizeTableAttributesInCatalog(
         const TableSchema table =
             engine.getTableSchema(dbname, physicalTableName);
         if (table.tablename != physicalTableName) return false;
-        auto replacement = catalog.findAttributesByNum(relationOid);
-        size_t slot = 0;
-        for (const auto& column : table.cols) {
-            while (slot < replacement.size() && replacement[slot].attisdropped) ++slot;
-            const PgAttributeRow* retained = slot < replacement.size() ? &replacement[slot] : nullptr;
-            if (retained && (retained->attnum != static_cast<int16_t>(slot + 1) ||
-                             retained->attname != column.dataName)) return false;
-            if (slot >= MAX_COLUMNS) throw DbError("54011", "tables can have at most " +
-                std::to_string(MAX_COLUMNS) + " columns, including dropped columns");
-            PgAttributeRow attribute = catalogAttributeForColumn(
-                catalog, relationOid, namespaceOid, column, slot, retained);
-            if (declaredVarcharMods) {
-                const auto declared = declaredVarcharMods->find(column.dataName);
-                if (declared != declaredVarcharMods->end()) {
-                    attribute.atttypmod = declared->second;
+        if (sync != AttributeSync::FinishRewrite) {
+            auto replacement = catalog.findAttributesByNum(relationOid);
+            size_t slot = 0;
+            for (const auto& column : table.cols) {
+                while (slot < replacement.size() && replacement[slot].attisdropped) ++slot;
+                const PgAttributeRow* retained = slot < replacement.size() ? &replacement[slot] : nullptr;
+                if (retained && (retained->attnum != static_cast<int16_t>(slot + 1) ||
+                                 retained->attname != column.dataName)) return false;
+                if (slot >= MAX_COLUMNS) throw DbError("54011", "tables can have at most " +
+                    std::to_string(MAX_COLUMNS) + " columns, including dropped columns");
+                PgAttributeRow attribute = catalogAttributeForColumn(
+                    catalog, relationOid, namespaceOid, column, slot, retained);
+                if (declaredVarcharMods) {
+                    const auto declared = declaredVarcharMods->find(column.dataName);
+                    if (declared != declaredVarcharMods->end()) attribute.atttypmod = declared->second;
                 }
+                if (retained) replacement[slot] = std::move(attribute);
+                else replacement.push_back(std::move(attribute));
+                ++slot;
             }
-            if (retained) replacement[slot] = std::move(attribute);
-            else replacement.push_back(std::move(attribute));
-            ++slot;
+            if (std::any_of(replacement.begin() + slot, replacement.end(),
+                            [](const auto& field) { return !field.attisdropped; })) return false;
+            if (!catalog.replaceAttributes(relationOid, replacement)) return false;
         }
-        if (std::any_of(replacement.begin() + slot, replacement.end(),
-                        [](const auto& field) { return !field.attisdropped; })) return false;
-        if (!catalog.replaceAttributes(relationOid, replacement)) {
-            return false;
-        }
+        if (sync == AttributeSync::StageRewrite) return true;
         synchronizeDefaultObjects(catalog, dbname, physicalTableName, relationOid, table,
                                   engine, currentSession(), declaredDefaults);
         const auto updatedRelation = catalog.getClass(relationOid);
@@ -4112,7 +4114,15 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         declaredVarcharMods[sub.name] = varcharModifier;
                     }
                     {
-                        detail::DdlRewriteScope rewriting(txn, g_engine, s.currentDB, tableName);
+                        // Check out the writer's catalog while the old heap
+                        // schema and its attributes still agree. Bootstrap
+                        // validation must never see an in-flight rewrite.
+                        (void)g_engine.catalogService().get(s.currentDB);
+                        detail::DdlRewriteScope rewriting(txn, g_engine, s.currentDB, tableName, false, [&] {
+                            if (!synchronizeTableAttributesInCatalog(s.currentDB, tableName, &declaredVarcharMods,
+                                    g_engine, INVALID_OID, {}, AttributeSync::StageRewrite))
+                                throw DbError("58030", "could not stage the altered column declaration");
+                        });
                         status = g_engine.alterTableAlterColumnType(
                             s.currentDB, tableName, sub.name, column, cd.typeMods);
                     }
@@ -4130,7 +4140,8 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 }
                 if (!alterStatusOk(status, "Column")) return true;
                 if (!synchronizeTableAttributesInCatalog(
-                        s.currentDB, tableName, &declaredVarcharMods)) {
+                        s.currentDB, tableName, &declaredVarcharMods, g_engine, INVALID_OID, {},
+                        sub.dataType.empty() ? AttributeSync::Complete : AttributeSync::FinishRewrite)) {
                     std::cout << "ALTER COLUMN catalog update failed"
                               << std::endl;
                     return true;

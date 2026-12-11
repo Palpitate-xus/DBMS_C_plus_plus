@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-10 · 删掉的字段不会带回旧值
+
+比如删掉地址里的「备注」，再加一个同名的「备注」。旧记录里的新备注会留空，其他内容不变。
+
+[使用示例](../MANUAL.md#drop-stored-composite) · [测试结果](../test-report.md#stored-composite-drop-20261210) · [读取耗时](../performance-report-2026-10-30.md#stored-composite-drop-cost-20261210)
+
 ## 2026-12-10 · 加字段不用重填旧数据
 
 给订单信息加上「发货时间」时，已有订单不用重填。新字段在旧记录里留空。

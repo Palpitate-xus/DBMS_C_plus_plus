@@ -4,6 +4,28 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="indexed-array-rewrite-cost-20261211"></a>
+## 2026-12-11 · 更改带索引的数组列耗时
+
+PostgreSQL 分阶段修改列类型并处理依赖索引。SQLite 的通用改表流程在事务里复制数据再重建索引。DuckDB 拒绝部分有索引依赖的类型变更。本库让当前事务先更新列的登记，再按新类型写回数据和重建索引。这避免读取到新旧定义混在一起的状态，没有省去表和索引的重写。[PostgreSQL `SET DATA TYPE`](https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-SET-DATA-TYPE) · [SQLite 通用改表流程](https://sqlite.org/lang_altertable.html#making_other_kinds_of_table_schema_changes) · [DuckDB 修改类型](https://duckdb.org/docs/1.4/sql/statements/alter_table#set-data-type)
+
+单机 ext4，Intel Xeon E5-2678 v3，同一逻辑 CPU，GCC 13.3、C++17、`-O0`。旧版直接执行受测命令可能失败，因此等价耗时对照分两步。在新旧版都先 `BEGIN`，再执行 `ALTER TABLE type_speed_rows ALTER COLUMN k SET DEFAULT 9999`，使同一事务已经取得目录的写入权。此后才计时 `ALTER TABLE type_speed_rows ALTER COLUMN a TYPE BIGINT[]`。另外单独测量新版在 `BEGIN` 后直接改类型的耗时，该组没有旧版等价结果。
+
+复测可建 `type_speed_rows(k integer PRIMARY KEY, a integer[])`，并给 `a` 建普通 B 树索引。插入指定行数，`k` 从 1 递增，每行的 `a` 为 `'[0:2]={k,NULL,k+1}'`（把 `k` 和 `k+1` 写成该行实际数值）。每次验证全部行、列名和类型编号，再撤销事务，验证类型和数据都恢复。两轮以相反次序建表，每个场景轮换先测哪组。每轮每组预热 2 次、测量 5 次，共 90 次计时。计时不含先改默认值、结果检查和撤销。[测试与构建校验值](test-report.md#indexed-array-rewrite-20261211)
+
+下表是每组的中位耗时，单位为秒。对照旧版提交 `dcc3303b`。
+
+| 行数 | 轮次 | 旧版，先改默认值 | 新版，先改默认值 | 新版，直接改类型 |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 1 | 0.386 | 0.341 | 0.362 |
+| 0 | 2 | 0.299 | 0.301 | 0.308 |
+| 128 | 1 | 1.186 | 0.970 | 1.181 |
+| 128 | 2 | 1.074 | 1.086 | 0.942 |
+| 512 | 1 | 3.494 | 3.286 | 3.203 |
+| 512 | 2 | 2.525 | 2.584 | 2.732 |
+
+等价对照里，第一轮新版快约 6%–18%，第二轮慢约 1%–2%。在 512 行时，旧版自身两轮的中位数相差约 28%。这组数据不能证明稳定提速，更不能推断普通查询变快。本次确定的收益是通常的改类型语句能直接执行，并在失败时保全数据和索引。
+
 <a id="stored-record-array-subscript-cost-20261211"></a>
 ## 2026-12-11 · 读取清单中的单项
 

@@ -1773,6 +1773,22 @@ ALTER TABLE users ALTER COLUMN ID SET DEFAULT 42;
 
 普通非分区表的单列文本主键允许多个值共享长前缀，所测外键按完整值接受或拒绝引用。R137 的原候选及其专项验证仍暂缓。[单列文本主键测试](test-report.md#long-text-primary-keys-20261123) · [R137 历史记录](issue-review-r137-foreign-key-full-value.md)
 
+<a id="alter-indexed-array-type"></a>
+### 扩大整数清单的取值范围
+
+已有整数清单时，可以换成能存更大整数的类型，索引会跟着更新。下面第一条记录的下标仍从 `0` 开始，中间的空项也保留。
+
+```sql
+CREATE TABLE sensor_readings (id integer PRIMARY KEY, samples integer[]);
+CREATE INDEX sensor_samples ON sensor_readings (samples);
+INSERT INTO sensor_readings VALUES (1, '[0:2]={4,NULL,7}');
+ALTER TABLE sensor_readings ALTER COLUMN samples TYPE bigint[];
+INSERT INTO sensor_readings VALUES (2, ARRAY[2147483648::bigint]);
+SELECT id, samples FROM sensor_readings ORDER BY id;
+```
+
+如果现在改回 `integer[]`，第二条里的数字放不下，转换会失败，表仍为 `bigint[]`。修改需要重写受影响的表和索引。[测试范围](test-report.md#indexed-array-rewrite-20261211)
+
 ### 用多列一起区分记录
 
 在普通非分区表上，可以用店铺编号和订单号一起区分订单。不同店铺可以使用相同的订单号。插入或修改订单时，两个编号都相同才会触发主键重复错误。

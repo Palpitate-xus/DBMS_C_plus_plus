@@ -316,9 +316,11 @@ namespace dbms {
 namespace detail {
 namespace { thread_local const DdlRewriteScope* currentRewrite = nullptr; }
 DdlRewriteScope::DdlRewriteScope(const DdlTransaction& owner, StorageEngine& engine,
-        const std::string& database, const std::string& table, bool includeCurrentWrites)
+        const std::string& database, const std::string& table, bool includeCurrentWrites,
+        StageDeclaration stageDeclaration)
     : owner_(&owner), engine_(&engine), database_(database), table_(table),
-      includeCurrentWrites_(includeCurrentWrites), previous_(currentRewrite) {
+      includeCurrentWrites_(includeCurrentWrites), stageDeclaration_(std::move(stageDeclaration)),
+      previous_(currentRewrite) {
     if (!covers(engine, database, table))
         throw DbError("XX000", "heap rewrite requires an active physical DDL rollback owner");
     currentRewrite = this;
@@ -338,6 +340,10 @@ static bool seesRewriteRows(const StorageEngine& engine, const std::string& data
                             const std::string& table) {
     return currentRewrite && currentRewrite->includesCurrentWrites() &&
         currentRewrite->covers(engine, database, table);
+}
+static void stageRewriteDeclaration(const StorageEngine& engine, const std::string& database,
+                                    const std::string& table) {
+    if (ownsDdlRewrite(engine, database, table)) currentRewrite->stageDeclaration();
 }
 } // namespace detail
 
@@ -26801,6 +26807,15 @@ DBStatus StorageEngine::alterTableAlterColumnType(const std::string& dbname,
     if (!writeSchemaFile(dbname, tablename, tbl)) {
         lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
+    }
+
+    // Use the matching writer-side column types for index binding and row
+    // insertion. The outer DDL snapshot still owns rollback of both images.
+    try {
+        detail::stageRewriteDeclaration(*this, dbname, tablename);
+    } catch (...) {
+        lockManager_.unlock(tablename);
+        throw;
     }
 
     // 5. Re-create the empty data file with the NEW row size.

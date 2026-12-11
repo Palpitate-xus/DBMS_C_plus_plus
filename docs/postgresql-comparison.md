@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 带索引的整数数组可以换用大整数
+
+普通表把 `integer[]` 改为 `bigint[]` 时，旧版可能因表文件和类型登记一时不一致而失败。新版与 PostgreSQL 18.6 对照通过，检查了数组边界、空项、索引、二进制结果和失败回滚。这是更改列的类型，不等同于更改数组中命名记录的字段定义。[测试结果](test-report.md#indexed-array-rewrite-20261211) · [实际耗时](performance-report-2026-10-30.md#indexed-array-rewrite-cost-20261211)
+
 ## 2026-12-11 · 可以读取已存数组中某一项的字段
 
 旧版能把数组原样读回来，但 `(parts[1]).kept` 会报 `42804`。新版与 PostgreSQL 18.6 对照通过，检查了两个同名类型、下标和空值规则，以及查询结果中的字段类型。直接把整个数组作为二进制结果返回，并不在本轮范围内。[测试结果](test-report.md#stored-record-array-subscript-20261211) · [读取耗时](performance-report-2026-10-30.md#stored-record-array-subscript-cost-20261211)

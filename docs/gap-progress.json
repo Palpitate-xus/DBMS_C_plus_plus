@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Stage the writer catalog before indexed array column rewrites",
+      "gap_ids": ["CAT-02", "CAT-07", "TYPE-16", "TXN-05", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/commands/DdlExecutor.cpp", "src/commands/DdlRewrite.h", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/permanent_array_type_rewrite_protocol_e2e_test.py", "tests/explicit_array_bounds_protocol_e2e_test.py", "tests/alter_array_type_envelope_protocol_e2e_test.py"],
+      "verification": [
+        "Three PostgreSQL 18.6 differential fixtures cover supported indexed SQL array conversions, bounds, NULLs, unique constraints, wire OIDs, converted index attributes and atomic rejection. Local runs also verify previous-build data and both committed and abandoned crash recovery.",
+        "All thirteen related client suites and four of six native tests pass. Two native failures were reproduced on the previous binary's production objects. Native registered-table rewrites outside SQL's rollback owner, array domains, composite element layout evolution and general USING expressions remain outside this verified change."
+      ]
+    },
+    {
       "issue": "2026-12-11 Read fields from named composite array items using real catalog identities",
       "gap_ids": ["TYPE-16", "TYPE-17", "CAT-02", "PROTO-04"],
       "status": "partial",
