@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="mixed-timestamp-comparison-cost-20261211"></a>
+
+## 2026-12-11 · 比较当地时间和带时区的时间
+
+PostgreSQL 用连接的时区将当地日期时间换算到 UTC 再比较。DuckDB 在两种时间类型互相转换时也使用当前时区。SQLite 的日期函数可以转换文本中写明的 UTC 偏移。本库从常见的时间格式直接读取整数微秒，让带时区的值保留原时刻，只为当地时间查询对应日期的时区偏移。[PostgreSQL 比较规则](https://www.postgresql.org/docs/18/functions-datetime.html) · [PostgreSQL 夏令时规则](https://www.postgresql.org/docs/18/datetime-invalid-input.html) · [DuckDB 时间类型](https://duckdb.org/docs/2.0/sql/data_types/timestamp.html) · [SQLite 日期函数](https://www.sqlite.org/lang_datefunc.html)
+
+无索引的 `clocks(id integer, a timestamp, b timestamp, z timestamptz)` 有 192 行。编号为 `i` 时，`a` 从 `1999-12-31 20:03:14` 起加 `53*i` 秒和 `4061*i` 微秒，`b` 再加 `i%2` 微秒。将 `b` 加五小时后以 UTC 写入 `z`。通过 `COPY` 按 `id=(53*k)%192` 的顺序导入，连接时区设为 `America/New_York`。执行 `SELECT id FROM clocks WHERE <条件> ORDER BY id`，每次核对全部 96 个编号、列类型和结束标记。
+
+对照版本为 `d82ae02c`。两版均用 GCC 13.3、C++17 和 `-O0`，客户端和服务端固定在同一 CPU。预热两轮，轮换并反转查询顺序测九轮。旧版直接比较 `a = z` 错误地返回零行，计时对照使用两版都能返回正确结果的显式转换。[测试结果](test-report.md#mixed-timestamp-comparison-20261211)
+
+| 筛选条件 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| `a = b` | 127.60 ms | 117.84 ms |
+| `a::timestamptz = z` | 218.71 ms | 211.84 ms |
+| `a = z` | — | 109.51 ms |
+
+新版直接比较比旧版用显式转换的中位耗时低约 50%。九次测量的区间分别为 97.24–125.06 ms 和 160.91–262.38 ms。其余两组的旧版和新版耗时区间均有重叠。这组数据只覆盖这条 192 行的筛选并排序查询。
+
 <a id="date-trunc-index-range-cost-20261211"></a>
 
 ## 2026-12-11 · 用时间索引查找一个时间段

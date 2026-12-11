@@ -1,5 +1,6 @@
 #include "parser/GroupingSetSyntax.h"
 #include "parser/GroupingQueryShape.h"
+#include "expression/TimestampSessionCast.h"
 #include "commands/InheritedRelationNames.h"
 #include "parser/RelationTarget.h"
 #include "catalog/pg_owned_catalog_query.h"
@@ -861,15 +862,23 @@ static pair<set<string>, bool> parseReturningClause(const string& sql, size_t se
 
 static size_t findMatchingParen(const string& sql, size_t start);
 static bool containsPreparedPattern(const dbms::Expr* value);
+static bool containsTypedTimestampLiteral(const dbms::Expr* expression) {
+    return dbms::groupingExpressionContains(expression, [](const dbms::Expr& node) {
+        const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(&node);
+        return literal && (dbms::isLocalTimestampType(literal->typeName) ||
+                           dbms::isZonedTimestampType(literal->typeName));
+    });
+}
 // Retain a parsed SQL pattern predicate as one typed execution atom. This
 // boundary handles the actual legacy callers too (aggregate/subquery/DML),
 // without rewriting ESCAPE bytes or turning SIMILAR into a regex operator.
-static bool hasSqlPatternPredicate(const string& sql) {
+static bool requiresTypedPredicate(const string& sql) {
     dbms::SQLParser parser;
     const auto parsed=parser.parse("SELECT "+sql);
     const auto* select=parsed.success ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
-    return select && !select->fromClause && select->selectList.size()==1 &&
-        containsPreparedPattern(select->selectList.front().expr.get());
+    if (!select || select->fromClause || select->selectList.size() != 1) return false;
+    const auto* expression = select->selectList.front().expr.get();
+    return containsPreparedPattern(expression) || containsTypedTimestampLiteral(expression);
 }
 
 // The legacy projection splitter must preserve a numeric token's exponent
@@ -884,7 +893,7 @@ static bool continuesNumericExponent(const string& operand,char sign,char next) 
 
 static vector<string> tokenize(const string& sql) {
     if (sql.rfind("typedexpr ",0)==0) return {sql};
-    if (hasSqlPatternPredicate(sql)) return {"typedexpr "+sql};
+    if (requiresTypedPredicate(sql)) return {"typedexpr "+sql};
     vector<string> tokens;
     size_t i = 0;
     while (i < sql.size()) {
@@ -6165,6 +6174,27 @@ static bool probesPreparedIntegerJoin(const dbms::SelectStmt& select) {
     return simpleJoinSelectBody(select) && leaf(join->left.get()) && leaf(join->right.get());
 }
 
+static bool usesBoundMixedTimestampComparison(const dbms::SelectStmt& select, const string& database) {
+    const auto usesTimeZone = [&](const dbms::Expr* expression) {
+        return dbms::groupingExpressionContains(expression, [&](const dbms::Expr& node) {
+            const auto* comparison = dynamic_cast<const dbms::BinaryOpExpr*>(&node);
+            if (!comparison || !dbms::isTimestampComparisonOperator(comparison->op)) return false;
+            const auto type = [&](const auto& operand) {
+                return dbms::ExprHelper::inferParsedInputType(operand.get(), {}, database, &g_engine);
+            };
+            const auto left = type(comparison->left), right = type(comparison->right);
+            return left != "unknown" && right != "unknown" &&
+                dbms::timestampComparisonUsesSessionSettings(left, right);
+        });
+    };
+    const auto joins = [&](const auto& visit, const dbms::FromItem* from) -> bool {
+        if (!from || from->type != dbms::FromItem::Type::Join) return false;
+        return usesTimeZone(from->joinCondition.get()) || visit(visit, from->left.get()) ||
+            visit(visit, from->right.get());
+    };
+    return joins(joins, select.fromClause.get());
+}
+
 static bool explainNeedsTypedPlan(const dbms::SelectStmt& select) {
     if (containsPreparedMultirowExpression(select) || !select.fromClause || !select.fromClause->alias.empty() || select.offset ||
         (select.limit && !*select.limit) || select.orderBy.size() > 1) return true;
@@ -6194,7 +6224,7 @@ static bool explainNeedsTypedPlan(const dbms::SelectStmt& select) {
         if (!target.alias.empty() || typed(target.expr.get())) return true;
     for (const auto& key : select.orderBy)
         if (typed(key.expr.get()) || dynamic_cast<const dbms::LiteralExpr*>(key.expr.get())) return true;
-    return typed(select.whereClause.get());
+    return typed(select.whereClause.get()) || containsTypedTimestampLiteral(select.whereClause.get());
 }
 
 static void visitWindowValueChildren(const dbms::Expr*, const function<void(const dbms::Expr*)>&);
@@ -6315,6 +6345,13 @@ static bool handleExplain(const string& sql, Session& s) {
     auto* explainedSelect = explained.success ? dynamic_cast<dbms::SelectStmt*>(explained.stmt.get()) : nullptr;
     if (dbms::usesComposedGrouping(explainedSelect))
         return explainPreparedReadQuery(s, inner, opts, isJson);
+    if (explainedSelect && dbms::groupingUsesTimestampComparison(*explainedSelect, false)) {
+        auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(s.currentDB, inner));
+        const auto& bound = static_cast<const dbms::SelectStmt&>(*query->ast);
+        if (dbms::groupingUsesTimestampComparison(bound, true) &&
+            dbms::QueryPlanner::supportsPreparedSourceSelectPlan(bound))
+            return explainPreparedReadQuery(s, inner, opts, isJson, std::move(query));
+    }
     const bool explicitGrouping = explainedSelect && any_of(explainedSelect->groupByElems.begin(),
         explainedSelect->groupByElems.end(), [](const auto& item) {
             return item.kind != dbms::SelectStmt::GroupByElem::Kind::Plain;
@@ -6369,7 +6406,8 @@ static bool handleExplain(const string& sql, Session& s) {
                     !range.cteStatement && !range.viewQuery;
             });
         if (select->selectList.empty() || usesDemandedLogicalRead(*prepared) || hasPreparedViewSource(*prepared) ||
-            readsDescriptions || (integerJoinProbe && canRunPreparedIntegerJoin(*prepared, s)))
+            readsDescriptions || (integerJoinProbe && canRunPreparedIntegerJoin(*prepared, s)) ||
+            usesBoundMixedTimestampComparison(*select, s.currentDB))
             return explainPreparedReadQuery(s,inner,opts,isJson,std::move(prepared));
         // Scalar query children acquire their AST role during pure binding;
         // do not mistake their parser envelope literal for a physical target.
@@ -11104,7 +11142,7 @@ static string normalizeConditionStr(string s) {
     // Preserve the original SQL for the typed predicate bridge. Generated
     // expressions/CHECK declarations also need the SQL itself, not a compact
     // execution marker; tokenize/modifyLogic attach that marker for scans.
-    if (hasSqlPatternPredicate(s)) return s;
+    if (requiresTypedPredicate(s)) return s;
     // Errors belong to expression evaluation. Text scanning cannot distinguish
     // zero from 0.5 or account for an unused COALESCE/CASE branch.
     // Typed literals (DATE 'x', TIME 'x', TIMESTAMP 'x') in predicates:
@@ -11599,7 +11637,7 @@ static vector<string> mergeNegPredTokens(const vector<string>& toks) {
 static string modifyLogic(const string& logic, bool sqlComparison) {
     if (logic == "(" || logic == ")" || logic == "and" || logic == "or") return logic;
     if (logic.rfind("typedexpr ", 0) == 0) return logic;
-    if (hasSqlPatternPredicate(logic)) return "typedexpr "+logic;
+    if (requiresTypedPredicate(logic)) return "typedexpr "+logic;
     // Evaluate expression NULL tests, rather than replacing them with a
     // constant or leaving a function token without its postfix predicate.
     for (const string suffix : {string("isnotnull"), string("isnull")}) {
@@ -24183,6 +24221,8 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
     const bool viewRequired = viewProbe && any_of(query->sourceRanges.begin(), query->sourceRanges.end(),
         [](const auto& range) { return range.source && bool(range.viewQuery); });
     const bool integerJoinRequired = integerJoinProbe && canRunPreparedIntegerJoin(*query, session);
+    const auto& boundSelect = static_cast<const dbms::SelectStmt&>(*query->ast);
+    const bool mixedTimeRequired = usesBoundMixedTimestampComparison(boundSelect, session.currentDB);
     const bool inheritanceRequired=!integerJoinRequired && inheritanceProbe && PreparedWithDmlRuntime::readsNestedInheritance(*query,session);
     const bool demandedLogicalRead = derivedProbe && usesDemandedLogicalRead(*query);
     const auto arrayColumn=[](const dbms::QueryOutputColumn& column) {
@@ -24207,7 +24247,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
                [&](const auto& statement) { return isArrayDomain(statement.second); }) ||
         any_of(query->setOperationInputs.begin(),query->setOperationInputs.end(),
                [&](const auto& set) { return isArrayDomain(set.second.left) || isArrayDomain(set.second.right); }));
-    if(!required && !inheritanceRequired && !integerJoinRequired && !viewRequired && !demandedLogicalRead) {
+    if(!required && !inheritanceRequired && !integerJoinRequired && !mixedTimeRequired && !viewRequired && !demandedLogicalRead) {
         // The parser only probes a shape. Actual copied type/operator metadata
         // owns this receiver; ordinary builtin comparisons keep their existing
         // consumer. Never discover enum identity from evaluated datum strings.
@@ -29570,6 +29610,15 @@ static bool executeInternal(const string& rawSql, Session& s,
             auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
             executePreparedReadReceiver(s, query);
             return false;
+        }
+        if (originalSelect && dbms::groupingUsesTimestampComparison(*originalSelect, false)) {
+            auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
+            const auto* bound = dynamic_cast<const dbms::SelectStmt*>(query->ast.get());
+            if (bound && dbms::groupingUsesTimestampComparison(*bound, true) &&
+                dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*bound)) {
+                executePreparedReadReceiver(s, query);
+                return false;
+            }
         }
         shared_ptr<dbms::PreparedQuery> duplicateOrderAliasQuery;
         {
@@ -35120,6 +35169,10 @@ static bool executeInternal(const string& rawSql, Session& s,
             }
             if (!column || !literal || !sourceRange.contains(*column) ||
                     !sourceRange.columns.count(column->column)) return std::nullopt;
+            // A compact key can no longer see the type of a temporal
+            // literal. Keep both declarations for the SQL evaluator.
+            if (dbms::isLocalTimestampType(literal->typeName) || dbms::isZonedTimestampType(literal->typeName))
+                return std::nullopt;
             string physicalName="\"";
             for(const char character:column->column) {
                 physicalName+=character;
@@ -37318,7 +37371,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                 whereClause = expandSubqueries(whereClause, s, true, &retainedLiteralList);
                 bool immutableConstant = false;
                 bool unknownNullPredicate = false;
-                if (lockedRecordWhere || hasComputedPredicate(whereClause, &immutableConstant, &unknownNullPredicate, &tbl) ||
+                if (lockedRecordWhere || requiresTypedPredicate(whereClause) ||
+                    hasComputedPredicate(whereClause, &immutableConstant, &unknownNullPredicate, &tbl) ||
                     !exprOrderBySpecs.empty() || typedQualifiedPredicate || retainedLiteralList) {
                     if (immutableConstant) {
                         // PostgreSQL checks immutable constant expressions even

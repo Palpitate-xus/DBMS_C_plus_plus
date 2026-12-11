@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 混合时间类型比较使用连接时区
+
+已核对两种输入顺序的 `date`、`timestamp` 与 `timestamptz` 比较，覆盖普通筛选、受支持的连接和分组、保存点及重启。新的生成列不能直接使用依赖连接时区的比较。`TYPE-06`、`QRY-03`、`QRY-07`、`CONS-05` 和 `PROTO-04` 仍为部分实现。超出现有日期范围的输入及混合时间类型的专用索引查找仍需单独验证。[验证](test-report.md#mixed-timestamp-comparison-20261211) · [耗时](performance-report-2026-10-30.md#mixed-timestamp-comparison-cost-20261211)
+
 ## 2026-12-11 · 时间截断条件可以导航到普通 B 树范围
 
 受支持的条件按时间段反推原列边界，使用现有的时间微秒索引定位候选行。等值、自左或自右比较及适用的多个范围条件使用同一套边界。`IDX-03`、`OPT-04`、`TYPE-06` 和 `QRY-07` 仍为部分实现。`CREATE INDEX ... (date_trunc(...))`、任意时区截断条件的索引定位及完整表达式索引维护仍待实现。[验证](test-report.md#date-trunc-index-range-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-index-range-cost-20261211)

@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Compare dates and local timestamps to zoned instants",
+      "gap_ids": ["TYPE-06", "QRY-03", "QRY-07", "CONS-05", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/expression/ExprEvaluator.cpp", "src/parser/GroupingQueryShape.h", "src/commands/DdlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/mixed_timestamp_comparison_protocol_e2e_test.py", "tests/temporal_index_page_protocol_e2e_test.py", "tests/date_trunc_index_range_protocol_e2e_test.py"],
+      "verification": [
+        "Preserve actual time types across filters, joins and grouped queries. Apply the connection zone on the local side of a mixed comparison, keeping microseconds and the correct offsets across clock transitions.",
+        "Pass 90 local checks with forced recovery and 91 checks on PostgreSQL 18.6. Verify both text and binary inputs when changing the connection zone and binary grouped results. Of 29 local test entries, 28 pass. The broad cast fixture reports the same 51 differences in both builds.",
+        "The 192-row sorted filter's median is 109.51 ms for the corrected direct comparison and 218.71 ms for the earlier correct explicit cast. Full date bounds and mixed-type index seeks remain open."
+      ]
+    },
+    {
       "issue": "2026-12-11 Seek existing timestamp B-trees for date_trunc filters",
       "gap_ids": ["IDX-03", "OPT-04", "TYPE-06", "QRY-07"],
       "status": "partial",
@@ -10,7 +22,7 @@
       "verification": [
         "Derive physical range bounds from the same truncation code as the SQL evaluator. Use ordinary timestamp indexes for supported comparisons and keep the original predicate and snapshot checks.",
         "Pass 96 local wire and plan checks with forced recovery, 75 PostgreSQL 18.6 checks, and 156 seeded comparisons of complete sorted result sets over 318 rows. Twenty-one related local test entries also passed.",
-        "In the measured 1,024-row query, one indexed row replaces a full heap scan and median time falls from 621.55 to 28.12 ms. The unindexed control median rises from 611.10 to 715.16 ms with overlapping ranges. Expression-index DDL and mixed time-zone comparisons remain open."
+        "In the measured 1,024-row query, one indexed row replaces a full heap scan and median time falls from 621.55 to 28.12 ms. The unindexed control median rises from 611.10 to 715.16 ms with overlapping ranges. Expression-index DDL remains open. The mixed comparison fix is recorded separately."
       ]
     },
     {

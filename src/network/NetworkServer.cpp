@@ -5346,10 +5346,15 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
                 return describePreparedResultShape(body, session, columns, types->second);
         }
     }
-    const auto describeBoundResult = [&](bool retainOrigins) {
+    const auto describeBoundResult = [&](bool retainOrigins, bool mixedTimeGrouping = false) {
         ProtocolSessionScope scope(session);
         const auto prepared = g_engine.prepareBoundQuery(session.currentDB, sql,
             protocolMetadataParameters(session, parameterOids), true);
+        if (mixedTimeGrouping) {
+            const auto* select = dynamic_cast<const SelectStmt*>(prepared.ast.get());
+            if (!select || !groupingUsesTimestampComparison(*select, true) ||
+                !QueryPlanner::supportsPreparedSourceSelectPlan(*select)) return false;
+        }
         if (retainOrigins && std::any_of(prepared.output.begin(), prepared.output.end(), [](const auto& field) {
                 return field.typeMetadata && field.typeMetadata->kind != DatumKind::Scalar;
             })) return false;
@@ -5372,6 +5377,8 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         describeBoundResult(false);
         return true;
     }
+    if (rootSelect && groupingUsesTimestampComparison(*rootSelect, false) && describeBoundResult(false, true))
+        return true;
     if (rootSelect && hasExpandedValues(*rootSelect)) {
         // The bound width, including a zero-width VALUES row, owns Describe.
         describeBoundResult(false);

@@ -2965,6 +2965,7 @@ static std::string bindGenerationExpression(const std::string& definition, char 
     std::set<const Expr*> labels;
     std::vector<const ColumnRefExpr*> qualified;
     std::vector<std::pair<const Expr*, std::string>> casts;
+    std::vector<const BinaryOpExpr*> comparisons;
     std::optional<ExprEvaluator> resolver;
     bool generatedInput = false, customInput = false, mutableCall = false;
     const auto bindType = [&](const std::string& type) {
@@ -3031,6 +3032,8 @@ static std::string bindGenerationExpression(const std::string& definition, char 
             bindType(cast->typeName);
             casts.emplace_back(cast->operand.get(), cast->typeName);
         } else if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(&node)) {
+            if (isTimestampComparisonOperator(binary->op))
+                comparisons.push_back(binary);
             if (binary->op == "::")
                 if (const auto* t = dynamic_cast<const LiteralExpr*>(binary->right.get())) {
                     bindType(t->value);
@@ -3082,7 +3085,11 @@ static std::string bindGenerationExpression(const std::string& definition, char 
         }
     });
     if (generatedInput) throw DbError("42P17", "a generated column cannot reference a generated column or its own row");
-    if (mutableCall || std::any_of(casts.begin(), casts.end(), [&](const auto& cast) {
+    const bool timeZoneComparison = std::any_of(comparisons.begin(), comparisons.end(), [&](const auto* comparison) {
+        const auto left = inputType(comparison->left.get()), right = inputType(comparison->right.get());
+        return left != "unknown" && right != "unknown" && timestampComparisonUsesSessionSettings(left, right);
+    });
+    if (mutableCall || timeZoneComparison || std::any_of(casts.begin(), casts.end(), [&](const auto& cast) {
             return timestampCastUsesSessionSettings(inputType(cast.first), baseType(cast.second));
         })) throw DbError("42P17", "generation expression is not immutable");
     if (kind == 'v' && customInput)

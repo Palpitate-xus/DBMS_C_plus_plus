@@ -2982,6 +2982,21 @@ ORDER BY day_start;
 
 生成列的值需要独立于当前连接的设置。对于本身就是 `timestamptz` 的列，可以在生成列表达式中指定时区，例如 `date_trunc('day', occurred_at, 'America/New_York')`。使用连接时区的写法，以及先把无时区时间按连接时区解释的写法，都会在建表时报错。[生成列测试](test-report.md#date-trunc-fold-20261211)
 
+<a id="compare-local-and-zoned-time"></a>
+
+### 比较当地时间和带时区的时间
+
+将 `timestamp` 与 `timestamptz` 比较时，数据库按当前连接的时区解释 `timestamp`。如果其中一侧是 `date`，则从该日的当地零点开始比较。
+
+```sql
+SET TIME ZONE 'America/New_York';
+
+SELECT timestamp '2000-01-01 00:00:00'
+       = timestamptz '2000-01-01 05:00:00+00' AS same_instant;
+```
+
+该查询在纽约时区返回 `true`，将连接时区改为 UTC 后返回 `false`。如果一条业务规则永远按某地的时间执行，可用 `AT TIME ZONE 'America/New_York'` 明确指定时区。[测试结果](test-report.md#mixed-timestamp-comparison-20261211)
+
 <a id="date-trunc-index-range"></a>
 
 ### 用时间列的索引查找一个时间段

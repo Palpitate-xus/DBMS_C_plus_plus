@@ -276,7 +276,8 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
                 if ((switchValue && switchValue->isNull) ||
                     (conditionValue && conditionValue->isNull)) matches = false;
                 else if (switchValue && conditionValue &&
-                         conditional->simpleComparisonTypes.size()==conditional->whenClauses.size()) {
+                         conditional->simpleComparisonTypes.size()==conditional->whenClauses.size() &&
+                         !timestampComparisonUsesSessionSettings(switchValue->typeName, conditionValue->typeName)) {
                     CaseExpr comparison;
                     comparison.switchExpr = constantExpression(*switchValue, nullptr);
                     comparison.simpleComparisonTypes.push_back(conditional->simpleComparisonTypes[i]);
@@ -357,6 +358,10 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
                     all = all && first[i].has_value() && second[i].has_value();
                     if (!first[i] || !second[i]) continue;
                     auto binding = bindings.at(i); binding.op = "=";
+                    if (timestampComparisonUsesSessionSettings(binding.leftType, binding.rightType)) {
+                        all = false;
+                        continue;
+                    }
                     const auto equal = evaluator.comparePrepared(binding,*first[i],*second[i]);
                     if (!equal.isNull && !equal.asBool()) falseEquality = true;
                 }
@@ -438,6 +443,10 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
             return result;
         }
         constant = left.has_value() && right.has_value();
+        if (constant && isTimestampComparisonOperator(op) &&
+            timestampComparisonUsesSessionSettings(ExprHelper::inferParsedInputType(binary->left.get()),
+                                                    ExprHelper::inferParsedInputType(binary->right.get())))
+            return std::nullopt;
     } else if (auto* quantified=dynamic_cast<QuantifiedComparisonExpr*>(expression.get())) {
         simplifyCaseConstants(quantified->left,evaluator,roles);
         // A prepared SQL child has its own planning boundary, never execute
@@ -459,6 +468,7 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
                 // children are never called to discover a constant datum.
                 if ((a && a->isNull) || (b && b->isNull)) return ExprValue("boolean", "", true);
                 if (!a || !b) return std::nullopt;
+                if (timestampComparisonUsesSessionSettings(leftType, rightType)) return std::nullopt;
                 if (leftType == "unknown") a->typeName = "unknown";
                 if (rightType == "unknown") b->typeName = "unknown";
                 const auto op = lower ? (negate ? "<" : ">=") : (negate ? ">" : "<=");

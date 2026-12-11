@@ -1,5 +1,7 @@
 #pragma once
 
+#include "expression/TimestampSessionCast.h"
+#include "expression/expr_helper.h"
 #include "parser/ast.h"
 
 #include <algorithm>
@@ -78,6 +80,38 @@ inline bool groupingUsesTemporalTruncation(const Expr* value) {
     });
 }
 
+inline bool groupingUsesTimestampComparison(const SelectStmt& select, bool requireBoundTypes) {
+    if (!select.groupingClause) return false;
+    const auto contains = [&](const Expr* value) {
+        return groupingExpressionContains(value, [&](const Expr& node) {
+            const auto* comparison = dynamic_cast<const BinaryOpExpr*>(&node);
+            if (!comparison || !isTimestampComparisonOperator(comparison->op)) return false;
+            const auto type = [](const Expr* operand) {
+                const auto* column = dynamic_cast<const ColumnRefExpr*>(operand);
+                if (column && !column->binding) return std::string("unknown");
+                return ExprHelper::inferParsedInputType(operand);
+            };
+            const auto left = type(comparison->left.get()), right = type(comparison->right.get());
+            const auto possibleTime = [](std::string_view type) {
+                return type == "unknown" || isLocalTimestampType(type) || isZonedTimestampType(type);
+            };
+            if (left == "unknown" || right == "unknown")
+                return !requireBoundTypes && possibleTime(left) && possibleTime(right);
+            return timestampComparisonUsesSessionSettings(left, right);
+        });
+    };
+    return contains(select.having.get()) ||
+        std::any_of(select.selectList.begin(), select.selectList.end(),
+            [&](const auto& item) { return contains(item.expr.get()); }) ||
+        std::any_of(select.orderBy.begin(), select.orderBy.end(),
+            [&](const auto& item) { return contains(item.expr.get()); }) ||
+        std::any_of(select.groupBy.begin(), select.groupBy.end(),
+            [&](const auto& key) { return contains(key.get()); }) ||
+        std::any_of(select.groupByElems.begin(), select.groupByElems.end(), [&](const auto& elem) {
+            return std::any_of(elem.exprs.begin(), elem.exprs.end(), [&](const auto& key) { return contains(key.get()); });
+        });
+}
+
 inline bool hasGroupedFromChild(const FromItem* from) {
     return from && (usesComposedGrouping(from->subquery.get(), true) ||
         hasGroupedFromChild(from->left.get()) || hasGroupedFromChild(from->right.get()));
@@ -92,6 +126,7 @@ inline bool usesComposedGrouping(const Stmt* statement, bool derived) {
     if (select->groupingClause && (derived || !select->fromClause ||
             select->fromClause->type != FromItem::Type::Table ||
             !select->distinctOn.empty() ||
+            groupingUsesTimestampComparison(*select, true) ||
             groupingUsesTemporalTruncation(select->having.get()) ||
             std::any_of(select->groupByElems.begin(), select->groupByElems.end(), [](const auto& elem) {
                 return std::any_of(elem.exprs.begin(), elem.exprs.end(),

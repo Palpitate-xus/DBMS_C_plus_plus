@@ -1,4 +1,5 @@
 #include "expression/TimestampTruncation.h"
+#include "expression/TimestampSessionCast.h"
 #include "expression/BitwiseOperator.h"
 #include "expression/DegreeTrigonometry.h"
 #include "expression/NumericScaleFunctions.h"
@@ -2496,6 +2497,54 @@ struct ComparableTimestamp {
     int64_t micros = 0;
 };
 
+// Storage and most scalar producers emit this ISO spelling. Read its fields
+// directly and reserve the general timestamp decoder for other spellings.
+static std::optional<int64_t> canonicalComparisonTimestamp(std::string_view text) {
+    using namespace temporal_storage_detail;
+    if (text.size() >= 22 && text.substr(text.size() - 3) == "+00") text.remove_suffix(3);
+    if (text.size() != 10 && (text.size() < 19 || text.size() > 26)) return std::nullopt;
+    const auto digits = [&](size_t start, size_t count, int& result) {
+        const auto value = text.substr(start, count);
+        if (value.size() != count || value.find_first_not_of("0123456789") != std::string_view::npos) return false;
+        result = 0;
+        for (const auto ch : value) result = result * 10 + ch - '0';
+        return true;
+    };
+    int year, month, day;
+    if (text[4] != '-' || text[7] != '-' || !digits(0, 4, year) || !digits(5, 2, month) ||
+        !digits(8, 2, day) || !year) return std::nullopt;
+    const Date date(year, month, day);
+    if (date.year != year) return std::nullopt;
+    const auto midnight = date.convert() * MicrosPerDay;
+    if (text.size() == 10) return midnight;
+    int hour, minute, second;
+    if (text[10] != ' ' || text[13] != ':' || text[16] != ':' || !digits(11, 2, hour) ||
+        !digits(14, 2, minute) || !digits(17, 2, second) || hour > 23 || minute > 59 || second > 59)
+        return std::nullopt;
+    int fraction = 0;
+    if (text.size() > 19) {
+        if (text[19] != '.' || text.size() < 21 || !digits(20, text.size() - 20, fraction)) return std::nullopt;
+        for (size_t place = text.size() - 20; place < 6; ++place) fraction *= 10;
+    }
+    return midnight + (hour * 3600LL + minute * 60LL + second) * MicrosPerSecond + fraction;
+}
+
+static int64_t localComparisonTimestampToUtc(int64_t micros) {
+    const auto* session = currentSession();
+    if (!session) return micros;
+    const auto& zone = session->timeZone;
+    if (zone == "UTC" || zone == "GMT" || zone.empty()) return micros;
+    using temporal_storage_detail::MicrosPerSecond;
+    const auto seconds = micros / MicrosPerSecond - (micros % MicrosPerSecond < 0);
+    int offset = session->timezoneOffsetMinutes * 60;
+    if (zone.front() != '<' && zone.front() != '+' && zone.front() != '-') {
+        // Use the old offset in a spring gap and the new offset during a
+        // repeated time, even if the two offsets have the same DST flag.
+        if (const auto named = ianaCalendarOffsetSeconds(zone, seconds, true)) offset = *named;
+    }
+    return micros - offset * MicrosPerSecond;
+}
+
 static std::optional<ComparableTimestamp> parseComparableTimestamp(
     const std::string& input, bool withTimeZone) {
     std::string text = trimStr(input);
@@ -3186,8 +3235,9 @@ static int compareValuesImpl(const ExprValue& a, const ExprValue& b, bool equali
     }
 
     // Date/timestamp comparison
-    bool dateA = (ta == "date" || ta == "timestamp" || ta == "timestamptz");
-    bool dateB = (tb == "date" || tb == "timestamp" || tb == "timestamptz");
+    const bool zonedA = isZonedTimestampType(ta), zonedB = isZonedTimestampType(tb);
+    const bool dateA = zonedA || isLocalTimestampType(ta);
+    const bool dateB = zonedB || isLocalTimestampType(tb);
     if (dateA || dateB) {
         if (ta == "date" && tb == "date") {
             const auto infinity = [](const std::string& value) {
@@ -3199,18 +3249,22 @@ static int compareValuesImpl(const ExprValue& a, const ExprValue& b, bool equali
             Date da(a.value.c_str()), db(b.value.c_str());
             return (da > db) - (da < db);
         }
-        const bool zonedA = ta == "timestamptz" ||
-                            ta == "timestamp with time zone";
-        const bool zonedB = tb == "timestamptz" ||
-                            tb == "timestamp with time zone";
-        const auto parsedA = parseComparableTimestamp(a.value, zonedA);
-        const auto parsedB = parseComparableTimestamp(b.value, zonedB);
+        const auto decode = [](const std::string& value, bool zoned) -> std::optional<ComparableTimestamp> {
+            if (const auto micros = canonicalComparisonTimestamp(value))
+                return ComparableTimestamp{0, *micros};
+            return parseComparableTimestamp(value, zoned);
+        };
+        const auto parsedA = decode(a.value, zonedA);
+        const auto parsedB = decode(b.value, zonedB);
         if (parsedA && parsedB) {
             if (parsedA->infinity != parsedB->infinity)
                 return parsedA->infinity < parsedB->infinity ? -1 : 1;
             if (parsedA->infinity != 0) return 0;
-            return (parsedA->micros > parsedB->micros) -
-                   (parsedA->micros < parsedB->micros);
+            const auto left = zonedB && isLocalTimestampType(ta)
+                ? localComparisonTimestampToUtc(parsedA->micros) : parsedA->micros;
+            const auto right = zonedA && isLocalTimestampType(tb)
+                ? localComparisonTimestampToUtc(parsedB->micros) : parsedB->micros;
+            return (left > right) - (left < right);
         }
         // Invalid values normally cannot reach comparison after cast/storage
         // validation; keep deterministic behavior for manually supplied data.
@@ -4777,8 +4831,11 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
         const auto zoned = [](const ExprValue& value) {
             return value.typeName == "timetz" || value.typeName == "time with time zone";
         };
+        const auto calendar = [](const ExprValue& value) {
+            return isLocalTimestampType(value.typeName) || isZonedTimestampType(value.typeName);
+        };
         if (zoned(l) || zoned(r) || l.typeName == "oid" || r.typeName == "oid" ||
-            lsnComparison) {
+            lsnComparison || calendar(l) != calendar(r)) {
             const auto inputType = [](const Expr* expression, const ExprValue& value) {
                 const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
                 return literal && !literal->preparedSubquery && literal->typeName.empty() &&
