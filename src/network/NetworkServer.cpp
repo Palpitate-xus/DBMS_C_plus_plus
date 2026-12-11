@@ -1885,7 +1885,7 @@ struct ProtocolPhysicalSource {
     Oid relationOid = INVALID_OID;
     std::vector<PgAttributeRow> attributes;
     struct Projection {
-        std::optional<std::string> column;
+        std::optional<size_t> column;
         size_t itemIndex;
     };
     std::vector<Projection> projections;
@@ -1893,6 +1893,35 @@ struct ProtocolPhysicalSource {
     std::set<Oid> namedRecordOids;
     std::map<Oid, Oid> namedRecordArrayOids;
 };
+
+class ProtocolSchemaColumnLookup {
+public:
+    ProtocolSchemaColumnLookup(const TableSchema& table, size_t lookups) : table_(table) {
+        if (lookups <= 4 || table.len() <= 16) return;
+        byName_.reserve(table.len());
+        for (size_t i = 0; i < table.len(); ++i)
+            byName_.try_emplace(table.cols[i].dataName, i);
+    }
+
+    std::optional<size_t> find(std::string_view name) const {
+        if (!byName_.empty()) {
+            const auto found = byName_.find(name);
+            return found == byName_.end() ? std::nullopt : std::optional<size_t>{found->second};
+        }
+        for (size_t i = 0; i < table_.len(); ++i)
+            if (table_.cols[i].dataName == name) return i;
+        return std::nullopt;
+    }
+
+private:
+    const TableSchema& table_;
+    std::unordered_map<std::string_view, size_t> byName_;
+};
+
+bool hasDirectTableColumnAliases(const SelectStmt* select) {
+    return select && select->fromClause && select->fromClause->type == FromItem::Type::Table &&
+        !select->fromClause->columnAliases.empty();
+}
 
 ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parsed, const Session& session,
                                                       bool describeWriteTarget = false) {
@@ -1945,7 +1974,7 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
     // Resolve the actual SQL range from copied metadata, not a physical
     // temp filename, a result label, or a data scan. In particular do not
     // call the execution resolver: it notes temporary-relation access.
-    const auto catalog = g_engine.catalogService().metadataSnapshot(session.currentDB);
+    const auto catalog = g_engine.catalogService().metadataSnapshot(session.currentDB, false);
     std::vector<std::string> schemas;
     if (!source.schema.empty()) {
         schemas.push_back(source.schema == "pg_temp"
@@ -1991,10 +2020,14 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
             if (!g_engine.tableExists(session.currentDB, physical)) return result;
             result.table = g_engine.getTableSchema(session.currentDB, physical);
             result.relationOid = relation.oid; actualSchema = schema;
+            std::unordered_map<Oid, const PgTypeRow*> types;
             const auto findType = [&](Oid oid) -> const PgTypeRow* {
-                for (const auto& candidate : catalog.types)
-                    if (candidate.oid == oid) return &candidate;
-                return nullptr;
+                const auto [entry, inserted] = types.try_emplace(oid, nullptr);
+                if (inserted) {
+                    for (const auto& candidate : catalog.types)
+                        if (candidate.oid == oid) { entry->second = &candidate; break; }
+                }
+                return entry->second;
             };
             for (const auto& attribute : catalog.attributes)
                 if (attribute.attrelid == relation.oid && attribute.attnum > 0 && !attribute.attisdropped) {
@@ -2036,6 +2069,9 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
         g_engine.tableExists(session.currentDB, source.name))
         result.table = g_engine.getTableSchema(session.currentDB, source.name);
     if (result.table.len() == 0) return result;
+    // The bound range owns renamed columns, including duplicate aliases.
+    // Never reinterpret a local alias as a same-spelled physical column.
+    if (hasDirectTableColumnAliases(select)) return result;
     std::string alias;
     CatalogManager::QualifiedName parsedAlias;
     if (CatalogManager::parseQualifiedName(sourceAlias, parsedAlias, true)) alias = parsedAlias.name;
@@ -2059,6 +2095,7 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
     // Projection provenance is positional. Output aliases, including aliases
     // colliding with another physical column, do not change a ColumnRef's
     // source. Computed expressions must not inherit that column's typmod/OID.
+    const ProtocolSchemaColumnLookup findColumn(result.table, projections->size());
     for (size_t index = 0; index < projections->size(); ++index) {
         const auto& item = (*projections)[index];
         const auto* literal = dynamic_cast<const LiteralExpr*>(item.expr.get());
@@ -2066,9 +2103,9 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
         if ((literal && literal->value == "*") ||
             (column && column->isWildcard && ownsReference(*column))) {
             for (size_t i = 0; i < result.table.len(); ++i)
-                result.projections.push_back({result.table.cols[i].dataName, index});
+                result.projections.push_back({i, index});
         } else if (column && ownsReference(*column)) {
-            result.projections.push_back({column->column, index});
+            result.projections.push_back({findColumn.find(column->column), index});
         } else result.projections.push_back({std::nullopt, index});
     }
     return result;
@@ -2500,6 +2537,23 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
     const auto& table = source.table;
     const auto relationOid = source.relationOid;
     const auto& catalogAttributes = source.attributes;
+    // Match actual column names rather than compacted storage positions.
+    // DROP COLUMN leaves holes in attnum, and older catalogs may be sparse.
+    std::unordered_map<std::string_view, const PgAttributeRow*> attributesByName;
+    if (result.columns.size() > 4 && catalogAttributes.size() > 16) {
+        attributesByName.reserve(catalogAttributes.size());
+        for (const auto& attribute : catalogAttributes)
+            attributesByName.try_emplace(attribute.attname, &attribute);
+    }
+    const auto findAttribute = [&](std::string_view name) -> const PgAttributeRow* {
+        if (!attributesByName.empty()) {
+            const auto found = attributesByName.find(name);
+            return found == attributesByName.end() ? nullptr : found->second;
+        }
+        for (const auto& attribute : catalogAttributes)
+            if (attribute.attname == name) return &attribute;
+        return nullptr;
+    };
     // A legacy view's display/materialization adapter is not its declaration.
     // Bind the real query output read-only, or reuse the caller's typed
     // parameter descriptor. Never reinterpret an array as fallback TEXT.
@@ -2521,7 +2575,7 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
         description.name = name;
         description.moneyLocale = session.lcMonetary;
         const size_t columnIndex = descriptions.size();
-        const std::optional<std::string> physicalColumn =
+        const std::optional<size_t> physicalColumn =
             source.projections.size() == result.columns.size()
                 ? source.projections[columnIndex].column : std::nullopt;
         const bool hasStructuredType =
@@ -2551,11 +2605,8 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
             description.typeSize = protocolTypeSize(description.typeOid, declared);
             description.typeModifier = field.typeMod;
         }
-        for (size_t i = 0; i < table.len(); ++i) {
-            const Column& column = table.cols[i];
-            // Schema/output names are already canonical SQL identities. A
-            // delimited F and an unquoted f are different physical columns.
-            if (!physicalColumn || column.dataName != *physicalColumn) continue;
+        if (physicalColumn && *physicalColumn < table.len()) {
+            const Column& column = table.cols[*physicalColumn];
             const std::string physicalTypeName =
                 lowerProtocolText(protocolPhysicalTypeName(column));
             // Some execution consumers still publish storage codec names in
@@ -2626,47 +2677,43 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
             if (temporalPrecisionMatchesPhysical)
                 description.typeModifier = column.typeMod;
             description.tableOid = relationOid;
-            description.attributeNumber = static_cast<uint16_t>(i + 1);
-            for (const auto& attribute : catalogAttributes) {
-                if (attribute.attname == column.dataName) {
-                    description.tableOid = relationOid;
-                    description.attributeNumber = static_cast<uint16_t>(attribute.attnum);
-                    if (!hasStructuredType || structuredMatchesPhysical) {
-                        // Older/current project catalogs may publish the
-                        // element OID plus attndims. Do not overwrite an
-                        // authoritative schema array declaration with that
-                        // scalar OID or its fixed element length.
-                        if (!column.isArray && attribute.atttypid != INVALID_OID)
-                            description.typeOid = attribute.atttypid;
-                        if (!column.isArray && attribute.attlen != 0)
-                            description.typeSize = attribute.attlen;
-                        description.typeModifier = attribute.atttypmod;
-                    }
-                    if (temporalPrecisionMatchesPhysical)
-                        description.typeModifier = column.typeMod;
-                    if (!column.isArray && (source.scalarEnumOids.count(attribute.atttypid) ||
-                                            source.namedRecordOids.count(attribute.atttypid))) {
-                        // Only this AST's genuine physical projection and
-                        // matched catalog attribute can supply the identity.
-                        // An output alias or type spelling cannot select it.
+            description.attributeNumber = static_cast<uint16_t>(*physicalColumn + 1);
+            if (const auto* found = findAttribute(column.dataName)) {
+                const auto& attribute = *found;
+                description.attributeNumber = static_cast<uint16_t>(attribute.attnum);
+                if (!hasStructuredType || structuredMatchesPhysical) {
+                    // Older/current project catalogs may publish the
+                    // element OID plus attndims. Do not overwrite an
+                    // authoritative schema array declaration with that
+                    // scalar OID or its fixed element length.
+                    if (!column.isArray && attribute.atttypid != INVALID_OID)
+                        description.typeOid = attribute.atttypid;
+                    if (!column.isArray && attribute.attlen != 0)
+                        description.typeSize = attribute.attlen;
+                    description.typeModifier = attribute.atttypmod;
+                }
+                if (temporalPrecisionMatchesPhysical)
+                    description.typeModifier = column.typeMod;
+                if (!column.isArray && (source.scalarEnumOids.count(attribute.atttypid) ||
+                                        source.namedRecordOids.count(attribute.atttypid))) {
+                    // Only this AST's genuine physical projection and
+                    // matched catalog attribute can supply the identity.
+                    // An output alias or type spelling cannot select it.
+                    if (!physicalDeclaredOutput) physicalDeclaredOutput.emplace(result.columns.size());
+                    auto& field = (*physicalDeclaredOutput)[columnIndex];
+                    field.typeOid = attribute.atttypid;
+                    field.typeMod = attribute.atttypmod;
+                }
+                if (column.isArray && column.domainName.empty()) {
+                    const auto array = source.namedRecordArrayOids.find(attribute.atttypid);
+                    if (array != source.namedRecordArrayOids.end()) {
                         if (!physicalDeclaredOutput) physicalDeclaredOutput.emplace(result.columns.size());
                         auto& field = (*physicalDeclaredOutput)[columnIndex];
-                        field.typeOid = attribute.atttypid;
+                        field.typeOid = array->second;
                         field.typeMod = attribute.atttypmod;
                     }
-                    if (column.isArray && column.domainName.empty()) {
-                        const auto array = source.namedRecordArrayOids.find(attribute.atttypid);
-                        if (array != source.namedRecordArrayOids.end()) {
-                            if (!physicalDeclaredOutput) physicalDeclaredOutput.emplace(result.columns.size());
-                            auto& field = (*physicalDeclaredOutput)[columnIndex];
-                            field.typeOid = array->second;
-                            field.typeMod = attribute.atttypmod;
-                        }
-                    }
-                    break;
                 }
             }
-            break;
         }
         if(valuesDeclaration) {
             const auto& field=(*valuesDeclaration)[columnIndex];
@@ -3753,7 +3800,9 @@ void inferProtocolExpressionParameters(const ProtocolQuerySyntax& querySyntax,Se
     if(!parsed.isValid() && parsed.sqlState=="42601" &&
        (parsed.rowCountSyntaxError || SQLParser::classify(sql)==SqlCommand::Values))
         throw DbError(parsed.sqlState,parsed.error);
-    if(!parsed.isValid() || !dynamic_cast<const SelectStmt*>(parsed.stmt.get()))return;
+    const auto* root = parsed.isValid() ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
+    if (!root) return;
+    const bool columnAliases = hasDirectTableColumnAliases(root);
     bool queryCountClauses=false;
     std::function<void(const Expr*)> observe;
     std::function<void(const Expr*)> expression;
@@ -3820,12 +3869,12 @@ void inferProtocolExpressionParameters(const ProtocolQuerySyntax& querySyntax,Se
     statement(parsed.stmt.get());
     const bool inferArrayInput = arraySubquery &&
         std::find(parameterOids.begin(), parameterOids.end(), 0) != parameterOids.end();
-    if(!concatenation && !queryCountClauses && !regex && !bitwiseInput && !inferArrayInput)return;
+    if(!concatenation && !queryCountClauses && !regex && !bitwiseInput && !inferArrayInput && !columnAliases)return;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
     const auto prepared=g_engine.prepareBoundQuery(session.currentDB,sql,
         protocolMetadataParameters(session,parameterOids));
-    if(queryCountClauses || regex || bitwiseInput || inferArrayInput) {
+    if(queryCountClauses || regex || bitwiseInput || inferArrayInput || columnAliases) {
         // Ordinary metadata binding selects each input declaration from its
         // real expression context. Occurrence slots are not wire positions:
         // recover $n only through the binder's original source provenance.
@@ -5242,7 +5291,7 @@ static bool protocolUsesNestedOrdinaryView(const SelectStmt& root, const Session
     return query(root, {});
 }
 
-static bool describeBoundViewOrFunctionProjection(const ProtocolQuerySyntax& syntax, Session& session,
+static bool describeBoundSourceProjection(const ProtocolQuerySyntax& syntax, Session& session,
     std::vector<PgColumnDescription>& columns, const std::vector<uint32_t>& parameterOids,
     bool functionSource) {
     ProtocolSessionScope scope(session);
@@ -5251,7 +5300,7 @@ static bool describeBoundViewOrFunctionProjection(const ProtocolQuerySyntax& syn
     if (!functionSource && std::all_of(prepared.output.begin(), prepared.output.end(),
             [](const auto& field) { return field.typeOid != INVALID_OID; })) {
         // The bound descriptor already owns the names and types. Do not
-        // re-open the view's legacy descriptor or reinterpret its output.
+        // reopen a legacy source descriptor or reinterpret its output.
         columns.clear();
         columns.reserve(prepared.output.size());
         for (const auto& field : prepared.output) {
@@ -5315,6 +5364,8 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if (usesComposedGrouping(rootSelect) || (rootSelect && !rootSelect->distinctOn.empty())) {
         // This SELECT has a typed grouped stream. Bind its descriptor also
         // for empty output and for a grouped query in a derived source.
+        if (hasDirectTableColumnAliases(rootSelect))
+            return describeBoundSourceProjection(syntax, session, columns, parameterOids, false);
         describeBoundResult(false);
         return true;
     }
@@ -5347,6 +5398,8 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if (describePreparedReturningDeclaration(sql, session, statement, columns, parameterOids)) return true;
     if (describeMaintenanceProgress(syntax, columns)) return true;
     if (describePreparedWindowHostResult(syntax,session,columns,parameterOids)) return true;
+    if (hasDirectTableColumnAliases(rootSelect))
+        return describeBoundSourceProjection(syntax, session, columns, parameterOids, false);
     if(describePreparedMultirowExpression(syntax,session,columns,parameterOids))return true;
     if(describePreparedPgStatsCatalog(syntax,session,columns,parameterOids))return true;
     if(describePreparedOwnedCatalog(syntax,session,columns,parameterOids))return true;
@@ -5408,7 +5461,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     const bool functionSource = hasTableFunctionSource(select);
     const bool nestedView = select && !functionSource && protocolUsesNestedOrdinaryView(*select, session);
     if (select && (functionSource || nestedView || protocolPhysicalSourceFromQuery(sql, session).logicalView))
-        return describeBoundViewOrFunctionProjection(syntax, session, columns, parameterOids, functionSource);
+        return describeBoundSourceProjection(syntax, session, columns, parameterOids, functionSource);
     if (select && !parameterOids.empty() &&
         std::all_of(parameterOids.begin(), parameterOids.end(),
             [](uint32_t oid) { return oid != 0; })) {
@@ -5628,6 +5681,11 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             relation = virtualPgClass ? "pg_class"
                 : "pg_stat_activity";
         }
+    }
+    bool typeHintsReady = false;
+    const auto prepareTypeHints = [&] {
+        if (typeHintsReady) return;
+        typeHintsReady = true;
         for (size_t i = 0; i < schema.len(); ++i) {
             const Column& column = schema.cols[i];
             const auto declaredType = protocolPhysicalTypeName(column);
@@ -5643,7 +5701,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
                     declaredType;
             }
         }
-    }
+    };
 
     QueryResult shape;
     std::vector<std::string> outputNames;
@@ -5658,19 +5716,21 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             projectionExpressions.push_back(nullptr);
         }
     };
+    CatalogManager::QualifiedName qualifiedSource;
+    const bool parsedSource = CatalogManager::parseQualifiedName(sourceName, qualifiedSource, true);
     const auto qualifierMatches = [&](const ColumnRefExpr& reference) {
         if (reference.table.empty()) return reference.schema.empty();
         if (!sourceAlias.empty())
             return reference.schema.empty() && reference.table == sourceAlias;
-        CatalogManager::QualifiedName source;
-        if (!CatalogManager::parseQualifiedName(sourceName, source, true)) return false;
-        if (reference.table != source.name && reference.table != relation) return false;
+        if (!parsedSource) return false;
+        if (reference.table != qualifiedSource.name && reference.table != relation) return false;
         if (reference.schema.empty()) return true;
-        return reference.schema == source.schema ||
-               (source.schema.empty() && reference.schema == "public") ||
+        return reference.schema == qualifiedSource.schema ||
+               (qualifiedSource.schema.empty() && reference.schema == "public") ||
                ((virtualPgClass || virtualPgStatActivity) &&
                 reference.schema == "pg_catalog");
     };
+    const ProtocolSchemaColumnLookup findColumn(schema, projections->size());
     for (const auto& item : *projections) {
         if (!item.expr) return false;
         const auto* literal = dynamic_cast<const LiteralExpr*>(item.expr.get());
@@ -5689,21 +5749,17 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         }
         if (reference && !relation.empty()) {
             if (!qualifierMatches(*reference)) return false;
-            bool found = false;
-            for (size_t i = 0; i < schema.len(); ++i) {
-                if (schema.cols[i].dataName != reference->column) continue;
-                shape.columns.push_back(schema.cols[i].dataName);
-                shape.columnTypes.push_back(protocolPhysicalTypeName(schema.cols[i]));
-                outputNames.push_back(item.alias.empty() ? reference->column
-                                                          : outputAlias(item.alias));
-                directParameterOids.push_back(0);
-                projectionExpressions.push_back(nullptr);
-                found = true;
-                break;
-            }
-            if (!found) return false;
+            const auto index = findColumn.find(reference->column);
+            if (!index) return false;
+            const auto& physical = schema.cols[*index];
+            shape.columns.push_back(physical.dataName);
+            shape.columnTypes.push_back(protocolPhysicalTypeName(physical));
+            outputNames.push_back(item.alias.empty() ? reference->column : outputAlias(item.alias));
+            directParameterOids.push_back(0);
+            projectionExpressions.push_back(nullptr);
             continue;
         }
+        prepareTypeHints();
         const std::string expression = item.expr->toString();
         if (expression.empty()) return false;
         // Use a synthetic lookup key: an expression aliased to a physical

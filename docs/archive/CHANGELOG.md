@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 固定数字的对数，不必每行重算
+
+如果查询每一行都用同一个固定数字算对数，数据库只算一次。输入不对时，会在返回结果表头前报错。用每行自己的数字时，仍按行计算。
+
+[用法示例](../MANUAL.md#constant-logarithms) · [测试结果](../test-report.md#numeric-log-planning-20261211) · [耗时对照](../performance-report-2026-10-30.md#numeric-log-planning-cost-20261211)
+
 ## 2026-12-11 · 去掉小数末尾多余的零
 
 用 `trim_scale()` 就能把 `8.4100` 变成 `8.41`。结果还是数字，可以继续算，原数值不变。

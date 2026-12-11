@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 普通表的列别名列表使用实际列绑定
+
+普通表上受支持的 `FROM t AS r(a,b)` 查询，以绑定后的列位置执行读取和生成列说明。头部可见列可临时换名，删过的列不占别名位置但保留后续真实列号。旧式宽表的列说明减少重复的名称和类型查找。没有扩大到任意连接别名或改变预编译游标策略。原总账中 `QRY-01`、`PROTO-04`、`CAT-02` 保持部分实现。[验证](test-report.md#table-column-alias-list-20261211) · [耗时](performance-report-2026-10-30.md#wide-table-description-cost-20261211)
+
 ## 2026-12-11 · 普通视图的结果列带上实际来源
 
 直接引用的视图列取视图本身在当前目录中的对象编号和列号。支持的子查询、非递归 `WITH` 和连接使用绑定后的来源。只在当前列描述中复用同一关系的列号映射，删列时保留原本的列号间隔。暂缓的浮点输出调查不在本项范围。更一般的表达式来源及其他目录行为仍有差距，`PROTO-04` 和 `CAT-02` 保持部分实现。[验证](test-report.md#ordinary-view-column-origin-20261211) · [耗时](performance-report-2026-10-30.md#ordinary-view-column-origin-cost-20261211)

@@ -2334,6 +2334,18 @@ REPLACE INTO users (ID, NAME) VALUES (1, 'New Alice');
 
 ## 6. 查询 (DQL)
 
+<a id="table-column-alias-list"></a>
+
+### 在查询里临时给表列改名
+
+```sql
+SELECT o.order_number
+FROM orders AS o(order_number)
+ORDER BY o.order_number LIMIT 5;
+```
+
+`order_number` 是这条查询对 `orders` 第一列的临时名称。可以按表中可见的列顺序再给几列起名，未列出的列保留原名。已经改名的列在本次查询里用新名引用。`SELECT *` 也会显示新名，列类型和表本身不变。给两列起同一个名字后，单独引用这个名字会报歧义错误。[协议测试](test-report.md#table-column-alias-list-20261211)
+
 <a id="table-query"></a>
 
 ### 读取整张表

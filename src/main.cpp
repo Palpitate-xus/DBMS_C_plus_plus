@@ -22992,7 +22992,11 @@ public:
             const bool exposeOrigins = derivedArrayResult || recordOutput ||
                 (simpleRead && executeDepth == 1 && !hasWriter &&
                  any_of(query_->sourceRanges.begin(), query_->sourceRanges.end(),
-                     [](const auto& range) { return bool(range.viewQuery); }));
+                     [](const auto& range) {
+                         return range.viewQuery ||
+                             (range.source && range.source->type == dbms::FromItem::Type::Table &&
+                              !range.source->columnAliases.empty());
+                     }));
             const bool windowOutput=!simpleRead && any_of(query_->statementOutputs.begin(),query_->statementOutputs.end(),[](const auto& item) {
                 const auto* select=dynamic_cast<const dbms::SelectStmt*>(item.first);
                 return select && hasCurrentQueryWindows(select);
@@ -29630,13 +29634,17 @@ static bool executeInternal(const string& rawSql, Session& s,
         // declaration priority; quoted/qualified columns are not DEFAULT.
         {
             const bool hasPlannedMath = requiresParsedValueBinding(selectSyntax.stmt.get(), ValueBindingSite::PlannedMath);
-            if(hasPlannedMath || requiresParsedValueBinding(selectSyntax.stmt.get()) ||
+            const bool columnAliases = originalSelect && originalSelect->fromClause &&
+                originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
+                !originalSelect->fromClause->columnAliases.empty();
+            if(hasPlannedMath || columnAliases || requiresParsedValueBinding(selectSyntax.stmt.get()) ||
                requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::Window)) {
                 auto query=make_shared<dbms::PreparedQuery>(prepareRuntimeValueDeclaration(s, effectiveRawSql));
                 validateWindowQueryPlacements(query->ast.get());
-                if(hasPlannedMath && supportsPreparedViewRead(*query)) {
+                if((hasPlannedMath || columnAliases) && supportsPreparedViewRead(*query)) {
                     // Use the same plan for the constant check and execution.
-                    // A reached per-row error still belongs to the receiver.
+                    // A source alias list belongs to the actual bound range,
+                    // not a legacy FROM token or an output column name.
                     executePreparedReadReceiver(s,query);
                     return false;
                 }

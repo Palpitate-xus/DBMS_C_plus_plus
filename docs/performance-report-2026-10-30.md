@@ -4,6 +4,23 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="wide-table-description-cost-20261211"></a>
+## 2026-12-11 · 查看普通宽表的列说明
+
+PostgreSQL 在建立表引用时按可见列的顺序对应别名，列号仍来自实际关系。SQLite 的列来源接口返回不带别名的原名，DuckDB 的 `FROM` 也能给来源列临时命名。本库把字段名一次对应到真实位置，生成列说明时复用这个位置和已查过的类型。只有计算表达式需要准备一份可供表达式查询的列类型表。[PostgreSQL 列别名](https://www.postgresql.org/docs/18/queries-table-expressions.html#QUERIES-TABLE-ALIASES) · [SQLite 列来源](https://www.sqlite.org/c3ref/column_database_name.html) · [DuckDB FROM](https://duckdb.org/docs/sql/query_syntax/from)
+
+创建包含 384 个 `integer` 列 `v000` 到 `v383` 的空表 `origin_perf_base`。同库另有 12 张空表，每张 48 个列的默认值均为 0。分别用 `SELECT <列清单> FROM origin_perf_base WHERE false` 指定前 4 列或全部 384 列，再用 `SELECT * FROM origin_perf_base WHERE false` 作对照。本次计时不使用列别名。只发送 Parse、Describe、Close 和 Sync，不执行查询，每次核对返回的全部名称、类型、对象编号、列号、顺序和协议消息。
+
+两版以 GCC 13.3、C++17 和 `-O0` 构建，旧版为 `cc35c64f`。客户端和服务端固定在同一 CPU。各预热两轮，轮换并反转顺序，交替测九轮。
+
+| 只取列说明 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 指定前 4 列 | 29.02 ms | 18.04 ms |
+| 逐列写出 384 个名字 | 129.59 ms | 105.81 ms |
+| 用 `*` 查看 384 列 | 47.00 ms | 29.22 ms |
+
+在本次数据上，宽表星号的中位耗时少约 38%，逐列写名少约 18%。单次耗时有波动。结果只说明生成列说明的成本，没有测数据读取或整库吞吐。
+
 <a id="ordinary-view-column-origin-cost-20261211"></a>
 ## 2026-12-11 · 查看宽视图的列说明
 
