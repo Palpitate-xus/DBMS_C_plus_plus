@@ -7,6 +7,7 @@
 
 #include <limits>
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <cstring>
 #include <map>
@@ -70,7 +71,7 @@ struct InputRegistry {
 struct ValueHeader {
     uint64_t type=0,value=0,collation=0,elements=0,fields=0,arrayValues=0,dimensions=0;
     uint32_t oid=0,validatedArrayDomainOid=0;
-    uint8_t isNull=0,hasOid=0,hasFields=0,hasCompound=0,hasArray=0,hasType=0;
+    uint8_t isNull=0,hasOid=0,hasFields=0,hasCompound=0,hasArray=0,typeMode=0;
     uint8_t bitmapPresent=0,bitmap=0,storedRecordArrayText=0;
     uint8_t collationUsesSystemLocale=0;
 };
@@ -100,6 +101,37 @@ inline std::string readString(sort_detail::Reader& reader,uint64_t length) {
     if(length>reader.remaining() || length>std::string{}.max_size())invalid("string extent");
     return reader.string(static_cast<size_t>(length));
 }
+
+// The dictionary belongs to exactly one value tree, never to an entire
+// run or query. In particular a sequence of distinct declarations cannot
+// keep past rows alive outside work_mem. IDs use immutable pointer identity,
+// not an OID or spelling that could also identify another layout generation.
+inline constexpr uint8_t rememberedTypeLimit = 16;
+inline constexpr uint8_t inlineType = 1, referencedType = 2;
+struct WriteTypeSlots {
+    std::array<const DatumType*, rememberedTypeLimit> types;
+    uint8_t count = 0;
+
+    // Return a reference only when this exact pointer was already written.
+    std::optional<uint8_t> reference(const DatumType* type) {
+        for (uint8_t i = 0; i < count; ++i)
+            if (types[i] == type) return i;
+        if (count < rememberedTypeLimit) types[count++] = type;
+        return {};
+    }
+};
+struct ReadTypeSlots {
+    std::array<DatumTypePtr, rememberedTypeLimit> types;
+    uint8_t count = 0;
+
+    void remember(const DatumTypePtr& type) {
+        if (count < rememberedTypeLimit) types[count++] = type;
+    }
+    DatumTypePtr at(uint8_t slot) const {
+        if (slot >= count) invalid("value type reference");
+        return types[slot];
+    }
+};
 template<class Visitor>
 inline void visitTypes(const DatumType& root,Visitor&& visit) {
     struct Frame {const DatumType* node;size_t next;};
@@ -152,6 +184,7 @@ inline void visitValues(const ExprValue& root,Visitor&& visit) {
 }
 inline size_t valueBytes(const ExprValue& value) {
     size_t bytes=sizeof(ExprValue);
+    WriteTypeSlots types;
     visitValues(value,[&](const ExprValue& cell) {
         for(const auto* text:{&cell.typeName,&cell.value,&cell.collation})bytes=addBytes(bytes,addBytes(text->capacity(),1));
         bytes=addBytes(bytes,multiplyBytes(cell.elementOids.capacity(),sizeof(std::optional<uint32_t>)));
@@ -160,7 +193,11 @@ inline size_t valueBytes(const ExprValue& value) {
             bytes=addBytes(bytes,sizeof(CompoundDatum)+2*sizeof(void*));
             bytes=addBytes(bytes,multiplyBytes(cell.compound->dimensions.capacity(),sizeof(DatumArrayDimension)));
             if(cell.compound->arrayElements)bytes=addBytes(bytes,multiplyBytes(cell.compound->arrayElements->capacity(),sizeof(ExprValue)));
-            if(cell.compound->type)bytes=addBytes(bytes,typeBytes(*cell.compound->type));
+            // Use the same bounded sharing rule during sizing and writing.
+            // Inline types beyond the limit really do become distinct copies
+            // at read time, so continue charging each of those occurrences.
+            if(cell.compound->type && !types.reference(cell.compound->type.get()))
+                bytes=addBytes(bytes,typeBytes(*cell.compound->type));
         }
     });
     return bytes;
@@ -240,6 +277,7 @@ inline DatumTypePtr readType(sort_detail::Reader& reader) {
     return root;
 }
 inline void writeValue(sort_detail::Writer& writer,const ExprValue& value) {
+    WriteTypeSlots types;
     visitValues(value,[&](const ExprValue& cell) {
         ValueHeader h{};std::memset(static_cast<void*>(&h),0,sizeof(h));
         h.type=cell.typeName.size();h.value=cell.value.size();h.collation=cell.collation.size();
@@ -247,8 +285,13 @@ inline void writeValue(sort_detail::Writer& writer,const ExprValue& value) {
         h.elements=cell.elementOids.size();h.fields=cell.recordFields?cell.recordFields->size():0;
         h.isNull=cell.isNull;h.hasOid=bool(cell.objectOid);h.oid=cell.objectOid.value_or(0);h.hasFields=bool(cell.recordFields);
         h.hasCompound=bool(cell.compound);
+        std::optional<uint8_t> slot;
         if(cell.compound) {
-            const auto& data=*cell.compound;h.hasType=bool(data.type);h.hasArray=bool(data.arrayElements);
+            const auto& data=*cell.compound;h.hasArray=bool(data.arrayElements);
+            if (data.type) {
+                slot=types.reference(data.type.get());
+                h.typeMode=slot?referencedType:inlineType;
+            }
             h.validatedArrayDomainOid=data.validatedArrayDomainOid;
             h.arrayValues=data.arrayElements?data.arrayElements->size():0;h.dimensions=data.dimensions.size();
             h.bitmapPresent=data.arrayNullBitmap.has_value();h.bitmap=data.arrayNullBitmap.value_or(false);
@@ -260,7 +303,8 @@ inline void writeValue(sort_detail::Writer& writer,const ExprValue& value) {
             ElementHeader e{};std::memset(static_cast<void*>(&e),0,sizeof(e));e.present=oid.has_value();e.oid=oid.value_or(0);writer.scalar(e);
         }
         if(cell.compound) {
-            if(cell.compound->type)writeType(writer,*cell.compound->type);
+            if(slot)writer.scalar(*slot);
+            else if(cell.compound->type)writeType(writer,*cell.compound->type);
             for(const auto& d:cell.compound->dimensions){writer.scalar(d.length);writer.scalar(d.lower);}
         }
     });
@@ -268,15 +312,15 @@ inline void writeValue(sort_detail::Writer& writer,const ExprValue& value) {
 struct ValueNode {
     ExprValue cell;uint64_t records=0,arrays=0;std::shared_ptr<CompoundDatum> compound;
 };
-inline ValueNode readNode(sort_detail::Reader& reader) {
+inline ValueNode readNode(sort_detail::Reader& reader, std::optional<ReadTypeSlots>& types) {
     const auto h=reader.scalar<ValueHeader>();
-    if(h.isNull>1 || h.hasOid>1 || h.hasFields>1 || h.hasCompound>1 || h.hasArray>1 || h.hasType>1 || h.bitmapPresent>1 || h.bitmap>1 ||
+    if(h.isNull>1 || h.hasOid>1 || h.hasFields>1 || h.hasCompound>1 || h.hasArray>1 || h.typeMode>referencedType || h.bitmapPresent>1 || h.bitmap>1 ||
        h.collationUsesSystemLocale>1 || h.storedRecordArrayText>1 ||
        (!h.hasOid && h.oid) || (!h.hasFields && h.fields) || (!h.hasArray && h.arrayValues) ||
-       (!h.bitmapPresent && h.bitmap) || (!h.hasCompound && (h.hasArray || h.hasType || h.dimensions || h.bitmapPresent)) ||
-       (h.storedRecordArrayText && (!h.hasCompound || !h.hasType || h.isNull || h.hasFields || h.hasArray ||
+       (!h.bitmapPresent && h.bitmap) || (!h.hasCompound && (h.hasArray || h.typeMode || h.dimensions || h.bitmapPresent)) ||
+       (h.storedRecordArrayText && (!h.hasCompound || !h.typeMode || h.isNull || h.hasFields || h.hasArray ||
                                   h.hasOid || h.dimensions || h.validatedArrayDomainOid)) ||
-       (h.validatedArrayDomainOid && (!h.hasCompound || !h.hasType || h.hasFields ||
+       (h.validatedArrayDomainOid && (!h.hasCompound || !h.typeMode || h.hasFields ||
             h.hasOid || h.hasArray==h.isNull)) || h.dimensions>6)
         invalid("value flags");
     uint64_t remaining=reader.remaining();
@@ -285,7 +329,8 @@ inline ValueNode readNode(sort_detail::Reader& reader) {
     requireCount(h.fields,sizeof(ValueHeader),std::vector<ExprValue>{}.max_size(),remaining);
     requireCount(h.arrayValues,sizeof(ValueHeader),std::vector<ExprValue>{}.max_size(),remaining);
     requireCount(h.dimensions,2*sizeof(int32_t),6,remaining);
-    requireCount(h.hasType,sizeof(TypeHeader),1,remaining);
+    if(h.typeMode==inlineType)requireCount(1,sizeof(TypeHeader),1,remaining);
+    else if(h.typeMode==referencedType)requireCount(1,sizeof(uint8_t),1,remaining);
     ExprValue value;value.typeName=readString(reader,h.type);value.value=readString(reader,h.value);
     value.collation=readString(reader,h.collation);value.isNull=h.isNull!=0;if(h.hasOid)value.objectOid=h.oid;
     value.collationUsesSystemLocale=h.collationUsesSystemLocale!=0;
@@ -297,7 +342,15 @@ inline ValueNode readNode(sort_detail::Reader& reader) {
     if(h.hasFields){value.recordFields.emplace();value.recordFields->reserve(static_cast<size_t>(h.fields));}
     std::shared_ptr<CompoundDatum> data;
     if(h.hasCompound) {
-        data=std::make_shared<CompoundDatum>();if(h.hasType)data->type=readType(reader);
+        data=std::make_shared<CompoundDatum>();
+        if(h.typeMode==inlineType) {
+            data->type=readType(reader);
+            if(!types)types.emplace();
+            types->remember(data->type);
+        } else if(h.typeMode==referencedType) {
+            if(!types)invalid("value type reference without a declaration");
+            data->type=types->at(reader.scalar<uint8_t>());
+        }
         if (h.validatedArrayDomainOid &&
             (data->type->kind != DatumKind::Array ||
              data->type->actualOid != h.validatedArrayDomainOid || !data->type->codecOid ||
@@ -326,7 +379,8 @@ inline ValueNode readNode(sort_detail::Reader& reader) {
     return {std::move(value),h.fields,h.arrayValues,std::move(data)};
 }
 inline ExprValue readValue(sort_detail::Reader& reader) {
-    auto root=readNode(reader);ExprValue value=std::move(root.cell);
+    std::optional<ReadTypeSlots> types;
+    auto root=readNode(reader,types);ExprValue value=std::move(root.cell);
     struct Frame {std::vector<ExprValue>* records;std::vector<ExprValue>* arrays;uint64_t recordsLeft,arraysLeft;};
     std::vector<Frame> stack;
     const auto push=[&](ExprValue& cell,const ValueNode& node) {
@@ -335,7 +389,7 @@ inline ExprValue readValue(sort_detail::Reader& reader) {
     };
     push(value,root);
     while(!stack.empty()) {
-        auto& frame=stack.back();auto next=readNode(reader);
+        auto& frame=stack.back();auto next=readNode(reader,types);
         auto* target=frame.recordsLeft?frame.records:frame.arrays;
         if(!target)invalid("value child sequence");
         target->push_back(std::move(next.cell));

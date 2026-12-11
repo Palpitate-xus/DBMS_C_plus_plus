@@ -274,11 +274,87 @@ int main() {
             stored->qualifiedScalarName == record->qualifiedScalarName && !reader.remaining());
         check("temporary codec rejects storage marker without array declaration", malformed([&](auto& bad) {
             codec::ValueHeader header{};
-            header.hasType = header.hasCompound = header.storedRecordArrayText = 1;
+            header.typeMode = codec::inlineType;
+            header.hasCompound = header.storedRecordArrayText = 1;
             bad.scalar(header); codec::writeType(bad, *record);
         }, readCell));
     }
-    assert(checked == 53);
+    {
+        auto declared = std::make_shared<DatumType>();
+        declared->kind = DatumKind::Record;
+        declared->actualOid = declared->codecOid = 16364;
+        declared->qualifiedScalarName = "shape.\"same oid\"";
+        declared->recordFields.emplace_back();
+        auto different = std::make_shared<DatumType>(*declared);
+        different->recordFields.back().actualOid = different->recordFields.back().codecOid = 25;
+        const auto child = [](DatumTypePtr type) {
+            auto data = std::make_shared<CompoundDatum>();
+            data->type = std::move(type);
+            ExprValue value("shape.item", "(x)");
+            value.recordFields = std::vector<ExprValue>{ExprValue("text", "x")};
+            value.compound = std::move(data);
+            return value;
+        };
+        ExprValue shared("record", "(outer)"), disjoint("record", "(outer)");
+        shared.recordFields.emplace(); disjoint.recordFields.emplace();
+        for (size_t i = 0; i < 48; ++i) {
+            const auto& type = i % 2 ? declared : different;
+            shared.recordFields->push_back(child(type));
+            disjoint.recordFields->push_back(child(std::make_shared<DatumType>(*type)));
+        }
+        sort_detail::File file; sort_detail::Writer writer(file.fd(), 17);
+        codec::writeValue(writer, shared); writer.flush();
+        const auto sharedBytes = writer.position();
+        codec::writeValue(writer, disjoint); writer.flush();
+        sort_detail::Reader reader(file.fd(), 0, writer.position(), 19);
+        const auto a = codec::readValue(reader), b = codec::readValue(reader);
+        const auto typeAt = [](const ExprValue& value, size_t i) { return value.recordFields->at(i).compound->type; };
+        bool identity = typeAt(a, 0) != typeAt(a, 1) && typeAt(a, 0)->actualOid == typeAt(a, 1)->actualOid;
+        for (size_t i = 0; i < 48; ++i) {
+            const auto type = typeAt(a, i);
+            identity = identity && type == typeAt(a, i % 2) && type != typeAt(b, i) &&
+                type->qualifiedScalarName == declared->qualifiedScalarName &&
+                type->recordFields.at(0).actualOid == (i % 2 ? 0 : 25);
+        }
+        check("references preserve exact layouts and are reset between values", identity && !reader.remaining() &&
+            sameValue(a, shared) && sameValue(b, disjoint));
+        check("shared declarations reduce temporary bytes and charge each retained copy once",
+            sharedBytes < writer.position() - sharedBytes && codec::valueBytes(shared) < codec::valueBytes(disjoint) &&
+            codec::valueBytes(a) <= codec::valueBytes(shared));
+
+        ExprValue many("record", "(many)");
+        many.recordFields.emplace();
+        for (unsigned i = 0; i <= codec::rememberedTypeLimit; ++i) {
+            auto type = std::make_shared<DatumType>(*declared);
+            type->effectiveTypeMod = int(i);
+            many.recordFields->push_back(child(type));
+        }
+        many.recordFields->push_back(many.recordFields->front());
+        many.recordFields->push_back(many.recordFields->at(codec::rememberedTypeLimit));
+        sort_detail::File capFile; sort_detail::Writer capWriter(capFile.fd(), 19);
+        codec::writeValue(capWriter, many); capWriter.flush();
+        sort_detail::Reader capReader(capFile.fd(), 0, capWriter.position(), 13);
+        const auto capCopy = codec::readValue(capReader);
+        const auto cap = codec::rememberedTypeLimit;
+        check("bounded dictionary retains early entries and writes later declarations inline", sameValue(capCopy, many) &&
+            typeAt(capCopy, cap + 1) == typeAt(capCopy, 0) && typeAt(capCopy, cap + 2) != typeAt(capCopy, cap) &&
+            typeAt(capCopy, cap + 2)->effectiveTypeMod == cap && !capReader.remaining());
+    }
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        check("reject invalid temporary type modes or references", malformed([&](auto& writer) {
+            codec::ValueHeader cell{};
+            cell.hasCompound = mode!=1;
+            cell.typeMode = mode==0 ? 3 : codec::referencedType;
+            if (mode==3) {
+                codec::ValueHeader row{}; row.hasFields = row.hasCompound = 1;
+                row.fields = 1; row.typeMode = codec::inlineType;
+                writer.scalar(row); codec::writeType(writer, DatumType{});
+            }
+            writer.scalar(cell);
+            if (mode!=2) writer.scalar(uint8_t(249));
+        }, readCell));
+    }
+    assert(checked == 60);
     std::cout << "TYPED_SORT_SPILL_CODEC_COMPLETE " << checked << " FAILURES " << failures << '\n';
     return failures ? 1 : 0;
 }
