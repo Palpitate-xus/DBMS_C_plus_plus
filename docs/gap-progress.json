@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Use the typed record-array index in ordinary equality queries",
+      "gap_ids": ["QRY-06", "IDX-15", "TYPE-16", "TYPE-17"],
+      "status": "partial",
+      "evidence": ["src/commands/StoredRecordArrayPoint.h", "src/commands/TableManage.cpp", "src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_record_array_point_protocol_e2e_test.py", "tests/stored_record_array_key_probe_fault_protocol_e2e_test.py", "tests/physical_restore_admission_concurrency_test.cpp"],
+      "verification": [
+        "Read bounded index candidates for an ordinary equality against a bound record-array literal and keep the SQL predicate as a recheck. Validate the physical tuple and always fall back on stale or incomplete candidates.",
+        "Use the allocation-to-registration gate when certifying a current snapshot. Keep the existing heap paths for old snapshots, locking reads, active writers, row security and serializable reads. No disk format or ordering change."
+      ]
+    },
+    {
       "issue": "2026-12-11 Persist typed candidates for single-column record-array unique indexes",
       "gap_ids": ["CONS-01", "IDX-15", "TYPE-16", "TYPE-17"],
       "status": "partial",

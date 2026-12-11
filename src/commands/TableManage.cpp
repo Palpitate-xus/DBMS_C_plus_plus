@@ -13,6 +13,7 @@
 #include "commands/CreateTableUndo.h"
 #include "commands/StoredRowNull.h"
 #include "commands/StoredZonedClockPredicate.h"
+#include "commands/StoredRecordArrayPoint.h"
 #include "commands/DdlRewrite.h"
 #include "commands/DdlTransaction.h"
 #include "common/PgLsnCodec.h"
@@ -3685,6 +3686,12 @@ static std::optional<uint64_t> currentIndexSnapshotFence(
         context.currentTxnId != 0 && context.snapshotAcquired && !hadWrites &&
         context.txnLog.empty() && context.ddlUndoActions.empty() &&
         !context.transactionBackupDirty && context.readView.activeTxnIds.empty();
+    // BEGIN allocates its durable XID before it becomes an active owner.
+    // The high-water mark alone cannot spot an already allocated writer
+    // that registers, changes an index and aborts between two probes.
+    // Use the same admission gate as physical restore, without blocking.
+    std::unique_lock<std::shared_mutex> admission(physicalRestoreTransactionAdmission(), std::try_to_lock);
+    if (!admission.owns_lock()) return {};
     std::lock_guard<std::mutex> lock(registry.txnMutex);
     const uint64_t fence = TxnIdGenerator::instance().maxCommittedTxId();
     if (context.inTransaction &&
@@ -6201,6 +6208,7 @@ public:
 
     bool typed() const { return !declarations_.empty(); }
     bool typed(size_t i) const { return typed() && bool(declarations_[i]); }
+    DatumTypePtr declaration(size_t i) const { return typed(i) ? declarations_[i] : DatumTypePtr{}; }
 
     record_array_index_key::Spec singleIndexSpec() const {
         if (columns_.size() != 1 || !typed(0) ||
@@ -10927,7 +10935,7 @@ bool scanPinnedHeapPages(LockManager& locks, PageAllocator& allocator,
 }
 
 template<class VisitRow>
-bool visitIndexedUniqueHeapTuple(LockManager& locks, PageAllocator& allocator,
+bool visitVisibleIndexedHeapTuple(LockManager& locks, PageAllocator& allocator,
         const std::string& database, const TableSchema& table, const StorageEngine::ReadView& view,
         int64_t rid, const VisitRow& visit) {
     uint32_t pageId = 0;
@@ -10946,9 +10954,8 @@ bool visitIndexedUniqueHeapTuple(LockManager& locks, PageAllocator& allocator,
     const auto offset = scanPayloadOffset(data, length, table.formatVersion, table.len());
     if (!offset) return false;
     if (!view.isVisible(data, length, table.formatVersion)) {
-        // An index entry with no visible tuple under the key lock may come
-        // from an old prepared writer or an inconsistent index. Leave its
-        // outcome to the heap path.
+        // Do not prove completeness from an index entry that points to an
+        // invisible version. The heap path can find older visible versions.
         return false;
     }
     const CurrentScanTupleBinding tuple(castHeapHeader(data));
@@ -17018,7 +17025,7 @@ static bool probeRecordArrayUniqueIndex(StorageEngine& engine, PageAllocator& he
                     .value_or(record_array_index_key::undecodable());
                 complete = std::equal(candidate.key.begin(), candidate.key.end(), stored.begin(), stored.end());
             };
-            if (!visitIndexedUniqueHeapTuple(engine.getLockManager(), heap, database, table, view,
+            if (!visitVisibleIndexedHeapTuple(engine.getLockManager(), heap, database, table, view,
                                              candidate.value, check)) return false;
             if (decided) return true;
         }
@@ -17040,7 +17047,7 @@ static bool probeRecordArrayUniqueIndex(StorageEngine& engine, PageAllocator& he
         const auto check = [&](uint32_t page, uint16_t slot, const char* data, size_t size) {
             decided = visit(page, slot, data, size);
         };
-        if (!visitIndexedUniqueHeapTuple(engine.getLockManager(), heap, database, table, view, rid, check))
+        if (!visitVisibleIndexedHeapTuple(engine.getLockManager(), heap, database, table, view, rid, check))
             return false;
         if (decided) return true;
     }
@@ -34804,7 +34811,7 @@ DBStatus StorageEngine::insertInternal(
                     const auto physicalKey = primary_key_index::keyForValues(tbl, *index, actualValues);
                     if (!physicalKey.empty() && !primary_key_index::lookupNeedsHeap(tbl, *index, physicalKey)) {
                         const auto visitPosition = [&](int64_t rid) {
-                            return visitIndexedUniqueHeapTuple(lockManager_, *heap, dbname, tbl,
+                            return visitVisibleIndexedHeapTuple(lockManager_, *heap, dbname, tbl,
                                                                *scanView, rid, visitTuple);
                         };
                         if (primary_key_index::sharesPrefix(tbl, physicalKey)) {
@@ -34841,7 +34848,7 @@ DBStatus StorageEngine::insertInternal(
                                 if (number && *number == integerKey->value)
                                     visitTuple(pageId, slot, data, size);
                             };
-                            if (visitIndexedUniqueHeapTuple(lockManager_, *heap, dbname, tbl, *scanView,
+                            if (visitVisibleIndexedHeapTuple(lockManager_, *heap, dbname, tbl, *scanView,
                                                            positions.front(), exact) && *updateConflict) return true;
                         }
                     }
@@ -37473,6 +37480,73 @@ bool completeStoredZonedClockIndex(StorageEngine& engine, const std::string& dat
                                    const TableSchema& schema, const Column& key) {
     return key.storageCodec == Column::StorageCodec::ZonedClock && key.dsize == TIMETZ_SIZE &&
         completeStoredRangeIndex(engine, database, schema, key);
+}
+
+std::optional<std::vector<HeapScanRow>> readStoredRecordArrayPoint(
+    StorageEngine& engine, const std::string& database, const TableSchema& schema,
+    const StoredRecordArrayPoint& point, size_t byteBudget) {
+    if (point.ordinal >= schema.len() || schema.cols[point.ordinal].dataName != point.column ||
+        schema.cols[point.ordinal].generatedKind || schema.isUnlogged ||
+        engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE ||
+        engine.rlsAppliesTo(database, schema.tablename) ||
+        !engine.getInheritedChildren(database, schema.tablename).empty() ||
+        primary_key_index::singleKeyColumn(schema) == point.ordinal ||
+        !completeStoredRangeIndex(engine, database, schema, schema.cols[point.ordinal])) return {};
+    const auto fence = engine.indexReadSnapshotFence(database);
+    if (!fence) return {};
+    const auto* view = engine.getCurrentReadView();
+    if (!view || !view->commitLog) return {};
+    const auto* index = engine.getSecondaryIndex(database, schema.tablename, point.column);
+    if (!index || !index->usesRecordArrayCandidates()) return {};
+    const std::vector<size_t> columns{point.ordinal};
+    const StoredUniqueKeyComparison comparison(engine, database, schema, columns);
+    const auto declaration = comparison.declaration(0);
+    if (!declaration || declaration->actualOid != point.declaration->actualOid) return {};
+    const auto spec = comparison.singleIndexSpec();
+    if (spec.empty()) return {};
+
+    constexpr size_t maxRows = 16, maxPages = 12;
+    std::vector<BPTree::LeafEntry> candidates;
+    checkForQueryInterrupt();
+    if (index->readRecordArrayCandidates(point.value, spec, maxRows, maxPages, candidates) !=
+            BPTree::LeafEntriesResult::Complete) return {};
+    std::vector<HeapScanRow> rows;
+    rows.reserve(candidates.size());
+    const auto buffers = candidates.capacity() * sizeof(BPTree::LeafEntry) + rows.capacity() * sizeof(HeapScanRow);
+    if (buffers > byteBudget) return {};
+    byteBudget -= buffers;
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.value < b.value; });
+    if (!candidates.empty()) {
+        auto* allocator = engine.getPageAllocator(database, schema.tablename);
+        if (!allocator) return {};
+        for (const auto& entry : candidates) {
+            checkForQueryInterrupt();
+            if (entry.value <= 0 || (!rows.empty() && rows.back().rid == entry.value)) return {};
+            HeapScanRow row;
+            row.rid = entry.value;
+            if (!visitVisibleIndexedHeapTuple(engine.getLockManager(), *allocator, database, schema,
+                    *view, entry.value, [&](uint32_t, uint16_t, const char* payload, size_t length) {
+                        row.data.assign(payload, length);
+                        row.nulls.resize(schema.len());
+                        for (size_t i = 0; i < schema.len(); ++i)
+                            row.nulls[i] = dbms::isNull(g_scanHeapTuple, static_cast<int>(i));
+                    }) || row.nulls[point.ordinal]) return {};
+            const auto size = row.data.capacity() + row.nulls.capacity() / 8;
+            if (size > byteBudget) return {};
+            byteBudget -= size;
+            detail::ScopedStoredRowNullBitmap nulls(schema, row.nulls);
+            const auto text = detail::readStoredProjectionText(engine, database, schema, point.ordinal, row.data);
+            const auto stored = record_array_index_key::encode(spec, text)
+                .value_or(record_array_index_key::undecodable());
+            // In particular a stale RID must not turn a nonempty bucket
+            // into an apparent SQL miss. Retry from the heap as a unit.
+            if (!std::equal(entry.key.begin(), entry.key.end(), stored.begin(), stored.end())) return {};
+            rows.push_back(std::move(row));
+        }
+    }
+    if (engine.indexReadSnapshotFence(database) != fence) return {};
+    recordTableScan(database, schema.tablename, rows.size(), true, false);
+    return rows;
 }
 
 std::optional<std::string> constantStoredZonedClockInput(StorageEngine& engine,

@@ -38,6 +38,7 @@
 #include "types/jsonb.h"
 #include "common/TemporalStorageCodec.h"
 #include "commands/StoredZonedClockPredicate.h"
+#include "commands/StoredRecordArrayPoint.h"
 #include "access/BPTree.h"
 #include "access/PrimaryKeyIndex.h"
 #include "access/HashIndex.h"
@@ -6443,6 +6444,161 @@ private:
     bool locked_ = false, fallbackOpened_ = false, usedIndex_ = false;
 };
 
+struct BoundRecordArrayPoint {
+    StoredRecordArrayPoint point;
+    const NamedRecordInputCast* input;
+};
+
+static std::optional<BoundRecordArrayPoint> storedRecordArrayPoint(const TableSchema& schema,
+        const Expr* predicate, size_t sourceOrdinal) {
+    const auto* equality = dynamic_cast<const BinaryOpExpr*>(predicate);
+    if (!equality || equality->op != "=" || equality->preparedSubquery || equality->rowComparison ||
+        equality->predicateCollation || !equality->comparison || !equality->comparison->strict ||
+        !isNamedRecordArrayComparison(*equality->comparison)) return {};
+    const auto* ref = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
+    const auto* input = equality->right.get();
+    if (!ref) {
+        ref = dynamic_cast<const ColumnRefExpr*>(input);
+        input = equality->left.get();
+    }
+    if (!ref || ref->generatedRead || ref->generatedBaseDeclaration || !ref->binding ||
+        ref->binding->scopeDepth || ref->binding->mergedUsing || ref->binding->sourceOrdinal != sourceOrdinal)
+        return {};
+    const auto ordinal = ref->binding->columnOrdinal;
+    const auto& declaration = ref->binding->typeMetadata;
+    if (!detail::storedRecordArrayElementDeclaration(schema, ordinal, declaration)) return {};
+    const auto* cast = dynamic_cast<const NamedRecordInputCast*>(input);
+    const auto* literal = cast ? dynamic_cast<const LiteralExpr*>(cast->operand.get()) : nullptr;
+    if (!literal || literal->preparedSubquery || cast->preparedSubquery || !cast->arrayDeclaration ||
+        cast->arrayDeclaration->actualOid != declaration->actualOid || !literal->typeName.empty() ||
+        literal->value.empty() || literal->value.front() != '\'') return {};
+    return BoundRecordArrayPoint{{ordinal, schema.cols[ordinal].dataName, declaration, {}}, cast};
+}
+
+class StoredRecordArrayPointScanOp final : public Operator {
+public:
+    StoredRecordArrayPointScanOp(StorageEngine& engine, std::string database, const TableSchema& schema,
+                                 BoundRecordArrayPoint point, std::shared_ptr<const PreparedQuery> owner, OpPtr fallback)
+        : engine_(engine), database_(std::move(database)), table_(schema.tablename),
+          relationId_(schema.physicalRelationId), point_(std::move(point)), owner_(std::move(owner)),
+          fallback_(std::move(fallback)) {}
+    ~StoredRecordArrayPointScanOp() override { try { close(); } catch (...) {} }
+
+    bool open() override {
+        OpenInstrument instrument(this);
+        close();
+        clearError();
+        usedIndex_ = false;
+        if (!engine_.lockDataRelation(database_, table_))
+            throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
+        locked_ = true;
+        schema_ = engine_.getTableSchema(database_, table_);
+        if (schema_.physicalRelationId == relationId_) {
+            engine_.noteQuerySnapshot();
+            if (auto key = inputValue()) {
+                auto point = point_.point;
+                point.value = std::move(*key);
+                if (auto rows = readStoredRecordArrayPoint(engine_, database_, schema_, point, sortWorkMemBytes())) {
+                    rows_ = std::move(*rows);
+                    fetched_ = rows_.size();
+                    usedIndex_ = true;
+                    return true;
+                }
+            }
+        }
+        unlock();
+        fallbackOpen_ = true;
+        return fallback_->open() || propagateChildError(fallback_.get(), "record array heap source failed");
+    }
+    bool next(std::string& row) override {
+        NextInstrument instrument(this);
+        if (fallbackOpen_) {
+            instrument.emitted = fallback_->next(row);
+            if (!instrument.emitted && fallback_->hasError())
+                return propagateChildError(fallback_.get(), "record array heap source failed");
+            return instrument.emitted;
+        }
+        if (position_ == rows_.size()) return false;
+        auto& stored = rows_[position_++];
+        if (deferProjection_) row = std::move(stored.data);
+        else {
+            detail::ScopedStoredRowNullBitmap nulls(schema_, stored.nulls);
+            bool ok = false;
+            row = engine_.resolveToastValues(database_, table_, stored.data, schema_, &ok);
+            if (!ok) throw DbError("XX001", "TOAST value read failed");
+        }
+        instrument.emitted = true;
+        return true;
+    }
+    ScanOrigin scanOrigin() const override {
+        if (fallbackOpen_) return fallback_->scanOrigin();
+        return {&engine_, database_, table_, position_ ? rows_[position_ - 1].rid : 0};
+    }
+    bool lastColumnIsNull(size_t ordinal) const override {
+        if (fallbackOpen_) return fallback_->lastColumnIsNull(ordinal);
+        return position_ && ordinal < rows_[position_ - 1].nulls.size() && rows_[position_ - 1].nulls[ordinal];
+    }
+    bool lastStoredNullBitmap(std::vector<bool>& bitmap) const override {
+        if (fallbackOpen_) return fallback_->lastStoredNullBitmap(bitmap);
+        if (!position_) return false;
+        bitmap = rows_[position_ - 1].nulls;
+        return true;
+    }
+    void close() override {
+        rows_.clear();
+        position_ = 0;
+        unlock();
+        if (std::exchange(fallbackOpen_, false)) fallback_->close();
+    }
+    std::string preparedPlanNodeName() const override { return "RecordArrayIndexLookup"; }
+    std::map<std::string, std::string> preparedPlanAttributes() const override {
+        return {{"usedIndex", usedIndex_ ? "true" : "false"}, {"column", point_.point.column},
+                {"heapRowsFetched", std::to_string(usedIndex_ ? fetched_ : 0)}};
+    }
+    std::vector<Operator*> preparedPlanChildren() const override {
+        return usedIndex_ ? std::vector<Operator*>{} : std::vector<Operator*>{fallback_.get()};
+    }
+    std::vector<IOperator*> children() override {
+        return usedIndex_ ? std::vector<IOperator*>{} : std::vector<IOperator*>{fallback_.get()};
+    }
+    TableScanOp& deferStoredProjection() {
+        deferProjection_ = true;
+        return static_cast<TableScanOp&>(*fallback_);
+    }
+private:
+    std::optional<std::string> inputValue() const {
+        // Evaluate only when the source opens. Failed conversions still
+        // belong to the ordinary filter, which may never need the literal.
+        try {
+            ExprEvaluator evaluator;
+            evaluator.setCurrentDB(database_);
+            auto value = evaluator.eval(point_.input, RowContext{});
+            if (!value.isNull && value.compound && value.compound->type &&
+                value.compound->type->actualOid == point_.point.declaration->actualOid)
+                return std::move(value.value);
+        } catch (const DbError& error) {
+            if (error.sqlState().compare(0, 2, "22") != 0 && error.sqlState() != "54000") throw;
+        }
+        return {};
+    }
+    void unlock() {
+        if (!std::exchange(locked_, false)) return;
+        auto& locks = engine_.getLockManager();
+        locks.setResourceNamespace(database_);
+        locks.unlock(table_);
+    }
+    StorageEngine& engine_;
+    std::string database_, table_;
+    uint64_t relationId_;
+    BoundRecordArrayPoint point_;
+    std::shared_ptr<const PreparedQuery> owner_; // owns point_.input
+    OpPtr fallback_;
+    TableSchema schema_;
+    std::vector<HeapScanRow> rows_;
+    size_t position_ = 0, fetched_ = 0;
+    bool locked_ = false, fallbackOpen_ = false, usedIndex_ = false, deferProjection_ = false;
+};
+
 static bool localViewColumn(const QueryColumnBinding& binding, const PreparedQuery::SourceRange& range) {
     return !binding.scopeDepth && !binding.mergedUsing && binding.sourceOrdinal == range.ordinal &&
         binding.columnOrdinal < range.columns.size();
@@ -6718,6 +6874,16 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
             for (const auto& sourceRange : query->sourceRanges) {
                 if (sourceRange.owner != select || sourceRange.source != select->fromClause.get() ||
                     sourceRange.cteStatement || sourceRange.viewQuery) continue;
+                if (schema.physicalRelationId && schema.formatVersion == DATA_FILE_FORMAT_VERSION &&
+                    schema.partitionType == TableSchema::PartitionType::None && !schema.isTemporary &&
+                    std::none_of(schema.cols.begin(), schema.cols.end(), [](const Column& column) {
+                        return column.generatedKind == 'v';
+                    })) {
+                    if (auto point = storedRecordArrayPoint(schema, select->whereClause.get(), sourceRange.ordinal)) {
+                        return std::make_unique<StoredRecordArrayPointScanOp>(*engine, database, schema,
+                                                                              std::move(*point), query, std::move(source));
+                    }
+                }
                 if (auto range = storedBtreeRange(*engine, database, schema,
                         select->whereClause.get(), sourceRange.ordinal, false, query.get())) {
                     return std::make_unique<StoredBtreeRangeScanOp>(*engine, database, schema, std::move(*range), heap());
@@ -7875,8 +8041,12 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
                                     sourceSchema, std::move(source), state->projectedPhysicalColumns);
     if (!dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get())) state->projectedPhysicalColumns.clear();
     state->preparePhysicalProjection();
-    if (state->physicalProjection && typeid(*source) == typeid(TableScanOp))
-        static_cast<TableScanOp&>(*source).readProjectedInputs_ = true;
+    if (state->physicalProjection) {
+        if (typeid(*source) == typeid(TableScanOp))
+            static_cast<TableScanOp&>(*source).readProjectedInputs_ = true;
+        else if (auto* lookup = dynamic_cast<StoredRecordArrayPointScanOp*>(source.get()))
+            lookup->deferStoredProjection().readProjectedInputs_ = true;
+    }
     if (select->selectList.empty() && !select->whereClause && !select->having &&
         state->keys.empty() && state->aggregates.empty() && state->windowStages.empty() &&
         typeid(*source) == typeid(TableScanOp)) {

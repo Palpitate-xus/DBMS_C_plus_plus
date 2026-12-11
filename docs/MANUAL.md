@@ -4029,6 +4029,17 @@ REINDEX INDEX weighed_orders_unique_items;
 
 此方式适用于首字段为整数或 `numeric`，其余字段为受支持的整数、`numeric`、布尔值或普通文本的扁平记录清单。不包括嵌套字段、显式排序规则、多列键或带附加列的索引。索引命中仍要核对整张清单。数据库确认视图未变化且没有并发事务影响时，未命中可结束查重。普通查询仍不能借此按清单排序或按范围查找。新版索引文件不能直接用旧程序打开。[测试范围](test-report.md#record-array-disk-keys-20261211)
 
+<a id="find-order-by-record-array"></a>
+### 按包裹清单查找订单
+
+沿用上例的 `weighed_orders_unique_items`。直接用一张清单作等值条件，可以用新版索引找订单。下面的查询返回订单 `1`，即使当时保存的重量写作 `1.0`。
+
+```sql
+SELECT id FROM weighed_orders WHERE items = '{"(1.00,纸箱)"}';
+```
+
+比较仍按原值和下标进行，能区分空清单、清单内的空项和整列 `NULL`。此方式适用于普通单表查询，用整列与清单字面量直接比较。有并发写入影响视图、查询使用旧快照或旧索引、需要按行权限筛选时，数据库仍走原来的读取路径。范围查询、按索引排序和 `FOR UPDATE` 不使用这项改进。[测试范围](test-report.md#record-array-point-20261211)
+
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段
 

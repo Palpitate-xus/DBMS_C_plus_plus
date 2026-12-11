@@ -38,12 +38,18 @@ void concurrentWorker(const std::string& phase,const fs::path& root){
         if(higher){check(restored,"foreign xid above image H permits real restore");checkSource(state(),source);}else{check(!restored,"existing foreign xid at/below image H strictly rejects");verifyUnchangedTarget(before,identity);check(bytes(".txnid")==counter,"rejected restore does not advance durable global counter");}
         hold.finish();hold.verify();std::cout<<"RESTORE_ADMISSION_ACTIVE phase="<<phase<<" xid="<<hold.xid<<" image_floor="<<source.tx<<" restored="<<restored<<" foreign_view_unchanged=1\n";
     }else{
-        check(phase=="gap-low","only fixed concurrency worker mode");ForeignHold hold(true);std::thread restorer;std::exception_ptr restoreError;bool restored=false;std::atomic<bool> staged{false};
+        check(phase=="gap-low","only fixed concurrency worker mode");
+        const auto beforeFence = g_engine.indexReadSnapshotFence(DB);
+        check(beforeFence.has_value(), "settled index snapshot before starting the new owner");
+        ForeignHold hold(true);std::thread restorer;std::exception_ptr restoreError;bool restored=false;std::atomic<bool> staged{false};
         struct JoinAll{ForeignHold& hold;std::thread& restorer;~JoinAll(){releaseGap();if(restorer.joinable())restorer.join();hold.finish();}}join{hold,restorer};
         {std::unique_lock<std::mutex> l(gap.mutex);check(gap.cv.wait_for(l,std::chrono::seconds(10),[]{return gap.allocated;}),"real nextTxId returned before active registration");check(gap.actualLock!=nullptr&&gap.xid>0&&gap.xid<=source.tx,"actual held shared mutex and genuinely conflicting allocated xid observed");}
+        check(!g_engine.indexReadSnapshotFence(DB), "an allocated but unregistered XID cannot certify an index snapshot");
         const auto counter=bytes(".txnid");restorer=std::thread([&]{try{watchRestoreExclusive=true;restored=g_engine.physicalRestore(DB,(root/"image").string(),[&](uint64_t){staged.store(true);return true;});watchRestoreExclusive=false;}catch(...){restoreError=std::current_exception();}{std::lock_guard<std::mutex> l(gap.mutex);gap.restoreDone=true;gap.cv.notify_all();}});
         bool blockedAtActualLock=false;{std::unique_lock<std::mutex> l(gap.mutex);check(gap.cv.wait_for(l,std::chrono::seconds(10),[]{return gap.writeAttempted||gap.restoreDone;}),"restore actual admission attempt or terminal observed");blockedAtActualLock=gap.writeAttempted&&gap.writeObservedBusy&&!gap.writeAcquired&&!gap.restoreDone&&!staged.load();gap.release=true;gap.cv.notify_all();}
         restorer.join();if(restoreError)std::rethrow_exception(restoreError);check(blockedAtActualLock,"actual matching admission mutex is read-held at restore exclusive boundary");check(staged.load()&&!restored,"after actual registration restore sees low active owner and rejects before publish");check(bytes(".txnid")==counter,"gap rejection preserves durable counter after real allocation");verifyUnchangedTarget(before,identity);hold.finish();hold.verify();check(hold.xid==gap.xid,"published real owner is exactly wrapped allocator result");std::cout<<"RESTORE_ADMISSION_GAP xid="<<hold.xid<<" image_floor="<<source.tx<<" actual_shared_mutex_busy=1 matching_exclusive_attempt=1 restored=0\n";
+        const auto afterFence = g_engine.indexReadSnapshotFence(DB);
+        check(afterFence && *afterFence > *beforeFence, "a settled index snapshot resumes at the new allocation mark");
     }
     check(inventory(root/"image")==imageBefore,"whole source image immutable across concurrent admission");
 }

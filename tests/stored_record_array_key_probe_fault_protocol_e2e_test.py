@@ -52,6 +52,8 @@ def main():
         sql('''INSERT INTO probe_items VALUES (1,'{"(9.0,probe_bad_tail)"}'),(2,'{"(1.0,hit)"}')''', 'INSERT 0 2')
         hit = '''INSERT INTO probe_items VALUES (3,'{"(1.0,hit)"}')'''
         different_spelling = '''INSERT INTO probe_items VALUES (3,'{"(1.00,hit)"}')'''
+        lookup = '''SELECT k FROM probe_items WHERE parts='{"(1.00,hit)"}' '''
+        no_match = '''SELECT k FROM probe_items WHERE parts='{"(7.0,new)"}' '''
         one, both = [['2']], [['1'], ['2']]
         stop()
         [table] = home.rglob('probe_items.dt')
@@ -70,6 +72,8 @@ def main():
         sql(hit, state='23505')
         sql(different_spelling, state='23505' if typed else 'XX001')
         if typed:
+            sql(lookup, 'SELECT 1', rows=one)
+            sql(no_match, 'SELECT 0', rows=[])
             # A fresh key has no position in either bucket. A current,
             # quiescent probe must not scan an unrelated damaged record.
             sql("""INSERT INTO probe_items VALUES (3,'{"(7.0,new)"}')""", 'INSERT 0 1')
@@ -112,6 +116,7 @@ def main():
         sql(hit, state='23505')
         sql(different_spelling, state='23505')
         sql(hit + ' ON CONFLICT(parts) DO NOTHING', 'INSERT 0 0')
+        sql(lookup, 'SELECT 1', rows=one)
         sql('SELECT k FROM probe_items ORDER BY k', 'SELECT 2', rows=both)
         sql('REINDEX INDEX probe_unique', 'REINDEX')
         sql(hit, state='23505')

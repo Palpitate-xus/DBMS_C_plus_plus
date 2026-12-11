@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 清单不能重复时，1.0 和 1.00 算同一个重量
+
+两张包裹清单如果只差重量的写法，数据库会拒绝存入重复清单。重建用于防止重复的索引时，也会检查旧数据。
+
+[使用说明](../MANUAL.md#unique-record-arrays) · [测试结果](../test-report.md#stored-record-array-unique-20261211) · [耗时](../performance-report-2026-10-30.md#stored-record-array-unique-cost-20261211)
+
 ## 2026-12-11 · 内存较小时，给清单排序比以前快
 
 数据库借用磁盘给清单排序时，不再为每个包裹重复写下重量、备注这些字段的说明。结果顺序不变。
