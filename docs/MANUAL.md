@@ -2907,6 +2907,18 @@ SELECT DEPT, TEAM, COUNT(*) FROM employees GROUP BY CUBE (DEPT, TEAM);
 SELECT DEPT, COUNT(*) FROM employees GROUP BY GROUPING SETS ((DEPT), ());
 ```
 
+<a id="distinct-grouping-sets"></a>
+
+多套小计规则可以放在同一个 `GROUP BY` 中。如果它们都生成部门小计，`GROUP BY DISTINCT` 可以只算一次。
+
+```sql
+SELECT dept, team, GROUPING(dept, team) AS subtotal_kind, count(*) AS n
+FROM employees
+GROUP BY DISTINCT ROLLUP(dept), ROLLUP(dept, team);
+```
+
+这条查询仍分别返回团队小计、部门小计和总计。`GROUP BY ALL` 或省略修饰词会保留重复规则。`GROUP BY DISTINCT` 不等同于 `SELECT DISTINCT`，不同规则即使算出一样的值也各保留一行。实际为 `NULL` 的分组值可用 `GROUPING()` 和小计补出的 `NULL` 区分。[测试报告](test-report.md#distinct-grouping-sets-20261211)
+
 <a id="order-number-range"></a>
 要查订单编号的范围，可以在一条查询中取最小值和最大值。下面的例子只看编号大于等于 100、小于 200 的订单。
 

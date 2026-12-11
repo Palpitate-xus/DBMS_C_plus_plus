@@ -26,11 +26,12 @@ class Checks:
         tags = [body.rstrip(b"\0").decode() for kind, body in messages if kind == b"C"]
         assert tags == ([tag] if tag else []) and messages[-1] == (b"Z", ready), (sql, tags, messages[-1])
         decoded = self.client.data_row_values(messages)
+        integer_widths = {20: 8, 21: 2, 23: 4}
         def cell(value, oid):
             if value is None:
                 return None
-            if fmt == 1 and oid == 23:
-                return int(value).to_bytes(4, "big", signed=True)
+            if fmt == 1 and oid in integer_widths:
+                return int(value).to_bytes(integer_widths[oid], "big", signed=True)
             return str(value).encode()
         expected = [[cell(v, fields[i][1] if fields else None) for i, v in enumerate(row)] for row in rows]
         if unordered:
@@ -41,7 +42,7 @@ class Checks:
         if fields is not None:
             found = self.client.row_description_fields(messages)
             described = [(f[0].decode(), f[3], f[4], f[-1]) for f in found]
-            wanted = [(name, oid, 4 if oid == 23 else -1, fmt or 0) for name, oid in fields]
+            wanted = [(name, oid, integer_widths.get(oid, -1), fmt or 0) for name, oid in fields]
             assert described == wanted, (sql, described, wanted)
 
 

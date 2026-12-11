@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · `GROUP BY DISTINCT` 去掉重复统计规则
+
+PostgreSQL 18.6 在分组展开之后保留或去掉重复定义，并在去重前检查展开上限。本库先核对原始数量，选择 `DISTINCT` 时可在组合过程中合并重复的规则。受测普通表、继承表、共同表表达式和视图与参考结果一致。对连接来源和无 `FROM` 查询的通用分组执行仍不等价。[PostgreSQL 分组规则](https://www.postgresql.org/docs/18/queries-table-expressions.html#QUERIES-GROUPING-SETS) · [验证](test-report.md#distinct-grouping-sets-20261211) · [耗时](performance-report-2026-10-30.md#distinct-grouping-sets-cost-20261211)
+
 ## 2026-12-11 · 查找子表按父表定位
 
 PostgreSQL 18.6 使用父表编号查询 `pg_inherits` 索引。本库仍使用原有关系文件，改为复用按父表整理的内容，避免小查询反复打开并解析整个文件。没有实现 PostgreSQL 的目录 MVCC、通用计划失效或并发分区解除。[PostgreSQL 18.6 查询子表](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_inherits.c) · [验证](test-report.md#inheritance-adjacency-20261211) · [耗时](performance-report-2026-10-30.md#inheritance-adjacency-cost-20261211)

@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Combine grouping sets and remove repeated definitions before aggregation",
+      "gap_ids": ["QRY-07"],
+      "status": "partial",
+      "evidence": ["src/parser/GroupingSetSyntax.h", "src/parser/parser.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/grouping_set_expansion_test.cpp", "tests/distinct_grouping_sets_protocol_e2e_test.py"],
+      "verification": [
+        "Expand combinations and nested definitions using bound grouping expressions, enforce the raw-set limit, and compact duplicate definitions only for GROUP BY DISTINCT.",
+        "Retain identical rows from different grouping sets, preserve ALL multiplicities and empty totals, and verify result metadata, plan counts, and crash rollback."
+      ]
+    },
+    {
       "issue": "2026-12-11 Reuse versioned parent-to-child lookups for traditional inheritance",
       "gap_ids": ["CAT-12", "QRY-12"],
       "status": "partial",

@@ -1,3 +1,4 @@
+#include "parser/GroupingSetSyntax.h"
 #include "commands/InheritedRelationNames.h"
 #include "parser/RelationTarget.h"
 #include "catalog/pg_owned_catalog_query.h"
@@ -6307,15 +6308,20 @@ static bool handleExplain(const string& sql, Session& s) {
        dynamic_cast<dbms::UpdateStmt*>(explained.stmt.get()) || dynamic_cast<dbms::DeleteStmt*>(explained.stmt.get())))
         return explainPreparedDmlQuery(s,inner,opts,isJson);
     auto* explainedSelect = explained.success ? dynamic_cast<dbms::SelectStmt*>(explained.stmt.get()) : nullptr;
+    const bool explicitGrouping = explainedSelect && any_of(explainedSelect->groupByElems.begin(),
+        explainedSelect->groupByElems.end(), [](const auto& item) {
+            return item.kind != dbms::SelectStmt::GroupByElem::Kind::Plain;
+        });
     if (explainedSelect && (!explainedSelect->groupBy.empty() || !explainedSelect->groupByElems.empty()) &&
         explainedSelect->fromClause && explainedSelect->fromClause->type == dbms::FromItem::Type::Table &&
-        !explainedSelect->fromClause->only && explainedSelect->ctes.empty()) {
+        explainedSelect->ctes.empty()) {
         const auto table = resolveTableName(s, explainedSelect->fromClause->tableName, true);
         const auto schema = g_engine.getTableSchema(s.currentDB, table);
         if (schema.tablename == table && schema.partitionType == dbms::TableSchema::PartitionType::None &&
-            !g_engine.getInheritedChildren(s.currentDB, table).empty()) {
+            (explicitGrouping || (!explainedSelect->fromClause->only &&
+                !g_engine.getInheritedChildren(s.currentDB, table).empty()))) {
             if (!canPlanInheritedGroupForExplain(*explainedSelect, inner))
-                throw dbms::DbError("0A000", "EXPLAIN requires additional planning for this inherited grouping query");
+                throw dbms::DbError("0A000", "EXPLAIN requires additional planning for this grouping query");
             dbms::OpPtr plan;
             {
                 struct PlanningScope {
@@ -6328,7 +6334,7 @@ static bool handleExplain(const string& sql, Session& s) {
                     throw dbms::DbError("42601", "unterminated comment in explained query");
                 if (executeInternal(query.substr(begin), s, nullptr, &plan)) return true;
             }
-            if (!plan) throw dbms::DbError("0A000", "EXPLAIN requires an executable inherited grouping plan");
+            if (!plan) throw dbms::DbError("0A000", "EXPLAIN requires an executable grouping plan");
             return publishExplainPlan([&] { return std::move(plan); }, inner, s, opts, isJson, table, false);
         }
     }
@@ -35396,66 +35402,102 @@ static bool executeInternal(const string& rawSql, Session& s,
         vector<string> groupByCols;
         vector<vector<string>> groupingSets;
         bool isGroupingSets = false;
+        bool extendedGroupingSyntax = false;
+        shared_ptr<dbms::PreparedQuery> groupingDeclaration;
+        const auto boundGroupingDeclaration = [&]() {
+            if (!groupingDeclaration)
+                groupingDeclaration = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
+            return groupingDeclaration;
+        };
         if (groupPos != string::npos) {
             size_t groupEnd = (havingPos != string::npos) ? havingPos
                             : (orderPos != string::npos) ? orderPos
                             : (limitPos != string::npos) ? limitPos
                             : (offsetPos != string::npos) ? offsetPos : sql.size();
             string groupRest = trim(sql.substr(groupPos + 8, groupEnd - groupPos - 8));
-            // Detect ROLLUP / CUBE / GROUPING SETS
-            // PG accepts an optional space after the keyword: ROLLUP (g).
-            auto kwForm = [](const string& text, const string& kw) -> string {
-                if (text.substr(0, kw.size()) != kw) return "";
-                size_t after = kw.size();
-                while (after < text.size() && isspace(static_cast<unsigned char>(text[after]))) ++after;
-                if (after >= text.size() || text[after] != '(') return "";
-                return text.substr(0, after);
-            };
-            const string rollupKw = kwForm(groupRest, "rollup");
-            const string cubeKw = kwForm(groupRest, "cube");
-            const string gsKw = kwForm(groupRest, "grouping sets");
-            if (!rollupKw.empty()) {
-                string inner = groupRest.substr(rollupKw.size() + 1);
-                if (!inner.empty() && inner.back() == ')') inner.pop_back();
-                groupByCols = splitSelectColumns(inner);
-                // Generate grouping sets: (a,b,c), (a,b), (a), ()
-                for (size_t i = groupByCols.size(); i > 0; --i) {
-                    vector<string> set;
-                    for (size_t j = 0; j < i; ++j) set.push_back(groupByCols[j]);
-                    groupingSets.push_back(set);
+            const auto tokens = dbms::SQLParser::tokenize(groupRest);
+            size_t groupStart = 0;
+            auto syntax = dbms::grouping_syntax::Reader(tokens).read(groupStart);
+            if (groupStart != tokens.size()) throw dbms::DbError("42601", "invalid GROUP BY clause");
+            using GroupKind = dbms::grouping_syntax::Item::Kind;
+            if (syntax.explicitSets || syntax.quantified || any_of(syntax.items.begin(), syntax.items.end(),
+                    [](const auto& item) { return item.kind != GroupKind::Key; })) {
+                extendedGroupingSyntax = true;
+                isGroupingSets = syntax.explicitSets;
+                const auto boundColumnIdentity = [](const dbms::ColumnRefExpr& field) {
+                    if (!field.binding) throw dbms::DbError("XX000", "grouping key lost its source binding");
+                    const auto& binding = *field.binding;
+                    return to_string(binding.scopeDepth) + ":" + to_string(binding.sourceOrdinal) + ":" +
+                        to_string(binding.columnOrdinal) + ":" + binding.declaredType;
+                };
+                map<string, size_t> keyIds;
+                vector<size_t> occurrences;
+                const auto addKey = [&](string identity, string body) {
+                    const auto [found, inserted] = keyIds.emplace(std::move(identity), groupByCols.size());
+                    occurrences.push_back(found->second);
+                    if (inserted) groupByCols.push_back(std::move(body));
+                };
+                // Simple identifiers already have a checked physical range
+                // and ordinal here, including input-over-output precedence.
+                // Don't bind the whole SELECT just to identify repeated uses
+                // of one such key. Cache the spelling lookup within the list.
+                vector<string> bodies;
+                vector<const dbms::Column*> physicalKeys;
+                map<string, const dbms::Column*> keyColumns;
+                for (const auto& span : syntax.keys) {
+                    auto& body = bodies.emplace_back(dbms::grouping_syntax::render(tokens, span));
+                    const auto [cached, inserted] = keyColumns.emplace(body, nullptr);
+                    if (inserted) cached->second = boundSourceColumn(body);
+                    physicalKeys.push_back(cached->second);
                 }
-                groupingSets.push_back({});
-                isGroupingSets = true;
-            } else if (!cubeKw.empty()) {
-                string inner = groupRest.substr(cubeKw.size() + 1);
-                if (!inner.empty() && inner.back() == ')') inner.pop_back();
-                groupByCols = splitSelectColumns(inner);
-                size_t n = groupByCols.size();
-                for (size_t mask = 0; mask < (1u << n); ++mask) {
-                    vector<string> set;
-                    for (size_t i = 0; i < n; ++i) {
-                        if (mask & (1u << i)) set.push_back(groupByCols[i]);
+                if (all_of(physicalKeys.begin(), physicalKeys.end(), [](const auto* key) { return key != nullptr; })) {
+                    for (const auto* key : physicalKeys) addKey(key->dataName, dbms::SQLParser::quoteIdentifier(key->dataName));
+                } else {
+                    const auto prepared = boundGroupingDeclaration();
+                    const auto* selected = dynamic_cast<const dbms::SelectStmt*>(prepared->ast.get());
+                    if (!selected || selected->groupBy.size() != syntax.keys.size())
+                        throw dbms::DbError("0A000", "grouping expressions need a bound SELECT source");
+                    const auto projections = prepared->projectionBindings.find(selected);
+                    for (size_t i = 0; i < syntax.keys.size(); ++i) {
+                        const dbms::Expr* expression = selected->groupBy[i].get();
+                        dbms::ColumnRefExpr starColumn;
+                        string body = std::move(bodies[i]);
+                        if (const auto* ordinal = dynamic_cast<const dbms::LiteralExpr*>(expression);
+                                ordinal && ordinal->typeName.empty() && !ordinal->value.empty() &&
+                                ordinal->value.find_first_not_of("0123456789") == string::npos) {
+                            size_t position = 0;
+                            const auto end = ordinal->value.data() + ordinal->value.size();
+                            const auto converted = from_chars(ordinal->value.data(), end, position);
+                            if (converted.ec != errc{} || !position || projections == prepared->projectionBindings.end() ||
+                                position > projections->second.size())
+                                throw dbms::DbError("42P10", "GROUP BY position is not in select list");
+                            const auto& target = projections->second[position - 1];
+                            expression = target.expression;
+                            if (target.column) {
+                                starColumn.binding = target.column;
+                                const auto& range = prepared->sourceRanges.at(target.column->sourceOrdinal);
+                                const auto& name = range.columns.at(target.column->columnOrdinal).name;
+                                body = dbms::SQLParser::quoteIdentifier(name);
+                                if (!range.name.empty()) body = dbms::SQLParser::quoteIdentifier(range.name) + '.' + body;
+                                expression = &starColumn;
+                            } else {
+                                if (!expression || expression->sourceBegin >= expression->sourceEnd ||
+                                    expression->sourceEnd > effectiveRawSql.size())
+                                    throw dbms::DbError("0A000", "GROUP BY output expression has no usable source");
+                                body = effectiveRawSql.substr(expression->sourceBegin, expression->sourceEnd - expression->sourceBegin);
+                            }
+                        }
+                        if (const auto* physical = boundSourceColumn(body))
+                            body = dbms::SQLParser::quoteIdentifier(physical->dataName);
+                        addKey(dbms::ExprHelper::preparedSortExpressionIdentity(expression, *prepared,
+                            boundColumnIdentity, s.currentDB, &g_engine, false, selected), std::move(body));
                     }
-                    groupingSets.push_back(set);
                 }
-                isGroupingSets = true;
-            } else if (!gsKw.empty()) {
-                string inner = groupRest.substr(gsKw.size() + 1);
-                if (!inner.empty() && inner.back() == ')') inner.pop_back();
-                set<string> seenCols;
-                for (const auto& entry : splitSelectColumns(inner)) {
-                    vector<string> keys;
-                    if (!entry.empty() && entry.front() == '(' &&
-                        findMatchingParen(entry, 0) == entry.size() - 1) {
-                        keys = splitSelectColumns(trim(entry.substr(1, entry.size() - 2)));
-                    } else {
-                        keys.push_back(entry);
-                    }
-                    for (const auto& key : keys)
-                        if (seenCols.insert(key).second) groupByCols.push_back(key);
-                    groupingSets.push_back(std::move(keys));
+                const auto expanded = dbms::grouping_syntax::expand(syntax, occurrences);
+                if (isGroupingSets) for (const auto& entry : expanded) {
+                    auto& keys = groupingSets.emplace_back();
+                    for (const auto index : entry) keys.push_back(groupByCols.at(index));
                 }
-                isGroupingSets = true;
             } else {
                 groupByCols = splitSelectColumns(groupRest);
                 // PG semantics: GROUP BY may reference a SELECT-list alias
@@ -35537,7 +35579,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             const auto match = selectAliasMap.find(name->column);
             if (match == selectAliasMap.end()) return;
             if (!checkedGroupAliases) {
-                (void)prepareWindowSourceQuery(s, effectiveRawSql);
+                (void)boundGroupingDeclaration();
                 checkedGroupAliases = true;
             }
             key = match->second;
@@ -35575,14 +35617,20 @@ static bool executeInternal(const string& rawSql, Session& s,
         for (auto& groupingSet : groupingSets)
             setExpressions.push_back(lowerGroupKeys(groupingSet));
         bool groupFunctionallyDependent = false;
-        if (!groupByCols.empty()) {
+        if (!groupByCols.empty() || isGroupingSets) {
             size_t primaryKeyColumns = 0;
             size_t groupedPrimaryKeyColumns = 0;
             for (size_t i = 0; i < tbl.len(); ++i) {
                 if (!tbl.cols[i].isPrimaryKey) continue;
                 ++primaryKeyColumns;
-                if (find(groupExpressions.begin(), groupExpressions.end(),
-                         dbms::SQLParser::quoteIdentifier(tbl.cols[i].dataName)) != groupExpressions.end()) {
+                const auto key = dbms::SQLParser::quoteIdentifier(tbl.cols[i].dataName);
+                // A key only present in some totals cannot justify a bare
+                // column in the other totals. PG uses the intersection of
+                // actual grouping sets for its functional-dependency proof.
+                if (find(groupExpressions.begin(), groupExpressions.end(), key) != groupExpressions.end() &&
+                    all_of(setExpressions.begin(), setExpressions.end(), [&](const auto& keys) {
+                        return find(keys.begin(), keys.end(), key) != keys.end();
+                    })) {
                     ++groupedPrimaryKeyColumns;
                 }
             }
@@ -37938,7 +37986,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     "supported (SQLSTATE 0A000)" << endl;
             return true;
         }
-        if (!groupByCols.empty()) {
+        if (!groupByCols.empty() || isGroupingSets) {
             if (lockingRows) throw dbms::DbError("0A000", "row locking is not allowed with GROUP BY");
             vector<string> groupProtocolColumns;
             vector<string> groupProtocolTypes;
@@ -38160,7 +38208,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                 // normalization. Bind the unmodified tree so GROUPING(o.x)
                 // can share an output slot with GROUPING(x), not just with
                 // one spelling of the same expression.
-                boundGroup = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
+                boundGroup = boundGroupingDeclaration();
                 boundGroupSelect = static_cast<const dbms::SelectStmt*>(boundGroup->ast.get());
             }
             const auto maskKey = [&](const dbms::FunctionCallExpr& mask) {
@@ -38525,13 +38573,17 @@ static bool executeInternal(const string& rawSql, Session& s,
                 }
             }
 
-            const bool completeGroupPlan = !inheritedGroupSources.empty() && groupProjectionComplete &&
+            const bool completedOrdinaryGrouping = groupPlan && extendedGroupingSyntax && canUseVolcanoGroup &&
+                tbl.partitionType == dbms::TableSchema::PartitionType::None && canReadWholeTable(s, tname) &&
+                (s.onlyNext || (originalSelect && originalSelect->fromClause && originalSelect->fromClause->only) ||
+                 g_engine.getInheritedChildren(queryDb, tname).empty());
+            const bool completeGroupPlan = (!inheritedGroupSources.empty() || completedOrdinaryGrouping) && groupProjectionComplete &&
                 derivedGroupExpressions.empty() && !isDistinct && !queryFetchWithTies &&
                 !groupProjectionSources.empty() && groupOrderKeys.size() == orderKeyRefs.size() &&
                 all_of(groupProjectionSources.begin(), groupProjectionSources.end(),
                     [&](size_t source) { return source < groupByCols.size() + pureAgg.size(); });
             if (groupPlan && !completeGroupPlan)
-                throw dbms::DbError("0A000", "EXPLAIN requires a fully planned inherited grouping query");
+                throw dbms::DbError("0A000", "EXPLAIN requires a fully planned grouping query");
             if (isDistinct && boundGroupSelect && any_of(groupOrderKeys.begin(), groupOrderKeys.end(),
                     [](const auto& key) { return key.hiddenCell.has_value(); }))
                 throw dbms::DbError("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list");
@@ -38567,8 +38619,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                 }
                 dbms::OpPtr plan;
                 if (!inheritedGroupSources.empty()) {
-                    auto query = boundGroup ? std::move(boundGroup)
-                        : make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
+                    auto query = boundGroup ? std::move(boundGroup) : boundGroupingDeclaration();
                     dbms::PreparedChildCursorFactory children;
                     if (query->statementOutputs.size() > 1)
                         children = PreparedWithDmlRuntime::groupChildCursorFactory(s, query);

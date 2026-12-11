@@ -1,3 +1,4 @@
+#include "parser/GroupingSetSyntax.h"
 #include "parser.h"
 #include "parser/RelationTarget.h"
 #include "parser/BetweenSyntax.h"
@@ -5048,69 +5049,38 @@ ParseResult SQLParser::parseSelect(const std::string& sql) {
         if (bindingParse && !stmt->whereClause) { r.error = "WHERE requires an expression"; return r; }
     }
 
-    // GROUP BY (with ROLLUP / CUBE / GROUPING SETS support)
+    // One grammar for ordinary grouping and nested grouping sets. Keep
+    // the expression occurrences in SQL order for binding and diagnostics.
     if (pos < tokens.size() && toLower(tokens[pos]) == "group") {
-        ++pos;
-        if (pos < tokens.size() && toLower(tokens[pos]) == "by") ++pos;
-        while (pos < tokens.size()) {
-            std::string w = toLower(tokens[pos]);
-            if (w == "having" || w == "window" || w == "order" || w == "limit" || w == "offset"
-                || w == "union" || w == "intersect" || w == "except" || w == "for") break;
-
-            SelectStmt::GroupByElem elem;
-            if (w == "rollup") {
-                elem.kind = SelectStmt::GroupByElem::Kind::Rollup; ++pos;
-                if (pos < tokens.size() && tokens[pos] == "(") {
-                    ++pos;
-                    while (pos < tokens.size() && tokens[pos] != ")") {
-                        auto expr = parseSimpleExpr(tokens, pos);
-                        if (expr) elem.exprs.push_back(std::move(expr));
-                        if (pos < tokens.size() && tokens[pos] == ",") ++pos;
-                    }
-                    if (pos < tokens.size() && tokens[pos] == ")") ++pos;
-                }
-            } else if (w == "cube") {
-                elem.kind = SelectStmt::GroupByElem::Kind::Cube; ++pos;
-                if (pos < tokens.size() && tokens[pos] == "(") {
-                    ++pos;
-                    while (pos < tokens.size() && tokens[pos] != ")") {
-                        auto expr = parseSimpleExpr(tokens, pos);
-                        if (expr) elem.exprs.push_back(std::move(expr));
-                        if (pos < tokens.size() && tokens[pos] == ",") ++pos;
-                    }
-                    if (pos < tokens.size() && tokens[pos] == ")") ++pos;
-                }
-            } else if (w == "grouping") {
-                elem.kind = SelectStmt::GroupByElem::Kind::GroupingSets; ++pos;
-                if (pos < tokens.size() && toLower(tokens[pos]) == "sets") ++pos;
-                if (pos < tokens.size() && tokens[pos] == "(") {
-                    ++pos;
-                    while (pos < tokens.size() && tokens[pos] != ")") {
-                        if (tokens[pos] == "(") {
-                            ++pos;
-                            while (pos < tokens.size() && tokens[pos] != ")") {
-                                auto expr = parseSimpleExpr(tokens, pos);
-                                if (expr) elem.exprs.push_back(std::move(expr));
-                                if (pos < tokens.size() && tokens[pos] == ",") ++pos;
-                            }
-                            if (pos < tokens.size() && tokens[pos] == ")") ++pos;
-                        } else {
-                            auto expr = parseSimpleExpr(tokens, pos);
-                            if (expr) elem.exprs.push_back(std::move(expr));
-                        }
-                        if (pos < tokens.size() && tokens[pos] == ",") ++pos;
-                    }
-                    if (pos < tokens.size() && tokens[pos] == ")") ++pos;
-                }
-            } else {
-                elem.kind = SelectStmt::GroupByElem::Kind::Plain;
-                auto expr = parseSimpleExpr(tokens, pos);
-                if (expr) elem.exprs.push_back(std::move(expr));
-            }
-            for (auto& e : elem.exprs) stmt->groupBy.push_back(std::move(e));
-            stmt->groupByElems.push_back(std::move(elem));
-            if (pos < tokens.size() && tokens[pos] == ",") { ++pos; continue; }
+        if (++pos >= tokens.size() || toLower(tokens[pos++]) != "by") {
+            r.error = "GROUP requires BY";
+            return r;
         }
+        const auto group = grouping_syntax::Reader(tokens).read(pos);
+        size_t setCount = 1;
+        for (const auto& item : group.items)
+            setCount = grouping_syntax::checkedProduct(setCount, grouping_syntax::rawCount(item));
+        for (const auto& key : group.keys) {
+            size_t keyPosition = key.begin;
+            auto expression = parseSimpleExpr(tokens, keyPosition);
+            if (!expression || keyPosition != key.end) {
+                r.error = "invalid expression in GROUP BY";
+                return r;
+            }
+            stmt->groupBy.push_back(std::move(expression));
+        }
+        using Kind = grouping_syntax::Item::Kind;
+        using Marker = SelectStmt::GroupByElem::Kind;
+        for (const auto& item : group.items) {
+            auto& marker = stmt->groupByElems.emplace_back();
+            if (item.kind == Kind::Rollup) marker.kind = Marker::Rollup;
+            else if (item.kind == Kind::Cube) marker.kind = Marker::Cube;
+            else if (item.kind == Kind::Alternatives || (item.kind == Kind::Unit && item.items.empty()))
+                marker.kind = Marker::GroupingSets;
+        }
+        if (group.quantified && std::all_of(stmt->groupByElems.begin(), stmt->groupByElems.end(),
+                [](const auto& marker) { return marker.kind == Marker::Plain; }))
+            stmt->groupByElems.front().kind = Marker::GroupingSets;
     }
 
     // HAVING

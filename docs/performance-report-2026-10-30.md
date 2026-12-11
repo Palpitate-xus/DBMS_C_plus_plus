@@ -4,6 +4,22 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="distinct-grouping-sets-cost-20261211"></a>
+## 2026-12-11 · 报表不用重复计算同一种小计
+
+PostgreSQL 18.6 将多套分组规则组合后按需去重。DuckDB 用多组聚合和 `UNION ALL` 解释分组集的结果，SQLite 的 `SELECT DISTINCT` 则去掉最后的重复结果行。本库在统计前合并重复规则，并保留不同规则生成的同值结果。[PostgreSQL 18.6 展开实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_agg.c) · [DuckDB 分组集](https://duckdb.org/docs/lts/sql/query_syntax/grouping_sets) · [SQLite 的 SELECT DISTINCT](https://sqlite.org/lang_select.html#removal_of_duplicate_rows_distinct_processing)
+
+表 `measure_sales(a int, qty int)` 放 192 行，`a` 为行号对 16 取余，`qty` 为行号。测按 `a` 小计和总计，并用 `GROUPING(a)` 区分。新版查询在 `GROUP BY DISTINCT` 下分别组合六次或八次 `ROLLUP(a)`，原始 64 或 256 套规则最后都只保留两套。旧版不支持这条语句，用两种等结果写法对照，一种显式列出重复分组再加 `SELECT DISTINCT`，另一种手动删掉重复定义、直接列出 `(a)` 和 `()`。计时前后每次都核对 16 行小计和一行总计。这里的等结果比较只适用于这个带分组标识的测试数据。
+
+和旧版 `93990f8b` 比较。GCC 13.3 C++17 `-O0`，客户端和服务端固定于逻辑 CPU 46。三种写法在每轮中轮换顺序，预热两次并计时六次。只计从发送查询到收到完整回复，不计建表和填入数据。以下是各轮中位耗时，单位毫秒。
+
+| 原始规则数 | 旧版重复统计后去重 | 旧版手工列两套 | 新版自动合并 |
+| ---: | ---: | ---: | ---: |
+| 64 | 130.3 / 140.1 | 38.9 / 48.1 | 37.1 / 55.1 |
+| 256 | 439.9 / 497.5 | 51.2 / 41.7 | 52.3 / 46.1 |
+
+256 套规则时，与先重复算再删结果的写法相比，新版耗时少约 88%–91%。与已经手工去掉重复规则的写法相比，两轮分别多约 1.2 和 4.4 毫秒。这只对照本机调试版本和受测报表，不是所有聚合查询的加速比例。[正确性与恢复测试](test-report.md#distinct-grouping-sets-20261211)
+
 <a id="inheritance-adjacency-cost-20261211"></a>
 ## 2026-12-11 · 不为每次查询重读整份父子表关系
 
