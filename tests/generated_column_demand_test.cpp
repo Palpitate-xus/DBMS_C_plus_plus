@@ -1,5 +1,6 @@
 // Covers real generated-column demands, assignment, presence and spill ownership.
-// test_link_flags: -Wl,--wrap=mkstemp
+// test_link_flags: -Wl,--wrap=dbms_open_query_scratch
+#include "query_scratch_probe.h"
 #include "commands/DdlExecutor.h"
 #include "commands/DmlExecutor.h"
 #include "executor/ExecutionPlan.h"
@@ -28,7 +29,7 @@ size_t sortCreates=0;
 bool actualSortFile(int fd) {
     char link[64],target[4096];std::snprintf(link,sizeof(link),"/proc/self/fd/%d",fd);
     const auto n=::readlink(link,target,sizeof(target)-1);if(n<0)return false;target[n]='\0';
-    return std::strstr(target,"/.dbms-sort-")!=nullptr;
+    return test::isQueryScratchTarget(target);
 }
 struct Fixture {
     std::shared_ptr<PreparedQuery> query;
@@ -108,8 +109,8 @@ RowContext actualFirstInput(Fixture& f,const std::string& db,const std::string& 
     return context;
 }
 }
-extern "C" int __real_mkstemp(char*);
-extern "C" int __wrap_mkstemp(char* name) {const auto fd=__real_mkstemp(name);if(fd>=0 && actualSortFile(fd))++sortCreates;return fd;}
+extern "C" int __real_dbms_open_query_scratch();
+extern "C" int __wrap_dbms_open_query_scratch() {const auto fd=__real_dbms_open_query_scratch();if(fd>=0 && actualSortFile(fd))++sortCreates;return fd;}
 int main() {
     using namespace dbms;TypeRegistry::instance().bootstrap();cleanupTestDb("generated_demand");
     const auto db=testDbPath("generated_demand");if(g_engine.createDatabase(db,"utf8")!=DBStatus::OK)return 2;

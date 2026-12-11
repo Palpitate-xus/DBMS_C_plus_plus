@@ -1,5 +1,6 @@
 // Owning compound datums: real prepared heap scans and sort spill lifecycle.
-// test_link_flags: -Wl,--wrap=mkstemp,--wrap=pread,--wrap=pwrite
+// test_link_flags: -Wl,--wrap=dbms_open_query_scratch,--wrap=pread,--wrap=pwrite
+#include "query_scratch_probe.h"
 #include "executor/ExecutionPlan.h"
 #include "commands/DdlExecutor.h"
 #include "expression/prepared_query_execution.h"
@@ -40,7 +41,7 @@ bool sortFile(int fd) {
     const auto size=::readlink(link,target,sizeof(target)-1);
     if(size<0)return false;
     target[size]='\0';
-    return std::strstr(target,"/.dbms-sort-")!=nullptr;
+    return test::isQueryScratchTarget(target);
 }
 size_t sortFds() {
     size_t result=0;
@@ -270,12 +271,11 @@ bool restored(const StorageEngine::NullRowBindingState& a,const StorageEngine::N
 }
 }
 
-extern "C" int __real_mkstemp(char*);
+extern "C" int __real_dbms_open_query_scratch();
 extern "C" ssize_t __real_pread(int,void*,size_t,off_t);
 extern "C" ssize_t __real_pwrite(int,const void*,size_t,off_t);
-extern "C" int __wrap_mkstemp(char* name) {
-    if(std::strncmp(name,".dbms-sort-",11))return __real_mkstemp(name);
-    const int fd=__real_mkstemp(name);if(fd>=0){++profile.creates;profile.sample();}return fd;
+extern "C" int __wrap_dbms_open_query_scratch() {
+    const int fd=__real_dbms_open_query_scratch();if(fd>=0){++profile.creates;profile.sample();}return fd;
 }
 extern "C" ssize_t __wrap_pread(int fd,void* data,size_t size,off_t offset) {
     const bool owns=sortFile(fd);const auto result=__real_pread(fd,data,size,offset);

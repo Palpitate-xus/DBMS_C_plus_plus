@@ -84,7 +84,7 @@ def main():
         opened = []
         for file in files.iterdir():
             try:
-                if '.dbms-sort-' in (target := os.readlink(file)):
+                if runner.is_query_scratch_target(server['dir'], (target := os.readlink(file))):
                     opened.append(target)
             except FileNotFoundError:  # An unrelated descriptor closed during enumeration.
                 pass

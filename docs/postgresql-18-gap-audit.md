@@ -3347,7 +3347,7 @@ revalidation、其它sets、WALrewrite/PITR及所有剩余273内容继续。总�
 - [ ] **P0-11：物理复制和 hot standby。** WAL sender/receiver、startup/recovery process、standby query、复制槽保留、同步/quorum、promotion/timeline 和故障切换。
 - [ ] **P0-12：wire protocol 合规。** 完整错误/notice、portal、COPY、cancel、SSL negotiation、binary type I/O、pipeline 和 replication protocol，建立 libpq/psql/JDBC/ORM 兼容矩阵。
 - [ ] **P0-13：权限边界统一。** 每条 SQL、函数、视图、触发器、COPY、大对象、schema/search_path 和维护命令都经过同一 owner/ACL/RLS/security context 检查。
-- [ ] **P0-14：资源治理。** work_mem/temp spill、连接/worker/内存/I/O 限额、取消与超时传播、磁盘满/文件描述符耗尽/OOM 的 fail-safe 行为。
+- [ ] **P0-14：资源治理。** work_mem/temp spill、连接/worker/内存/I/O 限额、取消与超时传播、磁盘满/文件描述符耗尽/OOM 的 fail-safe 行为。已验证按需写出的查询中间文件在创建途中强制退出后的清理。[测试](test-report.md#query-scratch-crash-20261211)
 - [ ] **P0-15：可升级性。** 定义 catalog/storage version、升级工具和兼容窗口；不能继续以“旧目录导出后重建”作为生产升级策略。
 - [ ] **P0-16：差分兼容测试。** 对同一 SQL/并发 schedule/崩溃点在 PostgreSQL 18 与本项目上做结果、SQLSTATE、catalog 和持久化差分。
 

@@ -1,5 +1,6 @@
-// test_link_flags: -Wl,--wrap=mkstemp,--wrap=pread,--wrap=pwrite
+// test_link_flags: -Wl,--wrap=dbms_open_query_scratch,--wrap=pread,--wrap=pwrite
 // Ordinary global counts through public operators; no private AST/header hooks.
+#include "query_scratch_probe.h"
 #include "executor/ExecutionPlan.h"
 #include "commands/DdlExecutor.h"
 #include "expression/prepared_query_execution.h"
@@ -24,7 +25,7 @@ struct Io {size_t creates=0,reads=0,writes=0,maxFds=0;bool failRead=false,trigge
 bool sortFile(int fd) {
     char path[64],name[4096];std::snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
     const auto n=::readlink(path,name,sizeof(name)-1);if(n<0)return false;name[n]='\0';
-    return std::strstr(name,"/.dbms-sort-")!=nullptr;
+    return test::isQueryScratchTarget(name);
 }
 size_t descriptors() {size_t n=0;for(const auto& p:std::filesystem::directory_iterator("/proc/self/fd"))n+=sortFile(std::stoi(p.path().filename().string()));return n;}
 bool clean() {if(descriptors())return false;for(const auto& p:std::filesystem::directory_iterator("."))if(p.path().filename().string().rfind(".dbms-sort-",0)==0)return false;return true;}
@@ -123,10 +124,10 @@ Rows wanted(const Data& data,size_t offset=0,std::optional<size_t> cap={}) {
 bool full(const Data& data) {return data.probe[0].reads==data.count && data.probe[1].reads==data.count && data.probe[0].eof==1 && data.probe[1].eof==1 && data.probe[0].closes==1 && data.probe[1].closes==1 && data.probe[0].sameOwner && data.probe[1].sameOwner && data.probe[0].owner && data.probe[0].owner==data.probe[1].owner;}
 bool terminal(Operator& plan) {const auto reads=io.reads,writes=io.writes;std::string out;bool good=clean() && !plan.next(out) && !plan.next(out);plan.close();plan.close();return good && clean() && io.reads==reads && io.writes==writes;}
 }
-extern "C" int __real_mkstemp(char*);
+extern "C" int __real_dbms_open_query_scratch();
 extern "C" ssize_t __real_pread(int,void*,size_t,off_t);
 extern "C" ssize_t __real_pwrite(int,const void*,size_t,off_t);
-extern "C" int __wrap_mkstemp(char* name) {if(std::strncmp(name,".dbms-sort-",11))return __real_mkstemp(name);++io.creates;const auto fd=__real_mkstemp(name);io.maxFds=std::max(io.maxFds,descriptors());return fd;}
+extern "C" int __wrap_dbms_open_query_scratch() {++io.creates;const auto fd=__real_dbms_open_query_scratch();io.maxFds=std::max(io.maxFds,descriptors());return fd;}
 extern "C" ssize_t __wrap_pread(int fd,void* data,size_t size,off_t offset) {if(sortFile(fd)){++io.reads;if(io.failRead && !io.triggered){io.triggered=true;errno=EIO;return -1;}}return __real_pread(fd,data,size,offset);}
 extern "C" ssize_t __wrap_pwrite(int fd,const void* data,size_t size,off_t offset) {if(sortFile(fd))++io.writes;return __real_pwrite(fd,data,size,offset);}
 int main() {

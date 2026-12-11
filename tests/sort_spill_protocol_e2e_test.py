@@ -85,7 +85,7 @@ def main():
             descriptors = Path("/proc") / str(review.server["process"].pid) / "fd"
             for entry in descriptors.iterdir():
                 try:
-                    assert ".dbms-sort-" not in str(entry.readlink())
+                    assert not review.runner.is_query_scratch_target(review.server["dir"], str(entry.readlink()))
                 except FileNotFoundError:
                     pass
         review.complete(47)

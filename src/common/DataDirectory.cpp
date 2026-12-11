@@ -10,6 +10,7 @@
 #include "access/IndexFileUtil.h"
 #include "access/SPGiSTIndexFormat.h"
 #include "common/Config.h"
+#include "common/QueryScratch.h"
 #include "storage/DataFileHeader.h"
 #include "storage/PageCrypto.h"
 #include "storage/PgPage.h"
@@ -78,6 +79,8 @@ public:
         fd_ = -1;
         return fd;
     }
+
+    int fd() const { return fd_; }
 
 private:
     int fd_ = -1;
@@ -2286,6 +2289,7 @@ bool bootstrapDataDirectory(std::string& error) {
         error = "could not enter data directory: " + filesystemError.message();
         return false;
     }
+    cleanupQueryScratchFiles(instanceLock.fd());
     bootstrap.root = selected;
     bootstrap.lockFd = instanceLock.release();
     bootstrap.ready = true;

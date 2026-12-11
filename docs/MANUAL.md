@@ -1619,6 +1619,8 @@ COMMIT;
 
 这个小例子里，排序步骤显示 `"sortMethod": "memory"`。结果较大且超出额度时，排序会分批写临时文件，计划显示 `"sortMethod": "external merge"`。普通 `EXPLAIN` 不执行查询，不会创建这些文件。这个额度约束的是排序步骤，不是整个查询的内存总量。读表和汇总本身仍可能使用额外内存。[内存和磁盘对照](test-report.md#inherited-group-spill-dec01)
 
+查询写出的临时文件不是表数据。正常结束或取消查询会关闭这些文件。新版优先使用无名文件，强制退出后由操作系统释放。[临时文件与重启](PACKAGING.md#query-scratch-cleanup)
+
 <a id="disk-sort-pages"></a>
 #### 只取一页时，减少排序写临时文件
 

@@ -1,4 +1,5 @@
 // test_link_flags: -Wl,--wrap=pwrite
+#include "query_scratch_probe.h"
 #include "executor/GroupedAggregationSpill.h"
 #include "commands/TableManage.h"
 
@@ -21,7 +22,7 @@ size_t openTapes() {
     for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
         std::error_code error;
         const auto link = std::filesystem::read_symlink(entry.path(), error).string();
-        if (!error && link.find("/.dbms-sort-") != std::string::npos) {
+        if (!error && test::isQueryScratchTarget(link)) {
             assert(link.find(" (deleted)") != std::string::npos);
             ++result;
         }

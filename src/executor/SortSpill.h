@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/DbError.h"
+#include "common/QueryScratch.h"
 #include "Session.h"
 
 #include <algorithm>
@@ -8,7 +9,6 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
-#include <fcntl.h>
 #include <limits>
 #include <string>
 #include <unistd.h>
@@ -23,29 +23,15 @@ namespace dbms::sort_detail {
         " sort temporary file: " + std::strerror(error));
 }
 
-// Private, process-local sort tapes. Bootstrap puts the process in its data
-// directory. Unlink immediately, including before allocating any run buffers:
-// normal close, exceptions, cancellation and process death leave no pathname.
-// At most two files are needed, independently of the number of input runs.
+// Private, process-local query spill files. The constructor returns an
+// unnamed descriptor before any run data is written.
 class File {
-    int fd_ = -1;
+    int fd_;
 public:
-    File() {
-        char name[] = ".dbms-sort-XXXXXX";
-        fd_ = ::mkstemp(name);
+    File() : fd_(dbms_open_query_scratch()) {
         if (fd_ < 0) ioError("create");
-        if (::unlink(name) != 0) {
-            const int error = errno;
-            ::close(fd_); fd_ = -1;
-            ioError("unlink", error);
-        }
-        if (::fcntl(fd_, F_SETFD, FD_CLOEXEC) < 0) {
-            const int error = errno;
-            ::close(fd_); fd_ = -1;
-            ioError("protect descriptor of", error);
-        }
     }
-    ~File() { if (fd_ >= 0) ::close(fd_); }
+    ~File() { ::close(fd_); }
     File(const File&) = delete;
     File& operator=(const File&) = delete;
     int fd() const { return fd_; }

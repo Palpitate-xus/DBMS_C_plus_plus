@@ -1,4 +1,5 @@
-// test_link_flags: -Wl,--wrap=mkstemp
+// test_link_flags: -Wl,--wrap=dbms_open_query_scratch
+#include "query_scratch_probe.h"
 #include "executor/ExecutionPlan.h"
 #include "expression/prepared_query_execution.h"
 #include "Config.h"
@@ -179,7 +180,7 @@ bool noSortDescriptors() {
     for(const auto& item:std::filesystem::directory_iterator("/proc/self/fd")) {
         char name[4096];const auto length=::readlink(item.path().c_str(),name,sizeof(name)-1);
         if(length<0)continue;
-        name[length]='\0';if(std::strstr(name,"/.dbms-sort-"))return false;
+        name[length]='\0';if(test::isQueryScratchTarget(name))return false;
     }
     return true;
 }
@@ -233,10 +234,10 @@ bool run(Fixture& item,size_t epoch) {
     std::cout<<'\n';return good;
 }
 }
-extern "C" int __real_mkstemp(char*);
-extern "C" int __wrap_mkstemp(char* name) {
-    if(!std::strncmp(name,".dbms-sort-",11))++sortCreates;
-    return __real_mkstemp(name);
+extern "C" int __real_dbms_open_query_scratch();
+extern "C" int __wrap_dbms_open_query_scratch() {
+    ++sortCreates;
+    return __real_dbms_open_query_scratch();
 }
 int main() {
     using namespace dbms;

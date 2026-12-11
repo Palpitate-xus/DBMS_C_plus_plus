@@ -1,4 +1,5 @@
-// test_link_flags: -Wl,--wrap=mkstemp
+// test_link_flags: -Wl,--wrap=dbms_open_query_scratch
+#include "query_scratch_probe.h"
 #include "executor/ExecutionPlan.h"
 #include "common/DbError.h"
 #include "Config.h"
@@ -26,7 +27,7 @@ constexpr int64_t keyBase = 9007199254740993LL;
 bool sortFile(const std::filesystem::path& path) {
     std::error_code error;
     const auto name = std::filesystem::read_symlink(path, error).string();
-    return !error && name.find("/.dbms-sort-") != std::string::npos;
+    return !error && test::isQueryScratchTarget(name);
 }
 size_t descriptors() {
     size_t count = 0;
@@ -174,10 +175,10 @@ void configFile(const std::string& name, const std::string& contents) {
 }
 } // namespace
 
-extern "C" int __real_mkstemp(char*);
-extern "C" int __wrap_mkstemp(char* name) {
-    const int descriptor = __real_mkstemp(name);
-    if (probe && std::strncmp(name, ".dbms-sort-", 11) == 0) {
+extern "C" int __real_dbms_open_query_scratch();
+extern "C" int __wrap_dbms_open_query_scratch() {
+    const int descriptor = __real_dbms_open_query_scratch();
+    if (probe) {
         ++probe->creates;
         probe->peak = std::max(probe->peak, descriptors());
     }

@@ -29,6 +29,13 @@ sudo apt install cmake g++ make zlib1g-dev libicu-dev
 
 二进制分发请同时提供仓库根 [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES) 中备份清单摘要实现的第三方版权、许可条件与免责声明。CMake 安装会将该声明放入安装前缀下的 `share/doc/DBMS_C_plus_plus/THIRD_PARTY_NOTICES`；单独复制 `dbms_main` 时也须附带该声明。
 
+<a id="query-scratch-cleanup"></a>
+## 查询临时文件
+
+排序、分组和窗口计算需要把中间结果写到磁盘时，使用数据目录所在的文件系统。支持无名临时文件的 Linux 文件系统上，这些文件从创建起就没有路径，进程被强制结束时系统会自动释放。其他文件系统上，程序仍在写数据前删除文件名。
+
+正常启动先验证数据目录并取得独占锁，再尝试清理上次被强制退出时来不及删除的空文件。只检查数据目录顶层符合 `.dbms-sort-` 加六位字母或数字、归当前用户所有、没有组或其他用户权限、没有执行权限且只有一个硬链接的空普通文件。不会进入子目录或清理符号链接、非空文件。清理失败会记录警告，不阻止数据库启动。只读检查不会清理文件。[重启测试](test-report.md#query-scratch-crash-20261211)
+
 ## 主键索引目录升级
 
 新版首次打开旧库时，从现有普通表的定义补登记主键索引编号，表和索引的数据文件沿用原格式。完成后在各数据库的 `pg_catalog` 中写入 `.primary_index_catalog_version`。旧库已有其他对象占用索引名称时，保留原对象和主键，等主键约束改名后再登记。 [升级和恢复验证](test-report.md#primary-index-20261124)

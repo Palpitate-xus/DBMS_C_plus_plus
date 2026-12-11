@@ -180,7 +180,7 @@ def main():
                             path = str(fd.readlink())
                         except FileNotFoundError:
                             continue
-                        if path.startswith(str(home / '.dbms-sort-')) and path.endswith(' (deleted)'):
+                        if runner.is_query_scratch_target(home, path) and path.endswith(' (deleted)'):
                             saw_spill = True
                             break
                     if not saw_spill:

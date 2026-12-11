@@ -1,4 +1,5 @@
 // test_link_flags: -Wl,--wrap=pwrite,--wrap=pread
+#include "query_scratch_probe.h"
 #include "executor/GroupedRowSort.h"
 #include "Session.h"
 
@@ -22,7 +23,7 @@ thread_local bool faultReached = false;
 bool isAnonymousSort(const std::filesystem::path& path) {
     std::error_code error;
     const auto name = std::filesystem::read_symlink(path, error).string();
-    return !error && name.find("/.dbms-sort-") != std::string::npos &&
+    return !error && test::isQueryScratchTarget(name) &&
         name.find(" (deleted)") != std::string::npos;
 }
 

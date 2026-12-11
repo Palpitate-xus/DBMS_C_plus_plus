@@ -270,7 +270,7 @@ def main():
             assert not list(Path(review.server["dir"]).glob(".dbms-sort-*"))
             for entry in (Path("/proc") / str(review.server["process"].pid) / "fd").iterdir():
                 try:
-                    assert ".dbms-sort-" not in str(entry.readlink())
+                    assert not review.runner.is_query_scratch_target(review.server["dir"], str(entry.readlink()))
                 except FileNotFoundError:
                     pass
         review.complete(112)

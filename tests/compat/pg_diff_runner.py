@@ -44,6 +44,20 @@ def wire_timeout():
     return timeout
 
 
+def is_query_scratch_target(root, target):
+    """Recognize a named or anonymous query scratch fd in this cluster."""
+    suffix = " (deleted)"
+    unlinked = target.endswith(suffix)
+    if unlinked:
+        target = target[:-len(suffix)]
+    directory, name = os.path.split(target)
+    return bool(
+        (re.fullmatch(r"\.dbms-sort-[0-9A-Za-z]{6}", name)
+         or (unlinked and re.fullmatch(r"#[0-9]+", name)))
+        and directory == os.path.realpath(root)
+    )
+
+
 def load_protocol_client():
     spec = importlib.util.spec_from_file_location(
         "pgproto", os.path.join(REPO, "tests", "postgres_protocol_test.py"))

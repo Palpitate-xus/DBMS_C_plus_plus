@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import struct
 import subprocess
@@ -65,6 +66,10 @@ def replace_control_field(contents, key, value):
     return prefix + f"control_checksum={crc32c(prefix.encode()):08x}\n"
 
 
+def private_empty(path):
+    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+
+
 def main():
     if not os.path.exists(DBMS_MAIN):
         raise SystemExit("run scripts/build.sh first")
@@ -116,12 +121,15 @@ def main():
 
         (corrupt / "DBMS_CONTROL").write_text(
             "NOT_A_DBMS_CLUSTER\n", encoding="utf-8")
+        corrupt_scratch = corrupt / ".dbms-sort-AbC123"
+        private_empty(corrupt_scratch)
         bad_control = subprocess.run(
             [DBMS_MAIN, "--data-dir", str(corrupt),
              "--server", "0", "--insecure"],
             cwd=launch, capture_output=True, text=True, timeout=5, check=False)
         assert bad_control.returncode == 1, bad_control
         assert "invalid DBMS_CONTROL" in bad_control.stderr, bad_control
+        assert corrupt_scratch.exists()
 
         (cluster / "info").mkdir()
         (cluster / "info" / "tlist.lst").touch()
@@ -134,12 +142,42 @@ def main():
             [DBMS_MAIN, "--data-dir", str(cluster),
              "--server", str(port), "--insecure"],
             cwd=launch, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        leftover = cluster / ".dbms-sort-AbC123"
+        wrong_name = cluster / ".dbms-sort-ABCDE_"
+        nonempty = cluster / ".dbms-sort-Data01"
+        symlink = cluster / ".dbms-sort-Link01"
+        hardlink = cluster / ".dbms-sort-Hard01"
+        original = cluster / "scratch-cleanup-hardlink-target"
+        directory = cluster / ".dbms-sort-Dir001"
+        fifo = cluster / ".dbms-sort-Fifo01"
+        public = cluster / ".dbms-sort-Mode01"
         try:
             sock = connect(port)
             _helpers.startup(sock, "alice", "info")
             messages = _helpers.simple_query(sock, "SHOW compatibility_mode")
             assert _helpers.data_row_values(messages) == [[b"postgresql18"]], messages
+            for sql in (
+                "CREATE TABLE scratch_restart (id integer PRIMARY KEY)",
+                "INSERT INTO scratch_restart VALUES (42)",
+            ):
+                messages = _helpers.simple_query(sock, sql)
+                assert not any(kind == b"E" for kind, _ in messages), messages
             sock.close()
+
+            # Simulate the one empty name the named allocator can leave if
+            # stopped before unlink. A competing or read-only startup must
+            # never clean it, even though all the other metadata is valid.
+            private_empty(leftover)
+            private_empty(wrong_name)
+            private_empty(nonempty)
+            nonempty.write_bytes(b"preserve non-scratch data")
+            symlink.symlink_to(wrong_name)
+            private_empty(original)
+            os.link(original, hardlink)
+            directory.mkdir()
+            os.mkfifo(fifo, 0o600)
+            private_empty(public)
+            public.chmod(0o644)
 
             second = subprocess.run(
                 [DBMS_MAIN, "-D", str(cluster), "--server", str(free_port()),
@@ -148,12 +186,14 @@ def main():
             assert second.returncode == 1, second
             assert "data directory is already in use" in second.stderr, second
             assert process.poll() is None
+            assert leftover.exists()
 
             checked_live = subprocess.run(
                 [DBMS_MAIN, "-D", str(cluster), "--check-data-directory"],
                 cwd=launch, capture_output=True, text=True,
                 timeout=5, check=False)
             assert checked_live.returncode == 0, checked_live
+            assert leftover.exists()
             for utility in ("--verify-data-checksums",
                             "--upgrade-data-directory"):
                 offline = subprocess.run(
@@ -161,9 +201,27 @@ def main():
                     capture_output=True, text=True, timeout=5, check=False)
                 assert offline.returncode == 1, offline
                 assert "data directory is already in use" in offline.stderr, offline
+            assert leftover.exists()
         finally:
-            process.terminate()
+            process.kill()
             process.wait(timeout=30)
+        assert process.returncode == -signal.SIGKILL
+
+        restarted = subprocess.Popen(process.args, cwd=launch,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            with connect(port) as sock:
+                _helpers.startup(sock, "alice", "info")
+                result = _helpers.simple_query(sock, "SELECT id FROM scratch_restart")
+                assert _helpers.data_row_values(result) == [[b"42"]], result
+            assert not leftover.exists()
+            assert wrong_name.is_file() and nonempty.read_bytes() == b"preserve non-scratch data"
+            assert symlink.is_symlink() and symlink.readlink() == wrong_name
+            assert hardlink.samefile(original) and directory.is_dir() and fifo.is_fifo()
+            assert public.stat().st_mode & 0o777 == 0o644
+        finally:
+            restarted.terminate()
+            restarted.wait(timeout=30)
 
         control = (cluster / "DBMS_CONTROL").read_text(encoding="utf-8")
         assert control.startswith(

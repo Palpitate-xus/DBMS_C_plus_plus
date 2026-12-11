@@ -4,6 +4,28 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="query-scratch-cost-20261211"></a>
+## 2026-12-11 · 创建查询临时文件的成本
+
+PostgreSQL 18.6 在启动时清理指定临时目录内上次运行遗留的文件。SQLite 的 Unix 实现通常在打开仅供本次使用的文件后就删除名字。DuckDB 为超出内存的计算保留可配置的临时目录。本项目把临时数据留在实例的原文件系统上，优先用 Linux `O_TMPFILE` 从创建起省去文件名。系统不支持时才使用有名文件并立即删除名字，异常残留由下一次正常启动清理。[PostgreSQL 18.6 文件管理](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/storage/file/fd.c#L3123-L3154) · [SQLite Unix 文件管理](https://github.com/sqlite/sqlite/blob/master/src/os_unix.c#L6397-L6408) · [DuckDB 临时目录](https://duckdb.org/docs/current/configuration/overview) · [Linux 创建无名文件](https://man7.org/linux/man-pages/man2/open.2.html)
+
+单测文件的打开到关闭，不写入数据。GCC 13.3、C++17、`-O2`、同一 ext4 目录，用原版和新版各预热 2,000 次，再交替顺序各执行 9 轮，每轮连续创建并关闭 10,000 个文件。每个文件的耗时为该轮总耗时除以 10,000。原版中位数 54.45 µs（47.58–61.40），新版 29.40 µs（19.78–34.40），本机这项成本降低约 46%。这项测试不包括启动扫描，也不说明不支持无名文件的文件系统上的速度。
+
+再测完整查询。两个真实服务端都用 GCC 13.3、C++17、`-O0`，从相同编译对象出发，仅替换受此改动影响的单元。建表 `scratch_bench(id int, txt text)`，按 `i*53%2048` 的顺序装入 2,048 行，文本为 `repeat('a', 1024 + id%17)`，两端均设置 `work_mem='64kB'`。运行下列查询，确认两端都用磁盘暂存、都回读 2,048 行。预热后分两轮，每轮两端各运行六次，交替先后。从发出请求计到客户端收到就绪消息，逐行核对编号、空值和文本长度。
+
+```sql
+SELECT id, lag(length(txt), 9) OVER (ORDER BY id) AS prior
+FROM scratch_bench
+ORDER BY id;
+```
+
+| 轮次 | 原版中位数 | 新版中位数 | 差异 |
+| --- | ---: | ---: | ---: |
+| 1 | 520.60 ms | 593.72 ms | +14.04% |
+| 2 | 701.47 ms | 672.26 ms | −4.16% |
+
+同一个旧版两轮的中位数相差约 35%。两轮的方向相反，不能据此得出完整查询提速的结论。排序和窗口算法、数据写入量以及磁盘路径没有因这个文件创建改动而改变。两种构建的测试范围分别列出，原始本地计时不纳入 Git。[恢复与正确性](test-report.md#query-scratch-crash-20261211)
+
 <a id="window-row-spill-cost-20261211"></a>
 ## 2026-12-11 · 大量宽行的窗口回读
 

@@ -84,7 +84,7 @@ def main():
         out = []
         for fd in files.iterdir():
             try:
-                if '.dbms-sort-' in (link := os.readlink(fd)): out.append(link)
+                if runner.is_query_scratch_target(server['dir'], (link := os.readlink(fd))): out.append(link)
             except FileNotFoundError:
                 pass
         return out

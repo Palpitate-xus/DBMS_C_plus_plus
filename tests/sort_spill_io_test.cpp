@@ -1,4 +1,5 @@
-// test_link_flags: -Wl,--wrap=mkstemp,--wrap=pread,--wrap=pwrite,--wrap=ftruncate
+// test_link_flags: -Wl,--wrap=dbms_open_query_scratch,--wrap=pread,--wrap=pwrite,--wrap=ftruncate
+#include "query_scratch_probe.h"
 #include "executor/ExecutionPlan.h"
 #include "Config.h"
 #include "Session.h"
@@ -27,7 +28,7 @@ bool sortFile(int fd) {
     char link[64],name[4096]; std::snprintf(link,sizeof(link),"/proc/self/fd/%d",fd);
     const auto count = ::readlink(link,name,sizeof(name)-1);
     if (count < 0) return false;
-    name[count] = '\0'; return std::strstr(name,"/.dbms-sort-") != nullptr;
+    name[count] = '\0'; return test::isQueryScratchTarget(name);
 }
 size_t descriptors() {
     size_t count=0;
@@ -42,16 +43,15 @@ bool noPaths() {
 }
 }
 
-extern "C" int __real_mkstemp(char*);
+extern "C" int __real_dbms_open_query_scratch();
 extern "C" ssize_t __real_pread(int,void*,size_t,off_t);
 extern "C" ssize_t __real_pwrite(int,const void*,size_t,off_t);
 extern "C" int __real_ftruncate(int,off_t);
 
-extern "C" int __wrap_mkstemp(char* name) {
-    if (std::strncmp(name,".dbms-sort-",11)!=0) return __real_mkstemp(name);
+extern "C" int __wrap_dbms_open_query_scratch() {
     ++creates;
     if (mode==5 && !triggered) { triggered=true; errno=EMFILE; return -1; }
-    const int fd=__real_mkstemp(name);
+    const int fd=__real_dbms_open_query_scratch();
     maxDescriptors=std::max(maxDescriptors,descriptors()); return fd;
 }
 extern "C" ssize_t __wrap_pwrite(int fd,const void* data,size_t size,off_t offset) {
@@ -177,7 +177,7 @@ int main() {
     for (std::filesystem::directory_iterator entry("/proc/"+std::to_string(child)+"/fd",error),end;
          !error && entry!=end;entry.increment(error)) {
         const auto link=std::filesystem::read_symlink(entry->path(),error).string();
-        if (!error && link.find("/.dbms-sort-")!=std::string::npos) {
+        if (!error && test::isQueryScratchTarget(link)) {
             ++childDescriptors;deleted=deleted && link.find("(deleted)")!=std::string::npos;
         }
     }

@@ -1,4 +1,5 @@
-// test_link_flags: -Wl,--wrap=mkstemp,--wrap=pread,--wrap=pwrite,--wrap=ftruncate
+// test_link_flags: -Wl,--wrap=dbms_open_query_scratch,--wrap=pread,--wrap=pwrite,--wrap=ftruncate
+#include "query_scratch_probe.h"
 #include "executor/ExecutionPlan.h"
 #include "executor/SortSpill.h"
 #include "Config.h"
@@ -34,7 +35,7 @@ bool sortFile(int fd) {
     const auto count = ::readlink(link, name, sizeof(name) - 1);
     if (count < 0) return false;
     name[count] = '\0';
-    return std::strstr(name, "/.dbms-sort-") != nullptr;
+    return test::isQueryScratchTarget(name);
 }
 size_t descriptors() {
     size_t count = 0;
@@ -140,15 +141,14 @@ bool terminalReadFailure(dbms::SortOp& sort, const std::exception_ptr& primary,
 void reset(Fault fault = Fault::None) { observed = {}; observed.fault = fault; }
 }
 
-extern "C" int __real_mkstemp(char*);
+extern "C" int __real_dbms_open_query_scratch();
 extern "C" ssize_t __real_pread(int, void*, size_t, off_t);
 extern "C" ssize_t __real_pwrite(int, const void*, size_t, off_t);
 extern "C" int __real_ftruncate(int, off_t);
 
-extern "C" int __wrap_mkstemp(char* name) {
-    if (std::strncmp(name, ".dbms-sort-", 11) != 0) return __real_mkstemp(name);
+extern "C" int __wrap_dbms_open_query_scratch() {
     ++observed.creates;
-    const auto fd = __real_mkstemp(name);
+    const auto fd = __real_dbms_open_query_scratch();
     observed.maxDescriptors = std::max(observed.maxDescriptors, descriptors());
     return fd;
 }

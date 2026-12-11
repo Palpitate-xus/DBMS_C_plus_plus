@@ -1,3 +1,4 @@
+#include "query_scratch_probe.h"
 #include "executor/ExecutionPlan.h"
 #include "catalog/type_registry.h"
 #include "Config.h"
@@ -15,7 +16,7 @@ static size_t sortDescriptors() {
     size_t count=0;
     for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
         std::error_code error;const auto link=std::filesystem::read_symlink(entry.path(),error).string();
-        count += !error && link.find("/.dbms-sort-")!=std::string::npos;
+        count += !error && test::isQueryScratchTarget(link);
     }
     return count;
 }

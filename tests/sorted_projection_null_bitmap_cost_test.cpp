@@ -1,4 +1,5 @@
 // test_link_flags: -Wl,--wrap=_ZNK4dbms10BufferPool20refersToCurrentFilesEv
+#include "query_scratch_probe.h"
 #include "catalog/type_registry.h"
 #include "commands/DdlExecutor.h"
 #include "common/Config.h"
@@ -35,7 +36,7 @@ size_t sortFiles() {
     for (const auto& e : std::filesystem::directory_iterator("/proc/self/fd")) {
         std::error_code error;
         const auto target = std::filesystem::read_symlink(e.path(), error).string();
-        n += !error && target.find("/.dbms-sort-") != std::string::npos;
+        n += !error && test::isQueryScratchTarget(target);
     }
     return n;
 }
