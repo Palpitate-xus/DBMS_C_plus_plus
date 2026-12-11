@@ -4,6 +4,36 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="unique-partial-index-cost-20261211"></a>
+
+## 2026-12-11 · 只检查部分记录时的写入耗时
+
+测试表为 `orders(id int, order_no int, shipped boolean, pad char(900) DEFAULT 'x')`。先用 `COPY` 导入 256 行，`id` 为 0 到 255，`order_no = id + 1000`。只有 `id` 能被 16 整除时，`shipped` 才为 `false`。导入顺序为 `id = (53*k) % 256`，建索引后执行 `ANALYZE orders`。
+
+```sql
+-- 三组对照分别使用旧版全表索引、新版全表索引、新版部分索引。
+CREATE UNIQUE INDEX orders_id_key ON orders (order_no);
+-- 在第三组运行这条定义，前两组运行上面的定义。
+CREATE UNIQUE INDEX orders_id_key ON orders (order_no) WHERE NOT shipped;
+
+INSERT INTO orders(id,order_no,shipped) VALUES (3000,3000,true);
+INSERT INTO orders(id,order_no,shipped) VALUES (3001,3001,false);
+UPDATE orders SET shipped=false WHERE id=3000;
+DELETE FROM orders WHERE id>=3000;
+```
+
+旧版为 `c1fb9ee0`。两版均以 GCC 13.3、C++17、`-O0` 构建。每组使用独立数据库，把客户端和服务端固定到同一个 CPU，预热两轮后轮换并反转执行顺序。对前三条写入各记录九次从发送请求到收到就绪消息的耗时。逐次核对写入计数和记录状态，每轮最后清理两条测试记录并检查表已恢复原状。全表索引与部分索引的约束范围不同，三个计时操作在每组都应成功。[功能测试](test-report.md#unique-partial-index-20261211)
+
+表中为中位耗时，括号内是九次测量的最小值到最大值，单位为毫秒。
+
+| 写入 | 旧版全表索引 | 新版全表索引 | 新版部分索引 |
+| --- | ---: | ---: | ---: |
+| 插入已发货订单 | 63.85（42.22–133.31） | 59.65（37.26–103.87） | 53.52（45.75–141.39） |
+| 插入未发货订单 | 66.39（46.57–111.87） | 60.44（49.83–113.40） | 63.61（60.16–124.12） |
+| 把订单改回未发货 | 73.12（53.30–124.80） | 63.34（54.32–324.39） | 74.79（58.50–177.63） |
+
+同一新版使用部分索引时，插入已发货订单可跳过查重，中位数下降约 10%。插入未发货订单的中位数升高约 5%，改回未发货时需要查重，中位数升高约 18%。各组测量范围有重叠，结论限于这台机器上的小表和预热写入。对照程序的 SHA-256 前缀为 `3f21b2f9` 和 `1a9c9366`。
+
 <a id="partial-btree-scan-cost-20261211"></a>
 
 ## 2026-12-11 · 查询只覆盖部分行的索引

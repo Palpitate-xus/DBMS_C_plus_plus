@@ -10070,27 +10070,29 @@ bool DdlExecutor::executeCreateIndex(const CreateIndexStmt* stmt, Session& s) {
         throw DbError("0A000", "B-tree storage parameters are not implemented");
     if (stmt->unique) {
         const bool unsupportedMethod = !am.empty() && am != "btree";
-        const bool unsupportedShape = stmt->concurrently ||
-            stmt->nullsNotDistinct ||
-            stmt->whereClause != nullptr ||
+        const bool unsupportedShape = stmt->concurrently || stmt->nullsNotDistinct ||
             std::any_of(
                 stmt->columns.begin(), stmt->columns.end(),
-                [](const IndexElem& element) {
+                [&](const IndexElem& element) {
                     return element.column.empty() || element.expr != nullptr ||
                            !element.collation.empty() ||
-                           !element.opclass.empty();
+                           !element.opclass.empty() ||
+                           (!whereCondition.empty() && (!element.ascending || element.nullsFirst));
                 });
         if (unsupportedMethod || unsupportedShape) {
             std::cout << "CREATE UNIQUE INDEX currently requires plain "
-                         "B-tree columns without WHERE, COLLATE, operator "
+                         "B-tree columns without COLLATE, operator "
                          "classes, expressions, NULLS NOT DISTINCT, or "
-                         "CONCURRENTLY"
+                         "CONCURRENTLY, and default ordering for a partial index"
                       << std::endl;
             return true;
         }
     }
+    // The named tuple layout also supports exactly one key. Partial
+    // uniqueness must coexist with another index on the same column.
+    const bool namedBtree = colnames.size() > 1 || (stmt->unique && !whereCondition.empty());
     if (am.empty() || am == "btree") {
-        if (colnames.size() == 1) {
+        if (!namedBtree) {
             res = g_engine.createIndex(s.currentDB, tname, colnames.front(), true,
                                        includeCols, whereCondition, indexExpression,
                                        stmt->concurrently, stmt->unique);
@@ -10173,13 +10175,15 @@ bool DdlExecutor::executeCreateIndex(const CreateIndexStmt* stmt, Session& s) {
                   << "\" (SQLSTATE 23505)" << std::endl;
         return true;
     }
+    if (stmt->unique && !whereCondition.empty() && res == DBStatus::FEATURE_NOT_SUPPORTED)
+        throw DbError("0A000", "unique partial indexes require a supported integer or boolean predicate");
     if (res != DBStatus::OK) {
         std::cout << "CREATE INDEX failed" << std::endl;
         return true;
     }
-    const std::string physicalMethod = (colnames.size() > 1)
+    const std::string physicalMethod = namedBtree
         ? "composite" : (am.empty() ? "btree" : am);
-    const std::string physicalKey = (colnames.size() > 1)
+    const std::string physicalKey = namedBtree
         ? idxName : (stmt->columns.front().expr ? indexExpression : colnames.front());
     auto discardCreatedIndex = [&]() {
         if (physicalMethod == "composite") g_engine.dropCompositeIndex(s.currentDB, tname, idxName);

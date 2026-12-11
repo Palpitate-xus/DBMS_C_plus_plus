@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 唯一 B 树可以只覆盖符合条件的记录
+
+普通列可组合成部分唯一键。创建、重建及写入时，只对索引条件为真的记录检查重复。单列索引可以与同列普通索引共存，覆盖条件成立时可用于受支持的查找。`CONS-01`、`IDX-10` 和 `IDX-15` 保持部分实现。带条件的冲突目标、表达式唯一键、`NULLS NOT DISTINCT` 和并发创建仍待补齐。[验证](test-report.md#unique-partial-index-20261211) · [耗时](performance-report-2026-10-30.md#unique-partial-index-cost-20261211)
+
 ## 2026-12-11 · 查询满足条件时使用部分 B 树
 
-单列有符号整数等值、受支持的时间范围和单键 `date_trunc` 查询，可以从满足索引覆盖条件的部分 B 树读取候选行。推导按真实列绑定处理整数和布尔比较、空值与支持的逻辑组合。`IDX-10`、`IDX-03` 和 `OPT-04` 仍为部分实现。一般表达式、多列和唯一部分索引，以及部分索引的有序分页仍待完成。[验证](test-report.md#partial-btree-scan-20261211) · [耗时](performance-report-2026-10-30.md#partial-btree-scan-cost-20261211)
+单列有符号整数等值、受支持的时间范围和单键 `date_trunc` 查询，可以从满足索引覆盖条件的部分 B 树读取候选行。推导按真实列绑定处理整数和布尔比较、空值与支持的逻辑组合。`IDX-10`、`IDX-03` 和 `OPT-04` 仍为部分实现。一般表达式、多列查询的索引覆盖判断，以及部分索引的有序分页仍待完成。[验证](test-report.md#partial-btree-scan-20261211) · [耗时](performance-report-2026-10-30.md#partial-btree-scan-cost-20261211)
 
 ## 2026-12-11 · 为固定时区的 `date_trunc` 结果建索引
 

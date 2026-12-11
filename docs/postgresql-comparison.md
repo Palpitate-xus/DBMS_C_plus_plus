@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 只对符合条件的记录查重
+
+PostgreSQL 和 SQLite 都允许唯一索引只约束满足条件的行。PostgreSQL 的 B 树在查到同键时核对表里的行版本，遇到未结束的插入或删除会等事务结束再检查。DuckDB 的 `CREATE UNIQUE INDEX` 在创建和写入时检查整个索引键，公开语法没有 `WHERE` 条件。[PostgreSQL 部分索引](https://www.postgresql.org/docs/18/indexes-partial.html) · [PostgreSQL 索引查重](https://www.postgresql.org/docs/18/index-unique-checks.html) · [SQLite 部分唯一索引](https://sqlite.org/partialindex.html#unique_partial_indexes) · [DuckDB 建索引语法](https://duckdb.org/docs/2.0/sql/statements/create_index)
+
+本库按索引条件筛选待写入的行，用同键事务锁协调并发，再检查表中同键且符合条件的行。已有行也在创建和重建索引时检查。当前范围为普通表、普通键列和受支持的整数与布尔条件。带条件的 `ON CONFLICT` 目标推导、表达式键及 `NULLS NOT DISTINCT` 仍待补齐。[验证](test-report.md#unique-partial-index-20261211) · [耗时](performance-report-2026-10-30.md#unique-partial-index-cost-20261211)
+
 ## 2026-12-11 · 判断部分索引是否覆盖查询
 
 PostgreSQL 会证明查询条件为真时，索引条件也为真。它递归处理逻辑条件，并通过 B 树运算符关系检查比较的边界。SQLite 主要检查逻辑项是否匹配，以及比较条件能否保证列不为空。DuckDB 的 ART 查找面向少量匹配行，其列组范围摘要可跳过数据块。[PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/predtest.c) · [PostgreSQL 部分索引](https://www.postgresql.org/docs/18/indexes-partial.html) · [SQLite 的两条规则](https://sqlite.org/partialindex.html#queries_using_partial_indexes) · [DuckDB 索引](https://duckdb.org/docs/2.0/guides/performance/indexing)

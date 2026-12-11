@@ -2,6 +2,7 @@
 #include "catalog/type_registry.h"
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
+#include "common/DbError.h"
 #include "test_utils.h"
 
 #include <cassert>
@@ -244,9 +245,14 @@ void test_unsupported_unique_shapes_fail_closed(
     assert(!ddl.executeSql(
         "CREATE TABLE unique_shapes (id INT, v VARCHAR(30))", session));
 
-    assert(ddl.executeSql(
-        "CREATE UNIQUE INDEX unique_partial ON unique_shapes(v) "
-        "WHERE id > 0", session));
+    bool rejectedPredicate = false;
+    try {
+        ddl.executeSql("CREATE UNIQUE INDEX unique_partial ON unique_shapes(v) "
+                       "WHERE random() > 0", session);
+    } catch (const dbms::DbError& error) {
+        rejectedPredicate = error.sqlState() == "0A000";
+    }
+    assert(rejectedPredicate);
     assert(ddl.executeSql(
         "CREATE UNIQUE INDEX unique_collated ON unique_shapes(v COLLATE C)",
         session));

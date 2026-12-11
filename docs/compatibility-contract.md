@@ -2,13 +2,21 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="unique-partial-index-scope"></a>
+
+## 2026-12-11 · 只对符合条件的记录查重
+
+普通持久表支持使用一个或多个普通列作为部分唯一 B 树的键。`WHERE` 可以使用受支持的整数和布尔比较、空值判断及其逻辑组合。记录满足 `WHERE` 才参加查重，参与比较的任一键列为 SQL 空值时可以保留多条。`INCLUDE` 列只随索引定义记录。建索引、重建、插入和更新都检查这条规则。
+
+无目标的 `ON CONFLICT DO NOTHING` 可以跳过此类冲突。如果指定目标列，却只有部分唯一索引，返回 `42P10`。带条件的冲突目标推导、表达式键、自定义排序规则和运算符类、`NULLS NOT DISTINCT`、并发创建及分区场景仍待实现或验证。[用法](MANUAL.md#unique-partial-index) · [验证](test-report.md#unique-partial-index-20261211)
+
 <a id="partial-btree-query-scope"></a>
 
 ## 2026-12-11 · 查询可使用覆盖部分行的 B 树
 
 普通持久表上的部分 B 树可以用于单列有符号整数的等值查找、受支持的单列时间范围，以及为 `date_trunc` 创建的单键索引。规划器用内置整数和布尔比较、空值条件和受支持的逻辑组合，证明查询结果落在部分索引的覆盖范围。整数键以现有的十进制文本查找等值。已存在的部分 `date` 索引仍使用原有路径。
 
-索引读取后继续核对 SQL 条件和事务可见性。覆盖范围无法确定、事务快照过旧、同一事务已有写入或命中候选过多时，查询交给原有执行路径。唯一部分索引、任意表达式的条件推导以及有序分页仍待补齐。[用法示例](MANUAL.md#query-with-partial-index) · [验证](test-report.md#partial-btree-scan-20261211)
+索引读取后继续核对 SQL 条件和事务可见性。覆盖范围无法确定、事务快照过旧、同一事务已有写入或命中候选过多时，查询交给原有执行路径。任意表达式的条件推导以及有序分页仍待补齐。[用法示例](MANUAL.md#query-with-partial-index) · [验证](test-report.md#partial-btree-scan-20261211)
 
 <a id="date-trunc-expression-index-scope"></a>
 

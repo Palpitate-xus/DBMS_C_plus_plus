@@ -1005,8 +1005,10 @@ bool resolveConflictTarget(const InsertStmt& stmt, const TableSchema& table,
                            const std::string& currentDB,
                            const std::string& tableName,
                            std::vector<std::string>& targetColumns,
-                           bool* namedConstraintFound = nullptr) {
+                           bool* namedConstraintFound = nullptr,
+                           bool* matchingPartialIndex = nullptr) {
     if (namedConstraintFound) *namedConstraintFound = false;
+    if (matchingPartialIndex) *matchingPartialIndex = false;
     targetColumns.clear();
     if (!stmt.conflictConstraint.empty()) {
         const std::string requested = identifier(stmt.conflictConstraint);
@@ -1151,8 +1153,7 @@ bool resolveConflictTarget(const InsertStmt& stmt, const TableSchema& table,
     // inference just like table-level UNIQUE constraints.
     for (const auto& index :
          g_engine.getIndexMetadata(currentDB, tableName)) {
-        if (!index.isUnique || index.isExpression ||
-            !index.whereCondition.empty()) {
+        if (!index.isUnique || index.isExpression) {
             continue;
         }
         for (size_t columnIndex = 0; columnIndex < table.len();
@@ -1160,13 +1161,14 @@ bool resolveConflictTarget(const InsertStmt& stmt, const TableSchema& table,
             if (table.cols[columnIndex].dataName == index.name &&
                 targetIndices.size() == 1 &&
                 targetIndices.front() == columnIndex) {
-                return true;
+                if (index.whereCondition.empty()) return true;
+                if (matchingPartialIndex) *matchingPartialIndex = true;
             }
         }
     }
     for (const auto& index :
          g_engine.getCompositeIndexes(currentDB, tableName)) {
-        if (!index.isUnique || !index.whereCondition.empty()) continue;
+        if (!index.isUnique) continue;
         std::vector<size_t> indexColumns;
         for (const auto& columnName : index.columns) {
             size_t columnIndex = table.len();
@@ -1184,7 +1186,8 @@ bool resolveConflictTarget(const InsertStmt& stmt, const TableSchema& table,
         }
         if (!indexColumns.empty() &&
             sameColumnSet(targetIndices, indexColumns)) {
-            return true;
+            if (index.whereCondition.empty()) return true;
+            if (matchingPartialIndex) *matchingPartialIndex = true;
         }
     }
     return false;
@@ -3779,8 +3782,11 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
 
     if (conflictUpdate || (ignoreDuplicate && hasConflictArbiter)) {
         bool namedConstraintFound = false;
+        bool matchingPartialIndex = false;
         if (!resolveConflictTarget(stmt, table, s.currentDB, resolvedTable,
-                                   conflictTarget, &namedConstraintFound)) {
+                                   conflictTarget, &namedConstraintFound, &matchingPartialIndex)) {
+            if (matchingPartialIndex)
+                throw DbError("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification");
             if (!stmt.conflictConstraint.empty()) {
                 const std::string constraint = identifier(
                     stmt.conflictConstraint);

@@ -5105,6 +5105,18 @@ WHERE order_no = 420 AND NOT shipped;
 
 如果查询只写 `order_no = 420`，结果还可能包含已经发货的订单，数据库需要从能覆盖这些订单的来源查找。发货标记为空的订单也和标记为 `false` 的订单分开处理。[支持范围](compatibility-contract.md#partial-btree-query-scope) · [测试结果](test-report.md#partial-btree-scan-20261211)
 
+<a id="unique-partial-index"></a>
+
+### 同一编号只允许一笔未发货订单
+
+假设 `orders.order_no` 是整数，`shipped` 是布尔值。下面的索引只对 `shipped` 为 `false` 的订单检查编号。
+
+```sql
+CREATE UNIQUE INDEX orders_one_waiting ON orders (order_no) WHERE NOT shipped;
+```
+
+如果编号 420 已有一笔未发货订单，新增同编号的未发货订单或把同编号订单改回未发货都会收到 `23505`。已发货或发货状态为空的订单可以重复使用该编号。未发货订单的编号为空时也可以保留多条。这个索引可以和同一列上的普通索引一起使用。[支持范围](compatibility-contract.md#unique-partial-index-scope) · [测试结果](test-report.md#unique-partial-index-20261211)
+
 ### 查看部分索引的条件
 
 部分索引只收录满足 `WHERE` 条件的记录。先查询 `orders_stock_idx` 的索引编号，再将第二条查询中的编号换成查到的值。

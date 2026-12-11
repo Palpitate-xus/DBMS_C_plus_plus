@@ -32,6 +32,7 @@ struct StoredBtreeRange {
     bool needsPredicateRecheck = false;
     std::string expressionIndex;
     std::string partialPredicate;
+    std::string compositeIndex;
 
     static StoredBtreeRange fullDomain(std::string column, Key key);
     bool matches(const std::string& value) const;

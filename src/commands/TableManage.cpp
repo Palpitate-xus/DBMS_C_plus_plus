@@ -16803,6 +16803,25 @@ static bool partialIndexIncludes(
     return error.empty();
 }
 
+static bool supportedUniqueIndexPredicate(const std::string& predicate, const TableSchema& table) {
+    if (predicate.empty()) return true;
+    try {
+        const auto expression = GeneratedColumnProgram::parseDefinition(predicate);
+        return partial_btree::implies(expression.get(), table, {}).has_value();
+    } catch (const DbError&) {
+        return false;
+    }
+}
+
+static bool uniqueIndexIncludes(const std::string& predicate, const TableSchema& table,
+    const std::map<std::string, std::string>& values, const std::string& database,
+    StorageEngine& engine) {
+    bool included = false;
+    if (!partialIndexIncludes(predicate, table, values, database, included, &engine))
+        throw DbError("XX001", "could not evaluate the unique index predicate");
+    return included;
+}
+
 static bool timestampTruncationIndexKey(const timestamp_truncation::IndexExpression& expression,
                                        const std::string& value, std::string& key) {
     using namespace timestamp_truncation;
@@ -17129,9 +17148,11 @@ static bool probeRecordArrayUniqueIndex(StorageEngine& engine, PageAllocator& he
 // index's different spellings of a date. Validate the stored dates first.
 static std::optional<DBStatus> validateStoredIndexUniqueKeys(StorageEngine& engine,
         const std::string& database, const TableSchema& table,
-        const std::vector<size_t>& columns, bool rebuild = false, bool checkDateKeys = false) {
+        const std::vector<size_t>& columns, bool rebuild = false, bool checkDateKeys = false,
+        const std::string& predicate = {}) {
     const StoredUniqueKeyComparison comparison(engine, database, table, columns);
-    if (!comparison.typed() && !checkDateKeys) return {};
+    if (!comparison.typed() && !checkDateKeys && predicate.empty()) return {};
+    if (!supportedUniqueIndexPredicate(predicate, table)) return DBStatus::FEATURE_NOT_SUPPORTED;
     using Key = StoredUniqueKeyComparison::Key;
     struct Codec {
         size_t count;
@@ -17173,6 +17194,8 @@ static std::optional<DBStatus> validateStoredIndexUniqueKeys(StorageEngine& engi
                         detail::storedRowColumnIsNull(engine, database, table.tablename, table, rid, column)) return;
                 }
                 std::string row(data, length);
+                if (!predicate.empty() && !uniqueIndexIncludes(predicate, table,
+                        indexRowValuesFromBuffer(engine, table, row, database, true), database, engine)) return;
                 Key key;
                 key.reserve(columns.size());
                 for (size_t i = 0; i < columns.size(); ++i) {
@@ -17204,12 +17227,7 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
     const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
-    // Concurrent validation and partial/expression uniqueness need predicate
-    // locking and expression-specific equality metadata that this access path
-    // does not yet persist. Reject them rather than publishing a non-enforcing
-    // UNIQUE index.
-    if (unique && (concurrently || !whereCondition.empty() ||
-                   !expression.empty())) {
+    if (unique && (concurrently || !expression.empty())) {
         return DBStatus::INVALID_VALUE;
     }
     if (concurrently) {
@@ -17270,6 +17288,10 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
     if (unique && tbl.cols[colIdx].generatedKind == 'v') {
         lockManager_.unlock(tablename);
         return DBStatus::INVALID_VALUE;
+    }
+    if (unique && !supportedUniqueIndexPredicate(whereCondition, tbl)) {
+        lockManager_.unlock(tablename);
+        return DBStatus::FEATURE_NOT_SUPPORTED;
     }
 
     IndexMetadata candidateMetadata;
@@ -17332,8 +17354,8 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
     if (unique) {
         try {
             const std::vector<size_t> columns{colIdx};
-            typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, columns);
-            if (typedValidation == DBStatus::OK && includeCols.empty())
+            typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, columns, false, false, whereCondition);
+            if (typedValidation == DBStatus::OK && includeCols.empty() && whereCondition.empty())
                 keySpec = StoredUniqueKeyComparison(*this, dbname, tbl, columns).singleIndexSpec();
         }
         catch (...) { lockManager_.unlock(tablename); throw; }
@@ -17587,7 +17609,7 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
     const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
-    if (unique && (concurrently || !whereCondition.empty())) {
+    if (unique && concurrently) {
         return DBStatus::INVALID_VALUE;
     }
     if (concurrently) {
@@ -17619,6 +17641,18 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
         columnIndices.push_back(found);
     }
     if (columnIndices.empty()) {
+        lockManager_.unlock(tablename);
+        return DBStatus::INVALID_VALUE;
+    }
+    if (unique && !supportedUniqueIndexPredicate(whereCondition, tbl)) {
+        lockManager_.unlock(tablename);
+        return DBStatus::FEATURE_NOT_SUPPORTED;
+    }
+    if (unique && !whereCondition.empty() &&
+        (indexName.empty() || indexName.find_first_of(":/\\\r\n\t") != std::string::npos ||
+        std::any_of(colnames.begin(), colnames.end(), [](const auto& column) {
+            return column.find_first_of(":\r\n\t") != std::string::npos;
+        }))) {
         lockManager_.unlock(tablename);
         return DBStatus::INVALID_VALUE;
     }
@@ -17658,7 +17692,7 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
 
     std::optional<DBStatus> typedValidation;
     if (unique) {
-        try { typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, columnIndices); }
+        try { typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, columnIndices, false, false, whereCondition); }
         catch (...) { lockManager_.unlock(tablename); throw; }
         if (typedValidation && *typedValidation != DBStatus::OK) {
             lockManager_.unlock(tablename);
@@ -18262,7 +18296,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
     // index, before staging or replacing any live files.
     const std::string tableKey = dbname + "/" + tablename;
     const auto validateUnique = [&](const auto& names, const std::string* singleName = nullptr,
-                                    bool checkDateKeys = false) {
+                                    bool checkDateKeys = false, const std::string& predicate = std::string{}) {
         std::vector<size_t> columns;
         columns.reserve(names.size());
         for (const auto& name : names) {
@@ -18271,7 +18305,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
             if (column == tbl.cols.end()) return DBStatus::CORRUPTED_DATA;
             columns.push_back(static_cast<size_t>(column - tbl.cols.begin()));
         }
-        const auto checked = validateStoredIndexUniqueKeys(*this, dbname, tbl, columns, true, checkDateKeys);
+        const auto checked = validateStoredIndexUniqueKeys(*this, dbname, tbl, columns, true, checkDateKeys, predicate);
         if (checked == DBStatus::OK && singleName) {
             auto spec = StoredUniqueKeyComparison(*this, dbname, tbl, columns).singleIndexSpec();
             if (!spec.empty()) recordIndexSpecs.emplace(tableKey + "/" + *singleName, std::move(spec));
@@ -18287,12 +18321,14 @@ DBStatus StorageEngine::rebuildTableIndexes(
     }
     for (const auto& metadata : secondaryIndexes) if (metadata.isUnique && !metadata.isExpression) {
         const auto* name = metadata.includeCols.empty() && metadata.whereCondition.empty() ? &metadata.name : nullptr;
-        if (const auto status = validateUnique(std::array<std::string,1>{metadata.name}, name, dateIndex(metadata));
+        if (const auto status = validateUnique(std::array<std::string,1>{metadata.name}, name,
+                dateIndex(metadata), metadata.whereCondition);
                 status != DBStatus::OK)
             return status;
     }
     for (const auto& metadata : compositeIndexes) if (metadata.isUnique) {
-        if (const auto status = validateUnique(metadata.columns); status != DBStatus::OK) return status;
+        if (const auto status = validateUnique(metadata.columns, nullptr, false, metadata.whereCondition);
+            status != DBStatus::OK) return status;
     }
     // Build every replacement beside the live files. The metadata lock keeps
     // DML and rollback maintenance out of the scan; the physical-index view
@@ -34922,7 +34958,8 @@ DBStatus StorageEngine::insertInternal(
                                     std::optional<UniqueConflictVersion>* updateConflict = nullptr,
                                     bool checkingPrimary = false,
                                     LockManager::RowLockCheckpoint* keyCheckpoint = nullptr,
-                                    std::vector<LockManager::RowLockCheckpoint>* removalCheckpoints = nullptr) {
+                                    std::vector<LockManager::RowLockCheckpoint>* removalCheckpoints = nullptr,
+                                    const std::string& predicate = std::string{}) {
         std::vector<bool> nulls(tbl.len());
         const bool stored = tbl.formatVersion == DATA_FILE_FORMAT_VERSION &&
             tbl.partitionType == TableSchema::PartitionType::None &&
@@ -35017,8 +35054,10 @@ DBStatus StorageEngine::insertInternal(
                 const ScannedNullRowBinding binding(tbl, nulls, data, len);
                 if (integerKey && binding.active()) {
                     if (nulls[columns.front()]) return false;
-                    if (const auto stored = integerKey->field.read({data, len}))
-                        return *stored == integerKey->value;
+                    if (const auto stored = integerKey->field.read({data, len})) {
+                        if (*stored != integerKey->value) return false;
+                        if (predicate.empty()) return true;
+                    }
                 }
                 const std::string row(data, len);
                 for (size_t i = 0; i < columns.size(); ++i) {
@@ -35032,7 +35071,8 @@ DBStatus StorageEngine::insertInternal(
                     if (comparison.typed() ? !comparison.matches(i, std::move(existing), typedKey[i], keyHeads[i]) :
                             !constraintColumnValuesEqual(tbl.cols[column], existing, values[i])) return false;
                 }
-                return true;
+                return predicate.empty() || uniqueIndexIncludes(predicate, tbl,
+                    indexRowValuesFromBuffer(*this, tbl, row, dbname, true), dbname, *this);
             }, conflictSnapshot, stored && canReleaseInsertRelation ? &holdsInsertRelationLock : nullptr,
                 updateConflict, primaryKey ? &*primaryKey : nullptr, keyCheckpoint, removalCheckpoints);
     };
@@ -35306,9 +35346,9 @@ DBStatus StorageEngine::insertInternal(
         }
 
         const auto validateStandaloneUniqueIndex = [&]
-            (const std::vector<size_t>& columns) -> DBStatus {
+            (const std::vector<size_t>& columns, const std::string& predicate) -> DBStatus {
             if (columns.empty()) return DBStatus::CORRUPTED_DATA;
-            if (isConflictKey(columns)) return DBStatus::OK;
+            if (predicate.empty() && isConflictKey(columns)) return DBStatus::OK;
             std::vector<std::string> candidateValues;
             candidateValues.reserve(columns.size());
             for (const size_t columnIndex : columns) {
@@ -35324,13 +35364,14 @@ DBStatus StorageEngine::insertInternal(
                 candidateValues.push_back(value->second);
             }
 
-            return checkUniqueKey(columns, candidateValues);
+            if (!predicate.empty() && !uniqueIndexIncludes(predicate, tbl, actualValues, dbname, *this))
+                return DBStatus::OK;
+            return checkUniqueKey(columns, candidateValues, nullptr, nullptr, false, nullptr, nullptr, predicate);
         };
 
         for (const auto& metadata : secondaryIndexMetadata) {
             if (!metadata.isUnique) continue;
-            if (metadata.isExpression ||
-                !metadata.whereCondition.empty()) {
+            if (metadata.isExpression) {
                 return DBStatus::CORRUPTED_DATA;
             }
             size_t columnIndex = tbl.len();
@@ -35342,14 +35383,11 @@ DBStatus StorageEngine::insertInternal(
             }
             if (columnIndex >= tbl.len()) return DBStatus::CORRUPTED_DATA;
             const DBStatus status =
-                validateStandaloneUniqueIndex({columnIndex});
+                validateStandaloneUniqueIndex({columnIndex}, metadata.whereCondition);
             if (status != DBStatus::OK) return status;
         }
         for (const auto& metadata : compositeIndexMetadata) {
             if (!metadata.isUnique) continue;
-            if (!metadata.whereCondition.empty()) {
-                return DBStatus::CORRUPTED_DATA;
-            }
             std::vector<size_t> columns;
             std::set<size_t> distinctColumns;
             for (const auto& columnName : metadata.columns) {
@@ -35368,7 +35406,7 @@ DBStatus StorageEngine::insertInternal(
                 columns.push_back(columnIndex);
             }
             const DBStatus status =
-                validateStandaloneUniqueIndex(columns);
+                validateStandaloneUniqueIndex(columns, metadata.whereCondition);
             if (status != DBStatus::OK) return status;
         }
         return DBStatus::OK;
@@ -37599,14 +37637,17 @@ bool StorageEngine::anyRowMatches(const std::string& dbname,
                       indexReadFailed).empty();
 }
 
+static bool supportsStoredRangeIndex(const TableSchema& schema) {
+    return schema.formatVersion == DATA_FILE_FORMAT_VERSION && schema.physicalRelationId &&
+        !schema.isTemporary && schema.tablespace == "pg_default" &&
+        schema.partitionType == TableSchema::PartitionType::None;
+}
+
 static bool completeStoredRangeIndex(StorageEngine& engine, const std::string& database,
                                      const TableSchema& schema, const Column& key,
                                      const std::string& expressionIndex = {},
                                      std::string_view partialPredicate = {}) {
-    if (schema.formatVersion != DATA_FILE_FORMAT_VERSION || !schema.physicalRelationId ||
-        schema.isTemporary || schema.tablespace != "pg_default" ||
-        schema.partitionType != TableSchema::PartitionType::None)
-        return false;
+    if (!supportsStoredRangeIndex(schema)) return false;
     const auto primaryColumn = primary_key_index::singleKeyColumn(schema);
     const bool primary = partialPredicate.empty() && expressionIndex.empty() && primaryColumn &&
         schema.cols[*primaryColumn].dataName == key.dataName;
@@ -37916,12 +37957,12 @@ static std::optional<int64_t> dateOrderMicros(const std::string& value) {
 
 StoredBtreeRange StoredBtreeRange::fullDomain(std::string column, Key key) {
     if (key == Key::ObjectNumber)
-        return {std::move(column), 0, std::numeric_limits<Oid>::max(), key, false, {}, {}};
+        return {std::move(column), 0, std::numeric_limits<Oid>::max(), key, false, {}, {}, {}};
     if (key == Key::Clock)
-        return {std::move(column), 0, temporal_storage_detail::MicrosPerDay, key, false, {}, {}};
+        return {std::move(column), 0, temporal_storage_detail::MicrosPerDay, key, false, {}, {}, {}};
     if (key == Key::Date)
-        return {std::move(column), dateMicros(Date(1, 1, 1)), dateMicros(Date(9999, 12, 31)), key, false, {}, {}};
-    return {std::move(column), INT64_MIN, INT64_MAX, key, false, {}, {}};
+        return {std::move(column), dateMicros(Date(1, 1, 1)), dateMicros(Date(9999, 12, 31)), key, false, {}, {}, {}};
+    return {std::move(column), INT64_MIN, INT64_MAX, key, false, {}, {}, {}};
 }
 
 bool StoredBtreeRange::matches(const std::string& value) const {
@@ -38332,15 +38373,14 @@ static bool collectPartialBtreeBounds(StorageEngine& engine, const std::string& 
 
 std::optional<StoredBtreeRange> storedPartialBtreeRange(StorageEngine& engine, const std::string& database,
     const TableSchema& schema, const Expr* predicate, size_t source, const PreparedQuery& query) {
-    if (!predicate || !schema.physicalRelationId || schema.isTemporary ||
-        schema.partitionType != TableSchema::PartitionType::None) return {};
-    for (const auto& index : engine.getIndexMetadata(database, schema.tablename)) {
-        if (index.whereCondition.empty()) continue;
+    if (!predicate || !supportsStoredRangeIndex(schema)) return {};
+    const auto bind = [&](const StorageEngine::IndexMetadata& index) -> std::optional<StoredBtreeRange> {
+        if (index.whereCondition.empty()) return {};
         partial_btree::Alternatives known(1);
         StoredBtreeRange range;
         if (!collectPartialBtreeBounds(engine, database, schema, predicate, source, query, index, known, range) ||
             known.empty())
-            continue;
+            return {};
         if (range.column.empty() && !index.isExpression) {
             // Existing integer secondary keys use decimal text. Find a
             // point, never apply a numeric interval to their lexical order.
@@ -38351,23 +38391,36 @@ std::optional<StoredBtreeRange> storedPartialBtreeRange(StorageEngine& engine, c
                 if (!value || std::any_of(std::next(known.begin()), known.end(), [&](const auto& branch) {
                         return partial_btree::fixedInteger(branch, ordinal) != value;
                     })) continue;
-                range = {column.dataName, *value, *value, StoredBtreeRange::Key::IntegerPoint, false, {}, {}};
+                range = {column.dataName, *value, *value, StoredBtreeRange::Key::IntegerPoint, false, {}, {}, {}};
                 break;
             }
         }
         if (range.column.empty() || range.key == StoredBtreeRange::Key::Date ||
             (index.isExpression ? range.expressionIndex != index.name : range.column != index.name))
-            continue;
+            return {};
         try {
             const auto required = GeneratedColumnProgram::parseDefinition(index.whereCondition);
             if (std::any_of(known.begin(), known.end(), [&](const auto& branch) {
                     return partial_btree::implies(required.get(), schema, branch) != true;
-                })) continue;
+                })) return {};
         } catch (const DbError&) {
-            continue;
+            return {};
         }
         range.partialPredicate = index.whereCondition;
         return range;
+    };
+    for (const auto& index : engine.getIndexMetadata(database, schema.tablename)) {
+        if (auto range = bind(index)) return range;
+    }
+    for (const auto& index : engine.getCompositeIndexes(database, schema.tablename)) {
+        if (!index.isUnique || index.whereCondition.empty() || index.columns.size() != 1) continue;
+        StorageEngine::IndexMetadata definition;
+        definition.name = index.columns.front();
+        definition.whereCondition = index.whereCondition;
+        if (auto range = bind(definition)) {
+            range->compositeIndex = index.name;
+            return range;
+        }
     }
     return {};
 }
@@ -38495,7 +38548,16 @@ std::optional<std::vector<int64_t>> readStoredBtreeRange(StorageEngine& engine,
     }
     if (!column || engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE ||
         engine.rlsAppliesTo(database, schema.tablename)) return {};
-    if (!range.partialPredicate.empty()) {
+    if (!range.compositeIndex.empty()) {
+        if (!supportsStoredRangeIndex(schema) || range.partialPredicate.empty()) return {};
+        const auto indexes = engine.getCompositeIndexes(database, schema.tablename);
+        if (std::count_if(indexes.begin(), indexes.end(), [&](const auto& index) {
+                return index.name == range.compositeIndex;
+            }) != 1 || std::none_of(indexes.begin(), indexes.end(), [&](const auto& index) {
+                return index.name == range.compositeIndex && index.isUnique && index.columns.size() == 1 &&
+                    index.columns.front() == column->dataName && index.whereCondition == range.partialPredicate;
+            })) return {};
+    } else if (!range.partialPredicate.empty()) {
         if (!completeStoredRangeIndex(engine, database, schema, *column,
                                       range.expressionIndex, range.partialPredicate)) return {};
     } else if (range.expressionIndex.empty()) {
@@ -38509,7 +38571,9 @@ std::optional<std::vector<int64_t>> readStoredBtreeRange(StorageEngine& engine,
     if (!fence) return {};
     if (range.lower > range.upper) return std::vector<int64_t>{};
     const auto primary = primary_key_index::singleKeyColumn(schema);
-    const auto* index = !range.expressionIndex.empty()
+    const auto* index = !range.compositeIndex.empty()
+        ? engine.getCompositeIndexTree(database, schema.tablename, range.compositeIndex)
+        : !range.expressionIndex.empty()
         ? engine.getSecondaryIndex(database, schema.tablename, range.expressionIndex)
         : range.partialPredicate.empty() && primary && &schema.cols[*primary] == column
         ? engine.getPKIndex(database, schema.tablename)
@@ -43782,7 +43846,7 @@ DBStatus StorageEngine::updateInternal(
         std::vector<DeferredCheck> pendingDeferredUniqueChecks;
         const auto validateUniqueUpdateImpl = [&](
                 const std::vector<size_t>& columns,
-                const std::string& constraintName, bool primary) -> DBStatus {
+                const std::string& constraintName, bool primary, const std::string& predicate) -> DBStatus {
             if (columns.empty()) return DBStatus::OK;
             std::vector<std::string> newValues;
             newValues.reserve(columns.size());
@@ -43807,7 +43871,11 @@ DBStatus StorageEngine::updateInternal(
                     keyChanged = true;
                 }
             }
-            if (!keyChanged) return DBStatus::OK;
+            if (!predicate.empty() && !uniqueIndexIncludes(predicate, tbl, rowValues, dbname, *this))
+                return DBStatus::OK;
+            if (!keyChanged && (predicate.empty() ||
+                    uniqueIndexIncludes(predicate, tbl, oldLogicalValues, dbname, *this)))
+                return DBStatus::OK;
             const auto typedKey = comparison.typed() ? comparison.prepare(newValues) : StoredUniqueKeyComparison::Key{};
             const auto indexSpec = comparison.singleIndexSpec();
             const auto keyHeads = comparison.heads(typedKey);
@@ -43843,8 +43911,10 @@ DBStatus StorageEngine::updateInternal(
                 const ScannedNullRowBinding binding(tbl, uniqueScanNulls, data, length);
                 if (integerKey && binding.active()) {
                     if (uniqueScanNulls[columns.front()]) return false;
-                    if (const auto stored = integerKey->field.read({data, length}))
-                        return *stored == integerKey->value;
+                    if (const auto stored = integerKey->field.read({data, length})) {
+                        if (*stored != integerKey->value) return false;
+                        if (predicate.empty()) return true;
+                    }
                 }
                 const std::string otherRow(data, length);
                 for (size_t valueIndex = 0; valueIndex < columns.size(); ++valueIndex) {
@@ -43859,7 +43929,8 @@ DBStatus StorageEngine::updateInternal(
                                                                   keyHeads[valueIndex]) :
                             !constraintColumnValuesEqual(tbl.cols[columnIndex], existing, newValues[valueIndex])) return false;
                 }
-                return true;
+                return predicate.empty() || uniqueIndexIncludes(predicate, tbl,
+                    indexRowValuesFromBuffer(*this, tbl, otherRow, dbname, true), dbname, *this);
             };
 
             const auto scan = [&](const ReadView& view, const auto& visit) {
@@ -43895,8 +43966,11 @@ DBStatus StorageEngine::updateInternal(
             };
 
             if (!primary) {
+                auto* relationLock = !predicate.empty() && context.inTransaction && context.txnDB == dbname &&
+                    context.databaseSharedLock && context.databaseSharedLock->owns_lock() &&
+                    !dataDirectory().empty() ? &holdsUpdateTableLock : nullptr;
                 return checkImmediateUniqueKey(*this, tbl, columns, newValues,
-                    [&] { return foreignKeyReadView(); }, scan, checkRow);
+                    [&] { return foreignKeyReadView(); }, scan, checkRow, nullptr, relationLock);
             }
             ReadView autocommitView, commandInternalView;
             const auto currentPrimary = versionedPrimary
@@ -43914,8 +43988,9 @@ DBStatus StorageEngine::updateInternal(
         };
 
         const auto validateUniqueUpdate = [&](const std::vector<size_t>& columns,
-                const std::string& constraintName, bool primary = false) -> DBStatus {
-            try { return validateUniqueUpdateImpl(columns, constraintName, primary); }
+                const std::string& constraintName, bool primary = false,
+                const std::string& predicate = std::string{}) -> DBStatus {
+            try { return validateUniqueUpdateImpl(columns, constraintName, primary, predicate); }
             catch (...) {
                 if (holdsUpdateTableLock) {
                     lockManager_.unlock(tablename);
@@ -43939,8 +44014,7 @@ DBStatus StorageEngine::updateInternal(
 
         for (const auto& metadata : secondaryIndexMetadata) {
             if (!metadata.isUnique) continue;
-            if (metadata.isExpression ||
-                !metadata.whereCondition.empty()) {
+            if (metadata.isExpression) {
                 lockManager_.unlock(tablename);
                 return DBStatus::CORRUPTED_DATA;
             }
@@ -43956,7 +44030,7 @@ DBStatus StorageEngine::updateInternal(
                 return DBStatus::CORRUPTED_DATA;
             }
             const DBStatus indexStatus =
-                validateUniqueUpdate({columnIndex}, {});
+                validateUniqueUpdate({columnIndex}, {}, false, metadata.whereCondition);
             if (indexStatus != DBStatus::OK) {
                 lockManager_.unlock(tablename);
                 return indexStatus;
@@ -43964,10 +44038,6 @@ DBStatus StorageEngine::updateInternal(
         }
         for (const auto& metadata : compositeIndexMetadata) {
             if (!metadata.isUnique) continue;
-            if (!metadata.whereCondition.empty()) {
-                lockManager_.unlock(tablename);
-                return DBStatus::CORRUPTED_DATA;
-            }
             std::vector<size_t> columns;
             std::set<size_t> distinctColumns;
             for (const auto& columnName : metadata.columns) {
@@ -43987,7 +44057,7 @@ DBStatus StorageEngine::updateInternal(
                 columns.push_back(columnIndex);
             }
             const DBStatus indexStatus =
-                validateUniqueUpdate(columns, {});
+                validateUniqueUpdate(columns, {}, false, metadata.whereCondition);
             if (indexStatus != DBStatus::OK) {
                 lockManager_.unlock(tablename);
                 return indexStatus;

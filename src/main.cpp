@@ -6276,7 +6276,12 @@ static bool canPlanInheritedGroupForExplain(const dbms::SelectStmt& select, cons
 
 static bool hasPartialBtreeIndex(const string& database, const string& physicalTable) {
     const auto indexes = g_engine.getIndexMetadata(database, physicalTable);
-    return any_of(indexes.begin(), indexes.end(), [](const auto& index) { return !index.whereCondition.empty(); });
+    if (any_of(indexes.begin(), indexes.end(), [](const auto& index) { return !index.whereCondition.empty(); }))
+        return true;
+    const auto named = g_engine.getCompositeIndexes(database, physicalTable);
+    return any_of(named.begin(), named.end(), [](const auto& index) {
+        return index.isUnique && index.columns.size() == 1 && !index.whereCondition.empty();
+    });
 }
 
 static bool handleExplain(const string& sql, Session& s) {

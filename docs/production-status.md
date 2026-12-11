@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 可以只检查未发货订单的编号
+
+普通表的部分唯一索引按建索引时指定的条件查重。记录改成满足条件时，也要检查是否有重复的键。已经验证提交与回滚时的并发等待、批量导入回滚、重建、强制重启和列改名。[用法](MANUAL.md#unique-partial-index) · [验证](test-report.md#unique-partial-index-20261211) · [耗时](performance-report-2026-10-30.md#unique-partial-index-cost-20261211)
+
 ## 2026-12-11 · 可从部分索引查找符合条件的记录
 
 如果按编号查未发货的订单，数据库可以使用只覆盖未发货订单的索引。受支持的时间范围和 `date_trunc` 查询也可用这种方式。数据库在读取之前确认覆盖范围，读到候选后再核对原条件。[用法](MANUAL.md#query-with-partial-index) · [验证](test-report.md#partial-btree-scan-20261211) · [耗时](performance-report-2026-10-30.md#partial-btree-scan-cost-20261211)

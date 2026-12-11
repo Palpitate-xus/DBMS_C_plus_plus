@@ -2,6 +2,18 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="unique-partial-index-20261211"></a>
+
+## 2026-12-11 · 只对符合条件的记录查重
+
+专项用例在普通表上创建单列及多列部分唯一索引。它验证索引范围外的重复值、键为空、带 `INCLUDE` 的目录信息、更新进出索引以及唯一冲突的 `23505`。查询同时覆盖带部分索引的计划以及仍需返回索引范围外记录的情况。
+
+并发用例检查相同键的插入和更新在对方提交或回滚后能得到正确结果。还核对了保存点、强制退出后恢复旧记录、单个及整表重建、条件列改名和删除、失败建索引后的重试，以及导入中途出现重复时整批回滚。未指定目标的 `ON CONFLICT DO NOTHING` 可以跳过重复，只有部分唯一索引时指定目标列返回 `42P10`。[协议用例](../tests/unique_partial_index_protocol_e2e_test.py) · [性能对照](performance-report-2026-10-30.md#unique-partial-index-cost-20261211)
+
+本库通过 84 项检查，PostgreSQL 18.6 通过 81 项。两边执行相同的 SQL 检查，本库额外检查索引执行计划并强制重启，PostgreSQL 对照通过显式回滚检查结果。旧版 `c1fb9ee0` 在第一次尝试创建部分唯一索引时拒绝该定义。
+
+两个 C++ 测试均通过。另运行 26 组相关协议测试，25 组通过。时间类型转换测试与旧版输出逐字节相同，1,806 个对照用例中仍有 51 个与 PostgreSQL 参考结果有差异。[普通唯一索引测试](../tests/unique_index_enforcement_test.cpp) · [冲突目标测试](../tests/on_conflict_unique_index_test.cpp) · [转换测试](../tests/temporal_value_cast_protocol_e2e_test.py)
+
 <a id="partial-btree-scan-20261211"></a>
 
 ## 2026-12-11 · 按查询条件选择部分索引
