@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 内存放不下的分组分批计算
+
+PostgreSQL 18.6 在哈希聚合达到预算后，继续更新已在内存中的组，把新组的行按哈希分批写入磁带。DuckDB 通过缓冲区统一管理可写盘的聚合分区，SQLite 的一些分组使用临时 B 树。本库在已支持的组合查询上采用前一种思路，把已经求值的输入分批写到临时文件，并给分组后的排序用现有分批归并。哈希无法分开时，每轮至少完整算出一个组。不会在回读时再次调用可能改变状态的函数。[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [DuckDB](https://duckdb.org/2024/03/29/external-aggregation) · [SQLite](https://www.sqlite.org/eqp.html#temporary_sorting_b_trees) · [验证](test-report.md#composed-group-spill-20261211) · [性能报告](performance-report-2026-10-30.md#composed-group-spill-cost-20261211)
+
 ## 2026-12-11 · 一条查询直接统计连接后的数据
 
 PostgreSQL 先把表连接起来、再过滤输入，然后按每套分组规则统计。SQLite 也把没有 `FROM` 的查询当作一行零列输入，DuckDB 用分别统计再保留各份结果来说明多套分组。本库沿用已经绑定字段的连接结果，省掉先存一份临时表的步骤。重复的统计规则可共用累计值，只有明确要求保留结果时才按规则分别输出。[PostgreSQL](https://www.postgresql.org/docs/18/queries-table-expressions.html#QUERIES-GROUPING-SETS) · [SQLite](https://www.sqlite.org/lang_select.html#determination_of_input_data_from_clause_processing) · [DuckDB](https://duckdb.org/docs/current/sql/query_syntax/grouping_sets) [验证](test-report.md#composed-grouping-20261211) · [耗时](performance-report-2026-10-30.md#composed-grouping-cost-20261211)

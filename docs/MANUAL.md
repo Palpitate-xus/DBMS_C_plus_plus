@@ -2923,6 +2923,22 @@ ORDER BY is_total, p.category NULLS LAST;
 
 `WHERE` 先筛掉不计入报表的记录，`HAVING` 再筛掉不符合条件的小计。有些连接记录的类别本来就是空值，`is_total` 仍只在总计行显示 1。没有 `FROM` 的查询先从一行开始，`WHERE false` 可以把它筛掉。空分组 `()` 仍能返回一行总计，例如 `SELECT count(*) WHERE false GROUP BY ()` 返回 0。[测试报告](test-report.md#composed-grouping-20261211)
 
+<a id="joined-group-work-mem"></a>
+
+### 分组很多时分批计算
+
+连接或子查询送来很多不同的组时，这条执行路径会参考当前连接的 `work_mem`。先在内存中统计放得下的组，再从临时文件逐批读取其余组的输入。同一条查询不用拆开写，分批与否不会改变按明确顺序返回的结果。
+
+```sql
+SET work_mem = '64kB';
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT p.category, sum(o.quantity) AS units
+FROM orders AS o JOIN products AS p ON p.id = o.product_id
+GROUP BY p.category;
+```
+
+实际执行计划里的 `groupMethod` 会显示 `hash memory`（在内存中算完）或 `hash batches`（写临时文件后分批算）。`groupSpillBytes` 是本次累计写入量，`groupPeakBytes` 是分组节点估算的峰值，不是服务器进程总内存。分批管的是同时存多少组，单组中需要保留大量待去重或待排序的值时仍可能超过预算。[测试结果](test-report.md#composed-group-spill-20261211)
+
 <a id="distinct-grouping-sets"></a>
 
 多套小计规则可以放在同一个 `GROUP BY` 中。如果它们都生成部门小计，`GROUP BY DISTINCT` 可以只算一次。

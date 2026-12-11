@@ -25,6 +25,7 @@
 #include "executor/LikePrefix.h"
 #include "executor/SortSpill.h"
 #include "executor/BoundedSortRuns.h"
+#include "executor/GroupedAggregationSpill.h"
 #include "executor/TypedSortSpill.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordArrayKeys.h"
@@ -1344,6 +1345,10 @@ class PreparedAggregateOp final : public Operator {
         std::vector<Entry> inputs;
     };
     using Accumulators = std::vector<Accumulator>;
+    using Inputs = std::vector<std::pair<size_t, Entry>>;
+    struct SpillHeader {
+        uint64_t set, hash, keyBytes, inputs;
+    };
     Accumulators accumulators_;
     struct Group {
         std::vector<ExprValue> keys, dependent, reductions;
@@ -1356,6 +1361,31 @@ class PreparedAggregateOp final : public Operator {
     };
     std::vector<GroupSet> sets_;
     std::vector<size_t> setOrder_, demanded_;
+    std::vector<group_spill_detail::Batch> pending_;
+    size_t groupBudget_ = 0, spillBuffer_ = 0, groupBytes_ = 0, peakGroupBytes_ = 0;
+    uint64_t spillBytes_ = 0, spilledRows_ = 0, batches_ = 0;
+
+    void chargeGroup(size_t bytes) {
+        groupBytes_ = typed_sort_detail::addBytes(groupBytes_, bytes);
+        peakGroupBytes_ = std::max(peakGroupBytes_, groupBytes_);
+    }
+    static size_t valueVectorBytes(const std::vector<ExprValue>& values) {
+        using namespace typed_sort_detail;
+        size_t bytes = multiplyBytes(values.capacity(), sizeof(ExprValue));
+        for (const auto& value : values) bytes = addBytes(bytes, dynamicValueBytes(value));
+        return bytes;
+    }
+    void retainInput(Accumulator& accumulator, Entry input, bool grouped) {
+        if (!grouped) {
+            accumulator.inputs.push_back(std::move(input));
+            return;
+        }
+        const auto prior = accumulator.inputs.capacity();
+        const auto& entry = accumulator.inputs.emplace_back(std::move(input));
+        using namespace typed_sort_detail;
+        chargeGroup(addBytes(multiplyBytes(accumulator.inputs.capacity() - prior, sizeof(Entry)),
+            addBytes(dynamicValueBytes(entry.value), valueVectorBytes(entry.keys))));
+    }
     size_t nextSet_ = 0, nextGroup_ = 0;
     bool loaded_ = false;
     RowContext result_;
@@ -1525,7 +1555,7 @@ class PreparedAggregateOp final : public Operator {
         return input;
     }
 
-    void addInput(size_t i, Accumulator& accumulator, Entry input) {
+    void addInput(size_t i, Accumulator& accumulator, Entry input, bool grouped = false) {
         const auto& aggregate = state_->aggregates[i];
         if (accumulator.enumRanks) {
             if (input.value.isNull) return;
@@ -1542,7 +1572,11 @@ class PreparedAggregateOp final : public Operator {
             const auto integer = input.value.typeName == aggregate.argumentType
                 ? integerSortKey(input.value) : std::nullopt;
             if (integer) {
-                if (!accumulator.distinctIntegers->insert(*integer).second) return;
+                auto& distinct = *accumulator.distinctIntegers;
+                const auto buckets = distinct.bucket_count();
+                if (!distinct.insert(*integer).second) return;
+                if (grouped) chargeGroup(typed_sort_detail::addBytes(sizeof(int64_t) + 2 * sizeof(void*),
+                    typed_sort_detail::multiplyBytes(distinct.bucket_count() - buckets, sizeof(void*))));
             } else {
                 // The retained first occurrences can be passed to SQL
                 // equality if a later runtime value needs coercion.
@@ -1574,18 +1608,16 @@ class PreparedAggregateOp final : public Operator {
             // Let the ordinary cast/add path handle unusual representations and overflow
             // at finalization, in the same order as the other buffered aggregates.
             if (accumulator.value)
-                accumulator.inputs.push_back({ExprValue("bigint", std::to_string(*accumulator.value)), {}});
+                retainInput(accumulator, {ExprValue("bigint", std::to_string(*accumulator.value)), {}}, grouped);
             accumulator.kind = Accumulator::Buffered;
         }
-        accumulator.inputs.push_back(std::move(input));
+        retainInput(accumulator, std::move(input), grouped);
     }
 
-    // Canonical hashes find the usual case in constant time. Only types
-    // without a certified hash need a typed equality check within a bucket.
-    Group& findGroup(GroupSet& set, const std::vector<ExprValue>& values,
-                     const std::vector<std::string>& hashes, const RowContext* row) {
-        std::string hash;
-        for (const auto key : set.keys) hash += hashes[key];
+    // Canonical keys identify the usual case without per-key comparison.
+    // Non-hashable datums still compare by their bound SQL equality.
+    template<class Key>
+    Group* findGroup(GroupSet& set, const std::string& hash, const Key& cell) {
         const auto matches = set.lookup.equal_range(hash);
         for (auto match = matches.first; match != matches.second; ++match) {
             auto& group = set.groups[match->second];
@@ -1593,7 +1625,7 @@ class PreparedAggregateOp final : public Operator {
             for (size_t i = 0; i < set.keys.size(); ++i) {
                 const auto& key = state_->groupKeys[set.keys[i]];
                 if (!key.equality || key.equality->hashable) continue;
-                const auto& a = values[set.keys[i]];
+                const auto& a = cell(i);
                 const auto& b = group.keys[i];
                 if (a.isNull && b.isNull) continue;
                 const auto& binding = *key.equality;
@@ -1604,24 +1636,90 @@ class PreparedAggregateOp final : public Operator {
                     break;
                 }
             }
-            if (equal) return group;
+            if (equal) return &group;
             checkForQueryInterrupt();
         }
-        set.lookup.emplace(std::move(hash), set.groups.size());
+        return nullptr;
+    }
+
+    template<class Key>
+    Group& createGroup(GroupSet& set, std::string hash, const Key& cell, std::vector<ExprValue> dependent) {
+        const auto before = set.lookup.bucket_count();
+        const auto match = set.lookup.emplace(std::move(hash), set.groups.size());
+        const auto capacity = set.groups.capacity();
         auto& group = set.groups.emplace_back();
-        for (const auto key : set.keys) group.keys.push_back(values[key]);
-        if (row) for (const auto& column : state_->groupDependentColumns)
-            group.dependent.push_back(state_->execution->readSourceColumn(*row, column.sourceOrdinal, column.columnOrdinal));
+        group.keys.reserve(set.keys.size());
+        for (size_t i = 0; i < set.keys.size(); ++i) group.keys.push_back(cell(i));
+        group.dependent = std::move(dependent);
         group.accumulators = newAccumulators();
+
+        using namespace typed_sort_detail;
+        chargeGroup(addBytes(multiplyBytes(set.groups.capacity() - capacity, sizeof(Group)),
+            addBytes(sizeof(std::pair<const std::string, size_t>) + 2 * sizeof(void*) + match->first.capacity() + 1,
+                multiplyBytes(set.lookup.bucket_count() - before, sizeof(void*)))));
+        chargeGroup(addBytes(valueVectorBytes(group.keys), valueVectorBytes(group.dependent)));
+        chargeGroup(multiplyBytes(group.accumulators.capacity(), sizeof(Accumulator)));
+        for (const auto& accumulator : group.accumulators)
+            if (accumulator.enumRanks) chargeGroup(addBytes(
+                multiplyBytes(accumulator.enumRanks->bucket_count(), sizeof(void*)),
+                typed_sort_detail::mapBytes(*accumulator.enumRanks)));
         return group;
+    }
+
+    static uint64_t distribution(size_t set, const std::string& key) {
+        // Only partition routing uses this hash. Full canonical keys and
+        // typed equality still distinguish actual hash collisions.
+        uint64_t hash = static_cast<uint64_t>(std::hash<std::string>{}(key)) ^
+            (static_cast<uint64_t>(set) * UINT64_C(0x9e3779b97f4a7c15));
+        hash ^= hash >> 30; hash *= UINT64_C(0xbf58476d1ce4e5b9);
+        hash ^= hash >> 27; hash *= UINT64_C(0x94d049bb133111eb);
+        return hash ^ (hash >> 31);
+    }
+
+    template<class Key, class Dependent>
+    void accumulate(size_t setId, std::string hash, const Key& cell, const Dependent& dependent,
+                    const Inputs& inputs, group_spill_detail::Partitions& overflow,
+                    std::optional<uint64_t> route = std::nullopt) {
+        auto& set = sets_[setId];
+        auto* group = findGroup(set, hash, cell);
+        if (!group && groupBytes_ >= groupBudget_) {
+            const auto partition = route ? *route : distribution(setId, hash);
+            overflow.append(partition, [&](sort_detail::Writer& writer) {
+                writer.scalar(SpillHeader{setId, partition, hash.size(), inputs.size()});
+                writer.append(hash.data(), hash.size());
+                for (size_t i = 0; i < set.keys.size(); ++i)
+                    typed_sort_detail::writeValue(writer, cell(i));
+                for (const auto& value : dependent()) typed_sort_detail::writeValue(writer, value);
+                for (const auto& [index, entry] : inputs) {
+                    writer.scalar(static_cast<uint64_t>(index));
+                    typed_sort_detail::writeValue(writer, entry.value);
+                    for (const auto& key : entry.keys) typed_sort_detail::writeValue(writer, key);
+                }
+            });
+            return;
+        }
+        // Keep updating a resident group, even when one of its own
+        // variable-size aggregate states grows past the budget.
+        if (!group) group = &createGroup(set, std::move(hash), cell, dependent());
+        for (const auto& [index, entry] : inputs)
+            addInput(index, group->accumulators[index], entry, true);
+    }
+
+    void finishBatch(group_spill_detail::Partitions& overflow) {
+        overflow.finish(pending_, spillBytes_, spilledRows_);
+        for (auto& set : sets_) decltype(set.lookup){}.swap(set.lookup);
+        ++batches_;
     }
 
     bool loadGroups() {
         std::string raw;
         std::vector<ExprValue> values;
         std::vector<std::string> hashes;
-        std::vector<std::pair<size_t, Entry>> inputs;
+        Inputs inputs;
+        group_spill_detail::Partitions overflow(0, spillBuffer_);
+        bool anyInput = false;
         while (child_->next(raw)) {
+            anyInput = true;
             checkForQueryInterrupt();
             const auto row = state_->context(*child_, raw);
             values.clear();
@@ -1647,23 +1745,72 @@ class PreparedAggregateOp final : public Operator {
                 }
             }
             inputs.clear();
-            // FILTER, argument and ORDER keys run once per logical input
-            // row, not once per set. NULL extension belongs to the output.
+            // Evaluate SQL once in source order. The spill includes values,
+            // never an expression, provider pointer or rendered SQL text.
             for (const auto i : demanded_) if (auto value = evaluateInput(i, row))
                 inputs.emplace_back(i, std::move(*value));
-            for (auto& set : sets_) {
+            const auto dependent = [&] {
+                std::vector<ExprValue> result;
+                result.reserve(state_->groupDependentColumns.size());
+                for (const auto& column : state_->groupDependentColumns)
+                    result.push_back(state_->execution->readSourceColumn(row, column.sourceOrdinal, column.columnOrdinal));
+                return result;
+            };
+            for (size_t id = 0; id < sets_.size(); ++id) {
                 checkForQueryInterrupt();
-                auto& group = findGroup(set, values, hashes, &row);
-                for (const auto& entry : inputs)
-                    addInput(entry.first, group.accumulators[entry.first], entry.second);
+                const auto& keys = sets_[id].keys;
+                std::string hash;
+                for (const auto key : keys) hash += hashes[key];
+                accumulate(id, std::move(hash), [&](size_t i) -> const ExprValue& { return values[keys[i]]; },
+                    dependent, inputs, overflow);
             }
         }
         if (child_->hasError()) return propagateChildError(child_.get(), "prepared grouped input failed");
-        for (auto& set : sets_) {
-            if (set.keys.empty() && set.groups.empty()) findGroup(set, {}, {}, nullptr);
-            set.lookup.clear();
-        }
+        if (!anyInput) for (auto& set : sets_)
+            if (set.keys.empty()) createGroup(set, {}, [&](size_t i) -> const ExprValue& { return values.at(i); }, {});
+        finishBatch(overflow);
         return true;
+    }
+
+    void loadSpilledBatch() {
+        for (auto& set : sets_) std::vector<Group>().swap(set.groups);
+        groupBytes_ = nextSet_ = nextGroup_ = 0;
+        auto batch = std::move(pending_.back());
+        pending_.pop_back();
+        group_spill_detail::Partitions overflow(batch.nextBit, spillBuffer_);
+        sort_detail::Reader reader(batch.tape->fd(), 0, batch.bytes, spillBuffer_);
+        Inputs inputs;
+        std::vector<ExprValue> keys, dependent;
+        auto readValues = [&](size_t width, std::vector<ExprValue>& values) {
+            if (width > reader.remaining() / sizeof(typed_sort_detail::ValueHeader))
+                typed_sort_detail::invalid("group spill value count");
+            values.clear();
+            values.reserve(width);
+            for (size_t i = 0; i < width; ++i) values.push_back(typed_sort_detail::readValue(reader));
+        };
+        for (uint64_t row = 0; row < batch.rows; ++row) {
+            checkForQueryInterrupt();
+            const auto h = reader.scalar<SpillHeader>();
+            if (h.set >= sets_.size() || h.inputs > demanded_.size())
+                typed_sort_detail::invalid("group spill row descriptor");
+            auto hash = typed_sort_detail::readString(reader, h.keyBytes);
+            readValues(sets_[h.set].keys.size(), keys);
+            readValues(state_->groupDependentColumns.size(), dependent);
+            inputs.clear();
+            for (uint64_t i = 0; i < h.inputs; ++i) {
+                const auto index = reader.scalar<uint64_t>();
+                if (index >= state_->aggregates.size() || (i && index <= inputs.back().first) ||
+                    !std::binary_search(demanded_.begin(), demanded_.end(), index))
+                    typed_sort_detail::invalid("group spill aggregate index");
+                auto value = typed_sort_detail::readValue(reader);
+                auto& entry = inputs.emplace_back(index, Entry{std::move(value), {}}).second;
+                readValues(state_->aggregates[index].keyOwners.size(), entry.keys);
+            }
+            accumulate(h.set, std::move(hash), [&](size_t i) -> const ExprValue& { return keys[i]; },
+                [&]() -> const auto& { return dependent; }, inputs, overflow, h.hash);
+        }
+        if (reader.remaining()) typed_sort_detail::invalid("group spill batch extent");
+        finishBatch(overflow);
     }
 
     bool passesHaving() const {
@@ -1712,6 +1859,11 @@ public:
     bool open() override {
         OpenInstrument instrument(this); clearError(); emitted_ = loaded_ = false;
         demanded_.clear();
+        groupBytes_ = peakGroupBytes_ = 0;
+        spillBytes_ = spilledRows_ = batches_ = 0;
+        const size_t budget = sortWorkMemBytes();
+        groupBudget_ = budget - budget / 4;
+        spillBuffer_ = std::clamp(budget / 128, size_t{64}, size_t{65536});
         for (size_t i = 0; i < state_->aggregates.size(); ++i)
             if (state_->select().existsTargetPrunable ||
                 state_->execution->aggregateColumnDemanded(state_->aggregates[i].call)) demanded_.push_back(i);
@@ -1736,15 +1888,18 @@ public:
                 loaded_ = true;
             }
             emitted_ = false;
-            while (nextSet_ < setOrder_.size()) {
-                checkForQueryInterrupt();
-                auto& set = sets_[setOrder_[nextSet_]];
-                if (nextGroup_ == set.groups.size()) { ++nextSet_; nextGroup_ = 0; continue; }
-                buildGroupedResult(set, set.groups[nextGroup_++]);
-                if (!passesHaving()) continue;
-                display.clear(); emitted_ = instrument.emitted = true; return true;
+            for (;;) {
+                while (nextSet_ < setOrder_.size()) {
+                    checkForQueryInterrupt();
+                    auto& set = sets_[setOrder_[nextSet_]];
+                    if (nextGroup_ == set.groups.size()) { ++nextSet_; nextGroup_ = 0; continue; }
+                    buildGroupedResult(set, set.groups[nextGroup_++]);
+                    if (!passesHaving()) continue;
+                    display.clear(); emitted_ = instrument.emitted = true; return true;
+                }
+                if (pending_.empty()) return false;
+                loadSpilledBatch();
             }
-            return false;
         }
         if (emitted_) return false;
         emitted_ = true;
@@ -1765,7 +1920,7 @@ public:
         display.clear(); instrument.emitted = true; return true;
     }
     void close() override {
-        accumulators_.clear(); sets_.clear(); setOrder_.clear(); demanded_.clear();
+        accumulators_.clear(); sets_.clear(); setOrder_.clear(); demanded_.clear(); pending_.clear();
         nextSet_ = nextGroup_ = 0; loaded_ = emitted_ = false;
         if (opened_) { opened_ = false; child_->close(); }
     }
@@ -1780,7 +1935,15 @@ public:
     }
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         if (state_->groupSets.empty()) return {};
-        return {{"groupingSets", std::to_string(state_->groupSets.size())}};
+        std::map<std::string, std::string> result{{"groupingSets", std::to_string(state_->groupSets.size())}};
+        if (batches_) {
+            result.emplace("groupMethod", spillBytes_ ? "hash batches" : "hash memory");
+            result.emplace("groupBatches", std::to_string(batches_));
+            result.emplace("groupPeakBytes", std::to_string(peakGroupBytes_));
+            result.emplace("groupSpillBytes", std::to_string(spillBytes_));
+            result.emplace("groupSpilledRows", std::to_string(spilledRows_));
+        }
+        return result;
     }
     std::vector<Operator*> preparedPlanChildren() const override { return {child_.get()}; }
 };
@@ -2190,7 +2353,7 @@ class PreparedSortOp final : public Operator {
     using Runs=sort_detail::BoundedRuns<Row,TypedSortRowCodec,Less>;
     OpPtr child_;
     std::shared_ptr<PreparedSelectState> state_;
-    std::vector<Row> rows_; // Existing aggregate/HAVING path only.
+    std::vector<Row> rows_; // Existing implicit aggregate/HAVING path only.
     std::unique_ptr<Runs> runs_;
     std::optional<size_t> bound_;
     std::set<std::string> physicalKeyColumns_;
@@ -2213,7 +2376,7 @@ class PreparedSortOp final : public Operator {
                 order = patternComparisons_[i]->compare(a.value, b.value);
             } else if(a.typeName==b.typeName && left.integerKeys[i] && right.integerKeys[i]) {
                 const auto x=*left.integerKeys[i],y=*right.integerKeys[i];order=(x>y)-(x<y);
-            } else order=budgeted_?comparisons_.compare(i,state_->evaluator,a,b,key.enumComparison)
+            } else order=budgeted_ && state_->groupSets.empty()?comparisons_.compare(i,state_->evaluator,a,b,key.enumComparison)
                 :comparePreparedOrderValues(state_->evaluator,a,b,key.enumComparison);
             if(order)return key.asc?order<0:order>0;
         }
@@ -2338,8 +2501,11 @@ public:
         OpenInstrument startup(this);clearError();rows_.clear();runs_.reset();position_=0;available_=false;current_=Row{};
         presortedInput_ = spilled_ = deferredPhysicalRows_ = false;
         const auto& select=state_->select();
-        budgeted_=state_->aggregates.empty() && !select.having && select.groupBy.empty() && select.groupByElems.empty();
-        comparisons_.reset(budgeted_?state_->keys.size():0);
+        // Grouped output also consists of owning typed contexts. Keep its
+        // existing comparison rules while bounding the final ORDER BY.
+        budgeted_=!state_->groupSets.empty() ||
+            (state_->aggregates.empty() && !select.having && select.groupBy.empty() && select.groupByElems.empty());
+        comparisons_.reset(budgeted_ && state_->groupSets.empty()?state_->keys.size():0);
         if(budgeted_)runs_=std::make_unique<Runs>(sortWorkMemBytes(),TypedSortRowCodec{0,state_->keys.size(),state_->targets.size(),
             std::nullopt,physicalKeyColumns_.empty()?0:state_->schema.len()},Less{this},bound_,
             [](std::vector<Row>& rows,const Less& less){interruptibleStableSort(rows.begin(),rows.end(),less);});
@@ -2457,7 +2623,7 @@ public:
                 if (patternComparisons_[i]->compare(a.value, b.value)) return false;
                 continue;
             }
-            if(budgeted_) {if(comparisons_.compare(i,state_->evaluator,a,b,state_->keys[i].enumComparison))return false;continue;}
+            if(budgeted_ && state_->groupSets.empty()) {if(comparisons_.compare(i,state_->evaluator,a,b,state_->keys[i].enumComparison))return false;continue;}
             if(const auto& comparison=state_->keys[i].enumComparison) {
                 if(state_->evaluator.comparePrepared(*comparison,a,b).asBool() || state_->evaluator.comparePrepared(*comparison,b,a).asBool())return false;
                 continue;
@@ -2513,6 +2679,7 @@ public:
     }
     std::string preparedPlanNodeName() const override {return "TypedSort";}
     std::map<std::string, std::string> preparedPlanAttributes() const override {
+        if (!state_->groupSets.empty() && spilled_) return {{"sortMethod", "external merge"}};
         if (!presortedInput_) return {};
         return {{"presortedInput", "true"}, {"spilled", spilled_ ? "true" : "false"}};
     }

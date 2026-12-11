@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 组合分组可以分批写盘
+
+连接及派生查询上的类型化分组根据 `work_mem` 让新的组分批写入临时文件。无论哈希能否把键分开，都能保留按实际 SQL 键分组的结果。还不等同于 PostgreSQL 的通用分组计划、临时磁带额度管理和所有类型、累计值的内存约束。`QRY-07` 仍为部分实现。[验证](test-report.md#composed-group-spill-20261211) · [性能报告](performance-report-2026-10-30.md#composed-group-spill-cost-20261211)
+
 ## 2026-12-11 · 连接及无表查询的分组
 
-受测连接、派生表和无表输入可与实际分组运算组成同一份执行计划。聚合用原始输入，只有缺少分组键的小计才补上空值。仍未覆盖通用连接分组后的窗口函数、全部聚合例程及分组键类型。新路径的分组状态还不能像 PostgreSQL 那样在内存不足时分批写盘。`QRY-07` 保持部分实现。[PostgreSQL 聚合实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [验证](test-report.md#composed-grouping-20261211) · [耗时](performance-report-2026-10-30.md#composed-grouping-cost-20261211)
+受测连接、派生表和无表输入可与实际分组运算组成同一份执行计划。聚合用原始输入，只有缺少分组键的小计才补上空值。仍未覆盖通用连接分组后的窗口函数、全部聚合例程及分组键类型。当时的分组状态还不能在内存不足时分批写盘，这一缺口由上面的分批路径部分补齐。`QRY-07` 保持部分实现。[PostgreSQL 聚合实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [验证](test-report.md#composed-grouping-20261211) · [耗时](performance-report-2026-10-30.md#composed-grouping-cost-20261211)
 
 ## 2026-12-11 · 分组规则组合支持 `DISTINCT` 和 `ALL`
 
