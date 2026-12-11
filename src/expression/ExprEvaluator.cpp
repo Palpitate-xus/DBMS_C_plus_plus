@@ -1,4 +1,5 @@
 #include "expression/BitwiseOperator.h"
+#include "expression/NumericScaleFunctions.h"
 #include "ExprEvaluator.h"
 #include "executor/TemporalWindowRange.h"
 #include "commands/DdlTransaction.h"
@@ -235,7 +236,7 @@ static bool isFixedFloat8ScalarName(const std::string& name) {
 }
 
 static bool isCoreOverloadedScalarName(const std::string& name) {
-    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || name=="scale" || name=="min_scale" || name=="gcd" || name=="lcm" || name=="factorial";
+    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial";
 }
 
 static bool isIntegralRoundingScalarName(const std::string& name) {
@@ -8183,6 +8184,7 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
         return *signatures;
     }
     if(name=="scale" || name=="min_scale"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"numeric"},"integer"}}; return *value; }
+    if(name=="trim_scale"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"numeric"},"numeric"}}; return *value; }
     if(name=="factorial"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"bigint"},"numeric"}}; return *value; }
     if(name=="gcd" || name=="lcm"){ static const auto* const value = new const std::vector<ScalarSignature>{
         {{"integer","integer"},"integer"},
@@ -8576,7 +8578,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[](const auto& candidate){return candidate.polymorphic;}),candidates.end());
     if(candidates.size()>1)throw DbError("42725","function "+name+" is not unique");
     if(candidates.empty())return {};
-    if((name=="text" || name=="scale" || name=="min_scale" || name=="gcd" || name=="lcm" || name=="factorial" ||
+    if((name=="text" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" ||
         name=="format_type" || name=="pg_get_expr" || name=="pg_get_constraintdef" || name=="pg_get_indexdef" ||
         name=="obj_description" || name=="col_description" || name=="array_fill" || name=="array_sort" ||
         isSessionSettingFunction(name) || isWalPositionFunction(name) || name=="pg_wal_lsn_diff") && !candidates.front().stored &&
@@ -13096,7 +13098,12 @@ void ExprEvaluator::registerStatelessBuiltins() {
         if (!value->isFinite()) return ExprValue("integer", "", true);
         return ExprValue("integer", std::to_string(value->scale()), false);
     };
-    functions_["min_scale"] = [](const std::vector<ExprValue>& args) {
+    const auto trimmedFractionEnd = [](std::string_view text, size_t dot) {
+        auto end = text.size();
+        while (end > dot + 1 && text[end - 1] == '0') --end;
+        return end;
+    };
+    functions_["min_scale"] = [trimmedFractionEnd](const std::vector<ExprValue>& args) {
         if (args.size() != 1)
             throw DbError("42883", "function min_scale requires one numeric argument");
         if (args.front().isNull) return ExprValue("integer", "", true);
@@ -13108,9 +13115,22 @@ void ExprEvaluator::registerStatelessBuiltins() {
         const auto text = value->toString();
         const auto dot = text.find('.');
         if (dot == std::string::npos) return ExprValue("integer", "0", false);
-        auto end = text.size();
-        while (end > dot + 1 && text[end - 1] == '0') --end;
-        return ExprValue("integer", std::to_string(end - dot - 1), false);
+        return ExprValue("integer", std::to_string(trimmedFractionEnd(text, dot) - dot - 1), false);
+    };
+    functions_["trim_scale"] = [trimmedFractionEnd](const std::vector<ExprValue>& args) {
+        if (args.size() != 1)
+            throw DbError("42883", "function trim_scale requires one numeric argument");
+        if (args.front().isNull) return ExprValue("numeric", "", true);
+        const auto value = tryParseNumeric(args.front().value);
+        if (!value) throw DbError("22P02", "invalid input syntax for type numeric");
+        auto text = value->toString();
+        // Canonical decimal output already has the correct sign and exponent
+        // expansion. Removing its fractional padding cannot round the value.
+        if (const auto dot = text.find('.'); dot != std::string::npos) {
+            const auto end = trimmedFractionEnd(text, dot);
+            text.resize(end == dot + 1 ? dot : end);
+        }
+        return ExprValue("numeric", std::move(text), false);
     };
     functions_["length"] = [](const std::vector<ExprValue>& a) {
         const std::string type = a.empty()?std::string{}:toLower(a[0].typeName);
@@ -16825,6 +16845,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
     volatility_["text"] = 'i';
     volatility_["scale"] = 'i';
     volatility_["min_scale"] = 'i';
+    volatility_["trim_scale"] = 'i';
     volatility_["gcd"] = 'i';
     volatility_["lcm"] = 'i';
     volatility_["factorial"] = 'i';

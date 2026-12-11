@@ -4,6 +4,27 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="numeric-trim-scale-cost-20261211"></a>
+## 2026-12-11 · 去掉小数末尾的零，不必重复计算
+
+PostgreSQL 的 `trim_scale` 直接缩短精确小数的小数位。DuckDB 的 `DECIMAL` 把小数位数作为类型的一部分。SQLite 的 `decimal` 扩展使用十进制文本做精确计算。本库沿用自己的精确十进制值，将其读成规范小数后直接移除末尾补零，不转成浮点数，也不执行舍入。[PostgreSQL 数学函数](https://www.postgresql.org/docs/18/functions-math.html) · [DuckDB 小数类型](https://duckdb.org/docs/lts/sql/data_types/numeric#fixed-point-decimals) · [SQLite 十进制扩展](https://www.sqlite.org/floatingpoint.html#the_decimal_c_extension)
+
+旧版 `839ce1ac` 不支持 `trim_scale`，因此对照等价写法 `round(n, COALESCE(min_scale(n), 0))`。短小数表和长小数表各 192 行，以 `id=(53*j)%192` 打乱写入，每批 48 行。普通值的整数部分为 `id*100`，奇数编号取负。短小数为四位 `.4301`。长小数的小数部分为六组 `1234567890`，接 `1203` 和 96 个零。编号 0、48、96、144 分别用 `NULL`、`NaN`、正无穷和负无穷。两版都用 GCC 13.3、C++17、`-O0`，客户端和服务端固定到同一 CPU。每种写法预热两轮，反转执行顺序交替测九轮，对每一轮核对所有结果值、列类型和顺序。
+
+```sql
+SELECT round(n, COALESCE(min_scale(n),0)) AS v FROM scale_cost_padded ORDER BY id;
+SELECT trim_scale(n) AS v FROM scale_cost_padded ORDER BY id;
+SELECT round(n, COALESCE(min_scale(n),0)) AS v FROM scale_cost_short ORDER BY id;
+SELECT trim_scale(n) AS v FROM scale_cost_short ORDER BY id;
+```
+
+| 192 行输入 | 旧版组合写法中位耗时 | 新版组合写法中位耗时 | 新版 `trim_scale` 中位耗时 |
+| --- | ---: | ---: | ---: |
+| 小数末尾有 96 个零 | 693.22 ms | 588.33 ms | 284.75 ms |
+| 四位小数，无末尾零 | 586.38 ms | 566.37 ms | 257.82 ms |
+
+在同一新版内，直接调用相较组合写法的中位耗时分别缩短约 52% 和 54%。长小数有一次约 1,106 毫秒的慢样本，也计入中位数。这里对照的是两种等价写法，不代表不改 SQL 的原有查询会自动变快，也不是对 PostgreSQL 服务端的性能排名。
+
 <a id="ordered-page-null-bitmap-cost-20261211"></a>
 ## 2026-12-11 · 多列日志翻页时减少重复检查
 

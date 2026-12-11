@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 支持 `trim_scale(numeric)`
+
+精确小数可以去掉末尾补齐的零，而不必组合计算小数位和舍入函数。支持列、算式、预编译参数和保存的默认值。不会转成浮点数，也不会改变数据文件格式。[用法](MANUAL.md#trim-decimal-zeros) · [验证](test-report.md#numeric-trim-scale-20261211) · [耗时](performance-report-2026-10-30.md#numeric-trim-scale-cost-20261211)
+
 ## 2026-12-11 · 索引翻页一次取回一行的内容与空值
 
 用时间或 OID 索引读一小页时，在确认表行可见的同一次读取中保存该行的内容和空值标记。逐列解码不必再访问同一条记录的页。索引键仍要与实际表行核对，返回前仍核对表文件身份和事务可见性。无法确认时退回原计划，真实页读取错误仍报告。[验证](test-report.md#ordered-page-null-bitmap-20261211) · [耗时](performance-report-2026-10-30.md#ordered-page-null-bitmap-cost-20261211)

@@ -22,6 +22,7 @@
 #include "common/SqlSyntax.h"
 #include "common/Utf8.h"
 #include "expression/BitwiseOperator.h"
+#include "expression/NumericScaleFunctions.h"
 #include "commands/DmlExecutor.h"
 #include "commands/ViewWriteShape.h"
 #include "commands/CopyRelation.h"
@@ -3471,7 +3472,8 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             const bool textCall = parsedName && name.name == "text";
             const bool typedArrayCall = parsedName &&
                 (SQLParser::toLower(name.name) == "array_fill" || SQLParser::toLower(name.name) == "array_sort");
-            const bool scaleCall=parsedName && (SQLParser::toLower(name.name)=="starts_with" || SQLParser::toLower(name.name)=="ascii" || SQLParser::toLower(name.name)=="chr" || SQLParser::toLower(name.name)=="scale" || SQLParser::toLower(name.name)=="min_scale" || SQLParser::toLower(name.name)=="gcd" || SQLParser::toLower(name.name)=="lcm" || SQLParser::toLower(name.name)=="factorial");
+            const auto folded = SQLParser::toLower(name.name);
+            const bool scaleCall=parsedName && (folded=="starts_with" || folded=="ascii" || folded=="chr" || isNumericScaleScalarName(folded) || folded=="gcd" || folded=="lcm" || folded=="factorial");
             // These finite declared calls need whole-query transformation: FILTER's
             // names and boolean type precede the non-aggregate diagnostic.
             // Do not send it through the legacy name-only signature probe.
@@ -3500,7 +3502,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                 if (settingCall || typedArrayCall) candidate = true;
                 if (typedArrayCall) tableDescriptor = true;
                 if (textCall) boundProjectionSeen = candidate = tableDescriptor = true;
-                if(parsedName && (SQLParser::toLower(name.name)=="starts_with" || SQLParser::toLower(name.name)=="ascii" || SQLParser::toLower(name.name)=="chr" || SQLParser::toLower(name.name)=="strpos" || SQLParser::toLower(name.name)=="scale" || SQLParser::toLower(name.name)=="min_scale" || SQLParser::toLower(name.name)=="gcd" || SQLParser::toLower(name.name)=="lcm" || SQLParser::toLower(name.name)=="factorial"))candidate=true;
+                if(scaleCall || (parsedName && folded=="strpos"))candidate=true;
                 // Parse/Describe may bind a genuine quoted SQL callee even
                 // when no stored name exists. Do not apply this new entry to
                 // the source-free wire-parameter inference caller: it has no
@@ -3973,10 +3975,10 @@ void validatePreparedScalarArithmetic(const ProtocolQuerySyntax& querySyntax,Ses
         }
         if(const auto* call=dynamic_cast<const FunctionCallExpr*>(expression)) {
             static const std::set<std::string> declarations={
-                "char_length","character_length","octet_length","bit_length","ascii","chr","starts_with","strpos","scale","min_scale","gcd","lcm","factorial","array_position","array_positions"};
+                "char_length","character_length","octet_length","bit_length","ascii","chr","starts_with","strpos","gcd","lcm","factorial","array_position","array_positions"};
             CatalogManager::QualifiedName name;
             if(CatalogManager::parseQualifiedName(call->funcName,name,true) &&
-               name.schema.empty() && (declarations.count(name.name) || isSessionSettingFunction(SQLParser::toLower(name.name)) ||
+               name.schema.empty() && (declarations.count(name.name) || isNumericScaleScalarName(SQLParser::toLower(name.name)) || isSessionSettingFunction(SQLParser::toLower(name.name)) ||
                    SQLParser::toLower(name.name)=="starts_with" || SQLParser::toLower(name.name)=="ascii" || SQLParser::toLower(name.name)=="chr" || SQLParser::toLower(name.name)=="strpos"))return true;
             for(const auto& argument:call->args)if(contains(argument.get()))return true;
             for(const auto& argument:call->namedArgs)if(contains(argument.value.get()))return true;

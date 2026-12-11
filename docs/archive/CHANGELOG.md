@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 翻日志可以只看一台设备
+
+查最新几条日志时，数据库会跳过其他设备的记录，继续找够这一页。不匹配的日志不会占掉名额。
+
+[用法示例](../MANUAL.md#filtered-event-pages) · [测试结果](../test-report.md#filtered-btree-page-20261211) · [耗时对照](../performance-report-2026-10-30.md#filtered-btree-page-cost-20261211)
+
 ## 2026-12-11 · 从上一页的最后一条接着查
 
 记住上一页最后一条的时间和编号，就能继续往后查。时间相同的日志也不会漏掉。

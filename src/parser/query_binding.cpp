@@ -1,4 +1,5 @@
 #include "expression/BitwiseOperator.h"
+#include "expression/NumericScaleFunctions.h"
 #include "executor/TemporalWindowRange.h"
 #include "catalog/SystemCatalogRows.h"
 #include "catalog/PgIndexCatalog.h"
@@ -2131,7 +2132,7 @@ public:
             // their existing representation and no parser grammar is changed.
             CatalogManager::QualifiedName scaleName;
             if(CatalogManager::parseQualifiedName(call->funcName,scaleName,true) &&
-               (SQLParser::toLower(scaleName.name)=="scale" || SQLParser::toLower(scaleName.name)=="min_scale" || SQLParser::toLower(scaleName.name)=="gcd" || SQLParser::toLower(scaleName.name)=="lcm" || SQLParser::toLower(scaleName.name)=="factorial") && !call->args.empty()) {
+               (isNumericScaleScalarName(SQLParser::toLower(scaleName.name)) || SQLParser::toLower(scaleName.name)=="gcd" || SQLParser::toLower(scaleName.name)=="lcm" || SQLParser::toLower(scaleName.name)=="factorial") && !call->args.empty()) {
                 const auto* order=dynamic_cast<const LiteralExpr*>(call->args.back().get());
                 if(order && order->sourceBegin==std::string::npos &&
                    order->typeName.empty() && order->value.rfind("ORDER BY ",0)==0) {

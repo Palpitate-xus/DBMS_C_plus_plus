@@ -2950,6 +2950,17 @@ GROUP BY p.category;
 
 实际计划中的 `integerDistinctSort` 显示是否使用 `external merge`（临时文件归并）。`integerDistinctSpoolRows` 统计交给这道排序处理的记录，可能包含重复值，并不是最终不同值的个数。其他类型、仍需保留输入顺序的汇总函数和其他执行路径不一定有同样的内存限制。[测试结果](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
 
+<a id="trim-decimal-zeros"></a>
+### 去掉小数末尾多余的零
+
+如果只想去掉 `numeric` 小数末尾的零，又希望结果仍能继续计算，可以用 `trim_scale()`。
+
+```sql
+SELECT trim_scale(8.4100) AS amount, trim_scale(8.4100) + 0.005 AS total;
+```
+
+这两列分别返回 `8.41` 和 `8.415`。函数不会四舍五入，也不会改变原列里保存的内容。需要固定保留两位的小数时，不要使用这个函数。[测试结果](test-report.md#numeric-trim-scale-20261211)
+
 <a id="joined-group-numeric-reductions"></a>
 
 ### 小数总和与平均值也能边读边算

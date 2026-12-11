@@ -1,4 +1,5 @@
 #include "expression/BitwiseOperator.h"
+#include "expression/NumericScaleFunctions.h"
 #include "parser/GroupingSetSyntax.h"
 #include "expression/LocalExpressionSyntax.h"
 #include "expression/IdentityValue.h"
@@ -550,6 +551,16 @@ std::string inferAstResultType(
         if (name == "pg_notification_queue_usage") return "double precision";
         if (name == "count" || name == "row_number" || name == "rank" ||
             name == "dense_rank") return "bigint";
+        // Some output consumers infer the type of a whole arithmetic
+        // expression before reparsing its bound call. Do not infer TEXT for
+        // its scale-function operand. Actual declarations above still win.
+        if (call->schema.empty() || (catalog.schema.empty() && catalog.name == "pg_catalog")) {
+            CatalogManager::QualifiedName scale;
+            if ((name.find("scale") != std::string::npos) &&
+                CatalogManager::parseQualifiedName(call->funcName, scale, true) &&
+                scale.schema.empty() && isNumericScaleScalarName(scale.name))
+                return scale.name == "trim_scale" ? "numeric" : "integer";
+        }
         if (name == "gcd" || name == "lcm") {
             const auto left = arithmetic_detail::numericTypeName(argType(0));
             const auto right = arithmetic_detail::numericTypeName(argType(1));
@@ -2560,7 +2571,7 @@ std::string ExprHelper::inferResultType(
         // mistake an argument's cast for the selected call's result domain.
         if(const auto* call=dynamic_cast<const FunctionCallExpr*>(structural)) {
             CatalogManager::QualifiedName name;
-            if(CatalogManager::parseQualifiedName(call->funcName,name,true) && (name.name=="scale" || name.name=="min_scale" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial")) {
+            if(CatalogManager::parseQualifiedName(call->funcName,name,true) && (isNumericScaleScalarName(name.name) || name.name=="gcd" || name.name=="lcm" || name.name=="factorial")) {
                 ExprEvaluator declarations;declarations.setCurrentDB(currentDB);
                 const auto routines=collectRoutineResultTypes(structural,currentDB,functionEngine,&declarations,&typeHints);
                 const auto result=inferAstResultType(structural,typeHints,&routines);

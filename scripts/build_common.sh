@@ -550,6 +550,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/prepared_statement_lifecycle_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/execute_argument_syntax_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/numeric_scale_function_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/numeric_trim_scale_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/gcd_lcm_integer_range_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/gcd_lcm_signature_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/factorial_signature_protocol_e2e_test.py)

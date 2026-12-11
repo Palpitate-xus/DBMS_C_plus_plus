@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · `trim_scale` 直接返回精确小数
+
+新增 `trim_scale(numeric)`，只去掉小数末尾的零，仍以 `numeric` 输出。覆盖标量、表列、组合算式、预编译参数和保存的默认值。`TYPE-01`、`FUNC-01` 继续列为部分实现，未扩大现有精度上限或变更数值存储格式。[验证](test-report.md#numeric-trim-scale-20261211) · [耗时](performance-report-2026-10-30.md#numeric-trim-scale-cost-20261211)
+
 ## 2026-12-11 · 小页读取复用可见表行的空值标记
 
 时间与 OID 索引先定位候选行，再在一次持页读取中复制已经核对可见性的字段内容及空值标记。不改变索引完整性、事务可见性、磁盘页布局或不能使用索引时的回退。`IDX-03` 和 `STO-04` 仍为部分实现，这不是 PostgreSQL 的可见性图或通用只读索引扫描。[验证](test-report.md#ordered-page-null-bitmap-20261211) · [耗时](performance-report-2026-10-30.md#ordered-page-null-bitmap-cost-20261211)
