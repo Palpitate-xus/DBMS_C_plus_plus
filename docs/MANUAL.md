@@ -2971,7 +2971,7 @@ HAVING sum(o.quantity) >= 10
 ORDER BY position;
 ```
 
-同样可以在 `OVER` 里对各组的总量做累计，例如 `sum(sum(o.quantity)) OVER (ORDER BY p.category ROWS UNBOUNDED PRECEDING)`。`ROLLUP` 的小计和真实空值可用 `GROUPING()` 区分。分组可以根据 `work_mem` 分批，但后面的窗口计算仍可能保留整份分组结果。[测试结果](test-report.md#grouped-window-20261211) · [性能报告](performance-report-2026-10-30.md#grouped-window-cost-20261211)
+同样可以在 `OVER` 里对各组的总量做累计，例如 `sum(sum(o.quantity)) OVER (ORDER BY p.category ROWS UNBOUNDED PRECEDING)`。`ROLLUP` 的小计和真实空值可用 `GROUPING()` 区分。分组可以根据 `work_mem` 分批，后面的窗口步骤也可独立决定是否暂存整行。[窗口行的内存设置](#window-row-work-mem) · [测试结果](test-report.md#grouped-window-20261211)
 
 <a id="distinct-grouping-sets"></a>
 
@@ -3175,8 +3175,12 @@ AVG 使用实际声明的结果类型；NUMERIC 保留精确十进制，受支�
 已补月到日、日到微秒的余数换算与舍入，未据此宣称完整 interval 运算兼容。
 统计窗口聚合（方差/标准差、相关/协方差、回归）的合法签名仍报 `0A000`；
 window DISTINCT、聚合内部 ORDER BY、数组值 ARRAY_AGG 及完整聚合族仍未完成。
-窗口 stage 排序、分区和历史行仍可全量驻留内存，尚无 work_mem 上限或 spill，
-已有序输出按需消费不等于窗口查询已具备完整内存治理。
+
+<a id="window-row-work-mem"></a>
+
+窗口计算需要回头查前面的行或提前查后面的行时，已接入的类型化窗口步骤会按当前会话的 `work_mem` 管理保存的整行数据。放不下时，把整行写入临时文件，需要时按原来的行号取回。最近读过的少量行会留在内存，回读本身不会重新扫描表或再算已求值的排序键。
+
+`EXPLAIN (ANALYZE, FORMAT JSON)` 的 `windowRowStorage` 显示整行数据保留在 `memory` 还是 `disk`。`windowPayloadPeakBytes` 是整行数据的内存估算，`windowPayloadSpillBytes` 是写入的行数据大小，`windowPayloadReadRows` 是从临时文件重新读出的次数，可能大于行数。排序键、分组与同行位置、临时文件偏移、累计结果和其他算子内存不计在内。单条特别宽的记录仍须能在内存中读取。[验证](test-report.md#window-row-spill-20261211) · [性能报告](performance-report-2026-10-30.md#window-row-spill-cost-20261211)
 
 随后基于 `b04db801` 的 C1 程序 `56d06bca`，只在窗口私有实现 `85aef835` 中增加整数键缓存。
 仅当实际比较已遇到非 NULL、无枚举比较绑定的两个键，原始类型同为 `smallint`、`integer` 或 `bigint`，

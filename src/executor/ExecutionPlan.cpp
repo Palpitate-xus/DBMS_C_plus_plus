@@ -28,6 +28,7 @@
 #include "executor/GroupedAggregationSpill.h"
 #include "executor/PreparedIntegerReduction.h"
 #include "executor/TypedSortSpill.h"
+#include "executor/WindowRowStore.h"
 #include "types/NumericAggregateSum.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordArrayKeys.h"

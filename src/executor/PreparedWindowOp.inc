@@ -232,7 +232,7 @@ public:
 };
 
 // Included inside ExecutionPlan.cpp's private operator namespace. The host
-// retains real owning row contexts; WindowKernel owns ordinal indexes only.
+// owns the row payloads separately; WindowKernel owns ordinal indexes only.
 class PreparedWindowOp final : public Operator {
     using Layout=window_detail::Layout;
     using Lookup=window_detail::Lookup;
@@ -245,7 +245,6 @@ class PreparedWindowOp final : public Operator {
         int64_t value=0;
     };
     struct Input {
-        RowContext context;
         std::vector<ExprValue> keys;
         // Empty until an actual eligible key comparison reaches this row.
         std::vector<IntegerKey> integerKeys;
@@ -263,6 +262,7 @@ class PreparedWindowOp final : public Operator {
     PreparedWindowInputOp* inputProjection_=nullptr;
     std::vector<size_t> partitionIndexes_,orderIndexes_;
     std::vector<Input> input_;
+    window_detail::RowStore payloads_;
     Layout layout_;
     WindowFrame frame_;
     Exclusion exclusion_=Exclusion::None;
@@ -438,14 +438,15 @@ class PreparedWindowOp final : public Operator {
             prefix();return false;
         }
         Input row;
+        RowContext context;
         // These exact children retain their owning current row until the
         // next child operation. Borrow only for this synchronous copy through
         // the original execution owner; retain no reference or frame here.
         if(previous_ && child_.get()==previous_ && previous_->available_)
-            row.context=state_->execution->context(previous_->current_);
+            context=state_->execution->context(previous_->current_);
         else if(inputProjection_ && child_.get()==inputProjection_ && inputProjection_->available_)
-            row.context=state_->execution->context(inputProjection_->current_);
-        else row.context=state_->context(*child_,display);
+            context=state_->execution->context(inputProjection_->current_);
+        else context=state_->context(*child_,display);
         if(previous_) {
             if(!previous_->available_)throw DbError("XX000","window stage lost its actual input key stream");
             row.keys=previous_->currentKeys_;
@@ -453,6 +454,7 @@ class PreparedWindowOp final : public Operator {
         // Retain the original eager key-index validation without copying cells.
         for(size_t index:partitionIndexes_)(void)row.keys.at(index);
         for(size_t index:orderIndexes_)(void)row.keys.at(index);
+        payloads_.append(std::move(context));
         input_.push_back(std::move(row));prefix();return true;
     }
     void initialize() {
@@ -496,7 +498,7 @@ class PreparedWindowOp final : public Operator {
     }
     ExprValue argument(const Producer& producer,size_t index,size_t source) {
         if(index>=producer.call->args.size())throw DbError("XX000","window argument index is invalid");
-        return state_->evaluate(producer.call->args[index].get(),input_.at(source).context);
+        return state_->evaluate(producer.call->args[index].get(),payloads_.at(source));
     }
     ExprValue converted(ExprValue value,const std::string& type) {
         if(ExprHelper::canonicalResultTypeName(value.typeName)==ExprHelper::canonicalResultTypeName(type))return value;
@@ -559,17 +561,25 @@ class PreparedWindowOp final : public Operator {
             checkForQueryInterrupt();
             if(!layout_.frameContains(position,window,member,exclusion_))continue;
             const size_t source=layout_.sourceAt(member);
+            // Load this row at most once across FILTER and argument sites.
+            // In particular plain COUNT(*) needs no historical payload read.
+            const RowContext* context=nullptr;
+            const auto row=[&]() -> const RowContext& {
+                if(!context)context=&payloads_.at(source);
+                return *context;
+            };
             for(size_t stateIndex:indexes) {
                 if(member<beginnings[stateIndex])continue;
                 const auto& producer=state_->windows.at(active_.at(stateIndex));
                 if(producer.call->filter) {
-                    const auto filter=state_->evaluate(producer.call->filter.get(),input_[source].context);
+                    const auto filter=state_->evaluate(producer.call->filter.get(),row());
                     if(filter.isNull || !filter.asBool())continue;
                 }
                 std::vector<ExprValue> values;values.reserve(producer.call->args.size());
                 for(size_t i=0;i<producer.call->args.size();++i) {
                     const auto* star=dynamic_cast<const LiteralExpr*>(producer.call->args[i].get());
-                    values.push_back(star && star->value=="*"?ExprValue("boolean","t"):argument(producer,i,source));
+                    values.push_back(star && star->value=="*"?ExprValue("boolean","t"):
+                        state_->evaluate(producer.call->args[i].get(),row()));
                 }
                 transitions_[stateIndex].state->add(values);
             }
@@ -655,6 +665,7 @@ public:
     ~PreparedWindowOp() override {try{close();}catch(...) {}}
     bool open() override {
         OpenInstrument instrument(this);clearError();close();opened_=true;
+        payloads_.open(sortWorkMemBytes());
         if(unchangedResults_) {
             for(size_t index:stage_.producers)
                 if(state_->execution->aggregateColumnDemanded(state_->windows.at(index).call))active_.push_back(index);
@@ -729,7 +740,7 @@ public:
             advanceAggregates(position_,aggregates);
             for(size_t i:aggregates)values[i]=compute(active_[i],position_,i);
             const size_t source=layout_.sourceAt(position_);
-            current_=input_[source].context;currentKeys_=input_[source].keys;
+            current_=payloads_.at(source);currentKeys_=input_[source].keys;
             if(unchangedResults_) {
                 // The original typed host loop: all result columns and their
                 // evaluation order are unchanged by either metadata policy.
@@ -750,7 +761,7 @@ public:
     }
     void close() override {
         opened_=false;available_=false;initialized_=false;eof_=false;sorted_=false;reuseKeys_=false;position_=0;
-        input_.clear();layout_=Layout{};active_.clear();resultAliases_.clear();transitions_.clear();current_=RowContext{};
+        payloads_.close();input_.clear();layout_=Layout{};active_.clear();resultAliases_.clear();transitions_.clear();current_=RowContext{};
         currentKeys_.clear();keyComparisons_.reset();valueComparisons_.reset();
         std::vector<std::optional<uint32_t>>().swap(keyTypeOids_);
         if(childOpened_){childOpened_=false;child_->close();}
@@ -764,6 +775,15 @@ public:
         return result;
     }
     std::string preparedPlanNodeName() const override {return "WindowAgg";}
+    std::map<std::string,std::string> preparedPlanAttributes() const override {
+        const auto& stats=payloads_.stats();
+        if(!stats.rows)return {};
+        return {{"windowRowStorage",stats.spilledRows?"disk":"memory"},
+                {"windowPayloadPeakBytes",std::to_string(stats.peakBytes)},
+                {"windowPayloadSpilledRows",std::to_string(stats.spilledRows)},
+                {"windowPayloadSpillBytes",std::to_string(stats.spilledBytes)},
+                {"windowPayloadReadRows",std::to_string(stats.readRows)}};
+    }
     std::vector<Operator*> preparedPlanChildren() const override {
         std::vector<Operator*> result{child_.get()};
         const auto append=[&](const Expr* expression) {if(!expression)return;auto children=state_->execution->childPlans(expression);result.insert(result.end(),children.begin(),children.end());};

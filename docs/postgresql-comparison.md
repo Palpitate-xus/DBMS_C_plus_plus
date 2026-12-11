@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 窗口计算可以从临时文件读取整行
+
+PostgreSQL 18.6 的窗口节点使用可回读的临时行存储，并按 `work_mem` 决定何时写盘。SQLite 也会为一部分窗口帧暂存整个分区。DuckDB 把窗口行改放在可由缓冲区管理的数据页中。本库将已求值的排序键与整行数据分开，先让后者按会话预算暂存，回读使用原来的行号和少量缓存，不重新执行输入。[PostgreSQL WindowAgg](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeWindowAgg.c) · [SQLite 窗口实现](https://github.com/sqlite/sqlite/blob/master/src/window.c) · [DuckDB 窗口实现](https://duckdb.org/2025/02/14/window-flying#out-of-memory-operation)
+
+排序键和分区位置仍保存在内存，累计结果也不由这条路径限制。因此只能声称受支持窗口节点的整行数据已有分批能力，不等同于 PostgreSQL 的完整内存治理。[测试](test-report.md#window-row-spill-20261211) · [性能报告](performance-report-2026-10-30.md#window-row-spill-cost-20261211)
+
 ## 2026-12-11 · 小计筛选后再计算排名和累计值
 
 PostgreSQL 在分组、聚合与 `HAVING` 之后运行窗口函数。SQLite 将这些步骤放在内部子查询里，再用它的输出计算窗口。DuckDB 在物理计划中按兼容的排序条件归并窗口计算。本库把已产生的分组结果直接交给现有窗口步骤，并在能确认顺序一致时复用窗口的排序，省去最后再排序一次。[PostgreSQL 执行顺序](https://www.postgresql.org/docs/18/queries-table-expressions.html#QUERIES-WINDOW) · [SQLite 窗口实现](https://github.com/sqlite/sqlite/blob/master/src/window.c) · [DuckDB 窗口实现](https://duckdb.org/2025/02/14/window-flying)

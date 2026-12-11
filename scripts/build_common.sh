@@ -235,6 +235,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/composed_grouping_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/composed_group_spill_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/grouped_window_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/window_payload_spill_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_table_write_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_temporary_visibility_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_table_write_trigger_order_protocol_e2e_test.py)

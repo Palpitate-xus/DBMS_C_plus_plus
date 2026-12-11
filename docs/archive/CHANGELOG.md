@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 算整数总和和平均值，不必把每行留到最后
+
+把几张表连起来做统计时，可以边读边算总和与平均值。要先去掉重复的整数时，如果不同的值太多，也可以分批处理。
+
+[使用说明](../MANUAL.md#joined-group-integer-reductions) · [测试结果](../test-report.md#prepared-integer-reductions-20261211) · [性能报告](../performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
+
 ## 2026-12-11 · 报表要算的组太多时，可以分批算
 
 把两张表连起来做报表时，如果类别太多，数据库可以把暂时算不下的组放进临时文件，分批读回来算。小报表仍可以直接在内存里算。

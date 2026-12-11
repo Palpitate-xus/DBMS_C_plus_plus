@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Spill owning window row payloads within session work_mem",
+      "gap_ids": ["QRY-08", "OPT-10"],
+      "status": "partial",
+      "evidence": ["src/executor/WindowRowStore.h", "src/executor/PreparedWindowOp.inc", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/window_row_store_test.cpp", "tests/window_payload_spill_protocol_e2e_test.py", "tests/owned_compound_spill_codec_test.cpp"],
+      "verification": [
+        "Separate owning window payloads from in-memory sort keys and frame indexes. Preserve declared types, source bindings and snapshot contents across backward and forward lookups.",
+        "Test both modes, generated columns, grouped windows, parameter rebinds, fault cleanup and crash rollback. Verify that a short lookbehind can reuse a recently decoded row."
+      ]
+    },
+    {
       "issue": "2026-12-11 Execute windows over typed grouped and HAVING-filtered rows",
       "gap_ids": ["QRY-07", "QRY-08"],
       "status": "partial",

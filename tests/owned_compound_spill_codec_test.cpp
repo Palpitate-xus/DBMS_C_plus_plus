@@ -127,7 +127,7 @@ int main() {
             codec::valueBytes(result)>=sizeof(ExprValue)+1025*sizeof(ExprValue)+1025*sizeof(DatumType);
     }); //8
     check("truncated compound type rejected before declared child allocation",[&] {
-        return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=h.hasType=1;writer.scalar(h);});
+        return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=1;h.typeMode=codec::inlineType;writer.scalar(h);});
     }); //9
     check("invalid compound presence flag rejected",[&] {
         return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=2;writer.scalar(h);});
@@ -139,17 +139,17 @@ int main() {
         return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=h.bitmapPresent=1;h.bitmap=2;writer.scalar(h);});
     }); //12
     check("unknown declaration kind rejected",[&] {
-        return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=h.hasType=1;writer.scalar(h);codec::TypeHeader t{};t.kind=255;writer.scalar(t);});
+        return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=1;h.typeMode=codec::inlineType;writer.scalar(h);codec::TypeHeader t{};t.kind=255;writer.scalar(t);});
     }); //13
     check("impossible nested field count rejected before reserve",[&] {
-        return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=h.hasType=1;writer.scalar(h);codec::TypeHeader t{};t.fields=UINT64_MAX;writer.scalar(t);});
+        return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=1;h.typeMode=codec::inlineType;writer.scalar(h);codec::TypeHeader t{};t.fields=UINT64_MAX;writer.scalar(t);});
     }); //14
     check("array cardinality does not silently drop a typed value",[&] {
         return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=h.hasArray=1;h.dimensions=1;h.arrayValues=1;writer.scalar(h);
             writer.scalar(int32_t(2));writer.scalar(int32_t(-1));writer.scalar(codec::ValueHeader{});});
     }); //15
     check("invalid type output-role flag rejected",[&] {
-        return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=h.hasType=1;writer.scalar(h);codec::TypeHeader t{};t.output=2;writer.scalar(t);});
+        return reject([](auto& writer){codec::ValueHeader h{};h.hasCompound=1;h.typeMode=codec::inlineType;writer.scalar(h);codec::TypeHeader t{};t.output=2;writer.scalar(t);});
     }); //16
     if(checked!=16)++failed;
     std::cout<<"OWNED_COMPOUND_SPILL_CODEC_COMPLETE "<<checked<<" FAILURES "<<failed<<'\n';return failed?1:0;
