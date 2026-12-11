@@ -5,6 +5,7 @@
 #include "parser/BetweenSyntax.h"
 #include "commands/CopyRelation.h"
 #include "commands/StoredZonedClockPredicate.h"
+#include "commands/StoredRecordArrayLock.h"
 #include "catalog/type_catalog.h"
 #include "catalog/TypeCatalogScan.h"
 #include "catalog/CatalogJoinFilters.h"
@@ -36971,6 +36972,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                     return true;
                 }
             }
+            const auto lockedRecordWhere = lockingRows && !queryChild
+                ? dbms::storedRecordArrayLockWhere(tbl, whereClause, true) : std::nullopt;
+            if (lockedRecordWhere) whereClause = *lockedRecordWhere;
             // Strip "<alias>." and "<tablename>." qualifiers: the single-
             // table engine matches bare column names, and a table-name-
             // qualified predicate ("emp.id = 2") used to be silently
@@ -37000,7 +37004,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     whereClause = stripOutsideParens(whereClause, prefix);
                 }
             }
-            const string loweredSourceComparison = lowerSourceComparison(whereClause);
+            const string loweredSourceComparison = lockedRecordWhere ? whereClause : lowerSourceComparison(whereClause);
             const bool typedQualifiedPredicate = qualifiedSourceColumn &&
                 loweredSourceComparison == whereClause;
             whereClause = loweredSourceComparison;
@@ -37105,7 +37109,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                 whereClause = expandSubqueries(whereClause, s, true, &retainedLiteralList);
                 bool immutableConstant = false;
                 bool unknownNullPredicate = false;
-                if (hasComputedPredicate(whereClause, &immutableConstant, &unknownNullPredicate, &tbl) ||
+                if (lockedRecordWhere || hasComputedPredicate(whereClause, &immutableConstant, &unknownNullPredicate, &tbl) ||
                     !exprOrderBySpecs.empty() || typedQualifiedPredicate || retainedLiteralList) {
                     if (immutableConstant) {
                         // PostgreSQL checks immutable constant expressions even
@@ -41181,7 +41185,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     return true;
             }
             StorageEngine::RowLockOptions rowLock{forShare, std::nullopt};
-            if (lockPartitions && finiteParsedLimit && !queryFetchWithTies) {
+            if (lockingRows && finiteParsedLimit && !queryFetchWithTies) {
                 if (parsedLimit == 0) rowLock.maxRows = 0;
                 else if (parsedOffset <= std::numeric_limits<size_t>::max() - parsedLimit)
                     rowLock.maxRows = parsedOffset + parsedLimit;

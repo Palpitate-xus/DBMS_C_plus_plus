@@ -116,10 +116,7 @@ def main():
         lookup(f'parts={equivalent}', ['t'], 1, projection='note IS NULL')
         lookup(f'parts={equivalent} AND k=1', [1], None)
         lookup(f'parts={equivalent} OR k=2', [1, 2], None)
-        if reference:
-            # Keep the reference for the existing locking-read gap. The
-            # local index path covers ordinary reads, not FOR UPDATE.
-            lookup(f'parts={equivalent}', [1], None, suffix=' ORDER BY k FOR UPDATE')
+        sql(f'SELECT k FROM {table} AS q WHERE parts={equivalent} ORDER BY k FOR UPDATE', 'SELECT 1', [['1']])
         lookup(f'parts=ARRAY[ROW(1.000,true,\'x\',7)::{item}]', [1], None)
         sql(f'SELECT k FROM {table} WHERE parts=\'{{\"(bad,true,x,7)\"}}\'', None, state='22P02')
         sql(f'SELECT k FROM {table} WHERE parts={equivalent}::{item}[] LIMIT 0', 'SELECT 0', [])

@@ -4038,7 +4038,20 @@ REINDEX INDEX weighed_orders_unique_items;
 SELECT id FROM weighed_orders WHERE items = '{"(1.00,纸箱)"}';
 ```
 
-比较仍按原值和下标进行，能区分空清单、清单内的空项和整列 `NULL`。此方式适用于普通单表查询，用整列与清单字面量直接比较。有并发写入影响视图、查询使用旧快照或旧索引、需要按行权限筛选时，数据库仍走原来的读取路径。范围查询、按索引排序和 `FOR UPDATE` 不使用这项改进。[测试范围](test-report.md#record-array-point-20261211)
+比较仍按原值和下标进行，能区分空清单、清单内的空项和整列 `NULL`。此方式适用于普通单表查询，用整列与清单字面量直接比较。有并发写入影响视图、查询使用旧快照或旧索引、需要按行权限筛选时，数据库仍走原来的读取路径。范围查询和按索引排序不使用这项改进。[测试范围](test-report.md#record-array-point-20261211)
+
+<a id="lock-order-by-record-array"></a>
+### 找到订单后锁住这一行
+
+下面在事务里查找并锁定订单 `1`。持有锁期间，其他事务不能修改这行。将 `FOR UPDATE` 换成 `FOR SHARE`，可以允许其他事务取得共享锁。
+
+```sql
+BEGIN;
+SELECT id FROM weighed_orders WHERE items = '{"(1.00,纸箱)"}' FOR UPDATE;
+COMMIT;
+```
+
+在默认的 `READ COMMITTED` 隔离级别，等锁期间若有人修改了订单，数据库检查新版本。仍符合条件才返回，被删的行不返回。`NOWAIT` 遇到行锁冲突立即报错，`SKIP LOCKED` 跳过已锁定的行。这里覆盖普通单表上的清单值比较，不包括联接、清单子查询、分区清单或启用行级安全的表。直接与未显式转换类型的清单字面量比较时，可用新版的唯一索引定位候选行。[测试范围](test-report.md#record-array-lock-20261211)
 
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段

@@ -14,6 +14,9 @@
 #include "commands/StoredRowNull.h"
 #include "commands/StoredZonedClockPredicate.h"
 #include "commands/StoredRecordArrayPoint.h"
+#include "commands/StoredRecordArrayLock.h"
+#include "expression/NamedRecordInput.h"
+#include "expression/prepared_query_execution.h"
 #include "commands/DdlRewrite.h"
 #include "commands/DdlTransaction.h"
 #include "common/PgLsnCodec.h"
@@ -45284,6 +45287,164 @@ std::vector<std::string> StorageEngine::query(const std::string& dbname,
                  distinctOnCols, nullptr, nullptr, nullptr);
 }
 
+namespace {
+
+// Only row-local expressions that the typed reader can execute without any
+// child query, caller-provided parameter frame or routine are admitted here.
+template<class Visit>
+bool visitLockedRecordPredicate(const Expr* expression, const Visit& column) {
+    if (!expression || expression->preparedSubquery) return false;
+    const auto walk = [&](const auto& item) { return visitLockedRecordPredicate(item.get(), column); };
+    if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(expression)) return column(*ref);
+    if (const auto* literal = dynamic_cast<const LiteralExpr*>(expression))
+        return !literal->parenthesizedQuery();
+    if (const auto* cast = dynamic_cast<const CastExpr*>(expression)) return walk(cast->operand);
+    if (const auto* array = dynamic_cast<const ArrayExpr*>(expression))
+        return std::all_of(array->elements.begin(), array->elements.end(), walk);
+    if (const auto* row = dynamic_cast<const RowExpr*>(expression))
+        return row->constructor && std::all_of(row->elements.begin(), row->elements.end(), walk);
+    if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression))
+        return (unary->op == "NOT" || unary->op == "IS NULL" || unary->op == "IS NOT NULL" ||
+            unary->op == "+" || unary->op == "-") && walk(unary->operand);
+    if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression)) {
+        const auto& op = binary->op;
+        return (op == "=" || op == "!=" || op == "<>" || op == "<" || op == ">" || op == "<=" ||
+            op == ">=" || op == "AND" || op == "OR" || op == "::" || op == "IS DISTINCT FROM" ||
+            op == "IS NOT DISTINCT FROM") && !binary->rowComparison && walk(binary->left) && walk(binary->right);
+    }
+    return false;
+}
+
+class LockedRecordArrayWhere {
+public:
+    LockedRecordArrayWhere(StorageEngine& engine, const std::string& database,
+                           const TableSchema& table, const std::string& sql)
+        : engine_(engine), database_(database), table_(table) {
+        const auto logical = CatalogService::logicalName(table.tablename);
+        const auto from = SQLParser::quoteIdentifier(logical.schema.empty() ? "public" : logical.schema) +
+            "." + SQLParser::quoteIdentifier(logical.name);
+        query_ = std::make_shared<PreparedQuery>(engine.prepareBoundQuery(database,
+            "SELECT 1 FROM " + from + " WHERE " + sql, {}));
+        const auto* select = dynamic_cast<const SelectStmt*>(query_->ast.get());
+        if (!select || !select->whereClause || query_->sourceRanges.size() != 1)
+            throw DbError("XX000", "locked record array predicate lost its physical source");
+        expr_ = select->whereClause.get();
+        const auto& range = query_->sourceRanges.front();
+        source_ = range.ordinal;
+        if (range.columns.size() != table.len())
+            throw DbError("XX000", "locked record array predicate changed its source width");
+        projection_ = std::make_shared<ProjectedColumnSource>();
+        projection_->inputWidth = 2;
+        projection_->outputWidth = table.len();
+        projection_->read = [this](const ProjectedColumnSource::Cells& input, ProjectedColumnSite site) {
+            const auto i = site.column;
+            const auto& field = query_->sourceRanges.front().columns.at(i);
+            const auto& physical = table_.cols[i];
+            const auto& bitmap = input->at(1).value;
+            const bool isNull = bitmap.at(i) != '\0';
+            std::string text;
+            if (!isNull) {
+                std::vector<bool> nulls(bitmap.cbegin(), bitmap.cend());
+                detail::ScopedStoredRowNullBitmap bound(table_, nulls);
+                text = detail::readStoredProjectionText(engine_, database_, table_, i, input->at(0).value);
+            }
+            ExprValue value(field.type, std::move(text), isNull);
+            value.collation = physical.collation;
+            if (physical.isArray)
+                (void)compound_value_detail::decodeArrayStorageInput(value, field.typeMetadata);
+            else if (stored_regtype_detail::columnType(physical.dataType))
+                value = stored_regtype_detail::load(value.value, false, isNull,
+                    regtype_detail::metadata(engine_, database_), currentSession(), field.typeMetadata, physical.dataType);
+            return value;
+        };
+        execution_ = std::make_unique<PreparedQueryExecution>(query_, &engine_, database_);
+        execution_->prepareExpression(expr_);
+    }
+
+    bool matches(const std::string& row, const std::vector<bool>& bitmap) const {
+        auto cells = std::make_shared<std::vector<ExprValue>>();
+        cells->reserve(2);
+        cells->emplace_back("bytea", row);
+        std::string bits;
+        bits.reserve(bitmap.size());
+        for (const bool absent : bitmap) bits.push_back(absent ? '\1' : '\0');
+        cells->emplace_back("bytea", std::move(bits));
+        auto context = execution_->context();
+        context.setProjectedSource(source_, {projection_, std::move(cells)});
+        const auto result = execution_->evaluate(expr_, context);
+        return !result.isNull && result.asBool();
+    }
+
+    std::optional<std::vector<HeapScanRow>> probe(size_t budget) const {
+        const auto* equality = dynamic_cast<const BinaryOpExpr*>(expr_);
+        if (!equality || equality->op != "=" || !equality->comparison ||
+            !isNamedRecordArrayComparison(*equality->comparison)) return {};
+        const auto* column = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
+        const auto* input = equality->right.get();
+        if (!column) {
+            column = dynamic_cast<const ColumnRefExpr*>(input);
+            input = equality->left.get();
+        }
+        const auto* cast = dynamic_cast<const NamedRecordInputCast*>(input);
+        if (!column || !column->binding || column->binding->sourceOrdinal != source_ ||
+            !cast || !cast->convertedLiteral || cast->convertedLiteral->isNull) return {};
+        const auto ordinal = column->binding->columnOrdinal;
+        const auto& type = column->binding->typeMetadata;
+        if (!detail::storedRecordArrayElementDeclaration(table_, ordinal, type)) return {};
+        return readStoredRecordArrayPoint(engine_, database_, table_,
+            {ordinal, table_.cols[ordinal].dataName, type, cast->convertedLiteral->value}, budget);
+    }
+
+private:
+    StorageEngine& engine_;
+    const std::string& database_;
+    const TableSchema& table_;
+    std::shared_ptr<PreparedQuery> query_;
+    std::unique_ptr<PreparedQueryExecution> execution_;
+    std::shared_ptr<ProjectedColumnSource> projection_;
+    Expr* expr_ = nullptr;
+    size_t source_ = 0;
+};
+
+} // namespace
+
+std::optional<std::string> storedRecordArrayLockWhere(const TableSchema& table,
+        const std::string& sql, bool qualifiersValidated) {
+    if (table.partitionType != TableSchema::PartitionType::None || table.isTemporary ||
+        table.rowLevelSecurity || table.forceRowLevelSecurity ||
+        table.formatVersion != DATA_FILE_FORMAT_VERSION || !table.physicalRelationId ||
+        std::none_of(table.cols.begin(), table.cols.end(), possibleStoredRecordArrayKey) ||
+        std::any_of(table.cols.begin(), table.cols.end(), [](const Column& c) { return c.generatedKind == 'v'; }))
+        return {};
+    std::string source = "SELECT " + sql;
+    auto parsed = SQLParser{}.parseForBinding(source);
+    const auto* select = parsed.success ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
+    if (!select || select->fromClause || select->selectList.size() != 1 || !select->selectList[0].alias.empty())
+        return {};
+    bool array = false;
+    struct Ref { size_t begin, end; std::string name; };
+    std::vector<Ref> qualified;
+    if (!visitLockedRecordPredicate(select->selectList[0].expr.get(), [&](const ColumnRefExpr& ref) {
+        if (ref.isWildcard) return false;
+        const auto field = std::find_if(table.cols.begin(), table.cols.end(), [&](const Column& c) {
+            return c.dataName == ref.column;
+        });
+        if (field == table.cols.end()) return false;
+        if (!ref.schema.empty() || !ref.table.empty()) {
+            if (!qualifiersValidated || ref.sourceBegin < 7 || ref.sourceBegin >= ref.sourceEnd ||
+                ref.sourceEnd > source.size()) return false;
+            qualified.push_back({ref.sourceBegin, ref.sourceEnd, SQLParser::quoteIdentifier(ref.column)});
+        }
+        array |= possibleStoredRecordArrayKey(*field);
+        return true;
+    }) || !array) return {};
+    // The storage predicate has no outer alias. Strip only actual column
+    // reference spans, never a matching sequence inside a SQL literal.
+    std::sort(qualified.begin(), qualified.end(), [](const Ref& a, const Ref& b) { return a.begin > b.begin; });
+    for (const auto& ref : qualified) source.replace(ref.begin, ref.end - ref.begin, ref.name);
+    return source.substr(7);
+}
+
 std::vector<std::string> StorageEngine::query(
     const std::string& dbname, const std::string& tablename,
     const std::vector<std::string>& conditions,
@@ -45442,9 +45603,17 @@ std::vector<std::string> StorageEngine::query(
     const bool partitionRowLock = (forUpdate || rowLock.shared) &&
         tbl.partitionType != TableSchema::PartitionType::None &&
         transactionContext().inTransaction;
+    const bool baseRowLock = (forUpdate || rowLock.shared) && !enforceRls &&
+        tbl.partitionType == TableSchema::PartitionType::None &&
+        tbl.formatVersion == DATA_FILE_FORMAT_VERSION && transactionContext().inTransaction;
+    const bool versionedRowLock = partitionRowLock || baseRowLock;
     if (partitionRowLock && (enforceRls || !usesHeapTupleHeader(tbl.formatVersion)))
         throw DbError("0A000", "row locking is not supported for this partitioned relation");
     auto conds = parseConditions(conditions);
+    std::unique_ptr<LockedRecordArrayWhere> arrayWhere;
+    if (baseRowLock && !isSessionTemporaryRelation(tablename) && conditionAlternatives.empty() &&
+        conds.size() == 1 && conds.front().op == "typedexpr" && storedRecordArrayLockWhere(tbl, conds.front().value))
+        arrayWhere = std::make_unique<LockedRecordArrayWhere>(*this, dbname, tbl, conds.front().value);
     struct MatchedRow {
         int64_t rid;
         std::string payload;
@@ -45466,6 +45635,7 @@ std::vector<std::string> StorageEngine::query(
             *this, dbname, tablename, tbl, rid, column);
     };
     bool usedIndex = false;
+    bool sourceUsedArrayPoint = false;
     bool scanFailed = false;
     bool indexReadFailed = false;
     std::vector<std::vector<Condition>> partitionBranches;
@@ -45481,7 +45651,32 @@ std::vector<std::string> StorageEngine::query(
             partitionLockTargets.push_back({relation, heap});
         });
     }
-    if (capturePartitionNulls || !conditionAlternatives.empty()) {
+    if (baseRowLock && rowLock.maxRows == 0) {
+        // The original predicate was bound above, but LIMIT 0 consumes
+        // no candidate tuples, including from an otherwise usable index.
+    } else if (arrayWhere) {
+        const auto* session = currentSession();
+        const size_t kb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+        const size_t budget = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
+        if (auto candidates = arrayWhere->probe(budget)) {
+            for (auto& row : *candidates) {
+                if (arrayWhere->matches(row.data, row.nulls))
+                    matchRows.push_back({row.rid, std::move(row.data)});
+            }
+            usedIndex = sourceUsedArrayPoint = true;
+        } else if (!forEachRow(dbname, tablename, [&](uint32_t page, uint16_t slot,
+                                                      const char* data, size_t length) {
+            checkForQueryInterrupt();
+            std::vector<bool> bitmap;
+            if (!captureCurrentScanNullBitmap(tbl, data, length, bitmap))
+                throw DbError("XX001", "locked tuple NULL bitmap unavailable");
+            std::string row(data, length);
+            if (arrayWhere->matches(row, bitmap))
+                matchRows.push_back({encodeRid(page, slot), std::move(row)});
+        }, queryView)) {
+            throw DbError("58030", "could not read relation \"" + tablename + "\"");
+        }
+    } else if (capturePartitionNulls || !conditionAlternatives.empty()) {
         auto& branches = partitionBranches;
         if (conditionAlternatives.empty()) {
             branches.push_back(conds);
@@ -45560,7 +45755,7 @@ std::vector<std::string> StorageEngine::query(
                 partitionNulls.push_back(std::move(bitmap));
         };
         if (partitionRowLock && rowLock.maxRows == 0) {
-            // LIMIT 0 does not request any rows from the locking scan.
+            // Preserve predicate preparation without requesting any tuples.
         } else if (integerTargets && integerTargets->empty()) {
             noteScanSiread(dbname, tablename);
         } else {
@@ -45620,6 +45815,8 @@ std::vector<std::string> StorageEngine::query(
     }
 
     const auto resolveMatch = [&](MatchedRow& row) {
+        std::optional<NullRowBinding> bound;
+        if (baseRowLock) bound.emplace(this, dbname, tablename, row.rid, tbl.len());
         std::optional<detail::ScopedStoredRowNullBitmap> nullBinding;
         bindPartitionNulls(row, nullBinding);
         bool toastOk = false;
@@ -45630,7 +45827,7 @@ std::vector<std::string> StorageEngine::query(
         return toastOk;
     };
     // An unordered locking query only needs to expand the selected rows.
-    const bool resolveBeforeLocking = !partitionRowLock || !orderBy.empty();
+    const bool resolveBeforeLocking = !versionedRowLock || !orderBy.empty();
     if (resolveBeforeLocking) {
         for (auto& row : matchRows) {
             if (!resolveMatch(row)) return result;
@@ -45638,7 +45835,7 @@ std::vector<std::string> StorageEngine::query(
     }
 
     // Row-level locks within transaction
-    if (transactionContext().inTransaction && !partitionRowLock) {
+    if (transactionContext().inTransaction && !versionedRowLock) {
         std::vector<MatchedRow> lockedRows;
         for (auto& mr : matchRows) {
             bool locked;
@@ -46135,7 +46332,7 @@ std::vector<std::string> StorageEngine::query(
         matchRows = std::move(sorted);
     }
 
-    if (partitionRowLock) {
+    if (versionedRowLock) {
         const auto isolation = getIsolationLevel();
         const bool follow = isolation == IsolationLevel::READ_COMMITTED ||
                             isolation == IsolationLevel::READ_UNCOMMITTED;
@@ -46147,25 +46344,35 @@ std::vector<std::string> StorageEngine::query(
             // ORDER BY uses the snapshot values. At READ COMMITTED, a row
             // changed by another transaction can have different output values.
             if (lockedRows.size() == maxRows) break;
-            const auto& target = partitionLockTargets.at(row.partitionLockIndex);
+            const auto* target = partitionRowLock ? &partitionLockTargets.at(row.partitionLockIndex) : nullptr;
+            auto* allocator = target ? target->heap.get() : pa;
+            if (!allocator) throw DbError("58030", "could not open heap for locked read");
             const auto locked = lockMutationRow(lockManager_, dbname, tablename,
-                tbl, *target.heap, *queryView, row.rid, true, follow, &target.relation,
+                tbl, *allocator, *queryView, row.rid, true, follow, target ? &target->relation : nullptr,
                 noWait || skipLocked, !forUpdate);
             if (locked.status != DBStatus::OK) {
                 if (skipLocked && locked.status == DBStatus::LOCK_CONFLICT) continue;
                 throw DbError(sqlstateForDBStatus(locked.status),
-                    "could not lock partition row in relation \"" + tablename + "\"");
+                    "could not lock row in relation \"" + tablename + "\"");
             }
             if (!locked.rid) continue;
             const bool changed = *locked.rid != row.rid;
             if (changed) {
                 std::vector<bool> bitmap;
                 const auto status = readMutationPayload(*this, dbname, tablename, tbl,
-                    *target.heap, *locked.rid, row.payload, bitmap);
+                    *allocator, *locked.rid, row.payload, bitmap);
                 if (status != DBStatus::OK)
-                    throw DbError(sqlstateForDBStatus(status), "could not read locked partition row");
+                    throw DbError(sqlstateForDBStatus(status), "could not read locked row");
                 detail::ScopedStoredRowNullBitmap binding(tbl, bitmap);
-                const bool matches = std::any_of(partitionBranches.begin(), partitionBranches.end(),
+                std::optional<NullRowBinding> currentRow;
+                if (!target) currentRow.emplace(this, dbname, tablename, *locked.rid, tbl.len());
+                if (!arrayWhere && partitionBranches.empty()) {
+                    auto branch = prepareStoredUnknownBitScalarInputs(tbl, conds);
+                    prepareFilterConditions(*this, dbname, tbl, branch);
+                    partitionBranches.push_back(std::move(branch));
+                }
+                const bool matches = arrayWhere ? arrayWhere->matches(row.payload, bitmap)
+                    : std::any_of(partitionBranches.begin(), partitionBranches.end(),
                     [&](const auto& branch) {
                         return std::all_of(branch.begin(), branch.end(), [&](const auto& predicate) {
                             return evalConditionOnRowWithSyntax(
@@ -46174,7 +46381,7 @@ std::vector<std::string> StorageEngine::query(
                     });
                 if (!matches) continue;
                 row.rid = *locked.rid;
-                partitionNulls[row.nullBitmapIndex] = std::move(bitmap);
+                if (target) partitionNulls[row.nullBitmapIndex] = std::move(bitmap);
             }
             if (changed || !resolveBeforeLocking) resolveMatch(row);
             lockedRows.push_back(std::move(row));
@@ -46312,8 +46519,9 @@ std::vector<std::string> StorageEngine::query(
             *storedOutputRoles = std::move(roles);
         }
     }
-    dbms::recordTableScan(dbname, tablename, matchRows.size(), usedIndex,
-        conds.empty() && conditionAlternatives.empty());
+    if (!sourceUsedArrayPoint)
+        dbms::recordTableScan(dbname, tablename, matchRows.size(), usedIndex,
+            conds.empty() && conditionAlternatives.empty());
     return result;
 }
 

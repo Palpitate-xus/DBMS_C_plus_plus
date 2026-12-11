@@ -74,6 +74,8 @@ def main():
         if typed:
             sql(lookup, 'SELECT 1', rows=one)
             sql(no_match, 'SELECT 0', rows=[])
+            sql(lookup + 'FOR UPDATE', 'SELECT 1', rows=one)
+            sql(no_match + 'FOR SHARE', 'SELECT 0', rows=[])
             # A fresh key has no position in either bucket. A current,
             # quiescent probe must not scan an unrelated damaged record.
             sql("""INSERT INTO probe_items VALUES (3,'{"(7.0,new)"}')""", 'INSERT 0 1')
@@ -117,6 +119,8 @@ def main():
         sql(different_spelling, state='23505')
         sql(hit + ' ON CONFLICT(parts) DO NOTHING', 'INSERT 0 0')
         sql(lookup, 'SELECT 1', rows=one)
+        if typed:
+            sql(lookup + 'FOR UPDATE', 'SELECT 1', rows=one)
         sql('SELECT k FROM probe_items ORDER BY k', 'SELECT 2', rows=both)
         sql('REINDEX INDEX probe_unique', 'REINDEX')
         sql(hit, state='23505')

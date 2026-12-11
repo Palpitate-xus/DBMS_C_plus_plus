@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Lock ordinary record-array query rows by their declared values",
+      "gap_ids": ["TXN-02", "TXN-06", "QRY-06", "TYPE-16", "TYPE-17"],
+      "status": "partial",
+      "evidence": ["src/commands/StoredRecordArrayLock.h", "src/commands/TableManage.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_record_array_lock_protocol_e2e_test.py", "tests/stored_record_array_point_protocol_e2e_test.py", "tests/stored_record_array_key_probe_fault_protocol_e2e_test.py"],
+      "verification": [
+        "Keep typed comparisons in the locking row receiver. Qualify a snapshot-visible row and follow its committed successor only at read-committed isolation, using the same predicate to select the returned version.",
+        "Reuse the stable typed equality index for a direct literal and retain heap qualification when candidate coverage is not proven. No on-disk layout change."
+      ]
+    },
+    {
       "issue": "2026-12-11 Use the typed record-array index in ordinary equality queries",
       "gap_ids": ["QRY-06", "IDX-15", "TYPE-16", "TYPE-17"],
       "status": "partial",

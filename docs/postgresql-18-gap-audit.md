@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 普通表锁定清单时重新判断更新后的行
+
+锁定读取保留单表表达式中的清单字段类型。初次找候选和等锁后核对使用同一条件。受测 `NOWAIT`、`SKIP LOCKED`、可重复读和等待后的可见性已经对照。`TXN-02`、`TXN-06`、`QRY-06`、`TYPE-16`、`TYPE-17` 保持部分实现。未审完所有锁模式、查询来源、隔离与恢复组合。[验证](test-report.md#record-array-lock-20261211) · [耗时](performance-report-2026-10-30.md#record-array-lock-cost-20261211)
+
 ## 2026-12-11 · 单表清单等值查询可用新版索引
 
 受支持的清单列可与常量比较并用现有的候选索引，仍以可见行和原 SQL 条件为准。检查索引前后不仅要确认事务编号没有进展，还要排除事务已领到编号却尚未登记的时段。`QRY-06`、`IDX-15`、`TYPE-16`、`TYPE-17` 保持部分实现。完整类型排序键、范围、多列和旧快照的索引读取仍有缺口。[验证](test-report.md#record-array-point-20261211) · [耗时](performance-report-2026-10-30.md#record-array-point-cost-20261211)
