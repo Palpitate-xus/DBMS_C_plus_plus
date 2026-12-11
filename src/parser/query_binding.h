@@ -176,6 +176,19 @@ struct PreparedQuery {
     // ORDER BY may identify equivalent duplicate output names with one
     // actual producer. Other repeated targets retain independent demand.
     std::map<const SelectStmt*,std::vector<size_t>> sortOutputOwners;
+    struct DistinctOnKey {
+        Expr* expression;
+        std::optional<size_t> output;
+        std::optional<QueryComparisonBinding> enumOrder;
+    };
+    struct DistinctOnSort {
+        size_t prefix = 0;
+        std::vector<std::optional<size_t>> outputs;
+        // ORDER BY may omit some or all DISTINCT ON keys. These follow the
+        // user keys in the physical sort, but are not SQL WITH TIES keys.
+        std::vector<DistinctOnKey> extra;
+    };
+    std::map<const SelectStmt*, DistinctOnSort> distinctOnSort;
     struct SetOperationInputs {
         // Static output types of the real left SELECT body (or composed
         // lhs) and right child, before execution's common-type conversion.

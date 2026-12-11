@@ -71,6 +71,7 @@ inline bool usesComposedGrouping(const Stmt* statement, bool derived) {
     if (!select->windowDefs.empty()) return true;
     if (select->groupingClause && (derived || !select->fromClause ||
             select->fromClause->type != FromItem::Type::Table ||
+            !select->distinctOn.empty() ||
             std::any_of(select->groupBy.begin(), select->groupBy.end(),
                 [](const auto& key) { return groupingHasRecordConstructor(key.get()); }) ||
             std::any_of(select->selectList.begin(), select->selectList.end(),

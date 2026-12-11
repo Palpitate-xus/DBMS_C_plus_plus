@@ -455,6 +455,8 @@ inline std::vector<Producer> collect(SelectStmt& select, const PreparedQuery& qu
     };
     for (auto& target : select.selectList) visit(target.expr.get());
     for (auto& key : select.orderBy) visit(key.expr.get());
+    if (const auto found = query.distinctOnSort.find(&select); found != query.distinctOnSort.end())
+        for (const auto& key : found->second.extra) if (!key.output) visit(key.expression);
     return result;
 }
 

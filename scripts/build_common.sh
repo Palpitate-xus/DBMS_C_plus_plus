@@ -238,6 +238,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/window_payload_spill_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/anonymous_record_array_sort_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/anonymous_compound_set_equality_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/distinct_on_order_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_table_write_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_temporary_visibility_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_table_write_trigger_order_protocol_e2e_test.py)

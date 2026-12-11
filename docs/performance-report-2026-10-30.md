@@ -4,6 +4,29 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="ordered-distinct-on-cost-20261211"></a>
+## 2026-12-11 · 每组选第一条的耗时
+
+PostgreSQL 在解析时检查 `DISTINCT ON` 与排序前缀，执行时对已排序的输入跳过同组后续行。DuckDB 也可按顺序选每组第一条。SQLite 的 `DISTINCT` 则去掉整行结果中的重复值，不能直接用同一语法。新版利用现有的内存或磁盘排序，只保留上一组的键就能判断下一行是否同组，不需要再建立一份去重表。[PostgreSQL 语法](https://www.postgresql.org/docs/18/sql-select.html#SQL-DISTINCT) · [PostgreSQL 解析](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_clause.c) · [PostgreSQL 执行](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeUnique.c) · [DuckDB 查询](https://duckdb.org/docs/stable/sql/query_syntax/select.html#distinct-on-clause) · [SQLite 去重](https://www.sqlite.org/lang_select.html#removal_of_duplicate_rows_distinct_processing)
+
+同代 GCC 13.3、C++17、`-O0` 构建在同一个 CPU 上用独立数据库进程对照。表 `equal_cost(id int,k int,payload text)` 有 2,048 行。对 `j=0…2047`，以 `id=(j*53)%2048` 的顺序写入，`k=id%32`，`payload` 为字符 `chr(97+k%26)` 重复 768 次，每 128 行一条 `INSERT ... VALUES`。两种额度分别预热两次，交替新旧版和测试、对照查询的执行顺序，每项记录七次从发送查询到收到就绪消息的时间。每次核对 32 行的顺序、文本、列类型和返回标签。新版用 `EXPLAIN ANALYZE` 确认 `16MB` 走内存排序，`64kB` 走磁盘合并。
+
+```sql
+SELECT DISTINCT ON (k) id,payload
+FROM equal_cost ORDER BY k,payload,id DESC;
+
+SELECT id,payload FROM equal_cost WHERE id >= 2016 ORDER BY id;
+```
+
+| 查询 | 排序预算 | 旧版中位数 | 新版中位数 | 耗时变化 |
+| --- | ---: | ---: | ---: | ---: |
+| 每组取第一条 | 16 MB | 1,224.78 ms | 688.75 ms | −43.77% |
+| 只读 32 行 | 16 MB | 125.53 ms | 137.56 ms | +9.58% |
+| 每组取第一条 | 64 kB | 1,580.35 ms | 1,432.78 ms | −9.34% |
+| 只读 32 行 | 64 kB | 264.83 ms | 312.23 ms | +17.90% |
+
+这个内存排序负载在最终构建中耗时少约 44%。低内存时，读 32 行的对照也有明显波动，不能据此承诺磁盘排序会提速。这组结果不代表生产构建、其他查询或与 PostgreSQL 的性能差距。旧版答错或报错的记录数组查询没有参加速度对照。原始数据只保留在本地构建目录。[正确性验证](test-report.md#ordered-distinct-on-20261211)
+
 <a id="anonymous-compound-equality-cost-20261211"></a>
 ## 2026-12-11 · 去重只保留需要返回的值
 

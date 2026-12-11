@@ -2560,7 +2560,8 @@ SELECT * FROM users WHERE ACTIVE IS NOT NULL;
 
 -- DISTINCT
 SELECT DISTINCT DEPT FROM users;
-SELECT DISTINCT ON (DEPT) NAME, SALARY FROM employees;
+SELECT DISTINCT ON (DEPT) NAME, SALARY FROM employees
+ORDER BY DEPT, SALARY DESC, NAME;
 
 -- LIMIT/OFFSET
 SELECT * FROM users LIMIT 10;
@@ -4158,6 +4159,19 @@ ORDER BY ARRAY[ROW(weight, id)];
 ```
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
+
+<a id="first-row-per-group"></a>
+### 每组只取一条
+
+下面选出每位客户的最新订单。按客户分组后，先比较下单时间，再用订单编号打破时间相同的情况。
+
+```sql
+SELECT DISTINCT ON (customer_id) customer_id, id, ordered_at
+FROM orders
+ORDER BY customer_id, ordered_at DESC NULLS LAST, id DESC;
+```
+
+`ORDER BY` 必须把分组用的列或表达式放在其他排序条件之前。如果不写 `ORDER BY`，数据库仍每组返回一条，但不保证是哪一条。也可以用查询列的别名或编号指定分组，或按查询里构造的 `ARRAY[ROW(...)]` 分组。[测试范围](test-report.md#ordered-distinct-on-20261211)
 
 <a id="deduplicate-inline-record-arrays"></a>
 ### 合并清单时忽略金额写法的差别

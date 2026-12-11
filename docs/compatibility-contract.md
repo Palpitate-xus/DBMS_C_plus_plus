@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 每组的第一条
+
+受测 `DISTINCT ON` 与 PostgreSQL 一样，用 `ORDER BY` 的领先排序条件决定哪些行是一组，保留同组排在最前的一条。缺少排序时不承诺代表行。受测键包括别名、列编号和记录数组。`FETCH ... WITH TIES` 只比较原 SQL 写出的排序条件，不比较为分组加入的条件。不承诺全部数据类型、查询形状或索引路径。[使用示例](MANUAL.md#first-row-per-group) · [测试范围](test-report.md#ordered-distinct-on-20261211)
+
 ## 2026-12-11 · 查询构造的记录和记录数组去重
 
 `DISTINCT` 和集合运算按实际字段识别重复值。十进制显示位数不参与相等判断，数组的形状和起始下标仍会参与。集合运算的 `ALL` 保留相应的出现次数。不涉及 `DISTINCT ON`、任意自定义字段类型或去重表的写盘上限。[使用示例](MANUAL.md#deduplicate-inline-record-arrays) · [测试范围](test-report.md#anonymous-compound-equality-20261211)

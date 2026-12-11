@@ -5174,7 +5174,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     };
     const auto* statement = syntax.parse().stmt.get();
     const auto* rootSelect = dynamic_cast<const SelectStmt*>(statement);
-    if (usesComposedGrouping(rootSelect)) {
+    if (usesComposedGrouping(rootSelect) || (rootSelect && !rootSelect->distinctOn.empty())) {
         // This SELECT has a typed grouped stream. Bind its descriptor also
         // for empty output and for a grouped query in a derived source.
         describeBoundResult(false);

@@ -2,9 +2,13 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 按排序取每组第一条
+
+受测 `DISTINCT ON` 以排序后的第一条作为各组结果。检查排序前缀发生在读取数据之前，`LIMIT 0` 也不会让不合法的排序通过。受测列、别名、列编号和临时构造的记录数组可使用该路径。如果排序超出预算，读取临时文件合并后的结果仍按同一规则选行。这不表示所有分组键类型、计划形状或索引优化均已覆盖。[使用示例](MANUAL.md#first-row-per-group) · [测试](test-report.md#ordered-distinct-on-20261211) · [性能报告](performance-report-2026-10-30.md#ordered-distinct-on-cost-20261211)
+
 ## 2026-12-11 · 按真实字段识别重复的清单
 
-对受测查询临时构造的记录和数组，`SELECT DISTINCT`、`UNION`、`INTERSECT`、`EXCEPT` 用实际类型、字段和数组形状识别重复项。只查询各组数量时，分组也会按这个条件返回结果。实现仍在内存里记录不同的键，尚未给去重表设写盘上限。`DISTINCT ON` 和全量类型比较尚未补齐。[测试范围](test-report.md#anonymous-compound-equality-20261211) · [性能报告](performance-report-2026-10-30.md#anonymous-compound-equality-cost-20261211)
+对受测查询临时构造的记录和数组，`SELECT DISTINCT`、`UNION`、`INTERSECT`、`EXCEPT` 用实际类型、字段和数组形状识别重复项。只查询各组数量时，分组也会按这个条件返回结果。实现仍在内存里记录不同的键，尚未给去重表设写盘上限。该批不涉及 `DISTINCT ON`，全量类型比较尚未补齐。[测试范围](test-report.md#anonymous-compound-equality-20261211) · [性能报告](performance-report-2026-10-30.md#anonymous-compound-equality-cost-20261211)
 
 ## 2026-12-11 · 按查询里拼出的记录数组排序
 

@@ -4927,12 +4927,16 @@ ParseResult SQLParser::parseSelect(const std::string& sql) {
         ++pos;
         if (pos + 1 < tokens.size() && toLower(tokens[pos]) == "on" && tokens[pos + 1] == "(") {
             pos += 2;
-            while (pos < tokens.size() && tokens[pos] != ")") {
+            for (;;) {
                 auto expr = parseSimpleExpr(tokens, pos);
-                if (expr) stmt->distinctOn.push_back(std::move(expr));
-                if (pos < tokens.size() && tokens[pos] == ",") ++pos;
+                if (!expr || pos >= tokens.size() || (tokens[pos] != ")" && tokens[pos] != ",")) {
+                    r.error = "invalid DISTINCT ON expression list";
+                    r.sqlState = "42601";
+                    return r;
+                }
+                stmt->distinctOn.push_back(std::move(expr));
+                if (tokens[pos++] == ")") break;
             }
-            if (pos < tokens.size() && tokens[pos] == ")") ++pos;
         } else {
             stmt->distinct = true;
         }

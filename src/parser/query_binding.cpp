@@ -3991,7 +3991,75 @@ public:
                 // fall back merely because 'true' was still unknown/TEXT.
                 coerceCaseInput(select->whereClause,condition,"boolean");
             }
-            for (auto& value : select->distinctOn) expression(value, scopes);
+            const auto distinctOrdinal = [&](const Expr* value, const char* clause) -> std::optional<size_t> {
+                const auto* literal = dynamic_cast<const LiteralExpr*>(value);
+                bool negative = false;
+                if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(value); unary && unary->op == "-") {
+                    literal = dynamic_cast<const LiteralExpr*>(unary->operand.get());
+                    negative = true;
+                }
+                if (!literal || literal->preparedSubquery || literal->parenthesizedQuery() ||
+                    !literal->typeName.empty()) return {};
+                if (!decimalIntegerConstant(literal->value)) {
+                    if (negative && (literal->value.empty() || literal->value.front() < '0' ||
+                        literal->value.front() > '9')) return {};
+                    throw DbError("42601", std::string("non-integer constant in ") + clause);
+                }
+                int64_t number = 0;
+                auto field = std::string_view(literal->value);
+                if (field.front() == '+') return {};
+                const auto parsed = std::from_chars(field.data(), field.data() + field.size(), number);
+                if (parsed.ec != std::errc{} || number < INT32_MIN ||
+                    number > static_cast<int64_t>(INT32_MAX) + (negative ? 1 : 0))
+                    throw DbError("42601", std::string("non-integer constant in ") + clause);
+                if (negative || number <= 0 || static_cast<size_t>(number) > columns.size())
+                    throw DbError("42P10", std::string(clause) + " position is not in select list");
+                return static_cast<size_t>(number - 1);
+            };
+            std::vector<std::string> distinctProjectionIds;
+            if (!select->distinctOn.empty()) {
+                if (!select->locking.empty())
+                    throw DbError("0A000", "FOR " + select->locking.front().strength +
+                        " is not allowed with DISTINCT clause");
+                for (size_t i = 0; i < columns.size(); ++i) distinctProjectionIds.push_back(identity(i));
+            }
+            const auto compoundSortIdentity = [&](const Expr* value, std::optional<size_t>& output) {
+                if (!output) {
+                    const auto exprId = expressionKey(value);
+                    const auto found = std::find(distinctProjectionIds.begin(), distinctProjectionIds.end(), exprId);
+                    if (found == distinctProjectionIds.end()) return "expression:" + exprId;
+                    output = static_cast<size_t>(found - distinctProjectionIds.begin());
+                }
+                return "projection:" + std::to_string(*output);
+            };
+            std::vector<std::pair<std::string, PreparedQuery::DistinctOnKey>> distinctKeys;
+            std::set<std::string> remainingDistinct;
+            for (auto& value : select->distinctOn) {
+                auto output = distinctOrdinal(value.get(), "DISTINCT ON");
+                if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(value.get());
+                    ref && ref->schema.empty() && ref->table.empty() && !ref->isWildcard) {
+                    for (size_t i = 0; i < columns.size(); ++i) {
+                        if (columns[i].name != ref->column) continue;
+                        if (output && distinctProjectionIds[*output] != distinctProjectionIds[i])
+                            throw DbError("42702", "DISTINCT ON name is ambiguous");
+                        if (!output) output = i;
+                    }
+                }
+                std::string type;
+                uint32_t oid = 0;
+                if (!output) {
+                    type = expression(value, scopes);
+                    oid = expressionTypeOid(value.get());
+                }
+                auto key = compoundSortIdentity(value.get(), output);
+                if (output) {
+                    type = columns[*output].type;
+                    oid = columns[*output].typeOid;
+                }
+                if (remainingDistinct.insert(key).second)
+                    distinctKeys.emplace_back(std::move(key), PreparedQuery::DistinctOnKey{
+                        value.get(), output, enumSortComparison(type, oid)});
+            }
             for (auto& value : select->groupBy) expression(value, scopes);
             for (auto& group : select->groupByElems) for (auto& value : group.exprs) expression(value, scopes);
             const auto havingType = expression(select->having, scopes);
@@ -4022,6 +4090,10 @@ public:
                 Range outputRange;outputRange.columns=columns;
                 orderScopes.front().push_back(registerSource(std::move(outputRange)));
             }
+            bool skippedDistinctOrder = false;
+            size_t distinctPrefix = 0;
+            std::set<std::string> seenDistinctOrder;
+            std::vector<std::optional<size_t>> distinctOrderOutputs;
             if(!setBody)for (auto& order : select->orderBy) {
                 const auto* ref = dynamic_cast<ColumnRefExpr*>(order.expr.get());
                 const bool outputAlias = !valuesOrder && ref && ref->table.empty() && ref->schema.empty() &&
@@ -4029,6 +4101,7 @@ public:
                 std::string orderType;
                 uint32_t orderOid=0;
                 const QueryOutputColumn* orderOutput = nullptr;
+                const auto distinctOutput = distinctKeys.empty() ? std::nullopt : distinctOrdinal(order.expr.get(), "ORDER BY");
                 if(outputAlias) {
                     const auto output=std::find_if(columns.begin(),columns.end(),[&](const auto& col){return col.name==ref->column;});
                     const size_t first=static_cast<size_t>(output-columns.begin());
@@ -4043,6 +4116,10 @@ public:
                     }
                     orderType=output->type;orderOid=output->typeOid;
                     orderOutput = &*output;
+                } else if (distinctOutput) {
+                    orderOutput = &columns[*distinctOutput];
+                    orderType = orderOutput->type;
+                    orderOid = orderOutput->typeOid;
                 } else {
                     orderType=expression(order.expr,orderScopes);
                     orderOid=expressionTypeOid(order.expr.get());
@@ -4078,6 +4155,29 @@ public:
                 const auto declaration = order.usingOp.empty() ? nullptr :
                     orderOutput ? orderOutput->typeMetadata : datumMetadata(orderType, order.expr.get());
                 bindSortOperator(order, orderType, orderOid, declaration);
+                if (!distinctKeys.empty()) {
+                    std::optional<size_t> output;
+                    if (orderOutput) output = static_cast<size_t>(orderOutput - columns.data());
+                    const auto key = compoundSortIdentity(order.expr.get(), output);
+                    distinctOrderOutputs.push_back(output);
+                    if (remainingDistinct.count(key) || seenDistinctOrder.count(key)) {
+                        if (remainingDistinct.erase(key)) {
+                            if (skippedDistinctOrder)
+                                throw DbError("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions");
+                            seenDistinctOrder.insert(key);
+                        }
+                        if (!skippedDistinctOrder) ++distinctPrefix;
+                    } else skippedDistinctOrder = true;
+                }
+            }
+            if (!distinctKeys.empty()) {
+                if (skippedDistinctOrder && !remainingDistinct.empty())
+                    throw DbError("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions");
+                auto& sorted = result.distinctOnSort[select];
+                sorted.prefix = distinctPrefix;
+                sorted.outputs = std::move(distinctOrderOutputs);
+                for (auto& [key, value] : distinctKeys)
+                    if (remainingDistinct.count(key)) sorted.extra.push_back(std::move(value));
             }
             if(!setBody) {
                 bindRowCount(select->offsetExpr,"OFFSET",orderScopes,select);

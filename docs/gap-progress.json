@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Select the first typed row in each DISTINCT ON group",
+      "gap_ids": ["QRY-06", "QRY-08", "TYPE-16", "TYPE-17"],
+      "status": "partial",
+      "evidence": ["src/parser/query_binding.cpp", "src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/distinct_on_order_protocol_e2e_test.py"],
+      "verification": [
+        "Bind the initial ORDER BY expressions and output references before running the source. Keep only the first sorted row in each group, delaying other output expressions until needed.",
+        "Compare representative rows and errors with PostgreSQL 18.6. Check prepared statements, ties, ordered spill and visibility after restart. Do not claim every query shape, key type or index path."
+      ]
+    },
+    {
       "issue": "2026-12-11 Preserve typed anonymous compound equivalence in DISTINCT, set matching and grouped counts",
       "gap_ids": ["TYPE-16", "TYPE-17", "QRY-06", "QRY-07"],
       "status": "partial",

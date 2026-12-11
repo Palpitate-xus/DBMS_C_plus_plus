@@ -428,6 +428,8 @@ struct PreparedSelectState {
         SelectStmt::PatternOrder patternOrder;
     };
     std::vector<SortKey> keys;
+    size_t distinctOnKeys = 0;
+    size_t sqlOrderKeys = 0;
     static constexpr size_t noTarget = std::numeric_limits<size_t>::max();
     size_t sourceOrdinal = noTarget;
     bool sourceContexts = false;
@@ -1282,6 +1284,7 @@ static int comparePreparedOrderValues(ExprEvaluator& evaluator,
     }
     if (const auto comparison = comparePreparedIdentityKeys(evaluator, left, right))
         return *comparison;
+    if (left.recordFields && right.recordFields) return record_order::compare(left, right);
     if (isWalPositionOrderType(left.typeName) && isWalPositionOrderType(right.typeName))
         return pg_lsn::compare(left.value, right.value);
     const auto type = ExprHelper::canonicalResultTypeName(left.typeName);
@@ -2640,6 +2643,7 @@ class PreparedSortOp final : public Operator {
     bool presortedInput_ = false, spilled_ = false;
     bool deferredPhysicalRows_ = false;
     Row current_;
+    std::vector<ExprValue> previousDistinct_;
     mutable OrdinarySortComparisons comparisons_;
     std::vector<std::optional<EnumSortRanks>> enumRanks_;
     mutable std::vector<std::optional<SortTextComparison>> patternComparisons_;
@@ -2721,10 +2725,19 @@ class PreparedSortOp final : public Operator {
         NextInstrument instrument(this);
         available_ = false;
         try {
-            if (budgeted_) {
-                if (!runs_ || !runs_->next(current_)) return false;
-            } else if (position_ == rows_.size()) return false;
-            ++position_;
+            for (;;) {
+                if (state_->distinctOnKeys) checkForQueryInterrupt();
+                if (budgeted_) {
+                    if (!runs_ || !runs_->next(current_)) return false;
+                } else if (position_ == rows_.size()) return false;
+                ++position_;
+                if (!state_->distinctOnKeys) break;
+                const auto& keys = current().keys;
+                if (!previousDistinct_.empty() && peers(keys, previousDistinct_, state_->distinctOnKeys))
+                    continue;
+                previousDistinct_.assign(keys.begin(), keys.begin() + state_->distinctOnKeys);
+                break;
+            }
             if (row) {
                 if (budgeted_) materializeCurrent();
                 *row = current().raw;
@@ -2776,6 +2789,7 @@ public:
     ~PreparedSortOp() override {try{close();}catch(...) {}}
     bool open() override {
         OpenInstrument startup(this);clearError();rows_.clear();runs_.reset();position_=0;available_=false;current_=Row{};
+        previousDistinct_.clear();
         presortedInput_ = spilled_ = deferredPhysicalRows_ = false;
         const auto& select=state_->select();
         // Grouped output also consists of owning typed contexts. Keep its
@@ -2892,8 +2906,9 @@ public:
     }
     const std::vector<std::optional<ExprValue>>& targets() const {return current().targets;}
     const std::vector<ExprValue>& keys() const {return current().keys;}
-    bool peers(const std::vector<ExprValue>& left,const std::vector<ExprValue>& right) const {
-        for(size_t i=0;i<state_->keys.size();++i) {
+    bool peers(const std::vector<ExprValue>& left,const std::vector<ExprValue>& right,
+               size_t count) const {
+        for(size_t i=0;i<count;++i) {
             const auto& a=left.at(i);const auto& b=right.at(i);
             if(a.isNull || b.isNull){if(a.isNull!=b.isNull)return false;continue;}
             if (!patternComparisons_.empty() && patternComparisons_[i]) {
@@ -2901,6 +2916,11 @@ public:
                 continue;
             }
             if(budgeted_ && state_->groupSets.empty()) {if(comparisons_.compare(i,state_->evaluator,a,b,state_->keys[i].enumComparison))return false;continue;}
+            if (state_->distinctOnKeys) {
+                if (comparePreparedOrderValues(state_->evaluator, a, b, state_->keys[i].enumComparison))
+                    return false;
+                continue;
+            }
             if(const auto& comparison=state_->keys[i].enumComparison) {
                 if(state_->evaluator.comparePrepared(*comparison,a,b).asBool() || state_->evaluator.comparePrepared(*comparison,b,a).asBool())return false;
                 continue;
@@ -2925,6 +2945,9 @@ public:
             if(equality!=StorageEngine::PredicateTruth::True)return false;
         }
         return true;
+    }
+    bool peers(const std::vector<ExprValue>& left,const std::vector<ExprValue>& right) const {
+        return peers(left, right, state_->distinctOnKeys ? state_->sqlOrderKeys : state_->keys.size());
     }
     bool supportsPreparedContexts() const override {return true;}
     bool lastPreparedContext(RowContext& row) const override {if(!available_)return false;row=current().context;return true;}
@@ -2951,11 +2974,14 @@ public:
     }
     void close() override {
         runs_.reset();std::vector<Row>().swap(rows_);current_=Row{};position_=0;available_=false;comparisons_.reset();
+        previousDistinct_.clear();
         deferredPhysicalRows_ = false;
         if(opened_){opened_=false;child_->close();}
     }
     std::string preparedPlanNodeName() const override {return "TypedSort";}
     std::map<std::string, std::string> preparedPlanAttributes() const override {
+        if (state_->distinctOnKeys) return {{"distinctOnKeys", std::to_string(state_->distinctOnKeys)},
+            {"sortMethod", spilled_ ? "external merge" : "memory"}};
         if (!state_->groupSets.empty() && spilled_) return {{"sortMethod", "external merge"}};
         if (!presortedInput_) return {};
         return {{"presortedInput", "true"}, {"spilled", spilled_ ? "true" : "false"}};
@@ -3501,7 +3527,6 @@ static bool supportsPreparedSelectShape(const SelectStmt& select, bool allowCtes
                             select.limitExpr || select.offsetExpr)) ||
         (selectBodyOnly && (select.setOp == SetOp::None || select.setOpLhs || !select.setOpRhs)) ||
         ((!select.groupBy.empty() || !select.groupByElems.empty()) && !select.groupingClause) ||
-        !select.distinctOn.empty() ||
         !select.locking.empty() || (select.withTies && ((select.distinct && !select.existsTargetPrunable) || selectBodyOnly))) return false;
     if (!sourceContexts && select.fromClause && select.fromClause->type != FromItem::Type::Table &&
         select.fromClause->type != FromItem::Type::Subquery) return false;
@@ -3543,6 +3568,7 @@ static bool supportsPreparedSelectShape(const SelectStmt& select, bool allowCtes
     };
     for (const auto& target : select.selectList) if (!scalar(target.expr.get())) return false;
     for (const auto& key : select.orderBy) if (!scalar(key.expr.get())) return false;
+    for (const auto& key : select.distinctOn) if (!scalar(key.get())) return false;
     return scalar(select.whereClause.get()) && scalar(select.having.get());
 }
 
@@ -3731,6 +3757,8 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
     for (auto& target : state.select().selectList) gather(target.expr.get());
     gather(state.select().having.get());
     for (auto& key : state.select().orderBy) gather(key.expr.get());
+    if (const auto found = state.query->distinctOnSort.find(state.statement); found != state.query->distinctOnSort.end())
+        for (const auto& key : found->second.extra) if (!key.output) gather(key.expression);
     visitPreparedWindowKeys(state, gather);
     if (state.select().groupingClause || (state.aggregates.empty() && !state.select().having)) return;
     const auto grouped = [&](Expr* root) {
@@ -3746,6 +3774,8 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
     for (auto& target : state.select().selectList) grouped(target.expr.get());
     grouped(state.select().having.get());
     for (auto& key : state.select().orderBy) grouped(key.expr.get());
+    if (const auto found = state.query->distinctOnSort.find(state.statement); found != state.query->distinctOnSort.end())
+        for (const auto& key : found->second.extra) if (!key.output) grouped(key.expression);
     visitPreparedWindowKeys(state, grouped);
 }
 
@@ -8786,11 +8816,17 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     std::vector<std::string> identities;
     for (const auto* target : state->targets) identities.push_back(state->identity(target));
     std::vector<std::string> keyIdentities;
+    const auto boundDistinct = state->query->distinctOnSort.find(select);
+    const auto* distinct = boundDistinct == state->query->distinctOnSort.end() ? nullptr : &boundDistinct->second;
     for (auto& order : select->orderBy) {
+        if (selectBodyOnly && distinct) break;
         if (select->existsTargetPrunable) break;
         size_t target = PreparedSelectState::noTarget;
         bool windowOrderExpression=false;
-        if(!state->windows.empty()) {
+        if (distinct) {
+            const auto& output = distinct->outputs.at(state->keys.size());
+            if (output) target = state->targetOwners.at(*output);
+        } else if(!state->windows.empty()) {
             const auto* ordinal=dynamic_cast<const LiteralExpr*>(order.expr.get());
             bool negative=false;
             if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(order.expr.get());unary && unary->op=="-") {
@@ -8816,27 +8852,30 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
                 }
             }
         }
-        if (auto* ref = dynamic_cast<ColumnRefExpr*>(order.expr.get())) {
-            if (ref->schema.empty() && ref->table.empty()) {
-                for (size_t i = 0; i < state->output.size(); ++i) {
-                    if (state->output[i].name != ref->column) continue;
-                    const size_t owner=state->targetOwners[i];
-                    if (target != PreparedSelectState::noTarget && target!=owner && identities[target] != identities[i])
-                        throw DbError("42702", "ORDER BY name is ambiguous");
-                    if(target==PreparedSelectState::noTarget)target=owner;
+        if (!distinct) {
+            if (auto* ref = dynamic_cast<ColumnRefExpr*>(order.expr.get())) {
+                if (ref->schema.empty() && ref->table.empty()) {
+                    for (size_t i = 0; i < state->output.size(); ++i) {
+                        if (state->output[i].name != ref->column) continue;
+                        const size_t owner=state->targetOwners[i];
+                        if (target != PreparedSelectState::noTarget && target!=owner && identities[target] != identities[i])
+                            throw DbError("42702", "ORDER BY name is ambiguous");
+                        if(target==PreparedSelectState::noTarget)target=owner;
+                    }
                 }
-            }
-        } else if (auto* literal = dynamic_cast<LiteralExpr*>(order.expr.get())) {
-            if (!windowOrderExpression && !literal->value.empty() && std::all_of(literal->value.begin(), literal->value.end(), [](unsigned char c) { return std::isdigit(c); })) {
-                const auto ordinal = std::stoull(literal->value);
-                if (!ordinal || ordinal > state->targets.size()) throw DbError("42P10", "ORDER BY position is not in select list");
-                target = static_cast<size_t>(ordinal - 1);
+            } else if (auto* literal = dynamic_cast<LiteralExpr*>(order.expr.get())) {
+                if (!windowOrderExpression && !literal->value.empty() && std::all_of(literal->value.begin(), literal->value.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                    const auto ordinal = std::stoull(literal->value);
+                    if (!ordinal || ordinal > state->targets.size()) throw DbError("42P10", "ORDER BY position is not in select list");
+                    target = static_cast<size_t>(ordinal - 1);
+                }
             }
         }
         std::string identity;
         if (target == PreparedSelectState::noTarget) {
             identity = state->identity(order.expr.get());
-            for (size_t i = 0; i < identities.size(); ++i) if (identities[i] == identity) { target = i; break; }
+            if (!distinct)
+                for (size_t i = 0; i < identities.size(); ++i) if (identities[i] == identity) { target = i; break; }
         }
         if (select->distinct && target == PreparedSelectState::noTarget)
             throw DbError("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list");
@@ -8853,6 +8892,15 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         keyIdentities.push_back(std::move(identity));
         state->keys.push_back({order.expr.get(), target, priorKey, order.asc, order.nullsFirst,order.enumComparison,order.patternOrder});
     }
+    state->sqlOrderKeys = state->keys.size();
+    if (distinct && !select->existsTargetPrunable) {
+        state->distinctOnKeys = distinct->prefix + distinct->extra.size();
+        for (const auto& key : distinct->extra) {
+            const auto target = key.output ? state->targetOwners.at(*key.output) : PreparedSelectState::noTarget;
+            state->keys.push_back({key.expression, target, PreparedSelectState::noTarget,
+                                  true, false, key.enumOrder, SelectStmt::PatternOrder::None});
+        }
+    }
     prepareGroupingRoles(*state);
     if (auto* inherited = dynamic_cast<InheritedTableScanOp*>(source.get()))
         inherited->prepareDemand(*state);
@@ -8864,7 +8912,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     const bool primaryKeyOrder = ordinarySort && ordersByIntegerPrimaryKey(*state);
     for (size_t i = 0; i < state->targets.size(); ++i) {
         auto* target = state->targets[i];
-        bool beforeSort = !state->containsVolatile(target);
+        bool beforeSort = !state->distinctOnKeys && !state->containsVolatile(target);
         if (beforeSort && ordinarySort && state->targetOwners[i] == i &&
             std::none_of(state->keys.begin(), state->keys.end(), [&](const auto& key) { return key.target == i; }))
             beforeSort = !primaryKeyOrder && !(select->limit && costlyArrayTextProjection(target, *state));
@@ -8872,7 +8920,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     }
     state->prepareWindowInputs();
     state->prepareExecution();
-    const bool orderedWindow=prepareWindowOutputOrder(*state);
+    const bool orderedWindow=!state->distinctOnKeys && prepareWindowOutputOrder(*state);
     prepareWindowResultSharing(*state,!state->keys.empty() && !orderedWindow);
     if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
         state->projectedPhysicalColumns = projectedPrimaryKeyReadColumns(*state);
@@ -8957,6 +9005,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     auto* tiesSort=select->withTies?dynamic_cast<PreparedSortOp*>(root.get()):nullptr;
     root = std::make_unique<PreparedProjectOp>(std::move(root), state);
     if (select->distinct && !select->existsTargetPrunable) root = std::make_unique<PreparedDistinctOp>(std::move(root));
+    if (selectBodyOnly && distinct) return root;
     if (select->offset && *select->offset) root = std::make_unique<OffsetOp>(std::move(root), *select->offset);
     if(select->signedFetchCount && *select->signedFetchCount<0)
         root=std::make_unique<PreparedNegativeFetchOp>(std::move(root));

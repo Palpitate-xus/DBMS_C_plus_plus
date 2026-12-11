@@ -7323,6 +7323,7 @@ static bool hasCurrentQueryWindows(const dbms::SelectStmt* select) {
     vector<const dbms::FunctionCallExpr*> calls;
     for (const auto& target : select->selectList) collectProjectionWindows(target.expr.get(), calls);
     for (const auto& order : select->orderBy) collectProjectionWindows(order.expr.get(), calls);
+    for (const auto& key : select->distinctOn) collectProjectionWindows(key.get(), calls);
     return !calls.empty();
 }
 
@@ -7358,6 +7359,7 @@ static void validateWindowQueryPlacements(const dbms::Stmt* root) {
         for (const auto& cte : select->ctes) statement(cte.query.get());
         for (const auto& target : select->selectList) expression(target.expr.get());
         for (const auto& order : select->orderBy) expression(order.expr.get());
+        for (const auto& key : select->distinctOn) expression(key.get());
         expression(select->whereClause.get()); expression(select->having.get()); source(select->fromClause.get());
         statement(select->setOpLhs.get()); statement(select->setOpRhs.get());
     };
@@ -23993,7 +23995,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
     }
     const bool explicitSort = any_of(select->orderBy.begin(), select->orderBy.end(),
         [](const auto& key) { return !key.usingOp.empty(); });
-    bool required=explicitSort || select->withTies || explicitSignedFetch || (select->signedFetchCount && *select->signedFetchCount<0) ||
+    bool required=explicitSort || !select->distinctOn.empty() || select->withTies || explicitSignedFetch || (select->signedFetchCount && *select->signedFetchCount<0) ||
         requiresPreparedValue(select->whereClause.get());
     if (!required && dbms::primaryKeyExtremaTargets(*select)) {
         const auto table = resolveTableName(session, select->fromClause->tableName, true);
@@ -24018,6 +24020,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
         if(source->type==dbms::FromItem::Type::Subquery) {
             const auto* child=dynamic_cast<const dbms::SelectStmt*>(source->subquery.get());
             if(!child)return false;
+            if(!child->distinctOn.empty())return true;
             for(const auto& row:child->valuesRows)for(const auto& cell:row)
                 if(requiresPreparedValue(cell.get()))return true;
             for(const auto& target:child->selectList)if(requiresPreparedValue(target.expr.get()))return true;
