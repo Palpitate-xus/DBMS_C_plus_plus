@@ -7256,6 +7256,92 @@ static bool ordinaryBtreeSortSuffix(const PreparedQuery& query, const SelectStmt
     return true;
 }
 
+static bool isCursorColumn(const Expr* value, const QueryColumnBinding& key) {
+    const auto* column = dynamic_cast<const ColumnRefExpr*>(value);
+    if (!column || column->preparedSubquery || column->generatedRead || column->generatedBaseDeclaration ||
+        !column->binding) return false;
+    const auto& binding = *column->binding;
+    return !binding.scopeDepth && !binding.mergedUsing && binding.sourceOrdinal == key.sourceOrdinal &&
+        binding.columnOrdinal == key.columnOrdinal && binding.typeOid == key.typeOid;
+}
+
+static std::optional<int64_t> btreeRowCursorKey(StorageEngine& engine, const std::string& database,
+        const SelectStmt& select, const QueryColumnBinding& leading, const TableSchema& schema,
+        const PreparedQuery& query, const BinaryOpExpr& comparison) {
+    const auto* keys = dynamic_cast<const RowExpr*>(comparison.left.get());
+    const auto* values = dynamic_cast<const RowExpr*>(comparison.right.get());
+    if (!keys || !values || !keys->constructor || !values->constructor || keys->preparedSubquery ||
+        values->preparedSubquery || keys->elements.size() < 2 || keys->elements.size() != values->elements.size() ||
+        keys->elements.size() > select.orderBy.size() || comparison.rowComparisons.size() != 1 ||
+        comparison.rowComparisons.front().size() != keys->elements.size() || comparison.predicateCollation)
+        return {};
+    const bool reversed = !isCursorColumn(keys->elements.front().get(), leading);
+    if (reversed) std::swap(keys, values);
+    const bool wantLess = select.orderBy.front().asc == reversed;
+    if (wantLess ? comparison.op != "<" && comparison.op != "<=" : comparison.op != ">" && comparison.op != ">=")
+        return {};
+
+    std::optional<int64_t> cursor;
+    for (size_t i = 0; i < keys->elements.size(); ++i) {
+        const auto order = i == 0 ? std::optional<QueryColumnBinding>(leading)
+                                 : preparedOrderColumn(query, select, select.orderBy[i]);
+        if (!order || order->columnOrdinal >= schema.len() || !isCursorColumn(keys->elements[i].get(), *order)) return {};
+        const auto& column = schema.cols[order->columnOrdinal];
+        const auto& binding = comparison.rowComparisons.front()[i];
+        const auto& keyType = reversed ? binding.rightType : binding.leftType;
+        const auto& valueType = reversed ? binding.leftType : binding.rightType;
+        if (!binding.strict || binding.enumTypeOid || !binding.collation.empty() || binding.collationUsesSystemLocale ||
+            mapBuiltinTypeNameToOid(keyType) != order->typeOid ||
+            binding.identity != "builtin-comparison:" + comparison.op + "(" + binding.leftType + "," + binding.rightType + ")")
+            return {};
+        // All other terms must be pure, valid inputs under the bound
+        // comparison. The original row predicate still evaluates every
+        // column of a candidate, including NULLs in the stored suffix.
+        if (i && isSignedIntegerOrderType(keyType) && isSignedIntegerOrderType(valueType) && !column.isUnsigned) {
+            const auto endpoint = integerPageEndpoint(values->elements[i].get(), &query);
+            if (!endpoint || endpoint->type != valueType) return {};
+        } else if (keyType == valueType) {
+            const auto value = storedBtreeCursorKey(engine, database, column, values->elements[i].get(), query);
+            if (!value) return {};
+            if (i == 0) cursor = value;
+        } else return {};
+    }
+    return cursor;
+}
+
+static bool collectBtreeRowCursor(StorageEngine& engine, const std::string& database,
+        const SelectStmt& select, const QueryColumnBinding& leading, const TableSchema& schema,
+        const PreparedQuery& query, const Expr* expression, StoredBtreeRange& range,
+        std::optional<int64_t>& cursor) {
+    if (!expression || expression->preparedSubquery) return false;
+    if (const auto* test = dynamic_cast<const UnaryOpExpr*>(expression); test && test->op == "IS NOT NULL")
+        return isCursorColumn(test->operand.get(), leading);
+    if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression)) {
+        if (binary->op == "AND" && !binary->comparison)
+            return collectBtreeRowCursor(engine, database, select, leading, schema, query, binary->left.get(), range, cursor) &&
+                   collectBtreeRowCursor(engine, database, select, leading, schema, query, binary->right.get(), range, cursor);
+        if (binary->rowComparison) {
+            if (cursor) return false;
+            cursor = btreeRowCursorKey(engine, database, select, leading, schema, query, *binary);
+            if (!cursor) return false;
+            if (select.orderBy.front().asc) range.lower = std::max(range.lower, *cursor);
+            else range.upper = std::min(range.upper, *cursor);
+            return true;
+        }
+    }
+    const auto scalar = storedBtreeRange(engine, database, schema, expression, leading.sourceOrdinal, true, &query);
+    if (!scalar || scalar->key != range.key || scalar->column != range.column) return false;
+    range.lower = std::max(range.lower, scalar->lower);
+    range.upper = std::min(range.upper, scalar->upper);
+    return true;
+}
+
+static bool hasBtreeRowCursor(const Expr* expression) {
+    const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression);
+    return binary && (binary->rowComparison || (binary->op == "AND" &&
+        (hasBtreeRowCursor(binary->left.get()) || hasBtreeRowCursor(binary->right.get()))));
+}
+
 static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
         const std::string& database, const SelectStmt& select,
         const QueryColumnBinding& key, const TableSchema& schema, const PreparedQuery& query) {
@@ -7276,6 +7362,18 @@ static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
     BtreePageSpec page{StoredBtreeRange::fullDomain(column.dataName, *kind),
         {*count, !order.asc, order.nullsFirst, false, select.withTies || partialOrder}, partialOrder};
     if (select.whereClause) {
+        if (partialOrder && hasBtreeRowCursor(select.whereClause.get())) {
+            auto range = page.range;
+            std::optional<int64_t> leading;
+            if (collectBtreeRowCursor(engine, database, select, key, schema, query,
+                    select.whereClause.get(), range, leading) && leading) {
+                if (range.lower <= *leading && range.upper >= *leading)
+                    page.order.cursorLeading = leading;
+                page.range = std::move(range);
+                page.order.excludesNulls = true;
+                return page;
+            }
+        }
         const auto* test = dynamic_cast<const UnaryOpExpr*>(select.whereClause.get());
         const auto* reference = test && test->op == "IS NOT NULL" && !test->preparedSubquery
             ? dynamic_cast<const ColumnRefExpr*>(test->operand.get()) : nullptr;
@@ -7439,6 +7537,7 @@ public:
             attributes.emplace("heapRowsFetched", std::to_string(prefixRows_));
             attributes.emplace("indexNodesVisited", std::to_string(prefixNodes_));
             if (partialOrder_) attributes.emplace("orderedPrefixKeys", "1");
+            if (order_->cursorLeading) attributes.emplace("indexCursor", "true");
         }
         return attributes;
     }

@@ -4160,6 +4160,20 @@ ORDER BY ARRAY[ROW(weight, id)];
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
 
+<a id="seek-page-after-cursor"></a>
+### 用上一页最后一条继续查
+
+按时间和编号倒序显示日志时，记下上一页最后一条的时间和编号。下一页用两个值一起比较，不必告诉数据库已经翻过多少行。
+
+```sql
+SELECT id, occurred_at FROM event_pages
+WHERE (occurred_at, id) < ('2024-03-10 09:00:00.000003+00:00', 4)
+ORDER BY occurred_at DESC, id DESC
+LIMIT 2;
+```
+
+用下一节的样例数据，编号 `4` 后面会返回 `3, 2`。编号 `3` 和 `4` 的时间一样，所以只比较时间会漏掉 `3`。正序翻页时用 `>` 并将两列改成正序。用唯一编号作为第二个排序条件，能让同一时刻的记录也有确定的先后。[验证范围](test-report.md#row-cursor-page-20261211)
+
 <a id="page-events-with-ties"></a>
 ### 时间相同的日志，按编号分出先后
 

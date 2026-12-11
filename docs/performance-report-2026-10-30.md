@@ -4,6 +4,29 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="row-cursor-page-cost-20261211"></a>
+## 2026-12-11 · 从给定时间和编号取下一页的耗时
+
+SQLite 的分页示例直接用一对值定位下一页。PostgreSQL 的行比较按字段先后决定结果，也可以用多列 B 树限制扫描范围。DuckDB 的 ART 索引主要针对高度选择性的查找，并不负责排序。本轮不需要新建双列索引，先探查首列同值组的大小，再读取包含这一组的有界范围，最后仍按原 SQL 判断哪些行应保留。[SQLite 行值翻页](https://www.sqlite.org/rowvalue.html#scrolling_window_queries) · [PostgreSQL 行比较](https://www.postgresql.org/docs/18/functions-comparisons.html#ROW-WISE-COMPARISON) · [PostgreSQL 多列索引](https://www.postgresql.org/docs/18/indexes-multicolumn.html) · [DuckDB 索引指南](https://duckdb.org/docs/current/guides/performance/indexing)
+
+沿用 768 行的时间表。编号 `id` 每三条共享一个时刻 `2025-01-01 00:00:00 UTC + floor(id/3)` 微秒，以 `id=(53*j)%768` 打乱输入，每 96 行一批，建好时间单列索引后再计时。会话时区是 UTC，`work_mem` 为 16 MB。两版由 GCC 13.3、C++17 和 `-O0` 构建，客户端和服务固定在同一 CPU。各查询预热两次，交替测七次，每次核对结果、类型和命令标签。第一条与最后一条返回同样的三个编号。
+
+```sql
+SELECT id FROM temporal_page_cost WHERE (t,id) < ('2025-01-01 00:00:00.000004+00:00',12)
+ORDER BY t DESC,id DESC LIMIT 3;
+SELECT id FROM temporal_page_cost WHERE (t,id) < ('2025-01-01 00:00:00.000128+00:00',386)
+ORDER BY t DESC,id DESC LIMIT 3;
+SELECT id FROM temporal_page_cost ORDER BY t DESC,id DESC LIMIT 3 OFFSET 756;
+```
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 | 旧版 → 新版读取的表行 |
+| --- | ---: | ---: | ---: |
+| 从接近表尾的时间和编号继续取三条 | 508.47 ms | 31.83 ms | 768 → 7 |
+| 从时间相同的一组中间继续取三条 | 527.07 ms | 31.23 ms | 768 → 7 |
+| 跳过 756 条再取三条 | 96.03 ms | 118.63 ms | 768 → 768 |
+
+两个用时间和编号定位的查询，分别少用约 94% 的时间。新版每项读取 4 个索引节点并回表读取 7 行。深 `OFFSET` 对照仍走同一个扫描和排序计划，中位耗时在这组样本里上升，不能把定位起点的收益算成 `OFFSET` 的改进。
+
 <a id="ordered-prefix-page-cost-20261211"></a>
 ## 2026-12-11 · 同一时刻也按编号分页的耗时
 

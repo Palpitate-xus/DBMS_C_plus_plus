@@ -48,6 +48,10 @@ inline std::optional<StoredBtreeRange::Key> storedBtreePageKey(Oid oid) {
 bool completeStoredBtreeIndex(StorageEngine& engine, const std::string& database,
     const TableSchema& schema, const Column& column, StoredBtreeRange::Key key);
 
+// Decode an immutable input using the physical order of this ordinary column.
+std::optional<int64_t> storedBtreeCursorKey(StorageEngine& engine, const std::string& database,
+    const Column& column, const Expr* input, const PreparedQuery& query);
+
 std::optional<StoredBtreeRange> storedBtreeRange(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const Expr* predicate,
     size_t sourceOrdinal, bool includeFullDomain = false, const PreparedQuery* query = nullptr);
@@ -68,6 +72,8 @@ struct StoredBtreeOrder {
     bool nullsFirst;
     bool excludesNulls;
     bool withTies;
+    // Every row with this leading key still needs the suffix predicate.
+    std::optional<int64_t> cursorLeading = std::nullopt;
 };
 
 struct StoredBtreePage {

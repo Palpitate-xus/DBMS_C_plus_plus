@@ -37911,6 +37911,21 @@ static std::optional<int64_t> constantStoredTemporalOrder(StorageEngine& engine,
     }
 }
 
+std::optional<int64_t> storedBtreeCursorKey(StorageEngine& engine, const std::string& database,
+        const Column& column, const Expr* input, const PreparedQuery& query) {
+    if (ordinaryOidColumn(column)) return constantStoredOidOrder(engine, database, input, &query);
+    if (storedTemporalRangeType(column)) return constantStoredTemporalOrder(engine, database, column, input, &query);
+    if (!ordinaryZonedClockColumn(column)) return std::nullopt;
+    if (const auto* parameter = dynamic_cast<const ParameterExpr*>(input)) {
+        if (parameter->preparedSubquery || parameter->origin != ParameterOrigin::StatementInput ||
+            parameter->declaredType != "timetz" || parameter->slot >= query.parameters.size()) return {};
+        const auto& value = query.parameters[parameter->slot];
+        return !value.isNull && value.typeName == "timetz" ? storedZonedClockOrder(value.value) : std::nullopt;
+    }
+    const auto value = constantStoredZonedClockInput(engine, database, input);
+    return value ? storedZonedClockOrder(*value) : std::nullopt;
+}
+
 static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& database,
         const TableSchema& schema, const Expr* predicate, std::optional<size_t> sourceOrdinal,
         StoredBtreeRange& range, const PreparedQuery* query = nullptr) {
@@ -38115,8 +38130,29 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
     std::vector<BPTree::LeafEntry> entries;
     constexpr size_t maxNodes = 64;
     checkForQueryInterrupt();
-    const auto status = index->readOrderedKeyPrefix(lower, upper, order.count, maxNodes,
+    size_t required = order.count;
+    size_t cursorNodes = 0;
+    if (const auto cursor = order.cursorLeading) {
+        // Count the entire cursor group without fetching heap rows. None of
+        // this group may pass the suffix predicate, so it cannot spend the
+        // ordinary page demand. The same snapshot fence covers both probes.
+        if (!order.excludesNulls || *cursor != (order.descending ? range.upper : range.lower)) return {};
+        auto equal = range;
+        equal.lower = equal.upper = *cursor;
+        const auto [lo, hi] = storedBtreeDiskBounds(equal);
+        std::vector<BPTree::LeafEntry> peers;
+        const auto budget = candidateLimit - required;
+        const auto probe = index->readOrderedKeyPrefix(lo, hi, budget + 1, maxNodes,
+            order.descending, peers, cursorNodes);
+        if (probe == BPTree::LeafEntriesResult::Error)
+            throw DbError("XX001", "could not read B-tree index for relation \"" + schema.tablename + "\"");
+        if (probe != BPTree::LeafEntriesResult::Complete || peers.size() > budget || cursorNodes >= maxNodes ||
+            engine.indexReadSnapshotFence(database) != fence) return {};
+        required += peers.size();
+    }
+    const auto status = index->readOrderedKeyPrefix(lower, upper, required, maxNodes - cursorNodes,
         order.descending, entries, result.indexNodes, order.withTies ? candidateLimit : 0);
+    result.indexNodes += cursorNodes;
     if (status == BPTree::LeafEntriesResult::Error)
         throw DbError("XX001", "could not read B-tree index for relation \"" + schema.tablename + "\"");
     // A short page or a WITH TIES probe could need omitted NULL entries
