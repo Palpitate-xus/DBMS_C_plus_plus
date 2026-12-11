@@ -37485,33 +37485,104 @@ bool completeStoredZonedClockIndex(StorageEngine& engine, const std::string& dat
         completeStoredRangeIndex(engine, database, schema, key);
 }
 
-std::optional<std::vector<HeapScanRow>> readStoredRecordArrayPoint(
+std::optional<BoundStoredRecordArrayLookup> bindStoredRecordArrayLookup(
+        const TableSchema& schema, const Expr* predicate, size_t sourceOrdinal) {
+    constexpr size_t maxInputs = 16;
+    BoundStoredRecordArrayLookup lookup{};
+    const auto add = [&](const ColumnRefExpr* ref, const Expr* input) {
+        if (!ref || ref->generatedRead || ref->generatedBaseDeclaration || !ref->binding ||
+            ref->binding->scopeDepth || ref->binding->mergedUsing || ref->binding->sourceOrdinal != sourceOrdinal ||
+            lookup.inputs.size() >= maxInputs) return false;
+        const auto ordinal = ref->binding->columnOrdinal;
+        const auto& declaration = ref->binding->typeMetadata;
+        if (!detail::storedRecordArrayElementDeclaration(schema, ordinal, declaration)) return false;
+        const auto* cast = dynamic_cast<const NamedRecordInputCast*>(input);
+        const auto* literal = cast ? dynamic_cast<const LiteralExpr*>(cast->operand.get()) : nullptr;
+        if (!literal || literal->preparedSubquery || cast->preparedSubquery || !cast->arrayDeclaration ||
+            cast->arrayDeclaration->actualOid != declaration->actualOid || !literal->typeName.empty() ||
+            literal->value.empty() || (literal->value.front() != '\'' && SQLParser::toLower(literal->value) != "null"))
+            return false;
+        if (lookup.inputs.empty()) {
+            lookup.ordinal = ordinal;
+            lookup.column = schema.cols[ordinal].dataName;
+            lookup.declaration = declaration;
+        } else if (lookup.ordinal != ordinal || lookup.declaration->actualOid != declaration->actualOid) {
+            return false;
+        }
+        lookup.inputs.push_back(cast);
+        return true;
+    };
+    const auto collect = [&](const auto& self, const Expr* expression) -> bool {
+        const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression);
+        if (!binary || binary->preparedSubquery || binary->rowComparison || binary->predicateCollation) return false;
+        if (binary->op == "OR")
+            return self(self, binary->left.get()) && self(self, binary->right.get());
+        if (!binary->comparison || !binary->comparison->strict ||
+            !isNamedRecordArrayComparison(*binary->comparison)) return false;
+        const auto* left = dynamic_cast<const ColumnRefExpr*>(binary->left.get());
+        if (binary->op == "=") return left ? add(left, binary->right.get())
+            : add(dynamic_cast<const ColumnRefExpr*>(binary->right.get()), binary->left.get());
+        const auto* list = binary->op == "IN" ? dynamic_cast<const RowExpr*>(binary->right.get()) : nullptr;
+        return list && !list->constructor && !list->elements.empty() &&
+            std::all_of(list->elements.begin(), list->elements.end(), [&](const auto& member) {
+                return add(left, member.get());
+            });
+    };
+    if (!collect(collect, predicate)) return {};
+    return lookup;
+}
+
+std::optional<std::vector<HeapScanRow>> readStoredRecordArrayLookup(
     StorageEngine& engine, const std::string& database, const TableSchema& schema,
-    const StoredRecordArrayPoint& point, size_t byteBudget) {
-    if (point.ordinal >= schema.len() || schema.cols[point.ordinal].dataName != point.column ||
-        schema.cols[point.ordinal].generatedKind || schema.isUnlogged ||
+    const BoundStoredRecordArrayLookup& lookup, size_t byteBudget) {
+    if (lookup.ordinal >= schema.len() || schema.cols[lookup.ordinal].dataName != lookup.column ||
+        schema.cols[lookup.ordinal].generatedKind || schema.isUnlogged ||
         engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE ||
         engine.rlsAppliesTo(database, schema.tablename) ||
         !engine.getInheritedChildren(database, schema.tablename).empty() ||
-        primary_key_index::singleKeyColumn(schema) == point.ordinal ||
-        !completeStoredRangeIndex(engine, database, schema, schema.cols[point.ordinal])) return {};
+        primary_key_index::singleKeyColumn(schema) == lookup.ordinal ||
+        !completeStoredRangeIndex(engine, database, schema, schema.cols[lookup.ordinal])) return {};
     const auto fence = engine.indexReadSnapshotFence(database);
     if (!fence) return {};
     const auto* view = engine.getCurrentReadView();
     if (!view || !view->commitLog) return {};
-    const auto* index = engine.getSecondaryIndex(database, schema.tablename, point.column);
+    const auto* index = engine.getSecondaryIndex(database, schema.tablename, lookup.column);
     if (!index || !index->usesRecordArrayCandidates()) return {};
-    const std::vector<size_t> columns{point.ordinal};
+    const std::vector<size_t> columns{lookup.ordinal};
     const StoredUniqueKeyComparison comparison(engine, database, schema, columns);
     const auto declaration = comparison.declaration(0);
-    if (!declaration || declaration->actualOid != point.declaration->actualOid) return {};
+    if (!declaration || declaration->actualOid != lookup.declaration->actualOid) return {};
     const auto spec = comparison.singleIndexSpec();
     if (spec.empty()) return {};
 
-    constexpr size_t maxRows = 16, maxPages = 12;
+    // Use only pure bound casts. If speculative evaluation fails, the
+    // normal filter owns both the error and the expression's demand.
+    std::vector<std::string> values;
+    values.reserve(lookup.inputs.size());
+    ExprEvaluator evaluator;
+    evaluator.setCurrentDB(database);
+    try {
+        for (const auto* input : lookup.inputs) {
+            checkForQueryInterrupt();
+            auto value = evaluator.eval(input, RowContext{});
+            if (value.isNull) continue;
+            if (!value.compound || !value.compound->type || value.compound->type->actualOid != declaration->actualOid)
+                return {};
+            if (value.value.capacity() > byteBudget) return {};
+            byteBudget -= value.value.capacity();
+            values.push_back(std::move(value.value));
+        }
+    } catch (const DbError& error) {
+        if (error.sqlState().compare(0, 2, "22") != 0 && error.sqlState() != "54000" && error.sqlState() != "0A000")
+            throw;
+        return {};
+    }
+    std::vector<std::reference_wrapper<const std::string>> keys(values.begin(), values.end());
+    constexpr size_t maxRows = 16;
+    const size_t maxPages = keys.size() <= 1 ? 12 : 64;
     std::vector<BPTree::LeafEntry> candidates;
     checkForQueryInterrupt();
-    if (index->readRecordArrayCandidates(point.value, spec, maxRows, maxPages, candidates) !=
+    if (index->readRecordArrayCandidates(keys, spec, maxRows, maxPages, candidates) !=
             BPTree::LeafEntriesResult::Complete) return {};
     std::vector<HeapScanRow> rows;
     rows.reserve(candidates.size());
@@ -37533,12 +37604,12 @@ std::optional<std::vector<HeapScanRow>> readStoredRecordArrayPoint(
                         row.nulls.resize(schema.len());
                         for (size_t i = 0; i < schema.len(); ++i)
                             row.nulls[i] = dbms::isNull(g_scanHeapTuple, static_cast<int>(i));
-                    }) || row.nulls[point.ordinal]) return {};
+                    }) || row.nulls[lookup.ordinal]) return {};
             const auto size = row.data.capacity() + row.nulls.capacity() / 8;
             if (size > byteBudget) return {};
             byteBudget -= size;
             detail::ScopedStoredRowNullBitmap nulls(schema, row.nulls);
-            const auto text = detail::readStoredProjectionText(engine, database, schema, point.ordinal, row.data);
+            const auto text = detail::readStoredProjectionText(engine, database, schema, lookup.ordinal, row.data);
             const auto stored = record_array_index_key::encode(spec, text)
                 .value_or(record_array_index_key::undecodable());
             // In particular a stale RID must not turn a nonempty bucket
@@ -45308,6 +45379,11 @@ bool visitLockedRecordPredicate(const Expr* expression, const Visit& column) {
             unary->op == "+" || unary->op == "-") && walk(unary->operand);
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression)) {
         const auto& op = binary->op;
+        if (op == "IN" || op == "NOT IN") {
+            const auto* list = dynamic_cast<const RowExpr*>(binary->right.get());
+            return list && !list->constructor && !binary->rowComparison && walk(binary->left) &&
+                std::all_of(list->elements.begin(), list->elements.end(), walk);
+        }
         return (op == "=" || op == "!=" || op == "<>" || op == "<" || op == ">" || op == "<=" ||
             op == ">=" || op == "AND" || op == "OR" || op == "::" || op == "IS DISTINCT FROM" ||
             op == "IS NOT DISTINCT FROM") && !binary->rowComparison && walk(binary->left) && walk(binary->right);
@@ -45376,23 +45452,8 @@ public:
     }
 
     std::optional<std::vector<HeapScanRow>> probe(size_t budget) const {
-        const auto* equality = dynamic_cast<const BinaryOpExpr*>(expr_);
-        if (!equality || equality->op != "=" || !equality->comparison ||
-            !isNamedRecordArrayComparison(*equality->comparison)) return {};
-        const auto* column = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
-        const auto* input = equality->right.get();
-        if (!column) {
-            column = dynamic_cast<const ColumnRefExpr*>(input);
-            input = equality->left.get();
-        }
-        const auto* cast = dynamic_cast<const NamedRecordInputCast*>(input);
-        if (!column || !column->binding || column->binding->sourceOrdinal != source_ ||
-            !cast || !cast->convertedLiteral || cast->convertedLiteral->isNull) return {};
-        const auto ordinal = column->binding->columnOrdinal;
-        const auto& type = column->binding->typeMetadata;
-        if (!detail::storedRecordArrayElementDeclaration(table_, ordinal, type)) return {};
-        return readStoredRecordArrayPoint(engine_, database_, table_,
-            {ordinal, table_.cols[ordinal].dataName, type, cast->convertedLiteral->value}, budget);
+        const auto lookup = bindStoredRecordArrayLookup(table_, expr_, source_);
+        return lookup ? readStoredRecordArrayLookup(engine_, database_, table_, *lookup, budget) : std::nullopt;
     }
 
 private:

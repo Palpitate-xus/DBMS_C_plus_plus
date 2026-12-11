@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 清单成员条件可按实际值比较和合并查找
+
+普通表中的受测命名记录数组可使用列表形式的 `IN`、`NOT IN`。同一列少量常量的正向条件合并查找，并在稳定视图下复核实际行。快照不稳定、不同列、物理位置有误或超过读取上限都会使用表扫描。`QRY-06`、`IDX-15`、`TYPE-16`、`TYPE-17` 保持部分实现。[验证](test-report.md#record-array-list-20261211) · [耗时](performance-report-2026-10-30.md#record-array-list-cost-20261211)
+
 ## 2026-12-11 · 普通表锁定清单时重新判断更新后的行
 
 锁定读取保留单表表达式中的清单字段类型。初次找候选和等锁后核对使用同一条件。受测 `NOWAIT`、`SKIP LOCKED`、可重复读和等待后的可见性已经对照。`TXN-02`、`TXN-06`、`QRY-06`、`TYPE-16`、`TYPE-17` 保持部分实现。未审完所有锁模式、查询来源、隔离与恢复组合。[验证](test-report.md#record-array-lock-20261211) · [耗时](performance-report-2026-10-30.md#record-array-lock-cost-20261211)

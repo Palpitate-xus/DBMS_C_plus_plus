@@ -101,6 +101,18 @@ int main() {
         assert(found(asArray(same), 1) == Result::LimitExceeded && rows.empty());
         assert(found(asArray(missing)) == Result::Complete && rows.size() == 1 && rows[0].value == 3);
         assert(found(asArray(invalid)) == Result::Error && rows.empty());
+        const auto a = asArray(one), b = asArray(other), duplicate = asArray(same), bad = asArray(invalid);
+        using Keys = std::vector<std::reference_wrapper<const std::string>>;
+        const Keys batch{a, b, duplicate, b};
+        assert(tree.readRecordArrayCandidates(batch, fields, 3, 3, rows) == Result::Complete);
+        positions.clear();
+        for (const auto& row : rows) positions.insert(row.value);
+        assert(rows.size() == 3 && positions == (std::set<int64_t>{1, 2, 3}));
+        assert(tree.readRecordArrayCandidates(batch, fields, 2, 3, rows) == Result::LimitExceeded && rows.empty());
+        assert(tree.readRecordArrayCandidates(batch, fields, 3, 2, rows) == Result::LimitExceeded && rows.empty());
+        assert(tree.readRecordArrayCandidates(Keys{a, bad}, fields, 3, 3, rows) == Result::Error && rows.empty());
+        assert(tree.readRecordArrayCandidates(Keys{}, fields, 0, 0, rows) == Result::Complete && rows.empty());
+        checks += 6;
         assert(tree.readRecordArrayCandidates(asArray(same), {1}, 16, 12, rows) == Result::Error);
         assert(tree.removeMulti(asArray(same), 1));
         assert(found(asArray(one)) == Result::Complete && rows.size() == 1 && rows[0].value == 3);

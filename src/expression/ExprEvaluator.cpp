@@ -4518,9 +4518,11 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
                 applyPredicateCollation(e->predicateListCollations[candidateIndex], left, candidate);
             ++candidateIndex;
             if(unknownLiteral && isBitStringTypeName(candidate.typeName))left.typeName="unknown";
-            const ExprValue equal = isBitStringTypeName(left.typeName) || isBitStringTypeName(candidate.typeName)
-                ? comparePrepared(resolveComparison("=",left.typeName,candidate.typeName),left,candidate)
-                : applyComparison("=",left,candidate);
+            const ExprValue equal = e->comparison && isNamedRecordArrayComparison(*e->comparison)
+                ? comparePrepared(*e->comparison, left, candidate)
+                : (isBitStringTypeName(left.typeName) || isBitStringTypeName(candidate.typeName)
+                    ? comparePrepared(resolveComparison("=",left.typeName,candidate.typeName),left,candidate)
+                    : applyComparison("=",left,candidate));
             if (!equal.isNull && equal.asBool()) {
                 return ExprValue("boolean", op == "in" ? "t" : "f", false);
             }

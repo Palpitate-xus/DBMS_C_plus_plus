@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -87,6 +88,10 @@ public:
     };
     enum class LeafEntriesResult { Complete, LimitExceeded, Error };
     LeafEntriesResult readRecordArrayCandidates(const std::string& key,
+        const std::vector<uint8_t>& expectedFields, size_t maxRows, size_t maxNodes,
+        std::vector<LeafEntry>& entries) const;
+    LeafEntriesResult readRecordArrayCandidates(
+        const std::vector<std::reference_wrapper<const std::string>>& keys,
         const std::vector<uint8_t>& expectedFields, size_t maxRows, size_t maxNodes,
         std::vector<LeafEntry>& entries) const;
     enum class CompositeRangeRead { Entire, FirstAscending, FirstDescending };

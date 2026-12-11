@@ -23707,6 +23707,30 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
     dbms::ExprEvaluator routineMetadata;routineMetadata.setCurrentDB(session.currentDB);
     bool comparisonCandidate=false, namedRecordArrayComparisonRequired=false;
     dbms::DatumMetadataContextPtr recordCastMetadata;
+    optional<set<string>> namedArrayColumns;
+    const auto possibleNamedArrayList = [&](const dbms::BinaryOpExpr& binary) {
+        const auto* list=dynamic_cast<const dbms::RowExpr*>(binary.right.get());
+        if(!list || list->constructor || (binary.op!="IN" && binary.op!="NOT IN"))return false;
+        if(!namedArrayColumns) {
+            namedArrayColumns.emplace();
+            if(select->fromClause && select->fromClause->type==dbms::FromItem::Type::Table) {
+                const auto table=resolveTableName(session,select->fromClause->tableName,true);
+                if(g_engine.tableExists(session.currentDB,table)) {
+                    const auto schema=g_engine.getTableSchema(session.currentDB,table);
+                    for(const auto& column:schema.cols)
+                        if(column.isArray && column.isVariableLength && column.domainName.empty() &&
+                           column.enumValues.empty() && !dbms::TypeRegistry::instance().findType(column.dataType))
+                            namedArrayColumns->insert(column.dataName);
+                }
+            }
+        }
+        const auto namedColumn=[&](const dbms::Expr* expr) {
+            const auto* column=dynamic_cast<const dbms::ColumnRefExpr*>(expr);
+            return column && namedArrayColumns->count(column->column);
+        };
+        return namedColumn(binary.left.get()) || any_of(list->elements.begin(),list->elements.end(),
+            [&](const auto& value){return namedColumn(value.get());});
+    };
     const auto namedRecordInput=[&](const string& type) {
         if (type.empty() || type.front() != '"' || type.find("\".\"") == string::npos) return false;
         if (!recordCastMetadata) recordCastMetadata = g_engine.prepareDatumMetadataContext(session.currentDB);
@@ -23729,7 +23753,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
         if(const auto* binary=dynamic_cast<const dbms::BinaryOpExpr*>(value)) {
             if (binary->op == ".") return true; // requires the record declaration, even for a typed NULL
             static const set<string> operators={"=","<>","!=","<",">","<=",">=","IS DISTINCT FROM","IS NOT DISTINCT FROM"};
-            comparisonCandidate=comparisonCandidate || operators.count(binary->op);
+            comparisonCandidate=comparisonCandidate || operators.count(binary->op) || possibleNamedArrayList(*binary);
             if(binary->comparison && dbms::isNamedRecordArrayComparison(*binary->comparison)) {
                 namedRecordArrayComparisonRequired=true;
                 return true;

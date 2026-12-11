@@ -6444,43 +6444,12 @@ private:
     bool locked_ = false, fallbackOpened_ = false, usedIndex_ = false;
 };
 
-struct BoundRecordArrayPoint {
-    StoredRecordArrayPoint point;
-    const NamedRecordInputCast* input;
-};
-
-static std::optional<BoundRecordArrayPoint> storedRecordArrayPoint(const TableSchema& schema,
-        const Expr* predicate, size_t sourceOrdinal) {
-    const auto* equality = dynamic_cast<const BinaryOpExpr*>(predicate);
-    if (!equality || equality->op != "=" || equality->preparedSubquery || equality->rowComparison ||
-        equality->predicateCollation || !equality->comparison || !equality->comparison->strict ||
-        !isNamedRecordArrayComparison(*equality->comparison)) return {};
-    const auto* ref = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
-    const auto* input = equality->right.get();
-    if (!ref) {
-        ref = dynamic_cast<const ColumnRefExpr*>(input);
-        input = equality->left.get();
-    }
-    if (!ref || ref->generatedRead || ref->generatedBaseDeclaration || !ref->binding ||
-        ref->binding->scopeDepth || ref->binding->mergedUsing || ref->binding->sourceOrdinal != sourceOrdinal)
-        return {};
-    const auto ordinal = ref->binding->columnOrdinal;
-    const auto& declaration = ref->binding->typeMetadata;
-    if (!detail::storedRecordArrayElementDeclaration(schema, ordinal, declaration)) return {};
-    const auto* cast = dynamic_cast<const NamedRecordInputCast*>(input);
-    const auto* literal = cast ? dynamic_cast<const LiteralExpr*>(cast->operand.get()) : nullptr;
-    if (!literal || literal->preparedSubquery || cast->preparedSubquery || !cast->arrayDeclaration ||
-        cast->arrayDeclaration->actualOid != declaration->actualOid || !literal->typeName.empty() ||
-        literal->value.empty() || literal->value.front() != '\'') return {};
-    return BoundRecordArrayPoint{{ordinal, schema.cols[ordinal].dataName, declaration, {}}, cast};
-}
-
 class StoredRecordArrayPointScanOp final : public Operator {
 public:
     StoredRecordArrayPointScanOp(StorageEngine& engine, std::string database, const TableSchema& schema,
-                                 BoundRecordArrayPoint point, std::shared_ptr<const PreparedQuery> owner, OpPtr fallback)
+                                 BoundStoredRecordArrayLookup lookup, std::shared_ptr<const PreparedQuery> owner, OpPtr fallback)
         : engine_(engine), database_(std::move(database)), table_(schema.tablename),
-          relationId_(schema.physicalRelationId), point_(std::move(point)), owner_(std::move(owner)),
+          relationId_(schema.physicalRelationId), lookup_(std::move(lookup)), owner_(std::move(owner)),
           fallback_(std::move(fallback)) {}
     ~StoredRecordArrayPointScanOp() override { try { close(); } catch (...) {} }
 
@@ -6495,15 +6464,11 @@ public:
         schema_ = engine_.getTableSchema(database_, table_);
         if (schema_.physicalRelationId == relationId_) {
             engine_.noteQuerySnapshot();
-            if (auto key = inputValue()) {
-                auto point = point_.point;
-                point.value = std::move(*key);
-                if (auto rows = readStoredRecordArrayPoint(engine_, database_, schema_, point, sortWorkMemBytes())) {
-                    rows_ = std::move(*rows);
-                    fetched_ = rows_.size();
-                    usedIndex_ = true;
-                    return true;
-                }
+            if (auto rows = readStoredRecordArrayLookup(engine_, database_, schema_, lookup_, sortWorkMemBytes())) {
+                rows_ = std::move(*rows);
+                fetched_ = rows_.size();
+                usedIndex_ = true;
+                return true;
             }
         }
         unlock();
@@ -6552,7 +6517,7 @@ public:
     }
     std::string preparedPlanNodeName() const override { return "RecordArrayIndexLookup"; }
     std::map<std::string, std::string> preparedPlanAttributes() const override {
-        return {{"usedIndex", usedIndex_ ? "true" : "false"}, {"column", point_.point.column},
+        return {{"usedIndex", usedIndex_ ? "true" : "false"}, {"column", lookup_.column}, {"lookupInputs", std::to_string(lookup_.inputs.size())},
                 {"heapRowsFetched", std::to_string(usedIndex_ ? fetched_ : 0)}};
     }
     std::vector<Operator*> preparedPlanChildren() const override {
@@ -6566,21 +6531,6 @@ public:
         return static_cast<TableScanOp&>(*fallback_);
     }
 private:
-    std::optional<std::string> inputValue() const {
-        // Evaluate only when the source opens. Failed conversions still
-        // belong to the ordinary filter, which may never need the literal.
-        try {
-            ExprEvaluator evaluator;
-            evaluator.setCurrentDB(database_);
-            auto value = evaluator.eval(point_.input, RowContext{});
-            if (!value.isNull && value.compound && value.compound->type &&
-                value.compound->type->actualOid == point_.point.declaration->actualOid)
-                return std::move(value.value);
-        } catch (const DbError& error) {
-            if (error.sqlState().compare(0, 2, "22") != 0 && error.sqlState() != "54000") throw;
-        }
-        return {};
-    }
     void unlock() {
         if (!std::exchange(locked_, false)) return;
         auto& locks = engine_.getLockManager();
@@ -6590,8 +6540,8 @@ private:
     StorageEngine& engine_;
     std::string database_, table_;
     uint64_t relationId_;
-    BoundRecordArrayPoint point_;
-    std::shared_ptr<const PreparedQuery> owner_; // owns point_.input
+    BoundStoredRecordArrayLookup lookup_;
+    std::shared_ptr<const PreparedQuery> owner_; // owns lookup_.inputs
     OpPtr fallback_;
     TableSchema schema_;
     std::vector<HeapScanRow> rows_;
@@ -6879,7 +6829,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
                     std::none_of(schema.cols.begin(), schema.cols.end(), [](const Column& column) {
                         return column.generatedKind == 'v';
                     })) {
-                    if (auto point = storedRecordArrayPoint(schema, select->whereClause.get(), sourceRange.ordinal)) {
+                    if (auto point = bindStoredRecordArrayLookup(schema, select->whereClause.get(), sourceRange.ordinal)) {
                         return std::make_unique<StoredRecordArrayPointScanOp>(*engine, database, schema,
                                                                               std::move(*point), query, std::move(source));
                     }

@@ -89,7 +89,9 @@ def main():
         lookup("parts='{}'", [4], 1)
         lookup("parts='{NULL}'", [5], 1)
         lookup("parts='{{NULL}}'", [6], 1)
-        lookup('parts=NULL', [], None)
+        # A strict equality to NULL cannot match. The shared lookup can
+        # return an empty source without reading any heap rows.
+        lookup('parts=NULL', [], 0)
         lookup('parts IS NULL', [7, 8], None)
 
     try:

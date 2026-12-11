@@ -54,6 +54,7 @@ def main():
         different_spelling = '''INSERT INTO probe_items VALUES (3,'{"(1.00,hit)"}')'''
         lookup = '''SELECT k FROM probe_items WHERE parts='{"(1.00,hit)"}' '''
         no_match = '''SELECT k FROM probe_items WHERE parts='{"(7.0,new)"}' '''
+        batch_lookup = '''SELECT k FROM probe_items WHERE parts IN ('{"(1.00,hit)"}','{"(7.0,new)"}',NULL)'''
         one, both = [['2']], [['1'], ['2']]
         stop()
         [table] = home.rglob('probe_items.dt')
@@ -76,6 +77,7 @@ def main():
             sql(no_match, 'SELECT 0', rows=[])
             sql(lookup + 'FOR UPDATE', 'SELECT 1', rows=one)
             sql(no_match + 'FOR SHARE', 'SELECT 0', rows=[])
+            sql(batch_lookup, 'SELECT 1', rows=one)
             # A fresh key has no position in either bucket. A current,
             # quiescent probe must not scan an unrelated damaged record.
             sql("""INSERT INTO probe_items VALUES (3,'{"(7.0,new)"}')""", 'INSERT 0 1')
@@ -121,6 +123,7 @@ def main():
         sql(lookup, 'SELECT 1', rows=one)
         if typed:
             sql(lookup + 'FOR UPDATE', 'SELECT 1', rows=one)
+            sql(batch_lookup, 'SELECT 1', rows=one)
         sql('SELECT k FROM probe_items ORDER BY k', 'SELECT 2', rows=both)
         sql('REINDEX INDEX probe_unique', 'REINDEX')
         sql(hit, state='23505')

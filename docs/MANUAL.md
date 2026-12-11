@@ -4053,6 +4053,19 @@ COMMIT;
 
 在默认的 `READ COMMITTED` 隔离级别，等锁期间若有人修改了订单，数据库检查新版本。仍符合条件才返回，被删的行不返回。`NOWAIT` 遇到行锁冲突立即报错，`SKIP LOCKED` 跳过已锁定的行。这里覆盖普通单表上的清单值比较，不包括联接、清单子查询、分区清单或启用行级安全的表。直接与未显式转换类型的清单字面量比较时，可用新版的唯一索引定位候选行。[测试范围](test-report.md#record-array-lock-20261211)
 
+<a id="find-orders-by-record-array-list"></a>
+### 一次用多张清单找订单
+
+沿用上面的 `weighed_orders`。下面的查询返回订单 `1` 和 `4`。同一张清单在条件里出现几次，匹配的订单仍只返回一次。
+
+```sql
+SELECT id FROM weighed_orders
+WHERE items IN ('{"(1.00,纸箱)"}', '{"(2.000,布袋)"}', '{"(1.0,纸箱)"}')
+ORDER BY id;
+```
+
+如果没找到相等的值，但括号里有 `NULL`，`IN` 和 `NOT IN` 的结果都不是确定的真或假，在 `WHERE` 中不会选中该行。对于同一列上的少量清单常量，`IN` 和用 `OR` 连接的等值条件可以合用新版索引。条件引用别的列、旧快照可能看到旧版本或候选太多时，数据库会查表。这里不包括子查询形式的 `IN`，也不表示 `NOT IN` 能用这项索引加速。[测试范围](test-report.md#record-array-list-20261211)
+
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段
 

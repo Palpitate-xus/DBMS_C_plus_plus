@@ -1024,25 +1024,43 @@ static bool ordinaryBtreeKeyFormat(uint16_t format) {
 BPTree::LeafEntriesResult BPTree::readRecordArrayCandidates(const std::string& key,
         const std::vector<uint8_t>& expectedFields, size_t maxRows, size_t maxNodes,
         std::vector<LeafEntry>& entries) const {
+    return readRecordArrayCandidates(std::vector<std::reference_wrapper<const std::string>>{key},
+        expectedFields, maxRows, maxNodes, entries);
+}
+
+BPTree::LeafEntriesResult BPTree::readRecordArrayCandidates(
+        const std::vector<std::reference_wrapper<const std::string>>& keys,
+        const std::vector<uint8_t>& expectedFields, size_t maxRows, size_t maxNodes,
+        std::vector<LeafEntry>& entries) const {
     std::shared_lock<std::shared_mutex> treeLock(treeMutex_);
     entries.clear();
     if (!bp_ || !bp_->isOpen() || header_.reserved != bptree_format::kRecordArrayCandidateFormat ||
         expectedFields != recordArrayFields_) return LeafEntriesResult::Error;
-    const auto encoded = record_array_index_key::encode(recordArrayFields_, key);
-    if (!encoded) return LeafEntriesResult::Error; // may compare equal to an encoded value
-    size_t pages = 0;
+    if (keys.empty()) return LeafEntriesResult::Complete;
+    std::vector<std::string> buckets;
+    buckets.reserve(keys.size() + 1);
+    for (const auto& key : keys) {
+        auto encoded = record_array_index_key::encode(recordArrayFields_, key.get());
+        if (!encoded) return LeafEntriesResult::Error; // may compare equal to an encoded value
+        buckets.push_back(std::move(*encoded));
+    }
+    // The same typed key can be spelled differently, and several lookups
+    // share the one undecodable bucket. Seek each physical bucket once.
+    buckets.push_back(record_array_index_key::undecodable());
+    std::sort(buckets.begin(), buckets.end());
+    buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
     std::vector<int64_t> unused;
-    std::vector<LeafEntry> exact;
-    auto found = readFixedRangeLocked(*encoded, *encoded, maxRows, maxNodes, unused, nullptr,
-        CompositeRangeRead::Entire, &pages, &exact);
-    if (found != LeafEntriesResult::Complete) return found;
-    const auto unknown = record_array_index_key::undecodable();
-    std::vector<LeafEntry> fallback;
-    found = readFixedRangeLocked(unknown, unknown, maxRows - exact.size(), maxNodes - pages, unused,
-        nullptr, CompositeRangeRead::Entire, nullptr, &fallback);
-    if (found != LeafEntriesResult::Complete) return found;
-    exact.insert(exact.end(), fallback.begin(), fallback.end());
-    entries = std::move(exact);
+    std::vector<LeafEntry> collected, matches;
+    for (const auto& bucket : buckets) {
+        size_t pages = 0;
+        matches.clear();
+        const auto found = readFixedRangeLocked(bucket, bucket, maxRows - collected.size(), maxNodes,
+            unused, nullptr, CompositeRangeRead::Entire, &pages, &matches);
+        if (found != LeafEntriesResult::Complete) return found;
+        maxNodes -= pages;
+        collected.insert(collected.end(), matches.begin(), matches.end());
+    }
+    entries = std::move(collected);
     return LeafEntriesResult::Complete;
 }
 

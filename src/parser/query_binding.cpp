@@ -1882,6 +1882,51 @@ public:
             const auto operation=SQLParser::toLower(binary->op);
             if((operation=="in" || operation=="not in") && dynamic_cast<RowExpr*>(binary->right.get())) {
                 auto* list=static_cast<RowExpr*>(binary->right.get());
+                if (!list->constructor) {
+                    const auto arrayType = [&](const Expr* value, const std::string& type) -> DatumTypePtr {
+                        if (!common_type_detail::array(ExprHelper::canonicalResultTypeName(type))) return {};
+                        auto declaration = datumMetadata(type, value);
+                        return namedRecordArrayElement(declaration) ? declaration : DatumTypePtr{};
+                    };
+                    const auto leftArray = arrayType(binary->left.get(), left);
+                    auto target = leftArray;
+                    std::vector<DatumTypePtr> members;
+                    members.reserve(list->elements.size());
+                    for (size_t i = 0; i < list->elements.size(); ++i) {
+                        auto array = arrayType(list->elements[i].get(), list->fieldTypes[i]);
+                        if (!target && array) target = array;
+                        members.push_back(std::move(array));
+                    }
+                    // Keep the existing statement parameter admission path.
+                    // This list binding is for expressions with known types
+                    // and the ordinary SQL UNKNOWN literal conversion.
+                    const auto unresolvedParameter = [](const Expr* expr, const std::string& type) {
+                        return type == "unknown" && dynamic_cast<const ParameterExpr*>(expr);
+                    };
+                    bool hasUnresolved = unresolvedParameter(binary->left.get(), left);
+                    for (size_t i = 0; target && !hasUnresolved && i < members.size(); ++i)
+                        hasUnresolved = unresolvedParameter(list->elements[i].get(), list->fieldTypes[i]);
+                    if (target && !hasUnresolved) {
+                        const auto type = target->arrayElement->qualifiedScalarName + "[]";
+                        const auto coerce = [&](ExprPtr& value, const std::string& source, const DatumTypePtr& array) {
+                            if (array && array->actualOid == target->actualOid) return;
+                            const auto* literal = dynamic_cast<const LiteralExpr*>(value.get());
+                            if (source != "unknown" || !literal || !literal->typeName.empty() || literal->preparedSubquery)
+                                throw DbError("42883", "operator does not exist for record arrays with different operand types");
+                            bindNamedRecordText(value, nullptr, target, source, type, false, true);
+                        };
+                        coerce(binary->left, left, leftArray);
+                        for (size_t i = 0; i < members.size(); ++i)
+                            coerce(list->elements[i], list->fieldTypes[i], members[i]);
+                        QueryComparisonBinding comparison;
+                        comparison.identity = std::string(namedRecordArrayComparison) + std::to_string(target->actualOid);
+                        comparison.op = "=";
+                        comparison.leftType = comparison.rightType = type;
+                        comparison.strict = true;
+                        binary->comparison = std::move(comparison);
+                        return declaredType("boolean", binary);
+                    }
+                }
                 std::string listLeftType=leftBase;
                 std::string bitMemberType;
                 bool mixedKnownTypes=false;
