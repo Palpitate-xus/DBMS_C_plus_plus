@@ -28,7 +28,7 @@ def main():
                    tag=tag if tag or state else f"SELECT {len(rows)}", state=state, ready=ready)
         checks += 1
 
-    def plan(sql, fetched):
+    def plan(sql, fetched, emitted=None):
         nonlocal checks
         if not server:
             return
@@ -48,7 +48,7 @@ def main():
             assert not pages and scans, (sql, tree)
         else:
             assert len(pages) == 1 and not scans, (sql, tree)
-            assert pages[0]["orderedPrefixKeys"] == "1" and pages[0]["actualRows"] == fetched and \
+            assert pages[0]["orderedPrefixKeys"] == "1" and pages[0]["actualRows"] == (fetched if emitted is None else emitted) and \
                 pages[0]["heapRowsFetched"] == str(fetched), (sql, pages, fetched)
         checks += 1
 
@@ -79,7 +79,9 @@ def main():
             "ORDER BY t DESC,rank_key NULLS FIRST,id DESC LIMIT 2", [23, 21], 5)
         ids(base + " ORDER BY t DESC,id DESC LIMIT 2", [2, 1], None)
         ids(base + " ORDER BY t DESC NULLS LAST,id DESC LIMIT 2 OFFSET 9", [10, 2], None)
-        ids(base + " WHERE id < 32 ORDER BY t DESC NULLS LAST,id DESC LIMIT 1", [31], None)
+        filtered = base + " WHERE id < 32 ORDER BY t DESC NULLS LAST,id DESC LIMIT 1"
+        query(filtered, [("31",)], [("id", 23)])
+        plan(filtered, 5, emitted=3)
         ids(base + " ORDER BY t DESC NULLS LAST,id + 0 ASC LIMIT 1", [30], None)
         query(base + " ORDER BY t DESC NULLS LAST,1/(id-10) LIMIT 1", state="22012")
 

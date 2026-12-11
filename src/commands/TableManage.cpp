@@ -38107,7 +38107,7 @@ std::optional<std::vector<int64_t>> readStoredBtreeRange(StorageEngine& engine,
 
 std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const StoredBtreeRange& range,
-    const StoredBtreeOrder& order, size_t byteBudget) {
+    const StoredBtreeOrder& order, size_t byteBudget, const StoredBtreePageFilter& filter) {
     const auto* column = storedBtreeRangeColumn(schema, range.column);
     if (!column || engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE ||
         engine.rlsAppliesTo(database, schema.tablename) ||
@@ -38123,12 +38123,121 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
     if (!index) throw DbError("XX001", "could not open B-tree index for relation \"" + schema.tablename + "\"");
     StoredBtreePage result;
     if (range.lower > range.upper) return result;
+    const size_t entrySize = sizeof(BPTree::LeafEntry);
+    const size_t rowSize = sizeof(StoredBtreePage::Row);
     const size_t candidateLimit = std::min(StoredBtreeOrder::maxRows,
-        byteBudget / (sizeof(BPTree::LeafEntry) + sizeof(StoredBtreePage::Row)));
+        byteBudget / ((filter ? 2 : 1) * entrySize + rowSize));
     if (!order.count || order.count > candidateLimit) return {};
     const auto [lower, upper] = storedBtreeDiskBounds(range);
-    std::vector<BPTree::LeafEntry> entries;
     constexpr size_t maxNodes = 64;
+    using Result = BPTree::LeafEntriesResult;
+    struct RestoreBinding {
+        StorageEngine::NullRowBindingState previous = StorageEngine::captureNullRowBinding();
+        ~RestoreBinding() { StorageEngine::restoreNullRowBinding(std::move(previous)); }
+    } restore;
+    std::unordered_set<int64_t> seen;
+    const auto readCandidate = [&](const BPTree::LeafEntry& entry) -> std::optional<StoredBtreePage::Row> {
+        checkForQueryInterrupt();
+        if (entry.value <= 0 || !seen.insert(entry.value).second) return {};
+        StoredBtreePage::Row row{entry.value, {}, {}};
+        bool failed = false;
+        ++result.heapRowsFetched;
+        if (!engine.readIndexedRowByRid(database, schema.tablename, row.rid, row.data, schema, nullptr, &failed)) {
+            if (failed) throw DbError("XX001", "indexed heap fetch failed");
+            return {};
+        }
+        StorageEngine::bindNullRow(&engine, database, schema.tablename, row.rid, schema.len());
+        row.nulls.resize(schema.len());
+        for (size_t i = 0; i < schema.len(); ++i)
+            row.nulls[i] = detail::storedRowColumnIsNull(engine, database, schema.tablename, schema, row.rid, i);
+        if (row.nulls[ordinal]) return {};
+        const auto value = engine.extractColumnValue(row.data, schema, ordinal, database, true);
+        if (!range.matches(value)) return {};
+        const auto physical = BPTree::normalizeKeyForComparison(primary
+            ? schema.buildPKValue({{range.column, value}}) : schema.columnIndexKey(range.column, value));
+        // Never expose a prefix ordered by mismatched or stale keys.
+        if (!std::equal(entry.key.begin(), entry.key.end(), physical.begin(), physical.end())) return {};
+        return row;
+    };
+    size_t rowBytes = 0;
+    const auto keep = [&](StoredBtreePage::Row&& row, size_t indexBytes) {
+        bool toastOk = false;
+        row.data = engine.resolveToastValues(database, schema.tablename, row.data, schema, &toastOk);
+        if (!toastOk) throw DbError("XX001", "TOAST value read failed");
+        const size_t bytes = row.data.capacity() + (row.nulls.capacity() + 7) / 8;
+        if (bytes > byteBudget - rowBytes) return false;
+        rowBytes += bytes;
+        result.rows.push_back(std::move(row));
+        return indexBytes + result.rows.capacity() * rowSize <= byteBudget - rowBytes;
+    };
+    const auto finish = [&]() -> std::optional<StoredBtreePage> {
+        if (engine.indexReadSnapshotFence(database) != fence) return {};
+        recordTableScan(database, schema.tablename, result.heapRowsFetched, true, false);
+        return std::move(result);
+    };
+
+    if (filter) {
+        std::string cursorKey;
+        if (const auto cursor = order.cursorLeading) {
+            if (!order.excludesNulls || *cursor != (order.descending ? range.upper : range.lower)) return {};
+            auto equal = range;
+            equal.lower = equal.upper = *cursor;
+            cursorKey = storedBtreeDiskBounds(equal).first;
+        }
+        size_t counted = 0;
+        std::optional<decltype(BPTree::LeafEntry::key)> boundary;
+        std::vector<BPTree::LeafEntry> previous;
+        std::unordered_set<uint32_t> heapPages;
+        const double heapCost = storedBtreeHeapCost(engine, database, schema);
+        size_t requested = std::min(candidateLimit, std::max<size_t>(8, order.count));
+        for (;;) {
+            checkForQueryInterrupt();
+            if (result.indexNodes >= maxNodes) return {};
+            std::vector<BPTree::LeafEntry> entries;
+            size_t visited = 0;
+            const auto status = index->readOrderedKeyPrefix(lower, upper, requested, maxNodes - result.indexNodes,
+                order.descending, entries, visited);
+            result.indexNodes += visited;
+            if (status == Result::Error)
+                throw DbError("XX001", "could not read B-tree index for relation \"" + schema.tablename + "\"");
+            if (status != Result::Complete || engine.indexReadSnapshotFence(database) != fence ||
+                entries.size() < previous.size() || !std::equal(previous.begin(), previous.end(), entries.begin(),
+                    [](const auto& a, const auto& b) { return a.key == b.key && a.value == b.value; })) return {};
+            if ((entries.capacity() + previous.capacity()) * entrySize + result.rows.capacity() * rowSize >
+                byteBudget - rowBytes) return {};
+            const size_t first = previous.size();
+            std::vector<BPTree::LeafEntry>().swap(previous);
+            for (size_t i = first; i < entries.size(); ++i) {
+                const auto& entry = entries[i];
+                uint32_t page;
+                uint16_t slot;
+                StorageEngine::decodeRid(entry.value, page, slot);
+                heapPages.insert(page);
+                if (result.heapRowsFetched >= 8 &&
+                    QueryPlanner::costScan("index_scan", heapPages.size(), 0) +
+                    QueryPlanner::costScan("seq_scan", result.heapRowsFetched + 1, 0) >= heapCost) return {};
+                auto row = readCandidate(entry);
+                if (!row) return {};
+                const auto matches = filter(row->data, row->nulls);
+                if (!matches) return {};
+                if (!*matches) continue;
+                if (!keep(std::move(*row), entries.capacity() * entrySize)) return {};
+                if (boundary && entry.key != *boundary) return finish(); // real qualified lookahead for WITH TIES
+                if ((!cursorKey.empty() && std::equal(cursorKey.begin(), cursorKey.end(), entry.key.begin())) || boundary)
+                    continue;
+                if (++counted == order.count) {
+                    if (!order.withTies) return finish();
+                    boundary = entry.key;
+                }
+            }
+            if (entries.size() < requested) return nullable ? std::nullopt : finish();
+            if (requested == candidateLimit) return {};
+            previous = std::move(entries);
+            requested = std::min(candidateLimit, requested * 2);
+        }
+    }
+
+    std::vector<BPTree::LeafEntry> entries;
     checkForQueryInterrupt();
     size_t required = order.count;
     size_t cursorNodes = 0;
@@ -38144,67 +38253,32 @@ std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
         const auto budget = candidateLimit - required;
         const auto probe = index->readOrderedKeyPrefix(lo, hi, budget + 1, maxNodes,
             order.descending, peers, cursorNodes);
-        if (probe == BPTree::LeafEntriesResult::Error)
+        if (probe == Result::Error)
             throw DbError("XX001", "could not read B-tree index for relation \"" + schema.tablename + "\"");
-        if (probe != BPTree::LeafEntriesResult::Complete || peers.size() > budget || cursorNodes >= maxNodes ||
+        if (probe != Result::Complete || peers.size() > budget || cursorNodes >= maxNodes ||
             engine.indexReadSnapshotFence(database) != fence) return {};
         required += peers.size();
     }
     const auto status = index->readOrderedKeyPrefix(lower, upper, required, maxNodes - cursorNodes,
         order.descending, entries, result.indexNodes, order.withTies ? candidateLimit : 0);
     result.indexNodes += cursorNodes;
-    if (status == BPTree::LeafEntriesResult::Error)
+    if (status == Result::Error)
         throw DbError("XX001", "could not read B-tree index for relation \"" + schema.tablename + "\"");
     // A short page or a WITH TIES probe could need omitted NULL entries
     // after the final non-NULL key. Use the heap if the index cannot supply it.
-    if (status != BPTree::LeafEntriesResult::Complete || (nullable && entries.size() < order.count) ||
+    if (status != Result::Complete || (nullable && entries.size() < order.count) ||
         engine.indexReadSnapshotFence(database) != fence) return {};
     if (nullable && order.withTies && entries.back().key == entries[order.count - 1].key) return {};
     if (entries.size() > 8 && storedBtreeLookupCost(range.key, entries,
             [](const auto& entry) { return entry.value; }) >= storedBtreeHeapCost(engine, database, schema)) return {};
 
-    struct RestoreBinding {
-        StorageEngine::NullRowBindingState previous = StorageEngine::captureNullRowBinding();
-        ~RestoreBinding() { StorageEngine::restoreNullRowBinding(std::move(previous)); }
-    } restore;
     result.rows.reserve(entries.size());
-    const size_t allocated = entries.capacity() * sizeof(BPTree::LeafEntry) +
-        result.rows.capacity() * sizeof(StoredBtreePage::Row);
-    if (allocated > byteBudget) return {};
-    byteBudget -= allocated;
-    std::unordered_set<int64_t> seen;
+    if (entries.capacity() * entrySize + result.rows.capacity() * rowSize > byteBudget) return {};
     for (const auto& entry : entries) {
-        checkForQueryInterrupt();
-        if (entry.value <= 0 || !seen.insert(entry.value).second) return {};
-        StoredBtreePage::Row row{entry.value, {}, {}};
-        bool failed = false;
-        if (!engine.readIndexedRowByRid(database, schema.tablename, row.rid, row.data, schema, nullptr, &failed)) {
-            if (failed) throw DbError("XX001", "indexed heap fetch failed");
-            return {};
-        }
-        StorageEngine::bindNullRow(&engine, database, schema.tablename, row.rid, schema.len());
-        row.nulls.resize(schema.len());
-        for (size_t i = 0; i < schema.len(); ++i)
-            row.nulls[i] = detail::storedRowColumnIsNull(engine, database, schema.tablename, schema, row.rid, i);
-        if (row.nulls[ordinal]) return {};
-        const auto value = engine.extractColumnValue(row.data, schema, ordinal, database, true);
-        if (!range.matches(value)) return {};
-        const auto physical = BPTree::normalizeKeyForComparison(primary
-            ? schema.buildPKValue({{range.column, value}}) : schema.columnIndexKey(range.column, value));
-        // A stale key could put this row in the wrong place even if its
-        // current value passes the SQL range. Never expose a partial prefix.
-        if (!std::equal(entry.key.begin(), entry.key.end(), physical.begin(), physical.end())) return {};
-        bool toastOk = false;
-        row.data = engine.resolveToastValues(database, schema.tablename, row.data, schema, &toastOk);
-        if (!toastOk) throw DbError("XX001", "TOAST value read failed");
-        const size_t bytes = row.data.capacity() + (row.nulls.capacity() + 7) / 8;
-        if (bytes > byteBudget) return {};
-        byteBudget -= bytes;
-        result.rows.push_back(std::move(row));
+        auto row = readCandidate(entry);
+        if (!row || !keep(std::move(*row), entries.capacity() * entrySize)) return {};
     }
-    if (engine.indexReadSnapshotFence(database) != fence) return {};
-    recordTableScan(database, schema.tablename, result.rows.size(), true, false);
-    return result;
+    return finish();
 }
 
 static void prepareFilterConditions(

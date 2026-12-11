@@ -104,7 +104,7 @@ def main():
         ids(log + " ORDER BY t DESC LIMIT 2", [2, 5], None)
         ids(log + " WHERE t IS NOT NULL ORDER BY t DESC LIMIT 2", [5, 3], 2)
         ids(log + " WHERE t > '1999-12-31 19:00:00-05:00' ORDER BY t DESC LIMIT 3", [5, 3], 2)
-        ids(log + " WHERE id > 2 ORDER BY t DESC NULLS LAST LIMIT 2", [5, 3], None)
+        ids(log + " WHERE id > 2 ORDER BY t DESC NULLS LAST LIMIT 2", [5, 3], 2)
         ids(log + " WHERE t > timestamp '2000-01-01 00:00:00' ORDER BY t DESC LIMIT 2", [5, 3], None)
         all_times = "SELECT t FROM indexed_events ORDER BY t LIMIT 8"
         query(all_times, [("2000-01-01 00:00:00+00",)] * 2 +

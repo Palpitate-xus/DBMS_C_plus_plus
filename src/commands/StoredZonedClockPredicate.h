@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -84,11 +85,16 @@ struct StoredBtreePage {
     };
     std::vector<Row> rows;
     size_t indexNodes = 0;
+    size_t heapRowsFetched = 0;
 };
+
+// A total predicate on fixed-width heap fields and the stored NULL bitmap.
+// A disengaged result requests an intact fallback before any row is exposed.
+using StoredBtreePageFilter = std::function<std::optional<bool>(const std::string&, const std::vector<bool>&)>;
 
 std::optional<StoredBtreePage> readStoredBtreePage(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const StoredBtreeRange& range,
-    const StoredBtreeOrder& order, size_t byteBudget);
+    const StoredBtreeOrder& order, size_t byteBudget, const StoredBtreePageFilter& filter = {});
 
 // Query admission and source construction use the same bound order and range.
 bool mayUseStoredBtreePage(StorageEngine& engine, const std::string& database,

@@ -4,6 +4,29 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="filtered-btree-page-cost-20261211"></a>
+## 2026-12-11 · 筛选设备后取一页日志
+
+PostgreSQL 的索引扫描可以对找到的记录再执行筛选，并在执行计划里显示排除了多少行。SQLite 的多列索引示例展示了如何同时缩小范围并维持顺序。DuckDB 的前 N 条优化只保留最终需要的排序候选。本轮继续用已有的时间单列索引，用固定宽度筛选决定一页是否已经取够，不要求为每个设备另建索引。[PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 查询规划](https://www.sqlite.org/queryplanner.html#searching_and_sorting_with_a_multi_column_index) · [DuckDB 前 N 条优化](https://duckdb.org/2024/11/14/optimizers)
+
+测试表 `temporal_page_cost(id int PRIMARY KEY,t timestamptz NOT NULL,device int NOT NULL)` 有 768 行，以 `id=(53*j)%768` 打乱写入，每 96 行一批。每三个相邻编号共享一个时刻 `2025-01-01 00:00:00 UTC + floor(id/3)` 微秒。其中 `id%3=1` 属于设备 2，其他属于设备 1。表只额外建立时间单列索引。两版均用 GCC 13.3、C++17 和 `-O0` 构建。客户端和服务固定在同一 CPU，`work_mem` 为 16 MB，时区 UTC。各项预热两次，再交替测七次，每次核对实际行、列类型、结果顺序及命令标签。
+
+```sql
+SELECT id FROM temporal_page_cost WHERE device=1 ORDER BY t DESC,id DESC LIMIT 2;
+SELECT id FROM temporal_page_cost WHERE (t,id) < ('2025-01-01 00:00:00.000128+00:00',386)
+  AND device=1 ORDER BY t DESC,id DESC LIMIT 2;
+SELECT id FROM temporal_page_cost WHERE (t,id) < ('2025-01-01 00:00:00.000128+00:00',386)
+ORDER BY t DESC,id DESC LIMIT 2;
+```
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 | 旧版 → 新版读取的表行 |
+| --- | ---: | ---: | ---: |
+| 查一台设备最新两条 | 122.76 ms | 24.02 ms | 768 → 4 |
+| 查一台设备从指定时间和编号开始的下一页 | 561.68 ms | 37.64 ms | 768 → 7 |
+| 不筛选设备的下一页 | 32.41 ms | 35.24 ms | 未对照 |
+
+两条带设备筛选的查询都只访问 2 个索引节点，中位耗时分别降约 80% 和 93%。不筛选设备的对照样本有重叠，没有显示额外收益。这些数字不代表罕见条件一定更快。筛选结果太稀少时，扫描仍会退回原计划。
+
 <a id="row-cursor-page-cost-20261211"></a>
 ## 2026-12-11 · 从给定时间和编号取下一页的耗时
 

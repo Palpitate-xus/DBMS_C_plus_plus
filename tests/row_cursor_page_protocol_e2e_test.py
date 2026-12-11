@@ -29,7 +29,7 @@ def main():
                    tag=tag or f"SELECT {len(rows)}", ready=ready)
         checks += 1
 
-    def plan(sql, fetched, seek=True, frames=None):
+    def plan(sql, fetched, seek=True, frames=None, emitted=None):
         nonlocal checks
         if not server:
             return
@@ -52,7 +52,8 @@ def main():
         else:
             assert len(pages) == 1 and not heap, (sql, tree)
             assert (pages[0].get("indexCursor") == "true") == seek and \
-                pages[0]["heapRowsFetched"] == str(fetched) and pages[0]["actualRows"] == fetched, (sql, tree)
+                pages[0]["heapRowsFetched"] == str(fetched) and \
+                pages[0]["actualRows"] == (fetched if emitted is None else emitted), (sql, tree)
         checks += 1
 
     def ids(sql, expected, fetched, ready=b"I", seek=True):
@@ -86,7 +87,9 @@ def main():
         ids(base + f"(t,id)<({third},32) AND t>={second}" + desc, [31, 30], 6)
         ids(base + f"(t,id)<({third},30) AND t<{third}" + desc, [21, 20], 3, seek=False)
         ids(base + f"t IS NOT NULL AND (t,id)<({third},32) ORDER BY t DESC,id DESC LIMIT 1 OFFSET 1", [30], 7)
-        ids(base + f"(t,id)<({third},32) AND score IS NOT NULL" + desc, [31, 30], None)
+        filtered = base + f"(t,id)<({third},32) AND score IS NOT NULL" + desc
+        query(filtered, [("31",), ("30",)], [("id", 23)])
+        plan(filtered, 8, emitted=7)
         ids(base + f"(t,id)<({third},NULL)" + desc, [21, 20], None)
         ids(base + f"(t,id)<({third},32) ORDER BY t,id LIMIT 2", [10, 11], None)
         ties = ("SELECT score FROM cursor_events WHERE " + f"(t,score)<({third},2) "

@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 查最新几条日志，可以直接用时间索引
+
+按时间查最近几条记录时，如果已有合适的索引，就不用把整张表读一遍。
+
+[用法示例](../MANUAL.md#latest-events-with-index) · [测试结果](../test-report.md#temporal-index-page-20261211) · [耗时对照](../performance-report-2026-10-30.md#temporal-index-page-cost-20261211)
+
 ## 2026-12-11 · 只差一微秒，也能按时间排对
 
 订单、日志的时间即使只差一微秒，也会按先后顺序排列。带时区的时间戳按实际发生的时刻比较。

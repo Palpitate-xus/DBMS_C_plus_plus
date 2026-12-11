@@ -4160,6 +4160,27 @@ ORDER BY ARRAY[ROW(weight, id)];
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
 
+<a id="filtered-event-pages"></a>
+### 只看某台设备的日志
+
+设备编号是整数时，可以筛选设备，并接着上一页的时间和编号往下查。其他设备的日志不会计入 `LIMIT`。
+
+```sql
+CREATE TABLE device_logs (id integer PRIMARY KEY, device integer, occurred_at timestamptz NOT NULL);
+INSERT INTO device_logs VALUES
+  (6, 8, '2024-03-10 09:00:00.000003+00:00'), (5, 7, '2024-03-10 09:00:00.000003+00:00'),
+  (4, 7, '2024-03-10 09:00:00.000003+00:00'), (3, 8, '2024-03-10 09:00:00.000002+00:00'),
+  (2, 7, '2024-03-10 09:00:00.000002+00:00'), (1, 7, '2024-03-10 09:00:00.000001+00:00');
+CREATE INDEX device_logs_by_time ON device_logs(occurred_at);
+
+SELECT id FROM device_logs
+WHERE device = 7 AND (occurred_at, id) < ('2024-03-10 09:00:00.000003+00:00', 5)
+ORDER BY occurred_at DESC, id DESC
+LIMIT 2;
+```
+
+结果是 `4, 2`。编号 `3` 属于另一台设备，所以不会占据第二条。如果要找的设备很少出现，数据库可能选择扫描表。[验证范围](test-report.md#filtered-btree-page-20261211)
+
 <a id="seek-page-after-cursor"></a>
 ### 用上一页最后一条继续查
 

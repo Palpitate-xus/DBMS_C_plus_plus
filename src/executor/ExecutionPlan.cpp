@@ -5316,7 +5316,7 @@ static std::optional<StoredPredicate> bindIntegerDisjunction(const BinaryOpExpr&
 static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine* engine,
         const std::string& database, const TableSchema& schema, size_t source,
         const std::vector<const Expr*>& residual, const PreparedQuery* query = nullptr,
-        bool allowPhysicalNullChecks = false) {
+        bool allowPhysicalNullChecks = false, bool allowBoundInteger = false) {
     using Input = StoredPredicate::Input;
     StoredPredicates filter;
     if (residual.empty()) return filter;
@@ -5428,7 +5428,12 @@ static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine* engin
         if (!column || (kind == Input::Text && !equality)) return {};
         const std::string type = kind == Input::Text ? "text" : "bigint";
         if (kind == Input::Text) literal = compositeTextEnvelope(literal);
-        const auto constant = compositeLiteralValue(literal, type);
+        auto constant = compositeLiteralValue(literal, type);
+        if (!constant && allowBoundInteger && query && kind == Input::Integer &&
+            dynamic_cast<const ParameterExpr*>(literal) && !literal->preparedSubquery) {
+            CompositeEqualityInput input{0, {}, type, {}, {}};
+            if (resolveCompositeInput(literal, true, input)) constant = compositeInputValue(input, query);
+        }
         if (!constant) return {};
         if (binary->comparison) {
             const auto& binding = *binary->comparison;
@@ -7223,6 +7228,7 @@ struct BtreePageSpec {
     StoredBtreeRange range;
     StoredBtreeOrder order;
     bool partialOrder;
+    StoredPredicates filter;
 };
 
 static std::optional<QueryColumnBinding> btreePageLeadingColumn(const PreparedQuery& query,
@@ -7309,37 +7315,39 @@ static std::optional<int64_t> btreeRowCursorKey(StorageEngine& engine, const std
     return cursor;
 }
 
-static bool collectBtreeRowCursor(StorageEngine& engine, const std::string& database,
+static bool collectBtreePagePredicates(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const QueryColumnBinding& leading, const TableSchema& schema,
         const PreparedQuery& query, const Expr* expression, StoredBtreeRange& range,
-        std::optional<int64_t>& cursor) {
+        std::optional<int64_t>& cursor, bool& excludesNulls, std::vector<const Expr*>& residual) {
     if (!expression || expression->preparedSubquery) return false;
-    if (const auto* test = dynamic_cast<const UnaryOpExpr*>(expression); test && test->op == "IS NOT NULL")
-        return isCursorColumn(test->operand.get(), leading);
+    if (const auto* test = dynamic_cast<const UnaryOpExpr*>(expression);
+        test && test->op == "IS NOT NULL" && isCursorColumn(test->operand.get(), leading)) {
+        excludesNulls = true;
+        return true;
+    }
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression)) {
         if (binary->op == "AND" && !binary->comparison)
-            return collectBtreeRowCursor(engine, database, select, leading, schema, query, binary->left.get(), range, cursor) &&
-                   collectBtreeRowCursor(engine, database, select, leading, schema, query, binary->right.get(), range, cursor);
+            return collectBtreePagePredicates(engine, database, select, leading, schema, query,
+                       binary->left.get(), range, cursor, excludesNulls, residual) &&
+                   collectBtreePagePredicates(engine, database, select, leading, schema, query,
+                       binary->right.get(), range, cursor, excludesNulls, residual);
         if (binary->rowComparison) {
             if (cursor) return false;
             cursor = btreeRowCursorKey(engine, database, select, leading, schema, query, *binary);
             if (!cursor) return false;
             if (select.orderBy.front().asc) range.lower = std::max(range.lower, *cursor);
             else range.upper = std::min(range.upper, *cursor);
+            excludesNulls = true;
             return true;
         }
     }
     const auto scalar = storedBtreeRange(engine, database, schema, expression, leading.sourceOrdinal, true, &query);
-    if (!scalar || scalar->key != range.key || scalar->column != range.column) return false;
-    range.lower = std::max(range.lower, scalar->lower);
-    range.upper = std::min(range.upper, scalar->upper);
+    if (scalar && scalar->key == range.key && scalar->column == range.column) {
+        range.lower = std::max(range.lower, scalar->lower);
+        range.upper = std::min(range.upper, scalar->upper);
+        excludesNulls = true;
+    } else residual.push_back(expression);
     return true;
-}
-
-static bool hasBtreeRowCursor(const Expr* expression) {
-    const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression);
-    return binary && (binary->rowComparison || (binary->op == "AND" &&
-        (hasBtreeRowCursor(binary->left.get()) || hasBtreeRowCursor(binary->right.get()))));
 }
 
 static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
@@ -7360,32 +7368,26 @@ static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
     // incomplete order, it must see every leading-key peer at that boundary
     // even for an ordinary LIMIT: any of those rows can win on a later key.
     BtreePageSpec page{StoredBtreeRange::fullDomain(column.dataName, *kind),
-        {*count, !order.asc, order.nullsFirst, false, select.withTies || partialOrder}, partialOrder};
+        {*count, !order.asc, order.nullsFirst, false, select.withTies || partialOrder}, partialOrder, {}};
     if (select.whereClause) {
-        if (partialOrder && hasBtreeRowCursor(select.whereClause.get())) {
-            auto range = page.range;
-            std::optional<int64_t> leading;
-            if (collectBtreeRowCursor(engine, database, select, key, schema, query,
-                    select.whereClause.get(), range, leading) && leading) {
-                if (range.lower <= *leading && range.upper >= *leading)
-                    page.order.cursorLeading = leading;
-                page.range = std::move(range);
-                page.order.excludesNulls = true;
-                return page;
+        std::optional<int64_t> cursor;
+        std::vector<const Expr*> residual;
+        if (!collectBtreePagePredicates(engine, database, select, key, schema, query,
+                select.whereClause.get(), page.range, cursor, page.order.excludesNulls, residual)) return {};
+        if (cursor && page.range.lower <= *cursor && page.range.upper >= *cursor)
+            page.order.cursorLeading = cursor;
+        if (!residual.empty()) {
+            auto filter = bindStoredPredicates(nullptr, database, schema, key.sourceOrdinal, residual, &query, true, true);
+            // No detoasting, collation, runtime function or generated value
+            // may be evaluated speculatively while looking for this page.
+            if (!filter || !std::all_of(filter->begin(), filter->end(), [](const auto& predicate) {
+                    return predicate.integer || predicate.readsOnlyNullness();
+                })) return {};
+            for (const auto& predicate : *filter) {
+                if (predicate.column == key.columnOrdinal && predicate.input == StoredPredicate::Input::IsNull) return {};
             }
+            page.filter = std::move(*filter);
         }
-        const auto* test = dynamic_cast<const UnaryOpExpr*>(select.whereClause.get());
-        const auto* reference = test && test->op == "IS NOT NULL" && !test->preparedSubquery
-            ? dynamic_cast<const ColumnRefExpr*>(test->operand.get()) : nullptr;
-        if (!reference || !reference->binding || reference->preparedSubquery ||
-            reference->binding->scopeDepth || reference->binding->mergedUsing ||
-            reference->binding->sourceOrdinal != key.sourceOrdinal ||
-            reference->binding->columnOrdinal != key.columnOrdinal) {
-            auto range = storedBtreeRange(engine, database, schema, select.whereClause.get(), key.sourceOrdinal, true, &query);
-            if (!range || range->column != column.dataName || range->key != *kind) return {};
-            page.range = std::move(*range);
-        }
-        page.order.excludesNulls = true;
     }
     if (!page.order.excludesNulls && page.order.nullsFirst && column.isNull &&
         !isSingleColumnPrimaryKey(schema, column.dataName)) return {};
@@ -7410,10 +7412,11 @@ class StoredBtreeRangeScanOp final : public Operator {
 public:
     StoredBtreeRangeScanOp(StorageEngine& engine, std::string database,
                           const TableSchema& schema, StoredBtreeRange range, OpPtr fallback,
-                          std::optional<StoredBtreeOrder> order = std::nullopt, bool partialOrder = false)
+                          std::optional<StoredBtreeOrder> order = std::nullopt, bool partialOrder = false,
+                          StoredPredicates predicates = {})
         : engine_(engine), database_(std::move(database)), table_(schema.tablename),
           relationId_(schema.physicalRelationId), range_(std::move(range)), fallback_(std::move(fallback)),
-          order_(order), partialOrder_(partialOrder) {}
+          order_(order), partialOrder_(partialOrder), predicates_(std::move(predicates)) {}
 
     ~StoredBtreeRangeScanOp() override { try { close(); } catch (...) {} }
 
@@ -7422,20 +7425,26 @@ public:
         close();
         clearError();
         usedIndex_ = false;
-        prefixRows_ = prefixNodes_ = 0;
+        prefixRows_ = prefixNodes_ = heapFetched_ = 0;
         if (!engine_.lockDataRelation(database_, table_)) throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
         locked_ = true;
         schema_ = engine_.getTableSchema(database_, table_);
         column_ = 0;
         while (column_ < schema_.len() && schema_.cols[column_].dataName != range_.column) ++column_;
         if (column_ < schema_.len() && schema_.physicalRelationId == relationId_ &&
+            storedPredicateSchemaMatches(predicates_, schema_) &&
             engine_.getInheritedChildren(database_, table_).empty()) {
             engine_.noteQuerySnapshot();
             if (order_) {
-                page_ = readStoredBtreePage(engine_, database_, schema_, range_, *order_, sortWorkMemBytes());
+                StoredBtreePageFilter filter;
+                if (!predicates_.empty()) filter = [&](const std::string& row, const std::vector<bool>& nulls) {
+                    return storedPredicatesMatch(predicates_, engine_, database_, schema_, row, nulls);
+                };
+                page_ = readStoredBtreePage(engine_, database_, schema_, range_, *order_, sortWorkMemBytes(), filter);
                 if (page_) {
                     prefixRows_ = page_->rows.size();
                     prefixNodes_ = page_->indexNodes;
+                    heapFetched_ = page_->heapRowsFetched;
                     usedIndex_ = true;
                     return true;
                 }
@@ -7534,8 +7543,9 @@ public:
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         std::map<std::string, std::string> attributes{{"usedIndex", usedIndex_ ? "true" : "false"}, {"column", range_.column}};
         if (order_ && usedIndex_) {
-            attributes.emplace("heapRowsFetched", std::to_string(prefixRows_));
+            attributes.emplace("heapRowsFetched", std::to_string(heapFetched_));
             attributes.emplace("indexNodesVisited", std::to_string(prefixNodes_));
+            if (!predicates_.empty()) attributes.emplace("rowsRemovedByIndexFilter", std::to_string(heapFetched_ - prefixRows_));
             if (partialOrder_) attributes.emplace("orderedPrefixKeys", "1");
             if (order_->cursorLeading) attributes.emplace("indexCursor", "true");
         }
@@ -7556,11 +7566,12 @@ private:
     OpPtr fallback_;
     std::optional<StoredBtreeOrder> order_;
     const bool partialOrder_;
+    StoredPredicates predicates_;
     std::optional<StoredBtreePage> page_;
     TableSchema schema_;
     std::vector<int64_t> rids_;
     size_t position_ = 0, column_ = 0;
-    size_t prefixRows_ = 0, prefixNodes_ = 0;
+    size_t prefixRows_ = 0, prefixNodes_ = 0, heapFetched_ = 0;
     int64_t lastRid_ = 0;
     bool locked_ = false, fallbackOpened_ = false, usedIndex_ = false;
 };
@@ -7937,7 +7948,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
             leading && integerPageRelation(*query, *select, *leading)) {
             if (auto page = btreePageSpec(*engine, database, *select, *leading, schema, *query)) {
                 return std::make_unique<StoredBtreeRangeScanOp>(*engine, database, schema,
-                    std::move(page->range), heap(), page->order, page->partialOrder);
+                    std::move(page->range), heap(), page->order, page->partialOrder, std::move(page->filter));
             }
         }
         if (select->locking.empty() && select->fromClause && select->fromClause->type == FromItem::Type::Table) {
