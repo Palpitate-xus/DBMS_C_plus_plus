@@ -237,7 +237,7 @@ static bool isFixedFloat8ScalarName(const std::string& name) {
 }
 
 static bool isCoreOverloadedScalarName(const std::string& name) {
-    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial";
+    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin";
 }
 
 static bool isIntegralRoundingScalarName(const std::string& name) {
@@ -7386,6 +7386,16 @@ struct DeclaredCoreScalarFunction {
         return callback(args);
     }
 };
+
+struct BoundDateBinFunction {
+    const FunctionCallExpr* site;
+    std::string timestampType;
+    ScalarFunction builtin;
+
+    ExprValue operator()(const std::vector<ExprValue>& args) const {
+        return builtin(args);
+    }
+};
 // Registration may replace a builtin by name. Only the actual catalog
 // implementation owns the new fixed-float8 declarations and coercion rules.
 struct DeclaredFloat8ScalarFunction {
@@ -8229,6 +8239,9 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="width_bucket"){ static const auto* const value = new const std::vector<ScalarSignature>{
         {{"numeric","numeric","numeric","integer"},"integer"},
         {{"double precision","double precision","double precision","integer"},"integer"}}; return *value; }
+    if(name=="date_bin"){ static const auto* const value = new const std::vector<ScalarSignature>{
+        {{"interval","timestamp","timestamp"},"timestamp"},
+        {{"interval","timestamptz","timestamptz"},"timestamptz"}}; return *value; }
     if(name=="atan2" || name=="atan2d"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision","double precision"},"double precision"}}; return *value; }
     if(name=="pi"){ static const auto* const value = new const std::vector<ScalarSignature>{{{},"double precision"}}; return *value; }
     if(isFixedFloat8ScalarName(name)){ static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision"},"double precision"}}; return *value; }
@@ -8579,7 +8592,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[](const auto& candidate){return candidate.polymorphic;}),candidates.end());
     if(candidates.size()>1)throw DbError("42725","function "+name+" is not unique");
     if(candidates.empty())return {};
-    if((name=="text" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" ||
+    if((name=="text" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" ||
         name=="format_type" || name=="pg_get_expr" || name=="pg_get_constraintdef" || name=="pg_get_indexdef" ||
         name=="obj_description" || name=="col_description" || name=="array_fill" || name=="array_sort" ||
         isSessionSettingFunction(name) || isWalPositionFunction(name) || name=="pg_wal_lsn_diff") && !candidates.front().stored &&
@@ -9246,7 +9259,18 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
                 auto cast=std::make_unique<CastExpr>();cast->typeName=std::move(target);cast->implicit=!resolved.typeCoercion;
                 cast->operand=std::move(function->args[i]);function->args[i]=std::move(cast);
             }
-            if (resolved.stored || resolved.catalogText()) {
+            if (resolved.name == "date_bin" && !resolved.stored && resolved.inputs.size() == 3) {
+                const auto callback = functionRegistry().find("date_bin");
+                if (callback != functionRegistry().end() &&
+                    callback->second.target<DeclaredCoreScalarFunction>()) {
+                    // This exact runtime site already has a proven builtin
+                    // declaration and the selected implicit coercions.
+                    std::string key = "__dbms_bound_date_bin_" + std::to_string(functionRegistry().size());
+                    while (hasFunction(key)) key += '_';
+                    registerFunction(key, BoundDateBinFunction{function, resolved.output, callback->second}, 'i');
+                    function->funcName = std::move(key);
+                }
+            } else if (resolved.stored || resolved.catalogText()) {
                 if (function->hasOver || function->distinct || function->filter ||
                     !function->orderBy.empty())
                     throw DbError("42809", "scalar routine used as an aggregate or window function");
@@ -9421,6 +9445,26 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         const auto* bound = callback->second.target<BoundScalarRoutine>();
         if (bound && bound->site == e && bound->resolved.catalogText() && e->args.size() == 1)
             return bound->textResult(eval(e->args.front().get(), ctx));
+        if (const auto* bin = callback->second.target<BoundDateBinFunction>();
+            bin && bin->site == e && e->args.size() == 3) {
+            const char* timestamp = bin->timestampType == "timestamptz" ? "timestamptz" : "timestamp";
+            std::vector<ExprValue> values;
+            values.reserve(3);
+            for (const auto& argument : e->args) values.push_back(eval(argument.get(), ctx));
+            // As with other scalar callbacks, a native replacement installed
+            // during argument evaluation keeps its own call semantics.
+            const auto live = functionRegistry().find("date_bin");
+            if (live == functionRegistry().end()) throw DbError("42883", "function does not exist: date_bin");
+            if (!live->second.target<DeclaredCoreScalarFunction>())
+                return live->second(values);
+            for (size_t i = 0; i < values.size(); ++i) {
+                const auto* target = i == 0 ? "interval" : timestamp;
+                if (values[i].typeName != target &&
+                    scalarSignatureInputType(values[i].typeName) != target)
+                    values[i] = evalCast(nullptr, ctx, values[i], target);
+            }
+            return live->second(values);
+        }
     }
     if (namespaceColumnReader_ && name == "pg_is_other_temp_schema" &&
         callback != functionRegistry().end() && callback->second.target<SqlTemporarySchemaFunction>() &&
@@ -16571,6 +16615,63 @@ void ExprEvaluator::registerStatelessBuiltins() {
         }
         return ExprValue("timestamp", str(date) + " " + time, false);
     };
+    // DATE_BIN operates on instants already coerced to the selected
+    // declaration. A "day" in the stride always contains 24 hours here.
+    functions_["date_bin"] = [](const std::vector<ExprValue>& a) {
+        using namespace temporal_storage_detail;
+        if (a.size() != 3) throw DbError("42883", "function date_bin requires three arguments");
+        const bool zoned = common_type_detail::canonical(a[1].typeName) == "timestamptz";
+        const char* type = zoned ? "timestamptz" : "timestamp";
+        if (a[0].isNull || a[1].isNull || a[2].isNull)
+            return ExprValue(type, "", true);
+        const auto source = parseTimestampMicros(a[1].value);
+        if (!source) throw DbError("22007", "invalid timestamp input");
+        if (isInfiniteTimestamp(*source)) return ExprValue(type, a[1].value, false);
+
+        // Reuse only successfully decoded canonical inputs. This tiny
+        // worker-local cache sees no SQL, plan, session or table state.
+        // Any time zone conversion took place before these bytes arrived.
+        struct BinGrid {
+            std::string strideText, originText;
+            int64_t width = 0, origin = 0;
+            bool zoned = false;
+        };
+        thread_local BinGrid grid;
+        if (grid.width == 0 || grid.zoned != zoned ||
+            grid.strideText != a[0].value || grid.originText != a[2].value) {
+            const auto origin = parseTimestampMicros(a[2].value);
+            if (!origin || isInfiniteTimestamp(*origin))
+                throw DbError("22008", "origin out of range");
+            const auto& stride = a[0].value;
+            if (stride == "infinity" || stride == "-infinity")
+                throw DbError("22008", "timestamps cannot be binned into infinite intervals");
+            const auto parts = parseIntervalInput(stride);
+            if (const auto error = intervalInputSqlState(parts); !error.empty())
+                throw DbError(error, "invalid date_bin interval");
+            if (parts.months != 0)
+                throw DbError("0A000", "timestamps cannot be binned into intervals containing months or years");
+            const __int128 days = static_cast<__int128>(parts.days) * MicrosPerDay;
+            const __int128 width = days + parts.micros;
+            if (days < INT64_MIN || days > INT64_MAX || width < INT64_MIN || width > INT64_MAX)
+                throw DbError("22008", "interval out of range");
+            if (width <= 0) throw DbError("22008", "stride must be greater than zero");
+            grid = {stride, a[2].value, static_cast<int64_t>(width), *origin, zoned};
+        }
+
+        const __int128 distance = static_cast<__int128>(*source) - grid.origin;
+        if (distance < INT64_MIN || distance > INT64_MAX)
+            throw DbError("22008", "interval out of range");
+        const int64_t remainder = static_cast<int64_t>(distance) % grid.width;
+        const int64_t left = remainder < 0 ? remainder + grid.width : remainder;
+        const __int128 boundary = static_cast<__int128>(*source) - left;
+        if (boundary <= TIMESTAMP_NEGATIVE_INFINITY || boundary >= TIMESTAMP_POSITIVE_INFINITY)
+            throw DbError("22008", "timestamp out of range");
+        auto value = formatTimestampMicros(static_cast<int64_t>(boundary), zoned);
+        if (value.empty()) throw DbError("22008", "timestamp out of range");
+        return ExprValue(type, std::move(value), false);
+    };
+    volatility_["date_bin"] = 'i';
+
     // date_trunc(field, source) -> truncate timestamp to the given precision
     functions_["date_trunc"] = [](const std::vector<ExprValue>& a) {
         if (a.size() < 2)

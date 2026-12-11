@@ -7,6 +7,13 @@
 ## 最近更新
 
 <details>
+<summary>可以按固定时长汇总记录 · 2026-12-11</summary>
+
+用 `date_bin()` 可以把记录按 15 分钟、90 秒等时长分组，也可以自己指定从几点开始划分。
+
+</details>
+
+<details>
 <summary>查询时可以临时给表的列改名 · 2026-12-11</summary>
 
 用 `FROM orders AS o(order_number)` 可以在这条查询里用 `order_number` 称呼表的第一列，不会改动表本身。
@@ -17,13 +24,6 @@
 <summary>查询视图时，客户端能认出列的来源 · 2026-12-11</summary>
 
 客户端可以认出结果里的字段来自哪个视图。给字段换个显示名，也不会认错来源。
-
-</details>
-
-<details>
-<summary>三角函数可以直接用角度 · 2026-12-11</summary>
-
-不用先把角度换成弧度。用 `sind(30)` 得到 0.5，用 `cosd(90)` 得到 0。
 
 </details>
 

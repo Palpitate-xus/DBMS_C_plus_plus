@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="date-bin-cost-20261211"></a>
+## 2026-12-11 · 按固定起点把记录划分到时间段
+
+PostgreSQL 的 `date_bin` 以固定时长向较早的边界取整，DuckDB 有同类的 `time_bucket`，也支持以月为单位的划分。SQLite 常用 `unixepoch` 和整数运算来处理时间值。本库按 PostgreSQL 的函数规则用整数微秒运算，并在查询执行时复用已选的参数类型和已解析的时长与起点。[PostgreSQL 日期时间函数](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-BIN) · [DuckDB 时间函数](https://duckdb.org/docs/current/sql/functions/timestamptz) · [SQLite 日期时间函数](https://www.sqlite.org/lang_datefunc.html)
+
+测试表 `bucket_cost(id integer NOT NULL, ts timestamp NOT NULL)` 有 192 行，从 `2024-05-17 00:00:00` 开始，每个编号 `i` 加 `i%8` 分钟、`(13*i)%60` 秒和 `4059*i` 微秒。以 `id=(53*k)%192` 打乱写入，每批 32 行。各查询按 `id` 排序。旧版 `7c851e24` 没有 `date_bin`。对照使用能在两版返回相同结果的 `CASE WHEN ts IS NULL THEN NULL::timestamp ELSE ... END` 写法，其中普通对照用 `date_trunc('minute', ts)`，偏移对照用 `date_trunc('minute', ts - interval '15 seconds') + interval '15 seconds'`。旧版直接对表列调用 `date_trunc` 的另一条路径返回空字符串，未把它当成正确结果参与计时。
+
+原生写法使用 `date_bin('1 minute', ts, timestamp '2000-01-01')`，偏移时把起点改为 `2000-01-01 00:00:15`。同一轮中还测了增加类型复用前的 `date_bin`。各版以 GCC 13.3、C++17、`-O0` 构建，客户端和服务端固定在同一 CPU，各预热两轮后轮换并反转顺序测九轮。每次核对 192 个时间值、类型和顺序。
+
+| 查询写法 | 整分钟起点的中位耗时 | 偏移 15 秒的中位耗时 |
+| --- | ---: | ---: |
+| 旧版组合写法 | 138.68 ms | 311.59 ms |
+| 新版组合写法 | 126.54 ms | 310.02 ms |
+| 逐行重新选择参数类型的 `date_bin` | 402.48 ms | 434.37 ms |
+| 复用参数类型的 `date_bin` | 161.66 ms | 184.28 ms |
+
+相同的原生查询复用参数类型后，两组中位耗时约少 60% 和 58%。偏移对照里，原生写法比同一新版的组合写法约少 41%。整分钟对照里，组合写法仍然更快。一次较早的 768 行对照只开关时长和起点解析复用，两个场景的中位耗时变化方向不同，不能把查询提速单独归给这项复用。计时有波动，包含解析、排序和返回结果，不代表数据库整体提速。
+
 <a id="wide-table-description-cost-20261211"></a>
 ## 2026-12-11 · 查看普通宽表的列说明
 

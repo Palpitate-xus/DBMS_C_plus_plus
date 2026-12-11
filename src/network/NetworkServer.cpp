@@ -3544,7 +3544,8 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             const bool typedArrayCall = parsedName &&
                 (SQLParser::toLower(name.name) == "array_fill" || SQLParser::toLower(name.name) == "array_sort");
             const auto folded = SQLParser::toLower(name.name);
-            const bool plannedMathCall = parsedName && (isLogarithmScalarName(folded) || isDegreeTrigScalarName(folded));
+            const bool plannedMathCall = parsedName &&
+                (isLogarithmScalarName(folded) || isDegreeTrigScalarName(folded) || folded=="date_bin");
             const bool scaleCall=parsedName && (folded=="starts_with" || folded=="ascii" || folded=="chr" || isNumericScaleScalarName(folded) || folded=="gcd" || folded=="lcm" || folded=="factorial");
             // These finite declared calls need whole-query transformation: FILTER's
             // names and boolean type precede the non-aggregate diagnostic.
@@ -3963,7 +3964,7 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
     const bool parsedName = CatalogManager::parseQualifiedName(call->funcName, functionName, true);
     const bool namedSort = parsedName && functionName.name == "array_sort";
     const bool plannedMath = parsedName &&
-        (isLogarithmScalarName(functionName.name) || isDegreeTrigScalarName(functionName.name));
+        (isLogarithmScalarName(functionName.name) || isDegreeTrigScalarName(functionName.name) || functionName.name=="date_bin");
     if ((!namedSort && !call->namedArgs.empty()) || (call->args.empty() && call->namedArgs.empty())) return;
     const auto belowCasts = [](const Expr* value) -> const Expr* {
         for (;;) {
@@ -6028,7 +6029,7 @@ std::string whereUnknownFunctionError(const std::string& sql,
         "width_bucket", "substring", "substr", "translate", "replace",
         "split_part", "concat", "concat_ws", "coalesce", "nullif",
         "greatest", "least", "to_char", "to_date", "to_number",
-        "to_timestamp", "date_trunc", "date_part", "extract",
+        "to_timestamp", "date_trunc", "date_bin", "date_part", "extract",
         "age", "justify_days", "justify_hours", "now", "current_date",
         "current_time", "current_timestamp", "random", "mod", "cbrt",
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "cot",

@@ -2962,6 +2962,22 @@ GROUP BY p.category;
 
 实际计划中的 `integerDistinctSort` 显示是否使用 `external merge`（临时文件归并）。`integerDistinctSpoolRows` 统计交给这道排序处理的记录，可能包含重复值，并不是最终不同值的个数。其他类型、仍需保留输入顺序的汇总函数和其他执行路径不一定有同样的内存限制。[测试结果](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
 
+<a id="date-bin"></a>
+
+### 按固定时长汇总记录
+
+```sql
+SELECT date_bin('15 minutes', occurred_at, timestamp '2026-01-01 00:02:30') AS bucket,
+       count(*) AS events
+FROM event_log
+GROUP BY bucket
+ORDER BY bucket;
+```
+
+假设 `occurred_at` 是 `timestamp`，这条查询按 15 分钟统计，边界是 00:02:30、00:17:30、00:32:30 等。每行的 `bucket` 是所在时间段的开始时间。起点之前的数据也按相同间隔向前划分。
+
+时长必须大于零，不能包含月或年。如果用带时区的时间，这里的“一天”固定为 24 小时，不一定恰好跨到当地的下一天零点。[测试结果](test-report.md#date-bin-20261211)
+
 <a id="degree-trigonometry"></a>
 ### 直接用角度算三角函数
 

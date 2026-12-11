@@ -579,11 +579,11 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
             ?roles->immutableBuiltin(call):std::string{};
         if(!builtin.empty()) {
             FunctionCallExpr operation;operation.funcName=builtin;operation.schema="pg_catalog";
-            // These math overloads share the input and result type, except
-            // FACTORIAL, which takes BIGINT and returns NUMERIC.
+            // Keep the overload's selected declarations. FACTORIAL takes
+            // BIGINT, and DATE_BIN has an INTERVAL before its two timestamps.
             const auto target=builtin=="factorial" ? std::string{"bigint"} :
                 (builtin=="abs" || builtin=="gcd" || builtin=="lcm" ||
-                 isLogarithmScalarName(builtin) || isDegreeTrigScalarName(builtin))
+                 isLogarithmScalarName(builtin) || isDegreeTrigScalarName(builtin) || builtin=="date_bin")
                     ?roles->resultType(call):std::string{};
             for(size_t i=0;i<constants.size();++i) {
                 auto value=constants[i];
@@ -599,8 +599,9 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
                 // not the literal evaluator's temporary VARCHAR datum.
                 // FACTORIAL differs: its input is BIGINT, not its NUMERIC
                 // result. Keep the declaration selected before folding.
-                if(!target.empty() && ExprHelper::canonicalResultTypeName(value.typeName)!=target) {
-                    auto cast=std::make_unique<CastExpr>();cast->typeName=target;cast->implicit=true;
+                const auto argumentTarget = builtin=="date_bin" && i==0 ? "interval" : target;
+                if(!argumentTarget.empty() && ExprHelper::canonicalResultTypeName(value.typeName)!=argumentTarget) {
+                    auto cast=std::make_unique<CastExpr>();cast->typeName=argumentTarget;cast->implicit=true;
                     cast->operand=std::move(argument);argument=std::move(cast);
                 }
                 operation.args.push_back(std::move(argument));
@@ -1690,15 +1691,17 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
             if(!CatalogManager::parseQualifiedName(call->funcName,name,true))return {};
             const bool logarithm = isLogarithmScalarName(name.name);
             const bool degreeTrig = isDegreeTrigScalarName(name.name);
-            if((!logarithm && !degreeTrig && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
+            const bool dateBin = name.name=="date_bin";
+            if((!logarithm && !degreeTrig && !dateBin && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
                (logarithm && call->args.size()!=1 && !(name.name=="log" && call->args.size()==2)) ||
                (degreeTrig && call->args.size()!=(name.name=="atan2d" ? 2u : 1u)) ||
+               (dateBin && call->args.size()!=3) ||
                ((name.name=="gcd" || name.name=="lcm") && call->args.size()!=2) ||
                ((name.name=="abs" || name.name=="factorial") && call->args.size()!=1) ||
                (name.name=="array_position" && call->args.size()!=2 && call->args.size()!=3) ||
                (name.name=="array_positions" && call->args.size()!=2) ||
                !call->namedArgs.empty() || call->hasOver || call->filter ||
-               call->distinct || !call->orderBy.empty() || ((logarithm || degreeTrig) && !call->aggregateOrderKeys.empty()) ||
+               call->distinct || !call->orderBy.empty() || ((logarithm || degreeTrig || dateBin) && !call->aggregateOrderKeys.empty()) ||
                !evaluator_.hasScalarFunction(call,engine_))return {};
             FunctionCallExpr builtin;builtin.funcName=name.name;builtin.schema="pg_catalog";
             for(const auto& argument:call->args) {
@@ -1706,8 +1709,14 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
                 declaration->declaredType=ExprHelper::inferParsedInputType(argument.get(),{},database_,engine_);
                 declaration->origin=ParameterOrigin::MetadataPlaceholder;builtin.args.push_back(std::move(declaration));
             }
-            if((logarithm || degreeTrig || name.name=="array_position" || name.name=="array_positions" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial") &&
+            if((logarithm || degreeTrig || dateBin || name.name=="array_position" || name.name=="array_positions" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial") &&
                evaluator_.scalarFunctionIdentity(call,engine_).rfind("builtin",0)!=0)return {};
+            if(dateBin) {
+                const auto type=ExprHelper::canonicalResultTypeName(
+                    ExprHelper::inferParsedResultType(call,{},database_,engine_));
+                if((type!="timestamp" && type!="timestamptz") ||
+                   evaluator_.scalarFunctionVolatility(call,engine_)!='i')return {};
+            }
             if(logarithm || degreeTrig) {
                 const auto type=ExprHelper::canonicalResultTypeName(
                     ExprHelper::inferParsedResultType(call,{},database_,engine_));

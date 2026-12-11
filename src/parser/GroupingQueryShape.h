@@ -3,6 +3,8 @@
 #include "parser/ast.h"
 
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 
 namespace dbms {
 
@@ -58,6 +60,22 @@ inline bool groupingHasRecordConstructor(const Expr* value) {
     });
 }
 
+inline bool groupingUsesDateBin(const Expr* value) {
+    return groupingExpressionContains(value, [](const Expr& expr) {
+        const auto* call = dynamic_cast<const FunctionCallExpr*>(&expr);
+        if (!call) return false;
+        // Route candidate syntax only. Whole-query binding, not this probe,
+        // chooses the overload or a same-named user function.
+        std::string_view name = call->funcName;
+        if (const auto dot = name.rfind('.'); dot != std::string_view::npos)
+            name.remove_prefix(dot + 1);
+        constexpr std::string_view dateBin = "date_bin";
+        return name == "\"date_bin\"" || (name.size() == dateBin.size() &&
+            std::equal(name.begin(), name.end(), dateBin.begin(),
+                [](unsigned char left, char right) { return std::tolower(left) == right; }));
+    });
+}
+
 inline bool hasGroupedFromChild(const FromItem* from) {
     return from && (usesComposedGrouping(from->subquery.get(), true) ||
         hasGroupedFromChild(from->left.get()) || hasGroupedFromChild(from->right.get()));
@@ -72,16 +90,23 @@ inline bool usesComposedGrouping(const Stmt* statement, bool derived) {
     if (select->groupingClause && (derived || !select->fromClause ||
             select->fromClause->type != FromItem::Type::Table ||
             !select->distinctOn.empty() ||
+            groupingUsesDateBin(select->having.get()) ||
+            std::any_of(select->groupByElems.begin(), select->groupByElems.end(), [](const auto& elem) {
+                return std::any_of(elem.exprs.begin(), elem.exprs.end(),
+                    [](const auto& key) { return groupingUsesDateBin(key.get()); });
+            }) ||
             std::any_of(select->groupBy.begin(), select->groupBy.end(),
-                [](const auto& key) { return groupingHasRecordConstructor(key.get()); }) ||
+                [](const auto& key) { return groupingHasRecordConstructor(key.get()) || groupingUsesDateBin(key.get()); }) ||
             std::any_of(select->selectList.begin(), select->selectList.end(),
                 [](const auto& item) {
                     // A key alias or ordinal can refer to this projection.
-                    return groupingProjectionHasWindow(item.expr.get()) || groupingHasRecordConstructor(item.expr.get());
+                    return groupingProjectionHasWindow(item.expr.get()) || groupingHasRecordConstructor(item.expr.get()) ||
+                        groupingUsesDateBin(item.expr.get());
                 }) ||
             std::any_of(select->orderBy.begin(), select->orderBy.end(),
                 [](const auto& item) {
-                    return groupingProjectionHasWindow(item.expr.get()) || groupingOrderHasRecordArray(item.expr.get());
+                    return groupingProjectionHasWindow(item.expr.get()) || groupingOrderHasRecordArray(item.expr.get()) ||
+                        groupingUsesDateBin(item.expr.get());
                 }))) return true;
     return hasGroupedFromChild(select->fromClause.get()) ||
         usesComposedGrouping(select->setOpLhs.get(), true) ||
