@@ -2947,6 +2947,14 @@ GROUP BY p.category;
 
 实际计划中的 `integerDistinctSort` 显示是否使用 `external merge`（临时文件归并）。`integerDistinctSpoolRows` 统计交给这道排序处理的记录，可能包含重复值，并不是最终不同值的个数。其他类型、仍需保留输入顺序的汇总函数和其他执行路径不一定有同样的内存限制。[测试结果](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)
 
+<a id="joined-group-numeric-reductions"></a>
+
+### 小数总和与平均值也能边读边算
+
+同一条分组路径遇到 `numeric` 列时，`SUM` 和 `AVG` 用十进制累计，不把金额转换成近似的浮点数。相同的值即使小数位数不同也只记一次，例如 `COUNT(DISTINCT amount)` 会把 `1.00` 和 `1` 看成相同金额。`SUM(DISTINCT amount)` 和 `AVG(DISTINCT amount)` 也先去重再算。
+
+实际计划中的 `numericDistinctSort` 表示一次去重是在内存里完成，还是使用了临时文件。`numericDistinctSpoolRows` 是交给排序的记录数，包含重复值。该路径不改变 `numeric` 的存储格式和结果精度上限。浮点数、`money` 及其他统计函数不属于本次优化。[测试结果](test-report.md#prepared-numeric-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-numeric-reductions-cost-20261211)
+
 <a id="distinct-grouping-sets"></a>
 
 多套小计规则可以放在同一个 `GROUP BY` 中。如果它们都生成部门小计，`GROUP BY DISTINCT` 可以只算一次。

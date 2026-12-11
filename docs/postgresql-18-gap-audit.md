@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 精确累计及去重十进制金额
+
+已接入的连接和派生分组计划可以边读边算 `numeric` 的 `SUM` 和 `AVG`。这两项与 `COUNT` 的小数去重在数据较多时可分批写入临时文件。仍不具备 PostgreSQL 的完整数值范围、所有类型的聚合内排序和去重，`QRY-07` 继续为部分实现。[验证](test-report.md#prepared-numeric-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-numeric-reductions-cost-20261211)
+
 ## 2026-12-11 · 分组后的整数累计和去重减少内存使用
 
 已接入的连接和派生查询能边读边算整数总和与平均值。受支持的整数统计需要去重时，可在一个组内分批排序。空集合返回值、整数边界和过滤条件与 PostgreSQL 18.6 对照。`QRY-07` 仍为部分实现，其他类型的排序去重、保留全部聚合输入的函数和通用并行聚合不在本次范围。[验证](test-report.md#prepared-integer-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-integer-reductions-cost-20261211)

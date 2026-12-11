@@ -4,6 +4,39 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="prepared-numeric-reductions-cost-20261211"></a>
+## 2026-12-11 · 连接后算小数总和、平均值与去重
+
+建 `bench_num_l(n numeric, ref int)` 和 `bench_num_r(id int PRIMARY KEY)`。右表插入 `(1)`，左表分别写入 512 和 1,024 行。若总行数为 N，第 i 行的 `n` 为 `(i % (N / 2) - N / 4) / 8 + 0.000250`，i 从 0 开始，按六位小数写入且 `ref` 始终为 1。每个数值恰好出现两次。每次核对总和、平均值 `-0.062250` 和去重计数 `N / 2`，不计建表和写入时间。
+
+```sql
+SET work_mem = '64kB';
+
+SELECT sum(l.n), round(avg(l.n), 6)
+FROM bench_num_l l JOIN bench_num_r r ON l.ref = r.id
+GROUP BY ();
+
+SELECT sum(DISTINCT l.n), round(avg(DISTINCT l.n), 6), count(DISTINCT l.n)
+FROM bench_num_l l JOIN bench_num_r r ON l.ref = r.id
+GROUP BY ();
+```
+
+比较 `2c451444` 与本次修改。两个版本都用 GCC 13.3、C++17、`-O0`，把本地客户端和服务器固定在同一逻辑 CPU。每种组合每轮先预热两次，再交错计时六次，以普通查询协议接收完整结果。用 `EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF)` 单独核对分组节点，两版均只用一批组，不做组分批。内存数字是 `groupPeakBytes` 估算，不含去重排序器缓冲、连接或整个进程的内存。
+
+| 输入行数 | 普通统计旧版 | 普通统计新版 | 去重统计旧版 | 去重统计新版 | 新版交给去重排序的记录数 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 264.57 KiB | 0.76 KiB | 396.73 KiB | 0.93 KiB | 1,536 |
+| 1,024 | 528.57 KiB | 0.76 KiB | 792.73 KiB | 0.93 KiB | 3,072 |
+
+| 输入行数 | 轮次 | 普通统计旧版 | 普通统计新版 | 去重统计旧版 | 去重统计新版 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 1 | 214.1 ms | 190.2 ms | 5,848.3 ms | 181.6 ms |
+| 512 | 2 | 265.9 ms | 164.3 ms | 5,711.0 ms | 229.6 ms |
+| 1,024 | 1 | 343.7 ms | 237.9 ms | 22,436.5 ms | 328.4 ms |
+| 1,024 | 2 | 405.3 ms | 250.9 ms | 21,168.3 ms | 341.9 ms |
+
+普通统计在 1,024 行的两轮中耗时少约 31%–38%。同样大小的去重统计不再逐个比较已见数值，即使归并写盘，耗时仍从 21.2–22.4 秒降为 0.33–0.34 秒。这是与上一个本库版本对照的单组低内存测试，不代表其他分组、发布构建或与 PostgreSQL 的速度差距。[正确性及恢复测试](test-report.md#prepared-numeric-reductions-20261211)
+
 <a id="prepared-integer-reductions-cost-20261211"></a>
 ## 2026-12-11 · 连接后算整数总和、平均值与去重
 

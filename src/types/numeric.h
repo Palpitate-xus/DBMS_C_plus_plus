@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -19,6 +20,7 @@ public:
 // sequence of decimal digits; `scale` is the number of digits after the
 // decimal point.  Values are kept normalized (no leading/trailing zeros).
 class Numeric {
+    friend class NumericAggregateSum;
 public:
     enum class RoundingMode { HalfUp };
 
@@ -37,6 +39,7 @@ public:
 
     int precision() const { return precision_; }
     int scale() const { return scale_; }
+    size_t allocatedDigitBytes() const noexcept { return digits_.capacity() * sizeof(uint8_t); }
 
     std::string toString() const;
 

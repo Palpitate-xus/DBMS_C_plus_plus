@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 分组后的十进制统计与去重
+
+PostgreSQL 18.6 分开累计小数的正数与负数，在求出最终结果前不会逐行往返转换成文本。需要去重的聚合可以先排序。SQLite 的 `decimal_sum()` 扩展也支持精确小数累计。DuckDB 的 `DECIMAL` 加法是精确的，但普通小数除法使用近似浮点数，不能直接作为此处平均值小数位数的参考。[PostgreSQL 十进制汇总](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c) · [PostgreSQL 去重聚合](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 十进制扩展](https://sqlite.org/floatingpoint.html#the_decimal_c_extension) · [DuckDB 小数类型](https://duckdb.org/docs/stable/sql/data_types/numeric.html#fixed-point-decimals)
+
+本库用十进制分段累计，不必保留每条输入。分组中受支持的 `numeric` 去重先排序，再按数值比较相邻记录。原有结果精度上限、未支持的排序参数类型及通用并行聚合仍是差距。[验证](test-report.md#prepared-numeric-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-numeric-reductions-cost-20261211)
+
 ## 2026-12-11 · 不保存每一行也能统计整数
 
 PostgreSQL 18.6 的 `AVG(bigint)` 累计整数总和和计数，并在最后计算平均值。它的普通聚合可以把需要去重的输入交给排序器。SQLite 的 `avg()` 返回浮点结果，不能直接用来对照 PostgreSQL 的十进制输出。DuckDB 也把统计实现分成更新状态和产出结果，在支持时再合并各份状态。[PostgreSQL 整数平均值](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c) · [PostgreSQL 去重聚合](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 汇总函数](https://www.sqlite.org/lang_aggfunc.html) · [DuckDB 汇总状态](https://github.com/duckdb/duckdb/blob/main/extension/core_functions/aggregate/README.md)

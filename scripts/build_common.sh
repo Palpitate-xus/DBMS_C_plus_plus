@@ -301,6 +301,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/sql_value_keyword_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/prepared_global_aggregate_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/prepared_integer_reduction_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/prepared_numeric_reduction_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/cte_inherited_comparison_owner_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/cte_duplicate_name_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/cte_stored_query_namespace_protocol_e2e_test.py)

@@ -443,7 +443,7 @@ Numeric Numeric::operator-() const {
 
 int Numeric::compare(const Numeric& rhs) const {
     if (nan_ || rhs.nan_) {
-        // Treat NaN as unordered: less than everything.
+        // PostgreSQL sorts NaN above all other numeric values.
         if (nan_ && rhs.nan_) return 0;
         return nan_ ? 1 : -1;
     }
@@ -657,12 +657,19 @@ Numeric Numeric::subMagnitudes(const Numeric& a, const Numeric& b) {
 }
 
 int Numeric::compareMagnitudes(const Numeric& a, const Numeric& b) {
-    int targetScale = std::max(a.scale_, b.scale_);
-    std::vector<uint8_t> av = a.digits_;
-    std::vector<uint8_t> bv = b.digits_;
-    if (a.scale_ < targetScale) av.insert(av.end(), targetScale - a.scale_, 0);
-    if (b.scale_ < targetScale) bv.insert(bv.end(), targetScale - b.scale_, 0);
-    return cmpDigitVectors(av, bv);
+    const bool aZero = a.sign() == 0, bZero = b.sign() == 0;
+    if (aZero || bZero) return static_cast<int>(bZero) - static_cast<int>(aZero);
+    // The first significant digits align when the decimal weights match.
+    // Missing trailing digits compare as zeros without materializing pads.
+    const auto aw = static_cast<int64_t>(a.digits_.size()) - a.scale_;
+    const auto bw = static_cast<int64_t>(b.digits_.size()) - b.scale_;
+    if (aw != bw) return aw < bw ? -1 : 1;
+    for (size_t i = 0, n = std::max(a.digits_.size(), b.digits_.size()); i < n; ++i) {
+        const auto av = i < a.digits_.size() ? a.digits_[i] : 0;
+        const auto bv = i < b.digits_.size() ? b.digits_[i] : 0;
+        if (av != bv) return av < bv ? -1 : 1;
+    }
+    return 0;
 }
 
 Numeric Numeric::multiplyMagnitudes(const Numeric& a, const Numeric& b) {

@@ -9,8 +9,6 @@
 
 namespace dbms::integer_reduction_detail {
 
-enum class Kind { Buffered, Count, Sum, Mean, Minimum, Maximum, Bits, All, Any };
-
 // int64 inputs times at most INT64_MAX rows fit in a signed 128-bit sum.
 // Never round integer inputs through a binary floating-point carrier.
 struct State {
