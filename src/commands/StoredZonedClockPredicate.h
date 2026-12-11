@@ -23,7 +23,7 @@ std::optional<std::string> constantStoredZonedClockInput(StorageEngine& engine,
 void validateStoredZonedClockComparisonInput(const Column& column, const std::string& value);
 
 struct StoredBtreeRange {
-    enum class Key { ZonedClock, ObjectNumber };
+    enum class Key { ZonedClock, ObjectNumber, Clock, Timestamp, ZonedTimestamp };
     std::string column;
     int64_t lower = INT64_MIN;
     int64_t upper = INT64_MAX;
@@ -32,6 +32,18 @@ struct StoredBtreeRange {
     static StoredBtreeRange fullDomain(std::string column, Key key);
     bool matches(const std::string& value) const;
 };
+
+inline std::optional<StoredBtreeRange::Key> storedBtreePageKey(Oid oid) {
+    using Key = StoredBtreeRange::Key;
+    switch (oid) {
+        case 26: return Key::ObjectNumber;
+        case 1083: return Key::Clock;
+        case 1114: return Key::Timestamp;
+        case 1184: return Key::ZonedTimestamp;
+        case 1266: return Key::ZonedClock;
+        default: return std::nullopt;
+    }
+}
 
 bool completeStoredBtreeIndex(StorageEngine& engine, const std::string& database,
     const TableSchema& schema, const Column& column, StoredBtreeRange::Key key);

@@ -7223,15 +7223,15 @@ static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
         const std::string& database, const SelectStmt& select,
         const QueryColumnBinding& key, const TableSchema& schema, const PreparedQuery& query) {
     const auto count = simplePageDemand(select, true);
+    const auto kind = storedBtreePageKey(key.typeOid);
     if (!count || *count > StoredBtreeOrder::maxRows || key.columnOrdinal >= schema.len() ||
-        (key.typeOid != 1266 && key.typeOid != 26) || !key.typeMetadata ||
+        !kind || !key.typeMetadata ||
         key.typeMetadata->actualOid != key.typeOid || key.typeMetadata->codecOid != key.typeOid)
         return {};
     const auto& column = schema.cols[key.columnOrdinal];
-    const auto kind = key.typeOid == 26 ? StoredBtreeRange::Key::ObjectNumber : StoredBtreeRange::Key::ZonedClock;
-    if (!completeStoredBtreeIndex(engine, database, schema, column, kind)) return {};
+    if (!completeStoredBtreeIndex(engine, database, schema, column, *kind)) return {};
     const auto& order = select.orderBy.front();
-    BtreePageSpec page{StoredBtreeRange::fullDomain(column.dataName, kind),
+    BtreePageSpec page{StoredBtreeRange::fullDomain(column.dataName, *kind),
         {*count, !order.asc, order.nullsFirst, false, select.withTies}};
     if (select.whereClause) {
         const auto* test = dynamic_cast<const UnaryOpExpr*>(select.whereClause.get());
@@ -7242,7 +7242,7 @@ static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
             reference->binding->sourceOrdinal != key.sourceOrdinal ||
             reference->binding->columnOrdinal != key.columnOrdinal) {
             auto range = storedBtreeRange(engine, database, schema, select.whereClause.get(), key.sourceOrdinal, true, &query);
-            if (!range || range->column != column.dataName || range->key != kind) return {};
+            if (!range || range->column != column.dataName || range->key != *kind) return {};
             page.range = std::move(*range);
         }
         page.order.excludesNulls = true;
@@ -7255,7 +7255,7 @@ static std::optional<BtreePageSpec> btreePageSpec(StorageEngine& engine,
 bool mayUseStoredBtreePage(StorageEngine& engine, const std::string& database,
                                const PreparedQuery& query, const SelectStmt& select) {
     const auto key = directPageOrder(query, select, true);
-    if (!key || (key->typeOid != 1266 && key->typeOid != 26)) return false;
+    if (!key || !storedBtreePageKey(key->typeOid)) return false;
     const auto* relation = integerPageRelation(query, select, *key);
     if (!relation) return false;
     const auto table = relation->relationSchema.empty() || relation->relationSchema == "public" ? relation->relationName
@@ -7387,7 +7387,8 @@ public:
     }
     std::string preparedPlanNodeName() const override {
         if (range_.key == StoredBtreeRange::Key::ObjectNumber) return order_ ? "OidIndexPage" : "OidRangeScan";
-        return order_ ? "ZonedClockIndexPage" : "ZonedClockRangeScan";
+        if (range_.key == StoredBtreeRange::Key::ZonedClock) return order_ ? "ZonedClockIndexPage" : "ZonedClockRangeScan";
+        return order_ ? "TemporalIndexPage" : "TemporalRangeScan";
     }
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         std::map<std::string, std::string> attributes{{"usedIndex", usedIndex_ ? "true" : "false"}, {"column", range_.column}};
@@ -7789,7 +7790,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
     };
     if (physical && typeid(*physical) == typeid(TableScanOp) && physical->tableName() == schema.tablename) {
         const auto orderKey = directPageOrder(*query, *select, true);
-        if (orderKey && (orderKey->typeOid == 1266 || orderKey->typeOid == 26) &&
+        if (orderKey && storedBtreePageKey(orderKey->typeOid) &&
             integerPageRelation(*query, *select, *orderKey)) {
             if (auto page = btreePageSpec(*engine, database, *select, *orderKey, schema, *query)) {
                 return std::make_unique<StoredBtreeRangeScanOp>(*engine, database, schema,

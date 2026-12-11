@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 时间索引可直接读一小页
+
+用现有索引按微秒找到时间端点，再核对当前页需要的记录及边界并列值。不改旧索引的编码。只有 `LIMIT + OFFSET` 不超过 512 时才考虑这条路径。无法确认当前事务看到的数据与索引相符、索引没有本页需要的空值、需要读取大量并列行或只能找到部分索引时，仍按原计划读取。此项不涵盖多列索引排序。[用法](MANUAL.md#latest-events-with-index) · [验证](test-report.md#temporal-index-page-20261211) · [耗时](performance-report-2026-10-30.md#temporal-index-page-cost-20261211)
+
 ## 2026-12-11 · 按实际时间值排顺序
 
 普通时间排序不再把带小数秒的值交给只能识别整秒的比较器。普通查询和集合查询的排序先准备数值键，内存比较和写盘合并复用同一个键。受测的 `DISTINCT ON`、`FETCH ... WITH TIES` 和 `UNION ALL` 使用与排序一致的并列规则。现有索引文件和行格式没有变化。[用法](MANUAL.md#sort-by-event-time) · [验证](test-report.md#temporal-order-20261211) · [耗时](performance-report-2026-10-30.md#temporal-order-cost-20261211)

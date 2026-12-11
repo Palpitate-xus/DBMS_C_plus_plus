@@ -37733,17 +37733,32 @@ static bool ordinaryOidColumn(const Column& column) {
         !column.isArray && !column.isVariableLength && !column.generatedKind && column.domainName.empty();
 }
 
+static Oid storedTemporalRangeType(const Column& column) {
+    if (column.isArray || column.isVariableLength || column.generatedKind || !column.domainName.empty() ||
+        column.storageCodec != Column::StorageCodec::TemporalMicros || column.dsize != sizeof(int64_t)) return 0;
+    if (column.dataType == "time") return 1083;
+    if (column.dataType == "timestamp" || column.dataType == "datetime") return 1114;
+    if (column.dataType == "timestamptz") return 1184;
+    return 0;
+}
+
+static Oid storedBtreeRangeType(const Column& column) {
+    if (ordinaryZonedClockColumn(column)) return 1266;
+    if (ordinaryOidColumn(column)) return 26;
+    return storedTemporalRangeType(column);
+}
+
 bool completeStoredBtreeIndex(StorageEngine& engine, const std::string& database,
     const TableSchema& schema, const Column& column, StoredBtreeRange::Key key) {
-    if (key == StoredBtreeRange::Key::ObjectNumber)
-        return ordinaryOidColumn(column) && completeStoredRangeIndex(engine, database, schema, column);
-    return ordinaryZonedClockColumn(column) && completeStoredZonedClockIndex(engine, database, schema, column);
+    if (storedBtreePageKey(storedBtreeRangeType(column)) != key) return false;
+    if (key == StoredBtreeRange::Key::ZonedClock)
+        return completeStoredZonedClockIndex(engine, database, schema, column);
+    return completeStoredRangeIndex(engine, database, schema, column);
 }
 
 static const Column* storedBtreeRangeColumn(const TableSchema& schema, const std::string& name) {
     for (size_t i = 0; i < schema.len(); ++i)
-        if (schema.cols[i].dataName == name &&
-            (ordinaryZonedClockColumn(schema.cols[i]) || ordinaryOidColumn(schema.cols[i]))) return &schema.cols[i];
+        if (schema.cols[i].dataName == name && storedBtreeRangeType(schema.cols[i])) return &schema.cols[i];
     return nullptr;
 }
 
@@ -37756,6 +37771,8 @@ static std::optional<int64_t> storedZonedClockOrder(std::string_view input) {
 StoredBtreeRange StoredBtreeRange::fullDomain(std::string column, Key key) {
     if (key == Key::ObjectNumber)
         return {std::move(column), 0, std::numeric_limits<Oid>::max(), key};
+    if (key == Key::Clock)
+        return {std::move(column), 0, temporal_storage_detail::MicrosPerDay, key};
     return {std::move(column), INT64_MIN, INT64_MAX, key};
 }
 
@@ -37764,18 +37781,25 @@ bool StoredBtreeRange::matches(const std::string& value) const {
         const auto oid = stored_regtype_detail::rawOid(value);
         return lower <= oid && oid <= upper;
     }
-    const auto key = storedZonedClockOrder(value);
-    return key && lower <= *key && *key <= upper;
+    const auto number = key == Key::ZonedClock ? storedZonedClockOrder(value) :
+        key == Key::Clock ? temporal_storage_detail::parseTimeMicros(value) :
+        temporal_storage_detail::parseTimestampMicros(value);
+    return number && lower <= *number && *number <= upper;
 }
 
 static bool addStoredBtreeBound(StoredBtreeRange& range, const Column& column,
                                std::string_view op, int64_t key) {
     if (!range.column.empty() && range.column != column.dataName) return false;
-    if (range.column.empty())
-        range = StoredBtreeRange::fullDomain(column.dataName, ordinaryOidColumn(column)
-            ? StoredBtreeRange::Key::ObjectNumber : StoredBtreeRange::Key::ZonedClock);
-    // Both supported key types lie strictly within the int64 endpoints.
-    // An exclusive comparison against an OID endpoint produces an empty range.
+    if (range.column.empty()) {
+        const auto kind = storedBtreePageKey(storedBtreeRangeType(column));
+        if (!kind) return false;
+        range = StoredBtreeRange::fullDomain(column.dataName, *kind);
+    }
+    if ((op == ">" && key == INT64_MAX) || (op == "<" && key == INT64_MIN)) {
+        range.lower = INT64_MAX;
+        range.upper = INT64_MIN;
+        return true;
+    }
     if (op.front() == '<') range.upper = std::min(range.upper, key - (op == "<"));
     else range.lower = std::max(range.lower, key + (op == ">"));
     return true;
@@ -37831,6 +37855,62 @@ static std::optional<int64_t> constantStoredOidOrder(StorageEngine& engine,
     }
 }
 
+static std::optional<int64_t> constantStoredTemporalOrder(StorageEngine& engine, const std::string& database,
+        const Column& column, const Expr* input, const PreparedQuery* query) {
+    if (!input || input->preparedSubquery) return {};
+    const std::string type = column.dataType == "datetime" ? "timestamp" : column.dataType;
+    if (const auto* parameter = dynamic_cast<const ParameterExpr*>(input)) {
+        if (!query || parameter->origin != ParameterOrigin::StatementInput ||
+            parameter->slot >= query->parameters.size() || parameter->declaredType != type) return {};
+        const auto& value = query->parameters[parameter->slot];
+        if (value.isNull || value.typeName != type) return {};
+        return temporalColumnMicros(column, value.value);
+    }
+    const Expr* operand = input;
+    std::string explicitType;
+    if (const auto* cast = dynamic_cast<const CastExpr*>(input)) {
+        explicitType = cast->typeName;
+        operand = cast->operand.get();
+    } else if (const auto* cast = dynamic_cast<const BinaryOpExpr*>(input); cast && cast->op == "::") {
+        const auto* target = dynamic_cast<const LiteralExpr*>(cast->right.get());
+        if (!target || target->preparedSubquery) return {};
+        explicitType = target->value;
+        operand = cast->left.get();
+    }
+    const auto* literal = dynamic_cast<const LiteralExpr*>(operand);
+    if (!literal || literal->preparedSubquery || literal->value.size() < 2 ||
+        literal->value.front() != '\'' || literal->value.back() != '\'') return {};
+    const bool unknown = literal->typeName.empty() || literal->typeName == "unknown";
+    if (!unknown) {
+        if (operand != input) return {};
+        explicitType = literal->typeName;
+    }
+    const auto raw = SQLParser::toLower(trim(literal->value.substr(1, literal->value.size() - 2)));
+    if (raw == "now" || raw == "today" || raw == "tomorrow" || raw == "yesterday") return {};
+    try {
+        if (!explicitType.empty()) {
+            const auto catalog = engine.catalogService().metadataSnapshot(database);
+            const auto declared = resolveDeclaredTypeName(explicitType, &catalog, currentSession());
+            if (declared.typeOid != storedTemporalRangeType(column)) return {};
+        }
+        ExprEvaluator evaluator;
+        evaluator.setCurrentDB(database);
+        auto value = evaluator.eval(input, RowContext{});
+        if (value.isNull) return {};
+        if (literal == input && unknown) {
+            // Compare an unknown literal to the column's type, without its
+            // typmod. A threshold must not be rounded like an inserted value.
+            std::string canonical;
+            if (!normalizeTemporalColumn(column, value.value, canonical, false)) return {};
+            return temporalColumnMicros(column, canonical);
+        }
+        if (ExprHelper::canonicalResultTypeName(value.typeName) != type) return {};
+        return temporalColumnMicros(column, value.value);
+    } catch (const DbError&) {
+        return {}; // Preserve the original evaluator's error timing.
+    }
+}
+
 static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& database,
         const TableSchema& schema, const Expr* predicate, std::optional<size_t> sourceOrdinal,
         StoredBtreeRange& range, const PreparedQuery* query = nullptr) {
@@ -37838,18 +37918,22 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
     const auto columnOf = [&](const Expr* expression) -> const Column* {
         const auto* ref = dynamic_cast<const ColumnRefExpr*>(expression);
         if (!ref || ref->generatedRead || ref->generatedBaseDeclaration) return nullptr;
-        if (!sourceOrdinal)
-            return ref->table.empty() && ref->schema.empty() ? storedBtreeRangeColumn(schema, ref->column) : nullptr;
+        if (!sourceOrdinal) {
+            const auto* column = ref->table.empty() && ref->schema.empty()
+                ? storedBtreeRangeColumn(schema, ref->column) : nullptr;
+            return column && !storedTemporalRangeType(*column) ? column : nullptr;
+        }
         const auto& binding = ref->binding;
         if (!binding || binding->scopeDepth || binding->mergedUsing || binding->sourceOrdinal != *sourceOrdinal ||
             binding->columnOrdinal >= schema.len() || !binding->typeMetadata) return nullptr;
         const auto& column = schema.cols[binding->columnOrdinal];
-        const Oid oid = ordinaryZonedClockColumn(column) ? 1266 : ordinaryOidColumn(column) ? 26 : 0;
+        const auto oid = storedBtreeRangeType(column);
         return oid && oid == binding->typeMetadata->actualOid && oid == binding->typeMetadata->codecOid
             ? &column : nullptr;
     };
     const auto keyOf = [&](const Column& column, const Expr* input) -> std::optional<int64_t> {
         if (ordinaryOidColumn(column)) return constantStoredOidOrder(engine, database, input, query);
+        if (storedTemporalRangeType(column)) return constantStoredTemporalOrder(engine, database, column, input, query);
         const auto value = constantStoredZonedClockInput(engine, database, input);
         return value ? storedZonedClockOrder(*value) : std::nullopt;
     };
@@ -37862,7 +37946,10 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
         const auto* left = columnOf(binary->left.get());
         const auto* column = left ? left : columnOf(binary->right.get());
         if (!column) return false;
-        const auto operands = ordinaryOidColumn(*column) ? "(oid,oid)" : "(timetz,timetz)";
+        std::string type = ordinaryOidColumn(*column) ? "oid" : "timetz";
+        if (storedTemporalRangeType(*column))
+            type = column->dataType == "datetime" ? "timestamp" : column->dataType;
+        const auto operands = "(" + type + "," + type + ")";
         if (binary->comparison && (!binary->comparison->strict || binary->comparison->enumTypeOid ||
             binary->comparison->identity != "builtin-comparison:" + op + operands)) return false;
         const auto key = keyOf(*column, left ? binary->right.get() : binary->left.get());
@@ -37918,7 +38005,7 @@ std::optional<StoredBtreeRange> storedBtreeRange(StorageEngine& engine,
         if (!isOrderedRangeOp(condition.op) || !condition.decodedLiteralRhs || condition.patternIsNull ||
             (!condition.patternType.empty() && condition.patternType != "unknown")) return {};
         const auto* column = storedBtreeRangeColumn(schema, condition.colName);
-        if (!column) return {};
+        if (!column || storedTemporalRangeType(*column)) return {};
         std::optional<int64_t> key;
         if (ordinaryZonedClockColumn(*column)) {
             key = storedZonedClockOrder(condition.value);

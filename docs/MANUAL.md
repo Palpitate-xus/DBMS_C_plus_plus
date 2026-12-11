@@ -4160,6 +4160,22 @@ ORDER BY ARRAY[ROW(weight, id)];
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
 
+<a id="latest-events-with-index"></a>
+### 不用读完整张表，查最近几条日志
+
+给日志表的时间列建索引，再按时间从新到旧取几条。如果这列允许空值，可以用 `IS NOT NULL` 排除没有记录时间的日志。
+
+```sql
+CREATE INDEX event_logs_by_time ON event_logs(occurred_at);
+
+SELECT id, occurred_at FROM event_logs
+WHERE occurred_at IS NOT NULL
+ORDER BY occurred_at DESC
+LIMIT 5;
+```
+
+`event_logs` 的建表和样例数据见下一节。查询更早的一页时，可以把筛选改成 `occurred_at <` 上一页最后一个时间。多个事件时间相同且需要逐条稳定翻页时，还要按编号区分，本轮的单列索引优化不涵盖这种多列排序。[验证范围](test-report.md#temporal-index-page-20261211)
+
 <a id="sort-by-event-time"></a>
 ### 按发生时间排日志
 

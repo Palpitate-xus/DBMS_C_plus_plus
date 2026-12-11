@@ -4,6 +4,28 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="temporal-index-page-cost-20261211"></a>
+## 2026-12-11 · 时间索引取前八条的耗时
+
+PostgreSQL 可以用匹配排序列的 B 树直接取少量记录。SQLite 也可以沿索引正向或反向读取来满足排序。DuckDB 的 ART 索引不加速排序，少量结果由查询里的前 N 条优化处理。这次沿用数据库已有的 B 树键和回表校验，重点缩小读取的数据量，不改变时间存储和索引格式。[PostgreSQL 的索引排序](https://www.postgresql.org/docs/18/indexes-ordering.html) · [SQLite 的索引排序](https://www.sqlite.org/queryplanner.html#sorting_by_index) · [DuckDB 索引指南](https://duckdb.org/docs/current/guides/performance/indexing) · [DuckDB 前 N 条优化](https://duckdb.org/2024/11/14/optimizers)
+
+表 `temporal_page_cost(id int PRIMARY KEY,t timestamptz NOT NULL)` 有 768 行，`t` 从 2025-01-01 00:00:00 UTC 开始每行加一微秒。以 `id=(53*j)%768` 打乱插入顺序，每 96 行一批，完成后创建 `t` 的单列 B 树。两版都设置时区 UTC 和 `work_mem=16MB`，均由 GCC 13.3、C++17 和 `-O0` 构建，客户端与服务固定在同一 CPU。各查询预热两次，然后交替执行七次。每次核对行值、列类型、顺序和命令标签。
+
+```sql
+SELECT id FROM temporal_page_cost ORDER BY t DESC LIMIT 8;
+SELECT id FROM temporal_page_cost WHERE t < '2025-01-01 00:00:00.000384+00:00'
+ORDER BY t DESC LIMIT 8;
+SELECT id FROM temporal_page_cost ORDER BY id+0 LIMIT 8;
+```
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 | 旧版和新版读取的表行 |
+| --- | ---: | ---: | ---: |
+| 最新八条 | 67.79 ms | 32.48 ms | 768 → 8 |
+| 截止时间之前最新八条 | 122.01 ms | 32.85 ms | 768 → 8 |
+| 按整数表达式取八条 | 92.80 ms | 89.47 ms | 未对照 |
+
+两个时间查询都访问了 2 个索引节点，只回表读了 8 行。中位耗时分别降低约 52% 和 73%。新版的首轮计时有一个明显高峰，保留在七次样本中。这里只报告受测查询，不把整数排序的波动或小表结果当成整体提速。
+
 <a id="temporal-order-cost-20261211"></a>
 ## 2026-12-11 · 精确到微秒的排序耗时
 
