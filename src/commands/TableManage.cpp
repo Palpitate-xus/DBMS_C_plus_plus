@@ -31,6 +31,7 @@
 #include "common/DatabaseMetadataWrite.h"
 #include "process/StatsPersistence.h"
 #include "commands/InheritanceGraph.h"
+#include "commands/InheritanceAdjacency.h"
 #include "commands/SessionTemporaryRelation.h"
 #include "catalog/PgInheritanceCatalog.h"
 #include "catalog/PgAccessMethodCatalog.h"
@@ -70943,17 +70944,13 @@ std::vector<std::string> StorageEngine::getEnumTypeNames(const std::string& dbna
 std::vector<std::string> StorageEngine::getInheritedChildren(const std::string& dbname,
                                                              const std::string& parentName) const {
     std::vector<std::string> children;
-    auto inhPath = std::filesystem::path(dbPath(dbname)) / ".inherits";
-    if (!std::filesystem::exists(inhPath)) return children;
-    std::ifstream ifs(inhPath);
-    if (!ifs) return children;
+    const auto graph = inheritance_graph::loadAdjacency(dbPath(dbname) / ".inherits", parentName);
+    if (!graph) return children;
+    const auto direct = graph->children.find(parentName);
+    if (direct == graph->children.end()) return children;
     const session_temp::RelationVisibility visible(currentSession());
-    std::string line;
-    while (std::getline(ifs, line)) {
-        if (line.empty()) continue;
-        const auto link = inheritance_graph::parse(line);
-        if (link.parent == parentName && visible.includes(link.child)) children.emplace_back(link.child);
-    }
+    for (const auto& child : direct->second)
+        if (visible.includes(child)) children.push_back(child);
     return children;
 }
 

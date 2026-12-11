@@ -229,6 +229,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/regclass_direct_projection_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/regtype_inherited_projection_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_table_source_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/inheritance_adjacency_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_group_sort_spill_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_table_write_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_temporary_visibility_protocol_e2e_test.py)

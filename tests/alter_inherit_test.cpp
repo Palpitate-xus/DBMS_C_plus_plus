@@ -8,6 +8,7 @@
 
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
+#include "common/DbError.h"
 #include "parser/parser.h"
 #include "Session.h"
 #include "catalog/CatalogService.h"
@@ -371,13 +372,24 @@ static void test_create_inherits_metadata_failure_is_atomic() {
 
     assert(ddl.executeSql(
         "CREATE TABLE child (payload INT) INHERITS (parent)", s));
-    assert(!g_engine.tableExists(db, "child"));
-    assert(g_engine.getInheritedChildren(db, "parent").empty());
+    const auto checkNoPublication = [&](dbms::StorageEngine& engine) {
+        assert(engine.tableExists(db, "parent"));
+        assert(!engine.tableExists(db, "child"));
+        assert(fs::is_directory(inheritancePath) && fs::is_empty(inheritancePath));
+        try {
+            (void)engine.getInheritedChildren(db, "parent");
+            assert(false); // An unreadable graph must not look like an empty graph.
+        } catch (const dbms::DbError& error) {
+            assert(error.sqlState() == "58030");
+        }
+    };
+    checkNoPublication(g_engine);
     {
         dbms::StorageEngine restarted;
-        assert(!restarted.tableExists(db, "child"));
-        assert(restarted.getInheritedChildren(db, "parent").empty());
+        checkNoPublication(restarted);
     }
+    assert(fs::remove(inheritancePath));
+    assert(g_engine.getInheritedChildren(db, "parent").empty());
 
     cleanup(db);
     std::cout << "[INHERIT] CREATE metadata failure is atomic OK"

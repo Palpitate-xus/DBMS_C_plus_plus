@@ -1,5 +1,5 @@
 #include "common/OidInput.h"
-#include "commands/InheritanceGraph.h"
+#include "commands/InheritanceAdjacency.h"
 #include "commands/InheritedRelationNames.h"
 #include "commands/SessionTemporaryRelation.h"
 #include "catalog/SystemCatalogRows.h"
@@ -7127,33 +7127,17 @@ static std::vector<bool> projectedPrimaryKeyReadColumns(const PreparedSelectStat
 
 static std::vector<std::string> collectInheritedDescendants(StorageEngine& engine,
     const std::string& database, const std::string& parent, bool dataAccess) {
-    const auto path = engine.dbPath(database) / ".inherits";
-    std::error_code error;
-    const auto status = std::filesystem::symlink_status(path, error);
-    if (error == std::errc::no_such_file_or_directory) return {};
-    if (error || !std::filesystem::is_regular_file(status))
-        throw DbError("58030", "could not inspect inheritance links");
-    std::ifstream input(path);
-    if (!input) throw DbError("58030", "could not read inheritance links");
+    const auto graph = inheritance_graph::loadAdjacency(engine.dbPath(database) / ".inherits");
+    if (!graph || graph->children.find(parent) == graph->children.end()) return {};
     const session_temp::RelationVisibility visible(dataAccess ? currentSession() : nullptr);
-    std::map<std::string, std::vector<std::string>> edges;
-    std::string line;
-    while (std::getline(input, line)) {
-        if (line.empty()) continue;
-        const auto link = inheritance_graph::parse(line);
-        // Prune session-private nodes before planning, acquiring relation
-        // locks or examining a descendant's contents.
-        if (dataAccess && (!visible.includes(link.child) || !visible.includes(link.parent))) continue;
-        edges[std::string(link.parent)].emplace_back(link.child);
-    }
-    if (input.bad()) throw DbError("58030", "could not finish reading inheritance links");
+    if (dataAccess && !visible.includes(parent)) return {};
     std::set<std::string> seen{parent};
     std::vector<std::string> relations{parent};
     for (size_t i = 0; i < relations.size(); ++i) {
-        const auto children = edges.find(relations[i]);
-        if (children == edges.end()) continue;
+        const auto children = graph->children.find(relations[i]);
+        if (children == graph->children.end()) continue;
         for (const auto& name : children->second)
-            if (seen.insert(name).second) relations.push_back(name);
+            if ((!dataAccess || visible.includes(name)) && seen.insert(name).second) relations.push_back(name);
     }
     relations.erase(relations.begin());
     return relations;

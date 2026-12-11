@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 按父表复用未变化的继承关系
+
+普通查询和写入无需为每次展开重读完整关系文件。按文件身份识别替换，并用文件写入通知识别时间戳未变的原地改写。事务保存点回退、提交和启动恢复使用当前文件，临时表仍按连接过滤。`CAT-12`、`QRY-12` 保持部分实现，不代表继承与分区已经在通用查询规划器中统一。[验证](test-report.md#inheritance-adjacency-20261211) · [耗时](performance-report-2026-10-30.md#inheritance-adjacency-cost-20261211)
+
 ## 2026-12-11 · 普通继承只读写当前连接的临时子表
 
 按当前连接筛选临时子表，再决定扫描范围。普通读写不会打开其他连接的临时表，显式锁表和结构检查仍使用已登记的关系。旧临时子表的重启清理不影响保留的普通父子表。`CAT-12`、`QRY-12`、`QRY-11` 和 `WAL-08` 仍为部分实现。[验证](test-report.md#inherited-session-visibility-20261211) · [耗时](performance-report-2026-10-30.md#inherited-session-visibility-cost-20261211)

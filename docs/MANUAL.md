@@ -2665,6 +2665,10 @@ SELECT count(*) FROM ONLY products;
 
 这里的 `products` 是通过 `INHERITS` 建立继承关系的父表。第一个查询从父表和后代表的全部记录中按 `id` 取前十行。第二个查询计入后代中的记录，第三个查询只统计父表本身。也可以写作 `FROM ONLY (products)`。[适用范围](compatibility-contract.md#inherited-table-source) · [查询测试](test-report.md#inherited-table-source-20261120)
 
+<a id="inherited-table-lookups"></a>
+
+重复查询同一张表不需要调整 SQL。普通继承关系没有变化时，数据库会重复使用已读取的关系，只查找该表的子表。增加、解除或改名后会重新读取，撤销事务时也会看到恢复后的关系。`ONLY` 和临时表的可见范围不变。[测试报告](test-report.md#inheritance-adjacency-20261211)
+
 <a id="session-local-inheritance"></a>
 
 临时子表只加入创建它的连接所做的继承查询和写入。比如一个连接把待清点的货物放进自己的临时子表后，可以从总表一起查询。其他连接查询总表不会看到那批待清点货物。异常重启后，已消失的临时表不再占用继承关系，可以再次用原名字建表。`ONLY` 仍只操作指定表。显式 `LOCK TABLE` 是另一件事，不带 `ONLY` 时仍按已登记的父子关系锁表。[测试报告](test-report.md#inherited-session-visibility-20261211)
