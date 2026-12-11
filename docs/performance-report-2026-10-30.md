@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="stored-record-array-comparison-cost-20261211"></a>
+## 2026-12-11 · 按实际字段给清单排序
+
+PostgreSQL 的数组按元素比较，复合元素再按字段比较，不能把输出文字作为排序键。DuckDB 的 `LIST` 和 `STRUCT` 也从对应位置比较。SQLite 的索引记录按列比较，数字按数值排序，不按文本顺序。这些不是相同的存储结构。本库保留已声明的数组和字段类型，在普通排序中每行解析一次要比较的清单，而不是每次比较都解析两行。[PostgreSQL 数组比较](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/arrayfuncs.c#L3736-L3990) · [PostgreSQL 记录比较](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/rowtypes.c#L761-L939) · [DuckDB 清单比较](https://duckdb.org/docs/lts/sql/data_types/list#comparison-and-ordering) · [SQLite 记录排序](https://sqlite.org/fileformat.html#record_sort_order)
+
+先用同一新版调试构建的比较函数做组件对照。把 `n numeric, label text` 的记录放入下标从 `-2` 开始的数组，第二项为 `NULL`，其他项用递增数字和 `parcel-序号`。第 `i` 行第一项的值为 `i*13 % 行数`，交替写成带一位或两位小数的形式。对每批输入用同一个稳定排序比较两种方法，一种在每次比较时读两边的字段，另一种在排序前只读一次。固定逻辑 CPU，预热一轮并交替顺序采八轮，每轮核对完整顺序。96 行、每行 8 项的中位耗时由 95.4 降到 15.2 毫秒，384 行、每行 16 项由 691.0 降到 96.4 毫秒。这里不计 SQL 执行、网络或临时文件。
+
+完整查询使用同机 C++17 `-O0` 的旧版 `930c02e9` 和新版。表为 `order_cost_table(k int PRIMARY KEY, parts order_cost_item[])`，清单的元素初始为 `(n numeric, label text)`。第 `k` 行第 `j` 项的数字写作 `行数-k+j` 后加 `.00`，`j` 从 0 起，第二项为 `NULL`，其他项标签为 `parcel-两位序号-abc`。插入后给元素类型追加 `active boolean`。第一项各不相同，所以在此数据上，旧版按 `(parts[1]).n` 排序和新版按整列排序会返回相同的行序。两者在一般数据上不等价。两版固定在同一个逻辑 CPU，交换建表顺序，每轮各预热两次、测五次，核对每次返回的全部行及列类型。
+
+共 60 次计时。每格为两轮的中位耗时，单位是毫秒。
+
+| 行数 × 每行项数 | 旧版只按第一项排序，32 MB | 新版整列排序，32 MB | 新版整列排序，64 KB |
+| --- | ---: | ---: | ---: |
+| 96 × 8 | 60.3 / 51.3 | 75.9 / 75.1 | 181.7 / 202.3 |
+| 384 × 16 | 141.0 / 131.1 | 311.1 / 396.8 | 2,266.2 / 2,290.2 |
+
+整列排序有更多工作，旧版不支持相同的整列查询，所以不能把三个结果算成相同查询的提速或退步。用 64 KB 执行整列排序显著更慢，另用测试实际观察到了磁盘临时文件。这是后续值得改进的成本。如果业务只看第一项，仍应只按第一项排序。[功能测试](test-report.md#stored-record-array-comparison-20261211)
+
 <a id="stored-record-index-dependencies-cost-20261211"></a>
 ## 2026-12-11 · 保留无关索引时的字段修改耗时
 

@@ -80,6 +80,7 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
         if (const auto* record = dynamic_cast<const NamedRecordInputCast*>(node)) {
             auto text = std::make_unique<NamedRecordInputCast>();
             text->inputPlan = record->inputPlan;
+            text->arrayDeclaration = record->arrayDeclaration;
             text->convertedLiteral = record->convertedLiteral;
             target = std::move(text);
         } else if (const auto* field = dynamic_cast<const RecordFieldAssignmentCast*>(node)) {

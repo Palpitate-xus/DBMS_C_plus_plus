@@ -3983,6 +3983,23 @@ SELECT (items[1]).number, (items[1]).volume FROM parcel_dispatch WHERE tracking_
 
 沿用上面建好的 `parcel_lists`，用 `SELECT items FROM parcel_lists WHERE id = 1` 读取整张包裹清单。`psql` 仍按文字显示。如果应用程序的数据库驱动支持自定义类型，并请求二进制结果，服务端会按原类型发送清单和每项的字段。编号仍是整数，空清单、空项和整列为 `NULL` 仍可区分。旧项按现在的字段定义返回，下标从 `0` 开始时也会保留。此处只涉及读取结果，不表示客户端可以用二进制格式上传同样的数据。[测试范围](test-report.md#stored-record-array-binary-20261211)
 
+<a id="compare-whole-record-arrays"></a>
+### 比较整张包裹清单
+
+清单里的重量是数值。`1.0` 和 `1.00` 看起来不同，但比较时相等。
+
+```sql
+CREATE TYPE weighed_parcel AS (weight numeric, label text);
+CREATE TABLE weighed_orders (id int PRIMARY KEY, items weighed_parcel[]);
+INSERT INTO weighed_orders VALUES
+    (1, '{"(1.0,纸箱)"}'), (2, '{"(1.00,纸箱)"}'),
+    (3, '{"(10,布袋)"}'), (4, '{"(2,布袋)"}');
+SELECT id FROM weighed_orders WHERE items = '{"(1.00,纸箱)"}' ORDER BY id;
+SELECT id FROM weighed_orders ORDER BY items, id;
+```
+
+第一条查询返回 `1, 2`，第二条返回 `1, 2, 4, 3`。数据库依次比较清单里的记录和每条记录的字段，内容相同时还会区分清单的大小、维数和下标。受测查询及 `UPDATE`、`DELETE` 条件使用实际字段比较，不把已有索引里的文本键当成结果。这不等于相关索引已经能按清单排序或判断唯一性。[测试范围](test-report.md#stored-record-array-comparison-20261211)
+
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段
 

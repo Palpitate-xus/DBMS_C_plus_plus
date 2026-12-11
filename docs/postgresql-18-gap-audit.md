@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 命名记录数组按字段比较和排序
+
+普通表的受测 `SELECT`、`UPDATE`、`DELETE` 比较实际的数组及记录字段，而非显示字符串。排序可复用已解码的比较键并在实际写入临时文件后正确合并。`TYPE-16`、`TYPE-17`、`QRY-06` 保持部分实现。仍需解决相关索引的键格式、唯一性和类型变更重建。[验证](test-report.md#stored-record-array-comparison-20261211) · [耗时](performance-report-2026-10-30.md#stored-record-array-comparison-cost-20261211)
+
 ## 2026-12-11 · 普通表有无关索引时也能改变记录字段
 
 合并同一命名类型在普通列、清单和内层记录中的全部实际使用位置，再检查各索引的键、附带列和条件。无关索引的对象编号、文件和查询结果不变。索引实际使用变更列，或条件无法证明无关时仍拒绝。`TYPE-16`、`TYPE-17`、`CAT-02`、`CAT-07` 保持部分实现。相关索引重建、依赖视图、域和字段类型变更未完成。[验证](test-report.md#stored-record-index-dependencies-20261211) · [耗时](performance-report-2026-10-30.md#stored-record-index-dependencies-cost-20261211)

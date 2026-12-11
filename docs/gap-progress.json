@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Compare and sort stored named-record arrays using declared fields",
+      "gap_ids": ["TYPE-16", "TYPE-17", "QRY-06"],
+      "status": "partial",
+      "evidence": ["src/parser/query_binding.cpp", "src/expression/ExprEvaluator.cpp", "src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_record_array_comparison_protocol_e2e_test.py"],
+      "verification": [
+        "PostgreSQL 18.6 comparison covers typed and unknown literals, numerical equivalence, nested arrays, dimensions, SQL NULL and mutation predicates. The physical comparator remains correct with a legacy index present and after old-directory upgrades, committed recovery and an observed sort spill.",
+        "Sort keys can retain decoded fields once. The legacy index does not certify typed equality, order or uniqueness. The change does not implement related index rebuild or binary parameters."
+      ]
+    },
+    {
       "issue": "2026-12-11 Preserve independent indexes while evolving stored record shapes",
       "gap_ids": ["TYPE-16", "TYPE-17", "CAT-02", "CAT-07"],
       "status": "partial",

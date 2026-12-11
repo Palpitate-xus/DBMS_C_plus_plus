@@ -835,8 +835,10 @@ public:
                 plan->literalInputAvailable = false;
                 continue;
             }
-            if (namedRecordInputType(type)) {
-                field.record = namedRecordInputPlan(type, depth + 1);
+            const auto element = namedRecordArrayElement(type);
+            if (namedRecordInputType(type) || element) {
+                if (element) field.recordArray = type;
+                field.record = namedRecordInputPlan(element ? element : type, depth + 1);
                 if (!field.record->literalInputAvailable) plan->literalInputAvailable = false;
             } else if (member.enumType) {
                 const auto labels = metadata.enumType
@@ -861,10 +863,13 @@ public:
     }
 
     void bindNamedRecordText(ExprPtr& node, ExprPtr* operand, DatumTypePtr target,
-                             const std::string& source, const std::string& spelling, bool assignment = false) {
-        if (!namedRecordInputType(target)) return;
+                             const std::string& source, const std::string& spelling, bool assignment = false,
+                             bool comparisonLiteral = false) {
+        const auto element = namedRecordArrayElement(target);
+        if (!namedRecordInputType(target) && !element) return;
         const auto* originalValue = operand ? operand->get() : node.get();
-        if (expressionTypeOid(originalValue) == target->actualOid || source == target->qualifiedScalarName)
+        const auto outputName = element ? element->qualifiedScalarName + "[]" : target->qualifiedScalarName;
+        if (expressionTypeOid(originalValue) == target->actualOid || source == outputName)
             return;
         const auto base = common_type_detail::canonical(metadata.baseType
             ? metadata.baseType(source, expressionTypeOid(originalValue)) : source);
@@ -874,9 +879,10 @@ public:
         input->sourceBegin = node->sourceBegin;
         input->sourceEnd = node->sourceEnd;
         input->typeName = spelling;
-        input->inputPlan = namedRecordInputPlan(target);
+        if (element) input->arrayDeclaration = target;
+        input->inputPlan = namedRecordInputPlan(element ? element : target);
         input->operand = operand ? std::move(*operand) : std::move(node);
-        if (base == "unknown" && input->inputPlan->literalInputAvailable) {
+        if (base == "unknown" && input->inputPlan->literalInputAvailable && (!element || comparisonLiteral)) {
             const auto* literal = dynamic_cast<const LiteralExpr*>(input->operand.get());
             if (literal && !literal->preparedSubquery && literal->typeName.empty() &&
                 !literal->value.empty() && (literal->value.front() == '\'' || SQLParser::toLower(literal->value) == "null")) {
@@ -1601,7 +1607,7 @@ public:
                 validateRegtypeInputCast(left,castType);
                 validateRecordInputCast(left,castType,binary->left.get());
                 if (const auto declaration = valueTypeMetadata.find(node.get()); declaration != valueTypeMetadata.end() &&
-                    namedRecordInputType(declaration->second)) {
+                    (namedRecordInputType(declaration->second) || namedRecordArrayElement(declaration->second))) {
                     bindNamedRecordText(node, &binary->left, declaration->second, left, type->value);
                     return castType;
                 }
@@ -1772,6 +1778,35 @@ public:
             const auto leftBase=ExprHelper::canonicalResultTypeName(left);
             const auto rightBase=ExprHelper::canonicalResultTypeName(right);
             if(comparisons.count(binary->op)) {
+                const auto leftDeclaration = common_type_detail::array(leftBase) ? datumMetadata(left, binary->left.get()) : DatumTypePtr{};
+                const auto rightDeclaration = common_type_detail::array(rightBase) ? datumMetadata(right, binary->right.get()) : DatumTypePtr{};
+                const auto leftRecordArray = namedRecordArrayElement(leftDeclaration);
+                const auto rightRecordArray = namedRecordArrayElement(rightDeclaration);
+                const auto parameterNeedsType = [](const Expr* expression, const std::string& type) {
+                    return type == "unknown" && dynamic_cast<const ParameterExpr*>(expression);
+                };
+                if ((leftRecordArray || rightRecordArray) && !parameterNeedsType(binary->left.get(), left) &&
+                    !parameterNeedsType(binary->right.get(), right)) {
+                    const auto source = leftRecordArray ? leftDeclaration : rightDeclaration;
+                    const auto targetName = (leftRecordArray ? leftRecordArray : rightRecordArray)->qualifiedScalarName + "[]";
+                    const auto literal = [](const Expr* expression, const std::string& type) {
+                        const auto* value = dynamic_cast<const LiteralExpr*>(expression);
+                        return type == "unknown" && value && value->typeName.empty() && !value->preparedSubquery;
+                    };
+                    if (!leftRecordArray && literal(binary->left.get(), left))
+                        bindNamedRecordText(binary->left, nullptr, source, left, targetName, false, true);
+                    else if (!rightRecordArray && literal(binary->right.get(), right))
+                        bindNamedRecordText(binary->right, nullptr, source, right, targetName, false, true);
+                    else if (!leftRecordArray || !rightRecordArray || leftDeclaration->actualOid != rightDeclaration->actualOid)
+                        throw DbError("42883", "operator does not exist: " + left + " " + binary->op + " " + right);
+                    QueryComparisonBinding binding;
+                    binding.identity = std::string(namedRecordArrayComparison) + std::to_string(source->actualOid);
+                    binding.op = binary->op == "IS DISTINCT FROM" || binary->op == "IS NOT DISTINCT FROM" ? "=" : binary->op;
+                    binding.leftType = binding.rightType = targetName;
+                    binding.strict = true;
+                    binary->comparison = std::move(binding);
+                    return "boolean";
+                }
                 binary->comparison=enumComparison(binary->op,binary->left,binary->right,left,right);
                 const auto metadataInput=[](const Expr* value) {
                     const auto* input=dynamic_cast<const ParameterExpr*>(value);

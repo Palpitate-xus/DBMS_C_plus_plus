@@ -22,6 +22,8 @@
 #include "executor/SortSpill.h"
 #include "executor/BoundedSortRuns.h"
 #include "executor/TypedSortSpill.h"
+#include "expression/NamedRecordInput.h"
+#include "expression/StoredRecordArrayKeys.h"
 #include "executor/PreparedWindowSpec.h"
 #include "storage/StoredIntegerField.h"
 #include "executor/WindowKernel.h"
@@ -1144,6 +1146,13 @@ static bool supportsPreparedArrayOrder(const std::string& type) {
     return orderedTypes.count(type) != 0;
 }
 
+static bool sameNamedRecordArray(const ExprValue& a, const ExprValue& b) {
+    if (!a.compound || !b.compound) return false;
+    const auto& left = a.compound->type;
+    const auto& right = b.compound->type;
+    return namedRecordArrayElement(left) && namedRecordArrayElement(right) && left->actualOid == right->actualOid;
+}
+
 static bool isWalPositionOrderType(std::string_view type) {
     return type == "pg_lsn" || type == "pg_catalog.pg_lsn";
 }
@@ -1215,7 +1224,7 @@ static int comparePreparedOrderValues(ExprEvaluator& evaluator,
         if (!order) throw DbError("22007", "invalid time with time zone sort key");
         return *order;
     }
-    if (type == rightType && supportsPreparedArrayOrder(type))
+    if ((type == rightType && supportsPreparedArrayOrder(type)) || sameNamedRecordArray(left, right))
         return ExprEvaluator::compareArrayValues(left, right);
     if ((type == "real" || type == "double precision") &&
         type == rightType) {
@@ -1865,6 +1874,7 @@ public:
         // Strip neither the field values nor their declarations. The sort-run
         // codec owns both, so in-memory comparisons and merge passes agree.
         if (a.recordFields && b.recordFields) return record_order::compare(a, b);
+        if (sameNamedRecordArray(a, b)) return ExprEvaluator::compareArrayValues(a, b);
         auto& entry=entries_.at(index);
         if(!entry.ready || entry.leftType!=a.typeName || entry.rightType!=b.typeName ||
            entry.leftCollation!=a.collation || entry.rightCollation!=b.collation) {
@@ -2157,6 +2167,9 @@ public:
                         row.targets[key.target] = state_->evaluate(state_->targets[key.target], context);
                     row.keys.push_back(*row.targets[key.target]);
                 } else row.keys.push_back(state_->evaluate(key.expression, context));
+                // Own parsed array fields once per genuine key. The bound
+                // comparator and subsequent spill merges can reuse them.
+                compound_value_detail::retainStoredRecordArrayKey(row.keys.back());
             }
             // Decode fixed-width keys once, after evaluating the original
             // expression. Comparisons and spill merges can reuse the key.
@@ -2211,7 +2224,8 @@ public:
                 continue;
             }
             const auto type = ExprHelper::canonicalResultTypeName(a.typeName);
-            if (supportsPreparedArrayOrder(type) && type == ExprHelper::canonicalResultTypeName(b.typeName)) {
+            if ((supportsPreparedArrayOrder(type) && type == ExprHelper::canonicalResultTypeName(b.typeName)) ||
+                sameNamedRecordArray(a, b)) {
                 if (ExprEvaluator::compareArrayValues(a, b)) return false;
                 continue;
             }

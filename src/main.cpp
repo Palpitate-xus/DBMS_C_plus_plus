@@ -19,6 +19,7 @@
 #include "catalog/PgPublicationTables.h"
 #include "catalog/PgDefaultCatalog.h"
 #include "expression/ArrayDatumInput.h"
+#include "expression/NamedRecordInput.h"
 #include "expression/StoredRegtypeValue.h"
 #include "expression/StoredReferenceOutput.h"
 #include "network/SimpleQueryResultScope.h"
@@ -23703,14 +23704,14 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
     // retained whole-query AST, not a later legacy parser with another TEMP
     // namespace or a discarded preparation-time operand coercion.
     dbms::ExprEvaluator routineMetadata;routineMetadata.setCurrentDB(session.currentDB);
-    bool comparisonCandidate=false;
+    bool comparisonCandidate=false, namedRecordArrayComparisonRequired=false;
     dbms::DatumMetadataContextPtr recordCastMetadata;
     const auto namedRecordInput=[&](const string& type) {
         if (type.empty() || type.front() != '"' || type.find("\".\"") == string::npos) return false;
         if (!recordCastMetadata) recordCastMetadata = g_engine.prepareDatumMetadataContext(session.currentDB);
         const auto declaration = recordCastMetadata->declaration(type, 0);
-        return declaration && declaration->kind == dbms::DatumKind::Record &&
-            declaration->actualOid == declaration->codecOid;
+        return (declaration && declaration->kind == dbms::DatumKind::Record &&
+            declaration->actualOid == declaration->codecOid) || dbms::namedRecordArrayElement(declaration);
     };
     function<bool(const dbms::Expr*)> requiresPreparedValue=[&](const dbms::Expr* value) {
         if(!value)return false;
@@ -23728,6 +23729,10 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
             if (binary->op == ".") return true; // requires the record declaration, even for a typed NULL
             static const set<string> operators={"=","<>","!=","<",">","<=",">=","IS DISTINCT FROM","IS NOT DISTINCT FROM"};
             comparisonCandidate=comparisonCandidate || operators.count(binary->op);
+            if(binary->comparison && dbms::isNamedRecordArrayComparison(*binary->comparison)) {
+                namedRecordArrayComparisonRequired=true;
+                return true;
+            }
             if(binary->comparison && binary->comparison->enumTypeOid)return true;
             if(binary->op=="::")if(const auto* target=dynamic_cast<const dbms::LiteralExpr*>(binary->right.get())) {
                 const auto type=dbms::ExprHelper::declaredTypeInput(target->value,session.currentDB);
@@ -24059,6 +24064,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
         const auto* bound=static_cast<const dbms::SelectStmt*>(query->ast.get());
         // WHERE-only enum predicates already use the physical schema's
         // ranked/index consumer. Retain that path after pure validation.
+        (void)requiresPreparedValue(bound->whereClause.get());
         bool enumRequired=false;
         for(const auto& item:bound->selectList)enumRequired=enumRequired || requiresPreparedValue(item.expr.get());
         for(const auto& item:bound->orderBy)enumRequired=enumRequired || requiresPreparedValue(item.expr.get());
@@ -24093,7 +24099,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
                any_of(declaration->second.begin(),declaration->second.end(),
                    legacyCharacterArrayCarrier))return false;
         }
-        if(!enumRequired && !generatedRequired && !arraySourceRequired)return false;
+        if(!enumRequired && !generatedRequired && !arraySourceRequired && !namedRecordArrayComparisonRequired)return false;
     }
     PreparedWithDmlRuntime runtime(session,std::move(query),demandedLogicalRead || tableFunction);
     auto result=runtime.runRead(0,false,!arrayDomainRequired,arraySourceRequired);

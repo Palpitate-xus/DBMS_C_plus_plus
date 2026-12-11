@@ -8,6 +8,7 @@
 #include "expression/StoredRecordValue.h"
 #include "expression/RecordFieldUpdate.h"
 #include "expression/NamedRecordInput.h"
+#include "expression/StoredRecordArrayKeys.h"
 #include "common/SqlRecordText.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "expression/LocalExpressionSyntax.h"
@@ -2583,7 +2584,11 @@ static int compareOrderedFloats(double left, double right) {
     return (left > right) - (left < right);
 }
 
-int ExprEvaluator::compareArrayValues(const ExprValue& left, const ExprValue& right) {
+static int compareValuesImpl(const ExprValue&, const ExprValue&, bool equalityOnly);
+static int compareRecordValues(const ExprValue&, const ExprValue&, bool equalityOnly, unsigned depth = 0);
+
+static int compareArrayValuesImpl(const ExprValue& left, const ExprValue& right, bool equalityOnly,
+                                  unsigned recordDepth = 0) {
     if (left.isNull || right.isNull) return 0; // callers own whole-array NULL ordering
     const auto contents = [](const ExprValue& value, CompoundDatum& decoded) -> const CompoundDatum& {
         if (const auto* items = compound_value_detail::owningElements(value)) {
@@ -2591,6 +2596,7 @@ int ExprEvaluator::compareArrayValues(const ExprValue& left, const ExprValue& ri
                 throw DbError("XX000", "array owning values lost their dimensions");
             return *value.compound;
         }
+        if (compound_value_detail::decodeStoredRecordArrayKey(value, decoded)) return decoded;
         const auto literal = sql_array_text::parse(value.value);
         decoded.dimensions = compound_value_detail::dimensions(literal);
         decoded.arrayElements = compound_value_detail::textElements(value, literal, decoded.dimensions);
@@ -2603,6 +2609,11 @@ int ExprEvaluator::compareArrayValues(const ExprValue& left, const ExprValue& ri
     const auto& y = *b.arrayElements;
     const auto sameFloatingType = [](const ExprValue& lhs, const ExprValue& rhs) {
         return lhs.typeName == rhs.typeName && (lhs.typeName == "real" || lhs.typeName == "double precision");
+    };
+    const auto compareElement = [&](const ExprValue& lhs, const ExprValue& rhs) {
+        return lhs.recordFields && rhs.recordFields
+            ? compareRecordValues(lhs, rhs, equalityOnly, recordDepth)
+            : compareValuesImpl(lhs, rhs, equalityOnly);
     };
     // Compare in row-major order. Shape breaks ties even when the elements agree.
     for (size_t i = 0; i < std::min(x.size(), y.size()); ++i) {
@@ -2621,9 +2632,9 @@ int ExprEvaluator::compareArrayValues(const ExprValue& left, const ExprValue& ri
             auto aCell = lhs, bCell = rhs;
             if (!left.collation.empty()) aCell.collation = left.collation;
             if (!right.collation.empty()) bCell.collation = right.collation;
-            comparison = compareValues(aCell, bCell);
+            comparison = compareElement(aCell, bCell);
         } else {
-            comparison = compareValues(lhs, rhs);
+            comparison = compareElement(lhs, rhs);
         }
         if (comparison) return comparison;
     }
@@ -2639,7 +2650,9 @@ int ExprEvaluator::compareArrayValues(const ExprValue& left, const ExprValue& ri
     return 0;
 }
 
-static int compareValuesImpl(const ExprValue&, const ExprValue&, bool equalityOnly);
+int ExprEvaluator::compareArrayValues(const ExprValue& left, const ExprValue& right) {
+    return compareArrayValuesImpl(left, right, false);
+}
 
 static const DatumType* recordDeclaration(const ExprValue& value) {
     const auto* type = value.compound ? value.compound->type.get() : nullptr;
@@ -2756,8 +2769,8 @@ static RecordFieldComparatorType recordFieldDeclaration(const DatumType* record,
     return {oid, oid, oid == 2249 ? DatumKind::Record : DatumKind::Scalar, false, nullptr};
 }
 
-static int compareRecordValues(const ExprValue& a, const ExprValue& b, bool equalityOnly, unsigned depth = 0) {
-    if (depth == 128) throw DbError("54001", "composite comparison nesting limit exceeded");
+static int compareRecordValues(const ExprValue& a, const ExprValue& b, bool equalityOnly, unsigned depth) {
+    if (depth >= 128) throw DbError("54001", "composite comparison nesting limit exceeded");
     const auto* aType = recordDeclaration(a);
     const auto* bType = recordDeclaration(b);
     if (!a.recordFields || !b.recordFields)
@@ -2778,11 +2791,14 @@ static int compareRecordValues(const ExprValue& a, const ExprValue& b, bool equa
             throw DbError("42804", "cannot compare dissimilar column types " + x.typeName +
                           " and " + y.typeName + " at record column " + std::to_string(i + 1));
         const auto* scalar = recordScalarComparatorType(lhs.codecOid);
-        const bool array = lhs.kind == DatumKind::Array && lhs.arrayElement &&
+        const bool namedArray = lhs.kind == DatumKind::Array && lhs.actualOid == lhs.codecOid && lhs.arrayElement &&
+            lhs.arrayElement->kind == DatumKind::Record && lhs.arrayElement->actualOid != 2249 &&
+            lhs.arrayElement->actualOid == lhs.arrayElement->codecOid && !lhs.arrayElement->qualifiedScalarName.empty();
+        const bool scalarArray = lhs.kind == DatumKind::Array && lhs.arrayElement &&
             lhs.arrayElement->kind == DatumKind::Scalar && !lhs.arrayElement->enumType &&
             lhs.arrayElement->actualOid == lhs.arrayElement->codecOid &&
             recordScalarComparatorType(lhs.arrayElement->codecOid);
-        if (!lhs.actualOid || (!scalar && !array && lhs.kind != DatumKind::Record && !lhs.enumType))
+        if (!lhs.actualOid || (!scalar && !scalarArray && !namedArray && lhs.kind != DatumKind::Record && !lhs.enumType))
             throw DbError("42883", std::string("could not identify ") +
                           (equalityOnly ? "an equality operator" : "a comparison function") +
                           " for type " + x.typeName);
@@ -2795,7 +2811,9 @@ static int compareRecordValues(const ExprValue& a, const ExprValue& b, bool equa
         int order;
         if (lhs.kind == DatumKind::Record) {
             order = compareRecordValues(x, y, equalityOnly, depth + 1);
-        } else if (array) {
+        } else if (namedArray) {
+            order = compareArrayValuesImpl(x, y, equalityOnly, depth + 1);
+        } else if (scalarArray) {
             order = ExprEvaluator::compareArrayValues(x, y);
         } else if (lhs.enumType) {
             const auto* session = currentSession();
@@ -2880,7 +2898,8 @@ static int compareValuesImpl(const ExprValue& a, const ExprValue& b, bool equali
         return (left>right)-(left<right);
     }
     if(common_type_detail::array(ta) && common_type_detail::array(tb))
-        return ExprEvaluator::compareArrayValues(a,b);
+        return compareArrayValuesImpl(a,b,equalityOnly && a.compound && b.compound &&
+            namedRecordArrayElement(a.compound->type) && namedRecordArrayElement(b.compound->type));
     if(ta=="interval" && tb=="interval") {
         const auto left=preparedIntervalValue(a),right=preparedIntervalValue(b);
         return (left>right)-(left<right);
@@ -3260,6 +3279,15 @@ ExprValue ExprEvaluator::coerceComparison(const QueryComparisonBinding& binding,
 }
 ExprValue ExprEvaluator::comparePrepared(const QueryComparisonBinding& binding,
     const ExprValue& left, const ExprValue& right) const {
+    if (isNamedRecordArrayComparison(binding)) {
+        if (left.isNull || right.isNull) return ExprValue("boolean", "", true);
+        const auto a = left.compound ? left.compound->type : DatumTypePtr{};
+        const auto b = right.compound ? right.compound->type : DatumTypePtr{};
+        if (!namedRecordArrayElement(a) || !namedRecordArrayElement(b) || a->actualOid != b->actualOid ||
+            std::string_view(binding.identity).substr(namedRecordArrayComparison.size()) != std::to_string(a->actualOid))
+            throw DbError("42804", "record array comparison lost its declared element type");
+        return comparisonResult(binding.op, compareArrayValuesImpl(left, right, isEqualityComparison(binding.op)));
+    }
     const auto signedInteger = [](std::string_view type) {
         return type == "smallint" || type == "integer" || type == "bigint";
     };
@@ -6257,6 +6285,10 @@ static void validateCharacterInputLength(const std::string& text, size_t limit,
 }
 
 template<class ConvertField>
+static ExprValue readNamedRecordArray(const NamedRecordInputPlan&, const DatumTypePtr&,
+                                      const std::string&, const ConvertField&);
+
+template<class ConvertField>
 static ExprValue readNamedRecord(const NamedRecordInputPlan& input, std::string_view spelling,
                                  const ConvertField& convert) {
     ExprValue result(input.recordMetadata->type->qualifiedScalarName, "(");
@@ -6273,7 +6305,8 @@ static ExprValue readNamedRecord(const NamedRecordInputPlan& input, std::string_
                 values.emplace_back(field.resultType, "", true);
                 return;
             }
-            if (field.record) values.push_back(readNamedRecord(*field.record, *token, convert));
+            if (field.recordArray) values.push_back(readNamedRecordArray(*field.record, field.recordArray, *token, convert));
+            else if (field.record) values.push_back(readNamedRecord(*field.record, *token, convert));
             else if (field.enumLabels) {
                 const auto& labels = *field.enumLabels;
                 if (std::find(labels.begin(), labels.end(), *token) == labels.end())
@@ -6294,6 +6327,24 @@ static ExprValue readNamedRecord(const NamedRecordInputPlan& input, std::string_
     return result;
 }
 
+template<class ConvertField>
+static ExprValue readNamedRecordArray(const NamedRecordInputPlan& input, const DatumTypePtr& array,
+                                      const std::string& spelling, const ConvertField& convert) {
+    const auto source = sql_array_text::parseFlat(spelling);
+    const auto dimensions = compound_value_detail::flatDimensions(source);
+    const auto& name = input.recordMetadata->type->qualifiedScalarName;
+    std::vector<ExprValue> items;
+    items.reserve(source.elements.size());
+    for (const auto& element : source.elements) {
+        if ((items.size() & 127U) == 0) checkForQueryInterrupt();
+        if (auto bytes = element.decode()) items.push_back(readNamedRecord(input, *bytes, convert));
+        else items.emplace_back(name, "", true);
+    }
+    ExprValue result(name + "[]", compound_value_detail::render(items, dimensions));
+    compound_value_detail::attach(result, std::move(items), dimensions, array, source.hasNull);
+    return result;
+}
+
 ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) const {
     if (e) {
         const auto* record = dynamic_cast<const NamedRecordInputCast*>(e);
@@ -6302,13 +6353,18 @@ ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) cons
         if (record) {
             const auto& plan = *record->inputPlan;
             if (v.isNull) {
+                if (record->arrayDeclaration)
+                    return ExprValue(plan.recordMetadata->type->qualifiedScalarName + "[]", "", true);
                 ExprValue null(plan.recordMetadata->type->qualifiedScalarName, "", true);
                 null.compound = plan.recordMetadata;
                 return null;
             }
-            return readNamedRecord(plan, v.value, [&](const std::string& type, const ExprValue& value, bool array) {
+            const auto fieldConversion = [&](const std::string& type, const ExprValue& value, bool array) {
                 return evalCast(nullptr, ctx, value, type, array);
-            });
+            };
+            if (record->arrayDeclaration)
+                return readNamedRecordArray(plan, record->arrayDeclaration, v.value, fieldConversion);
+            return readNamedRecord(plan, v.value, fieldConversion);
         }
         if (const auto* assignment = e->implicit && !v.isNull
                 ? dynamic_cast<const RecordFieldAssignmentCast*>(e) : nullptr;
