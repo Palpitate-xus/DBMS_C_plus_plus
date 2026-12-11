@@ -5132,6 +5132,18 @@ DO UPDATE SET note = excluded.note;
 
 如果编号 420 的未发货订单已经存在，这条语句会更新它的备注。如果没有，就会插入一笔未发货订单。`ON CONFLICT` 后的 `WHERE` 用来选择索引。要让符合条件的重复记录保持原样，可以把最后一行改成 `DO NOTHING`。[支持范围](compatibility-contract.md#partial-conflict-target-scope) · [测试结果](test-report.md#partial-conflict-target-20261211)
 
+<a id="partial-unique-integer-probe"></a>
+
+### 用索引检查新订单编号
+
+如果 `orders_one_waiting` 是在旧版本创建的，可以重建它，让数据库在导入新编号时少做一次查表。
+
+```sql
+REINDEX INDEX orders_one_waiting;
+```
+
+这项优化适用于只用一个整数列作唯一键的部分索引。在能安全确认当前记录的情况下，数据库用索引判断新编号是否已存在。遇到并发写入或索引无法确认覆盖范围时，会继续查表。[支持范围](compatibility-contract.md#partial-unique-integer-probe-scope) · [耗时对照](performance-report-2026-10-30.md#partial-unique-integer-probe-cost-20261211)
+
 ### 查看部分索引的条件
 
 部分索引只收录满足 `WHERE` 条件的记录。先查询 `orders_stock_idx` 的索引编号，再将第二条查询中的编号换成查到的值。

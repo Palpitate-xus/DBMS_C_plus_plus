@@ -16813,6 +16813,21 @@ static bool supportedUniqueIndexPredicate(const std::string& predicate, const Ta
     }
 }
 
+static std::optional<size_t> partialIntegerCoverageColumn(const TableSchema& table,
+        const StorageEngine::CompositeIndexInfo& index) {
+    if (!index.isUnique || index.columns.size() != 1 || index.whereCondition.empty() ||
+        index.whereCondition.size() > bptree_format::kMaxCoveragePredicate || !table.physicalRelationId ||
+        table.formatVersion != DATA_FILE_FORMAT_VERSION || table.isTemporary || table.isUnlogged ||
+        table.tablespace != "pg_default" || table.partitionType != TableSchema::PartitionType::None) return {};
+    for (size_t i = 0; i < table.len(); ++i) {
+        if (table.cols[i].dataName != index.columns.front()) continue;
+        const auto type = partial_btree::columnOid(table, i);
+        if (type && type != 16) return i;
+        break;
+    }
+    return {};
+}
+
 static bool uniqueIndexIncludes(const std::string& predicate, const TableSchema& table,
     const std::map<std::string, std::string>& values, const std::string& database,
     StorageEngine& engine) {
@@ -17679,6 +17694,7 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
     candidateMetadata.columns = colnames;
     candidateMetadata.whereCondition = whereCondition;
     candidateMetadata.isUnique = unique;
+    const auto coverageColumn = partialIntegerCoverageColumn(tbl, candidateMetadata);
     std::map<std::string, std::string> nullValues;
     for (size_t i = 0; i < tbl.len(); ++i) {
         nullValues[tbl.cols[i].dataName] = "";
@@ -17692,7 +17708,8 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
 
     std::optional<DBStatus> typedValidation;
     if (unique) {
-        try { typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, columnIndices, false, false, whereCondition); }
+        try { typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, columnIndices,
+                        coverageColumn.has_value(), false, whereCondition); }
         catch (...) { lockManager_.unlock(tablename); throw; }
         if (typedValidation && *typedValidation != DBStatus::OK) {
             lockManager_.unlock(tablename);
@@ -17775,7 +17792,7 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
             indexWriteFailed = !idx->insertMulti(
                 entry.key, encodeRid(pageId, slotId));
         }
-    })) {
+    }, nullptr, {}, !coverageColumn, coverageColumn.has_value())) {
         discardPhysicalIndex();
         lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
@@ -17790,7 +17807,8 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
         lockManager_.unlock(tablename);
         return DBStatus::CORRUPTED_DATA;
     }
-    if (indexWriteFailed || !idx->flush()) {
+    if (indexWriteFailed || (coverageColumn && !idx->certifyPartialIntegerKeys(tbl.physicalRelationId,
+            *coverageColumn, partial_btree::columnOid(tbl, *coverageColumn), whereCondition)) || !idx->flush()) {
         discardPhysicalIndex();
         lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
@@ -18259,6 +18277,12 @@ DBStatus StorageEngine::rebuildTableIndexes(
         tree->close();
         return true;
     };
+    const auto finishCompositeTree = [&](BPTree* tree, const CompositeIndexInfo& metadata) {
+        const auto coverage = partialIntegerCoverageColumn(tbl, metadata);
+        if (coverage && (!tree || !tree->certifyPartialIntegerKeys(tbl.physicalRelationId,
+                *coverage, partial_btree::columnOid(tbl, *coverage), metadata.whereCondition))) return false;
+        return finishTree(tree);
+    };
 
     std::vector<bool> scanNulls(tbl.len(), false);
     const bool rebuildPrimary = !target || target->accessMethod == "primary";
@@ -18399,9 +18423,9 @@ DBStatus StorageEngine::rebuildTableIndexes(
             }
         }
         for (const auto& metadata : compositeIndexes) {
-            if (!finishTree(createPending(
+            if (!finishCompositeTree(createPending(
                     reindexRelationRoot / (tablename + ".idx_" + metadata.name),
-                    tableKey + "/C/" + metadata.name, false))) {
+                    tableKey + "/C/" + metadata.name, false), metadata)) {
                 return finishFailure(DBStatus::IO_ERROR);
             }
         }
@@ -18498,7 +18522,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         for (size_t i = 0; i < compositeTrees.size(); ++i) {
             if (compositeStatus[i] != DBStatus::OK)
                 return finishFailure(compositeStatus[i]);
-            if (!finishTree(compositeTrees[i]))
+            if (!finishCompositeTree(compositeTrees[i], compositeIndexes[i]))
                 return finishFailure(DBStatus::IO_ERROR);
         }
     } else {
@@ -18599,7 +18623,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         if (!metadataValid) {
             return finishFailure(DBStatus::CORRUPTED_DATA);
         }
-        if (writeFailed || !finishTree(tree)) {
+        if (writeFailed || !finishCompositeTree(tree, metadata)) {
             return finishFailure(DBStatus::IO_ERROR);
         }
     }
@@ -35020,33 +35044,42 @@ DBStatus StorageEngine::insertInternal(
                         }
                     }
                 }
-                if (updateConflict && integerKey && !primaryKey && !tbl.rowLevelSecurity &&
+                if ((updateConflict || !predicate.empty()) && integerKey && !primaryKey && !tbl.rowLevelSecurity &&
                     context.txnIsolationLevel == IsolationLevel::READ_COMMITTED) {
                     const size_t ordinal = columns.front();
                     const auto& column = tbl.cols[ordinal];
+                    const auto fence = predicate.empty() ? std::nullopt : fenceAt();
                     BPTree* index = nullptr;
-                    const auto metadata = std::find_if(secondaryIndexMetadata.begin(), secondaryIndexMetadata.end(),
-                        [&](const auto& item) {
-                            return item.isUnique && !item.isExpression && item.whereCondition == predicate &&
-                                item.name == column.dataName;
-                        });
-                    if (metadata != secondaryIndexMetadata.end())
-                        index = getSecondaryIndex(dbname, tablename, column.dataName);
-                    else if (!predicate.empty()) {
+                    if (updateConflict) {
+                        const auto metadata = std::find_if(secondaryIndexMetadata.begin(), secondaryIndexMetadata.end(),
+                            [&](const auto& item) {
+                                return item.isUnique && !item.isExpression && item.whereCondition == predicate &&
+                                    item.name == column.dataName;
+                            });
+                        if (metadata != secondaryIndexMetadata.end())
+                            index = getSecondaryIndex(dbname, tablename, column.dataName);
+                    }
+                    bool covered = false;
+                    if (!index && !predicate.empty() && (fence || updateConflict)) {
                         const auto named = std::find_if(compositeIndexMetadata.begin(), compositeIndexMetadata.end(),
                             [&](const auto& item) {
                                 return item.isUnique && item.whereCondition == predicate && item.columns.size() == 1 &&
                                     item.columns.front() == column.dataName;
                             });
-                        if (named != compositeIndexMetadata.end())
+                        if (named != compositeIndexMetadata.end()) {
                             index = getCompositeIndexTree(dbname, tablename, named->name);
+                            covered = fence && index && index->coversPartialIntegerKeys(tbl.physicalRelationId,
+                                ordinal, partial_btree::columnOid(tbl, ordinal), predicate);
+                        }
                     }
-                    if (index) {
+                    if (index && (covered || updateConflict)) {
                         std::vector<int64_t> positions;
                         const auto indexKey = canonicalColumnKeyValue(column, values.front());
-                        if (index->searchMultiChecked(indexKey, positions) && positions.size() == 1) {
-                            // The locked key can use a verified visible match. A miss, stale
-                            // entry or unreadable index still needs the authoritative heap.
+                        const bool found = !indexKey.empty() && index->searchMultiChecked(indexKey, positions);
+                        // A settled view has no eager removal to conceal an older heap version.
+                        if (found && positions.empty() && covered && fenceAt() == fence) return true;
+                        if (found && updateConflict && positions.size() == 1) {
+                            // Verify positive candidates in the heap before treating them as conflicts.
                             const auto exact = [&](uint32_t pageId, uint16_t slot, const char* data, size_t size) {
                                 if (dbms::isNull(g_scanHeapTuple, ordinal)) return;
                                 const auto number = integerKey->field.read({data, size});

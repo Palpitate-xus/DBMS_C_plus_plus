@@ -18,6 +18,7 @@ constexpr uint16_t kCompositePrimaryFingerprintFormat = 0xC555;
 constexpr uint16_t kCompositePrimaryRangeFormat = 0xC556;
 constexpr uint16_t kRecordArrayCandidateFormat = 0xC557;
 constexpr uint16_t kDateKeyFormat = 0xC558;
+constexpr uint16_t kCompletePartialIntegerFormat = 0xC559;
 
 constexpr bool usesPageBoundChecksum(uint16_t format) {
     return format == kPageBoundChecksumFormat ||
@@ -26,7 +27,8 @@ constexpr bool usesPageBoundChecksum(uint16_t format) {
            format == kCompositePrimaryFingerprintFormat ||
            format == kCompositePrimaryRangeFormat ||
            format == kRecordArrayCandidateFormat ||
-           format == kDateKeyFormat;
+           format == kDateKeyFormat ||
+           format == kCompletePartialIntegerFormat;
 }
 
 struct FileHeader {
@@ -36,6 +38,20 @@ struct FileHeader {
     uint16_t reserved = 0;
 };
 static_assert(sizeof(FileHeader) == 12, "unexpected B+ tree file header size");
+
+struct PartialIntegerCoverage {
+    uint64_t relationId;
+    uint32_t keyColumn;
+    uint16_t keyType;
+    uint16_t predicateBytes;
+};
+static_assert(sizeof(PartialIntegerCoverage) == 16, "unexpected partial index coverage header size");
+constexpr size_t kMaxCoveragePredicate = kChecksumOffset - sizeof(FileHeader) - sizeof(PartialIntegerCoverage);
+
+inline bool validCoverage(const PartialIntegerCoverage& coverage) {
+    return coverage.relationId && coverage.predicateBytes && coverage.predicateBytes <= kMaxCoveragePredicate &&
+           (coverage.keyType == 20 || coverage.keyType == 21 || coverage.keyType == 23);
+}
 
 constexpr size_t kMaxLeafKeys =
     (kPageSize - 3 - 2 * sizeof(uint32_t)) /

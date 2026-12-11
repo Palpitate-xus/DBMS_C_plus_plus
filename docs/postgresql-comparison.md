@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 用索引确认新键尚未使用
+
+PostgreSQL 将查重放进 B 树插入过程，在可能含相同键的叶页上检查，并在等待其他事务后重新查找。SQLite 用 `NoConflict` 指令从索引 B 树判断键是否存在，同一个数据库同时只允许一个写入事务。DuckDB 使用 ART 支持约束，文档列出了索引更新拆成删除和插入时的代价。[PostgreSQL B 树插入](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtinsert.c) · [PostgreSQL 查重规则](https://www.postgresql.org/docs/18/index-unique-checks.html) · [SQLite 指令](https://sqlite.org/opcode.html#NoConflict) · [SQLite 事务](https://sqlite.org/lang_transaction.html) · [DuckDB 索引](https://duckdb.org/docs/2.0/sql/indexes)
+
+本库保留单键锁和原来的可见性检查。新建和重建完成后，部分唯一索引会记录它覆盖的定义。查找前后事务视图一致，且表、键列、类型和条件一致时，单列整数的空结果可以结束查重。并发写入和旧索引继续使用表扫描。[测试](test-report.md#partial-unique-integer-probe-20261211) · [耗时](performance-report-2026-10-30.md#partial-unique-integer-probe-cost-20261211)
+
 ## 2026-12-11 · 导入时按条件选择唯一索引
 
 PostgreSQL 用冲突目标指定的键列筛选索引，再证明目标条件包含索引的要求。执行时，候选行仍按各索引自身的条件参加查重。SQLite 也支持带过滤条件的冲突目标，并允许按顺序处理多个冲突子句。DuckDB 支持按键列指定冲突目标和更新后的 `WHERE`，其文档将目标条件列为待支持功能。[PostgreSQL INSERT](https://www.postgresql.org/docs/18/sql-insert.html) · [PostgreSQL 索引选择](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/plancat.c) · [SQLite UPSERT](https://www.sqlite.org/lang_upsert.html) · [DuckDB INSERT](https://duckdb.org/docs/2.0/sql/statements/insert)

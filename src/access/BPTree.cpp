@@ -266,6 +266,42 @@ bool BPTree::usesDateKeys() const {
     return bp_ && bp_->isOpen() && header_.reserved == bptree_format::kDateKeyFormat;
 }
 
+bool BPTree::certifyPartialIntegerKeys(uint64_t relationId, uint32_t keyColumn, uint16_t keyType,
+                                      std::string_view predicate) {
+    using namespace bptree_format;
+    if (predicate.size() > kMaxCoveragePredicate) return false;
+    const PartialIntegerCoverage coverage{relationId, keyColumn, keyType, static_cast<uint16_t>(predicate.size())};
+    if (!validCoverage(coverage)) return false;
+    std::unique_lock<std::shared_mutex> lock(treeMutex_);
+    if (!bp_ || !bp_->isOpen() || header_.reserved != kPageBoundChecksumFormat) return false;
+    char* page = bp_->fetchPage(0);
+    if (!page) return false;
+    header_.reserved = kCompletePartialIntegerFormat;
+    std::memcpy(page, &header_, sizeof(header_));
+    std::memcpy(page + sizeof(header_), &coverage, sizeof(coverage));
+    std::memcpy(page + sizeof(header_) + sizeof(coverage), predicate.data(), predicate.size());
+    writeIndexPageChecksum(page, 0);
+    bp_->markDirty(0);
+    bp_->unpinPage(0);
+    return true;
+}
+
+bool BPTree::coversPartialIntegerKeys(uint64_t relationId, uint32_t keyColumn, uint16_t keyType,
+                                     std::string_view predicate) const {
+    using namespace bptree_format;
+    std::shared_lock<std::shared_mutex> lock(treeMutex_);
+    if (!bp_ || !bp_->isOpen() || header_.reserved != kCompletePartialIntegerFormat) return false;
+    const char* page = bp_->fetchPage(0);
+    if (!page) return false;
+    PartialIntegerCoverage coverage{};
+    std::memcpy(&coverage, page + sizeof(header_), sizeof(coverage));
+    const bool covered = verifyIndexPageChecksum(page, 0, true) && validCoverage(coverage) &&
+        coverage.relationId == relationId && coverage.keyColumn == keyColumn && coverage.keyType == keyType &&
+        predicate == std::string_view(page + sizeof(header_) + sizeof(coverage), coverage.predicateBytes);
+    bp_->unpinPage(0);
+    return covered;
+}
+
 bool BPTree::enableRecordArrayCandidates(const std::vector<uint8_t>& fields) {
     std::unique_lock<std::shared_mutex> lock(treeMutex_);
     if (!bp_ || !bp_->isOpen() || header_.rootPage || header_.nextFreePage != 1 ||
@@ -1034,7 +1070,8 @@ bool BPTree::allValuesChecked(std::vector<int64_t>& values) const {
 
 static bool ordinaryBtreeKeyFormat(uint16_t format) {
     return !format || format == bptree_format::kContentChecksumFormat ||
-        format == bptree_format::kPageBoundChecksumFormat || format == bptree_format::kDateKeyFormat;
+        format == bptree_format::kPageBoundChecksumFormat || format == bptree_format::kDateKeyFormat ||
+        format == bptree_format::kCompletePartialIntegerFormat;
 }
 
 BPTree::LeafEntriesResult BPTree::readRecordArrayCandidates(const std::string& key,

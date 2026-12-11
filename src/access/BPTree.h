@@ -11,6 +11,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -41,6 +42,12 @@ public:
     bool openWithCompositePrimaryRanges();
     bool openWithDateKeys();
     bool usesDateKeys() const;
+    // A completed build attests to the ordinary decimal keys for this exact
+    // table, column and predicate. The heap visibility proof belongs to the caller.
+    bool certifyPartialIntegerKeys(uint64_t relationId, uint32_t keyColumn, uint16_t keyType,
+                                   std::string_view predicate);
+    bool coversPartialIntegerKeys(uint64_t relationId, uint32_t keyColumn, uint16_t keyType,
+                                  std::string_view predicate) const;
     // Switch a new, empty tree before it has acquired any leaf entries.
     bool enableRecordArrayCandidates(const std::vector<uint8_t>& fields);
     bool usesRecordArrayCandidates() const;

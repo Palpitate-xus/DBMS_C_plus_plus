@@ -4,6 +4,42 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="partial-unique-integer-probe-cost-20261211"></a>
+
+## 2026-12-11 · 导入新整数编号的查重耗时
+
+测试表为 `orders(id int, order_no bigint, shipped boolean, note text, pad char(900) DEFAULT 'x')`。每组用 `COPY` 按 `id = (53*k) % N` 的顺序导入 `N` 行，`order_no = id + 1000`，`note = 'seed'`，`id` 能被 4 整除时标记为未发货。分别测量 1,024 行和 4,096 行。
+
+```sql
+CREATE UNIQUE INDEX orders_waiting ON orders(order_no) WHERE NOT shipped;
+ANALYZE orders;
+
+INSERT INTO orders(id,order_no,shipped,note) VALUES (4100,9000,false,'plain') RETURNING id,note;
+INSERT INTO orders(id,order_no,shipped,note) VALUES (4101,9001,false,'skip')
+ON CONFLICT(order_no) WHERE NOT shipped DO NOTHING RETURNING id,note;
+INSERT INTO orders(id,order_no,shipped,note) VALUES (4102,9002,false,'new')
+ON CONFLICT(order_no) WHERE NOT shipped DO UPDATE SET note=excluded.note RETURNING id,note;
+INSERT INTO orders(id,order_no,shipped,note) VALUES (4103,1684,false,'update-0')
+ON CONFLICT(order_no) WHERE NOT shipped DO UPDATE SET note=excluded.note RETURNING id,note;
+```
+
+两版使用相同的 SQL，各自创建索引，用 GCC 13.3、C++17、`-O0` 构建。固定客户端和服务端到同一 CPU，预热两轮，交替先后顺序执行九轮。每轮在独立语句中写入，计时覆盖发送请求到收到就绪消息，逐次核对 `RETURNING` 的行、类型及写入计数。最后一条更新原有的 `id = 684`。每轮测量结束后删除前三条新增记录，并确认已删除。旧版为 `8fc3ac08`，两版程序的 SHA-256 前缀为 `e0e2f1b7` 和 `765444c1`。[验证](test-report.md#partial-unique-integer-probe-20261211)
+
+表中为中位耗时，括号内是九次测量的最小值到最大值，单位为毫秒。
+
+| 种子行数 | 操作 | 旧版 | 新版 |
+| ---: | --- | ---: | ---: |
+| 1,024 | 普通插入新编号 | 116.71（66.71–286.41） | 100.31（62.01–255.40） |
+| 1,024 | 带 `DO NOTHING` 插入新编号 | 76.42（68.35–93.73） | 65.70（59.46–104.73） |
+| 1,024 | 带 `DO UPDATE` 插入新编号 | 81.83（73.61–94.53） | 74.68（57.12–173.71） |
+| 1,024 | 更新已有编号 | 76.71（66.01–82.61） | 73.00（62.91–95.56） |
+| 4,096 | 普通插入新编号 | 177.89（112.75–908.04） | 94.04（48.84–733.58） |
+| 4,096 | 带 `DO NOTHING` 插入新编号 | 147.40（101.60–167.70） | 58.43（31.79–99.86） |
+| 4,096 | 带 `DO UPDATE` 插入新编号 | 164.67（127.21–216.37） | 47.44（38.75–108.39） |
+| 4,096 | 更新已有编号 | 54.39（28.68–174.45） | 54.17（46.17–78.32） |
+
+4,096 行时，三种新编号插入的中位耗时下降约 47%、60% 和 71%。普通插入两版都出现超过 700 ms 的长尾。较小表的耗时范围均有重叠，本次结果限于本机、单连接和预热后的单条写入。
+
 <a id="partial-conflict-target-cost-20261211"></a>
 
 ## 2026-12-11 · 重复导入未发货订单的耗时
