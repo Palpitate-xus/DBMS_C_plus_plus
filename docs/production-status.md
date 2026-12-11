@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 合并库存时可以记录改动明细
+
+`MERGE` 触发的审计可分别读取本次新增、删除或更新的记录。按父表合并时，子表里的实际改动也会计入。语句级触发器按声明的动作执行，零行改动也可记录零条。[用法](MANUAL.md#merge-audit-stock-changes) · [验证](test-report.md#merge-trigger-events-20261211) · [性能](performance-report-2026-10-30.md#merge-trigger-cost-20261211)
+
 ## 2026-12-11 · 合并库存时可以更新子表中已有的记录
 
 匹配到子表里的商品时，`MERGE` 在子表里更新或删除它。新增商品写进指定父表，`ONLY` 则将匹配限于父表。整个操作在一个事务中完成。[用法](MANUAL.md#merge-update-warehouse-tables) · [验证](test-report.md#merge-inherited-target-20261211) · [性能](performance-report-2026-10-30.md#merge-inherited-target-cost-20261211)

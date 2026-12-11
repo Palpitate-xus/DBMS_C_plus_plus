@@ -522,7 +522,8 @@ public:
         // temp tables by the executor before the action runs.
         std::map<std::string, std::vector<std::map<std::string, std::string>>> transitionRows;
         std::map<std::string, TriggerTransitionRelationPtr> namedTransitionRows;
-        bool empty() const { return vars.empty() && transitionRows.empty() && namedTransitionRows.empty(); }
+        std::set<std::string> nullVars;
+        bool empty() const { return vars.empty() && transitionRows.empty() && namedTransitionRows.empty() && nullVars.empty(); }
     };
     bool callUDFWithCtx(const std::string& dbname, const std::string& funcname,
                         const std::vector<std::string>& argValues,
@@ -793,6 +794,7 @@ public:
         struct Invocation {
             std::string action;
             TriggerCtx context;
+            int64_t rowId = -1;
         };
         std::vector<Invocation> afterRows;
     };
@@ -880,7 +882,8 @@ public:
     };
     // The logical INSERT calls these around its source and physical writes.
     // Embedded, replacement, and conflict-update writers retain their own path.
-    bool beginInsertStatementTriggers(const std::string& database, const TableSchema&, InsertBatchSchema&);
+    bool beginInsertStatementTriggers(const std::string& database, const TableSchema&, InsertBatchSchema&,
+                                      SqlInheritedTriggerQueue* mergeQueue = nullptr);
     void finishInsertStatementTriggers(InsertBatchSchema&);
     struct InsertConflictTarget {
         uint64_t relationId = 0;
@@ -2039,10 +2042,10 @@ public:
     // Per-firing EXECUTE FUNCTION context (NEW/OLD/TG_* values) that fire
     // sites stage before invoking triggerExecutor_; consumed and cleared by
     // the executor for UDF-dispatched actions.
-    void setExecFunctionCtx(TriggerCtx ctx) const { execFunctionCtx_ = std::move(ctx); }
-    const TriggerCtx& getExecFunctionCtx() const { return execFunctionCtx_; }
-    TriggerCtx& getExecFunctionCtxMut() const { return execFunctionCtx_; }
-    void clearExecFunctionCtx() const { execFunctionCtx_ = TriggerCtx{}; }
+    void setExecFunctionCtx(TriggerCtx ctx) const { getExecFunctionCtxMut() = std::move(ctx); }
+    const TriggerCtx& getExecFunctionCtx() const { return getExecFunctionCtxMut(); }
+    TriggerCtx& getExecFunctionCtxMut() const;
+    void clearExecFunctionCtx() const { getExecFunctionCtxMut() = TriggerCtx{}; }
     std::vector<Trigger> getAllTriggers(const std::string& dbname) const;
     bool tryGetAllTriggers(const std::string& dbname,
                            std::vector<Trigger>& result) const;
@@ -2055,6 +2058,11 @@ public:
         if (triggerExecutor_) return triggerExecutor_(actionSql);
         return false;
     }
+    bool hasTriggerExecutor() const { return bool(triggerExecutor_); }
+    bool executeStatementTrigger(const Trigger& trigger,
+        std::map<std::string, TriggerTransitionRelationPtr> transitions = {}) const;
+    std::shared_ptr<TriggerTransitionRelation> makeTriggerTransitionRelation(
+        const std::string& database, const TableSchema& table) const;
     // WHEN condition evaluator: condition string + NEW/OLD values -> true/false
     using WhenConditionEvaluator = std::function<bool(
         const std::string& condition,
@@ -2608,7 +2616,6 @@ private:
     PlPgsqlQueryResult plpgsqlQueryNative(const std::string& dbname,
                                          const std::string& sql,
                                          const PlPgsqlQueryOptions& options) const;
-    mutable TriggerCtx execFunctionCtx_;
     WhenConditionEvaluator whenEvaluator_;
 
     // Exclusion constraint helpers
@@ -3138,6 +3145,7 @@ private:
         // Only the contiguous prefix of fully indexed ordinary INSERTs is
         // eligible for a negative partial-unique lookup in this transaction.
         std::optional<size_t> indexedInsertLogEnd = 0;
+        TriggerCtx triggerContext;
         void clearMutationLog() {
             txnLog.clear();
             indexedInsertLogEnd = 0;

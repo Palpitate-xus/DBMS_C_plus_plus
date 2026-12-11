@@ -2666,12 +2666,19 @@ bool collectTableRows(const std::string& currentDB, const std::string& tableName
 
 enum class StructuredRelationResult { Success, Unsupported, Error };
 
+static bool collectStructuredTableRows(const std::string& database, StructuredSourceRelation& source,
+                                       MergeReturningSourceRows* capture) {
+    return collectTableRows(database, source.resolvedName, source.schema, "SELECT", source.rows,
+        capture ? &capture->rows : nullptr, capture ? capture->metadata.get() : nullptr,
+        capture ? &capture->inputColumns : nullptr);
+}
+
 StructuredRelationResult collectStructuredRelations(
     const FromItem* item, Session& s, const std::string& targetQualifier,
     std::vector<StructuredSourceRelation>& sources,
     std::vector<Expr*>& joinPredicates,
     MergeReturningSourceStore* returningStore=nullptr,
-    const std::string* resolvedTable=nullptr, bool routineTransitions = false) {
+    const std::string* resolvedTable=nullptr, bool routineTransitions = false, bool deferTableRead = false) {
     if (!item) return StructuredRelationResult::Unsupported;
     if (item->type == FromItem::Type::Table) {
         if (routineTransitions) if (auto named = routineTriggerTransition(g_engine, s.currentDB, item->tableName)) {
@@ -2746,9 +2753,7 @@ StructuredRelationResult collectStructuredRelations(
         }
         // Capture only requested true attribute ordinals, in either format.
         // In particular REGTYPE identity is required by SQL evaluation too.
-        if (!collectTableRows(s.currentDB,resolvedName,source.schema,"SELECT",source.rows,
-            capture?&capture->rows:nullptr,capture?capture->metadata.get():nullptr,
-            capture?&capture->inputColumns:nullptr)) {
+        if (!deferTableRead && !collectStructuredTableRows(s.currentDB, source, capture)) {
             return StructuredRelationResult::Unsupported;
         }
         sources.push_back(std::move(source));
@@ -2767,10 +2772,12 @@ StructuredRelationResult collectStructuredRelations(
     if (!item->usingCols.empty()) return StructuredRelationResult::Unsupported;
     const size_t sourceCount = sources.size();
     const auto leftResult = collectStructuredRelations(
-        item->left.get(), s, targetQualifier, sources, joinPredicates,returningStore,nullptr,routineTransitions);
+        item->left.get(), s, targetQualifier, sources, joinPredicates, returningStore, nullptr,
+        routineTransitions, deferTableRead);
     if (leftResult != StructuredRelationResult::Success) return leftResult;
     const auto rightResult = collectStructuredRelations(
-        item->right.get(), s, targetQualifier, sources, joinPredicates,returningStore,nullptr,routineTransitions);
+        item->right.get(), s, targetQualifier, sources, joinPredicates, returningStore, nullptr,
+        routineTransitions, deferTableRead);
     if (rightResult != StructuredRelationResult::Success) return rightResult;
     if (item->joinCondition) joinPredicates.push_back(item->joinCondition.get());
     if (sources.size() <= sourceCount) return StructuredRelationResult::Unsupported;
@@ -6035,6 +6042,145 @@ public:
     }
 };
 
+class MergeTriggers {
+    struct Event {
+        std::vector<StorageEngine::Trigger> before, after;
+        std::shared_ptr<TriggerTransitionRelation> oldRows, newRows;
+    };
+    using RowKey = std::tuple<std::string, std::string, int64_t>;
+    const TableSchema& target_;
+    DatumMetadataContextPtr metadata_;
+    std::map<std::string, Event> events_;
+    std::map<RowKey, std::pair<size_t, size_t>> ranks_;
+    std::map<std::pair<std::string, std::string>, StorageEngine::Trigger> rowTriggers_;
+
+    std::map<std::string, TriggerTransitionRelationPtr> bindings(const StorageEngine::Trigger& trigger) const {
+        std::map<std::string, TriggerTransitionRelationPtr> result;
+        if (trigger.transitions.empty()) return result;
+        const auto& event = events_.at(trigger.event);
+        for (const auto& spec : trigger.transitions) {
+            const bool old = spec.rfind("old ", 0) == 0;
+            auto relation = old ? event.oldRows : event.newRows;
+            CatalogManager::QualifiedName alias;
+            if (!relation || (!old && spec.rfind("new ", 0) != 0) ||
+                !CatalogManager::parseQualifiedName(spec.substr(4), alias, true) || !alias.schema.empty())
+                throw DbError("XX001", "invalid stored MERGE transition declaration");
+            result.emplace(std::move(alias.name), std::move(relation));
+        }
+        return result;
+    }
+
+    void append(TriggerTransitionRelation& relation, const SqlRow& row) const {
+        RowContext context;
+        addReturningRowToContext(context, row, target_, 0, metadata_.get());
+        ExprEvaluator reader;
+        auto& result = relation.rows.emplace_back();
+        result.reserve(target_.len());
+        for (size_t i = 0; i < target_.len(); ++i) {
+            if (target_.cols[i].generatedKind == 'v') result.emplace_back(relation.columns[i].type, "", true);
+            else result.push_back(reader.readBoundColumn(0, i, context));
+        }
+    }
+
+    bool fireStatements(const char* operation, bool before) const {
+        const auto event = events_.find(operation);
+        if (event == events_.end()) return false;
+        bool fired = false;
+        for (const auto& trigger : before ? event->second.before : event->second.after)
+            fired |= g_engine.executeStatementTrigger(trigger, bindings(trigger));
+        return fired;
+    }
+
+public:
+    StorageEngine::SqlInheritedTriggerQueue queue;
+
+    MergeTriggers(const std::string& database, const TableSchema& target, const MergeStmt& stmt,
+                  const std::vector<std::string>& descendants) : target_(target) {
+        if (!g_engine.hasTriggerExecutor()) return;
+        std::set<std::string> actions;
+        for (const auto& clause : stmt.whenClauses) {
+            const auto action = lower(clause.action);
+            if (action != "do nothing") actions.insert(action);
+        }
+        if (actions.empty()) return;
+        std::vector<StorageEngine::Trigger> definitions;
+        if (!g_engine.tryGetAllTriggers(database, definitions))
+            throw DbError("XX001", "could not read MERGE trigger definitions");
+        std::sort(definitions.begin(), definitions.end(), [](const auto& left, const auto& right) {
+            return left.name < right.name;
+        });
+        for (const auto& trigger : definitions) {
+            if (!trigger.enabled || !actions.count(trigger.event)) continue;
+            const bool parent = trigger.tableName == target.tablename;
+            if (!parent && (trigger.event == "insert" ||
+                std::find(descendants.begin(), descendants.end(), trigger.tableName) == descendants.end())) continue;
+            if (!parent && !trigger.forEachRow) {
+                events_.try_emplace(trigger.event);  // suppress physical statement firing on the child
+                continue;
+            }
+            if (trigger.forEachRow && trigger.timing == "before") {
+                if (!descendants.empty())
+                    throw DbError("0A000", "BEFORE ROW triggers on inherited MERGE targets are not supported");
+                continue;
+            }
+            auto& event = events_[trigger.event];
+            if (trigger.forEachRow) rowTriggers_.emplace(std::make_pair(trigger.tableName, trigger.name), trigger);
+            else if (trigger.timing == "before") event.before.push_back(trigger);
+            else event.after.push_back(trigger);
+            for (const auto& spec : trigger.transitions) {
+                auto& relation = spec.rfind("old ", 0) == 0 ? event.oldRows : event.newRows;
+                if (!relation) relation = g_engine.makeTriggerTransitionRelation(database, target);
+                if (!metadata_) metadata_ = g_engine.prepareDatumMetadataContext(database, target.tablename);
+            }
+        }
+    }
+
+    bool before() const {
+        bool fired = false;
+        for (const char* action : {"insert", "update", "delete"}) fired |= fireStatements(action, true);
+        return fired;
+    }
+
+    bool owns(const std::string& operation) const { return events_.count(operation) != 0; }
+    bool captures(const std::string& operation) const {
+        const auto it = events_.find(operation);
+        return it != events_.end() && (it->second.oldRows || it->second.newRows);
+    }
+    void capture(const std::string& operation, const SqlRow& oldRow, const SqlRow& newRow) const {
+        const auto& event = events_.at(operation);
+        if (event.oldRows) append(*event.oldRows, oldRow);
+        if (event.newRows) append(*event.newRows, newRow);
+    }
+
+    void rank(const std::string& table, const std::string& operation, int64_t rid, size_t source, size_t target) {
+        ranks_.insert_or_assign({table, operation, rid}, std::make_pair(source, target));
+    }
+
+    void finish() {
+        const auto key = [&](const auto& firing) -> const auto& {
+            const auto& vars = firing.context.vars;
+            return ranks_.at({vars.at("tg_relname"), lower(vars.at("tg_op")), firing.rowId});
+        };
+        // Physical writers batch actions by relation and kind. Deferred row
+        // events follow the original candidate order, then statement events.
+        std::stable_sort(queue.afterRows.begin(), queue.afterRows.end(),
+            [&](const auto& left, const auto& right) { return key(left) < key(right); });
+        for (auto& firing : queue.afterRows) {
+            checkForQueryInterrupt();
+            const auto& vars = firing.context.vars;
+            const auto& trigger = rowTriggers_.at({vars.at("tg_relname"), vars.at("tg_name")});
+            firing.context.namedTransitionRows = bindings(trigger);
+            struct RestoreContext {
+                StorageEngine::TriggerCtx prior;
+                ~RestoreContext() { g_engine.setExecFunctionCtx(std::move(prior)); }
+            } restore{std::move(g_engine.getExecFunctionCtxMut())};
+            g_engine.setExecFunctionCtx(std::move(firing.context));
+            if (g_engine.executeTriggerAction(firing.action)) throw DbError("58030", "MERGE row trigger failed");
+        }
+        for (const char* action : {"delete", "update", "insert"}) fireStatements(action, false);
+    }
+};
+
 bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     fallback = false;
     if (!checkDatabase(s)) return true;
@@ -6141,20 +6287,6 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             }
             childTargets[i] = std::move(schema);
         }
-        std::vector<StorageEngine::Trigger> triggers;
-        if (!g_engine.tryGetAllTriggers(s.currentDB, triggers))
-            throw DbError("XX001", "could not read inherited MERGE triggers");
-        for (const auto& trigger : triggers) {
-            if (!trigger.enabled) continue;
-            const bool parent = trigger.tableName == targetTable;
-            if (!parent && std::find(descendants.begin(), descendants.end(), trigger.tableName) == descendants.end())
-                continue;
-            for (const auto& clause : stmt.whenClauses) {
-                const auto action = lower(clause.action);
-                if (trigger.event == action && (parent || (trigger.forEachRow && action != "insert")))
-                    return unsupported("inherited target triggers for this action");
-            }
-        }
     }
     const auto relationSchema = [&](size_t relation) -> const TableSchema& {
         return relation == 0 ? targetSchema : childTargets[relation - 1];
@@ -6247,7 +6379,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
     } else {
         const auto status = collectStructuredRelations(stmt.source.get(), s, targetQualifier,
-            sources, sourceJoinPredicates, returningStore.get(), resolvedSource ? &*resolvedSource : nullptr, true);
+            sources, sourceJoinPredicates, returningStore.get(), resolvedSource ? &*resolvedSource : nullptr, true, true);
         if (status == StructuredRelationResult::Error) return true;
         if (status != StructuredRelationResult::Success || sources.empty())
             return unsupported("source must be a table, an INNER/CROSS table join, or a SELECT/VALUES query");
@@ -6593,6 +6725,25 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         defaultContext = defaultExecution->context();
     }
 
+    std::optional<MergeTriggers> triggers;
+    StorageEngine::InsertBatchSchema batchSchema;
+    if (lockedHeap(targetSchema)) {
+        triggers.emplace(s.currentDB, targetSchema, stmt, descendants);
+        if (triggers->owns("insert"))
+            g_engine.beginInsertStatementTriggers(s.currentDB, targetSchema, batchSchema, &triggers->queue);
+        triggers->before();
+    }
+    for (size_t i = 0; i < sources.size(); ++i) {
+        auto& source = sources[i];
+        if (source.queryDescriptor) continue;
+        MergeReturningSourceRows* capture = nullptr;
+        if (returningStore) {
+            const auto found = returningStore->sources.find(i);
+            if (found != returningStore->sources.end()) capture = &found->second;
+        }
+        if (!collectStructuredTableRows(s.currentDB, source, capture))
+            return unsupported("source relation could not be read");
+    }
     if (sourceQuery) {
         OpPtr plan;
         if (inheritedSource) {
@@ -6767,6 +6918,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     struct PendingInsert {
         SqlRow values;
         StorageEngine::IdentityOverride identityOverride;
+        size_t source;
     };
     std::vector<PendingInsert> pendingInserts;
     struct PlannedTarget {
@@ -6861,11 +7013,15 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         const auto* positions = returningSourceBindings && returningSource
             ? &sourcePositions[*returningSource] : nullptr;
         const std::string action = lower(clause->action);
-        auto& physical = access[targetRelation(targetIndex)];
+        const size_t relation = targetRelation(targetIndex);
+        auto& physical = access[relation];
         std::string key;
         int64_t rid = 0;
         if (useLockedTargets) {
             rid = targetRids[targetIndex];
+            if (triggers && triggers->owns(action))
+                triggers->rank(relationSchema(relation).tablename, action, rid,
+                               returningSource.value_or(sourceRows.size()), targetIndex);
             if (returningSourceBindings)
                 physical.sources.emplace(rid, mergeReturningSourceCells(
                     *returningSourceBindings, positions, *returningStore, sources));
@@ -6940,7 +7096,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         if (evaluationFailed) return false;
         if (!clause || lower(clause->action) == "do nothing") return true;
         const auto& action = insertActions.at(clause);
-        PendingInsert pending{{}, action.identityOverride};
+        PendingInsert pending{{}, action.identityOverride, sourceIndex};
         std::optional<RowContext> row;
         ExprEvaluator evaluator;
         evaluator.setCurrentDB(s.currentDB);
@@ -7072,16 +7228,21 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         if (physical.expectedDeletes == 0) continue;
         auto& callbacks = physical.callbacks;
         if (callbacks.mergeLocks) callbacks.mergeTargetRids = &physical.deleteRids;
-        if (useLockedTargets && returningSourceBindings) {
-            callbacks.observed = [&](int64_t rid, const SqlRow&, const SqlRow&) {
-                returningSourceImages.push_back(physical.sources.at(rid));
+        const bool triggerDelete = triggers && triggers->owns("delete");
+        const bool capture = triggerDelete && triggers->captures("delete");
+        callbacks.inheritedTriggerQueue = triggerDelete ? &triggers->queue : nullptr;
+        if ((useLockedTargets && returningSourceBindings) || capture) {
+            callbacks.observed = [&](int64_t rid, const SqlRow& old, const SqlRow&) {
+                if (useLockedTargets && returningSourceBindings)
+                    returningSourceImages.push_back(physical.sources.at(rid));
+                if (capture) triggers->capture("delete", old, {});
             };
         }
         std::vector<SqlRow> rows;
         CapturedVirtualRows generated(table, returning);
         size_t count = 0;
         const auto status = g_engine.removeRows(s.currentDB, table.tablename, {}, returning ? &rows : nullptr,
-            deleteMatcher, &count, physical.usedIndex || callbacks.mergeLocks ? &callbacks : nullptr,
+            deleteMatcher, &count, physical.usedIndex || callbacks.mergeLocks || triggerDelete ? &callbacks : nullptr,
             generated.output(), true);
         callbacks.observed = {};
         if (status != DBStatus::OK) return mutationFailure("DELETE", status);
@@ -7105,9 +7266,14 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         if (physical.expectedUpdates == 0) continue;
         auto& callbacks = physical.callbacks;
         if (callbacks.mergeLocks) callbacks.mergeTargetRids = &physical.updateRids;
-        if (useLockedTargets && returningSourceBindings) {
-            callbacks.observed = [&](int64_t rid, const SqlRow&, const SqlRow&) {
-                returningSourceImages.push_back(physical.sources.at(rid));
+        const bool triggerUpdate = triggers && triggers->owns("update");
+        const bool capture = triggerUpdate && triggers->captures("update");
+        callbacks.inheritedTriggerQueue = triggerUpdate ? &triggers->queue : nullptr;
+        if ((useLockedTargets && returningSourceBindings) || capture) {
+            callbacks.observed = [&](int64_t rid, const SqlRow& old, const SqlRow& newRow) {
+                if (useLockedTargets && returningSourceBindings)
+                    returningSourceImages.push_back(physical.sources.at(rid));
+                if (capture) triggers->capture("update", old, newRow);
             };
         }
         const auto resolve = [&](int64_t rid, const SqlRow& oldValues, SqlRow& effectiveUpdates,
@@ -7153,7 +7319,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         size_t count = 0;
         const auto status = g_engine.updateRows(s.currentDB, table.tablename, {}, {}, nullptr, resolver,
             updateMatcher, &count, returning ? &images : nullptr,
-            physical.usedIndex || needsArrayDomainAssignments || callbacks.mergeLocks ? &callbacks : nullptr,
+            physical.usedIndex || needsArrayDomainAssignments || callbacks.mergeLocks || triggerUpdate ? &callbacks : nullptr,
             generated.output(), true);
         callbacks.observed = {};
         callbacks.resolve = {};
@@ -7171,13 +7337,18 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     }
 
     std::vector<SqlRow> insertedRows;
-    StorageEngine::InsertBatchSchema batchSchema;
     for (const auto& pending : pendingInserts) {
+        const size_t firstEvent = triggers ? triggers->queue.afterRows.size() : 0;
         const DBStatus status = g_engine.insertRow(
             s.currentDB, targetTable, pending.values, &insertedRows,
             pending.identityOverride, insertVirtualRows.output(), true,
             nullptr, nullptr, nullptr, nullptr, &batchSchema);
         if (status != DBStatus::OK) return mutationFailure("INSERT", status);
+        if (triggers && triggers->owns("insert")) {
+            if (triggers->captures("insert")) triggers->capture("insert", {}, insertedRows.back());
+            for (size_t i = firstEvent; i < triggers->queue.afterRows.size(); ++i)
+                triggers->rank(targetTable, "insert", triggers->queue.afterRows[i].rowId, pending.source, targetRows.size());
+        }
     }
 
     for(size_t i=0;i<insertedRows.size();++i) {
@@ -7201,6 +7372,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
                          "(SQLSTATE 22023)" << std::endl;
             return true;
         }
+        if (triggers) triggers->finish();
     } catch (...) {
         // A failed publication is not a completed public DML result. Keep
         // the original exception and statement-scope rollback; no result

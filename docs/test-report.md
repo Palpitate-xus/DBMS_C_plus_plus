@@ -2,6 +2,22 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-trigger-events-20261211"></a>
+
+## 2026-12-11 · MERGE 的触发顺序及本次变更记录
+
+旧版 `ed408ef0` 对带审计触发器的普通继承目标返回 `0A000`。专项使用普通父表和列顺序不同的子表，合并中实际更新、删除和插入，并有一条匹配记录走 `DO NOTHING`。核对父表语句触发顺序、实际行触发器，以及同一行先执行按名字排序的触发器。两端可因执行计划不同而以不同次序处理不同的行。
+
+分别核对 `INSERT NEW`、`UPDATE OLD`、`UPDATE NEW` 和 `DELETE OLD` 四个变更表的行数和数量总和。零行时语句级触发器仍执行，变更表为空。触发器写入来源表时，当前合并继续使用语句原来的快照。写入 SQL 空值时，触发器读取到的是空值。触发器引发错误后，保存点撤销父表和子表写入及审计行。
+
+本库和 PostgreSQL 18.6 的专项均检查 16 条混合变更审计记录、10 条零行语句审计记录，以及两个连接各执行四次合并后的八条汇总记录。本库还核对了强制重启后的库存和审计内容，以及继承子表含 `BEFORE ROW` 触发器时会在写入前返回 `0A000`。原生线程在同一个存储引擎交错设置与清除触发器状态，核对诊断值和变更表始终来自当前连接。上一版在同一个检查里会覆盖另一个连接的状态。
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/merge_trigger_protocol_e2e_test.py
+```
+
+[协议专项](../tests/merge_trigger_protocol_e2e_test.py) · [连接隔离测试](../tests/trigger_context_isolation_test.cpp) · [性能报告](performance-report-2026-10-30.md#merge-trigger-cost-20261211)
+
 <a id="merge-inherited-target-20261211"></a>
 
 ## 2026-12-11 · 合并写入父表与各级目标子表

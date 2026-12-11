@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 一次导入多笔新订单更快
+
+给未发货订单建好查重索引后，一次导入多笔新订单时，数据库可以用这份索引检查每个新编号。用 SQL 一次写入多笔，或从客户端批量导入，都能受益。
+
+[用法示例](../MANUAL.md#partial-unique-batch-inserts) · [测试结果](../test-report.md#partial-unique-batch-inserts-20261211) · [耗时对照](../performance-report-2026-10-30.md#partial-unique-batch-inserts-cost-20261211)
+
 ## 2026-12-11 · 导入新订单时更快确认编号是否已用过
 
 如果只要求未发货订单的编号不能重复，给这些订单新建或重建索引后，数据库就能更快确认新编号是否可用。

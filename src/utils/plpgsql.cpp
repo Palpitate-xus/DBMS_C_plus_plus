@@ -984,8 +984,9 @@ struct Interp {
         std::vector<QueryBindingDatum> result;
         for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
             for (auto& [name, datum] : scope->datums) {
-                datum.visible = seen.insert(name).second && datum.name == name;
-                if (datum.visible) {
+                const bool active = seen.insert(name).second;
+                datum.visible = active && datum.name == name;
+                if (active) {
                     datum.value = nullVars.count(name) ? std::nullopt : std::optional<std::string>(vars[name]);
                     const auto type = variableTypes.find(name);
                     if (type != variableTypes.end()) datum.type = type->second;

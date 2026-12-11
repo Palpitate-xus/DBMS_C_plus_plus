@@ -3681,6 +3681,12 @@ StorageEngine::TransactionContext& StorageEngine::transactionContext() const {
     return *context;
 }
 
+StorageEngine::TriggerCtx& StorageEngine::getExecFunctionCtxMut() const {
+    // Trigger diagnostics and transition aliases belong to the calling
+    // backend, including while another connection is entering a trigger.
+    return transactionContext().triggerContext;
+}
+
 template<typename Registry>
 static std::optional<uint64_t> settledIndexSnapshotFence(const std::string& dbname,
         uint64_t ownerXid, std::optional<uint64_t> snapshotXmax, Registry& registry) {
@@ -8059,7 +8065,16 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                         const std::vector<bool>* argNulls = nullptr,
                         std::optional<ExprValue>* owningReturn = nullptr,
                         const TriggerTransitionBindings* transitions = nullptr,
-                        const std::vector<ExprValue>* owningArgs = nullptr);
+                        const std::vector<ExprValue>* owningArgs = nullptr,
+                        const std::set<std::string>* triggerNulls = nullptr);
+
+static void bindNullTriggerColumn(StorageEngine::TriggerCtx& context, const char* prefix,
+                                  const std::string& column) {
+    std::string key = prefix + column;
+    for (auto& ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    context.vars[key].clear();
+    context.nullVars.insert(std::move(key));
+}
 
 // Stage EXECUTE FUNCTION context for the imminent trigger firing: NEW/OLD
 // row values (dotted lowercase keys) plus TG_* diagnostics.  Consumed by
@@ -8088,11 +8103,9 @@ add("old.", oldVals);
 // every column to null so old.col in an INSERT trigger reads as NULL rather
 // than surviving as literal text.
 if (ctxCols) {
-    for (size_t i = 0; i < ctxCols->len(); ++i) {
-        std::string col = ctxCols->cols[i].dataName;
-        for (auto& ch : col) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (!newVals) ctx.vars["new." + col] = "null";
-        if (!oldVals) ctx.vars["old." + col] = "null";
+    for (const auto& col : ctxCols->cols) {
+        if (!newVals) bindNullTriggerColumn(ctx, "new.", col.dataName);
+        if (!oldVals) bindNullTriggerColumn(ctx, "old.", col.dataName);
     }
 }
 ctx.vars["tg_name"] = tgName;
@@ -8172,6 +8185,28 @@ static QueryRowDescriptor describeTriggerTransition(const StorageEngine& engine,
     return output;
 }
 
+std::shared_ptr<TriggerTransitionRelation> StorageEngine::makeTriggerTransitionRelation(
+        const std::string& database, const TableSchema& table) const {
+    auto relation = std::make_shared<TriggerTransitionRelation>();
+    relation->columns = describeTriggerTransition(*this, database, table);
+    return relation;
+}
+
+bool StorageEngine::executeStatementTrigger(const Trigger& trigger,
+        std::map<std::string, TriggerTransitionRelationPtr> transitions) const {
+    checkForQueryInterrupt();
+    if (!trigger.whenCondition.empty() && !evaluateWhenCondition(trigger.whenCondition, {}, {})) return false;
+    RestoreMutationTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
+    std::string operation = trigger.event;
+    for (auto& ch : operation) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    stageExecFunctionCtx(*this, trigger.name, trigger.timing, operation, trigger.tableName,
+                         false, nullptr, nullptr);
+    getExecFunctionCtxMut().namedTransitionRows = std::move(transitions);
+    if (executeTriggerAction(renderRowTriggerAction(trigger, operation, "", {})))
+        throw DbError("58030", operation + " statement trigger failed");
+    return true;
+}
+
 // Use the actual tuple images, not text replacement. The syntax cache is
 // scoped to this physical writer, while the values and NULL bits change per row.
 class InheritedRowTriggerPredicates {
@@ -8224,6 +8259,7 @@ struct StorageEngine::InsertTriggerStatement {
     uint64_t relationId = 0, transaction = 0;
     std::vector<Trigger> rowTriggers, afterStatements;
     SqlInheritedTriggerQueue queue;
+    SqlInheritedTriggerQueue* mergeQueue = nullptr;
     std::shared_ptr<TriggerTransitionRelation> relationNew;
     std::optional<InheritedRowTriggerPredicates> predicates;
 
@@ -8254,7 +8290,7 @@ struct StorageEngine::InsertTriggerStatement {
 };
 
 bool StorageEngine::beginInsertStatementTriggers(const std::string& database,
-                                                  const TableSchema& table, InsertBatchSchema& batch) {
+        const TableSchema& table, InsertBatchSchema& batch, SqlInheritedTriggerQueue* mergeQueue) {
     if (!triggerExecutor_) return false;
     auto scope = std::make_shared<InsertTriggerStatement>();
     const auto owner = ensureDatabaseTransactionOwnership(database);
@@ -8270,15 +8306,17 @@ bool StorageEngine::beginInsertStatementTriggers(const std::string& database,
     scope->relation = table.tablename;
     scope->relationId = table.physicalRelationId;
     scope->transaction = currentTxnId();
+    scope->mergeQueue = mergeQueue;
     bool needNew = false, needsPredicate = false;
     for (auto& trigger : definitions) {
         if (!trigger.enabled || trigger.event != "insert" || trigger.tableName != table.tablename) continue;
         if (trigger.timing != "before" && trigger.timing != "after") continue;
         if (trigger.timing == "after") {
-            needNew |= !trigger.transitions.empty();
+            needNew |= !mergeQueue && !trigger.transitions.empty();
             needsPredicate |= trigger.forEachRow && !trigger.whenCondition.empty();
         }
         if (trigger.forEachRow) scope->rowTriggers.push_back(std::move(trigger));
+        else if (mergeQueue) continue; // MERGE owns all statement events.
         else if (trigger.timing == "before") before.push_back(std::move(trigger));
         else scope->afterStatements.push_back(std::move(trigger));
     }
@@ -8287,8 +8325,7 @@ bool StorageEngine::beginInsertStatementTriggers(const std::string& database,
     std::sort(scope->rowTriggers.begin(), scope->rowTriggers.end(), byName);
     std::sort(scope->afterStatements.begin(), scope->afterStatements.end(), byName);
     if (needNew) {
-        scope->relationNew = std::make_shared<TriggerTransitionRelation>();
-        scope->relationNew->columns = describeTriggerTransition(*this, database, table);
+        scope->relationNew = makeTriggerTransitionRelation(database, table);
     }
     if (needsPredicate) scope->predicates.emplace(table, true, false);
     bool fired = false;
@@ -8362,7 +8399,7 @@ bool StorageEngine::callUDFWithCtx(const std::string& dbname,
     const auto transitions = ctx.namedTransitionRows;
     return evalUDFBody(udf, funcname, argValues,
                        const_cast<StorageEngine*>(this), dbname, returnValue,
-                       &ctx.vars, returnIsNull, argNulls, nullptr, &transitions);
+                       &ctx.vars, returnIsNull, argNulls, nullptr, &transitions, nullptr, &ctx.nullVars);
 }
 
 std::vector<std::string> StorageEngine::getUDFNames(const std::string& dbname) const {
@@ -37127,9 +37164,12 @@ DBStatus StorageEngine::insertInternal(
             stageExecFunctionCtx(*this, trigger.name, trigger.timing, "INSERT", trigger.tableName,
                                  true, &actualValues, nullptr, &tbl);
             auto& ctx = getExecFunctionCtxMut();
-            insertStatement->attach(ctx, trigger);
-            insertStatement->queue.afterRows.push_back({
-                renderRowTriggerAction(trigger, "INSERT", "NEW.", actualValues), std::move(ctx)});
+            for (const auto& column : actualNullColumns) bindNullTriggerColumn(ctx, "new.", column);
+            auto* mergeQueue = insertStatement->mergeQueue;
+            if (!mergeQueue) insertStatement->attach(ctx, trigger);
+            auto& queue = mergeQueue ? *mergeQueue : insertStatement->queue;
+            queue.afterRows.push_back({renderRowTriggerAction(trigger, "INSERT", "NEW.", actualValues),
+                                       std::move(ctx), rid});
         }
     } else if (triggerExecutor_) {
         auto triggers = filterTriggers(
@@ -41333,11 +41373,15 @@ DBStatus StorageEngine::removeInternal(
             auto action = renderRowTriggerAction(trigger, "DELETE", "OLD.", *oldText);
             stageExecFunctionCtx(*this, trigger.name, trigger.timing, "DELETE", trigger.tableName,
                                  true, nullptr, &*oldText, &tbl);
+            const auto& nulls = nullColumnsToDelete[rowIndex];
+            for (size_t i = 0; i < tbl.len() && i < nulls.size(); ++i)
+                if (nulls[i] && tbl.cols[i].generatedKind != 'v')
+                    bindNullTriggerColumn(getExecFunctionCtxMut(), "old.", tbl.cols[i].dataName);
             if (deferred) {
                 noteDeleteAliases(getExecFunctionCtxMut(), trigger);
                 auto context = std::move(getExecFunctionCtxMut());
                 clearExecFunctionCtx();
-                deleteQueue.afterRows.push_back({std::move(action), std::move(context)});
+                deleteQueue.afterRows.push_back({std::move(action), std::move(context), rowRids[rowIndex]});
             } else if (triggerExecutor_(action))
                 return false;
         }
@@ -45398,8 +45442,12 @@ DBStatus StorageEngine::updateInternal(
                         stageExecFunctionCtx(*this, trigger.name, trigger.timing,
                             "UPDATE", trigger.tableName, true, &*newText, &*oldText, &tbl);
                         auto& ctx = getExecFunctionCtxMut();
+                        for (const auto& [name, value] : oldValues)
+                            if (!value) bindNullTriggerColumn(ctx, "old.", name);
+                        for (const auto& [name, value] : newValues)
+                            if (!value) bindNullTriggerColumn(ctx, "new.", name);
                         if (ordinaryTriggers) attachUpdateTransition(ctx, trigger);
-                        updateQueue->afterRows.push_back({std::move(action), std::move(ctx)});
+                        updateQueue->afterRows.push_back({std::move(action), std::move(ctx), rid});
                     }
                 } catch (...) {
                     lockManager_.unlock(tablename);
@@ -49084,7 +49132,8 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                         const std::vector<bool>* argNulls,
                         std::optional<ExprValue>* owningReturn,
                         const TriggerTransitionBindings* transitions,
-                        const std::vector<ExprValue>* owningArgs) {
+                        const std::vector<ExprValue>* owningArgs,
+                        const std::set<std::string>* triggerNulls) {
     if (owningReturn) owningReturn->reset();
     // SQL dispatched by a stored body can invoke that body again. Each
     // interpreter owns a separate step budget, so also bound the native
@@ -49220,7 +49269,8 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
         // parameters; explicit parameters take precedence.
         if (extraVars) {
             for (const auto& kv : *extraVars) {
-                params.emplace(kv.first, kv.second);
+                if (params.emplace(kv.first, kv.second).second && triggerNulls && triggerNulls->count(kv.first))
+                    nullParams.insert(kv.first);
             }
         }
         PlPgsqlHost host;

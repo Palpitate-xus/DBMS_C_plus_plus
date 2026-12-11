@@ -2346,6 +2346,34 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.sku, s.quantity);
 
 `MERGE INTO ONLY warehouse_stock` 只匹配父表里的记录。写成 `MERGE INTO warehouse_stock *` 会明确包含各级子表。[支持范围](compatibility-contract.md#merge-inherited-target-scope) · [测试与耗时](test-report.md#merge-inherited-target-20261211)
 
+<a id="merge-audit-stock-changes"></a>
+
+#### 合并后记录本次改动了多少库存
+
+在普通目标表上，`MERGE` 会按命令中声明的动作调用语句级触发器。触发器可以读取本次插入、删除或更新的记录。沿用上面的 `warehouse_stock`，下面的例子会把更新的行数写进审计表。`changed` 只含本次更新后的行。
+
+```sql
+CREATE TABLE inventory_audit (changed_rows bigint);
+CREATE FUNCTION audit_inventory_updates() RETURNS integer LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO inventory_audit SELECT count(*) FROM changed;
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER inventory_updated AFTER UPDATE ON warehouse_stock
+    REFERENCING NEW TABLE AS changed
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_inventory_updates();
+
+MERGE INTO warehouse_stock AS t
+USING (VALUES (101, 10)) AS s(sku, quantity)
+ON t.sku = s.sku
+WHEN MATCHED THEN UPDATE SET quantity = s.quantity;
+
+SELECT changed_rows FROM inventory_audit;
+```
+
+执行含更新分支的合并时，即使没有记录实际更新，审计表也会收到一条计数为 0 的记录。目标有继承子表时，父表触发器看到本次在各级子表完成的更新。[支持范围](compatibility-contract.md#merge-trigger-scope) · [测试](test-report.md#merge-trigger-events-20261211)
+
 如果已有 `confirmed_stock` 视图，可以把第一条示例的来源改成 `USING confirmed_stock AS s`。普通视图按合并语句开始时可见的数据计算。物化视图读取上次刷新保存的结果，底表变动后可以用 `REFRESH MATERIALIZED VIEW` 更新它。用 `WITH NO DATA` 创建且尚未填充的物化视图返回 `55000`。 [视图来源测试](test-report.md#merge-view-source-20261128)
 
 `RETURNING s.*` 可以一次取回来源的所有列，其中 `s` 是来源别名。查询中有两个同名的输出列时，星号仍会按位置返回两列。普通的 `BY SOURCE` 动作没有配对来源，各来源列返回 SQL 空值。`RETURNING *` 先返回来源列，再返回目标列。只需要目标列时写 `RETURNING t.*`，其中 `t` 是目标别名。 [返回列测试](test-report.md#merge-returning-star-20261128)

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 合并按声明的动作触发审计
+
+PostgreSQL 按 `MERGE` 声明的动作执行语句级触发器，按实际改动的行执行行级触发器。继承写入的语句级触发器属于父表，行级触发器属于改动发生的表。SQLite 的触发器按行执行，DuckDB 的 `MERGE` 可用 `RETURNING` 返回所执行的动作和受影响的行。[PostgreSQL 触发器](https://www.postgresql.org/docs/18/trigger-definition.html) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into)
+
+本库复用物理写入时生成的行数据，在同一语句结束时按动作发布变更记录，调用写入后的行级触发器与语句级触发器。函数调用保留各连接实际的参数和变更表。[测试范围](test-report.md#merge-trigger-events-20261211)
+
 ## 2026-12-11 · 合并可更新各级目标子表
 
 PostgreSQL 的 `MERGE INTO` 默认匹配继承目标的后代。更新和删除保留记录实际所在表，插入使用命令指定的目标。父表的默认值及虚拟生成表达式用于读取和赋值，存储生成列按物理表写入。DuckDB 也按 `WHEN` 条件选择写入动作。SQLite 则用按唯一性冲突触发的 `INSERT ... ON CONFLICT` 实现插入和更新的组合。[PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite UPSERT](https://www.sqlite.org/lang_upsert.html)

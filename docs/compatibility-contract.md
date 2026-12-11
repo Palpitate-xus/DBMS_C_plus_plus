@@ -2,13 +2,21 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-trigger-scope"></a>
+
+## 2026-12-11 · 合并会执行各动作的触发器
+
+普通持久目标表和受支持的继承树可执行 `MERGE` 的 `BEFORE STATEMENT`、`AFTER ROW` 和 `AFTER STATEMENT` 触发器。语句级触发器属于指定目标表，按语句声明的插入、更新或删除动作执行。改动子表时，子表的 `AFTER ROW` 触发器接收实际物理行。同一行上的触发器按名字执行。
+
+带 `REFERENCING` 的触发器可按动作读取相应的完整变更记录，无匹配时相应记录集为空。失败的触发器使本条 `MERGE` 及审计写入一并撤销。连接上下文各自保存诊断值和变更表。含 `BEFORE ROW` 触发器的继承目标仍返回 `0A000`，更广的分区、行级规则、约束触发器及行级返回值处理见功能清单。[用法](MANUAL.md#merge-audit-stock-changes) · [验证](test-report.md#merge-trigger-events-20261211)
+
 <a id="merge-inherited-target-scope"></a>
 
 ## 2026-12-11 · 合并可以更新目标父表及其子表
 
 `MERGE INTO parent` 和 `MERGE INTO parent *` 匹配同一份普通持久继承树。一个子表即使有多个父表也只参与一次。命中的记录在物理表上执行更新或删除，未匹配来源走插入分支时写入父表。`MERGE INTO ONLY parent` 把匹配限于父表。相同编号可在不同物理表里分别命中。
 
-使用父表的列权限、更新默认值和虚拟列表达式。存储生成列由记录所在表的表达式计算，约束由实际写入表检查。行锁竞争后按原始匹配条件重查。继承路径要求当前格式的普通持久表，启用行级访问规则或涉及当前动作的触发器时会在写入前报错。分区、可更新视图和继承触发器的完整支持仍待验证或实现。[示例](MANUAL.md#merge-update-warehouse-tables) · [验证](test-report.md#merge-inherited-target-20261211)
+使用父表的列权限、更新默认值和虚拟列表达式。存储生成列由记录所在表的表达式计算，约束由实际写入表检查。行锁竞争后按原始匹配条件重查。继承路径要求当前格式的普通持久表，启用行级访问规则时会在写入前报错。受测的语句级和写入后行级触发器可以执行。[触发器范围](#merge-trigger-scope) · [示例](MANUAL.md#merge-update-warehouse-tables) · [验证](test-report.md#merge-inherited-target-20261211)
 
 <a id="merge-inherited-source-scope"></a>
 

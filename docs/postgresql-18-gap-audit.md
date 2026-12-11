@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · MERGE 按动作触发并提供变更记录
+
+普通持久目标或受支持的普通继承目标可执行按动作区分的语句级触发器与写入后行级触发器。变更表按事件隔离，持续使用外层命令的读取视图。触发器诊断与行值按连接隔离。`DML-04`、`QRY-13` 和 `CAT-18` 维持部分状态。[测试](test-report.md#merge-trigger-events-20261211) · [性能](performance-report-2026-10-30.md#merge-trigger-cost-20261211)
+
 ## 2026-12-11 · MERGE 在普通继承目标中修改实际所在表的记录
 
 按父表及其各级子表做一次统一匹配，按实际所在的表和行位置获取写锁。新增行写入父表，`ONLY` 可限定目标匹配范围。已核对匹配改变、父表定义的默认值、实际写入表的约束、查询返回列和中断后恢复。`DML-04`、`QRY-12` 保持部分实现。[测试](test-report.md#merge-inherited-target-20261211) · [性能](performance-report-2026-10-30.md#merge-inherited-target-cost-20261211)
