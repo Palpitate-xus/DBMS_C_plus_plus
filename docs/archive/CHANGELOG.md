@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 拼好的文字也能排对顺序
+
+比如把姓和名拼在一起再排序。不论写这列的名字，还是写它是第几列，都会按同一套规则排。
+
+[用法示例](../MANUAL.md#order-by-computed-text) · [测试结果](../test-report.md#projected-text-order-20261211) · [耗时对照](../performance-report-2026-10-30.md#projected-text-order-cost-20261211)
+
 ## 2026-12-11 · 每组只取第一条
 
 比如按客户分组、按下单时间从新到旧排，就能查到每位客户的最新订单。

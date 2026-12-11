@@ -4,6 +4,32 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="zoned-window-range-cost-20261211"></a>
+## 2026-12-11 · 带时区的窗口距离耗时
+
+PostgreSQL 的带时区区间计算按月份、当地日期、实际经过时间的顺序推进。窗口比较直接使用该结果。DuckDB 也以时区规则解释带时区的日历运算。SQLite 的范围对非数值排序值按相等处理，不直接提供同样的日历窗口。新版复用现有时区规则，不为每条比较重新打开时区，也不为小时距离把每个键拼成当地时间文字。[PostgreSQL 日期和时间函数](https://www.postgresql.org/docs/18/functions-datetime.html) · [PostgreSQL 的时钟切换](https://www.postgresql.org/docs/18/datetime-invalid-input.html) · [DuckDB 的带时区时间](https://duckdb.org/docs/stable/sql/functions/timestamptz) · [SQLite 窗口范围](https://www.sqlite.org/windowfunctions.html#frame_type)
+
+旧版无法直接执行带时区的范围。固定 24 小时用等价的无时区 UTC 写法对照，日历一天则单独计时，跨换钟时不作为同一种结果的比较。两个程序均由 GCC 13.3、C++17、`-O0` 构建，客户端和服务固定到同一 CPU。表 `zoned_range_cost(id int,t timestamptz)` 的 768 个时间点从 2024-03-08 00:00 UTC 起每隔 15 分钟一个，以 `id=(j*53)%768` 打乱顺序写入，每 128 行一条 `INSERT ... VALUES`。会话时区为 `America/New_York`，`work_mem` 为 `16MB`。两次预热后交替计时五次，每次验证行值、次序、列类型和命令标签。
+
+```sql
+SELECT id,count(*) OVER (ORDER BY timezone('UTC',t) RANGE BETWEEN
+  INTERVAL '24 hours' PRECEDING AND CURRENT ROW) AS n FROM zoned_range_cost ORDER BY id;
+SELECT id,count(*) OVER (ORDER BY t RANGE BETWEEN
+  INTERVAL '24 hours' PRECEDING AND CURRENT ROW) AS n FROM zoned_range_cost ORDER BY id;
+SELECT id,count(*) OVER (ORDER BY t RANGE BETWEEN
+  INTERVAL '1 day' PRECEDING AND CURRENT ROW) AS n FROM zoned_range_cost ORDER BY id;
+SELECT id,row_number() OVER (ORDER BY id) AS n FROM zoned_range_cost ORDER BY id;
+```
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 先转成 UTC 再数过去 24 小时 | 709.37 ms | 728.16 ms |
+| 直接数过去 24 小时 | 不支持 | 480.65 ms |
+| 按当地的一天统计 | 不支持 | 467.77 ms |
+| 仅按编号给行编号 | 127.50 ms | 122.77 ms |
+
+这组样本里，直接写固定 24 小时比旧版的等价写法少用约 32% 的时间。同一个等价写法的新旧耗时有波动，没有显示提速。日历窗口单独用 `zoneinfo` 核对每个时间点，不能用它和固定 24 小时的差值衡量速度。这是小表的端到端计时，不代表发布版性能或其他窗口的速度。
+
 <a id="temporal-window-range-cost-20261211"></a>
 ## 2026-12-11 · 按日期划分窗口的耗时
 

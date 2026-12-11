@@ -1,4 +1,6 @@
+#include "commands/TableManage.h"
 #include "executor/WindowKernel.h"
+#include "utils/Session.h"
 #include <algorithm>
 #include <array>
 #include <iostream>
@@ -345,7 +347,33 @@ int main() {
     check(state([&] { (void)temporal::boundary(ExprValue("date","2024-02-29"),
         ExprValue("interval","4000000 mons"),false); }, "22008"), "calendar threshold overflow has the datetime SQLSTATE");
 
-    constexpr size_t expectedChecks = 231;
+    Session zone;
+    zone.timeZone="America/New_York";
+    zone.timezoneOffsetMinutes=-300;
+    {
+        struct RestoreSession {
+            Session* previous;
+            ~RestoreSession() { setCurrentSession(previous); }
+        } restore{currentSession()};
+        setCurrentSession(&zone);
+        const auto gap=temporal::boundary(ExprValue("timestamptz","2024-03-09 07:30:00+00"),
+            ExprValue("interval","1 day"),false);
+        check(gap.compare(temporal::decode(ExprValue("timestamptz","2024-03-10 07:30:00+00")))==0,
+            "zoned frame chooses the pre-transition offset for a skipped local time");
+        const auto fold=temporal::boundary(ExprValue("timestamptz","2024-11-02 05:30:00.000001+00"),
+            ExprValue("interval","1 day"),false);
+        check(fold.compare(temporal::decode(ExprValue("timestamptz","2024-11-03 06:30:00.000001+00")))==0,
+            "zoned frame chooses the later instant in a fold and keeps the microsecond");
+        const auto elapsed=temporal::boundary(ExprValue("timestamptz","2024-11-02 05:30:00+00"),
+            ExprValue("interval","24:00:00"),false);
+        check(elapsed.compare(temporal::decode(ExprValue("timestamptz","2024-11-03 05:30:00+00")))==0,
+            "elapsed time does not use the calendar-day interpretation");
+    }
+    const auto zonedClock=temporal::boundary(ExprValue("timetz","09:00:00+00"),ExprValue("interval","00:00:00"),true);
+    check(zonedClock.compare(temporal::decode(ExprValue("timetz","10:00:00+01")))>0,
+        "zoned clock RANGE compares retained offsets when UTC clocks are equal");
+
+    constexpr size_t expectedChecks = 235;
     std::cout << "WINDOW_KERNEL_COMPLETE " << checks << " FAILURES " << failures << '\n';
     if (checks != expectedChecks) std::cerr << "WINDOW_KERNEL_COUNT expected " << expectedChecks << " actual " << checks << '\n';
     return checks == expectedChecks && failures == 0 ? 0 : 1;

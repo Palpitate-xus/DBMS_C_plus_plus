@@ -4160,6 +4160,28 @@ ORDER BY ARRAY[ROW(weight, id)];
 
 结果是 `2, 1, 3`。先比较重量，再比较编号。记录中缺失的重量排在已填写的重量之后。整个数组为 `NULL` 时，才由外层的 `NULLS FIRST` 或 `NULLS LAST` 决定它的位置。内容相同的数组还会比较长度、形状和起始下标。这个写法不需要把记录拼成字符串，也不支持用字符串还原没有声明字段的记录。[排序测试](test-report.md#anonymous-record-array-sort-20261211)
 
+<a id="zoned-window-range"></a>
+### 当地的一天和固定 24 小时
+
+按带时区的时间戳统计时，先选当地时区。下面同时数出从当地前一天同一时刻开始的记录，以及过去固定 24 小时的记录。纽约换钟的那几天，两列可能不同。
+
+```sql
+SET TIME ZONE 'America/New_York';
+SELECT id,
+       count(*) OVER (ORDER BY occurred_at RANGE BETWEEN
+         INTERVAL '1 day' PRECEDING AND CURRENT ROW) AS calendar_count,
+       count(*) OVER (ORDER BY occurred_at RANGE BETWEEN
+         INTERVAL '24 hours' PRECEDING AND CURRENT ROW) AS elapsed_count
+FROM (VALUES (1, '2024-03-09 17:00:00+00:00'::timestamptz),
+             (2, '2024-03-10 17:00:00+00:00'::timestamptz))
+     AS events(id, occurred_at)
+ORDER BY id;
+```
+
+第 2 行的 `calendar_count` 是 `1`，`elapsed_count` 是 `2`。两个时间点正好相隔 24 小时，但在纽约已经从周六中午走到了周日下午一点，周六中午不在当地前一天同一时刻之后。
+
+如果排序列是只有时钟和偏移的 `TIME WITH TIME ZONE`，范围沿时钟计算，不跨午夜绕回。相同的换算时刻如果保留了不同偏移，仍按不同排序值处理。[验证范围](test-report.md#zoned-window-range-20261211)
+
 <a id="calendar-window-range"></a>
 ### 按日期算最近七天的销量
 

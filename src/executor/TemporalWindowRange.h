@@ -10,7 +10,8 @@ namespace window_temporal_detail {
 
 inline bool acceptsInterval(std::string_view type) {
     return type == "date" || type == "timestamp" || type == "timestamp without time zone" ||
-        type == "time" || type == "time without time zone";
+        type == "time" || type == "time without time zone" ||
+        type == "timestamptz" || type == "timestamp with time zone" || type == "timetz" || type == "time with time zone";
 }
 
 // Timestamp and date keys share one epoch. A time-of-day uses microseconds
@@ -18,9 +19,11 @@ inline bool acceptsInterval(std::string_view type) {
 struct Key {
     int64_t micros = 0;
     int infinity = 0;
+    int32_t secondsWest = 0;
     int compare(const Key& other) const {
         if (infinity != other.infinity) return (infinity > other.infinity) - (infinity < other.infinity);
-        return (micros > other.micros) - (micros < other.micros);
+        if (micros != other.micros) return (micros > other.micros) - (micros < other.micros);
+        return (secondsWest > other.secondsWest) - (secondsWest < other.secondsWest);
     }
 };
 

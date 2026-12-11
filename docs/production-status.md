@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 按当地时间划窗口范围
+
+带时区的时间戳可以区分日历距离和实际经过的小时数。使用连接里的时区规则，按月份、日历天数、微秒的顺序推进。已验证一小时、半小时及非夏令时换钟。带固定偏移的时钟按实际排序值划范围，并保留偏移参与并列判断。这是窗口范围的支持，不表示所有其他时间函数使用相同的规则。[使用说明](MANUAL.md#zoned-window-range) · [测试](test-report.md#zoned-window-range-20261211) · [耗时对照](performance-report-2026-10-30.md#zoned-window-range-cost-20261211)
+
 ## 2026-12-11 · 按真正的日期或时间算范围
 
 受测 `DATE`、不带时区的 `TIMESTAMP` 和 `TIME` 可以直接写带 `INTERVAL` 距离的 `RANGE`。日期和时间戳按日历计算边界，保留微秒。月末截断时，按 PostgreSQL 的受测行为保留已经推进的窗口位置。仍用同一个执行节点处理内存内和落盘的窗口值。不以部分支持推断时区或任意时间类型的支持。[用法](MANUAL.md#calendar-window-range) · [测试](test-report.md#temporal-window-range-20261211) · [耗时](performance-report-2026-10-30.md#temporal-window-range-cost-20261211)

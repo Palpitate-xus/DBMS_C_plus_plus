@@ -2574,6 +2574,9 @@ window_temporal_detail::Key window_temporal_detail::decode(const ExprValue& valu
     using namespace temporal_storage_detail;
     if (value.typeName == "time" || value.typeName == "time without time zone") {
         if (const auto micros = parseTimeMicros(value.value)) return {*micros, 0};
+    } else if (value.typeName == "timetz" || value.typeName == "time with time zone") {
+        if (const auto clock = parseZonedClock(value.value))
+            return {clock->localMicros + clock->secondsWest * MicrosPerSecond, 0, clock->secondsWest};
     } else {
         if (value.value == "infinity") return {0, 1};
         if (value.value == "-infinity") return {0, -1};
@@ -2593,7 +2596,8 @@ window_temporal_detail::Key window_temporal_detail::boundary(const ExprValue& ba
         throw DbError(state, "invalid interval in window frame");
     const auto key = decode(base);
     const int direction = subtract ? -1 : 1;
-    const bool clock = base.typeName == "time" || base.typeName == "time without time zone";
+    const bool zonedClock = base.typeName == "timetz" || base.typeName == "time with time zone";
+    const bool clock = zonedClock || base.typeName == "time" || base.typeName == "time without time zone";
     const __int128 signMicros = clock ? offset.micros :
         (static_cast<__int128>(offset.months) * 30 + offset.days) * MicrosPerDay + offset.micros;
     if (signMicros < 0) throw DbError("22013", "invalid preceding or following size in window function");
@@ -2601,9 +2605,9 @@ window_temporal_detail::Key window_temporal_detail::boundary(const ExprValue& ba
         // Time frames do not wrap through midnight. Their in_range owner
         // ignores the day and month fields, as ordinary TIME arithmetic does.
         const __int128 shifted = key.micros + static_cast<__int128>(direction) * offset.micros;
-        if (shifted > MicrosPerDay) return {0, 1};
-        if (shifted < 0) return {0, -1};
-        return {static_cast<int64_t>(shifted), 0};
+        if (shifted > (zonedClock ? INT64_MAX : MicrosPerDay)) return {0, 1};
+        if (shifted < (zonedClock ? INT64_MIN : 0)) return {0, -1};
+        return {static_cast<int64_t>(shifted), 0, key.secondsWest};
     }
     if (key.infinity) return key;
     if (subtract && (offset.months == INT32_MIN || offset.days == INT32_MIN || offset.micros == INT64_MIN))
@@ -2617,11 +2621,33 @@ window_temporal_detail::Key window_temporal_detail::boundary(const ExprValue& ba
             throw DbError("22008", "timestamp out of range");
         return static_cast<int64_t>(micros);
     };
+    const bool zonedDate = base.typeName == "timestamptz" || base.typeName == "timestamp with time zone";
+    const Session* session = zonedDate ? currentSession() : nullptr;
+    const auto displacement = [session](int64_t pgMicros,bool localClock) -> int64_t {
+        if (!session) return 0;
+        const auto& zone = session->timeZone;
+        if (zone == "UTC" || zone == "GMT" || zone.empty() || zone.front() == '<' ||
+            zone.front() == '+' || zone.front() == '-')
+            return session->timezoneOffsetMinutes * 60LL * MicrosPerSecond;
+        const auto seconds = pgMicros / MicrosPerSecond - (pgMicros % MicrosPerSecond < 0);
+        if (const auto offset=ianaCalendarOffsetSeconds(zone,postgresEpochSeconds()+seconds,localClock))
+            return *offset * MicrosPerSecond;
+        throw DbError("22023", "time zone \"" + zone + "\" not recognized for window range");
+    };
+    const auto calendarStep = [&](int64_t utc, const auto& shift) {
+        // Calendar fields are applied in the session zone, one at a time.
+        // A gap may normalize the month result before the day step begins.
+        const __int128 local = static_cast<__int128>(utc) + displacement(utc,false);
+        if (local < INT64_MIN || local > INT64_MAX) throw DbError("22008", "timestamp out of range");
+        const __int128 dest = shift(static_cast<int64_t>(local));
+        if (dest < INT64_MIN || dest > INT64_MAX) throw DbError("22008", "timestamp out of range");
+        return checked(dest - displacement(static_cast<int64_t>(dest),true));
+    };
     int64_t shifted = key.micros;
-    if (offset.months) {
+    if (offset.months) shifted=calendarStep(shifted,[&](int64_t input) -> __int128 {
         const int64_t pgEpoch = civilToDays(2000, 1, 1);
-        int64_t dayIndex = shifted / MicrosPerDay;
-        int64_t timeOfDay = shifted % MicrosPerDay;
+        int64_t dayIndex = input / MicrosPerDay;
+        int64_t timeOfDay = input % MicrosPerDay;
         if (timeOfDay < 0) { --dayIndex; timeOfDay += MicrosPerDay; }
         const auto [year, month, day] = daysToCivil(pgEpoch + dayIndex);
         const int64_t dest = year * 12 + month - 1 + direction * offset.months;
@@ -2631,9 +2657,11 @@ window_temporal_detail::Key window_temporal_detail::boundary(const ExprValue& ba
         const int64_t nextMonth = destMonth == 12 ? civilToDays(destYear + 1, 1, 1)
                                                  : civilToDays(destYear, destMonth + 1, 1);
         const int64_t destDay = monthStart + std::min<int64_t>(day, nextMonth - monthStart) - 1;
-        shifted = checked(static_cast<__int128>(destDay - pgEpoch) * MicrosPerDay + timeOfDay);
-    }
-    shifted = checked(shifted + static_cast<__int128>(direction) * offset.days * MicrosPerDay);
+        return static_cast<__int128>(destDay - pgEpoch) * MicrosPerDay + timeOfDay;
+    });
+    if (offset.days) shifted=calendarStep(shifted,[&](int64_t input) -> __int128 {
+        return input + static_cast<__int128>(direction) * offset.days * MicrosPerDay;
+    });
     return {checked(shifted + static_cast<__int128>(direction) * offset.micros), 0};
 }
 
