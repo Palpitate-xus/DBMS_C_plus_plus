@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 普通表级权限列表
+
+显式表级读写权限可以同时指定多张表和多个角色。受测的回滚、保存点、级联和重启使用现有元数据恢复流程，合并写入没有改变原有权限文件格式。`SEC-06` 仍为部分实现。其他对象种类、混合列级授权、多个独立授权来源以及更细的锁仍有差距。[验证](test-report.md#table-privilege-lists-20261211) · [耗时](performance-report-2026-10-30.md#table-privilege-lists-cost-20261211)
+
 ## 2026-12-11 · 更新和删除用少量清单值找行
 
 普通表的受测 `UPDATE`、`DELETE` 可用新版单列清单索引找候选，并按原条件与当前可修改的行版本复核。旧索引、先前写入、冲突快照、行级权限及无法核对的索引项走原路径。恢复在真正创建或升级系统目录前就能读取已有类型定义。`DML-02`、`DML-03`、`IDX-15`、`TXN-06`、`WAL-01` 保持部分实现。[验证](test-report.md#record-array-mutation-20261211) · [耗时](performance-report-2026-10-30.md#record-array-mutation-cost-20261211)

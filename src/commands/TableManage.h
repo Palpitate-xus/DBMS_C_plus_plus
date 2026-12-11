@@ -1899,6 +1899,10 @@ public:
 
     // Table-level permissions
     enum class TablePrivilege { Select, Insert, Update, Delete, All, Usage, Execute };
+    void applyTablePrivileges(const std::string& dbname,
+        const std::vector<std::string>& tables, const std::vector<std::string>& grantees,
+        const std::set<TablePrivilege>& privileges, const std::string& actor, bool administrator,
+        bool isGrant, bool grantOption, bool cascade);
     void grant(const std::string& dbname, const std::string& tablename,
                const std::string& username, TablePrivilege priv,
                const std::vector<std::string>& columns = {},

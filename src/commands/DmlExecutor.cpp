@@ -684,19 +684,25 @@ std::string resolveTable(Session& s, const std::string& name,
 // not the spelling of a qualified name or the mere existence of a TEMP peer.
 // The registry also owns native transient tables, which need not have a
 // persistent catalog row. Do not change the separate ACL helper's contract.
-bool readOnlyTargetIsTemporary(Session& session, const std::string& spelling) {
+std::optional<std::string> ownedTemporaryWriteName(Session& session, const std::string& spelling) {
     CatalogManager::QualifiedName name;
     if (!CatalogManager::parseQualifiedName(spelling, name, true) ||
-        !isTempTable(session, name.name)) return false;
+        !isTempTable(session, name.name)) return std::nullopt;
     if (!name.schema.empty() && name.schema != "pg_temp" &&
-        name.schema != sessionTempSchemaName(session)) return false;
-    bool view = false, materialized = false;
-    const auto physical = resolveTable(session, spelling, true, &view, &materialized);
-    return physical == tempTablePrefix(session, name.name);
+        name.schema != sessionTempSchemaName(session)) return std::nullopt;
+    return tempTablePrefix(session, name.name);
 }
 
-bool checkInsertTablePermission(Session& s, const std::string& table) {
-    if (sessionIsAdmin(s) || isTempTable(s, table)) return true;
+bool readOnlyTargetIsTemporary(Session& session, const std::string& spelling) {
+    const auto temporary = ownedTemporaryWriteName(session, spelling);
+    if (!temporary) return false;
+    bool view = false, materialized = false;
+    const auto physical = resolveTable(session, spelling, true, &view, &materialized);
+    return physical == *temporary;
+}
+
+bool checkInsertTablePermission(Session& s, const std::string& table, bool physical = false) {
+    if (sessionIsAdmin(s) || (!physical && isTempTable(s, table))) return true;
     if (g_engine.hasPermission(s.currentDB, table, effectiveSessionRole(s),
                                StorageEngine::TablePrivilege::Insert)) {
         return true;
@@ -705,7 +711,7 @@ bool checkInsertTablePermission(Session& s, const std::string& table) {
              s.currentDB, table, effectiveSessionRole(s))) {
         if (permission == "insert" || permission == "all") return true;
     }
-    std::cout << "permission denied on table " << table << std::endl;
+    std::cout << "permission denied on table " << table << " (SQLSTATE 42501)" << std::endl;
     return false;
 }
 
@@ -746,13 +752,13 @@ bool supportsInsert(const InsertStmt& stmt) {
 }
 
 bool checkInsertColumns(Session& s, const std::string& table,
-                        const std::vector<std::string>& columns) {
-    if (sessionIsAdmin(s) || isTempTable(s, table)) return true;
+                        const std::vector<std::string>& columns, bool physical = false) {
+    if (sessionIsAdmin(s) || (!physical && isTempTable(s, table))) return true;
     if (!g_engine.hasColumnPermission(s.currentDB, table, effectiveSessionRole(s),
                                       StorageEngine::TablePrivilege::Insert,
                                       columns)) {
         std::cout << "permission denied: INSERT on restricted columns of table "
-                  << table << std::endl;
+                  << table << " (SQLSTATE 42501)" << std::endl;
         return false;
     }
     return true;
@@ -1248,8 +1254,8 @@ bool buildConflictUpdatePlan(const InsertStmt& stmt, const InsertStmt& boundStmt
 }
 
 bool checkTablePrivilege(Session& s, const std::string& table,
-                         StorageEngine::TablePrivilege privilege) {
-    if (sessionIsAdmin(s) || isTempTable(s, table)) return true;
+                         StorageEngine::TablePrivilege privilege, bool physical = false) {
+    if (sessionIsAdmin(s) || (!physical && isTempTable(s, table))) return true;
     if (g_engine.hasPermission(s.currentDB, table, effectiveSessionRole(s), privilege)) {
         return true;
     }
@@ -1262,7 +1268,7 @@ bool checkTablePrivilege(Session& s, const std::string& table,
             permission == "all";
         if (matches) return true;
     }
-    std::cout << "permission denied on table " << table << std::endl;
+    std::cout << "permission denied on table " << table << " (SQLSTATE 42501)" << std::endl;
     return false;
 }
 
@@ -3613,7 +3619,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         return true;
     }
 
-    if (!checkInsertTablePermission(s, requestedTable)) {
+    const bool temporary = ownedTemporaryWriteName(s, stmt.tableName) == resolvedTable;
+    if (!temporary && !checkInsertTablePermission(s, resolvedTable, true)) {
         return true;
     }
 
@@ -3660,7 +3667,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         }
     }
 
-    if (!checkInsertColumns(s, requestedTable, columns)) return true;
+    if (!temporary && !checkInsertColumns(s, resolvedTable, columns, true)) return true;
 
     const auto rejectGeneratedValue = [&](size_t columnIndex) {
         std::cout << "ERROR: cannot insert a non-DEFAULT value into column \""
@@ -4978,8 +4985,9 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
     }
     if (!g_engine.tableExists(s.currentDB, resolvedTable))
         throw DbError("42P01", "relation does not exist: " + requestedTable);
-    if (!checkTablePrivilege(s, requestedTable,
-                             StorageEngine::TablePrivilege::Update)) return true;
+    const bool temporary = ownedTemporaryWriteName(s, stmt.tableName) == resolvedTable;
+    if (!temporary && !checkTablePrivilege(s, resolvedTable,
+                             StorageEngine::TablePrivilege::Update, true)) return true;
     const TableSchema table = g_engine.getTableSchema(s.currentDB, resolvedTable);
     CapturedVirtualRows virtualRows(table,!stmt.returning.empty());
     std::vector<std::string> columns;
@@ -4999,11 +5007,11 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
             columns.push_back(column);
     }
     if (columns.empty()) throw DbError("42601", "empty UPDATE SET clause");
-    if (!sessionIsAdmin(s) && !isTempTable(s, requestedTable) &&
-        !g_engine.hasColumnPermission(s.currentDB, requestedTable,
+    if (!sessionIsAdmin(s) && !temporary &&
+        !g_engine.hasColumnPermission(s.currentDB, resolvedTable,
             effectiveSessionRole(s), StorageEngine::TablePrivilege::Update, columns)) {
         std::cout << "permission denied: UPDATE on restricted columns of table "
-                  << requestedTable << std::endl;
+                  << requestedTable << " (SQLSTATE 42501)" << std::endl;
         return true;
     }
 
@@ -5280,8 +5288,9 @@ bool executeUpdate(const UpdateStmt& stmt, Session& s, bool& fallback) {
         std::cout << "Table " << requestedTable << " not exist" << std::endl;
         return true;
     }
-    if (!checkTablePrivilege(s, requestedTable,
-                             StorageEngine::TablePrivilege::Update)) return true;
+    const bool temporary = ownedTemporaryWriteName(s, stmt.tableName) == resolvedTable;
+    if (!temporary && !checkTablePrivilege(s, resolvedTable,
+                             StorageEngine::TablePrivilege::Update, true)) return true;
 
     const TableSchema table = g_engine.getTableSchema(s.currentDB, resolvedTable);
     CapturedVirtualRows virtualRows(table,!stmt.returning.empty());
@@ -5320,12 +5329,12 @@ bool executeUpdate(const UpdateStmt& stmt, Session& s, bool& fallback) {
         std::cout << "SQL syntax error: empty UPDATE SET clause" << std::endl;
         return true;
     }
-    if (!sessionIsAdmin(s) && !isTempTable(s, requestedTable) &&
+    if (!sessionIsAdmin(s) && !temporary &&
         !g_engine.hasColumnPermission(
-            s.currentDB, requestedTable, effectiveSessionRole(s),
+            s.currentDB, resolvedTable, effectiveSessionRole(s),
             StorageEngine::TablePrivilege::Update, columns)) {
         std::cout << "permission denied: UPDATE on restricted columns of table "
-                  << requestedTable << std::endl;
+                  << requestedTable << " (SQLSTATE 42501)" << std::endl;
         return true;
     }
 
@@ -8434,8 +8443,8 @@ public:
         if (projectsComputedTarget_ && !returning_->empty())
             viewReturningExpressions_ = std::make_shared<WritableViewExpressions>(*view, session_.currentDB);
         const bool canWrite = temporary || (view && privilege == StorageEngine::TablePrivilege::Insert
-            ? checkInsertTablePermission(session_, physical_)
-            : checkTablePrivilege(session_, physical_, privilege));
+            ? checkInsertTablePermission(session_, physical_, true)
+            : checkTablePrivilege(session_, physical_, privilege, true));
         if(!canWrite)throw DbError("42501","permission denied for DML target");
         if(const auto* insert=dynamic_cast<const InsertStmt*>(statement_); insert && insert->selectSource)
             checkPreparedDmlSources(*query_, session_);

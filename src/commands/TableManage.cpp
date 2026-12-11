@@ -71071,6 +71071,196 @@ static bool colsEmptyIgnoreGrant(const std::string& colsStr) {
     return true;
 }
 
+void StorageEngine::applyTablePrivileges(const std::string& dbname,
+        const std::vector<std::string>& tables, const std::vector<std::string>& grantees,
+        const std::set<TablePrivilege>& privileges, const std::string& actor, bool administrator,
+        bool isGrant, bool grantOption, bool cascade) {
+    if (isReadOnly()) throw DbError("25006", "cannot change table privileges in a read-only transaction");
+    auto& context = transactionContext();
+    if (context.txnDB != dbname || !context.createTableUndoFence || !context.databaseExclusiveLock ||
+        !context.databaseExclusiveLock->owns_lock())
+        throw DbError("55000", "table privileges require a database metadata transaction");
+
+    const auto representable = [](const std::string& value) {
+        return !value.empty() && std::none_of(value.begin(), value.end(), [](unsigned char ch) {
+            return ch == '|' || ch == '\0' || std::isspace(ch);
+        });
+    };
+    if (!representable(actor) || !std::all_of(tables.begin(), tables.end(), representable) ||
+        !std::all_of(grantees.begin(), grantees.end(), representable))
+        throw DbError("0A000", "the table privilege file cannot represent this name");
+
+    const auto acl = permPath(dbname), chain = grantChainPath(dbPath(dbname));
+    std::optional<std::string> oldAcl, oldChain;
+    if (!readCreateUndoFile(acl, kCreateUndoImageLimit, oldAcl) ||
+        !readCreateUndoFile(chain, kCreateUndoImageLimit, oldChain))
+        throw DbError("58030", "could not read table privilege files");
+    using Key = std::tuple<std::string, std::string, std::string>; // role, table, privilege
+    std::map<Key, std::set<std::string>> permissions, parents, children;
+    if (oldAcl) {
+        std::istringstream input(*oldAcl);
+        std::string line;
+        while (std::getline(input, line)) {
+            if (line.empty()) continue;
+            std::istringstream fields(line);
+            std::string role, table, privilege, columns;
+            if (!(fields >> role >> table >> privilege)) throw DbError("XX001", "invalid table privilege file");
+            std::getline(fields >> std::ws, columns);
+            auto& scope = permissions[{role, table, privilege}];
+            for (const auto& column : parseColumns(columns)) scope.insert(column);
+        }
+    }
+    if (oldChain) {
+        std::istringstream input(*oldChain);
+        std::string line;
+        while (std::getline(input, line)) {
+            if (line.empty()) continue;
+            std::istringstream fields(line);
+            std::string role, table, privilege, parent, extra;
+            if (!(fields >> role >> table >> privilege >> parent) || fields >> extra)
+                throw DbError("XX001", "invalid table privilege grant chain");
+            parents[{role, table, privilege}].insert(parent);
+            children[{parent, table, privilege}].insert(role);
+        }
+    }
+
+    // Resolve all authority against the original image, not permissions
+    // that an earlier entry in this statement is about to install.
+    std::map<Key, std::string> requested;
+    for (const auto& table : tables) {
+        const auto schema = getTableSchema(dbname, table);
+        const auto& owner = schema.owner;
+        const bool ownerAuthority = administrator || (!owner.empty() && aclGranteeMatches(owner, actor));
+        for (const auto privilege : privileges) {
+            if (privilege != TablePrivilege::Select && privilege != TablePrivilege::Insert &&
+                privilege != TablePrivilege::Update && privilege != TablePrivilege::Delete)
+                throw DbError("0A000", "unsupported ordinary table privilege");
+            const auto name = privToStr(privilege);
+            std::string grantor = ownerAuthority && !owner.empty() ? owner : actor;
+            if (!ownerAuthority) {
+                // A column-scoped grant option is not authority to grant
+                // access to the entire table. An inherited option records
+                // the granting role, not a grant with no provenance.
+                const auto canGrant = [&](const auto& entry) {
+                    const auto& [role, object, right] = entry.first;
+                    return object == table && (right == name || right == "all") &&
+                        entry.second.size() == 1 && entry.second.count(GRANT_OPTION_MARK) &&
+                        role != "public" && aclGranteeMatches(role, actor);
+                };
+                const auto direct = permissions.find({actor, table, name});
+                if (direct == permissions.end() || !canGrant(*direct)) {
+                    const auto role = std::find_if(permissions.begin(), permissions.end(), canGrant);
+                    if (role == permissions.end())
+                        throw DbError("42501", "permission denied for table " + table);
+                    grantor = std::get<0>(role->first);
+                }
+            }
+            if (!representable(grantor)) throw DbError("0A000", "the table privilege file cannot represent the grantor");
+            for (const auto& grantee : grantees) {
+                if (!isGrant && !owner.empty() && grantee == owner)
+                    throw DbError("0A000", "revoking a table owner's privileges is not supported");
+                if (isGrant && grantOption && grantee == "public")
+                    throw DbError("0LP01", "grant options can only be granted to roles");
+                requested.try_emplace({grantee, table, name}, grantor);
+            }
+        }
+    }
+
+    bool changed = false;
+    if (isGrant) {
+        for (const auto& [key, grantor] : requested) {
+            const auto found = permissions.find(key);
+            const auto origins = parents.find(key);
+            if (origins != parents.end() &&
+                (origins->second.size() != 1 || !origins->second.count(grantor)))
+                throw DbError("0A000", "multiple grantors for the same table privilege are not supported");
+            const auto& role = std::get<0>(key);
+            if (role == grantor) continue;
+            if (found != permissions.end() && !found->second.empty() &&
+                !(found->second.size() == 1 && found->second.count(GRANT_OPTION_MARK)))
+                throw DbError("0A000", "overlapping table and column grants are not supported");
+            const bool keepOption = grantOption ||
+                (found != permissions.end() && found->second.count(GRANT_OPTION_MARK));
+            changed |= found == permissions.end() || (keepOption && !found->second.count(GRANT_OPTION_MARK));
+            permissions[key] = keepOption ? std::set<std::string>{GRANT_OPTION_MARK} : std::set<std::string>{};
+            changed |= parents[key].insert(grantor).second;
+        }
+    } else {
+        std::set<Key> roots, removals;
+        std::vector<Key> pending;
+        for (const auto& [key, grantor] : requested) {
+            const auto& [role, table, privilege] = key;
+            if (permissions.count({role, table, "all"}))
+                throw DbError("0A000", "individual revocation from a legacy ALL grant is not supported");
+            const auto found = permissions.find(key);
+            if (found == permissions.end() || (grantOption && !found->second.count(GRANT_OPTION_MARK))) continue;
+            const auto origins = parents.find(key);
+            if (origins == parents.end()) {
+                if (!administrator && !tableOwnerMatches(*this, dbname, table, actor)) continue;
+            } else if (!origins->second.count(grantor)) continue;
+            else if (origins->second.size() != 1)
+                throw DbError("0A000", "revoking a privilege with multiple grantors is not supported");
+            roots.insert(key);
+            pending.push_back(key);
+        }
+        // Traverse once, including shared paths, before editing either file.
+        for (size_t i = 0; i < pending.size(); ++i) {
+            const auto [role, table, privilege] = pending[i];
+            const auto downstream = children.find(pending[i]);
+            if (downstream == children.end()) continue;
+            if (!cascade && !downstream->second.empty())
+                throw DbError("2BP01", "dependent privileges exist; use CASCADE to revoke them too");
+            for (const auto& child : downstream->second) {
+                const Key key{child, table, privilege};
+                const auto origins = parents.find(key);
+                if (origins == parents.end() || origins->second.size() != 1)
+                    throw DbError("0A000", "cascading a privilege with multiple grantors is not supported");
+                if (permissions.count({child, table, "all"}))
+                    throw DbError("0A000", "cascading through a legacy ALL grant is not supported");
+                if (removals.insert(key).second && !roots.count(key)) pending.push_back(key);
+            }
+        }
+        for (const auto& key : roots) {
+            if (grantOption && !removals.count(key)) permissions[key].erase(GRANT_OPTION_MARK);
+            else removals.insert(key);
+        }
+        for (const auto& key : removals) {
+            permissions.erase(key);
+            parents.erase(key);
+        }
+        changed = !roots.empty();
+    }
+    if (!changed) return;
+
+    std::ostringstream aclBytes, chainBytes;
+    for (const auto& [key, columns] : permissions) {
+        const auto& [role, table, privilege] = key;
+        aclBytes << role << ' ' << table << ' ' << privilege;
+        if (!columns.empty()) aclBytes << ' ' << joinColumns(std::vector<std::string>(columns.begin(), columns.end()));
+        aclBytes << '\n';
+    }
+    for (const auto& [key, origins] : parents) {
+        const auto& [role, table, privilege] = key;
+        for (const auto& grantor : origins)
+            chainBytes << role << ' ' << table << ' ' << privilege << ' ' << grantor << '\n';
+    }
+    // The existing metadata journal protects both files from process loss.
+    // Savepoints also retain each individual statement's earlier image.
+    if (!ensureCreateUndoImage(dbname)) throw DbError("58030", "could not journal table privileges");
+    context.hasScopedMetadataUndo = true;
+    const auto undo = [acl, chain, oldAcl, oldChain] {
+        const bool restoredAcl = restoreCreateUndoPath(acl, oldAcl);
+        return restoreCreateUndoPath(chain, oldChain) && restoredAcl;
+    };
+    registerDdlUndo(undo);
+    const auto nextAcl = aclBytes.str(), nextChain = chainBytes.str();
+    if ((nextAcl != oldAcl.value_or("") && !index_file::writeAtomically(acl, nextAcl)) ||
+        (nextChain != oldChain.value_or("") && !index_file::writeAtomically(chain, nextChain))) {
+        if (!undo()) (void)rollbackTransaction();
+        throw DbError("58030", "could not publish table privileges");
+    }
+}
+
 void StorageEngine::grant(const std::string& dbname, const std::string& tablename,
                           const std::string& username, TablePrivilege priv,
                           const std::vector<std::string>& columns,

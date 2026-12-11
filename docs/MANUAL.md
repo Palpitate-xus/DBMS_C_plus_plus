@@ -3684,6 +3684,22 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM alice;
 
 当前仅支持表级 `TABLE`/`TABLES` 默认权限。规则只影响之后创建的表，重复 GRANT 不会重复写入；`WITH GRANT OPTION`、`GRANT OPTION FOR` 以及 sequence/function 等对象类型会明确报错。
 
+<a id="manage-table-privilege-lists"></a>
+### 一次授权或撤销多张表的权限
+
+示例把两张表的读写权限交给两个角色，然后只撤销修改权限。两人仍可以查看数据。
+
+```sql
+CREATE TABLE order_review (id int);
+CREATE TABLE shipment_review (id int);
+CREATE ROLE order_reader;
+CREATE ROLE shift_reader;
+GRANT SELECT, UPDATE ON TABLE order_review, shipment_review TO order_reader, shift_reader;
+REVOKE UPDATE ON TABLE order_review, shipment_review FROM order_reader, shift_reader;
+```
+
+列表支持表级 `SELECT`、`INSERT`、`UPDATE` 和 `DELETE`。可以用 `WITH GRANT OPTION` 让接收者再授权，也可以用 `REVOKE GRANT OPTION FOR` 只收回再授权的资格。已有下游授权时，默认拒绝撤销，指定 `CASCADE` 则一并收回。普通事务和保存点可撤回受测的列表更改。这里不包括把表级与列级权限混在一起、多来源的同一权限，或从旧版 `ALL` 授权中只扣除其中一项。现有权限文件也不能保存含空白或 `|` 的表名和角色名。[测试范围](test-report.md#table-privilege-lists-20261211)
+
 ---
 
 ## 12. 角色管理

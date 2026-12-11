@@ -815,6 +815,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/tsvector_concat_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/tsvector_input_codec_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/qualified_table_grant_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/table_privilege_list_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/ordinary_case_function_label_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/quoted_function_result_label_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/name_binary_result_protocol_e2e_test.py)

@@ -4,6 +4,24 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="table-privilege-lists-cost-20261211"></a>
+## 2026-12-11 · 把表权限列表合在一起写
+
+PostgreSQL 将一条命令的权限组合后再处理目标对象及授权来源。SQLite 不提供这套 SQL 授权命令，嵌入式 DuckDB 则以宿主进程和应用为权限边界。因此这里对照 PostgreSQL 的权限命令行为，用本库自身比较逐条写入与合并写入的成本。[PostgreSQL 18 授权](https://www.postgresql.org/docs/18/sql-grant.html) · [PostgreSQL 18 撤销](https://www.postgresql.org/docs/18/sql-revoke.html) · [PostgreSQL 18.6 权限代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/aclchk.c) · [SQLite 不支持的 SQL 功能](https://www.sqlite.org/omitted.html) · [DuckDB 权限模型](https://duckdb.org/security)
+
+同一程序、同一连接、同一事务中，对照一条列表命令和每张表、每个角色、每项权限各一条命令。两组 SQL 各发在一个请求中，避免把多次网络往返算成写入收益。权限均为 `SELECT`、`INSERT`、`UPDATE`、`DELETE`。用两张表和一个角色组成 8 项，或六张表和三个角色组成 72 项。分别测授权和撤销，每次核对命令完成以及两份文件完全相同。每次测完撤回并核对原始文件。计时只包括被测命令，不计 `BEGIN` 和 `ROLLBACK`。
+
+程序用 GCC 13.3 C++17 `-O0` 构建。客户端和服务端固定逻辑 CPU 46，两轮交替执行顺序，每轮预热两次、计时八次。
+
+以下是两轮的中位耗时，单位为毫秒。每格用 `/` 分隔两轮结果。
+
+| 权限项数 | 授权，逐条 → 一条 | 撤销，逐条 → 一条 |
+| ---: | ---: | ---: |
+| 8 | 151.2 / 130.8 → 40.7 / 36.9 | 165.2 / 107.1 → 49.3 / 36.9 |
+| 72 | 1319.2 / 1190.2 → 54.7 / 51.6 | 1496.3 / 2868.2 → 53.6 / 98.3 |
+
+8 项时，合并授权少用约 72%–73% 的时间，合并撤销少用约 66%–70%。72 项时，两种操作均少用约 96% 的时间。两轮绝对耗时有波动，尤其是多次写盘的撤销。结果仅代表本机调试版的权限管理命令，不是普通查询、提交吞吐或 PostgreSQL 的性能对照。[正确性与恢复测试](test-report.md#table-privilege-lists-20261211)
+
 <a id="record-array-mutation-cost-20261211"></a>
 ## 2026-12-11 · 用已有清单索引找要改或要删的行
 

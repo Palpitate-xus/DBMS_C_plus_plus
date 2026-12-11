@@ -7650,6 +7650,94 @@ static string resolvePrivilegeTableName(Session& session, const string& spelling
     return physical;
 }
 
+// Handle complete ordinary table privilege lists. Role membership, other
+// object classes and column privileges still have their existing receivers.
+static bool executeTablePrivilegeList(Session& session, const string& sql, bool isGrant) {
+    const auto tokens = dbms::SQLParser::tokenize(sql);
+    size_t pos = 1;
+    const size_t end = tokens.empty() ? 0 : tokens.size() - (tokens.back() == ";");
+    const auto at = [&](const char* word) { return pos < end && toLower(tokens[pos]) == word; };
+    const auto take = [&](const char* word) { if (!at(word)) return false; ++pos; return true; };
+    const auto syntax = [] { return dbms::DbError("42601", "invalid table privilege statement"); };
+    const auto unsupported = [] { return dbms::DbError("0A000", "table privilege list contains an unsupported privilege or column scope"); };
+    using Privilege = dbms::StorageEngine::TablePrivilege;
+    static const map<string, Privilege> ordinary = {{"select", Privilege::Select}, {"insert", Privilege::Insert},
+        {"update", Privilege::Update}, {"delete", Privilege::Delete}};
+    const auto on = std::find_if(tokens.begin(), tokens.end(), [](const auto& token) { return toLower(token) == "on"; });
+    if (pos >= end || on == tokens.end() || on + 1 == tokens.end()) return false;
+    const string object = toLower(*(on + 1));
+    if (object == "schema" || object == "sequence" || object == "function" || object == "all" || object == "*")
+        return false;
+    bool grantOption = false;
+    if (!isGrant && take("grant")) {
+        if (!take("option") || !take("for")) throw syntax();
+        grantOption = true;
+    }
+    if (pos >= end || !ordinary.count(toLower(tokens[pos]))) return false;
+    if (pos + 1 < end && tokens[pos + 1] == "(" &&
+        std::find(tokens.begin() + pos, on, ")") == on - 1) return false;
+    set<Privilege> privileges;
+    do {
+        if (pos >= end || at("on")) throw syntax();
+        const auto privilege = ordinary.find(toLower(tokens[pos++]));
+        if (privilege == ordinary.end() || at("(")) throw unsupported();
+        privileges.insert(privilege->second);
+    } while (take(","));
+    if (!take("on")) throw syntax();
+    take("table");
+
+    const auto identifierToken = [&]() -> string {
+        if (pos >= end || at("to") || at("from") || at("with") || at("cascade") || at("restrict")) throw syntax();
+        const string& token = tokens[pos++];
+        dbms::CatalogManager::QualifiedName name;
+        if (token.empty() || token.front() == '\'' ||
+            !dbms::CatalogManager::parseQualifiedName(token, name, true) ||
+            !name.schema.empty() || name.name.empty() ||
+            (token.front() != '"' && !(isalpha(static_cast<unsigned char>(token.front())) ||
+                static_cast<unsigned char>(token.front()) >= 0x80 || token.front() == '_'))) throw syntax();
+        return name.name;
+    };
+    vector<string> spellings, grantees;
+    do {
+        string name = dbms::SQLParser::quoteIdentifier(identifierToken());
+        if (take(".")) name += "." + dbms::SQLParser::quoteIdentifier(identifierToken());
+        spellings.push_back(std::move(name));
+    } while (take(","));
+    if (!take(isGrant ? "to" : "from")) throw syntax();
+    const auto actor = effectiveSessionRole(session);
+    do {
+        if (take("current_role") || take("current_user")) grantees.push_back(actor);
+        else if (take("session_user")) grantees.push_back(session.authenticatedUser.empty()
+            ? session.username : session.authenticatedUser);
+        else grantees.push_back(identifierToken());
+    } while (take(","));
+    bool cascade = false;
+    if (isGrant && take("with")) {
+        if (!take("grant") || !take("option")) throw syntax();
+        grantOption = true;
+    } else if (!isGrant) {
+        cascade = take("cascade");
+        if (!cascade) take("restrict");
+    }
+    if (pos != end) throw syntax();
+    if (isGrant && grantOption && std::find(grantees.begin(), grantees.end(), "public") != grantees.end())
+        throw dbms::DbError("0LP01", "grant options can only be granted to roles");
+    for (const auto& grantee : grantees) {
+        if (grantee != "public" && !authCatalog().getAuthIdByName(grantee))
+            throw dbms::DbError("42704", "role \"" + grantee + "\" does not exist");
+    }
+    dbms::DdlTransaction transaction(session);
+    if (!transaction.begin() || !g_engine.beginCreateTableUndo(session.currentDB))
+        throw dbms::DbError("58030", "could not establish table privilege transaction");
+    vector<string> tables;
+    for (const auto& spelling : spellings) tables.push_back(resolvePrivilegeTableName(session, spelling));
+    g_engine.applyTablePrivileges(session.currentDB, tables, grantees, privileges, actor,
+                                  sessionIsAdmin(session), isGrant, grantOption, cascade);
+    if (!transaction.commit()) throw dbms::DbError("58030", "could not commit table privileges");
+    cout << (isGrant ? "GRANT" : "REVOKE") << endl;
+    return true;
+}
+
 static bool isTempTable(Session& s, const string& name) {
     return s.tempTables.count(name) != 0;
 }
@@ -28985,6 +29073,7 @@ static bool executeInternal(const string& rawSql, Session& s,
     // GRANT privilege[(col1,col2)] ON table TO user [WITH GRANT OPTION]
     if (sql.substr(0, 6) == "grant ") {
         if (!checkDB(s)) return true;
+        if (executeTablePrivilegeList(s, rawSql, true)) return false;
         string rest = trim(sql.substr(6));
         size_t onPos = rest.find(" on ");
         size_t toPos = rest.find(" to ");
@@ -29123,6 +29212,7 @@ static bool executeInternal(const string& rawSql, Session& s,
     // REVOKE privilege[(col1,col2)] ON table FROM user
     if (sql.substr(0, 7) == "revoke ") {
         if (!checkDB(s)) return true;
+        if (executeTablePrivilegeList(s, rawSql, false)) return false;
         string rest = trim(sql.substr(7));
         size_t onPos = rest.find(" on ");
         size_t fromPos = rest.find(" from ");

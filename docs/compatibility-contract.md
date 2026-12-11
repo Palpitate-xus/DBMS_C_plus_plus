@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 普通表权限列表先校验再写入
+
+支持普通表显式的 `SELECT`、`INSERT`、`UPDATE`、`DELETE` 列表和多个已有角色。其授权来源与原权限一起撤回或恢复。受测的普通写入按所选表核对权限，不能因同名表而借用其他表的权限。列级与表级混用、旧 `ALL` 授权的拆分和复合授权来源没有扩展。[使用说明](MANUAL.md#manage-table-privilege-lists) · [测试结果](test-report.md#table-privilege-lists-20261211)
+
 ## 2026-12-11 · 清单索引只负责找写入候选
 
 普通单表 `UPDATE` 与 `DELETE` 仍按清单实际值筛选。默认隔离级别在等锁后检查新版本，可重复读遇到并发修改仍返回 `40001`。旧索引、旧快照、行级权限、先前的写入或候选不完整时使用原路径。这不是 `UPDATE FROM`、`DELETE USING` 或分区写入的能力扩展。[使用说明](MANUAL.md#change-orders-by-record-array) · [测试结果](test-report.md#record-array-mutation-20261211)
