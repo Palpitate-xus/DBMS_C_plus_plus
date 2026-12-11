@@ -63,6 +63,17 @@ struct PlPgsqlQueryOptions {
     bool captureOwningFirstRow = false; // output-only, default off
 };
 
+struct PlPgsqlTriggerCall {
+    std::map<std::string, std::string> columnTypes;
+    bool hasOld = false;
+    bool hasNew = false;
+};
+
+struct PlPgsqlTriggerResult {
+    enum class Row { Unspecified, Null, Old, New } row = Row::Unspecified;
+    std::map<std::string, std::optional<std::string>> assigned;
+};
+
 // Callbacks the interpreter needs from the host.
 struct PlPgsqlHost {
     // Evaluate a scalar SQL expression text with the current variable
@@ -99,6 +110,7 @@ struct PlPgsqlHost {
                                     const std::map<std::string, std::string>& variableTypes)>
         evalExprTyped;
     std::map<std::string, std::string> parameterTypes;
+    const PlPgsqlTriggerCall* trigger = nullptr;
     // Assignment/default/INTO coercion uses the source SQL type, not the
     // textual spelling of a value. The result has the same scalar shape.
     std::function<PlPgsqlQueryResult(const std::optional<std::string>& value,
@@ -124,7 +136,8 @@ public:
                     const std::set<std::string>* nullParams = nullptr,
                     std::string* errorSqlState = nullptr,
                     std::string* returnType = nullptr,
-                    std::optional<ExprValue>* owningReturn = nullptr);
+                    std::optional<ExprValue>* owningReturn = nullptr,
+                    PlPgsqlTriggerResult* triggerResult = nullptr);
 };
 
 }  // namespace dbms

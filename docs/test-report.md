@@ -2,6 +2,22 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="before-insert-trigger-result-20261211"></a>
+
+## 2026-12-11 · 插入前触发器的返回结果
+
+核对 `trigger` 类型的 OID 和类型分类、普通 SQL 调用失败、函数声明拒绝普通参数、表列和域拒绝该类型，以及函数执行到结尾仍未返回时的 `2F005`。也对照了文本、空值和整数到 `trigger` 的强制转换错误。上一版 `880e5708` 的 `pg_type` 查询没有 `trigger` 类型。
+
+在同一次 `MERGE` 中更新仓库子表的已有库存，再向父表写入新库存。先执行的触发器补齐空值，后执行的触发器调整数量，生成列和后续审计使用修改后的值。核对返回中的原始来源编号。跳过的记录不进入变更表、`RETURNING` 或命令计数。还覆盖普通插入、默认值、`ON CONFLICT DO NOTHING`、全跳过的合并和 `COPY FROM STDIN`。
+
+本库和 PostgreSQL 18.6 对照检查保存点回滚。本库另做强制重启，核对未提交的库存和审计记录都被撤销，再用原编号成功写入。用上一版创建数据库并写入库存，升级后查询原记录、创建触发器，提交后重启并再次写入。
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/trigger_insert_row_protocol_e2e_test.py
+```
+
+[协议测试](../tests/trigger_insert_row_protocol_e2e_test.py) · [性能报告](performance-report-2026-10-30.md#before-insert-trigger-cost-20261211)
+
 <a id="merge-trigger-events-20261211"></a>
 
 ## 2026-12-11 · MERGE 的触发顺序及本次变更记录

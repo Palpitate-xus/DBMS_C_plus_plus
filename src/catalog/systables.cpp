@@ -80,6 +80,7 @@ static const auto& builtinTypeMap() {
     {"regrole", 4096}, {"regrole[]", 4097},
     {"anyarray", 2277},
     {"void", 2278},
+    {"trigger", PgTypeOid_Trigger},
     {"uuid", 2950},
     {"uuid[]", 2951},
     {"pg_lsn", pg_lsn::oid}, {"pg_catalog.pg_lsn", pg_lsn::oid},

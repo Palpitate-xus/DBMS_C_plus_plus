@@ -523,6 +523,11 @@ public:
         std::map<std::string, std::vector<std::map<std::string, std::string>>> transitionRows;
         std::map<std::string, TriggerTransitionRelationPtr> namedTransitionRows;
         std::set<std::string> nullVars;
+        bool hasOld = false;
+        bool hasNew = false;
+        // Set only around the synchronous BEFORE INSERT call.
+        const TableSchema* insertTable = nullptr;
+        PlPgsqlTriggerResult* insertResult = nullptr;
         bool empty() const { return vars.empty() && transitionRows.empty() && namedTransitionRows.empty() && nullVars.empty(); }
     };
     bool callUDFWithCtx(const std::string& dbname, const std::string& funcname,
@@ -874,11 +879,13 @@ public:
         std::optional<uint64_t> emptySpecializedGeneration_;
         bool materializedPopulation_ = false;
         bool statementHandlesFailure_ = false;
+        bool rowSuppressed_ = false;
         std::shared_ptr<InsertTriggerStatement> triggerStatement_;
 
     public:
         explicit InsertBatchSchema(bool statementHandlesFailure = false)
             : statementHandlesFailure_(statementHandlesFailure) {}
+        bool rowSuppressed() const { return rowSuppressed_; }
     };
     // The logical INSERT calls these around its source and physical writes.
     // Embedded, replacement, and conflict-update writers retain their own path.

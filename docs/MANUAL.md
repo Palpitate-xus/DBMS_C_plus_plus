@@ -2374,6 +2374,28 @@ SELECT changed_rows FROM inventory_audit;
 
 执行含更新分支的合并时，即使没有记录实际更新，审计表也会收到一条计数为 0 的记录。目标有继承子表时，父表触发器看到本次在各级子表完成的更新。[支持范围](compatibility-contract.md#merge-trigger-scope) · [测试](test-report.md#merge-trigger-events-20261211)
 
+<a id="before-insert-stock-rules"></a>
+
+#### 新增库存前补齐数量或跳过记录
+
+给普通库存表安装 `BEFORE INSERT` 触发器后，可以在写入前逐条处理数据。`NEW` 是待写入的记录。修改 `NEW` 后用 `RETURN NEW` 保存修改，遇到需要跳过的编号时用 `RETURN NULL`。
+
+```sql
+CREATE TABLE received_stock (sku int PRIMARY KEY, quantity int NOT NULL);
+CREATE FUNCTION check_received_stock() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.sku = 0 THEN RETURN NULL; END IF;
+    NEW.quantity := coalesce(NEW.quantity, 1);
+    RETURN NEW;
+END $$;
+CREATE TRIGGER receive_stock BEFORE INSERT ON received_stock
+    FOR EACH ROW EXECUTE FUNCTION check_received_stock();
+
+INSERT INTO received_stock VALUES (101, NULL), (0, 5) RETURNING sku, quantity;
+```
+
+示例只写入 101 号商品，数量为 1。`MERGE` 的插入分支以及 `COPY FROM STDIN` 也可以用这类规则。[支持范围](compatibility-contract.md#before-insert-trigger-result) · [测试](test-report.md#before-insert-trigger-result-20261211)
+
 如果已有 `confirmed_stock` 视图，可以把第一条示例的来源改成 `USING confirmed_stock AS s`。普通视图按合并语句开始时可见的数据计算。物化视图读取上次刷新保存的结果，底表变动后可以用 `REFRESH MATERIALIZED VIEW` 更新它。用 `WITH NO DATA` 创建且尚未填充的物化视图返回 `55000`。 [视图来源测试](test-report.md#merge-view-source-20261128)
 
 `RETURNING s.*` 可以一次取回来源的所有列，其中 `s` 是来源别名。查询中有两个同名的输出列时，星号仍会按位置返回两列。普通的 `BY SOURCE` 动作没有配对来源，各来源列返回 SQL 空值。`RETURNING *` 先返回来源列，再返回目标列。只需要目标列时写 `RETURNING t.*`，其中 `t` 是目标别名。 [返回列测试](test-report.md#merge-returning-star-20261128)

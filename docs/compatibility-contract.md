@@ -2,13 +2,21 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="before-insert-trigger-result"></a>
+
+## 2026-12-11 · 插入前可修改或跳过这条记录
+
+普通表可以用 `RETURNS trigger` 声明 PL/pgSQL 函数。`BEFORE INSERT FOR EACH ROW` 按名字执行。函数可读取和修改 `NEW` 的字段，修改会传给同一行后续执行的触发器。`RETURN NULL` 跳过这次插入，跳过的记录不进入 `RETURNING`、受影响行数或写入后的审计。`MERGE` 的插入分支对指定的父表执行这套规则。普通表的 `INSERT`、`COPY FROM STDIN` 和 `MERGE` 已对照验证。
+
+`RETURN NEW` 保存返回记录的字段。生成列和约束使用修改后的值。语句级和写入后触发器也可用 `RETURNS trigger`，其返回值不影响写入。返回任意完整记录、`BEFORE UPDATE`、`BEFORE DELETE` 和视图 `INSTEAD OF` 的行返回处理仍待补齐。[示例](MANUAL.md#before-insert-stock-rules) · [验证](test-report.md#before-insert-trigger-result-20261211)
+
 <a id="merge-trigger-scope"></a>
 
 ## 2026-12-11 · 合并会执行各动作的触发器
 
 普通持久目标表和受支持的继承树可执行 `MERGE` 的 `BEFORE STATEMENT`、`AFTER ROW` 和 `AFTER STATEMENT` 触发器。语句级触发器属于指定目标表，按语句声明的插入、更新或删除动作执行。改动子表时，子表的 `AFTER ROW` 触发器接收实际物理行。同一行上的触发器按名字执行。
 
-带 `REFERENCING` 的触发器可按动作读取相应的完整变更记录，无匹配时相应记录集为空。失败的触发器使本条 `MERGE` 及审计写入一并撤销。连接上下文各自保存诊断值和变更表。含 `BEFORE ROW` 触发器的继承目标仍返回 `0A000`，更广的分区、行级规则、约束触发器及行级返回值处理见功能清单。[用法](MANUAL.md#merge-audit-stock-changes) · [验证](test-report.md#merge-trigger-events-20261211)
+带 `REFERENCING` 的触发器可按动作读取相应的完整变更记录，无匹配时相应记录集为空。失败的触发器使本条 `MERGE` 及审计写入一并撤销。连接上下文各自保存诊断值和变更表。继承目标在执行需要 `BEFORE UPDATE` 或 `BEFORE DELETE` 行级触发器的合并时仍返回 `0A000`。插入分支可执行目标父表的 `BEFORE INSERT` 行级触发器。[审计示例](MANUAL.md#merge-audit-stock-changes) · [插入前处理](#before-insert-trigger-result) · [验证](test-report.md#merge-trigger-events-20261211)
 
 <a id="merge-inherited-target-scope"></a>
 

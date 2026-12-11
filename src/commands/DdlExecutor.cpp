@@ -6243,6 +6243,15 @@ bool DdlExecutor::executeDropSchema(const DropStmt* stmt, Session& s) {
 // CREATE / DROP TABLE
 // ----------------------------------------------------------------------------
 
+static bool isTriggerPseudoType(const ColumnDef& definition, const std::string& database) {
+    CatalogManager::QualifiedName name;
+    if (definition.isArray || !CatalogManager::parseQualifiedName(definition.typeName, name, true) || name.name != "trigger" ||
+        (!name.schema.empty() && name.schema != "pg_catalog")) return false;
+    if (database.empty()) return true;
+    const auto metadata = g_engine.catalogService().get(database).metadataSnapshot();
+    return resolveDeclaredTypeName(definition.typeName, &metadata, currentSession()).typeOid == PgTypeOid_Trigger;
+}
+
 bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbname,
                                     Column& col, std::string& error,
                                     const std::string& compatibilityMode) {
@@ -6251,6 +6260,8 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
         error = "column name and type are required";
         return false;
     }
+    if (isTriggerPseudoType(cd, dbname))
+        throw DbError("42P16", "column \"" + cd.name + "\" has pseudo-type trigger");
     col = Column{};
     col.dataName = cd.name;
     col.isNull = cd.isNull;
@@ -11525,6 +11536,8 @@ bool DdlExecutor::executeCreateDomain(const CreateObjectStmt* stmt, Session& s) 
         info.baseType = parent.name;
     }
     baseDefinition.name = "value";
+    if (isTriggerPseudoType(baseDefinition, s.currentDB))
+        throw DbError("42804", "\"trigger\" is not a valid base type for a domain");
     Column physical;
     std::string error;
     if (!columnDefToColumn(baseDefinition, s.currentDB, physical, error, s.compatibilityMode))
@@ -15912,6 +15925,11 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         return CatalogManager::parseQualifiedName(definition.typeName, name, true) &&
             name.schema == "pg_catalog" && name.name == "text";
     };
+    const auto triggerType = [](const ColumnDef& definition) {
+        CatalogManager::QualifiedName name;
+        return CatalogManager::parseQualifiedName(definition.typeName, name, true) &&
+            (name.schema.empty() || name.schema == "pg_catalog") && name.name == "trigger";
+    };
     const auto validateFunctionType = [&](const std::string& typeSpec,
                                           bool returnType) {
         if (trim(typeSpec).empty()) return false;
@@ -15922,6 +15940,8 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
             return !definition.isArray &&
                 (!tableFunction || !customFunctionType(definition.typeName).empty());
         }
+        if (triggerType(definition))
+            return returnType && !definition.isArray && definition.typeMods.empty();
         const std::string base = catalogText(definition) ? "text" : toLower(trim(definition.typeName));
         const std::string canonical =
             TypeRegistry::instance().normalizeTypeName(base);
@@ -15943,7 +15963,7 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         ColumnDef definition = columnDefFromAlterType("value", typeSpec, true);
         // A named type like pg_lsn can be shadowed. Resolve the original
         // declaration through the catalog before choosing a storage spelling.
-        if (logPositionTypeName(definition) || catalogText(definition)) return typeSpec;
+        if (logPositionTypeName(definition) || catalogText(definition) || triggerType(definition)) return typeSpec;
         std::string base = toLower(trim(definition.typeName));
         const std::string canonical =
             TypeRegistry::instance().normalizeTypeName(base);
@@ -16009,6 +16029,12 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
             functionInputs.push_back(declared.typeOid);
         }
         const auto output=canonical(resultDeclaration);
+        if (output.typeOid == PgTypeOid_Trigger) {
+            if (lang != "plpgsql")
+                throw DbError("42P13", "SQL functions cannot return type trigger");
+            if (!functionInputs.empty())
+                throw DbError("42P13", "trigger functions cannot have declared arguments");
+        }
         const auto existing=g_engine.getUDFBySignature(s.currentDB,stmt->funcName,functionInputs,functionSchema);
         replacedExisting=!existing.expression.empty();
         if(replacedExisting && !stmt->replace)

@@ -6982,6 +6982,11 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         (inputLiteral && !inputLiteral->preparedSubquery &&
          inputLiteral->typeName.empty() && !inputLiteral->analyzedPrimitiveConstant &&
          isQuotedString(inputLiteral->value));
+    if (targetBase == "trigger") {
+        if (contextualStringInput || (inputLiteral && toLower(inputLiteral->value) == "null"))
+            throw DbError("0A000", "cannot accept a value of type trigger");
+        throw DbError("42846", "cannot cast type " + sourceType + " to trigger");
+    }
     if(targetBase=="anyarray") {
         // Output-only does not define a string input function. This is a
         // selected runtime datum path; it performs no dead-arm input analysis.

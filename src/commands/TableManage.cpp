@@ -8066,12 +8066,11 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                         std::optional<ExprValue>* owningReturn = nullptr,
                         const TriggerTransitionBindings* transitions = nullptr,
                         const std::vector<ExprValue>* owningArgs = nullptr,
-                        const std::set<std::string>* triggerNulls = nullptr);
+                        const StorageEngine::TriggerCtx* triggerContext = nullptr);
 
 static void bindNullTriggerColumn(StorageEngine::TriggerCtx& context, const char* prefix,
                                   const std::string& column) {
     std::string key = prefix + column;
-    for (auto& ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     context.vars[key].clear();
     context.nullVars.insert(std::move(key));
 }
@@ -8089,13 +8088,11 @@ static void stageExecFunctionCtx(const StorageEngine& eng,
                                  const std::map<std::string, std::string>* oldVals,
                                  const TableSchema* ctxCols = nullptr) {
 StorageEngine::TriggerCtx ctx;
+ctx.hasNew = newVals != nullptr;
+ctx.hasOld = oldVals != nullptr;
 auto add = [&](const char* prefix, const std::map<std::string, std::string>* m) {
         if (!m) return;
-        for (const auto& kv : *m) {
-            std::string key = prefix + kv.first;
-            for (auto& ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            ctx.vars[key] = kv.second;
-        }
+        for (const auto& [name, value] : *m) ctx.vars.emplace(prefix + name, value);
 };
 add("new.", newVals);
 add("old.", oldVals);
@@ -8104,8 +8101,8 @@ add("old.", oldVals);
 // than surviving as literal text.
 if (ctxCols) {
     for (const auto& col : ctxCols->cols) {
-        if (!newVals) bindNullTriggerColumn(ctx, "new.", col.dataName);
-        if (!oldVals) bindNullTriggerColumn(ctx, "old.", col.dataName);
+        if (!newVals || !newVals->count(col.dataName)) bindNullTriggerColumn(ctx, "new.", col.dataName);
+        if (!oldVals || !oldVals->count(col.dataName)) bindNullTriggerColumn(ctx, "old.", col.dataName);
     }
 }
 ctx.vars["tg_name"] = tgName;
@@ -8399,7 +8396,7 @@ bool StorageEngine::callUDFWithCtx(const std::string& dbname,
     const auto transitions = ctx.namedTransitionRows;
     return evalUDFBody(udf, funcname, argValues,
                        const_cast<StorageEngine*>(this), dbname, returnValue,
-                       &ctx.vars, returnIsNull, argNulls, nullptr, &transitions, nullptr, &ctx.nullVars);
+                       &ctx.vars, returnIsNull, argNulls, nullptr, &transitions, nullptr, &ctx);
 }
 
 std::vector<std::string> StorageEngine::getUDFNames(const std::string& dbname) const {
@@ -34581,6 +34578,7 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
                                 const SqlNewRowCheck* checkNewRow,
                                 InsertBatchSchema* batchSchema,
                                 InsertConflictTarget* conflictArbiter) {
+    if (batchSchema) batchSchema->rowSuppressed_ = false;
     if (conflictingRow) conflictingRow->clear();
     if (conflictArbiter) {
         conflictArbiter->skipped = false;
@@ -36049,24 +36047,25 @@ DBStatus StorageEngine::insertInternal(
     // Fire BEFORE INSERT triggers (row-level)
     // BEFORE triggers execute before the actual write and can modify NEW column values
     // via "SET col = val" or "NEW.col = val" assignments in the trigger action.
-    if (triggerExecutor_) {
+    if (triggerExecutor_) try {
         auto beforeInsertTriggers = filterTriggers(
             operationTriggers, tablename, "before", "insert");
+        if (!insertStatement) std::sort(beforeInsertTriggers.begin(), beforeInsertTriggers.end(),
+            [](const auto& left, const auto& right) { return left.name < right.name; });
+        std::optional<InheritedRowTriggerPredicates> predicates;
         for (const auto& trg : beforeInsertTriggers) {
             if (!trg.enabled) continue;
-            if (!trg.forEachRow) continue;  // statement-level BEFORE not yet supported
-            // Evaluate WHEN condition if present
-            if (!trg.whenCondition.empty() && whenEvaluator_) {
-                std::string cond = trg.whenCondition;
-                for (const auto& [col, val] : actualValues) {
-                    std::string placeholder = "NEW." + col;
-                    size_t pos = 0;
-                    while ((pos = cond.find(placeholder, pos)) != std::string::npos) {
-                        cond.replace(pos, placeholder.size(), val);
-                        pos += val.size();
-                    }
+            if (!trg.forEachRow) continue;
+            if (!trg.whenCondition.empty()) {
+                if (!predicates) predicates.emplace(tbl, true, false);
+                SqlRow newRow;
+                for (const auto& col : tbl.cols) {
+                    const auto cell = actualValues.find(col.dataName);
+                    newRow.emplace(col.dataName, cell == actualValues.end() || actualNullColumns.count(col.dataName)
+                        ? std::nullopt : std::optional<std::string>{cell->second});
                 }
-                if (!whenEvaluator_(cond, actualValues, {})) continue;
+                predicates->bind({}, &newRow);
+                if (!predicates->matches(trg.whenCondition, dbname, *this)) continue;
             }
             std::string action = trg.action;
             // Substitute NEW.column placeholders
@@ -36094,12 +36093,33 @@ DBStatus StorageEngine::insertInternal(
                 replaceVar("tg_relname", trg.tableName);
             }
             // Execute the trigger action
+            RestoreMutationTriggerContext restore{*this, std::move(getExecFunctionCtxMut())};
             stageExecFunctionCtx(*this, trg.name, trg.timing,
                               "INSERT", trg.tableName,
                               trg.forEachRow, &actualValues, nullptr, &tbl);
+            PlPgsqlTriggerResult decision;
+            auto& ctx = getExecFunctionCtxMut();
+            ctx.insertTable = &tbl;
+            ctx.insertResult = &decision;
+            for (const auto& column : actualNullColumns) bindNullTriggerColumn(ctx, "new.", column);
             if (triggerExecutor_(action)) {
                 unlockTable();
                 return DBStatus::IO_ERROR;
+            }
+            if (decision.row == PlPgsqlTriggerResult::Row::Null) {
+                if (batchSchema) batchSchema->rowSuppressed_ = true;
+                if (conflictArbiter) conflictArbiter->skipped = true;
+                unlockTable();
+                return DBStatus::OK;
+            }
+            if (decision.row == PlPgsqlTriggerResult::Row::New) {
+                for (const auto& [column, value] : decision.assigned) {
+                    actualValues.insert_or_assign(column, value.value_or(""));
+                    convertedDomains.erase(column);
+                    if (value) actualNullColumns.erase(column);
+                    else actualNullColumns.insert(column);
+                }
+                continue;
             }
             // Parse only the storage layer's explicit row-assignment syntax.
             // Use the original action so NEW.col on the left-hand side is not
@@ -36130,6 +36150,9 @@ DBStatus StorageEngine::insertInternal(
                 }
             }
         }
+    } catch (...) {
+        unlockTable();
+        throw;
     }
 
     // Defaults and BEFORE triggers have now had their chance to supply
@@ -49133,8 +49156,11 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                         std::optional<ExprValue>* owningReturn,
                         const TriggerTransitionBindings* transitions,
                         const std::vector<ExprValue>* owningArgs,
-                        const std::set<std::string>* triggerNulls) {
+                        const StorageEngine::TriggerCtx* triggerContext) {
     if (owningReturn) owningReturn->reset();
+    const bool isTriggerFunction = udf.returnTypeOid == PgTypeOid_Trigger;
+    if (isTriggerFunction && !triggerContext)
+        throw DbError("0A000", "trigger functions can only be called as triggers");
     // SQL dispatched by a stored body can invoke that body again. Each
     // interpreter owns a separate step budget, so also bound the native
     // call stack and restore the counter on every error/return. The stack
@@ -49269,11 +49295,35 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
         // parameters; explicit parameters take precedence.
         if (extraVars) {
             for (const auto& kv : *extraVars) {
-                if (params.emplace(kv.first, kv.second).second && triggerNulls && triggerNulls->count(kv.first))
+                if (params.emplace(kv.first, kv.second).second && triggerContext && triggerContext->nullVars.count(kv.first))
                     nullParams.insert(kv.first);
             }
         }
         PlPgsqlHost host;
+        std::optional<PlPgsqlTriggerCall> triggerCall;
+        if (isTriggerFunction) {
+            const auto& timing = params.at("tg_when");
+            const auto& level = params.at("tg_level");
+            if ((timing == "before" && level == "ROW" && !triggerContext->insertResult) || timing == "instead of")
+                throw DbError("0A000", "this row trigger cannot return a replacement row yet");
+            triggerCall.emplace();
+            host.trigger = &*triggerCall;
+            triggerCall->hasOld = triggerContext->hasOld;
+            triggerCall->hasNew = triggerContext->hasNew;
+            if (level == "ROW") {
+                TableSchema loaded;
+                const auto* table = triggerContext->insertTable;
+                if (!table) {
+                    loaded = engine->getTableSchema(dbname, params.at("tg_relname"));
+                    table = &loaded;
+                }
+                for (const auto& column : table->cols)
+                    triggerCall->columnTypes.emplace(column.dataName,
+                        ExprHelper::canonicalResultTypeName(column.dataType + (column.isArray ? "[]" : "")));
+            }
+            for (auto& ch : params.at("tg_when"))
+                ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
         host.functionLabel = udf.name;
         host.parameterOrder = udf.paramNames;
         if (host.parameterOrder.size() == 1 && host.parameterOrder.front().empty()) host.parameterOrder.clear();
@@ -49347,10 +49397,12 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
         };
         if (!PlPgsql::run(udf.expression, params, host, rv, err, notice,
                           &plpgsqlIsNull, &nullParams, &sqlState, &plpgsqlReturnType,
-                          owningReturn ? &plpgsqlOwningReturn : nullptr)) {
+                          owningReturn ? &plpgsqlOwningReturn : nullptr,
+                          isTriggerFunction ? triggerContext->insertResult : nullptr)) {
             if (!sqlState.empty()) throw DbError(sqlState, err);
             return false;
         }
+        if (isTriggerFunction) return true;
         return coerceReturn(rv, plpgsqlIsNull, plpgsqlReturnType,
             plpgsqlOwningReturn ? &*plpgsqlOwningReturn : nullptr);
     }

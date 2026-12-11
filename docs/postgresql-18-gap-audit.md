@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 写入前触发器可返回修改后的库存记录
+
+普通持久表接受 PL/pgSQL `RETURNS trigger`。行级 `BEFORE INSERT` 可返回修改过的 `NEW`，也可跳过本行。普通插入、流式导入和合并插入均以实际写入行数为准。`CAT-18`、`DML-01`、`DML-04`、`DML-06` 和 `QRY-13` 保持部分状态。[测试](test-report.md#before-insert-trigger-result-20261211) · [性能](performance-report-2026-10-30.md#before-insert-trigger-cost-20261211)
+
 ## 2026-12-11 · MERGE 按动作触发并提供变更记录
 
 普通持久目标或受支持的普通继承目标可执行按动作区分的语句级触发器与写入后行级触发器。变更表按事件隔离，持续使用外层命令的读取视图。触发器诊断与行值按连接隔离。`DML-04`、`QRY-13` 和 `CAT-18` 维持部分状态。[测试](test-report.md#merge-trigger-events-20261211) · [性能](performance-report-2026-10-30.md#merge-trigger-cost-20261211)
@@ -3515,7 +3519,7 @@ revalidation、其它sets、WALrewrite/PITR及所有剩余273内容继续。总�
 - [ ] **CAT-15** sequence 补 relation/catalog 语义、cache、cycle、min/max、owned-by、并发、WAL、session currval/lastval 和非事务行为。
 - [ ] **CAT-16** view 补完整 rewrite rule、自动可更新判断、CHECK OPTION、security barrier/invoker、recursive view 和依赖。
 - [ ] **CAT-17** materialized view 补列类型推断、依赖、populate state、真实 concurrent refresh 和唯一索引要求。
-- [ ] **CAT-18** 已验证的普通插入、更新、删除及继承表写入可读取本次实际改动的记录。触发器仍需补齐函数返回类型、冲突转更新的两个事件、其他写入入口、约束与延迟触发器、列列表、`WHEN` 范围、触发顺序和递归。[已验证的写法](compatibility-contract.md#trigger-change-sets-20261201)
+- [ ] **CAT-18** 已验证的普通插入、更新、删除及继承表写入可读取本次实际改动的记录。PL/pgSQL 触发函数可声明 `RETURNS trigger`，插入前可返回修改后的 `NEW` 或返回空值跳过该行。仍需补齐其他写入入口的逐行返回、任意完整记录返回、冲突转更新的两个事件、约束与延迟触发器、列列表、`WHEN` 范围、触发顺序和递归。[插入前处理](compatibility-contract.md#before-insert-trigger-result) · [本次变更记录](compatibility-contract.md#trigger-change-sets-20261201)
 - [ ] **CAT-19** event trigger 和 rule 当前只是骨架，需要真实 DDL/rewrite 事件执行。
 - [ ] **CAT-20** tablespace 补 cluster 级 catalog、OID/symlink 布局、owner/ACL、并发、跨设备持久化和备份恢复。
 - [ ] **CAT-21** `COMMENT`/`SECURITY LABEL` 覆盖 PostgreSQL 对象全集，并使用 catalog dependency。

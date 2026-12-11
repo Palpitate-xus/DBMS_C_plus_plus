@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 写入前的触发函数可修改或跳过一行
+
+PostgreSQL 执行同一行的写入前触发器时，将返回的行交给下一个触发器。返回空值时跳过剩余触发器和该行写入。SQLite 的 `RAISE(IGNORE)` 可放弃当前语句的剩余工作，已经执行的变更不回滚。DuckDB 的 `MERGE` 示例用 `USING` 准备来源数据，再按 `WHEN` 条件选择动作。[PostgreSQL 触发函数](https://www.postgresql.org/docs/18/plpgsql-trigger.html) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into)
+
+本库通过普通表的插入路径传递改过的字段，跳过的行不会进入写入后的记录集。数据类型、生成列、约束检查和索引写入沿用普通插入规则。[测试范围](test-report.md#before-insert-trigger-result-20261211)
+
 ## 2026-12-11 · 合并按声明的动作触发审计
 
 PostgreSQL 按 `MERGE` 声明的动作执行语句级触发器，按实际改动的行执行行级触发器。继承写入的语句级触发器属于父表，行级触发器属于改动发生的表。SQLite 的触发器按行执行，DuckDB 的 `MERGE` 可用 `RETURNING` 返回所执行的动作和受影响的行。[PostgreSQL 触发器](https://www.postgresql.org/docs/18/trigger-definition.html) · [SQLite 触发器](https://www.sqlite.org/lang_createtrigger.html) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into)

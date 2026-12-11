@@ -4261,7 +4261,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 ? &conflictingRow : nullptr,
             converted == convertedDomainInputs.end() ? nullptr : &converted->second,
             nullptr, nullptr, &batchSchema, conflictArbiter ? &*conflictArbiter : nullptr);
-        if (status == DBStatus::OK && conflictArbiter && conflictArbiter->skipped) continue;
+        if (status == DBStatus::OK && (batchSchema.rowSuppressed() || (conflictArbiter && conflictArbiter->skipped))) continue;
         const auto* lockedConflict = status == DBStatus::OK && conflictArbiter && conflictArbiter->lockedUpdate
             ? &*conflictArbiter->lockedUpdate : nullptr;
         if (status == DBStatus::DUPLICATE_KEY || lockedConflict) {
@@ -6119,7 +6119,8 @@ public:
                 continue;
             }
             if (trigger.forEachRow && trigger.timing == "before") {
-                if (!descendants.empty())
+                if (trigger.event == "insert") events_.try_emplace(trigger.event);
+                else if (!descendants.empty())
                     throw DbError("0A000", "BEFORE ROW triggers on inherited MERGE targets are not supported");
                 continue;
             }
@@ -7337,13 +7338,16 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     }
 
     std::vector<SqlRow> insertedRows;
-    for (const auto& pending : pendingInserts) {
+    for (size_t index = 0; index < pendingInserts.size(); ++index) {
+        const auto& pending = pendingInserts[index];
         const size_t firstEvent = triggers ? triggers->queue.afterRows.size() : 0;
         const DBStatus status = g_engine.insertRow(
             s.currentDB, targetTable, pending.values, &insertedRows,
             pending.identityOverride, insertVirtualRows.output(), true,
             nullptr, nullptr, nullptr, nullptr, &batchSchema);
         if (status != DBStatus::OK) return mutationFailure("INSERT", status);
+        if (batchSchema.rowSuppressed()) continue;
+        if (returningSourceBindings) returningSourceImages.push_back(insertSources.at(index));
         if (triggers && triggers->owns("insert")) {
             if (triggers->captures("insert")) triggers->capture("insert", {}, insertedRows.back());
             for (size_t i = firstEvent; i < triggers->queue.afterRows.size(); ++i)
@@ -7356,10 +7360,6 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         returningImages.push_back({{},row,ReturningProjection::Source::New,"INSERT",
             insertVirtualRows.get(i,insertedRows.size())});
         returningImages.back().newPresent=true;
-        if(returningSourceBindings) {
-            if(insertSources.size()!=insertedRows.size())throw DbError("XX000","MERGE INSERT source image count mismatch");
-            returningSourceImages.push_back(insertSources.at(i));
-        }
     }
     try {
         if (!stmt.returning.empty() &&
@@ -9364,7 +9364,7 @@ private:
                     override,virtualRows.output(),true,nullptr,nullptr,nullptr,
                     viewRowCheck_ ? &viewRowCheck_ : nullptr, &batchSchema);
                 if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH INSERT failed");
-                ++count;
+                if (!batchSchema.rowSuppressed()) ++count;
             };
             if(insert->defaultValues)write({});
             for(const auto& expressions:insert->values) {

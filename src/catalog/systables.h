@@ -19,6 +19,7 @@ constexpr Oid PgClassOid_Attrdef   = 2604;   // pg_attrdef
 constexpr Oid PgClassOid_Proc      = 1255;   // pg_proc
 constexpr Oid PgClassOid_Depend    = 2608;   // pg_depend
 constexpr Oid PgClassOid_Enum      = 3501;   // pg_enum
+constexpr Oid PgTypeOid_Trigger    = 2279;   // trigger function result
 
 // ============================================================================
 // 系统表行格式定义（PostgreSQL 18 兼容子集）

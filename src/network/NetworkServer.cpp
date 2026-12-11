@@ -7551,7 +7551,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
             }
             return;
         }
-        ++result.rows;
+        if (!batchSchema.rowSuppressed()) ++result.rows;
     };
     const auto handleInput = [&](auto&& read) {
         try {

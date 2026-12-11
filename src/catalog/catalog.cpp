@@ -2969,6 +2969,16 @@ const std::vector<PgTypeRow>& CatalogManager::builtinTypeRows() {
             row->typbyval=property.byval;row->typalign=property.align;
             row->typstorage=property.storage;row->typcollation=property.collation;
         }
+        PgTypeRow trigger;
+        trigger.oid = PgTypeOid_Trigger;
+        trigger.typname = "trigger";
+        trigger.typnamespace = 11;
+        trigger.typowner = 10;
+        trigger.typlen = 4;
+        trigger.typbyval = true;
+        trigger.typtype = 'p';
+        trigger.typcategory = 'P';
+        result.push_back(std::move(trigger));
         PgTypeRow lsn;
         lsn.oid = pg_lsn::oid;
         lsn.typname = "pg_lsn";

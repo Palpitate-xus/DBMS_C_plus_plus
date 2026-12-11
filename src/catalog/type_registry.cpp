@@ -491,6 +491,7 @@ void TypeRegistry::registerEnumCompositeDomainPseudoTypes() {
     registerType({"anyenum", -1, 'i', 'p', TypeCategory::Pseudo, false, -1, 0, false});
     registerType({"anyrange", -1, 'i', 'p', TypeCategory::Pseudo, false, -1, 0, false});
     registerType({"void", 0, 'i', 'p', TypeCategory::Pseudo, false, -1, 0, false});
+    registerType({"trigger", 4, 'i', 'p', TypeCategory::Pseudo, false, -1, 0, false});
 }
 
 } // namespace dbms

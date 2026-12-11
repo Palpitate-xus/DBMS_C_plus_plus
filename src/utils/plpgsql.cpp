@@ -550,6 +550,7 @@ struct NullStmt : Stmt {};
 struct AssignStmt : Stmt {
     std::string var;
     std::string expr;
+    bool recordField = false;
 };
 struct SqlStmt : Stmt {
     std::string text;               // SQL passthrough (incl. SELECT INTO)
@@ -711,10 +712,19 @@ struct Parser {
             // lookahead for ":=" after the identifier
             size_t save = sc.pos;
             std::string name = sc.ident();
-            if (sc.matchOp(":=")) {
+            bool recordField = false;
+            if ((name == "new" || name == "old") && sc.matchOp(".")) {
+                const auto field = sc.ident();
+                if (!field.empty()) {
+                    name += "." + field;
+                    recordField = true;
+                }
+            }
+            if (sc.matchOp(":=") || (recordField && sc.matchOp("="))) {
                 auto s = std::make_unique<AssignStmt>();
                 s->var = name;
                 s->expr = readUntilSemicolon(sc);
+                s->recordField = recordField;
                 return s;
             }
             sc.pos = save;
@@ -1031,6 +1041,8 @@ struct Interp {
     std::optional<ExprValue> returnOwningValue;
     bool returnIsNull = false;
     bool hasReturn = false;
+    PlPgsqlTriggerResult triggerReturn;
+    std::set<std::string> triggerAssignments;
     bool exitLoop = false;
     std::string error;
     std::string errorSqlState;
@@ -1043,6 +1055,10 @@ struct Interp {
         : host(h), vars(params), variableTypes(h.parameterTypes), notice(std::move(n)) {
         vars["found"] = "f";
         variableTypes["found"] = "boolean";
+        if (host.trigger) for (const auto& [column, type] : host.trigger->columnTypes) {
+            variableTypes.emplace("new." + column, type);
+            variableTypes.emplace("old." + column, type);
+        }
         ScopeFrame parameters{host.functionLabel, {}};
         for (const auto& [name, value] : params) {
             QueryBindingDatum datum;
@@ -1778,6 +1794,13 @@ struct Interp {
             return execCompound(block->body);
         }
         if (auto* a = dynamic_cast<const AssignStmt*>(&s)) {
+            if (a->recordField) {
+                if (!host.trigger || !host.trigger->columnTypes.count(a->var.substr(4)))
+                    return fail("unknown trigger record field " + a->var, "42703");
+                const bool hasRow = a->var.compare(0, 4, "new.") == 0 ? host.trigger->hasNew : host.trigger->hasOld;
+                if (!hasRow) return fail("trigger record is not assigned", "55000");
+                triggerAssignments.insert(a->var);
+            }
             bool valueIsNull = false;
             std::string valueType;
             auto v = eval(a->expr, &valueIsNull, &valueType);
@@ -1785,6 +1808,28 @@ struct Interp {
             return assignValue(a->var, valueIsNull ? std::nullopt : v, valueType);
         }
         if (auto* r = dynamic_cast<const ReturnStmt*>(&s)) {
+            if (host.trigger) {
+                if (!r->hasExpr) return fail("trigger RETURN requires a row or NULL", "42601");
+                triggerReturn.row = PlPgsqlTriggerResult::Row::Null;
+                const auto expression = lowerCopy(trimCopy(r->expr));
+                if (expression == "new" || expression == "old") {
+                    const bool isNew = expression == "new";
+                    const bool hasRow = isNew ? host.trigger->hasNew : host.trigger->hasOld;
+                    if (hasRow) {
+                        triggerReturn.row = isNew ? PlPgsqlTriggerResult::Row::New : PlPgsqlTriggerResult::Row::Old;
+                        const auto prefix = expression + '.';
+                        for (const auto& name : triggerAssignments) if (name.compare(0, 4, prefix) == 0)
+                            triggerReturn.assigned.emplace(name.substr(4), nullVars.count(name)
+                                ? std::nullopt : std::optional<std::string>{vars.at(name)});
+                    }
+                } else {
+                    bool isNull = false;
+                    if (!eval(r->expr, &isNull)) return false;
+                    if (!isNull) return fail("trigger RETURN requires a row or NULL", "42804");
+                }
+                hasReturn = true;
+                return true;
+            }
             if (r->hasExpr) {
                 auto v = eval(r->expr, &returnIsNull, &returnType,
                     captureOwningReturn ? &returnOwningValue : nullptr);
@@ -2128,7 +2173,8 @@ bool PlPgsql::run(const std::string& body,
                   const std::set<std::string>* nullParams,
                   std::string* errorSqlState,
                   std::string* returnType,
-                  std::optional<ExprValue>* owningReturn) {
+                  std::optional<ExprValue>* owningReturn,
+                  PlPgsqlTriggerResult* triggerResult) {
     using namespace plpgsql_impl;
     if (owningReturn) owningReturn->reset();
     returnValue.clear();
@@ -2214,11 +2260,17 @@ bool PlPgsql::run(const std::string& body,
         return false;
     }
     if (interp.hasReturn) {
+        if (triggerResult && host.trigger) *triggerResult = std::move(interp.triggerReturn);
         returnValue = interp.returnValue;
         if (returnIsNull) *returnIsNull = interp.returnIsNull;
         if (returnType) *returnType = interp.returnType;
         if (owningReturn) *owningReturn=std::move(interp.returnOwningValue);
         return true;
+    }
+    if (host.trigger) {
+        error = "control reached end of trigger procedure without RETURN";
+        if (errorSqlState) *errorSqlState = "2F005";
+        return false;
     }
     // no RETURN: function body ends (NULL for functions)
     returnValue = "null";
