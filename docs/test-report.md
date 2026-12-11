@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-repeated-trigger-target-20261211"></a>
+
+## 2026-12-11 · 同一库存记录匹配两条来源
+
+专项对照 PostgreSQL 18.6。两个来源都被跳过时返回 `MERGE 0`。先跳过再更新、先跳过再删除时返回 `MERGE 1`，并带回第二条来源的编号。实际写入后再次尝试修改同一记录时返回 `21000`。上一版 `144de115` 会在两次更新都应被跳过时直接报 `21000`。
+
+专项分别检查触发器、更新赋值和 `RETURNING` 表达式使用的序列。冲突后只保留已经执行的序列取值，表中的尝试记录和写入后审计一起撤销。触发器发起另一条更新改动同一目标时，专项核对 `27000` 及保存点回滚。另验证被阻塞的合并读到继承子表中已提交的新值，以及未提交的改动在强制重启后撤销。
+
+本库与 PostgreSQL 18.6 均通过普通协议和扩展协议的专项。`merge_action()` 返回 `text` 列，即使没有改动任何记录也会描述该列。本库还通过 14 组协议回归和 4 组原生测试。使用手册中的库存示例已逐条运行，返回 101 号商品、数量 7 和来源第 2 行。
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/merge_repeated_target_protocol_e2e_test.py
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/merge_repeated_target_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/merge_repeated_target_protocol_e2e_test.py) · [性能报告](performance-report-2026-10-30.md#merge-repeated-trigger-cost-20261211)
+
 <a id="before-update-trigger-result-20261211"></a>
 
 ## 2026-12-11 · 更新前触发器的返回结果

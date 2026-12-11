@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Continue MERGE after a trigger skips a matched row",
+      "gap_ids": ["CAT-18", "DML-04", "QRY-13"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "src/parser/query_binding.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_repeated_target_protocol_e2e_test.py", "tests/merge_trigger_protocol_e2e_test.py", "tests/merge_returning_source_owning_test.cpp"],
+      "verification": [
+        "Keep batched writes when a physical target matches once. With repeated matches, a BEFORE UPDATE trigger may skip a candidate before a later source updates or deletes that row.",
+        "Use the actual writer's source values in RETURNING. Compare repeated attempts, command counts, sequence effects, transition tables and the 21000 and 27000 cases against PostgreSQL 18.6.",
+        "Check concurrent reclassification in an inherited child, statement rollback, recovery after restart, and the merge_action column type in simple and extended query protocols.",
+        "In nine paired rounds with 256 target rows and 16 writes, source filtering measured 111.768 to 135.418 ms and explicit DO NOTHING measured 136.199 to 203.916 ms, with overlapping ranges in both cases. Applying the filter in a BEFORE UPDATE trigger took 444.642 ms versus 120.901 ms for the equivalent preceding DO NOTHING query."
+      ]
+    },
+    {
       "issue": "2026-12-11 Apply BEFORE UPDATE trigger results to stored rows and avoid premature generated-column evaluation",
       "gap_ids": ["CAT-18", "DML-01", "DML-02", "DML-04", "QRY-13"],
       "status": "partial",

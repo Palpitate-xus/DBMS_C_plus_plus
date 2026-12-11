@@ -2,13 +2,21 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-repeated-trigger-target"></a>
+
+## 2026-12-11 · 合并跳过一次匹配后仍可处理下一次
+
+普通持久目标表及已支持的继承目标中，同一条记录可能匹配多个来源。`DO NOTHING` 和写入前触发器跳过的更新不会占用这条记录。后续来源仍可更新或删除它。整条命令只计算实际写入的记录，`RETURNING` 包含产生这次写入的来源值。
+
+同一目标已发生实际更新或删除时，后续再次尝试修改会返回 `21000`。触发器另发一条命令修改了当前目标时可返回 `27000`。整条命令失败时撤销表和审计写入。已运行的序列取值保留，客户端不会收到失败合并的部分 `RETURNING` 结果。分区目标和受行级规则限制的目标仍有独立范围。[示例](MANUAL.md#merge-skip-first-stock-change) · [验证](test-report.md#merge-repeated-trigger-target-20261211)
+
 <a id="before-update-trigger-result"></a>
 
 ## 2026-12-11 · 更新前可以修改或跳过这条记录
 
 普通持久表的行级 `BEFORE UPDATE` 触发器可改写 `NEW`，可返回 `OLD` 作为替换行，也可返回 `NULL` 跳过更新。同一行上的触发器按名字运行，后一个会看到前一个返回的值。生成列与约束使用最终记录，`RETURNING` 和更新后的审计只接收实际写入的记录。
 
-普通 `UPDATE`、`ON CONFLICT DO UPDATE` 和 `MERGE` 更新分支可使用这些结果。`MERGE` 改动继承子表时运行实际所在表的行级触发器。当前 `MERGE` 会在写入前检查同一目标的重复匹配。在两次匹配都应被跳过的用例里，PostgreSQL 返回 `MERGE 0`，本库返回 `21000`。[示例](MANUAL.md#before-update-stock-rules) · [验证](test-report.md#before-update-trigger-result-20261211)
+普通 `UPDATE`、`ON CONFLICT DO UPDATE` 和 `MERGE` 更新分支可使用这些结果。`MERGE` 改动继承子表时运行实际所在表的行级触发器。重复匹配时可继续处理被跳过的记录。[示例](MANUAL.md#before-update-stock-rules) · [重复匹配](#merge-repeated-trigger-target) · [验证](test-report.md#before-update-trigger-result-20261211)
 
 <a id="before-insert-trigger-result"></a>
 

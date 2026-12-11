@@ -4705,6 +4705,21 @@ public:
     }
     QueryRowDescriptor declarationReturning(Stmt& node,std::vector<SelectItem>& items,
         const ReturningOptions& options,const Range& target,std::vector<Namespace> scopes) {
+        if (dynamic_cast<const MergeStmt*>(&node)) {
+            for (auto& item : items) {
+                const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
+                if (!call || identifier(call->funcName) != "merge_action" || !call->args.empty() ||
+                    call->distinct || call->filter || call->hasOver || !call->namedArgs.empty() ||
+                    !call->orderBy.empty() || !call->aggregateOrderKeys.empty()) continue;
+                // This temporary tree only describes RETURNING. The action
+                // itself is supplied by MERGE when it writes a row.
+                auto type = std::make_unique<LiteralExpr>();
+                type->value = "NULL";
+                type->typeName = "text";
+                if (item.alias.empty()) item.alias = "merge_action";
+                item.expr = std::move(type);
+            }
+        }
         declarationItems(items);
         auto& scope = scopes.front();
         const size_t firstTransition = scope.size();

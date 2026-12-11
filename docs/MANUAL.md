@@ -2418,6 +2418,22 @@ UPDATE received_stock SET quantity = -1 WHERE sku = 101 RETURNING sku, quantity;
 
 第一条更新返回 101 号商品和数量 1。第二条更新返回零行。这类规则也能用于 `MERGE` 的更新分支，改动仓库子表时执行该子表的行级触发器。[支持范围](compatibility-contract.md#before-update-trigger-result) · [测试](test-report.md#before-update-trigger-result-20261211)
 
+<a id="merge-skip-first-stock-change"></a>
+
+#### 合并时继续处理同编号的下一条输入
+
+沿用上例的库存表和触发器。第一条输入给出负数，触发器会跳过它。第二条把同一个商品的数量改为 7。`RETURNING` 会返回商品编号、保存的数量以及实际采用的输入行号。
+
+```sql
+MERGE INTO received_stock AS t
+USING (SELECT * FROM (VALUES (101, -1, 1), (101, 7, 2)) AS v(sku, quantity, line) ORDER BY line) AS s
+ON t.sku = s.sku
+WHEN MATCHED THEN UPDATE SET quantity = s.quantity
+RETURNING t.sku, t.quantity, s.line;
+```
+
+结果是 101 号商品、数量 7、来源第 2 行。第一条输入已写入同一条库存记录时，第二次尝试改动该记录会使整条合并报错。[支持范围](compatibility-contract.md#merge-repeated-trigger-target) · [测试](test-report.md#merge-repeated-trigger-target-20261211)
+
 如果已有 `confirmed_stock` 视图，可以把第一条示例的来源改成 `USING confirmed_stock AS s`。普通视图按合并语句开始时可见的数据计算。物化视图读取上次刷新保存的结果，底表变动后可以用 `REFRESH MATERIALIZED VIEW` 更新它。用 `WITH NO DATA` 创建且尚未填充的物化视图返回 `55000`。 [视图来源测试](test-report.md#merge-view-source-20261128)
 
 `RETURNING s.*` 可以一次取回来源的所有列，其中 `s` 是来源别名。查询中有两个同名的输出列时，星号仍会按位置返回两列。普通的 `BY SOURCE` 动作没有配对来源，各来源列返回 SQL 空值。`RETURNING *` 先返回来源列，再返回目标列。只需要目标列时写 `RETURNING t.*`，其中 `t` 是目标别名。 [返回列测试](test-report.md#merge-returning-star-20261128)

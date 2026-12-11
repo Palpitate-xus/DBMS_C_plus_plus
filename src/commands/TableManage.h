@@ -772,6 +772,7 @@ public:
         int64_t original;
         std::optional<int64_t> successor;
         SqlRow row;
+        bool modifiedByCurrentTransaction = false;
     };
     DBStatus lockMergeTargets(const std::string& dbname, const std::string& tablename,
         uint64_t relationId, const std::set<int64_t>& candidates,

@@ -39905,6 +39905,7 @@ static StorageEngine::SqlRow mutationMatchRow(
 struct LockedMutationRow {
     DBStatus status = DBStatus::OK;
     std::optional<int64_t> rid;
+    bool modifiedByCurrentTransaction = false;
 };
 
 // A tuple slot is local to its leaf. A waiting writer can follow a local
@@ -39970,7 +39971,7 @@ static LockedMutationRow lockMutationRow(
         if (!xmax || xmaxInvalid(&header)) return {DBStatus::OK, rid};
         if (header.t_infomask & HEAP_XMAX_IS_MULTI) return {DBStatus::SERIALIZATION_FAILURE, {}};
         if (xmaxIsLock(&header)) return {DBStatus::OK, rid};
-        if (xmax == view.creatorTxnId || view.subTxnIds.count(xmax)) return {};
+        if (xmax == view.creatorTxnId || view.subTxnIds.count(xmax)) return {DBStatus::OK, {}, true};
 
         // The writer publishes its final status before releasing the row lock.
         // Read the commit log, since recovery can make an old hint obsolete.
@@ -40038,7 +40039,7 @@ DBStatus StorageEngine::lockMergeTargets(const std::string& dbname, const std::s
         if (row.rid && !selection.rids_.insert(*row.rid).second)
             return DBStatus::SERIALIZATION_FAILURE;
         if (row.rid && *row.rid == original) continue;
-        auto& change = modified.emplace_back(MergeTargetChange{original, row.rid, {}});
+        auto& change = modified.emplace_back(MergeTargetChange{original, row.rid, {}, row.modifiedByCurrentTransaction});
         if (row.rid) {
             std::string payload;
             std::vector<bool> nulls;

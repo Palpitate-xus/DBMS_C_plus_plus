@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 合并跳过一条候选后可继续处理同一目标
+
+合并按实际写入确定是否已修改同一目标，同一条记录可以先跳过更新再被更新或删除。已对照语句回滚、赋值和返回表达式的执行、继承目标并发重查。`DML-04`、`CAT-18` 和 `QRY-13` 仍为部分实现。[测试](test-report.md#merge-repeated-trigger-target-20261211) · [性能](performance-report-2026-10-30.md#merge-repeated-trigger-cost-20261211)
+
 ## 2026-12-11 · 更新前触发器可修改、还原或跳过一行
 
 普通持久表的 `BEFORE UPDATE` 支持返回修改过的 `NEW` 或 `OLD`，也可跳过一行。普通更新、合并更新和冲突转更新以实际写入行数为准。存储生成列表达式使用触发器处理后的数据。`CAT-18`、`DML-01`、`DML-02`、`DML-04` 和 `QRY-13` 保持部分状态。[测试](test-report.md#before-update-trigger-result-20261211) · [性能](performance-report-2026-10-30.md#before-update-trigger-cost-20261211)

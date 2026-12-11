@@ -1787,8 +1787,10 @@ bool buildReturningProjections(const std::vector<SelectItem>& returning,
             }
             continue;
         }
+        const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
+        const bool mergeAction = call && lower(call->funcName) == "merge_action";
         const std::string name = item.alias.empty()
-            ? (ref ? ref->column : item.expr->toString())
+            ? (mergeAction ? "merge_action" : ref ? ref->column : item.expr->toString())
             : identifier(item.alias);
         if (ref && sourceBindings) {
             const auto column = sourceBindings->named.find({ref->schema, ref->table, ref->column});
@@ -1797,9 +1799,6 @@ bool buildReturningProjections(const std::vector<SelectItem>& returning,
                 continue;
             }
         }
-        const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
-        const bool mergeAction = call &&
-            lower(call->funcName) == "merge_action";
         if (mergeAction) {
             if (!binding.allowMergeAction || !call->args.empty() ||
                 call->distinct || call->filter || call->hasOver ||
@@ -2998,25 +2997,31 @@ bool publishReturning(const std::vector<ReturningProjection>& projections,
                       const std::vector<ReturningRowImage>& images,
                       const std::string& command,
                       const ReturningSourceBindings* sourceBindings=nullptr,
-                      const std::vector<ReturningSourceCellsPtr>* sourceImages=nullptr) {
-    g_lastDmlResult = {};
-    g_lastDmlResult.available = true;
-    for (const auto& projection : projections) {
-        g_lastDmlResult.columns.push_back(projection.name);
-        g_lastDmlResult.columnTypes.push_back(projection.typeName);
-        if(typedResultCaptureRequested()) {
-            if(!g_lastDmlResult.typedRowDescriptor)g_lastDmlResult.typedRowDescriptor.emplace();
-            const auto& declaration=projection.typeMetadata;
-            g_lastDmlResult.typedRowDescriptor->push_back({projection.name,projection.typeName,false,0,
-                declaration?declaration->actualOid:0,declaration?declaration->effectiveTypeMod:-1,declaration});
+                      const std::vector<ReturningSourceCellsPtr>* sourceImages=nullptr,
+                      DmlResult* bufferedResult=nullptr) {
+    auto& result = bufferedResult ? *bufferedResult : g_lastDmlResult;
+    if (!bufferedResult || !result.available) {
+        result = {};
+        result.available = true;
+        for (const auto& projection : projections) {
+            result.columns.push_back(projection.name);
+            result.columnTypes.push_back(projection.typeName);
+            if (typedResultCaptureRequested()) {
+                if (!result.typedRowDescriptor) result.typedRowDescriptor.emplace();
+                const auto& declaration = projection.typeMetadata;
+                result.typedRowDescriptor->push_back({projection.name, projection.typeName, false, 0,
+                    declaration ? declaration->actualOid : 0, declaration ? declaration->effectiveTypeMod : -1,
+                    declaration});
+            }
         }
+        if (typedResultCaptureRequested()) result.typedRows.emplace();
     }
-    g_lastDmlResult.commandTag = command == "INSERT"
-        ? "INSERT 0 " + std::to_string(images.size())
-        : command + " " + std::to_string(images.size());
-    g_lastDmlResult.rows.reserve(images.size());
-    g_lastDmlResult.nulls.reserve(images.size());
-    if(typedResultCaptureRequested())g_lastDmlResult.typedRows.emplace();
+    const auto totalRows = result.rows.size() + images.size();
+    result.commandTag = (command == "INSERT" ? "INSERT 0 " : command + " ") + std::to_string(totalRows);
+    if (!bufferedResult) {
+        result.rows.reserve(totalRows);
+        result.nulls.reserve(totalRows);
+    }
     if(sourceImages && sourceImages->size()!=images.size())
         throw DbError("XX000","MERGE RETURNING source image count mismatch");
     size_t imageIndex=0;
@@ -3029,7 +3034,7 @@ bool publishReturning(const std::vector<ReturningProjection>& projections,
         row.reserve(projections.size());
         nulls.reserve(projections.size());
         std::vector<ExprValue> owning;
-        if(g_lastDmlResult.typedRows)owning.reserve(projections.size());
+        if(result.typedRows)owning.reserve(projections.size());
         for (size_t i = 0; i < projections.size(); ++i) {
             const auto& projection = projections[i];
             std::string value;
@@ -3091,18 +3096,18 @@ bool publishReturning(const std::vector<ReturningProjection>& projections,
                 if (!evaluateReturningExpression(
                         projection.expression, image, table, binding,
                         currentDB, value, isNull, typeName,
-                        g_lastDmlResult.typedRows ? &owned : nullptr,projection.datumMetadata.get(),sourceBindings,sourceCells)) {
+                        result.typedRows ? &owned : nullptr,projection.datumMetadata.get(),sourceBindings,sourceCells)) {
                     std::cout << "RETURNING expression evaluation failed"
                               << std::endl;
-                    g_lastDmlResult = {};
+                    result = {};
                     return false;
                 }
                 if (!typeName.empty() && typeName != "unknown") {
-                    g_lastDmlResult.columnTypes[i] = typeName;
+                    result.columnTypes[i] = typeName;
                 }
                 if (isNull) value = "NULL";
             }
-            if(g_lastDmlResult.typedRows) {
+            if(result.typedRows) {
                 if(projection.expression == nullptr) {
                     if(projection.source == ReturningProjection::Source::Action)
                         owned=ExprValue("text",value,isNull);
@@ -3120,9 +3125,9 @@ bool publishReturning(const std::vector<ReturningProjection>& projections,
             row.push_back(std::move(value));
             nulls.push_back(isNull);
         }
-        g_lastDmlResult.rows.push_back(std::move(row));
-        g_lastDmlResult.nulls.push_back(std::move(nulls));
-        if(g_lastDmlResult.typedRows)g_lastDmlResult.typedRows->push_back(std::move(owning));
+        result.rows.push_back(std::move(row));
+        result.nulls.push_back(std::move(nulls));
+        if(result.typedRows)result.typedRows->push_back(std::move(owning));
         ++imageIndex;
     }
     return true;
@@ -6839,6 +6844,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     std::vector<size_t> candidatesWithNulls;
     std::vector<std::vector<size_t>> sourceMatches(sourceRows.size());
     std::vector<bool> targetMatched(targetRows.size(), false);
+    bool orderedTargets = false;
     for (size_t sourceIndex = 0; sourceIndex < sourceRows.size(); ++sourceIndex) {
         checkForQueryInterrupt();
         const auto match = [&](size_t targetIndex) {
@@ -6850,6 +6856,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             if (structuredPredicateMatches(stmt.joinCondition.get(), context,
                                             evaluator, evaluationFailed)) {
                 sourceMatches[sourceIndex].push_back(targetIndex);
+                if (useLockedTargets && targetMatched[targetIndex]) orderedTargets = true;
                 targetMatched[targetIndex] = true;
             }
         };
@@ -7010,7 +7017,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     };
     const StructuredSourceTuple noSourceRows;
     const auto materializeTargetAction = [&](const PlannedTarget& target,
-                                             std::optional<size_t> returningSource) {
+                                             std::optional<size_t> returningSource,
+                                             TargetAccess& physical, int64_t rid) {
         const auto [targetIndex, clause, sourceIndex] = target;
         if (!clause || lower(clause->action) == "do nothing") return true;
         const auto& rows = sourceIndex ? sourceRows[*sourceIndex] : noSourceRows;
@@ -7018,11 +7026,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             ? &sourcePositions[*returningSource] : nullptr;
         const std::string action = lower(clause->action);
         const size_t relation = targetRelation(targetIndex);
-        auto& physical = access[relation];
         std::string key;
-        int64_t rid = 0;
         if (useLockedTargets) {
-            rid = targetRids[targetIndex];
             if (triggers && triggers->owns(action))
                 triggers->rank(relationSchema(relation).tablename, action, rid,
                                returningSource.value_or(sourceRows.size()), targetIndex);
@@ -7088,7 +7093,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             return false;
         }
         targetModified[target.index] = true;
-        if (!useLockedTargets) return materializeTargetAction(target, target.source);
+        if (!useLockedTargets)
+            return materializeTargetAction(target, target.source, access[targetRelation(target.index)], 0);
         access[targetRelation(target.index)].candidates.insert(targetRids[target.index]);
         plannedTargets.push_back(target);
         return true;
@@ -7123,44 +7129,56 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         return true;
     };
 
-    // Candidate change rows are classified from the immutable pre-statement
-    // snapshots. A target may be changed at most once, but a source row is
-    // allowed to match several distinct target rows.
-    for (size_t sourceIndex = 0; sourceIndex < sourceRows.size(); ++sourceIndex) {
-        if (sourceMatches[sourceIndex].empty()) {
-            if (!planInsert(sourceIndex)) break;
-            continue;
-        }
-        for (const size_t targetIndex : sourceMatches[sourceIndex]) {
-            const auto* clause = chooseClause(
-                matchedClauses, targetRows[targetIndex], sourceRows[sourceIndex],true);
-            if (evaluationFailed ||
-                !planTargetAction({targetIndex, clause, sourceIndex})) {
-                if (!evaluationFailed) return true;
-                break;
+    const auto visitCandidates = [&](const auto& visitTarget, const auto& visitMissing) {
+        for (size_t source = 0; source < sourceRows.size(); ++source) {
+            if (sourceMatches[source].empty()) {
+                if (!visitMissing(source)) return false;
+                continue;
+            }
+            for (size_t index : sourceMatches[source]) {
+                const auto* clause = chooseClause(matchedClauses, targetRows[index], sourceRows[source], true);
+                if (evaluationFailed || !visitTarget(PlannedTarget{index, clause, source})) return false;
             }
         }
-        if (evaluationFailed) break;
-    }
-    if (!evaluationFailed) {
-        for (size_t targetIndex = 0; targetIndex < targetRows.size(); ++targetIndex) {
-            if (targetMatched[targetIndex]) continue;
-            const auto* clause = chooseClause(
-                bySourceClauses, targetRows[targetIndex], noSourceRows,true);
-            if (evaluationFailed ||
-                !planTargetAction({targetIndex, clause, std::nullopt})) {
-                if (!evaluationFailed) return true;
-                break;
-            }
+        for (size_t index = 0; index < targetRows.size(); ++index) {
+            if (targetMatched[index]) continue;
+            const auto* clause = chooseClause(bySourceClauses, targetRows[index], noSourceRows, true);
+            if (evaluationFailed || !visitTarget(PlannedTarget{index, clause, std::nullopt})) return false;
         }
-    }
-    if (evaluationFailed) {
-        std::cout << "ERROR: MERGE WHEN expression evaluation failed "
-                     "(SQLSTATE 22023)" << std::endl;
         return true;
-    }
+    };
+    const auto selectionFailed = [&] {
+        if (evaluationFailed)
+            std::cout << "ERROR: MERGE action expression evaluation failed (SQLSTATE 22023)" << std::endl;
+        return true;
+    };
 
-    if (!plannedTargets.empty()) {
+    const auto recheckTarget = [&](PlannedTarget& target, const StorageEngine::MergeTargetChange& change) {
+        if (change.modifiedByCurrentTransaction)
+            throw DbError("27000", "MERGE target was already modified by an operation triggered by this command");
+        if (!change.successor) return false;
+        const auto source = target.source;
+        auto& latest = targetRows[target.index];
+        latest = logicalValues(change.row);
+        bool stillMatches = false;
+        if (source) {
+            ExprEvaluator evaluator;
+            evaluator.setCurrentDB(s.currentDB);
+            const auto context = structuredRelationContext(latest, targetSchema, targetQualifier,
+                                                            sources, sourceRows[*source], s.currentDB, true, targetGeneration);
+            stillMatches = structuredPredicateMatches(stmt.joinCondition.get(), context, evaluator, evaluationFailed);
+            if (evaluationFailed) throw DbError("22023", "MERGE ON expression evaluation failed after locking");
+        }
+        if (!stillMatches) target.source.reset();
+        target.clause = stillMatches
+            ? chooseClause(matchedClauses, latest, sourceRows[*source], true)
+            : chooseClause(bySourceClauses, latest, noSourceRows, true);
+        if (evaluationFailed) throw DbError("22023", "MERGE WHEN expression evaluation failed after locking");
+        return true;
+    };
+
+    if (!orderedTargets) {
+        if (!visitCandidates(planTargetAction, planInsert)) return selectionFailed();
         for (size_t relation = 0; relation < access.size(); ++relation) {
             const auto& table = relationSchema(relation);
             auto& physical = access[relation];
@@ -7174,43 +7192,18 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
         for (auto target : plannedTargets) {
             const auto originalSource = target.source;
-            const auto& changed = access[targetRelation(target.index)].changes;
-            const auto found = changed.find(targetRids[target.index]);
-            if (found != changed.end()) {
-                const auto& change = found->second;
-                const auto source = target.source;
-                if (!change.successor) {
-                    if (source && !planInsert(*source))
+            auto& physical = access[targetRelation(target.index)];
+            int64_t rid = targetRids[target.index];
+            if (const auto found = physical.changes.find(rid); found != physical.changes.end()) {
+                if (!recheckTarget(target, found->second)) {
+                    if (originalSource && !planInsert(*originalSource))
                         throw DbError("22023", "MERGE source action evaluation failed");
                     continue;
                 }
-                targetRids[target.index] = *change.successor;
-                auto& latest = targetRows[target.index];
-                latest = logicalValues(change.row);
-                bool stillMatches = false;
-                if (source) {
-                    ExprEvaluator evaluator;
-                    evaluator.setCurrentDB(s.currentDB);
-                    const auto context = structuredRelationContext(latest, targetSchema,
-                        targetQualifier, sources, sourceRows[*source], s.currentDB, true, targetGeneration);
-                    stillMatches = structuredPredicateMatches(stmt.joinCondition.get(), context,
-                                                               evaluator, evaluationFailed);
-                    if (evaluationFailed)
-                        throw DbError("22023", "MERGE ON expression evaluation failed after locking");
-                }
-                if (!stillMatches) target.source.reset();
-                target.clause = stillMatches
-                    ? chooseClause(matchedClauses, latest, sourceRows[*source], true)
-                    : chooseClause(bySourceClauses, latest, noSourceRows, true);
-                if (evaluationFailed)
-                    throw DbError("22023", "MERGE WHEN expression evaluation failed after locking");
+                rid = *found->second.successor;
             }
-            // A lost match changes the WHEN inputs. RETURNING still sees the
-            // source tuple that produced the original candidate.
-            if (!materializeTargetAction(target, originalSource)) {
-                if (evaluationFailed) throw DbError("22023", "MERGE UPDATE expression evaluation failed");
-                return true;
-            }
+            // Keep the original source associated with the result after rechecking.
+            if (!materializeTargetAction(target, originalSource, physical, rid)) return selectionFailed();
             if (originalSource && !target.source && !planInsert(*originalSource))
                 throw DbError("22023", "MERGE source action evaluation failed");
         }
@@ -7226,10 +7219,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         return pendingDeletes.count(rowValueKey(logicalValues(oldValues))) != 0;
     };
     size_t deleted = 0;
-    for (size_t relation = 0; relation < access.size(); ++relation) {
+    const auto writeDeletes = [&](size_t relation, TargetAccess& physical) {
         const auto& table = relationSchema(relation);
-        auto& physical = access[relation];
-        if (physical.expectedDeletes == 0) continue;
+        if (physical.expectedDeletes == 0) return false;
         auto& callbacks = physical.callbacks;
         if (callbacks.mergeLocks) callbacks.mergeTargetRids = &physical.deleteRids;
         const bool triggerDelete = triggers && triggers->owns("delete");
@@ -7258,16 +7250,16 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             returningImages.push_back({std::move(rows[i]), {}, ReturningProjection::Source::Old,
                                        "DELETE", generated.get(i, rows.size()), true, false});
         }
-    }
+        return false;
+    };
 
     const StorageEngine::SqlUpdateMatcher updateMatcher = [&](const SqlRow& oldValues) {
         return pendingUpdates.count(rowValueKey(logicalValues(oldValues))) != 0;
     };
     size_t updated = 0;
-    for (size_t relation = 0; relation < access.size(); ++relation) {
+    const auto writeUpdates = [&](size_t relation, TargetAccess& physical) {
         const auto& table = relationSchema(relation);
-        auto& physical = access[relation];
-        if (physical.expectedUpdates == 0) continue;
+        if (physical.expectedUpdates == 0) return false;
         auto& callbacks = physical.callbacks;
         if (callbacks.mergeLocks) callbacks.mergeTargetRids = &physical.updateRids;
         const bool triggerUpdate = triggers && triggers->owns("update");
@@ -7341,42 +7333,112 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
             returningImages.push_back({std::move(row.oldRow), std::move(row.newRow), ReturningProjection::Source::New,
                                        "UPDATE", generated.get(i, images.size()), true, true});
         }
-    }
+        return false;
+    };
 
     std::vector<SqlRow> insertedRows;
-    for (size_t index = 0; index < pendingInserts.size(); ++index) {
-        const auto& pending = pendingInserts[index];
-        const size_t firstEvent = triggers ? triggers->queue.afterRows.size() : 0;
-        const DBStatus status = g_engine.insertRow(
-            s.currentDB, targetTable, pending.values, &insertedRows,
-            pending.identityOverride, insertVirtualRows.output(), true,
-            nullptr, nullptr, nullptr, nullptr, &batchSchema);
-        if (status != DBStatus::OK) return mutationFailure("INSERT", status);
-        if (batchSchema.rowSuppressed()) continue;
-        if (returningSourceBindings) returningSourceImages.push_back(insertSources.at(index));
-        if (triggers && triggers->owns("insert")) {
-            if (triggers->captures("insert")) triggers->capture("insert", {}, insertedRows.back());
-            for (size_t i = firstEvent; i < triggers->queue.afterRows.size(); ++i)
-                triggers->rank(targetTable, "insert", triggers->queue.afterRows[i].rowId, pending.source, targetRows.size());
+    size_t nextInsert = 0;
+    const auto writePendingInserts = [&] {
+        for (; nextInsert < pendingInserts.size(); ++nextInsert) {
+            const auto& pending = pendingInserts[nextInsert];
+            const size_t firstEvent = triggers ? triggers->queue.afterRows.size() : 0;
+            const DBStatus status = g_engine.insertRow(
+                s.currentDB, targetTable, pending.values, &insertedRows,
+                pending.identityOverride, insertVirtualRows.output(), true,
+                nullptr, nullptr, nullptr, nullptr, &batchSchema);
+            if (status != DBStatus::OK) return mutationFailure("INSERT", status);
+            if (batchSchema.rowSuppressed()) continue;
+            const auto& row = insertedRows.back();
+            if (triggers && triggers->owns("insert")) {
+                if (triggers->captures("insert")) triggers->capture("insert", {}, row);
+                for (size_t i = firstEvent; i < triggers->queue.afterRows.size(); ++i)
+                    triggers->rank(targetTable, "insert", triggers->queue.afterRows[i].rowId, pending.source, targetRows.size());
+            }
+            if (returning) {
+                if (returningSourceBindings) returningSourceImages.push_back(insertSources.at(nextInsert));
+                returningImages.push_back({{}, row, ReturningProjection::Source::New, "INSERT",
+                    insertVirtualRows.get(insertedRows.size() - 1, insertedRows.size()), false, true});
+            }
         }
-    }
+        return false;
+    };
 
-    for(size_t i=0;i<insertedRows.size();++i) {
-        const auto& row=insertedRows[i];
-        returningImages.push_back({{},row,ReturningProjection::Source::New,"INSERT",
-            insertVirtualRows.get(i,insertedRows.size())});
-        returningImages.back().newPresent=true;
-    }
-    try {
-        if (!stmt.returning.empty() &&
-            !publishReturning(returningProjections, targetSchema,
-                              mergeReturningBinding, s.currentDB,
-                              returningImages,"MERGE",returningSourceBindings.get(),
-                              returningSourceBindings?&returningSourceImages:nullptr)) {
+    DmlResult orderedReturning;
+    const auto collectReturning = [&] {
+        const bool ok = publishReturning(returningProjections, targetSchema,
+            mergeReturningBinding, s.currentDB, returningImages, "MERGE",
+            returningSourceBindings.get(), returningSourceBindings ? &returningSourceImages : nullptr,
+            orderedTargets ? &orderedReturning : nullptr);
+        if (!ok) {
             clearLastDmlResult();
-            std::cout << "ERROR: MERGE RETURNING expression evaluation failed "
-                         "(SQLSTATE 22023)" << std::endl;
-            return true;
+            std::cout << "ERROR: MERGE RETURNING expression evaluation failed (SQLSTATE 22023)" << std::endl;
+        }
+        returningImages.clear();
+        returningSourceImages.clear();
+        return ok;
+    };
+
+    try {
+        if (orderedTargets) {
+            // The first candidate that writes consumes the row. Candidates
+            // suppressed by a BEFORE trigger leave it available to later sources.
+            std::vector<bool> written(targetRows.size(), false);
+            const auto finishCandidate = [&] {
+                // Project a successful candidate before executing the next one,
+                // but publish no rows if any later candidate aborts the command.
+                return returningImages.empty() || collectReturning();
+            };
+            const auto insertCandidate = [&](size_t source) {
+                return planInsert(source) && !writePendingInserts() && finishCandidate();
+            };
+            const auto writeCandidate = [&](PlannedTarget target) {
+                if (!target.clause || lower(target.clause->action) == "do nothing") return true;
+                const size_t relation = targetRelation(target.index);
+                const auto& table = relationSchema(relation);
+                const auto originalSource = target.source;
+                int64_t rid = targetRids[target.index];
+                if (written[target.index]) {
+                    if (lower(target.clause->action) == "update") {
+                        SqlRow values;
+                        const auto& rows = target.source ? sourceRows[*target.source] : noSourceRows;
+                        if (!evaluateUpdateAssignments(updateActions.at(target.clause), target.index, rows, values, nullptr))
+                            throw DbError("22023", "MERGE UPDATE expression evaluation failed");
+                    }
+                    throw DbError("21000", "MERGE command cannot affect row a second time");
+                }
+
+                TargetAccess physical;
+                std::vector<StorageEngine::MergeTargetChange> changes;
+                const auto status = g_engine.lockMergeTargets(s.currentDB, table.tablename,
+                    table.physicalRelationId, {rid}, physical.locks, changes);
+                if (status != DBStatus::OK) {
+                    mutationFailure("row lock", status);
+                    return false;
+                }
+                physical.callbacks.mergeLocks = &physical.locks;
+                if (!changes.empty()) {
+                    const auto& change = changes.front();
+                    if (!recheckTarget(target, change)) return !originalSource || insertCandidate(*originalSource);
+                    rid = *change.successor;
+                }
+                if (!materializeTargetAction(target, originalSource, physical, rid)) return false;
+                const size_t oldCount = updated + deleted;
+                if (writeDeletes(relation, physical) || writeUpdates(relation, physical)) return false;
+                written[target.index] = updated + deleted != oldCount;
+                if (!finishCandidate()) return false;
+                return !originalSource || target.source || insertCandidate(*originalSource);
+            };
+            if (!visitCandidates(writeCandidate, insertCandidate)) return selectionFailed();
+        } else {
+            for (size_t relation = 0; relation < access.size(); ++relation)
+                if (writeDeletes(relation, access[relation])) return true;
+            for (size_t relation = 0; relation < access.size(); ++relation)
+                if (writeUpdates(relation, access[relation])) return true;
+            if (writePendingInserts()) return true;
+        }
+        if (returning) {
+            if (!collectReturning()) return true;
+            if (orderedTargets) g_lastDmlResult = std::move(orderedReturning);
         }
         if (triggers) triggers->finish();
     } catch (...) {
