@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import os
 from pathlib import Path
 import socket
+import struct
 import sys
 import time
 
@@ -81,7 +82,13 @@ def main():
             create('TABLE', 'typed_probe_upgraded', f'(k int PRIMARY KEY, bucket int, parts {item}[])')
             create('UNIQUE INDEX', 'typed_probe_upgraded_key', 'ON typed_probe_upgraded(bucket,parts)')
             sql(f'INSERT INTO typed_probe_upgraded VALUES (1,1,{one})', 'INSERT 0 1')
+            create('TABLE', 'typed_disk_upgraded', f'(k int PRIMARY KEY, parts {item}[])')
+            create('UNIQUE INDEX', 'typed_disk_upgraded_key', 'ON typed_disk_upgraded(parts)')
+            sql(f'INSERT INTO typed_disk_upgraded VALUES (1,{one}),(2,{two})', 'INSERT 0 2')
             sql('CHECKPOINT', 'CHECKPOINT')
+            [physical_index] = Path(server['dir']).rglob('typed_disk_upgraded_parts.idx')
+            marker = lambda: struct.unpack_from('=H', physical_index.read_bytes(), 10)[0]
+            assert marker() == 0xc552
             sql('BEGIN', 'BEGIN', ready=b'T')
             sql(f'INSERT INTO typed_probe_upgraded VALUES (2,2,{two})', 'INSERT 0 1', ready=b'T')
             sql("PREPARE TRANSACTION 'typed_probe_upgraded_pending'", 'PREPARE TRANSACTION')
@@ -95,6 +102,47 @@ def main():
             sql(f'INSERT INTO typed_probe_upgraded VALUES (3,2,{two})', state='23505')
             order('typed_probe_upgraded', [1, 2])
             sql('RESET lock_timeout', 'RESET')
+            sql(f'INSERT INTO typed_disk_upgraded VALUES (3,{equivalent})', state='23505')
+            indexed = "SELECT oid FROM pg_class WHERE relname='typed_disk_upgraded_key'"
+            oid = sql(indexed, 'SELECT 1')
+            sql('REINDEX INDEX typed_disk_upgraded_key', 'REINDEX')
+            sql(indexed, 'SELECT 1', oid)
+            assert marker() == 0xc557
+            restart()
+            assert marker() == 0xc557
+            sql(f'SELECT k FROM typed_disk_upgraded WHERE parts={equivalent}', 'SELECT 1', [['1']])
+            sql(f'INSERT INTO typed_disk_upgraded VALUES (3,{equivalent})', state='23505')
+            replacement = literal(array_body('(3.00,x)'))
+            sql('BEGIN', 'BEGIN', ready=b'T')
+            sql('SAVEPOINT before_key_change', 'SAVEPOINT', ready=b'T')
+            sql(f'UPDATE typed_disk_upgraded SET parts={replacement} WHERE k=2', 'UPDATE 1', ready=b'T')
+            sql('ROLLBACK TO SAVEPOINT before_key_change', 'ROLLBACK', ready=b'T')
+            sql('COMMIT', 'COMMIT')
+            sql(f'INSERT INTO typed_disk_upgraded VALUES (3,{two})', state='23505')
+            sql(f'INSERT INTO typed_disk_upgraded VALUES (3,{replacement})', 'INSERT 0 1')
+            order('typed_disk_upgraded', [1, 2, 3])
+            sql('SELECT k FROM typed_disk_upgraded ORDER BY parts DESC,k', 'SELECT 3',
+                [['3'], ['2'], ['1']])
+            # PREPARE makes the modified pages durable without deciding the
+            # transaction. The key replacement and deletion must undo.
+            abandoned = literal(array_body('(7.00,x)'))
+            sql('CHECKPOINT', 'CHECKPOINT')
+            committed_image = physical_index.read_bytes()
+            sql('BEGIN', 'BEGIN', ready=b'T')
+            sql(f'UPDATE typed_disk_upgraded SET parts={abandoned} WHERE k=2', 'UPDATE 1', ready=b'T')
+            sql('DELETE FROM typed_disk_upgraded WHERE k=1', 'DELETE 1', ready=b'T')
+            sql("PREPARE TRANSACTION 'typed_disk_abandoned'", 'PREPARE TRANSACTION')
+            assert physical_index.read_bytes() != committed_image
+            restart()
+            assert marker() == 0xc557
+            order('typed_disk_upgraded', [1, 2, 3])
+            sql("SET lock_timeout='300ms'", 'SET')
+            sql(f'INSERT INTO typed_disk_upgraded VALUES (4,{equivalent})', state='55P03')
+            sql("ROLLBACK PREPARED 'typed_disk_abandoned'", 'ROLLBACK PREPARED')
+            sql('RESET lock_timeout', 'RESET')
+            sql(f'INSERT INTO typed_disk_upgraded VALUES (4,{equivalent})', state='23505')
+            sql(f'INSERT INTO typed_disk_upgraded VALUES (4,{two})', state='23505')
+            sql(f'INSERT INTO typed_disk_upgraded VALUES (4,{abandoned})', 'INSERT 0 1')
         if upgrade:
             create('TABLE', 'typed_unique_legacy', f'(k int PRIMARY KEY, parts {item}[])')
             create('UNIQUE INDEX', 'typed_unique_legacy_key', 'ON typed_unique_legacy(parts)')
@@ -166,9 +214,8 @@ def main():
         sql('ALTER TABLE typed_unique_build ADD CONSTRAINT typed_unique_build_check UNIQUE(parts)', state='23505')
         sql('DELETE FROM typed_unique_build WHERE k=129', 'DELETE 1')
         create('UNIQUE INDEX', 'typed_unique_build_key', 'ON typed_unique_build(parts)')
-        # The legacy prefix for these rows is shared by more than the
-        # candidate budget. Neither a true hit nor a distinct tail may
-        # depend on only the first rows in that run.
+        # These rows would share a legacy prefix beyond the probe budget.
+        # A distinct tail is still a distinct value.
         sql(f"INSERT INTO typed_unique_build VALUES (129,ARRAY[ROW(1.0,repeat('x',220)||'1')::{item}])", state='23505')
         sql(f"INSERT INTO typed_unique_build VALUES (129,ARRAY[ROW(1.0,repeat('x',220)||'new')::{item}])", 'INSERT 0 1')
         sql('DELETE FROM typed_unique_build WHERE k=129', 'DELETE 1')

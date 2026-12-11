@@ -43,6 +43,7 @@
 #include "expression/StoredRegtypeValue.h"
 #include "expression/StoredRecordArrayKeys.h"
 #include "expression/StoredRecordArrayKeyHead.h"
+#include "common/RecordArrayIndexKey.h"
 #include "executor/BoundedSortRuns.h"
 #include "executor/TypedSortSpill.h"
 #include "common/BooleanCodec.h"
@@ -6200,6 +6201,30 @@ public:
 
     bool typed() const { return !declarations_.empty(); }
     bool typed(size_t i) const { return typed() && bool(declarations_[i]); }
+
+    record_array_index_key::Spec singleIndexSpec() const {
+        if (columns_.size() != 1 || !typed(0) ||
+            !table_.cols[columns_[0]].collation.empty()) return {};
+        const auto& record = *declarations_[0]->arrayElement;
+        if (!record_array_key_head::supported(record) ||
+            record.recordFields.size() > record_array_index_key::maxFields) return {};
+        using Field = record_array_index_key::Field;
+        record_array_index_key::Spec result;
+        result.reserve(record.recordFields.size());
+        for (const auto& attr : record.recordFields) {
+            Field code;
+            switch (attr.codecOid) {
+                case 20: case 21: case 23: code = Field::Integer; break;
+                case 1700: code = Field::Numeric; break;
+                case 16: code = Field::Boolean; break;
+                case 1042: code = Field::BlankPadded; break;
+                case 25: case 1043: code = Field::Text; break;
+                default: return {};
+            }
+            result.push_back(static_cast<uint8_t>(code));
+        }
+        return result;
+    }
 
     ExprValue prepare(size_t i, std::string value) const {
         if (!typed(i)) return ExprValue("", std::move(value));
@@ -16940,13 +16965,14 @@ static bool compositeIndexEntryFromBuffer(
         metadata, table, values, dbname, entry, &engine);
 }
 
-template<class Visit>
+template<class Visit, class FenceAt>
 static bool probeRecordArrayUniqueIndex(StorageEngine& engine, PageAllocator& heap,
         const std::string& database, const TableSchema& table, const StorageEngine::ReadView& view,
         const std::vector<size_t>& columns,
         const std::map<std::string, std::string>& values,
         const std::vector<StorageEngine::IndexMetadata>& secondary,
-        const std::vector<StorageEngine::CompositeIndexInfo>& composite, const Visit& visit) {
+        const std::vector<StorageEngine::CompositeIndexInfo>& composite,
+        const record_array_index_key::Spec& spec, const Visit& visit, const FenceAt& fenceAt) {
     BPTree* tree = nullptr;
     std::string key;
     if (columns.size() == 1) {
@@ -16971,8 +16997,37 @@ static bool probeRecordArrayUniqueIndex(StorageEngine& engine, PageAllocator& he
         }
     }
     if (!tree || key.empty()) return false;
-    const auto prefix = BPTree::normalizeKeyForComparison(key);
     constexpr size_t maxProbeRows = 16, maxProbePages = 12;
+    if (tree->usesRecordArrayCandidates()) {
+        if (spec.empty() || columns.size() != 1) return false;
+        const auto fence = fenceAt();
+        std::vector<BPTree::LeafEntry> positions;
+        if (tree->readRecordArrayCandidates(key, spec, maxProbeRows, maxProbePages, positions) !=
+                BPTree::LeafEntriesResult::Complete) return false;
+        bool complete = fence.has_value();
+        for (const auto& candidate : positions) {
+            bool decided = false;
+            const auto check = [&](uint32_t page, uint16_t slot, const char* data, size_t size) {
+                decided = visit(page, slot, data, size);
+                if (decided || !complete) return;
+                const auto ordinal = columns.front();
+                if (dbms::isNull(g_scanHeapTuple, ordinal)) { complete = false; return; }
+                const auto logical = detail::readStoredProjectionText(
+                    engine, database, table, ordinal, std::string(data, size));
+                const auto stored = record_array_index_key::encode(spec, logical)
+                    .value_or(record_array_index_key::undecodable());
+                complete = std::equal(candidate.key.begin(), candidate.key.end(), stored.begin(), stored.end());
+            };
+            if (!visitIndexedUniqueHeapTuple(engine.getLockManager(), heap, database, table, view,
+                                             candidate.value, check)) return false;
+            if (decided) return true;
+        }
+        // The new format contains every matching value in the digest or
+        // unknown bucket. Only the same settled view across the probe can
+        // show that no older version was hidden by eager index maintenance.
+        return complete && fenceAt() == fence;
+    }
+    const auto prefix = BPTree::normalizeKeyForComparison(key);
     std::vector<int64_t> positions;
     if (tree->readOrderedKeyRange(prefix, prefix, maxProbeRows, maxProbePages, positions) !=
             BPTree::LeafEntriesResult::Complete) return false;
@@ -17182,8 +17237,14 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
     }
 
     std::optional<DBStatus> typedValidation;
+    record_array_index_key::Spec keySpec;
     if (unique) {
-        try { typedValidation = validateStoredRecordUniqueIndex(*this, dbname, tbl, {colIdx}); }
+        try {
+            const std::vector<size_t> columns{colIdx};
+            typedValidation = validateStoredRecordUniqueIndex(*this, dbname, tbl, columns);
+            if (typedValidation == DBStatus::OK && includeCols.empty())
+                keySpec = StoredUniqueKeyComparison(*this, dbname, tbl, columns).singleIndexSpec();
+        }
         catch (...) { lockManager_.unlock(tablename); throw; }
         if (typedValidation && *typedValidation != DBStatus::OK) {
             lockManager_.unlock(tablename);
@@ -17208,6 +17269,11 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
         std::error_code error;
         std::filesystem::remove(physicalPath, error);
     };
+    if (!keySpec.empty() && !idx->enableRecordArrayCandidates(keySpec)) {
+        discardPhysicalIndex();
+        lockManager_.unlock(tablename);
+        return DBStatus::IO_ERROR;
+    }
 
     const std::vector<size_t> uniqueColumns{colIdx};
     const bool needsCollationScan = unique &&
@@ -17987,6 +18053,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         standalone->writer.reset();
         return true;
     };
+    std::map<std::string, record_array_index_key::Spec> recordIndexSpecs;
     const auto createPending = [&](const std::filesystem::path& target,
                                    std::string cacheKey,
                                    bool primary) -> BPTree* {
@@ -18018,7 +18085,9 @@ DBStatus StorageEngine::rebuildTableIndexes(
         }
         index.tree = std::make_unique<BPTree>(index.swap.temporary);
         const bool opened = primary ? openNewPrimaryIndex(*index.tree, tbl) : index.tree->open();
-        if (!opened) {
+        const auto keySpec = recordIndexSpecs.find(index.cacheKey);
+        if (!opened || (keySpec != recordIndexSpecs.end() &&
+                !index.tree->enableRecordArrayCandidates(keySpec->second))) {
             index.tree->close();
             removeRegularFileIfPresent(index.swap.temporary);
             removeRegularFileIfPresent(
@@ -18093,7 +18162,8 @@ DBStatus StorageEngine::rebuildTableIndexes(
     // Old releases could admit two different byte spellings of the same
     // logical key. Validate exactly the versions that the replacement will
     // index, before staging or replacing any live files.
-    const auto validateUnique = [&](const auto& names) {
+    const std::string tableKey = dbname + "/" + tablename;
+    const auto validateUnique = [&](const auto& names, const std::string* singleName = nullptr) {
         std::vector<size_t> columns;
         columns.reserve(names.size());
         for (const auto& name : names) {
@@ -18102,17 +18172,21 @@ DBStatus StorageEngine::rebuildTableIndexes(
             if (column == tbl.cols.end()) return DBStatus::CORRUPTED_DATA;
             columns.push_back(static_cast<size_t>(column - tbl.cols.begin()));
         }
-        return validateStoredRecordUniqueIndex(*this, dbname, tbl, columns, true).value_or(DBStatus::OK);
+        const auto checked = validateStoredRecordUniqueIndex(*this, dbname, tbl, columns, true);
+        if (checked == DBStatus::OK && singleName) {
+            auto spec = StoredUniqueKeyComparison(*this, dbname, tbl, columns).singleIndexSpec();
+            if (!spec.empty()) recordIndexSpecs.emplace(tableKey + "/" + *singleName, std::move(spec));
+        }
+        return checked.value_or(DBStatus::OK);
     };
     for (const auto& metadata : secondaryIndexes) if (metadata.isUnique && !metadata.isExpression) {
-        if (const auto status = validateUnique(std::array<std::string,1>{metadata.name}); status != DBStatus::OK)
+        const auto* name = metadata.includeCols.empty() && metadata.whereCondition.empty() ? &metadata.name : nullptr;
+        if (const auto status = validateUnique(std::array<std::string,1>{metadata.name}, name); status != DBStatus::OK)
             return status;
     }
     for (const auto& metadata : compositeIndexes) if (metadata.isUnique) {
         if (const auto status = validateUnique(metadata.columns); status != DBStatus::OK) return status;
     }
-    const std::string tableKey = dbname + "/" + tablename;
-
     // Build every replacement beside the live files. The metadata lock keeps
     // DML and rollback maintenance out of the scan; the physical-index view
     // deliberately includes active INSERT versions and excludes versions
@@ -34695,6 +34769,7 @@ DBStatus StorageEngine::insertInternal(
         const auto primaryKey = checkingPrimary ? std::optional{tbl.buildPKValue(actualValues)} : std::nullopt;
         const StoredUniqueKeyComparison comparison(*this, dbname, tbl, columns, !checkingPrimary);
         const auto typedKey = comparison.typed() ? comparison.prepare(values) : StoredUniqueKeyComparison::Key{};
+        const auto indexSpec = comparison.singleIndexSpec();
         const auto keyHeads = comparison.heads(typedKey);
         const bool probeTyped = std::any_of(keyHeads.begin(), keyHeads.end(), [](const auto& head) { return !!head; });
         return checkImmediateUniqueKey(*this, tbl, columns, values,
@@ -34711,9 +34786,18 @@ DBStatus StorageEngine::insertInternal(
                     noteScanSiread(dbname, tablename, encodeRid(pageId, slot));
                     return visit(pageId, slot, data, size);
                 };
+                const auto fenceAt = [&]() -> std::optional<uint64_t> {
+                    if (!holdsInsertRelationLock || this != &::g_engine || dataDirectory().empty() ||
+                        !ownsDatabase || !context.databaseSharedLock || !context.databaseSharedLock->owns_lock() ||
+                        tbl.isUnlogged || isSessionTemporaryRelation(tablename) || !scanView->commitLog) return {};
+                    const auto fence = currentIndexSnapshotFence(context, dbname, false, transactionRegistry());
+                    if (!fence || scanView->lowLimitId != *fence + 1) return {};
+                    return fence;
+                };
                 if (probeTyped && (!updateConflict || !tbl.rowLevelSecurity) &&
                     probeRecordArrayUniqueIndex(*this, *heap, dbname, tbl, *scanView, columns,
-                        actualValues, secondaryIndexMetadata, compositeIndexMetadata, visitTuple)) return true;
+                        actualValues, secondaryIndexMetadata, compositeIndexMetadata, indexSpec, visitTuple, fenceAt))
+                    return true;
                 if (primaryKey && !constraintNeedsCollationComparison(tbl, columns)) {
                     auto* index = getPKIndex(dbname, tablename);
                     if (!index || !index->isOpen()) return false;
@@ -42846,6 +42930,7 @@ DBStatus StorageEngine::updateInternal(
             }
             if (!keyChanged) return DBStatus::OK;
             const auto typedKey = comparison.typed() ? comparison.prepare(newValues) : StoredUniqueKeyComparison::Key{};
+            const auto indexSpec = comparison.singleIndexSpec();
             const auto keyHeads = comparison.heads(typedKey);
             const bool probeTyped = std::any_of(keyHeads.begin(), keyHeads.end(), [](const auto& head) { return !!head; });
 
@@ -42911,12 +42996,21 @@ DBStatus StorageEngine::updateInternal(
                 noteScanSiread(dbname, tablename);
                 auto* heap = getPageAllocator(dbname, tablename);
                 if (!heap || heap != pa) return false;
+                const auto fenceAt = [&]() -> std::optional<uint64_t> {
+                    if (!holdsUpdateTableLock || this != &::g_engine || dataDirectory().empty() ||
+                        !context.inTransaction || context.txnDB != dbname ||
+                        !context.databaseSharedLock || !context.databaseSharedLock->owns_lock() ||
+                        tbl.isUnlogged || isSessionTemporaryRelation(tablename) || !scanView->commitLog) return {};
+                    const auto fence = currentIndexSnapshotFence(context, dbname, false, transactionRegistry());
+                    if (!fence || scanView->lowLimitId != *fence + 1) return {};
+                    return fence;
+                };
                 if (probeTyped && probeRecordArrayUniqueIndex(*this, *heap, dbname, tbl, *scanView, columns,
-                        rowValues, secondaryIndexMetadata, compositeIndexMetadata,
+                        rowValues, secondaryIndexMetadata, compositeIndexMetadata, indexSpec,
                         [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
                             noteScanSiread(dbname, tablename, encodeRid(page, slot));
                             return visit(page, slot, data, length);
-                        })) return true;
+                        }, fenceAt)) return true;
                 return scanVisibleUniqueHeap(lockManager_, *heap, dbname, tablename, tbl, *scanView,
                     [&](int64_t rid) { noteScanSiread(dbname, tablename, rid); }, visit);
             };

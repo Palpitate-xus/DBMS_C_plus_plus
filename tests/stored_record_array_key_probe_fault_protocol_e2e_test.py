@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prove an actual index hit and the safe fallbacks on private test data."""
 from pathlib import Path
+import hashlib
 import struct
 import subprocess
 import time
@@ -54,30 +55,56 @@ def main():
         one, both = [['2']], [['1'], ['2']]
         stop()
         [table] = home.rglob('probe_items.dt')
+        [index] = home.rglob('probe_items_parts.idx')
+        index_format = struct.unpack_from('=H', index.read_bytes(), 10)[0]
+        typed = index_format == 0xc557
+        if typed:
+            offline = subprocess.run([runner.DBMS_MAIN, '-D', home, '--verify-data-checksums'],
+                                     text=True, capture_output=True, timeout=25)
+            assert offline.returncode == 0 and 'B+ tree index scan completed' in offline.stdout, offline
         original = table.read_bytes()
         # Valid heap page, deliberately invalid record syntax in a row that
         # precedes the true hit in a full scan.
         table.write_bytes(replace_page_bytes(original, b'(9.0,probe_bad_tail)', b'[9.0,probe_bad_tail)'))
         start()
         sql(hit, state='23505')
-        sql(different_spelling, state='XX001')
+        sql(different_spelling, state='23505' if typed else 'XX001')
+        if typed:
+            # A fresh key has no position in either bucket. A current,
+            # quiescent probe must not scan an unrelated damaged record.
+            sql("""INSERT INTO probe_items VALUES (3,'{"(7.0,new)"}')""", 'INSERT 0 1')
+            sql('SELECT k FROM probe_items WHERE k=3', 'SELECT 1', rows=[['3']])
+            sql('DELETE FROM probe_items WHERE k=3', 'DELETE 1')
         sql('SELECT k FROM probe_items WHERE k=2', 'SELECT 1', rows=one)
         stop()
         table.write_bytes(original)
 
         # Point a valid leaf entry at the wrong live tuple. Rechecking its
         # full value rejects the pointer without treating it as absence.
-        [index] = home.rglob('probe_items_parts.idx')
         pages = bytearray(index.read_bytes())
         root, _, _, fmt = struct.unpack_from('=IIHH', pages)
-        assert fmt == 0xc552 and root > 0
+        assert fmt == index_format and fmt in (0xc552, 0xc557) and root > 0
         offset = root * 4096
         page = bytearray(pages[offset:offset + 4096])
         assert page[0] == 1 and struct.unpack_from('=H', page, 1)[0] == 2
-        assert b'1.0' in page[3:23] and b'9.0' in page[23:43], page[:43]
-        left, right = struct.unpack_from('=qq', page, 43)
-        assert left != right
-        struct.pack_into('=q', page, 43, right)
+        keys = [bytes(page[3:23]), bytes(page[23:43])]
+        if typed:
+            assert pages[12:16] == struct.pack('=HBB', 2, 2, 4)
+
+            def fingerprint(n, label):
+                stream = struct.pack('<III', 1, 1, 1) + b'\1'
+                for token in (n, label):
+                    stream += b'\1' + struct.pack('<I', len(token)) + token
+                return b'\1' + hashlib.sha256(stream).digest()[:19]
+
+            slot = keys.index(fingerprint(b'1', b'hit'))
+            assert keys[1-slot] == fingerprint(b'9', b'probe_bad_tail')
+        else:
+            assert b'1.0' in keys[0] and b'9.0' in keys[1], keys
+            slot = 0
+        locations = struct.unpack_from('=qq', page, 43)
+        assert locations[0] != locations[1]
+        struct.pack_into('=q', page, 43 + slot * 8, locations[1-slot])
         struct.pack_into('=I', page, 4092, btree_page_checksum(page, root))
         pages[offset:offset + 4096] = page
         index.write_bytes(pages)

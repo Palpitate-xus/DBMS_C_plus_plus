@@ -1,4 +1,5 @@
 #include "BPTree.h"
+#include "common/RecordArrayIndexKey.h"
 
 #include <algorithm>
 #include <charconv>
@@ -100,6 +101,9 @@ std::string BPTree::normalizeKeyForComparison(const std::string& key) {
 }
 
 std::optional<std::string> BPTree::keyForStorage(const std::string& key) const {
+    if (header_.reserved == bptree_format::kRecordArrayCandidateFormat)
+        return record_array_index_key::encode(recordArrayFields_, key)
+            .value_or(record_array_index_key::undecodable());
     if (header_.reserved == bptree_format::kCompositePrimaryFingerprintFormat ||
         header_.reserved == bptree_format::kCompositePrimaryRangeFormat) {
         if (key.size() != BP_KEY_LEN) return std::nullopt;
@@ -246,6 +250,24 @@ bool BPTree::openWithCompositePrimaryRanges() {
     return openInternal(true, bptree_format::kCompositePrimaryRangeFormat);
 }
 
+bool BPTree::enableRecordArrayCandidates(const std::vector<uint8_t>& fields) {
+    std::unique_lock<std::shared_mutex> lock(treeMutex_);
+    if (!bp_ || !bp_->isOpen() || header_.rootPage || header_.nextFreePage != 1 ||
+        header_.reserved != bptree_format::kPageBoundChecksumFormat ||
+        !record_array_index_key::valid(fields)) return false;
+    recordArrayFields_ = fields;
+    header_.reserved = bptree_format::kRecordArrayCandidateFormat;
+    if (writeHeader()) return true;
+    header_.reserved = bptree_format::kPageBoundChecksumFormat;
+    recordArrayFields_.clear();
+    return false;
+}
+
+bool BPTree::usesRecordArrayCandidates() const {
+    std::shared_lock<std::shared_mutex> lock(treeMutex_);
+    return bp_ && bp_->isOpen() && header_.reserved == bptree_format::kRecordArrayCandidateFormat;
+}
+
 bool BPTree::openExisting() {
     return openInternal(false);
 }
@@ -303,6 +325,7 @@ bool BPTree::openInternal(bool createIfMissing, uint16_t creationFormat) {
             return false;
         }
     } else {
+        recordArrayFields_.clear();
         header_.rootPage = 0;
         header_.nextFreePage = 1;
         header_.order = static_cast<uint16_t>(std::min(size_t(100), kMaxNodeOrder));
@@ -350,6 +373,11 @@ bool BPTree::writeHeader() {
     char* buf = bp_->fetchPage(0);
     if (!buf) return false;
     std::memcpy(buf, &header_, sizeof(FileHeader));
+    if (header_.reserved == bptree_format::kRecordArrayCandidateFormat) {
+        const auto count = static_cast<uint16_t>(recordArrayFields_.size());
+        std::memcpy(buf + sizeof(FileHeader), &count, sizeof(count));
+        std::memcpy(buf + sizeof(FileHeader) + sizeof(count), recordArrayFields_.data(), count);
+    }
     if (bptree_format::usesPageBoundChecksum(header_.reserved)) {
         writeIndexPageChecksum(buf, 0);
     }
@@ -367,6 +395,7 @@ bool BPTree::readHeader() {
     char* buf = bp_->fetchPage(0);
     if (!buf) return false;
     std::memcpy(&header_, buf, sizeof(FileHeader));
+    recordArrayFields_.clear();
     bool headerChecksumValid = false;
     if (bptree_format::usesPageBoundChecksum(header_.reserved)) {
         headerChecksumValid = verifyIndexPageChecksum(buf, 0, true);
@@ -377,6 +406,17 @@ bool BPTree::readHeader() {
         std::memcpy(&legacyTrailer, buf + kPageChecksumOffset,
                     sizeof(legacyTrailer));
         headerChecksumValid = legacyTrailer == 0;
+    }
+    if (headerChecksumValid && header_.reserved == bptree_format::kRecordArrayCandidateFormat) {
+        uint16_t count = 0;
+        std::memcpy(&count, buf + sizeof(FileHeader), sizeof(count));
+        static_assert(sizeof(FileHeader) + sizeof(count) + record_array_index_key::maxFields <
+                      bptree_format::kChecksumOffset);
+        if (count && count <= record_array_index_key::maxFields) {
+            const auto* fields = reinterpret_cast<const uint8_t*>(buf + sizeof(FileHeader) + sizeof(count));
+            recordArrayFields_.assign(fields, fields + count);
+        }
+        headerChecksumValid = record_array_index_key::valid(recordArrayFields_);
     }
     bp_->unpinPage(0);
     if (!headerChecksumValid || header_.order < 2 ||
@@ -580,6 +620,7 @@ BPTree::SearchResult BPTree::searchChecked(
         const std::string& key, int64_t& value) const {
     std::shared_lock<std::shared_mutex> treeLock(treeMutex_);
     if (!bp_ || !bp_->isOpen()) return SearchResult::Error;
+    if (header_.reserved == bptree_format::kRecordArrayCandidateFormat) return SearchResult::Error;
     const auto storedKey = keyForStorage(key);
     // A fractional or out-of-range equality probe cannot match an integer.
     if (!storedKey) return SearchResult::NotFound;
@@ -924,12 +965,15 @@ bool BPTree::rangeScanChecked(const std::string& startKey,
     values.clear();
     std::vector<int64_t> result;
     if (!bp_ || !bp_->isOpen()) return false;
+    const bool unboundedUpper = endKey.size() == BP_KEY_LEN &&
+        std::all_of(endKey.begin(), endKey.end(), [](char byte) { return byte == '\xFF'; });
+    // File verification and recovery may enumerate every position. This
+    // physical walk still must not implement a logical ordered range.
+    if (header_.reserved == bptree_format::kRecordArrayCandidateFormat &&
+        (!startKey.empty() || !unboundedUpper)) return false;
     auto lower = startKey.empty()
         ? std::optional(std::string(BP_KEY_LEN, '\0')) : keyForStorage(startKey);
-    auto upper = endKey.size() == BP_KEY_LEN &&
-                 std::all_of(endKey.begin(), endKey.end(),
-                             [](char byte) { return byte == '\xFF'; })
-        ? std::optional(endKey) : keyForStorage(endKey);
+    auto upper = unboundedUpper ? std::optional(endKey) : keyForStorage(endKey);
     if (!lower || !upper) return false;
     if (header_.rootPage == 0) return true;
     std::unordered_set<uint32_t> visited;
@@ -975,6 +1019,31 @@ bool BPTree::allValuesChecked(std::vector<int64_t>& values) const {
 static bool ordinaryBtreeKeyFormat(uint16_t format) {
     return !format || format == bptree_format::kContentChecksumFormat ||
         format == bptree_format::kPageBoundChecksumFormat;
+}
+
+BPTree::LeafEntriesResult BPTree::readRecordArrayCandidates(const std::string& key,
+        const std::vector<uint8_t>& expectedFields, size_t maxRows, size_t maxNodes,
+        std::vector<LeafEntry>& entries) const {
+    std::shared_lock<std::shared_mutex> treeLock(treeMutex_);
+    entries.clear();
+    if (!bp_ || !bp_->isOpen() || header_.reserved != bptree_format::kRecordArrayCandidateFormat ||
+        expectedFields != recordArrayFields_) return LeafEntriesResult::Error;
+    const auto encoded = record_array_index_key::encode(recordArrayFields_, key);
+    if (!encoded) return LeafEntriesResult::Error; // may compare equal to an encoded value
+    size_t pages = 0;
+    std::vector<int64_t> unused;
+    std::vector<LeafEntry> exact;
+    auto found = readFixedRangeLocked(*encoded, *encoded, maxRows, maxNodes, unused, nullptr,
+        CompositeRangeRead::Entire, &pages, &exact);
+    if (found != LeafEntriesResult::Complete) return found;
+    const auto unknown = record_array_index_key::undecodable();
+    std::vector<LeafEntry> fallback;
+    found = readFixedRangeLocked(unknown, unknown, maxRows - exact.size(), maxNodes - pages, unused,
+        nullptr, CompositeRangeRead::Entire, nullptr, &fallback);
+    if (found != LeafEntriesResult::Complete) return found;
+    exact.insert(exact.end(), fallback.begin(), fallback.end());
+    entries = std::move(exact);
+    return LeafEntriesResult::Complete;
 }
 
 BPTree::LeafEntriesResult BPTree::readOrderedKeyRange(

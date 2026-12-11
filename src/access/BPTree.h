@@ -38,6 +38,9 @@ public:
     bool openWithCompletePrimaryPrefixes();
     bool openWithCompositePrimaryFingerprints();
     bool openWithCompositePrimaryRanges();
+    // Switch a new, empty tree before it has acquired any leaf entries.
+    bool enableRecordArrayCandidates(const std::vector<uint8_t>& fields);
+    bool usesRecordArrayCandidates() const;
     // Open an existing index without allowing the buffer pool to create it.
     bool openExisting();
     bool usesSignedIntegerKeys() const;
@@ -83,6 +86,9 @@ public:
         int64_t value;
     };
     enum class LeafEntriesResult { Complete, LimitExceeded, Error };
+    LeafEntriesResult readRecordArrayCandidates(const std::string& key,
+        const std::vector<uint8_t>& expectedFields, size_t maxRows, size_t maxNodes,
+        std::vector<LeafEntry>& entries) const;
     enum class CompositeRangeRead { Entire, FirstAscending, FirstDescending };
 
     // Checked seek on the ordinary fixed-width key format. Copy the whole
@@ -205,6 +211,7 @@ private:
 
     using FileHeader = bptree_format::FileHeader;
     FileHeader header_;
+    std::vector<uint8_t> recordArrayFields_;
 
     struct Node {
         uint8_t isLeaf = 0;
