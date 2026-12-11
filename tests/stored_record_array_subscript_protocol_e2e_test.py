@@ -77,6 +77,8 @@ def main():
             f'ARRAY[ROW(96,\'other\')::{other}]),(2,NULL,NULL),(3,\'{{}}\',\'{{}}\')', 'INSERT 0 3')
         sql(f'''INSERT INTO {row_table}(k,parts) VALUES
              (4,'[-1:0][3:4]={{{{"(21,top-left)",NULL}},{{"(31,bottom-left)","(32,bottom-right)"}}}}')''', 'INSERT 0 1')
+        six_axes = '[-1:-1][0:0][3:3][9:9][-7:-7][2:3]={{{{{{"(2,left)","(3,right)"}}}}}}'
+        sql(f"INSERT INTO {row_table}(k,parts) VALUES (5,'{six_axes}')", 'INSERT 0 1')
         sql(f"INSERT INTO arr_wrapped_v48 VALUES (1,ROW(ARRAY[{item_sql}])::arr_wrapper_v48)", 'INSERT 0 1')
 
         if upgrade:
@@ -99,6 +101,9 @@ def main():
                 'SELECT 1', [[None, '(,)', None, None, None]], [item_oid, item_oid, 23, 23, 23])
             sql(f'SELECT (parts[-1][3]).kept,(parts[0][4]).i,(parts[-1][4]).i,parts[0] FROM {row_table} WHERE k=4',
                 'SELECT 1', [['top-left', '32', None, None]], [25, 23, 23, item_oid])
+            sql(f'SELECT (parts[-1][0][3][9][-7][3]).kept,(parts[-1][0][3][9][-7][4]).kept,'
+                f'parts[-1][0][3][9][-7] FROM {row_table} WHERE k=5', 'SELECT 1', [['right', None, None]],
+                [25, 25, item_oid])
             sql(f'SELECT (q.parts[1]).kept FROM (SELECT parts FROM {row_table} WHERE k=1) q', 'SELECT 1', [[note]], [25])
             sql(f'SELECT ((parts[1:2])[1]).kept FROM {row_table} WHERE k=1', 'SELECT 1', [[note]], [25])
             sql('SELECT (((p).parts)[1]).kept FROM arr_wrapped_v48', 'SELECT 1', [[note]], [25])

@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Select one textual array item without materializing siblings",
+      "gap_ids": ["TYPE-16"],
+      "status": "partial",
+      "evidence": ["src/common/SqlArrayText.h", "src/expression/ExprEvaluator.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/sql_array_subscript_test.cpp", "tests/explicit_array_bounds_protocol_e2e_test.py", "tests/stored_record_array_subscript_protocol_e2e_test.py"],
+      "verification": [
+        "A frozen parser differential preserves full text, dimensions, scalar selection ordinals, NULLs and error states across 36,000 cases. Separate tests reject escaped zero bytes and malformed trailing input. PostgreSQL 18.6 comparison checks complete six-dimensional subscripts and binary field output.",
+        "Storage representation and typed array access remain unchanged. The parser allocation reduction and end-to-end SQL comparisons are recorded separately. This does not complete the array feature family."
+      ]
+    },
+    {
       "issue": "2026-12-11 Stage the writer catalog before indexed array column rewrites",
       "gap_ids": ["CAT-02", "CAT-07", "TYPE-16", "TXN-05", "PROTO-04"],
       "status": "partial",

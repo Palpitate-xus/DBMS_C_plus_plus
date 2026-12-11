@@ -3944,6 +3944,8 @@ SELECT (items[1]).note FROM order_packages WHERE id = 1;
 
 查询返回「玻璃杯」。这里的清单从 `1` 开始编号。若没有这一项，或这项的备注本来就为空，则返回 `NULL`。这不包括改动清单里各项的定义。[测试范围](test-report.md#stored-record-array-subscript-20261211)
 
+只查一项时，数据库仍会检查整张清单的结构，但不再为其他项构造临时值。[测试结果](test-report.md#array-item-scan-20261211) · [查询耗时](performance-report-2026-10-30.md#array-item-scan-cost-20261211)
+
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段
 

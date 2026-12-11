@@ -4364,26 +4364,11 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
             auto result=values->at(selected);
             result.collation=array.collation;return result;
         }
-        const auto literal=sql_array_text::parse(array.value);
-        if(subscripts.size()!=literal.dimensions.size())return ExprValue(element,"",true);
-        const auto* fields = &literal.elements;
-        sql_array_text::Literal nested;
-        std::string current;
-        size_t flatIndex=0;
-        for(size_t dimension=0;dimension<subscripts.size();++dimension) {
-            const auto& metadata=literal.dimensions[dimension];
-            const int64_t offset=int64_t(subscripts[dimension])-metadata.lower;
-            if(offset<0 || offset>=metadata.length)return ExprValue(element,"",true);
-            flatIndex=flatIndex*metadata.length+static_cast<size_t>(offset);
-            current=fields->at(static_cast<size_t>(offset));
-            if (dimension + 1 < subscripts.size()) {
-                nested = sql_array_text::parse(current);
-                fields = &nested.elements;
-            }
-        }
-        const bool isNull=current=="NULL";
-        ExprValue result(element,isNull?std::string{}:arrayElemUnquote(current),isNull);
-        if(flatIndex<array.elementOids.size())result.objectOid=array.elementOids[flatIndex];
+        auto selected=sql_array_text::subscript(array.value,subscripts);
+        if(!selected)return ExprValue(element,"",true);
+        const bool isNull=!selected->value;
+        ExprValue result(element,isNull?std::string{}:std::move(*selected->value),isNull);
+        if(selected->offset<array.elementOids.size())result.objectOid=array.elementOids[selected->offset];
         if (declaration) stored_record_detail::load(result, declaration);
         return result;
     }

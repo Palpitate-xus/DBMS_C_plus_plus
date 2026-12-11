@@ -2,9 +2,12 @@
 
 #include "common/DbError.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dbms::sql_array_text {
@@ -20,13 +23,20 @@ struct Literal {
     std::vector<std::string> elements;
     std::vector<Dimension> dimensions;
 };
+struct SelectedElement {
+    size_t offset; // row-major index, including NULL positions
+    std::optional<std::string> value; // decoded text, absent for SQL NULL
+};
 inline bool space(unsigned char ch) {
     return ch==' ' || ch=='\t' || ch=='\n' || ch=='\r' || ch=='\f' || ch=='\v';
 }
+inline bool nullWord(std::string_view value) {
+    return value.size() == 4 && (value[0] == 'n' || value[0] == 'N') &&
+        (value[1] == 'u' || value[1] == 'U') && (value[2] == 'l' || value[2] == 'L') &&
+        (value[3] == 'l' || value[3] == 'L');
+}
 inline std::string quote(const std::string& value) {
-    std::string lower=value;
-    for(char& ch:lower)if(ch>='A' && ch<='Z')ch=static_cast<char>(ch-'A'+'a');
-    bool quoted=value.empty() || lower=="null";
+    bool quoted=value.empty() || nullWord(value);
     for(unsigned char ch:value)quoted=quoted || space(ch) || ch==',' || ch=='{' || ch=='}' || ch=='"' || ch=='\\';
     if(!quoted)return value;
     std::string output="\"";
@@ -49,6 +59,41 @@ inline std::string render(const Literal& literal) {
 }
 
 class Parser {
+    static constexpr size_t maxDimensions = 6;
+    struct Shape {
+        std::array<Dimension, maxDimensions> dimensions{};
+        size_t rank = 0;
+        bool operator==(const Shape& other) const {
+            return rank == other.rank && std::equal(dimensions.begin(), dimensions.begin() + rank,
+                                                    other.dimensions.begin());
+        }
+    };
+    struct Scalar {
+        std::string_view bytes;
+        bool quoted, escaped;
+        std::optional<std::string> decode() const {
+            if (!quoted && !escaped && nullWord(bytes)) return std::nullopt;
+            if (!escaped) return std::string(bytes);
+            std::string result;
+            result.reserve(bytes.size());
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                if (bytes[i] == '\\') ++i;
+                result += bytes[i];
+            }
+            return result;
+        }
+    };
+    struct Selection {
+        const std::vector<int32_t>& subscripts;
+        const Shape& declared;
+        std::optional<Scalar> selected;
+        size_t flatIndex = 0, selectedIndex = 0;
+        bool includes(size_t depth, size_t position) const {
+            if (depth >= subscripts.size()) return false;
+            const int32_t lower = depth < declared.rank ? declared.dimensions[depth].lower : 1;
+            return int64_t(subscripts[depth]) - lower == static_cast<int64_t>(position);
+        }
+    };
     const std::string& input_;
     size_t position_=0;
     [[noreturn]] void malformed() const {throw DbError("22P02","malformed array literal: "+input_);}
@@ -66,82 +111,115 @@ class Parser {
         }
         return static_cast<int32_t>(negative?-static_cast<int64_t>(magnitude):static_cast<int64_t>(magnitude));
     }
-    std::string scalar() {
-        std::string value;
-        bool quoted=false,escaped=false;
-        if(position_<input_.size() && input_[position_]=='"') {
-            quoted=true;++position_;
+    Scalar scalar() {
+        bool escaped=false;
+        const bool quoted=input_[position_]=='"';
+        size_t first=position_,last=position_;
+        if(quoted) {
+            first=++position_;
             bool closed=false;
             while(position_<input_.size()) {
-                char ch=input_[position_++];
-                if(ch=='"'){closed=true;break;}
-                if(ch=='\\'){if(position_==input_.size())malformed();ch=input_[position_++];}
-                if(ch=='\0')malformed();value+=ch;
+                const char ch=input_[position_++];
+                if(ch=='"'){last=position_-1;closed=true;break;}
+                if(ch=='\\') {
+                    if(position_==input_.size() || input_[position_++]=='\0')malformed();
+                    escaped=true;
+                } else if(ch=='\0')malformed();
             }
             if(!closed)malformed();
             whitespace();
         } else {
-            std::vector<bool> escapedBytes;
             while(position_<input_.size() && input_[position_]!=',' && input_[position_]!='}') {
-                char ch=input_[position_++];bool protectedByte=false;
+                const size_t start=position_;
+                const char ch=input_[position_++];
                 if(ch=='{' || ch=='"' || ch=='\0')malformed();
-                if(ch=='\\'){if(position_==input_.size())malformed();ch=input_[position_++];protectedByte=true;escaped=true;}
-                value+=ch;escapedBytes.push_back(protectedByte);
+                if(ch=='\\') {
+                    if(position_==input_.size() || input_[position_++]=='\0')malformed();
+                    escaped=true;
+                }
+                if(!space(ch)) {
+                    if(first==last)first=start;
+                    last=position_;
+                }
             }
-            size_t first=0,last=value.size();
-            while(first<last && space(static_cast<unsigned char>(value[first])) && !escapedBytes[first])++first;
-            while(last>first && space(static_cast<unsigned char>(value[last-1])) && !escapedBytes[last-1])--last;
-            value=value.substr(first,last-first);
-            if(value.empty())malformed();
+            if(first==last)malformed();
         }
         if(position_==input_.size() || (input_[position_]!=',' && input_[position_]!='}'))malformed();
-        std::string lower=value;
-        for(char& ch:lower)if(ch>='A' && ch<='Z')ch=static_cast<char>(ch-'A'+'a');
-        if(!quoted && !escaped && lower=="null")return "NULL";
-        return quote(value);
+        return {std::string_view(input_).substr(first,last-first),quoted,escaped};
     }
-    Literal body(size_t depth) {
-        if(depth>=6)throw DbError("54000","number of array dimensions exceeds the maximum allowed (6)");
+
+    // Both consumers follow the same grammar. In selection mode the scan
+    // checks the entire shape and syntax but keeps only the matching span.
+    template<bool renderAll>
+    Shape body(size_t depth, Literal* output, Selection* selection, bool matched) {
+        if(depth>=maxDimensions)throw DbError("54000","number of array dimensions exceeds the maximum allowed (6)");
         whitespace();
         if(position_==input_.size() || input_[position_]!='{')malformed();
         ++position_;whitespace();
-        Literal output;
-        std::vector<Dimension> children;
-        bool first=true,nested=false;
-        if(position_<input_.size() && input_[position_]=='}'){++position_;output.body="{}";output.dimensions.push_back({1,0});return output;}
+        Shape children;
+        size_t count=0;
+        bool nested=false;
+        if(position_<input_.size() && input_[position_]=='}') {
+            ++position_;
+            if constexpr(renderAll)output->body="{}";
+            Shape empty;
+            empty.rank=1;
+            return empty;
+        }
         while(true) {
             whitespace();
             if(position_==input_.size())malformed();
             const bool childArray=input_[position_]=='{';
-            if(!first && nested!=childArray)malformed();
+            if(count && nested!=childArray)malformed();
+            bool matchesElement=false;
+            if constexpr(!renderAll)matchesElement=matched && selection->includes(depth,count);
             if(childArray) {
-                auto child=body(depth+1);
-                if(!first && children!=child.dimensions)malformed();
-                children=child.dimensions;output.elements.push_back(child.body);
-            } else output.elements.push_back(scalar());
-            first=false;nested=childArray;whitespace();
+                Shape childShape;
+                if constexpr(renderAll) {
+                    Literal child;
+                    childShape=body<true>(depth+1,&child,nullptr,false);
+                    output->elements.push_back(std::move(child.body));
+                } else childShape=body<false>(depth+1,nullptr,selection,matchesElement);
+                if(!count)children=childShape;
+                else if(!(children==childShape))malformed();
+            } else {
+                const auto field=scalar();
+                if constexpr(renderAll) {
+                    const auto value=field.decode();
+                    output->elements.push_back(value?quote(*value):"NULL");
+                } else {
+                    if(matchesElement && depth+1==selection->subscripts.size()) {
+                        selection->selected=field;
+                        selection->selectedIndex=selection->flatIndex;
+                    }
+                    ++selection->flatIndex;
+                }
+            }
+            ++count;nested=childArray;whitespace();
             if(position_==input_.size())malformed();
             if(input_[position_]=='}'){++position_;break;}
             if(input_[position_]!=',')malformed();
             ++position_;whitespace();
             if(position_==input_.size() || input_[position_]=='}')malformed();
         }
-        if(output.elements.size()>static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+        if(count>static_cast<size_t>(std::numeric_limits<int32_t>::max()))
             throw DbError("54000","array size exceeds the maximum allowed");
-        output.dimensions.push_back({1,static_cast<int32_t>(output.elements.size())});
-        output.dimensions.insert(output.dimensions.end(),children.begin(),children.end());
-        output.body="{";
-        for(size_t i=0;i<output.elements.size();++i){if(i)output.body+=',';output.body+=output.elements[i];}
-        output.body+='}';
-        return output;
+        if constexpr(renderAll) {
+            output->body="{";
+            for(size_t i=0;i<count;++i){if(i)output->body+=',';output->body+=output->elements[i];}
+            output->body+='}';
+        }
+        Shape shape;
+        shape.rank=children.rank+1;
+        shape.dimensions[0]={1,static_cast<int32_t>(count)};
+        std::copy_n(children.dimensions.begin(),children.rank,shape.dimensions.begin()+1);
+        return shape;
     }
-public:
-    explicit Parser(const std::string& input):input_(input){}
-    Literal parse() {
+    Shape declaredShape() {
         whitespace();
-        std::vector<Dimension> declared;
+        Shape declared;
         while(position_<input_.size() && input_[position_]=='[') {
-            if(declared.size()>=6)throw DbError("54000","number of array dimensions exceeds the maximum allowed (6)");
+            if(declared.rank>=maxDimensions)throw DbError("54000","number of array dimensions exceeds the maximum allowed (6)");
             ++position_;int32_t lower=1,upper=bound();
             if(position_<input_.size() && input_[position_]==':'){lower=upper;++position_;upper=bound();}
             if(position_==input_.size() || input_[position_++]!=']')malformed();
@@ -149,23 +227,48 @@ public:
             const int64_t extent=int64_t(upper)-lower+1;
             if(upper==std::numeric_limits<int32_t>::max() || extent>std::numeric_limits<int32_t>::max())
                 throw DbError("54000","array bound or size exceeds the maximum allowed");
-            declared.push_back({lower,static_cast<int32_t>(extent)});whitespace();
+            declared.dimensions[declared.rank++]={lower,static_cast<int32_t>(extent)};whitespace();
         }
-        if(!declared.empty()){if(position_==input_.size() || input_[position_++]!='=')malformed();whitespace();}
-        auto output=body(0);whitespace();
+        if(declared.rank){if(position_==input_.size() || input_[position_++]!='=')malformed();whitespace();}
+        return declared;
+    }
+    Shape finish(const Shape& declared, const Shape& actual) {
+        whitespace();
         if(position_!=input_.size())malformed();
-        if(!declared.empty()) {
-            if(declared.size()!=output.dimensions.size())malformed();
-            for(size_t i=0;i<declared.size();++i)if(declared[i].length!=output.dimensions[i].length)malformed();
-            output.dimensions=std::move(declared);
+        if(declared.rank) {
+            if(declared.rank!=actual.rank)malformed();
+            for(size_t i=0;i<declared.rank;++i)
+                if(declared.dimensions[i].length!=actual.dimensions[i].length)malformed();
+            return declared;
         }
-        if(std::any_of(output.dimensions.begin(),output.dimensions.end(),[](const auto& dimension){return dimension.length==0;})) {
-            output.body="{}";output.elements.clear();output.dimensions.clear();
+        for(size_t i=0;i<actual.rank;++i)if(actual.dimensions[i].length==0)return {};
+        return actual;
+    }
+public:
+    explicit Parser(const std::string& input):input_(input){}
+    Literal parse() {
+        const auto declared=declaredShape();
+        Literal output;
+        const auto shape=finish(declared,body<true>(0,&output,nullptr,false));
+        if(!shape.rank) {
+            output.body="{}";output.elements.clear();
+        } else {
+            output.dimensions.assign(shape.dimensions.begin(),shape.dimensions.begin()+shape.rank);
         }
         return output;
     }
+    std::optional<SelectedElement> subscript(const std::vector<int32_t>& subscripts) {
+        const auto declared=declaredShape();
+        Selection selection{subscripts,declared,std::nullopt};
+        const auto shape=finish(declared,body<false>(0,nullptr,&selection,true));
+        if(!shape.rank || shape.rank!=subscripts.size() || !selection.selected)return std::nullopt;
+        return SelectedElement{selection.selectedIndex,selection.selected->decode()};
+    }
 };
 inline Literal parse(const std::string& input){return Parser(input).parse();}
+inline std::optional<SelectedElement> subscript(const std::string& input,const std::vector<int32_t>& subscripts) {
+    return Parser(input).subscript(subscripts);
+}
 inline std::string compose(const std::vector<std::string>& elements,const std::vector<Dimension>& dimensions) {
     if(elements.empty())return "{}";
     std::string body="{";
