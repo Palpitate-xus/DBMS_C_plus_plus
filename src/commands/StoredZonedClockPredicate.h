@@ -29,6 +29,7 @@ struct StoredBtreeRange {
     int64_t lower = INT64_MIN;
     int64_t upper = INT64_MAX;
     Key key = Key::ZonedClock;
+    bool needsPredicateRecheck = false;
 
     static StoredBtreeRange fullDomain(std::string column, Key key);
     bool matches(const std::string& value) const;

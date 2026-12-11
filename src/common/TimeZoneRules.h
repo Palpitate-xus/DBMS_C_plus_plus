@@ -6,6 +6,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #ifdef HAS_ICU
 #include <unicode/basictz.h>
@@ -145,6 +147,57 @@ inline std::optional<int> ianaCalendarOffsetSeconds(
     (void)timestampSeconds;
     (void)localClock;
     return std::nullopt;
+#endif
+}
+
+inline bool fixedCalendarZone(const std::string& zone) {
+    return zone.empty() || zone == "UTC" || zone == "GMT" ||
+        zone.front() == '<' || zone.front() == '+' || zone.front() == '-';
+}
+
+inline int localCalendarOffsetSeconds(const std::string& zone, int32_t fallback, int64_t seconds) {
+    if (fixedCalendarZone(zone)) return fallback;
+    return ianaCalendarOffsetSeconds(zone, seconds, true).value_or(fallback);
+}
+
+// Bound all local keys that can compare equal to one absolute instant.
+// Around a forward jump the mapping is not monotone: one instant can
+// correspond to both a skipped wall clock and an actual wall clock.
+inline std::optional<std::pair<int, int>> calendarComparisonOffsets(
+        const std::string& zone, int32_t fallback, int64_t utcSeconds) {
+    if (fixedCalendarZone(zone)) return std::make_pair(fallback, fallback);
+#ifdef HAS_ICU
+    const auto* rules = dynamic_cast<const icu::BasicTimeZone*>(timezone_rule_detail::cached(zone));
+    if (!rules) return {};
+    UErrorCode status = U_ZERO_ERROR;
+    int32_t count = rules->countTransitionRules(status);
+    if (U_FAILURE(status) || count < 0) return {};
+    std::vector<const icu::TimeZoneRule*> changes(count);
+    const icu::InitialTimeZoneRule* initial = nullptr;
+    rules->getTimeZoneRules(initial, changes.data(), count, status);
+    if (U_FAILURE(status) || !initial) return {};
+    int minimum = fallback, maximum = fallback;
+    const auto includeOffset = [&](const icu::TimeZoneRule& rule) {
+        const int offset = (int64_t{rule.getRawOffset()} + rule.getDSTSavings()) / 1000;
+        minimum = std::min(minimum, offset);
+        maximum = std::max(maximum, offset);
+    };
+    includeOffset(*initial);
+    for (int32_t i = 0; i < count; ++i) includeOffset(*changes[i]);
+    if (minimum == maximum) return std::make_pair(minimum, maximum);
+    const auto instant = timezone_rule_detail::milliseconds(utcSeconds);
+    // A candidate uses an offset between minimum and maximum. Every possible
+    // interpretation of such a candidate lies within this window in UTC.
+    const auto margin = (maximum - minimum + 1LL) * 1000.0;
+    icu::TimeZoneTransition change;
+    if (!rules->getNextTransition(instant - margin, true, change) || change.getTime() > instant + margin) {
+        if (const auto offset = ianaCalendarOffsetSeconds(zone, utcSeconds, false))
+            return std::make_pair(*offset, *offset);
+    }
+    return std::make_pair(minimum, maximum);
+#else
+    (void)utcSeconds;
+    return {};
 #endif
 }
 

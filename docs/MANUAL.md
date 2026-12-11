@@ -2997,6 +2997,21 @@ SELECT timestamp '2000-01-01 00:00:00'
 
 该查询在纽约时区返回 `true`，将连接时区改为 UTC 后返回 `false`。如果一条业务规则永远按某地的时间执行，可用 `AT TIME ZONE 'America/New_York'` 明确指定时区。[测试结果](test-report.md#mixed-timestamp-comparison-20261211)
 
+<a id="mixed-timestamp-index"></a>
+
+### 用索引查找当地时间对应的记录
+
+直接比较一个时间列和固定时间时，可使用该列已有的普通索引。例如，`occurred_at` 是 `timestamptz` 列，下列查询会按连接时区解释指定的当地时间，并可用 `events(occurred_at)` 上的索引定位少量记录。
+
+```sql
+SET TIME ZONE 'America/New_York';
+
+SELECT id FROM events
+WHERE occurred_at = timestamp '2024-03-10 02:30:00';
+```
+
+如果索引列存的是当地时间，同一个实际时刻可能匹配多个当地时间。纽约开始夏令时的那天，当地的 `02:30` 和 `03:30` 都会匹配 UTC 的 `07:30`。数据库先从索引读取可能匹配的记录，再按 SQL 条件核对。[测试结果](test-report.md#mixed-timestamp-index-20261211)
+
 <a id="date-trunc-index-range"></a>
 
 ### 用时间列的索引查找一个时间段

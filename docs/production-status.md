@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 跨时区筛选可以使用普通时间索引
+
+直接用另一种时间类型的固定值筛选时，数据库可从普通 B 树读取少量候选记录。夏令时切换附近会核对候选是否符合原条件，再应用排序和条数限制。[用法](MANUAL.md#mixed-timestamp-index) · [验证](test-report.md#mixed-timestamp-index-20261211) · [耗时](performance-report-2026-10-30.md#mixed-timestamp-index-cost-20261211)
+
 ## 2026-12-11 · 比较当地时间和带时区的时间
 
 查询用当前连接的时区解释当地日期和时间，再与带时区的时刻比较。普通筛选保留 SQL 中写明的类型，受支持的连接、分组和排序也使用实际比较结果。[用法](MANUAL.md#compare-local-and-zoned-time) · [验证](test-report.md#mixed-timestamp-comparison-20261211) · [耗时](performance-report-2026-10-30.md#mixed-timestamp-comparison-cost-20261211)

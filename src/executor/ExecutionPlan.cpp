@@ -7343,6 +7343,9 @@ static bool collectBtreePagePredicates(StorageEngine& engine, const std::string&
     }
     const auto scalar = storedBtreeRange(engine, database, schema, expression, leading.sourceOrdinal, true, &query);
     if (scalar && scalar->key == range.key && scalar->column == range.column) {
+        // An index page stops as soon as it has enough qualifying rows.
+        // A temporal envelope at an offset transition needs the SQL filter.
+        if (scalar->needsPredicateRecheck) return false;
         range.lower = std::max(range.lower, scalar->lower);
         range.upper = std::min(range.upper, scalar->upper);
         excludesNulls = true;

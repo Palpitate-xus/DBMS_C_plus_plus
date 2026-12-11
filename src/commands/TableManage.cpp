@@ -4,6 +4,7 @@
 #include "catalog/PgDefaultCatalog.h"
 #include "catalog/RelationSearchPath.h"
 #include "expression/LocalExpressionSyntax.h"
+#include "expression/TimestampSessionCast.h"
 #include "expression/TimestampTruncation.h"
 #include "parser/BetweenSyntax.h"
 #include "TableManage.h"
@@ -37909,15 +37910,25 @@ static std::optional<int64_t> constantStoredOidOrder(StorageEngine& engine,
 }
 
 static std::optional<int64_t> constantStoredTemporalOrder(StorageEngine& engine, const std::string& database,
-        const Column& column, const Expr* input, const PreparedQuery* query) {
+        const Column& column, const Expr* input, const PreparedQuery* query, Oid inputOid = 0) {
     if (!input || input->preparedSubquery) return {};
-    const std::string type = column.dataType == "datetime" ? "timestamp" : column.dataType;
+    const std::string type = !inputOid ? (column.dataType == "datetime" ? "timestamp" : column.dataType) :
+        inputOid == 1082 ? "date" : inputOid == 1114 ? "timestamp" : "timestamptz";
+    const auto decode = [&](const std::string& value) {
+        using namespace temporal_storage_detail;
+        if (inputOid == 1082 && value != "infinity" && value != "-infinity") {
+            const Date date(value.c_str());
+            if (!date.year) return std::optional<int64_t>{};
+            return std::optional<int64_t>{(date.convert() - Date(2000, 1, 1).convert()) * MicrosPerDay};
+        }
+        return inputOid ? parseTimestampMicros(value) : temporalColumnMicros(column, value);
+    };
     if (const auto* parameter = dynamic_cast<const ParameterExpr*>(input)) {
         if (!query || parameter->origin != ParameterOrigin::StatementInput ||
             parameter->slot >= query->parameters.size() || parameter->declaredType != type) return {};
         const auto& value = query->parameters[parameter->slot];
         if (value.isNull || value.typeName != type) return {};
-        return temporalColumnMicros(column, value.value);
+        return decode(value.value);
     }
     const Expr* operand = input;
     std::string explicitType;
@@ -37941,10 +37952,11 @@ static std::optional<int64_t> constantStoredTemporalOrder(StorageEngine& engine,
     const auto raw = SQLParser::toLower(trim(literal->value.substr(1, literal->value.size() - 2)));
     if (raw == "now" || raw == "today" || raw == "tomorrow" || raw == "yesterday") return {};
     try {
+        if (inputOid && explicitType.empty()) return {};
         if (!explicitType.empty()) {
             const auto catalog = engine.catalogService().metadataSnapshot(database);
             const auto declared = resolveDeclaredTypeName(explicitType, &catalog, currentSession());
-            if (declared.typeOid != storedTemporalRangeType(column)) return {};
+            if (declared.typeOid != (inputOid ? inputOid : storedTemporalRangeType(column))) return {};
         }
         ExprEvaluator evaluator;
         evaluator.setCurrentDB(database);
@@ -37958,10 +37970,56 @@ static std::optional<int64_t> constantStoredTemporalOrder(StorageEngine& engine,
             return temporalColumnMicros(column, canonical);
         }
         if (ExprHelper::canonicalResultTypeName(value.typeName) != type) return {};
-        return temporalColumnMicros(column, value.value);
+        return decode(value.value);
     } catch (const DbError&) {
         return {}; // Preserve the original evaluator's error timing.
     }
+}
+
+static bool addMixedTimestampBounds(StoredBtreeRange& range, StorageEngine& engine,
+        const std::string& database, const Column& column, const BinaryOpExpr& comparison,
+        bool columnOnLeft, const PreparedQuery& query) {
+    const auto columnOid = storedTemporalRangeType(column);
+    if (columnOid != 1114 && columnOid != 1184) return false;
+    const auto* input = columnOnLeft ? comparison.right.get() : comparison.left.get();
+    const auto type = ExprHelper::inferParsedInputType(input, {}, database);
+    const Oid inputOid = isZonedTimestampType(type) ? 1184 : type == "date" ? 1082 :
+        isLocalTimestampType(type) ? 1114 : 0;
+    if (columnOid == 1184 ? (inputOid != 1082 && inputOid != 1114) : inputOid != 1184) return false;
+    if (comparison.comparison) {
+        const std::string columnType = columnOid == 1114 ? "timestamp" : "timestamptz";
+        const auto& binding = *comparison.comparison;
+        const auto expected = "builtin-comparison:" + comparison.op + "(" +
+            (columnOnLeft ? columnType + "," + type : type + "," + columnType) + ")";
+        if (!binding.strict || binding.enumTypeOid || !binding.collation.empty() || binding.collationUsesSystemLocale ||
+            binding.identity != expected) return false;
+    }
+    const auto key = constantStoredTemporalOrder(engine, database, column, input, &query, inputOid);
+    if (!key) return false;
+    auto lower = *key, upper = *key;
+    if (const auto* session = currentSession(); session && !isInfiniteTimestamp(*key)) {
+        using namespace temporal_storage_detail;
+        const auto seconds = postgresEpochSeconds() + *key / MicrosPerSecond - (*key % MicrosPerSecond < 0);
+        const auto& zone = session->timeZone;
+        const auto fallback = zone.empty() || zone == "UTC" || zone == "GMT" ? 0 :
+            session->timezoneOffsetMinutes * 60;
+        if (columnOid == 1184) {
+            lower = upper = *key - localCalendarOffsetSeconds(zone, fallback, seconds) * MicrosPerSecond;
+        } else {
+            const auto offsets = calendarComparisonOffsets(zone, fallback, seconds);
+            if (!offsets) return false;
+            lower = *key + offsets->first * MicrosPerSecond;
+            upper = *key + offsets->second * MicrosPerSecond;
+        }
+    }
+    const auto& op = comparison.op;
+    const auto operation = columnOnLeft || op == "=" ? op :
+        std::string(op.front() == '<' ? ">" : "<") + op.substr(1);
+    const bool added = op == "=" ? addStoredBtreeBound(range, column, ">=", lower) &&
+        addStoredBtreeBound(range, column, "<=", upper) :
+        addStoredBtreeBound(range, column, operation, operation.front() == '<' ? upper : lower);
+    if (added) range.needsPredicateRecheck |= lower != upper;
+    return added;
 }
 
 std::optional<int64_t> storedBtreeCursorKey(StorageEngine& engine, const std::string& database,
@@ -38056,10 +38114,12 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
                 }
             }
         }
-        if (op == "=") return false;
         const auto* left = columnOf(binary->left.get());
         const auto* column = left ? left : columnOf(binary->right.get());
         if (!column) return false;
+        if (sourceOrdinal && query && addMixedTimestampBounds(range, engine, database,
+                *column, *binary, left != nullptr, *query)) return true;
+        if (op == "=") return false;
         std::string type = ordinaryOidColumn(*column) ? "oid" : "timetz";
         if (storedTemporalRangeType(*column))
             type = column->dataType == "datetime" ? "timestamp" : column->dataType;

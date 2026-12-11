@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 普通时间索引可处理混合时间类型
+
+把时间列与另一种时间类型固定值的比较转成已有索引的范围。偏移发生变化时，索引覆盖可能匹配的当地时间，再核对原条件。`TYPE-06`、`IDX-03` 和 `OPT-04` 仍为部分实现。日期列的专用索引顺序、表达式索引、多列索引的跨类型范围和完整的日期范围仍待补齐。[验证](test-report.md#mixed-timestamp-index-20261211) · [耗时](performance-report-2026-10-30.md#mixed-timestamp-index-cost-20261211)
+
 ## 2026-12-11 · 混合时间类型比较使用连接时区
 
-已核对两种输入顺序的 `date`、`timestamp` 与 `timestamptz` 比较，覆盖普通筛选、受支持的连接和分组、保存点及重启。新的生成列不能直接使用依赖连接时区的比较。`TYPE-06`、`QRY-03`、`QRY-07`、`CONS-05` 和 `PROTO-04` 仍为部分实现。超出现有日期范围的输入及混合时间类型的专用索引查找仍需单独验证。[验证](test-report.md#mixed-timestamp-comparison-20261211) · [耗时](performance-report-2026-10-30.md#mixed-timestamp-comparison-cost-20261211)
+已核对两种输入顺序的 `date`、`timestamp` 与 `timestamptz` 比较，覆盖普通筛选、受支持的连接和分组、保存点及重启。新的生成列不能直接使用依赖连接时区的比较。`TYPE-06`、`QRY-03`、`QRY-07`、`CONS-05` 和 `PROTO-04` 仍为部分实现。超出现有日期范围的输入仍需验证。后续已补入普通时间列的索引查找。[验证](test-report.md#mixed-timestamp-comparison-20261211) · [耗时](performance-report-2026-10-30.md#mixed-timestamp-comparison-cost-20261211)
 
 ## 2026-12-11 · 时间截断条件可以导航到普通 B 树范围
 

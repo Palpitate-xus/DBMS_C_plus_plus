@@ -6192,7 +6192,8 @@ static bool usesBoundMixedTimestampComparison(const dbms::SelectStmt& select, co
         return usesTimeZone(from->joinCondition.get()) || visit(visit, from->left.get()) ||
             visit(visit, from->right.get());
     };
-    return joins(joins, select.fromClause.get());
+    return joins(joins, select.fromClause.get()) || (select.fromClause &&
+        select.fromClause->type == dbms::FromItem::Type::Table && usesTimeZone(select.whereClause.get()));
 }
 
 static bool explainNeedsTypedPlan(const dbms::SelectStmt& select) {
@@ -21791,8 +21792,22 @@ class PreparedWithDmlRuntime {
                 for (size_t i = 0; i < range.columns.size() && !storedArrayProjection; ++i)
                     storedArrayProjection = bool(dbms::detail::storedRecordArrayElementDeclaration(
                         parent, i, range.columns[i].typeMetadata));
+            bool mixedIndexRange = false;
+            if (select == readRoot_ && usesBoundMixedTimestampComparison(*select, session_.currentDB)) {
+                if (const auto bound = dbms::storedBtreeRange(g_engine, session_.currentDB, parent,
+                        select->whereClause.get(), range.ordinal, false, query_.get())) {
+                    for (size_t i = 0; i < parent.len(); ++i) {
+                        const auto& column = parent.cols[i];
+                        if (bound->column != column.dataName) continue;
+                        mixedIndexRange = dbms::completeStoredBtreeIndex(g_engine, session_.currentDB,
+                            parent, column, bound->key);
+                        break;
+                    }
+                }
+            }
             if (!emptyProjection && !(extrema && dbms::primaryKeyExtremaTargets(*select, &parent)) &&
-                !storedArrayProjection && !declaredFilter && !orderedBtreePage && !(orderedPrimaryPage && parent.hasVariableLength()) &&
+                !storedArrayProjection && !declaredFilter && !orderedBtreePage && !mixedIndexRange &&
+                !(orderedPrimaryPage && parent.hasVariableLength()) &&
                 !(storedCount && dbms::QueryPlanner::usesStoredCountSource(
                     g_engine, session_.currentDB, *select, parent, range.ordinal)))
                 return {};

@@ -2536,12 +2536,7 @@ static int64_t localComparisonTimestampToUtc(int64_t micros) {
     if (zone == "UTC" || zone == "GMT" || zone.empty()) return micros;
     using temporal_storage_detail::MicrosPerSecond;
     const auto seconds = micros / MicrosPerSecond - (micros % MicrosPerSecond < 0);
-    int offset = session->timezoneOffsetMinutes * 60;
-    if (zone.front() != '<' && zone.front() != '+' && zone.front() != '-') {
-        // Use the old offset in a spring gap and the new offset during a
-        // repeated time, even if the two offsets have the same DST flag.
-        if (const auto named = ianaCalendarOffsetSeconds(zone, seconds, true)) offset = *named;
-    }
+    const int offset = localCalendarOffsetSeconds(zone, session->timezoneOffsetMinutes * 60, seconds);
     return micros - offset * MicrosPerSecond;
 }
 

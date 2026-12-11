@@ -4,6 +4,25 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="mixed-timestamp-index-cost-20261211"></a>
+
+## 2026-12-11 · 用普通时间索引查找对应时刻
+
+PostgreSQL 把 `date`、`timestamp`、`timestamptz` 的比较运算放在同一 B 树运算符族里。SQLite 的查询优化器把同一列的上下界合并为一次索引搜索，DuckDB 可借助每组数据的最小值和最大值跳过无关的数据块。本库按连接时区把比较条件换算为已有时间索引的边界。换时区偏移的边界附近会扩大候选范围，再用原条件核对。[PostgreSQL B 树规则](https://www.postgresql.org/docs/18/btree.html) · [SQLite 范围查询](https://www.sqlite.org/optoverview.html#where_clause_analysis) · [DuckDB 索引](https://duckdb.org/docs/current/guides/performance/indexing)
+
+测试表为 `measurements(id int, t timestamp, z timestamptz, pad char(900) NOT NULL DEFAULT 'x')`，保存 1,024 行。从 `1999-12-31 19:05:17.101001` 起，第 `i` 行的 `t` 加 `53*i` 秒和 `4071*i` 微秒，`z` 再加五小时并以 UTC 写入。以 `id=(53*k)%1024` 的顺序导入，分别为两列建立普通索引，再运行 `ANALYZE`。设连接时区为纽约，两条查询分别用另一种时间类型的固定值筛选编号 365 那一行，结果按编号排序。
+
+对照版本为 `b4a4b8a2`。两版均以 GCC 13.3、C++17 和 `-O0` 编译，将客户端与服务端固定在同一 CPU，预热两轮，轮换并反转顺序测九轮。逐次核对行、列类型和结束标记。另删掉两个索引后重测相同查询。[测试结果](test-report.md#mixed-timestamp-index-20261211)
+
+| 筛选条件 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 有索引，按当地时间查 `timestamptz` 列 | 1,489.88 ms | 32.77 ms |
+| 有索引，按实际时刻查 `timestamp` 列 | 1,179.16 ms | 30.62 ms |
+| 无索引，按当地时间查 `timestamptz` 列 | 1,151.33 ms | 463.70 ms |
+| 无索引，按实际时刻查 `timestamp` 列 | 918.42 ms | 462.75 ms |
+
+两条有索引的查询都从扫描 1,024 行变为读取 1 条候选，中位耗时分别下降约 98% 和 97%。删除索引后，两版都扫描全部 1,024 行。该结果适用于本机的这两条单行匹配查询。
+
 <a id="mixed-timestamp-comparison-cost-20261211"></a>
 
 ## 2026-12-11 · 比较当地时间和带时区的时间
