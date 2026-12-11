@@ -4,6 +4,34 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="window-indexed-frames-cost-20261211"></a>
+## 2026-12-11 · 少扫窗口里的行
+
+PostgreSQL 18 按绝对位置访问指定的窗口成员，再修正排除行产生的偏移。SQLite 和 DuckDB 对排除当前行、整组及其他并列行的语义也有区分。新版用已有行号和排序组位置界定剩余区间，不为找到第 N 条再扫描区间。数值距离边界对已排好的键二分查找，普通 `count(*)` 直接数这些区间内的行。仍要求先取得真实输入行，无参数计数以外的聚合不会改写成跳过参数求值的捷径。[PostgreSQL 执行实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeWindowAgg.c#L3324-L3413) · [PostgreSQL 窗口语法](https://www.postgresql.org/docs/18/sql-select.html#SQL-WINDOW) · [SQLite 窗口](https://www.sqlite.org/windowfunctions.html#the_exclude_clause) · [DuckDB 窗口](https://duckdb.org/docs/stable/sql/functions/window_functions#exclude-clause)
+
+两个程序均以 GCC 13.3、C++17、`-O0` 构建。测试服务和客户端固定到同一个 CPU。向 `window_frame_cost(id int)` 写入 768 行，按 `id=(j*53)%768` 打乱输入，每 128 行一条插入。两端都设 `work_mem='16MB'`，预热后交替新旧顺序各计五次。从客户端发送查询计至收到就绪消息，每次核对返回的 768 行、列类型及命令标签。
+
+```sql
+SELECT id,nth_value(id,384) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING
+  AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS v FROM window_frame_cost ORDER BY id;
+SELECT id,count(*) OVER (ORDER BY id GROUPS BETWEEN 256 PRECEDING
+  AND 256 FOLLOWING EXCLUDE CURRENT ROW) AS v FROM window_frame_cost ORDER BY id;
+SELECT id,first_value(id) OVER (ORDER BY id RANGE BETWEEN 32 PRECEDING
+  AND 32 FOLLOWING) AS v FROM window_frame_cost ORDER BY id;
+SELECT id,row_number() OVER (ORDER BY id) AS v FROM window_frame_cost ORDER BY id;
+```
+
+| 查询 | 行数 | 旧版中位数 | 新版中位数 | 耗时变化 |
+| --- | ---: | ---: | ---: | ---: |
+| 取窗口里的第 N 条 | 768 | 135.31 ms | 136.24 ms | +0.69% |
+| 按组划范围并统计（排除当前行） | 768 | 760.47 ms | 134.67 ms | -82.29% |
+| 按数值距离算范围并取第一条 | 768 | 4,452.97 ms | 132.97 ms | -97.01% |
+| 只算行号的对照 | 768 | 108.58 ms | 113.14 ms | +4.20% |
+| 取窗口里的第 N 条 | 4,096 | 931.42 ms | 461.71 ms | -50.43% |
+| 只算行号的对照 | 4,096 | 387.52 ms | 419.28 ms | +8.20% |
+
+最后两行单独复测，改用 4,096 行和取第 2,048 条，其他写入方法、额度及配对计时不变。较小的取第 N 条查询没有明显提速，在较大的样本里中位数少约一半。分组计数和数值范围查询的下降幅度明显高于行号对照的波动。这些是同版构建、同机和指定数据下的对照，不是与 PostgreSQL 的耗时比较。原始计时只留在本地。[正确性与写盘验证](test-report.md#window-indexed-frames-20261211)
+
 <a id="projected-text-order-cost-20261211"></a>
 ## 2026-12-11 · 拼接文字后的排序耗时
 

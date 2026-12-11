@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 直接定位窗口范围和成员
+
+已排序的窗口可用现有分组位置定位 `GROUPS` 边界。带数值距离的 `RANGE` 对已经读入且排好的键二分查找，只构造一次边界。排除行后按最多三个连续区间定位第一条、最后一条或第 N 条。没有 `FILTER` 的 `count(*)` 直接合计区间长度。其他聚合仍按原顺序求值，窗口的存储额度、读入边界和预编译生命周期没有扩大支持承诺。[用法](MANUAL.md#nearby-window-rows) · [测试](test-report.md#window-indexed-frames-20261211) · [耗时](performance-report-2026-10-30.md#window-indexed-frames-cost-20261211)
+
 ## 2026-12-11 · 按拼接后的文字排序
 
 普通表上，受测文字拼接查询按绑定后的结果类型和排序规则处理。可以按别名或列编号排，也能把未返回的表列作为另一个排序条件。已有的内置字节排序规则直接比较字节，不再为每次比较调用通用类型比较。没有修改全库默认规则、无效门户或角色权限管理。[用法](MANUAL.md#order-by-computed-text) · [测试](test-report.md#projected-text-order-20261211) · [耗时](performance-report-2026-10-30.md#projected-text-order-cost-20261211)

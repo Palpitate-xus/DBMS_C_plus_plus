@@ -1,5 +1,6 @@
 #include "executor/WindowKernel.h"
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -268,7 +269,67 @@ int main() {
     check(state([&] { closedEmpty.appendOrderedPrefix(1,false,sortedPart,sortedOrder); }, "XX000") &&
         closedEmpty.empty() && closedEmpty.complete(), "empty fully materialized EOF cannot be mistaken for an uninitialized stage");
 
-    constexpr size_t expectedChecks = 223;
+    // Independently enumerate the visible members of every subinterval of
+    // these buffered partitions, including incomplete heads/tails and a
+    // current row that falls outside the proposed frame.
+    const std::array<int,9> parts{0,0,0,0,0,1,1,1,1}, keys{1,1,4,4,9,2,2,2,3};
+    const auto byPart=[&](size_t a,size_t b) { return parts[a]-parts[b]; };
+    const auto byKey=[&](size_t a,size_t b) { return keys[a]-keys[b]; };
+    bool exclusionSetsMatch=true, groupsMatch=true;
+    for(size_t available=1;available<=parts.size();++available) {
+        Layout data;
+        data.buildOrderedPrefix(available,available==parts.size(),byPart,byKey);
+        for(size_t current=0;current<available;++current) {
+            const auto partition=data.partition(current);
+            for(size_t lo=partition.first;lo<=partition.last;++lo)
+                for(size_t hi=lo;hi<=partition.last;++hi)
+                    for(bool head:{false,true})for(bool tail:{false,true})
+                        for(const auto ex:{Exclusion::None,Exclusion::CurrentRow,Exclusion::Group,Exclusion::Ties}) {
+                            const Frame bounds{lo,hi,head,tail};
+                            std::vector<size_t> expected, segmented;
+                            if(head)for(size_t i=lo;i<hi;++i) {
+                                const bool tied=keys[i]==keys[current];
+                                if(ex==Exclusion::None || (ex==Exclusion::CurrentRow && i!=current) ||
+                                   (ex==Exclusion::Group && !tied) || (ex==Exclusion::Ties && (!tied || i==current)))
+                                    expected.push_back(i);
+                            }
+                            const auto segments=data.frameSegments(current,bounds,ex);
+                            for(const auto run:segments)for(size_t i=run.first;i<run.last;++i)segmented.push_back(i);
+                            exclusionSetsMatch &= segmented==expected && segments.rows()==expected.size();
+                            for(bool backwards:{false,true})
+                                for(uint64_t n:{uint64_t{1},uint64_t{2},uint64_t{5},std::numeric_limits<uint64_t>::max()}) {
+                                    const auto result=data.frameNth(current,bounds,n,backwards,ex);
+                                    if(!head || (backwards && !tail)) exclusionSetsMatch &= lookup(result,Status::NeedMore);
+                                    else if(n>expected.size()) exclusionSetsMatch &= lookup(result,tail?Status::Outside:Status::NeedMore);
+                                    else exclusionSetsMatch &= lookup(result,Status::Found,backwards
+                                        ? expected[expected.size()-n] : expected[n-1]);
+                                }
+                        }
+            // Compare the indexed GROUPS bounds with the independent walking
+            // implementation, including offsets that exceed this partition.
+            for(auto begin:{Bound::Preceding,Bound::CurrentRow,Bound::Following})
+                for(auto end:{Bound::Preceding,Bound::CurrentRow,Bound::Following}) {
+                    const auto spec=frame("groups",begin,end,"1","9223372036854775807");
+                    const auto slow=spec.bounds(current,partition.first,partition.last,[&](size_t i) {
+                        const auto p=data.peers(i);return std::make_pair(p.first,p.last);
+                    },[](size_t){return ExprValue{};},true,false);
+                    const auto fast=data.frameBounds(current,spec,[](size_t){return ExprValue{};});
+                    groupsMatch &= fast.first==slow.first && fast.last==slow.second;
+                }
+        }
+    }
+    check(exclusionSetsMatch,"interval exclusions and directional lookup match independent enumeration");
+    check(groupsMatch,"indexed GROUPS endpoints match reference intervals on every buffered prefix");
+
+    Layout rangeIndex;
+    rangeIndex.buildIdentityPrefix(65536,true);
+    size_t indexedKeyReads=0;
+    const auto rangeFrame=rangeIndex.frameBounds(65000,frame("range",Bound::Preceding,Bound::Following,"3","6"),
+        [&](size_t i) { ++indexedKeyReads; return ExprValue("bigint",std::to_string(i*3)); });
+    check(frameIs(rangeFrame,64999,65003) && indexedKeyReads<=36,
+        "large RANGE boundary uses logarithmic sorted key reads at exact inclusive bounds");
+
+    constexpr size_t expectedChecks = 226;
     std::cout << "WINDOW_KERNEL_COMPLETE " << checks << " FAILURES " << failures << '\n';
     if (checks != expectedChecks) std::cerr << "WINDOW_KERNEL_COUNT expected " << expectedChecks << " actual " << checks << '\n';
     return checks == expectedChecks && failures == 0 ? 0 : 1;

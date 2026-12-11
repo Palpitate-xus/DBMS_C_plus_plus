@@ -35,7 +35,7 @@ struct WindowFrame {
     using Peers = std::function<std::pair<size_t,size_t>(size_t)>;
     using Key = std::function<ExprValue(size_t)>;
     std::pair<size_t,size_t> bounds(size_t current,size_t first,size_t last,
-        const Peers& peers,const Key& key,bool ascending,bool nullsFirst) const {
+        const Peers& peers,const Key& key,bool ascending,bool nullsFirst,bool orderedKeys=false) const {
         const auto boundary=[&](Bound kind,const ExprValue& distance,bool isEnd) -> size_t {
             if(kind==Bound::UnboundedPreceding)return first;
             if(kind==Bound::UnboundedFollowing)return last;
@@ -82,38 +82,49 @@ struct WindowFrame {
             const bool floating=value.typeName=="real" || value.typeName=="float4" ||
                 value.typeName=="double precision" || value.typeName=="float8" || value.typeName=="double" ||
                 value.typeName=="float" || distance.typeName=="double precision";
-            const auto compare=[&](const ExprValue& candidate) {
-                if(floating) {
-                    const double offset=distance.asDouble();
-                    if(offset<0)throw DbError("22013","frame offset must not be negative");
-                    const double limit=value.asDouble()+(subtract?-offset:offset), other=candidate.asDouble();
+            const auto findBoundary=[&](const auto& compare) {
+                const auto before=[&](size_t position) {
+                    const auto candidate=key(position);
+                    if(candidate.isNull)return nullsFirst;
+                    const int cmp=compare(candidate)*(ascending?1:-1);
+                    return isEnd?cmp<=0:cmp<0;
+                };
+                size_t position=first;
+                if (orderedKeys) {
+                    // The typed layout supplies already evaluated, sorted
+                    // keys. Only the buffered prefix is searched here.
+                    size_t end=last;
+                    while(position<end) {
+                        const size_t mid=position+(end-position)/2;
+                        if(before(mid))position=mid+1;
+                        else end=mid;
+                    }
+                } else {
+                    while(position<last && before(position))++position;
+                }
+                return position;
+            };
+            if(floating) {
+                const double offset=distance.asDouble();
+                if(offset<0)throw DbError("22013","frame offset must not be negative");
+                const double limit=value.asDouble()+(subtract?-offset:offset);
+                return findBoundary([&](const ExprValue& candidate) {
+                    const double other=candidate.asDouble();
                     if(std::isnan(other))return std::isnan(limit)?0:1;
                     if(std::isnan(limit))return -1;
                     return other<limit?-1:other>limit?1:0;
-                }
-                const Numeric offset(distance.value);
-                if(offset<Numeric(0))throw DbError("22013","frame offset must not be negative");
-                const Numeric limit=subtract?Numeric(value.value)-offset:Numeric(value.value)+offset;
+                });
+            }
+            // Exact arithmetic avoids integer overflow and BIGINT/NUMERIC
+            // precision loss. Build the search threshold once per boundary.
+            const Numeric offset(distance.value);
+            if(offset<Numeric(0))throw DbError("22013","frame offset must not be negative");
+            const Numeric currentValue(value.value);
+            const Numeric limit=subtract?currentValue-offset:currentValue+offset;
+            return findBoundary([&](const ExprValue& candidate) {
                 const Numeric other(candidate.value);
                 return other<limit?-1:other>limit?1:0;
-            };
-            // Validate a negative distance even if no candidate passes the
-            // threshold. Exact decimal arithmetic avoids integer overflow
-            // and BIGINT/NUMERIC precision loss in RANGE boundaries.
-            (void)compare(value);
-            size_t position=first;
-            while(position<last) {
-                const auto candidate=key(position);
-                bool before;
-                if(candidate.isNull)before=nullsFirst;
-                else {
-                    const int cmp=compare(candidate)*(ascending?1:-1);
-                    before=isEnd?cmp<=0:cmp<0;
-                }
-                if(!before)break;
-                ++position;
-            }
-            return position;
+            });
         };
         const size_t begin=boundary(start,startOffset,false);
         const size_t endPosition=boundary(end,endOffset,true);

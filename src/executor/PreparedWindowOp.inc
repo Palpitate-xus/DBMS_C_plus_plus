@@ -528,19 +528,32 @@ class PreparedWindowOp final : public Operator {
             read();
         }
     }
-    void advanceAggregates(size_t position,const std::vector<size_t>& indexes) {
+    void advanceAggregates(size_t position,const std::vector<size_t>& indexes,
+                           std::vector<std::optional<ExprValue>>& results) {
         if(indexes.empty())return;
         auto window=bounds(position);
         while(!window.complete()){read();window=bounds(position);}
         // Probe the first tuple beyond a finite frame once for this stage.
         if(!layout_.partitionComplete(position) || window.last<layout_.partition(position).last)
             (void)ensure(window.last);
+        const auto intervals=layout_.frameSegments(position,window,exclusion_);
         const size_t partition=layout_.partition(position).first;
-        std::vector<size_t> beginnings(transitions_.size(),window.last);
+        std::vector<size_t> beginnings;
         size_t first=window.last;
         for(size_t stateIndex:indexes) {
             const size_t producerIndex=active_.at(stateIndex);
             const auto& producer=state_->windows.at(producerIndex);
+            if (producer.name=="count" && !producer.call->filter && producer.call->args.size()==1) {
+                const auto* star=dynamic_cast<const LiteralExpr*>(producer.call->args.front().get());
+                if (star && star->value=="*" && !star->preparedSubquery) {
+                    const size_t count=intervals.rows();
+                    if(count>static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+                        throw DbError("22003","window aggregate count out of range");
+                    results[stateIndex]=ExprValue(producer.resultType,std::to_string(count));
+                    continue;
+                }
+            }
+            if(beginnings.empty())beginnings.resize(transitions_.size(),window.last);
             auto& transition=transitions_.at(stateIndex);
             if(!transition.state)transition.state=std::make_unique<prepared_window_detail::AggregateState>(
                 producer.name,producer.inputType,producer.resultType,state_->evaluator,
@@ -557,19 +570,17 @@ class PreparedWindowOp final : public Operator {
         // PostgreSQL advances all aggregates for one source tuple before
         // advancing to the next tuple. Volatile FILTER/argument calls retain
         // that order even when several producers share a peer/frame boundary.
-        for(size_t member=first;member<window.last;++member) {
+        const auto advance=[&](size_t member) {
             checkForQueryInterrupt();
-            if(!layout_.frameContains(position,window,member,exclusion_))continue;
             const size_t source=layout_.sourceAt(member);
             // Load this row at most once across FILTER and argument sites.
-            // In particular plain COUNT(*) needs no historical payload read.
             const RowContext* context=nullptr;
             const auto row=[&]() -> const RowContext& {
                 if(!context)context=&payloads_.at(source);
                 return *context;
             };
             for(size_t stateIndex:indexes) {
-                if(member<beginnings[stateIndex])continue;
+                if(results[stateIndex] || member<beginnings[stateIndex])continue;
                 const auto& producer=state_->windows.at(active_.at(stateIndex));
                 if(producer.call->filter) {
                     const auto filter=state_->evaluate(producer.call->filter.get(),row());
@@ -583,8 +594,12 @@ class PreparedWindowOp final : public Operator {
                 }
                 transitions_[stateIndex].state->add(values);
             }
-        }
+        };
+        if(beginnings.empty())return;
+        for(const auto span:intervals)
+            for(size_t member=std::max(first,span.first);member<span.last;++member)advance(member);
         for(size_t stateIndex:indexes) {
+            if(results[stateIndex])continue;
             auto& transition=transitions_[stateIndex];transition.valid=true;transition.partition=partition;
             transition.first=window.first;transition.last=window.last;
         }
@@ -737,8 +752,8 @@ public:
                 if(aggregateCall(active_[i]))aggregates.push_back(i);
                 else values[i]=compute(active_[i],position_,i);
             }
-            advanceAggregates(position_,aggregates);
-            for(size_t i:aggregates)values[i]=compute(active_[i],position_,i);
+            advanceAggregates(position_,aggregates,values);
+            for(size_t i:aggregates)if(!values[i])values[i]=compute(active_[i],position_,i);
             const size_t source=layout_.sourceAt(position_);
             current_=payloads_.at(source);currentKeys_=input_[source].keys;
             if(unchangedResults_) {

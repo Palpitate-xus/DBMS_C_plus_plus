@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 金额写成 1.0 或 1.00，都算同一个数
+
+两份清单的其他内容都一样、只有金额写法不同时，合并结果只留一份。按清单分组时，即使只查询各组数量也会返回结果。
+
+[使用说明](../MANUAL.md#deduplicate-inline-record-arrays) · [测试结果](../test-report.md#anonymous-compound-equality-20261211) · [性能报告](../performance-report-2026-10-30.md#anonymous-compound-equality-cost-20261211)
+
 ## 2026-12-11 · 清单里的数字按大小排序
 
 把重量和编号放进一份清单后，可以按重量排。重量是 2 的会排在重量是 10 的前面。

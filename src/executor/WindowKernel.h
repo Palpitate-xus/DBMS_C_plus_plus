@@ -2,6 +2,7 @@
 
 #include "executor/window_frame.h"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
@@ -29,6 +30,25 @@ struct Frame {
 };
 
 enum class Exclusion { None, CurrentRow, Group, Ties };
+
+// Excluding a row or peer group leaves at most two intervals. EXCLUDE
+// TIES can also keep the current row between those intervals.
+class FrameSegments {
+    std::array<Span, 3> spans_{};
+    size_t size_ = 0;
+    friend class Layout;
+    void append(size_t first, size_t last) {
+        if (first < last) spans_[size_++] = {first, last};
+    }
+public:
+    const Span* begin() const { return spans_.data(); }
+    const Span* end() const { return begin() + size_; }
+    size_t rows() const {
+        size_t count = 0;
+        for (const auto& interval : *this) count += interval.last - interval.first;
+        return count;
+    }
+};
 
 // This kernel owns ordinal indexes only. Comparisons and key access borrow
 // genuine typed rows from the execution owner; no datum or context is rendered,
@@ -91,29 +111,35 @@ class Layout {
         }
     }
 
-    bool groupBoundaryComplete(size_t current, WindowFrame::Bound kind,
-                               const ExprValue& distance, bool end) const {
+    Frame groupsFrame(size_t current, Span partitionSpan, const WindowFrame& frame) const {
         using Bound = WindowFrame::Bound;
-        if (kind == Bound::UnboundedPreceding) return true;
-        if (kind == Bound::UnboundedFollowing) return partitionComplete(current);
-        size_t group = current;
-        if (WindowFrame::offsetBound(kind)) {
-            const auto countValue = distance.asInt(); // bounds() validated it
-            uint64_t count = static_cast<uint64_t>(countValue);
-            const auto partitionSpan = partition(current);
-            while (count) {
+        const auto index = [&](size_t row) { return identity_ ? size_t{0} : peerOf_[row]; };
+        const size_t group = index(current), first = index(partitionSpan.first), last = index(partitionSpan.last - 1);
+        const bool finished = complete_ || partitionSpan.last < size();
+        const auto boundary = [&](Bound kind, const ExprValue& distance, bool end) -> std::pair<size_t, bool> {
+            if (kind == Bound::UnboundedPreceding) return {partitionSpan.first, true};
+            if (kind == Bound::UnboundedFollowing) return {partitionSpan.last, finished};
+            size_t target = group;
+            if (kind != Bound::CurrentRow) {
+                if (!WindowFrame::offsetBound(kind)) throw DbError("XX000", "uninitialized window frame boundary");
+                if (distance.isNull) throw DbError("22004", "frame offset must not be null");
+                const auto offset = distance.asInt();
+                if (offset < 0) throw DbError("22013", "frame offset must not be negative");
+                const auto count = static_cast<uint64_t>(offset);
                 if (kind == Bound::Preceding) {
-                    if (peers(group).first == partitionSpan.first) return true;
-                    group = peers(group).first - 1;
+                    if (count > group - first) return {partitionSpan.first, true};
+                    target -= static_cast<size_t>(count);
                 } else {
-                    if (peers(group).last == partitionSpan.last)
-                        return partitionComplete(current);
-                    group = peers(group).last;
+                    if (count > last - group) return {partitionSpan.last, finished};
+                    target += static_cast<size_t>(count);
                 }
-                --count;
             }
-        }
-        return !end || peersComplete(group);
+            const auto span = identity_ ? partitionSpan : groups_[target];
+            return {end ? span.last : span.first, !end || finished || target < last};
+        };
+        const auto [firstRow, haveHead] = boundary(frame.start, frame.startOffset, false);
+        const auto [lastRow, haveTail] = boundary(frame.end, frame.endOffset, true);
+        return {firstRow, std::max(firstRow, lastRow), haveHead, haveTail};
     }
 
 public:
@@ -247,9 +273,10 @@ public:
                       bool ascending = true, bool nullsFirst = false) const {
         using Bound = WindowFrame::Bound;
         const auto span = partition(current);
+        if (frame.mode == "groups") return groupsFrame(current, span, frame);
         const auto bounds = frame.bounds(current, span.first, span.last,
             [&](size_t p) { const auto group = peers(p); return std::make_pair(group.first, group.last); },
-            [&](size_t p) { return key(sourceAt(p)); }, ascending, nullsFirst);
+            [&](size_t p) { return key(sourceAt(p)); }, ascending, nullsFirst, true);
         Frame result{bounds.first, bounds.second, true, true};
         if (partitionComplete(current)) return result;
         const auto known = [&](Bound kind, const ExprValue& distance, bool end, size_t boundary) {
@@ -261,7 +288,6 @@ public:
                 const size_t available = span.last - current - (end ? 1 : 0);
                 return count <= available;
             }
-            if (frame.mode == "groups") return groupBoundaryComplete(current, kind, distance, end);
             if (kind == Bound::CurrentRow) return !end || peersComplete(current);
             // For an offset RANGE scan, a buffered stopping tuple proves the
             // boundary. Reaching the uncompleted partition end does not.
@@ -284,22 +310,40 @@ public:
         return true;
     }
 
+    FrameSegments frameSegments(size_t current, const Frame& frame, Exclusion exclusion) const {
+        requireFrame(current, frame);
+        FrameSegments result;
+        if (!frame.headComplete || frame.first == frame.last) return result;
+        if (exclusion == Exclusion::None) result.append(frame.first, frame.last);
+        else {
+            const auto removed = exclusion == Exclusion::CurrentRow ? Span{current, current + 1} : peers(current);
+            result.append(frame.first, std::min(frame.last, removed.first));
+            if (exclusion == Exclusion::Ties && current >= frame.first && current < frame.last)
+                result.append(current, current + 1);
+            result.append(std::max(frame.first, removed.last), frame.last);
+        }
+        return result;
+    }
+
     Lookup frameNth(size_t current, const Frame& frame, uint64_t number,
                     bool fromEnd = false, Exclusion exclusion = Exclusion::None) const {
         requireFrame(current, frame);
         if (!number) throw DbError("XX000", "window frame ordinal must be positive");
         if (!frame.headComplete || (fromEnd && !frame.tailComplete)) return {Lookup::State::NeedMore, 0};
-        uint64_t seen = 0;
+        const auto intervals = frameSegments(current, frame, exclusion);
         if (fromEnd) {
-            for (size_t p = frame.last; p > frame.first;) {
-                --p;
-                if (frameContains(current, frame, p, exclusion) && ++seen == number)
-                    return {Lookup::State::Found, sourceAt(p)};
+            for (auto it = intervals.end(); it != intervals.begin();) {
+                const auto span = *--it;
+                const size_t width = span.last - span.first;
+                if (number <= width) return {Lookup::State::Found, sourceAt(span.last - static_cast<size_t>(number))};
+                number -= width;
             }
         } else {
-            for (size_t p = frame.first; p < frame.last; ++p)
-                if (frameContains(current, frame, p, exclusion) && ++seen == number)
-                    return {Lookup::State::Found, sourceAt(p)};
+            for (const auto span : intervals) {
+                const size_t width = span.last - span.first;
+                if (number <= width) return {Lookup::State::Found, sourceAt(span.first + static_cast<size_t>(number) - 1)};
+                number -= width;
+            }
         }
         // Do not infer EOF from exclusions or from a buffered prefix. The
         // actual host decides when PostgreSQL's source demand requires more.
