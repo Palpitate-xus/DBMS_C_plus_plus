@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 合并可更新各级目标子表
+
+PostgreSQL 的 `MERGE INTO` 默认匹配继承目标的后代。更新和删除保留记录实际所在表，插入使用命令指定的目标。父表的默认值及虚拟生成表达式用于读取和赋值，存储生成列按物理表写入。DuckDB 也按 `WHEN` 条件选择写入动作。SQLite 则用按唯一性冲突触发的 `INSERT ... ON CONFLICT` 实现插入和更新的组合。[PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite UPSERT](https://www.sqlite.org/lang_upsert.html)
+
+本库在共享语句快照下展开普通继承目标，对每个物理表单独查找和锁定候选，更新及删除经原有存储路径执行。支持范围与触发器限制见兼容性契约。[支持范围](compatibility-contract.md#merge-inherited-target-scope) · [测试](test-report.md#merge-inherited-target-20261211)
+
 ## 2026-12-11 · 合并读取各级子表并按多个编号匹配
 
 PostgreSQL 18 的 `MERGE` 先连接来源和目标，按候选行决定执行哪条 `WHEN`。命名来源的默认范围包括继承子表，`ONLY` 限于表本身。其连接规划可使用哈希连接。DuckDB 的哈希连接也能处理多项等值条件。SQLite 用嵌套循环执行连接，可按索引选择循环次序，按唯一键增改则有独立的 `UPSERT` 语句。[PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL 连接计划](https://www.postgresql.org/docs/18/using-explain.html) · [DuckDB 哈希连接](https://github.com/duckdb/duckdb/blob/main/src/execution/join/physical_hash_join.cpp) · [SQLite 连接](https://www.sqlite.org/optoverview.html#joins) · [SQLite UPSERT](https://www.sqlite.org/lang_upsert.html)

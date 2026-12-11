@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Route MERGE updates and deletes to inherited target relations",
+      "gap_ids": ["DML-04", "QRY-12"],
+      "status": "partial",
+      "evidence": ["src/parser/parser.cpp", "src/commands/DmlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_inherited_target_protocol_e2e_test.py", "tests/merge_protocol_e2e_test.py", "tests/inherited_table_write_protocol_e2e_test.py", "tests/alter_inherit_test.cpp"],
+      "verification": [
+        "Bind ONLY and the target asterisk. Match ordinary descendants once under the command snapshot, keep each row's physical relation and lock identity, and perform inserts at the named target.",
+        "Pass the local and PostgreSQL 18.6 wire fixture for multi-parent targets, identical keys in distinct relations, parent privileges and defaults, differently defined generated columns, target origin in binary results, concurrent key change, savepoint rollbacks, and local forced restart.",
+        "Pass eight related protocol suites and four native suites. Preserve partial status for wider targets, trigger timing and inheritance policies.",
+        "With 256 rows in each of six tables, nine paired transactions updating 192 rows have a median of 839.51 ms for six old commands and 752.23 ms for one new command. Record the single-table control and overlapping observed ranges."
+      ]
+    },
+    {
       "issue": "2026-12-11 Read inherited MERGE sources and match complete integer tuples",
       "gap_ids": ["DML-04", "QRY-12"],
       "status": "partial",

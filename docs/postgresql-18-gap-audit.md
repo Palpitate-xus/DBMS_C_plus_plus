@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · MERGE 在普通继承目标中修改实际所在表的记录
+
+按父表及其各级子表做一次统一匹配，按实际所在的表和行位置获取写锁。新增行写入父表，`ONLY` 可限定目标匹配范围。已核对匹配改变、父表定义的默认值、实际写入表的约束、查询返回列和中断后恢复。`DML-04`、`QRY-12` 保持部分实现。[测试](test-report.md#merge-inherited-target-20261211) · [性能](performance-report-2026-10-30.md#merge-inherited-target-cost-20261211)
+
 ## 2026-12-11 · MERGE 按普通来源表的继承关系读取，并按多个整数列匹配
 
 直接指定来源父表时读取当前语句可见的各级子表，用 `ONLY` 限于父表。共用父表的多个分支不会让同一后代被重复处理。整数等值组合可用于缩小候选，更新和删除仍使用原有锁与完整条件重查。`DML-04`、`QRY-12` 保持部分实现。[测试](test-report.md#merge-inherited-source-20261211) · [性能](performance-report-2026-10-30.md#merge-inherited-source-cost-20261211)

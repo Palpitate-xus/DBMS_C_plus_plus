@@ -2326,6 +2326,26 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.warehouse, s.sku, s.quantity);
 
 写成 `USING ONLY incoming_stock_by_warehouse AS s` 就只读取父表中的记录。`RETURNING s.*` 按父表定义返回来源列。[支持范围](compatibility-contract.md#merge-inherited-source-scope) · [测试与耗时](test-report.md#merge-inherited-source-20261211)
 
+<a id="merge-update-warehouse-tables"></a>
+
+#### 合并时更新子表里已经存在的库存
+
+如果总库存表有各仓库的子表，`MERGE INTO` 指定父表会匹配父表和子表中的已有记录。更新和删除发生在记录所在的表，新记录写入指定的父表。下面的例子会把子表里的 101 号商品数量改为 8，再把新的 202 号商品写入父表。
+
+```sql
+CREATE TABLE warehouse_stock (sku bigint, quantity int);
+CREATE TABLE warehouse_stock_north () INHERITS (warehouse_stock);
+INSERT INTO warehouse_stock_north VALUES (101, 4);
+
+MERGE INTO warehouse_stock AS t
+USING (VALUES (101, 8), (202, 3)) AS s(sku, quantity)
+ON t.sku = s.sku
+WHEN MATCHED THEN UPDATE SET quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT VALUES (s.sku, s.quantity);
+```
+
+`MERGE INTO ONLY warehouse_stock` 只匹配父表里的记录。写成 `MERGE INTO warehouse_stock *` 会明确包含各级子表。[支持范围](compatibility-contract.md#merge-inherited-target-scope) · [测试与耗时](test-report.md#merge-inherited-target-20261211)
+
 如果已有 `confirmed_stock` 视图，可以把第一条示例的来源改成 `USING confirmed_stock AS s`。普通视图按合并语句开始时可见的数据计算。物化视图读取上次刷新保存的结果，底表变动后可以用 `REFRESH MATERIALIZED VIEW` 更新它。用 `WITH NO DATA` 创建且尚未填充的物化视图返回 `55000`。 [视图来源测试](test-report.md#merge-view-source-20261128)
 
 `RETURNING s.*` 可以一次取回来源的所有列，其中 `s` 是来源别名。查询中有两个同名的输出列时，星号仍会按位置返回两列。普通的 `BY SOURCE` 动作没有配对来源，各来源列返回 SQL 空值。`RETURNING *` 先返回来源列，再返回目标列。只需要目标列时写 `RETURNING t.*`，其中 `t` 是目标别名。 [返回列测试](test-report.md#merge-returning-star-20261128)

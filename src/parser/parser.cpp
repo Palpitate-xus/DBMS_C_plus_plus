@@ -5862,7 +5862,7 @@ ParseResult SQLParser::parseMerge(const std::string& sql) {
     auto stmt = std::make_unique<MergeStmt>();
     size_t pos = 1; // skip MERGE
     if (pos < tokens.size() && toLower(tokens[pos]) == "into") ++pos;
-    if (!parseQualifiedObjectName(tokens, pos, stmt->targetTable)) {
+    if (!parseRelationTarget(tokens, pos, stmt->targetTable, stmt->only)) {
         return fail("MERGE requires a valid target table");
     }
 

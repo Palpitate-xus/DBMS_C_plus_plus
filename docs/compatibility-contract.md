@@ -2,11 +2,19 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-inherited-target-scope"></a>
+
+## 2026-12-11 · 合并可以更新目标父表及其子表
+
+`MERGE INTO parent` 和 `MERGE INTO parent *` 匹配同一份普通持久继承树。一个子表即使有多个父表也只参与一次。命中的记录在物理表上执行更新或删除，未匹配来源走插入分支时写入父表。`MERGE INTO ONLY parent` 把匹配限于父表。相同编号可在不同物理表里分别命中。
+
+使用父表的列权限、更新默认值和虚拟列表达式。存储生成列由记录所在表的表达式计算，约束由实际写入表检查。行锁竞争后按原始匹配条件重查。继承路径要求当前格式的普通持久表，启用行级访问规则或涉及当前动作的触发器时会在写入前报错。分区、可更新视图和继承触发器的完整支持仍待验证或实现。[示例](MANUAL.md#merge-update-warehouse-tables) · [验证](test-report.md#merge-inherited-target-20261211)
+
 <a id="merge-inherited-source-scope"></a>
 
 ## 2026-12-11 · 合并时可以直接读取来源表和各级子表
 
-`MERGE INTO target USING parent` 读取普通持久父表和各级继承子表。`USING parent *` 的范围相同，`USING ONLY parent` 只读父表。子表多出来的列不会进入来源结果，`RETURNING` 保持父表列的顺序、类型和来源信息。具有多个父表的同一子表只读一次。受测角色拥有父表的读取权限。直接使用有继承关系的来源表时，启用行级访问规则、旧存储格式和分区来源返回 `0A000`。当前覆盖普通单表写入目标，目标继承和分区路径仍待支持或验证。
+`MERGE INTO target USING parent` 读取普通持久父表和各级继承子表。`USING parent *` 的范围相同，`USING ONLY parent` 只读父表。子表多出来的列不会进入来源结果，`RETURNING` 保持父表列的顺序、类型和来源信息。具有多个父表的同一子表只读一次。受测角色拥有父表的读取权限。直接使用有继承关系的来源表时，启用行级访问规则、旧存储格式和分区来源返回 `0A000`。普通持久表也可用作继承写入目标。[目标支持范围](#merge-inherited-target-scope)
 
 来源和目标以多组普通有符号整数等值相连时，可用整组整数找候选。完整 `ON` 继续用于核对候选和并发目标重查。带其他条件或超出 `work_mem` 的查询使用原有匹配路径。[用法](MANUAL.md#merge-inherited-inventory) · [验证](test-report.md#merge-inherited-source-20261211)
 

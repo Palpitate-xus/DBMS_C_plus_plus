@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 合并库存时可以更新子表中已有的记录
+
+匹配到子表里的商品时，`MERGE` 在子表里更新或删除它。新增商品写进指定父表，`ONLY` 则将匹配限于父表。整个操作在一个事务中完成。[用法](MANUAL.md#merge-update-warehouse-tables) · [验证](test-report.md#merge-inherited-target-20261211) · [性能](performance-report-2026-10-30.md#merge-inherited-target-cost-20261211)
+
 ## 2026-12-11 · 合并库存时可以读取各仓库的子表
 
 用普通父表作为 `MERGE` 的来源时，各级子表的记录都会参加合并。也可以用 `ONLY` 只读父表。按仓库、货位和商品等多列整数匹配时，数据库可以同时用这些列缩小查找范围。[用法](MANUAL.md#merge-inherited-inventory) · [验证](test-report.md#merge-inherited-source-20261211) · [性能](performance-report-2026-10-30.md#merge-inherited-source-cost-20261211)

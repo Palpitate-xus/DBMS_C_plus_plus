@@ -1095,6 +1095,7 @@ struct MergeStmt : public Stmt {
     std::vector<WhenClause> whenClauses;
     std::vector<SelectItem> returning;
     ReturningOptions returningOptions;
+    bool only = false;
 
     MergeStmt() : Stmt(SqlCommand::Merge) {}
     std::string toString() const override { return "MERGE"; }
