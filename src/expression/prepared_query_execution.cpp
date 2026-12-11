@@ -1467,6 +1467,10 @@ QueryColumnBinding PreparedQueryExecution::registerWindowInputColumn(
                 !evaluator_.hasScalarFunction(call, engine_)) return false;
             for (const auto& argument : call->args) if (contains(argument.get())) return true;
             for (const auto& argument : call->namedArgs) if (contains(argument.value.get())) return true;
+            if (call->hasOver) {
+                for (const auto& key : call->over.partitionBy) if (contains(key.get())) return true;
+                for (const auto& key : call->over.orderBy) if (contains(key.first.get())) return true;
+            }
             return contains(call->filter.get());
         }
         if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(value)) return contains(unary->operand.get());
@@ -1493,6 +1497,15 @@ QueryColumnBinding PreparedQueryExecution::registerWindowInputColumn(
     // A grouped predicate consumes its materialized key just as a
     // window expression consumes a computed input from an earlier stage.
     if (!eligible) eligible = contains(select->having.get());
+    if (!eligible && includeWindowArguments) for (const auto& definition : select->windowDefs) {
+        if (std::any_of(definition.partitionBy.begin(), definition.partitionBy.end(),
+                        [&](const auto& key) { return contains(key.get()); }) ||
+            std::any_of(definition.orderBy.begin(), definition.orderBy.end(),
+                        [&](const auto& key) { return contains(key.first.get()); })) {
+            eligible = true;
+            break;
+        }
+    }
     if (!eligible)
         throw DbError("XX000", "computed input is outside its original SELECT, ORDER BY or HAVING scope");
     auto [position, inserted] = windowInputColumns_.try_emplace(expression);

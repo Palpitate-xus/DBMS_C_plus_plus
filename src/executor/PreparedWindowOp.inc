@@ -84,6 +84,9 @@ static void prepareWindowResultSharing(PreparedSelectState& state,bool actualFin
     containsVolatile=[&](const Expr* expression) {
         if(!expression || expression->preparedSubquery)return false;
         if(const auto* call=dynamic_cast<const FunctionCallExpr*>(expression)) {
+            // A GROUPING mask is generated from the current set, not a
+            // scalar callback or another evaluation of its argument.
+            if(call->schema.empty() && SQLParser::toLower(call->funcName)=="grouping")return false;
             if(!indexes.count(call) && call->sqlValue==FunctionCallExpr::SqlValue::None &&
                std::none_of(state.aggregates.begin(),state.aggregates.end(),[&](const auto& a){return a.call==call;}) &&
                state.evaluator.scalarFunctionVolatility(call,state.engine)=='v')return true;

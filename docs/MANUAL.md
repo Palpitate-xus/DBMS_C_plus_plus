@@ -2955,6 +2955,24 @@ GROUP BY p.category;
 
 实际计划中的 `numericDistinctSort` 表示一次去重是在内存里完成，还是使用了临时文件。`numericDistinctSpoolRows` 是交给排序的记录数，包含重复值。该路径不改变 `numeric` 的存储格式和结果精度上限。浮点数、`money` 及其他统计函数不属于本次优化。[测试结果](test-report.md#prepared-numeric-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-numeric-reductions-cost-20261211)
 
+<a id="window-after-grouping"></a>
+
+### 给分组后的结果排名或算累计
+
+`OVER` 读取经过 `GROUP BY` 和 `HAVING` 的结果，不再读取每笔订单。下面按类别汇总销量，只有至少卖出十件的类别才参加排名。用类别名称打破销量相同的情况。
+
+```sql
+SELECT p.category,
+       sum(o.quantity) AS units,
+       row_number() OVER (ORDER BY sum(o.quantity) DESC, p.category) AS position
+FROM orders o JOIN products p ON p.id = o.product_id
+GROUP BY p.category
+HAVING sum(o.quantity) >= 10
+ORDER BY position;
+```
+
+同样可以在 `OVER` 里对各组的总量做累计，例如 `sum(sum(o.quantity)) OVER (ORDER BY p.category ROWS UNBOUNDED PRECEDING)`。`ROLLUP` 的小计和真实空值可用 `GROUPING()` 区分。分组可以根据 `work_mem` 分批，但后面的窗口计算仍可能保留整份分组结果。[测试结果](test-report.md#grouped-window-20261211) · [性能报告](performance-report-2026-10-30.md#grouped-window-cost-20261211)
+
 <a id="distinct-grouping-sets"></a>
 
 多套小计规则可以放在同一个 `GROUP BY` 中。如果它们都生成部门小计，`GROUP BY DISTINCT` 可以只算一次。

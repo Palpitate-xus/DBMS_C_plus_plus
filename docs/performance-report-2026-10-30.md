@@ -4,6 +4,38 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="grouped-window-cost-20261211"></a>
+## 2026-12-11 · 分组后直接编号与先写子查询的对照
+
+建 `bench_gwl(k int, ref int)` 和 `bench_gwr(id int PRIMARY KEY)`。右表只有 `(1)`，左表分别放 512、2,048 行。总行数为 N，第 i 行写入 `(i % (N / 4), 1)`，i 从 0 开始。每组四行。从排序后的计数结果核对键、计数和从 1 开始的编号。
+
+```sql
+SET work_mem = '16MB';
+
+SELECT g.k, g.n, row_number() OVER (ORDER BY g.k) AS pos
+FROM (
+    SELECT l.k, count(*) AS n
+    FROM bench_gwl l JOIN bench_gwr r ON l.ref = r.id GROUP BY l.k
+) g
+ORDER BY g.k;
+
+SELECT l.k, count(*) AS n, row_number() OVER (ORDER BY l.k) AS pos
+FROM bench_gwl l JOIN bench_gwr r ON l.ref = r.id
+GROUP BY l.k
+ORDER BY l.k;
+```
+
+旧版 `82c215b3` 的直接写法会报错，只对照返回相同结果的子查询写法。本轮同时测新版的两种写法。都用 GCC 13.3、C++17、`-O0`，本地客户端和服务器固定在同一逻辑 CPU。每轮交错运行，先预热两次，再取六次完整查询的耗时中位数。
+
+| 输入行数 | 轮次 | 旧版用子查询 | 新版用子查询 | 新版直接计算 |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 1 | 210.6 ms | 187.3 ms | 222.1 ms |
+| 512 | 2 | 203.7 ms | 195.2 ms | 231.6 ms |
+| 2,048 | 1 | 546.7 ms | 571.3 ms | 529.4 ms |
+| 2,048 | 2 | 534.1 ms | 623.3 ms | 582.3 ms |
+
+执行计划显示，直接写法不再暂存整份小计。窗口读取 128 或 512 个分组，并提供最终需要的顺序，不另加排序。这不意味着连接输入也不再暂存。在 2,048 行时，新版直接写法比同版本的子查询快约 7%。在 512 行时则更慢，和旧版子查询相比也没有稳定提速。当前收益主要是查询可以直接写、结果正确，不能据此宣称所有报表更快。[正确性及恢复测试](test-report.md#grouped-window-20261211)
+
 <a id="prepared-numeric-reductions-cost-20261211"></a>
 ## 2026-12-11 · 连接后算小数总和、平均值与去重
 

@@ -717,7 +717,7 @@ struct PreparedSelectState {
             for (auto& key : groupKeys) {
                 key.outputColumns.clear();
                 for (auto* target : key.targets)
-                    key.outputColumns.push_back(execution->registerWindowInputColumn(target, key.type));
+                    key.outputColumns.push_back(execution->registerWindowInputColumn(target, key.type, true));
                 if (!key.inputColumn) execution->prepareExpression(key.expression);
             }
             for (auto& mask : groupMasks)
@@ -3594,6 +3594,20 @@ static void visitPreparedAggregateExpression(Expr* expression,
         for (auto& value : row->elements) child(value.get());
 }
 
+template<class Visit>
+static void visitPreparedWindowDefinitions(PreparedSelectState& state, const Visit& visit) {
+    for (auto& definition : state.select().windowDefs) visit(definition);
+    for (auto& producer : state.windows) visit(producer.call->over);
+}
+
+template<class Visit>
+static void visitPreparedWindowKeys(PreparedSelectState& state, const Visit& visit) {
+    visitPreparedWindowDefinitions(state, [&](WindowDef& definition) {
+        for (auto& key : definition.partitionBy) visit(key.get());
+        for (auto& key : definition.orderBy) visit(key.first.get());
+    });
+}
+
 static void prepareAggregateRoles(PreparedSelectState& state) {
     // Role preparation precedes physical-source lowering. Producer equality
     // uses the already analyzed range/ordinal identities, never the not-yet
@@ -3609,15 +3623,25 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
                     (binding.mergedUsing ? "merged" : "ordinary");
             }, state.dbname, state.engine);
     };
-    const auto forbidAggregate = [&](Expr* root) {
+    const auto forbidAggregate = [&](Expr* root, const char* context = "this input context") {
         visitPreparedAggregateExpression(root, [&](Expr* expression) {
-            if (const auto* call = dynamic_cast<FunctionCallExpr*>(expression);
-                call && preparedAggregateRole(call, state))
-                throw DbError("42803", "aggregate functions are not allowed in this input context");
+            if (const auto* call = dynamic_cast<const FunctionCallExpr*>(expression)) {
+                if (preparedAggregateRole(call, state))
+                    throw DbError("42803", std::string("aggregate functions are not allowed in ") + context);
+                if (call->schema.empty() && SQLParser::toLower(call->funcName) == "grouping")
+                    throw DbError("42803", std::string("grouping operations are not allowed in ") + context);
+            }
             return true;
         });
     };
     forbidAggregate(state.select().whereClause.get());
+    // Normal aggregates can supply window values and order/partition keys,
+    // but FILTER and the frame offsets have a separate syntax restriction.
+    for (const auto& window : state.windows) forbidAggregate(window.call->filter.get(), "FILTER");
+    visitPreparedWindowDefinitions(state, [&](WindowDef& definition) {
+        forbidAggregate(definition.frameStart.get(), "window frame offsets");
+        forbidAggregate(definition.frameEnd.get(), "window frame offsets");
+    });
     const auto gather = [&](Expr* root) {
         visitPreparedAggregateExpression(root, [&](Expr* expression) {
             auto* call = dynamic_cast<FunctionCallExpr*>(expression);
@@ -3656,6 +3680,7 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
     for (auto& target : state.select().selectList) gather(target.expr.get());
     gather(state.select().having.get());
     for (auto& key : state.select().orderBy) gather(key.expr.get());
+    visitPreparedWindowKeys(state, gather);
     if (state.select().groupingClause || (state.aggregates.empty() && !state.select().having)) return;
     const auto grouped = [&](Expr* root) {
         visitPreparedAggregateExpression(root, [&](Expr* expression) {
@@ -3670,6 +3695,7 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
     for (auto& target : state.select().selectList) grouped(target.expr.get());
     grouped(state.select().having.get());
     for (auto& key : state.select().orderBy) grouped(key.expr.get());
+    visitPreparedWindowKeys(state, grouped);
 }
 
 // Bind the grouping tree against the same expression and range identities as
@@ -3796,6 +3822,7 @@ static void prepareGroupingRoles(PreparedSelectState& state) {
     for (auto* target : state.targets) validate(target);
     validate(select.having.get());
     for (auto& key : state.keys) if (key.target == PreparedSelectState::noTarget) validate(key.expression);
+    visitPreparedWindowKeys(state, validate);
 }
 
 static bool isSingleColumnPrimaryKey(const TableSchema&, const std::string&);
@@ -8612,10 +8639,8 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
             return QueryPlanner::makePreparedCursor(std::move(plan),descriptor->second);
         });
     state->evaluator.setCurrentDB(dbname);
-    prepareAggregateRoles(*state);
     state->windows=prepared_window_detail::collect(*select,*state->query,engine,dbname);
-    if (select->groupingClause && !state->windows.empty())
-        throw DbError("0A000", "window functions over this grouped stream are not yet supported");
+    prepareAggregateRoles(*state);
     state->windowStages=prepared_window_detail::stages(*select,*state->query,state->windows,engine,dbname);
     if (sourceSchema.partitionType != TableSchema::PartitionType::None &&
         !selectBodyOnly && select->limit && !select->withTies && select->orderBy.empty() &&

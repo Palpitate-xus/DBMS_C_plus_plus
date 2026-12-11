@@ -5919,7 +5919,10 @@ std::string whereUnknownFunctionError(const std::string& sql,
                 const auto name = SQLParser::toLower(call->funcName);
                 bool supported = name == "exists" || name == "in" ||
                     name == "not in" || name == "between" || name == "not between" ||
-                    name == "any" || name == "all";
+                    name == "any" || name == "all" ||
+                    // An unqualified GROUPING expression belongs to the
+                    // grouping binder, including in an aggregate FILTER.
+                    (call->schema.empty() && name == "grouping");
                 for (const auto* builtin : known) supported |= name == builtin;
                 supported |= functionResolver.hasScalarFunction(call);
                 if (!supported) { missing = call; return; }

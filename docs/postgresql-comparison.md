@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 小计筛选后再计算排名和累计值
+
+PostgreSQL 在分组、聚合与 `HAVING` 之后运行窗口函数。SQLite 将这些步骤放在内部子查询里，再用它的输出计算窗口。DuckDB 在物理计划中按兼容的排序条件归并窗口计算。本库把已产生的分组结果直接交给现有窗口步骤，并在能确认顺序一致时复用窗口的排序，省去最后再排序一次。[PostgreSQL 执行顺序](https://www.postgresql.org/docs/18/queries-table-expressions.html#QUERIES-WINDOW) · [SQLite 窗口实现](https://github.com/sqlite/sqlite/blob/master/src/window.c) · [DuckDB 窗口实现](https://duckdb.org/2025/02/14/window-flying)
+
+受测查询覆盖单表、连接、派生表和重复小计。窗口仍可能把分组结果保留在内存，尚不具备 PostgreSQL 的完整资源管理或任意聚合组合。[验证](test-report.md#grouped-window-20261211) · [性能报告](performance-report-2026-10-30.md#grouped-window-cost-20261211)
+
 ## 2026-12-11 · 分组后的十进制统计与去重
 
 PostgreSQL 18.6 分开累计小数的正数与负数，在求出最终结果前不会逐行往返转换成文本。需要去重的聚合可以先排序。SQLite 的 `decimal_sum()` 扩展也支持精确小数累计。DuckDB 的 `DECIMAL` 加法是精确的，但普通小数除法使用近似浮点数，不能直接作为此处平均值小数位数的参考。[PostgreSQL 十进制汇总](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c) · [PostgreSQL 去重聚合](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 十进制扩展](https://sqlite.org/floatingpoint.html#the_decimal_c_extension) · [DuckDB 小数类型](https://duckdb.org/docs/stable/sql/data_types/numeric.html#fixed-point-decimals)

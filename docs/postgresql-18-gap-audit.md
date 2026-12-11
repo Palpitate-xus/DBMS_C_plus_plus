@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 排名和累计读取分组结果
+
+受支持的窗口函数可读取从单表、连接、派生表及无表查询得到的小计。`HAVING` 先于窗口计算，窗口排序可直接引用汇总值或 `GROUPING()`，扩展协议使用实际绑定类型。窗口内存分批、通用集合聚合以及所有排序键的比较行为仍有缺口。`QRY-07`、`QRY-08` 均保持部分实现。[验证](test-report.md#grouped-window-20261211) · [性能报告](performance-report-2026-10-30.md#grouped-window-cost-20261211)
+
 ## 2026-12-11 · 精确累计及去重十进制金额
 
 已接入的连接和派生分组计划可以边读边算 `numeric` 的 `SUM` 和 `AVG`。这两项与 `COUNT` 的小数去重在数据较多时可分批写入临时文件。仍不具备 PostgreSQL 的完整数值范围、所有类型的聚合内排序和去重，`QRY-07` 继续为部分实现。[验证](test-report.md#prepared-numeric-reductions-20261211) · [性能报告](performance-report-2026-10-30.md#prepared-numeric-reductions-cost-20261211)
