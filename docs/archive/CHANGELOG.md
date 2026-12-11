@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 给包裹加上重量，照样能按订单编号快速查找
+
+包裹清单里多了一个重量字段，原来用于按订单编号快速查找的索引不用删掉重建。
+
+[使用说明](../MANUAL.md#change-record-fields-with-indexes) · [测试结果](../test-report.md#stored-record-index-dependencies-20261211) · [修改耗时](../performance-report-2026-10-30.md#stored-record-index-dependencies-cost-20261211)
+
 ## 2026-12-11 · 程序可以直接读取包裹清单里的数字和空项
 
 如果客户端以二进制格式读取清单，收到的编号还是整数，空项也不会丢，不用再自己从一段文字里拆出来。

@@ -4574,6 +4574,8 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 }
                 if (status == DBStatus::FOREIGN_KEY_VIOLATION)
                     throw DbError("23503", "foreign key constraint \"" + constraintName + "\" is violated by some row");
+                if (type == "unique" && status == DBStatus::DUPLICATE_KEY)
+                    throw DbError("23505", "could not create unique constraint \"" + constraintName + "\"");
                 if (!alterStatusOk(status, "Constraint")) return true;
                 if (type == "check") {
                     status = g_engine.alterTableSetConstraintDeferrability(

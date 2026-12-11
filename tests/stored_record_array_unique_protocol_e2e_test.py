@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Check unique keys on named record arrays, not on their display spellings."""
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+
+from compat import pg_diff_runner as runner
+from stored_record_array_evolution_protocol_e2e_test import array_body, literal
+
+
+def main():
+    client = runner.load_protocol_client()
+    reference = '--reference18' in sys.argv
+    upgrade = os.environ.get('DBMS_RECORD_UNIQUE_UPGRADE_FROM')
+    destination = os.path.abspath(runner.DBMS_MAIN)
+    server = None
+    if reference:
+        assert not upgrade
+        host, port, user, database, password = runner._reference_connection_settings()
+
+        def connect():
+            connection = socket.create_connection((host, port), timeout=runner.wire_timeout())
+            client.startup_reference(connection, user, database, password)
+            return connection
+
+        sock = connect()
+        runner.verify_reference_version(client, sock)
+    else:
+        if upgrade:
+            runner.DBMS_MAIN = os.path.abspath(upgrade)
+        server = runner.start_ours(client)
+
+        def connect():
+            connection = socket.create_connection(('127.0.0.1', server['port']), timeout=runner.wire_timeout())
+            client.startup(connection, 'alice', 'info')
+            return connection
+
+        sock = server['sock']
+
+    created = []
+    count = 0
+    item = 'typed_unique_item'
+    one = literal(array_body('(1.0,x)'))
+    equivalent = literal(array_body('(1.00,x)'))
+    two = literal(array_body('(2.0,x)'))
+    different_start = literal('[0:0]=' + array_body('(1.00,x)'))
+
+    def sql(query, tag=None, values=None, state=None, ready=b'I', connection=None):
+        nonlocal count
+        packets = client.simple_query(connection or sock, query)
+        result, error, message, _, actual = runner.decode_wire_result(packets)
+        assert (actual, error, packets[-1]) == (tag, state, (b'Z', ready)), (query, actual, error, message, packets)
+        if values is not None:
+            assert result == values, (query, result, values)
+        if state:
+            assert not result
+        count += 1
+        return result
+
+    def create(kind, name, definition):
+        sql(f'CREATE {kind} {name} {definition}', 'CREATE ' + kind.replace('UNIQUE ', ''))
+        created.append((kind, name))
+
+    def restart():
+        nonlocal sock
+        runner.restart_ours_after_crash(server, client)
+        sock = server['sock']
+
+    def order(name, keys):
+        sql(f'SELECT k FROM {name} ORDER BY k', f'SELECT {len(keys)}', [[str(k)] for k in keys])
+
+    try:
+        create('TYPE', item, 'AS (n numeric, label text)')
+        if upgrade:
+            create('TABLE', 'typed_unique_legacy', f'(k int PRIMARY KEY, parts {item}[])')
+            create('UNIQUE INDEX', 'typed_unique_legacy_key', 'ON typed_unique_legacy(parts)')
+            sql(f'INSERT INTO typed_unique_legacy VALUES (1,{one}),(2,{equivalent})', 'INSERT 0 2')
+            create('TABLE', 'typed_unique_legacy_pending', f'(k int PRIMARY KEY, parts {item}[])')
+            create('UNIQUE INDEX', 'typed_unique_legacy_pending_key', 'ON typed_unique_legacy_pending(parts)')
+            sql('CHECKPOINT', 'CHECKPOINT')
+            for key, value in ((1, one), (2, two)):
+                sql('BEGIN', 'BEGIN', ready=b'T')
+                sql(f'INSERT INTO typed_unique_legacy_pending VALUES ({key},{value})', 'INSERT 0 1', ready=b'T')
+                sql(f"PREPARE TRANSACTION 'legacy_array_{key}'", 'PREPARE TRANSACTION')
+            server['process'].args[0] = destination
+            restart()
+            sql("SET lock_timeout='300ms'", 'SET')
+            sql(f'INSERT INTO typed_unique_legacy_pending VALUES (9,{one})', state='55P03')
+            sql(f'INSERT INTO typed_unique_legacy_pending VALUES (9,{equivalent})', state='55P03')
+            sql("COMMIT PREPARED 'legacy_array_1'", 'COMMIT PREPARED')
+            sql(f'INSERT INTO typed_unique_legacy_pending VALUES (9,{two})', state='55P03')
+            sql("ROLLBACK PREPARED 'legacy_array_2'", 'ROLLBACK PREPARED')
+            sql(f'INSERT INTO typed_unique_legacy_pending VALUES (9,{equivalent})', state='23505')
+            sql(f'INSERT INTO typed_unique_legacy_pending VALUES (2,{two})', 'INSERT 0 1')
+            order('typed_unique_legacy_pending', [1, 2])
+            sql('RESET lock_timeout', 'RESET')
+            query = "SELECT oid FROM pg_class WHERE relname='typed_unique_legacy_key'"
+            oid = sql(query, 'SELECT 1')
+            [index_file] = Path(server['dir']).rglob('typed_unique_legacy_parts.idx')
+            before = (index_file.stat().st_ino, index_file.read_bytes())
+            sql('REINDEX INDEX typed_unique_legacy_key', state='23505')
+            sql('REINDEX TABLE typed_unique_legacy', state='23505')
+            sql(query, 'SELECT 1', oid)
+            assert (index_file.stat().st_ino, index_file.read_bytes()) == before
+            order('typed_unique_legacy', [1, 2])
+            sql('DELETE FROM typed_unique_legacy WHERE k=2', 'DELETE 1')
+            sql('REINDEX INDEX typed_unique_legacy_key', 'REINDEX')
+            sql(query, 'SELECT 1', oid)
+            sql(f'INSERT INTO typed_unique_legacy VALUES (2,{equivalent})', state='23505')
+
+        sql("SET work_mem='64kB'", 'SET')
+        create('TABLE', 'typed_unique_build', f'(k int PRIMARY KEY, parts {item}[])')
+        # All inputs have a long shared prefix on disk but may differ at the
+        # end of the record. A distinct decimal spelling is a true duplicate.
+        rows = [f"({k},ARRAY[ROW(1.0,repeat('x',220)||'{k}')::{item}])" for k in range(1, 129)]
+        for start in range(0, len(rows), 16):
+            sql('INSERT INTO typed_unique_build VALUES ' + ','.join(rows[start:start+16]), 'INSERT 0 16')
+        sql(f"INSERT INTO typed_unique_build VALUES (129,ARRAY[ROW(1.00,repeat('x',220)||'1')::{item}])", 'INSERT 0 1')
+        invalid_build = 'CREATE UNIQUE INDEX typed_unique_build_key ON typed_unique_build(parts)'
+        if reference:
+            sql(invalid_build, state='23505')
+        else:
+            fds = Path('/proc') / str(server['process'].pid) / 'fd'
+            root = Path(server['dir']).resolve()
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                done = workers.submit(sql, invalid_build, state='23505')
+                spilled = False
+                while not done.done() and not spilled:
+                    for fd in fds.iterdir():
+                        try:
+                            name = str(fd.readlink())
+                        except FileNotFoundError:
+                            continue
+                        if name.startswith(str(root / '.dbms-sort-')) and name.endswith(' (deleted)'):
+                            spilled = True
+                            break
+                    if not spilled:
+                        time.sleep(.002)
+                done.result()
+            assert spilled, 'the rejected index build did not exercise a real temporary sort file'
+        sql("SELECT relname FROM pg_class WHERE relname='typed_unique_build_key'", 'SELECT 0', [])
+        sql('ALTER TABLE typed_unique_build ADD CONSTRAINT typed_unique_build_check UNIQUE(parts)', state='23505')
+        sql('DELETE FROM typed_unique_build WHERE k=129', 'DELETE 1')
+        create('UNIQUE INDEX', 'typed_unique_build_key', 'ON typed_unique_build(parts)')
+        sql('REINDEX INDEX typed_unique_build_key', 'REINDEX')
+        order('typed_unique_build', range(1, 129))
+
+        create('TABLE', 'typed_unique_rows', f'(k int PRIMARY KEY, parts {item}[], mark int)')
+        create('UNIQUE INDEX', 'typed_unique_rows_key', 'ON typed_unique_rows(parts)')
+        sql(f'INSERT INTO typed_unique_rows VALUES (1,{one},0),(2,{two},0)', 'INSERT 0 2')
+        sql(f'INSERT INTO typed_unique_rows VALUES (3,{equivalent},0)', state='23505')
+        sql(f'UPDATE typed_unique_rows SET parts={equivalent} WHERE k=2', state='23505')
+        sql(f'UPDATE typed_unique_rows SET parts={equivalent} WHERE k=1', 'UPDATE 1')
+        sql(f'INSERT INTO typed_unique_rows VALUES (3,{one},0) ON CONFLICT (parts) DO NOTHING', 'INSERT 0 0')
+        sql(f'INSERT INTO typed_unique_rows VALUES (3,{one},7) ON CONFLICT (parts) DO UPDATE SET mark=excluded.mark RETURNING k,mark',
+            'INSERT 0 1', [['1','7']])
+        sql(f"INSERT INTO typed_unique_rows VALUES (3,{different_start},0),(4,'{{NULL}}',0),(5,NULL,0),(6,NULL,0)", 'INSERT 0 4')
+        sql("INSERT INTO typed_unique_rows VALUES (7,'{NULL}',0)", state='23505')
+        sql('REINDEX INDEX typed_unique_rows_key', 'REINDEX')
+
+        create('TABLE', 'typed_unique_composite', f'(k int PRIMARY KEY, bucket int, parts {item}[])')
+        sql(f'INSERT INTO typed_unique_composite VALUES (1,20,{one}),(2,21,{equivalent})', 'INSERT 0 2')
+        create('UNIQUE INDEX', 'typed_unique_composite_key', 'ON typed_unique_composite(bucket,parts)')
+        sql(f'INSERT INTO typed_unique_composite VALUES (3,20,{equivalent})', state='23505')
+        sql('UPDATE typed_unique_composite SET bucket=20 WHERE k=2', state='23505')
+        sql(f'INSERT INTO typed_unique_composite VALUES (3,20,{different_start})', 'INSERT 0 1')
+        sql('REINDEX INDEX typed_unique_composite_key', 'REINDEX')
+        sql('REINDEX TABLE typed_unique_composite', 'REINDEX')
+
+        create('TYPE', 'typed_unique_evolved_item', 'AS (n numeric, label text)')
+        create('TABLE', 'typed_unique_evolved', '(k int PRIMARY KEY, parts typed_unique_evolved_item[])')
+        sql(f'INSERT INTO typed_unique_evolved VALUES (1,{one})', 'INSERT 0 1')
+        sql('ALTER TYPE typed_unique_evolved_item ADD ATTRIBUTE ok boolean', 'ALTER TYPE')
+        evolved = literal(array_body('(1.000,x,)'))
+        sql(f'INSERT INTO typed_unique_evolved VALUES (2,{evolved})', 'INSERT 0 1')
+        sql('ALTER TABLE typed_unique_evolved ADD CONSTRAINT typed_unique_e_key UNIQUE(parts)', state='23505')
+        sql('DELETE FROM typed_unique_evolved WHERE k=2', 'DELETE 1')
+        sql('ALTER TABLE typed_unique_evolved ADD CONSTRAINT typed_unique_e_key UNIQUE(parts)', 'ALTER TABLE')
+        sql(f'INSERT INTO typed_unique_evolved VALUES (2,{evolved})', state='23505')
+        order('typed_unique_evolved', [1])
+
+        create('TABLE', 'typed_unique_deferred',
+               f'(k int PRIMARY KEY, parts {item}[], CONSTRAINT typed_unique_d_key UNIQUE(parts) DEFERRABLE INITIALLY DEFERRED)')
+        sql('BEGIN', 'BEGIN', ready=b'T')
+        sql(f'INSERT INTO typed_unique_deferred VALUES (1,{one}),(2,{equivalent})', 'INSERT 0 2', ready=b'T')
+        sql('COMMIT', state='23505')
+        order('typed_unique_deferred', [])
+        sql(f'INSERT INTO typed_unique_deferred VALUES (1,{one})', 'INSERT 0 1')
+        sql(f'INSERT INTO typed_unique_deferred VALUES (2,{equivalent})', state='23505')
+
+        create('TABLE', 'typed_unique_concurrent', f'(k int PRIMARY KEY, parts {item}[])')
+        create('UNIQUE INDEX', 'typed_unique_concurrent_key', 'ON typed_unique_concurrent(parts)')
+        with connect() as other, ThreadPoolExecutor(max_workers=1) as workers:
+            sql('BEGIN', 'BEGIN', ready=b'T')
+            sql(f'INSERT INTO typed_unique_concurrent VALUES (1,{one})', 'INSERT 0 1', ready=b'T')
+            waiting = workers.submit(sql, f'INSERT INTO typed_unique_concurrent VALUES (2,{equivalent})', state='23505', connection=other)
+            try:
+                waiting.result(timeout=.2)
+                raise AssertionError('an equivalent key did not wait for the first writer')
+            except TimeoutError:
+                pass
+            finally:
+                sql('COMMIT', 'COMMIT')
+            waiting.result(timeout=runner.wire_timeout())
+        order('typed_unique_concurrent', [1])
+
+        create('TYPE', 'typed_unique_json_item', 'AS (payload json)')
+        create('TABLE', 'typed_unique_json', '(k int PRIMARY KEY, bucket int, parts typed_unique_json_item[])')
+        create('UNIQUE INDEX', 'typed_unique_json_key', 'ON typed_unique_json(bucket,parts)')
+        json_key = literal(array_body('(1)'))
+        sql(f'INSERT INTO typed_unique_json VALUES (1,10,{json_key}),(2,20,{json_key})', 'INSERT 0 2')
+        # A JSON field has no ordering operator. Report the actual comparison
+        # failure, roll back the rejected row, and release the relation lock.
+        sql(f'INSERT INTO typed_unique_json VALUES (3,10,{json_key})', state='42883')
+        sql('UPDATE typed_unique_json SET bucket=10 WHERE k=2', state='42883')
+        with connect() as other:
+            sql(f'INSERT INTO typed_unique_json VALUES (3,30,{json_key})', 'INSERT 0 1', connection=other)
+        order('typed_unique_json', [1, 2, 3])
+
+        if server:
+            create('TABLE', 'typed_unique_modern_pending', f'(k int PRIMARY KEY, bucket int, parts {item}[])')
+            create('UNIQUE INDEX', 'typed_unique_modern_pending_key', 'ON typed_unique_modern_pending(bucket,parts)')
+            sql('CHECKPOINT', 'CHECKPOINT')
+            sql('BEGIN', 'BEGIN', ready=b'T')
+            sql(f'INSERT INTO typed_unique_modern_pending VALUES (1,10,{one})', 'INSERT 0 1', ready=b'T')
+            sql("PREPARE TRANSACTION 'modern_array'", 'PREPARE TRANSACTION')
+            restart()
+            sql("SET lock_timeout='300ms'", 'SET')
+            sql(f'INSERT INTO typed_unique_modern_pending VALUES (2,10,{equivalent})', state='55P03')
+            sql(f'INSERT INTO typed_unique_modern_pending VALUES (2,20,{equivalent})', 'INSERT 0 1')
+            sql("COMMIT PREPARED 'modern_array'", 'COMMIT PREPARED')
+            sql(f'INSERT INTO typed_unique_modern_pending VALUES (3,10,{equivalent})', state='23505')
+            order('typed_unique_modern_pending', [1, 2])
+            sql('RESET lock_timeout', 'RESET')
+            order('typed_unique_rows', [1, 2, 3, 4, 5, 6])
+            sql(f'INSERT INTO typed_unique_rows VALUES (9,{one},0)', state='23505')
+            order('typed_unique_composite', [1, 2, 3])
+
+        print(f'{count} checks passed for named record array unique keys.')
+    finally:
+        if server:
+            runner.stop_ours(server)
+            runner.DBMS_MAIN = destination
+        else:
+            try:
+                client.simple_query(sock, 'ROLLBACK')
+                for kind, name in reversed(created):
+                    client.simple_query(sock, f'DROP {kind.replace("UNIQUE ", "")} IF EXISTS {name}')
+            finally:
+                sock.close()
+
+
+if __name__ == '__main__':
+    main()

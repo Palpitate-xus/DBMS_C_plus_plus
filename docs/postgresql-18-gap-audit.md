@@ -1,12 +1,16 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-11 · 唯一约束按清单字段检查
+
+用有内存上限的排序检查已有数据，写入用实际字段比较，并在现有事务锁内等待同一键。普通唯一索引重建会发现旧目录中的重复项。通用约束、索引及记录类型等价尚未完成，`CONS-01`、`IDX-15`、`TYPE-16`、`TYPE-17` 保持部分实现。仍需完成可直接按字段顺序读取的持久索引键、相关主键和外键、部分或表达式索引以及有依赖索引时的字段重建。[验证](test-report.md#stored-record-array-unique-20261211) · [耗时](performance-report-2026-10-30.md#stored-record-array-unique-cost-20261211)
+
 ## 2026-12-11 · 清单写入排序临时文件时减少重复
 
 每个排序值最多保留 16 份可复用的类型说明，只引用完全相同的说明，超过上限仍按原方式单独写入。`QRY-06` 仍为部分实现。这项优化缩小了受测查询的低内存耗时，不代表与 PostgreSQL 的通用排序、并行或索引能力等价。[验证](test-report.md#typed-sort-type-sharing-20261211) · [同一 SQL 的前后对照](performance-report-2026-10-30.md#typed-sort-type-sharing-cost-20261211)
 
 ## 2026-12-11 · 命名记录数组按字段比较和排序
 
-普通表的受测 `SELECT`、`UPDATE`、`DELETE` 比较实际的数组及记录字段，而非显示字符串。排序可复用已解码的比较键并在实际写入临时文件后正确合并。`TYPE-16`、`TYPE-17`、`QRY-06` 保持部分实现。仍需解决相关索引的键格式、唯一性和类型变更重建。[验证](test-report.md#stored-record-array-comparison-20261211) · [耗时](performance-report-2026-10-30.md#stored-record-array-comparison-cost-20261211)
+普通表的受测 `SELECT`、`UPDATE`、`DELETE` 比较实际的数组及记录字段，而非显示字符串。排序可复用已解码的比较键并在实际写入临时文件后正确合并。`TYPE-16`、`TYPE-17`、`QRY-06` 保持部分实现。仍需解决持久索引的键格式和类型变更重建。[验证](test-report.md#stored-record-array-comparison-20261211) · [耗时](performance-report-2026-10-30.md#stored-record-array-comparison-cost-20261211)
 
 ## 2026-12-11 · 普通表有无关索引时也能改变记录字段
 

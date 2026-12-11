@@ -3999,7 +3999,22 @@ SELECT id FROM weighed_orders WHERE items = '{"(1.00,纸箱)"}' ORDER BY id;
 SELECT id FROM weighed_orders ORDER BY items, id;
 ```
 
-第一条查询返回 `1, 2`，第二条返回 `1, 2, 4, 3`。数据库依次比较清单里的记录和每条记录的字段，内容相同时还会区分清单的大小、维数和下标。受测查询及 `UPDATE`、`DELETE` 条件使用实际字段比较，不把已有索引里的文本键当成结果。这不等于相关索引已经能按清单排序或判断唯一性。[测试范围](test-report.md#stored-record-array-comparison-20261211)
+第一条查询返回 `1, 2`，第二条返回 `1, 2, 4, 3`。数据库依次比较清单里的记录和每条记录的字段，内容相同时还会区分清单的大小、维数和下标。受测查询及 `UPDATE`、`DELETE` 条件使用实际字段比较，不把已有索引里的文本键当成结果。查询仍不能用相关索引直接得到清单的排列顺序。[测试范围](test-report.md#stored-record-array-comparison-20261211)
+
+<a id="unique-record-arrays"></a>
+### 不允许重复的包裹清单
+
+沿用上面的 `weighed_orders`。这里的两条清单只差重量写法，第一条命令会被拒绝。删除确认不需要的重复行后，才可以建立唯一索引。
+
+```sql
+CREATE UNIQUE INDEX weighed_orders_unique_items ON weighed_orders(items);
+
+DELETE FROM weighed_orders WHERE id = 2;
+CREATE UNIQUE INDEX weighed_orders_unique_items ON weighed_orders(items);
+INSERT INTO weighed_orders VALUES (5, '{"(1.000,纸箱)"}');
+```
+
+最后一条也会返回重复错误 `23505`。整列为 `NULL` 的两行仍可同时存在，含空项的清单则按清单本身比较。若升级前已有唯一索引和重复数据，`REINDEX INDEX` 会拒绝重建并保留原索引，先确认并处理重复数据再试。此处仅说明普通表的单列或多列唯一约束及显式唯一索引，不涵盖清单主键、外键、部分索引或利用索引直接筛选或排序。[测试范围](test-report.md#stored-record-array-unique-20261211)
 
 <a id="batch-composite-attributes"></a>
 ### 一次添加、删除和修改字段

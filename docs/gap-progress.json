@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Use declared record-array equality for ordinary UNIQUE keys",
+      "gap_ids": ["CONS-01", "IDX-15", "TYPE-16", "TYPE-17"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_record_array_unique_protocol_e2e_test.py"],
+      "verification": [
+        "Compare actual fields during existing-row validation, standalone index rebuild, immediate writes, conflict arbitration and deferred checks. Use bounded sorted runs for index builds and the existing transactional locks without narrowing on display bytes.",
+        "Existing invalid keys fail reindex without replacing their files. Recovery fences legacy prepared writers until their decisions, and modern prepared locks retain their narrower scope after restart. The prefix key format is retained and cannot provide the typed lookup or sort. Primary and foreign keys on these types and dependent layout changes remain separate work."
+      ]
+    },
+    {
       "issue": "2026-12-11 Share identical immutable type descriptors within temporary sort values",
       "gap_ids": ["QRY-06"],
       "status": "partial",

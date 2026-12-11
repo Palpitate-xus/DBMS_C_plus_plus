@@ -41,6 +41,9 @@
 #include "common/SqlArrayText.h"
 #include "common/SqlRecordText.h"
 #include "expression/StoredRegtypeValue.h"
+#include "expression/StoredRecordArrayKeys.h"
+#include "executor/BoundedSortRuns.h"
+#include "executor/TypedSortSpill.h"
 #include "common/BooleanCodec.h"
 #include "common/CharacterColumn.h"
 #include "common/NetworkValue.h"
@@ -6163,6 +6166,84 @@ bool constraintNeedsCollationComparison(const TableSchema& table,
                    !columnUsesCanonicalEquality(table.cols[columnIndex]);
         });
 }
+
+// The legacy B-tree stores display bytes, possibly truncated. They are not
+// an equality key for a named record array. Read its frozen declaration
+// once, outside any heap callback, and compare the actual fields instead.
+bool possibleStoredRecordArrayKey(const Column& column) {
+    return column.isArray && column.isVariableLength && column.generatedKind != 'v' &&
+        column.domainName.empty() && column.enumValues.empty() &&
+        !TypeRegistry::instance().findType(column.dataType);
+}
+
+class StoredUniqueKeyComparison {
+public:
+    using Key = std::vector<ExprValue>;
+    StoredUniqueKeyComparison(StorageEngine& engine, const std::string& database,
+        const TableSchema& table, const std::vector<size_t>& columns, bool enabled = true)
+        : table_(table), columns_(columns) {
+        if (!enabled) return;
+        DatumMetadataContextPtr metadata;
+        for (size_t i = 0; i < columns.size(); ++i) {
+            const auto ordinal = columns[i];
+            const auto& column = table.cols.at(ordinal);
+            if (!possibleStoredRecordArrayKey(column)) continue;
+            if (!metadata) metadata = engine.prepareDatumMetadataContext(database, table.tablename);
+            const auto entry = metadata->columns.find(column.dataName);
+            const auto declaration = entry == metadata->columns.end() ? nullptr : entry->second;
+            if (!detail::storedRecordArrayElementDeclaration(table, ordinal, declaration)) continue;
+            if (declarations_.empty()) declarations_.resize(columns.size());
+            declarations_[i] = declaration;
+        }
+    }
+
+    bool typed() const { return !declarations_.empty(); }
+    bool typed(size_t i) const { return typed() && bool(declarations_[i]); }
+
+    ExprValue prepare(size_t i, std::string value) const {
+        if (!typed(i)) return ExprValue("", std::move(value));
+        const auto& column = table_.cols[columns_[i]];
+        ExprValue key(column.dataType + "[]", std::move(value));
+        key.collation = column.collation;
+        auto metadata = std::make_shared<CompoundDatum>();
+        metadata->type = declarations_[i];
+        metadata->storedRecordArrayText = true;
+        key.compound = std::move(metadata);
+        compound_value_detail::retainStoredRecordArrayKey(key);
+        return key;
+    }
+
+    Key prepare(const std::vector<std::string>& values) const {
+        Key result;
+        result.reserve(values.size());
+        for (size_t i = 0; i < values.size(); ++i) result.push_back(prepare(i, values[i]));
+        return result;
+    }
+
+    bool matches(size_t i, std::string existing, const ExprValue& candidate) const {
+        if (typed(i))
+            return ExprEvaluator::compareArrayValues(prepare(i, std::move(existing)), candidate) == 0;
+        return constraintColumnValuesEqual(table_.cols[columns_[i]], existing, candidate.value);
+    }
+
+    int compare(const Key& a, const Key& b) const {
+        for (size_t i = 0; i < columns_.size(); ++i) {
+            const auto& column = table_.cols[columns_[i]];
+            const int order = typed(i)
+                ? ExprEvaluator::compareArrayValues(a[i], b[i])
+                : columnUsesBinaryCollation(column)
+                    ? canonicalColumnKeyValue(column, a[i].value).compare(canonicalColumnKeyValue(column, b[i].value))
+                    : compareTextValues(column, a[i].value, b[i].value);
+            if (order) return order;
+        }
+        return 0;
+    }
+
+private:
+    const TableSchema& table_;
+    const std::vector<size_t>& columns_;
+    std::vector<DatumTypePtr> declarations_;
+};
 
 bool usesVersionedPrimaryKeyLocks(const TableSchema& table) {
     return table.formatVersion == DATA_FILE_FORMAT_VERSION &&
@@ -15777,16 +15858,32 @@ bool canDeferForeignKey(const TableSchema& table, const ForeignKey& key) {
     return param != table.storageParams.end() && param->second == "1";
 }
 
+constexpr int64_t legacyRecordKeyFence = std::numeric_limits<int64_t>::min();
+constexpr int64_t firstRawConstraintSlot = -(int64_t{1} << 62);
+
+std::string constraintLockResource(const TableSchema& table) {
+    // SQL relation names cannot contain NUL. Keep constraint locks separate
+    // from tuple and primary-key locks, including after PREPARE.
+    std::string resource(1, '\0');
+    resource += table.physicalRelationId ? "id:" + std::to_string(table.physicalRelationId)
+                                         : "name:" + table.tablename;
+    return resource;
+}
+
 template<class Value>
 DBStatus lockConstraintKey(LockManager& locks, const TableSchema& parent,
     const std::vector<size_t>& columns, Value valueAt, bool write, bool noWait = false,
     LockManager::RowLockCheckpoint* checkpoint = nullptr) {
     std::vector<std::pair<size_t, std::string>> key;
     key.reserve(columns.size());
+    bool canContainRecordArray = false;
     for (size_t i = 0; i < columns.size(); ++i) {
         const auto& column = parent.cols[columns[i]];
         // Only components with a canonical equality key can narrow the lock.
-        key.emplace_back(columns[i], foreignKeyHasCanonicalEquality(column)
+        // A record array can have equal values with different display bytes.
+        const bool recordArray = possibleStoredRecordArrayKey(column);
+        canContainRecordArray |= recordArray;
+        key.emplace_back(columns[i], foreignKeyHasCanonicalEquality(column) && !recordArray
             ? canonicalColumnKeyValue(column, valueAt(i)) : std::string());
     }
     std::sort(key.begin(), key.end());
@@ -15806,18 +15903,30 @@ DBStatus lockConstraintKey(LockManager& locks, const TableSchema& parent,
         appendNumber(value.size());
         for (unsigned char byte : value) append(byte);
     }
-    // SQL relation names cannot contain NUL. The prefix keeps these keys
-    // separate from tuple and primary-key locks, including after PREPARE.
-    std::string resource(1, '\0');
-    resource += parent.physicalRelationId ? "id:" + std::to_string(parent.physicalRelationId)
-                                          : "name:" + parent.tablename;
-    const auto slot = -1 - static_cast<int64_t>(hash & ((uint64_t{1} << 62) - 1));
+    const auto resource = constraintLockResource(parent);
+    const auto failure = [&] {
+        return locks.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
+    };
+    constexpr auto mask = (uint64_t{1} << 62) - 1;
+    if (canContainRecordArray) {
+        // Only recovered legacy writers hold this fence. Wait for their
+        // decision, then immediately restore the pre-probe ownership. Modern
+        // writers continue under the narrower, transaction-owned key lock.
+        const auto fence = locks.captureRowLock(resource, legacyRecordKeyFence);
+        const bool entered = noWait ? locks.rowLockExclusiveNoWait(resource, legacyRecordKeyFence)
+                                    : locks.rowLockExclusive(resource, legacyRecordKeyFence);
+        if (!entered) return failure();
+        if (!locks.restoreRowLock(fence)) return DBStatus::LOCK_CONFLICT;
+    }
+    const auto slot = canContainRecordArray
+        ? legacyRecordKeyFence + 1 + static_cast<int64_t>(hash % mask)
+        : -1 - static_cast<int64_t>(hash & mask);
     if (checkpoint) *checkpoint = locks.captureRowLock(resource, slot);
     const bool acquired = noWait
         ? (write ? locks.rowLockExclusiveNoWait(resource, slot) : locks.rowLockSharedNoWait(resource, slot))
         : (write ? locks.rowLockExclusive(resource, slot) : locks.rowLockShared(resource, slot));
     if (acquired) return DBStatus::OK;
-    return locks.lastRowLockWasDeadlock() ? DBStatus::DEADLOCK_DETECTED : DBStatus::LOCK_CONFLICT;
+    return failure();
 }
 
 template<class Frames, class Checks>
@@ -16046,7 +16155,10 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
     if (columns.empty() || std::any_of(columns.begin(), columns.end(),
             [&](size_t column) { return column >= table.len(); })) return DBStatus::CORRUPTED_DATA;
 
-    const bool canonical = std::all_of(columns.begin(), columns.end(), [&](size_t column) {
+    const StoredUniqueKeyComparison comparison(engine, database, table, columns);
+    const auto typedLess = [&](const auto& a, const auto& b) { return comparison.compare(a, b) < 0; };
+    std::map<StoredUniqueKeyComparison::Key, size_t, decltype(typedLess)> typedKeys(typedLess);
+    const bool canonical = !comparison.typed() && std::all_of(columns.begin(), columns.end(), [&](size_t column) {
         return columnUsesCanonicalEquality(table.cols[column]);
     });
     using Key = std::vector<std::string>;
@@ -16070,13 +16182,17 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
             continue;
         const BufferedNullRowBinding binding(table, nulls);
         for (size_t i = 0; i < columns.size(); ++i)
-            key[i] = engine.extractColumnValue(row, table, columns[i], database);
+            key[i] = comparison.typed(i)
+                ? detail::readStoredProjectionText(engine, database, table, columns[i], row)
+                : engine.extractColumnValue(row, table, columns[i], database);
         // Hold the affected keys through publication. Fetch the visibility
         // snapshot after waiting so an earlier committer's key is visible.
         const auto locked = lockConstraintKey(engine.getLockManager(), table, columns,
             [&](size_t i) -> const std::string& { return key[i]; }, true);
         if (locked != DBStatus::OK) return locked;
-        if (canonical) {
+        if (comparison.typed()) {
+            typedKeys.try_emplace(comparison.prepare(key), 0);
+        } else if (canonical) {
             for (size_t i = 0; i < columns.size(); ++i)
                 key[i] = canonicalColumnKeyValue(table.cols[columns[i]], key[i]);
             canonicalKeys.emplace(key, 0);
@@ -16086,7 +16202,7 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
             collatedKeys.emplace_back(key, 0);
         }
     }
-    if (canonicalKeys.empty() && collatedKeys.empty()) return DBStatus::OK;
+    if (canonicalKeys.empty() && collatedKeys.empty() && typedKeys.empty()) return DBStatus::OK;
     using PendingRemoval = std::pair<int64_t, uint32_t>;
     std::set<PendingRemoval> checkedRemovals;
     for (size_t pass = 1;; ++pass) {
@@ -16105,11 +16221,16 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
                     const bool isNull = binding.active() ? nulls[column] :
                         detail::storedRowColumnIsNull(engine, database, relation, table, rid, column);
                     if (isNull) return;
-                    auto value = engine.extractColumnValue(record, table, column, database);
+                    auto value = comparison.typed(i)
+                        ? detail::readStoredProjectionText(engine, database, table, column, record)
+                        : engine.extractColumnValue(record, table, column, database);
                     key[i] = canonical ? canonicalColumnKeyValue(table.cols[column], value) : std::move(value);
                 }
                 size_t* seenOnPass = nullptr;
-                if (canonical) {
+                if (comparison.typed()) {
+                    const auto match = typedKeys.find(comparison.prepare(key));
+                    if (match != typedKeys.end()) seenOnPass = &match->second;
+                } else if (canonical) {
                     const auto match = canonicalKeys.find(key);
                     if (match != canonicalKeys.end()) seenOnPass = &match->second;
                 } else {
@@ -16802,6 +16923,75 @@ static bool compositeIndexEntryFromBuffer(
         metadata, table, values, dbname, entry, &engine);
 }
 
+// Validate an affected UNIQUE declaration before publishing its ordinary
+// prefix tree. Spill full logical keys under work_mem, never normalized
+// prefixes or hashes. Non-record indexes keep their existing build path.
+static std::optional<DBStatus> validateStoredRecordUniqueIndex(StorageEngine& engine,
+        const std::string& database, const TableSchema& table,
+        const std::vector<size_t>& columns, bool rebuild = false) {
+    const StoredUniqueKeyComparison comparison(engine, database, table, columns);
+    if (!comparison.typed()) return {};
+    using Key = StoredUniqueKeyComparison::Key;
+    struct Codec {
+        size_t count;
+        size_t bytes(const Key& key) const {
+            using namespace typed_sort_detail;
+            size_t total = addBytes(sizeof(Key), multiplyBytes(key.capacity() - key.size(), sizeof(ExprValue)));
+            for (const auto& field : key) total = addBytes(total, valueBytes(field));
+            return total;
+        }
+        void write(sort_detail::Writer& writer, const Key& key) const {
+            for (const auto& field : key) typed_sort_detail::writeValue(writer, field);
+        }
+        Key read(sort_detail::Reader& reader) const {
+            Key result;
+            result.reserve(count);
+            for (size_t i = 0; i < count; ++i) result.push_back(typed_sort_detail::readValue(reader));
+            return result;
+        }
+    };
+    const auto less = [&comparison](const Key& a, const Key& b) { return comparison.compare(a, b) < 0; };
+    const auto* session = currentSession();
+    const size_t kb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto budget = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
+    sort_detail::BoundedRuns<Key, Codec, decltype(less)> runs(budget, Codec{columns.size()}, less, std::nullopt,
+        [](auto& batch, const auto& compare) {
+            size_t comparisons = 0;
+            std::sort(batch.begin(), batch.end(), [&](const auto& a, const auto& b) {
+                if ((comparisons++ & 127U) == 0) checkForQueryInterrupt();
+                return compare(a, b);
+            });
+        });
+    std::vector<bool> nulls(table.len());
+    if (!engine.forEachRow(database, table.tablename,
+            [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
+                const ScannedNullRowBinding binding(table, nulls, data, length);
+                const auto rid = StorageEngine::encodeRid(page, slot);
+                for (const auto column : columns) {
+                    if (binding.active() ? nulls[column] :
+                        detail::storedRowColumnIsNull(engine, database, table.tablename, table, rid, column)) return;
+                }
+                std::string row(data, length);
+                Key key;
+                key.reserve(columns.size());
+                for (size_t i = 0; i < columns.size(); ++i) {
+                    const auto column = columns[i];
+                    key.push_back(comparison.prepare(i, comparison.typed(i) ?
+                        detail::readStoredProjectionText(engine, database, table, column, row) :
+                        engine.extractColumnValue(row, table, column, database)));
+                }
+                runs.add(std::move(key));
+            }, nullptr, {}, !rebuild, rebuild)) return DBStatus::IO_ERROR;
+    runs.finish();
+    Key previous, current;
+    if (!runs.next(previous)) return DBStatus::OK;
+    while (runs.next(current)) {
+        if (comparison.compare(previous, current) == 0) return DBStatus::DUPLICATE_KEY;
+        previous.swap(current);
+    }
+    return DBStatus::OK;
+}
+
 DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string& tablename,
                                      const std::string& colname, bool ascending,
                                      const std::vector<std::string>& includeCols,
@@ -16922,6 +17112,16 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
         }
     }
 
+    std::optional<DBStatus> typedValidation;
+    if (unique) {
+        try { typedValidation = validateStoredRecordUniqueIndex(*this, dbname, tbl, {colIdx}); }
+        catch (...) { lockManager_.unlock(tablename); throw; }
+        if (typedValidation && *typedValidation != DBStatus::OK) {
+            lockManager_.unlock(tablename);
+            return *typedValidation;
+        }
+    }
+
     // Build index from existing data using page-based iteration
     BPTree* idx = loadBtreeIndex(
         secondaryIndexCache_, dbname + "/" + tablename + "/" + physicalIndexKey,
@@ -16959,7 +17159,7 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
             entriesValid = false;
             return;
         }
-        if (unique) {
+        if (unique && !typedValidation) {
             const int64_t rid = encodeRid(pageId, slotId);
             if (!(tbl.cols[colIdx].isNull && dbms::detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, rid, colIdx))) {
                 const std::string value = extractColumnValue(
@@ -17230,6 +17430,16 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
         return DBStatus::INVALID_VALUE;
     }
 
+    std::optional<DBStatus> typedValidation;
+    if (unique) {
+        try { typedValidation = validateStoredRecordUniqueIndex(*this, dbname, tbl, columnIndices); }
+        catch (...) { lockManager_.unlock(tablename); throw; }
+        if (typedValidation && *typedValidation != DBStatus::OK) {
+            lockManager_.unlock(tablename);
+            return *typedValidation;
+        }
+    }
+
     // Build index from existing data
     BPTree* idx = loadBtreeIndex(
         secondaryIndexCache_, dbname + "/" + tablename + "/C/" + indexName,
@@ -17267,7 +17477,7 @@ DBStatus StorageEngine::createCompositeIndex(const std::string& dbname,
             entriesValid = false;
             return;
         }
-        if (unique) {
+        if (unique && !typedValidation) {
             const int64_t rid = encodeRid(pageId, slotId);
             std::vector<std::string> key;
             key.reserve(columnIndices.size());
@@ -17810,6 +18020,28 @@ DBStatus StorageEngine::rebuildTableIndexes(
          std::any_of(compositeIndexes.begin(), compositeIndexes.end(),
                     [](const auto& i) { return !i.whereCondition.empty(); })))
         return DBStatus::FEATURE_NOT_SUPPORTED;
+
+    // Old releases could admit two different byte spellings of the same
+    // logical key. Validate exactly the versions that the replacement will
+    // index, before staging or replacing any live files.
+    const auto validateUnique = [&](const auto& names) {
+        std::vector<size_t> columns;
+        columns.reserve(names.size());
+        for (const auto& name : names) {
+            const auto column = std::find_if(tbl.cols.begin(), tbl.cols.end(),
+                [&](const auto& item) { return item.dataName == name; });
+            if (column == tbl.cols.end()) return DBStatus::CORRUPTED_DATA;
+            columns.push_back(static_cast<size_t>(column - tbl.cols.begin()));
+        }
+        return validateStoredRecordUniqueIndex(*this, dbname, tbl, columns, true).value_or(DBStatus::OK);
+    };
+    for (const auto& metadata : secondaryIndexes) if (metadata.isUnique && !metadata.isExpression) {
+        if (const auto status = validateUnique(std::array<std::string,1>{metadata.name}); status != DBStatus::OK)
+            return status;
+    }
+    for (const auto& metadata : compositeIndexes) if (metadata.isUnique) {
+        if (const auto status = validateUnique(metadata.columns); status != DBStatus::OK) return status;
+    }
     const std::string tableKey = dbname + "/" + tablename;
 
     // Build every replacement beside the live files. The metadata lock keeps
@@ -29078,12 +29310,19 @@ DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
     // Adding a constraint validates the rows that already exist. Publishing
     // metadata without this scan leaves a table that advertises uniqueness
     // while retaining duplicate keys from before the ALTER statement.
+    std::optional<DBStatus> typedValidation;
+    try { typedValidation = validateStoredRecordUniqueIndex(*this, dbname, tbl, colIndices); }
+    catch (...) { lockManager_.unlock(tablename); throw; }
+    if (typedValidation && *typedValidation != DBStatus::OK) {
+        lockManager_.unlock(tablename);
+        return *typedValidation;
+    }
     const bool needsCollationScan =
         constraintNeedsCollationComparison(tbl, colIndices);
     std::set<std::vector<std::string>> seenBinaryKeys;
     std::vector<std::vector<std::string>> seenCollatedKeys;
     bool duplicate = false;
-    const bool scanOk = forEachRow(
+    const bool scanOk = typedValidation || forEachRow(
         dbname, tablename,
         [&](uint32_t pageId, uint16_t slotId, const char* data, size_t len) {
             if (duplicate) return;
@@ -34385,6 +34624,8 @@ DBStatus StorageEngine::insertInternal(
             });
         const auto integerKey = storedUniqueIntegerKey(tbl, columns, values);
         const auto primaryKey = checkingPrimary ? std::optional{tbl.buildPKValue(actualValues)} : std::nullopt;
+        const StoredUniqueKeyComparison comparison(*this, dbname, tbl, columns, !checkingPrimary);
+        const auto typedKey = comparison.typed() ? comparison.prepare(values) : StoredUniqueKeyComparison::Key{};
         return checkImmediateUniqueKey(*this, tbl, columns, values,
             [&] { return foreignKeyReadView(); },
             [&](const ReadView& view, const auto& visit) {
@@ -34462,8 +34703,12 @@ DBStatus StorageEngine::insertInternal(
                     const auto column = columns[i];
                     const bool isNull = binding.active() ? nulls[column] :
                         detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, rid, column);
-                    if (isNull || !constraintColumnValuesEqual(tbl.cols[column],
-                            extractColumnValue(row, tbl, column, dbname), values[i])) return false;
+                    if (isNull) return false;
+                    auto existing = comparison.typed(i)
+                        ? detail::readStoredProjectionText(*this, dbname, tbl, column, row)
+                        : extractColumnValue(row, tbl, column, dbname);
+                    if (comparison.typed() ? !comparison.matches(i, std::move(existing), typedKey[i]) :
+                            !constraintColumnValuesEqual(tbl.cols[column], existing, values[i])) return false;
                 }
                 return true;
             }, conflictSnapshot, stored && canReleaseInsertRelation ? &holdsInsertRelationLock : nullptr,
@@ -35494,7 +35739,13 @@ DBStatus StorageEngine::insertInternal(
         throw;
     }
 
-    const DBStatus uniqueStatus = conflictArbiter ? DBStatus::OK : validateFinalUniqueKeys();
+    DBStatus uniqueStatus = DBStatus::OK;
+    try {
+        if (!conflictArbiter) uniqueStatus = validateFinalUniqueKeys();
+    } catch (...) {
+        unlockTable();
+        throw;
+    }
     if (uniqueStatus != DBStatus::OK) {
         if (uniqueStatus == DBStatus::DUPLICATE_KEY) saveExcludedRow();
         unlockTable();
@@ -42492,13 +42743,14 @@ DBStatus StorageEngine::updateInternal(
         }
 
         std::vector<DeferredCheck> pendingDeferredUniqueChecks;
-        const auto validateUniqueUpdate = [&](
+        const auto validateUniqueUpdateImpl = [&](
                 const std::vector<size_t>& columns,
-                const std::string& constraintName, bool primary = false) -> DBStatus {
+                const std::string& constraintName, bool primary) -> DBStatus {
             if (columns.empty()) return DBStatus::OK;
             std::vector<std::string> newValues;
             newValues.reserve(columns.size());
             bool keyChanged = false;
+            const StoredUniqueKeyComparison comparison(*this, dbname, tbl, columns, !primary);
             for (const size_t columnIndex : columns) {
                 if (columnIndex >= tbl.len()) return DBStatus::CORRUPTED_DATA;
                 // UNIQUE permits multiple SQL NULLs. Empty non-NULL strings
@@ -42519,6 +42771,7 @@ DBStatus StorageEngine::updateInternal(
                 }
             }
             if (!keyChanged) return DBStatus::OK;
+            const auto typedKey = comparison.typed() ? comparison.prepare(newValues) : StoredUniqueKeyComparison::Key{};
 
             const auto timing = declaredConstraintTiming(tbl, constraintName);
             if (context.inTransaction && context.txnDB == dbname && timing &&
@@ -42558,9 +42811,12 @@ DBStatus StorageEngine::updateInternal(
                     const size_t columnIndex = columns[valueIndex];
                     const bool isNull = binding.active() ? uniqueScanNulls[columnIndex] :
                         detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, otherRid, columnIndex);
-                    if (isNull || !constraintColumnValuesEqual(tbl.cols[columnIndex],
-                            extractColumnValue(otherRow, tbl, columnIndex, dbname),
-                            newValues[valueIndex])) return false;
+                    if (isNull) return false;
+                    auto existing = comparison.typed(valueIndex)
+                        ? detail::readStoredProjectionText(*this, dbname, tbl, columnIndex, otherRow)
+                        : extractColumnValue(otherRow, tbl, columnIndex, dbname);
+                    if (comparison.typed() ? !comparison.matches(valueIndex, std::move(existing), typedKey[valueIndex]) :
+                            !constraintColumnValuesEqual(tbl.cols[columnIndex], existing, newValues[valueIndex])) return false;
                 }
                 return true;
             };
@@ -42598,6 +42854,18 @@ DBStatus StorageEngine::updateInternal(
             if (duplicate) return DBStatus::DUPLICATE_KEY;
             if (!alreadyRecordedForRow) statementPrimaryKeys.emplace_back(rid, std::move(newValues));
             return DBStatus::OK;
+        };
+
+        const auto validateUniqueUpdate = [&](const std::vector<size_t>& columns,
+                const std::string& constraintName, bool primary = false) -> DBStatus {
+            try { return validateUniqueUpdateImpl(columns, constraintName, primary); }
+            catch (...) {
+                if (holdsUpdateTableLock) {
+                    lockManager_.unlock(tablename);
+                    holdsUpdateTableLock = false;
+                }
+                throw;
+            }
         };
 
         if (!primaryColumns.empty() && !compoundPrimary) {
@@ -57063,7 +57331,7 @@ static bool readPreparedRecord(const std::filesystem::path& path,
                                PreparedTransactionRecord& record);
 static bool removePreparedFileDurably(const std::filesystem::path& target);
 
-static bool appendRecoveredPrimaryKeyLocks(StorageEngine& engine,
+static bool appendRecoveredConstraintLocks(StorageEngine& engine,
         const std::filesystem::path& path, const std::string& database,
         std::vector<LockManager::PreparedLockInfo>& locks) {
     PreparedTransactionRecord record;
@@ -57078,8 +57346,29 @@ static bool appendRecoveredPrimaryKeyLocks(StorageEngine& engine,
 
     for (const auto& item : record.log) {
         auto found = tables.find(item.tableName);
-        if (found == tables.end())
+        if (found == tables.end()) {
             found = tables.emplace(item.tableName, engine.getTableSchema(database, item.tableName)).first;
+            const auto& table = found->second;
+            if (std::any_of(table.cols.begin(), table.cols.end(), possibleStoredRecordArrayKey)) {
+                const auto resource = constraintLockResource(table);
+                const auto first = recordedKeys.lower_bound({resource, legacyRecordKeyFence + 1});
+                const bool holdsTypedKey = first != recordedKeys.end() && first->first == resource &&
+                    first->second < firstRawConstraintSlot;
+                if (!holdsTypedKey && recordedKeys.emplace(resource, legacyRecordKeyFence).second) {
+                    // Old files record a lock on the text spelling. Neither
+                    // its hash nor undo payload certifies all equivalent
+                    // spellings, so fence their table until these xids decide.
+                    // Multiple previously prepared transactions can coexist.
+                    Lock fence;
+                    fence.kind = Lock::Kind::Row;
+                    fence.dbname = database;
+                    fence.table = resource;
+                    fence.rid = legacyRecordKeyFence;
+                    fence.mode = LockManager::LockMode::Shared;
+                    locks.push_back(std::move(fence));
+                }
+            }
+        }
         const auto& table = found->second;
         const auto ordinal = primary_key_index::singleKeyColumn(table);
         // Earlier builds already recorded locks for text and compound
@@ -57853,7 +58142,7 @@ bool StorageEngine::recoverAllDatabases() {
         if (!inDoubtPreparedXids.count(key)) continue;
         const auto lockIt = preparedLocksByTxn.find(key);
         if (lockIt == preparedLocksByTxn.end() ||
-            !appendRecoveredPrimaryKeyLocks(*this, path, key.first, lockIt->second) ||
+            !appendRecoveredConstraintLocks(*this, path, key.first, lockIt->second) ||
             !lockManager_.restorePreparedLocks(key.second, key.first, lockIt->second)) {
             std::cerr << "[recovery] failed to restore prepared locks for "
                       << key.first << ":" << key.second << std::endl;
