@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 判断部分索引是否覆盖查询
+
+PostgreSQL 会证明查询条件为真时，索引条件也为真。它递归处理逻辑条件，并通过 B 树运算符关系检查比较的边界。SQLite 主要检查逻辑项是否匹配，以及比较条件能否保证列不为空。DuckDB 的 ART 查找面向少量匹配行，其列组范围摘要可跳过数据块。[PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/predtest.c) · [PostgreSQL 部分索引](https://www.postgresql.org/docs/18/indexes-partial.html) · [SQLite 的两条规则](https://sqlite.org/partialindex.html#queries_using_partial_indexes) · [DuckDB 索引](https://duckdb.org/docs/2.0/guides/performance/indexing)
+
+本库把支持的整数和布尔条件表示成允许的值范围，同时单独处理空值。只有这些范围能保证索引条件为真，才会读取部分索引。当前支持单键等值或受支持的时间范围。任意表达式的推导、只扫描部分索引全部条目以及更一般的部分索引选择仍待补齐。[测试](test-report.md#partial-btree-scan-20261211) · [性能报告](performance-report-2026-10-30.md#partial-btree-scan-cost-20261211)
+
 ## 2026-12-11 · 给固定时区的时间段建索引
 
 PostgreSQL 18.6 可以为不可变的表达式建立索引，并在写入时维护已经算好的键。SQLite 用查询表达式和索引表达式的结构匹配来选择索引。DuckDB 的 ART 扫描要求索引是单个原始列，而它还可利用每组数据的最小值和最大值剪枝。本库把内置 `date_trunc` 的受支持写法绑定到具体列、时间单位和固定时区，并把计算出的时间保存到 B 树。[PostgreSQL 表达式索引](https://www.postgresql.org/docs/18/indexes-expressional.html) · [PostgreSQL 建索引规则](https://www.postgresql.org/docs/18/sql-createindex.html) · [SQLite 表达式索引](https://sqlite.org/expridx.html) · [DuckDB 索引](https://duckdb.org/docs/2.0/guides/performance/indexing)

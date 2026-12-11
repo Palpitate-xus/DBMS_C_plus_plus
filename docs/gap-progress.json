@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Prove coverage before reading partial B-trees",
+      "gap_ids": ["IDX-10", "IDX-03", "OPT-04"],
+      "status": "partial",
+      "evidence": ["src/commands/PartialBtreePredicate.h", "src/commands/TableManage.cpp", "src/executor/ExecutionPlan.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/partial_btree_scan_protocol_e2e_test.py", "tests/pg_index_predicate_protocol_e2e_test.py", "tests/date_trunc_expression_index_protocol_e2e_test.py"],
+      "verification": [
+        "Prove the stored predicate using bound integer, boolean and null constraints. Require coverage in every admitted branch of an OR, and check the live index definition and snapshot before reading bounded candidates.",
+        "Pass 84 local and 59 PostgreSQL 18.6 checks, including exact BIGINT boundaries, predicate membership changes, old snapshots and forced recovery. Fix ordinary SELECT and EXPLAIN ANALYZE both counting one of three matches in the simple uncovered example. Pass 24 of 25 related test entries. The cast fixture retains 51 pre-existing reference differences with exact baseline output parity.",
+        "With the same indexes present in both builds, two selective queries read one candidate rather than scanning 512 rows. Median times fall from 88.53 to 27.67 ms and from 466.24 to 48.15 ms. Record the uncovered scan and the new long tails.",
+        "Keep general expressions, unique partial indexes, multi-key coverage and ordered partial-index pages open."
+      ]
+    },
+    {
       "issue": "2026-12-11 Index date_trunc results in a fixed time zone",
       "gap_ids": ["IDX-10", "IDX-03", "OPT-04", "CAT-03"],
       "status": "partial",

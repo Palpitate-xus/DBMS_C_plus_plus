@@ -5089,6 +5089,22 @@ SELECT pg_catalog.pg_get_indexdef('public.orders_customer_idx'::regclass::oid);
 
 输出包括列名、类型和定义。`Key?` 表示这一列是否用来查找。用 `INCLUDE` 附带的列排在键列后面，显示为 `no`。表列改名后，索引列名保留创建时的名称，定义列显示当前表列名。 [测试报告](test-report.md#index-attributes-20261124)
 
+<a id="query-with-partial-index"></a>
+
+### 在未发货的订单里按编号查找
+
+假设 `orders.order_no` 是整数，`shipped` 是布尔值。下面的索引只记录发货标记为 `false` 的订单。
+
+```sql
+CREATE INDEX orders_waiting_idx ON orders (order_no) WHERE shipped = false;
+
+SELECT order_no
+FROM orders
+WHERE order_no = 420 AND NOT shipped;
+```
+
+如果查询只写 `order_no = 420`，结果还可能包含已经发货的订单，数据库需要从能覆盖这些订单的来源查找。发货标记为空的订单也和标记为 `false` 的订单分开处理。[支持范围](compatibility-contract.md#partial-btree-query-scope) · [测试结果](test-report.md#partial-btree-scan-20261211)
+
 ### 查看部分索引的条件
 
 部分索引只收录满足 `WHERE` 条件的记录。先查询 `orders_stock_idx` 的索引编号，再将第二条查询中的编号换成查到的值。

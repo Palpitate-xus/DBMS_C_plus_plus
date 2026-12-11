@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-11 · 可从部分索引查找符合条件的记录
+
+如果按编号查未发货的订单，数据库可以使用只覆盖未发货订单的索引。受支持的时间范围和 `date_trunc` 查询也可用这种方式。数据库在读取之前确认覆盖范围，读到候选后再核对原条件。[用法](MANUAL.md#query-with-partial-index) · [验证](test-report.md#partial-btree-scan-20261211) · [耗时](performance-report-2026-10-30.md#partial-btree-scan-cost-20261211)
+
 ## 2026-12-11 · 按某地的日期查日志可以建索引
 
 普通持久表可以索引 `date_trunc` 计算出的时间段起点，包括纽约等明确指定的时区。查找少量记录时，可使用同一表达式定位。写入和修改会更新索引，重启、重建索引和给原列改名后可以继续使用。[用法](MANUAL.md#date-trunc-expression-index) · [验证](test-report.md#date-trunc-expression-index-20261211) · [耗时](performance-report-2026-10-30.md#date-trunc-expression-index-cost-20261211)

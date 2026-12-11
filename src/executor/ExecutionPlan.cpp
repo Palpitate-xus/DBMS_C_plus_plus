@@ -7546,6 +7546,7 @@ public:
         if (error) std::rethrow_exception(error);
     }
     std::string preparedPlanNodeName() const override {
+        if (!range_.partialPredicate.empty()) return "PartialBtreeScan";
         if (!range_.expressionIndex.empty()) return "TemporalExpressionIndexScan";
         if (range_.key == StoredBtreeRange::Key::ObjectNumber) return order_ ? "OidIndexPage" : "OidRangeScan";
         if (range_.key == StoredBtreeRange::Key::ZonedClock) return order_ ? "ZonedClockIndexPage" : "ZonedClockRangeScan";
@@ -11247,6 +11248,14 @@ IndexScanOp::IndexScanOp(StorageEngine* engine, const std::string& dbname,
     : engine_(engine), dbname_(dbname), tablename_(tablename),
       colname_(colname), value_(value), referenceInputOid_(referenceInputOid) {}
 
+static std::vector<std::string> fullSecondaryBtreeColumns(const StorageEngine& engine,
+        const std::string& database, const std::string& table) {
+    std::vector<std::string> columns;
+    for (const auto& index : engine.getIndexMetadata(database, table))
+        if (!index.isExpression && index.whereCondition.empty()) columns.push_back(index.name);
+    return columns;
+}
+
 bool IndexScanOp::open() {
     usedIndex_ = false;
     referenceEqualityOid_.reset();
@@ -11298,7 +11307,7 @@ bool IndexScanOp::open() {
     }
     isPK_ = isSingleColumnPrimaryKey(tbl_, colname_);
     if (pkIdx < tbl_.len() && !isPK_) {
-        const auto indexedColumns = engine_->getIndexedColumns(dbname_, tablename_);
+        const auto indexedColumns = fullSecondaryBtreeColumns(*engine_, dbname_, tablename_);
         if (std::find(indexedColumns.begin(), indexedColumns.end(), colname_) ==
             indexedColumns.end()) {
             throw DbError("0A000", "single-column index scan cannot use a "
@@ -11337,6 +11346,12 @@ bool IndexScanOp::open() {
     engine_->noteQuerySnapshot();
     const auto beforeFence=engine_->indexReadSnapshotFence(dbname_);
     if(key.empty())return heapFallback();
+    if (!isPK_) {
+        const auto indexes = engine_->getIndexMetadata(dbname_, tablename_);
+        if (std::any_of(indexes.begin(), indexes.end(), [&](const auto& index) {
+                return !index.isExpression && index.name == colname_ && !index.whereCondition.empty();
+            })) return heapFallback();
+    }
     BPTree* idx = isPK_
         ? engine_->getPKIndex(dbname_, tablename_)
         : engine_->getSecondaryIndex(dbname_, tablename_, colname_);
@@ -11521,16 +11536,12 @@ static bool collectEqualityIndexCandidates(
         return true;
     }
 
-    auto* index = engine->getSecondaryIndex(dbname, tablename, condition.colName);
-    if (!index) {
-        const auto indexedColumns = engine->getIndexedColumns(dbname, tablename);
-        if (std::find(indexedColumns.begin(), indexedColumns.end(),
-                      condition.colName) != indexedColumns.end()) {
-            throw DbError("XX001", "could not open B-tree index for relation \"" +
-                tablename + "\"");
-        }
+    const auto indexedColumns = fullSecondaryBtreeColumns(*engine, dbname, tablename);
+    if (std::find(indexedColumns.begin(), indexedColumns.end(), condition.colName) == indexedColumns.end())
         return false;
-    }
+    auto* index = engine->getSecondaryIndex(dbname, tablename, condition.colName);
+    if (!index)
+        throw DbError("XX001", "could not open B-tree index for relation \"" + tablename + "\"");
     for (int64_t rid : lookupBtreeMultiChecked(index, indexValue))
         candidates.insert(rid);
     return true;
@@ -16828,7 +16839,7 @@ struct PlanningRelationMetadata {
     std::optional<std::vector<std::string>> btrees{}, hashes{}, blooms{}, gists{};
 
     const std::vector<std::string>& btreeColumns() {
-        if (!btrees) btrees = engine->getIndexedColumns(context.dbname, context.tablename);
+        if (!btrees) btrees = fullSecondaryBtreeColumns(*engine, context.dbname, context.tablename);
         return *btrees;
     }
     const std::vector<std::string>& hashColumns() {
@@ -17854,8 +17865,8 @@ OpPtr QueryPlanner::buildJoinPlan(StorageEngine* engine, const std::string& dbna
     size_t rightRows = plannerRowEstimate(engine, dbname, rightTable);
 
     // Check if join keys are indexed (candidate for MergeJoin)
-    auto leftIdxCols = engine->getIndexedColumns(dbname, leftTable);
-    auto rightIdxCols = engine->getIndexedColumns(dbname, rightTable);
+    auto leftIdxCols = fullSecondaryBtreeColumns(*engine, dbname, leftTable);
+    auto rightIdxCols = fullSecondaryBtreeColumns(*engine, dbname, rightTable);
     bool leftColIndexed = (std::find(leftIdxCols.begin(), leftIdxCols.end(), leftCol) != leftIdxCols.end());
     bool rightColIndexed = (std::find(rightIdxCols.begin(), rightIdxCols.end(), rightCol) != rightIdxCols.end());
     std::optional<TableSchema> loadedLeft, loadedRight;
@@ -19244,7 +19255,7 @@ static bool indexProvidesOrdering(StorageEngine* engine, const std::string& dbna
             return true;
     }
     // Secondary index provides ordering on indexed columns.
-    auto idxCols = engine->getIndexedColumns(dbname, tablename);
+    auto idxCols = fullSecondaryBtreeColumns(*engine, dbname, tablename);
     return std::find(idxCols.begin(), idxCols.end(), orderCol) != idxCols.end();
 }
 

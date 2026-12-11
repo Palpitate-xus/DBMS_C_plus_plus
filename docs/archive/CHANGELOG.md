@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 按当地时间查日志，可以用已有索引
+
+日志按 UTC 保存时，可以直接用纽约时间查某一刻的记录。数据库会换算时间，再用日志的时间索引查找。遇到夏令时切换，也会检查所有可能匹配的时间。
+
+[用法示例](../MANUAL.md#mixed-timestamp-index) · [测试结果](../test-report.md#mixed-timestamp-index-20261211) · [耗时对照](../performance-report-2026-10-30.md#mixed-timestamp-index-cost-20261211)
+
 ## 2026-12-11 · 当地时间可以和 UTC 时间直接比较
 
 把数据库连接的时区设为纽约后，查询会把冬天的当地零点和 UTC 的早上 5 点当成同一时刻。

@@ -24,13 +24,14 @@ std::optional<std::string> constantStoredZonedClockInput(StorageEngine& engine,
 void validateStoredZonedClockComparisonInput(const Column& column, const std::string& value);
 
 struct StoredBtreeRange {
-    enum class Key { ZonedClock, ObjectNumber, Clock, Timestamp, ZonedTimestamp, Date };
+    enum class Key { ZonedClock, ObjectNumber, Clock, Timestamp, ZonedTimestamp, Date, IntegerPoint };
     std::string column;
     int64_t lower = INT64_MIN;
     int64_t upper = INT64_MAX;
     Key key = Key::ZonedClock;
     bool needsPredicateRecheck = false;
     std::string expressionIndex;
+    std::string partialPredicate;
 
     static StoredBtreeRange fullDomain(std::string column, Key key);
     bool matches(const std::string& value) const;
@@ -59,6 +60,10 @@ std::optional<int64_t> storedBtreeCursorKey(StorageEngine& engine, const std::st
 std::optional<StoredBtreeRange> storedBtreeRange(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const Expr* predicate,
     size_t sourceOrdinal, bool includeFullDomain = false, const PreparedQuery* query = nullptr);
+
+std::optional<StoredBtreeRange> storedPartialBtreeRange(StorageEngine& engine,
+    const std::string& database, const TableSchema& schema, const Expr* predicate,
+    size_t sourceOrdinal, const PreparedQuery& query);
 
 std::optional<StoredBtreeRange> storedBtreeRange(StorageEngine& engine,
     const std::string& database, const TableSchema& schema,

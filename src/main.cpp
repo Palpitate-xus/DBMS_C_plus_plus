@@ -6274,6 +6274,11 @@ static bool canPlanInheritedGroupForExplain(const dbms::SelectStmt& select, cons
     return safe(select.whereClause.get()) && safe(select.having.get());
 }
 
+static bool hasPartialBtreeIndex(const string& database, const string& physicalTable) {
+    const auto indexes = g_engine.getIndexMetadata(database, physicalTable);
+    return any_of(indexes.begin(), indexes.end(), [](const auto& index) { return !index.whereCondition.empty(); });
+}
+
 static bool handleExplain(const string& sql, Session& s) {
     if (!checkDB(s)) return true;
     ExplainStatementOptions opts;
@@ -6414,6 +6419,9 @@ static bool handleExplain(const string& sql, Session& s) {
             readsDescriptions || (integerJoinProbe && canRunPreparedIntegerJoin(*prepared, s)) ||
             usesBoundCalendarComparison(*select, s.currentDB))
             return explainPreparedReadQuery(s,inner,opts,isJson,std::move(prepared));
+        if (select->whereClause && select->fromClause && select->fromClause->type == dbms::FromItem::Type::Table &&
+            hasPartialBtreeIndex(s.currentDB, resolveTableName(s, select->fromClause->tableName, true)))
+            return explainPreparedReadQuery(s, inner, opts, isJson, std::move(prepared));
         // Scalar query children acquire their AST role during pure binding;
         // do not mistake their parser envelope literal for a physical target.
         const auto* directCall = select->selectList.size()==1 ?
@@ -21809,8 +21817,11 @@ class PreparedWithDmlRuntime {
                     }
                 }
             }
+            const bool partialBtree = select == readRoot_ && select->locking.empty() && select->whereClause &&
+                dbms::storedPartialBtreeRange(g_engine, session_.currentDB, parent,
+                    select->whereClause.get(), range.ordinal, *query_).has_value();
             if (!emptyProjection && !(extrema && dbms::primaryKeyExtremaTargets(*select, &parent)) &&
-                !storedArrayProjection && !declaredFilter && !orderedBtreePage && !calendarIndexRange &&
+                !storedArrayProjection && !declaredFilter && !orderedBtreePage && !calendarIndexRange && !partialBtree &&
                 !(orderedPrimaryPage && parent.hasVariableLength()) &&
                 !(storedCount && dbms::QueryPlanner::usesStoredCountSource(
                     g_engine, session_.currentDB, *select, parent, range.ordinal)))
@@ -35063,6 +35074,25 @@ static bool executeInternal(const string& rawSql, Session& s,
             !isTempTable(s, tnameOrig) && !checkTablePermission(s, tname, dbms::StorageEngine::TablePrivilege::Select)) return true;
 
         TableSchema tbl = g_engine.getTableSchema(queryDb, tname);
+        if (queryDb == s.currentDB && originalSelect && originalSelect->whereClause &&
+            originalSelect->locking.empty() && originalSelect->ctes.empty() &&
+            originalSelect->setOp == dbms::SetOp::None && originalSelect->fromClause &&
+            originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
+            dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*originalSelect) && hasPartialBtreeIndex(queryDb, tname)) {
+            auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(queryDb, effectiveRawSql));
+            const auto* select = dynamic_cast<const dbms::SelectStmt*>(query->ast.get());
+            if (select && supportsPreparedViewRead(*query)) {
+                for (const auto& range : query->sourceRanges) {
+                    if (range.owner != select || range.source != select->fromClause.get() ||
+                        range.cteStatement || range.viewQuery) continue;
+                    if (dbms::storedPartialBtreeRange(g_engine, queryDb, tbl,
+                            select->whereClause.get(), range.ordinal, *query)) {
+                        executePreparedReadReceiver(s, query);
+                        return false;
+                    }
+                }
+            }
+        }
         if (queryDb == s.currentDB && originalSelect && originalSelect->fromClause &&
             originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
             any_of(tbl.cols.begin(), tbl.cols.end(), [&](const auto& column) {

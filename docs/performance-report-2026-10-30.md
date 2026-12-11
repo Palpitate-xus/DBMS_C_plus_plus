@@ -4,6 +4,41 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="partial-btree-scan-cost-20261211"></a>
+
+## 2026-12-11 · 查询只覆盖部分行的索引
+
+测试表为 `measurements(id int, event_key bigint, severity bigint, active boolean, reviewed boolean, occurred_at timestamptz, pad char(900) DEFAULT 'x')`。导入 512 行，`id = i`，`event_key = -9007199254740993 - i`，`severity = 9007199254740995 + i % 11`。编号能被 11 整除的行将 `active` 设为真，`reviewed` 全部为空。`occurred_at` 依次取 2024 年 1 月 1 日起第 `i` 天的 UTC 12:34。导入顺序为 `id = (53*k) % 512`。
+
+```sql
+CREATE INDEX measure_key ON measurements (event_key)
+    WHERE active AND severity > 9007199254740994 AND reviewed IS NULL;
+CREATE INDEX measure_calendar ON measurements (date_trunc('day', occurred_at, 'America/New_York'))
+    WHERE active AND severity > 9007199254740994 AND reviewed IS NULL;
+ANALYZE measurements;
+
+SELECT id FROM measurements
+WHERE event_key = -9007199254741180 AND severity >= 9007199254740995 AND active AND reviewed IS NULL
+ORDER BY id;
+SELECT id FROM measurements
+WHERE date_trunc('day', occurred_at, 'America/New_York') = timestamptz '2024-07-06 04:00:00+00'
+  AND severity >= 9007199254740995 AND active AND reviewed IS NULL
+ORDER BY id;
+SELECT id FROM measurements
+WHERE event_key = -9007199254741181 AND severity >= 9007199254740995 AND reviewed IS NULL
+ORDER BY id;
+```
+
+旧版为 `4d4b0d27`，两版使用相同的数据和索引定义，以 GCC 13.3、C++17 和 `-O0` 构建。将客户端和服务端固定到同一个 CPU，预热两轮后轮换并反转顺序，记录九轮从发送 SQL 到收到就绪消息的耗时。逐次核对返回编号、列类型和结束标记。前两条查询应各返回编号 187，第三条应返回不在部分索引里的编号 188。[功能测试](test-report.md#partial-btree-scan-20261211)
+
+| 查询 | 旧版中位耗时 | 新版中位耗时 | 新版耗时范围 |
+| --- | ---: | ---: | ---: |
+| 整数等值，条件覆盖部分索引 | 88.53 ms | 27.67 ms | 17.61–121.61 ms |
+| 按纽约日界筛选，条件覆盖部分索引 | 466.24 ms | 48.15 ms | 41.25–726.38 ms |
+| 查索引覆盖范围外的记录 | 95.16 ms | 88.65 ms | 81.03–743.26 ms |
+
+前两条查询从扫描 512 行变为各读一条候选，第三条在两版均扫描 512 行。新版的纽约日期查询和索引外查询各出现一次超过 700 ms 的长尾。旧版对应查询的最大值为 659.86 ms 和 140.76 ms。本轮只测量本机小表的预热查询，仍需另测发布构建和更大数据量。对照程序为 `9d817d3e…` 和 `3f21b2f9…`。
+
 <a id="date-trunc-expression-index-cost-20261211"></a>
 
 ## 2026-12-11 · 按当地日期查询与维护索引的耗时

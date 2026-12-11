@@ -16,6 +16,7 @@
 #include "commands/CreateTableUndo.h"
 #include "commands/StoredRowNull.h"
 #include "commands/StoredZonedClockPredicate.h"
+#include "commands/PartialBtreePredicate.h"
 #include "commands/StoredRecordArrayPoint.h"
 #include "commands/StoredRecordArrayLock.h"
 #include "expression/NamedRecordInput.h"
@@ -37600,13 +37601,14 @@ bool StorageEngine::anyRowMatches(const std::string& dbname,
 
 static bool completeStoredRangeIndex(StorageEngine& engine, const std::string& database,
                                      const TableSchema& schema, const Column& key,
-                                     const std::string& expressionIndex = {}) {
+                                     const std::string& expressionIndex = {},
+                                     std::string_view partialPredicate = {}) {
     if (schema.formatVersion != DATA_FILE_FORMAT_VERSION || !schema.physicalRelationId ||
         schema.isTemporary || schema.tablespace != "pg_default" ||
         schema.partitionType != TableSchema::PartitionType::None)
         return false;
     const auto primaryColumn = primary_key_index::singleKeyColumn(schema);
-    const bool primary = expressionIndex.empty() && primaryColumn &&
+    const bool primary = partialPredicate.empty() && expressionIndex.empty() && primaryColumn &&
         schema.cols[*primaryColumn].dataName == key.dataName;
     const auto& physicalKey = expressionIndex.empty() ? key.dataName : expressionIndex;
     const auto stem = primary ? schema.tablename : schema.tablename + "_" + physicalKey;
@@ -37616,7 +37618,7 @@ static bool completeStoredRangeIndex(StorageEngine& engine, const std::string& d
             return index.name == physicalKey;
         });
         if (matching == indexes.end() || matching->isExpression != !expressionIndex.empty() ||
-            !matching->whereCondition.empty() ||
+            matching->whereCondition != partialPredicate ||
             std::any_of(std::next(matching), indexes.end(), [&](const auto& index) {
                 return index.name == physicalKey;
             }) || engine.tableExists(database, stem)) return false;
@@ -37914,12 +37916,12 @@ static std::optional<int64_t> dateOrderMicros(const std::string& value) {
 
 StoredBtreeRange StoredBtreeRange::fullDomain(std::string column, Key key) {
     if (key == Key::ObjectNumber)
-        return {std::move(column), 0, std::numeric_limits<Oid>::max(), key, false, {}};
+        return {std::move(column), 0, std::numeric_limits<Oid>::max(), key, false, {}, {}};
     if (key == Key::Clock)
-        return {std::move(column), 0, temporal_storage_detail::MicrosPerDay, key, false, {}};
+        return {std::move(column), 0, temporal_storage_detail::MicrosPerDay, key, false, {}, {}};
     if (key == Key::Date)
-        return {std::move(column), dateMicros(Date(1, 1, 1)), dateMicros(Date(9999, 12, 31)), key, false, {}};
-    return {std::move(column), INT64_MIN, INT64_MAX, key, false, {}};
+        return {std::move(column), dateMicros(Date(1, 1, 1)), dateMicros(Date(9999, 12, 31)), key, false, {}, {}};
+    return {std::move(column), INT64_MIN, INT64_MAX, key, false, {}, {}};
 }
 
 bool StoredBtreeRange::matches(const std::string& value) const {
@@ -37930,6 +37932,7 @@ bool StoredBtreeRange::matches(const std::string& value) const {
     const auto number = key == Key::ZonedClock ? storedZonedClockOrder(value) :
         key == Key::Clock ? temporal_storage_detail::parseTimeMicros(value) :
         key == Key::Date ? dateOrderMicros(value) :
+        key == Key::IntegerPoint ? parseStoredInteger(value) :
         temporal_storage_detail::parseTimestampMicros(value);
     return number && lower <= *number && *number <= upper;
 }
@@ -38168,7 +38171,8 @@ std::optional<int64_t> storedBtreeCursorKey(StorageEngine& engine, const std::st
 
 static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& database,
         const TableSchema& schema, const Expr* predicate, std::optional<size_t> sourceOrdinal,
-        StoredBtreeRange& range, const PreparedQuery* query = nullptr, bool expressionKeys = false) {
+        StoredBtreeRange& range, const PreparedQuery* query = nullptr, bool expressionKeys = false,
+        const StorageEngine::IndexMetadata* partialIndex = nullptr) {
     if (!predicate || predicate->preparedSubquery) return false;
     const auto columnOf = [&](const Expr* expression) -> const Column* {
         const auto* ref = dynamic_cast<const ColumnRefExpr*>(expression);
@@ -38204,8 +38208,8 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(predicate)) {
         const auto& op = binary->op;
         if (op == "AND" || op == "and")
-            return collectStoredBtreeBounds(engine, database, schema, binary->left.get(), sourceOrdinal, range, query, expressionKeys) &&
-                   collectStoredBtreeBounds(engine, database, schema, binary->right.get(), sourceOrdinal, range, query, expressionKeys);
+            return collectStoredBtreeBounds(engine, database, schema, binary->left.get(), sourceOrdinal, range, query, expressionKeys, partialIndex) &&
+                   collectStoredBtreeBounds(engine, database, schema, binary->right.get(), sourceOrdinal, range, query, expressionKeys, partialIndex);
         if ((!isOrderedRangeOp(op) && op != "=") || binary->rowComparison || binary->predicateCollation) return false;
         if (sourceOrdinal && query) {
             const auto* leftCall = truncation(binary->left.get());
@@ -38237,20 +38241,29 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
                         std::string(op.front() == '<' ? ">" : "<") + op.substr(1);
                     if (!key) return false;
                     if (expressionKeys && (range.column.empty() || !range.expressionIndex.empty())) {
-                        const auto indexes = engine.getIndexMetadata(database, schema.tablename);
-                        const auto found = std::find_if(indexes.begin(), indexes.end(), [&](const auto& index) {
-                            if (!index.isExpression || !index.whereCondition.empty() ||
+                        const auto matchesExpression = [&](const auto& index) {
+                            if (!index.isExpression ||
                                 (!range.expressionIndex.empty() && range.expressionIndex != index.name)) return false;
                             const auto indexed = IndexExpression::read(index.name);
                             return indexed && indexed->matches(*column) && indexed->zone == zone &&
                                 findUnit(normalizeField(indexed->field)) == unit;
-                        });
-                        if (found != indexes.end()) {
+                        };
+                        std::string physicalKey;
+                        if (partialIndex) {
+                            if (matchesExpression(*partialIndex)) physicalKey = partialIndex->name;
+                        } else {
+                            const auto indexes = engine.getIndexMetadata(database, schema.tablename);
+                            const auto found = std::find_if(indexes.begin(), indexes.end(), [&](const auto& index) {
+                                return index.whereCondition.empty() && matchesExpression(index);
+                            });
+                            if (found != indexes.end()) physicalKey = found->name;
+                        }
+                        if (!physicalKey.empty()) {
                             const bool ok = operation == "="
                                 ? addStoredBtreeBound(range, *column, ">=", *key) &&
                                   addStoredBtreeBound(range, *column, "<=", *key)
                                 : addStoredBtreeBound(range, *column, operation, *key);
-                            if (ok) range.expressionIndex = found->name;
+                            if (ok) range.expressionIndex = std::move(physicalKey);
                             return ok;
                         }
                     }
@@ -38268,7 +38281,7 @@ static bool collectStoredBtreeBounds(StorageEngine& engine, const std::string& d
         if (!column || !range.expressionIndex.empty()) return false;
         if (sourceOrdinal && query && addMixedTimestampBounds(range, engine, database,
                 *column, *binary, left != nullptr, *query)) return true;
-        if (op == "=" && !ordinaryDateColumn(*column)) return false;
+        if (op == "=" && !partialIndex && !ordinaryDateColumn(*column)) return false;
         std::string type = ordinaryOidColumn(*column) ? "oid" : "timetz";
         if (storedTemporalRangeType(*column))
             type = column->dataType == "datetime" ? "timestamp" : column->dataType;
@@ -38301,12 +38314,75 @@ static bool hasSelectiveStoredBtreeBound(const StoredBtreeRange& range) {
         range.lower > 0 || range.upper < std::numeric_limits<Oid>::max();
 }
 
+static bool collectPartialBtreeBounds(StorageEngine& engine, const std::string& database,
+    const TableSchema& schema, const Expr* predicate, size_t source, const PreparedQuery& query,
+    const StorageEngine::IndexMetadata& index, partial_btree::Alternatives& known,
+    StoredBtreeRange& range, size_t depth = 0) {
+    if (!predicate || predicate->preparedSubquery || depth >= 32) return false;
+    const auto* binary = dynamic_cast<const BinaryOpExpr*>(predicate);
+    if (partial_btree::junction(binary, "and"))
+        return collectPartialBtreeBounds(engine, database, schema, binary->left.get(),
+                   source, query, index, known, range, depth + 1) &&
+               collectPartialBtreeBounds(engine, database, schema, binary->right.get(),
+                   source, query, index, known, range, depth + 1);
+    if (partial_btree::restrictQuery(predicate, schema, source, known)) return true;
+    return collectStoredBtreeBounds(engine, database, schema, predicate, source,
+        range, &query, index.isExpression, &index);
+}
+
+std::optional<StoredBtreeRange> storedPartialBtreeRange(StorageEngine& engine, const std::string& database,
+    const TableSchema& schema, const Expr* predicate, size_t source, const PreparedQuery& query) {
+    if (!predicate || !schema.physicalRelationId || schema.isTemporary ||
+        schema.partitionType != TableSchema::PartitionType::None) return {};
+    for (const auto& index : engine.getIndexMetadata(database, schema.tablename)) {
+        if (index.whereCondition.empty()) continue;
+        partial_btree::Alternatives known(1);
+        StoredBtreeRange range;
+        if (!collectPartialBtreeBounds(engine, database, schema, predicate, source, query, index, known, range) ||
+            known.empty())
+            continue;
+        if (range.column.empty() && !index.isExpression) {
+            // Existing integer secondary keys use decimal text. Find a
+            // point, never apply a numeric interval to their lexical order.
+            for (size_t ordinal = 0; ordinal < schema.len(); ++ordinal) {
+                const auto& column = schema.cols[ordinal];
+                if (column.dataName != index.name || partial_btree::columnOid(schema, ordinal) == 16) continue;
+                const auto value = partial_btree::fixedInteger(known.front(), ordinal);
+                if (!value || std::any_of(std::next(known.begin()), known.end(), [&](const auto& branch) {
+                        return partial_btree::fixedInteger(branch, ordinal) != value;
+                    })) continue;
+                range = {column.dataName, *value, *value, StoredBtreeRange::Key::IntegerPoint, false, {}, {}};
+                break;
+            }
+        }
+        if (range.column.empty() || range.key == StoredBtreeRange::Key::Date ||
+            (index.isExpression ? range.expressionIndex != index.name : range.column != index.name))
+            continue;
+        try {
+            const auto required = GeneratedColumnProgram::parseDefinition(index.whereCondition);
+            if (std::any_of(known.begin(), known.end(), [&](const auto& branch) {
+                    return partial_btree::implies(required.get(), schema, branch) != true;
+                })) continue;
+        } catch (const DbError&) {
+            continue;
+        }
+        range.partialPredicate = index.whereCondition;
+        return range;
+    }
+    return {};
+}
+
 std::optional<StoredBtreeRange> storedBtreeRange(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const Expr* predicate,
     size_t sourceOrdinal, bool includeFullDomain, const PreparedQuery* query) {
     StoredBtreeRange range;
-    if (collectStoredBtreeBounds(engine, database, schema, predicate, sourceOrdinal, range, query, !includeFullDomain) &&
-        (includeFullDomain || hasSelectiveStoredBtreeBound(range))) return range;
+    const bool ordinary = collectStoredBtreeBounds(engine, database, schema, predicate,
+        sourceOrdinal, range, query, !includeFullDomain) && (includeFullDomain || hasSelectiveStoredBtreeBound(range));
+    if (!includeFullDomain && query && (!ordinary || range.expressionIndex.empty())) {
+        if (auto partial = storedPartialBtreeRange(engine, database, schema, predicate, sourceOrdinal, *query))
+            return partial;
+    }
+    if (ordinary) return range;
     return {};
 }
 
@@ -38352,6 +38428,10 @@ std::optional<StoredBtreeRange> storedBtreeRange(StorageEngine& engine,
 }
 
 static std::optional<std::pair<std::string,std::string>> storedBtreeDiskBounds(const StoredBtreeRange& range) {
+    if (range.key == StoredBtreeRange::Key::IntegerPoint) {
+        const auto key = std::to_string(range.lower);
+        return std::make_pair(key, key);
+    }
     if (range.key == StoredBtreeRange::Key::Date) {
         // DATE has one stored key per civil day. An inclusive microsecond
         // interval can contain no midnights, or round inward by a full day.
@@ -38401,10 +38481,24 @@ static double storedBtreeLookupCost(StoredBtreeRange::Key key, const Candidates&
 
 std::optional<std::vector<int64_t>> readStoredBtreeRange(StorageEngine& engine,
     const std::string& database, const TableSchema& schema, const StoredBtreeRange& range) {
-    const auto* column = storedBtreeRangeColumn(schema, range.column);
+    const Column* column = nullptr;
+    if (range.key == StoredBtreeRange::Key::IntegerPoint) {
+        for (size_t i = 0; i < schema.len(); ++i) {
+            const auto oid = partial_btree::columnOid(schema, i);
+            if (schema.cols[i].dataName == range.column && oid && oid != 16) {
+                column = &schema.cols[i];
+                break;
+            }
+        }
+    } else {
+        column = storedBtreeRangeColumn(schema, range.column);
+    }
     if (!column || engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE ||
         engine.rlsAppliesTo(database, schema.tablename)) return {};
-    if (range.expressionIndex.empty()) {
+    if (!range.partialPredicate.empty()) {
+        if (!completeStoredRangeIndex(engine, database, schema, *column,
+                                      range.expressionIndex, range.partialPredicate)) return {};
+    } else if (range.expressionIndex.empty()) {
         if (!completeStoredBtreeIndex(engine, database, schema, *column, range.key)) return {};
     } else {
         const auto expression = timestamp_truncation::IndexExpression::read(range.expressionIndex);
@@ -38417,7 +38511,7 @@ std::optional<std::vector<int64_t>> readStoredBtreeRange(StorageEngine& engine,
     const auto primary = primary_key_index::singleKeyColumn(schema);
     const auto* index = !range.expressionIndex.empty()
         ? engine.getSecondaryIndex(database, schema.tablename, range.expressionIndex)
-        : primary && &schema.cols[*primary] == column
+        : range.partialPredicate.empty() && primary && &schema.cols[*primary] == column
         ? engine.getPKIndex(database, schema.tablename)
         : engine.getSecondaryIndex(database, schema.tablename, range.column);
     if (!index) throw DbError("XX001", "could not open B-tree index for relation \"" + schema.tablename + "\"");
