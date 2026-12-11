@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 去掉小数末尾多余的零
+
+用 `trim_scale()` 就能把 `8.4100` 变成 `8.41`。结果还是数字，可以继续算，原数值不变。
+
+[用法示例](../MANUAL.md#trim-decimal-zeros) · [测试结果](../test-report.md#numeric-trim-scale-20261211) · [耗时对照](../performance-report-2026-10-30.md#numeric-trim-scale-cost-20261211)
+
 ## 2026-12-11 · 日志字段多，翻页少做重复检查
 
 读取一条日志时，顺便记下哪些字段没填，不用为每一列再去查一次。没填的值仍然和 0、空文字分开。

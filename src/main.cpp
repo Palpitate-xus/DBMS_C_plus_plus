@@ -22989,6 +22989,10 @@ public:
             const bool simpleRead = dbms::SimpleQueryResultScope::active() &&
                 storedFunctionHostDepth == 0 && !receiverRows && planRootConstants &&
                 readRoot_->command == dbms::SqlCommand::Select;
+            const bool exposeOrigins = derivedArrayResult || recordOutput ||
+                (simpleRead && executeDepth == 1 && !hasWriter &&
+                 any_of(query_->sourceRanges.begin(), query_->sourceRanges.end(),
+                     [](const auto& range) { return bool(range.viewQuery); }));
             const bool windowOutput=!simpleRead && any_of(query_->statementOutputs.begin(),query_->statementOutputs.end(),[](const auto& item) {
                 const auto* select=dynamic_cast<const dbms::SelectStmt*>(item.first);
                 return select && hasCurrentQueryWindows(select);
@@ -23005,7 +23009,7 @@ public:
                 dbms::DmlResult prefix;prefix.available=true;prefix.runtimeErrorMetadata=true;
                 prefix.metadataOnly=!evaluated.structuredRowsAvailable;
                 prefix.rowDescriptor=output(readRoot_);
-                if(derivedArrayResult || recordOutput)
+                if(exposeOrigins)
                     dbms::attachPreparedProjectionOrigins(prefix.rowDescriptor,*query_,session_);
                 if(captureTyped)prefix.typedRowDescriptor=prefix.rowDescriptor;
                 for(const auto& column:prefix.rowDescriptor) {
@@ -23022,7 +23026,7 @@ public:
             if(!evaluated.structuredRowsAvailable)throw dbms::DbError("XX000","prepared CASE query lost typed rows");
             dbms::DmlResult result;result.available=true;
             result.rowDescriptor=output(readRoot_);
-            if(derivedArrayResult || recordOutput)
+            if(exposeOrigins)
                 dbms::attachPreparedProjectionOrigins(result.rowDescriptor,*query_,session_);
             if(captureTyped)result.typedRowDescriptor=result.rowDescriptor;
             for(const auto& column:output(readRoot_)) {

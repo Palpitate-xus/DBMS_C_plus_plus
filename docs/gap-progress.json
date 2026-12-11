@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-11 Send ordinary view column origins and reuse the current relation's live attribute mapping",
+      "gap_ids": ["PROTO-04", "CAT-02"],
+      "status": "partial",
+      "evidence": ["src/network/NetworkServer.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/ordinary_view_column_origin_protocol_e2e_test.py", "tests/indexed_view_reads_protocol_e2e_test.py", "tests/physical_column_origin_protocol_e2e_test.py"],
+      "verification": [
+        "Report the catalog OID and attribute number of the actual bound view, not the base table or result label. Reuse one live attribute lookup per relation and descriptor without retaining state across queries.",
+        "Pass 71 local checks with crash rollback and 72 on PostgreSQL 18.6. Include bound aliases, text and binary results, dropped-column gaps, schema shadowing and drop/recreate with a fresh OID.",
+        "Median Parse/Describe/Close/Sync time for 192 columns through a WITH query, with identical origin metadata, falls from 122.17 to 82.36 ms on the measured build. Keep the private FLOAT8 reference OIDs and deferred formatter scope unchanged."
+      ]
+    },
+    {
       "issue": "2026-12-11 Add all eight degree-based trigonometric functions",
       "gap_ids": ["FUNC-01", "OPT-03", "PROTO-04"],
       "status": "partial",

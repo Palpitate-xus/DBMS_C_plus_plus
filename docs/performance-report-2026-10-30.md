@@ -4,6 +4,23 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="ordinary-view-column-origin-cost-20261211"></a>
+## 2026-12-11 · 查看宽视图的列说明
+
+PostgreSQL 的协议把来源的对象编号和列号随列说明返回。SQLite 的 C 接口可另外查询来源库、表和列名，DuckDB 的 C 查询接口则直接提供输出名称和类型。这里按 PostgreSQL 的做法从已绑定的实际来源填列说明，不从显示名反推。一次响应只扫描和排序某个关系的列清单一次，旧版在每个输出字段上重复这项工作。[PostgreSQL 列说明](https://www.postgresql.org/docs/18/protocol-message-formats.html#PROTOCOL-MESSAGE-FORMATS-ROWDESCRIPTION) · [SQLite 列来源接口](https://www.sqlite.org/c3ref/column_database_name.html) · [DuckDB 查询接口](https://duckdb.org/docs/2.0/clients/c/query)
+
+创建空表 `origin_perf_base`，包含 192 个 `integer` 字段 `v000` 到 `v191`。普通视图 `origin_perf_view` 定义为从该表查询 `*`。同一数据库另建 12 张空表，每张 48 列。直接查询用 `SELECT <列清单> FROM origin_perf_view WHERE false`。间接查询用 `WITH q AS (SELECT * FROM origin_perf_view) SELECT <列清单> FROM q WHERE false`，列清单取开头 4 列或全部 192 列。客户端只发送 Parse、Describe、Close 和 Sync，不执行查询。每次核对所有返回字段及顺序。
+
+两版均以 GCC 13.3、C++17 和 `-O0` 构建，旧版为 `d4b39d99`。客户端和服务端固定在同一 CPU，预热两轮后，轮换并反转顺序交替测九轮。
+
+| 只取列说明 | 旧版中位耗时 | 新版中位耗时 |
+| --- | ---: | ---: |
+| 经 `WITH` 查看 4 列 | 35.90 ms | 34.52 ms |
+| 经 `WITH` 查看 192 列 | 122.17 ms | 82.36 ms |
+| 直接查看视图的 192 列 | 96.36 ms | 83.10 ms |
+
+两版经 `WITH` 返回的字段和来源一致，192 列少用约三分之一的时间。直接查看时，旧版的来源为空，新版返回本库的实际视图编号。小查询的差异较小。计时不包含数据行读取，不代表执行视图查询本身的速度。
+
 <a id="degree-trigonometry-cost-20261211"></a>
 ## 2026-12-11 · 直接按角度算正弦的耗时
 

@@ -3569,6 +3569,10 @@ SELECT id, score FROM example_index_maintenance WHERE score >= 15 ORDER BY id;
 
 受支持的非递归 `WITH` 和子查询读取普通视图时，psql 可以用 `\gdesc` 查看结果的列名和类型。输入查询后，用 `\gdesc` 代替直接执行，查询中的序列调用不会因此取新值。 [协议验证](test-report.md#nested-view-columns-20261126)
 
+<a id="ordinary-view-column-origin"></a>
+
+客户端还可以从列描述中识别直接引用的视图列。例如，`SELECT total AS amount FROM order_totals` 的列名是 `amount`，来源仍是 `order_totals` 的 `total` 列，并不是底表。若改查 `SELECT total + 1 AS amount FROM order_totals`，这个新算出来的结果不标记为某个现有列。[协议测试](test-report.md#ordinary-view-column-origin-20261211)
+
 受支持的只读视图查询会逐行把数据交给上一层。需要排序、连接或反复使用同一个 `WITH` 时，相关步骤仍会保存需要的行。`EXPLAIN ANALYZE` 的 `retainedInputRows` 显示对应的数据源额外保留了几行，排序和 `WITH` 的工作区由各自的步骤管理。 [验证范围](test-report.md#forward-view-inputs-20261126)
 
 用 `SELECT qty FROM active_orders WHERE order_number = 10` 查询时，如果 `order_number` 直接对应底表的单列整数主键，且每层视图都只是选列和做受支持的简单筛选，数据库可以从底表索引找到这笔订单，再检查它是否符合各层视图的条件。给主键列取别名也可以使用这条路径。用 `EXPLAIN (ANALYZE, FORMAT JSON)` 查看读取步骤和底表取行数。 [验证范围](test-report.md#indexed-view-reads-20261126)

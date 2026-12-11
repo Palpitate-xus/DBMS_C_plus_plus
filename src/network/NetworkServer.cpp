@@ -97,6 +97,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <string_view>
 #include <memory>
 #include <mutex>
 #include <poll.h>
@@ -2508,6 +2509,7 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
         viewOutput = preparedOutput;
         if (!viewOutput) {
             viewDescriptor.emplace(g_engine.prepareBoundQuery(session.currentDB, sql, {}, true));
+            attachPreparedProjectionOrigins(viewDescriptor->output, *viewDescriptor, session);
             viewOutput = &viewDescriptor->output;
         }
         if (viewOutput->size() != result.columns.size())
@@ -3151,24 +3153,38 @@ void visitPreparedProjectionOrigins(size_t width, const PreparedQuery& query,
     using Site = std::tuple<const PreparedQuery*,const Stmt*,size_t>;
     const Origin none{0,0};
     std::optional<CatalogManager::MetadataSnapshot> catalog;
+    struct RelationOrigin {
+        Oid oid = INVALID_OID;
+        std::vector<const PgAttributeRow*> attributes;
+    };
+    // A single response can project the same relation hundreds of times,
+    // through aliases, stars or subqueries. Index its live columns once in
+    // this catalog snapshot; never retain addresses across two descriptions.
+    std::map<std::pair<std::string_view, std::string_view>, RelationOrigin> relations;
     const auto relation = [&](const PreparedQuery::SourceRange& source,size_t ordinal) -> Origin {
         if (source.relationSchema.empty() || source.relationName.empty()) return none;
-        if (!catalog) catalog = g_engine.catalogService().metadataSnapshot(session.currentDB, false);
-        uint32_t namespaceOid = 0, relationOid = 0;
-        for (const auto& space : catalog->namespaces)
-            if (space.nspname == source.relationSchema) { namespaceOid = space.oid; break; }
-        if (!namespaceOid) return none;
-        for (const auto& table : catalog->relations)
-            if (table.relnamespace == namespaceOid && table.relname == source.relationName) {
-                relationOid = table.oid; break;
+        const auto [entry, inserted] = relations.try_emplace(
+            std::pair<std::string_view, std::string_view>{source.relationSchema, source.relationName});
+        auto& [relationOid, attributes] = entry->second;
+        if (inserted) {
+            if (!catalog) catalog = g_engine.catalogService().metadataSnapshot(session.currentDB, false);
+            Oid namespaceOid = INVALID_OID;
+            for (const auto& space : catalog->namespaces)
+                if (space.nspname == source.relationSchema) { namespaceOid = space.oid; break; }
+            if (!namespaceOid) return none;
+            for (const auto& table : catalog->relations)
+                if (table.relnamespace == namespaceOid && table.relname == source.relationName) {
+                    relationOid = table.oid; break;
+                }
+            if (relationOid) {
+                for (const auto& attribute : catalog->attributes)
+                    if (attribute.attrelid == relationOid && attribute.attnum > 0 && !attribute.attisdropped)
+                        attributes.push_back(&attribute);
+                std::sort(attributes.begin(), attributes.end(),
+                    [](const auto* left, const auto* right) { return left->attnum < right->attnum; });
             }
+        }
         if (!relationOid) return none;
-        std::vector<const PgAttributeRow*> attributes;
-        for (const auto& attribute : catalog->attributes)
-            if (attribute.attrelid == relationOid && attribute.attnum > 0 && !attribute.attisdropped)
-                attributes.push_back(&attribute);
-        std::sort(attributes.begin(),attributes.end(),
-            [](const auto* left,const auto* right) { return left->attnum < right->attnum; });
         // Column aliases rename source.columns, but never change its actual
         // physical ordinal. Dropped attributes retain their real attnum gap.
         if(source.relationSchema=="pg_catalog" && ordinal<source.columns.size() &&
@@ -3194,8 +3210,14 @@ void visitPreparedProjectionOrigins(size_t width, const PreparedQuery& query,
                 found->second.origin->sourceOrdinal >= binding.sourceOrdinal) return none;
             return column(owner,*found->second.origin);
         }
-        const auto range = std::find_if(owner.sourceRanges.begin(),owner.sourceRanges.end(),
-            [&](const auto& source) { return source.ordinal == binding.sourceOrdinal; });
+        // The binder normally registers ranges in ordinal order. Keep the
+        // identity check for prepared consumers that reorder a range list.
+        const auto first = owner.sourceRanges.begin();
+        const auto last = owner.sourceRanges.end();
+        const auto range = binding.sourceOrdinal < owner.sourceRanges.size() &&
+                           first[binding.sourceOrdinal].ordinal == binding.sourceOrdinal
+            ? first + binding.sourceOrdinal
+            : std::find_if(first, last, [&](const auto& source) { return source.ordinal == binding.sourceOrdinal; });
         if (range == owner.sourceRanges.end() || range->mergedUsing ||
             binding.columnOrdinal >= range->columns.size()) return none;
         if (range->cteStatement)
@@ -5181,7 +5203,7 @@ static bool protocolUsesNestedOrdinaryView(const SelectStmt& root, const Session
         return false;
     if (!QueryPlanner::supportsPreparedSourceSelectPlan(root)) return false;
 
-    const CatalogManager* catalog = nullptr;
+    std::shared_ptr<CatalogManager> catalog;
     using Names = std::set<std::string>;
     std::function<bool(const SelectStmt&, Names)> query;
     const std::function<bool(const FromItem*, const Names&)> from =
@@ -5199,8 +5221,8 @@ static bool protocolUsesNestedOrdinaryView(const SelectStmt& root, const Session
                 (name.schema.empty() && ctes.count(name.name))) return false;
             auto path = name.schema.empty() ? effectiveRelationSearchPath(&session)
                 : std::vector<std::string>{name.schema == "pg_temp" ? sessionTempSchemaName(session) : name.schema};
-            if (!catalog) catalog = &g_engine.catalogService().get(session.currentDB);
-            const auto relation = catalog->resolveRelationSnapshot(name.name, path);
+            if (!catalog) catalog = g_engine.catalogService().acquire(session.currentDB);
+            const auto relation = catalog->resolveRelationSnapshot(SQLParser::quoteIdentifier(name.name), path);
             // Compiled system catalog views have their own descriptor owners.
             return relation && relation->relkind == 'v' && relation->relnamespace != 11;
         };
@@ -5218,6 +5240,36 @@ static bool protocolUsesNestedOrdinaryView(const SelectStmt& root, const Session
         return from(select.fromClause.get(), ctes);
     };
     return query(root, {});
+}
+
+static bool describeBoundViewOrFunctionProjection(const ProtocolQuerySyntax& syntax, Session& session,
+    std::vector<PgColumnDescription>& columns, const std::vector<uint32_t>& parameterOids,
+    bool functionSource) {
+    ProtocolSessionScope scope(session);
+    const auto prepared = g_engine.prepareBoundQuery(session.currentDB, syntax.sql(),
+        protocolMetadataParameters(session, parameterOids), true);
+    if (!functionSource && std::all_of(prepared.output.begin(), prepared.output.end(),
+            [](const auto& field) { return field.typeOid != INVALID_OID; })) {
+        // The bound descriptor already owns the names and types. Do not
+        // re-open the view's legacy descriptor or reinterpret its output.
+        columns.clear();
+        columns.reserve(prepared.output.size());
+        for (const auto& field : prepared.output) {
+            auto& column = columns.emplace_back();
+            column.name = field.name;
+            column.moneyLocale = session.lcMonetary;
+        }
+        applyBoundProtocolDescriptor(columns, prepared.output, session);
+    } else {
+        QueryResult shape;
+        for (const auto& field : prepared.output) {
+            shape.columns.push_back(field.name);
+            shape.columnTypes.push_back(field.type);
+        }
+        columns = describeProtocolColumns(shape, syntax.sql(), session, &prepared.output);
+    }
+    retainPreparedProjectionOrigins(columns, prepared, session);
+    return functionSource || !columns.empty();
 }
 
 bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& session,
@@ -5355,35 +5407,8 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
     const bool functionSource = hasTableFunctionSource(select);
     const bool nestedView = select && !functionSource && protocolUsesNestedOrdinaryView(*select, session);
-    if (select && (functionSource || nestedView || protocolPhysicalSourceFromQuery(sql, session).logicalView)) {
-        auto* previous = currentSession();
-        setCurrentSession(&session);
-        struct Restore { Session* previous; ~Restore() { setCurrentSession(previous); } } restore{previous};
-        const auto prepared = g_engine.prepareBoundQuery(session.currentDB, sql,
-            protocolMetadataParameters(session, parameterOids), true);
-        if (nestedView && std::all_of(prepared.output.begin(), prepared.output.end(),
-                [](const auto& field) { return field.typeOid != INVALID_OID; })) {
-            // All types and modifiers are already bound. The legacy adapter
-            // would reparse SQL and infer names/types that we overwrite.
-            columns.clear();
-            columns.reserve(prepared.output.size());
-            for (const auto& field : prepared.output) {
-                auto& column = columns.emplace_back();
-                column.name = field.name;
-                column.moneyLocale = session.lcMonetary;
-            }
-            applyBoundProtocolDescriptor(columns, prepared.output, session);
-        } else {
-            QueryResult shape;
-            for (const auto& field : prepared.output) {
-                shape.columns.push_back(field.name);
-                shape.columnTypes.push_back(field.type);
-            }
-            columns = describeProtocolColumns(shape, sql, session, &prepared.output);
-        }
-        if (functionSource || nestedView) retainPreparedProjectionOrigins(columns, prepared, session);
-        return functionSource || !columns.empty();
-    }
+    if (select && (functionSource || nestedView || protocolPhysicalSourceFromQuery(sql, session).logicalView))
+        return describeBoundViewOrFunctionProjection(syntax, session, columns, parameterOids, functionSource);
     if (select && !parameterOids.empty() &&
         std::all_of(parameterOids.begin(), parameterOids.end(),
             [](uint32_t oid) { return oid != 0; })) {
