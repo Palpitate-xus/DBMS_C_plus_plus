@@ -273,6 +273,10 @@ class PreparedWindowOp final : public Operator {
     std::vector<ResultAlias> resultAliases_;
     std::vector<Transition> transitions_;
     SetOutputComparisons keyComparisons_,valueComparisons_;
+    struct RankGroup {
+        size_t position, first, dense, end;
+    };
+    std::optional<RankGroup> rankGroup_;
     // nullopt means unexamined, OID0 means examined but not authoritative.
     // This metadata cache is also created only at actual comparison demand.
     std::vector<std::optional<uint32_t>> keyTypeOids_;
@@ -418,6 +422,55 @@ class PreparedWindowOp final : public Operator {
             }
         }
         return 0;
+    }
+    // Sorting compares leading keys first. WindowAgg's peer test uses
+    // grouping equality from the last key back, only when a row is demanded.
+    // A secondary record may therefore need equality even when a different
+    // leading key already decided the sort order.
+    bool adjacentPeers(size_t position) {
+        auto& left=input_[layout_.sourceAt(position-1)];
+        auto& right=input_[layout_.sourceAt(position)];
+        for(size_t i=orderIndexes_.size();i-- > 0;) {
+            const auto index=orderIndexes_[i];
+            const auto& a=left.keys.at(index);
+            const auto& b=right.keys.at(index);
+            if(a.isNull || b.isNull) {
+                if(a.isNull!=b.isNull)return false;
+                continue;
+            }
+            const auto& binding=stage_.spec.order[i].comparison;
+            if(const auto order=integerCompare(left,right,index,a,b,binding)) {
+                if(*order)return false;
+            } else if(!keyComparisons_.equal(stage_.spec.partition.size()+i,
+                                             state_->evaluator,a,b,binding))return false;
+        }
+        return true;
+    }
+    RankGroup ranking(size_t position,bool needEnd=false) {
+        // With at most one key the layout already compared every required
+        // pair. Multi-key rank producers share one lazy walk per stage.
+        if(orderIndexes_.size()<2)
+            return {position,layout_.peers(position).first,layout_.denseRank(position),layout_.peers(position).last};
+        const auto part=layout_.partition(position);
+        if(!rankGroup_ || (position==part.first && rankGroup_->position!=position))
+            rankGroup_=RankGroup{position,position,1,0};
+        auto& group=*rankGroup_;
+        if(group.position!=position) {
+            if(position>=group.end && (group.end==position || !adjacentPeers(position))) {
+                group.first=position;
+                ++group.dense;
+                group.end=0;
+            }
+            group.position=position;
+        }
+        if(needEnd && !group.end) {
+            group.end=position+1;
+            while(group.end<part.last && adjacentPeers(group.end)) {
+                checkForQueryInterrupt();
+                ++group.end;
+            }
+        }
+        return group;
     }
     void prefix() {
         if(sorted_)return;
@@ -623,15 +676,15 @@ class PreparedWindowOp final : public Operator {
         const auto result=[&](size_t number){return ExprValue(producer.resultType,std::to_string(number));};
         const auto null=[&]{return ExprValue(producer.resultType,"",true);};
         if(name=="row_number")return result(layout_.rowNumber(position));
-        if(name=="rank")return result(layout_.rank(position));
-        if(name=="dense_rank")return result(layout_.denseRank(position));
+        if(name=="rank")return result(ranking(position).first-layout_.partition(position).first+1);
+        if(name=="dense_rank")return result(ranking(position).dense);
         if(name=="percent_rank" || name=="cume_dist" || name=="ntile") {
             completePartition(position);
             const auto part=layout_.partition(position);
             if(name=="percent_rank")return ExprValue("double precision",float8_output_detail::format(part.last-part.first<=1?0.0:
-                double(layout_.rank(position)-1)/double(part.last-part.first-1)));
+                double(ranking(position).first-part.first)/double(part.last-part.first-1)));
             if(name=="cume_dist")return ExprValue("double precision",float8_output_detail::format(
-                double(layout_.peers(position).last-part.first)/double(part.last-part.first)));
+                double(ranking(position,true).end-part.first)/double(part.last-part.first)));
             auto& transition=transitions_.at(stateIndex);
             if(!transition.valid || transition.partition!=part.first) {
                 transition.valid=true;transition.partition=part.first;transition.buckets.reset();
@@ -791,7 +844,7 @@ public:
         opened_=false;available_=false;initialized_=false;eof_=false;sorted_=false;reuseKeys_=false;position_=0;
         payloads_.close();input_.clear();layout_=Layout{};active_.clear();resultAliases_.clear();transitions_.clear();current_=RowContext{};
         currentKeys_.clear();keyComparisons_.reset();valueComparisons_.reset();
-        temporalPartition_.reset();
+        temporalPartition_.reset();rankGroup_.reset();
         std::vector<std::optional<uint32_t>>().swap(keyTypeOids_);
         if(childOpened_){childOpened_=false;child_->close();}
     }
