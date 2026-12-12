@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Exchange binary COPY data through server files and client streams",
+      "gap_ids": ["DML-06", "PROTO-06"],
+      "status": "partial",
+      "evidence": ["src/commands/CopyBinary.cpp", "src/commands/CopyFile.cpp", "src/network/NetworkServer.cpp", "src/network/PostgresProtocol.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/copy_binary_input_test.cpp", "tests/copy_binary_protocol_e2e_test.py", "tests/copy_protocol_e2e_test.py"],
+      "verification": [
+        "Check raw COPY response formats, typed bytes, header extensions, cancellation, invalid lengths, savepoints and crash recovery.",
+        "Exchange 512 rows between PostgreSQL 18.6 and this engine. Compare sorted rows and ordered query output byte for byte.",
+        "Compare text and binary transfers for integers and bytea. Arrays, user-defined domains and full COPY BOTH remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Validate text COPY headers and preserve escaped line breaks across input buffers",
       "gap_ids": ["DML-06", "PROTO-06"],
       "status": "partial",
@@ -22,7 +34,7 @@
       "verification": [
         "Check CSV bytes, reordered columns, default values, conversion rejects and failed statements against PostgreSQL 18.6.",
         "Check legacy file semantics and restart after committed and uncommitted imports locally.",
-        "Compare server file and client exports with 6de57e1e. Binary COPY and query export to server files remain unsupported."
+        "Compare server file and client exports with 6de57e1e. That CSV change did not include binary COPY or query export to server files."
       ]
     },
     {

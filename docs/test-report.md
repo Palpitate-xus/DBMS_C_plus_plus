@@ -2,6 +2,27 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-binary-20261212"></a>
+
+## 2026-12-12 · 和 PostgreSQL 交换二进制文件
+
+**在 PostgreSQL 18.6 和本库之间往返传输 512 行数据，按主键对齐后，每行的字节都相同。** 直接复制整张表时有 300 行的位置变化。两边都用 `COPY (SELECT * FROM exchange_rows ORDER BY id) TO STDOUT (FORMAT binary)` 导出时，435,057 字节完全相同。
+
+| 检查 | 结果 |
+| --- | --- |
+| [协议和文件](../tests/copy_binary_protocol_e2e_test.py) | 两库均通过 118 项共同检查。本库另有 7 项检查，共 125 项。旧版 `bdf9bd0a` 在首条空表导出返回 `0A000`。 |
+| 格式 | 检查普通和扩展协议的整体格式、每列格式、空表消息、逐行字节和完成行数。逐字节发送文件头、扩展区、列数、长度和值。混合类型包含最小有符号整数、带零字节的 `bytea`、精确小数、微秒、时区偏移、UUID、JSONB 和日志位置。 |
+| 失败与恢复 | 重复主键、未知关键标志、字段数不符、截断数据、非法编码、结束标记后仍有数据或客户端取消时，未留下本批数据。保存点以前的记录仍能提交。本库强制重启后保留已提交的文件导入，未提交的客户端导入消失。不支持的列在传输前报错，已有输出文件保持原样。 |
+| [分块读取](../tests/copy_binary_input_test.cpp) | 遍历两处切分位置，包括空块和跨块的变长字段。检查超大扩展区和字段长度，单独开启 `-O2` 及开启 AddressSanitizer 和 UndefinedBehaviorSanitizer 分别通过 19,902 项检查。 |
+
+交换测试用随机种子 186 生成连续编号、随机大整数和小整数、变长字节串、UUID、含制表符与换行的中文文本、双精度数及布尔值。编号以外的列各以四分之一概率置空。先在 PostgreSQL 中导入并导出，再用本库读取该文件并导出，最后由 PostgreSQL 读回。核对总行数、编号和、按主键排列的全部原始字段及有序查询的输出。
+
+复查普通用例时运行 `python3 tests/copy_binary_protocol_e2e_test.py`。连接同机的 PostgreSQL 18.6 时加 `--reference18`，参考进程须能读取测试临时目录。CMake 构建还通过了 24 个相关 Python 程序（含二进制用例）和 [512 组 SQL 对照](../tests/compat/cases)。本轮未重跑[全部测试](#regression-20261212)，原有 30 个失败程序仍单独记录。
+
+格式依据 [PostgreSQL 二进制 COPY](https://www.postgresql.org/docs/18/sql-copy.html) 和[协议消息定义](https://www.postgresql.org/docs/18/protocol-message-formats.html)。也查阅了 [DuckDB 对 PostgreSQL 二进制数据的读取](https://github.com/duckdb/duckdb-postgres/blob/main/src/postgres_binary_reader.cpp)和 [SQLite 记录格式](https://www.sqlite.org/fileformat.html#record_format)。这里按目标列声明解码。文件中只有每个字段的长度和值，没有可用于推断目标类型的列定义。
+
+[支持的类型和限制](MANUAL.md#copy-binary) · [传输量与耗时](performance-report-2026-10-30.md#copy-binary-cost-20261212)
+
 <a id="copy-text-input-20261212"></a>
 
 ## 2026-12-12 · 文本导入能否跨消息读取一条记录

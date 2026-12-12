@@ -1,12 +1,16 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 二进制复制
+
+普通表可在服务器文件和客户端之间传输所支持的标量，查询结果可以按二进制格式导出到客户端。数组、自定义域、更多类型、`PROGRAM`、`FREEZE` 及完整双向复制仍有差距。`DML-06` 与 `PROTO-06` 保持部分完成。[类型与限制](MANUAL.md#copy-binary) · [测试](test-report.md#copy-binary-20261212) · [性能](performance-report-2026-10-30.md#copy-binary-cost-20261212)
+
 ## 2026-12-12 · 文本导入核对列名
 
-服务器文件和客户端都能在文本导入时核对列名和顺序，识别跨消息的换行、转义和结束标记。`DML-06` 与 `PROTO-06` 保持部分完成，二进制格式、更多字符编码和完整的双向复制仍未支持。[测试](test-report.md#copy-text-input-20261212) · [性能](performance-report-2026-10-30.md#copy-text-cost-20261212)
+服务器文件和客户端都能在文本导入时核对列名和顺序，识别跨消息的换行、转义和结束标记。`DML-06` 与 `PROTO-06` 保持部分完成，更多字符编码和完整的双向复制仍未支持。[测试](test-report.md#copy-text-input-20261212) · [性能](performance-report-2026-10-30.md#copy-text-cost-20261212)
 
 ## 2026-12-12 · 复制服务器上的 CSV 文件
 
-`DML-06` 和 `PROTO-06` 保持部分完成。普通表的文件复制可以指定列顺序、CSV 或文本格式，导入 CSV 时可以核对列名、处理默认值和限制跳过的坏行数。省略选项和列清单时沿用本库原有格式。仍不支持二进制格式、执行外部程序或把查询结果直接写入服务器文件。[示例](MANUAL.md#copy-csv-files) · [测试](test-report.md#copy-csv-files-20261212) · [性能](performance-report-2026-10-30.md#copy-csv-files-cost-20261212)
+`DML-06` 和 `PROTO-06` 保持部分完成。普通表的文件复制可以指定列顺序、CSV 或文本格式，导入 CSV 时可以核对列名、处理默认值和限制跳过的坏行数。省略选项和列清单时沿用本库原有格式。仍不支持执行外部程序或把查询结果直接写入服务器文件。[示例](MANUAL.md#copy-csv-files) · [测试](test-report.md#copy-csv-files-20261212) · [性能](performance-report-2026-10-30.md#copy-csv-files-cost-20261212)
 
 ## 2026-12-12 · 批量导入与失败回滚
 

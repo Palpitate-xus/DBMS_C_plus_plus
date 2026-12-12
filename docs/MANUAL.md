@@ -5618,6 +5618,33 @@ SHOW MAINTENANCE JOB 1;
 CANCEL MAINTENANCE JOB 1;
 ```
 
+<a id="copy-binary"></a>
+
+### 用二进制格式和 PostgreSQL 交换数据
+
+`FORMAT binary` 使用 PostgreSQL 的二进制复制格式。**文件不保存列名和列类型**，请在接收端先建表，并确保所选列顺序、类型和长度限制相符。例如，导出列是 `integer` 时，不能直接按 `bigint` 读取。
+
+```sql
+CREATE TABLE events (id integer PRIMARY KEY, payload bytea, created_at timestamptz);
+COPY events (id, payload, created_at) TO '/tmp/events.bin' (FORMAT binary);
+
+CREATE TABLE events_copy (id integer PRIMARY KEY, payload bytea, created_at timestamptz);
+COPY events_copy (id, payload, created_at) FROM '/tmp/events.bin' (FORMAT binary);
+```
+
+路径由服务器访问，文件操作需要管理员权限。目标文件已存在时会被覆盖。通过客户端传输时，用支持二进制复制的驱动发送下面的语句。直接导出表不保证记录顺序，需要排序时用带 `ORDER BY` 的查询。
+
+```sql
+COPY (SELECT id, payload, created_at FROM events ORDER BY id) TO STDOUT (FORMAT binary);
+COPY events_copy (id, payload, created_at) FROM STDIN (FORMAT binary);
+```
+
+- 支持的标量包括 `boolean`、`smallint`、`integer`、`bigint`、`oid`、`real`、`double precision`、`numeric`、`text`、`char(n)`、`varchar(n)`、`bytea`、`uuid`、`pg_lsn`、`jsonb`、`date`、`time`、`timetz`、`timestamp`、`timestamptz` 和 `interval`。仍受本库已有的数值精度、日期范围及列定义限制。
+- 普通表可以指定部分列，省略的列按表定义取默认值。二进制字段的长度为 -1 表示 SQL 空值，长度为零可以表示空字符串或空字节串。
+- 单行数据上限为 16 MiB，含行内字段数和各字段长度。数组和自定义域列暂不支持。不能同时使用 `HEADER MATCH`、`DELIMITER`、`NULL`、`DEFAULT` 或 `ON_ERROR ignore`。文件头、字段或约束出错会撤销整批导入。
+
+[两库交换文件的测试](test-report.md#copy-binary-20261212) · [文本与二进制的耗时和传输量](performance-report-2026-10-30.md#copy-binary-cost-20261212)
+
 <a id="copy-csv-files"></a>
 
 ### 复制服务器上的 CSV 文件
