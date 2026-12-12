@@ -2,6 +2,26 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-text-input-20261212"></a>
+
+## 2026-12-12 · 文本导入能否跨消息读取一条记录
+
+**相同的 96 次文本导入在本库和 PostgreSQL 18.6 上均通过。** 本库另在事务内导入后强制关闭并重启，已提交的记录仍可查到，未提交的记录没有出现。版本 `84e083c6` 在首条带 `HEADER MATCH` 的文本导入上返回 `0A000`。
+
+| 检查 | 实际结果 |
+| --- | --- |
+| [文件和客户端](../tests/copy_text_protocol_e2e_test.py) | 普通和扩展协议每条数据消息只发一个字节，文件另测 64 KiB 边界。核对列名和顺序、默认值、空值、跳过坏行、转义换行及 `\.`。格式错误和编码错误都撤销本批，回滚到保存点后仍能提交此前的写入。 |
+| [分块读取](../tests/copy_text_input_test.cpp) | 在含有表头、中文、转义、空行和结束标记的输入中遍历两处切分位置，允许空块。普通记录达到 16 MiB 时可以读入，多一个字节则报 `54000`。独立的 `-O2` 和 AddressSanitizer 加 UndefinedBehaviorSanitizer 两次构建均通过 10,666 项检查。 |
+| 随机对照 | 随机种子 1846，180 组输入覆盖 3 种换行、4 种分隔符、多种反斜杠转义和 1 至 53 字节的消息。110 组成功，53 组返回 `22021`，17 组返回 `22P04`。两库命令标签、错误码和按编号排序后的内容摘要均一致。 |
+
+本次 CMake 构建通过 23 个相关 Python 程序，包括原有的 CSV、文件导入、锁释放、触发器、索引和恢复测试。与 PostgreSQL 18.6 比较的 [512 组 SQL](../tests/compat/cases) 全部一致。没有重新运行[上次全量测试](#regression-20261212)，此前 30 个失败程序保持原记录。
+
+运行 `python3 tests/copy_text_protocol_e2e_test.py` 可检查本库。在能读取相同临时目录的 PostgreSQL 18.6 上配置参考连接后加 `--reference18`。完整测试入口已包含两个新程序。
+
+格式以 [PostgreSQL 文本 COPY](https://www.postgresql.org/docs/18/sql-copy.html) 和[读入实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/commands/copyfromparse.c)为依据。另参考了 [SQLite 导入时跳过首行的选项](https://www.sqlite.org/cli.html#importing_files_as_csv_or_other_formats)和 [DuckDB 扫描跨块记录的实现](https://github.com/duckdb/duckdb/blob/main/src/execution/operator/csv_scanner/scanner/string_value_scanner.cpp)。本库的 `HEADER` 只跳过首行，`HEADER MATCH` 还会按字段转义规则解码后逐列比较。
+
+[使用示例](MANUAL.md#copy-text-input) · [性能对照](performance-report-2026-10-30.md#copy-text-cost-20261212)
+
 <a id="copy-csv-files-20261212"></a>
 
 ## 2026-12-12 · 服务器文件中的列名、空值和换行

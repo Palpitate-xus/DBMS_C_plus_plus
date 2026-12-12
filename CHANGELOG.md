@@ -1,11 +1,11 @@
 # 更新日志
 
 <details>
-<summary>导入 CSV 文件时可以核对列名了 · 2026-12-12</summary>
+<summary>导入文本和 CSV 文件时可以核对列名了 · 2026-12-12</summary>
 
-用 `HEADER MATCH` 导入服务器上的文件，列名或顺序不对时，数据库会报错并撤销这次导入。带换行的内容也能保存在同一个字段里。
+用 `HEADER MATCH` 导入数据，列名或顺序不对时，数据库会报错并撤销这次导入。通过客户端传输或读取服务器文件都能使用。
 
-[查看示例](docs/MANUAL.md#copy-csv-files) · [测试结果](docs/test-report.md#copy-csv-files-20261212) · [导出耗时](docs/performance-report-2026-10-30.md#copy-csv-files-cost-20261212)
+[文本示例](docs/MANUAL.md#copy-text-input) · [CSV 示例](docs/MANUAL.md#copy-csv-files) · [测试结果](docs/test-report.md#copy-text-input-20261212) · [导入耗时](docs/performance-report-2026-10-30.md#copy-text-cost-20261212) · [导出耗时](docs/performance-report-2026-10-30.md#copy-csv-files-cost-20261212)
 
 </details>
 

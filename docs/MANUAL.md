@@ -5631,11 +5631,30 @@ COPY users (id, name) TO '/tmp/users-out.csv' WITH (FORMAT csv, HEADER);
 
 `HEADER MATCH` 核对首行的列名和顺序。`HEADER` 在导入时跳过首行，在导出时写出列名。显式指定 `FORMAT csv` 时，默认没有列名行。未加引号的空字段表示 SQL 空值，`""` 表示空字符串。字段含逗号或换行时用双引号包起来，字段内的双引号写两次。
 
-- 只写列清单或指定 `FORMAT text` 时，默认以制表符分隔，用 `\N` 表示空值。文件导入的 `HEADER` 选项只适用于 CSV。
+- 只写列清单或指定 `FORMAT text` 时，默认以制表符分隔，用 `\N` 表示空值。文件和客户端都能使用[文本表头检查](#copy-text-input)。
 - 为兼容旧脚本，省略列清单和所有选项的 `COPY users FROM 'data.csv'` 按逗号分隔，跳过空白行，把 `NULL` 读作空值，把 `"NULL"` 读作文字。对应的导出会写列名，重新导入前要移除首行。
 - 目标文件已存在时，导出会覆盖文件。参数和列名在打开文件前检查。写入中途失败时，文件可能只有部分内容。
 
 [文件读写测试](test-report.md#copy-csv-files-20261212) · [导出耗时](performance-report-2026-10-30.md#copy-csv-files-cost-20261212)
+
+<a id="copy-text-input"></a>
+
+### 导入带表头的文本文件
+
+如果文件第一行是 `id`、制表符和 `name`，可以用下面的命令检查列名和顺序，再导入其余行。
+
+```sql
+COPY users (id, name) FROM '/tmp/users.tsv' WITH (FORMAT text, HEADER MATCH);
+COPY users (id, name) FROM STDIN WITH (FORMAT text, HEADER MATCH);
+```
+
+第一条命令读取服务器文件。第二条由客户端发送数据。只想跳过第一行时写 `HEADER`。空文件在 `HEADER MATCH` 下会报错，在 `HEADER` 下返回 `COPY 0`。
+
+文本格式默认用制表符分隔列。字段内的制表符写成 `\t`，换行写成 `\n`，反斜杠写成 `\\`。未转义的 `\N` 表示空值，`\\N` 表示文字 `\N`。一个文件内可统一使用 LF、CRLF 或 CR 换行，混用会报错。最后一条普通记录可以没有换行符。
+
+**单独一行 `\.` 会结束文本导入**，后面的记录不会写入。要导入文字 `\.`，请写成 `\\.`。通过协议传输时仍须发送 `CopyDone`。CSV 格式的反斜杠没有这个特殊含义。
+
+[文本导入测试](test-report.md#copy-text-input-20261212) · [导入耗时](performance-report-2026-10-30.md#copy-text-cost-20261212)
 
 <a id="copy-batch"></a>
 
