@@ -6,6 +6,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 namespace dbms {
 
 // ============================================================================
@@ -14,9 +18,45 @@ namespace dbms {
 
 namespace {
 
+#if defined(__SSE2__)
+uint32_t sumLanes(__m128i values) {
+    uint32_t lanes[4];
+    std::memcpy(lanes, &values, sizeof(lanes));
+    return lanes[0] + lanes[1] + lanes[2] + lanes[3];
+}
+#endif
+
 struct Fletcher16 {
     uint32_t sum1 = 0;
     uint32_t sum2 = 0;
+
+#if defined(__SSE2__)
+    // For 16 bytes, the second sum grows by 16 times the incoming first
+    // sum, plus the bytes weighted from 16 down to 1. Keep the preceding
+    // groups' byte sums separate so no horizontal sum is needed in the loop.
+    size_t addVectors(const char* data, size_t count) {
+        constexpr size_t width = 16;
+        const size_t length = count - count % width;
+        const auto zero = _mm_setzero_si128();
+        const auto lowWeights = _mm_setr_epi16(16, 15, 14, 13, 12, 11, 10, 9);
+        const auto highWeights = _mm_setr_epi16(8, 7, 6, 5, 4, 3, 2, 1);
+        auto byteSums = zero;
+        auto precedingSums = zero;
+        auto weightedSums = zero;
+        for (size_t i = 0; i < length; i += width) {
+            __m128i bytes;
+            std::memcpy(&bytes, data + i, sizeof(bytes));
+            precedingSums = _mm_add_epi32(precedingSums, byteSums);
+            byteSums = _mm_add_epi32(byteSums, _mm_sad_epu8(bytes, zero));
+            const auto low = _mm_madd_epi16(_mm_unpacklo_epi8(bytes, zero), lowWeights);
+            const auto high = _mm_madd_epi16(_mm_unpackhi_epi8(bytes, zero), highWeights);
+            weightedSums = _mm_add_epi32(weightedSums, _mm_add_epi32(low, high));
+        }
+        sum2 += length * sum1 + width * sumLanes(precedingSums) + sumLanes(weightedSums);
+        sum1 += sumLanes(byteSums);
+        return length;
+    }
+#endif
 
     void add(const char* data, size_t len) {
         // Reducing both sums after a block gives the same result as reducing
@@ -25,12 +65,18 @@ struct Fletcher16 {
         constexpr size_t blockSize = 4096;
         while (len != 0) {
             const size_t count = std::min(len, blockSize);
-            for (size_t i = 0; i < count; ++i) {
-                sum1 += static_cast<uint8_t>(data[i]);
-                sum2 += sum1;
+            size_t i = 0;
+#if defined(__SSE2__)
+            if (count >= 16) i = addVectors(data, count);
+#endif
+            uint32_t first = sum1;
+            uint32_t second = sum2;
+            for (; i < count; ++i) {
+                first += static_cast<uint8_t>(data[i]);
+                second += first;
             }
-            sum1 %= 255;
-            sum2 %= 255;
+            sum1 = first % 255;
+            sum2 = second % 255;
             data += count;
             len -= count;
         }

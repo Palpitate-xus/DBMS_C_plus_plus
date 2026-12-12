@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 数据页校验如何并行计算
+
+PostgreSQL 18.6 的数据页校验并行计算 32 组基于 FNV-1a 的部分结果，最后混入块号。SQLite 的预写日志按对处理 32 位整数并保留两个累加值。DuckDB 的块校验按 64 位整数处理输入，末尾不足 8 字节的部分另行计算。[PostgreSQL 页校验源码](https://github.com/postgres/postgres/blob/REL_18_6/src/include/storage/checksum_impl.h) · [SQLite 日志格式](https://www.sqlite.org/fileformat2.html#checksum_algorithm) · [DuckDB 校验源码](https://github.com/duckdb/duckdb/blob/main/src/common/checksum.cpp)
+
+本库保留 Fletcher-16。将每组字节按位置加权，合并出的两个累加值等同于逐字节计算。已有的页校验值与恢复记录可跨版本读取。[测试](test-report.md#heap-page-fletcher-20261212) · [耗时](performance-report-2026-10-30.md#heap-page-fletcher-cost-20261212)
+
 ## 2026-12-12 · 存储校验如何减少计算开销
 
 PostgreSQL 18.6 的预写日志 CRC32C 可以使用处理器指令计算，数据页则使用独立的页校验算法。SQLite 的预写日志按 32 位整数累加并把校验值储存在帧头。DuckDB 储存 64 位块校验，并在读取时重算。三者的磁盘格式各有自己的校验规则。[PostgreSQL 日志校验](https://github.com/postgres/postgres/blob/REL_18_6/src/port/pg_crc32c_sse42_choose.c) · [PostgreSQL 页校验](https://github.com/postgres/postgres/blob/REL_18_6/src/include/storage/checksum_impl.h) · [SQLite 帧校验](https://www.sqlite.org/fileformat2.html#checksum_algorithm) · [DuckDB 块校验](https://duckdb.org/docs/2.0/internals/storage)

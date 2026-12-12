@@ -46,19 +46,30 @@ static uint16_t reference_checksum(const char* data, size_t size) {
 }
 
 static void test_checksum_matches_previous_format() {
-    std::array<char, 2 * PgPage::PAGE_SIZE + 1> bytes{};
+    std::array<char, 2 * PgPage::PAGE_SIZE + 32> bytes{};
     uint32_t state = 42;
     for (char& byte : bytes) {
         state = state * 1664525u + 1013904223u;
         byte = static_cast<char>(state >> 24);
     }
-    for (size_t size : {0u, 1u, 4095u, 4096u, 4097u, 8191u, 8192u, 8193u, 16384u}) {
-        assert(PgPage::computeChecksum(bytes.data() + 1, size) ==
-               reference_checksum(bytes.data() + 1, size));
+    for (size_t offset = 0; offset < 16; ++offset) {
+        const char* input = bytes.data() + offset;
+        for (size_t tail = 0; tail < 32; ++tail) {
+            for (size_t base : {0u, 4080u, 8176u, 16368u}) {
+                const size_t size = base + tail;
+                assert(PgPage::computeChecksum(input, size) == reference_checksum(input, size));
+            }
+        }
+    }
+    for (size_t tail = 0; tail < 16; ++tail) {
+        // End exactly at the allocation boundary to exercise short tails.
+        const size_t size = PgPage::PAGE_SIZE + tail;
+        const char* input = bytes.data() + bytes.size() - size;
+        assert(PgPage::computeChecksum(input, size) == reference_checksum(input, size));
     }
     // Exercise the largest per-block sums, including a nonzero starting sum.
     bytes.fill(static_cast<char>(255));
-    bytes[4096] = static_cast<char>(254);
+    bytes[0] = static_cast<char>(254);
     assert(PgPage::computeChecksum(bytes.data(), bytes.size()) ==
            reference_checksum(bytes.data(), bytes.size()));
 

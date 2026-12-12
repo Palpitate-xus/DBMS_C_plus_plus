@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 数据页可以成组计算 Fletcher-16
+
+新实现保留自有数据页校验格式，并用 SSE2 成组计算字节和及位置加权和。已核对边界、损坏判定及两版本互读。`STO-03` 和 `WAL-06` 保持部分实现。PostgreSQL 页格式及在线校验覆盖还有差距。[测试](test-report.md#heap-page-fletcher-20261212) · [耗时](performance-report-2026-10-30.md#heap-page-fletcher-cost-20261212)
+
 ## 2026-12-12 · B 树索引使用快速 CRC32C
 
 索引页按已有格式和范围计算校验，使用计算能力适合当前机器的实现。逐字节对照覆盖仅校验页内容的格式和计入页号的格式。`WAL-06` 保持部分实现。其他元数据的校验覆盖、在线校验和切换工具还待完成。[测试](test-report.md#btree-page-checksum-20261212) · [耗时](performance-report-2026-10-30.md#btree-page-checksum-cost-20261212)
