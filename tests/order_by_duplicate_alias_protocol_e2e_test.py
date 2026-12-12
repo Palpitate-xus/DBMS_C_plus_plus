@@ -104,6 +104,17 @@ def main():
                 control('SELECT '+call+' AS x,'+call+' AS x FROM alias_rows'+(' ORDER BY x' if ordered else ''),
                         shared if ordered else independent,['x','x'],[oid,oid])
                 control('SELECT '+expression,[[shared_next if ordered else independent_next]],['nextval'],[20])
+        # ORDER BY can reuse a complete window target. A nested LAG
+        # still consumes each volatile input, even with identical labels.
+        wrapped='COALESCE('+call+',0::bigint)'
+        for distinct,target,expected in [
+                ('',wrapped,[['0','0'],['1','1'],['3','3']]),
+                ('DISTINCT ',wrapped,[['0','0'],['1','2'],['3','4']]),
+                ('DISTINCT ',call,[['1','2'],['3','4'],[None,None]])]:
+            ok('ALTER SEQUENCE '+sequence+' RESTART WITH 1')
+            control('SELECT '+distinct+target+' AS x,'+target+' AS x FROM alias_rows ORDER BY x',
+                    expected,['x','x'],[20,20])
+            control('SELECT '+expression,[['5']],['nextval'],[20])
         for left,right in [('row_number() OVER w','row_number() OVER(ORDER BY id)'),
                            ('row_number() OVER w','row_number() OVER w')]:
             control('SELECT '+left+' AS x,'+right+' AS x FROM alias_rows WINDOW w AS(ORDER BY id) ORDER BY x',
@@ -126,7 +137,7 @@ def main():
                     ' WINDOW w AS(),w AS() ORDER BY x'+limit,state='42P20')
         control('SELECT 1 AS healthy',[['1']],['healthy'],[23])
         print('ORDER_ALIAS_COMPLETE',checks,'FAILURES',len(failures),flush=True)
-        assert checks==117 and not failures,failures
+        assert checks==123 and not failures,failures
     finally:
         if created:ok('DROP SEQUENCE '+sequence)
         if server:r.stop_ours(server)

@@ -777,9 +777,18 @@ struct PreparedSelectState {
         if (planRootConstants && !executionProvider) execution->planStatementConstants(statement);
         if (!select().existsTargetPrunable) for (auto& target : starTargets)
             execution->prepareProjectionColumn(static_cast<ColumnRefExpr*>(target.get()), statement);
-        if (!select().existsTargetPrunable)
-            for (size_t i=0;i<targets.size();++i)
-                if(windows.empty() || targetOwners.at(i)==i)execution->prepareExpression(targets[i]);
+        if (!select().existsTargetPrunable) {
+            for (size_t i=0;i<targets.size();++i) {
+                // ORDER BY can share the displayed value of identical output
+                // aliases. A window below an outer expression still supplies
+                // a separate input to the sort, including volatile arguments.
+                if (!windows.empty() && targetOwners.at(i)!=i) {
+                    const auto* call=dynamic_cast<const FunctionCallExpr*>(targets[i]);
+                    if (call && call->hasOver) continue;
+                }
+                execution->prepareExpression(targets[i]);
+            }
+        }
         execution->prepareExpression(select().whereClause.get());
         prepareNullWhereBranches(*execution,select().whereClause.get());
         execution->prepareExpression(select().having.get());
@@ -10510,6 +10519,17 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
             std::none_of(state->keys.begin(), state->keys.end(), [&](const auto& key) { return key.target == i; }))
             beforeSort = !primaryKeyOrder && !(select->limit && costlyArrayTextProjection(target, *state));
         state->targetsBeforeSort.push_back(beforeSort);
+    }
+    // Plain DISTINCT compares the entire projected tuple. Sorting on a
+    // duplicate label selects one key but cannot collapse the window calls
+    // that supply the other DISTINCT columns.
+    if (select->distinct && !state->distinctOnKeys && !state->windows.empty() &&
+        aliases!=state->query->sortOutputOwners.end()) {
+        for (size_t i=0;i<state->targets.size();++i)
+            if (state->targetOwners[i]!=i && groupingExpressionContains(state->targets[i], [](const Expr& value) {
+                    const auto* call=dynamic_cast<const FunctionCallExpr*>(&value);
+                    return call && call->hasOver;
+                })) state->targetOwners[i]=i;
     }
     state->prepareWindowInputs();
     state->prepareExecution();
