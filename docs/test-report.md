@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-table-demand-20261212"></a>
+
+## 2026-12-12 · 合并按需读取普通来源表
+
+四行来源中，首行被条件跳过时，收到两条合并结果共读取三行，随后返回 `P0003`。条件只命中一行时读取完整来源，可以正常返回。两组各自核对存储读取计数。返回值同时包含文本 `NULL` 和整数数组，保留了两者的内容。
+
+另一事务更新来源记录且尚未提交时，函数读到原有值。能读其中一行的角色仍只得到这一行。自合并改写主键时，返回原来源值和修改后的目标值。已核对回滚到保存点后继续执行，以及强制重启后的原始目标数据。
+
+普通协议和扩展协议均通过本库与 PostgreSQL 18.6 对照。本库受测程序的 SHA-256 为 `f67493e75b9475605cdd0dcb52cf44c95c7cff20df7843e8dd1b409bc475fefa`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-table-demand-cost-20261212)
+
 <a id="merge-source-demand-20261212"></a>
 
 ## 2026-12-12 · 合并按需读取来源查询

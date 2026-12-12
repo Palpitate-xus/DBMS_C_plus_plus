@@ -35,6 +35,7 @@
 #include "executor/CompositeKeyLookup.h"
 #include "parser/parser.h"
 #include "parser/UpdateAssignmentTarget.h"
+#include "process/RuntimeStats.h"
 #include "permissions.h"
 #include "storage/StoredIntegerField.h"
 #include "types/numeric.h"
@@ -2602,6 +2603,38 @@ struct MergeHeapKeyFilter {
     bool keepNulls;
 };
 
+static void decodeStructuredRow(const std::string& database, const TableSchema& table,
+        const std::string& row, std::map<std::string, std::string>& values,
+        ReturningSourceRow* returned, const DatumMetadataContext* metadata,
+        const std::set<size_t>* columns) {
+    values.clear();
+    if (returned) returned->clear();
+    for (size_t i = 0; i < table.len(); ++i) {
+        const auto& column = table.cols[i];
+        if (column.generatedKind == 'v') continue;
+        bool isNull = false;
+        auto value = g_engine.extractColumnValue(row, table, i, database, true, &isNull);
+        if (returned && columns && columns->count(i)) {
+            ExprValue cell(ExprHelper::canonicalResultTypeName(
+                column.dataType + (column.isArray ? "[]" : "")), value, isNull);
+            DatumTypePtr declaration;
+            if (metadata) {
+                const auto found = metadata->columns.find(column.dataName);
+                if (found != metadata->columns.end()) declaration = found->second;
+            }
+            if (stored_regtype_detail::columnType(column.dataType)) {
+                const auto catalog = regtype_detail::metadata(g_engine, database);
+                cell = stored_regtype_detail::load(value, column.isArray, isNull, catalog,
+                    currentSession(), declaration, column.dataType);
+            }
+            if (column.isArray) (void)compound_value_detail::decodeArrayStorageInput(cell, declaration);
+            cell.collation = column.collation;
+            returned->emplace(i, std::move(cell));
+        }
+        values.emplace(column.dataName, isNull ? structuredNullValue() : std::move(value));
+    }
+}
+
 bool collectTableRows(const std::string& currentDB, const std::string& tableName,
                       const TableSchema& table, const std::string& command,
                       std::vector<std::map<std::string, std::string>>& rows,
@@ -2624,43 +2657,10 @@ bool collectTableRows(const std::string& currentDB, const std::string& tableName
             }
             bitmap.emplace(table, nulls);
         }
-        const std::string row(data, len);
-        std::map<std::string, std::string> values;
-        ReturningSourceRow cells;
-        for (size_t i = 0; i < table.len(); ++i) {
-            bool isNull = false;
-            const bool requested=returningRows && returningColumns && returningColumns->count(i);
-            if(table.cols[i].generatedKind=='v')continue;
-            std::optional<ExprValue> actual;
-            std::string value = g_engine.extractColumnValue(row,table,i,currentDB,true,&isNull,
-                requested && table.cols[i].generatedKind=='v'?&actual:nullptr);
-            if(requested) {
-                const auto& column=table.cols[i];
-                // Storage spellings (e.g. INT) are aliases, whereas an
-                // ExprValue carries the existing canonical expression type.
-                ExprValue cell(ExprHelper::canonicalResultTypeName(
-                    column.dataType+(column.isArray?"[]":"")),value,isNull);
-                DatumTypePtr declaration;
-                if(metadata) {
-                    const auto found=metadata->columns.find(column.dataName);
-                    if(found!=metadata->columns.end())declaration=found->second;
-                }
-                if(actual && compatibleGeneratedDatum(*actual,cell.typeName))cell=std::move(*actual);
-                else if(column.generatedKind!='v') {
-                    if(stored_regtype_detail::columnType(column.dataType)) {
-                        const auto catalog=regtype_detail::metadata(g_engine,currentDB);
-                        cell=stored_regtype_detail::load(value,column.isArray,isNull,catalog,currentSession(),declaration,column.dataType);
-                    }
-                    if(column.isArray)(void)compound_value_detail::decodeArrayStorageInput(cell,declaration);
-                }
-                cell.collation=column.collation;cells.emplace(i,std::move(cell));
-            }
-            values[table.cols[i].dataName] = isNull
-                ? structuredNullValue() : std::move(value);
-        }
-        rows.push_back(std::move(values));
+        auto* cells = returningRows ? &returningRows->emplace_back() : nullptr;
+        decodeStructuredRow(currentDB, table, std::string(data, len), rows.emplace_back(),
+                            cells, metadata, returningColumns);
         if (rowIds) rowIds->push_back(StorageEngine::encodeRid(page, slot));
-        if(returningRows)returningRows->push_back(std::move(cells));
     });
     return ok;
 }
@@ -6888,8 +6888,15 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     const bool useLockedTargets = lockedHeap(targetSchema) &&
         targetTable != tempTablePrefix(s, unqualifiedRelationName(requestedTarget));
     const bool limitedReturning = returningLimit && !stmt.returning.empty() && useLockedTargets;
+    const bool streamTable = limitedReturning && sources.size() == 1 &&
+        !sources.front().queryDescriptor && lockedHeap(sources.front().schema);
     const bool streamSource = limitedReturning && sources.size() == 1 &&
-        (sourceQuery || sources.front().readQuery);
+        (sourceQuery || sources.front().readQuery || streamTable);
+    const auto sourceCapture = [&](size_t index) -> MergeReturningSourceRows* {
+        if (!returningStore) return nullptr;
+        const auto found = returningStore->sources.find(index);
+        return found == returningStore->sources.end() ? nullptr : &found->second;
+    };
     for (size_t i = 0; i < sources.size(); ++i) {
         auto& source = sources[i];
         if (source.readQuery && !streamSource) {
@@ -6898,14 +6905,10 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 source.queryRows.push_back(std::move(row));
             source.readQuery = {};
         }
-        if (source.queryDescriptor) continue;
-        MergeReturningSourceRows* capture = nullptr;
-        if (returningStore) {
-            const auto found = returningStore->sources.find(i);
-            if (found != returningStore->sources.end()) capture = &found->second;
-        }
-        if (!collectStructuredTableRows(s.currentDB, source, capture))
+        if (source.queryDescriptor || streamTable) continue;
+        if (!collectStructuredTableRows(s.currentDB, source, sourceCapture(i)))
             return unsupported("source relation could not be read");
+        recordTableScan(s.currentDB, source.resolvedName, source.rows.size(), false, false);
     }
     std::unique_ptr<PreparedQueryCursor> sourceCursor;
     if (sourceQuery) {
@@ -6932,13 +6935,64 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     }
     StructuredSourceTuple currentSource;
     const std::vector<size_t> currentSourcePosition{0};
+    struct TableSourceScan {
+        const std::string& database;
+        const std::string& table;
+        std::unique_ptr<HeapScanCursor> cursor;
+        size_t rowsRead = 0;
+        bool locked = false;
+        void open(const TableSchema& schema) {
+            if (!g_engine.lockDataRelation(database, table))
+                throw DbError("55P03", "could not lock MERGE source relation");
+            locked = true;
+            const auto current = g_engine.getTableSchema(database, table);
+            if (current.physicalRelationId != schema.physicalRelationId || current.len() != schema.len() ||
+                current.formatVersion != schema.formatVersion)
+                throw DbError("40001", "MERGE source relation changed while locking");
+            cursor = g_engine.beginHeapScan(database, table, schema);
+        }
+        void close() {
+            if (!locked) return;
+            const bool scanned = bool(cursor);
+            cursor.reset();
+            std::exception_ptr statsFailure;
+            if (scanned) {
+                try { recordTableScan(database, table, rowsRead, false, false); }
+                catch (...) { statsFailure = std::current_exception(); }
+            }
+            g_engine.getLockManager().unlock(table);
+            locked = false;
+            if (statsFailure) std::rethrow_exception(statsFailure);
+        }
+        ~TableSourceScan() { try { close(); } catch (...) {} }
+    } tableSource{s.currentDB, sources.front().resolvedName, nullptr};
+    auto* tableCapture = streamTable ? sourceCapture(0) : nullptr;
     const auto readStreamedSource = [&](size_t index) {
+        if (streamTable) {
+            HeapScanRow row;
+            if (!tableSource.cursor->next(row)) return false;
+            ++tableSource.rowsRead;
+            auto& source = sources.front();
+            detail::ScopedStoredRowNullBitmap bitmap(source.schema, row.nulls);
+            decodeStructuredRow(s.currentDB, source.schema, row.data, source.rows.front(),
+                tableCapture ? &tableCapture->rows.front() : nullptr,
+                tableCapture ? tableCapture->metadata.get() : nullptr,
+                tableCapture ? &tableCapture->inputColumns : nullptr);
+            return true;
+        }
         auto& row = sources.front().queryRows.front();
         return sourceCursor ? sourceCursor->next(row) : sources.front().readQuery(index, row);
     };
     bool firstStreamedSource = false;
     if (streamSource) {
-        currentSource.emplace_back(&sources.front().queryRows.emplace_back());
+        auto& source = sources.front();
+        if (streamTable) {
+            tableSource.open(source.schema);
+            currentSource.emplace_back(&source.rows.emplace_back());
+            if (tableCapture) tableCapture->rows.emplace_back();
+        } else {
+            currentSource.emplace_back(&source.queryRows.emplace_back());
+        }
         firstStreamedSource = readStreamedSource(0);
     } else {
         visitSource(0);
@@ -7696,6 +7750,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (!collectReturning()) return true;
             if (orderedTargets && !output) g_lastDmlResult = std::move(orderedReturning);
         }
+        tableSource.close();
         if (sourceCursor) sourceCursor->close();
         if (streamSource) sources.front().readQuery = {};
         if (triggers) triggers->finish(!stoppedByReceiver);

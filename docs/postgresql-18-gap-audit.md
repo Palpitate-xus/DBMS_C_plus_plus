@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 函数中的合并按需读取直接引用的来源表
+
+当前格式的普通持久来源表可以逐条读取，合并结果达到两条即关闭游标。已核对来源数组、行级安全策略、并发事务读视图和重启恢复。目标扫描、带行级策略的来源读取与多个来源直接连接的执行仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-table-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-table-demand-cost-20261212)
+
 ## 2026-12-12 · 函数中的合并按需读取单个查询来源
 
-受测的普通持久表可以逐条消费直接子查询或外层 `WITH` 的结果。来源第三行报错时，已有两条合并结果的调用先报多行错误。写入型 `WITH` 仍执行所有写入。目标表仍需要准备事务可见的记录，直接引用的来源表和多来源连接仍会预读。`DML-04`、`DML-05`、`QRY-13` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-source-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-source-demand-cost-20261212)
+受测的普通持久表可以逐条消费直接子查询或外层 `WITH` 的结果。来源第三行报错时，已有两条合并结果的调用先报多行错误。写入型 `WITH` 仍执行所有写入。随后又支持直接引用的普通来源表多行报错时提前结束读取。`DML-04`、`DML-05`、`QRY-13` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-source-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-source-demand-cost-20261212)
 
 ## 2026-12-12 · 合并按需生成 `RETURNING INTO` 的结果
 

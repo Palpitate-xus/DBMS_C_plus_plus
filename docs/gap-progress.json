@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Read direct MERGE heap sources on demand",
+      "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/merge_protocol_e2e_test.py", "tests/merge_repeated_target_protocol_e2e_test.py"],
+      "verification": [
+        "A qualifying direct heap source holds its relation token and cursor snapshot, exposing one row at a time. The same decoder owns stored NULLs and source RETURNING cells. The RLS source keeps policy-aware collection.",
+        "Both wire modes check the exact three-row prefix with one skipped input, exhaustion after four inputs, typed source text and arrays, the old view of an uncommitted source update, self-MERGE, savepoint rollback and interrupted transaction recovery.",
+        "For the 4096-row O0 source, the limited writer consumes two rows and normal SQL consumes all 4096. Function request medians move from 483.582 to 130.327 ms on the simple protocol and from 507.943 to 151.162 ms on the extended protocol.",
+        "The target heap and separately materialized multiple-relation sources remain open areas of work."
+      ]
+    },
+    {
       "issue": "2026-12-12 Consume MERGE query sources only as needed by procedural RETURNING",
       "gap_ids": ["DML-04", "DML-05", "QRY-13", "FUNC-06"],
       "status": "partial",

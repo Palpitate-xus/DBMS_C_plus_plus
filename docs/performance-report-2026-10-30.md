@@ -4,6 +4,42 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-table-demand-cost-20261212"></a>
+
+## 2026-12-12 · 合并按需读取普通来源表的耗时
+
+对照 `1329d5e1` 与本次版本，均用 GCC 13.3、C++17 和 `-O0`。目标表四行，来源表分别为两行和 4,096 行，每行包含实际更新的文本和额外的文本列。以下 SQL 可重跑大来源的场景。把 `generate_series(1,4096)` 改为 `generate_series(1,2)` 得到小来源对照。
+
+```sql
+CREATE TABLE demand_dest(id int PRIMARY KEY, payload text);
+INSERT INTO demand_dest VALUES (1,'base'),(2,'base'),(3,'base'),(4,'base');
+CREATE TABLE demand_input(id int PRIMARY KEY, payload text, padding text);
+INSERT INTO demand_input
+  SELECT i,repeat('x',128),repeat('y',512) FROM generate_series(1,4096) AS g(i);
+CREATE FUNCTION demand_table() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text;
+BEGIN
+  MERGE INTO demand_dest t USING demand_input s ON t.id=s.id
+    WHEN MATCHED THEN UPDATE SET payload=s.payload
+    WHEN NOT MATCHED THEN INSERT VALUES (s.id,s.payload)
+    RETURNING s.payload INTO v;
+  RETURN v;
+END $$;
+SELECT demand_table();
+```
+
+普通 SQL 的对照在事务内执行 `MERGE INTO demand_dest t USING demand_input s ON t.id=s.id WHEN MATCHED THEN UPDATE SET payload=s.payload RETURNING 1`，核对四条结果后回滚。每组预热三次并交替测两版各 15 次，统计发送请求到收到就绪消息的耗时，事务开始与回滚在计时外。普通、扩展协议分别固定在逻辑 CPU 43、41 上。每组核对目标表仍为原来的四行。PostgreSQL 18.6 用 CPU 42 测普通协议，关闭 `enable_hashjoin`、`enable_mergejoin` 和 `enable_material`。
+
+| 场景 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 函数使用两行来源表 | 141.266（113.493–245.593） | 126.446（106.536–195.935） | 156.363（139.577–264.949） | 144.172（129.581–274.045） |
+| 函数使用 4,096 行来源表 | 483.582（403.453–563.432） | 130.327（110.829–249.991） | 507.943（429.465–728.417） | 151.162（127.045–189.536） |
+| 普通合并使用 4,096 行来源表 | 317.463（277.537–369.476） | 286.414（267.797–307.497） | 410.941（315.745–454.601） | 394.838（315.914–450.300） |
+
+表中为中位数和实测范围。新版计数显示，大来源的函数每次向合并交付两行，顶层合并每次交付全部 4,096 行。旧版会预读来源表，该路径尚未计入存储统计。堆表游标按页缓冲，交付行数按逐条返回给执行器的记录统计。两行来源与普通合并的两版耗时范围重叠。PostgreSQL 18.6 的两组函数调用中位数为 0.327 和 0.272 毫秒，来源表每次均交付两行，顶层合并中位数为 0.443 毫秒。
+
+[正确性和恢复测试](test-report.md#merge-table-demand-20261212)
+
 <a id="merge-source-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 合并按需计算来源行的耗时
