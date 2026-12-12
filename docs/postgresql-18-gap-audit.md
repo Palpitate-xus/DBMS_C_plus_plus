@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 只读取需要返回的主键分组
+
+受支持的单表分组可按一个整数主键读取排序所需的前几组。涉及 `HAVING`、分组小计或索引无法安全服务当前快照时，仍使用常规分组。多列和非唯一分组的通用有序执行尚有缺口，`QRY-07`、`OPT-01` 保持部分实现。[测试](test-report.md#grouped-primary-page-20261212) · [耗时](performance-report-2026-10-30.md#grouped-primary-page-cost-20261212)
+
 ## 2026-12-12 · 完整主键分组与字段读取
 
 适用的主键分组可以在结果、`HAVING`、相关子查询中使用同一行的字段。满足条件的普通整数主键分组可以省去多余的分组比较，并跳过查询用不到的长文本。延迟主键、视图依赖和通用唯一索引判断仍有缺口，`QRY-07` 和 `OPT-01` 保持部分实现。[测试](test-report.md#grouped-primary-key-20261212) · [耗时](performance-report-2026-10-30.md#grouped-primary-key-cost-20261212)

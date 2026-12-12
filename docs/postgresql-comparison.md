@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 有序分组和前几组
+
+PostgreSQL 18.6 可以让 `GroupAggregate` 直接读取已排序的索引输出，得到一组后交给上层的 `Limit`。SQLite 也可以用索引顺序把属于同一组的行放在一起。DuckDB 的通用分组汇总使用哈希表，扫描结束以后可把各组交给上层算子。[PostgreSQL 索引排序文档](https://www.postgresql.org/docs/18/indexes-ordering.html) · [PostgreSQL 汇总执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html#orderby) · [DuckDB 分组汇总](https://duckdb.org/2022/03/07/aggregate-hashtable.html)
+
+本库能在适用的单整数主键分组里，通过索引读取前 `OFFSET + LIMIT` 个符合条件的行，然后计算这些组。分组内部仍会建立该批的汇总状态。普通非唯一分组的有序流式执行、更多键类型和查询形状仍有差距。[测试](test-report.md#grouped-primary-page-20261212) · [耗时](performance-report-2026-10-30.md#grouped-primary-page-cost-20261212)
+
 ## 2026-12-12 · 按主键分组
 
 PostgreSQL 18.6 允许在结果和 `HAVING` 中使用由完整主键确定的其他列。规划普通分组时，它还会检查唯一索引的比较规则，剔除重复决定同一组的列。DuckDB 的兼容文档要求示例中的附加列也参与分组，或用 `ANY_VALUE` 取值。SQLite 允许从组内一条记录取未分组的列。[PostgreSQL SELECT 文档](https://www.postgresql.org/docs/18/sql-select.html#SQL-GROUPBY) · [PostgreSQL 分组优化源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/initsplan.c) · [DuckDB 兼容文档](https://duckdb.org/docs/2.0/sql/dialect/postgresql_compatibility) · [SQLite SELECT 文档](https://www.sqlite.org/lang_select.html#bareagg)

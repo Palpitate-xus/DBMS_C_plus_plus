@@ -7359,23 +7359,26 @@ static shared_ptr<dbms::PreparedQuery> prepareHeapGrouping(Session& session, con
                     return literal && literal->parenthesizedQuery();
                 });
             }));
-    if (!ordinary && (!primaryContext || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*select, true))) return {};
+    const bool orderedPage = !ordinary && !primaryContext && select->limit && select->orderBy.size() == 1;
+    if (!ordinary && ((!primaryContext && !orderedPage) ||
+        !dbms::QueryPlanner::supportsPreparedHeapGrouping(*select, true))) return {};
     const auto table = resolveTableName(session, select->fromClause->tableName, true);
     const auto schema = g_engine.getTableSchema(session.currentDB, table);
     if (schema.tablename.empty() || schema.tablename != table ||
         schema.partitionType != dbms::TableSchema::PartitionType::None ||
         (!select->fromClause->only && !dbms::inheritedTableDescendants(g_engine, session.currentDB, table).empty())) return {};
-    if (primaryContext && schema.pkColIndices.empty() && std::none_of(schema.cols.begin(), schema.cols.end(),
+    if (!ordinary && schema.pkColIndices.empty() && std::none_of(schema.cols.begin(), schema.cols.end(),
         [](const auto& column) { return column.isPrimaryKey; })) return {};
     auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(session, sql));
     const auto* bound = dynamic_cast<const dbms::SelectStmt*>(query->ast.get());
-    if (!bound || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*bound, primaryContext)) return {};
+    if (!bound || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*bound, !ordinary)) return {};
     const auto range = find_if(query->sourceRanges.begin(), query->sourceRanges.end(), [&](const auto& entry) {
         return entry.owner == bound && entry.source == bound->fromClause.get() && !entry.mergedUsing &&
             !entry.cteStatement && !entry.viewQuery;
     });
     if (range == query->sourceRanges.end() ||
-        (primaryContext && !dbms::QueryPlanner::groupingCoversPrimaryKey(*bound, schema, range->ordinal))) return {};
+        (primaryContext && !dbms::QueryPlanner::groupingCoversPrimaryKey(*bound, schema, range->ordinal)) ||
+        (orderedPage && !dbms::QueryPlanner::mayUseGroupedPrimaryKeyPage(*query, *bound, schema))) return {};
     return query;
 }
 

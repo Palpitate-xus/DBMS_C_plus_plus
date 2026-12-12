@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Read only the requested groups from an ordered integer primary key",
+      "gap_ids": ["QRY-07", "OPT-01"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/grouped_primary_key_protocol_e2e_test.py", "tests/primary_key_plan_protocol_e2e_test.py", "tests/filtered_btree_page_protocol_e2e_test.py"],
+      "verification": [
+        "When a single visible integer primary key determines each group and the order, the existing index reader can stop when OFFSET plus LIMIT matches are available.",
+        "Results in both protocols match PostgreSQL 18.6 for tested positive cases. Serializable and older snapshot tests require the full fallback. ext4 and tmpfs recovery retain selected columns and the correct groups.",
+        "The 512-row range fixtures read 32 and 23 heap rows. Their median latency fell by 71–85% across both protocols. The HAVING arithmetic type discrepancy remains open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Use the primary key for grouping and skip redundant columns",
       "gap_ids": ["QRY-07", "OPT-01"],
       "status": "partial",

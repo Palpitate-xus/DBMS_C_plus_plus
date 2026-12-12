@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import struct
 import sys
 
 from session_setting_functions_protocol_e2e_test import Wire, runner
@@ -86,12 +87,85 @@ def check_grouping(wire, *, reference):
     wire.command("INSERT INTO grouped_spill SELECT i,repeat(md5(i::text),8),repeat('x',10000) "
                  "FROM generate_series(1,256) g(i)", "INSERT 0 256")
     wire.command("SET work_mem='64kB'", "SET")
-    spill = "SELECT id,left(label,8) AS tag,count(*) FROM grouped_spill GROUP BY id,label,details ORDER BY id DESC LIMIT 2"
+    spill = "SELECT id,left(label,8) AS tag,count(*) FROM grouped_spill GROUP BY id,label,details " \
+            "HAVING id>0 ORDER BY id DESC LIMIT 2"
     wire.query(spill, rows=[("256", "f718499c", "1"), ("255", "fe131d7f", "1")], tag="SELECT 2")
     if not reference:
         plan = explain(wire, spill)
         assert "redundantGroupKeys=2" in plan and re.search(r"groupSpillBytes=[1-9]\d*", plan), plan
     wire.command("RESET work_mem", "RESET")
+
+
+def check_group_page(wire, peer, *, reference):
+    wire.command("CREATE TABLE grouped_page(id integer PRIMARY KEY, label text, qty integer, details text)",
+                 "CREATE TABLE")
+    wire.command("INSERT INTO grouped_page "
+                 "SELECT i,CASE WHEN i%3<>0 THEN 'item-'||i END,"
+                 "CASE WHEN i%2=0 THEN i END,repeat(md5(i::text),625) "
+                 "FROM generate_series(1,96) g(i) ORDER BY i*61%97", "INSERT 0 96")
+    wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
+
+    def labels(keys):
+        return [(str(i), f"item-{i}" if i % 3 else None, "1") for i in keys]
+
+    fields = [("id", 23), ("label", 25), ("n", 20)]
+    page = "SELECT id,label,count(*) AS n FROM grouped_page WHERE id>=50 AND id<70 " \
+           "GROUP BY id,label,details ORDER BY id OFFSET 3 LIMIT 5"
+    wire.query(page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5")
+    count_only = "SELECT id,count(*) AS n FROM grouped_page GROUP BY id ORDER BY 1 DESC LIMIT 4"
+    wire.query(count_only, rows=[(str(i), "1") for i in range(96, 92, -1)],
+               fields=[("id", 23), ("n", 20)], tag="SELECT 4")
+    filtered = "SELECT id AS item,label,sum(qty+1) AS n,count(*) FILTER (WHERE qty>40) AS flagged " \
+               "FROM grouped_page WHERE id>=33 AND label IS NOT NULL GROUP BY id,label,details " \
+               "ORDER BY item DESC OFFSET 2 LIMIT 4"
+    selected = [i for i in range(96, 32, -1) if i % 3][2:6]
+    wire.query(filtered, rows=[(str(i), f"item-{i}", str(i+1) if i % 2 == 0 else None,
+                                 str(int(i % 2 == 0))) for i in selected], tag="SELECT 4")
+    cases = [
+        ("WHERE id>96 GROUP BY id,label ORDER BY id LIMIT 5", [], "SELECT 0"),
+        ("WHERE id>=94 GROUP BY id,label ORDER BY id LIMIT 8", labels(range(94, 97)), "SELECT 3"),
+        ("GROUP BY id,label HAVING id>=90 ORDER BY id LIMIT 3", labels(range(90, 93)), "SELECT 3"),
+        ("WHERE (id>=50 AND id<=53) OR id>=95 GROUP BY id,label ORDER BY id DESC LIMIT 4",
+         labels((96, 95, 53, 52)), "SELECT 4"),
+    ]
+    for tail, expected, tag in cases:
+        wire.query("SELECT id,label,count(*) AS n FROM grouped_page " + tail, rows=expected, fields=fields, tag=tag)
+
+    if wire.extended:
+        name = b"grouped_page_parameter"
+        parameterized = "SELECT id,label,count(*) AS n FROM grouped_page WHERE id>=$1 " \
+                        "GROUP BY id,label,details ORDER BY id LIMIT 3"
+        wire.check(parameterized, wire.exchange(wire.parse(parameterized, name, (23,)) + wire.packet(b"S")), tag=None)
+        for bound, wanted in ((60, range(60, 63)), (95, range(95, 97)), (None, ())):
+            argument = None if bound is None else struct.pack("!i", bound)
+            packets = wire.bind(name, (argument,), input_formats=(1,)) + wire.describe_portal() + wire.execute()
+            wire.check(parameterized, wire.exchange(packets + wire.packet(b"S")), rows=labels(wanted),
+                       fields=fields, tag=f"SELECT {len(wanted)}")
+
+    if not reference:
+        for sql, fetched in ((page, 8), (count_only, 4)):
+            plan = explain(wire, sql)
+            assert "usedPrimaryKeyPage=true" in plan and f"heapRowsFetched={fetched}," in plan, plan
+        plan = explain(wire, filtered)
+        assert "usedPrimaryKeyPage=true" in plan and "indexNullFilter=true" in plan, plan
+        plan = explain(wire, "SELECT id,label,count(*) FROM grouped_page "
+                       "GROUP BY id,label HAVING id>=90 ORDER BY id LIMIT 3")
+        assert "usedPrimaryKeyPage=true" not in plan, plan
+        wire.command("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
+        wire.query(page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
+        plan = explain(wire, page)
+        assert "usedPrimaryKeyPage=false" in plan, plan
+        wire.command("ROLLBACK", "ROLLBACK")
+
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query(page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
+    peer.command("UPDATE grouped_page SET label='newest' WHERE id=53", "UPDATE 1")
+    wire.query(page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
+    if not reference:
+        plan = explain(wire, page)
+        assert "usedPrimaryKeyPage=false" in plan, plan
+    wire.command("COMMIT", "COMMIT")
+    wire.query(page, rows=[("53", "newest", "1"), *labels(range(54, 58))], fields=fields, tag="SELECT 5")
 
 
 def check_recovery(wire, server):
@@ -104,8 +178,10 @@ def check_recovery(wire, server):
     runner.restart_ours_after_crash(server, wire.client)
     wire.sock = server["sock"]
     sql = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details ORDER BY id"
+    page = sql + " LIMIT 1"
     expected = [("1", "left", "1"), ("2", "right", "1")]
     wire.query(sql, rows=expected, tag="SELECT 2")
+    wire.query(page, rows=expected[:1], tag="SELECT 1")
     toast = Path(server["dir"]) / "info" / "grouped_external.toast.dt"
     hidden = toast.with_suffix(".hidden")
     assert toast.is_file() and toast.stat().st_size > 8192 and not hidden.exists(), toast
@@ -114,6 +190,7 @@ def check_recovery(wire, server):
         runner.restart_ours_after_crash(server, wire.client, before_restart=lambda: toast.rename(hidden))
         wire.sock = server["sock"]
         wire.query(sql, rows=expected, tag="SELECT 2")
+        wire.query(page, rows=expected[:1], tag="SELECT 1")
         wire.query("SELECT id,octet_length(details),count(*) FROM grouped_external GROUP BY id,details ORDER BY id",
                    state="XX000", tag=None)
         assert not toast.exists(), toast
@@ -135,12 +212,18 @@ def main():
             sock = stack.enter_context(socket.create_connection((host, port), timeout=runner.wire_timeout()))
             client.startup_reference(sock, user, database, password=password)
             runner.verify_reference_version(client, sock)
+            peer = stack.enter_context(socket.create_connection((host, port), timeout=runner.wire_timeout()))
+            client.startup_reference(peer, user, database, password=password)
         else:
             server = runner.start_ours(client)
             stack.callback(runner.stop_ours, server)
             sock = server["sock"]
+            peer = stack.enter_context(socket.create_connection(
+                ("127.0.0.1", server["port"]), timeout=runner.wire_timeout()))
+            client.startup(peer, "alice", "info")
         wire = Wire(client, sock, extended)
         check_grouping(wire, reference=reference)
+        check_group_page(wire, Wire(client, peer, extended), reference=reference)
         if not reference and os.getenv("GROUPED_PRIMARY_KEY_RECOVERY"):
             check_recovery(wire, server)
     print("Grouped primary key and dependent columns passed", "extended" if extended else "simple")

@@ -8912,6 +8912,41 @@ static std::vector<bool> storedGroupingColumns(const SelectStmt& select, const T
     return columns;
 }
 
+struct GroupedPrimaryKeyPage {
+    size_t column;
+    size_t count;
+    IntegerPageBounds bounds;
+};
+
+static std::optional<GroupedPrimaryKeyPage> groupedPrimaryKeyPage(
+        const PreparedQuery& query, const SelectStmt& select, const TableSchema& schema) {
+    if (!select.limit || !*select.limit || select.limitExpr || select.offsetExpr ||
+        select.withTies || (select.signedFetchCount && *select.signedFetchCount < 0) ||
+        *select.limit > std::numeric_limits<size_t>::max() - select.offset.value_or(0) ||
+        select.distinct || select.having || !supportsProjectedGrouping(select) ||
+        select.groupingClause->explicitSets || select.fromClause->tableSample ||
+        !supportsStoredAggregateHeap(schema))
+        return {};
+    const auto key = preparedDirectOrderColumn(query, select);
+    if (!key || !integerPageRelation(query, select, *key) || !eligibleIntegerPageKey(schema, *key) ||
+        !QueryPlanner::groupingCoversPrimaryKey(select, schema, key->sourceOrdinal))
+        return {};
+    // In this scan each visible primary key is one group. All original
+    // group keys must be plain columns before we can stop evaluating input.
+    if (std::any_of(select.groupBy.begin(), select.groupBy.end(), [&](const auto& expr) {
+            const auto* column = dynamic_cast<const ColumnRefExpr*>(expr.get());
+            return !column || !boundStoredColumn(column, schema, key->sourceOrdinal);
+        })) return {};
+    auto bounds = integerPageBounds(query, select, *key, schema);
+    if (!bounds) return {};
+    return GroupedPrimaryKeyPage{key->columnOrdinal, select.offset.value_or(0) + *select.limit, std::move(*bounds)};
+}
+
+bool QueryPlanner::mayUseGroupedPrimaryKeyPage(const PreparedQuery& query, const SelectStmt& select,
+                                                const TableSchema& schema) {
+    return groupedPrimaryKeyPage(query, select, schema).has_value();
+}
+
 bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select, bool primaryKeyContext) {
     if (!supportsProjectedGrouping(select)) return false;
 
@@ -9867,9 +9902,21 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     const bool sampled = select->fromClause && select->fromClause->tableSample;
     const bool sampledHeap = sampled && typeid(*source) == typeid(TableScanOp) &&
         supportsStoredAggregateHeap(sourceSchema);
+    auto groupedPage = !sampled && !state->executionProvider && state->windows.empty() &&
+        state->groupSets.size() == 1 && typeid(*source) == typeid(TableScanOp) &&
+        static_cast<const TableScanOp&>(*source).tableName() == sourceSchema.tablename
+        ? groupedPrimaryKeyPage(*state->query, *select, sourceSchema) : std::nullopt;
     if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
         state->projectedPhysicalColumns = projectedReadColumns(*state, sampledHeap);
-    if (!sampled) source = makePreparedTableSource(engine, dbname, state->query, select,
+    if (groupedPage) {
+        state->projectedPhysicalColumns =
+            storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, &state->groupKeys);
+        auto filtered = prefilterPreparedHeap(*engine, dbname, *state->query, *select, sourceSchema, source);
+        auto fallback = filtered ? std::move(filtered) : std::move(source);
+        source = std::make_unique<IntegerPrimaryKeyPageOp>(engine, dbname, sourceSchema, groupedPage->column,
+            groupedPage->count, !select->orderBy.front().asc, std::move(groupedPage->bounds),
+            std::move(fallback), state->projectedPhysicalColumns);
+    } else if (!sampled) source = makePreparedTableSource(engine, dbname, state->query, select,
         sourceSchema, std::move(source), state->projectedPhysicalColumns, {},
         std::shared_ptr<const RowContext>(state, &state->outerRow));
     if (const auto* scan = dynamic_cast<const PreparedParameterIndexScanOp*>(source.get());
@@ -9905,7 +9952,12 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
             }
         }
     };
-    if (sampledHeap && !state->projectedPhysicalColumns.empty())
+    if (groupedPage && !state->projectedPhysicalColumns.empty()) {
+        auto* fallback = static_cast<IntegerPrimaryKeyPageOp&>(*source).heapFallback();
+        if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(fallback))
+            fallback = filtered->tableScan();
+        bindStoredProjection(static_cast<TableScanOp&>(*fallback));
+    } else if (sampledHeap && !state->projectedPhysicalColumns.empty())
         bindStoredProjection(static_cast<TableScanOp&>(*source));
     if (!state->sourceContexts && !state->groupSets.empty() && state->groupedChildren.empty() &&
         supportsStoredAggregateHeap(sourceSchema) && sourceSchema.hasVariableLength()) {
