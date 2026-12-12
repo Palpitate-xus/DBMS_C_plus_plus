@@ -2361,6 +2361,7 @@ struct StructuredSourceRelation {
     GeneratedRelationPtr generation;
     std::optional<QueryRowDescriptor> queryDescriptor;
     PreparedQueryRows queryRows;
+    std::function<PreparedQueryRows()> readQuery;
     TriggerTransitionRelationPtr triggerTransition;
     const PreparedQueryRows& typedRows() const {
         return triggerTransition ? triggerTransition->rows : queryRows;
@@ -2677,8 +2678,27 @@ StructuredRelationResult collectStructuredRelations(
     std::vector<StructuredSourceRelation>& sources,
     std::vector<Expr*>& joinPredicates,
     MergeReturningSourceStore* returningStore=nullptr,
-    const std::string* resolvedTable=nullptr, bool routineTransitions = false, bool deferTableRead = false) {
+    const std::string* resolvedTable=nullptr, bool routineTransitions = false, bool deferTableRead = false,
+    const MergeQuerySourceResolver* querySources = nullptr, const TableSchema* mergeTarget = nullptr) {
     if (!item) return StructuredRelationResult::Unsupported;
+    if (querySources) if (auto query = (*querySources)(item)) {
+        auto& source = sources.emplace_back();
+        source.qualifier = std::move(query->qualifier);
+        source.queryDescriptor = std::move(query->columns);
+        source.readQuery = std::move(query->read);
+        if (returningStore) for (size_t i = 0; i < source.queryDescriptor->size(); ++i) {
+            const auto& column = source.queryDescriptor->at(i);
+            const bool unqualified = returningStore->references.count({"", "", column.name}) != 0;
+            if (unqualified && mergeTarget && findTableColumn(*mergeTarget, column.name))
+                throw DbError("42702", "column reference is ambiguous: " + column.name);
+            if (!unqualified && !returningStore->expands(source.qualifier) &&
+                !returningStore->references.count({"", source.qualifier, column.name})) continue;
+            auto& capture = returningStore->sources[sources.size() - 1];
+            capture.occurrence = item;
+            capture.columns.insert(i);
+        }
+        return StructuredRelationResult::Success;
+    }
     if (item->type == FromItem::Type::Table) {
         if (routineTransitions) if (auto named = routineTriggerTransition(g_engine, s.currentDB, item->tableName)) {
             StructuredSourceRelation source;
@@ -2772,11 +2792,11 @@ StructuredRelationResult collectStructuredRelations(
     const size_t sourceCount = sources.size();
     const auto leftResult = collectStructuredRelations(
         item->left.get(), s, targetQualifier, sources, joinPredicates, returningStore, nullptr,
-        routineTransitions, deferTableRead);
+        routineTransitions, deferTableRead, querySources, mergeTarget);
     if (leftResult != StructuredRelationResult::Success) return leftResult;
     const auto rightResult = collectStructuredRelations(
         item->right.get(), s, targetQualifier, sources, joinPredicates, returningStore, nullptr,
-        routineTransitions, deferTableRead);
+        routineTransitions, deferTableRead, querySources, mergeTarget);
     if (rightResult != StructuredRelationResult::Success) return rightResult;
     if (item->joinCondition) joinPredicates.push_back(item->joinCondition.get());
     if (sources.size() <= sourceCount) return StructuredRelationResult::Unsupported;
@@ -6190,7 +6210,8 @@ public:
     }
 };
 
-bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
+bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
+                  const MergeQuerySourceResolver* querySources = nullptr, DmlResult* output = nullptr) {
     fallback = false;
     if (!checkDatabase(s)) return true;
     if (routineTriggerTransition(g_engine, s.currentDB, stmt.targetTable))
@@ -6199,12 +6220,14 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     // MERGE is deliberately owned by the typed executor. Unsupported shapes
     // must fail before the statement scope below is opened; returning them to
     // the legacy string slicer can execute only a prefix of the command.
-    auto unsupported = [](const std::string& detail) {
+    auto unsupported = [&](const std::string& detail) {
+        if (output) throw DbError("0A000", "feature not supported: MERGE " + detail);
         std::cout << "ERROR: feature not supported: MERGE " << detail
                   << " (SQLSTATE 0A000)" << std::endl;
         return true;
     };
-    auto mutationFailure = [](const std::string& action, DBStatus status) {
+    auto mutationFailure = [&](const std::string& action, DBStatus status) {
+        if (output) throw DbError(sqlstateForDBStatus(status), "MERGE " + action + " failed");
         std::cout << "ERROR: MERGE " << action << " failed (SQLSTATE "
                   << sqlstateForDBStatus(status) << ")" << std::endl;
         return true;
@@ -6212,6 +6235,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     if (!stmt.source || !stmt.joinCondition) {
         return unsupported("requires a source relation and an ON predicate");
     }
+    if (output && g_engine.isReadOnly() && !readOnlyTargetIsTemporary(s, stmt.targetTable))
+        throw DbError("25006", "cannot execute MERGE in a read-only transaction");
 
     const std::string requestedTarget = identifier(stmt.targetTable);
     bool viewTarget = false;
@@ -6222,11 +6247,13 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         return unsupported("views are not writable through MERGE");
     }
     if (!g_engine.tableExists(s.currentDB, targetTable)) {
+        if (output) throw DbError("42P01", "relation does not exist: " + requestedTarget);
         std::cout << "Table " << requestedTarget << " not exist" << std::endl;
         return true;
     }
     if (!checkTablePrivilege(s, requestedTarget,
                              StorageEngine::TablePrivilege::Select)) {
+        if (output) throw DbError("42501", "permission denied for table " + requestedTarget);
         return true;
     }
 
@@ -6246,6 +6273,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     const bool ownsTransaction = !g_engine.inTransaction();
     DmlStatementScope statementScope(g_engine, s.currentDB);
     if (!statementScope.ready()) {
+        if (output) throw DbError("58030", "MERGE could not establish an atomic statement boundary");
         std::cout << "ERROR: MERGE could not establish an atomic statement "
                      "boundary (SQLSTATE 58030)" << std::endl;
         return true;
@@ -6306,10 +6334,11 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     bool directView = false;
     std::vector<std::string> sourceDescendants;
     std::optional<TableSchema> inheritedSource;
-    if (stmt.source->type == FromItem::Type::Subquery &&
+    const bool hasBoundSource = querySources && (*querySources)(stmt.source.get()).has_value();
+    if (!hasBoundSource && stmt.source->type == FromItem::Type::Subquery &&
         dynamic_cast<const SelectStmt*>(stmt.source->subquery.get())) {
         sourceSql = stmt.source->subquerySql;
-    } else if (stmt.source->type == FromItem::Type::Table &&
+    } else if (!hasBoundSource && stmt.source->type == FromItem::Type::Table &&
                !routineTriggerTransition(g_engine, s.currentDB, stmt.source->tableName)) {
         resolvedSource = resolveTable(s, stmt.source->tableName, true, &directView);
         if (!directView && !stmt.source->only && g_engine.tableExists(s.currentDB, *resolvedSource)) {
@@ -6329,7 +6358,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     for (const auto& item : stmt.returning) {
         if (isStarProjection(item.expr.get())) returningReferences.emplace("", "", "*");
         else returningSourceReferences(item.expr.get(), stmt.source.get(), returningReferences,
-                                       directView || inheritedSource.has_value());
+                                       querySources || directView || inheritedSource.has_value());
     }
     std::unique_ptr<MergeReturningSourceStore> returningStore;
     if(!returningReferences.empty())returningStore=std::make_unique<MergeReturningSourceStore>(returningReferences);
@@ -6388,8 +6417,12 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
     } else {
         const auto status = collectStructuredRelations(stmt.source.get(), s, targetQualifier,
-            sources, sourceJoinPredicates, returningStore.get(), resolvedSource ? &*resolvedSource : nullptr, true, true);
-        if (status == StructuredRelationResult::Error) return true;
+            sources, sourceJoinPredicates, returningStore.get(), resolvedSource ? &*resolvedSource : nullptr,
+            true, true, querySources, &targetSchema);
+        if (status == StructuredRelationResult::Error) {
+            if (output) throw DbError("42501", "permission denied for MERGE source");
+            return true;
+        }
         if (status != StructuredRelationResult::Success || sources.empty())
             return unsupported("source must be a table, an INNER/CROSS table join, or a SELECT/VALUES query");
     }
@@ -6685,6 +6718,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     if (needsDelete &&
         !checkTablePrivilege(s, requestedTarget,
                              StorageEngine::TablePrivilege::Delete)) {
+        if (output) throw DbError("42501", "permission denied for DELETE on table " + requestedTarget);
         return true;
     }
 
@@ -6744,6 +6778,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     }
     for (size_t i = 0; i < sources.size(); ++i) {
         auto& source = sources[i];
+        if (source.readQuery) source.queryRows = source.readQuery();
         if (source.queryDescriptor) continue;
         MergeReturningSourceRows* capture = nullptr;
         if (returningStore) {
@@ -6900,6 +6935,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         if (evaluationFailed) break;
     }
     if (evaluationFailed) {
+        if (output) throw DbError("22023", "MERGE ON expression evaluation failed");
         std::cout << "ERROR: MERGE ON expression evaluation failed "
                      "(SQLSTATE 22023)" << std::endl;
         return true;
@@ -7088,6 +7124,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
     const auto planTargetAction = [&](const PlannedTarget& target) {
         if (!target.clause || lower(target.clause->action) == "do nothing") return true;
         if (targetModified[target.index]) {
+            if (output) throw DbError("21000", "MERGE command cannot affect row a second time");
             std::cout << "ERROR: MERGE command cannot affect row a second time "
                          "(SQLSTATE 21000)" << std::endl;
             return false;
@@ -7148,6 +7185,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         return true;
     };
     const auto selectionFailed = [&] {
+        if (output) throw DbError("22023", "MERGE action expression evaluation failed");
         if (evaluationFailed)
             std::cout << "ERROR: MERGE action expression evaluation failed (SQLSTATE 22023)" << std::endl;
         return true;
@@ -7371,8 +7409,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         const bool ok = publishReturning(returningProjections, targetSchema,
             mergeReturningBinding, s.currentDB, returningImages, "MERGE",
             returningSourceBindings.get(), returningSourceBindings ? &returningSourceImages : nullptr,
-            orderedTargets ? &orderedReturning : nullptr);
+            orderedTargets || output ? &orderedReturning : nullptr);
         if (!ok) {
+            if (output) throw DbError("22023", "MERGE RETURNING expression evaluation failed");
             clearLastDmlResult();
             std::cout << "ERROR: MERGE RETURNING expression evaluation failed (SQLSTATE 22023)" << std::endl;
         }
@@ -7441,17 +7480,18 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
         }
         if (returning) {
             if (!collectReturning()) return true;
-            if (orderedTargets) g_lastDmlResult = std::move(orderedReturning);
+            if (orderedTargets && !output) g_lastDmlResult = std::move(orderedReturning);
         }
         if (triggers) triggers->finish();
     } catch (...) {
         // A failed publication is not a completed public DML result. Keep
         // the original exception and statement-scope rollback; no result
         // prefix was published by this buffered MERGE receiver.
-        clearLastDmlResult();
+        if (!output) clearLastDmlResult();
         throw;
     }
     if (!statementScope.finish()) {
+        if (output) throw DbError("58030", "MERGE transaction finish failed");
         clearLastDmlResult();
         std::cout << "ERROR: MERGE transaction finish failed "
                      "(SQLSTATE 58030)" << std::endl;
@@ -7460,6 +7500,16 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback) {
 
     const size_t inserted = insertedRows.size();
     const size_t affected = deleted + updated + inserted;
+    if (output) {
+        if (!stmt.returning.empty()) *output = std::move(orderedReturning);
+        else {
+            output->available = true;
+            output->metadataOnly = true;
+            output->commandOnly = true;
+            output->commandTag = "MERGE " + std::to_string(affected);
+        }
+        return false;
+    }
     if (!stmt.returning.empty()) {
         printReturningRows(g_lastDmlResult);
     } else {
@@ -9631,6 +9681,15 @@ private:
     }
 };
 } // namespace
+
+DmlResult executeMergeWithSources(const MergeStmt& statement, Session& session,
+                                 const MergeQuerySourceResolver& sources) {
+    DmlResult result;
+    bool fallback = false;
+    if (executeMerge(statement, session, fallback, &sources, &result))
+        throw DbError("XX000", "prepared MERGE execution failed");
+    return result;
+}
 
 namespace {
 struct PreparedDmlSessionScope {

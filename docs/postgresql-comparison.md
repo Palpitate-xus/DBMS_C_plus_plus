@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 用同一条 SQL 的前置查询合并记录
+
+PostgreSQL 允许主语句或 `WITH` 中的语句执行 `MERGE`。改写数据的前置语句在同一命令的快照中运行一次，其他部分通过它的 `RETURNING` 读取改动结果。DuckDB 展示了合并直接读取 `SELECT` 结果的写法。SQLite 允许在查询、插入、更新和删除前定义临时查询。[PostgreSQL WITH](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-MODIFYING) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite WITH](https://www.sqlite.org/lang_with.html#overview)
+
+本库用 `WITH` 已绑定的来源名称读取实际结果行，再交给原有合并执行器处理。多个引用共用这条命令的查询结果，合并和前置写入共同提交或回滚。[对照测试](test-report.md#with-merge-20261212) · [耗时](performance-report-2026-10-30.md#with-merge-cost-20261212)
+
 ## 2026-12-12 · 用函数参数合并记录
 
 PostgreSQL 将优化型 SQL 中的 PL/pgSQL 变量解析为带类型的参数，运行时传入参数值。`MERGE` 的可见表列取决于语句所在的分支，默认设置会报告变量和可见列之间的歧义。SQLite 和 DuckDB 的预备语句接口同样在执行时为表达式占位符提供值。[PostgreSQL 变量解析](https://www.postgresql.org/docs/18/plpgsql-implementation.html) · [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [SQLite 表达式](https://www.sqlite.org/lang_expr.html#parameters) · [DuckDB 预备语句](https://duckdb.org/docs/2.0/clients/c/prepared)

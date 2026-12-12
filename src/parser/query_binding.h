@@ -207,6 +207,7 @@ struct PreparedQuery {
     // Transitional adapter for dispatchers that still parse SQL strings.
     // Encoding is permitted only after whole-tree preparation has succeeded.
     std::string legacySql() const;
+    std::string legacySql(size_t begin, size_t end) const;
 };
 
 // New pure output endpoint: no partially prepared query escapes this API.

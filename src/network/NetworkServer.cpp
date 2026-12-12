@@ -5369,6 +5369,14 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     };
     const auto* statement = syntax.parse().stmt.get();
     const auto* rootSelect = dynamic_cast<const SelectStmt*>(statement);
+    if (rootSelect && std::any_of(rootSelect->ctes.begin(),rootSelect->ctes.end(),[](const auto& cte) {
+            return cte.query && cte.query->command == SqlCommand::Merge;
+        })) {
+        // The prepared SELECT already owns the output of the MERGE CTE.
+        // Describe binds that shape without running the write producer.
+        describeBoundResult(false);
+        return true;
+    }
     if (usesComposedGrouping(rootSelect) || (rootSelect && !rootSelect->distinctOn.empty())) {
         // This SELECT has a typed grouped stream. Bind its descriptor also
         // for empty output and for a grouped query in a derived source.

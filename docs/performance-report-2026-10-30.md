@@ -4,6 +4,31 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="with-merge-cost-20261212"></a>
+
+## 2026-12-12 · 从入库单读取四条记录并合并库存
+
+对照 `1f11c6f6` 和本次构建。两版均使用 GCC 13.3、C++17、`-O0`。库存表 `profile_stock(id int PRIMARY KEY, qty int)` 起初有 16 行，编号为 1 到 16，数量为编号的两倍。入库表 `profile_incoming` 具有相同的列定义，内容为 `(1,9)`、`(2,11)`、`(20,13)` 和 `(21,15)`。
+
+以下场景用前置查询作来源。内联场景去掉 `WITH`，将 `USING incoming s` 改为 `USING (SELECT id,qty FROM profile_incoming WHERE id>=1) s`。上一版的前置查询场景返回 `0A000`。
+
+```sql
+WITH incoming AS (SELECT id,qty FROM profile_incoming WHERE id>=1)
+MERGE INTO profile_stock t USING incoming s ON t.id=s.id
+WHEN MATCHED THEN UPDATE SET qty=s.qty
+WHEN NOT MATCHED THEN INSERT VALUES (s.id,s.qty);
+```
+
+每次在事务中测量从发送命令到收到连接就绪消息的耗时，随后核对 `MERGE 4` 和全表 18 行，再回滚并确认恢复到原来的 16 行。每轮热身两次，交替执行顺序并记录 13 次。两版服务和客户端固定在同一逻辑 CPU 上。第二轮交换启动顺序和执行顺序。
+
+| 场景 | CPU 40 中位数及范围（毫秒） | CPU 41 中位数及范围（毫秒） |
+| --- | ---: | ---: |
+| 内联查询，上一版 | 26.252（18.421–34.122） | 28.526（23.579–42.085） |
+| 内联查询，本次 | 24.112（16.780–30.696） | 23.382（17.382–30.653） |
+| 前置查询，本次 | 29.027（17.972–38.351） | 30.433（23.163–40.414） |
+
+本次构建中，前置查询的中位耗时较内联查询高 4.915 和 7.051 毫秒，两轮的观测范围均有重叠。这组数据给出了前置查询的本机耗时基线。[正确性验证](test-report.md#with-merge-20261212)
+
 <a id="plpgsql-merge-variables-cost-20261212"></a>
 
 ## 2026-12-12 · 函数合并一条库存记录的耗时

@@ -97,6 +97,14 @@ struct PreparedDmlSourceRows {
 };
 using PreparedDmlSourceFactory = std::function<PreparedDmlSourceRows(
     const Stmt*, const FromItem*, const RowContext&)>;
+
+struct MergeQuerySource {
+    std::string qualifier;
+    QueryRowDescriptor columns;
+    std::function<PreparedQueryRows()> read;
+};
+using MergeQuerySourceResolver = std::function<std::optional<MergeQuerySource>(const FromItem*)>;
+DmlResult executeMergeWithSources(const MergeStmt&, Session&, const MergeQuerySourceResolver&);
 void prepareBoundDml(Stmt* statement, Session& session,
                      const std::shared_ptr<PreparedQuery>& query,
                      PreparedDmlSourceFactory sourceFactory = {},

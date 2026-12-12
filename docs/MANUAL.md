@@ -2286,6 +2286,21 @@ RETURNING inventory_row.id, incoming.quantity;
 
 每条记录按书写顺序检查 `WHEN`，执行第一条符合条件的分支。支持 `UPDATE`、`INSERT`、`DELETE`、`DO NOTHING` 和返回目标及来源列。 [MERGE 分支测试](test-report.md#merge-values-20261127)
 
+<a id="merge-with-source"></a>
+
+也可以把本次要处理的记录放到前置 `WITH` 中。下面先给两个商品指定库存数量，再更新已有商品或写入新商品。
+
+```sql
+WITH receipt(id, quantity) AS (VALUES (101, 8), (202, 12))
+MERGE INTO inventory AS t
+USING receipt AS s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET quantity = s.quantity
+WHEN NOT MATCHED THEN INSERT (id, quantity) VALUES (s.id, s.quantity)
+RETURNING t.id, t.quantity;
+```
+
+`WITH` 可以先插入入库记录，再用这些记录的 `RETURNING` 结果合并库存。如果合并失败，这条语句里的入库写入也会回滚。[测试结果](test-report.md#with-merge-20261212)
+
 <a id="merge-function-parameters"></a>
 
 函数可把参数直接交给 `MERGE`。下面的函数接收商品编号和库存数量，更新已有商品，或添加新商品，然后返回写入后的数量。

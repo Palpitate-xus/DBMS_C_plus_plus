@@ -21894,8 +21894,9 @@ class PreparedWithDmlRuntime {
             if(statement->command!=dbms::SqlCommand::Select && statement->command!=dbms::SqlCommand::Values) {
                 cache->writing=true;
                 dbms::ScopedTypedResultCapture actualReturningConsumer(true);
-                const auto result=dbms::executeBoundDml(const_cast<dbms::Stmt*>(statement),session_,query_,reader(frames),mutationSourceFactory(frames),cursorFactory(frames));
-                cache->rows=typed(result,output(statement));cache->complete=true;cache->writing=false;
+                const auto result=runMutation(const_cast<dbms::Stmt*>(statement),frames);
+                if (!result.commandOnly) cache->rows=typed(result,output(statement));
+                cache->complete=true;cache->writing=false;
             } else cache->plan=selectPlan(const_cast<dbms::SelectStmt*>(static_cast<const dbms::SelectStmt*>(statement)),frame->outer,frames);
         }
         while(!cache->complete && cache->rows.size()<=index) {
@@ -22758,6 +22759,62 @@ class PreparedWithDmlRuntime {
                 selectPlan(const_cast<dbms::SelectStmt*>(select),outer,frames),output(statement));
         };
     }
+    dbms::DmlResult runMutation(dbms::Stmt* statement, const Frames& frames, bool planRootConstants = false) {
+        const auto* merge = dynamic_cast<const dbms::MergeStmt*>(statement);
+        if (!merge)
+            return dbms::executeBoundDml(statement,session_,query_,reader(frames),mutationSourceFactory(frames),
+                                         cursorFactory(frames),planRootConstants);
+        // The existing MERGE action evaluator consumes its ordinary syntax.
+        // Source rows stay attached to the bound occurrence and are obtained
+        // from the enclosing frame, including shared or writing producers.
+        size_t begin = string::npos, end = string::npos;
+        if (root_ && root_->statement.get() == merge) {
+            begin = root_->statementBegin;
+            end = root_->statementEnd;
+        } else {
+            const auto& ctes = root_ ? root_->ctes : readRoot_->ctes;
+            const auto found = find_if(ctes.begin(), ctes.end(), [&](const auto& cte) {return cte.query.get() == merge;});
+            if (found != ctes.end()) {
+                begin = found->queryBegin;
+                end = found->queryEnd;
+            }
+        }
+        dbms::SQLParser parser;
+        auto parsed = parser.parse(query_->legacySql(begin, end));
+        const auto* executable = dynamic_cast<const dbms::MergeStmt*>(parsed.stmt.get());
+        if (!executable || !parsed.isValid()) throw dbms::DbError("XX000", "prepared MERGE lost its action syntax");
+        map<const dbms::FromItem*, const dbms::FromItem*> occurrences;
+        const auto match = [&](const auto& self, const dbms::FromItem* raw, const dbms::FromItem* bound) -> void {
+            if (!raw && !bound) return;
+            if (!raw || !bound || raw->type != bound->type)
+                throw dbms::DbError("XX000", "prepared MERGE lost a source occurrence");
+            occurrences.emplace(raw,bound);
+            self(self,raw->left.get(),bound->left.get());
+            self(self,raw->right.get(),bound->right.get());
+        };
+        match(match,executable->source.get(),merge->source.get());
+        return dbms::executeMergeWithSources(*executable,session_,[&](const dbms::FromItem* raw)
+                -> optional<dbms::MergeQuerySource> {
+            const auto* source = occurrences.at(raw);
+            if (source->type == dbms::FromItem::Type::Join) return {};
+            const auto& bound = sourceRange(merge,source);
+            if (bound.cteStatement) {
+                return dbms::MergeQuerySource{bound.name,bound.columns,[&, producer = bound.cteStatement] {
+                    dbms::PreparedQueryRows rows;
+                    vector<dbms::ExprValue> cells;
+                    for (size_t index = 0; readCte(producer,index,cells,frames); ++index)
+                        rows.push_back(std::move(cells));
+                    return rows;
+                }};
+            }
+            if (source->subquery) {
+                return dbms::MergeQuerySource{bound.name,bound.columns,[&, child = source->subquery.get()] {
+                    return reader(frames)(child,validation_.context(),0);
+                }};
+            }
+            return {};
+        });
+    }
     void validate(dbms::Stmt* statement,const Frames& frames,bool planRootConstants=false) {
         if(auto* select=dynamic_cast<dbms::SelectStmt*>(statement)) {
             for(auto& cte:select->ctes) {
@@ -22766,6 +22823,18 @@ class PreparedWithDmlRuntime {
                 validate(cte.query.get(),frames);
             }
             (void)selectPlan(select,validation_.context(),frames);
+        } else if (const auto* merge = dynamic_cast<const dbms::MergeStmt*>(statement)) {
+            const auto source = [&](const auto& self, const dbms::FromItem* item) -> void {
+                if (!item) return;
+                if (item->subquery) validate(item->subquery.get(),frames);
+                self(self,item->left.get());
+                self(self,item->right.get());
+            };
+            source(source,merge->source.get());
+            for (const auto& clause : merge->whenClauses)
+                for (const auto& group : clause.updateSubqueries)
+                    if (group.readsOuterCte)
+                        throw dbms::DbError("0A000", "MERGE assignment subquery cannot yet read an enclosing WITH query");
         } else {
             dbms::prepareBoundDml(statement,session_,query_,mutationSourceFactory(frames),cursorFactory(frames),planRootConstants);
             if(auto* insert=dynamic_cast<dbms::InsertStmt*>(statement);insert && insert->selectSource)
@@ -23038,7 +23107,7 @@ public:
             // their RETURNING rows. Only after that command succeeds do we
             // finish unused writers: an immediate primary error must not
             // execute a not-yet-started sequence/volatile producer.
-            auto result=dbms::executeBoundDml(root_->statement.get(),session_,query_,reader(frames),mutationSourceFactory(frames),cursorFactory(frames),true);
+            auto result=runMutation(root_->statement.get(),frames,true);
             // A successful data-modifying CTE runs once and to completion,
             // even when its RETURNING output was not consumed (LIMIT 0).
             for(auto& cte:root_->ctes)if(cte.query->command!=dbms::SqlCommand::Select && cte.query->command!=dbms::SqlCommand::Values) {
@@ -24737,6 +24806,15 @@ static bool handlePreparedWithDml(const string& rawSql,Session& session,bool& ha
         return false;
     }
     if (const auto* select = dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get())) {
+        if (any_of(select->ctes.begin(),select->ctes.end(),[](const auto& cte) {
+                return cte.query && cte.query->command == dbms::SqlCommand::Merge;
+            })) {
+            auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(session,rawSql));
+            dbms::view_write::validate(session,*query);
+            executePreparedReadReceiver(session,query);
+            handled = true;
+            return false;
+        }
         const bool viewWrites = dbms::view_write::targetsView(session, select);
         if (viewWrites || any_of(select->ctes.begin(), select->ctes.end(), [](const auto& cte) {
                 return cteMutationWithoutReturning(cte.query.get());

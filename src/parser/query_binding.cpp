@@ -4549,11 +4549,33 @@ public:
                 scopes.front() = clause.matched ? joined
                     : clause.bySource == "source" ? Namespace{target} : source;
                 predicate(clause.condition, "MERGE/WHEN");
-                for (auto& assignment : clause.updateSet) bindAssignment(assignment.second);
+                std::set<std::string> assigned;
+                const auto targetColumn = [&](const std::string& spelling, const char* duplicateState) {
+                    const auto name = identifier(spelling);
+                    if (!assigned.insert(name).second)
+                        throw DbError(duplicateState, "multiple assignments to column " + name);
+                    if (std::none_of(target.columns.begin(),target.columns.end(),[&](const auto& item) {
+                            return item.name == name;
+                        })) throw DbError("42703", "MERGE target column does not exist: " + name);
+                };
+                for (auto& assignment : clause.updateSet) {
+                    targetColumn(assignment.first,"42601");
+                    bindAssignment(assignment.second);
+                }
                 for (auto& group : clause.updateSubqueries) {
                     if (!group.query) throw DbError("42601", "MERGE assignment query is missing");
+                    for (const auto& column : group.columns) targetColumn(column,"42601");
+                    const auto firstSource = result.sourceRanges.size();
                     statement(*group.query, scopes, ctes);
+                    for (size_t i = firstSource; i < result.sourceRanges.size(); ++i) {
+                        const auto* producer = result.sourceRanges[i].cteStatement;
+                        if (!producer) continue;
+                        if (std::any_of(ctes.begin(), ctes.end(), [&](const auto& entry) {
+                                return entry.second.statement == producer;
+                            })) group.readsOuterCte = true;
+                    }
                 }
+                for (const auto& column : clause.insertColumns) targetColumn(column,"42701");
                 for (auto& value : clause.insertValues) bindAssignment(value);
             }
             scopes.front() = std::move(joined);
@@ -5377,16 +5399,25 @@ PreparedAssignmentQuery prepareAssignmentQuery(const std::string& sql,
 }
 
 std::string PreparedQuery::legacySql() const {
-    auto positions = uses;
+    return legacySql(0, source.size());
+}
+
+std::string PreparedQuery::legacySql(size_t begin, size_t end) const {
+    if (begin > end || end > source.size()) throw DbError("XX000", "invalid prepared SQL span");
+    std::vector<Use> positions;
+    positions.reserve(uses.size() + projectionAliases.size());
+    for (const auto& use : uses)
+        if (use.begin >= begin && use.end <= end) positions.push_back(use);
     for (size_t i = 0; i < projectionAliases.size(); ++i)
-        positions.push_back({projectionAliases[i].first, projectionAliases[i].first, parameters.size() + i});
+        if (const auto offset = projectionAliases[i].first; offset >= begin && offset <= end)
+            positions.push_back({offset, offset, parameters.size() + i});
     std::sort(positions.begin(), positions.end(), [](const Use& a, const Use& b) { return a.begin > b.begin; });
-    std::string sql = source;
-    size_t previous = source.size();
+    std::string sql = source.substr(begin, end - begin);
+    size_t previous = end;
     for (const auto& use : positions) {
         if (use.begin == use.end && use.slot >= parameters.size()) {
             if (use.begin > previous) throw DbError("XX000", "invalid projection provenance");
-            sql.insert(use.begin, " AS " + projectionAliases[use.slot - parameters.size()].second);
+            sql.insert(use.begin - begin, " AS " + projectionAliases[use.slot - parameters.size()].second);
             previous = use.begin; continue;
         }
         if (use.end > previous || use.begin >= use.end || use.slot >= parameters.size())
@@ -5399,7 +5430,7 @@ std::string PreparedQuery::legacySql() const {
             value += "'";
         }
         if (cell.typeName.empty()) throw DbError("42P18", "prepared parameter has no declared type");
-        sql.replace(use.begin, use.end - use.begin, "CAST(" + value + " AS " + cell.typeName + ")");
+        sql.replace(use.begin - begin, use.end - use.begin, "CAST(" + value + " AS " + cell.typeName + ")");
         previous = use.begin;
     }
     return sql;

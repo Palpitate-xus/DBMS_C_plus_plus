@@ -596,6 +596,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/tablespace_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/comment_security_label_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/merge_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/with_merge_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/merge_inherited_source_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/merge_inherited_target_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/merge_trigger_protocol_e2e_test.py)

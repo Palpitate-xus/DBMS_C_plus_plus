@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="with-merge"></a>
+
+## 2026-12-12 · 合并可读取前置 `WITH` 的结果
+
+受测的普通表 `MERGE` 可以直接使用前置 `WITH` 的查询结果，也可以在 `USING` 的子查询中读取这些结果。主命令可使用前置写入的 `RETURNING`。`WITH` 中的 `MERGE` 可把返回行交给后续查询，无 `RETURNING` 的写入也会执行。合并失败时撤销这条语句的写入。合并的查询赋值直接读取外层 `WITH` 的情况仍受限。[用法](MANUAL.md#merge-with-source) · [验证范围](test-report.md#with-merge-20261212)
+
 <a id="plpgsql-merge-variables"></a>
 
 ## 2026-12-12 · 函数可把参数交给 `MERGE`
 
-在受测的普通表合并中，可以在 `USING (VALUES ...)` 和 `USING (SELECT ...)` 中使用 PL/pgSQL 参数。`ON`、`WHEN`、插入值、普通赋值、查询赋值和 `RETURNING` 也可引用过程变量。绑定时按各分支可见的列检查名称，同名时返回 `42702`。可用表别名限定列，或用函数名限定参数。受测的前置 `WITH ... MERGE` 仍返回 `0A000`。[用法](MANUAL.md#merge-function-parameters) · [验证范围](test-report.md#plpgsql-merge-variables-20261212)
+在受测的普通表合并中，可以在 `USING (VALUES ...)` 和 `USING (SELECT ...)` 中使用 PL/pgSQL 参数。`ON`、`WHEN`、插入值、普通赋值、查询赋值和 `RETURNING` 也可引用过程变量。绑定时按各分支可见的列检查名称，同名时返回 `42702`。可用表别名限定列，或用函数名限定参数。[用法](MANUAL.md#merge-function-parameters) · [验证范围](test-report.md#plpgsql-merge-variables-20261212)
 
 <a id="plpgsql-mutation-found"></a>
 

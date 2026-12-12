@@ -1829,7 +1829,8 @@ void PreparedQueryExecution::planStatementConstants(const Stmt* statement,
     const auto writers = [&](const std::vector<SelectStmt::CTE>& ctes) {
         for (const auto& cte : ctes)
             if (cte.query && (cte.query->command == SqlCommand::Insert ||
-                cte.query->command == SqlCommand::Update || cte.query->command == SqlCommand::Delete))
+                cte.query->command == SqlCommand::Update || cte.query->command == SqlCommand::Delete ||
+                cte.query->command == SqlCommand::Merge))
                 planStatementConstants(cte.query.get(), visited);
     };
     // A logical read CTE is reachable by its bound statement identity, not
@@ -2044,6 +2045,16 @@ void PreparedQueryExecution::planStatementConstants(const Stmt* statement,
     } else if (const auto* node = dynamic_cast<const DeleteStmt*>(statement)) {
         qualification(node->whereClause); items(node->returning);
         qualifications(node->usingClause.get()); sources(); from(node->usingClause.get());
+    } else if (const auto* node = dynamic_cast<const MergeStmt*>(statement)) {
+        qualifications(node->source.get()); sources(); from(node->source.get());
+        qualification(node->joinCondition);
+        for (const auto& branch : node->whenClauses) {
+            qualification(branch.condition);
+            for (const auto& assignment : branch.updateSet) value(assignment.second);
+            for (const auto& group : branch.updateSubqueries) planStatementConstants(group.query.get(), visited);
+            for (const auto& expr : branch.insertValues) value(expr);
+        }
+        items(node->returning);
     } else if (const auto* node = dynamic_cast<const ExplainStmt*>(statement)) {
         planStatementConstants(node->query.get(), visited);
     } else if (const auto* node = dynamic_cast<const CreateTableStmt*>(statement)) {
@@ -2585,6 +2596,14 @@ void PreparedQueryExecution::indexStatement(const Stmt* statement, const Stmt* p
         from(node->fromClause.get()); value(node->whereClause); items(node->returning);
     } else if (const auto* node = dynamic_cast<const DeleteStmt*>(statement)) {
         from(node->usingClause.get()); value(node->whereClause); items(node->returning);
+    } else if (const auto* node = dynamic_cast<const MergeStmt*>(statement)) {
+        from(node->source.get()); value(node->joinCondition); items(node->returning);
+        for (const auto& branch : node->whenClauses) {
+            value(branch.condition);
+            for (const auto& assignment : branch.updateSet) value(assignment.second);
+            for (const auto& group : branch.updateSubqueries) indexStatement(group.query.get(), statement);
+            for (const auto& expr : branch.insertValues) value(expr);
+        }
     } else if (const auto* node = dynamic_cast<const ExplainStmt*>(statement)) {
         indexStatement(node->query.get(), statement);
     } else if (const auto* node = dynamic_cast<const CreateTableStmt*>(statement)) {
