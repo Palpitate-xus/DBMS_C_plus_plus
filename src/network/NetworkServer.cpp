@@ -25,6 +25,7 @@
 #include "expression/LogarithmFunctions.h"
 #include "expression/DegreeTrigonometry.h"
 #include "expression/NumericScaleFunctions.h"
+#include "expression/TrimFunctions.h"
 #include "commands/DmlExecutor.h"
 #include "commands/ViewWriteShape.h"
 #include "commands/CopyRelation.h"
@@ -3039,7 +3040,9 @@ bool describePreparedOrdinarySourceResult(const ProtocolQuerySyntax& syntax, Ses
     std::vector<PgColumnDescription>& columns) {
     const auto& sql = syntax.sql();
     const auto& parsed = syntax.parse();
-    const auto* root=parsed.isValid()?dynamic_cast<const SelectStmt*>(parsed.stmt.get()):nullptr;
+    const auto* with=parsed.isValid()?dynamic_cast<const WithStmt*>(parsed.stmt.get()):nullptr;
+    const auto* root=parsed.isValid()?dynamic_cast<const SelectStmt*>(
+        with?with->statement.get():parsed.stmt.get()):nullptr;
     if(!root || root->selectList.size()!=1)return false;
     const auto routineName=[](const FunctionCallExpr* call) {
         CatalogManager::QualifiedName name;
@@ -3136,27 +3139,33 @@ bool describePreparedOrdinarySourceResult(const ProtocolQuerySyntax& syntax, Ses
     };
     const auto* target=root->selectList.front().expr.get();
     const auto* targetCall=dynamic_cast<const FunctionCallExpr*>(target);
-    const bool host=!root->ctes.empty() || (root->fromClause &&
+    if(with) {
+        for(const auto& cte:with->ctes)
+            if(cte.recursive || !supported(dynamic_cast<const SelectStmt*>(cte.query.get()),false,1))
+                return false;
+    }
+    const bool host=with || !root->ctes.empty() || (root->fromClause &&
         root->fromClause->type==FromItem::Type::Subquery);
     if(!host && !(root->fromClause && targetCall && aggregate(targetCall)))return false;
     bool computedOutput=computed(target);
-    if(!computedOutput && root->fromClause && root->fromClause->type==FromItem::Type::Subquery) {
-        const auto* column=dynamic_cast<const ColumnRefExpr*>(target);
+    if(!computedOutput && root->fromClause && dynamic_cast<const ColumnRefExpr*>(target)) {
         const auto* source=root->fromClause.get();
-        const auto* child=dynamic_cast<const SelectStmt*>(source->subquery.get());
-        if(column && column->schema.empty() && child && child->selectList.size()==1 &&
-           computed(child->selectList.front().expr.get())) {
-            const auto decoded=[](const std::string& spelling) {
-                CatalogManager::QualifiedName name;
-                return CatalogManager::parseQualifiedName(spelling,name,true) && name.schema.empty()
-                    ?name.name:std::string{};
-            };
-            const auto output=source->columnAliases.size()==1?decoded(source->columnAliases.front()):
-                decoded(child->selectList.front().alias);
-            const auto alias=decoded(source->alias);
-            computedOutput=!output.empty() && column->column==output &&
-                (column->table.empty() || (!alias.empty() && column->table==alias));
+        const SelectStmt* child=nullptr;
+        if(source->type==FromItem::Type::Subquery)
+            child=dynamic_cast<const SelectStmt*>(source->subquery.get());
+        else if(source->type==FromItem::Type::Table) {
+            CatalogManager::QualifiedName relation;
+            if(CatalogManager::parseQualifiedName(source->tableName,relation,true) && relation.schema.empty()) {
+                for(const auto& cte:with?with->ctes:root->ctes) {
+                    CatalogManager::QualifiedName name;
+                    if(CatalogManager::parseQualifiedName(cte.name,name,true) && name.name==relation.name)
+                        child=dynamic_cast<const SelectStmt*>(cte.query.get());
+                }
+            }
         }
+        // Binding resolves implicit function labels, explicit aliases and
+        // quoted names. An absent AS clause does not mean an unnamed result.
+        computedOutput=child && child->selectList.size()==1 && computed(child->selectList.front().expr.get());
     }
     if(!computedOutput)return false;
     auto* previous=currentSession();setCurrentSession(&session);
@@ -3551,12 +3560,13 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             const bool plannedMathCall = parsedName &&
                 (isLogarithmScalarName(folded) || isDegreeTrigScalarName(folded) ||
                  folded=="date_bin" || folded=="date_trunc");
+            const bool trimCall=parsedName && isTrimScalarName(folded);
             const bool scaleCall=parsedName && (folded=="starts_with" || folded=="ascii" || folded=="chr" || isNumericScaleScalarName(folded) || folded=="gcd" || folded=="lcm" || folded=="factorial");
             // These finite declared calls need whole-query transformation: FILTER's
             // names and boolean type precede the non-aggregate diagnostic.
             // Do not send it through the legacy name-only signature probe.
             if((call->hasOver || call->setReturning || call->distinct || call->filter ||
-                !call->orderBy.empty()) && !scaleCall && !settingCall && !typedArrayCall && !textCall && !plannedMathCall)return false;
+                !call->orderBy.empty()) && !trimCall && !scaleCall && !settingCall && !typedArrayCall && !textCall && !plannedMathCall)return false;
             if(parsedName && (name.schema.empty() || name.schema=="pg_catalog")) {
                 // These are the established frontend aggregate/window/SRF
                 // roles, not a second overload or function-validity resolver.
@@ -3579,7 +3589,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                     candidate = tableDescriptor = true;
                 if (settingCall || typedArrayCall) candidate = true;
                 if (typedArrayCall) tableDescriptor = true;
-                if (textCall) boundProjectionSeen = candidate = tableDescriptor = true;
+                if (textCall || trimCall) boundProjectionSeen = candidate = tableDescriptor = true;
                 if(scaleCall || plannedMathCall || (parsedName && folded=="strpos"))candidate=true;
                 // Parse/Describe may bind a genuine quoted SQL callee even
                 // when no stored name exists. Do not apply this new entry to
@@ -4081,7 +4091,8 @@ void validatePreparedScalarArithmetic(const ProtocolQuerySyntax& querySyntax,Ses
                 "char_length","character_length","octet_length","bit_length","ascii","chr","starts_with","strpos","gcd","lcm","factorial","array_position","array_positions"};
             CatalogManager::QualifiedName name;
             if(CatalogManager::parseQualifiedName(call->funcName,name,true) &&
-               name.schema.empty() && (declarations.count(name.name) || isNumericScaleScalarName(SQLParser::toLower(name.name)) || isSessionSettingFunction(SQLParser::toLower(name.name)) ||
+               name.schema.empty() && (declarations.count(name.name) || isTrimScalarName(SQLParser::toLower(name.name)) ||
+                   isNumericScaleScalarName(SQLParser::toLower(name.name)) || isSessionSettingFunction(SQLParser::toLower(name.name)) ||
                    SQLParser::toLower(name.name)=="starts_with" || SQLParser::toLower(name.name)=="ascii" || SQLParser::toLower(name.name)=="chr" || SQLParser::toLower(name.name)=="strpos"))return true;
             for(const auto& argument:call->args)if(contains(argument.get()))return true;
             for(const auto& argument:call->namedArgs)if(contains(argument.value.get()))return true;
@@ -5926,6 +5937,9 @@ std::string commandTagFor(const std::string& sql, const std::vector<std::string>
     if (startsWithSqlPhrase(sql, "rollback prepared")) {
         return "ROLLBACK PREPARED";
     }
+    if (keyword == "deallocate" && (startsWithSqlPhrase(sql, "deallocate all") ||
+                                    startsWithSqlPhrase(sql, "deallocate prepare all")))
+        return "DEALLOCATE ALL";
     if (startsWithSqlPhrase(sql, "discard all")) {
         return "DISCARD ALL";
     }

@@ -26,6 +26,7 @@
 #include "expression/LogarithmFunctions.h"
 #include "expression/DegreeTrigonometry.h"
 #include "expression/NumericScaleFunctions.h"
+#include "expression/TrimFunctions.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRegtypeValue.h"
 #include "expression/StoredReferenceOutput.h"
@@ -6945,7 +6946,8 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite 
                 toLower(routine.name)=="date_trunc"))return true;
             if(!plannedMathOnly && !masksOnly && !windowOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
                (routine.name=="abs" || (toLower(routine.name)=="starts_with" || toLower(routine.name)=="ascii" || toLower(routine.name)=="chr" || dbms::isNumericScaleScalarName(toLower(routine.name)) || toLower(routine.name)=="gcd" || toLower(routine.name)=="lcm" || toLower(routine.name)=="factorial") || routine.name=="array_position" || routine.name=="array_positions" || (!constantScalarOnly &&
-                (declaredScalars.count(routine.name) || toLower(routine.name)=="strpos" || isFixedFloat8ScalarName(routine.name) ||
+                (declaredScalars.count(routine.name) || dbms::isTrimScalarName(toLower(routine.name)) ||
+                 toLower(routine.name)=="strpos" || isFixedFloat8ScalarName(routine.name) ||
                  isStringLengthScalarName(routine.name)))))
                 return true; // Validate real overloads even if no row/branch will execute.
             for(const auto& argument:call->args)if(expression(argument.get()))return true;
@@ -10536,7 +10538,7 @@ static bool handleFromlessSelect(const string& sql, Session& s,
                 // must not change the result label through a text search.
                 if (const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(rootExpression);
                     call && call->schema == "pg_catalog" &&
-                    (call->funcName == "btrim" || call->funcName == "ltrim" || call->funcName == "rtrim")) {
+                    dbms::isTrimScalarName(call->funcName)) {
                     headers.push_back(call->funcName);
                     goto headerDone;
                 }
@@ -24277,7 +24279,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
                 dbms::CatalogManager::QualifiedName name;
                 if(dbms::CatalogManager::parseQualifiedName(call->funcName,name,true) && name.schema.empty() &&
                    (!resolved || isFixedFloat8ScalarName(name.name) || isStringLengthScalarName(name.name) || (dbms::isNumericScaleScalarName(toLower(name.name)) || toLower(name.name)=="gcd" || toLower(name.name)=="lcm" || toLower(name.name)=="factorial") || toLower(name.name)=="starts_with" || toLower(name.name)=="ascii" || toLower(name.name)=="chr" || name.name=="strpos" ||
-                    name.name=="array_position" || name.name=="array_positions")) {
+                    dbms::isTrimScalarName(toLower(name.name)) || name.name=="array_position" || name.name=="array_positions")) {
                     for(const auto& schema:dbms::functionNamespaceSearchPath(g_engine,session.currentDB))
                         if(schema!="pg_catalog" && g_engine.udfExists(session.currentDB,name.name,schema))
                             return true;

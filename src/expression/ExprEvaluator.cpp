@@ -3,6 +3,7 @@
 #include "expression/BitwiseOperator.h"
 #include "expression/DegreeTrigonometry.h"
 #include "expression/NumericScaleFunctions.h"
+#include "expression/TrimFunctions.h"
 #include "ExprEvaluator.h"
 #include "executor/TemporalWindowRange.h"
 #include "commands/DdlTransaction.h"
@@ -7495,9 +7496,6 @@ struct DeclaredStrposScalarFunction {
         return callback(args);
     }
 };
-bool isTrimScalarName(const std::string& name) {
-    return name=="btrim" || name=="ltrim" || name=="rtrim";
-}
 // Only the actual catalog callbacks own TRIM's concrete overloads. Native
 // replacements keep their original arity, argument datums and result domain.
 struct DeclaredTrimScalarFunction {
