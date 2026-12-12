@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并何时结束目标表扫描
+
+PostgreSQL 18.6 的写入执行器逐条向子计划取候选，在取得合并结果后交付给调用方。受测的一般范围条件在顺序扫描中读到足够的记录就停止。DuckDB 2.0.1 的普通合并对照返回三个修改结果。SQLite 3.51.1 的普通更新对照在取第一条结果前完成了三次赋值。[PostgreSQL 写入执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L3976-L4006) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite 返回顺序](https://www.sqlite.org/lang_returning.html#processing_order)
+
+本库可在收到第二条合并结果时停下目标扫描。扫描已经读取的记录会用于后续匹配，写入仍在候选加锁和复查之后执行。密集值的索引读取仍会切回堆表扫描，实际读取量取决于前几条记录能否匹配。[测试](test-report.md#merge-heap-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-heap-demand-cost-20261212)
+
 ## 2026-12-12 · 合并如何查找同一个值对应的多条目标
 
 PostgreSQL 18.6 的嵌套循环可为每条来源设置新的索引条件，再逐条取回目标。SQLite 3.51.1 的等值查询用普通索引取到两个同值行。DuckDB 2.0.1 的受测合并使用哈希连接，目标的索引扫描取回两条匹配记录。[PostgreSQL 嵌套循环](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeNestloop.c#L116-L150) · [SQLite 重复索引值](https://www.sqlite.org/queryplanner.html#multiple_result_rows) · [DuckDB 索引](https://duckdb.org/docs/1.5/guides/performance/indexing#art-index-scans)
 
-本库可读出普通整数索引的一整组候选，再按语句读视图验证每条记录。由当前事务更新或删除的旧记录可从修改记录补回。范围较大的组使用快照扫描。PostgreSQL 18.6 的受测计划在匹配很多时仍能逐条从索引取出所需的两条结果。[测试](test-report.md#merge-secondary-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-secondary-demand-cost-20261212)
+本库可读出普通整数索引的一整组候选，再按语句读视图验证每条记录。由当前事务更新或删除的旧记录可从修改记录补回。范围较大的组使用快照扫描，后续也支持提前停止该扫描。PostgreSQL 18.6 的受测计划在匹配很多时仍能逐条从索引取出所需的两条结果。[测试](test-report.md#merge-secondary-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-secondary-demand-cost-20261212)
 
 ## 2026-12-12 · 索引如何确认编号在旧快照中是否存在
 

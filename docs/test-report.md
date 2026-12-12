@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-heap-demand-20261212"></a>
+
+## 2026-12-12 · 合并可以提前停止扫描目标表
+
+四十行目标中，一般范围条件跳过第一行后，仅读取三条记录就取得两条结果并报 `P0003`。另一组先通过普通索引完成一条修改，再退回顺序扫描，累计读取一条索引记录和三条顺序扫描记录。两组在回滚到保存点后均取回原数据。
+
+两条来源各匹配一个目标时，后续来源复用已读的记录，一共顺序读取四十行。重复修改同一目标返回 `21000`。插入后，后续来源仍按语句原快照匹配。并发用例在第一条目标行等待加锁时，由另一事务改写最后一条目标的主键。`REPEATABLE READ` 下，后续扫描找到原目标，尝试修改时报 `40001`。强制重启后，未提交的合并改动恢复到原值。
+
+本库受测程序的 SHA-256 为 `50465a68adc2b9fbee23f6d371614e909478e0a1722d3deb196e1690386e1160`。同组用例以普通及扩展协议与 PostgreSQL 18.6 对照。另在一般表达式连接条件下，使用固定随机序列在两种协议各用 40 组输入对照旧版和新版。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议和恢复测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-heap-demand-cost-20261212)
+
 <a id="merge-secondary-demand-20261212"></a>
 
 ## 2026-12-12 · 合并按普通整数列索引查找多个目标

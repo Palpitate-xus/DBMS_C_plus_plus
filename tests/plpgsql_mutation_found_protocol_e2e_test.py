@@ -913,6 +913,94 @@ def verify_merge_secondary_demand(wire, reference, peer):
     return query, committed
 
 
+def verify_merge_heap_demand(wire, reference, peer):
+    from merge_protocol_e2e_test import wait_for_merge_row_lock
+
+    q = wire.command
+    q("CREATE TABLE merge_heap_demand(id int PRIMARY KEY, grp bigint NOT NULL, qty int, padding text)",
+      "CREATE TABLE")
+    q("INSERT INTO merge_heap_demand SELECT i,CASE WHEN i=2 THEN 5 ELSE 17 END,i*10,repeat('x',640) "
+      "FROM generate_series(1,40) g(i)", "INSERT 0 40")
+    q("CREATE INDEX merge_heap_demand_grp ON merge_heap_demand(grp)", "CREATE INDEX")
+    query = "SELECT id,qty FROM merge_heap_demand ORDER BY id"
+    committed = [(str(i), str(i * 10)) for i in range(1, 41)]
+
+    def function(name, source, names, condition, branches, returning="t.id"):
+        q(f"""CREATE FUNCTION demand_heap_{name}() RETURNS int LANGUAGE plpgsql AS $$
+            DECLARE v int; BEGIN
+              MERGE INTO merge_heap_demand t USING ({source}) s({names}) ON {condition}
+              {branches} RETURNING {returning} INTO v;
+              RETURN v;
+            END $$""", "CREATE FUNCTION")
+
+    update = "WHEN MATCHED THEN UPDATE SET qty=t.qty+1"
+    function("skip", "VALUES (1)", "id", "t.id>=s.id",
+             "WHEN MATCHED AND t.id<>1 THEN UPDATE SET qty=t.qty+1")
+    function("later", "VALUES (1),(2)", "id", "t.id=s.id+1", update)
+    function("repeat", "VALUES (1),(1)", "id", "t.id=s.id+1", update)
+    function("insert", "VALUES (50,1),(50,2)", "id,phase", "t.id=s.id+50",
+             "WHEN NOT MATCHED AND s.phase=1 THEN INSERT VALUES(100,17,123,'new') "
+             "WHEN MATCHED THEN UPDATE SET qty=-1")
+    function("dense", "VALUES (5::bigint),(17)", "grp", "t.grp=s.grp",
+             "WHEN MATCHED AND t.id>=2 THEN UPDATE SET qty=t.qty+1")
+    function("wait", "VALUES (2,40)", "near_id,far_id", "t.id=s.near_id OR t.id=s.far_id", update)
+    function("one", "VALUES (1)", "id", "t.id=s.id+1", update, "t.qty")
+
+    def reads():
+        rows, state, message, fields, _ = runner.decode_wire_result(
+            wire.client.simple_query(wire.sock, "SELECT * FROM pg_stat_tables"))
+        assert state is None, (state, message)
+        row = next(row for row in rows if row[fields.index("relname")] == "merge_heap_demand")
+        return tuple(int(row[fields.index(name)]) for name in ("seq_tup_read", "idx_tup_fetch"))
+
+    def counted(before, expected):
+        actual = tuple(end - start for start, end in zip(before, reads()))
+        assert actual == expected, (actual, expected)
+
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_heap", "SAVEPOINT", b"T")
+    for name, state, expected_reads in (("skip", "P0003", (3, 0)), ("later", "P0003", (40, 0)),
+                                        ("repeat", "21000", (40, 0)), ("dense", "P0003", (3, 1))):
+        before = reads() if not reference else None
+        wire.query(f"SELECT demand_heap_{name}()", tag=None, state=state, ready=b"E")
+        q("ROLLBACK TO SAVEPOINT before_heap", "ROLLBACK", b"T")
+        if not reference:
+            counted(before, expected_reads)
+        wire.query(query, rows=committed, tag="SELECT 40", ready=b"T")
+    before = reads() if not reference else None
+    wire.query("SELECT demand_heap_insert()", rows=[("100",)], ready=b"T")
+    if not reference:
+        counted(before, (40, 0))
+    wire.query("SELECT qty FROM merge_heap_demand WHERE id=100", rows=[("123",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+
+    pid_rows = wire.client.simple_query(wire.sock, "SELECT pg_backend_pid()") if reference else None
+    pid = int(wire.client.data_row_values(pid_rows)[0][0]) if pid_rows else None
+    q("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    q("SET LOCAL lock_timeout='8s'", "SET", b"T")
+    wire.query("SELECT qty FROM merge_heap_demand WHERE id=40", rows=[("400",)], ready=b"T")
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.query("SELECT id FROM merge_heap_demand WHERE id=2 FOR UPDATE", rows=[("2",)], ready=b"T")
+    peer.command("UPDATE merge_heap_demand SET id=1040 WHERE id=40", "UPDATE 1", b"T")
+    statement = "SELECT demand_heap_wait()"
+    described = []
+    if wire.extended:
+        wire.sock.sendall(wire.parse(statement) + wire.bind() + wire.describe_portal() + wire.packet(b"H"))
+        described = [wire.client.read_message(wire.sock) for _ in range(3)]
+        assert [kind for kind, _ in described] == [b"1", b"2", b"T"], described
+        packet = wire.execute() + wire.packet(b"S")
+    else:
+        packet = wire.packet(b"Q", statement.encode() + b"\0")
+    wire.sock.sendall(packet)
+    wait_for_merge_row_lock(runner, wire.client, peer.sock, wire.sock, "merge_heap_demand", pid)
+    peer.command("COMMIT", "COMMIT")
+    wire.check(statement, described + wire.client.read_until_ready(wire.sock), tag=None, state="40001", ready=b"E")
+    q("ROLLBACK", "ROLLBACK")
+    peer.command("UPDATE merge_heap_demand SET id=40 WHERE id=1040", "UPDATE 1")
+    wire.query(query, rows=committed, tag="SELECT 40")
+    return query, committed
+
+
 def verify_merge_source_demand(wire, reference):
     q = wire.command
     q("CREATE TABLE merge_source_demand(id int PRIMARY KEY, qty bigint)", "CREATE TABLE")
@@ -1259,6 +1347,7 @@ def main():
             merge_join_query, merge_join_rows = verify_merge_join_demand(wire, reference, peer)
             merge_target_query, merge_target_rows = verify_merge_target_demand(wire, reference, peer)
             merge_secondary_query, merge_secondary_rows = verify_merge_secondary_demand(wire, reference, peer)
+            merge_heap_query, merge_heap_rows = verify_merge_heap_demand(wire, reference, peer)
         nested_query, nested_rows = verify_nested_trigger_read_demand(wire)
         merge_source_query, merge_source_rows = verify_merge_source_demand(wire, reference)
         query, rows, merged, merged_rows = verify(wire)
@@ -1281,6 +1370,7 @@ def main():
         wire.query("SELECT qty FROM merge_target_demand WHERE id=900", rows=[("100",)], ready=b"T")
         wire.query("SELECT demand_secondary_one()", rows=[("21:9000",)], ready=b"T")
         wire.query("SELECT qty FROM merge_secondary_demand WHERE id=2", rows=[("21",)], ready=b"T")
+        wire.query("SELECT demand_heap_one()", rows=[("21",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -1302,6 +1392,7 @@ def main():
         wire.query(merge_join_query, rows=merge_join_rows, tag="SELECT 4")
         wire.query(merge_target_query, rows=merge_target_rows, tag="SELECT 4")
         wire.query(merge_secondary_query, rows=merge_secondary_rows, tag="SELECT 5")
+        wire.query(merge_heap_query, rows=merge_heap_rows, tag="SELECT 40")
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")

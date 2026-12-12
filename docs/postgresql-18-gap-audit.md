@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 函数中的合并可提早停止目标表扫描
+
+普通持久目标表可在无 `WHEN NOT MATCHED BY SOURCE` 分支时按需扫描，包括索引查找退回扫描和一般连接条件。读完目标后，后续来源复用同一个快照。通过跳过行、重复目标、并发改键和恢复对照。密集索引范围逐条读取、继承或分区目标的按需扫描以及按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-heap-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-heap-demand-cost-20261212)
+
 ## 2026-12-12 · 函数中的合并可按普通整数列索引查找一组目标
 
 主键之外的整数等值条件可通过完整的普通 B 树索引定位一组目标，按语句快照过滤并保留重复值的全部候选。索引覆盖范围大、并发写入导致索引与快照不同、以及需要扫描空值的场景仍使用快照扫描。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-secondary-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-secondary-demand-cost-20261212)
