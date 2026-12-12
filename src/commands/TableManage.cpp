@@ -12811,7 +12811,8 @@ std::optional<OrderedPrimaryKeyReadPage> StorageEngine::tryReadOrderedIntegerPri
 std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadIntegerSecondaryKeys(
         const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
         size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget,
-        const std::vector<bool>& projectedColumns) {
+        const std::vector<bool>& projectedColumns, IntegerSecondaryPage* page) {
+    if (page) page->keysRead = 0;
     if (dataDirectory().empty() || keys.empty() || keyColumn >= expectedSchema.len() ||
         (!projectedColumns.empty() && projectedColumns.size() != expectedSchema.len()) ||
         !expectedSchema.physicalRelationId || expectedSchema.formatVersion != DATA_FILE_FORMAT_VERSION ||
@@ -12857,70 +12858,92 @@ std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadIntegerSecondaryKe
     const size_t pageBudget = extent > 1 ? (extent - 1) / 2 : 0;
     using Candidate = std::pair<int64_t, int64_t>; // RID, integer key
     const size_t maxRows = byteBudget / (4 * sizeof(Candidate) + sizeof(HeapScanRow));
-    if (!pageBudget || keys.size() > maxRows || keys.size() / 2 > pageBudget) return {};
+    if (!pageBudget || !maxRows) return {};
 
     std::vector<Candidate> candidates;
-    for (const int64_t key : keys) {
-        checkForQueryInterrupt();
-        const auto encoded = schema.columnIndexKey(column.dataName, std::to_string(key));
-        std::vector<int64_t> rids;
-        const auto status = tree->readOrderedKeyRange(encoded, encoded, maxRows - candidates.size() + 1, 64, rids);
-        // Exhausting the read budget permits a heap scan. A failed traversal
-        // must report the same corruption as a single-key index scan.
-        if (status == BPTree::LeafEntriesResult::Error)
-            throw DbError("XX001", "invalid B-tree traversal in index \"" +
-                tree->filePath().filename().string() + "\"");
-        if (status == BPTree::LeafEntriesResult::LimitExceeded || rids.size() > maxRows - candidates.size())
-            return {};
-        for (const auto rid : rids) candidates.emplace_back(rid, key);
-    }
-    // Retain the heap's physical row order, including duplicates within one key.
-    std::sort(candidates.begin(), candidates.end());
-    uint32_t previousPage = 0;
-    size_t pages = 0;
-    int64_t previousRid = 0;
-    for (const auto& [rid, key] : candidates) {
-        (void)key;
-        uint32_t page;
-        uint16_t slot;
-        decodeRid(rid, page, slot);
-        if (rid <= 0 || rid == previousRid || !page || page >= extent || encodeRid(page, slot) != rid) return {};
-        if (page != previousPage && ++pages > pageBudget) return {};
-        previousPage = page;
-        previousRid = rid;
-    }
-
     std::vector<HeapScanRow> rows;
-    rows.reserve(candidates.size());
-    const size_t buffered = candidates.capacity() * sizeof(Candidate) + rows.capacity() * sizeof(HeapScanRow);
-    if (buffered > byteBudget) return {};
-    size_t remaining = byteBudget - buffered;
+    size_t pages = 0, owned = 0, matched = 0, nextKey = 0;
     IntegerIndexHeapReader reader(lockManager_, *heap, dbname, schema, *view, keyColumn);
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        checkForQueryInterrupt();
-        const auto [rid, key] = candidates[i];
-        HeapScanRow row{rid, {}, std::vector<bool>(schema.len(), false)};
-        uint32_t pageId;
-        uint16_t slot;
-        decodeRid(rid, pageId, slot);
-        const bool keepPage = heap->pageSize() <= remaining && i + 1 < candidates.size() &&
-            (static_cast<uint64_t>(candidates[i + 1].first) >> 32) == pageId;
-        using Retain = IntegerIndexHeapReader::Retain;
-        const auto retain = keepPage ? (readExternalValues ? Retain::Copy : Retain::Pin) : Retain::None;
-        if (!reader.read(pageId, slot, key, retain, row.data, row.nulls)) return {};
-        if (readExternalValues) {
-            detail::ScopedStoredRowNullBitmap nullOwner(schema, row.nulls);
-            // Own the requested out-of-line data before unlocking the relation.
-            bool toastOk = false;
-            if (auto expanded = expandToastRow(dbname, tablename, row.data, schema, &toastOk, projectedColumns))
-                row.data = std::move(*expanded);
-            if (!toastOk) return {};
+    while (nextKey < keys.size()) {
+        // A page probes one whole group at a time. A bulk read sorts all
+        // candidates together to keep the heap's original physical order.
+        candidates.clear();
+        const size_t end = page ? nextKey + 1 : keys.size();
+        if (end / 2 > pageBudget || end > maxRows) return {};
+        while (nextKey < end) {
+            const auto key = keys[nextKey++];
+            checkForQueryInterrupt();
+            const size_t available = maxRows - rows.size() - candidates.size();
+            const auto encoded = schema.columnIndexKey(column.dataName, std::to_string(key));
+            std::vector<int64_t> rids;
+            const auto status = tree->readOrderedKeyRange(encoded, encoded, available + 1, 64, rids);
+            // Exhausting the read budget permits a heap scan. A failed traversal
+            // must report the same corruption as a single-key index scan.
+            if (status == BPTree::LeafEntriesResult::Error)
+                throw DbError("XX001", "invalid B-tree traversal in index \"" +
+                    tree->filePath().filename().string() + "\"");
+            if (status == BPTree::LeafEntriesResult::LimitExceeded || rids.size() > available)
+                return {};
+            for (const auto rid : rids) candidates.emplace_back(rid, key);
         }
-        const size_t bytes = row.data.capacity() + (row.nulls.capacity() + 7) / 8;
-        if (bytes > remaining) return {};
-        remaining -= bytes;
-        if (heap->pageSize() > remaining) reader.discardCopy();
-        rows.push_back(std::move(row));
+        if (candidates.empty()) continue;
+        std::sort(candidates.begin(), candidates.end());
+        uint32_t previousPage = 0;
+        int64_t previousRid = 0;
+        for (const auto& [rid, key] : candidates) {
+            (void)key;
+            uint32_t pageId;
+            uint16_t slot;
+            decodeRid(rid, pageId, slot);
+            if (rid <= 0 || rid == previousRid || !pageId || pageId >= extent || encodeRid(pageId, slot) != rid) return {};
+            if (pageId != previousPage && ++pages > pageBudget) return {};
+            previousPage = pageId;
+            previousRid = rid;
+        }
+
+        const size_t needed = rows.size() + candidates.size();
+        if (rows.capacity() < needed)
+            rows.reserve(std::min(maxRows, std::max(needed, rows.capacity() * 2)));
+        const size_t buffered = candidates.capacity() * sizeof(Candidate) + rows.capacity() * sizeof(HeapScanRow);
+        if (buffered > byteBudget - owned) return {};
+        size_t remaining = byteBudget - owned - buffered;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            checkForQueryInterrupt();
+            const auto [rid, key] = candidates[i];
+            HeapScanRow row{rid, {}, std::vector<bool>(schema.len(), false)};
+            uint32_t pageId;
+            uint16_t slot;
+            decodeRid(rid, pageId, slot);
+            const bool keepPage = heap->pageSize() <= remaining && i + 1 < candidates.size() &&
+                (static_cast<uint64_t>(candidates[i + 1].first) >> 32) == pageId;
+            using Retain = IntegerIndexHeapReader::Retain;
+            const auto retain = keepPage ? (readExternalValues ? Retain::Copy : Retain::Pin) : Retain::None;
+            if (!reader.read(pageId, slot, key, retain, row.data, row.nulls)) return {};
+            if (readExternalValues) {
+                detail::ScopedStoredRowNullBitmap nullOwner(schema, row.nulls);
+                // Own the requested out-of-line data before unlocking the relation.
+                bool toastOk = false;
+                if (auto expanded = expandToastRow(dbname, tablename, row.data, schema, &toastOk, projectedColumns))
+                    row.data = std::move(*expanded);
+                if (!toastOk) return {};
+            }
+            const size_t bytes = row.data.capacity() + (row.nulls.capacity() + 7) / 8;
+            if (bytes > remaining) return {};
+            remaining -= bytes;
+            owned += bytes;
+            if (page) {
+                const auto keep = page->qualifies(row);
+                if (!keep) return {};
+                if (*keep) ++matched;
+            }
+            if (heap->pageSize() > remaining) reader.discardCopy();
+            rows.push_back(std::move(row));
+        }
+        if (page && matched >= page->demand) break;
+    }
+    if (page) {
+        if (page->truncated && matched < page->demand) return {};
+        page->keysRead = nextKey;
     }
     if (indexReadSnapshotFence(dbname) != fence) return {};
     recordTableScan(dbname, tablename, rows.size(), true, false);

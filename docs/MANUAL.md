@@ -836,6 +836,20 @@ ORDER BY qty DESC, batch LIMIT 2;
 
 结果是第 10 批的两笔订单，分别买了 5 件和 2 件。第 22 批的订单买了 8 件，但不在指定范围内。给查询加上 `OFFSET 2` 就可以看下一页。[查看耗时对照](performance-report-2026-10-30.md#select-secondary-keys-cost-20261212)
 
+<a id="batch-ordered-page"></a>
+### 按批次倒序翻页
+
+沿用[上面的订单表](#batch-totals)。先看批次编号最大的订单。同一批中，件数多的排在前面。每页两笔，跳过第一页即可查看第二页。
+
+```sql
+SELECT batch, qty FROM batch_orders
+WHERE batch <= 22
+ORDER BY batch DESC, qty DESC
+LIMIT 2 OFFSET 2;
+```
+
+第一页是第 22 批的 8 件和第 21 批的 2 件。第二页是第 10 批的 5 件和 2 件。大表上有批次索引时，数据库可以按批次查找。只有符合筛选条件的订单才占用页内名额。[查看实测](performance-report-2026-10-30.md#ordered-secondary-page-cost-20261212)
+
 <a id="group-range-with-ties"></a>
 ### 在指定编号范围内找金额最高的订单
 

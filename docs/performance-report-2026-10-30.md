@@ -4,6 +4,80 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="ordered-secondary-page-cost-20261212"></a>
+
+## 2026-12-12 · 按批次倒序取前三笔订单
+
+2048 笔订单分为 256 批，每批 8 笔。按批次和件数倒序取前三笔时，原版 `5675533c` 读完整张表，新版只读编号最大的那一批。分开复测两种协议，普通查询的中位耗时从 248.304 降到 28.095 毫秒，扩展查询从 191.550 降到 42.417 毫秒。
+
+箭头左边为原版，右边为新版。耗时均为毫秒。首次和复测两列为客户端往返时间中位数，变化按复测计算。CPU 列是复测时服务进程平均每次查询的 CPU 时间。读行数由单独执行的 `EXPLAIN ANALYZE` 核对。
+
+| 协议 | 查询 | 读取行数 | 首次各 13 次 | 复测各 25 次 | 耗时变化 | CPU | PostgreSQL 18.6 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 普通 | 连续三批 | 24 → 8 | 34.001 → 33.716 | 36.228 → 30.362 | -16.2% | 28.8 → 22.8 | 0.354 |
+| 普通 | 指定四批并翻页 | 32 → 24 | 38.514 → 38.471 | 40.348 → 36.235 | -10.2% | 31.6 → 29.2 | 0.356 |
+| 普通 | 全部批次倒序 | 2048 → 8 | 243.126 → 31.358 | 248.304 → 28.095 | -88.7% | 234.8 → 24.0 | 0.246 |
+| 普通 | 只给下限 | 2048 → 24 | 97.814 → 35.623 | 97.951 → 36.170 | -63.1% | 82.8 → 25.2 | 0.233 |
+| 普通 | 只给上限 | 2048 → 8 | 88.696 → 28.266 | 89.065 → 35.516 | -60.1% | 68.8 → 21.2 | 0.314 |
+| 普通 | 起点离数据很远 | 2048 → 2048 | 232.946 → 162.555 | 228.668 → 173.509 | -24.1% | 201.2 → 147.2 | 0.324 |
+| 普通 | 按件数优先排序 | 24 → 24 | 34.583 → 32.844 | 44.784 → 43.140 | -3.7% | 29.6 → 27.6 | 0.363 |
+| 扩展 | 连续三批 | 24 → 8 | 72.933 → 77.670 | 103.884 → 96.220 | -7.4% | 93.6 → 83.6 | 0.419 |
+| 扩展 | 指定四批并翻页 | 32 → 24 | 73.632 → 75.153 | 69.825 → 63.873 | -8.5% | 65.2 → 57.2 | 0.423 |
+| 扩展 | 全部批次倒序 | 2048 → 8 | 321.879 → 82.044 | 191.550 → 42.417 | -77.9% | 182.8 → 32.0 | 0.446 |
+| 扩展 | 只给下限 | 2048 → 24 | 165.266 → 77.894 | 84.064 → 45.393 | -46.0% | 75.6 → 34.8 | 0.372 |
+| 扩展 | 只给上限 | 2048 → 8 | 110.447 → 54.704 | 87.710 → 44.058 | -49.8% | 75.2 → 32.0 | 0.395 |
+| 扩展 | 起点离数据很远 | 2048 → 2048 | 296.767 → 202.717 | 212.848 → 164.601 | -22.7% | 208.0 → 160.0 | 0.403 |
+| 扩展 | 按件数优先排序 | 24 → 24 | 87.909 → 78.591 | 68.994 → 68.297 | -1.0% | 54.0 → 53.2 | 0.706 |
+
+较短查询的收益不稳定。首次扩展协议下，连续三批和指定四批的耗时分别增加了 6.5% 和 2.1%，分开复测后中位数下降。指定四批的扩展查询在复测中最慢一次从 1016.434 增至 1180.481 毫秒。两版都出现长延迟，原因未确定。
+
+起点为 −1000 时，首次查找离表中最小编号 −32 太远。新版仍需扫描整表，但省去了复制中间结果。按件数优先排序时，后面的批次可能有件数更多的订单，两版都需要读完指定的三批。
+
+### 如何复测按批次排序的七条查询
+
+本机 Xeon E5-2678 v3，本库两版使用 GCC 13.3、C++17 和 `-O0`。PostgreSQL 18.6 使用 `-O2`，独立预热后测 13 次，编译设置不同，耗时仅供参考。普通和扩展协议分别使用逻辑 CPU 35 和 43。首次同时运行两种协议，复测先运行普通协议再运行扩展协议。服务器上还在运行回归测试，未隔离系统负载。
+
+每版独立建表，以 `COPY FROM STDIN` 按顺序导入与下方 SQL 相同的数据，建立索引并执行 `ANALYZE`。本库另执行 `CHECKPOINT`。每条 SQL 各预热 3 次，再交替变换两版的先后顺序计时。本机 TCP 连接保持打开，从发送查询计到服务器准备接收下一条请求。每次核对行值、字段名、类型及返回行数，服务进程的 CPU 用时取自用户态和内核态计时。
+
+```sql
+CREATE TABLE perf_secondary (batch integer, qty integer, padding text);
+INSERT INTO perf_secondary
+SELECT (i-1)/8-32, 1+(i-1)%8, repeat(md5(i::text),4)
+FROM generate_series(1,2048) g(i) ORDER BY i;
+CREATE INDEX perf_secondary_batch ON perf_secondary(batch);
+ANALYZE perf_secondary;
+
+SELECT batch,qty
+FROM perf_secondary WHERE batch BETWEEN -10 AND -8
+ORDER BY batch DESC,qty LIMIT 3;
+
+SELECT batch,qty
+FROM perf_secondary WHERE batch IN (3,10,-9,-7,3,NULL) AND qty>6
+ORDER BY batch,qty DESC LIMIT 3 OFFSET 2;
+
+SELECT batch,qty
+FROM perf_secondary WHERE batch BETWEEN -32 AND 223
+ORDER BY batch DESC,qty DESC LIMIT 3;
+
+SELECT batch,qty
+FROM perf_secondary WHERE batch>=-9 AND qty>6
+ORDER BY batch,qty LIMIT 3 OFFSET 2;
+
+SELECT batch,qty
+FROM perf_secondary WHERE batch<=10
+ORDER BY batch DESC,qty DESC LIMIT 3;
+
+SELECT batch,qty
+FROM perf_secondary WHERE batch>=-1000
+ORDER BY batch,qty LIMIT 3;
+
+SELECT batch,qty
+FROM perf_secondary WHERE batch IN (-9,-7,3,NULL) AND qty>2
+ORDER BY qty DESC,batch LIMIT 5 OFFSET 2;
+```
+
+[用例和恢复测试](test-report.md#ordered-secondary-page-20261212) · [按批次翻页示例](MANUAL.md#batch-ordered-page)
+
 <a id="select-secondary-keys-cost-20261212"></a>
 
 ## 2026-12-12 · 按编号查明细、排序和翻页

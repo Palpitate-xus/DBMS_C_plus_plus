@@ -86,11 +86,14 @@ def main():
             ("SELECT tenant,count(*) FROM many_items WHERE state=8 GROUP BY tenant;", [["7", "1"]]),
             ("SELECT count(*) FROM many_items WHERE state=8;", [["1"]]),
             ("SELECT id FROM many_items WHERE state IN (8,9) ORDER BY id LIMIT 1;", [["8"]]),
+            ("SELECT id FROM many_items WHERE state<=9 ORDER BY state DESC,id LIMIT 1;", [["9"]]),
         )
         for sql, rows in batch_queries:
             assert expect(sql) == rows
             plan = expect("EXPLAIN ANALYZE " + sql)
             assert "usedSecondaryKeys=true" in str(plan), (sql, plan)
+            if "ORDER BY state" in sql:
+                assert "pageDemand=1" in str(plan) and "lookupKeys=1," in str(plan), (sql, plan)
         database = Path(server["dir"]) / "info"
         corrupt(database / "corrupt_items.idx")
         corrupt(database / "corrupt_items_tenant.idx")
@@ -109,7 +112,7 @@ def main():
             assert expect(sql) == rows
         assert expect("SELECT id FROM corrupt_items;") == [["1"]]
         assert expect("SELECT 42;") == [["42"]]
-        print("INDEX_READER_ROUTE_COMPLETE 7 INDEX_ERRORS 6 EXACT_HEAP_CONTROLS")
+        print("INDEX_READER_ROUTE_COMPLETE 8 INDEX_ERRORS 6 EXACT_HEAP_CONTROLS")
         print("[INDEX CORRUPTION PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

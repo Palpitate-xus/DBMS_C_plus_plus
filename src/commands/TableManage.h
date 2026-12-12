@@ -1906,12 +1906,22 @@ public:
         const std::vector<std::pair<int64_t, int64_t>>& disjointRanges = {},
         const std::vector<bool>& projectedColumns = {}, const ReadView* mutationView = nullptr);
 
-    // Return all current-snapshot matches for a bounded set of distinct keys
-    // from a complete secondary B-tree. An unavailable probe uses the heap.
+    // The caller supplies distinct keys in numeric ORDER BY order for a
+    // page. Count only qualifying rows, but finish the entire boundary key.
+    // A truncated key list cannot prove exhaustion of the requested range.
+    struct IntegerSecondaryPage {
+        size_t demand;
+        bool truncated;
+        std::function<std::optional<bool>(const HeapScanRow&)> qualifies;
+        size_t keysRead = 0;
+    };
+
+    // Without a page, return every current-snapshot match in physical order.
+    // An inconclusive read discards the whole buffer and uses the heap.
     std::optional<std::vector<HeapScanRow>> tryReadIntegerSecondaryKeys(
         const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
         size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget,
-        const std::vector<bool>& projectedColumns = {});
+        const std::vector<bool>& projectedColumns = {}, IntegerSecondaryPage* page = nullptr);
 
     using MergeIndexResult = std::variant<std::monostate, HeapScanRow, std::vector<HeapScanRow>>;
     using MergeIndexProbe = std::function<MergeIndexResult(int64_t)>;

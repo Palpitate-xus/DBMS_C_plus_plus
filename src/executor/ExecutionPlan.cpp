@@ -7034,6 +7034,13 @@ bool QueryPlanner::mayUseIntegerPrimaryRangeAlternatives(StorageEngine& engine, 
     return hasDisjunction(hasDisjunction, select.whereClause.get());
 }
 
+struct SecondaryKeyPageSpec {
+    size_t column, demand;
+    bool descending;
+    StoredPredicates predicates;
+    bool truncated = false;
+};
+
 class IntegerKeyReadOp final : public Operator {
     StorageEngine* engine_;
     std::string database_;
@@ -7047,6 +7054,8 @@ class IntegerKeyReadOp final : public Operator {
     bool bothExtrema_;
     std::vector<bool> projectedColumns_;
     std::vector<int64_t> secondaryKeys_;
+    std::optional<SecondaryKeyPageSpec> secondaryPage_;
+    size_t lookupKeys_ = 0;
     std::optional<OrderedPrimaryKeyReadPage> page_;
     size_t position_ = 0, indexEntries_ = 0, indexNodesVisited_ = 0, heapRows_ = 0;
     bool fallbackOpen_ = false, usedPage_ = false, orderedIndex_ = false;
@@ -7062,10 +7071,12 @@ public:
           count_(count), descending_(descending), bounds_(std::move(bounds)), fallback_(std::move(fallback)),
           completeRange_(completeRange), rangePredicate_(rangePredicate), bothExtrema_(bothExtrema), projectedColumns_(projectedColumns) {}
     IntegerKeyReadOp(StorageEngine* engine, std::string database, const TableSchema& schema,
-            size_t keyColumn, std::vector<int64_t> keys, OpPtr fallback, const std::vector<bool>& projectedColumns)
+            size_t keyColumn, std::vector<int64_t> keys, OpPtr fallback, const std::vector<bool>& projectedColumns,
+            std::optional<SecondaryKeyPageSpec> page = {})
         : IntegerKeyReadOp(engine, std::move(database), schema, keyColumn, 0, false, {},
                            std::move(fallback), projectedColumns) {
         secondaryKeys_ = std::move(keys);
+        secondaryPage_ = std::move(page);
     }
     Operator* heapFallback() const { return fallback_.get(); }
     bool hasSecondaryRows() const { return readsSecondaryKeys() && page_.has_value(); }
@@ -7089,8 +7100,17 @@ public:
         };
         const auto fence = bothExtrema_ ? engine_->indexReadSnapshotFence(database_) : std::nullopt;
         if (readsSecondaryKeys()) {
+            std::optional<StorageEngine::IntegerSecondaryPage> request;
+            if (secondaryPage_) {
+                request.emplace(StorageEngine::IntegerSecondaryPage{secondaryPage_->demand, secondaryPage_->truncated,
+                    [this](const HeapScanRow& row) {
+                        return storedPredicatesMatch(secondaryPage_->predicates, *engine_, database_, schema_,
+                                                     row.data, row.nulls);
+                    }});
+            }
             if (auto rows = engine_->tryReadIntegerSecondaryKeys(database_, schema_.tablename, schema_,
-                    keyColumn_, secondaryKeys_, sortWorkMemBytes(), projectedColumns_)) {
+                    keyColumn_, secondaryKeys_, sortWorkMemBytes(), projectedColumns_, request ? &*request : nullptr)) {
+                lookupKeys_ = request ? request->keysRead : secondaryKeys_.size();
                 page_.emplace();
                 page_->heapRowsFetched = page_->indexEntries = rows->size();
                 page_->rows = std::move(*rows);
@@ -7185,7 +7205,11 @@ public:
             {"heapRowsFetched", std::to_string(heapRows_)}};
         if (orderedIndex_) attributes.emplace("indexNodesVisited", std::to_string(indexNodesVisited_));
         if (readsSecondaryKeys()) {
-            attributes.emplace("lookupKeys", std::to_string(secondaryKeys_.size()));
+            attributes.emplace("lookupKeys", std::to_string(lookupKeys_));
+            if (secondaryPage_) {
+                attributes.emplace("orderedPrefixKeys", "1");
+                attributes.emplace("pageDemand", std::to_string(secondaryPage_->demand));
+            }
             attributes.emplace("keyColumn", schema_.cols[keyColumn_].dataName);
         }
         if (bounds_.bounded()) attributes.emplace("indexKeyRange", "true");
@@ -9207,18 +9231,27 @@ static std::optional<GroupedPrimaryKeyRead> groupedPrimaryKeyRead(
 struct SecondaryKeyRead {
     size_t column;
     std::vector<int64_t> keys;
+    std::optional<SecondaryKeyPageSpec> page = std::nullopt;
 };
 
-static std::vector<int64_t> enumerateSecondaryKeys(const std::vector<IntegerInterval>& intervals) {
-    // Integer secondary keys use decimal text ordering. Seek exact keys
-    // for short ranges and leave wide ranges to the heap's numeric filter.
+static std::vector<int64_t> enumerateSecondaryKeys(const std::vector<IntegerInterval>& intervals,
+                                                   SecondaryKeyPageSpec* page) {
+    // Decimal text order differs from signed integer order. Probe exact
+    // keys in numeric order, reversing both intervals and keys for DESC.
+    const bool descending = page && page->descending;
     std::vector<int64_t> keys;
-    for (const auto& [first, last] : intervals) {
+    for (size_t i = 0; i < intervals.size(); ++i) {
+        const auto [first, last] = intervals[descending ? intervals.size() - i - 1 : i];
         const auto span = static_cast<uint64_t>(last) - static_cast<uint64_t>(first);
-        if (span >= maxRangePredicateNodes - keys.size()) return {};
-        for (auto key = first;; ++key) {
+        if (!page && span >= maxRangePredicateNodes - keys.size()) return {};
+        for (auto key = descending ? last : first;; key += descending ? -1 : 1) {
+            if (page && keys.size() == maxRangePredicateNodes) {
+                // Only a satisfied LIMIT may commit a partial enumeration.
+                page->truncated = true;
+                return keys;
+            }
             keys.push_back(key);
-            if (key == last) break;
+            if (key == (descending ? first : last)) break;
         }
     }
     return keys;
@@ -9258,7 +9291,7 @@ static std::optional<double> secondaryKeyCost(StorageEngine& engine, const std::
 }
 
 static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, const std::string& database,
-        const TableSchema& schema, IntegerRestrictions columns) {
+        const TableSchema& schema, IntegerRestrictions columns, std::optional<SecondaryKeyPageSpec> page = {}) {
     std::optional<std::vector<StorageEngine::IndexMetadata>> indexes;
     std::vector<SecondaryKeyRead> choices;
     for (auto& [ordinal, values] : columns) {
@@ -9267,12 +9300,13 @@ static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, c
         const auto& column = schema.cols[ordinal];
         if (column.isNull && values.matchesNull) continue;
         values.intersect({{storedIntegerLimits(field->width)}, false});
-        auto points = enumerateSecondaryKeys(values.intervals);
+        const bool ordered = page && page->column == ordinal;
+        auto points = enumerateSecondaryKeys(values.intervals, ordered ? &*page : nullptr);
         if (points.empty()) continue;
         if (!indexes) indexes = engine.getIndexMetadata(database, schema.tablename);
         if (std::any_of(indexes->begin(), indexes->end(), [&](const auto& index) {
                 return index.name == column.dataName && !index.isExpression && index.whereCondition.empty();
-            })) choices.push_back({ordinal, std::move(points)});
+            })) choices.push_back({ordinal, std::move(points), ordered ? std::move(page) : std::nullopt});
     }
     if (choices.empty()) return {};
     if (choices.size() == 1) return std::move(choices.front());
@@ -9315,6 +9349,32 @@ bool secondaryKeyQueryCandidate(const SelectStmt& select) {
     return multiple(multiple, select.whereClause.get());
 }
 
+static std::optional<SecondaryKeyPageSpec> secondaryPageSpec(const PreparedQuery& query,
+        const SelectStmt& select, const TableSchema& schema, const IntegerRestrictions& required) {
+    if (select.orderBy.empty()) return {};
+    const auto demand = simplePageDemand(select, true);
+    if (!demand || *demand > StoredBtreeOrder::maxRows) return {};
+    const auto first = preparedOrderColumn(query, select, select.orderBy.front());
+    if (!first || !integerPageRelation(query, select, *first) || !required.count(first->columnOrdinal) ||
+        !ordinaryBtreeSortSuffix(query, select, *first, schema)) return {};
+
+    // Discarding later groups cannot skip a target or sort expression
+    // which may raise an error, return multiple rows or have side effects.
+    const auto projections = query.projectionBindings.find(&select);
+    if (projections == query.projectionBindings.end()) return {};
+    for (const auto& output : projections->second) {
+        if (!output.column || output.column->sourceOrdinal != first->sourceOrdinal ||
+            output.column->scopeDepth || output.column->mergedUsing || output.column->columnOrdinal >= schema.len() ||
+            schema.cols[output.column->columnOrdinal].generatedKind) return {};
+    }
+    // Count matches of the entire WHERE, not necessarily all rows in a
+    // group. The outer SQL filter and sort still recheck the retained rows.
+    auto predicates = bindStoredPredicates(nullptr, {}, schema, first->sourceOrdinal,
+        storedWhereConjuncts(select.whereClause.get()), &query, true, true);
+    if (!predicates || !storedIntegerOrNullTests(*predicates)) return {};
+    return SecondaryKeyPageSpec{first->columnOrdinal, *demand, !select.orderBy.front().asc, std::move(*predicates)};
+}
+
 static std::optional<SecondaryKeyRead> ordinarySecondaryKeyRead(StorageEngine& engine,
         const std::string& database, const PreparedQuery& query, const SelectStmt& select,
         const TableSchema& schema) {
@@ -9348,7 +9408,8 @@ static std::optional<SecondaryKeyRead> ordinarySecondaryKeyRead(StorageEngine& e
     };
     for (const auto& item : select.selectList) if (separatePlan(item.expr.get())) return {};
     for (const auto& key : select.orderBy) if (separatePlan(key.expr.get())) return {};
-    return secondaryKeyRead(engine, database, schema, std::move(required));
+    auto page = secondaryPageSpec(query, select, schema, required);
+    return secondaryKeyRead(engine, database, schema, std::move(required), std::move(page));
 }
 
 bool mayUseIntegerSecondaryKeys(StorageEngine& engine, const std::string& database,
@@ -10457,7 +10518,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
                     state->projectedPhysicalColumns =
                         storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, &state->groupKeys);
                 source = std::make_unique<IntegerKeyReadOp>(engine, dbname, sourceSchema, read->column,
-                    std::move(read->keys), std::move(source), state->projectedPhysicalColumns);
+                    std::move(read->keys), std::move(source), state->projectedPhysicalColumns, std::move(read->page));
                 secondaryFallback = heap;
             }
         }

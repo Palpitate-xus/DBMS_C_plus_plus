@@ -13,6 +13,9 @@ from session_setting_functions_protocol_e2e_test import Wire, runner
 FIELDS = [("batch", 23), ("qty", 23)]
 BASE = "SELECT batch,qty FROM batch_rows WHERE "
 CHOSEN = BASE + "batch IN (3,10,3,NULL) AND qty>2 ORDER BY qty DESC,batch LIMIT 4 OFFSET 1"
+PAGE = BASE + "batch IN (3,10,11) AND qty>=7 ORDER BY batch,qty DESC LIMIT 2 OFFSET 2"
+PAGE_FIRST = [("10", "8"), ("10", "7")]
+PAGE_MOVED = [("10", "7"), ("11", "8")]
 FIRST = [("10", "8"), ("3", "7"), ("10", "7"), ("3", "6")]
 MOVED = [("3", "7"), ("10", "7"), ("3", "6"), ("10", "6")]
 
@@ -24,11 +27,15 @@ def explain(wire, sql):
     return "\n".join(row[0] for row in rows)
 
 
-def indexed(wire, sql, rows, keys):
+def indexed(wire, sql, rows, keys, demand=None):
     plan = explain(wire, sql)
     assert "usedSecondaryKeys=true" in plan and "keyColumn=batch," in plan, (sql, plan)
     assert f"heapRowsFetched={rows}," in plan and f"lookupKeys={keys}," in plan, (sql, plan)
     assert "Materialize" not in plan, plan
+    if demand is not None:
+        assert "orderedPrefixKeys=1" in plan and f"pageDemand={demand}," in plan, (sql, plan)
+    else:
+        assert "pageDemand=" not in plan, (sql, plan)
 
 
 def counts(wire):
@@ -46,19 +53,39 @@ def check(wire, peer, reference):
     wire.command("CREATE INDEX batch_rows_key ON batch_rows(batch)", "CREATE INDEX")
     wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
 
-    def rows(sql, expected, fetched, keys, fields=FIELDS):
+    def rows(sql, expected, fetched, keys, fields=FIELDS, demand=None):
         if not reference:
             before = counts(wire)
         wire.query(sql, rows=expected, fields=fields, tag=f"SELECT {len(expected)}")
         if not reference:
             delta = [b-a for a, b in zip(before, counts(wire))]
             assert delta == [0, 0, 1, fetched], (sql, delta, fetched)
-            indexed(wire, sql, fetched, keys)
+            indexed(wire, sql, fetched, keys, demand)
 
     rows(CHOSEN, FIRST, 16, 2)
     rows(BASE + "batch IN (700,701) ORDER BY qty LIMIT 2", [], 0, 2)
     rows(BASE + "batch BETWEEN -11 AND -9 ORDER BY batch DESC,qty LIMIT 3",
-         [("-9", str(q)) for q in (1, 2, 3)], 24, 3)
+         [("-9", str(q)) for q in (1, 2, 3)], 8, 1, demand=3)
+    rows(PAGE, PAGE_FIRST, 16, 2, demand=4)
+    rows(BASE + "batch IN (3,10,-9,-7,3,NULL) AND qty>6 ORDER BY batch,qty DESC LIMIT 3 OFFSET 2",
+         [("-7", "8"), ("-7", "7"), ("3", "8")], 24, 3, demand=5)
+    rows(BASE + "batch>=-9 AND qty>6 ORDER BY batch,qty LIMIT 3 OFFSET 2",
+         [("-8", "7"), ("-8", "8"), ("-7", "7")], 24, 3, demand=5)
+    rows(BASE + "batch<=10 ORDER BY batch DESC,qty DESC LIMIT 3",
+         [("10", str(q)) for q in (8, 7, 6)], 8, 1, demand=3)
+    rows(BASE + "batch IN (22,10,9,3) ORDER BY 1 DESC,2 LIMIT 2",
+         [("10", "1"), ("10", "2")], 8, 2, demand=2)
+    rows(BASE + "batch=3 OR batch BETWEEN -10 AND -9 ORDER BY batch DESC,qty LIMIT 1 OFFSET 8",
+         [("-9", "1")], 16, 2, demand=9)
+    rows(BASE + "batch IN (3,10) AND qty=8 ORDER BY batch LIMIT 2 OFFSET 4", [], 16, 2, demand=6)
+    rows(BASE + "batch IN (3,10) ORDER BY batch,qty LIMIT 1 OFFSET 511", [], 16, 2, demand=512)
+    rows(BASE + "batch IN (3,10) ORDER BY batch,qty LIMIT 1 OFFSET 512", [], 16, 2)
+    rows("SELECT b.batch AS num,b.qty FROM batch_rows b WHERE b.batch IN (3,10) ORDER BY num DESC,qty LIMIT 1",
+         [("10", "1")], 8, 1, [("num", 23), ("qty", 23)], demand=1)
+    rows("SELECT qty AS batch,batch AS orig FROM batch_rows WHERE batch IN (3,10) "
+         "ORDER BY batch DESC,orig LIMIT 2", [("8", "3"), ("8", "10")], 16, 2, [("batch", 23), ("orig", 23)])
+    rows("SELECT batch FROM batch_rows WHERE batch IN (10,3,11) ORDER BY batch FETCH FIRST 2 ROWS WITH TIES",
+         [("3",)] * 8, 8, 1, [("batch", 23)], demand=2)
     rows(BASE + "2<batch AND batch<=4 AND qty=3 ORDER BY batch", [("3", "3"), ("4", "3")], 16, 2)
     rows(BASE + "batch=-9 OR batch=10 ORDER BY qty DESC,batch LIMIT 2", [("-9", "8"), ("10", "8")], 16, 2)
     rows(BASE + "(batch IN (3,10) AND qty=1) OR (batch=10 AND qty>=7) ORDER BY batch,qty",
@@ -66,7 +93,7 @@ def check(wire, peer, reference):
     rows("SELECT DISTINCT qty FROM batch_rows WHERE batch IN (3,10) ORDER BY qty DESC LIMIT 2",
          [("8",), ("7",)], 16, 2, [("qty", 23)])
     rows("SELECT b.qty AS units FROM batch_rows b WHERE b.batch IN (3,10) ORDER BY b.batch,b.qty LIMIT 2",
-         [("1",), ("2",)], 16, 2, [("units", 23)])
+         [("1",), ("2",)], 8, 1, [("units", 23)], demand=2)
     rows("SELECT qty,octet_length(note) AS n FROM batch_rows WHERE batch=10 ORDER BY qty DESC LIMIT 1",
          [("8", "20000")], 8, 1, [("qty", 23), ("n", 23)])
 
@@ -90,21 +117,34 @@ def check(wire, peer, reference):
     other = BASE + "batch=10 OR qty=8 ORDER BY batch,qty LIMIT 2"
     wire.query(other, rows=[("-12", "8"), ("-11", "8")], fields=FIELDS, tag="SELECT 2")
     wide = BASE + "batch BETWEEN -12 AND 19 ORDER BY batch,qty LIMIT 1"
-    wire.query(wide, rows=[("-12", "1")], fields=FIELDS, tag="SELECT 1")
+    rows(wide, [("-12", "1")], 8, 1, demand=1)
+    # A broad unordered scan is still necessary. An incomplete search
+    # through a long gap must not silently turn into an empty result.
+    by_qty = BASE + "batch BETWEEN -12 AND 19 ORDER BY qty,batch LIMIT 1"
+    gap = BASE + "batch>=-1000 ORDER BY batch,qty LIMIT 1"
+    for sql in (by_qty, gap):
+        wire.query(sql, rows=[("-12", "1")], fields=FIELDS, tag="SELECT 1")
+    # This suffix can fail on a later group and cannot be skipped.
+    wire.query(BASE + "batch IN (3,10) ORDER BY batch,1/(batch-10) LIMIT 1", state="22012", tag=None)
     wire.query(BASE + "batch IN (3,10) AND qty/0>1 ORDER BY batch", state="22012", tag=None)
     wire.query(BASE + "batch IN (3,10) ORDER BY missing_column", state="42703", tag=None)
     if not reference:
         for sql in (nulls, other):
             assert "IntegerSecondaryIndexKeys" not in explain(wire, sql)
-        assert "usedSecondaryKeys=false" in explain(wire, wide)
+        for sql in (by_qty, gap):
+            assert "usedSecondaryKeys=false" in explain(wire, sql), sql
         wire.command("SET work_mem='64kB'", "SET")
         text = "SELECT octet_length(note) AS n FROM batch_rows WHERE batch IN (3,10) ORDER BY qty LIMIT 1"
         wire.query(text, rows=[("20000",)], fields=[("n", 23)], tag="SELECT 1")
         assert "usedSecondaryKeys=false" in explain(wire, text)
+        big = "SELECT batch,note FROM batch_rows WHERE batch IN (3,10) ORDER BY batch,qty LIMIT 1"
+        assert "usedSecondaryKeys=false" in explain(wire, big)
         wire.command("RESET work_mem", "RESET")
         wire.command("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
         wire.query(CHOSEN, rows=FIRST, fields=FIELDS, tag="SELECT 4", ready=b"T")
         assert "usedSecondaryKeys=false" in explain(wire, CHOSEN)
+        wire.query(PAGE, rows=PAGE_FIRST, fields=FIELDS, tag="SELECT 2", ready=b"T")
+        assert "usedSecondaryKeys=false" in explain(wire, PAGE)
         wire.command("ROLLBACK", "ROLLBACK")
 
     if wire.extended:
@@ -128,6 +168,9 @@ def check(wire, peer, reference):
     wire.query(CHOSEN, rows=FIRST, fields=FIELDS, tag="SELECT 4")
     if not reference:
         assert "IntegerSecondaryIndexKeys" not in explain(wire, CHOSEN)
+    wire.query(PAGE, rows=PAGE_FIRST, fields=FIELDS, tag="SELECT 2")
+    if not reference:
+        assert "IntegerSecondaryIndexKeys" not in explain(wire, PAGE)
     wire.command("DROP INDEX batch_rows_some", "DROP INDEX")
     wire.command("CREATE INDEX batch_rows_key ON batch_rows(batch)", "CREATE INDEX")
     rows(CHOSEN, FIRST, 16, 2)
@@ -136,15 +179,19 @@ def check(wire, peer, reference):
     wire.command("BEGIN", "BEGIN", b"T")
     wire.command(update, "UPDATE 1", b"T")
     wire.query(CHOSEN, rows=MOVED, fields=FIELDS, tag="SELECT 4", ready=b"T")
+    wire.query(PAGE, rows=PAGE_MOVED, fields=FIELDS, tag="SELECT 2", ready=b"T")
     wire.command("ROLLBACK", "ROLLBACK")
     wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
     wire.query(CHOSEN, rows=FIRST, fields=FIELDS, tag="SELECT 4", ready=b"T")
     peer.command(update, "UPDATE 1")
     wire.query(CHOSEN, rows=FIRST, fields=FIELDS, tag="SELECT 4", ready=b"T")
+    wire.query(PAGE, rows=PAGE_FIRST, fields=FIELDS, tag="SELECT 2", ready=b"T")
     if not reference:
         assert "usedSecondaryKeys=false" in explain(wire, CHOSEN)
+        assert "usedSecondaryKeys=false" in explain(wire, PAGE)
     wire.command("COMMIT", "COMMIT")
     rows(CHOSEN, MOVED, 15, 2)
+    rows(PAGE, PAGE_MOVED, 23, 3, demand=4)
 
 
 def recovery(wire, server):
@@ -154,6 +201,8 @@ def recovery(wire, server):
     wire.sock = server["sock"]
     wire.query(CHOSEN, rows=MOVED, fields=FIELDS, tag="SELECT 4")
     indexed(wire, CHOSEN, 15, 2)
+    wire.query(PAGE, rows=PAGE_MOVED, fields=FIELDS, tag="SELECT 2")
+    indexed(wire, PAGE, 23, 3, demand=4)
     wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
     toast = Path(server["dir"]) / "info" / "batch_rows.toast.dt"
     hidden = toast.with_suffix(".hidden")
@@ -170,6 +219,34 @@ def recovery(wire, server):
             wire.sock = server["sock"]
     wire.query("SELECT octet_length(note) AS n FROM batch_rows WHERE batch IN (3,10) LIMIT 1",
                rows=[("20000",)], fields=[("n", 23)])
+
+
+def sparse_boundaries(wire, reference):
+    wire.command("CREATE TABLE spaced(batch bigint,qty integer,pad text)", "CREATE TABLE")
+    # Leave enough pages for 256 exact probes to fit the page budget.
+    wire.command("INSERT INTO spaced SELECT -i,i,repeat(md5(i::text),50) "
+                 "FROM generate_series(1,1536) g(i)", "INSERT 0 1536")
+    wire.command("INSERT INTO spaced VALUES (1000,1,''),(1300,2,''),"
+                 "(9223372036854775807,3,''),(-9223372036854775808,4,'')", "INSERT 0 4")
+    wire.command("CREATE INDEX spaced_batches ON spaced(batch)", "CREATE INDEX")
+    fields = [("batch", 20), ("qty", 23)]
+    base = "SELECT batch,qty FROM spaced WHERE "
+    for where, wanted, probes in (
+        ("batch>=1000 ORDER BY batch LIMIT 2", [("1000", "1"), ("1300", "2")], None),
+        ("batch<=1300 ORDER BY batch DESC LIMIT 2", [("1300", "2"), ("1000", "1")], None),
+        ("batch>=1045 ORDER BY batch LIMIT 1", [("1300", "2")], 256),
+        ("batch BETWEEN 9223372036854775805 AND 9223372036854775807 ORDER BY batch DESC LIMIT 1",
+         [("9223372036854775807", "3")], 1),
+        ("batch BETWEEN -9223372036854775808 AND -9223372036854775806 ORDER BY batch LIMIT 1",
+         [("-9223372036854775808", "4")], 1),
+    ):
+        sql = base + where
+        wire.query(sql, rows=wanted, fields=fields, tag=f"SELECT {len(wanted)}")
+        if not reference:
+            if probes is None:
+                assert "usedSecondaryKeys=false" in explain(wire, sql), sql
+            else:
+                indexed(wire, sql, 1, probes, demand=1)
 
 
 def main():
@@ -193,6 +270,7 @@ def main():
             client.startup(peer, "alice", "info")
         wire = Wire(client, sock, extended)
         check(wire, Wire(client, peer, extended), reference)
+        sparse_boundaries(wire, reference)
         if not reference:
             recovery(wire, server)
     print("Secondary integer reads passed", "extended" if extended else "simple")
