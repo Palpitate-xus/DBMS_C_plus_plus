@@ -110,8 +110,10 @@ def main():
     def hold_heap_page(token):
         # This is the server's real cross-process page lock. Blocking page 2
         # leaves relation admission and work on page 1 free to complete.
-        with token.open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # LockManager uses a one-byte OFD record lock. flock() uses an
+        # independent lock space and would let the scan finish immediately.
+        with token.open("r+b") as lock:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
             yield
 
     try:

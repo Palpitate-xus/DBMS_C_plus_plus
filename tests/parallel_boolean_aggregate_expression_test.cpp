@@ -1,6 +1,7 @@
 // Real 512-row typed sources and actual two-worker execution; the independent
 // population oracle and fixed result anchors also check serial/parallel parity.
 #include "catalog/type_registry.h"
+#include "catalog/CatalogService.h"
 #include "commands/TableManage.h"
 #include "common/DbError.h"
 #include "executor/ExecutionPlan.h"
@@ -225,6 +226,11 @@ int main() {
         return 2;
     }
     if (g_engine.createDatabase(database, "utf8") != DBStatus::OK) return 2;
+
+    // Raw operators bypass SQL session startup. Establish the committed
+    // catalog before starting the workers so a concurrent checkpoint can
+    // serve them the cached generation while it owns the database lock.
+    (void)g_engine.catalogService().get(database);
 
     size_t controls = 0, failures = 0;
     const auto record = [&](bool good, const std::string& label) {

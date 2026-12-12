@@ -558,7 +558,7 @@ def start_ours(client):
             cwd=work_dir,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + max(20, wire_timeout())
         while True:
             try:
                 sock = socket.create_connection(("127.0.0.1", port), timeout=wire_timeout())
@@ -631,7 +631,7 @@ def restart_ours_after_crash(server, client, before_restart=None):
         before_restart()
     server["process"] = subprocess.Popen(old.args, cwd=server["dir"],
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + max(20, wire_timeout())
     while True:
         try:
             reconnect_ours(server, client)
