@@ -2301,6 +2301,23 @@ RETURNING t.id, t.quantity;
 
 `WITH` 可以先插入入库记录，再用这些记录的 `RETURNING` 结果合并库存。如果合并失败，这条语句里的入库写入也会回滚。[测试结果](test-report.md#with-merge-20261212)
 
+<a id="merge-with-lookup"></a>
+
+也可以在更新数量时读取另一份清单。下面将两种商品的补货数量分别加到已有库存上。
+
+```sql
+WITH selected(id) AS (VALUES (101), (202)),
+     arrivals(id, quantity) AS (VALUES (101, 3), (202, 5))
+MERGE INTO inventory AS t
+USING selected AS s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET quantity = (
+  SELECT t.quantity + a.quantity FROM arrivals AS a WHERE a.id = s.id
+)
+RETURNING t.id, t.quantity;
+```
+
+补货清单里的每个编号在这个例子中只对应一行。子查询查到多行时，整条命令报错并回滚。查不到时，赋值结果是 SQL 空值。[测试结果](test-report.md#with-merge-assignment-20261212)
+
 <a id="merge-function-parameters"></a>
 
 函数可把参数直接交给 `MERGE`。下面的函数接收商品编号和库存数量，更新已有商品，或添加新商品，然后返回写入后的数量。

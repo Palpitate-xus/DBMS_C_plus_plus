@@ -22793,7 +22793,18 @@ class PreparedWithDmlRuntime {
             self(self,raw->right.get(),bound->right.get());
         };
         match(match,executable->source.get(),merge->source.get());
-        return dbms::executeMergeWithSources(*executable,session_,[&](const dbms::FromItem* raw)
+        using Assignment = dbms::MergeStmt::WhenClause::UpdateSubquery;
+        map<const Assignment*,const Assignment*> assignments;
+        if (executable->whenClauses.size() != merge->whenClauses.size())
+            throw dbms::DbError("XX000", "prepared MERGE lost a WHEN branch");
+        for (size_t i = 0; i < merge->whenClauses.size(); ++i) {
+            const auto& raw = executable->whenClauses[i].updateSubqueries;
+            const auto& bound = merge->whenClauses[i].updateSubqueries;
+            if (raw.size() != bound.size()) throw dbms::DbError("XX000", "prepared MERGE lost an assignment subquery");
+            for (size_t j = 0; j < bound.size(); ++j) assignments.emplace(&raw[j],&bound[j]);
+        }
+        dbms::MergeQueryInputs inputs;
+        inputs.source = [&](const dbms::FromItem* raw)
                 -> optional<dbms::MergeQuerySource> {
             const auto* source = occurrences.at(raw);
             if (source->type == dbms::FromItem::Type::Join) return {};
@@ -22813,7 +22824,27 @@ class PreparedWithDmlRuntime {
                 }};
             }
             return {};
-        });
+        };
+        inputs.sourceOrdinal = [&](const dbms::FromItem* raw) {
+            if (raw) return sourceRange(merge,occurrences.at(raw)).ordinal;
+            const auto target = find_if(query_->sourceRanges.begin(),query_->sourceRanges.end(),[&](const auto& range) {
+                return range.owner == merge && !range.source && !range.mergedUsing && !range.relationName.empty();
+            });
+            if (target == query_->sourceRanges.end()) throw dbms::DbError("XX000", "prepared MERGE lost its target occurrence");
+            return target->ordinal;
+        };
+        inputs.assignment = [&](const Assignment& raw) -> optional<dbms::MergeAssignmentSource> {
+            const auto& bound = *assignments.at(&raw);
+            return dbms::MergeAssignmentSource{bound.outerSources,[&, child = bound.query.get(),
+                    lexical = bound.readsOuterCte](const dbms::RowContext& row) {
+                if (lexical) return cursorFactory(frames)(child,row);
+                // A self-contained query can reuse the ordinary physical
+                // cursor. Its SELECT was already bound with this command.
+                auto plan = dbms::QueryPlanner::buildPreparedQueryPlan(&g_engine,session_.currentDB,query_,child,row);
+                return dbms::QueryPlanner::makePreparedCursor(std::move(plan),output(child));
+            }};
+        };
+        return dbms::executeMergeWithSources(*executable,session_,inputs);
     }
     void validate(dbms::Stmt* statement,const Frames& frames,bool planRootConstants=false) {
         if(auto* select=dynamic_cast<dbms::SelectStmt*>(statement)) {
@@ -22833,8 +22864,7 @@ class PreparedWithDmlRuntime {
             source(source,merge->source.get());
             for (const auto& clause : merge->whenClauses)
                 for (const auto& group : clause.updateSubqueries)
-                    if (group.readsOuterCte)
-                        throw dbms::DbError("0A000", "MERGE assignment subquery cannot yet read an enclosing WITH query");
+                    if (group.readsOuterCte) validate(group.query.get(),frames);
         } else {
             dbms::prepareBoundDml(statement,session_,query_,mutationSourceFactory(frames),cursorFactory(frames),planRootConstants);
             if(auto* insert=dynamic_cast<dbms::InsertStmt*>(statement);insert && insert->selectSource)

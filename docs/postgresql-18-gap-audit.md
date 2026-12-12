@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 合并更新可查询外层 `WITH`
+
+受测的合并更新可接收外层 `WITH` 的读结果和前置写入的 `RETURNING`。测试覆盖相关引用、非相关结果复用、行数和列数错误、保存点及异常重启。`DML-04` 和 `QRY-13` 保持部分实现。`EXPLAIN WITH ... MERGE` 与多行 `RETURNING INTO` 提前停止求值仍有缺口。[测试](test-report.md#with-merge-assignment-20261212) · [性能](performance-report-2026-10-30.md#with-merge-assignment-cost-20261212)
+
 ## 2026-12-12 · 用前置查询或写入结果合并记录
 
-普通表合并可读本条语句已绑定的 `WITH` 来源。`WITH` 中的合并也可提供 `RETURNING` 行。已核对共用来源、同一命令的读取快照、写入失败回滚、函数参数和异常重启。`DML-04`、`QRY-13`、`FUNC-06` 保持部分实现，合并的查询赋值读取外层 `WITH` 仍待支持。[测试](test-report.md#with-merge-20261212) · [性能](performance-report-2026-10-30.md#with-merge-cost-20261212)
+普通表合并可读本条语句已绑定的 `WITH` 来源。`WITH` 中的合并也可提供 `RETURNING` 行。已核对共用来源、同一命令的读取快照、写入失败回滚、函数参数和异常重启。`DML-04`、`QRY-13`、`FUNC-06` 保持部分实现。[测试](test-report.md#with-merge-20261212) · [性能](performance-report-2026-10-30.md#with-merge-cost-20261212)
 
 ## 2026-12-12 · 函数可以在合并语句中引用参数
 

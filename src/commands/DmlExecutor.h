@@ -103,8 +103,16 @@ struct MergeQuerySource {
     QueryRowDescriptor columns;
     std::function<PreparedQueryRows()> read;
 };
-using MergeQuerySourceResolver = std::function<std::optional<MergeQuerySource>(const FromItem*)>;
-DmlResult executeMergeWithSources(const MergeStmt&, Session&, const MergeQuerySourceResolver&);
+struct MergeAssignmentSource {
+    std::vector<size_t> outerSources;
+    std::function<std::unique_ptr<PreparedQueryCursor>(const RowContext&)> open;
+};
+struct MergeQueryInputs {
+    std::function<std::optional<MergeQuerySource>(const FromItem*)> source;
+    std::function<size_t(const FromItem*)> sourceOrdinal;
+    std::function<std::optional<MergeAssignmentSource>(const MergeStmt::WhenClause::UpdateSubquery&)> assignment;
+};
+DmlResult executeMergeWithSources(const MergeStmt&, Session&, const MergeQueryInputs&);
 void prepareBoundDml(Stmt* statement, Session& session,
                      const std::shared_ptr<PreparedQuery>& query,
                      PreparedDmlSourceFactory sourceFactory = {},

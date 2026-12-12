@@ -4,6 +4,32 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="with-merge-assignment-cost-20261212"></a>
+
+## 2026-12-12 · 从补货清单取值并更新八条库存记录
+
+对照 `8694c0cd` 与本次构建。两版均使用 GCC 13.3、C++17、`-O0`。库存表为 `profile_stock(id int PRIMARY KEY, qty int)`，编号 1 到 16，数量为编号的两倍。补货表为 `profile_lookup(id int PRIMARY KEY, adjustment int)`，编号 1 到 8，补货量等于编号。直接查表的场景使用以下命令。
+
+```sql
+WITH keys(k) AS (VALUES (1),(2),(3),(4),(5),(6),(7),(8))
+MERGE INTO profile_stock t USING keys s ON t.id=s.k
+WHEN MATCHED THEN UPDATE SET qty=(
+  SELECT t.qty+m.adjustment FROM profile_lookup m WHERE m.id=s.k
+);
+```
+
+前置查询场景在 `WITH` 中追加 `lookup AS MATERIALIZED (SELECT id,adjustment FROM profile_lookup)`，然后将 `FROM profile_lookup m` 改为 `FROM lookup m`。旧版在此路径返回 `0A000`。两种写法都要更新八行，前八行的数量变为编号的三倍。每次只计从发出命令到收到就绪消息的耗时，另检查 `MERGE 8` 和全表内容，随后回滚并核对原始 16 行。两版服务和客户端固定在同一个逻辑 CPU，预热两轮后采集 13 轮并交替执行。第二次换用 CPU 41，交换服务启动和执行顺序。
+
+初版曾让所有赋值查询都用能读取外层 `WITH` 的执行方式。直接查表的中位耗时在那两轮从 50.410 增至 77.699 毫秒，以及从 52.606 增至 67.843 毫秒。最终实现让直接查表继续用原有扫描，并复用已经绑定的赋值子查询。下表是最终构建的复测。
+
+| 场景 | CPU 40 中位数及范围（毫秒） | CPU 41 中位数及范围（毫秒） |
+| --- | ---: | ---: |
+| 直接查表，上一版 | 54.305（35.573–66.478） | 54.408（37.561–261.656） |
+| 直接查表，本次 | 62.304（45.980–535.083） | 69.059（47.669–77.126） |
+| 读取前置查询，本次 | 74.610（53.185–95.028） | 79.721（70.595–103.417） |
+
+直接查表的中位数比旧版高 14.7% 和 26.9%，观测区间重叠。前置查询记录了新功能的本机耗时基线。[正确性验证](test-report.md#with-merge-assignment-20261212)
+
 <a id="with-merge-cost-20261212"></a>
 
 ## 2026-12-12 · 从入库单读取四条记录并合并库存

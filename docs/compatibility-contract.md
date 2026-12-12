@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="with-merge-assignment"></a>
+
+## 2026-12-12 · 合并更新可用外层 `WITH` 查询和值
+
+受测的普通表合并允许 `SET` 中的读查询引用同一条命令的外层 `WITH`。匹配分支可使用目标行和来源行，未匹配来源的分支可使用目标行。查询返回零行时赋 SQL 空值，多行报 `21000`，输出列数与目标列数不符时返回 `42601`。已核对函数参数、同名查询、保存点和强制重启。[用法](MANUAL.md#merge-with-lookup) · [验证范围](test-report.md#with-merge-assignment-20261212)
+
 <a id="with-merge"></a>
 
 ## 2026-12-12 · 合并可读取前置 `WITH` 的结果
 
-受测的普通表 `MERGE` 可以直接使用前置 `WITH` 的查询结果，也可以在 `USING` 的子查询中读取这些结果。主命令可使用前置写入的 `RETURNING`。`WITH` 中的 `MERGE` 可把返回行交给后续查询，无 `RETURNING` 的写入也会执行。合并失败时撤销这条语句的写入。合并的查询赋值直接读取外层 `WITH` 的情况仍受限。[用法](MANUAL.md#merge-with-source) · [验证范围](test-report.md#with-merge-20261212)
+受测的普通表 `MERGE` 可以直接使用前置 `WITH` 的查询结果，也可以在 `USING` 的子查询中读取这些结果。主命令可使用前置写入的 `RETURNING`。`WITH` 中的 `MERGE` 可把返回行交给后续查询，无 `RETURNING` 的写入也会执行。合并失败时撤销这条语句的写入。[用法](MANUAL.md#merge-with-source) · [验证范围](test-report.md#with-merge-20261212)
 
 <a id="plpgsql-merge-variables"></a>
 

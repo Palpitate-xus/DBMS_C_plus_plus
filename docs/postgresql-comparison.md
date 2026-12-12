@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并更新时读取另一份清单
+
+PostgreSQL 的 `MERGE ... UPDATE SET` 可以用子查询给一列或多列赋值。零行结果赋 SQL 空值，多行结果报错。SQLite 也支持用查询结果给一组列赋值，并区分逐行执行的相关子查询与只执行一次的非相关子查询。DuckDB 文档用按当前行传参解释相关子查询。[PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html#SQL-MERGE-PARAMETERS) · [SQLite 子查询](https://www.sqlite.org/lang_expr.html#subquery_expressions) · [DuckDB 相关子查询](https://duckdb.org/docs/1.5/sql/expressions/subqueries#correlated-subqueries)
+
+本库的合并更新可以用该命令的 `WITH` 查询或写入结果做赋值。依赖当前行时按实际匹配行读取。受测的非相关子查询在第一次需要时执行，后续行复用结果。[对照测试](test-report.md#with-merge-assignment-20261212)
+
 ## 2026-12-12 · 用同一条 SQL 的前置查询合并记录
 
 PostgreSQL 允许主语句或 `WITH` 中的语句执行 `MERGE`。改写数据的前置语句在同一命令的快照中运行一次，其他部分通过它的 `RETURNING` 读取改动结果。DuckDB 展示了合并直接读取 `SELECT` 结果的写法。SQLite 允许在查询、插入、更新和删除前定义临时查询。[PostgreSQL WITH](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-MODIFYING) · [DuckDB MERGE](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite WITH](https://www.sqlite.org/lang_with.html#overview)

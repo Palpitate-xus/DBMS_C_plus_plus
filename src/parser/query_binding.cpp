@@ -266,6 +266,7 @@ public:
     // Aggregate placement uses the nearest query level of the bound Vars.
     // Row counts also use the collected occurrences to reject local Vars.
     std::vector<std::vector<size_t>*> columnReferences;
+    bool bindingAssignmentQuery = false;
     struct ExpressionContext { const Stmt* owner; const char* clause; };
     std::vector<ExpressionContext> expressionContexts;
     struct ExpressionScope {
@@ -3775,6 +3776,12 @@ public:
         return output;
     }
     QueryRowDescriptor statementImpl(Stmt& node, const std::vector<Namespace>& outer, Ctes ctes) {
+        if (bindingAssignmentQuery) {
+            const auto* select = dynamic_cast<const SelectStmt*>(&node);
+            if (!select || !select->locking.empty() || std::any_of(select->ctes.begin(), select->ctes.end(),
+                    [](const auto& cte) { return cte.recursive; }))
+                throw DbError("0A000", "assignment subquery requires an ordinary read-only query");
+        }
         if (++depth > 128) throw DbError("54001", "query binding nesting limit exceeded");
         struct Depth { size_t& value; ~Depth() { --value; } } guard{depth};
         statementOwners.push_back(&node);
@@ -4550,30 +4557,43 @@ public:
                     : clause.bySource == "source" ? Namespace{target} : source;
                 predicate(clause.condition, "MERGE/WHEN");
                 std::set<std::string> assigned;
-                const auto targetColumn = [&](const std::string& spelling, const char* duplicateState) {
+                const auto targetColumn = [&](const std::string& spelling, const char* duplicateState)
+                        -> const QueryOutputColumn& {
                     const auto name = identifier(spelling);
                     if (!assigned.insert(name).second)
                         throw DbError(duplicateState, "multiple assignments to column " + name);
-                    if (std::none_of(target.columns.begin(),target.columns.end(),[&](const auto& item) {
+                    const auto found = std::find_if(target.columns.begin(),target.columns.end(),[&](const auto& item) {
                             return item.name == name;
-                        })) throw DbError("42703", "MERGE target column does not exist: " + name);
+                        });
+                    if (found == target.columns.end()) throw DbError("42703", "MERGE target column does not exist: " + name);
+                    return *found;
                 };
                 for (auto& assignment : clause.updateSet) {
                     targetColumn(assignment.first,"42601");
                     bindAssignment(assignment.second);
                 }
                 for (auto& group : clause.updateSubqueries) {
-                    if (!group.query) throw DbError("42601", "MERGE assignment query is missing");
-                    for (const auto& column : group.columns) targetColumn(column,"42601");
+                    auto* select = dynamic_cast<SelectStmt*>(group.query.get());
+                    if (!select) throw DbError("42601", "assignment subquery requires SELECT or VALUES");
+                    QueryRowDescriptor targets;
+                    for (const auto& column : group.columns) targets.push_back(targetColumn(column,"42601"));
+                    std::vector<size_t> references;
+                    columnReferences.push_back(&references);
+                    struct ReferencesScope {
+                        std::vector<std::vector<size_t>*>& stack;
+                        ~ReferencesScope() { stack.pop_back(); }
+                    } referencesScope{columnReferences};
                     const auto firstSource = result.sourceRanges.size();
-                    statement(*group.query, scopes, ctes);
-                    for (size_t i = firstSource; i < result.sourceRanges.size(); ++i) {
-                        const auto* producer = result.sourceRanges[i].cteStatement;
-                        if (!producer) continue;
-                        if (std::any_of(ctes.begin(), ctes.end(), [&](const auto& entry) {
-                                return entry.second.statement == producer;
-                            })) group.readsOuterCte = true;
-                    }
+                    bindAssignmentOutput(*select, scopes, ctes, targets);
+                    group.readsOuterCte = std::any_of(result.sourceRanges.begin() + firstSource,
+                        result.sourceRanges.end(), [&](const auto& range) {
+                            return range.cteStatement && std::any_of(ctes.begin(), ctes.end(), [&](const auto& entry) {
+                                return entry.second.statement == range.cteStatement;
+                            });
+                        });
+                    for (const auto& range : scopes.front())
+                        if (std::find(references.begin(),references.end(),range.occurrence) != references.end())
+                            group.outerSources.push_back(range.occurrence);
                 }
                 for (const auto& column : clause.insertColumns) targetColumn(column,"42701");
                 for (auto& value : clause.insertValues) bindAssignment(value);
@@ -4594,6 +4614,53 @@ public:
         }
         throw DbError("0A000", "statement requires structured query preparation");
     }
+    QueryRowDescriptor bindAssignmentOutput(SelectStmt& select, const std::vector<Namespace>& outer,
+                                            const Ctes& ctes, const QueryRowDescriptor& targets) {
+        struct Restore {
+            bool& active;
+            bool previous;
+            ~Restore() { active = previous; }
+        } restore{bindingAssignmentQuery, bindingAssignmentQuery};
+        bindingAssignmentQuery = true;
+        const auto output = statement(select, outer, ctes);
+        if (output.size() != targets.size())
+            throw DbError("42601", "number of columns does not match number of values");
+
+        for (size_t i = 0; i < output.size(); ++i)
+            if (output[i].type == "unknown") coerceSetUnknown(&select, i, "text");
+
+        const auto assignmentType = [&](const QueryOutputColumn& column) {
+            return common_type_detail::canonical(metadata.baseType
+                ? metadata.baseType(column.type, column.typeOid) : column.type);
+        };
+        const auto canAssign = [&](const auto& self, const std::string& source, const std::string& target) -> bool {
+            using namespace common_type_detail;
+            if (implicit(source, target) || (numericRank(source) && numericRank(target)))
+                return true;
+            if (array(source) && array(target))
+                return self(self, source.substr(0, source.size() - 2), target.substr(0, target.size() - 2));
+            return target == "text" || target == "varchar" || target == "bpchar" ||
+                (source == "inet" && target == "cidr") ||
+                ((source == "timestamp" || source == "timestamptz") && (target == "date" || target == "time")) ||
+                (source == "timestamptz" && (target == "timestamp" || target == "timetz")) ||
+                (source == "timetz" && target == "time") ||
+                (source == "json" && target == "jsonb") || (source == "jsonb" && target == "json");
+        };
+        const auto leaves = projectionLeaves.find(&select);
+        const auto& bound = result.statementOutputs.at(&select);
+        for (size_t i = 0; i < targets.size(); ++i) {
+            const auto& target = targets[i];
+            const auto* leaf = leaves != projectionLeaves.end() && leaves->second.size() == output.size()
+                ? leaves->second[i] : nullptr;
+            if (!canAssign(canAssign, assignmentType(bound[i]), assignmentType(target)))
+                throw DbError("42804", "column \"" + target.name + "\" is of type " +
+                              target.type + " but expression is of type " + bound[i].type);
+            if (metadata.assignmentInput)
+                metadata.assignmentInput(target, leaf, bound[i].type);
+        }
+        return bound;
+    }
+
     static void applyNames(QueryRowDescriptor& columns, const std::vector<std::string>& names) {
         if (names.size() > columns.size()) throw DbError("42P10", "query has fewer columns than column names");
         for (size_t i = 0; i < names.size(); ++i) columns[i].name = identifier(names[i]);
@@ -5351,49 +5418,7 @@ PreparedAssignmentQuery prepareAssignmentQuery(const std::string& sql,
     }
     binder.statementOwners.pop_back();
     binder.assignmentOuterCount = scope.size();
-    const auto output = binder.statement(*select, {std::move(scope)}, {});
-    for (const auto& [statement, columns] : binder.result.statementOutputs) {
-        const auto* child = dynamic_cast<const SelectStmt*>(statement);
-        if (!child || !child->locking.empty() || std::any_of(child->ctes.begin(), child->ctes.end(),
-                                 [](const auto& cte) { return cte.recursive; }))
-            throw DbError("0A000", "assignment subquery requires an ordinary read-only query");
-    }
-    if (output.size() != targets.size())
-        throw DbError("42601", "number of columns does not match number of values");
-
-    for (size_t i = 0; i < output.size(); ++i)
-        if (output[i].type == "unknown") binder.coerceSetUnknown(select, i, "text");
-
-    const auto assignmentType = [&](const QueryOutputColumn& column) {
-        return common_type_detail::canonical(metadata.baseType
-            ? metadata.baseType(column.type, column.typeOid) : column.type);
-    };
-    const auto canAssign = [&](const auto& self, const std::string& source, const std::string& target) -> bool {
-        using namespace common_type_detail;
-        if (implicit(source, target) || (numericRank(source) && numericRank(target)))
-            return true;
-        if (array(source) && array(target))
-            return self(self, source.substr(0, source.size() - 2), target.substr(0, target.size() - 2));
-        return target == "text" || target == "varchar" || target == "bpchar" ||
-            (source == "inet" && target == "cidr") ||
-            ((source == "timestamp" || source == "timestamptz") && (target == "date" || target == "time")) ||
-            (source == "timestamptz" && (target == "timestamp" || target == "timetz")) ||
-            (source == "timetz" && target == "time") ||
-            (source == "json" && target == "jsonb") || (source == "jsonb" && target == "json");
-    };
-    const auto leaves = binder.projectionLeaves.find(select);
-    const auto& bound = binder.result.statementOutputs.at(select);
-    for (size_t i = 0; i < targets.size(); ++i) {
-        const auto& target = targets[i];
-        const auto* leaf = leaves != binder.projectionLeaves.end() && leaves->second.size() == output.size()
-            ? leaves->second[i] : nullptr;
-        if (!canAssign(canAssign, assignmentType(bound[i]), assignmentType(target)))
-            throw DbError("42804", "column \"" + target.name + "\" is of type " +
-                          target.type + " but expression is of type " + bound[i].type);
-        if (metadata.assignmentInput)
-            metadata.assignmentInput(target, leaf, bound[i].type);
-    }
-    binder.result.output = bound;
+    binder.result.output = binder.bindAssignmentOutput(*select, {std::move(scope)}, {}, targets);
     binder.result.ast = std::move(envelope);
     return {std::move(binder.result), std::move(binder.assignmentOuterReferences)};
 }

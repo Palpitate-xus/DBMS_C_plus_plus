@@ -2353,6 +2353,7 @@ static void returningSourceReferences(const Expr* node,const FromItem* sourceSyn
 }
 
 struct StructuredSourceRelation {
+    const FromItem* occurrence = nullptr;
     std::string requestedName;
     std::string resolvedName;
     std::string qualifier;
@@ -2679,10 +2680,11 @@ StructuredRelationResult collectStructuredRelations(
     std::vector<Expr*>& joinPredicates,
     MergeReturningSourceStore* returningStore=nullptr,
     const std::string* resolvedTable=nullptr, bool routineTransitions = false, bool deferTableRead = false,
-    const MergeQuerySourceResolver* querySources = nullptr, const TableSchema* mergeTarget = nullptr) {
+    const MergeQueryInputs* querySources = nullptr, const TableSchema* mergeTarget = nullptr) {
     if (!item) return StructuredRelationResult::Unsupported;
-    if (querySources) if (auto query = (*querySources)(item)) {
+    if (querySources) if (auto query = querySources->source(item)) {
         auto& source = sources.emplace_back();
+        source.occurrence = item;
         source.qualifier = std::move(query->qualifier);
         source.queryDescriptor = std::move(query->columns);
         source.readQuery = std::move(query->read);
@@ -2702,6 +2704,7 @@ StructuredRelationResult collectStructuredRelations(
     if (item->type == FromItem::Type::Table) {
         if (routineTransitions) if (auto named = routineTriggerTransition(g_engine, s.currentDB, item->tableName)) {
             StructuredSourceRelation source;
+            source.occurrence = item;
             source.qualifier = item->alias.empty() ? named->name : identifier(item->alias);
             if (source.qualifier == targetQualifier ||
                 std::any_of(sources.begin(), sources.end(), [&](const auto& other) {
@@ -2740,6 +2743,7 @@ StructuredRelationResult collectStructuredRelations(
             return StructuredRelationResult::Error;
         }
         StructuredSourceRelation source;
+        source.occurrence = item;
         source.requestedName = requestedName;
         source.resolvedName = resolvedName;
         source.qualifier = item->alias.empty()
@@ -5987,14 +5991,13 @@ QueryRelationMetadata mergeAssignmentRange(const TableSchema& table, const std::
     return range;
 }
 
-std::vector<ExprValue> readMergeAssignmentQuery(const std::shared_ptr<PreparedQuery>& query,
-        const std::string& database, const RowContext& outer, std::unique_ptr<PreparedQueryCursor>& cursor) {
+std::vector<ExprValue> readMergeAssignmentQuery(
+        const std::function<std::unique_ptr<PreparedQueryCursor>(const RowContext&)>& open,
+        const RowContext& outer, std::unique_ptr<PreparedQueryCursor>& cursor) {
     if (cursor && cursor->supportsRestart()) {
         cursor->restart(outer);
     } else {
-        const auto& envelope = static_cast<const WithStmt&>(*query->ast);
-        auto plan = QueryPlanner::buildPreparedQueryPlan(&g_engine, database, query, envelope.statement.get(), outer);
-        cursor = QueryPlanner::makePreparedCursor(std::move(plan), query->output);
+        cursor = open(outer);
     }
     std::vector<ExprValue> row;
     try {
@@ -6003,7 +6006,7 @@ std::vector<ExprValue> readMergeAssignmentQuery(const std::shared_ptr<PreparedQu
             if (cursor->next(second))
                 throw DbError("21000", "more than one row returned by a subquery used as an expression");
         } else {
-            for (const auto& column : query->output)
+            for (const auto& column : cursor->descriptor())
                 row.emplace_back(column.type, std::string{}, true);
         }
         cursor->close();
@@ -6211,7 +6214,7 @@ public:
 };
 
 bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
-                  const MergeQuerySourceResolver* querySources = nullptr, DmlResult* output = nullptr) {
+                  const MergeQueryInputs* querySources = nullptr, DmlResult* output = nullptr) {
     fallback = false;
     if (!checkDatabase(s)) return true;
     if (routineTriggerTransition(g_engine, s.currentDB, stmt.targetTable))
@@ -6334,7 +6337,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     bool directView = false;
     std::vector<std::string> sourceDescendants;
     std::optional<TableSchema> inheritedSource;
-    const bool hasBoundSource = querySources && (*querySources)(stmt.source.get()).has_value();
+    const bool hasBoundSource = querySources && querySources->source(stmt.source.get()).has_value();
     if (!hasBoundSource && stmt.source->type == FromItem::Type::Subquery &&
         dynamic_cast<const SelectStmt*>(stmt.source->subquery.get())) {
         sourceSql = stmt.source->subquerySql;
@@ -6386,6 +6389,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         }
         checkPreparedDmlSources(*sourceQuery, s);
         auto& source = sources.emplace_back();
+        source.occurrence = stmt.source.get();
         source.qualifier = identifier(stmt.source->alias);
         if ((directView || inheritedSource) && stmt.source->alias.empty()) {
             CatalogManager::QualifiedName name;
@@ -6501,8 +6505,10 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         size_t resultColumn = 0;
     };
     struct UpdateQuery {
-        std::shared_ptr<PreparedQuery> query;
-        std::set<size_t> outerReferences;
+        std::function<std::unique_ptr<PreparedQueryCursor>(const RowContext&)> open;
+        // Bound occurrence in the child and its input position in MERGE.
+        // Position zero is the target, followed by the physical source leaves.
+        std::vector<std::pair<size_t,size_t>> inputs;
         mutable std::vector<ExprValue> cached;
         mutable std::unique_ptr<PreparedQueryCursor> cursor;
     };
@@ -6518,6 +6524,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     std::set<std::string> insertColumns;
     std::vector<DatumMetadataContextPtr> assignmentMetadata;
     std::vector<QueryRelationMetadata> assignmentRanges;
+    std::map<size_t,size_t> assignmentSources;
     bool needsArrayDomainAssignments = false;
     bool needsDelete = false;
     for (const auto& clause : stmt.whenClauses) {
@@ -6601,6 +6608,11 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 update.assignments.push_back({column, expression.get(), false, {}});
             }
             if (!clause.updateSubqueries.empty() && assignmentRanges.empty()) {
+                if (querySources) {
+                    assignmentSources.emplace(querySources->sourceOrdinal(nullptr),0);
+                    for (size_t i = 0; i < sources.size(); ++i)
+                        assignmentSources.emplace(querySources->sourceOrdinal(sources[i].occurrence),i+1);
+                }
                 assignmentMetadata.push_back(g_engine.prepareDatumMetadataContext(s.currentDB, targetTable));
                 assignmentRanges.push_back(mergeAssignmentRange(targetSchema, targetQualifier,
                                                                  *assignmentMetadata.front()));
@@ -6625,12 +6637,29 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                     targets.push_back(assignmentRanges.front().columns.at(column - targetSchema.cols.data()));
                     needsArrayDomainAssignments |= column->isArray && !column->domainName.empty();
                 }
-                const auto outer = kind == BranchKind::NotMatchedBySource
-                    ? std::vector<QueryRelationMetadata>{assignmentRanges.front()} : assignmentRanges;
-                auto prepared = g_engine.prepareBoundAssignmentQuery(s.currentDB, group.sql, outer, targets);
-                auto query = std::make_shared<PreparedQuery>(std::move(prepared.query));
-                checkPreparedDmlSources(*query, s);
-                update.queries.push_back({std::move(query), std::move(prepared.outerReferences), {}, {}});
+                auto& assignment = update.queries.emplace_back();
+                auto scoped = querySources ? querySources->assignment(group) : std::nullopt;
+                if (scoped) {
+                    assignment.open = std::move(scoped->open);
+                    for (const auto source : scoped->outerSources) {
+                        const auto found = assignmentSources.find(source);
+                        if (found == assignmentSources.end())
+                            throw DbError("0A000", "MERGE assignment requires a source occurrence that cannot be read");
+                        assignment.inputs.emplace_back(source,found->second);
+                    }
+                } else {
+                    const auto outer = kind == BranchKind::NotMatchedBySource
+                        ? std::vector<QueryRelationMetadata>{assignmentRanges.front()} : assignmentRanges;
+                    auto prepared = g_engine.prepareBoundAssignmentQuery(s.currentDB, group.sql, outer, targets);
+                    auto query = std::make_shared<PreparedQuery>(std::move(prepared.query));
+                    checkPreparedDmlSources(*query, s);
+                    assignment.open = [query = std::move(query), &s](const RowContext& row) {
+                        const auto& envelope = static_cast<const WithStmt&>(*query->ast);
+                        auto plan = QueryPlanner::buildPreparedQueryPlan(&g_engine, s.currentDB, query, envelope.statement.get(), row);
+                        return QueryPlanner::makePreparedCursor(std::move(plan), query->output);
+                    };
+                    for (const auto source : prepared.outerReferences) assignment.inputs.emplace_back(source,source);
+                }
             }
             // PostgreSQL evaluates assignments in physical column order,
             // including expressions from a ROW constructor.
@@ -6995,22 +7024,22 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     const auto assignmentInputs = [&](const UpdateQuery& group, size_t targetIndex,
                                       const StructuredSourceTuple& rows) {
         RowContext inputs;
-        const auto addPhysical = [&](size_t ordinal, const TableSchema& schema, const auto& values) {
+        const auto addPhysical = [&](size_t ordinal, size_t input, const TableSchema& schema, const auto& values) {
             SqlRow cells;
             for (const auto& [name, value] : values)
                 cells.emplace(name, isStructuredNull(value) ? SqlCell{} : SqlCell{value});
-            addReturningRowToContext(inputs, cells, schema, ordinal, assignmentMetadata.at(ordinal).get());
+            addReturningRowToContext(inputs, cells, schema, ordinal, assignmentMetadata.at(input).get());
         };
-        for (const size_t ordinal : group.outerReferences) {
-            if (ordinal == 0) {
-                addPhysical(0, targetSchema, targetRows[targetIndex]);
-            } else if (const auto& source = sources.at(ordinal - 1); source.queryDescriptor) {
-                const auto* values = std::get<const std::vector<ExprValue>*>(rows.at(ordinal - 1));
+        for (const auto& [ordinal,input] : group.inputs) {
+            if (input == 0) {
+                addPhysical(ordinal, input, targetSchema, targetRows[targetIndex]);
+            } else if (const auto& source = sources.at(input - 1); source.queryDescriptor) {
+                const auto* values = std::get<const std::vector<ExprValue>*>(rows.at(input - 1));
                 for (size_t i = 0; i < values->size(); ++i)
                     inputs.setBoundColumn(ordinal, i, values->at(i));
             } else {
-                addPhysical(ordinal, source.schema,
-                    *std::get<const std::map<std::string, std::string>*>(rows.at(ordinal - 1)));
+                addPhysical(ordinal, input, source.schema,
+                    *std::get<const std::map<std::string, std::string>*>(rows.at(input - 1)));
             }
         }
         return inputs;
@@ -7027,9 +7056,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             ExprValue value;
             if (assignment.subquery) {
                 const auto& group = action.queries[*assignment.subquery];
-                auto& values = group.outerReferences.empty() ? group.cached : queryRows[*assignment.subquery];
+                auto& values = group.inputs.empty() ? group.cached : queryRows[*assignment.subquery];
                 if (values.empty())
-                    values = readMergeAssignmentQuery(group.query, s.currentDB,
+                    values = readMergeAssignmentQuery(group.open,
                         assignmentInputs(group, targetIndex, rows), group.cursor);
                 value = convertMergeAssignmentValue(values.at(assignment.resultColumn), column, evaluator);
             } else if (!assignment.useDefault) {
@@ -9683,7 +9712,7 @@ private:
 } // namespace
 
 DmlResult executeMergeWithSources(const MergeStmt& statement, Session& session,
-                                 const MergeQuerySourceResolver& sources) {
+                                 const MergeQueryInputs& sources) {
     DmlResult result;
     bool fallback = false;
     if (executeMerge(statement, session, fallback, &sources, &result))

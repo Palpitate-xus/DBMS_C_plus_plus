@@ -8,6 +8,70 @@ from compat import pg_diff_runner as runner
 from session_setting_functions_protocol_e2e_test import Wire
 
 
+def exercise_assignments(wire):
+    q = wire.command
+    q("CREATE TABLE assignment_stock(id int PRIMARY KEY, qty int, note text)", "CREATE TABLE")
+    q("INSERT INTO assignment_stock VALUES (1,10,'old'),(2,20,'old'),(3,30,'old')", "INSERT 0 3")
+    q("CREATE TABLE assignment_events(id int PRIMARY KEY, qty int)", "CREATE TABLE")
+    q("CREATE SEQUENCE assignment_counter START WITH 100", "CREATE SEQUENCE")
+    q("""WITH input(k,delta) AS (VALUES(1,1),(2,2),(3,3)),
+               labels(k,tag) AS (VALUES (1,'NULL'),(2,NULL::text))
+        MERGE INTO assignment_stock t USING input s ON t.id=s.k
+        WHEN MATCHED THEN UPDATE SET (qty,note)=(
+            SELECT t.qty+s.delta,l.tag FROM labels l WHERE l.k=t.id)""", "MERGE 3")
+    wire.query("SELECT id,qty,note FROM assignment_stock ORDER BY id", tag="SELECT 3",
+               rows=[("1", "11", "NULL"), ("2", "22", None), ("3", None, None)])
+
+    q("""WITH base(v) AS (VALUES(1)), input(id) AS (VALUES (1),(2))
+        MERGE INTO assignment_stock t USING input s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=(SELECT v+nextval('assignment_counter') FROM base)""", "MERGE 2")
+    wire.query("SELECT qty FROM assignment_stock WHERE id IN(1,2) ORDER BY qty", tag="SELECT 2",
+               rows=[("101",), ("101",)])
+    wire.query("SELECT nextval('assignment_counter')", rows=[("101",)])
+    q("""WITH base(v) AS (VALUES(1)), input(id) AS (VALUES (1),(2))
+        MERGE INTO assignment_stock t USING input s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=(SELECT nextval('assignment_counter') FROM base WHERE v<=t.id)
+        WHEN NOT MATCHED BY SOURCE THEN UPDATE SET qty=(SELECT v+t.id FROM base)""", "MERGE 3")
+    wire.query("SELECT qty FROM assignment_stock ORDER BY qty", tag="SELECT 3",
+               rows=[("4",), ("102",), ("103",)])
+    wire.query("SELECT nextval('assignment_counter')", rows=[("104",)])
+
+    q("""WITH lookup(v) AS (VALUES (900)), input(id) AS (VALUES (1))
+        MERGE INTO assignment_stock t USING input s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=(WITH lookup(v) AS (VALUES (15)) SELECT v FROM lookup)""", "MERGE 1")
+    q("""CREATE FUNCTION save_assignment_stock(key_wanted int,new_quantity int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE saved int;
+        BEGIN
+          WITH price(v) AS (SELECT new_quantity), input(id) AS (SELECT key_wanted)
+          MERGE INTO assignment_stock t USING input s ON t.id=s.id
+          WHEN MATCHED THEN UPDATE SET qty=(SELECT (SELECT v FROM price WHERE s.id=t.id))
+          RETURNING t.qty INTO saved;
+          RETURN saved;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT save_assignment_stock(2,26) AS v", rows=[("26",)], fields=[("v", 23)])
+    q("""WITH price(v) AS (INSERT INTO assignment_events VALUES (4,15) RETURNING qty),
+        input(id) AS (VALUES (1))
+        MERGE INTO assignment_stock t USING input s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=(SELECT v FROM price)""", "MERGE 1")
+    wire.query("SELECT id,qty FROM assignment_events", rows=[("4", "15")])
+
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT assignment_start", "SAVEPOINT", b"T")
+    wire.query("""WITH values_written AS (INSERT INTO assignment_events VALUES (1,7),(2,8) RETURNING qty),
+                       input(id) AS (VALUES (1))
+        MERGE INTO assignment_stock t USING input s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=(SELECT qty FROM values_written)""", ready=b"E", state="21000", tag=None)
+    q("ROLLBACK TO SAVEPOINT assignment_start", "ROLLBACK", b"T")
+    wire.query("SELECT id,qty FROM assignment_events", rows=[("4", "15")], ready=b"T")
+    wire.query("SELECT qty FROM assignment_stock WHERE id=1", rows=[("15",)], ready=b"T")
+    q("COMMIT", "COMMIT")
+
+    wire.query("""WITH input AS (SELECT nextval('assignment_counter')::int AS id), price(v) AS (VALUES (1))
+        MERGE INTO assignment_stock t USING input s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET (qty,note)=(SELECT v FROM price)""", state="42601", tag=None)
+    wire.query("SELECT nextval('assignment_counter')", rows=[("105",)])
+
+
 def exercise(wire):
     q = wire.command
     q("CREATE TABLE stock(id int PRIMARY KEY, qty int CHECK (qty>=0))", "CREATE TABLE")
@@ -82,11 +146,17 @@ def exercise(wire):
         ready=b"E", state="25006", tag=None)
     q("ROLLBACK", "ROLLBACK")
 
+    exercise_assignments(wire)
     q("BEGIN", "BEGIN", b"T")
     q("""WITH input AS (INSERT INTO intake VALUES (6,20) RETURNING id,qty)
         MERGE INTO stock t USING input s ON t.id=s.id WHEN NOT MATCHED THEN INSERT VALUES(s.id,s.qty)""",
         "MERGE 1", b"T")
     wire.query("SELECT qty FROM stock WHERE id=6", ready=b"T", rows=[("20",)])
+    q("""WITH price(v) AS (INSERT INTO assignment_events VALUES (3,100) RETURNING qty),
+        input(id) AS (VALUES (1))
+        MERGE INTO assignment_stock t USING input s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=(SELECT v FROM price)""", "MERGE 1", b"T")
+    wire.query("SELECT qty FROM assignment_stock WHERE id=1", ready=b"T", rows=[("100",)])
 
 
 def main():
@@ -114,6 +184,9 @@ def main():
         wire.query("SELECT id,qty FROM stock ORDER BY id", tag="SELECT 3",
                    rows=[("1", "13"), ("4", "12"), ("30", "9")])
         wire.query("SELECT id,qty FROM intake ORDER BY id", rows=[("4", "12")])
+        wire.query("SELECT id,qty FROM assignment_events", rows=[("4", "15")])
+        wire.query("SELECT id,qty FROM assignment_stock ORDER BY id", tag="SELECT 3",
+                   rows=[("1", "15"), ("2", "26"), ("3", "4")])
         wire.query("SELECT save_cte_stock(15,7) AS v", rows=[("7",)], fields=[("v", 23)])
         if wire.extended:
             parameterized = """WITH src AS (SELECT $1::int AS id, $2::int AS qty)

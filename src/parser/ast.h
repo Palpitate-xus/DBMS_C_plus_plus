@@ -1086,6 +1086,7 @@ struct MergeStmt : public Stmt {
             std::vector<std::string> columns;
             std::string sql;
             std::unique_ptr<Stmt> query;
+            std::vector<size_t> outerSources;
             bool readsOuterCte = false;
         };
         std::vector<UpdateSubquery> updateSubqueries;
