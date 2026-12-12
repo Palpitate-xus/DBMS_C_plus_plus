@@ -5461,7 +5461,13 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if (describePreparedReturningDeclaration(sql, session, statement, columns, parameterOids)) return true;
     if (describeMaintenanceProgress(syntax, columns)) return true;
     if (describePreparedWindowHostResult(syntax,session,columns,parameterOids)) return true;
-    if (hasDirectTableColumnAliases(rootSelect))
+    // Array constructors can draw their element type and modifier from
+    // either side of a join, including an empty or null-extended side.
+    const bool joinedArray = rootSelect && rootSelect->fromClause &&
+        rootSelect->fromClause->type == FromItem::Type::Join &&
+        std::any_of(rootSelect->selectList.begin(), rootSelect->selectList.end(),
+            [](const auto& item) { return dynamic_cast<const ArrayExpr*>(item.expr.get()) != nullptr; });
+    if (joinedArray || hasDirectTableColumnAliases(rootSelect))
         return describeBoundSourceProjection(syntax, session, columns, parameterOids, false);
     if(describePreparedMultirowExpression(syntax,session,columns,parameterOids))return true;
     if(describePreparedPgStatsCatalog(syntax,session,columns,parameterOids))return true;

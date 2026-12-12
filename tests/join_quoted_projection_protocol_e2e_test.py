@@ -4,6 +4,8 @@
 import importlib.util
 from pathlib import Path
 
+from session_setting_functions_protocol_e2e_test import Wire
+
 
 def main():
     root = Path(__file__).resolve().parent.parent
@@ -26,6 +28,11 @@ def main():
                 "INSERT INTO quoted_join_b VALUES(1, 'NULL'), (3, 'right only');"):
             assert query(sql)[1] is None, sql
         join = ' FROM quoted_join_a l LEFT JOIN quoted_join_b r ON l.id=r.id'
+        wire = Wire(client, server["sock"])
+        sql = 'SELECT ARRAY[l.id,r.id] AS ids' + join + ' WHERE false'
+        frames = wire.exchange(wire.parse(sql) + wire.packet(b"D", b"S\0") + wire.packet(b"S"))
+        assert [k for k, _ in frames] == [b"1", b"t", b"T", b"Z"], frames
+        assert client.row_description_fields(frames) == [(b"ids", 0, 0, 1007, -1, -1, 0)], frames
         for element, state in (('id', '42702'), ('l.missing', '42703'), ('z.id', '42P01')):
             sql = 'SELECT ARRAY[l.id,' + element + ']' + join
             assert query(sql)[1] == state, sql
