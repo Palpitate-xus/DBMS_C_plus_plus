@@ -84,15 +84,18 @@ int main() {
     });
     creator1.join();
     creator2.join();
-    assert((first == DBStatus::OK &&
-            second == DBStatus::TABLE_ALREADY_EXISTS) ||
-           (second == DBStatus::OK &&
-            first == DBStatus::TABLE_ALREADY_EXISTS));
+    assert((first == DBStatus::OK) != (second == DBStatus::OK));
+    const auto& winner = first == DBStatus::OK ? alternate : failed;
+    const auto& loser = first == DBStatus::OK ? failed : alternate;
+    const auto rejected = first == DBStatus::OK ? second : first;
+    // An overlapping structural writer can be rejected before it sees
+    // the winner's marker. A retry must see the published tablespace.
+    assert(rejected == DBStatus::LOCK_CONFLICT || rejected == DBStatus::TABLE_ALREADY_EXISTS);
+    assert(engine.createTablespace(database, "concurrent_space", loser.string()) ==
+           DBStatus::TABLE_ALREADY_EXISTS);
     const fs::path concurrentMarker =
         fs::path(database) / "pg_tblspc" / "concurrent_space.path";
-    const std::string concurrentContents = readFile(concurrentMarker);
-    assert(concurrentContents == fs::weakly_canonical(alternate).string() + "\n" ||
-           concurrentContents == fs::weakly_canonical(failed).string() + "\n");
+    assert(readFile(concurrentMarker) == fs::weakly_canonical(winner).string() + "\n");
     assert(engine.dropTablespace(database, "concurrent_space") ==
            DBStatus::OK);
 

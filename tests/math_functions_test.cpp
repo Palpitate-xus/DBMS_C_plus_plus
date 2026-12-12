@@ -103,9 +103,12 @@ static void test_pow_log() {
     assert(!largePower.isNull &&
            std::fabs(std::log10(std::stold(largePower.value)) - 100.5L) <
                1e-12L);
-    assert(callFn(eval, "power",
-                  {I(2), I(std::numeric_limits<int64_t>::min())})
-               .value == "0");
+    try {
+        (void)callFn(eval, "power", {I(2), I(std::numeric_limits<int64_t>::min())});
+        assert(false && "float8 underflow must be reported");
+    } catch (const dbms::DbError& error) {
+        assert(error.sqlState() == "22003");
+    }
     const dbms::ExprValue largePowerBase(
         "numeric", "12345678901234567890", false);
     assert(callFn(eval, "pow", {largePowerBase, I(2)}).value ==
@@ -147,7 +150,7 @@ static void test_pow_log() {
         }
     }
     assert(approx(callFn(eval, "log", {D(100)}), 2.0));            // base-10
-    assert(approx(callFn(eval, "log", {D(2), D(8)}), 3.0));        // base-2 of 8
+    assert(approx(callFn(eval, "log", {N("2"), N("8")}), 3.0));        // base-2 of 8
     assert(approx(callFn(eval, "log10", {D(1000)}), 3.0));
     assert(approx(callFn(eval, "ln", {D(1)}), 0.0));
     assert(callFn(eval, "exp", {N("NaN")}).value == "NaN");
@@ -177,8 +180,19 @@ static void test_pow_log() {
     };
     expectInvalidLog("ln", {D(0)});
     expectInvalidLog("log10", {D(-1)});
-    expectInvalidLog("log", {D(1), D(10)});
-    expectInvalidLog("log", {D(2), D(0)});
+    expectInvalidLog("log", {N("2"), N("0")});
+    try {
+        (void)callFn(eval, "log", {N("1"), N("10")});
+        assert(false && "logarithm with base one must fail");
+    } catch (const std::runtime_error& error) {
+        assert(std::string(error.what()).find("SQLSTATE 22012") != std::string::npos);
+    }
+    try {
+        (void)callFn(eval, "log", {D(2), D(8)});
+        assert(false && "no two-argument float8 logarithm");
+    } catch (const dbms::DbError& error) {
+        assert(error.sqlState() == "42883");
+    }
     std::cout << "[MATHFN] pow/log OK" << std::endl;
 }
 

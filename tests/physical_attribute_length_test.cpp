@@ -173,7 +173,10 @@ int main() {
     old.loadAll();
     for(const auto& item:legacy) {
         const auto attribute=old.getAttribute(relationOid,item.name);
-        check(attribute && attribute->attlen==item.logical,"warm reload "+std::string(item.name));
+        const auto* stored=old.findAttribute(relationOid,item.name);
+        check(stored && stored->attisdropped==item.dropped && stored->attlen==item.logical &&
+              (item.dropped ? !attribute : attribute && attribute->attlen==item.logical),
+              "warm reload "+std::string(item.name));
     }
     check(bytes(attributeFile)==originalBytes,"owned load is not an implicit publication");
     auto changed=old.findAttributes(relationOid);

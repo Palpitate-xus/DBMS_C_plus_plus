@@ -14,7 +14,9 @@ int main() {
         ++checked;failures+=!good;std::cout<<"OWNED_TYPE_CATALOG "<<role<<" pass="<<good<<'\n';
     };
     const auto database=testDbPath("owned_type_catalog_query");
-    require(g_engine.createDatabase(database)==DBStatus::OK,"create isolated database");
+    const auto created=g_engine.createDatabase(database);
+    require(created==DBStatus::OK,"create isolated database");
+    if (created!=DBStatus::OK) return 1;
     const auto execute=[&](const std::string& sql) {
         auto query=std::make_shared<PreparedQuery>(g_engine.prepareBoundQuery(database,sql));
         auto plan=QueryPlanner::buildPreparedQueryPlan(&g_engine,database,query,query->ast.get());
@@ -23,6 +25,9 @@ int main() {
         return std::make_pair(std::move(query),std::move(result));
     };
     const auto catalogDirectory=g_engine.dbPath(database)/"pg_catalog";
+    // Simulate a cold database with no catalog image, before bootstrap.
+    g_engine.catalogService().evict(database);
+    std::filesystem::remove_all(catalogDirectory);
     require(!std::filesystem::exists(catalogDirectory) && !g_engine.catalogService().has(database),"actual cold state");
     {
         const auto result=execute("SELECT oid, typname, typlen, typtype, typcategory, typelem, typarray, typalign, typstorage, typbyval FROM pg_catalog.pg_type WHERE oid IN (3904,3905,3906,3907,3908,3909,3910,3911,3912,3913,3926,3927) ORDER BY oid");

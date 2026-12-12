@@ -121,7 +121,15 @@ int main(){
             "SELECT 1 FETCH FIRST (1+1) ROWS ONLY","(SELECT 1) FETCH FIRST ($1) ROWS ONLY"})
         for(bool binding:{false,true}){
             const auto parsed=parse(sql,binding);
-            check(!parsed.isValid() && !parsed.error.empty(),sql+":standalone SELECT unsupported policy retained");
+            if (sql.find("$1") != std::string::npos) {
+                const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
+                const bool offset = sql.find("OFFSET") != std::string::npos;
+                check(parsed.isValid() && select &&
+                      shape(offset ? select->offsetExpr.get() : select->limitExpr.get())=="P:1:input",
+                      sql+":standalone SELECT retains parameter");
+            } else {
+                check(!parsed.isValid() && !parsed.error.empty(),sql+":standalone arithmetic unsupported");
+            }
             check(!CountErrorRole<ParseResult>::get(parsed),sql+":does not publish a new set/VALUES diagnostic owner");
         }
     const std::vector<std::string> nested{

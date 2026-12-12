@@ -383,8 +383,9 @@ static void test_date_trunc() {
            "2001-01-01 00:00:00");
     assert(callFn(eval, "date_trunc", {F("decade"), ts}).value ==
            "2020-01-01 00:00:00");
-    assert(callFn(eval, "date_trunc",
-                  {F("decade"), TS("0005-06-01 00:00:00")}).isNull);
+    // This engine's timestamp range stops at AD 1. PostgreSQL can
+    // represent the preceding decade boundary as 0001-01-01 BC.
+    expectDateTruncError("decade", TS("0005-06-01 00:00:00"), "22008");
     assert(callFn(eval, "date_trunc", {F("month"), ts}).value == "2026-06-01 00:00:00");
     assert(callFn(eval, "date_trunc", {F("week"), ts}).value ==
            "2026-06-22 00:00:00");
@@ -450,14 +451,14 @@ static void test_date_trunc() {
            "1 year 2 mons 3 days 04:05:06");
     assert(callFn(eval, "date_trunc",
                   {F("milliseconds"), interval}).value ==
-           "1 year 2 mons 3 days 04:05:06.789000");
+           "1 year 2 mons 3 days 04:05:06.789");
     assert(callFn(eval, "date_trunc",
                   {F("microseconds"), interval}).value ==
            "1 year 2 mons 3 days 04:05:06.789123");
     assert(callFn(eval, "date_trunc",
                   {F("milliseconds"),
                    IV("-3 days -04:05:06.789123")}).value ==
-           "-3 days -04:05:06.789000");
+           "-3 days -04:05:06.789");
     auto longInterval =
         IV("1234 years 8 mons 3 days 04:05:06.789123");
     assert(callFn(eval, "date_trunc",

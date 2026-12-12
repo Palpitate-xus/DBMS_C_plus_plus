@@ -29,10 +29,11 @@ static void assertIndexes(StorageEngine& engine, const std::string& db) {
     assert(std::set<int64_t>(compositeValues.begin(), compositeValues.end()) == expectedRids);
     for (auto id : {"99", "100"}) {
         int64_t rid = -1;
-        // Explicit PK ordinals use a terminated composite key even for one
-        // column; the raw SQL spelling is not the physical tree key.
-        assert(!primary->search(id, rid));
-        assert(primary->search(table.buildPKValue({{"id", id}}), rid));
+        // Use the persisted schema's key encoding. A single-column
+        // primary key can be reloaded without explicit composite ordinals.
+        const auto key = table.buildPKValue({{"id", id}});
+        assert(primary->search(key, rid) && expectedRids.count(rid));
+        assert(!primary->search(key + '\x01', rid));
         assert(engine.query(db, "items", {std::string("=id ") + id}, {"id"}).size() == 1);
     }
 }

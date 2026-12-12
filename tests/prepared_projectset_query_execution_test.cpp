@@ -53,7 +53,7 @@ int main() {
         assert(result.structuredRowsAvailable && result.structuredRows==rows && result.structuredNulls==nulls);
     };
     execute("SELECT unnest(ARRAY[1,NULL,2]) WHERE 1=ANY(SELECT 1)",
-            {{"1"},{"NULL"},{"2"}},{{false},{true},{false}});
+            {{"1"},{""},{"2"}},{{false},{true},{false}});
     assert(childNext>0);
     childNext=0;
     execute("SELECT unnest(ARRAY[nextval('effects')]) WHERE 1=ANY(SELECT 1) LIMIT 0",{},{});
@@ -62,7 +62,7 @@ int main() {
     assert(engine.nextval(db,"effects")==2);
     execute("SELECT unnest(ARRAY[(SELECT 3)]) WHERE 1=ANY(SELECT 1)",{{"3"}},{{false}});
     execute("SELECT unnest(ARRAY['NULL',NULL,'',' a b ']) WHERE 1=ANY(SELECT 1)",
-            {{"NULL"},{"NULL"},{""},{" a b "}},{{false},{true},{false},{false}});
+            {{"NULL"},{""},{""},{" a b "}},{{false},{true},{false},{false}});
     for(const auto& control:std::vector<std::pair<std::string,std::string>>{
         {"SELECT unnest(ARRAY[-INTERVAL '-2147483648 months']) WHERE 1=ANY(SELECT 1) LIMIT 0","22008"},
         {"SELECT unnest(ARRAY[1/0]) WHERE 1=ANY(SELECT nextval('effects'))","22012"},

@@ -6,6 +6,7 @@
 #include "catalog_generation_test_view.h"
 #include "permissions.h"
 
+#include <algorithm>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -76,7 +77,9 @@ int main() {
         catch(const DbError& error){conflictState=error.sqlState();}
         assert(conflictState=="58030");
         const auto disk = CatalogManager::readMetadataSnapshot((g_engine.dbPath(database) / "pg_catalog").string());
-        assert(disk.relations.size() == 1 && disk.relations[0].relowner == newOwner);
+        const auto owned = std::find_if(disk.relations.begin(), disk.relations.end(),
+            [&](const auto& relation) { return relation.oid == relationOid; });
+        assert(owned != disk.relations.end() && owned->relname == "rows" && owned->relowner == newOwner);
         CatalogManager verifier((g_engine.dbPath(database) / "pg_catalog").string());
         assert(verifier.getDescription(relationOid, 1259, 0) == "new peer metadata");
         conflictModel->loadAll();
