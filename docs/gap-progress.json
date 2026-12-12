@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Probe visible integer primary-key targets for procedural MERGE",
+      "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/merge_protocol_e2e_test.py", "tests/merge_repeated_target_protocol_e2e_test.py"],
+      "verification": [
+        "A qualifying integer primary-key hit must resolve to a visible heap tuple with the exact key. The original heap cursor remains available for misses, invisible RIDs and predicates requiring all targets.",
+        "Wire checks cover signed bigint endpoints, exact index reads, old-version reads during REPEATABLE READ, key replacement, repeat-target errors, and the invisibility of this statement's insertions. The local fixture checks rollback and interrupted transaction recovery.",
+        "With 8192 targets and two matching keys, simple-protocol request medians fell from 309.390 to 127.167 ms and extended-protocol medians from 329.613 to 143.648 ms at O0. The new plan reads two target tuples by index. The miss control scans all 8192 target tuples and has overlapping ranges with the original build.",
+        "A read-only target probe is deliberately insufficient for proving an absent row against an old snapshot. General joins and per-key lookup using other index types remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Read joined MERGE table sources on demand",
       "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
       "status": "partial",

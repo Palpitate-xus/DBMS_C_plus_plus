@@ -4,6 +4,41 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-target-demand-cost-20261212"></a>
+
+## 2026-12-12 · 合并按主键查找目标的耗时
+
+对照旧版 `ff016d16` 与本次版本，均用 GCC 13.3、C++17 和 `-O0`。目标表有 8 或 8,192 行，每行另有两个文本列。函数接收单条结果，两个存在的目标编号均会更新并在第二条结果后报 `P0003`。以下 SQL 重跑 8,192 行、两个编号均存在的场景。将来源改成 `VALUES (2::bigint),(8217),(8191)` 可测一个缺失的编号。将目标行数改为 8 并使用编号 2 和 7 可测小表。
+
+```sql
+CREATE TABLE demand_target(id bigint PRIMARY KEY, qty int, label text, padding text);
+INSERT INTO demand_target
+  SELECT i,0,repeat('a',128),repeat('b',512) FROM generate_series(1,8192) AS g(i);
+CREATE FUNCTION demand_target_by_key() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE v bigint;
+BEGIN
+  MERGE INTO demand_target t USING (VALUES (2::bigint),(8191)) s(id)
+  ON t.id=s.id WHEN MATCHED THEN UPDATE SET qty=t.qty+1
+  RETURNING t.id INTO v;
+  RETURN v;
+END $$;
+SELECT demand_target_by_key();
+```
+
+每组预热三次，交替测两版各 15 次。普通协议固定在逻辑 CPU 43，扩展协议固定在 CPU 41。计时从发送请求到收到就绪消息。每次核对 `P0003`，每组核对目标记录数量与数量字段均恢复。目标读取量通过 `pg_stat_tables` 的 `seq_tup_read` 和 `idx_tup_fetch` 增量核对。
+
+| 场景 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 8 行，两个编号均存在 | 119.290（105.544–237.150） | 129.281（118.890–201.812） | 146.658（115.405–245.394） | 156.177（130.829–259.035） |
+| 8,192 行，两个编号均存在 | 309.390（259.419–495.223） | 127.167（97.962–143.631） | 329.613（278.872–469.196） | 143.648（106.924–193.119） |
+| 8,192 行，一个编号缺失 | 307.007（254.873–913.002） | 327.534（249.570–400.616） | 307.564（241.181–420.218） | 339.402（280.748–854.655） |
+
+表中为中位数和实测范围。旧版路径会读完整个目标表，但该路径未将目标读取量计入统计。两个编号均存在时，新版每次经索引取两行，顺序读取计数为零。缺失编号用例中，新版每次经索引取得首行，再扫描语句读视图下的 8,192 行。小表和缺失编号的对照耗时范围重叠，本次中位数高于旧版。
+
+PostgreSQL 18.6 的普通协议对照固定在 CPU 42，先对目标执行 `ANALYZE`，关闭 `enable_hashjoin` 与 `enable_mergejoin`。8 行对照用顺序扫描，中位数为 0.354 毫秒。8,192 行对照使用目标主键索引，全部命中和有一个缺失编号时的中位数分别是 0.376 和 0.371 毫秒。
+
+[正确性和恢复测试](test-report.md#merge-target-demand-20261212)
+
 <a id="merge-join-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 合并按需连接多张来源表的耗时

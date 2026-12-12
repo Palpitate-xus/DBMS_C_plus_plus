@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-target-demand-20261212"></a>
+
+## 2026-12-12 · 合并按需查找整数主键目标
+
+使用 `bigint` 的最小值和最大值作为来源编号，两次命中目标后返回 `P0003`。本库统计显示从索引读取两条目标记录，顺序读取计数为零。首个动作把主键 5 改为 1,000 时，后一条编号 1,000 仍依据语句开始时的记录判断。该场景先从索引取一条原记录，再从原读视图读取四条目标记录。
+
+同一语句内改写主键后重复命中原记录仍报 `21000`。重复编号插入测试也核对后续匹配使用语句开始时的记录。`REPEATABLE READ` 用例中，另一连接提交更新后，当前语句仍能找到旧版本，并在尝试修改时报 `40001`。另核对空值参与 `ON` 条件、保存点回滚和异常重启后恢复原主键。
+
+本库与 PostgreSQL 18.6 的普通协议和扩展协议用例均通过。另以固定随机序列在两种协议各用 40 组输入对照旧版和新版，核对返回值、错误和目标数据。本库受测程序的 SHA-256 为 `8ef09f7acdf169c5a5255b36fba84978b15d4c34eb6a1cef3def57a04ce0cdd1`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议和恢复测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-target-demand-cost-20261212)
+
 <a id="merge-join-demand-20261212"></a>
 
 ## 2026-12-12 · 合并按需连接多张来源表

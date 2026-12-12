@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并按目标主键查找记录
+
+PostgreSQL 18.6 的索引扫描在语句快照下读取目标记录，受测计划为每个来源编号查找一次目标索引。DuckDB 2.0.1 的两行来源对照使用哈希连接，目标表扫描按连接产生的筛选条件使用索引。SQLite 3.51.1 的等值更新对照用整数主键直接定位记录。[PostgreSQL 索引扫描](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeIndexscan.c#L96-L141) · [DuckDB 索引](https://duckdb.org/docs/1.5/guides/performance/indexing#art-index-scans) · [SQLite 整数主键](https://www.sqlite.org/queryplanner.html#lookup_by_rowid)
+
+本库可直接使用在语句开始时可见的主键命中。若当前索引缺少该记录或指向更新后的版本，使用原有事务读视图扫描目标表。PostgreSQL 的受测计划在编号不存在的场景仍能通过索引确认缺失。[测试](test-report.md#merge-target-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-target-demand-cost-20261212)
+
 ## 2026-12-12 · 合并直接使用多张来源表时何时停止
 
 PostgreSQL 18.6 的嵌套循环先读取一条外表记录，再逐条取内表记录。本次耗时对照的计划会按目标编号查来源索引。DuckDB 2.0.1 的普通 `MERGE` 用连接查询作来源，返回四条更新结果。SQLite 3.51.1 的冲突转更新在客户端取结果前已计算四条连接结果。[PostgreSQL 嵌套循环](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeNestloop.c#L99-L149) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite 执行顺序](https://sqlite.org/lang_returning.html#processing_order)
 
-本库在函数需要单条合并结果时，可以逐条读取直接连接的普通来源表。随着第一张表推进，后续表已读取的记录可重复用于匹配。目标表仍按事务读视图准备候选记录。[测试](test-report.md#merge-join-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-join-demand-cost-20261212)
+本库在函数需要单条合并结果时，可以逐条读取直接连接的普通来源表。随着第一张表推进，后续表已读取的记录可重复用于匹配。后来，符合条件的目标主键也可以逐条查找。[测试](test-report.md#merge-join-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-join-demand-cost-20261212)
 
 ## 2026-12-12 · 合并直接读取来源表时何时停止
 

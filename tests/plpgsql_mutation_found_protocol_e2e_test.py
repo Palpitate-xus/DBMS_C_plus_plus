@@ -667,6 +667,87 @@ def verify_merge_returning_demand(wire, peer, reference):
     return query, committed
 
 
+def verify_merge_target_demand(wire, reference, peer):
+    q = wire.command
+    q("CREATE TABLE merge_target_demand(id bigint PRIMARY KEY, qty int, label text)", "CREATE TABLE")
+    q("INSERT INTO merge_target_demand VALUES ('-9223372036854775808'::bigint,10,'first'),"
+      "(5,50,'five'),(7,70,'seven'),(9223372036854775807,20,'last')", "INSERT 0 4")
+    query = "SELECT id,qty,label FROM merge_target_demand ORDER BY id"
+    committed = [("-9223372036854775808", "10", "first"), ("5", "50", "five"),
+                 ("7", "70", "seven"), ("9223372036854775807", "20", "last")]
+
+    def function(name, statement, result="bigint"):
+        q(f"""CREATE FUNCTION {name}() RETURNS {result} LANGUAGE plpgsql AS $$
+            DECLARE v {result}; BEGIN {statement} INTO v; RETURN v; END $$""", "CREATE FUNCTION")
+
+    function("demand_target_two", """MERGE INTO merge_target_demand t
+        USING (VALUES ('-9223372036854775808'::bigint),(9223372036854775807)) s(id) ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=qty+1 RETURNING t.id""")
+    function("demand_target_rekey", """MERGE INTO merge_target_demand t
+        USING (VALUES (5::bigint),(1000)) s(id) ON t.id=s.id
+        WHEN MATCHED AND s.id=5 THEN UPDATE SET id=1000
+        WHEN MATCHED THEN UPDATE SET qty=-1 RETURNING t.label""", "text")
+    function("demand_target_repeated", """MERGE INTO merge_target_demand t
+        USING (VALUES (5::bigint),(5)) s(id) ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET id=1000 RETURNING t.id""")
+    function("demand_target_insert", """MERGE INTO merge_target_demand t
+        USING (VALUES (1000::bigint,1),(1000,2)) s(id,ord) ON t.id=s.id
+        WHEN NOT MATCHED AND s.ord=1 THEN INSERT VALUES(s.id,100,'added')
+        WHEN MATCHED THEN UPDATE SET qty=-1 RETURNING t.id""")
+    function("demand_target_null", """MERGE INTO merge_target_demand t
+        USING (VALUES (NULL::bigint)) s(id)
+        ON t.id=s.id AND CASE WHEN t.id=7 THEN 1/(t.qty-t.qty)=0 ELSE true END
+        WHEN MATCHED THEN UPDATE SET qty=qty+1 RETURNING t.id""")
+    function("demand_target_stale", """MERGE INTO merge_target_demand t
+        USING (VALUES (7::bigint)) s(id) ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=qty+1 RETURNING t.id""")
+
+    def target_reads():
+        rows, state, message, fields, _ = runner.decode_wire_result(
+            wire.client.simple_query(wire.sock, "SELECT * FROM pg_stat_tables"))
+        assert state is None, (state, message)
+        row = next(row for row in rows if row[fields.index("relname")] == "merge_target_demand")
+        return tuple(int(row[fields.index(name)]) for name in ("seq_tup_read", "idx_tup_fetch"))
+
+    def counted(before, expected):
+        actual = tuple(end - start for start, end in zip(before, target_reads()))
+        assert actual == expected, (actual, expected)
+
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_target", "SAVEPOINT", b"T")
+    before = target_reads() if not reference else None
+    wire.query("SELECT demand_target_two()", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_target", "ROLLBACK", b"T")
+    if not reference:
+        counted(before, (0, 2))
+    before = target_reads() if not reference else None
+    wire.query("SELECT demand_target_rekey()", rows=[("five",)], ready=b"T")
+    if not reference:
+        counted(before, (4, 1))
+    wire.query("SELECT qty,label FROM merge_target_demand WHERE id=1000", rows=[("50", "five")], ready=b"T")
+    q("ROLLBACK TO SAVEPOINT before_target", "ROLLBACK", b"T")
+    wire.query("SELECT demand_target_repeated()", tag=None, state="21000", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_target", "ROLLBACK", b"T")
+    wire.query("SELECT demand_target_insert()", rows=[("1000",)], ready=b"T")
+    wire.query("SELECT qty,label FROM merge_target_demand WHERE id=1000", rows=[("100", "added")], ready=b"T")
+    q("ROLLBACK TO SAVEPOINT before_target", "ROLLBACK", b"T")
+    if not reference:
+        # The left side of AND is UNKNOWN. A residual error on the right
+        # still has to be evaluated under the executor's heap semantics.
+        wire.query("SELECT demand_target_null()", tag=None, state="22012", ready=b"E")
+        q("ROLLBACK TO SAVEPOINT before_target", "ROLLBACK", b"T")
+    wire.query(query, tag="SELECT 4", rows=committed, ready=b"T")
+    q("COMMIT", "COMMIT")
+
+    q("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query("SELECT qty FROM merge_target_demand WHERE id=7", rows=[("70",)], ready=b"T")
+    peer.command("UPDATE merge_target_demand SET qty=71 WHERE id=7", "UPDATE 1")
+    wire.query("SELECT demand_target_stale()", tag=None, state="40001", ready=b"E")
+    q("ROLLBACK", "ROLLBACK")
+    peer.command("UPDATE merge_target_demand SET qty=70 WHERE id=7", "UPDATE 1")
+    return query, committed
+
+
 def verify_merge_source_demand(wire, reference):
     q = wire.command
     q("CREATE TABLE merge_source_demand(id int PRIMARY KEY, qty bigint)", "CREATE TABLE")
@@ -1011,6 +1092,7 @@ def main():
             merge_demand_query, original_merges = verify_merge_returning_demand(wire, peer, reference)
             merge_table_query, merge_table_rows = verify_merge_table_demand(wire, reference, peer)
             merge_join_query, merge_join_rows = verify_merge_join_demand(wire, reference, peer)
+            merge_target_query, merge_target_rows = verify_merge_target_demand(wire, reference, peer)
         nested_query, nested_rows = verify_nested_trigger_read_demand(wire)
         merge_source_query, merge_source_rows = verify_merge_source_demand(wire, reference)
         query, rows, merged, merged_rows = verify(wire)
@@ -1027,6 +1109,8 @@ def main():
         wire.query("SELECT id FROM merge_table_dest WHERE payload='two changed'", rows=[("12",)], ready=b"T")
         wire.query("SELECT demand_merge_join(23,23)", rows=[("second:{30}",)], ready=b"T")
         wire.query("SELECT payload FROM merge_join_dest WHERE id=23", rows=[("second",)], ready=b"T")
+        wire.query("SELECT demand_target_rekey()", rows=[("five",)], ready=b"T")
+        wire.query("SELECT qty FROM merge_target_demand WHERE id=1000", rows=[("50",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -1046,6 +1130,7 @@ def main():
         wire.query("SELECT id FROM merge_source_demand WHERE qty=20", rows=[("2",)])
         wire.query(merge_table_query, rows=merge_table_rows, tag="SELECT 4")
         wire.query(merge_join_query, rows=merge_join_rows, tag="SELECT 4")
+        wire.query(merge_target_query, rows=merge_target_rows, tag="SELECT 4")
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")

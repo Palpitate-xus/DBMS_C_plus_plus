@@ -12240,6 +12240,49 @@ private:
 };
 } // namespace
 
+std::function<std::optional<HeapScanRow>(int64_t)> StorageEngine::beginMergePrimaryKeyProbe(
+        const std::string& dbname, const TableSchema& expectedSchema, size_t keyColumn) {
+    if (dataDirectory().empty() || signedIntegerPrimaryKeyColumn(expectedSchema) != keyColumn ||
+        expectedSchema.cols[keyColumn].isNull) return {};
+    const auto& name = expectedSchema.tablename;
+    const auto schema = getTableSchema(dbname, name);
+    if (!sameOrderedIndexReadLayout(schema, expectedSchema) || schema.rowLevelSecurity ||
+        !getInheritedChildren(dbname, name).empty()) return {};
+
+    ReadView autocommit, commandInternal;
+    const auto* snapshot = prepareRowScanView(dbname, name, nullptr, false, autocommit, commandInternal);
+    if (snapshot != &transactionContext().readView || !snapshot->commandIdVisibility) return {};
+
+    std::shared_ptr<BPTree> tree;
+    std::shared_ptr<PageAllocator> heap;
+    {
+        std::lock_guard<std::recursive_mutex> cache(cacheMutex_);
+        const auto* index = getPKIndex(dbname, name);
+        if (!index || !index->usesSignedIntegerKeys() || !getPageAllocator(dbname, name)) return {};
+        tree = pkIndexCache_.at(dbname + "/" + name);
+        heap = pageAllocators_.at(dbname + "/" + name);
+    }
+    // Single-column primary-key uniqueness makes a visible matching tuple
+    // conclusive, even after this command or another transaction has written.
+    // An absent, replaced or invisible index entry proves nothing about the
+    // statement snapshot and must go through the heap.
+    return [this, dbname, schema, keyColumn, view = *snapshot,
+            tree = std::move(tree), heap = std::move(heap)](int64_t key) -> std::optional<HeapScanRow> {
+        checkForQueryInterrupt();
+        int64_t rid = 0;
+        if (tree->searchChecked(std::to_string(key), rid) != BPTree::SearchResult::Found) return {};
+        uint32_t page = 0;
+        uint16_t slot = 0;
+        decodeRid(rid, page, slot);
+        if (!page || page >= heap->numPages() || encodeRid(page, slot) != rid) return {};
+        HeapScanRow row{rid, {}, std::vector<bool>(schema.len(), false)};
+        IntegerIndexHeapReader reader(lockManager_, *heap, dbname, schema, view, keyColumn);
+        if (!reader.read(page, slot, key, IntegerIndexHeapReader::Retain::None, row.data, row.nulls)) return {};
+        recordTableScan(dbname, schema.tablename, 1, true, false);
+        return row;
+    };
+}
+
 std::optional<OrderedPrimaryKeyReadPage> StorageEngine::tryReadOrderedIntegerPrimaryKey(
         const std::string& dbname, const std::string& tablename,
         const TableSchema& expectedSchema, size_t keyColumn, bool descending,

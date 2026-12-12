@@ -1911,6 +1911,11 @@ public:
         const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
         size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget);
 
+    // Positive hits only. The caller holds the table's read lock and uses
+    // the same command snapshot for the fallback heap scan.
+    std::function<std::optional<HeapScanRow>(int64_t)> beginMergePrimaryKeyProbe(
+        const std::string& dbname, const TableSchema& expectedSchema, size_t keyColumn);
+
     // Schema helpers (public for execution plan use)
     static std::string extractPKValue(const std::string& rowBuffer, const TableSchema& tbl);
     std::string extractPKValue(const std::string& rowBuffer, const TableSchema& tbl,
