@@ -3758,7 +3758,20 @@ void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Ses
     if(!select)return;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
-    if(hasExpandedValues(*select) || hasProtocolScalarSignatureCall(select,session.currentDB,&sql)) {
+    // Multi-row literal VALUES needs a single type for each column.
+    // Reject incompatible declarations and invalid UNKNOWN input before
+    // publishing a statement. Keep expressions and parameters with their
+    // existing owners and never evaluate a user expression during Parse.
+    const bool literalRows = select->command == SqlCommand::Values &&
+        select->valuesRows.size() > 1 && select->ctes.empty() && !select->fromClause &&
+        select->setOp == SetOp::None && select->orderBy.empty() && !select->hasRowCountClause &&
+        std::all_of(select->valuesRows.begin(), select->valuesRows.end(), [](const auto& row) {
+            return std::all_of(row.begin(), row.end(), [](const auto& value) {
+                const auto* literal = dynamic_cast<const LiteralExpr*>(value.get());
+                return literal && !literal->preparedSubquery && !literal->parenthesizedQuery();
+            });
+        });
+    if(literalRows || hasExpandedValues(*select) || hasProtocolScalarSignatureCall(select,session.currentDB,&sql)) {
         // This runs before ParseComplete and statement publication. Failure
         // cannot leave a named object behind or be hidden by Describe TEXT.
         (void)g_engine.prepareBoundQuery(session.currentDB,sql,protocolMetadataParameters(session,parameterOids));
