@@ -331,7 +331,7 @@ public:
         StorageEngine::IntegerPartitionFilter values;
     };
     void filterGroupedIntegers(uint64_t relationId, std::vector<GroupedIntegerRestriction> restrictions);
-    bool filtersGroupedIntegers() const { return groupedIntegerFiltersActive_; }
+    bool filtersGroupedIntegers() const { return tableLockHeld_ && groupedIntegerFiltersActive_; }
     std::string preparedPlanNodeName() const override;
     std::map<std::string, std::string> preparedPlanAttributes() const override;
     // RID of the row emitted by the last next() call (0 before first).
@@ -1464,6 +1464,8 @@ public:
     static bool groupingCoversPrimaryKey(const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal);
     static bool mayUseGroupedPrimaryKeyPage(const PreparedQuery& query, const SelectStmt& select,
                                             const TableSchema& schema);
+    static bool mayUseGroupedSecondaryKeys(StorageEngine&, const std::string&, const PreparedQuery&,
+                                           const SelectStmt&, const TableSchema&, size_t source);
     static bool usesStoredHeapAggregateSource(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal);
     static bool supportsPreparedSourceSelectPlan(const SelectStmt& select, bool selectBodyOnly = false);

@@ -17,6 +17,8 @@ GROUPED_RANGE = ("SELECT id,sum(qty) AS n FROM grouped_range WHERE id<=150 "
                  "AND sum(qty)>4")
 HEAP_GROUP_TEXT = ("SELECT id,sum(octet_length(details)) AS n FROM grouped_heap GROUP BY id "
                    "HAVING id BETWEEN -8 AND -7 ORDER BY id")
+SECONDARY_GROUP = ("SELECT batch,sum(qty) AS n FROM grouped_indexed GROUP BY batch "
+                   "HAVING batch IN (-11,-9,-11,NULL,9223372036854775807) AND sum(qty)>30 ORDER BY batch")
 
 
 def explain(wire, sql):
@@ -122,6 +124,9 @@ def check_group_page(wire, peer, *, reference):
     having_page = "SELECT id,label,count(*) AS n FROM grouped_page WHERE id<70 " \
                   "GROUP BY id,label,details HAVING 50<=id ORDER BY id OFFSET 3 LIMIT 5"
     wire.query(having_page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5")
+    list_page = "SELECT id,label,count(*) AS n FROM grouped_page WHERE id IN (53,55,55,57,NULL) " \
+                "GROUP BY id,label HAVING id>=52 ORDER BY id DESC LIMIT 2"
+    wire.query(list_page, rows=labels((57, 55)), fields=fields, tag="SELECT 2")
     count_only = "SELECT id,count(*) AS n FROM grouped_page GROUP BY id ORDER BY 1 DESC LIMIT 4"
     wire.query(count_only, rows=[(str(i), "1") for i in range(96, 92, -1)],
                fields=[("id", 23), ("n", 20)], tag="SELECT 4")
@@ -166,7 +171,7 @@ def check_group_page(wire, peer, *, reference):
                            fields=fields, tag=f"SELECT {len(wanted)}")
 
     if not reference:
-        for sql, fetched in ((page, 8), (having_page, 8), (count_only, 4)):
+        for sql, fetched in ((page, 8), (having_page, 8), (list_page, 2), (count_only, 4)):
             plan = explain(wire, sql)
             assert "usedPrimaryKeyPage=true" in plan and f"heapRowsFetched={fetched}," in plan, plan
         plan = explain(wire, filtered)
@@ -380,6 +385,94 @@ def check_heap_group_filter(wire, peer, *, reference):
     wire.query(sql, rows=[rows[0], rows[2]], fields=fields, tag="SELECT 2")
 
 
+def check_group_secondary_index(wire, peer, *, reference):
+    wire.command("CREATE TABLE grouped_indexed(batch bigint,qty integer,padding text,details text)", "CREATE TABLE")
+    wire.command("INSERT INTO grouped_indexed SELECT (i-1)/8-12,1+(i-1)%8,repeat(md5(i::text),32),"
+                 "repeat(md5((i+1)::text),625) FROM generate_series(1,256) g(i) ORDER BY i", "INSERT 0 256")
+    wire.command("INSERT INTO grouped_indexed VALUES (NULL,5,NULL,NULL),(NULL,6,NULL,NULL),"
+                 "(-9223372036854775808,7,NULL,NULL),(9223372036854775807,8,NULL,NULL)", "INSERT 0 4")
+    wire.command("CREATE INDEX grouped_indexed_batch ON grouped_indexed(batch)", "CREATE INDEX")
+    wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
+    fields = [("batch", 20), ("n", 20)]
+    rows = [("-11", "36"), ("-9", "36")]
+    wire.query(SECONDARY_GROUP, rows=rows, fields=fields, tag="SELECT 2")
+    narrow = "SELECT batch,sum(qty) AS n FROM grouped_indexed WHERE qty>=3 AND batch<-8 GROUP BY batch " \
+             "HAVING batch IN (-11,-9,9223372036854775807) AND sum(qty)>32 ORDER BY batch DESC LIMIT 1"
+    wire.query(narrow, rows=[("-9", "33")], fields=fields, tag="SELECT 1")
+    base = "SELECT batch,sum(qty) AS n FROM grouped_indexed "
+    short_range = base + "GROUP BY batch HAVING batch BETWEEN -11 AND -9 ORDER BY batch"
+    wire.query(short_range, rows=[rows[0], ("-10", "36"), rows[1]], fields=fields, tag="SELECT 3")
+    where_only = base + "WHERE batch IN (-11,-9) GROUP BY batch ORDER BY batch"
+    wire.query(where_only, rows=rows, fields=fields, tag="SELECT 2")
+    missing = base + "GROUP BY batch HAVING batch IN (900,901)"
+    wire.query(missing, rows=[], fields=fields, tag="SELECT 0")
+    nullable = base + "GROUP BY batch HAVING batch IS NULL OR batch=-11 ORDER BY batch"
+    wire.query(nullable, rows=[rows[0], (None, "11")], fields=fields, tag="SELECT 2")
+    ends = base + "GROUP BY batch HAVING batch IN (-9223372036854775808,9223372036854775807) ORDER BY batch"
+    wire.query(ends, rows=[("-9223372036854775808", "7"), ("9223372036854775807", "8")],
+               fields=fields, tag="SELECT 2")
+    subtotal = base + "GROUP BY GROUPING SETS ((batch,qty),(batch)) HAVING batch=-11 ORDER BY qty NULLS LAST"
+    wire.query(subtotal, rows=[("-11", str(i)) for i in range(1,9)] + [rows[0]], fields=fields, tag="SELECT 9")
+    grand_total = base + "GROUP BY GROUPING SETS ((batch),()) " \
+                  "HAVING batch=-11 OR grouping(batch)=1 ORDER BY batch"
+    wire.query(grand_total, rows=[rows[0], (None, "1178")], fields=fields, tag="SELECT 2")
+    wide = base + "GROUP BY batch HAVING batch BETWEEN -12 AND 19 ORDER BY batch LIMIT 2"
+    wire.query(wide, rows=[("-12", "36"), rows[0]], fields=fields, tag="SELECT 2")
+    if not reference:
+        for sql, fetched, keys in ((SECONDARY_GROUP, 17, 3), (narrow, 16, 2), (short_range, 24, 3),
+                                   (where_only, 16, 2), (missing, 0, 2), (subtotal, 8, 1), (ends, 2, 2)):
+            plan = explain(wire, sql)
+            assert "usedSecondaryKeys=true" in plan and f"heapRowsFetched={fetched}," in plan, plan
+            assert f"lookupKeys={keys}," in plan, plan
+        for sql in (nullable, grand_total, narrow.replace("qty>=3", "qty+1>3")):
+            assert "IntegerSecondaryIndexKeys" not in explain(wire, sql)
+        plan = explain(wire, wide)
+        assert "usedSecondaryKeys=false" in plan and "heapGroupRowsRejected=4" in plan, plan
+        text = "SELECT batch,sum(octet_length(details)) AS n FROM grouped_indexed GROUP BY batch HAVING batch=-11"
+        assert "usedSecondaryKeys=true" in explain(wire, text)
+        wire.command("SET work_mem='64kB'", "SET")
+        wire.query(text, rows=[("-11", "160000")], fields=fields, tag="SELECT 1")
+        plan = explain(wire, text)
+        assert "usedSecondaryKeys=false" in plan and "heapGroupRowsRejected=252" in plan, plan
+        wire.command("RESET work_mem", "RESET")
+        wire.command("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
+        wire.query(SECONDARY_GROUP, rows=rows, fields=fields, tag="SELECT 2", ready=b"T")
+        assert "usedSecondaryKeys=false" in explain(wire, SECONDARY_GROUP)
+        wire.command("ROLLBACK", "ROLLBACK")
+    if wire.extended:
+        sql = base + "GROUP BY batch HAVING batch IN ($1::integer,$2::integer) ORDER BY batch"
+        name = b"secondary_group_bind"
+        wire.check(sql, wire.exchange(wire.parse(sql, name, (23,23)) + wire.packet(b"S")), tag=None)
+        for args, expected in (((-11,-9), rows), ((-9,-9), rows[1:]), ((-11,None), rows[:1])):
+            values = tuple(None if value is None else struct.pack("!i", value) for value in args)
+            packets = wire.bind(name, values, input_formats=(1,)) + wire.describe_portal() + wire.execute()
+            wire.check(sql, wire.exchange(packets + wire.packet(b"S")), rows=expected, fields=fields,
+                       tag=f"SELECT {len(expected)}")
+
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("UPDATE grouped_indexed SET batch=40 WHERE batch=-9 AND qty=2", "UPDATE 1", b"T")
+    wire.query(SECONDARY_GROUP, rows=[rows[0], ("-9", "34")], fields=fields, tag="SELECT 2", ready=b"T")
+    if not reference:
+        assert "usedSecondaryKeys=false" in explain(wire, SECONDARY_GROUP)
+    wire.command("ROLLBACK", "ROLLBACK")
+
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query(SECONDARY_GROUP, rows=rows, fields=fields, tag="SELECT 2", ready=b"T")
+    peer.command("UPDATE grouped_indexed SET batch=40 WHERE batch=-11 AND qty=1", "UPDATE 1")
+    wire.query(SECONDARY_GROUP, rows=rows, fields=fields, tag="SELECT 2", ready=b"T")
+    if not reference:
+        assert "usedSecondaryKeys=false" in explain(wire, SECONDARY_GROUP)
+    wire.command("COMMIT", "COMMIT")
+    wire.query(SECONDARY_GROUP, rows=[("-11", "35"), rows[1]], fields=fields, tag="SELECT 2")
+    wire.command("CREATE TABLE grouped_partial(batch integer,qty integer)", "CREATE TABLE")
+    wire.command("INSERT INTO grouped_partial VALUES (4,7),(4,-2),(9,5)", "INSERT 0 3")
+    wire.command("CREATE INDEX grouped_partial_batch ON grouped_partial(batch) WHERE qty>0", "CREATE INDEX")
+    partial = "SELECT batch,sum(qty) AS n FROM grouped_partial GROUP BY batch HAVING batch=4"
+    wire.query(partial, rows=[("4", "5")], fields=[("batch", 23), ("n", 20)], tag="SELECT 1")
+    if not reference:
+        assert "IntegerSecondaryIndexKeys" not in explain(wire, partial)
+
+
 def check_recovery(wire, server):
     wire.command("CREATE TABLE grouped_external(id integer PRIMARY KEY,label text,details text)", "CREATE TABLE")
     wire.command("INSERT INTO grouped_external VALUES(1,'left',repeat('🧪',5000)),(2,'right',repeat('汉',6800))",
@@ -389,12 +482,16 @@ def check_recovery(wire, server):
     wire.command("UPDATE grouped_external SET label='uncommitted' WHERE id=2", "UPDATE 1", b"T")
     wire.command("UPDATE grouped_range SET qty=0 WHERE id=125", "UPDATE 1", b"T")
     wire.command("UPDATE grouped_heap SET id=5 WHERE id=-8", "UPDATE 2", b"T")
+    wire.command("UPDATE grouped_indexed SET batch=41 WHERE batch=-9 AND qty=1", "UPDATE 1", b"T")
     runner.restart_ours_after_crash(server, wire.client)
     wire.sock = server["sock"]
     ranked = GROUPED_RANGE + " ORDER BY n DESC,id DESC"
     wire.query(ranked, rows=[("125", "5")], fields=[("id", 23), ("n", 20)], tag="SELECT 1")
     assert "usedPrimaryKeyRange=true" in explain(wire, ranked)
     wire.query(HEAP_GROUP_TEXT, rows=[("-8", None)], fields=[("id", 21), ("n", 20)], tag="SELECT 1")
+    indexed_rows = [("-11", "35"), ("-9", "36")]
+    wire.query(SECONDARY_GROUP, rows=indexed_rows, fields=[("batch", 20), ("n", 20)], tag="SELECT 2")
+    assert "usedSecondaryKeys=true" in explain(wire, SECONDARY_GROUP)
     sql = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details ORDER BY id"
     page = sql + " LIMIT 1"
     arithmetic = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details HAVING id%2=0"
@@ -409,16 +506,18 @@ def check_recovery(wire, server):
     hidden = toast.with_suffix(".hidden")
     heap_toast = toast.with_name("grouped_heap.toast.dt")
     heap_hidden = heap_toast.with_suffix(".hidden")
-    assert toast.is_file() and toast.stat().st_size > 8192 and not hidden.exists(), toast
-    assert heap_toast.is_file() and heap_toast.stat().st_size > 8192 and not heap_hidden.exists(), heap_toast
+    indexed_toast = toast.with_name("grouped_indexed.toast.dt")
+    toast_files = ((toast, hidden), (heap_toast, heap_hidden), (indexed_toast, indexed_toast.with_suffix(".hidden")))
+    for original, saved in toast_files:
+        assert original.is_file() and original.stat().st_size > 8192 and not saved.exists(), original
     wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
 
     def hide_toast():
-        toast.rename(hidden)
-        heap_toast.rename(heap_hidden)
+        for original, saved in toast_files:
+            original.rename(saved)
 
     def restore_toast():
-        for saved, original in ((hidden, toast), (heap_hidden, heap_toast)):
+        for original, saved in toast_files:
             if saved.exists():
                 saved.rename(original)
 
@@ -431,11 +530,13 @@ def check_recovery(wire, server):
         wire.query(having_page, rows=expected[1:], tag="SELECT 1")
         wire.query(HEAP_GROUP_TEXT, rows=[("-8", None)], fields=[("id", 21), ("n", 20)], tag="SELECT 1")
         wire.query(HEAP_GROUP_TEXT.replace("id BETWEEN -8 AND -7", "id=4"), state="XX000", tag=None)
+        wire.query(SECONDARY_GROUP, rows=indexed_rows, fields=[("batch", 20), ("n", 20)], tag="SELECT 2")
+        assert "usedSecondaryKeys=true" in explain(wire, SECONDARY_GROUP)
         wire.query("SELECT id,octet_length(details),count(*) FROM grouped_external GROUP BY id,details ORDER BY id",
                    state="XX000", tag=None)
         assert not toast.exists(), toast
     finally:
-        if hidden.exists() or heap_hidden.exists():
+        if any(saved.exists() for _, saved in toast_files):
             runner.restart_ours_after_crash(server, wire.client, before_restart=restore_toast)
             wire.sock = server["sock"]
     wire.query("SELECT id,octet_length(details),count(*) FROM grouped_external GROUP BY id,details ORDER BY id",
@@ -470,6 +571,7 @@ def main():
         check_group_page(wire, peer_wire, reference=reference)
         check_group_range(wire, peer_wire, reference=reference)
         check_heap_group_filter(wire, peer_wire, reference=reference)
+        check_group_secondary_index(wire, peer_wire, reference=reference)
         if not reference and os.getenv("GROUPED_PRIMARY_KEY_RECOVERY"):
             check_recovery(wire, server)
     print("Grouped primary key and dependent columns passed", "extended" if extended else "simple")

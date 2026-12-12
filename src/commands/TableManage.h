@@ -1908,9 +1908,10 @@ public:
 
     // Return all current-snapshot matches for a bounded set of distinct keys
     // from a complete secondary B-tree. An unavailable probe uses the heap.
-    std::optional<std::vector<HeapScanRow>> tryReadMergeSecondaryKeys(
+    std::optional<std::vector<HeapScanRow>> tryReadIntegerSecondaryKeys(
         const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
-        size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget);
+        size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget,
+        const std::vector<bool>& projectedColumns = {});
 
     using MergeIndexResult = std::variant<std::monostate, HeapScanRow, std::vector<HeapScanRow>>;
     using MergeIndexProbe = std::function<MergeIndexResult(int64_t)>;

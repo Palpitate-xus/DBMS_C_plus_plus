@@ -4,6 +4,54 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="grouped-secondary-keys-cost-20261212"></a>
+
+## 2026-12-12 · 用普通索引查找待汇总的批次
+
+对照 `d68d1d6a` 和本次版本。两版均以 GCC 13.3、C++17、`-O0` 构建。Xeon E5-2678 v3 上，普通协议使用逻辑 CPU 39，扩展协议使用 CPU 40，PostgreSQL 18.6 使用 CPU 35。每批 8 行，共 1024 行。下列 SQL 可生成同样的数据。计时用 CSV `COPY` 按相同顺序写入，再建索引。本库随后执行 `CHECKPOINT`，PostgreSQL 执行 `ANALYZE perf_secondary`。
+
+```sql
+CREATE TABLE perf_secondary (batch integer,qty integer,padding text,details text);
+INSERT INTO perf_secondary
+SELECT (i-1)/8-32,1+(i-1)%8,repeat(md5(i::text),32),repeat(md5((i+1)::text),625)
+FROM generate_series(1,1024) g(i) ORDER BY i;
+CREATE INDEX perf_secondary_batch ON perf_secondary(batch);
+
+SELECT batch,sum(qty) AS n FROM perf_secondary GROUP BY batch
+HAVING batch IN (-21,17,53) AND sum(qty)>30 ORDER BY batch;
+
+SELECT batch,sum(qty) AS n FROM perf_secondary WHERE qty>=3 AND batch<=5 GROUP BY batch
+HAVING batch BETWEEN -14 AND -12 OR batch=34 ORDER BY n DESC,batch;
+
+SELECT batch,sum(qty) AS n FROM perf_secondary
+WHERE batch IN (-21,17,53) GROUP BY batch ORDER BY batch;
+
+SELECT batch,sum(qty) AS n FROM perf_secondary GROUP BY batch
+HAVING batch IN (120,121) ORDER BY batch;
+
+SELECT batch,sum(qty) AS n FROM perf_secondary GROUP BY batch
+HAVING batch BETWEEN -32 AND 95 ORDER BY batch;
+```
+
+每组先预热 3 次，再记录 17 次。本库两版轮换先后执行，每次核对行值、列类型和返回行数。表中耗时从发送请求计至服务器就绪，列出中位数和实测范围。CPU 是服务器进程每次查询平均消耗的处理器时间。单位为毫秒。
+
+| 查询 | 协议 | 旧版耗时 | 新版耗时 | 旧版 CPU → 新版 CPU | PostgreSQL 18.6 耗时 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 按三个批次和合计筛选 | 普通 | 82.094（71.586–131.397） | 19.298（16.780–35.222） | 81.176 → 18.824 | 0.249（0.236–0.328） |
+| 按三个批次和合计筛选 | 扩展 | 119.249（84.087–137.630） | 43.530（36.216–63.228） | 114.706 → 40.588 | 0.283（0.278–0.333） |
+| 合并编号上下界，再按数量筛选 | 普通 | 29.519（25.275–30.897） | 20.946（18.728–31.399） | 26.471 → 19.412 | 0.362（0.345–0.454） |
+| 合并编号上下界，再按数量筛选 | 扩展 | 53.538（36.511–76.446） | 40.665（31.530–63.401） | 49.412 → 40.000 | 0.399（0.388–0.461） |
+| 用 `WHERE` 选三个批次 | 普通 | 900.194（632.497–957.078） | 20.976（16.147–63.184） | 824.706 → 21.765 | 0.233（0.223–0.293） |
+| 用 `WHERE` 选三个批次 | 扩展 | 802.025（640.135–967.659） | 42.881（24.172–146.789） | 822.941 → 38.235 | 0.269（0.259–0.287） |
+| 查找两个不存在的批次 | 普通 | 102.180（70.280–145.873） | 22.900（15.417–105.449） | 92.353 → 17.059 | 0.195（0.176–0.226） |
+| 查找两个不存在的批次 | 扩展 | 99.389（75.284–149.782） | 36.008（22.595–70.416） | 92.353 → 30.588 | 0.224（0.218–0.262） |
+| 对照，覆盖全表的范围 | 普通 | 123.082（83.725–154.375） | 124.159（86.166–150.960） | 107.059 → 112.353 | 3.083（2.070–4.808） |
+| 对照，覆盖全表的范围 | 扩展 | 103.199（91.001–144.772） | 104.288（92.186–161.846） | 101.176 → 103.529 | 2.627（1.658–7.772） |
+
+前三个查询的读表行数都从 1024 降到 24。仅用 `WHERE` 的旧版会读取其他批次的长备注，本次通过索引定位所需行并按需读取字段。不存在的批次只需检查索引，读表行数从 1024 降到 0。全表范围仍回到表扫描，实测中位耗时约增加 1%，索引探查用了一些额外的处理器时间。PostgreSQL 18.6 在本次五个查询上仍更快。
+
+[正确性、协议和恢复测试](test-report.md#grouped-secondary-keys-20261212)
+
 <a id="grouped-heap-filter-cost-20261212"></a>
 
 ## 2026-12-12 · 扫描时筛选整数分组编号

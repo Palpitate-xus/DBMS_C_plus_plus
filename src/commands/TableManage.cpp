@@ -12808,10 +12808,12 @@ std::optional<OrderedPrimaryKeyReadPage> StorageEngine::tryReadOrderedIntegerPri
     return result;
 }
 
-std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadMergeSecondaryKeys(
+std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadIntegerSecondaryKeys(
         const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
-        size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget) {
+        size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget,
+        const std::vector<bool>& projectedColumns) {
     if (dataDirectory().empty() || keys.empty() || keyColumn >= expectedSchema.len() ||
+        (!projectedColumns.empty() && projectedColumns.size() != expectedSchema.len()) ||
         !expectedSchema.physicalRelationId || expectedSchema.formatVersion != DATA_FILE_FORMAT_VERSION ||
         (!expectedSchema.tablespace.empty() && expectedSchema.tablespace != "pg_default") ||
         getIsolationLevel() == IsolationLevel::SERIALIZABLE)
@@ -12832,6 +12834,10 @@ std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadMergeSecondaryKeys
     if (std::none_of(indexes.begin(), indexes.end(), [&](const auto& index) {
         return index.name == column.dataName && !index.isExpression && index.whereCondition.empty();
     })) return {};
+
+    bool readExternalValues = projectedColumns.empty();
+    for (size_t i = 0; !readExternalValues && i < schema.len(); ++i)
+        readExternalValues = projectedColumns[i] && schema.cols[i].isVariableLength;
 
     ReadView autocommit, commandView;
     const auto* view = prepareRowScanView(dbname, tablename, nullptr, false, autocommit, commandView);
@@ -12893,13 +12899,17 @@ std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadMergeSecondaryKeys
         decodeRid(rid, pageId, slot);
         const bool keepPage = heap->pageSize() <= remaining && i + 1 < candidates.size() &&
             (static_cast<uint64_t>(candidates[i + 1].first) >> 32) == pageId;
-        const auto retain = keepPage ? IntegerIndexHeapReader::Retain::Copy : IntegerIndexHeapReader::Retain::None;
+        using Retain = IntegerIndexHeapReader::Retain;
+        const auto retain = keepPage ? (readExternalValues ? Retain::Copy : Retain::Pin) : Retain::None;
         if (!reader.read(pageId, slot, key, retain, row.data, row.nulls)) return {};
-        detail::ScopedStoredRowNullBitmap nullOwner(schema, row.nulls);
-        // Own any out-of-line data before releasing the relation lock.
-        bool toastOk = false;
-        row.data = resolveToastValues(dbname, tablename, std::move(row.data), schema, &toastOk);
-        if (!toastOk) return {};
+        if (readExternalValues) {
+            detail::ScopedStoredRowNullBitmap nullOwner(schema, row.nulls);
+            // Own the requested out-of-line data before unlocking the relation.
+            bool toastOk = false;
+            if (auto expanded = expandToastRow(dbname, tablename, row.data, schema, &toastOk, projectedColumns))
+                row.data = std::move(*expanded);
+            if (!toastOk) return {};
+        }
         const size_t bytes = row.data.capacity() + (row.nulls.capacity() + 7) / 8;
         if (bytes > remaining) return {};
         remaining -= bytes;

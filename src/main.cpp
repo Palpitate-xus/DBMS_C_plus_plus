@@ -7360,15 +7360,25 @@ static shared_ptr<dbms::PreparedQuery> prepareHeapGrouping(Session& session, con
                 });
             }));
     const bool orderedPage = !ordinary && !primaryContext && select->limit && select->orderBy.size() == 1;
-    if (!ordinary && ((!primaryContext && !orderedPage) ||
+    const bool secondaryContext = !ordinary && !select->having && select->whereClause &&
+        !select->groupingClause->explicitSets;
+    if (!ordinary && ((!primaryContext && !orderedPage && !secondaryContext) ||
         !dbms::QueryPlanner::supportsPreparedHeapGrouping(*select, true))) return {};
     const auto table = resolveTableName(session, select->fromClause->tableName, true);
     const auto schema = g_engine.getTableSchema(session.currentDB, table);
     if (schema.tablename.empty() || schema.tablename != table ||
         schema.partitionType != dbms::TableSchema::PartitionType::None ||
         (!select->fromClause->only && !dbms::inheritedTableDescendants(g_engine, session.currentDB, table).empty())) return {};
-    if (!ordinary && schema.pkColIndices.empty() && std::none_of(schema.cols.begin(), schema.cols.end(),
-        [](const auto& column) { return column.isPrimaryKey; })) return {};
+    bool secondaryCandidate = false;
+    if (secondaryContext) {
+        const auto indexes = g_engine.getIndexMetadata(session.currentDB, table);
+        secondaryCandidate = std::any_of(indexes.begin(), indexes.end(), [](const auto& index) {
+            return !index.isExpression && index.whereCondition.empty();
+        });
+    }
+    if (!ordinary && !secondaryCandidate && ((!primaryContext && !orderedPage) ||
+        (schema.pkColIndices.empty() && std::none_of(schema.cols.begin(), schema.cols.end(),
+            [](const auto& column) { return column.isPrimaryKey; })))) return {};
     auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(session, sql));
     const auto* bound = dynamic_cast<const dbms::SelectStmt*>(query->ast.get());
     if (!bound || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*bound, !ordinary)) return {};
@@ -7376,9 +7386,11 @@ static shared_ptr<dbms::PreparedQuery> prepareHeapGrouping(Session& session, con
         return entry.owner == bound && entry.source == bound->fromClause.get() && !entry.mergedUsing &&
             !entry.cteStatement && !entry.viewQuery;
     });
-    if (range == query->sourceRanges.end() ||
-        (primaryContext && !dbms::QueryPlanner::groupingCoversPrimaryKey(*bound, schema, range->ordinal)) ||
-        (orderedPage && !dbms::QueryPlanner::mayUseGroupedPrimaryKeyPage(*query, *bound, schema))) return {};
+    if (range == query->sourceRanges.end()) return {};
+    if (!ordinary && !(primaryContext && dbms::QueryPlanner::groupingCoversPrimaryKey(*bound, schema, range->ordinal)) &&
+        !(orderedPage && dbms::QueryPlanner::mayUseGroupedPrimaryKeyPage(*query, *bound, schema)) &&
+        !(secondaryCandidate && dbms::QueryPlanner::mayUseGroupedSecondaryKeys(
+            g_engine, session.currentDB, *query, *bound, schema, range->ordinal))) return {};
     return query;
 }
 

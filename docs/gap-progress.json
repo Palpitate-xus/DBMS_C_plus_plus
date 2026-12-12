@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Read complete duplicate groups from an integer secondary index",
+      "gap_ids": ["QRY-07", "IDX-03", "OPT-01"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/grouped_primary_key_protocol_e2e_test.py", "tests/merge_inherited_source_protocol_e2e_test.py", "tests/primary_key_plan_protocol_e2e_test.py"],
+      "verification": [
+        "A complete integer secondary B-tree can supply all duplicates for certified grouping-key points, positive IN lists, and short intervals. Retain SQL aggregation, WHERE/HAVING rechecks, and output sorting. Index probe order never becomes SQL order.",
+        "Do not narrow groups by keys omitted from subtotals or keys whose surviving value is NULL. Keep heap fallback for broad page coverage, insufficient memory, and snapshots not represented by the current index.",
+        "Compare the wire results and types with PostgreSQL 18.6. Verify group changes across a second session and after crash recovery, and measure matches, missing batches, and broad fallback on reproducible data."
+      ]
+    },
+    {
       "issue": "2026-12-12 Check integer grouping keys before heap row materialization",
       "gap_ids": ["QRY-07", "OPT-01", "STO-06"],
       "status": "partial",

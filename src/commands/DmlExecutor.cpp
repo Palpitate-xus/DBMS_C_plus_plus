@@ -6089,7 +6089,7 @@ static bool tryReadMergeIndexedTargets(Session& session, const std::string& tabl
         selectedRows = std::move(selected->rows);
         mutationCandidates.integerPrimaryKeyRange = std::move(range);
     } else {
-        auto selected = g_engine.tryReadMergeSecondaryKeys(session.currentDB, tableName, table,
+        auto selected = g_engine.tryReadIntegerSecondaryKeys(session.currentDB, tableName, table,
                                                             keyColumn, keys, budget);
         if (!selected) return false;
         selectedRows = std::move(*selected);

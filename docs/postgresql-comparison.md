@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 用普通索引定位待汇总的批次
+
+同一张 8192 行的表，按编号分组，用 `HAVING id IN (10,21) AND SUM(qty)>10` 筛选。PostgreSQL 18.6 用索引收集位置，再从表中读 32 行。SQLite 3.51.1 用索引查找这两个编号。DuckDB 2.0.1 在本次查询选择带编号条件的顺序扫描。三者都返回 10 批合计 136、21 批合计 134。[PostgreSQL 位图扫描](https://www.postgresql.org/docs/18/indexes-bitmap-scans.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html) · [DuckDB 索引说明](https://duckdb.org/docs/current/guides/performance/indexing)
+
+本库通过普通单列 B 树查找指定整数，再按数据页顺序读取同一编号的所有行。数字在此类索引里按十进制字符串存放，短范围逐个查找，较宽范围回到表扫描。按整数顺序扫完整非唯一索引以及通用索引组合仍有差距。[测试](test-report.md#grouped-secondary-keys-20261212) · [耗时](performance-report-2026-10-30.md#grouped-secondary-keys-cost-20261212)
+
 ## 2026-12-12 · 扫描重复编号的分组输入
 
 用 4096 行、128 个不同编号且没有索引的表，按编号分组并用 `HAVING` 取编号 10 到 11，两组结果均通过核对。PostgreSQL 18.6 在顺序扫描时排除 4032 行，再由哈希汇总计算合计。DuckDB 2.0.1 的顺序扫描也包含编号条件。SQLite 3.51.1 使用顺序扫描和分组临时树。[PostgreSQL 规划器源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/planner.c) · [DuckDB 分组条件实现](https://github.com/duckdb/duckdb/blob/main/src/optimizer/pushdown/pushdown_aggregate.cpp) · [SQLite 查询计划](https://www.sqlite.org/eqp.html)
