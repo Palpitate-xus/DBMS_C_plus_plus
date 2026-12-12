@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 复制服务器上的 CSV 文件
+
+`DML-06` 和 `PROTO-06` 保持部分完成。普通表的文件复制可以指定列顺序、CSV 或文本格式，导入 CSV 时可以核对列名、处理默认值和限制跳过的坏行数。省略选项和列清单时沿用本库原有格式。仍不支持二进制格式、执行外部程序或把查询结果直接写入服务器文件。[示例](MANUAL.md#copy-csv-files) · [测试](test-report.md#copy-csv-files-20261212) · [性能](performance-report-2026-10-30.md#copy-csv-files-cost-20261212)
+
 ## 2026-12-12 · 批量导入与失败回滚
 
 `COPY FROM STDIN` 和服务器文件导入沿用整条语句的回滚机制，减少重复复制事务锁的开销。服务器文件复制也会给客户端返回实际行数。二进制复制、服务器文件格式和完整保存点语义仍有差距。`DML-06`、`TXN-05`、`PROTO-06` 保持部分完成。[测试](test-report.md#copy-batch-20261212) · [性能](performance-report-2026-10-30.md#copy-batch-cost-20261212)

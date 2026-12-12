@@ -5618,6 +5618,25 @@ SHOW MAINTENANCE JOB 1;
 CANCEL MAINTENANCE JOB 1;
 ```
 
+<a id="copy-csv-files"></a>
+
+### 复制服务器上的 CSV 文件
+
+管理员可以把服务器上的 UTF-8 文件导入普通表，再按指定列顺序导出。路径由数据库进程访问。下面的输入文件首行应为 `name,id`。
+
+```sql
+COPY users (name, id) FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER MATCH);
+COPY users (id, name) TO '/tmp/users-out.csv' WITH (FORMAT csv, HEADER);
+```
+
+`HEADER MATCH` 核对首行的列名和顺序。`HEADER` 在导入时跳过首行，在导出时写出列名。显式指定 `FORMAT csv` 时，默认没有列名行。未加引号的空字段表示 SQL 空值，`""` 表示空字符串。字段含逗号或换行时用双引号包起来，字段内的双引号写两次。
+
+- 只写列清单或指定 `FORMAT text` 时，默认以制表符分隔，用 `\N` 表示空值。文件导入的 `HEADER` 选项只适用于 CSV。
+- 为兼容旧脚本，省略列清单和所有选项的 `COPY users FROM 'data.csv'` 按逗号分隔，跳过空白行，把 `NULL` 读作空值，把 `"NULL"` 读作文字。对应的导出会写列名，重新导入前要移除首行。
+- 目标文件已存在时，导出会覆盖文件。参数和列名在打开文件前检查。写入中途失败时，文件可能只有部分内容。
+
+[文件读写测试](test-report.md#copy-csv-files-20261212) · [导出耗时](performance-report-2026-10-30.md#copy-csv-files-cost-20261212)
+
 <a id="copy-batch"></a>
 
 ### 用客户端复制数据
@@ -5631,7 +5650,7 @@ COPY pg_catalog.pg_type (oid, typname) TO STDOUT;
 
 一次导入可以分多条网络消息发送。即使最后一行主键重复，也会撤销这次导入的全部记录。在显式事务中，可以先执行 `SAVEPOINT before_load`，导入出错后执行 `ROLLBACK TO SAVEPOINT before_load`，保留保存点之前的修改。
 
-客户端和服务器文件复制成功后，客户端会收到实际行数，例如 `COPY 320`。导入时，触发器跳过的行不计入这个数字。服务器文件导出默认带列名，列名行也不计入结果。[回滚与重启测试](test-report.md#copy-batch-20261212) · [导入耗时](performance-report-2026-10-30.md#copy-batch-cost-20261212)
+客户端和服务器文件复制成功后，客户端会收到实际行数，例如 `COPY 320`。导入时，触发器跳过的行不计入这个数字。导出时，列名行不计入结果。[回滚与重启测试](test-report.md#copy-batch-20261212) · [导入耗时](performance-report-2026-10-30.md#copy-batch-cost-20261212)
 
 导出系统 `pg_type` 时需要列出受支持的列。函数引用列、整张系统表导出以及系统表导入仍不支持。服务器文件复制遵循同一选表顺序，系统表文件复制会在打开文件前报错。[验证范围](test-report.md#copy-relation-selection-20261122)
 

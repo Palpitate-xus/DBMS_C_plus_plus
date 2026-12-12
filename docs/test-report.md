@@ -2,6 +2,25 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-csv-files-20261212"></a>
+
+## 2026-12-12 · 服务器文件中的列名、空值和换行
+
+**普通表可以通过服务器文件导入和导出 CSV。** 旧版 `6de57e1e` 在第一条带 `HEADER MATCH` 的文件导入上报 `0A000`。新版通过 [文件复制测试](../tests/copy_file_batch_protocol_e2e_test.py)，其中适用于两库的检查也在 PostgreSQL 18.6 上通过。使用可访问同一临时目录的本地参考实例运行该程序并加 `--reference18` 即可复查。
+
+| 检查 | 结果 |
+| --- | --- |
+| 字段和列顺序 | 交换列的位置再导出，逐字节核对列名、内嵌换行、双引号、逗号、空字符串和 SQL 空值。文件名含大写字母和单引号。 |
+| 分块读取 | 分别让连续两个引号、中文字符和回车换行跨过 64 KiB 边界，读回内容完整。最后一行可没有换行符。 |
+| 出错后继续使用 | 列名不符、引号没闭合、非法 UTF-8 或跳过的坏行超限时，表中没有残留本批写入。重复列名、冲突选项和未选中的强制引用列不会截断已有输出文件。 |
+| 本库单独验证 | 已提交的 CSV 行在强制重启后仍可查到，未提交的行没有出现。旧格式区分 `NULL`、`"NULL"` 和带换行的文本。 |
+
+CMake 构建通过 22 个相关程序，包括文件和客户端复制、事务、触发器、索引及崩溃恢复。与 PostgreSQL 18.6 的 [512 组 SQL 对照](../tests/compat/cases)全部通过。[此前全量回归](#regression-20261212)的 30 个失败程序仍单独记录。本轮未重新运行全部 2,106 个程序。
+
+格式规则参考 [PostgreSQL COPY](https://www.postgresql.org/docs/18/sql-copy.html)。也查看了 [SQLite 的 CSV 导入](https://www.sqlite.org/cli.html#importing_files_as_csv_or_other_formats)和 [DuckDB 分块读取 CSV 的实现](https://github.com/duckdb/duckdb/blob/main/src/execution/operator/csv_scanner/scanner/string_value_scanner.cpp)。本库复用客户端已有的 CSV 解析器，读完一块数据时保留尚未结束的字段。
+
+[使用示例](MANUAL.md#copy-csv-files) · [耗时与复测方法](performance-report-2026-10-30.md#copy-csv-files-cost-20261212)
+
 <a id="copy-batch-20261212"></a>
 
 ## 2026-12-12 · 批量导入失败后能否恢复
@@ -60,7 +79,7 @@
 <details>
 <summary>仍失败的 30 个测试程序</summary>
 
-C++ 测试位于 `tests/`，文件名以 `_test.cpp` 结尾。失败的是 `factorial_signature`、`interval_extract_semantics`、`returning_declaration_api`，涉及大阶乘精度和时间间隔字段提取。
+C++ 测试位于 `tests/`，文件名以 `_test.cpp` 结尾。失败的是 `factorial_signature`、`interval_extract_semantics`、`returning_declaration_api`，涉及[大阶乘精度](issue-review-r302-factorial-declaration.md)、时间间隔字段提取，以及[带引号的同名函数](issue-review-r243-temporal-part-input.md)的参数绑定。
 
 以下 Python 测试位于同一目录，文件名以 `_protocol_e2e_test.py` 结尾。按主要现象归类，同一个程序可能还包含其他差异。
 
