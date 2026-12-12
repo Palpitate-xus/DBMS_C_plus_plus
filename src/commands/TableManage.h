@@ -1911,15 +1911,15 @@ public:
         const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
         size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget);
 
-    struct MergePrimaryKeyResult {
-        std::optional<HeapScanRow> row;
-        bool absent = false;
-    };
-    using MergePrimaryKeyProbe = std::function<MergePrimaryKeyResult(int64_t)>;
+    using MergeIndexResult = std::variant<std::monostate, HeapScanRow, std::vector<HeapScanRow>>;
+    using MergeIndexProbe = std::function<MergeIndexResult(int64_t)>;
     // An inconclusive lookup uses the caller's heap scan on the same
-    // command snapshot. The caller holds the table's read lock throughout.
-    MergePrimaryKeyProbe beginMergePrimaryKeyProbe(
+    // command snapshot. A vector contains the complete group, possibly empty.
+    // The caller holds the table's read lock throughout.
+    MergeIndexProbe beginMergePrimaryKeyProbe(
         const std::string& dbname, const TableSchema& expectedSchema, size_t keyColumn);
+    MergeIndexProbe beginMergeSecondaryKeyProbe(
+        const std::string& dbname, const TableSchema& expectedSchema, size_t keyColumn, size_t byteBudget);
 
     // Schema helpers (public for execution plan use)
     static std::string extractPKValue(const std::string& rowBuffer, const TableSchema& tbl);

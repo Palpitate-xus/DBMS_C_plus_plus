@@ -4,6 +4,53 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-secondary-demand-cost-20261212"></a>
+
+## 2026-12-12 · 合并按普通整数索引查找多个目标的耗时
+
+旧版 `ddaa9b33` 与本次版本均用 GCC 13.3、C++17 和 `-O0`。4,096 行的目标表中，`k=5` 匹配两行，`k=17` 匹配 3,071 行。以下 SQL 重跑两个匹配行的场景。改用 `VALUES (17::bigint)` 可测匹配很多的场景。小表对照使用 `generate_series(1,8)`，将两个条件改为 `i IN (2,3)` 和 `i<=6`。
+
+```sql
+CREATE TABLE demand_target(id int, k bigint NOT NULL, qty int, payload text, padding text);
+INSERT INTO demand_target
+  SELECT i, CASE WHEN i IN (2,4095) THEN 5 WHEN i<=3072 THEN 17 ELSE i+100 END,
+         0, repeat('p',128), repeat('x',512)
+  FROM generate_series(1,4096) AS g(i);
+CREATE INDEX demand_k ON demand_target(k);
+CREATE FUNCTION demand_target_by_group() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE v int;
+BEGIN
+  MERGE INTO demand_target t USING (VALUES (5::bigint)) s(k)
+  ON t.k=s.k WHEN MATCHED THEN UPDATE SET qty=t.qty+1
+  RETURNING t.id INTO v;
+  RETURN v;
+END $$;
+SELECT demand_target_by_group();
+```
+
+每组预热三次，旧版与新版交替各测 15 次。从发送请求计时到收到就绪消息。两种协议分别固定在逻辑 CPU 43 和 41。每次验证 `P0003`，每组检查所有目标的 `qty` 仍为零。通过 `pg_stat_tables` 的 `seq_tup_read` 与 `idx_tup_fetch` 验证读取量。
+
+| 场景 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 8 行目标，匹配 2 行 | 171.306（122.748–343.177） | 135.235（116.995–221.246） | 168.175（146.318–396.984） | 173.109（133.116–327.193） |
+| 4,096 行目标，匹配 2 行 | 222.443（176.951–441.600） | 127.252（113.265–172.211） | 247.550（205.718–384.788） | 147.242（119.643–226.827） |
+| 4,096 行目标，匹配 3,071 行 | 239.678（181.083–265.323） | 237.871（217.902–285.471） | 256.999（202.495–379.304） | 247.977（188.677–294.618） |
+
+表中为中位数和实测范围。旧版读取完整目标表，该路径未统计目标的顺序读取量。匹配两行时，本次每次从索引取两行，顺序读取计数为零。匹配 3,071 行时，本次改用快照扫描，每次顺序读取 4,096 行。小表和密集匹配对照的两版耗时范围重叠。
+
+另用 `d(id int, k int NOT NULL, qty int, padding text)` 测连续查找不同值的开销。插入 4,096 行，`id=i`、`k=(i+1)/2`、`qty=0`、`padding=repeat('x',128)`，给 `k` 建索引。函数使用 `SELECT k FROM generate_series(1,n) g(k)` 作来源，加上 `WHEN MATCHED AND t.qty<0 THEN UPDATE SET qty=1`，核对每次返回 `NULL`。普通协议在 CPU 44 预热两次，两版交替各测五次。
+
+| 连续查找的值数 | 旧版中位数（毫秒） | 本次中位数（毫秒） |
+| --- | ---: | ---: |
+| 16 | 90.232 | 52.975 |
+| 2,048 | 1,256.276 | 1,266.377 |
+
+2,048 个值的实测范围分别为 902.888–1,480.125 和 918.043–1,468.867 毫秒。早期始终用索引逐组查找的实现，在另一次配对测试里把这个场景的中位数从 1,073.666 毫秒升至 1,688.501 毫秒。最终实现会在查找足够多的组后切换到一次快照扫描。
+
+PostgreSQL 18.6 在 CPU 42 上测普通协议。先对目标执行 `ANALYZE`，关闭 `enable_hashjoin`、`enable_mergejoin`。8 行目标的中位数为 0.299 毫秒。4,096 行目标两种匹配数量的中位数分别为 0.313 和 0.316 毫秒，均使用索引取回所需的两行目标。
+
+[正确性和恢复测试](test-report.md#merge-secondary-demand-20261212)
+
 <a id="merge-missing-key-cost-20261212"></a>
 
 ## 2026-12-12 · 合并遇到缺失编号时的耗时

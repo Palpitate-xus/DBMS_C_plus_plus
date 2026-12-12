@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Read complete integer secondary-index groups for procedural MERGE",
+      "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/merge_protocol_e2e_test.py", "tests/merge_repeated_target_protocol_e2e_test.py"],
+      "verification": [
+        "The executor captures a complete B-tree group against a settled command snapshot, restores RIDs removed by this transaction, checks visibility and key equality, and emits matches in heap order.",
+        "Wire scenarios cover duplicate target keys, a row entering a future group, trigger updates, overlapping snapshots, partial indexes, NULL predicates, wide returned values, and interrupted transaction recovery.",
+        "For 4096 targets and a two-row group, the new route fetches two tuples without a sequential scan. O0 request medians move from 222.443 to 127.252 ms in the simple protocol and from 247.550 to 147.242 ms in the extended protocol. Dense groups and a long series of different groups switch to the heap.",
+        "Older snapshots, large groups and unsafe index results still use the heap. Early-stop scanning within dense groups and non-integer index keys remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Confirm missing integer primary keys in procedural MERGE",
       "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
       "status": "partial",

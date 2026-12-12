@@ -7089,7 +7089,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     std::vector<HeapScanRow> targetPayloads;
     std::optional<MergeIntegerCandidates> snapshotKeys;
     std::optional<MergeTableScan> targetSnapshot;
-    StorageEngine::MergePrimaryKeyProbe probeTargetKey;
+    StorageEngine::MergeIndexProbe probeTargetKey;
     std::optional<StoredIntegerField> snapshotKeyField;
     size_t snapshotKeyColumn = 0;
     if (streamSource && firstStreamedSource && integerJoin && childTargets.empty() && bySourceClauses.empty()) {
@@ -7099,11 +7099,18 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         snapshotKeyColumn = column - targetSchema.cols.begin();
         const auto type = ExprHelper::canonicalResultTypeName(column->dataType);
         snapshotKeyField = storedSignedIntegerField(targetSchema, snapshotKeyColumn, type);
-        if (snapshotKeyField && !column->isNull &&
-            primary_key_index::singleKeyColumn(targetSchema) == snapshotKeyColumn) {
+        // An UNKNOWN equality can still evaluate the remaining ON predicate
+        // on a target with a NULL key. Such a join must retain those targets.
+        if (snapshotKeyField && (!column->isNull || !integerJoin->trailingPredicate)) {
             targetSnapshot.emplace(s.currentDB, targetTable);
             targetSnapshot->open(targetSchema);
-            probeTargetKey = g_engine.beginMergePrimaryKeyProbe(s.currentDB, targetSchema, snapshotKeyColumn);
+            if (primary_key_index::singleKeyColumn(targetSchema) == snapshotKeyColumn) {
+                probeTargetKey = g_engine.beginMergePrimaryKeyProbe(s.currentDB, targetSchema, snapshotKeyColumn);
+            } else {
+                const size_t kb = s.workMem.effective(g_config.workMemKb);
+                const size_t bytes = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
+                probeTargetKey = g_engine.beginMergeSecondaryKeyProbe(s.currentDB, targetSchema, snapshotKeyColumn, bytes);
+            }
             if (probeTargetKey) snapshotKeys.emplace();
             else targetSnapshot.reset();
         }
@@ -7189,6 +7196,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     std::optional<int64_t> lastAbsentTargetKey;
     size_t absentTargetKeys = 0;
     size_t targetMissLimit = 0;
+    size_t secondaryGroups = 0;
+    size_t secondaryGroupLimit = 0;
     const auto retainTarget = [&](HeapScanRow row) {
         const size_t index = targetRows.size();
         targetRows.emplace_back();
@@ -7208,9 +7217,11 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 targetHeapOrder.push_back(found->second);
                 continue;
             }
-            const auto key = row.nulls[snapshotKeyColumn] ? std::nullopt : snapshotKeyField->read(row.data);
+            const bool isNull = row.nulls[snapshotKeyColumn];
+            const auto key = isNull ? std::nullopt : snapshotKeyField->read(row.data);
             const size_t index = retainTarget(std::move(row));
             targetHeapOrder.push_back(index);
+            if (isNull && !integerJoin->trailingPredicate) continue;
             if (!key) candidateIndex.reset();
             else if (candidateIndex) candidateIndex->targets[*key].push_back(index);
         }
@@ -7224,15 +7235,29 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 finishTargetSnapshot();
             } else if (key && key != lastAbsentTargetKey && !candidateIndex->targets.count(*key)) {
                 auto result = probeTargetKey(*key);
-                if (result.row) {
-                    candidateIndex->targets[*key].push_back(retainTarget(std::move(*result.row)));
-                } else if (result.absent) {
-                    // A confirmed miss needs two tree walks. After several
-                    // misses, compare their page work with one full scan.
-                    if (absentTargetKeys == 0)
-                        targetMissLimit = std::max<size_t>(8, g_engine.tableNumPages(s.currentDB, targetTable) / 8);
-                    if (++absentTargetKeys < targetMissLimit) lastAbsentTargetKey = key;
-                    else finishTargetSnapshot();
+                if (auto* row = std::get_if<HeapScanRow>(&result)) {
+                    candidateIndex->targets[*key].push_back(retainTarget(std::move(*row)));
+                } else if (auto* rows = std::get_if<std::vector<HeapScanRow>>(&result)) {
+                    if (rows->empty()) {
+                        // After several misses, compare the cost of probes
+                        // with one full pass over the heap.
+                        if (absentTargetKeys == 0)
+                            targetMissLimit = std::max<size_t>(8, g_engine.tableNumPages(s.currentDB, targetTable) / 8);
+                        if (++absentTargetKeys < targetMissLimit) lastAbsentTargetKey = key;
+                        else finishTargetSnapshot();
+                    } else {
+                        // Even small groups are expensive when the source
+                        // probes a substantial fraction of the table's keys.
+                        if (secondaryGroups == 0)
+                            secondaryGroupLimit = std::max<size_t>(8, g_engine.tableNumPages(s.currentDB, targetTable) / 4);
+                        if (++secondaryGroups >= secondaryGroupLimit) {
+                            finishTargetSnapshot();
+                        } else {
+                            auto& bucket = candidateIndex->targets[*key];
+                            bucket.reserve(rows->size());
+                            for (auto& row : *rows) bucket.push_back(retainTarget(std::move(row)));
+                        }
+                    }
                 } else {
                     finishTargetSnapshot();
                 }

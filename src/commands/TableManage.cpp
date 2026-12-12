@@ -12175,7 +12175,8 @@ public:
               ExprHelper::canonicalResultTypeName(schema.cols[keyColumn].dataType))) {}
 
     bool read(uint32_t pageId, uint16_t slot, int64_t key, Retain retain,
-              std::string& raw, std::vector<bool>& bitmap) {
+              std::string& raw, std::vector<bool>& bitmap, bool* invisible = nullptr) {
+        if (invisible) *invisible = false;
         if (!buffer_ || guard_.page != pageId) {
             releasePage();
             guard_.page = pageId;
@@ -12192,7 +12193,7 @@ public:
             }
             if (retain != Retain::None && view_.commitLog) statuses_.emplace(*view_.commitLog);
         }
-        const bool valid = copyTuple(buffer_, slot, key, raw, bitmap);
+        const bool valid = copyTuple(buffer_, slot, key, raw, bitmap, invisible);
         if (!valid || retain == Retain::None) releasePage();
         return valid;
     }
@@ -12210,7 +12211,7 @@ private:
     }
 
     bool copyTuple(char* buffer, uint16_t slot, int64_t key, std::string& raw,
-                   std::vector<bool>& bitmap) {
+                   std::vector<bool>& bitmap, bool* invisible) {
         PageWrapper page(buffer, guard_.allocator.pageSize(), schema_.formatVersion);
         const char* tuple = nullptr;
         size_t length = 0;
@@ -12218,7 +12219,7 @@ private:
         const bool visible = statuses_
             ? visibleHeapTuple(view_, &*statuses_, tuple, length, schema_.formatVersion)
             : view_.isVisible(tuple, length, schema_.formatVersion);
-        if (!visible) return false;
+        if (!visible && !invisible) return false;
         const auto* header = castHeapHeader(tuple);
         const size_t minOffset = sizeof(HeapTupleHeaderData) +
             ((header->t_infomask & HEAP_HASNULL) ? (schema_.len() + 7) / 8 : 0);
@@ -12228,9 +12229,15 @@ private:
             if (schema_.cols[col].isNull)
                 bitmap[col] = dbms::isNull(header, static_cast<int>(col));
         if (bitmap[keyColumn_]) return false;
-        if (keyField_) return keyField_->read(raw) == key;
-        detail::ScopedStoredRowNullBitmap nullOwner(schema_, bitmap);
-        return parseStoredInteger(StorageEngine::extractColumnValueStatic(raw, schema_, keyColumn_)) == key;
+        if (keyField_) {
+            if (keyField_->read(raw) != key) return false;
+        } else {
+            detail::ScopedStoredRowNullBitmap nullOwner(schema_, bitmap);
+            if (parseStoredInteger(StorageEngine::extractColumnValueStatic(raw, schema_, keyColumn_)) != key)
+                return false;
+        }
+        if (invisible) *invisible = !visible;
+        return visible;
     }
 
     HeapPageGuard guard_;
@@ -12244,7 +12251,17 @@ private:
 };
 } // namespace
 
-StorageEngine::MergePrimaryKeyProbe StorageEngine::beginMergePrimaryKeyProbe(
+template<class Transaction>
+static bool mergeIndexCanReadUndo(const Transaction& tx, const std::string& dbname, const std::string& table,
+        const StorageEngine::ReadView& view, uint64_t revision, uint32_t heapPages) {
+    // Compare the cost of inspecting the undo log with one heap pass.
+    return tx.inTransaction && tx.txnDB == dbname && tx.currentTxnId == view.creatorTxnId &&
+        tx.catalogSchemaRevision == revision && tx.ddlUndoActions.empty() && !tx.transactionBackupDirty &&
+        !tx.truncateUndo && !tx.rollbackPending && !tx.rollbackRunning &&
+        !tx.commandInternalRelations.count(table) && tx.txnLog.size() <= heapPages;
+}
+
+StorageEngine::MergeIndexProbe StorageEngine::beginMergePrimaryKeyProbe(
         const std::string& dbname, const TableSchema& expectedSchema, size_t keyColumn) {
     if (dataDirectory().empty() || signedIntegerPrimaryKeyColumn(expectedSchema) != keyColumn ||
         expectedSchema.cols[keyColumn].isNull) return {};
@@ -12274,7 +12291,7 @@ StorageEngine::MergePrimaryKeyProbe StorageEngine::beginMergePrimaryKeyProbe(
     // conclusive, even after this command or another transaction has written.
     return [this, dbname, schema, keyColumn, field = *keyField, cacheKey, view = *snapshot,
             revision = transactionContext().catalogSchemaRevision,
-            tree = std::move(tree), heap = std::move(heap)](int64_t key) -> MergePrimaryKeyResult {
+            tree = std::move(tree), heap = std::move(heap)](int64_t key) -> MergeIndexResult {
         checkForQueryInterrupt();
         const auto readHit = [&](int64_t rid) -> std::optional<HeapScanRow> {
             uint32_t page = 0;
@@ -12291,17 +12308,11 @@ StorageEngine::MergePrimaryKeyProbe StorageEngine::beginMergePrimaryKeyProbe(
         const auto indexKey = std::to_string(key);
         const auto lookup = tree->searchChecked(indexKey, rid);
         if (lookup == BPTree::SearchResult::Found) {
-            if (auto row = readHit(rid)) return {std::move(row), false};
+            if (auto row = readHit(rid)) return std::move(*row);
         } else if (lookup != BPTree::SearchResult::NotFound) return {};
 
         const auto& tx = transactionContext();
-        // Inspect a small undo log before falling back to scanning heap pages.
-        // Table rewrites and incomplete rollbacks cannot use this proof.
-        if (!tx.inTransaction || tx.txnDB != dbname || tx.currentTxnId != view.creatorTxnId ||
-            tx.catalogSchemaRevision != revision ||
-            !tx.ddlUndoActions.empty() || tx.transactionBackupDirty || tx.truncateUndo ||
-            tx.rollbackPending || tx.rollbackRunning || tx.commandInternalRelations.count(schema.tablename) ||
-            tx.txnLog.size() > heap->numPages()) return {};
+        if (!mergeIndexCanReadUndo(tx, dbname, schema.tablename, view, revision, heap->numPages())) return {};
         bool changedKey = false;
         for (const auto& entry : tx.txnLog) {
             if (entry.tableName != schema.tablename || entry.op == TxnLogEntry::Op::Insert) continue;
@@ -12312,7 +12323,7 @@ StorageEngine::MergePrimaryKeyProbe StorageEngine::beginMergePrimaryKeyProbe(
             if (*oldKey != key) continue;
             changedKey = true;
             const auto oldRid = entry.op == TxnLogEntry::Op::Update ? entry.previousRowIdx : entry.rowIdx;
-            if (auto row = readHit(oldRid)) return {std::move(row), false};
+            if (auto row = readHit(oldRid)) return std::move(*row);
         }
 
         if (lookup != BPTree::SearchResult::NotFound || changedKey ||
@@ -12331,7 +12342,124 @@ StorageEngine::MergePrimaryKeyProbe StorageEngine::beginMergePrimaryKeyProbe(
                 tree->searchChecked(indexKey, rid) != BPTree::SearchResult::NotFound) return {};
         }
         recordTableScan(dbname, schema.tablename, 0, true, false);
-        return {std::nullopt, true};
+        return std::vector<HeapScanRow>{};
+    };
+}
+
+StorageEngine::MergeIndexProbe StorageEngine::beginMergeSecondaryKeyProbe(
+        const std::string& dbname, const TableSchema& expectedSchema, size_t keyColumn, size_t byteBudget) {
+    if (dataDirectory().empty() || keyColumn >= expectedSchema.len() ||
+        !expectedSchema.physicalRelationId || expectedSchema.formatVersion != DATA_FILE_FORMAT_VERSION ||
+        (!expectedSchema.tablespace.empty() && expectedSchema.tablespace != "pg_default")) return {};
+    const auto& column = expectedSchema.cols[keyColumn];
+    const auto field = storedSignedIntegerField(expectedSchema, keyColumn,
+        ExprHelper::canonicalResultTypeName(column.dataType));
+    if (!field || column.isArray || column.isUnsigned || column.generatedKind || !column.domainName.empty()) return {};
+    const auto& name = expectedSchema.tablename;
+    const auto indexes = getIndexMetadata(dbname, name);
+    if (std::none_of(indexes.begin(), indexes.end(), [&](const auto& index) {
+        return index.name == column.dataName && !index.isExpression && index.whereCondition.empty();
+    })) return {};
+    const auto schema = getTableSchema(dbname, name);
+    if (!sameOrderedIndexReadLayout(schema, expectedSchema) || schema.rowLevelSecurity ||
+        schema.partitionType != TableSchema::PartitionType::None || !getInheritedChildren(dbname, name).empty()) return {};
+    ReadView autocommit, commandInternal;
+    const auto* snapshot = prepareRowScanView(dbname, name, nullptr, false, autocommit, commandInternal);
+    const auto& tx = transactionContext();
+    if (snapshot != &tx.readView || !snapshot->commandIdVisibility ||
+        !snapshot->activeTxnIds.empty() || !snapshot->subTxnIds.empty()) return {};
+
+    std::shared_ptr<BPTree> tree;
+    std::shared_ptr<PageAllocator> heap;
+    const auto heapKey = dbname + "/" + name;
+    const auto indexKey = heapKey + "/" + column.dataName;
+    {
+        std::lock_guard<std::recursive_mutex> cache(cacheMutex_);
+        if (!getSecondaryIndex(dbname, name, column.dataName) || !getPageAllocator(dbname, name)) return {};
+        tree = secondaryIndexCache_.at(indexKey);
+        heap = pageAllocators_.at(heapKey);
+    }
+    return [this, dbname, schema, keyColumn, byteBudget, field = *field, indexKey, view = *snapshot,
+            revision = tx.catalogSchemaRevision, tree = std::move(tree), heap = std::move(heap)]
+            (int64_t key) mutable -> MergeIndexResult {
+        checkForQueryInterrupt();
+        const auto& tx = transactionContext();
+        const auto& name = schema.tablename;
+        const auto extent = heap->numPages();
+        const size_t maxRows = byteBudget / (2 * sizeof(int64_t) + sizeof(HeapScanRow));
+        if (extent < 2 || !maxRows || !mergeIndexCanReadUndo(tx, dbname, name, view, revision, extent)) return {};
+
+        std::vector<int64_t> positions;
+        {
+            // A non-unique key needs every candidate. Capture the complete
+            // group while new transactions cannot change the current index.
+            std::unique_lock<std::shared_mutex> admission(physicalRestoreTransactionAdmission(), std::try_to_lock);
+            if (!admission.owns_lock() || !settledIndexSnapshotWithAdmissionHeld(
+                    dbname, view.creatorTxnId, view.lowLimitId, transactionRegistry())) return {};
+            std::unique_lock<std::recursive_mutex> cache(cacheMutex_, std::try_to_lock);
+            if (!cache.owns_lock()) return {};
+            const auto current = secondaryIndexCache_.find(indexKey);
+            if (current == secondaryIndexCache_.end() || current->second != tree || !tree->rootPage()) return {};
+            const auto encoded = schema.columnIndexKey(schema.cols[keyColumn].dataName, std::to_string(key));
+            if (encoded.empty() || tree->readOrderedKeyRange(encoded, encoded, maxRows, 64, positions) !=
+                    BPTree::LeafEntriesResult::Complete) return {};
+        }
+        // The current index may omit rows removed by this transaction. Add
+        // their old versions and let the original command view choose rows.
+        for (const auto& entry : tx.txnLog) {
+            if (entry.tableName != name || entry.op == TxnLogEntry::Op::Insert) continue;
+            checkForQueryInterrupt();
+            if (entry.heapFork || entry.partitionRelation) return {};
+            const auto oldKey = field.read(entry.rowData);
+            if (!oldKey) return {};
+            if (*oldKey != key) continue;
+            if (positions.size() == maxRows) return {};
+            positions.push_back(entry.op == TxnLogEntry::Op::Update ? entry.previousRowIdx : entry.rowIdx);
+        }
+
+        std::sort(positions.begin(), positions.end());
+        positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+        const size_t pageLimit = std::max<size_t>(1, (extent - 1) / 2);
+        uint32_t previousPage = 0;
+        size_t pages = 0;
+        for (const auto rid : positions) {
+            uint32_t page;
+            uint16_t slot;
+            decodeRid(rid, page, slot);
+            if (rid <= 0 || !page || page >= extent || encodeRid(page, slot) != rid) return {};
+            if (page != previousPage && ++pages > pageLimit) return {};
+            previousPage = page;
+        }
+        std::vector<HeapScanRow> rows;
+        rows.reserve(positions.size());
+        const size_t buffered = positions.capacity() * sizeof(int64_t) + rows.capacity() * sizeof(HeapScanRow);
+        if (buffered > byteBudget) return {};
+        size_t remaining = byteBudget - buffered;
+        view.comboCommandIds.insert(tx.readView.comboCommandIds.begin(), tx.readView.comboCommandIds.end());
+        IntegerIndexHeapReader reader(lockManager_, *heap, dbname, schema, view, keyColumn);
+        for (size_t i = 0; i < positions.size(); ++i) {
+            checkForQueryInterrupt();
+            const auto rid = positions[i];
+            uint32_t page;
+            uint16_t slot;
+            decodeRid(rid, page, slot);
+            const bool peerOnPage = i + 1 < positions.size() &&
+                (static_cast<uint64_t>(positions[i + 1]) >> 32) == page;
+            HeapScanRow row{rid, {}, std::vector<bool>(schema.len(), false)};
+            bool invisible = false;
+            if (!reader.read(page, slot, key, peerOnPage ? IntegerIndexHeapReader::Retain::Pin
+                                                       : IntegerIndexHeapReader::Retain::None,
+                             row.data, row.nulls, &invisible)) {
+                if (invisible) continue;
+                return {};
+            }
+            const size_t bytes = row.data.capacity() + (row.nulls.capacity() + 7) / 8;
+            if (bytes > remaining) return {};
+            remaining -= bytes;
+            rows.push_back(std::move(row));
+        }
+        recordTableScan(dbname, name, rows.size(), true, false);
+        return rows;
     };
 }
 

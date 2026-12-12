@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-secondary-demand-20261212"></a>
+
+## 2026-12-12 · 合并按普通整数列索引查找多个目标
+
+目标列包含两组重复值和一个空值，使用降序普通索引。一条来源匹配两行时，本库从索引取两行，顺序读取计数为零。两条来源尝试修改同一目标仍返回 `21000`。将第一组的一行移进第二组后，后续来源仍按原快照判断第二组。单行返回场景验证了更新后的数值与 9,000 字节文本。
+
+触发器移走其他目标时，旧行仍按语句快照被找到，锁定后报 `27000`。另一事务提交同样的改动后，`REPEATABLE READ` 下尝试写入返回 `40001`。部分索引只覆盖一个匹配行时，仍可匹配所有应读的行。来源连续匹配 16 个不同值时，执行器在 8 次索引查询后切换到一次快照扫描。另核对空值连接条件、保存点和强制重启回滚。
+
+本库受测程序的 SHA-256 为 `71d5d801a4a4c3870c40bc0b0a3d0ad73d4294767b99b6f52fbba4bacdf56db4`。已用普通和扩展协议与 PostgreSQL 18.6 对照。另用固定随机序列在两种协议下各比较旧版与新版 40 组输入，核对返回值、错误和目标数据。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议和恢复测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-secondary-demand-cost-20261212)
+
 <a id="merge-missing-key-20261212"></a>
 
 ## 2026-12-12 · 合并用索引确认部分缺失的编号

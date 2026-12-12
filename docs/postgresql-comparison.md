@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并如何查找同一个值对应的多条目标
+
+PostgreSQL 18.6 的嵌套循环可为每条来源设置新的索引条件，再逐条取回目标。SQLite 3.51.1 的等值查询用普通索引取到两个同值行。DuckDB 2.0.1 的受测合并使用哈希连接，目标的索引扫描取回两条匹配记录。[PostgreSQL 嵌套循环](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeNestloop.c#L116-L150) · [SQLite 重复索引值](https://www.sqlite.org/queryplanner.html#multiple_result_rows) · [DuckDB 索引](https://duckdb.org/docs/1.5/guides/performance/indexing#art-index-scans)
+
+本库可读出普通整数索引的一整组候选，再按语句读视图验证每条记录。由当前事务更新或删除的旧记录可从修改记录补回。范围较大的组使用快照扫描。PostgreSQL 18.6 的受测计划在匹配很多时仍能逐条从索引取出所需的两条结果。[测试](test-report.md#merge-secondary-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-secondary-demand-cost-20261212)
+
 ## 2026-12-12 · 索引如何确认编号在旧快照中是否存在
 
 PostgreSQL 18.6 用索引枚举可能匹配的行，再按读视图取出可见的版本。用两个连接改写主键的对照中，SQLite 3.51.1 的 WAL 读事务和 DuckDB 2.0.1 的读事务均能继续查到旧编号，开启新事务后则查到新编号。[PostgreSQL 按版本取行](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/index/indexam.c#L618-L699) · [SQLite WAL 快照](https://www.sqlite.org/isolation.html) · [DuckDB 索引](https://duckdb.org/docs/1.5/guides/performance/indexing)
