@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Skip table scans for NULL correlated integer primary keys",
+      "gap_ids": ["OPT-06"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/executor/ExecutionPlan.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/correlated_primary_read_protocol_e2e_test.py", "tests/index_corruption_protocol_e2e_test.py", "tests/read_owner_index_snapshot_protocol_e2e_test.py"],
+      "verification": [
+        "The mixed lookup workload eliminates 24 heap scans and 24,576 row visits. Scalar median latency fell from 1144.707 to 37.983 ms on the simple protocol, from 988.570 to 46.211 ms in the first extended run, and from 918.352 to 50.226 ms on retest. All-hit and all-miss ranges overlap.",
+        "Both wire modes agree with PostgreSQL 18.6 on NULL, misses, counts, EXISTS, named execution, concurrent writes, and read visibility. Local row security and serializable reads retain their required scans.",
+        "Corrupt primary-key traversal still raises XX001 for non-NULL probes. After process loss during an uncommitted primary-key change, both local wire modes read the committed key and value. General correlated subquery rewriting and memoization remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Rebind one correlated integer lookup plan within a statement",
       "gap_ids": ["OPT-06"],
       "status": "partial",

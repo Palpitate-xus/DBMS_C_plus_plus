@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 用空编号查找记录
+
+PostgreSQL 18.6 准备 B-tree 查找条件时，可以立即判定 `列 = NULL` 无匹配。SQLite 3.51.1 在同类整数主键子查询中生成 `SeekRowid` 指令，遇到空编号直接跳到无匹配分支。DuckDB 2.0.1 在实测的标量子查询中用哈希连接一次处理整批编号，空编号对应的结果同样为空。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtpreprocesskeys.c#L638-L684) · [SQLite 指令](https://sqlite.org/opcode.html#SeekRowid) · [DuckDB 子查询改写](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)
+
+本库在表来源确认后跳过空编号的读取，非空编号仍按主键查找。报告同时列出空编号居多、全部未命中以及全部命中的耗时。[本库实测](performance-report-2026-10-30.md#correlated-null-key-cost-20261212)
+
 ## 2026-12-12 · 换一个编号时怎样重新查表
 
 PostgreSQL 把更新的外层参数交给已有子计划并重扫。SQLite 3.51.1 在本次查询中为相关标量子查询报告按整数主键查找。DuckDB 可以将相关子查询改写为连接。在本库，适用的整数主键查询可以保留当前语句中的子计划，换一个编号后重新读取。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSubplan.c#L181-L240) · [SQLite 查询计划](https://sqlite.org/eqp.html#subqueries) · [DuckDB 相关子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql) · [本库实测](performance-report-2026-10-30.md#correlated-reuse-cost-20261212)

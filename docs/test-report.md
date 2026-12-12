@@ -2,6 +2,24 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="correlated-null-key-20261212"></a>
+
+## 2026-12-12 · 空编号直接得到零条匹配记录
+
+普通协议和扩展协议均通过本库与 PostgreSQL 18.6 的对照。测试交替查找有匹配、无匹配和空值的 `bigint` 主键，覆盖最大值、最小值、文本 `NULL`、真正的 SQL 空值及二进制整数结果。空编号对应的标量结果为空，`EXISTS` 为假，`count(*)` 为零。用 `IS NOT DISTINCT FROM` 比较允许为空的列时，两个空值仍能匹配。还核对了序列调用次数、查到多行时的 `21000`，以及准备一次语句后用不同参数重新执行。
+
+本库的五个外层编号使补货表按索引查找四次，其中一次未命中，空编号没有扫描补货表。另一连接提交更新后，可重复读事务仍返回旧值，四个非空编号走可见记录的扫描。另一连接把已有主键改成原本缺失的编号且尚未提交时，读者仍见已提交的数据。可串行化事务保留五次表扫描，受行级规则限制的角色单查空编号仍记录一次表扫描。即使编号为空，也需要具备读取所选列的权限。
+
+用故意损坏的索引核对错误处理。非空编号命中与未命中场景均报告 `XX001`，空编号仍正常返回空值。另强制终止带未提交主键和数量更新的服务，重启后两种协议都读回已提交的主键及数量。快照、旧索引前缀、绑定参数和投影的相邻用例均通过。本库受测程序的 SHA-256 为 `9df4f2e372b6ce0aca0bef7d47990782e8f8e1981f5beb1e144280f06b08b42f`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/correlated_primary_read_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/correlated_primary_read_protocol_e2e_test.py --extended
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/index_corruption_protocol_e2e_test.py
+```
+
+[协议用例](../tests/correlated_primary_read_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#correlated-null-key-cost-20261212)
+
 <a id="correlated-reuse-20261212"></a>
 
 ## 2026-12-12 · 复用查找计划时仍按当前编号读表

@@ -4,6 +4,45 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="correlated-null-key-cost-20261212"></a>
+
+## 2026-12-12 · 空编号跳过补货表扫描
+
+对照 `e3a9e8f0` 与本次版本，均用 GCC 13.3、C++17 和 `-O0`。外层有 32 条记录，补货表有 1,024 条。混合组含 24 个空编号、4 个未命中编号和 4 个命中编号。全部未命中与全部命中的对照组使用同一批数据。下面的 SQL 可复现数据及混合组查询。
+
+```sql
+CREATE TABLE stock (seq integer PRIMARY KEY, mixed integer, miss integer, hit integer);
+CREATE TABLE lookup_read_inner (id integer PRIMARY KEY, qty integer);
+INSERT INTO stock
+SELECT i, CASE WHEN i<=24 THEN NULL WHEN i<=28 THEN i+1024 ELSE i END, i+1024, i
+FROM generate_series(1,32) AS g(i);
+INSERT INTO lookup_read_inner SELECT i,i*3 FROM generate_series(1,1024) AS g(i);
+
+SELECT o.seq, (SELECT i.qty FROM lookup_read_inner i WHERE i.id=o.mixed) AS qty
+FROM stock o ORDER BY o.seq;
+SELECT o.seq, EXISTS(SELECT 1 FROM lookup_read_inner i WHERE i.id=o.mixed) AS present
+FROM stock o ORDER BY o.seq;
+```
+
+把第一条查询的 `o.mixed` 改成 `o.miss` 或 `o.hit` 即可测两个对照组。客户端和两版服务固定在同一颗 CPU，每组预热三次，交替测新旧两版各 15 次。从发送查询计时到收到就绪消息，每次核对 32 行的值和列类型。普通协议用 CPU 40，扩展协议先用 CPU 41 测量，再在 CPU 43 完整复测。PostgreSQL 18.6 的普通协议在 CPU 42 上独立测量。
+
+混合组的标量查询和 `EXISTS` 均从 24 次顺序扫描降为 0 次，每条查询少读取 24,576 行。新旧两版都查索引 8 次，取回 4 条记录。两个对照组各查索引 32 次，分别取回 0 行和 32 行。[正确性和恢复测试](test-report.md#correlated-null-key-20261212)
+
+| 查询和版本 | 普通协议 CPU 40（毫秒） | 扩展协议 CPU 41（毫秒） | 扩展协议 CPU 43（毫秒） |
+| --- | ---: | ---: | ---: |
+| 混合标量，旧版 | 1,144.707（835.806–1,546.763） | 988.570（862.272–1,255.343） | 918.352（867.355–1,202.550） |
+| 混合标量，本次 | 37.983（27.747–104.718） | 46.211（37.694–68.168） | 50.226（34.327–71.194） |
+| 混合 `EXISTS`，旧版 | 1,267.722（874.621–1,472.509） | 1,711.973（997.808–2,078.871） | 913.392（843.141–1,464.114） |
+| 混合 `EXISTS`，本次 | 47.749（32.692–56.074） | 362.137（56.008–918.679） | 54.703（38.235–70.250） |
+| 全部未命中，旧版 | 58.379（50.883–72.532） | 377.172（148.523–660.626） | 61.772（46.497–82.330） |
+| 全部未命中，本次 | 47.130（37.707–57.378） | 278.701（179.976–455.856） | 55.785（43.767–96.823） |
+| 全部命中，旧版 | 53.882（39.462–80.647） | 105.606（59.229–571.133） | 60.302（52.128–90.579） |
+| 全部命中，本次 | 49.649（38.126–73.203） | 165.250（75.111–850.138） | 54.285（43.243–83.870） |
+
+表中为中位数及实测范围。混合标量的中位数在三轮中降低约 95%–97%。全部未命中与全部命中的实测范围重叠。全部命中组的扩展协议中位数在 CPU 41 上升约 60 毫秒，在 CPU 43 复测时下降约 6 毫秒。以上为同一台共享服务器上的整条请求耗时。
+
+PostgreSQL 18.6 的普通协议测得混合标量、混合 `EXISTS`、全部未命中和全部命中的中位数分别为 0.826、1.548、0.990 和 0.886 毫秒。
+
 <a id="correlated-reuse-cost-20261212"></a>
 
 ## 2026-12-12 · 用同一个子计划查多个商品编号

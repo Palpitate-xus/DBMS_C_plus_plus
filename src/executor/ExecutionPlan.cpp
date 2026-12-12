@@ -5756,6 +5756,8 @@ public:
     };
 
 private:
+    enum class KeyState { Unavailable, Null, Ready };
+
     StorageEngine* engine_;
     std::string database_, table_, column_, type_;
     std::shared_ptr<PreparedQuery> query_;
@@ -5784,34 +5786,36 @@ private:
         return type_ != "timetz" || (schema.physicalRelationId == relationId_ &&
             completeStoredZonedClockIndex(*engine_, database_, schema, *key));
     }
-    bool key(std::string& value, int64_t& integer) const {
+    KeyState key(std::string& value, int64_t& integer) const {
         const auto row = correlated_ ? correlated_->row.lock() : nullptr;
         const ExprValue* input = nullptr;
         if (correlated_) {
-            if (!row) return false;
+            if (!row) return KeyState::Unavailable;
             const auto source = correlated_->outerSource;
             const auto column = correlated_->outerColumn;
             // A projected row can hide a volatile expression in a writable view.
-            if (row->projectedSource(source) || row->generatedBound(source, column)) return false;
+            if (row->projectedSource(source) || row->generatedBound(source, column))
+                return KeyState::Unavailable;
             input = row->findBoundColumn(source, column);
         } else if (slot_ < query_->parameters.size()) {
             input = &query_->parameters[slot_];
         }
-        if (!input || input->isNull || ExprHelper::canonicalResultTypeName(input->typeName) != type_)
-            return false;
+        if (!input || ExprHelper::canonicalResultTypeName(input->typeName) != type_)
+            return KeyState::Unavailable;
+        if (input->isNull) return KeyState::Null;
         if (type_ == "timetz") {
-            if (!temporal_storage_detail::parseZonedClock(input->value)) return false;
+            if (!temporal_storage_detail::parseZonedClock(input->value)) return KeyState::Unavailable;
             value = input->value;
-            return true;
+            return KeyState::Ready;
         }
         const auto* end = input->value.data() + input->value.size();
         const auto parsed = std::from_chars(input->value.data(), end, integer);
         if (parsed.ec != std::errc{} || parsed.ptr != end)
-            return false;
+            return KeyState::Unavailable;
         if ((type_ == "smallint" && (integer < -32768 || integer > 32767)) ||
-            (type_ == "integer" && (integer < INT32_MIN || integer > INT32_MAX))) return false;
+            (type_ == "integer" && (integer < INT32_MIN || integer > INT32_MAX))) return KeyState::Unavailable;
         value = std::to_string(integer);
-        return true;
+        return KeyState::Ready;
     }
 public:
     bool usesOuterKey() const { return correlated_.has_value(); }
@@ -5832,19 +5836,37 @@ public:
         clearError(); active_ = nullptr; index_.reset(); heapFilter_.reset(); usedFallback_ = false;
         if (!engine_->lockDataRelation(database_, table_)) throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
         locked_ = true; opened_ = true;
-        const auto schema = engine_->getTableSchema(database_, table_);
+        auto schema = engine_->getTableSchema(database_, table_);
         engine_->noteQuerySnapshot();
         std::string value;
         int64_t integer = 0;
-        const auto fence = engine_->indexReadSnapshotFence(database_);
-        const bool usableKey = sameKey(schema) && key(value, integer) &&
+        const auto keyState = sameKey(schema) ? key(value, integer) : KeyState::Unavailable;
+        const bool plainRelation = (keyState == KeyState::Ready || (correlated_ && keyState == KeyState::Null)) &&
             engine_->getInheritedChildren(database_, table_).empty();
-        const bool canProbe = fence && usableKey && engine_->getIsolationLevel() != IsolationLevel::SERIALIZABLE;
+        const bool serializable = engine_->getIsolationLevel() == IsolationLevel::SERIALIZABLE;
+        // Strict equality with a NULL outer key has no rows. Keep the normal
+        // scan when it owns policy evaluation or serializable read tracking.
+        if (correlated_ && keyState == KeyState::Null && plainRelation && !serializable &&
+            !schema.rowLevelSecurity && !schema.forceRowLevelSecurity) return true;
+
+        const bool usableKey = keyState == KeyState::Ready && plainRelation;
+        const auto fence = usableKey && !serializable ? engine_->indexReadSnapshotFence(database_) : std::nullopt;
+        const bool canProbe = fence.has_value();
         const bool policyApplies = (canProbe || (correlated_ && usableKey)) && engine_->rlsAppliesTo(database_, table_);
         if (canProbe && !policyApplies) {
-            const auto* tree = correlated_ ? engine_->getPKIndex(database_, table_) : nullptr;
-            if (!correlated_ || (tree && tree->isOpen()))
+            if (correlated_) {
+                auto* tree = engine_->getPKIndex(database_, table_);
+                if (tree && tree->isOpen()) {
+                    index_ = std::make_unique<IndexScanOp>(engine_, database_, table_, column_, value);
+                    if (index_->openLockedIntegerPrimary(schema, *tree, *fence)) {
+                        active_ = index_.get();
+                        return true;
+                    }
+                    index_.reset();
+                }
+            } else {
                 index_ = std::make_unique<IndexScanOp>(engine_, database_, table_, column_, value);
+            }
         }
         if (index_) {
             active_ = index_.get();
@@ -11380,6 +11402,35 @@ IndexScanOp::IndexScanOp(StorageEngine* engine, const std::string& dbname,
     : engine_(engine), dbname_(dbname), tablename_(tablename),
       colname_(colname), value_(value), referenceInputOid_(referenceInputOid) {}
 
+// The outer source owns the relation lock and retains its schema for heap
+// fallback if the index is unusable for this snapshot.
+bool IndexScanOp::openLockedIntegerPrimary(TableSchema& schema, BPTree& index, uint64_t fence) {
+    const auto key = schema.buildPKValue({{colname_, value_}});
+    if (key.empty() || !collectIndexRids(index, key, fence, true)) return false;
+    tbl_ = std::move(schema);
+    return true;
+}
+
+bool IndexScanOp::collectIndexRids(BPTree& index, const std::string& key, uint64_t fence, bool singleKey) {
+    if (singleKey) {
+        int64_t rid = 0;
+        if (lookupBtreeKeyChecked(&index, key, rid)) rids_.push_back(rid);
+    } else {
+        rids_ = lookupBtreeMultiChecked(&index, key);
+    }
+    if (engine_->indexReadSnapshotFence(dbname_) != fence) {
+        rids_.clear();
+        return false;
+    }
+    pos_ = 0;
+    usedIndex_ = true;
+    if (!statsRecorded_) {
+        recordTableScan(dbname_, tablename_, rids_.size(), true, false);
+        statsRecorded_ = true;
+    }
+    return true;
+}
+
 static std::vector<std::string> fullSecondaryBtreeColumns(const StorageEngine& engine,
         const std::string& database, const std::string& table) {
     std::vector<std::string> columns;
@@ -11493,23 +11544,8 @@ bool IndexScanOp::open() {
     }
     if(!beforeFence)return heapFallback();
     if (isPK_ && primary_key_index::lookupNeedsHeap(tbl_, *idx, key)) return heapFallback();
-    if (isPK_ && !primary_key_index::sharesPrefix(tbl_, key)) {
-        int64_t rid = 0;
-        if (lookupBtreeKeyChecked(idx, key, rid)) rids_.push_back(rid);
-    } else {
-        rids_ = lookupBtreeMultiChecked(idx, key);
-    }
-    const auto afterFence=engine_->indexReadSnapshotFence(dbname_);
-    if(!afterFence || *afterFence!=*beforeFence) {
-        rids_.clear();
+    if (!collectIndexRids(*idx, key, *beforeFence, isPK_ && !primary_key_index::sharesPrefix(tbl_, key)))
         return heapFallback();
-    }
-    pos_ = 0;
-    usedIndex_ = true;
-    if (!statsRecorded_) {
-        recordTableScan(dbname_, tablename_, rids_.size(), true, false);
-        statsRecorded_ = true;
-    }
     referenceGuard.keep=true;
     return true;
 }

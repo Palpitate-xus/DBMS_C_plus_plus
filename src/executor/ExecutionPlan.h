@@ -417,6 +417,9 @@ public:
                 std::optional<uint32_t> referenceInputOid = std::nullopt);
 
     bool open() override;
+    // For a fresh scan with a checked integer primary key and a relation lock
+    // held by the caller. Moves schema into the scan only on success.
+    bool openLockedIntegerPrimary(TableSchema& schema, BPTree& index, uint64_t fence);
     bool next(std::string& outRow) override;
     bool lastColumnIsNull(size_t colIdx) const override;
     void close() override;
@@ -434,6 +437,8 @@ public:
     }
 
 private:
+    bool collectIndexRids(BPTree& index, const std::string& key, uint64_t fence, bool singleKey);
+
     StorageEngine* engine_;
     std::string dbname_;
     std::string tablename_;

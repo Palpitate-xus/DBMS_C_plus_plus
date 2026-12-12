@@ -36,6 +36,12 @@ def main():
         expect("CREATE INDEX corrupt_tenant_idx ON corrupt_items(tenant);")
         expect("CREATE INDEX corrupt_state_idx ON corrupt_items(state);")
         expect("INSERT INTO corrupt_items VALUES (1,7,8);")
+        expect("CREATE TABLE corrupt_demand (seq INT PRIMARY KEY, wanted INT);")
+        expect("INSERT INTO corrupt_demand VALUES (1,1),(2,99),(3,NULL);")
+        correlated = ("SELECT (SELECT i.state FROM corrupt_items i WHERE i.id=o.wanted) "
+                      "FROM corrupt_demand o WHERE o.seq={};")
+        for seq, value in ((1, "8"), (2, None), (3, None)):
+            assert expect(correlated.format(seq)) == [[value]]
         queries = (
             "SELECT id FROM corrupt_items WHERE id=1;",
             "SELECT id FROM corrupt_items WHERE state=8;",
@@ -74,6 +80,9 @@ def main():
         corrupt(database / "corrupt_items_state.idx")
         for sql in index_queries:
             assert expect(sql, "XX001") == []
+        for seq in (1, 2):
+            assert expect(correlated.format(seq), "XX001") == []
+        assert expect(correlated.format(3)) == [[None]]
         # Direct COUNT and EXISTS' prepared child use their actual heap
         # scans, unlike the five verified index readers (including grouped
         # COUNT/HAVING) above. They must not inspect an unused index, nor

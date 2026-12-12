@@ -22,6 +22,11 @@ def scan_counts(wire):
     return tuple(map(int, row[1:5]))
 
 
+def assert_scans(wire, before, expected):
+    after = scan_counts(wire)
+    assert tuple(new - old for old, new in zip(before, after)) == expected, (before, after)
+
+
 def check_integer_descriptor(wire):
     sql = LOOKUP.replace("i.note", "i.qty").replace("AS note", "AS qty")
     rows = [("1", None), ("2", None), ("3", "3"), ("4", None), ("5", None)]
@@ -117,11 +122,15 @@ def exercise(wire, peer, reference):
         before = scan_counts(wire)
     lookup()
     if not reference:
-        after = scan_counts(wire)
-        delta = tuple(new - old for old, new in zip(before, after))
-        assert delta == (1, 3, 4, 3), (before, after)
+        # Four keys reach the index, including the absent key. The NULL key
+        # causes neither an index probe nor a table scan.
+        assert_scans(wire, before, (0, 0, 4, 3))
     check_reused_lookup(wire, reference)
 
+    wire.query("""SELECT o.seq,(SELECT count(*) FROM lookup_read_inner i WHERE i.id=o.wanted) AS n
+        FROM lookup_read_outer o ORDER BY o.seq""", tag="SELECT 5",
+        rows=[("1", "1"), ("2", "1"), ("3", "1"), ("4", "0"), ("5", "0")],
+        fields=[("seq", 23), ("n", 20)])
     wire.query("""SELECT o.seq,EXISTS(SELECT 1 FROM lookup_read_inner i WHERE i.id=o.wanted) AS present
         FROM lookup_read_outer o ORDER BY o.seq""", tag="SELECT 5",
         rows=[("1", "t"), ("2", "t"), ("3", "t"), ("4", "f"), ("5", "f")],
@@ -136,6 +145,10 @@ def exercise(wire, peer, reference):
     q("INSERT INTO lookup_read_duplicate VALUES ('9223372036854775806','a'),('9223372036854775806','b')",
       "INSERT 0 2")
     wire.query(LOOKUP.replace("lookup_read_inner", "lookup_read_duplicate"), tag=None, state="21000")
+    q("INSERT INTO lookup_read_duplicate VALUES (NULL,'empty key')", "INSERT 0 1")
+    wire.query("""SELECT o.seq,(SELECT i.note FROM lookup_read_duplicate i
+        WHERE i.id IS NOT DISTINCT FROM o.wanted) AS note FROM lookup_read_outer o WHERE o.seq=5""",
+        tag="SELECT 1", rows=[("5", "empty key")], fields=[("seq", 23), ("note", 25)])
 
     q("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
     wire.query("SELECT seq FROM lookup_read_outer WHERE seq=1", rows=[("1",)], ready=b"T")
@@ -144,10 +157,23 @@ def exercise(wire, peer, reference):
         before = scan_counts(wire)
     lookup(ready=b"T")
     if not reference:
-        after = scan_counts(wire)
-        assert after[0] - before[0] == 5 and after[2] == before[2], (before, after)
+        assert_scans(wire, before, (4, 12, 0, 0))
     q("ROLLBACK", "ROLLBACK")
     lookup([("1", "now"), *INITIAL[1:]])
+
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("UPDATE lookup_read_inner SET id=99 WHERE id='9223372036854775806'::bigint",
+                 "UPDATE 1", b"T")
+    lookup([("1", "now"), *INITIAL[1:]])
+    peer.command("ROLLBACK", "ROLLBACK")
+
+    q("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
+    if not reference:
+        before = scan_counts(wire)
+    lookup([("1", "now"), *INITIAL[1:]], b"T")
+    if not reference:
+        assert_scans(wire, before, (5, 15, 0, 0))
+    q("ROLLBACK", "ROLLBACK")
 
     q("BEGIN", "BEGIN", b"T")
     q("UPDATE lookup_read_inner SET note='own write' WHERE id='9223372036854775806'::bigint", "UPDATE 1", b"T")
@@ -170,6 +196,17 @@ def exercise(wire, peer, reference):
     lookup([("1", None), *INITIAL[1:]])
     wire.query(LOOKUP.replace("i.note", "i.qty"), tag=None, state="42501")
     q("RESET ROLE", "RESET")
+    if not reference:
+        assert scan_counts(wire)[2] == before[2]
+        before = scan_counts(wire)
+    q("SET ROLE lookup_read_user", "SET")
+    null_only = LOOKUP.replace("ORDER BY", "WHERE o.seq=5 ORDER BY")
+    wire.query(null_only, rows=[("5", None)], tag="SELECT 1", fields=[("seq", 23), ("note", 25)])
+    wire.query(null_only.replace("i.note", "i.qty"), tag=None, state="42501")
+    q("RESET ROLE", "RESET")
+    if not reference:
+        assert_scans(wire, before, (1, 1, 0, 0))
+        before = scan_counts(wire)
     q("CREATE ROLE lookup_table_reader", "CREATE ROLE")
     q("GRANT SELECT ON lookup_read_outer,lookup_read_inner TO lookup_table_reader", "GRANT")
     q("CREATE POLICY lookup_table_visible ON lookup_read_inner FOR SELECT TO lookup_table_reader USING (id<0)",
