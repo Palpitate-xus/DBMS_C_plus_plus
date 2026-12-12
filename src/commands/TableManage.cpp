@@ -48429,7 +48429,9 @@ std::optional<Oid> validatePreparedPrimitiveInput(const QueryOutputColumn& targe
     CatalogManager::QualifiedName regtypeName;
     if(CatalogManager::parseQualifiedName(regtypeSpelling,regtypeName,true) &&
        stored_regtype_detail::scalarType(regtypeName.name) && (regtypeName.schema.empty() || regtypeName.schema=="pg_catalog"))
-        type=ExprHelper::canonicalResultTypeName(ExprHelper::declaredTypeInput(target.type,database));
+        // Keep explicit pg_catalog qualification when binding the conversion.
+        // A domain in search_path may have the same unqualified name.
+        type = target.type;
     if (type.empty()) return {};
     CastExpr conversion;
     auto literal = std::make_unique<LiteralExpr>();

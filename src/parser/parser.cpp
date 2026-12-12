@@ -9751,7 +9751,7 @@ StmtPtr SQLParser::parseCreateIndex(const std::vector<std::string>& tokens, size
         } else if (kw == "include" && pos + 1 < tokens.size() && tokens[pos + 1] == "(") {
             pos += 2;
             while (pos < tokens.size() && tokens[pos] != ")") {
-                if (tokens[pos] != ",") stmt->includeCols.push_back(tokens[pos]);
+                if (tokens[pos] != ",") stmt->includeCols.push_back(parseRoutineIdentifier(tokens[pos]));
                 ++pos;
             }
             if (pos < tokens.size() && tokens[pos] == ")") ++pos;

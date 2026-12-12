@@ -1977,6 +1977,14 @@ std::pair<std::string,int> ExprHelper::projectionLabel(const Expr* expression,
     if(!expression)return {"",0};
     if(const auto* column=dynamic_cast<const ColumnRefExpr*>(expression))return {column->column,2};
     if(const auto* call=dynamic_cast<const FunctionCallExpr*>(expression)) {
+        // The parser represents these predicates with function nodes.
+        // They have no output name to inherit, including through a cast.
+        if (call->schema.empty() && call->args.size() == 3 &&
+            (betweenSyntax(*call) || call->funcName == "LIKE ESCAPE" ||
+             call->funcName == "NOT LIKE ESCAPE" || call->funcName == "ILIKE ESCAPE" ||
+             call->funcName == "NOT ILIKE ESCAPE" || call->funcName == "SIMILAR TO ESCAPE" ||
+             call->funcName == "NOT SIMILAR TO ESCAPE"))
+            return {"", 0};
         // SQL function identity is independent of its spelling or arity.
         // Only the actual CaseExpr below owns CASE's ELSE-name rules; the
         // legacy SelectExpr evaluator wrapper has its own display contract.
