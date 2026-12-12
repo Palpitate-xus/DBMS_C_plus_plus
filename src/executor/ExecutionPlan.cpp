@@ -46,6 +46,7 @@
 #include "commands/AnalyzedRangeInput.h"
 #include "types/jsonb.h"
 #include "common/TemporalStorageCodec.h"
+#include "commands/StoredIndexOwnership.h"
 #include "commands/StoredZonedClockPredicate.h"
 #include "commands/StoredRecordArrayPoint.h"
 #include "access/BPTree.h"
@@ -6012,6 +6013,7 @@ private:
     size_t slot_;
     uint64_t relationId_;
     std::optional<CorrelatedKey> correlated_;
+    bool secondaryLiteral_;
     OpPtr fallback_, heapFilter_;
     std::unique_ptr<IndexScanOp> index_;
     std::optional<SnapshotIndexRow> snapshotRow_;
@@ -6020,7 +6022,7 @@ private:
 
     bool sameKey(const TableSchema& schema) const {
         if (schema.partitionType != TableSchema::PartitionType::None ||
-            (type_ != "timetz" && !isSingleColumnPrimaryKey(schema, column_))) return false;
+            (!secondaryLiteral_ && type_ != "timetz" && !isSingleColumnPrimaryKey(schema, column_))) return false;
         if (correlated_ && (schema.physicalRelationId != relationId_ ||
             schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
             !(storedIntegerField(schema, correlated_->innerColumn) == correlated_->field) ||
@@ -6033,6 +6035,10 @@ private:
         if (!key || key->isArray || key->isUnsigned || !key->domainName.empty() ||
             key->generatedKind || ExprHelper::canonicalResultTypeName(key->dataType) != type_)
             return false;
+        if (secondaryLiteral_)
+            return schema.physicalRelationId == relationId_ &&
+                !isSingleColumnPrimaryKey(schema, column_) &&
+                completeStoredRangeIndex(*engine_, database_, schema, *key);
         return type_ != "timetz" || (schema.physicalRelationId == relationId_ &&
             completeStoredZonedClockIndex(*engine_, database_, schema, *key));
     }
@@ -6073,11 +6079,11 @@ public:
     PreparedParameterIndexScanOp(StorageEngine* engine, std::string database,
         std::string table, std::string column, std::string type,
         std::shared_ptr<PreparedQuery> query, size_t slot, OpPtr fallback,
-        uint64_t relationId = 0, std::optional<CorrelatedKey> correlated = {})
+        uint64_t relationId = 0, std::optional<CorrelatedKey> correlated = {}, bool secondaryLiteral = false)
         : engine_(engine), database_(std::move(database)), table_(std::move(table)),
           column_(std::move(column)), type_(std::move(type)), query_(std::move(query)),
           slot_(slot), relationId_(relationId), correlated_(std::move(correlated)),
-          fallback_(std::move(fallback)) {}
+          secondaryLiteral_(secondaryLiteral), fallback_(std::move(fallback)) {}
     ~PreparedParameterIndexScanOp() override {
         if (opened_) try { close(); } catch (...) {}
     }
@@ -8909,6 +8915,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
         return heap();
     const auto table = physical->tableName();
     const bool zonedClock = type == "timetz";
+    const bool secondaryLiteral = !zonedClock && !isSingleColumnPrimaryKey(schema, key.dataName);
     if (zonedClock) {
         const auto& declaration = column->binding->typeMetadata;
         if (typeid(*physical) != typeid(TableScanOp) || table != schema.tablename ||
@@ -8916,8 +8923,16 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
             equality->preparedSubquery || column->generatedRead || column->generatedBaseDeclaration ||
             !declaration || declaration->actualOid != 1266 || declaration->codecOid != 1266 ||
             !select->locking.empty() || !completeStoredZonedClockIndex(*engine, database, schema, key)) return heap();
-    } else if ((type != "smallint" && type != "integer" && type != "bigint") ||
-               !isSingleColumnPrimaryKey(schema, key.dataName)) return heap();
+    } else if (type != "smallint" && type != "integer" && type != "bigint") {
+        return heap();
+    } else if (secondaryLiteral) {
+        // Only exact, typed constants on a complete, unambiguous B-tree.
+        // Recheck ownership at open under the relation lock, just like TIMETZ.
+        if (parameter || typeid(*physical) != typeid(TableScanOp) || table != schema.tablename ||
+            equality->rowComparison || equality->preparedSubquery || column->generatedRead ||
+            column->generatedBaseDeclaration || !select->locking.empty() ||
+            !completeStoredRangeIndex(*engine, database, schema, key)) return heap();
+    }
     if (!parameter) {
         std::optional<ExprValue> value;
         if (zonedClock) {
@@ -8930,7 +8945,8 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
         auto frozen = std::make_shared<PreparedQuery>();
         frozen->parameters.push_back(*value);
         return std::make_unique<PreparedParameterIndexScanOp>(engine, database, table,
-            key.dataName, type, std::move(frozen), 0, std::move(source), schema.physicalRelationId);
+            key.dataName, type, std::move(frozen), 0, std::move(source), schema.physicalRelationId,
+            std::nullopt, secondaryLiteral);
     }
     if (parameter->origin != ParameterOrigin::StatementInput ||
         parameter->slot >= query->parameters.size() ||

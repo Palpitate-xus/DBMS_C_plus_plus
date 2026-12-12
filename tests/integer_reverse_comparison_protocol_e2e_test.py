@@ -71,6 +71,14 @@ def main():
                 if 'IndexScan' not in json.dumps(document):failures.append(('physical index owner changed',predicate,document))
             if rows!=1:failures.append(('executed EXPLAIN predicate',predicate,rows,document))
         query('SELECT "r I".id FROM '+table+' AS "r I" WHERE \'1\'="r I"."q I" ORDER BY "r I".id',[['1']],[23])
+        # A non-unique secondary key must return every matching row, and
+        # a partial index must never become the only source for this query.
+        query('INSERT INTO '+table+' VALUES(4,1,1,1),(5,-7,-7,-7)')
+        query("SELECT id FROM "+table+" WHERE '1'=i ORDER BY id",[['1'],['4']],[23])
+        execute("SELECT id FROM "+table+" WHERE '-7'=i",[['5']])
+        query('CREATE INDEX reverse_partial ON '+table+'(b) WHERE id<3')
+        query("SELECT id FROM "+table+" WHERE '1'=b ORDER BY id",[['1'],['4']],[23])
+        query("SELECT id FROM "+table+" WHERE '-7'=b",[['5']],[23])
         print('INTEGER_REVERSE_COMPLETE',controls,'failures',len(failures),failures,flush=True)
         assert not failures,failures
     finally:
