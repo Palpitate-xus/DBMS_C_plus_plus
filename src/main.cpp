@@ -20633,8 +20633,8 @@ static bool executePgStatActivityQuery(const string& rawSql,
         throw dbms::DbError("42601", "pg_stat_activity query has no projection");
     validate(select->whereClause.get());
     if (select->whereClause) {
-        const string predicateType = dbms::ExprHelper::inferResultType(
-            select->whereClause->toString(), hints);
+        const string predicateType = dbms::ExprHelper::inferParsedInputType(
+            select->whereClause.get(), hints);
         if (predicateType != "boolean" && predicateType != "bool")
             throw dbms::DbError("42804", "argument of WHERE must be type boolean");
     }
@@ -20933,7 +20933,7 @@ static bool executePgDatabaseQuery(const string& rawSql,
         const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(item.expr.get());
         const bool count = call && toLower(call->funcName) == "count";
         const string type = count ? "bigint" :
-            dbms::ExprHelper::inferResultType(item.expr->toString(), hints);
+            dbms::ExprHelper::inferParsedInputType(item.expr.get(), hints);
         output.push_back({item.expr.get(),
                           item.alias.empty() ? header(item.expr.get())
                                              : decodeQuotedIdentifier(item.alias),
@@ -30004,6 +30004,16 @@ static bool executeInternal(const string& rawSql, Session& s,
             const bool columnAliases = originalSelect && originalSelect->fromClause &&
                 originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
                 !originalSelect->fromClause->columnAliases.empty();
+            if (columnAliases && originalSelect->ctes.empty()) {
+                dbms::CatalogManager::QualifiedName source;
+                // These providers omit PostgreSQL's leading datid/oid.
+                // Do not rename pid/datname as if they were column one.
+                if (dbms::CatalogManager::parseQualifiedName(
+                        originalSelect->fromClause->tableName, source, true) &&
+                    source.schema == "pg_catalog" &&
+                    (source.name == "pg_stat_activity" || source.name == "pg_database"))
+                    throw dbms::DbError("0A000", "catalog column alias lists require the complete source schema");
+            }
             if(hasPlannedMath || columnAliases || requiresParsedValueBinding(selectSyntax.stmt.get()) ||
                requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::Window)) {
                 auto query=make_shared<dbms::PreparedQuery>(prepareRuntimeValueDeclaration(s, effectiveRawSql));

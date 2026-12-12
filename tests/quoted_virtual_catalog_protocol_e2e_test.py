@@ -59,7 +59,12 @@ def main():
                 r.query('SELECT wrong.' + field + ' AS v FROM ' + source + ' WHERE FALSE', state='42P01')
                 # Full PostgreSQL catalog schemas are not fabricated here.
                 r.query('SELECT * FROM ' + source + ' WHERE FALSE', state=None if reference else '0A000')
-                if catalog != 'pg_type':
+                if catalog in ('pg_class', 'pg_settings'):
+                    # The bound catalog prefix is real: oid for pg_class,
+                    # name for pg_settings. Check its type on an empty result.
+                    r.query('SELECT renamed FROM ' + source + ' AS q(renamed) WHERE FALSE',
+                            rows=[], oids=[26 if catalog == 'pg_class' else 25])
+                elif catalog != 'pg_type':
                     # Legacy typed subsets do not own full PG ordinal alias
                     # metadata; reject instead of shifting supported fields.
                     r.query('SELECT renamed FROM ' + source + ' AS q(renamed) WHERE FALSE',
