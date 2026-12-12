@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 单表整数分组采用列投影
+
+普通单表上，仅用有符号整数列的适用分组可以避开同一行中未使用的变长值。已有的分组批次和临时文件支持在 `work_mem` 较小时继续使用。`QRY-07` 和 `FUNC-02` 保持部分实现。通用分组仍按行求值，和 PostgreSQL 的计划选择以及 DuckDB 的批量执行都有差距。[测试](test-report.md#stored-group-projection-20261212) · [耗时](performance-report-2026-10-30.md#stored-group-projection-cost-20261212)
+
 ## 2026-12-12 · 整数算式可随单表汇总求值
 
 普通单表的适用汇总可以直接计算有符号整数算式，例如 `SUM(qty*price)`，并按每个运算的声明类型检查范围。`FUNC-02` 和 `QRY-07` 保持部分实现。分组、窗口、去重和需要通用类型转换的汇总还有各自的执行成本。[测试](test-report.md#stored-integer-expression-20261212) · [耗时](performance-report-2026-10-30.md#stored-integer-expression-cost-20261212)

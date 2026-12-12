@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack
 from decimal import Decimal
+import json
 import socket
 from struct import pack
 import sys
@@ -291,6 +292,100 @@ def check_integer_expressions(wire, peer, *, check_plan):
     wire.command("RESET ROLE", "RESET")
 
 
+def check_grouped_projection(wire, peer, *, check_plan):
+    table = "stored_group_orders"
+    wire.command(f"CREATE TABLE {table}(id integer,shop smallint,qty integer,price bigint,note text)", "CREATE TABLE")
+    query = (f"SELECT shop,count(*) AS n,sum(qty*price) AS total FROM {table} "
+             "GROUP BY shop ORDER BY shop NULLS LAST")
+    fields = [("shop", 21), ("n", 20), ("total", 1700)]
+    wire.query(query, rows=[], fields=fields, tag="SELECT 0")
+    wire.command(f"""INSERT INTO {table} VALUES
+        (1,-32768,2,7,repeat('long',5000)),(2,-32768,NULL,9,NULL),
+        (3,32767,3,10,'abc'),(4,NULL,5,11,NULL),
+        (5,NULL,7,12,'aa'),(6,32767,-1,13,'x')""", "INSERT 0 6")
+    initial = [("-32768", "2", "14"), ("32767", "2", "17"), (None, "2", "139")]
+    wire.query(query, rows=initial, fields=fields, tag="SELECT 3")
+    filtered = query.replace("GROUP BY", "WHERE id>1 GROUP BY")
+    wire.query(filtered, rows=[("-32768", "1", None), *initial[1:]], fields=fields, tag="SELECT 3")
+    pair = (f"SELECT shop,qty%2 AS parity,count(*) AS n,sum(qty+0) AS total FROM {table} WHERE id>1 "
+            "GROUP BY 1,2 ORDER BY 1 NULLS LAST,2 NULLS LAST")
+    wire.query(pair, rows=[("-32768", None, "1", None), ("32767", "-1", "1", "-1"),
+                           ("32767", "1", "1", "3"), (None, "1", "2", "12")],
+               fields=[("shop", 21), ("parity", 23), ("n", 20), ("total", 20)], tag="SELECT 4")
+    wire.query(f"SELECT shop,sum(qty*2147483647) FROM {table} WHERE id=1 GROUP BY shop", state="22003", tag=None)
+    distinct = (f"SELECT shop AS store,count(DISTINCT qty) AS n,sum(qty+0) FILTER (WHERE price<12) AS total FROM {table} "
+                "GROUP BY 1 HAVING count(*)=2 ORDER BY 1 NULLS LAST")
+    wire.query(distinct, rows=[("-32768", "1", "2"), ("32767", "2", "3"), (None, "2", "5")],
+               fields=[("store", 21), ("n", 20), ("total", 20)], tag="SELECT 3")
+    rollup = (f"SELECT shop,grouping(shop) AS g,sum(qty+0) AS total FROM {table} "
+              "GROUP BY ROLLUP(shop) ORDER BY g,shop NULLS LAST")
+    wire.query(rollup, rows=[("-32768", "0", "2"), ("32767", "0", "2"), (None, "0", "12"), (None, "1", "16")],
+               fields=[("shop", 21), ("g", 23), ("total", 20)], tag="SELECT 4")
+    text = (f"SELECT shop,count(*) AS n,sum(octet_length(note)) AS total FROM {table} "
+            "GROUP BY shop ORDER BY shop NULLS LAST")
+    wire.query(text, rows=[("-32768", "2", "20000"), ("32767", "2", "4"), (None, "2", "2")],
+               fields=[("shop", 21), ("n", 20), ("total", 20)], tag="SELECT 3")
+    direct = query.replace("qty*price", "qty")
+    wire.query(direct, rows=[("-32768", "2", "2"), ("32767", "2", "2"), (None, "2", "12")],
+               fields=[("shop", 21), ("n", 20), ("total", 20)], tag="SELECT 3")
+    bound = (f"SELECT shop,sum(qty*$1) AS total FROM {table} WHERE id<5 "
+             "GROUP BY shop ORDER BY shop NULLS LAST")
+    name = b"grouped_parameter"
+    assert [kind for kind, _ in wire.exchange(wire.parse(bound, name, (23,)) + wire.packet(b"S"))] == [b"1", b"Z"]
+    for factor in (2, -3):
+        frames = wire.exchange(wire.bind(name, (pack("!i", factor),), result_format=1, input_formats=(1,)) +
+                               wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        expected = [[None if shop is None else pack("!h", shop), pack("!q", qty*factor)]
+                    for shop, qty in ((-32768, 2), (32767, 3), (None, 5))]
+        assert wire.client.data_row_values(frames) == expected, (bound, frames)
+        assert [(f[3], f[4], f[6]) for f in wire.client.row_description_fields(frames)] == [(21, 2, 1), (20, 8, 1)]
+        assert frames[-2:] == [(b"C", b"SELECT 3\0"), (b"Z", b"I")]
+
+    wire.command("SET work_mem='64kB'", "SET")
+    wire.command("CREATE TABLE stored_group_spill(k bigint,qty integer,note text)", "CREATE TABLE")
+    wire.command("""INSERT INTO stored_group_spill
+        SELECT CASE WHEN i%17=0 THEN NULL ELSE i::bigint*4294967296 END,i,''
+        FROM generate_series(-320,319) AS g(i)""", "INSERT 0 640")
+    many = "SELECT k,count(*) AS n,sum(qty+0) AS total FROM stored_group_spill GROUP BY k ORDER BY k NULLS LAST"
+    nulls = [i for i in range(-320, 320) if i % 17 == 0]
+    expected = [(str(i * 4294967296), "1", str(i)) for i in range(-320, 320) if i % 17 != 0]
+    expected.append((None, str(len(nulls)), str(sum(nulls))))
+    wire.query(many, rows=expected, fields=[("k", 20), ("n", 20), ("total", 20)], tag=f"SELECT {len(expected)}")
+    if check_plan:
+        def group_plan(sql):
+            frames = wire.send_statements("EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) " + sql)
+            [[raw]] = wire.client.data_row_values(frames)
+            plan = json.loads(raw)["plan"]
+            while plan["nodeType"] not in ("TypedGroupAggregate", "GroupAggregate", "ParallelGroupAggregate"):
+                [plan] = plan["children"]
+            return plan
+
+        for sql in (query, filtered, pair, distinct, rollup):
+            plan = group_plan(sql)
+            assert plan.get("groupInput") == "selected integer columns", (sql, plan)
+        assert "groupInput" not in group_plan(text)
+        assert group_plan(direct)["nodeType"] != "TypedGroupAggregate"
+        spilled = group_plan(many)
+        assert spilled.get("groupInput") == "selected integer columns", spilled
+        assert int(spilled["groupSpilledRows"]) > 0 and int(spilled["groupBatches"]) > 1, spilled
+    wire.command("RESET work_mem", "RESET")
+
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query(query, rows=initial, fields=fields, tag="SELECT 3", ready=b"T")
+    peer.command(f"UPDATE {table} SET qty=4 WHERE id=1", "UPDATE 1")
+    wire.query(query, rows=initial, fields=fields, tag="SELECT 3", ready=b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+    updated = [("-32768", "2", "28"), *initial[1:]]
+    wire.query(query, rows=updated, fields=fields, tag="SELECT 3")
+    wire.command(f"GRANT SELECT (shop,qty,price) ON {table} TO stored_aggregate_reader", "GRANT")
+    wire.command(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    wire.command(f"CREATE POLICY group_visibility ON {table} FOR SELECT USING (id=1)", "CREATE POLICY")
+    wire.command("SET ROLE stored_aggregate_reader", "SET")
+    wire.query(query, rows=[("-32768", "1", "28")], fields=fields, tag="SELECT 1")
+    wire.query(text, state="42501", tag=None)
+    wire.command("RESET ROLE", "RESET")
+
+
 def main():
     reference = "--reference18" in sys.argv
     client = runner.load_protocol_client()
@@ -315,7 +410,8 @@ def main():
         check_integer_reductions(wire, peer, check_plan=not reference)
         check_text_reductions(wire, peer, check_plan=not reference)
         check_integer_expressions(wire, peer, check_plan=not reference)
-        print("Stored counts, integer expressions and text-length reductions passed")
+        check_grouped_projection(wire, peer, check_plan=not reference)
+        print("Stored counts, grouped inputs, integer expressions and text-length reductions passed")
 
 
 if __name__ == "__main__":

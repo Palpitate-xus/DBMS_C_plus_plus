@@ -2041,15 +2041,21 @@ class PreparedAggregateOp final : public Operator {
                 else if (!key.equality) hashes.push_back("V" + std::to_string(value.value.size()) + ":" + value.value);
                 else if (!key.equality->hashable) hashes.emplace_back("V;");
                 else {
-                    const auto normalized = state_->evaluator.coerceComparison(*key.equality, value, true);
+                    std::optional<ExprValue> coerced;
+                    if (value.typeName != key.equality->leftType || !isSignedIntegerOrderType(value.typeName))
+                        coerced = state_->evaluator.coerceComparison(*key.equality, value, true);
+                    const auto& normalized = coerced ? *coerced : value;
                     const auto integer = isSignedIntegerOrderType(normalized.typeName)
                         ? integerSortKey(normalized) : std::nullopt;
-                    std::string field;
                     if (integer) {
-                        const auto digits = std::to_string(*integer);
-                        field = "V" + std::to_string(digits.size()) + ":" + digits;
-                    } else field = ExprEvaluator::comparisonHashKey(*key.equality, normalized, true);
-                    hashes.push_back("V" + std::to_string(field.size()) + ":" + field);
+                        // The tag and fixed length preserve composite-key boundaries,
+                        // including NULLs. Spill keys already carry their byte count.
+                        auto& field = hashes.emplace_back(1, 'I');
+                        field.append(reinterpret_cast<const char*>(&*integer), sizeof(*integer));
+                    } else {
+                        const auto field = ExprEvaluator::comparisonHashKey(*key.equality, normalized, true);
+                        hashes.push_back("V" + std::to_string(field.size()) + ":" + field);
+                    }
                 }
             }
             inputs.clear();
@@ -2277,6 +2283,8 @@ public:
         std::map<std::string, std::string> result;
         if (!state_->groupSets.empty())
             result.emplace("groupingSets", std::to_string(state_->groupSets.size()));
+        if (!state_->groupSets.empty() && !state_->projectedPhysicalColumns.empty())
+            result.emplace("groupInput", "selected integer columns");
         if (integerSpoolRows_) {
             result.emplace("integerDistinctSort", integerSpilled_ ? "external merge" : "memory");
             result.emplace("integerDistinctSpoolRows", std::to_string(integerSpoolRows_));
@@ -7022,8 +7030,14 @@ bool QueryPlanner::supportsStoredCountSelect(const SelectStmt& select) {
     return supportsStoredHeapAggregate(select, true);
 }
 
+static bool supportsProjectedGrouping(const SelectStmt& select) {
+    return select.groupingClause && select.fromClause && select.fromClause->type == FromItem::Type::Table &&
+        select.setOp == SetOp::None && select.ctes.empty() && select.locking.empty() &&
+        select.distinctOn.empty() && select.windowDefs.empty() && !select.existsTargetPrunable;
+}
+
 bool QueryPlanner::supportsStoredHeapAggregateSelect(const SelectStmt& select) {
-    return supportsStoredHeapAggregate(select, false);
+    return supportsStoredHeapAggregate(select, false) || supportsProjectedGrouping(select);
 }
 
 struct StoredIntegerExpression {
@@ -7201,9 +7215,13 @@ static bool supportsStoredAggregateHeap(const TableSchema& schema) {
         !schema.rowLevelSecurity && !schema.forceRowLevelSecurity;
 }
 
+static std::vector<bool> storedGroupingColumns(const SelectStmt&, const TableSchema&, size_t source);
+
 bool QueryPlanner::usesStoredHeapAggregateSource(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal) {
-    if (!supportsStoredHeapAggregateSelect(select) || !supportsStoredAggregateHeap(schema) ||
+    if (select.groupingClause) return supportsStoredAggregateHeap(schema) && schema.hasVariableLength() &&
+        !storedGroupingColumns(select, schema, sourceOrdinal).empty();
+    if (!supportsStoredHeapAggregate(select, false) || !supportsStoredAggregateHeap(schema) ||
         !bindStoredWhere(engine, database, schema, sourceOrdinal, select.whereClause.get(), nullptr, true)) return false;
     ExprEvaluator evaluator;
     evaluator.setCurrentDB(database);
@@ -8726,7 +8744,8 @@ OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& database
 
 // A projection is safe only if every source column of this expression is known.
 template <class Record>
-static bool visitBoundInputColumns(Expr* expression, const TableSchema& schema, size_t sourceOrdinal, Record record) {
+static bool visitBoundInputColumns(Expr* expression, const TableSchema& schema, size_t sourceOrdinal, Record record,
+                                   bool grouped = false) {
     bool complete = true;
     const auto visit = [&](const auto& self, Expr* value) -> void {
         if (!value || !complete) return;
@@ -8750,8 +8769,17 @@ static bool visitBoundInputColumns(Expr* expression, const TableSchema& schema, 
                 return;
             case ExprType::FunctionCall: {
                 const auto& call = static_cast<const FunctionCallExpr&>(*value);
-                if (call.hasOver || call.setReturning || call.filter || !call.orderBy.empty() ||
-                    !call.aggregateOrderKeys.empty()) { complete = false; return; }
+                if (call.hasOver || call.setReturning || !call.orderBy.empty() ||
+                    (!grouped && (call.filter || !call.aggregateOrderKeys.empty()))) { complete = false; return; }
+                if (grouped && call.args.size() == 1 && call.namedArgs.empty() &&
+                    aggregate_type_detail::builtinName(&call) == "count") {
+                    const auto* argument = dynamic_cast<const LiteralExpr*>(call.args.front().get());
+                    if (argument && !argument->preparedSubquery && argument->value == "*") {
+                        self(self, call.filter.get());
+                        for (const auto& key : call.aggregateOrderKeys) self(self, key.expr.get());
+                        return;
+                    }
+                }
                 break;
             }
             case ExprType::UnaryOp: case ExprType::BinaryOp: case ExprType::CaseExpr:
@@ -8766,6 +8794,63 @@ static bool visitBoundInputColumns(Expr* expression, const TableSchema& schema, 
     };
     visit(visit, expression);
     return complete;
+}
+
+static std::vector<bool> storedGroupingColumns(const SelectStmt& select, const TableSchema& schema, size_t source) {
+    if (!supportsProjectedGrouping(select)) return {};
+    std::vector<bool> columns(schema.len(), false);
+    const auto record = [&](const ColumnRefExpr& column) {
+        const auto index = column.binding->columnOrdinal;
+        if (!boundStoredPredicateColumn(&column, schema, source) || !storedIntegerField(schema, index)) return false;
+        columns[index] = true;
+        return true;
+    };
+    const auto visit = [&](Expr* expression) { return visitBoundInputColumns(expression, schema, source, record, true); };
+    const auto key = [&](Expr* expression, bool orderBy) {
+        const auto* column = dynamic_cast<const ColumnRefExpr*>(expression);
+        if (column && !column->preparedSubquery && column->schema.empty() && column->table.empty() &&
+            !column->isWildcard) {
+            // ORDER BY prefers a SELECT output. GROUP BY prefers a column
+            // of the source, even when another output uses the same name.
+            const bool mayUseOutput = orderBy || (!column->binding &&
+                std::none_of(schema.cols.begin(), schema.cols.end(), [&](const auto& field) {
+                    return field.dataName == column->column;
+                }));
+            if (mayUseOutput && std::any_of(select.selectList.begin(), select.selectList.end(), [&](const auto& item) {
+                if (!item.alias.empty()) return item.alias == column->column;
+                const auto* ref = dynamic_cast<const ColumnRefExpr*>(item.expr.get());
+                return ref && ref->column == column->column;
+            })) return true;
+        }
+        return visit(expression);
+    };
+    for (const auto& item : select.selectList) if (!visit(item.expr.get())) return {};
+    for (const auto& item : select.groupBy) if (!key(item.get(), false)) return {};
+    for (const auto& item : select.orderBy) if (!key(item.expr.get(), true)) return {};
+    if (!visit(select.whereClause.get()) || !visit(select.having.get())) return {};
+    return columns;
+}
+
+bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select) {
+    if (!supportsProjectedGrouping(select) || !supportsPreparedSelectShape(select, false, true)) return false;
+
+    // The legacy reducer only has a column ordinal. A computed argument
+    // must be evaluated by the typed plan, even when it reads a text column.
+    const auto computed = [](const Expr* expression) {
+        return groupingExpressionContains(expression, [](const Expr& value) {
+            const auto* call = dynamic_cast<const FunctionCallExpr*>(&value);
+            if (!call || call->args.size() != 1 || call->hasOver || !storedHeapAggregateKind(*call)) return false;
+            const auto* input = call->args.front().get();
+            const auto* literal = dynamic_cast<const LiteralExpr*>(input);
+            return !dynamic_cast<const ColumnRefExpr*>(input) && (!literal || literal->value != "*");
+        });
+    };
+    return computed(select.having.get()) ||
+        std::any_of(select.selectList.begin(), select.selectList.end(), [&](const auto& item) {
+            return computed(item.expr.get());
+        }) || std::any_of(select.orderBy.begin(), select.orderBy.end(), [&](const auto& key) {
+            return computed(key.expr.get());
+        });
 }
 
 static std::vector<bool> projectedIndexReadColumns(const PreparedSelectState& state) {
@@ -9709,6 +9794,19 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     const auto* btreeSource = dynamic_cast<const StoredBtreeRangeScanOp*>(source.get());
     if (!dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get()) &&
         !(btreeSource && btreeSource->projectsStoredColumns())) state->projectedPhysicalColumns.clear();
+    if (!state->sourceContexts && !state->groupSets.empty() && state->groupedChildren.empty() &&
+        supportsStoredAggregateHeap(sourceSchema) && sourceSchema.hasVariableLength()) {
+        TableScanOp* groupedScan = nullptr;
+        if (typeid(*source) == typeid(TableScanOp)) groupedScan = static_cast<TableScanOp*>(source.get());
+        if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(source.get())) groupedScan = filtered->tableScan();
+        if (groupedScan && groupedScan->tableName() == sourceSchema.tablename) {
+            auto projection = storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal);
+            if (!projection.empty()) {
+                state->projectedPhysicalColumns = std::move(projection);
+                groupedScan->groupingProjectionSchema_ = std::shared_ptr<const TableSchema>(state, &state->schema);
+            }
+        }
+    }
     state->preparePhysicalProjection();
     if (state->physicalProjection) {
         if (typeid(*source) == typeid(TableScanOp))
@@ -9740,7 +9838,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     StoredPredicates aggregateWhere;
     std::vector<StoredHeapAggregate> storedAggregates;
     if (state->aggregates.size() == select->selectList.size() &&
-        supportsStoredHeapAggregateSelect(*select) && supportsStoredAggregateHeap(sourceSchema)) {
+        supportsStoredHeapAggregate(*select, false) && supportsStoredAggregateHeap(sourceSchema)) {
         // If a key range is too broad, its heap fallback still has the
         // ordinary count cursor. An accepted index page never opens that cursor.
         auto* countInput = source.get();
@@ -11243,6 +11341,15 @@ bool TableScanOp::open() {
     }
     tableLockHeld_ = true;
     tbl_ = engine_->getTableSchema(dbname_, tablename_);
+    if (groupingProjectionSchema_) {
+        const auto& planned = *groupingProjectionSchema_;
+        if (!supportsStoredAggregateHeap(tbl_) || tbl_.physicalRelationId != planned.physicalRelationId ||
+            tbl_.len() != planned.len() || !std::equal(tbl_.cols.begin(), tbl_.cols.end(), planned.cols.begin(),
+                [](const Column& current, const Column& expected) {
+                    return current.dataName == expected.dataName && current.isNull == expected.isNull &&
+                        compatibleInheritedField(current, expected);
+                })) throw DbError("40001", "grouped scan layout changed before reading");
+    }
     rows_.clear();
     bufferedNulls_.clear();
     lastBufferedNullsValid_ = false;
@@ -11470,7 +11577,7 @@ bool TableScanOp::nextRow(std::string& outRow, const TableSchema* projection,
             ok = detail::decodeStoredRowProjection(*engine_, dbname_, row.data,
                     *projection, lastNulls_, *selected, *cells, *nulls);
             outRow = std::move(row.data);
-        } else if (readProjectedInputs_ || storedInputsOnly) {
+        } else if (readProjectedInputs_ || groupingProjectionSchema_ || storedInputsOnly) {
             outRow = std::move(row.data);
         } else {
             // The cursor already captured this exact tuple's physical NULL

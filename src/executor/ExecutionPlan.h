@@ -360,6 +360,7 @@ private:
     bool scanPartitionsOnDemand_ = false;
     bool readVisibleRowsOnly_ = false;
     bool readProjectedInputs_ = false;
+    std::shared_ptr<const TableSchema> groupingProjectionSchema_;
     bool lastBufferedNullsValid_ = false;
     size_t pos_ = 0;
     int64_t lastRid_ = 0;
@@ -1436,6 +1437,7 @@ public:
     static bool usesDeclaredFilterCollations(const SelectStmt& select, const TableSchema& schema);
     static bool supportsStoredCountSelect(const SelectStmt& select);
     static bool supportsStoredHeapAggregateSelect(const SelectStmt& select);
+    static bool supportsPreparedHeapGrouping(const SelectStmt& select);
     static bool usesStoredHeapAggregateSource(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal);
     static bool supportsPreparedSourceSelectPlan(const SelectStmt& select, bool selectBodyOnly = false);

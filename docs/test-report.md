@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="stored-group-projection-20261212"></a>
+
+## 2026-12-12 · 普通单表分组的算式与列读取
+
+旧版 `fe4c69a7` 在普通 `GROUP BY` 上可把 `SUM(qty*price)` 算成零，普通协议还可能把列类型报告为 `text`。测试使用 `integer` 数量和 `bigint` 单价，核对空表返回的 `numeric` 类型，以及各组的实际乘积总和。PostgreSQL 18.6 作为普通和扩展协议的对照。
+
+两种协议对照通过。测试还检查双列分组键、带符号的宽整数、空键、`ROLLUP` 合计、去重、整数溢出、筛选和二进制参数重绑。用 `work_mem='64kB'` 和 640 行测试表确认分组实际写出临时批次，结果与对照一致。测试核对执行计划使用所需的整数列，需要读取长文本的查询按原规则取值。另对照了直接按列求和的结果和执行计划，以及可重复读和行级安全下的分组结果。组合分组 64 项、分组溢出 34 项、分组集 37 项、全表汇总 125 项以及继承分组的低内存排序回归均通过。
+
+在 ext4 和 tmpfs 上分别交替使用两代程序写入和恢复，覆盖两个版本方向和两种协议，共 8 组。重启后核对分组总和、已提交和未提交的修改、长文本、索引和离线校验。读取端为旧版时，查询加了常量排序项来使用旧版已有的按类型分组执行器。受测新版程序 SHA-256 为 `64ed2e62a54bbf580da73202cc8021aa6402a3588868c0d621742448d671f315`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/stored_column_count_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/stored_column_count_protocol_e2e_test.py --extended
+```
+
+[协议与执行计划测试](../tests/stored_column_count_protocol_e2e_test.py) · [已有分组溢出测试](../tests/composed_group_spill_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#stored-group-projection-cost-20261212)
+
 <a id="stored-integer-expression-20261212"></a>
 
 ## 2026-12-12 · 在汇总中计算整数算式

@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 分组统计时只取需要的列
+
+PostgreSQL 18.6 可以选择哈希分组，超出内存预算时把尚未建立的分组写入磁盘批次。SQLite 3.51.1 的无索引示例用临时 B 树做 `GROUP BY`。DuckDB 2.0.1 的对应计划只读取编号和数量，小范围编号可直接定位分组，大量分组时有可换出的哈希表。[PostgreSQL 分组源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 查询计划](https://www.sqlite.org/eqp.html) · [DuckDB 外部分组](https://duckdb.org/2024/03/29/external-aggregation)
+
+在 PostgreSQL 18.6 上用 20,000 行和 4,000 个整数分组实际执行，`work_mem='4MB'` 时一个批次占用 409 KiB，`work_mem='64kB'` 时执行了五个批次，使用 680 KiB 临时磁盘空间。
+
+本库从普通单表的分组汇总中修复了 `SUM(qty*price)` 等算式求值。适用的查询只读取实际用到的整数列，不取回其他列的外置文本。整数以固定宽度进入分组键。分组状态和临时文件仍由通用汇总执行器维护。[测试](test-report.md#stored-group-projection-20261212) · [耗时](performance-report-2026-10-30.md#stored-group-projection-cost-20261212)
+
 ## 2026-12-12 · 边读表边汇总整数算式
 
 PostgreSQL 18.6 在汇总中一起执行参数计算和汇总状态更新。整数算式检查中间结果能否用该步的整数类型表示。SQLite 3.51.1 的 `EXPLAIN` 显示 `Column`、`Multiply` 和 `AggStep` 在同一循环，但整数超出 64 位范围时算术可转为浮点。DuckDB 2.0.1 顺序扫描只投影乘法用到的列，投影算完再求和，示例中的 `SUM(INTEGER * SMALLINT)` 返回 `HUGEINT`。DuckDB 的 `/` 对两整数返回浮点值。[PostgreSQL 汇总源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [PostgreSQL 整数源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/int.c) · [SQLite 表达式规则](https://sqlite.org/lang_expr.html) · [DuckDB 算术规则](https://duckdb.org/docs/current/sql/functions/numeric)

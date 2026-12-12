@@ -6095,6 +6095,7 @@ static bool hasValuesOperand(const dbms::Stmt* statement) {
 static bool explainPreparedReadQuery(Session&,const string&,
     const ExplainStatementOptions&,bool,
     shared_ptr<dbms::PreparedQuery> = {});
+static shared_ptr<dbms::PreparedQuery> prepareHeapGrouping(Session&, const string&, const dbms::SelectStmt*);
 static bool explainPreparedDmlQuery(Session&,const string&,
     const ExplainStatementOptions&,bool);
 
@@ -6357,6 +6358,8 @@ static bool handleExplain(const string& sql, Session& s) {
     auto* explainedSelect = explained.success ? dynamic_cast<dbms::SelectStmt*>(explained.stmt.get()) : nullptr;
     if (dbms::usesComposedGrouping(explainedSelect))
         return explainPreparedReadQuery(s, inner, opts, isJson);
+    if (auto query = prepareHeapGrouping(s, inner, explainedSelect))
+        return explainPreparedReadQuery(s, inner, opts, isJson, std::move(query));
     if (explainedSelect && dbms::groupingUsesTimestampComparison(*explainedSelect, false)) {
         auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(s.currentDB, inner));
         const auto& bound = static_cast<const dbms::SelectStmt&>(*query->ast);
@@ -7341,6 +7344,25 @@ static dbms::PreparedQuery prepareWindowSourceQuery(Session& s, const string& st
             }
             return nullopt;
         });
+}
+
+static shared_ptr<dbms::PreparedQuery> prepareHeapGrouping(Session& session, const string& sql,
+        const dbms::SelectStmt* select) {
+    if (!select || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*select)) return {};
+    const auto table = resolveTableName(session, select->fromClause->tableName, true);
+    const auto schema = g_engine.getTableSchema(session.currentDB, table);
+    if (schema.tablename.empty() || schema.tablename != table ||
+        schema.partitionType != dbms::TableSchema::PartitionType::None ||
+        (!select->fromClause->only && !dbms::inheritedTableDescendants(g_engine, session.currentDB, table).empty())) return {};
+    auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(session, sql));
+    const auto* bound = dynamic_cast<const dbms::SelectStmt*>(query->ast.get());
+    if (!bound || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*bound)) return {};
+    const auto range = find_if(query->sourceRanges.begin(), query->sourceRanges.end(), [&](const auto& entry) {
+        return entry.owner == bound && entry.source == bound->fromClause.get() && !entry.mergedUsing &&
+            !entry.cteStatement && !entry.viewQuery;
+    });
+    if (range == query->sourceRanges.end()) return {};
+    return query;
 }
 
 // Value traversal stays inside one query occurrence. Child statements keep
@@ -29776,6 +29798,12 @@ static bool executeInternal(const string& rawSql, Session& s,
             auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
             executePreparedReadReceiver(s, query);
             return false;
+        }
+        if (!groupPlan) {
+            if (auto query = prepareHeapGrouping(s, effectiveRawSql, originalSelect)) {
+                executePreparedReadReceiver(s, query);
+                return false;
+            }
         }
         if (originalSelect && dbms::groupingUsesTimestampComparison(*originalSelect, false)) {
             auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
