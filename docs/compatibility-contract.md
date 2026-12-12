@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 函数接收合并的返回结果
+
+可按行加锁的持久表执行 `MERGE ... RETURNING INTO` 时，函数在第二条结果后结束合并。`DO NOTHING` 和触发器跳过的记录不算返回结果。此前已处理的记录仍执行行级 `AFTER` 触发器，语句级 `AFTER` 触发器在读完结果后执行。此规则也适用于用 `WITH` 提供来源的合并。[测试](test-report.md#merge-returning-demand-20261212)
+
 ## 2026-12-12 · 触发器中的查询使用自身的读取条数
 
 普通表直接写入时，外层 `RETURNING INTO` 的两行读取规则只约束外层语句。触发器内的 `PERFORM` 读取该查询要求的记录，`LIMIT` 和 `SELECT INTO` 仍按各自的规则工作。覆盖行级触发器和读取 `NEW TABLE` 的语句级触发器。[测试](test-report.md#nested-trigger-read-demand-20261212)

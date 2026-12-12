@@ -22763,7 +22763,8 @@ class PreparedWithDmlRuntime {
                 selectPlan(const_cast<dbms::SelectStmt*>(select),outer,frames),output(statement));
         };
     }
-    dbms::DmlResult runMutation(dbms::Stmt* statement, const Frames& frames, bool planRootConstants = false) {
+    dbms::DmlResult runMutation(dbms::Stmt* statement, const Frames& frames, bool planRootConstants = false,
+                                size_t mergeReturningLimit = 0) {
         const auto* merge = dynamic_cast<const dbms::MergeStmt*>(statement);
         if (!merge)
             return dbms::executeBoundDml(statement,session_,query_,reader(frames),mutationSourceFactory(frames),
@@ -22848,7 +22849,7 @@ class PreparedWithDmlRuntime {
                 return dbms::QueryPlanner::makePreparedCursor(std::move(plan),output(child));
             }};
         };
-        return dbms::executeMergeWithSources(*executable,session_,inputs);
+        return dbms::executeMergeWithSources(*executable,session_,inputs,mergeReturningLimit);
     }
     void validate(dbms::Stmt* statement,const Frames& frames,bool planRootConstants=false) {
         if(auto* select=dynamic_cast<dbms::SelectStmt*>(statement)) {
@@ -23127,7 +23128,7 @@ public:
             return dbms::executeBoundDml(statement,session_,query_,reader(frames),mutationSourceFactory(frames),cursorFactory(frames),true,returningLimit);
         });
     }
-    dbms::DmlResult run() {
+    dbms::DmlResult run(size_t mergeReturningLimit = 0) {
         if(!root_)throw dbms::DbError("XX000","DML runtime requires a genuine DML envelope");
         Frames frames{definitions(root_->ctes,validation_.context())};
         for(auto& cte:root_->ctes) {
@@ -23141,7 +23142,7 @@ public:
             // their RETURNING rows. Only after that command succeeds do we
             // finish unused writers: an immediate primary error must not
             // execute a not-yet-started sequence/volatile producer.
-            auto result=runMutation(root_->statement.get(),frames,true);
+            auto result=runMutation(root_->statement.get(),frames,true,mergeReturningLimit);
             // A successful data-modifying CTE runs once and to completion,
             // even when its RETURNING output was not consumed (LIMIT 0).
             for(auto& cte:root_->ctes)if(cte.query->command!=dbms::SqlCommand::Select && cte.query->command!=dbms::SqlCommand::Values) {
@@ -24866,7 +24867,7 @@ static bool handlePreparedWithDml(const string& rawSql,Session& session,bool& ha
     if(!dynamic_cast<dbms::WithStmt*>(parsed.stmt.get()))return false;
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
     dbms::view_write::validate(session, *query);
-    PreparedWithDmlRuntime runtime(session,std::move(query));auto result=runtime.run();
+    PreparedWithDmlRuntime runtime(session,std::move(query));auto result=runtime.run(currentQueryRowDemand());
     handled=true;
     if(!result.columns.empty()) {
         for(const auto& name:result.columns)cout<<name<<' ';

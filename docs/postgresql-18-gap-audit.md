@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 合并按需生成 `RETURNING INTO` 的结果
+
+可按行加锁的持久表已接入按需匹配和写入，包括受测的 `WITH` 来源、混合动作和没有匹配来源的删除。结果达到两条时停止加锁、动作与返回值计算。来源和候选目标仍在执行前准备，临时表和行级安全策略等执行路径仍有差距。`DML-04`、`DML-05`、`CAT-18` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-returning-demand-cost-20261212)
+
+当来源子查询对 `generate_series(1,4)` 的每行调用序列，本库仍会计算四行来源，但只执行两次合并动作。PostgreSQL 18.6 在禁用哈希连接、归并连接及物化后使用嵌套循环，该计划每项各执行两次。按需读取来源仍有差距。
+
 ## 2026-12-12 · 触发器中的查询按自身要求读完结果
 
 修复外层 `RETURNING INTO` 限制触发器内独立查询的问题。已对照插入、更新和删除的行级触发器、单行更新的语句级触发器、显式 `LIMIT` 和 `SELECT INTO`。`CAT-18` 与 `FUNC-06` 保持部分实现。[测试](test-report.md#nested-trigger-read-demand-20261212) · [耗时](performance-report-2026-10-30.md#nested-trigger-read-demand-cost-20261212)
@@ -10,7 +16,7 @@
 
 ## 2026-12-12 · 单表删除按需生成 `RETURNING INTO` 结果
 
-未启用行级安全策略的普通非分区表已将直接删除接入两行读取。测试覆盖已处理与未处理行上的外键、并发行锁、删除后用同一主键写入，以及行级和语句级触发器。`DML-05` 和 `FUNC-06` 保持部分实现。带 `USING` 的删除、跨分区或继承表的删除、视图、行级安全策略以及 `MERGE` 仍需接入这一规则。[测试](test-report.md#delete-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#delete-returning-demand-cost-20261212)
+未启用行级安全策略的普通非分区表已将直接删除接入两行读取。测试覆盖已处理与未处理行上的外键、并发行锁、删除后用同一主键写入，以及行级和语句级触发器。`DML-05` 和 `FUNC-06` 保持部分实现。带 `USING` 的删除、跨分区或继承表的删除、视图和行级安全策略仍需接入这一规则。[测试](test-report.md#delete-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#delete-returning-demand-cost-20261212)
 
 同轮还用三个输入分别复测了直接插入和更新。两种操作均报 `P0003`，本库当时分别执行一次语句级 `AFTER` 触发器，PostgreSQL 18.6 两种操作均未执行。该行为已在随后修复。[插入和更新回归](test-report.md#returning-trigger-end-20261212)
 
@@ -20,7 +26,7 @@
 
 ## 2026-12-12 · 直接插入的 `RETURNING INTO` 只需求两条结果
 
-普通表直接插入已按需读取 `VALUES` 和查询来源，并在第二条实际返回记录后停止。已对照冲突动作、行级触发器、序列及返回表达式错误。`MERGE` 及其他插入执行路径仍需接入同样的按需读取。`DML-01` 和 `FUNC-06` 保持部分实现。函数内 `EXCEPTION` 处理块仍有差距，新旧本库都会将 `P0003` 向外传播。[测试](test-report.md#insert-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#insert-returning-demand-cost-20261212)
+普通表直接插入已按需读取 `VALUES` 和查询来源，并在第二条实际返回记录后停止。已对照冲突动作、行级触发器、序列及返回表达式错误。`DML-01` 和 `FUNC-06` 保持部分实现。函数内 `EXCEPTION` 处理块仍有差距，新旧本库都会将 `P0003` 向外传播。[测试](test-report.md#insert-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#insert-returning-demand-cost-20261212)
 
 ## 2026-12-12 · 按主键定位后执行同一子查询的其他条件
 
@@ -64,7 +70,7 @@
 
 ## 2026-12-12 · 合并更新可查询外层 `WITH`
 
-受测的合并更新可接收外层 `WITH` 的读结果和前置写入的 `RETURNING`。测试覆盖相关引用、非相关结果复用、行数和列数错误、保存点及异常重启。`DML-04` 和 `QRY-13` 保持部分实现。`EXPLAIN WITH ... MERGE` 与多行 `RETURNING INTO` 提前停止求值仍有缺口。[测试](test-report.md#with-merge-assignment-20261212) · [性能](performance-report-2026-10-30.md#with-merge-assignment-cost-20261212)
+受测的合并更新可接收外层 `WITH` 的读结果和前置写入的 `RETURNING`。测试覆盖相关引用、非相关结果复用、行数和列数错误、保存点及异常重启。`DML-04` 和 `QRY-13` 保持部分实现，`EXPLAIN WITH ... MERGE` 仍有缺口。[测试](test-report.md#with-merge-assignment-20261212) · [性能](performance-report-2026-10-30.md#with-merge-assignment-cost-20261212)
 
 ## 2026-12-12 · 用前置查询或写入结果合并记录
 
@@ -72,9 +78,9 @@
 
 ## 2026-12-12 · 函数可以在合并语句中引用参数
 
-受测的 `MERGE` 来源、匹配条件、动作和返回列可以引用过程变量。同名列按分支可见性检查，错误发生在执行来源之前。`FUNC-06` 仍为部分实现。多行 `RETURNING INTO` 提前停止求值的差异仍待修复。[测试](test-report.md#plpgsql-merge-variables-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-merge-variables-cost-20261212)
+受测的 `MERGE` 来源、匹配条件、动作和返回列可以引用过程变量。同名列按分支可见性检查，错误发生在执行来源之前。`FUNC-06` 仍为部分实现。[测试](test-report.md#plpgsql-merge-variables-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-merge-variables-cost-20261212)
 
-用三条匹配记录复测。更新表达式和返回表达式分别调用序列，第三次计算返回值时触发除零。本库执行三次更新与三次返回值计算，最终报告 `22012`。PostgreSQL 18.6 执行两次更新与两次返回值计算，最终报告 `P0003`。两库均恢复全部原始记录。
+当时用三条匹配记录复测。更新表达式和返回表达式分别调用序列，第三次计算返回值时触发除零。旧版执行三次更新与三次返回值计算，最终报告 `22012`。PostgreSQL 18.6 执行两次更新与两次返回值计算，最终报告 `P0003`。两库均恢复全部原始记录。受测场景已在随后修复。[合并回归](test-report.md#merge-returning-demand-20261212)
 
 ## 2026-12-12 · 函数可按实际写入行数更新状态
 

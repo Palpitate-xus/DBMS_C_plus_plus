@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 函数接收合并结果时何时停止
+
+PostgreSQL 18.6 在完成一个合并动作后交付其 `RETURNING` 结果，收到下一条请求才继续。DuckDB 2.0.1 的普通 `MERGE ... RETURNING` 对照返回了插入、更新和删除各一条。SQLite 3.51.1 的对照使用冲突转更新，在交付返回结果前完成三个写入动作。[PostgreSQL 写入执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L4258-L4292) · [DuckDB 合并](https://duckdb.org/docs/stable/sql/statements/merge_into) · [SQLite 执行顺序](https://sqlite.org/lang_returning.html#processing_order)
+
+本库会先准备来源与候选目标，再为需要单条合并结果的函数按需匹配和执行动作。已对照第三条被锁定、第三条返回式报错以及普通 SQL 取完结果。[本库测试](test-report.md#merge-returning-demand-20261212)
+
 ## 2026-12-12 · 触发器里查询的读取条数
 
 PostgreSQL 18.6 的 `PERFORM` 执行完整查询，丢弃返回值。查询写明的 `LIMIT` 仍会限制行数。SQLite 的普通 `RETURNING` 在开始发送结果前已经完成写入和触发器操作。DuckDB 的 `LIMIT` 规定该查询向调用方返回的条数。[PostgreSQL 过程语句](https://www.postgresql.org/docs/18/plpgsql-statements.html#PLPGSQL-STATEMENTS-SQL-NORESULT) · [SQLite 执行顺序](https://sqlite.org/lang_returning.html#processing_order) · [DuckDB 的 LIMIT](https://duckdb.org/docs/stable/sql/query_syntax/limit)

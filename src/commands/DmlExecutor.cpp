@@ -6260,7 +6260,7 @@ public:
         ranks_.insert_or_assign({table, operation, rid}, std::make_pair(source, target));
     }
 
-    void finish() {
+    void finish(bool reachedEnd) {
         const auto key = [&](const auto& firing) -> const auto& {
             const auto& vars = firing.context.vars;
             return ranks_.at({vars.at("tg_relname"), lower(vars.at("tg_op")), firing.rowId});
@@ -6281,12 +6281,14 @@ public:
             g_engine.setExecFunctionCtx(std::move(firing.context));
             if (g_engine.executeTriggerAction(firing.action)) throw DbError("58030", "MERGE row trigger failed");
         }
-        for (const char* action : {"delete", "update", "insert"}) fireStatements(action, false);
+        if (reachedEnd)
+            for (const char* action : {"delete", "update", "insert"}) fireStatements(action, false);
     }
 };
 
 bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
-                  const MergeQueryInputs* querySources = nullptr, DmlResult* output = nullptr) {
+                  const MergeQueryInputs* querySources = nullptr, DmlResult* output = nullptr,
+                  size_t returningLimit = 0) {
     fallback = false;
     if (!checkDatabase(s)) return true;
     if (routineTriggerTransition(g_engine, s.currentDB, stmt.targetTable))
@@ -6916,6 +6918,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         mergeIntegerJoin(stmt.joinCondition.get(), targetSchema, targetQualifier, sources);
     const bool useLockedTargets = lockedHeap(targetSchema) &&
         targetTable != tempTablePrefix(s, unqualifiedRelationName(requestedTarget));
+    const bool limitedReturning = returningLimit && !stmt.returning.empty() && useLockedTargets;
     std::vector<std::map<std::string, std::string>> targetRows;
     std::vector<int64_t> targetRids;
     std::vector<size_t> targetRelations;
@@ -6978,23 +6981,27 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     MergeIntegerTupleKey tupleKey;
     if (tupleCandidates) tupleKey.reserve(tupleCandidates->columns.size());
     std::vector<size_t> candidatesWithNulls;
-    std::vector<std::vector<size_t>> sourceMatches(sourceRows.size());
+    std::vector<std::vector<size_t>> sourceMatches(limitedReturning ? 0 : sourceRows.size());
     std::vector<bool> targetMatched(targetRows.size(), false);
-    bool orderedTargets = false;
-    for (size_t sourceIndex = 0; sourceIndex < sourceRows.size(); ++sourceIndex) {
+    std::map<size_t, std::map<std::string, std::string>> originalMatchRows;
+    bool orderedTargets = limitedReturning;
+    const auto visitMatches = [&](size_t sourceIndex, const auto& consume) {
         checkForQueryInterrupt();
         const auto match = [&](size_t targetIndex) {
+            const auto original = originalMatchRows.find(targetIndex);
+            const auto& values = original == originalMatchRows.end() ? targetRows[targetIndex] : original->second;
             const RowContext context = structuredRelationContext(
-                targetRows[targetIndex], targetSchema, targetQualifier,
+                values, targetSchema, targetQualifier,
                 sources, sourceRows[sourceIndex],s.currentDB,true,targetGeneration);
             ExprEvaluator evaluator;
             evaluator.setCurrentDB(s.currentDB);
             if (structuredPredicateMatches(stmt.joinCondition.get(), context,
                                             evaluator, evaluationFailed)) {
-                sourceMatches[sourceIndex].push_back(targetIndex);
                 if (useLockedTargets && targetMatched[targetIndex]) orderedTargets = true;
                 targetMatched[targetIndex] = true;
+                return consume(targetIndex);
             }
+            return !evaluationFailed;
         };
         const std::vector<size_t>* candidates = nullptr;
         std::optional<int64_t> key;
@@ -7025,15 +7032,21 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             }
         }
         if (candidates) {
-            for (const size_t targetIndex : *candidates) {
-                match(targetIndex);
-                if (evaluationFailed) break;
-            }
+            for (const size_t targetIndex : *candidates)
+                if (!match(targetIndex)) return false;
         } else {
-            for (size_t targetIndex = 0; targetIndex < targetRows.size() && !evaluationFailed; ++targetIndex)
-                match(targetIndex);
+            for (size_t targetIndex = 0; targetIndex < targetRows.size(); ++targetIndex)
+                if (!match(targetIndex)) return false;
         }
-        if (evaluationFailed) break;
+        return true;
+    };
+    if (!limitedReturning) {
+        for (size_t sourceIndex = 0; sourceIndex < sourceRows.size(); ++sourceIndex) {
+            if (!visitMatches(sourceIndex, [&](size_t targetIndex) {
+                    sourceMatches[sourceIndex].push_back(targetIndex);
+                    return true;
+                })) break;
+        }
     }
     if (evaluationFailed) {
         if (output) throw DbError("22023", "MERGE ON expression evaluation failed");
@@ -7269,14 +7282,22 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
 
     const auto visitCandidates = [&](const auto& visitTarget, const auto& visitMissing) {
         for (size_t source = 0; source < sourceRows.size(); ++source) {
-            if (sourceMatches[source].empty()) {
-                if (!visitMissing(source)) return false;
-                continue;
-            }
-            for (size_t index : sourceMatches[source]) {
+            const auto visitMatched = [&](size_t index) {
                 const auto* clause = chooseClause(matchedClauses, targetRows[index], sourceRows[source], true);
-                if (evaluationFailed || !visitTarget(PlannedTarget{index, clause, source})) return false;
+                return !evaluationFailed && visitTarget(PlannedTarget{index, clause, source});
+            };
+            bool matched = false;
+            if (limitedReturning) {
+                if (!visitMatches(source, [&](size_t index) {
+                        matched = true;
+                        return visitMatched(index);
+                    })) return false;
+            } else {
+                matched = !sourceMatches[source].empty();
+                for (size_t index : sourceMatches[source])
+                    if (!visitMatched(index)) return false;
             }
+            if (!matched && !visitMissing(source)) return false;
         }
         for (size_t index = 0; index < targetRows.size(); ++index) {
             if (targetMatched[index]) continue;
@@ -7298,6 +7319,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         if (!change.successor) return false;
         const auto source = target.source;
         auto& latest = targetRows[target.index];
+        // Lock rechecks use the successor. Later join candidates still use
+        // the statement snapshot that produced the original match.
+        if (limitedReturning) originalMatchRows.try_emplace(target.index, latest);
         latest = logicalValues(change.row);
         bool stillMatches = false;
         if (source) {
@@ -7521,6 +7545,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         return ok;
     };
 
+    bool stoppedByReceiver = false;
     try {
         if (orderedTargets) {
             // The first candidate that writes consumes the row. Candidates
@@ -7529,7 +7554,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             const auto finishCandidate = [&] {
                 // Project a successful candidate before executing the next one,
                 // but publish no rows if any later candidate aborts the command.
-                return returningImages.empty() || collectReturning();
+                if (!returningImages.empty() && !collectReturning()) return false;
+                stoppedByReceiver = limitedReturning && orderedReturning.rows.size() >= returningLimit;
+                return !stoppedByReceiver;
             };
             const auto insertCandidate = [&](size_t source) {
                 return planInsert(source) && !writePendingInserts() && finishCandidate();
@@ -7571,7 +7598,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 if (!finishCandidate()) return false;
                 return !originalSource || target.source || insertCandidate(*originalSource);
             };
-            if (!visitCandidates(writeCandidate, insertCandidate)) return selectionFailed();
+            if (!visitCandidates(writeCandidate, insertCandidate) && !stoppedByReceiver) return selectionFailed();
         } else {
             for (size_t relation = 0; relation < access.size(); ++relation)
                 if (writeDeletes(relation, access[relation])) return true;
@@ -7583,7 +7610,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (!collectReturning()) return true;
             if (orderedTargets && !output) g_lastDmlResult = std::move(orderedReturning);
         }
-        if (triggers) triggers->finish();
+        if (triggers) triggers->finish(!stoppedByReceiver);
     } catch (...) {
         // A failed publication is not a completed public DML result. Keep
         // the original exception and statement-scope rollback; no result
@@ -9817,10 +9844,10 @@ private:
 } // namespace
 
 DmlResult executeMergeWithSources(const MergeStmt& statement, Session& session,
-                                 const MergeQueryInputs& sources) {
+                                 const MergeQueryInputs& sources, size_t returningLimit) {
     DmlResult result;
     bool fallback = false;
-    if (executeMerge(statement, session, fallback, &sources, &result))
+    if (executeMerge(statement, session, fallback, &sources, &result, returningLimit))
         throw DbError("XX000", "prepared MERGE execution failed");
     return result;
 }
@@ -10601,7 +10628,7 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
             handled = true;
             return true;
         }
-        error = executeMerge(*stmt, s, fallback);
+        error = executeMerge(*stmt, s, fallback, nullptr, nullptr, returningLimit);
     }
     if (fallback) {
         bool versionedReturning = false;

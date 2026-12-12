@@ -112,7 +112,7 @@ struct MergeQueryInputs {
     std::function<size_t(const FromItem*)> sourceOrdinal;
     std::function<std::optional<MergeAssignmentSource>(const MergeStmt::WhenClause::UpdateSubquery&)> assignment;
 };
-DmlResult executeMergeWithSources(const MergeStmt&, Session&, const MergeQueryInputs&);
+DmlResult executeMergeWithSources(const MergeStmt&, Session&, const MergeQueryInputs&, size_t returningLimit = 0);
 void prepareBoundDml(Stmt* statement, Session& session,
                      const std::shared_ptr<PreparedQuery>& query,
                      PreparedDmlSourceFactory sourceFactory = {},

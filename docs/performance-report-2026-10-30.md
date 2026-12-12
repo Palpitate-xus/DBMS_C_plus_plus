@@ -4,6 +4,45 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-returning-demand-cost-20261212"></a>
+
+## 2026-12-12 · 合并超过一条结果时提前结束
+
+对照 `370bf849` 和本次版本，均用 GCC 13.3、C++17 和 `-O0`。表有 128 行，函数分别合并两行和 128 行。`WHEN` 条件调用序列，可核对实际判断了多少行。将下面来源里的 `generate_series(1,128)` 改为 `generate_series(1,2)` 可重跑两行场景。
+
+```sql
+CREATE TABLE demand_bench(id integer PRIMARY KEY, qty bigint);
+INSERT INTO demand_bench SELECT i,0 FROM generate_series(1,128) AS g(i);
+CREATE SEQUENCE demand_sequence;
+CREATE FUNCTION demand_bench_128() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE v bigint;
+BEGIN
+  MERGE INTO demand_bench t USING (SELECT i FROM generate_series(1,128) AS g(i)) s
+    ON t.id=s.i WHEN MATCHED AND nextval('demand_sequence')>0
+    THEN UPDATE SET qty=t.qty+1 RETURNING t.qty INTO v;
+  RETURN v;
+END $$;
+SELECT nextval('demand_sequence');
+SELECT demand_bench_128();
+```
+
+每组预热三次，交替测两版各 15 次，从发送请求计时到客户端收到就绪消息。普通协议固定在逻辑 CPU 43，扩展协议固定在 CPU 41。每次均核对 `P0003`，每组核对序列增量和表中 128 行的原始值。PostgreSQL 18.6 普通协议在 CPU 42 上单独测量。
+
+| 候选行数和版本 | 普通协议（毫秒） | 扩展协议（毫秒） |
+| --- | ---: | ---: |
+| 两行，旧版 | 156.129（135.403–271.138） | 182.549（139.645–277.919） |
+| 两行，本次 | 165.284（139.545–326.413） | 176.317（150.826–331.055） |
+| 128 行，旧版 | 4,264.177（3,842.118–7,445.186） | 4,367.589（3,777.427–4,956.122） |
+| 128 行，本次 | 192.419（151.552–250.336） | 219.820（149.380–3,845.056） |
+
+表中为中位数及实测范围。候选 128 行时，`WHEN` 的序列调用从每次 128 次降到两次。扩展协议新版的一次高耗时样本已计入实测范围。两行对照均调用两次序列，耗时范围重叠。PostgreSQL 18.6 普通协议两组中位数分别为 0.226 和 0.266 毫秒，两组均调用两次序列。
+
+普通 SQL 的对照用同一份数据直接执行 `MERGE`，移除 `WHEN` 中的序列条件并返回全部 128 个编号。在逻辑 CPU 44 上预热三次，交替测两版各 15 次，开启和回滚事务在计时外。旧版中位数为 390.718 毫秒（328.846–516.018），新版为 433.120 毫秒（317.374–522.215），耗时范围重叠。
+
+同一磁盘上的两轮复测中，旧版与新版中位数分别为 356.832 与 502.736 毫秒、418.118 与 479.727 毫秒。后一轮交换服务启动顺序。两个进程都使用新版程序时，在逻辑 CPU 45 上测得中位数为 486.145 和 448.801 毫秒。把两版数据目录放在 `/dev/shm` 并重新在 CPU 44 上测量后，中位数为 356.428 和 351.865 毫秒。磁盘复测中新版中位数较高，内存文件系统对照的中位数接近。
+
+[正确性和恢复测试](test-report.md#merge-returning-demand-20261212)
+
 <a id="nested-trigger-read-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 触发器完成独立查询的耗时

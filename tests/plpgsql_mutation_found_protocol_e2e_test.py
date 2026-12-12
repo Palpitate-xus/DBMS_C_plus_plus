@@ -541,6 +541,132 @@ def verify_delete_returning_demand(wire, peer):
     return query, unchanged
 
 
+def verify_merge_returning_demand(wire, peer, reference):
+    from merge_protocol_e2e_test import wait_for_merge_row_lock
+
+    q = wire.command
+    q("CREATE TABLE merge_demand(id int PRIMARY KEY, qty bigint)", "CREATE TABLE")
+    q("INSERT INTO merge_demand VALUES (1,10),(2,20),(3,30),(4,40)", "INSERT 0 4")
+    q("CREATE INDEX merge_demand_qty_idx ON merge_demand(qty)", "CREATE INDEX")
+    for name in ("merge_match", "merge_when", "merge_change", "merge_project", "merge_projection_error",
+                 "merge_before", "merge_after", "merge_statement", "merge_inserted", "merge_deleted"):
+        q(f"CREATE SEQUENCE {name}", "CREATE SEQUENCE")
+
+    def function(name, sql, args="", result="bigint"):
+        q(f"""CREATE FUNCTION {name}({args}) RETURNS {result} LANGUAGE plpgsql AS $$
+            DECLARE n {result};
+            BEGIN {sql} INTO n; RETURN n; END $$""", "CREATE FUNCTION")
+
+    query = "SELECT id,qty FROM merge_demand ORDER BY id"
+    committed = [("1", "10"), ("2", "20"), ("3", "30"), ("4", "40")]
+    update = """MERGE INTO merge_demand t USING (VALUES (1),(2),(3),(4)) s(id)
+        ON t.id=s.id AND nextval('merge_match')>0
+        WHEN MATCHED AND nextval('merge_when')>0 THEN UPDATE SET qty=nextval('merge_change')
+        RETURNING nextval('merge_project')"""
+    function("demand_merge", update)
+    counters = "SELECT currval('merge_match'),currval('merge_when'),currval('merge_change'),currval('merge_project')"
+    wire.query("SELECT demand_merge()", tag=None, state="P0003")
+    wire.query(counters, rows=[("2", "2", "2", "2")])
+    wire.query(query, tag="SELECT 4", rows=committed)
+
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("UPDATE merge_demand SET qty=333 WHERE id=3", "UPDATE 1", b"T")
+    q("SET lock_timeout='2s'", "SET")
+    wire.query("SELECT demand_merge()", tag=None, state="P0003")
+    q("RESET lock_timeout", "RESET")
+    peer.command("ROLLBACK", "ROLLBACK")
+    wire.query(counters, rows=[("4", "4", "4", "4")])
+
+    function("demand_merge_recheck", """MERGE INTO merge_demand t USING (VALUES (1)) s(id) ON t.id=s.id
+        WHEN MATCHED AND t.qty<100 THEN UPDATE SET qty=t.qty+1
+        WHEN MATCHED THEN UPDATE SET qty=t.qty+5 RETURNING t.qty""")
+    pid_rows = wire.client.simple_query(wire.sock, "SELECT pg_backend_pid()") if reference else None
+    pid = int(wire.client.data_row_values(pid_rows)[0][0]) if pid_rows else None
+    q("SET lock_timeout='8s'", "SET")
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("UPDATE merge_demand SET qty=110 WHERE id=1", "UPDATE 1", b"T")
+    recheck = "SELECT demand_merge_recheck()"
+    described = []
+    if wire.extended:
+        wire.sock.sendall(wire.parse(recheck) + wire.bind() + wire.describe_portal() + wire.packet(b"H"))
+        described = [wire.client.read_message(wire.sock) for _ in range(3)]
+        assert [kind for kind, _ in described] == [b"1", b"2", b"T"], described
+        wire.sock.sendall(wire.execute() + wire.packet(b"S"))
+    else:
+        wire.sock.sendall(wire.packet(b"Q", recheck.encode() + b"\0"))
+    wait_for_merge_row_lock(runner, wire.client, peer.sock, wire.sock, "merge_demand", pid)
+    peer.command("COMMIT", "COMMIT")
+    wire.check(recheck, described + wire.client.read_until_ready(wire.sock), rows=[("115",)])
+    q("RESET lock_timeout", "RESET")
+    q("UPDATE merge_demand SET qty=10 WHERE id=1", "UPDATE 1")
+
+    function("demand_merge_error", """MERGE INTO merge_demand t USING (VALUES (1),(2),(3)) s(id) ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=qty+1
+        RETURNING CASE WHEN nextval('merge_projection_error')=bad THEN 10/(t.id-t.id) ELSE t.id END""",
+        args="bad int")
+    wire.query("SELECT demand_merge_error(3)", tag=None, state="P0003")
+    wire.query("SELECT currval('merge_projection_error')", rows=[("2",)])
+    wire.query("SELECT demand_merge_error(4)", tag=None, state="22012")
+    wire.query("SELECT currval('merge_projection_error')", rows=[("4",)])
+
+    function("demand_merge_cte", """WITH incoming(id) AS (VALUES (1),(2),(3))
+        MERGE INTO merge_demand t USING incoming s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=nextval('merge_change') RETURNING nextval('merge_project')""")
+    wire.query("SELECT demand_merge_cte()", tag=None, state="P0003")
+    wire.query("SELECT currval('merge_change'),currval('merge_project')", rows=[("6", "6")])
+
+    q("""CREATE FUNCTION merge_before_update() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM nextval('merge_before');
+          IF OLD.id=1 THEN RETURN NULL; END IF;
+          RETURN NEW;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION merge_stmt_after() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE n bigint;
+        BEGIN
+          SELECT count(*) INTO n FROM changed;
+          PERFORM setval('merge_statement',100+n);
+          RETURN NULL;
+        END $$""", "CREATE FUNCTION")
+    q("CREATE TRIGGER merge_before BEFORE UPDATE ON merge_demand "
+      "FOR EACH ROW EXECUTE FUNCTION merge_before_update()", "CREATE TRIGGER")
+    for event, name in (("UPDATE", "merge_after"), ("INSERT", "merge_inserted"), ("DELETE", "merge_deleted")):
+        q(f"""CREATE FUNCTION count_{name}() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('{name}'); RETURN NULL; END $$""", "CREATE FUNCTION")
+        q(f"CREATE TRIGGER after_{event.lower()} AFTER {event} ON merge_demand "
+          f"FOR EACH ROW EXECUTE FUNCTION count_{name}()", "CREATE TRIGGER")
+    q("CREATE TRIGGER merge_after_stmt AFTER UPDATE ON merge_demand "
+      "REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION merge_stmt_after()", "CREATE TRIGGER")
+    wire.query("SELECT nextval('merge_statement')", rows=[("1",)])
+
+    function("demand_merge_mixed", """MERGE INTO merge_demand t USING (VALUES (1),(4),(9)) s(id) ON t.id=s.id
+        WHEN MATCHED AND s.id=1 THEN DO NOTHING
+        WHEN MATCHED THEN DELETE
+        WHEN NOT MATCHED THEN INSERT VALUES (s.id,90)
+        RETURNING t.id""")
+    wire.query("SELECT demand_merge_mixed()", tag=None, state="P0003")
+    wire.query("SELECT currval('merge_inserted'),currval('merge_deleted')", rows=[("1", "1")])
+    function("demand_merge_by_source", """MERGE INTO merge_demand t USING (SELECT 99 AS id WHERE false) s
+        ON t.id=s.id WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING t.id""")
+    wire.query("SELECT demand_merge_by_source()", tag=None, state="P0003")
+    wire.query("SELECT currval('merge_deleted')", rows=[("3",)])
+
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_merge_demand", "SAVEPOINT", b"T")
+    wire.query("SELECT demand_merge()", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_merge_demand", "ROLLBACK", b"T")
+    trigger_counters = "SELECT currval('merge_before'),currval('merge_after'),currval('merge_statement')"
+    wire.query(trigger_counters, rows=[("3", "2", "1")], ready=b"T")
+    wire.query(query, tag="SELECT 4", rows=committed, ready=b"T")
+    wire.query(update.rsplit("RETURNING", 1)[0] + "RETURNING 1", tag="MERGE 3",
+               rows=[("1",), ("1",), ("1",)], ready=b"T")
+    wire.query(trigger_counters, rows=[("7", "5", "103")], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+    function("demand_merge_one", """MERGE INTO merge_demand t USING (VALUES (2)) s(id) ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=qty+1 RETURNING t.qty""")
+    return query, committed
+
+
 def verify_nested_trigger_read_demand(wire):
     q = wire.command
     q("CREATE TABLE nested_demand(id int PRIMARY KEY, qty int)", "CREATE TABLE")
@@ -632,6 +758,7 @@ def main():
             peer = Wire(client, peer_sock, wire.extended)
             update_query, original_updates = verify_update_returning_demand(wire, peer)
             delete_query, original_deletes = verify_delete_returning_demand(wire, peer)
+            merge_demand_query, original_merges = verify_merge_returning_demand(wire, peer, reference)
         nested_query, nested_rows = verify_nested_trigger_read_demand(wire)
         query, rows, merged, merged_rows = verify(wire)
         wire.query("SELECT demand_insert_select(1)", rows=[("20",)], ready=b"T")
@@ -639,6 +766,8 @@ def main():
         wire.query("SELECT demand_delete_single(2)", rows=[("2",)], ready=b"T")
         wire.query("SELECT id FROM delete_demand WHERE qty=20", tag="SELECT 0", rows=[], ready=b"T")
         wire.query("SELECT nested_update_one()", rows=[("1",)], ready=b"T")
+        wire.query("SELECT demand_merge_one()", rows=[("21",)], ready=b"T")
+        wire.query("SELECT currval('merge_statement')", rows=[("101",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -652,6 +781,8 @@ def main():
         wire.query(delete_query, rows=original_deletes, tag="SELECT 4")
         wire.query("SELECT id FROM delete_demand WHERE qty=20", rows=[("2",)])
         wire.query(nested_query, rows=nested_rows, tag="SELECT 3")
+        wire.query(merge_demand_query, rows=original_merges, tag="SELECT 4")
+        wire.query("SELECT id FROM merge_demand WHERE qty=20", rows=[("2",)])
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")

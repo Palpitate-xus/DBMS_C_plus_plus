@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-returning-demand-20261212"></a>
+
+## 2026-12-12 · 合并收到第二条返回结果后停止
+
+用序列分别记录 `ON` 条件、`WHEN` 条件、更新赋值与 `RETURNING` 的执行次数。函数只接收一条结果时，各执行两次后报 `P0003`。另一连接持有第三条候选记录的行锁时，函数仍先报多行错误。被阻塞的首条记录则在对方提交后读取新值，重新判断 `WHEN` 条件。第三条返回值上的除零会被跳过，第二条上的除零仍报 `22012`。旧版 `370bf849` 的三行对照会执行第三次更新和返回值计算，报 `22012`。
+
+场景还覆盖 `WITH` 提供来源的合并、跳过动作、混合插入与删除，以及没有匹配来源的删除。行级 `BEFORE` 跳过第一行时，共检查三行并运行两次行级 `AFTER`。语句级 `AFTER` 在普通 SQL 取完三行或函数单行合并结束时才运行。已核对 `NEW TABLE` 的记录数。回滚到保存点后可继续执行，异常重启后也能读回原始记录和按数量查找的结果。
+
+普通协议和扩展协议均通过本库与 PostgreSQL 18.6 对照。本库受测程序的 SHA-256 为 `88a36394d5462fa65fc0a74f860d48aa7a9a2d08d8b95e6db57c90e7d3c9b8b9`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-returning-demand-cost-20261212)
+
 <a id="nested-trigger-read-demand-20261212"></a>
 
 ## 2026-12-12 · 外层写入只接收一条结果时，触发器仍可读完独立查询
