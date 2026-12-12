@@ -7308,7 +7308,7 @@ public:
         nullChecksOnly_ = countOnly_ && matchInputs([](const auto& predicate) {
             return predicate.readsOnlyNullness();
         });
-        storedInputsOnly_ = !countOnly_ && matchInputs([](const auto& predicate) {
+        storedInputsOnly_ = matchInputs([](const auto& predicate) {
             return predicate.readsOnlyNullness() || predicate.integer.has_value();
         });
     }
@@ -8854,14 +8854,14 @@ bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select) {
     return hasComputedInput && supportsPreparedSelectShape(select, false, true);
 }
 
-static std::vector<bool> projectedIndexReadColumns(const PreparedSelectState& state) {
+static std::vector<bool> projectedReadColumns(const PreparedSelectState& state, bool sampledHeap) {
     const auto& select = *state.statement;
     const auto& schema = state.schema;
     if (state.sourceContexts || state.sourceOrdinal == PreparedSelectState::noTarget ||
         !schema.hasVariableLength() || schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
         !state.aggregates.empty() || !state.windows.empty() || !select.locking.empty() || select.having ||
         !select.groupBy.empty() || !select.groupByElems.empty() || select.limitExpr || select.offsetExpr ||
-        (!select.whereClause && state.keys.empty())) return {};
+        (!sampledHeap && !select.whereClause && state.keys.empty())) return {};
 
     std::vector<bool> columns(schema.len(), false);
     bool complete = true;
@@ -9783,9 +9783,11 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     state->prepareExecution();
     const bool orderedWindow=!state->distinctOnKeys && prepareWindowOutputOrder(*state);
     prepareWindowResultSharing(*state,!state->keys.empty() && !orderedWindow);
-    if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
-        state->projectedPhysicalColumns = projectedIndexReadColumns(*state);
     const bool sampled = select->fromClause && select->fromClause->tableSample;
+    const bool sampledHeap = sampled && typeid(*source) == typeid(TableScanOp) &&
+        supportsStoredAggregateHeap(sourceSchema);
+    if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
+        state->projectedPhysicalColumns = projectedReadColumns(*state, sampledHeap);
     if (!sampled) source = makePreparedTableSource(engine, dbname, state->query, select,
         sourceSchema, std::move(source), state->projectedPhysicalColumns, {},
         std::shared_ptr<const RowContext>(state, &state->outerRow));
@@ -9811,8 +9813,18 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
                 *revision, engine->currentCommandId()};
     }
     const auto* btreeSource = dynamic_cast<const StoredBtreeRangeScanOp*>(source.get());
-    if (!dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get()) &&
+    if (!sampledHeap && !dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get()) &&
         !(btreeSource && btreeSource->projectsStoredColumns())) state->projectedPhysicalColumns.clear();
+    if (sampledHeap && !state->projectedPhysicalColumns.empty()) {
+        auto& scan = static_cast<TableScanOp&>(*source);
+        scan.projectedSchema_ = std::shared_ptr<const TableSchema>(state, &state->schema);
+        for (size_t i = 0; i < sourceSchema.len(); ++i) {
+            if (sourceSchema.cols[i].isVariableLength && state->projectedPhysicalColumns[i]) {
+                scan.projectedToastColumns_ = state->projectedPhysicalColumns;
+                break;
+            }
+        }
+    }
     if (!state->sourceContexts && !state->groupSets.empty() && state->groupedChildren.empty() &&
         supportsStoredAggregateHeap(sourceSchema) && sourceSchema.hasVariableLength()) {
         TableScanOp* groupedScan = nullptr;
@@ -9822,7 +9834,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
             auto projection = storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal);
             if (!projection.empty()) {
                 state->projectedPhysicalColumns = std::move(projection);
-                groupedScan->groupingProjectionSchema_ = std::shared_ptr<const TableSchema>(state, &state->schema);
+                groupedScan->projectedSchema_ = std::shared_ptr<const TableSchema>(state, &state->schema);
             }
         }
     }
@@ -11437,14 +11449,14 @@ bool TableScanOp::open() {
     }
     tableLockHeld_ = true;
     tbl_ = engine_->getTableSchema(dbname_, tablename_);
-    if (groupingProjectionSchema_) {
-        const auto& planned = *groupingProjectionSchema_;
+    if (projectedSchema_) {
+        const auto& planned = *projectedSchema_;
         if (!supportsStoredAggregateHeap(tbl_) || tbl_.physicalRelationId != planned.physicalRelationId ||
             tbl_.len() != planned.len() || !std::equal(tbl_.cols.begin(), tbl_.cols.end(), planned.cols.begin(),
                 [](const Column& current, const Column& expected) {
                     return current.dataName == expected.dataName && current.isNull == expected.isNull &&
                         compatibleInheritedField(current, expected);
-                })) throw DbError("40001", "grouped scan layout changed before reading");
+                })) throw DbError("40001", "projected scan layout changed before reading");
     }
     rows_.clear();
     bufferedNulls_.clear();
@@ -11670,14 +11682,16 @@ bool TableScanOp::nextRow(std::string& outRow, const detail::StoredRowProjection
         } else if (projection) {
             ok = projection->decode(*engine_, dbname_, row.data, lastNulls_, *cells, *nulls);
             outRow = std::move(row.data);
-        } else if (readProjectedInputs_ || groupingProjectionSchema_ || storedInputsOnly) {
+        } else if (readProjectedInputs_ || storedInputsOnly ||
+                   (projectedSchema_ && projectedToastColumns_.empty())) {
             outRow = std::move(row.data);
         } else {
             // The cursor already captured this exact tuple's physical NULL
             // bitmap. Full-row TOAST materialization must use it too instead
             // of fetching the heap again for each variable-width field.
             detail::ScopedStoredRowNullBitmap nullOwner(tbl_, lastNulls_);
-            outRow = engine_->resolveToastValues(dbname_, tablename_, row.data, tbl_, &ok);
+            auto expanded = engine_->expandToastRow(dbname_, tablename_, row.data, tbl_, &ok, projectedToastColumns_);
+            outRow = expanded ? std::move(*expanded) : std::move(row.data);
         }
         if (!ok) { setError("TOAST value read failed"); return false; }
         ++pos_; rtInstr_.emitted = true; return true;

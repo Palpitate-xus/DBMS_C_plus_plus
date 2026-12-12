@@ -366,7 +366,8 @@ private:
     bool scanPartitionsOnDemand_ = false;
     bool readVisibleRowsOnly_ = false;
     bool readProjectedInputs_ = false;
-    std::shared_ptr<const TableSchema> groupingProjectionSchema_;
+    std::shared_ptr<const TableSchema> projectedSchema_;
+    std::vector<bool> projectedToastColumns_;
     bool lastBufferedNullsValid_ = false;
     size_t pos_ = 0;
     int64_t lastRid_ = 0;

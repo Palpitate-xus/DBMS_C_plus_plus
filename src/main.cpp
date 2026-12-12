@@ -21824,8 +21824,7 @@ class PreparedWithDmlRuntime {
         const auto descendants=item->only ? vector<string>{}
             : dbms::inheritedTableDescendants(g_engine,session_.currentDB,table);
         if (const auto& sample = item->tableSample) {
-            if (select != readRoot_ || select->whereClause || select->hasRowCountClause ||
-                !descendants.empty() || !canReadWholeTable(session_, table)) return {};
+            if (select != readRoot_ || !descendants.empty() || !canReadWholeTable(session_, table)) return {};
             const auto physicalSchema = g_engine.getTableSchema(session_.currentDB, table);
             if (physicalSchema.tablename != table) return {};
             schema = physicalSchema;

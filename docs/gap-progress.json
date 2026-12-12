@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Read demanded columns in sampled filters and counts",
+      "gap_ids": ["QRY-01", "QRY-07", "OPT-01"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/table_sample_protocol_e2e_test.py", "tests/stored_column_count_protocol_e2e_test.py", "tests/ordinary_project_toast_demand_test.cpp"],
+      "verification": [
+        "Eligible single-table sampling keeps the physical sampled source and applies WHERE, projection, aggregation and row limits to the sampled rows.",
+        "Integer and null-only filtered counts avoid unrelated variable-width values. Projection preserves errors on demanded external values. Tests cover both protocols against PostgreSQL 18.6 and recover on ext4 and tmpfs.",
+        "The 1,024-row fixture keeps the same sample and page count. Filtered SYSTEM counts improve from 275.108 to 19.668 ms in Simple Query and 311.925 to 32.789 ms in the extended protocol."
+      ]
+    },
+    {
       "issue": "2026-12-12 Sample heap pages and rows with TABLESAMPLE",
       "gap_ids": ["QRY-02", "OPT-01", "PROTO-04"],
       "status": "partial",

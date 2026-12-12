@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack
 import os
+from pathlib import Path
 import re
 import socket
 from struct import pack
@@ -64,6 +65,15 @@ def check_sample(wire, *, reference):
         assert len({row[0] for row in subset}) == len(subset), method
         assert run_rows(wire, f"SELECT id FROM {table} WHERE id % 2 = 0 ORDER BY id") == [
             row for row in subset if int(row[0]) % 2 == 0]
+        selected = [row for row in subset if 70 <= int(row[0]) <= 450]
+        omitted = sum(int(row[0]) % 5 == 0 for row in selected)
+        totals = (f"SELECT count(*) AS n, count(note) AS notes, sum(id) AS total FROM {table} "
+                  "WHERE id BETWEEN 70 AND 450")
+        wire.query(totals, rows=[(str(len(selected)), str(len(selected) - omitted),
+                                  str(sum(int(row[0]) for row in selected)) if selected else None)],
+                   fields=[("n", 20), ("notes", 20), ("total", 20)])
+        limited = f"SELECT id FROM {table} WHERE id >= 70 AND id <= 450 ORDER BY id DESC LIMIT 4 OFFSET 2"
+        assert run_rows(wire, limited) == list(reversed(selected))[2:6]
         assert run_rows(wire, f"SELECT id FROM {sample(method, 40, '-0.0')} ORDER BY id") == run_rows(
             wire, f"SELECT id FROM {sample(method, 40, '0.0')} ORDER BY id")
 
@@ -113,6 +123,11 @@ def check_sample(wire, *, reference):
         assert 0 < pages("SYSTEM", 40) < full
         assert pages("BERNOULLI", 40) == full
         assert pages("SYSTEM", 0) == pages("BERNOULLI", 0) == 0
+        plan = run_rows(wire, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT count(*) FROM " +
+                        sample("SYSTEM", 100) + " WHERE id BETWEEN 70 AND 450")
+        assert any("StoredCount" in line[0] for line in plan), plan
+        assert any("Sample Scan" in line[0] for line in plan), plan
+        assert all("Materialize" not in line[0] and "Index Scan" not in line[0] for line in plan), plan
     check_parameters(wire)
     return stable
 
@@ -185,6 +200,39 @@ def check_snapshot(wire, peer):
     peer.command("DELETE FROM sample_data WHERE id=1001", "DELETE 1")
 
 
+def check_external_columns(wire, server):
+    wire.command("CREATE TABLE sample_external (id integer, label text, payload text)", "CREATE TABLE")
+    wire.command("INSERT INTO sample_external VALUES (1,'one',repeat('汉🙂',3000)),"
+                 "(2,'two',repeat('🧪é',3000)),(3,NULL,NULL)", "INSERT 0 3")
+    source = "sample_external TABLESAMPLE SYSTEM(100) REPEATABLE(9)"
+    wire.query(f"SELECT id,label,length(payload) AS chars FROM {source} WHERE id=1",
+               rows=[("1", "one", "6000")], fields=[("id", 23), ("label", 25), ("chars", 23)])
+    wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
+    toast = Path(server["dir"]) / "info" / "sample_external.toast.dt"
+    hidden = toast.with_suffix(".hidden")
+    assert toast.is_file() and toast.stat().st_size > 8192 and not hidden.exists(), toast
+
+    def hide():
+        toast.rename(hidden)
+
+    try:
+        runner.restart_ours_after_crash(server, wire.client, before_restart=hide)
+        wire.sock = server["sock"]
+        wire.query(f"SELECT count(*) AS n FROM {source} WHERE id >= 1 AND id < 3", rows=[("2",)])
+        wire.query(f"SELECT count(*) FILTER (WHERE id < 3) FROM {source}", rows=[("2",)])
+        wire.query(f"SELECT count(payload) FROM {source} WHERE id >= 2", rows=[("1",)])
+        wire.query(f"SELECT id,label FROM {source} WHERE id >= 2 ORDER BY id LIMIT 2",
+                   rows=[("2", "two"), ("3", None)], tag="SELECT 2")
+        wire.query(f"SELECT payload FROM {source} WHERE id=1", state="XX000", tag=None)
+        wire.query(f"SELECT id FROM {source} WHERE payload='demanded by the filter'", state="XX000", tag=None)
+        assert not toast.exists(), toast
+    finally:
+        if hidden.exists():
+            runner.restart_ours_after_crash(server, wire.client, before_restart=lambda: hidden.rename(toast))
+            wire.sock = server["sock"]
+    wire.query(f"SELECT octet_length(payload) AS n FROM {source} WHERE id=1", rows=[("21000",)])
+
+
 def main():
     reference = "--reference18" in sys.argv
     extended = "--extended" in sys.argv
@@ -213,6 +261,7 @@ def main():
             wire = Wire(client, server["sock"], extended)
             for sql, rows in stable.items():
                 assert run_rows(wire, sql) == rows, sql
+            check_external_columns(wire, server)
         print("Table sampling passed", "extended" if extended else "simple")
 
 

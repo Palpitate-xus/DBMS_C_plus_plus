@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 抽样后筛选所需的列
+
+PostgreSQL 18.6 从 `Sample Scan` 取得元组，再执行该节点的筛选和输出表达式。DuckDB 2.0.1 的实测计划只从表扫描读取编号，然后执行抽样、编号筛选和计数。SQLite 3.51.1 的对照查询只从表游标读取筛选和输出实际用到的列。[PostgreSQL 抽样执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSamplescan.c) · [DuckDB 抽样文档](https://duckdb.org/docs/2.0/sql/samples) · [SQLite 字节码文档](https://www.sqlite.org/opcode.html)
+
+本库在普通单表查询中先保留抽中的行，再用查询所需的列做筛选、排序和汇总。用整数条件计数时可以直接读行内整数，查询需要外置长值时才去读取对应内容。[测试](test-report.md#sampled-filter-20261212) · [耗时](performance-report-2026-10-30.md#sampled-filter-cost-20261212)
+
 ## 2026-12-12 · 表抽样
 
 PostgreSQL 18.6 根据物理页号决定 `SYSTEM` 是否读取一页，`BERNOULLI` 再根据页号和页内记录位置逐条抽样。确定样本后才应用查询的筛选条件。[SELECT 文档](https://www.postgresql.org/docs/18/sql-select.html) · [SYSTEM 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/tablesample/system.c) · [BERNOULLI 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/tablesample/bernoulli.c)
