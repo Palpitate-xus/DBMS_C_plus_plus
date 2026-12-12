@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 函数可以在合并语句中引用参数
+
+受测的 `MERGE` 来源、匹配条件、动作和返回列可以引用过程变量。同名列按分支可见性检查，错误发生在执行来源之前。`FUNC-06` 仍为部分实现。前置 `WITH ... MERGE` 和多行 `RETURNING INTO` 提前停止求值的差异仍待修复。[测试](test-report.md#plpgsql-merge-variables-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-merge-variables-cost-20261212)
+
 ## 2026-12-12 · 函数可按实际写入行数更新状态
 
 受测的普通表插入、更新、删除和合并把执行结果交给 PL/pgSQL，主命令的真实行数决定 `FOUND`。`RETURNING INTO` 可接收单行，部分写入遇到行数错误后会一起撤销。`FUNC-06` 保持部分实现。[测试](test-report.md#plpgsql-mutation-found-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-mutation-found-cost-20261212)

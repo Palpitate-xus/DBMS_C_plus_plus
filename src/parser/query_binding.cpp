@@ -3167,7 +3167,9 @@ public:
             if (!item.alias.empty()) name = identifier(item.alias);
             else if(const auto label=projectionLabel(item.expr.get());label.second)name=label.first;
             const bool queryTarget=!statementOwners.empty() && statementOwners.back()->command==SqlCommand::Select;
-            const auto type = expression(item.expr, scopes,{},queryTarget);
+            const auto type = !statementOwners.empty() && statementOwners.back()->command == SqlCommand::Merge &&
+                isMergeActionOutput(item.expr.get()) ? declaredType("text", item.expr.get())
+                : expression(item.expr, scopes,{},queryTarget);
             const auto* select = queryTarget ? static_cast<const SelectStmt*>(statementOwners.back()) : nullptr;
             if (select && select->functionSourceProducer) {
                 const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
@@ -3245,6 +3247,12 @@ public:
         if (items.empty()) return {};
         addReturningTransitions(options, target, scopes);
         return projectReturning(items, scopes);
+    }
+    static bool isMergeActionOutput(const Expr* expression) {
+        const auto* call = dynamic_cast<const FunctionCallExpr*>(expression);
+        return call && identifier(call->funcName) == "merge_action" && call->args.empty() &&
+            !call->distinct && !call->filter && !call->hasOver && call->namedArgs.empty() &&
+            call->orderBy.empty() && call->aggregateOrderKeys.empty();
     }
     Range relation(const std::string& source, const std::string& alias, const Ctes& ctes,
                    bool writeTarget = false) {
@@ -4512,6 +4520,45 @@ public:
             }
             return returning(remove->returning,remove->returningOptions,scopes.front().front(),scopes);
         }
+        if (auto* merge = dynamic_cast<MergeStmt*>(&node)) {
+            auto source = from(merge->source.get(), outer, ctes);
+            const auto target = registerSource(relation(merge->targetTable, merge->targetAlias, {}, true));
+            checkRangeConflicts({target}, source);
+            auto joined = source;
+            joined.push_back(target);
+            auto scopes = outer;
+            scopes.insert(scopes.begin(), joined);
+            const auto predicate = [&](ExprPtr& value, const char* clause) {
+                if (!value) return;
+                const auto type = expression(value, scopes);
+                const auto base = metadata.baseType ? metadata.baseType(type, expressionTypeOid(value.get())) : type;
+                const auto canonical = common_type_detail::canonical(base);
+                if (canonical != "unknown" && canonical != "boolean")
+                    throw DbError("42804", std::string("argument of ") + clause + " must be type boolean");
+                coerceCaseInput(value, type, "boolean");
+            };
+            const auto bindAssignment = [&](ExprPtr& value) {
+                const auto* literal = dynamic_cast<const LiteralExpr*>(value.get());
+                if (literal && literal->typeName.empty() && SQLParser::toLower(literal->value) == "default") return;
+                expression(value, scopes);
+            };
+            predicate(merge->joinCondition, "MERGE/ON");
+            for (auto& clause : merge->whenClauses) {
+                // For an unmatched row only the relation supplying that row
+                // is visible. Assignment column names always name the target.
+                scopes.front() = clause.matched ? joined
+                    : clause.bySource == "source" ? Namespace{target} : source;
+                predicate(clause.condition, "MERGE/WHEN");
+                for (auto& assignment : clause.updateSet) bindAssignment(assignment.second);
+                for (auto& group : clause.updateSubqueries) {
+                    if (!group.query) throw DbError("42601", "MERGE assignment query is missing");
+                    statement(*group.query, scopes, ctes);
+                }
+                for (auto& value : clause.insertValues) bindAssignment(value);
+            }
+            scopes.front() = std::move(joined);
+            return returning(merge->returning, merge->returningOptions, target, std::move(scopes));
+        }
         if (auto* explain = dynamic_cast<ExplainStmt*>(&node)) {
             if (!explain->query) throw DbError("42601", "EXPLAIN query is missing");
             statement(*explain->query, outer, ctes);
@@ -4706,21 +4753,6 @@ public:
     }
     QueryRowDescriptor declarationReturning(Stmt& node,std::vector<SelectItem>& items,
         const ReturningOptions& options,const Range& target,std::vector<Namespace> scopes) {
-        if (dynamic_cast<const MergeStmt*>(&node)) {
-            for (auto& item : items) {
-                const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
-                if (!call || identifier(call->funcName) != "merge_action" || !call->args.empty() ||
-                    call->distinct || call->filter || call->hasOver || !call->namedArgs.empty() ||
-                    !call->orderBy.empty() || !call->aggregateOrderKeys.empty()) continue;
-                // This temporary tree only describes RETURNING. The action
-                // itself is supplied by MERGE when it writes a row.
-                auto type = std::make_unique<LiteralExpr>();
-                type->value = "NULL";
-                type->typeName = "text";
-                if (item.alias.empty()) item.alias = "merge_action";
-                item.expr = std::move(type);
-            }
-        }
         declarationItems(items);
         auto& scope = scopes.front();
         const size_t firstTransition = scope.size();
@@ -5183,6 +5215,14 @@ void Binder::rebase(Stmt& root, size_t offset) {
             from(update->fromClause.get()); expr(update->whereClause); items(update->returning);
         } else if (auto* remove = dynamic_cast<DeleteStmt*>(&statement)) {
             from(remove->usingClause.get()); expr(remove->whereClause); items(remove->returning);
+        } else if (auto* merge = dynamic_cast<MergeStmt*>(&statement)) {
+            from(merge->source.get()); expr(merge->joinCondition); items(merge->returning);
+            for (auto& clause : merge->whenClauses) {
+                expr(clause.condition);
+                for (auto& assignment : clause.updateSet) expr(assignment.second);
+                for (auto& group : clause.updateSubqueries) if (group.query) stmt(*group.query);
+                for (auto& value : clause.insertValues) expr(value);
+            }
         } else if (auto* explain = dynamic_cast<ExplainStmt*>(&statement)) {
             if (explain->query) stmt(*explain->query);
         } else if (auto* create = dynamic_cast<CreateTableStmt*>(&statement)) {

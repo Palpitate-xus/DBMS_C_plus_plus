@@ -2286,6 +2286,33 @@ RETURNING inventory_row.id, incoming.quantity;
 
 每条记录按书写顺序检查 `WHEN`，执行第一条符合条件的分支。支持 `UPDATE`、`INSERT`、`DELETE`、`DO NOTHING` 和返回目标及来源列。 [MERGE 分支测试](test-report.md#merge-values-20261127)
 
+<a id="merge-function-parameters"></a>
+
+函数可把参数直接交给 `MERGE`。下面的函数接收商品编号和库存数量，更新已有商品，或添加新商品，然后返回写入后的数量。
+
+```sql
+CREATE TABLE product_stock (id integer PRIMARY KEY, quantity integer);
+
+CREATE FUNCTION save_stock(product_id integer, new_quantity integer)
+RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE saved_quantity integer;
+BEGIN
+  MERGE INTO product_stock AS t
+  USING (VALUES (product_id, new_quantity)) AS s(id, quantity)
+  ON t.id = s.id
+  WHEN MATCHED THEN UPDATE SET quantity = s.quantity
+  WHEN NOT MATCHED THEN INSERT (id, quantity) VALUES (s.id, s.quantity)
+  RETURNING t.quantity INTO saved_quantity;
+  RETURN saved_quantity;
+END;
+$$;
+
+SELECT save_stock(101, 8);
+SELECT save_stock(101, 12);
+```
+
+如果函数变量和可见的表列同名，可以用表别名限定列名，或用函数名限定参数名。[测试结果](test-report.md#plpgsql-merge-variables-20261212)
+
 更新分支可以用 `SET 列名 = DEFAULT`。例如下面把 101 号商品的数量改回建表时设好的值，并取回修改前后的数量。没有默认值的普通列会写入 SQL 空值。自动编号列获得下一个编号，按公式生成的列会根据更新后的数据计算。 [默认值测试](test-report.md#merge-update-default-20261128)
 
 ```sql

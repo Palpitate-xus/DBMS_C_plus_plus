@@ -1085,6 +1085,7 @@ struct MergeStmt : public Stmt {
         struct UpdateSubquery {
             std::vector<std::string> columns;
             std::string sql;
+            std::unique_ptr<Stmt> query;
         };
         std::vector<UpdateSubquery> updateSubqueries;
         std::vector<std::string> insertColumns;

@@ -4,6 +4,36 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="plpgsql-merge-variables-cost-20261212"></a>
+
+## 2026-12-12 · 函数合并一条库存记录的耗时
+
+对照 `97592533` 与本次构建。两版使用 GCC 13.3、C++17、`-O0`。建立 `profile_stock(id int PRIMARY KEY, qty int)`，写入 16 行，编号 `i` 从 1 到 16，数量为 `i * 2`。测量函数合并一条记录并返回写入后的数量。常量函数的主体如下。
+
+```sql
+CREATE FUNCTION profile_merge_constant(product_id int, new_qty int)
+RETURNS int LANGUAGE plpgsql AS $$
+DECLARE saved_qty int;
+BEGIN
+  MERGE INTO profile_stock t USING (VALUES (8,99)) s(id,qty) ON t.id=s.id
+    WHEN MATCHED THEN UPDATE SET qty=s.qty
+    WHEN NOT MATCHED THEN INSERT VALUES(s.id,s.qty)
+    RETURNING t.qty INTO saved_qty;
+  RETURN saved_qty;
+END $$;
+```
+
+常量场景调用 `profile_merge_constant(8,99)`。参数场景将函数名改为 `profile_merge_parameter`，来源改成 `VALUES (product_id,new_qty)`。传入 `(8,99)` 更新已有行，传入 `(22,79)` 新增一行。每次在事务中调用，计时从发送 `SELECT` 到收到就绪消息，核对返回的数量和全表内容后回滚，再检查 16 行初始数据。两版服务和客户端固定在同一个逻辑 CPU 上。预热两轮后取 13 轮，执行顺序交替。第二轮对照换用 CPU 41，互换启动及执行顺序。
+
+| 场景 | CPU 40 中位数及范围（毫秒） | CPU 41 中位数及范围（毫秒） |
+| --- | ---: | ---: |
+| 常量更新，上一版 | 40.738（29.245–51.210） | 41.052（25.854–47.217） |
+| 常量更新，本次 | 30.504（24.325–41.271） | 33.466（29.253–39.146） |
+| 参数更新，本次 | 33.635（23.575–50.147） | 35.200（26.459–39.007） |
+| 参数插入，本次 | 32.063（23.243–38.069） | 33.548（24.029–41.642） |
+
+常量更新的中位耗时在这两轮分别下降 25.1% 和 18.5%，观测范围有重叠。参数路径在上一版报错，表中的两组参数数据为本次建立的耗时基线。[正确性对照](test-report.md#plpgsql-merge-variables-20261212)
+
 <a id="plpgsql-mutation-found-cost-20261212"></a>
 
 ## 2026-12-12 · 函数内的零行删除和批量插入

@@ -48977,6 +48977,7 @@ PlPgsqlQueryResult StorageEngine::plpgsqlQueryPrepared(const std::string& dbname
             throw DbError("0A000", "non-read-only SQL is not allowed in a non-volatile function");
         if (command != SqlCommand::Select && command != SqlCommand::Values &&
             command != SqlCommand::Insert && command != SqlCommand::Update && command != SqlCommand::Delete &&
+            command != SqlCommand::Merge &&
             command != SqlCommand::Explain && command != SqlCommand::CreateTable)
             return plpgsqlQuery(dbname, sql, options);
         const auto* transitions = functionBody ? storedFunctionFrames.back().transitions : nullptr;
@@ -49061,8 +49062,8 @@ PlPgsqlQueryResult StorageEngine::plpgsqlQueryPrepared(const std::string& dbname
         // No catalog/cache mutex is retained while SQL or a called routine
         // executes. A nested DDL command can upgrade the transaction fence.
         if (command == SqlCommand::Select || command == SqlCommand::Values ||
-            std::any_of(prepared->sourceRanges.begin(), prepared->sourceRanges.end(),
-                [](const auto& range) { return bool(range.triggerTransition); })) {
+            (command != SqlCommand::Merge && std::any_of(prepared->sourceRanges.begin(), prepared->sourceRanges.end(),
+                [](const auto& range) { return bool(range.triggerTransition); }))) {
             // Both procedural expressions and SELECT INTO need the actual
             // prepared owner, typed cells and child identities. Re-rendering
             // and reparsing would discard correlation and subquery metadata.

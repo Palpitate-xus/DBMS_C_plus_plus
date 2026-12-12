@@ -16,6 +16,7 @@ def create_fixture(wire):
     q("INSERT INTO found_skipped VALUES (1,10)", "INSERT 0 1")
     q("CREATE TABLE found_audit(event text)", "CREATE TABLE")
     q("CREATE SEQUENCE found_returning_seq", "CREATE SEQUENCE")
+    q("CREATE TABLE merge_variables(id int PRIMARY KEY, description text, qty int)", "CREATE TABLE")
     q("""CREATE FUNCTION suppress_found_row() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN INSERT INTO found_audit VALUES (TG_OP); RETURN NULL; END $$""", "CREATE FUNCTION")
     for event in ("INSERT", "UPDATE", "DELETE"):
@@ -100,6 +101,34 @@ def create_fixture(wire):
           END IF;
           RETURN v;
         END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION merge_variable_values(key_wanted int, payload text, amount int) RETURNS text
+        LANGUAGE plpgsql AS $$
+        DECLARE action_taken text; returned_amount int;
+        BEGIN
+          MERGE INTO merge_variables t USING (VALUES($1)) s(id)
+            ON t.id=s.id AND t.id=merge_variable_values.key_wanted
+            WHEN MATCHED AND amount>=0 THEN UPDATE
+              SET (description, qty) = (SELECT payload, t.qty+amount)
+            WHEN NOT MATCHED AND amount>=0 THEN INSERT VALUES(s.id, payload, amount)
+            RETURNING merge_action(), amount INTO action_taken, returned_amount;
+          IF NOT FOUND THEN RETURN 'none'; END IF;
+          RETURN action_taken || ':' || returned_amount::text;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION merge_variable_select("Id" int, replacement int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE changed int;
+        BEGIN
+          MERGE INTO merge_variables t USING (SELECT "Id") s ON t.id=s."Id"
+            WHEN MATCHED THEN UPDATE SET qty=replacement
+            WHEN NOT MATCHED BY SOURCE AND t.id=replacement THEN UPDATE SET qty=77
+            RETURNING replacement INTO changed;
+          RETURN changed;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION merge_variable_ambiguous(qty int) RETURNS bool LANGUAGE plpgsql AS $$
+        BEGIN
+          MERGE INTO merge_variables t USING (SELECT (nextval('found_returning_seq'))::int AS id) s
+            ON t.id=s.id WHEN MATCHED AND qty>0 THEN DELETE;
+          RETURN FOUND;
+        END $$""", "CREATE FUNCTION")
 
 
 def verify(wire):
@@ -122,12 +151,28 @@ def verify(wire):
     rows = [("1", "13"), ("7", "70"), ("8", "40")]
     wire.query(query, tag="SELECT 3", rows=rows)
 
+    # The positional argument is a source value. This deliberately includes
+    # quotes and a name appearing in the SQL body, then passes a real NULL.
+    wire.query("SELECT merge_variable_values(8,'it''s payload',7) AS v", rows=[("INSERT:7",)], fields=[("v", 25)])
+    wire.query("SELECT description FROM merge_variables WHERE id=8", rows=[("it's payload",)])
+    wire.query("SELECT merge_variable_values(8,NULL,3) AS v", rows=[("UPDATE:3",)], fields=[("v", 25)])
+    wire.query("SELECT merge_variable_values(9,'skip',-1) AS v", rows=[("none",)], fields=[("v", 25)])
+    wire.query("SELECT merge_variable_values(10,'NULL',1) AS v", rows=[("INSERT:1",)], fields=[("v", 25)])
+    wire.query("SELECT merge_variable_select(10,6) AS v", rows=[("6",)], fields=[("v", 23)])
+    wire.query("SELECT merge_variable_select(999,8) AS v", rows=[("8",)], fields=[("v", 23)])
+    wire.query("SELECT merge_variable_ambiguous(1) AS v", tag=None, state="42702")
+    wire.query("SELECT nextval('found_returning_seq') AS v", rows=[("4",)], fields=[("v", 20)])
+    merged = "SELECT id,description,qty FROM merge_variables ORDER BY id"
+    merged_rows = [("8", None, "77"), ("10", "NULL", "6")]
+    wire.query(merged, tag="SELECT 2", rows=merged_rows)
+
     q("BEGIN", "BEGIN", b"T")
     q("SAVEPOINT before_multirow", "SAVEPOINT", b"T")
     wire.query("SELECT mutation_found_returning(4) AS v", tag=None, state="P0003", ready=b"E")
     q("ROLLBACK TO SAVEPOINT before_multirow", "ROLLBACK", b"T")
     wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], ready=b"T", fields=[("v", 23)])
-    return query, rows
+    wire.query("SELECT merge_variable_values(11,'uncommitted',2) AS v", rows=[("INSERT:2",)], ready=b"T")
+    return query, rows, merged, merged_rows
 
 
 def main():
@@ -147,13 +192,15 @@ def main():
     try:
         wire = Wire(client, sock, extended="--extended" in args)
         create_fixture(wire)
-        query, rows = verify(wire)
+        query, rows, merged, merged_rows = verify(wire)
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
         else:
             wire.command("ROLLBACK", "ROLLBACK")
         wire.query(query, tag="SELECT 3", rows=rows)
+        wire.query(merged, tag="SELECT 2", rows=merged_rows)
+        wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")
     finally:

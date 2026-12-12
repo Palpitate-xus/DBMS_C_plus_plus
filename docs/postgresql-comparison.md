@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 用函数参数合并记录
+
+PostgreSQL 将优化型 SQL 中的 PL/pgSQL 变量解析为带类型的参数，运行时传入参数值。`MERGE` 的可见表列取决于语句所在的分支，默认设置会报告变量和可见列之间的歧义。SQLite 和 DuckDB 的预备语句接口同样在执行时为表达式占位符提供值。[PostgreSQL 变量解析](https://www.postgresql.org/docs/18/plpgsql-implementation.html) · [PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html) · [SQLite 表达式](https://www.sqlite.org/lang_expr.html#parameters) · [DuckDB 预备语句](https://duckdb.org/docs/2.0/clients/c/prepared)
+
+本库用已有的 SQL 绑定器定位这些参数，保留值的类型和空值标记。支持的合并由已有写入执行器运行。[测试](test-report.md#plpgsql-merge-variables-20261212) · [耗时](performance-report-2026-10-30.md#plpgsql-merge-variables-cost-20261212)
+
 ## 2026-12-12 · 写入结果与函数内的状态
 
 PostgreSQL 用实际受影响的行设置 PL/pgSQL 的 `FOUND`，`RETURNING INTO` 在修改语句返回多行时报告错误。SQLite 的 `sqlite3_changes()` 统计最近一条直接修改的行数，触发器内的额外写入有独立的计数。DuckDB 的 `MERGE` 可以用 `RETURNING` 返回实际改过的行。[PostgreSQL 函数语句](https://www.postgresql.org/docs/18/plpgsql-statements.html) · [SQLite 写入行数](https://www.sqlite.org/c3ref/changes.html) · [DuckDB MERGE](https://duckdb.org/docs/stable/sql/statements/merge_into)

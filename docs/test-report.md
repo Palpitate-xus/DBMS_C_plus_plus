@@ -2,6 +2,20 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="plpgsql-merge-variables-20261212"></a>
+
+## 2026-12-12 · 函数参数参与 `MERGE`
+
+同一套用例在本库和 PostgreSQL 18.6 上使用普通与扩展协议执行。检查 `VALUES` 使用位置参数，`SELECT` 使用区分大小写的参数名，匹配条件使用函数名限定的参数。对照直接更新、子查询返回多个列后更新、插入、按未匹配来源更新，以及取回实际操作名称和变量值。读回带单引号的文字、SQL 空值和文字 `NULL`，并核对跳过的命令没有写入记录。
+
+变量和可见列同名时返回 `42702`。来源查询原本会使用序列，失败后核对序列仍处在预期位置，确认检查先于求值。保存点回滚后继续使用函数，未提交的合并写入在本库强制重启后消失，已提交的记录仍可读写。PostgreSQL 用事务回滚对照这一重启步骤。上一版 `97592533` 在命名参数来源复现了 `42703`，在位置参数用例复现了 `42P02`。
+
+手册示例在两库依次返回 8 和 12。另对照了 `WITH source AS (SELECT p_id AS id,p_qty AS qty) MERGE ... USING source`。PostgreSQL 插入了参数 `(201,9)`，本库返回 `0A000`，目标表保持原样。
+
+本库另通过 15 组相关协议回归和 4 项 C++ 回归。受测程序 SHA-256 为 `c8ca4e838a6645d59408196836841a2e5202a77a3920bd6a14bca3e3fb5b4855`。
+
+[运行方式和协议测试](#plpgsql-mutation-found-20261212) · [用法示例](MANUAL.md#merge-function-parameters) · [耗时对照](performance-report-2026-10-30.md#plpgsql-merge-variables-cost-20261212)
+
 <a id="plpgsql-mutation-found-20261212"></a>
 
 ## 2026-12-12 · 函数按实际改动的记录设置 `FOUND`
@@ -12,7 +26,7 @@
 
 本库的两种协议专项、20 项相邻协议回归和 4 项 C++ 回归通过。本轮运行了这些专项测试。
 
-另有两个仍存在差异的探针。三行 `INSERT ... RETURNING INTO` 在两库都报 `P0003` 且表中无残留。本库在报错前用了三个序列值，PostgreSQL 只用了两个。`MERGE` 的 `USING (VALUES(key_wanted))` 引用函数参数时，本库返回 `42703`，PostgreSQL 插入了参数指定的值。这些用例界定了返回结果的处理范围和待补齐的变量绑定。
+三行 `INSERT ... RETURNING INTO` 在两库都报 `P0003` 且表中无残留。本库在报错前用了三个序列值，PostgreSQL 只用了两个，返回结果的执行需求仍有差异。当时也发现 `MERGE` 的来源无法引用函数参数，后续版本已修复受测用例。[合并变量对照](#plpgsql-merge-variables-20261212)
 
 ```bash
 DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/plpgsql_mutation_found_protocol_e2e_test.py

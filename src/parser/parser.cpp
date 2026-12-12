@@ -6003,8 +6003,15 @@ ParseResult SQLParser::parseMerge(const std::string& sql) {
                     !literal->value.empty() && literal->value.front() == '(' &&
                     literal->value.back() == ')') {
                     if (!grouped) columns.push_back(std::move(column));
-                    wc.updateSubqueries.push_back({std::move(columns),
-                        literal->value.substr(1, literal->value.size() - 2)});
+                    auto querySql = literal->value.substr(1, literal->value.size() - 2);
+                    std::unique_ptr<Stmt> query;
+                    if (bindingParse) {
+                        querySql = joinParserTokens(tokens, expressionStart + 1, pos - 1);
+                        auto parsed = parse(querySql);
+                        if (!parsed.isValid()) return fail(parsed.error);
+                        query = std::move(parsed.stmt);
+                    }
+                    wc.updateSubqueries.push_back({std::move(columns), std::move(querySql), std::move(query)});
                     if (pos >= tokens.size() || tokens[pos] != ",") break;
                     ++pos;
                     continue;

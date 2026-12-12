@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="plpgsql-merge-variables"></a>
+
+## 2026-12-12 · 函数可把参数交给 `MERGE`
+
+在受测的普通表合并中，可以在 `USING (VALUES ...)` 和 `USING (SELECT ...)` 中使用 PL/pgSQL 参数。`ON`、`WHEN`、插入值、普通赋值、查询赋值和 `RETURNING` 也可引用过程变量。绑定时按各分支可见的列检查名称，同名时返回 `42702`。可用表别名限定列，或用函数名限定参数。受测的前置 `WITH ... MERGE` 仍返回 `0A000`。[用法](MANUAL.md#merge-function-parameters) · [验证范围](test-report.md#plpgsql-merge-variables-20261212)
+
 <a id="plpgsql-mutation-found"></a>
 
 ## 2026-12-12 · 函数可检查写入是否改动了记录
