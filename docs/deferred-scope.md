@@ -1,5 +1,11 @@
 # User-deferred scope and ordinary incomplete work
 
+The user paused the entire [temporary view module (R310)](issue-review-r310-temp-view-lifecycle.md).
+This includes the lifetime of a temporary view and its name conflicts with
+temporary sequences. The regression run on 2026-12-12 found this earlier
+instruction in the original record. The temporary view patch was reverted,
+and the original conflict tests remain enabled.
+
 The user deferred stored `name` and `name[]` columns in
 [R214](issue-review-r214-name-column-ddl.md). That deferral includes column
 declarations, storage and the archived column tests. Ordinary casts and
@@ -97,7 +103,9 @@ ledger and its15 deferred items are unchanged by this separate investigation.
 On 2026-10-15 the user explicitly said "skip it, then continue" while R96's
 builtin collation exit-lifetime investigation was active. R96 remains unresolved;
 the pure component sanitizer failure is preserved in [its record](issue-review-r96-collation-exit-user-deferred.md).
-There is no accepted product fix. Do not resume, rename or bypass this specific
+The 2026-12-12 regression run retained a local fix for a shutdown crash
+in `45f14c4e`. It does not establish the cause of R95 or close the separate
+sanitizer investigation. Do not resume, rename or bypass this specific
 investigation on a generic continuation, and do not broaden the skip to all
 collations, types, or ordinary query correctness. The component evidence does
 not prove the R95 warning has the same runtime stack. This additional deferral

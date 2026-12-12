@@ -2,6 +2,57 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="regression-20261212"></a>
+
+## 2026-12-12 · 全量回归与修复后复测
+
+从 `24c669e3` 开始，按[项目测试入口](../scripts/build_tests.sh)的清单运行。**2,106 个测试程序中，最近一次运行有 2,076 个通过，30 个仍失败。** 一个测试程序可能检查数千条语句，失败数不等于独立缺陷数。首次运行还遇到测试自身等待、超时配置和旧测试数据问题，因此也不能把减少的 68 项都算成数据库修复。
+
+| 类别 | 总数 | 首轮失败 | 复测后通过 | 复测后失败 |
+| --- | ---: | ---: | ---: | ---: |
+| C++ 独立测试 | 1,218 | 47 | 1,215 | 3 |
+| 实际命令行前端测试 | 4 | 1 | 4 | 0 |
+| Python 测试（含客户端协议） | 884 | 50 | 857 | 27 |
+
+另用 PostgreSQL 18.6 对照 [512 组 SQL](../tests/compat/cases)，全部通过。对照检查返回值、空值、列名和错误码。下列独立测试还核对原始协议消息、报错阶段、数据类型和列来源，因此仍能发现差异。
+
+### 这次修复了什么
+
+- [数组写入](../tests/bit_protocol_e2e_test.py)按声明检查字符和位串的长度，覆盖插入、更新以及崩溃重启后的读回。已有数据不会自动改写，之前写入时丢失的内容也无法据此还原。
+- [联表查询](../tests/join_quoted_projection_protocol_e2e_test.py)可以将左右两侧的列放在同一数组中。外连接保留空值，查询没有返回行时也能向客户端说明数组类型。
+- 多行 [VALUES](../tests/values_protocol_e2e_test.py) 中的纯字面量类型冲突会在创建预备语句时报告。失败后可复用原语句名。[窗口函数](../tests/order_by_duplicate_alias_protocol_e2e_test.py)在重复别名下保留需要分别求值的序列调用。
+- 修复了退出时访问已释放排序规则名称的崩溃。重建索引时，两个定义占用同一个文件会报告冲突。[并发测试](../tests/reindex_access_methods_test.cpp)修正了测试线程相互等待的问题，确认写事务期间锁冲突不会替换文件，提交或回滚后可以重建。17 个场景中的 16,434 次检查通过。删除索引定义后的恢复仍有已知缺口。
+- [带时区的时间](../tests/timetz_storage_protocol_e2e_test.py)可以使用 UTC、GMT 等零偏移名称。直接查询时间或时间戳时，如果声明的精度超过 6，客户端会收到警告。
+- [整数等值查询](performance-report-2026-10-30.md#integer-equality-20261212)可以使用完整的单列索引。实际测量中，普通查询的响应时间没有稳定下降。
+
+<details>
+<summary>仍失败的 30 个测试程序</summary>
+
+C++ 测试位于 `tests/`，文件名以 `_test.cpp` 结尾。失败的是 `factorial_signature`、`interval_extract_semantics`、`returning_declaration_api`，涉及大阶乘精度和时间间隔字段提取。
+
+以下 Python 测试位于同一目录，文件名以 `_protocol_e2e_test.py` 结尾。按主要现象归类，同一个程序可能还包含其他差异。
+
+| 现象 | 测试文件名前缀 |
+| --- | --- |
+| 大数、时间间隔运算和错误码 | `factorial_signature`、`interval_extract_semantics`、`interval_division`、`interval_cast_context` |
+| 数组形状、类型转换、列描述或报错顺序 | `array_concat_implicit_typmod`、`array_constructor_typmod`、`bit_array_cast`、`bit_common_type`、`cast_declaration_modifier`、`character_array_constructor`、`values_bit_result`、`values_character_result`、`values_declaration`、`temporal_cast_descriptor`、`temporal_value_cast`、`timetz_binary_result` |
+| 列的来源信息、子查询和预备语句执行阶段 | `float8_output`、`nested_window_projection`、`derived_with_dispatch`、`cte_window_owner`、`quantified_query_demand`、`bind_portal_lifecycle` |
+| 枚举数组、name 列、临时视图与序列重名 | `enum_array_catalog`、`name_binary_result`、`sequence_duplicate_sqlstate` |
+| 创建测试环境时授予查询权限失败 | `set_operation_structured`、`simple_query_runtime_result` |
+
+例如，部分数组错误在客户端收到结果列信息后才报告。浮点输出和嵌套窗口测试仍有列来源描述差异。没有删除这些断言，也没有把尚未通过的测试计为通过。[此前暂停的工作](deferred-scope.md)仍保留原状，其中临时视图的改动已经撤回。
+
+</details>
+
+<details>
+<summary>测试环境与复查方法</summary>
+
+本次用 GCC 13、C++17、`-O0`，启用 zlib 和 ICU，未验证 OpenSSL 加密连接或优化构建。复用本地 CMake 构建并重新编译受影响的源文件，每个程序使用独立临时目录。先跑完整清单，再跑第二轮 C++ 和 Python 测试，随后复查失败项、相关功能和四个前端程序。表格按每个程序最近一次结果汇总，并非在一个最终提交上从头跑完所有项目。
+
+完整测试入口为 `bash scripts/build_tests.sh`。本次并行运行时普通协议连接超时设为 120 秒，要求 15 秒的三个测试保持 15 秒。使用 `bash scripts/build.sh` 编译后，单独复查可用 `DBMS_MAIN="$PWD/dbms_main" python3 tests/values_protocol_e2e_test.py`。对照 PostgreSQL 需配置[参考连接](../tests/compat/pg_diff_runner.py)，运行 `PGDIFF_HEADERS=1 python3 tests/compat/pg_diff_runner.py`。本次分 8 组运行，每组使用独立数据库。
+
+</details>
+
 <a id="signed-secondary-range-20261212"></a>
 
 ## 2026-12-12 · 跳过空缺编号，保留同一批的全部订单
