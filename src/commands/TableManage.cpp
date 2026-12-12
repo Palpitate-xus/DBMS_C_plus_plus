@@ -3688,20 +3688,24 @@ StorageEngine::TriggerCtx& StorageEngine::getExecFunctionCtxMut() const {
 }
 
 template<typename Registry>
-static std::optional<uint64_t> settledIndexSnapshotFence(const std::string& dbname,
+static std::optional<uint64_t> settledIndexSnapshotWithAdmissionHeld(const std::string& dbname,
         uint64_t ownerXid, std::optional<uint64_t> snapshotXmax, Registry& registry) {
-    // BEGIN allocates its durable XID before it becomes an active owner.
-    // The high-water mark alone cannot spot an already allocated writer
-    // that registers, changes an index and aborts between two probes.
-    // Use the same admission gate as physical restore, without blocking.
-    std::unique_lock<std::shared_mutex> admission(physicalRestoreTransactionAdmission(), std::try_to_lock);
-    if (!admission.owns_lock()) return {};
     std::lock_guard<std::mutex> lock(registry.txnMutex);
     const uint64_t fence = TxnIdGenerator::instance().maxCommittedTxId();
     if (snapshotXmax && *snapshotXmax != fence + 1) return {};
     for (const auto& [xid, database] : registry.databases)
         if (database == dbname && xid != ownerXid) return {};
     return fence;
+}
+
+template<typename Registry>
+static std::optional<uint64_t> settledIndexSnapshotFence(const std::string& dbname,
+        uint64_t ownerXid, std::optional<uint64_t> snapshotXmax, Registry& registry) {
+    // BEGIN allocates its durable XID before it becomes an active owner.
+    // Close that interval using the same admission gate as physical restore.
+    std::unique_lock<std::shared_mutex> admission(physicalRestoreTransactionAdmission(), std::try_to_lock);
+    if (!admission.owns_lock()) return {};
+    return settledIndexSnapshotWithAdmissionHeld(dbname, ownerXid, snapshotXmax, registry);
 }
 
 template<typename Context, typename Registry>
@@ -12240,7 +12244,7 @@ private:
 };
 } // namespace
 
-std::function<std::optional<HeapScanRow>(int64_t)> StorageEngine::beginMergePrimaryKeyProbe(
+StorageEngine::MergePrimaryKeyProbe StorageEngine::beginMergePrimaryKeyProbe(
         const std::string& dbname, const TableSchema& expectedSchema, size_t keyColumn) {
     if (dataDirectory().empty() || signedIntegerPrimaryKeyColumn(expectedSchema) != keyColumn ||
         expectedSchema.cols[keyColumn].isNull) return {};
@@ -12252,34 +12256,82 @@ std::function<std::optional<HeapScanRow>(int64_t)> StorageEngine::beginMergePrim
     ReadView autocommit, commandInternal;
     const auto* snapshot = prepareRowScanView(dbname, name, nullptr, false, autocommit, commandInternal);
     if (snapshot != &transactionContext().readView || !snapshot->commandIdVisibility) return {};
+    const auto keyField = storedSignedIntegerField(schema, keyColumn,
+        ExprHelper::canonicalResultTypeName(schema.cols[keyColumn].dataType));
+    if (!keyField) return {};
 
     std::shared_ptr<BPTree> tree;
     std::shared_ptr<PageAllocator> heap;
+    const auto cacheKey = dbname + "/" + name;
     {
         std::lock_guard<std::recursive_mutex> cache(cacheMutex_);
         const auto* index = getPKIndex(dbname, name);
         if (!index || !index->usesSignedIntegerKeys() || !getPageAllocator(dbname, name)) return {};
-        tree = pkIndexCache_.at(dbname + "/" + name);
-        heap = pageAllocators_.at(dbname + "/" + name);
+        tree = pkIndexCache_.at(cacheKey);
+        heap = pageAllocators_.at(cacheKey);
     }
     // Single-column primary-key uniqueness makes a visible matching tuple
     // conclusive, even after this command or another transaction has written.
-    // An absent, replaced or invisible index entry proves nothing about the
-    // statement snapshot and must go through the heap.
-    return [this, dbname, schema, keyColumn, view = *snapshot,
-            tree = std::move(tree), heap = std::move(heap)](int64_t key) -> std::optional<HeapScanRow> {
+    return [this, dbname, schema, keyColumn, field = *keyField, cacheKey, view = *snapshot,
+            revision = transactionContext().catalogSchemaRevision,
+            tree = std::move(tree), heap = std::move(heap)](int64_t key) -> MergePrimaryKeyResult {
         checkForQueryInterrupt();
+        const auto readHit = [&](int64_t rid) -> std::optional<HeapScanRow> {
+            uint32_t page = 0;
+            uint16_t slot = 0;
+            decodeRid(rid, page, slot);
+            if (!page || page >= heap->numPages() || encodeRid(page, slot) != rid) return {};
+            HeapScanRow row{rid, {}, std::vector<bool>(schema.len(), false)};
+            IntegerIndexHeapReader reader(lockManager_, *heap, dbname, schema, view, keyColumn);
+            if (!reader.read(page, slot, key, IntegerIndexHeapReader::Retain::None, row.data, row.nulls)) return {};
+            recordTableScan(dbname, schema.tablename, 1, true, false);
+            return row;
+        };
         int64_t rid = 0;
-        if (tree->searchChecked(std::to_string(key), rid) != BPTree::SearchResult::Found) return {};
-        uint32_t page = 0;
-        uint16_t slot = 0;
-        decodeRid(rid, page, slot);
-        if (!page || page >= heap->numPages() || encodeRid(page, slot) != rid) return {};
-        HeapScanRow row{rid, {}, std::vector<bool>(schema.len(), false)};
-        IntegerIndexHeapReader reader(lockManager_, *heap, dbname, schema, view, keyColumn);
-        if (!reader.read(page, slot, key, IntegerIndexHeapReader::Retain::None, row.data, row.nulls)) return {};
-        recordTableScan(dbname, schema.tablename, 1, true, false);
-        return row;
+        const auto indexKey = std::to_string(key);
+        const auto lookup = tree->searchChecked(indexKey, rid);
+        if (lookup == BPTree::SearchResult::Found) {
+            if (auto row = readHit(rid)) return {std::move(row), false};
+        } else if (lookup != BPTree::SearchResult::NotFound) return {};
+
+        const auto& tx = transactionContext();
+        // Inspect a small undo log before falling back to scanning heap pages.
+        // Table rewrites and incomplete rollbacks cannot use this proof.
+        if (!tx.inTransaction || tx.txnDB != dbname || tx.currentTxnId != view.creatorTxnId ||
+            tx.catalogSchemaRevision != revision ||
+            !tx.ddlUndoActions.empty() || tx.transactionBackupDirty || tx.truncateUndo ||
+            tx.rollbackPending || tx.rollbackRunning || tx.commandInternalRelations.count(schema.tablename) ||
+            tx.txnLog.size() > heap->numPages()) return {};
+        bool changedKey = false;
+        for (const auto& entry : tx.txnLog) {
+            if (entry.tableName != schema.tablename || entry.op == TxnLogEntry::Op::Insert) continue;
+            checkForQueryInterrupt();
+            if (entry.heapFork || entry.partitionRelation) return {};
+            const auto oldKey = field.read(entry.rowData);
+            if (!oldKey) return {};
+            if (*oldKey != key) continue;
+            changedKey = true;
+            const auto oldRid = entry.op == TxnLogEntry::Op::Update ? entry.previousRowIdx : entry.rowIdx;
+            if (auto row = readHit(oldRid)) return {std::move(row), false};
+        }
+
+        if (lookup != BPTree::SearchResult::NotFound || changedKey ||
+            !view.activeTxnIds.empty() || !view.subTxnIds.empty()) return {};
+        {
+            // Hold admission across the checked miss. A transaction that
+            // writes and aborts during the search could otherwise hide a key
+            // without advancing the commit watermark.
+            std::unique_lock<std::shared_mutex> admission(physicalRestoreTransactionAdmission(), std::try_to_lock);
+            if (!admission.owns_lock() || !settledIndexSnapshotWithAdmissionHeld(
+                    dbname, view.creatorTxnId, view.lowLimitId, transactionRegistry())) return {};
+            std::unique_lock<std::recursive_mutex> cache(cacheMutex_, std::try_to_lock);
+            if (!cache.owns_lock()) return {};
+            const auto current = pkIndexCache_.find(cacheKey);
+            if (current == pkIndexCache_.end() || current->second != tree || !tree->rootPage() ||
+                tree->searchChecked(indexKey, rid) != BPTree::SearchResult::NotFound) return {};
+        }
+        recordTableScan(dbname, schema.tablename, 0, true, false);
+        return {std::nullopt, true};
     };
 }
 

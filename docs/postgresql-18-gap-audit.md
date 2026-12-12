@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 函数中的合并可直接确认部分缺失编号
+
+目标整数主键在当前索引中缺失时，如果能证明索引覆盖语句读视图，合并可跳过目标表扫描。当前事务改写的旧编号由修改记录定位，再验证旧行可见性。较旧读视图、重叠事务和无法确认的索引结果仍使用快照扫描。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-missing-key-20261212) · [耗时](performance-report-2026-10-30.md#merge-missing-key-cost-20261212)
+
 ## 2026-12-12 · 函数中的合并按需查找目标主键
 
-目标使用单个整数主键、来源按需读取且无 `WHEN NOT MATCHED BY SOURCE` 分支时，已验证可以直接读取语句开始时可见的目标。索引缺少可确认的记录时仍使用原有快照扫描目标表。一般连接的目标查找、旧版本的索引定位、无命中查找和非主键的逐条查找仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-target-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-target-demand-cost-20261212)
+目标使用单个整数主键、来源按需读取且无 `WHEN NOT MATCHED BY SOURCE` 分支时，已验证可以直接读取语句开始时可见的目标。一般连接、并发事务修改的旧版本与非主键的逐条查找仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-target-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-target-demand-cost-20261212)
 
 ## 2026-12-12 · 函数中的合并按需读取多张来源表
 

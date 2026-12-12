@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-missing-key-20261212"></a>
+
+## 2026-12-12 · 合并用索引确认部分缺失的编号
+
+目标有四行，来源中间一个编号缺失。首个动作完成后仍能按索引确认该编号缺失，继续处理第三个编号。两条结果触发 `P0003`，目标共按索引交付两行，顺序读取计数为零。重复的缺失编号使用同一读视图判断，已经插入的记录仍由原来的缺失结果分类。十六个不同编号全部缺失时，执行器改用一次快照扫描，共读取四行目标。
+
+触发器先改写后一条目标的主键时，合并可按旧行号检查该目标，随后报告 `27000`。并发连接改写主键并提交后，`REPEATABLE READ` 仍按旧快照找到目标，修改时报 `40001`。并发删除回滚后，等锁的合并仍能更新原行。强制重启测试核对未提交的主键改动和新插入行均已回滚。
+
+本库受测程序的 SHA-256 为 `b6283398489062a8c309a11babee49e13ad1ef45f870b9475df7399241a2dd66`。同一组场景也用普通和扩展协议对照 PostgreSQL 18.6。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议和恢复测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-missing-key-cost-20261212)
+
 <a id="merge-target-demand-20261212"></a>
 
 ## 2026-12-12 · 合并按需查找整数主键目标

@@ -2,6 +2,20 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Confirm missing integer primary keys in procedural MERGE",
+      "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/merge_protocol_e2e_test.py", "tests/merge_repeated_target_protocol_e2e_test.py"],
+      "verification": [
+        "A checked primary-key miss is conclusive only when the transaction admission fence covers the command snapshot and the transaction's undo records contain no old version of that key. Visible old versions from this transaction can be fetched directly from their logged RIDs.",
+        "The executor bounds repeated probes by the target heap size. The all-missing control switches to a single heap scan and the repeated-key cache uses constant space.",
+        "Wire scenarios exercise a missing key after a write, repeated missing keys, a trigger moving a later candidate, a key moved by a concurrent commit, and a concurrent deletion that rolls back. Recovery restores both a changed key and a duplicate-source insert.",
+        "For 8192 targets with one missing key between two hits, the indexed path fetches two tuples and avoids the sequential pass. At O0, simple request medians move from 372.381 to 135.952 ms and extended request medians from 365.847 to 169.741 ms.",
+        "Overlapping writers, old snapshots and inconclusive lookups still use the heap. Full snapshot-aware indexing and per-key lookups for other index types remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Probe visible integer primary-key targets for procedural MERGE",
       "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
       "status": "partial",

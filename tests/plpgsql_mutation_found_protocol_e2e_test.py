@@ -668,6 +668,8 @@ def verify_merge_returning_demand(wire, peer, reference):
 
 
 def verify_merge_target_demand(wire, reference, peer):
+    from merge_protocol_e2e_test import wait_for_merge_row_lock
+
     q = wire.command
     q("CREATE TABLE merge_target_demand(id bigint PRIMARY KEY, qty int, label text)", "CREATE TABLE")
     q("INSERT INTO merge_target_demand VALUES ('-9223372036854775808'::bigint,10,'first'),"
@@ -701,6 +703,16 @@ def verify_merge_target_demand(wire, reference, peer):
     function("demand_target_stale", """MERGE INTO merge_target_demand t
         USING (VALUES (7::bigint)) s(id) ON t.id=s.id
         WHEN MATCHED THEN UPDATE SET qty=qty+1 RETURNING t.id""")
+    function("demand_target_missing", """MERGE INTO merge_target_demand t
+        USING (VALUES (5::bigint),(500),(7)) s(id) ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=qty+1 RETURNING t.id""")
+    function("demand_target_missing_insert", """MERGE INTO merge_target_demand t
+        USING (VALUES (900::bigint,1),(900,2)) s(id,ord) ON t.id=s.id
+        WHEN NOT MATCHED AND s.ord=1 THEN INSERT VALUES(s.id,100,'added')
+        WHEN MATCHED THEN UPDATE SET qty=-1 RETURNING t.id""")
+    function("demand_target_all_missing", """MERGE INTO merge_target_demand t
+        USING (SELECT id FROM generate_series(900,915) g(id)) s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=qty+1 RETURNING t.id""")
 
     def target_reads():
         rows, state, message, fields, _ = runner.decode_wire_result(
@@ -720,6 +732,21 @@ def verify_merge_target_demand(wire, reference, peer):
     q("ROLLBACK TO SAVEPOINT before_target", "ROLLBACK", b"T")
     if not reference:
         counted(before, (0, 2))
+    before = target_reads() if not reference else None
+    wire.query("SELECT demand_target_missing()", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_target", "ROLLBACK", b"T")
+    if not reference:
+        counted(before, (0, 2))
+    before = target_reads() if not reference else None
+    wire.query("SELECT demand_target_missing_insert()", rows=[("900",)], ready=b"T")
+    if not reference:
+        counted(before, (0, 0))
+    wire.query("SELECT qty FROM merge_target_demand WHERE id=900", rows=[("100",)], ready=b"T")
+    q("ROLLBACK TO SAVEPOINT before_target", "ROLLBACK", b"T")
+    before = target_reads() if not reference else None
+    wire.query("SELECT demand_target_all_missing()", rows=[(None,)], ready=b"T")
+    if not reference:
+        counted(before, (4, 0))
     before = target_reads() if not reference else None
     wire.query("SELECT demand_target_rekey()", rows=[("five",)], ready=b"T")
     if not reference:
@@ -741,10 +768,43 @@ def verify_merge_target_demand(wire, reference, peer):
 
     q("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
     wire.query("SELECT qty FROM merge_target_demand WHERE id=7", rows=[("70",)], ready=b"T")
-    peer.command("UPDATE merge_target_demand SET qty=71 WHERE id=7", "UPDATE 1")
+    peer.command("UPDATE merge_target_demand SET id=700,qty=71 WHERE id=7", "UPDATE 1")
     wire.query("SELECT demand_target_stale()", tag=None, state="40001", ready=b"E")
     q("ROLLBACK", "ROLLBACK")
-    peer.command("UPDATE merge_target_demand SET qty=70 WHERE id=7", "UPDATE 1")
+    peer.command("UPDATE merge_target_demand SET id=7,qty=70 WHERE id=700", "UPDATE 1")
+
+    pid_rows = wire.client.simple_query(wire.sock, "SELECT pg_backend_pid()") if reference else None
+    pid = int(wire.client.data_row_values(pid_rows)[0][0]) if pid_rows else None
+    q("SET lock_timeout='8s'", "SET")
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("DELETE FROM merge_target_demand WHERE id=7", "DELETE 1", b"T")
+    q("BEGIN", "BEGIN", b"T")
+    statement = "SELECT demand_target_stale()"
+    described = []
+    if wire.extended:
+        wire.sock.sendall(wire.parse(statement) + wire.bind() + wire.describe_portal() + wire.packet(b"H"))
+        described = [wire.client.read_message(wire.sock) for _ in range(3)]
+        assert [kind for kind, _ in described] == [b"1", b"2", b"T"], described
+        packet = wire.execute() + wire.packet(b"S")
+    else:
+        packet = wire.packet(b"Q", statement.encode() + b"\0")
+    wire.sock.sendall(packet)
+    wait_for_merge_row_lock(runner, wire.client, peer.sock, wire.sock, "merge_target_demand", pid)
+    peer.command("ROLLBACK", "ROLLBACK")
+    wire.check(statement, described + wire.client.read_until_ready(wire.sock), rows=[("7",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+    q("RESET lock_timeout", "RESET")
+
+    q("""CREATE FUNCTION demand_target_move_next() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN UPDATE merge_target_demand SET id=700 WHERE id=7; RETURN NEW; END $$""", "CREATE FUNCTION")
+    q("CREATE TRIGGER demand_target_move_next BEFORE UPDATE ON merge_target_demand "
+      "FOR EACH ROW WHEN (OLD.id=5) EXECUTE FUNCTION demand_target_move_next()", "CREATE TRIGGER")
+    before = target_reads() if not reference else None
+    wire.query("SELECT demand_target_missing()", tag=None, state="27000")
+    if not reference:
+        counted(before, (0, 2))
+    q("DROP TRIGGER demand_target_move_next ON merge_target_demand", "DROP TRIGGER")
+    wire.query(query, rows=committed, tag="SELECT 4")
     return query, committed
 
 
@@ -1111,6 +1171,8 @@ def main():
         wire.query("SELECT payload FROM merge_join_dest WHERE id=23", rows=[("second",)], ready=b"T")
         wire.query("SELECT demand_target_rekey()", rows=[("five",)], ready=b"T")
         wire.query("SELECT qty FROM merge_target_demand WHERE id=1000", rows=[("50",)], ready=b"T")
+        wire.query("SELECT demand_target_missing_insert()", rows=[("900",)], ready=b"T")
+        wire.query("SELECT qty FROM merge_target_demand WHERE id=900", rows=[("100",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]

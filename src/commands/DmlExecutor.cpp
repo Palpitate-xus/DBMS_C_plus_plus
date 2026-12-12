@@ -7089,7 +7089,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     std::vector<HeapScanRow> targetPayloads;
     std::optional<MergeIntegerCandidates> snapshotKeys;
     std::optional<MergeTableScan> targetSnapshot;
-    std::function<std::optional<HeapScanRow>(int64_t)> probeTargetKey;
+    StorageEngine::MergePrimaryKeyProbe probeTargetKey;
     std::optional<StoredIntegerField> snapshotKeyField;
     size_t snapshotKeyColumn = 0;
     if (streamSource && firstStreamedSource && integerJoin && childTargets.empty() && bySourceClauses.empty()) {
@@ -7184,6 +7184,11 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     std::map<size_t, std::map<std::string, std::string>> originalMatchRows;
     bool orderedTargets = limitedReturning;
     std::vector<size_t> targetHeapOrder;
+    // Consecutive source rows often repeat a missing key. Keep just the
+    // last absence so the cache cannot grow with an unmatched source.
+    std::optional<int64_t> lastAbsentTargetKey;
+    size_t absentTargetKeys = 0;
+    size_t targetMissLimit = 0;
     const auto retainTarget = [&](HeapScanRow row) {
         const size_t index = targetRows.size();
         targetRows.emplace_back();
@@ -7217,9 +7222,17 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (!readMergeInteger(sourceAt(sourceIndex), integerJoin->source, key) ||
                 (!key && integerJoin->trailingPredicate)) {
                 finishTargetSnapshot();
-            } else if (key && !candidateIndex->targets.count(*key)) {
-                if (auto row = probeTargetKey(*key)) {
-                    candidateIndex->targets[*key].push_back(retainTarget(std::move(*row)));
+            } else if (key && key != lastAbsentTargetKey && !candidateIndex->targets.count(*key)) {
+                auto result = probeTargetKey(*key);
+                if (result.row) {
+                    candidateIndex->targets[*key].push_back(retainTarget(std::move(*result.row)));
+                } else if (result.absent) {
+                    // A confirmed miss needs two tree walks. After several
+                    // misses, compare their page work with one full scan.
+                    if (absentTargetKeys == 0)
+                        targetMissLimit = std::max<size_t>(8, g_engine.tableNumPages(s.currentDB, targetTable) / 8);
+                    if (++absentTargetKeys < targetMissLimit) lastAbsentTargetKey = key;
+                    else finishTargetSnapshot();
                 } else {
                     finishTargetSnapshot();
                 }

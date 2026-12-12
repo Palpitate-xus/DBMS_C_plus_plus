@@ -2,11 +2,17 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 索引如何确认编号在旧快照中是否存在
+
+PostgreSQL 18.6 用索引枚举可能匹配的行，再按读视图取出可见的版本。用两个连接改写主键的对照中，SQLite 3.51.1 的 WAL 读事务和 DuckDB 2.0.1 的读事务均能继续查到旧编号，开启新事务后则查到新编号。[PostgreSQL 按版本取行](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/index/indexam.c#L618-L699) · [SQLite WAL 快照](https://www.sqlite.org/isolation.html) · [DuckDB 索引](https://duckdb.org/docs/1.5/guides/performance/indexing)
+
+本库的主键索引指向当前版本。同一事务改掉主键时，可用修改记录找到可见旧行。只有索引覆盖语句读视图，且本事务未移除该编号时，才用一次确认过的索引查空结果判断编号缺失。旧快照可能还需要顺序读取目标表。[对照测试](test-report.md#merge-missing-key-20261212)
+
 ## 2026-12-12 · 合并按目标主键查找记录
 
 PostgreSQL 18.6 的索引扫描在语句快照下读取目标记录，受测计划为每个来源编号查找一次目标索引。DuckDB 2.0.1 的两行来源对照使用哈希连接，目标表扫描按连接产生的筛选条件使用索引。SQLite 3.51.1 的等值更新对照用整数主键直接定位记录。[PostgreSQL 索引扫描](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeIndexscan.c#L96-L141) · [DuckDB 索引](https://duckdb.org/docs/1.5/guides/performance/indexing#art-index-scans) · [SQLite 整数主键](https://www.sqlite.org/queryplanner.html#lookup_by_rowid)
 
-本库可直接使用在语句开始时可见的主键命中。若当前索引缺少该记录或指向更新后的版本，使用原有事务读视图扫描目标表。PostgreSQL 的受测计划在编号不存在的场景仍能通过索引确认缺失。[测试](test-report.md#merge-target-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-target-demand-cost-20261212)
+本库可直接使用在语句开始时可见的主键命中。后来，符合条件的缺失编号也可通过索引确认。[测试](test-report.md#merge-target-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-target-demand-cost-20261212)
 
 ## 2026-12-12 · 合并直接使用多张来源表时何时停止
 
