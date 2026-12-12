@@ -4493,7 +4493,7 @@ static DBStatus collectRelationFiles(
 static DBStatus checkIndexFileDestination(
     const StorageEngine& engine, const std::string& dbname,
     const TableSchema& table, const std::filesystem::path& path,
-    bool btree = false);
+    bool btree = false, DBStatus conflict = DBStatus::INVALID_VALUE);
 
 static bool ownsSpecializedIndexFile(
     const StorageEngine& engine, const std::string& dbname,
@@ -18571,7 +18571,12 @@ DBStatus StorageEngine::rebuildTableIndexes(
             }
         }
     };
+    // Two existing definitions claiming one physical file are an internal
+    // ownership conflict. Keep that diagnosis through the nullable staging
+    // callbacks instead of reporting a disk write error.
+    DBStatus destinationStatus = DBStatus::OK;
     const auto finishFailure = [&](DBStatus status) {
+        if (destinationStatus != DBStatus::OK) status = destinationStatus;
         if (swapMarkerPublished) {
             // Recovery may publish a replacement even when the marker's
             // directory fsync was the operation that failed. Never leave a
@@ -18615,7 +18620,8 @@ DBStatus StorageEngine::rebuildTableIndexes(
     const auto createPending = [&](const std::filesystem::path& target,
                                    std::string cacheKey,
                                    bool primary, IndexKeyFormat format = IndexKeyFormat::Ordinary) -> BPTree* {
-        if (checkIndexFileDestination(*this, dbname, tbl, target, true) != DBStatus::OK) {
+        destinationStatus = checkIndexFileDestination(*this, dbname, tbl, target, true, DBStatus::INTERNAL_ERROR);
+        if (destinationStatus != DBStatus::OK) {
             return nullptr;
         }
         PendingIndex index;
@@ -18659,7 +18665,8 @@ DBStatus StorageEngine::rebuildTableIndexes(
     const auto reserveAuxiliary = [&](const std::filesystem::path& target,
                                       const std::string& method,
                                       const std::string& column) -> std::optional<std::filesystem::path> {
-        if (checkIndexFileDestination(*this, dbname, tbl, target) != DBStatus::OK) {
+        destinationStatus = checkIndexFileDestination(*this, dbname, tbl, target, false, DBStatus::INTERNAL_ERROR);
+        if (destinationStatus != DBStatus::OK) {
             return {};
         }
         PendingIndex index;
@@ -19077,7 +19084,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
             return finishFailure(status);
         const auto& swap = pending.front().swap;
         if (const auto status = checkIndexFileDestination(
-                *this, dbname, tbl, standalone->targetPath, swap.paired);
+                *this, dbname, tbl, standalone->targetPath, swap.paired, DBStatus::INTERNAL_ERROR);
             status != DBStatus::OK) return finishFailure(status);
         if (!standalone->writer->narrowToIndex(swap.target))
             return finishFailure(DBStatus::LOCK_CONFLICT);
@@ -25393,7 +25400,7 @@ static bool ownsSpecializedIndexFile(
 
 static DBStatus checkIndexFileDestination(
     const StorageEngine& engine, const std::string& dbname,
-    const TableSchema& table, const std::filesystem::path& path, bool btree) {
+    const TableSchema& table, const std::filesystem::path& path, bool btree, DBStatus conflict) {
     const auto root = path.parent_path().lexically_normal();
     const auto catalogRoot = engine.dbPath(dbname);
     auto storageRoot = catalogRoot;
@@ -25441,7 +25448,7 @@ static DBStatus checkIndexFileDestination(
                 return readLocalRelationSchema(engine, dbname, root, peer);
             });
         if (!other) return DBStatus::CORRUPTED_DATA;
-        if (other->owners != 0) return DBStatus::INVALID_VALUE;
+        if (other->owners != 0) return conflict;
 
         // Older DROP INDEX leaves an empty authentication companion behind.
         // With no live tree or competing declaration it need not block reuse.

@@ -38443,6 +38443,21 @@ static bool executeInternal(const string& rawSql, Session& s,
                     hasOtherGroupExtras = true;
             }
             vector<string> derivedGroupExpressions;
+            // A group key cannot contain an aggregate at this query level.
+            // Leave those targets to the grouped projection, even when an
+            // arithmetic expression wraps the aggregate and a subquery.
+            const auto containsGroupAggregate = [](const dbms::Expr* target) {
+                bool found = false;
+                function<void(const dbms::Expr*)> visit = [&](const dbms::Expr* node) {
+                    if (!node || found || node->preparedSubquery) return;
+                    if (isFrontendAggregateCall(dynamic_cast<const dbms::FunctionCallExpr*>(node)))
+                        found = true;
+                    else
+                        visitWindowValueChildren(node, visit);
+                };
+                visit(target);
+                return found;
+            };
             vector<size_t> projectionKeys;
             for (size_t i = 0; i < rawGroupBodies.size(); ++i) {
                 const auto& body = rawGroupBodies[i];
@@ -38450,7 +38465,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                 const auto sql = column ? dbms::SQLParser::quoteIdentifier(column->dataName) : body;
                 auto key = find(groupExpressions.begin(), groupExpressions.end(), sql);
                 if (key == groupExpressions.end() && !column && i < exprTypes.size() &&
-                    exprTypes[i] == 3 && selectExprs[i].funcName == "arith") {
+                    exprTypes[i] == 3 && selectExprs[i].funcName == "arith" &&
+                    !(originalSelect && originalSelect->selectList.size() == rawGroupBodies.size() &&
+                      containsGroupAggregate(originalSelect->selectList[i].expr.get()))) {
                     const auto identity = scalarOrderIdentity(body);
                     key = find_if(groupExpressions.begin(), groupExpressions.end(), [&](const string& candidate) {
                         return scalarOrderIdentity(candidate) == identity;
