@@ -332,11 +332,12 @@ public:
 private:
     friend class ProjectOp;
     friend class PreparedSortOp;
-    friend class PreparedStoredCountOp;
+    friend class PreparedStoredAggregateOp;
     friend class QueryPlanner;
     bool nextRow(std::string& raw, const TableSchema* projection,
                  const std::set<std::string>* selected,
-                 std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly = false);
+                 std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly = false,
+                 bool storedInputsOnly = false);
     StorageEngine* engine_;
     std::string dbname_;
     std::string tablename_;
@@ -1434,7 +1435,8 @@ public:
     static bool supportsPreparedSelectPlan(const SelectStmt& select);
     static bool usesDeclaredFilterCollations(const SelectStmt& select, const TableSchema& schema);
     static bool supportsStoredCountSelect(const SelectStmt& select);
-    static bool usesStoredCountSource(StorageEngine& engine, const std::string& database,
+    static bool supportsStoredHeapAggregateSelect(const SelectStmt& select);
+    static bool usesStoredHeapAggregateSource(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal);
     static bool supportsPreparedSourceSelectPlan(const SelectStmt& select, bool selectBodyOnly = false);
     static bool mayUseIntegerPrimaryKeyPage(StorageEngine* engine, const std::string& database,

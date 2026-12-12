@@ -6944,81 +6944,136 @@ std::optional<PreparedIntegerKeyOrder> matchingPrimaryKeyInputOrder(
 }
 } // namespace
 
-bool QueryPlanner::supportsStoredCountSelect(const SelectStmt& select) {
+enum class StoredHeapAggregateKind { Count, Sum, Average, Minimum, Maximum };
+
+static std::optional<StoredHeapAggregateKind> storedHeapAggregateKind(const FunctionCallExpr& call) {
+    const auto name = aggregate_type_detail::builtinName(&call);
+    if (name == "count") return StoredHeapAggregateKind::Count;
+    if (name == "sum") return StoredHeapAggregateKind::Sum;
+    if (name == "avg") return StoredHeapAggregateKind::Average;
+    if (name == "min") return StoredHeapAggregateKind::Minimum;
+    if (name == "max") return StoredHeapAggregateKind::Maximum;
+    return {};
+}
+
+static bool supportsStoredHeapAggregate(const SelectStmt& select, bool countOnly) {
     if (!select.fromClause || select.fromClause->type != FromItem::Type::Table ||
         select.setOp != SetOp::None || !select.ctes.empty() || !select.groupBy.empty() ||
         !select.groupByElems.empty() || select.having || !select.orderBy.empty() ||
         select.distinct || !select.distinctOn.empty() || !select.locking.empty() ||
         !select.windowDefs.empty() || select.withTies || select.existsTargetPrunable ||
         select.selectList.empty()) return false;
-    return std::all_of(select.selectList.begin(), select.selectList.end(), [](const auto& item) {
+    return std::all_of(select.selectList.begin(), select.selectList.end(), [&](const auto& item) {
         const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
-        if (!call || call->preparedSubquery || aggregate_type_detail::builtinName(call) != "count" ||
+        if (!call || call->preparedSubquery ||
             call->args.size() != 1 || !call->namedArgs.empty() || call->hasOver || call->setReturning ||
             call->distinct || !call->orderBy.empty() || !call->aggregateOrderKeys.empty()) return false;
+        const auto kind = storedHeapAggregateKind(*call);
+        if (!kind || (countOnly && *kind != StoredHeapAggregateKind::Count)) return false;
         const auto* argument = call->args.front().get();
         const auto* literal = dynamic_cast<const LiteralExpr*>(argument);
-        return (literal && literal->value == "*") || dynamic_cast<const ColumnRefExpr*>(argument);
+        return (literal && literal->value == "*" && *kind == StoredHeapAggregateKind::Count) ||
+            dynamic_cast<const ColumnRefExpr*>(argument);
     });
 }
 
-static std::optional<StoredPredicates> bindStoredCountFilter(StorageEngine& engine,
+bool QueryPlanner::supportsStoredCountSelect(const SelectStmt& select) {
+    return supportsStoredHeapAggregate(select, true);
+}
+
+bool QueryPlanner::supportsStoredHeapAggregateSelect(const SelectStmt& select) {
+    return supportsStoredHeapAggregate(select, false);
+}
+
+struct StoredHeapAggregate {
+    struct IntegerInput {
+        size_t ordinal;
+        StoredIntegerField field;
+    };
+    StoredHeapAggregateKind kind;
+    StoredPredicates filter;
+    std::optional<IntegerInput> input;
+};
+
+static std::optional<StoredHeapAggregate> bindStoredHeapAggregate(StorageEngine& engine,
         const std::string& database, const TableSchema& schema, size_t source, const FunctionCallExpr& call) {
+    const auto kind = storedHeapAggregateKind(call);
+    if (!kind) return {};
     auto filter = bindStoredWhere(engine, database, schema, source, call.filter.get(), nullptr, true);
     if (!filter) return {};
+    std::optional<StoredHeapAggregate::IntegerInput> input;
     if (const auto* column = dynamic_cast<const ColumnRefExpr*>(call.args.front().get())) {
         if (!boundStoredColumn(column, schema, source)) return {};
         const auto ordinal = column->binding->columnOrdinal;
+        if (*kind != StoredHeapAggregateKind::Count) {
+            if (!boundStoredPredicateColumn(column, schema, source)) return {};
+            const auto field = storedIntegerField(schema, ordinal);
+            if (!field) return {};
+            input = StoredHeapAggregate::IntegerInput{ordinal, *field};
+        }
         filter->push_back({ordinal, column->column, schema.cols[ordinal].dataType,
             StoredPredicate::Input::IsNotNull, StoredComparison::Equal, {}});
+    } else if (*kind != StoredHeapAggregateKind::Count) {
+        return {};
     }
-    return filter;
+    return StoredHeapAggregate{*kind, std::move(*filter), input};
 }
 
-static bool supportsStoredCountHeap(const TableSchema& schema) {
+static bool supportsStoredAggregateHeap(const TableSchema& schema) {
     return schema.physicalRelationId && schema.formatVersion == DATA_FILE_FORMAT_VERSION &&
         schema.partitionType == TableSchema::PartitionType::None &&
         !schema.rowLevelSecurity && !schema.forceRowLevelSecurity;
 }
 
-bool QueryPlanner::usesStoredCountSource(StorageEngine& engine, const std::string& database,
+bool QueryPlanner::usesStoredHeapAggregateSource(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal) {
-    if (!supportsStoredCountSelect(select) || !supportsStoredCountHeap(schema) ||
+    if (!supportsStoredHeapAggregateSelect(select) || !supportsStoredAggregateHeap(schema) ||
         !bindStoredWhere(engine, database, schema, sourceOrdinal, select.whereClause.get(), nullptr, true)) return false;
     ExprEvaluator evaluator;
     evaluator.setCurrentDB(database);
     return std::all_of(select.selectList.begin(), select.selectList.end(), [&](const auto& item) {
         const auto& call = static_cast<const FunctionCallExpr&>(*item.expr);
         return !evaluator.hasScalarFunction(&call, &engine) &&
-            bindStoredCountFilter(engine, database, schema, sourceOrdinal, call).has_value();
+            bindStoredHeapAggregate(engine, database, schema, sourceOrdinal, call).has_value();
     });
 }
 
-class PreparedStoredCountOp final : public Operator {
+class PreparedStoredAggregateOp final : public Operator {
     OpPtr fallback_;
     TableScanOp* scan_;
     std::shared_ptr<PreparedSelectState> state_;
     StoredPredicates where_;
-    std::vector<StoredPredicates> filters_;
-    bool nullChecksOnly_;
+    std::vector<StoredHeapAggregate> aggregates_;
+    bool countOnly_, nullChecksOnly_, storedInputsOnly_;
     std::vector<bool> impossibleFilters_;
     RowContext result_;
     bool opened_ = false, stored_ = false, emitted_ = false, emptyInput_ = false;
 
 public:
-    PreparedStoredCountOp(OpPtr fallback, TableScanOp* scan,
+    PreparedStoredAggregateOp(OpPtr fallback, TableScanOp* scan,
                           std::shared_ptr<PreparedSelectState> state, StoredPredicates where,
-                          std::vector<StoredPredicates> filters)
+                          std::vector<StoredHeapAggregate> aggregates)
         : fallback_(std::move(fallback)), scan_(scan), state_(std::move(state)),
-          where_(std::move(where)), filters_(std::move(filters)) {
-        const auto onlyNullChecks = [](const StoredPredicates& predicates) {
-            return std::all_of(predicates.begin(), predicates.end(),
-                [](const StoredPredicate& predicate) { return predicate.readsOnlyNullness(); });
+          where_(std::move(where)), aggregates_(std::move(aggregates)) {
+        countOnly_ = std::all_of(aggregates_.begin(), aggregates_.end(), [](const auto& aggregate) {
+            return aggregate.kind == StoredHeapAggregateKind::Count;
+        });
+        const auto matchInputs = [&](const auto& allowed) {
+            const auto accepts = [&](const auto& predicates) {
+                return std::all_of(predicates.begin(), predicates.end(), allowed);
+            };
+            return accepts(where_) && std::all_of(aggregates_.begin(), aggregates_.end(),
+                [&](const auto& aggregate) { return accepts(aggregate.filter); });
         };
-        nullChecksOnly_ = onlyNullChecks(where_) && std::all_of(filters_.begin(), filters_.end(), onlyNullChecks);
+        nullChecksOnly_ = countOnly_ && matchInputs([](const auto& predicate) {
+            return predicate.readsOnlyNullness();
+        });
+        storedInputsOnly_ = !countOnly_ && matchInputs([](const auto& predicate) {
+            return predicate.readsOnlyNullness() || predicate.integer.has_value();
+        });
     }
 
-    ~PreparedStoredCountOp() override { try { close(); } catch (...) {} }
+    ~PreparedStoredAggregateOp() override { try { close(); } catch (...) {} }
 
     bool open() override {
         OpenInstrument instrument(this);
@@ -7026,20 +7081,22 @@ public:
         clearError();
         emitted_ = stored_ = emptyInput_ = false;
         opened_ = true;
-        if (!fallback_->open()) return propagateChildError(fallback_.get(), "count input failed");
+        if (!fallback_->open()) return propagateChildError(fallback_.get(), "stored aggregate input failed");
         const auto& schema = scan_->tbl_;
         stored_ = scan_->cursor_ && schema.physicalRelationId == state_->schema.physicalRelationId &&
-            supportsStoredCountHeap(schema) && storedPredicateSchemaMatches(where_, schema) &&
-            std::all_of(filters_.begin(), filters_.end(), [&](const auto& filter) {
-                return storedPredicateSchemaMatches(filter, schema);
+            supportsStoredAggregateHeap(schema) && storedPredicateSchemaMatches(where_, schema) &&
+            std::all_of(aggregates_.begin(), aggregates_.end(), [&](const auto& aggregate) {
+                return storedPredicateSchemaMatches(aggregate.filter, schema) &&
+                    (!aggregate.input ||
+                        storedIntegerField(schema, aggregate.input->ordinal) == aggregate.input->field);
             });
         if (stored_) {
             emptyInput_ = storedPredicatesContradict(schema, where_, {});
             if (!emptyInput_) {
-                impossibleFilters_.assign(filters_.size(), false);
-                for (size_t i = 0; i < filters_.size(); ++i)
-                    if (!filters_[i].empty())
-                        impossibleFilters_[i] = storedPredicatesContradict(schema, where_, filters_[i]);
+                impossibleFilters_.assign(aggregates_.size(), false);
+                for (size_t i = 0; i < aggregates_.size(); ++i)
+                    if (!aggregates_[i].filter.empty())
+                        impossibleFilters_[i] = storedPredicatesContradict(schema, where_, aggregates_[i].filter);
                 emptyInput_ = std::all_of(impossibleFilters_.begin(), impossibleFilters_.end(),
                     [](bool impossible) { return impossible; });
             }
@@ -7054,10 +7111,11 @@ public:
         NextInstrument instrument(this);
         if (emitted_) return false;
         if (stored_) {
-            std::vector<int64_t> counts(filters_.size(), 0);
+            std::vector<integer_reduction_detail::State> reductions(aggregates_.size());
             std::string row;
             const auto& schema = scan_->tbl_;
-            while (!emptyInput_ && scan_->nextRow(row, nullptr, nullptr, nullptr, nullptr, nullChecksOnly_)) {
+            while (!emptyInput_ && scan_->nextRow(row, nullptr, nullptr, nullptr, nullptr,
+                                                nullChecksOnly_, storedInputsOnly_)) {
                 checkForQueryInterrupt();
                 const auto& bitmap = scan_->lastNulls_;
                 const auto match = [&](const StoredPredicates& predicates) -> std::optional<bool> {
@@ -7070,6 +7128,8 @@ public:
                 // for this row under the same relation lock and read view.
                 std::optional<RowContext> ordinary;
                 const auto context = [&]() -> const RowContext& {
+                    if (storedInputsOnly_)
+                        throw DbError("XX001", "could not read stored aggregate predicate");
                     if (!ordinary) ordinary.emplace(state_->context(*scan_, row));
                     return *ordinary;
                 };
@@ -7079,9 +7139,10 @@ public:
                     where = !value.isNull && value.asBool();
                 }
                 if (!*where) continue;
-                for (size_t i = 0; i < counts.size(); ++i) {
+                for (size_t i = 0; i < aggregates_.size(); ++i) {
                     if (impossibleFilters_[i]) continue;
-                    auto selected = match(filters_[i]);
+                    const auto& aggregate = aggregates_[i];
+                    auto selected = match(aggregate.filter);
                     if (!selected) {
                         const auto& call = *state_->aggregates[i].call;
                         if (call.filter) {
@@ -7091,22 +7152,50 @@ public:
                         const auto* column = dynamic_cast<const ColumnRefExpr*>(call.args.front().get());
                         selected = !column || !state_->evaluate(column, context()).isNull;
                     }
-                    if (*selected) incrementAggregateCount(counts[i]);
+                    if (!*selected) continue;
+                    auto& reduction = reductions[i];
+                    using Kind = StoredHeapAggregateKind;
+                    if (aggregate.input) {
+                        const auto value = aggregate.input->field.read(row);
+                        if (!value) throw DbError("XX001", "could not read stored integer aggregate input");
+                        switch (aggregate.kind) {
+                        case Kind::Sum:
+                        case Kind::Average: reduction.value += *value; break;
+                        case Kind::Minimum:
+                            if (!reduction.count || *value < reduction.value) reduction.value = *value;
+                            break;
+                        case Kind::Maximum:
+                            if (!reduction.count || *value > reduction.value) reduction.value = *value;
+                            break;
+                        case Kind::Count: break;
+                        }
+                    }
+                    reduction.increment();
                 }
             }
-            if (scan_->hasError()) return propagateChildError(scan_, "count scan failed");
+            if (scan_->hasError()) return propagateChildError(scan_, "stored aggregate scan failed");
             result_ = state_->execution->context(state_->outerRow);
-            for (size_t i = 0; i < counts.size(); ++i) {
-                const auto& column = state_->aggregates[i].column;
-                result_.setBoundColumn(column.sourceOrdinal, column.columnOrdinal,
-                    ExprValue("bigint", std::to_string(counts[i])));
+            for (size_t i = 0; i < aggregates_.size(); ++i) {
+                const auto& aggregate = state_->aggregates[i];
+                const auto& reduction = reductions[i];
+                ExprValue value;
+                if (aggregates_[i].kind == StoredHeapAggregateKind::Count)
+                    value = ExprValue("bigint", std::to_string(reduction.count));
+                else if (!reduction.count)
+                    value = ExprValue(aggregate.resultType, "", true);
+                else if (aggregates_[i].kind == StoredHeapAggregateKind::Average)
+                    value = ExprValue(aggregate.resultType, integer_reduction_detail::average(reduction));
+                else
+                    value = ExprValue(aggregate.resultType,
+                        integer_reduction_detail::exactSum(reduction, aggregate.resultType == "bigint"));
+                result_.setBoundColumn(aggregate.column.sourceOrdinal, aggregate.column.columnOrdinal, std::move(value));
             }
             display.clear();
             emitted_ = instrument.emitted = true;
             return true;
         }
         if (!fallback_->next(display)) {
-            if (fallback_->hasError()) return propagateChildError(fallback_.get(), "count input failed");
+            if (fallback_->hasError()) return propagateChildError(fallback_.get(), "stored aggregate input failed");
             return false;
         }
         emitted_ = instrument.emitted = true;
@@ -7125,7 +7214,7 @@ public:
         row = result_;
         return true;
     }
-    std::string preparedPlanNodeName() const override { return "StoredCount"; }
+    std::string preparedPlanNodeName() const override { return countOnly_ ? "StoredCount" : "StoredIntegerAggregate"; }
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         if (emptyInput_) return {{"emptyInput", "true"}};
         return {};
@@ -9410,39 +9499,39 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
             }
         }
     }
-    TableScanOp* countScan = nullptr;
-    StoredPredicates countWhere;
-    std::vector<StoredPredicates> countFilters;
+    TableScanOp* aggregateScan = nullptr;
+    StoredPredicates aggregateWhere;
+    std::vector<StoredHeapAggregate> storedAggregates;
     if (state->aggregates.size() == select->selectList.size() &&
-        supportsStoredCountSelect(*select) && supportsStoredCountHeap(sourceSchema)) {
+        supportsStoredHeapAggregateSelect(*select) && supportsStoredAggregateHeap(sourceSchema)) {
         // If a key range is too broad, its heap fallback still has the
         // ordinary count cursor. An accepted index page never opens that cursor.
         auto* countInput = source.get();
         if (auto* range = dynamic_cast<IntegerPrimaryKeyPageOp*>(countInput))
             countInput = range->heapFallback();
         if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(countInput)) {
-            countScan = filtered->tableScan();
-            countWhere = filtered->predicates();
+            aggregateScan = filtered->tableScan();
+            aggregateWhere = filtered->predicates();
         } else if (typeid(*countInput) == typeid(TableScanOp)) {
             if (auto where = bindStoredWhere(*engine, dbname, sourceSchema, state->sourceOrdinal,
                                              select->whereClause.get(), nullptr, true)) {
-                countWhere = std::move(*where);
-                countScan = static_cast<TableScanOp*>(countInput);
+                aggregateWhere = std::move(*where);
+                aggregateScan = static_cast<TableScanOp*>(countInput);
             }
         }
-        if (countScan) {
-            const auto origin = countScan->scanOrigin();
+        if (aggregateScan) {
+            const auto origin = aggregateScan->scanOrigin();
             if (origin.engine != engine || origin.dbname != dbname || origin.tablename != sourceSchema.tablename)
-                countScan = nullptr;
+                aggregateScan = nullptr;
         }
-        if (countScan) {
+        if (aggregateScan) {
             for (const auto& aggregate : state->aggregates) {
-                auto filter = bindStoredCountFilter(*engine, dbname, sourceSchema, state->sourceOrdinal,
+                auto bound = bindStoredHeapAggregate(*engine, dbname, sourceSchema, state->sourceOrdinal,
                     *aggregate.call);
-                if (!filter) break;
-                countFilters.push_back(std::move(*filter));
+                if (!bound) break;
+                storedAggregates.push_back(std::move(*bound));
             }
-            if (countFilters.size() != state->aggregates.size()) countScan = nullptr;
+            if (storedAggregates.size() != state->aggregates.size()) aggregateScan = nullptr;
         }
     }
     OpPtr root = std::move(source);
@@ -9453,9 +9542,9 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         if (!state->groupSets.empty() || !state->aggregates.empty() || select->having)
             root = std::make_unique<PreparedAggregateOp>(std::move(root), state);
     }
-    if (countScan)
-        root = std::make_unique<PreparedStoredCountOp>(std::move(root), countScan, state,
-            std::move(countWhere), std::move(countFilters));
+    if (aggregateScan)
+        root = std::make_unique<PreparedStoredAggregateOp>(std::move(root), aggregateScan, state,
+            std::move(aggregateWhere), std::move(storedAggregates));
     if(!state->windowStages.empty())root=makePreparedWindowStages(std::move(root),state);
     if (!state->keys.empty() && !orderedWindow) root = std::make_unique<PreparedSortOp>(std::move(root), state);
     auto* tiesSort=select->withTies?dynamic_cast<PreparedSortOp*>(root.get()):nullptr;
@@ -11123,7 +11212,8 @@ bool TableScanOp::nextForProjection(std::string& raw, const TableSchema& schema,
 
 bool TableScanOp::nextRow(std::string& outRow, const TableSchema* projection,
                           const std::set<std::string>* selected,
-                          std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly) {
+                          std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly,
+                          bool storedInputsOnly) {
     NextInstrument rtInstr_(this);  // EXPLAIN ANALYZE per-node stats
     if (cursor_) {
         HeapScanRow row;
@@ -11143,7 +11233,7 @@ bool TableScanOp::nextRow(std::string& outRow, const TableSchema* projection,
             ok = detail::decodeStoredRowProjection(*engine_, dbname_, row.data,
                     *projection, lastNulls_, *selected, *cells, *nulls);
             outRow = std::move(row.data);
-        } else if (readProjectedInputs_) {
+        } else if (readProjectedInputs_ || storedInputsOnly) {
             outRow = std::move(row.data);
         } else {
             // The cursor already captured this exact tuple's physical NULL

@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="stored-integer-aggregate-20261212"></a>
+
+## 2026-12-12 · 直接扫描的整数汇总
+
+在有长文本列的表上，核对了空表、空输入、带符号整数极值、超过 64 位范围的 `SUM(bigint)` 和整数平均值。测试使用整数筛选、文本筛选和汇总内的 `FILTER`，并在普通、扩展与二进制结果中核对字段类型。通过执行计划检查计数与求和可以共用一个数据页扫描。
+
+事务内的汇总能看到自己的更新，撤销后重新返回旧值。在可重复读事务中，另一连接提交更新后，当前事务仍读到原有记录。启用行级安全策略后，汇总只看到获准读取的行。
+
+普通和扩展协议的检查均在本库和 PostgreSQL 18.6 通过。通用汇总的 125 项回归与独立的 `FILTER` 协议测试均通过。旧版 `5dd08946` 与新版在 ext4 和 tmpfs 上双向打开故障中断的数据目录，分别验证两种协议，共 8 组。每组确认已提交的数据可通过计数、求和、极值和索引查询读回，未提交的写入已撤销。受测新版程序的 SHA-256 为 `fd98a8d605cb938c59f113dccf492d3d98dc9853bd37d0f7473a51aa91b621f3`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/stored_column_count_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/stored_column_count_protocol_e2e_test.py --extended
+```
+
+[协议与计划测试](../tests/stored_column_count_protocol_e2e_test.py) · [通用汇总回归](../tests/prepared_global_aggregate_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#stored-integer-aggregate-cost-20261212)
+
 <a id="heap-page-fletcher-20261212"></a>
 
 ## 2026-12-12 · 数据页校验与原有数据文件兼容

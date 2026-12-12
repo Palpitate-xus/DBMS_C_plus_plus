@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 整数汇总直接读取物理列
+
+普通单表的全表汇总可以在已有的扫描、行可见性检查和计数逻辑上归约整数。普通和扩展查询均可使用。类型、空值、过滤及错误由对照测试复核。`FUNC-02` 和 `QRY-07` 保持部分实现，普通分组和任意表达式仍使用通用执行器。[测试](test-report.md#stored-integer-aggregate-20261212) · [耗时](performance-report-2026-10-30.md#stored-integer-aggregate-cost-20261212)
+
 ## 2026-12-12 · 数据页可以成组计算 Fletcher-16
 
 新实现保留自有数据页校验格式，并用 SSE2 成组计算字节和及位置加权和。已核对边界、损坏判定及两版本互读。`STO-03` 和 `WAL-06` 保持部分实现。PostgreSQL 页格式及在线校验覆盖还有差距。[测试](test-report.md#heap-page-fletcher-20261212) · [耗时](performance-report-2026-10-30.md#heap-page-fletcher-cost-20261212)

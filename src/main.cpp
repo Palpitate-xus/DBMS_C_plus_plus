@@ -21794,8 +21794,8 @@ class PreparedWithDmlRuntime {
         if(select!=readRoot_ && !canReadWholeTable(session_,table))return {};
         const auto descendants=item->only ? vector<string>{}
             : dbms::inheritedTableDescendants(g_engine,session_.currentDB,table);
-        const bool storedCount = select == readRoot_ && descendants.empty() &&
-            dbms::QueryPlanner::supportsStoredCountSelect(*select) && canReadWholeTable(session_, table);
+        const bool storedAggregate = select == readRoot_ && descendants.empty() &&
+            dbms::QueryPlanner::supportsStoredHeapAggregateSelect(*select) && canReadWholeTable(session_, table);
         const bool orderedPrimaryPage = select == readRoot_ && descendants.empty() &&
             select->limit && !select->orderBy.empty() &&
             dbms::QueryPlanner::mayUseIntegerPrimaryKeyPage(&g_engine, session_.currentDB, *query_, *select);
@@ -21814,7 +21814,7 @@ class PreparedWithDmlRuntime {
             });
         if (descendants.empty() && !emptyProjection && !extrema && !correlatedPrimaryLookup &&
             !possibleStoredArrayProjection &&
-            (select != readRoot_ || (!select->whereClause && !storedCount && !orderedPrimaryPage && !orderedBtreePage))) return {};
+            (select != readRoot_ || (!select->whereClause && !storedAggregate && !orderedPrimaryPage && !orderedBtreePage))) return {};
         auto parent=g_engine.getTableSchema(session_.currentDB,table);
         if (parent.tablename != table) return {};
         const bool declaredFilter = select == readRoot_ &&
@@ -21847,7 +21847,7 @@ class PreparedWithDmlRuntime {
                 !(correlatedPrimaryLookup && dbms::mayUseCorrelatedIntegerPrimaryKeyLookup(*query_, *select, &parent)) &&
                 !storedArrayProjection && !declaredFilter && !orderedBtreePage && !calendarIndexRange && !partialBtree &&
                 !(orderedPrimaryPage && parent.hasVariableLength()) &&
-                !(storedCount && dbms::QueryPlanner::usesStoredCountSource(
+                !(storedAggregate && dbms::QueryPlanner::usesStoredHeapAggregateSource(
                     g_engine, session_.currentDB, *select, parent, range.ordinal)))
                 return {};
             checkPhysicalSourcePermission(select, range, table, parent);

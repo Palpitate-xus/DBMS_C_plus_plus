@@ -7,6 +7,13 @@
 ## 最近更新
 
 <details>
+<summary>整数汇总可以边读边算 · 2026-12-12</summary>
+
+统计数量、总和、平均值或最大最小值时，可以在扫描一张表的同时计算。查询只用整数列时，无需展开同一行的长文本。[查看测试](docs/test-report.md#stored-integer-aggregate-20261212)
+
+</details>
+
+<details>
 <summary>读写时能更快检查数据页 · 2026-12-12</summary>
 
 数据库能一次处理更多字节，缩短检查数据页的时间。旧版创建的数据文件可以继续使用。[查看测试](docs/test-report.md#heap-page-fletcher-20261212)
@@ -17,13 +24,6 @@
 <summary>批量更新时，维护索引更快 · 2026-12-12</summary>
 
 写入和查找记录时，数据库能更快地检查索引页面是否完好。已有索引可以继续使用。[查看测试](docs/test-report.md#btree-page-checksum-20261212)
-
-</details>
-
-<details>
-<summary>合并返回结果时，按编号查表更快 · 2026-12-12</summary>
-
-例如，合并库存后按商品编号查名称。一次返回 64 条结果的测试中，查询表从完整扫描 64 遍变成读取 64 条匹配记录。[查看测试](docs/test-report.md#merge-returning-index-20261212)
 
 </details>
 

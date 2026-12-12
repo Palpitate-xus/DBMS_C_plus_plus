@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Reduce signed integer columns in one stored heap scan",
+      "gap_ids": ["FUNC-02", "QRY-07"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_column_count_protocol_e2e_test.py", "tests/prepared_global_aggregate_protocol_e2e_test.py"],
+      "verification": [
+        "The existing stored count path also reduces direct signed integer inputs for SUM, AVG, MIN and MAX while keeping the prepared aggregate result descriptors and visibility rules.",
+        "Checks include empty inputs, wide sums, mixed column widths, supported filters, binary values, repeatable-read snapshots and row-level restrictions.",
+        "The O0 simple-protocol median of count plus integer sum across 4,096 rows fell from 261.677 to 56.162 ms. The general plan still handles grouping, expressions, and unsupported predicate or relation shapes."
+      ]
+    },
+    {
       "issue": "2026-12-12 Compute existing heap page checksums in parallel",
       "gap_ids": ["STO-03", "WAL-06"],
       "status": "partial",

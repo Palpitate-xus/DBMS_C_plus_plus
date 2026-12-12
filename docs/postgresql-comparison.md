@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 扫描与汇总之间的数据传递
+
+PostgreSQL 18.6 把参数求值和汇总状态更新编进同一表达式，可在启用 JIT 时一起编译。SQLite 的 `AggStep` 指令从寄存器取参数并更新汇总状态。DuckDB 以同类型列向量为单位传递数据，默认每批最多 2,048 行。[PostgreSQL 汇总源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 字节码](https://www.sqlite.org/opcode.html#AggStep) · [DuckDB 执行格式](https://duckdb.org/docs/2.0/internals/vector)
+
+实测 `SELECT count(*),sum(qty) FROM t`。SQLite 3.51.1 的执行指令只为求和读取 `qty` 列。DuckDB 2.0.1 的顺序扫描在计划中同样只投影 `qty`，再执行无分组汇总。
+
+本库沿用原有的数据页读取和可见性判断。底层扫描可把物理整数交给计数、求和、平均和极值运算，省去为每行构造全部 SQL 字段。其他类型和复杂表达式仍交给通用汇总执行器。[测试](test-report.md#stored-integer-aggregate-20261212) · [耗时](performance-report-2026-10-30.md#stored-integer-aggregate-cost-20261212)
+
 ## 2026-12-12 · 数据页校验如何并行计算
 
 PostgreSQL 18.6 的数据页校验并行计算 32 组基于 FNV-1a 的部分结果，最后混入块号。SQLite 的预写日志按对处理 32 位整数并保留两个累加值。DuckDB 的块校验按 64 位整数处理输入，末尾不足 8 字节的部分另行计算。[PostgreSQL 页校验源码](https://github.com/postgres/postgres/blob/REL_18_6/src/include/storage/checksum_impl.h) · [SQLite 日志格式](https://www.sqlite.org/fileformat2.html#checksum_algorithm) · [DuckDB 校验源码](https://github.com/duckdb/duckdb/blob/main/src/common/checksum.cpp)
