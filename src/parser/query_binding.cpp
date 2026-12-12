@@ -3613,11 +3613,11 @@ public:
         }
         return types;
     }
-    bool bindValuesTextLiteral(ExprPtr& field, const std::string& type) {
+    bool bindTextLiteral(ExprPtr& field, const std::string& type) {
         if (type != "unknown" && (type != "text" || expressionTypeOid(field.get()) != 25)) return false;
         if (auto* collate = dynamic_cast<UnaryOpExpr*>(field.get());
             collate && collate->op.rfind("COLLATE ", 0) == 0)
-            return bindValuesTextLiteral(collate->operand, type);
+            return bindTextLiteral(collate->operand, type);
 
         auto* input = &field;
         if (auto* cast = dynamic_cast<CastExpr*>(field.get())) input = &cast->operand;
@@ -3919,7 +3919,7 @@ public:
                         for (size_t row=0; row<inputs.size(); ++row) {
                             auto& field = select->valuesRows[row][column];
                             const auto& input = inputs[row][column];
-                            if (builtinText && descriptor.typeOid == 25 && bindValuesTextLiteral(field, input)) continue;
+                            if (builtinText && descriptor.typeOid == 25 && bindTextLiteral(field, input)) continue;
                             if (declaredEnum && input == "unknown") validateEnumLiteral(field.get(), *declaredEnum);
                             const auto& target = (builtinWalPosition && common_type_detail::canonical(input) == "unknown") ||
                                 (builtinText && input != common) ? declaration : common;
@@ -5241,12 +5241,20 @@ PreparedQuery prepareQuery(const std::string& sql, const std::vector<QueryBindin
     if (!parsed.isValid()) throw DbError("42601", parsed.error);
     binder.result.output = binder.statement(*parsed.stmt, {}, {});
     if (metadata.finalizeUnknownOutput && parsed.stmt->command == SqlCommand::Select) {
-        const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
+        auto* select = dynamic_cast<SelectStmt*>(parsed.stmt.get());
         for (size_t i = 0; i < binder.result.output.size(); ++i) {
             auto& output = binder.result.output[i];
             if (output.type != "unknown") continue;
-            binder.coerceSetUnknown(parsed.stmt.get(), i, "text");
-            const auto* value = binder.result.projectionBindings.at(select).at(i).expression;
+            const auto& projection = binder.result.projectionBindings.at(select).at(i);
+            const auto item = std::find_if(select->selectList.begin(), select->selectList.end(),
+                [&](const auto& entry) { return entry.expr.get() == projection.expression; });
+            // Preserve the original projection site for a plain text or
+            // NULL constant and avoid a cast every time that row is read.
+            if (item == select->selectList.end() || projection.column ||
+                !dynamic_cast<const LiteralExpr*>(item->expr.get()) ||
+                !binder.bindTextLiteral(item->expr, "unknown"))
+                binder.coerceSetUnknown(select, i, "text");
+            const auto* value = projection.expression;
             output.type = binder.declaredType("text", value);
             output.typeOid = binder.expressionTypeOid(value);
             output.typeMetadata=binder.datumMetadata(output.type,value);

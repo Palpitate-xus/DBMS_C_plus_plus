@@ -49016,9 +49016,13 @@ PlPgsqlQueryResult StorageEngine::plpgsqlQueryPrepared(const std::string& dbname
             }
         }
         if (!prepared) {
+            // A routine's SELECT has its own output types. Resolve bare
+            // string and NULL outputs before the host opens a typed cursor;
+            // assignment to a procedural variable happens after fetching.
+            const bool finalizeOutput = command == SqlCommand::Select;
             prepared = std::make_shared<PreparedQuery>(hasTransitions
-                ? prepareBoundQuery(dbname, sql, bindings, false, namedRelation)
-                : prepareBoundQuery(dbname, sql, bindings));
+                ? prepareBoundQuery(dbname, sql, bindings, finalizeOutput, namedRelation)
+                : prepareBoundQuery(dbname, sql, bindings, finalizeOutput));
             if (cacheRead && found == cache.end() && cache.size() < 16) {
                 // Remember the SQL text first. One-off queries need no copy
                 // of the declarations or retained query structure.

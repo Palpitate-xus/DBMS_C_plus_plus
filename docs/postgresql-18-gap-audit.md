@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 函数里的字符串输出可交给变量转换
+
+函数内的 `SELECT` 在读取前将未确定类型的输出归为文本，随后通过原有的赋值规则转换成目标类型。`PERFORM` 查询完成后据实际行数设置 `FOUND`。测试区分无行、多行、SQL 空值和真实文本，并核对失败前写入的回滚。`FUNC-06` 仍为部分实现。[测试](test-report.md#plpgsql-literal-assignment-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-literal-assignment-cost-20261212)
+
+函数内部的插入和删除仍存在 `FOUND` 差异，成功写入及零行删除均已与 PostgreSQL 18.6 对照复现。[探针结果](test-report.md#plpgsql-literal-assignment-20261212)
+
 ## 2026-12-12 · 自动提交结束时恢复函数里的临时搜索路径
 
 简单协议单条命令和批次、扩展协议 `Sync`、显式事务提交及保存点回滚均已对照。已有的搜索路径机制也用于普通 `SET` 和 `RESET` 的提交与失败清理。`SQL-05` 保持部分实现，仍需补齐更广泛的对象解析和命名空间规则。[测试](test-report.md#routine-search-path-scope-20261212) · [性能](performance-report-2026-10-30.md#routine-search-path-scope-cost-20261212)

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 查询输出和函数变量的类型转换
+
+PostgreSQL 为 `SELECT` 输出确定类型后，把仍无法推断的输出定为 `text`。PL/pgSQL 把查询结果赋给变量时，再按变量的类型转换。SQLite 把无法解析出整数前缀的文本直接转为零。DuckDB 在文本无法转换为目标类型时可以返回转换错误。[PostgreSQL 查询输出实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_target.c#L262-L290) · [PostgreSQL 函数赋值](https://www.postgresql.org/docs/18/plpgsql-statements.html) · [SQLite CAST](https://www.sqlite.org/lang_expr.html#castexpr) · [DuckDB 类型转换](https://duckdb.org/docs/stable/sql/data_types/typecasting)
+
+本库在 PL/pgSQL 的 `SELECT` 输出边界确定文本类型，然后使用已有的变量赋值规则。普通字符串和 SQL 空值直接使用已经确定的文本类型，可以省去逐行执行的中间转换。[对照测试](test-report.md#plpgsql-literal-assignment-20261212) · [耗时](performance-report-2026-10-30.md#plpgsql-literal-assignment-cost-20261212)
+
 ## 2026-12-12 · 临时搜索路径的作用范围
 
 PostgreSQL 将 `SET LOCAL` 绑定到事务。它在简单协议批次结束或扩展协议收到 `Sync` 时关闭隐式事务。SQLite 可以在连接上附加数据库，用数据库名前缀指定同名表。DuckDB 的 `search_path` 可以按顺序列出模式，也可写明模式所在的数据库。[PostgreSQL SET](https://www.postgresql.org/docs/18/sql-set.html) · [PostgreSQL 协议](https://www.postgresql.org/docs/18/protocol-flow.html) · [SQLite ATTACH](https://www.sqlite.org/lang_attach.html) · [DuckDB 搜索路径](https://duckdb.org/docs/current/configuration/overview#search-path)

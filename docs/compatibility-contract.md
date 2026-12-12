@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="plpgsql-literal-assignment"></a>
+
+## 2026-12-12 · 函数内查询的字符串和空值赋值
+
+PL/pgSQL 中的 `SELECT` 将仍未确定类型的输出按 `text` 传递，给变量赋值时再按目标类型转换。原生查询执行与协议执行都可区分空字符串、文本 `'null'` 和 SQL 空值。严格赋值先检查行数。整数格式错误和超出范围分别返回 `22P02`、`22003`，调用失败时撤销本次写入。[验证范围](test-report.md#plpgsql-literal-assignment-20261212)
+
+`PERFORM` 完成查询后，会根据实际返回的行更新函数内的 `FOUND`。返回任意行时为真，未返回行时为假。[验证范围](test-report.md#plpgsql-literal-assignment-20261212)
+
 <a id="routine-search-path-scope"></a>
 
 ## 2026-12-12 · 事务结束后恢复临时搜索路径

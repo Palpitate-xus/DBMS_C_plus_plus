@@ -2,6 +2,25 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="plpgsql-literal-assignment-20261212"></a>
+
+## 2026-12-12 · 函数内的字符串赋值和错误回滚
+
+原生测试使用数据库 C++ 接口直接调用函数。上一版 `bbdc02a6` 在函数执行两条写入后，对 `SELECT 'bad' INTO n` 返回 `XX000`。此时读取查询结果失败，尚未执行对整数变量的赋值。专项核对 `22P02` 格式错误、`22003` 整数溢出和 `P0003` 严格查询返回多行，之后检查原写入均已撤销。正例检查 `'002'` 转成 `2`，以及返回一行空值和没有匹配行的两种情况。
+
+协议测试对照 PostgreSQL 18.6，检查普通文本、带引号的文本、空字符串、文本 `null` 和 SQL 空值。在保存点内触发转换错误并回滚，执行一次成功写入后强制终止本库。重新连接时只见先前已提交的记录，函数仍可正常调用。PostgreSQL 用显式回滚对照重启步骤。
+
+原生和协议专项均执行了两条 `PERFORM`。先查到实际记录，检查 `FOUND` 为真，再查询无匹配的条件，检查 `FOUND` 恢复为假。上一版遗漏了这两次更新。另用简单协议对照了 DML 之后的 `FOUND`。成功插入、零行删除、成功删除三个探针在 PostgreSQL 18.6 依次返回真、假、真，本库依次返回假、真、假。这三个操作都实际执行，最后两库中的测试表都为空。
+
+普通和扩展协议专项均通过，本库另通过 14 组相邻协议回归和 6 项 C++ 测试。
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/plpgsql_literal_assignment_protocol_e2e_test.py
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/plpgsql_literal_assignment_protocol_e2e_test.py --extended
+```
+
+[C++ 测试](../tests/stored_function_atomicity_test.cpp) · [协议测试](../tests/plpgsql_literal_assignment_protocol_e2e_test.py) · [性能报告](performance-report-2026-10-30.md#plpgsql-literal-assignment-cost-20261212)
+
 <a id="routine-search-path-scope-20261212"></a>
 
 ## 2026-12-12 · 函数临时切换搜索路径后的提交与回滚
@@ -12,7 +31,7 @@
 
 普通协议和扩展协议的专项在本库和 PostgreSQL 18.6 都通过。上一版 `fcaf0018` 在普通协议留下临时路径，扩展协议在事务块外的 `SET LOCAL` 缺少警告。另通过 12 组相关协议回归，以及搜索路径状态、语法、函数创建时选模式和 PL/pgSQL 查询宿主四项原生测试。
 
-额外运行的两个原生用例链接的是与 `fcaf0018` 相同的非前端代码。`stored_function_atomicity_test` 中的 `SELECT 'bad' INTO` 实际返回 `XX000`，原用例要求 `22P02`。`function_procedure_test` 的不存在返回类型检查因未捕获 `42704` 而退出。协议版函数原子性测试通过。
+额外运行的两个原生用例链接的是与 `fcaf0018` 相同的非前端代码。`stored_function_atomicity_test` 中的 `SELECT 'bad' INTO` 实际返回 `XX000`，原用例要求 `22P02`，该差异已在后续版本修复。`function_procedure_test` 的不存在返回类型检查因未捕获 `42704` 而退出。协议版函数原子性测试通过。[赋值修复对照](#plpgsql-literal-assignment-20261212)
 
 ```bash
 DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/search_path_routine_scope_protocol_e2e_test.py

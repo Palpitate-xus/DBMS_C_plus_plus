@@ -2194,14 +2194,19 @@ struct Interp {
                 return true;
             }
         }
-        if (host.queryPrepared) {
-            const auto result = host.queryPrepared(sql, bindings(), {});
+        if (host.queryPrepared || (discardResult && host.query)) {
+            const auto result = host.queryPrepared ? host.queryPrepared(sql, bindings(), {})
+                : host.query(substitute(sql, true), {});
             if (!result.ok) return fail(result.message, result.sqlState);
             // SPI executes before reporting a missing destination: volatile
             // sequence effects are not suppressed, and execution errors keep
             // their original SQLSTATE. Empty results still have a descriptor.
-            if (result.columnCount && !discardResult)
+            if (discardResult) {
+                vars["found"] = result.rowCount ? "t" : "f";
+                nullVars.erase("found");
+            } else if (result.columnCount) {
                 return fail("query has no destination for result data","42601");
+            }
             return true;
         }
         if (!host.execStmt) return fail("SQL execution unsupported by host");

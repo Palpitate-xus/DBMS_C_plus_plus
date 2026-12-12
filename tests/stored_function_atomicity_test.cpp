@@ -36,6 +36,10 @@ int main() {
     };
     function("native_fail", "DECLARE n INT; BEGIN INSERT INTO native_atomic_rows VALUES(1); INSERT INTO native_atomic_rows VALUES(2); SELECT 'bad' INTO n; RETURN n; END;");
     failed("native_fail", "22P02");
+    function("native_literal_overflow", "DECLARE n INT; BEGIN INSERT INTO native_atomic_rows VALUES(2); SELECT '2147483648' INTO n; RETURN n; END;");
+    failed("native_literal_overflow", "22003");
+    function("native_literal_cardinality", "DECLARE n INT; BEGIN INSERT INTO native_atomic_rows VALUES(1),(2); SELECT 'bad' INTO STRICT n FROM native_atomic_rows; RETURN n; END;");
+    failed("native_literal_cardinality", "P0003");
     function("native_strict", "DECLARE n INT; BEGIN INSERT INTO native_atomic_rows VALUES(3); SELECT id INTO STRICT n FROM native_atomic_rows WHERE id=-1; RETURN n; END;");
     failed("native_strict", "P0002");
     assert(g_engine.createUDF(db, "native_sql_failure", std::vector<std::string>{},
@@ -45,12 +49,25 @@ int main() {
     failed("native_stable", "0A000");
     function("native_commit", "BEGIN INSERT INTO native_atomic_rows VALUES(5); COMMIT; RETURN 5; END;");
     failed("native_commit", "2D000");
-    function("native_success", "DECLARE n INT; BEGIN INSERT INTO native_atomic_rows VALUES(6); SELECT id INTO STRICT n FROM native_atomic_rows WHERE id=6; RETURN n; END;");
     std::string value;
+    bool isNull = false;
+    function("native_literal_integer", "DECLARE n INT; BEGIN SELECT '002' INTO n; RETURN n; END;");
+    assert(g_engine.callUDF(db, "native_literal_integer", {}, value, &isNull) && value == "2" && !isNull);
+    function("native_literal_null", "DECLARE n INT := 8; BEGIN SELECT NULL INTO STRICT n; RETURN n; END;");
+    assert(g_engine.callUDF(db, "native_literal_null", {}, value, &isNull) && isNull);
+    function("native_literal_no_row", "DECLARE n INT := 8; BEGIN SELECT 'bad' INTO n WHERE false; RETURN n; END;");
+    assert(g_engine.callUDF(db, "native_literal_no_row", {}, value, &isNull) && isNull);
+    function("native_success", "DECLARE n INT; BEGIN INSERT INTO native_atomic_rows VALUES(6); SELECT id INTO STRICT n FROM native_atomic_rows WHERE id=6; RETURN n; END;");
     assert(g_engine.callUDF(db, "native_success", {}, value) && value == "6");
     assert(!g_engine.inTransaction());
     const auto rows = g_engine.plpgsqlQuery(db, "SELECT id FROM native_atomic_rows");
     assert(rows.ok && rows.rowCount == 1 && rows.firstRow.front() == "6");
+    assert(g_engine.createUDF(db, "native_literal_perform", std::vector<std::string>{},
+        std::vector<std::string>{}, "DECLARE found_rows BOOLEAN; BEGIN "
+        "PERFORM 'note' FROM native_atomic_rows; found_rows := FOUND; "
+        "PERFORM 'none' FROM native_atomic_rows WHERE id = 0; RETURN found_rows AND NOT FOUND; END;",
+        'v', "plpgsql", "boolean") == dbms::DBStatus::OK);
+    assert(g_engine.callUDF(db, "native_literal_perform", {}, value, &isNull) && value == "t" && !isNull);
     assert(!ddl.executeSql("CREATE TABLE native_nullable(id INT,payload TEXT)", session));
     function("native_nullable_write", "BEGIN INSERT INTO native_nullable(payload,id) VALUES(NULL,1),('null',2),('',3),('O''Brien',4); RETURN 4; END;");
     assert(g_engine.callUDF(db, "native_nullable_write", {}, value) && value == "4");
