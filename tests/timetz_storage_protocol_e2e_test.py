@@ -55,6 +55,11 @@ def main():
         return struct.pack("!qi", micros, west)
 
     try:
+        sql("SELECT '12:34 UTC'::timetz, '01:02:03.456gMt'::timetz, "
+            "'11:22 Zulu'::timetz, '10:00 UCT'::timetz, '09:00 ut'::timetz",
+            "SELECT 1", [(b"12:34:00+00", b"01:02:03.456+00", b"11:22:00+00",
+                          b"10:00:00+00", b"09:00:00+00")])
+        sql("SELECT '11:22:33 junk'::timetz", state="22007")
         sql("CREATE TABLE tz_mixed(id integer PRIMARY KEY, t timetz(2), note text DEFAULT 'body')", "CREATE TABLE")
         sql("INSERT INTO tz_mixed VALUES (1, NULL), (2, '12:00:00.115+04:00:07'), "
             "(3, '12:00:00.125+04:00:07'::timetz(6))", "INSERT 0 3")
@@ -112,7 +117,7 @@ def main():
         sql("UPDATE tz_key SET t='23:59:59.999999-15:59:59' WHERE id=2", state="23505")
         sql("REINDEX TABLE tz_key", "REINDEX")
         sql("SELECT id FROM tz_key WHERE t='09:00:00.12+01'", "SELECT 1", [(b"2",)])
-        review.complete(39)
+        review.complete(41)
     finally:
         review.close()
 

@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace dbms::temporal_storage_detail {
 
@@ -160,8 +161,21 @@ inline std::optional<ZonedClock> parseZonedClock(std::string_view value,
     if (text.empty()) return fail("22007");
     int32_t secondsWest = 0;
     auto clock = text;
-    if (text.back() == 'Z' || text.back() == 'z') {
-        clock.remove_suffix(1);
+    // Fixed zero-offset names need no session time zone or DST lookup.
+    const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    if (letter(text.back())) {
+        auto start = text.size();
+        while (start && letter(text[start - 1])) --start;
+        const auto zone = text.substr(start);
+        const auto matches = [zone](std::string_view name) {
+            if (name.size() != zone.size()) return false;
+            for (size_t i = 0; i < name.size(); ++i)
+                if (zone[i] != name[i] && zone[i] != name[i] + ('a' - 'A')) return false;
+            return true;
+        };
+        if (!matches("Z") && !matches("UTC") && !matches("GMT") && !matches("UCT") &&
+            !matches("UT") && !matches("ZULU")) return fail("22007");
+        clock = text.substr(0, start);
     } else {
         const auto zone = text.find_last_of("+-");
         if (zone == std::string_view::npos || zone == 0) return fail("22007");
