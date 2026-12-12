@@ -1,3 +1,4 @@
+#include "common/DbError.h"
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
 #include "Session.h"
@@ -85,9 +86,13 @@ static void test_function_signature_validation() {
     setupSession(s, db);
     dbms::DdlExecutor ddl;
 
-    assert(ddl.executeSql(
-        "CREATE FUNCTION bad_return() RETURNS no_such_type "
-        "LANGUAGE sql AS 'SELECT 1'", s));
+    try {
+        (void)ddl.executeSql("CREATE FUNCTION bad_return() RETURNS no_such_type "
+                             "LANGUAGE sql AS 'SELECT 1'", s);
+        assert(false && "missing return type must fail");
+    } catch (const dbms::DbError& error) {
+        assert(error.sqlState() == "42704");
+    }
     assert(!g_engine.udfExists(db, "bad_return"));
     assert(ddl.executeSql(
         "CREATE FUNCTION bad_parameter(x no_such_type) RETURNS int "
@@ -130,13 +135,23 @@ static void test_create_or_replace_function() {
                             &resultIsNull));
     assert(!resultIsNull && result == "5");
 
-    assert(ddl.executeSql(
+    // A new parameter type creates an overload. Changing the return type
+    // of an existing signature must leave both declarations intact.
+    assert(!ddl.executeSql(
         "CREATE OR REPLACE FUNCTION replace_me(x bigint) RETURNS integer "
         "LANGUAGE sql AS 'SELECT 99'", s));
-    assert(ddl.executeSql(
-        "CREATE OR REPLACE FUNCTION replace_me(x integer) RETURNS text "
-        "LANGUAGE sql AS 'SELECT 99'", s));
-    assert(g_engine.getUDF(db, "replace_me").expression == "SELECT x + 2");
+    assert(g_engine.getUDFOverloads(db, "replace_me").size() == 2);
+    try {
+        (void)ddl.executeSql("CREATE OR REPLACE FUNCTION replace_me(x integer) RETURNS text "
+                             "LANGUAGE sql AS 'SELECT 99'", s);
+        assert(false && "a replacement must keep the result type");
+    } catch (const dbms::DbError& error) {
+        assert(error.sqlState() == "42P13");
+    }
+    assert(g_engine.getUDFBySignature(db, "replace_me", {23}).expression == "SELECT x + 2");
+    assert(g_engine.getUDFBySignature(db, "replace_me", {20}).expression == "SELECT 99");
+    assert(!ddl.executeSql("DROP FUNCTION replace_me(bigint)", s));
+    assert(g_engine.getUDFOverloads(db, "replace_me").size() == 1);
 
     assert(g_engine.beginTransaction(db) == dbms::DBStatus::OK);
     assert(!ddl.executeSql(

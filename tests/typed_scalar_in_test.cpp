@@ -173,11 +173,15 @@ int main() {
         return negative.success && negation && negation->op=="NOT" && same && same->op=="=" &&
             same->quantifier==QuantifiedComparisonExpr::Quantifier::Any;
     });
-    apiCheck("legacy row query role retained",[&]{
+    apiCheck("row IN retains both the row constructor and the subquery",[&]{
         SQLParser parser;auto parsed=parser.parseForBinding("SELECT ROW(1,2) IN(SELECT 1,2)");
         const auto* select=dynamic_cast<const SelectStmt*>(parsed.stmt.get());
-        const auto* in=select?dynamic_cast<const BinaryOpExpr*>(select->selectList.front().expr.get()):nullptr;
-        return parsed.isValid() && in && in->right->type==ExprType::Subquery;
+        const auto* in=select?dynamic_cast<const QuantifiedComparisonExpr*>(select->selectList.front().expr.get()):nullptr;
+        const auto* row=in?dynamic_cast<const RowExpr*>(in->left.get()):nullptr;
+        const auto* query=in?dynamic_cast<const LiteralExpr*>(in->right.get()):nullptr;
+        return parsed.isValid() && row && row->constructor && row->elements.size()==2 &&
+            in->op=="=" && in->quantifier==QuantifiedComparisonExpr::Quantifier::Any &&
+            query && query->parenthesizedQuery() && !query->arraySubquery;
     });
     std::cout << "TYPED_SCALAR_IN_API_COMPLETE " << apiControls << " FAILURES " << apiFailures << '\n';
     setCurrentSession(nullptr);assert(g_engine.dropDatabase(db)==DBStatus::OK);cleanupTestDb(name);

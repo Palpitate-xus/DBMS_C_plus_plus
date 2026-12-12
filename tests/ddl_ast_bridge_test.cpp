@@ -1,3 +1,4 @@
+#include "common/DbError.h"
 #include "catalog_generation_test_view.h"
 #include "commands/DdlExecutor.h"
 #include "parser/ast.h"
@@ -71,6 +72,15 @@ static void test_create_drop_table() {
     std::cout << "[DDL] create/drop table OK" << std::endl;
 }
 
+static void expectMissingOverload(dbms::DdlExecutor& ddl, Session& session, const std::string& sql) {
+    try {
+        (void)ddl.executeSql(sql, session);
+        assert(false && "missing routine overload must fail");
+    } catch (const dbms::DbError& error) {
+        assert(error.sqlState() == "42883");
+    }
+}
+
 static void test_drop_function_uses_transactional_ddl() {
     const std::string db = testDbPath("ddl_drop_function_transaction");
     cleanup(db);
@@ -84,7 +94,7 @@ static void test_drop_function_uses_transactional_ddl() {
         "AS $$ SELECT 7 $$", session));
     assert(g_engine.udfExists(db, "drop_tx_fn"));
     assert(!ddl.executeSql("DROP FUNCTION IF EXISTS missing_fn()", session));
-    assert(ddl.executeSql("DROP FUNCTION drop_tx_fn(int)", session));
+    expectMissingOverload(ddl, session, "DROP FUNCTION drop_tx_fn(int)");
     assert(g_engine.udfExists(db, "drop_tx_fn"));
     assert(g_engine.beginTransaction(db) == dbms::DBStatus::OK);
     assert(!ddl.executeSql("DROP FUNCTION drop_tx_fn()", session));
@@ -142,7 +152,7 @@ static void test_drop_routine_selects_function_or_procedure() {
         "CREATE PROCEDURE routine_proc() LANGUAGE SQL "
         "AS $$ SELECT 7 $$", session));
     assert(!ddl.executeSql("DROP ROUTINE IF EXISTS missing_routine()", session));
-    assert(ddl.executeSql("DROP ROUTINE routine_fn(int)", session));
+    expectMissingOverload(ddl, session, "DROP ROUTINE routine_fn(int)");
     assert(g_engine.udfExists(db, "routine_fn"));
     assert(g_engine.beginTransaction(db) == dbms::DBStatus::OK);
     assert(!ddl.executeSql("DROP ROUTINE routine_fn()", session));
@@ -389,24 +399,24 @@ static void test_alter_column_definitions_update_catalog() {
     assert(!ddl.executeSql(
         "ALTER TABLE catalog_columns DROP COLUMN removed", s));
     relation = initialCatalog().findClass(relationOid);
-    assert(relation != nullptr && relation->relnatts == 2);
+    assert(relation != nullptr && relation->relnatts == 3);
     assert(initialCatalog().findAttribute(relationOid, "removed") == nullptr);
     retained = initialCatalog().findAttribute(relationOid, "retained");
     added = initialCatalog().findAttribute(relationOid, "added");
-    assert(retained != nullptr && retained->attnum == 1);
-    assert(added != nullptr && added->attnum == 2 && added->atthasdef);
+    assert(retained != nullptr && retained->attnum == 2);
+    assert(added != nullptr && added->attnum == 3 && added->atthasdef);
 
     g_engine.catalogService().evict(db);
     dbms_test::CatalogGenerationView reloaded(g_engine, db);
     relation = reloaded().findClass(relationOid);
-    assert(relation != nullptr && relation->relnatts == 2);
+    assert(relation != nullptr && relation->relnatts == 3);
     assert(reloaded().findAttribute(relationOid, "removed") == nullptr);
     retained = reloaded().findAttribute(relationOid, "retained");
     added = reloaded().findAttribute(relationOid, "added");
-    assert(retained != nullptr && retained->attnum == 1 &&
+    assert(retained != nullptr && retained->attnum == 2 &&
            retained->attlen == 8 && !retained->atthasdef &&
            !retained->attnotnull);
-    assert(added != nullptr && added->attnum == 2 && added->atthasdef);
+    assert(added != nullptr && added->attnum == 3 && added->atthasdef);
 
     g_engine.catalogService().evict(db);
     cleanup(db);

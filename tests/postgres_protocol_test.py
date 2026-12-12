@@ -3451,12 +3451,15 @@ def main():
             sock, "DELETE FROM view_trigger_base WHERE id = 70"))
         tg_rows = data_row_values(simple_query(
             sock, "SELECT op, tid, old_v, new_v FROM tg_var_ev"))
-        # The engine's tabular path renders NULL as the text "null" here.
+        # Absent OLD/NEW values must use a wire NULL, even next to the
+        # ordinary four-byte string "null".
         assert tg_rows == [
-            [b"INSERT", b"70", b"null", b"i1"],
+            [b"INSERT", b"70", None, b"i1"],
             [b"UPDATE", b"70", b"i1", b"i2"],
-            [b"DELETE", b"70", b"i2", b"null"],
+            [b"DELETE", b"70", b"i2", None],
         ], tg_rows
+        assert data_row_values(simple_query(
+            sock, "SELECT old_v, 'null'::text FROM tg_var_ev WHERE op='INSERT'")) == [[None, b"null"]]
 
         # Legacy SQL-action triggers keep routing through the SQL executor.
         assert any(kind == b"C" for kind, _ in simple_query(

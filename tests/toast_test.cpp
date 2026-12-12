@@ -600,8 +600,15 @@ int main() {
         StorageEngine engine;
         assert(engine.query(dbname, "corrupt_gap", {}, {"payload"}).empty());
         assert(engine.query(dbname, "corrupt_size", {}, {"payload"}).empty());
-        TableScanOp corruptScan(&engine, dbname, "corrupt_gap");
-        assert(!corruptScan.open());
+        // The streaming scan opens a cursor before fetching external data.
+        for (const auto* table : {"corrupt_gap", "corrupt_size"}) {
+            TableScanOp corruptScan(&engine, dbname, table);
+            assert(corruptScan.open());
+            std::string row;
+            assert(!corruptScan.next(row));
+            assert(corruptScan.hasError() && corruptScan.errorMessage() == "TOAST value read failed");
+            corruptScan.close();
+        }
         std::cout << "[TOAST] corrupt chunk metadata fails closed OK\n";
     }
 

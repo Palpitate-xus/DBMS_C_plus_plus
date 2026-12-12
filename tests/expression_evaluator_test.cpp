@@ -26,7 +26,7 @@ static void test_literals() {
         lit.value = "1e-3";
         ExprValue v = eval.eval(&lit, {});
         assert(v.typeName == "numeric");
-        assert(v.value == "1e-3");
+        assert(v.value == "0.001");
     }
     {
         LiteralExpr lit;
@@ -679,21 +679,15 @@ static void test_like_utf8_wildcards() {
 
 static void test_between_three_valued_logic() {
     ExprEvaluator eval;
-    auto makeLit = [](const std::string& s) {
-        auto e = std::make_unique<LiteralExpr>();
-        e->value = s;
-        return e;
-    };
     const auto evaluate = [&](const std::string& name,
                               const std::string& value,
                               const std::string& lower,
                               const std::string& upper) {
-        auto expression = std::make_unique<FunctionCallExpr>();
-        expression->funcName = name;
-        expression->args.push_back(makeLit(value));
-        expression->args.push_back(makeLit(lower));
-        expression->args.push_back(makeLit(upper));
-        return eval.eval(expression.get(), {});
+        SQLParser parser;
+        auto parsed = parser.parse("SELECT " + value + " " + name + " " + lower + " AND " + upper);
+        assert(parsed.isValid());
+        const auto& select = static_cast<const SelectStmt&>(*parsed.stmt);
+        return eval.eval(select.selectList.at(0).expr.get(), {});
     };
 
     assert(evaluate("between", "NULL", "1", "2").isNull);
