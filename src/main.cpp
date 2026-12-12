@@ -34043,6 +34043,11 @@ static bool executeInternal(const string& rawSql, Session& s,
                             if (!validateJoinExpression(arg.get())) return false;
                         return true;
                     }
+                    if (const auto* array = dynamic_cast<const dbms::ArrayExpr*>(expression)) {
+                        for (const auto& element : array->elements)
+                            if (!validateJoinExpression(element.get())) return false;
+                        return true;
+                    }
                     if (const auto* cast =
                             dynamic_cast<const dbms::CastExpr*>(expression))
                         return validateJoinExpression(cast->operand.get());

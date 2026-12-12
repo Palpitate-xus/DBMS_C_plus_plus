@@ -25,7 +25,13 @@ def main():
                 "INSERT INTO quoted_join_a VALUES(1, 'a b'), (2, NULL);",
                 "INSERT INTO quoted_join_b VALUES(1, 'NULL'), (3, 'right only');"):
             assert query(sql)[1] is None, sql
+        join = ' FROM quoted_join_a l LEFT JOIN quoted_join_b r ON l.id=r.id'
+        for element, state in (('id', '42702'), ('l.missing', '42703'), ('z.id', '42P01')):
+            sql = 'SELECT ARRAY[l.id,' + element + ']' + join
+            assert query(sql)[1] == state, sql
         cases = (
+            ('SELECT ARRAY[l.id,r.id] AS ids' + join + ' ORDER BY l.id',
+             [["{1,1}"], ["{2,NULL}"]], ["ids"], [1007]),
             ('SELECT l."id", r."id" FROM quoted_join_a l '
              'JOIN quoted_join_b r ON l.id=r.id;',
              [["1", "1"]], ["id", "id"], [23, 23]),
