@@ -6,6 +6,7 @@
 #include "common/InternalCharCodec.h"
 #include "common/TemporalStorageCodec.h"
 #include "PostgresNumeric.h"
+#include "PostgresBinary.h"
 #include "types/bytea.h"
 #include "common/NetworkValue.h"
 #include "common/GeometryValue.h"
@@ -502,6 +503,14 @@ bool encodeBinaryValue(const std::string& value, const PgColumnDescription& colu
 
 #include "OwnedBinaryDatum.inc"
 } // namespace
+
+bool encodePostgresBinaryValue(uint32_t typeOid, const std::string& value,
+                               std::vector<uint8_t>& encoded) {
+    PgColumnDescription column;
+    column.typeOid = typeOid;
+    encoded.clear();
+    return encodeBinaryValue(value, column, encoded);
+}
 
 bool PostgresProtocol::readExact(void* destination, size_t length) {
     auto* bytes = static_cast<uint8_t*>(destination);

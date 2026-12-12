@@ -1,4 +1,5 @@
 #include "commands/CopyFormat.h"
+#include "commands/CopyBinary.h"
 #include "commands/StoredRowNull.h"
 #include "catalog/systables.h"
 #include "common/BooleanCodec.h"
@@ -294,8 +295,8 @@ CopyPlan parseCopyPlan(const std::string& sql) {
 
     token = scanner.next();
     if (copyKeyword(token, "binary")) {
-        copyUnsupported(plan, "BINARY");
-        return plan;
+        plan.binary = true;
+        token = scanner.next();
     }
     if (token.kind == CopyToken::Kind::LeftParen) {
         plan.querySql = scanner.readQuery();
@@ -355,7 +356,7 @@ CopyPlan parseCopyPlan(const std::string& sql) {
             copyError(plan, "42601", "trailing input after COPY statement");
         }
         // Bare file COPY predates PostgreSQL-style format options.
-        if (plan.filename && plan.requestedColumns.empty()) {
+        if (plan.filename && !plan.binary && plan.requestedColumns.empty()) {
             plan.legacyFile = true;
             plan.csv = true;
             plan.header = to;
@@ -369,7 +370,18 @@ CopyPlan parseCopyPlan(const std::string& sql) {
         return plan;
     }
     if (copyKeyword(token, "with")) token = scanner.next();
+    if (copyKeyword(token, "binary")) {
+        plan.binary = true;
+        token = scanner.next();
+        if (token.kind == CopyToken::Kind::Semicolon) token = scanner.next();
+        if (token.kind != CopyToken::Kind::End) copyUnsupported(plan, "legacy binary options");
+        return plan;
+    }
     if (copyKeyword(token, "csv")) {
+        if (plan.binary) {
+            copyError(plan, "42601", "conflicting COPY formats");
+            return plan;
+        }
         plan.csv = true;
         plan.delimiter = ',';
         plan.nullMarker.clear();
@@ -388,6 +400,7 @@ CopyPlan parseCopyPlan(const std::string& sql) {
     }
 
     std::set<std::string> seenOptions;
+    if (plan.binary) seenOptions.insert("format");
     while (true) {
         token = scanner.next();
         if (token.kind == CopyToken::Kind::RightParen) break;
@@ -441,6 +454,7 @@ CopyPlan parseCopyPlan(const std::string& sql) {
         } else if (option == "format") {
             std::string format = lowerAscii(value.text);
             if (format == "csv") plan.csv = true;
+            else if (format == "binary") plan.binary = true;
             else if (format != "text") {
                 copyUnsupported(plan, "FORMAT " + value.text);
                 return plan;
@@ -535,6 +549,17 @@ CopyPlan parseCopyPlan(const std::string& sql) {
         if (token.kind == CopyToken::Kind::RightParen) break;
         if (token.kind != CopyToken::Kind::Comma) {
             copyError(plan, "42601", "malformed COPY option list");
+            return plan;
+        }
+    }
+    if (plan.binary) {
+        if (seenOptions.count("delimiter") || seenOptions.count("null") ||
+            seenOptions.count("default") || plan.ignoreConversionErrors) {
+            copyError(plan, "42601", "incompatible option for binary COPY");
+            return plan;
+        }
+        if (plan.header) {
+            copyUnsupported(plan, "HEADER in binary mode");
             return plan;
         }
     }
@@ -932,7 +957,7 @@ void CopyRowWriter::insert(CopyFields& fields, uint64_t lineNumber, CopyRowCount
         }
         auto value = std::move(fields[field].value);
         const unsigned bits = copyColumns[field].integerBits;
-        if (!plan.legacyFile && !orderedInput && value && bits != 0) {
+        if (!plan.binary && !plan.legacyFile && !orderedInput && value && bits != 0) {
             const auto parsed = parsePostgresIntegerText(*value, bits);
             if (parsed.error == IntegerTextError::InvalidSyntax) {
                 throw DbError("22P02", "invalid input syntax for type " +
@@ -1017,6 +1042,10 @@ void formatCopyTableRow(std::string& output, StorageEngine& engine, Session& ses
            dbms::stored_regtype_detail::columnType(table.cols[column].dataType)) {
             const auto catalog=dbms::regtype_detail::metadata(engine,session.currentDB);
             value=dbms::stored_regtype_detail::output(value,table.cols[column].isArray,catalog,&session,table.cols[column].dataType);
+        }
+        if (plan.binary) {
+            appendBinaryCopyField(output, plan, selected, value, isNull);
+            continue;
         }
         if (selected != 0) output.push_back(plan.delimiter);
         appendCopyOutputField(output, value, isNull, plan, plan.columnIndexes.size() == 1,

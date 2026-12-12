@@ -43,6 +43,7 @@ src/commands/DdlTransaction.cpp
 src/commands/RelationSchemaMove.cpp
 src/commands/RoutineStore.cpp
 src/commands/CopyFormat.cpp
+src/commands/CopyBinary.cpp
 src/commands/CopyFile.cpp
 src/commands/DmlExecutor.cpp
 src/utils/pg_hba.cpp

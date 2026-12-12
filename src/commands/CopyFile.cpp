@@ -1,4 +1,5 @@
 #include "commands/CopyFile.h"
+#include "commands/CopyBinary.h"
 
 #include "process/OutputCapture.h"
 #include "utils/Session.h"
@@ -10,6 +11,8 @@ namespace dbms {
 
 void bindCopyFileColumns(CopyPlan& plan, const TableSchema& table) {
     if (!selectCopyColumns(plan, table)) throw DbError(plan.sqlState, plan.error);
+    if (plan.binary && !bindBinaryCopyTable(plan, table))
+        throw DbError(plan.sqlState, plan.error);
     for (const auto index : plan.columnIndexes)
         plan.columnNames.push_back(table.cols[index].dataName);
     const auto exists = [&](const std::string& name) {
@@ -32,8 +35,12 @@ CopyRowCount importCopyFile(std::istream& input, StorageEngine& engine, Session&
     // An input block can end inside a UTF-8 character, a quoted newline,
     // a doubled quote, a text escape or a CRLF pair.
     std::vector<uint8_t> bytes(64 * 1024);
-    CopyCsvInput csv(plan);
-    CopyTextInput text(plan);
+    std::optional<CopyCsvInput> csv;
+    std::optional<CopyTextInput> text;
+    std::optional<CopyBinaryInput> binary;
+    if (plan.binary) binary.emplace(plan);
+    else if (plan.csv) csv.emplace(plan);
+    else text.emplace(plan);
     while (input) {
         checkForQueryInterrupt();
         input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
@@ -42,14 +49,16 @@ CopyRowCount importCopyFile(std::istream& input, StorageEngine& engine, Session&
         const size_t size = static_cast<size_t>(input.gcount());
         if (!size) break;
         bytes.resize(size);
-        if (plan.csv) csv.consume(bytes, insert);
+        if (binary) binary->consume(bytes, insert);
+        else if (csv) csv->consume(bytes, insert);
         else {
-            text.consume(bytes, insert);
-            if (text.done()) break;
+            text->consume(bytes, insert);
+            if (text->done()) break;
         }
     }
-    if (plan.csv) csv.finish(insert);
-    else text.finish(insert);
+    if (binary) binary->finish();
+    else if (csv) csv->finish(insert);
+    else text->finish(insert);
     return count;
 }
 
@@ -59,11 +68,14 @@ size_t exportCopyFile(std::ostream& output, StorageEngine& engine, Session& sess
     const auto writeRecord = [&] {
         if (record.size() > kMaxCopyRecordBytes)
             throw DbError("54000", "COPY output row exceeds 16 MiB limit");
-        record.push_back('\n');
+        if (!plan.binary) record.push_back('\n');
         if (!output.write(record.data(), record.size()))
             throw DbError("58030", "could not write COPY output file");
     };
-    if (plan.header) {
+    if (plan.binary) {
+        record = binaryCopyHeader;
+        writeRecord();
+    } else if (plan.header) {
         for (size_t i = 0; i < plan.columnNames.size(); ++i) {
             if (i) record.push_back(plan.delimiter);
             appendCopyOutputField(record, plan.columnNames[i], false, plan,
@@ -80,6 +92,10 @@ size_t exportCopyFile(std::ostream& output, StorageEngine& engine, Session& sess
             ++rows;
         });
     if (!scanned) throw DbError("58030", "COPY TO failed while exporting rows");
+    if (plan.binary) {
+        record = binaryCopyTrailer;
+        writeRecord();
+    }
     return rows;
 }
 

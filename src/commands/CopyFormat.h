@@ -42,6 +42,8 @@ struct CopyPlan {
     std::vector<std::string> requestedColumns;
     std::vector<size_t> columnIndexes;
     bool csv = false;
+    bool binary = false;
+    std::vector<uint32_t> binaryTypes;
     bool header = false;
     bool matchHeader = false;
     CopyColumnFlags forceQuote;

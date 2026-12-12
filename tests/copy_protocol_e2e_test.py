@@ -829,11 +829,11 @@ def main():
 
         # Unsupported semantics fail before CopyInResponse and before writes.
         for sql in (
-            "COPY copy_wire FROM STDIN WITH (FORMAT binary)",
+            "COPY copy_wire FROM STDIN WITH (FORMAT binary, HEADER)",
             "COPY copy_wire FROM PROGRAM 'producer'",
             "COPY copy_wire FROM STDIN WITH (FREEZE true)",
             "COPY copy_wire FROM STDIN WITH (QUOTE '!')",
-            "COPY copy_wire FROM '/tmp/copy.csv' WITH (FORMAT binary)",
+            "COPY copy_wire FROM '/tmp/copy.csv' WITH (FORMAT binary, HEADER)",
         ):
             messages, sqlstate = simple(client, sock, sql)
             assert sqlstate == "0A000", (sql, messages)

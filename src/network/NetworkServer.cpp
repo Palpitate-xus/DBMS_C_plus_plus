@@ -29,6 +29,7 @@
 #include "commands/ViewWriteShape.h"
 #include "commands/CopyRelation.h"
 #include "commands/CopyFormat.h"
+#include "commands/CopyBinary.h"
 #include "executor/ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
 #include "parser/CompositeExpansionSyntax.h"
@@ -6409,6 +6410,20 @@ bool validateCopyPlan(CopyPlan& plan, Session& session, TableSchema& table) {
 
 bool bindCopyColumnOptions(CopyPlan& plan, const TableSchema& table,
         const PreparedQueryCursor* cursor) {
+    if (plan.binary) {
+        if (cursor) {
+            for (const auto& column : cursor->descriptor())
+                plan.binaryTypes.push_back(column.typeOid);
+            return validateBinaryCopyTypes(plan);
+        }
+        if (plan.systemPgType) {
+            const auto& types = ownedTypeCatalogDescriptor();
+            for (const size_t index : plan.columnIndexes)
+                plan.binaryTypes.push_back(mapBuiltinTypeNameToOid(types[index].type));
+            return validateBinaryCopyTypes(plan);
+        }
+        return bindBinaryCopyTable(plan, table);
+    }
     const bool outputHeader = plan.header && plan.direction == CopyDirection::To;
     if (!outputHeader && !plan.matchHeader && plan.forceQuote.names.empty() &&
         plan.forceNotNull.names.empty() && plan.forceNull.names.empty()) return true;
@@ -6527,7 +6542,9 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
     CopyStreamResult result;
     std::optional<CopyTextInput> text;
     std::optional<CopyCsvInput> csv;
-    if (plan.csv) csv.emplace(plan);
+    std::optional<CopyBinaryInput> binary;
+    if (plan.binary) binary.emplace(plan);
+    else if (plan.csv) csv.emplace(plan);
     else text.emplace(plan);
     CopyRowWriter writer(g_engine, session.currentDB, plan, table);
     const auto checkCopyInterrupt = [&]() {
@@ -6631,7 +6648,8 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
         if (message.type == 'd') {
             if (!result.error.empty()) continue;
             handleInput([&] {
-                if (csv) csv->consume(message.payload, insertRecord);
+                if (binary) binary->consume(message.payload, insertRecord);
+                else if (csv) csv->consume(message.payload, insertRecord);
                 else text->consume(message.payload, insertRecord);
             });
             continue;
@@ -6641,7 +6659,8 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
                 fail("08P01", "malformed CopyDone message");
             } else if (result.error.empty()) {
                 handleInput([&] {
-                    if (csv) csv->finish(insertRecord);
+                    if (binary) binary->finish();
+                    else if (csv) csv->finish(insertRecord);
                     else text->finish(insertRecord);
                 });
             }
@@ -6696,8 +6715,14 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
         }
         dbms::checkForQueryInterrupt();
     };
-    const auto sendRecord = [&](std::string& output, bool header = false) {
-        output.push_back('\n');
+    const auto sendRecord = [&](std::string& output, bool metadata = false) {
+        if (plan.binary) {
+            // PostgreSQL puts the signature in the first data message,
+            // including the trailer-only message for an empty result.
+            if (!result.rows) output.insert(0, binaryCopyHeader);
+        } else {
+            output.push_back('\n');
+        }
         if (output.size() > kMaxCopyRecordBytes) {
             result.sqlState = "54000";
             result.error = "COPY output row exceeds 16 MiB limit";
@@ -6723,10 +6748,14 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
             result.transportOk = false;
             return;
         }
-        if (!header) ++result.rows;
+        if (!metadata) ++result.rows;
     };
     const size_t width = queryCursor ? queryCursor->descriptor().size() : plan.columnIndexes.size();
     const auto appendField = [&](std::string& output, size_t index, const std::string& value, bool isNull) {
+        if (plan.binary) {
+            appendBinaryCopyField(output, plan, index, value, isNull);
+            return;
+        }
         if (index != 0) output.push_back(plan.delimiter);
         appendCopyOutputField(output, value, isNull, plan, width == 1,
             plan.forceQuote.contains(index));
@@ -6750,7 +6779,7 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
                 output.clear();
                 for (size_t i = 0; i < columns.size(); ++i) {
                     auto& cell = row[i];
-                    if (!cell.isNull) {
+                    if (!plan.binary && !cell.isNull) {
                         if (columns[i].typeOid == 1184) {
                             cell.value = renderProtocolTimestamptzText(cell.value, session);
                         } else if (const char* geometry = geometryTypeNameForOid(columns[i].typeOid)) {
@@ -6791,8 +6820,13 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
             result.sqlState = "XX001";
             result.error = "COPY TO could not read the relation";
         }
-        if (result.error.empty() && result.transportOk)
+        if (result.error.empty() && result.transportOk) {
             checkCopyInterrupt();
+            if (plan.binary) {
+                output = binaryCopyTrailer;
+                sendRecord(output, true);
+            }
+        }
     } catch (const DbError& error) {
         result.sqlState = error.sqlState();
         result.error = error.message();
@@ -8399,7 +8433,10 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 planValid = validateCopyPlan(plan, session, table);
                 columnCount = plan.columnIndexes.size();
             }
-            if (planValid) planValid = bindCopyColumnOptions(plan, table, queryCursor.get());
+            if (planValid) {
+                planValid = false;
+                planValid = bindCopyColumnOptions(plan, table, queryCursor.get());
+            }
         } catch (const DbError& error) {
             copyError(plan, error.sqlState(), error.message());
         } catch (const std::exception& error) {
@@ -8414,13 +8451,14 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 plan.error);
             return outcome;
         }
-        const std::vector<uint16_t> formats(columnCount, 0);
+        const uint8_t format = plan.binary ? 1 : 0;
+        const std::vector<uint16_t> formats(columnCount, format);
         if (plan.direction == CopyDirection::From) {
             CopyStreamResult stream;
             bool responseSent = false;
             {
                 CopyInterruptGuard interruptGuard(session, copyDeadline);
-                responseSent = protocol.sendCopyInResponse(0, formats);
+                responseSent = protocol.sendCopyInResponse(format, formats);
                 if (responseSent) stream = receiveCopyIn(
                     protocol, plan, session, abortCopyTransaction,
                     copyDeadline, interruptGuard, table);
@@ -8479,7 +8517,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         bool responseSent = false;
         {
             if (!queryInterrupt) queryInterrupt.emplace(session, copyDeadline);
-            responseSent = protocol.sendCopyOutResponse(0, formats);
+            responseSent = protocol.sendCopyOutResponse(format, formats);
             if (responseSent) stream = sendCopyOut(
                 protocol, plan, session, copyDeadline, table, queryCursor.get());
             queryCursor.reset();
