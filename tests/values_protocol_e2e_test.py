@@ -30,6 +30,17 @@ def check_bound_values(wire):
         assert wire.client.data_row_values(frames) == rows, (sql, frames)
         assert frames[-2:] == [(b"C", f"SELECT {len(rows)}\0".encode()), (b"Z", b"I")], (sql, frames)
 
+    # A failed Parse must not publish a named statement. Use the same
+    # name for both failures and then a valid declaration.
+    name = b"values_typecheck"
+    for sql, state in (("VALUES ('101x'),(B'1')", "22P02"),
+                       ("VALUES (B'101'),(1)", "42804")):
+        frames = wire.exchange(wire.parse(sql, name=name) + wire.packet(b"S"))
+        assert [kind for kind, _ in frames] == [b"E", b"Z"], (sql, frames)
+        wire.check(sql, frames, tag=None, state=state)
+    frames = wire.exchange(wire.parse("VALUES (1),(2)", name=name) + wire.packet(b"S"))
+    assert frames == [(b"1", b""), (b"Z", b"I")], frames
+
     wire.command("CREATE SEQUENCE plain_values_seq", "CREATE SEQUENCE")
     for sql, state in (
         ("""VALUES ('a' COLLATE "C"), ('b' COLLATE "POSIX")""", "42P21"),

@@ -75,6 +75,9 @@ def main():
         review.record((mode, sql), good, (actual_rows, errors, [body for kind, body in messages if kind == b'T']), (rows, oid, modifier, binary))
 
     try:
+        # The internal type name expects a field mask, unlike INTERVAL(3).
+        review.describe("SELECT CAST(NULL AS pg_catalog.interval(3))", state="22023")
+        review.describe("VALUES (CAST(NULL AS pg_catalog.interval(3))), (NULL)", state="22023")
         assert len(KEYWORDS) == 16 and len(NAMED) == 2
         for declaration, modifier in KEYWORDS + NAMED:
             for array in (False, True):
@@ -116,7 +119,7 @@ def main():
         review.query('SELECT currval(' + sequence + ')', rows=[['1']], oids=[20])
         review.query('DROP SCHEMA ' + identifier(schema) + ' CASCADE', rows=[], tag='DROP SCHEMA')
         owned = False
-        review.complete(360)
+        review.complete(362)
     finally:
         if owned:
             client.simple_query(sock, 'DROP SCHEMA ' + identifier(schema) + ' CASCADE')
