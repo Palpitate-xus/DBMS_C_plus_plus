@@ -1043,24 +1043,25 @@ def verify_merge_inherited_demand(wire, reference, peer):
     function("wait", "VALUES (10)", "t.id=s.k",
              "WHEN MATCHED AND t.qty<100 THEN UPDATE SET qty=t.qty+4 " + update, "t.qty")
 
-    def reads():
+    def reads(columns=("seq_tup_read",)):
         rows, state, message, fields, _ = runner.decode_wire_result(
             wire.client.simple_query(wire.sock, "SELECT * FROM pg_stat_tables"))
         assert state is None, (state, message)
-        counts = {row[fields.index("relname")]: int(row[fields.index("seq_tup_read")]) for row in rows}
-        return tuple(counts[t] for t in ("inherited_demand", "inherited_demand_a", "inherited_demand_b",
-                                        "inherited_demand_leaf"))
+        counts = {row[fields.index("relname")]: row for row in rows}
+        return tuple(int(counts[t][fields.index(column)])
+                     for t in ("inherited_demand", "inherited_demand_a", "inherited_demand_b", "inherited_demand_leaf")
+                     for column in columns)
 
-    def counted(before, expected):
-        actual = tuple(end - start for start, end in zip(before, reads()))
+    def counted(before, expected, columns=("seq_tup_read",)):
+        actual = tuple(end - start for start, end in zip(before, reads(columns)))
         assert actual == expected, (actual, expected)
 
     q("BEGIN", "BEGIN", b"T")
     q("SAVEPOINT before_inherited", "SAVEPOINT", b"T")
     for name, state, scanned in (("parent_prefix", "P0003", (2, 0, 0, 0)),
                                  ("child_prefix", "P0003", (3, 3, 0, 0)),
-                                 ("mixed", "P0003", (3, 1, 0, 0)),
-                                 ("repeat", "21000", (3, 3, 1, 1))):
+                                 ("mixed", "P0003", (0, 1, 0, 0)),
+                                 ("repeat", "21000", (0, 3, 1, 1))):
         before = reads() if not reference else None
         wire.query(f"SELECT demand_inherited_{name}()", tag=None, state=state, ready=b"E")
         q("ROLLBACK TO SAVEPOINT before_inherited", "ROLLBACK", b"T")
@@ -1070,7 +1071,7 @@ def verify_merge_inherited_demand(wire, reference, peer):
     before = reads() if not reference else None
     wire.query("SELECT demand_inherited_one()", rows=[("110:111:222",)], ready=b"T")
     if not reference:
-        counted(before, (3, 3, 1, 1))
+        counted(before, (0, 3, 1, 1))
     wire.query("SELECT label,score FROM ONLY inherited_demand_a WHERE id=10", rows=[("a10", "333")], ready=b"T")
     wire.query("SELECT demand_inherited_insert()", rows=[("150",)], ready=b"T")
     wire.query("SELECT qty FROM ONLY inherited_demand WHERE id=150", rows=[("42",)], ready=b"T")
@@ -1096,6 +1097,49 @@ def verify_merge_inherited_demand(wire, reference, peer):
     wire.check(statement, described + wire.client.read_until_ready(wire.sock), rows=[("84",)])
     q("RESET lock_timeout", "RESET")
     peer.command("UPDATE ONLY inherited_demand_a SET qty=110 WHERE id=10", "UPDATE 1")
+
+    q("CREATE INDEX inherited_demand_a_id ON inherited_demand_a(id)", "CREATE INDEX")
+    q("CREATE INDEX inherited_demand_leaf_id ON inherited_demand_leaf(id)", "CREATE INDEX")
+    function("fallback", "VALUES (10),(NULL::int),(10)", "t.id=s.k AND t.qty>=0", update)
+    q("""CREATE FUNCTION demand_inherited_only() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE v int; BEGIN
+          MERGE INTO ONLY inherited_demand t USING (VALUES (1)) s(id) ON t.id=s.id
+          WHEN MATCHED THEN UPDATE SET qty=t.qty+1 RETURNING t.qty INTO v;
+          RETURN v;
+        END $$""", "CREATE FUNCTION")
+    columns = ("seq_tup_read", "idx_tup_fetch")
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_inherited_index", "SAVEPOINT", b"T")
+    for name, state, scanned in (("mixed", "P0003", (0, 1, 0, 1, 0, 0, 0, 0)),
+                                 ("repeat", "21000", (0, 0, 0, 0, 1, 0, 0, 1)),
+                                 ("fallback", "21000", (3, 0, 3, 1, 1, 0, 1, 0))):
+        before = reads(columns) if not reference else None
+        wire.query(f"SELECT demand_inherited_{name}()", tag=None, state=state, ready=b"E")
+        q("ROLLBACK TO SAVEPOINT before_inherited_index", "ROLLBACK", b"T")
+        if not reference:
+            counted(before, scanned, columns)
+        wire.query(query, rows=committed, tag="SELECT 8", ready=b"T")
+    before = reads(columns) if not reference else None
+    wire.query("SELECT demand_inherited_only()", rows=[("11",)], ready=b"T")
+    if not reference:
+        counted(before, (0, 1, 0, 0, 0, 0, 0, 0), columns)
+    q("ROLLBACK", "ROLLBACK")
+
+    q("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query("SELECT qty FROM ONLY inherited_demand_a WHERE id=10", rows=[("110",)], ready=b"T")
+    peer.command("UPDATE ONLY inherited_demand_a SET id=1000 WHERE id=10", "UPDATE 1")
+    wire.query("SELECT demand_inherited_one()", tag=None, state="40001", ready=b"E")
+    q("ROLLBACK", "ROLLBACK")
+    peer.command("UPDATE ONLY inherited_demand_a SET id=10 WHERE id=1000", "UPDATE 1")
+
+    q("DROP INDEX inherited_demand_a_id", "DROP INDEX")
+    q("CREATE INDEX inherited_demand_a_partial ON inherited_demand_a(id) WHERE qty<100", "CREATE INDEX")
+    before = reads(columns) if not reference else None
+    wire.query("SELECT demand_inherited_mixed()", tag=None, state="P0003")
+    if not reference:
+        counted(before, (0, 1, 1, 0, 0, 0, 0, 0), columns)
+    q("DROP INDEX inherited_demand_a_partial", "DROP INDEX")
+    q("CREATE INDEX inherited_demand_a_id ON inherited_demand_a(id)", "CREATE INDEX")
     wire.query(query, rows=committed, tag="SELECT 8")
     return query, committed
 

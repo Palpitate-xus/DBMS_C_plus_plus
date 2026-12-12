@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 函数中的合并可按索引查找继承表的目标
+
+普通继承目标的每张表可独立使用整数主键或完整的普通整数索引，也可改用快照扫描。已验证父表与子表的同值记录、没有索引的子表、部分索引、扫描前已处理的记录、`ONLY` 和并发改键。范围连接、分区目标与按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-inherited-index-20261212) · [耗时](performance-report-2026-10-30.md#merge-inherited-index-cost-20261212)
+
 ## 2026-12-12 · 函数中的合并可提早停止读取继承表
 
-无 `WHEN NOT MATCHED BY SOURCE` 分支时，函数可在普通父表和子表上按需读取合并目标。通过多重继承、父子表同值记录、子表生成列、并发加锁及恢复对照。分区目标、按索引逐表查找和按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-inherited-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-inherited-demand-cost-20261212)
+无 `WHEN NOT MATCHED BY SOURCE` 分支时，函数可在普通父表和子表上按需读取合并目标。通过多重继承、父子表同值记录、子表生成列、并发加锁及恢复对照。分区目标和按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-inherited-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-inherited-demand-cost-20261212)
 
 ## 2026-12-12 · 函数中的合并可提早停止目标表扫描
 

@@ -4,6 +4,49 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-inherited-index-cost-20261212"></a>
+
+## 2026-12-12 · 父表和子表各自查索引的耗时
+
+对照 `1f38d8c4` 与本次版本，两版均使用 GCC 13.3、C++17 和 `-O0`。父表和最后一个子表各有 4,096 行，中间的子表有 64 行，与合并输入的编号不匹配。
+
+```sql
+CREATE TABLE indexed_parent(id int PRIMARY KEY, qty int, padding text);
+CREATE TABLE indexed_a(extra text) INHERITS(indexed_parent);
+CREATE TABLE indexed_z(extra text) INHERITS(indexed_parent);
+INSERT INTO indexed_parent(id,qty,padding)
+  SELECT i,0,repeat('x',640) FROM generate_series(1,4096) g(i);
+INSERT INTO indexed_a(id,qty,padding)
+  SELECT i,0,repeat('x',640) FROM generate_series(8001,8064) g(i);
+INSERT INTO indexed_z(id,qty,padding)
+  SELECT i,0,repeat('x',640) FROM generate_series(1,4096) g(i);
+CREATE INDEX indexed_a_id ON indexed_a(id);
+CREATE INDEX indexed_z_id ON indexed_z(id);
+CREATE FUNCTION demand_merge_indexed() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE v int;
+BEGIN
+  MERGE INTO indexed_parent t USING (VALUES (4095)) s(probe)
+  ON t.id=s.probe WHEN MATCHED THEN UPDATE SET qty=t.qty+1
+  RETURNING t.id INTO v;
+  RETURN v;
+END $$;
+SELECT demand_merge_indexed();
+```
+
+删除 `indexed_a_id` 后重复测量等值查询，再将 `ON` 改成 `t.id>=s.probe` 测范围条件。普通与扩展协议分别固定在逻辑 CPU 43 和 41。每组预热三次，两版交替各测 15 次。计时从发送请求开始，到收到就绪消息为止。每次核对 `P0003`，每组确认 8,256 行全部保留，且 `qty` 都为零。顺序和索引读取量分别取自 `pg_stat_tables` 的 `seq_tup_read` 和 `idx_tup_fetch`。
+
+| 目标查找场景 | 旧版读取行数 | 本次读取行数 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 等值条件，三表均有索引 | 顺序 8,255 | 索引 2 | 387.281（321.832–494.564） | 152.152（131.889–335.500） | 420.186（335.196–515.431） | 187.149（150.011–407.966） |
+| 等值条件，中间子表无索引 | 顺序 8,255 | 顺序 64，索引 2 | 343.694（309.725–422.442） | 149.688（126.923–178.718） | 385.606（318.429–458.107） | 166.041（141.364–200.709） |
+| 范围条件 | 顺序 4,096 | 顺序 4,096 | 823.964（646.883–999.919） | 786.249（658.076–887.234） | 856.272（725.939–936.179） | 811.438（660.877–917.187） |
+
+表中耗时为中位数和实测范围。范围条件的两版都只读父表，耗时范围重叠。
+
+PostgreSQL 18.6 在逻辑 CPU 42 上以普通协议测量。建表、插入和创建索引后执行 `ANALYZE`。两组等值条件与范围条件的中位数分别为 0.357、0.362 和 0.309 毫秒。计划在两组等值场景中均用索引查找父表和最后一个子表，对中间子表采用顺序扫描。范围条件也可用索引。
+
+[正确性和恢复测试](test-report.md#merge-inherited-index-20261212)
+
 <a id="merge-inherited-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 合并提前结束继承表扫描的耗时

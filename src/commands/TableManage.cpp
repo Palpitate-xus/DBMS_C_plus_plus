@@ -12268,7 +12268,7 @@ StorageEngine::MergeIndexProbe StorageEngine::beginMergePrimaryKeyProbe(
     const auto& name = expectedSchema.tablename;
     const auto schema = getTableSchema(dbname, name);
     if (!sameOrderedIndexReadLayout(schema, expectedSchema) || schema.rowLevelSecurity ||
-        !getInheritedChildren(dbname, name).empty()) return {};
+        schema.partitionType != TableSchema::PartitionType::None) return {};
 
     ReadView autocommit, commandInternal;
     const auto* snapshot = prepareRowScanView(dbname, name, nullptr, false, autocommit, commandInternal);
@@ -12362,7 +12362,7 @@ StorageEngine::MergeIndexProbe StorageEngine::beginMergeSecondaryKeyProbe(
     })) return {};
     const auto schema = getTableSchema(dbname, name);
     if (!sameOrderedIndexReadLayout(schema, expectedSchema) || schema.rowLevelSecurity ||
-        schema.partitionType != TableSchema::PartitionType::None || !getInheritedChildren(dbname, name).empty()) return {};
+        schema.partitionType != TableSchema::PartitionType::None) return {};
     ReadView autocommit, commandInternal;
     const auto* snapshot = prepareRowScanView(dbname, name, nullptr, false, autocommit, commandInternal);
     const auto& tx = transactionContext();

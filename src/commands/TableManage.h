@@ -1915,7 +1915,8 @@ public:
     using MergeIndexProbe = std::function<MergeIndexResult(int64_t)>;
     // An inconclusive lookup uses the caller's heap scan on the same
     // command snapshot. A vector contains the complete group, possibly empty.
-    // The caller holds the table's read lock throughout.
+    // Each probe covers a single physical table, even when it has descendants.
+    // The caller holds a relation lock that excludes DDL for the probe's lifetime.
     MergeIndexProbe beginMergePrimaryKeyProbe(
         const std::string& dbname, const TableSchema& expectedSchema, size_t keyColumn);
     MergeIndexProbe beginMergeSecondaryKeyProbe(
