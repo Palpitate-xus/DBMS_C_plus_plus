@@ -5344,6 +5344,13 @@ static bool handleCallProcedure(const string& sql, Session& s) {
 static bool handleCopy(const string& sql, Session& s) {
     if (!checkAdmin(s)) return true;
     if (!checkDB(s)) return true;
+    const auto publishCount = [](size_t rows) {
+        if (!shouldPublishQueryMetadata()) return;
+        dbms::DmlResult result;
+        result.available = result.metadataOnly = result.commandOnly = true;
+        result.commandTag = "COPY " + to_string(rows);
+        dbms::publishLastDmlResult(std::move(result));
+    };
     string rest = trim(sql.substr(4));
     const size_t fromPos = findTopLevelKeyword(rest, "from", 0);
     const size_t toPos = findTopLevelKeyword(rest, "to", 0);
@@ -5371,15 +5378,17 @@ static bool handleCopy(const string& sql, Session& s) {
             return true;
         }
         TableSchema tbl = g_engine.getTableSchema(s.currentDB, tname);
+        std::error_code fileError;
+        if (std::filesystem::is_directory(filename, fileError))
+            throw dbms::DbError("42809", "COPY source is a directory");
         ifstream csvIn(filename);
         if (!csvIn) {
             cout << "Cannot open file: " << filename << endl;
             return true;
         }
 
-        // COPY FROM is one atomic SQL statement. Embedded INSERT calls have
-        // their own failure savepoints, but successful earlier rows still
-        // need a boundary that can be rolled back when a later row fails.
+        // The transaction or statement savepoint below owns the entire
+        // file, including a final row that fails after earlier writes.
         bool startedCopyTransaction = false;
         string copySavepoint;
         if (g_engine.inTransaction()) {
@@ -5407,30 +5416,7 @@ static bool handleCopy(const string& sql, Session& s) {
             dbms::advisoryLockManager().beginTransaction(advisoryOwner(s));
         }
 
-        size_t imported = 0, skipped = 0;
-        DBStatus importStatus = DBStatus::OK;
-        string importSqlState;
-        string line;
-        while (getline(csvIn, line)) {
-            if (trim(line).empty()) continue;
-            auto fields = parseCSVLine(line);
-            if (fields.size() != tbl.len()) {
-                importStatus = DBStatus::INVALID_VALUE;
-                importSqlState = "22P04";
-                break;
-            }
-            map<string, string> values;
-            for (size_t i = 0; i < tbl.len(); ++i) {
-                values[tbl.cols[i].dataName] = fields[i];
-            }
-            auto res = g_engine.insert(s.currentDB, tname, values);
-            if (res == DBStatus::OK) imported++;
-            else {
-                importStatus = res;
-                break;
-            }
-        }
-        if (importStatus != DBStatus::OK) {
+        const auto rollbackCopy = [&]() {
             DBStatus rollbackStatus = DBStatus::OK;
             if (startedCopyTransaction) {
                 rollbackStatus = g_engine.rollbackTransaction();
@@ -5450,6 +5436,47 @@ static bool handleCopy(const string& sql, Session& s) {
                     }
                 }
             }
+            return rollbackStatus;
+        };
+
+        size_t imported = 0;
+        DBStatus importStatus = DBStatus::OK;
+        string importSqlState;
+        try {
+            StorageEngine::InsertBatchSchema batch(/*statementHandlesFailure=*/true);
+            string line;
+            while (getline(csvIn, line)) {
+                if (trim(line).empty()) continue;
+                auto fields = parseCSVLine(line);
+                if (fields.size() != tbl.len()) {
+                    importStatus = DBStatus::INVALID_VALUE;
+                    importSqlState = "22P04";
+                    break;
+                }
+                StorageEngine::SqlRow values;
+                for (size_t i = 0; i < tbl.len(); ++i) {
+                    // Preserve the file reader's legacy NULL marker.
+                    auto& cell = values[tbl.cols[i].dataName];
+                    if (fields[i] != "NULL") cell = std::move(fields[i]);
+                }
+                importStatus = g_engine.insertRow(s.currentDB, tname, values, nullptr,
+                    StorageEngine::IdentityOverride::None, nullptr, false, nullptr,
+                    nullptr, nullptr, nullptr, &batch);
+                if (importStatus != DBStatus::OK) break;
+                if (!batch.rowSuppressed()) ++imported;
+            }
+            if (csvIn.bad() && importStatus == DBStatus::OK) {
+                importStatus = DBStatus::IO_ERROR;
+                importSqlState = "58030";
+            }
+        } catch (...) {
+            // Typed conversion and trigger errors also unwind this batch.
+            if (rollbackCopy() != DBStatus::OK)
+                throw dbms::DbError("XX000", "COPY FROM rollback failed");
+            throw;
+        }
+        if (importStatus != DBStatus::OK) {
+            const DBStatus rollbackStatus = rollbackCopy();
             if (rollbackStatus != DBStatus::OK) {
                 cout << "ERROR: COPY FROM rollback failed (SQLSTATE XX000)"
                      << endl;
@@ -5488,7 +5515,8 @@ static bool handleCopy(const string& sql, Session& s) {
             dbms::advisoryLockManager().releaseSavepoint(
                 advisoryOwner(s), copySavepoint);
         }
-        cout << "COPY " << imported << " rows imported, " << skipped << " skipped" << endl;
+        publishCount(imported);
+        cout << "COPY " << imported << " rows imported, 0 skipped" << endl;
         return false;
     }
     if (toPos != string::npos) {
@@ -5521,7 +5549,7 @@ static bool handleCopy(const string& sql, Session& s) {
         }
         csvOut << "\n";
         size_t exported = 0;
-        g_engine.forEachRow(s.currentDB, tname, [&](uint32_t, uint16_t, const char* data, size_t len) {
+        const bool scanned = g_engine.forEachRow(s.currentDB, tname, [&](uint32_t, uint16_t, const char* data, size_t len) {
             std::string row(data, len);
             for (size_t i = 0; i < tbl.len(); ++i) {
                 if (i > 0) csvOut << ",";
@@ -5546,6 +5574,10 @@ static bool handleCopy(const string& sql, Session& s) {
             csvOut << "\n";
             ++exported;
         });
+        csvOut.close();
+        if (!scanned || !csvOut)
+            throw dbms::DbError("58030", "COPY TO failed while exporting rows");
+        publishCount(exported);
         cout << "COPY " << exported << " rows exported to " << filename << endl;
         return false;
     }
