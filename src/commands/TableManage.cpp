@@ -12864,8 +12864,14 @@ std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadIntegerSecondaryKe
         checkForQueryInterrupt();
         const auto encoded = schema.columnIndexKey(column.dataName, std::to_string(key));
         std::vector<int64_t> rids;
-        if (tree->readOrderedKeyRange(encoded, encoded, maxRows - candidates.size() + 1, 64, rids) !=
-                BPTree::LeafEntriesResult::Complete || rids.size() > maxRows - candidates.size()) return {};
+        const auto status = tree->readOrderedKeyRange(encoded, encoded, maxRows - candidates.size() + 1, 64, rids);
+        // Exhausting the read budget permits a heap scan. A failed traversal
+        // must report the same corruption as a single-key index scan.
+        if (status == BPTree::LeafEntriesResult::Error)
+            throw DbError("XX001", "invalid B-tree traversal in index \"" +
+                tree->filePath().filename().string() + "\"");
+        if (status == BPTree::LeafEntriesResult::LimitExceeded || rids.size() > maxRows - candidates.size())
+            return {};
         for (const auto rid : rids) candidates.emplace_back(rid, key);
     }
     // Retain the heap's physical row order, including duplicates within one key.

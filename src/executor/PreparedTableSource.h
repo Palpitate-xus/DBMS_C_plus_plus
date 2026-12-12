@@ -46,6 +46,12 @@ std::vector<PreparedViewIntegerFilter> preparedViewIntegerFilters(const Prepared
 std::optional<StorageEngine::IntegerPrimaryKeyMutationRange> preparedMutationPrimaryKeyRange(
     const PreparedQuery& query, const Expr* where, const TableSchema& schema, size_t targetOrdinal);
 
+// Keep the costed single-equality planner for ordinary point lookups.
+// A list, disjunction, bounded range or paginated query can use a batch.
+bool secondaryKeyQueryCandidate(const SelectStmt& select);
+bool mayUseIntegerSecondaryKeys(StorageEngine& engine, const std::string& database,
+    const PreparedQuery& query, const SelectStmt& select, const TableSchema& schema);
+
 // A shape check without a schema, or an exact bound primary-key check with one.
 bool mayUseCorrelatedIntegerPrimaryKeyLookup(const PreparedQuery& query, const SelectStmt& select,
                                             const TableSchema* schema = nullptr);

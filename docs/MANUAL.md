@@ -823,6 +823,19 @@ WHERE batch IN (10,21) GROUP BY qty ORDER BY qty;
 
 第一条查询返回 3 笔订单、10 件商品。第二条查询返回两组，买 2 件的有 2 笔，买 5 件的有 1 笔。小表可能直接扫描整表。[大表实测](performance-report-2026-10-30.md#aggregate-secondary-keys-cost-20261212)
 
+<a id="batch-orders-page"></a>
+### 找出指定批次里购买件数最多的两笔订单
+
+沿用[上面的订单表](#batch-totals)。只看第 10 批和第 21 批。件数相同时，批次编号小的排在前面。
+
+```sql
+SELECT batch, qty FROM batch_orders
+WHERE batch IN (10,21)
+ORDER BY qty DESC, batch LIMIT 2;
+```
+
+结果是第 10 批的两笔订单，分别买了 5 件和 2 件。第 22 批的订单买了 8 件，但不在指定范围内。给查询加上 `OFFSET 2` 就可以看下一页。[查看耗时对照](performance-report-2026-10-30.md#select-secondary-keys-cost-20261212)
+
 <a id="group-range-with-ties"></a>
 ### 在指定编号范围内找金额最高的订单
 

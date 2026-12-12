@@ -6475,8 +6475,9 @@ static bool handleExplain(const string& sql, Session& s) {
             if (!select->whereClause || !select->fromClause ||
                 select->fromClause->type != dbms::FromItem::Type::Table) return false;
             const auto physical = resolveTableName(s, select->fromClause->tableName, true);
-            return dbms::QueryPlanner::usesDeclaredFilterCollations(
-                *select, g_engine.getTableSchema(s.currentDB, physical));
+            const auto schema = g_engine.getTableSchema(s.currentDB, physical);
+            return dbms::QueryPlanner::usesDeclaredFilterCollations(*select, schema) ||
+                dbms::mayUseIntegerSecondaryKeys(g_engine, s.currentDB, *prepared, *select, schema);
         };
         // Binding can replace an explicit OID cast with its numeric value.
         // The original cast still requires the typed EXPLAIN planner.
@@ -21282,6 +21283,7 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
     bool typedSortDemand = false;
     bool declaredPredicateCollations = false;
     bool possibleRangeAlternatives = false;
+    bool possibleSecondaryKeys = false;
     bool storedCastProjection = false;
     if (candidate->fromClause) {
         const string& spelling = candidate->fromClause->tableName;
@@ -21375,7 +21377,14 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
             };
             possibleRangeAlternatives = schema.hasPrimaryKey() &&
                 hasRangeAlternatives(hasRangeAlternatives, candidate->whereClause.get());
-            if (!possibleArray && !typedSortDemand && !declaredPredicateCollations && !possibleRangeAlternatives && !storedCastProjection &&
+            if (dbms::secondaryKeyQueryCandidate(*candidate)) {
+                const auto indexes = g_engine.getIndexMetadata(session.currentDB, physical);
+                possibleSecondaryKeys = any_of(indexes.begin(), indexes.end(), [](const auto& index) {
+                    return !index.isExpression && index.whereCondition.empty();
+                });
+            }
+            if (!possibleArray && !typedSortDemand && !declaredPredicateCollations && !possibleRangeAlternatives &&
+                !possibleSecondaryKeys && !storedCastProjection &&
                 none_of(schema.cols.begin(), schema.cols.end(),
                         [](const dbms::Column& column) { return column.isArray; })) return false;
         }
@@ -21404,6 +21413,8 @@ static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bo
         if (!physicalColumnCandidate) return false;
         const auto schema = g_engine.getTableSchema(session.currentDB, physical);
         if (!dbms::QueryPlanner::usesDeclaredFilterCollations(*select, schema) &&
+            !(possibleSecondaryKeys && dbms::mayUseIntegerSecondaryKeys(
+                g_engine, session.currentDB, prepared, *select, schema)) &&
             !(possibleRangeAlternatives && dbms::QueryPlanner::mayUseIntegerPrimaryRangeAlternatives(
                 g_engine, session.currentDB, prepared, *select, schema))) return false;
     }
@@ -21918,6 +21929,8 @@ class PreparedWithDmlRuntime {
                 !(correlatedPrimaryLookup && dbms::mayUseCorrelatedIntegerPrimaryKeyLookup(*query_, *select, &parent)) &&
                 !storedArrayProjection && !declaredFilter && !orderedBtreePage && !calendarIndexRange && !partialBtree &&
                 !(orderedPrimaryPage && parent.hasVariableLength()) &&
+                !(select == readRoot_ && !provider && dbms::mayUseIntegerSecondaryKeys(
+                    g_engine, session_.currentDB, *query_, *select, parent)) &&
                 !(storedAggregate && (dbms::QueryPlanner::usesStoredHeapAggregateSource(
                     g_engine, session_.currentDB, *select, parent, range.ordinal) ||
                     (select->groupingClause && dbms::QueryPlanner::groupingCoversPrimaryKey(*select, parent, range.ordinal)))))

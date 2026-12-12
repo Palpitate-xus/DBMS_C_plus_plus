@@ -671,6 +671,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/explain_json_cache_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/explain_json_analyze_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/integer_index_plan_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/secondary_key_select_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/explain_timing_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/typed_index_plan_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/integer_numeric_protocol_e2e_test.py)

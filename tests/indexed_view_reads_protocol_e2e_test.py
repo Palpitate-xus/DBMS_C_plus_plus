@@ -54,6 +54,10 @@ def exercise(wire, peer, schema, reference):
     quantities(outer + " AS r", "r.number = 1", ("10",))
     quantities(limited, "number = 1", ())
     quantities(limited, "number = -3", ("9",))
+    quantities(limited, "number IN (1,5,NULL)", ())
+    quantities(outer, "number IN (1,1,NULL)", ("10",))
+    wire.query(f"SELECT qty FROM {outer} WHERE number IN (-3,1,2,5,NULL) ORDER BY number",
+               rows=[("9",), ("10",), (None,)], tag="SELECT 3", fields=[("qty", 23)])
     wire.query(f"SELECT qty FROM {outer} WHERE number = 1 OR number = -3 ORDER BY number",
                rows=[("9",), ("10",)], tag="SELECT 2", fields=[("qty", 23)])
     wire.query(f"SELECT quotient FROM {computed} WHERE number = 4", state="22012", tag=None)
@@ -70,7 +74,8 @@ def exercise(wire, peer, schema, reference):
         assert probe["Index Cond"] == "(id = 1)", probe
     else:
         for condition, fetched in (("number = 1", 1), ("qty = 9 AND number = -3", 1),
-                                   ("number = 2", 1), ("number = -421", 0)):
+                                   ("number = 2", 1), ("number = -421", 0),
+                                   ("number IN (1,1,NULL)", 1)):
             query = f"SELECT qty FROM {outer} WHERE {condition}"
             nodes = list(plan_nodes(explain(query)["plan"]))
             pages = [node for node in nodes if node["nodeType"] == "IntegerPrimaryKeyPage"]

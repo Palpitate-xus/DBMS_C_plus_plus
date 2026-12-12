@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 按指定编号筛选、排序和翻页
+
+普通单表查询可以从 `IN`、短范围和每个 `OR` 分支都限定的整数列中找出需要读取的编号，通过完整的单列索引取回记录。多个分支涉及同一编号时只读取一次，仍按原条件筛选。尚未支持任意条件推导、跨列索引组合和按整数顺序提前停止。`IDX-03`、`OPT-01`、`OPT-03` 保持部分实现。[测试](test-report.md#select-secondary-keys-20261212) · [性能](performance-report-2026-10-30.md#select-secondary-keys-cost-20261212)
+
 ## 2026-12-12 · 通过整数索引找出各项统计需要的记录
 
 普通单表可以按一个整数列筛选，直接算合计或按其他列分组。适用的无分组统计可合并各项 `FILTER` 所需的编号。多个索引都有列统计时，会比较预计匹配行数和查找次数。通用的索引组合、跨列相关性与完整成本估算仍有差距。`QRY-07`、`IDX-03`、`OPT-01`、`OPT-05` 保持部分实现。[测试](test-report.md#aggregate-secondary-keys-20261212) · [耗时](performance-report-2026-10-30.md#aggregate-secondary-keys-cost-20261212)

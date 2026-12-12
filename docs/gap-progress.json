@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Select and paginate rows using bounded secondary integer keys",
+      "gap_ids": ["IDX-03", "OPT-01", "OPT-03"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/main.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/secondary_key_select_protocol_e2e_test.py", "tests/indexed_view_reads_protocol_e2e_test.py", "tests/index_corruption_protocol_e2e_test.py"],
+      "verification": [
+        "Use only necessary restrictions shared by every disjunct. Read duplicate rows once per distinct key and recheck the original filter before sorting and pagination.",
+        "Compare simple and extended queries against PostgreSQL 18.6, including NULL, negative ranges, repeated keys, binary parameter changes, ties and errors.",
+        "Check actual read counts, index changes, work memory, concurrent updates, crash recovery and damaged index traversal."
+      ]
+    },
+    {
       "issue": "2026-12-12 Select aggregate inputs by secondary integer keys and compare analyzed alternatives",
       "gap_ids": ["QRY-07", "IDX-03", "OPT-01", "OPT-05"],
       "status": "partial",

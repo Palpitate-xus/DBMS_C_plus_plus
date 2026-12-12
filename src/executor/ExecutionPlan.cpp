@@ -8526,6 +8526,18 @@ static bool viewFilterTerms(const Expr* expr, const PreparedQuery* inputs, const
     const auto* comparison = dynamic_cast<const BinaryOpExpr*>(expr);
     if (!comparison || comparison->rowComparison || comparison->predicateCollation) return false;
     const auto& op = comparison->op;
+    if (op == "IN") {
+        const auto* column = plainViewColumn(comparison->left.get(), range);
+        const auto type = viewIntegerType(column);
+        if (type.empty()) return false;
+        // The integer predicate walker accounts for the IN node and
+        // every list element. Count the root just once.
+        ++remaining;
+        auto values = integerKeyPredicate(expr, range.ordinal, column->columnOrdinal, type, inputs, &remaining);
+        if (!values) return false;
+        if (filters) addViewIntegerFilter(*filters, *column, std::move(*values));
+        return true;
+    }
     if (op == "AND" || (op == "OR" && !filters)) {
         return viewFilterTerms(comparison->left.get(), inputs, range, remaining, filters) &&
             viewFilterTerms(comparison->right.get(), inputs, range, remaining, filters);
@@ -9283,6 +9295,65 @@ static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, c
         }
     }
     return std::move(*best);
+}
+
+bool secondaryKeyQueryCandidate(const SelectStmt& select) {
+    if (!select.whereClause || !select.fromClause || select.fromClause->type != FromItem::Type::Table ||
+        select.fromClause->tableSample || select.groupingClause || select.having || !select.windowDefs.empty() ||
+        select.setOp != SetOp::None || !select.ctes.empty() || !select.locking.empty() ||
+        select.existsTargetPrunable || select.selectList.empty()) return false;
+    if (select.limit || select.offset) return true;
+    const auto multiple = [](const auto& self, const Expr* expr) -> bool {
+        if (!expr || expr->preparedSubquery) return false;
+        if (rangePredicateCall(expr)) return true;
+        const auto* term = dynamic_cast<const BinaryOpExpr*>(expr);
+        if (!term) return false;
+        if (term->op == "AND") return self(self, term->left.get()) || self(self, term->right.get());
+        return term->op == "OR" || term->op == "IN" || term->op == "<" || term->op == "<=" ||
+            term->op == ">" || term->op == ">=";
+    };
+    return multiple(multiple, select.whereClause.get());
+}
+
+static std::optional<SecondaryKeyRead> ordinarySecondaryKeyRead(StorageEngine& engine,
+        const std::string& database, const PreparedQuery& query, const SelectStmt& select,
+        const TableSchema& schema) {
+    if (query.ast.get() != &select || !secondaryKeyQueryCandidate(select) || schema.isTemporary ||
+        !supportsStoredAggregateHeap(schema) || !QueryPlanner::supportsPreparedSelectPlan(select) ||
+        std::any_of(schema.cols.begin(), schema.cols.end(), [](const auto& col) {
+            return col.generatedKind == 'v';
+        })) return {};
+    const auto range = std::find_if(query.sourceRanges.begin(), query.sourceRanges.end(), [&](const auto& item) {
+        return item.owner == &select && item.source == select.fromClause.get() && !item.mergedUsing;
+    });
+    if (range == query.sourceRanges.end() || range->columns.size() != schema.len()) return {};
+    std::vector<PreparedViewIntegerFilter> filters;
+    size_t remaining = maxRangePredicateNodes;
+    // In a disjunction, only columns constrained by every arm are safe.
+    // The complete WHERE still runs before sorting, OFFSET and LIMIT.
+    if (!viewFilterTerms(select.whereClause.get(), &query, *range, remaining, &filters)) return {};
+    IntegerRestrictions required;
+    for (auto& filter : filters) {
+        const auto& key = filter.key;
+        if (!integerPageRelation(query, select, key) || viewIntegerType(&key) !=
+            ExprHelper::canonicalResultTypeName(schema.cols[key.columnOrdinal].dataType)) continue;
+        intersectRestriction(required, key.columnOrdinal, std::move(filter.values));
+    }
+    if (required.empty()) return {};
+    const auto separatePlan = [](const Expr* expr) {
+        return groupingExpressionContains(expr, [](const Expr& value) {
+            const auto* call = dynamic_cast<const FunctionCallExpr*>(&value);
+            return call && (call->hasOver || call->setReturning || !aggregate_type_detail::builtinName(call).empty());
+        });
+    };
+    for (const auto& item : select.selectList) if (separatePlan(item.expr.get())) return {};
+    for (const auto& key : select.orderBy) if (separatePlan(key.expr.get())) return {};
+    return secondaryKeyRead(engine, database, schema, std::move(required));
+}
+
+bool mayUseIntegerSecondaryKeys(StorageEngine& engine, const std::string& database,
+        const PreparedQuery& query, const SelectStmt& select, const TableSchema& schema) {
+    return ordinarySecondaryKeyRead(engine, database, query, select, schema).has_value();
 }
 
 static std::optional<SecondaryKeyRead> aggregateSecondaryKeyRead(StorageEngine& engine,
@@ -10359,7 +10430,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         ? groupedPrimaryKeyRead(*state->query, *select, sourceSchema) : std::nullopt;
     if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
         state->projectedPhysicalColumns = projectedReadColumns(*state, sampledHeap);
-    TableScanOp* groupedSecondaryFallback = nullptr;
+    TableScanOp* secondaryFallback = nullptr;
     if (groupedRead) {
         state->projectedPhysicalColumns =
             storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, &state->groupKeys);
@@ -10377,12 +10448,17 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         auto* heap = typeid(*source) == typeid(TableScanOp) ? static_cast<TableScanOp*>(source.get()) : nullptr;
         if (auto* filter = dynamic_cast<StoredFilterScanOp*>(source.get())) heap = filter->tableScan();
         if (heap && heap->tableName() == sourceSchema.tablename) {
-            if (auto read = groupedSecondaryKeyRead(*state, sourceSchema)) {
-                state->projectedPhysicalColumns =
-                    storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, &state->groupKeys);
+            auto read = groupedSecondaryKeyRead(*state, sourceSchema);
+            if (!read && !state->sourceContexts && !state->executionProvider && state->aggregates.empty() &&
+                state->groupSets.empty() && state->windows.empty())
+                read = ordinarySecondaryKeyRead(*engine, dbname, *state->query, *select, sourceSchema);
+            if (read) {
+                if (!state->groupSets.empty())
+                    state->projectedPhysicalColumns =
+                        storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, &state->groupKeys);
                 source = std::make_unique<IntegerKeyReadOp>(engine, dbname, sourceSchema, read->column,
                     std::move(read->keys), std::move(source), state->projectedPhysicalColumns);
-                groupedSecondaryFallback = heap;
+                secondaryFallback = heap;
             }
         }
     }
@@ -10424,18 +10500,18 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(fallback))
             fallback = filtered->tableScan();
         bindStoredProjection(static_cast<TableScanOp&>(*fallback));
-    } else if (groupedSecondaryFallback && !state->projectedPhysicalColumns.empty()) {
-        bindStoredProjection(*groupedSecondaryFallback);
+    } else if (secondaryFallback && !state->projectedPhysicalColumns.empty()) {
+        bindStoredProjection(*secondaryFallback);
     } else if (sampledHeap && !state->projectedPhysicalColumns.empty())
         bindStoredProjection(static_cast<TableScanOp&>(*source));
     TableScanOp* groupedIntegerScan = nullptr;
     if (!state->sourceContexts && !state->groupSets.empty() && state->groupedChildren.empty() &&
         supportsStoredAggregateHeap(sourceSchema)) {
-        TableScanOp* groupedScan = groupedSecondaryFallback;
+        TableScanOp* groupedScan = secondaryFallback;
         if (typeid(*source) == typeid(TableScanOp)) groupedScan = static_cast<TableScanOp*>(source.get());
         if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(source.get())) groupedScan = filtered->tableScan();
         if (groupedScan && groupedScan->tableName() == sourceSchema.tablename) {
-            if (sourceSchema.hasVariableLength() && !groupedSecondaryFallback) {
+            if (sourceSchema.hasVariableLength() && !secondaryFallback) {
                 const auto* effectiveKeys = state->redundantGroupKeys ? &state->groupKeys : nullptr;
                 auto projection = storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, effectiveKeys);
                 if (!projection.empty()) {

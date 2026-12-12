@@ -59,40 +59,57 @@ def main():
         )
         for sql, rows in other_queries:
             assert expect(sql) == rows
-        index_queries = queries[:3] + tuple(sql for sql, _ in other_queries[:-1])
+        index_queries = queries[:3] + (other_queries[1][0],)
         for sql in index_queries:
-            plan = expect("EXPLAIN " + sql)
+            plan = expect("EXPLAIN ANALYZE " + sql)
             assert any(node in str(plan) for node in ("IndexScan", "BitmapHeapScan")), (sql, plan)
         heap_queries = ((queries[3], [["1"]]),
                         ("SELECT count(*) FROM corrupt_items WHERE state=99;", [["0"]]),
+                        other_queries[0],
+                        ("SELECT id FROM corrupt_items WHERE state IN (8,9) ORDER BY id LIMIT 1;", [["1"]]),
                         other_queries[-1],
                         ("SELECT EXISTS(SELECT 1 FROM corrupt_items WHERE state=99);", [["f"]]))
-        for sql, _ in heap_queries[:2]:
-            plan = expect("EXPLAIN " + sql)
+        for sql, _ in heap_queries[:4]:
+            plan = expect("EXPLAIN ANALYZE " + sql)
             assert "TableScan(table=corrupt_items)" in str(plan), (sql, plan)
+            assert "usedSecondaryKeys=false" in str(plan), (sql, plan)
             assert not any(node in str(plan) for node in ("IndexScan", "BitmapHeapScan")), (sql, plan)
         for sql, rows in heap_queries:
             assert expect(sql) == rows
 
+        # One page is cheaper to scan. Repeat the same shapes on a larger
+        # table so the secondary index is actually opened before corruption.
+        expect("CREATE TABLE many_items (id INT, tenant INT, state INT, pad TEXT);")
+        expect("INSERT INTO many_items SELECT i,7,i,repeat('x',512) FROM generate_series(1,256) g(i);")
+        expect("CREATE INDEX many_state_idx ON many_items(state);")
+        batch_queries = (
+            ("SELECT tenant,count(*) FROM many_items WHERE state=8 GROUP BY tenant;", [["7", "1"]]),
+            ("SELECT count(*) FROM many_items WHERE state=8;", [["1"]]),
+            ("SELECT id FROM many_items WHERE state IN (8,9) ORDER BY id LIMIT 1;", [["8"]]),
+        )
+        for sql, rows in batch_queries:
+            assert expect(sql) == rows
+            plan = expect("EXPLAIN ANALYZE " + sql)
+            assert "usedSecondaryKeys=true" in str(plan), (sql, plan)
         database = Path(server["dir"]) / "info"
         corrupt(database / "corrupt_items.idx")
         corrupt(database / "corrupt_items_tenant.idx")
         corrupt(database / "corrupt_items_state.idx")
+        corrupt(database / "many_items_state.idx")
+        for sql, _ in batch_queries:
+            assert expect(sql, "XX001") == []
         for sql in index_queries:
             assert expect(sql, "XX001") == []
         for seq in (1, 2):
             assert expect(correlated.format(seq), "XX001") == []
         assert expect(correlated.format(3)) == [[None]]
-        # Direct COUNT and EXISTS' prepared child use their actual heap
-        # scans, unlike the five verified index readers (including grouped
-        # COUNT/HAVING) above. They must not inspect an unused index, nor
-        # hide a row/error behind successful empty results: keep both exact
-        # matching and nonmatching Boolean controls after corruption.
+        # A heap scan must not open a damaged index, even when the
+        # planner considered using it. Check both hits and misses.
         for sql, rows in heap_queries:
             assert expect(sql) == rows
         assert expect("SELECT id FROM corrupt_items;") == [["1"]]
         assert expect("SELECT 42;") == [["42"]]
-        print("INDEX_READER_ROUTE_COMPLETE 5 INDEX_ERRORS 4 EXACT_HEAP_CONTROLS")
+        print("INDEX_READER_ROUTE_COMPLETE 7 INDEX_ERRORS 6 EXACT_HEAP_CONTROLS")
         print("[INDEX CORRUPTION PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)
