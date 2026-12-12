@@ -114,6 +114,7 @@
 #include "utils/Session.h"
 #include "common/TimeZoneRules.h"
 #include "common/TemporalStorageCodec.h"
+#include "common/ZonedClockInput.h"
 #include "expression/float8_output.inc"
 #include "process/RuntimeStats.h"
 #include "process/MaintenanceProgress.h"
@@ -1041,7 +1042,7 @@ static std::optional<int64_t> temporalColumnMicros(const Column& column,
 static std::string normalizeZonedColumn(const Column& column, const std::string& input) {
     using namespace temporal_storage_detail;
     const char* state = nullptr;
-    auto clock = parseZonedClock(input, &state);
+    auto clock = parseZonedClockInput(input, currentSession(), &state);
     if (!clock) throw DbError(state, "invalid time with time zone: '" + input + "'");
     const auto rounded = roundTimeMicros(clock->localMicros, column.typeMod);
     if (!rounded) throw DbError("22008", "time precision adjustment is out of range");
@@ -38399,7 +38400,7 @@ std::optional<std::string> constantStoredZonedClockInput(StorageEngine& engine,
         const auto value = ExprEvaluator().eval(&text, RowContext{});
         if (value.isNull) return {};
         using namespace temporal_storage_detail;
-        auto clock = parseZonedClock(value.value);
+        auto clock = parseZonedClockInput(value.value, currentSession());
         if (!clock) return {};
         const auto rounded = roundTimeMicros(clock->localMicros, precision);
         if (!rounded) return {};
@@ -38413,7 +38414,7 @@ std::optional<std::string> constantStoredZonedClockInput(StorageEngine& engine,
 void validateStoredZonedClockComparisonInput(const Column& column, const std::string& value) {
     if (column.storageCodec != Column::StorageCodec::ZonedClock) return;
     const char* state = "22007";
-    if (!temporal_storage_detail::parseZonedClock(value, &state))
+    if (!temporal_storage_detail::parseZonedClockInput(value, currentSession(), &state))
         throw DbError(state, "invalid input syntax for type time with time zone: \"" + value + "\"");
 }
 
@@ -39353,9 +39354,9 @@ static void prepareFilterConditions(
             if(tbl.cols[i].dataName==condition.colName)declared=&tbl.cols[i];
             if(!condition.decodedLiteralRhs && tbl.cols[i].dataName==condition.value)rightIsColumn=true;
         }
-        if (declared && (condition.op == "=" || isOrderedRangeOp(condition.op)) && condition.decodedLiteralRhs &&
-            condition.patternType == "unknown" && !condition.patternIsNull)
-            validateStoredZonedClockComparisonInput(*declared, condition.value);
+        if (declared && declared->storageCodec == Column::StorageCodec::ZonedClock &&
+            condition.decodedLiteralRhs && condition.patternType == "unknown" && !condition.patternIsNull)
+            condition.value = temporal_storage_detail::zonedClockComparisonInput(condition.value, currentSession());
         if (declared && !rightIsColumn && !declared->isArray && declared->dataType == "oid" && !condition.patternIsNull) {
             const auto input = condition.decodedLiteralRhs ? condition.value : decodeSqlLiteral(condition.value);
             condition.value = std::to_string(condition.referenceInputOid ? *condition.referenceInputOid : parseOidInput(input));

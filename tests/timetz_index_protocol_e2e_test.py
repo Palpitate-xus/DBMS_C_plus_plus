@@ -76,6 +76,12 @@ def main():
         point = "SELECT id+0 AS v FROM clock_pk WHERE t='10:00:00.124001+0200'"
         rows(point, [1])
         plan(point, True)
+        regional = "SELECT id+0 AS v FROM clock_pk WHERE t='2024-07-01 10:00:00.124001 Europe/Paris'"
+        rows(regional, [1])
+        plan(regional, True)
+        winter = "SELECT id+0 AS v FROM clock_pk WHERE '2024-01-01 09:00:00.124001 Europe/Paris'=t"
+        rows(winter, [2])
+        plan(winter, True)
         reverse = "SELECT id+0 AS v FROM clock_pk WHERE '09:00:00.124001+01'=t"
         rows(reverse, [2])
         plan(reverse, True)
@@ -127,8 +133,8 @@ def main():
         rows(match, [1, 2])
         plan(match, False)
         rows(typed, [1, 2])
-        assert plans == (0 if reference else 10), plans
-        review.complete(34 + plans)
+        assert plans == (0 if reference else 12), plans
+        review.complete(36 + plans)
     finally:
         review.close()
 

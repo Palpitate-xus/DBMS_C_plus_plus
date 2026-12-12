@@ -1,4 +1,5 @@
 #include "common/TemporalStorageCodec.h"
+#include "common/ZonedClockInput.h"
 
 #include <cstdint>
 #include <iostream>
@@ -89,6 +90,25 @@ int main() {
     check(!roundTimestampMicros(INT64_MIN,-1), "NULL sentinel cannot bypass default precision");
     check(!roundTimestampMicros(INT64_MIN,6), "NULL sentinel cannot bypass maximum precision");
 
+    // For every representable displacement, SQL and storage must agree on
+    // both the wall clock and the sign of the offset, including seconds.
+    for (int west = -57599; west <= 57599; ++west) {
+        const ZonedClock input{45'296'123'456LL, west};
+        const auto canonical = formatZonedClock(input);
+        const auto parsed = parseZonedClockInput(canonical, nullptr);
+        check(parsed && parsed->localMicros == input.localMicros && parsed->secondsWest == west,
+              "TIMETZ numeric round trip " + canonical);
+    }
+    for (const auto* text : {"2024-07-01 12:00 America/New_York", "12:00 EST", "12:00 UTC+4", "12:00"}) {
+        check(!parseZonedClock(text) && parseZonedClockInput(text, nullptr),
+              "SQL forms stay outside the storage codec");
+    }
+    for (const auto* text : {"12:00+16", "12:00-16", "12:00 UTC+16", "12:00 GMT-16"}) {
+        const char* state = nullptr;
+        check(!parseZonedClockInput(text, nullptr, &state) && state && std::string(state) == "22009",
+              "displacement outside the stored TIMETZ range");
+    }
+
     std::cout << "TEMPORAL_MICRO_CODEC_COMPLETE " << controls << " FAILURES " << failures << '\n';
-    return controls == 916 && failures == 0 ? 0 : 1;
+    return controls == 916 + 115199 + 8 && failures == 0 ? 0 : 1;
 }

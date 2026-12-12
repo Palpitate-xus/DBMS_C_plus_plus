@@ -51,6 +51,7 @@
 #include "catalog/catalog.h"
 #include "common/DateType.h"
 #include "common/TemporalStorageCodec.h"
+#include "common/ZonedClockInput.h"
 #include "common/BooleanCodec.h"
 #include "common/CharacterColumn.h"
 #include "common/NetworkValue.h"
@@ -7355,7 +7356,7 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
             if (!modifier.ok()) throw DbError("22023", modifier.error);
             using namespace temporal_storage_detail;
             const char* state = nullptr;
-            auto value = parseZonedClock(v.value, &state);
+            auto value = parseZonedClockInput(v.value, currentSession(), &state);
             if (!value) throw DbError(state, "invalid time with time zone: '" + v.value + "'");
             const auto rounded = roundTimeMicros(value->localMicros, modifier.typmod);
             if (!rounded) throw DbError("22008", "time precision adjustment is out of range");

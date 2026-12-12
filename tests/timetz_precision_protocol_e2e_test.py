@@ -122,7 +122,50 @@ def main():
         bind(b"bad+05", 0, 0, -1, state="22007")
         bind(struct.pack("!qi", 0, -7), 1, 0, -1, b"00:00:00+00:00:07")
         close()
-        review.complete(91)
+        for text, expected in (
+            ("12:34 UTC+05:30", b"12:34:00-05:30"),
+            ("12:34 GMT-9", b"12:34:00+09"),
+            ("12:34 Etc/GMT+8", b"12:34:00-08"),
+            ("12:34 XYZ9", b"12:34:00-09"),
+            ("12:34 GMT+0003", b"12:34:00-03"),
+            ("12:34 UTC+5:4:3", b"12:34:00-05:04:03"),
+            ("12:34 AM", b"00:34:00+00"),
+            ("04:30 PM +03", b"16:30:00+03"),
+            ("12:34 -05 PM", b"12:34:00-05"),
+            ("04:30 PM EDT", b"16:30:00-04"),
+            ("2024-03-10 02:30 am America/New_York", b"02:30:00-05"),
+            ("12:34 EST", b"12:34:00-05"),
+            ("2024-07-01 12:34 EST", b"12:34:00-05"),
+            ("2024-07-01 12:34 America/New_York", b"12:34:00-04"),
+            ("2024-01-01 12:34 AMERICA/NEW_YORK", b"12:34:00-05"),
+            ("2024-03-10 02:30 America/New_York", b"02:30:00-05"),
+            ("2024-11-03 01:30 America/New_York", b"01:30:00-05"),
+            ("2024-06-01 12:34:56.987654 Asia/Kathmandu", b"12:34:56.987654+05:45"),
+            ("2024-07-01 12:34:56-03:30", b"12:34:56-03:30"),
+        ):
+            simple(f"'{text}'::timetz", -1, expected)
+
+        for text, state in (
+            ("12:34 UTC+0500", "22023"), ("10:00 GMT+04:61", "22023"),
+            ("13:30 PM", "22008"), ("2024-01-01T12:34:56Z", "22007"),
+            ("not-a-time", "22023"), ("10:00 Bad/Zone", "22023"),
+            ("10:00 America/New_York", "22007"), ("bad+05", "22007"),
+            ("2024-02-30 10:00 UTC", "22008"), ("24:00:01 UTC", "22008"),
+            ("12:00:00+16", "22009"), ("12:34:56+08trailing", "22007"),
+        ):
+            simple(f"'{text}'::timetz", -1, state=state)
+            review.describe(f"SELECT '{text}'::timetz AS v", state=state)
+        review.describe("SELECT CAST('10:00 Bad/Zone' AS pg_catalog.timetz(3))", state="22023")
+        review.describe("SELECT 'not-a-time'::text::timetz AS v", oids=[TIMETZ])
+        review.describe("SELECT $1::timetz AS v", oids=[TIMETZ], parameter_oids=[25])
+        prepare("SELECT $1 AS v", -1)
+        bind(b"2024-03-10 02:30 America/New_York", 0, 1, -1, struct.pack("!qi", 9_000_000_000, 18_000))
+        bind(b"12:34 Bad/Zone", 0, 0, -1, state="22023")
+        for zone, seconds_west in (("UTC", 0), ("Asia/Kathmandu", -20_700)):
+            review.query(f"SET TIME ZONE '{zone}'", rows=[], tag="SET")
+            bind(b"01:02:03.456789", 0, 1, -1, struct.pack("!qi", 3_723_456_789, seconds_west))
+        close()
+        review.complete(146)
     finally:
         review.close()
 

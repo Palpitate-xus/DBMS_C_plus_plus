@@ -52,6 +52,7 @@
 #include "expression/regtype_input.h"
 #include "common/DateType.h"
 #include "common/TemporalStorageCodec.h"
+#include "common/ZonedClockInput.h"
 #include "common/TimeZoneRules.h"
 #include "common/BooleanCodec.h"
 #include "common/WorkMemUtilityContext.h"
@@ -1381,13 +1382,13 @@ std::string binaryProtocolParameterLiteral(uint32_t typeOid,
 std::string protocolParameterLiteral(uint32_t typeOid,
                                      const std::vector<uint8_t>& raw,
                                      bool binary,
-                                     const std::string& moneyLocale,
+                                     const Session& session,
                                      std::string& error,
                                      std::string& inputSqlState) {
     inputSqlState.clear();
     if (binary) {
         return binaryProtocolParameterLiteral(
-            typeOid, raw, moneyLocale, error, inputSqlState);
+            typeOid, raw, session.lcMonetary, error, inputSqlState);
     }
     std::string value(raw.begin(), raw.end());
     if (typeOid == 19) {
@@ -1417,7 +1418,7 @@ std::string protocolParameterLiteral(uint32_t typeOid,
     if (typeOid == 1266) {
         using namespace temporal_storage_detail;
         const char* state = nullptr;
-        const auto datum = parseZonedClock(value, &state);
+        const auto datum = parseZonedClockInput(value, &session, &state);
         if (!datum) {
             inputSqlState = state;
             error = "invalid time with time zone: '" + value + "'";
@@ -3746,6 +3747,32 @@ void validatePreparedReturningNamespace(const std::string& sql,Session& session,
     (void)g_engine.validateReturningNamespace(session.currentDB,sql);
 }
 
+// Validate direct typed input at Parse, before the statement is published.
+// Restrict this to a raw string leaf. A cast from a typed expression, a
+// parameter or a subquery has its own execution and error ordering.
+static void validateDirectZonedClockInput(const Expr* expr, Session& session) {
+    if (!expr || expr->preparedSubquery) return;
+    const LiteralExpr* leaf = nullptr;
+    if (const auto* cast = dynamic_cast<const CastExpr*>(expr); cast && !cast->implicit)
+        leaf = dynamic_cast<const LiteralExpr*>(cast->operand.get());
+    else if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expr); binary && binary->op == "::")
+        leaf = dynamic_cast<const LiteralExpr*>(binary->left.get());
+    else if (const auto* literal = dynamic_cast<const LiteralExpr*>(expr); literal && !literal->typeName.empty())
+        leaf = literal;
+    if (!leaf || leaf->preparedSubquery || leaf->parenthesizedQuery() ||
+        (leaf != expr && !leaf->typeName.empty()) || leaf->value.size() < 2 ||
+        leaf->value.front() != '\'' || leaf->value.back() != '\'') return;
+    uint32_t oid = 0;
+    protocolDeclaredTemporalPrecision(expr, session, nullptr, false, &oid);
+    if (oid != 1266) return;
+    LiteralExpr raw;
+    raw.value = leaf->value;
+    const auto value = ExprEvaluator().eval(&raw, RowContext{});
+    const char* state = nullptr;
+    if (!temporal_storage_detail::parseZonedClockInput(value.value, &session, &state))
+        throw DbError(state, "invalid time with time zone: '" + value.value + "'");
+}
+
 void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Session& session,
                                      const std::vector<uint32_t>& parameterOids) {
     const auto& sql = querySyntax.sql();
@@ -3755,6 +3782,12 @@ void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Ses
     if(!select)return;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
+    if (!select->fromClause && select->ctes.empty() && select->setOp == SetOp::None) {
+        for (const auto& item : select->selectList)
+            validateDirectZonedClockInput(item.expr.get(), session);
+        for (const auto& row : select->valuesRows)
+            for (const auto& value : row) validateDirectZonedClockInput(value.get(), session);
+    }
     // Multi-row literal VALUES needs a single type for each column.
     // Reject incompatible declarations and invalid UNKNOWN input before
     // publishing a statement. Keep expressions and parameters with their
@@ -10293,7 +10326,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         std::string state;
                         literal = enumType
                             ? protocolEnumParameterLiteral(*enumType, raw, *parameterCatalog, session, bindErrorMessage)
-                            : protocolParameterLiteral(oid, raw, format == 1, session.lcMonetary, bindErrorMessage, state);
+                            : protocolParameterLiteral(oid, raw, format == 1, session, bindErrorMessage, state);
                         if (!bindErrorMessage.empty()) {
                             bindError = true;
                             bindErrorSqlstate = state.empty() ? protocolParameterErrorSqlstate(bindErrorMessage) : state;

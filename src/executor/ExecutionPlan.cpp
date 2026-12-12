@@ -46,6 +46,7 @@
 #include "commands/AnalyzedRangeInput.h"
 #include "types/jsonb.h"
 #include "common/TemporalStorageCodec.h"
+#include "common/ZonedClockInput.h"
 #include "commands/StoredIndexOwnership.h"
 #include "commands/StoredZonedClockPredicate.h"
 #include "commands/StoredRecordArrayPoint.h"
@@ -13698,6 +13699,10 @@ static std::vector<StorageEngine::Condition> prepareCompactPredicateInputs(
             const auto& column = table.cols[i];
             if (column.dataName != condition.colName) continue;
             if (column.isArray) break;
+            if (column.storageCodec == Column::StorageCodec::ZonedClock && !condition.patternIsNull) {
+                condition.value = temporal_storage_detail::zonedClockComparisonInput(condition.value, currentSession());
+                break;
+            }
             if (column.dataType == "pg_lsn" && !condition.patternIsNull) {
                 // EXPLAIN and some callers of the compact planner still send
                 // decoded literals. Use the typed filter so no text index can

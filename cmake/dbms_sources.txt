@@ -26,6 +26,7 @@ src/common/DataDirectory.cpp
 src/common/FeatureGate.cpp
 src/common/GeometryValue.cpp
 src/common/QueryScratch.cpp
+src/common/ZonedClockInput.cpp
 src/parser/parser.cpp
 src/parser/query_binding.cpp
 src/catalog/catalog.cpp
