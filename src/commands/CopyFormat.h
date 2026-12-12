@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <functional>
 #include <iosfwd>
+#include <string_view>
 
 struct Session;
 
@@ -71,7 +72,6 @@ void copyUnsupported(CopyPlan&, const std::string& feature);
 bool selectCopyColumns(CopyPlan&, const TableSchema&);
 bool bindCopyFlags(CopyPlan&, const std::function<bool(const std::string&)>& columnExists);
 bool hasCopyDefaultMarker(const CopyFields&);
-bool decodeCopyTextRecord(std::string record, const CopyPlan&, CopyFields&, std::string& error);
 void appendCopyOutputField(std::string& output, const std::string& value, bool isNull,
                            const CopyPlan&, bool singleColumn, bool forceQuote = false);
 void formatCopyTableRow(std::string& output, StorageEngine&, Session&, const CopyPlan&,
@@ -100,6 +100,34 @@ private:
     bool hasDomains = false;
     std::map<size_t, std::string> copyTableChecks;
     StorageEngine::InsertBatchSchema batchSchema{true};
+};
+
+// A physical newline can be escaped, and both escapes and CRLF pairs
+// can span buffers. Only unfinished records need an owned copy.
+class CopyTextInput {
+public:
+    using Insert = std::function<void(CopyFields&, uint64_t)>;
+    explicit CopyTextInput(const CopyPlan& plan) : plan_(plan) {
+        fields_.reserve(plan.columnIndexes.size());
+    }
+    void consume(const std::vector<uint8_t>& bytes, const Insert& insert);
+    void finish(const Insert& insert);
+    bool done() const { return done_; }
+
+private:
+    enum class Eol { Unknown, Lf, Cr, CrLf };
+    void endLine(std::string_view tail, Eol style, const Insert& insert);
+    void decode(std::string_view record, const Insert& insert);
+
+    const CopyPlan& plan_;
+    CopyFields fields_;
+    std::string pending_;
+    uint64_t lineNumber_ = 0;
+    Eol eol_ = Eol::Unknown;
+    bool pendingCr_ = false;
+    bool escaped_ = false;
+    bool marker_ = false;
+    bool done_ = false;
 };
 
 // Decode CSV records independently of CopyData boundaries. A pending quote,

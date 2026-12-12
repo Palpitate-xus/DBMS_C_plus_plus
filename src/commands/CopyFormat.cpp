@@ -556,11 +556,12 @@ CopyPlan parseCopyPlan(const std::string& sql) {
         }
     } else if (seenOptions.count("quote") || seenOptions.count("escape") ||
                seenOptions.count("force_quote") || seenOptions.count("force_null") ||
-               seenOptions.count("force_not_null") || (from && seenOptions.count("header"))) {
+               seenOptions.count("force_not_null")) {
         copyError(plan, "0A000", "COPY option requires CSV format");
         return plan;
-    } else if (plan.delimiter == '\\') {
-        copyError(plan, "22023", "COPY text delimiter cannot be a backslash");
+    } else if (std::string_view("\\.abcdefghijklmnopqrstuvwxyz0123456789").find(
+                   plan.delimiter) != std::string_view::npos) {
+        copyError(plan, "22023", "invalid COPY text delimiter");
         return plan;
     }
     if (plan.nullMarker.find(plan.delimiter) != std::string::npos) {
@@ -656,9 +657,9 @@ bool bindCopyFlags(CopyPlan& plan, const std::function<bool(const std::string&)>
            bindFlags(plan.forceNotNull, "FORCE_NOT_NULL") && bindFlags(plan.forceNull, "FORCE_NULL");
 }
 
-bool decodeCopyTextField(const std::string& raw, std::string& value,
-                         std::string& error) {
-    value.clear();
+static std::string decodeCopyTextField(std::string_view raw) {
+    if (raw.find('\\') == std::string_view::npos) return std::string(raw);
+    std::string value;
     value.reserve(raw.size());
     const auto hexDigit = [](char ch) -> int {
         if (ch >= '0' && ch <= '9') return ch - '0';
@@ -667,19 +668,12 @@ bool decodeCopyTextField(const std::string& raw, std::string& value,
         return -1;
     };
     for (size_t offset = 0; offset < raw.size(); ++offset) {
-        const char ch = raw[offset];
-        if (ch != '\\') {
-            if (ch == '\0') {
-                error = "COPY text data contains a NUL byte";
-                return false;
-            }
-            value.push_back(ch);
+        if (raw[offset] != '\\') {
+            value.push_back(raw[offset]);
             continue;
         }
-        if (++offset == raw.size()) {
-            error = "unterminated COPY backslash escape";
-            return false;
-        }
+        // PostgreSQL discards a trailing backslash at end of input.
+        if (++offset == raw.size()) break;
         const char escaped = raw[offset];
         switch (escaped) {
             case 'b': value.push_back('\b'); break;
@@ -698,11 +692,7 @@ bool decodeCopyTextField(const std::string& raw, std::string& value,
                     ++offset;
                     ++digits;
                 }
-                if (digits == 0 || result == 0) {
-                    error = "invalid COPY hexadecimal escape";
-                    return false;
-                }
-                value.push_back(static_cast<char>(result));
+                value.push_back(digits == 0 ? 'x' : static_cast<char>(result));
                 break;
             }
             default:
@@ -710,27 +700,19 @@ bool decodeCopyTextField(const std::string& raw, std::string& value,
                     int result = escaped - '0';
                     size_t digits = 1;
                     while (digits < 3 && offset + 1 < raw.size() &&
-                           raw[offset + 1] >= '0' &&
-                           raw[offset + 1] <= '7') {
+                           raw[offset + 1] >= '0' && raw[offset + 1] <= '7') {
                         result = result * 8 + (raw[++offset] - '0');
                         ++digits;
                     }
-                    if (result == 0 || result > 255) {
-                        error = "invalid COPY octal escape";
-                        return false;
-                    }
-                    value.push_back(static_cast<char>(result));
+                    value.push_back(static_cast<char>(result & 0xff));
                 } else {
                     value.push_back(escaped);
                 }
-                break;
         }
     }
-    if (!validUtf8(value)) {
-        error = "invalid byte sequence for encoding UTF8 in COPY data";
-        return false;
-    }
-    return true;
+    if (!validUtf8(value))
+        throw DbError("22021", "invalid byte sequence for encoding UTF8 in COPY data");
+    return value;
 }
 
 bool hasCopyDefaultMarker(const CopyFields& fields) {
@@ -739,63 +721,120 @@ bool hasCopyDefaultMarker(const CopyFields& fields) {
     });
 }
 
-bool decodeCopyTextRecord(
-        std::string record, const CopyPlan& plan,
-        CopyFields& fields,
-        std::string& error) {
-    if (!record.empty() && record.back() == '\r') record.pop_back();
-    std::vector<std::string> rawFields;
-    std::string field;
-    bool escaped = false;
-    for (const char ch : record) {
-        if (escaped) {
-            field.push_back(ch);
-            escaped = false;
+void CopyTextInput::decode(std::string_view record, const Insert& insert) {
+    if (!validUtf8(record))
+        throw DbError("22021", "invalid byte sequence for encoding UTF8 in COPY data");
+    const bool header = ++lineNumber_ == 1 && plan_.header;
+    if (header && !plan_.matchHeader) return;
+
+    const size_t expected = plan_.columnIndexes.size();
+    fields_.clear();
+    const char* start = record.data();
+    const char* end = start + record.size();
+    for (const char* p = start;; ++p) {
+        if (p != end && *p == '\\') {
+            if (p + 1 != end) ++p;
             continue;
         }
-        if (ch == '\\') {
-            field.push_back(ch);
-            escaped = true;
-            continue;
-        }
-        if (ch == plan.delimiter) {
-            rawFields.push_back(std::move(field));
-            field.clear();
-            continue;
-        }
-        if (ch == '\0') {
-            error = "COPY text data contains a NUL byte";
-            return false;
-        }
-        field.push_back(ch);
+        if (p != end && *p != plan_.delimiter) continue;
+        if (fields_.size() == expected)
+            throw DbError("22P04", "extra data after last expected COPY column");
+        const std::string_view raw(start, p - start);
+        // Markers compare against the bytes before backslash decoding.
+        if (raw == plan_.nullMarker) fields_.push_back({std::nullopt});
+        else if (plan_.defaultMarker && raw == *plan_.defaultMarker)
+            fields_.push_back({std::nullopt, true});
+        else fields_.push_back({decodeCopyTextField(raw)});
+        if (p == end) break;
+        start = p + 1;
     }
-    rawFields.push_back(std::move(field));
-    const auto expected = plan.columnIndexes.size();
-    const bool shortMarkedRecord = rawFields.size() < expected && plan.defaultMarker &&
-        std::find(rawFields.begin(), rawFields.end(), *plan.defaultMarker) != rawFields.end();
-    if (rawFields.size() > expected ||
-        (rawFields.size() < expected && !shortMarkedRecord && !plan.ignoreConversionErrors)) {
-        error = "COPY row has " + std::to_string(rawFields.size()) +
-                " fields but expected " +
-                std::to_string(plan.columnIndexes.size());
-        return false;
+    if (header) {
+        if (fields_.size() != expected ||
+            !std::equal(fields_.begin(), fields_.end(), plan_.columnNames.begin(),
+                [](const auto& field, const auto& name) { return field.value == name; }))
+            throw DbError("22P04", "COPY header does not match selected column names");
+        return;
     }
-    fields.clear();
-    fields.reserve(rawFields.size());
-    for (const auto& raw : rawFields) {
-        if (raw == plan.nullMarker) {
-            fields.push_back({std::nullopt});
+    // Let ordered conversions report errors in earlier fields first.
+    if (fields_.size() < expected && !plan_.ignoreConversionErrors &&
+        !(plan_.defaultMarker && hasCopyDefaultMarker(fields_)))
+        throw DbError("22P04", "missing data for expected COPY column");
+    insert(fields_, lineNumber_);
+}
+
+void CopyTextInput::endLine(std::string_view tail, Eol style, const Insert& insert) {
+    if (style != Eol::Unknown) {
+        if (eol_ != Eol::Unknown && style != eol_)
+            throw DbError("22P04", "inconsistent line endings in COPY data");
+        eol_ = style;
+    }
+    if (tail.size() > kMaxCopyRecordBytes - pending_.size())
+        throw DbError("54000", "COPY input row exceeds 16 MiB limit");
+    if (!pending_.empty()) {
+        if (!tail.empty()) pending_.append(tail);
+        tail = pending_;
+    }
+    if (marker_) {
+        if (style == Eol::Unknown || tail != "\\.")
+            throw DbError("22P04", "end-of-copy marker is not alone on its line");
+        done_ = true;
+    } else {
+        decode(tail, insert);
+    }
+    pending_.clear();
+}
+
+void CopyTextInput::consume(const std::vector<uint8_t>& bytes, const Insert& insert) {
+    if (done_ || bytes.empty()) return;
+    const char* start = reinterpret_cast<const char*>(bytes.data());
+    const char* end = start + bytes.size();
+    if (pendingCr_) {
+        pendingCr_ = false;
+        const bool lf = *start == '\n';
+        endLine("", lf ? Eol::CrLf : Eol::Cr, insert);
+        if (done_) return;
+        if (lf) ++start;
+    }
+    for (const char* p = start; p != end; ++p) {
+        if (escaped_) {
+            escaped_ = false;
+            if (*p == '.') marker_ = true;
             continue;
         }
-        if (plan.defaultMarker && raw == *plan.defaultMarker) {
-            fields.push_back({std::nullopt, true});
+        if (*p == '\\') {
+            escaped_ = true;
             continue;
         }
-        std::string decoded;
-        if (!decodeCopyTextField(raw, decoded, error)) return false;
-        fields.push_back({std::move(decoded)});
+        if (*p != '\r' && *p != '\n') continue;
+        const std::string_view tail(start, p - start);
+        Eol style = Eol::Lf;
+        if (*p == '\r') {
+            if (p + 1 == end) {
+                pendingCr_ = true;
+                --end;
+                break;
+            }
+            style = Eol::Cr;
+            if (p[1] == '\n') {
+                style = Eol::CrLf;
+                ++p;
+            }
+        }
+        endLine(tail, style, insert);
+        if (done_) return;
+        start = p + 1;
     }
-    return true;
+    const size_t remaining = end - start;
+    if (remaining > kMaxCopyRecordBytes - pending_.size())
+        throw DbError("54000", "COPY input row exceeds 16 MiB limit");
+    if (remaining) pending_.append(start, remaining);
+}
+
+void CopyTextInput::finish(const Insert& insert) {
+    if (pendingCr_) endLine("", Eol::Cr, insert);
+    else if (!pending_.empty()) endLine("", Eol::Unknown, insert);
+    if (lineNumber_ == 0 && plan_.matchHeader)
+        throw DbError("22P04", "missing COPY header");
 }
 
 void appendCopyTextField(std::string& encoded, const std::string& value, char delimiter) {

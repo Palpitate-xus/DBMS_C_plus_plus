@@ -30,19 +30,10 @@ CopyRowCount importCopyFile(std::istream& input, StorageEngine& engine, Session&
     };
 
     // An input block can end inside a UTF-8 character, a quoted newline,
-    // a doubled quote or a CRLF pair. Only the decoder ends a CSV record.
+    // a doubled quote, a text escape or a CRLF pair.
     std::vector<uint8_t> bytes(64 * 1024);
     CopyCsvInput csv(plan);
-    CopyFields fields;
-    std::string record;
-    uint64_t line = 0;
-    const auto insertText = [&] {
-        std::string error;
-        if (!decodeCopyTextRecord(std::move(record), plan, fields, error))
-            throw DbError("22P04", std::move(error));
-        record.clear();
-        insert(fields, ++line);
-    };
+    CopyTextInput text(plan);
     while (input) {
         checkForQueryInterrupt();
         input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
@@ -50,22 +41,15 @@ CopyRowCount importCopyFile(std::istream& input, StorageEngine& engine, Session&
             throw DbError("58030", "could not read COPY input file");
         const size_t size = static_cast<size_t>(input.gcount());
         if (!size) break;
-        if (plan.csv) {
-            bytes.resize(size);
-            csv.consume(bytes, insert);
-        } else {
-            for (size_t i = 0; i < size; ++i) {
-                if (bytes[i] == '\n') insertText();
-                else {
-                    if (record.size() == kMaxCopyRecordBytes)
-                        throw DbError("54000", "COPY input row exceeds 16 MiB limit");
-                    record.push_back(static_cast<char>(bytes[i]));
-                }
-            }
+        bytes.resize(size);
+        if (plan.csv) csv.consume(bytes, insert);
+        else {
+            text.consume(bytes, insert);
+            if (text.done()) break;
         }
     }
     if (plan.csv) csv.finish(insert);
-    else if (!record.empty()) insertText();
+    else text.finish(insert);
     return count;
 }
 

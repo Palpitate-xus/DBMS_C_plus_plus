@@ -6525,9 +6525,10 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
                                CopyInterruptGuard& interruptGuard,
                                const TableSchema& table) {
     CopyStreamResult result;
-    std::string pending;
+    std::optional<CopyTextInput> text;
     std::optional<CopyCsvInput> csv;
     if (plan.csv) csv.emplace(plan);
+    else text.emplace(plan);
     CopyRowWriter writer(g_engine, session.currentDB, plan, table);
     const auto checkCopyInterrupt = [&]() {
         if (deadline != std::chrono::steady_clock::time_point::max() &&
@@ -6561,7 +6562,6 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
         result.errorSent = protocol.sendErrorResponse(
             "ERROR", result.sqlState, result.error);
         if (!result.errorSent) result.transportOk = false;
-        pending.clear();
     };
     const auto insertFields = [&](CopyFields& fields, uint64_t lineNumber) {
         writer.insert(fields, lineNumber, result, [&](const std::string& message) {
@@ -6581,17 +6581,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
             fail("XX000", error.what());
         }
     };
-    uint64_t textLineNumber = 0;
-    const auto insertRecord = [&](std::string record) {
-        handleInput([&] {
-            CopyFields fields;
-            std::string decodeError;
-            if (!decodeCopyTextRecord(std::move(record), plan, fields, decodeError))
-                throw DbError("22P04", std::move(decodeError));
-            insertFields(fields, ++textLineNumber);
-        });
-    };
-    const auto insertCsv = [&](CopyFields& fields, uint64_t lineNumber) {
+    const auto insertRecord = [&](CopyFields& fields, uint64_t lineNumber) {
         checkCopyInterrupt();
         insertFields(fields, lineNumber);
     };
@@ -6640,32 +6630,20 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
         }
         if (message.type == 'd') {
             if (!result.error.empty()) continue;
-            if (csv) {
-                handleInput([&] { csv->consume(message.payload, insertCsv); });
-                continue;
-            }
-            for (const uint8_t byte : message.payload) {
-                if (!result.error.empty()) break;
-                if (byte == '\n') {
-                    insertRecord(std::move(pending));
-                    pending.clear();
-                    continue;
-                }
-                if (pending.size() == kMaxCopyRecordBytes) {
-                    fail("54000", "COPY input row exceeds 16 MiB limit");
-                    break;
-                }
-                pending.push_back(static_cast<char>(byte));
-            }
+            handleInput([&] {
+                if (csv) csv->consume(message.payload, insertRecord);
+                else text->consume(message.payload, insertRecord);
+            });
             continue;
         }
         if (message.type == 'c') {
             if (!message.payload.empty()) {
                 fail("08P01", "malformed CopyDone message");
-            } else if (result.error.empty() && csv) {
-                handleInput([&] { csv->finish(insertCsv); });
-            } else if (result.error.empty() && !pending.empty()) {
-                insertRecord(std::move(pending));
+            } else if (result.error.empty()) {
+                handleInput([&] {
+                    if (csv) csv->finish(insertRecord);
+                    else text->finish(insertRecord);
+                });
             }
             result.success = result.error.empty();
             return result;
