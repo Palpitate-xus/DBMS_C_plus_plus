@@ -33392,17 +33392,6 @@ static bool executeInternal(const string& rawSql, Session& s,
             vector<string> requestedCols;
             vector<string> requestedHeaders;
             vector<string> requestedExpressions;
-            auto pgCastHeaderName = [](string type) {
-                type = dbms::ExprHelper::canonicalResultTypeName(std::move(type));
-                if (type == "smallint") return string("int2");
-                if (type == "integer") return string("int4");
-                if (type == "bigint") return string("int8");
-                if (type == "real") return string("float4");
-                if (type == "double precision") return string("float8");
-                if (type == "boolean") return string("bool");
-                if (type == "character varying") return string("varchar");
-                return type;
-            };
             if (!selectAll) {
                 for (const auto& item : splitSelectColumns(columns)) {
                     string expression = trim(item);
@@ -33454,122 +33443,14 @@ static bool executeInternal(const string& rawSql, Session& s,
                     }
                     string source = normalizeJoinColumn(expression);
                     if (outputName.empty()) {
-                        const bool timezoneOperator =
-                            findTopLevelKeyword(expression, "at time zone") !=
-                                string::npos;
-                        string functionName;
-                        string castName;
-                        string expressionName;
-                        size_t postfixCast = string::npos;
-                        int castDepth = 0;
-                        char castQuote = 0;
-                        for (size_t at = 0; at + 1 < expression.size(); ++at) {
-                            const char ch = expression[at];
-                            if (castQuote) {
-                                if (ch == castQuote) {
-                                    if (at + 1 < expression.size() &&
-                                        expression[at + 1] == castQuote) ++at;
-                                    else castQuote = 0;
-                                }
-                                continue;
-                            }
-                            if (ch == '\'' || ch == '"') { castQuote = ch; continue; }
-                            if (ch == '(') { ++castDepth; continue; }
-                            if (ch == ')') { --castDepth; continue; }
-                            if (castDepth == 0 && ch == ':' &&
-                                expression[at + 1] == ':') {
-                                postfixCast = at;
-                                ++at;
-                            }
-                        }
-                        if (postfixCast != string::npos &&
-                            dbms::ExprHelper::canonicalResultTypeName(
-                                trim(expression.substr(postfixCast + 2))) !=
-                            dbms::ExprHelper::canonicalResultTypeName(
-                                dbms::ExprHelper::inferResultType(expression))) {
-                            postfixCast = string::npos;
-                        }
-                        if (postfixCast != string::npos) {
-                            dbms::SQLParser operandParser;
-                            const auto operand = operandParser.parse(
-                                "SELECT " + trim(expression.substr(0, postfixCast)));
-                            const auto* operandSelect = operand.success
-                                ? dynamic_cast<const dbms::SelectStmt*>(
-                                      operand.stmt.get()) : nullptr;
-                            const auto* ref = operandSelect &&
-                                operandSelect->selectList.size() == 1
-                                ? dynamic_cast<const dbms::ColumnRefExpr*>(
-                                      operandSelect->selectList.front().expr.get())
-                                : nullptr;
-                            castName = ref ? ref->column : pgCastHeaderName(
-                                dbms::ExprHelper::inferResultType(expression));
-                        }
-                        if (!timezoneOperator) {
-                            dbms::SQLParser nameParser;
-                            auto parsedName = nameParser.parse(
-                                "SELECT " + expression);
-                            const auto* selectName = parsedName.success
-                                ? dynamic_cast<const dbms::SelectStmt*>(
-                                      parsedName.stmt.get())
-                                : nullptr;
-                            if (selectName && selectName->selectList.size() == 1) {
-                                const auto* call = dynamic_cast<
-                                    const dbms::FunctionCallExpr*>(
-                                        selectName->selectList.front().expr.get());
-                                if (const auto* ref = dynamic_cast<const dbms::ColumnRefExpr*>(
-                                        selectName->selectList.front().expr.get())) {
-                                    expressionName = ref->column;
-                                } else if (call) {
-                                    functionName = toLower(call->funcName);
-                                    const size_t qualifier = functionName.rfind('.');
-                                    if (qualifier != string::npos)
-                                        functionName.erase(0, qualifier + 1);
-                                } else if (const auto* cast = dynamic_cast<
-                                               const dbms::CastExpr*>(
-                                               selectName->selectList.front().expr.get())) {
-                                    if (const auto* ref = dynamic_cast<
-                                            const dbms::ColumnRefExpr*>(
-                                            cast->operand.get())) {
-                                        castName = ref->column;
-                                    } else {
-                                        castName = pgCastHeaderName(cast->typeName);
-                                    }
-                                } else if (const auto* caseExpr = dynamic_cast<
-                                               const dbms::CaseExpr*>(
-                                               selectName->selectList.front().expr.get())) {
-                                    const dbms::Expr* nameExpr =
-                                        caseExpr->elseExpr.get();
-                                    if (const auto* cast = dynamic_cast<
-                                            const dbms::CastExpr*>(nameExpr))
-                                        nameExpr = cast->operand.get();
-                                    if (const auto* ref = dynamic_cast<
-                                            const dbms::ColumnRefExpr*>(nameExpr))
-                                        expressionName = ref->column;
-                                    else
-                                        expressionName = "case";
-                                } else if (dynamic_cast<const dbms::BinaryOpExpr*>(
-                                               selectName->selectList.front().expr.get()) ||
-                                           dynamic_cast<const dbms::UnaryOpExpr*>(
-                                               selectName->selectList.front().expr.get()) ||
-                                           dynamic_cast<const dbms::LiteralExpr*>(
-                                               selectName->selectList.front().expr.get())) {
-                                    expressionName = "?column?";
-                                }
-                            }
-                        }
-                        if (timezoneOperator) {
+                        // A label depends only on the syntax. The join column types
+                        // are bound later, once both ranges are available.
+                        if (findTopLevelKeyword(lowerExpression, "at time zone") != string::npos)
                             outputName = "timezone";
-                        } else if (!functionName.empty()) {
-                            outputName = functionName;
-                        } else if (!castName.empty()) {
-                            outputName = castName;
-                        } else if (!expressionName.empty()) {
-                            outputName = expressionName;
-                        } else {
-                            const size_t dot = expression.rfind('.');
-                            outputName = dot == string::npos
-                                ? expression : expression.substr(dot + 1);
-                        }
+                        else if (starSelect && starSelect->selectList.size() == 1)
+                            outputName = dbms::ExprHelper::projectionLabel(
+                                starSelect->selectList.front().expr.get()).first;
+                        if (outputName.empty()) outputName = "?column?";
                     }
                     requestedExpressions.push_back(expression);
                     requestedCols.push_back(std::move(source));
