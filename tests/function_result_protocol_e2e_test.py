@@ -3,6 +3,90 @@
 
 import importlib.util
 from pathlib import Path
+import socket
+import struct
+import sys
+
+
+def overload_parameters(runner, client, sock, extended, restart=None):
+    def check(sql, tag, state=None, message=None, rows=None, oids=None, ready=b'I'):
+        if extended:
+            sock.sendall(client.typed(b'P', b'\0' + sql.encode() + b'\0\0\0') +
+                         client.typed(b'B', b'\0' * 8) +
+                         client.typed(b'D', b'P\0') +
+                         client.typed(b'E', b'\0' + struct.pack('!I', 0)) +
+                         client.typed(b'S'))
+            packets = client.read_until_ready(sock)
+            frames = [kind for kind, _ in packets]
+            if state is None:
+                expected = [b'1', b'2'] + ([b'T'] + [b'D'] * len(rows) if rows is not None else [b'n'])
+                assert frames == expected + [b'C', b'Z'], (sql, frames)
+            else:
+                assert frames[-2:] == [b'E', b'Z'] and b'C' not in frames, (sql, frames)
+        else:
+            packets = client.simple_query(sock, sql)
+        got_rows, error, detail, _, got_tag, got_oids = runner.decode_wire_result(
+            packets, include_types=True)
+        assert (error, got_tag, packets[-1]) == (state, tag, (b'Z', ready)), (sql, error, detail, packets)
+        if message is not None:
+            assert detail == message, (sql, detail)
+        if rows is not None:
+            assert (got_rows, got_oids) == (rows, oids), (sql, got_rows, got_oids)
+
+    name = 'fn_parameters_extended' if extended else 'fn_parameters_simple'
+    name_pair = name + '_case'
+    reads = f'SELECT {name}(3) AS i, {name}(3::bigint) AS b'
+    int_function = f'FUNCTION {name}(value integer) RETURNS integer LANGUAGE sql'
+    bigint_function = f'FUNCTION {name}(value bigint) RETURNS bigint LANGUAGE sql'
+    create = 'CREATE FUNCTION'
+    check('CREATE ' + int_function + ' AS $$ SELECT value + 1 $$', create)
+    check('CREATE OR REPLACE ' + int_function + ' AS $$ SELECT value + 2 $$', create)
+    check('CREATE OR REPLACE ' + bigint_function + ' AS $$ SELECT 9900000000::bigint $$', create)
+    check(reads, 'SELECT 1', rows=[['5', '9900000000']], oids=[23, 20])
+
+    # Unnamed arguments are positional. Quoted names can differ by case.
+    check(f'CREATE FUNCTION {name_pair}(integer,integer) RETURNS INT LANGUAGE sql '
+          'AS $$ SELECT $1 * 10 + $2 $$', create)
+    check(f'CREATE OR REPLACE FUNCTION {name_pair}("Item" integer,item integer) '
+          'RETURNS INT LANGUAGE sql AS $$ SELECT $1 * 10 + $2 $$', create)
+    check(f'SELECT {name_pair}(3,7) AS value', 'SELECT 1', rows=[['37']], oids=[23])
+
+    check(f'CREATE FUNCTION {name}(Item text,item text) RETURNS integer LANGUAGE sql '
+          'AS $$ SELECT 9 $$', None, '42P13', 'parameter name "item" used more than once')
+    check(f"SELECT {name}('x'::text,'y'::text)", None, '42883')
+    for language, body in [('sql', 'SELECT 8'), ('plpgsql', 'BEGIN RETURN 8; END')]:
+        check(f'CREATE OR REPLACE FUNCTION {name_pair}("Item" integer,"Item" integer) '
+              f'RETURNS integer LANGUAGE {language} AS $$ {body} $$', None, '42P13',
+              'parameter name "Item" used more than once')
+    check(f'CREATE OR REPLACE FUNCTION {name}(other bigint) RETURNS bigint LANGUAGE sql '
+          'AS $$ SELECT 4::bigint $$', None, '42P13', 'cannot change name of input parameter "value"')
+    check(f'CREATE OR REPLACE FUNCTION {name}(value bigint) RETURNS integer LANGUAGE sql '
+          'AS $$ SELECT 4 $$', None, '42P13', 'cannot change return type of existing function')
+
+    check('BEGIN', 'BEGIN', ready=b'T')
+    check('SAVEPOINT before_replacement', 'SAVEPOINT', ready=b'T')
+    check('CREATE OR REPLACE ' + bigint_function + ' AS $$ SELECT 6::bigint $$', create, ready=b'T')
+    check(reads, 'SELECT 1', rows=[['5', '6']], oids=[23, 20], ready=b'T')
+    check(f'CREATE FUNCTION {name}(value bigint,"value" bigint) RETURNS bigint '
+          'LANGUAGE sql AS $$ SELECT 4::bigint $$', None, '42P13',
+          'parameter name "value" used more than once', ready=b'E')
+    check('ROLLBACK TO SAVEPOINT before_replacement', 'ROLLBACK', ready=b'T')
+    check(reads, 'SELECT 1', rows=[['5', '9900000000']], oids=[23, 20], ready=b'T')
+    check('COMMIT', 'COMMIT')
+    if restart is not None:
+        check('BEGIN', 'BEGIN', ready=b'T')
+        check('CREATE OR REPLACE ' + int_function + ' AS $$ SELECT 9 $$', create, ready=b'T')
+        check(reads, 'SELECT 1', rows=[['9', '9900000000']], oids=[23, 20], ready=b'T')
+        sock = restart()
+        check(reads, 'SELECT 1', rows=[['5', '9900000000']], oids=[23, 20])
+        check(f'SELECT {name_pair}(3,7) AS value', 'SELECT 1', rows=[['37']], oids=[23])
+
+    check(f'DROP FUNCTION {name}(bigint)', 'DROP FUNCTION')
+    check(f'SELECT {name}(3::bigint)', None, '42883')
+    check(f'SELECT {name}(3) AS value', 'SELECT 1', rows=[['5']], oids=[23])
+    check(f'DROP FUNCTION {name}(integer)', 'DROP FUNCTION')
+    check(f'DROP FUNCTION {name_pair}(integer,integer)', 'DROP FUNCTION')
+    print('[FUNCTION OVERLOAD PARAMETERS]', 'extended' if extended else 'simple', 'passed')
 
 
 def main():
@@ -12,8 +96,25 @@ def main():
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
     client = runner.load_protocol_client()
+    reference = sys.argv[1:] == ['--reference18']
+    assert not sys.argv[1:] or reference
+    if reference:
+        host, port, user, database, password = runner._reference_connection_settings()
+        with socket.create_connection((host, port), timeout=runner.wire_timeout()) as sock:
+            client.startup_reference(sock, user, database, password)
+            runner.verify_reference_version(client, sock)
+            for extended in (False, True):
+                overload_parameters(runner, client, sock, extended)
+        return
     server = runner.start_ours(client)
     try:
+        def restart():
+            runner.restart_ours_after_crash(server, client)
+            return server['sock']
+
+        for extended in (False, True):
+            overload_parameters(runner, client, server['sock'], extended, restart)
+
         setup = [
             ("CREATE FUNCTION fn_twice(x INT) RETURNS INT LANGUAGE plpgsql "
              "AS $$ BEGIN RETURN x * 2; END $$"),
@@ -70,12 +171,6 @@ def main():
             "CREATE OR REPLACE FUNCTION fn_replace(x INTEGER) RETURNS INTEGER "
             "STRICT LANGUAGE sql AS $$ SELECT x + 2 $$")
         assert state is None, (state, message)
-        rows, state, message, headers = runner.ours_query(
-            client, server["sock"],
-            "CREATE OR REPLACE FUNCTION fn_replace(x BIGINT) RETURNS INTEGER "
-            "LANGUAGE sql AS $$ SELECT 99 $$")
-        assert state is not None, (rows, headers)
-
         rows, state, message, headers = runner.ours_query(
             client, server["sock"],
             "CREATE FUNCTION bad_result() RETURNS INT LANGUAGE sql "

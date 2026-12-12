@@ -2,13 +2,33 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="routine-parameter-names-20261212"></a>
+
+## 2026-12-12 · 创建或替换函数时拒绝重复参数名
+
+旧版接受 `CREATE FUNCTION f(Item text,item text)`，PostgreSQL 18.6 返回 `42P13`。同名函数可以使用不同的输入类型，旧测试把新增重载当成错误。本轮用两个可调用定义验证这件事，`integer` 和 `bigint` 返回不同的值和列类型。另检查双引号保留大小写、未命名参数、替换参数名或返回类型时报错、删除指定定义，以及失败的定义没有留下可调用的函数。
+
+本库和 PostgreSQL 18.6 的普通和扩展协议均通过参数声明用例。本库在两种协议中还验证了回滚到保存点，以及强制终止有未提交替换的服务后，两份已提交的定义仍可调用。函数文件测试共通过 790 个检查。另验证了读取指定定义时，损坏的定义文件、签名不符、失效链接、上级目录被普通文件占用都会触发 `58030`。
+
+从直接写入的旧 `PARAMS2` 文件可读出函数，创建同名定义后仍可替换原定义。重启后两种类型的函数都可调用。这个旧文件用例中，随后尝试删除已转换的函数会遇到系统目录错误 `58030`，在 `b70a026e` 和本次均复现。该探针只预置了旧函数文件，未预置系统目录记录。
+
+本库受测可执行文件的 SHA-256 为 `d6607b1948304c958c875f1b9ec5d9cd86a23082d22ff4ce86cdbd612bd0750c`。
+
+用下列命令运行本库的完整结果测试。追加 `--reference18` 可在 PostgreSQL 18.6 上运行同一组普通和扩展协议的参数声明用例，连接读取 `PGREF_HOST`、`PGREF_PORT`、`PGREF_USER`、`PGREF_DATABASE` 和 `PGREF_PASSWORD`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/function_result_protocol_e2e_test.py
+```
+
+[协议用例](../tests/function_result_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#routine-replace-cost-20261212)
+
 <a id="scalar-subquery-descriptor-20261212"></a>
 
 ## 2026-12-12 · 子查询的结果类型和实际数据一致
 
 同一组普通和扩展协议用例在本库与 PostgreSQL 18.6 均通过。受行级规则限制的客户端只能读到获准的数量。已核对整数列的类型编号、来源和四字节二进制值，隐藏或缺失记录仍返回 SQL 空值。还核对了有参查询、`varchar(8)` 的类型修饰、`EXISTS` 的布尔结果以及 `nextval` 的 `bigint` 结果。序列只在执行时为三条匹配记录取值。
 
-`8e54978e` 在带表来源的标量子查询中把 `nextval` 结果标成 `text`，此前的整数用例也能复现同类问题。本次从绑定结果取列描述。12 条会话上下文检查和合并的扩展协议专项均通过。另运行 10 组周边协议测试，其中 8 组通过。已有的整表与列授权叠加错误及函数重载用例的断言失败，在上一版和本次出现在同一测试步骤。受测程序的 SHA-256 为 `8dde4c3fdc9cc49fa701a75e8c9d3d909776dd07e8635c071615e7680f42dea3`。
+`8e54978e` 在带表来源的标量子查询中把 `nextval` 结果标成 `text`，此前的整数用例也能复现同类问题。本次从绑定结果取列描述。12 条会话上下文检查和合并的扩展协议专项均通过。另运行 10 组周边协议测试，其中 8 组通过。已有的整表与列授权叠加错误及函数重载用例的断言失败，在上一版和本次出现在同一测试步骤。受测程序的 SHA-256 为 `8dde4c3fdc9cc49fa701a75e8c9d3d909776dd07e8635c071615e7680f42dea3`。后续用 PostgreSQL 18.6 核对并纠正了该函数用例。[后续验证](#routine-parameter-names-20261212)
 
 [协议用例](../tests/correlated_primary_read_protocol_e2e_test.py) · [运行方法](#correlated-select-lookup-20261212) · [耗时对照](performance-report-2026-10-30.md#scalar-subquery-descriptor-cost-20261212)
 

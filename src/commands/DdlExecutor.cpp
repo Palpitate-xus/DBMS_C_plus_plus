@@ -15981,6 +15981,7 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         return base + (definition.isArray ? "[]" : "");
     };
 
+    std::set<std::string> parameterNames;
     for (const auto& parameter : stmt->params) {
         if (!validateFunctionType(parameter.second, false)) {
             std::cout << "ERROR: function parameter type "
@@ -15988,6 +15989,8 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
                       << " is not supported (SQLSTATE 42704)" << std::endl;
             return true;
         }
+        if (!parameter.first.empty() && !parameterNames.insert(parameter.first).second)
+            throw DbError("42P13", "parameter name \"" + parameter.first + "\" used more than once");
     }
 
     bool replacedExisting = false;
@@ -16044,7 +16047,8 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
                 throw DbError("42P13","cannot change return type of existing function");
             for(size_t i=0;i<existing.paramNames.size();++i)
                 if(!existing.paramNames[i].empty() && existing.paramNames[i]!=names[i])
-                    throw DbError("42P13","cannot change name of input parameter");
+                    throw DbError("42P13", "cannot change name of input parameter \"" +
+                        existing.paramNames[i] + "\"");
         }
         if(g_engine.procedureExists(s.currentDB,stmt->funcName,functionSchema)) {
             std::vector<uint32_t> inputs;

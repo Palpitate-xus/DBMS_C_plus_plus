@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 同名函数怎样找到要替换的定义
+
+PostgreSQL 用函数名、输入类型和所在模式查系统目录缓存。DuckDB 的 SQL 宏要求在同一条定义中列出重载，SQLite 通过应用的 C 调用按名字和参数个数注册函数。本库用已有的类型签名直接读取指定函数文件，继续支持从旧格式加载函数。创建或替换时拒绝重复的参数名。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L365-L374) · [DuckDB 重载定义](https://duckdb.org/docs/sql/statements/create_macro#overloading) · [SQLite 函数注册](https://sqlite.org/c3ref/create_function.html) · [本库实测](test-report.md#routine-parameter-names-20261212)
+
 ## 2026-12-12 · 子查询的列类型怎样交给客户端
 
 PostgreSQL 的列描述包含类型编号、类型修饰和数据格式。DuckDB 的 C 接口可以从结果获取列的逻辑类型。SQLite 的声明类型接口在结果列来自表达式或子查询时没有列声明可返回。本库给受测的普通读查询发送绑定时确定的类型，常见整数、布尔值和带长度的字符类型均与 PostgreSQL 18.6 对照。[PostgreSQL 消息格式](https://www.postgresql.org/docs/18/protocol-message-formats.html) · [DuckDB C 接口](https://duckdb.org/docs/api/c/types) · [SQLite 声明类型接口](https://www.sqlite.org/c3ref/column_decltype.html) · [本库实测](test-report.md#scalar-subquery-descriptor-20261212)

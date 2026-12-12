@@ -270,10 +270,21 @@ std::vector<StoredRoutine> RoutineStore::candidates(const std::string& schema,
 
 std::optional<StoredRoutine> RoutineStore::find(const std::string& schema,
     const std::string& name, const std::vector<uint32_t>& inputs) const {
-    // Validate the requested vector too, before any filesystem lookup.
-    (void)signature(inputs);
-    for (auto& candidate : candidates(schema, name))
-        if (candidate.inputTypeOids == inputs) return std::move(candidate);
+    const auto target = path(schema, name, inputs);
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(target, error);
+    if (error && error != std::errc::no_such_file_or_directory)
+        io("cannot inspect " + target.string());
+    // A dangling link still occupies the V3 path and must not expose the
+    // historical fallback. read() checks that a present record is readable.
+    if (status.type() != std::filesystem::file_type::not_found) {
+        auto value = decode(read(target));
+        if (value.schema != schema || value.name != name || value.inputTypeOids != inputs)
+            corrupt("stored identity and path disagree");
+        return value;
+    }
+    if (auto old = legacy(schema, name); old && old->inputTypeOids == inputs)
+        return old;
     return std::nullopt;
 }
 

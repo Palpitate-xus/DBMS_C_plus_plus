@@ -8016,9 +8016,10 @@ StorageEngine::UDFInfo StorageEngine::getUDF(const std::string& dbname,
 
 StorageEngine::UDFInfo StorageEngine::getUDFBySignature(const std::string& dbname,
     const std::string& funcname,const std::vector<uint32_t>& inputs,const std::string& schema) const {
-    for(auto& value:getUDFOverloads(dbname,funcname,schema))
-        if(value.paramTypeOids==inputs)return std::move(value);
-    return {};
+    if (!databaseExists(dbname) || !validMetadataObjectName(funcname) ||
+        !validMetadataObjectName(schema)) return {};
+    const auto match = udfStore(*this, dbname).find(schema, funcname, inputs);
+    return match ? loadedUdf(*match) : UDFInfo{};
 }
 
 bool StorageEngine::udfExists(const std::string& dbname,const std::string& funcname,

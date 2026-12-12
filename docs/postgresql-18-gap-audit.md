@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 创建或替换函数时检查重复的参数名
+
+普通 SQL 和 PL/pgSQL 函数已核对参数名冲突、同名不同类型的定义、替换失败后的保存点和异常重启。替换时按输入类型直接定位函数文件。函数体的定义时校验、默认参数和通用调用仍有缺口，`FUNC-05` 保持部分实现。[测试](test-report.md#routine-parameter-names-20261212) · [性能](performance-report-2026-10-30.md#routine-replace-cost-20261212)
+
 ## 2026-12-12 · 扩展协议保留标量子查询结果的类型
 
 受测的普通读查询从绑定结果生成列描述，核对了表列来源、整数二进制值、类型修饰和行级权限。上个版本记录的整数结果误标为 `text` 已修复。`PROTO-03` 和 `PROTO-04` 保持部分实现。[协议对照](test-report.md#scalar-subquery-descriptor-20261212)
