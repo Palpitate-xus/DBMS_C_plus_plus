@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并如何扫描继承表
+
+PostgreSQL 18.6 的 `MERGE` 默认包含继承子表。受测计划的 `Append` 按顺序从父表和子表取行，父表已产生足够结果时，后续子表没有交付记录。DuckDB 2.0.1 的单表合并和 SQLite 3.51.1 的 `UPDATE FROM` 对照均只更新指定表。两者都拒绝受测的 `CREATE TABLE ... INHERITS` 语法。[PostgreSQL 合并语法](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL 扫描实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAppend.c#L278-L350) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite 更新](https://www.sqlite.org/lang_update.html#update_from)
+
+本库在函数接收单条结果时也能按顺序读取父表和子表。各表的扫描使用同一语句快照。决定修改某一行后，仍按这条记录实际所在的表加锁和写入。分区表和需要逐表按索引查找的合并还有差距。[测试](test-report.md#merge-inherited-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-inherited-demand-cost-20261212)
+
 ## 2026-12-12 · 合并何时结束目标表扫描
 
 PostgreSQL 18.6 的写入执行器逐条向子计划取候选，在取得合并结果后交付给调用方。受测的一般范围条件在顺序扫描中读到足够的记录就停止。DuckDB 2.0.1 的普通合并对照返回三个修改结果。SQLite 3.51.1 的普通更新对照在取第一条结果前完成了三次赋值。[PostgreSQL 写入执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L3976-L4006) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite 返回顺序](https://www.sqlite.org/lang_returning.html#processing_order)

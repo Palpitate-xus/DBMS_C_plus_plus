@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 函数中的合并可提早停止读取继承表
+
+无 `WHEN NOT MATCHED BY SOURCE` 分支时，函数可在普通父表和子表上按需读取合并目标。通过多重继承、父子表同值记录、子表生成列、并发加锁及恢复对照。分区目标、按索引逐表查找和按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-inherited-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-inherited-demand-cost-20261212)
+
 ## 2026-12-12 · 函数中的合并可提早停止目标表扫描
 
-普通持久目标表可在无 `WHEN NOT MATCHED BY SOURCE` 分支时按需扫描，包括索引查找退回扫描和一般连接条件。读完目标后，后续来源复用同一个快照。通过跳过行、重复目标、并发改键和恢复对照。密集索引范围逐条读取、继承或分区目标的按需扫描以及按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-heap-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-heap-demand-cost-20261212)
+普通持久目标表可在无 `WHEN NOT MATCHED BY SOURCE` 分支时按需扫描，包括索引查找退回扫描和一般连接条件。读完目标后，后续来源复用同一个快照。通过跳过行、重复目标、并发改键和恢复对照。密集索引范围逐条读取、分区目标的按需扫描以及按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-heap-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-heap-demand-cost-20261212)
 
 ## 2026-12-12 · 函数中的合并可按普通整数列索引查找一组目标
 

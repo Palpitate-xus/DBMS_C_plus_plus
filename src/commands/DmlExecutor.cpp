@@ -6949,10 +6949,12 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         bool started = false;
         MergeTableScan(const std::string& database, const std::string& table)
             : database(database), table(table) {}
-        void open(const TableSchema& schema) {
-            if (!g_engine.lockDataRelation(database, table))
-                throw DbError("55P03", "could not lock MERGE relation");
-            locked = true;
+        void open(const TableSchema& schema, bool lockRelation = true) {
+            if (lockRelation) {
+                if (!g_engine.lockDataRelation(database, table))
+                    throw DbError("55P03", "could not lock MERGE relation");
+                locked = true;
+            }
             const auto current = g_engine.getTableSchema(database, table);
             if (current.physicalRelationId != schema.physicalRelationId || current.len() != schema.len() ||
                 current.formatVersion != schema.formatVersion)
@@ -6968,14 +6970,14 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             return true;
         }
         void close() {
-            if (!locked) return;
+            if (!cursor && !locked) return;
             cursor.reset();
             std::exception_ptr statsFailure;
             if (started) {
                 try { recordTableScan(database, table, rowsRead, false, false); }
                 catch (...) { statsFailure = std::current_exception(); }
             }
-            g_engine.getLockManager().unlock(table);
+            if (locked) g_engine.getLockManager().unlock(table);
             locked = false;
             if (statsFailure) std::rethrow_exception(statsFailure);
         }
@@ -7087,39 +7089,61 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     };
     std::vector<TargetAccess> access(1 + childTargets.size());
     std::vector<HeapScanRow> targetPayloads;
-    std::optional<MergeTableScan> targetSnapshot;
+    std::vector<std::unique_ptr<MergeTableScan>> targetScans;
+    size_t targetScanRelation = 0;
     StorageEngine::MergeIndexProbe probeTargetKey;
-    std::optional<StoredIntegerField> snapshotKeyField;
-    size_t snapshotKeyColumn = 0;
+    struct SnapshotKey {
+        size_t column;
+        StoredIntegerField field;
+    };
+    std::vector<std::optional<SnapshotKey>> snapshotKeys;
     const bool haveSources = streamSource ? firstStreamedSource : !sourceRows.empty();
-    if (limitedReturning && haveSources && childTargets.empty() && bySourceClauses.empty()) {
-        targetSnapshot.emplace(s.currentDB, targetTable);
-        targetSnapshot->open(targetSchema);
+    const bool streamTargets = limitedReturning && haveSources && bySourceClauses.empty();
+    if (streamTargets) {
+        // Open every heap on the command view before any target action.
+        // The inheritance locks already protect the parent and descendants.
+        targetScans.reserve(access.size());
+        for (size_t relation = 0; relation < access.size(); ++relation) {
+            const auto& table = relationSchema(relation);
+            auto scan = std::make_unique<MergeTableScan>(s.currentDB, table.tablename);
+            scan->open(table, childTargets.empty());
+            targetScans.push_back(std::move(scan));
+        }
     }
-    if (targetSnapshot && integerJoin) {
-        const auto column = std::find_if(targetSchema.cols.begin(), targetSchema.cols.end(), [&](const auto& field) {
-            return field.dataName == integerJoin->target.name;
-        });
-        snapshotKeyColumn = column - targetSchema.cols.begin();
-        const auto type = ExprHelper::canonicalResultTypeName(column->dataType);
-        snapshotKeyField = storedSignedIntegerField(targetSchema, snapshotKeyColumn, type);
+    if (streamTargets && integerJoin) {
+        snapshotKeys.resize(targetScans.size());
+        for (size_t relation = 0; relation < targetScans.size(); ++relation) {
+            const auto& table = relationSchema(relation);
+            const auto column = std::find_if(table.cols.begin(), table.cols.end(), [&](const auto& field) {
+                return field.dataName == integerJoin->target.name;
+            });
+            if (column == table.cols.end()) continue;
+            const size_t ordinal = column - table.cols.begin();
+            const auto type = ExprHelper::canonicalResultTypeName(column->dataType);
+            if (const auto field = storedSignedIntegerField(table, ordinal, type))
+                snapshotKeys[relation] = SnapshotKey{ordinal, *field};
+        }
+    }
+    if (targetScans.size() == 1 && !snapshotKeys.empty() && snapshotKeys.front()) {
+        const size_t ordinal = snapshotKeys.front()->column;
+        const auto& column = targetSchema.cols[ordinal];
         // An UNKNOWN equality can still evaluate the remaining ON predicate
         // on a target with a NULL key. Such a join must retain those targets.
-        if (snapshotKeyField && (!column->isNull || !integerJoin->trailingPredicate)) {
-            if (primary_key_index::singleKeyColumn(targetSchema) == snapshotKeyColumn) {
-                probeTargetKey = g_engine.beginMergePrimaryKeyProbe(s.currentDB, targetSchema, snapshotKeyColumn);
+        if (!column.isNull || !integerJoin->trailingPredicate) {
+            if (primary_key_index::singleKeyColumn(targetSchema) == ordinal) {
+                probeTargetKey = g_engine.beginMergePrimaryKeyProbe(s.currentDB, targetSchema, ordinal);
             } else {
                 const size_t kb = s.workMem.effective(g_config.workMemKb);
                 const size_t bytes = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
-                probeTargetKey = g_engine.beginMergeSecondaryKeyProbe(s.currentDB, targetSchema, snapshotKeyColumn, bytes);
+                probeTargetKey = g_engine.beginMergeSecondaryKeyProbe(s.currentDB, targetSchema, ordinal, bytes);
             }
         }
     }
     // Bulk sources can use all keys to limit the initial target scan.
-    const auto probe = !targetSnapshot && !streamSource && integerJoin && bySourceClauses.empty()
+    const auto probe = !streamTargets && !streamSource && integerJoin && bySourceClauses.empty()
         ? prepareMergeTargetKeys(s, targetSchema, *integerJoin, sourceRows) : std::nullopt;
     for (size_t relation = 0; relation < access.size(); ++relation) {
-        if (targetSnapshot || ((limitedReturning || streamSource) && !haveSources && bySourceClauses.empty())) break;
+        if (streamTargets || (limitedReturning && !haveSources && bySourceClauses.empty())) break;
         const auto& table = relationSchema(relation);
         // The partition root has no physical rows of its own. INSERT later
         // still passes through the original target's partition routing.
@@ -7147,11 +7171,11 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     }
     const auto targetRelation = [&](size_t index) { return childTargets.empty() ? size_t{0} : targetRelations[index]; };
 
-    const auto tupleCandidates = !targetSnapshot && integerJoin && integerJoin->trailingPredicate &&
+    const auto tupleCandidates = !streamTargets && integerJoin && integerJoin->trailingPredicate &&
             !targetRows.empty() && (streamSource || sourceRows.size() > 1)
         ? mergeIntegerTupleCandidates(s, stmt.joinCondition.get(), targetSchema, targetQualifier, sources, targetRows)
         : std::nullopt;
-    auto candidateIndex = snapshotKeyField ? std::optional<MergeIntegerCandidates>(std::in_place) :
+    auto candidateIndex = !snapshotKeys.empty() ? std::optional<MergeIntegerCandidates>(std::in_place) :
         !tupleCandidates && integerJoin && !targetRows.empty()
             ? mergeIntegerCandidates(*integerJoin, targetRows) : std::nullopt;
     const std::vector<size_t> noCandidates;
@@ -7170,11 +7194,12 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     size_t targetMissLimit = 0;
     size_t secondaryGroups = 0;
     size_t secondaryGroupLimit = 0;
-    const auto retainTarget = [&](HeapScanRow row) {
+    const auto retainTarget = [&](HeapScanRow row, size_t relation) {
         const size_t index = targetRows.size();
         targetRows.emplace_back();
         targetPayloads.push_back(std::move(row));
         targetRids.push_back(targetPayloads.back().rid);
+        if (!childTargets.empty()) targetRelations.push_back(relation);
         targetMatched.push_back(false);
         return index;
     };
@@ -7188,30 +7213,37 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         // Index probes and the heap scan share the same snapshot. Rebuild
         // the candidate lists in physical order, keeping existing row slots.
         if (candidateIndex) candidateIndex.emplace();
-        HeapScanRow row;
-        while (targetSnapshot->next(row)) {
-            const bool isNull = snapshotKeyField && row.nulls[snapshotKeyColumn];
-            const auto key = snapshotKeyField && !isNull ? snapshotKeyField->read(row.data) : std::nullopt;
-            const auto found = previouslyRead.find(row.rid);
-            const size_t index = found == previouslyRead.end() ? retainTarget(std::move(row)) : found->second;
-            targetHeapOrder.push_back(index);
-            if (candidateIndex) {
-                if (key) candidateIndex->targets[*key].push_back(index);
-                else if (!isNull) candidateIndex.reset();
-                else if (trailingTargetPredicate) candidateIndex->nullTargets.push_back(index);
+        for (; targetScanRelation < targetScans.size(); ++targetScanRelation) {
+            auto& scan = *targetScans[targetScanRelation];
+            const auto* slot = !snapshotKeys.empty() && snapshotKeys[targetScanRelation]
+                ? &*snapshotKeys[targetScanRelation] : nullptr;
+            HeapScanRow row;
+            while (scan.next(row)) {
+                const bool isNull = slot && row.nulls[slot->column];
+                const auto key = slot && !isNull ? slot->field.read(row.data) : std::nullopt;
+                // Only the single-table path probes indexes before scanning.
+                const auto cached = targetScanRelation == 0 ? previouslyRead.find(row.rid) : previouslyRead.end();
+                const size_t index = cached == previouslyRead.end()
+                    ? retainTarget(std::move(row), targetScanRelation) : cached->second;
+                targetHeapOrder.push_back(index);
+                if (candidateIndex) {
+                    if (key) candidateIndex->targets[*key].push_back(index);
+                    else if (!isNull) candidateIndex.reset();
+                    else if (trailingTargetPredicate) candidateIndex->nullTargets.push_back(index);
+                }
+                if (knownSourceKey) {
+                    if (isNull && !trailingTargetPredicate) continue;
+                    if (key && sourceKey && *key != *sourceKey) continue;
+                }
+                if (!match(index)) return false;
             }
-            if (knownSourceKey) {
-                if (isNull && !trailingTargetPredicate) continue;
-                if (key && sourceKey && *key != *sourceKey) continue;
-            }
-            if (!match(index)) return false;
         }
         return true;
     };
     const auto visitMatches = [&](size_t sourceIndex, const auto& consume) {
         checkForQueryInterrupt();
         std::optional<int64_t> key;
-        const bool knownSnapshotKey = snapshotKeyField && readMergeInteger(sourceAt(sourceIndex), integerJoin->source, key);
+        const bool knownSnapshotKey = !snapshotKeys.empty() && readMergeInteger(sourceAt(sourceIndex), integerJoin->source, key);
         if (knownSnapshotKey && !key && !trailingTargetPredicate) return true;
         if (probeTargetKey) {
             if (!knownSnapshotKey || !key) {
@@ -7219,7 +7251,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             } else if (key != lastAbsentTargetKey && !candidateIndex->targets.count(*key)) {
                 auto result = probeTargetKey(*key);
                 if (auto* row = std::get_if<HeapScanRow>(&result)) {
-                    candidateIndex->targets[*key].push_back(retainTarget(std::move(*row)));
+                    candidateIndex->targets[*key].push_back(retainTarget(std::move(*row), 0));
                 } else if (auto* rows = std::get_if<std::vector<HeapScanRow>>(&result)) {
                     if (rows->empty()) {
                         // After several misses, compare the cost of probes
@@ -7238,7 +7270,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                         } else {
                             auto& bucket = candidateIndex->targets[*key];
                             bucket.reserve(rows->size());
-                            for (auto& row : *rows) bucket.push_back(retainTarget(std::move(row)));
+                            for (auto& row : *rows) bucket.push_back(retainTarget(std::move(row), 0));
                         }
                     }
                 } else {
@@ -7251,7 +7283,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (!targetPayloads.empty()) {
                 auto& payload = targetPayloads[targetIndex];
                 if (payload.rid) {
-                    target = mergeTargetValues(payload, targetSchema, s.currentDB);
+                    target = mergeTargetValues(payload, relationSchema(targetRelation(targetIndex)), s.currentDB);
                     payload = {};
                 }
             }
@@ -7270,7 +7302,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             }
             return !evaluationFailed;
         };
-        if (targetSnapshot && !probeTargetKey && !targetSnapshot->exhausted)
+        if (!probeTargetKey && targetScanRelation < targetScans.size())
             return visitTargetSnapshot(knownSnapshotKey, key, match);
         const std::vector<size_t>* candidates = nullptr;
         if (tupleCandidates) {
@@ -7283,7 +7315,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 candidates = &noCandidates;
             }
         } else if (candidateIndex && (knownSnapshotKey ||
-                   (!targetSnapshot && readMergeInteger(sourceAt(sourceIndex), integerJoin->source, key)))) {
+                   (!streamTargets && readMergeInteger(sourceAt(sourceIndex), integerJoin->source, key)))) {
             if (key) {
                 const auto bucket = candidateIndex->targets.find(*key);
                 candidates = bucket == candidateIndex->targets.end() ? &noCandidates : &bucket->second;
@@ -7294,8 +7326,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                     candidatesWithNulls.clear();
                     std::merge(candidates->begin(), candidates->end(), nulls.begin(), nulls.end(),
                                std::back_inserter(candidatesWithNulls), [&](size_t a, size_t b) {
-                        return targetSnapshot ? static_cast<uint64_t>(targetRids[a]) <
-                                                static_cast<uint64_t>(targetRids[b]) : a < b;
+                        return targetScans.size() == 1 ? static_cast<uint64_t>(targetRids[a]) <
+                                                         static_cast<uint64_t>(targetRids[b]) : a < b;
                     });
                     candidates = &candidatesWithNulls;
                 }
@@ -7894,7 +7926,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (!collectReturning()) return true;
             if (orderedTargets && !output) g_lastDmlResult = std::move(orderedReturning);
         }
-        if (targetSnapshot) targetSnapshot->close();
+        for (auto& scan : targetScans) scan->close();
         for (auto& scan : tableSources) scan->close();
         if (sourceCursor) sourceCursor->close();
         if (streamSource) sources.front().readQuery = {};

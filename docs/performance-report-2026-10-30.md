@@ -4,6 +4,49 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-inherited-demand-cost-20261212"></a>
+
+## 2026-12-12 · 合并提前结束继承表扫描的耗时
+
+对照 `79b10185` 与本次版本，两版均使用 GCC 13.3、C++17 和 `-O0`。父表和第一个子表各有两行，最后一个子表有 4,096 行，每行含 128 和 512 字节的文本。以下 SQL 使用参数设置命中位置。
+
+```sql
+CREATE TABLE demand_parent(id int, qty int, payload text, padding text);
+CREATE TABLE demand_a(extra text) INHERITS(demand_parent);
+CREATE TABLE demand_z(extra text) INHERITS(demand_parent);
+INSERT INTO demand_parent(id,qty,payload,padding)
+  SELECT i,0,repeat('p',128),repeat('x',512) FROM generate_series(1,2) g(i);
+INSERT INTO demand_a(id,qty,payload,padding)
+  SELECT i,0,repeat('p',128),repeat('x',512) FROM generate_series(3,4) g(i);
+INSERT INTO demand_z(id,qty,payload,padding)
+  SELECT i,0,repeat('p',128),repeat('x',512) FROM generate_series(5,4100) g(i);
+CREATE FUNCTION demand_merge(cutoff int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE v int;
+BEGIN
+  MERGE INTO demand_parent t USING (VALUES (cutoff)) s(min_id)
+  ON t.id>=s.min_id WHEN MATCHED THEN UPDATE SET qty=t.qty+1
+  RETURNING t.id INTO v;
+  RETURN v;
+END $$;
+SELECT demand_merge(1);
+SELECT demand_merge(3);
+SELECT demand_merge(4099);
+```
+
+计时时将三个参数分别写成函数体内的常量，每个场景使用一个无参函数。普通协议固定在逻辑 CPU 43，扩展协议固定在 CPU 41。每组预热三次，两版交替各测 15 次，计时从发送请求到收到就绪消息。每次验证错误码 `P0003`。每组确认目标仍有 4,100 行，且所有 `qty` 仍为零。
+
+| 两条结果的位置 | 新版交付的目标行数 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 父表 | 2 | 625.193（514.118–754.187） | 108.425（90.108–146.428） | 663.296（519.806–794.146） | 129.236（99.574–164.779） |
+| 第一个子表 | 4 | 568.816（493.907–797.211） | 108.144（84.525–215.699） | 616.623（538.399–778.337） | 122.038（96.673–162.496） |
+| 最后一个子表的末尾 | 4,100 | 1,051.309（823.095–1,344.664） | 759.643（636.816–1,066.896） | 1,090.212（874.167–1,377.278） | 819.376（680.295–1,002.817） |
+
+表中耗时为中位数和实测范围。读取量来自 `pg_stat_tables.seq_tup_read`，计算扫描交付的行数。旧版在三个场景均预先读取全部 4,100 行，该路径未单独计入此统计。两条结果位于末尾时，两版仍读完全部目标，实测耗时范围重叠。
+
+PostgreSQL 18.6 执行 `ANALYZE` 后，在逻辑 CPU 42 使用普通协议对照。三个场景的中位数分别为 0.231、0.219 和 0.801 毫秒，执行计划都通过 `Append` 读取继承表。其统计记录的扫描行数与本次版本相同。
+
+[正确性和恢复测试](test-report.md#merge-inherited-demand-20261212)
+
 <a id="merge-heap-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 合并提前结束目标表扫描的耗时

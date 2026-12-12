@@ -1001,6 +1001,105 @@ def verify_merge_heap_demand(wire, reference, peer):
     return query, committed
 
 
+def verify_merge_inherited_demand(wire, reference, peer):
+    from merge_protocol_e2e_test import wait_for_merge_row_lock
+
+    q = wire.command
+    if reference:
+        q("SET client_min_messages=warning", "SET")
+    q("CREATE TABLE inherited_demand(id int PRIMARY KEY, qty int, "
+      "score int GENERATED ALWAYS AS (qty*2) VIRTUAL)", "CREATE TABLE")
+    q("CREATE TABLE inherited_demand_a(label text, score int GENERATED ALWAYS AS (qty*3) VIRTUAL) "
+      "INHERITS(inherited_demand)", "CREATE TABLE")
+    q("CREATE TABLE inherited_demand_b(zone int) INHERITS(inherited_demand)", "CREATE TABLE")
+    q("CREATE TABLE inherited_demand_leaf(tag text, score int GENERATED ALWAYS AS (qty*4) VIRTUAL) "
+      "INHERITS(inherited_demand_a,inherited_demand_b)", "CREATE TABLE")
+    if reference:
+        q("RESET client_min_messages", "RESET")
+    q("INSERT INTO inherited_demand(id,qty) VALUES (1,10),(2,20),(3,30)", "INSERT 0 3")
+    q("INSERT INTO inherited_demand_a(id,qty,label) VALUES (1,101,'a1'),(10,110,'a10'),(11,111,'a11')", "INSERT 0 3")
+    q("INSERT INTO inherited_demand_b(id,qty,zone) VALUES (20,200,2)", "INSERT 0 1")
+    q("INSERT INTO inherited_demand_leaf(id,qty,label,zone,tag) VALUES (30,300,'leaf',3,'single')", "INSERT 0 1")
+    query = "SELECT id,qty FROM inherited_demand ORDER BY id,qty"
+    committed = [("1", "10"), ("1", "101"), ("2", "20"), ("3", "30"), ("10", "110"),
+                 ("11", "111"), ("20", "200"), ("30", "300")]
+
+    def function(name, source, condition, branches, returning="t.id", result="int"):
+        q(f"""CREATE FUNCTION demand_inherited_{name}() RETURNS {result} LANGUAGE plpgsql AS $$
+            DECLARE v {result}; BEGIN
+              MERGE INTO inherited_demand t USING ({source}) s(k) ON {condition}
+              {branches} RETURNING {returning} INTO v;
+              RETURN v;
+            END $$""", "CREATE FUNCTION")
+
+    update = "WHEN MATCHED THEN UPDATE SET qty=t.qty+1"
+    function("parent_prefix", "VALUES (1)", "t.id>=s.k", update)
+    function("child_prefix", "VALUES (10)", "t.id>=s.k", update)
+    function("mixed", "VALUES (1)", "t.id=s.k", update)
+    function("repeat", "VALUES (30),(30)", "t.id=s.k", update)
+    function("one", "VALUES (10)", "t.id=s.k", update,
+             "old.qty::text || ':' || new.qty::text || ':' || new.score::text", "text")
+    function("insert", "VALUES (150)", "t.id=s.k", "WHEN NOT MATCHED THEN INSERT(id,qty) VALUES(s.k,42)")
+    function("wait", "VALUES (10)", "t.id=s.k",
+             "WHEN MATCHED AND t.qty<100 THEN UPDATE SET qty=t.qty+4 " + update, "t.qty")
+
+    def reads():
+        rows, state, message, fields, _ = runner.decode_wire_result(
+            wire.client.simple_query(wire.sock, "SELECT * FROM pg_stat_tables"))
+        assert state is None, (state, message)
+        counts = {row[fields.index("relname")]: int(row[fields.index("seq_tup_read")]) for row in rows}
+        return tuple(counts[t] for t in ("inherited_demand", "inherited_demand_a", "inherited_demand_b",
+                                        "inherited_demand_leaf"))
+
+    def counted(before, expected):
+        actual = tuple(end - start for start, end in zip(before, reads()))
+        assert actual == expected, (actual, expected)
+
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_inherited", "SAVEPOINT", b"T")
+    for name, state, scanned in (("parent_prefix", "P0003", (2, 0, 0, 0)),
+                                 ("child_prefix", "P0003", (3, 3, 0, 0)),
+                                 ("mixed", "P0003", (3, 1, 0, 0)),
+                                 ("repeat", "21000", (3, 3, 1, 1))):
+        before = reads() if not reference else None
+        wire.query(f"SELECT demand_inherited_{name}()", tag=None, state=state, ready=b"E")
+        q("ROLLBACK TO SAVEPOINT before_inherited", "ROLLBACK", b"T")
+        if not reference:
+            counted(before, scanned)
+        wire.query(query, rows=committed, tag="SELECT 8", ready=b"T")
+    before = reads() if not reference else None
+    wire.query("SELECT demand_inherited_one()", rows=[("110:111:222",)], ready=b"T")
+    if not reference:
+        counted(before, (3, 3, 1, 1))
+    wire.query("SELECT label,score FROM ONLY inherited_demand_a WHERE id=10", rows=[("a10", "333")], ready=b"T")
+    wire.query("SELECT demand_inherited_insert()", rows=[("150",)], ready=b"T")
+    wire.query("SELECT qty FROM ONLY inherited_demand WHERE id=150", rows=[("42",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+
+    pid_rows = wire.client.simple_query(wire.sock, "SELECT pg_backend_pid()") if reference else None
+    pid = int(wire.client.data_row_values(pid_rows)[0][0]) if pid_rows else None
+    q("SET lock_timeout='8s'", "SET")
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("UPDATE ONLY inherited_demand_a SET qty=80 WHERE id=10", "UPDATE 1", b"T")
+    statement = "SELECT demand_inherited_wait()"
+    described = []
+    if wire.extended:
+        wire.sock.sendall(wire.parse(statement) + wire.bind() + wire.describe_portal() + wire.packet(b"H"))
+        described = [wire.client.read_message(wire.sock) for _ in range(3)]
+        assert [kind for kind, _ in described] == [b"1", b"2", b"T"], described
+        packet = wire.execute() + wire.packet(b"S")
+    else:
+        packet = wire.packet(b"Q", statement.encode() + b"\0")
+    wire.sock.sendall(packet)
+    wait_for_merge_row_lock(runner, wire.client, peer.sock, wire.sock, "inherited_demand_a", pid)
+    peer.command("COMMIT", "COMMIT")
+    wire.check(statement, described + wire.client.read_until_ready(wire.sock), rows=[("84",)])
+    q("RESET lock_timeout", "RESET")
+    peer.command("UPDATE ONLY inherited_demand_a SET qty=110 WHERE id=10", "UPDATE 1")
+    wire.query(query, rows=committed, tag="SELECT 8")
+    return query, committed
+
+
 def verify_merge_source_demand(wire, reference):
     q = wire.command
     q("CREATE TABLE merge_source_demand(id int PRIMARY KEY, qty bigint)", "CREATE TABLE")
@@ -1348,6 +1447,7 @@ def main():
             merge_target_query, merge_target_rows = verify_merge_target_demand(wire, reference, peer)
             merge_secondary_query, merge_secondary_rows = verify_merge_secondary_demand(wire, reference, peer)
             merge_heap_query, merge_heap_rows = verify_merge_heap_demand(wire, reference, peer)
+            merge_inherited_query, merge_inherited_rows = verify_merge_inherited_demand(wire, reference, peer)
         nested_query, nested_rows = verify_nested_trigger_read_demand(wire)
         merge_source_query, merge_source_rows = verify_merge_source_demand(wire, reference)
         query, rows, merged, merged_rows = verify(wire)
@@ -1371,6 +1471,8 @@ def main():
         wire.query("SELECT demand_secondary_one()", rows=[("21:9000",)], ready=b"T")
         wire.query("SELECT qty FROM merge_secondary_demand WHERE id=2", rows=[("21",)], ready=b"T")
         wire.query("SELECT demand_heap_one()", rows=[("21",)], ready=b"T")
+        wire.query("SELECT demand_inherited_one()", rows=[("110:111:222",)], ready=b"T")
+        wire.query("SELECT qty FROM ONLY inherited_demand_a WHERE id=10", rows=[("111",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -1393,6 +1495,7 @@ def main():
         wire.query(merge_target_query, rows=merge_target_rows, tag="SELECT 4")
         wire.query(merge_secondary_query, rows=merge_secondary_rows, tag="SELECT 5")
         wire.query(merge_heap_query, rows=merge_heap_rows, tag="SELECT 40")
+        wire.query(merge_inherited_query, rows=merge_inherited_rows, tag="SELECT 8")
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")

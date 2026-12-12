@@ -4,7 +4,7 @@
 
 ## 2026-12-12 · 按需扫描合并目标表
 
-函数用 `MERGE ... RETURNING ... INTO` 接收单条结果时，合并可逐条读取符合条件的普通持久目标表。收到第二条返回结果后停止读取。当前来源需要读完目标时，已经读取的记录可供下一条来源复用，并维持原来的事务快照与匹配顺序。包含 `WHEN NOT MATCHED BY SOURCE` 的合并沿用目标集合扫描。[测试](test-report.md#merge-heap-demand-20261212)
+函数用 `MERGE ... RETURNING ... INTO` 接收单条结果时，合并可逐条读取符合条件的普通持久目标表。普通继承表也可以依次读取父表和子表，`ONLY` 将目标限制在指定表。收到第二条返回结果后停止读取。当前来源需要读完目标时，已经读取的记录可供下一条来源复用，并维持原来的事务快照与匹配顺序。包含 `WHEN NOT MATCHED BY SOURCE` 的合并沿用目标集合扫描。[普通表测试](test-report.md#merge-heap-demand-20261212) · [继承表测试](test-report.md#merge-inherited-demand-20261212)
 
 ## 2026-12-12 · 合并按整数列的普通索引查找目标
 
