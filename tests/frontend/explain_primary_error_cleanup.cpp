@@ -91,9 +91,9 @@ Outcome publish(dbms::OpPtr tree, Session& session, bool json, bool pending, boo
     const auto previousDepth = pendingExplainDepth;
     pendingExplainOutput = pending ? &result.pending : nullptr;
     pendingExplainDepth = executeDepth;
-    dbms::QueryPlanner::ExplainOptions options;
+    ExplainStatementOptions options;
     options.analyze = analyze; options.timing = false; options.buffers = true;
-    try { assert(!publishExplainPlan(std::move(tree), "same real helper root", session, options, json)); }
+    try { assert(!publishExplainPlan([&] { return std::move(tree); }, "same real helper root", session, options, json)); }
     catch (...) { result.failure = std::current_exception(); }
     pendingExplainOutput = previousPending; pendingExplainDepth = previousDepth;
     std::cout.rdbuf(previousCout);

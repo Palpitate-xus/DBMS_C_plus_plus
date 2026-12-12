@@ -64,7 +64,7 @@ target_link_libraries(dbms_main PRIVATE
 )
 
 # Keep one complete test orchestrator. The shell runner owns the intentionally
-# standalone test linking/stub policy and the two protocol E2E tests; CMake
+# standalone test linking/stub policy and the protocol E2E tests; CMake
 # exposes it as a normal build/check/CTest entry instead of reimplementing a
 # second, potentially divergent test harness.
 add_custom_target(check
@@ -80,7 +80,9 @@ if(BUILD_TESTING)
         COMMAND "${CMAKE_SOURCE_DIR}/scripts/build_tests.sh"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
-    set_tests_properties(dbms_full_regression PROPERTIES TIMEOUT 1800)
+    # A complete serial build and run can take hours. Let the caller set
+    # the limit through CTest instead of killing the suite after 30 minutes.
+    set_tests_properties(dbms_full_regression PROPERTIES TIMEOUT 0)
 endif()
 
 # TOAST compression is part of the current storage format. Old uncompressed

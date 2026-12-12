@@ -1095,6 +1095,33 @@ dbms_test_project_sources() {
     DBMS_PROJECT_SOURCES+=("$DBMS_TLS_SOURCE")
 }
 
+# Drivers that include main.cpp supply the program entry point themselves.
+# Validate the production build before selecting the remaining objects.
+dbms_frontend_objects() {
+    local source object signature expected
+    local -A seen=()
+    DBMS_FRONTEND_OBJECTS=()
+    signature=$(dbms_main_compile_signature) || return 1
+    for source in "${DBMS_MAIN_SOURCES[@]}"; do
+        if [[ -n "${seen[$source]:-}" ]]; then
+            echo "[frontend] Duplicate production source: $source" >&2
+            return 1
+        fi
+        seen[$source]=1
+        object="$DBMS_SOURCE_DIR/build/main_obj/$source.o"
+        expected=$(dbms_main_object_signature "$source" "$signature") || return 1
+        if [[ ! -f "$object" || ! -f "$object.sha256" || "$(<"$object.sha256")" != "$expected" ]]; then
+            echo "[frontend] Missing or stale production object: $object" >&2
+            return 1
+        fi
+        [[ "$source" == src/main.cpp ]] || DBMS_FRONTEND_OBJECTS+=("$object")
+    done
+    if [[ -z "${seen[src/main.cpp]:-}" || ${#DBMS_FRONTEND_OBJECTS[@]} == 0 ]]; then
+        echo "[frontend] Incomplete production source list" >&2
+        return 1
+    fi
+}
+
 dbms_print_tls_status() {
     local prefix="${1:-build}"
     echo "[${prefix}] ${DBMS_TLS_STATUS}"

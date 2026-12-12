@@ -117,6 +117,11 @@ for test_file in tests/*_test.cpp; do
     fi
     if dbms_run_isolated_test "$name" "$binary"; then
         echo "[test-build] ${name} PASSED"
+        # Each standalone executable links the full engine. Keep failures
+        # for debugging without accumulating thousands of passing binaries.
+        if [[ "${DBMS_KEEP_TEST_BINARIES:-0}" != 1 ]]; then
+            rm -f -- "$binary" "$test_object" || FAILED=1
+        fi
     else
         echo "[test-build] ${name} FAILED"
         FAILED=1
@@ -148,9 +153,35 @@ else
     FAILED=1
 fi
 
+if bash scripts/test_values_bit_result.sh; then
+    echo "[test-build] values_bit_result_frontend PASSED"
+else
+    echo "[test-build] values_bit_result_frontend FAILED"
+    FAILED=1
+fi
+
+run_protocol_test() {
+    local script=$1 evidence
+    case "$script" in
+        tests/gist_empty_key_protocol_e2e_test.py|tests/gist_empty_legacy_file_protocol_e2e_test.py|tests/constraint_not_valid_protocol_e2e_test.py)
+            # These tests require an exclusive directory on every run.
+            if [[ -z "${DBMS_TEST_EVIDENCE_DIR:-}" ]]; then
+                evidence=$(mktemp -d "${BUILD_DIR}/wire.XXXXXX") || return 1
+                if DBMS_TEST_EVIDENCE_DIR="$evidence" python3 "$script"; then
+                    rm -rf -- "$evidence"
+                    return $?
+                fi
+                echo "[test-build] Evidence saved to $evidence" >&2
+                return 1
+            fi
+            ;;
+    esac
+    python3 "$script"
+}
+
 for e2e_test in "${DBMS_E2E_TESTS[@]}"; do
     echo "[test-build] Running ${e2e_test} ..."
-    if python3 "${e2e_test}"; then
+    if run_protocol_test "${e2e_test}"; then
         echo "[test-build] ${e2e_test} PASSED"
     else
         echo "[test-build] ${e2e_test} FAILED"

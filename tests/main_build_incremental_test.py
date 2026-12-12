@@ -35,6 +35,30 @@ dbms_build_main
     return result.stdout
 
 
+def check_frontend_objects(root):
+    script = r"""
+set -euo pipefail
+source "$2"
+DBMS_SOURCE_DIR="$1"
+DBMS_CXXFLAGS=(-std=c++17 -O0)
+DBMS_PRODUCTION_INCLUDES=(-Isrc)
+DBMS_MAIN_SOURCES=(src/main.cpp src/answer.cpp)
+dbms_frontend_objects
+[[ "${#DBMS_FRONTEND_OBJECTS[@]}" == 1 ]]
+[[ "${DBMS_FRONTEND_OBJECTS[0]}" == "$1/build/main_obj/src/answer.cpp.o" ]]
+DBMS_MAIN_SOURCES=(src/answer.cpp)
+if dbms_frontend_objects; then exit 10; fi
+DBMS_MAIN_SOURCES=(src/main.cpp src/answer.cpp src/answer.cpp)
+if dbms_frontend_objects; then exit 11; fi
+DBMS_MAIN_SOURCES=(src/answer.cpp src/main.cpp)
+dbms_frontend_objects
+echo invalid > "$1/build/main_obj/src/answer.cpp.o.sha256"
+if dbms_frontend_objects; then exit 12; fi
+"""
+    subprocess.run(["bash", "-c", script, "frontend", str(root), str(BUILD_COMMON)],
+                   check=True, capture_output=True, text=True)
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="dbms-main-build-test-") as tmp:
         root = Path(tmp)
@@ -88,6 +112,8 @@ def main() -> None:
         assert "Compiling src/" not in changed_link
         assert "Linking production binary" in changed_link
 
+        run_build(root)
+        check_frontend_objects(root)
     print("[MAIN BUILD INCREMENTAL] passed")
 
 
