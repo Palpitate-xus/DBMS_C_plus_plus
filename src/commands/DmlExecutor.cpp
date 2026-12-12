@@ -11064,6 +11064,10 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
             handled = true;
             return true;
         }
+        // A binding or execution error belongs to this MERGE even when
+        // it unwinds before the common return path. An actual fallback
+        // below clears handled again.
+        handled = true;
         if (mergeReturningHasQuery(*stmt)) {
             auto query = std::make_shared<PreparedQuery>(
                 g_engine.prepareBoundQuery(s.currentDB, rawSql.empty() ? sql : rawSql));

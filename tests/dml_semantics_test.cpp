@@ -269,6 +269,17 @@ static void test_join_dml_engine() {
     std::cout << "[DML] joined UPDATE FROM/DELETE USING setup OK" << std::endl;
 }
 
+static void expectMergeError(const std::string& sql, Session& session, const std::string& state) {
+    bool handled = false;
+    try {
+        (void)dbms::tryDmlBridge(sql, dbms::SqlCommand::Merge, session, handled);
+        assert(false && "MERGE should throw a typed error");
+    } catch (const dbms::DbError& error) {
+        assert(handled && error.sqlState() == state);
+        assert(!dbms::takeLastDmlResult().available);
+    }
+}
+
 // 5.7 MERGE: typed AST execution with cardinality protection
 static void test_merge_engine() {
     const std::string db = testDbPath("dml_merge");
@@ -326,9 +337,7 @@ static void test_merge_engine() {
     // A source row may not update the same target row twice.  The check must
     // happen before storage mutation, preserving the previous target value.
     assert(g_engine.insert(db, "source", {{"id", "1"}, {"val", "999"}}) == dbms::DBStatus::OK);
-    handled = false;
-    assert(dbms::tryDmlBridge(mergeSql, dbms::SqlCommand::Merge, s, handled));
-    assert(handled);
+    expectMergeError(mergeSql, s, "21000");
     values.clear();
     g_engine.forEachRow(db, "target", [&](uint32_t, uint16_t, const char* data, size_t len) {
         const std::string row(data, len);
