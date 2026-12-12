@@ -805,6 +805,21 @@ ORDER BY morning+evening, "morning+evening";
 
 第二行说明有一个班次算出来是 5 小时，报表上只记了 4 小时。列名中有空格、加号或需要保留的大小写时，用双引号把整个名字括起来。[分组查询测试](test-report.md#grouped-column-identities)
 
+<a id="group-range-with-ties"></a>
+### 在指定编号范围内找金额最高的订单
+
+下面只看编号 500 到 800、金额至少 100 的订单。如果最高金额相同，就把并列的订单一起返回。
+
+```sql
+CREATE TABLE ranked_orders (id integer PRIMARY KEY, amount integer);
+INSERT INTO ranked_orders VALUES (500,80), (501,120), (502,120), (801,200);
+SELECT id,sum(amount) AS total FROM ranked_orders GROUP BY id
+HAVING id BETWEEN 500 AND 800 AND sum(amount)>=100
+ORDER BY total DESC FETCH FIRST 1 ROW WITH TIES;
+```
+
+查询返回订单 501 和 502，金额都是 120，两笔的先后顺序不限。适用的较大表可以先按主键范围读取，再汇总并排序。[测试结果](test-report.md#grouped-index-range-20261212)
+
 <a id="department-checks"></a>
 ### 按部门汇总检查记录
 

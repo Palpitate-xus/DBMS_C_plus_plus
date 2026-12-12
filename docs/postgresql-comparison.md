@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 先按编号范围读数据，再按合计筛选
+
+用 4096 行的表试跑 `HAVING id BETWEEN 401 AND 450 AND SUM(qty)>10 ORDER BY SUM(qty) DESC,id`，三个参考数据库都返回了 38 组。PostgreSQL 18.6 用主键索引读 50 行，在分组时按合计筛选。SQLite 3.51.1 用整数主键范围查找，再借助临时树排序。DuckDB 2.0.1 在顺序扫描时判断编号范围，再做哈希分组和排序。[PostgreSQL 查询计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html) · [DuckDB 索引用法](https://duckdb.org/docs/current/guides/performance/indexing)
+
+本库在能确认编号范围足够小、数据可见性和工作内存满足要求时，从主键索引读取整个范围。读取完成后仍会计算每组结果、检查合计条件和处理排序。PostgreSQL 的通用分组计划选择以及非唯一索引上的有序分组仍有差距。[测试](test-report.md#grouped-index-range-20261212) · [耗时](performance-report-2026-10-30.md#grouped-index-range-cost-20261212)
+
 ## 2026-12-12 · 整数分组键的范围
 
 在按整数主键分组、筛选号段并取前 32 组的测试中，PostgreSQL 18.6 把条件用于主键索引。SQLite 3.51.1 的计划也使用整数主键范围。DuckDB 2.0.1 把条件送到表扫描，再分组并选择前 32 组。[PostgreSQL 规划器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/planner.c) · [PostgreSQL 索引排序](https://www.postgresql.org/docs/18/indexes-ordering.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html#orderby) · [DuckDB 查询优化源码](https://github.com/duckdb/duckdb/blob/main/src/optimizer/pushdown/pushdown_aggregate.cpp)

@@ -24691,6 +24691,12 @@ static bool handlePreparedFetchPeersQuery(const string& rawSql, Session& session
                 return false;
             }
         }
+    } else if (select->groupingClause) {
+        if (auto query = prepareHeapGrouping(session, rawSql, select)) {
+            handled = true;
+            executePreparedReadReceiver(session, query);
+            return false;
+        }
     }
     // A genuine ordinary FETCH envelope owns typed ORDER/peer evaluation.
     // Set-operation wrappers keep their existing complete-query consumer.

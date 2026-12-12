@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 按编号范围读取后再汇总
+
+适用的单列整数主键分组可以完整读取指定范围，再判断合计及处理排序、偏移和截取。数据页覆盖过广、超过工作内存或索引与快照无法核对时回到表扫描。非唯一索引上的有序分组和通用查询成本选择仍有差距。`QRY-07` 和 `OPT-01` 保持部分实现。[测试](test-report.md#grouped-index-range-20261212) · [耗时](performance-report-2026-10-30.md#grouped-index-range-cost-20261212)
+
+适用的普通单表分组也支持 `FETCH FIRST ... WITH TIES`。按合计排序时，如果几组和最后选中的组并列，会一起返回。该能力属于 `QRY-06`，仍为部分实现。[测试](test-report.md#grouped-index-range-20261212)
+
 ## 2026-12-12 · 整数分组条件与索引分页
 
 支持在汇总前应用简单整数分组键条件。单列整数主键的适用分页查询可以同时利用 `WHERE` 和 `HAVING` 中的范围。通用表达式、更多数据类型和非唯一键的有序流式分组仍有差距，`QRY-07` 和 `OPT-01` 保持部分实现。[测试](test-report.md#grouped-integer-having-20261212) · [耗时](performance-report-2026-10-30.md#grouped-integer-having-cost-20261212)

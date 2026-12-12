@@ -4,6 +4,62 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="grouped-index-range-cost-20261212"></a>
+
+## 2026-12-12 · 按编号范围读取后再汇总
+
+对照 `f640fe97` 与本次版本。两版均以 GCC 13.3、C++17、`-O0` 构建，在 Xeon E5-2678 v3 上测试。普通协议固定在逻辑 CPU 39，扩展协议固定在 CPU 40。PostgreSQL 18.6 固定在 CPU 35。下列 SQL 可生成同样的 512 行数据。计时使用 CSV `COPY` 按编号顺序装入这些值，本库随后执行 `CHECKPOINT`，PostgreSQL 执行 `ANALYZE perf_group`。
+
+```sql
+CREATE TABLE perf_group (
+  id integer PRIMARY KEY, label text, qty integer, padding text, details text
+);
+INSERT INTO perf_group
+SELECT i,'item-'||lpad(i::text,4,'0')||'-'||left(md5(i::text),16),i%30,
+       repeat(md5(i::text),32),repeat(md5((i+1)::text),625)
+FROM generate_series(1,512) g(i) ORDER BY i;
+
+SELECT id,label,sum(qty) AS n FROM perf_group GROUP BY id,label,padding,details
+HAVING id BETWEEN 449 AND 480 ORDER BY id;
+
+SELECT id,label,sum(qty) AS n FROM perf_group WHERE id<=490 GROUP BY id,label,padding,details
+HAVING (id BETWEEN 421 AND 432 OR id BETWEEN 480 AND 500) AND sum(qty)>5
+ORDER BY n DESC,id DESC;
+
+SELECT id,label,sum(qty) AS n FROM perf_group GROUP BY id,label,padding,details
+HAVING id BETWEEN 451 AND 487 AND sum(qty)>25 ORDER BY id LIMIT 3;
+
+SELECT id,label,sum(qty) AS n FROM perf_group GROUP BY id,label,padding,details
+HAVING id>0 AND sum(qty)>27 ORDER BY id LIMIT 16;
+```
+
+每组预热 3 次后计时 17 次。本库两版交替先后顺序，每次校验结果、列类型和返回行数。耗时从请求发送到收到就绪消息。表中单位为毫秒，给出中位数与实测范围。
+
+| 查询 | 协议 | 旧版耗时 | 新版耗时 | 旧版 CPU → 新版 CPU | PostgreSQL 18.6 耗时 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 返回一个编号范围里的全部分组 | 普通 | 70.590（62.987–170.648） | 41.127（37.170–75.772） | 62.941 → 35.294 | 0.896（0.761–2.345） |
+| 返回一个编号范围里的全部分组 | 扩展 | 57.787（51.411–69.693） | 43.544（36.473–156.552） | 54.118 → 39.412 | 0.540（0.518–0.605） |
+| 按合计筛选并排序两个编号范围 | 普通 | 173.225（148.641–180.479） | 51.123（33.877–60.281） | 165.882 → 47.647 | 0.725（0.644–1.175） |
+| 按合计筛选并排序两个编号范围 | 扩展 | 131.665（124.215–149.903） | 57.806（50.585–67.152） | 130.000 → 54.118 | 0.484（0.458–0.552） |
+| 按合计筛选后取前三个编号 | 普通 | 49.673（43.364–160.215） | 33.324（27.241–45.106） | 48.824 → 30.000 | 0.431（0.411–0.477） |
+| 按合计筛选后取前三个编号 | 扩展 | 65.285（59.199–78.897） | 53.216（42.243–164.775） | 61.176 → 50.588 | 0.333（0.322–0.460） |
+| 对照，全表编号均在范围内 | 普通 | 101.883（81.386–141.070） | 142.700（91.344–174.749） | 101.176 → 117.059 | 1.254（0.938–4.392） |
+| 对照，全表编号均在范围内 | 扩展 | 105.250（99.498–157.048） | 117.404（99.276–155.104） | 102.941 → 112.941 | 0.720（0.585–1.248） |
+
+前三组从读取全表 512 行降到分别读取 32、23 和 37 行，中位耗时下降约 18%–70%。表中 CPU 指每次请求的平均服务端 CPU 时间，按进程累计 CPU 时间差计算。PostgreSQL 在这些查询上仍更快。
+
+全表都在范围内的查询会先探查索引，再回到表扫描。首轮中位耗时上升。将该查询单独按相同方式复测 41 次，普通协议的旧版和新版中位耗时为 107.565 和 108.016 毫秒，扩展协议为 122.934 和 122.859 毫秒。平均服务端 CPU 分别增加 2.195 和 8.049 毫秒。较宽范围的查询仍有探查成本。
+
+```sql
+SELECT sum(qty) AS n FROM perf_group GROUP BY id
+HAVING id BETWEEN 451 AND 512 AND sum(qty)>25
+ORDER BY n DESC FETCH FIRST 1 ROW WITH TIES;
+```
+
+并列查询返回两行 `29`。旧版会报不支持，新版普通和扩展协议耗时分别为 35.725 毫秒（29.411–52.572）和 67.648 毫秒（51.923–95.413）。PostgreSQL 18.6 分别为 0.433 毫秒（0.416–0.672）和 0.353 毫秒（0.337–0.822）。
+
+[正确性、协议和恢复测试](test-report.md#grouped-index-range-20261212)
+
 <a id="grouped-integer-having-cost-20261212"></a>
 
 ## 2026-12-12 · 用整数范围筛选分组

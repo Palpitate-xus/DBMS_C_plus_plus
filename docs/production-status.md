@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 按编号范围读取后再汇总
+
+普通单表按整数主键汇总时，可以先沿索引读取指定的编号范围，再按合计或其他分组结果筛选。可返回所有匹配结果，也可以继续排序和分页。范围太宽或快照无法安全使用当前索引时，使用常规表扫描。[测试](test-report.md#grouped-index-range-20261212) · [耗时](performance-report-2026-10-30.md#grouped-index-range-cost-20261212)
+
+适用的单表分组支持 `FETCH FIRST ... WITH TIES`，例如按合计取排名第一的分组时，可以把并列第一的结果一并返回。[测试](test-report.md#grouped-index-range-20261212)
+
 ## 2026-12-12 · 在指定的编号范围里汇总
 
 单表的适用查询可以把 `WHERE` 和 `HAVING` 中的整数主键范围一起用于按编号分页。简单整数分组键也可在汇总前过滤输入，共用该分组键的小计按相同条件筛选。查询仍会检查完整的分组结果和事务可见性。[测试](test-report.md#grouped-integer-having-20261212) · [耗时](performance-report-2026-10-30.md#grouped-integer-having-cost-20261212)

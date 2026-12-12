@@ -12,6 +12,11 @@ import sys
 from session_setting_functions_protocol_e2e_test import Wire, runner
 
 
+GROUPED_RANGE = ("SELECT id,sum(qty) AS n FROM grouped_range WHERE id<=150 "
+                 "GROUP BY id,padding,details HAVING (id BETWEEN 121 AND 125 OR id BETWEEN 149 AND 154) "
+                 "AND sum(qty)>4")
+
+
 def explain(wire, sql):
     frames = wire.send_statements("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + sql)
     rows, state, message, _, tag = runner.decode_wire_result(frames)
@@ -166,7 +171,7 @@ def check_group_page(wire, peer, *, reference):
         assert "usedPrimaryKeyPage=true" in plan and "indexNullFilter=true" in plan, plan
         plan = explain(wire, "SELECT id,label,count(*) FROM grouped_page "
                        "GROUP BY id,label HAVING id>=90 AND count(*)=1 ORDER BY id LIMIT 3")
-        assert "usedPrimaryKeyPage=true" not in plan and "groupInputRowsRejected=89" in plan, plan
+        assert "usedPrimaryKeyPage=true" not in plan and "IntegerPrimaryKeyRange" in plan, plan
         wire.command("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
         wire.query(having_page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
         plan = explain(wire, having_page)
@@ -182,6 +187,70 @@ def check_group_page(wire, peer, *, reference):
         assert "usedPrimaryKeyPage=false" in plan, plan
     wire.command("COMMIT", "COMMIT")
     wire.query(having_page, rows=[("53", "newest", "1"), *labels(range(54, 58))], fields=fields, tag="SELECT 5")
+
+
+def check_group_range(wire, peer, *, reference):
+    wire.command("CREATE TABLE grouped_range(id integer PRIMARY KEY,qty integer,padding text,details text)",
+                 "CREATE TABLE")
+    wire.command("INSERT INTO grouped_range SELECT i,i%10,repeat(md5(i::text),32),"
+                 "repeat(md5((i+1)::text),625) FROM generate_series(1,192) g(i)", "INSERT 0 192")
+    wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
+
+    fields = [("id", 23), ("n", 20)]
+    ranked = GROUPED_RANGE + " ORDER BY n DESC,id DESC"
+    rows = [("149", "9"), ("125", "5")]
+    wire.query(ranked, rows=rows, fields=fields, tag="SELECT 2")
+    wire.query(GROUPED_RANGE + " ORDER BY id LIMIT 1", rows=rows[1:], fields=fields, tag="SELECT 1")
+    wire.query(GROUPED_RANGE + " ORDER BY n DESC OFFSET 1 FETCH FIRST 1 ROW WITH TIES",
+               rows=rows[1:], fields=fields, tag="SELECT 1")
+    ties = "SELECT sum(qty) AS n FROM grouped_range GROUP BY id " \
+           "HAVING id BETWEEN 131 AND 149 AND sum(qty)>4 ORDER BY n DESC FETCH FIRST 1 ROW WITH TIES"
+    wire.query(ties, rows=[("9",), ("9",)], fields=[("n", 20)], tag="SELECT 2")
+    wire.query(ties.replace("FIRST 1", "FIRST 0"), rows=[], fields=[("n", 20)], tag="SELECT 0")
+    wire.query(GROUPED_RANGE + " AND sum(qty)=5", rows=rows[1:], fields=fields, tag="SELECT 1")
+    wire.query("SELECT id,sum(qty) AS n FROM grouped_range WHERE id>=188 GROUP BY id ORDER BY id",
+               rows=[(str(i), str(i % 10)) for i in range(188, 193)], fields=fields, tag="SELECT 5")
+    wide = "SELECT id,sum(qty) AS n FROM grouped_range GROUP BY id HAVING id>0 AND sum(qty)>8 ORDER BY id LIMIT 1"
+    wire.query(wide, rows=[("9", "9")], fields=fields, tag="SELECT 1")
+    if not reference:
+        for sql in (ranked, GROUPED_RANGE + " ORDER BY id LIMIT 1"):
+            plan = explain(wire, sql)
+            assert "usedPrimaryKeyRange=true" in plan and "heapRowsFetched=7," in plan, plan
+            assert "indexRanges=2," in plan and "usedPrimaryKeyPage=true" not in plan, plan
+        assert "usedPrimaryKeyRange=false" in explain(wire, wide)
+        wire.command("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
+        wire.query(ranked, rows=rows, fields=fields, tag="SELECT 2", ready=b"T")
+        assert "usedPrimaryKeyRange=false" in explain(wire, ranked)
+        wire.command("ROLLBACK", "ROLLBACK")
+        needed_text = "SELECT id,octet_length(details) AS n FROM grouped_range GROUP BY id,details " \
+                      "HAVING id BETWEEN 121 AND 127 ORDER BY id"
+        assert "usedPrimaryKeyRange=true" in explain(wire, needed_text)
+        wire.command("SET work_mem='64kB'", "SET")
+        wire.query(needed_text, rows=[(str(i), "20000") for i in range(121, 128)],
+                   fields=[("id", 23), ("n", 23)], tag="SELECT 7")
+        assert "usedPrimaryKeyRange=false" in explain(wire, needed_text)
+        wire.command("RESET work_mem", "RESET")
+
+    if wire.extended:
+        sql = "SELECT id,sum(qty) AS n FROM grouped_range GROUP BY id " \
+              "HAVING id BETWEEN $1 AND 150 AND sum(qty)>4 ORDER BY id"
+        statement = b"grouped_range_bound"
+        wire.check(sql, wire.exchange(wire.parse(sql, statement, (23,)) + wire.packet(b"S")), tag=None)
+        for start, expected in ((145, [(str(i), str(i % 10)) for i in range(145, 150)]),
+                                (148, [("148", "8"), ("149", "9")]), (None, [])):
+            argument = None if start is None else struct.pack("!i", start)
+            packets = wire.bind(statement, (argument,), input_formats=(1,)) + wire.describe_portal() + wire.execute()
+            wire.check(sql, wire.exchange(packets + wire.packet(b"S")), rows=expected,
+                       fields=fields, tag=f"SELECT {len(expected)}")
+
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query(ranked, rows=rows, fields=fields, tag="SELECT 2", ready=b"T")
+    peer.command("UPDATE grouped_range SET qty=0 WHERE id=149", "UPDATE 1")
+    wire.query(ranked, rows=rows, fields=fields, tag="SELECT 2", ready=b"T")
+    if not reference:
+        assert "usedPrimaryKeyRange=false" in explain(wire, ranked)
+    wire.command("COMMIT", "COMMIT")
+    wire.query(ranked, rows=rows[1:], fields=fields, tag="SELECT 1")
 
 
 def check_group_arithmetic(wire, *, reference):
@@ -214,6 +283,9 @@ def check_group_arithmetic(wire, *, reference):
     wire.query("SELECT id,count(*) AS n FROM grouped_order GROUP BY id "
                "HAVING id=1 OR id IS NULL ORDER BY id",
                rows=[("1", "2"), (None, "1")], fields=[("id", 23), ("n", 20)], tag="SELECT 2")
+    wire.query("SELECT sum(qty) AS n FROM grouped_order GROUP BY id HAVING sum(qty)>6 "
+               "ORDER BY n DESC OFFSET 1 FETCH FIRST 1 ROW WITH TIES",
+               rows=[("7",), ("7",)], fields=[("n", 20)], tag="SELECT 2")
     common_key = "SELECT id,qty,count(*) AS n FROM grouped_order GROUP BY GROUPING SETS ((id,qty),(id)) " \
                  "HAVING id>=1 ORDER BY id,qty"
     wire.query(common_key,
@@ -251,8 +323,12 @@ def check_recovery(wire, server):
     wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
     wire.command("BEGIN", "BEGIN", b"T")
     wire.command("UPDATE grouped_external SET label='uncommitted' WHERE id=2", "UPDATE 1", b"T")
+    wire.command("UPDATE grouped_range SET qty=0 WHERE id=125", "UPDATE 1", b"T")
     runner.restart_ours_after_crash(server, wire.client)
     wire.sock = server["sock"]
+    ranked = GROUPED_RANGE + " ORDER BY n DESC,id DESC"
+    wire.query(ranked, rows=[("125", "5")], fields=[("id", 23), ("n", 20)], tag="SELECT 1")
+    assert "usedPrimaryKeyRange=true" in explain(wire, ranked)
     sql = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details ORDER BY id"
     page = sql + " LIMIT 1"
     arithmetic = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details HAVING id%2=0"
@@ -307,7 +383,9 @@ def main():
         wire = Wire(client, sock, extended)
         check_grouping(wire, reference=reference)
         check_group_arithmetic(wire, reference=reference)
-        check_group_page(wire, Wire(client, peer, extended), reference=reference)
+        peer_wire = Wire(client, peer, extended)
+        check_group_page(wire, peer_wire, reference=reference)
+        check_group_range(wire, peer_wire, reference=reference)
         if not reference and os.getenv("GROUPED_PRIMARY_KEY_RECOVERY"):
             check_recovery(wire, server)
     print("Grouped primary key and dependent columns passed", "extended" if extended else "simple")
