@@ -70,7 +70,7 @@ extern "C" int fsync(int fd) {
 }
 
 extern "C" ssize_t write(int fd, const void* bytes, size_t size) {
-    if (armed == Fault::SchemaWrite && descriptorPath(fd) == target) {
+    if (armed == Fault::SchemaWrite && descriptorPath(fd).rfind(target, 0) == 0) {
         armed = Fault::None;
         ++hits;
         errno = EIO;
@@ -115,7 +115,8 @@ int main(int argc, char** argv) {
         assert(!g_engine.tableExists(database, "candidate"));
         assert(g_engine.query(database, "survivor", {}, {"id"}) == std::vector<std::string>{"17 "});
         for (const auto& entry : fs::directory_iterator(database))
-            assert(entry.path().filename().string().find("candidate") != 0);
+            assert(entry.path().filename().string().find("candidate") != 0 &&
+                   entry.path().filename().string().find(".dbms_atomic_candidate.") != 0);
     };
 
     for (const auto fault : {Fault::HeapMarker, Fault::HeapData, Fault::Partition, Fault::ToastHeap,
@@ -133,7 +134,8 @@ int main(int argc, char** argv) {
             schema.append(dbms::makeVarCharColumn("payload", true, 12000, false));
             target = absolute + (fault == Fault::ToastHeap ? ".toast.dt" : ".toast.idx");
         } else if (fault == Fault::PrimaryIndex) target = absolute + ".idx";
-        else if (fault == Fault::SchemaWrite) target = absolute + ".stc";
+        else if (fault == Fault::SchemaWrite)
+            target = fs::absolute(database).string() + "/.dbms_atomic_candidate.stc.";
         hits = 0;
         armed = fault;
         std::string message;
@@ -149,7 +151,7 @@ int main(int argc, char** argv) {
             : fault == Fault::ToastHeap ? "could not initialize TOAST heap"
             : fault == Fault::PrimaryIndex ? "could not initialize primary key index"
             : fault == Fault::ToastIndex ? "could not initialize TOAST index"
-            : fault == Fault::SchemaWrite ? "could not write table schema" : "could not initialize table heap";
+            : fault == Fault::SchemaWrite ? "could not create table schema" : "could not initialize table heap";
         assert(message == cause);
         unchanged();
         coldReload(executable, database, false);

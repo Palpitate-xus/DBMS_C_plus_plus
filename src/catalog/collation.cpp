@@ -4,7 +4,8 @@
 #include <algorithm>
 #include <cctype>
 #include <locale>
-#include <set>
+#include <iterator>
+#include <string_view>
 
 namespace dbms {
 namespace collation {
@@ -59,11 +60,14 @@ std::string normalizeName(const std::string& name) {
 }
 
 bool isValid(const std::string& name) {
-    static const std::set<std::string> kBuiltins = {
+    // Schema checks can run during the global storage engine's final flush.
+    // These names must remain valid through static destruction.
+    static constexpr std::string_view kBuiltins[] = {
         "default", "c", "posix", "ucs_basic", "c.utf8",
         "en_us.utf8", "en_us",
         "nocase", "reverse"};
-    return kBuiltins.count(normalizeName(name)) > 0;
+    return std::find(std::begin(kBuiltins), std::end(kBuiltins), normalizeName(name)) !=
+           std::end(kBuiltins);
 }
 
 bool isBinary(const std::string& name) {
