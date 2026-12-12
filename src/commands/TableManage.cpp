@@ -14506,6 +14506,24 @@ static std::string canonicalArrayInput(const std::string& input, const std::stri
     return sql_array_text::render(literal);
 }
 
+// Bare CHAR and BIT casts default to width one. Use the column's element
+// declaration and assignment rules, including rejection of lossy input.
+static std::optional<std::string> declaredArrayInput(const Column& col, const std::string& input) {
+    if (col.dataType == "pg_lsn") return canonicalArrayInput(input, col.dataType);
+    std::string_view type = col.dataType;
+    if (type.size() >= 2 && type.substr(type.size() - 2) == "[]") type.remove_suffix(2);
+    if (type == "char" || type == "bpchar") type = "character";
+    if (type == "varbit") type = "bit varying";
+    if (type == "varchar") type = "character varying";
+    if (type != "character" && type != "character varying" &&
+        type != "bit" && type != "bit varying") return std::nullopt;
+    const auto width = type == "character varying"
+        ? character_column::characterLimit(col) : std::optional<size_t>(col.dsize);
+    if (!width || !*width) return std::nullopt;
+    const auto declaration = std::string(type) + "(" + std::to_string(*width) + ")[]";
+    return ExprEvaluator().convertArrayDomainBase(declaration, ExprValue("unknown", input, false)).value;
+}
+
 static bool normalizeArray(const std::string& input, const std::string& elemType, std::string& out) {
     try {
         out = canonicalArrayInput(input, elemType);
@@ -36002,9 +36020,11 @@ DBStatus StorageEngine::insertInternal(
             actualValues[col.dataName] = arrayDomainChecks.convertBaseInput(i, val, dbname, this);
             return DBStatus::OK;
         }
-        if (col.isArray && col.dataType == "pg_lsn" && hasValue && !isNullMarker) {
-            actualValues[col.dataName] = canonicalArrayInput(val, col.dataType);
-            return DBStatus::OK;
+        if (col.isArray && hasValue && !isNullMarker) {
+            if (auto canonical = declaredArrayInput(col, val)) {
+                actualValues[col.dataName] = std::move(*canonical);
+                return DBStatus::OK;
+            }
         }
         // An array's dataType names its element. Scalar validators must not
         // parse the whole brace literal as NUMERIC, UUID, MONEY, etc.
@@ -43069,9 +43089,15 @@ DBStatus StorageEngine::updateInternal(
                         // Already canonicalized once by the actual input owner.
                     } else if (arrayDomain) {
                         storeVal = arrayDomainChecks.convertBaseInput(i, kv.second, dbname, this);
-                    } else if (col.isArray && col.dataType == "pg_lsn") {
+                    } else if (col.isArray) {
                         try {
-                            storeVal = canonicalArrayInput(kv.second, col.dataType);
+                            if (auto canonical = declaredArrayInput(col, kv.second)) {
+                                storeVal = std::move(*canonical);
+                            } else if (col.dataType == "interval" || col.dataType == "numeric") {
+                                if (!normalizeModifiedColumn(col, kv.second, storeVal)) return DBStatus::INVALID_VALUE;
+                            } else if (!normalizeArray(kv.second, col.dataType, storeVal)) {
+                                return DBStatus::INVALID_VALUE;
+                            }
                         } catch (...) {
                             if (holdsUpdateTableLock) lockManager_.unlock(tablename);
                             throw;
@@ -43080,8 +43106,6 @@ DBStatus StorageEngine::updateInternal(
                         storeVal = normalizeZonedColumn(col, kv.second);
                     } else if (col.storageCodec == Column::StorageCodec::TemporalMicros) {
                         if (!normalizeTemporalColumn(col, kv.second, storeVal)) return DBStatus::INVALID_VALUE;
-                    } else if (col.isArray && col.dataType == "numeric") {
-                        if (!normalizeModifiedColumn(col, kv.second, storeVal)) return DBStatus::INVALID_VALUE;
                     } else if (col.dataType == "date") {
                         Date d(kv.second.c_str());
                         if (d.year == 0) return DBStatus::INVALID_VALUE;
@@ -43176,13 +43200,6 @@ DBStatus StorageEngine::updateInternal(
                         if (!kv.second.empty()) {
                             std::string canon;
                             if (!normalizeRange(kv.second, col.dataType, canon))
-                                return DBStatus::INVALID_VALUE;
-                            storeVal = canon;
-                        }
-                    } else if (col.isArray) {
-                        if (!kv.second.empty()) {
-                            std::string canon;
-                            if (!(col.dataType == "interval" ? normalizeModifiedColumn(col, kv.second, canon) : normalizeArray(kv.second, col.dataType, canon)))
                                 return DBStatus::INVALID_VALUE;
                             storeVal = canon;
                         }

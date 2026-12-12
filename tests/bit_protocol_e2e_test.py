@@ -92,6 +92,32 @@ def main():
 
         client.extended_query_binary_parameter(
             FlushedSocket(), "bit", "SELECT $1::bit varying", 1562, raw, raw)
+        # Assignment applies the column width to each element. Explicit
+        # casts may truncate, but an oversized assignment must fail intact.
+        def check(sql, rows):
+            _, result = execute(sql)
+            assert result[1] is None and result[0] == rows, (sql, result)
+
+        check("CREATE TABLE width_test(id int PRIMARY KEY, c character(4)[], "
+              "b bit(3)[], v varbit(4)[], x varchar(3)[])", [])
+        check("INSERT INTO width_test VALUES "
+              "(1,'{abc,NULL}','{101,010}','{10,0011}','{中文}'),"
+              "(2,NULL,NULL,'{}','{}')", [])
+        read = "SELECT c,b,v,x FROM width_test ORDER BY id"
+        empty = [None, None, "{}", "{}"]
+        check(read, [['{"abc ",NULL}', "{101,010}", "{10,0011}", "{中文}"], empty])
+        check("UPDATE width_test SET c='[0:1]={中,NULL}', b='{{010},{001}}', "
+              "v='{1}', x='{abc}' WHERE id=1", [])
+        expect_error("INSERT INTO width_test(id,b) VALUES (3,'{11}')", "22026")
+        expect_error("UPDATE width_test SET b='{1111}' WHERE id=1", "22026")
+        for assignment in ("c='{abcde}'", "v='{10101}'", "x='{abcd}'"):
+            expect_error("UPDATE width_test SET " + assignment + " WHERE id=1", "22001")
+        saved = [['[0:1]={"中   ",NULL}', "{{010},{001}}", "{1}", "{abc}"], empty]
+        check(read, saved)
+        if server:
+            runner.restart_ours_after_crash(server, client)
+            sock = server["sock"]
+            check(read, saved)
         print("[BIT PROTOCOL E2E] passed")
     finally:
         if server:
