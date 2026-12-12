@@ -31515,15 +31515,6 @@ bool StorageEngine::dropSessionTemporaryObjects(const std::string& dbname,
         if (!nameSpace) return true;
         const Oid namespaceOid = nameSpace->oid;
         const auto relations = catalog.listClasses();
-        // Stored view definitions are separate from their catalog rows.
-        // Remove them before their base tables on DISCARD, exit and restart.
-        for (const auto& relation : relations) {
-            if (relation.relnamespace != namespaceOid || relation.relkind != 'v' ||
-                relation.relpersistence != 't') continue;
-            const auto status = dropView(dbname, nameSpace->nspname + "." + relation.relname);
-            if (status != DBStatus::OK && status != DBStatus::TABLE_NOT_FOUND) return false;
-            if (!catalog.dropClass(relation.oid)) return false;
-        }
         // Retire tables first: their owned sequences are removed by the
         // table path. Independent sequences still need both file and catalog
         // retirement when DISCARD preserves this session's namespace.
@@ -48767,8 +48758,6 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             }
             for (auto schema : schemas) {
                 if (schema == "pg_temp" && session) schema = sessionTempSchemaName(*session);
-                if (schema.rfind("pg_temp_", 0) == 0 &&
-                    (!session || schema != sessionTempSchemaName(*session))) continue;
                 QueryRelationMetadata description{schema, requested.name, {}, {}};
                 if (schema == "pg_catalog") {
                     if (requested.name == roles_catalog::name || requested.name == publication_tables::name) {

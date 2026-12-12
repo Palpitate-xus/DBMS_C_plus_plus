@@ -7664,13 +7664,6 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
              s.transientTempTables.count(table))) {
             return temporaryPhysicalName(table);
         }
-        if (schema == "pg_temp" || schema == sessionTempSchemaName(s)) {
-            const string view = sessionTempSchemaName(s) + "." + table;
-            if (s.tempNamespaceCreated && g_engine.viewExists(s.currentDB, view))
-                return viewName(view);
-        } else if (schema.rfind("pg_temp_", 0) == 0) {
-            throw dbms::DbError("42P01", "relation does not exist: " + name);
-        }
         if (g_engine.schemaExists(s.currentDB, schema)) {
             string physical = schema == "public"
                 ? table : schema + "__" + table;
@@ -7709,7 +7702,7 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
     }
 
     const string& table = qualified.name;
-    const bool orderedCatalogPath = table == "pg_type" || s.tempNamespaceCreated;
+    const bool orderedCatalogPath = table == "pg_type";
     std::vector<std::string> entries;
     std::string temporarySchema;
     if (orderedCatalogPath) {
@@ -7729,10 +7722,6 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
         if (orderedCatalogPath && schema == temporarySchema &&
             (s.tempTables.count(table) || s.transientTempTables.count(table)))
             return temporaryPhysicalName(table);
-        if (orderedCatalogPath && schema == temporarySchema && s.tempNamespaceCreated) {
-            const string view = schema + "." + table;
-            if (g_engine.viewExists(s.currentDB, view)) return viewName(view);
-        }
         if (schema == "pg_catalog" || schema == "pg_temp" ||
             schema.rfind("pg_temp_", 0) == 0 ||
             !g_engine.schemaExists(s.currentDB, schema)) {

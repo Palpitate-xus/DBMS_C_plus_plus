@@ -75,45 +75,6 @@ def main():
         # Materialized views/CTAS have a separate completion-tag owner.
         assert controls == 54, controls
         assert not failures, failures
-        def read_id(connection, relation, expected):
-            result = runner.decode_wire_result(client.simple_query(
-                connection, 'SELECT id FROM ' + relation))
-            assert result[1] is None and result[0] == [[str(expected)]], (relation, result)
-
-        setup('CREATE VIEW tag_shadow AS SELECT 3 AS id')
-        setup('CREATE TEMP VIEW tag_shadow AS SELECT 7 AS id')
-        read_id(sock, 'tag_shadow', 7)
-        read_id(sock, 'pg_temp.tag_shadow', 7)
-        read_id(sock, (schema if reference else 'public') + '.tag_shadow', 3)
-        setup('CREATE OR REPLACE TEMP VIEW tag_shadow AS SELECT 8 AS id')
-        read_id(sock, 'tag_shadow', 8)
-        setup('DROP VIEW pg_temp.tag_shadow')
-        read_id(sock, 'tag_shadow', 3)
-        if server:
-            setup('BEGIN')
-            setup('CREATE TEMP VIEW tag_shadow AS SELECT 4 AS id')
-            read_id(sock, 'tag_shadow', 4)
-            setup('ROLLBACK')
-            read_id(sock, 'tag_shadow', 3)
-            setup('CREATE TEMP VIEW tag_shadow AS SELECT 5 AS id')
-            with socket.create_connection(('127.0.0.1', server['port']),
-                                          timeout=runner.wire_timeout()) as peer:
-                client.startup(peer, 'alice', 'info')
-                read_id(peer, 'tag_shadow', 3)
-                created = runner.decode_wire_result(client.simple_query(
-                    peer, 'CREATE TEMP VIEW tag_shadow AS SELECT 9 AS id'))
-                assert created[1] is None, created
-                read_id(peer, 'tag_shadow', 9)
-                read_id(sock, 'tag_shadow', 5)
-            setup('DISCARD TEMP')
-            read_id(sock, 'tag_shadow', 3)
-            setup('CREATE TEMP VIEW tag_shadow AS SELECT 6 AS id')
-            read_id(sock, 'tag_shadow', 6)
-            runner.restart_ours_after_crash(server, client)
-            sock = server['sock']
-            read_id(sock, 'tag_shadow', 3)
-            assert not list(Path(server['dir'], 'info', '.views').glob('pg_temp_*.tag_shadow.view'))
-        print('[TEMP VIEW] shadowing and cleanup passed')
         print('[VIEW COMMAND TAG] all 54 controls passed', flush=True)
     finally:
         if server:
