@@ -80,6 +80,12 @@ int main() {
         if (id == 3) assert(row.firstRow.front() == "");
         if (id == 4) assert(row.firstRow.front() == "O'Brien");
     }
+    assert(g_engine.createUDF(db, "native_insert_found", std::vector<std::string>{},
+        std::vector<std::string>{}, "BEGIN INSERT INTO native_nullable VALUES(5,'yes'); RETURN FOUND; END;",
+        'v', "plpgsql", "boolean") == dbms::DBStatus::OK);
+    assert(g_engine.callUDF(db, "native_insert_found", {}, value, &isNull) && value == "t" && !isNull);
+    const auto inserted = g_engine.plpgsqlQuery(db, "SELECT payload FROM native_nullable WHERE id=5");
+    assert(inserted.ok && inserted.rowCount == 1 && inserted.firstRow.front() == "yes");
     assert(g_engine.dropDatabase(db) == dbms::DBStatus::OK);
     cleanupTestDb(name);
     std::cout << "[STORED FUNCTION ATOMICITY] passed\n";

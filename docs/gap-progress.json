@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Set PL/pgSQL FOUND from completed writes and receive DML RETURNING INTO",
+      "gap_ids": ["FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/utils/plpgsql.cpp", "src/main.cpp", "src/commands/DmlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/stored_function_atomicity_test.cpp"],
+      "verification": [
+        "Use structured command completion for actual affected rows. Test zero-row mutations, conflicts, row triggers that suppress writes, default values, MERGE, and the difference between the primary command and an auxiliary CTE.",
+        "Compare one, zero and two returned rows, NULL, P0002 and P0003, savepoint rollback, and recovered data with the PostgreSQL 18.6 simple and extended protocol fixture. Check native ordinary INSERT independently.",
+        "Two 13-pair runs showed lower medians with overlapping observed ranges. Zero-row delete changed from 27.246 to 26.037 ms and from 28.864 to 24.411 ms. A 16-row insert changed from 55.677 to 51.883 ms and from 56.766 to 55.146 ms.",
+        "A three-row INSERT with sequence calls consumes all three values here versus two in PostgreSQL before P0003. A MERGE source that references a routine argument still returns 42703."
+      ]
+    },
+    {
       "issue": "2026-12-12 Resolve PL/pgSQL query output before assignment and record PERFORM results",
       "gap_ids": ["FUNC-06"],
       "status": "partial",

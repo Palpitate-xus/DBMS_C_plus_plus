@@ -14153,6 +14153,18 @@ static std::vector<std::string> runDerivedSubQuery(const std::string& rawSql, Se
     return answers;
 }
 
+static std::optional<size_t> mutationCountFromTag(std::string_view tag) {
+    for (const std::string_view prefix : {"INSERT 0 ", "UPDATE ", "DELETE ", "MERGE "}) {
+        if (tag.substr(0, prefix.size()) != prefix) continue;
+        size_t count = 0;
+        const auto end = tag.data() + tag.size();
+        const auto parsed = std::from_chars(tag.data() + prefix.size(), end, count);
+        if (parsed.ec == std::errc{} && parsed.ptr == end) return count;
+        break;
+    }
+    return std::nullopt;
+}
+
 // Run a derived-table / CTE inner SELECT through the full SQL dispatcher
 // with captured output, so arbitrary SELECT shapes (aggregates, GROUP BY,
 // joins, nested derived tables, scalar functions) work inside FROM (...)
@@ -14167,7 +14179,8 @@ static std::vector<std::string> runDerivedSubQueryFull(
     bool* outExecutionFailed = nullptr,
     std::string* outFailureText = nullptr,
     bool inheritCtes = true, size_t maxRows = 0,
-    std::optional<dbms::PreparedQueryRows>* outOwningRows = nullptr) {
+    std::optional<dbms::PreparedQueryRows>* outOwningRows = nullptr,
+    std::optional<size_t>* outMutationCount = nullptr) {
     struct StoredReferenceMaterializationScope {
         StoredReferenceMaterializationScope() { ++storedReferenceMaterializationDepth; }
         ~StoredReferenceMaterializationScope() { --storedReferenceMaterializationDepth; }
@@ -14180,6 +14193,7 @@ static std::vector<std::string> runDerivedSubQueryFull(
     if (outExecutionFailed) *outExecutionFailed = false;
     if (outFailureText) outFailureText->clear();
     if(outOwningRows)outOwningRows->reset();
+    if (outMutationCount) outMutationCount->reset();
     dbms::ScopedTypedResultCapture typedReceiver(outOwningRows!=nullptr,true);
     std::stringstream captured;
     QueryRowDemandScope demandScope(maxRows);
@@ -14204,6 +14218,11 @@ static std::vector<std::string> runDerivedSubQueryFull(
         if (outFailureText) *outFailureText = captured.str();
         return {};
     }
+    if (nestedResult.available && nestedResult.commandOnly) {
+        if (outMutationCount) *outMutationCount = mutationCountFromTag(nestedResult.commandTag);
+        return {};
+    }
+    if (nestedResult.available && nestedResult.columns.empty()) return {};
     std::vector<std::string> lines;
     {
         std::string ln;
@@ -14213,7 +14232,6 @@ static std::vector<std::string> runDerivedSubQueryFull(
             if (!t.empty()) lines.push_back(t);
         }
     }
-    if (nestedResult.available && nestedResult.columns.empty()) return {};
     if (lines.empty() &&
         (!nestedResult.available || nestedResult.columns.empty())) return {};
     // First non-empty line is the header (column names, space separated).
@@ -14244,8 +14262,8 @@ static std::vector<std::string> runDerivedSubQueryFull(
             }
         }
         if (valid) {
-            *outStructuredRows = nestedResult.rows;
-            *outStructuredNulls = nestedResult.nulls;
+            *outStructuredRows = std::move(nestedResult.rows);
+            *outStructuredNulls = std::move(nestedResult.nulls);
             if (outStructuredAvailable) *outStructuredAvailable = true;
         }
     }
@@ -43503,11 +43521,8 @@ int main(int argc, char* argv[]) {
                     for (size_t i = 0; i < result.columnCount; ++i)
                         result.firstRow.push_back(executed.nulls.front()[i] ? std::nullopt :
                             std::optional<string>{std::move(executed.rows.front()[i])});
-                } else if (!child && result.columnCount == 0) {
-                    const auto space = executed.commandTag.rfind(' ');
-                    if (space != std::string::npos)
-                        std::from_chars(executed.commandTag.data() + space + 1,
-                            executed.commandTag.data() + executed.commandTag.size(), result.rowCount);
+                } else if (executed.commandOnly) {
+                    result.rowCount = mutationCountFromTag(executed.commandTag).value_or(0);
                 }
                 if (options.captureOwningFirstRow && executed.typedRows && !executed.typedRows->empty())
                     result.firstOwningRow = std::move(executed.typedRows->front());
@@ -43582,11 +43597,12 @@ int main(int argc, char* argv[]) {
         bool structured = false, failed = false;
         string failureText;
         std::optional<dbms::PreparedQueryRows> owningRows;
+        std::optional<size_t> affectedRows;
         try {
             (void)runDerivedSubQueryFull(querySql, *activeSession, names, &types,
                 &rows, &nulls, &structured, &failed, &failureText,
                 options.purpose == dbms::PlPgsqlQueryOptions::Purpose::OrdinarySubquery,
-                options.maxRows, options.captureOwningFirstRow ? &owningRows : nullptr);
+                options.maxRows, options.captureOwningFirstRow ? &owningRows : nullptr, &affectedRows);
         } catch (const dbms::DbError& error) {
             result.sqlState = error.sqlState();
             result.message = error.message();
@@ -43613,6 +43629,11 @@ int main(int argc, char* argv[]) {
             }
             return result;
         }
+        if (affectedRows) {
+            result.rowCount = *affectedRows;
+            result.ok = true;
+            return result;
+        }
         // A successful body DML/DDL command without RETURNING has no row
         // descriptor. It must still reach the shared dispatcher (and undo
         // log), rather than falling back to the literal INSERT-only host.
@@ -43628,6 +43649,8 @@ int main(int argc, char* argv[]) {
                 expectsRows = !update->returning.empty();
             if (const auto* remove = dynamic_cast<const dbms::DeleteStmt*>(parsed.stmt.get()))
                 expectsRows = !remove->returning.empty();
+            if (const auto* merge = dynamic_cast<const dbms::MergeStmt*>(parsed.stmt.get()))
+                expectsRows = !merge->returning.empty();
         }
         // Legacy success diagnostics can look like a "header" to the
         // display fallback. They are not data or a real row descriptor.

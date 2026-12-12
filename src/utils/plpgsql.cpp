@@ -2112,100 +2112,111 @@ struct Interp {
     bool execSql(const std::string& stmtText,bool discardResult = false) {
         std::string sql = trimCopy(stmtText);
         if (sql.empty()) return true;
-        const size_t selectPos = findTopLevelSqlKeyword(sql, "select");
-        const size_t first = skipLeadingSqlTrivia(sql);
-        const bool selectStatement = selectPos == first ||
-            findTopLevelSqlKeyword(sql, "with") == first;
-        if (selectStatement && selectPos != std::string::npos) {
-            const size_t intoPos = findTopLevelSqlKeyword(sql, "into");
-            if (intoPos != std::string::npos) {
-                Scanner targets(sql);
-                targets.pos = intoPos + 4;
-                const bool strict = targets.matchKeyword("strict");
-                std::vector<std::string> intoVars;
-                size_t targetEnd = targets.pos;
-                while (true) {
-                    const std::string name = targets.ident();
-                    if (name.empty()) return fail("SELECT INTO: expected target variable", "42601");
-                    if (!vars.count(name)) {
-                        return fail("SELECT INTO: unknown target variable " + name, "42601");
-                    }
-                    intoVars.push_back(name);
-                    targetEnd = targets.pos;
-                    if (!targets.matchOp(",")) break;
+        const auto command = SQLParser::classify(sql);
+        const bool mutation = command == SqlCommand::Insert || command == SqlCommand::Update ||
+            command == SqlCommand::Delete || command == SqlCommand::Merge;
+        size_t intoPos = std::string::npos;
+        if (command == SqlCommand::Select) {
+            intoPos = findTopLevelSqlKeyword(sql, "into");
+        } else if (mutation) {
+            // INSERT INTO and MERGE INTO name the target. Only an INTO after
+            // the top-level RETURNING list belongs to the procedural receiver.
+            const size_t returning = findTopLevelSqlKeyword(sql, "returning");
+            if (returning != std::string::npos) {
+                const size_t afterReturning = returning + 9;
+                const size_t into = findTopLevelSqlKeyword(sql.substr(afterReturning), "into");
+                if (into != std::string::npos) intoPos = afterReturning + into;
+            }
+        }
+        if (intoPos != std::string::npos) {
+            Scanner targets(sql);
+            targets.pos = intoPos + 4;
+            const bool strict = targets.matchKeyword("strict");
+            std::vector<std::string> intoVars;
+            size_t targetEnd = targets.pos;
+            while (true) {
+                const std::string name = targets.ident();
+                if (name.empty()) return fail("SELECT INTO: expected target variable", "42601");
+                if (!vars.count(name)) {
+                    return fail("SELECT INTO: unknown target variable " + name, "42601");
                 }
-                // Keep every SQL clause and protected byte outside INTO.
-                // A space prevents concatenating SELECT/target expressions
-                // when INTO has no surrounding whitespace (e.g. INTO "n").
-                std::string prefix = sql.substr(0, intoPos);
-                std::string suffix = sql.substr(targetEnd);
-                if (!prefix.empty() && !suffix.empty() &&
-                    std::isspace(static_cast<unsigned char>(prefix.back())) &&
-                    std::isspace(static_cast<unsigned char>(suffix.front()))) {
-                    suffix.erase(0, 1);
-                } else if (!prefix.empty() && !suffix.empty() &&
-                           !std::isspace(static_cast<unsigned char>(prefix.back())) &&
-                           !std::isspace(static_cast<unsigned char>(suffix.front()))) {
-                    prefix += ' ';
+                intoVars.push_back(name);
+                targetEnd = targets.pos;
+                if (!targets.matchOp(",")) break;
+            }
+            // Keep every SQL clause and protected byte outside INTO.
+            // A space prevents concatenating SELECT/target expressions
+            // when INTO has no surrounding whitespace (e.g. INTO "n").
+            std::string prefix = sql.substr(0, intoPos);
+            std::string suffix = sql.substr(targetEnd);
+            if (!prefix.empty() && !suffix.empty() &&
+                std::isspace(static_cast<unsigned char>(prefix.back())) &&
+                std::isspace(static_cast<unsigned char>(suffix.front()))) {
+                suffix.erase(0, 1);
+            } else if (!prefix.empty() && !suffix.empty() &&
+                       !std::isspace(static_cast<unsigned char>(prefix.back())) &&
+                       !std::isspace(static_cast<unsigned char>(suffix.front()))) {
+                prefix += ' ';
+            }
+            const std::string rawQuery = trimCopy(prefix + suffix);
+            const std::string query = host.queryPrepared ? rawQuery : substitute(rawQuery, true);
+            if (host.queryPrepared || host.query) {
+                // The mutation receiver supplies its full RETURNING result.
+                const auto options = PlPgsqlQueryOptions{mutation ? size_t{0} : strict ? size_t{2} : size_t{1}};
+                const PlPgsqlQueryResult result = host.queryPrepared
+                    ? host.queryPrepared(rawQuery, bindings(), options) : host.query(query, options);
+                if (!result.ok) {
+                    return fail(result.message.empty() ? "SELECT INTO failed" : result.message,
+                                result.sqlState);
                 }
-                const std::string rawQuery = trimCopy(prefix + suffix);
-                const std::string query = host.queryPrepared ? rawQuery : substitute(rawQuery, true);
-                if (host.queryPrepared || host.query) {
-                    const auto options = PlPgsqlQueryOptions{strict ? size_t{2} : size_t{1}};
-                    const PlPgsqlQueryResult result = host.queryPrepared
-                        ? host.queryPrepared(rawQuery, bindings(), options) : host.query(query, options);
-                    if (!result.ok) {
-                        return fail(result.message.empty() ? "SELECT INTO failed" : result.message,
-                                    result.sqlState);
-                    }
-                    if (result.rowCount && result.firstRow.size() != result.columnCount) {
-                        return fail("SELECT INTO: invalid host result shape");
-                    }
-                    if (strict && !result.rowCount) return fail("query returned no rows", "P0002");
-                    if (strict && result.rowCount > 1) return fail("query returned more than one row", "P0003");
-                    for (size_t i = 0; i < intoVars.size(); ++i) {
-                        const auto value = result.rowCount && i < result.firstRow.size()
-                            ? result.firstRow[i] : std::nullopt;
-                        const std::string sourceType = i < result.columnTypes.size()
-                            ? result.columnTypes[i] : "unknown";
-                        if (!assignValue(intoVars[i], value, sourceType)) return false;
-                    }
-                    vars["found"] = result.rowCount ? "t" : "f";
-                    nullVars.erase("found");
-                    return true;
+                if (result.rowCount && result.firstRow.size() != result.columnCount) {
+                    return fail("SELECT INTO: invalid host result shape");
                 }
-                if (!host.selectInto) return fail("SELECT INTO unsupported by host");
-                if (strict) return fail("SELECT INTO STRICT requires a row-count-aware host", "0A000");
-                // Compatibility adapter: the historical callback accepts
-                // SELECT-rest, not the whole SELECT. It cannot represent a
-                // per-cell NULL bitmap or count multiple rows.
-                const size_t querySelect = findTopLevelSqlKeyword(query, "select");
-                if (querySelect != skipLeadingSqlTrivia(query)) {
-                    return fail("CTE SELECT INTO requires a complete-query host", "0A000");
+                if (strict && !result.rowCount) return fail("query returned no rows", "P0002");
+                if ((strict || mutation) && result.rowCount > 1) return fail("query returned more than one row", "P0003");
+                for (size_t i = 0; i < intoVars.size(); ++i) {
+                    const auto value = result.rowCount && i < result.firstRow.size()
+                        ? result.firstRow[i] : std::nullopt;
+                    const std::string sourceType = i < result.columnTypes.size()
+                        ? result.columnTypes[i] : "unknown";
+                    if (!assignValue(intoVars[i], value, sourceType)) return false;
                 }
-                const int rc = host.selectInto(trimCopy(query.substr(querySelect + 6)), intoVars, vars);
-                if (rc != 0 && rc != 1) return fail("SELECT INTO failed");
-                for (const auto& v : intoVars) {
-                    if (rc == 1) { vars[v] = "null"; nullVars.insert(v); }
-                    else nullVars.erase(v);
-                }
-                vars["found"] = rc ? "f" : "t";
+                vars["found"] = result.rowCount ? "t" : "f";
                 nullVars.erase("found");
                 return true;
             }
+            if (mutation) return fail("RETURNING INTO requires a complete-query host", "0A000");
+            if (!host.selectInto) return fail("SELECT INTO unsupported by host");
+            if (strict) return fail("SELECT INTO STRICT requires a row-count-aware host", "0A000");
+            // Compatibility adapter: the historical callback accepts
+            // SELECT-rest, not the whole SELECT. It cannot represent a
+            // per-cell NULL bitmap or count multiple rows.
+            const size_t querySelect = findTopLevelSqlKeyword(query, "select");
+            if (querySelect != skipLeadingSqlTrivia(query)) {
+                return fail("CTE SELECT INTO requires a complete-query host", "0A000");
+            }
+            const int rc = host.selectInto(trimCopy(query.substr(querySelect + 6)), intoVars, vars);
+            if (rc != 0 && rc != 1) return fail("SELECT INTO failed");
+            for (const auto& v : intoVars) {
+                if (rc == 1) { vars[v] = "null"; nullVars.insert(v); }
+                else nullVars.erase(v);
+            }
+            vars["found"] = rc ? "f" : "t";
+            nullVars.erase("found");
+            return true;
         }
-        if (host.queryPrepared || (discardResult && host.query)) {
+        if (host.queryPrepared || ((discardResult || mutation) && host.query)) {
             const auto result = host.queryPrepared ? host.queryPrepared(sql, bindings(), {})
                 : host.query(substitute(sql, true), {});
             if (!result.ok) return fail(result.message, result.sqlState);
             // SPI executes before reporting a missing destination: volatile
             // sequence effects are not suppressed, and execution errors keep
             // their original SQLSTATE. Empty results still have a descriptor.
-            if (discardResult) {
+            if (!discardResult && result.columnCount)
+                return fail("query has no destination for result data", "42601");
+            if (discardResult || mutation) {
                 vars["found"] = result.rowCount ? "t" : "f";
                 nullVars.erase("found");
-            } else if (result.columnCount) {
-                return fail("query has no destination for result data","42601");
             }
             return true;
         }

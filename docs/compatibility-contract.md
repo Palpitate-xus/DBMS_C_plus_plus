@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="plpgsql-mutation-found"></a>
+
+## 2026-12-12 · 函数可检查写入是否改动了记录
+
+在已支持的普通表 `INSERT`、`UPDATE`、`DELETE` 和 `MERGE` 中，PL/pgSQL 按主命令实际改动的行更新 `FOUND`。没有目标行、冲突跳过或行级触发器取消写入时，`FOUND` 为假。主命令为零行时，独立 CTE 中的写入也不会改变这个结果。
+
+`RETURNING ... INTO` 可以把一行的结果赋给标量变量。无行时赋空值，`STRICT` 无行报 `P0002`。修改语句返回多行时，普通和严格模式都报 `P0003`，调用失败时撤销本次写入。原生接口已核对其支持的普通 `INSERT`。[验证范围](test-report.md#plpgsql-mutation-found-20261212)
+
 <a id="plpgsql-literal-assignment"></a>
 
 ## 2026-12-12 · 函数内查询的字符串和空值赋值

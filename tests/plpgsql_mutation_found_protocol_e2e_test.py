@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""PL/pgSQL FOUND and RETURNING INTO follow actual writes."""
+
+import socket
+import sys
+
+from compat import pg_diff_runner as runner
+from session_setting_functions_protocol_e2e_test import Wire
+
+
+def create_fixture(wire):
+    q = wire.command
+    q("CREATE TABLE found_rows(id int PRIMARY KEY, qty int NOT NULL)", "CREATE TABLE")
+    q("INSERT INTO found_rows VALUES (1,10)", "INSERT 0 1")
+    q("CREATE TABLE found_skipped(id int DEFAULT 3 PRIMARY KEY, qty int DEFAULT 1)", "CREATE TABLE")
+    q("INSERT INTO found_skipped VALUES (1,10)", "INSERT 0 1")
+    q("CREATE TABLE found_audit(event text)", "CREATE TABLE")
+    q("CREATE SEQUENCE found_returning_seq", "CREATE SEQUENCE")
+    q("""CREATE FUNCTION suppress_found_row() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO found_audit VALUES (TG_OP); RETURN NULL; END $$""", "CREATE FUNCTION")
+    for event in ("INSERT", "UPDATE", "DELETE"):
+        q(f"CREATE TRIGGER found_skip_{event.lower()} BEFORE {event} ON found_skipped "
+          "FOR EACH ROW EXECUTE FUNCTION suppress_found_row()", "CREATE TRIGGER")
+    q("""CREATE FUNCTION mutation_found_core() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE score int := 0;
+        BEGIN
+          INSERT INTO found_rows VALUES (2,20);
+          IF FOUND THEN score := score + 1; END IF;
+          INSERT INTO found_rows VALUES (2,0) ON CONFLICT DO NOTHING;
+          IF NOT FOUND THEN score := score + 2; END IF;
+          PERFORM 1;
+          INSERT INTO found_rows VALUES (2,0)
+            ON CONFLICT(id) DO UPDATE SET qty=99 WHERE false;
+          IF NOT FOUND THEN score := score + 4; END IF;
+          INSERT INTO found_rows VALUES (2,22) ON CONFLICT(id) DO UPDATE SET qty=excluded.qty;
+          IF FOUND THEN score := score + 128; END IF;
+          UPDATE found_rows SET qty=qty+1 WHERE id=2;
+          IF FOUND THEN score := score + 8; END IF;
+          UPDATE found_rows SET qty=99 WHERE id=0;
+          IF NOT FOUND THEN score := score + 16; END IF;
+          DELETE FROM found_rows WHERE id=2;
+          IF FOUND THEN score := score + 32; END IF;
+          DELETE FROM found_rows WHERE id=2;
+          IF NOT FOUND THEN score := score + 64; END IF;
+          RETURN score;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION mutation_found_skip() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE score int := 0;
+        BEGIN
+          PERFORM 1; INSERT INTO found_skipped DEFAULT VALUES;
+          IF NOT FOUND THEN score := score + 1; END IF;
+          PERFORM 1; UPDATE found_skipped SET qty=20 WHERE id=1;
+          IF NOT FOUND THEN score := score + 2; END IF;
+          PERFORM 1; DELETE FROM found_skipped WHERE id=1;
+          IF NOT FOUND THEN score := score + 4; END IF;
+          RETURN score;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION mutation_found_merge() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE score int := 0; new_amount int;
+        BEGIN
+          MERGE INTO found_rows t USING (VALUES (1)) s(id) ON t.id=s.id
+            WHEN MATCHED THEN UPDATE SET qty=t.qty+1;
+          IF FOUND THEN score := score + 1; END IF;
+          MERGE INTO found_rows t USING (VALUES (8)) s(id) ON t.id=s.id
+            WHEN MATCHED THEN DELETE;
+          IF NOT FOUND THEN score := score + 2; END IF;
+          MERGE INTO found_rows t USING (VALUES (8)) s(id) ON t.id=s.id
+            WHEN NOT MATCHED THEN INSERT VALUES (s.id,40) RETURNING t.qty INTO new_amount;
+          IF FOUND THEN score := score + new_amount; END IF;
+          RETURN score;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION mutation_found_cte() RETURNS bool LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM 1;
+          WITH auxiliary AS (INSERT INTO found_rows VALUES(7,70) RETURNING id)
+            UPDATE found_rows SET qty=0 WHERE id=0;
+          RETURN FOUND;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION mutation_found_returning(mode int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE v int := 89;
+        BEGIN
+          IF mode = 1 THEN
+            UPDATE found_rows SET qty=qty+2 WHERE id=1 RETURNING qty INTO v;
+            IF NOT FOUND THEN RETURN -1; END IF;
+          ELSIF mode = 2 THEN
+            PERFORM 1;
+            DELETE FROM found_rows WHERE id=0 RETURNING qty INTO v;
+            IF FOUND OR v IS NOT NULL THEN RETURN -2; END IF;
+          ELSIF mode = 3 THEN
+            DELETE FROM found_rows WHERE id=0 RETURNING qty INTO STRICT v;
+          ELSIF mode = 4 THEN
+            INSERT INTO found_rows VALUES (90,nextval('found_returning_seq')),
+              (91,nextval('found_returning_seq')) RETURNING qty INTO v;
+          ELSE
+            INSERT INTO found_rows VALUES (11,110) RETURNING qty INTO v;
+            IF NOT FOUND OR v <> 110 THEN RETURN -3; END IF;
+            DELETE FROM found_rows WHERE id=11 RETURNING NULL::int INTO v;
+            IF NOT FOUND OR v IS NOT NULL THEN RETURN -4; END IF;
+            RETURN 110;
+          END IF;
+          RETURN v;
+        END $$""", "CREATE FUNCTION")
+
+
+def verify(wire):
+    q = wire.command
+    for function, expected, oid in (("mutation_found_core()", "255", 23),
+                                   ("mutation_found_skip()", "7", 23),
+                                   ("mutation_found_merge()", "43", 23),
+                                   ("mutation_found_cte()", "f", 16),
+                                   ("mutation_found_returning(1)", "13", 23),
+                                   ("mutation_found_returning(2)", None, 23),
+                                   ("mutation_found_returning(5)", "110", 23)):
+        wire.query(f"SELECT {function} AS v", rows=[(expected,)], fields=[("v", oid)])
+    wire.query("SELECT id,qty FROM found_skipped", rows=[("1", "10")])
+    wire.query("SELECT event FROM found_audit ORDER BY event", tag="SELECT 3",
+               rows=[("DELETE",), ("INSERT",), ("UPDATE",)])
+    wire.query("SELECT mutation_found_returning(3) AS v", tag=None, state="P0002")
+    wire.query("SELECT mutation_found_returning(4) AS v", tag=None, state="P0003")
+    wire.query("SELECT nextval('found_returning_seq') AS v", rows=[("3",)], fields=[("v", 20)])
+    query = "SELECT id,qty FROM found_rows ORDER BY id"
+    rows = [("1", "13"), ("7", "70"), ("8", "40")]
+    wire.query(query, tag="SELECT 3", rows=rows)
+
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_multirow", "SAVEPOINT", b"T")
+    wire.query("SELECT mutation_found_returning(4) AS v", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_multirow", "ROLLBACK", b"T")
+    wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], ready=b"T", fields=[("v", 23)])
+    return query, rows
+
+
+def main():
+    args = set(sys.argv[1:])
+    assert args <= {"--reference18", "--extended"}, args
+    reference = "--reference18" in args
+    client = runner.load_protocol_client()
+    server = None
+    if reference:
+        host, port, user, database, password = runner._reference_connection_settings()
+        sock = socket.create_connection((host, port), timeout=runner.wire_timeout())
+        client.startup_reference(sock, user, database, password)
+        runner.verify_reference_version(client, sock)
+    else:
+        server = runner.start_ours(client)
+        sock = server["sock"]
+    try:
+        wire = Wire(client, sock, extended="--extended" in args)
+        create_fixture(wire)
+        query, rows = verify(wire)
+        if server:
+            runner.restart_ours_after_crash(server, client)
+            wire.sock = server["sock"]
+        else:
+            wire.command("ROLLBACK", "ROLLBACK")
+        wire.query(query, tag="SELECT 3", rows=rows)
+        wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
+        print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")
+    finally:
+        if server:
+            runner.stop_ours(server)
+        else:
+            sock.close()
+
+
+if __name__ == "__main__":
+    main()

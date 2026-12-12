@@ -2,6 +2,25 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="plpgsql-mutation-found-20261212"></a>
+
+## 2026-12-12 · 函数按实际改动的记录设置 `FOUND`
+
+普通与扩展协议都用 PostgreSQL 18.6 对照。专项依次检查普通插入、冲突跳过、冲突转更新、成功及零行的更新和删除、默认值插入、触发器取消写入、普通 `MERGE` 和写入 CTE。先将 `FOUND` 设为真再运行零行命令，验证状态会恢复为假。三次被行级触发器取消的写入各自留下审计记录，主表的行值保持原样。写入 CTE 成功插入时，零行的主更新仍得到假。原生 C++ 测试另核对直接调用函数后的 `INSERT` 状态和实际记录。上一版 `25562774` 在核心 `FOUND` 用例返回了错误的结果。
+
+单行 `RETURNING INTO` 检查插入、更新、删除和合并。删除返回一行 SQL 空值时，`FOUND` 仍为真。无行严格模式返回 `P0002`，两行即使未写 `STRICT` 也返回 `P0003`，并撤销已执行的写入。保存点回滚后可以继续更新。本库强制重启后恢复已提交的记录。PostgreSQL 用事务回滚对照重启步骤。
+
+本库的两种协议专项、20 项相邻协议回归和 4 项 C++ 回归通过。本轮运行了这些专项测试。
+
+另有两个仍存在差异的探针。三行 `INSERT ... RETURNING INTO` 在两库都报 `P0003` 且表中无残留。本库在报错前用了三个序列值，PostgreSQL 只用了两个。`MERGE` 的 `USING (VALUES(key_wanted))` 引用函数参数时，本库返回 `42703`，PostgreSQL 插入了参数指定的值。这些用例界定了返回结果的处理范围和待补齐的变量绑定。
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [C++ 测试](../tests/stored_function_atomicity_test.cpp) · [耗时对照](performance-report-2026-10-30.md#plpgsql-mutation-found-cost-20261212)
+
 <a id="plpgsql-literal-assignment-20261212"></a>
 
 ## 2026-12-12 · 函数内的字符串赋值和错误回滚
@@ -10,7 +29,7 @@
 
 协议测试对照 PostgreSQL 18.6，检查普通文本、带引号的文本、空字符串、文本 `null` 和 SQL 空值。在保存点内触发转换错误并回滚，执行一次成功写入后强制终止本库。重新连接时只见先前已提交的记录，函数仍可正常调用。PostgreSQL 用显式回滚对照重启步骤。
 
-原生和协议专项均执行了两条 `PERFORM`。先查到实际记录，检查 `FOUND` 为真，再查询无匹配的条件，检查 `FOUND` 恢复为假。上一版遗漏了这两次更新。另用简单协议对照了 DML 之后的 `FOUND`。成功插入、零行删除、成功删除三个探针在 PostgreSQL 18.6 依次返回真、假、真，本库依次返回假、真、假。这三个操作都实际执行，最后两库中的测试表都为空。
+原生和协议专项均执行了两条 `PERFORM`。先查到实际记录，检查 `FOUND` 为真，再查询无匹配的条件，检查 `FOUND` 恢复为假。上一版遗漏了这两次更新。该版本也复现了 DML 没有更新 `FOUND`，后续版本已修复受测的写入路径。[写入状态对照](#plpgsql-mutation-found-20261212)
 
 普通和扩展协议专项均通过，本库另通过 14 组相邻协议回归和 6 项 C++ 测试。
 

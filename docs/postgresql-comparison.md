@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 写入结果与函数内的状态
+
+PostgreSQL 用实际受影响的行设置 PL/pgSQL 的 `FOUND`，`RETURNING INTO` 在修改语句返回多行时报告错误。SQLite 的 `sqlite3_changes()` 统计最近一条直接修改的行数，触发器内的额外写入有独立的计数。DuckDB 的 `MERGE` 可以用 `RETURNING` 返回实际改过的行。[PostgreSQL 函数语句](https://www.postgresql.org/docs/18/plpgsql-statements.html) · [SQLite 写入行数](https://www.sqlite.org/c3ref/changes.html) · [DuckDB MERGE](https://duckdb.org/docs/stable/sql/statements/merge_into)
+
+本库复用写入执行器已经生成的命令结果来传递实际行数，并在接收 `RETURNING` 结果时执行行数检查。独立 CTE 和触发器的写入结果仍由各自的命令处理。[测试](test-report.md#plpgsql-mutation-found-20261212) · [耗时](performance-report-2026-10-30.md#plpgsql-mutation-found-cost-20261212)
+
 ## 2026-12-12 · 查询输出和函数变量的类型转换
 
 PostgreSQL 为 `SELECT` 输出确定类型后，把仍无法推断的输出定为 `text`。PL/pgSQL 把查询结果赋给变量时，再按变量的类型转换。SQLite 把无法解析出整数前缀的文本直接转为零。DuckDB 在文本无法转换为目标类型时可以返回转换错误。[PostgreSQL 查询输出实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_target.c#L262-L290) · [PostgreSQL 函数赋值](https://www.postgresql.org/docs/18/plpgsql-statements.html) · [SQLite CAST](https://www.sqlite.org/lang_expr.html#castexpr) · [DuckDB 类型转换](https://duckdb.org/docs/stable/sql/data_types/typecasting)

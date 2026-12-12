@@ -1,10 +1,14 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 函数可按实际写入行数更新状态
+
+受测的普通表插入、更新、删除和合并把执行结果交给 PL/pgSQL，主命令的真实行数决定 `FOUND`。`RETURNING INTO` 可接收单行，部分写入遇到行数错误后会一起撤销。`FUNC-06` 保持部分实现。[测试](test-report.md#plpgsql-mutation-found-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-mutation-found-cost-20261212)
+
 ## 2026-12-12 · 函数里的字符串输出可交给变量转换
 
 函数内的 `SELECT` 在读取前将未确定类型的输出归为文本，随后通过原有的赋值规则转换成目标类型。`PERFORM` 查询完成后据实际行数设置 `FOUND`。测试区分无行、多行、SQL 空值和真实文本，并核对失败前写入的回滚。`FUNC-06` 仍为部分实现。[测试](test-report.md#plpgsql-literal-assignment-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-literal-assignment-cost-20261212)
 
-函数内部的插入和删除仍存在 `FOUND` 差异，成功写入及零行删除均已与 PostgreSQL 18.6 对照复现。[探针结果](test-report.md#plpgsql-literal-assignment-20261212)
+该版本发现函数内写入没有更新 `FOUND`，后续版本已修复并对照验证。[修复结果](test-report.md#plpgsql-mutation-found-20261212)
 
 ## 2026-12-12 · 自动提交结束时恢复函数里的临时搜索路径
 

@@ -2985,8 +2985,8 @@ void publishMutationCount(const std::string& command, size_t affectedRows) {
     g_lastDmlResult.available = true;
     g_lastDmlResult.metadataOnly = true;
     g_lastDmlResult.commandOnly = true;
-    g_lastDmlResult.commandTag =
-        command + " " + std::to_string(affectedRows);
+    g_lastDmlResult.commandTag = (command == "INSERT" ? "INSERT 0 " : command + " ") +
+        std::to_string(affectedRows);
 }
 
 
@@ -4126,8 +4126,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             return true;
         }
         const DBStatus status = g_engine.insertDefaultValues(
-            s.currentDB, resolvedTable, table,
-            stmt.returning.empty() ? nullptr : &insertedRows,virtualRows.output(),true);
+            s.currentDB, resolvedTable, table, &insertedRows, virtualRows.output(), true);
         if (status == DBStatus::DUPLICATE_KEY && ignoreDuplicate) {
             std::cout << "INSERT 0 0 (ON CONFLICT DO NOTHING)" << std::endl;
             if (!stmt.returning.empty()) {
@@ -4141,6 +4140,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                           << std::endl;
                 return true;
             }
+            if (stmt.returning.empty()) publishMutationCount("INSERT", 0);
             return false;
         }
         if (status != DBStatus::OK) {
@@ -4148,7 +4148,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                       << sqlstateForDBStatus(status) << ")" << std::endl;
             return true;
         }
-        std::cout << "INSERT 0 1" << std::endl;
+        std::cout << "INSERT 0 " << insertedRows.size() << std::endl;
         if (!stmt.returning.empty()) {
             if (!returningExecution->publish(
                     insertedReturningImages(insertedRows,&virtualRows),
@@ -4160,6 +4160,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                       << std::endl;
             return true;
         }
+        if (stmt.returning.empty()) publishMutationCount("INSERT", insertedRows.size());
         return false;
     }
 
@@ -4437,6 +4438,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                   << std::endl;
         return true;
     }
+    if (stmt.returning.empty()) publishMutationCount("INSERT", inserted);
     return false;
 }
 
