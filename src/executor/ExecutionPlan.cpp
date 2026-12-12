@@ -308,6 +308,7 @@ struct PreparedSelectState {
     std::vector<QueryColumnBinding> groupDependentColumns;
     std::set<size_t> groupDependentRanges;
     std::vector<const Expr*> groupedChildren;
+    size_t redundantGroupKeys = 0;
 
     void requireGroupedColumn(const ColumnRefExpr& column) {
         const auto& binding = *column.binding;
@@ -319,7 +320,12 @@ struct PreparedSelectState {
         if (!groupDependentRanges.count(binding.sourceOrdinal))
             throw DbError("42803", "column " + SQLParser::quoteIdentifier(column.column) +
                 " must appear in GROUP BY or be used in an aggregate function");
-        if (std::none_of(groupDependentColumns.begin(), groupDependentColumns.end(), matches))
+        addGroupDependentColumn(binding);
+    }
+    void addGroupDependentColumn(const QueryColumnBinding& binding) {
+        if (std::none_of(groupDependentColumns.begin(), groupDependentColumns.end(), [&](const auto& entry) {
+                return entry.sourceOrdinal == binding.sourceOrdinal && entry.columnOrdinal == binding.columnOrdinal;
+            }))
             groupDependentColumns.push_back(binding);
     }
     std::vector<prepared_window_detail::Producer> windows;
@@ -2284,8 +2290,19 @@ public:
         std::map<std::string, std::string> result;
         if (!state_->groupSets.empty())
             result.emplace("groupingSets", std::to_string(state_->groupSets.size()));
-        if (!state_->groupSets.empty() && !state_->projectedPhysicalColumns.empty())
-            result.emplace("groupInput", "selected integer columns");
+        if (!state_->groupSets.empty() && !state_->projectedPhysicalColumns.empty()) {
+            bool onlyIntegers = true;
+            for (size_t i = 0; i < state_->projectedPhysicalColumns.size(); ++i) {
+                if (!state_->projectedPhysicalColumns[i]) continue;
+                const auto& field = state_->schema.cols.at(i);
+                if (field.isArray || field.isUnsigned || field.isVariableLength || !field.domainName.empty() ||
+                    !isSignedIntegerOrderType(ExprHelper::canonicalResultTypeName(field.dataType))) {
+                    onlyIntegers = false;
+                    break;
+                }
+            }
+            result.emplace("groupInput", onlyIntegers ? "selected integer columns" : "selected columns");
+        }
         if (integerSpoolRows_) {
             result.emplace("integerDistinctSort", integerSpilled_ ? "external merge" : "memory");
             result.emplace("integerDistinctSpoolRows", std::to_string(integerSpoolRows_));
@@ -2301,6 +2318,8 @@ public:
             result.emplace("groupSpillBytes", std::to_string(spillBytes_));
             result.emplace("groupSpilledRows", std::to_string(spilledRows_));
         }
+        if (state_->redundantGroupKeys)
+            result.emplace("redundantGroupKeys", std::to_string(state_->redundantGroupKeys));
         return result;
     }
     std::vector<Operator*> preparedPlanChildren() const override { return {child_.get()}; }
@@ -3864,6 +3883,25 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
 
 // Bind the grouping tree against the same expression and range identities as
 // the typed row producer. The parser's key occurrences are not set identities.
+static std::vector<size_t> groupingPrimaryKey(const TableSchema& schema) {
+    if (!schema.pkColIndices.empty()) return schema.pkColIndices;
+    std::vector<size_t> primary;
+    for (size_t i = 0; i < schema.len(); ++i)
+        if (schema.cols[i].isPrimaryKey) primary.push_back(i);
+    return primary;
+}
+
+bool QueryPlanner::groupingCoversPrimaryKey(const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal) {
+    const auto primary = groupingPrimaryKey(schema);
+    return !primary.empty() && std::all_of(primary.begin(), primary.end(), [&](size_t index) {
+        return std::any_of(select.groupBy.begin(), select.groupBy.end(), [&](const auto& key) {
+            const auto* ref = dynamic_cast<const ColumnRefExpr*>(key.get());
+            return ref && ref->binding && !ref->binding->scopeDepth && !ref->binding->mergedUsing &&
+                ref->binding->sourceOrdinal == sourceOrdinal && ref->binding->columnOrdinal == index;
+        });
+    });
+}
+
 static void prepareGroupingRoles(PreparedSelectState& state) {
     auto& select = state.select();
     if (!select.groupingClause) return;
@@ -3935,23 +3973,38 @@ static void prepareGroupingRoles(PreparedSelectState& state) {
                 [&](const auto& set) { return std::binary_search(set.begin(), set.end(), i); }))
             commonColumns[column->sourceOrdinal].insert(column->columnOrdinal);
     }
+    std::map<size_t, std::vector<size_t>> keysEligibleForPruning;
     for (const auto& [ordinal, grouped] : commonColumns) {
         const auto& range = inputRange(ordinal);
         if (range.relationName.empty() || range.cteStatement || range.viewQuery || !range.source ||
             range.source->type != FromItem::Type::Table) continue;
-        const auto physical = range.relationSchema.empty() || range.relationSchema == "public" ? range.relationName
+        const auto* session = currentSession();
+        const bool temporary = session && (range.relationSchema == sessionTempSchemaName(*session) ||
+                                            range.relationSchema == "pg_temp");
+        const auto physical = temporary ? tempTablePrefix(*session, range.relationName)
+            : range.relationSchema.empty() || range.relationSchema == "public" ? range.relationName
             : range.relationSchema + "__" + range.relationName;
         const auto schema = state.engine->getTableSchema(state.dbname, physical);
-        auto primary = schema.pkColIndices;
-        if (primary.empty()) for (size_t i = 0; i < schema.cols.size(); ++i)
-            if (schema.cols[i].isPrimaryKey) primary.push_back(i);
-        if (!primary.empty() && std::all_of(primary.begin(), primary.end(),
-                [&](size_t position) { return grouped.count(position); }))
-            state.groupDependentRanges.insert(ordinal);
+        if (schema.tablename != physical || schema.len() != range.columns.size()) continue;
+        auto primary = groupingPrimaryKey(schema);
+        if (primary.empty() || !std::all_of(primary.begin(), primary.end(),
+                [&](size_t position) { return grouped.count(position); })) continue;
+        state.groupDependentRanges.insert(ordinal);
+        // Integer equality is the same for the grouping keys and the primary
+        // index. Traditional inheritance can repeat a parent's key across heaps.
+        if (!clause.explicitSets && state.groupSets.size() == 1 && grouped.size() > primary.size() &&
+            schema.partitionType == TableSchema::PartitionType::None &&
+            (range.source->only || inheritedTableDescendants(*state.engine, state.dbname, physical).empty()) &&
+            std::all_of(primary.begin(), primary.end(), [&](size_t position) {
+                const auto& column = schema.cols.at(position);
+                return !column.isArray && !column.isUnsigned && !column.isVariableLength && column.domainName.empty() &&
+                    isSignedIntegerOrderType(ExprHelper::canonicalResultTypeName(column.dataType));
+            })) keysEligibleForPruning.emplace(ordinal, std::move(primary));
     }
     // No aggregate input is visited here: it still reads the original row,
     // not the grouped output. GROUPING() distinguishes a missing key from
     // a present key whose actual value was SQL NULL.
+    std::set<size_t> requiredGroupOutputs;
     const auto validate = [&](Expr* root) {
         visitPreparedAggregateExpression(root, [&](Expr* value) {
             if (auto* call = dynamic_cast<FunctionCallExpr*>(value)) {
@@ -3970,7 +4023,8 @@ static void prepareGroupingRoles(PreparedSelectState& state) {
             }
             if (const auto match = keyIds.find(state.identity(value)); match != keyIds.end()) {
                 auto& key = state.groupKeys.at(match->second);
-                if (!key.inputColumn && std::find(key.targets.begin(), key.targets.end(), value) == key.targets.end())
+                if (key.inputColumn) requiredGroupOutputs.insert(match->second);
+                else if (std::find(key.targets.begin(), key.targets.end(), value) == key.targets.end())
                     key.targets.push_back(value);
                 return false;
             }
@@ -3987,6 +4041,26 @@ static void prepareGroupingRoles(PreparedSelectState& state) {
     validate(select.having.get());
     for (auto& key : state.keys) if (key.target == PreparedSelectState::noTarget) validate(key.expression);
     visitPreparedWindowKeys(state, validate);
+    if (keysEligibleForPruning.empty() || !state.groupMasks.empty()) return;
+    std::vector<PreparedSelectState::GroupKey> reduced;
+    reduced.reserve(state.groupKeys.size());
+    for (size_t i = 0; i < state.groupKeys.size(); ++i) {
+        auto& key = state.groupKeys[i];
+        if (const auto& column = key.inputColumn; column && !column->mergedUsing) {
+            const auto index = keysEligibleForPruning.find(column->sourceOrdinal);
+            if (index != keysEligibleForPruning.end() &&
+                std::find(index->second.begin(), index->second.end(), column->columnOrdinal) == index->second.end()) {
+                if (requiredGroupOutputs.count(i)) state.addGroupDependentColumn(*column);
+                ++state.redundantGroupKeys;
+                continue;
+            }
+        }
+        reduced.push_back(std::move(key));
+    }
+    state.groupKeys = std::move(reduced);
+    auto& set = state.groupSets.front();
+    set.clear();
+    for (size_t i = 0; i < state.groupKeys.size(); ++i) set.push_back(i);
 }
 
 static bool isSingleColumnPrimaryKey(const TableSchema&, const std::string&);
@@ -7215,7 +7289,8 @@ static bool supportsStoredAggregateHeap(const TableSchema& schema) {
         !schema.rowLevelSecurity && !schema.forceRowLevelSecurity;
 }
 
-static std::vector<bool> storedGroupingColumns(const SelectStmt&, const TableSchema&, size_t source);
+static std::vector<bool> storedGroupingColumns(const SelectStmt&, const TableSchema&, size_t source,
+    const std::vector<PreparedSelectState::GroupKey>* effectiveKeys = nullptr);
 
 bool QueryPlanner::usesStoredHeapAggregateSource(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal) {
@@ -8796,12 +8871,14 @@ static bool visitBoundInputColumns(Expr* expression, const TableSchema& schema, 
     return complete;
 }
 
-static std::vector<bool> storedGroupingColumns(const SelectStmt& select, const TableSchema& schema, size_t source) {
+static std::vector<bool> storedGroupingColumns(const SelectStmt& select, const TableSchema& schema, size_t source,
+        const std::vector<PreparedSelectState::GroupKey>* effectiveKeys) {
     if (!supportsProjectedGrouping(select)) return {};
     std::vector<bool> columns(schema.len(), false);
     const auto record = [&](const ColumnRefExpr& column) {
         const auto index = column.binding->columnOrdinal;
-        if (!boundStoredPredicateColumn(&column, schema, source) || !storedIntegerField(schema, index)) return false;
+        if (!boundStoredPredicateColumn(&column, schema, source) ||
+            (!effectiveKeys && !storedIntegerField(schema, index))) return false;
         columns[index] = true;
         return true;
     };
@@ -8825,13 +8902,17 @@ static std::vector<bool> storedGroupingColumns(const SelectStmt& select, const T
         return visit(expression);
     };
     for (const auto& item : select.selectList) if (!visit(item.expr.get())) return {};
-    for (const auto& item : select.groupBy) if (!key(item.get(), false)) return {};
+    if (effectiveKeys) {
+        for (const auto& item : *effectiveKeys) if (!visit(item.expression)) return {};
+    } else {
+        for (const auto& item : select.groupBy) if (!key(item.get(), false)) return {};
+    }
     for (const auto& item : select.orderBy) if (!key(item.expr.get(), true)) return {};
     if (!visit(select.whereClause.get()) || !visit(select.having.get())) return {};
     return columns;
 }
 
-bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select) {
+bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select, bool primaryKeyContext) {
     if (!supportsProjectedGrouping(select)) return false;
 
     // The legacy reducer only has a column ordinal. A computed argument
@@ -8851,7 +8932,7 @@ bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select) {
         }) || std::any_of(select.orderBy.begin(), select.orderBy.end(), [&](const auto& key) {
             return computed(key.expr.get());
         });
-    return hasComputedInput && supportsPreparedSelectShape(select, false, true);
+    return (hasComputedInput || primaryKeyContext) && supportsPreparedSelectShape(select, false, true);
 }
 
 static std::vector<bool> projectedReadColumns(const PreparedSelectState& state, bool sampledHeap) {
@@ -9815,8 +9896,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     const auto* btreeSource = dynamic_cast<const StoredBtreeRangeScanOp*>(source.get());
     if (!sampledHeap && !dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get()) &&
         !(btreeSource && btreeSource->projectsStoredColumns())) state->projectedPhysicalColumns.clear();
-    if (sampledHeap && !state->projectedPhysicalColumns.empty()) {
-        auto& scan = static_cast<TableScanOp&>(*source);
+    const auto bindStoredProjection = [&](TableScanOp& scan) {
         scan.projectedSchema_ = std::shared_ptr<const TableSchema>(state, &state->schema);
         for (size_t i = 0; i < sourceSchema.len(); ++i) {
             if (sourceSchema.cols[i].isVariableLength && state->projectedPhysicalColumns[i]) {
@@ -9824,17 +9904,20 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
                 break;
             }
         }
-    }
+    };
+    if (sampledHeap && !state->projectedPhysicalColumns.empty())
+        bindStoredProjection(static_cast<TableScanOp&>(*source));
     if (!state->sourceContexts && !state->groupSets.empty() && state->groupedChildren.empty() &&
         supportsStoredAggregateHeap(sourceSchema) && sourceSchema.hasVariableLength()) {
         TableScanOp* groupedScan = nullptr;
         if (typeid(*source) == typeid(TableScanOp)) groupedScan = static_cast<TableScanOp*>(source.get());
         if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(source.get())) groupedScan = filtered->tableScan();
         if (groupedScan && groupedScan->tableName() == sourceSchema.tablename) {
-            auto projection = storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal);
+            const auto* effectiveKeys = state->redundantGroupKeys ? &state->groupKeys : nullptr;
+            auto projection = storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, effectiveKeys);
             if (!projection.empty()) {
                 state->projectedPhysicalColumns = std::move(projection);
-                groupedScan->projectedSchema_ = std::shared_ptr<const TableSchema>(state, &state->schema);
+                bindStoredProjection(*groupedScan);
             }
         }
     }

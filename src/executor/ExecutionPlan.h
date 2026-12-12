@@ -1446,7 +1446,8 @@ public:
     static bool usesDeclaredFilterCollations(const SelectStmt& select, const TableSchema& schema);
     static bool supportsStoredCountSelect(const SelectStmt& select);
     static bool supportsStoredHeapAggregateSelect(const SelectStmt& select);
-    static bool supportsPreparedHeapGrouping(const SelectStmt& select);
+    static bool supportsPreparedHeapGrouping(const SelectStmt& select, bool primaryKeyContext = false);
+    static bool groupingCoversPrimaryKey(const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal);
     static bool usesStoredHeapAggregateSource(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal);
     static bool supportsPreparedSourceSelectPlan(const SelectStmt& select, bool selectBodyOnly = false);

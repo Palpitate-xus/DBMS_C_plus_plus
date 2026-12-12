@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 完整主键分组与字段读取
+
+适用的主键分组可以在结果、`HAVING`、相关子查询中使用同一行的字段。满足条件的普通整数主键分组可以省去多余的分组比较，并跳过查询用不到的长文本。延迟主键、视图依赖和通用唯一索引判断仍有缺口，`QRY-07` 和 `OPT-01` 保持部分实现。[测试](test-report.md#grouped-primary-key-20261212) · [耗时](performance-report-2026-10-30.md#grouped-primary-key-cost-20261212)
+
 ## 2026-12-12 · 扫描复用已确认的列位置
 
 适用的物理扫描、分组和延后取列的排序把列选择移到扫描启动时。读取多个变长列时复用同一行的目录检查。`QRY-01`、`QRY-07` 和 `STO-06` 保持部分实现。PostgreSQL 的变长值布局和通用投影仍有差距。[测试](test-report.md#bound-row-projection-20261212) · [耗时](performance-report-2026-10-30.md#bound-row-projection-cost-20261212)

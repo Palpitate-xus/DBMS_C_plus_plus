@@ -7349,20 +7349,33 @@ static dbms::PreparedQuery prepareWindowSourceQuery(Session& s, const string& st
 
 static shared_ptr<dbms::PreparedQuery> prepareHeapGrouping(Session& session, const string& sql,
         const dbms::SelectStmt* select) {
-    if (!select || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*select)) return {};
+    if (!select || !select->groupingClause || !select->fromClause) return {};
+    const bool ordinary = dbms::QueryPlanner::supportsPreparedHeapGrouping(*select);
+    const bool primaryContext = !ordinary && (select->having || select->groupBy.size() > 1 ||
+        !select->fromClause->columnAliases.empty() || std::any_of(select->selectList.begin(), select->selectList.end(),
+            [](const auto& item) {
+                return dbms::groupingExpressionContains(item.expr.get(), [](const dbms::Expr& expression) {
+                    const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(&expression);
+                    return literal && literal->parenthesizedQuery();
+                });
+            }));
+    if (!ordinary && (!primaryContext || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*select, true))) return {};
     const auto table = resolveTableName(session, select->fromClause->tableName, true);
     const auto schema = g_engine.getTableSchema(session.currentDB, table);
     if (schema.tablename.empty() || schema.tablename != table ||
         schema.partitionType != dbms::TableSchema::PartitionType::None ||
         (!select->fromClause->only && !dbms::inheritedTableDescendants(g_engine, session.currentDB, table).empty())) return {};
+    if (primaryContext && schema.pkColIndices.empty() && std::none_of(schema.cols.begin(), schema.cols.end(),
+        [](const auto& column) { return column.isPrimaryKey; })) return {};
     auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(session, sql));
     const auto* bound = dynamic_cast<const dbms::SelectStmt*>(query->ast.get());
-    if (!bound || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*bound)) return {};
+    if (!bound || !dbms::QueryPlanner::supportsPreparedHeapGrouping(*bound, primaryContext)) return {};
     const auto range = find_if(query->sourceRanges.begin(), query->sourceRanges.end(), [&](const auto& entry) {
         return entry.owner == bound && entry.source == bound->fromClause.get() && !entry.mergedUsing &&
             !entry.cteStatement && !entry.viewQuery;
     });
-    if (range == query->sourceRanges.end()) return {};
+    if (range == query->sourceRanges.end() ||
+        (primaryContext && !dbms::QueryPlanner::groupingCoversPrimaryKey(*bound, schema, range->ordinal))) return {};
     return query;
 }
 
@@ -21890,8 +21903,9 @@ class PreparedWithDmlRuntime {
                 !(correlatedPrimaryLookup && dbms::mayUseCorrelatedIntegerPrimaryKeyLookup(*query_, *select, &parent)) &&
                 !storedArrayProjection && !declaredFilter && !orderedBtreePage && !calendarIndexRange && !partialBtree &&
                 !(orderedPrimaryPage && parent.hasVariableLength()) &&
-                !(storedAggregate && dbms::QueryPlanner::usesStoredHeapAggregateSource(
-                    g_engine, session_.currentDB, *select, parent, range.ordinal)))
+                !(storedAggregate && (dbms::QueryPlanner::usesStoredHeapAggregateSource(
+                    g_engine, session_.currentDB, *select, parent, range.ordinal) ||
+                    (select->groupingClause && dbms::QueryPlanner::groupingCoversPrimaryKey(*select, parent, range.ordinal)))))
                 return {};
             checkPhysicalSourcePermission(select, range, table, parent);
             if (declaredFilter) readRootDeclaredCollations_ = true;
