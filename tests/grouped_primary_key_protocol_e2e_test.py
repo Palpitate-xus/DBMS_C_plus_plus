@@ -88,7 +88,7 @@ def check_grouping(wire, *, reference):
                  "FROM generate_series(1,256) g(i)", "INSERT 0 256")
     wire.command("SET work_mem='64kB'", "SET")
     spill = "SELECT id,left(label,8) AS tag,count(*) FROM grouped_spill GROUP BY id,label,details " \
-            "HAVING id>0 ORDER BY id DESC LIMIT 2"
+            "HAVING id>0 AND count(*)>0 ORDER BY id DESC LIMIT 2"
     wire.query(spill, rows=[("256", "f718499c", "1"), ("255", "fe131d7f", "1")], tag="SELECT 2")
     if not reference:
         plan = explain(wire, spill)
@@ -112,6 +112,9 @@ def check_group_page(wire, peer, *, reference):
     page = "SELECT id,label,count(*) AS n FROM grouped_page WHERE id>=50 AND id<70 " \
            "GROUP BY id,label,details ORDER BY id OFFSET 3 LIMIT 5"
     wire.query(page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5")
+    having_page = "SELECT id,label,count(*) AS n FROM grouped_page WHERE id<70 " \
+                  "GROUP BY id,label,details HAVING 50<=id ORDER BY id OFFSET 3 LIMIT 5"
+    wire.query(having_page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5")
     count_only = "SELECT id,count(*) AS n FROM grouped_page GROUP BY id ORDER BY 1 DESC LIMIT 4"
     wire.query(count_only, rows=[(str(i), "1") for i in range(96, 92, -1)],
                fields=[("id", 23), ("n", 20)], tag="SELECT 4")
@@ -127,45 +130,58 @@ def check_group_page(wire, peer, *, reference):
         ("GROUP BY id,label HAVING id>=90 ORDER BY id LIMIT 3", labels(range(90, 93)), "SELECT 3"),
         ("WHERE (id>=50 AND id<=53) OR id>=95 GROUP BY id,label ORDER BY id DESC LIMIT 4",
          labels((96, 95, 53, 52)), "SELECT 4"),
+        ("GROUP BY id,label HAVING id BETWEEN 50 AND 53 OR id>=95 ORDER BY id DESC LIMIT 4",
+         labels((96, 95, 53, 52)), "SELECT 4"),
+        ("WHERE id>=60 GROUP BY id,label HAVING id<50 ORDER BY id LIMIT 4", [], "SELECT 0"),
+        ("GROUP BY id,label HAVING id IS NULL ORDER BY id LIMIT 4", [], "SELECT 0"),
+        ("GROUP BY id,label HAVING id>2147483647 ORDER BY id LIMIT 4", [], "SELECT 0"),
+        ("WHERE qty>=54 GROUP BY id,label HAVING id>=53 ORDER BY id LIMIT 3",
+         labels((54, 56, 58)), "SELECT 3"),
+        ("GROUP BY id,label HAVING id>=90 AND count(*)=1 ORDER BY id LIMIT 3",
+         labels(range(90, 93)), "SELECT 3"),
     ]
     for tail, expected, tag in cases:
         wire.query("SELECT id,label,count(*) AS n FROM grouped_page " + tail, rows=expected, fields=fields, tag=tag)
 
     if wire.extended:
-        name = b"grouped_page_parameter"
-        parameterized = "SELECT id,label,count(*) AS n FROM grouped_page WHERE id>=$1 " \
-                        "GROUP BY id,label,details ORDER BY id LIMIT 3"
-        wire.check(parameterized, wire.exchange(wire.parse(parameterized, name, (23,)) + wire.packet(b"S")), tag=None)
-        for bound, wanted in ((60, range(60, 63)), (95, range(95, 97)), (None, ())):
-            argument = None if bound is None else struct.pack("!i", bound)
-            packets = wire.bind(name, (argument,), input_formats=(1,)) + wire.describe_portal() + wire.execute()
-            wire.check(parameterized, wire.exchange(packets + wire.packet(b"S")), rows=labels(wanted),
-                       fields=fields, tag=f"SELECT {len(wanted)}")
+        for clause, body in (
+            ("where", "WHERE id>=$1 GROUP BY id,label,details"),
+            ("having", "GROUP BY id,label,details HAVING id>=$1"),
+        ):
+            name = ("grouped_page_" + clause).encode()
+            parameterized = f"SELECT id,label,count(*) AS n FROM grouped_page {body} ORDER BY id LIMIT 3"
+            wire.check(parameterized, wire.exchange(wire.parse(parameterized, name, (23,)) + wire.packet(b"S")),
+                       tag=None)
+            for bound, wanted in ((60, range(60, 63)), (95, range(95, 97)), (None, ())):
+                argument = None if bound is None else struct.pack("!i", bound)
+                packets = wire.bind(name, (argument,), input_formats=(1,)) + wire.describe_portal() + wire.execute()
+                wire.check(parameterized, wire.exchange(packets + wire.packet(b"S")), rows=labels(wanted),
+                           fields=fields, tag=f"SELECT {len(wanted)}")
 
     if not reference:
-        for sql, fetched in ((page, 8), (count_only, 4)):
+        for sql, fetched in ((page, 8), (having_page, 8), (count_only, 4)):
             plan = explain(wire, sql)
             assert "usedPrimaryKeyPage=true" in plan and f"heapRowsFetched={fetched}," in plan, plan
         plan = explain(wire, filtered)
         assert "usedPrimaryKeyPage=true" in plan and "indexNullFilter=true" in plan, plan
         plan = explain(wire, "SELECT id,label,count(*) FROM grouped_page "
-                       "GROUP BY id,label HAVING id>=90 ORDER BY id LIMIT 3")
-        assert "usedPrimaryKeyPage=true" not in plan, plan
+                       "GROUP BY id,label HAVING id>=90 AND count(*)=1 ORDER BY id LIMIT 3")
+        assert "usedPrimaryKeyPage=true" not in plan and "groupInputRowsRejected=89" in plan, plan
         wire.command("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
-        wire.query(page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
-        plan = explain(wire, page)
-        assert "usedPrimaryKeyPage=false" in plan, plan
+        wire.query(having_page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
+        plan = explain(wire, having_page)
+        assert "usedPrimaryKeyPage=false" in plan and "groupInputRowsRejected=49" in plan, plan
         wire.command("ROLLBACK", "ROLLBACK")
 
     wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
-    wire.query(page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
+    wire.query(having_page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
     peer.command("UPDATE grouped_page SET label='newest' WHERE id=53", "UPDATE 1")
-    wire.query(page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
+    wire.query(having_page, rows=labels(range(53, 58)), fields=fields, tag="SELECT 5", ready=b"T")
     if not reference:
-        plan = explain(wire, page)
+        plan = explain(wire, having_page)
         assert "usedPrimaryKeyPage=false" in plan, plan
     wire.command("COMMIT", "COMMIT")
-    wire.query(page, rows=[("53", "newest", "1"), *labels(range(54, 58))], fields=fields, tag="SELECT 5")
+    wire.query(having_page, rows=[("53", "newest", "1"), *labels(range(54, 58))], fields=fields, tag="SELECT 5")
 
 
 def check_group_arithmetic(wire, *, reference):
@@ -190,6 +206,27 @@ def check_group_arithmetic(wire, *, reference):
     wire.query("SELECT id,count(*) AS n FROM grouped_order GROUP BY ROLLUP(id) "
                "HAVING (id+1)%2=0 OR grouping(id)=1 ORDER BY id",
                rows=[("1", "2"), (None, "4")], fields=[("id", 23), ("n", 20)], tag="SELECT 2")
+    early = "SELECT id,sum(12/(id-4)) AS n FROM grouped_order GROUP BY id " \
+            "HAVING id BETWEEN 1 AND 2 AND sum(12/(id-4))<-6"
+    wire.query(early, rows=[("1", "-8")], fields=[("id", 23), ("n", 20)])
+    if not reference:
+        assert "groupInputRowsRejected=2" in explain(wire, early)
+    wire.query("SELECT id,count(*) AS n FROM grouped_order GROUP BY id "
+               "HAVING id=1 OR id IS NULL ORDER BY id",
+               rows=[("1", "2"), (None, "1")], fields=[("id", 23), ("n", 20)], tag="SELECT 2")
+    common_key = "SELECT id,qty,count(*) AS n FROM grouped_order GROUP BY GROUPING SETS ((id,qty),(id)) " \
+                 "HAVING id>=1 ORDER BY id,qty"
+    wire.query(common_key,
+               rows=[("1", "2", "1"), ("1", "5", "1"), ("1", None, "2"),
+                     ("4", "8", "1"), ("4", None, "1")], tag="SELECT 5")
+    if not reference:
+        assert "groupInputRowsRejected=1" in explain(wire, common_key)
+    subtotal = "SELECT id,qty,count(*) AS n FROM grouped_order GROUP BY GROUPING SETS ((id),(qty)) " \
+               "HAVING id IS NULL ORDER BY qty"
+    wire.query(subtotal, rows=[(None, "2", "1"), (None, "5", "1"), (None, "7", "1"),
+                               (None, "8", "1"), (None, None, "1")], tag="SELECT 5")
+    if not reference:
+        assert "groupInputRowsRejected" not in explain(wire, subtotal)
     if wire.extended:
         sql = pk + " GROUP BY id HAVING id%$1=0 ORDER BY id"
         name = b"grouped_arithmetic"
@@ -219,10 +256,13 @@ def check_recovery(wire, server):
     sql = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details ORDER BY id"
     page = sql + " LIMIT 1"
     arithmetic = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details HAVING id%2=0"
+    having_page = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details " \
+                  "HAVING id>=2 ORDER BY id LIMIT 1"
     expected = [("1", "left", "1"), ("2", "right", "1")]
     wire.query(sql, rows=expected, tag="SELECT 2")
     wire.query(page, rows=expected[:1], tag="SELECT 1")
     wire.query(arithmetic, rows=expected[1:], tag="SELECT 1")
+    wire.query(having_page, rows=expected[1:], tag="SELECT 1")
     toast = Path(server["dir"]) / "info" / "grouped_external.toast.dt"
     hidden = toast.with_suffix(".hidden")
     assert toast.is_file() and toast.stat().st_size > 8192 and not hidden.exists(), toast
@@ -233,6 +273,7 @@ def check_recovery(wire, server):
         wire.query(sql, rows=expected, tag="SELECT 2")
         wire.query(page, rows=expected[:1], tag="SELECT 1")
         wire.query(arithmetic, rows=expected[1:], tag="SELECT 1")
+        wire.query(having_page, rows=expected[1:], tag="SELECT 1")
         wire.query("SELECT id,octet_length(details),count(*) FROM grouped_external GROUP BY id,details ORDER BY id",
                    state="XX000", tag=None)
         assert not toast.exists(), toast

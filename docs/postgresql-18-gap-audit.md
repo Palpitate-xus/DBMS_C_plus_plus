@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 整数分组条件与索引分页
+
+支持在汇总前应用简单整数分组键条件。单列整数主键的适用分页查询可以同时利用 `WHERE` 和 `HAVING` 中的范围。通用表达式、更多数据类型和非唯一键的有序流式分组仍有差距，`QRY-07` 和 `OPT-01` 保持部分实现。[测试](test-report.md#grouped-integer-having-20261212) · [耗时](performance-report-2026-10-30.md#grouped-integer-having-cost-20261212)
+
 ## 2026-12-12 · 分组布尔条件及其参数
 
 受支持的普通分组现在处理布尔列、空值和常量条件，并在 Parse 时推断可确定的布尔参数。适用的布尔分组键可以在汇总前筛选。通用表达式和多种分组规则的提前筛选仍有差距，`QRY-07` 和 `PROTO-04` 保持部分实现。[测试](test-report.md#grouped-boolean-having-20261212) · [耗时](performance-report-2026-10-30.md#grouped-boolean-having-cost-20261212)

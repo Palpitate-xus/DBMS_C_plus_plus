@@ -111,6 +111,9 @@ int QueryPlanner::parallelWorkers_ = 0;
 QueryPlanner::CostModel QueryPlanner::costModel_{};
 
 static size_t sortWorkMemBytes();
+static std::optional<StorageEngine::IntegerPartitionFilter> groupedIntegerPredicate(
+    const Expr*, const QueryColumnBinding&, const PreparedQuery*);
+static bool matchesIntegerIntervals(const StorageEngine::IntegerPartitionFilter&, int64_t);
 
 static std::string trimExec(const std::string& value) {
     const size_t first = value.find_first_not_of(" \t\r\n");
@@ -1504,6 +1507,11 @@ class PreparedAggregateOp final : public Operator {
         bool expected;
     };
     std::vector<InputHavingTerm> inputHaving_;
+    struct IntegerHavingTerm {
+        const QueryColumnBinding* key;
+        StorageEngine::IntegerPartitionFilter filter;
+    };
+    std::vector<IntegerHavingTerm> inputIntegerHaving_;
     uint64_t inputHavingRejected_ = 0;
 
     bool groupedBoolean(const Expr* expression) const {
@@ -1540,7 +1548,7 @@ class PreparedAggregateOp final : public Operator {
                 binary && binary->op == "AND" && !binary->preparedSubquery) {
             collectInputHaving(binary->left.get());
             collectInputHaving(binary->right.get());
-        } else if (groupedBoolean(expression)) {
+        } else if (state_->groupSets.size() == 1 && groupedBoolean(expression)) {
             const auto* column = dynamic_cast<const ColumnRefExpr*>(expression);
             bool expected = true;
             if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression);
@@ -1565,6 +1573,19 @@ class PreparedAggregateOp final : public Operator {
                 }
             }
             inputHaving_.push_back({expression, column, column ? expected : true});
+        } else {
+            for (size_t i = 0; i < state_->groupKeys.size(); ++i) {
+                // Every output group must carry the original key value.
+                if (!std::all_of(state_->groupSets.begin(), state_->groupSets.end(), [&](const auto& set) {
+                        return std::binary_search(set.begin(), set.end(), i);
+                    })) continue;
+                const auto& key = *state_->groupKeys[i].inputColumn;
+                if (auto filter = groupedIntegerPredicate(expression, key,
+                        state_->executionProvider ? nullptr : state_->query.get())) {
+                    inputIntegerHaving_.push_back({&key, std::move(*filter)});
+                    break;
+                }
+            }
         }
     }
 
@@ -2110,7 +2131,14 @@ class PreparedAggregateOp final : public Operator {
                         term.column->binding->sourceOrdinal, term.column->binding->columnOrdinal, term.column)
                         : state_->evaluate(term.predicate, row);
                     return value.isNull || value.asBool() != term.expected;
-                })) {
+                }) || std::any_of(inputIntegerHaving_.begin(), inputIntegerHaving_.end(),
+                    [&](const IntegerHavingTerm& term) {
+                        const auto value = state_->execution->readSourceColumn(
+                            row, term.key->sourceOrdinal, term.key->columnOrdinal);
+                        if (value.isNull) return !term.filter.matchesNull;
+                        const auto key = integerSortKey(value);
+                        return key && !matchesIntegerIntervals(term.filter, *key);
+                    })) {
                 ++inputHavingRejected_;
                 continue;
             }
@@ -2256,9 +2284,10 @@ class PreparedAggregateOp final : public Operator {
 public:
     PreparedAggregateOp(OpPtr child, std::shared_ptr<PreparedSelectState> state)
         : child_(std::move(child)), state_(std::move(state)) {
-        // A bare Boolean key has the same value in each input row and its
-        // group. A subtotal can synthesize a NULL instead of that value.
-        if (state_->select().having && state_->groupSets.size() == 1 && !state_->groupSets.front().empty() &&
+        // Only simple key values can be compared before grouping. A
+        // subtotal that omits a key must see a synthesized NULL instead.
+        if (state_->select().having && !state_->groupSets.empty() &&
+            std::none_of(state_->groupSets.begin(), state_->groupSets.end(), [](const auto& set) { return set.empty(); }) &&
             std::all_of(state_->groupKeys.begin(), state_->groupKeys.end(),
                 [](const auto& key) { return key.inputColumn.has_value(); }))
             collectInputHaving(state_->select().having.get());
@@ -2409,7 +2438,7 @@ public:
         }
         if (state_->redundantGroupKeys)
             result.emplace("redundantGroupKeys", std::to_string(state_->redundantGroupKeys));
-        if (!inputHaving_.empty())
+        if (!inputHaving_.empty() || !inputIntegerHaving_.empty())
             result.emplace("groupInputRowsRejected", std::to_string(inputHavingRejected_));
         return result;
     }
@@ -6746,6 +6775,14 @@ static std::optional<StorageEngine::IntegerPartitionFilter> integerKeyPredicate(
     return Filter::comparison(op, endpoint->value);
 }
 
+static std::optional<StorageEngine::IntegerPartitionFilter> groupedIntegerPredicate(
+        const Expr* expression, const QueryColumnBinding& key, const PreparedQuery* query) {
+    const auto type = ExprHelper::canonicalResultTypeName(key.declaredType);
+    if (key.scopeDepth || key.mergedUsing || !isSignedIntegerOrderType(type)) return {};
+    size_t remaining = maxRangePredicateNodes;
+    return integerKeyPredicate(expression, key.sourceOrdinal, key.columnOrdinal, type, query, &remaining);
+}
+
 static bool intersectIntegerPageBounds(const Expr* expression, const QueryColumnBinding& key,
                                        const TableSchema& schema, const PreparedQuery& query,
                                        IntegerPageBounds& bounds) {
@@ -9020,7 +9057,7 @@ static std::optional<GroupedPrimaryKeyPage> groupedPrimaryKeyPage(
     if (!select.limit || !*select.limit || select.limitExpr || select.offsetExpr ||
         select.withTies || (select.signedFetchCount && *select.signedFetchCount < 0) ||
         *select.limit > std::numeric_limits<size_t>::max() - select.offset.value_or(0) ||
-        select.distinct || select.having || !supportsProjectedGrouping(select) ||
+        select.distinct || !supportsProjectedGrouping(select) ||
         select.groupingClause->explicitSets || select.fromClause->tableSample ||
         !supportsStoredAggregateHeap(schema))
         return {};
@@ -9036,6 +9073,14 @@ static std::optional<GroupedPrimaryKeyPage> groupedPrimaryKeyPage(
         })) return {};
     auto bounds = integerPageBounds(query, select, *key, schema);
     if (!bounds) return {};
+    if (select.having) {
+        // A bounded page must contain qualifying groups, not just the
+        // first rows of a range with a residual aggregate predicate.
+        auto having = groupedIntegerPredicate(select.having.get(), *key, &query);
+        if (!having) return {};
+        bounds->intersect(std::move(*having));
+        if (!bounds->applyRanges(schema, key->columnOrdinal)) return {};
+    }
     return GroupedPrimaryKeyPage{key->columnOrdinal, select.offset.value_or(0) + *select.limit, std::move(*bounds)};
 }
 

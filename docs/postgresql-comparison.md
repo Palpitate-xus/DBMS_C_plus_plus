@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 整数分组键的范围
+
+在按整数主键分组、筛选号段并取前 32 组的测试中，PostgreSQL 18.6 把条件用于主键索引。SQLite 3.51.1 的计划也使用整数主键范围。DuckDB 2.0.1 把条件送到表扫描，再分组并选择前 32 组。[PostgreSQL 规划器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/planner.c) · [PostgreSQL 索引排序](https://www.postgresql.org/docs/18/indexes-ordering.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html#orderby) · [DuckDB 查询优化源码](https://github.com/duckdb/duckdb/blob/main/src/optimizer/pushdown/pushdown_aggregate.cpp)
+
+本库可以提前应用简单整数分组键的比较条件。对适用的单列整数主键分页查询，读表条件和分组条件一起确定索引范围。汇总值仍参与完整的分组后判断。其他类型的条件、非唯一键的有序分页及通用条件下推仍有差距。[测试](test-report.md#grouped-integer-having-20261212) · [耗时](performance-report-2026-10-30.md#grouped-integer-having-cost-20261212)
+
 ## 2026-12-12 · 分组后的布尔条件
 
 PostgreSQL 18.6 在绑定时检查 `HAVING` 的布尔类型，并可以把合适的分组键条件提前到分组之前执行。在三行真、假、空值的测试中，DuckDB 2.0.1 和 SQLite 3.51.1 都按预期处理 `HAVING b` 和 `HAVING NOT b`。它们接受整数条件 `HAVING 1`，PostgreSQL 返回 `42804`。[PostgreSQL SELECT 文档](https://www.postgresql.org/docs/18/sql-select.html) · [PostgreSQL 布尔类型文档](https://www.postgresql.org/docs/18/datatype-boolean.html) · [PostgreSQL 规划器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/planner.c) · [DuckDB 布尔类型文档](https://duckdb.org/docs/2.0/sql/data_types/boolean) · [SQLite SELECT 文档](https://www.sqlite.org/lang_select.html#having)

@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Apply integer HAVING ranges before aggregation and in ordered primary-key pages",
+      "gap_ids": ["QRY-07", "OPT-01"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/grouped_primary_key_protocol_e2e_test.py", "tests/having_boolean_context_protocol_e2e_test.py", "tests/primary_key_plan_protocol_e2e_test.py"],
+      "verification": [
+        "Simple signed-integer key conditions can reject input before grouping if every grouping set includes that key. The original HAVING still evaluates aggregate results.",
+        "A complete primary-key HAVING range can narrow an ordered index page. Both protocols match PostgreSQL 18.6 for tested cases. Snapshot fallback, subtotals, and ext4 and tmpfs recovery remain covered.",
+        "On the 512-row fixture, ordered HAVING pages read 32 and 23 heap rows, reducing median latency by 61–85%. A residual aggregate predicate sees 32 qualifying input rows after 480 rows are rejected."
+      ]
+    },
+    {
       "issue": "2026-12-12 Bind Boolean HAVING conditions and filter simple grouping keys",
       "gap_ids": ["QRY-07", "PROTO-04", "OPT-01"],
       "status": "partial",
