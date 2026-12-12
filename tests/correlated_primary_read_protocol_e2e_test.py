@@ -15,6 +15,10 @@ LOOKUP = """SELECT o.seq,(SELECT i.note FROM lookup_read_inner i WHERE o.wanted=
 INITIAL = [("1", "NULL"), ("2", None), ("3", "minimum"), ("4", None), ("5", None)]
 
 
+def with_predicate(predicate):
+    return LOOKUP.replace("o.wanted=i.id", predicate)
+
+
 def scan_counts(wire):
     rows, state, message, _, _ = runner.decode_wire_result(wire.send_statements("SELECT * FROM pg_stat_tables"))
     assert state is None, message
@@ -106,6 +110,51 @@ def check_reused_lookup(wire, reference):
     wire.command("DELETE FROM lookup_read_outer WHERE seq>=6", "DELETE 3")
 
 
+def check_filtered_lookup(wire, reference):
+    fields = [("seq", 23), ("note", 25)]
+    by_quantity = [("1", None), *INITIAL[1:]]
+    by_note = [INITIAL[0], *((seq, None) for seq, _ in INITIAL[1:])]
+    for predicate, rows in (
+        ("i.qty>=2 AND (i.note IS NOT NULL AND i.id=o.wanted)", by_quantity),
+        ("i.id=o.wanted AND i.note='NULL'", by_note),
+    ):
+        if not reference:
+            before = scan_counts(wire)
+        wire.query(with_predicate(predicate), rows=rows, tag="SELECT 5", fields=fields)
+        if not reference:
+            assert_scans(wire, before, (0, 0, 4, 3))
+
+    # An equality inside OR does not limit the candidates to the current key.
+    sql = with_predicate("i.id=o.wanted OR i.qty=3").replace("ORDER BY", "WHERE o.seq=4 ORDER BY")
+    wire.query(sql, rows=[("4", "minimum")], tag="SELECT 1", fields=fields)
+
+    if wire.extended:
+        name = b"lookup_filtered"
+        sql = with_predicate("i.qty >= $1 AND i.id=o.wanted")
+        messages = wire.exchange(wire.parse(sql, name, oids=(23,)) + wire.packet(b"S"))
+        assert messages == [(b"1", b""), (b"Z", b"I")], messages
+        for minimum, expected in ((b"2", by_quantity), (b"4", [(seq, None) for seq, _ in INITIAL]),
+                                  (b"1", INITIAL)):
+            if not reference:
+                before = scan_counts(wire)
+            messages = wire.exchange(wire.bind(name, arguments=(minimum,)) + wire.describe_portal() +
+                                     wire.execute() + wire.packet(b"S"))
+            wire.check(sql, messages, rows=expected, tag="SELECT 5", fields=fields)
+            if not reference:
+                assert_scans(wire, before, (0, 0, 4, 3))
+
+    if not reference:
+        # In this executor, UNKNOWN on the left of AND still evaluates the
+        # right side. Do not optimize away its sequence calls or errors.
+        wire.command("CREATE SEQUENCE lookup_filter_calls START WITH 10", "CREATE SEQUENCE")
+        null_key = " WHERE o.seq=5 ORDER BY"
+        sql = with_predicate("i.id=o.wanted AND nextval('lookup_filter_calls')>0")
+        wire.query(sql.replace(" ORDER BY", null_key), rows=[("5", None)], tag="SELECT 1", fields=fields)
+        wire.query("SELECT nextval('lookup_filter_calls')", rows=[("13",)])
+        sql = with_predicate("i.id=o.wanted AND 1/(i.qty-i.qty)>0")
+        wire.query(sql.replace(" ORDER BY", null_key), tag=None, state="22012")
+
+
 def exercise(wire, peer, reference):
     q = wire.command
     q("CREATE TABLE lookup_read_outer(seq int PRIMARY KEY,wanted bigint)", "CREATE TABLE")
@@ -126,6 +175,7 @@ def exercise(wire, peer, reference):
         # causes neither an index probe nor a table scan.
         assert_scans(wire, before, (0, 0, 4, 3))
     check_reused_lookup(wire, reference)
+    check_filtered_lookup(wire, reference)
 
     wire.query("""SELECT o.seq,(SELECT count(*) FROM lookup_read_inner i WHERE i.id=o.wanted) AS n
         FROM lookup_read_outer o ORDER BY o.seq""", tag="SELECT 5",
@@ -156,6 +206,11 @@ def exercise(wire, peer, reference):
     if not reference:
         before = scan_counts(wire)
     lookup(ready=b"T")
+    if not reference:
+        assert_scans(wire, before, (4, 12, 0, 0))
+        before = scan_counts(wire)
+    filtered = with_predicate("i.note='NULL' AND i.id=o.wanted")
+    wire.query(filtered, rows=[INITIAL[0], *((seq, None) for seq, _ in INITIAL[1:])], tag="SELECT 5", ready=b"T")
     if not reference:
         assert_scans(wire, before, (4, 12, 0, 0))
     q("ROLLBACK", "ROLLBACK")
@@ -203,6 +258,7 @@ def exercise(wire, peer, reference):
     null_only = LOOKUP.replace("ORDER BY", "WHERE o.seq=5 ORDER BY")
     wire.query(null_only, rows=[("5", None)], tag="SELECT 1", fields=[("seq", 23), ("note", 25)])
     wire.query(null_only.replace("i.note", "i.qty"), tag=None, state="42501")
+    wire.query(null_only.replace("o.wanted=i.id", "o.wanted=i.id AND i.qty>=1"), tag=None, state="42501")
     q("RESET ROLE", "RESET")
     if not reference:
         assert_scans(wire, before, (1, 1, 0, 0))

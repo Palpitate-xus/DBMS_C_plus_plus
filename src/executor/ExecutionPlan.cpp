@@ -5483,10 +5483,8 @@ static std::optional<StoredPredicates> bindStoredPredicates(StorageEngine* engin
     return filter;
 }
 
-static std::optional<StoredPredicates> bindStoredWhere(StorageEngine& engine, const std::string& database,
-        const TableSchema& schema, size_t source, const Expr* expression,
-        const PreparedQuery* query = nullptr, bool allowPhysicalNullChecks = false) {
-    if (!expression) return StoredPredicates{};
+static std::vector<const Expr*> storedWhereConjuncts(const Expr* expression) {
+    if (!expression) return {};
     std::vector<const Expr*> terms{expression}, clauses;
     while (!terms.empty()) {
         const auto* term = terms.back();
@@ -5499,7 +5497,14 @@ static std::optional<StoredPredicates> bindStoredWhere(StorageEngine& engine, co
         terms.push_back(binary->right.get());
         terms.push_back(binary->left.get());
     }
-    return bindStoredPredicates(&engine, database, schema, source, clauses, query, allowPhysicalNullChecks);
+    return clauses;
+}
+
+static std::optional<StoredPredicates> bindStoredWhere(StorageEngine& engine, const std::string& database,
+        const TableSchema& schema, size_t source, const Expr* expression,
+        const PreparedQuery* query = nullptr, bool allowPhysicalNullChecks = false) {
+    return bindStoredPredicates(&engine, database, schema, source, storedWhereConjuncts(expression),
+                                query, allowPhysicalNullChecks);
 }
 
 class StoredFilterScanOp final : public Operator {
@@ -5753,6 +5758,7 @@ public:
         std::weak_ptr<const RowContext> row;
         size_t outerSource, outerColumn, innerColumn;
         StoredIntegerField field;
+        StoredPredicates residual;
     };
 
 private:
@@ -5774,7 +5780,8 @@ private:
             (type_ != "timetz" && !isSingleColumnPrimaryKey(schema, column_))) return false;
         if (correlated_ && (schema.physicalRelationId != relationId_ ||
             schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
-            !(storedIntegerField(schema, correlated_->innerColumn) == correlated_->field))) return false;
+            !(storedIntegerField(schema, correlated_->innerColumn) == correlated_->field) ||
+            !storedPredicateSchemaMatches(correlated_->residual, schema))) return false;
         const Column* key = nullptr;
         for (size_t i = 0; i < schema.len(); ++i) {
             if (schema.cols[i].generatedKind == 'v') return false;
@@ -8017,13 +8024,12 @@ struct CorrelatedIntegerEquality {
     const QueryColumnBinding* local;
     const QueryColumnBinding* outer;
     std::string type;
+    StoredPredicates residual;
 };
 
-static std::optional<CorrelatedIntegerEquality> correlatedIntegerEquality(const PreparedQuery& query,
-        const SelectStmt& select) {
-    const auto* equality = dynamic_cast<const BinaryOpExpr*>(select.whereClause.get());
-    if (!equality || equality->op != "=" || !select.locking.empty() || !select.fromClause ||
-        select.fromClause->type != FromItem::Type::Table) return {};
+static std::optional<CorrelatedIntegerEquality> correlatedIntegerEqualityTerm(const PreparedQuery& query,
+        const SelectStmt& select, const BinaryOpExpr* equality) {
+    if (!equality || equality->op != "=" || equality->rowComparison || equality->preparedSubquery) return {};
     const auto* local = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
     const auto* outer = dynamic_cast<const ColumnRefExpr*>(equality->right.get());
     if (!local || !outer || !local->binding || !outer->binding) return {};
@@ -8037,7 +8043,7 @@ static std::optional<CorrelatedIntegerEquality> correlatedIntegerEquality(const 
         outer->binding->typeOid != local->binding->typeOid) return {};
     if (equality->comparison && (equality->comparison->identity !=
         "builtin-comparison:=(" + type + "," + type + ")" || !equality->comparison->strict)) return {};
-    return CorrelatedIntegerEquality{&*local->binding, &*outer->binding, type};
+    return CorrelatedIntegerEquality{&*local->binding, &*outer->binding, type, {}};
 }
 
 static std::optional<StoredIntegerField> correlatedPrimaryField(const TableSchema& schema,
@@ -8047,9 +8053,35 @@ static std::optional<StoredIntegerField> correlatedPrimaryField(const TableSchem
     return storedIntegerField(schema, key.columnOrdinal);
 }
 
+static std::optional<CorrelatedIntegerEquality> correlatedIntegerEquality(const PreparedQuery& query,
+        const SelectStmt& select, const TableSchema* schema) {
+    if (!select.locking.empty() || !select.fromClause || select.fromClause->type != FromItem::Type::Table)
+        return {};
+    const auto* where = dynamic_cast<const BinaryOpExpr*>(select.whereClause.get());
+    if (!where || where->op != "AND") return correlatedIntegerEqualityTerm(query, select, where);
+    auto terms = storedWhereConjuncts(where);
+    for (auto term = terms.begin(); term != terms.end(); ++term) {
+        auto equality = correlatedIntegerEqualityTerm(query, select, dynamic_cast<const BinaryOpExpr*>(*term));
+        if (!equality) continue;
+        if (!schema) return equality;
+        if (!correlatedPrimaryField(*schema, *equality->local)) continue;
+        terms.erase(term);
+        // Rows eliminated by the key must have no observable work in the
+        // other terms, even when the key is NULL and AND could evaluate them.
+        // Use only the safe stored-predicate binder, without routine lookup.
+        // The original WHERE still decides which candidate rows qualify.
+        auto residual = bindStoredPredicates(nullptr, {}, *schema, equality->local->sourceOrdinal,
+            terms, &query, true, true);
+        if (!residual) return {};
+        equality->residual = std::move(*residual);
+        return equality;
+    }
+    return {};
+}
+
 bool mayUseCorrelatedIntegerPrimaryKeyLookup(const PreparedQuery& query, const SelectStmt& select,
                                             const TableSchema* schema) {
-    const auto equality = correlatedIntegerEquality(query, select);
+    const auto equality = correlatedIntegerEquality(query, select, schema);
     return equality && (!schema || (supportsStoredHeapPredicate(*schema) &&
         correlatedPrimaryField(*schema, *equality->local)));
 }
@@ -8061,13 +8093,13 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
     const auto* physical = dynamic_cast<const TableScanOp*>(source.get());
     if (outerRow && physical && typeid(*physical) == typeid(TableScanOp) &&
         physical->tableName() == schema.tablename) {
-        if (const auto equality = correlatedIntegerEquality(*query, *select)) {
+        if (auto equality = correlatedIntegerEquality(*query, *select, &schema)) {
             if (const auto field = correlatedPrimaryField(schema, *equality->local)) {
                 const auto local = equality->local->columnOrdinal;
                 return std::make_unique<PreparedParameterIndexScanOp>(engine, database, schema.tablename,
                     schema.cols[local].dataName, equality->type, query, 0, std::move(source), schema.physicalRelationId,
                     PreparedParameterIndexScanOp::CorrelatedKey{outerRow, equality->outer->sourceOrdinal,
-                        equality->outer->columnOrdinal, local, *field});
+                        equality->outer->columnOrdinal, local, *field, std::move(equality->residual)});
             }
         }
     }

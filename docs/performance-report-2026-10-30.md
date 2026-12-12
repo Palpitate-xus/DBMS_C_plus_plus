@@ -4,6 +4,45 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="correlated-filter-cost-20261212"></a>
+
+## 2026-12-12 · 先按商品编号查找，再筛状态和数量
+
+对照 `443f01a2` 与本次版本，均用 GCC 13.3、C++17 和 `-O0`。外层有 32 个编号，补货表有 1,024 行。四个编号为空，四个没有记录，另外 24 个有记录，其中九条符合数量和状态条件。下面的 SQL 可复现数据与查询。
+
+```sql
+CREATE TABLE demand (seq integer PRIMARY KEY, wanted integer);
+CREATE TABLE lookup_read_inner (id integer PRIMARY KEY, qty integer, status text);
+INSERT INTO demand
+SELECT i, CASE WHEN i<=4 THEN NULL WHEN i<=8 THEN i+1024 ELSE i END
+FROM generate_series(1,32) AS g(i);
+INSERT INTO lookup_read_inner
+SELECT i, i*3, CASE WHEN i%2=0 THEN 'open' ELSE 'closed' END
+FROM generate_series(1,1024) AS g(i);
+
+SELECT o.seq, (SELECT i.qty FROM lookup_read_inner i
+               WHERE i.id=o.wanted AND i.qty>=48 AND i.status='open') AS q
+FROM demand o ORDER BY o.seq;
+SELECT o.seq, EXISTS(SELECT 1 FROM lookup_read_inner i
+                     WHERE i.status='open' AND (i.qty>=48 AND i.id=o.wanted)) AS q
+FROM demand o ORDER BY o.seq;
+```
+
+从第一条查询去掉数量和状态条件，可测原来已经使用主键的对照组。每组预热三次，交替测新旧版本各 15 次。客户端和两版服务固定在同一个逻辑 CPU，从发送查询计时到收到就绪消息，同时逐次核对 32 行的值和列类型。普通协议用 CPU 43，扩展协议用 CPU 41。PostgreSQL 18.6 的普通协议用 CPU 42 单独测量。
+
+加上状态和数量条件后，旧版的标量查询执行 32 次顺序扫描，读取 32,768 行。新版查主键索引 28 次，取回 24 行，再由原有条件筛出符合要求的九行。[正确性和恢复测试](test-report.md#correlated-filter-20261212)
+
+| 查询和版本 | 普通协议 CPU 43（毫秒） | 扩展协议 CPU 41（毫秒） |
+| --- | ---: | ---: |
+| 只按编号查找，旧版 | 58.023（33.584–68.657） | 73.197（48.207–78.612） |
+| 只按编号查找，本次 | 51.080（32.795–68.263） | 73.529（48.097–84.876） |
+| 筛选后返回数量，旧版 | 3,802.884（2,866.869–4,577.608） | 3,387.237（2,927.269–4,169.556） |
+| 筛选后返回数量，本次 | 53.673（37.373–450.354） | 72.907（46.848–465.871） |
+| 筛选后判断是否有记录，旧版 | 2,930.026（2,371.793–3,774.374） | 2,959.151（2,438.742–4,125.466） |
+| 筛选后判断是否有记录，本次 | 64.119（44.224–630.815） | 106.298（48.210–486.050） |
+
+表中为中位数及实测范围。旧版的 `EXISTS` 找到第一条符合条件的记录后会提前停止，累计读取 23,768 行。新版的 `EXISTS` 也只从索引取回 24 条候选。只按编号查找的对照组两版均查索引 28 次，耗时范围接近。PostgreSQL 18.6 的三组普通协议中位数依次为 0.520、0.715 和 1.319 毫秒。
+
 <a id="correlated-null-key-cost-20261212"></a>
 
 ## 2026-12-12 · 空编号跳过补货表扫描

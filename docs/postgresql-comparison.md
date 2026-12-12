@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 按编号查找后再筛选
+
+PostgreSQL 18.6 在受测查询中用编号查补货表的主键索引，把状态和数量列为候选行的筛选条件。SQLite 3.51.1 同样用整数主键找到候选，再检查状态和数量。DuckDB 2.0.1 把同类子查询改写为哈希连接，并在读补货表时筛选状态。[PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 查询计划](https://sqlite.org/queryplanner.html#multiple_and_connected_where_clause_terms) · [DuckDB 子查询改写](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)
+
+本库从 `AND` 连接的条件中找到可用于整数主键定位的等值，读到候选后执行原有筛选。测试同时覆盖了附加筛选条件可能调用函数或抛错时的查询。[本库测试](test-report.md#correlated-filter-20261212)
+
 ## 2026-12-12 · 用空编号查找记录
 
 PostgreSQL 18.6 准备 B-tree 查找条件时，可以立即判定 `列 = NULL` 无匹配。SQLite 3.51.1 在同类整数主键子查询中生成 `SeekRowid` 指令，遇到空编号直接跳到无匹配分支。DuckDB 2.0.1 在实测的标量子查询中用哈希连接一次处理整批编号，空编号对应的结果同样为空。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtpreprocesskeys.c#L638-L684) · [SQLite 指令](https://sqlite.org/opcode.html#SeekRowid) · [DuckDB 子查询改写](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)

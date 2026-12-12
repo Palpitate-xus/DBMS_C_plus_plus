@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="correlated-filter-20261212"></a>
+
+## 2026-12-12 · 先按编号找记录，再检查其他条件
+
+在普通协议和扩展协议中，把数量条件、文本等值和空值判断与整数主键查找一起使用。核对了条件次序互换、括号内嵌 `AND`、空编号、查不到主键和查到后被其他条件排除。用同一条已解析的语句依次绑定三个数量下限，逐次核对结果。本库用五个外层编号查索引四次，取回三行供完整的 `WHERE` 判断。`OR` 分支可以返回主键等值条件之外的记录。两种协议的 SQL 结果均与 PostgreSQL 18.6 对照通过。
+
+本库保留可重复读事务所见的旧状态。查询引用受限列作为补充条件时，即使编号为空也会报 `42501`。涉及序列和可能报错的除法时，保持本库原有的条件求值路径。空编号仍会触发原有的序列调用和除零错误 `22012`。
+
+强制终止一笔尚未提交的主键和数量更新后，两种协议通过带数量条件的查询读回已提交的记录。受测程序的 SHA-256 为 `a6eac62af0708dd594d09cf83b3dc7a6d6fbde8bbc3c0da80a4275f3d6774e39`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/correlated_primary_read_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/correlated_primary_read_protocol_e2e_test.py --extended
+```
+
+[协议用例](../tests/correlated_primary_read_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#correlated-filter-cost-20261212)
+
 <a id="correlated-null-key-20261212"></a>
 
 ## 2026-12-12 · 空编号直接得到零条匹配记录
