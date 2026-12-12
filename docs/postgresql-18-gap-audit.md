@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 扩展协议保留标量子查询结果的类型
+
+受测的普通读查询从绑定结果生成列描述，核对了表列来源、整数二进制值、类型修饰和行级权限。上个版本记录的整数结果误标为 `text` 已修复。`PROTO-03` 和 `PROTO-04` 保持部分实现。[协议对照](test-report.md#scalar-subquery-descriptor-20261212)
+
 ## 2026-12-12 · 单表主键查找直接读取实际表
 
-受测的普通整数等值子查询可直接接到物理表的读取计划上，已核对整表或列授权下的行级规则。`OPT-06` 保持部分实现，每个编号仍独立准备子计划。整表授权加行级规则时，读取整数的标量子查询在受测扩展协议用例中把结果列标成了 `text`，`PROTO-03` 仍为部分实现。[测试](test-report.md#correlated-select-setup-20261212) · [性能](performance-report-2026-10-30.md#correlated-select-setup-cost-20261212)
+受测的普通整数等值子查询可直接接到物理表的读取计划上，已核对整表或列授权下的行级规则。`OPT-06` 保持部分实现，每个编号仍独立准备子计划。该版本发现整数结果误标为 `text`，后续版本已修复受测场景。[测试](test-report.md#correlated-select-setup-20261212) · [性能](performance-report-2026-10-30.md#correlated-select-setup-cost-20261212) · [列类型修正](test-report.md#scalar-subquery-descriptor-20261212)
 
 ## 2026-12-12 · 普通查询用外层编号查主键
 

@@ -2845,46 +2845,42 @@ bool describePreparedSetResult(const ProtocolQuerySyntax& syntax, Session& sessi
     return true;
 }
 
+static bool protocolProjectionHasQueryChild(const Expr* value) {
+    if (!value) return false;
+    if (value->preparedSubquery) return true;
+    if (const auto* literal = dynamic_cast<const LiteralExpr*>(value)) {
+        // The binding parser marks the actual SQL-child envelope.
+        return literal->parenthesizedQuery();
+    }
+    const auto queryChild = [](const ExprPtr& child) { return protocolProjectionHasQueryChild(child.get()); };
+    if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(value))
+        return queryChild(binary->left) || (binary->op != "::" && queryChild(binary->right));
+    if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(value)) return queryChild(unary->operand);
+    if (const auto* cast = dynamic_cast<const CastExpr*>(value)) return queryChild(cast->operand);
+    if (const auto* call = dynamic_cast<const FunctionCallExpr*>(value)) {
+        for (const auto& arg : call->args) if (queryChild(arg)) return true;
+        for (const auto& arg : call->namedArgs) if (queryChild(arg.value)) return true;
+    }
+    if (const auto* conditional = dynamic_cast<const CaseExpr*>(value)) {
+        if (queryChild(conditional->switchExpr) || queryChild(conditional->elseExpr)) return true;
+        for (const auto& arm : conditional->whenClauses)
+            if (queryChild(arm.first) || queryChild(arm.second)) return true;
+    }
+    if (const auto* array = dynamic_cast<const ArrayExpr*>(value))
+        return std::any_of(array->elements.begin(), array->elements.end(), queryChild);
+    if (const auto* row = dynamic_cast<const RowExpr*>(value))
+        return std::any_of(row->elements.begin(), row->elements.end(), queryChild);
+    return false;
+}
+
 bool describePreparedQueryHostResult(const ProtocolQuerySyntax& syntax, Session& session,
                                     std::vector<PgColumnDescription>& columns) {
     const auto& sql = syntax.sql();
     const auto& probe = syntax.parse();
     const auto* statement=probe.isValid()?dynamic_cast<const SelectStmt*>(probe.stmt.get()):nullptr;
     if(!statement || statement->fromClause)return false;
-    std::function<bool(const Expr*)> queryChild = [&](const Expr* value) {
-        if (!value) return false;
-        if (value->preparedSubquery) return true;
-        if (const auto* literal = dynamic_cast<const LiteralExpr*>(value)) {
-            // The parser's actual SQL-child envelope, not a keyword in a
-            // string datum. Preparation supplies its static child output
-            // without executing rows, sort keys or volatile projections.
-            return literal->parenthesizedQuery();
-        }
-        if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(value))
-            return queryChild(binary->left.get()) ||
-                (binary->op != "::" && queryChild(binary->right.get()));
-        if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(value))
-            return queryChild(unary->operand.get());
-        if (const auto* cast = dynamic_cast<const CastExpr*>(value))
-            return queryChild(cast->operand.get());
-        if (const auto* call = dynamic_cast<const FunctionCallExpr*>(value)) {
-            for (const auto& arg : call->args) if (queryChild(arg.get())) return true;
-            for (const auto& arg : call->namedArgs) if (queryChild(arg.value.get())) return true;
-        }
-        if (const auto* conditional = dynamic_cast<const CaseExpr*>(value)) {
-            if (queryChild(conditional->switchExpr.get()) ||
-                queryChild(conditional->elseExpr.get())) return true;
-            for (const auto& arm : conditional->whenClauses)
-                if (queryChild(arm.first.get()) || queryChild(arm.second.get())) return true;
-        }
-        if (const auto* array = dynamic_cast<const ArrayExpr*>(value))
-            for (const auto& cell : array->elements) if (queryChild(cell.get())) return true;
-        if (const auto* row = dynamic_cast<const RowExpr*>(value))
-            for (const auto& cell : row->elements) if (queryChild(cell.get())) return true;
-        return false;
-    };
     const bool owned=std::any_of(statement->selectList.begin(),statement->selectList.end(),[&](const auto& target) {
-        if (queryChild(target.expr.get())) return true;
+        if (protocolProjectionHasQueryChild(target.expr.get())) return true;
         const auto* call=dynamic_cast<const FunctionCallExpr*>(target.expr.get());
         return call && g_engine.ownsPreparedSetReturningCall(session.currentDB,call);
     });
@@ -5478,7 +5474,12 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
     const bool functionSource = hasTableFunctionSource(select);
     const bool nestedView = select && !functionSource && protocolUsesNestedOrdinaryView(*select, session);
-    if (select && (functionSource || nestedView || protocolPhysicalSourceFromQuery(sql, session).logicalView))
+    const bool queryChildProjection = rootSelect && rootSelect->fromClause &&
+        std::any_of(rootSelect->selectList.begin(), rootSelect->selectList.end(), [](const auto& target) {
+            return protocolProjectionHasQueryChild(target.expr.get());
+        }) && QueryPlanner::supportsPreparedSourceSelectPlan(*rootSelect);
+    if (select && (functionSource || nestedView || queryChildProjection ||
+                   protocolPhysicalSourceFromQuery(sql, session).logicalView))
         return describeBoundSourceProjection(syntax, session, columns, parameterOids, functionSource);
     if (select && !parameterOids.empty() &&
         std::all_of(parameterOids.begin(), parameterOids.end(),

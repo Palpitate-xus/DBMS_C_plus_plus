@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-12 · 批量更新库存时查补货量更快
+
+补货单较大时，按商品编号更新库存会少做许多重复计算。
+
+[测试结果](../test-report.md#correlated-primary-lookup-20261212) · [耗时对照](../performance-report-2026-10-30.md#correlated-primary-lookup-cost-20261212)
+
 ## 2026-12-12 · 更新库存时可以从补货单查数量
 
 按商品编号查到补货数量后，可以在同一条命令里加到现有库存上。

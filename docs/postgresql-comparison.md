@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 子查询的列类型怎样交给客户端
+
+PostgreSQL 的列描述包含类型编号、类型修饰和数据格式。DuckDB 的 C 接口可以从结果获取列的逻辑类型。SQLite 的声明类型接口在结果列来自表达式或子查询时没有列声明可返回。本库给受测的普通读查询发送绑定时确定的类型，常见整数、布尔值和带长度的字符类型均与 PostgreSQL 18.6 对照。[PostgreSQL 消息格式](https://www.postgresql.org/docs/18/protocol-message-formats.html) · [DuckDB C 接口](https://duckdb.org/docs/api/c/types) · [SQLite 声明类型接口](https://www.sqlite.org/c3ref/column_decltype.html) · [本库实测](test-report.md#scalar-subquery-descriptor-20261212)
+
 ## 2026-12-12 · 每个编号的查询准备开销
 
 PostgreSQL 接收新的外层参数后重扫已有的子计划。SQLite 执行相关标量子查询时也可根据当前值查索引。DuckDB 可以先把相关子查询改写成连接。本库为适用的单表主键查找省去了一层行转换，每个编号仍独立准备和执行子查询。[PostgreSQL 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSubplan.c#L215-L228) · [SQLite 查询计划](https://www.sqlite.org/eqp.html#subqueries) · [DuckDB 相关子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql) · [本库测量](performance-report-2026-10-30.md#correlated-select-setup-cost-20261212)

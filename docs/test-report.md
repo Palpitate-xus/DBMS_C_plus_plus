@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="scalar-subquery-descriptor-20261212"></a>
+
+## 2026-12-12 · 子查询的结果类型和实际数据一致
+
+同一组普通和扩展协议用例在本库与 PostgreSQL 18.6 均通过。受行级规则限制的客户端只能读到获准的数量。已核对整数列的类型编号、来源和四字节二进制值，隐藏或缺失记录仍返回 SQL 空值。还核对了有参查询、`varchar(8)` 的类型修饰、`EXISTS` 的布尔结果以及 `nextval` 的 `bigint` 结果。序列只在执行时为三条匹配记录取值。
+
+`8e54978e` 在带表来源的标量子查询中把 `nextval` 结果标成 `text`，此前的整数用例也能复现同类问题。本次从绑定结果取列描述。12 条会话上下文检查和合并的扩展协议专项均通过。另运行 10 组周边协议测试，其中 8 组通过。已有的整表与列授权叠加错误及函数重载用例的断言失败，在上一版和本次出现在同一测试步骤。受测程序的 SHA-256 为 `8dde4c3fdc9cc49fa701a75e8c9d3d909776dd07e8635c071615e7680f42dea3`。
+
+[协议用例](../tests/correlated_primary_read_protocol_e2e_test.py) · [运行方法](#correlated-select-lookup-20261212) · [耗时对照](performance-report-2026-10-30.md#scalar-subquery-descriptor-cost-20261212)
+
 <a id="correlated-select-setup-20261212"></a>
 
 ## 2026-12-12 · 直接读表时仍按权限返回补货记录
@@ -12,7 +22,7 @@
 
 `-O2` 构建通过普通查询和合并的两种协议，以及标量子查询排序和快照读取的协议回归。该程序的 SHA-256 为 `425a5e1f631e0aba430a858abb167961593c7a79705dd96b13ca297db4c5a26c`。
 
-另有一个可复现的类型差异。把整表角色的备注查询改为读取整数 `i.qty`，本库返回正确的数值和空值，扩展协议将这一列标为 `text`。`7ede9221` 与本次构建均出现该结果，PostgreSQL 标为 `integer`。
+该版本还复现了一个类型差异。把整表角色的备注查询改为读取整数 `i.qty`，本库返回正确的数值和空值，扩展协议将这一列标为 `text`。`7ede9221` 与 `8e54978e` 均出现该结果，PostgreSQL 标为 `integer`。后续版本已修复该用例。[列描述对照](#scalar-subquery-descriptor-20261212)
 
 [协议用例](../tests/correlated_primary_read_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#correlated-select-setup-cost-20261212)
 

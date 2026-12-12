@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack
 import socket
+import struct
 import sys
 
 from session_setting_functions_protocol_e2e_test import Wire, runner
@@ -18,6 +19,40 @@ def scan_counts(wire):
     assert state is None, message
     row = next(row for row in rows if row[0] == "lookup_read_inner")
     return tuple(map(int, row[1:5]))
+
+
+def check_integer_descriptor(wire):
+    sql = LOOKUP.replace("i.note", "i.qty").replace("AS note", "AS qty")
+    rows = [("1", None), ("2", None), ("3", "3"), ("4", None), ("5", None)]
+    wire.query(sql, rows=rows, tag="SELECT 5", fields=[("seq", 23), ("qty", 23)])
+    if not wire.extended:
+        return
+
+    name = b"read_quantities"
+    messages = wire.exchange(wire.parse(sql, name) + wire.packet(b"D", b"S" + name + b"\0") + wire.packet(b"S"))
+    assert [kind for kind, _ in messages] == [b"1", b"t", b"T", b"Z"], messages
+    source, scalar = wire.client.row_description_fields(messages)
+    assert source[0] == b"seq" and source[1] > 0 and source[2:] == (1, 23, 4, -1, 0), source
+    assert scalar == (b"qty", 0, 0, 23, 4, -1, 0), scalar
+
+    messages = wire.exchange(wire.bind(name, result_format=1) + wire.describe_portal() +
+                             wire.execute() + wire.packet(b"S"))
+    assert [kind for kind, _ in messages] == [b"2", b"T", *([b"D"] * 5), b"C", b"Z"], messages
+    assert wire.client.row_description_fields(messages) == [source[:-1] + (1,), scalar[:-1] + (1,)]
+    assert wire.client.data_row_values(messages) == [
+        [struct.pack("!i", int(seq)), None if qty is None else struct.pack("!i", int(qty))] for seq, qty in rows
+    ]
+    assert messages[-2:] == [(b"C", b"SELECT 5\0"), (b"Z", b"I")], messages
+
+    varchar_sql = LOOKUP.replace("i.note", "i.note::varchar(8)")
+    messages = wire.exchange(wire.parse(varchar_sql) + wire.packet(b"D", b"S\0") + wire.packet(b"S"))
+    assert [kind for kind, _ in messages] == [b"1", b"t", b"T", b"Z"], messages
+    assert wire.client.row_description_fields(messages)[1] == (b"note", 0, 0, 1043, -1, 12, 0), messages
+
+    filtered = sql.replace("ORDER BY", "WHERE o.seq >= $1 ORDER BY")
+    messages = wire.exchange(wire.parse(filtered, oids=(23,)) + wire.bind(arguments=(b"3",)) +
+                             wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+    wire.check(filtered, messages, rows=rows[2:], tag="SELECT 3", fields=[("seq", 23), ("qty", 23)])
 
 
 def exercise(wire, peer, reference):
@@ -42,11 +77,13 @@ def exercise(wire, peer, reference):
 
     wire.query("""SELECT o.seq,EXISTS(SELECT 1 FROM lookup_read_inner i WHERE i.id=o.wanted) AS present
         FROM lookup_read_outer o ORDER BY o.seq""", tag="SELECT 5",
-        rows=[("1", "t"), ("2", "t"), ("3", "t"), ("4", "f"), ("5", "f")])
+        rows=[("1", "t"), ("2", "t"), ("3", "t"), ("4", "f"), ("5", "f")],
+        fields=[("seq", 23), ("present", 16)])
     q("CREATE SEQUENCE lookup_read_calls START WITH 100", "CREATE SEQUENCE")
     wire.query("""SELECT o.seq,(SELECT nextval('lookup_read_calls') FROM lookup_read_inner i WHERE i.id=o.wanted) AS n
         FROM lookup_read_outer o ORDER BY o.seq""", tag="SELECT 5",
-        rows=[("1", "100"), ("2", "101"), ("3", "102"), ("4", None), ("5", None)])
+        rows=[("1", "100"), ("2", "101"), ("3", "102"), ("4", None), ("5", None)],
+        fields=[("seq", 23), ("n", 20)])
     wire.query("SELECT nextval('lookup_read_calls')", rows=[("103",)])
     q("CREATE TABLE lookup_read_duplicate(id bigint,note text)", "CREATE TABLE")
     q("INSERT INTO lookup_read_duplicate VALUES ('9223372036854775806','a'),('9223372036854775806','b')",
@@ -91,6 +128,7 @@ def exercise(wire, peer, reference):
     q("CREATE POLICY lookup_table_visible ON lookup_read_inner FOR SELECT TO lookup_table_reader USING (id<0)",
       "CREATE POLICY")
     q("SET ROLE lookup_table_reader", "SET")
+    check_integer_descriptor(wire)
     lookup([("1", None), *INITIAL[1:]])
     q("RESET ROLE", "RESET")
     if not reference:

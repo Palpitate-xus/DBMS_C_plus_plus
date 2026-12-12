@@ -8,7 +8,7 @@
 
 普通 `SELECT` 的子查询可以用外层同类型的普通整数列，等值查询实际表的单列主键。当前事务可用索引时直接查找，较早的事务读视图或事务内已有写入时仍核对可见的数据。列授权和行级规则在原来的读取路径中执行。标量查询无匹配时返回 SQL 空值，匹配多行时报 `21000`。[验证](test-report.md#correlated-select-lookup-20261212)
 
-受测的整表读权限和行级规则可以同时生效。在该权限配置下，扩展协议仍可能把整数子查询的返回列标为 `text`。[类型差异](test-report.md#correlated-select-setup-20261212)
+受测的整表读权限和行级规则可以同时生效。扩展协议使用子查询经绑定的输出类型和类型修饰信息。已核对整数的二进制返回、`bigint`、布尔结果和 `varchar(8)` 的长度声明。[列描述对照](test-report.md#scalar-subquery-descriptor-20261212)
 
 <a id="correlated-primary-lookup"></a>
 
