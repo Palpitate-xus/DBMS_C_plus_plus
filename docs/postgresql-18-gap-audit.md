@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 触发器中的查询按自身要求读完结果
+
+修复外层 `RETURNING INTO` 限制触发器内独立查询的问题。已对照插入、更新和删除的行级触发器、单行更新的语句级触发器、显式 `LIMIT` 和 `SELECT INTO`。`CAT-18` 与 `FUNC-06` 保持部分实现。[测试](test-report.md#nested-trigger-read-demand-20261212) · [耗时](performance-report-2026-10-30.md#nested-trigger-read-demand-cost-20261212)
+
 ## 2026-12-12 · 直接插入和更新在读完结果后执行语句级 `AFTER`
 
 修复普通表直接插入和单表更新的提前结束行为。函数收到第二条结果时只处理已排队的行级触发器。读完结果时，语句级触发器可访问完整的改动记录。`CAT-18`、`DML-05` 和 `FUNC-06` 保持部分实现。冲突转更新的语句级事件和带来源连接的写入仍有缺口。[测试](test-report.md#returning-trigger-end-20261212) · [耗时](performance-report-2026-10-30.md#returning-trigger-end-cost-20261212)
@@ -69,6 +73,8 @@
 ## 2026-12-12 · 函数可以在合并语句中引用参数
 
 受测的 `MERGE` 来源、匹配条件、动作和返回列可以引用过程变量。同名列按分支可见性检查，错误发生在执行来源之前。`FUNC-06` 仍为部分实现。多行 `RETURNING INTO` 提前停止求值的差异仍待修复。[测试](test-report.md#plpgsql-merge-variables-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-merge-variables-cost-20261212)
+
+用三条匹配记录复测。更新表达式和返回表达式分别调用序列，第三次计算返回值时触发除零。本库执行三次更新与三次返回值计算，最终报告 `22012`。PostgreSQL 18.6 执行两次更新与两次返回值计算，最终报告 `P0003`。两库均恢复全部原始记录。
 
 ## 2026-12-12 · 函数可按实际写入行数更新状态
 

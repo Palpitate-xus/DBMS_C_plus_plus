@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 触发器里查询的读取条数
+
+PostgreSQL 18.6 的 `PERFORM` 执行完整查询，丢弃返回值。查询写明的 `LIMIT` 仍会限制行数。SQLite 的普通 `RETURNING` 在开始发送结果前已经完成写入和触发器操作。DuckDB 的 `LIMIT` 规定该查询向调用方返回的条数。[PostgreSQL 过程语句](https://www.postgresql.org/docs/18/plpgsql-statements.html#PLPGSQL-STATEMENTS-SQL-NORESULT) · [SQLite 执行顺序](https://sqlite.org/lang_returning.html#processing_order) · [DuckDB 的 LIMIT](https://duckdb.org/docs/stable/sql/query_syntax/limit)
+
+本库区分触发器明确要求读完查询与外层命令需要两条结果。对照确认，行级触发器可以处理八条查询结果，语句级触发器也可以读取本次改动的记录来完成自己的查询。[对照测试](test-report.md#nested-trigger-read-demand-20261212)
+
 ## 2026-12-12 · 插入和更新在什么时候执行语句级触发器
 
 PostgreSQL 18.6 在写入来源读完时安排语句级 `AFTER` 触发器。PL/pgSQL 在两条结果后停止时，仍会执行已排队的行级触发器。普通 SQL 对照中，SQLite 3.51.1 在取出第一条 `RETURNING` 结果前已执行三次行级 `AFTER`，DuckDB 2.0.1 的普通插入和更新均取回三条结果。[PostgreSQL 写入执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L4272-L4292) · [SQLite 执行顺序](https://sqlite.org/lang_returning.html#processing_order) · [DuckDB 插入](https://duckdb.org/docs/lts/sql/statements/insert#returning-clause) · [DuckDB 更新](https://duckdb.org/docs/lts/sql/statements/update#returning-clause)

@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="nested-trigger-read-demand-20261212"></a>
+
+## 2026-12-12 · 外层写入只接收一条结果时，触发器仍可读完独立查询
+
+用序列记录触发器执行的行数。普通 SQL 和函数内的单行更新均执行一次行级和语句级触发器。行级触发器的 `PERFORM` 读取八行，语句级触发器将 `NEW TABLE` 与八行来源连接。旧版 `a642d4f2` 在函数内更新时只各读取两行。新版与 PostgreSQL 18.6 均读取八行。触发器显式写 `LIMIT 2` 时读取两行，普通 `SELECT INTO` 读取一行。
+
+三行插入、更新和删除分别在返回第二条结果时报告 `P0003`。已处理的两行各调用一次行级触发器，合计读取十六行。回到保存点后可继续执行，并读回已提交的值。强制重启后也读回提交值。
+
+普通协议与扩展协议均通过本库和 PostgreSQL 18.6 对照。本库受测程序的 SHA-256 为 `964fd5a98c4c671ca3ec4b9d81c840cd488b57091c687584b039cfcce992f180`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#nested-trigger-read-demand-cost-20261212)
+
 <a id="returning-trigger-end-20261212"></a>
 
 ## 2026-12-12 · 插入和更新读完结果时才执行语句级 `AFTER`

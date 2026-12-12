@@ -541,6 +541,70 @@ def verify_delete_returning_demand(wire, peer):
     return query, unchanged
 
 
+def verify_nested_trigger_read_demand(wire):
+    q = wire.command
+    q("CREATE TABLE nested_demand(id int PRIMARY KEY, qty int)", "CREATE TABLE")
+    q("INSERT INTO nested_demand VALUES (1,10),(2,20),(3,30)", "INSERT 0 3")
+    sequences = ("nested_rows", "nested_statement", "nested_limit", "nested_assignment")
+    for name in sequences:
+        q(f"CREATE SEQUENCE {name}", "CREATE SEQUENCE")
+        wire.query(f"SELECT nextval('{name}')", rows=[("1",)])
+    counters = "SELECT " + ",".join(f"currval('{name}')" for name in sequences)
+
+    q("""CREATE FUNCTION nested_read_row() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE n bigint;
+        BEGIN
+          PERFORM nextval('nested_rows') FROM generate_series(1,8);
+          PERFORM nextval('nested_limit') FROM generate_series(1,8) LIMIT 2;
+          SELECT nextval('nested_assignment') INTO n FROM generate_series(1,8);
+          RETURN NULL;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION nested_read_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM nextval('nested_statement') FROM changed_rows CROSS JOIN generate_series(1,8);
+          RETURN NULL;
+        END $$""", "CREATE FUNCTION")
+    for event, change, transition in (
+        ("INSERT", "INSERT INTO nested_demand VALUES (4,40),(5,50),(6,60)", "NEW"),
+        ("UPDATE", "UPDATE nested_demand SET qty=qty+10", "NEW"),
+        ("DELETE", "DELETE FROM nested_demand", "OLD"),
+    ):
+        q(f"CREATE TRIGGER nested_{event.lower()}_row AFTER {event} ON nested_demand "
+          "FOR EACH ROW EXECUTE FUNCTION nested_read_row()", "CREATE TRIGGER")
+        q(f"CREATE TRIGGER nested_{event.lower()}_stmt AFTER {event} ON nested_demand "
+          f"REFERENCING {transition} TABLE AS changed_rows FOR EACH STATEMENT "
+          "EXECUTE FUNCTION nested_read_statement()", "CREATE TRIGGER")
+        q(f"""CREATE FUNCTION nested_demand_{event.lower()}() RETURNS int LANGUAGE plpgsql AS $$
+            DECLARE n int;
+            BEGIN {change} RETURNING id INTO n; RETURN n; END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION nested_update_one() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          UPDATE nested_demand SET qty=qty+1 WHERE id=1 RETURNING id INTO STRICT n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    q("UPDATE nested_demand SET qty=qty+1 WHERE id=1", "UPDATE 1")
+    wire.query(counters, rows=[("9", "9", "3", "2")])
+    wire.query("SELECT nested_update_one()", rows=[("1",)])
+    wire.query(counters, rows=[("17", "17", "5", "3")])
+
+    query = "SELECT id,qty FROM nested_demand ORDER BY id"
+    committed = [("1", "12"), ("2", "20"), ("3", "30")]
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_nested_demand", "SAVEPOINT", b"T")
+    for event, counts in (
+        ("insert", ("33", "17", "9", "5")),
+        ("update", ("49", "17", "13", "7")),
+        ("delete", ("65", "17", "17", "9")),
+    ):
+        wire.query(f"SELECT nested_demand_{event}()", tag=None, state="P0003", ready=b"E")
+        q("ROLLBACK TO SAVEPOINT before_nested_demand", "ROLLBACK", b"T")
+        wire.query(counters, rows=[counts], ready=b"T")
+        wire.query(query, rows=committed, tag="SELECT 3", ready=b"T")
+    q("COMMIT", "COMMIT")
+    return query, committed
+
+
 def main():
     args = set(sys.argv[1:])
     assert args <= {"--reference18", "--extended"}, args
@@ -568,11 +632,13 @@ def main():
             peer = Wire(client, peer_sock, wire.extended)
             update_query, original_updates = verify_update_returning_demand(wire, peer)
             delete_query, original_deletes = verify_delete_returning_demand(wire, peer)
+        nested_query, nested_rows = verify_nested_trigger_read_demand(wire)
         query, rows, merged, merged_rows = verify(wire)
         wire.query("SELECT demand_insert_select(1)", rows=[("20",)], ready=b"T")
         wire.query("SELECT demand_update_once(2)", rows=[("41",)], ready=b"T")
         wire.query("SELECT demand_delete_single(2)", rows=[("2",)], ready=b"T")
         wire.query("SELECT id FROM delete_demand WHERE qty=20", tag="SELECT 0", rows=[], ready=b"T")
+        wire.query("SELECT nested_update_one()", rows=[("1",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -585,6 +651,7 @@ def main():
         wire.query("SELECT id FROM update_demand WHERE qty=20", rows=[("2",)])
         wire.query(delete_query, rows=original_deletes, tag="SELECT 4")
         wire.query("SELECT id FROM delete_demand WHERE qty=20", rows=[("2",)])
+        wire.query(nested_query, rows=nested_rows, tag="SELECT 3")
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")

@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 触发器中的查询可以处理全部匹配行
+
+已验证外层函数只接收一条写入结果时，触发器内查询仍按自己的行数规则运行。测试覆盖直接插入、更新和删除，显式 `LIMIT`，以及写入失败后通过保存点继续执行。[测试](test-report.md#nested-trigger-read-demand-20261212) · [耗时](performance-report-2026-10-30.md#nested-trigger-read-demand-cost-20261212)
+
 ## 2026-12-12 · 插入和更新读完结果后执行语句级 `AFTER`
 
 函数收到第二条写入结果时，已处理的行仍执行行级触发器。语句级 `AFTER` 触发器只在读完结果后执行。已用零行、一行、恰好两行、带跳过行和普通 SQL 取完结果的场景对照 PostgreSQL 18.6。[测试](test-report.md#returning-trigger-end-20261212) · [耗时](performance-report-2026-10-30.md#returning-trigger-end-cost-20261212)

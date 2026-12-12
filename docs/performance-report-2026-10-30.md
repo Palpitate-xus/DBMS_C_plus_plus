@@ -4,6 +4,43 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="nested-trigger-read-demand-cost-20261212"></a>
+
+## 2026-12-12 · 触发器完成独立查询的耗时
+
+对照 `a642d4f2` 和本次版本，均用 GCC 13.3、C++17 和 `-O0`。函数插入一行并接收单条结果，语句级触发器执行一条含八行来源的 `PERFORM`。用序列核对每条记录是否处理。将 `PERFORM` 加上 `LIMIT 2` 得到两版工作量相同的对照，也测量普通 SQL 直接写入并返回一行的耗时。
+
+```sql
+CREATE TABLE nested_full(id int PRIMARY KEY);
+CREATE SEQUENCE nested_trigger_work;
+CREATE FUNCTION nested_full_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM nextval('nested_trigger_work') FROM generate_series(1,8);
+  RETURN NULL;
+END $$;
+CREATE TRIGGER work_after AFTER INSERT ON nested_full
+  FOR EACH STATEMENT EXECUTE FUNCTION nested_full_trigger();
+CREATE FUNCTION nested_full_write() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE r int;
+BEGIN
+  INSERT INTO nested_full VALUES (1) RETURNING id INTO r;
+  RETURN r;
+END $$;
+SELECT nextval('nested_trigger_work');
+```
+
+事务内执行 `SELECT nested_full_write()`，直接写入的对照改用 `INSERT INTO nested_full VALUES (1) RETURNING id`。每组预热三次，交替测两版各 15 次，开启和回滚事务在计时外。普通和扩展协议分别固定在逻辑 CPU 43 和 41 上。每次核对返回值为 `1`，计时结束后核对表仍为空及序列增量。PostgreSQL 18.6 在 CPU 42 上测普通协议。
+
+| 场景 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 函数内写入，触发器读取全部 | 53.341（45.537–182.911） | 143.567（91.034–216.418） | 76.996（56.491–95.041） | 150.118（110.911–263.859） |
+| 函数内写入，触发器指定 `LIMIT 2` | 43.353（28.421–66.708） | 49.439（32.163–132.128） | 73.330（57.240–127.365） | 71.847（58.043–91.846） |
+| 普通 SQL 写入，触发器读取全部 | 85.151（57.091–208.841） | 91.827（54.520–188.170） | 157.445（75.749–293.187） | 165.627（61.821–223.538） |
+
+表中为中位数及实测范围。第一组的旧版漏处理六行，修复后每次处理八行并增加了耗时。另两组在两版中的处理行数一致，实测范围重叠。PostgreSQL 18.6 的普通协议按表中顺序测得 0.251、0.168 和 0.186 毫秒中位数，分别处理八行、两行和八行。
+
+[正确性和恢复测试](test-report.md#nested-trigger-read-demand-20261212)
+
 <a id="returning-trigger-end-cost-20261212"></a>
 
 ## 2026-12-12 · 插入和更新提前结束时省去语句级触发器调用

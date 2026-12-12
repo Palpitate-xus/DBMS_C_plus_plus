@@ -23154,7 +23154,7 @@ public:
             return result;
         });
     }
-    dbms::DmlResult runRead(size_t receiverRows = 0, bool captureOwnedRows = false,
+    dbms::DmlResult runRead(std::optional<size_t> receiverRows = std::nullopt, bool captureOwnedRows = false,
                            bool planRootConstants = true, bool derivedArrayResult = false) {
         if(!readRoot_)throw dbms::DbError("XX000","read runtime requires a genuine SELECT/VALUES");
         streamResults_ = streamResults_ || usesForwardViewInputs(*query_);
@@ -23198,7 +23198,9 @@ public:
                 (simpleRead || readRootDeclaredCollations_ || derivedArrayResult || windowOutput ||
                 (readRoot_->hasRowCountClause &&
                  (readRoot_->command==dbms::SqlCommand::Values || readRoot_->setOp!=dbms::SetOp::None)));
-            const auto demand=receiverRows ? receiverRows : currentQueryRowDemand();
+            // A routine host can explicitly request all rows while its caller
+            // is consuming a bounded result at the same execution depth.
+            const auto demand=receiverRows ? *receiverRows : currentQueryRowDemand();
             auto evaluated=preservePrefix
                 ? dbms::QueryPlanner::executePlanWithPrefix(std::move(plan),demand,captureTyped)
                 : dbms::QueryPlanner::executePlanChecked(std::move(plan),demand,captureTyped);
@@ -24445,7 +24447,7 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
         if(!enumRequired && !generatedRequired && !arraySourceRequired && !namedRecordArrayComparisonRequired)return false;
     }
     PreparedWithDmlRuntime runtime(session,std::move(query),demandedLogicalRead || tableFunction);
-    auto result=runtime.runRead(0,false,!arrayDomainRequired,arraySourceRequired);
+    auto result=runtime.runRead(std::nullopt,false,!arrayDomainRequired,arraySourceRequired);
     for(const auto& name:result.columns)cout<<name<<' ';cout<<'\n';
     for(size_t i=0;i<result.rows.size();++i) {
         for(size_t j=0;j<result.rows[i].size();++j)cout<<(result.nulls[i][j]?"NULL":result.rows[i][j])<<' ';
