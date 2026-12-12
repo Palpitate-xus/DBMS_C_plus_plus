@@ -5735,7 +5735,7 @@ static OpPtr literalBrinTableSource(StorageEngine* engine, const std::string& da
 class PreparedParameterIndexScanOp final : public Operator {
 public:
     struct CorrelatedKey {
-        std::weak_ptr<PreparedSelectState> state;
+        std::weak_ptr<const RowContext> row;
         size_t outerSource, outerColumn, innerColumn;
         StoredIntegerField field;
     };
@@ -5770,16 +5770,15 @@ private:
             completeStoredZonedClockIndex(*engine_, database_, schema, *key));
     }
     bool key(std::string& value, int64_t& integer) const {
-        const auto state = correlated_ ? correlated_->state.lock() : nullptr;
+        const auto row = correlated_ ? correlated_->row.lock() : nullptr;
         const ExprValue* input = nullptr;
         if (correlated_) {
-            if (!state) return false;
+            if (!row) return false;
             const auto source = correlated_->outerSource;
             const auto column = correlated_->outerColumn;
-            const auto& row = state->outerRow;
             // A projected row can hide a volatile expression in a writable view.
-            if (row.projectedSource(source) || row.generatedBound(source, column)) return false;
-            input = row.findBoundColumn(source, column);
+            if (row->projectedSource(source) || row->generatedBound(source, column)) return false;
+            input = row->findBoundColumn(source, column);
         } else if (slot_ < query_->parameters.size()) {
             input = &query_->parameters[slot_];
         }
@@ -5875,6 +5874,9 @@ public:
     }
     bool lastColumnIsNull(size_t column) const override {
         return active_ && active_->lastColumnIsNull(column);
+    }
+    bool lastStoredNullBitmap(std::vector<bool>& nulls) const override {
+        return correlated_ && active_ && active_->lastStoredNullBitmap(nulls);
     }
     ScanOrigin scanOrigin() const override {
         return active_ ? active_->scanOrigin() : ScanOrigin{};
@@ -7975,7 +7977,7 @@ std::vector<PreparedViewIntegerFilter> preparedViewIntegerFilters(const Prepared
 static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::string& database,
     const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
     const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns,
-    const std::shared_ptr<PreparedSelectState>& state) {
+    const std::shared_ptr<const RowContext>& outerRow) {
     const auto* physical = dynamic_cast<const TableScanOp*>(source.get());
     if (auto narrowed = preparedCompositePrimarySource(engine, database, query, *select, schema, source, false))
         return narrowed;
@@ -8044,7 +8046,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
         return heap();
     const auto* column = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
     const Expr* input = equality->right.get();
-    if (!column || (state && column->binding && column->binding->scopeDepth)) {
+    if (!column || (outerRow && column->binding && column->binding->scopeDepth)) {
         column = dynamic_cast<const ColumnRefExpr*>(equality->right.get());
         input = equality->left.get();
     }
@@ -8075,7 +8077,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
     } else if ((type != "smallint" && type != "integer" && type != "bigint") ||
                !isSingleColumnPrimaryKey(schema, key.dataName)) return heap();
     if (const auto* outer = dynamic_cast<const ColumnRefExpr*>(input)) {
-        if (!state || zonedClock || !select->locking.empty() ||
+        if (!outerRow || zonedClock || !select->locking.empty() ||
             typeid(*physical) != typeid(TableScanOp) || table != schema.tablename ||
             !schema.physicalRelationId || schema.isTemporary || schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
             !integerPageRelation(*query, *select, *column->binding) ||
@@ -8090,7 +8092,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
         const auto& bound = *outer->binding;
         return std::make_unique<PreparedParameterIndexScanOp>(engine, database, table, key.dataName,
             type, query, 0, std::move(source), schema.physicalRelationId,
-            PreparedParameterIndexScanOp::CorrelatedKey{state, bound.sourceOrdinal, bound.columnOrdinal, local, *field});
+            PreparedParameterIndexScanOp::CorrelatedKey{outerRow, bound.sourceOrdinal, bound.columnOrdinal, local, *field});
     }
     if (!parameter) {
         std::optional<ExprValue> value;
@@ -8191,11 +8193,11 @@ static OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& d
     const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
     const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns,
     const std::vector<PreparedViewIntegerFilter>& viewFilters = {},
-    const std::shared_ptr<PreparedSelectState>& state = {}) {
+    const std::shared_ptr<const RowContext>& outerRow = {}) {
     const bool plainScan = typeid(*source) == typeid(TableScanOp) &&
         static_cast<const TableScanOp&>(*source).tableName() == schema.tablename;
     auto fallback = makePreparedBaseTableSource(engine, database, query, select, schema,
-        std::move(source), projectedColumns, state);
+        std::move(source), projectedColumns, outerRow);
     if (!plainScan) return fallback;
     if (viewFilters.empty() && query->ast.get() == select) {
         if (const auto extrema = primaryKeyExtremaTargets(*select, &schema)) {
@@ -8243,9 +8245,10 @@ static OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& d
 
 OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& database,
     const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
-    const TableSchema& schema, OpPtr source, const std::vector<PreparedViewIntegerFilter>& viewFilters) {
+    const TableSchema& schema, OpPtr source, const std::vector<PreparedViewIntegerFilter>& viewFilters,
+    const std::shared_ptr<const RowContext>& outerRow) {
     // The raw-row consumers need the complete physical value envelope.
-    return makePreparedTableSource(engine, database, query, select, schema, std::move(source), {}, viewFilters);
+    return makePreparedTableSource(engine, database, query, select, schema, std::move(source), {}, viewFilters, outerRow);
 }
 
 // A projection is safe only if every source column of this expression is known.
@@ -9207,7 +9210,8 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
         state->projectedPhysicalColumns = projectedIndexReadColumns(*state);
     source = makePreparedTableSource(engine, dbname, state->query, select,
-                                    sourceSchema, std::move(source), state->projectedPhysicalColumns, {}, state);
+        sourceSchema, std::move(source), state->projectedPhysicalColumns, {},
+        std::shared_ptr<const RowContext>(state, &state->outerRow));
     const auto* btreeSource = dynamic_cast<const StoredBtreeRangeScanOp*>(source.get());
     if (!dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get()) &&
         !(btreeSource && btreeSource->projectsStoredColumns())) state->projectedPhysicalColumns.clear();

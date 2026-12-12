@@ -22342,7 +22342,7 @@ class PreparedWithDmlRuntime {
                     static const vector<dbms::PreparedViewIntegerFilter> noViewFilters;
                     physicalScan=dbms::makePreparedTableSource(&g_engine,session_.currentDB,
                         query_,const_cast<dbms::SelectStmt*>(select),scanSchema,std::move(physicalScan),
-                        viewFilters ? *viewFilters : noViewFilters);
+                        viewFilters ? *viewFilters : noViewFilters,currentOuter);
                 }
                 scan=shared_ptr<dbms::Operator>(std::move(physicalScan));
                 node->predicateSource=scan.get();

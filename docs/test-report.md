@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="correlated-select-lookup-20261212"></a>
+
+## 2026-12-12 · 普通查询按商品编号查补货单
+
+同一用例在本库及 PostgreSQL 18.6 的普通和扩展协议通过。用反向等号查询 `bigint` 主键，区分上界相邻值、最小值、找不到记录和 SQL 空值。另核对 `EXISTS`、只为匹配行推进序列、标量查询遇到重复记录报 `21000`，以及结果列的名字和类型。
+
+本库运行计数显示，五个输入中四个非空编号执行四次主键查找，取到三条记录。空值走一次顺序读表。上一版执行了五次顺序读表，共读取 15 行。另一连接提交后，可重复读事务仍读到旧值，五次查找均从事务可见的表记录读取。事务内的修改能被自己的查询读到，回滚后恢复先前提交的值。只授权主键和备注两列后，隐藏记录返回空值，查未授权列返回 `42501`。
+
+另通过合并的普通与扩展协议专项、9 组相关协议和 4 项 C++ 回归。受测程序的 SHA-256 为 `7930ea8114b9ae3faf2b15eb803768fc55c0e4db5ddc55f6fedb05f10c127f08`。
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/correlated_primary_read_protocol_e2e_test.py
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/correlated_primary_read_protocol_e2e_test.py --extended
+```
+
+[协议用例](../tests/correlated_primary_read_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#correlated-select-lookup-cost-20261212)
+
 <a id="correlated-primary-lookup-20261212"></a>
 
 ## 2026-12-12 · 合并按当前商品编号查实际表

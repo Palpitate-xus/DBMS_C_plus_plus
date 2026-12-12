@@ -2,7 +2,11 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
-## 2026-12-12 · 用当前行的编号查另一张表
+## 2026-12-12 · 普通查询按外层编号查表
+
+PostgreSQL 的执行计划可把当前外表编号带入索引条件，SQLite 的相关标量子查询也会用外层值查索引。DuckDB 会尝试把依赖外层行的表达式改写为连接。本库现在也能在受测的普通查询中，把当前行同类型的整数编号交给实际表的单列主键查找。24 个编号只从补货表取回 24 行。快照较早或已有写入时仍走可见行的读取规则。[PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 子查询计划](https://www.sqlite.org/eqp.html#subqueries) · [DuckDB 子查询改写](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql) · [本库实测](performance-report-2026-10-30.md#correlated-select-lookup-cost-20261212)
+
+## 2026-12-12 · 合并时用当前行的编号查另一张表
 
 PostgreSQL 的执行计划示例展示了怎样把外表的列值传给内表索引，每次查当前编号。SQLite 的示例也在依赖外层行的子查询中按该值查索引。DuckDB 可以把这类子查询改写为连接，一次处理多行。[PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 子查询计划](https://www.sqlite.org/eqp.html#subqueries) · [DuckDB 子查询改写](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)
 

@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Check correlated primary-key reads and their visibility through both protocols."""
+
+from contextlib import ExitStack
+import socket
+import sys
+
+from session_setting_functions_protocol_e2e_test import Wire, runner
+
+
+LOOKUP = """SELECT o.seq,(SELECT i.note FROM lookup_read_inner i WHERE o.wanted=i.id) AS note
+    FROM lookup_read_outer o ORDER BY o.seq"""
+INITIAL = [("1", "NULL"), ("2", None), ("3", "minimum"), ("4", None), ("5", None)]
+
+
+def scan_counts(wire):
+    rows, state, message, _, _ = runner.decode_wire_result(wire.send_statements("SELECT * FROM pg_stat_tables"))
+    assert state is None, message
+    row = next(row for row in rows if row[0] == "lookup_read_inner")
+    return tuple(map(int, row[1:5]))
+
+
+def exercise(wire, peer, reference):
+    q = wire.command
+    q("CREATE TABLE lookup_read_outer(seq int PRIMARY KEY,wanted bigint)", "CREATE TABLE")
+    q("""INSERT INTO lookup_read_outer VALUES (1,'9223372036854775806'),(2,'9223372036854775807'),
+        (3,'-9223372036854775808'),(4,99),(5,NULL)""", "INSERT 0 5")
+    q("CREATE TABLE lookup_read_inner(id bigint PRIMARY KEY,note text,qty int)", "CREATE TABLE")
+    q("""INSERT INTO lookup_read_inner VALUES ('9223372036854775806','NULL',1),
+        ('9223372036854775807',NULL,2), ('-9223372036854775808','minimum',3)""", "INSERT 0 3")
+
+    def lookup(rows=INITIAL, ready=b"I"):
+        wire.query(LOOKUP, rows=rows, tag="SELECT 5", fields=[("seq", 23), ("note", 25)], ready=ready)
+
+    if not reference:
+        before = scan_counts(wire)
+    lookup()
+    if not reference:
+        after = scan_counts(wire)
+        delta = tuple(new - old for old, new in zip(before, after))
+        assert delta == (1, 3, 4, 3), (before, after)
+
+    wire.query("""SELECT o.seq,EXISTS(SELECT 1 FROM lookup_read_inner i WHERE i.id=o.wanted) AS present
+        FROM lookup_read_outer o ORDER BY o.seq""", tag="SELECT 5",
+        rows=[("1", "t"), ("2", "t"), ("3", "t"), ("4", "f"), ("5", "f")])
+    q("CREATE SEQUENCE lookup_read_calls START WITH 100", "CREATE SEQUENCE")
+    wire.query("""SELECT o.seq,(SELECT nextval('lookup_read_calls') FROM lookup_read_inner i WHERE i.id=o.wanted) AS n
+        FROM lookup_read_outer o ORDER BY o.seq""", tag="SELECT 5",
+        rows=[("1", "100"), ("2", "101"), ("3", "102"), ("4", None), ("5", None)])
+    wire.query("SELECT nextval('lookup_read_calls')", rows=[("103",)])
+    q("CREATE TABLE lookup_read_duplicate(id bigint,note text)", "CREATE TABLE")
+    q("INSERT INTO lookup_read_duplicate VALUES ('9223372036854775806','a'),('9223372036854775806','b')",
+      "INSERT 0 2")
+    wire.query(LOOKUP.replace("lookup_read_inner", "lookup_read_duplicate"), tag=None, state="21000")
+
+    q("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query("SELECT seq FROM lookup_read_outer WHERE seq=1", rows=[("1",)], ready=b"T")
+    peer.command("UPDATE lookup_read_inner SET note='now' WHERE id='9223372036854775806'::bigint", "UPDATE 1")
+    if not reference:
+        before = scan_counts(wire)
+    lookup(ready=b"T")
+    if not reference:
+        after = scan_counts(wire)
+        assert after[0] - before[0] == 5 and after[2] == before[2], (before, after)
+    q("ROLLBACK", "ROLLBACK")
+    lookup([("1", "now"), *INITIAL[1:]])
+
+    q("BEGIN", "BEGIN", b"T")
+    q("UPDATE lookup_read_inner SET note='own write' WHERE id='9223372036854775806'::bigint", "UPDATE 1", b"T")
+    lookup([("1", "own write"), *INITIAL[1:]], b"T")
+    q("ROLLBACK", "ROLLBACK")
+    lookup([("1", "now"), *INITIAL[1:]])
+
+    for sql, tag in (
+        ("CREATE ROLE lookup_read_user", "CREATE ROLE"),
+        ("GRANT SELECT ON lookup_read_outer TO lookup_read_user", "GRANT"),
+        ("GRANT SELECT (id,note) ON lookup_read_inner TO lookup_read_user", "GRANT"),
+        ("ALTER TABLE lookup_read_inner ENABLE ROW LEVEL SECURITY", "ALTER TABLE"),
+        ("CREATE POLICY lookup_read_visible ON lookup_read_inner FOR SELECT TO lookup_read_user USING (id<0)",
+         "CREATE POLICY"),
+    ):
+        q(sql, tag)
+    if not reference:
+        before = scan_counts(wire)
+    q("SET ROLE lookup_read_user", "SET")
+    lookup([("1", None), *INITIAL[1:]])
+    wire.query(LOOKUP.replace("i.note", "i.qty"), tag=None, state="42501")
+    q("RESET ROLE", "RESET")
+    if not reference:
+        assert scan_counts(wire)[2] == before[2]
+
+
+def main():
+    args = set(sys.argv[1:])
+    assert args <= {"--reference18", "--extended"}, args
+    reference = "--reference18" in args
+    extended = "--extended" in args
+    client = runner.load_protocol_client()
+    with ExitStack() as stack:
+        if reference:
+            host, port, user, database, password = runner._reference_connection_settings()
+
+            def connect():
+                sock = socket.create_connection((host, port), timeout=runner.wire_timeout())
+                stack.callback(sock.close)
+                client.startup_reference(sock, user, database, password)
+                return sock
+
+            first, second = connect(), connect()
+            runner.verify_reference_version(client, first)
+        else:
+            server = runner.start_ours(client)
+            stack.callback(runner.stop_ours, server)
+            first = server["sock"]
+            second = socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout())
+            stack.callback(second.close)
+            client.startup(second, "alice", "info")
+        exercise(Wire(client, first, extended), Wire(client, second, extended), reference)
+    print(f"Correlated primary-key SELECT passed ({'PostgreSQL 18.6' if reference else 'local'})")
+
+
+if __name__ == "__main__":
+    main()

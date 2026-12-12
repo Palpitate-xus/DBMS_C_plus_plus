@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 批量查询可按商品编号定位补货记录
+
+受测的普通查询直接用商品编号查补货表主键。核对了列授权、行级规则、另一连接提交后的旧值和事务内自己的改动。[测试](test-report.md#correlated-select-lookup-20261212) · [耗时](performance-report-2026-10-30.md#correlated-select-lookup-cost-20261212)
+
 ## 2026-12-12 · 批量合并库存时按编号查补货量
 
 受测的合并先比较商品编号，再处理匹配行的其他值。对照了并发提交后的旧值、事务内自己的改动，以及回滚和异常重启后的库存。[测试](test-report.md#correlated-primary-lookup-20261212) · [耗时](performance-report-2026-10-30.md#correlated-primary-lookup-cost-20261212)

@@ -47,7 +47,8 @@ std::optional<StorageEngine::IntegerPrimaryKeyMutationRange> preparedMutationPri
 OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& database,
     const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
     const TableSchema& schema, OpPtr source,
-    const std::vector<PreparedViewIntegerFilter>& viewFilters = {});
+    const std::vector<PreparedViewIntegerFilter>& viewFilters = {},
+    const std::shared_ptr<const RowContext>& outerRow = {});
 
 // Traditional inheritance is one SQL range. Descendants are returned once
 // even when more than one path reaches a relation.

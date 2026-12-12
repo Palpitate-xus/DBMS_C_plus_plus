@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 普通查询用外层编号查主键
+
+普通 `SELECT` 的物理表读取接收当前外层行的已绑定整数。同类型等值条件可以查单列主键，快照与行权限决定是否可以直接查索引。已用实际扫描计数和 PostgreSQL 18.6 核对。`OPT-06` 仍为部分实现，任意相关条件、通用连接改写和结果缓存仍缺。[测试](test-report.md#correlated-select-lookup-20261212) · [性能](performance-report-2026-10-30.md#correlated-select-lookup-cost-20261212)
+
 ## 2026-12-12 · 用当前行的编号查主键
 
-已绑定的物理游标在每次读取时取当前编号，在可使用索引的事务中查单列整数主键。合并在索引不能代表事务所见数据时仍扫描表，先比较存储的整数以减少后续求值。`DML-04` 和 `OPT-06` 保持部分实现。普通查询的其他执行路径仍可能为每个编号重新扫描表。[测试](test-report.md#correlated-primary-lookup-20261212) · [性能](performance-report-2026-10-30.md#correlated-primary-lookup-cost-20261212)
+这一版让已绑定的物理游标取当前编号，在可使用索引的事务中查单列整数主键。合并在索引不能代表事务所见数据时仍扫描表，先比较存储的整数以减少后续求值。`DML-04` 和 `OPT-06` 保持部分实现。上一版测试中的普通查询在后续变更中也接入了按编号查找。[测试](test-report.md#correlated-primary-lookup-20261212) · [性能](performance-report-2026-10-30.md#correlated-primary-lookup-cost-20261212) · [普通查询实测](performance-report-2026-10-30.md#correlated-select-lookup-cost-20261212)
 
 ## 2026-12-12 · 合并更新可查询外层 `WITH`
 
