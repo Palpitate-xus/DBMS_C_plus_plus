@@ -2,6 +2,7 @@
 #include "parser.h"
 #include "parser/RelationTarget.h"
 #include "parser/BetweenSyntax.h"
+#include "parser/MergeActionSyntax.h"
 #include "parser/CompositeTypeSyntax.h"
 #include "parser/CompositeExpansionSyntax.h"
 #include "parser/ViewOptions.h"
@@ -43,6 +44,7 @@ thread_local BindingParseContext* bindingParse = nullptr;
 thread_local std::string* declarationSyntaxError = nullptr;
 thread_local bool executeArgumentSyntaxOnly = false;
 thread_local bool rowCountExpressionSyntax = false;
+thread_local const std::vector<std::string>* mergeReturningTokens = nullptr;
 // Private syntax purpose; never a query execution/admission flag.
 thread_local bool returningDeclarationSyntax = false;
 void validateExecuteSyntaxExpression(const Expr* expression, bool allowStar);
@@ -3532,6 +3534,28 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
             func->funcName = first;
         }
 
+        if (isMergeAction(*func)) {
+            const auto invalid = [&] {
+                const std::string near = pos < tokens.size()
+                    ? " at or near \"" + tokens[pos] + "\"" : " at end of input";
+                const DbError error("42601", "syntax error" + near);
+                retainDeclarationSyntaxError(error);
+                throw error;
+            };
+            if (pos >= tokens.size() || tokens[pos] != ")") invalid();
+            ++pos;
+            if (pos < tokens.size()) {
+                const auto next = SQLParser::toLower(tokens[pos]);
+                if (next == "filter" || next == "over" || next == "within") invalid();
+            }
+            if (mergeReturningTokens != &tokens) {
+                const DbError error("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command");
+                retainDeclarationSyntaxError(error);
+                throw error;
+            }
+            return func;
+        }
+
         // TRIM is SQL grammar, not a direction encoded as an argument value.
         // Lower only the unquoted, unqualified keyword to the actual system
         // callee. Leave quoted/qualified function calls and nested tokens alone.
@@ -6137,6 +6161,11 @@ ParseResult SQLParser::parseMerge(const std::string& sql) {
 
     if (pos < tokens.size() && toLower(tokens[pos]) == "returning") {
         ++pos;
+        struct ReturningScope {
+            const std::vector<std::string>* previous;
+            ~ReturningScope() { mergeReturningTokens = previous; }
+        } scope{mergeReturningTokens};
+        mergeReturningTokens = &tokens;
         std::string returningError;
         if (!parseReturningClause(tokens, pos, stmt->returning,
                                   stmt->returningOptions,

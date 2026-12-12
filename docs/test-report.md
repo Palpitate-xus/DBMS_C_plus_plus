@@ -2,6 +2,24 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-action-expression-20261212"></a>
+
+## 2026-12-12 · 合并返回表达式使用实际操作名称
+
+一条合并语句分别更新、删除和插入三行。测试核对动作名的小写拼接、按动作选择的旧值和新值，以及包含动作名与同名用户列的数组。扩展协议在执行前声明返回列的名称与类型。同一条预备语句随后依次返回插入、更新、删除和零行结果，二进制文本值与预期相符。外层查询也能通过 `WITH` 读取合并拼接后的文本。
+
+返回表达式在后续记录上报除零错误时，先前写入也会撤销。测试检查带参数、`FILTER` 或 `OVER` 的特殊调用，以及在 `SELECT` 和 `MERGE ON` 中误用该语法时的错误码。受测函数将动作名与更新前后的值拼在一起，强制重启后确认未提交的合并已撤销。
+
+本库受测程序的 SHA-256 为 `d3530310d9b86a81e64feff903c65553cce3d759df9f622fc8247dba80742614`。相关结果已用 PostgreSQL 18.6 对照。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/merge_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[合并协议测试](../tests/merge_protocol_e2e_test.py) · [函数与恢复测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-action-expression-cost-20261212)
+
 <a id="merge-by-source-demand-20261212"></a>
 
 ## 2026-12-12 · 合并可以提前停止读取未匹配记录

@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并返回的操作名称可以参与计算
+
+在 `MERGE ... RETURNING` 中，使用无引号、无模式限定的 `merge_action()` 可以返回本行执行的 `INSERT`、`UPDATE` 或 `DELETE`。该名称可用于受支持的标量函数、拼接、`CASE` 和数组构造。[测试](test-report.md#merge-action-expression-20261212)
+
 ## 2026-12-12 · 按需扫描合并目标表
 
 函数用 `MERGE ... RETURNING ... INTO` 接收单条结果时，合并可逐条读取符合条件的普通持久目标表。普通继承表也可以依次读取父表和子表，`ONLY` 将目标限制在指定表。收到第二条返回结果后停止读取。当前来源需要读完目标时，已经读取的记录可供下一条来源复用，并维持原来的事务快照与匹配顺序。包含 `WHEN NOT MATCHED BY SOURCE` 的合并也可以逐条检查剩余目标。检查从确认所有来源的匹配情况后开始。[普通表测试](test-report.md#merge-heap-demand-20261212) · [继承表测试](test-report.md#merge-inherited-demand-20261212) · [来源缺失测试](test-report.md#merge-by-source-demand-20261212)

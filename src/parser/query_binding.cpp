@@ -28,6 +28,7 @@
 #include "expression/network_input.h"
 #include "expression/between_input.h"
 #include "parser/BetweenSyntax.h"
+#include "parser/MergeActionSyntax.h"
 #include "parser/CompositeExpansionSyntax.h"
 #include "parser/UpdateAssignmentTarget.h"
 #include "expression/RecordFieldUpdate.h"
@@ -248,6 +249,7 @@ public:
     size_t assignmentOuterCount = 0;
     std::set<size_t> assignmentOuterReferences;
     std::vector<const Stmt*> statementOwners;
+    const Stmt* mergeReturningOwner = nullptr;
     // Bound metadata uses AST addresses. Keep replaced projection wrappers
     // alive during binding even when their child expressions move out.
     std::vector<ExprPtr> retiredCompositeProjections;
@@ -2107,6 +2109,12 @@ public:
         }
         case ExprType::FunctionCall: {
             auto* call = static_cast<FunctionCallExpr*>(node.get());
+            if (isMergeAction(*call)) {
+                if (!mergeReturningOwner || statementOwners.empty() ||
+                    statementOwners.back() != mergeReturningOwner)
+                    throw DbError("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command");
+                return declaredType("text", call);
+            }
             if (identity_value_detail::bound(call)) {
                 identity_value_detail::validate(*call);
                 call->resolvedResultType = "bigint";
@@ -3168,9 +3176,7 @@ public:
             if (!item.alias.empty()) name = identifier(item.alias);
             else if(const auto label=projectionLabel(item.expr.get());label.second)name=label.first;
             const bool queryTarget=!statementOwners.empty() && statementOwners.back()->command==SqlCommand::Select;
-            const auto type = !statementOwners.empty() && statementOwners.back()->command == SqlCommand::Merge &&
-                isMergeActionOutput(item.expr.get()) ? declaredType("text", item.expr.get())
-                : expression(item.expr, scopes,{},queryTarget);
+            const auto type = expression(item.expr, scopes,{},queryTarget);
             const auto* select = queryTarget ? static_cast<const SelectStmt*>(statementOwners.back()) : nullptr;
             if (select && select->functionSourceProducer) {
                 const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
@@ -3238,6 +3244,13 @@ public:
         if(!options.newAliased) add("new",false);
     }
     QueryRowDescriptor projectReturning(std::vector<SelectItem>& items, const std::vector<Namespace>& scopes) {
+        struct RestoreOwner {
+            const Stmt*& owner;
+            const Stmt* previous;
+            ~RestoreOwner() { owner = previous; }
+        } restore{mergeReturningOwner, mergeReturningOwner};
+        mergeReturningOwner = !statementOwners.empty() && statementOwners.back()->command == SqlCommand::Merge
+            ? statementOwners.back() : nullptr;
         auto columns = project(items, scopes);
         if (!items.empty() && columns.empty())
             throw DbError("42601", "RETURNING must have at least one column");
@@ -3248,12 +3261,6 @@ public:
         if (items.empty()) return {};
         addReturningTransitions(options, target, scopes);
         return projectReturning(items, scopes);
-    }
-    static bool isMergeActionOutput(const Expr* expression) {
-        const auto* call = dynamic_cast<const FunctionCallExpr*>(expression);
-        return call && identifier(call->funcName) == "merge_action" && call->args.empty() &&
-            !call->distinct && !call->filter && !call->hasOver && call->namedArgs.empty() &&
-            call->orderBy.empty() && call->aggregateOrderKeys.empty();
     }
     Range relation(const std::string& source, const std::string& alias, const Ctes& ctes,
                    bool writeTarget = false) {

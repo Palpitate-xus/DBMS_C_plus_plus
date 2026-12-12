@@ -1172,14 +1172,14 @@ def verify_merge_by_source_demand(wire, reference, peer):
     function("first", empty, "WHEN NOT MATCHED BY SOURCE THEN DELETE")
     function("child", empty, "WHEN NOT MATCHED BY SOURCE AND t.id>=20 THEN DELETE")
     q("""CREATE FUNCTION by_source_both() RETURNS text LANGUAGE plpgsql AS $$
-        DECLARE action_name text; previous int; updated int; source_id int;
+        DECLARE summary text; source_id int;
         BEGIN
           MERGE INTO by_source_parent t USING (VALUES (1),(2),(20),(21),(40)) s(id)
           ON t.id=s.id WHEN MATCHED THEN DO NOTHING
           WHEN NOT MATCHED BY SOURCE THEN UPDATE SET qty=t.qty+1
-          RETURNING merge_action(),old.qty,new.qty,s.id INTO action_name,previous,updated,source_id;
-          RETURN action_name || ':' || previous::text || ':' || updated::text ||
-                 ':' || coalesce(source_id::text,'null');
+          RETURNING merge_action() || ':' || old.qty::text || ':' || new.qty::text,s.id
+          INTO summary,source_id;
+          RETURN summary || ':' || coalesce(source_id::text,'null');
         END $$""", "CREATE FUNCTION")
     function("two_matches", "VALUES (1)", "WHEN MATCHED THEN UPDATE SET qty=t.qty+1 "
              "WHEN NOT MATCHED BY SOURCE THEN DELETE")

@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并如何在表达式中返回操作名称
+
+PostgreSQL 18.6 在合并返回表达式中读取当前行的操作名称。DuckDB 2.0.1 可在返回列表中用 `lower(merge_action)` 转换动作名称，实测得到 `update:11`、`delete:20` 和 `insert:30`。SQLite 3.51.1 的单独 `UPDATE ... RETURNING` 可以将固定的更新名称与写入后的值拼接起来。[PostgreSQL 合并函数](https://www.postgresql.org/docs/18/functions-merge-support.html) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite 返回结果](https://www.sqlite.org/lang_returning.html)
+
+本库也可将 `merge_action()` 与写入前、写入后和来源的列一起用于受支持的返回表达式。表达式在语句开始时准备，每条结果读取自己的操作名称。[协议测试](test-report.md#merge-action-expression-20261212) · [耗时](performance-report-2026-10-30.md#merge-action-expression-cost-20261212)
+
 ## 2026-12-12 · 合并如何处理找不到来源的记录
 
 PostgreSQL 18.6 通过外连接识别未匹配的目标，实际耗时取决于连接计划和候选的顺序。DuckDB 2.0.1 的 `WHEN NOT MATCHED BY SOURCE THEN DELETE` 对照与 SQLite 3.51.1 的 `DELETE ... WHERE NOT EXISTS` 对照都删除了编号 1 和 3，保留编号 2。[PostgreSQL 合并](https://www.postgresql.org/docs/18/sql-merge.html) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite 删除](https://www.sqlite.org/lang_delete.html)

@@ -1,12 +1,16 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 合并的操作名称可参与返回表达式计算
+
+普通 `MERGE ... RETURNING` 的受测标量函数、条件表达式和数组可读取当前结果的动作名。零行结果也可在执行前声明类型。已核对普通与扩展协议、动作之间的隔离、返回表达式报错后的原子回滚和重启恢复。合并返回列表中的标量子查询仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-action-expression-20261212) · [耗时](performance-report-2026-10-30.md#merge-action-expression-cost-20261212)
+
 ## 2026-12-12 · 逐条读取没有匹配来源的合并目标
 
 普通持久目标及普通继承目标的 `WHEN NOT MATCHED BY SOURCE` 已接入函数的按需读取。通过来源为空、匹配但跳过更新、索引转为扫描、并发改值、保存点和重启恢复对照。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-by-source-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-by-source-demand-cost-20261212)
 
 分区目标另行复测。PostgreSQL 18.6 可通过 `CREATE TABLE ... PARTITION OF` 创建分区，并通过父表的合并移动、删除和新增记录。本库的相同建表语句返回 `0A000`，因为独立子表还不能共享父表持有的分区数据。普通继承表的读取优化只适用于其父子表各有存储的布局。[PostgreSQL 分区表](https://www.postgresql.org/docs/18/ddl-partitioning.html)
 
-返回动作名的独立表达式 `RETURNING merge_action()` 已通过对照。将其嵌入 `RETURNING concat(merge_action(), ':', new.qty)` 时，PostgreSQL 18.6 返回连接后的文本，本库前后两版均返回 `0A000`。[PostgreSQL 合并](https://www.postgresql.org/docs/18/sql-merge.html)
+本条对照时，返回动作名支持独立的 `RETURNING merge_action()`。随后将该动作名接入了返回表达式求值。[更新的测试](test-report.md#merge-action-expression-20261212)
 
 ## 2026-12-12 · 函数中的合并可按索引查找继承表的目标
 

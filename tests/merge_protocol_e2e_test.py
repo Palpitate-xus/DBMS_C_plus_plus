@@ -1224,6 +1224,64 @@ def check_returning_stars(runner, client, sock, *, reference=False):
               types=(23,20,1043,23,20,1043,23,20,23,20,1043), tag="MERGE 1")
 
 
+def check_returning_actions(runner, client, sock):
+    check = checked_queries(runner, client, sock)
+    check("CREATE TABLE merge_action_target(id int PRIMARY KEY, qty int, merge_action text)", tag="CREATE TABLE")
+    check("INSERT INTO merge_action_target VALUES (1,10,'original'),(2,20,'removed')", tag="INSERT 0 2")
+    base = "MERGE INTO merge_action_target t USING "
+    clauses = (" ON t.id=s.id WHEN MATCHED AND s.n<0 THEN DELETE "
+               "WHEN MATCHED THEN UPDATE SET qty=s.n "
+               "WHEN NOT MATCHED AND s.n>=0 THEN INSERT VALUES(s.id,s.n,'inserted')")
+    check(base + "(VALUES(1,11),(2,-1),(3,30)) s(id,n)" + clauses +
+          " RETURNING t.id,MERGE_ACTION() AS action,lower(merge_action()) || ':' || t.qty::text AS summary,"
+          "CASE merge_action() WHEN 'UPDATE' THEN new.qty-old.qty ELSE 0 END AS delta,"
+          "ARRAY[merge_action(),t.merge_action] AS pair",
+          rows=[("1", "UPDATE", "update:11", "1", "{UPDATE,original}"),
+                ("2", "DELETE", "delete:20", "0", "{DELETE,removed}"),
+                ("3", "INSERT", "insert:30", "0", "{INSERT,inserted}")],
+          types=(23, 25, 25, 23, 1009), names=("id", "action", "summary", "delta", "pair"), tag="MERGE 3")
+
+    sql = (base + "(VALUES($1::int,$2::int)) s(id,n)" + clauses +
+           " RETURNING concat(merge_action(),':',"
+           "(CASE WHEN merge_action()='DELETE' THEN old.qty ELSE new.qty END)::text,':',s.n::text) AS summary")
+    statement = b"merge_action_binary\0"
+    sync = client.typed(b"S")
+    parameters = struct.pack("!HII", 2, 23, 23)
+    sock.sendall(client.typed(b"P", statement + sql.encode() + b"\0" + parameters) +
+                 client.typed(b"D", b"S" + statement) + sync)
+    described = client.read_until_ready(sock)
+    fields = [(b"summary", 0, 0, 25, -1, -1)]
+    assert [kind for kind, _ in described] == [b"1", b"t", b"T", b"Z"], described
+    assert described[1][1] == parameters, described
+    assert client.row_description_fields(described) == [(*field, 0) for field in fields], described
+    for number, expected in ((40, b"INSERT:40:40"), (41, b"UPDATE:41:41"), (-1, b"DELETE:41:-1"), (-2, None)):
+        args = struct.pack("!HHHiiiiHH", 1, 1, 2, 4, 10, 4, number, 1, 1)
+        sock.sendall(client.typed(b"B", b"\0" + statement + args) + client.typed(b"D", b"P\0") +
+                     client.typed(b"E", b"\0" + bytes(4)) + sync)
+        frames = client.read_until_ready(sock)
+        assert client.row_description_fields(frames) == [(*field, 1) for field in fields], frames
+        assert client.data_row_values(frames) == ([] if expected is None else [[expected]]), frames
+        assert frames[-2:] == [(b"C", b"MERGE 0\0" if expected is None else b"MERGE 1\0"), (b"Z", b"I")], frames
+
+    committed = [("1", "11"), ("3", "30")]
+    check("BEGIN", tag="BEGIN", ready=b"T")
+    check("WITH changes AS (" + base + "(VALUES(1,90)) s(id,n)" + clauses +
+          " RETURNING concat(merge_action(),':',new.qty::text) AS summary) SELECT summary FROM changes",
+          rows=[("UPDATE:90",)], names=("summary",), types=(25,), tag="SELECT 1", ready=b"T")
+    check("ROLLBACK", tag="ROLLBACK")
+    check(base + "(VALUES(1,100),(3,300)) s(id,n)" + clauses +
+          " RETURNING CASE WHEN t.id=3 AND merge_action()='UPDATE' THEN 1/(t.qty-t.qty) ELSE t.qty END",
+          state="22012")
+    for invalid in ("merge_action(1)", "merge_action() FILTER (WHERE false)", "merge_action() OVER ()"):
+        check(base + "(VALUES(1,100)) s(id,n)" + clauses + " RETURNING " + invalid, state="42601")
+    check("SELECT merge_action()", state="42601")
+    check('SELECT "merge_action"()', state="42883")
+    check("SELECT pg_catalog.merge_action()", state="42883")
+    check(base + "(VALUES (1,100)) s(id,n) ON merge_action()='UPDATE' WHEN MATCHED THEN DELETE", state="42601")
+    check("SELECT id,qty FROM merge_action_target ORDER BY id", rows=committed,
+          names=("id", "qty"), types=(23, 23), tag="SELECT 2")
+
+
 def check_view_sources(runner, client, sock):
     check = checked_queries(runner, client, sock)
     target, base = "merge_view_dest", "merge_view_shipments"
@@ -1450,6 +1508,7 @@ def main():
         check_query_assignments(runner, client, sock)
         check_heap_key_filter(runner, client, sock)
         check_returning_stars(runner, client, sock)
+        check_returning_actions(runner, client, sock)
         check_view_sources(runner, client, sock)
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as waiter:
             client.startup(waiter, "alice", "info")

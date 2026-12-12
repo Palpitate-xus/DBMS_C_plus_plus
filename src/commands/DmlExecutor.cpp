@@ -34,6 +34,7 @@
 #include "executor/PreparedTableSource.h"
 #include "executor/CompositeKeyLookup.h"
 #include "parser/parser.h"
+#include "parser/MergeActionSyntax.h"
 #include "parser/UpdateAssignmentTarget.h"
 #include "process/RuntimeStats.h"
 #include "permissions.h"
@@ -1493,7 +1494,7 @@ using ReturningSourceCellsPtr=std::shared_ptr<const ReturningSourceCells>;
 
 struct ReturningProjection {
     enum class Source { Default, Old, New, Action };
-    const Expr* expression = nullptr;
+    ExprPtr expression;
     std::string column;
     std::string name;
     std::string typeName;
@@ -1617,28 +1618,13 @@ ExprPtr copyReturningExpression(const Expr* expression, const TableSchema& table
                                 const DatumMetadataContext* datumMetadata = nullptr,
                                 const ReturningSourceBindings* sourceBindings = nullptr);
 
-std::string inferReturningType(const Expr* expression, const TableSchema& table,
-                               const ReturningBinding& binding,
-                               const std::string& currentDB,
-                               const DatumMetadataContext* datumMetadata = nullptr,
-                               DatumTypePtr* resultMetadata = nullptr,
-                               const ReturningSourceBindings* sourceBindings = nullptr) {
-    // Bind canonical row-image identities before pure inference. ARRAY/CASE,
-    // declared widths and builtin/routine metadata use the same resolver as
-    // prepared SELECT; no first returned row or separate type-name whitelist.
-    auto compiled = copyReturningExpression(expression, table, binding,datumMetadata,sourceBindings);
-    ExprHelper::prepareArrayTypes(compiled.get(), {}, currentDB, &g_engine,datumMetadata,resultMetadata);
-    const auto type = ExprHelper::inferParsedResultType(
-        compiled.get(), {}, currentDB, &g_engine);
-    return type.empty() || type == "unknown" ? "text" : type;
-}
-
 bool supportsReturningExpression(const Expr* expr, const TableSchema& table,
                                  const ReturningBinding& binding,
                                  ExprEvaluator& evaluator,
                                  const ReturningSourceBindings* sourceBindings = nullptr) {
     if (!expr) return false;
-    if (dynamic_cast<const LiteralExpr*>(expr)) return true;
+    if (const auto* literal = dynamic_cast<const LiteralExpr*>(expr))
+        return !binding.allowMergeAction || (!literal->parenthesizedQuery() && !literal->preparedSubquery);
     if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(expr)) {
         if(sourceBindings && sourceBindings->named.count({ref->schema,ref->table,ref->column}))return true;
         if (!ref->schema.empty() ||
@@ -1671,11 +1657,10 @@ bool supportsReturningExpression(const Expr* expr, const TableSchema& table,
                    binary->right.get(), table, binding,evaluator,sourceBindings);
     }
     if (const auto* call = dynamic_cast<const FunctionCallExpr*>(expr)) {
-        if (lower(call->funcName) == "merge_action") {
-            // Standalone merge_action() is materialized by the RETURNING
-            // publisher. Nested use needs evaluator support and therefore
-            // remains outside this bounded implementation.
-            return false;
+        if (isMergeAction(*call)) {
+            if (!binding.allowMergeAction)
+                throw DbError("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command");
+            return true;
         }
         if (!evaluator.hasFunction(call->funcName) || call->distinct || call->filter ||
             call->hasOver || !call->namedArgs.empty() || !call->orderBy.empty() || !call->aggregateOrderKeys.empty()) {
@@ -1789,7 +1774,7 @@ bool buildReturningProjections(const std::vector<SelectItem>& returning,
             continue;
         }
         const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
-        const bool mergeAction = call && lower(call->funcName) == "merge_action";
+        const bool mergeAction = call && isMergeAction(*call);
         const std::string name = item.alias.empty()
             ? (mergeAction ? "merge_action" : ref ? ref->column : item.expr->toString())
             : identifier(item.alias);
@@ -1800,22 +1785,22 @@ bool buildReturningProjections(const std::vector<SelectItem>& returning,
                 continue;
             }
         }
-        if (mergeAction) {
-            if (!binding.allowMergeAction || !call->args.empty() ||
-                call->distinct || call->filter || call->hasOver ||
-                !call->namedArgs.empty() || !call->orderBy.empty() || !call->aggregateOrderKeys.empty()) {
-                return false;
-            }
-        } else if (!supportsReturningExpression(
-                       item.expr.get(), table, binding, evaluator,sourceBindings)) {
+        if (!supportsReturningExpression(item.expr.get(), table, binding, evaluator, sourceBindings)) {
             return false;
         }
+        ExprPtr expression;
         DatumTypePtr declaration;
-        const auto owner=metadataOwner();
-        const auto type=mergeAction?std::string("text"):
-            inferReturningType(item.expr.get(),table,binding,currentDB,owner.get(),&declaration,sourceBindings);
-        if(mergeAction && owner && owner->declaration)declaration=owner->declaration("text",25);
-        projections.push_back({mergeAction ? nullptr : item.expr.get(), {},
+        const auto owner = metadataOwner();
+        std::string type = "text";
+        if (mergeAction) {
+            if (owner && owner->declaration) declaration = owner->declaration("text", 25);
+        } else {
+            expression = copyReturningExpression(item.expr.get(), table, binding, owner.get(), sourceBindings);
+            ExprHelper::prepareArrayTypes(expression.get(), {}, currentDB, &g_engine, owner.get(), &declaration);
+            const auto inferred = ExprHelper::inferParsedResultType(expression.get(), {}, currentDB, &g_engine);
+            if (!inferred.empty() && inferred != "unknown") type = inferred;
+        }
+        projections.push_back({std::move(expression), {},
                                name.empty() ? "?column?" : name,type,
                                mergeAction ? ReturningProjection::Source::Action
                                    : ReturningProjection::Source::Default,
@@ -2058,6 +2043,9 @@ RowContext returningContext(const ReturningRowImage& image,
         context, image.newRow, table, static_cast<size_t>(ReturningProjection::Source::New),datumMetadata,
         returningGeneratedValues(image,ReturningProjection::Source::New),image.newPresent);
     addReturningSourceCells(context, sourceCells);
+    if (!image.action.empty())
+        context.setBoundColumn(static_cast<size_t>(ReturningProjection::Source::Action), 0,
+                               ExprValue("text", image.action));
     return context;
 }
 
@@ -2124,6 +2112,15 @@ ExprPtr copyReturningExpression(const Expr* expression, const TableSchema& table
             target->whenClauses.emplace_back(copy(arm.first), copy(arm.second));
         result = std::move(target);
     } else if (const auto* node = dynamic_cast<const FunctionCallExpr*>(expression)) {
+        if (isMergeAction(*node)) {
+            auto action = std::make_unique<ColumnRefExpr>();
+            action->column = "merge_action";
+            action->binding = QueryColumnBinding{0, static_cast<size_t>(ReturningProjection::Source::Action),
+                                                 0, "text", false, 25};
+            action->sourceBegin = node->sourceBegin;
+            action->sourceEnd = node->sourceEnd;
+            return action;
+        }
         // supportsReturningExpression already excludes aggregate/window and
         // named-argument roles from this legacy consumer.
         auto target = std::make_unique<FunctionCallExpr>();
@@ -2454,6 +2451,8 @@ bool validateStructuredExpression(
                                              targetQualifier, sources, evaluator);
     }
     if (const auto* call = dynamic_cast<const FunctionCallExpr*>(expr)) {
+        if (isMergeAction(*call))
+            throw DbError("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command");
         if (!evaluator.hasFunction(call->funcName) || call->distinct || call->filter ||
             call->hasOver || !call->namedArgs.empty() || !call->orderBy.empty() || !call->aggregateOrderKeys.empty()) {
             return false;
@@ -2975,24 +2974,17 @@ bool evaluateUpdateExpression(const Expr* expression,
 bool evaluateReturningExpression(const Expr* expression,
                                  const ReturningRowImage& image,
                                  const TableSchema& table,
-                                 const ReturningBinding& binding,
                                  const std::string& currentDB,
                                  std::string& value,
                                  bool& isNull,
                                  std::string& typeName,
                                  ExprValue* owningValue = nullptr,
                                  const DatumMetadataContext* datumMetadata = nullptr,
-                                 const ReturningSourceBindings* sourceBindings = nullptr,
                                  const ReturningSourceCells* sourceCells = nullptr) {
     ExprEvaluator evaluator;
     evaluator.setCurrentDB(currentDB);
-    auto compiled = copyReturningExpression(expression, table, binding,datumMetadata,sourceBindings);
-    // Raw legacy RETURNING ASTs may not carry preparation metadata yet.
-    // Annotate only the execution-owned, ordinal-bound copy, without executing
-    // row values or routines during metadata analysis.
-    ExprHelper::prepareArrayTypes(compiled.get(), {}, currentDB, &g_engine,datumMetadata);
     ExprValue result = evaluator.eval(
-        compiled.get(), returningContext(image,table,datumMetadata,sourceCells));
+        expression, returningContext(image,table,datumMetadata,sourceCells));
     if (!result.isNull &&
         (result.isUnknown() || result.typeName == "unknown")) {
         return false;
@@ -3016,11 +3008,9 @@ void publishMutationCount(const std::string& command, size_t affectedRows) {
 
 bool publishReturning(const std::vector<ReturningProjection>& projections,
                       const TableSchema& table,
-                      const ReturningBinding& binding,
                       const std::string& currentDB,
                       const std::vector<ReturningRowImage>& images,
                       const std::string& command,
-                      const ReturningSourceBindings* sourceBindings=nullptr,
                       const std::vector<ReturningSourceCellsPtr>* sourceImages=nullptr,
                       DmlResult* bufferedResult=nullptr) {
     auto& result = bufferedResult ? *bufferedResult : g_lastDmlResult;
@@ -3118,9 +3108,9 @@ bool publishReturning(const std::vector<ReturningProjection>& projections,
             } else {
                 std::string typeName;
                 if (!evaluateReturningExpression(
-                        projection.expression, image, table, binding,
+                        projection.expression.get(), image, table,
                         currentDB, value, isNull, typeName,
-                        result.typedRows ? &owned : nullptr,projection.datumMetadata.get(),sourceBindings,sourceCells)) {
+                        result.typedRows ? &owned : nullptr,projection.datumMetadata.get(),sourceCells)) {
                     std::cout << "RETURNING expression evaluation failed"
                               << std::endl;
                     result = {};
@@ -4703,7 +4693,7 @@ bool executeUpdateFromJoin(const UpdateStmt& stmt, Session& s, bool& fallback) {
     }
     if (!stmt.returning.empty()) {
         if (!publishReturning(
-                returningProjections, targetSchema, updateReturningBinding,
+                returningProjections, targetSchema,
                 s.currentDB, updatedReturningImages(updateImages,&virtualRows),
                 "UPDATE")) return true;
     }
@@ -4918,7 +4908,7 @@ bool executeUpdateFrom(const UpdateStmt& stmt, Session& s, bool& fallback) {
     }
     if (!stmt.returning.empty()) {
         if (!publishReturning(
-                returningProjections, targetSchema, updateReturningBinding,
+                returningProjections, targetSchema,
                 s.currentDB, updatedReturningImages(updateImages,&virtualRows),
                 "UPDATE")) return true;
     }
@@ -5643,7 +5633,7 @@ bool executeUpdate(const UpdateStmt& stmt, Session& s, bool& fallback) {
     }
     if (!stmt.returning.empty()) {
         if (!publishReturning(
-                returningProjections, table, updateReturningBinding,
+                returningProjections, table,
                 s.currentDB, updatedReturningImages(updateImages,&virtualRows),
                 "UPDATE")) return true;
     }
@@ -7860,8 +7850,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     DmlResult orderedReturning;
     const auto collectReturning = [&] {
         const bool ok = publishReturning(returningProjections, targetSchema,
-            mergeReturningBinding, s.currentDB, returningImages, "MERGE",
-            returningSourceBindings.get(), returningSourceBindings ? &returningSourceImages : nullptr,
+            s.currentDB, returningImages, "MERGE",
+            returningSourceBindings ? &returningSourceImages : nullptr,
             orderedTargets || output ? &orderedReturning : nullptr);
         if (!ok) {
             if (output) throw DbError("22023", "MERGE RETURNING expression evaluation failed");
@@ -8094,7 +8084,7 @@ bool executeDeleteUsingJoin(const DeleteStmt& stmt, Session& s, bool& fallback) 
     }
     if (!stmt.returning.empty()) {
         if (!publishReturning(
-                returningProjections, targetSchema, deleteReturningBinding,
+                returningProjections, targetSchema,
                 s.currentDB, deletedReturningImages(deletedRows,&virtualRows),
                 "DELETE")) return true;
     }
@@ -8249,7 +8239,7 @@ bool executeDeleteUsing(const DeleteStmt& stmt, Session& s, bool& fallback) {
     }
     if (!stmt.returning.empty()) {
         if (!publishReturning(
-                returningProjections, targetSchema, deleteReturningBinding,
+                returningProjections, targetSchema,
                 s.currentDB, deletedReturningImages(deletedRows,&virtualRows),
                 "DELETE")) return true;
     }
@@ -8325,7 +8315,7 @@ bool executeDelete(const DeleteStmt& stmt, Session& s, bool& fallback) {
     }
     if (!stmt.returning.empty()) {
         if (!publishReturning(
-                returningProjections, table, deleteReturningBinding,
+                returningProjections, table,
                 s.currentDB, deletedReturningImages(deletedRows,&virtualRows),
                 "DELETE")) return true;
     }

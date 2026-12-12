@@ -4,6 +4,38 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-action-expression-cost-20261212"></a>
+
+## 2026-12-12 · 合并复用返回表达式的耗时
+
+对照 `6b012dcb` 与本次版本，两版均用 GCC 13.3、C++17 和 `-O0`。目标表有 256 行，每次更新前四行或全部 256 行。两版都测量包含拼接、条件判断和数组构造的同一份返回列表。
+
+```sql
+CREATE TABLE action_bench(id int PRIMARY KEY, qty int);
+INSERT INTO action_bench SELECT i,0 FROM generate_series(1,256) g(i);
+BEGIN;
+MERGE INTO action_bench t
+USING (SELECT i FROM generate_series(1,256) g(i)) s(id)
+ON t.id=s.id WHEN MATCHED THEN UPDATE SET qty=t.qty+1
+RETURNING t.id,concat('update',':',new.qty::text) AS summary,
+          CASE WHEN old.qty=0 THEN new.qty-old.qty ELSE 0 END AS delta,
+          ARRAY[old.qty,new.qty] AS before_after;
+ROLLBACK;
+```
+
+另测返回操作名称的表达式。将 `concat` 的第一个参数换成 `lower(merge_action())`，将 `CASE` 条件换成 `merge_action()='UPDATE'`。每次核对结果行数、类型、更新后的文本与数组，每组确认 256 行的数量字段都恢复为零。普通和扩展协议分别固定在逻辑 CPU 44 和 40。每组预热三次，再各测 15 次。配对时交替发送旧版和新版请求，从发送 `MERGE` 到收到就绪消息计时。
+
+| 更新行数 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 61.978（46.434–73.531） | 51.995（46.677–66.294） | 90.076（76.137–99.345） | 83.176（69.305–97.335） |
+| 256 | 1,701.663（1,275.322–2,048.984） | 1,408.384（1,171.065–1,598.349） | 1,728.698（1,439.692–2,020.218） | 1,483.230（1,017.375–1,624.368） |
+
+表中是两版执行相同 SQL 的中位数和实测范围，包含返回表达式准备、更新、求值和网络请求的开销。使用 `merge_action()` 的本次版本更新 4 行时，中位数为 60.944 毫秒（普通协议）和 86.070 毫秒（扩展协议）。更新 256 行时，分别为 1,690.768（1,431.398–2,062.293）和 1,504.719（1,406.740–1,922.164）毫秒。
+
+PostgreSQL 18.6 在逻辑 CPU 42 上使用普通协议并执行 `ANALYZE`。更新 256 行时，两种返回表达式的中位数分别是 8.431 和 10.619 毫秒。
+
+[协议与恢复测试](test-report.md#merge-action-expression-20261212)
+
 <a id="merge-by-source-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 合并提前结束未匹配记录扫描的耗时

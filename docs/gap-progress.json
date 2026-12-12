@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Bind MERGE action names inside returning expressions",
+      "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/parser/parser.cpp", "src/parser/query_binding.cpp", "src/commands/DmlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/merge_protocol_e2e_test.py", "tests/plpgsql_mutation_found_protocol_e2e_test.py"],
+      "verification": [
+        "An unquoted and unqualified MERGE_ACTION() binds as text within MERGE RETURNING. The publisher reuses the compiled projection and reads the current row's actual action.",
+        "Simple and extended checks cover mixed writes, text and array outputs, prepared statement reuse, zero-row metadata, a WITH consumer, syntax outside RETURNING, evaluation errors and restart rollback.",
+        "In the shared 256-row projection at O0, simple request medians fell from 1701.663 to 1408.384 ms and extended request medians from 1728.698 to 1483.230 ms.",
+        "Scalar subqueries in MERGE RETURNING still require additional execution support."
+      ]
+    },
+    {
       "issue": "2026-12-12 Stop reading unmatched-by-source MERGE targets on result demand",
       "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
       "status": "partial",
