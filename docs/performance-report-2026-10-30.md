@@ -4,6 +4,41 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="insert-returning-demand-cost-20261212"></a>
+
+## 2026-12-12 · 插入超过一条返回记录时提前结束
+
+对照 `db6ce6c6` 与本次版本，均用 GCC 13.3、C++17 和 `-O0`。函数通过 `RETURNING qty INTO v` 接收插入结果。分别测两行 `VALUES`、128 行 `VALUES`、128 行 `INSERT SELECT`。每个输入都会调用一次序列，可从序列值核对实际读取的行数。下面是 `INSERT SELECT` 用例，两个 `VALUES` 用例将查询来源换为同样的两组或 128 组 `(编号, nextval('demand_sequence'))`。
+
+```sql
+CREATE TABLE demand_bench(id integer PRIMARY KEY, qty bigint);
+CREATE SEQUENCE demand_sequence;
+CREATE FUNCTION demand_bench_select() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE v bigint;
+BEGIN
+  INSERT INTO demand_bench
+    SELECT i, nextval('demand_sequence') FROM generate_series(1,128) AS g(i)
+    RETURNING qty INTO v;
+  RETURN v;
+END $$;
+SELECT demand_bench_select();
+```
+
+普通协议用 CPU 43，扩展协议用 CPU 41。每个对照的客户端及两个服务固定在同一个逻辑 CPU，两组对照在共享服务器上并行执行。每个场景先预热三次，再交替测两版各 15 次，从发出请求计到客户端收到就绪消息。每次均检查 `P0003`，在计时外检查序列增量及表内剩余行数。PostgreSQL 18.6 用 CPU 42 独立测量普通协议。
+
+两行对照的新旧版本每次都消耗两个序列值。两个 128 行场景的旧版每次消耗 128 个值，新版每次只消耗两个。所有调用结束后表中均无残留写入。耗时差包括跳过后续输入、插入、返回值计算和回滚工作的收益。[正确性和恢复测试](test-report.md#insert-returning-demand-20261212)
+
+| 输入和版本 | 普通协议 CPU 43（毫秒） | 扩展协议 CPU 41（毫秒） |
+| --- | ---: | ---: |
+| 两行 `VALUES`，旧版 | 174.171（120.165–253.653） | 192.784（169.876–273.038） |
+| 两行 `VALUES`，本次 | 155.146（95.995–277.268） | 181.189（112.458–224.062） |
+| 128 行 `VALUES`，旧版 | 6,661.276（2,341.060–8,111.344） | 6,711.276（2,633.799–8,107.658） |
+| 128 行 `VALUES`，本次 | 654.437（560.311–822.594） | 799.946（510.711–1,085.347） |
+| 128 行 `INSERT SELECT`，旧版 | 5,079.302（4,592.171–5,265.949） | 4,976.252（4,426.056–5,161.066） |
+| 128 行 `INSERT SELECT`，本次 | 208.713（171.559–653.061） | 230.157（176.807–395.783） |
+
+表中为中位数及实测范围。两行对照的范围重叠。128 行 `VALUES` 仍需分析完整的值列表。PostgreSQL 18.6 的普通协议中位数依次为 0.345、0.312 和 0.348 毫秒，三组均只消耗两个序列值。
+
 <a id="correlated-filter-cost-20261212"></a>
 
 ## 2026-12-12 · 先按商品编号查找，再筛状态和数量

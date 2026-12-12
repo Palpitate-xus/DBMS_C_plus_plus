@@ -2161,8 +2161,7 @@ struct Interp {
             const std::string rawQuery = trimCopy(prefix + suffix);
             const std::string query = host.queryPrepared ? rawQuery : substitute(rawQuery, true);
             if (host.queryPrepared || host.query) {
-                // The mutation receiver supplies its full RETURNING result.
-                const auto options = PlPgsqlQueryOptions{mutation ? size_t{0} : strict ? size_t{2} : size_t{1}};
+                const auto options = PlPgsqlQueryOptions{(strict || mutation) ? size_t{2} : size_t{1}};
                 const PlPgsqlQueryResult result = host.queryPrepared
                     ? host.queryPrepared(rawQuery, bindings(), options) : host.query(query, options);
                 if (!result.ok) {

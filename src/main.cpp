@@ -25650,7 +25650,7 @@ static bool executeInternal(const string& rawSql, Session& s,
     {
         bool handled = false;
         bool err = dbms::tryDmlBridge(
-            sql, parsedCmd, s, handled, effectiveRawSql);
+            sql, parsedCmd, s, handled, effectiveRawSql, currentQueryRowDemand());
         if (handled) {
             return err;
         }

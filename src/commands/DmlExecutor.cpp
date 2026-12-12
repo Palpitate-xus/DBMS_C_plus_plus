@@ -3221,15 +3221,9 @@ public:
         }
     }
 
-    bool publish(const std::vector<ReturningRowImage>& rows, const std::string& command,
-                 const std::set<std::string>* columnDemand = nullptr) {
-        // Publish only the complete result. An exception leaves no partially
-        // available rows and is handled by the caller's statement savepoint.
-        g_lastDmlResult = {};
+    DmlResult makeResult() const {
         DmlResult output;
         output.available = true;
-        output.commandTag = command == "INSERT" ? "INSERT 0 " + std::to_string(rows.size())
-                                                : command + " " + std::to_string(rows.size());
         const auto& descriptor = execution_.query().statementOutputs.at(statement_);
         const bool captureTyped = typedResultCaptureRequested();
         if (std::any_of(descriptor.begin(), descriptor.end(), [](const auto& column) {
@@ -3245,74 +3239,92 @@ public:
             output.columnTypes.push_back(column.type == "unknown" ? "text"
                 : ExprHelper::canonicalResultTypeName(column.type));
         }
-        for (const auto& image : rows) {
-            RowContext row = execution_.context();
-            const auto set = [&](const PreparedQuery::SourceRange& source, const SqlRow& values,
-                                 const StorageEngine::OwningSqlRow* generated,bool present) {
-                std::vector<ExprValue> cells;
-                for (size_t ordinal=0;ordinal<source.columns.size();++ordinal) {
-                    const auto& column=source.columns[ordinal];
-                    if(source.generatedRelation && execution_.generatedSourceRead(source.ordinal,ordinal)){cells.emplace_back();continue;}
-                    const auto found = values.find(column.name);
-                    if (found == values.end() && columnDemand && !columnDemand->count(column.name)) {
-                        cells.emplace_back(column.type, std::string{}, true);
-                        continue;
-                    }
-                    if ((source.generatedRelation?present:!values.empty()) && found == values.end())
-                        throw DbError("XX000", "RETURNING row image lost a bound column");
-                    const bool isNull = found == values.end() || !found->second;
-                    ExprValue value(column.type, isNull ? std::string{} : *found->second, isNull);
-                    // These are the original stored target/OLD/NEW cells, not
-                    // rendered query outputs. Bind the actual reference datum
-                    // once before evaluating the original RETURNING expression.
-                    if(ordinal<table_.len() && table_.cols[ordinal].dataName==column.name &&
-                       table_.cols[ordinal].generatedKind!='v' &&
-                       stored_regtype_detail::columnType(table_.cols[ordinal].dataType)) {
-                        const auto catalog=regtype_detail::metadata(g_engine,currentDB_);
-                        value=stored_regtype_detail::load(isNull?std::string{}:*found->second,
-                            table_.cols[ordinal].isArray,isNull,catalog,currentSession(),column.typeMetadata,table_.cols[ordinal].dataType);
-                    }
-                    // Only this genuine stored OLD/NEW source may decode
-                    // its declared array input. An already owning datum is
-                    // retained by the helper; VIRTUAL display is never storage.
-                    if(captureTyped && ordinal<table_.len() &&
-                       table_.cols[ordinal].dataName==column.name &&
-                       table_.cols[ordinal].generatedKind!='v' && table_.cols[ordinal].isArray)
-                        (void)compound_value_detail::decodeArrayStorageInput(value,column.typeMetadata);
-                    if(generated) {
-                        const auto actual=generated->find(column.name);
-                        if(actual!=generated->end() && compatibleGeneratedDatum(actual->second,value.typeName))
-                value=actual->second;
-                    }
-                    cells.push_back(std::move(value));
+        return output;
+    }
+
+    void append(const ReturningRowImage& image, DmlResult& output,
+                const std::set<std::string>* columnDemand = nullptr) {
+        RowContext row = execution_.context();
+        const auto set = [&](const PreparedQuery::SourceRange& source, const SqlRow& values,
+                             const StorageEngine::OwningSqlRow* generated,bool present) {
+            std::vector<ExprValue> cells;
+            for (size_t ordinal=0;ordinal<source.columns.size();++ordinal) {
+                const auto& column=source.columns[ordinal];
+                if(source.generatedRelation && execution_.generatedSourceRead(source.ordinal,ordinal)){cells.emplace_back();continue;}
+                const auto found = values.find(column.name);
+                if (found == values.end() && columnDemand && !columnDemand->count(column.name)) {
+                    cells.emplace_back(column.type, std::string{}, true);
+                    continue;
                 }
-                execution_.setSourceInputs(row, source.ordinal, cells,present);
-            };
-            set(*target_, returningSourceRow(image, ReturningProjection::Source::Default),
-                returningGeneratedValues(image,ReturningProjection::Source::Default),returningSourcePresent(image,ReturningProjection::Source::Default));
-            for (const auto& channel : images_)
-                set(*channel.first, returningSourceRow(image, channel.second),
-                    returningGeneratedValues(image,channel.second),returningSourcePresent(image,channel.second));
-            std::vector<ExprValue> values;
-            for (const auto& item : items_) {
-                if (star(item.expr.get())) {
-                    for (const auto& cell : stars_.at(item.expr.get()))
-                        values.push_back(execution_.readSourceColumn(row,cell.first,cell.second));
-                } else values.push_back(execution_.evaluate(item.expr.get(), row));
+                if ((source.generatedRelation?present:!values.empty()) && found == values.end())
+                    throw DbError("XX000", "RETURNING row image lost a bound column");
+                const bool isNull = found == values.end() || !found->second;
+                ExprValue value(column.type, isNull ? std::string{} : *found->second, isNull);
+                // These are the original stored target/OLD/NEW cells, not
+                // rendered query outputs. Bind the actual reference datum
+                // once before evaluating the original RETURNING expression.
+                if(ordinal<table_.len() && table_.cols[ordinal].dataName==column.name &&
+                   table_.cols[ordinal].generatedKind!='v' &&
+                   stored_regtype_detail::columnType(table_.cols[ordinal].dataType)) {
+                    const auto catalog=regtype_detail::metadata(g_engine,currentDB_);
+                    value=stored_regtype_detail::load(isNull?std::string{}:*found->second,
+                        table_.cols[ordinal].isArray,isNull,catalog,currentSession(),column.typeMetadata,table_.cols[ordinal].dataType);
+                }
+                // Only this genuine stored OLD/NEW source may decode
+                // its declared array input. An already owning datum is
+                // retained by the helper; VIRTUAL display is never storage.
+                if(output.typedRows && ordinal<table_.len() &&
+                   table_.cols[ordinal].dataName==column.name &&
+                   table_.cols[ordinal].generatedKind!='v' && table_.cols[ordinal].isArray)
+                    (void)compound_value_detail::decodeArrayStorageInput(value,column.typeMetadata);
+                if(generated) {
+                    const auto actual=generated->find(column.name);
+                    if(actual!=generated->end() && compatibleGeneratedDatum(actual->second,value.typeName))
+                        value=actual->second;
+                }
+                cells.push_back(std::move(value));
             }
-            if (values.size() != descriptor.size())
-                throw DbError("XX000", "RETURNING width differs from its prepared descriptor");
-            std::vector<std::string> cells;
-            std::vector<bool> nulls;
-            for (const auto& value : values) {
-                cells.push_back(value.isNull ? "NULL" : value.value);
-                nulls.push_back(value.isNull);
-            }
-            output.rows.push_back(std::move(cells));
-            output.nulls.push_back(std::move(nulls));
-            if(output.typedRows)output.typedRows->push_back(std::move(values));
+            execution_.setSourceInputs(row, source.ordinal, cells,present);
+        };
+        set(*target_, returningSourceRow(image, ReturningProjection::Source::Default),
+            returningGeneratedValues(image,ReturningProjection::Source::Default),returningSourcePresent(image,ReturningProjection::Source::Default));
+        for (const auto& channel : images_)
+            set(*channel.first, returningSourceRow(image, channel.second),
+                returningGeneratedValues(image,channel.second),returningSourcePresent(image,channel.second));
+        std::vector<ExprValue> values;
+        for (const auto& item : items_) {
+            if (star(item.expr.get())) {
+                for (const auto& cell : stars_.at(item.expr.get()))
+                    values.push_back(execution_.readSourceColumn(row,cell.first,cell.second));
+            } else values.push_back(execution_.evaluate(item.expr.get(), row));
         }
+        if (values.size() != output.columns.size())
+            throw DbError("XX000", "RETURNING width differs from its prepared descriptor");
+        std::vector<std::string> cells;
+        std::vector<bool> nulls;
+        for (const auto& value : values) {
+            cells.push_back(value.isNull ? "NULL" : value.value);
+            nulls.push_back(value.isNull);
+        }
+        output.rows.push_back(std::move(cells));
+        output.nulls.push_back(std::move(nulls));
+        if(output.typedRows)output.typedRows->push_back(std::move(values));
+    }
+
+    static void publishCollected(DmlResult output, const std::string& command) {
+        output.commandTag = command == "INSERT" ? "INSERT 0 " + std::to_string(output.rows.size())
+                                                : command + " " + std::to_string(output.rows.size());
         g_lastDmlResult = std::move(output);
+    }
+
+    bool publish(const std::vector<ReturningRowImage>& rows, const std::string& command,
+                 const std::set<std::string>* columnDemand = nullptr) {
+        // Publish only the complete result. The caller's statement savepoint
+        // owns errors raised while evaluating a result row.
+        g_lastDmlResult = {};
+        auto output = makeResult();
+        for (const auto& image : rows) append(image, output, columnDemand);
+        publishCollected(std::move(output), command);
         return true;
     }
 };
@@ -3740,7 +3752,7 @@ bool loadConflictTargetRow(const std::string& currentDB,
 }
 
 bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
-                   const std::string& originalSql) {
+                   const std::string& originalSql, size_t returningLimit) {
     fallback = false;
     if (!checkDatabase(s)) return true;
 
@@ -4059,12 +4071,42 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         insertBeforeStarted = true;
         insertBeforeRan = g_engine.beginInsertStatementTriggers(s.currentDB, table, batchSchema);
     };
-    std::vector<SqlRow> pendingRows;
-    std::map<size_t, StorageEngine::OwningSqlRow> convertedDomainInputs;
-    const auto retainArrayDomainInput = [&](size_t index, ExprValue& value) {
+    const bool limitedReturning = returningLimit && returningExecution;
+    struct InsertInput {
+        SqlRow values;
+        StorageEngine::OwningSqlRow convertedDomains;
+    };
+    std::vector<InsertInput> pendingRows;
+    const auto retainArrayDomainInput = [&](InsertInput& input, size_t index, ExprValue& value) {
         if (!value.compound || !value.compound->validatedArrayDomainOid ||
             !(targets[index]->isArray && !targets[index]->domainName.empty())) return;
-        convertedDomainInputs[pendingRows.size()].emplace(columns[index], std::move(value));
+        input.convertedDomains.emplace(columns[index], std::move(value));
+    };
+    std::unique_ptr<PreparedQueryCursor> selectCursor;
+    std::vector<ExprValue> selectedCells;
+    const auto readSelected = [&](InsertInput& input) {
+        if (!selectCursor->next(selectedCells)) return false;
+        if (selectedCells.size() != selectCursor->descriptor().size())
+            throw DbError("XX000", "INSERT SELECT lost its structured row width");
+        for (size_t i = 0; i < selectedCells.size(); ++i) {
+            auto& cell = selectedCells[i];
+            if (!targets[i]->isArray && (targets[i]->dataType == "oid" ||
+                cell.typeName == "inet" || cell.typeName == "cidr"))
+                cell = coerceEvaluatedAssignment(std::move(cell), targets[i]->dataType, s.currentDB);
+            if (cell.isNull) input.values[columns[i]] = std::nullopt;
+            else {
+                auto value = targets[i]->isArray && !targets[i]->domainName.empty()
+                    ? stored_regtype_detail::storageText(cell) : cell.value;
+                if (ExprHelper::canonicalResultTypeName(cell.typeName) == "boolean")
+                    value = cell.asBool() ? "1" : "0";
+                input.values[columns[i]] = std::move(value);
+            }
+            retainArrayDomainInput(input, i, cell);
+        }
+        if (identityOverride == StorageEngine::IdentityOverride::User)
+            for (size_t i = 0; i < targets.size(); ++i)
+                if (targets[i]->identityKind) input.values.erase(columns[i]);
+        return true;
     };
     if (stmt.selectSource) {
         checkPreparedDmlSources(*preparedInsert, s);
@@ -4097,41 +4139,15 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         auto plan = directJoin || supportsDmlJoinSource(*select)
             ? buildPreparedDmlJoinSource(preparedInsert, const_cast<SelectStmt*>(select), s, insertExecution)
             : QueryPlanner::buildPreparedQueryPlan(&g_engine, s.currentDB, preparedInsert, select, insertExecution->context());
-        auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), descriptor);
-        try {
-            std::vector<ExprValue> cells;
-            while (cursor->next(cells)) {
-                if (cells.size() != descriptor.size())
-                    throw DbError("XX000", "INSERT SELECT lost its structured row width");
-                SqlRow values;
-                for (size_t i = 0; i < cells.size(); ++i) {
-                    if (!targets[i]->isArray && (targets[i]->dataType == "oid" ||
-                        cells[i].typeName == "inet" || cells[i].typeName == "cidr"))
-                        cells[i] = coerceEvaluatedAssignment(std::move(cells[i]), targets[i]->dataType, s.currentDB);
-                    if (cells[i].isNull) values[columns[i]] = std::nullopt;
-                    else {
-                        auto text = targets[i]->isArray && !targets[i]->domainName.empty()
-                            ? stored_regtype_detail::storageText(cells[i]) : cells[i].value;
-                        if (ExprHelper::canonicalResultTypeName(cells[i].typeName) == "boolean")
-                            text = cells[i].asBool() ? "1" : "0";
-                        values[columns[i]] = std::move(text);
-                    }
-                    retainArrayDomainInput(i, cells[i]);
-                }
-                pendingRows.push_back(std::move(values));
+        selectCursor = QueryPlanner::makePreparedCursor(std::move(plan), descriptor);
+        if (!limitedReturning) {
+            InsertInput input;
+            while (readSelected(input)) {
+                pendingRows.push_back(std::move(input));
+                input = {};
             }
-            cursor->close();
-        } catch (...) {
-            const auto primary = std::current_exception();
-            try { cursor->close(); } catch (...) {}
-            std::rethrow_exception(primary);
-        }
-        if (identityOverride == StorageEngine::IdentityOverride::User) {
-            for (auto& values : pendingRows) {
-                for (size_t i = 0; i < targets.size(); ++i) {
-                    if (targets[i]->identityKind != 0) values.erase(columns[i]);
-                }
-            }
+            selectCursor->close();
+            selectCursor.reset();
         }
         // SELECT and VALUES share the same arbiter, conflict predicate,
         // atomic mutation and RETURNING owner below.
@@ -4188,22 +4204,16 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         return false;
     }
 
-    // Evaluate the complete VALUES list before mutating storage.  If an
-    // expression is outside this executor's supported evaluator, the legacy
-    // path must receive the untouched statement without a partially inserted
-    // prefix.
     std::vector<SqlRow> sqlInsertedRows;
     const auto* typedInsert = preparedInsert
         ? dynamic_cast<const InsertStmt*>(preparedInsert->ast.get()) : nullptr;
     if (!typedInsert) throw DbError("XX000","INSERT VALUES has no prepared statement");
     PreparedQueryExecution& execution = *insertExecution;
-    if (stmt.defaultValues) pendingRows.emplace_back();
-    for (const auto& row : typedInsert->values)
+    for (const auto& row : typedInsert->values) {
         for (const auto& value : row)
             if (!isDefaultValue(value)) execution.prepareExpression(value.get());
-    startPlainInsert();
-    pendingRows.reserve(stmt.values.size());
-    for (const auto& row : typedInsert->values) {
+    }
+    const auto invalidValues = [&](const auto& row) {
         // An implicit target list names the physical prefix supplied by
         // this row; only an explicit column list requires exact arity.
         // Keep generated columns in that prefix: DEFAULT may occupy their
@@ -4214,7 +4224,6 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             return true;
         }
 
-        SqlRow values;
         for (size_t i = 0; i < row.size(); ++i) {
             if (isDefaultValue(row[i])) continue;
             if (!targets[i]->generatedExpr.empty()) return rejectGeneratedValue(i);
@@ -4226,16 +4235,18 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 identityOverride != StorageEngine::IdentityOverride::System) {
                 return rejectAlwaysIdentityValue(i);
             }
+        }
+        return false;
+    };
+    const auto readValues = [&](size_t index, InsertInput& input) {
+        const auto& row = typedInsert->values[index];
+        for (size_t i = 0; i < row.size(); ++i) {
+            if (isDefaultValue(row[i]) ||
+                (targets[i]->identityKind && identityOverride == StorageEngine::IdentityOverride::User))
+                continue;
             SqlCell value;
             auto result = execution.evaluate(row[i].get(),execution.context());
-            if (result.isUnknown()) {
-                // Returning false lets the legacy path retain ownership of
-                // expression forms not yet supported by ExprEvaluator.
-                if (insertBeforeRan)
-                    throw DbError("0A000", "prepared INSERT could not evaluate an input expression");
-                fallback = true;
-                return false;
-            }
+            if (result.isUnknown()) return false;
             if (!result.isNull) {
                 auto text = stored_regtype_detail::storageText(result);
                 if (result.typeName == "boolean") {
@@ -4244,13 +4255,33 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 }
                 value = std::move(text);
             }
-            values[columns[i]] = std::move(value);
-            retainArrayDomainInput(i, result);
+            input.values[columns[i]] = std::move(value);
+            retainArrayDomainInput(input, i, result);
         }
-        pendingRows.push_back(std::move(values));
+        return true;
+    };
+    if (limitedReturning)
+        for (const auto& row : typedInsert->values)
+            if (invalidValues(row)) return true;
+    startPlainInsert();
+    if (!limitedReturning) {
+        // The ordinary path evaluates its VALUES before any row is written,
+        // so an unsupported expression can still use the legacy executor.
+        if (stmt.defaultValues) pendingRows.emplace_back();
+        pendingRows.reserve(stmt.values.size());
+        for (size_t index = 0; index < typedInsert->values.size(); ++index) {
+            if (invalidValues(typedInsert->values[index])) return true;
+            InsertInput input;
+            if (!readValues(index, input)) {
+                if (insertBeforeRan)
+                    throw DbError("0A000", "prepared INSERT could not evaluate an input expression");
+                fallback = true;
+                return false;
+            }
+            pendingRows.push_back(std::move(input));
+        }
+        for (const auto& input : pendingRows) validateIntervalTargetInputs(table, input.values);
     }
-    for (const auto& values : pendingRows)
-        validateIntervalTargetInputs(table, values);
 
     if (conflictUpdate || (ignoreDuplicate && !conflictTarget.empty())) {
         // The storage insert now retains the final conflicting candidate.
@@ -4277,19 +4308,42 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
     int inserted = 0;
     std::vector<ReturningRowImage> returningImages;
+    DmlResult limitedResult = limitedReturning ? returningExecution->makeResult() : DmlResult{};
+    const auto addReturningImage = [&](ReturningRowImage image) {
+        if (limitedReturning) returningExecution->append(image, limitedResult);
+        else returningImages.push_back(std::move(image));
+    };
     // An explicit storage arbiter reports skipped or locked rows as success.
     // Its remaining errors abort the entire INSERT statement.
-    for (size_t inputIndex = 0; inputIndex < pendingRows.size(); ++inputIndex) {
-        const auto& values = pendingRows[inputIndex];
-        const auto converted = convertedDomainInputs.find(inputIndex);
+    for (size_t inputIndex = 0; ; ++inputIndex) {
+        InsertInput next;
+        const InsertInput* input = &next;
+        if (!limitedReturning) {
+            if (inputIndex == pendingRows.size()) break;
+            input = &pendingRows[inputIndex];
+        } else {
+            // The procedural receiver counts RETURNING rows. A rejected
+            // input still reads the next row, without consuming that demand.
+            if (limitedResult.rows.size() >= returningLimit) break;
+            if (selectCursor) {
+                if (!readSelected(next)) break;
+            } else if (stmt.defaultValues) {
+                if (inputIndex != 0) break;
+            } else {
+                if (inputIndex == typedInsert->values.size()) break;
+                if (!readValues(inputIndex, next))
+                    throw DbError("0A000", "prepared INSERT could not evaluate an input expression");
+            }
+            validateIntervalTargetInputs(table, next.values);
+        }
         SqlRow conflictingRow;
         const DBStatus status = g_engine.insertRow(
-            s.currentDB, resolvedTable, values,
+            s.currentDB, resolvedTable, input->values,
             stmt.returning.empty() ? nullptr : &sqlInsertedRows,
             identityOverride,virtualRows.output(),true,
             conflictUpdate || (ignoreDuplicate && !conflictTarget.empty() && !conflictArbiter)
                 ? &conflictingRow : nullptr,
-            converted == convertedDomainInputs.end() ? nullptr : &converted->second,
+            input->convertedDomains.empty() ? nullptr : &input->convertedDomains,
             nullptr, nullptr, &batchSchema, conflictArbiter ? &*conflictArbiter : nullptr);
         if (status == DBStatus::OK && (batchSchema.rowSuppressed() || (conflictArbiter && conflictArbiter->skipped))) continue;
         const auto* lockedConflict = status == DBStatus::OK && conflictArbiter && conflictArbiter->lockedUpdate
@@ -4416,9 +4470,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                     return true;
                 }
                 if (!stmt.returning.empty()) {
-                    const auto images = updatedReturningImages(updateImages,&conflictVirtualRows);
-                    returningImages.insert(returningImages.end(),
-                                           images.begin(), images.end());
+                    auto images = updatedReturningImages(updateImages,&conflictVirtualRows);
+                    for (auto& image : images) addReturningImage(std::move(image));
                 }
                 ++inserted;
                 continue;
@@ -4437,16 +4490,18 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             return true;
         }
         if (!stmt.returning.empty() && !sqlInsertedRows.empty()) {
-            returningImages.push_back(
-                {{}, sqlInsertedRows.back(),
-                 ReturningProjection::Source::New, {},
-                 virtualRows.get(sqlInsertedRows.size()-1,sqlInsertedRows.size())});
-            returningImages.back().newPresent=true;
+            ReturningRowImage image{{}, sqlInsertedRows.back(), ReturningProjection::Source::New,
+                {}, virtualRows.get(sqlInsertedRows.size()-1,sqlInsertedRows.size())};
+            image.newPresent = true;
+            addReturningImage(std::move(image));
         }
         ++inserted;
     }
 
-    if (!stmt.returning.empty()) {
+    if (selectCursor) selectCursor->close();
+    if (limitedReturning) {
+        PreparedReturningExecution::publishCollected(std::move(limitedResult), "INSERT");
+    } else if (!stmt.returning.empty()) {
         if (!returningExecution->publish(returningImages, "INSERT")) return true;
     }
     try {
@@ -10250,7 +10305,7 @@ void notePreparedTemporaryObjectAccess(const std::string& sql, Session& session)
 }
 
 bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
-                  Session& s, bool& handled, const std::string& rawSql) {
+                  Session& s, bool& handled, const std::string& rawSql, size_t returningLimit) {
     handled = false;
     if (parsedCmd != SqlCommand::Insert && parsedCmd != SqlCommand::Update &&
         parsedCmd != SqlCommand::Delete && parsedCmd != SqlCommand::Merge) return false;
@@ -10387,7 +10442,7 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
     if (parsedCmd == SqlCommand::Insert) {
         const auto* stmt = dynamic_cast<const InsertStmt*>(parsed.stmt.get());
         if (!stmt) return false;
-        error = executeInsert(*stmt, s, fallback, rawSql.empty() ? sql : rawSql);
+        error = executeInsert(*stmt, s, fallback, rawSql.empty() ? sql : rawSql, returningLimit);
         if (fallback && stmt->conflictTargetPredicate)
             throw DbError("0A000", "unsupported INSERT with an ON CONFLICT target predicate");
     } else if (parsedCmd == SqlCommand::Update) {

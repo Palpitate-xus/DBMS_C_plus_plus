@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Stop direct INSERT after two RETURNING INTO rows",
+      "gap_ids": ["DML-01", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/utils/plpgsql.cpp", "src/main.cpp", "src/commands/DmlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/insert_select_conflict_owner_protocol_e2e_test.py", "tests/trigger_insert_row_protocol_e2e_test.py"],
+      "verification": [
+        "In both wire modes, direct INSERT with VALUES and SELECT sources agrees with PostgreSQL 18.6 on two returned rows. Skipped conflict and trigger inputs do not consume the result budget. Runtime errors in a demanded projection still surface, and failed writes disappear after savepoint rollback and restart.",
+        "The 128-row tests reduce input sequence consumption from 128 to 2 per call with P0003 and an empty target on both builds. O0 medians for INSERT SELECT fell from 5079.302 to 208.713 ms and from 4976.252 to 230.157 ms. The two-row controls consume two sequence values in both versions and have overlapping timing ranges.",
+        "Other mutation producers still need executor demand. The EXCEPTION WHEN too_many_rows probe reproduces the pre-existing uncaught P0003 in both local versions."
+      ]
+    },
+    {
       "issue": "2026-12-12 Use correlated primary keys with additional row filters",
       "gap_ids": ["OPT-06"],
       "status": "partial",

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 直接插入的 `RETURNING INTO` 只需求两条结果
+
+普通表直接插入已按需读取 `VALUES` 和查询来源，并在第二条实际返回记录后停止。已对照冲突动作、行级触发器、序列及返回表达式错误。`UPDATE`、`DELETE`、`MERGE` 及其他插入执行路径仍需接入同样的按需读取。`DML-01` 和 `FUNC-06` 保持部分实现。函数内 `EXCEPTION` 处理块仍有差距，新旧本库都会将 `P0003` 向外传播。[测试](test-report.md#insert-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#insert-returning-demand-cost-20261212)
+
 ## 2026-12-12 · 按主键定位后执行同一子查询的其他条件
 
 普通单表的相关子查询可用同类型整数等值定位单列主键，原有筛选器继续核对数量和状态等条件。已验证普通、扩展协议以及参数和较早的事务读视图。通用的相关子查询改写及按键保存结果仍有待实现，`OPT-06` 保持部分实现。[测试](test-report.md#correlated-filter-20261212) · [耗时](performance-report-2026-10-30.md#correlated-filter-cost-20261212)

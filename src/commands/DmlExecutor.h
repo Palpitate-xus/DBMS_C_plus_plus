@@ -156,6 +156,6 @@ void notePreparedTemporaryObjectAccess(const std::string& sql, Session& session)
 // executor owns the statement, including statements it rejects explicitly.
 bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
                   Session& s, bool& handled,
-                  const std::string& rawSql = {});
+                  const std::string& rawSql = {}, size_t returningLimit = 0);
 
 } // namespace dbms

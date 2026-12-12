@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="insert-returning-demand-20261212"></a>
+
+## 2026-12-12 · 插入返回第二条记录后停止
+
+普通协议和扩展协议分别对照 `VALUES`、`INSERT SELECT`、冲突跳过和冲突转更新。旧版 `db6ce6c6` 执行三行 `VALUES` 后虽然报 `P0003`，输入和返回表达式各调用了三次序列。新版与 PostgreSQL 18.6 均各调用两次。冲突跳过和 `BEFORE INSERT` 触发器取消的输入不提供返回记录。触发器用例共尝试三行，执行两次 `AFTER INSERT`。
+
+第二条返回记录上出现除零时报告 `22012`，错误只会出现在第三条时先报告 `P0003`。另核对严格模式、全部冲突跳过时的空值和 `FOUND`、普通 SQL 返回三行，以及出错后表里没有残留写入。两种协议均在回滚到保存点后继续运行。强制重启后确认失败插入和随后未提交的改动均未留在表中。受测程序的 SHA-256 为 `714abb4f9bc2706008de7a035b1fa1c97f8fc00f40db937a140614d8cba19368`。
+
+另测了函数内的 `EXCEPTION WHEN too_many_rows`。PostgreSQL 执行处理块，本库旧版和新版均向调用者传播 `P0003`。本轮的两行读取规则已接入普通表的直接插入，其他写入执行器和异常处理块仍有差距。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#insert-returning-demand-cost-20261212)
+
 <a id="correlated-filter-20261212"></a>
 
 ## 2026-12-12 · 先按编号找记录，再检查其他条件
@@ -216,7 +233,7 @@ DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/with_merge_protocol_e2e_tes
 
 本库的两种协议专项、20 项相邻协议回归和 4 项 C++ 回归通过。本轮运行了这些专项测试。
 
-三行 `INSERT ... RETURNING INTO` 在两库都报 `P0003` 且表中无残留。本库在报错前用了三个序列值，PostgreSQL 只用了两个，返回结果的执行需求仍有差异。当时也发现 `MERGE` 的来源无法引用函数参数，后续版本已修复受测用例。[合并变量对照](#plpgsql-merge-variables-20261212)
+该版本执行三行 `INSERT ... RETURNING INTO` 时，两库都报 `P0003` 且表中无残留。本库在报错前用了三个序列值，PostgreSQL 用了两个。后续版本已修复普通表直接插入的差异。当时也发现 `MERGE` 的来源无法引用函数参数，后续版本已修复受测用例。[插入返回对照](#insert-returning-demand-20261212) · [合并变量对照](#plpgsql-merge-variables-20261212)
 
 ```bash
 DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/plpgsql_mutation_found_protocol_e2e_test.py

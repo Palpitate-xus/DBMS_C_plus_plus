@@ -175,6 +175,87 @@ def verify(wire):
     return query, rows, merged, merged_rows
 
 
+def verify_insert_returning_demand(wire):
+    q = wire.command
+    q("CREATE TABLE returning_demand(id int PRIMARY KEY, qty bigint)", "CREATE TABLE")
+    q("INSERT INTO returning_demand VALUES (1,10)", "INSERT 0 1")
+    q("CREATE SEQUENCE returning_input", "CREATE SEQUENCE")
+    q("CREATE SEQUENCE returning_output", "CREATE SEQUENCE")
+    commands = (
+        ("values", "VALUES (2,nextval('returning_input')),(3,nextval('returning_input')),"
+         "(4,nextval('returning_input'))", 2, 2),
+        ("select", "SELECT i,nextval('returning_input') FROM generate_series(2,5) AS g(i)", 4, 4),
+        ("conflict", "VALUES (1,nextval('returning_input')),(2,nextval('returning_input')),"
+         "(3,nextval('returning_input')),(4,nextval('returning_input')) ON CONFLICT DO NOTHING", 7, 6),
+        ("upsert", "VALUES (1,nextval('returning_input')),(2,nextval('returning_input')),"
+         "(3,nextval('returning_input')) ON CONFLICT(id) DO UPDATE SET qty=excluded.qty", 9, 8),
+    )
+    for kind, source, input_calls, output_calls in commands:
+        q(f"""CREATE FUNCTION demand_{kind}() RETURNS bigint LANGUAGE plpgsql AS $$
+            DECLARE n bigint;
+            BEGIN
+              INSERT INTO returning_demand {source} RETURNING nextval('returning_output') INTO n;
+              RETURN n;
+            END $$""", "CREATE FUNCTION")
+        wire.query(f"SELECT demand_{kind}()", tag=None, state="P0003")
+        wire.query("SELECT currval('returning_input'),currval('returning_output')",
+                   rows=[(str(input_calls), str(output_calls))])
+        wire.query("SELECT id,qty FROM returning_demand ORDER BY id", rows=[("1", "10")])
+
+    q("""CREATE FUNCTION demand_returning_error(bad int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          INSERT INTO returning_demand VALUES (2,20),(3,30),(4,40) RETURNING 10/(bad-id) INTO n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_returning_error(4)", tag=None, state="P0003")
+    wire.query("SELECT demand_returning_error(3)", tag=None, state="22012")
+
+    q("""CREATE FUNCTION demand_strict() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          INSERT INTO returning_demand VALUES (2,20),(3,30),(4,40) RETURNING id INTO STRICT n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_strict()", tag=None, state="P0003")
+    q("""CREATE FUNCTION demand_skipped() RETURNS bool LANGUAGE plpgsql AS $$
+        DECLARE n bigint := 99;
+        BEGIN
+          INSERT INTO returning_demand VALUES (1,0),(1,0) ON CONFLICT DO NOTHING RETURNING qty INTO n;
+          RETURN NOT FOUND AND n IS NULL;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_skipped()", rows=[("t",)])
+    wire.query("SELECT id,qty FROM returning_demand ORDER BY id", rows=[("1", "10")])
+
+    wire.query("INSERT INTO returning_demand VALUES (2,20),(3,30),(4,40) RETURNING id",
+               tag="INSERT 0 3", rows=[("2",), ("3",), ("4",)])
+    q("DELETE FROM returning_demand WHERE id>1", "DELETE 3")
+
+    q("CREATE SEQUENCE returning_before", "CREATE SEQUENCE")
+    q("CREATE SEQUENCE returning_after", "CREATE SEQUENCE")
+    q("""CREATE FUNCTION returning_before_row() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM nextval('returning_before');
+          IF NEW.id=9 THEN RETURN NULL; END IF;
+          RETURN NEW;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION returning_after_row() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM nextval('returning_after'); RETURN NULL; END $$""", "CREATE FUNCTION")
+    q("CREATE TRIGGER demand_before BEFORE INSERT ON returning_demand "
+      "FOR EACH ROW EXECUTE FUNCTION returning_before_row()", "CREATE TRIGGER")
+    q("CREATE TRIGGER demand_after AFTER INSERT ON returning_demand "
+      "FOR EACH ROW EXECUTE FUNCTION returning_after_row()", "CREATE TRIGGER")
+    q("""CREATE FUNCTION demand_trigger() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          INSERT INTO returning_demand VALUES (9,90),(10,100),(11,110),(12,120) RETURNING id INTO n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_trigger()", tag=None, state="P0003")
+    wire.query("SELECT currval('returning_before'),currval('returning_after')", rows=[("3", "2")])
+    wire.query("SELECT id,qty FROM returning_demand ORDER BY id", rows=[("1", "10")])
+
+
 def main():
     args = set(sys.argv[1:])
     assert args <= {"--reference18", "--extended"}, args
@@ -192,6 +273,7 @@ def main():
     try:
         wire = Wire(client, sock, extended="--extended" in args)
         create_fixture(wire)
+        verify_insert_returning_demand(wire)
         query, rows, merged, merged_rows = verify(wire)
         if server:
             runner.restart_ours_after_crash(server, client)
@@ -200,6 +282,7 @@ def main():
             wire.command("ROLLBACK", "ROLLBACK")
         wire.query(query, tag="SELECT 3", rows=rows)
         wire.query(merged, tag="SELECT 2", rows=merged_rows)
+        wire.query("SELECT id,qty FROM returning_demand ORDER BY id", rows=[("1", "10")])
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")
