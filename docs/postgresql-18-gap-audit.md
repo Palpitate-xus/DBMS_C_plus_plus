@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 合并返回列表可执行标量子查询
+
+普通 `MERGE ... RETURNING` 可执行受测的关联子查询，子查询可引用旧值、新值、来源列和动作名。对照覆盖数组子查询、零行与多行结果、数据写入型 `WITH`、子查询权限、读视图、两种协议及重启恢复。合并写入视图和分区目标仍有差距。`DML-04`、`DML-05`、`QRY-13` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-returning-subquery-20261212) · [耗时](performance-report-2026-10-30.md#merge-returning-subquery-cost-20261212)
+
 ## 2026-12-12 · 合并的操作名称可参与返回表达式计算
 
-普通 `MERGE ... RETURNING` 的受测标量函数、条件表达式和数组可读取当前结果的动作名。零行结果也可在执行前声明类型。已核对普通与扩展协议、动作之间的隔离、返回表达式报错后的原子回滚和重启恢复。合并返回列表中的标量子查询仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-action-expression-20261212) · [耗时](performance-report-2026-10-30.md#merge-action-expression-cost-20261212)
+普通 `MERGE ... RETURNING` 的受测标量函数、条件表达式和数组可读取当前结果的动作名。零行结果也可在执行前声明类型。已核对普通与扩展协议、动作之间的隔离、返回表达式报错后的原子回滚和重启恢复。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-action-expression-20261212) · [耗时](performance-report-2026-10-30.md#merge-action-expression-cost-20261212)
 
 ## 2026-12-12 · 逐条读取没有匹配来源的合并目标
 

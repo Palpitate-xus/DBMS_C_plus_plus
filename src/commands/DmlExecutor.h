@@ -107,10 +107,17 @@ struct MergeAssignmentSource {
     std::vector<size_t> outerSources;
     std::function<std::unique_ptr<PreparedQueryCursor>(const RowContext&)> open;
 };
+struct MergeReturningQuery {
+    std::shared_ptr<PreparedQuery> query;
+    const MergeStmt* statement;
+    PreparedChildExecutor reader;
+    PreparedChildCursorFactory cursors;
+};
 struct MergeQueryInputs {
     std::function<std::optional<MergeQuerySource>(const FromItem*)> source;
     std::function<size_t(const FromItem*)> sourceOrdinal;
     std::function<std::optional<MergeAssignmentSource>(const MergeStmt::WhenClause::UpdateSubquery&)> assignment;
+    std::optional<MergeReturningQuery> returning;
 };
 DmlResult executeMergeWithSources(const MergeStmt&, Session&, const MergeQueryInputs&, size_t returningLimit = 0);
 void prepareBoundDml(Stmt* statement, Session& session,

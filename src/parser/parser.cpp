@@ -3548,7 +3548,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
                 const auto next = SQLParser::toLower(tokens[pos]);
                 if (next == "filter" || next == "over" || next == "within") invalid();
             }
-            if (mergeReturningTokens != &tokens) {
+            if (mergeReturningTokens != &tokens && !bindingParse) {
                 const DbError error("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command");
                 retainDeclarationSyntaxError(error);
                 throw error;

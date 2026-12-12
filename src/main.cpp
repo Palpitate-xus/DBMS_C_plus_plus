@@ -22809,6 +22809,7 @@ class PreparedWithDmlRuntime {
             for (size_t j = 0; j < bound.size(); ++j) assignments.emplace(&raw[j],&bound[j]);
         }
         dbms::MergeQueryInputs inputs;
+        inputs.returning = dbms::MergeReturningQuery{query_, merge, reader(frames), cursorFactory(frames)};
         inputs.source = [&](const dbms::FromItem* raw)
                 -> optional<dbms::MergeQuerySource> {
             const auto* source = occurrences.at(raw);

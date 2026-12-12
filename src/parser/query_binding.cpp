@@ -249,7 +249,6 @@ public:
     size_t assignmentOuterCount = 0;
     std::set<size_t> assignmentOuterReferences;
     std::vector<const Stmt*> statementOwners;
-    const Stmt* mergeReturningOwner = nullptr;
     // Bound metadata uses AST addresses. Keep replaced projection wrappers
     // alive during binding even when their child expressions move out.
     std::vector<ExprPtr> retiredCompositeProjections;
@@ -2110,10 +2109,21 @@ public:
         case ExprType::FunctionCall: {
             auto* call = static_cast<FunctionCallExpr*>(node.get());
             if (isMergeAction(*call)) {
-                if (!mergeReturningOwner || statementOwners.empty() ||
-                    statementOwners.back() != mergeReturningOwner)
+                const auto& name = mergeActionRangeName();
+                const bool visible = std::any_of(scopes.begin(), scopes.end(), [&](const auto& scope) {
+                    return std::any_of(scope.begin(), scope.end(), [&](const auto& range) {
+                        return range.name == name;
+                    });
+                });
+                if (!visible)
                     throw DbError("42601", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command");
-                return declaredType("text", call);
+                auto action = std::make_unique<ColumnRefExpr>();
+                action->table = name;
+                action->column = "merge_action";
+                action->sourceBegin = call->sourceBegin;
+                action->sourceEnd = call->sourceEnd;
+                node = std::move(action);
+                return expression(node, scopes);
             }
             if (identity_value_detail::bound(call)) {
                 identity_value_detail::validate(*call);
@@ -3243,14 +3253,12 @@ public:
         if(!options.oldAliased) add("old",false);
         if(!options.newAliased) add("new",false);
     }
-    QueryRowDescriptor projectReturning(std::vector<SelectItem>& items, const std::vector<Namespace>& scopes) {
-        struct RestoreOwner {
-            const Stmt*& owner;
-            const Stmt* previous;
-            ~RestoreOwner() { owner = previous; }
-        } restore{mergeReturningOwner, mergeReturningOwner};
-        mergeReturningOwner = !statementOwners.empty() && statementOwners.back()->command == SqlCommand::Merge
-            ? statementOwners.back() : nullptr;
+    QueryRowDescriptor projectReturning(std::vector<SelectItem>& items, std::vector<Namespace>& scopes) {
+        if (!items.empty() && !statementOwners.empty() && statementOwners.back()->command == SqlCommand::Merge) {
+            Range action{"", mergeActionRangeName(), {{"merge_action", "text", false, 0, 25}}};
+            action.hiddenUnqualified.insert("merge_action");
+            scopes.front().push_back(registerSource(std::move(action)));
+        }
         auto columns = project(items, scopes);
         if (!items.empty() && columns.empty())
             throw DbError("42601", "RETURNING must have at least one column");

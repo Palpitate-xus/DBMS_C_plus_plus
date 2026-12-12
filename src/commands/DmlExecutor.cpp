@@ -2322,9 +2322,17 @@ static bool returningNamesSource(const ColumnRefExpr& ref,const FromItem* source
 }
 
 static void returningSourceReferences(const Expr* node,const FromItem* sourceSyntax,
-                                     std::set<ReturningSourceKey>& keys, bool implicitSource) {
-    if(!node || node->preparedSubquery)return;
-    const auto visit = [&](const Expr* child) { returningSourceReferences(child, sourceSyntax, keys, implicitSource); };
+                                     std::set<ReturningSourceKey>& keys, bool implicitSource,
+                                     bool* hasQuery = nullptr) {
+    if (!node) return;
+    const auto* literal = dynamic_cast<const LiteralExpr*>(node);
+    if (node->preparedSubquery || (literal && (literal->parenthesizedQuery() || literal->arraySubquery))) {
+        if (hasQuery) *hasQuery = true;
+        return;
+    }
+    const auto visit = [&](const Expr* child) {
+        returningSourceReferences(child, sourceSyntax, keys, implicitSource, hasQuery);
+    };
     if(const auto* ref=dynamic_cast<const ColumnRefExpr*>(node)) {
         if ((implicitSource && ref->schema.empty() && ref->table.empty()) || returningNamesSource(*ref,sourceSyntax))
             keys.emplace(ref->schema,ref->table,ref->column);
@@ -2348,6 +2356,16 @@ static void returningSourceReferences(const Expr* node,const FromItem* sourceSyn
         }
         visit(conditional->elseExpr.get());
     }
+}
+
+static bool mergeReturningHasQuery(const MergeStmt& statement) {
+    bool hasQuery = false;
+    std::set<ReturningSourceKey> unusedReferences;
+    for (const auto& item : statement.returning) {
+        returningSourceReferences(item.expr.get(), nullptr, unusedReferences, false, &hasQuery);
+        if (hasQuery) return true;
+    }
+    return false;
 }
 
 struct StructuredSourceRelation {
@@ -2681,7 +2699,7 @@ StructuredRelationResult collectStructuredRelations(
     const std::string* resolvedTable=nullptr, bool routineTransitions = false, bool deferTableRead = false,
     const MergeQueryInputs* querySources = nullptr, const TableSchema* mergeTarget = nullptr) {
     if (!item) return StructuredRelationResult::Unsupported;
-    if (querySources) if (auto query = querySources->source(item)) {
+    if (querySources && querySources->source) if (auto query = querySources->source(item)) {
         auto& source = sources.emplace_back();
         source.occurrence = item;
         source.qualifier = std::move(query->qualifier);
@@ -3158,6 +3176,8 @@ class PreparedReturningExecution {
     const TableSchema& table_;
     const std::string currentDB_;
     const PreparedQuery::SourceRange* target_ = nullptr;
+    const PreparedQuery::SourceRange* action_ = nullptr;
+    std::vector<size_t> mergeSources_;
     std::vector<std::pair<const PreparedQuery::SourceRange*, ReturningProjection::Source>> images_;
     std::map<const Expr*, std::vector<std::pair<size_t, size_t>>> stars_;
 
@@ -3169,13 +3189,16 @@ public:
     PreparedReturningExecution(PreparedQueryExecution& execution, const Stmt* statement,
                                const std::vector<SelectItem>& items,
                                const ReturningBinding& binding,
-                               const TableSchema& table, const std::string& currentDB)
+                               const TableSchema& table, const std::string& currentDB,
+                               std::vector<size_t> mergeSources = {})
         : execution_(execution), statement_(statement), items_(items),
-          table_(table), currentDB_(currentDB) {
+          table_(table), currentDB_(currentDB), mergeSources_(std::move(mergeSources)) {
         for (const auto& range : execution_.query().sourceRanges) {
             if (range.owner != statement_ || range.source || range.mergedUsing || range.cteStatement)
                 continue;
-            if (!range.relationName.empty()) {
+            if (range.name == mergeActionRangeName()) {
+                action_ = &range;
+            } else if (!range.relationName.empty()) {
                 if (target_) throw DbError("XX000", "RETURNING has multiple physical target occurrences");
                 target_ = &range;
             } else if (!binding.oldName.empty() && range.name == binding.oldName) {
@@ -3196,6 +3219,18 @@ public:
                 continue;
             }
             const auto* column = dynamic_cast<const ColumnRefExpr*>(item.expr.get());
+            if (!column && statement_->command == SqlCommand::Merge) {
+                auto& cells = stars_[item.expr.get()];
+                for (const auto ordinal : mergeSources_) {
+                    const auto& source = execution_.sourceRange(ordinal);
+                    for (size_t i = 0; i < source.columns.size(); ++i)
+                        if (!source.hiddenUnqualified.count(source.columns[i].name))
+                            cells.emplace_back(source.ordinal, i);
+                }
+                for (size_t i = 0; i < target_->columns.size(); ++i)
+                    cells.emplace_back(target_->ordinal, i);
+                continue;
+            }
             const PreparedQuery::SourceRange* source = column ? nullptr : target_;
             if (column) for (const auto& range : execution_.query().sourceRanges) {
                 if (range.owner != statement_ || range.name != column->table ||
@@ -3233,7 +3268,8 @@ public:
     }
 
     void append(const ReturningRowImage& image, DmlResult& output,
-                const std::set<std::string>* columnDemand = nullptr) {
+                const std::set<std::string>* columnDemand = nullptr,
+                const ReturningSourceCells* mergeCells = nullptr) {
         RowContext row = execution_.context();
         const auto set = [&](const PreparedQuery::SourceRange& source, const SqlRow& values,
                              const StorageEngine::OwningSqlRow* generated,bool present) {
@@ -3281,6 +3317,27 @@ public:
         for (const auto& channel : images_)
             set(*channel.first, returningSourceRow(image, channel.second),
                 returningGeneratedValues(image,channel.second),returningSourcePresent(image,channel.second));
+        if (action_)
+            row.setBoundColumn(action_->ordinal, 0, ExprValue("text", image.action));
+        if (mergeCells) {
+            std::vector<std::vector<ExprValue>> cells;
+            std::vector<bool> present(mergeSources_.size(), false);
+            for (const size_t ordinal : mergeSources_) {
+                auto& values = cells.emplace_back();
+                for (const auto& column : execution_.sourceRange(ordinal).columns)
+                    values.emplace_back(column.type, std::string{}, true);
+            }
+            for (const auto& cell : *mergeCells) {
+                // Structured MERGE uses slots 0 through 3 for the target
+                // images and action. Its source slots follow in FROM order.
+                const size_t source = cell.binding.sourceOrdinal - 4;
+                present.at(source) = cell.present;
+                if (!cell.generated)
+                    cells.at(source).at(cell.binding.columnOrdinal) = cell.value;
+            }
+            for (size_t i = 0; i < mergeSources_.size(); ++i)
+                execution_.setSourceInputs(row, mergeSources_[i], std::move(cells[i]), present[i]);
+        }
         std::vector<ExprValue> values;
         for (const auto& item : items_) {
             if (star(item.expr.get())) {
@@ -6407,7 +6464,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     bool directView = false;
     std::vector<std::string> sourceDescendants;
     std::optional<TableSchema> inheritedSource;
-    const bool hasBoundSource = querySources && querySources->source(stmt.source.get()).has_value();
+    const bool hasBoundSource = querySources && querySources->source &&
+        querySources->source(stmt.source.get()).has_value();
     if (!hasBoundSource && stmt.source->type == FromItem::Type::Subquery &&
         dynamic_cast<const SelectStmt*>(stmt.source->subquery.get())) {
         sourceSql = stmt.source->subquerySql;
@@ -6428,7 +6486,12 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             sourceSql = std::string("SELECT * FROM ") + (stmt.source->only ? "ONLY " : "") + stmt.source->tableName;
     }
     std::set<ReturningSourceKey> returningReferences;
-    for (const auto& item : stmt.returning) {
+    const auto* returningQuery = querySources && querySources->returning && mergeReturningHasQuery(stmt)
+        ? &*querySources->returning : nullptr;
+    if (returningQuery) {
+        checkPreparedDmlSources(*returningQuery->query, s);
+        returningReferences.emplace("", "", "*");
+    } else for (const auto& item : stmt.returning) {
         if (isStarProjection(item.expr.get())) returningReferences.emplace("", "", "*");
         else returningSourceReferences(item.expr.get(), stmt.source.get(), returningReferences,
                                        querySources || directView || inheritedSource.has_value());
@@ -6681,7 +6744,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 update.assignments.push_back({column, expression.get(), false, {}});
             }
             if (!clause.updateSubqueries.empty() && assignmentRanges.empty()) {
-                if (querySources) {
+                if (querySources && querySources->assignment) {
                     assignmentSources.emplace(querySources->sourceOrdinal(nullptr),0);
                     for (size_t i = 0; i < sources.size(); ++i)
                         assignmentSources.emplace(querySources->sourceOrdinal(sources[i].occurrence),i+1);
@@ -6711,7 +6774,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                     needsArrayDomainAssignments |= column->isArray && !column->domainName.empty();
                 }
                 auto& assignment = update.queries.emplace_back();
-                auto scoped = querySources ? querySources->assignment(group) : std::nullopt;
+                auto scoped = querySources && querySources->assignment ? querySources->assignment(group) : std::nullopt;
                 if (scoped) {
                     assignment.open = std::move(scoped->open);
                     for (const auto source : scoped->outerSources) {
@@ -6827,6 +6890,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     ReturningBinding mergeReturningBinding = returningBinding(
         stmt.returningOptions, requestedTarget, stmt.targetAlias, true);
     std::vector<ReturningProjection> returningProjections;
+    std::unique_ptr<PreparedQueryExecution> returningExecution;
+    std::optional<PreparedReturningExecution> preparedReturning;
     if (!stmt.returning.empty()) {
         const auto checkAlias = [&](std::string& name, bool explicitAlias) {
             if (!name.empty() && std::any_of(sources.begin(), sources.end(), [&](const auto& source) {
@@ -6838,7 +6903,30 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         };
         checkAlias(mergeReturningBinding.oldName, stmt.returningOptions.oldAliased);
         checkAlias(mergeReturningBinding.newName, stmt.returningOptions.newAliased);
-        if (!buildReturningProjections(stmt.returning, targetSchema,
+        if (returningQuery) {
+            returningExecution = std::make_unique<PreparedQueryExecution>(returningQuery->query, &g_engine, s.currentDB);
+            returningExecution->setQueryExecutor(returningQuery->reader);
+            returningExecution->setChildCursorFactory(returningQuery->cursors);
+            std::vector<size_t> sourceOrdinals;
+            if (querySources->sourceOrdinal) {
+                for (const auto& source : sources)
+                    sourceOrdinals.push_back(querySources->sourceOrdinal(source.occurrence));
+            } else {
+                // The two native parses use the same original FROM tree.
+                // Both the binder and the MERGE executor visit leaves in
+                // order, omitting the synthetic JOIN namespaces.
+                for (const auto& range : returningQuery->query->sourceRanges)
+                    if (range.owner == returningQuery->statement && range.source && !range.mergedUsing &&
+                        range.source->type != FromItem::Type::Join)
+                        sourceOrdinals.push_back(range.ordinal);
+            }
+            if (sourceOrdinals.size() != sources.size())
+                throw DbError("XX000", "MERGE RETURNING lost a source occurrence");
+            preparedReturning.emplace(*returningExecution, returningQuery->statement,
+                returningQuery->statement->returning, mergeReturningBinding, targetSchema, s.currentDB,
+                std::move(sourceOrdinals));
+            returningExecution->prepareChildCursors();
+        } else if (!buildReturningProjections(stmt.returning, targetSchema,
                                        mergeReturningBinding,
                                        returningProjections, s.currentDB,returningSourceBindings.get())) {
             return unsupported(
@@ -7849,6 +7937,18 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
 
     DmlResult orderedReturning;
     const auto collectReturning = [&] {
+        if (preparedReturning) {
+            if (!orderedReturning.available) orderedReturning = preparedReturning->makeResult();
+            if (returningImages.size() != returningSourceImages.size())
+                throw DbError("XX000", "MERGE RETURNING source image count mismatch");
+            for (size_t i = 0; i < returningImages.size(); ++i)
+                preparedReturning->append(returningImages[i], orderedReturning, nullptr,
+                                          returningSourceImages[i].get());
+            orderedReturning.commandTag = "MERGE " + std::to_string(orderedReturning.rows.size());
+            returningImages.clear();
+            returningSourceImages.clear();
+            return true;
+        }
         const bool ok = publishReturning(returningProjections, targetSchema,
             s.currentDB, returningImages, "MERGE",
             returningSourceBindings ? &returningSourceImages : nullptr,
@@ -7927,8 +8027,10 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         }
         if (returning) {
             if (!collectReturning()) return true;
-            if (orderedTargets && !output) g_lastDmlResult = std::move(orderedReturning);
+            if ((orderedTargets || preparedReturning) && !output)
+                g_lastDmlResult = std::move(orderedReturning);
         }
+        if (returningExecution) returningExecution->closeChildCursors();
         for (auto& scan : targetScans) scan.heap->close();
         for (auto& scan : tableSources) scan->close();
         if (sourceCursor) sourceCursor->close();
@@ -10951,7 +11053,18 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
             handled = true;
             return true;
         }
-        error = executeMerge(*stmt, s, fallback, nullptr, nullptr, returningLimit);
+        if (mergeReturningHasQuery(*stmt)) {
+            auto query = std::make_shared<PreparedQuery>(
+                g_engine.prepareBoundQuery(s.currentDB, rawSql.empty() ? sql : rawSql));
+            const auto* bound = dynamic_cast<const MergeStmt*>(query->ast.get());
+            if (!bound) throw DbError("XX000", "prepared MERGE lost its RETURNING owner");
+            NativeBoundDmlSources sources(s, query);
+            MergeQueryInputs inputs;
+            inputs.returning = MergeReturningQuery{query, bound, {}, sources.cursorFactory()};
+            error = executeMerge(*stmt, s, fallback, &inputs, nullptr, returningLimit);
+        } else {
+            error = executeMerge(*stmt, s, fallback, nullptr, nullptr, returningLimit);
+        }
     }
     if (fallback) {
         bool versionedReturning = false;

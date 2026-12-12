@@ -1282,6 +1282,83 @@ def check_returning_actions(runner, client, sock):
           names=("id", "qty"), types=(23, 23), tag="SELECT 2")
 
 
+def check_returning_subqueries(runner, client, sock):
+    check = checked_queries(runner, client, sock)
+    check("CREATE TABLE merge_subquery_target(id int PRIMARY KEY, qty int)", tag="CREATE TABLE")
+    check("CREATE TABLE merge_subquery_lookup(id int PRIMARY KEY, label text)", tag="CREATE TABLE")
+    check("INSERT INTO merge_subquery_target VALUES (1,10),(2,20)", tag="INSERT 0 2")
+    check("INSERT INTO merge_subquery_lookup VALUES (1,'one'),(3,'three')", tag="INSERT 0 2")
+    base = "MERGE INTO merge_subquery_target t USING "
+    actions = (" ON t.id=s.id WHEN MATCHED AND s.n<0 THEN DELETE "
+               "WHEN MATCHED THEN UPDATE SET qty=s.n "
+               "WHEN NOT MATCHED AND s.n>=0 THEN INSERT VALUES(s.id,s.n)")
+    check(base + "(VALUES(1,11),(2,-1),(3,30)) s(id,n)" + actions +
+          " RETURNING WITH (OLD AS before_row,NEW AS after_row) t.id,"
+          "(SELECT concat(merge_action(),':',before_row.qty,':',after_row.qty)) AS change,"
+          "(SELECT q.label FROM merge_subquery_lookup q WHERE q.id=t.id) AS label,"
+          "(SELECT q.qty FROM merge_subquery_target q WHERE q.id=t.id) AS from_snapshot,"
+          "(SELECT s.n) AS source_qty",
+          rows=[("1", "UPDATE:10:11", "one", "10", "11"),
+                ("2", "DELETE:20:", None, "20", "-1"),
+                ("3", "INSERT::30", "three", None, "30")],
+          names=("id", "change", "label", "from_snapshot", "source_qty"),
+          types=(23, 25, 25, 23, 23), tag="MERGE 3")
+
+    check("BEGIN", tag="BEGIN", ready=b"T")
+    check("WITH requested(id,n) AS (VALUES (1,55)), changes AS (" + base + "requested s" + actions +
+          " RETURNING (SELECT r.n FROM requested r WHERE r.id=t.id) + new.qty AS total) "
+          "SELECT total FROM changes",
+          rows=[("110",)], names=("total",), types=(23,), tag="SELECT 1", ready=b"T")
+    check("ROLLBACK", tag="ROLLBACK")
+    check(base + "(VALUES(1,110),(3,330)) s(id,n)" + actions +
+          " RETURNING CASE WHEN t.id=3 THEN (SELECT id FROM merge_subquery_lookup) ELSE new.qty END AS value",
+          state="21000")
+    check(base + "(VALUES(1,100)) s(id,n)" + actions + " RETURNING (SELECT t.id,t.qty)", state="42601")
+    check("SELECT id,qty FROM merge_subquery_target ORDER BY id",
+          rows=[("1", "11"), ("3", "30")], names=("id", "qty"), types=(23, 23), tag="SELECT 2")
+    check("CREATE SEQUENCE merge_subquery_calls", tag="CREATE SEQUENCE")
+    check(base + "(VALUES(1,11),(3,30)) s(id,n)" + actions +
+          " RETURNING t.id,(SELECT nextval('merge_subquery_calls')) AS calls",
+          rows=[("1", "1"), ("3", "1")], names=("id", "calls"), types=(23, 20), tag="MERGE 2")
+    check("SELECT currval('merge_subquery_calls') AS calls", rows=[("1",)],
+          names=("calls",), types=(20,), tag="SELECT 1")
+    check(base + "(VALUES(1,11)) s(sid,n) ON t.id=s.sid WHEN MATCHED THEN DO NOTHING "
+          "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET qty=t.qty "
+          "RETURNING *,ARRAY(SELECT t.id*2) AS ids,(SELECT s.n) AS input",
+          rows=[(None, None, "3", "30", "{6}", None)],
+          names=("sid", "n", "id", "qty", "ids", "input"),
+          types=(23, 23, 23, 23, 1007, 23), tag="MERGE 1")
+    check("CREATE ROLE merge_subquery_reader", tag="CREATE ROLE")
+    check("GRANT SELECT,UPDATE ON merge_subquery_target TO merge_subquery_reader", tag="GRANT")
+    check("SET ROLE merge_subquery_reader", tag="SET")
+    check(base + "(VALUES(1)) s(id) ON t.id=s.id WHEN MATCHED THEN UPDATE SET qty=99 "
+          "RETURNING (SELECT q.label FROM merge_subquery_lookup q WHERE q.id=t.id)", state="42501")
+    check("RESET ROLE", tag="RESET")
+    check("SELECT qty FROM merge_subquery_target WHERE id=1", rows=[("11",)],
+          names=("qty",), types=(23,), tag="SELECT 1")
+
+    sql = base + "(VALUES($1::int,$2::int)) s(id,n)" + actions + " RETURNING (SELECT s.n+new.qty) AS total"
+    statement = b"merge_subquery_binary\0"
+    sync = client.typed(b"S")
+    parameters = struct.pack("!HII", 2, 23, 23)
+    sock.sendall(client.typed(b"P", statement + sql.encode() + b"\0" + parameters) +
+                 client.typed(b"D", b"S" + statement) + sync)
+    described = client.read_until_ready(sock)
+    fields = [(b"total", 0, 0, 23, 4, -1)]
+    assert [kind for kind, _ in described] == [b"1", b"t", b"T", b"Z"], described
+    assert described[1][1] == parameters and client.row_description_fields(described) == [
+        (*field, 0) for field in fields], described
+    for key, qty, expected in ((8, 40, [[struct.pack("!i", 80)]]), (8, 41, [[struct.pack("!i", 82)]]),
+                               (8, -1, [[None]]), (8, -2, [])):
+        args = struct.pack("!HHHiiiiHH", 1, 1, 2, 4, key, 4, qty, 1, 1)
+        sock.sendall(client.typed(b"B", b"\0" + statement + args) + client.typed(b"D", b"P\0") +
+                     client.typed(b"E", b"\0" + bytes(4)) + sync)
+        frames = client.read_until_ready(sock)
+        assert client.row_description_fields(frames) == [(*field, 1) for field in fields], frames
+        assert client.data_row_values(frames) == expected, frames
+        assert frames[-2:] == [(b"C", f"MERGE {len(expected)}\0".encode()), (b"Z", b"I")], frames
+
+
 def check_view_sources(runner, client, sock):
     check = checked_queries(runner, client, sock)
     target, base = "merge_view_dest", "merge_view_shipments"
@@ -1509,6 +1586,7 @@ def main():
         check_heap_key_filter(runner, client, sock)
         check_returning_stars(runner, client, sock)
         check_returning_actions(runner, client, sock)
+        check_returning_subqueries(runner, client, sock)
         check_view_sources(runner, client, sock)
         with socket.create_connection(("127.0.0.1", server["port"]), timeout=runner.wire_timeout()) as waiter:
             client.startup(waiter, "alice", "info")

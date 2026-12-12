@@ -4,6 +4,39 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-returning-subquery-cost-20261212"></a>
+
+## 2026-12-12 · 合并返回列表执行子查询的耗时
+
+对照 `06d6dd9e` 与本次版本，两版均使用 GCC 13.3、C++17 和 `-O0`。合并目标和查找表各有 64 行。下列语句测试更新 64 行并为每行查询对应值，改用 `generate_series(1,4)` 作合并来源可测四行场景。
+
+```sql
+CREATE TABLE action_bench(id int PRIMARY KEY, qty int);
+CREATE TABLE subquery_lookup(id int PRIMARY KEY, val int);
+INSERT INTO action_bench SELECT i,0 FROM generate_series(1,64) g(i);
+INSERT INTO subquery_lookup SELECT i,i+100 FROM generate_series(1,64) g(i);
+BEGIN;
+MERGE INTO action_bench t USING (SELECT i FROM generate_series(1,64) g(i)) s(id)
+ON t.id=s.id WHEN MATCHED THEN UPDATE SET qty=t.qty+1
+RETURNING t.id,(SELECT r.val FROM subquery_lookup r WHERE r.id=t.id) AS val;
+ROLLBACK;
+```
+
+把第二个返回表达式换成 `t.id+100` 可测直接计算，把它换成 `t.id+(SELECT 100)` 可测无关联子查询。各组预热三次并各测 15 次。普通和扩展协议分别固定在逻辑 CPU 44 和 40。直接计算组交替发送新旧版请求。计时从发送合并到收到就绪消息，每次核对返回值、类型和行数，组末检查数量字段均已回滚到零。旧版对照用于直接计算场景。
+
+| 行数与返回方式 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 4 行，直接计算 | 28.505（17.141–41.658） | 29.892（24.666–38.162） | 45.019（31.965–59.165） | 43.393（29.171–62.124） |
+| 4 行，无关联子查询 | — | 32.867（19.584–58.782） | — | 45.957（30.382–60.102） |
+| 4 行，按行查表 | — | 43.080（29.903–57.705） | — | 72.027（51.236–81.903） |
+| 64 行，直接计算 | 202.389（152.989–282.589） | 233.641（172.359–273.052） | 275.304（207.667–318.792） | 249.810（183.380–396.124） |
+| 64 行，无关联子查询 | — | 232.786（163.947–298.183） | — | 249.537（188.958–348.407） |
+| 64 行，按行查表 | — | 420.452（355.864–500.117） | — | 411.612（310.042–504.281） |
+
+表中为中位数和实测范围。直接计算组的旧版和新版实测范围重叠。PostgreSQL 18.6 在逻辑 CPU 42 使用普通协议并执行 `ANALYZE`，更新 64 行时三组中位数分别为 0.910、0.950 和 3.570 毫秒。
+
+[正确性与恢复测试](test-report.md#merge-returning-subquery-20261212)
+
 <a id="merge-action-expression-cost-20261212"></a>
 
 ## 2026-12-12 · 合并复用返回表达式的耗时

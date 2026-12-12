@@ -1177,7 +1177,7 @@ def verify_merge_by_source_demand(wire, reference, peer):
           MERGE INTO by_source_parent t USING (VALUES (1),(2),(20),(21),(40)) s(id)
           ON t.id=s.id WHEN MATCHED THEN DO NOTHING
           WHEN NOT MATCHED BY SOURCE THEN UPDATE SET qty=t.qty+1
-          RETURNING merge_action() || ':' || old.qty::text || ':' || new.qty::text,s.id
+          RETURNING (SELECT merge_action() || ':' || old.qty::text || ':' || new.qty::text),s.id
           INTO summary,source_id;
           RETURN summary || ':' || coalesce(source_id::text,'null');
         END $$""", "CREATE FUNCTION")

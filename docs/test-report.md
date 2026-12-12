@@ -2,6 +2,24 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-returning-subquery-20261212"></a>
+
+## 2026-12-12 · 合并返回列表可以执行子查询
+
+同一条合并更新、删除和插入三行。返回列表的子查询读取实际动作名、旧值、新值和来源值。按行查找另一张表时，查到记录的行返回文本，查不到记录的行返回空值。子查询重新查询合并目标时读到语句开始时的记录，关联的 `NEW` 表达式则可读取写入后的值。另核对带星号的返回列表、来源缺失时的空值和数组子查询。
+
+无关联子查询调用一次序列后，把同一个结果返回给两行。关联子查询的多行错误为 `21000`，返回多列报 `42601`，目标数据仍为原值。另核对外层 `WITH` 的读取、子查询权限、同一条预备语句返回数值和空值时的二进制类型、以及重启后撤销未提交的合并。
+
+本库受测程序的 SHA-256 为 `75025d9cc1855d3b1c2a7bc8a507bc7247c4cd02ef412c2f5b52d6bd7da9469d`。普通和扩展协议使用 PostgreSQL 18.6 对照。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/merge_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[合并协议测试](../tests/merge_protocol_e2e_test.py) · [函数和恢复测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [性能对照](performance-report-2026-10-30.md#merge-returning-subquery-cost-20261212)
+
 <a id="merge-action-expression-20261212"></a>
 
 ## 2026-12-12 · 合并返回表达式使用实际操作名称

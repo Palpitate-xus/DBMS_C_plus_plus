@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并如何执行返回列表中的子查询
+
+PostgreSQL 18.6 允许合并的返回列表通过子查询读取关联列。SQLite 3.51.1 的 `UPDATE ... RETURNING` 也能用当前行的编号查询另一张表，受测的两个结果分别为文本和空值。DuckDB 2.0.1 的合并返回列表拒绝同类子查询。[PostgreSQL 合并](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL 标量子查询](https://www.postgresql.org/docs/18/sql-expressions.html#SQL-SYNTAX-SCALAR-SUBQUERIES) · [SQLite 返回结果](https://www.sqlite.org/lang_returning.html) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into)
+
+本库通过已绑定的查询执行器读取回传的旧值、新值和来源值。按行查找另一张表时，需要随当前记录更新关联值。无关联的标量子查询按语句复用结果。[测试](test-report.md#merge-returning-subquery-20261212) · [耗时](performance-report-2026-10-30.md#merge-returning-subquery-cost-20261212)
+
 ## 2026-12-12 · 合并如何在表达式中返回操作名称
 
 PostgreSQL 18.6 在合并返回表达式中读取当前行的操作名称。DuckDB 2.0.1 可在返回列表中用 `lower(merge_action)` 转换动作名称，实测得到 `update:11`、`delete:20` 和 `insert:30`。SQLite 3.51.1 的单独 `UPDATE ... RETURNING` 可以将固定的更新名称与写入后的值拼接起来。[PostgreSQL 合并函数](https://www.postgresql.org/docs/18/functions-merge-support.html) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite 返回结果](https://www.sqlite.org/lang_returning.html)
