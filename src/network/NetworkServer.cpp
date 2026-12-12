@@ -1,5 +1,4 @@
 #include "parser/GroupingQueryShape.h"
-#include "commands/CopyInputOrder.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "catalog/pg_owned_catalog_query.h"
 #include "common/InternalCharCodec.h"
@@ -29,6 +28,7 @@
 #include "commands/DmlExecutor.h"
 #include "commands/ViewWriteShape.h"
 #include "commands/CopyRelation.h"
+#include "commands/CopyFormat.h"
 #include "executor/ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
 #include "parser/CompositeExpansionSyntax.h"
@@ -6297,610 +6297,9 @@ std::string whereUnknownFunctionError(const std::string& sql,
 }
 }  // namespace
 
-enum class CopyWireDirection { None, FromStdin, ToStdout };
-
-struct CopyColumnFlags {
-    bool all = false;
-    std::vector<std::string> names;
-    std::vector<bool> selected;
-
-    bool contains(size_t index) const {
-        return all || (!selected.empty() && selected[index]);
-    }
-};
-
-enum class CopyVerbosity { Default, Verbose, Silent };
-
-struct CopyWirePlan {
-    bool matched = false;
-    bool wire = false;
-    CopyWireDirection direction = CopyWireDirection::None;
-    std::optional<std::string> querySql;
-    std::string relation;
-    std::string physicalTable;
-    bool systemPgType = false;
-    std::vector<std::string> requestedColumns;
-    std::vector<size_t> columnIndexes;
-    bool csv = false;
-    bool header = false;
-    bool matchHeader = false;
-    CopyColumnFlags forceQuote;
-    CopyColumnFlags forceNotNull;
-    CopyColumnFlags forceNull;
-    std::vector<std::string> columnNames;
-    char delimiter = '\t';
-    char quote = '"';
-    char escape = '"';
-    std::string nullMarker = "\\N";
-    std::optional<std::string> defaultMarker;
-    bool ignoreConversionErrors = false;
-    uint64_t rejectLimit = 0;
-    CopyVerbosity verbosity = CopyVerbosity::Default;
-    std::string sqlState;
-    std::string error;
-};
-
 namespace {
 
-constexpr size_t kMaxCopyRecordBytes = 16 * 1024 * 1024;
-
-struct CopyToken {
-    enum class Kind {
-        End,
-        Word,
-        String,
-        LeftParen,
-        RightParen,
-        Comma,
-        Dot,
-        Equal,
-        Sign,
-        Star,
-        Semicolon,
-        Invalid,
-    } kind = Kind::End;
-    std::string text;
-    bool quoted = false;
-};
-
-class CopySqlScanner {
-public:
-    explicit CopySqlScanner(const std::string& sql) : sql_(sql) {}
-
-    CopyToken next() {
-        if (held_) {
-            CopyToken token = std::move(*held_);
-            held_.reset();
-            return token;
-        }
-        if (!skipSpaceAndComments()) {
-            return {CopyToken::Kind::Invalid,
-                    "unterminated comment in COPY statement", false};
-        }
-        if (offset_ == sql_.size()) return {};
-        const char ch = sql_[offset_++];
-        switch (ch) {
-            case '(': return {CopyToken::Kind::LeftParen, "(", false};
-            case ')': return {CopyToken::Kind::RightParen, ")", false};
-            case ',': return {CopyToken::Kind::Comma, ",", false};
-            case '.': return {CopyToken::Kind::Dot, ".", false};
-            case '=': return {CopyToken::Kind::Equal, "=", false};
-            case '+': case '-': return {CopyToken::Kind::Sign, std::string(1, ch), false};
-            case '*': return {CopyToken::Kind::Star, "*", false};
-            case ';': return {CopyToken::Kind::Semicolon, ";", false};
-            case '"': return quotedToken('"', CopyToken::Kind::Word);
-            case '\'': return quotedToken('\'', CopyToken::Kind::String);
-            default: break;
-        }
-        if ((ch == 'E' || ch == 'e') && offset_ < sql_.size() && sql_[offset_] == '\'') {
-            const size_t begin = offset_ - 1;
-            ++offset_;
-            const auto literal = quotedToken('\'', CopyToken::Kind::String, true);
-            if (literal.kind == CopyToken::Kind::Invalid) return literal;
-            const auto tokens = SQLParser::tokenize(sql_.substr(begin, offset_ - begin));
-            if (tokens.size() == 1 && !tokens[0].empty() && tokens[0].front() == '\'') {
-                CopySqlScanner normalized(tokens[0]);
-                return normalized.next();
-            }
-            return {CopyToken::Kind::Invalid, "invalid COPY escape string", false};
-        }
-        if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' ||
-            ch == '$') {
-            const size_t begin = offset_ - 1;
-            while (offset_ < sql_.size()) {
-                const unsigned char current =
-                    static_cast<unsigned char>(sql_[offset_]);
-                if (!std::isalnum(current) && current != '_' &&
-                    current != '$') {
-                    break;
-                }
-                ++offset_;
-            }
-            std::string text = sql_.substr(begin, offset_ - begin);
-            std::transform(text.begin(), text.end(), text.begin(),
-                           [](unsigned char value) {
-                               return static_cast<char>(std::tolower(value));
-                           });
-            return {CopyToken::Kind::Word, std::move(text), false};
-        }
-        return {CopyToken::Kind::Invalid,
-                std::string("unexpected character '") + ch +
-                    "' in COPY statement",
-                false};
-    }
-
-    CopyToken peek() {
-        CopyToken token = next();
-        held_ = token;
-        return token;
-    }
-
-    // The opening parenthesis has already been consumed. Let the ordinary
-    // query lexer protect literals, quoted identifiers, and comments.
-    std::optional<std::string> readQuery() {
-        const auto protectedBytes = sqlProtectedBytes(sql_);
-        size_t depth = 1;
-        for (size_t i = offset_; i < sql_.size(); ++i) {
-            if (protectedBytes[i]) continue;
-            if (sql_[i] == ';') return std::nullopt;
-            if (sql_[i] == '(') ++depth;
-            if (sql_[i] == ')' && --depth == 0) {
-                auto query = sql_.substr(offset_, i - offset_);
-                offset_ = i + 1;
-                return query;
-            }
-        }
-        return std::nullopt;
-    }
-
-private:
-    bool skipSpaceAndComments() {
-        while (offset_ < sql_.size()) {
-            if (std::isspace(static_cast<unsigned char>(sql_[offset_]))) {
-                ++offset_;
-                continue;
-            }
-            if (offset_ + 1 < sql_.size() &&
-                sql_[offset_] == '-' && sql_[offset_ + 1] == '-') {
-                offset_ += 2;
-                while (offset_ < sql_.size() && sql_[offset_] != '\n' &&
-                       sql_[offset_] != '\r') {
-                    ++offset_;
-                }
-                continue;
-            }
-            if (offset_ + 1 < sql_.size() &&
-                sql_[offset_] == '/' && sql_[offset_ + 1] == '*') {
-                offset_ += 2;
-                size_t depth = 1;
-                while (offset_ < sql_.size() && depth != 0) {
-                    if (offset_ + 1 < sql_.size() &&
-                        sql_[offset_] == '/' && sql_[offset_ + 1] == '*') {
-                        ++depth;
-                        offset_ += 2;
-                    } else if (offset_ + 1 < sql_.size() &&
-                               sql_[offset_] == '*' &&
-                               sql_[offset_ + 1] == '/') {
-                        --depth;
-                        offset_ += 2;
-                    } else {
-                        ++offset_;
-                    }
-                }
-                if (depth != 0) return false;
-                continue;
-            }
-            break;
-        }
-        return true;
-    }
-
-    CopyToken quotedToken(char quote, CopyToken::Kind kind, bool escaped = false) {
-        std::string text;
-        while (offset_ < sql_.size()) {
-            const char ch = sql_[offset_++];
-            if (escaped && ch == '\\' && offset_ < sql_.size()) {
-                ++offset_;
-                continue;
-            }
-            if (ch != quote) {
-                text.push_back(ch);
-                continue;
-            }
-            if (offset_ < sql_.size() && sql_[offset_] == quote) {
-                text.push_back(quote);
-                ++offset_;
-                continue;
-            }
-            return {kind, std::move(text), true};
-        }
-        return {CopyToken::Kind::Invalid,
-                quote == '\'' ? "unterminated COPY string literal"
-                               : "unterminated quoted COPY identifier",
-                false};
-    }
-
-    const std::string& sql_;
-    size_t offset_ = 0;
-    std::optional<CopyToken> held_;
-};
-
-bool copyKeyword(const CopyToken& token, const std::string& keyword) {
-    return token.kind == CopyToken::Kind::Word && !token.quoted &&
-           token.text == keyword;
-}
-
-void copyError(CopyWirePlan& plan, std::string sqlState,
-               std::string message) {
-    plan.sqlState = std::move(sqlState);
-    plan.error = std::move(message);
-}
-
-void copyUnsupported(CopyWirePlan& plan, const std::string& feature) {
-    copyError(plan, "0A000",
-              "COPY " + feature + " is not supported by the wire protocol");
-}
-
-bool parseCopyOptionValue(CopySqlScanner& scanner, CopyToken& value,
-                          CopyWirePlan& plan, bool allowSign) {
-    if (scanner.peek().kind == CopyToken::Kind::Equal) (void)scanner.next();
-    value = scanner.next();
-    if (allowSign && value.kind == CopyToken::Kind::Sign) {
-        const auto sign = std::move(value.text);
-        value = scanner.next();
-        if (value.kind != CopyToken::Kind::Word || value.quoted) {
-            copyError(plan, "42601", "COPY REJECT_LIMIT requires a number after the sign");
-            return false;
-        }
-        value.text.insert(0, sign);
-    }
-    if (value.kind == CopyToken::Kind::Word ||
-        value.kind == CopyToken::Kind::String) {
-        return true;
-    }
-    copyError(plan, "42601", "COPY option requires a value");
-    return false;
-}
-
-bool parseCopyColumns(CopySqlScanner& scanner, std::vector<std::string>& columns, CopyWirePlan& plan) {
-    while (true) {
-        auto column = scanner.next();
-        if (column.kind != CopyToken::Kind::Word) break;
-        columns.push_back(std::move(column.text));
-        const auto separator = scanner.next().kind;
-        if (separator == CopyToken::Kind::RightParen) return true;
-        if (separator != CopyToken::Kind::Comma) break;
-    }
-    copyError(plan, "42601", "malformed COPY column list");
-    return false;
-}
-
-bool parseCopyTable(CopySqlScanner& scanner, CopyToken token, CopyWirePlan& plan) {
-    if (copyKeyword(token, "only")) token = scanner.next();
-    if (token.kind != CopyToken::Kind::Word) {
-        copyError(plan, "42601", "COPY requires a relation name");
-        return false;
-    }
-    plan.relation = token.quoted ? SQLParser::quoteIdentifier(token.text) : token.text;
-    if (scanner.peek().kind == CopyToken::Kind::Dot) {
-        (void)scanner.next();
-        const CopyToken table = scanner.next();
-        if (table.kind != CopyToken::Kind::Word) {
-            copyError(plan, "42601", "malformed qualified relation name in COPY");
-            return false;
-        }
-        plan.relation += "." + (table.quoted ? SQLParser::quoteIdentifier(table.text) : table.text);
-        if (scanner.peek().kind == CopyToken::Kind::Dot) {
-            copyUnsupported(plan, "three-part relation names");
-            return false;
-        }
-    }
-
-    if (scanner.peek().kind == CopyToken::Kind::LeftParen) {
-        (void)scanner.next();
-        return parseCopyColumns(scanner, plan.requestedColumns, plan);
-    }
-    return true;
-}
-
-
-CopyWirePlan parseCopyWirePlan(const std::string& sql) {
-    CopyWirePlan plan;
-    CopySqlScanner scanner(sql);
-    CopyToken token = scanner.next();
-    if (!copyKeyword(token, "copy")) return plan;
-    plan.matched = true;
-
-    token = scanner.next();
-    if (copyKeyword(token, "binary")) {
-        copyUnsupported(plan, "BINARY");
-        return plan;
-    }
-    if (token.kind == CopyToken::Kind::LeftParen) {
-        plan.querySql = scanner.readQuery();
-        if (!plan.querySql || skipLeadingSqlTrivia(*plan.querySql) >= plan.querySql->size()) {
-            copyError(plan, "42601", "COPY requires a single parenthesized query");
-            return plan;
-        }
-    } else if (!parseCopyTable(scanner, std::move(token), plan)) {
-        return plan;
-    }
-
-    token = scanner.next();
-    if (copyKeyword(token, "freeze")) {
-        copyUnsupported(plan, "FREEZE");
-        return plan;
-    }
-    const bool from = copyKeyword(token, "from");
-    const bool to = copyKeyword(token, "to");
-    if (!from && !to) {
-        copyError(plan, "42601", "COPY requires FROM or TO");
-        return plan;
-    }
-    if (plan.querySql && !to) {
-        copyError(plan, "42601", "COPY with a query requires TO");
-        return plan;
-    }
-    token = scanner.next();
-    if (copyKeyword(token, "program")) {
-        copyUnsupported(plan, "PROGRAM");
-        return plan;
-    }
-    if (token.kind == CopyToken::Kind::String) {
-        if (plan.querySql) {
-            copyUnsupported(plan, "query export to server files");
-            return plan;
-        }
-        // Server-side file COPY remains owned by the SQL executor.  Do not
-        // reinterpret it as a wire operation, but fail closed on option
-        // syntax that the legacy file executor would otherwise ignore.
-        token = scanner.next();
-        if (token.kind == CopyToken::Kind::Semicolon) token = scanner.next();
-        if (token.kind != CopyToken::Kind::End) {
-            copyUnsupported(plan, "server-side file options");
-        }
-        return plan;
-    }
-    if (from && copyKeyword(token, "stdin")) {
-        plan.direction = CopyWireDirection::FromStdin;
-    } else if (to && copyKeyword(token, "stdout")) {
-        plan.direction = CopyWireDirection::ToStdout;
-    } else if (copyKeyword(token, "stdin") || copyKeyword(token, "stdout")) {
-        copyError(plan, "42601", "COPY direction does not match STDIN/STDOUT");
-        return plan;
-    } else {
-        copyError(plan, "42601", "COPY requires a file, PROGRAM, STDIN, or STDOUT");
-        return plan;
-    }
-    plan.wire = true;
-
-    token = scanner.next();
-    if (token.kind == CopyToken::Kind::End ||
-        token.kind == CopyToken::Kind::Semicolon) {
-        if (token.kind == CopyToken::Kind::Semicolon &&
-            scanner.next().kind != CopyToken::Kind::End) {
-            copyError(plan, "42601", "trailing input after COPY statement");
-        }
-        return plan;
-    }
-    if (copyKeyword(token, "where")) {
-        copyUnsupported(plan, "WHERE");
-        return plan;
-    }
-    if (copyKeyword(token, "with")) token = scanner.next();
-    if (copyKeyword(token, "csv")) {
-        plan.csv = true;
-        plan.delimiter = ',';
-        plan.nullMarker.clear();
-        token = scanner.next();
-        if (copyKeyword(token, "header")) {
-            plan.header = true;
-            token = scanner.next();
-        }
-        if (token.kind == CopyToken::Kind::Semicolon) token = scanner.next();
-        if (token.kind != CopyToken::Kind::End) copyUnsupported(plan, "legacy option syntax");
-        return plan;
-    }
-    if (token.kind != CopyToken::Kind::LeftParen) {
-        copyUnsupported(plan, "legacy option syntax");
-        return plan;
-    }
-
-    std::set<std::string> seenOptions;
-    while (true) {
-        token = scanner.next();
-        if (token.kind == CopyToken::Kind::RightParen) break;
-        if (token.kind != CopyToken::Kind::Word || token.quoted) {
-            copyError(plan, "42601", "malformed COPY option list");
-            return plan;
-        }
-        const std::string option = token.text;
-        if (!seenOptions.insert(option).second) {
-            copyError(plan, "42601", "COPY option \"" + option +
-                                      "\" specified more than once");
-            return plan;
-        }
-        const bool force = option == "force_quote" || option == "force_not_null" || option == "force_null";
-        if (option == "binary" || option == "csv" || option == "freeze" ||
-            option == "oids" || (option.rfind("force_", 0) == 0 && !force) ||
-            (from && option == "force_quote")) {
-            copyUnsupported(plan, option);
-            return plan;
-        }
-
-        CopyToken value;
-        if (force) {
-            auto& flags = option == "force_quote" ? plan.forceQuote :
-                option == "force_null" ? plan.forceNull : plan.forceNotNull;
-            const auto list = scanner.next();
-            if (list.kind == CopyToken::Kind::Star) flags.all = true;
-            else if (list.kind != CopyToken::Kind::LeftParen) {
-                copyError(plan, "42601", "COPY " + option + " requires a column list or *");
-                return plan;
-            } else if (!parseCopyColumns(scanner, flags.names, plan)) return plan;
-        } else if (option == "header" && (scanner.peek().kind == CopyToken::Kind::Comma ||
-                                          scanner.peek().kind == CopyToken::Kind::RightParen)) {
-            plan.header = true;
-        } else if (!parseCopyOptionValue(scanner, value, plan, option == "reject_limit")) return plan;
-        else if (option == "header") {
-            if (lowerAscii(value.text) == "match") {
-                if (to) {
-                    copyError(plan, "0A000", "COPY TO does not support HEADER MATCH");
-                    return plan;
-                }
-                plan.header = plan.matchHeader = true;
-            } else {
-                const auto header = parsePostgresBoolean(value.text);
-                if (!header) {
-                    copyError(plan, "22023", "COPY HEADER requires a boolean value or MATCH");
-                    return plan;
-                }
-                plan.header = *header;
-            }
-        } else if (option == "format") {
-            std::string format = lowerAscii(value.text);
-            if (format == "csv") plan.csv = true;
-            else if (format != "text") {
-                copyUnsupported(plan, "FORMAT " + value.text);
-                return plan;
-            }
-        } else if (option == "delimiter" || option == "quote" || option == "escape") {
-            if (value.text.size() != 1 || value.text[0] == '\0' ||
-                static_cast<unsigned char>(value.text[0]) >= 0x80) {
-                copyError(plan, "0A000", "COPY " + option + " must be one byte");
-                return plan;
-            }
-            if (option == "delimiter" && (value.text[0] == '\n' || value.text[0] == '\r')) {
-                copyError(plan, "22023", "COPY delimiter cannot be a newline or carriage return");
-                return plan;
-            }
-            if (option == "delimiter") plan.delimiter = value.text[0];
-            else if (option == "quote") plan.quote = value.text[0];
-            else plan.escape = value.text[0];
-        } else if (option == "null") {
-            if (value.text.size() > 1024 ||
-                value.text.find('\0') != std::string::npos ||
-                value.text.find('\r') != std::string::npos ||
-                value.text.find('\n') != std::string::npos) {
-                copyError(plan, "22023", "invalid COPY null marker");
-                return plan;
-            }
-            plan.nullMarker = value.text;
-        } else if (option == "default") {
-            if (to) {
-                copyError(plan, "0A000", "COPY DEFAULT requires COPY FROM");
-                return plan;
-            }
-            if (!validUtf8(value.text)) {
-                copyError(plan, "22021", "invalid UTF8 in COPY default marker");
-                return plan;
-            }
-            if (value.text.find_first_of("\r\n") != std::string::npos) {
-                copyError(plan, "22023", "invalid COPY default marker");
-                return plan;
-            }
-            plan.defaultMarker = std::move(value.text);
-        } else if (option == "on_error") {
-            const auto action = lowerAscii(value.text);
-            if (to || (action != "ignore" && action != "stop")) {
-                copyError(plan, "22023", to ? "COPY ON_ERROR cannot be used with COPY TO" :
-                    "COPY ON_ERROR requires STOP or IGNORE");
-                return plan;
-            }
-            plan.ignoreConversionErrors = action == "ignore";
-        } else if (option == "reject_limit") {
-            if (to) {
-                copyError(plan, "22023", "COPY REJECT_LIMIT cannot be used with COPY TO");
-                return plan;
-            }
-            const auto limit = parsePostgresIntegerText(value.text, 64);
-            if (limit.error == IntegerTextError::OutOfRange) {
-                copyError(plan, "22003", "COPY REJECT_LIMIT is out of range for bigint");
-                return plan;
-            }
-            if (limit.error == IntegerTextError::InvalidSyntax) {
-                copyError(plan, "22P02", "COPY REJECT_LIMIT requires a positive bigint");
-                return plan;
-            }
-            if (limit.value <= 0) {
-                copyError(plan, "22023", "COPY REJECT_LIMIT must be greater than zero");
-                return plan;
-            }
-            plan.rejectLimit = static_cast<uint64_t>(limit.value);
-        } else if (option == "log_verbosity") {
-            const auto verbosity = lowerAscii(value.text);
-            if (verbosity == "verbose") plan.verbosity = CopyVerbosity::Verbose;
-            else if (verbosity == "silent") plan.verbosity = CopyVerbosity::Silent;
-            else if (verbosity != "default") {
-                copyError(plan, "22023", "COPY LOG_VERBOSITY requires DEFAULT, VERBOSE or SILENT");
-                return plan;
-            }
-        } else if (option == "encoding") {
-            std::string encoding = lowerAscii(value.text);
-            encoding.erase(std::remove_if(
-                encoding.begin(), encoding.end(), [](char ch) {
-                    return ch == '-' || ch == '_';
-                }), encoding.end());
-            if (encoding != "utf8" && encoding != "unicode") {
-                copyUnsupported(plan, "ENCODING " + value.text);
-                return plan;
-            }
-        } else {
-            copyUnsupported(plan, "option " + option);
-            return plan;
-        }
-
-        token = scanner.next();
-        if (token.kind == CopyToken::Kind::RightParen) break;
-        if (token.kind != CopyToken::Kind::Comma) {
-            copyError(plan, "42601", "malformed COPY option list");
-            return plan;
-        }
-    }
-    if (plan.rejectLimit != 0 && !plan.ignoreConversionErrors) {
-        copyError(plan, "22023", "COPY REJECT_LIMIT requires ON_ERROR IGNORE");
-        return plan;
-    }
-    if (plan.csv) {
-        if (!seenOptions.count("delimiter")) plan.delimiter = ',';
-        if (!seenOptions.count("null")) plan.nullMarker.clear();
-        if (!seenOptions.count("escape")) plan.escape = plan.quote;
-        if (plan.delimiter == plan.quote || plan.nullMarker.find(plan.quote) != std::string::npos) {
-            copyError(plan, "22023", "CSV quote character conflicts with the delimiter or null marker");
-            return plan;
-        }
-        if (to && (seenOptions.count("force_null") || seenOptions.count("force_not_null"))) {
-            copyError(plan, "22023", "COPY FORCE_NULL and FORCE_NOT_NULL require COPY FROM");
-            return plan;
-        }
-    } else if (seenOptions.count("quote") || seenOptions.count("escape") ||
-               seenOptions.count("force_quote") || seenOptions.count("force_null") ||
-               seenOptions.count("force_not_null") || (from && seenOptions.count("header"))) {
-        copyError(plan, "0A000", "COPY option requires CSV format");
-        return plan;
-    } else if (plan.delimiter == '\\') {
-        copyError(plan, "22023", "COPY text delimiter cannot be a backslash");
-        return plan;
-    }
-    if (plan.nullMarker.find(plan.delimiter) != std::string::npos) {
-        copyError(plan, "22023", "COPY null marker cannot contain the delimiter");
-        return plan;
-    }
-    if (plan.defaultMarker &&
-        (*plan.defaultMarker == plan.nullMarker || plan.defaultMarker->find(plan.delimiter) != std::string::npos ||
-         (plan.csv && plan.defaultMarker->find(plan.quote) != std::string::npos))) {
-        copyError(plan, "0A000", "COPY default marker conflicts with NULL, DELIMITER or QUOTE");
-        return plan;
-    }
-    token = scanner.next();
-    if (token.kind == CopyToken::Kind::Semicolon) token = scanner.next();
-    if (token.kind != CopyToken::Kind::End) {
-        copyError(plan, "42601", "trailing input after COPY options");
-    }
-    return plan;
-}
-
-bool validateCopySystemPgType(CopyWirePlan& plan) {
+bool validateCopySystemPgType(CopyPlan& plan) {
     const auto& descriptor = ownedTypeCatalogDescriptor();
     std::set<size_t> selected;
     for (const auto& requested : plan.requestedColumns) {
@@ -6920,7 +6319,7 @@ bool validateCopySystemPgType(CopyWirePlan& plan) {
         }
         plan.columnIndexes.push_back(index);
     }
-    if (plan.direction == CopyWireDirection::FromStdin) {
+    if (plan.direction == CopyDirection::From) {
         copyUnsupported(plan, "FROM on pg_catalog.pg_type");
         return false;
     }
@@ -6937,7 +6336,7 @@ bool validateCopySystemPgType(CopyWirePlan& plan) {
     return true;
 }
 
-bool validateCopyWirePlan(CopyWirePlan& plan, Session& session, TableSchema& table) {
+bool validateCopyPlan(CopyPlan& plan, Session& session, TableSchema& table) {
     if (!plan.error.empty() || !plan.wire) return plan.error.empty();
     auto relation = resolveCopyRelation(g_engine, session, plan.relation, resolveTableName);
     plan.systemPgType = relation.systemPgType;
@@ -6953,58 +6352,13 @@ bool validateCopyWirePlan(CopyWirePlan& plan, Session& session, TableSchema& tab
         copyUnsupported(plan, "partitioned relations");
         return false;
     }
-    if (plan.direction == CopyWireDirection::FromStdin &&
+    if (plan.direction == CopyDirection::From &&
         g_engine.rlsAppliesTo(session.currentDB, plan.physicalTable)) {
         copyUnsupported(plan, "FROM on row-security-enabled relations");
         return false;
     }
 
-    std::set<size_t> selected;
-    if (plan.requestedColumns.empty()) {
-        for (size_t index = 0; index < table.len(); ++index) {
-            if (plan.direction == CopyWireDirection::FromStdin &&
-                !table.cols[index].generatedExpr.empty()) {
-                continue;
-            }
-            plan.columnIndexes.push_back(index);
-        }
-    } else {
-        for (const auto& requested : plan.requestedColumns) {
-            size_t found = table.len();
-            for (size_t index = 0; index < table.len(); ++index) {
-                if (table.cols[index].dataName == requested) {
-                    found = index;
-                    break;
-                }
-            }
-            if (found == table.len()) {
-                copyError(plan, "42703",
-                          "column \"" + requested + "\" does not exist");
-                return false;
-            }
-            if (!selected.insert(found).second) {
-                copyError(plan, "42701",
-                          "column \"" + requested + "\" specified more than once");
-                return false;
-            }
-            if (plan.direction == CopyWireDirection::FromStdin &&
-                !table.cols[found].generatedExpr.empty()) {
-                copyError(plan, "428C9",
-                          "cannot copy into generated column \"" + requested + "\"");
-                return false;
-            }
-            plan.columnIndexes.push_back(found);
-        }
-    }
-    if (plan.columnIndexes.empty()) {
-        copyUnsupported(plan, "relations without writable/output columns");
-        return false;
-    }
-    if (plan.columnIndexes.size() >
-        static_cast<size_t>(std::numeric_limits<uint16_t>::max())) {
-        copyError(plan, "54000", "too many columns for COPY protocol response");
-        return false;
-    }
+    if (!selectCopyColumns(plan, table)) return false;
 
     std::vector<std::string> columns;
     columns.reserve(plan.columnIndexes.size());
@@ -7012,7 +6366,7 @@ bool validateCopyWirePlan(CopyWirePlan& plan, Session& session, TableSchema& tab
         columns.push_back(table.cols[index].dataName);
     }
     const bool temporary = relation.temporary;
-    const auto privilege = plan.direction == CopyWireDirection::FromStdin
+    const auto privilege = plan.direction == CopyDirection::From
         ? StorageEngine::TablePrivilege::Insert
         : StorageEngine::TablePrivilege::Select;
     if (!sessionIsAdmin(session) && !temporary &&
@@ -7023,13 +6377,13 @@ bool validateCopyWirePlan(CopyWirePlan& plan, Session& session, TableSchema& tab
                   "permission denied for table " + plan.relation);
         return false;
     }
-    if (plan.direction == CopyWireDirection::FromStdin &&
+    if (plan.direction == CopyDirection::From &&
         g_engine.inTransaction() && g_engine.isReadOnly() && !temporary) {
         copyError(plan, "25006",
                   "cannot execute COPY FROM in a read-only transaction");
         return false;
     }
-    if (plan.direction == CopyWireDirection::FromStdin) {
+    if (plan.direction == CopyDirection::From) {
         std::vector<StorageEngine::Trigger> before;
         std::vector<StorageEngine::Trigger> after;
         if (!g_engine.tryGetTriggers(session.currentDB, plan.physicalTable,
@@ -7053,203 +6407,9 @@ bool validateCopyWirePlan(CopyWirePlan& plan, Session& session, TableSchema& tab
     return true;
 }
 
-bool decodeCopyTextField(const std::string& raw, std::string& value,
-                         std::string& error) {
-    value.clear();
-    value.reserve(raw.size());
-    const auto hexDigit = [](char ch) -> int {
-        if (ch >= '0' && ch <= '9') return ch - '0';
-        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-        return -1;
-    };
-    for (size_t offset = 0; offset < raw.size(); ++offset) {
-        const char ch = raw[offset];
-        if (ch != '\\') {
-            if (ch == '\0') {
-                error = "COPY text data contains a NUL byte";
-                return false;
-            }
-            value.push_back(ch);
-            continue;
-        }
-        if (++offset == raw.size()) {
-            error = "unterminated COPY backslash escape";
-            return false;
-        }
-        const char escaped = raw[offset];
-        switch (escaped) {
-            case 'b': value.push_back('\b'); break;
-            case 'f': value.push_back('\f'); break;
-            case 'n': value.push_back('\n'); break;
-            case 'r': value.push_back('\r'); break;
-            case 't': value.push_back('\t'); break;
-            case 'v': value.push_back('\v'); break;
-            case 'x': {
-                int result = 0;
-                size_t digits = 0;
-                while (digits < 2 && offset + 1 < raw.size()) {
-                    const int digit = hexDigit(raw[offset + 1]);
-                    if (digit < 0) break;
-                    result = result * 16 + digit;
-                    ++offset;
-                    ++digits;
-                }
-                if (digits == 0 || result == 0) {
-                    error = "invalid COPY hexadecimal escape";
-                    return false;
-                }
-                value.push_back(static_cast<char>(result));
-                break;
-            }
-            default:
-                if (escaped >= '0' && escaped <= '7') {
-                    int result = escaped - '0';
-                    size_t digits = 1;
-                    while (digits < 3 && offset + 1 < raw.size() &&
-                           raw[offset + 1] >= '0' &&
-                           raw[offset + 1] <= '7') {
-                        result = result * 8 + (raw[++offset] - '0');
-                        ++digits;
-                    }
-                    if (result == 0 || result > 255) {
-                        error = "invalid COPY octal escape";
-                        return false;
-                    }
-                    value.push_back(static_cast<char>(result));
-                } else {
-                    value.push_back(escaped);
-                }
-                break;
-        }
-    }
-    if (!validUtf8(value)) {
-        error = "invalid byte sequence for encoding UTF8 in COPY data";
-        return false;
-    }
-    return true;
-}
-
-struct CopyInputField {
-    std::optional<std::string> value;
-    bool useDefault = false;
-};
-using CopyFields = std::vector<CopyInputField>;
-
-bool hasCopyDefaultMarker(const CopyFields& fields) {
-    return std::any_of(fields.begin(), fields.end(), [](const auto& field) {
-        return field.useDefault;
-    });
-}
-
-bool decodeCopyTextRecord(
-        std::string record, const CopyWirePlan& plan,
-        CopyFields& fields,
-        std::string& error) {
-    if (!record.empty() && record.back() == '\r') record.pop_back();
-    std::vector<std::string> rawFields;
-    std::string field;
-    bool escaped = false;
-    for (const char ch : record) {
-        if (escaped) {
-            field.push_back(ch);
-            escaped = false;
-            continue;
-        }
-        if (ch == '\\') {
-            field.push_back(ch);
-            escaped = true;
-            continue;
-        }
-        if (ch == plan.delimiter) {
-            rawFields.push_back(std::move(field));
-            field.clear();
-            continue;
-        }
-        if (ch == '\0') {
-            error = "COPY text data contains a NUL byte";
-            return false;
-        }
-        field.push_back(ch);
-    }
-    rawFields.push_back(std::move(field));
-    const auto expected = plan.columnIndexes.size();
-    const bool shortMarkedRecord = rawFields.size() < expected && plan.defaultMarker &&
-        std::find(rawFields.begin(), rawFields.end(), *plan.defaultMarker) != rawFields.end();
-    if (rawFields.size() > expected ||
-        (rawFields.size() < expected && !shortMarkedRecord && !plan.ignoreConversionErrors)) {
-        error = "COPY row has " + std::to_string(rawFields.size()) +
-                " fields but expected " +
-                std::to_string(plan.columnIndexes.size());
-        return false;
-    }
-    fields.clear();
-    fields.reserve(rawFields.size());
-    for (const auto& raw : rawFields) {
-        if (raw == plan.nullMarker) {
-            fields.push_back({std::nullopt});
-            continue;
-        }
-        if (plan.defaultMarker && raw == *plan.defaultMarker) {
-            fields.push_back({std::nullopt, true});
-            continue;
-        }
-        std::string decoded;
-        if (!decodeCopyTextField(raw, decoded, error)) return false;
-        fields.push_back({std::move(decoded)});
-    }
-    return true;
-}
-
-void appendCopyTextField(std::string& encoded, const std::string& value, char delimiter) {
-    for (const unsigned char byte : value) {
-        switch (byte) {
-            case '\b': encoded += "\\b"; break;
-            case '\f': encoded += "\\f"; break;
-            case '\n': encoded += "\\n"; break;
-            case '\r': encoded += "\\r"; break;
-            case '\t': encoded += "\\t"; break;
-            case '\v': encoded += "\\v"; break;
-            case '\\': encoded += "\\\\"; break;
-            case 0:
-                encoded += "\\000";
-                break;
-            default:
-                if (byte == static_cast<unsigned char>(delimiter)) encoded.push_back('\\');
-                encoded.push_back(static_cast<char>(byte));
-                break;
-        }
-    }
-}
-
-void appendCopyOutputField(std::string& output, const std::string& value,
-        bool isNull, const CopyWirePlan& plan, bool singleColumn, bool forceQuote = false) {
-    if (isNull) {
-        output += plan.nullMarker;
-        return;
-    }
-    if (!plan.csv) {
-        appendCopyTextField(output, value, plan.delimiter);
-        return;
-    }
-    if (!forceQuote && value != plan.nullMarker && !(singleColumn && value == "\\.") &&
-        std::none_of(value.begin(), value.end(), [&](char ch) {
-            return ch == plan.delimiter || ch == plan.quote || ch == '\r' || ch == '\n';
-        })) {
-        output += value;
-        return;
-    }
-    output.push_back(plan.quote);
-    for (char ch : value) {
-        if (ch == plan.quote || ch == plan.escape) output.push_back(plan.escape);
-        output.push_back(ch);
-    }
-    output.push_back(plan.quote);
-}
-
-bool bindCopyColumnOptions(CopyWirePlan& plan, const TableSchema& table,
+bool bindCopyColumnOptions(CopyPlan& plan, const TableSchema& table,
         const PreparedQueryCursor* cursor) {
-    const bool outputHeader = plan.header && plan.direction == CopyWireDirection::ToStdout;
+    const bool outputHeader = plan.header && plan.direction == CopyDirection::To;
     if (!outputHeader && !plan.matchHeader && plan.forceQuote.names.empty() &&
         plan.forceNotNull.names.empty() && plan.forceNull.names.empty()) return true;
     const auto& types = ownedTypeCatalogDescriptor();
@@ -7259,189 +6419,25 @@ bool bindCopyColumnOptions(CopyWirePlan& plan, const TableSchema& table,
         for (const auto index : plan.columnIndexes)
             plan.columnNames.push_back(plan.systemPgType ? types[index].name : table.cols[index].dataName);
     }
-    const auto bindFlags = [&](CopyColumnFlags& flags, const std::string& option) {
-        if (flags.names.empty()) return true;
-        flags.selected.resize(plan.columnNames.size());
-        for (const auto& column : flags.names) {
-            const auto selected = std::find(plan.columnNames.begin(), plan.columnNames.end(), column);
-            if (selected == plan.columnNames.end()) {
-                bool exists = false;
-                if (plan.systemPgType) {
-                    exists = std::any_of(types.begin(), types.end(), [&](const auto& item) { return item.name == column; });
-                } else if (!cursor) {
-                    for (size_t i = 0; i < table.len(); ++i) exists |= table.cols[i].dataName == column;
-                }
-                copyError(plan, exists ? "42P10" : "42703", "COPY " + option + " column \"" + column + "\" is not selected");
-                return false;
-            }
-            const auto index = static_cast<size_t>(selected - plan.columnNames.begin());
-            if (flags.selected[index]) {
-                copyError(plan, "42701", "COPY " + option + " column \"" + column + "\" specified more than once");
-                return false;
-            }
-            flags.selected[index] = true;
+    return bindCopyFlags(plan, [&](const std::string& column) {
+        if (plan.systemPgType)
+            return std::any_of(types.begin(), types.end(), [&](const auto& item) { return item.name == column; });
+        if (!cursor) {
+            for (size_t i = 0; i < table.len(); ++i)
+                if (table.cols[i].dataName == column) return true;
         }
-        return true;
-    };
-    return bindFlags(plan.forceQuote, "FORCE_QUOTE") &&
-           bindFlags(plan.forceNotNull, "FORCE_NOT_NULL") && bindFlags(plan.forceNull, "FORCE_NULL");
+        return false;
+    });
 }
 
-// Decode CSV records independently of CopyData boundaries. A pending quote,
-// escape or carriage return may need the first byte of the next payload.
-class CopyCsvInput {
-public:
-    explicit CopyCsvInput(const CopyWirePlan& plan) : plan_(plan), header_(plan.header) {
-        fields_.reserve(plan.columnIndexes.size());
-    }
-
-    template<class Insert>
-    void consume(const std::vector<uint8_t>& bytes, Insert&& insert) {
-        for (const char ch : bytes) {
-            if (pendingCr_) {
-                pendingCr_ = false;
-                endLine(ch == '\n' ? Eol::CrLf : Eol::Cr, insert);
-                if (ch == '\n') continue;
-            }
-            if (pendingEscape_) {
-                pendingEscape_ = false;
-                if (ch == plan_.quote || ch == plan_.escape) {
-                    countByte();
-                    field_.push_back(ch);
-                    continue;
-                }
-                settleEscape();
-            }
-            if (!inQuote_ && ch == '\n') {
-                endLine(Eol::Lf, insert);
-                continue;
-            }
-            if (!inQuote_ && ch == '\r') {
-                pendingCr_ = true;
-                continue;
-            }
-
-            if (plan_.verbosity == CopyVerbosity::Verbose && inQuote_ &&
-                ch == (eol_ == Eol::Lf ? '\n' : '\r')) {
-                ++lineNumber_;
-            }
-            countByte();
-            if (inQuote_ && ch == plan_.escape) {
-                pendingEscape_ = true;
-            } else if (ch == plan_.quote) {
-                inQuote_ = !inQuote_;
-                quoted_ = true;
-            } else if (!inQuote_ && ch == plan_.delimiter) {
-                endField();
-            } else {
-                field_.push_back(ch);
-            }
-        }
-    }
-
-    template<class Insert>
-    void finish(Insert&& insert) {
-        if (pendingCr_) {
-            endLine(Eol::Cr, insert);
-        } else {
-            if (pendingEscape_) settleEscape();
-            if (inQuote_ && (!header_ || plan_.matchHeader))
-                throw DbError("22P04", "unterminated CSV quoted field");
-            if (recordBytes_ != 0 || (header_ && plan_.matchHeader)) endRecord(insert);
-        }
-    }
-
-private:
-    enum class Eol { Unknown, Lf, Cr, CrLf };
-
-    void countByte() {
-        if (++recordBytes_ > kMaxCopyRecordBytes)
-            throw DbError("54000", "COPY input row exceeds 16 MiB limit");
-    }
-
-    void settleEscape() {
-        if (plan_.escape == plan_.quote) inQuote_ = false;
-        else field_.push_back(plan_.escape);
-    }
-
-    void endField() {
-        if (!validUtf8(field_)) throw DbError("22021", "invalid byte sequence for encoding UTF8 in CSV data");
-        if (!header_ || plan_.matchHeader) {
-            const size_t index = fields_.size();
-            if (index == plan_.columnIndexes.size())
-                throw DbError("22P04", "extra data after last expected CSV column");
-            const bool isNull = field_ == plan_.nullMarker &&
-                (quoted_ ? (!header_ && plan_.forceNull.contains(index))
-                         : (header_ || !plan_.forceNotNull.contains(index)));
-            if (isNull) fields_.push_back({std::nullopt});
-            else if (!header_ && !quoted_ && plan_.defaultMarker && field_ == *plan_.defaultMarker)
-                fields_.push_back({std::nullopt, true});
-            else fields_.push_back({std::move(field_)});
-        }
-        field_.clear();
-        quoted_ = false;
-    }
-
-    template<class Insert>
-    void endLine(Eol eol, Insert& insert) {
-        if (eol_ != Eol::Unknown && eol_ != eol)
-            throw DbError("22P04", "inconsistent line endings in CSV data");
-        eol_ = eol;
-        endRecord(insert);
-    }
-
-    template<class Insert>
-    void endRecord(Insert& insert) {
-        endField();
-        if (!header_ || plan_.matchHeader) {
-            if (fields_.size() != plan_.columnIndexes.size() &&
-                (header_ || (!plan_.ignoreConversionErrors &&
-                    (!plan_.defaultMarker || !hasCopyDefaultMarker(fields_))))) {
-                throw DbError("22P04", "missing data for expected CSV column");
-            }
-        }
-        if (header_ && plan_.matchHeader &&
-            !std::equal(fields_.begin(), fields_.end(), plan_.columnNames.begin(),
-                [](const auto& field, const auto& column) { return field.value == column; }))
-            throw DbError("22P04", "CSV header does not match selected column names");
-        ++lineNumber_;
-        if (!header_) insert(fields_, lineNumber_);
-        header_ = false;
-        fields_.clear();
-        recordBytes_ = 0;
-    }
-
-    const CopyWirePlan& plan_;
-    bool header_;
-    bool inQuote_ = false;
-    bool quoted_ = false;
-    bool pendingEscape_ = false;
-    bool pendingCr_ = false;
-    size_t recordBytes_ = 0;
-    uint64_t lineNumber_ = 0;
-    Eol eol_ = Eol::Unknown;
-    CopyFields fields_;
-    std::string field_;
-};
-
-struct CopyStreamResult {
+struct CopyStreamResult : CopyRowCount {
     bool transportOk = true;
     bool success = false;
     bool syncConsumed = false;
     bool errorSent = false;
-    size_t rows = 0;
-    uint64_t rejectedRows = 0;
     std::string sqlState;
     std::string error;
 };
-
-std::string copyInputPreview(const std::string& value) {
-    constexpr size_t maxBytes = 100;
-    if (value.size() <= maxBytes) return value;
-    size_t end = maxBytes;
-    while ((static_cast<unsigned char>(value[end]) & 0xc0) == 0x80) --end;
-    return value.substr(0, end) + "...";
-}
 
 class CopyInterruptGuard {
 public:
@@ -7522,7 +6518,7 @@ private:
 };
 
 CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
-                               const CopyWirePlan& plan,
+                               const CopyPlan& plan,
                                Session& session,
                                const std::function<bool()>& abortBeforeError,
                                std::chrono::steady_clock::time_point deadline,
@@ -7532,24 +6528,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
     std::string pending;
     std::optional<CopyCsvInput> csv;
     if (plan.csv) csv.emplace(plan);
-    std::vector<StorageEngine::CopyInputOrder::Field> copyColumns;
-    copyColumns.reserve(plan.columnIndexes.size());
-    bool hasNumericInput = false;
-    for (const size_t index : plan.columnIndexes) {
-        const Column& column = table.cols[index];
-        hasNumericInput |= column.dataType == "numeric";
-        const uint32_t oid = column.isArray ? 0 : mapBuiltinTypeNameToOid(column.dataType);
-        const unsigned bits = oid == 21 ? 16 : oid == 23 ? 32 : oid == 20 ? 64 : 0;
-        copyColumns.push_back({index, bits});
-    }
-    const bool hasDomains = std::any_of(table.cols.begin(), table.cols.end(),
-        [](const auto& column) { return !column.domainName.empty(); });
-    std::map<size_t, std::string> copyTableChecks;
-    // beginCopyBoundary installed one savepoint for the entire stream.
-    // Conversion rejects return OK before inserting a tuple. Every other
-    // insertion failure aborts COPY, so a per-row savepoint would only
-    // copy the growing set of transaction locks for each successive row.
-    StorageEngine::InsertBatchSchema batchSchema(/*statementHandlesFailure=*/true);
+    CopyRowWriter writer(g_engine, session.currentDB, plan, table);
     const auto checkCopyInterrupt = [&]() {
         if (deadline != std::chrono::steady_clock::time_point::max() &&
             std::chrono::steady_clock::now() >= deadline) {
@@ -7585,77 +6564,12 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
         pending.clear();
     };
     const auto insertFields = [&](CopyFields& fields, uint64_t lineNumber) {
-        const bool orderedInput = hasDomains || hasNumericInput || plan.ignoreConversionErrors ||
-            (plan.defaultMarker && hasCopyDefaultMarker(fields));
-        StorageEngine::SqlRow values;
-        for (size_t field = 0; field < fields.size(); ++field) {
-            const Column& column = table.cols[copyColumns[field].index];
-            if (fields[field].useDefault) {
-                if (column.defaultValue.empty() && !column.isAutoIncrement)
-                    throw DbError("22P04", "COPY default marker used for column \"" + column.dataName +
-                        "\" without a default value");
-                // An omitted key uses the same expression and conversion as
-                // INSERT. A present key with no value still means SQL NULL.
-                continue;
-            }
-            auto value = std::move(fields[field].value);
-            const unsigned bits = copyColumns[field].integerBits;
-            if (!orderedInput && value && bits != 0) {
-                const auto parsed = parsePostgresIntegerText(*value, bits);
-                if (parsed.error == IntegerTextError::InvalidSyntax) {
-                    throw DbError("22P02", "invalid input syntax for type " +
-                        column.dataType + ": \"" + *value + "\"");
-                }
-                if (parsed.error == IntegerTextError::OutOfRange) {
-                    throw DbError("22003", "value out of range for type " +
-                        column.dataType + ": \"" + *value + "\"");
-                }
-                *value = std::to_string(parsed.value);
-            }
-            values[column.dataName] = std::move(value);
-        }
-        // COPY FROM accepts explicit identity values, including for ALWAYS.
-        // Omitted keys still invoke the target column's generator.
-        std::optional<size_t> rejectedField;
-        const StorageEngine::CopyInputOrder order{copyColumns, fields.size(),
-            plan.ignoreConversionErrors ? &rejectedField : nullptr,
-            hasDomains ? &copyTableChecks : nullptr};
-        const auto sendRejectedNotice = [&] {
-            if (!rejectedField || plan.verbosity != CopyVerbosity::Verbose) return;
-            const auto& column = table.cols[copyColumns[*rejectedField].index].dataName;
-            const auto& value = values.at(column);
-            if (!protocol.sendNoticeResponse(
-                    "skipping row due to data type incompatibility at line " +
-                    std::to_string(lineNumber) + " for column \"" + column + "\": " +
-                    (value ? "\"" + copyInputPreview(*value) + "\"" : "null input"))) {
+        writer.insert(fields, lineNumber, result, [&](const std::string& message) {
+            if (!protocol.sendNoticeResponse(message)) {
                 result.transportOk = false;
                 throw DbError("08006", "could not send COPY notice");
             }
-        };
-        DBStatus status;
-        try {
-            status = g_engine.insertRow(
-                session.currentDB, plan.physicalTable, values, nullptr,
-                StorageEngine::IdentityOverride::System, nullptr, false, nullptr, nullptr,
-                orderedInput ? &order : nullptr, nullptr, &batchSchema);
-        } catch (...) {
-            sendRejectedNotice();
-            throw;
-        }
-        sendRejectedNotice();
-        if (status != DBStatus::OK) {
-            throw DbError(sqlstateForDBStatus(status),
-                "COPY FROM failed while inserting row " + std::to_string(result.rows + 1));
-        }
-        if (rejectedField) {
-            ++result.rejectedRows;
-            if (plan.rejectLimit != 0 && result.rejectedRows > plan.rejectLimit) {
-                throw DbError("22P02", "skipped more than REJECT_LIMIT (" +
-                    std::to_string(plan.rejectLimit) + ") rows due to data type incompatibility");
-            }
-            return;
-        }
-        if (!batchSchema.rowSuppressed()) ++result.rows;
+        });
     };
     const auto handleInput = [&](auto&& read) {
         try {
@@ -7789,7 +6703,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
 }
 
 CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
-                             const CopyWirePlan& plan,
+                             const CopyPlan& plan,
                              Session& session,
                              std::chrono::steady_clock::time_point deadline,
                              const TableSchema& table,
@@ -7892,28 +6806,8 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
                 size_t length) {
                 if (!result.transportOk || !result.error.empty()) return;
                 checkCopyInterrupt();
-                const int64_t rid = StorageEngine::encodeRid(pageId, slotId);
-                StorageEngine::bindNullRow(
-                    &g_engine, session.currentDB, plan.physicalTable, rid,
-                    table.len());
-                struct NullBindingGuard {
-                    ~NullBindingGuard() { StorageEngine::unbindNullRow(); }
-                } nullBindingGuard;
-                const std::string row(data, length);
-                output.clear();
-                for (size_t selected = 0;
-                     selected < plan.columnIndexes.size(); ++selected) {
-                    const size_t column = plan.columnIndexes[selected];
-                    bool isNull = false;
-                    std::string value = g_engine.extractColumnValue(
-                        row, table, column, session.currentDB, true, &isNull);
-                    if(!isNull && table.cols[column].generatedKind!='v' &&
-                       dbms::stored_regtype_detail::columnType(table.cols[column].dataType)) {
-                        const auto catalog=dbms::regtype_detail::metadata(g_engine,session.currentDB);
-                        value=dbms::stored_regtype_detail::output(value,table.cols[column].isArray,catalog,&session,table.cols[column].dataType);
-                    }
-                    appendField(output, selected, value, isNull);
-                }
+                formatCopyTableRow(output, g_engine, session, plan, table,
+                                   pageId, slotId, data, length);
                 sendRecord(output);
             }) && result.error.empty() && result.transportOk) {
             result.sqlState = "XX001";
@@ -9459,7 +8353,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         bool syncConsumed = false;
         bool failedInExistingTransaction = false;
     };
-    const auto executeCopyWire = [&](CopyWirePlan plan)
+    const auto executeCopyWire = [&](CopyPlan plan)
         -> CopyExecutionOutcome {
         CopyExecutionOutcome outcome;
         const auto copyDeadline = extendedQueryTimeoutActive
@@ -9524,7 +8418,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 dbms::checkForQueryInterrupt();
                 planValid = true;
             } else {
-                planValid = validateCopyWirePlan(plan, session, table);
+                planValid = validateCopyPlan(plan, session, table);
                 columnCount = plan.columnIndexes.size();
             }
             if (planValid) planValid = bindCopyColumnOptions(plan, table, queryCursor.get());
@@ -9543,7 +8437,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             return outcome;
         }
         const std::vector<uint16_t> formats(columnCount, 0);
-        if (plan.direction == CopyWireDirection::FromStdin) {
+        if (plan.direction == CopyDirection::From) {
             CopyStreamResult stream;
             bool responseSent = false;
             {
@@ -9827,12 +8721,12 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 }
             }
 
-            std::vector<CopyWirePlan> copyPlans;
+            std::vector<CopyPlan> copyPlans;
             copyPlans.reserve(statements.size());
             bool hasWireCopy = false;
             bool hasCopyGateError = false;
             for (const auto& statement : statements) {
-                CopyWirePlan plan = parseCopyWirePlan(statement);
+                CopyPlan plan = parseCopyPlan(statement);
                 hasWireCopy = hasWireCopy || plan.wire;
                 hasCopyGateError = hasCopyGateError ||
                     (plan.matched && !plan.error.empty());
@@ -10517,7 +9411,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 continue;
             }
             if (!portalState.executed) {
-                CopyWirePlan copyPlan = parseCopyWirePlan(portalState.sql);
+                CopyPlan copyPlan = parseCopyPlan(portalState.sql);
                 if (copyPlan.matched && !copyPlan.error.empty()) {
                     if (g_engine.inTransaction()) {
                         (void)abortActiveTransaction();

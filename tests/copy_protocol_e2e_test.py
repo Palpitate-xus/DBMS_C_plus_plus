@@ -833,7 +833,7 @@ def main():
             "COPY copy_wire FROM PROGRAM 'producer'",
             "COPY copy_wire FROM STDIN WITH (FREEZE true)",
             "COPY copy_wire FROM STDIN WITH (HEADER true)",
-            "COPY copy_wire FROM '/tmp/copy.csv' WITH (FORMAT csv)",
+            "COPY copy_wire FROM '/tmp/copy.csv' WITH (FORMAT binary)",
         ):
             messages, sqlstate = simple(client, sock, sql)
             assert sqlstate == "0A000", (sql, messages)

@@ -7,6 +7,7 @@
 #include "catalog/RelationSearchPath.h"
 #include "parser/BetweenSyntax.h"
 #include "commands/CopyRelation.h"
+#include "commands/CopyFile.h"
 #include "commands/StoredZonedClockPredicate.h"
 #include "commands/StoredRecordArrayLock.h"
 #include "catalog/type_catalog.h"
@@ -2266,7 +2267,6 @@ static vector<string> mergeNegPredTokens(const vector<string>& toks);
 static vector<vector<string>> breakDownConditions(const vector<string>& tokens);
 static bool setSessionAuthorization(Session& s, const string& targetRaw);
 static vector<string> splitValues(const string& s);
-static vector<string> parseCSVLine(const string& line);
 static bool parseSimpleQuantifiedSubquery(
     const std::string& rawClause, Session& s, const std::string& dbname,
     const std::string& outerTable, dbms::QuantifiedSubquerySpec& outSpec);
@@ -5351,41 +5351,34 @@ static bool handleCopy(const string& sql, Session& s) {
         result.commandTag = "COPY " + to_string(rows);
         dbms::publishLastDmlResult(std::move(result));
     };
-    string rest = trim(sql.substr(4));
-    const size_t fromPos = findTopLevelKeyword(rest, "from", 0);
-    const size_t toPos = findTopLevelKeyword(rest, "to", 0);
-    if (fromPos != string::npos) {
-        const auto target = dbms::resolveCopyRelation(
-            g_engine, s, trim(rest.substr(0, fromPos)), resolveTableName);
-        if (target.systemPgType) dbms::requireWritableBuiltinRelation("pg_catalog", "pg_type");
-        const auto& tname = target.physicalName;
-        string fileRest = trim(rest.substr(fromPos + 4));
-        size_t q1 = fileRest.find('\'');
-        size_t q2 = fileRest.find('\'', q1 + 1);
-        if (q1 == string::npos || q2 == string::npos) {
-            cout << "SQL syntax error: COPY FROM requires 'filename'" << endl;
-            return true;
-        }
-        string filename = fileRest.substr(q1 + 1, q2 - q1 - 1);
-        if (!g_engine.tableExists(s.currentDB, tname)) {
-            cout << "Table " << tname << " not exist" << endl;
-            return true;
-        }
+    auto plan = dbms::parseCopyPlan(sql);
+    if (!plan.error.empty()) throw dbms::DbError(plan.sqlState, plan.error);
+    if (!plan.filename) throw dbms::DbError("0A000", "COPY requires a server file here");
+    const auto& filename = *plan.filename;
+    const bool importing = plan.direction == dbms::CopyDirection::From;
+    const auto target = dbms::resolveCopyRelation(g_engine, s, plan.relation, resolveTableName);
+    if (target.systemPgType) {
+        if (importing) dbms::requireWritableBuiltinRelation("pg_catalog", "pg_type");
+        throw dbms::DbError("0A000", "COPY TO file requires the complete pg_type schema");
+    }
+    plan.physicalTable = target.physicalName;
+    if (!g_engine.tableExists(s.currentDB, plan.physicalTable))
+        throw dbms::DbError("42P01", "relation does not exist: " + plan.relation);
+    const auto tbl = g_engine.getTableSchema(s.currentDB, plan.physicalTable);
+    dbms::bindCopyFileColumns(plan, tbl);
+    if (importing) {
         if (g_engine.inTransaction() && g_engine.isReadOnly() &&
             !target.temporary) {
             cout << "ERROR: cannot execute COPY FROM in a read-only "
                     "transaction (SQLSTATE 25006)" << endl;
             return true;
         }
-        TableSchema tbl = g_engine.getTableSchema(s.currentDB, tname);
         std::error_code fileError;
         if (std::filesystem::is_directory(filename, fileError))
             throw dbms::DbError("42809", "COPY source is a directory");
-        ifstream csvIn(filename);
-        if (!csvIn) {
-            cout << "Cannot open file: " << filename << endl;
-            return true;
-        }
+        ifstream input(filename, ios::binary);
+        if (!input)
+            throw dbms::DbError(errno == ENOENT ? "58P01" : "58030", "Cannot open file: " + filename);
 
         // The transaction or statement savepoint below owns the entire
         // file, including a final row that fails after earlier writes.
@@ -5439,57 +5432,15 @@ static bool handleCopy(const string& sql, Session& s) {
             return rollbackStatus;
         };
 
-        size_t imported = 0;
-        DBStatus importStatus = DBStatus::OK;
-        string importSqlState;
+        dbms::CopyRowCount count;
         try {
-            StorageEngine::InsertBatchSchema batch(/*statementHandlesFailure=*/true);
-            string line;
-            while (getline(csvIn, line)) {
-                if (trim(line).empty()) continue;
-                auto fields = parseCSVLine(line);
-                if (fields.size() != tbl.len()) {
-                    importStatus = DBStatus::INVALID_VALUE;
-                    importSqlState = "22P04";
-                    break;
-                }
-                StorageEngine::SqlRow values;
-                for (size_t i = 0; i < tbl.len(); ++i) {
-                    // Preserve the file reader's legacy NULL marker.
-                    auto& cell = values[tbl.cols[i].dataName];
-                    if (fields[i] != "NULL") cell = std::move(fields[i]);
-                }
-                importStatus = g_engine.insertRow(s.currentDB, tname, values, nullptr,
-                    StorageEngine::IdentityOverride::None, nullptr, false, nullptr,
-                    nullptr, nullptr, nullptr, &batch);
-                if (importStatus != DBStatus::OK) break;
-                if (!batch.rowSuppressed()) ++imported;
-            }
-            if (csvIn.bad() && importStatus == DBStatus::OK) {
-                importStatus = DBStatus::IO_ERROR;
-                importSqlState = "58030";
-            }
+            count = dbms::importCopyFile(input, g_engine, s, plan, tbl);
         } catch (...) {
             // Typed conversion and trigger errors also unwind this batch.
             if (rollbackCopy() != DBStatus::OK)
                 throw dbms::DbError("XX000", "COPY FROM rollback failed");
             throw;
         }
-        if (importStatus != DBStatus::OK) {
-            const DBStatus rollbackStatus = rollbackCopy();
-            if (rollbackStatus != DBStatus::OK) {
-                cout << "ERROR: COPY FROM rollback failed (SQLSTATE XX000)"
-                     << endl;
-            } else {
-                const string state = importSqlState.empty()
-                    ? sqlstateForDBStatus(importStatus)
-                    : importSqlState;
-                cout << "ERROR: COPY FROM failed (SQLSTATE " << state
-                     << ")" << endl;
-            }
-            return true;
-        }
-
         if (startedCopyTransaction &&
             !prepareNotificationTransactionCommit(s)) {
             (void)g_engine.rollbackTransaction();
@@ -5515,74 +5466,23 @@ static bool handleCopy(const string& sql, Session& s) {
             dbms::advisoryLockManager().releaseSavepoint(
                 advisoryOwner(s), copySavepoint);
         }
-        publishCount(imported);
-        cout << "COPY " << imported << " rows imported, 0 skipped" << endl;
+        if (count.rejectedRows && plan.verbosity != dbms::CopyVerbosity::Silent)
+            dbms::emitNotice(to_string(count.rejectedRows) +
+                (count.rejectedRows == 1 ? " row was skipped" : " rows were skipped") +
+                " due to data type incompatibility");
+        publishCount(count.rows);
+        cout << "COPY " << count.rows << " rows imported, " << count.rejectedRows << " skipped" << endl;
         return false;
     }
-    if (toPos != string::npos) {
-        const auto source = dbms::resolveCopyRelation(
-            g_engine, s, trim(rest.substr(0, toPos)), resolveTableName);
-        if (source.systemPgType)
-            throw dbms::DbError("0A000", "COPY TO file requires the complete pg_type schema");
-        const auto& tname = source.physicalName;
-        string fileRest = trim(rest.substr(toPos + 2));
-        size_t q1 = fileRest.find('\'');
-        size_t q2 = fileRest.find('\'', q1 + 1);
-        if (q1 == string::npos || q2 == string::npos) {
-            cout << "SQL syntax error: COPY TO requires 'filename'" << endl;
-            return true;
-        }
-        string filename = fileRest.substr(q1 + 1, q2 - q1 - 1);
-        if (!g_engine.tableExists(s.currentDB, tname)) {
-            cout << "Table " << tname << " not exist" << endl;
-            return true;
-        }
-        TableSchema tbl = g_engine.getTableSchema(s.currentDB, tname);
-        ofstream csvOut(filename);
-        if (!csvOut) {
-            cout << "Cannot write file: " << filename << endl;
-            return true;
-        }
-        for (size_t i = 0; i < tbl.len(); ++i) {
-            if (i > 0) csvOut << ",";
-            csvOut << tbl.cols[i].dataName;
-        }
-        csvOut << "\n";
-        size_t exported = 0;
-        const bool scanned = g_engine.forEachRow(s.currentDB, tname, [&](uint32_t, uint16_t, const char* data, size_t len) {
-            std::string row(data, len);
-            for (size_t i = 0; i < tbl.len(); ++i) {
-                if (i > 0) csvOut << ",";
-                string val = dbms::StorageEngine::extractColumnValueStatic(row, tbl, i);
-                if(tbl.cols[i].generatedKind!='v' &&
-                   dbms::stored_regtype_detail::columnType(tbl.cols[i].dataType) && !val.empty()) {
-                    const auto catalog=dbms::regtype_detail::metadata(g_engine,s.currentDB);
-                    val=dbms::stored_regtype_detail::output(val,tbl.cols[i].isArray,catalog,&s,tbl.cols[i].dataType);
-                }
-                bool needQuote = (val.find(',') != string::npos || val.find('"') != string::npos || val.find('\n') != string::npos);
-                if (needQuote) {
-                    csvOut << '"';
-                    for (char c : val) {
-                        if (c == '"') csvOut << "\"\"";
-                        else csvOut << c;
-                    }
-                    csvOut << '"';
-                } else {
-                    csvOut << val;
-                }
-            }
-            csvOut << "\n";
-            ++exported;
-        });
-        csvOut.close();
-        if (!scanned || !csvOut)
-            throw dbms::DbError("58030", "COPY TO failed while exporting rows");
-        publishCount(exported);
-        cout << "COPY " << exported << " rows exported to " << filename << endl;
-        return false;
-    }
-    cout << "SQL syntax error: COPY table_name FROM 'file' | TO 'file'" << endl;
-    return true;
+
+    ofstream output(filename, ios::binary);
+    if (!output) throw dbms::DbError("58030", "Cannot write file: " + filename);
+    const auto exported = dbms::exportCopyFile(output, g_engine, s, plan, tbl);
+    output.close();
+    if (!output) throw dbms::DbError("58030", "COPY TO failed while exporting rows");
+    publishCount(exported);
+    cout << "COPY " << exported << " rows exported to " << filename << endl;
+    return false;
 }
 
 enum class ValueBindingSite { Any, ConstantScalar, Window, Bitwise, PlannedMath };
@@ -8898,40 +8798,6 @@ static vector<string> splitConds(const string& s) {
         start = andPos + 5;
     }
     return result;
-}
-
-// ========================================================================
-// CSV parsing helpers
-// ========================================================================
-static vector<string> parseCSVLine(const string& line) {
-    vector<string> fields;
-    size_t i = 0;
-    while (i < line.size()) {
-        string field;
-        if (line[i] == '"') {
-            ++i; // skip opening quote
-            while (i < line.size()) {
-                if (line[i] == '"') {
-                    if (i + 1 < line.size() && line[i + 1] == '"') {
-                        field += '"';
-                        i += 2;
-                    } else {
-                        ++i; // skip closing quote
-                        break;
-                    }
-                } else {
-                    field += line[i++];
-                }
-            }
-        } else {
-            while (i < line.size() && line[i] != ',') {
-                field += line[i++];
-            }
-        }
-        fields.push_back(field);
-        if (i < line.size() && line[i] == ',') ++i;
-    }
-    return fields;
 }
 
 // Quote-aware comma split for INSERT VALUES
@@ -25772,7 +25638,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             return handleCallProcedure(sql, s);
 
         case dbms::SqlCommand::Copy:
-            return handleCopy(sql, s);
+            return handleCopy(effectiveRawSql, s);
 
         case dbms::SqlCommand::Prepare:
         case dbms::SqlCommand::PrepareTransaction:
