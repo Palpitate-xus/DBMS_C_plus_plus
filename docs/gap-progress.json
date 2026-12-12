@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Finish statement triggers only after reading direct INSERT and UPDATE results to EOF",
+      "gap_ids": ["CAT-18", "DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/trigger_insert_transition_protocol_e2e_test.py", "tests/trigger_update_transition_protocol_e2e_test.py"],
+      "verification": [
+        "Plain INSERT and direct UPDATE still run their BEFORE statement trigger and drain row AFTER events when the receiver stops. They run AFTER statement triggers only on source exhaustion, including zero- and one-row controls and ordinary statement execution.",
+        "PostgreSQL 18.6 comparison covers exactly two rows, suppressed rows, transition tables, savepoint rollback and both wire modes. The local fixture also checks restart with uncommitted successful INSERT and UPDATE.",
+        "The three-candidate O0 cases skip eight trigger sequence calls per failed request. Simple-protocol medians went from 331.164 to 125.856 ms for INSERT and from 281.122 to 108.910 ms for UPDATE. One-candidate timing ranges overlap on both wire modes.",
+        "Statement events for ON CONFLICT DO UPDATE and demand for joined mutations remain separate gaps."
+      ]
+    },
+    {
       "issue": "2026-12-12 Stop direct DELETE after two RETURNING INTO rows",
       "gap_ids": ["DML-05", "FUNC-06"],
       "status": "partial",
@@ -11,7 +24,7 @@
         "Ordinary direct DELETE processes candidates until two rows have been returned. A reference to the third candidate no longer masks P0003. A reference to a deleted row still causes 23503 after evaluation of its RETURNING projection.",
         "The PostgreSQL 18.6 comparison covers a third-row lock, skipped rows, row and statement triggers, errors in a requested projection, reinsertion of the removed primary key and savepoint rollback. Local restart recovers uncommitted deletes and their indexed values.",
         "With 128 rows and a sequence-backed predicate, each failed request evaluates two predicates instead of 128. O0 medians changed from 4498.319 to 159.585 ms on the simple protocol and from 4637.813 to 184.708 ms on the extended protocol. An ordinary DELETE returning 128 rows has overlapping ranges on the two builds.",
-        "Joined, inherited, partitioned, view and row-security DELETE paths and procedural MERGE remain open. Separate three-row INSERT and UPDATE probes still fire an AFTER STATEMENT trigger once locally when PostgreSQL 18.6 fires none."
+        "Joined, inherited, partitioned, view and row-security DELETE paths and procedural MERGE remain open. Separate probes identified premature AFTER STATEMENT events in INSERT and UPDATE, addressed in a later change."
       ]
     },
     {

@@ -4499,13 +4499,16 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     }
 
     if (selectCursor) selectCursor->close();
+    // Stopping on a returned row leaves the source end unread, even if it was
+    // the last input. Already queued row triggers must still be drained.
+    const bool reachedEnd = !limitedReturning || limitedResult.rows.size() < returningLimit;
     if (limitedReturning) {
         PreparedReturningExecution::publishCollected(std::move(limitedResult), "INSERT");
     } else if (!stmt.returning.empty()) {
         if (!returningExecution->publish(returningImages, "INSERT")) return true;
     }
     try {
-        g_engine.finishInsertStatementTriggers(batchSchema);
+        g_engine.finishInsertStatementTriggers(batchSchema, reachedEnd);
     } catch (...) {
         clearLastDmlResult();
         throw;

@@ -899,7 +899,7 @@ public:
     // Embedded, replacement, and conflict-update writers retain their own path.
     bool beginInsertStatementTriggers(const std::string& database, const TableSchema&, InsertBatchSchema&,
                                       SqlInheritedTriggerQueue* mergeQueue = nullptr);
-    void finishInsertStatementTriggers(InsertBatchSchema&);
+    void finishInsertStatementTriggers(InsertBatchSchema&, bool reachedEnd = true);
     struct InsertConflictTarget {
         uint64_t relationId = 0;
         std::vector<size_t> columns;

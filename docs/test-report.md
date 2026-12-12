@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="returning-trigger-end-20261212"></a>
+
+## 2026-12-12 · 插入和更新读完结果时才执行语句级 `AFTER`
+
+直接插入和单表更新各用一组会跳过首行的触发器。函数收到第二条结果后报 `P0003`，两种操作均执行一次语句级 `BEFORE`、三次行级 `BEFORE` 和两次行级 `AFTER`。旧版 `e46df9d9` 仍会为这两行执行语句级 `AFTER`。新版与 PostgreSQL 18.6 均等待读完结果，输入恰好只有两条时也一样。
+
+正常读完结果的场景覆盖单行插入或更新、零行插入、冲突跳过、严格模式零行更新和普通 SQL 取回三行。用 `OLD TABLE` 和 `NEW TABLE` 核对语句触发器实际读到的记录数。在保存点回滚 `P0003` 后，事务可以继续写入。强制重启时，未提交的插入和更新会恢复。
+
+本库与 PostgreSQL 18.6 均通过普通和扩展协议测试。本库受测程序的 SHA-256 为 `6dae00a24aeb5db2883642441ba81342dcb6f983a6cb8681f0a0d8d898e17b39`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#returning-trigger-end-cost-20261212)
+
 <a id="delete-returning-demand-20261212"></a>
 
 ## 2026-12-12 · 单表删除收到第二条结果后停止

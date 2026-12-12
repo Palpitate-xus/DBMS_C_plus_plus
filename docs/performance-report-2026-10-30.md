@@ -4,6 +4,57 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="returning-trigger-end-cost-20261212"></a>
+
+## 2026-12-12 · 插入和更新提前结束时省去语句级触发器调用
+
+对照 `e46df9d9` 和本次版本，均用 GCC 13.3、C++17 和 `-O0`。函数分别插入或更新一行和三行。每个语句级 `AFTER` 触发器向序列取八次值，便于确认是否运行。下面的 SQL 可在空库创建两组用例。
+
+```sql
+CREATE TABLE trigger_insert_bench(id int PRIMARY KEY, qty int);
+CREATE TABLE trigger_update_bench(id int PRIMARY KEY, qty int);
+INSERT INTO trigger_update_bench VALUES (1,10),(2,20),(3,30);
+CREATE SEQUENCE trigger_work;
+CREATE FUNCTION trigger_bench_after() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN 1..8 LOOP
+    PERFORM nextval('trigger_work');
+  END LOOP;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER work_after AFTER INSERT ON trigger_insert_bench
+  FOR EACH STATEMENT EXECUTE FUNCTION trigger_bench_after();
+CREATE TRIGGER work_after AFTER UPDATE ON trigger_update_bench
+  FOR EACH STATEMENT EXECUTE FUNCTION trigger_bench_after();
+CREATE FUNCTION demand_insert(wanted int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE n int;
+BEGIN
+  INSERT INTO trigger_insert_bench SELECT i,i*10 FROM generate_series(1,wanted) AS g(i)
+    RETURNING id INTO n;
+  RETURN n;
+END $$;
+CREATE FUNCTION demand_update(wanted int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE n int;
+BEGIN
+  UPDATE trigger_update_bench SET qty=qty+1 WHERE id<=wanted RETURNING id INTO n;
+  RETURN n;
+END $$;
+SELECT nextval('trigger_work');
+```
+
+每次在事务中执行 `SELECT demand_insert(3)` 或 `SELECT demand_update(3)`，核对 `P0003` 后回滚。将参数改为 `1` 测量正常返回。每组预热三次，再交替测两版各 15 次，请求耗时包含接收就绪消息，开启和回滚事务在计时外。普通协议固定在逻辑 CPU 43，扩展协议固定在 CPU 41。PostgreSQL 18.6 普通协议在 CPU 42 上单独测量。每组核对序列增量、插入表为空和更新表保留原值。
+
+| 场景 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 插入一行 | 171.195（107.012–305.041） | 172.680（110.285–298.905） | 189.827（141.095–324.648） | 224.405（126.787–449.580） |
+| 插入三行时的多行错误 | 331.164（278.848–488.420） | 125.856（94.304–176.605） | 338.555（301.329–445.988） | 138.351（121.800–340.506） |
+| 更新一行 | 228.993（164.428–323.754） | 202.496（170.051–454.005） | 220.619（199.065–284.914） | 247.495（191.346–340.753） |
+| 更新三行时的多行错误 | 281.122（240.026–371.030） | 108.910（76.881–158.420） | 289.609（245.283–505.338） | 119.482（97.564–271.664） |
+
+表中为中位数及实测范围。单行两版均执行八次序列取值，耗时范围重叠。遇到多行错误时，旧版仍取值八次，新版和 PostgreSQL 18.6 均取值零次。PostgreSQL 18.6 的普通协议中位数在插入一行和多行错误时分别为 0.277 和 0.215 毫秒，更新分别为 0.187 和 0.198 毫秒。
+
+[正确性和恢复测试](test-report.md#returning-trigger-end-20261212)
+
 <a id="delete-returning-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 函数收到第二条删除结果后提前结束

@@ -8351,7 +8351,7 @@ bool StorageEngine::beginInsertStatementTriggers(const std::string& database,
     return fired;
 }
 
-void StorageEngine::finishInsertStatementTriggers(InsertBatchSchema& batch) {
+void StorageEngine::finishInsertStatementTriggers(InsertBatchSchema& batch, bool reachedEnd) {
     auto scope = std::move(batch.triggerStatement_);
     if (!scope) return;
     for (auto& invocation : scope->queue.afterRows) {
@@ -8361,7 +8361,8 @@ void StorageEngine::finishInsertStatementTriggers(InsertBatchSchema& batch) {
         if (triggerExecutor_(invocation.action))
             throw DbError("58030", "INSERT row trigger failed");
     }
-    for (const auto& trigger : scope->afterStatements) scope->fire(*this, trigger);
+    if (reachedEnd)
+        for (const auto& trigger : scope->afterStatements) scope->fire(*this, trigger);
 }
 
 
@@ -43295,6 +43296,7 @@ DBStatus StorageEngine::updateInternal(
         if (!column.generatedExpr.empty() && column.generatedKind != 'v') storedGeneratedColumns.push_back(i);
     }
     size_t writtenRows = 0;
+    bool stoppedByReceiver = false;
     for (int64_t rid : matchIds) {
         if (incremental) {
             if (updateMatcher && !exactRids) {
@@ -45739,7 +45741,10 @@ DBStatus StorageEngine::updateInternal(
                     {std::move(oldValues), std::move(newValues)});
             }
             if (owningRows) owningRows->push_back(std::move(owning));
-            if (!receiveMore) break;
+            if (!receiveMore) {
+                stoppedByReceiver = true;
+                break;
+            }
         }
     }
 
@@ -45761,7 +45766,7 @@ DBStatus StorageEngine::updateInternal(
         setExecFunctionCtx(std::move(invocation.context));
         if (triggerExecutor_(invocation.action)) return DBStatus::IO_ERROR;
     }
-    if (!runUpdateStatements(afterUpdateStatements)) return DBStatus::IO_ERROR;
+    if (!stoppedByReceiver && !runUpdateStatements(afterUpdateStatements)) return DBStatus::IO_ERROR;
 
     // Fire AFTER UPDATE triggers
     if (triggerExecutor_ && !updateQueue) {

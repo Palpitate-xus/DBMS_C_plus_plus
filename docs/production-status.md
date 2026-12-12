@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 插入和更新读完结果后执行语句级 `AFTER`
+
+函数收到第二条写入结果时，已处理的行仍执行行级触发器。语句级 `AFTER` 触发器只在读完结果后执行。已用零行、一行、恰好两行、带跳过行和普通 SQL 取完结果的场景对照 PostgreSQL 18.6。[测试](test-report.md#returning-trigger-end-20261212) · [耗时](performance-report-2026-10-30.md#returning-trigger-end-cost-20261212)
+
 ## 2026-12-12 · 函数收到第二条删除结果后停止
 
 符合条件的单表删除逐条筛选、加行锁、更新索引并计算返回值。只引用第三条候选的外键不会抢在多行错误前报错。已处理的记录仍接受外键检查，失败后恢复原数据。[测试](test-report.md#delete-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#delete-returning-demand-cost-20261212)

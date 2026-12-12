@@ -1,10 +1,14 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 直接插入和更新在读完结果后执行语句级 `AFTER`
+
+修复普通表直接插入和单表更新的提前结束行为。函数收到第二条结果时只处理已排队的行级触发器。读完结果时，语句级触发器可访问完整的改动记录。`CAT-18`、`DML-05` 和 `FUNC-06` 保持部分实现。冲突转更新的语句级事件和带来源连接的写入仍有缺口。[测试](test-report.md#returning-trigger-end-20261212) · [耗时](performance-report-2026-10-30.md#returning-trigger-end-cost-20261212)
+
 ## 2026-12-12 · 单表删除按需生成 `RETURNING INTO` 结果
 
 未启用行级安全策略的普通非分区表已将直接删除接入两行读取。测试覆盖已处理与未处理行上的外键、并发行锁、删除后用同一主键写入，以及行级和语句级触发器。`DML-05` 和 `FUNC-06` 保持部分实现。带 `USING` 的删除、跨分区或继承表的删除、视图、行级安全策略以及 `MERGE` 仍需接入这一规则。[测试](test-report.md#delete-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#delete-returning-demand-cost-20261212)
 
-同轮还用三个输入分别复测了直接插入和更新。两种操作均报 `P0003`，本库分别执行一次语句级 `AFTER` 触发器，PostgreSQL 18.6 两种操作均未执行。插入和更新的触发器结束时机仍有差距。
+同轮还用三个输入分别复测了直接插入和更新。两种操作均报 `P0003`，本库当时分别执行一次语句级 `AFTER` 触发器，PostgreSQL 18.6 两种操作均未执行。该行为已在随后修复。[插入和更新回归](test-report.md#returning-trigger-end-20261212)
 
 ## 2026-12-12 · 单表更新按需生成 `RETURNING INTO` 结果
 

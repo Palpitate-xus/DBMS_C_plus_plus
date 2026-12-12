@@ -245,6 +245,24 @@ def verify_insert_returning_demand(wire):
       "FOR EACH ROW EXECUTE FUNCTION returning_before_row()", "CREATE TRIGGER")
     q("CREATE TRIGGER demand_after AFTER INSERT ON returning_demand "
       "FOR EACH ROW EXECUTE FUNCTION returning_after_row()", "CREATE TRIGGER")
+    q("CREATE SEQUENCE returning_stmt_before", "CREATE SEQUENCE")
+    q("CREATE SEQUENCE returning_stmt_after", "CREATE SEQUENCE")
+    q("""CREATE FUNCTION returning_before_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM nextval('returning_stmt_before'); RETURN NULL; END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION returning_after_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE n bigint;
+        BEGIN
+          SELECT count(*) INTO n FROM inserted_rows;
+          PERFORM setval('returning_stmt_after',100+n);
+          RETURN NULL;
+        END $$""", "CREATE FUNCTION")
+    q("CREATE TRIGGER demand_stmt_before BEFORE INSERT ON returning_demand "
+      "FOR EACH STATEMENT EXECUTE FUNCTION returning_before_statement()", "CREATE TRIGGER")
+    q("CREATE TRIGGER demand_stmt_after AFTER INSERT ON returning_demand "
+      "REFERENCING NEW TABLE AS inserted_rows FOR EACH STATEMENT "
+      "EXECUTE FUNCTION returning_after_statement()", "CREATE TRIGGER")
+    wire.query("SELECT nextval('returning_stmt_after')", rows=[("1",)])
+    statement_calls = "SELECT currval('returning_stmt_before'),currval('returning_stmt_after')"
     q("""CREATE FUNCTION demand_trigger() RETURNS int LANGUAGE plpgsql AS $$
         DECLARE n int;
         BEGIN
@@ -253,6 +271,31 @@ def verify_insert_returning_demand(wire):
         END $$""", "CREATE FUNCTION")
     wire.query("SELECT demand_trigger()", tag=None, state="P0003")
     wire.query("SELECT currval('returning_before'),currval('returning_after')", rows=[("3", "2")])
+    wire.query(statement_calls, rows=[("1", "1")])
+
+    q("""CREATE FUNCTION demand_insert_select(wanted int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          INSERT INTO returning_demand SELECT i+19,i*10 FROM generate_series(1,wanted) AS g(i)
+            RETURNING id INTO n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_two_inserts", "SAVEPOINT", b"T")
+    # A receiver stopping on the final returned row still has not read EOF.
+    wire.query("SELECT demand_insert_select(2)", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_two_inserts", "ROLLBACK", b"T")
+    wire.query(statement_calls, rows=[("2", "1")], ready=b"T")
+    wire.query("SELECT demand_insert_select(0)", rows=[(None,)], ready=b"T")
+    wire.query(statement_calls, rows=[("3", "100")], ready=b"T")
+    wire.query("SELECT demand_insert_select(1)", rows=[("20",)], ready=b"T")
+    wire.query(statement_calls, rows=[("4", "101")], ready=b"T")
+    wire.query("INSERT INTO returning_demand VALUES (21,30),(22,40),(23,50) RETURNING id",
+               tag="INSERT 0 3", rows=[("21",), ("22",), ("23",)], ready=b"T")
+    wire.query(statement_calls, rows=[("5", "103")], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+    wire.query("SELECT demand_skipped()", rows=[("t",)])
+    wire.query(statement_calls, rows=[("6", "100")])
     wire.query("SELECT id,qty FROM returning_demand ORDER BY id", rows=[("1", "10")])
 
 
@@ -325,13 +368,49 @@ def verify_update_returning_demand(wire, peer):
       "FOR EACH ROW EXECUTE FUNCTION update_demand_before()", "CREATE TRIGGER")
     q("CREATE TRIGGER demand_after AFTER UPDATE ON update_demand "
       "FOR EACH ROW EXECUTE FUNCTION update_demand_after()", "CREATE TRIGGER")
+    q("CREATE SEQUENCE update_stmt_before", "CREATE SEQUENCE")
+    q("CREATE SEQUENCE update_stmt_after", "CREATE SEQUENCE")
+    q("""CREATE FUNCTION update_before_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM nextval('update_stmt_before'); RETURN NULL; END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION update_after_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE old_count bigint; new_count bigint;
+        BEGIN
+          SELECT count(*) INTO old_count FROM before_rows;
+          SELECT count(*) INTO new_count FROM after_rows;
+          PERFORM setval('update_stmt_after',100+10*old_count+new_count);
+          RETURN NULL;
+        END $$""", "CREATE FUNCTION")
+    q("CREATE TRIGGER demand_stmt_before BEFORE UPDATE ON update_demand "
+      "FOR EACH STATEMENT EXECUTE FUNCTION update_before_statement()", "CREATE TRIGGER")
+    q("CREATE TRIGGER demand_stmt_after AFTER UPDATE ON update_demand "
+      "REFERENCING OLD TABLE AS before_rows NEW TABLE AS after_rows FOR EACH STATEMENT "
+      "EXECUTE FUNCTION update_after_statement()", "CREATE TRIGGER")
+    wire.query("SELECT nextval('update_stmt_after')", rows=[("1",)])
+    statement_calls = "SELECT currval('update_stmt_before'),currval('update_stmt_after')"
     wire.query("SELECT demand_update()", tag=None, state="P0003")
     wire.query("SELECT currval('update_before'),currval('update_after')", rows=[("3", "2")])
+    wire.query(statement_calls, rows=[("1", "1")])
     wire.query(query, rows=unchanged, tag="SELECT 4")
+
+    q("""CREATE FUNCTION demand_update_two() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          UPDATE update_demand SET qty=qty+1 WHERE id>=2 AND id<=3 RETURNING id INTO n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
     q("BEGIN", "BEGIN", b"T")
-    wire.query("UPDATE update_demand SET qty=qty+1 RETURNING id", tag="UPDATE 3",
-               rows=[("2",), ("3",), ("4",)], ready=b"T")
+    q("SAVEPOINT before_two_updates", "SAVEPOINT", b"T")
+    wire.query("SELECT demand_update_two()", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_two_updates", "ROLLBACK", b"T")
+    wire.query(statement_calls, rows=[("2", "1")], ready=b"T")
+    wire.query("SELECT demand_update_once(2)", rows=[("41",)], ready=b"T")
+    wire.query(statement_calls, rows=[("3", "111")], ready=b"T")
+    wire.query("UPDATE update_demand SET qty=qty+1 RETURNING 1", tag="UPDATE 3",
+               rows=[("1",), ("1",), ("1",)], ready=b"T")
+    wire.query(statement_calls, rows=[("4", "133")], ready=b"T")
     q("ROLLBACK", "ROLLBACK")
+    wire.query("SELECT demand_update_once(99)", tag=None, state="P0002")
+    wire.query(statement_calls, rows=[("5", "100")])
 
     q("CREATE TABLE update_demand_keys(id int PRIMARY KEY)", "CREATE TABLE")
     q("CREATE TABLE update_demand_references(id int PRIMARY KEY, parent int REFERENCES update_demand_keys(id))",
@@ -490,6 +569,8 @@ def main():
             update_query, original_updates = verify_update_returning_demand(wire, peer)
             delete_query, original_deletes = verify_delete_returning_demand(wire, peer)
         query, rows, merged, merged_rows = verify(wire)
+        wire.query("SELECT demand_insert_select(1)", rows=[("20",)], ready=b"T")
+        wire.query("SELECT demand_update_once(2)", rows=[("41",)], ready=b"T")
         wire.query("SELECT demand_delete_single(2)", rows=[("2",)], ready=b"T")
         wire.query("SELECT id FROM delete_demand WHERE qty=20", tag="SELECT 0", rows=[], ready=b"T")
         if server:
