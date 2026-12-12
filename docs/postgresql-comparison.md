@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 存储校验如何减少计算开销
+
+PostgreSQL 18.6 的预写日志 CRC32C 可以使用处理器指令计算，数据页则使用独立的页校验算法。SQLite 的预写日志按 32 位整数累加并把校验值储存在帧头。DuckDB 储存 64 位块校验，并在读取时重算。三者的磁盘格式各有自己的校验规则。[PostgreSQL 日志校验](https://github.com/postgres/postgres/blob/REL_18_6/src/port/pg_crc32c_sse42_choose.c) · [PostgreSQL 页校验](https://github.com/postgres/postgres/blob/REL_18_6/src/include/storage/checksum_impl.h) · [SQLite 帧校验](https://www.sqlite.org/fileformat2.html#checksum_algorithm) · [DuckDB 块校验](https://duckdb.org/docs/2.0/internals/storage)
+
+本库的 B 树索引页已有 CRC32C 保护。这次改用已有的硬件或软件查表计算，延用同样的校验范围、页号和磁盘字节。其他数据库的查询耗时用于端到端对照。[测试](test-report.md#btree-page-checksum-20261212) · [耗时](performance-report-2026-10-30.md#btree-page-checksum-cost-20261212)
+
 ## 2026-12-12 · 合并逐条查询另一张表的方式
 
 在 PostgreSQL 18.6 的 `EXPLAIN ANALYZE` 对照中，合并返回 64 行，查找表只有 64 行时执行了 64 次顺序扫描。把查找表增至 4,096 行并重新分析后，查询执行了 64 次主键索引扫描。SQLite 3.51.1 的同类 `SELECT` 对照按整数主键查询。DuckDB 2.0.1 将这条 `SELECT` 改写成哈希连接，一次读取两张表。[PostgreSQL 计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 计划](https://www.sqlite.org/eqp.html#subqueries) · [DuckDB 子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql.html)

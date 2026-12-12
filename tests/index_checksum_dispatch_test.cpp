@@ -1,3 +1,4 @@
+#include "access/BPTreeFormat.h"
 #include "access/IndexChecksum.h"
 
 #include <algorithm>
@@ -56,6 +57,47 @@ void compare(uint32_t state, const char* data, size_t length) {
     need(crc32cUpdate(crc32cUpdate(state, data, split), tail, length-split) == wanted,
          "arbitrary split preserves unfinalized state");
     need(crc32cFinish(wanted) == (wanted ^ 0xFFFFFFFFu), "one final XOR only");
+}
+
+void checkBtreePages(const char* seed) {
+    using namespace dbms::bptree_format;
+    std::array<char, kPageSize + 1> storage{};
+    char* page = storage.data() + 1;
+    std::copy_n(seed, kPageSize, page);
+    std::array<char, kPageSize + sizeof(uint32_t)> expectedBytes{};
+    std::copy_n(page, kChecksumOffset, expectedBytes.begin());
+
+    const auto normalized = [](uint32_t state) {
+        const auto checksum = state ^ 0xFFFFFFFFu;
+        return checksum ? checksum : 0xFFFFFFFFu;
+    };
+    const auto legacy = normalized(scalar(0xFFFFFFFFu, expectedBytes.data(), kPageSize));
+    for (const auto pageId : {0u, 1u, 0x01020304u, 0xFEDCBA98u, 0xFFFFFFFFu}) {
+        std::memcpy(page + kChecksumOffset, &legacy, sizeof(legacy));
+        need(verifyPageChecksum(page, pageId, false), "legacy content checksum ignores page ID");
+        for (size_t i = 0; i < sizeof(pageId); ++i)
+            expectedBytes[kPageSize + i] = static_cast<char>((pageId >> (8 * i)) & 0xFFu);
+        const auto bound = normalized(scalar(0xFFFFFFFFu, expectedBytes.data(), expectedBytes.size()));
+        need(pageChecksum(page, true, pageId) == bound, "bound CRC matches old byte stream");
+        writePageChecksum(page, pageId);
+        uint32_t stored = 0;
+        std::memcpy(&stored, page + kChecksumOffset, sizeof(stored));
+        need(stored == bound && std::equal(page, page + kChecksumOffset, seed),
+             "write updates only the stored checksum");
+        need(verifyPageChecksum(page, pageId, true), "bound checksum verifies on original page");
+        need(!verifyPageChecksum(page, pageId ^ 1u, true), "wrong page ID is rejected");
+        page[kChecksumOffset - 1] ^= 1;
+        need(!verifyPageChecksum(page, pageId, true), "damaged page is rejected");
+        page[kChecksumOffset - 1] ^= 1;
+    }
+
+    // These bytes followed by 4092 zero bytes have a raw CRC32C of zero.
+    std::fill_n(page, kPageSize, 0);
+    const unsigned char zeroCrcPrefix[] = {0x0A, 0x7D, 0xD6, 0x13};
+    std::memcpy(page, zeroCrcPrefix, sizeof(zeroCrcPrefix));
+    need(scalar(0xFFFFFFFFu, page, kPageSize) == 0xFFFFFFFFu, "zero CRC test vector");
+    need(pageChecksum(page, false, 0) == 0xFFFFFFFFu, "zero CRC uses the existing nonzero marker");
+    need(!verifyPageChecksum(page, 0, false), "zero stored checksum is rejected");
 }
 } // namespace
 
@@ -132,6 +174,7 @@ int main() try {
         }
         need(state == scalar(0x89231745u, data.data(), 65537), "full streamed raw-state identity");
     }
+    checkBtreePages(data.data());
 #if defined(__unix__)
     const long pageSize = sysconf(_SC_PAGESIZE);
     need(pageSize >= 4096, "actual OS page size");

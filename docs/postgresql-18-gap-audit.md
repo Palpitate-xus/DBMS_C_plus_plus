@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · B 树索引使用快速 CRC32C
+
+索引页按已有格式和范围计算校验，使用计算能力适合当前机器的实现。逐字节对照覆盖仅校验页内容的格式和计入页号的格式。`WAL-06` 保持部分实现。其他元数据的校验覆盖、在线校验和切换工具还待完成。[测试](test-report.md#btree-page-checksum-20261212) · [耗时](performance-report-2026-10-30.md#btree-page-checksum-cost-20261212)
+
 ## 2026-12-12 · 事务写入后仍可按整数主键读取关联子查询
 
 已绑定的等值子查询可先用整数主键索引定位，再按当前读视图检查记录。索引无法确认时，回到同一读视图扫描。覆盖 `MERGE ... RETURNING`、此前事务写入、较早的读视图、空值、长文本和恢复。`DML-04`、`DML-05` 和 `OPT-06` 保持部分实现。任意关联条件改写为连接和按键缓存结果还待完成。[测试](test-report.md#merge-returning-index-20261212) · [耗时](performance-report-2026-10-30.md#merge-returning-index-cost-20261212)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "IndexChecksum.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -64,24 +66,19 @@ constexpr size_t kMaxNodeOrder =
 
 inline uint32_t pageChecksum(const char* page, bool bindPageId,
                              uint32_t pageId) {
-    uint32_t crc = 0xFFFFFFFFu;
-    const auto update = [&crc](uint8_t byte) {
-        crc ^= byte;
-        for (unsigned bit = 0; bit < 8; ++bit) {
-            crc = (crc >> 1) ^ ((crc & 1u) ? 0x82F63B78u : 0u);
-        }
+    // Treat the stored checksum as zero. Bound formats then append the page
+    // number in little-endian order, regardless of the host byte order.
+    const unsigned char suffix[] = {
+        0, 0, 0, 0,
+        static_cast<unsigned char>(pageId),
+        static_cast<unsigned char>(pageId >> 8),
+        static_cast<unsigned char>(pageId >> 16),
+        static_cast<unsigned char>(pageId >> 24),
     };
-    for (size_t i = 0; i < kPageSize; ++i) {
-        update(i >= kChecksumOffset ? 0 : static_cast<uint8_t>(page[i]));
-    }
-    if (bindPageId) {
-        // Use a fixed byte order for the block identity, independently of the
-        // native-endian fields used by this database's on-disk B+ tree format.
-        for (unsigned shift = 0; shift < 32; shift += 8) {
-            update(static_cast<uint8_t>((pageId >> shift) & 0xFFu));
-        }
-    }
-    crc ^= 0xFFFFFFFFu;
+    const size_t suffixSize = bindPageId ? sizeof(suffix) : sizeof(uint32_t);
+    const auto pageState = index_checksum::crc32cUpdate(0xFFFFFFFFu, page, kChecksumOffset);
+    const auto crc = index_checksum::crc32cFinish(index_checksum::crc32cUpdate(
+        pageState, reinterpret_cast<const char*>(suffix), suffixSize));
     return crc == 0 ? 0xFFFFFFFFu : crc;
 }
 
@@ -94,8 +91,6 @@ inline bool verifyPageChecksum(const char* page, uint32_t pageId,
 }
 
 inline void writePageChecksum(char* page, uint32_t pageId) {
-    const uint32_t zero = 0;
-    std::memcpy(page + kChecksumOffset, &zero, sizeof(zero));
     const uint32_t checksum = pageChecksum(page, true, pageId);
     std::memcpy(page + kChecksumOffset, &checksum, sizeof(checksum));
 }
