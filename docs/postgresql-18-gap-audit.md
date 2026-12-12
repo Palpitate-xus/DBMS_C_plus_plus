@@ -1,10 +1,14 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 自动提交结束时恢复函数里的临时搜索路径
+
+简单协议单条命令和批次、扩展协议 `Sync`、显式事务提交及保存点回滚均已对照。已有的搜索路径机制也用于普通 `SET` 和 `RESET` 的提交与失败清理。`SQL-05` 保持部分实现，仍需补齐更广泛的对象解析和命名空间规则。[测试](test-report.md#routine-search-path-scope-20261212) · [性能](performance-report-2026-10-30.md#routine-search-path-scope-cost-20261212)
+
 ## 2026-12-12 · 在同一条命令中复用函数查询的准备结果
 
 普通函数查询在目录锁保护下可复用解析和绑定结果，执行使用当前参数及行数据。已核对递归调用、搜索路径变化、替换表、保存点回滚和崩溃恢复。`FUNC-06` 保持部分实现，跨命令计划复用、通用计划选择和完整依赖管理仍需实现。[测试](test-report.md#plpgsql-repeated-read-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-repeated-read-cost-20261212)
 
-`SQL-05` 还存在搜索路径作用域差异。自动提交命令里的函数运行 `SET LOCAL search_path` 后，PostgreSQL 在命令结束时恢复设置，本库仍保留该值。[对照测试](test-report.md#plpgsql-repeated-read-20261212)
+该版本发现自动提交命令里的函数运行 `SET LOCAL search_path` 后会遗留设置，已在后续版本修正。[修复对照](test-report.md#routine-search-path-scope-20261212)
 
 ## 2026-12-11 · 减少重复执行触发函数时的读取和解析
 

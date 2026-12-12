@@ -2,6 +2,25 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="routine-search-path-scope-20261212"></a>
+
+## 2026-12-12 · 函数临时切换搜索路径后的提交与回滚
+
+在三个模式下建立同名价格表，分别写入 10、20 和 30。函数用 `SET LOCAL search_path` 查到第二张表。简单协议单条命令和扩展协议在 `Sync` 后都恢复原路径。两个查询在同一批次内时，后一个查询仍使用临时路径。显式事务里，保存点回滚后恢复原路径，再次执行后提交也会恢复。单独在事务块外发送 `SET LOCAL search_path` 时检查 `25P01` 警告、`SET` 命令结果和原路径。
+
+普通 `SET` 加 `SET LOCAL` 的顺序在函数内和事务结束后分别检查。函数在改路径、写记录后出错时，检查原路径恢复且写入撤销。失败分支分别覆盖普通 `SET` 和 `RESET`，另有同一批次后续查询报错导致整批回滚。提交一条审计记录后，在另一条记录未提交时强制终止本库。重新连接后检查只留下已提交的记录，默认路径及临时切换仍可使用。PostgreSQL 18.6 用显式回滚对照这一步。
+
+普通协议和扩展协议的专项在本库和 PostgreSQL 18.6 都通过。上一版 `fcaf0018` 在普通协议留下临时路径，扩展协议在事务块外的 `SET LOCAL` 缺少警告。另通过 12 组相关协议回归，以及搜索路径状态、语法、函数创建时选模式和 PL/pgSQL 查询宿主四项原生测试。
+
+额外运行的两个原生用例链接的是与 `fcaf0018` 相同的非前端代码。`stored_function_atomicity_test` 中的 `SELECT 'bad' INTO` 实际返回 `XX000`，原用例要求 `22P02`。`function_procedure_test` 的不存在返回类型检查因未捕获 `42704` 而退出。协议版函数原子性测试通过。
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/search_path_routine_scope_protocol_e2e_test.py
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/search_path_routine_scope_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/search_path_routine_scope_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#routine-search-path-scope-cost-20261212)
+
 <a id="plpgsql-repeated-read-20261212"></a>
 
 ## 2026-12-12 · 函数重复查询时使用当前数据和参数
@@ -10,7 +29,7 @@
 
 同一函数内变更 `search_path` 时，变更前后的查询各读到正确的同名表。另一个函数在读取过程中换表，并移动了金额列的位置。在保存点回滚后重新执行，换表结果一致。未提交换表时强制终止本库，重新连接后读到已提交的旧表，重新换表后可读到新值。PostgreSQL 18.6 用事务回滚对照重启步骤。两库分别通过普通查询协议和扩展查询协议，核对行值、列类型、命令结果及事务状态。
 
-另一个探针发现 `SET LOCAL search_path` 的已有差距。初始值为 `public` 时，在自动提交的函数里执行 `SET LOCAL search_path TO other,public`，PostgreSQL 在命令结束后恢复 `public`。本库的对照版和本次构建仍显示 `other, public`。在显式事务里执行同一函数后回滚，两库都恢复为 `public`。
+该版本发现 `SET LOCAL search_path` 会在自动提交的函数执行后遗留设置。后续版本已完成修复和对照测试。[修复验证](#routine-search-path-scope-20261212)
 
 C++ 查询宿主测试通过共享对象的所有权核对查询结构的生命周期。首次执行后释放，第二次执行保存结构，后续调用复用并传入新的整数与 SQL 空值。命令结束后该结构释放。本库还通过了 17 组相关协议回归和 7 项 C++ 测试。
 

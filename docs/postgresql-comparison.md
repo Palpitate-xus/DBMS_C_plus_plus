@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 临时搜索路径的作用范围
+
+PostgreSQL 将 `SET LOCAL` 绑定到事务。它在简单协议批次结束或扩展协议收到 `Sync` 时关闭隐式事务。SQLite 可以在连接上附加数据库，用数据库名前缀指定同名表。DuckDB 的 `search_path` 可以按顺序列出模式，也可写明模式所在的数据库。[PostgreSQL SET](https://www.postgresql.org/docs/18/sql-set.html) · [PostgreSQL 协议](https://www.postgresql.org/docs/18/protocol-flow.html) · [SQLite ATTACH](https://www.sqlite.org/lang_attach.html) · [DuckDB 搜索路径](https://duckdb.org/docs/current/configuration/overview#search-path)
+
+本库沿用显式事务已有的搜索路径状态，在自动提交命令完成时也提交或撤销该状态。直到 `SET` 或 `RESET` 改动路径时，才为自动提交记录原来的值。[对照测试](test-report.md#routine-search-path-scope-20261212) · [耗时](performance-report-2026-10-30.md#routine-search-path-scope-cost-20261212)
+
 ## 2026-12-12 · 存储函数中的查询准备复用
 
 PostgreSQL 会为 PL/pgSQL 中实际执行到的静态语句准备查询，并可在反复调用时选择通用计划或重新规划。SQLite 的 `sqlite3_prepare_v2` 和 `sqlite3_prepare_v3` 可以保留编译好的语句，以新参数反复执行，在表结构变化时重新编译。DuckDB 的预备语句可减少反复提交短查询时的解析和规划开销。[PostgreSQL 的 PL/pgSQL 语句缓存](https://www.postgresql.org/docs/18/plpgsql-implementation.html#PLPGSQL-PLAN-CACHING) · [SQLite 语句准备](https://www.sqlite.org/c3ref/prepare.html) · [DuckDB 性能指南](https://www.duckdb.org/docs/1.4/guides/performance/how_to_tune_workloads#prepared-statements)

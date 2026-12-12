@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="routine-search-path-scope"></a>
+
+## 2026-12-12 · 事务结束后恢复临时搜索路径
+
+PL/pgSQL 函数里的 `SET LOCAL search_path` 在当前事务中生效。事务提交时恢复连接级设置，回滚时恢复事务开始前的设置。自动提交的单条命令、简单协议的隐式批次和扩展协议的 `Sync` 都按本身的事务边界处理。函数里的普通 `SET search_path` 或 `RESET search_path` 随提交生效，失败时撤销。单独发送 `SET LOCAL search_path` 且当前没有事务块时，返回 `25P01` 警告并保留原路径。[验证范围](test-report.md#routine-search-path-scope-20261212)
+
 <a id="plpgsql-repeated-read"></a>
 
 ## 2026-12-12 · 同一条命令中的函数可复用查询准备结果

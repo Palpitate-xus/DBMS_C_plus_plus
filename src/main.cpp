@@ -3678,6 +3678,18 @@ static bool restoreSessionTimeZone(Session& s) {
     return false;
 }
 
+static void assignSearchPath(Session& session, const string& value, bool local) {
+    const bool inTransaction = g_engine.inTransaction();
+    if (local && (!inTransaction ||
+        (executeDepth == 1 && !dbms::ScopedWorkMemUtilityContext::insideBlock()))) {
+        dbms::emitDiagnostic({"WARNING", "25P01", "SET LOCAL can only be used in transaction blocks"});
+        return;
+    }
+    if (inTransaction)
+        session.searchPathTransaction.begin(session.searchPath);
+    session.searchPathTransaction.assign(session.searchPath, value, local);
+}
+
 static bool handleResetCommand(const string& sql, Session& s) {
     // RESET ROLE
     if (sql == "reset role") {
@@ -3726,7 +3738,7 @@ static bool handleResetCommand(const string& sql, Session& s) {
         s.currentRole.clear();
         s.applicationName = s.defaultApplicationName;
         s.clientEncoding = s.defaultClientEncoding;
-        s.searchPathTransaction.assign(s.searchPath,s.defaultSearchPath,false);
+        assignSearchPath(s, s.defaultSearchPath, false);
         s.lcMonetary = s.defaultLcMonetary;
         if (g_engine.inTransaction()) {
             s.workMem.begin();
@@ -3756,7 +3768,7 @@ static bool handleResetCommand(const string& sql, Session& s) {
         return false;
     }
     if (rest == "search_path") {
-        s.searchPathTransaction.assign(s.searchPath,s.defaultSearchPath,false);
+        assignSearchPath(s, s.defaultSearchPath, false);
         cout << "RESET " << rest << endl;
         return false;
     }
@@ -4145,16 +4157,7 @@ static bool handleSetCommand(const string& sql, Session& s, const string& rawSql
                         "(SQLSTATE 22023)" << endl;
                 return true;
             }
-            if(isLocal && !g_engine.inTransaction()) {
-                {
-                    std::ostringstream diagnostic;
-                    diagnostic << "SET LOCAL can only be used in transaction blocks (SQLSTATE 25P01)";
-                    dbms::emitWarning(diagnostic.str());
-                }
-            } else {
-                if(g_engine.inTransaction()){ s.searchPathTransaction.begin(s.searchPath); s.workMem.begin(); }
-                s.searchPathTransaction.assign(s.searchPath,canonical,isLocal);
-            }
+            assignSearchPath(s, canonical, isLocal);
             cout << "SET" << endl;
             return false;
         }
@@ -4211,15 +4214,9 @@ static std::optional<bool> handleSearchPathSetCommand(const string& rawSql, Sess
     std::string canonical;
     if (!dbms::parseSessionSearchPath(value, entries, canonical))
         throw dbms::DbError("22023", "invalid value for parameter \"search_path\"");
-    const bool local = setting->scope == dbms::SetStmt::Scope::Local;
-    if (local && !g_engine.inTransaction()) {
-        cout << "WARNING: SET LOCAL can only be used in transaction blocks (SQLSTATE 25P01)" << endl;
-    } else {
-        if (g_engine.inTransaction()) { s.searchPathTransaction.begin(s.searchPath); s.workMem.begin(); }
-        // Values already carry GUC_LIST_QUOTE; reformatting would lose
-        // keyword/numeric/string argument distinctions.
-        s.searchPathTransaction.assign(s.searchPath, value, local);
-    }
+    // Values already carry GUC_LIST_QUOTE; reformatting would lose
+    // keyword/numeric/string argument distinctions.
+    assignSearchPath(s, value, setting->scope == dbms::SetStmt::Scope::Local);
     cout << "SET" << endl;
     return false;
 }
@@ -43188,6 +43185,9 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
         }
         ~SessionSettingStatementScope() {
             if (owns && !g_engine.inTransaction()) {
+                // SET and RESET capture the path lazily when a statement's
+                // implicit transaction first changes it.
+                session.searchPathTransaction.finish(session.searchPath, success);
                 session.workMem.finish(success);
                 session.timeouts.finish(success, g_engine.getLockManager());
             }
