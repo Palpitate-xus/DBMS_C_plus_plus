@@ -2086,6 +2086,7 @@ void PreparedQueryExecution::setChildCursorFactory(PreparedChildCursorFactory fa
     bool ownsScalarChildren) {
     closeChildCursors();
     quantified_.clear();
+    scalarCursors_.clear();
     memo_.clear();
     childCursorFactory_ = std::move(factory);
     cursorOwnsScalarChildren_ = ownsScalarChildren;
@@ -2102,6 +2103,7 @@ ExprValue PreparedQueryExecution::evaluate(const Expr* expression, const RowCont
         const auto failure=std::current_exception();
         try {const_cast<PreparedQueryExecution*>(this)->closeChildCursors();} catch (...) {}
         quantified_.clear();
+        scalarCursors_.clear();
         std::rethrow_exception(failure);
     }
 }
@@ -2172,8 +2174,11 @@ void PreparedQueryExecution::prepareChildCursors() {
 }
 void PreparedQueryExecution::closeChildCursors() {
     std::exception_ptr failure;
-    for (auto& site:quantified_) if (site.second.cursor)
-        try {site.second.cursor->close();}catch(...){if(!failure)failure=std::current_exception();}
+    const auto close = [&](const std::unique_ptr<PreparedQueryCursor>& cursor) {
+        if (cursor) try { cursor->close(); } catch (...) { if (!failure) failure = std::current_exception(); }
+    };
+    for (auto& site : quantified_) close(site.second.cursor);
+    for (auto& site : scalarCursors_) close(site.second);
     if(failure)std::rethrow_exception(failure);
 }
 void PreparedQueryExecution::releaseQueryCallbacks() {
@@ -2182,7 +2187,8 @@ void PreparedQueryExecution::releaseQueryCallbacks() {
 std::vector<Operator*> PreparedQueryExecution::childPlans(const Expr* scope) const {
     std::set<const Expr*> sites;
     std::function<void(const Expr*)> gather=[&](const Expr* node) {
-        if(!node || node->preparedSubquery)return;
+        if (!node) return;
+        if (node->preparedSubquery) { sites.insert(node); return; }
         if(const auto* quantified=dynamic_cast<const QuantifiedComparisonExpr*>(node)) {
             if(quantified->comparesQueryRows())sites.insert(quantified->right.get());
             gather(quantified->left.get());gather(quantified->right.get());
@@ -2201,6 +2207,8 @@ std::vector<Operator*> PreparedQueryExecution::childPlans(const Expr* scope) con
     std::vector<Operator*> plans;
     for (const auto& site:quantified_) if((!scope || sites.count(site.first)) && site.second.cursor && site.second.cursor->plan())
         plans.push_back(site.second.cursor->plan());
+    for (const auto& site : scalarCursors_)
+        if ((!scope || sites.count(site.first)) && site.second->plan()) plans.push_back(site.second->plan());
     return plans;
 }
 
@@ -2417,9 +2425,28 @@ ExprValue PreparedQueryExecution::executeChild(const Expr* expression, const Row
         const auto output = query_->statementOutputs.find(statement);
         if (output == query_->statementOutputs.end() || (!existence && output->second.size() != 1))
             throw DbError("42601", "subquery must return only one column");
-        auto cursor = childCursorFactory_(statement, row);
-        if (!cursor) throw DbError("XX000", "prepared child cursor factory returned no cursor");
+        const bool mayReuse = !memoizable && !array;
+        std::unique_ptr<PreparedQueryCursor> fresh;
+        PreparedQueryCursor* cursor = nullptr;
+        if (mayReuse) {
+            const auto retained = scalarCursors_.find(expression);
+            if (retained != scalarCursors_.end()) {
+                if (retained->second->canReuseScalarPlan()) cursor = retained->second.get();
+                else scalarCursors_.erase(retained);
+            }
+        }
         try {
+            if (cursor) {
+                cursor->restart(row);
+            } else {
+                fresh = childCursorFactory_(statement, row);
+                if (!fresh) throw DbError("XX000", "prepared child cursor factory returned no cursor");
+                cursor = fresh.get();
+                if (mayReuse && cursor->canReuseScalarPlan()) {
+                    auto [retained, inserted] = scalarCursors_.try_emplace(expression);
+                    if (inserted) retained->second = std::move(fresh);
+                }
+            }
             const auto& descriptor = cursor->descriptor();
             if (existence) {
                 if (descriptor.size() != output->second.size())
@@ -2461,7 +2488,7 @@ ExprValue PreparedQueryExecution::executeChild(const Expr* expression, const Row
             // A close failure cannot replace the actual scalar/cardinality
             // failure. The factory's cursor must make close idempotent.
             const auto failure = std::current_exception();
-            try { cursor->close(); } catch (...) {}
+            try { if (cursor) cursor->close(); } catch (...) {}
             std::rethrow_exception(failure);
         }
     }

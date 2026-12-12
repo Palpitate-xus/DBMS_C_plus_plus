@@ -1258,6 +1258,14 @@ public:
     // A non-blocking, actual-database read fence. Own transaction locks are
     // recognized directly, including BEGIN before its logical active flag.
     CatalogReadOwnership catalogReadOwnership(const std::string& dbname) const;
+    // A statement-local plan can retain bound metadata while this backend
+    // holds the database's shared lock and the catalog revision still matches.
+    std::optional<uint64_t> sharedCatalogRevision(const std::string& dbname) const {
+        const auto& context = transactionContext();
+        if (!context.inTransaction || context.txnDB != dbname ||
+            !context.databaseSharedLock || !context.databaseSharedLock->owns_lock()) return {};
+        return context.catalogSchemaRevision;
+    }
     // Catalog bootstrap already owns the database. Read the persisted schema
     // directly, without reentering CatalogService or populating schema caches.
     std::optional<TableSchema> readPersistedSchemaForCatalog(

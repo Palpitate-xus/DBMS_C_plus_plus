@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 换一个编号时怎样重新查表
+
+PostgreSQL 把更新的外层参数交给已有子计划并重扫。SQLite 3.51.1 在本次查询中为相关标量子查询报告按整数主键查找。DuckDB 可以将相关子查询改写为连接。在本库，适用的整数主键查询可以保留当前语句中的子计划，换一个编号后重新读取。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSubplan.c#L181-L240) · [SQLite 查询计划](https://sqlite.org/eqp.html#subqueries) · [DuckDB 相关子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql) · [本库实测](performance-report-2026-10-30.md#correlated-reuse-cost-20261212)
+
 ## 2026-12-12 · 升级后核对函数归属
 
 PostgreSQL 大版本升级会创建新的系统表，并在兼容时复用用户数据文件。DuckDB 将 SQL 宏保存在对应的模式下。SQLite 的应用自定义函数随连接注册。本库的旧版函数定义和目录分开存储，因此按输入类型管理函数时还要核对目录记录实际对应的定义。新版可以在有充分记录时清理旧版遗留的定义。[PostgreSQL 升级工具](https://www.postgresql.org/docs/18/pgupgrade.html) · [DuckDB 宏](https://duckdb.org/docs/stable/sql/statements/create_macro) · [SQLite 自定义函数](https://www.sqlite.org/appfunc.html) · [本库实测](test-report.md#routine-old-catalog-20261212)

@@ -415,6 +415,13 @@ struct PreparedSelectState {
     std::shared_ptr<PreparedQueryExecution> execution;
     QueryPlanner::PreparedExecutionProvider executionProvider;
     bool executionStarted = false;
+    struct ScalarRestartScope {
+        const Session* session;
+        std::string role;
+        uint64_t transaction, catalogRevision;
+        uint32_t command;
+    };
+    std::optional<ScalarRestartScope> scalarRestartScope;
     ExprEvaluator evaluator;
     std::vector<Expr*> targets;
     std::vector<ExprPtr> starTargets;
@@ -803,8 +810,15 @@ struct PreparedSelectState {
         execution->prepareChildCursors();
     }
     void beginExecution() {
-        if (executionStarted && !executionProvider) execution.reset();
+        if (executionStarted && !executionProvider && !canReuseScalarPlan()) execution.reset();
         prepareExecution(); executionStarted = true;
+    }
+    bool canReuseScalarPlan() const {
+        if (!scalarRestartScope) return false;
+        const auto& scope = *scalarRestartScope;
+        return currentSession() == scope.session && effectiveSessionRole(*scope.session) == scope.role &&
+            engine->currentTxnId() == scope.transaction && engine->currentCommandId() == scope.command &&
+            engine->sharedCatalogRevision(dbname) == scope.catalogRevision;
     }
     bool parameterized() const {
         // Updating this state alone cannot rebind captured provider cells.
@@ -3100,6 +3114,7 @@ class PreparedProjectOp final : public Operator {
 public:
     PreparedProjectOp(OpPtr child, std::shared_ptr<PreparedSelectState> state)
         : child_(std::move(child)), state_(std::move(state)) {}
+    bool canReuseScalarPlan() const { return state_->canReuseScalarPlan(); }
     std::optional<size_t> skipUnprojectedRows(size_t count) {
         if (auto* sorted = dynamic_cast<PreparedSortOp*>(child_.get()))
             return sorted->skipUnprojectedRows(count);
@@ -5799,6 +5814,8 @@ private:
         return true;
     }
 public:
+    bool usesOuterKey() const { return correlated_.has_value(); }
+
     PreparedParameterIndexScanOp(StorageEngine* engine, std::string database,
         std::string table, std::string column, std::string type,
         std::shared_ptr<PreparedQuery> query, size_t slot, OpPtr fallback,
@@ -9247,6 +9264,27 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     source = makePreparedTableSource(engine, dbname, state->query, select,
         sourceSchema, std::move(source), state->projectedPhysicalColumns, {},
         std::shared_ptr<const RowContext>(state, &state->outerRow));
+    if (const auto* scan = dynamic_cast<const PreparedParameterIndexScanOp*>(source.get());
+        scan && scan->usesOuterKey() && !state->executionProvider && select->ctes.empty() &&
+        state->keys.empty() && state->groupSets.empty() && state->aggregates.empty() &&
+        state->windowStages.empty() && !select->having && !select->distinct &&
+        !select->hasRowCountClause && !select->limit && !select->offset &&
+        !sourceSchema.rowLevelSecurity && !sourceSchema.forceRowLevelSecurity &&
+        (select->existsTargetPrunable || std::all_of(state->targets.begin(), state->targets.end(), [](const Expr* target) {
+            if (const auto* column = dynamic_cast<const ColumnRefExpr*>(target))
+                return column->binding && !column->binding->scopeDepth &&
+                    !column->generatedRead && !column->generatedBaseDeclaration;
+            return dynamic_cast<const LiteralExpr*>(target) && !target->preparedSubquery;
+        }))) {
+        // The statement keeps its database read ownership while the
+        // child is closed. A role change or DDL upgrade invalidates reuse.
+        const auto* session = currentSession();
+        const auto revision = engine->sharedCatalogRevision(dbname);
+        if (session && revision)
+            state->scalarRestartScope = PreparedSelectState::ScalarRestartScope{
+                session, effectiveSessionRole(*session), engine->currentTxnId(),
+                *revision, engine->currentCommandId()};
+    }
     const auto* btreeSource = dynamic_cast<const StoredBtreeRangeScanOp*>(source.get());
     if (!dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get()) &&
         !(btreeSource && btreeSource->projectsStoredColumns())) state->projectedPhysicalColumns.clear();
@@ -19134,6 +19172,10 @@ public:
     const QueryRowDescriptor& descriptor() const override { return descriptor_; }
     Operator* plan() const override { return plan_.get(); }
     bool supportsRestart() const override { return plan_->supportsPreparedOuterRow(); }
+    bool canReuseScalarPlan() const override {
+        const auto* projection = dynamic_cast<const PreparedProjectOp*>(plan_.get());
+        return projection && projection->canReuseScalarPlan();
+    }
     void restart(const RowContext& row) override {
         if(!supportsRestart())throw DbError("0A000","prepared cursor source cannot rebind its caller row");
         close();

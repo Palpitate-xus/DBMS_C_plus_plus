@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 同一执行内重用按整数主键查找的子计划
+
+普通单表的整数主键等值查询可换用新的外层值重开原有计划。每次打开时仍检查快照是否允许查索引。此项覆盖简单输出和受测的 `EXISTS`，任意相关子查询改写和结果记忆仍有待实现。`OPT-06` 保持部分实现。[测试](test-report.md#correlated-reuse-20261212) · [耗时](performance-report-2026-10-30.md#correlated-reuse-cost-20261212)
+
 ## 2026-12-12 · 删除旧版遗留定义时保留其他函数
 
 普通标量函数已验证目录行缺失和编号复用后的按签名删除，以及在目录归属明确时刷新过时的函数体和属性。仍需处理无法确认归属的记录及更广的依赖关系。`CAT-03`、`FUNC-05` 和 `TXN-05` 保持部分实现。[测试](test-report.md#routine-old-catalog-20261212) · [耗时](performance-report-2026-10-30.md#routine-old-catalog-cost-20261212)

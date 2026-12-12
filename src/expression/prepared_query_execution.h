@@ -20,6 +20,9 @@ public:
     // A plan-backed cursor reports the same graph it actually executes.
     virtual Operator* plan() const { return nullptr; }
     virtual bool supportsRestart() const { return false; }
+    // Only cursors with execution state safe to reuse across scalar
+    // invocations opt in. The caller checks again before each restart.
+    virtual bool canReuseScalarPlan() const { return false; }
     // Rebind one original correlated query site without replacing its actual
     // operator graph. The prior invocation must have been closed first.
     virtual void restart(const RowContext&) { throw DbError("0A000","prepared cursor cannot rebind its caller row"); }
@@ -195,6 +198,7 @@ private:
     };
     std::set<const QuantifiedComparisonExpr*> quantifiedSites_;
     mutable std::map<const Expr*,QuantifiedState> quantified_;
+    mutable std::map<const Expr*, std::unique_ptr<PreparedQueryCursor>> scalarCursors_;
 
     void indexStatement(const Stmt* statement, const Stmt* parent);
     void indexExpression(const Expr* expression, const Stmt* owner);

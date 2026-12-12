@@ -2,6 +2,7 @@
 """Check correlated primary-key reads and their visibility through both protocols."""
 
 from contextlib import ExitStack
+import json
 import socket
 import struct
 import sys
@@ -55,6 +56,51 @@ def check_integer_descriptor(wire):
     wire.check(filtered, messages, rows=rows[2:], tag="SELECT 3", fields=[("seq", 23), ("qty", 23)])
 
 
+def check_reused_lookup(wire, reference):
+    # Alternate repeated keys with misses and NULL so a rescan cannot return
+    # the preceding invocation's row or stop after its end of input.
+    wire.command("""INSERT INTO lookup_read_outer VALUES
+        (6,'9223372036854775806'),(7,NULL),(8,'-9223372036854775808')""", "INSERT 0 3")
+    repeated = [*INITIAL, ("6", "NULL"), ("7", None), ("8", "minimum")]
+    wire.query(LOOKUP, rows=repeated, tag="SELECT 8", fields=[("seq", 23), ("note", 25)])
+    if not reference:
+        explain = "EXPLAIN (ANALYZE, FORMAT JSON) " + LOOKUP
+        messages = wire.send_statements(explain)
+        rows, state, detail, _, tag = runner.decode_wire_result(messages)
+        assert (state, tag) == (None, "EXPLAIN"), (state, detail, tag)
+
+        def nodes(node):
+            yield node
+            for child in node.get("children", ()):
+                yield from nodes(child)
+
+        plan = json.loads(rows[0][0])["plan"]
+        scans = [node for node in nodes(plan)
+                 if node["nodeType"] == "TypedEqualityScan(table=lookup_read_inner, col=id)"]
+        # The counter records next() calls, including end-of-stream probes.
+        assert len(scans) == 1 and scans[0]["actualRows"] >= 5 and scans[0]["actualLoops"] >= 8, plan
+    if wire.extended:
+        name = b"lookup_repeat_execution"
+        sql = LOOKUP.replace("ORDER BY", "WHERE o.seq >= $1 ORDER BY")
+        messages = wire.exchange(wire.parse(sql, name, oids=(23,)) + wire.packet(b"S"))
+        assert messages == [(b"1", b""), (b"Z", b"I")], messages
+
+        def execute(start, expected, ready):
+            messages = wire.exchange(wire.bind(name, arguments=(str(start).encode(),)) +
+                                     wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+            wire.check(sql, messages, rows=expected, tag=f"SELECT {len(expected)}",
+                       fields=[("seq", 23), ("note", 25)], ready=ready)
+
+        execute(6, repeated[5:], b"I")
+        wire.command("BEGIN", "BEGIN", b"T")
+        wire.command("UPDATE lookup_read_inner SET note='changed' WHERE id='9223372036854775806'::bigint",
+                     "UPDATE 1", b"T")
+        execute(6, [("6", "changed"), *repeated[6:]], b"T")
+        wire.command("ROLLBACK", "ROLLBACK")
+        execute(7, repeated[6:], b"I")
+    wire.command("DELETE FROM lookup_read_outer WHERE seq>=6", "DELETE 3")
+
+
 def exercise(wire, peer, reference):
     q = wire.command
     q("CREATE TABLE lookup_read_outer(seq int PRIMARY KEY,wanted bigint)", "CREATE TABLE")
@@ -74,6 +120,7 @@ def exercise(wire, peer, reference):
         after = scan_counts(wire)
         delta = tuple(new - old for old, new in zip(before, after))
         assert delta == (1, 3, 4, 3), (before, after)
+    check_reused_lookup(wire, reference)
 
     wire.query("""SELECT o.seq,EXISTS(SELECT 1 FROM lookup_read_inner i WHERE i.id=o.wanted) AS present
         FROM lookup_read_outer o ORDER BY o.seq""", tag="SELECT 5",

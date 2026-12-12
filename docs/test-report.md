@@ -2,6 +2,25 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="correlated-reuse-20261212"></a>
+
+## 2026-12-12 · 复用查找计划时仍按当前编号读表
+
+同一条查询交替查找有匹配、无匹配和空值的主键，再重复部分编号。查询返回八行，执行计划中同一个主键查找节点累计记录了多次读取。扩展协议保留同一条已解析语句，多次绑定不同参数，并在两次执行之间更新记录，核对新值和回滚后的结果。
+
+专项还覆盖重复读快照下的旧值、普通事务自己的写入、空值和多行错误、`EXISTS`、序列调用次数、整数与字符列的协议描述，以及原有的列授权和行级规则。复用的是适用的读取计划，重复编号仍需读取。
+
+普通和扩展协议在本库与 PostgreSQL 18.6 均通过。另强制重启了带未提交写入的本库，重启后的扩展协议查询读回了此前已提交的值。相邻的 WITH、合并、标量排序、参数绑定、查询计划输出和快照测试均通过。本库受测程序的 SHA-256 为 `27030c614c819c558dba7c696350cf7e4a94b5b6accc2da62997cc715906a5a4`。
+
+量化查询旁测的 890 项标量 `IN` 检查仍有一项失败。扩展协议执行 `SELECT 1 IN(SELECT 1/0)` 时保留原来的 `22012`，并提前发出了布尔列描述，与历史回归记录的差异一致。[暂缓记录](issue-review-r282-typed-scalar-in.md)
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/correlated_primary_read_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/correlated_primary_read_protocol_e2e_test.py --extended
+```
+
+[协议用例](../tests/correlated_primary_read_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#correlated-reuse-cost-20261212)
+
 <a id="routine-old-catalog-20261212"></a>
 
 ## 2026-12-12 · 清理旧版留下的函数文件
