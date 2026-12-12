@@ -3365,7 +3365,8 @@ bool describePreparedWindowHostResult(const ProtocolQuerySyntax& syntax, Session
 }
 
 bool describePreparedGroupedResult(const ProtocolQuerySyntax& querySyntax, Session& session,
-    std::vector<PgColumnDescription>& columns, const std::vector<uint32_t>& parameterOids = {}) {
+    std::vector<PgColumnDescription>& columns, const std::vector<uint32_t>& parameterOids = {},
+    std::vector<uint32_t>* inferredOids = nullptr) {
     const auto& sql = querySyntax.sql();
     const auto& parsed = querySyntax.parse();
     const auto* select = parsed.isValid() ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
@@ -3378,6 +3379,13 @@ bool describePreparedGroupedResult(const ProtocolQuerySyntax& querySyntax, Sessi
     if (!select->having && !projectsGrouping) return false;
     const auto prepared = g_engine.prepareBoundQuery(session.currentDB, sql,
         protocolMetadataParameters(session, parameterOids));
+    if (select->having && inferredOids &&
+        std::find(inferredOids->begin(), inferredOids->end(), 0) != inferredOids->end()) {
+        std::vector<std::string> types(inferredOids->size());
+        ps_inferBoundParameterTypes(prepared, types);
+        for (size_t i = 0; i < types.size(); ++i)
+            if (!(*inferredOids)[i] && types[i] == "boolean") (*inferredOids)[i] = 16;
+    }
     QueryResult shape;
     for (const auto& field : prepared.output) {
         shape.columns.push_back(field.name);
@@ -10040,7 +10048,8 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         }
                         validatePreparedBitScalarParameters(syntax,session,parameterTypes);
                         std::vector<PgColumnDescription> explainDescriptor;
-                        (void)describePreparedGroupedResult(syntax, session, explainDescriptor, parameterTypes);
+                        (void)describePreparedGroupedResult(syntax, session, explainDescriptor,
+                                                           parameterTypes, &parameterTypes);
                         (void)describePreparedConflictPredicateResult(syntax, session, explainDescriptor, parameterTypes);
                         (void)describePreparedRecursiveCteResult(syntax,session,explainDescriptor,parameterTypes);
                         (void)describePreparedExplainResult(syntax,session,explainDescriptor,parameterTypes);

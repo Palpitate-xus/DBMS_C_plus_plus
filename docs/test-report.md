@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="grouped-boolean-having-20261212"></a>
+
+## 2026-12-12 · 分组后的布尔条件
+
+复测原有的 49 条检查，修复此前失败的全部 9 条。PostgreSQL 18.6 通过 60 条普通协议检查，本库在 ext4 和 tmpfs 上各通过 62 条，额外核对检查点及重启后查询。强制终止前改动了布尔值，重启后分组确认未提交的改动已撤销。扩展协议另核对 Parse 阶段拒绝整数条件、推断未指定类型的布尔参数，以及绑定真、假和空值后的分组与列类型。
+
+执行计划确认单个普通分组使用的布尔键可以先过滤输入。除法用例确保被布尔条件排除的行不会参与汇总。序列用例确认函数仍按符合条件的组执行。小计测试分别核对实际空值组和小计生成的空值。计数对照也核对了阈值由显式转换产生的查询。
+
+[布尔语境用例](../tests/having_boolean_context_protocol_e2e_test.py) · [耗时和复现 SQL](performance-report-2026-10-30.md#grouped-boolean-having-cost-20261212)
+
 <a id="grouped-arithmetic-20261212"></a>
 
 ## 2026-12-12 · 分组后用整数算式筛选
@@ -10,7 +20,7 @@
 
 扩展协议重复绑定不同的二进制除数并核对行和列类型。用带有嵌套算式的时间比较复核时区相关分组路径。在 ext4 和 tmpfs 上从强制终止恢复后，再用整数算式筛选分组并核对长文本的按需读取。
 
-另将 49 条 `HAVING` 布尔语境用例在新旧两版各跑一遍，两版均有相同的 9 条失败。其中包括只写一个布尔列作条件和用非布尔常量作条件，仍需单独修复。[布尔语境用例](../tests/having_boolean_context_protocol_e2e_test.py)
+当时在两版程序中分别复测了 49 条 `HAVING` 布尔语境用例，两版都有相同的 9 条失败。其中包括只写一个布尔列作条件和用非布尔常量作条件。下一轮复测和修复结果见[分组后的布尔条件](#grouped-boolean-having-20261212)。
 
 [分组协议用例](../tests/grouped_primary_key_protocol_e2e_test.py) · [时间比较用例](../tests/mixed_timestamp_comparison_protocol_e2e_test.py) · [耗时和复现 SQL](performance-report-2026-10-30.md#grouped-arithmetic-cost-20261212)
 

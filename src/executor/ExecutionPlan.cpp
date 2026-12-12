@@ -1498,6 +1498,75 @@ class PreparedAggregateOp final : public Operator {
     std::vector<group_spill_detail::Batch> pending_;
     size_t groupBudget_ = 0, spillBuffer_ = 0, groupBytes_ = 0, peakGroupBytes_ = 0;
     uint64_t spillBytes_ = 0, spilledRows_ = 0, batches_ = 0;
+    struct InputHavingTerm {
+        Expr* predicate;
+        const ColumnRefExpr* column;
+        bool expected;
+    };
+    std::vector<InputHavingTerm> inputHaving_;
+    uint64_t inputHavingRejected_ = 0;
+
+    bool groupedBoolean(const Expr* expression) const {
+        if (!expression || expression->preparedSubquery) return false;
+        if (const auto* column = dynamic_cast<const ColumnRefExpr*>(expression)) {
+            const auto& binding = column->binding;
+            return binding && !binding->scopeDepth && !binding->mergedUsing &&
+                binding->typeOid == 16 && !column->generatedRead &&
+                std::any_of(state_->groupKeys.begin(), state_->groupKeys.end(), [&](const auto& key) {
+                    return key.inputColumn && key.inputColumn->sourceOrdinal == binding->sourceOrdinal &&
+                        key.inputColumn->columnOrdinal == binding->columnOrdinal;
+                });
+        }
+        if (const auto* literal = dynamic_cast<const LiteralExpr*>(expression)) {
+            if (!literal->typeName.empty())
+                return ExprHelper::canonicalResultTypeName(literal->typeName) == "boolean";
+            const auto value = SQLParser::toLower(literal->value);
+            return value == "true" || value == "false" || value == "null";
+        }
+        if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression)) {
+            return (unary->op == "NOT" || unary->op == "IS NULL" || unary->op == "IS NOT NULL") &&
+                groupedBoolean(unary->operand.get());
+        }
+        const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression);
+        if (!binary || binary->rowComparison || binary->predicateCollation) return false;
+        const bool booleanOp = binary->op == "AND" || binary->op == "OR";
+        const bool equality = binary->op == "=" && (!binary->comparison ||
+            binary->comparison->identity == "builtin-comparison:=(boolean,boolean)");
+        return (booleanOp || equality) && groupedBoolean(binary->left.get()) && groupedBoolean(binary->right.get());
+    }
+
+    void collectInputHaving(Expr* expression) {
+        if (auto* binary = dynamic_cast<BinaryOpExpr*>(expression);
+                binary && binary->op == "AND" && !binary->preparedSubquery) {
+            collectInputHaving(binary->left.get());
+            collectInputHaving(binary->right.get());
+        } else if (groupedBoolean(expression)) {
+            const auto* column = dynamic_cast<const ColumnRefExpr*>(expression);
+            bool expected = true;
+            if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression);
+                    unary && unary->op == "NOT") {
+                column = dynamic_cast<const ColumnRefExpr*>(unary->operand.get());
+                expected = false;
+            }
+            if (const auto* equality = dynamic_cast<const BinaryOpExpr*>(expression);
+                    equality && equality->op == "=") {
+                const auto* field = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
+                const auto* literal = dynamic_cast<const LiteralExpr*>(equality->right.get());
+                if (!field) {
+                    field = dynamic_cast<const ColumnRefExpr*>(equality->right.get());
+                    literal = dynamic_cast<const LiteralExpr*>(equality->left.get());
+                }
+                if (field && literal && literal->typeName.empty()) {
+                    const auto value = SQLParser::toLower(literal->value);
+                    if (value == "true" || value == "false") {
+                        column = field;
+                        expected = value == "true";
+                    }
+                }
+            }
+            inputHaving_.push_back({expression, column, column ? expected : true});
+        }
+    }
 
     void chargeGroup(size_t bytes) {
         groupBytes_ = typed_sort_detail::addBytes(groupBytes_, bytes);
@@ -2034,9 +2103,18 @@ class PreparedAggregateOp final : public Operator {
         group_spill_detail::Partitions overflow(0, spillBuffer_);
         bool anyInput = false;
         while (child_->next(raw)) {
-            anyInput = true;
             checkForQueryInterrupt();
             const auto row = state_->context(*child_, raw);
+            if (std::any_of(inputHaving_.begin(), inputHaving_.end(), [&](const InputHavingTerm& term) {
+                    const auto value = term.column ? state_->execution->readSourceColumn(row,
+                        term.column->binding->sourceOrdinal, term.column->binding->columnOrdinal, term.column)
+                        : state_->evaluate(term.predicate, row);
+                    return value.isNull || value.asBool() != term.expected;
+                })) {
+                ++inputHavingRejected_;
+                continue;
+            }
+            anyInput = true;
             values.clear();
             hashes.clear();
             for (const auto& key : state_->groupKeys) {
@@ -2177,12 +2255,23 @@ class PreparedAggregateOp final : public Operator {
 
 public:
     PreparedAggregateOp(OpPtr child, std::shared_ptr<PreparedSelectState> state)
-        : child_(std::move(child)), state_(std::move(state)) {}
+        : child_(std::move(child)), state_(std::move(state)) {
+        // A bare Boolean key has the same value in each input row and its
+        // group. A subtotal can synthesize a NULL instead of that value.
+        if (state_->select().having && state_->groupSets.size() == 1 && !state_->groupSets.front().empty() &&
+            std::all_of(state_->groupKeys.begin(), state_->groupKeys.end(),
+                [](const auto& key) { return key.inputColumn.has_value(); }))
+            collectInputHaving(state_->select().having.get());
+    }
     bool open() override {
         OpenInstrument instrument(this); clearError(); emitted_ = loaded_ = false;
+        // The prepared root owns the complete HAVING expression. Register
+        // independently evaluated terms with the current execution as well.
+        for (const auto& term : inputHaving_)
+            if (!term.column) state_->execution->prepareExpression(term.predicate);
         demanded_.clear();
         groupBytes_ = peakGroupBytes_ = 0;
-        spillBytes_ = spilledRows_ = batches_ = 0;
+        spillBytes_ = spilledRows_ = batches_ = inputHavingRejected_ = 0;
         const size_t budget = sortWorkMemBytes();
         groupBudget_ = budget - budget / 4;
         integerSortBudget_ = std::max<size_t>(1, budget / 4);
@@ -2320,6 +2409,8 @@ public:
         }
         if (state_->redundantGroupKeys)
             result.emplace("redundantGroupKeys", std::to_string(state_->redundantGroupKeys));
+        if (!inputHaving_.empty())
+            result.emplace("groupInputRowsRejected", std::to_string(inputHavingRejected_));
         return result;
     }
     std::vector<Operator*> preparedPlanChildren() const override { return {child_.get()}; }
@@ -7294,7 +7385,8 @@ static std::vector<bool> storedGroupingColumns(const SelectStmt&, const TableSch
 
 bool QueryPlanner::usesStoredHeapAggregateSource(StorageEngine& engine, const std::string& database,
         const SelectStmt& select, const TableSchema& schema, size_t sourceOrdinal) {
-    if (select.groupingClause) return supportsStoredAggregateHeap(schema) && schema.hasVariableLength() &&
+    if (select.groupingClause) return supportsStoredAggregateHeap(schema) &&
+        (select.having || schema.hasVariableLength()) &&
         !storedGroupingColumns(select, schema, sourceOrdinal).empty();
     if (!supportsStoredHeapAggregate(select, false) || !supportsStoredAggregateHeap(schema) ||
         !bindStoredWhere(engine, database, schema, sourceOrdinal, select.whereClause.get(), nullptr, true)) return false;
@@ -8877,8 +8969,13 @@ static std::vector<bool> storedGroupingColumns(const SelectStmt& select, const T
     std::vector<bool> columns(schema.len(), false);
     const auto record = [&](const ColumnRefExpr& column) {
         const auto index = column.binding->columnOrdinal;
-        if (!boundStoredPredicateColumn(&column, schema, source) ||
-            (!effectiveKeys && !storedIntegerField(schema, index))) return false;
+        const auto& field = schema.cols[index];
+        const bool storedBoolean = select.having && column.binding->typeOid == 16 &&
+            boundStoredColumn(&column, schema, source) && !field.isArray && !field.isUnsigned &&
+            !field.isVariableLength && !field.generatedKind && field.domainName.empty() &&
+            ExprHelper::canonicalResultTypeName(field.dataType) == "boolean";
+        if (!storedBoolean && (!boundStoredPredicateColumn(&column, schema, source) ||
+            (!effectiveKeys && !storedIntegerField(schema, index)))) return false;
         columns[index] = true;
         return true;
     };
@@ -8949,6 +9046,25 @@ bool QueryPlanner::mayUseGroupedPrimaryKeyPage(const PreparedQuery& query, const
 
 bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select, bool primaryKeyContext) {
     if (!supportsProjectedGrouping(select)) return false;
+    // The compact aggregate already owns a direct comparison of its
+    // projected COUNT(*) with an integer. Keep that established route.
+    const auto plainCount = [](const Expr* value) {
+        const auto* call = dynamic_cast<const FunctionCallExpr*>(value);
+        if (!call || call->preparedSubquery || call->hasOver || call->distinct || call->filter ||
+            !call->orderBy.empty() || !call->aggregateOrderKeys.empty() || !call->namedArgs.empty() ||
+            call->args.size() != 1 || aggregate_type_detail::builtinName(call) != "count") return false;
+        const auto* argument = dynamic_cast<const LiteralExpr*>(call->args.front().get());
+        return argument && argument->value == "*" && !argument->preparedSubquery;
+    };
+    const auto* comparison = dynamic_cast<const BinaryOpExpr*>(select.having.get());
+    const auto* threshold = comparison ? dynamic_cast<const LiteralExpr*>(comparison->right.get()) : nullptr;
+    const bool legacyCount = threshold && threshold->typeName.empty() && !select.groupingClause->explicitSets &&
+        storedComparisons.count(comparison->op) && plainCount(comparison->left.get()) &&
+        integerPageEndpoint(threshold, nullptr) &&
+        std::any_of(select.selectList.begin(), select.selectList.end(),
+            [&](const auto& item) { return plainCount(item.expr.get()); });
+    if (primaryKeyContext || (select.having && !legacyCount))
+        return supportsPreparedSelectShape(select, false, true);
 
     // The legacy reducer only has a column ordinal. A computed argument
     // must be evaluated by the typed plan, even when it reads a text column.
@@ -8961,22 +9077,12 @@ bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select, bool p
             return !dynamic_cast<const ColumnRefExpr*>(input) && (!literal || literal->value != "*");
         });
     };
-    // A HAVING term can combine a group key or an aggregate result with
-    // arithmetic. Keep that expression in the typed grouped row context.
-    const bool havingArithmetic = groupingExpressionContains(select.having.get(), [](const Expr& value) {
-        if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(&value))
-            return integer_arithmetic::isBinaryOperator(binary->op);
-        const auto* unary = dynamic_cast<const UnaryOpExpr*>(&value);
-        return unary && (unary->op == "+" || unary->op == "-");
-    });
-    const bool hasComputedInput = computed(select.having.get()) ||
-        std::any_of(select.selectList.begin(), select.selectList.end(), [&](const auto& item) {
+    const bool hasComputedInput = std::any_of(select.selectList.begin(), select.selectList.end(), [&](const auto& item) {
             return computed(item.expr.get());
         }) || std::any_of(select.orderBy.begin(), select.orderBy.end(), [&](const auto& key) {
             return computed(key.expr.get());
         });
-    return (hasComputedInput || havingArithmetic || primaryKeyContext) &&
-        supportsPreparedSelectShape(select, false, true);
+    return hasComputedInput && supportsPreparedSelectShape(select, false, true);
 }
 
 static std::vector<bool> projectedReadColumns(const PreparedSelectState& state, bool sampledHeap) {

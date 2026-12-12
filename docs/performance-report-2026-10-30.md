@@ -4,6 +4,50 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="grouped-boolean-having-cost-20261212"></a>
+
+## 2026-12-12 · 提前筛选布尔分组键
+
+对照 `d4238829` 与本次版本，均用 GCC 13.3、C++17、`-O0` 构建。普通和扩展协议分别固定在 Xeon E5-2678 v3 的逻辑 CPU 39、40，PostgreSQL 18.6 固定在 CPU 35。表中有 4,096 行，每个编号 4 行，其中 32 个编号的状态为真。按顺序用 CSV `COPY` 装载，随后本库执行 `CHECKPOINT`，PostgreSQL 执行 `ANALYZE`。
+
+```sql
+CREATE TABLE perf_group(id integer, enabled boolean, qty integer);
+-- 下面的 SQL 生成同一批数据。
+INSERT INTO perf_group
+SELECT (i+3)/4, CASE WHEN ((i+3)/4)%32=0 THEN TRUE WHEN ((i+3)/4)%2=1 THEN FALSE END,
+       10+i%5
+FROM generate_series(1,4096) g(i);
+
+SELECT id,enabled,count(*) AS n,sum(qty) AS total
+FROM perf_group GROUP BY id,enabled HAVING enabled=TRUE ORDER BY id;
+
+SELECT id,enabled,count(*) AS n,sum(qty) AS total
+FROM perf_group WHERE enabled=TRUE GROUP BY id,enabled ORDER BY id;
+
+SELECT id,enabled,count(*) AS n,sum(qty) AS total
+FROM perf_group GROUP BY id,enabled HAVING count(*)>=1 ORDER BY id;
+
+SELECT id,enabled,count(*) AS n,sum(qty) AS total
+FROM perf_group GROUP BY id,enabled HAVING enabled ORDER BY id;
+```
+
+每组预热 3 次并记录 17 次，两个本库版本轮换先后顺序。每次核对结果、列类型和命令结果。耗时从发出查询量到收到就绪消息，服务端 CPU 为进程在计时期间的累计用时增量除以请求数。下表给出耗时中位数及实测范围，单位为毫秒。
+
+| 查询 | 协议 | 旧版耗时 | 新版耗时 | 旧版 CPU → 新版 CPU | PostgreSQL 18.6 耗时 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 分组条件 `enabled=TRUE` | 普通 | 177.762（164.672–322.032） | 124.726（113.975–198.555） | 200.000 → 134.118 | 3.301（2.768–3.918） |
+| 分组条件 `enabled=TRUE` | 扩展 | 206.724（178.656–298.410） | 147.301（132.653–266.487） | 211.176 → 148.824 | 3.067（1.795–6.827） |
+| 读表条件 `enabled=TRUE` | 普通 | 127.183（83.758–145.491） | 135.180（87.074–152.317） | 112.353 → 119.412 | 1.997（1.306–3.220） |
+| 读表条件 `enabled=TRUE` | 扩展 | 146.970（135.869–165.139） | 159.686（142.744–194.504） | 143.529 → 158.235 | 2.030（0.861–3.366） |
+| 分组条件 `count(*)>=1` | 普通 | 116.408（105.409–184.838） | 131.430（112.258–202.096） | 112.941 → 127.647 | 21.692（11.642–23.964） |
+| 分组条件 `count(*)>=1` | 扩展 | 162.743（123.168–211.644） | 145.506（134.342–213.793） | 142.353 → 145.882 | 27.149（19.502–39.926） |
+| 直接用布尔列筛选 | 普通 | — | 184.406（112.570–202.859） | 163.529 | 0.831（0.798–1.295） |
+| 直接用布尔列筛选 | 扩展 | — | 162.049（134.639–606.664） | 157.647 | 3.517（2.385–5.383） |
+
+对 `HAVING enabled=TRUE`，新版读过 4,096 行，在汇总前排除 3,968 行，返回 32 个组。最终版本普通和扩展协议的耗时中位数分别下降约 30% 和 29%。此前一轮的中位耗时分别为 223.307 → 157.242 毫秒和 253.464 → 165.600 毫秒。`WHERE` 和计数条件对照的实测范围均重叠。旧版用裸布尔列筛选会返回不符合条件的组，表中只列新版和 PostgreSQL 的正确结果耗时。
+
+[正确性、协议和恢复测试](test-report.md#grouped-boolean-having-20261212)
+
 <a id="grouped-arithmetic-cost-20261212"></a>
 
 ## 2026-12-12 · 分组筛选中的整数算式

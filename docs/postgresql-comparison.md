@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 分组后的布尔条件
+
+PostgreSQL 18.6 在绑定时检查 `HAVING` 的布尔类型，并可以把合适的分组键条件提前到分组之前执行。在三行真、假、空值的测试中，DuckDB 2.0.1 和 SQLite 3.51.1 都按预期处理 `HAVING b` 和 `HAVING NOT b`。它们接受整数条件 `HAVING 1`，PostgreSQL 返回 `42804`。[PostgreSQL SELECT 文档](https://www.postgresql.org/docs/18/sql-select.html) · [PostgreSQL 布尔类型文档](https://www.postgresql.org/docs/18/datatype-boolean.html) · [PostgreSQL 规划器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/planner.c) · [DuckDB 布尔类型文档](https://duckdb.org/docs/2.0/sql/data_types/boolean) · [SQLite SELECT 文档](https://www.sqlite.org/lang_select.html#having)
+
+本库按布尔类型检查受支持的普通分组。单个非空分组规则中，只依赖布尔分组键的简单条件可以提前筛行。仍须保留小计、汇总函数及子查询的执行语义。更多类型和分组表达式的提前筛选仍有差距。[测试](test-report.md#grouped-boolean-having-20261212) · [耗时](performance-report-2026-10-30.md#grouped-boolean-having-cost-20261212)
+
 ## 2026-12-12 · 分组筛选中的算式类型
 
 PostgreSQL 使用已绑定列的类型选择 `HAVING` 中的算术运算。DuckDB 也支持分组后的算术筛选，并为整数除法设有独立的 `//`。SQLite 的取模会先把两个操作数转换为整数。[PostgreSQL SELECT 文档](https://www.postgresql.org/docs/18/sql-select.html) · [PostgreSQL 算术运算](https://www.postgresql.org/docs/18/functions-math.html) · [DuckDB HAVING 文档](https://duckdb.org/docs/2.0/sql/query_syntax/having) · [DuckDB 算术运算](https://duckdb.org/docs/2.0/sql/functions/numeric) · [SQLite 表达式文档](https://www.sqlite.org/lang_expr.html)

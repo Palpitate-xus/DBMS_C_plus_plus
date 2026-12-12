@@ -425,6 +425,14 @@ public:
         input = std::move(cast);
     }
 
+    void bindBooleanOperand(ExprPtr& input, const std::string& declared, std::string_view context) {
+        const auto base = metadata.baseType ? metadata.baseType(declared, expressionTypeOid(input.get())) : declared;
+        const auto type = common_type_detail::canonical(base);
+        if (type != "unknown" && type != "boolean")
+            throw DbError("42804", "argument of " + std::string(context) + " must be type boolean");
+        coerceCaseInput(input, declared, "boolean");
+    }
+
     bool needsTypedAssignmentCast(const std::string& sourceType,const std::string& targetType) {
         const auto source=common_type_detail::canonical(sourceType);
         const auto target=common_type_detail::canonical(targetType);
@@ -1566,6 +1574,10 @@ public:
                 coerceCaseInput(unary->operand,type,target);
                 return target;
             }
+            if (op == "not") {
+                bindBooleanOperand(unary->operand, type, "NOT");
+                return declaredType("boolean", unary);
+            }
             const auto unaryType=common_type_detail::canonical(type);
             if (op == "is true" || op == "is not true" || op == "is false" ||
                 op == "is not false" || op == "is unknown" || op == "is not unknown") {
@@ -1587,7 +1599,7 @@ public:
                 if (bitwise::width(base) || bitwise::bitString(base))
                     return declaredType(bitwise::bitString(base) ? "bit" : base, unary);
             }
-            return op == "not" || op.rfind("is ", 0) == 0 ? "boolean" : type;
+            return op.rfind("is ", 0) == 0 ? "boolean" : type;
         }
         case ExprType::BinaryOp: {
             auto* binary = static_cast<BinaryOpExpr*>(node.get());
@@ -1635,6 +1647,11 @@ public:
             // Slice bounds are this parser's retained grammar envelope, not
             // an opaque SQL value/name expression (analogous to ::'s label).
             const auto right = binary->op=="[:]"?std::string("unknown"):expression(binary->right, scopes);
+            if (binary->op == "AND" || binary->op == "OR") {
+                bindBooleanOperand(binary->left, left, binary->op);
+                bindBooleanOperand(binary->right, right, binary->op);
+                return declaredType("boolean", binary);
+            }
             static const std::set<std::string> rowOperators = {"=","<>","!=","<",">","<=",">="};
             const auto* leftConstructor = dynamic_cast<RowExpr*>(binary->left.get());
             auto* rightRow = dynamic_cast<RowExpr*>(binary->right.get());
@@ -4134,16 +4151,7 @@ public:
             for (auto& value : select->groupBy) expression(value, scopes);
             for (auto& group : select->groupByElems) for (auto& value : group.exprs) expression(value, scopes);
             const auto havingType = expression(select->having, scopes);
-            if (select->having) {
-                const auto base = metadata.baseType
-                    ? metadata.baseType(havingType, expressionTypeOid(select->having.get())) : havingType;
-                const auto type = common_type_detail::canonical(base);
-                if (type != "unknown" && type != "boolean")
-                    throw DbError("42804", "argument of HAVING must be type boolean");
-                // Unknown NULL/string input acquires the genuine boolean
-                // context during analysis, even when there are no groups.
-                coerceCaseInput(select->having, havingType, "boolean");
-            }
+            if (select->having) bindBooleanOperand(select->having, havingType, "HAVING");
             std::set<std::string> windowNames;
             for (auto& value : select->windowDefs) {
                 if(!windowNames.insert(identifier(value.name)).second)

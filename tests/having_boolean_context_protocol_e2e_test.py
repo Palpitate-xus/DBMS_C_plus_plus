@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """HAVING uses static BOOLEAN context before source/aggregate execution."""
 import importlib.util
+import os
 import socket
 import struct
 import sys
 import uuid
 from pathlib import Path
+
+from session_setting_functions_protocol_e2e_test import Wire
 
 
 def main():
@@ -93,6 +96,56 @@ def main():
         query(f'SELECT b FROM {table} GROUP BY b HAVING b;', rows=[['t']], oids=[16])
         query(f'SELECT h.b FROM {table} h GROUP BY h.b HAVING h.b;', rows=[['t']], oids=[16])
         query(f'SELECT id FROM {table} WHERE FALSE GROUP BY id HAVING id;', rows=[], state='42804')
+        query(f'SELECT b FROM {table} GROUP BY b HAVING NOT b;', rows=[['f']], oids=[16])
+        query(f'SELECT b FROM {table} GROUP BY b HAVING b IS NOT FALSE ORDER BY b;',
+              rows=[['t'], [None]], oids=[16])
+        query(f'SELECT b FROM {table} GROUP BY b HAVING FALSE;', rows=[], oids=[16])
+        query(f'SELECT b FROM {table} GROUP BY b HAVING b OR NOT b ORDER BY b;',
+              rows=[['f'], ['t']], oids=[16])
+        query(f'SELECT b FROM {table} WHERE FALSE GROUP BY b HAVING b AND 1;',
+              rows=[], state='42804')
+        query(f'SELECT b,grouping(b) AS g,count(*) FROM {table} GROUP BY ROLLUP(b) '
+              'HAVING b IS NULL ORDER BY g;', rows=[[None, '0', '1'], [None, '1', '3']], oids=[16, 23, 20])
+        filtered_sum = (f'SELECT b,sum(6/(id-2)) FROM {table} GROUP BY b '
+                        'HAVING b AND sum(6/(id-2)) > -10')
+        query(filtered_sum, rows=[['t', '-6']], oids=[16, 20])
+        if not reference:
+            plan = client.simple_query(sock, 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) ' + filtered_sum)
+            rows, state, _, _, tag = runner.decode_wire_result(plan)
+            assert state is None and tag == 'EXPLAIN', plan
+            assert any('groupInputRowsRejected=2' in line[0] for line in rows), rows
+
+        wire = Wire(client, sock, extended=True)
+        bad = f'SELECT id FROM {table} WHERE FALSE GROUP BY id HAVING id'
+        messages = wire.exchange(wire.parse(bad, b'grouped_having_bad') + wire.packet(b'S'))
+        wire.check(bad, messages, state='42804', tag=None)
+        assert not any(kind in (b'1', b'D', b'C') for kind, _ in messages), messages
+        cases = (('b AND $1', [('t', '1')]), ('$1', [('f', '1'), ('t', '1'), (None, '1')]))
+        for index, (condition, matches) in enumerate(cases):
+            parameterized = f'SELECT b,count(*) AS n FROM {table} GROUP BY b HAVING {condition} ORDER BY b'
+            name = f'grouped_having_bool_{index}'.encode()
+            messages = wire.exchange(wire.parse(parameterized, name) +
+                                     wire.packet(b'D', b'S' + name + b'\x00') + wire.packet(b'S'))
+            assert [body for kind, body in messages if kind == b't'] == [struct.pack('!HI', 1, 16)], messages
+            for value, rows in ((b'\x01', matches), (b'\x00', []), (None, [])):
+                packets = wire.bind(name, (value,), input_formats=(1,)) + wire.describe_portal() + wire.execute()
+                wire.check(parameterized, wire.exchange(packets + wire.packet(b'S')),
+                           rows=rows, fields=[('b', 16), ('n', 20)], tag=f'SELECT {len(rows)}')
+
+        query(f'INSERT INTO {table} VALUES (4, TRUE);')
+        query(f"SELECT b,count(*) FROM {table} GROUP BY b HAVING count(*)>=CAST('2' AS integer);",
+              rows=[['t', '2']], oids=[16, 20])
+        query(f"SELECT b,count(*) FROM {table} GROUP BY b HAVING b AND nextval('{sequence}')>0;",
+              rows=[['t', '2']], oids=[16, 20])
+        query(f"SELECT currval('{sequence}');", rows=[['1']], oids=[20])
+        if server and os.getenv('HAVING_BOOLEAN_RECOVERY'):
+            query('CHECKPOINT;')
+            wire.command('BEGIN', 'BEGIN', b'T')
+            wire.command(f'UPDATE {table} SET b=TRUE WHERE id=2', 'UPDATE 1', b'T')
+            runner.restart_ours_after_crash(server, client)
+            sock = server['sock']
+            query(f'SELECT b,count(*) FROM {table} GROUP BY b HAVING b;',
+                  rows=[['t', '2']], oids=[16, 20])
         print('HAVING_BOOLEAN_CHECKS', checks, 'FAILURES', failures, flush=True)
         assert not failures, failures
     finally:

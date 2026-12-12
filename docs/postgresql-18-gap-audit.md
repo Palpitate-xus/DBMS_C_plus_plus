@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 分组布尔条件及其参数
+
+受支持的普通分组现在处理布尔列、空值和常量条件，并在 Parse 时推断可确定的布尔参数。适用的布尔分组键可以在汇总前筛选。通用表达式和多种分组规则的提前筛选仍有差距，`QRY-07` 和 `PROTO-04` 保持部分实现。[测试](test-report.md#grouped-boolean-having-20261212) · [耗时](performance-report-2026-10-30.md#grouped-boolean-having-cost-20261212)
+
 ## 2026-12-12 · 分组筛选保留整数类型
 
 混合时间类型的检查会推迟到可以确定列类型时。适用的 `HAVING` 整数算式从分组键或汇总结果取值，按声明的宽度计算。通用的分组筛选提前执行仍有差距。`QRY-07` 和 `FUNC-02` 保持部分实现。[测试](test-report.md#grouped-arithmetic-20261212) · [耗时](performance-report-2026-10-30.md#grouped-arithmetic-cost-20261212)
