@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 扫描重复编号的分组输入
+
+用 4096 行、128 个不同编号且没有索引的表，按编号分组并用 `HAVING` 取编号 10 到 11，两组结果均通过核对。PostgreSQL 18.6 在顺序扫描时排除 4032 行，再由哈希汇总计算合计。DuckDB 2.0.1 的顺序扫描也包含编号条件。SQLite 3.51.1 使用顺序扫描和分组临时树。[PostgreSQL 规划器源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/planner.c) · [DuckDB 分组条件实现](https://github.com/duckdb/duckdb/blob/main/src/optimizer/pushdown/pushdown_aggregate.cpp) · [SQLite 查询计划](https://www.sqlite.org/eqp.html)
+
+本库可在物理表扫描中检查适用的整数分组条件，推迟读取符合条件的行所需的长字段。扫描仍需检查行的可见性和编号。复合索引的通用计划选择与批量分组执行还有差距。[测试](test-report.md#grouped-heap-filter-20261212) · [耗时](performance-report-2026-10-30.md#grouped-heap-filter-cost-20261212)
+
 ## 2026-12-12 · 先按编号范围读数据，再按合计筛选
 
 用 4096 行的表试跑 `HAVING id BETWEEN 401 AND 450 AND SUM(qty)>10 ORDER BY SUM(qty) DESC,id`，三个参考数据库都返回了 38 组。PostgreSQL 18.6 用主键索引读 50 行，在分组时按合计筛选。SQLite 3.51.1 用整数主键范围查找，再借助临时树排序。DuckDB 2.0.1 在顺序扫描时判断编号范围，再做哈希分组和排序。[PostgreSQL 查询计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html) · [DuckDB 索引用法](https://duckdb.org/docs/current/guides/performance/indexing)

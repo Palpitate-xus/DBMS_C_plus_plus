@@ -4,6 +4,48 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="grouped-heap-filter-cost-20261212"></a>
+
+## 2026-12-12 · 扫描时筛选整数分组编号
+
+对照 `e8308c21` 和本次版本。两版以 GCC 13.3、C++17、`-O0` 构建。在 Xeon E5-2678 v3 上，普通协议固定在逻辑 CPU 39，扩展协议固定在 CPU 40，PostgreSQL 18.6 固定在 CPU 35。数据有 512 行、64 个批次，每批 8 行，每条备注 20,000 字节。计时前按下列 SQL 的值顺序用 CSV `COPY` 装入数据，本库执行 `CHECKPOINT`，PostgreSQL 执行 `ANALYZE perf_heap`。
+
+```sql
+CREATE TABLE perf_heap (group_id integer, qty integer, details text);
+INSERT INTO perf_heap
+SELECT (i-1)%64,1+i%10,repeat(md5(i::text),625)
+FROM generate_series(1,512) g(i) ORDER BY i;
+
+SELECT group_id,sum(octet_length(details)) AS n FROM perf_heap GROUP BY group_id
+HAVING group_id BETWEEN 12 AND 13 AND sum(octet_length(details))>150000 ORDER BY group_id;
+
+SELECT group_id,sum(octet_length(details)) AS n FROM perf_heap WHERE qty>=3 GROUP BY group_id
+HAVING (group_id BETWEEN 10 AND 11 OR group_id=24) AND sum(octet_length(details))>0 ORDER BY group_id;
+
+SELECT group_id,count(*) AS n FROM perf_heap GROUP BY group_id
+HAVING group_id BETWEEN 12 AND 13 ORDER BY group_id;
+
+SELECT group_id,count(*) AS n FROM perf_heap GROUP BY group_id
+HAVING group_id>=0 ORDER BY group_id;
+```
+
+每组预热 3 次后记录 17 次。交替先后测两个本库版本，每次核对行、列类型和结果行数。计时从发出请求开始，到收到就绪消息结束，列出中位数和实测范围。CPU 是每次请求的平均服务端 CPU 时间。表中单位为毫秒。
+
+| 查询 | 协议 | 旧版耗时 | 新版耗时 | 旧版 CPU → 新版 CPU | PostgreSQL 18.6 耗时 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 汇总两个批次的备注长度 | 普通 | 174.306（119.959–198.491） | 53.825（35.311–104.559） | 159.412 → 47.059 | 0.571（0.375–1.616） |
+| 汇总两个批次的备注长度 | 扩展 | 224.181（170.601–251.723） | 96.340（68.579–107.887） | 210.588 → 87.647 | 0.506（0.484–1.044） |
+| 三个批次，另按数量筛选后汇总备注长度 | 普通 | 154.590（121.697–168.477） | 49.849（41.639–72.649） | 142.941 → 45.294 | 0.491（0.468–2.981） |
+| 三个批次，另按数量筛选后汇总备注长度 | 扩展 | 179.383（155.295–271.479） | 88.393（74.128–140.699） | 173.529 → 84.118 | 0.491（0.454–0.662） |
+| 只数两个批次的记录 | 普通 | 36.616（30.386–98.214） | 22.725（16.656–65.642） | 30.000 → 16.471 | 0.381（0.337–0.552） |
+| 只数两个批次的记录 | 扩展 | 66.499（51.709–159.866） | 42.206（32.488–545.356） | 58.235 → 36.471 | 0.474（0.431–0.808） |
+| 对照，统计所有批次 | 普通 | 53.049（40.125–84.955） | 41.608（33.753–91.334） | 44.706 → 37.647 | 2.697（2.291–4.895） |
+| 对照，统计所有批次 | 扩展 | 55.064（47.559–108.484） | 46.069（42.392–80.182） | 58.235 → 44.706 | 3.034（2.613–3.730） |
+
+四种查询仍扫描 512 行。两种备注查询把送去解码的行数从 512 降到 16 或 24 行，中位耗时下降约 51%–69%。三批次查询再按数量筛到 19 行后汇总。只数部分批次的中位耗时下降约 37%–38%，其中扩展协议最高实测耗时为 545.356 毫秒。全批次查询仍处理全部 512 行，其两版耗时范围重叠。PostgreSQL 18.6 在本次四种查询上仍更快。
+
+[正确性、协议和恢复测试](test-report.md#grouped-heap-filter-20261212)
+
 <a id="grouped-index-range-cost-20261212"></a>
 
 ## 2026-12-12 · 按编号范围读取后再汇总

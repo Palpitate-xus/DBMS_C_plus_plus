@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Check integer grouping keys before heap row materialization",
+      "gap_ids": ["QRY-07", "OPT-01", "STO-06"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/executor/ExecutionPlan.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/grouped_primary_key_protocol_e2e_test.py", "tests/distinct_grouping_sets_protocol_e2e_test.py", "tests/table_sample_protocol_e2e_test.py"],
+      "verification": [
+        "Eligible single-relation heap scans apply certified integer group-key ranges after visibility checks and before decoding or fetching long values. Integer keys may repeat or be NULL. The original aggregate and HAVING stay in the plan.",
+        "A grouping key absent from any subtotal cannot be pushed before grouping. An expression in WHERE must pass the stored integer or NULL-test proof before the heap check may precede it. The scan still accounts for rejected visible rows in sequential scan statistics.",
+        "Both protocols match PostgreSQL 18.6 for signed bounds, duplicates, NULL and grouping sets. Snapshot checks and recovery cover moved groups and unavailable external text, with timings in the linked report."
+      ]
+    },
+    {
       "issue": "2026-12-12 Read complete primary-key ranges before grouping and support ties on grouped results",
       "gap_ids": ["QRY-06", "QRY-07", "OPT-01"],
       "status": "partial",

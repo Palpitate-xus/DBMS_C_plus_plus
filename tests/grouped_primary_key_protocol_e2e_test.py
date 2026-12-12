@@ -15,6 +15,8 @@ from session_setting_functions_protocol_e2e_test import Wire, runner
 GROUPED_RANGE = ("SELECT id,sum(qty) AS n FROM grouped_range WHERE id<=150 "
                  "GROUP BY id,padding,details HAVING (id BETWEEN 121 AND 125 OR id BETWEEN 149 AND 154) "
                  "AND sum(qty)>4")
+HEAP_GROUP_TEXT = ("SELECT id,sum(octet_length(details)) AS n FROM grouped_heap GROUP BY id "
+                   "HAVING id BETWEEN -8 AND -7 ORDER BY id")
 
 
 def explain(wire, sql):
@@ -279,7 +281,7 @@ def check_group_arithmetic(wire, *, reference):
             "HAVING id BETWEEN 1 AND 2 AND sum(12/(id-4))<-6"
     wire.query(early, rows=[("1", "-8")], fields=[("id", 23), ("n", 20)])
     if not reference:
-        assert "groupInputRowsRejected=2" in explain(wire, early)
+        assert "heapGroupRowsRejected=2" in explain(wire, early)
     wire.query("SELECT id,count(*) AS n FROM grouped_order GROUP BY id "
                "HAVING id=1 OR id IS NULL ORDER BY id",
                rows=[("1", "2"), (None, "1")], fields=[("id", 23), ("n", 20)], tag="SELECT 2")
@@ -292,13 +294,14 @@ def check_group_arithmetic(wire, *, reference):
                rows=[("1", "2", "1"), ("1", "5", "1"), ("1", None, "2"),
                      ("4", "8", "1"), ("4", None, "1")], tag="SELECT 5")
     if not reference:
-        assert "groupInputRowsRejected=1" in explain(wire, common_key)
+        assert "heapGroupRowsRejected=1" in explain(wire, common_key)
     subtotal = "SELECT id,qty,count(*) AS n FROM grouped_order GROUP BY GROUPING SETS ((id),(qty)) " \
                "HAVING id IS NULL ORDER BY qty"
     wire.query(subtotal, rows=[(None, "2", "1"), (None, "5", "1"), (None, "7", "1"),
                                (None, "8", "1"), (None, None, "1")], tag="SELECT 5")
     if not reference:
-        assert "groupInputRowsRejected" not in explain(wire, subtotal)
+        plan = explain(wire, subtotal)
+        assert "groupInputRowsRejected" not in plan and "heapGroupRowsRejected" not in plan, plan
     if wire.extended:
         sql = pk + " GROUP BY id HAVING id%$1=0 ORDER BY id"
         name = b"grouped_arithmetic"
@@ -316,6 +319,67 @@ def check_group_arithmetic(wire, *, reference):
                        tag=None if code else f"SELECT {len(wanted)}", state=code)
 
 
+def check_heap_group_filter(wire, peer, *, reference):
+    wire.command("CREATE TABLE grouped_heap(id smallint,bucket bigint,qty integer,details text)", "CREATE TABLE")
+    wire.command("INSERT INTO grouped_heap VALUES (-8,-9223372036854775808,3,NULL),(-8,1,4,NULL),"
+                 "(-7,1,8,NULL),(4,9223372036854775807,7,repeat(md5('a'),625)),"
+                 "(4,2,10,repeat(md5('b'),625)),(NULL,2,9,NULL),(NULL,3,-1,NULL),"
+                 "(-9,NULL,1,repeat(md5('c'),625))", "INSERT 0 8")
+    fields = [("id", 21), ("n", 20)]
+    base = "SELECT id,sum(qty) AS n FROM grouped_heap WHERE qty>=0 GROUP BY id "
+    sql = base + "HAVING (id BETWEEN -8 AND -7 OR id IS NULL) AND sum(qty)>6 ORDER BY id"
+    rows = [("-8", "7"), ("-7", "8"), (None, "9")]
+    wire.query(sql, rows=rows, fields=fields, tag="SELECT 3")
+    opaque_where = sql.replace("qty>=0", "qty+1>0")
+    wire.query(opaque_where, rows=rows, fields=fields, tag="SELECT 3")
+    wire.query("SELECT bucket,sum(qty) AS n FROM grouped_heap GROUP BY bucket "
+               "HAVING bucket< -9223372036854775807 OR bucket>=9223372036854775806 ORDER BY bucket",
+               rows=[("-9223372036854775808", "3"), ("9223372036854775807", "7")],
+               fields=[("bucket", 20), ("n", 20)], tag="SELECT 2")
+    shared_key = "SELECT id,bucket,sum(qty) AS n FROM grouped_heap GROUP BY GROUPING SETS ((id,bucket),(id)) " \
+                 "HAVING id BETWEEN -8 AND -7 AND sum(qty)>=4 ORDER BY id,bucket NULLS LAST"
+    wire.query(shared_key, rows=[("-8", "1", "4"), ("-8", None, "7"), ("-7", "1", "8"), ("-7", None, "8")],
+               fields=[("id", 21), ("bucket", 20), ("n", 20)], tag="SELECT 4")
+    only_null = "SELECT id,sum(qty) AS n FROM grouped_heap GROUP BY id HAVING id IS NULL"
+    wire.query(only_null, rows=[(None, "8")], fields=fields, tag="SELECT 1")
+    wire.query(only_null.replace("FROM grouped_heap", "FROM grouped_heap TABLESAMPLE SYSTEM(100)"),
+               rows=[(None, "8")], fields=fields, tag="SELECT 1")
+    wire.query(HEAP_GROUP_TEXT, rows=[("-8", None), ("-7", None)], fields=fields, tag="SELECT 2")
+    if not reference:
+        def heap_rows_read():
+            frames = wire.client.simple_query(wire.sock, "SELECT * FROM pg_catalog.pg_stat_tables")
+            values, state, message, names, _ = runner.decode_wire_result(frames)
+            assert state is None, message
+            row, = (row for row in values if row[names.index("relname")] == "grouped_heap")
+            return int(row[names.index("seq_tup_read")])
+
+        before = heap_rows_read()
+        wire.query(HEAP_GROUP_TEXT, rows=[("-8", None), ("-7", None)], fields=fields, tag="SELECT 2")
+        assert heap_rows_read() - before == 8
+        for query, rejected in ((sql, 3), (shared_key, 5), (only_null, 6), (HEAP_GROUP_TEXT, 5)):
+            plan = explain(wire, query)
+            assert re.search(rf"heapGroupRowsRejected={rejected}\b", plan), plan
+        plan = explain(wire, opaque_where)
+        assert "heapGroupRowsRejected" not in plan and "groupInputRowsRejected=3" in plan, plan
+
+    if wire.extended:
+        parameterized = "SELECT id,sum(qty) AS n FROM grouped_heap GROUP BY id HAVING id=$1 ORDER BY id"
+        name = b"heap_group_key"
+        wire.check(parameterized, wire.exchange(wire.parse(parameterized, name, (21,)) + wire.packet(b"S")), tag=None)
+        for bound, expected in ((-8, [("-8", "7")]), (4, [("4", "17")]), (None, [])):
+            value = None if bound is None else struct.pack("!h", bound)
+            packets = wire.bind(name, (value,), input_formats=(1,)) + wire.describe_portal() + wire.execute()
+            wire.check(parameterized, wire.exchange(packets + wire.packet(b"S")), rows=expected,
+                       fields=fields, tag=f"SELECT {len(expected)}")
+
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query(sql, rows=rows, fields=fields, tag="SELECT 3", ready=b"T")
+    peer.command("UPDATE grouped_heap SET id=4 WHERE id=-7", "UPDATE 1")
+    wire.query(sql, rows=rows, fields=fields, tag="SELECT 3", ready=b"T")
+    wire.command("COMMIT", "COMMIT")
+    wire.query(sql, rows=[rows[0], rows[2]], fields=fields, tag="SELECT 2")
+
+
 def check_recovery(wire, server):
     wire.command("CREATE TABLE grouped_external(id integer PRIMARY KEY,label text,details text)", "CREATE TABLE")
     wire.command("INSERT INTO grouped_external VALUES(1,'left',repeat('🧪',5000)),(2,'right',repeat('汉',6800))",
@@ -324,11 +388,13 @@ def check_recovery(wire, server):
     wire.command("BEGIN", "BEGIN", b"T")
     wire.command("UPDATE grouped_external SET label='uncommitted' WHERE id=2", "UPDATE 1", b"T")
     wire.command("UPDATE grouped_range SET qty=0 WHERE id=125", "UPDATE 1", b"T")
+    wire.command("UPDATE grouped_heap SET id=5 WHERE id=-8", "UPDATE 2", b"T")
     runner.restart_ours_after_crash(server, wire.client)
     wire.sock = server["sock"]
     ranked = GROUPED_RANGE + " ORDER BY n DESC,id DESC"
     wire.query(ranked, rows=[("125", "5")], fields=[("id", 23), ("n", 20)], tag="SELECT 1")
     assert "usedPrimaryKeyRange=true" in explain(wire, ranked)
+    wire.query(HEAP_GROUP_TEXT, rows=[("-8", None)], fields=[("id", 21), ("n", 20)], tag="SELECT 1")
     sql = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details ORDER BY id"
     page = sql + " LIMIT 1"
     arithmetic = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details HAVING id%2=0"
@@ -341,24 +407,41 @@ def check_recovery(wire, server):
     wire.query(having_page, rows=expected[1:], tag="SELECT 1")
     toast = Path(server["dir"]) / "info" / "grouped_external.toast.dt"
     hidden = toast.with_suffix(".hidden")
+    heap_toast = toast.with_name("grouped_heap.toast.dt")
+    heap_hidden = heap_toast.with_suffix(".hidden")
     assert toast.is_file() and toast.stat().st_size > 8192 and not hidden.exists(), toast
+    assert heap_toast.is_file() and heap_toast.stat().st_size > 8192 and not heap_hidden.exists(), heap_toast
     wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
+
+    def hide_toast():
+        toast.rename(hidden)
+        heap_toast.rename(heap_hidden)
+
+    def restore_toast():
+        for saved, original in ((hidden, toast), (heap_hidden, heap_toast)):
+            if saved.exists():
+                saved.rename(original)
+
     try:
-        runner.restart_ours_after_crash(server, wire.client, before_restart=lambda: toast.rename(hidden))
+        runner.restart_ours_after_crash(server, wire.client, before_restart=hide_toast)
         wire.sock = server["sock"]
         wire.query(sql, rows=expected, tag="SELECT 2")
         wire.query(page, rows=expected[:1], tag="SELECT 1")
         wire.query(arithmetic, rows=expected[1:], tag="SELECT 1")
         wire.query(having_page, rows=expected[1:], tag="SELECT 1")
+        wire.query(HEAP_GROUP_TEXT, rows=[("-8", None)], fields=[("id", 21), ("n", 20)], tag="SELECT 1")
+        wire.query(HEAP_GROUP_TEXT.replace("id BETWEEN -8 AND -7", "id=4"), state="XX000", tag=None)
         wire.query("SELECT id,octet_length(details),count(*) FROM grouped_external GROUP BY id,details ORDER BY id",
                    state="XX000", tag=None)
         assert not toast.exists(), toast
     finally:
-        if hidden.exists():
-            runner.restart_ours_after_crash(server, wire.client, before_restart=lambda: hidden.rename(toast))
+        if hidden.exists() or heap_hidden.exists():
+            runner.restart_ours_after_crash(server, wire.client, before_restart=restore_toast)
             wire.sock = server["sock"]
     wire.query("SELECT id,octet_length(details),count(*) FROM grouped_external GROUP BY id,details ORDER BY id",
                rows=[("1", "20000", "1"), ("2", "20400", "1")], tag="SELECT 2")
+    wire.query(HEAP_GROUP_TEXT.replace("id BETWEEN -8 AND -7", "id=4"),
+               rows=[("4", "40000")], fields=[("id", 21), ("n", 20)], tag="SELECT 1")
 
 
 def main():
@@ -386,6 +469,7 @@ def main():
         peer_wire = Wire(client, peer, extended)
         check_group_page(wire, peer_wire, reference=reference)
         check_group_range(wire, peer_wire, reference=reference)
+        check_heap_group_filter(wire, peer_wire, reference=reference)
         if not reference and os.getenv("GROUPED_PRIMARY_KEY_RECOVERY"):
             check_recovery(wire, server)
     print("Grouped primary key and dependent columns passed", "extended" if extended else "simple")

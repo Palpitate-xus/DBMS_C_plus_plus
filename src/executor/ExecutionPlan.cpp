@@ -114,6 +114,7 @@ static size_t sortWorkMemBytes();
 static std::optional<StorageEngine::IntegerPartitionFilter> groupedIntegerPredicate(
     const Expr*, const QueryColumnBinding&, const PreparedQuery*);
 static bool matchesIntegerIntervals(const StorageEngine::IntegerPartitionFilter&, int64_t);
+static std::optional<StoredIntegerField> storedIntegerField(const TableSchema&, size_t);
 
 static std::string trimExec(const std::string& value) {
     const size_t first = value.find_first_not_of(" \t\r\n");
@@ -1512,6 +1513,7 @@ class PreparedAggregateOp final : public Operator {
         StorageEngine::IntegerPartitionFilter filter;
     };
     std::vector<IntegerHavingTerm> inputIntegerHaving_;
+    const TableScanOp* integerHavingScan_ = nullptr;
     uint64_t inputHavingRejected_ = 0;
 
     bool groupedBoolean(const Expr* expression) const {
@@ -2131,14 +2133,15 @@ class PreparedAggregateOp final : public Operator {
                         term.column->binding->sourceOrdinal, term.column->binding->columnOrdinal, term.column)
                         : state_->evaluate(term.predicate, row);
                     return value.isNull || value.asBool() != term.expected;
-                }) || std::any_of(inputIntegerHaving_.begin(), inputIntegerHaving_.end(),
+                }) || ((!integerHavingScan_ || !integerHavingScan_->filtersGroupedIntegers()) &&
+                    std::any_of(inputIntegerHaving_.begin(), inputIntegerHaving_.end(),
                     [&](const IntegerHavingTerm& term) {
                         const auto value = state_->execution->readSourceColumn(
                             row, term.key->sourceOrdinal, term.key->columnOrdinal);
                         if (value.isNull) return !term.filter.matchesNull;
                         const auto key = integerSortKey(value);
                         return key && !matchesIntegerIntervals(term.filter, *key);
-                    })) {
+                    }))) {
                 ++inputHavingRejected_;
                 continue;
             }
@@ -2282,7 +2285,7 @@ class PreparedAggregateOp final : public Operator {
     }
 
 public:
-    PreparedAggregateOp(OpPtr child, std::shared_ptr<PreparedSelectState> state)
+    PreparedAggregateOp(OpPtr child, std::shared_ptr<PreparedSelectState> state, TableScanOp* heap)
         : child_(std::move(child)), state_(std::move(state)) {
         // Only simple key values can be compared before grouping. A
         // subtotal that omits a key must see a synthesized NULL instead.
@@ -2291,6 +2294,17 @@ public:
             std::all_of(state_->groupKeys.begin(), state_->groupKeys.end(),
                 [](const auto& key) { return key.inputColumn.has_value(); }))
             collectInputHaving(state_->select().having.get());
+        if (heap && !inputIntegerHaving_.empty()) {
+            std::vector<TableScanOp::GroupedIntegerRestriction> restrictions;
+            for (const auto& term : inputIntegerHaving_) {
+                const auto column = term.key->columnOrdinal;
+                const auto stored = storedIntegerField(state_->schema, column);
+                if (term.key->sourceOrdinal != state_->sourceOrdinal || !stored) return;
+                restrictions.push_back({column, state_->schema.cols[column].dataName, *stored, term.filter});
+            }
+            heap->filterGroupedIntegers(state_->schema.physicalRelationId, std::move(restrictions));
+            integerHavingScan_ = heap;
+        }
     }
     bool open() override {
         OpenInstrument instrument(this); clearError(); emitted_ = loaded_ = false;
@@ -2438,7 +2452,8 @@ public:
         }
         if (state_->redundantGroupKeys)
             result.emplace("redundantGroupKeys", std::to_string(state_->redundantGroupKeys));
-        if (!inputHaving_.empty() || !inputIntegerHaving_.empty())
+        if (!inputHaving_.empty() || (!inputIntegerHaving_.empty() &&
+            (!integerHavingScan_ || !integerHavingScan_->filtersGroupedIntegers())))
             result.emplace("groupInputRowsRejected", std::to_string(inputHavingRejected_));
         return result;
     }
@@ -9012,7 +9027,7 @@ static std::vector<bool> storedGroupingColumns(const SelectStmt& select, const T
             !field.isVariableLength && !field.generatedKind && field.domainName.empty() &&
             ExprHelper::canonicalResultTypeName(field.dataType) == "boolean";
         if (!storedBoolean && (!boundStoredPredicateColumn(&column, schema, source) ||
-            (!effectiveKeys && !storedIntegerField(schema, index)))) return false;
+            (!effectiveKeys && !select.having && !storedIntegerField(schema, index)))) return false;
         columns[index] = true;
         return true;
     };
@@ -10145,17 +10160,29 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         bindStoredProjection(static_cast<TableScanOp&>(*fallback));
     } else if (sampledHeap && !state->projectedPhysicalColumns.empty())
         bindStoredProjection(static_cast<TableScanOp&>(*source));
+    TableScanOp* groupedIntegerScan = nullptr;
     if (!state->sourceContexts && !state->groupSets.empty() && state->groupedChildren.empty() &&
-        supportsStoredAggregateHeap(sourceSchema) && sourceSchema.hasVariableLength()) {
+        supportsStoredAggregateHeap(sourceSchema)) {
         TableScanOp* groupedScan = nullptr;
         if (typeid(*source) == typeid(TableScanOp)) groupedScan = static_cast<TableScanOp*>(source.get());
         if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(source.get())) groupedScan = filtered->tableScan();
         if (groupedScan && groupedScan->tableName() == sourceSchema.tablename) {
-            const auto* effectiveKeys = state->redundantGroupKeys ? &state->groupKeys : nullptr;
-            auto projection = storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, effectiveKeys);
-            if (!projection.empty()) {
-                state->projectedPhysicalColumns = std::move(projection);
-                bindStoredProjection(*groupedScan);
+            if (sourceSchema.hasVariableLength()) {
+                const auto* effectiveKeys = state->redundantGroupKeys ? &state->groupKeys : nullptr;
+                auto projection = storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, effectiveKeys);
+                if (!projection.empty()) {
+                    state->projectedPhysicalColumns = std::move(projection);
+                    bindStoredProjection(*groupedScan);
+                }
+            }
+            if (select->having) {
+                // Only predicates with total stored integer or NULL tests
+                // can be reordered before WHERE on the physical scan.
+                const auto where = bindStoredWhere(*engine, dbname, sourceSchema, state->sourceOrdinal,
+                                                   select->whereClause.get());
+                if (where && std::all_of(where->begin(), where->end(), [](const auto& predicate) {
+                        return predicate.integer || predicate.readsOnlyNullness();
+                    })) groupedIntegerScan = groupedScan;
             }
         }
     }
@@ -10227,7 +10254,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     } else {
         if (select->whereClause) root = std::make_unique<PreparedFilterOp>(std::move(root), state);
         if (!state->groupSets.empty() || !state->aggregates.empty() || select->having)
-            root = std::make_unique<PreparedAggregateOp>(std::move(root), state);
+            root = std::make_unique<PreparedAggregateOp>(std::move(root), state, groupedIntegerScan);
     }
     if (aggregateScan)
         root = std::make_unique<PreparedStoredAggregateOp>(std::move(root), aggregateScan, state,
@@ -11749,15 +11776,26 @@ void TableScanOp::setTableSample(HeapSample::Method method, std::function<HeapSa
     sample_ = std::move(sample);
 }
 
+void TableScanOp::filterGroupedIntegers(uint64_t relationId,
+                                       std::vector<GroupedIntegerRestriction> restrictions) {
+    groupedFilterRelation_ = relationId;
+    groupedIntegerRestrictions_ = std::move(restrictions);
+}
+
 std::string TableScanOp::preparedPlanNodeName() const {
     return sample_ ? "Sample Scan" : "";
 }
 
 std::map<std::string, std::string> TableScanOp::preparedPlanAttributes() const {
-    if (!sampleMethod_) return {};
-    return {{"relation", tablename_},
-            {"samplingMethod", *sampleMethod_ == HeapSample::Method::System ? "system" : "bernoulli"},
-            {"samplePagesRead", std::to_string(samplePagesRead_)}};
+    std::map<std::string, std::string> attributes;
+    if (sampleMethod_) {
+        attributes.emplace("relation", tablename_);
+        attributes.emplace("samplingMethod", *sampleMethod_ == HeapSample::Method::System ? "system" : "bernoulli");
+        attributes.emplace("samplePagesRead", std::to_string(samplePagesRead_));
+    }
+    if (!groupedIntegerRestrictions_.empty())
+        attributes.emplace("heapGroupRowsRejected", std::to_string(heapGroupRowsRejected_));
+    return attributes;
 }
 
 bool TableScanOp::open() {
@@ -11770,6 +11808,8 @@ bool TableScanOp::open() {
     }
     tableLockHeld_ = true;
     tbl_ = engine_->getTableSchema(dbname_, tablename_);
+    heapGroupRowsRejected_ = 0;
+    groupedIntegerFiltersActive_ = false;
     if (projectedSchema_) {
         const auto& planned = *projectedSchema_;
         if (!supportsStoredAggregateHeap(tbl_) || tbl_.physicalRelationId != planned.physicalRelationId ||
@@ -11805,6 +11845,12 @@ bool TableScanOp::open() {
     if ((!partitioned || sample || scanPartitionsOnDemand_ || partitions) && !enforcePolicy) {
         cursor_ = engine_->beginHeapScanUsingSchema(dbname_, tablename_, tbl_,
             nullptr, partitioned, partitions ? &*partitions : nullptr, sample ? &*sample : nullptr);
+        groupedIntegerFiltersActive_ = cursor_ && !groupedIntegerRestrictions_.empty() &&
+            tbl_.physicalRelationId == groupedFilterRelation_ && supportsStoredAggregateHeap(tbl_) &&
+            std::all_of(groupedIntegerRestrictions_.begin(), groupedIntegerRestrictions_.end(), [&](const auto& term) {
+                const auto field = storedIntegerField(tbl_, term.column);
+                return field && *field == term.field && tbl_.cols[term.column].dataName == term.name;
+            });
         return true;
     }
     bool toastFailed = false;
@@ -11982,15 +12028,40 @@ bool TableScanOp::nextForProjection(std::string& raw, const detail::StoredRowPro
     return nextRow(raw, &projection, &cells, &nulls);
 }
 
+bool TableScanOp::rejectsGroupedInput(const HeapScanRow& row) {
+    if (row.nulls.size() != tbl_.len()) {
+        groupedIntegerFiltersActive_ = false;
+        return false;
+    }
+    for (const auto& term : groupedIntegerRestrictions_) {
+        if (row.nulls[term.column]) {
+            if (!term.values.matchesNull) return true;
+            continue;
+        }
+        const auto key = term.field.read(row.data);
+        if (!key) {
+            groupedIntegerFiltersActive_ = false;
+            return false;
+        }
+        if (!matchesIntegerIntervals(term.values, *key)) return true;
+    }
+    return false;
+}
+
 bool TableScanOp::nextRow(std::string& outRow, const detail::StoredRowProjection* projection,
                           std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly,
                           bool storedInputsOnly) {
     NextInstrument rtInstr_(this);  // EXPLAIN ANALYZE per-node stats
     if (cursor_) {
         HeapScanRow row;
-        if (!cursor_->next(row)) {
+        bool found = cursor_->next(row);
+        while (found && groupedIntegerFiltersActive_ && rejectsGroupedInput(row)) {
+            ++heapGroupRowsRejected_;
+            found = cursor_->next(row);
+        }
+        if (!found) {
             if (!statsRecorded_) {
-                recordTableScan(dbname_, tablename_, pos_, false, !prunedPartitions_);
+                recordTableScan(dbname_, tablename_, pos_ + heapGroupRowsRejected_, false, !prunedPartitions_);
                 statsRecorded_ = true;
             }
             return false;
@@ -12055,7 +12126,7 @@ void TableScanOp::close() {
     if (partialScan) {
         // Publish before releasing the relation token: DROP/recreate must
         // not reset statistics between our unlock and this publication.
-        try { recordTableScan(dbname_, tablename_, pos_, false, false); }
+        try { recordTableScan(dbname_, tablename_, pos_ + heapGroupRowsRejected_, false, false); }
         catch (...) { statsFailure = std::current_exception(); }
     }
     if (tableLockHeld_) {
@@ -19522,8 +19593,10 @@ static CostEstimate explainOp(Operator* op, int indent,
             engine, dbname, scan->tableName()));
         est.rows = rows;
         est.cost = rows * 1.0;
-        out += prefix + "TableScan(table=" + scan->tableName() + ")" +
-               costRowsStr(est, opts) + "\n";
+        out += prefix + "TableScan(table=" + scan->tableName();
+        for (const auto& [name, value] : scan->preparedPlanAttributes())
+            out += ", " + name + "=" + value;
+        out += ")" + costRowsStr(est, opts) + "\n";
 
     } else if (auto* idx = dynamic_cast<IndexScanOp*>(op)) {
         const double rows=estimateEqualityIndexRows(engine,dbname,*idx);
@@ -19829,6 +19902,8 @@ static std::pair<std::string, CostEstimate> explainOpJson(Operator* op,
         est.cost = rows * 1.0;
         json += "\"nodeType\":\"TableScan\",";
         json += "\"table\":\"" + jsonEscape(scan->tableName()) + "\",";
+        for (const auto& [name, value] : scan->preparedPlanAttributes())
+            json += "\"" + jsonEscape(name) + "\":\"" + jsonEscape(value) + "\",";
         json += jsonCostRows(est, opts);
         json += "\"children\":[]";
 

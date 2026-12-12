@@ -19,6 +19,7 @@
 #include "expression/prepared_query_execution.h"
 #include "common/QueryHostProvider.h"
 #include "executor/window_frame.h"
+#include "storage/StoredIntegerField.h"
 
 namespace dbms {
 
@@ -323,6 +324,14 @@ public:
     void close() override;
     const std::string& tableName() const { return tablename_; }
     void setTableSample(HeapSample::Method method, std::function<HeapSample()> sample);
+    struct GroupedIntegerRestriction {
+        size_t column;
+        std::string name;
+        StoredIntegerField field;
+        StorageEngine::IntegerPartitionFilter values;
+    };
+    void filterGroupedIntegers(uint64_t relationId, std::vector<GroupedIntegerRestriction> restrictions);
+    bool filtersGroupedIntegers() const { return groupedIntegerFiltersActive_; }
     std::string preparedPlanNodeName() const override;
     std::map<std::string, std::string> preparedPlanAttributes() const override;
     // RID of the row emitted by the last next() call (0 before first).
@@ -366,6 +375,10 @@ private:
     bool scanPartitionsOnDemand_ = false;
     bool readVisibleRowsOnly_ = false;
     bool readProjectedInputs_ = false;
+    uint64_t groupedFilterRelation_ = 0;
+    std::vector<GroupedIntegerRestriction> groupedIntegerRestrictions_;
+    bool groupedIntegerFiltersActive_ = false;
+    size_t heapGroupRowsRejected_ = 0;
     std::shared_ptr<const TableSchema> projectedSchema_;
     std::vector<bool> projectedToastColumns_;
     bool lastBufferedNullsValid_ = false;
@@ -373,6 +386,7 @@ private:
     int64_t lastRid_ = 0;
     bool statsRecorded_ = false;
     bool tableLockHeld_ = false;
+    bool rejectsGroupedInput(const HeapScanRow& row);
 };
 
 // ParallelTableScan: partition a non-partitioned heap by page ranges.  It
