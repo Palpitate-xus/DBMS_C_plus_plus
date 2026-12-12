@@ -5618,6 +5618,8 @@ SHOW MAINTENANCE JOB 1;
 CANCEL MAINTENANCE JOB 1;
 ```
 
+<a id="copy-batch"></a>
+
 ### 用客户端复制数据
 
 `COPY ... FROM STDIN` 和 `COPY ... TO STDOUT` 通过当前连接传输数据。表名可以写出所属模式。`pg_type` 有同名表时，`COPY` 按 `search_path` 选择系统、用户或当前连接的临时表。在只读事务中，导入只能写到实际选中的临时表。
@@ -5626,6 +5628,10 @@ CANCEL MAINTENANCE JOB 1;
 COPY public.users (id, name) FROM STDIN;
 COPY pg_catalog.pg_type (oid, typname) TO STDOUT;
 ```
+
+一次导入可以分多条网络消息发送。即使最后一行主键重复，也会撤销这次导入的全部记录。在显式事务中，可以先执行 `SAVEPOINT before_load`，导入出错后执行 `ROLLBACK TO SAVEPOINT before_load`，保留保存点之前的修改。
+
+客户端和服务器文件复制成功后，客户端会收到实际行数，例如 `COPY 320`。导入时，触发器跳过的行不计入这个数字。服务器文件导出默认带列名，列名行也不计入结果。[回滚与重启测试](test-report.md#copy-batch-20261212) · [导入耗时](performance-report-2026-10-30.md#copy-batch-cost-20261212)
 
 导出系统 `pg_type` 时需要列出受支持的列。函数引用列、整张系统表导出以及系统表导入仍不支持。服务器文件复制遵循同一选表顺序，系统表文件复制会在打开文件前报错。[验证范围](test-report.md#copy-relation-selection-20261122)
 

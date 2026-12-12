@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 批量导入与失败回滚
+
+`COPY FROM STDIN` 和服务器文件导入沿用整条语句的回滚机制，减少重复复制事务锁的开销。服务器文件复制也会给客户端返回实际行数。二进制复制、服务器文件格式和完整保存点语义仍有差距。`DML-06`、`TXN-05`、`PROTO-06` 保持部分完成。[测试](test-report.md#copy-batch-20261212) · [性能](performance-report-2026-10-30.md#copy-batch-cost-20261212)
+
 ## 2026-12-12 · 带地区名的时间输入
 
 `TYPE-06` 和 `PROTO-04` 保持部分完成。现在可以用带日期的地区时间查询 `TIMETZ` 列，传入文本参数，或在当前连接的时区下写入。仍缺少完整的 PostgreSQL 时区缩写表、日期输入语法和超大 POSIX 偏移支持。[测试与差异](test-report.md#timetz-zones-20261212) · [查询耗时](performance-report-2026-10-30.md#timetz-zones-cost-20261212)
