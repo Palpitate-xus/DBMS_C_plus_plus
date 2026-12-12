@@ -1775,6 +1775,7 @@ static Oid registerViewInCatalog(
         relation.relname = logicalName;
         relation.relnamespace = namespaceOid;
         relation.relkind = 'v';
+        if (logicalSchema.rfind("pg_temp_", 0) == 0) relation.relpersistence = 't';
         relation.relnatts = static_cast<int16_t>(attributes.size());
         const auto ownerRole = authCatalog().getAuthIdByName(owner);
         if (ownerRole) relation.relowner = ownerRole->oid;
@@ -14388,6 +14389,20 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
         return true;
     }
     std::string schemaName = qualifiedName.schema;
+    const auto* options = dynamic_cast<const CreateViewWithOptionsStmt*>(stmt);
+    const auto ownTemp = sessionTempSchemaName(s);
+    const bool temporary = (options && options->temporary) ||
+        schemaName == "pg_temp" || schemaName == ownTemp;
+    if (temporary) {
+        if (!schemaName.empty() && schemaName != "pg_temp" && schemaName != ownTemp) {
+            if (!g_engine.schemaExists(s.currentDB, schemaName))
+                throw DbError("3F000", "schema does not exist: " + schemaName);
+            throw DbError("42P16", "cannot create temporary relation in non-temporary schema");
+        }
+        schemaName = ownTemp;
+    } else if (schemaName.rfind("pg_temp_", 0) == 0) {
+        throw DbError("0A000", "cannot create relations in another session's temporary schema");
+    }
     if (schemaName.empty()) {
         std::vector<std::string> searchPath;
         std::string canonicalSearchPath;
@@ -14414,7 +14429,7 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
     }
     viewname = schemaName == "public" ? qualifiedName.name
                                          : schemaName + "." + qualifiedName.name;
-    if (!g_engine.schemaExists(s.currentDB, schemaName)) {
+    if (!temporary && !g_engine.schemaExists(s.currentDB, schemaName)) {
         std::cout << "ERROR: schema \"" << schemaName
                   << "\" does not exist (SQLSTATE 3F000)" << std::endl;
         return true;
@@ -14534,6 +14549,10 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
     std::vector<PgAttributeRow> outputAttributes;
     try {
         catalog = &g_engine.catalogService().get(s.currentDB);
+        if (temporary && !catalog->getTempNamespace(s.pid)) {
+            txn.markSnapshotDirty();
+            catalog->createTempNamespace(s.pid);
+        }
         outputAttributes = viewCatalogAttributes(*catalog, output);
         const auto viewNamespace =
             catalog->getNamespaceByName(schemaName);
@@ -14656,6 +14675,7 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
         txn.recordCreate(DdlObjectKind::View, viewname);
     }
     if (!txn.commit()) return true;
+    if (temporary) s.tempNamespaceCreated = true;
     std::cout << "CREATE VIEW succeeded"
               << (baseTable.empty() ? "" : " (updatable)")
               << (checkOption.empty() ? "" : " [with check option " + checkOption + "]")
@@ -14982,28 +15002,27 @@ bool DdlExecutor::executeDropView(const DropStmt* stmt, Session& s) {
         std::cout << "ERROR: invalid view name" << std::endl;
         return true;
     }
+    const auto ownTemp = sessionTempSchemaName(s);
+    if (qualifiedView.schema == "pg_temp") qualifiedView.schema = ownTemp;
+    if (qualifiedView.schema.rfind("pg_temp_", 0) == 0 && qualifiedView.schema != ownTemp)
+        throw DbError("0A000", "cannot drop relations in another session's temporary schema");
     std::string viewName = qualifiedView.schema.empty()
         ? qualifiedView.name
         : qualifiedView.schema + "." + qualifiedView.name;
-    std::vector<std::string> catalogSearchPath;
-    std::vector<std::string> rawSearchPath;
-    std::string canonicalSearchPath;
-    if (!dbms::parseSessionSearchPath(
-            s.searchPath, rawSearchPath, canonicalSearchPath)) {
-        rawSearchPath = {"public"};
-    }
-    for (const auto& rawSchema : rawSearchPath) {
-        const std::string schema = dbms::expandSessionSearchPathEntry(
-            rawSchema, s.username);
-        if (g_engine.schemaExists(s.currentDB, schema)) {
-            catalogSearchPath.push_back(schema);
-        }
-    }
+    auto catalogSearchPath = effectiveRelationSearchPath(&s);
+    catalogSearchPath.erase(std::remove_if(catalogSearchPath.begin(), catalogSearchPath.end(),
+        [&](const auto& schema) { return schema.rfind("pg_temp_", 0) == 0 && schema != ownTemp; }),
+        catalogSearchPath.end());
     CatalogManager* catalog = nullptr;
     std::optional<PgClassRow> relation;
     try {
         catalog = &g_engine.catalogService().get(s.currentDB);
-        relation = catalog->resolveRelationSnapshot(rawViewName, catalogSearchPath);
+        if (qualifiedView.schema == ownTemp) {
+            if (auto ns = catalog->getTempNamespace(s.pid))
+                relation = catalog->getClassByName(qualifiedView.name, ns->oid);
+        } else {
+            relation = catalog->resolveRelationSnapshot(rawViewName, catalogSearchPath);
+        }
         if (relation && relation->relkind == 'v') {
             const auto namespaceRow =
                 catalog->getNamespace(relation->relnamespace);

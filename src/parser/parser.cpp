@@ -6414,7 +6414,10 @@ ParseResult SQLParser::parseCreate(const std::string& sql) {
             }
         } else if (kw == "view") {
             r.stmt = parseCreateView(tokens, pos);
-            if (r.stmt) static_cast<CreateViewStmt*>(r.stmt.get())->replace = isReplace;
+            if (auto* view = dynamic_cast<CreateViewWithOptionsStmt*>(r.stmt.get())) {
+                view->replace = isReplace;
+                view->temporary = isTemp;
+            }
         } else if (kw == "database") {
             r.stmt = parseCreateDatabase(tokens, pos);
         } else if (kw == "schema") {
