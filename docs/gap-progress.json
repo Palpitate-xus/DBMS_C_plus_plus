@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Resolve TIMETZ offsets from dates, regions and session time zones",
+      "gap_ids": ["TYPE-06", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/common/ZonedClockInput.cpp", "src/commands/TableManage.cpp", "src/executor/ExecutionPlan.cpp", "src/expression/ExprEvaluator.cpp", "src/network/NetworkServer.cpp", "docs/compatibility-contract.md", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/temporal_storage_codec_test.cpp", "tests/timetz_precision_protocol_e2e_test.py", "tests/timetz_storage_protocol_e2e_test.py", "tests/timetz_index_protocol_e2e_test.py", "tests/timetz_binary_result_protocol_e2e_test.py"],
+      "verification": [
+        "Compare 300 clock pairs in 12 zones and 512 SQL cases with PostgreSQL 18.6. Check all 115199 representable offsets.",
+        "Check text parameters, binary results, rollback, restart and indexed comparisons. Twelve inherited array error cases still fail.",
+        "Compare indexed and unindexed reads on 8192 rows. Only numeric offsets support a comparison with the previous revision."
+      ]
+    },
+    {
       "issue": "2026-12-12 Seek sparse signed integer ranges in secondary B-tree indexes",
       "gap_ids": ["IDX-03", "OPT-01"],
       "status": "partial",

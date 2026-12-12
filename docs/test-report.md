@@ -2,6 +2,21 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="timetz-zones-20261212"></a>
+
+## 2026-12-12 · 带时区的时间能否正确写入和查回
+
+**同一个纽约时间，冬天和夏天的偏移相差一小时。** 用日期和地区名查询，结果与直接写出数字偏移一致。切换连接时区、回滚、重启、重建或删除索引后，已存值仍保留原偏移。[使用示例](MANUAL.md#timetz-zones) · [查询耗时](performance-report-2026-10-30.md#timetz-zones-cost-20261212)
+
+- [时间编码](../tests/temporal_storage_codec_test.cpp)通过 116,123 项检查，其中 115,199 项逐秒检查全部可存偏移的读写。
+- [精度与参数](../tests/timetz_precision_protocol_e2e_test.py) 146 项、[存储](../tests/timetz_storage_protocol_e2e_test.py) 60 项、[索引](../tests/timetz_index_protocol_e2e_test.py) 48 项、排序翻页 81 项、表达式投影 96 项、区间查询 56 项均通过。地区时间覆盖夏令时开始时跳过的时刻和结束时重复的时刻。重启和执行计划检查只针对本库。
+- 以 1266 为随机种子，在 12 个时区各取 25 组日期和时间，小数位数轮换取 0 到 6。分别指定地区名和省略地区名，300 组结果与 PostgreSQL 18.6 一致。另用启用预备事务的 PostgreSQL 18.6 复测 [512 组 SQL](../tests/compat/cases)，全部通过。
+- [二进制结果](../tests/timetz_binary_result_protocol_e2e_test.py)共 2,563 项。与 `bd74f646` 相比，失败从 34 项降到 12 项。新增的 201 项时间检查均通过。剩余 12 项来自复用的数组用例，数组形状或位数不匹配时，本库先发送列信息再报错。两个时间转换测试也在这 12 项上失败。以上 7 个 `timetz` 测试程序在 PostgreSQL 18.6 上均通过。
+
+本次针对时间相关的 19 个协议程序复测，16 个通过，3 个仍失败。[上次全量测试](#regression-20261212)的统计单独保留。偏移上限、跨午夜事务和时区规则的限制见[兼容性说明](compatibility-contract.md)。
+
+实现参考了 [PostgreSQL 的时间输入规则](https://www.postgresql.org/docs/18/datatype-datetime.html)。[SQLite 日期函数](https://sqlite.org/lang_datefunc.html)会将带偏移的输入换算为 UTC，[DuckDB 的时区处理](https://duckdb.org/docs/stable/sql/functions/timestamptz.html)使用 ICU 获取地区规则。本库用 ICU 确定指定日期的偏移，保存本地时间和偏移，查询时仍能读回原来的写法所表示的时间。
+
 <a id="regression-20261212"></a>
 
 ## 2026-12-12 · 全量回归与修复后复测

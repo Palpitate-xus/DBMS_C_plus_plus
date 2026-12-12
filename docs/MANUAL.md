@@ -1120,6 +1120,17 @@ SELECT '北京'::name, ARRAY['京', '北京']::name[];
 SELECT '14:30:00.125+05:30'::timetz(2);  -- 14:30:00.13+05:30
 ```
 
+<a id="timetz-zones"></a>
+
+输入地区名时，请同时给出日期。纽约冬天和夏天的 8 点半，对应的 UTC 偏移相差一小时。
+
+```sql
+SELECT '2024-01-01 08:30 America/New_York'::timetz;  -- 08:30:00-05
+SELECT '2024-07-01 08:30 America/New_York'::timetz;  -- 08:30:00-04
+```
+
+只给时间时，数据库使用当前连接的时区。若没有给日期，需要根据夏令时判断偏移时，使用输入时当地的日期。`EST` 等固定缩写全年使用相同偏移。普通数字偏移 `+05:30` 表示当地时间比 UTC 快 5 小时 30 分钟。POSIX 写法 `UTC+05:30` 的方向相反，得到 `-05:30`。建议直接写数字偏移来避免混淆。
+
 新建的 `TIMETZ` 列保存本地时钟和 UTC 偏移。写入时按列声明的小数位数舍入，读取、筛选和排序时保留原偏移。排序先比较换算成 UTC 的时钟，再比较向西偏移的秒数。数据库支持文本与二进制查询结果，声明为 `TIMETZ` 的标量参数也可用这两种格式发送。
 
 ```sql
@@ -1155,7 +1166,7 @@ WHERE local_time IS NOT NULL
 ORDER BY local_time DESC FETCH FIRST 10 ROWS WITH TIES;
 ```
 
-省略偏移时从会话时区推断、命名时区输入和完整数组支持仍有差距。旧表的迁移边界见[打包与部署](PACKAGING.md#时间列存储与版本边界)和[测试报告](test-report.md#timetz-storage-20261123)。
+日期和地区名仅用于确定偏移，不随列值保存。固定缩写、日期格式和数组输入尚未覆盖 PostgreSQL 的全部用法。详见[时区测试](test-report.md#timetz-zones-20261212)。旧表的迁移边界见[打包与部署](PACKAGING.md#时间列存储与版本边界)和[测试报告](test-report.md#timetz-storage-20261123)。
 
 ### 二进制类型
 | 类型 | 说明 |

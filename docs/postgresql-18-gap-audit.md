@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 带地区名的时间输入
+
+`TYPE-06` 和 `PROTO-04` 保持部分完成。现在可以用带日期的地区时间查询 `TIMETZ` 列，传入文本参数，或在当前连接的时区下写入。仍缺少完整的 PostgreSQL 时区缩写表、日期输入语法和超大 POSIX 偏移支持。[测试与差异](test-report.md#timetz-zones-20261212) · [查询耗时](performance-report-2026-10-30.md#timetz-zones-cost-20261212)
+
 ## 2026-12-12 · 按数值查找相隔很远的编号
 
 普通单列整数索引支持按数值查找区间，正向或反向读完同一编号的全部记录。范围很宽但实际记录很少时，可跳过不存在的编号。按批次翻页仍需为下一批重新查找索引。大范围的成本估计、跨列索引组合和一般排序计划选择仍有差距。`IDX-03`、`OPT-01` 保持部分实现。[测试](test-report.md#signed-secondary-range-20261212) · [性能](performance-report-2026-10-30.md#signed-secondary-range-cost-20261212)
