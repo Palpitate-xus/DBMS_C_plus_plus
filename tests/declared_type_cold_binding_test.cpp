@@ -4,13 +4,14 @@
 #include "common/DbError.h"
 #include "utils/Session.h"
 #include "test_utils.h"
+#include "cold_catalog_fixture.h"
 #include <iostream>
 extern dbms::StorageEngine g_engine;
 int main() {
     using namespace dbms;
     TypeRegistry::instance().bootstrap();
     const auto database=testDbPath("declared_type_cold_binding");
-    if(g_engine.createDatabase(database)!=DBStatus::OK)return 2;
+    if(!dbms::test::createColdCatalogFixture(g_engine,database))return 2;
     auto* previous=currentSession();Session session;session.currentDB=database;session.username="testuser";
     setCurrentSession(&session);
     struct Restore {Session* prior;~Restore(){setCurrentSession(prior);}} restore{previous};

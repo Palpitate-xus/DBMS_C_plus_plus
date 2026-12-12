@@ -32,9 +32,9 @@ int main() {
     const auto* doubleArray = catalog.findAttribute(relation->oid,"d");
     const auto* scalar = catalog.findAttribute(relation->oid,"x");
     assert(realArray && doubleArray && scalar);
-    std::cerr << "REAL_ARRAY_SCALAR_OIDS " << realArray->atttypid << ' ' << doubleArray->atttypid << ' ' << scalar->atttypid << '\n';
+    std::cerr << "REAL_ARRAY_AND_SCALAR_OIDS " << realArray->atttypid << ' ' << doubleArray->atttypid << ' ' << scalar->atttypid << '\n';
     assert(realArray->attnum==1 && doubleArray->attnum==2 && scalar->attnum==3);
-    assert(realArray->atttypid==700 && doubleArray->atttypid==701 && scalar->atttypid==700);
+    assert(realArray->atttypid==1021 && doubleArray->atttypid==1022 && scalar->atttypid==700);
     assert(g_engine.insertRow(database,"t",{{"r",std::nullopt},{"d",std::nullopt},{"x",std::nullopt}})==DBStatus::OK);
     assert(g_engine.insertRow(database,"t",{{"r","{1.25,2.5}"},{"d","{1.25,2.5}"},{"x","1.5"}})==DBStatus::OK);
     auto result = QueryPlanner::executePlanChecked(QueryPlanner::buildPreparedSelectPlan(

@@ -37,7 +37,7 @@ int main() {
             {"=v X'1'",{"8"}}, {"=v x'1'",{"8"}},
             {"=v B''",{"6"}}, {"=v X''",{"6"}},
             {"<v B'01'",{"3","4","5","6","8"}},
-            {">v B'01'",{"1"}}, {"=v 01",{"2","7"}},
+            {">v B'01'",{"1"}}, {"=v 01",{"1"}},
             {"=v '01'",{"2","7"}}}) {
         auto rows = sqlQuery({control.first});
         for(auto& row:rows)while(!row.empty() && row.back()==' ')row.pop_back();
@@ -45,6 +45,9 @@ int main() {
         std::cerr << "[BIT stored] " << control.first << " rows=" << rows.size() << '\n';
         assert(rows==control.second);
     }
+    // The SQL adapter normalizes numeric 01 to 1. The data-only API
+    // preserves the original two bits, like a quoted literal.
+    assert(g_engine.query(db,"bits",{"=v 01"},{"id"}) == std::vector<std::string>({"2 ","7 "}));
     for(const auto& literal:{"B'02'","X'g'"}) {
         bool failed=false;
         try {(void)sqlQuery({std::string("=v ")+literal});}

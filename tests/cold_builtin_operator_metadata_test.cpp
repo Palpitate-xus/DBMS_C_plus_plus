@@ -5,6 +5,7 @@
 #include "expression/prepared_query_execution.h"
 #include "parser/ast.h"
 #include "test_utils.h"
+#include "cold_catalog_fixture.h"
 #include <filesystem>
 #include <iostream>
 extern dbms::StorageEngine g_engine;
@@ -46,13 +47,9 @@ int main() {
         ++checked;failed+=!pass;std::cout<<"COLD_OPERATOR "<<role<<" pass="<<pass<<'\n';
     };
     const auto database=testDbPath("cold_builtin_operator");
-    const auto created=g_engine.createDatabase(database);
-    require(created==DBStatus::OK,"create isolated database");
-    if (created!=DBStatus::OK) return 1;
-    // CREATE DATABASE now publishes the builtins. Exercise cold binding
-    // against an isolated data directory without a catalog image.
-    g_engine.catalogService().evict(database);
-    std::filesystem::remove_all(g_engine.dbPath(database)/"pg_catalog");
+    const bool created=dbms::test::createColdCatalogFixture(g_engine,database);
+    require(created,"create isolated database");
+    if (!created) return 1;
     const auto cold=g_engine.catalogService().metadataSnapshot(database);
     const auto catalogPath=g_engine.dbPath(database)/"pg_catalog";
     const auto directoryBefore=std::filesystem::exists(catalogPath);

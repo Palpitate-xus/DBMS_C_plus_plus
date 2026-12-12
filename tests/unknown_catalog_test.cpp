@@ -2,6 +2,7 @@
 #include "catalog/declared_type.h"
 #include "commands/TableManage.h"
 #include "test_utils.h"
+#include "cold_catalog_fixture.h"
 #include <algorithm>
 #include <cassert>
 #include <filesystem>
@@ -23,7 +24,7 @@ int main() {
     };
     StorageEngine local;
     const auto database=testDbPath("unknown_catalog");
-    assert(local.createDatabase(database)==DBStatus::OK);
+    assert(dbms::test::createColdCatalogFixture(local,database));
     CatalogManager::MetadataSnapshot cold;
     cold.types=CatalogManager::builtinTypeRows();cold.namespaces=CatalogManager::builtinNamespaceRows();
     check(cold);

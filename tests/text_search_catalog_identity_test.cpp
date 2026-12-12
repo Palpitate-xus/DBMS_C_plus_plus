@@ -2,6 +2,7 @@
 #include "catalog/declared_type.h"
 #include "commands/TableManage.h"
 #include "test_utils.h"
+#include "cold_catalog_fixture.h"
 #include <algorithm>
 #include <cassert>
 #include <filesystem>
@@ -12,7 +13,7 @@ int main() {
     using namespace dbms;
     TypeRegistry::instance().bootstrap();
     const std::string name="text_search_catalog_identity",database=testDbPath(name);
-    cleanupTestDb(name);assert(g_engine.createDatabase(database)==DBStatus::OK);
+    cleanupTestDb(name);assert(dbms::test::createColdCatalogFixture(g_engine,database));
     struct Type {const char* name;Oid oid,array;char storage;};
     const Type types[]={{"tsvector",3614,3643,'x'},{"tsquery",3615,3645,'p'}};
     size_t checked=0,failures=0;

@@ -2,6 +2,7 @@
 #include "catalog/declared_type.h"
 #include "commands/TableManage.h"
 #include "test_utils.h"
+#include "cold_catalog_fixture.h"
 #include <filesystem>
 #include <iostream>
 extern dbms::StorageEngine g_engine;
@@ -10,7 +11,8 @@ int main() {
     size_t checks=0,failures=0;
     const auto require=[&](bool pass,const std::string& role){++checks;failures+=!pass;std::cout<<"DECLARED_MODIFIER_OWNER "<<role<<" pass="<<pass<<'\n';};
     const auto db=testDbPath("declared_modifier_owner");
-    require(g_engine.createDatabase(db)==DBStatus::OK,"create isolated database");
+    if (!dbms::test::createColdCatalogFixture(g_engine,db)) return 2;
+    require(!g_engine.catalogService().has(db),"create isolated database");
     const std::vector<std::string> invalid={"regtype(3)","pg_catalog.regtype(3)","regproc(3)","regclass(3)","regrole(3)","regnamespace(3)",
         "regtype(3)[]","pg_catalog._regtype(3)","pg_catalog._regclass(3)","pg_catalog._regnamespace(3)","pg_catalog._regrole(3)",
         "name(3)","pg_catalog.\"char\"(3)","integer(3)[]"};

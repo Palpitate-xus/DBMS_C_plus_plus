@@ -2,6 +2,7 @@
 #include "catalog/declared_type.h"
 #include "commands/TableManage.h"
 #include "test_utils.h"
+#include "cold_catalog_fixture.h"
 #include <cassert>
 #include <filesystem>
 #include <iostream>
@@ -21,7 +22,7 @@ int main() {
         assert(declared.typeName=="void" && declared.typeOid==2278);
     };
     const auto database=testDbPath("void_catalog");
-    assert(g_engine.createDatabase(database)==DBStatus::OK);
+    assert(dbms::test::createColdCatalogFixture(g_engine,database));
     CatalogManager::MetadataSnapshot cold;
     cold.types=CatalogManager::builtinTypeRows();
     cold.namespaces=CatalogManager::builtinNamespaceRows();
