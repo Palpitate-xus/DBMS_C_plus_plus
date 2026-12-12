@@ -639,15 +639,15 @@ std::string inferAstResultType(
         }
         // Integral rounding has numeric and float8 return domains, not an
         // integer/real overload that inherits its input declaration.
-        // ROUND's one-argument numeric/float8 forms share these domains;
+        // One-argument ROUND and TRUNC share these result domains;
         // leave its separate multi-argument/native contracts unchanged.
         if (name == "ceil" || name == "ceiling" || name == "floor" ||
-            (name == "round" && call->args.size() == 1)) {
+            ((name == "round" || name == "trunc") && call->args.size() == 1)) {
             if(routineTypes && routineTypes->opaqueIntegralCalls.count(call))return argType(0);
             const auto input = argType(0);
             // This finite ROUND repair must not widen legacy native TEXT,
             // other non-numeric inputs or their outer-expression contracts.
-            if (name == "round" && input != "numeric" && input != "smallint" &&
+            if ((name == "round" || name == "trunc") && input != "numeric" && input != "smallint" &&
                 input != "integer" && input != "bigint" && input != "real" &&
                 input != "double precision" && input != "unknown") return input;
             return input == "numeric" ? "numeric" : "double precision";
@@ -700,7 +700,7 @@ std::string inferAstResultType(
             name == "round" || name == "trunc")
             return argType(0);
         if (name == "div") return "numeric";
-        if (name == "power") {
+        if (name == "power" || name == "pow") {
             const std::string left = argType(0);
             const std::string right = argType(1);
             return left == "numeric" || right == "numeric"
@@ -881,7 +881,7 @@ RoutineResultTypes collectRoutineResultTypes(
                     CatalogManager::QualifiedName name;
                     if(CatalogManager::parseQualifiedName(call->funcName,name,true) && name.schema.empty() &&
                        (name.name=="ceil" || name.name=="ceiling" || name.name=="floor" || name.name=="mod" ||
-                        (name.name=="round" && call->args.size()==1)) &&
+                        ((name.name=="round" || name.name=="trunc") && call->args.size()==1)) &&
                        evaluator.scalarFunctionIdentity(call,functionEngine).rfind("native",0)==0) {
                         if(name.name=="mod")routineTypes.opaqueModCalls.insert(call);
                         else routineTypes.opaqueIntegralCalls.insert(call);

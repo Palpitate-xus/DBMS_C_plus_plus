@@ -9667,6 +9667,13 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             ExprValue value = eval(argument.get(), ctx);
             if (!value.isNull) {
                 value=commonResultValue(std::move(value));
+                // A bare SQL string takes the common TEXT declaration. Keep
+                // explicitly typed and callback-owned values untouched.
+                if (target == "text" && e->resolvedResultType.empty()) {
+                    const auto* literal = dynamic_cast<const LiteralExpr*>(argument.get());
+                    if (literal && literal->typeName.empty() && isQuotedString(literal->value))
+                        value.typeName = "text";
+                }
                 applyResultCollation(value, resultCollation);
                 // Preserve the legacy address conversion contract without
                 // extending inferred-type coercion to other unbound calls.
@@ -9838,6 +9845,15 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             return evalCast(argumentAt(0), ctx, args.front(), resolved.output);
         for(size_t i=0;i<args.size();++i) {
             const auto source = scalarSignatureInputType(args[i].typeName);
+            // Native BINARY cells carry raw bytes. The BYTEA overload of
+            // TRIM reads escaped bytes, even when no SQL cast is required.
+            if (source == "bytea" && resolved.inputs[i] == "bytea" &&
+                invocationCallback->second.target<DeclaredTrimScalarFunction>() &&
+                !isCanonicalByteaType(args[i].typeName)) {
+                if (!args[i].isNull)
+                    args[i].value = ByteaValue::fromBytes(std::move(args[i].value)).toString();
+                args[i].typeName = "bytea";
+            }
             if(source==resolved.inputs[i]) continue;
             // The strict function can receive an inferred NULL node without
             // enabling casts or text/binary input for arbitrary node strings.
@@ -13430,8 +13446,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
             return ExprValue("double precision", "", true);
         const double argument = parseDoubleCastValue(a[0]);
         if (argument < lower || argument > upper) {
-            throw std::runtime_error(
-                "input is out of range (SQLSTATE 22003)");
+            throw DbError("22003", "input is out of range");
         }
         return ExprValue(
             "double precision", float8Text(fn(argument)), false);
