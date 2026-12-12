@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 在汇总中读取文本长度
+
+PostgreSQL 18.6 可以从存储元数据取得文本字节数，在 UTF-8 下计算字符数则需要扫描内容。SQLite 3.51.1 的对照会读取目标列并调用长度函数，再更新汇总。DuckDB 2.0.1 的计划只投影目标文本列，然后计算长度与汇总。[PostgreSQL 长度函数源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L653-L701) · [SQLite 字符串函数](https://www.sqlite.org/lang_corefunc.html#length) · [DuckDB 文本函数](https://duckdb.org/docs/2.0/sql/functions/text#length)
+
+本库复用直接整数汇总，从行内文本视图取得字节数或统计字符数。当前外置值仍须读出才能确定长度。同一行同一列的多个汇总可共享读取。[测试](test-report.md#stored-text-length-20261212) · [耗时](performance-report-2026-10-30.md#stored-text-length-cost-20261212)
+
 ## 2026-12-12 · 扫描与汇总之间的数据传递
 
 PostgreSQL 18.6 把参数求值和汇总状态更新编进同一表达式，可在启用 JIT 时一起编译。SQLite 的 `AggStep` 指令从寄存器取参数并更新汇总状态。DuckDB 以同类型列向量为单位传递数据，默认每批最多 2,048 行。[PostgreSQL 汇总源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 字节码](https://www.sqlite.org/opcode.html#AggStep) · [DuckDB 执行格式](https://duckdb.org/docs/2.0/internals/vector)

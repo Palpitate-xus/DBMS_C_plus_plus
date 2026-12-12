@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 直接扫描可汇总文本长度
+
+受支持的单表汇总能读取所需文本列，按内置函数规则计算字符数或字节数。同名自定义函数、其他输入类型和行级策略交给现有执行器。`FUNC-02` 和 `QRY-07` 保持部分实现。外置文本的字节长度还需要取回文本，任意表达式仍由通用汇总计算。[测试](test-report.md#stored-text-length-20261212) · [耗时](performance-report-2026-10-30.md#stored-text-length-cost-20261212)
+
 ## 2026-12-12 · 整数汇总直接读取物理列
 
 普通单表的全表汇总可以在已有的扫描、行可见性检查和计数逻辑上归约整数。普通和扩展查询均可使用。类型、空值、过滤及错误由对照测试复核。`FUNC-02` 和 `QRY-07` 保持部分实现，普通分组和任意表达式仍使用通用执行器。[测试](test-report.md#stored-integer-aggregate-20261212) · [耗时](performance-report-2026-10-30.md#stored-integer-aggregate-cost-20261212)

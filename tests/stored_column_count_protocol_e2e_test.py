@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify stored counts and integer reductions through both query protocols."""
+"""Verify counts and stored reductions through both query protocols."""
 
 from contextlib import ExitStack
 from decimal import Decimal
@@ -126,6 +126,86 @@ def check_integer_reductions(wire, peer, *, check_plan):
     wire.command("RESET ROLE", "RESET")
 
 
+def check_text_reductions(wire, peer, *, check_plan):
+    wire.command(
+        "CREATE TABLE stored_lengths (id int PRIMARY KEY,note text,other varchar(64),unused text)",
+        "CREATE TABLE",
+    )
+    query = """SELECT count(*) AS n,count(length(note)) AS present,
+        sum(length(note)) AS characters,sum(octet_length(note)) AS bytes,
+        min(char_length(note)) AS shortest,max(character_length(note)) AS longest,
+        sum(length(other)) AS other_length FROM stored_lengths"""
+    fields = [("n", 20), ("present", 20), ("characters", 20), ("bytes", 20),
+              ("shortest", 23), ("longest", 23), ("other_length", 20)]
+    wire.query(query, rows=[("0", "0", None, None, None, None, None)], fields=fields)
+    wire.command("""INSERT INTO stored_lengths VALUES
+        (1,'','',repeat('unselected',3000)),
+        (2,'é汉🙂','é ',NULL),(3,NULL,NULL,NULL),
+        (4,repeat('汉🙂',3000),'__TOAST__777',repeat('ignored',3000)),
+        (5,'__TOAST__42',NULL,NULL)""", "INSERT 0 5")
+    initial = ("5", "4", "6014", "21020", "0", "6000", "14")
+    wire.query(query, rows=[initial], fields=fields)
+    wire.query(query + " WHERE note IS NULL",
+               rows=[("1", "0", None, None, None, None, None)], fields=fields)
+    wire.query("""SELECT sum(length(note)) FILTER (WHERE id>2) AS chars,
+        sum(octet_length(note)) FILTER (WHERE id=2) AS bytes
+        FROM stored_lengths WHERE id<=4""", rows=[("6000", "9")],
+        fields=[("chars", 20), ("bytes", 20)])
+    mean = wire.send_statements("SELECT avg(length(note)) AS mean FROM stored_lengths WHERE id>=4")
+    value = wire.client.data_row_values(mean)
+    assert len(value) == 1 and Decimal(value[0][0].decode()) == Decimal("3005.5"), mean
+    wire.check("mean text length", mean, rows=[(value[0][0].decode(),)], fields=[("mean", 1700)])
+
+    frames = wire.exchange(wire.parse(query) + wire.bind(result_format=1) +
+                           wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+    assert wire.client.data_row_values(frames) == [[pack(fmt, int(value))
+        for fmt, value in zip(("!q", "!q", "!q", "!q", "!i", "!i", "!q"), initial)]], frames
+    assert [(f[0].decode(), f[3], f[6]) for f in wire.client.row_description_fields(frames)] == [
+        (name, oid, 1) for name, oid in fields
+    ]
+    assert frames[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")]
+
+    wire.command("CREATE SCHEMA length_override", "CREATE SCHEMA")
+    wire.command("CREATE FUNCTION length_override.length(text) RETURNS integer "
+                 "LANGUAGE sql IMMUTABLE AS $$ SELECT 41 $$", "CREATE FUNCTION")
+    overridden = "SELECT sum(length_override.length(note)) AS total FROM stored_lengths"
+    wire.query(overridden, rows=[("205",)], fields=[("total", 20)])
+    wire.command("SET search_path TO length_override,pg_catalog,public", "SET")
+    wire.query("SELECT sum(length(note)) AS total FROM stored_lengths",
+               rows=[("205",)], fields=[("total", 20)])
+    wire.query("SELECT sum(pg_catalog.length(note)) AS total FROM stored_lengths",
+               rows=[("6014",)], fields=[("total", 20)])
+    wire.command("RESET search_path", "RESET")
+    wire.command("CREATE TABLE nontext_lengths (pad character(3),data bytea)", "CREATE TABLE")
+    wire.command("INSERT INTO nontext_lengths VALUES ('x',decode('00ff','hex'))", "INSERT 0 1")
+    nontext = """SELECT sum(length(pad)) AS chars,sum(octet_length(pad)) AS bytes,
+        sum(length(data)) AS blob_bytes FROM nontext_lengths"""
+    wire.query(nontext, rows=[("1", "3", "2")],
+               fields=[("chars", 20), ("bytes", 20), ("blob_bytes", 20)])
+
+    if check_plan:
+        for sql in (query, query + " WHERE id>1", overridden, nontext):
+            frames = wire.send_statements("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + sql)
+            plan = [r[0].decode() for r in wire.client.data_row_values(frames)]
+            uses_stored = any("StoredTextLengthAggregate" in line for line in plan)
+            assert uses_stored == sql.startswith(query), plan
+            if uses_stored:
+                assert all("Materialize" not in line for line in plan), plan
+
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query(query, rows=[initial], fields=fields, ready=b"T")
+    peer.command("UPDATE stored_lengths SET note='éé' WHERE id=2", "UPDATE 1")
+    wire.query(query, rows=[initial], fields=fields, ready=b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.query(query, rows=[("5", "4", "6013", "21015", "0", "6000", "14")], fields=fields)
+    wire.command("GRANT SELECT ON stored_lengths TO stored_aggregate_reader", "GRANT")
+    wire.command("ALTER TABLE stored_lengths ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    wire.command("CREATE POLICY length_visibility ON stored_lengths FOR SELECT USING (id=2)", "CREATE POLICY")
+    wire.command("SET ROLE stored_aggregate_reader", "SET")
+    wire.query(query, rows=[("1", "1", "2", "4", "2", "2", "2")], fields=fields)
+    wire.command("RESET ROLE", "RESET")
+
+
 def main():
     reference = "--reference18" in sys.argv
     client = runner.load_protocol_client()
@@ -146,8 +226,10 @@ def main():
             client.startup(peer_sock, "alice", "info")
         wire = Wire(client, sock, "--extended" in sys.argv)
         check_counts(wire, check_plan=not reference)
-        check_integer_reductions(wire, Wire(client, peer_sock, wire.extended), check_plan=not reference)
-        print("Stored counts and integer reductions passed")
+        peer = Wire(client, peer_sock, wire.extended)
+        check_integer_reductions(wire, peer, check_plan=not reference)
+        check_text_reductions(wire, peer, check_plan=not reference)
+        print("Stored counts, integer and text-length reductions passed")
 
 
 if __name__ == "__main__":

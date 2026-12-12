@@ -34,6 +34,7 @@
 #include "expression/StoredRecordArrayKeys.h"
 #include "executor/PreparedWindowSpec.h"
 #include "storage/StoredIntegerField.h"
+#include "storage/VariableRow.h"
 #include "executor/WindowKernel.h"
 #include "executor/WindowAggregateState.h"
 #include "commands/StoredRowNull.h"
@@ -6945,6 +6946,35 @@ std::optional<PreparedIntegerKeyOrder> matchingPrimaryKeyInputOrder(
 } // namespace
 
 enum class StoredHeapAggregateKind { Count, Sum, Average, Minimum, Maximum };
+enum class StoredTextMeasure { Characters, Bytes };
+
+struct StoredTextLengthCall {
+    const FunctionCallExpr* call;
+    std::string name;
+    StoredTextMeasure measure;
+};
+
+static std::optional<StoredTextLengthCall> storedTextLengthCall(const Expr* expression) {
+    const auto* call = dynamic_cast<const FunctionCallExpr*>(expression);
+    CatalogManager::QualifiedName name;
+    if (!call || call->preparedSubquery || call->args.size() != 1 ||
+        call->identitySequenceOid || call->sqlValue != FunctionCallExpr::SqlValue::None ||
+        !call->namedArgs.empty() || call->hasOver || call->setReturning || call->filter ||
+        call->distinct || !call->orderBy.empty() || !call->aggregateOrderKeys.empty() ||
+        !CatalogManager::parseQualifiedName(call->funcName, name, true)) return {};
+    if (name.name == "octet_length") return StoredTextLengthCall{call, name.name, StoredTextMeasure::Bytes};
+    if (name.name == "length" || name.name == "char_length" || name.name == "character_length")
+        return StoredTextLengthCall{call, name.name, StoredTextMeasure::Characters};
+    return {};
+}
+
+static bool storedTextLengthColumn(const TableSchema& schema, size_t ordinal) {
+    if (ordinal >= schema.len()) return false;
+    const auto& column = schema.cols[ordinal];
+    const auto type = ExprHelper::canonicalResultTypeName(column.dataType);
+    return column.isVariableLength && !column.isArray && !column.generatedKind &&
+        column.domainName.empty() && (type == "text" || type == "character varying");
+}
 
 static std::optional<StoredHeapAggregateKind> storedHeapAggregateKind(const FunctionCallExpr& call) {
     const auto name = aggregate_type_detail::builtinName(&call);
@@ -6973,7 +7003,8 @@ static bool supportsStoredHeapAggregate(const SelectStmt& select, bool countOnly
         const auto* argument = call->args.front().get();
         const auto* literal = dynamic_cast<const LiteralExpr*>(argument);
         return (literal && literal->value == "*" && *kind == StoredHeapAggregateKind::Count) ||
-            dynamic_cast<const ColumnRefExpr*>(argument);
+            dynamic_cast<const ColumnRefExpr*>(argument) ||
+            (!countOnly && storedTextLengthCall(argument).has_value());
     });
 }
 
@@ -6986,14 +7017,44 @@ bool QueryPlanner::supportsStoredHeapAggregateSelect(const SelectStmt& select) {
 }
 
 struct StoredHeapAggregate {
-    struct IntegerInput {
+    struct TextInput {
+        StoredTextMeasure measure;
+        size_t slot = 0;
+    };
+    struct Input {
         size_t ordinal;
-        StoredIntegerField field;
+        std::variant<StoredIntegerField, TextInput> read;
     };
     StoredHeapAggregateKind kind;
     StoredPredicates filter;
-    std::optional<IntegerInput> input;
+    std::optional<Input> input;
 };
+
+static const ColumnRefExpr* bindStoredTextLength(StorageEngine& engine,
+        const std::string& database, const TableSchema& schema, size_t source,
+        const StoredTextLengthCall& length) {
+    const auto* column = boundStoredColumn(compositeTextEnvelope(length.call->args.front().get()), schema, source);
+    if (!column || !storedTextLengthColumn(schema, column->binding->columnOrdinal)) return nullptr;
+    const auto& declaration = column->binding->typeMetadata;
+    if (!declaration || declaration->kind != DatumKind::Scalar ||
+        declaration->actualOid != declaration->codecOid ||
+        (declaration->actualOid != 25 && declaration->actualOid != 1043)) return nullptr;
+
+    ExprEvaluator evaluator;
+    evaluator.setCurrentDB(database);
+    FunctionCallExpr builtin;
+    builtin.schema = "pg_catalog";
+    builtin.funcName = length.name;
+    auto argument = std::make_unique<ParameterExpr>();
+    argument->origin = ParameterOrigin::MetadataPlaceholder;
+    argument->declaredType = ExprHelper::inferParsedInputType(length.call->args.front().get(), {}, database, &engine);
+    builtin.args.push_back(std::move(argument));
+    if (!evaluator.hasScalarFunction(length.call, &engine) || !evaluator.hasScalarFunction(&builtin, &engine))
+        return nullptr;
+    const auto identity = evaluator.scalarFunctionIdentity(length.call, &engine);
+    return identity.rfind("builtin", 0) == 0 && identity == evaluator.scalarFunctionIdentity(&builtin, &engine)
+        ? column : nullptr;
+}
 
 static std::optional<StoredHeapAggregate> bindStoredHeapAggregate(StorageEngine& engine,
         const std::string& database, const TableSchema& schema, size_t source, const FunctionCallExpr& call) {
@@ -7001,20 +7062,26 @@ static std::optional<StoredHeapAggregate> bindStoredHeapAggregate(StorageEngine&
     if (!kind) return {};
     auto filter = bindStoredWhere(engine, database, schema, source, call.filter.get(), nullptr, true);
     if (!filter) return {};
-    std::optional<StoredHeapAggregate::IntegerInput> input;
-    if (const auto* column = dynamic_cast<const ColumnRefExpr*>(call.args.front().get())) {
-        if (!boundStoredColumn(column, schema, source)) return {};
+    std::optional<StoredHeapAggregate::Input> input;
+    const auto* argument = call.args.front().get();
+    const auto length = storedTextLengthCall(argument);
+    const auto* column = length ? bindStoredTextLength(engine, database, schema, source, *length)
+        : boundStoredColumn(argument, schema, source);
+    if (column) {
         const auto ordinal = column->binding->columnOrdinal;
-        if (*kind != StoredHeapAggregateKind::Count) {
+        if (length) {
+            input = StoredHeapAggregate::Input{ordinal, StoredHeapAggregate::TextInput{length->measure}};
+        } else if (*kind != StoredHeapAggregateKind::Count) {
             if (!boundStoredPredicateColumn(column, schema, source)) return {};
             const auto field = storedIntegerField(schema, ordinal);
             if (!field) return {};
-            input = StoredHeapAggregate::IntegerInput{ordinal, *field};
+            input = StoredHeapAggregate::Input{ordinal, *field};
         }
         filter->push_back({ordinal, column->column, schema.cols[ordinal].dataType,
             StoredPredicate::Input::IsNotNull, StoredComparison::Equal, {}});
-    } else if (*kind != StoredHeapAggregateKind::Count) {
-        return {};
+    } else {
+        const auto* literal = dynamic_cast<const LiteralExpr*>(argument);
+        if (*kind != StoredHeapAggregateKind::Count || !literal || literal->value != "*") return {};
     }
     return StoredHeapAggregate{*kind, std::move(*filter), input};
 }
@@ -7044,10 +7111,47 @@ class PreparedStoredAggregateOp final : public Operator {
     std::shared_ptr<PreparedSelectState> state_;
     StoredPredicates where_;
     std::vector<StoredHeapAggregate> aggregates_;
+    std::vector<size_t> textColumns_;
     bool countOnly_, nullChecksOnly_, storedInputsOnly_;
     std::vector<bool> impossibleFilters_;
     RowContext result_;
     bool opened_ = false, stored_ = false, emitted_ = false, emptyInput_ = false;
+
+    struct TextValue {
+        std::string expanded;
+        std::optional<std::string_view> logical;
+        std::optional<size_t> characters;
+    };
+
+    int64_t readInput(const StoredHeapAggregate::Input& input, const TableSchema& schema,
+                      const std::string& row, const std::vector<bool>& bitmap,
+                      std::vector<TextValue>& texts) const {
+        if (const auto* field = std::get_if<StoredIntegerField>(&input.read)) {
+            if (const auto value = field->read(row)) return *value;
+            throw DbError("XX001", "could not read stored integer aggregate input");
+        }
+
+        const auto& source = std::get<StoredHeapAggregate::TextInput>(input.read);
+        auto& selected = texts[source.slot];
+        if (!selected.logical) {
+            const auto span = detail::variableFieldSpan(
+                row, schema.fixedDataSize(), schema.varColCount(), schema.getVarColIndex(input.ordinal));
+            selected.logical = std::string_view(row).substr(span.offset, span.length);
+            constexpr std::string_view prefix(StorageEngine::TOAST_PREFIX);
+            if (!span.resolved && selected.logical->compare(0, prefix.size(), prefix) == 0) {
+                detail::ScopedStoredRowNullBitmap owner(schema, bitmap);
+                selected.expanded = detail::readStoredProjectionText(
+                    *state_->engine, state_->dbname, schema, input.ordinal, row);
+                selected.logical = selected.expanded;
+            }
+        }
+        if (source.measure == StoredTextMeasure::Characters && !selected.characters)
+            selected.characters = utf8CharCount(*selected.logical);
+        const auto length = source.measure == StoredTextMeasure::Bytes
+            ? selected.logical->size() : *selected.characters;
+        if (length > INT32_MAX) throw DbError("22003", "text length out of range");
+        return static_cast<int64_t>(length);
+    }
 
 public:
     PreparedStoredAggregateOp(OpPtr fallback, TableScanOp* scan,
@@ -7055,8 +7159,17 @@ public:
                           std::vector<StoredHeapAggregate> aggregates)
         : fallback_(std::move(fallback)), scan_(scan), state_(std::move(state)),
           where_(std::move(where)), aggregates_(std::move(aggregates)) {
+        for (auto& aggregate : aggregates_) {
+            if (!aggregate.input) continue;
+            auto* text = std::get_if<StoredHeapAggregate::TextInput>(&aggregate.input->read);
+            if (!text) continue;
+            const auto ordinal = aggregate.input->ordinal;
+            const auto found = std::find(textColumns_.begin(), textColumns_.end(), ordinal);
+            text->slot = static_cast<size_t>(found - textColumns_.begin());
+            if (found == textColumns_.end()) textColumns_.push_back(ordinal);
+        }
         countOnly_ = std::all_of(aggregates_.begin(), aggregates_.end(), [](const auto& aggregate) {
-            return aggregate.kind == StoredHeapAggregateKind::Count;
+            return aggregate.kind == StoredHeapAggregateKind::Count && !aggregate.input;
         });
         const auto matchInputs = [&](const auto& allowed) {
             const auto accepts = [&](const auto& predicates) {
@@ -7086,9 +7199,12 @@ public:
         stored_ = scan_->cursor_ && schema.physicalRelationId == state_->schema.physicalRelationId &&
             supportsStoredAggregateHeap(schema) && storedPredicateSchemaMatches(where_, schema) &&
             std::all_of(aggregates_.begin(), aggregates_.end(), [&](const auto& aggregate) {
-                return storedPredicateSchemaMatches(aggregate.filter, schema) &&
-                    (!aggregate.input ||
-                        storedIntegerField(schema, aggregate.input->ordinal) == aggregate.input->field);
+                if (!storedPredicateSchemaMatches(aggregate.filter, schema)) return false;
+                if (!aggregate.input) return true;
+                const auto& input = *aggregate.input;
+                if (const auto* field = std::get_if<StoredIntegerField>(&input.read))
+                    return storedIntegerField(schema, input.ordinal) == *field;
+                return storedTextLengthColumn(schema, input.ordinal);
             });
         if (stored_) {
             emptyInput_ = storedPredicatesContradict(schema, where_, {});
@@ -7112,6 +7228,7 @@ public:
         if (emitted_) return false;
         if (stored_) {
             std::vector<integer_reduction_detail::State> reductions(aggregates_.size());
+            std::vector<TextValue> texts(textColumns_.size());
             std::string row;
             const auto& schema = scan_->tbl_;
             while (!emptyInput_ && scan_->nextRow(row, nullptr, nullptr, nullptr, nullptr,
@@ -7139,6 +7256,10 @@ public:
                     where = !value.isNull && value.asBool();
                 }
                 if (!*where) continue;
+                for (auto& text : texts) {
+                    text.logical.reset();
+                    text.characters.reset();
+                }
                 for (size_t i = 0; i < aggregates_.size(); ++i) {
                     if (impossibleFilters_[i]) continue;
                     const auto& aggregate = aggregates_[i];
@@ -7149,23 +7270,24 @@ public:
                             const auto filter = state_->evaluate(call.filter.get(), context());
                             if (filter.isNull || !filter.asBool()) continue;
                         }
-                        const auto* column = dynamic_cast<const ColumnRefExpr*>(call.args.front().get());
-                        selected = !column || !state_->evaluate(column, context()).isNull;
+                        const auto* arg = call.args.front().get();
+                        const auto* literal = dynamic_cast<const LiteralExpr*>(arg);
+                        selected = (literal && literal->value == "*") ||
+                            !state_->evaluate(arg, context()).isNull;
                     }
                     if (!*selected) continue;
                     auto& reduction = reductions[i];
                     using Kind = StoredHeapAggregateKind;
                     if (aggregate.input) {
-                        const auto value = aggregate.input->field.read(row);
-                        if (!value) throw DbError("XX001", "could not read stored integer aggregate input");
+                        const auto value = readInput(*aggregate.input, schema, row, bitmap, texts);
                         switch (aggregate.kind) {
                         case Kind::Sum:
-                        case Kind::Average: reduction.value += *value; break;
+                        case Kind::Average: reduction.value += value; break;
                         case Kind::Minimum:
-                            if (!reduction.count || *value < reduction.value) reduction.value = *value;
+                            if (!reduction.count || value < reduction.value) reduction.value = value;
                             break;
                         case Kind::Maximum:
-                            if (!reduction.count || *value > reduction.value) reduction.value = *value;
+                            if (!reduction.count || value > reduction.value) reduction.value = value;
                             break;
                         case Kind::Count: break;
                         }
@@ -7214,7 +7336,10 @@ public:
         row = result_;
         return true;
     }
-    std::string preparedPlanNodeName() const override { return countOnly_ ? "StoredCount" : "StoredIntegerAggregate"; }
+    std::string preparedPlanNodeName() const override {
+        if (!textColumns_.empty()) return "StoredTextLengthAggregate";
+        return countOnly_ ? "StoredCount" : "StoredIntegerAggregate";
+    }
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         if (emptyInput_) return {{"emptyInput", "true"}};
         return {};

@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="stored-text-length-20261212"></a>
+
+## 2026-12-12 · 直接扫描的文本长度汇总
+
+普通和扩展协议均与 PostgreSQL 18.6 核对。测试包括多字节 Unicode、空值、空文本、带尾部空格的 `varchar`、外置长文本以及看起来像存储标记的普通文本。检查计数、求和、平均值、极值和二进制结果类型。执行计划确认内置函数走直接扫描，自定义同名函数、固定宽度字符和 `bytea` 走通用执行流程。
+
+可重复读事务在另一连接修改文本后仍返回原长度。启用行级安全后，汇总只包含获准读取的记录。另运行了 125 项通用汇总回归和独立的 `FILTER` 协议测试。
+
+旧版 `8d57a0d1` 与新版在 ext4 和 tmpfs 上做了包含外置文本的 8 组双向故障恢复。两种协议都核对了外置文本的字符数和字节数、已提交的修改、未提交的修改回滚，以及离线校验。受测新版程序的 SHA-256 为 `796f0883286e09af0ccfebf30a7bbeecb79c6cbb93f2b8380b5f3d7c5051b02a`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/stored_column_count_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/stored_column_count_protocol_e2e_test.py --extended
+```
+
+[协议与计划测试](../tests/stored_column_count_protocol_e2e_test.py) · [通用汇总回归](../tests/prepared_global_aggregate_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#stored-text-length-cost-20261212)
+
 <a id="stored-integer-aggregate-20261212"></a>
 
 ## 2026-12-12 · 直接扫描的整数汇总
