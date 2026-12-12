@@ -56,6 +56,7 @@ int main() {
     assert(!ddl.executeSql("DROP FUNCTION f(integer)", session));
     assert(!ddl.executeSql("DROP FUNCTION f(text[])", session));
     dbms::setCurrentSession(nullptr);
-    cleanupTestDb(name); finalCleanupTestData();
+    assert(g_engine.dropDatabase(database) == dbms::DBStatus::OK);
+    finalCleanupTestData();
     std::cout << "[ROUTINE ARRAY SIGNATURE] passed\n";
 }

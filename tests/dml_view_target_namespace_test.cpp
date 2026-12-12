@@ -56,17 +56,25 @@ int main() {
         else std::cout<<"[VIEW TARGET PASS] "<<sql<<'\n';
     };
     for(const std::string target:{"public.session_view","reporting.session_view","session_view","reporting.\"CaseView\""}) {
-        check("INSERT INTO "+target+" VALUES(9)",false);
-        check("UPDATE "+target+" SET id=9",false);
-        check("DELETE FROM "+target,false);
+        // Writable views now use the DML bridge, including joined writes.
+        // Check the base data and restore it before trying another spelling.
+        const auto write = [&](const std::string& sql, std::vector<std::string> expected) {
+            assert(g_engine.beginTransaction(db)==DBStatus::OK);
+            assert(g_engine.beginSqlCommand());
+            check(sql,true);
+            assert(g_engine.finishSqlCommand() && g_engine.beginSqlCommand());
+            assert(g_engine.query(db,"base",{},{"id"})==expected);
+            assert(g_engine.rollbackTransaction()==DBStatus::OK);
+            assert(g_engine.query(db,"base",{},{"id"})==initialBase);
+        };
+        write("INSERT INTO "+target+" VALUES(9)",{"1 ","9 "});
+        write("UPDATE "+target+" SET id=9",{"9 "});
+        write("DELETE FROM "+target,{});
         check("UPDATE "+target+" SET id=DEFAULT",false);
-        // These source shapes have an explicit existing unsupported boundary.
-        // Namespace spelling must preserve that exact 0A000/no-effects route,
-        // not turn it into a missing-table error or unsafe legacy mutation.
-        check("UPDATE "+target+" SET id=s.id FROM base s WHERE true",true,true);
-        check("UPDATE "+target+" SET id=s.id FROM base s JOIN base b ON s.id=b.id WHERE true",true,true);
-        check("DELETE FROM "+target+" USING base s WHERE true",true,true);
-        check("DELETE FROM "+target+" USING base s JOIN base b ON s.id=b.id WHERE true",true,true);
+        for(const std::string source:{"base s","base s JOIN base b ON s.id=b.id"}) {
+            write("UPDATE "+target+" SET id=s.id+1 FROM "+source+" WHERE true",{"2 "});
+            write("DELETE FROM "+target+" USING "+source+" WHERE true",{});
+        }
     }
     // A same-named public view must not divert the resolved real table.
     check("INSERT INTO table_shadow VALUES(7)",true);
@@ -82,5 +90,5 @@ int main() {
     assert(!g_engine.inTransaction());
     assert(g_engine.getLockManager().captureCheckpoint().tableCounts.empty());
     if(failures){std::cerr<<"[VIEW TARGET NAMESPACE] failures="<<failures<<'\n';return 1;}
-    std::cout<<"[VIEW TARGET NAMESPACE] 38 dispatch/caller/no-effects controls passed\n";
+    std::cout<<"[VIEW TARGET NAMESPACE] 38 dispatch, effects and rollback checks passed\n";
 }

@@ -18,6 +18,9 @@ int main() {
     const auto database = testDbPath("virtual_relation_shadow_binding");
     require(g_engine.createDatabase(database) == DBStatus::OK,"isolated database");
     Session session; session.username="testuser"; session.permission=1; session.currentDB=database;
+    // Explicitly put user relations ahead of pg_catalog. An omitted
+    // pg_catalog has implicit precedence for built-in relations.
+    session.searchPath="public, pg_catalog";
     const auto previous=currentSession(); setCurrentSession(&session);
     struct Restore { Session* value; ~Restore(){setCurrentSession(value);} } restore{previous};
     for (const auto* name : {"pg_stat_activity", "pg_settings", "pg_type"}) {

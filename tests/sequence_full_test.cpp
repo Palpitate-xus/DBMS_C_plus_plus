@@ -5,6 +5,8 @@
 #include "catalog/CatalogService.h"
 #include "commands/SequenceStorageName.h"
 #include "common/DbError.h"
+#include "process/OutputCapture.h"
+#include <sstream>
 #include "parser/parser.h"
 #include "catalog/type_registry.h"
 #include <algorithm>
@@ -173,6 +175,20 @@ static void test_sequence_alter() {
     std::cout << "[SEQUENCE] alter START/RESTART semantics OK" << std::endl;
 }
 
+// An owned default binds by OID, even after a rename or restart.
+static void checkSequenceDefault(const dbms::CatalogManager& manager, dbms::Oid namespaceOid,
+                                 const std::string& name, dbms::Oid sequenceOid) {
+    const auto table = manager.getClassByName(name, namespaceOid);
+    assert(table);
+    const auto definition = manager.getAttrdefForColumn(table->oid, 1);
+    assert(definition);
+    const auto edges = manager.findDepends(dbms::PgClassOid_Attrdef, definition->oid);
+    assert(std::any_of(edges.begin(), edges.end(), [&](const auto& edge) {
+        return edge.refclassid == dbms::PgClassOid_Class && edge.refobjid == sequenceOid &&
+               edge.deptype == 'n';
+    }));
+}
+
 static void test_sequence_rename() {
     std::string db = testDbPath("seq_rename");
     cleanup(db);
@@ -211,8 +227,7 @@ static void test_sequence_rename() {
     assert(beforeRename->findClassByName("s_old", publicNamespace->oid));
     assert(!beforeRename->findClassByName("s_new", publicNamespace->oid));
 
-    const auto schema = g_engine.getTableSchema(db, "t");
-    assert(schema.cols[0].defaultValue.find("s_new") != std::string::npos);
+    checkSequenceDefault(catalog(), publicNamespace->oid, "t", sequenceOid);
     assert(g_engine.insert(db, "t", {{"name", "a"}}) == dbms::DBStatus::OK);
     assert(g_engine.insert(db, "t", {{"name", "b"}}) == dbms::DBStatus::OK);
 
@@ -225,8 +240,7 @@ static void test_sequence_rename() {
     const auto* restartedRelation = restartedCatalog().findClassByName(
         "s_new", restartedPublic->oid);
     assert(restartedRelation != nullptr && restartedRelation->oid == sequenceOid);
-    assert(restarted.getTableSchema(db, "t").cols[0].defaultValue.find("s_new") !=
-           std::string::npos);
+    checkSequenceDefault(restartedCatalog(), restartedPublic->oid, "t", sequenceOid);
     assert(restarted.nextval(db, "s_new") == 3);
 
     assert(!ddl.executeSql("CREATE SEQUENCE s_taken", s));
@@ -661,8 +675,15 @@ static void test_sequence_numeric_input_fails_closed() {
     assert(g_engine.nextval(db, "signed_positive") == 2);
     assert(g_engine.nextval(db, "signed_positive") == 5);
     assert(ddl.executeSql("ALTER SEQUENCE descending RESTART -", s));
-    assert(!parser.parse(
-        "CREATE SEQUENCE overflow START -9223372036854775809").success);
+    const std::string overflowSql = "CREATE SEQUENCE overflow START -9223372036854775809";
+    assert(parser.parse(overflowSql).success);
+    std::ostringstream error;
+    {
+        dbms::ScopedOutputCapture capture(error);
+        assert(ddl.executeSql(overflowSql, s));
+    }
+    assert(error.str().find("SQLSTATE 22003") != std::string::npos);
+    assert(!g_engine.sequenceExists(db, "overflow"));
 
     for (const auto& entry : std::filesystem::directory_iterator(".")) {
         const auto name = entry.path().filename().string();
@@ -861,14 +882,11 @@ static void test_schema_qualified_sequence_alter() {
     assert(!g_engine.sequenceExists(db, "renamed"));
     assert(s.sequenceLastValues.count("app.counter") == 0);
     assert(s.sequenceLastValues["app.renamed"] == 15);
-    const auto appTable = g_engine.getTableSchema(db, "app__uses_seq");
-    const auto publicTable = g_engine.getTableSchema(db, "public_uses_seq");
-    assert(appTable.cols[0].defaultValue.find("app.renamed") !=
-           std::string::npos);
-    assert(publicTable.cols[0].defaultValue.find("counter") !=
-           std::string::npos);
-    assert(publicTable.cols[0].defaultValue.find("renamed") ==
-           std::string::npos);
+    checkSequenceDefault(catalog(), appNamespace->oid, "uses_seq", sequenceOid);
+    const auto publicOid = catalog().findNamespaceByName("public")->oid;
+    const auto publicSequence = catalog().getClassByName("counter", publicOid);
+    assert(publicSequence && publicSequence->oid != sequenceOid);
+    checkSequenceDefault(catalog(), publicOid, "public_uses_seq", publicSequence->oid);
     assert(g_engine.insert(
                db, "app__uses_seq", {{"name", "x"}}) ==
            dbms::DBStatus::OK);
@@ -1087,7 +1105,7 @@ static void test_sequence_bound_defaults_and_file_upgrade() {
         std::ifstream input(boundedPath);
         std::string magic;
         assert(input >> magic);
-        assert(magic == "DBMSSEQ5");
+        assert(magic == "DBMSSEQ6");
     }
 
     assert(!ddl.executeSql(
@@ -1305,7 +1323,7 @@ static void test_quoted_space_owner_metadata_roundtrip() {
     std::ifstream file(path);
     std::string version;
     assert(file >> version);
-    assert(version == "DBMSSEQ5");
+    assert(version == "DBMSSEQ6");
     file.close();
     dbms::SequenceInfo info;
     assert(g_engine.getSequenceInfo(db, storageName, info) ==
@@ -1367,7 +1385,7 @@ static void test_escaped_quote_owner_metadata_roundtrip() {
     std::ifstream file(path);
     std::string version;
     assert(file >> version);
-    assert(version == "DBMSSEQ5");
+    assert(version == "DBMSSEQ6");
     dbms::SequenceInfo info;
     assert(g_engine.getSequenceInfo(db, storageName, info) ==
            dbms::DBStatus::OK);

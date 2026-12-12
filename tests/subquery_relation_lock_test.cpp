@@ -53,9 +53,15 @@ int main() {
                     if (std::string(error.what()).find("SQLSTATE 55P03") !=
                         std::string::npos) ++rejected;
                 }
-                if (!locks.captureCheckpoint().tableCounts.empty()) released = false;
+                const auto held = locks.captureCheckpoint().tableCounts;
+                // In a transaction the already acquired outer lock is
+                // retained until rollback. The inner lock was never granted.
+                const auto outer = held.find(database + '\x1f' + "outer_rows");
+                if (transactional ? held.size() != 1 || outer == held.end() || outer->second != 1
+                                  : !held.empty()) released = false;
                 if (transactional) {
                     assert(g_engine.rollbackTransaction() == dbms::DBStatus::OK);
+                    if (!locks.captureCheckpoint().tableCounts.empty()) released = false;
                 }
             }
         });

@@ -491,13 +491,33 @@ void transactionCase(Model& model, int ordinal, char kind, bool commit, int id,
     changedReady.wait();
     struct Join { std::promise<void>& release; std::thread& worker; ~Join() { if (worker.joinable()) { release.set_value(); worker.join(); } } } join{mayFinishPromise, writer};
     need(changedOk, "real peer mutation reached stable precommit point");
-    if (changedOk) rebuild("active-" + std::string(1, kind) + (commit ? "-commit-" : "-rollback-") + std::to_string(ordinal));
+    // REINDEX takes a metadata lock. The peer cannot release its DML
+    // lock until this thread acknowledges the conflict.
+    if (changedOk) {
+        auto& locks = g_engine.getLockManager();
+        const int previous = locks.getLockTimeout();
+        locks.setLockTimeout(100);
+        std::map<fs::path, Generation> before;
+        for (const auto& definition : definitions) before[file(definition)] = generation(file(definition));
+        before[root() / "am.idx"] = generation(root() / "am.idx");
+        const auto result = g_engine.reindex(db, table);
+        locks.setLockTimeout(previous);
+        need(result == DBStatus::LOCK_CONFLICT, "active writer prevents REINDEX");
+        for (const auto& [path, prior] : before) {
+            const auto after = generation(path);
+            need(prior.exists && after.exists && !newGeneration(prior, after),
+                 "blocked REINDEX preserves " + path.filename().string());
+        }
+        need(noArtifacts(), "blocked REINDEX left no staged files");
+    }
     mayFinishPromise.set_value(); writer.join();
     need(!writerFailure && finishedOk, "actual writer commit/rollback terminal status");
     if (commit && finishedOk) {
         if (kind == 'D') model.erase(id); else model[id] = changed;
     }
     const auto physical = heap(g_engine, model);
+    verifyIndexes(g_engine, model, physical, {1, 3, 128}, 11);
+    rebuild("after-" + std::string(1, kind) + (commit ? "-commit-" : "-rollback-") + std::to_string(ordinal));
     verifyIndexes(g_engine, model, physical, {1, 3, 128}, 11);
     if (!commit) {
         need(model.size() == original.size(), "rollback model retains every original row");
@@ -604,8 +624,7 @@ int main() try {
     transactionCase(model, 6, 'D', false, 8);
     transactionCase(model, 7, 'U', true, 7);
     transactionCase(model, 8, 'D', false, 2);
-    // Additional strict ordinary physical-key undo controls; the original
-    // eight peer scenarios and all their assertions remain unchanged.
+    // Also verify rollback of empty values and NULLs.
     const Cell sqlNull, emptyText = std::string();
     transactionCase(model, 9, 'D', false, 1);
     transactionCase(model, 10, 'U', false, 1, &sqlNull);

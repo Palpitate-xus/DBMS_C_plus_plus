@@ -151,6 +151,12 @@ def main():
             "WHERE usename = 'act_victim'")
         assert visible[0] and "PRIVATE_ACTIVITY_MARKER" in visible[0][0][0], visible
 
+        # The visibility check is complete. Release the row lock before
+        # requesting DDL locks, and confirm the blocked writer resumes.
+        query(admin, "ROLLBACK")
+        worker.join(timeout=5)
+        assert not worker.is_alive() and not worker_error, worker_error
+
         # Unqualified lookup must keep resolving a user relation when one
         # shadows the virtual view; the explicitly-qualified catalog remains
         # available.

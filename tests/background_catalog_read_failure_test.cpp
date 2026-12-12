@@ -15,6 +15,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <thread>
@@ -27,22 +28,27 @@ std::atomic<int> phase{Idle};
 std::atomic<unsigned> failures{0};
 std::atomic<bool> blocked{false}, synced{false};
 std::thread::id foreground;
-std::string namespaceImage, heapImage;
+std::string heapImage;
+struct stat catalogDirectory{};
 std::mutex eventMutex;
 std::condition_variable event;
 
-bool samePath(const char* path,const std::string& expected) {
-    return std::filesystem::absolute(path).lexically_normal().string()==expected;
-}
+
 }
 
 // One actual filesystem failure in the writeback thread only. Foreground
 // catalog reads, other databases and real file contents are never modified.
-extern "C" int lstat(const char* path,struct stat* status) noexcept {
+extern "C" int fstatat(int directory,const char* path,struct stat* status,int flags) noexcept {
     int current=phase.load(std::memory_order_acquire);
-    if(current!=Idle && std::this_thread::get_id()!=foreground && samePath(path,namespaceImage)) {
+    // The catalog now pins its directory and checks the sibling images
+    // with fstatat. Match both the file and its actual directory.
+    struct stat actual{};
+    if(current!=Idle && std::this_thread::get_id()!=foreground &&
+       directory!=AT_FDCWD && std::string_view(path)=="pg_namespace.cat" &&
+       ::fstat(directory,&actual)==0 && actual.st_dev==catalogDirectory.st_dev &&
+       actual.st_ino==catalogDirectory.st_ino) {
         if(current==Armed && phase.compare_exchange_strong(current,Injected)) {
-            static constexpr char message[]="[BACKGROUND CATALOG] injected actual lstat EIO\n";
+            static constexpr char message[]="[BACKGROUND CATALOG] injected actual fstatat EIO\n";
             (void)::syscall(SYS_write,STDERR_FILENO,message,sizeof(message)-1);
             ++failures;errno=EIO;return -1;
         }
@@ -52,7 +58,7 @@ extern "C" int lstat(const char* path,struct stat* status) noexcept {
             assert(event.wait_for(lock,std::chrono::seconds(5),[]{return phase.load()==Released;}));
         }
     }
-    return static_cast<int>(::syscall(SYS_newfstatat,AT_FDCWD,path,status,AT_SYMLINK_NOFOLLOW));
+    return static_cast<int>(::syscall(SYS_newfstatat,directory,path,status,flags));
 }
 
 extern "C" int fsync(int fd) {
@@ -78,7 +84,7 @@ int main() {
     assert(g_engine.insert(db,"source_rows",{{"id","17"}})==DBStatus::OK);
     auto* allocator=g_engine.getPageAllocator(db,"source_rows");assert(allocator);
     auto* page=allocator->fetchPage(1);assert(page);allocator->markDirty(1);
-    namespaceImage=std::filesystem::absolute(g_engine.dbPath(db)/"pg_catalog/pg_namespace.cat").lexically_normal().string();
+    assert(::stat((g_engine.dbPath(db)/"pg_catalog").c_str(),&catalogDirectory)==0);
     heapImage=std::filesystem::absolute(g_engine.dbPath(db)/"source_rows.dt").lexically_normal().string();
     g_engine.catalogService().evict(db);
     g_engine.setBackgroundIntervals(10,300000);

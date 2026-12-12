@@ -40,9 +40,8 @@ int main() {
         }));
         return rows;
     };
-    dbms::Column bigint = dbms::makeIntColumn("i",true,3);
-    bigint.isArray = true;
-    assert(g_engine.alterTableAlterColumnType(database,"t","i",bigint) == dbms::DBStatus::OK);
+    // A successful rewrite of a SQL-owned table must also publish pg_attribute.
+    assert(!ddl.executeSql("ALTER TABLE t ALTER COLUMN i TYPE BIGINT[]",session));
     const auto widened = values();
     assert(widened.size() == 3 && widened.at("1").at("i") == "{{32768,NULL},{-32769,2}}");
     assert(!widened.at("2").at("i") && widened.at("3").at("i") == "{}");
@@ -54,9 +53,7 @@ int main() {
     try { (void)g_engine.alterTableAlterColumnType(database,"t","i",smallint); }
     catch (const dbms::DbError& error) { rejected = error.sqlState() == "22003"; }
     assert(rejected && values() == widened);
-    dbms::Column numeric = dbms::makeDecimalColumn("n",true,4,1);
-    numeric.isArray = true;
-    assert(g_engine.alterTableAlterColumnType(database,"t","n",numeric,{"4","1"}) == dbms::DBStatus::OK);
+    assert(!ddl.executeSql("ALTER TABLE t ALTER COLUMN n TYPE NUMERIC(4,1)[]",session));
     assert(values().at("1").at("n") == "{12.4,NULL,-7.9}");
     dbms::Column varchar = dbms::makeVarCharColumn("v",true,2);
     varchar.isArray = true;

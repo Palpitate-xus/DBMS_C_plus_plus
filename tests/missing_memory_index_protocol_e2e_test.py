@@ -44,10 +44,10 @@ def main():
             path = Path(server["dir"]) / "info" / (table + "_value." + suffix)
             assert path.is_file(), path
             path.unlink()
-            # The ordinary SELECT currently uses the valid primary index
-            # with a heap recheck. EXPLAIN ANALYZE actually runs the bitmap
-            # plan and must surface its missing declared mapping as an error.
-            assert expect(bitmap) == [["1"]]
+            # Both SELECT and EXPLAIN ANALYZE use the declared bitmap
+            # index. Neither may silently ignore the missing mapping.
+            expect(bitmap, "XX001")
+            assert expect("SELECT id FROM " + table + " WHERE id=1;") == [["1"]]
             expect("EXPLAIN ANALYZE " + bitmap, "XX001")
             assert not path.exists(), path
             assert expect("SELECT id FROM " + table + ";") == [["1"], ["2"]]

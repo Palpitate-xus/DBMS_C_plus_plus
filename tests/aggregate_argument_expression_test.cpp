@@ -43,7 +43,14 @@ int main() {
         g_engine.queryExpr(db,source,{}, {projection(sql)}, {},&rows,&nulls);
         assert(rows.size()==1 && rows[0].size()==1 && nulls.size()==1 && nulls[0].size()==1);
         assert(nulls[0][0]==!value && (!value || rows[0][0]==*value));
-        assert(g_engine.getLockManager().captureCheckpoint().tableCounts.empty());
+        const auto held = g_engine.getLockManager().captureCheckpoint().tableCounts;
+        if (g_engine.inTransaction()) {
+            assert(held.size() == 2);
+            assert(held.at(db + '\x1f' + source) == 1);
+            assert(held.at(db + '\x1f' + "argument_effect") == 1);
+        } else {
+            assert(held.empty());
+        }
     };
     for (const auto& control:std::vector<std::pair<std::string,std::string>>{
         {"SUM(CASE WHEN n > 0 THEN 1 ELSE 0 END)","2"},
@@ -107,6 +114,7 @@ int main() {
     assert(effects.size()==8 && missing.size()==8 && effects[4][0]=="1" &&
         effects[5][0]=="2" && missing[6][0] && effects[7][0]=="-1");
     assert(g_engine.rollbackTransaction()==DBStatus::OK);
+    assert(g_engine.getLockManager().captureCheckpoint().tableCounts.empty());
     g_engine.queryExpr(db,"argument_effect",{}, {column},{},&effects,&missing);assert(effects.empty());
     std::cout<<"[AGGREGATE ARGUMENT EXPRESSION] real typed reduction/NULL/empty/filter/CASE/volatile no early-stop and rollback passed\n";
 }

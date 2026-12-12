@@ -1,3 +1,4 @@
+// test_link_flags: -Wl,--wrap=_ZN4dbms6BPTree5flushEv -Wl,--wrap=_ZN4dbms6BPTree11insertMultiERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEl
 #include "access/BPTree.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
@@ -12,14 +13,32 @@ extern dbms::StorageEngine g_engine;
 
 namespace {
 
-// Failure injection creates its physical fixture explicitly; a runtime
-// lookup must not create an undeclared empty tree as a side effect.
-void createEmptyTree(const std::filesystem::path& path) {
-    dbms::BPTree tree(path);
-    assert(tree.open() && tree.flush());
-    tree.close();
+enum class Failure { None, Insert, Flush };
+thread_local Failure failure = Failure::None;
+thread_local std::filesystem::path indexPath;
+
+// Closing a cached undeclared file before CREATE no longer reaches the
+// build. Close the real tree at the requested operation, once, instead.
+void closeForFailure(dbms::BPTree* index, Failure operation) {
+    if (operation != failure || std::filesystem::path(index->filePath()).filename() != indexPath.filename())
+        return;
+    failure = Failure::None;
+    index->close();
+}
+} // namespace
+
+extern "C" bool __real__ZN4dbms6BPTree5flushEv(dbms::BPTree*);
+extern "C" bool __wrap__ZN4dbms6BPTree5flushEv(dbms::BPTree* tree) {
+    closeForFailure(tree, Failure::Flush);
+    return __real__ZN4dbms6BPTree5flushEv(tree);
+}
+extern "C" bool __real__ZN4dbms6BPTree11insertMultiERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEl(dbms::BPTree*, const std::string&, int64_t);
+extern "C" bool __wrap__ZN4dbms6BPTree11insertMultiERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEl(dbms::BPTree* tree, const std::string& key, int64_t rid) {
+    closeForFailure(tree, Failure::Insert);
+    return __real__ZN4dbms6BPTree11insertMultiERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEl(tree, key, rid);
 }
 
+namespace {
 dbms::TableSchema makeTable(const std::string& name) {
     dbms::TableSchema table;
     table.tablename = name;
@@ -40,20 +59,15 @@ void test_single_column_insert_failure(const std::string& database) {
                {{"id", "1"}, {"left_value", "alpha"},
                 {"right_value", "one"}}) == DBStatus::OK);
 
-    createEmptyTree(std::filesystem::path(database) /
-                    "single_failure_left_value.idx");
-    dbms::BPTree* index = g_engine.getSecondaryIndex(
-        database, "single_failure", "left_value");
-    assert(index != nullptr);
-    const std::filesystem::path indexPath = index->filePath();
-    index->close();
+    indexPath = std::filesystem::path(database) / "single_failure_left_value.idx";
+    failure = Failure::Insert;
 
     assert(g_engine.createIndex(
                database, "single_failure", "left_value") ==
            DBStatus::IO_ERROR);
     assert(g_engine.getIndexMetadata(
                database, "single_failure").empty());
-    assert(!std::filesystem::exists(indexPath));
+    assert(failure == Failure::None && !std::filesystem::exists(indexPath));
 
     // Failure cleanup must evict the closed cache entry and release the
     // metadata lock so an ordinary retry can build a complete index.
@@ -69,13 +83,8 @@ void test_single_column_flush_failure(const std::string& database) {
 
     assert(g_engine.createTable(database, makeTable("flush_failure")) ==
            DBStatus::OK);
-    createEmptyTree(std::filesystem::path(database) /
-                    "flush_failure_left_value.idx");
-    dbms::BPTree* index = g_engine.getSecondaryIndex(
-        database, "flush_failure", "left_value");
-    assert(index != nullptr);
-    const std::filesystem::path indexPath = index->filePath();
-    index->close();
+    indexPath = std::filesystem::path(database) / "flush_failure_left_value.idx";
+    failure = Failure::Flush;
 
     // With no rows there is no insert to fail. CREATE must still detect that
     // the finished tree cannot be flushed before metadata is published.
@@ -84,7 +93,7 @@ void test_single_column_flush_failure(const std::string& database) {
            DBStatus::IO_ERROR);
     assert(g_engine.getIndexMetadata(
                database, "flush_failure").empty());
-    assert(!std::filesystem::exists(indexPath));
+    assert(failure == Failure::None && !std::filesystem::exists(indexPath));
     assert(g_engine.createIndex(
                database, "flush_failure", "left_value") == DBStatus::OK);
 }
@@ -99,13 +108,8 @@ void test_composite_insert_failure(const std::string& database) {
                {{"id", "1"}, {"left_value", "alpha"},
                 {"right_value", "one"}}) == DBStatus::OK);
 
-    createEmptyTree(std::filesystem::path(database) /
-                    "composite_failure.idx_pair_idx");
-    dbms::BPTree* index = g_engine.getCompositeIndexTree(
-        database, "composite_failure", "pair_idx");
-    assert(index != nullptr);
-    const std::filesystem::path indexPath = index->filePath();
-    index->close();
+    indexPath = std::filesystem::path(database) / "composite_failure.idx_pair_idx";
+    failure = Failure::Insert;
 
     assert(g_engine.createCompositeIndex(
                database, "composite_failure",
@@ -113,7 +117,7 @@ void test_composite_insert_failure(const std::string& database) {
            DBStatus::IO_ERROR);
     assert(g_engine.getCompositeIndexes(
                database, "composite_failure").empty());
-    assert(!std::filesystem::exists(indexPath));
+    assert(failure == Failure::None && !std::filesystem::exists(indexPath));
 
     assert(g_engine.createCompositeIndex(
                database, "composite_failure",
