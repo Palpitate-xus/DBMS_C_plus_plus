@@ -1,30 +1,30 @@
 # DBMS C++
 
-一个用 C++ 编写的 SQL 数据库，可以用 PostgreSQL 的 `psql` 客户端连接。
+一个用 C++ 编写的关系数据库。可以用 `psql` 连接，用 SQL 建表、写入和查询数据。
 
-[快速开始](docs/MANUAL.md#1-快速开始) · [查询示例](docs/MANUAL.md#first-query) · [使用文档](docs/README.md)
+[编译并启动](docs/MANUAL.md#1-快速开始) · [试一条查询](docs/MANUAL.md#first-query) · [全部文档](docs/README.md)
 
 ## 最近更新
 
 <details>
-<summary>抽样后筛选时，可以跳过用不到的长文本 · 2026-12-12</summary>
+<summary>抽查订单时，可以跳过无关备注 · 2026-12-12</summary>
 
-例如，抽取一批订单后按编号筛选并计数，数据库只需要处理编号，可以跳过订单备注。
-
-</details>
-
-<details>
-<summary>可以从一张表里抽取部分数据 · 2026-12-12</summary>
-
-例如，只抽取约 5% 的订单做初步分析。表未改动时，可以用同一个数字重复取样。
+抽取一批订单后，如果只按订单编号筛选和计数，数据库可以跳过备注。
 
 </details>
 
 <details>
-<summary>从列很多的表里取几列更快了 · 2026-12-12</summary>
+<summary>可以只抽查一部分数据 · 2026-12-12</summary>
 
-例如，从一张有几十列的商品表里查询名称、品牌和产地时，数据库会提前记住所需列的位置。
+可以先抽取约 5% 的订单做初步分析。表没变时，用同一个数字可以再抽到同一批订单。
 
 </details>
 
-[查看完整更新日志](CHANGELOG.md)
+<details>
+<summary>从列很多的表里查几列更快了 · 2026-12-12</summary>
+
+在测试中，从一张有 48 个文本列的表里查询 4 列，等待时间缩短了。
+
+</details>
+
+[更新详情与历史](CHANGELOG.md)
