@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Consume MERGE query sources only as needed by procedural RETURNING",
+      "gap_ids": ["DML-04", "DML-05", "QRY-13", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/with_merge_protocol_e2e_test.py", "tests/merge_repeated_target_protocol_e2e_test.py"],
+      "verification": [
+        "Query sources on lockable persistent targets supply one typed row at a time. The requested prefix preserves skipped inputs, source expression errors, repeated-target errors, and lazy read-only CTE references while data-modifying CTEs still run to completion.",
+        "An integer-key target snapshot retains raw rows and decodes candidate rows on demand. PostgreSQL 18.6 wire checks include a large negative key, NULL data, a residual equality, savepoint rollback and a self-source mutation; the local fixture also checks interrupted transaction recovery.",
+        "The 128-source O0 comparison cuts source evaluations from 128 to two and leaves both builds at two actions. Median simple-protocol latency falls from 2623.477 to 205.337 ms; extended from 2700.402 to 247.201 ms. The two-source 2048-target control has overlapping ranges.",
+        "The target snapshot still scans the heap. Direct physical table sources, independently materialized USING joins and general target index probes remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Stop MERGE after the second procedural RETURNING row",
       "gap_ids": ["DML-04", "DML-05", "CAT-18", "FUNC-06"],
       "status": "partial",

@@ -667,6 +667,83 @@ def verify_merge_returning_demand(wire, peer, reference):
     return query, committed
 
 
+def verify_merge_source_demand(wire, reference):
+    q = wire.command
+    q("CREATE TABLE merge_source_demand(id int PRIMARY KEY, qty bigint)", "CREATE TABLE")
+    q("CREATE INDEX merge_source_demand_qty_idx ON merge_source_demand(qty)", "CREATE INDEX")
+    q("INSERT INTO merge_source_demand VALUES (1,10),(2,20),(3,30),(4,40)", "INSERT 0 4")
+    q("CREATE TABLE merge_source_writes(id int PRIMARY KEY)", "CREATE TABLE")
+    for name in ("merge_source_input", "merge_source_action", "merge_source_effect"):
+        q(f"CREATE SEQUENCE {name}", "CREATE SEQUENCE")
+    if reference:
+        for name in ("enable_hashjoin", "enable_mergejoin", "enable_material"):
+            q(f"SET {name}=off", "SET")
+
+    def function(name, sql, args=""):
+        q(f"""CREATE FUNCTION {name}({args}) RETURNS bigint LANGUAGE plpgsql AS $$
+            DECLARE n bigint;
+            BEGIN {sql} INTO n; RETURN n; END $$""", "CREATE FUNCTION")
+
+    query = "SELECT id,qty FROM merge_source_demand ORDER BY id"
+    committed = [("1", "10"), ("2", "20"), ("3", "30"), ("4", "40")]
+    source = "SELECT i AS id,nextval('merge_source_input') AS n FROM generate_series(1,4) AS g(i)"
+    merge = "MERGE INTO merge_source_demand t USING {source} s ON t.id=s.id"
+    assignment = " THEN UPDATE SET qty=s.n+nextval('merge_source_action') RETURNING s.n"
+    function("demand_merge_source_direct", merge.format(source=f"({source})") + " WHEN MATCHED" + assignment)
+    function("demand_merge_source_cte", f"WITH incoming AS ({source}) " + merge.format(source="incoming") +
+             " WHEN MATCHED AND s.id>1" + assignment)
+    counters = "SELECT currval('merge_source_input'),currval('merge_source_action')"
+    wire.query("SELECT demand_merge_source_direct()", tag=None, state="P0003")
+    wire.query(counters, rows=[("2", "2")])
+    wire.query("SELECT demand_merge_source_cte()", tag=None, state="P0003")
+    wire.query(counters, rows=[("5", "4")])
+    wire.query(query, tag="SELECT 4", rows=committed)
+
+    calculation = """(SELECT i AS id, CASE WHEN i=bad THEN 10/(i-i) ELSE i END AS n
+        FROM generate_series(1,4) AS g(i))"""
+    function("demand_merge_source_error", merge.format(source=calculation) +
+             " WHEN MATCHED THEN UPDATE SET qty=s.n RETURNING s.n", args="bad int")
+    wire.query("SELECT demand_merge_source_error(3)", tag=None, state="P0003")
+    wire.query("SELECT demand_merge_source_error(2)", tag=None, state="22012")
+
+    function("demand_merge_source_duplicate", """MERGE INTO merge_source_demand t
+        USING (VALUES (1),(1),(2)) s(id) ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=t.qty+1 RETURNING t.qty""")
+    wire.query("SELECT demand_merge_source_duplicate()", tag=None, state="21000")
+
+    function("demand_merge_writing_source", """WITH incoming AS (
+          INSERT INTO merge_source_writes SELECT nextval('merge_source_effect') FROM generate_series(1,4) RETURNING id
+        ) MERGE INTO merge_source_demand t USING incoming s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=qty+1 RETURNING t.qty""")
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_merge_source", "SAVEPOINT", b"T")
+    wire.query("SELECT demand_merge_writing_source()", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_merge_source", "ROLLBACK", b"T")
+    wire.query("SELECT currval('merge_source_effect')", rows=[("4",)], ready=b"T")
+    wire.query("SELECT id FROM merge_source_writes", tag="SELECT 0", rows=[], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+    wire.query(query, tag="SELECT 4", rows=committed)
+
+    q("CREATE TABLE merge_source_keyed(id int PRIMARY KEY, payload text, k bigint, part int)", "CREATE TABLE")
+    q("INSERT INTO merge_source_keyed VALUES (1,'keep',-5000000000,1),(2,'NULL',-5000000000,2),"
+      "(3,NULL,NULL,2),(4,'other',5000000000,2)", "INSERT 0 4")
+    function("demand_merge_source_key", """MERGE INTO merge_source_keyed t
+        USING (SELECT -5000000000::bigint AS k, 2 AS part) s ON t.k=s.k AND t.part=s.part
+        WHEN MATCHED THEN UPDATE SET payload=NULL
+        RETURNING CASE WHEN old.payload='NULL' AND new.payload IS NULL THEN t.id ELSE -1 END""")
+    wire.query("SELECT demand_merge_source_key()", rows=[("2",)])
+    wire.query("SELECT id,payload FROM merge_source_keyed ORDER BY id", tag="SELECT 4",
+               rows=[("1", "keep"), ("2", None), ("3", None), ("4", "other")])
+
+    function("demand_merge_source_one", """MERGE INTO merge_source_demand t
+        USING (SELECT id,qty FROM merge_source_demand WHERE id=2) s ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET qty=s.qty+5 RETURNING s.qty+t.qty""")
+    if reference:
+        for name in ("enable_hashjoin", "enable_mergejoin", "enable_material"):
+            q(f"RESET {name}", "RESET")
+    return query, committed
+
+
 def verify_nested_trigger_read_demand(wire):
     q = wire.command
     q("CREATE TABLE nested_demand(id int PRIMARY KEY, qty int)", "CREATE TABLE")
@@ -760,6 +837,7 @@ def main():
             delete_query, original_deletes = verify_delete_returning_demand(wire, peer)
             merge_demand_query, original_merges = verify_merge_returning_demand(wire, peer, reference)
         nested_query, nested_rows = verify_nested_trigger_read_demand(wire)
+        merge_source_query, merge_source_rows = verify_merge_source_demand(wire, reference)
         query, rows, merged, merged_rows = verify(wire)
         wire.query("SELECT demand_insert_select(1)", rows=[("20",)], ready=b"T")
         wire.query("SELECT demand_update_once(2)", rows=[("41",)], ready=b"T")
@@ -768,6 +846,8 @@ def main():
         wire.query("SELECT nested_update_one()", rows=[("1",)], ready=b"T")
         wire.query("SELECT demand_merge_one()", rows=[("21",)], ready=b"T")
         wire.query("SELECT currval('merge_statement')", rows=[("101",)], ready=b"T")
+        wire.query("SELECT demand_merge_source_one()", rows=[("45",)], ready=b"T")
+        wire.query("SELECT qty FROM merge_source_demand WHERE id=2", rows=[("25",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -783,6 +863,8 @@ def main():
         wire.query(nested_query, rows=nested_rows, tag="SELECT 3")
         wire.query(merge_demand_query, rows=original_merges, tag="SELECT 4")
         wire.query("SELECT id FROM merge_demand WHERE qty=20", rows=[("2",)])
+        wire.query(merge_source_query, rows=merge_source_rows, tag="SELECT 4")
+        wire.query("SELECT id FROM merge_source_demand WHERE qty=20", rows=[("2",)])
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")

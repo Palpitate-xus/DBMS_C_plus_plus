@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并执行器怎样读取来源查询
+
+PostgreSQL 18.6 在受测嵌套循环计划中逐条读取来源，合并返回两条结果后即停止读取。DuckDB 2.0.1 的普通 `MERGE ... RETURNING` 对照取回四条结果，序列取值四次。SQLite 3.51.1 的冲突转更新在客户端取第一条之前算完四个来源表达式。[PostgreSQL 嵌套循环](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeNestloop.c#L99-L123) · [DuckDB 合并](https://duckdb.org/docs/stable/sql/statements/merge_into) · [SQLite 执行顺序](https://sqlite.org/lang_returning.html#processing_order)
+
+本库可以逐条读取普通持久表合并的单个来源查询，其中写入型 `WITH` 保持完整执行。目标表仍在执行前准备事务可见的记录。用符合条件的整数键连接时，候选匹配前只解析键的值。[对照测试](test-report.md#merge-source-demand-20261212)
+
 ## 2026-12-12 · 函数接收合并结果时何时停止
 
 PostgreSQL 18.6 在完成一个合并动作后交付其 `RETURNING` 结果，收到下一条请求才继续。DuckDB 2.0.1 的普通 `MERGE ... RETURNING` 对照返回了插入、更新和删除各一条。SQLite 3.51.1 的对照使用冲突转更新，在交付返回结果前完成三个写入动作。[PostgreSQL 写入执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L4258-L4292) · [DuckDB 合并](https://duckdb.org/docs/stable/sql/statements/merge_into) · [SQLite 执行顺序](https://sqlite.org/lang_returning.html#processing_order)

@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-source-demand-20261212"></a>
+
+## 2026-12-12 · 合并按需读取来源查询
+
+四行来源用序列记录每次读取。旧版 `e0ceb056` 计算四行来源，再执行两次合并。新版与 PostgreSQL 18.6 的受测嵌套循环计划均各执行两次。带 `WITH` 的来源跳过第一行时，新版和 PostgreSQL 均读取三行并执行两次动作。在来源第二行报出除零时返回 `22012`，错误发生在第三行时先返回 `P0003`。
+
+另核对重复修改目标返回 `21000`，写入型 `WITH` 仍完整执行四行，以及按键读取含负 `bigint`、复合条件和文本 `NULL` 的记录。函数从同一张目标表读取原值，再更新并返回来源值与新值。保存点回滚撤销两处写入，异常重启后按数量查询能读回原始记录。
+
+普通协议和扩展协议均通过本库与 PostgreSQL 18.6 对照。本库受测程序的 SHA-256 为 `6a74f661ae09566341652fce6fce268898998f556b89f5132181d9543e8bd979`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-source-demand-cost-20261212)
+
 <a id="merge-returning-demand-20261212"></a>
 
 ## 2026-12-12 · 合并收到第二条返回结果后停止

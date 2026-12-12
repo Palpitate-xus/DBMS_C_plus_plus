@@ -4,6 +4,44 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-source-demand-cost-20261212"></a>
+
+## 2026-12-12 · 合并按需计算来源行的耗时
+
+对照 `e0ceb056` 与本次版本，均用 GCC 13.3、C++17 和 `-O0`。来源查询和实际更新各调用一个序列，以区分读取来源和执行动作的次数。目标分别为 128 行和 2,048 行。以下 SQL 测 128 行目标配 128 行来源，修改 `MERGE` 中的 `generate_series` 即可测两行来源。
+
+```sql
+CREATE TABLE demand_bench(id int PRIMARY KEY, qty bigint);
+INSERT INTO demand_bench SELECT i,0 FROM generate_series(1,128) AS g(i);
+CREATE SEQUENCE source_work;
+CREATE SEQUENCE action_work;
+CREATE FUNCTION demand_bench_128() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE r bigint;
+BEGIN
+  MERGE INTO demand_bench t USING (
+    SELECT i,nextval('source_work') AS qty FROM generate_series(1,128) AS g(i)
+  ) s ON t.id=s.i WHEN MATCHED THEN UPDATE SET qty=s.qty+nextval('action_work')
+    RETURNING t.qty INTO r;
+  RETURN r;
+END $$;
+SELECT nextval('source_work'),nextval('action_work');
+SELECT demand_bench_128();
+```
+
+每组预热三次，交替测两版各 15 次。计时从发送请求到收到可继续发送请求的消息。128 行目标的普通和扩展协议分别固定在逻辑 CPU 43 和 41，2,048 行目标的普通协议固定在 CPU 44。每次核对 `P0003`，每组核对两个序列增量和目标数据。PostgreSQL 18.6 在 CPU 42 上关闭 `enable_hashjoin`、`enable_mergejoin` 和 `enable_material` 后测普通协议。
+
+| 目标和来源行数 | 协议 | 旧版（毫秒） | 本次（毫秒） |
+| --- | --- | ---: | ---: |
+| 128 行目标、2 行来源 | 普通 | 232.569（197.256–355.539） | 219.468（201.631–947.481） |
+| 128 行目标、2 行来源 | 扩展 | 284.747（231.566–862.169） | 262.750（226.763–319.887） |
+| 128 行目标、128 行来源 | 普通 | 2,623.477（2,313.292–3,164.216） | 205.337（186.478–348.966） |
+| 128 行目标、128 行来源 | 扩展 | 2,700.402（2,369.464–2,915.644） | 247.201（205.885–445.540） |
+| 2,048 行目标、2 行来源 | 普通 | 233.390（202.371–325.511） | 244.309（207.664–285.103） |
+
+表中为中位数和实测范围。128 行来源的对照从每次计算 128 行降到两行，两版均执行两次更新。两行来源的工作量相同，耗时范围重叠。新版仍扫描符合事务读视图的目标页；整数连接先取存储键，匹配后再解码其他列。PostgreSQL 18.6 的两组普通协议中位数分别为 0.363 和 0.350 毫秒，两组均读取两行来源并执行两次更新。
+
+[正确性和恢复测试](test-report.md#merge-source-demand-20261212)
+
 <a id="merge-returning-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 合并超过一条结果时提前结束

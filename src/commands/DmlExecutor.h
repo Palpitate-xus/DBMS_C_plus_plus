@@ -101,7 +101,7 @@ using PreparedDmlSourceFactory = std::function<PreparedDmlSourceRows(
 struct MergeQuerySource {
     std::string qualifier;
     QueryRowDescriptor columns;
-    std::function<PreparedQueryRows()> read;
+    std::function<bool(size_t, std::vector<ExprValue>&)> read;
 };
 struct MergeAssignmentSource {
     std::vector<size_t> outerSources;

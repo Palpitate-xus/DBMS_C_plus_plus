@@ -22815,17 +22815,17 @@ class PreparedWithDmlRuntime {
             if (source->type == dbms::FromItem::Type::Join) return {};
             const auto& bound = sourceRange(merge,source);
             if (bound.cteStatement) {
-                return dbms::MergeQuerySource{bound.name,bound.columns,[&, producer = bound.cteStatement] {
-                    dbms::PreparedQueryRows rows;
-                    vector<dbms::ExprValue> cells;
-                    for (size_t index = 0; readCte(producer,index,cells,frames); ++index)
-                        rows.push_back(std::move(cells));
-                    return rows;
+                return dbms::MergeQuerySource{bound.name,bound.columns,[this,frames,producer = bound.cteStatement]
+                    (size_t index, vector<dbms::ExprValue>& cells) {
+                    return readCte(producer,index,cells,frames);
                 }};
             }
             if (source->subquery) {
-                return dbms::MergeQuerySource{bound.name,bound.columns,[&, child = source->subquery.get()] {
-                    return reader(frames)(child,validation_.context(),0);
+                return dbms::MergeQuerySource{bound.name,bound.columns,
+                    [this,frames,child = source->subquery.get(),cursor = shared_ptr<dbms::PreparedQueryCursor>{}]
+                    (size_t, vector<dbms::ExprValue>& cells) mutable {
+                    if (!cursor) cursor = cursorFactory(frames)(child,validation_.context());
+                    return cursor->next(cells);
                 }};
             }
             return {};

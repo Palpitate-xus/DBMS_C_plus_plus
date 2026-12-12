@@ -2362,7 +2362,7 @@ struct StructuredSourceRelation {
     GeneratedRelationPtr generation;
     std::optional<QueryRowDescriptor> queryDescriptor;
     PreparedQueryRows queryRows;
-    std::function<PreparedQueryRows()> readQuery;
+    std::function<bool(size_t, std::vector<ExprValue>&)> readQuery;
     TriggerTransitionRelationPtr triggerTransition;
     const PreparedQueryRows& typedRows() const {
         return triggerTransition ? triggerTransition->rows : queryRows;
@@ -5997,6 +5997,20 @@ static std::optional<MergeTargetKeys> prepareMergeTargetKeys(const Session& sess
     return MergeTargetKeys{keyColumn, budget, std::move(keys)};
 }
 
+static std::map<std::string, std::string> mergeTargetValues(const HeapScanRow& row,
+        const TableSchema& table, const std::string& database) {
+    detail::ScopedStoredRowNullBitmap bitmap(table, row.nulls);
+    std::map<std::string, std::string> values;
+    for (size_t i = 0; i < table.len(); ++i) {
+        const auto& column = table.cols[i];
+        if (column.generatedKind == 'v') continue;
+        bool isNull = false;
+        auto value = g_engine.extractColumnValue(row.data, table, i, database, true, &isNull);
+        values.emplace(column.dataName, isNull ? structuredNullValue() : std::move(value));
+    }
+    return values;
+}
+
 static bool tryReadMergeIndexedTargets(Session& session, const std::string& tableName,
         const TableSchema& table, const MergeIntegerJoin& join, const MergeTargetKeys& probe,
         size_t keyColumn,
@@ -6032,15 +6046,7 @@ static bool tryReadMergeIndexedTargets(Session& session, const std::string& tabl
     targetRows.reserve(selectedRows.size());
     for (const auto& row : selectedRows) {
         if (rowIds) rowIds->push_back(row.rid);
-        detail::ScopedStoredRowNullBitmap bitmap(table, row.nulls);
-        auto& values = targetRows.emplace_back();
-        for (size_t i = 0; i < table.len(); ++i) {
-            const auto& column = table.cols[i];
-            if (column.generatedKind == 'v') continue;
-            bool isNull = false;
-            auto value = g_engine.extractColumnValue(row.data, table, i, session.currentDB, true, &isNull);
-            values.emplace(column.dataName, isNull ? structuredNullValue() : std::move(value));
-        }
+        targetRows.push_back(mergeTargetValues(row, table, session.currentDB));
     }
     return true;
 }
@@ -6879,9 +6885,19 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             g_engine.beginInsertStatementTriggers(s.currentDB, targetSchema, batchSchema, &triggers->queue);
         triggers->before();
     }
+    const bool useLockedTargets = lockedHeap(targetSchema) &&
+        targetTable != tempTablePrefix(s, unqualifiedRelationName(requestedTarget));
+    const bool limitedReturning = returningLimit && !stmt.returning.empty() && useLockedTargets;
+    const bool streamSource = limitedReturning && sources.size() == 1 &&
+        (sourceQuery || sources.front().readQuery);
     for (size_t i = 0; i < sources.size(); ++i) {
         auto& source = sources[i];
-        if (source.readQuery) source.queryRows = source.readQuery();
+        if (source.readQuery && !streamSource) {
+            std::vector<ExprValue> row;
+            for (size_t index = 0; source.readQuery(index, row); ++index)
+                source.queryRows.push_back(std::move(row));
+            source.readQuery = {};
+        }
         if (source.queryDescriptor) continue;
         MergeReturningSourceRows* capture = nullptr;
         if (returningStore) {
@@ -6891,6 +6907,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         if (!collectStructuredTableRows(s.currentDB, source, capture))
             return unsupported("source relation could not be read");
     }
+    std::unique_ptr<PreparedQueryCursor> sourceCursor;
     if (sourceQuery) {
         OpPtr plan;
         if (inheritedSource) {
@@ -6905,20 +6922,38 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         } else {
             plan = buildPreparedDmlSourceQuery(sourceQuery, s);
         }
-        auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), sourceQuery->output);
-        auto& rows = sources.front().queryRows;
-        std::vector<ExprValue> row;
-        while (cursor->next(row)) rows.push_back(std::move(row));
-        cursor->close();
+        sourceCursor = QueryPlanner::makePreparedCursor(std::move(plan), sourceQuery->output);
+        if (!streamSource) {
+            auto& rows = sources.front().queryRows;
+            std::vector<ExprValue> row;
+            while (sourceCursor->next(row)) rows.push_back(std::move(row));
+            sourceCursor.reset();
+        }
     }
-    visitSource(0);
+    StructuredSourceTuple currentSource;
+    const std::vector<size_t> currentSourcePosition{0};
+    const auto readStreamedSource = [&](size_t index) {
+        auto& row = sources.front().queryRows.front();
+        return sourceCursor ? sourceCursor->next(row) : sources.front().readQuery(index, row);
+    };
+    bool firstStreamedSource = false;
+    if (streamSource) {
+        currentSource.emplace_back(&sources.front().queryRows.emplace_back());
+        firstStreamedSource = readStreamedSource(0);
+    } else {
+        visitSource(0);
+    }
+    size_t seenSources = sourceRows.size();
+    const auto sourceAt = [&](size_t index) -> const StructuredSourceTuple& {
+        return streamSource ? currentSource : sourceRows.at(index);
+    };
+    const auto sourcePositionAt = [&](size_t index) -> const std::vector<size_t>& {
+        return streamSource ? currentSourcePosition : sourcePositions.at(index);
+    };
     if (evaluationFailed) return unsupported("source JOIN predicate evaluation failed");
 
-    const auto integerJoin = sourceRows.empty() ? std::nullopt :
+    const auto integerJoin = sourceRows.empty() && !streamSource ? std::nullopt :
         mergeIntegerJoin(stmt.joinCondition.get(), targetSchema, targetQualifier, sources);
-    const bool useLockedTargets = lockedHeap(targetSchema) &&
-        targetTable != tempTablePrefix(s, unqualifiedRelationName(requestedTarget));
-    const bool limitedReturning = returningLimit && !stmt.returning.empty() && useLockedTargets;
     std::vector<std::map<std::string, std::string>> targetRows;
     std::vector<int64_t> targetRids;
     std::vector<size_t> targetRelations;
@@ -6941,9 +6976,49 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         size_t expectedDeletes = 0;
     };
     std::vector<TargetAccess> access(1 + childTargets.size());
-    const auto probe = integerJoin && bySourceClauses.empty()
+    std::vector<HeapScanRow> targetPayloads;
+    std::optional<MergeIntegerCandidates> snapshotKeys;
+    if (streamSource && firstStreamedSource && integerJoin && childTargets.empty() && bySourceClauses.empty()) {
+        const auto column = std::find_if(targetSchema.cols.begin(), targetSchema.cols.end(), [&](const auto& field) {
+            return field.dataName == integerJoin->target.name;
+        });
+        const size_t ordinal = column - targetSchema.cols.begin();
+        const auto type = ExprHelper::canonicalResultTypeName(column->dataType);
+        if (const auto field = storedSignedIntegerField(targetSchema, ordinal, type)) {
+            auto scan = g_engine.beginHeapScan(s.currentDB, targetTable, targetSchema);
+            MergeIntegerCandidates keys;
+            HeapScanRow row;
+            bool complete = true;
+            // Capture snapshot rows and their fixed-width keys now. Only
+            // matched candidates need the rest of the row decoded to SQL.
+            while (scan->next(row)) {
+                const size_t index = targetPayloads.size();
+                if (row.nulls[ordinal]) {
+                    if (integerJoin->trailingPredicate) keys.nullTargets.push_back(index);
+                } else if (const auto key = field->read(row.data)) {
+                    keys.targets[*key].push_back(index);
+                } else {
+                    complete = false;
+                    break;
+                }
+                targetRids.push_back(row.rid);
+                targetPayloads.push_back(std::move(row));
+            }
+            if (complete) {
+                snapshotKeys = std::move(keys);
+                targetRows.resize(targetRids.size());
+            } else {
+                targetRids.clear();
+                targetPayloads.clear();
+            }
+        }
+    }
+    // A streaming source cannot supply all lookup keys up front. Take the
+    // target snapshot once so that later candidates never scan our own writes.
+    const auto probe = !streamSource && integerJoin && bySourceClauses.empty()
         ? prepareMergeTargetKeys(s, targetSchema, *integerJoin, sourceRows) : std::nullopt;
     for (size_t relation = 0; relation < access.size(); ++relation) {
+        if (snapshotKeys || (streamSource && !firstStreamedSource && bySourceClauses.empty())) break;
         const auto& table = relationSchema(relation);
         // The partition root has no physical rows of its own. INSERT later
         // still passes through the original target's partition routing.
@@ -6971,12 +7046,13 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     }
     const auto targetRelation = [&](size_t index) { return childTargets.empty() ? size_t{0} : targetRelations[index]; };
 
-    const auto tupleCandidates = integerJoin && integerJoin->trailingPredicate &&
-            !targetRows.empty() && sourceRows.size() > 1
+    const auto tupleCandidates = !snapshotKeys && integerJoin && integerJoin->trailingPredicate &&
+            !targetRows.empty() && (streamSource || sourceRows.size() > 1)
         ? mergeIntegerTupleCandidates(s, stmt.joinCondition.get(), targetSchema, targetQualifier, sources, targetRows)
         : std::nullopt;
-    const auto candidateIndex = !tupleCandidates && integerJoin && !targetRows.empty()
-        ? mergeIntegerCandidates(*integerJoin, targetRows) : std::nullopt;
+    const auto candidateIndex = snapshotKeys ? std::move(snapshotKeys) :
+        !tupleCandidates && integerJoin && !targetRows.empty()
+            ? mergeIntegerCandidates(*integerJoin, targetRows) : std::nullopt;
     const std::vector<size_t> noCandidates;
     MergeIntegerTupleKey tupleKey;
     if (tupleCandidates) tupleKey.reserve(tupleCandidates->columns.size());
@@ -6988,11 +7064,14 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     const auto visitMatches = [&](size_t sourceIndex, const auto& consume) {
         checkForQueryInterrupt();
         const auto match = [&](size_t targetIndex) {
+            auto& target = targetRows[targetIndex];
+            if (!targetPayloads.empty() && target.empty())
+                target = mergeTargetValues(targetPayloads[targetIndex], targetSchema, s.currentDB);
             const auto original = originalMatchRows.find(targetIndex);
-            const auto& values = original == originalMatchRows.end() ? targetRows[targetIndex] : original->second;
+            const auto& values = original == originalMatchRows.end() ? target : original->second;
             const RowContext context = structuredRelationContext(
                 values, targetSchema, targetQualifier,
-                sources, sourceRows[sourceIndex],s.currentDB,true,targetGeneration);
+                sources, sourceAt(sourceIndex),s.currentDB,true,targetGeneration);
             ExprEvaluator evaluator;
             evaluator.setCurrentDB(s.currentDB);
             if (structuredPredicateMatches(stmt.joinCondition.get(), context,
@@ -7006,7 +7085,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         const std::vector<size_t>* candidates = nullptr;
         std::optional<int64_t> key;
         if (tupleCandidates) {
-            const auto status = readMergeIntegerTuple(sourceRows[sourceIndex], tupleCandidates->columns,
+            const auto status = readMergeIntegerTuple(sourceAt(sourceIndex), tupleCandidates->columns,
                                                       &MergeIntegerJoin::source, tupleKey);
             if (status == MergeTupleRead::Key) {
                 const auto bucket = tupleCandidates->targets.find(tupleKey);
@@ -7014,7 +7093,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             } else if (status == MergeTupleRead::Null) {
                 candidates = &noCandidates;
             }
-        } else if (candidateIndex && readMergeInteger(sourceRows[sourceIndex], integerJoin->source, key)) {
+        } else if (candidateIndex && readMergeInteger(sourceAt(sourceIndex), integerJoin->source, key)) {
             if (key) {
                 const auto bucket = candidateIndex->targets.find(*key);
                 candidates = bucket == candidateIndex->targets.end() ? &noCandidates : &bucket->second;
@@ -7171,16 +7250,16 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                                              TargetAccess& physical, int64_t rid) {
         const auto [targetIndex, clause, sourceIndex] = target;
         if (!clause || lower(clause->action) == "do nothing") return true;
-        const auto& rows = sourceIndex ? sourceRows[*sourceIndex] : noSourceRows;
+        const auto& rows = sourceIndex ? sourceAt(*sourceIndex) : noSourceRows;
         const auto* positions = returningSourceBindings && returningSource
-            ? &sourcePositions[*returningSource] : nullptr;
+            ? &sourcePositionAt(*returningSource) : nullptr;
         const std::string action = lower(clause->action);
         const size_t relation = targetRelation(targetIndex);
         std::string key;
         if (useLockedTargets) {
             if (triggers && triggers->owns(action))
                 triggers->rank(relationSchema(relation).tablename, action, rid,
-                               returningSource.value_or(sourceRows.size()), targetIndex);
+                               returningSource.value_or(seenSources), targetIndex);
             if (returningSourceBindings)
                 physical.sources.emplace(rid, mergeReturningSourceCells(
                     *returningSourceBindings, positions, *returningStore, sources));
@@ -7253,7 +7332,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     const auto planInsert = [&](size_t sourceIndex) {
         if (byTargetClauses.empty()) return true;
         const std::map<std::string, std::string> emptyTarget;
-        const auto* clause = chooseClause(byTargetClauses, emptyTarget, sourceRows[sourceIndex], false);
+        const auto* clause = chooseClause(byTargetClauses, emptyTarget, sourceAt(sourceIndex), false);
         if (evaluationFailed) return false;
         if (!clause || lower(clause->action) == "do nothing") return true;
         const auto& action = insertActions.at(clause);
@@ -7267,7 +7346,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (isDefaultValue(expression) || (column.identityKind &&
                 action.identityOverride == StorageEngine::IdentityOverride::User)) continue;
             if (!row) row.emplace(structuredRelationContext(
-                emptyTarget, noTargetSchema, "", sources, sourceRows[sourceIndex], s.currentDB, false));
+                emptyTarget, noTargetSchema, "", sources, sourceAt(sourceIndex), s.currentDB, false));
             if (!evaluateStructuredSqlExpression(
                     expression.get(), column, *row, evaluator, s.currentDB, pending.values[column.dataName])) {
                 evaluationFailed = true;
@@ -7276,14 +7355,20 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         }
         pendingInserts.push_back(std::move(pending));
         if (returningSourceBindings) insertSources.push_back(
-            mergeReturningSourceCells(*returningSourceBindings, &sourcePositions[sourceIndex], *returningStore, sources));
+            mergeReturningSourceCells(*returningSourceBindings, &sourcePositionAt(sourceIndex), *returningStore, sources));
         return true;
     };
 
     const auto visitCandidates = [&](const auto& visitTarget, const auto& visitMissing) {
-        for (size_t source = 0; source < sourceRows.size(); ++source) {
+        const auto nextSource = [&](size_t index) {
+            if (!streamSource) return index < sourceRows.size();
+            if (!(index == 0 ? firstStreamedSource : readStreamedSource(index))) return false;
+            seenSources = index + 1;
+            return true;
+        };
+        for (size_t source = 0; nextSource(source); ++source) {
             const auto visitMatched = [&](size_t index) {
-                const auto* clause = chooseClause(matchedClauses, targetRows[index], sourceRows[source], true);
+                const auto* clause = chooseClause(matchedClauses, targetRows[index], sourceAt(source), true);
                 return !evaluationFailed && visitTarget(PlannedTarget{index, clause, source});
             };
             bool matched = false;
@@ -7299,6 +7384,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             }
             if (!matched && !visitMissing(source)) return false;
         }
+        if (bySourceClauses.empty()) return true;
         for (size_t index = 0; index < targetRows.size(); ++index) {
             if (targetMatched[index]) continue;
             const auto* clause = chooseClause(bySourceClauses, targetRows[index], noSourceRows, true);
@@ -7328,13 +7414,13 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             ExprEvaluator evaluator;
             evaluator.setCurrentDB(s.currentDB);
             const auto context = structuredRelationContext(latest, targetSchema, targetQualifier,
-                                                            sources, sourceRows[*source], s.currentDB, true, targetGeneration);
+                                                            sources, sourceAt(*source), s.currentDB, true, targetGeneration);
             stillMatches = structuredPredicateMatches(stmt.joinCondition.get(), context, evaluator, evaluationFailed);
             if (evaluationFailed) throw DbError("22023", "MERGE ON expression evaluation failed after locking");
         }
         if (!stillMatches) target.source.reset();
         target.clause = stillMatches
-            ? chooseClause(matchedClauses, latest, sourceRows[*source], true)
+            ? chooseClause(matchedClauses, latest, sourceAt(*source), true)
             : chooseClause(bySourceClauses, latest, noSourceRows, true);
         if (evaluationFailed) throw DbError("22023", "MERGE WHEN expression evaluation failed after locking");
         return true;
@@ -7570,7 +7656,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 if (written[target.index]) {
                     if (lower(target.clause->action) == "update") {
                         SqlRow values;
-                        const auto& rows = target.source ? sourceRows[*target.source] : noSourceRows;
+                        const auto& rows = target.source ? sourceAt(*target.source) : noSourceRows;
                         if (!evaluateUpdateAssignments(updateActions.at(target.clause), target.index, rows, values, nullptr))
                             throw DbError("22023", "MERGE UPDATE expression evaluation failed");
                     }
@@ -7610,6 +7696,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (!collectReturning()) return true;
             if (orderedTargets && !output) g_lastDmlResult = std::move(orderedReturning);
         }
+        if (sourceCursor) sourceCursor->close();
+        if (streamSource) sources.front().readQuery = {};
         if (triggers) triggers->finish(!stoppedByReceiver);
     } catch (...) {
         // A failed publication is not a completed public DML result. Keep
