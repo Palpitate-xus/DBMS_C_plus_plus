@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 单表主键查找直接读取实际表
+
+受测的普通整数等值子查询可直接接到物理表的读取计划上，已核对整表或列授权下的行级规则。`OPT-06` 保持部分实现，每个编号仍独立准备子计划。整表授权加行级规则时，读取整数的标量子查询在受测扩展协议用例中把结果列标成了 `text`，`PROTO-03` 仍为部分实现。[测试](test-report.md#correlated-select-setup-20261212) · [性能](performance-report-2026-10-30.md#correlated-select-setup-cost-20261212)
+
 ## 2026-12-12 · 普通查询用外层编号查主键
 
 普通 `SELECT` 的物理表读取接收当前外层行的已绑定整数。同类型等值条件可以查单列主键，快照与行权限决定是否可以直接查索引。已用实际扫描计数和 PostgreSQL 18.6 核对。`OPT-06` 仍为部分实现，任意相关条件、通用连接改写和结果缓存仍缺。[测试](test-report.md#correlated-select-lookup-20261212) · [性能](performance-report-2026-10-30.md#correlated-select-lookup-cost-20261212)

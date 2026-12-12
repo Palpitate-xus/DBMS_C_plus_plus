@@ -21803,13 +21803,16 @@ class PreparedWithDmlRuntime {
             dbms::mayUseStoredBtreePage(g_engine, session_.currentDB, *query_, *select);
         const bool extrema = select == readRoot_ && descendants.empty() && dbms::primaryKeyExtremaTargets(*select).has_value();
         const bool emptyProjection = select->selectList.empty();
+        const bool correlatedPrimaryLookup = select != readRoot_ && descendants.empty() &&
+            dbms::QueryPlanner::supportsPreparedSelectPlan(*select) &&
+            dbms::mayUseCorrelatedIntegerPrimaryKeyLookup(*query_, *select);
         const bool possibleStoredArrayProjection = select == readRoot_ &&
             any_of(range.columns.begin(), range.columns.end(), [](const auto& field) {
                 const auto& type = field.typeMetadata;
                 return type && type->kind == dbms::DatumKind::Array && type->arrayElement &&
                     type->arrayElement->kind == dbms::DatumKind::Record && type->actualOid == type->codecOid;
             });
-        if (descendants.empty() && !emptyProjection && !extrema &&
+        if (descendants.empty() && !emptyProjection && !extrema && !correlatedPrimaryLookup &&
             !possibleStoredArrayProjection &&
             (select != readRoot_ || (!select->whereClause && !storedCount && !orderedPrimaryPage && !orderedBtreePage))) return {};
         auto parent=g_engine.getTableSchema(session_.currentDB,table);
@@ -21841,6 +21844,7 @@ class PreparedWithDmlRuntime {
                 dbms::storedPartialBtreeRange(g_engine, session_.currentDB, parent,
                     select->whereClause.get(), range.ordinal, *query_).has_value();
             if (!emptyProjection && !(extrema && dbms::primaryKeyExtremaTargets(*select, &parent)) &&
+                !(correlatedPrimaryLookup && dbms::mayUseCorrelatedIntegerPrimaryKeyLookup(*query_, *select, &parent)) &&
                 !storedArrayProjection && !declaredFilter && !orderedBtreePage && !calendarIndexRange && !partialBtree &&
                 !(orderedPrimaryPage && parent.hasVariableLength()) &&
                 !(storedCount && dbms::QueryPlanner::usesStoredCountSource(

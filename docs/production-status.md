@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 查询补货记录时减少准备工作
+
+普通单表的整数主键查找可直接由读取算子处理。对照了自动提交、可重复读、串行化、整表及列权限和行级规则。[测试](test-report.md#correlated-select-setup-20261212) · [耗时](performance-report-2026-10-30.md#correlated-select-setup-cost-20261212)
+
 ## 2026-12-12 · 批量查询可按商品编号定位补货记录
 
 受测的普通查询直接用商品编号查补货表主键。核对了列授权、行级规则、另一连接提交后的旧值和事务内自己的改动。[测试](test-report.md#correlated-select-lookup-20261212) · [耗时](performance-report-2026-10-30.md#correlated-select-lookup-cost-20261212)

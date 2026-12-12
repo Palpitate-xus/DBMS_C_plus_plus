@@ -86,6 +86,13 @@ def exercise(wire, peer, reference):
     lookup([("1", None), *INITIAL[1:]])
     wire.query(LOOKUP.replace("i.note", "i.qty"), tag=None, state="42501")
     q("RESET ROLE", "RESET")
+    q("CREATE ROLE lookup_table_reader", "CREATE ROLE")
+    q("GRANT SELECT ON lookup_read_outer,lookup_read_inner TO lookup_table_reader", "GRANT")
+    q("CREATE POLICY lookup_table_visible ON lookup_read_inner FOR SELECT TO lookup_table_reader USING (id<0)",
+      "CREATE POLICY")
+    q("SET ROLE lookup_table_reader", "SET")
+    lookup([("1", None), *INITIAL[1:]])
+    q("RESET ROLE", "RESET")
     if not reference:
         assert scan_counts(wire)[2] == before[2]
 

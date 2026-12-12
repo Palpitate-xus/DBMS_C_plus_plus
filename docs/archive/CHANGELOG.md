@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-12 · 更新库存时可以从补货单查数量
+
+按商品编号查到补货数量后，可以在同一条命令里加到现有库存上。
+
+[用法示例](../MANUAL.md#merge-with-lookup) · [测试结果](../test-report.md#with-merge-assignment-20261212) · [耗时对照](../performance-report-2026-10-30.md#with-merge-assignment-cost-20261212)
+
 ## 2026-12-12 · 批量入库时可以只处理已确认的商品
 
 一条命令就能选出已确认的商品，再更新已有商品的库存或登记新商品。

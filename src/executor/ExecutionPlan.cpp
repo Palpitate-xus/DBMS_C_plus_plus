@@ -7974,11 +7974,64 @@ std::vector<PreparedViewIntegerFilter> preparedViewIntegerFilters(const Prepared
     return result;
 }
 
+struct CorrelatedIntegerEquality {
+    const QueryColumnBinding* local;
+    const QueryColumnBinding* outer;
+    std::string type;
+};
+
+static std::optional<CorrelatedIntegerEquality> correlatedIntegerEquality(const PreparedQuery& query,
+        const SelectStmt& select) {
+    const auto* equality = dynamic_cast<const BinaryOpExpr*>(select.whereClause.get());
+    if (!equality || equality->op != "=" || !select.locking.empty() || !select.fromClause ||
+        select.fromClause->type != FromItem::Type::Table) return {};
+    const auto* local = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
+    const auto* outer = dynamic_cast<const ColumnRefExpr*>(equality->right.get());
+    if (!local || !outer || !local->binding || !outer->binding) return {};
+    if (local->binding->scopeDepth) std::swap(local, outer);
+    if (!outer->binding->scopeDepth || outer->binding->mergedUsing ||
+        local->generatedRead || local->generatedBaseDeclaration || outer->generatedRead ||
+        outer->generatedBaseDeclaration || !integerPageRelation(query, select, *local->binding)) return {};
+    const auto type = ExprHelper::canonicalResultTypeName(local->binding->declaredType);
+    if ((type != "smallint" && type != "integer" && type != "bigint") ||
+        ExprHelper::canonicalResultTypeName(outer->binding->declaredType) != type ||
+        outer->binding->typeOid != local->binding->typeOid) return {};
+    if (equality->comparison && (equality->comparison->identity !=
+        "builtin-comparison:=(" + type + "," + type + ")" || !equality->comparison->strict)) return {};
+    return CorrelatedIntegerEquality{&*local->binding, &*outer->binding, type};
+}
+
+static std::optional<StoredIntegerField> correlatedPrimaryField(const TableSchema& schema,
+        const QueryColumnBinding& key) {
+    if (schema.isTemporary || schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
+        !eligibleIntegerPageKey(schema, key)) return {};
+    return storedIntegerField(schema, key.columnOrdinal);
+}
+
+bool mayUseCorrelatedIntegerPrimaryKeyLookup(const PreparedQuery& query, const SelectStmt& select,
+                                            const TableSchema* schema) {
+    const auto equality = correlatedIntegerEquality(query, select);
+    return equality && (!schema || (supportsStoredHeapPredicate(*schema) &&
+        correlatedPrimaryField(*schema, *equality->local)));
+}
+
 static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::string& database,
     const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
     const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns,
     const std::shared_ptr<const RowContext>& outerRow) {
     const auto* physical = dynamic_cast<const TableScanOp*>(source.get());
+    if (outerRow && physical && typeid(*physical) == typeid(TableScanOp) &&
+        physical->tableName() == schema.tablename) {
+        if (const auto equality = correlatedIntegerEquality(*query, *select)) {
+            if (const auto field = correlatedPrimaryField(schema, *equality->local)) {
+                const auto local = equality->local->columnOrdinal;
+                return std::make_unique<PreparedParameterIndexScanOp>(engine, database, schema.tablename,
+                    schema.cols[local].dataName, equality->type, query, 0, std::move(source), schema.physicalRelationId,
+                    PreparedParameterIndexScanOp::CorrelatedKey{outerRow, equality->outer->sourceOrdinal,
+                        equality->outer->columnOrdinal, local, *field});
+            }
+        }
+    }
     if (auto narrowed = preparedCompositePrimarySource(engine, database, query, *select, schema, source, false))
         return narrowed;
     if (auto narrowed = literalBrinTableSource(engine, database, query, select, schema, source))
@@ -8046,7 +8099,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
         return heap();
     const auto* column = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
     const Expr* input = equality->right.get();
-    if (!column || (outerRow && column->binding && column->binding->scopeDepth)) {
+    if (!column) {
         column = dynamic_cast<const ColumnRefExpr*>(equality->right.get());
         input = equality->left.get();
     }
@@ -8076,24 +8129,6 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
             !select->locking.empty() || !completeStoredZonedClockIndex(*engine, database, schema, key)) return heap();
     } else if ((type != "smallint" && type != "integer" && type != "bigint") ||
                !isSingleColumnPrimaryKey(schema, key.dataName)) return heap();
-    if (const auto* outer = dynamic_cast<const ColumnRefExpr*>(input)) {
-        if (!outerRow || zonedClock || !select->locking.empty() ||
-            typeid(*physical) != typeid(TableScanOp) || table != schema.tablename ||
-            !schema.physicalRelationId || schema.isTemporary || schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
-            !integerPageRelation(*query, *select, *column->binding) ||
-            column->generatedRead || column->generatedBaseDeclaration ||
-            !outer->binding || !outer->binding->scopeDepth || outer->binding->mergedUsing ||
-            outer->generatedRead || outer->generatedBaseDeclaration ||
-            ExprHelper::canonicalResultTypeName(outer->binding->declaredType) != type ||
-            outer->binding->typeOid != column->binding->typeOid) return heap();
-        const auto local = column->binding->columnOrdinal;
-        const auto field = storedIntegerField(schema, local);
-        if (!field) return heap();
-        const auto& bound = *outer->binding;
-        return std::make_unique<PreparedParameterIndexScanOp>(engine, database, table, key.dataName,
-            type, query, 0, std::move(source), schema.physicalRelationId,
-            PreparedParameterIndexScanOp::CorrelatedKey{outerRow, bound.sourceOrdinal, bound.columnOrdinal, local, *field});
-    }
     if (!parameter) {
         std::optional<ExprValue> value;
         if (zonedClock) {
