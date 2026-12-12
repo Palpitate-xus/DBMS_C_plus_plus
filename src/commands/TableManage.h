@@ -813,6 +813,9 @@ public:
         std::function<bool(int64_t, const SqlRow&)> matches;
         std::function<bool(int64_t, const SqlRow&, SqlRow&)> resolve;
         std::function<void(int64_t, const SqlRow&, const SqlRow&)> observed;
+        // A target-only UPDATE may deliver each completed row before
+        // examining the next candidate. False ends the statement's row loop.
+        std::function<bool(const SqlRow&, const SqlRow&, const OwningRowImagePtr&)> receiveUpdatedRow;
         std::function<void(int64_t)> suppressedUpdate;
         size_t* suppressedDeletes = nullptr;
         // An actual typed assignment producer may retain already converted

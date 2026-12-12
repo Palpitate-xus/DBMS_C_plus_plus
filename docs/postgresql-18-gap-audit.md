@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 单表更新按需生成 `RETURNING INTO` 结果
+
+普通目标表的直接 `UPDATE` 在第二条返回记录后停止筛选、加行锁和写入。已验证另一个事务锁住第三条记录时可以先报 `P0003`。支持范围包括未启用行级安全策略的非分区表。`DML-05` 和 `FUNC-06` 保持部分实现，包含来源连接的更新、删除、合并及其他执行路径仍有待接入。删除对照另复现了提前检查第三行外键导致 SQLSTATE 不同。[测试](test-report.md#update-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#update-returning-demand-cost-20261212)
+
 ## 2026-12-12 · 直接插入的 `RETURNING INTO` 只需求两条结果
 
 普通表直接插入已按需读取 `VALUES` 和查询来源，并在第二条实际返回记录后停止。已对照冲突动作、行级触发器、序列及返回表达式错误。`UPDATE`、`DELETE`、`MERGE` 及其他插入执行路径仍需接入同样的按需读取。`DML-01` 和 `FUNC-06` 保持部分实现。函数内 `EXCEPTION` 处理块仍有差距，新旧本库都会将 `P0003` 向外传播。[测试](test-report.md#insert-returning-demand-20261212) · [耗时](performance-report-2026-10-30.md#insert-returning-demand-cost-20261212)

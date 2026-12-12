@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Stop direct UPDATE after two RETURNING INTO rows",
+      "gap_ids": ["DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/trigger_update_transition_protocol_e2e_test.py", "tests/dml_row_lock_timeout_protocol_e2e_test.py"],
+      "verification": [
+        "For the ordinary nonpartitioned, non-RLS table path, qualification, candidate row locking, update expressions and RETURNING projection proceed one row at a time. A late candidate locked by another transaction does not block the P0003 response.",
+        "PostgreSQL 18.6 and local wire checks cover trigger-suppressed rows, errors in the second projection, OLD and NEW values, savepoint rollback and stable committed data after restart.",
+        "With 128 qualifying rows the assignment count falls to two. O0 median request times move from 3068.779 to 118.085 ms and from 3168.044 to 152.671 ms. The two-row ranges overlap.",
+        "The ordinary DELETE path still checks the full candidate set for foreign keys. With a reference to the third candidate, both local builds returned 23503 and PostgreSQL 18.6 returned P0003. All restored the original rows. Joined updates, other mutation paths and general exception support remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Stop direct INSERT after two RETURNING INTO rows",
       "gap_ids": ["DML-01", "FUNC-06"],
       "status": "partial",

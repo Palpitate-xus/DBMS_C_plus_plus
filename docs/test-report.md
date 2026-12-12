@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="update-returning-demand-20261212"></a>
+
+## 2026-12-12 · 单表更新收到第二条结果后停止
+
+对照四条候选的普通 `UPDATE ... RETURNING INTO`，筛选、赋值和返回值各调用一个序列。旧版 `48cde6e8` 在 `P0003` 前各执行四次，PostgreSQL 18.6 和新版各执行两次。另一连接修改第三条记录且尚未提交时，更新仍在收到前两条结果后立即报告 `P0003`。用 `BEFORE UPDATE` 取消第一条记录时，共尝试更新三条，执行两次 `AFTER UPDATE`。普通 SQL 的 `UPDATE ... RETURNING` 仍取回全部受影响记录。
+
+专项核对第二条结果计算失败时报告 `22012`，以及严格模式无行时报告 `P0002`。更新主键时，只有尚未处理的第三行被外键引用，函数仍先报告 `P0003`。在保存点回滚多行错误后，单行更新可以读取正确的 `OLD`、`NEW` 值。强制重启后检查此前失败的更新、随后未提交的写入，以及按数量查到的原值。普通协议和扩展协议均运行了 PostgreSQL 18.6 对照。受测本库程序的 SHA-256 为 `bf05dd2fc95d60a92a869db6a094dd0044863a47b9b23a8024211b11944ad4f8`。
+
+另复现了删除的执行顺序差异。父表有三个按编号插入的记录，子表的外键只引用第三条。函数通过 `DELETE ... RETURNING INTO` 接收删除结果，本库两版都对三个候选计算了筛选条件，在计算返回值前报 `23503`。PostgreSQL 只对前两条执行筛选和返回值计算，然后报 `P0003`。两库都恢复了原来三条父表记录。该用例记录的是删除执行器仍待补齐的行为。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#update-returning-demand-cost-20261212)
+
 <a id="insert-returning-demand-20261212"></a>
 
 ## 2026-12-12 · 插入返回第二条记录后停止
@@ -10,7 +27,7 @@
 
 第二条返回记录上出现除零时报告 `22012`，错误只会出现在第三条时先报告 `P0003`。另核对严格模式、全部冲突跳过时的空值和 `FOUND`、普通 SQL 返回三行，以及出错后表里没有残留写入。两种协议均在回滚到保存点后继续运行。强制重启后确认失败插入和随后未提交的改动均未留在表中。受测程序的 SHA-256 为 `714abb4f9bc2706008de7a035b1fa1c97f8fc00f40db937a140614d8cba19368`。
 
-另测了函数内的 `EXCEPTION WHEN too_many_rows`。PostgreSQL 执行处理块，本库旧版和新版均向调用者传播 `P0003`。本轮的两行读取规则已接入普通表的直接插入，其他写入执行器和异常处理块仍有差距。
+另测了函数内的 `EXCEPTION WHEN too_many_rows`。PostgreSQL 执行处理块，本库当时的新旧版本均向调用者传播 `P0003`。当时的两行读取规则接入了普通表的直接插入，后续又验证了直接更新。[更新结果对照](#update-returning-demand-20261212)
 
 ```sh
 DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py

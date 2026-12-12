@@ -5207,7 +5207,7 @@ boundIntegerHeapEquality(const Expr* where, const TableSchema& table, size_t tar
 }
 
 bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
-                           const std::string& originalSql) {
+                           const std::string& originalSql, size_t returningLimit) {
     fallback = false;
     if (!checkDatabase(s)) return true;
     const std::string requestedTable = identifier(stmt.tableName);
@@ -5381,9 +5381,21 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
     StorageEngine::SqlMutationCallbacks callbacks;
     callbacks.recheckOnConcurrentUpdate = true;
     callbacks.ownsUpdateStatementTriggers = true;
+    const bool limitedReturning = returningLimit && !stmt.returning.empty() &&
+        table.partitionType == TableSchema::PartitionType::None && !table.rowLevelSecurity;
+    DmlResult limitedResult = limitedReturning ? returningExecution.makeResult() : DmlResult{};
     if (arrayDomainTargets.empty() && table.partitionType == TableSchema::PartitionType::None)
         callbacks.updateColumnDemand = updateColumnDemand(*update, table);
     const auto* columnDemand = callbacks.updateColumnDemand ? &*callbacks.updateColumnDemand : nullptr;
+    if (limitedReturning) {
+        callbacks.receiveUpdatedRow = [&](const SqlRow& oldRow, const SqlRow& newRow,
+                                           const StorageEngine::OwningRowImagePtr& generated) {
+            const ReturningRowImage image{oldRow, newRow, ReturningProjection::Source::New,
+                {}, generated, true, true};
+            returningExecution.append(image, limitedResult, columnDemand);
+            return limitedResult.rows.size() < returningLimit;
+        };
+    }
     std::optional<CatalogManager::MetadataSnapshot> oldReferenceCatalog;
     const auto context = [&](const SqlRow& oldValues, bool retainAssignedArrays) {
         RowContext row = execution.context();
@@ -5484,13 +5496,15 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
         if (recordArrayLookup) callbacks.recordArrayLookup = &*recordArrayLookup;
         const DBStatus status = g_engine.updateRows(
             s.currentDB, resolvedTable, constantUpdates, candidates,
-            stmt.returning.empty() ? nullptr : &updatedRows, resolver, matcher,
-            &affectedRows, stmt.returning.empty() ? nullptr : &images,
+            stmt.returning.empty() || limitedReturning ? nullptr : &updatedRows, resolver, matcher,
+            &affectedRows, stmt.returning.empty() || limitedReturning ? nullptr : &images,
             &callbacks, virtualRows.output(), true);
         if (status != DBStatus::OK)
             throw DbError(sqlstateForDBStatus(status), "UPDATE failed");
     }
-    if (!stmt.returning.empty() &&
+    if (limitedReturning) {
+        PreparedReturningExecution::publishCollected(std::move(limitedResult), "UPDATE");
+    } else if (!stmt.returning.empty() &&
         !returningExecution.publish(updatedReturningImages(images,&virtualRows), "UPDATE", columnDemand)) return true;
     if (!statementScope.finish()) {
         clearLastDmlResult();
@@ -10497,7 +10511,7 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
         // legacy value-name context folds distinct quoted columns together
         // and may run a volatile SET before a false WHERE excludes the row.
         else if (!stmt->fromClause && stmt->whereCurrentOf.empty())
-            error = executePreparedUpdate(*stmt, s, fallback, rawSql.empty() ? sql : rawSql);
+            error = executePreparedUpdate(*stmt, s, fallback, rawSql.empty() ? sql : rawSql, returningLimit);
         else error = executeUpdate(*stmt, s, fallback);
     } else if (parsedCmd == SqlCommand::Delete) {
         const auto* stmt = dynamic_cast<const DeleteStmt*>(parsed.stmt.get());

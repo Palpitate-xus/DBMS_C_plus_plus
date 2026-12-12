@@ -4,6 +4,37 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="update-returning-demand-cost-20261212"></a>
+
+## 2026-12-12 · 函数收到第二条更新结果后提前结束
+
+对照 `48cde6e8` 与本次版本，均用 GCC 13.3、C++17 和 `-O0`。普通表有 128 行，数量初值为零。函数用 `RETURNING qty INTO v` 接收更新结果，分别匹配两行和全部 128 行。每次赋值都会调用序列，可以核对实际执行过的行数。下面是 128 行的场景，将 `WHERE id>0` 改为 `WHERE id<=2` 即可测量两行对照。
+
+```sql
+CREATE TABLE demand_bench(id integer PRIMARY KEY, qty bigint);
+INSERT INTO demand_bench SELECT i,0 FROM generate_series(1,128) AS g(i);
+CREATE SEQUENCE demand_sequence;
+CREATE FUNCTION demand_bench_128() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE v bigint;
+BEGIN
+  UPDATE demand_bench SET qty=nextval('demand_sequence')
+    WHERE id>0 RETURNING qty INTO v;
+  RETURN v;
+END $$;
+SELECT demand_bench_128();
+```
+
+每组对照的客户端和两版服务固定在同一个逻辑 CPU。普通协议用 CPU 43，扩展协议用 CPU 41，两组在共享服务器上并行运行。每组预热三次，交替测两版各 15 次。从发送请求计时到收到就绪消息。每次核对 `P0003`，每组结束后在计时外核对序列增量及表内 128 行的值。PostgreSQL 18.6 的普通协议在 CPU 42 上单独测量。
+
+| 匹配行数和版本 | 普通协议 CPU 43（毫秒） | 扩展协议 CPU 41（毫秒） |
+| --- | ---: | ---: |
+| 两行，旧版 | 135.603（95.300–290.073） | 163.320（118.160–307.834） |
+| 两行，本次 | 116.498（97.787–264.052） | 157.868（107.705–293.412） |
+| 128 行，旧版 | 3,068.779（2,097.320–4,088.882） | 3,168.044（2,339.785–4,071.295） |
+| 128 行，本次 | 118.085（78.027–215.366） | 152.671（111.974–239.186） |
+
+表中为中位数及实测范围。128 行组的旧版每次执行 128 次赋值，新版每次执行两次。两行对照均执行两次赋值，耗时范围重叠。所有场景的表值均恢复为初值。本库仍会收集候选记录，节省的是后续筛选、加行锁、写入、返回值计算和回滚工作。PostgreSQL 18.6 在两组里每次均执行两次赋值，普通协议中位数为 0.327 和 0.373 毫秒。[正确性和恢复测试](test-report.md#update-returning-demand-20261212)
+
 <a id="insert-returning-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 插入超过一条返回记录时提前结束

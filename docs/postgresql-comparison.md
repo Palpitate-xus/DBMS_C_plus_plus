@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 函数收到两条更新结果时怎样停止
+
+PostgreSQL 18.6 在完成一行更新后计算该行的 `RETURNING`，供 PL/pgSQL 判断是否收到了两条结果。SQLite 的普通 `UPDATE ... RETURNING` 会先完成更新，再发出结果。SQLite 3.51.1 和 DuckDB 2.0.1 的客户端都在本次普通 SQL 对照中取到了全部三行。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L2525-L2536) · [SQLite 的执行顺序](https://sqlite.org/lang_returning.html#processing_order)
+
+本库的受测单表更新保留候选记录列表，按需执行后续筛选、加行锁和写入。函数收到第二条返回记录后，未处理的候选无需参与写入及回滚。[对照测试](test-report.md#update-returning-demand-20261212)
+
 ## 2026-12-12 · 函数接收普通插入的返回记录
 
 PostgreSQL 18.6 的 PL/pgSQL 用 `RETURNING INTO` 接收写入结果时，最多向执行器请求两条返回记录。这样可以发现多行错误。SQLite 在首次取出 `RETURNING` 结果前先执行全部写入并保存返回值。DuckDB 的普通 `INSERT ... RETURNING` 可以输出插入后的列或表达式。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4001-L4026) · [SQLite 的执行顺序](https://sqlite.org/lang_returning.html#processing_order) · [DuckDB 的 INSERT](https://duckdb.org/docs/current/sql/statements/insert#returning-clause)

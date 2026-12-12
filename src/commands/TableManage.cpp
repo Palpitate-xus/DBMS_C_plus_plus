@@ -10854,6 +10854,11 @@ public:
         for (const auto& row : rows_) active_.erase(row);
     }
 
+    void add(std::string row) {
+        rows_.push_back(std::move(row));
+        active_.insert(rows_.back());
+    }
+
     ActiveReferentialRows(const ActiveReferentialRows&) = delete;
     ActiveReferentialRows& operator=(const ActiveReferentialRows&) = delete;
 
@@ -42973,20 +42978,29 @@ DBStatus StorageEngine::updateInternal(
 
     const bool joinedMatch = mutationCallbacks && mutationCallbacks->matches;
     const bool matchBeforeLock = !enforceRls && joinedMatch && mutationCallbacks->recheckJoinedTarget;
-    if (!exactRids && !matchBeforeLock && (updateMatcher || joinedMatch) && !matchIds.empty()) {
+    const bool incremental = mutationCallbacks && mutationCallbacks->receiveUpdatedRow;
+    const auto qualifiesForUpdate = [&](int64_t rid) -> std::optional<bool> {
+        std::string row;
+        std::vector<bool> nullColumns;
+        if (!readRowByRid(pa, rid, row, tbl, &nullColumns)) return std::nullopt;
+        try {
+            const SqlRow values = mutationMatchRow(
+                *this, dbname, tbl, row, nullColumns, deferVirtualInputs, columnDemand);
+            return joinedMatch ? mutationCallbacks->matches(rid, values) : updateMatcher(values);
+        } catch (...) {
+            lockManager_.unlock(tablename);
+            throw;
+        }
+    };
+    if (!incremental && !exactRids && !matchBeforeLock && (updateMatcher || joinedMatch)) {
         std::set<int64_t> filteredIds;
         for (const int64_t rid : matchIds) {
-            std::string row;
-            std::vector<bool> nullColumns;
-            if (!readRowByRid(pa, rid, row, tbl, &nullColumns)) {
+            const auto qualifies = qualifiesForUpdate(rid);
+            if (!qualifies) {
                 lockManager_.unlock(tablename);
                 return DBStatus::IO_ERROR;
             }
-            const SqlRow rowValues = mutationMatchRow(
-                *this, dbname, tbl, row, nullColumns, deferVirtualInputs, columnDemand);
-            if (mutationCallbacks && mutationCallbacks->matches
-                    ? mutationCallbacks->matches(rid, rowValues)
-                    : updateMatcher(rowValues)) filteredIds.insert(rid);
+            if (*qualifies) filteredIds.insert(rid);
         }
         matchIds.swap(filteredIds);
     }
@@ -42995,10 +43009,17 @@ DBStatus StorageEngine::updateInternal(
     const bool mayRecheck = !exactRids && !enforceRls && (mutationCallbacks
         ? mutationCallbacks->recheckOnConcurrentUpdate || mutationCallbacks->recheckJoinedTarget
         : !updateMatcher);
-    const DBStatus lockStatus = lockMutationTargets(
-        *this, dbname, tablename, tbl, pa, context.readView, !exactRids, mayRecheck,
-        conditions, updateMatcher, mutationCallbacks, deferVirtualInputs, matchIds, nullptr, columnDemand);
-    if (lockStatus != DBStatus::OK) {
+    const auto lockTargets = [&](std::set<int64_t>& targets) {
+        DBStatus lockStatus;
+        try {
+            lockStatus = lockMutationTargets(*this, dbname, tablename, tbl, pa, context.readView,
+                !exactRids, mayRecheck, conditions, updateMatcher, mutationCallbacks,
+                deferVirtualInputs, targets, nullptr, columnDemand);
+        } catch (...) {
+            lockManager_.unlock(tablename);
+            throw;
+        }
+        if (lockStatus == DBStatus::OK) return lockStatus;
         if (lockStatus == DBStatus::LOCK_CONFLICT || lockStatus == DBStatus::DEADLOCK_DETECTED) {
             // Preserve a user savepoint. Otherwise release all locks so a
             // surviving transaction can continue after a lock failure.
@@ -43013,17 +43034,21 @@ DBStatus StorageEngine::updateInternal(
             lockManager_.unlock(tablename);
         }
         return lockStatus;
-    }
+    };
 
     std::vector<std::string> activeUpdateKeys;
-    for (auto it = matchIds.begin(); it != matchIds.end();) {
-        const std::string key = ssiRidKey(dbname, tablename, *it);
-        if (referentialContext.activeDeletes.count(key) ||
-            referentialContext.activeUpdates.count(key)) {
-            it = matchIds.erase(it);
-        } else {
-            activeUpdateKeys.push_back(key);
-            ++it;
+    if (!incremental) {
+        const auto status = lockTargets(matchIds);
+        if (status != DBStatus::OK) return status;
+        for (auto it = matchIds.begin(); it != matchIds.end();) {
+            const std::string key = ssiRidKey(dbname, tablename, *it);
+            if (referentialContext.activeDeletes.count(key) ||
+                referentialContext.activeUpdates.count(key)) {
+                it = matchIds.erase(it);
+            } else {
+                activeUpdateKeys.push_back(key);
+                ++it;
+            }
         }
     }
 
@@ -43031,7 +43056,7 @@ DBStatus StorageEngine::updateInternal(
         lockManager_.unlock(tablename);
         return runUpdateStatements(afterUpdateStatements) ? DBStatus::OK : DBStatus::IO_ERROR;
     }
-    if (context.inTransaction && dbname == context.txnDB) context.hasWrite = true;
+    if (!incremental && context.inTransaction && dbname == context.txnDB) context.hasWrite = true;
     ActiveReferentialRows activeUpdateGuard(
         referentialContext.activeUpdates, std::move(activeUpdateKeys));
 
@@ -43149,6 +43174,26 @@ DBStatus StorageEngine::updateInternal(
     }
     size_t writtenRows = 0;
     for (int64_t rid : matchIds) {
+        if (incremental) {
+            if (updateMatcher && !exactRids) {
+                const auto qualifies = qualifiesForUpdate(rid);
+                if (!qualifies) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::IO_ERROR;
+                }
+                if (!*qualifies) continue;
+            }
+            std::set<int64_t> target{rid};
+            const auto status = lockTargets(target);
+            if (status != DBStatus::OK) return status;
+            if (target.empty()) continue;
+            rid = *target.begin();
+            auto key = ssiRidKey(dbname, tablename, rid);
+            if (referentialContext.activeDeletes.count(key) || referentialContext.activeUpdates.count(key))
+                continue;
+            activeUpdateGuard.add(std::move(key));
+            if (context.inTransaction && dbname == context.txnDB) context.hasWrite = true;
+        }
         std::string row;
         std::vector<bool> oldNullColumns;
         if (!readRowByRid(pa, rid, row, tbl, &oldNullColumns)) {
@@ -45476,7 +45521,7 @@ DBStatus StorageEngine::updateInternal(
                 cells.emplace_back(updateNew->columns[i].type, std::move(value), isNull);
             }
         }
-        const bool captureOld = rowImages || (mutationCallbacks && mutationCallbacks->observed);
+        const bool captureOld = incremental || rowImages || (mutationCallbacks && mutationCallbacks->observed);
         if (updatedRows || captureOld || owningRows || queueAfterUpdateRows ||
             (mutationCallbacks && mutationCallbacks->checkNewRow)) {
             SqlRow oldValues;
@@ -45558,11 +45603,21 @@ DBStatus StorageEngine::updateInternal(
             if (updatedRows) updatedRows->push_back(newValues);
             if (mutationCallbacks && mutationCallbacks->observed)
                 mutationCallbacks->observed(rid, oldValues, newValues);
+            bool receiveMore = true;
+            if (incremental) {
+                try {
+                    receiveMore = mutationCallbacks->receiveUpdatedRow(oldValues, newValues, owning);
+                } catch (...) {
+                    lockManager_.unlock(tablename);
+                    throw;
+                }
+            }
             if (rowImages) {
                 rowImages->push_back(
                     {std::move(oldValues), std::move(newValues)});
             }
             if (owningRows) owningRows->push_back(std::move(owning));
+            if (!receiveMore) break;
         }
     }
 

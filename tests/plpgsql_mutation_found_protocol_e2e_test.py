@@ -256,6 +256,100 @@ def verify_insert_returning_demand(wire):
     wire.query("SELECT id,qty FROM returning_demand ORDER BY id", rows=[("1", "10")])
 
 
+def verify_update_returning_demand(wire, peer):
+    q = wire.command
+    q("CREATE TABLE update_demand(id int PRIMARY KEY, qty bigint)", "CREATE TABLE")
+    q("INSERT INTO update_demand VALUES (1,10),(2,20),(3,30),(4,40)", "INSERT 0 4")
+    q("CREATE INDEX update_demand_qty_idx ON update_demand(qty)", "CREATE INDEX")
+    query = "SELECT id,qty FROM update_demand ORDER BY id"
+    unchanged = [("1", "10"), ("2", "20"), ("3", "30"), ("4", "40")]
+    for name in ("update_predicate", "update_assignment", "update_result", "update_before", "update_after"):
+        q(f"CREATE SEQUENCE {name}", "CREATE SEQUENCE")
+    q("""CREATE FUNCTION demand_update() RETURNS bigint LANGUAGE plpgsql AS $$
+        DECLARE n bigint;
+        BEGIN
+          UPDATE update_demand SET qty=nextval('update_assignment')
+            WHERE id>0 AND nextval('update_predicate')>0
+            RETURNING nextval('update_result') INTO n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_update()", tag=None, state="P0003")
+    calls = "SELECT currval('update_predicate'),currval('update_assignment'),currval('update_result')"
+    wire.query(calls, rows=[("2", "2", "2")])
+    wire.query(query, rows=unchanged, tag="SELECT 4")
+
+    # The peer's uncommitted update holds the third target row. Reaching the
+    # demand on the first two rows must not wait for that lock.
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("UPDATE update_demand SET qty=qty+100 WHERE id=3", "UPDATE 1", b"T")
+    q("SET lock_timeout='2s'", "SET")
+    wire.query("SELECT demand_update()", tag=None, state="P0003")
+    q("RESET lock_timeout", "RESET")
+    peer.command("ROLLBACK", "ROLLBACK")
+    wire.query(calls, rows=[("4", "4", "4")])
+    wire.query(query, rows=unchanged, tag="SELECT 4")
+
+    q("""CREATE FUNCTION demand_update_error(bad int) RETURNS bigint LANGUAGE plpgsql AS $$
+        DECLARE n bigint;
+        BEGIN
+          UPDATE update_demand SET qty=qty+1 RETURNING 10/(bad-id) INTO n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_update_error(3)", tag=None, state="P0003")
+    wire.query("SELECT demand_update_error(2)", tag=None, state="22012")
+
+    q("""CREATE FUNCTION demand_update_once(wanted int) RETURNS bigint LANGUAGE plpgsql AS $$
+        DECLARE n bigint;
+        BEGIN
+          UPDATE update_demand SET qty=qty+1 WHERE id=wanted RETURNING old.qty+new.qty INTO STRICT n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_update_once(99)", tag=None, state="P0002")
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_update_demand", "SAVEPOINT", b"T")
+    wire.query("SELECT demand_update()", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_update_demand", "ROLLBACK", b"T")
+    wire.query("SELECT demand_update_once(1)", rows=[("21",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+    wire.query(query, rows=unchanged, tag="SELECT 4")
+
+    q("""CREATE FUNCTION update_demand_before() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM nextval('update_before');
+          IF OLD.id=1 THEN RETURN NULL; END IF;
+          RETURN NEW;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION update_demand_after() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM nextval('update_after'); RETURN NULL; END $$""", "CREATE FUNCTION")
+    q("CREATE TRIGGER demand_before BEFORE UPDATE ON update_demand "
+      "FOR EACH ROW EXECUTE FUNCTION update_demand_before()", "CREATE TRIGGER")
+    q("CREATE TRIGGER demand_after AFTER UPDATE ON update_demand "
+      "FOR EACH ROW EXECUTE FUNCTION update_demand_after()", "CREATE TRIGGER")
+    wire.query("SELECT demand_update()", tag=None, state="P0003")
+    wire.query("SELECT currval('update_before'),currval('update_after')", rows=[("3", "2")])
+    wire.query(query, rows=unchanged, tag="SELECT 4")
+    q("BEGIN", "BEGIN", b"T")
+    wire.query("UPDATE update_demand SET qty=qty+1 RETURNING id", tag="UPDATE 3",
+               rows=[("2",), ("3",), ("4",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+
+    q("CREATE TABLE update_demand_keys(id int PRIMARY KEY)", "CREATE TABLE")
+    q("CREATE TABLE update_demand_references(id int PRIMARY KEY, parent int REFERENCES update_demand_keys(id))",
+      "CREATE TABLE")
+    q("INSERT INTO update_demand_keys VALUES (1),(2),(3)", "INSERT 0 3")
+    q("INSERT INTO update_demand_references VALUES (1,3)", "INSERT 0 1")
+    q("""CREATE FUNCTION demand_update_keys() RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          UPDATE update_demand_keys SET id=id+10 RETURNING id INTO n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_update_keys()", tag=None, state="P0003")
+    wire.query("SELECT id FROM update_demand_keys ORDER BY id", rows=[("1",), ("2",), ("3",)], tag="SELECT 3")
+    wire.query("SELECT parent FROM update_demand_references", rows=[("3",)])
+    return query, unchanged
+
+
 def main():
     args = set(sys.argv[1:])
     assert args <= {"--reference18", "--extended"}, args
@@ -274,6 +368,13 @@ def main():
         wire = Wire(client, sock, extended="--extended" in args)
         create_fixture(wire)
         verify_insert_returning_demand(wire)
+        peer_address = ("127.0.0.1", server["port"]) if server else (host, port)
+        with socket.create_connection(peer_address, timeout=runner.wire_timeout()) as peer_sock:
+            if server:
+                client.startup(peer_sock, "alice", "info")
+            else:
+                client.startup_reference(peer_sock, user, database, password)
+            update_query, original_updates = verify_update_returning_demand(wire, Wire(client, peer_sock, wire.extended))
         query, rows, merged, merged_rows = verify(wire)
         if server:
             runner.restart_ours_after_crash(server, client)
@@ -283,6 +384,8 @@ def main():
         wire.query(query, tag="SELECT 3", rows=rows)
         wire.query(merged, tag="SELECT 2", rows=merged_rows)
         wire.query("SELECT id,qty FROM returning_demand ORDER BY id", rows=[("1", "10")])
+        wire.query(update_query, rows=original_updates, tag="SELECT 4")
+        wire.query("SELECT id FROM update_demand WHERE qty=20", rows=[("2",)])
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")
