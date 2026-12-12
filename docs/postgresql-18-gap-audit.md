@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 整数算式可随单表汇总求值
+
+普通单表的适用汇总可以直接计算有符号整数算式，例如 `SUM(qty*price)`，并按每个运算的声明类型检查范围。`FUNC-02` 和 `QRY-07` 保持部分实现。分组、窗口、去重和需要通用类型转换的汇总还有各自的执行成本。[测试](test-report.md#stored-integer-expression-20261212) · [耗时](performance-report-2026-10-30.md#stored-integer-expression-cost-20261212)
+
 ## 2026-12-12 · 直接扫描可汇总文本长度
 
 受支持的单表汇总能读取所需文本列，按内置函数规则计算字符数或字节数。同名自定义函数、其他输入类型和行级策略交给现有执行器。`FUNC-02` 和 `QRY-07` 保持部分实现。外置文本的字节长度还需要取回文本，任意表达式仍由通用汇总计算。[测试](test-report.md#stored-text-length-20261212) · [耗时](performance-report-2026-10-30.md#stored-text-length-cost-20261212)

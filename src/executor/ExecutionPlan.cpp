@@ -72,6 +72,8 @@
 #include "expression/ExprEvaluator.h"
 #include "expression/prepared_query_execution.h"
 #include "expression/aggregate_type.h"
+#include "expression/arithmetic_type.h"
+#include "expression/IntegerArithmetic.h"
 #include "parser/parser.h"
 #include "Session.h"
 
@@ -6986,6 +6988,14 @@ static std::optional<StoredHeapAggregateKind> storedHeapAggregateKind(const Func
     return {};
 }
 
+static bool storedIntegerExpressionShape(const Expr* expression) {
+    if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression))
+        return integer_arithmetic::isBinaryOperator(binary->op) || binary->op == "::";
+    if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression))
+        return unary->op == "+" || unary->op == "-";
+    return dynamic_cast<const CastExpr*>(expression);
+}
+
 static bool supportsStoredHeapAggregate(const SelectStmt& select, bool countOnly) {
     if (!select.fromClause || select.fromClause->type != FromItem::Type::Table ||
         select.setOp != SetOp::None || !select.ctes.empty() || !select.groupBy.empty() ||
@@ -7004,7 +7014,7 @@ static bool supportsStoredHeapAggregate(const SelectStmt& select, bool countOnly
         const auto* literal = dynamic_cast<const LiteralExpr*>(argument);
         return (literal && literal->value == "*" && *kind == StoredHeapAggregateKind::Count) ||
             dynamic_cast<const ColumnRefExpr*>(argument) ||
-            (!countOnly && storedTextLengthCall(argument).has_value());
+            (!countOnly && (storedTextLengthCall(argument).has_value() || storedIntegerExpressionShape(argument)));
     });
 }
 
@@ -7014,6 +7024,99 @@ bool QueryPlanner::supportsStoredCountSelect(const SelectStmt& select) {
 
 bool QueryPlanner::supportsStoredHeapAggregateSelect(const SelectStmt& select) {
     return supportsStoredHeapAggregate(select, false);
+}
+
+struct StoredIntegerExpression {
+    size_t width = 0;
+    size_t ordinal = 0;
+    std::optional<StoredIntegerField> field;
+    int64_t constant = 0;
+    char op = 0;
+    std::unique_ptr<StoredIntegerExpression> left, right;
+
+    bool matches(const TableSchema& schema) const {
+        return (!field || storedIntegerField(schema, ordinal) == field) &&
+            (!left || left->matches(schema)) && (!right || right->matches(schema));
+    }
+
+    std::optional<int64_t> read(const std::string& row, const std::vector<bool>& nulls) const {
+        if (field) {
+            if (ordinal >= nulls.size()) throw DbError("XX001", "could not read stored integer null bitmap");
+            if (nulls[ordinal]) return {};
+            if (const auto value = field->read(row)) return value;
+            throw DbError("XX001", "could not read stored integer aggregate input");
+        }
+        if (!left) return constant;
+        const auto a = left->read(row, nulls);
+        if (right) {
+            // SQL evaluates both operands before the strict integer operator.
+            const auto b = right->read(row, nulls);
+            if (!a || !b) return {};
+            return integer_arithmetic::evaluate(op, *a, *b, width);
+        }
+        if (!a) return {};
+        if (op == '-') return integer_arithmetic::evaluate('-', 0, *a, width);
+        if (!integer_arithmetic::fits(*a, width)) integer_arithmetic::outOfRange(width);
+        return a;
+    }
+};
+
+static size_t storedIntegerWidth(const std::string& type) {
+    const int width = arithmetic_detail::integerWidth(type);
+    return width ? size_t{1} << width : 0;
+}
+
+static std::unique_ptr<StoredIntegerExpression> bindStoredIntegerExpression(const Expr* expression,
+        const TableSchema& schema, size_t source) {
+    if (!expression || expression->preparedSubquery) return {};
+    auto result = std::make_unique<StoredIntegerExpression>();
+    if (const auto* column = boundStoredPredicateColumn(expression, schema, source)) {
+        result->ordinal = column->binding->columnOrdinal;
+        result->field = storedIntegerField(schema, result->ordinal);
+        if (!result->field) return {};
+        result->width = result->field->width;
+        return result;
+    }
+    if (const auto literal = integerPageEndpoint(expression, nullptr)) {
+        result->width = storedIntegerWidth(literal->type);
+        result->constant = literal->value;
+        return result;
+    }
+
+    const Expr* castInput = nullptr;
+    std::string castType;
+    if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression)) {
+        if (binary->comparison || binary->rowComparison || binary->arrayConcat || binary->compositeField) return {};
+        if (integer_arithmetic::isBinaryOperator(binary->op)) {
+            result->left = bindStoredIntegerExpression(binary->left.get(), schema, source);
+            result->right = bindStoredIntegerExpression(binary->right.get(), schema, source);
+            if (!result->left || !result->right) return {};
+            result->op = binary->op.front();
+            result->width = std::max(result->left->width, result->right->width);
+            return result;
+        }
+        const auto* declaration = dynamic_cast<const LiteralExpr*>(binary->right.get());
+        if (binary->op != "::" || !declaration || declaration->preparedSubquery) return {};
+        castInput = binary->left.get();
+        castType = integerIndexCastType(declaration->value);
+    } else if (const auto* cast = dynamic_cast<const CastExpr*>(expression)) {
+        if (!cast->typeMods.empty()) return {};
+        castInput = cast->operand.get();
+        castType = integerIndexCastType(cast->typeName);
+    } else if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression)) {
+        if (unary->op != "+" && unary->op != "-") return {};
+        result->left = bindStoredIntegerExpression(unary->operand.get(), schema, source);
+        if (!result->left) return {};
+        if (unary->op == "+") return std::move(result->left);
+        result->width = result->left->width;
+        result->op = '-';
+        return result;
+    }
+    result->width = storedIntegerWidth(castType);
+    if (!result->width) return {};
+    result->left = bindStoredIntegerExpression(castInput, schema, source);
+    if (!result->left) return {};
+    return result;
 }
 
 struct StoredHeapAggregate {
@@ -7028,6 +7131,7 @@ struct StoredHeapAggregate {
     StoredHeapAggregateKind kind;
     StoredPredicates filter;
     std::optional<Input> input;
+    std::unique_ptr<StoredIntegerExpression> integerExpression;
 };
 
 static const ColumnRefExpr* bindStoredTextLength(StorageEngine& engine,
@@ -7063,6 +7167,7 @@ static std::optional<StoredHeapAggregate> bindStoredHeapAggregate(StorageEngine&
     auto filter = bindStoredWhere(engine, database, schema, source, call.filter.get(), nullptr, true);
     if (!filter) return {};
     std::optional<StoredHeapAggregate::Input> input;
+    std::unique_ptr<StoredIntegerExpression> integerExpression;
     const auto* argument = call.args.front().get();
     const auto length = storedTextLengthCall(argument);
     const auto* column = length ? bindStoredTextLength(engine, database, schema, source, *length)
@@ -7079,11 +7184,15 @@ static std::optional<StoredHeapAggregate> bindStoredHeapAggregate(StorageEngine&
         }
         filter->push_back({ordinal, column->column, schema.cols[ordinal].dataType,
             StoredPredicate::Input::IsNotNull, StoredComparison::Equal, {}});
+    } else if (storedIntegerExpressionShape(argument)) {
+        integerExpression = bindStoredIntegerExpression(argument, schema, source);
+        if (!integerExpression || integerExpression->width != storedIntegerWidth(
+                ExprHelper::inferParsedInputType(argument, {}, database, &engine))) return {};
     } else {
         const auto* literal = dynamic_cast<const LiteralExpr*>(argument);
         if (*kind != StoredHeapAggregateKind::Count || !literal || literal->value != "*") return {};
     }
-    return StoredHeapAggregate{*kind, std::move(*filter), input};
+    return StoredHeapAggregate{*kind, std::move(*filter), input, std::move(integerExpression)};
 }
 
 static bool supportsStoredAggregateHeap(const TableSchema& schema) {
@@ -7169,7 +7278,7 @@ public:
             if (found == textColumns_.end()) textColumns_.push_back(ordinal);
         }
         countOnly_ = std::all_of(aggregates_.begin(), aggregates_.end(), [](const auto& aggregate) {
-            return aggregate.kind == StoredHeapAggregateKind::Count && !aggregate.input;
+            return aggregate.kind == StoredHeapAggregateKind::Count && !aggregate.input && !aggregate.integerExpression;
         });
         const auto matchInputs = [&](const auto& allowed) {
             const auto accepts = [&](const auto& predicates) {
@@ -7200,6 +7309,7 @@ public:
             supportsStoredAggregateHeap(schema) && storedPredicateSchemaMatches(where_, schema) &&
             std::all_of(aggregates_.begin(), aggregates_.end(), [&](const auto& aggregate) {
                 if (!storedPredicateSchemaMatches(aggregate.filter, schema)) return false;
+                if (aggregate.integerExpression) return aggregate.integerExpression->matches(schema);
                 if (!aggregate.input) return true;
                 const auto& input = *aggregate.input;
                 if (const auto* field = std::get_if<StoredIntegerField>(&input.read))
@@ -7272,22 +7382,24 @@ public:
                         }
                         const auto* arg = call.args.front().get();
                         const auto* literal = dynamic_cast<const LiteralExpr*>(arg);
-                        selected = (literal && literal->value == "*") ||
+                        selected = aggregate.integerExpression || (literal && literal->value == "*") ||
                             !state_->evaluate(arg, context()).isNull;
                     }
                     if (!*selected) continue;
                     auto& reduction = reductions[i];
                     using Kind = StoredHeapAggregateKind;
-                    if (aggregate.input) {
-                        const auto value = readInput(*aggregate.input, schema, row, bitmap, texts);
+                    if (aggregate.input || aggregate.integerExpression) {
+                        const auto value = aggregate.integerExpression ? aggregate.integerExpression->read(row, bitmap) :
+                            std::optional<int64_t>(readInput(*aggregate.input, schema, row, bitmap, texts));
+                        if (!value) continue;
                         switch (aggregate.kind) {
                         case Kind::Sum:
-                        case Kind::Average: reduction.value += value; break;
+                        case Kind::Average: reduction.value += *value; break;
                         case Kind::Minimum:
-                            if (!reduction.count || value < reduction.value) reduction.value = value;
+                            if (!reduction.count || *value < reduction.value) reduction.value = *value;
                             break;
                         case Kind::Maximum:
-                            if (!reduction.count || value > reduction.value) reduction.value = value;
+                            if (!reduction.count || *value > reduction.value) reduction.value = *value;
                             break;
                         case Kind::Count: break;
                         }

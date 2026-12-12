@@ -206,6 +206,91 @@ def check_text_reductions(wire, peer, *, check_plan):
     wire.command("RESET ROLE", "RESET")
 
 
+def check_integer_expressions(wire, peer, *, check_plan):
+    table = "stored_arithmetic"
+    wire.command(f"CREATE TABLE {table}(id integer,note text,s smallint,i integer,b bigint)",
+                 "CREATE TABLE")
+    query = (f"SELECT count(*) AS rows,count(s*i) AS inputs,sum(s*i) AS total,"
+             f"sum(s+b) AS wide,min(s-s) AS low,max(i+2) AS high,max(b-3) AS big,"
+             f"sum((i*2+s)/3) AS nested,sum(i%3) AS rem,max(-s) AS neg,"
+             f"sum(s::bigint*i) AS widened FROM {table} WHERE id<5")
+    fields = [("rows", 20), ("inputs", 20), ("total", 20), ("wide", 1700), ("low", 21),
+              ("high", 23), ("big", 20), ("nested", 20), ("rem", 20), ("neg", 21), ("widened", 1700)]
+    wire.query(query, rows=[("0", "0") + (None,) * 9], fields=fields)
+    wire.command(f"""INSERT INTO {table} VALUES
+        (1,repeat('text',5000),3,7,10),(2,'chosen',-2,-5,20),
+        (3,'chosen',NULL,8,30),(4,NULL,4,NULL,NULL),
+        (5,'high',32767,2147483647,9223372036854775807),
+        (6,'low',-32768,-2147483648,-9223372036854775808),
+        (7,'partial',NULL,2147483647,-1),(8,'empty',NULL,NULL,0)""", "INSERT 0 8")
+    initial = ("4", "2", "31", "31", "0", "10", "27", "1", "1", "2", "31")
+    wire.query(query, rows=[initial], fields=fields)
+    filtered = (f"SELECT count(*) AS rows, sum(i*i) FILTER (WHERE id<5) AS total,"
+                f"sum(i/(id-5)) FILTER (WHERE id=1) AS divided FROM {table}")
+    wire.query(filtered, rows=[("8", "138", "-1")], fields=[("rows", 20), ("total", 20), ("divided", 20)])
+    wire.query(f"SELECT sum(s*i) AS total FROM {table} WHERE note='chosen'", rows=[("10",)],
+               fields=[("total", 20)])
+    wire.query(f"SELECT sum(i/0) AS total FROM {table} WHERE id=8", rows=[(None,)], fields=[("total", 20)])
+    wire.query(f"SELECT sum(b % -1) AS total FROM {table} WHERE id=6", rows=[("0",)], fields=[("total", 1700)])
+    wire.query(f"SELECT sum(b+0) AS total FROM {table} WHERE id=6", rows=[("-9223372036854775808",)],
+               fields=[("total", 1700)])
+    wire.query(f"SELECT sum(CAST(i AS smallint)) AS total FROM {table} WHERE id<5", rows=[("10",)],
+               fields=[("total", 20)])
+    average = f"SELECT avg(s*i) AS mean FROM {table} WHERE id<5"
+    frames = wire.send_statements(average)
+    [[mean]] = wire.client.data_row_values(frames)
+    assert Decimal(mean.decode()) == Decimal("15.5"), frames
+    wire.check(average, frames, rows=[(mean.decode(),)], fields=[("mean", 1700)])
+    for expression, row_id, state in (
+            ("s+s", 5, "22003"), ("s-s-s-s", 6, "22003"), ("-s", 6, "22003"),
+            ("i*2", 5, "22003"), ("(i+1)::bigint", 5, "22003"), ("i::smallint", 5, "22003"),
+            ("b+1", 5, "22003"), ("b / -1", 6, "22003"), ("i/(id-5)", 5, "22012"),
+            ("i%(id-5)", 5, "22012"), ("s+i*2", 7, "22003"), ("i*2+s", 7, "22003")):
+        wire.query(f"SELECT count({expression}) FROM {table} WHERE id={row_id}", state=state, tag=None)
+    sql = f"SELECT max(s-s) AS total FROM {table} WHERE id=1"
+    frames = wire.exchange(wire.parse(sql) + wire.bind(result_format=1) +
+                           wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+    assert wire.client.data_row_values(frames) == [[pack("!h", 0)]], frames
+    assert [(f[3], f[4], f[6]) for f in wire.client.row_description_fields(frames)] == [(21, 2, 1)], frames
+
+    sql = f"SELECT sum(i+$1) AS total FROM {table} WHERE id<5"
+    name = b"integer_arithmetic"
+    assert [kind for kind, _ in wire.exchange(wire.parse(sql, name, (23,)) + wire.packet(b"S"))] == [b"1", b"Z"]
+    for argument, expected in ((pack("!i", 2), "16"), (pack("!i", -2), "4"), (None, None)):
+        frames = wire.exchange(wire.bind(name, (argument,), input_formats=(1,)) +
+                               wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        wire.check(sql, frames, rows=[(expected,)], fields=[("total", 20)])
+
+    fallback = f"SELECT sum(CASE WHEN id<5 THEN s*i END) AS total FROM {table}"
+    wire.query(fallback, rows=[("31",)], fields=[("total", 20)])
+    if check_plan:
+        for sql in (query, filtered, fallback):
+            frames = wire.send_statements("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + sql)
+            plan = [r[0].decode() for r in wire.client.data_row_values(frames)]
+            assert any("StoredIntegerAggregate" in line for line in plan) == (sql != fallback), plan
+            if sql != fallback:
+                assert all("Materialize" not in line for line in plan), plan
+
+    simple = f"SELECT sum(s*i) AS total FROM {table} WHERE id<5"
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query(simple, rows=[("31",)], fields=[("total", 20)], ready=b"T")
+    peer.command(f"UPDATE {table} SET i=1 WHERE id=1", "UPDATE 1")
+    wire.query(simple, rows=[("31",)], fields=[("total", 20)], ready=b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.query(simple, rows=[("13",)], fields=[("total", 20)])
+    wire.command(f"GRANT SELECT (id,s,i) ON {table} TO stored_aggregate_reader", "GRANT")
+    wire.command("SET ROLE stored_aggregate_reader", "SET")
+    wire.query(simple, rows=[("13",)], fields=[("total", 20)])
+    wire.query(f"SELECT sum(b+i) FROM {table}", state="42501", tag=None)
+    wire.command("RESET ROLE", "RESET")
+    wire.command(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    wire.command(f"CREATE POLICY expression_visibility ON {table} FOR SELECT USING (id=2)", "CREATE POLICY")
+    wire.command("SET ROLE stored_aggregate_reader", "SET")
+    wire.query(simple, rows=[("10",)], fields=[("total", 20)])
+    wire.query(f"SELECT sum(b+i) FROM {table}", state="42501", tag=None)
+    wire.command("RESET ROLE", "RESET")
+
+
 def main():
     reference = "--reference18" in sys.argv
     client = runner.load_protocol_client()
@@ -229,7 +314,8 @@ def main():
         peer = Wire(client, peer_sock, wire.extended)
         check_integer_reductions(wire, peer, check_plan=not reference)
         check_text_reductions(wire, peer, check_plan=not reference)
-        print("Stored counts, integer and text-length reductions passed")
+        check_integer_expressions(wire, peer, check_plan=not reference)
+        print("Stored counts, integer expressions and text-length reductions passed")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Evaluate signed integer expressions in the stored aggregate scan",
+      "gap_ids": ["FUNC-02", "QRY-07"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/expression/IntegerArithmetic.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/stored_column_count_protocol_e2e_test.py", "tests/prepared_global_aggregate_protocol_e2e_test.py", "tests/integer_arithmetic_width_protocol_e2e_test.py", "tests/aggregate_filter_clause_protocol_e2e_test.py"],
+      "verification": [
+        "Eligible single-table reductions evaluate built-in signed integer operations, including integer casts and nested expressions, from the selected stored fields after WHERE and FILTER.",
+        "PostgreSQL 18.6 simple and extended comparisons cover errors, intermediate result width, NULL, binary formats and parameter rebinding. Eight crash recovery cases covered both binary directions, query protocols and filesystems.",
+        "The O0 simple-protocol median of count plus product sum across 4,096 rows fell from 365.385 to 47.073 ms. The performance report includes direct-column controls, long tails and PostgreSQL timings."
+      ]
+    },
+    {
       "issue": "2026-12-12 Read character and byte lengths in the stored aggregate scan",
       "gap_ids": ["FUNC-02", "QRY-07"],
       "status": "partial",

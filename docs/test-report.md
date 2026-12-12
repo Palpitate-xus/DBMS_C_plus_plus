@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="stored-integer-expression-20261212"></a>
+
+## 2026-12-12 · 在汇总中计算整数算式
+
+普通和扩展协议均与 PostgreSQL 18.6 核对。测试覆盖加、减、乘、整数除法、求余、取负、整数转换和混合宽度。检查空表、空值、二进制参数、二进制结果类型、嵌套算式的中间溢出和 `FILTER` 排除错误行。`COUNT(expr)` 也须执行算式。例如 `s + i*2` 中 `s` 为空值时，`i*2` 仍可能报整数溢出。用 `EXPLAIN ANALYZE` 确认普通单表算式可在读取数据页时计算，包含 `CASE` 的对照查询使用通用执行器。
+
+事务试验核对了可重复读、列级授权和行级安全。另外运行了通用汇总的 125 项检查、整数汇总的 34 项检查，以及 `FILTER`、汇总表达式作用域、整数运算宽度、算术结果类型和表列类型回归。
+
+用基于 `1ca8809b` 的旧程序和新版分别写入、交换程序并强制重启。在 ext4 和 tmpfs 上各做两种版本方向、两种查询协议，共 8 组。每组重新核对乘积与商的总和、已提交和未提交的修改、外置文本、索引查询及离线校验。受测新版程序 SHA-256 为 `aadc9f278d30c7f279fa494c9cbc534772b7a12ede30b3367a4266515aafafd8`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/stored_column_count_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/stored_column_count_protocol_e2e_test.py --extended
+```
+
+[协议与执行计划测试](../tests/stored_column_count_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#stored-integer-expression-cost-20261212)
+
 <a id="stored-text-length-20261212"></a>
 
 ## 2026-12-12 · 直接扫描的文本长度汇总

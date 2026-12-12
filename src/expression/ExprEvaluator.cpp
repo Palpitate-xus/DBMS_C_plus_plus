@@ -28,6 +28,7 @@
 #include "expression/ArrayCastPolicy.h"
 #include "expression/ArrayPushType.h"
 #include "arithmetic_type.h"
+#include "IntegerArithmetic.h"
 #include "equality_type.h"
 #include "expr_helper.h"
 #include "array_type.h"
@@ -4258,47 +4259,14 @@ ExprValue ExprEvaluator::applyArithmetic(const std::string& op,
     // types. Mixed integer widths widen, but same-width arithmetic must not
     // silently gain int8 range just because our textual carrier uses int64_t.
     const int resolvedWidth = resultIntegerWidth ? resultIntegerWidth : 2;
-    const auto withinIntegerWidth = [](const __int128 value, int width) {
-        if (width == 1)
-            return value >= std::numeric_limits<int16_t>::lowest() &&
-                   value <= std::numeric_limits<int16_t>::max();
-        if (width == 2)
-            return value >= std::numeric_limits<int32_t>::lowest() &&
-                   value <= std::numeric_limits<int32_t>::max();
-        return value >= std::numeric_limits<int64_t>::lowest() &&
-               value <= std::numeric_limits<int64_t>::max();
-    };
-    if (!withinIntegerWidth(a, leftIntegerWidth ? leftIntegerWidth : resolvedWidth) ||
-        !withinIntegerWidth(b, rightIntegerWidth ? rightIntegerWidth : resolvedWidth))
+    const size_t resultBytes = size_t{1} << resolvedWidth;
+    const size_t leftBytes = leftIntegerWidth ? size_t{1} << leftIntegerWidth : resultBytes;
+    const size_t rightBytes = rightIntegerWidth ? size_t{1} << rightIntegerWidth : resultBytes;
+    if (!integer_arithmetic::fits(a, leftBytes) || !integer_arithmetic::fits(b, rightBytes))
         integerOutOfRange();
 
-    int64_t res = 0;
-    if (op == "+" || op == "-" || op == "*") {
-        __int128 wide = 0;
-        if (op == "+")
-            wide = static_cast<__int128>(a) + b;
-        else if (op == "-")
-            wide = static_cast<__int128>(a) - b;
-        else
-            wide = static_cast<__int128>(a) * b;
-        if (!withinIntegerWidth(wide, resolvedWidth)) {
-            integerOutOfRange();
-        }
-        res = static_cast<int64_t>(wide);
-    }
-    else if (op == "/") {
-        if (b == 0) throw DbError("22012", "division by zero");
-        if (a == std::numeric_limits<int64_t>::lowest() && b == -1)
-            integerOutOfRange();
-        res = a / b;
-        if (!withinIntegerWidth(res, resolvedWidth)) integerOutOfRange();
-    }
-    else if (op == "%") {
-        if (b == 0)
-            throw DbError("22012", "division by zero");
-        res = (a == std::numeric_limits<int64_t>::lowest() && b == -1)
-            ? 0 : a % b;
-    }
+    const int64_t res = integer_arithmetic::isBinaryOperator(op)
+        ? integer_arithmetic::evaluate(op.front(), a, b, resultBytes) : 0;
     return ExprValue(integerType(resolvedWidth), std::to_string(res), false);
 }
 

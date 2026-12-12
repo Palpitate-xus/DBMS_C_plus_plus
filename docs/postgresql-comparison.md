@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 边读表边汇总整数算式
+
+PostgreSQL 18.6 在汇总中一起执行参数计算和汇总状态更新。整数算式检查中间结果能否用该步的整数类型表示。SQLite 3.51.1 的 `EXPLAIN` 显示 `Column`、`Multiply` 和 `AggStep` 在同一循环，但整数超出 64 位范围时算术可转为浮点。DuckDB 2.0.1 顺序扫描只投影乘法用到的列，投影算完再求和，示例中的 `SUM(INTEGER * SMALLINT)` 返回 `HUGEINT`。DuckDB 的 `/` 对两整数返回浮点值。[PostgreSQL 汇总源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [PostgreSQL 整数源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/int.c) · [SQLite 表达式规则](https://sqlite.org/lang_expr.html) · [DuckDB 算术规则](https://duckdb.org/docs/current/sql/functions/numeric)
+
+本库在普通单表的适用汇总中直接读取整数，计算该行的算式后更新计数、总和、平均值或极值。比如两个 `integer` 相乘时，乘积要先落在 `integer` 范围内，`SUM` 才将它累加到 `bigint` 结果。行级安全、分组和其他类型的算法仍由通用执行器处理。[测试](test-report.md#stored-integer-expression-20261212) · [耗时](performance-report-2026-10-30.md#stored-integer-expression-cost-20261212)
+
 ## 2026-12-12 · 在汇总中读取文本长度
 
 PostgreSQL 18.6 可以从存储元数据取得文本字节数，在 UTF-8 下计算字符数则需要扫描内容。SQLite 3.51.1 的对照会读取目标列并调用长度函数，再更新汇总。DuckDB 2.0.1 的计划只投影目标文本列，然后计算长度与汇总。[PostgreSQL 长度函数源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L653-L701) · [SQLite 字符串函数](https://www.sqlite.org/lang_corefunc.html#length) · [DuckDB 文本函数](https://duckdb.org/docs/2.0/sql/functions/text#length)
