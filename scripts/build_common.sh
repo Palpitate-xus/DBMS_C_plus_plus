@@ -611,6 +611,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/update_bloom_batch_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/specialized_index_batch_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/function_result_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/routine_catalog_recovery_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/routine_body_metadata_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/procedure_replace_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/gap_progress_test.py tests/pg_diff_runner_test.py)

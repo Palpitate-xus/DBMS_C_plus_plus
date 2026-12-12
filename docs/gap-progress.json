@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Publish scalar routine catalog rows before commit",
+      "gap_ids": ["CAT-03", "FUNC-05", "TXN-05"],
+      "status": "partial",
+      "evidence": ["src/commands/DdlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/routine_catalog_recovery_protocol_e2e_test.py", "tests/function_result_protocol_e2e_test.py", "tests/drop_routine_qualified_name_protocol_e2e_test.py"],
+      "verification": [
+        "Both PostgreSQL 18.6 protocol modes pass 33 common SQL checks each. Both DBMS modes pass 39 SQL checks each and verify the persisted catalog after immediate process loss.",
+        "The older server acknowledged ordinary function creation without persisting the catalog row. The new path keeps creation, replacement, rename, schema move and removal synchronized with the stored definition. An injected catalog rename error leaves the old definition callable after restart.",
+        "The synthetic PARAMS2 upgrade survives restart and the migrated overload can be removed. Savepoint rollback, interruption before commit and multi-target DROP preserve the tested state.",
+        "A missing typed DROP IF EXISTS skips the physical backup. The 32-signature runs measured roughly 223 to 44 ms and 270 to 49 ms. Actual DROP ranges overlap."
+      ]
+    },
+    {
       "issue": "2026-12-12 Reject duplicate function parameter names and locate exact routine definitions",
       "gap_ids": ["FUNC-05"],
       "status": "partial",

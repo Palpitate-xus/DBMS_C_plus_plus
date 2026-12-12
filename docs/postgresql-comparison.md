@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 函数改名或删除后怎样保留结果
+
+PostgreSQL 将函数的信息保存在 `pg_proc`，可按输入类型删除同名定义。DuckDB 将宏作为模式中的 SQL 对象保存。SQLite 的应用自定义函数由应用为每个连接注册。本库将函数体保存在独立文件，提交前更新和写入对应的系统目录，重启后用同一条记录管理函数。[PostgreSQL 系统目录](https://www.postgresql.org/docs/18/catalog-pg-proc.html) · [PostgreSQL 删除语法](https://www.postgresql.org/docs/18/sql-dropfunction.html) · [DuckDB 宏](https://duckdb.org/docs/stable/sql/statements/create_macro) · [SQLite 自定义函数](https://www.sqlite.org/appfunc.html) · [本库实测](test-report.md#routine-catalog-recovery-20261212)
+
 ## 2026-12-12 · 同名函数怎样找到要替换的定义
 
 PostgreSQL 用函数名、输入类型和所在模式查系统目录缓存。DuckDB 的 SQL 宏要求在同一条定义中列出重载，SQLite 通过应用的 C 调用按名字和参数个数注册函数。本库用已有的类型签名直接读取指定函数文件，继续支持从旧格式加载函数。创建或替换时拒绝重复的参数名。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_proc.c#L365-L374) · [DuckDB 重载定义](https://duckdb.org/docs/sql/statements/create_macro#overloading) · [SQLite 函数注册](https://sqlite.org/c3ref/create_function.html) · [本库实测](test-report.md#routine-parameter-names-20261212)

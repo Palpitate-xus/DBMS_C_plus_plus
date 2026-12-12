@@ -237,8 +237,14 @@ std::optional<RoutineDdlTarget> resolveRoutineDdl(const RoutineIdentitySpec& spe
             if(found!=visible.end() && found->second!=schema)return;
             visible[value.inputs]=schema;candidates.push_back(std::move(value));
         };
-        for(auto value:g_engine.getUDFOverloads(session.currentDB,name.name,schema))
-            add({RoutineDdlTarget::Kind::Scalar,name.name,schema,value.paramTypeOids,std::move(value)});
+        if (requested) {
+            auto value = g_engine.getUDFBySignature(session.currentDB, name.name, *requested, schema);
+            if (!value.expression.empty())
+                add({RoutineDdlTarget::Kind::Scalar, name.name, schema, *requested, std::move(value)});
+        } else {
+            for (auto value : g_engine.getUDFOverloads(session.currentDB, name.name, schema))
+                add({RoutineDdlTarget::Kind::Scalar, name.name, schema, value.paramTypeOids, std::move(value)});
+        }
         if(procedures && g_engine.procedureExists(session.currentDB,name.name,schema)) {
             std::vector<std::string> types;
             for(const auto& parameter:g_engine.getProcedureParams(session.currentDB,name.name,schema))
@@ -262,6 +268,11 @@ std::optional<RoutineDdlTarget> resolveRoutineDdl(const RoutineIdentitySpec& spe
 bool dropRoutineDdl(const DropStmt& statement,Session& session,bool procedures) {
     if(!checkAdmin(session) || !checkDB(session))return true;
     if(statement.cascade)throw DbError("0A000","routine CASCADE dependencies are not implemented");
+    DdlTransaction transaction(session);
+    if (!transaction.enableSnapshotRollback() ||
+        !transaction.begin(DdlTransaction::SnapshotTiming::BeforeChange))
+        throw DbError("58030", "cannot begin routine DDL rollback owner");
+
     std::vector<RoutineDdlTarget> targets;
     for(const auto& spec:statement.routineTargets) {
         std::optional<RoutineDdlTarget> target;
@@ -273,22 +284,29 @@ bool dropRoutineDdl(const DropStmt& statement,Session& session,bool procedures) 
         }
         targets.push_back(std::move(*target));
     }
-    DdlTransaction transaction(session);
-    if(!transaction.enableSnapshotRollback() || !transaction.begin())throw DbError("58030","cannot begin routine DDL rollback owner");
-    transaction.markSnapshotDirty();
+    if (!targets.empty()) {
+        if (!transaction.prepareSnapshot())
+            throw DbError("58030", "cannot prepare routine drop rollback");
+        transaction.markSnapshotDirty();
+    }
+    CatalogManager* changedCatalog = nullptr;
     for(const auto& target:targets) {
         DBStatus status=DBStatus::TABLE_NOT_FOUND;
         if(target.kind==RoutineDdlTarget::Kind::Scalar) {
             status=g_engine.dropUDFBySignature(session.currentDB,target.name,target.inputs,target.schema);
-            if(status==DBStatus::OK && target.scalar.oid &&
-               !g_engine.catalogService().get(session.currentDB).dropProc(target.scalar.oid))
-                throw DbError("58030","cannot remove exact routine catalog row");
+            if (status == DBStatus::OK && target.scalar.oid) {
+                if (!changedCatalog) changedCatalog = &g_engine.catalogService().get(session.currentDB);
+                if (!changedCatalog->dropProc(target.scalar.oid))
+                    throw DbError("58030", "cannot remove exact routine catalog row");
+            }
         } else if(target.kind==RoutineDdlTarget::Kind::Procedure)
             status=g_engine.dropProcedure(session.currentDB,target.name,target.schema);
         else status=g_engine.dropTVF(session.currentDB,target.name);
         if(status!=DBStatus::OK)throw DbError(status==DBStatus::TABLE_NOT_FOUND?"42883":sqlstateForDBStatus(status),"cannot drop exact routine");
         transaction.recordDrop(target.kind==RoutineDdlTarget::Kind::Procedure?DdlObjectKind::Procedure:DdlObjectKind::Function,target.name,target.schema);
     }
+    if (changedCatalog && !changedCatalog->persistAll())
+        throw DbError("58030", "could not publish routine catalog removal");
     if(!transaction.commit())return true;
     std::cout<<(procedures?"DROP ROUTINE":"DROP FUNCTION")<<" succeeded"<<std::endl;
     return false;
@@ -16086,6 +16104,10 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         } else row.oid=catalog.createProc(row);
         res=g_engine.createUDF(s.currentDB,stmt->funcName,names,types,stmt->body,provolatile,lang,
             storedType(output),stmt->strict,stmt->replace,functionSchema,row.oid);
+        // The function file is already durable. Publish its matching catalog
+        // row while the transaction's rollback image still covers both.
+        if (res == DBStatus::OK && !catalog.persistAll())
+            throw DbError("58030", "could not publish function catalog definition");
     }
 
     if (res != DBStatus::OK) {
@@ -16110,6 +16132,11 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
 bool DdlExecutor::executeAlterFunction(const AlterObjectStmt* stmt,Session& session) {
     if(!stmt)return rejectMalformedDdlAst();
     if(!checkAdmin(session) || !checkDB(session))return true;
+    DdlTransaction transaction(session);
+    if (!transaction.enableSnapshotRollback() ||
+        !transaction.begin(DdlTransaction::SnapshotTiming::BeforeChange))
+        throw DbError("58030", "cannot begin routine ALTER rollback owner");
+
     RoutineIdentitySpec identity{stmt->schema.empty()?stmt->objectName:stmt->schema+"."+stmt->objectName,stmt->routineInputTypes};
     auto target=resolveRoutineDdl(identity,session,false);
     if(!target || target->kind!=RoutineDdlTarget::Kind::Scalar)throw DbError("42883","function does not exist");
@@ -16123,8 +16150,8 @@ bool DdlExecutor::executeAlterFunction(const AlterObjectStmt* stmt,Session& sess
     else if(toLower(tokens[0])=="set" && toLower(tokens[1])=="schema")schema=destination.name;
     else throw DbError("0A000","unsupported ALTER FUNCTION action");
     if(!declarationNamespaceFacts(session.currentDB).count(schema))throw DbError("3F000","destination namespace does not exist");
-    DdlTransaction transaction(session);
-    if(!transaction.enableSnapshotRollback() || !transaction.begin())throw DbError("58030","cannot begin routine ALTER rollback owner");
+    if (!transaction.prepareSnapshot())
+        throw DbError("58030", "cannot prepare routine ALTER rollback");
     transaction.markSnapshotDirty();
     auto moved=g_engine.moveUDF(session.currentDB,target->name,target->inputs,target->schema,name,schema);
     auto& catalog=g_engine.catalogService().get(session.currentDB);
@@ -16145,6 +16172,8 @@ bool DdlExecutor::executeAlterFunction(const AlterObjectStmt* stmt,Session& sess
             moved.provolatile,moved.language,moved.returnType,moved.strict,true,schema,row.oid);
         if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"cannot upgrade altered legacy routine");
     }
+    if (!catalog.persistAll())
+        throw DbError("58030", "could not publish altered function catalog definition");
     transaction.recordUpdate(DdlObjectKind::Function,name,schema);
     if(!transaction.commit())return true;
     std::cout<<"ALTER FUNCTION succeeded"<<std::endl;return false;

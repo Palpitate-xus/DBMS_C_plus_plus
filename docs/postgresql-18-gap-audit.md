@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 函数的系统目录随事务保存和恢复
+
+普通标量函数的创建、替换、改名、移到其他模式和删除均已核对正常提交及异常重启后的目录。还核对了保存点恢复和从旧版文件迁移后的删除。任意函数依赖和完整的系统目录查询仍有缺口。`CAT-03`、`FUNC-05` 和 `TXN-05` 保持部分实现。[测试](test-report.md#routine-catalog-recovery-20261212) · [性能](performance-report-2026-10-30.md#routine-drop-cost-20261212)
+
 ## 2026-12-12 · 创建或替换函数时检查重复的参数名
 
 普通 SQL 和 PL/pgSQL 函数已核对参数名冲突、同名不同类型的定义、替换失败后的保存点和异常重启。替换时按输入类型直接定位函数文件。函数体的定义时校验、默认参数和通用调用仍有缺口，`FUNC-05` 保持部分实现。[测试](test-report.md#routine-parameter-names-20261212) · [性能](performance-report-2026-10-30.md#routine-replace-cost-20261212)
