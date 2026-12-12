@@ -38075,7 +38075,28 @@ std::vector<StorageEngine::Condition> StorageEngine::parseConditions(
             conds.push_back(std::move(c));
             continue;
         }
-        const auto parsedRight = parser.parse("SELECT " + rawRight);
+        // The structured read adapter also accepts native arrays with
+        // explicit lower bounds. The bounds are data, not SQL subscripts.
+        if (!sqlComparison && !rawRight.empty() && rawRight.front() == '[' &&
+            rawRight.find("]={") != std::string::npos) {
+            (void)sql_array_text::parse(rawRight);
+            c.value = rawRight;
+            c.decodedLiteralRhs = true;
+            conds.push_back(std::move(c));
+            continue;
+        }
+        // Native reads can supply other decoded values, including UUIDs.
+        // Only SQL-owned input must pass SQL lexical validation.
+        ParseResult parsedRight;
+        try {
+            parsedRight = parser.parse("SELECT " + rawRight);
+        } catch (const DbError& error) {
+            if (!apiCondition || error.sqlState() != "42601") throw;
+            c.value = rawRight;
+            c.decodedLiteralRhs = true;
+            conds.push_back(std::move(c));
+            continue;
+        }
         const auto* right = operandSelect(parsedRight);
         const auto* expression = right ? right->selectList.front().expr.get() : nullptr;
         if (!apiCondition && right && !right->fromClause &&
@@ -52411,15 +52432,21 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         return std::to_string(second);
     }
     if (expr.funcName == "case_when") {
-        // Args: cond1, val1, cond2, val2, ..., default
+        // The compact condition syntax is not a SQL function call. Record
+        // the selected arm's NULL flag here so it need not be reparsed.
+        const auto selected = [&](const std::string& argument) {
+            auto result = getVal(argument);
+            if (knownNull) *knownNull = scalarValueIsNull(argument, result);
+            return result;
+        };
         for (size_t i = 0; i + 1 < expr.funcArgs.size(); i += 2) {
             auto conds = StorageEngine::parseConditions({expr.funcArgs[i]});
-            if (!conds.empty() && StorageEngine::evalConditionOnRow(conds[0], rowBuffer, tbl)) {
-                return getVal(expr.funcArgs[i + 1]);
-            }
+            if (!conds.empty() && StorageEngine::evalConditionOnRow(conds[0], rowBuffer, tbl))
+                return selected(expr.funcArgs[i + 1]);
         }
         if (expr.funcArgs.size() % 2 == 1)
-            return getVal(expr.funcArgs.back());
+            return selected(expr.funcArgs.back());
+        if (knownNull) *knownNull = true;
         return "NULL";
     }
     if (expr.funcName == "cast" && expr.funcArgs.size() >= 2) {
@@ -52464,7 +52491,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
                 evaluated.error.empty() ? "failed to evaluate cast"
                                         : evaluated.error);
         }
-        if (evaluated.isNull) return "NULL";
+        if (evaluated.isNull) return publishScalarResult(evaluated);
         if (tinyIntTarget) {
             const int64_t converted = std::stoll(evaluated.value);
             if (converted < std::numeric_limits<int8_t>::min() ||
@@ -52473,7 +52500,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
                     "tinyint out of range (SQLSTATE 22003)");
             }
         }
-        return evaluated.value;
+        return publishScalarResult(evaluated);
     }
     if (expr.funcName == "convert" && expr.funcArgs.size() >= 2) {
         StorageEngine::SelectExpr castExpression = expr;
@@ -52481,7 +52508,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         castExpression.funcArgs = {
             expr.funcArgs[0], getVal(expr.funcArgs[1])};
         return applyScalarFunc(
-            castExpression, rowBuffer, tbl, engine, dbname, nullptr, owningValue, datumMetadata,owningDeclaration);
+            castExpression, rowBuffer, tbl, engine, dbname, knownNull, owningValue, datumMetadata,owningDeclaration);
     }
     if (expr.funcName == "to_number" && !expr.funcArgs.empty()) {
         std::string val = getVal(expr.funcArgs[0]);
@@ -52767,6 +52794,7 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         std::string substr = getVal(expr.funcArgs[1]);
         if (scalarValueIsNull(expr.funcArgs[0], str) ||
             scalarValueIsNull(expr.funcArgs[1], substr)) {
+            if (knownNull) *knownNull = true;
             return "NULL";
         }
         return std::to_string(stringSearchPosition(str, substr));

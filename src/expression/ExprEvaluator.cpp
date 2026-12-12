@@ -8302,6 +8302,8 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
 
 std::string scalarSignatureInputType(const std::string& type) {
     if (type == "pg_catalog.text") return "text";
+    if (type == "pg_catalog.name") return "name";
+    if (type == "pg_catalog.name[]") return "name[]";
     const auto canonical=common_type_detail::canonical(type);
     // Native factories keep their raw-byte storage codecs. They share
     // BYTEA's overload identity, not its encoded textual datum format.
@@ -9495,6 +9497,15 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
     if(e->sqlValue!=FunctionCallExpr::SqlValue::None)return evalSqlValue(e,ctx);
     if(e->setReturning)throw DbError("0A000","set-returning routine requires its query-host receiver");
     std::string name = toLower(e->funcName);
+    // Raw evaluation can bypass the binder. Quoted catalog identifiers
+    // must resolve with their exact case, just as in resolveScalarFunction.
+    if (!name.empty() && name.front() == '"' &&
+        (e->schema.empty() || e->schema == "pg_catalog")) {
+        CatalogManager::QualifiedName identifier;
+        if (CatalogManager::parseQualifiedName(e->funcName, identifier, true) &&
+            identifier.schema.empty() && isTrimScalarName(identifier.name))
+            name = identifier.name;
+    }
     const auto callback=functionRegistry().find(name);
     if (callback != functionRegistry().end() && !name.empty() && name.front() == '_') {
         const auto* bound = callback->second.target<BoundScalarRoutine>();

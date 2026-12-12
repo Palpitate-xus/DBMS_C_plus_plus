@@ -79,7 +79,7 @@ int main() {
     expectConvertError(database, "invalid_text", "double", "22P02");
     expectConvertError(database, "overflow_text", "integer", "22003");
 
-    cleanupTestDb(testName);
+    assert(g_engine.dropDatabase(database) == dbms::DBStatus::OK);
     finalCleanupTestData();
     std::cout << "[CONVERT PROJECTION VALIDATION] all passed" << std::endl;
     return 0;
