@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并逐条查询另一张表的方式
+
+在 PostgreSQL 18.6 的 `EXPLAIN ANALYZE` 对照中，合并返回 64 行，查找表只有 64 行时执行了 64 次顺序扫描。把查找表增至 4,096 行并重新分析后，查询执行了 64 次主键索引扫描。SQLite 3.51.1 的同类 `SELECT` 对照按整数主键查询。DuckDB 2.0.1 将这条 `SELECT` 改写成哈希连接，一次读取两张表。[PostgreSQL 计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 计划](https://www.sqlite.org/eqp.html#subqueries) · [DuckDB 子查询](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql.html)
+
+本库这次让写入之后的关联子查询仍能用主键查找，并检查取到的行是否对当前语句可见。查找仍随每条返回记录执行。更广泛地把关联查询改写为连接尚待实现。[测试](test-report.md#merge-returning-index-20261212) · [耗时](performance-report-2026-10-30.md#merge-returning-index-cost-20261212)
+
 ## 2026-12-12 · 合并如何执行返回列表中的子查询
 
 PostgreSQL 18.6 允许合并的返回列表通过子查询读取关联列。SQLite 3.51.1 的 `UPDATE ... RETURNING` 也能用当前行的编号查询另一张表，受测的两个结果分别为文本和空值。DuckDB 2.0.1 的合并返回列表拒绝同类子查询。[PostgreSQL 合并](https://www.postgresql.org/docs/18/sql-merge.html) · [PostgreSQL 标量子查询](https://www.postgresql.org/docs/18/sql-expressions.html#SQL-SYNTAX-SCALAR-SUBQUERIES) · [SQLite 返回结果](https://www.sqlite.org/lang_returning.html) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into)

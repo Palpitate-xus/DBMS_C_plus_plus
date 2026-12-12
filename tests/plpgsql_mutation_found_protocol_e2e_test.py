@@ -1156,6 +1156,8 @@ def verify_merge_by_source_demand(wire, reference, peer):
       "INSERT 0 3")
     q("INSERT INTO by_source_last VALUES (40,400,'g','last')", "INSERT 0 1")
     q("CREATE INDEX by_source_child_id ON by_source_child(id)", "CREATE INDEX")
+    q("CREATE TABLE by_source_values(id int PRIMARY KEY, qty int)", "CREATE TABLE")
+    q("INSERT INTO by_source_values VALUES (3,30)", "INSERT 0 1")
     query = "SELECT id,qty FROM by_source_parent ORDER BY id,qty"
     committed = [("1", "10"), ("1", "100"), ("2", "20"), ("3", "30"), ("20", "200"),
                  ("21", "210"), ("40", "400")]
@@ -1177,7 +1179,8 @@ def verify_merge_by_source_demand(wire, reference, peer):
           MERGE INTO by_source_parent t USING (VALUES (1),(2),(20),(21),(40)) s(id)
           ON t.id=s.id WHEN MATCHED THEN DO NOTHING
           WHEN NOT MATCHED BY SOURCE THEN UPDATE SET qty=t.qty+1
-          RETURNING (SELECT merge_action() || ':' || old.qty::text || ':' || new.qty::text),s.id
+          RETURNING (SELECT merge_action() || ':' || v.qty::text || ':' || new.qty::text
+                     FROM by_source_values v WHERE v.id=t.id),s.id
           INTO summary,source_id;
           RETURN summary || ':' || coalesce(source_id::text,'null');
         END $$""", "CREATE FUNCTION")
@@ -1188,13 +1191,13 @@ def verify_merge_by_source_demand(wire, reference, peer):
     function("wait", empty, "WHEN NOT MATCHED BY SOURCE AND t.id=20 AND t.qty<100 THEN UPDATE SET qty=t.qty+4 "
              "WHEN NOT MATCHED BY SOURCE AND t.id=20 THEN UPDATE SET qty=t.qty+1", "t.qty")
 
-    def stats():
+    def stats(tables=("by_source_parent", "by_source_child", "by_source_last")):
         rows, state, message, fields, _ = runner.decode_wire_result(
             wire.client.simple_query(wire.sock, "SELECT * FROM pg_stat_tables"))
         assert state is None, (state, message)
         by_name = {row[fields.index("relname")]: row for row in rows}
         return tuple(int(by_name[table][fields.index(column)])
-                     for table in ("by_source_parent", "by_source_child", "by_source_last")
+                     for table in tables
                      for column in ("seq_tup_read", "idx_tup_fetch"))
 
     def counted(before, expected):
@@ -1213,7 +1216,11 @@ def verify_merge_by_source_demand(wire, reference, peer):
             counted(before, scans)
         wire.query(query, rows=committed, tag="SELECT 7", ready=b"T")
     wire.query("SELECT by_source_joined_only()", rows=[(None,)], ready=b"T")
+    before = stats(("by_source_values",)) if not reference else None
     wire.query("SELECT by_source_both()", rows=[("UPDATE:30:31:null",)], ready=b"T")
+    if not reference:
+        after = stats(("by_source_values",))
+        assert (after[0] - before[0], after[1] - before[1]) == (0, 1), (before, after)
     wire.query("SELECT qty FROM ONLY by_source_parent WHERE id=3", rows=[("31",)], ready=b"T")
     q("ROLLBACK", "ROLLBACK")
 

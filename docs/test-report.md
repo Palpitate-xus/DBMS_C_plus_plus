@@ -2,6 +2,25 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-returning-index-20261212"></a>
+
+## 2026-12-12 · 合并写入后按编号查询
+
+用普通和扩展协议检查 `MERGE ... RETURNING` 按整数主键查找。结果保留实际空值、字面文本 `NULL` 和此前同一事务写入的 10,240 字符文本。查询不存在的编号返回空值，查询空编号无需读取表。主键命中一次读取一行，测试同时核对了列名、类型和回滚。
+
+另开连接修改记录后，较早的事务读视图仍返回修改前的值。单次五行查询对其中两条已确认可见的记录使用索引，另两次查找读取表中的旧版本或确认编号缺失，空编号无需读取。原有用例同时检查了行级权限、串行化事务、并发修改主键和二进制结果。恢复用例通过函数执行合并并按主键查询另一张表，强制重启后核对未提交的修改已撤销。
+
+使用 PostgreSQL 18.6 核对普通和扩展协议的结果、类型及事务状态。本库受测程序的 SHA-256 为 `527abc1ab1d14820eda08085a8d50d149fe33645f84f523f8437366b432df5b8`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/correlated_primary_read_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/correlated_primary_read_protocol_e2e_test.py --extended
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/merge_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[关联查询测试](../tests/correlated_primary_read_protocol_e2e_test.py) · [合并协议测试](../tests/merge_protocol_e2e_test.py) · [函数和恢复测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-returning-index-cost-20261212)
+
 <a id="merge-returning-subquery-20261212"></a>
 
 ## 2026-12-12 · 合并返回列表可以执行子查询

@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Use visible primary-key rows in correlated MERGE RETURNING reads",
+      "gap_ids": ["DML-04", "DML-05", "OPT-06"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/correlated_primary_read_protocol_e2e_test.py", "tests/merge_protocol_e2e_test.py", "tests/plpgsql_mutation_found_protocol_e2e_test.py"],
+      "verification": [
+        "When prior writes or an older read view preclude the settled index path, a correlated integer primary-key lookup can use a verified visible row and keeps the heap fallback for inconclusive lookups.",
+        "In the 64-row MERGE RETURNING fixture, the lookup table went from 64 sequential scans and 4,096 tuples read to 64 index scans and 64 tuples fetched.",
+        "At O0, the 64-result simple-protocol median fell from 365.328 to 269.645 ms on the 64-row lookup table and from 714.005 to 260.160 ms on the 1,024-row table.",
+        "The protocol and recovery fixtures cover both wire modes, NULL values, a long text value, overlapping read views, row security and rollback. General decorrelation and result memoization remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Execute scalar and array subqueries in MERGE RETURNING",
       "gap_ids": ["DML-04", "DML-05", "QRY-13", "FUNC-06"],
       "status": "partial",

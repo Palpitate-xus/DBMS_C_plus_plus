@@ -5763,6 +5763,11 @@ public:
 
 private:
     enum class KeyState { Unavailable, Null, Ready };
+    struct SnapshotIndexRow {
+        TableSchema schema;
+        HeapScanRow row;
+        bool emitted = false;
+    };
 
     StorageEngine* engine_;
     std::string database_, table_, column_, type_;
@@ -5772,6 +5777,7 @@ private:
     std::optional<CorrelatedKey> correlated_;
     OpPtr fallback_, heapFilter_;
     std::unique_ptr<IndexScanOp> index_;
+    std::optional<SnapshotIndexRow> snapshotRow_;
     Operator* active_ = nullptr;
     bool opened_ = false, locked_ = false, usedFallback_ = false;
 
@@ -5841,6 +5847,7 @@ public:
     bool open() override {
         OpenInstrument instrumentation(this);
         clearError(); active_ = nullptr; index_.reset(); heapFilter_.reset(); usedFallback_ = false;
+        snapshotRow_.reset();
         if (!engine_->lockDataRelation(database_, table_)) throw DbError("55P03", "could not obtain lock on relation \"" + table_ + "\"");
         locked_ = true; opened_ = true;
         auto schema = engine_->getTableSchema(database_, table_);
@@ -5884,6 +5891,20 @@ public:
             active_->close(); active_ = nullptr;
             if (type_ == "timetz") index_.reset();
         }
+        if (usableKey && correlated_ && !policyApplies && !serializable) {
+            // During RETURNING the transaction has already written and cannot
+            // use the settled index fence. A visible, exact primary-key hit
+            // still proves the result for the command's snapshot.
+            if (auto probe = engine_->beginMergePrimaryKeyProbe(database_, schema, correlated_->innerColumn)) {
+                auto result = probe(integer);
+                if (auto* hit = std::get_if<HeapScanRow>(&result)) {
+                    snapshotRow_.emplace(SnapshotIndexRow{std::move(schema), std::move(*hit)});
+                    return true;
+                }
+                if (const auto* rows = std::get_if<std::vector<HeapScanRow>>(&result); rows && rows->empty())
+                    return true;
+            }
+        }
         usedFallback_ = true;
         if (usableKey && correlated_ && !policyApplies && supportsStoredHeapPredicate(schema)) {
             const auto column = correlated_->innerColumn;
@@ -5910,6 +5931,17 @@ public:
     }
     bool next(std::string& row) override {
         NextInstrument instrumentation(this);
+        if (snapshotRow_) {
+            auto& snapshot = *snapshotRow_;
+            if (snapshot.emitted) return false;
+            detail::ScopedStoredRowNullBitmap nullOwner(snapshot.schema, snapshot.row.nulls);
+            bool ok = false;
+            row = engine_->resolveToastValues(database_, table_, std::move(snapshot.row.data), snapshot.schema, &ok);
+            if (!ok) { setError("TOAST value read failed"); return false; }
+            snapshot.emitted = true;
+            instrumentation.emitted = true;
+            return true;
+        }
         if (!active_ || !active_->next(row)) {
             if (active_ && active_->hasError())
                 return propagateChildError(active_, "parameter source failed");
@@ -5919,12 +5951,20 @@ public:
         return true;
     }
     bool lastColumnIsNull(size_t column) const override {
+        if (snapshotRow_ && snapshotRow_->emitted)
+            return column < snapshotRow_->row.nulls.size() && snapshotRow_->row.nulls[column];
         return active_ && active_->lastColumnIsNull(column);
     }
     bool lastStoredNullBitmap(std::vector<bool>& nulls) const override {
+        if (snapshotRow_ && snapshotRow_->emitted) {
+            nulls = snapshotRow_->row.nulls;
+            return true;
+        }
         return correlated_ && active_ && active_->lastStoredNullBitmap(nulls);
     }
     ScanOrigin scanOrigin() const override {
+        if (snapshotRow_ && snapshotRow_->emitted)
+            return {engine_, database_, table_, snapshotRow_->row.rid};
         return active_ ? active_->scanOrigin() : ScanOrigin{};
     }
     std::vector<Operator*> preparedPlanChildren() const override {
@@ -5948,6 +5988,7 @@ public:
     void close() override {
         if (!opened_) return;
         opened_ = false;
+        snapshotRow_.reset();
         std::exception_ptr error;
         try { if (active_) active_->close(); } catch (...) { error = std::current_exception(); }
         if (locked_) {

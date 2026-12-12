@@ -2,6 +2,7 @@
 """Check correlated primary-key reads and their visibility through both protocols."""
 
 from contextlib import ExitStack
+from hashlib import sha256
 import json
 import socket
 import struct
@@ -155,6 +156,26 @@ def check_filtered_lookup(wire, reference):
         wire.query(sql.replace(" ORDER BY", null_key), tag=None, state="22012")
 
 
+def check_lookup_after_write(wire, reference):
+    large_note = "".join(sha256(str(i).encode()).hexdigest() for i in range(160))
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command(f"""UPDATE lookup_read_inner SET note='{large_note}'
+        WHERE id='-9223372036854775808'::bigint""", "UPDATE 1", b"T")
+    for seq, note in ((1, "NULL"), (2, None), (3, large_note), (4, None), (5, None)):
+        before = scan_counts(wire) if not reference else None
+        wire.query(f"""MERGE INTO lookup_read_outer t USING (VALUES ({seq})) s(seq)
+            ON t.seq=s.seq WHEN MATCHED THEN UPDATE SET wanted=t.wanted
+            RETURNING t.seq,(SELECT i.note FROM lookup_read_inner i WHERE i.id=t.wanted) AS note""",
+            rows=[(str(seq), note)], tag="MERGE 1", fields=[("seq", 23), ("note", 25)], ready=b"T")
+        if not reference:
+            if seq <= 3:
+                assert_scans(wire, before, (0, 0, 1, 1))
+            elif seq == 5:
+                assert_scans(wire, before, (0, 0, 0, 0))
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.query(LOOKUP, rows=INITIAL, tag="SELECT 5")
+
+
 def exercise(wire, peer, reference):
     q = wire.command
     q("CREATE TABLE lookup_read_outer(seq int PRIMARY KEY,wanted bigint)", "CREATE TABLE")
@@ -174,6 +195,7 @@ def exercise(wire, peer, reference):
         # Four keys reach the index, including the absent key. The NULL key
         # causes neither an index probe nor a table scan.
         assert_scans(wire, before, (0, 0, 4, 3))
+    check_lookup_after_write(wire, reference)
     check_reused_lookup(wire, reference)
     check_filtered_lookup(wire, reference)
 
@@ -207,12 +229,12 @@ def exercise(wire, peer, reference):
         before = scan_counts(wire)
     lookup(ready=b"T")
     if not reference:
-        assert_scans(wire, before, (4, 12, 0, 0))
+        assert_scans(wire, before, (2, 6, 2, 2))
         before = scan_counts(wire)
     filtered = with_predicate("i.note='NULL' AND i.id=o.wanted")
     wire.query(filtered, rows=[INITIAL[0], *((seq, None) for seq, _ in INITIAL[1:])], tag="SELECT 5", ready=b"T")
     if not reference:
-        assert_scans(wire, before, (4, 12, 0, 0))
+        assert_scans(wire, before, (2, 6, 2, 2))
     q("ROLLBACK", "ROLLBACK")
     lookup([("1", "now"), *INITIAL[1:]])
 
@@ -301,7 +323,7 @@ def main():
             stack.callback(second.close)
             client.startup(second, "alice", "info")
         exercise(Wire(client, first, extended), Wire(client, second, extended), reference)
-    print(f"Correlated primary-key SELECT passed ({'PostgreSQL 18.6' if reference else 'local'})")
+    print(f"Correlated primary-key reads passed ({'PostgreSQL 18.6' if reference else 'local'})")
 
 
 if __name__ == "__main__":
