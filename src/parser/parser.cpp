@@ -4216,14 +4216,14 @@ static std::unique_ptr<FromItem> parseFromItem(const std::vector<std::string>& t
             joinNode->left = std::move(item);
             joinNode->right = std::move(rightItem);
 
-            const bool natural = joinType.rfind("NATURAL", 0) == 0;
-            // A following ON can belong to the enclosing MERGE statement,
-            // not to this NATURAL source join. Leave it to the caller.
-            if (!natural && pos < tokens.size() &&
+            // CROSS and NATURAL joins have no join condition. In MERGE the
+            // next ON belongs to the enclosing statement.
+            const bool acceptsCondition = joinType != "CROSS" && joinType.rfind("NATURAL", 0) != 0;
+            if (acceptsCondition && pos < tokens.size() &&
                 SQLParser::toLower(tokens[pos]) == "on") {
                 ++pos;
                 joinNode->joinCondition = parseSimpleExpr(tokens, pos);
-            } else if (!natural && pos < tokens.size() &&
+            } else if (acceptsCondition && pos < tokens.size() &&
                        SQLParser::toLower(tokens[pos]) == "using") {
                 ++pos;
                 if (pos < tokens.size() && tokens[pos] == "(") {

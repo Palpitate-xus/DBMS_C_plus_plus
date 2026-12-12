@@ -4,6 +4,45 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-join-demand-cost-20261212"></a>
+
+## 2026-12-12 · 合并按需连接多张来源表的耗时
+
+旧版 `847898a1` 与本次版本均使用 GCC 13.3、C++17 和 `-O0`。目标表四行，左表一行，右表分别为两行和 4,096 行。以下 SQL 可重跑大来源的场景。将 `generate_series(1,4096)` 改为 `generate_series(1,2)` 可重跑小来源场景。
+
+```sql
+CREATE TABLE demand_dest(id int PRIMARY KEY, payload text);
+INSERT INTO demand_dest VALUES (1,'base'),(2,'base'),(3,'base'),(4,'base');
+CREATE TABLE demand_left(grp int PRIMARY KEY);
+INSERT INTO demand_left VALUES (1);
+CREATE TABLE demand_right(id int PRIMARY KEY, payload text, padding text);
+INSERT INTO demand_right
+  SELECT i,repeat('x',128),repeat('y',512) FROM generate_series(1,4096) AS g(i);
+CREATE FUNCTION demand_join() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text;
+BEGIN
+  MERGE INTO demand_dest t
+  USING demand_left a JOIN demand_right b ON a.grp<=b.id
+  ON t.id=b.id AND a.grp=1
+  WHEN MATCHED THEN UPDATE SET payload=b.payload
+  RETURNING b.payload INTO v;
+  RETURN v;
+END $$;
+SELECT demand_join();
+```
+
+顶层合并在事务内执行同样的 `MERGE`，把返回子句改为 `RETURNING 1`，验证四条结果后回滚。每组预热三次，交替测两版各 15 次。耗时从发送请求算到收到就绪消息，事务开始与回滚在计时外。普通协议固定在逻辑 CPU 43，扩展协议固定在 CPU 41。函数每次验证 `P0003`，每组验证目标表仍为原来的四行。
+
+| 场景 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 函数，右表 2 行 | 126.857（119.739–171.684） | 123.324（109.009–227.240） | 148.182（140.649–160.971） | 153.989（128.483–274.979） |
+| 函数，右表 4,096 行 | 788.792（675.183–1,095.584） | 118.401（105.802–150.599） | 932.343（760.540–1,184.489） | 147.127（110.713–275.534） |
+| 顶层合并，右表 4,096 行 | 820.682（589.934–1,011.564） | 816.574（569.526–1,107.183） | 697.893（578.972–911.720） | 665.424（556.588–952.234） |
+
+表中为中位数和实测范围。大来源的函数每次从右表取到的可见记录从 4,096 条降到两条。两行对照与顶层合并的读取量相同，耗时范围重叠。计数统计交给合并的记录，堆表存储仍按页缓冲。PostgreSQL 18.6 在 CPU 42 上关闭 `enable_hashjoin`、`enable_mergejoin` 和 `enable_material` 测普通协议。它通过索引访问两张来源表，两组函数和顶层合并的请求耗时中位数分别为 0.213、0.207 和 0.322 毫秒。
+
+[正确性和恢复测试](test-report.md#merge-join-demand-20261212)
+
 <a id="merge-table-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 合并按需读取普通来源表的耗时

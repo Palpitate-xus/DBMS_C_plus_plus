@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Read joined MERGE table sources on demand",
+      "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "src/parser/parser.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/merge_protocol_e2e_test.py", "tests/merge_repeated_target_protocol_e2e_test.py"],
+      "verification": [
+        "Direct inner and cross joins of eligible heaps read source tuples as the procedural receiver needs them. Inner inputs retain already-consumed rows for reuse on the same command snapshot.",
+        "Checks include a filtered prefix, a three-way join using one table under two aliases, an empty CROSS JOIN with an unmatched target, returned arrays, MVCC, row security, savepoints, and crash recovery.",
+        "For the 4096-row inner source, each limited invocation consumes two inner rows instead of 4096. O0 request medians move from 788.792 to 118.401 ms in the simple protocol and from 932.343 to 147.127 ms in the extended protocol.",
+        "Target snapshot costs, general join planning, and joined sources that require the policy-aware or mixed query path remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Read direct MERGE heap sources on demand",
       "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
       "status": "partial",

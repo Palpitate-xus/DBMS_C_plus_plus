@@ -6512,7 +6512,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     }
 
     // A JOIN inside USING is a source expression, not a lateral reference to
-    // the target. Validate and materialize its source tuples independently.
+    // the target. Validate its predicates using only source columns.
     const TableSchema noTargetSchema;
     for (Expr* predicate : sourceJoinPredicates) {
         ExprEvaluator evaluator;
@@ -6527,6 +6527,16 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     std::vector<size_t> tuplePositions;
     std::vector<StructuredSourceTuple> sourceRows;
     bool evaluationFailed = false;
+    const auto matchesSource = [&](const StructuredSourceTuple& tuple) {
+        if (sourceJoinPredicates.empty()) return true;
+        const RowContext context = structuredRelationContext(
+            {}, noTargetSchema, "", sources, tuple, s.currentDB, false);
+        ExprEvaluator evaluator;
+        evaluator.setCurrentDB(s.currentDB);
+        for (Expr* predicate : sourceJoinPredicates)
+            if (!structuredPredicateMatches(predicate, context, evaluator, evaluationFailed)) return false;
+        return true;
+    };
     StructuredSourceTuple sourceTuple;
     std::function<void(size_t)> visitSource = [&](size_t index) {
         if (evaluationFailed) return;
@@ -6544,16 +6554,9 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             else visitRows(sources[index].rows);
             return;
         }
-        if (!sourceJoinPredicates.empty()) {
-            const RowContext context = structuredRelationContext(
-                {}, noTargetSchema, "", sources, sourceTuple, s.currentDB, false);
-            ExprEvaluator evaluator;
-            evaluator.setCurrentDB(s.currentDB);
-            for (Expr* predicate : sourceJoinPredicates) {
-                if (!structuredPredicateMatches(predicate, context, evaluator, evaluationFailed)) return;
-            }
-        }
-        sourceRows.push_back(sourceTuple);if(returningSourceBindings)sourcePositions.push_back(tuplePositions);
+        if (!matchesSource(sourceTuple)) return;
+        sourceRows.push_back(sourceTuple);
+        if (returningSourceBindings) sourcePositions.push_back(tuplePositions);
     };
     ExprEvaluator expressionEvaluator;
     if (!validateStructuredExpression(stmt.joinCondition.get(), targetSchema,
@@ -6888,10 +6891,11 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     const bool useLockedTargets = lockedHeap(targetSchema) &&
         targetTable != tempTablePrefix(s, unqualifiedRelationName(requestedTarget));
     const bool limitedReturning = returningLimit && !stmt.returning.empty() && useLockedTargets;
-    const bool streamTable = limitedReturning && sources.size() == 1 &&
-        !sources.front().queryDescriptor && lockedHeap(sources.front().schema);
-    const bool streamSource = limitedReturning && sources.size() == 1 &&
-        (sourceQuery || sources.front().readQuery || streamTable);
+    const bool streamTables = limitedReturning && std::all_of(sources.begin(), sources.end(), [&](const auto& source) {
+        return !source.queryDescriptor && lockedHeap(source.schema);
+    });
+    const bool streamSource = streamTables || (limitedReturning && sources.size() == 1 &&
+        (sourceQuery || sources.front().readQuery));
     const auto sourceCapture = [&](size_t index) -> MergeReturningSourceRows* {
         if (!returningStore) return nullptr;
         const auto found = returningStore->sources.find(index);
@@ -6905,7 +6909,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 source.queryRows.push_back(std::move(row));
             source.readQuery = {};
         }
-        if (source.queryDescriptor || streamTable) continue;
+        if (source.queryDescriptor || streamTables) continue;
         if (!collectStructuredTableRows(s.currentDB, source, sourceCapture(i)))
             return unsupported("source relation could not be read");
         recordTableScan(s.currentDB, source.resolvedName, source.rows.size(), false, false);
@@ -6934,13 +6938,16 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         }
     }
     StructuredSourceTuple currentSource;
-    const std::vector<size_t> currentSourcePosition{0};
+    std::vector<size_t> currentSourcePosition(sources.size(), 0);
     struct TableSourceScan {
         const std::string& database;
         const std::string& table;
         std::unique_ptr<HeapScanCursor> cursor;
         size_t rowsRead = 0;
         bool locked = false;
+        bool exhausted = false;
+        TableSourceScan(const std::string& database, const std::string& table)
+            : database(database), table(table) {}
         void open(const TableSchema& schema) {
             if (!g_engine.lockDataRelation(database, table))
                 throw DbError("55P03", "could not lock MERGE source relation");
@@ -6950,6 +6957,13 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 current.formatVersion != schema.formatVersion)
                 throw DbError("40001", "MERGE source relation changed while locking");
             cursor = g_engine.beginHeapScan(database, table, schema);
+        }
+        bool next(HeapScanRow& row) {
+            if (exhausted) return false;
+            exhausted = !cursor->next(row);
+            if (exhausted) return false;
+            ++rowsRead;
+            return true;
         }
         void close() {
             if (!locked) return;
@@ -6965,33 +6979,74 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (statsFailure) std::rethrow_exception(statsFailure);
         }
         ~TableSourceScan() { try { close(); } catch (...) {} }
-    } tableSource{s.currentDB, sources.front().resolvedName, nullptr};
-    auto* tableCapture = streamTable ? sourceCapture(0) : nullptr;
+    };
+    std::vector<std::unique_ptr<TableSourceScan>> tableSources;
+    std::vector<MergeReturningSourceRows*> tableCaptures;
+    const auto readTableRow = [&](size_t depth, size_t position) {
+        auto& source = sources[depth];
+        // Reuse consumed inner rows when the outer row advances. The outer
+        // scan never rewinds and can keep reusing its single slot.
+        if (depth != 0 && position < source.rows.size()) return true;
+        HeapScanRow row;
+        if (!tableSources[depth]->next(row)) return false;
+        auto* capture = tableCaptures[depth];
+        if (position == source.rows.size()) {
+            source.rows.emplace_back();
+            if (capture) capture->rows.emplace_back();
+        }
+        detail::ScopedStoredRowNullBitmap bitmap(source.schema, row.nulls);
+        decodeStructuredRow(s.currentDB, source.schema, row.data, source.rows[position],
+            capture ? &capture->rows[position] : nullptr,
+            capture ? capture->metadata.get() : nullptr,
+            capture ? &capture->inputColumns : nullptr);
+        return true;
+    };
+    const auto advanceTableSource = [&] {
+        for (size_t depth = sources.size(); depth > 1;) {
+            --depth;
+            auto& position = currentSourcePosition[depth];
+            if (readTableRow(depth, position + 1)) {
+                ++position;
+                return true;
+            }
+            position = 0;
+        }
+        return readTableRow(0, 0);
+    };
     const auto readStreamedSource = [&](size_t index) {
-        if (streamTable) {
-            HeapScanRow row;
-            if (!tableSource.cursor->next(row)) return false;
-            ++tableSource.rowsRead;
-            auto& source = sources.front();
-            detail::ScopedStoredRowNullBitmap bitmap(source.schema, row.nulls);
-            decodeStructuredRow(s.currentDB, source.schema, row.data, source.rows.front(),
-                tableCapture ? &tableCapture->rows.front() : nullptr,
-                tableCapture ? tableCapture->metadata.get() : nullptr,
-                tableCapture ? &tableCapture->inputColumns : nullptr);
-            return true;
+        if (streamTables) {
+            if (index == 0) {
+                for (size_t depth = 0; depth < sources.size(); ++depth)
+                    if (!readTableRow(depth, 0)) return false;
+            } else if (!advanceTableSource()) {
+                return false;
+            }
+            do {
+                if (!sourceJoinPredicates.empty()) checkForQueryInterrupt();
+                for (size_t depth = 0; depth < sources.size(); ++depth)
+                    currentSource[depth] = &sources[depth].rows[currentSourcePosition[depth]];
+                if (matchesSource(currentSource)) return true;
+            } while (!evaluationFailed && advanceTableSource());
+            return false;
         }
         auto& row = sources.front().queryRows.front();
         return sourceCursor ? sourceCursor->next(row) : sources.front().readQuery(index, row);
     };
     bool firstStreamedSource = false;
     if (streamSource) {
-        auto& source = sources.front();
-        if (streamTable) {
-            tableSource.open(source.schema);
-            currentSource.emplace_back(&source.rows.emplace_back());
-            if (tableCapture) tableCapture->rows.emplace_back();
+        if (streamTables) {
+            currentSource.resize(sources.size());
+            // Establish every heap cursor on the statement read view before
+            // a MERGE action or its triggers can change any of these tables.
+            for (size_t i = 0; i < sources.size(); ++i) {
+                const auto& source = sources[i];
+                auto scan = std::make_unique<TableSourceScan>(s.currentDB, source.resolvedName);
+                scan->open(source.schema);
+                tableSources.push_back(std::move(scan));
+                tableCaptures.push_back(sourceCapture(i));
+            }
         } else {
-            currentSource.emplace_back(&source.queryRows.emplace_back());
+            currentSource.emplace_back(&sources.front().queryRows.emplace_back());
         }
         firstStreamedSource = readStreamedSource(0);
     } else {
@@ -7438,6 +7493,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             }
             if (!matched && !visitMissing(source)) return false;
         }
+        if (evaluationFailed) return false;
         if (bySourceClauses.empty()) return true;
         for (size_t index = 0; index < targetRows.size(); ++index) {
             if (targetMatched[index]) continue;
@@ -7750,7 +7806,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (!collectReturning()) return true;
             if (orderedTargets && !output) g_lastDmlResult = std::move(orderedReturning);
         }
-        tableSource.close();
+        for (auto& scan : tableSources) scan->close();
         if (sourceCursor) sourceCursor->close();
         if (streamSource) sources.front().readQuery = {};
         if (triggers) triggers->finish(!stoppedByReceiver);

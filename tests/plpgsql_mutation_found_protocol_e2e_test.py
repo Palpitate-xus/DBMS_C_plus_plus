@@ -823,6 +823,100 @@ def verify_merge_table_demand(wire, reference, peer=None):
     return query, committed
 
 
+def verify_merge_join_demand(wire, reference, peer):
+    q = wire.command
+    q("CREATE TABLE merge_join_left(grp int PRIMARY KEY, label text)", "CREATE TABLE")
+    q("INSERT INTO merge_join_left VALUES (1,'first'),(2,'second')", "INSERT 0 2")
+    q("CREATE TABLE merge_join_right(ord int PRIMARY KEY, units int[])", "CREATE TABLE")
+    q("INSERT INTO merge_join_right VALUES (1,NULL),(2,ARRAY[20,21]),(3,ARRAY[30]),(4,ARRAY[40])",
+      "INSERT 0 4")
+    q("CREATE TABLE merge_join_empty(ord int)", "CREATE TABLE")
+    q("CREATE TABLE merge_join_dest(id int PRIMARY KEY, payload text)", "CREATE TABLE")
+    q("INSERT INTO merge_join_dest VALUES (12,'twelve'),(13,'thirteen'),(22,'twenty-two'),(23,'twenty-three')",
+      "INSERT 0 4")
+    query = "SELECT id,payload FROM merge_join_dest ORDER BY id"
+    committed = [("12", "twelve"), ("13", "thirteen"), ("22", "twenty-two"), ("23", "twenty-three")]
+    q("""CREATE FUNCTION demand_merge_join(first_id int, last_id int) RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE v text; source_units int[];
+        BEGIN
+          MERGE INTO merge_join_dest t USING merge_join_left a JOIN merge_join_right b ON b.ord>a.grp
+          ON t.id=a.grp*10+b.ord
+          WHEN MATCHED AND t.id>=first_id AND t.id<=last_id THEN UPDATE SET payload=a.label
+          RETURNING a.label,b.units INTO v,source_units;
+          RETURN v || ':' || source_units::text;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION demand_empty_merge_join() RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE v text;
+        BEGIN
+          MERGE INTO merge_join_dest t USING merge_join_left a CROSS JOIN merge_join_empty b
+          ON t.id=a.grp*10+b.ord
+          WHEN NOT MATCHED BY SOURCE AND t.id=22 THEN UPDATE SET payload='no source'
+          RETURNING t.payload || ':' || (a.label IS NULL)::text INTO v;
+          RETURN v;
+        END $$""", "CREATE FUNCTION")
+
+    def source_reads():
+        rows, state, message, fields, _ = runner.decode_wire_result(
+            wire.client.simple_query(wire.sock, "SELECT * FROM pg_stat_tables"))
+        assert state is None, (state, message)
+        counts = {row[fields.index("relname")]: int(row[fields.index("seq_tup_read")]) for row in rows}
+        return counts["merge_join_left"], counts["merge_join_right"]
+
+    before = source_reads() if not reference else None
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_merge_join", "SAVEPOINT", b"T")
+    wire.query("SELECT demand_merge_join(12,13)", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_merge_join", "ROLLBACK", b"T")
+    wire.query(query, tag="SELECT 4", rows=committed, ready=b"T")
+    after_prefix = source_reads() if not reference else None
+    wire.query("SELECT demand_merge_join(23,23)", rows=[("second:{30}",)], ready=b"T")
+    wire.query("SELECT demand_empty_merge_join()", rows=[("no source:true",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+    if not reference:
+        after = source_reads()
+        assert tuple(right - left for left, right in zip(before, after_prefix)) == (1, 3), (before, after_prefix)
+        assert tuple(right - left for left, right in zip(after_prefix, after)) == (3, 4), (after_prefix, after)
+    wire.query(query, tag="SELECT 4", rows=committed)
+
+    q("""CREATE FUNCTION demand_merge_three_sources() RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE v text;
+        BEGIN
+          MERGE INTO merge_join_dest t
+          USING merge_join_left a JOIN merge_join_right b ON b.ord>a.grp
+            JOIN merge_join_right c ON c.ord=b.ord-1
+          ON t.id=a.grp*10+b.ord
+          WHEN MATCHED AND t.id=23 THEN UPDATE SET payload=a.label
+          RETURNING a.label || ':' || b.units::text || ':' || c.units::text INTO v;
+          RETURN v;
+        END $$""", "CREATE FUNCTION")
+    q("BEGIN", "BEGIN", b"T")
+    wire.query("SELECT demand_merge_three_sources()", rows=[("second:{30}:{20,21}",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("UPDATE merge_join_right SET units=ARRAY[99] WHERE ord=3", "UPDATE 1", b"T")
+    q("SET lock_timeout='2s'", "SET")
+    q("BEGIN", "BEGIN", b"T")
+    wire.query("SELECT demand_merge_join(23,23)", rows=[("second:{30}",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+    q("RESET lock_timeout", "RESET")
+    peer.command("ROLLBACK", "ROLLBACK")
+
+    q("CREATE ROLE merge_join_reader", "CREATE ROLE")
+    q("GRANT SELECT ON merge_join_left, merge_join_right TO merge_join_reader", "GRANT")
+    q("GRANT SELECT,UPDATE ON merge_join_dest TO merge_join_reader", "GRANT")
+    q("ALTER TABLE merge_join_right ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    q("CREATE POLICY merge_join_visible ON merge_join_right FOR SELECT TO merge_join_reader USING (ord=2)",
+      "CREATE POLICY")
+    q("BEGIN", "BEGIN", b"T")
+    q("SET ROLE merge_join_reader", "SET", b"T")
+    wire.query("SELECT demand_merge_join(12,23)", rows=[("first:{20,21}",)], ready=b"T")
+    q("RESET ROLE", "RESET", b"T")
+    q("ROLLBACK", "ROLLBACK")
+    q("ALTER TABLE merge_join_right DISABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    return query, committed
+
+
 def verify_nested_trigger_read_demand(wire):
     q = wire.command
     q("CREATE TABLE nested_demand(id int PRIMARY KEY, qty int)", "CREATE TABLE")
@@ -916,6 +1010,7 @@ def main():
             delete_query, original_deletes = verify_delete_returning_demand(wire, peer)
             merge_demand_query, original_merges = verify_merge_returning_demand(wire, peer, reference)
             merge_table_query, merge_table_rows = verify_merge_table_demand(wire, reference, peer)
+            merge_join_query, merge_join_rows = verify_merge_join_demand(wire, reference, peer)
         nested_query, nested_rows = verify_nested_trigger_read_demand(wire)
         merge_source_query, merge_source_rows = verify_merge_source_demand(wire, reference)
         query, rows, merged, merged_rows = verify(wire)
@@ -930,6 +1025,8 @@ def main():
         wire.query("SELECT qty FROM merge_source_demand WHERE id=2", rows=[("25",)], ready=b"T")
         wire.query("SELECT demand_merge_table_self()", rows=[("two:two changed",)], ready=b"T")
         wire.query("SELECT id FROM merge_table_dest WHERE payload='two changed'", rows=[("12",)], ready=b"T")
+        wire.query("SELECT demand_merge_join(23,23)", rows=[("second:{30}",)], ready=b"T")
+        wire.query("SELECT payload FROM merge_join_dest WHERE id=23", rows=[("second",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -948,6 +1045,7 @@ def main():
         wire.query(merge_source_query, rows=merge_source_rows, tag="SELECT 4")
         wire.query("SELECT id FROM merge_source_demand WHERE qty=20", rows=[("2",)])
         wire.query(merge_table_query, rows=merge_table_rows, tag="SELECT 4")
+        wire.query(merge_join_query, rows=merge_join_rows, tag="SELECT 4")
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")
