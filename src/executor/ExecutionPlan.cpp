@@ -8961,13 +8961,22 @@ bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select, bool p
             return !dynamic_cast<const ColumnRefExpr*>(input) && (!literal || literal->value != "*");
         });
     };
+    // A HAVING term can combine a group key or an aggregate result with
+    // arithmetic. Keep that expression in the typed grouped row context.
+    const bool havingArithmetic = groupingExpressionContains(select.having.get(), [](const Expr& value) {
+        if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(&value))
+            return integer_arithmetic::isBinaryOperator(binary->op);
+        const auto* unary = dynamic_cast<const UnaryOpExpr*>(&value);
+        return unary && (unary->op == "+" || unary->op == "-");
+    });
     const bool hasComputedInput = computed(select.having.get()) ||
         std::any_of(select.selectList.begin(), select.selectList.end(), [&](const auto& item) {
             return computed(item.expr.get());
         }) || std::any_of(select.orderBy.begin(), select.orderBy.end(), [&](const auto& key) {
             return computed(key.expr.get());
         });
-    return (hasComputedInput || primaryKeyContext) && supportsPreparedSelectShape(select, false, true);
+    return (hasComputedInput || havingArithmetic || primaryKeyContext) &&
+        supportsPreparedSelectShape(select, false, true);
 }
 
 static std::vector<bool> projectedReadColumns(const PreparedSelectState& state, bool sampledHeap) {

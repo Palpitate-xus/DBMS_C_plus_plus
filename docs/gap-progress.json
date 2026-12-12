@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Bind grouped arithmetic before choosing the comparison path",
+      "gap_ids": ["QRY-07", "FUNC-02"],
+      "status": "partial",
+      "evidence": ["src/parser/GroupingQueryShape.h", "src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/grouped_primary_key_protocol_e2e_test.py", "tests/mixed_timestamp_comparison_protocol_e2e_test.py"],
+      "verification": [
+        "The session-time comparison probe defers expressions that contain unbound columns. HAVING arithmetic on grouped keys and aggregate results uses the typed group context.",
+        "Regression coverage includes valid arithmetic, genuine type errors, zero division, overflow, subtotals, extended-protocol binary parameters and ext4 and tmpfs recovery.",
+        "Timing separates queries that worked in both versions from the arithmetic query the old version rejected. General HAVING pushdown remains open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Read only the requested groups from an ordered integer primary key",
       "gap_ids": ["QRY-07", "OPT-01"],
       "status": "partial",

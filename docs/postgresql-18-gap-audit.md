@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 分组筛选保留整数类型
+
+混合时间类型的检查会推迟到可以确定列类型时。适用的 `HAVING` 整数算式从分组键或汇总结果取值，按声明的宽度计算。通用的分组筛选提前执行仍有差距。`QRY-07` 和 `FUNC-02` 保持部分实现。[测试](test-report.md#grouped-arithmetic-20261212) · [耗时](performance-report-2026-10-30.md#grouped-arithmetic-cost-20261212)
+
 ## 2026-12-12 · 只读取需要返回的主键分组
 
 受支持的单表分组可按一个整数主键读取排序所需的前几组。涉及 `HAVING`、分组小计或索引无法安全服务当前快照时，仍使用常规分组。多列和非唯一分组的通用有序执行尚有缺口，`QRY-07`、`OPT-01` 保持部分实现。[测试](test-report.md#grouped-primary-page-20261212) · [耗时](performance-report-2026-10-30.md#grouped-primary-page-cost-20261212)

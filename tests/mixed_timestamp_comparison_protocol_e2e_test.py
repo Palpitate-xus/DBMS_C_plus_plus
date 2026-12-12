@@ -118,6 +118,9 @@ def main():
               [("t", "1"), ("f", "1"), (None, "1")], [("same", 16), ("count", 20)])
         grouped = f"SELECT t=z AS same,count(*) FROM {table} GROUP BY same ORDER BY same DESC NULLS LAST"
         query(grouped, [("t", "1"), ("f", "1"), (None, "1")], [("same", 16), ("count", 20)])
+        query(f"SELECT t+interval '1 day'=z+interval '1 day' AS same,count(*) "
+              f"FROM {table} GROUP BY same ORDER BY same DESC NULLS LAST",
+              [("t", "1"), ("f", "1"), (None, "1")], [("same", 16), ("count", 20)])
         group_name = b"clock_groups"
         frames = wire.exchange(wire.parse(grouped, group_name) +
                                wire.packet(b"D", b"S" + group_name + b"\0") + wire.packet(b"S"))

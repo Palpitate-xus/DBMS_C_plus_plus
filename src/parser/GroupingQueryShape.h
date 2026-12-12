@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/DbError.h"
 #include "expression/TimestampSessionCast.h"
 #include "expression/expr_helper.h"
 #include "parser/ast.h"
@@ -86,10 +87,19 @@ inline bool groupingUsesTimestampComparison(const SelectStmt& select, bool requi
         return groupingExpressionContains(value, [&](const Expr& node) {
             const auto* comparison = dynamic_cast<const BinaryOpExpr*>(&node);
             if (!comparison || !isTimestampComparisonOperator(comparison->op)) return false;
-            const auto type = [](const Expr* operand) {
-                const auto* column = dynamic_cast<const ColumnRefExpr*>(operand);
-                if (column && !column->binding) return std::string("unknown");
-                return ExprHelper::inferParsedInputType(operand);
+            const auto type = [](const Expr* operand) -> std::string {
+                // This probe also runs on syntax before source binding. A
+                // nested unbound column cannot supply an arithmetic type.
+                if (groupingExpressionContains(operand, [](const Expr& input) {
+                        const auto* column = dynamic_cast<const ColumnRefExpr*>(&input);
+                        return column && !column->binding;
+                    })) return "unknown";
+                try {
+                    return ExprHelper::inferParsedInputType(operand);
+                } catch (const DbError&) {
+                    // Analysis with the real query scope owns diagnostics.
+                    return "unknown";
+                }
             };
             const auto left = type(comparison->left.get()), right = type(comparison->right.get());
             const auto possibleTime = [](std::string_view type) {

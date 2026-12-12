@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 分组筛选中的算式类型
+
+PostgreSQL 使用已绑定列的类型选择 `HAVING` 中的算术运算。DuckDB 也支持分组后的算术筛选，并为整数除法设有独立的 `//`。SQLite 的取模会先把两个操作数转换为整数。[PostgreSQL SELECT 文档](https://www.postgresql.org/docs/18/sql-select.html) · [PostgreSQL 算术运算](https://www.postgresql.org/docs/18/functions-math.html) · [DuckDB HAVING 文档](https://duckdb.org/docs/2.0/sql/query_syntax/having) · [DuckDB 算术运算](https://duckdb.org/docs/2.0/sql/functions/numeric) · [SQLite 表达式文档](https://www.sqlite.org/lang_expr.html)
+
+使用相同的四条输入记录，DuckDB 2.0.1 和 SQLite 3.51.1 都能执行 `HAVING (id+1)%2=0 AND sum(qty)+1>6`，返回编号 1、计数 2。
+
+本库在判断分组比较是否依赖会话时区时，延后处理还未绑定的嵌套列。这样整数取模和加法会按真实列声明解析，原来的时区规则继续用于实际的混合时间类型。能否把 `HAVING` 中的条件提前到读表时执行仍有优化空间。[测试](test-report.md#grouped-arithmetic-20261212) · [耗时](performance-report-2026-10-30.md#grouped-arithmetic-cost-20261212)
+
 ## 2026-12-12 · 有序分组和前几组
 
 PostgreSQL 18.6 可以让 `GroupAggregate` 直接读取已排序的索引输出，得到一组后交给上层的 `Limit`。SQLite 也可以用索引顺序把属于同一组的行放在一起。DuckDB 的通用分组汇总使用哈希表，扫描结束以后可把各组交给上层算子。[PostgreSQL 索引排序文档](https://www.postgresql.org/docs/18/indexes-ordering.html) · [PostgreSQL 汇总执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html#orderby) · [DuckDB 分组汇总](https://duckdb.org/2022/03/07/aggregate-hashtable.html)

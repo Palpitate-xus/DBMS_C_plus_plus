@@ -168,6 +168,45 @@ def check_group_page(wire, peer, *, reference):
     wire.query(page, rows=[("53", "newest", "1"), *labels(range(54, 58))], fields=fields, tag="SELECT 5")
 
 
+def check_group_arithmetic(wire, *, reference):
+    # The mixed-timestamp routing probe must leave actual arithmetic type
+    # resolution to the binder, including below a comparison.
+    pk = "SELECT id,label,count(*) AS n FROM ONLY grouped_item"
+    wire.query(pk + " GROUP BY id HAVING (id%3)+1=1 ORDER BY id",
+               rows=[("3", "three", "1")], fields=[("id", 23), ("label", 25), ("n", 20)])
+    wire.query(pk + " GROUP BY id,label,details HAVING id+1>2 ORDER BY id",
+               rows=[("2", None, "1"), ("3", "three", "1")], tag="SELECT 2")
+    nonunique = "SELECT id,count(*) AS n FROM grouped_order GROUP BY id " +                "HAVING (id+1)%2=0 AND sum(qty)+1>6 ORDER BY id"
+    wire.query(nonunique, rows=[("1", "2")], fields=[("id", 23), ("n", 20)])
+    if not reference:
+        plan = explain(wire, nonunique)
+        assert "TypedGroupAggregate" in plan and "Actual rows: 1" in plan, plan
+    wire.query("SELECT label,count(*) FROM ONLY grouped_item WHERE id<0 "
+               "GROUP BY label HAVING label%3=0", state="42883", tag=None)
+    wire.query(pk + " GROUP BY id HAVING id/(id-1)>0", state="22012", tag=None)
+    wire.query(pk + " GROUP BY id HAVING id+2147483647>0", state="22003", tag=None)
+
+    # Explicit grouping sets keep NULL when the key is absent.
+    wire.query("SELECT id,count(*) AS n FROM grouped_order GROUP BY ROLLUP(id) "
+               "HAVING (id+1)%2=0 OR grouping(id)=1 ORDER BY id",
+               rows=[("1", "2"), (None, "4")], fields=[("id", 23), ("n", 20)], tag="SELECT 2")
+    if wire.extended:
+        sql = pk + " GROUP BY id HAVING id%$1=0 ORDER BY id"
+        name = b"grouped_arithmetic"
+        wire.check(sql, wire.exchange(wire.parse(sql, name, (23,)) + wire.packet(b"S")), tag=None)
+        for divisor, wanted, code in (
+            (2, [("2", None, "1")], None),
+            (3, [("3", "three", "1")], None),
+            (0, [], "22012"),
+            (None, [], None),
+        ):
+            argument = None if divisor is None else struct.pack("!i", divisor)
+            packets = wire.bind(name, (argument,), input_formats=(1,)) + wire.describe_portal() + wire.execute()
+            wire.check(sql, wire.exchange(packets + wire.packet(b"S")), rows=wanted,
+                       fields=[("id", 23), ("label", 25), ("n", 20)] if not code else None,
+                       tag=None if code else f"SELECT {len(wanted)}", state=code)
+
+
 def check_recovery(wire, server):
     wire.command("CREATE TABLE grouped_external(id integer PRIMARY KEY,label text,details text)", "CREATE TABLE")
     wire.command("INSERT INTO grouped_external VALUES(1,'left',repeat('🧪',5000)),(2,'right',repeat('汉',6800))",
@@ -179,9 +218,11 @@ def check_recovery(wire, server):
     wire.sock = server["sock"]
     sql = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details ORDER BY id"
     page = sql + " LIMIT 1"
+    arithmetic = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details HAVING id%2=0"
     expected = [("1", "left", "1"), ("2", "right", "1")]
     wire.query(sql, rows=expected, tag="SELECT 2")
     wire.query(page, rows=expected[:1], tag="SELECT 1")
+    wire.query(arithmetic, rows=expected[1:], tag="SELECT 1")
     toast = Path(server["dir"]) / "info" / "grouped_external.toast.dt"
     hidden = toast.with_suffix(".hidden")
     assert toast.is_file() and toast.stat().st_size > 8192 and not hidden.exists(), toast
@@ -191,6 +232,7 @@ def check_recovery(wire, server):
         wire.sock = server["sock"]
         wire.query(sql, rows=expected, tag="SELECT 2")
         wire.query(page, rows=expected[:1], tag="SELECT 1")
+        wire.query(arithmetic, rows=expected[1:], tag="SELECT 1")
         wire.query("SELECT id,octet_length(details),count(*) FROM grouped_external GROUP BY id,details ORDER BY id",
                    state="XX000", tag=None)
         assert not toast.exists(), toast
@@ -223,6 +265,7 @@ def main():
             client.startup(peer, "alice", "info")
         wire = Wire(client, sock, extended)
         check_grouping(wire, reference=reference)
+        check_group_arithmetic(wire, reference=reference)
         check_group_page(wire, Wire(client, peer, extended), reference=reference)
         if not reference and os.getenv("GROUPED_PRIMARY_KEY_RECOVERY"):
             check_recovery(wire, server)
