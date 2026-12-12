@@ -34,6 +34,7 @@ def indexed(wire, sql, rows, keys, demand=None):
     assert "Materialize" not in plan, plan
     if demand is not None:
         assert "orderedPrefixKeys=1" in plan and f"pageDemand={demand}," in plan, (sql, plan)
+        assert "signedIndexRange=true" in plan and "orderedIndex=true" in plan, (sql, plan)
     else:
         assert "pageDemand=" not in plan, (sql, plan)
 
@@ -122,8 +123,8 @@ def check(wire, peer, reference):
     # through a long gap must not silently turn into an empty result.
     by_qty = BASE + "batch BETWEEN -12 AND 19 ORDER BY qty,batch LIMIT 1"
     gap = BASE + "batch>=-1000 ORDER BY batch,qty LIMIT 1"
-    for sql in (by_qty, gap):
-        wire.query(sql, rows=[("-12", "1")], fields=FIELDS, tag="SELECT 1")
+    wire.query(by_qty, rows=[("-12", "1")], fields=FIELDS, tag="SELECT 1")
+    rows(gap, [("-12", "1")], 8, 1, demand=1)
     # This suffix can fail on a later group and cannot be skipped.
     wire.query(BASE + "batch IN (3,10) ORDER BY batch,1/(batch-10) LIMIT 1", state="22012", tag=None)
     wire.query(BASE + "batch IN (3,10) AND qty/0>1 ORDER BY batch", state="22012", tag=None)
@@ -131,8 +132,7 @@ def check(wire, peer, reference):
     if not reference:
         for sql in (nulls, other):
             assert "IntegerSecondaryIndexKeys" not in explain(wire, sql)
-        for sql in (by_qty, gap):
-            assert "usedSecondaryKeys=false" in explain(wire, sql), sql
+        assert "usedSecondaryKeys=false" in explain(wire, by_qty), by_qty
         wire.command("SET work_mem='64kB'", "SET")
         text = "SELECT octet_length(note) AS n FROM batch_rows WHERE batch IN (3,10) ORDER BY qty LIMIT 1"
         wire.query(text, rows=[("20000",)], fields=[("n", 23)], tag="SELECT 1")
@@ -203,6 +203,8 @@ def recovery(wire, server):
     indexed(wire, CHOSEN, 15, 2)
     wire.query(PAGE, rows=PAGE_MOVED, fields=FIELDS, tag="SELECT 2")
     indexed(wire, PAGE, 23, 3, demand=4)
+    wire.query(PEERS, rows=PEER_ROWS, fields=PEER_FIELDS, tag="SELECT 3")
+    indexed(wire, PEERS, 150, 1, 3)
     wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
     toast = Path(server["dir"]) / "info" / "batch_rows.toast.dt"
     hidden = toast.with_suffix(".hidden")
@@ -223,7 +225,6 @@ def recovery(wire, server):
 
 def sparse_boundaries(wire, reference):
     wire.command("CREATE TABLE spaced(batch bigint,qty integer,pad text)", "CREATE TABLE")
-    # Leave enough pages for 256 exact probes to fit the page budget.
     wire.command("INSERT INTO spaced SELECT -i,i,repeat(md5(i::text),50) "
                  "FROM generate_series(1,1536) g(i)", "INSERT 0 1536")
     wire.command("INSERT INTO spaced VALUES (1000,1,''),(1300,2,''),"
@@ -231,22 +232,60 @@ def sparse_boundaries(wire, reference):
     wire.command("CREATE INDEX spaced_batches ON spaced(batch)", "CREATE INDEX")
     fields = [("batch", 20), ("qty", 23)]
     base = "SELECT batch,qty FROM spaced WHERE "
-    for where, wanted, probes in (
-        ("batch>=1000 ORDER BY batch LIMIT 2", [("1000", "1"), ("1300", "2")], None),
-        ("batch<=1300 ORDER BY batch DESC LIMIT 2", [("1300", "2"), ("1000", "1")], None),
-        ("batch>=1045 ORDER BY batch LIMIT 1", [("1300", "2")], 256),
+    for where, wanted, probes, demand in (
+        ("batch>=1000 ORDER BY batch LIMIT 2", [("1000", "1"), ("1300", "2")], 2, 2),
+        ("batch<=1300 ORDER BY batch DESC LIMIT 2", [("1300", "2"), ("1000", "1")], 2, 2),
+        ("batch>=1045 ORDER BY batch LIMIT 1", [("1300", "2")], 1, 1),
+        ("batch BETWEEN 900 AND 5000 ORDER BY qty DESC", [("1300", "2"), ("1000", "1")], 1, None),
+        ("batch BETWEEN 2000 AND 50000 ORDER BY batch LIMIT 1", [], 1, 1),
+        ("batch BETWEEN 900 AND 5000 OR batch>=100000 ORDER BY batch LIMIT 3",
+         [("1000", "1"), ("1300", "2"), ("9223372036854775807", "3")], 4, 3),
         ("batch BETWEEN 9223372036854775805 AND 9223372036854775807 ORDER BY batch DESC LIMIT 1",
-         [("9223372036854775807", "3")], 1),
+         [("9223372036854775807", "3")], 1, 1),
         ("batch BETWEEN -9223372036854775808 AND -9223372036854775806 ORDER BY batch LIMIT 1",
-         [("-9223372036854775808", "4")], 1),
+         [("-9223372036854775808", "4")], 1, 1),
     ):
         sql = base + where
         wire.query(sql, rows=wanted, fields=fields, tag=f"SELECT {len(wanted)}")
         if not reference:
-            if probes is None:
-                assert "usedSecondaryKeys=false" in explain(wire, sql), sql
-            else:
-                indexed(wire, sql, 1, probes, demand=1)
+            indexed(wire, sql, len(wanted), probes, demand)
+    for sql, result, columns in (
+        ("SELECT count(*) AS n FROM spaced WHERE batch BETWEEN 900 AND 5000", [("2",)], [("n", 20)]),
+        ("SELECT qty,count(*) AS n FROM spaced WHERE batch BETWEEN 900 AND 5000 GROUP BY qty ORDER BY qty",
+         [("1", "1"), ("2", "1")], [("qty", 23), ("n", 20)]),
+    ):
+        wire.query(sql, rows=result, fields=columns, tag=f"SELECT {len(result)}")
+        if not reference:
+            plan = explain(wire, sql)
+            assert "signedIndexRange=true" in plan and "heapRowsFetched=2," in plan, (sql, plan)
+
+
+PEERS = ("SELECT batch,qty FROM peers WHERE batch BETWEEN -30000 AND 30000 AND qty>=245 "
+         "ORDER BY batch DESC,qty DESC LIMIT 3")
+PEER_ROWS = [("12345", "250"), ("12345", "249"), ("12345", "248")]
+PEER_FIELDS = [("batch", 21), ("qty", 23)]
+
+
+def split_peer_group(wire, reference):
+    # Populate an empty index, then force a group to span several leaves.
+    wire.command("CREATE TABLE peers(batch smallint,qty integer,pad text)", "CREATE TABLE")
+    wire.command("CREATE INDEX peer_batches ON peers(batch DESC)", "CREATE INDEX")
+    wire.command("INSERT INTO peers SELECT -20000,i,repeat('x',256) FROM generate_series(1,768) g(i)", "INSERT 0 768")
+    wire.command("INSERT INTO peers SELECT 12345,i,repeat('a',256) FROM generate_series(1,250) g(i)", "INSERT 0 250")
+    wire.command("INSERT INTO peers VALUES(NULL,999,NULL)", "INSERT 0 1")
+    wire.query(PEERS, rows=PEER_ROWS, fields=PEER_FIELDS, tag="SELECT 3")
+    if not reference:
+        indexed(wire, PEERS, 250, 1, 3)
+    wire.command("DELETE FROM peers WHERE batch=12345 AND qty BETWEEN 50 AND 149", "DELETE 100")
+    wire.command("REINDEX INDEX peer_batches", "REINDEX")
+    wire.query(PEERS, rows=PEER_ROWS, fields=PEER_FIELDS, tag="SELECT 3")
+    if not reference:
+        indexed(wire, PEERS, 150, 1, 3)
+    ties = ("SELECT batch FROM peers WHERE batch>=0 ORDER BY batch "
+            "FETCH FIRST 1 ROW WITH TIES")
+    wire.query(ties, rows=[("12345",)] * 150, fields=[("batch", 21)], tag="SELECT 150")
+    if not reference:
+        indexed(wire, ties, 150, 1, 1)
 
 
 def main():
@@ -271,6 +310,7 @@ def main():
         wire = Wire(client, sock, extended)
         check(wire, Wire(client, peer, extended), reference)
         sparse_boundaries(wire, reference)
+        split_peer_group(wire, reference)
         if not reference:
             recovery(wire, server)
     print("Secondary integer reads passed", "extended" if extended else "simple")

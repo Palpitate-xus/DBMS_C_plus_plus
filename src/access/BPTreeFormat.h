@@ -21,6 +21,8 @@ constexpr uint16_t kCompositePrimaryRangeFormat = 0xC556;
 constexpr uint16_t kRecordArrayCandidateFormat = 0xC557;
 constexpr uint16_t kDateKeyFormat = 0xC558;
 constexpr uint16_t kCompletePartialIntegerFormat = 0xC559;
+// Duplicate signed keys may span both children of a separator.
+constexpr uint16_t kSignedSecondaryFormat = 0xC55A;
 
 constexpr bool usesPageBoundChecksum(uint16_t format) {
     return format == kPageBoundChecksumFormat ||
@@ -30,7 +32,8 @@ constexpr bool usesPageBoundChecksum(uint16_t format) {
            format == kCompositePrimaryRangeFormat ||
            format == kRecordArrayCandidateFormat ||
            format == kDateKeyFormat ||
-           format == kCompletePartialIntegerFormat;
+           format == kCompletePartialIntegerFormat ||
+           format == kSignedSecondaryFormat;
 }
 
 struct FileHeader {

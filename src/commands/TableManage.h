@@ -1906,14 +1906,16 @@ public:
         const std::vector<std::pair<int64_t, int64_t>>& disjointRanges = {},
         const std::vector<bool>& projectedColumns = {}, const ReadView* mutationView = nullptr);
 
-    // The caller supplies distinct keys in numeric ORDER BY order for a
-    // page. Count only qualifying rows, but finish the entire boundary key.
-    // A truncated key list cannot prove exhaustion of the requested range.
-    struct IntegerSecondaryPage {
+    // Disjoint, increasing intervals on signed indexes. The exact-key
+    // list remains the fallback for decimal indexes. A nonzero demand
+    // requests whole peer groups through the last qualifying page row.
+    struct IntegerSecondaryScan {
+        const std::vector<std::pair<int64_t, int64_t>>& intervals;
         size_t demand;
-        bool truncated;
+        bool descending, truncated;
         std::function<std::optional<bool>(const HeapScanRow&)> qualifies;
-        size_t keysRead = 0;
+        size_t keysRead = 0, nodesVisited = 0;
+        bool numeric = false;
     };
 
     // Without a page, return every current-snapshot match in physical order.
@@ -1921,7 +1923,7 @@ public:
     std::optional<std::vector<HeapScanRow>> tryReadIntegerSecondaryKeys(
         const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
         size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget,
-        const std::vector<bool>& projectedColumns = {}, IntegerSecondaryPage* page = nullptr);
+        const std::vector<bool>& projectedColumns = {}, IntegerSecondaryScan* scan = nullptr);
 
     using MergeIndexResult = std::variant<std::monostate, HeapScanRow, std::vector<HeapScanRow>>;
     using MergeIndexProbe = std::function<MergeIndexResult(int64_t)>;
@@ -2552,10 +2554,13 @@ private:
                                          const std::string& tablename,
                                          const std::string& colname) const;
     mutable std::map<std::string, std::shared_ptr<BPTree>> pkIndexCache_;
+    enum class IndexKeyFormat { Ordinary, Date, SignedSecondary };
+    static IndexKeyFormat secondaryKeyFormat(const TableSchema& table, const IndexMetadata& index);
+    static bool openNewIndex(BPTree& tree, IndexKeyFormat format);
     BPTree* loadBtreeIndex(
         std::map<std::string, std::shared_ptr<BPTree>>& cache,
         const std::string& key, const std::filesystem::path& path,
-        bool createIfMissing, bool dateKeys = false) const;
+        bool createIfMissing, IndexKeyFormat format = IndexKeyFormat::Ordinary) const;
     void closeAllIndexes();
 
     // TOAST relation + index caches

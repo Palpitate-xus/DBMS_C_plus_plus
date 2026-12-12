@@ -48,7 +48,7 @@ bool validIntegerStoredKey(const std::string& key) {
                        [](char byte) { return byte == '\0'; });
 }
 
-int64_t readIntegerStoredKey(const std::string& key, size_t offset = 0) {
+int64_t readIntegerStoredKey(std::string_view key, size_t offset = 0) {
     uint64_t biased = 0;
     for (size_t i = 0; i < kIntegerKeyBytes; ++i) {
         biased = (biased << 8) | static_cast<unsigned char>(key[offset + i]);
@@ -116,13 +116,15 @@ std::optional<std::string> BPTree::keyForStorage(const std::string& key) const {
         if (date.empty()) return std::nullopt;
         return normalizeKey(primarySeparator ? date + '\x01' : date);
     }
-    if (header_.reserved != bptree_format::kSignedIntegerKeyFormat) {
+    if (header_.reserved != bptree_format::kSignedIntegerKeyFormat &&
+        header_.reserved != bptree_format::kSignedSecondaryFormat) {
         return normalizeKey(key);
     }
     const char* first = key.data();
     const char* last = first + key.size();
     // TableSchema appends one separator after an explicit primary key.
-    if (first != last && last[-1] == '\x01') --last;
+    if (header_.reserved == bptree_format::kSignedIntegerKeyFormat &&
+        first != last && last[-1] == '\x01') --last;
     if (first == last) return std::nullopt;
     if (*first == '+') {
         ++first;
@@ -243,6 +245,15 @@ bool BPTree::open() {
 
 bool BPTree::openWithSignedIntegerKeys() {
     return openInternal(true, bptree_format::kSignedIntegerKeyFormat);
+}
+
+bool BPTree::openWithSignedSecondaryKeys() {
+    return openInternal(true, bptree_format::kSignedSecondaryFormat);
+}
+
+bool BPTree::usesSignedSecondaryKeys() const {
+    std::shared_lock<std::shared_mutex> treeLock(treeMutex_);
+    return bp_ && bp_->isOpen() && header_.reserved == bptree_format::kSignedSecondaryFormat;
 }
 
 bool BPTree::openWithCompletePrimaryPrefixes() {
@@ -604,7 +615,8 @@ std::shared_ptr<const BPTree::Node> BPTree::readNode(uint32_t pageNum) const {
     const bool valid = deserializeNode(buf, node, header_.order);
     bp_->unpinPage(pageNum);
     if (!valid ||
-        (header_.reserved == bptree_format::kSignedIntegerKeyFormat &&
+        ((header_.reserved == bptree_format::kSignedIntegerKeyFormat ||
+          header_.reserved == bptree_format::kSignedSecondaryFormat) &&
          !std::all_of(node.keys.begin(), node.keys.end(), validIntegerStoredKey))) {
         return nullptr;
     }
@@ -1123,9 +1135,13 @@ BPTree::LeafEntriesResult BPTree::readOrderedKeyRange(
     std::shared_lock<std::shared_mutex> treeLock(treeMutex_);
     values.clear();
     if (!bp_ || !bp_->isOpen() || lower.size() > BP_KEY_LEN || upper.size() > BP_KEY_LEN ||
-        !ordinaryBtreeKeyFormat(header_.reserved))
+        (!ordinaryBtreeKeyFormat(header_.reserved) && header_.reserved != bptree_format::kSignedSecondaryFormat))
         return LeafEntriesResult::Error;
-    return readFixedRangeLocked(normalizeKey(lower), normalizeKey(upper), maxRows, maxNodes,
+    const bool numeric = header_.reserved == bptree_format::kSignedSecondaryFormat;
+    const auto lo = numeric ? keyForStorage(lower) : std::optional(normalizeKey(lower));
+    const auto hi = numeric ? keyForStorage(upper) : std::optional(normalizeKey(upper));
+    if (!lo || !hi) return LeafEntriesResult::Error;
+    return readFixedRangeLocked(*lo, *hi, maxRows, maxNodes,
                                 values, nullptr, CompositeRangeRead::Entire, nullptr);
 }
 
@@ -1320,6 +1336,35 @@ BPTree::LeafEntriesResult BPTree::readLeafEntriesChecked(
     if (status != LeafEntriesResult::Complete) return status;
     if (!leafDepth || nextLeaf) return LeafEntriesResult::Error;
     entries = std::move(result);
+    return LeafEntriesResult::Complete;
+}
+
+BPTree::LeafEntriesResult BPTree::readSignedSecondaryRange(
+        int64_t lower, int64_t upper, bool firstGroup, bool descending,
+        size_t maxRows, size_t maxNodes, std::vector<IntegerEntry>& entries,
+        size_t& visitedNodes) const {
+    std::shared_lock<std::shared_mutex> treeLock(treeMutex_);
+    entries.clear();
+    visitedNodes = 0;
+    if (!bp_ || !bp_->isOpen() || header_.reserved != bptree_format::kSignedSecondaryFormat)
+        return LeafEntriesResult::Error;
+
+    // Unlike unique primary keys, equal separators must be visited on
+    // both sides. The fixed-width walker checks the intervening leaf links.
+    const auto direction = descending ? CompositeRangeRead::FirstDescending : CompositeRangeRead::FirstAscending;
+    std::vector<int64_t> unused;
+    std::vector<LeafEntry> group;
+    const auto status = readFixedRangeLocked(storeIntegerKey(lower), storeIntegerKey(upper),
+        firstGroup ? 1 : maxRows, maxNodes, unused, nullptr,
+        firstGroup ? direction : CompositeRangeRead::Entire, &visitedNodes, &group,
+        firstGroup ? maxRows + (maxRows != std::numeric_limits<size_t>::max()) : 0);
+    if (status != LeafEntriesResult::Complete) return status;
+    // The first different key belongs to the next probe, not this group.
+    if (firstGroup && !group.empty() && group.back().key != group.front().key) group.pop_back();
+    if (group.size() > maxRows) return LeafEntriesResult::LimitExceeded;
+    entries.reserve(group.size());
+    for (const auto& entry : group)
+        entries.push_back({readIntegerStoredKey({entry.key.data(), entry.key.size()}), entry.value});
     return LeafEntriesResult::Complete;
 }
 

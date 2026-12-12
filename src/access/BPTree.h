@@ -36,6 +36,8 @@ public:
     // Use signed integer keys when initializing a new file. Existing files
     // keep the key format identified by their header.
     bool openWithSignedIntegerKeys();
+    bool openWithSignedSecondaryKeys();
+    bool usesSignedSecondaryKeys() const;
     // Primary-key prefixes can contain more than one row location.
     bool openWithCompletePrimaryPrefixes();
     bool openWithCompositePrimaryFingerprints();
@@ -134,6 +136,12 @@ public:
     // the copied data after the shared tree latch is released.
     LeafEntriesResult readLeafEntriesChecked(size_t maxEntries,
                                              std::vector<LeafEntry>& entries) const;
+
+    // Read a complete numeric interval or only its first distinct key
+    // and all peers in the requested direction. Never split a peer group.
+    LeafEntriesResult readSignedSecondaryRange(int64_t lower, int64_t upper,
+        bool firstGroup, bool descending, size_t maxRows, size_t maxNodes,
+        std::vector<IntegerEntry>& entries, size_t& visitedNodes) const;
 
     // Read up to count unique keys from one end of a signed integer tree.
     // A failed or over-limit read clears entries. visitedNodes records the

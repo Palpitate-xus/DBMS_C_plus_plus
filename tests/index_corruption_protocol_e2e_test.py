@@ -93,8 +93,37 @@ def main():
             plan = expect("EXPLAIN ANALYZE " + sql)
             assert "usedSecondaryKeys=true" in str(plan), (sql, plan)
             if "ORDER BY state" in sql:
+                assert "signedIndexRange=true" in str(plan), (sql, plan)
                 assert "pageDemand=1" in str(plan) and "lookupKeys=1," in str(plan), (sql, plan)
         database = Path(server["dir"]) / "info"
+        # A damaged root prevents opening the optional index. A damaged
+        # leaf encountered after a successful open must fail the query.
+        expect("CHECKPOINT;")
+        index = database / "many_items_state.idx"
+        pages = bytearray(index.read_bytes())
+        root_page, _, _, key_format = struct.unpack_from("=IIHH", pages)
+        assert key_format == 0xC55A and 0 < root_page < len(pages) // 4096
+
+        def damage_page(page):
+            data = pages.copy()
+            data[page * 4096 + 32] ^= 1
+            damaged = index.with_suffix(".bad-checksum")
+            damaged.write_bytes(data)
+            damaged.replace(index)
+
+        damage_page(root_page)
+        for sql, rows in batch_queries:
+            assert expect(sql) == rows
+            assert "usedSecondaryKeys=false" in str(expect("EXPLAIN ANALYZE " + sql))
+        is_leaf, nkeys = struct.unpack_from("=BH", pages, root_page * 4096)
+        assert not is_leaf and nkeys > 0
+        first_child, = struct.unpack_from("=I", pages, root_page * 4096 + 3 + 20 * nkeys)
+        assert pages[first_child * 4096] == 1
+        damage_page(first_child)
+        for sql, _ in batch_queries:
+            assert expect(sql, "XX001") == []
+        assert expect("SELECT count(*) FROM many_items;") == [["256"]]
+
         corrupt(database / "corrupt_items.idx")
         corrupt(database / "corrupt_items_tenant.idx")
         corrupt(database / "corrupt_items_state.idx")

@@ -12051,10 +12051,32 @@ static std::string primaryIndexKeyFromRow(StorageEngine& engine, const std::stri
     });
 }
 
+StorageEngine::IndexKeyFormat StorageEngine::secondaryKeyFormat(
+        const TableSchema& table, const IndexMetadata& index) {
+    if (index.isExpression || !index.whereCondition.empty()) return IndexKeyFormat::Ordinary;
+    for (size_t i = 0; i < table.len(); ++i) {
+        const auto& column = table.cols[i];
+        if (column.dataName != index.name) continue;
+        if (ordinaryDateColumn(column)) return IndexKeyFormat::Date;
+        const auto type = ExprHelper::canonicalResultTypeName(column.dataType);
+        if (!column.isArray && !column.isUnsigned && !column.generatedKind && column.domainName.empty() &&
+            (type == "smallint" || type == "integer" || type == "bigint") &&
+            storedSignedIntegerField(table, i, type)) return IndexKeyFormat::SignedSecondary;
+        break;
+    }
+    return IndexKeyFormat::Ordinary;
+}
+
+bool StorageEngine::openNewIndex(BPTree& tree, IndexKeyFormat format) {
+    if (format == IndexKeyFormat::SignedSecondary) return tree.openWithSignedSecondaryKeys();
+    if (format == IndexKeyFormat::Date) return tree.openWithDateKeys();
+    return tree.open();
+}
+
 BPTree* StorageEngine::loadBtreeIndex(
         std::map<std::string, std::shared_ptr<BPTree>>& cache,
         const std::string& key, const std::filesystem::path& path,
-        bool createIfMissing, bool dateKeys) const {
+        bool createIfMissing, IndexKeyFormat format) const {
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     auto it = cache.find(key);
     if (it != cache.end()) {
@@ -12075,8 +12097,7 @@ BPTree* StorageEngine::loadBtreeIndex(
         // Keep the established filePath spelling used by index WAL images
         // and unlogged-relation metadata; only the ownership key canonicalizes.
         tree = std::make_shared<BPTree>(path);
-        const bool opened = !createIfMissing ? tree->openExisting()
-            : dateKeys ? tree->openWithDateKeys() : tree->open();
+        const bool opened = createIfMissing ? openNewIndex(*tree, format) : tree->openExisting();
         if (!opened) return nullptr;
         slot->owner = tree;
     }
@@ -12811,9 +12832,14 @@ std::optional<OrderedPrimaryKeyReadPage> StorageEngine::tryReadOrderedIntegerPri
 std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadIntegerSecondaryKeys(
         const std::string& dbname, const std::string& tablename, const TableSchema& expectedSchema,
         size_t keyColumn, const std::vector<int64_t>& keys, size_t byteBudget,
-        const std::vector<bool>& projectedColumns, IntegerSecondaryPage* page) {
-    if (page) page->keysRead = 0;
-    if (dataDirectory().empty() || keys.empty() || keyColumn >= expectedSchema.len() ||
+        const std::vector<bool>& projectedColumns, IntegerSecondaryScan* scan) {
+    const bool page = scan && scan->demand;
+    if (scan) {
+        scan->keysRead = scan->nodesVisited = 0;
+        scan->numeric = false;
+    }
+    if (dataDirectory().empty() || (keys.empty() && (!scan || scan->intervals.empty())) ||
+        keyColumn >= expectedSchema.len() ||
         (!projectedColumns.empty() && projectedColumns.size() != expectedSchema.len()) ||
         !expectedSchema.physicalRelationId || expectedSchema.formatVersion != DATA_FILE_FORMAT_VERSION ||
         (!expectedSchema.tablespace.empty() && expectedSchema.tablespace != "pg_default") ||
@@ -12857,35 +12883,57 @@ std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadIntegerSecondaryKe
     const auto extent = heap->numPages();
     const size_t pageBudget = extent > 1 ? (extent - 1) / 2 : 0;
     using Candidate = std::pair<int64_t, int64_t>; // RID, integer key
-    const size_t maxRows = byteBudget / (4 * sizeof(Candidate) + sizeof(HeapScanRow));
+    const bool numeric = scan && !scan->intervals.empty() && tree->usesSignedSecondaryKeys();
+    if (!numeric && keys.empty()) return {};
+    const size_t maxRows = byteBudget / (4 * sizeof(Candidate) + sizeof(HeapScanRow) +
+        (numeric ? 2 * sizeof(BPTree::LeafEntry) + sizeof(BPTree::IntegerEntry) : 0));
     if (!pageBudget || !maxRows) return {};
 
     std::vector<Candidate> candidates;
     std::vector<HeapScanRow> rows;
-    size_t pages = 0, owned = 0, matched = 0, nextKey = 0;
+    size_t pages = 0, owned = 0, matched = 0, probes = 0, next = 0;
+    const size_t ranges = numeric ? scan->intervals.size() : keys.size();
+    std::optional<int64_t> resume;
     IntegerIndexHeapReader reader(lockManager_, *heap, dbname, schema, *view, keyColumn);
-    while (nextKey < keys.size()) {
-        // A page probes one whole group at a time. A bulk read sorts all
-        // candidates together to keep the heap's original physical order.
+    while (next < ranges) {
+        // Collect a whole ordered group for pagination, or all intervals
+        // before sorting the complete candidate set into physical order.
         candidates.clear();
-        const size_t end = page ? nextKey + 1 : keys.size();
-        if (end / 2 > pageBudget || end > maxRows) return {};
-        while (nextKey < end) {
-            const auto key = keys[nextKey++];
+        do {
             checkForQueryInterrupt();
+            ++probes;
+            if (probes / 2 > pageBudget || probes > maxRows) return {};
             const size_t available = maxRows - rows.size() - candidates.size();
-            const auto encoded = schema.columnIndexKey(column.dataName, std::to_string(key));
-            std::vector<int64_t> rids;
-            const auto status = tree->readOrderedKeyRange(encoded, encoded, available + 1, 64, rids);
-            // Exhausting the read budget permits a heap scan. A failed traversal
-            // must report the same corruption as a single-key index scan.
+            BPTree::LeafEntriesResult status;
+            if (numeric) {
+                const bool reverse = page && scan->descending;
+                auto [lo, hi] = scan->intervals[reverse ? ranges - next - 1 : next];
+                if (resume) (reverse ? hi : lo) = *resume;
+                std::vector<BPTree::IntegerEntry> entries;
+                size_t visits = 0;
+                status = tree->readSignedSecondaryRange(lo, hi, page, reverse, available, 64, entries, visits);
+                scan->nodesVisited += visits;
+                for (const auto& entry : entries) candidates.emplace_back(entry.value, entry.key);
+                // The closed interval proves +/-1 cannot overflow. Seek from
+                // that next bound, not by enumerating the missing integers.
+                if (page && !entries.empty() && entries.back().key != (reverse ? lo : hi)) {
+                    resume = entries.back().key + (reverse ? -1 : 1);
+                } else {
+                    resume.reset();
+                    ++next;
+                }
+            } else {
+                const auto key = keys[next++];
+                const auto encoded = schema.columnIndexKey(column.dataName, std::to_string(key));
+                std::vector<int64_t> rids;
+                status = tree->readOrderedKeyRange(encoded, encoded, available, 64, rids);
+                for (const auto rid : rids) candidates.emplace_back(rid, key);
+            }
             if (status == BPTree::LeafEntriesResult::Error)
                 throw DbError("XX001", "invalid B-tree traversal in index \"" +
                     tree->filePath().filename().string() + "\"");
-            if (status == BPTree::LeafEntriesResult::LimitExceeded || rids.size() > available)
-                return {};
-            for (const auto rid : rids) candidates.emplace_back(rid, key);
-        }
+            if (status == BPTree::LeafEntriesResult::LimitExceeded) return {};
+        } while (!page && next < ranges);
         if (candidates.empty()) continue;
         std::sort(candidates.begin(), candidates.end());
         uint32_t previousPage = 0;
@@ -12932,18 +12980,19 @@ std::optional<std::vector<HeapScanRow>> StorageEngine::tryReadIntegerSecondaryKe
             remaining -= bytes;
             owned += bytes;
             if (page) {
-                const auto keep = page->qualifies(row);
+                const auto keep = scan->qualifies(row);
                 if (!keep) return {};
                 if (*keep) ++matched;
             }
             if (heap->pageSize() > remaining) reader.discardCopy();
             rows.push_back(std::move(row));
         }
-        if (page && matched >= page->demand) break;
+        if (page && matched >= scan->demand) break;
     }
-    if (page) {
-        if (page->truncated && matched < page->demand) return {};
-        page->keysRead = nextKey;
+    if (scan) {
+        if (!numeric && scan->truncated && matched < scan->demand) return {};
+        scan->keysRead = probes;
+        scan->numeric = numeric;
     }
     if (indexReadSnapshotFence(dbname) != fence) return {};
     recordTableScan(dbname, tablename, rows.size(), true, false);
@@ -17749,7 +17798,7 @@ DBStatus StorageEngine::createIndex(const std::string& dbname, const std::string
     // Build index from existing data using page-based iteration
     BPTree* idx = loadBtreeIndex(
         secondaryIndexCache_, dbname + "/" + tablename + "/" + physicalIndexKey,
-        physicalPath, true, !isExpression && whereCondition.empty() && ordinaryDateColumn(tbl.cols[colIdx]));
+        physicalPath, true, secondaryKeyFormat(tbl, candidateMetadata));
     if (!idx) {
         lockManager_.unlock(tablename);
         return DBStatus::INVALID_VALUE;
@@ -18563,15 +18612,9 @@ DBStatus StorageEngine::rebuildTableIndexes(
         return true;
     };
     std::map<std::string, record_array_index_key::Spec> recordIndexSpecs;
-    const auto dateIndex = [&](const StorageEngine::IndexMetadata& metadata) {
-        return !metadata.isExpression && metadata.whereCondition.empty() &&
-            std::any_of(tbl.cols.begin(), tbl.cols.end(), [&](const auto& column) {
-                return column.dataName == metadata.name && ordinaryDateColumn(column);
-            });
-    };
     const auto createPending = [&](const std::filesystem::path& target,
                                    std::string cacheKey,
-                                   bool primary, bool dateKeys = false) -> BPTree* {
+                                   bool primary, IndexKeyFormat format = IndexKeyFormat::Ordinary) -> BPTree* {
         if (checkIndexFileDestination(*this, dbname, tbl, target, true) != DBStatus::OK) {
             return nullptr;
         }
@@ -18600,7 +18643,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         }
         index.tree = std::make_unique<BPTree>(index.swap.temporary);
         const bool opened = primary ? openNewPrimaryIndex(*index.tree, tbl) :
-            dateKeys ? index.tree->openWithDateKeys() : index.tree->open();
+            openNewIndex(*index.tree, format);
         const auto keySpec = recordIndexSpecs.find(index.cacheKey);
         if (!opened || (keySpec != recordIndexSpecs.end() &&
                 !index.tree->enableRecordArrayCandidates(keySpec->second))) {
@@ -18712,7 +18755,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
     for (const auto& metadata : secondaryIndexes) if (metadata.isUnique && !metadata.isExpression) {
         const auto* name = metadata.includeCols.empty() && metadata.whereCondition.empty() ? &metadata.name : nullptr;
         if (const auto status = validateUnique(std::array<std::string,1>{metadata.name}, name,
-                dateIndex(metadata), metadata.whereCondition);
+                secondaryKeyFormat(tbl, metadata) == IndexKeyFormat::Date, metadata.whereCondition);
                 status != DBStatus::OK)
             return status;
     }
@@ -18784,7 +18827,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         for (const auto& metadata : secondaryIndexes) {
             if (!finishTree(createPending(
                     secondaryIndexPath(dbname, tablename, metadata.name),
-                    tableKey + "/" + metadata.name, false, dateIndex(metadata)))) {
+                    tableKey + "/" + metadata.name, false, secondaryKeyFormat(tbl, metadata)))) {
                 return finishFailure(DBStatus::IO_ERROR);
             }
         }
@@ -18804,7 +18847,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
         for (const auto& metadata : secondaryIndexes) {
             BPTree* tree = createPending(
                 secondaryIndexPath(dbname, tablename, metadata.name),
-                tableKey + "/" + metadata.name, false, dateIndex(metadata));
+                tableKey + "/" + metadata.name, false, secondaryKeyFormat(tbl, metadata));
             if (!tree) return finishFailure(DBStatus::IO_ERROR);
             secondaryTrees.push_back(tree);
         }
@@ -18924,7 +18967,7 @@ DBStatus StorageEngine::rebuildTableIndexes(
             tableKey + "/" + metadata.name;
         BPTree* tree = createPending(
             secondaryIndexPath(dbname, tablename, metadata.name),
-            cacheKey, false, dateIndex(metadata));
+            cacheKey, false, secondaryKeyFormat(tbl, metadata));
         if (!tree) return finishFailure(DBStatus::IO_ERROR);
 
         bool metadataValid = true;

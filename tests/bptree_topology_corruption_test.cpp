@@ -281,6 +281,76 @@ void test_multi_lookup_reads_only_the_matching_key_range() {
     std::filesystem::remove_all(directory);
 }
 
+void test_signed_secondary_ranges() {
+    const auto directory = createTempDir();
+    const auto path = directory / "secondary.idx";
+    constexpr int64_t low = std::numeric_limits<int64_t>::min();
+    constexpr int64_t high = std::numeric_limits<int64_t>::max();
+    {
+        dbms::BPTree tree(path);
+        assert(tree.openWithSignedSecondaryKeys() && tree.usesSignedSecondaryKeys());
+        for (const auto key : std::vector<int64_t>{high, 10, -10, 0, low, 2, -2})
+            assert(tree.insertMulti(std::to_string(key), key));
+        // Force identical separators, then leave holes in the leaf chain.
+        for (int rid = 1; rid <= 350; ++rid) assert(tree.insertMulti("100000", rid));
+        for (int rid = 81; rid <= 180; ++rid) assert(tree.removeMulti("100000", rid));
+        assert(!tree.insertMulti("9223372036854775808", 42));
+        assert(!tree.insertMulti("2\x01", 42));
+        assert(tree.flush());
+    }
+    {
+        dbms::BPTree tree(path);
+        assert(tree.openExisting() && tree.usesSignedSecondaryKeys() && !tree.usesSignedIntegerKeys());
+        std::vector<int64_t> ids;
+        assert(tree.readOrderedKeyRange("-10", "10", 5, 64, ids) == LeafEntriesResult::Complete);
+        assert((ids == std::vector<int64_t>{-10, -2, 0, 2, 10}));
+        assert(tree.searchMultiChecked("+100000", ids) && ids.size() == 250);
+        std::sort(ids.begin(), ids.end());
+        std::vector<dbms::BPTree::IntegerEntry> entries;
+        size_t visits = 0;
+        for (const bool descending : {false, true}) {
+            const auto start = descending ? low : 11;
+            const auto stop = descending ? high - 1 : high;
+            assert(tree.readSignedSecondaryRange(start, stop, true, descending, 250, 64, entries, visits) ==
+                   LeafEntriesResult::Complete);
+            assert(visits > 2 && entries.size() == ids.size());
+            std::vector<int64_t> found;
+            for (const auto& entry : entries) {
+                assert(entry.key == 100000);
+                found.push_back(entry.value);
+            }
+            std::sort(found.begin(), found.end());
+            assert(found == ids);
+            assert(tree.readSignedSecondaryRange(start, stop, true, descending, 249, 64, entries, visits) ==
+                   LeafEntriesResult::LimitExceeded && entries.empty());
+            assert(tree.readSignedSecondaryRange(start, stop, true, descending, 250, 1, entries, visits) ==
+                   LeafEntriesResult::LimitExceeded && entries.empty());
+            assert(tree.readSignedSecondaryRange(low, high, true, descending, 1, 64, entries, visits) ==
+                   LeafEntriesResult::Complete);
+            assert(entries.size() == 1 && entries.front().key == (descending ? high : low));
+        }
+        assert(tree.readSignedSecondaryRange(-10, 100000, false, false, 255, 64, entries, visits) ==
+               LeafEntriesResult::Complete && entries.size() == 255);
+        assert(entries.front().key == -10 && entries.back().key == 100000);
+        assert(tree.readSignedSecondaryRange(11, 99999, false, false, 1, 64, entries, visits) ==
+               LeafEntriesResult::Complete && entries.empty());
+    }
+    {
+        const auto legacy = directory / "legacy.idx";
+        dbms::BPTree tree(legacy);
+        assert(tree.open() && tree.insertMulti("10", 10) && tree.insertMulti("2", 2));
+        assert(tree.flush());
+        tree.close();
+        assert(tree.openWithSignedSecondaryKeys() && !tree.usesSignedSecondaryKeys());
+        assert((tree.allValues() == std::vector<int64_t>{10, 2}));
+        std::vector<dbms::BPTree::IntegerEntry> entries;
+        size_t visits = 0;
+        assert(tree.readSignedSecondaryRange(2, 10, false, false, 2, 64, entries, visits) ==
+               LeafEntriesResult::Error && entries.empty());
+    }
+    std::filesystem::remove_all(directory);
+}
+
 void test_signed_integer_prefix_and_legacy_reopen() {
     const auto directory = createTempDir();
     const auto numericPath = directory / "numeric.idx";
@@ -656,6 +726,7 @@ int main() {
     test_composite_range_visits_only_selected_leaves();
     test_multi_lookup_reads_only_the_matching_key_range();
     test_signed_integer_prefix_and_legacy_reopen();
+    test_signed_secondary_ranges();
     test_checksummed_index_page_rejects_corruption();
     test_checksummed_index_rejects_swapped_pages();
     test_previous_checksummed_format_remains_readable();

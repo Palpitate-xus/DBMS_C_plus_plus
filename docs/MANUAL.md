@@ -850,6 +850,19 @@ LIMIT 2 OFFSET 2;
 
 第一页是第 22 批的 8 件和第 21 批的 2 件。第二页是第 10 批的 5 件和 2 件。大表上有批次索引时，数据库可以按批次查找。只有符合筛选条件的订单才占用页内名额。[查看实测](performance-report-2026-10-30.md#ordered-secondary-page-cost-20261212)
 
+<a id="batch-gaps"></a>
+### 查找下一个有订单的批次
+
+沿用[上面的订单表](#batch-totals)。第 10 批之后是第 21 批。从第 11 批开始查两笔订单，会得到第 21 批的 2 件和第 22 批的 8 件。
+
+```sql
+SELECT batch, qty FROM batch_orders
+WHERE batch >= 11
+ORDER BY batch, qty DESC LIMIT 2;
+```
+
+新建的普通单列整数索引可以直接跳过空缺的编号。旧索引仍可读写。若索引由旧版创建，可以在新版中执行 `REINDEX INDEX batch_orders_batch;` 让它按数值排列。新建或重建后，旧版程序无法识别这种索引。小表直接读表也可能更快。[查看大表实测](performance-report-2026-10-30.md#signed-secondary-range-cost-20261212)
+
 <a id="group-range-with-ties"></a>
 ### 在指定编号范围内找金额最高的订单
 
