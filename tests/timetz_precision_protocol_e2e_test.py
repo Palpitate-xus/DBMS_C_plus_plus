@@ -65,6 +65,16 @@ def main():
         review.record("Close statement", messages == expected, messages, expected)
 
     try:
+        sql = ("SELECT CAST(NULL AS timetz(7)), CAST(NULL AS timestamp(8)), "
+               "CAST(NULL AS timestamptz(9)), CAST(NULL AS time(6))")
+        frames = client.simple_query(review.sock, sql)
+        notices = [client.diagnostic_fields(body) for kind, body in frames if kind == b"N"]
+        actual = [(notice[b"C"], notice[b"M"]) for notice in notices]
+        expected = [(b"22023", declaration + b" precision reduced to maximum allowed, 6")
+                    for declaration in (b"TIME(7) WITH TIME ZONE", b"TIMESTAMP(8)",
+                                        b"TIMESTAMP(9) WITH TIME ZONE")]
+        review.record(sql, actual == expected and b"".join(k for k, _ in frames) == b"NNNTDCZ",
+                      (actual, frames), expected)
         cases = (
             ("'23:59:59.999999+00'::timetz(0)", 0, b"24:00:00+00", None),
             ("timetz(2) '12:32:10.125+0530'", 2, b"12:32:10.13+05:30", None),
@@ -112,7 +122,7 @@ def main():
         bind(b"bad+05", 0, 0, -1, state="22007")
         bind(struct.pack("!qi", 0, -7), 1, 0, -1, b"00:00:00+00:00:07")
         close()
-        review.complete(90)
+        review.complete(91)
     finally:
         review.close()
 

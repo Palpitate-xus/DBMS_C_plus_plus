@@ -2243,7 +2243,7 @@ static void applyTypedResultCodecMetadata(std::vector<PgColumnDescription>& colu
 }
 
 int32_t protocolDeclaredTemporalPrecision(const Expr* expression, const Session& session,
-    int32_t* requestedPrecision = nullptr, bool timeOnly = false,
+    int32_t* requestedPrecision = nullptr, bool requireModifier = false,
     uint32_t* actualTypeOid = nullptr) {
     std::string spelling;
     if (const auto* cast = dynamic_cast<const CastExpr*>(expression)) {
@@ -2269,14 +2269,14 @@ int32_t protocolDeclaredTemporalPrecision(const Expr* expression, const Session&
     if (spelling.empty()) return -1;
     try {
         const auto declaration = SQLParser::parseTypeSpecification(spelling);
-        if (timeOnly && declaration.typeMods.empty()) return -1;
+        if (requireModifier && declaration.typeMods.empty()) return -1;
         CatalogManager::QualifiedName requested;
         if (!CatalogManager::parseQualifiedName(declaration.typeName, requested, true)) return -1;
         const bool timeName = requested.name == "time" || requested.name == "_time";
         const bool otherTemporalName = requested.name == "timetz" || requested.name == "_timetz" ||
             requested.name == "timestamp" || requested.name == "_timestamp" ||
             requested.name == "timestamptz" || requested.name == "_timestamptz";
-        if (!timeName && (timeOnly || !otherTemporalName)) return -1;
+        if (!timeName && !otherTemporalName) return -1;
         // Spelling only selects candidates: the actual scalar/array OID
         // owns precision. Never infer a user type from a familiar name.
         const auto catalog = regtype_detail::metadata(g_engine, session.currentDB);
@@ -2285,7 +2285,7 @@ int32_t protocolDeclaredTemporalPrecision(const Expr* expression, const Session&
             declared.typeOid == 1266 || declared.typeOid == 1270 ? "timetz" :
             declared.typeOid == 1114 || declared.typeOid == 1115 ? "timestamp" :
             declared.typeOid == 1184 || declared.typeOid == 1185 ? "timestamptz" : nullptr;
-        if (!builtin || (timeOnly && declared.typeOid != 1083 && declared.typeOid != 1183)) return -1;
+        if (!builtin) return -1;
         if (declaration.typeMods.empty()) {
             if (actualTypeOid) *actualTypeOid = declared.typeOid;
             return -1; // A genuine bare temporal CAST owns unconstrained precision.
@@ -2309,12 +2309,6 @@ int32_t protocolDeclaredTemporalPrecision(const Expr* expression, const Session&
     }
 }
 
-int32_t protocolDeclaredTimePrecision(const Expr* expression, const Session& session,
-                                      int32_t* requestedPrecision = nullptr) {
-    // Existing TIME notices retain their own type spelling and behavior.
-    return protocolDeclaredTemporalPrecision(expression, session, requestedPrecision, true);
-}
-
 // Several checks inspect the same raw syntax while handling one request.
 // Keep their tree local, separate from the binder, transaction and portal state.
 class ProtocolQuerySyntax {
@@ -2332,7 +2326,7 @@ public:
     }
 };
 
-std::vector<QueryNotice> protocolTimePrecisionNotices(const ProtocolQuerySyntax& syntax,
+std::vector<QueryNotice> protocolTemporalPrecisionNotices(const ProtocolQuerySyntax& syntax,
                                                      const Session& session) {
     std::vector<QueryNotice> notices;
     if (SQLParser::classify(syntax.sql()) != SqlCommand::Select) return notices;
@@ -2344,11 +2338,14 @@ std::vector<QueryNotice> protocolTimePrecisionNotices(const ProtocolQuerySyntax&
     // search text/comments, evaluate a datum, or guess an unresolved type.
     for (const auto& item : select->selectList) {
         int32_t precision = -1;
-        (void)protocolDeclaredTimePrecision(item.expr.get(), session, &precision);
-        if (precision > 6)
-            notices.push_back(QueryNotice{"WARNING", "22023",
-                "TIME(" + std::to_string(precision) +
-                ") precision reduced to maximum allowed, 6"});
+        uint32_t oid = 0;
+        (void)protocolDeclaredTemporalPrecision(item.expr.get(), session, &precision, true, &oid);
+        if (precision <= 6) continue;
+        const bool timestamp = oid == 1114 || oid == 1115 || oid == 1184 || oid == 1185;
+        const bool zoned = oid == 1266 || oid == 1270 || oid == 1184 || oid == 1185;
+        notices.push_back(QueryNotice{"WARNING", "22023",
+            std::string(timestamp ? "TIMESTAMP(" : "TIME(") + std::to_string(precision) + ")" +
+            (zoned ? " WITH TIME ZONE" : "") + " precision reduced to maximum allowed, 6"});
     }
     return notices;
 }
@@ -3771,7 +3768,25 @@ void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Ses
                 return literal && !literal->preparedSubquery && !literal->parenthesizedQuery();
             });
         });
-    if(literalRows || hasExpandedValues(*select) || hasProtocolScalarSignatureCall(select,session.currentDB,&sql)) {
+    // A qualified interval type takes a field mask. Resolve the actual
+    // declaration in the binder before returning ParseComplete, even when
+    // the client only asks for Describe and never sends an input value.
+    const auto intervalDeclaration = [](const Expr* expr) {
+        const auto* cast = dynamic_cast<const CastExpr*>(expr);
+        if (!cast || cast->implicit || cast->typeMods.empty()) return false;
+        CatalogManager::QualifiedName type;
+        return CatalogManager::parseQualifiedName(cast->typeName, type, true) &&
+            (type.name == "interval" || type.name == "_interval");
+    };
+    const bool intervalTarget = !select->fromClause && select->ctes.empty() &&
+        select->setOp == SetOp::None &&
+        (std::any_of(select->selectList.begin(), select->selectList.end(),
+                     [&](const auto& item) { return intervalDeclaration(item.expr.get()); }) ||
+         std::any_of(select->valuesRows.begin(), select->valuesRows.end(), [&](const auto& row) {
+             return std::any_of(row.begin(), row.end(),
+                 [&](const auto& value) { return intervalDeclaration(value.get()); });
+         }));
+    if(literalRows || intervalTarget || hasExpandedValues(*select) || hasProtocolScalarSignatureCall(select,session.currentDB,&sql)) {
         // This runs before ParseComplete and statement publication. Failure
         // cannot leave a named object behind or be hidden by Describe TEXT.
         (void)g_engine.prepareBoundQuery(session.currentDB,sql,protocolMetadataParameters(session,parameterOids));
@@ -7940,7 +7955,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
             const ProtocolQuerySyntax syntax(sql);
             const bool sessionSetting = protocolSessionSettingQuery(sql, {}).has_value();
             if (!sessionSetting && emitTimeDeclarationNotices) {
-                const auto notices = protocolTimePrecisionNotices(syntax, session);
+                const auto notices = protocolTemporalPrecisionNotices(syntax, session);
                 result.notices.insert(result.notices.end(), notices.begin(), notices.end());
             }
             // Bind EXPLAIN's actual output and inner input types before any
@@ -10096,7 +10111,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         resultIdentity.emplace();
                         for(const auto& column:resultColumns)resultIdentity->emplace_back(column.typeOid,column.typeModifier);
                     }
-                    for (const auto& notice : protocolTimePrecisionNotices(syntax, session))
+                    for (const auto& notice : protocolTemporalPrecisionNotices(syntax, session))
                         protocol.sendNoticeResponse(notice.message, notice.severity, notice.sqlState);
                 }
             } catch (const DbError& error) {
