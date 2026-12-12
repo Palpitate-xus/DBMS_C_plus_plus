@@ -4,6 +4,7 @@
 #include "storage/HeapTupleHeader.h"
 #include "storage/PageAllocator.h"
 #include "storage/PageWrapper.h"
+#include "storage/StoredIntegerField.h"
 
 namespace dbms::detail {
 
@@ -65,10 +66,28 @@ void decodeStoredRowValues(StorageEngine& engine, const std::string& database,
                           std::vector<std::string>& values,
                           std::vector<bool>& nulls);
 
-// A direct physical Project owns this schema, captured bitmap and requested
-// stored columns. Decode only those values, without a temporary full-row
-// TOAST representation. Selected TOAST read errors are reported before any
-// row escapes; virtual targets must retain the full-row owner instead.
+// The scan owns the schema until it closes. Bind field positions once to
+// that layout, then decode only the selected values of each visible row.
+class StoredRowProjection {
+    struct Field {
+        size_t column;
+        size_t variable;
+        std::optional<StoredIntegerField> integer;
+    };
+    const TableSchema* schema_;
+    size_t fixedSize_, variableCount_;
+    std::vector<Field> fields_;
+
+    explicit StoredRowProjection(const TableSchema& schema);
+
+public:
+    static std::optional<StoredRowProjection> bind(const TableSchema&, const std::set<std::string>& selected);
+    bool decode(StorageEngine&, const std::string& database, const std::string& raw,
+                const std::vector<bool>& storedNulls, std::vector<std::string>& values,
+                std::vector<bool>& nulls) const;
+};
+
+// A single-row caller can bind and decode in one call.
 bool decodeStoredRowProjection(StorageEngine& engine,
                                const std::string& database,
                                const std::string& raw,

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 扫描复用已确认的列位置
+
+适用的物理扫描、分组和延后取列的排序把列选择移到扫描启动时。读取多个变长列时复用同一行的目录检查。`QRY-01`、`QRY-07` 和 `STO-06` 保持部分实现。PostgreSQL 的变长值布局和通用投影仍有差距。[测试](test-report.md#bound-row-projection-20261212) · [耗时](performance-report-2026-10-30.md#bound-row-projection-cost-20261212)
+
 ## 2026-12-12 · 单表整数分组采用列投影
 
 普通单表上，仅用有符号整数列的适用分组可以避开同一行中未使用的变长值。已有的分组批次和临时文件支持在 `work_mem` 较小时继续使用。`QRY-07` 和 `FUNC-02` 保持部分实现。通用分组仍按行求值，和 PostgreSQL 的计划选择以及 DuckDB 的批量执行都有差距。[测试](test-report.md#stored-group-projection-20261212) · [耗时](performance-report-2026-10-30.md#stored-group-projection-cost-20261212)

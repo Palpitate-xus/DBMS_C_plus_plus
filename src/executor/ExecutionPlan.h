@@ -22,6 +22,8 @@
 
 namespace dbms {
 
+namespace detail { class StoredRowProjection; }
+
 // ========================================================================
 // Operator base class:火山模型 (iterator model)
 // 继承 IOperator 接口，Phase 0 接口统一
@@ -311,12 +313,11 @@ public:
 
     bool open() override;
     bool next(std::string& outRow) override;
-    // Pull one row. When decoded is true, cells and nulls contain the selected
-    // stored columns in schema order. Otherwise raw has the ordinary next() row.
-    bool nextForProjection(std::string& raw, const TableSchema& schema,
-                           const std::set<std::string>& selected,
-                           std::vector<std::string>& cells,
-                           std::vector<bool>& nulls, bool& decoded);
+    // A projection belongs to the current open physical scan.
+    std::unique_ptr<detail::StoredRowProjection> bindProjection(const TableSchema&,
+                                                               const std::set<std::string>&) const;
+    bool nextForProjection(std::string& raw, const detail::StoredRowProjection&,
+                           std::vector<std::string>& cells, std::vector<bool>& nulls);
     bool lastColumnIsNull(size_t colIdx) const override;
     bool lastStoredNullBitmap(std::vector<bool>& nulls) const override;
     void close() override;
@@ -334,8 +335,7 @@ private:
     friend class PreparedSortOp;
     friend class PreparedStoredAggregateOp;
     friend class QueryPlanner;
-    bool nextRow(std::string& raw, const TableSchema* projection,
-                 const std::set<std::string>* selected,
+    bool nextRow(std::string& raw, const detail::StoredRowProjection* projection,
                  std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly = false,
                  bool storedInputsOnly = false);
     StorageEngine* engine_;
@@ -822,6 +822,7 @@ class ProjectOp : public Operator {
 public:
     ProjectOp(OpPtr child, const TableSchema& tbl,
               const std::set<std::string>& selectCols);
+    ~ProjectOp() override;
 
     bool open() override;
     bool next(std::string& outRow) override;
@@ -837,6 +838,7 @@ private:
     OpPtr child_;
     TableSchema tbl_;
     std::set<std::string> selectCols_;
+    std::unique_ptr<detail::StoredRowProjection> projection_;
     std::vector<std::string> lastCells_;
     std::vector<bool> lastNulls_;
     bool lastRowAvailable_ = false;

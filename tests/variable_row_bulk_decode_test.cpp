@@ -1,6 +1,7 @@
 #include "catalog/type_registry.h"
 #include "commands/StoredRowNull.h"
 #include "commands/TableManage.h"
+#include "storage/VariableRow.h"
 
 #include <cstring>
 #include <iostream>
@@ -35,6 +36,25 @@ std::string row(const std::vector<std::string>& values, size_t fixed = 4) {
     }
     return raw;
 }
+
+std::string resolvedRow(const std::vector<std::string>& values) {
+    const size_t header = 4 + values.size() * 4;
+    std::string raw = row({}).substr(0, 4);
+    raw.resize(header + 8 + values.size() * 8, '\0');
+    const uint32_t marker = UINT32_MAX;
+    const uint32_t count = values.size();
+    std::memcpy(raw.data() + 4, &marker, sizeof(marker));
+    std::memcpy(raw.data() + header, &dbms::detail::resolvedVariableMagic, sizeof(uint32_t));
+    std::memcpy(raw.data() + header + 4, &count, sizeof(count));
+    for (size_t i = 0; i < values.size(); ++i) {
+        const uint32_t offset = raw.size();
+        const uint32_t size = values[i].size();
+        std::memcpy(raw.data() + header + 8 + i * 8, &offset, sizeof(offset));
+        std::memcpy(raw.data() + header + 12 + i * 8, &size, sizeof(size));
+        raw += values[i];
+    }
+    return raw;
+}
 }
 
 int main() {
@@ -62,6 +82,17 @@ int main() {
                 {}, values, outputNulls), "full decode");
         need(values == std::vector<std::string>{"42", "alpha", "", "omega"} &&
              outputNulls == nulls, "full values and NULL");
+        const auto projection = detail::StoredRowProjection::bind(schema, {"id", "a", "c"});
+        need(bool(projection), "bind columns once");
+        const auto resolvedMarker = resolvedRow({"__TOAST__1", "", "omega"});
+        need(projection->decode(g_engine, "", resolvedMarker, nulls, values, outputNulls),
+             "a resolved row may contain a literal external-storage marker");
+        need(values == std::vector<std::string>{"42", "__TOAST__1", "omega"},
+             "resolved marker is returned as text");
+        need(projection->decode(g_engine, "", row({"next", "", ""}), {false, false, true, true}, values, outputNulls),
+             "reuse positions on a row with different lengths and NULL bitmap");
+        need(values == std::vector<std::string>{"42", "next", ""} &&
+             outputNulls == std::vector<bool>{false, false, true}, "no per-row data is retained in the projection");
         bool resolved = false;
         {
             detail::ScopedStoredRowNullBitmap owner(schema, nulls);

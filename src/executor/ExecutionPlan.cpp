@@ -2884,12 +2884,11 @@ public:
             uint64_t ordinal=0;
             std::string raw;
             auto* scan = physicalKeyColumns_.empty() ? nullptr : static_cast<TableScanOp*>(child_.get());
+            const auto projection = scan ? scan->bindProjection(state_->schema, physicalKeyColumns_) : nullptr;
             std::vector<std::string> keyCells;
             std::vector<bool> keyNulls;
-            bool decodedKeys = false;
             const auto pull = [&] {
-                return scan ? scan->nextForProjection(raw, state_->schema, physicalKeyColumns_,
-                    keyCells, keyNulls, decodedKeys) : child_->next(raw);
+                return projection ? scan->nextForProjection(raw, *projection, keyCells, keyNulls) : child_->next(raw);
             };
             // A logical table source may open its physical scan lazily at
             // the first pull. Inspect the chosen path before buffering rows.
@@ -2904,7 +2903,7 @@ public:
                 Row row;
                 if(ordinal==std::numeric_limits<uint64_t>::max())throw DbError("54000","too many sort input rows");
                 row.ordinal=ordinal++;
-                if (decodedKeys) {
+                if (projection) {
                     if (!scan->lastStoredNullBitmap(row.deferredNulls))
                         throw DbError("XX001", "partition sort lost the input NULL bitmap");
                     deferredPhysicalRows_ = true;
@@ -2934,7 +2933,7 @@ public:
             // owning context when Project requests the sorted row. Sort keys,
             // aliases and structurally identical targets still share slots.
             for (size_t i = 0; i < state_->targets.size(); ++i)
-                if (!decodedKeys && state_->targetOwners[i]==i && state_->targetsBeforeSort[i])
+                if (!projection && state_->targetOwners[i]==i && state_->targetsBeforeSort[i])
                     row.targets[i] = state_->evaluate(state_->targets[i], context);
             for (const auto& key : state_->keys) {
                 if (key.priorKey != PreparedSelectState::noTarget) {
@@ -2957,7 +2956,7 @@ public:
                 row.integerKeys.push_back(!enumRanks_.empty() && enumRanks_[i]
                     ? enumRanks_[i]->rank(row.keys[i]) : fixedSortKey(row.keys[i]));
             }
-                if (decodedKeys) row.context = {};
+                if (projection) row.context = {};
                 if (budgeted_) runs_->add(std::move(row));
                 else rows_.push_back(std::move(row));
                 // The matching physical scan also proved that the WHERE
@@ -7359,7 +7358,7 @@ public:
             std::vector<TextValue> texts(textColumns_.size());
             std::string row;
             const auto& schema = scan_->tbl_;
-            while (!emptyInput_ && scan_->nextRow(row, nullptr, nullptr, nullptr, nullptr,
+            while (!emptyInput_ && scan_->nextRow(row, nullptr, nullptr, nullptr,
                                                 nullChecksOnly_, storedInputsOnly_)) {
                 checkForQueryInterrupt();
                 const auto& bitmap = scan_->lastNulls_;
@@ -8832,7 +8831,7 @@ static std::vector<bool> storedGroupingColumns(const SelectStmt& select, const T
 }
 
 bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select) {
-    if (!supportsProjectedGrouping(select) || !supportsPreparedSelectShape(select, false, true)) return false;
+    if (!supportsProjectedGrouping(select)) return false;
 
     // The legacy reducer only has a column ordinal. A computed argument
     // must be evaluated by the typed plan, even when it reads a text column.
@@ -8845,12 +8844,13 @@ bool QueryPlanner::supportsPreparedHeapGrouping(const SelectStmt& select) {
             return !dynamic_cast<const ColumnRefExpr*>(input) && (!literal || literal->value != "*");
         });
     };
-    return computed(select.having.get()) ||
+    const bool hasComputedInput = computed(select.having.get()) ||
         std::any_of(select.selectList.begin(), select.selectList.end(), [&](const auto& item) {
             return computed(item.expr.get());
         }) || std::any_of(select.orderBy.begin(), select.orderBy.end(), [&](const auto& key) {
             return computed(key.expr.get());
         });
+    return hasComputedInput && supportsPreparedSelectShape(select, false, true);
 }
 
 static std::vector<bool> projectedIndexReadColumns(const PreparedSelectState& state) {
@@ -9071,7 +9071,8 @@ public:
             std::vector<size_t> parentOrdinals;
             parentOrdinals.reserve(projection.size());
             for (const auto& field : projection) parentOrdinals.push_back(field.second);
-            sources_.push_back({std::move(schema), std::move(parentOrdinals)});
+            auto& source = sources_.emplace_back(Source{std::move(schema), std::move(parentOrdinals), {}});
+            if (!selected_.empty()) source.projection = detail::StoredRowProjection::bind(source.schema, selected_);
         }
         return true;
     }
@@ -9237,8 +9238,8 @@ private:
                 recordTableScan(database_, part.schema.tablename, std::exchange(rowsRead_, 0), false, true);
                 continue;
             }
-            if (!selected_.empty() && !detail::decodeStoredRowProjection(engine_, database_, row.data, part.schema,
-                    row.nulls, selected_, values, nulls))
+            if (!selected_.empty() && (!part.projection ||
+                    !part.projection->decode(engine_, database_, row.data, row.nulls, values, nulls)))
                 throw DbError("58030", "could not read inherited row values");
             ++rowsRead_;
             return &part.parentOrdinals;
@@ -9294,7 +9295,11 @@ private:
                 if (input.generatedKind != 'v') selected_.insert(input.dataName);
     }
 
-    struct Source { TableSchema schema; std::vector<size_t> parentOrdinals; };
+    struct Source {
+        TableSchema schema;
+        std::vector<size_t> parentOrdinals;
+        std::optional<detail::StoredRowProjection> projection;
+    };
     StorageEngine& engine_;
     std::string database_;
     TableSchema parent_;
@@ -11514,14 +11519,11 @@ TableSchema unnestTableSchema() {
 }
 
 bool TableScanOp::next(std::string& outRow) {
-    return nextRow(outRow, nullptr, nullptr, nullptr, nullptr);
+    return nextRow(outRow, nullptr, nullptr, nullptr);
 }
 
-bool TableScanOp::nextForProjection(std::string& raw, const TableSchema& schema,
-                                    const std::set<std::string>& selected,
-                                    std::vector<std::string>& cells,
-                                    std::vector<bool>& nulls, bool& decoded) {
-    decoded = false;
+std::unique_ptr<detail::StoredRowProjection> TableScanOp::bindProjection(
+        const TableSchema& schema, const std::set<std::string>& selected) const {
     // A subclass may implement a different next()/owner contract. Never
     // bypass that virtual method or a filtered/indexed/buffered source.
     // A full projection cannot avoid any source field. Keep its existing
@@ -11531,8 +11533,7 @@ bool TableScanOp::nextForProjection(std::string& raw, const TableSchema& schema,
         tbl_.formatVersion != DATA_FILE_FORMAT_VERSION ||
         schema.formatVersion != tbl_.formatVersion || schema.len() != tbl_.len() ||
         schema.tablename != tablename_ || tbl_.tablename != tablename_)
-        return next(raw);
-    size_t matched = 0;
+        return {};
     for (size_t i = 0; i < tbl_.len(); ++i) {
         const auto& source = tbl_.cols[i];
         const auto& consumer = schema.cols[i];
@@ -11540,22 +11541,18 @@ bool TableScanOp::nextForProjection(std::string& raw, const TableSchema& schema,
             source.dsize != consumer.dsize || source.isVariableLength != consumer.isVariableLength ||
             source.isNull != consumer.isNull || source.isArray != consumer.isArray ||
             source.generatedKind != consumer.generatedKind || source.storageCodec != consumer.storageCodec)
-            return next(raw);
-        if (selected.empty() || selected.count(source.dataName)) {
-            ++matched;
-            // The existing virtual evaluator constructs a complete physical
-            // input context. It still needs the full materialization owner.
-            if (source.generatedKind == 'v') return next(raw);
-        }
+            return {};
     }
-    if (!selected.empty() && matched != selected.size()) return next(raw);
-    const bool good = nextRow(raw, &schema, &selected, &cells, &nulls);
-    decoded = good;
-    return good;
+    auto bound = detail::StoredRowProjection::bind(tbl_, selected);
+    return bound ? std::make_unique<detail::StoredRowProjection>(std::move(*bound)) : nullptr;
 }
 
-bool TableScanOp::nextRow(std::string& outRow, const TableSchema* projection,
-                          const std::set<std::string>* selected,
+bool TableScanOp::nextForProjection(std::string& raw, const detail::StoredRowProjection& projection,
+                                    std::vector<std::string>& cells, std::vector<bool>& nulls) {
+    return nextRow(raw, &projection, &cells, &nulls);
+}
+
+bool TableScanOp::nextRow(std::string& outRow, const detail::StoredRowProjection* projection,
                           std::vector<std::string>* cells, std::vector<bool>* nulls, bool nullChecksOnly,
                           bool storedInputsOnly) {
     NextInstrument rtInstr_(this);  // EXPLAIN ANALYZE per-node stats
@@ -11574,8 +11571,7 @@ bool TableScanOp::nextRow(std::string& outRow, const TableSchema* projection,
         if (readVisibleRowsOnly_ || (nullChecksOnly && lastNulls_.size() == tbl_.len())) {
             outRow.clear();
         } else if (projection) {
-            ok = detail::decodeStoredRowProjection(*engine_, dbname_, row.data,
-                    *projection, lastNulls_, *selected, *cells, *nulls);
+            ok = projection->decode(*engine_, dbname_, row.data, lastNulls_, *cells, *nulls);
             outRow = std::move(row.data);
         } else if (readProjectedInputs_ || groupingProjectionSchema_ || storedInputsOnly) {
             outRow = std::move(row.data);
@@ -13462,12 +13458,18 @@ ProjectOp::ProjectOp(OpPtr child, const TableSchema& tbl,
                       const std::set<std::string>& selectCols)
     : child_(std::move(child)), tbl_(tbl), selectCols_(selectCols) {}
 
+ProjectOp::~ProjectOp() = default;
+
 bool ProjectOp::open() {
     clearError();
     lastCells_.clear();
     lastNulls_.clear();
     lastRowAvailable_ = false;
-    return child_->open();
+    projection_.reset();
+    if (!child_->open()) return false;
+    if (const auto* scan = dynamic_cast<const TableScanOp*>(child_.get()))
+        projection_ = scan->bindProjection(tbl_, selectCols_);
+    return true;
 }
 
 bool ProjectOp::next(std::string& outRow) {
@@ -13476,10 +13478,8 @@ bool ProjectOp::next(std::string& outRow) {
     auto* physicalScan = dynamic_cast<TableScanOp*>(child_.get());
     std::vector<std::string> projectedCells;
     std::vector<bool> projectedNulls;
-    bool decoded = false;
-    const bool good = physicalScan
-        ? physicalScan->nextForProjection(raw, tbl_, selectCols_,
-                                          projectedCells, projectedNulls, decoded)
+    const bool good = projection_
+        ? physicalScan->nextForProjection(raw, *projection_, projectedCells, projectedNulls)
         : child_->next(raw);
     if (!good) {
         if (child_->hasError()) return propagateChildError(child_.get(), "projection child failed");
@@ -13491,7 +13491,7 @@ bool ProjectOp::next(std::string& outRow) {
     if (origin.engine && origin.rid > 0)
         StorageEngine::bindNullRow(origin.engine, origin.dbname, origin.tablename,
                                   origin.rid, tbl_.len());
-    if (decoded) {
+    if (projection_) {
         lastCells_ = std::move(projectedCells);
         lastNulls_ = std::move(projectedNulls);
         outRow.clear();
@@ -13631,6 +13631,7 @@ bool ProjectOp::lastTypedRowKey(std::string& key) const {
 }
 
 void ProjectOp::close() {
+    projection_.reset();
     child_->close();
     lastCells_.clear();
     lastNulls_.clear();
@@ -16154,16 +16155,15 @@ static std::vector<GroupInputRow> readGroupedInput(Operator& source, const Table
         if (ordinals.size() != selected.size() || selected.size() == table.len()) selected.clear();
     }
     std::vector<GroupInputRow> input;
+    const auto projection = scan && !selected.empty() ? scan->bindProjection(table, selected) : nullptr;
     std::vector<std::string> cells;
     std::vector<bool> nulls;
     std::string raw;
     for (;;) {
-        bool decoded = false;
-        const bool good = selected.empty() ? source.next(raw) :
-            scan->nextForProjection(raw, table, selected, cells, nulls, decoded);
+        const bool good = projection ? scan->nextForProjection(raw, *projection, cells, nulls) : source.next(raw);
         if (!good) break;
         auto& row = input.emplace_back();
-        if (decoded) {
+        if (projection) {
             row.values.resize(table.len());
             row.nulls.resize(table.len(), true);
             for (size_t k = 0; k < ordinals.size(); ++k) {

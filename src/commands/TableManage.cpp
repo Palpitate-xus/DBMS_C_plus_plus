@@ -24297,51 +24297,79 @@ std::optional<std::string> StorageEngine::expandToastRow(
     return expandStoredToastRow(*this, dbname, tablename, rowBuffer, tbl, ok, projectedColumns);
 }
 
-bool detail::decodeStoredRowProjection(StorageEngine& engine,
-                                      const std::string& database,
-                                      const std::string& raw,
-                                      const TableSchema& schema,
-                                      const std::vector<bool>& storedNulls,
-                                      const std::set<std::string>& selected,
-                                      std::vector<std::string>& values,
-                                      std::vector<bool>& nulls) {
-    if (schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
-        storedNulls.size() != schema.len()) return false;
-    std::vector<size_t> indexes;
+detail::StoredRowProjection::StoredRowProjection(const TableSchema& schema)
+    : schema_(&schema), fixedSize_(schema.fixedDataSize()), variableCount_(schema.varColCount()) {}
+
+std::optional<detail::StoredRowProjection> detail::StoredRowProjection::bind(
+        const TableSchema& schema, const std::set<std::string>& selected) {
+    if (schema.formatVersion != DATA_FILE_FORMAT_VERSION) return {};
+    StoredRowProjection projection(schema);
+    projection.fields_.reserve(selected.empty() ? schema.len() : selected.size());
+    size_t variable = 0;
     for (size_t i = 0; i < schema.len(); ++i) {
-        if (!selected.empty() && !selected.count(schema.cols[i].dataName)) continue;
-        if (schema.cols[i].generatedKind == 'v') return false;
-        indexes.push_back(i);
+        const auto& column = schema.cols[i];
+        const auto ordinal = variable;
+        variable += column.isVariableLength;
+        if (!selected.empty() && !selected.count(column.dataName)) continue;
+        if (column.generatedKind == 'v') return {};
+        std::optional<StoredIntegerField> integer;
+        if (!column.isVariableLength && !column.isArray && !column.isUnsigned &&
+            column.domainName.empty() && column.enumValues.empty())
+            integer = storedSignedIntegerField(schema, i, ExprHelper::canonicalResultTypeName(column.dataType));
+        projection.fields_.push_back({i, ordinal, integer});
     }
-    if (!selected.empty() && indexes.size() != selected.size()) return false;
-    std::vector<std::string> cells(indexes.size());
-    std::vector<bool> bitmap(indexes.size(), false);
+    if (!selected.empty() && projection.fields_.size() != selected.size()) return {};
+    return projection;
+}
+
+bool detail::StoredRowProjection::decode(StorageEngine& engine, const std::string& database,
+        const std::string& raw, const std::vector<bool>& storedNulls,
+        std::vector<std::string>& values, std::vector<bool>& nulls) const {
+    const auto& schema = *schema_;
+    if (storedNulls.size() != schema.len()) return false;
+    std::vector<std::string> cells(fields_.size());
+    std::vector<bool> bitmap(fields_.size(), false);
+    std::optional<VariableRowDirectory> directory;
     ScopedStoredRowNullBitmap owner(schema, storedNulls);
     // Resolve demanded variable fields in their original schema order, before
     // fixed-field conversion, as the old full-row resolver did. No selected
     // failure is converted into an empty value or a partially emitted row.
-    for (size_t j = 0; j < indexes.size(); ++j) {
-        const size_t i = indexes[j];
+    for (size_t j = 0; j < fields_.size(); ++j) {
+        const auto& field = fields_[j];
+        const size_t i = field.column;
+        const auto& column = schema.cols[i];
         bitmap[j] = storedNulls[i];
-        if (bitmap[j] || !schema.cols[i].isVariableLength) continue;
-        auto value = StorageEngine::extractColumnValueStatic(raw, schema, i, false);
+        if (bitmap[j] || !column.isVariableLength) continue;
+        if (!directory) directory.emplace(raw, fixedSize_, variableCount_);
+        const auto span = directory->field(field.variable);
+        auto value = raw.substr(span.offset, span.length);
         uint64_t toastId = 0;
-        if (StorageEngine::parseToastMarker(value, toastId)) {
+        if (!span.resolved && StorageEngine::parseToastMarker(value, toastId)) {
             std::string resolved;
             if (!engine.readToast(database, schema.tablename, toastId,
-                                  toastColumnByteLimit(schema.cols[i]) + compositePhysicalExtra(schema, i), resolved))
+                                  toastColumnByteLimit(column) + compositePhysicalExtra(schema, i), resolved))
                 return false;
             value = std::move(resolved);
         }
-        cells[j] = displayStoredComposite(engine, database, schema.cols[i], std::move(value),
-                                          compositeReadLayout(schema, i));
+        cells[j] = displayStoredComposite(engine, database, column, std::move(value), compositeReadLayout(schema, i));
     }
-    for (size_t j = 0; j < indexes.size(); ++j)
-        if (!bitmap[j] && !schema.cols[indexes[j]].isVariableLength)
-            cells[j] = StorageEngine::extractColumnValueStatic(raw, schema, indexes[j]);
+    for (size_t j = 0; j < fields_.size(); ++j) {
+        const auto& field = fields_[j];
+        if (bitmap[j] || schema.cols[field.column].isVariableLength) continue;
+        const auto integer = field.integer ? field.integer->read(raw) : std::nullopt;
+        cells[j] = integer ? std::to_string(*integer) :
+            StorageEngine::extractColumnValueStatic(raw, schema, field.column);
+    }
     values = std::move(cells);
     nulls = std::move(bitmap);
     return true;
+}
+
+bool detail::decodeStoredRowProjection(StorageEngine& engine, const std::string& database, const std::string& raw,
+        const TableSchema& schema, const std::vector<bool>& storedNulls, const std::set<std::string>& selected,
+        std::vector<std::string>& values, std::vector<bool>& nulls) {
+    const auto projection = StoredRowProjection::bind(schema, selected);
+    return projection && projection->decode(engine, database, raw, storedNulls, values, nulls);
 }
 
 namespace {

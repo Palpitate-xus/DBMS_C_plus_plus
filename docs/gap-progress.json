@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Bind stored projection positions once per scan",
+      "gap_ids": ["QRY-01", "QRY-07", "STO-06"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "src/executor/ExecutionPlan.cpp", "src/storage/VariableRow.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/variable_row_bulk_decode_test.cpp", "tests/ordinary_project_toast_demand_test.cpp", "tests/sorted_projection_null_bitmap_cost_test.cpp", "tests/inherited_group_sort_spill_protocol_e2e_test.py"],
+      "verification": [
+        "Eligible table, sort, group and inheritance scans bind the stored field positions once, read signed integers by precomputed offsets, and validate the variable-length directory once per demanded row.",
+        "Tests cover interleaved fields, a corrupted unselected directory entry, resolved marker-looking text, required external read failure, NULLs, sort spill, and eight bidirectional recovery cases.",
+        "With both protocols under the O0 build, average server CPU fell 35–39% for wide integer grouping and 34–38% for four selected text columns. A three-version control reproduced no consistent previous direct-column slowdown."
+      ]
+    },
+    {
       "issue": "2026-12-12 Evaluate grouped aggregate arguments and project stored integer inputs",
       "gap_ids": ["QRY-07", "FUNC-02"],
       "status": "partial",

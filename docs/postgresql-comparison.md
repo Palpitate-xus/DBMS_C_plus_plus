@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 宽表如何读取选定列
+
+PostgreSQL 18.6 的元组槽记录已提取的列和下一个偏移，条件允许时还缓存固定列的偏移。SQLite 的 `Column` 指令带列号，游标保留当前记录的列头解析结果。DuckDB 的执行器用列向量传递值与空值位图。[PostgreSQL 元组槽源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execTuples.c) · [SQLite 游标源码](https://github.com/sqlite/sqlite/blob/version-3.51.1/src/vdbeInt.h) · [DuckDB 执行格式](https://duckdb.org/docs/current/internals/vector)
+
+本库在适用的扫描启动时绑定所需的列和存储位置，固定宽度的有符号整数可按预先计算的位置读取。如果同一行有多个变长字段需要读取，先验证一次完整目录，再读取各值。外置值按需求取回。查询仍按行处理。[测试](test-report.md#bound-row-projection-20261212) · [耗时](performance-report-2026-10-30.md#bound-row-projection-cost-20261212)
+
 ## 2026-12-12 · 分组统计时只取需要的列
 
 PostgreSQL 18.6 可以选择哈希分组，超出内存预算时把尚未建立的分组写入磁盘批次。SQLite 3.51.1 的无索引示例用临时 B 树做 `GROUP BY`。DuckDB 2.0.1 的对应计划只读取编号和数量，小范围编号可直接定位分组，大量分组时有可换出的哈希表。[PostgreSQL 分组源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeAgg.c) · [SQLite 查询计划](https://www.sqlite.org/eqp.html) · [DuckDB 外部分组](https://duckdb.org/2024/03/29/external-aggregation)

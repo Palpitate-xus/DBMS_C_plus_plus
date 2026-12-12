@@ -33,59 +33,65 @@ inline bool hasResolvedVariableMarker(std::string_view row, size_t fixedSize,
            length == resolvedVariableSentinel;
 }
 
-// Both existing encodings store packed, consecutive values after a complete
-// directory, including zero-length NULL/empty slots. Validate that structure
-// without reading any value payload or loading external TOAST data. A bad
-// directory must never silently become an empty value or another encoding.
-inline VariableFieldSpan variableFieldSpan(std::string_view row,
-                                           size_t fixedSize,
-                                           size_t variableCount,
-                                           size_t wanted) {
-    const auto corrupt = []() -> void {
+// Both encodings store consecutive values after a complete directory.
+// Validate it before exposing any fields, then reuse it for this tuple.
+class VariableRowDirectory {
+    std::string_view row_;
+    size_t count_;
+    size_t entriesStart_;
+    bool resolved_;
+
+    [[noreturn]] static void corrupt() {
         throw DbError("XX001", "invalid variable-length row directory");
-    };
-    if (!variableCount || wanted >= variableCount || fixedSize > row.size() ||
-        variableCount > (row.size() - fixedSize) / 4) corrupt();
-
-    const size_t legacyEnd = fixedSize + variableCount * 4;
-    const bool resolved = hasResolvedVariableMarker(row, fixedSize, variableCount);
-    size_t entriesStart = fixedSize, entrySize = 4, dataStart = legacyEnd;
-    if (resolved) {
-        if (row.size() - legacyEnd < 8) corrupt();
-        uint32_t magic = 0, count = 0;
-        std::memcpy(&magic, row.data() + legacyEnd, sizeof(magic));
-        std::memcpy(&count, row.data() + legacyEnd + 4, sizeof(count));
-        if (magic != resolvedVariableMagic || count != variableCount) corrupt();
-        entriesStart = legacyEnd + 8;
-        entrySize = 8;
-        if (variableCount > (row.size() - entriesStart) / entrySize) corrupt();
-        dataStart = entriesStart + variableCount * entrySize;
     }
 
-    size_t expectedOffset = dataStart;
-    VariableFieldSpan selected{0, 0, resolved};
-    for (size_t i = 0; i < variableCount; ++i) {
-        size_t offset, length;
-        const char* entry = row.data() + entriesStart + i * entrySize;
-        if (resolved) {
-            uint32_t storedOffset = 0, storedLength = 0;
-            std::memcpy(&storedOffset, entry, sizeof(storedOffset));
-            std::memcpy(&storedLength, entry + 4, sizeof(storedLength));
-            offset = storedOffset; length = storedLength;
-        } else {
-            uint16_t storedOffset = 0, storedLength = 0;
-            std::memcpy(&storedOffset, entry, sizeof(storedOffset));
-            std::memcpy(&storedLength, entry + 2, sizeof(storedLength));
-            offset = storedOffset; length = storedLength;
+    VariableFieldSpan read(size_t ordinal) const {
+        const auto* entry = row_.data() + entriesStart_ + ordinal * (resolved_ ? 8 : 4);
+        if (resolved_) {
+            uint32_t offset, length;
+            std::memcpy(&offset, entry, sizeof(offset));
+            std::memcpy(&length, entry + 4, sizeof(length));
+            return {offset, length, true};
         }
-        // Check before subtraction/addition, including attacker-sized inputs.
-        if (offset != expectedOffset || offset > row.size() ||
-            length > row.size() - offset) corrupt();
-        expectedOffset = offset + length;
-        if (i == wanted) selected = {offset, length, resolved};
+        uint16_t offset, length;
+        std::memcpy(&offset, entry, sizeof(offset));
+        std::memcpy(&length, entry + 2, sizeof(length));
+        return {offset, length, false};
     }
-    if (expectedOffset != row.size()) corrupt();
-    return selected;
+
+public:
+    VariableRowDirectory(std::string_view row, size_t fixedSize, size_t count)
+        : row_(row), count_(count), entriesStart_(fixedSize),
+          resolved_(hasResolvedVariableMarker(row, fixedSize, count)) {
+        if (!count || fixedSize > row.size() || count > (row.size() - fixedSize) / 4) corrupt();
+        size_t expectedOffset = fixedSize + count * 4;
+        if (resolved_) {
+            if (row.size() - expectedOffset < 8) corrupt();
+            uint32_t magic, storedCount;
+            std::memcpy(&magic, row.data() + expectedOffset, sizeof(magic));
+            std::memcpy(&storedCount, row.data() + expectedOffset + 4, sizeof(storedCount));
+            if (magic != resolvedVariableMagic || storedCount != count) corrupt();
+            entriesStart_ = expectedOffset + 8;
+            if (count > (row.size() - entriesStart_) / 8) corrupt();
+            expectedOffset = entriesStart_ + count * 8;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto [offset, length, resolved] = read(i);
+            if (offset != expectedOffset || offset > row.size() || length > row.size() - offset) corrupt();
+            expectedOffset = offset + length;
+        }
+        if (expectedOffset != row.size()) corrupt();
+    }
+
+    VariableFieldSpan field(size_t ordinal) const {
+        if (ordinal >= count_) corrupt();
+        return read(ordinal);
+    }
+};
+
+inline VariableFieldSpan variableFieldSpan(std::string_view row, size_t fixedSize,
+                                           size_t variableCount, size_t wanted) {
+    return VariableRowDirectory(row, fixedSize, variableCount).field(wanted);
 }
 
 } // namespace dbms::detail
