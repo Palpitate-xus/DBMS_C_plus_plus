@@ -1144,6 +1144,103 @@ def verify_merge_inherited_demand(wire, reference, peer):
     return query, committed
 
 
+def verify_merge_by_source_demand(wire, reference, peer):
+    from merge_protocol_e2e_test import wait_for_merge_row_lock
+
+    q = wire.command
+    q("CREATE TABLE by_source_parent(id int PRIMARY KEY, qty int, padding text)", "CREATE TABLE")
+    q("CREATE TABLE by_source_child(label text) INHERITS(by_source_parent)", "CREATE TABLE")
+    q("CREATE TABLE by_source_last(label text) INHERITS(by_source_parent)", "CREATE TABLE")
+    q("INSERT INTO by_source_parent VALUES (1,10,'a'),(2,20,'b'),(3,30,'c')", "INSERT 0 3")
+    q("INSERT INTO by_source_child VALUES (1,100,'d','duplicate'),(20,200,'e','child'),(21,210,'f','child')",
+      "INSERT 0 3")
+    q("INSERT INTO by_source_last VALUES (40,400,'g','last')", "INSERT 0 1")
+    q("CREATE INDEX by_source_child_id ON by_source_child(id)", "CREATE INDEX")
+    query = "SELECT id,qty FROM by_source_parent ORDER BY id,qty"
+    committed = [("1", "10"), ("1", "100"), ("2", "20"), ("3", "30"), ("20", "200"),
+                 ("21", "210"), ("40", "400")]
+    empty = "SELECT 0 AS id WHERE false"
+
+    def function(name, source, actions, returning="t.id", result="int"):
+        q(f"""CREATE FUNCTION by_source_{name}() RETURNS {result} LANGUAGE plpgsql AS $$
+        DECLARE v {result}; BEGIN
+          MERGE INTO by_source_parent t USING ({source}) s(id) ON t.id=s.id
+          {actions} RETURNING {returning} INTO v;
+          RETURN v;
+        END $$""", "CREATE FUNCTION")
+
+    function("first", empty, "WHEN NOT MATCHED BY SOURCE THEN DELETE")
+    function("child", empty, "WHEN NOT MATCHED BY SOURCE AND t.id>=20 THEN DELETE")
+    q("""CREATE FUNCTION by_source_both() RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE action_name text; previous int; updated int; source_id int;
+        BEGIN
+          MERGE INTO by_source_parent t USING (VALUES (1),(2),(20),(21),(40)) s(id)
+          ON t.id=s.id WHEN MATCHED THEN DO NOTHING
+          WHEN NOT MATCHED BY SOURCE THEN UPDATE SET qty=t.qty+1
+          RETURNING merge_action(),old.qty,new.qty,s.id INTO action_name,previous,updated,source_id;
+          RETURN action_name || ':' || previous::text || ':' || updated::text ||
+                 ':' || coalesce(source_id::text,'null');
+        END $$""", "CREATE FUNCTION")
+    function("two_matches", "VALUES (1)", "WHEN MATCHED THEN UPDATE SET qty=t.qty+1 "
+             "WHEN NOT MATCHED BY SOURCE THEN DELETE")
+    function("joined_only", "VALUES (1),(2),(20),(21),(40)",
+             "WHEN MATCHED AND false THEN DELETE WHEN NOT MATCHED BY SOURCE AND t.id=1 THEN DELETE")
+    function("wait", empty, "WHEN NOT MATCHED BY SOURCE AND t.id=20 AND t.qty<100 THEN UPDATE SET qty=t.qty+4 "
+             "WHEN NOT MATCHED BY SOURCE AND t.id=20 THEN UPDATE SET qty=t.qty+1", "t.qty")
+
+    def stats():
+        rows, state, message, fields, _ = runner.decode_wire_result(
+            wire.client.simple_query(wire.sock, "SELECT * FROM pg_stat_tables"))
+        assert state is None, (state, message)
+        by_name = {row[fields.index("relname")]: row for row in rows}
+        return tuple(int(by_name[table][fields.index(column)])
+                     for table in ("by_source_parent", "by_source_child", "by_source_last")
+                     for column in ("seq_tup_read", "idx_tup_fetch"))
+
+    def counted(before, expected):
+        actual = tuple(end - start for start, end in zip(before, stats()))
+        assert actual == expected, (actual, expected)
+
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT by_source_demand", "SAVEPOINT", b"T")
+    errors = (("first", (2, 0, 0, 0, 0, 0)), ("child", (3, 0, 3, 0, 0, 0)),
+              ("two_matches", (0, 1, 0, 1, 0, 0)))
+    for name, scans in errors:
+        before = stats() if not reference else None
+        wire.query(f"SELECT by_source_{name}()", tag=None, state="P0003", ready=b"E")
+        q("ROLLBACK TO SAVEPOINT by_source_demand", "ROLLBACK", b"T")
+        if not reference:
+            counted(before, scans)
+        wire.query(query, rows=committed, tag="SELECT 7", ready=b"T")
+    wire.query("SELECT by_source_joined_only()", rows=[(None,)], ready=b"T")
+    wire.query("SELECT by_source_both()", rows=[("UPDATE:30:31:null",)], ready=b"T")
+    wire.query("SELECT qty FROM ONLY by_source_parent WHERE id=3", rows=[("31",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+
+    pid_rows = wire.client.simple_query(wire.sock, "SELECT pg_backend_pid()") if reference else None
+    pid = int(wire.client.data_row_values(pid_rows)[0][0]) if pid_rows else None
+    q("SET lock_timeout='8s'", "SET")
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("UPDATE ONLY by_source_child SET qty=80 WHERE id=20", "UPDATE 1", b"T")
+    statement = "SELECT by_source_wait()"
+    described = []
+    if wire.extended:
+        wire.sock.sendall(wire.parse(statement) + wire.bind() + wire.describe_portal() + wire.packet(b"H"))
+        described = [wire.client.read_message(wire.sock) for _ in range(3)]
+        assert [kind for kind, _ in described] == [b"1", b"2", b"T"], described
+        packet = wire.execute() + wire.packet(b"S")
+    else:
+        packet = wire.packet(b"Q", statement.encode() + b"\0")
+    wire.sock.sendall(packet)
+    wait_for_merge_row_lock(runner, wire.client, peer.sock, wire.sock, "by_source_child", pid)
+    peer.command("COMMIT", "COMMIT")
+    wire.check(statement, described + wire.client.read_until_ready(wire.sock), rows=[("84",)])
+    q("RESET lock_timeout", "RESET")
+    peer.command("UPDATE ONLY by_source_child SET qty=200 WHERE id=20", "UPDATE 1")
+    wire.query(query, rows=committed, tag="SELECT 7")
+    return query, committed
+
+
 def verify_merge_source_demand(wire, reference):
     q = wire.command
     q("CREATE TABLE merge_source_demand(id int PRIMARY KEY, qty bigint)", "CREATE TABLE")
@@ -1492,6 +1589,7 @@ def main():
             merge_secondary_query, merge_secondary_rows = verify_merge_secondary_demand(wire, reference, peer)
             merge_heap_query, merge_heap_rows = verify_merge_heap_demand(wire, reference, peer)
             merge_inherited_query, merge_inherited_rows = verify_merge_inherited_demand(wire, reference, peer)
+            merge_by_source_query, merge_by_source_rows = verify_merge_by_source_demand(wire, reference, peer)
         nested_query, nested_rows = verify_nested_trigger_read_demand(wire)
         merge_source_query, merge_source_rows = verify_merge_source_demand(wire, reference)
         query, rows, merged, merged_rows = verify(wire)
@@ -1517,6 +1615,7 @@ def main():
         wire.query("SELECT demand_heap_one()", rows=[("21",)], ready=b"T")
         wire.query("SELECT demand_inherited_one()", rows=[("110:111:222",)], ready=b"T")
         wire.query("SELECT qty FROM ONLY inherited_demand_a WHERE id=10", rows=[("111",)], ready=b"T")
+        wire.query("SELECT by_source_both()", rows=[("UPDATE:30:31:null",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -1540,6 +1639,7 @@ def main():
         wire.query(merge_secondary_query, rows=merge_secondary_rows, tag="SELECT 5")
         wire.query(merge_heap_query, rows=merge_heap_rows, tag="SELECT 40")
         wire.query(merge_inherited_query, rows=merge_inherited_rows, tag="SELECT 8")
+        wire.query(merge_by_source_query, rows=merge_by_source_rows, tag="SELECT 7")
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")

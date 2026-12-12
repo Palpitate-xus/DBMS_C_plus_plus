@@ -4,6 +4,43 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="merge-by-source-demand-cost-20261212"></a>
+
+## 2026-12-12 · 合并提前结束未匹配记录扫描的耗时
+
+对照 `459cfb06` 和本次版本，两版均使用 GCC 13.3、C++17 和 `-O0`。目标表有 4,096 行，每行有 640 字节的文本。以下 SQL 测量来源为空、前两行符合删除条件的场景。
+
+```sql
+CREATE TABLE demand_sweep(id int PRIMARY KEY, qty int, padding text);
+INSERT INTO demand_sweep
+  SELECT i,0,repeat('x',640) FROM generate_series(1,4096) g(i);
+CREATE FUNCTION demand_sweep_first() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE v int;
+BEGIN
+  MERGE INTO demand_sweep t USING (SELECT 0 AS id WHERE false) s
+  ON t.id=s.id WHEN NOT MATCHED BY SOURCE THEN DELETE
+  RETURNING t.id INTO v;
+  RETURN v;
+END $$;
+SELECT demand_sweep_first();
+```
+
+末尾命中的对照将条件写成 `WHEN NOT MATCHED BY SOURCE AND t.id>=4095 THEN DELETE`。混合动作使用 `(VALUES (4095)) s(id)` 作来源，在匹配时执行 `UPDATE SET qty=t.qty+1`，在没有来源且 `t.id=1` 时删除。
+
+普通和扩展协议分别固定在逻辑 CPU 43 和 41。每组预热三次，两版交替各测 15 次，从发送请求计时到收到就绪消息。每次核对 `P0003`，每组确认目标仍有 4,096 行，且所有 `qty` 仍为零。新版读行量来自 `pg_stat_tables`，旧版的预读取路径没有单独登记这项计数。
+
+| 场景 | 新版读取量 | 普通协议旧版（毫秒） | 普通协议本次（毫秒） | 扩展协议旧版（毫秒） | 扩展协议本次（毫秒） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 空来源，前两行符合条件 | 顺序 2 行 | 427.978（324.168–528.908） | 123.155（115.770–278.275） | 453.545（376.626–592.209） | 135.334（112.928–319.016） |
+| 一个匹配更新和一个未匹配删除 | 索引 1 行，顺序 1 行 | 448.951（344.958–584.967） | 129.436（105.724–184.117） | 475.379（361.811–530.163） | 161.264（146.451–263.358） |
+| 空来源，最后两行符合条件 | 顺序 4,096 行 | 911.651（705.493–1,120.401） | 768.004（669.784–1,012.981） | 930.830（719.624–1,331.717） | 956.665（802.410–1,177.112） |
+
+表中为中位数和实测范围。末尾命中的场景仍需要读完目标表，旧版和新版的实测范围重叠。
+
+PostgreSQL 18.6 执行 `ANALYZE` 后在逻辑 CPU 42 使用普通协议。三种场景的中位数分别为 0.253、4.983 和 4.618 毫秒。其受测计划从顺序扫描取数据，分别交付 2、4,095 和 4,096 行目标。
+
+[正确性和恢复测试](test-report.md#merge-by-source-demand-20261212)
+
 <a id="merge-inherited-index-cost-20261212"></a>
 
 ## 2026-12-12 · 父表和子表各自查索引的耗时

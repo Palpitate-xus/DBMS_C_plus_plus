@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="merge-by-source-demand-20261212"></a>
+
+## 2026-12-12 · 合并可以提前停止读取未匹配记录
+
+空来源场景在父表得到两条结果时，只读取父表的前两行。条件指定第一个子表的记录时，父表和第一个子表各读取三行，最后一个子表的读取量为零。另让父表和子表均含编号 1，确认两个匹配更新可直接由各自的索引找到，合并报 `P0003` 后回滚到原数据。
+
+匹配后的 `DO NOTHING` 和条件未通过的匹配行不会被归到未匹配分支。单行更新检查 `merge_action()`、更新前后的值以及来源字段返回空值。并发用例等待另一个事务提交对子表记录的改动后，重新判断条件并执行另一条更新分支。强制重启后，未提交的更新被撤销。
+
+本库受测程序的 SHA-256 为 `b3b150715af123a204e9154b3a935681960be3cf995160101ad2c4ac9c4c3071`。普通和扩展协议使用 PostgreSQL 18.6 对照。另用固定随机序列在两种协议下各比较旧版和新版 40 组输入，核对混合动作的结果、错误码及回滚后的目标数据。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议和恢复测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#merge-by-source-demand-cost-20261212)
+
 <a id="merge-inherited-index-20261212"></a>
 
 ## 2026-12-12 · 合并可在继承树的不同表中使用索引

@@ -7109,7 +7109,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     std::vector<TargetScan> targetScans;
     const bool trailingTargetPredicate = integerJoin && integerJoin->trailingPredicate;
     const bool haveSources = streamSource ? firstStreamedSource : !sourceRows.empty();
-    const bool streamTargets = limitedReturning && haveSources && bySourceClauses.empty();
+    const bool streamTargets = limitedReturning && (haveSources || !bySourceClauses.empty());
     if (streamTargets) {
         const size_t kb = s.workMem.effective(g_config.workMemKb);
         const size_t bytes = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
@@ -7195,6 +7195,17 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         targetMatched.push_back(false);
         return index;
     };
+    const auto loadTarget = [&](size_t index) -> const auto& {
+        auto& target = targetRows[index];
+        if (!targetPayloads.empty()) {
+            auto& payload = targetPayloads[index];
+            if (payload.rid) {
+                target = mergeTargetValues(payload, relationSchema(targetRelation(index)), s.currentDB);
+                payload = {};
+            }
+        }
+        return target;
+    };
     const auto visitTargetSnapshot = [&](TargetScan& scan, size_t relation, bool knownSourceKey,
                                          const std::optional<int64_t>& sourceKey, const auto& match) {
         std::unordered_map<int64_t, size_t> previouslyRead;
@@ -7276,14 +7287,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             readMergeInteger(sourceAt(sourceIndex), integerJoin->source, key);
         if (knownKey && !key && !trailingTargetPredicate) return true;
         const auto match = [&](size_t targetIndex) {
-            auto& target = targetRows[targetIndex];
-            if (!targetPayloads.empty()) {
-                auto& payload = targetPayloads[targetIndex];
-                if (payload.rid) {
-                    target = mergeTargetValues(payload, relationSchema(targetRelation(targetIndex)), s.currentDB);
-                    payload = {};
-                }
-            }
+            const auto& target = loadTarget(targetIndex);
             const auto original = originalMatchRows.find(targetIndex);
             const auto& values = original == originalMatchRows.end() ? target : original->second;
             const RowContext context = structuredRelationContext(
@@ -7604,10 +7608,29 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         }
         if (evaluationFailed) return false;
         if (bySourceClauses.empty()) return true;
+        const auto visitUnmatched = [&](size_t index) {
+            if (targetMatched[index]) return true;
+            const auto* clause = chooseClause(bySourceClauses, loadTarget(index), noSourceRows, true);
+            return !evaluationFailed && visitTarget(PlannedTarget{index, clause, std::nullopt});
+        };
+        // Only after every source has been considered can a target be
+        // classified as unmatched. Keep the original heap order, including
+        // when some of the rows already have slots from index lookups.
+        if (streamTargets) {
+            for (size_t relation = 0; relation < targetScans.size(); ++relation) {
+                auto& scan = targetScans[relation];
+                if (!scan.heap->exhausted) {
+                    scan.probe = {};
+                    if (!visitTargetSnapshot(scan, relation, false, std::nullopt, visitUnmatched)) return false;
+                } else {
+                    for (const size_t index : scan.heapOrder)
+                        if (!visitUnmatched(index)) return false;
+                }
+            }
+            return true;
+        }
         for (size_t index = 0; index < targetRows.size(); ++index) {
-            if (targetMatched[index]) continue;
-            const auto* clause = chooseClause(bySourceClauses, targetRows[index], noSourceRows, true);
-            if (evaluationFailed || !visitTarget(PlannedTarget{index, clause, std::nullopt})) return false;
+            if (!visitUnmatched(index)) return false;
         }
         return true;
     };

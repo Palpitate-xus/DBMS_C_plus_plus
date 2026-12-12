@@ -1,16 +1,24 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 逐条读取没有匹配来源的合并目标
+
+普通持久目标及普通继承目标的 `WHEN NOT MATCHED BY SOURCE` 已接入函数的按需读取。通过来源为空、匹配但跳过更新、索引转为扫描、并发改值、保存点和重启恢复对照。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-by-source-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-by-source-demand-cost-20261212)
+
+分区目标另行复测。PostgreSQL 18.6 可通过 `CREATE TABLE ... PARTITION OF` 创建分区，并通过父表的合并移动、删除和新增记录。本库的相同建表语句返回 `0A000`，因为独立子表还不能共享父表持有的分区数据。普通继承表的读取优化只适用于其父子表各有存储的布局。[PostgreSQL 分区表](https://www.postgresql.org/docs/18/ddl-partitioning.html)
+
+返回动作名的独立表达式 `RETURNING merge_action()` 已通过对照。将其嵌入 `RETURNING concat(merge_action(), ':', new.qty)` 时，PostgreSQL 18.6 返回连接后的文本，本库前后两版均返回 `0A000`。[PostgreSQL 合并](https://www.postgresql.org/docs/18/sql-merge.html)
+
 ## 2026-12-12 · 函数中的合并可按索引查找继承表的目标
 
-普通继承目标的每张表可独立使用整数主键或完整的普通整数索引，也可改用快照扫描。已验证父表与子表的同值记录、没有索引的子表、部分索引、扫描前已处理的记录、`ONLY` 和并发改键。范围连接、分区目标与按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-inherited-index-20261212) · [耗时](performance-report-2026-10-30.md#merge-inherited-index-cost-20261212)
+普通继承目标的每张表可独立使用整数主键或完整的普通整数索引，也可改用快照扫描。已验证父表与子表的同值记录、没有索引的子表、部分索引、扫描前已处理的记录、`ONLY` 和并发改键。范围连接和分区目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-inherited-index-20261212) · [耗时](performance-report-2026-10-30.md#merge-inherited-index-cost-20261212)
 
 ## 2026-12-12 · 函数中的合并可提早停止读取继承表
 
-无 `WHEN NOT MATCHED BY SOURCE` 分支时，函数可在普通父表和子表上按需读取合并目标。通过多重继承、父子表同值记录、子表生成列、并发加锁及恢复对照。分区目标和按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-inherited-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-inherited-demand-cost-20261212)
+函数可在普通父表和子表上按需读取合并目标。通过多重继承、父子表同值记录、子表生成列、并发加锁及恢复对照。分区目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-inherited-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-inherited-demand-cost-20261212)
 
 ## 2026-12-12 · 函数中的合并可提早停止目标表扫描
 
-普通持久目标表可在无 `WHEN NOT MATCHED BY SOURCE` 分支时按需扫描，包括索引查找退回扫描和一般连接条件。读完目标后，后续来源复用同一个快照。通过跳过行、重复目标、并发改键和恢复对照。密集索引范围逐条读取、分区目标的按需扫描以及按来源缺失处理目标仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-heap-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-heap-demand-cost-20261212)
+普通持久目标表可按需扫描，包括索引查找退回扫描和一般连接条件。读完目标后，后续来源复用同一个快照。通过跳过行、重复目标、并发改键和恢复对照。密集索引范围逐条读取和分区目标的按需扫描仍有差距。`DML-04`、`DML-05` 和 `FUNC-06` 保持部分实现。[测试](test-report.md#merge-heap-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-heap-demand-cost-20261212)
 
 ## 2026-12-12 · 函数中的合并可按普通整数列索引查找一组目标
 

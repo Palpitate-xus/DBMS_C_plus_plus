@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Stop reading unmatched-by-source MERGE targets on result demand",
+      "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/commands/DmlExecutor.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/merge_protocol_e2e_test.py"],
+      "verification": [
+        "A bounded receiver can consume unmatched-by-source candidates one at a time after the source pass. The scan preserves heap order and reuses indexed rows within each physical relation.",
+        "Simple and extended checks cover empty sources, matched rows excluded from the unmatched pass, inherited targets, mixed index and scan access, null source columns, concurrent row-lock rechecks, savepoints and restart recovery.",
+        "For 4096 targets and an empty source, two early results read two rows. O0 request medians move from 427.978 to 123.155 ms in simple protocol and from 453.545 to 135.334 ms in extended protocol. Qualifying rows at the end still require a full scan.",
+        "Replaying PostgreSQL 18.6 partition DDL locally still reports 0A000 for CREATE TABLE PARTITION OF because child relations lack storage mapping. The bounded scan applies to ordinary persistent heaps and ordinary inheritance."
+      ]
+    },
+    {
       "issue": "2026-12-12 Probe integer keys independently for ordinary inherited MERGE targets",
       "gap_ids": ["DML-04", "DML-05", "FUNC-06"],
       "status": "partial",
@@ -11,7 +24,7 @@
         "Each physical target can probe its own integer primary key or complete integer secondary index. Switching to the heap keeps cached candidates keyed by RID within their own relation.",
         "Wire scenarios cover parent and child rows with the same logical key, a diamond-shaped hierarchy, a partially indexed child, ONLY, repeated targets after switching access paths, a concurrent key change and uncommitted child update recovery.",
         "In the 8256-row fixture, the fully indexed path reads two rows instead of 8255. O0 simple request medians move from 387.281 to 152.152 ms and extended medians from 420.186 to 187.149 ms. With no index on the middle child, the new path reads its 64 rows and fetches two indexed rows.",
-        "Range conditions, partitioned targets and unmatched-by-source processing still require further work."
+        "Index range scans and partitioned targets still require further work."
       ]
     },
     {
@@ -24,7 +37,7 @@
         "The receiver reads the parent heap and the distinct descendant heaps in order, retaining physical table and row identity. All scans use the statement snapshot.",
         "Simple and extended wire checks cover multiple inheritance, matching identical values in different tables, generated column values, row-lock rechecks, and recovery of an interrupted update.",
         "When the first child supplies two results, the new path reads four of 4100 rows. O0 request medians fell from 568.816 to 108.144 ms in simple protocol and from 616.623 to 122.038 ms in extended protocol. Late matches still read all targets.",
-        "Partitioned targets and unmatched-by-source processing remain open."
+        "Partitioned targets remain open."
       ]
     },
     {
@@ -37,7 +50,7 @@
         "A bounded receiver can consume plain target heaps one row at a time. The fallback reuses rows already fetched from an index, preserves the heap's order, and retains the completed snapshot for later sources.",
         "Wire checks cover a filtered prefix, switching from indexed candidates to the heap, repeated target errors, no self-visibility, a key moved on a later page during a row-lock wait, savepoints, and crash recovery.",
         "For a 4096-row target and a dense key, the sequential scan delivers three rows rather than 4096. Simple-protocol O0 medians fell from 265.402 to 149.927 ms and extended medians from 308.870 to 167.783 ms. A general predicate with late matches still reads the entire target.",
-        "Dense secondary-index scans that can stay on the index, partitioned targets, and the unmatched-by-source target sweep remain open."
+        "Dense secondary-index scans that can stay on the index and partitioned targets remain open."
       ]
     },
     {

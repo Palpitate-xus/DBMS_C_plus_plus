@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 合并如何处理找不到来源的记录
+
+PostgreSQL 18.6 通过外连接识别未匹配的目标，实际耗时取决于连接计划和候选的顺序。DuckDB 2.0.1 的 `WHEN NOT MATCHED BY SOURCE THEN DELETE` 对照与 SQLite 3.51.1 的 `DELETE ... WHERE NOT EXISTS` 对照都删除了编号 1 和 3，保留编号 2。[PostgreSQL 合并](https://www.postgresql.org/docs/18/sql-merge.html) · [DuckDB 合并](https://duckdb.org/docs/1.5/sql/statements/merge_into) · [SQLite 删除](https://www.sqlite.org/lang_delete.html)
+
+本库在处理完来源后依次检查没有匹配的目标，已通过索引找到的行继续沿用原来读到的版本。函数只接收一条结果时，受测的 PostgreSQL 和本库都能在空来源场景读取两行后停止。匹配与不匹配动作混用时，这次对照的实际读取顺序不同。[测试](test-report.md#merge-by-source-demand-20261212) · [耗时](performance-report-2026-10-30.md#merge-by-source-demand-cost-20261212)
+
 ## 2026-12-12 · 合并逐表选择查找方式
 
 PostgreSQL 18.6 在这次继承表合并的等值对照中，对较大的父表和最后一个子表使用索引，顺序扫描只有 64 行的子表。DuckDB 2.0.1 和 SQLite 3.51.1 的 `UNION ALL` 等值查询也可以让一个分支查索引，另一个分支逐行扫描。这两组对照使用独立的表。[PostgreSQL 计划示例](https://www.postgresql.org/docs/18/using-explain.html) · [DuckDB 索引](https://duckdb.org/docs/1.5/guides/performance/indexing#art-index-scans) · [SQLite 查询计划](https://www.sqlite.org/eqp.html#compound_queries)
