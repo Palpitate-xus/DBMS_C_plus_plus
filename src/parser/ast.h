@@ -848,6 +848,12 @@ struct FromItem {
     // Canonical SQL source-column aliases are metadata, not expressions.
     // Preserve the list rather than leaving its '(' as ignored tail tokens.
     std::vector<std::string> columnAliases;
+    struct TableSample {
+        std::string method;
+        std::vector<ExprPtr> arguments;
+        ExprPtr repeatable;
+    };
+    std::optional<TableSample> tableSample;
     StmtPtr subquery;          // Derived query or the typed producer of a function source.
     std::string subquerySql;   // SQL of a parsed derived query, for standalone binding.
     bool withOrdinality = false;

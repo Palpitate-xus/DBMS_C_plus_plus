@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 表抽样
+
+PostgreSQL 18.6 根据物理页号决定 `SYSTEM` 是否读取一页，`BERNOULLI` 再根据页号和页内记录位置逐条抽样。确定样本后才应用查询的筛选条件。[SELECT 文档](https://www.postgresql.org/docs/18/sql-select.html) · [SYSTEM 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/tablesample/system.c) · [BERNOULLI 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/tablesample/bernoulli.c)
+
+DuckDB 的 `SYSTEM` 以一批行构成的向量为单位，`BERNOULLI` 逐行抽取。SQLite 3.51.1 的 `SELECT` 语法没有 `TABLESAMPLE`。对照执行 `WHERE random() % 10 = 0` 时，SQLite 的执行计划仍为表扫描。[DuckDB 抽样文档](https://duckdb.org/docs/lts/sql/samples) · [SQLite SELECT 文档](https://www.sqlite.org/lang_select.html)
+
+本库按自身的数据页和行位置取样，固定种子可以在同一存储布局上重现结果。两个数据库的页布局、记录位置和随机映射均可不同。同一个种子在本库与 PostgreSQL 上可能抽到不同的行。扩展抽样方法、虚拟系统目录和行锁的组合仍有兼容差距。[测试](test-report.md#table-sample-20261212) · [耗时和读取页数](performance-report-2026-10-30.md#table-sample-cost-20261212)
+
 ## 2026-12-12 · 宽表如何读取选定列
 
 PostgreSQL 18.6 的元组槽记录已提取的列和下一个偏移，条件允许时还缓存固定列的偏移。SQLite 的 `Column` 指令带列号，游标保留当前记录的列头解析结果。DuckDB 的执行器用列向量传递值与空值位图。[PostgreSQL 元组槽源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execTuples.c) · [SQLite 游标源码](https://github.com/sqlite/sqlite/blob/version-3.51.1/src/vdbeInt.h) · [DuckDB 执行格式](https://duckdb.org/docs/current/internals/vector)

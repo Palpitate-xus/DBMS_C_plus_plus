@@ -1846,7 +1846,8 @@ public:
     std::unique_ptr<HeapScanCursor> beginHeapScan(
         const std::string& dbname, const std::string& tablename,
         const TableSchema& schema,
-        const std::vector<std::pair<uint32_t, uint32_t>>* inclusivePageRanges) const;
+        const std::vector<std::pair<uint32_t, uint32_t>>* inclusivePageRanges,
+        const HeapSample* sample = nullptr) const;
     // Relation-aware scan that applies the current session's RLS SELECT/command
     // policies before invoking the callback. Returns false when a policy cannot
     // be parsed or evaluated; callers must treat that as a statement error or
@@ -2199,7 +2200,8 @@ private:
         const std::string& dbname, const std::string& tablename,
         const TableSchema& schema,
         const std::vector<std::pair<uint32_t, uint32_t>>* inclusivePageRanges,
-        bool scanPartitions, const std::vector<std::string>* partitions = nullptr) const;
+        bool scanPartitions, const std::vector<std::string>* partitions = nullptr,
+        const HeapSample* sample = nullptr) const;
     // A scan with an existing relation lock can reuse the schema obtained
     // under that lock for visibility, policy and leaf path resolution.
     using PartitionScanStart = std::function<void(
@@ -2209,12 +2211,13 @@ private:
         const std::function<void(uint32_t, uint16_t, const char*, size_t)>& callback,
         const ReadView* readView, const std::vector<std::string>& targetPartitions,
         bool registerSiread, bool indexMaintenanceView, ScopedMaintenanceProgress* progress,
-        const TableSchema* lockedSchema, const PartitionScanStart* startPartition = nullptr) const;
+        const TableSchema* lockedSchema, const PartitionScanStart* startPartition = nullptr,
+        const HeapSample* sample = nullptr) const;
     bool forEachVisibleRowUsingSchema(
         const std::string& dbname, const std::string& tablename, const std::string& command,
         const std::function<void(uint32_t, uint16_t, const char*, size_t)>& callback,
         const ReadView* readView, const std::vector<std::string>& targetPartitions,
-        const TableSchema* lockedSchema) const;
+        const TableSchema* lockedSchema, const HeapSample* sample = nullptr) const;
     std::optional<std::string> expandToastRow(
         const std::string& dbname, const std::string& tablename,
         const std::string& rowBuffer, const TableSchema& schema, bool* ok,

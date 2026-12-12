@@ -11022,14 +11022,17 @@ struct HeapPageGuard {
 template<class VisitPage>
 bool scanPinnedHeapPages(LockManager& locks, PageAllocator& allocator,
                          const std::string& database, const std::string& relation,
-                         uint32_t format, uint32_t end, const VisitPage& visit) {
+                         uint32_t format, uint32_t end, const VisitPage& visit,
+                         const HeapSample* sample = nullptr, uint64_t relationId = 0) {
     for (uint32_t pageId = 1; pageId < end; ++pageId) {
         checkForQueryInterrupt();
+        if (sample && !sample->acceptsPage(relationId, 0, pageId)) continue;
         HeapPageGuard pin{locks, allocator, database, relation, pageId};
         if (!pin.acquireShared()) return false;
         char* buffer = allocator.fetchPage(pageId);
         if (!buffer) return false;
         pin.pinned = true;
+        if (sample && sample->pagesRead) ++*sample->pagesRead;
         PageWrapper page(buffer, allocator.pageSize(), format);
         visit(pageId, page);
     }
@@ -11110,7 +11113,8 @@ bool StorageEngine::forEachRowUsingSchema(
     const std::function<void(uint32_t, uint16_t, const char*, size_t)>& callback,
     const ReadView* readView, const std::vector<std::string>& targetPartitions,
     bool registerSiread, bool indexMaintenanceView, ScopedMaintenanceProgress* progress,
-    const TableSchema* lockedSchema, const PartitionScanStart* startPartition) const {
+    const TableSchema* lockedSchema, const PartitionScanStart* startPartition,
+    const HeapSample* sample) const {
     ReadView autocommitView, commandInternalView;
     const auto* rv = prepareRowScanView(dbname, tablename, readView,
         indexMaintenanceView, autocommitView, commandInternalView);
@@ -11126,6 +11130,7 @@ bool StorageEngine::forEachRowUsingSchema(
     // serializable concurrency), but it closes the correctness hole where a
     // concurrent INSERT could otherwise evade row-level SSI tracking.
     if (registerSiread) noteScanSiread(dbname, tablename);
+    if (sample && sample->cutoff == 0) return true;
 
     // Helper: visibility check, SSI tracking, header stripping, then callback
     const CommitLog* indexCommitLog =
@@ -11188,10 +11193,11 @@ bool StorageEngine::forEachRowUsingSchema(
 
     auto emitRow = [
         &callback, rv, this, dbname, tablename, registerSiread,
-        indexMaintenanceView, &belongsInPhysicalIndex,
+        indexMaintenanceView, &belongsInPhysicalIndex, sample, relationId = tbl.physicalRelationId,
         fmtVer = tbl.formatVersion, natts = tbl.len()
-    ](uint32_t pid, uint16_t sid, const char* data, size_t len) {
+    ](uint32_t pid, uint16_t sid, const char* data, size_t len, uint32_t fork = 0) {
         checkForQueryInterrupt();
+        if (sample && !sample->acceptsRow(relationId, fork, pid, sid)) return;
         const auto offset = scanPayloadOffset(data, len, fmtVer, natts);
         if (!offset) return;
         if (indexMaintenanceView) {
@@ -11270,23 +11276,26 @@ bool StorageEngine::forEachRowUsingSchema(
                 pageSizeForFormatVersion(tbl.formatVersion),
                 tbl.formatVersion, dbname + "/" + heapName);
             if (!ppa) return false;
-            if (startPartition)
-                (*startPartition)(partitionForkNumber(leaf.partition, leaf.subPartition), heapName, ppa);
+            const uint32_t fork = (startPartition || sample)
+                ? partitionForkNumber(leaf.partition, leaf.subPartition) : 0;
+            if (startPartition) (*startPartition)(fork, heapName, ppa);
             const uint32_t pageCount = ppa->numPages();
             reportSampleRange(pageCount);
             for (uint32_t pageId = 1; pageId < pageCount; ++pageId) {
                 checkForQueryInterrupt();
+                if (sample && !sample->acceptsPage(tbl.physicalRelationId, fork, pageId)) continue;
                 HeapPageGuard pin{lockManager_, *ppa, dbname, tablename, pageId};
                 if (!pin.acquireShared()) return false;
                 char* buffer = ppa->fetchPage(pageId);
                 if (!buffer) return false;
                 pin.pinned = true;
+                if (sample && sample->pagesRead) ++*sample->pagesRead;
                 PageWrapper page(
                     buffer, ppa->pageSize(), tbl.formatVersion);
                 page.forEachLive(
-                    [&emitRow, pageId](uint16_t slotId, const char* data,
+                    [&emitRow, pageId, fork](uint16_t slotId, const char* data,
                                        size_t length) {
-                        emitRow(pageId, slotId, data, length);
+                        emitRow(pageId, slotId, data, length, fork);
                     });
                 reportSamplePage();
             }
@@ -11319,7 +11328,7 @@ bool StorageEngine::forEachRowUsingSchema(
                 emitRow(pid, sid, data, len);
             });
             reportSamplePage();
-        });
+        }, sample, tbl.physicalRelationId);
 }
 
 namespace {
@@ -11353,18 +11362,19 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScan(
 std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScan(
     const std::string& dbname, const std::string& tablename,
     const TableSchema& schema,
-    const std::vector<std::pair<uint32_t, uint32_t>>* inclusivePageRanges) const {
+    const std::vector<std::pair<uint32_t, uint32_t>>* inclusivePageRanges,
+    const HeapSample* sample) const {
     if (schema.partitionType != TableSchema::PartitionType::None ||
         rlsAppliesTo(dbname, tablename))
         throw DbError("0A000", "relation requires its policy or partition scan path");
-    return beginHeapScanUsingSchema(dbname, tablename, schema, inclusivePageRanges, false);
+    return beginHeapScanUsingSchema(dbname, tablename, schema, inclusivePageRanges, false, nullptr, sample);
 }
 
 std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
     const std::string& dbname, const std::string& tablename,
     const TableSchema& schema,
     const std::vector<std::pair<uint32_t, uint32_t>>* inclusivePageRanges,
-    bool scanPartitions, const std::vector<std::string>* partitions) const {
+    bool scanPartitions, const std::vector<std::string>* partitions, const HeapSample* sample) const {
     const bool partitioned = schema.partitionType != TableSchema::PartitionType::None;
     if (partitioned && (!scanPartitions || inclusivePageRanges))
         throw DbError("0A000", "relation requires its policy or partition scan path");
@@ -11372,11 +11382,14 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
     const auto* view = prepareRowScanView(dbname, tablename, nullptr, false,
                                          autocommitView, commandInternalView);
     noteScanSiread(dbname, tablename);
+    if (sample && sample->cutoff == 0)
+        return std::make_unique<PageHeapScanCursor>([](auto&) { return false; });
     struct State {
         std::shared_ptr<PageAllocator> allocator;
         TableSchema schema;
         ReadView view;
         uint32_t page = 1, end = 0;
+        uint32_t fork = 0;
         std::vector<PartitionLeaf> leaves;
         size_t nextLeaf = 0;
         std::optional<std::filesystem::path> directory;
@@ -11417,7 +11430,8 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
     state->schema = schema;
     state->view = *view;
     return std::make_unique<PageHeapScanCursor>(
-        [this, state, dbname, tablename, partitioned](std::vector<HeapScanRow>& rows) {
+        [this, state, dbname, tablename, partitioned,
+         sample = sample ? std::optional<HeapSample>(*sample) : std::nullopt](std::vector<HeapScanRow>& rows) {
             checkForQueryInterrupt();
             if (state->limited) {
                 while (state->range < state->ranges.size() &&
@@ -11440,8 +11454,11 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
                     throw DbError("58030", "could not open partition heap \"" + heapName + "\"");
                 state->page = 1;
                 state->end = state->allocator->numPages();
+                if (sample) state->fork = partitionForkNumber(leaf.partition, leaf.subPartition);
             }
             if (state->page >= state->end) return false;
+            const auto pageId = state->page++;
+            if (sample && !sample->acceptsPage(table.physicalRelationId, state->fork, pageId)) return true;
             // Nested commands may create combo IDs after this scan began.
             // Their decoding table can grow without advancing our snapshot's
             // command ID, xmin/xmax horizon or active transaction set.
@@ -11450,17 +11467,18 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
                 current.currentTxnId == state->view.creatorTxnId)
                 state->view.comboCommandIds.insert(current.readView.comboCommandIds.begin(),
                                                    current.readView.comboCommandIds.end());
-            const auto pageId = state->page++;
             HeapPageGuard guard{lockManager_, *state->allocator, dbname, tablename, pageId};
             if (!guard.acquireShared()) throw DbError("55P03", "could not obtain heap page lock");
             char* buffer = state->allocator->fetchPage(pageId);
             if (!buffer) throw DbError("58030", "could not read heap page");
             guard.pinned = true;
+            if (sample && sample->pagesRead) ++*sample->pagesRead;
             PageWrapper page(buffer, state->allocator->pageSize(), table.formatVersion);
             std::optional<CommitLog::HeapPageReader> statuses;
             if (state->view.commitLog) statuses.emplace(*state->view.commitLog);
             page.forEachLive([&](uint16_t slotId, const char* bytes, size_t length) {
                 checkForQueryInterrupt();
+                if (sample && !sample->acceptsRow(table.physicalRelationId, state->fork, pageId, slotId)) return;
                 const auto payload = scanPayloadOffset(bytes, length, table.formatVersion, table.len());
                 if (!payload || !visibleHeapTuple(state->view, statuses ? &*statuses : nullptr,
                                                   bytes, length, table.formatVersion)) return;
@@ -11498,7 +11516,7 @@ bool StorageEngine::forEachVisibleRowUsingSchema(
     const std::string& dbname, const std::string& tablename, const std::string& command,
     const std::function<void(uint32_t, uint16_t, const char*, size_t)>& callback,
     const ReadView* readView, const std::vector<std::string>& targetPartitions,
-    const TableSchema* lockedSchema) const {
+    const TableSchema* lockedSchema, const HeapSample* sample) const {
     const TableSchema localSchema = lockedSchema ? TableSchema{} : getTableSchema(dbname, tablename);
     const TableSchema& tbl = lockedSchema ? *lockedSchema : localSchema;
     const std::string user = StorageEngine::getRLSUser();
@@ -11508,7 +11526,7 @@ bool StorageEngine::forEachVisibleRowUsingSchema(
     // bypass an enabled RLS table.
     if (!shouldEnforceRLS(tbl, user)) {
         return forEachRowUsingSchema(dbname, tablename, callback, readView, targetPartitions,
-                                     true, false, nullptr, lockedSchema);
+                                     true, false, nullptr, lockedSchema, nullptr, sample);
     }
 
     const auto policies = getApplicablePolicies(dbname, tablename, command, user);
@@ -11555,7 +11573,7 @@ bool StorageEngine::forEachVisibleRowUsingSchema(
                 visible.push_back({pageId, slotId, std::move(row)});
             }
         }
-    }, readView, targetPartitions, true, false, nullptr, lockedSchema)) return false;
+    }, readView, targetPartitions, true, false, nullptr, lockedSchema, nullptr, sample)) return false;
 
     if (evaluationError) return false;
     for (const auto& row : visible) {

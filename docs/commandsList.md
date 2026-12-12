@@ -689,6 +689,8 @@ FROM table_name [AS alias]
 | `FOR UPDATE` | `FLAG` | 对返回行加排他锁 |
 | `FOR SHARE` | `FLAG` | 对返回行加共享锁 |
 
+可以在表名和别名之后加 `TABLESAMPLE SYSTEM (比例)` 或 `TABLESAMPLE BERNOULLI (比例)`。可选的 `REPEATABLE (种子)` 放在比例后面。[抽样用法](MANUAL.md#table-sample)
+
 **示例**
 ```sql
 -- 基础查询

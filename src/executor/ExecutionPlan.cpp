@@ -85,6 +85,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -8983,10 +8984,11 @@ class InheritedTableScanOp final : public Operator {
 public:
     InheritedTableScanOp(StorageEngine& engine, std::string database, TableSchema parent,
                          const PreparedQuery::SourceRange& range, std::vector<std::string> names,
-                         std::vector<uint64_t> generations, size_t sourceOrdinal, bool allColumns)
+                         std::vector<uint64_t> generations, size_t sourceOrdinal, bool allColumns,
+                         std::function<HeapSample()> sample)
         : engine_(engine), database_(std::move(database)), parent_(std::move(parent)),
           declaration_(range.columns), generated_(range.generatedRelation), names_(std::move(names)),
-          generations_(std::move(generations)), sourceOrdinal_(sourceOrdinal) {
+          generations_(std::move(generations)), sampleFactory_(std::move(sample)), sourceOrdinal_(sourceOrdinal) {
         if (allColumns)
             for (size_t i = 0; i < parent_.len(); ++i) selectField(i);
     }
@@ -9046,6 +9048,11 @@ public:
         const auto descendants = inheritedTableDescendants(engine_, database_, parent_.tablename);
         if (!std::equal(names_.begin() + 1, names_.end(), descendants.begin(), descendants.end()))
             throw DbError("40001", "inheritance links changed before scan");
+        if (sampleFactory_) {
+            sample_ = sampleFactory_();
+            samplePagesRead_ = 0;
+            sample_->pagesRead = &samplePagesRead_;
+        }
         sources_.reserve(names_.size());
         for (size_t relation = 0; relation < names_.size(); ++relation) {
             const auto& name = names_[relation];
@@ -9221,7 +9228,9 @@ public:
             if (!relations.empty()) relations += ", ";
             relations += SQLParser::quoteIdentifier(name);
         }
-        return {{"relations", std::move(relations)}};
+        std::map<std::string, std::string> attributes{{"relations", std::move(relations)}};
+        if (sampleFactory_) attributes["samplePagesRead"] = std::to_string(samplePagesRead_);
+        return attributes;
     }
 
 private:
@@ -9230,7 +9239,8 @@ private:
         while (source_ < sources_.size()) {
             const auto& part = sources_[source_];
             // The outer SQL command owns the same ReadView for every heap.
-            if (!cursor_) cursor_ = engine_.beginHeapScan(database_, part.schema.tablename, part.schema);
+            if (!cursor_) cursor_ = engine_.beginHeapScan(database_, part.schema.tablename, part.schema,
+                                                          nullptr, sample_ ? &*sample_ : nullptr);
             HeapScanRow row;
             if (!cursor_->next(row)) {
                 cursor_.reset();
@@ -9316,6 +9326,9 @@ private:
     std::vector<std::string> locked_;
     std::vector<Source> sources_;
     std::unique_ptr<HeapScanCursor> cursor_;
+    std::function<HeapSample()> sampleFactory_;
+    std::optional<HeapSample> sample_;
+    size_t samplePagesRead_ = 0;
     RowContext outer_;
     RowContext row_;
     bool hasRow_ = false;
@@ -9338,7 +9351,7 @@ bool supportsInheritedTableSource(StorageEngine& engine, const std::string& data
 
 static std::unique_ptr<InheritedTableScanOp> makeInheritedScan(StorageEngine& engine, const std::string& database,
     const TableSchema& parent, const PreparedQuery::SourceRange& range,
-    const std::vector<std::string>& descendants, bool allColumns) {
+    const std::vector<std::string>& descendants, bool allColumns, std::function<HeapSample()> sample = {}) {
     if (range.mergedUsing || range.columns.size() != parent.len())
         throw DbError("XX000", "inheritance scan lost its parent column declaration");
     std::vector<std::string> relations{parent.tablename};
@@ -9348,13 +9361,13 @@ static std::unique_ptr<InheritedTableScanOp> makeInheritedScan(StorageEngine& en
     for (const auto& name : descendants)
         generations.push_back(engine.getTableSchema(database, name).physicalRelationId);
     return std::make_unique<InheritedTableScanOp>(engine, database, parent,
-        range, std::move(relations), std::move(generations), range.ordinal, allColumns);
+        range, std::move(relations), std::move(generations), range.ordinal, allColumns, std::move(sample));
 }
 
 OpPtr makeInheritedTableSource(StorageEngine& engine, const std::string& database,
     const TableSchema& parent, const PreparedQuery::SourceRange& range,
-    const std::vector<std::string>& descendants, bool allColumns) {
-    return makeInheritedScan(engine, database, parent, range, descendants, allColumns);
+    const std::vector<std::string>& descendants, bool allColumns, std::function<HeapSample()> sample) {
+    return makeInheritedScan(engine, database, parent, range, descendants, allColumns, std::move(sample));
 }
 
 static OpPtr makeGroupedAggregate(OpPtr source, const TableSchema& table, const PlanContext& context,
@@ -9373,7 +9386,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     auto* select = dynamic_cast<SelectStmt*>(prepared.ast.get());
     if (!select || !supportsPreparedSelectPlan(*select))
         throw DbError("0A000", "query requires an additional prepared plan lowering");
-    if (select->fromClause && select->fromClause->type!=FromItem::Type::Table)
+    if (select->fromClause && (select->fromClause->type!=FromItem::Type::Table || select->fromClause->tableSample))
         return buildPreparedQueryPlan(engine,dbname,std::make_shared<PreparedQuery>(std::move(prepared)),select);
     const auto schema = select->fromClause ? engine->getTableSchema(dbname, tablename) : TableSchema{};
     OpPtr source = select->fromClause ? OpPtr(std::make_unique<TableScanOp>(engine, dbname, tablename))
@@ -9772,7 +9785,8 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     prepareWindowResultSharing(*state,!state->keys.empty() && !orderedWindow);
     if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
         state->projectedPhysicalColumns = projectedIndexReadColumns(*state);
-    source = makePreparedTableSource(engine, dbname, state->query, select,
+    const bool sampled = select->fromClause && select->fromClause->tableSample;
+    if (!sampled) source = makePreparedTableSource(engine, dbname, state->query, select,
         sourceSchema, std::move(source), state->projectedPhysicalColumns, {},
         std::shared_ptr<const RowContext>(state, &state->outerRow));
     if (const auto* scan = dynamic_cast<const PreparedParameterIndexScanOp*>(source.get());
@@ -9824,7 +9838,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         typeid(*source) == typeid(TableScanOp)) {
         static_cast<TableScanOp&>(*source).readVisibleRowsOnly_ = true;
     }
-    if (select->whereClause && select->locking.empty() && sourceSchema.physicalRelationId &&
+    if (!sampled && select->whereClause && select->locking.empty() && sourceSchema.physicalRelationId &&
         state->sourceOrdinal != PreparedSelectState::noTarget && typeid(*source) == typeid(TableScanOp)) {
         if (const auto domain = StorageEngine::integerPartitionDomain(sourceSchema)) {
             for (size_t i = 0; i < sourceSchema.len(); ++i) {
@@ -11313,7 +11327,24 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                 }
             }
             schema=engine->getTableSchema(database,table);
-            if (!temporary && !materializedSource && !found->viewQuery && !found->source->only &&
+            if (const auto& sample = found->source->tableSample) {
+                auto actual = std::make_shared<PreparedQueryExecution>(query, engine, database);
+                actual->setChildCursorFactory(childFactory, true);
+                auto inputs = prepareHeapSample(*found->source, schema,
+                    [executionProvider, actual] { return executionProvider ? executionProvider() : actual; },
+                    [outer]() -> const RowContext& { return outer; });
+                const auto descendants = found->source->only || materializedSource ? std::vector<std::string>{}
+                    : inheritedTableDescendants(*engine, database, table);
+                if (!descendants.empty()) {
+                    if (!supportsInheritedTableSource(*engine, database, schema, descendants))
+                        throw DbError("0A000", "TABLESAMPLE requires a supported inherited heap layout");
+                    source = makeInheritedTableSource(*engine, database, schema, *found, descendants, true, std::move(inputs));
+                } else {
+                    auto scan = std::make_unique<TableScanOp>(engine, database, table);
+                    scan->setTableSample(heapSampleMethod(*sample), std::move(inputs));
+                    source = std::move(scan);
+                }
+            } else if (!temporary && !materializedSource && !found->viewQuery && !found->source->only &&
                 select->ctes.empty() && found->relationSchema != "pg_catalog" &&
                 found->relationSchema != "information_schema" && engine->inTransaction() &&
                 engine->transactionDatabase() == database && session &&
@@ -11335,6 +11366,66 @@ TableScanOp::TableScanOp(StorageEngine* engine, const std::string& dbname,
     : engine_(engine), dbname_(dbname), tablename_(tablename) {}
 
 TableScanOp::~TableScanOp() { try { close(); } catch (...) {} }
+
+HeapSample::Method heapSampleMethod(const FromItem::TableSample& sample) {
+    return sample.method == "system" ? HeapSample::Method::System : HeapSample::Method::Bernoulli;
+}
+
+std::function<HeapSample()> prepareHeapSample(const FromItem& source, const TableSchema& schema,
+    QueryPlanner::PreparedExecutionProvider execution, std::function<const RowContext&()> outer) {
+    const auto& sample = source.tableSample.value();
+    if (source.only && schema.partitionType != TableSchema::PartitionType::None) {
+        const auto method = heapSampleMethod(sample);
+        return [method] { return HeapSample{method, 0, 0}; };
+    }
+    return [method = heapSampleMethod(sample), percent = sample.arguments.front().get(),
+            repeatable = sample.repeatable.get(), execution = std::move(execution), outer = std::move(outer),
+            randomSeed = std::optional<uint64_t>{}]() mutable {
+        const auto evaluator = execution();
+        evaluator->prepareExpression(percent);
+        const auto value = evaluator->evaluate(percent, outer());
+        if (value.isNull) throw DbError("2202H", "TABLESAMPLE parameter cannot be null");
+        const float rate = static_cast<float>(value.asDouble());
+        uint64_t seed = 0;
+        if (repeatable) {
+            evaluator->prepareExpression(repeatable);
+            const auto repeatValue = evaluator->evaluate(repeatable, outer());
+            if (repeatValue.isNull)
+                throw DbError("2202G", "TABLESAMPLE REPEATABLE parameter cannot be null");
+            double number = repeatValue.asDouble();
+            if (number == 0.0) number = 0.0;
+            if (std::isnan(number)) number = std::numeric_limits<double>::quiet_NaN();
+            static_assert(sizeof(seed) == sizeof(number));
+            std::memcpy(&seed, &number, sizeof(seed));
+        } else {
+            if (!randomSeed) {
+                static thread_local std::mt19937_64 random(std::random_device{}());
+                randomSeed = random();
+            }
+            seed = *randomSeed;
+        }
+        if (!(rate >= 0.0f && rate <= 100.0f))
+            throw DbError("2202H", "sample percentage must be between 0 and 100");
+        const auto cutoff = static_cast<uint64_t>(std::llround(double(rate) / 100 * HeapSample::full));
+        return HeapSample{method, cutoff, seed};
+    };
+}
+
+void TableScanOp::setTableSample(HeapSample::Method method, std::function<HeapSample()> sample) {
+    sampleMethod_ = method;
+    sample_ = std::move(sample);
+}
+
+std::string TableScanOp::preparedPlanNodeName() const {
+    return sample_ ? "Sample Scan" : "";
+}
+
+std::map<std::string, std::string> TableScanOp::preparedPlanAttributes() const {
+    if (!sampleMethod_) return {};
+    return {{"relation", tablename_},
+            {"samplingMethod", *sampleMethod_ == HeapSample::Method::System ? "system" : "bernoulli"},
+            {"samplePagesRead", std::to_string(samplePagesRead_)}};
+}
 
 bool TableScanOp::open() {
     OpenInstrument startup(this);
@@ -11360,8 +11451,14 @@ bool TableScanOp::open() {
     lastBufferedNullsValid_ = false;
     lastRid_ = 0;
     pos_ = 0; lastNulls_.clear(); cursor_.reset();
+    std::optional<HeapSample> sample;
+    if (sample_) {
+        samplePagesRead_ = 0;
+        sample = sample_();
+        sample->pagesRead = &samplePagesRead_;
+    }
     const bool partitioned = tbl_.partitionType != TableSchema::PartitionType::None;
-    const bool mayStream = !partitioned || scanPartitionsOnDemand_ || rangePruning_.has_value();
+    const bool mayStream = !partitioned || sample || scanPartitionsOnDemand_ || rangePruning_.has_value();
     const bool enforcePolicy = mayStream && engine_->rlsAppliesTo(tbl_);
     std::optional<std::vector<std::string>> partitions;
     if (rangePruning_ && !enforcePolicy && tbl_.physicalRelationId == rangePruning_->relationId &&
@@ -11372,9 +11469,9 @@ bool TableScanOp::open() {
         partitions = StorageEngine::pruneIntegerPartitions(tbl_, rangePruning_->filter);
     }
     prunedPartitions_ = partitions.has_value();
-    if ((!partitioned || scanPartitionsOnDemand_ || partitions) && !enforcePolicy) {
+    if ((!partitioned || sample || scanPartitionsOnDemand_ || partitions) && !enforcePolicy) {
         cursor_ = engine_->beginHeapScanUsingSchema(dbname_, tablename_, tbl_,
-            nullptr, partitioned, partitions ? &*partitions : nullptr);
+            nullptr, partitioned, partitions ? &*partitions : nullptr, sample ? &*sample : nullptr);
         return true;
     }
     bool toastFailed = false;
@@ -11409,9 +11506,9 @@ bool TableScanOp::open() {
         rows_.emplace_back(StorageEngine::encodeRid(pageId, slotId), std::move(row));
         if (capturePartitionNulls) bufferedNulls_.push_back(std::move(capturedNulls));
     };
-    const bool scanOk = partitioned
+    const bool scanOk = partitioned || sample
         ? engine_->forEachVisibleRowUsingSchema(
-            dbname_, tablename_, "SELECT", appendRow, nullptr, {}, &tbl_)
+            dbname_, tablename_, "SELECT", appendRow, nullptr, {}, &tbl_, sample ? &*sample : nullptr)
         : engine_->forEachVisibleRow(dbname_, tablename_, "SELECT", appendRow);
     if (!scanOk || toastFailed || bitmapFailed) {
         rows_.clear();

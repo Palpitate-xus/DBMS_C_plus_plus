@@ -1524,6 +1524,10 @@ std::string ExprHelper::preparedSortExpressionIdentity(
             if (!from) return;
             gatherStatement(from->subquery.get()); gatherFrom(from->left.get()); gatherFrom(from->right.get());
             gatherExpression(from->joinCondition.get());
+            if (from->tableSample) {
+                for (const auto& argument : from->tableSample->arguments) gatherExpression(argument.get());
+                gatherExpression(from->tableSample->repeatable.get());
+            }
         };
         const auto gatherItems = [&](const std::vector<SelectItem>& items) {
             for (const auto& item : items) gatherExpression(item.expr.get());
@@ -1676,6 +1680,11 @@ std::string ExprHelper::preparedSortExpressionIdentity(
                 field(expressionKey(from->joinCondition.get())) + field(statementKey(from->subquery.get()));
             for (const auto& column : from->usingCols) key += field(column);
             for (const auto& column : from->columnAliases) key += field(column);
+            if (from->tableSample) {
+                key += field("tablesample") + field(from->tableSample->method);
+                for (const auto& argument : from->tableSample->arguments) key += field(expressionKey(argument.get()));
+                key += field(expressionKey(from->tableSample->repeatable.get()));
+            }
             return key;
         };
         const auto ctesKey = [&](const std::vector<SelectStmt::CTE>& ctes) {

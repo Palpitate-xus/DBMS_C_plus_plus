@@ -2916,6 +2916,10 @@ public:
         inspectSource=[&](const FromItem* source) {
             if(!source)return;
             inspectChild(source->subquery.get());rejectVariables(source->joinCondition.get());
+            if (source->tableSample) {
+                for (const auto& argument : source->tableSample->arguments) rejectVariables(argument.get());
+                rejectVariables(source->tableSample->repeatable.get());
+            }
             inspectSource(source->left.get());inspectSource(source->right.get());
         };
         inspectChild=[&](const Stmt* node) {
@@ -3513,8 +3517,41 @@ public:
             for(size_t i=0;i<item->columnAliases.size();++i)range.columns[i].name=identifier(item->columnAliases[i]);
             return registerSource(std::move(range),item);
         };
-        if (item->type == FromItem::Type::Table)
-            return {aliases(relation(item->tableName, item->alias, ctes))};
+        if (item->type == FromItem::Type::Table) {
+            auto range = relation(item->tableName, item->alias, ctes);
+            if (item->tableSample) {
+                if (range.cteStatement || range.viewQuery || range.triggerTransition)
+                    throw DbError("0A000", "TABLESAMPLE clause can only be applied to tables and materialized views");
+                if (range.relationSchema == "pg_catalog" || range.relationSchema == "information_schema")
+                    throw DbError("0A000", "TABLESAMPLE is unavailable on virtual catalogs");
+                auto& sample = *item->tableSample;
+                CatalogManager::QualifiedName method;
+                if (!CatalogManager::parseQualifiedName(sample.method, method, true) ||
+                    (!method.schema.empty() && method.schema != "pg_catalog") ||
+                    (method.name != "system" && method.name != "bernoulli"))
+                    throw DbError("42704", "tablesample method " + sample.method + " does not exist");
+                sample.method = method.name;
+                if (sample.arguments.size() != 1)
+                    throw DbError("2202H", "tablesample method " + method.name + " requires 1 argument, not " +
+                        std::to_string(sample.arguments.size()));
+                auto scopes = outer;
+                scopes.insert(scopes.begin(), Namespace{});
+                const auto* owner = statementOwners.empty() ? nullptr : statementOwners.back();
+                ExpressionScope context(expressionContexts, owner, "functions in FROM");
+                const auto bind = [&](ExprPtr& value, const std::string& target, const char* clause) {
+                    const auto source = expression(value, scopes);
+                    const auto base = patternBaseType(source, value.get());
+                    const bool narrowFloat = base == "double precision" && target == "real";
+                    if (!narrowFloat && !common_type_detail::implicit(base, target))
+                        throw DbError("42804", std::string("argument of ") + clause +
+                            " must be type " + target + ", not type " + source);
+                    coerceCaseInput(value, source, target);
+                };
+                bind(sample.arguments.front(), "real", "TABLESAMPLE");
+                if (sample.repeatable) bind(sample.repeatable, "double precision", "REPEATABLE");
+            }
+            return {aliases(std::move(range))};
+        }
         if (item->type == FromItem::Type::Subquery || item->type == FromItem::Type::Function) {
             if (!item->subquery) throw DbError("42601", "derived query is missing");
             auto derivedOuter = outer;
@@ -5281,6 +5318,10 @@ void Binder::rebase(Stmt& root, size_t offset) {
         if (source->tableNameBegin != std::string::npos) source->tableNameBegin += offset;
         if (source->tableNameEnd != std::string::npos) source->tableNameEnd += offset;
         from(source->left.get()); from(source->right.get()); expr(source->joinCondition);
+        if (source->tableSample) {
+            for (auto& argument : source->tableSample->arguments) expr(argument);
+            expr(source->tableSample->repeatable);
+        }
         if (source->subquery) stmt(*source->subquery);
     };
     stmt = [&](Stmt& statement) {

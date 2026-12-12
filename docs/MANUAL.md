@@ -2523,6 +2523,19 @@ REPLACE INTO users (ID, NAME) VALUES (1, 'New Alice');
 
 ## 6. 查询 (DQL)
 
+<a id="table-sample"></a>
+
+### 从表里抽取一部分数据
+
+```sql
+SELECT id FROM orders TABLESAMPLE SYSTEM (5) REPEATABLE (17) WHERE id > 100;
+SELECT count(*) FROM orders TABLESAMPLE BERNOULLI (10);
+```
+
+括号里的数字是百分比，可以取 0 到 100。`SYSTEM` 按数据页抽样，未抽中的页可以直接跳过。同一页上的订单可能同时入样，实际抽到的行数会随数据分布变化。`BERNOULLI` 会逐页读取，每行独立参与抽样。`WHERE` 只筛选抽样结果。
+
+加上同一个 `REPEATABLE` 数值，可以在表内容和存储布局未变时重复取样。可对普通表和已经填充的物化视图使用抽样。省略 `ONLY` 时，受支持的继承子表和已配置分区也会参与抽样。[验证范围](test-report.md#table-sample-20261212) · [分区配置](#15-分区表)
+
 <a id="table-column-alias-list"></a>
 
 ### 在查询里临时给表列改名

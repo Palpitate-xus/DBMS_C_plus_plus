@@ -4481,10 +4481,10 @@ ProtocolRowCounts protocolRowCounts(const ProtocolQuerySyntax& syntax) {
         dynamic_cast<const ParameterExpr*>(select->limitExpr.get()), select->withTies, !explain || explain->analyze};
 }
 
-void inferProtocolRowCountParameters(const ProtocolQuerySyntax& syntax, Session& session,
-                                     std::vector<uint32_t>& oids) {
+void inferProtocolCountAndSampleParameters(const ProtocolQuerySyntax& syntax, Session& session,
+                                          std::vector<uint32_t>& oids) {
     const auto counts = protocolRowCounts(syntax);
-    if ((!counts.offset && !counts.limit) || oids.empty()) return;
+    if (oids.empty() || (!counts.offset && !counts.limit && !SQLParser::hasTableSampleClause(syntax.sql()))) return;
     auto* previous = currentSession(); setCurrentSession(&session);
     struct Restore { Session* previous; ~Restore() { setCurrentSession(previous); } } restore{previous};
     const auto prepared = g_engine.prepareBoundQuery(session.currentDB, syntax.sql(),
@@ -5336,6 +5336,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             const auto* root = body.parse().stmt.get();
             const auto* select = dynamic_cast<const SelectStmt*>(root);
             if (protocolReturnsModifiedRows(root) || view_write::targetsView(session, root) ||
+                (select && SQLParser::hasTableSampleClause(body.sql())) ||
                 (select && select->fromClause &&
                     (protocolPhysicalSourceFromQuery(body.sql(), session).logicalView ||
                      protocolUsesNestedOrdinaryView(*select, session))))
@@ -5381,6 +5382,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         describeBoundResult(false);
         return true;
     }
+    if (rootSelect && SQLParser::hasTableSampleClause(sql)) return describeBoundResult(true);
     if (rootSelect && groupingUsesTimestampComparison(*rootSelect, false) && describeBoundResult(false, true))
         return true;
     if (rootSelect && hasExpandedValues(*rootSelect)) {
@@ -10025,7 +10027,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         validatePreparedScalarArithmetic(syntax,session,parameterTypes);
                         validatePreparedRecordTextAssignments(syntax,session,parameterTypes);
                         validatePreparedColumnInputs(syntax,session,parameterTypes);
-                        inferProtocolRowCountParameters(syntax, session, parameterTypes);
+                        inferProtocolCountAndSampleParameters(syntax, session, parameterTypes);
                         inferProtocolIntervalFrameParameters(syntax, session, parameterTypes);
                         const auto* statement = syntax.parse().stmt.get();
                         const auto* with = dynamic_cast<const WithStmt*>(statement);

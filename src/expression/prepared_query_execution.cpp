@@ -2595,6 +2595,10 @@ void PreparedQueryExecution::indexStatement(const Stmt* statement, const Stmt* p
     std::function<void(const FromItem*)> from = [&](const FromItem* item) {
         if (!item) return;
         indexStatement(item->subquery.get(), statement); value(item->joinCondition);
+        if (item->tableSample) {
+            for (const auto& argument : item->tableSample->arguments) value(argument);
+            value(item->tableSample->repeatable);
+        }
         from(item->left.get()); from(item->right.get());
     };
     if (const auto* node = dynamic_cast<const WithStmt*>(statement)) {

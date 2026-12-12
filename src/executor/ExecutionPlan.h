@@ -322,6 +322,9 @@ public:
     bool lastStoredNullBitmap(std::vector<bool>& nulls) const override;
     void close() override;
     const std::string& tableName() const { return tablename_; }
+    void setTableSample(HeapSample::Method method, std::function<HeapSample()> sample);
+    std::string preparedPlanNodeName() const override;
+    std::map<std::string, std::string> preparedPlanAttributes() const override;
     // RID of the row emitted by the last next() call (0 before first).
     int64_t lastRid() const { return lastRid_; }
     ScanOrigin scanOrigin() const override {
@@ -347,6 +350,9 @@ private:
     // each buffered row still owns its actual physical tuple.
     std::vector<std::vector<bool>> bufferedNulls_;
     std::unique_ptr<HeapScanCursor> cursor_;
+    std::optional<HeapSample::Method> sampleMethod_;
+    std::function<HeapSample()> sample_;
+    size_t samplePagesRead_ = 0;
     std::vector<bool> lastNulls_;
     struct RangePruning {
         uint64_t relationId;

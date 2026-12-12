@@ -5740,8 +5740,9 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
             dbms::SQLParser parser;
             const auto parsed=parser.parseForBinding(templateSql);
             const bool rowCounts = hasDirectPreparedRowCount(parsed.stmt.get());
+            const bool sampled = dbms::SQLParser::hasTableSampleClause(templateSql);
             const bool viewWrites = dbms::view_write::targetsView(s, parsed.stmt.get());
-            if (rowCounts || viewWrites || requiresParsedValueBinding(parsed.stmt.get())) {
+            if (rowCounts || sampled || viewWrites || requiresParsedValueBinding(parsed.stmt.get())) {
                 vector<dbms::QueryBindingDatum> declarations;
                 for(size_t i=0;i<paramTypes.size();++i) {
                     dbms::QueryBindingDatum parameter;
@@ -5754,7 +5755,7 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
                 // evaluates argument values before publishing the name.
                 const auto prepared = g_engine.prepareBoundQuery(s.currentDB,templateSql,declarations);
                 if (viewWrites) dbms::view_write::validate(s, prepared);
-                if (rowCounts || requiresParsedValueBinding(parsed.stmt.get(), ValueBindingSite::Bitwise)) {
+                if (rowCounts || sampled || requiresParsedValueBinding(parsed.stmt.get(), ValueBindingSite::Bitwise)) {
                     dbms::ps_inferBoundParameterTypes(prepared, paramTypes);
                     for (size_t i = 0; i < paramTypes.size(); ++i) {
                         if (paramTypes[i].empty())
@@ -6356,7 +6357,7 @@ static bool handleExplain(const string& sql, Session& s) {
        dynamic_cast<dbms::UpdateStmt*>(explained.stmt.get()) || dynamic_cast<dbms::DeleteStmt*>(explained.stmt.get())))
         return explainPreparedDmlQuery(s,inner,opts,isJson);
     auto* explainedSelect = explained.success ? dynamic_cast<dbms::SelectStmt*>(explained.stmt.get()) : nullptr;
-    if (dbms::usesComposedGrouping(explainedSelect))
+    if (dbms::usesComposedGrouping(explainedSelect) || dbms::SQLParser::hasTableSampleClause(inner))
         return explainPreparedReadQuery(s, inner, opts, isJson);
     if (auto query = prepareHeapGrouping(s, inner, explainedSelect))
         return explainPreparedReadQuery(s, inner, opts, isJson, std::move(query));
@@ -21706,6 +21707,10 @@ class PreparedWithDmlRuntime {
         const function<void(const dbms::FromItem*)> from = [&](const dbms::FromItem* item) {
             if (!item) return;
             expression(item->joinCondition.get());
+            if (item->tableSample) {
+                for (const auto& argument : item->tableSample->arguments) expression(argument.get());
+                expression(item->tableSample->repeatable.get());
+            }
             statement(item->subquery.get());
             from(item->left.get());
             from(item->right.get());
@@ -21805,7 +21810,9 @@ class PreparedWithDmlRuntime {
             !range.mergedUsing && !range.relationName.empty() && !range.cteStatement && !range.viewQuery &&
             range.relationSchema!="pg_catalog" && range.relationSchema!="information_schema";
     }
-    dbms::OpPtr ordinaryPhysicalReadSource(const dbms::SelectStmt* select, dbms::TableSchema& schema) {
+    dbms::OpPtr ordinaryPhysicalReadSource(const dbms::SelectStmt* select, dbms::TableSchema& schema,
+            const dbms::RowContext& outer, const Frames& frames,
+            const dbms::QueryPlanner::PreparedExecutionProvider& provider) {
         const auto* item=select->fromClause.get();
         if(!readRoot_ || select->setOp!=dbms::SetOp::None || !select->ctes.empty() ||
            !item || item->type!=dbms::FromItem::Type::Table || hasCurrentQueryWindows(select))
@@ -21816,6 +21823,21 @@ class PreparedWithDmlRuntime {
         if(select!=readRoot_ && !canReadWholeTable(session_,table))return {};
         const auto descendants=item->only ? vector<string>{}
             : dbms::inheritedTableDescendants(g_engine,session_.currentDB,table);
+        if (const auto& sample = item->tableSample) {
+            if (select != readRoot_ || select->whereClause || select->hasRowCountClause ||
+                !descendants.empty() || !canReadWholeTable(session_, table)) return {};
+            const auto physicalSchema = g_engine.getTableSchema(session_.currentDB, table);
+            if (physicalSchema.tablename != table) return {};
+            schema = physicalSchema;
+            auto execution = make_shared<dbms::PreparedQueryExecution>(query_, &g_engine, session_.currentDB);
+            execution->setQueryExecutor(reader(frames));
+            execution->setChildCursorFactory(cursorFactory(frames));
+            auto scan = make_unique<dbms::TableScanOp>(&g_engine, session_.currentDB, table);
+            scan->setTableSample(dbms::heapSampleMethod(*sample), dbms::prepareHeapSample(*item, schema,
+                [provider, execution] { return provider ? provider() : execution; },
+                [outer]() -> const dbms::RowContext& { return outer; }));
+            return scan;
+        }
         const bool storedAggregate = select == readRoot_ && descendants.empty() &&
             dbms::QueryPlanner::supportsStoredHeapAggregateSelect(*select) && canReadWholeTable(session_, table);
         const bool orderedPrimaryPage = select == readRoot_ && descendants.empty() &&
@@ -22357,14 +22379,31 @@ class PreparedWithDmlRuntime {
                 checkPhysicalSourcePermission(owner,range,table,scanSchema);
                 dbms::OpPtr physicalScan;
                 const auto* select=dynamic_cast<const dbms::SelectStmt*>(owner);
-                if(!materializedSource && readRoot_ && select && !hasCurrentQueryWindows(select) && ordinaryPhysicalRange(range) &&
+                if (item->tableSample) {
+                    const auto& sample = *item->tableSample;
+                    auto sampleInputs = dbms::prepareHeapSample(*item, scanSchema,
+                        [executionOwner] { return *executionOwner; },
+                        [currentOuter]() -> const dbms::RowContext& { return *currentOuter; });
+                    const auto descendants = item->only || materializedSource ? vector<string>{}
+                        : dbms::inheritedTableDescendants(g_engine, session_.currentDB, table);
+                    if (!descendants.empty()) {
+                        if (!dbms::supportsInheritedTableSource(g_engine, session_.currentDB, scanSchema, descendants))
+                            throw dbms::DbError("0A000", "TABLESAMPLE requires a supported inherited heap layout");
+                        physicalScan = dbms::makeInheritedTableSource(g_engine, session_.currentDB, scanSchema,
+                            range, descendants, true, std::move(sampleInputs));
+                    } else {
+                        auto sampled = make_unique<dbms::TableScanOp>(&g_engine, session_.currentDB, table);
+                        sampled->setTableSample(dbms::heapSampleMethod(sample), std::move(sampleInputs));
+                        physicalScan = std::move(sampled);
+                    }
+                } else if(!materializedSource && readRoot_ && select && !hasCurrentQueryWindows(select) && ordinaryPhysicalRange(range) &&
                    !item->only && canReadWholeTable(session_,table)) {
                     const auto descendants=dbms::inheritedTableDescendants(g_engine,session_.currentDB,table);
                     if(dbms::supportsInheritedTableSource(g_engine,session_.currentDB,scanSchema,descendants))
                         physicalScan=dbms::makeInheritedTableSource(g_engine,session_.currentDB,scanSchema,range,descendants,true);
                 }
                 if(!physicalScan)physicalScan=make_unique<dbms::TableScanOp>(&g_engine,session_.currentDB,table);
-                if(select) {
+                if(select && !item->tableSample) {
                     static const vector<dbms::PreparedViewIntegerFilter> noViewFilters;
                     physicalScan=dbms::makePreparedTableSource(&g_engine,session_.currentDB,
                         query_,const_cast<dbms::SelectStmt*>(select),scanSchema,std::move(physicalScan),
@@ -22736,8 +22775,8 @@ class PreparedWithDmlRuntime {
             // must not capture the first correlated invocation forever.
             source=make_unique<dbms::PreparedSourceRowsOp>(dbms::QueryRowDescriptor{},
                 [](size_t index,vector<dbms::ExprValue>& row){row.clear();return index==0;});
-        } else if (!(source = ordinaryPhysicalReadSource(select, schema)) &&
-                   !(select->fromClause->type == dbms::FromItem::Type::Table &&
+        } else if (!(source = ordinaryPhysicalReadSource(select, schema, outer, frames, executionProvider)) &&
+                   !(select->fromClause->type == dbms::FromItem::Type::Table && !select->fromClause->tableSample &&
                      (source = dbms::description_catalog::makeCountSource(g_engine, session_.currentDB,
                          sourceRange(select, select->fromClause.get()))))) {
             // An external execution provider can supply new parameters on
@@ -23500,7 +23539,8 @@ static bool executePreparedInputQuery(const string& sql, const vector<string>& a
     const bool boundCounts = read && bindExecutedRowCounts(*read, *query, session.currentDB,
         !explain || explain->analyze);
     const bool nativeRead = read && (dbms::QueryPlanner::supportsPreparedSelectPlan(*read) ||
-        (dbms::usesComposedGrouping(read) && dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*read)));
+        (dbms::usesComposedGrouping(read) && dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*read)) ||
+        dbms::SQLParser::hasTableSampleClause(sql));
     if (explain) {
         if (!nativeRead) throw dbms::DbError("0A000", "EXPLAIN EXECUTE requires a supported SELECT plan");
         return explainPreparedReadQuery(session, sql, *explain, json, std::move(query));
@@ -25004,6 +25044,13 @@ static bool executeInternal(const string& rawSql, Session& s,
     }
     string sql = sqlProcessor(effectiveRawSql);
     if (startsWithKeyword(sql, "table")) return executePreparedQueryEnvelope(effectiveRawSql, s);
+    if (sql.find("tablesample") != string::npos && dbms::SQLParser::hasTableSampleClause(effectiveRawSql) &&
+        dbms::SQLParser::classify(effectiveRawSql) == dbms::SqlCommand::Select) {
+        if (!checkDB(s)) return true;
+        auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
+        executePreparedReadReceiver(s, query);
+        return false;
+    }
     {
         bool handled = false;
         const bool failed = executeMaintenanceProgressQuery(effectiveRawSql, s, handled);

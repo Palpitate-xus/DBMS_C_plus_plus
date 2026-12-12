@@ -6,6 +6,10 @@
 
 namespace dbms {
 
+HeapSample::Method heapSampleMethod(const FromItem::TableSample& sample);
+std::function<HeapSample()> prepareHeapSample(const FromItem& source, const TableSchema& schema,
+    QueryPlanner::PreparedExecutionProvider execution, std::function<const RowContext&()> outer);
+
 struct PrimaryKeyExtrema { bool minimum = false, maximum = false; };
 
 // With a schema, require every argument to name its single signed integer primary key.
@@ -65,6 +69,7 @@ OpPtr makeInheritedGroupPlan(StorageEngine& engine, const PlanContext& context,
     const std::vector<std::string>& descendants, PreparedChildCursorFactory childCursorFactory = {});
 OpPtr makeInheritedTableSource(StorageEngine& engine, const std::string& database,
     const TableSchema& parent, const PreparedQuery::SourceRange& range,
-    const std::vector<std::string>& descendants, bool allColumns = false);
+    const std::vector<std::string>& descendants, bool allColumns = false,
+    std::function<HeapSample()> sample = {});
 
 } // namespace dbms

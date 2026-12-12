@@ -196,6 +196,22 @@ static void test_range_partitioning() {
     assert(rows["1"] == "2018");
     assert(rows["3"] == "2030");
 
+    const auto checkSample = [&](dbms::HeapSample::Method method, uint64_t cutoff, size_t expected) {
+        dbms::TableScanOp scan(&g_engine, db, "logs");
+        scan.setTableSample(method, [=] { return dbms::HeapSample{method, cutoff, 17}; });
+        assert(scan.open());
+        size_t count = 0;
+        std::string raw;
+        while (scan.next(raw)) ++count;
+        assert(!scan.hasError() && count == expected);
+        const auto pages = std::stoul(scan.preparedPlanAttributes().at("samplePagesRead"));
+        assert(expected == 0 ? pages == 0 : pages >= 3);
+        scan.close();
+    };
+    checkSample(dbms::HeapSample::Method::System, 0, 0);
+    checkSample(dbms::HeapSample::Method::System, dbms::HeapSample::full, 4);
+    checkSample(dbms::HeapSample::Method::Bernoulli, dbms::HeapSample::full, 4);
+
     // The existing primary-key index does not retain the leaf identity.
     // Writes using this index must reject the operation before touching a row.
     auto matches = g_engine.query(db, "logs", {"=id 2"}, {});

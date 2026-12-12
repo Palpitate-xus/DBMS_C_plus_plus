@@ -4,6 +4,41 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="table-sample-cost-20261212"></a>
+
+## 2026-12-12 · 表抽样耗时和读取页数
+
+测试用一张含 4,096 行的表，每行存储一个整数和 512 字节文本。两份本库程序以 GCC 13.3、C++17 和 `-O0` 构建，在 Xeon E5-2678 v3 的逻辑 CPU 39 和 40 上分别测试普通和扩展协议。PostgreSQL 18.6 对照分别使用逻辑 CPU 35 和 36。旧版 `6ab501bd` 用精确行数查询作为对照，当时 `TABLESAMPLE SYSTEM(0)` 仍可返回整表计数。
+
+```sql
+CREATE TABLE sample_bench(id integer PRIMARY KEY, note text);
+-- 按 1–512、513–1024 等区间逐次写入，最后一批为 3585–4096。
+INSERT INTO sample_bench
+SELECT i, repeat(md5(i::text), 16) FROM generate_series(1,512) g(i);
+
+SELECT count(*) AS n FROM sample_bench;
+SELECT count(*) AS n FROM sample_bench TABLESAMPLE SYSTEM(100) REPEATABLE(17.25);
+SELECT count(*) AS n FROM sample_bench TABLESAMPLE SYSTEM(5) REPEATABLE(17.25);
+SELECT count(*) AS n FROM sample_bench TABLESAMPLE BERNOULLI(5) REPEATABLE(17.25);
+```
+
+本库通过普通协议准备数据并执行 `CHECKPOINT`。PostgreSQL 先执行 `ANALYZE sample_bench`。每组预热 3 次，测 17 次，按轮次改变四条查询的执行顺序。旧版精确计数单独测量。每次核对结果列类型、精确计数和固定种子的返回行数。`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)` 中的 `samplePagesRead` 计入分配器返回的数据页，包括缓存命中。下表是从发出 SQL 到收到就绪消息的中位耗时和实测范围，单位为毫秒。
+
+| 查询 | 协议 | 旧版 | 新版 | PostgreSQL 18.6 | 新版访问页数 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 精确计数 | 普通 | 61.206（51.427–85.579） | 68.296（51.088–82.274） | 1.905（1.166–2.957） | — |
+| 精确计数 | 扩展 | 104.266（61.322–125.757） | 84.562（60.060–101.469） | 1.346（0.831–3.773） | — |
+| `SYSTEM(100)` | 普通 | — | 73.041（51.817–83.467） | 2.519（1.499–3.839） | 293 |
+| `SYSTEM(100)` | 扩展 | — | 87.778（62.214–103.806） | 1.769（0.678–3.022） | 293 |
+| `SYSTEM(5)` | 普通 | — | 18.973（12.932–79.216） | 0.699（0.384–1.111） | 8 |
+| `SYSTEM(5)` | 扩展 | — | 34.817（23.826–48.001） | 0.673（0.233–1.540） | 8 |
+| `BERNOULLI(5)` | 普通 | — | 49.079（37.185–62.948） | 0.898（0.806–1.924） | 293 |
+| `BERNOULLI(5)` | 扩展 | — | 67.202（43.704–79.913） | 0.650（0.350–1.553） | 293 |
+
+`SYSTEM(5)` 本次抽中 112 行，访问 8 个数据页。`BERNOULLI(5)` 访问全部 293 页，抽中 206 行。PostgreSQL 的两个样本分别为 168 行和 209 行。抽样查询和精确计数的工作量不同。旧版与新版精确计数的耗时范围重叠，两种协议的中位数涨跌不同。表中数字对应本机配置和这一份数据。
+
+[正确性与恢复测试](test-report.md#table-sample-20261212)
+
 <a id="bound-row-projection-cost-20261212"></a>
 
 ## 2026-12-12 · 读取选定列的耗时和 CPU 成本

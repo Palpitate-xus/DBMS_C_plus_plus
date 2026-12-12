@@ -1892,6 +1892,10 @@ void checkPreparedDmlSources(const PreparedQuery& query, Session& session) {
     std::function<void(const FromItem*, const SelectStmt*)> from = [&](const FromItem* source, const SelectStmt* owner) {
         if (!source) return;
         expression(source->joinCondition.get());
+        if (source->tableSample) {
+            for (const auto& argument : source->tableSample->arguments) expression(argument.get());
+            expression(source->tableSample->repeatable.get());
+        }
         // The binder's actual merged-key descriptor covers both USING and
         // NATURAL, even when the key is absent from the projection. Restrict
         // it to this JOIN subtree, not unrelated ranges with the same name.
@@ -8604,6 +8608,13 @@ private:
                 scanSchema=g_engine.getTableSchema(session_.currentDB,scanTable);
                 if(scanSchema.len()!=range.columns.size())throw dbms::DbError("XX000","mutation source descriptor differs from physical relation");
                 scan=std::make_shared<dbms::TableScanOp>(&g_engine,session_.currentDB,scanTable);
+                if (const auto& sample = item->tableSample) {
+                    if (!item->only && scanTable == table &&
+                        !inheritedTableDescendants(g_engine, session_.currentDB, table).empty())
+                        throw DbError("0A000", "this mutation plan cannot sample an inheritance tree");
+                    scan->setTableSample(heapSampleMethod(*sample), prepareHeapSample(*item, scanSchema,
+                        [execution] { return execution; }, [outer]() -> const RowContext& { return outer; }));
+                }
             } else
                 throw dbms::DbError("0A000","mutation source requires additional std::function-range lowering");
             auto scanOpened=std::make_shared<bool>(false);

@@ -66,6 +66,7 @@ public:
     static std::string toLower(const std::string& s);
     static std::string trim(const std::string& s);
     static std::vector<std::string> tokenize(const std::string& sql);
+    static bool hasTableSampleClause(const std::string& sql);
     // Complete SQL type envelope, retaining quoted/qualified type identities.
     static ColumnDef parseTypeSpecification(const std::string& sql);
     // Ordered grammar values only; duplicate/type/value validation belongs

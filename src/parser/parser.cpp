@@ -1005,6 +1005,17 @@ std::vector<std::string> SQLParser::tokenize(const std::string& sql) {
     return tokenizeImpl(sql, nullptr);
 }
 
+bool SQLParser::hasTableSampleClause(const std::string& sql) {
+    constexpr std::string_view keyword = "tablesample";
+    if (std::search(sql.begin(), sql.end(), keyword.begin(), keyword.end(), [](char ch, char lower) {
+            return std::tolower(static_cast<unsigned char>(ch)) == lower;
+        }) == sql.end()) return false;
+    const auto tokens = tokenize(sql);
+    return std::any_of(tokens.begin(), tokens.end(), [](const auto& token) {
+        return token.size() == 11 && toLower(token) == "tablesample";
+    });
+}
+
 std::string SQLParser::lexicalError(const std::string& sql, std::string* state) {
     std::string error;
     (void)tokenizeImpl(sql, &error, state);
@@ -4069,6 +4080,31 @@ static std::unique_ptr<SelectStmt> parseRowsFrom(const std::vector<std::string>&
     return nullptr;
 }
 
+static bool parseTableSample(const std::vector<std::string>& tokens, size_t& pos, FromItem& item) {
+    ++pos;
+    auto& sample = item.tableSample.emplace();
+    if (item.type == FromItem::Type::Table && parseQualifiedObjectName(tokens, pos, sample.method) &&
+        pos < tokens.size() && tokens[pos++] == "(") {
+        while (pos < tokens.size() && tokens[pos] != ")") {
+            auto argument = parseSimpleExpr(tokens, pos);
+            if (!argument || pos == tokens.size()) break;
+            sample.arguments.push_back(std::move(argument));
+            if (tokens[pos] == ")") {
+                ++pos;
+                if (pos == tokens.size() || SQLParser::toLower(tokens[pos]) != "repeatable") return true;
+                ++pos;
+                if (pos + 1 >= tokens.size() || tokens[pos++] != "(" || tokens[pos] == ")") break;
+                sample.repeatable = parseSimpleExpr(tokens, pos);
+                if (sample.repeatable && pos < tokens.size() && tokens[pos++] == ")") return true;
+                break;
+            }
+            if (tokens[pos++] != ",") break;
+        }
+    }
+    retainDeclarationSyntaxError(DbError("42601", "invalid TABLESAMPLE or REPEATABLE clause"));
+    return false;
+}
+
 // Parse one relation or derived query before composing JOINs. Never turn the
 // opening parenthesis into a physical relation name and lose its query tree.
 static std::unique_ptr<FromItem> parseFromAtom(const std::vector<std::string>& tokens, size_t& pos) {
@@ -4164,6 +4200,17 @@ static std::unique_ptr<FromItem> parseFromAtom(const std::vector<std::string>& t
         ++pos;
     }
 
+    if (pos < tokens.size() && SQLParser::toLower(tokens[pos]) == "tablesample") {
+        if (!parseTableSample(tokens, pos, *item)) return nullptr;
+        if (pos < tokens.size()) {
+            const auto next = SQLParser::toLower(tokens[pos]);
+            if (next == "as" || next == "tablesample" || fromAliasIdentifier(tokens[pos])) {
+                retainDeclarationSyntaxError(DbError("42601", "unexpected token after TABLESAMPLE: " + tokens[pos]));
+                return nullptr;
+            }
+        }
+    }
+
     if (item->type == FromItem::Type::Function) {
         auto& producer = static_cast<SelectStmt&>(*item->subquery);
         if (item->alias.empty()) item->alias = producer.selectList.front().alias;
@@ -4184,6 +4231,10 @@ static std::unique_ptr<FromItem> parseTableQuerySource(
     if (nameBegin >= tokens.size() || !fromAliasIdentifier(tokens[nameBegin])) return nullptr;
     auto source = parseFromAtom(tokens, pos);
     if (!source || source->type != FromItem::Type::Table || !source->alias.empty()) return nullptr;
+    if (source->tableSample) {
+        retainDeclarationSyntaxError(DbError("42601", "TABLESAMPLE requires a FROM clause"));
+        return nullptr;
+    }
     return source;
 }
 
