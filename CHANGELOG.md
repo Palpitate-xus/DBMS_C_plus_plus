@@ -1,27 +1,27 @@
 # 更新日志
 
 <details>
-<summary>按多个编号查表时可以共用查找计划 · 2026-12-12</summary>
+<summary>批量查询商品的补货量更快 · 2026-12-12</summary>
 
-同一条查询反复用编号读另一张表的主键时，符合条件的子查询可以共用查找计划。每次查找仍读取当前编号对应的数据。
+例如，在一条查询里按 24 个商品编号查补货量，数据库可以省去重复的查表准备。实测普通查询的耗时中位数从约 107 毫秒降到 52 毫秒。
 
 [测试结果](docs/test-report.md#correlated-reuse-20261212) · [耗时对照](docs/performance-report-2026-10-30.md#correlated-reuse-cost-20261212)
 
 </details>
 
 <details>
-<summary>升级后可以删除部分旧版遗留的函数 · 2026-12-12</summary>
+<summary>升级后可以删除旧版留下的部分函数 · 2026-12-12</summary>
 
-旧版缺少目录记录的函数可按参数类型删除，另一份函数占用同一编号时也能保留它自己的目录记录。改名或移动函数时，已确认归属的目录记录会反映当前函数内容。
+旧版意外重启后，有些函数还能调用，删除时却会报错。升级后可以用 `DROP FUNCTION` 指定参数类型删除对应的函数，同名函数仍然可用。
 
 [测试结果](docs/test-report.md#routine-old-catalog-20261212) · [耗时对照](docs/performance-report-2026-10-30.md#routine-old-catalog-cost-20261212)
 
 </details>
 
 <details>
-<summary>意外重启后仍能管理已保存的函数 · 2026-12-12</summary>
+<summary>意外重启后，已保存的函数改动仍然生效 · 2026-12-12</summary>
 
-创建、替换、改名、移动或删除函数的事务提交后，意外重启仍会保留这次改动。用 `IF EXISTS` 跳过不存在的函数时，可以省去备份数据库的开销。
+创建、替换、改名、移动或删除函数后，只要改动已提交，服务意外重启后也会保留。用 `DROP FUNCTION IF EXISTS` 跳过不存在的函数也更快了。
 
 [测试结果](docs/test-report.md#routine-catalog-recovery-20261212) · [耗时对照](docs/performance-report-2026-10-30.md#routine-drop-cost-20261212)
 
