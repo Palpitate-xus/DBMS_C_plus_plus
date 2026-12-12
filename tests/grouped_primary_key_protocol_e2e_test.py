@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify grouping on a primary key and its dependent columns."""
+"""Verify grouping and aggregate input selection with integer indexes."""
 
 from contextlib import ExitStack
 import os
@@ -19,6 +19,10 @@ HEAP_GROUP_TEXT = ("SELECT id,sum(octet_length(details)) AS n FROM grouped_heap 
                    "HAVING id BETWEEN -8 AND -7 ORDER BY id")
 SECONDARY_GROUP = ("SELECT batch,sum(qty) AS n FROM grouped_indexed GROUP BY batch "
                    "HAVING batch IN (-11,-9,-11,NULL,9223372036854775807) AND sum(qty)>30 ORDER BY batch")
+
+SECONDARY_TOTAL = ("SELECT count(*) AS n,sum(qty) AS total,count(details) AS notes FROM grouped_indexed "
+                   "WHERE batch IN (-11,-9,-11,NULL)")
+TOTAL_FIELDS = [("n", 20), ("total", 20), ("notes", 20)]
 
 
 def explain(wire, sql):
@@ -385,6 +389,60 @@ def check_heap_group_filter(wire, peer, *, reference):
     wire.query(sql, rows=[rows[0], rows[2]], fields=fields, tag="SELECT 2")
 
 
+def check_secondary_totals(wire, *, reference):
+    wire.query(SECONDARY_TOTAL, rows=[("16", "72", "16")], fields=TOTAL_FIELDS, tag="SELECT 1")
+    missing = SECONDARY_TOTAL.replace("-11,-9,-11,NULL", "801,802")
+    wire.query(missing, rows=[("0", None, "0")], fields=TOTAL_FIELDS, tag="SELECT 1")
+    residual = SECONDARY_TOTAL + " AND qty>=3"
+    wire.query(residual, rows=[("12", "66", "12")], fields=TOTAL_FIELDS, tag="SELECT 1")
+    filtered = ("SELECT sum(qty) FILTER (WHERE batch BETWEEN -11 AND -9) AS total,"
+                "count(*) FILTER (WHERE batch IN (-9,-7)) AS n FROM grouped_indexed")
+    pair = [("total", 20), ("n", 20)]
+    wire.query(filtered, rows=[("108", "16")], fields=pair, tag="SELECT 1")
+    clipped = filtered + " WHERE batch>=-9 AND qty>2"
+    wire.query(clipped, rows=[("33", "12")], fields=pair, tag="SELECT 1")
+    all_rows = filtered.replace(" FILTER (WHERE batch IN (-9,-7))", "")
+    wire.query(all_rows, rows=[("108", "260")], fields=pair, tag="SELECT 1")
+    nullable = filtered.replace("batch IN (-9,-7)", "batch=-9 OR batch IS NULL")
+    wire.query(nullable, rows=[("108", "10")], fields=pair, tag="SELECT 1")
+    other_key = ("SELECT qty,count(*) AS n FROM grouped_indexed WHERE batch IN (-11,-9,-11) "
+                 "GROUP BY qty ORDER BY qty")
+    by_qty = [(str(qty), "2") for qty in range(1, 9)]
+    qty_fields = [("qty", 23), ("n", 20)]
+    wire.query(other_key, rows=by_qty, fields=qty_fields, tag="SELECT 8")
+    subtotal = other_key.replace("GROUP BY qty", "GROUP BY GROUPING SETS ((qty),())")
+    wire.query(subtotal, rows=[*by_qty, (None, "16")], fields=qty_fields, tag="SELECT 9")
+    arithmetic = ("SELECT sum(10/(qty-1)) FILTER (WHERE qty>1) AS total,"
+                  "count(*) AS n FROM grouped_indexed WHERE batch=-11")
+    wire.query(arithmetic, rows=[("24", "8")], fields=pair, tag="SELECT 1")
+    wire.query(arithmetic.replace("qty>1", "qty>=1"), state="22012", tag=None)
+    text = "SELECT sum(octet_length(details)) AS n FROM grouped_indexed WHERE batch=-11"
+    wire.query(text, rows=[("160000",)], fields=[("n", 20)], tag="SELECT 1")
+    wide = SECONDARY_TOTAL.replace("batch IN (-11,-9,-11,NULL)", "batch BETWEEN -12 AND 19")
+    wire.query(wide, rows=[("256", "1152", "256")], fields=TOTAL_FIELDS, tag="SELECT 1")
+    if not reference:
+        for sql, fetched, keys in ((SECONDARY_TOTAL, 16, 2), (missing, 0, 2), (residual, 16, 2),
+                                   (filtered, 32, 4), (clipped, 16, 2), (arithmetic, 8, 1),
+                                   (other_key, 16, 2), (text, 8, 1)):
+            plan = explain(wire, sql)
+            assert "usedSecondaryKeys=true" in plan and f"heapRowsFetched={fetched}," in plan, plan
+            assert f"lookupKeys={keys}," in plan, plan
+        for sql in (all_rows, nullable):
+            assert "IntegerSecondaryIndexKeys" not in explain(wire, sql)
+        assert "usedSecondaryKeys=false" in explain(wire, wide)
+        wire.command("SET work_mem='64kB'", "SET")
+        wire.query(text, rows=[("160000",)], fields=[("n", 20)], tag="SELECT 1")
+        assert "usedSecondaryKeys=false" in explain(wire, text)
+        wire.command("RESET work_mem", "RESET")
+    if wire.extended:
+        frames = wire.exchange(wire.parse(SECONDARY_TOTAL) + wire.bind(result_format=1) +
+                               wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        assert wire.client.data_row_values(frames) == [[struct.pack("!q", n) for n in (16, 72, 16)]], frames
+        assert [(f[0].decode(), f[3], f[6]) for f in wire.client.row_description_fields(frames)] == [
+            (name, oid, 1) for name, oid in TOTAL_FIELDS]
+        assert frames[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")], frames
+
+
 def check_group_secondary_index(wire, peer, *, reference):
     wire.command("CREATE TABLE grouped_indexed(batch bigint,qty integer,padding text,details text)", "CREATE TABLE")
     wire.command("INSERT INTO grouped_indexed SELECT (i-1)/8-12,1+(i-1)%8,repeat(md5(i::text),32),"
@@ -393,6 +451,7 @@ def check_group_secondary_index(wire, peer, *, reference):
                  "(-9223372036854775808,7,NULL,NULL),(9223372036854775807,8,NULL,NULL)", "INSERT 0 4")
     wire.command("CREATE INDEX grouped_indexed_batch ON grouped_indexed(batch)", "CREATE INDEX")
     wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
+    check_secondary_totals(wire, reference=reference)
     fields = [("batch", 20), ("n", 20)]
     rows = [("-11", "36"), ("-9", "36")]
     wire.query(SECONDARY_GROUP, rows=rows, fields=fields, tag="SELECT 2")
@@ -451,6 +510,7 @@ def check_group_secondary_index(wire, peer, *, reference):
 
     wire.command("BEGIN", "BEGIN", b"T")
     wire.command("UPDATE grouped_indexed SET batch=40 WHERE batch=-9 AND qty=2", "UPDATE 1", b"T")
+    wire.query(SECONDARY_TOTAL, rows=[("15", "70", "15")], fields=TOTAL_FIELDS, tag="SELECT 1", ready=b"T")
     wire.query(SECONDARY_GROUP, rows=[rows[0], ("-9", "34")], fields=fields, tag="SELECT 2", ready=b"T")
     if not reference:
         assert "usedSecondaryKeys=false" in explain(wire, SECONDARY_GROUP)
@@ -459,18 +519,33 @@ def check_group_secondary_index(wire, peer, *, reference):
     wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
     wire.query(SECONDARY_GROUP, rows=rows, fields=fields, tag="SELECT 2", ready=b"T")
     peer.command("UPDATE grouped_indexed SET batch=40 WHERE batch=-11 AND qty=1", "UPDATE 1")
+    wire.query(SECONDARY_TOTAL, rows=[("16", "72", "16")], fields=TOTAL_FIELDS, tag="SELECT 1", ready=b"T")
+    if not reference:
+        assert "usedSecondaryKeys=false" in explain(wire, SECONDARY_TOTAL)
     wire.query(SECONDARY_GROUP, rows=rows, fields=fields, tag="SELECT 2", ready=b"T")
     if not reference:
         assert "usedSecondaryKeys=false" in explain(wire, SECONDARY_GROUP)
     wire.command("COMMIT", "COMMIT")
+    wire.query(SECONDARY_TOTAL, rows=[("15", "71", "15")], fields=TOTAL_FIELDS, tag="SELECT 1")
     wire.query(SECONDARY_GROUP, rows=[("-11", "35"), rows[1]], fields=fields, tag="SELECT 2")
+    # One quantity matches 32 rows. Two batches together match only 15.
+    wire.command("CREATE INDEX grouped_indexed_qty ON grouped_indexed(qty)", "CREATE INDEX")
+    wire.command("ANALYZE grouped_indexed", "ANALYZE")
+    two_indexes = SECONDARY_TOTAL + " AND qty=2"
+    wire.query(two_indexes, rows=[("2", "4", "2")], fields=TOTAL_FIELDS, tag="SELECT 1")
+    if not reference:
+        plan = explain(wire, two_indexes)
+        assert "keyColumn=batch," in plan and "heapRowsFetched=15," in plan, plan
     wire.command("CREATE TABLE grouped_partial(batch integer,qty integer)", "CREATE TABLE")
     wire.command("INSERT INTO grouped_partial VALUES (4,7),(4,-2),(9,5)", "INSERT 0 3")
     wire.command("CREATE INDEX grouped_partial_batch ON grouped_partial(batch) WHERE qty>0", "CREATE INDEX")
     partial = "SELECT batch,sum(qty) AS n FROM grouped_partial GROUP BY batch HAVING batch=4"
     wire.query(partial, rows=[("4", "5")], fields=[("batch", 23), ("n", 20)], tag="SELECT 1")
+    partial_total = "SELECT sum(qty) AS n FROM grouped_partial WHERE batch=4"
+    wire.query(partial_total, rows=[("5",)], fields=[("n", 20)], tag="SELECT 1")
     if not reference:
         assert "IntegerSecondaryIndexKeys" not in explain(wire, partial)
+        assert "IntegerSecondaryIndexKeys" not in explain(wire, partial_total)
 
 
 def check_recovery(wire, server):
@@ -490,6 +565,8 @@ def check_recovery(wire, server):
     assert "usedPrimaryKeyRange=true" in explain(wire, ranked)
     wire.query(HEAP_GROUP_TEXT, rows=[("-8", None)], fields=[("id", 21), ("n", 20)], tag="SELECT 1")
     indexed_rows = [("-11", "35"), ("-9", "36")]
+    wire.query(SECONDARY_TOTAL, rows=[("15", "71", "15")], fields=TOTAL_FIELDS, tag="SELECT 1")
+    assert "usedSecondaryKeys=true" in explain(wire, SECONDARY_TOTAL)
     wire.query(SECONDARY_GROUP, rows=indexed_rows, fields=[("batch", 20), ("n", 20)], tag="SELECT 2")
     assert "usedSecondaryKeys=true" in explain(wire, SECONDARY_GROUP)
     sql = "SELECT id,label,count(*) FROM grouped_external GROUP BY id,label,details ORDER BY id"
@@ -530,6 +607,8 @@ def check_recovery(wire, server):
         wire.query(having_page, rows=expected[1:], tag="SELECT 1")
         wire.query(HEAP_GROUP_TEXT, rows=[("-8", None)], fields=[("id", 21), ("n", 20)], tag="SELECT 1")
         wire.query(HEAP_GROUP_TEXT.replace("id BETWEEN -8 AND -7", "id=4"), state="XX000", tag=None)
+        wire.query(SECONDARY_TOTAL, rows=[("15", "71", "15")], fields=TOTAL_FIELDS, tag="SELECT 1")
+        assert "usedSecondaryKeys=true" in explain(wire, SECONDARY_TOTAL)
         wire.query(SECONDARY_GROUP, rows=indexed_rows, fields=[("batch", 20), ("n", 20)], tag="SELECT 2")
         assert "usedSecondaryKeys=true" in explain(wire, SECONDARY_GROUP)
         wire.query("SELECT id,octet_length(details),count(*) FROM grouped_external GROUP BY id,details ORDER BY id",

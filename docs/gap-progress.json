@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Select aggregate inputs by secondary integer keys and compare analyzed alternatives",
+      "gap_ids": ["QRY-07", "IDX-03", "OPT-01", "OPT-05"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/grouped_primary_key_protocol_e2e_test.py", "tests/stored_column_count_protocol_e2e_test.py", "tests/analyzed_planner_statistics_protocol_e2e_test.py"],
+      "verification": [
+        "A WHERE restriction can narrow the source even when grouping by a different column. For ungrouped stored aggregates, union restrictions shared by all FILTER clauses and intersect with WHERE. Recheck each aggregate independently.",
+        "Compare competing complete integer indexes using typed ANALYZE frequencies and distinct key probes. Missing evidence, unsafe visibility, excessive page coverage and insufficient work memory retain bounded fallback behavior.",
+        "Check result rows and protocol metadata against PostgreSQL 18.6. Cover missing keys, NULL, binary results, division errors, stale snapshots, rollback, crash recovery and selected text columns. Compare timings for selective, competing and full-table cases."
+      ]
+    },
+    {
       "issue": "2026-12-12 Read complete duplicate groups from an integer secondary index",
       "gap_ids": ["QRY-07", "IDX-03", "OPT-01"],
       "status": "partial",

@@ -4451,6 +4451,18 @@ static std::optional<bool> storedPredicatesMatch(const StoredPredicates& predica
     return true;
 }
 
+static StorageEngine::IntegerPartitionFilter storedNumericRange(const StoredPredicate& predicate) {
+    using Range = StorageEngine::IntegerPartitionFilter;
+    if (predicate.input == StoredPredicate::Input::IntegerRanges) return std::get<Range>(predicate.constant);
+    if (predicate.input == StoredPredicate::Input::IntegerOutsideRange) {
+        const auto [lower, upper] = std::get<IntegerInterval>(predicate.constant);
+        return outsideIntegerInterval(lower, upper);
+    }
+    static constexpr std::string_view operators[] = {"=", "<>", "<", "<=", ">", ">="};
+    return *Range::comparison(operators[static_cast<size_t>(predicate.comparison)],
+                              std::get<int64_t>(predicate.constant));
+}
+
 // These predicates have already been bound as total comparisons on one
 // stored source. Track values that can make every conjunct true, with NULL
 // as a separate possibility rather than an endpoint of the value range.
@@ -4496,14 +4508,7 @@ static bool storedPredicatesContradict(const TableSchema& schema, const StoredPr
                         ? storedIntegerLimits(predicate.integer->width) : IntegerInterval{0, INT64_MAX};
                     rules.numbers = Range{{limits}, false};
                 }
-                static constexpr std::string_view operators[] = {"=", "<>", "<", "<=", ">", ">="};
-                if (predicate.input == Input::IntegerOutsideRange) {
-                    const auto [lower, upper] = std::get<IntegerInterval>(predicate.constant);
-                    rules.numbers->intersect(outsideIntegerInterval(lower, upper));
-                } else {
-                    rules.numbers->intersect(*Range::comparison(operators[static_cast<size_t>(predicate.comparison)],
-                        std::get<int64_t>(predicate.constant)));
-                }
+                rules.numbers->intersect(storedNumericRange(predicate));
                 if (rules.numbers->intervals.empty()) return false;
             }
         }
@@ -5727,12 +5732,16 @@ static std::optional<StoredPredicates> bindStoredWhere(StorageEngine& engine, co
                                 query, allowPhysicalNullChecks);
 }
 
+static bool storedIntegerOrNullTests(const StoredPredicates& predicates) {
+    return std::all_of(predicates.begin(), predicates.end(), [](const auto& predicate) {
+        return predicate.integer || predicate.readsOnlyNullness();
+    });
+}
+
 static bool allowsEarlyGroupFilter(StorageEngine& engine, const std::string& database, const TableSchema& schema,
                                   size_t source, const Expr* where, const PreparedQuery* query = nullptr) {
     const auto predicates = bindStoredWhere(engine, database, schema, source, where, query);
-    return predicates && std::all_of(predicates->begin(), predicates->end(), [](const auto& predicate) {
-        return predicate.integer || predicate.readsOnlyNullness();
-    });
+    return predicates && storedIntegerOrNullTests(*predicates);
 }
 
 class StoredFilterScanOp final : public Operator {
@@ -7059,6 +7068,8 @@ public:
         secondaryKeys_ = std::move(keys);
     }
     Operator* heapFallback() const { return fallback_.get(); }
+    bool hasSecondaryRows() const { return readsSecondaryKeys() && page_.has_value(); }
+    const std::vector<bool>& storedNulls() const { return lastNulls_; }
     std::optional<PreparedIntegerKeyOrder> openedKeyOrder() const {
         // Both signed-key scans and successful legacy numeric prefixes
         // return checked heap rows in key order. A heap fallback does not.
@@ -7173,7 +7184,10 @@ public:
             {"orderedIndex", orderedIndex_ ? "true" : "false"}, {"indexEntries", std::to_string(indexEntries_)},
             {"heapRowsFetched", std::to_string(heapRows_)}};
         if (orderedIndex_) attributes.emplace("indexNodesVisited", std::to_string(indexNodesVisited_));
-        if (readsSecondaryKeys()) attributes.emplace("lookupKeys", std::to_string(secondaryKeys_.size()));
+        if (readsSecondaryKeys()) {
+            attributes.emplace("lookupKeys", std::to_string(secondaryKeys_.size()));
+            attributes.emplace("keyColumn", schema_.cols[keyColumn_].dataName);
+        }
         if (bounds_.bounded()) attributes.emplace("indexKeyRange", "true");
         if (!projectedColumns_.empty())
             attributes.emplace("projectedColumns", std::to_string(std::count(projectedColumns_.begin(),
@@ -7500,6 +7514,7 @@ bool QueryPlanner::usesStoredHeapAggregateSource(StorageEngine& engine, const st
 class PreparedStoredAggregateOp final : public Operator {
     OpPtr fallback_;
     TableScanOp* scan_;
+    IntegerKeyReadOp* secondary_;
     std::shared_ptr<PreparedSelectState> state_;
     StoredPredicates where_;
     std::vector<StoredHeapAggregate> aggregates_;
@@ -7546,10 +7561,10 @@ class PreparedStoredAggregateOp final : public Operator {
     }
 
 public:
-    PreparedStoredAggregateOp(OpPtr fallback, TableScanOp* scan,
+    PreparedStoredAggregateOp(OpPtr fallback, TableScanOp* scan, IntegerKeyReadOp* secondary,
                           std::shared_ptr<PreparedSelectState> state, StoredPredicates where,
                           std::vector<StoredHeapAggregate> aggregates)
-        : fallback_(std::move(fallback)), scan_(scan), state_(std::move(state)),
+        : fallback_(std::move(fallback)), scan_(scan), secondary_(secondary), state_(std::move(state)),
           where_(std::move(where)), aggregates_(std::move(aggregates)) {
         for (auto& aggregate : aggregates_) {
             if (!aggregate.input) continue;
@@ -7587,8 +7602,11 @@ public:
         emitted_ = stored_ = emptyInput_ = false;
         opened_ = true;
         if (!fallback_->open()) return propagateChildError(fallback_.get(), "stored aggregate input failed");
-        const auto& schema = scan_->tbl_;
-        stored_ = scan_->cursor_ && schema.physicalRelationId == state_->schema.physicalRelationId &&
+        // The index reader checked the requested layout and copied each
+        // row under the relation lock. Its heap fallback opens a live cursor.
+        const bool indexed = secondary_ && secondary_->hasSecondaryRows();
+        const auto& schema = indexed ? state_->schema : scan_->tbl_;
+        stored_ = (indexed || scan_->cursor_) && schema.physicalRelationId == state_->schema.physicalRelationId &&
             supportsStoredAggregateHeap(schema) && storedPredicateSchemaMatches(where_, schema) &&
             std::all_of(aggregates_.begin(), aggregates_.end(), [&](const auto& aggregate) {
                 if (!storedPredicateSchemaMatches(aggregate.filter, schema)) return false;
@@ -7623,11 +7641,15 @@ public:
             std::vector<integer_reduction_detail::State> reductions(aggregates_.size());
             std::vector<TextValue> texts(textColumns_.size());
             std::string row;
-            const auto& schema = scan_->tbl_;
-            while (!emptyInput_ && scan_->nextRow(row, nullptr, nullptr, nullptr,
-                                                nullChecksOnly_, storedInputsOnly_)) {
+            const bool indexed = secondary_ && secondary_->hasSecondaryRows();
+            const auto& schema = indexed ? state_->schema : scan_->tbl_;
+            const auto nextRow = [&] {
+                return indexed ? secondary_->next(row) :
+                    scan_->nextRow(row, nullptr, nullptr, nullptr, nullChecksOnly_, storedInputsOnly_);
+            };
+            while (!emptyInput_ && nextRow()) {
                 checkForQueryInterrupt();
-                const auto& bitmap = scan_->lastNulls_;
+                const auto& bitmap = indexed ? secondary_->storedNulls() : scan_->lastNulls_;
                 const auto match = [&](const StoredPredicates& predicates) -> std::optional<bool> {
                     if (predicates.empty()) return true;
                     if (bitmap.size() != schema.len()) return {};
@@ -7690,7 +7712,8 @@ public:
                     reduction.increment();
                 }
             }
-            if (scan_->hasError()) return propagateChildError(scan_, "stored aggregate scan failed");
+            Operator* input = indexed ? static_cast<Operator*>(secondary_) : scan_;
+            if (input->hasError()) return propagateChildError(input, "stored aggregate scan failed");
             result_ = state_->execution->context(state_->outerRow);
             for (size_t i = 0; i < aggregates_.size(); ++i) {
                 const auto& aggregate = state_->aggregates[i];
@@ -7740,6 +7763,7 @@ public:
         return {};
     }
     std::vector<Operator*> preparedPlanChildren() const override {
+        if (secondary_) return {secondary_};
         return {stored_ ? static_cast<Operator*>(scan_) : fallback_.get()};
     }
 };
@@ -9168,7 +9192,7 @@ static std::optional<GroupedPrimaryKeyRead> groupedPrimaryKeyRead(
     return GroupedPrimaryKeyRead{key->columnOrdinal, std::nullopt, std::move(*bounds)};
 }
 
-struct GroupedSecondaryKeyRead {
+struct SecondaryKeyRead {
     size_t column;
     std::vector<int64_t> keys;
 };
@@ -9188,35 +9212,140 @@ static std::vector<int64_t> enumerateSecondaryKeys(const std::vector<IntegerInte
     return keys;
 }
 
-static std::optional<GroupedSecondaryKeyRead> groupedSecondaryKeyRead(StorageEngine& engine,
+using IntegerRestrictions = std::map<size_t, StorageEngine::IntegerPartitionFilter>;
+
+static void intersectRestriction(IntegerRestrictions& columns, size_t ordinal,
+                                 StorageEngine::IntegerPartitionFilter values) {
+    auto [entry, inserted] = columns.try_emplace(ordinal, std::move(values));
+    if (!inserted) entry->second.intersect(values);
+}
+
+static void restrictStoredIntegers(IntegerRestrictions& columns, const StoredPredicates& predicates) {
+    for (const auto& predicate : predicates)
+        if (predicate.integer) intersectRestriction(columns, predicate.column, storedNumericRange(predicate));
+}
+
+static std::optional<double> analyzedEqualityFraction(
+    const Column&, const analyzed_statistics::Column&, double, const std::string&);
+
+static std::optional<double> secondaryKeyCost(StorageEngine& engine, const std::string& database,
+        const TableSchema& schema, const SecondaryKeyRead& read) {
+    const auto& field = schema.cols[read.column];
+    const auto stats = engine.getAnalyzedColumnStatistics(database, schema.tablename, field.dataName);
+    if (!stats || stats->totalRows <= 0) return {};
+    double fraction = 0;
+    for (const auto key : read.keys) {
+        checkForQueryInterrupt();
+        const auto match = analyzedEqualityFraction(field, *stats, stats->totalRows, std::to_string(key));
+        if (!match) return {};
+        fraction += *match;
+    }
+    const double matches = std::min(1.0, fraction) * stats->totalRows;
+    // Charge one probe per distinct key in addition to estimated heap visits.
+    return QueryPlanner::costScan("index_scan", matches + read.keys.size(), 0);
+}
+
+static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, const std::string& database,
+        const TableSchema& schema, IntegerRestrictions columns) {
+    std::optional<std::vector<StorageEngine::IndexMetadata>> indexes;
+    std::vector<SecondaryKeyRead> choices;
+    for (auto& [ordinal, values] : columns) {
+        const auto field = storedIntegerField(schema, ordinal);
+        if (!field) continue;
+        const auto& column = schema.cols[ordinal];
+        if (column.isNull && values.matchesNull) continue;
+        values.intersect({{storedIntegerLimits(field->width)}, false});
+        auto points = enumerateSecondaryKeys(values.intervals);
+        if (points.empty()) continue;
+        if (!indexes) indexes = engine.getIndexMetadata(database, schema.tablename);
+        if (std::any_of(indexes->begin(), indexes->end(), [&](const auto& index) {
+                return index.name == column.dataName && !index.isExpression && index.whereCondition.empty();
+            })) choices.push_back({ordinal, std::move(points)});
+    }
+    if (choices.empty()) return {};
+    if (choices.size() == 1) return std::move(choices.front());
+
+    // Compare like estimates only. Without statistics for all candidates,
+    // prefer fewer seeks and let the reader check actual page coverage.
+    auto best = choices.begin();
+    double bestCost = std::numeric_limits<double>::infinity();
+    for (auto it = choices.begin(); it != choices.end(); ++it) {
+        const auto cost = secondaryKeyCost(engine, database, schema, *it);
+        if (!cost || !std::isfinite(*cost)) {
+            best = std::min_element(choices.begin(), choices.end(), [](const auto& a, const auto& b) {
+                return a.keys.size() < b.keys.size();
+            });
+            break;
+        }
+        if (*cost < bestCost) {
+            best = it;
+            bestCost = *cost;
+        }
+    }
+    return std::move(*best);
+}
+
+static std::optional<SecondaryKeyRead> aggregateSecondaryKeyRead(StorageEngine& engine,
+        const std::string& database, const TableSchema& schema, const StoredPredicates& where,
+        const std::vector<StoredHeapAggregate>& aggregates) {
+    if (!storedIntegerOrNullTests(where) || aggregates.empty()) return {};
+    IntegerRestrictions required;
+    restrictStoredIntegers(required, where);
+    // Every aggregate consumes the same WHERE rows. A FILTER can narrow
+    // those rows only if every target restricts the same column. Keep
+    // the union, including possible NULL, and recheck each FILTER later.
+    IntegerRestrictions common;
+    bool first = true;
+    for (const auto& aggregate : aggregates) {
+        if (!storedIntegerOrNullTests(aggregate.filter)) return {};
+        if (!first && common.empty()) continue;
+        IntegerRestrictions terms;
+        restrictStoredIntegers(terms, aggregate.filter);
+        if (first) {
+            common = std::move(terms);
+            first = false;
+            continue;
+        }
+        for (auto it = common.begin(); it != common.end();) {
+            const auto found = terms.find(it->first);
+            if (found == terms.end() || it->second.intervals.size() > maxRangePredicateNodes) {
+                it = common.erase(it);
+            } else {
+                it->second.unite(found->second);
+                ++it;
+            }
+        }
+    }
+    for (auto& [column, values] : common)
+        intersectRestriction(required, column, std::move(values));
+    return secondaryKeyRead(engine, database, schema, std::move(required));
+}
+
+static std::optional<SecondaryKeyRead> groupedSecondaryKeyRead(StorageEngine& engine,
         const std::string& database, const PreparedQuery& query, const SelectStmt& select, const TableSchema& schema,
         size_t source, const std::vector<const QueryColumnBinding*>& keys) {
-    if (keys.empty() || !supportsProjectedGrouping(select) || !supportsStoredAggregateHeap(schema) ||
-        !allowsEarlyGroupFilter(engine, database, schema, source, select.whereClause.get(), &query)) return {};
-    std::optional<std::vector<StorageEngine::IndexMetadata>> indexes;
+    if (!supportsProjectedGrouping(select) || !supportsStoredAggregateHeap(schema) || schema.isTemporary) return {};
+    auto where = bindStoredWhere(engine, database, schema, source, select.whereClause.get(), &query);
+    if (!where || !storedIntegerOrNullTests(*where)) return {};
+    // WHERE applies to source rows even when the indexed column isn't
+    // grouped. Only HAVING needs a key present in every grouping set.
+    IntegerRestrictions required;
+    restrictStoredIntegers(required, *where);
     for (const auto* grouped : keys) {
+        if (!select.having) break;
         const auto& key = *grouped;
         if (!storedIntegerField(schema, key.columnOrdinal) || key.sourceOrdinal != source ||
             !integerPageRelation(query, select, key)) continue;
         IntegerPageBounds bounds;
         size_t remaining = maxRangePredicateNodes;
-        const auto type = ExprHelper::canonicalResultTypeName(key.declaredType);
-        constrainGroupingKey(select.whereClause.get(), key, type, query, bounds, remaining);
-        constrainGroupingKey(select.having.get(), key, type, query, bounds, remaining);
-        const auto& column = schema.cols[key.columnOrdinal];
-        if (!bounds.ranges || (column.isNull && bounds.ranges->matchesNull) ||
-            !bounds.applyRanges(schema, key.columnOrdinal)) continue;
-        auto points = enumerateSecondaryKeys(bounds.ranges->intervals);
-        if (points.empty()) continue;
-        if (!indexes) indexes = engine.getIndexMetadata(database, schema.tablename);
-        if (std::any_of(indexes->begin(), indexes->end(), [&](const auto& index) {
-                return index.name == column.dataName && !index.isExpression && index.whereCondition.empty();
-            })) return GroupedSecondaryKeyRead{key.columnOrdinal, std::move(points)};
+        constrainGroupingKey(select.having.get(), key, ExprHelper::canonicalResultTypeName(key.declaredType),
+                             query, bounds, remaining);
+        if (bounds.ranges) intersectRestriction(required, key.columnOrdinal, std::move(*bounds.ranges));
     }
-    return {};
+    return secondaryKeyRead(engine, database, schema, std::move(required));
 }
 
-static std::optional<GroupedSecondaryKeyRead> groupedSecondaryKeyRead(const PreparedSelectState& state,
+static std::optional<SecondaryKeyRead> groupedSecondaryKeyRead(const PreparedSelectState& state,
                                                                      const TableSchema& schema) {
     const auto& select = state.select();
     if ((!select.whereClause && !select.having) || state.sourceContexts || state.executionProvider ||
@@ -10384,6 +10513,22 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
             if (storedAggregates.size() != state->aggregates.size()) aggregateScan = nullptr;
         }
     }
+    IntegerKeyReadOp* aggregateSecondary = nullptr;
+    if (aggregateScan && !sampled && !state->sourceContexts && !state->executionProvider &&
+        !sourceSchema.isTemporary && !dynamic_cast<IntegerKeyReadOp*>(source.get()) &&
+        (select->whereClause || state->aggregates.front().call->filter)) {
+        if (auto read = aggregateSecondaryKeyRead(*engine, dbname, sourceSchema, aggregateWhere, storedAggregates)) {
+            // Counts need only the null bitmap. Copy requested text values
+            // before releasing the index reader's relation lock.
+            std::vector<bool> projected(sourceSchema.len(), false);
+            for (const auto& aggregate : storedAggregates)
+                if (aggregate.input) projected[aggregate.input->ordinal] = true;
+            auto lookup = std::make_unique<IntegerKeyReadOp>(engine, dbname, sourceSchema, read->column,
+                std::move(read->keys), std::move(source), projected);
+            aggregateSecondary = lookup.get();
+            source = std::move(lookup);
+        }
+    }
     OpPtr root = std::move(source);
     if (auto* descriptionCount = dynamic_cast<DescriptionCountOp*>(root.get())) {
         descriptionCount->bindOutput(state);
@@ -10393,7 +10538,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
             root = std::make_unique<PreparedAggregateOp>(std::move(root), state, groupedIntegerScan);
     }
     if (aggregateScan)
-        root = std::make_unique<PreparedStoredAggregateOp>(std::move(root), aggregateScan, state,
+        root = std::make_unique<PreparedStoredAggregateOp>(std::move(root), aggregateScan, aggregateSecondary, state,
             std::move(aggregateWhere), std::move(storedAggregates));
     if(!state->windowStages.empty())root=makePreparedWindowStages(std::move(root),state);
     if (!state->keys.empty() && !orderedWindow) root = std::make_unique<PreparedSortOp>(std::move(root), state);

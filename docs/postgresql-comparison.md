@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 查指定批次后按数量分组
+
+在 2048 行的同一份数据上，每个批次有 8 笔订单。用 `WHERE batch IN (-9,-7,3) GROUP BY qty` 统计各数量的订单数，PostgreSQL 18.6、SQLite 3.51.1 和 DuckDB 2.0.1 都使用批次索引，都返回 8 组，每组 3 笔。换成两个独立的 `FILTER`，分别求第 −10 至 −8 批的数量之和、统计第 −9 和第 3 批的订单数，三者都选择扫描表，结果分别为 108 和 16。
+
+本库可以合并这两项统计需要读取的批次，按索引取 32 行，再单独判断每项条件。多个完整整数索引可用时，可以根据列统计估算匹配行数。仍缺少通用的多列联合估算和多个索引结果的组合。[测试](test-report.md#aggregate-secondary-keys-20261212) · [耗时](performance-report-2026-10-30.md#aggregate-secondary-keys-cost-20261212)
+
 ## 2026-12-12 · 用普通索引定位待汇总的批次
 
 同一张 8192 行的表，按编号分组，用 `HAVING id IN (10,21) AND SUM(qty)>10` 筛选。PostgreSQL 18.6 用索引收集位置，再从表中读 32 行。SQLite 3.51.1 用索引查找这两个编号。DuckDB 2.0.1 在本次查询选择带编号条件的顺序扫描。三者都返回 10 批合计 136、21 批合计 134。[PostgreSQL 位图扫描](https://www.postgresql.org/docs/18/indexes-bitmap-scans.html) · [SQLite 查询优化](https://www.sqlite.org/optoverview.html) · [DuckDB 索引说明](https://duckdb.org/docs/current/guides/performance/indexing)

@@ -805,6 +805,24 @@ ORDER BY morning+evening, "morning+evening";
 
 第二行说明有一个班次算出来是 5 小时，报表上只记了 4 小时。列名中有空格、加号或需要保留的大小写时，用双引号把整个名字括起来。[分组查询测试](test-report.md#grouped-column-identities)
 
+<a id="batch-totals"></a>
+### 统计指定批次的订单
+
+一行代表一笔订单。第一条查询统计第 10 批和第 21 批的订单数，另算第 21 批和第 22 批的总件数。第二条查询按每笔订单的件数分组。
+
+```sql
+CREATE TABLE batch_orders (batch integer, qty integer);
+INSERT INTO batch_orders VALUES (10,2), (10,5), (21,2), (22,8);
+CREATE INDEX batch_orders_batch ON batch_orders(batch);
+SELECT count(*) FILTER (WHERE batch IN (10,21)) AS orders,
+       sum(qty) FILTER (WHERE batch IN (21,22)) AS items
+FROM batch_orders;
+SELECT qty,count(*) AS orders FROM batch_orders
+WHERE batch IN (10,21) GROUP BY qty ORDER BY qty;
+```
+
+第一条查询返回 3 笔订单、10 件商品。第二条查询返回两组，买 2 件的有 2 笔，买 5 件的有 1 笔。小表可能直接扫描整表。[大表实测](performance-report-2026-10-30.md#aggregate-secondary-keys-cost-20261212)
+
 <a id="group-range-with-ties"></a>
 ### 在指定编号范围内找金额最高的订单
 
