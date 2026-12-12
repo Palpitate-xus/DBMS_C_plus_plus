@@ -544,7 +544,7 @@ std::string inferAstResultType(
                 name == "sha512") return "bytea";
             const std::string input = argType(0);
             if (input == "bytea") return "bytea";
-            if ((name == "substring" || name == "substr") &&
+            if ((name == "substring" || name == "substr" || name == "set_bit") &&
                 (input == "bit" || input == "bit varying")) return "bit";
         }
         if (name == "convert_from") return "text";

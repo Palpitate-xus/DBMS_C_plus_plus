@@ -878,6 +878,13 @@ static bool requiresTypedPredicate(const string& sql) {
     const auto* select=parsed.success ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
     if (!select || select->fromClause || select->selectList.size() != 1) return false;
     const auto* expression = select->selectList.front().expr.get();
+    // Compacting a comparison followed by IS NULL joins its numeric
+    // operand to the keyword (e.g. 5isnull), changing the SQL tokens.
+    if (dbms::groupingExpressionContains(expression, [](const dbms::Expr& node) {
+            const auto* op = dynamic_cast<const dbms::UnaryOpExpr*>(&node);
+            return op && (op->op == "IS NULL" || op->op == "IS NOT NULL") &&
+                   dynamic_cast<const dbms::BinaryOpExpr*>(op->operand.get());
+        })) return true;
     return containsPreparedPattern(expression) || containsTypedTimestampLiteral(expression);
 }
 
@@ -9551,21 +9558,29 @@ static bool handleDoBlock(const string& sql, Session& s) {
         return true;
     }
     body = trim(body);
-    if (startsWithKeyword(body, "begin")) {
+    if (startsWithKeyword(toLower(body), "begin")) {
         body = trim(body.substr(5));
-        if (body.size() >= 3 && body.substr(body.size() - 3) == "end") {
+        if (!body.empty() && body.back() == ';') body = trim(body.substr(0, body.size() - 1));
+        if (body.size() >= 3 && toLower(body.substr(body.size() - 3)) == "end" &&
+            (body.size() == 3 || !isSqlIdentChar(body[body.size() - 4])))
             body = trim(body.substr(0, body.size() - 3));
-        } else if (body.size() >= 4 && body.substr(body.size() - 4) == "end;") {
-            body = trim(body.substr(0, body.size() - 4));
-        }
     }
     int executed = 0;
     for (auto stmt : splitTopLevelSemicolon(body)) {
         stmt = trim(stmt);
-        if (stmt.empty() || stmt == "begin" || stmt == "end") continue;
-        if (stmt.size() >= 3 && stmt.substr(stmt.size() - 3) == "end") {
-            stmt = trim(stmt.substr(0, stmt.size() - 3));
-            if (stmt.empty()) continue;
+        if (stmt.empty()) continue;
+        if (startsWithKeyword(toLower(stmt), "raise")) {
+            // Use the same format expansion and severity as a stored body.
+            string result, error, state;
+            auto notice = [](const string& level, const string& message) {
+                if (level == "warning") dbms::emitWarning(message);
+                else if (level == "notice") dbms::emitNotice(message);
+            };
+            if (!dbms::PlPgsql::run("BEGIN " + stmt + "; END", {}, {}, result,
+                                   error, notice, nullptr, nullptr, &state))
+                throw dbms::DbError(state.empty() ? "P0001" : state, error);
+            ++executed;
+            continue;
         }
         bool failed = execute(stmt, s);
         if (failed) return true;

@@ -12456,13 +12456,16 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
         stmt->only = true; ++pos;
     }
     if (pos < tokens.size()) {
-        stmt->tableName = tokens[pos++];
+        // The executor accepts SQL spelling. Fold only unquoted parts,
+        // retaining quotes around identifiers containing dots or spaces.
+        const auto identifier = [](const std::string& token) {
+            return !token.empty() && token.front() == '"' ? token : SQLParser::toLower(token);
+        };
+        stmt->tableName = identifier(tokens[pos++]);
         if (pos < tokens.size() && tokens[pos] == ".") {
             ++pos;
-            if (pos < tokens.size()) {
-                // schema.table; keep qualified name for now
-                stmt->tableName += "." + tokens[pos++];
-            }
+            if (pos == tokens.size()) return nullptr;
+            stmt->tableName += "." + identifier(tokens[pos++]);
         }
     }
 

@@ -1795,7 +1795,8 @@ public:
             }
             static const std::set<std::string> predicates = {"=", "<>", "!=", "<", ">", "<=", ">=",
                 "AND", "OR", "LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE",
-                "SIMILAR TO", "NOT SIMILAR TO", "IN", "NOT IN", "IS DISTINCT FROM", "IS NOT DISTINCT FROM", "@@"};
+                "SIMILAR TO", "NOT SIMILAR TO", "IN", "NOT IN", "IS DISTINCT FROM", "IS NOT DISTINCT FROM", "@@",
+                "&&", "<<=", ">>=", "@>", "<@"};
             static const std::set<std::string> comparisons={"=","<>","!=","<",">","<=",">=","IS DISTINCT FROM","IS NOT DISTINCT FROM"};
             const auto leftBase=ExprHelper::canonicalResultTypeName(left);
             const auto rightBase=ExprHelper::canonicalResultTypeName(right);
