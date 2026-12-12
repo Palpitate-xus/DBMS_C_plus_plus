@@ -622,11 +622,13 @@ def reconnect_ours(server, client):
     server["sock"] = sock
 
 
-def restart_ours_after_crash(server, client):
-    """Kill the test server and reconnect to the same on-disk database."""
+def restart_ours_after_crash(server, client, before_restart=None):
+    """Kill the test server, optionally edit its offline data, and reconnect."""
     old = server["process"]
     old.kill()
     assert old.wait(timeout=10) < 0
+    if before_restart is not None:
+        before_restart()
     server["process"] = subprocess.Popen(old.args, cwd=server["dir"],
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 20

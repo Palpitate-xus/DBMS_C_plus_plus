@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify committed function files and catalog rows after immediate process loss."""
 import csv
+import hashlib
 import socket
 import struct
 import sys
@@ -41,12 +42,12 @@ def exercise(client, sock, server, extended):
             assert (result[0], result[5]) == (rows, oids), (sql, result)
         checks += 1
 
-    def crash():
+    def crash(before_restart=None):
         nonlocal sock
         if server is not None:
             # No intervening SQL command is permitted to publish the catalog
             # after the response we are checking.
-            runner.restart_ours_after_crash(server, client)
+            runner.restart_ours_after_crash(server, client, before_restart)
             sock = server['sock']
 
     def rows(name, bodies):
@@ -156,7 +157,93 @@ def exercise(client, sock, server, extended):
         rows(legacy, [bigint_body])
         scalar(legacy, 9000000000, '3::bigint', 20)
         check(f'DROP FUNCTION {legacy}(bigint)', 'DROP FUNCTION')
+        exercise_old_catalog(check, scalar, crash, server, suffix)
     print('ROUTINE_CATALOG_RECOVERY', suffix, checks, 'PASS', flush=True)
+
+
+def exercise_old_catalog(check, scalar, crash, server, suffix):
+    missing = f'routine_missing_catalog_row_{suffix}'
+    shared = f'routine_shared_catalog_oid_{suffix}'
+    keeper = f'routine_valid_catalog_row_{suffix}'
+    stale = f'routine_stale_catalog_body_{suffix}'
+    linked = f'routine_unresolved_catalog_dependency_{suffix}'
+    renamed = f'routine_refreshed_catalog_body_{suffix}'
+    for name, value in [(missing, 11), (shared, 22), (keeper, 33), (linked, 44)]:
+        check(f'CREATE FUNCTION {name}(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT {value} $$',
+              'CREATE FUNCTION')
+    check(f'CREATE FUNCTION {missing}(x bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT x $$',
+          'CREATE FUNCTION')
+    check(f'CREATE FUNCTION {stale}(x integer) RETURNS integer LANGUAGE sql IMMUTABLE STRICT '
+          'AS $$ SELECT x + 19 $$', 'CREATE FUNCTION')
+    missing_rows = {body: (oid, space, body) for oid, space, body in catalog_rows(server, missing)}
+    old_oid = missing_rows['SELECT 11'][0]
+    shared_oid = catalog_rows(server, shared)[0][0]
+    keeper_row, = catalog_rows(server, keeper)
+    keeper_oid = keeper_row[0]
+    linked_oid = catalog_rows(server, linked)[0][0]
+    stale_row, = catalog_rows(server, stale)
+    stale_oid = stale_row[0]
+    database = Path(server['dir']) / 'info'
+
+    def catalog_faults():
+        catalog = database / 'pg_catalog'
+        proc = catalog / 'pg_proc.cat'
+        rows = []
+        for line in proc.read_text().splitlines(keepends=True):
+            fields = line.split(',')
+            if fields[0] == 'P3':
+                oid = int(fields[1])
+                if oid in (old_oid, shared_oid, linked_oid):
+                    continue
+                if oid == stale_oid:
+                    fields[12], fields[14] = '0', 'v'
+                    fields[-2] = '"' + b'SELECT 0'.hex() + '"'
+                    line = ','.join(fields)
+            rows.append(line)
+        proc.write_text(''.join(rows))
+        depend = catalog / 'pg_depend.cat'
+        omitted = {f'1255,{oid}' for oid in (old_oid, shared_oid)}
+        depend.write_text(''.join(line for line in depend.read_text().splitlines(keepends=True)
+                                  if ','.join(line.split(',', 2)[:2]) not in omitted))
+
+        # A historical allocator could reuse an OID before the routine's
+        # first catalog publication advanced its durable counter.
+        file, = (database / '.funcs/.v3' / b'public'.hex() / shared.encode().hex()).glob('*.func')
+        payload = bytearray(file.read_bytes()[:-32])
+        prefix = b'DBMS_ROUTINE_V3\n'
+        assert payload.startswith(prefix)
+        offset = len(prefix)
+        for _ in range(2):  # encoded schema and name
+            offset += 4 + struct.unpack_from('!I', payload, offset)[0]
+        assert struct.unpack_from('!I', payload, offset)[0] == shared_oid
+        struct.pack_into('!I', payload, offset, keeper_oid)
+        file.write_bytes(payload + hashlib.sha256(payload).digest())
+
+    crash(catalog_faults)
+    check(f'DROP FUNCTION {missing}(integer), {linked}(integer)', None, state='58030')
+    scalar(missing, 11)
+    check(f'ALTER FUNCTION {shared}(integer) RENAME TO unreachable', None, state='58030')
+    scalar(shared, 22)
+    scalar(keeper, 33)
+    assert catalog_rows(server, keeper) == [keeper_row]
+    check(f'DROP FUNCTION {linked}(integer)', None, state='58030')
+    scalar(linked, 44)
+    check(f'DROP FUNCTION {shared}(integer)', 'DROP FUNCTION')
+    check(f'DROP FUNCTION {missing}(integer)', 'DROP FUNCTION')
+    check(f'ALTER FUNCTION {stale}(integer) RENAME TO {renamed}', 'ALTER FUNCTION')
+    crash()
+    scalar(missing, 3, '3::bigint', 20)
+    check(f'DROP FUNCTION {missing}(integer)', None, state='42883')
+    check(f'DROP FUNCTION {shared}(integer)', None, state='42883')
+    assert catalog_rows(server, missing) == [missing_rows['SELECT x']]
+    assert catalog_rows(server, renamed) == [stale_row]
+    assert catalog_rows(server, keeper) == [keeper_row]
+    path = database / 'pg_catalog/pg_proc.cat'
+    with path.open(newline='') as catalog:
+        row, = (row for row in csv.reader(catalog) if row and row[0] == 'P3' and int(row[1]) == stale_oid)
+        assert (row[12], row[14]) == ('1', 'i')
+    scalar(renamed, 22)
+    check(f'DROP FUNCTION {renamed}(integer), {missing}(bigint), {keeper}(integer)', 'DROP FUNCTION')
 
 
 def main():

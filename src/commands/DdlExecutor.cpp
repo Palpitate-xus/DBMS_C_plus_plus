@@ -178,6 +178,49 @@ struct RoutineDdlTarget {
     StorageEngine::UDFInfo scalar;
 };
 
+bool identifiesScalarRoutine(const PgProcRow& row, Oid space, const std::string& name,
+                            const std::vector<uint32_t>& inputs) {
+    return row.prokind == 'f' && row.pronamespace == space &&
+           row.proname == name && row.proargtypes == inputs;
+}
+
+std::optional<Oid> scalarCatalogRowToDrop(CatalogManager& catalog, const RoutineDdlTarget& target,
+                                         const std::string& database) {
+    const Oid oid = target.scalar.oid;
+    const auto space = catalog.getNamespaceByName(target.schema);
+    if (!space)
+        throw DbError("58030", "missing function catalog namespace");
+    const auto row = catalog.getProc(oid);
+    if (row && identifiesScalarRoutine(*row, space->oid, target.name, target.inputs))
+        return oid;
+
+    // Older servers could commit the exact function file without publishing
+    // its catalog row. A subsequent allocation could also reuse its OID.
+    for (const auto& candidate : catalog.getProcsByName(target.name, space->oid)) {
+        if (candidate.proargtypes == target.inputs)
+            throw DbError("58030", "function catalog signature has a different object identifier");
+    }
+    const auto dependencies = catalog.findDepends(PgClassOid_Proc, oid, -1);
+    if (!catalog.findRefs(PgClassOid_Proc, oid, -1).empty() ||
+        (!row && !dependencies.empty()))
+        throw DbError("58030", "missing function catalog row has unresolved dependencies");
+    if (row) {
+        const auto otherSpace = catalog.getNamespace(row->pronamespace);
+        if (row->prokind != 'f' || !otherSpace ||
+            g_engine.getUDFBySignature(database, row->proname, row->proargtypes, otherSpace->nspname).oid != oid)
+            throw DbError("58030", "function file and catalog identify different routines");
+        // The namespace link belongs to the other live definition. Incoming
+        // references or other links cannot be assigned to either file safely.
+        for (const auto& dependency : dependencies) {
+            if (dependency.objsubid != 0 || dependency.refclassid != PgClassOid_Namespace ||
+                dependency.refobjid != row->pronamespace || dependency.refobjsubid != 0 ||
+                dependency.deptype != 'n')
+                throw DbError("58030", "shared function identifier has unresolved dependencies");
+        }
+    }
+    return std::nullopt;
+}
+
 std::vector<uint32_t> routineDdlInputs(const std::vector<std::string>& declarations,
     const Session& session) {
     const auto metadata=g_engine.catalogService().metadataSnapshot(session.currentDB);
@@ -289,15 +332,21 @@ bool dropRoutineDdl(const DropStmt& statement,Session& session,bool procedures) 
             throw DbError("58030", "cannot prepare routine drop rollback");
         transaction.markSnapshotDirty();
     }
-    CatalogManager* changedCatalog = nullptr;
+    CatalogManager* scalarCatalog = nullptr;
+    bool catalogChanged = false;
     for(const auto& target:targets) {
         DBStatus status=DBStatus::TABLE_NOT_FOUND;
         if(target.kind==RoutineDdlTarget::Kind::Scalar) {
+            std::optional<Oid> catalogOid;
+            if (target.scalar.oid) {
+                if (!scalarCatalog) scalarCatalog = &g_engine.catalogService().get(session.currentDB);
+                catalogOid = scalarCatalogRowToDrop(*scalarCatalog, target, session.currentDB);
+            }
             status=g_engine.dropUDFBySignature(session.currentDB,target.name,target.inputs,target.schema);
-            if (status == DBStatus::OK && target.scalar.oid) {
-                if (!changedCatalog) changedCatalog = &g_engine.catalogService().get(session.currentDB);
-                if (!changedCatalog->dropProc(target.scalar.oid))
+            if (status == DBStatus::OK && catalogOid) {
+                if (!scalarCatalog->dropProc(*catalogOid))
                     throw DbError("58030", "cannot remove exact routine catalog row");
+                catalogChanged = true;
             }
         } else if(target.kind==RoutineDdlTarget::Kind::Procedure)
             status=g_engine.dropProcedure(session.currentDB,target.name,target.schema);
@@ -305,7 +354,7 @@ bool dropRoutineDdl(const DropStmt& statement,Session& session,bool procedures) 
         if(status!=DBStatus::OK)throw DbError(status==DBStatus::TABLE_NOT_FOUND?"42883":sqlstateForDBStatus(status),"cannot drop exact routine");
         transaction.recordDrop(target.kind==RoutineDdlTarget::Kind::Procedure?DdlObjectKind::Procedure:DdlObjectKind::Function,target.name,target.schema);
     }
-    if (changedCatalog && !changedCatalog->persistAll())
+    if (catalogChanged && !scalarCatalog->persistAll())
         throw DbError("58030", "could not publish routine catalog removal");
     if(!transaction.commit())return true;
     std::cout<<(procedures?"DROP ROUTINE":"DROP FUNCTION")<<" succeeded"<<std::endl;
@@ -16079,8 +16128,8 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         PgProcRow row;
         if(existing.oid) {
             const auto stored=catalog.getProc(existing.oid);
-            if(!stored || stored->pronamespace!=space->oid || stored->proname!=stmt->funcName ||
-               stored->proargtypes!=functionInputs)throw DbError("58030","routine catalog identity mismatch");
+            if (!stored || !identifiesScalarRoutine(*stored, space->oid, stmt->funcName, functionInputs))
+                throw DbError("58030", "routine catalog identity mismatch");
             row=*stored;
         } else {
             for(const auto& candidate:catalog.getProcsByName(stmt->funcName,space->oid))
@@ -16150,23 +16199,37 @@ bool DdlExecutor::executeAlterFunction(const AlterObjectStmt* stmt,Session& sess
     else if(toLower(tokens[0])=="set" && toLower(tokens[1])=="schema")schema=destination.name;
     else throw DbError("0A000","unsupported ALTER FUNCTION action");
     if(!declarationNamespaceFacts(session.currentDB).count(schema))throw DbError("3F000","destination namespace does not exist");
+    auto& catalog = g_engine.catalogService().get(session.currentDB);
+    const auto space = catalog.getNamespaceByName(schema);
+    if (!space) throw DbError("58030", "destination catalog namespace does not exist");
+    PgProcRow row;
+    if (target->scalar.oid) {
+        const auto originalSpace = catalog.getNamespaceByName(target->schema);
+        const auto stored = catalog.getProc(target->scalar.oid);
+        if (!originalSpace || !stored ||
+            !identifiesScalarRoutine(*stored, originalSpace->oid, target->name, target->inputs))
+            throw DbError("58030", "routine catalog identity mismatch");
+        row = *stored;
+    }
     if (!transaction.prepareSnapshot())
         throw DbError("58030", "cannot prepare routine ALTER rollback");
     transaction.markSnapshotDirty();
     auto moved=g_engine.moveUDF(session.currentDB,target->name,target->inputs,target->schema,name,schema);
-    auto& catalog=g_engine.catalogService().get(session.currentDB);
-    const auto space=catalog.getNamespaceByName(schema);
-    if(!space)throw DbError("3F000","destination catalog namespace does not exist");
-    if(moved.oid) {
-        auto row=catalog.getProc(moved.oid);
-        if(!row)throw DbError("58030","missing altered routine catalog row");
-        row->proname=name;row->pronamespace=space->oid;
-        if(!catalog.updateProc(*row))throw DbError("58030","cannot update altered routine catalog row");
+    // The catalog row may predate a successful replacement by an older
+    // server. Preserve its identity and owner and publish the current file.
+    row.proname = name;
+    row.pronamespace = space->oid;
+    row.proargtypes = moved.paramTypeOids;
+    row.pronargs = static_cast<int16_t>(row.proargtypes.size());
+    row.proargnames = moved.paramNames;
+    row.prorettype = moved.returnTypeOid;
+    row.prosrc = moved.expression;
+    row.provolatile = moved.provolatile;
+    row.proisstrict = moved.strict;
+    row.prolang = moved.language == "plpgsql" ? 16393 : 14;
+    if (row.oid) {
+        if (!catalog.updateProc(row)) throw DbError("58030", "cannot update altered routine catalog row");
     } else {
-        PgProcRow row;row.proname=name;row.pronamespace=space->oid;row.proargtypes=moved.paramTypeOids;
-        row.pronargs=static_cast<int16_t>(row.proargtypes.size());row.proargnames=moved.paramNames;
-        row.prorettype=moved.returnTypeOid;row.prosrc=moved.expression;row.provolatile=moved.provolatile;
-        row.proisstrict=moved.strict;row.prolang=moved.language=="plpgsql"?16393:14;
         row.oid=catalog.createProc(row);
         const auto status=g_engine.createUDF(session.currentDB,name,moved.paramNames,moved.paramTypes,moved.expression,
             moved.provolatile,moved.language,moved.returnType,moved.strict,true,schema,row.oid);

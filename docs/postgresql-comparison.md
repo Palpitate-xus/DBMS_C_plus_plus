@@ -2,6 +2,10 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 升级后核对函数归属
+
+PostgreSQL 大版本升级会创建新的系统表，并在兼容时复用用户数据文件。DuckDB 将 SQL 宏保存在对应的模式下。SQLite 的应用自定义函数随连接注册。本库的旧版函数定义和目录分开存储，因此按输入类型管理函数时还要核对目录记录实际对应的定义。新版可以在有充分记录时清理旧版遗留的定义。[PostgreSQL 升级工具](https://www.postgresql.org/docs/18/pgupgrade.html) · [DuckDB 宏](https://duckdb.org/docs/stable/sql/statements/create_macro) · [SQLite 自定义函数](https://www.sqlite.org/appfunc.html) · [本库实测](test-report.md#routine-old-catalog-20261212)
+
 ## 2026-12-12 · 函数改名或删除后怎样保留结果
 
 PostgreSQL 将函数的信息保存在 `pg_proc`，可按输入类型删除同名定义。DuckDB 将宏作为模式中的 SQL 对象保存。SQLite 的应用自定义函数由应用为每个连接注册。本库将函数体保存在独立文件，提交前更新和写入对应的系统目录，重启后用同一条记录管理函数。[PostgreSQL 系统目录](https://www.postgresql.org/docs/18/catalog-pg-proc.html) · [PostgreSQL 删除语法](https://www.postgresql.org/docs/18/sql-dropfunction.html) · [DuckDB 宏](https://duckdb.org/docs/stable/sql/statements/create_macro) · [SQLite 自定义函数](https://www.sqlite.org/appfunc.html) · [本库实测](test-report.md#routine-catalog-recovery-20261212)

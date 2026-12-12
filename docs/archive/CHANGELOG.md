@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-12 · 客户端能正确识别子查询返回的整数
+
+例如，程序从补货单查到数量后，可以直接把结果当整数读取。
+
+[测试结果](../test-report.md#scalar-subquery-descriptor-20261212) · [耗时对照](../performance-report-2026-10-30.md#scalar-subquery-descriptor-cost-20261212)
+
 ## 2026-12-12 · 查一批商品的补货量时少做重复准备
 
 按编号查找时，符合条件的查询可以直接读补货表。
