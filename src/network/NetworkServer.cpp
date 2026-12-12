@@ -7545,7 +7545,11 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
     const bool hasDomains = std::any_of(table.cols.begin(), table.cols.end(),
         [](const auto& column) { return !column.domainName.empty(); });
     std::map<size_t, std::string> copyTableChecks;
-    StorageEngine::InsertBatchSchema batchSchema;
+    // beginCopyBoundary installed one savepoint for the entire stream.
+    // Conversion rejects return OK before inserting a tuple. Every other
+    // insertion failure aborts COPY, so a per-row savepoint would only
+    // copy the growing set of transaction locks for each successive row.
+    StorageEngine::InsertBatchSchema batchSchema(/*statementHandlesFailure=*/true);
     const auto checkCopyInterrupt = [&]() {
         if (deadline != std::chrono::steady_clock::time_point::max() &&
             std::chrono::steady_clock::now() >= deadline) {

@@ -84,6 +84,79 @@ def main():
             query(f"SELECT id,v FROM {table} ORDER BY id;", expected)
             query(f"DROP TABLE {table};")
             created.remove(table)
+
+        # Cross multiple index leaves and CopyData messages. Failure in the
+        # last message must undo every prior message, even with ON_ERROR.
+        table = "copy_batch_" + uuid.uuid4().hex
+        query(f"CREATE TABLE {table}(id INT PRIMARY KEY,v INT NOT NULL CHECK(v>0))")
+        created.append(table)
+        query(f"CREATE INDEX {table}_v ON {table}(v)")
+        query(f"INSERT INTO {table} VALUES (0,1)")
+
+        def batch(start, suffix, *, error=None, ready=b"I", extended=False, ignore=False):
+            options = " (ON_ERROR ignore, LOG_VERBOSITY silent)" if ignore else ""
+            sql = f"COPY {table}(id,v) FROM STDIN{options}".encode() + b"\0"
+            if extended:
+                sock.sendall(client.typed(b"P", b"\0" + sql + b"\0\0") +
+                             client.typed(b"B", bytes(8)) +
+                             client.typed(b"E", bytes(5)) + client.typed(b"H", b""))
+                assert client.read_message(sock) == (b"1", b"")
+                assert client.read_message(sock) == (b"2", b"")
+            else:
+                sock.sendall(client.typed(b"Q", sql))
+            assert client.read_message(sock) == (b"G", b"\0\0\2" + bytes(4))
+            data = "".join(f"{i}\t{i+1}\n" for i in range(start, start+320)).encode()
+            frames = [client.typed(b"d", data[i:i+173]) for i in range(0, len(data), 173)]
+            frames.extend([client.typed(b"d", suffix), client.typed(b"c", b"")])
+            if extended:
+                frames.append(client.typed(b"S", b""))
+            sock.sendall(b"".join(frames))
+            messages = client.read_until_ready(sock)
+            if error:
+                assert [kind for kind, _ in messages] == [b"E", b"Z"], messages
+                assert runner.decode_wire_result(messages)[1] == error, messages
+            else:
+                assert messages == [(b"C", b"COPY 320\0"), (b"Z", ready)], messages
+            assert messages[-1] == (b"Z", ready), messages
+
+        def verify(last):
+            query(f"SELECT id,v FROM {table} ORDER BY id",
+                  [[str(i), str(i+1)] for i in range(last+1)])
+            query(f"SELECT v FROM {table} WHERE id=320", [["321"]] if last >= 320 else [])
+            query(f"SELECT id FROM {table} WHERE v=257", [["256"]] if last >= 256 else [])
+            query(f"SELECT id FROM {table} WHERE v=641", [])
+
+        batch(1, b"0\t5\n", error="23505")
+        verify(0)
+        batch(1, b"321\t0\n", error="23514", extended=True, ignore=True)
+        verify(0)
+        query("BEGIN")
+        query(f"INSERT INTO {table} VALUES(-1,1)")
+        query("SAVEPOINT before_load")
+        batch(1, b"321\tbad\n10\t11\n", error="23505", ready=b"E", extended=True, ignore=True)
+        query("ROLLBACK TO SAVEPOINT before_load")
+        query(f"SELECT id FROM {table} ORDER BY id", [["-1"], ["0"]])
+        batch(1, b"321\tbad\n", ready=b"T", ignore=True)
+        query(f"SELECT count(*) FROM {table}", [["322"]])
+        query("ROLLBACK TO SAVEPOINT before_load")
+        query(f"SELECT id FROM {table} ORDER BY id", [["-1"], ["0"]])
+        query("ROLLBACK")
+        verify(0)
+        batch(1, b"", extended=True)
+        verify(320)
+        query("BEGIN")
+        batch(321, b"", ready=b"T")
+        query(f"SELECT id FROM {table} WHERE v=641", [["640"]])
+        if reference:
+            query("ROLLBACK")
+        else:
+            runner.restart_ours_after_crash(server, client)
+            sock = server["sock"]
+        verify(320)
+        batch(321, b"641\tbad\n", error="22P02")
+        verify(320)
+        query(f"DROP TABLE {table}")
+        created.remove(table)
         print("[COPY INTEGER INPUT " +
               ("PG18 ORACLE" if reference else "PROTOCOL E2E") + "] passed")
     finally:
