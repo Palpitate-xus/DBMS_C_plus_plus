@@ -1,6 +1,7 @@
 #include "Session.h"
 #include "executor/ExecutionPlan.h"
 #include "expression/prepared_query_execution.h"
+#include "process/RuntimeStats.h"
 #include "test_utils.h"
 #include <cassert>
 #include <iostream>
@@ -66,6 +67,45 @@ std::unique_ptr<PreparedQueryCursor> cursor(std::shared_ptr<Counts> calls,
     QueryRowDescriptor descriptor=integer,bool typed=true) {
     return QueryPlanner::makePreparedCursor(std::make_unique<Probe>(calls,std::move(rows),
         failure,closeFailure,typed),std::move(descriptor));
+}
+
+void checkCorrelatedIntegerLookup(StorageEngine& owner, const std::string& database) {
+    TableSchema keys;
+    keys.tablename = "outer_keys";
+    keys.append(makeIntColumn("id", false, 2, true));
+    assert(owner.createTable(database, keys) == DBStatus::OK);
+    TableSchema lookup;
+    lookup.tablename = "lookup_values";
+    lookup.append(makeIntColumn("id", false, 2, true));
+    lookup.append(makeIntColumn("quantity", false, 2));
+    assert(owner.createTable(database, lookup) == DBStatus::OK);
+    assert(owner.insert(database, lookup.tablename, {{"id", "1"}, {"quantity", "7"}}) == DBStatus::OK);
+    assert(owner.insert(database, lookup.tablename, {{"id", "2"}, {"quantity", "11"}}) == DBStatus::OK);
+
+    auto query = std::make_shared<PreparedQuery>(owner.prepareBoundQuery(database,
+        "SELECT (SELECT v.quantity FROM lookup_values v WHERE v.id=k.id) FROM outer_keys k"));
+    const auto* select = static_cast<const SelectStmt*>(query->ast.get());
+    const auto* child = select->selectList.front().expr->preparedSubquery.get();
+    const auto outer = std::find_if(query->sourceRanges.begin(), query->sourceRanges.end(),
+        [&](const auto& range) { return range.owner == select; });
+    assert(child && outer != query->sourceRanges.end());
+    RowContext caller;
+    caller.setBoundColumn(outer->ordinal, 0, ExprValue("integer", "1"));
+    auto plan = QueryPlanner::buildPreparedQueryPlan(&owner, database, query, child, caller);
+    auto stream = QueryPlanner::makePreparedCursor(std::move(plan), query->statementOutputs.at(child));
+    std::vector<ExprValue> row;
+    assert(stream->supportsRestart());
+    assert(stream->next(row) && row[0].value == "7");
+    caller.setBoundColumn(outer->ordinal, 0, ExprValue("integer", "2"));
+    stream->restart(caller);
+    assert(stream->next(row) && row[0].value == "11" && !stream->next(row));
+    caller.setBoundColumn(outer->ordinal, 0, ExprValue("integer", "", true));
+    stream->restart(caller);
+    assert(!stream->next(row));
+    const auto stats = getRuntimeTableStats(database);
+    const auto counted = std::find_if(stats.begin(), stats.end(),
+        [&](const auto& entry) { return entry.relname == lookup.tablename; });
+    assert(counted != stats.end() && counted->idxScan == 2);
 }
 }
 int main() {
@@ -257,6 +297,8 @@ int main() {
     assert(transactionOwner.currentTxnId()==xid && transactionOwner.currentCommandId()==cid && spiCalls==0);
     assert(after->activeTxnIds==before.activeTxnIds && after->upLimitId==before.upLimitId &&
         after->lowLimitId==before.lowLimitId && calls->closes==1);
-    assert(transactionOwner.rollbackTransaction()==DBStatus::OK);cleanupTestDb(fixture);
+    assert(transactionOwner.rollbackTransaction()==DBStatus::OK);
+    checkCorrelatedIntegerLookup(transactionOwner, database);
+    cleanupTestDb(fixture);
     std::cout<<"[PREPARED QUERY CURSOR] metadata/types/NULL/demand/AST ownership/error priority/close once passed\n";
 }

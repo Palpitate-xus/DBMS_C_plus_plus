@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Use current row integers in physical primary key lookups",
+      "gap_ids": ["DML-04", "OPT-06"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/with_merge_protocol_e2e_test.py", "tests/prepared_query_cursor_test.cpp"],
+      "verification": [
+        "Exercise an actual reopened cursor and assert two index accesses for two distinct keys and no result for a NULL key.",
+        "Compare reversed equality, adjacent bigint keys at the upper boundary, the minimum bigint, missing and NULL keys, older snapshots, own writes, rollback and the local forced restart result against PostgreSQL 18.6 protocol fixtures.",
+        "With 24 updates and 1024 lookup rows, median command time was 1643.644 to 302.381 ms and 1792.642 to 345.924 ms in two 13-sample comparisons. Each build read 24576 lookup rows. The stored integer filter avoided evaluating the full predicate for nonmatching candidates.",
+        "The ordinary SELECT comparison still rescanned the lookup table. General correlated query rewrite and index use across all query execution paths remain incomplete."
+      ]
+    },
+    {
       "issue": "2026-12-12 Use outer WITH results in MERGE UPDATE assignments",
       "gap_ids": ["DML-04", "QRY-13"],
       "status": "partial",

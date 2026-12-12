@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 用当前行的编号查另一张表
+
+PostgreSQL 的执行计划示例展示了怎样把外表的列值传给内表索引，每次查当前编号。SQLite 的示例也在依赖外层行的子查询中按该值查索引。DuckDB 可以把这类子查询改写为连接，一次处理多行。[PostgreSQL 执行计划](https://www.postgresql.org/docs/18/using-explain.html) · [SQLite 子查询计划](https://www.sqlite.org/eqp.html#subqueries) · [DuckDB 子查询改写](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)
+
+本库给已绑定的单列整数主键查询传入当前行的编号。索引适用于事务可见的数据时，按编号定位；还可以在扫描表时先比较存储的整数，再交给原查询核对。批量改写相关子查询为连接仍有待实现。[验证](test-report.md#correlated-primary-lookup-20261212) · [测量](performance-report-2026-10-30.md#correlated-primary-lookup-cost-20261212)
+
 ## 2026-12-12 · 合并更新时读取另一份清单
 
 PostgreSQL 的 `MERGE ... UPDATE SET` 可以用子查询给一列或多列赋值。零行结果赋 SQL 空值，多行结果报错。SQLite 也支持用查询结果给一组列赋值，并区分逐行执行的相关子查询与只执行一次的非相关子查询。DuckDB 文档用按当前行传参解释相关子查询。[PostgreSQL MERGE](https://www.postgresql.org/docs/18/sql-merge.html#SQL-MERGE-PARAMETERS) · [SQLite 子查询](https://www.sqlite.org/lang_expr.html#subquery_expressions) · [DuckDB 相关子查询](https://duckdb.org/docs/1.5/sql/expressions/subqueries#correlated-subqueries)

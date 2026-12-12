@@ -3,9 +3,51 @@
 
 import socket
 import sys
+from contextlib import closing
 
 from compat import pg_diff_runner as runner
 from session_setting_functions_protocol_e2e_test import Wire
+
+
+PHYSICAL_LOOKUP_MERGE = """WITH input(id,k) AS (VALUES
+        (1,'9223372036854775806'::bigint), (2,'9223372036854775807'::bigint),
+        (3,'-9223372036854775808'::bigint), (4,0::bigint), (5,NULL::bigint))
+    MERGE INTO lookup_stock t USING input s ON t.id=s.id
+    WHEN MATCHED THEN UPDATE SET qty=(SELECT m.delta FROM lookup_moves m WHERE s.k=m.id)"""
+
+
+def exercise_physical_lookup(wire, peer):
+    q = wire.command
+    q("CREATE TABLE lookup_stock(id int PRIMARY KEY, qty int)", "CREATE TABLE")
+    q("INSERT INTO lookup_stock VALUES(1,0),(2,0),(3,0),(4,0),(5,0)", "INSERT 0 5")
+    q("CREATE TABLE lookup_moves(id bigint PRIMARY KEY, delta int)", "CREATE TABLE")
+    q("""INSERT INTO lookup_moves VALUES ('9223372036854775806',11),
+        ('9223372036854775807',22),('-9223372036854775808',33)""", "INSERT 0 3")
+
+    def stock(first_quantity, ready=b"I"):
+        wire.query("SELECT id,qty FROM lookup_stock ORDER BY id", tag="SELECT 5", ready=ready,
+                   rows=[("1", first_quantity), ("2", "22"), ("3", "33"), ("4", None), ("5", None)])
+
+    q(PHYSICAL_LOOKUP_MERGE, "MERGE 5")
+    stock("11")
+    q("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    lookup = "SELECT delta FROM lookup_moves WHERE id='9223372036854775806'::bigint"
+    wire.query("SELECT qty FROM lookup_stock WHERE id=1", rows=[("11",)], ready=b"T")
+    peer.command("UPDATE lookup_moves SET delta=111 WHERE id='9223372036854775806'::bigint", "UPDATE 1")
+    q(PHYSICAL_LOOKUP_MERGE, "MERGE 5", b"T")
+    stock("11", b"T")
+    q("ROLLBACK", "ROLLBACK")
+
+    q("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
+    q("UPDATE lookup_moves SET delta=222 WHERE id='9223372036854775806'::bigint", "UPDATE 1", b"T")
+    q(PHYSICAL_LOOKUP_MERGE, "MERGE 5", b"T")
+    stock("222", b"T")
+    q("ROLLBACK", "ROLLBACK")
+    stock("11")
+    wire.query(lookup, rows=[("111",)])
+    wire.query("""SELECT m.id,(SELECT v.delta FROM lookup_moves v WHERE v.id=m.id) AS delta
+        FROM lookup_moves m ORDER BY m.id""", tag="SELECT 3",
+        rows=[("-9223372036854775808", "33"), ("9223372036854775806", "111"), ("9223372036854775807", "22")])
 
 
 def exercise_assignments(wire):
@@ -175,7 +217,16 @@ def main():
         sock = server["sock"]
     try:
         wire = Wire(client, sock, extended="--extended" in args)
+        peer_address = (host, port) if reference else ("127.0.0.1", server["port"])
+        with closing(socket.create_connection(peer_address, timeout=runner.wire_timeout())) as peer:
+            if reference:
+                client.startup_reference(peer, user, database, password)
+            else:
+                client.startup(peer, "alice", "info")
+            exercise_physical_lookup(wire, Wire(client, peer, extended=wire.extended))
         exercise(wire)
+        wire.command(PHYSICAL_LOOKUP_MERGE, "MERGE 5", b"T")
+        wire.query("SELECT qty FROM lookup_stock WHERE id=1", rows=[("111",)], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -187,6 +238,8 @@ def main():
         wire.query("SELECT id,qty FROM assignment_events", rows=[("4", "15")])
         wire.query("SELECT id,qty FROM assignment_stock ORDER BY id", tag="SELECT 3",
                    rows=[("1", "15"), ("2", "26"), ("3", "4")])
+        wire.query("SELECT qty FROM lookup_stock WHERE id=1", rows=[("11",)])
+        wire.query("SELECT delta FROM lookup_moves WHERE id='9223372036854775806'::bigint", rows=[("111",)])
         wire.query("SELECT save_cte_stock(15,7) AS v", rows=[("7",)], fields=[("v", 23)])
         if wire.extended:
             parameterized = """WITH src AS (SELECT $1::int AS id, $2::int AS qty)

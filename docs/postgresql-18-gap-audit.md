@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 用当前行的编号查主键
+
+已绑定的物理游标在每次读取时取当前编号，在可使用索引的事务中查单列整数主键。合并在索引不能代表事务所见数据时仍扫描表，先比较存储的整数以减少后续求值。`DML-04` 和 `OPT-06` 保持部分实现。普通查询的其他执行路径仍可能为每个编号重新扫描表。[测试](test-report.md#correlated-primary-lookup-20261212) · [性能](performance-report-2026-10-30.md#correlated-primary-lookup-cost-20261212)
+
 ## 2026-12-12 · 合并更新可查询外层 `WITH`
 
 受测的合并更新可接收外层 `WITH` 的读结果和前置写入的 `RETURNING`。测试覆盖相关引用、非相关结果复用、行数和列数错误、保存点及异常重启。`DML-04` 和 `QRY-13` 保持部分实现。`EXPLAIN WITH ... MERGE` 与多行 `RETURNING INTO` 提前停止求值仍有缺口。[测试](test-report.md#with-merge-assignment-20261212) · [性能](performance-report-2026-10-30.md#with-merge-assignment-cost-20261212)

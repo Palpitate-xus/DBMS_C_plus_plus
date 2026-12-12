@@ -5733,11 +5733,20 @@ static OpPtr literalBrinTableSource(StorageEngine* engine, const std::string& da
 // Reuse IndexScan's checked heap/MVCC/NULL access and keep the conservative
 // heap path whenever current-version indexes cannot serve the snapshot.
 class PreparedParameterIndexScanOp final : public Operator {
+public:
+    struct CorrelatedKey {
+        std::weak_ptr<PreparedSelectState> state;
+        size_t outerSource, outerColumn, innerColumn;
+        StoredIntegerField field;
+    };
+
+private:
     StorageEngine* engine_;
     std::string database_, table_, column_, type_;
     std::shared_ptr<PreparedQuery> query_;
     size_t slot_;
     uint64_t relationId_;
+    std::optional<CorrelatedKey> correlated_;
     OpPtr fallback_, heapFilter_;
     std::unique_ptr<IndexScanOp> index_;
     Operator* active_ = nullptr;
@@ -5746,6 +5755,9 @@ class PreparedParameterIndexScanOp final : public Operator {
     bool sameKey(const TableSchema& schema) const {
         if (schema.partitionType != TableSchema::PartitionType::None ||
             (type_ != "timetz" && !isSingleColumnPrimaryKey(schema, column_))) return false;
+        if (correlated_ && (schema.physicalRelationId != relationId_ ||
+            schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
+            !(storedIntegerField(schema, correlated_->innerColumn) == correlated_->field))) return false;
         const Column* key = nullptr;
         for (size_t i = 0; i < schema.len(); ++i) {
             if (schema.cols[i].generatedKind == 'v') return false;
@@ -5757,20 +5769,30 @@ class PreparedParameterIndexScanOp final : public Operator {
         return type_ != "timetz" || (schema.physicalRelationId == relationId_ &&
             completeStoredZonedClockIndex(*engine_, database_, schema, *key));
     }
-    bool key(std::string& value) const {
-        if (slot_ >= query_->parameters.size()) return false;
-        const auto& input = query_->parameters[slot_];
-        if (input.isNull || ExprHelper::canonicalResultTypeName(input.typeName) != type_)
+    bool key(std::string& value, int64_t& integer) const {
+        const auto state = correlated_ ? correlated_->state.lock() : nullptr;
+        const ExprValue* input = nullptr;
+        if (correlated_) {
+            if (!state) return false;
+            const auto source = correlated_->outerSource;
+            const auto column = correlated_->outerColumn;
+            const auto& row = state->outerRow;
+            // A projected row can hide a volatile expression in a writable view.
+            if (row.projectedSource(source) || row.generatedBound(source, column)) return false;
+            input = row.findBoundColumn(source, column);
+        } else if (slot_ < query_->parameters.size()) {
+            input = &query_->parameters[slot_];
+        }
+        if (!input || input->isNull || ExprHelper::canonicalResultTypeName(input->typeName) != type_)
             return false;
         if (type_ == "timetz") {
-            if (!temporal_storage_detail::parseZonedClock(input.value)) return false;
-            value = input.value;
+            if (!temporal_storage_detail::parseZonedClock(input->value)) return false;
+            value = input->value;
             return true;
         }
-        int64_t integer = 0;
-        const auto parsed = std::from_chars(input.value.data(),
-            input.value.data() + input.value.size(), integer);
-        if (parsed.ec != std::errc{} || parsed.ptr != input.value.data() + input.value.size())
+        const auto* end = input->value.data() + input->value.size();
+        const auto parsed = std::from_chars(input->value.data(), end, integer);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
             return false;
         if ((type_ == "smallint" && (integer < -32768 || integer > 32767)) ||
             (type_ == "integer" && (integer < INT32_MIN || integer > INT32_MAX))) return false;
@@ -5781,10 +5803,11 @@ public:
     PreparedParameterIndexScanOp(StorageEngine* engine, std::string database,
         std::string table, std::string column, std::string type,
         std::shared_ptr<PreparedQuery> query, size_t slot, OpPtr fallback,
-        uint64_t relationId = 0)
+        uint64_t relationId = 0, std::optional<CorrelatedKey> correlated = {})
         : engine_(engine), database_(std::move(database)), table_(std::move(table)),
           column_(std::move(column)), type_(std::move(type)), query_(std::move(query)),
-          slot_(slot), relationId_(relationId), fallback_(std::move(fallback)) {}
+          slot_(slot), relationId_(relationId), correlated_(std::move(correlated)),
+          fallback_(std::move(fallback)) {}
     ~PreparedParameterIndexScanOp() override {
         if (opened_) try { close(); } catch (...) {}
     }
@@ -5796,13 +5819,18 @@ public:
         const auto schema = engine_->getTableSchema(database_, table_);
         engine_->noteQuerySnapshot();
         std::string value;
+        int64_t integer = 0;
         const auto fence = engine_->indexReadSnapshotFence(database_);
-        const bool usableKey = sameKey(schema) && key(value) &&
+        const bool usableKey = sameKey(schema) && key(value, integer) &&
             engine_->getInheritedChildren(database_, table_).empty();
-        if (fence && usableKey &&
-            engine_->getIsolationLevel() != IsolationLevel::SERIALIZABLE &&
-            !engine_->rlsAppliesTo(database_, table_)) {
-            index_ = std::make_unique<IndexScanOp>(engine_, database_, table_, column_, value);
+        const bool canProbe = fence && usableKey && engine_->getIsolationLevel() != IsolationLevel::SERIALIZABLE;
+        const bool policyApplies = (canProbe || (correlated_ && usableKey)) && engine_->rlsAppliesTo(database_, table_);
+        if (canProbe && !policyApplies) {
+            const auto* tree = correlated_ ? engine_->getPKIndex(database_, table_) : nullptr;
+            if (!correlated_ || (tree && tree->isOpen()))
+                index_ = std::make_unique<IndexScanOp>(engine_, database_, table_, column_, value);
+        }
+        if (index_) {
             active_ = index_.get();
             if (!active_->open()) return propagateChildError(active_, "parameter index source failed");
             if (engine_->indexReadSnapshotFence(database_) == fence &&
@@ -5812,7 +5840,13 @@ public:
             if (type_ == "timetz") index_.reset();
         }
         usedFallback_ = true;
-        if (usableKey) {
+        if (usableKey && correlated_ && !policyApplies && supportsStoredHeapPredicate(schema)) {
+            const auto column = correlated_->innerColumn;
+            StoredPredicates predicates{{column, column_, schema.cols[column].dataType,
+                StoredPredicate::Input::Integer, StoredComparison::Equal, integer, correlated_->field}};
+            heapFilter_ = std::make_unique<StoredFilterScanOp>(*engine_, database_, schema, nullptr,
+                std::move(predicates), std::make_unique<TableScanOp>(engine_, database_, table_));
+        } else if (usableKey && !correlated_) {
             // Old/overlapping snapshots still scan the visible heap. Apply
             // the same proven equality before the legacy typed
             // predicate rebuilds a full expression context for each row.
@@ -7940,7 +7974,8 @@ std::vector<PreparedViewIntegerFilter> preparedViewIntegerFilters(const Prepared
 
 static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::string& database,
     const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
-    const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns) {
+    const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns,
+    const std::shared_ptr<PreparedSelectState>& state) {
     const auto* physical = dynamic_cast<const TableScanOp*>(source.get());
     if (auto narrowed = preparedCompositePrimarySource(engine, database, query, *select, schema, source, false))
         return narrowed;
@@ -8009,7 +8044,7 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
         return heap();
     const auto* column = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
     const Expr* input = equality->right.get();
-    if (!column) {
+    if (!column || (state && column->binding && column->binding->scopeDepth)) {
         column = dynamic_cast<const ColumnRefExpr*>(equality->right.get());
         input = equality->left.get();
     }
@@ -8039,6 +8074,24 @@ static OpPtr makePreparedBaseTableSource(StorageEngine* engine, const std::strin
             !select->locking.empty() || !completeStoredZonedClockIndex(*engine, database, schema, key)) return heap();
     } else if ((type != "smallint" && type != "integer" && type != "bigint") ||
                !isSingleColumnPrimaryKey(schema, key.dataName)) return heap();
+    if (const auto* outer = dynamic_cast<const ColumnRefExpr*>(input)) {
+        if (!state || zonedClock || !select->locking.empty() ||
+            typeid(*physical) != typeid(TableScanOp) || table != schema.tablename ||
+            !schema.physicalRelationId || schema.isTemporary || schema.formatVersion != DATA_FILE_FORMAT_VERSION ||
+            !integerPageRelation(*query, *select, *column->binding) ||
+            column->generatedRead || column->generatedBaseDeclaration ||
+            !outer->binding || !outer->binding->scopeDepth || outer->binding->mergedUsing ||
+            outer->generatedRead || outer->generatedBaseDeclaration ||
+            ExprHelper::canonicalResultTypeName(outer->binding->declaredType) != type ||
+            outer->binding->typeOid != column->binding->typeOid) return heap();
+        const auto local = column->binding->columnOrdinal;
+        const auto field = storedIntegerField(schema, local);
+        if (!field) return heap();
+        const auto& bound = *outer->binding;
+        return std::make_unique<PreparedParameterIndexScanOp>(engine, database, table, key.dataName,
+            type, query, 0, std::move(source), schema.physicalRelationId,
+            PreparedParameterIndexScanOp::CorrelatedKey{state, bound.sourceOrdinal, bound.columnOrdinal, local, *field});
+    }
     if (!parameter) {
         std::optional<ExprValue> value;
         if (zonedClock) {
@@ -8137,10 +8190,12 @@ std::optional<PrimaryKeyExtrema> primaryKeyExtremaTargets(const SelectStmt& sele
 static OpPtr makePreparedTableSource(StorageEngine* engine, const std::string& database,
     const std::shared_ptr<PreparedQuery>& query, SelectStmt* select,
     const TableSchema& schema, OpPtr source, const std::vector<bool>& projectedColumns,
-    const std::vector<PreparedViewIntegerFilter>& viewFilters = {}) {
+    const std::vector<PreparedViewIntegerFilter>& viewFilters = {},
+    const std::shared_ptr<PreparedSelectState>& state = {}) {
     const bool plainScan = typeid(*source) == typeid(TableScanOp) &&
         static_cast<const TableScanOp&>(*source).tableName() == schema.tablename;
-    auto fallback = makePreparedBaseTableSource(engine, database, query, select, schema, std::move(source), projectedColumns);
+    auto fallback = makePreparedBaseTableSource(engine, database, query, select, schema,
+        std::move(source), projectedColumns, state);
     if (!plainScan) return fallback;
     if (viewFilters.empty() && query->ast.get() == select) {
         if (const auto extrema = primaryKeyExtremaTargets(*select, &schema)) {
@@ -9152,7 +9207,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     if (state->groupSets.empty() && typeid(*source) == typeid(TableScanOp))
         state->projectedPhysicalColumns = projectedIndexReadColumns(*state);
     source = makePreparedTableSource(engine, dbname, state->query, select,
-                                    sourceSchema, std::move(source), state->projectedPhysicalColumns);
+                                    sourceSchema, std::move(source), state->projectedPhysicalColumns, {}, state);
     const auto* btreeSource = dynamic_cast<const StoredBtreeRangeScanOp*>(source.get());
     if (!dynamic_cast<const IntegerPrimaryKeyPageOp*>(source.get()) &&
         !(btreeSource && btreeSource->projectsStoredColumns())) state->projectedPhysicalColumns.clear();
