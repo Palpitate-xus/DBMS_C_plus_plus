@@ -4,6 +4,41 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="delete-returning-demand-cost-20261212"></a>
+
+## 2026-12-12 · 函数收到第二条删除结果后提前结束
+
+对照 `3ebcd8c2` 与本次版本，均用 GCC 13.3、C++17 和 `-O0`。表中有 128 行，分别测量匹配两行和全部 128 行时的错误请求耗时。筛选条件调用序列，用来核对实际检查过的行数。把下例中的 `id>0` 改为 `id<=2` 即可重跑两行对照。
+
+```sql
+CREATE TABLE demand_bench(id integer PRIMARY KEY, qty bigint);
+INSERT INTO demand_bench SELECT i,0 FROM generate_series(1,128) AS g(i);
+CREATE SEQUENCE demand_sequence;
+CREATE FUNCTION demand_bench_128() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE v bigint;
+BEGIN
+  DELETE FROM demand_bench WHERE id>0 AND nextval('demand_sequence')>0
+    RETURNING qty INTO v;
+  RETURN v;
+END $$;
+SELECT demand_bench_128();
+```
+
+每组预热三次，交替测两版各 15 次，从发送请求计时到收到客户端可继续发请求的消息。普通协议固定在逻辑 CPU 43，扩展协议固定在 CPU 41。每次核对 `P0003`，每组结束后核对序列增量及表内原有的 128 条记录。PostgreSQL 18.6 在 CPU 42 上测普通协议。
+
+| 匹配行数和版本 | 普通协议 CPU 43（毫秒） | 扩展协议 CPU 41（毫秒） |
+| --- | ---: | ---: |
+| 两行，旧版 | 112.009（82.227–239.197） | 145.358（113.995–293.839） |
+| 两行，本次 | 113.835（91.073–252.089） | 127.984（99.156–263.579） |
+| 128 行，旧版 | 4,498.319（2,826.836–5,386.048） | 4,637.813（3,175.193–5,324.348） |
+| 128 行，本次 | 159.585（114.683–263.821） | 184.708（141.581–303.165） |
+
+表中为中位数及实测范围。匹配 128 行时，旧版每次执行 128 次序列筛选，新版执行两次。两行对照都执行两次，耗时范围重叠。新版仍收集候选记录，省下的是后续筛选、加行锁、删除和回滚。PostgreSQL 18.6 的普通协议两组中位数分别为 0.346 和 0.343 毫秒，序列都只调用两次。
+
+在普通 SQL 的对照里，同一张表执行 `DELETE FROM demand_bench WHERE id>0 RETURNING id`，核对返回全部 128 行。预热三次后在逻辑 CPU 44 上交替测两版各 15 次，每次在计时外开启和回滚事务。旧版耗时中位数为 104.703 毫秒，范围为 92.919–130.683 毫秒。新版中位数为 101.566 毫秒，范围为 92.166–118.184 毫秒。
+
+[正确性和恢复测试](test-report.md#delete-returning-demand-20261212)
+
 <a id="update-returning-demand-cost-20261212"></a>
 
 ## 2026-12-12 · 函数收到第二条更新结果后提前结束

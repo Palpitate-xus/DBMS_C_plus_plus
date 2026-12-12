@@ -816,6 +816,7 @@ public:
         // A target-only UPDATE may deliver each completed row before
         // examining the next candidate. False ends the statement's row loop.
         std::function<bool(const SqlRow&, const SqlRow&, const OwningRowImagePtr&)> receiveUpdatedRow;
+        std::function<bool(const SqlRow&, const OwningRowImagePtr&)> receiveDeletedRow;
         std::function<void(int64_t)> suppressedUpdate;
         size_t* suppressedDeletes = nullptr;
         // An actual typed assignment producer may retain already converted

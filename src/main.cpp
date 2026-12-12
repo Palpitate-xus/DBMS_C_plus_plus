@@ -23116,7 +23116,7 @@ public:
                 while(readCte(cte.query.get(),index++,row,queryFrames_)){}
             }
     }
-    dbms::DmlResult runDml() {
+    dbms::DmlResult runDml(size_t returningLimit = 0) {
         auto* statement=query_->ast.get();
         if(!dynamic_cast<dbms::InsertStmt*>(statement) && !dynamic_cast<dbms::UpdateStmt*>(statement) &&
            !dynamic_cast<dbms::DeleteStmt*>(statement))
@@ -23124,7 +23124,7 @@ public:
         const Frames frames;
         validate(statement,frames,true);
         return dbms::executeAtomicDmlUnit(session_,[&]{
-            return dbms::executeBoundDml(statement,session_,query_,reader(frames),mutationSourceFactory(frames),cursorFactory(frames),true);
+            return dbms::executeBoundDml(statement,session_,query_,reader(frames),mutationSourceFactory(frames),cursorFactory(frames),true,returningLimit);
         });
     }
     dbms::DmlResult run() {
@@ -23765,7 +23765,7 @@ static bool handlePreparedDelete(const string& rawSql,Session& session,bool& han
         if(range.owner==query->ast.get() && !range.source && range.viewQuery)
             return false; // The typed INSTEAD OF trigger boundary owns views.
     PreparedWithDmlRuntime runtime(session,std::move(query));
-    auto result=runtime.runDml();
+    auto result=runtime.runDml(currentQueryRowDemand());
     for(const auto& name:result.columns)cout<<name<<' ';
     if(!result.columns.empty())cout<<'\n';
     for(size_t i=0;i<result.rows.size();++i) {

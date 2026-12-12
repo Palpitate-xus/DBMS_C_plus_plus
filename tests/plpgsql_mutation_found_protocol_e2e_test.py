@@ -350,6 +350,118 @@ def verify_update_returning_demand(wire, peer):
     return query, unchanged
 
 
+def verify_delete_returning_demand(wire, peer):
+    q = wire.command
+    q("CREATE TABLE delete_demand(id int PRIMARY KEY, qty bigint)", "CREATE TABLE")
+    q("CREATE INDEX delete_demand_qty_idx ON delete_demand(qty)", "CREATE INDEX")
+    q("INSERT INTO delete_demand VALUES (1,10),(2,20),(3,30),(4,40)", "INSERT 0 4")
+    q("CREATE TABLE delete_demand_child(id int PRIMARY KEY, parent int REFERENCES delete_demand(id))",
+      "CREATE TABLE")
+    q("INSERT INTO delete_demand_child VALUES (1,3)", "INSERT 0 1")
+    for name in ("delete_predicate", "delete_result", "delete_before", "delete_after", "delete_transition"):
+        q(f"CREATE SEQUENCE {name}", "CREATE SEQUENCE")
+    query = "SELECT id,qty FROM delete_demand ORDER BY id"
+    unchanged = [("1", "10"), ("2", "20"), ("3", "30"), ("4", "40")]
+    q("""CREATE FUNCTION demand_delete() RETURNS bigint LANGUAGE plpgsql AS $$
+        DECLARE n bigint;
+        BEGIN
+          DELETE FROM delete_demand WHERE nextval('delete_predicate')>0
+            RETURNING nextval('delete_result') INTO n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    calls = "SELECT currval('delete_predicate'),currval('delete_result')"
+    wire.query("SELECT demand_delete()", tag=None, state="P0003")
+    wire.query(calls, rows=[("2", "2")])
+    wire.query(query, rows=unchanged, tag="SELECT 4")
+
+    # References to the actual prefix still raise an FK error, after the
+    # RETURNING projections for that prefix have executed.
+    q("UPDATE delete_demand_child SET parent=2", "UPDATE 1")
+    wire.query("SELECT demand_delete()", tag=None, state="23503")
+    wire.query(calls, rows=[("4", "4")])
+    wire.query(query, rows=unchanged, tag="SELECT 4")
+    q("UPDATE delete_demand_child SET parent=3", "UPDATE 1")
+
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("UPDATE delete_demand SET qty=qty+100 WHERE id=3", "UPDATE 1", b"T")
+    q("SET lock_timeout='2s'", "SET")
+    wire.query("SELECT demand_delete()", tag=None, state="P0003")
+    q("RESET lock_timeout", "RESET")
+    peer.command("ROLLBACK", "ROLLBACK")
+    wire.query(calls, rows=[("6", "6")])
+
+    q("""CREATE FUNCTION demand_delete_error(bad int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          DELETE FROM delete_demand RETURNING 10/(bad-id) INTO n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_delete_error(3)", tag=None, state="P0003")
+    wire.query("SELECT demand_delete_error(2)", tag=None, state="22012")
+
+    q("""CREATE FUNCTION demand_restore_deleted(wanted int) RETURNS int LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO delete_demand VALUES (wanted,99); RETURN wanted; END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION demand_delete_once(wanted int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          DELETE FROM delete_demand WHERE id=wanted RETURNING demand_restore_deleted(id) INTO STRICT n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    wire.query("SELECT demand_delete_once(99)", tag=None, state="P0002")
+    q("BEGIN", "BEGIN", b"T")
+    q("SAVEPOINT before_delete_demand", "SAVEPOINT", b"T")
+    wire.query("SELECT demand_delete()", tag=None, state="P0003", ready=b"E")
+    q("ROLLBACK TO SAVEPOINT before_delete_demand", "ROLLBACK", b"T")
+    wire.query("SELECT demand_delete_once(1)", rows=[("1",)], ready=b"T")
+    wire.query("SELECT qty FROM delete_demand WHERE id=1", rows=[("99",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+    wire.query(query, rows=unchanged, tag="SELECT 4")
+    q("DELETE FROM delete_demand_child", "DELETE 1")
+
+    q("""CREATE FUNCTION delete_demand_before() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM nextval('delete_before');
+          IF OLD.id=1 THEN RETURN NULL; END IF;
+          RETURN OLD;
+        END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION delete_demand_after() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM nextval('delete_after'); RETURN NULL; END $$""", "CREATE FUNCTION")
+    q("""CREATE FUNCTION delete_demand_transition() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE n bigint;
+        BEGIN
+          SELECT count(*) INTO n FROM removed;
+          PERFORM setval('delete_transition',n);
+          RETURN NULL;
+        END $$""", "CREATE FUNCTION")
+    q("CREATE TRIGGER demand_before BEFORE DELETE ON delete_demand "
+      "FOR EACH ROW EXECUTE FUNCTION delete_demand_before()", "CREATE TRIGGER")
+    q("CREATE TRIGGER demand_after AFTER DELETE ON delete_demand "
+      "FOR EACH ROW EXECUTE FUNCTION delete_demand_after()", "CREATE TRIGGER")
+    q("CREATE TRIGGER demand_transition AFTER DELETE ON delete_demand REFERENCING OLD TABLE AS removed "
+      "FOR EACH STATEMENT EXECUTE FUNCTION delete_demand_transition()", "CREATE TRIGGER")
+    transition = "SELECT currval('delete_transition')"
+    wire.query("SELECT nextval('delete_transition')", rows=[("1",)])
+    wire.query("SELECT setval('delete_transition',9)", rows=[("9",)])
+    wire.query("SELECT demand_delete()", tag=None, state="P0003")
+    wire.query("SELECT currval('delete_before'),currval('delete_after')", rows=[("3", "2")])
+    wire.query(transition, rows=[("9",)])
+    wire.query(query, rows=unchanged, tag="SELECT 4")
+    q("BEGIN", "BEGIN", b"T")
+    wire.query("SELECT demand_delete_once(2)", rows=[("2",)], ready=b"T")
+    wire.query(transition, rows=[("1",)], ready=b"T")
+    wire.query("DELETE FROM delete_demand RETURNING 1", tag="DELETE 3",
+               rows=[("1",), ("1",), ("1",)], ready=b"T")
+    wire.query(transition, rows=[("3",)], ready=b"T")
+    q("ROLLBACK", "ROLLBACK")
+    q("""CREATE FUNCTION demand_delete_single(wanted int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE n int;
+        BEGIN
+          DELETE FROM delete_demand WHERE id=wanted RETURNING id INTO STRICT n;
+          RETURN n;
+        END $$""", "CREATE FUNCTION")
+    return query, unchanged
+
+
 def main():
     args = set(sys.argv[1:])
     assert args <= {"--reference18", "--extended"}, args
@@ -374,8 +486,12 @@ def main():
                 client.startup(peer_sock, "alice", "info")
             else:
                 client.startup_reference(peer_sock, user, database, password)
-            update_query, original_updates = verify_update_returning_demand(wire, Wire(client, peer_sock, wire.extended))
+            peer = Wire(client, peer_sock, wire.extended)
+            update_query, original_updates = verify_update_returning_demand(wire, peer)
+            delete_query, original_deletes = verify_delete_returning_demand(wire, peer)
         query, rows, merged, merged_rows = verify(wire)
+        wire.query("SELECT demand_delete_single(2)", rows=[("2",)], ready=b"T")
+        wire.query("SELECT id FROM delete_demand WHERE qty=20", tag="SELECT 0", rows=[], ready=b"T")
         if server:
             runner.restart_ours_after_crash(server, client)
             wire.sock = server["sock"]
@@ -386,6 +502,8 @@ def main():
         wire.query("SELECT id,qty FROM returning_demand ORDER BY id", rows=[("1", "10")])
         wire.query(update_query, rows=original_updates, tag="SELECT 4")
         wire.query("SELECT id FROM update_demand WHERE qty=20", rows=[("2",)])
+        wire.query(delete_query, rows=original_deletes, tag="SELECT 4")
+        wire.query("SELECT id FROM delete_demand WHERE qty=20", rows=[("2",)])
         wire.query("SELECT merge_variable_values(10,NULL,4) AS v", rows=[("UPDATE:4",)], fields=[("v", 25)])
         wire.query("SELECT mutation_found_returning(1) AS v", rows=[("15",)], fields=[("v", 23)])
         print(f"PL/pgSQL mutation FOUND passed ({'PostgreSQL 18.6' if reference else 'local'})")

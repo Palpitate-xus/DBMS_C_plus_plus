@@ -122,7 +122,7 @@ DmlResult executeBoundDml(Stmt* statement, Session& session,
     const std::shared_ptr<PreparedQuery>& query, PreparedChildExecutor reader,
     PreparedDmlSourceFactory sourceFactory = {},
     PreparedChildCursorFactory childCursorFactory = {},
-    bool planRootConstants = false);
+    bool planRootConstants = false, size_t returningLimit = 0);
 DmlResult executeAtomicDmlUnit(Session& session,
     const std::function<DmlResult()>& command);
 

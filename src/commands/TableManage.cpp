@@ -40830,20 +40830,28 @@ DBStatus StorageEngine::removeInternal(
     // continue to use the same delete path as ordinary DELETE.
     const bool joinedMatch = mutationCallbacks && mutationCallbacks->matches;
     const bool matchBeforeLock = !enforceRls && joinedMatch && mutationCallbacks->recheckJoinedTarget;
-    if (!exactRids && !matchBeforeLock && (deleteMatcher || joinedMatch) && !toDelete.empty()) {
+    const bool incremental = mutationCallbacks && mutationCallbacks->receiveDeletedRow;
+    const auto qualifiesForDelete = [&](int64_t rid) -> std::optional<bool> {
+        std::string row;
+        std::vector<bool> nullColumns;
+        if (!readRowByRid(pa, rid, row, tbl, &nullColumns)) return std::nullopt;
+        try {
+            const auto values = mutationMatchRow(*this, dbname, tbl, row, nullColumns, deferVirtualInputs);
+            return joinedMatch ? mutationCallbacks->matches(rid, values) : deleteMatcher(values);
+        } catch (...) {
+            lockManager_.unlock(tablename);
+            throw;
+        }
+    };
+    if (!incremental && !exactRids && !matchBeforeLock && (deleteMatcher || joinedMatch)) {
         std::set<int64_t> filteredIds;
         for (int64_t rid : toDelete) {
-            std::string row;
-            std::vector<bool> nullColumns;
-            if (!readRowByRid(pa, rid, row, tbl, &nullColumns)) {
+            const auto qualifies = qualifiesForDelete(rid);
+            if (!qualifies) {
                 lockManager_.unlock(tablename);
                 return DBStatus::IO_ERROR;
             }
-            const SqlRow rowValues = mutationMatchRow(
-                *this, dbname, tbl, row, nullColumns, deferVirtualInputs);
-            if (mutationCallbacks && mutationCallbacks->matches
-                    ? mutationCallbacks->matches(rid, rowValues)
-                    : deleteMatcher(rowValues)) filteredIds.insert(rid);
+            if (*qualifies) filteredIds.insert(rid);
         }
         toDelete.swap(filteredIds);
     }
@@ -40852,10 +40860,17 @@ DBStatus StorageEngine::removeInternal(
     const bool mayRecheck = !exactRids && !enforceRls && (mutationCallbacks
         ? mutationCallbacks->recheckOnConcurrentUpdate || mutationCallbacks->recheckJoinedTarget
         : !deleteMatcher);
-    const DBStatus lockStatus = lockMutationTargets(
-        *this, dbname, tablename, tbl, pa, context.readView, !exactRids, mayRecheck,
-        conditions, deleteMatcher, mutationCallbacks, deferVirtualInputs, toDelete);
-    if (lockStatus != DBStatus::OK) {
+    const auto lockTargets = [&](std::set<int64_t>& targets) {
+        DBStatus lockStatus;
+        try {
+            lockStatus = lockMutationTargets(*this, dbname, tablename, tbl, pa, context.readView,
+                !exactRids, mayRecheck, conditions, deleteMatcher, mutationCallbacks,
+                deferVirtualInputs, targets);
+        } catch (...) {
+            lockManager_.unlock(tablename);
+            throw;
+        }
+        if (lockStatus == DBStatus::OK) return lockStatus;
         if (lockStatus == DBStatus::LOCK_CONFLICT || lockStatus == DBStatus::DEADLOCK_DETECTED) {
             // Preserve a user savepoint. Otherwise release all locks so a
             // surviving transaction can continue after a lock failure.
@@ -40870,20 +40885,24 @@ DBStatus StorageEngine::removeInternal(
             lockManager_.unlock(tablename);
         }
         return lockStatus;
-    }
+    };
 
     // A cyclic CASCADE can point back to a row already being deleted by an
     // ancestor action. Skip only those active physical rows; the guard removes
     // them again when this call unwinds, so a later independent statement is
     // unaffected.
     std::vector<std::string> activeDeleteKeys;
-    for (auto it = toDelete.begin(); it != toDelete.end();) {
-        const std::string key = ssiRidKey(dbname, tablename, *it);
-        if (referentialContext.activeDeletes.count(key)) {
-            it = toDelete.erase(it);
-        } else {
-            activeDeleteKeys.push_back(key);
-            ++it;
+    if (!incremental) {
+        const auto status = lockTargets(toDelete);
+        if (status != DBStatus::OK) return status;
+        for (auto it = toDelete.begin(); it != toDelete.end();) {
+            const std::string key = ssiRidKey(dbname, tablename, *it);
+            if (referentialContext.activeDeletes.count(key)) {
+                it = toDelete.erase(it);
+            } else {
+                activeDeleteKeys.push_back(key);
+                ++it;
+            }
         }
     }
 
@@ -40897,9 +40916,12 @@ DBStatus StorageEngine::removeInternal(
     // leave no rows to change. Keep any writes made by an invoked routine,
     // while letting an otherwise unchanged transaction publish no commit.
     const bool hasBeforeDelete = !beforeDeleteRows.empty();
-    if (!hasBeforeDelete && context.inTransaction && dbname == context.txnDB) context.hasWrite = true;
+    const bool checkForeignKeysAfter = hasBeforeDelete || incremental;
+    if (!checkForeignKeysAfter && context.inTransaction && dbname == context.txnDB) context.hasWrite = true;
     ActiveReferentialRows activeDeleteGuard(
         referentialContext.activeDeletes, std::move(activeDeleteKeys));
+    std::set<int64_t> pendingDeletes;
+    if (incremental) pendingDeletes.swap(toDelete);
 
     const auto applyDeleteForeignKeys = [&](const std::vector<std::string>* oldRows = nullptr,
                                             const std::vector<std::vector<bool>>* oldNulls = nullptr) {
@@ -40915,17 +40937,18 @@ DBStatus StorageEngine::removeInternal(
             };
             std::vector<DeletedReferencedRow> deletedReferencedRows;
             deletedReferencedRows.reserve(toDelete.size());
-            for (int64_t rid : toDelete) {
-                DeletedReferencedRow deleted;
-                if (oldRows) {
-                    const size_t index = deletedReferencedRows.size();
-                    deleted.row = (*oldRows)[index];
-                    deleted.nullColumns = (*oldNulls)[index];
-                } else if (!readRowByRid(pa, rid, deleted.row, tbl, &deleted.nullColumns)) {
-                    lockManager_.unlock(tablename);
-                    return DBStatus::IO_ERROR;
+            if (oldRows) {
+                for (size_t i = 0; i < oldRows->size(); ++i)
+                    deletedReferencedRows.push_back({(*oldRows)[i], (*oldNulls)[i]});
+            } else {
+                for (int64_t rid : toDelete) {
+                    DeletedReferencedRow deleted;
+                    if (!readRowByRid(pa, rid, deleted.row, tbl, &deleted.nullColumns)) {
+                        lockManager_.unlock(tablename);
+                        return DBStatus::IO_ERROR;
+                    }
+                    deletedReferencedRows.push_back(std::move(deleted));
                 }
-                deletedReferencedRows.push_back(std::move(deleted));
             }
 
                 // Scan all other tables for FK references and collect actions
@@ -41195,7 +41218,7 @@ DBStatus StorageEngine::removeInternal(
         }
         return DBStatus::OK;
     };
-    if (!hasBeforeDelete) {
+    if (!checkForeignKeysAfter) {
         const auto status = applyDeleteForeignKeys();
         if (status != DBStatus::OK) return status;
     }
@@ -41271,24 +41294,25 @@ DBStatus StorageEngine::removeInternal(
         ? primary_key_index::singleKeyColumn(tbl)
         : primary_key_index::textKeyColumn(tbl);
     const bool compoundPrimary = primary_key_index::isCompoundKey(tbl);
-    if (keyColumn || compoundPrimary) {
-        std::vector<size_t> columns;
-        if (compoundPrimary && !collectPrimaryKeyColumns(tbl, columns)) {
-            lockManager_.unlock(tablename);
-            return DBStatus::CORRUPTED_DATA;
-        }
-        const bool canonical = !constraintNeedsCollationComparison(tbl, columns);
-        for (const auto& row : logicalRowsToDelete) {
-            if (row.empty() && tbl.len()) continue;
-            const auto key = extractPKValue(row, tbl, dbname);
-            const auto status = compoundPrimary
-                ? lockCompoundPrimaryKey(lockManager_, tablename, canonical, key)
-                : lockSinglePrimaryKey(lockManager_, tablename, tbl.cols[*keyColumn], key);
-            if (status != DBStatus::OK) {
-                lockManager_.unlock(tablename);
-                return status;
-            }
-        }
+    std::vector<size_t> primaryColumns;
+    if (compoundPrimary && !collectPrimaryKeyColumns(tbl, primaryColumns)) {
+        lockManager_.unlock(tablename);
+        return DBStatus::CORRUPTED_DATA;
+    }
+    const bool canonicalKey = !constraintNeedsCollationComparison(tbl, primaryColumns);
+    const auto lockDeleteKey = [&](const std::string& row) {
+        if ((!keyColumn && !compoundPrimary) || (row.empty() && tbl.len()))
+            return DBStatus::OK;
+        const auto key = extractPKValue(row, tbl, dbname);
+        const auto status = compoundPrimary
+            ? lockCompoundPrimaryKey(lockManager_, tablename, canonicalKey, key)
+            : lockSinglePrimaryKey(lockManager_, tablename, tbl.cols[*keyColumn], key);
+        if (status != DBStatus::OK) lockManager_.unlock(tablename);
+        return status;
+    };
+    for (const auto& row : logicalRowsToDelete) {
+        const auto status = lockDeleteKey(row);
+        if (status != DBStatus::OK) return status;
     }
     const auto deletedColumnValue = [&](size_t rowIndex, size_t columnIndex,
                                         bool computeVirtual = false,
@@ -41310,10 +41334,10 @@ DBStatus StorageEngine::removeInternal(
     };
 
     std::vector<std::vector<EvaluatedIndexEntry>> deleteSecondaryValues, deleteCompositeValues;
-    const auto prepareDeletedRows = [&] {
+    const auto prepareDeleteIndexEntries = [&](size_t first, size_t end) {
         deleteSecondaryValues.resize(logicalRowsToDelete.size());
         const auto deleteIndexMetadata = getIndexMetadata(dbname, tablename);
-        for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
+        for (size_t rowIndex = first; rowIndex < end; ++rowIndex) {
             if (logicalRowsToDelete[rowIndex].empty() && tbl.len()) continue;
             NullRowBinding nullBinding(this, dbname, tablename, rowRids[rowIndex], tbl.len());
             BufferedNullRowBinding bufferedNulls(tbl, nullColumnsToDelete[rowIndex]);
@@ -41330,7 +41354,7 @@ DBStatus StorageEngine::removeInternal(
         }
         deleteCompositeValues.resize(logicalRowsToDelete.size());
         const auto deleteCompositeMetadata = getCompositeIndexes(dbname, tablename);
-        for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
+        for (size_t rowIndex = first; rowIndex < end; ++rowIndex) {
             if (logicalRowsToDelete[rowIndex].empty() && tbl.len()) continue;
             NullRowBinding nullBinding(this, dbname, tablename, rowRids[rowIndex], tbl.len());
             BufferedNullRowBinding bufferedNulls(tbl, nullColumnsToDelete[rowIndex]);
@@ -41346,45 +41370,60 @@ DBStatus StorageEngine::removeInternal(
             }
         }
 
+        return DBStatus::OK;
+    };
+    const auto observeDeletedRow = [&](size_t rowIndex) {
+        SqlRow values;
+        std::shared_ptr<OwningRowImage> owning;
+        for (size_t i = 0; i < tbl.len(); ++i) {
+            if(deferVirtualInputs && tbl.cols[i].generatedKind=='v')continue;
+            const bool physicallyNull =
+                tbl.cols[i].generatedKind != 'v' &&
+                rowIndex < nullColumnsToDelete.size() &&
+                i < nullColumnsToDelete[rowIndex].size() &&
+                nullColumnsToDelete[rowIndex][i];
+            if (physicallyNull) {
+                values[tbl.cols[i].dataName] = std::nullopt;
+            } else {
+                std::optional<ExprValue> value;
+                bool computedNull=false;
+                auto text=deletedColumnValue(rowIndex,i,true,
+                    owningRows && tbl.cols[i].generatedKind=='v'?&value:nullptr,&computedNull);
+                values[tbl.cols[i].dataName]=computedNull?SqlCell{}:SqlCell{std::move(text)};
+                retainGeneratedValue(owning,true,tbl.cols[i].dataName,value);
+            }
+        }
+        bool receiveMore = true;
+        if (incremental)
+            receiveMore = mutationCallbacks->receiveDeletedRow(values, owning);
+        if (mutationCallbacks && mutationCallbacks->observed)
+            mutationCallbacks->observed(rowRids[rowIndex], values, {});
+        if (deletedRows) deletedRows->push_back(std::move(values));
+        if (owningRows) owningRows->push_back(std::move(owning));
+        return receiveMore;
+    };
+    const auto prepareDeletedRows = [&] {
+        const auto status = prepareDeleteIndexEntries(0, rowRids.size());
+        if (status != DBStatus::OK) return status;
+
         // Publish only the OLD images confirmed for deletion.
         if (deletedRows || owningRows || (mutationCallbacks && mutationCallbacks->observed)) {
             if (deletedRows) deletedRows->clear();
             if (owningRows) owningRows->clear();
-            for (size_t rowIndex = 0;
-                 rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
-                const auto& row = logicalRowsToDelete[rowIndex];
-                if (row.empty() && tbl.len()) continue;
-                SqlRow values;
-                std::shared_ptr<OwningRowImage> owning;
-                for (size_t i = 0; i < tbl.len(); ++i) {
-                    if(deferVirtualInputs && tbl.cols[i].generatedKind=='v')continue;
-                    const bool physicallyNull =
-                        tbl.cols[i].generatedKind != 'v' &&
-                        rowIndex < nullColumnsToDelete.size() &&
-                        i < nullColumnsToDelete[rowIndex].size() &&
-                        nullColumnsToDelete[rowIndex][i];
-                    if (physicallyNull) {
-                        values[tbl.cols[i].dataName] = std::nullopt;
-                    } else {
-                        std::optional<ExprValue> value;
-                        bool computedNull=false;
-                        auto text=deletedColumnValue(rowIndex,i,true,
-                            owningRows && tbl.cols[i].generatedKind=='v'?&value:nullptr,&computedNull);
-                        values[tbl.cols[i].dataName]=computedNull?SqlCell{}:SqlCell{std::move(text)};
-                        retainGeneratedValue(owning,true,tbl.cols[i].dataName,value);
-                    }
-                }
-                if (mutationCallbacks && mutationCallbacks->observed)
-                    mutationCallbacks->observed(rowRids[rowIndex], values, {});
-                if (deletedRows) deletedRows->push_back(std::move(values));
-                if (owningRows) owningRows->push_back(std::move(owning));
+            for (size_t i = 0; i < rowRids.size(); ++i) {
+                if (logicalRowsToDelete[i].empty() && tbl.len()) continue;
+                (void)observeDeletedRow(i);
             }
         }
         return DBStatus::OK;
     };
-    if (!hasBeforeDelete) {
+    if (!checkForeignKeysAfter) {
         const auto status = prepareDeletedRows();
         if (status != DBStatus::OK) return status;
+    }
+    if (incremental) {
+        if (deletedRows) deletedRows->clear();
+        if (owningRows) owningRows->clear();
     }
 
     SqlInheritedTriggerQueue localDeleteQueue;
@@ -41567,7 +41606,7 @@ DBStatus StorageEngine::removeInternal(
     // Delete TOAST entries only after BEFORE DELETE triggers succeed.  Keep
     // old chunks until COMMIT in an explicit transaction so rollback can
     // restore the logged tuple and its external values.
-    if (!hasBeforeDelete && !markSpecializedIndexesBeforeMutation(dbname, tablename)) {
+    if (!checkForeignKeysAfter && !markSpecializedIndexesBeforeMutation(dbname, tablename)) {
         lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
     }
@@ -41579,7 +41618,7 @@ DBStatus StorageEngine::removeInternal(
 
     const bool ownsDeleteTransaction = context.inTransaction && dbname == context.txnDB;
     const bool transactionalDelete = ownsDeleteTransaction && usesHeapTupleHeader(tbl.formatVersion);
-    const bool canBatchDeletePages = transactionalDelete && std::none_of(
+    const bool canBatchDeletePages = !incremental && transactionalDelete && std::none_of(
         operationTriggers.begin(), operationTriggers.end(), [&](const Trigger& trigger) {
             return trigger.enabled && trigger.forEachRow && trigger.tableName == tablename &&
                 trigger.event == "delete";
@@ -41650,11 +41689,240 @@ DBStatus StorageEngine::removeInternal(
         }
         return DBStatus::OK;
     };
+    const auto removeDeleteIndexes = [&](size_t first, size_t end) {
+        // Every expected index entry must be removed successfully. Continuing
+        // after a missing/unavailable access method would commit a heap/index
+        // split; the statement wrapper can instead roll the heap versions back.
+        if (tbl.hasPrimaryKey()) {
+            BPTree* pkIdx = getPKIndex(dbname, tablename);
+            if (!pkIdx) {
+                lockManager_.unlock(tablename);
+                return DBStatus::IO_ERROR;
+            }
+            for (size_t rowIndex = first; rowIndex < end; ++rowIndex) {
+                const int64_t rid = rowRids[rowIndex];
+                if (rowIndex >= logicalRowsToDelete.size()) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::CORRUPTED_DATA;
+                }
+                const auto& row = logicalRowsToDelete[rowIndex];
+                if (row.empty() && tbl.len()) continue;
+                const auto pkVal = primaryIndexKeyFromRow(*this, dbname, tbl, *pkIdx, row);
+                if (pkVal.empty() || !primary_key_index::remove(tbl, *pkIdx, pkVal, rid)) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::IO_ERROR;
+                }
+            }
+        }
+
+        // Remove ordinary and expression secondary entries from the logical OLD
+        // images captured before TOAST cleanup.
+        {
+            for (size_t rowIndex = first; rowIndex < end; ++rowIndex) {
+                const int64_t rid = rowRids[rowIndex];
+                if (rowIndex >= deleteSecondaryValues.size()) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::CORRUPTED_DATA;
+                }
+                for (const auto& entry : deleteSecondaryValues[rowIndex]) {
+                    if (!entry.included || entry.key.empty()) continue;
+                    BPTree* index = getSecondaryIndex(
+                        dbname, tablename, entry.name);
+                    if (!index || !index->removeMulti(entry.key, rid)) {
+                        lockManager_.unlock(tablename);
+                        return DBStatus::IO_ERROR;
+                    }
+                }
+            }
+        }
+        // Remove from composite indexes.
+        {
+            for (size_t rowIndex = first; rowIndex < end; ++rowIndex) {
+                const int64_t rid = rowRids[rowIndex];
+                if (rowIndex >= deleteCompositeValues.size()) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::CORRUPTED_DATA;
+                }
+                for (const auto& entry : deleteCompositeValues[rowIndex]) {
+                    if (!entry.included || entry.key.empty()) continue;
+                    BPTree* index = getCompositeIndexTree(
+                        dbname, tablename, entry.name);
+                    if (!index || !index->removeMulti(entry.key, rid)) {
+                        lockManager_.unlock(tablename);
+                        return DBStatus::IO_ERROR;
+                    }
+                }
+            }
+        }
+        // Remove from hash indexes
+        {
+            auto hashCols = getHashIndexedColumns(dbname, tablename);
+            for (const auto& colname : hashCols) {
+                size_t colIdx = tbl.len();
+                for (size_t i = 0; i < tbl.len(); ++i) {
+                    if (tbl.cols[i].dataName == colname) { colIdx = i; break; }
+                }
+                if (colIdx >= tbl.len()) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::CORRUPTED_DATA;
+                }
+                HashIndex* hidx = getHashIndex(dbname, tablename, colname);
+                if (!hidx) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::IO_ERROR;
+                }
+                for (size_t hidx_i = first; hidx_i < end; ++hidx_i) {
+                    const int64_t rid = rowRids[hidx_i];
+                    if (hidx_i >= logicalRowsToDelete.size()) {
+                        lockManager_.unlock(tablename);
+                        return DBStatus::CORRUPTED_DATA;
+                    }
+                    if (!logicalRowsToDelete[hidx_i].empty()) {
+                        std::string val = canonicalColumnKeyValue(
+                            tbl.cols[colIdx],
+                            deletedColumnValue(hidx_i, colIdx));
+                        const bool isNull = hidx_i < nullColumnsToDelete.size() &&
+                            colIdx < nullColumnsToDelete[hidx_i].size() &&
+                            nullColumnsToDelete[hidx_i][colIdx];
+                        // Old builds intentionally omitted empty keys. Keep
+                        // their safe fallback readable while upgrading writes.
+                        const bool included = hashKeyIncluded(tbl.cols[colIdx], val, isNull);
+                        // SQL NULL has no index entry, even when its storage
+                        // bytes equal the real empty key's potentially large bucket.
+                        const auto indexedRids = included ? hidx->search(val)
+                            : std::vector<int64_t>{};
+                        const bool mapped = std::find(indexedRids.begin(),
+                            indexedRids.end(), rid) != indexedRids.end();
+                        if (included &&
+                            (!val.empty() || mapped) &&
+                            !hidx->remove(val, rid)) {
+                            lockManager_.unlock(tablename);
+                            return DBStatus::IO_ERROR;
+                        }
+                    }
+                }
+            }
+        }
+        // Remove from bloom indexes
+        {
+            auto bloomCols = getBloomIndexedColumns(dbname, tablename);
+            for (const auto& colname : bloomCols) {
+                size_t colIdx = tbl.len();
+                for (size_t i = 0; i < tbl.len(); ++i) {
+                    if (tbl.cols[i].dataName == colname) { colIdx = i; break; }
+                }
+                if (colIdx >= tbl.len()) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::CORRUPTED_DATA;
+                }
+                BloomIndex* bidx = getBloomIndex(dbname, tablename, colname);
+                if (!bidx) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::IO_ERROR;
+                }
+                for (size_t bidx_i = first; bidx_i < end; ++bidx_i) {
+                    const int64_t rid = rowRids[bidx_i];
+                    if (bidx_i >= logicalRowsToDelete.size()) {
+                        lockManager_.unlock(tablename);
+                        return DBStatus::CORRUPTED_DATA;
+                    }
+                    if (!logicalRowsToDelete[bidx_i].empty()) {
+                        std::string val = canonicalColumnKeyValue(
+                            tbl.cols[colIdx],
+                            deletedColumnValue(bidx_i, colIdx));
+                        const bool included = tbl.cols[colIdx].generatedKind == 'v'
+                            ? !val.empty() // No logical virtual NULL owner at this site.
+                            : !(colIdx < nullColumnsToDelete[bidx_i].size() &&
+                                nullColumnsToDelete[bidx_i][colIdx]);
+                        if (included) {
+                            const auto indexedRids = bidx->search(val);
+                            const bool mapped = std::find(indexedRids.begin(),
+                                indexedRids.end(), rid) != indexedRids.end();
+                            // Older Bloom builds omitted empty keys. Absence is
+                            // compatible only for that old empty-key case.
+                            if ((!val.empty() && !mapped) ||
+                                (mapped && !bidx->remove(val, rid))) {
+                                lockManager_.unlock(tablename);
+                                return DBStatus::IO_ERROR;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return DBStatus::OK;
+    };
+    const auto logDeletedRows = [&](size_t first, size_t end) {
+        // Logical decoding: buffer the deletes (old images) for streaming at
+        // commit.
+        if (captureLogicalDelete) {
+            auto& txn = transactionContext();
+            if (txn.inTransaction) {
+                for (size_t di = first; di < end; ++di) {
+                    if (di < logicalRowsToDelete.size() &&
+                        (!logicalRowsToDelete[di].empty() || tbl.cols.empty())) {
+                        BufferedNullRowBinding binding(tbl, nullColumnsToDelete[di]);
+                        std::vector<LogicalDecoder::Cell> cells;
+                        cells.reserve(tbl.len());
+                        for (size_t i = 0; i < tbl.len(); ++i) {
+                            bool isNull = false;
+                            const auto value = extractColumnValue(
+                                logicalRowsToDelete[di], tbl, i, dbname, true, &isNull);
+                            cells.emplace_back(tbl.cols[i].dataType,
+                                isNull ? std::nullopt : std::optional<std::string>(value));
+                        }
+                        txn.txnLogicalChanges.push_back(
+                            {tablename, 2, LogicalDecoder::encodeRow(cells), ""});
+                    }
+                }
+            }
+        }
+    };
     bool firstAcceptedDelete = true;
     bool recheckBeforeTrigger = false;
     // Ordered positions put consecutive slots of a page together. Row
     // triggers decide individually, while the no-trigger path batches pages.
-    for (size_t delIdx = 0; delIdx < rowRids.size();) {
+    auto nextCandidate = pendingDeletes.begin();
+    bool stoppedByReceiver = false;
+    for (size_t delIdx = 0; ; ) {
+        if (incremental) {
+            if (nextCandidate == pendingDeletes.end()) break;
+            checkForQueryInterrupt();
+            const int64_t candidate = *nextCandidate++;
+            if (deleteMatcher) {
+                const auto qualifies = qualifiesForDelete(candidate);
+                if (!qualifies) {
+                    lockManager_.unlock(tablename);
+                    return DBStatus::IO_ERROR;
+                }
+                if (!*qualifies) continue;
+            }
+            std::set<int64_t> target{candidate};
+            if (const auto status = lockTargets(target); status != DBStatus::OK) return status;
+            if (target.empty()) continue;
+            const int64_t rid = *target.begin();
+            if (referentialContext.activeDeletes.count(ssiRidKey(dbname, tablename, rid))) continue;
+
+            // Capture only the current locked row. Its original payload is
+            // used for undo, while indexes and RETURNING use the logical OLD.
+            if (!readRowByRid(pa, rid, rowsToDelete.emplace_back(), tbl,
+                              &nullColumnsToDelete.emplace_back())) {
+                lockManager_.unlock(tablename);
+                return DBStatus::IO_ERROR;
+            }
+            bool resolved = rowsToDelete.back().empty();
+            logicalRowsToDelete.push_back(resolved ? std::string{} :
+                resolveToastValues(dbname, tablename, rowsToDelete.back(), tbl, &resolved));
+            if (!resolved) {
+                lockManager_.unlock(tablename);
+                return DBStatus::CORRUPTED_DATA;
+            }
+            if (const auto status = lockDeleteKey(logicalRowsToDelete.back()); status != DBStatus::OK)
+                return status;
+            rowRids.push_back(rid);
+        } else if (delIdx == rowRids.size()) {
+            break;
+        }
         const int64_t rid = rowRids[delIdx];
         if (hasBeforeDelete) {
             if (recheckBeforeTrigger) {
@@ -41673,14 +41941,19 @@ DBStatus StorageEngine::removeInternal(
                     ++*mutationCallbacks->suppressedDeletes;
                 referentialContext.activeDeletes.erase(ssiRidKey(dbname, tablename, rid));
                 toDelete.erase(rid);
-                ++delIdx;
+                if (incremental) {
+                    rowRids.pop_back();
+                    rowsToDelete.pop_back();
+                    logicalRowsToDelete.pop_back();
+                    nullColumnsToDelete.pop_back();
+                } else ++delIdx;
                 continue;
             }
             if (fired) {
                 const auto status = validateDeleteTarget(rid);
                 if (status != DBStatus::OK) return status;
             }
-            if (firstAcceptedDelete) {
+            if (!incremental && firstAcceptedDelete) {
                 if (ownsDeleteTransaction) context.hasWrite = true;
                 if (!markSpecializedIndexesBeforeMutation(dbname, tablename)) {
                     lockManager_.unlock(tablename);
@@ -41688,6 +41961,20 @@ DBStatus StorageEngine::removeInternal(
                 }
                 firstAcceptedDelete = false;
             }
+        }
+        if (incremental) {
+            if (ownsDeleteTransaction) context.hasWrite = true;
+            // A RETURNING expression can execute SQL. Leave affected
+            // secondary structures marked dirty until their maintenance,
+            // and reassert the marker if nested SQL completed a rebuild.
+            if (!markSpecializedIndexesBeforeMutation(dbname, tablename)) {
+                lockManager_.unlock(tablename);
+                return DBStatus::IO_ERROR;
+            }
+            toDelete.insert(rid);
+            activeDeleteGuard.add(ssiRidKey(dbname, tablename, rid));
+            const auto status = prepareDeleteIndexEntries(delIdx, delIdx + 1);
+            if (status != DBStatus::OK) return status;
         }
         uint32_t pageId; uint16_t slotId;
         decodeRid(rid, pageId, slotId);
@@ -41784,11 +42071,27 @@ DBStatus StorageEngine::removeInternal(
         getVM(dbname, tablename)->setAllVisible(pageId, false);
         pa->unpinPage(pageId);
         lockManager_.pageUnlock(dbname, tablename, pageId);
+        if (incremental) {
+            const auto status = removeDeleteIndexes(delIdx, delIdx + 1);
+            if (status != DBStatus::OK) return status;
+            logDeletedRows(delIdx, delIdx + 1);
+        }
         // Decide AFTER eligibility on this OLD tuple now, with no page
         // pinned. The function runs from the enclosing statement's queue.
         if (!fireDeleteRowTriggers(afterDeleteRows, delIdx, true, hasAfterCondition)) {
             lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
+        }
+        if (incremental) {
+            try {
+                if (!observeDeletedRow(delIdx)) {
+                    stoppedByReceiver = true;
+                    break;
+                }
+            } catch (...) {
+                lockManager_.unlock(tablename);
+                throw;
+            }
         }
         ++delIdx;
     }
@@ -41812,182 +42115,24 @@ DBStatus StorageEngine::removeInternal(
         logicalRowsToDelete.resize(kept);
         nullColumnsToDelete.resize(kept);
     }
-    if (hasBeforeDelete) {
+    if (checkForeignKeysAfter) {
         if (toDelete.empty()) {
             if (deletedRows) deletedRows->clear();
             if (owningRows) owningRows->clear();
             lockManager_.unlock(tablename);
             return runDirectDeleteStatement(afterDeleteStatement, noDeletedRows) ? DBStatus::OK : DBStatus::IO_ERROR;
         }
-        const auto status = prepareDeletedRows();
+        if (!incremental) {
+            const auto status = prepareDeletedRows();
+            if (status != DBStatus::OK) return status;
+        }
+    }
+
+    if (!incremental) {
+        const auto status = removeDeleteIndexes(0, rowRids.size());
         if (status != DBStatus::OK) return status;
     }
-
-    // Every expected index entry must be removed successfully. Continuing
-    // after a missing/unavailable access method would commit a heap/index
-    // split; the statement wrapper can instead roll the heap versions back.
-    if (tbl.hasPrimaryKey()) {
-        BPTree* pkIdx = getPKIndex(dbname, tablename);
-        if (!pkIdx) {
-            lockManager_.unlock(tablename);
-            return DBStatus::IO_ERROR;
-        }
-        size_t rowIndex = 0;
-        for (int64_t rid : toDelete) {
-            if (rowIndex >= logicalRowsToDelete.size()) {
-                lockManager_.unlock(tablename);
-                return DBStatus::CORRUPTED_DATA;
-            }
-            const auto& row = logicalRowsToDelete[rowIndex++];
-            if (row.empty() && tbl.len()) continue;
-            const auto pkVal = primaryIndexKeyFromRow(*this, dbname, tbl, *pkIdx, row);
-            if (pkVal.empty() || !primary_key_index::remove(tbl, *pkIdx, pkVal, rid)) {
-                lockManager_.unlock(tablename);
-                return DBStatus::IO_ERROR;
-            }
-        }
-    }
-
-    // Remove ordinary and expression secondary entries from the logical OLD
-    // images captured before TOAST cleanup.
-    {
-        size_t rowIndex = 0;
-        for (int64_t rid : toDelete) {
-            if (rowIndex >= deleteSecondaryValues.size()) {
-                lockManager_.unlock(tablename);
-                return DBStatus::CORRUPTED_DATA;
-            }
-            for (const auto& entry : deleteSecondaryValues[rowIndex]) {
-                if (!entry.included || entry.key.empty()) continue;
-                BPTree* index = getSecondaryIndex(
-                    dbname, tablename, entry.name);
-                if (!index || !index->removeMulti(entry.key, rid)) {
-                    lockManager_.unlock(tablename);
-                    return DBStatus::IO_ERROR;
-                }
-            }
-            ++rowIndex;
-        }
-    }
-    // Remove from composite indexes.
-    {
-        size_t rowIndex = 0;
-        for (int64_t rid : toDelete) {
-            if (rowIndex >= deleteCompositeValues.size()) {
-                lockManager_.unlock(tablename);
-                return DBStatus::CORRUPTED_DATA;
-            }
-            for (const auto& entry : deleteCompositeValues[rowIndex]) {
-                if (!entry.included || entry.key.empty()) continue;
-                BPTree* index = getCompositeIndexTree(
-                    dbname, tablename, entry.name);
-                if (!index || !index->removeMulti(entry.key, rid)) {
-                    lockManager_.unlock(tablename);
-                    return DBStatus::IO_ERROR;
-                }
-            }
-            ++rowIndex;
-        }
-    }
-    // Remove from hash indexes
-    {
-        auto hashCols = getHashIndexedColumns(dbname, tablename);
-        for (const auto& colname : hashCols) {
-            size_t colIdx = tbl.len();
-            for (size_t i = 0; i < tbl.len(); ++i) {
-                if (tbl.cols[i].dataName == colname) { colIdx = i; break; }
-            }
-            if (colIdx >= tbl.len()) {
-                lockManager_.unlock(tablename);
-                return DBStatus::CORRUPTED_DATA;
-            }
-            HashIndex* hidx = getHashIndex(dbname, tablename, colname);
-            if (!hidx) {
-                lockManager_.unlock(tablename);
-                return DBStatus::IO_ERROR;
-            }
-            size_t hidx_i = 0;
-            for (int64_t rid : toDelete) {
-                if (hidx_i >= logicalRowsToDelete.size()) {
-                    lockManager_.unlock(tablename);
-                    return DBStatus::CORRUPTED_DATA;
-                }
-                if (!logicalRowsToDelete[hidx_i].empty()) {
-                    std::string val = canonicalColumnKeyValue(
-                        tbl.cols[colIdx],
-                        deletedColumnValue(hidx_i, colIdx));
-                    const bool isNull = hidx_i < nullColumnsToDelete.size() &&
-                        colIdx < nullColumnsToDelete[hidx_i].size() &&
-                        nullColumnsToDelete[hidx_i][colIdx];
-                    // Old builds intentionally omitted empty keys. Keep
-                    // their safe fallback readable while upgrading writes.
-                    const bool included = hashKeyIncluded(tbl.cols[colIdx], val, isNull);
-                    // SQL NULL has no index entry, even when its storage
-                    // bytes equal the real empty key's potentially large bucket.
-                    const auto indexedRids = included ? hidx->search(val)
-                        : std::vector<int64_t>{};
-                    const bool mapped = std::find(indexedRids.begin(),
-                        indexedRids.end(), rid) != indexedRids.end();
-                    if (included &&
-                        (!val.empty() || mapped) &&
-                        !hidx->remove(val, rid)) {
-                        lockManager_.unlock(tablename);
-                        return DBStatus::IO_ERROR;
-                    }
-                }
-                ++hidx_i;
-            }
-        }
-    }
-    // Remove from bloom indexes
-    {
-        auto bloomCols = getBloomIndexedColumns(dbname, tablename);
-        for (const auto& colname : bloomCols) {
-            size_t colIdx = tbl.len();
-            for (size_t i = 0; i < tbl.len(); ++i) {
-                if (tbl.cols[i].dataName == colname) { colIdx = i; break; }
-            }
-            if (colIdx >= tbl.len()) {
-                lockManager_.unlock(tablename);
-                return DBStatus::CORRUPTED_DATA;
-            }
-            BloomIndex* bidx = getBloomIndex(dbname, tablename, colname);
-            if (!bidx) {
-                lockManager_.unlock(tablename);
-                return DBStatus::IO_ERROR;
-            }
-            size_t bidx_i = 0;
-            for (int64_t rid : toDelete) {
-                if (bidx_i >= logicalRowsToDelete.size()) {
-                    lockManager_.unlock(tablename);
-                    return DBStatus::CORRUPTED_DATA;
-                }
-                if (!logicalRowsToDelete[bidx_i].empty()) {
-                    std::string val = canonicalColumnKeyValue(
-                        tbl.cols[colIdx],
-                        deletedColumnValue(bidx_i, colIdx));
-                    const bool included = tbl.cols[colIdx].generatedKind == 'v'
-                        ? !val.empty() // No logical virtual NULL owner at this site.
-                        : !(colIdx < nullColumnsToDelete[bidx_i].size() &&
-                            nullColumnsToDelete[bidx_i][colIdx]);
-                    if (included) {
-                        const auto indexedRids = bidx->search(val);
-                        const bool mapped = std::find(indexedRids.begin(),
-                            indexedRids.end(), rid) != indexedRids.end();
-                        // Older Bloom builds omitted empty keys. Absence is
-                        // compatible only for that old empty-key case.
-                        if ((!val.empty() && !mapped) ||
-                            (mapped && !bidx->remove(val, rid))) {
-                            lockManager_.unlock(tablename);
-                            return DBStatus::IO_ERROR;
-                        }
-                    }
-                }
-                ++bidx_i;
-            }
-        }
-    }
-    if (hasBeforeDelete) {
+    if (checkForeignKeysAfter) {
         // A row kept by a trigger cannot cause a foreign-key action or
         // constraint check. Use only the OLD images of the accepted rows.
         const auto status = applyDeleteForeignKeys(&logicalRowsToDelete, &nullColumnsToDelete);
@@ -41997,32 +42142,7 @@ DBStatus StorageEngine::removeInternal(
         lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
     }
-    // Logical decoding: buffer the deletes (old images) for streaming at
-    // commit.
-    if (captureLogicalDelete) {
-        auto& txn = transactionContext();
-        if (txn.inTransaction) {
-            size_t di = 0;
-            for (int64_t rid : toDelete) {
-                if (di < logicalRowsToDelete.size() &&
-                    (!logicalRowsToDelete[di].empty() || tbl.cols.empty())) {
-                    BufferedNullRowBinding binding(tbl, nullColumnsToDelete[di]);
-                    std::vector<LogicalDecoder::Cell> cells;
-                    cells.reserve(tbl.len());
-                    for (size_t i = 0; i < tbl.len(); ++i) {
-                        bool isNull = false;
-                        const auto value = extractColumnValue(
-                            logicalRowsToDelete[di], tbl, i, dbname, true, &isNull);
-                        cells.emplace_back(tbl.cols[i].dataType,
-                            isNull ? std::nullopt : std::optional<std::string>(value));
-                    }
-                    txn.txnLogicalChanges.push_back(
-                        {tablename, 2, LogicalDecoder::encodeRow(cells), ""});
-                }
-                ++di;
-            }
-        }
-    }
+    if (!incremental) logDeletedRows(0, rowRids.size());
     lockManager_.unlock(tablename);
 
     const auto populate = [&](TriggerTransitionRelation& relation) {
@@ -42057,7 +42177,9 @@ DBStatus StorageEngine::removeInternal(
         setExecFunctionCtx(std::move(event.context));
         if (triggerExecutor_(event.action)) return DBStatus::IO_ERROR;
     }
-    if (!runDirectDeleteStatement(afterDeleteStatement, populate)) return DBStatus::IO_ERROR;
+    // A receiver that stops on a result row never reaches the statement's end.
+    if (!stoppedByReceiver && !runDirectDeleteStatement(afterDeleteStatement, populate))
+        return DBStatus::IO_ERROR;
 
     // Retained native trigger route.
     if (triggerExecutor_ && !typedDeleteRows) {

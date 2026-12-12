@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-12 · 函数接收删除结果时怎样停止
+
+PostgreSQL 18.6 的 PL/pgSQL 向执行器请求最多两条结果来检测多行错误。执行器交付一条 `RETURNING` 结果后，等调用方请求下一条再继续，来源读完时才安排语句级 `AFTER` 触发器。SQLite 会先完成普通 `DELETE ... RETURNING` 的所有删除，再发出结果。实测 SQLite 3.51.1 和 DuckDB 2.0.1 都取回了普通删除返回的三条记录。[PostgreSQL 请求行数](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c#L4001-L4026) · [PostgreSQL 执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L4258-L4292) · [SQLite 执行顺序](https://sqlite.org/lang_returning.html#processing_order) · [DuckDB 删除结果](https://duckdb.org/docs/current/sql/statements/delete#returning-clause)
+
+本库先收集单表删除的候选记录，按需处理各行。对符合条件的删除，函数收到第二条结果后，剩余候选无需继续筛选、加行锁、删除及回滚。[本库测试](test-report.md#delete-returning-demand-20261212)
+
 ## 2026-12-12 · 函数收到两条更新结果时怎样停止
 
 PostgreSQL 18.6 在完成一行更新后计算该行的 `RETURNING`，供 PL/pgSQL 判断是否收到了两条结果。SQLite 的普通 `UPDATE ... RETURNING` 会先完成更新，再发出结果。SQLite 3.51.1 和 DuckDB 2.0.1 的客户端都在本次普通 SQL 对照中取到了全部三行。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeModifyTable.c#L2525-L2536) · [SQLite 的执行顺序](https://sqlite.org/lang_returning.html#processing_order)

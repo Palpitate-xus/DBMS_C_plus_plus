@@ -2,6 +2,19 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-12 Stop direct DELETE after two RETURNING INTO rows",
+      "gap_ids": ["DML-05", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/main.cpp", "src/commands/DmlExecutor.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/plpgsql_mutation_found_protocol_e2e_test.py", "tests/trigger_delete_row_transition_protocol_e2e_test.py", "tests/trigger_delete_statement_protocol_e2e_test.py", "tests/foreign_key_modify_sqlstate_protocol_e2e_test.py"],
+      "verification": [
+        "Ordinary direct DELETE processes candidates until two rows have been returned. A reference to the third candidate no longer masks P0003. A reference to a deleted row still causes 23503 after evaluation of its RETURNING projection.",
+        "The PostgreSQL 18.6 comparison covers a third-row lock, skipped rows, row and statement triggers, errors in a requested projection, reinsertion of the removed primary key and savepoint rollback. Local restart recovers uncommitted deletes and their indexed values.",
+        "With 128 rows and a sequence-backed predicate, each failed request evaluates two predicates instead of 128. O0 medians changed from 4498.319 to 159.585 ms on the simple protocol and from 4637.813 to 184.708 ms on the extended protocol. An ordinary DELETE returning 128 rows has overlapping ranges on the two builds.",
+        "Joined, inherited, partitioned, view and row-security DELETE paths and procedural MERGE remain open. Separate three-row INSERT and UPDATE probes still fire an AFTER STATEMENT trigger once locally when PostgreSQL 18.6 fires none."
+      ]
+    },
+    {
       "issue": "2026-12-12 Stop direct UPDATE after two RETURNING INTO rows",
       "gap_ids": ["DML-05", "FUNC-06"],
       "status": "partial",
@@ -11,7 +24,7 @@
         "For the ordinary nonpartitioned, non-RLS table path, qualification, candidate row locking, update expressions and RETURNING projection proceed one row at a time. A late candidate locked by another transaction does not block the P0003 response.",
         "PostgreSQL 18.6 and local wire checks cover trigger-suppressed rows, errors in the second projection, OLD and NEW values, savepoint rollback and stable committed data after restart.",
         "With 128 qualifying rows the assignment count falls to two. O0 median request times move from 3068.779 to 118.085 ms and from 3168.044 to 152.671 ms. The two-row ranges overlap.",
-        "The ordinary DELETE path still checks the full candidate set for foreign keys. With a reference to the third candidate, both local builds returned 23503 and PostgreSQL 18.6 returned P0003. All restored the original rows. Joined updates, other mutation paths and general exception support remain open."
+        "The ordinary DELETE path at 3ebcd8c2 checked the full candidate set for foreign keys. With a reference to the third candidate, both local builds returned 23503 and PostgreSQL 18.6 returned P0003. All restored the original rows. The later direct DELETE update addresses this case. Joined updates and general exception support remain open."
       ]
     },
     {

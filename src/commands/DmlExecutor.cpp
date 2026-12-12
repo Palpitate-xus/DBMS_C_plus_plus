@@ -9044,14 +9044,7 @@ class BoundDmlExecution {
         }
         callbacks.targetPrimaryKeyProbe = integerEqualityCandidates(where);
     }
-    DmlResult result(const std::vector<ReturningRowImage>& rows,const std::string& command,size_t count,
-                     const std::vector<RowContext>* sources=nullptr,
-                     const std::set<std::string>* columnDemand=nullptr) {
-        if (inheritedAffectedRows_) {
-            if (count > std::numeric_limits<size_t>::max() - *inheritedAffectedRows_)
-                throw DbError("54000", "too many affected rows in inherited mutation");
-            *inheritedAffectedRows_ += count;
-        }
+    DmlResult makeResult(const std::string& command, size_t count) const {
         DmlResult output;output.available=true;
         output.commandTag=command=="INSERT"?"INSERT 0 "+std::to_string(count):command+" "+std::to_string(count);
         if (returning_->empty()) {
@@ -9071,21 +9064,46 @@ class BoundDmlExecution {
             output.columns.push_back(column.name);
             output.columnTypes.push_back(column.type=="unknown"?"text":ExprHelper::canonicalResultTypeName(column.type));
         }
-        if(sources && sources->size()!=rows.size())throw DbError("XX000","mutation images lost their physical source provenance");
-        for(size_t rowIndex=0;rowIndex<rows.size();++rowIndex) {
-            auto row=returningContext(rows[rowIndex],sources?&sources->at(rowIndex):nullptr,columnDemand);std::vector<ExprValue> values;
-            for(const auto& item:*returning_) {
-                if(returningStar(item.expr.get())) {
-                    for(const auto& cell:returningStarCells_.at(item.expr.get()))
-                        values.push_back(execution_->readSourceColumn(row,cell.first,cell.second,item.expr.get()));
-                } else values.push_back(execution_->evaluate(item.expr.get(),row));
-            }
-            if(values.size()!=descriptor.size())throw DbError("XX000","DML RETURNING width differs from prepared descriptor");
-            std::vector<std::string> cells;std::vector<bool> nulls;
-            for(const auto& value:values){cells.push_back(value.value);nulls.push_back(value.isNull);}
-            output.rows.push_back(std::move(cells));output.nulls.push_back(std::move(nulls));
-            if(output.typedRows)output.typedRows->push_back(std::move(values));
+        return output;
+    }
+
+    void appendResult(DmlResult& output, const ReturningRowImage& image, const RowContext* source = nullptr,
+                      const std::set<std::string>* columnDemand = nullptr) {
+        auto row = returningContext(image, source, columnDemand);
+        std::vector<ExprValue> values;
+        for (const auto& item : *returning_) {
+            if (returningStar(item.expr.get())) {
+                for (const auto& cell : returningStarCells_.at(item.expr.get()))
+                    values.push_back(execution_->readSourceColumn(row, cell.first, cell.second, item.expr.get()));
+            } else values.push_back(execution_->evaluate(item.expr.get(), row));
         }
+        if (values.size() != output.columns.size())
+            throw DbError("XX000", "DML RETURNING width differs from prepared descriptor");
+        std::vector<std::string> cells;
+        std::vector<bool> nulls;
+        for (const auto& value : values) {
+            cells.push_back(value.value);
+            nulls.push_back(value.isNull);
+        }
+        output.rows.push_back(std::move(cells));
+        output.nulls.push_back(std::move(nulls));
+        if (output.typedRows) output.typedRows->push_back(std::move(values));
+    }
+
+    DmlResult result(const std::vector<ReturningRowImage>& rows,const std::string& command,size_t count,
+                     const std::vector<RowContext>* sources=nullptr,
+                     const std::set<std::string>* columnDemand=nullptr) {
+        if (inheritedAffectedRows_) {
+            if (count > std::numeric_limits<size_t>::max() - *inheritedAffectedRows_)
+                throw DbError("54000", "too many affected rows in inherited mutation");
+            *inheritedAffectedRows_ += count;
+        }
+        auto output = makeResult(command, count);
+        if (returning_->empty()) return output;
+        if (sources && sources->size() != rows.size())
+            throw DbError("XX000", "mutation images lost their physical source provenance");
+        for (size_t i = 0; i < rows.size(); ++i)
+            appendResult(output, rows[i], sources ? &sources->at(i) : nullptr, columnDemand);
         return output;
     }
 public:
@@ -9271,13 +9289,13 @@ public:
         if(planRootConstants)execution_->planStatementConstants(statement_);
         for(auto* value:expressions_)execution_->prepareExpression(value);
     }
-    DmlResult run(PreparedChildExecutor reader) {
+    DmlResult run(PreparedChildExecutor reader, size_t returningLimit = 0) {
         const bool temporary=target_->relationSchema==sessionTempSchemaName(session_) || target_->relationSchema=="pg_temp";
         if(g_engine.isReadOnly() && !temporary)throw DbError("25006","cannot execute DML in a read-only transaction");
         execution_->setQueryExecutor(reader);
         try {
             if(ownsChildCursors_)execution_->prepareChildCursors();
-            auto output=executeTargetRelations(reader);
+            auto output=executeTargetRelations(reader, returningLimit);
             for (const auto& filter : viewFilters_) {
                 if (filter.oldRow) filter.oldRow->closeChildCursors();
                 if (filter.newRow) filter.newRow->closeChildCursors();
@@ -9378,16 +9396,16 @@ private:
         }
     }
 
-    DmlResult executeTargetRelations(const PreparedChildExecutor& reader) {
+    DmlResult executeTargetRelations(const PreparedChildExecutor& reader, size_t returningLimit) {
         const auto* update = dynamic_cast<const UpdateStmt*>(statement_);
         const auto* deletion = dynamic_cast<const DeleteStmt*>(statement_);
         if ((!update && !deletion) || (update && update->only) || (deletion && deletion->only) ||
             viewSource_ || table_.partitionType != TableSchema::PartitionType::None)
-            return executeRows(reader);
+            return executeRows(reader, returningLimit);
 
         const auto& database = session_.currentDB;
         const auto children = inheritedTableDescendants(g_engine, database, physical_);
-        if (children.empty()) return executeRows(reader);
+        if (children.empty()) return executeRows(reader, returningLimit);
         if (!g_engine.inTransaction() || g_engine.transactionDatabase() != database)
             throw DbError("XX000", "inherited mutation requires a statement transaction");
         const auto parentName = physical_;
@@ -9533,7 +9551,7 @@ private:
         return output;
     }
 
-    DmlResult executeRows(const PreparedChildExecutor& reader) {
+    DmlResult executeRows(const PreparedChildExecutor& reader, size_t returningLimit = 0) {
         if (const auto* update = dynamic_cast<const UpdateStmt*>(statement_);
             update && update->only && table_.partitionType != TableSchema::PartitionType::None) {
             return result({}, "UPDATE", 0);
@@ -9773,8 +9791,23 @@ private:
             matcher = [&](const SqlRow& old) { return matches(remove->whereClause.get(), old); };
         }
         const auto candidates = mutationCandidates(remove->whereClause.get(), callbacks, recordArrayLookup);
-        const auto status=g_engine.removeRows(session_.currentDB,physical_,candidates,returning_->empty()?nullptr:&images,matcher,&count,&callbacks,virtualRows.output(),true);
+        const bool limited = returningLimit && !returning_->empty() && !viewSource_ &&
+            table_.partitionType == TableSchema::PartitionType::None && !table_.rowLevelSecurity;
+        auto collected = limited ? makeResult("DELETE", 0) : DmlResult{};
+        if (limited) {
+            callbacks.receiveDeletedRow = [&](const SqlRow& oldRow, const StorageEngine::OwningRowImagePtr& generated) {
+                const ReturningRowImage image{oldRow, {}, ReturningProjection::Source::Old, {}, generated, true, false};
+                appendResult(collected, image);
+                return collected.rows.size() < returningLimit;
+            };
+        }
+        const auto status=g_engine.removeRows(session_.currentDB,physical_,candidates,
+            returning_->empty() || limited ? nullptr : &images, matcher, &count, &callbacks,virtualRows.output(),true);
         if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH DELETE failed");
+        if (limited) {
+            collected.commandTag = "DELETE " + std::to_string(count);
+            return collected;
+        }
         return result(deletedReturningImages(images,&virtualRows),"DELETE",count);
     }
 };
@@ -10020,8 +10053,9 @@ void prepareBoundDml(Stmt* statement,Session& session,const std::shared_ptr<Prep
 }
 DmlResult executeBoundDml(Stmt* statement,Session& session,const std::shared_ptr<PreparedQuery>& query,
     PreparedChildExecutor reader,PreparedDmlSourceFactory sourceFactory,
-    PreparedChildCursorFactory childCursorFactory,bool planRootConstants) {
-    return BoundDmlExecution(statement,session,query,std::move(sourceFactory),std::move(childCursorFactory),planRootConstants).run(std::move(reader));
+    PreparedChildCursorFactory childCursorFactory,bool planRootConstants,size_t returningLimit) {
+    return BoundDmlExecution(statement,session,query,std::move(sourceFactory),std::move(childCursorFactory),planRootConstants)
+        .run(std::move(reader), returningLimit);
 }
 DmlResult executeAtomicDmlUnit(Session& session,const std::function<DmlResult()>& command) {
     bool ownsCommand=false;

@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="delete-returning-demand-20261212"></a>
+
+## 2026-12-12 · 单表删除收到第二条结果后停止
+
+当外键只引用第三条候选时，旧版 `3ebcd8c2` 会提前检查外键。新路径先对前两条执行筛选和返回值计算，再报告 `P0003`，与 PostgreSQL 18.6 一致。外键引用第二条时，两库均在计算两条返回值后报告 `23503`。另一连接持有第三条记录的行锁时，函数仍可先报告 `P0003`。第二条返回结果除零会得到 `22012`，严格模式无行时报 `P0002`。
+
+触发器跳过第一条记录时，函数共执行三次行级 `BEFORE DELETE` 和两次行级 `AFTER DELETE`。语句级 `AFTER DELETE` 在正常读完结果后执行，可以通过 `OLD TABLE` 读取本次删除的行。单条结果的 `RETURNING` 调用可以重新插入刚删除的主键。保存点回滚和异常重启后均读回原始数据，按数量查找也返回原记录。
+
+普通协议与扩展协议均通过本库与 PostgreSQL 18.6 对照。本库受测程序的 SHA-256 为 `710931f4acf3558de64f2ec40af9adc237876883bf811e697286dfacca085159`。
+
+```sh
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
+DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_mutation_found_protocol_e2e_test.py) · [耗时对照](performance-report-2026-10-30.md#delete-returning-demand-cost-20261212)
+
 <a id="update-returning-demand-20261212"></a>
 
 ## 2026-12-12 · 单表更新收到第二条结果后停止
@@ -10,7 +27,7 @@
 
 专项核对第二条结果计算失败时报告 `22012`，以及严格模式无行时报告 `P0002`。更新主键时，只有尚未处理的第三行被外键引用，函数仍先报告 `P0003`。在保存点回滚多行错误后，单行更新可以读取正确的 `OLD`、`NEW` 值。强制重启后检查此前失败的更新、随后未提交的写入，以及按数量查到的原值。普通协议和扩展协议均运行了 PostgreSQL 18.6 对照。受测本库程序的 SHA-256 为 `bf05dd2fc95d60a92a869db6a094dd0044863a47b9b23a8024211b11944ad4f8`。
 
-另复现了删除的执行顺序差异。父表有三个按编号插入的记录，子表的外键只引用第三条。函数通过 `DELETE ... RETURNING INTO` 接收删除结果，本库两版都对三个候选计算了筛选条件，在计算返回值前报 `23503`。PostgreSQL 只对前两条执行筛选和返回值计算，然后报 `P0003`。两库都恢复了原来三条父表记录。该用例记录的是删除执行器仍待补齐的行为。
+该次更新对照另复现了删除的执行顺序差异。父表有三个按编号插入的记录，子表的外键只引用第三条。本库当时对三个候选计算了筛选条件，在计算返回值前报 `23503`。PostgreSQL 只对前两条执行筛选和返回值计算，然后报 `P0003`。两库都恢复了原来三条父表记录。普通表的直接删除已在随后补齐这一行为。[删除回归](#delete-returning-demand-20261212)
 
 ```sh
 DBMS_MAIN=/path/to/dbms_main python3 -B tests/plpgsql_mutation_found_protocol_e2e_test.py
