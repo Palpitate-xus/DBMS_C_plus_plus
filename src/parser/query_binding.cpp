@@ -348,6 +348,7 @@ public:
             throw DbError("XX000", "parameter reference has no source provenance");
         auto [position, inserted] = slots.emplace(datum.identity, result.parameters.size());
         if (inserted) {
+            result.parameterInputs.push_back(static_cast<size_t>(&datum - datums.data()));
             if (datum.owningRuntimeValue && datum.origin == ParameterOrigin::RuntimeCell)
                 result.parameters.push_back(*datum.owningRuntimeValue);
             else result.parameters.emplace_back(datum.type,

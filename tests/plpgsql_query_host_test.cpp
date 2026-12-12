@@ -5,6 +5,7 @@
 
 #include <cassert>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <set>
 
@@ -196,6 +197,42 @@ int main() {
     assert(g_engine.plpgsqlSelectInto(db, "CAST(payload AS INT)", "demand_rows", "",
         {"n"}, variables, &variableNulls) == 0 && variables["n"] == "11" &&
         !variableNulls.count("n"));
+
+    assert(g_engine.createUDF(db, "repeat_read", {"input_value"}, {"int"},
+        "DECLARE picked INT; BEGIN SELECT input_value INTO picked FROM into_rows WHERE id=1; "
+        "RETURN picked; END;", 'v', "plpgsql", "int") == dbms::DBStatus::OK);
+    auto* savedSession = dbms::currentSession();
+    dbms::setCurrentSession(&session);
+    std::weak_ptr<dbms::PreparedQuery> firstRead;
+    size_t calls = 0;
+    g_engine.setPlpgsqlQueryExecutor([&](const auto&, const auto&, const auto& options) {
+        const auto& prepared = options.preparedQuery;
+        assert(prepared && prepared->parameters.size() == 1);
+        if (calls++ < 2) firstRead = prepared;
+        else assert(firstRead.lock() == prepared);
+        const auto& cell = prepared->parameters.front();
+        dbms::PlPgsqlQueryResult result;
+        result.ok = true;
+        result.columnCount = result.rowCount = 1;
+        result.columnTypes = {"integer"};
+        result.firstRow = {cell.isNull ? std::nullopt : std::optional<std::string>(cell.value)};
+        return result;
+    });
+    assert(g_engine.beginTransaction(db) == dbms::DBStatus::OK);
+    assert(g_engine.beginSqlCommand());
+    assert(g_engine.callUDF(db, "repeat_read", {"17"}, value, &isNull) && value == "17" && !isNull);
+    assert(firstRead.expired());
+    assert(g_engine.callUDF(db, "repeat_read", {"29"}, value, &isNull) && value == "29" && !isNull);
+    assert(!firstRead.expired());
+    assert(g_engine.callUDF(db, "repeat_read", {"41"}, value, &isNull) && value == "41" && !isNull);
+    const std::vector<bool> nullInput{true};
+    assert(g_engine.callUDFWithCtx(db, "repeat_read", {""}, {}, value, &isNull, &nullInput) && isNull);
+    assert(calls == 4);
+    assert(g_engine.finishSqlCommand());
+    assert(firstRead.expired());
+    assert(g_engine.commitTransaction() == dbms::DBStatus::OK);
+    g_engine.setPlpgsqlQueryExecutor({});
+    dbms::setCurrentSession(savedSession);
 
     assert(g_engine.dropDatabase(db) == dbms::DBStatus::OK);
     cleanupTestDb(name);

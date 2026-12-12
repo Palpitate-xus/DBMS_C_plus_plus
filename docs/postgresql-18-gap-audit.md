@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-12 · 在同一条命令中复用函数查询的准备结果
+
+普通函数查询在目录锁保护下可复用解析和绑定结果，执行使用当前参数及行数据。已核对递归调用、搜索路径变化、替换表、保存点回滚和崩溃恢复。`FUNC-06` 保持部分实现，跨命令计划复用、通用计划选择和完整依赖管理仍需实现。[测试](test-report.md#plpgsql-repeated-read-20261212) · [性能](performance-report-2026-10-30.md#plpgsql-repeated-read-cost-20261212)
+
+`SQL-05` 还存在搜索路径作用域差异。自动提交命令里的函数运行 `SET LOCAL search_path` 后，PostgreSQL 在命令结束时恢复设置，本库仍保留该值。[对照测试](test-report.md#plpgsql-repeated-read-20261212)
+
 ## 2026-12-11 · 减少重复执行触发函数时的读取和解析
 
 同一条命令持有目录锁时复用已经读取的触发函数定义，定义变化后重新查找。后端按完整函数体文本复用已解析的结构，调用本身持有运行中的函数体并绑定实际参数。`CAT-18`、`FUNC-06` 和 `QRY-13` 保持部分实现。函数内部语句的计划缓存和依赖管理仍待补齐。[测试](test-report.md#plpgsql-body-reuse-20261211) · [性能](performance-report-2026-10-30.md#plpgsql-body-reuse-cost-20261211)

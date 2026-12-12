@@ -147,6 +147,9 @@ struct PreparedQuery {
     std::string source;
     StmtPtr ast;
     std::vector<ExprValue> parameters;
+    // For each parameter slot, the index of its original binding datum.
+    // A repeated prepared read can refill the slot without resolving names.
+    std::vector<size_t> parameterInputs;
     std::vector<Use> uses;
     // Slots whose wire declarations were inferred from a pg_lsn operator.
     std::set<size_t> walArithmeticParameters;

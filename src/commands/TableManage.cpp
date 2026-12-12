@@ -8407,9 +8407,7 @@ bool StorageEngine::callUDFWithCtx(const std::string& dbname,
     auto& transaction = transactionContext();
     // SQL schema writers require exclusive database ownership. Nested DDL
     // that releases the shared lock also changes the catalog revision.
-    const bool reuseDefinition = routineExists && transaction.inTransaction && transaction.txnDB == dbname &&
-        transaction.readView.commandIdVisibility && transaction.databaseSharedLock &&
-        transaction.databaseSharedLock->owns_lock() && transaction.triggerRoutineRevision == transaction.catalogSchemaRevision;
+    const bool reuseDefinition = routineExists && transaction.holdsCommandCatalog(dbname);
     std::pair<std::string, size_t> signature;
     std::shared_ptr<const UDFInfo> cached;
     if (reuseDefinition) {
@@ -48943,6 +48941,26 @@ ExprValue StorageEngine::executeScalarSubquery(const std::string& dbname,
     return ExprValue(type, result.firstRow.front().value_or(""), !result.firstRow.front().has_value());
 }
 
+static bool sameRoutineDatumDeclaration(const QueryBindingDatum& first, const QueryBindingDatum& second) {
+    return std::tie(first.identity, first.name, first.type, first.qualifiers, first.visible,
+                    first.position, first.origin, first.columnPrecedence) ==
+           std::tie(second.identity, second.name, second.type, second.qualifiers, second.visible,
+                    second.position, second.origin, second.columnPrecedence);
+}
+
+static bool reusableRoutineRead(const PreparedQuery& query, const Session& session) {
+    if (query.parameterInputs.size() != query.parameters.size()) return false;
+    const auto temporary = sessionTempSchemaName(session);
+    return std::all_of(query.statementOutputs.begin(), query.statementOutputs.end(), [](const auto& item) {
+        const auto* read = dynamic_cast<const SelectStmt*>(item.first);
+        return read && read->locking.empty();
+    }) && std::none_of(query.sourceRanges.begin(), query.sourceRanges.end(), [&](const auto& range) {
+        return range.triggerTransition || range.viewQuery || range.relationSchema == temporary ||
+            range.relationSchema == "pg_temp" || range.relationSchema == "pg_catalog" ||
+            range.relationSchema == "information_schema";
+    });
+}
+
 PlPgsqlQueryResult StorageEngine::plpgsqlQueryPrepared(const std::string& dbname,
     const std::string& sql, const std::vector<QueryBindingDatum>& bindings,
     const PlPgsqlQueryOptions& options) const {
@@ -48965,9 +48983,77 @@ PlPgsqlQueryResult StorageEngine::plpgsqlQueryPrepared(const std::string& dbname
         const auto namedRelation = [&](const std::string& spelling) {
             return routineTriggerTransition(*this, dbname, spelling);
         };
-        auto prepared = std::make_shared<PreparedQuery>(transitions && !transitions->empty()
-            ? prepareBoundQuery(dbname, sql, bindings, false, namedRelation)
-            : prepareBoundQuery(dbname, sql, bindings));
+        auto& transaction = transactionContext();
+        const auto* session = currentSession();
+        const bool hasTransitions = transitions && !transitions->empty();
+        const bool cacheRead = functionBody && session && !hasTransitions &&
+            (command == SqlCommand::Select || command == SqlCommand::Values) &&
+            transaction.holdsCommandCatalog(dbname) && transaction.commandInternalRelations.empty() &&
+            session->transientTempTables.empty() && session->tempTables.empty() &&
+            sql.size() <= 16 * 1024 && bindings.size() <= 128 &&
+            std::all_of(bindings.begin(), bindings.end(), [](const auto& datum) {
+                return datum.origin == ParameterOrigin::StatementInput && !datum.owningRuntimeValue;
+            });
+        auto& cache = transaction.routineReads;
+        const auto found = cacheRead ? cache.find(sql) : cache.end();
+        std::shared_ptr<TransactionContext::PreparedRoutineRead> entry;
+        std::shared_ptr<PreparedQuery> prepared;
+        // Borrow the graph exclusively. A recursive call at the same site
+        // prepares its own query while this call is using the cached graph.
+        if (found != cache.end() && found->second && found->second->query) {
+            const auto& saved = *found->second;
+            if (saved.session == session && saved.searchPath == session->searchPath &&
+                saved.username == session->username && saved.role == session->currentRole &&
+                saved.timeZone == session->timeZone && saved.timeZoneOffset == session->timezoneOffsetMinutes &&
+                std::equal(bindings.begin(), bindings.end(), saved.declarations.begin(),
+                    saved.declarations.end(), sameRoutineDatumDeclaration)) {
+                entry = found->second;
+                prepared = std::move(entry->query);
+                for (size_t slot = 0; slot < prepared->parameterInputs.size(); ++slot) {
+                    const auto& input = bindings.at(prepared->parameterInputs[slot]);
+                    prepared->parameters[slot] = ExprValue(input.type, input.value.value_or(""), !input.value);
+                }
+            }
+        }
+        if (!prepared) {
+            prepared = std::make_shared<PreparedQuery>(hasTransitions
+                ? prepareBoundQuery(dbname, sql, bindings, false, namedRelation)
+                : prepareBoundQuery(dbname, sql, bindings));
+            if (cacheRead && found == cache.end() && cache.size() < 16) {
+                // Remember the SQL text first. One-off queries need no copy
+                // of the declarations or retained query structure.
+                cache.try_emplace(sql);
+            } else if (cacheRead && found != cache.end() &&
+                (!found->second || found->second->query) && reusableRoutineRead(*prepared, *session)) {
+                entry = std::make_shared<TransactionContext::PreparedRoutineRead>();
+                entry->session = session;
+                entry->searchPath = session->searchPath;
+                entry->username = session->username;
+                entry->role = session->currentRole;
+                entry->timeZone = session->timeZone;
+                entry->timeZoneOffset = session->timezoneOffsetMinutes;
+                entry->declarations.reserve(bindings.size());
+                for (const auto& input : bindings)
+                    entry->declarations.push_back({input.identity, input.name, input.type, input.qualifiers,
+                        input.visible, std::nullopt, input.position, input.origin, input.columnPrecedence});
+                found->second = entry;
+            }
+        }
+        struct ReturnRoutineRead {
+            std::shared_ptr<TransactionContext::PreparedRoutineRead>& entry;
+            std::shared_ptr<PreparedQuery>& query;
+            ~ReturnRoutineRead() {
+                // Return only when every runtime consumer has finished. A
+                // nested statement can remove the entry without affecting
+                // the active borrower or publishing old parameter values.
+                if (!entry || query.use_count() != 1) return;
+                for (auto& parameter : query->parameters) {
+                    parameter.value = std::string{};
+                    parameter.isNull = true;
+                }
+                entry->query = std::move(query);
+            }
+        } returnRead{entry, prepared};
         // No catalog/cache mutex is retained while SQL or a called routine
         // executes. A nested DDL command can upgrade the transaction fence.
         if (command == SqlCommand::Select || command == SqlCommand::Values ||
@@ -65718,7 +65804,8 @@ bool StorageEngine::beginSqlCommand() {
     if (!context.inTransaction) return false;
     context.commandInternalRelations.clear();
     context.triggerRoutines.clear();
-    context.triggerRoutineRevision = context.catalogSchemaRevision;
+    context.routineReads.clear();
+    context.commandCatalogRevision = context.catalogSchemaRevision;
     // PostgreSQL READ COMMITTED takes one snapshot per command.  Complex SQL
     // can call query/queryExpr repeatedly; refreshing in those helpers would
     // let later scans observe commits that happened midway through the same
@@ -65738,6 +65825,7 @@ bool StorageEngine::finishSqlCommand() {
     context.readView.commandIdVisibility = false;
     context.commandInternalRelations.clear();
     context.triggerRoutines.clear();
+    context.routineReads.clear();
     return advanceSqlCommandCounter();
 }
 

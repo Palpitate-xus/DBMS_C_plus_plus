@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-11 · 合并库存时，跳过一条更新后还能继续处理
+
+例如，可以跳过数量为负数的记录，再用同一商品的下一条记录更新库存。如果两条记录都要修改同一笔库存，整次合并会报错并撤销本次改动。
+
+[用法示例](../MANUAL.md#merge-skip-first-stock-change) · [测试结果](../test-report.md#merge-repeated-trigger-target-20261211) · [耗时对照](../performance-report-2026-10-30.md#merge-repeated-trigger-cost-20261211)
+
 ## 2026-12-11 · 更新库存前可以补齐数量或保留原记录
 
 例如，收到的更新缺少数量时，可以沿用原来的数量。按规则跳过的记录不会算作已更新。

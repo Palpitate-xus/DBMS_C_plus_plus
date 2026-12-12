@@ -2,6 +2,25 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="plpgsql-repeated-read-20261212"></a>
+
+## 2026-12-12 · 函数重复查询时使用当前数据和参数
+
+同一个按主键查询的循环依次遇到普通值、SQL 空值、零和找不到的行，核对 `FOUND` 以及带不同参数的两次调用。严格查询在几次成功后找不到第四行时返回 `P0002`，回滚到保存点后可以继续查询。递归函数使用同一条查询嵌套调用自身。另一个函数重复查询后修改数据，再次查询应读到更新后的值。
+
+同一函数内变更 `search_path` 时，变更前后的查询各读到正确的同名表。另一个函数在读取过程中换表，并移动了金额列的位置。在保存点回滚后重新执行，换表结果一致。未提交换表时强制终止本库，重新连接后读到已提交的旧表，重新换表后可读到新值。PostgreSQL 18.6 用事务回滚对照重启步骤。两库分别通过普通查询协议和扩展查询协议，核对行值、列类型、命令结果及事务状态。
+
+另一个探针发现 `SET LOCAL search_path` 的已有差距。初始值为 `public` 时，在自动提交的函数里执行 `SET LOCAL search_path TO other,public`，PostgreSQL 在命令结束后恢复 `public`。本库的对照版和本次构建仍显示 `other, public`。在显式事务里执行同一函数后回滚，两库都恢复为 `public`。
+
+C++ 查询宿主测试通过共享对象的所有权核对查询结构的生命周期。首次执行后释放，第二次执行保存结构，后续调用复用并传入新的整数与 SQL 空值。命令结束后该结构释放。本库还通过了 17 组相关协议回归和 7 项 C++ 测试。
+
+```bash
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/plpgsql_repeated_read_protocol_e2e_test.py
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/plpgsql_repeated_read_protocol_e2e_test.py --extended
+```
+
+[协议测试](../tests/plpgsql_repeated_read_protocol_e2e_test.py) · [C++ 测试](../tests/plpgsql_query_host_test.cpp) · [性能报告](performance-report-2026-10-30.md#plpgsql-repeated-read-cost-20261212)
+
 <a id="plpgsql-body-reuse-20261211"></a>
 
 ## 2026-12-11 · 重复调用时使用当前函数定义和实际参数

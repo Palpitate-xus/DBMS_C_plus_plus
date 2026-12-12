@@ -3113,8 +3113,21 @@ private:
         std::vector<uint64_t> txnSubTxnIds;       // current transaction's subtransaction IDs
         std::optional<CatalogSnapshot> catalogSnapshot;
         uint64_t catalogSchemaRevision = 0;
-        uint64_t triggerRoutineRevision = 0;
+        uint64_t commandCatalogRevision = 0;
+        bool holdsCommandCatalog(const std::string& database) const {
+            return inTransaction && txnDB == database && readView.commandIdVisibility &&
+                databaseSharedLock && databaseSharedLock->owns_lock() &&
+                commandCatalogRevision == catalogSchemaRevision;
+        }
         std::map<std::pair<std::string, size_t>, std::shared_ptr<const UDFInfo>> triggerRoutines;
+        struct PreparedRoutineRead {
+            std::shared_ptr<PreparedQuery> query;
+            const Session* session = nullptr;
+            std::string searchPath, username, role, timeZone;
+            int timeZoneOffset = 0;
+            std::vector<QueryBindingDatum> declarations;
+        };
+        std::map<std::string, std::shared_ptr<PreparedRoutineRead>, std::less<>> routineReads;
         std::set<std::string> txnReadRids;        // relation-qualified RIDs
         std::set<std::string> txnWrittenRids;     // relation-qualified RIDs
         std::set<std::string> txnReadRelations;  // coarse SIREAD relation coverage

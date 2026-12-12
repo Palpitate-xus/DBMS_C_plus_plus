@@ -4,6 +4,45 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="plpgsql-repeated-read-cost-20261212"></a>
+
+## 2026-12-12 · 函数中反复按编号查价格
+
+对照 `77e98b3c` 和本次 CMake 构建。两版使用 GCC 13.3、C++17、`-O0`。价格表有 256 行，主键从 1 到 256，价格是编号乘 7。实测用 `COPY` 写入这些行，也可用下列 SQL 准备相同数据。
+
+```sql
+CREATE TABLE prices(id int PRIMARY KEY, amount int NOT NULL);
+INSERT INTO prices SELECT i, i * 7 FROM generate_series(1, 256) AS series(i);
+CREATE FUNCTION see_prices(last_id int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE wanted int := 1; picked int; tally int := 0;
+BEGIN
+  WHILE wanted <= last_id LOOP
+    SELECT amount INTO picked FROM prices WHERE id = wanted;
+    tally := tally + picked;
+    wanted := wanted + 1;
+  END LOOP;
+  RETURN tally;
+END $$;
+SELECT see_prices(64) AS v;
+SELECT see_prices(1) AS v;
+```
+
+前两条计时场景分别返回 `14560` 和 `7`。另建 256 行订单，全部设为 `protected = true`，按上一节的订单表定义和保护触发器准备数据，保护条件用 `OLD.protected AND OLD.id > 0`。计时执行 `DELETE FROM orders WHERE id <= 64 RETURNING id`，应返回 `DELETE 0`，并在计时结束后核对 64 笔候选订单仍在表中。
+
+使用两个独立服务进程。按轮交替先运行哪个版本，每轮轮换场景顺序。两轮完整测量分别固定在逻辑 CPU 40 和 41，第二轮交换服务启动顺序。计时从客户端送出 SQL 到收到就绪消息，结果逐条核对。两轮各包含两次预热和 11 次配对。表中为中位数及观测范围，单位为毫秒。
+
+| 场景 | CPU 40 上一版 | CPU 40 本次 | CPU 41 上一版 | CPU 41 本次 |
+| --- | ---: | ---: | ---: | ---: |
+| 循环查 64 次价格 | 694.827（622.099–1012.990） | 680.496（527.288–1029.672） | 763.663（714.457–1003.911） | 740.653（578.269–1703.714） |
+| 循环查 1 次价格 | 46.625（32.787–81.317） | 48.460（42.855–85.594） | 41.161（29.812–53.275） | 57.337（37.379–160.129） |
+| 检查并保留 64 笔订单 | 184.943（159.517–246.422） | 140.860（124.243–249.071） | 209.590（128.084–801.284） | 158.061（97.852–190.662） |
+
+循环查 64 次的耗时中位数分别下降 2.1% 和 3.0%，逐笔检查订单分别下降 23.8% 和 24.6%。观测范围有重叠。Linux 服务进程 CPU 计数精度为 10 ms。两场 64 次查价的 CPU 中位数分别为 680→670 ms 和 740→730 ms，订单检查为 170→120 ms 和 180→140 ms。
+
+短调用有回退。循环查一次在 CPU 42 上单独复测 35 对，中位数为 44.720→55.402 ms，范围是 27.690–84.180→30.471–125.512 ms，CPU 中位数为 40→50 ms。另用只有一次 `SELECT amount INTO picked FROM prices WHERE id = wanted` 并立即返回 `picked` 的函数，在 CPU 43 上测 35 对，耗时中位数为 28.977→30.402 ms，范围是 17.299–95.655→21.931–55.016 ms，两版的 CPU 中位数均为 20 ms。最终实现等同一查询再次出现才保留结构。短调用差异仍需继续排查，这些数值来自本机的 `-O0` 构建。
+
+[正确性验证](test-report.md#plpgsql-repeated-read-20261212)
+
 <a id="plpgsql-body-reuse-cost-20261211"></a>
 
 ## 2026-12-11 · 批量删除重复运行同一保护规则
