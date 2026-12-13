@@ -185,9 +185,48 @@ def main():
         for oid, value, expected in [(23, "-7", struct.pack("!i", -7)), (1700, "1.00", numeric("1.00")),
                                      (25, "NULL", b"NULL"), (16, "t", b"\x01")]:
             run("SELECT $1 AS scalar", [oid], [value], [oid], [[expected]])
-        assert checks == 110, checks
+        for typ, array_oid, oid, fmt, literal, numbers in [
+                ("smallint", 1005, 21, "!h", "{0b10,-0o10}", [2, -8]),
+                ("integer", 1007, 23, "!i", "{0x10,1_000,+2}", [16, 1000, 2]),
+                ("bigint", 1016, 20, "!q", "{-0x8000000000000000}", [-2**63])]:
+            expected = binary_array(oid, [struct.pack(fmt, x) for x in numbers])
+            run(f"SELECT '{literal}'::{typ}[]", [], [], [array_oid], [[expected]])
+        # Read stored rows as well as parameters. Check the actual binary
+        # payload with other fields in text format and after crash recovery.
+        simple("CREATE TABLE stored_arrays(id int PRIMARY KEY, s smallint[], a integer[], "
+               "b bigint[], t text[])")
+        small = binary_array(21, [struct.pack("!h", -32768), None, struct.pack("!h", 32767)])
+        wide = binary_array(20, [struct.pack("!q", -2**63), struct.pack("!q", 2**63-1)])
+        grid = binary_array(23, [struct.pack("!i", -2**31), None, struct.pack("!i", 0),
+                                 struct.pack("!i", 2**31-1)], [(2, -5), (2, 0)])
+        labels = binary_array(25, [b"NULL", None, b"", b"\\", b'"', " \t京\n".encode()],
+                              [(2, -1), (3, 2)])
+        simple("""INSERT INTO stored_arrays VALUES
+               (1, '{-32768,NULL,32767}', '[-5:-4][0:1]={{-2147483648,NULL},{0,2147483647}}',
+                '{-9223372036854775808,9223372036854775807}',
+                '[-1:0][2:4]={{"NULL",NULL,""},{"\\\\","\\""," \t京\n"}}'),
+               (2, NULL, '{}', '{NULL}', NULL)""")
+        many = [None if i % 11 == 0 else i - 512 for i in range(1024)]
+        body = "{" + ",".join("NULL" if x is None else str(x) for x in many) + "}"
+        simple(f"INSERT INTO stored_arrays VALUES(3, '{{}}', '[-2:1021]={body}', NULL, '{{}}')")
+        large = binary_array(23, [None if x is None else struct.pack("!i", x) for x in many], [(1024, -2)])
+        query = "SELECT id,s,a,b,t,a FROM stored_arrays ORDER BY id"
+        def stored():
+            run(query, [], [], [23, 1005, 1007, 1016, 1009, 1007],
+                [[b"1", small, grid, wide, labels, grid],
+                 [b"2", None, binary_array(23, []), binary_array(20, [None]), None, binary_array(23, [])],
+                 [b"3", binary_array(21, []), large, None, binary_array(25, []), large]],
+                tag="SELECT 3", formats=[0, 1, 1, 1, 1, 1])
+        stored()
+        if server:
+            simple("BEGIN")
+            simple("UPDATE stored_arrays SET a='{42}' WHERE id=3")
+            runner.restart_ours_after_crash(server, client)
+            sock = server["sock"]
+            stored()
+        assert checks == (115 if server else 114), checks
         assert not failures, ("array binary result failures", failures)
-        print("[ARRAY BINARY RESULT] all 110 controls passed", flush=True)
+        print(f"[ARRAY BINARY RESULT] all {checks} controls passed", flush=True)
     finally:
         if server:
             runner.stop_ours(server)

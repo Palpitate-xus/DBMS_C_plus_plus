@@ -152,6 +152,7 @@ bool encodeOwnedBinaryDatum(const ExprValue& root,const DatumType& declaration,
                     count*=static_cast<size_t>(dimension.length);
                 }
                 if(count!=frame.count)return false;
+                if(count>(maximum-encoded.size())/4)return false;
                 const bool bitmap=data->arrayNullBitmap.value_or(nullItem);
                 if(nullItem && !bitmap)return false;
                 appendRawUInt32(encoded,static_cast<uint32_t>(rank));
@@ -190,6 +191,16 @@ bool encodeOwnedBinaryDatum(const ExprValue& root,const DatumType& declaration,
         } else {
             child=&frame.children->at(index);
             if(child->isNull) {appendRawUInt32(encoded,UINT32_MAX);continue;}
+            // Array children already own their scalar bytes. Send common
+            // builtins directly after the same shape, OID and bitmap checks
+            // as other arrays. Keep records and domains on the typed stack.
+            if(frame.layout->kind==DatumKind::Array && childType->kind==DatumKind::Scalar &&
+               !childType->enumType && childType->actualOid==childType->codecOid) {
+                if(encoded.size()>maximum-4 ||
+                   (childType->codecOid==25 && child->value.size()>maximum-encoded.size()-4))
+                    return false;
+                if(appendSimpleArrayElement(childType->codecOid,child->value,encoded))continue;
+            }
         }
         const size_t lengthOffset=encoded.size();appendRawUInt32(encoded,0);
         pending.emplace_back(child,childType,lengthOffset,std::move(storedChild));

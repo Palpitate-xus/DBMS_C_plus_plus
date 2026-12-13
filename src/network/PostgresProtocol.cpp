@@ -4,6 +4,7 @@
 #include "commands/TableManage.h"
 #include "common/DateType.h"
 #include "common/InternalCharCodec.h"
+#include "common/IntegerTextCodec.h"
 #include "common/TemporalStorageCodec.h"
 #include "PostgresNumeric.h"
 #include "PostgresBinary.h"
@@ -206,6 +207,24 @@ bool appendArrayInteger(std::string_view text, std::vector<uint8_t>& encoded) {
     return true;
 }
 
+// Write a single primitive element, including its length. A false result
+// leaves the buffer unchanged so other types and noncanonical spellings can
+// still use the ordinary scalar codec.
+bool appendSimpleArrayElement(uint32_t oid, std::string_view value,
+                              std::vector<uint8_t>& encoded) {
+    switch (oid) {
+        case 21: return appendArrayInteger<int16_t>(value, encoded);
+        case 23: return appendArrayInteger<int32_t>(value, encoded);
+        case 20: return appendArrayInteger<int64_t>(value, encoded);
+        case 25:
+            if (value.size() > static_cast<size_t>(INT32_MAX)) return false;
+            appendRawUInt32(encoded, static_cast<uint32_t>(value.size()));
+            encoded.insert(encoded.end(), value.begin(), value.end());
+            return true;
+        default: return false;
+    }
+}
+
 bool encodeBinaryArray(const std::string& value, const PgColumnDescription& column,
                        uint32_t elementOid, std::vector<uint8_t>& encoded) {
     // parseFlat validates the complete shape once. The spans borrow from
@@ -230,16 +249,8 @@ bool encodeBinaryArray(const std::string& value, const PgColumnDescription& colu
             continue;
         }
         if (!field.escaped) {
-            if (elementOid == 25) {
-                if (field.bytes.size() > limit - encoded.size() - 4) return false;
-                appendRawUInt32(encoded, static_cast<uint32_t>(field.bytes.size()));
-                encoded.insert(encoded.end(), field.bytes.begin(), field.bytes.end());
-                continue;
-            }
-            if ((elementOid == 21 && appendArrayInteger<int16_t>(field.bytes, encoded)) ||
-                (elementOid == 23 && appendArrayInteger<int32_t>(field.bytes, encoded)) ||
-                (elementOid == 20 && appendArrayInteger<int64_t>(field.bytes, encoded)))
-                continue;
+            if (elementOid == 25 && field.bytes.size() > limit - encoded.size() - 4) return false;
+            if (appendSimpleArrayElement(elementOid, field.bytes, encoded)) continue;
         }
         bytes.clear();
         if (!encodeBinaryValue(*field.decode(), element, bytes) ||
@@ -301,11 +312,15 @@ bool encodeBinaryValue(const std::string& value, const PgColumnDescription& colu
             case 18:
                 encoded.push_back(parseInternalCharByte(value));
                 return true;
-            case 21: {
-                const auto number = std::stoll(value);
-                if (number < std::numeric_limits<int16_t>::min() ||
-                    number > std::numeric_limits<int16_t>::max()) return false;
-                appendRawUInt16(encoded, static_cast<uint16_t>(static_cast<int16_t>(number)));
+            case 21: case 23: case 20: {
+                // A prefix parse would silently send 0 for 0x10 or 12 for
+                // a corrupt "12x". Require the full declared-width integer.
+                const unsigned bits = column.typeOid == 21 ? 16 : column.typeOid == 23 ? 32 : 64;
+                const auto parsed = parsePostgresIntegerText(value, bits);
+                if (parsed.error != IntegerTextError::None) return false;
+                if (bits == 16) appendRawUInt16(encoded, static_cast<uint16_t>(parsed.value));
+                else if (bits == 32) appendRawUInt32(encoded, static_cast<uint32_t>(parsed.value));
+                else appendRawUInt64(encoded, static_cast<uint64_t>(parsed.value));
                 return true;
             }
             case 26: {
@@ -315,18 +330,6 @@ bool encodeBinaryValue(const std::string& value, const PgColumnDescription& colu
                 const auto parsed=std::from_chars(value.data(),value.data()+value.size(),number);
                 if(parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size())return false;
                 appendRawUInt32(encoded,number);
-                return true;
-            }
-            case 23: {
-                const auto number = std::stoll(value);
-                if (number < std::numeric_limits<int32_t>::min() ||
-                    number > std::numeric_limits<int32_t>::max()) return false;
-                appendRawUInt32(encoded, static_cast<uint32_t>(static_cast<int32_t>(number)));
-                return true;
-            }
-            case 20: {
-                const auto number = std::stoll(value);
-                appendRawUInt64(encoded, static_cast<uint64_t>(number));
                 return true;
             }
             case pg_lsn::oid: {

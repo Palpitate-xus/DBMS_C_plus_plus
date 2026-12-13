@@ -68,44 +68,47 @@ inline bool decodeArrayStorageInput(ExprValue& input,const DatumTypePtr& declara
             if(job.value->isNull || owningElements(*job.value))continue;
             if(!job.type || job.type->kind!=DatumKind::Array || !job.type->arrayElement ||
                !job.type->arrayElement->actualOid)return false;
-            const auto literal=sql_array_text::parse(job.value->value);
-            const auto dims=dimensions(literal);const auto count=elementCount(dims);
+            // Read each stored element once. The spans borrow from the
+            // immutable cell, so the published children still own their data.
+            const auto flat=sql_array_text::parseFlat(job.value->value);
+            std::vector<DatumArrayDimension> dims;
+            dims.reserve(flat.dimensions.size());
+            for(const auto& d:flat.dimensions)dims.push_back({d.length,d.lower});
+            if(elementCount(dims)!=flat.elements.size())return false;
+            const bool nullItem=flat.hasNull;
+            if(nullItem && job.bitmap && !*job.bitmap)return false;
             const auto& element=*job.type->arrayElement;
             const auto elementName=storageElementType(*job.value,element);
-            std::vector<ExprValue> values;values.reserve(count);
-            bool unavailable=false;
-            const auto flatten=[&](const auto& self,const sql_array_text::Literal& part,size_t depth)->void {
-                for(const auto& token:part.elements) {
-                    if((inspected++&127U)==0)checkForQueryInterrupt();
-                    if(depth+1<dims.size()) {self(self,sql_array_text::parse(token),depth+1);if(unavailable)return;continue;}
-                    const bool null=token=="NULL";
-                    // A non-NULL record needs a genuine tuple producer or a
-                    // real named input function. Its display is not a layout.
-                    if(!null && element.kind==DatumKind::Record){unavailable=true;return;}
-                    ExprValue value(elementName,null?std::string{}:unquote(token),null);
-                    value.collation=job.value->collation;
-                    if(!null && element.codecOid==2206) {
-                        // REGTYPE display text cannot recover a stored OID.
-                        // Only an already present real identity is admitted.
-                        if(values.size()>=job.value->elementOids.size() ||
-                           !job.value->elementOids[values.size()]){unavailable=true;return;}
-                        value.objectOid=job.value->elementOids[values.size()];
-                    }
-                    values.push_back(std::move(value));
+            std::vector<ExprValue> values;
+            values.reserve(flat.elements.size());
+            for(const auto& field:flat.elements) {
+                if((inspected++&127U)==0)checkForQueryInterrupt();
+                const bool null=field.isNull();
+                // An anonymous non-NULL record needs a real tuple producer.
+                if(!null && element.kind==DatumKind::Record)return false;
+                const auto index=values.size();
+                auto& value=values.emplace_back();
+                value.typeName=elementName;
+                value.isNull=null;
+                value.collation=job.value->collation;
+                if(null)continue;
+                if(field.escaped)value.value=std::move(*field.decode());
+                else value.value.assign(field.bytes);
+                if(element.codecOid==2206) {
+                    // REGTYPE display text cannot recover a stored OID.
+                    if(index>=job.value->elementOids.size() || !job.value->elementOids[index])
+                        return false;
+                    value.objectOid=job.value->elementOids[index];
                 }
-            };
-            flatten(flatten,literal,0);
-            if(unavailable || values.size()!=count)return false;
-            const bool nullItem=std::any_of(values.begin(),values.end(),[](const ExprValue& value){return value.isNull;});
-            if(nullItem && job.bitmap && !*job.bitmap)return false;
+            }
             auto data=std::make_shared<CompoundDatum>();data->type=job.type;
             if (job.value == &candidate && validatedArrayDomainOid)
                 retainArrayDomainValidation(*data, validatedArrayDomainOid);
-            data->dimensions=dims;data->arrayElements=std::move(values);
+            data->dimensions=std::move(dims);data->arrayElements=std::move(values);
             // Legacy storage contains only canonical array input text. NULL
             // presence proves a bitmap; NULL-free text cannot recover whether
             // an old intermediate value retained one. Keep that unknown.
-            data->arrayNullBitmap=dims.empty()?std::optional<bool>(false):
+            data->arrayNullBitmap=data->dimensions.empty()?std::optional<bool>(false):
                 (nullItem?std::optional<bool>(true):job.bitmap);
             job.value->compound=data;
             if(element.kind==DatumKind::Array) {
