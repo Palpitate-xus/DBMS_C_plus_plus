@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-13 · 网络地址的二进制复制
+
+`inet`、`cidr`、`macaddr`、`macaddr8` 及其数组已通过与 PostgreSQL 18.6 的双向文件测试。二进制 `COPY` 支持的数组元素类型从 25 种增加到 29 种。自定义域和 XML 列仍不支持二进制复制，`DML-06` 和 `PROTO-06` 仍为部分支持。[用法](MANUAL.md#copy-binary-network) · [测试](test-report.md#copy-network-20261213) · [性能](performance-report-2026-10-30.md#copy-network-20261213)
+
 ## 2026-12-13 · 几何数据的二进制复制
 
 二进制 `COPY` 已覆盖七种内置几何类型及其数组。有限点坐标、开放和闭合路径、指定下标的数组均有文件和协议测试。非有限点坐标、自定义域和其他尚未支持的列类型仍有差距。`DML-06` 和 `PROTO-06` 仍为部分支持。[用法](MANUAL.md#copy-binary-geometry) · [正确性](test-report.md#copy-geometry-20261213) · [性能](performance-report-2026-10-30.md#copy-geometry-20261213)

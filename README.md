@@ -7,6 +7,15 @@
 ## 最近更新
 
 <details>
+<summary>可以和 PostgreSQL 交换 IP 和 MAC 地址了 · 2026-12-13</summary>
+
+二进制 `COPY` 支持 IPv4、IPv6、网段和 MAC 地址。导入地址数组时会保留下标和空值。
+
+[使用示例](docs/MANUAL.md#copy-binary-network)
+
+</details>
+
+<details>
 <summary>可以和 PostgreSQL 交换坐标和路径了 · 2026-12-13</summary>
 
 二进制 `COPY` 支持点、线段、多边形等七种几何数据及其数组。导入路径时会保留点的顺序和路径是否闭合。
@@ -21,15 +30,6 @@
 导出文本或 CSV 时，带时区的时间会按当前连接的时区显示，坐标也会保留括号。本机测试中，导出约 1 MB 的纯文本查询结果，耗时减少了 25.5% 到 31.0%。
 
 [使用示例](docs/MANUAL.md#copy-output)
-
-</details>
-
-<details>
-<summary>查询结果可以直接保存到服务器了 · 2026-12-13</summary>
-
-管理员可以先筛选、计算或排序，再把结果保存为文本、CSV 或二进制文件。导出前请确认路径，已有文件会被覆盖。
-
-[导出示例](docs/MANUAL.md#copy-query-file)
 
 </details>
 

@@ -5645,6 +5645,27 @@ COPY events_copy (id, payload, created_at) FROM STDIN (FORMAT binary);
 
 [两库交换文件的测试](test-report.md#copy-binary-20261212) · [文本与二进制的耗时和传输量](performance-report-2026-10-30.md#copy-binary-cost-20261212)
 
+<a id="copy-binary-network"></a>
+
+#### 交换 IP 地址、网段和 MAC 地址
+
+二进制 `COPY` 支持 `inet`、`cidr`、`macaddr`、`macaddr8` 及其数组。下例通过服务器文件复制一条设备记录。目标文件已存在时会被覆盖。
+
+```sql
+CREATE TABLE hosts (addr inet, subnet cidr, mac macaddr8);
+INSERT INTO hosts VALUES ('192.0.2.93/25', '192.0.2.0/25', '00:11:22:33:44:55');
+COPY hosts TO '/tmp/hosts.bin' (FORMAT binary);
+CREATE TABLE hosts_copy (addr inet, subnet cidr, mac macaddr8);
+COPY hosts_copy FROM '/tmp/hosts.bin' (FORMAT binary);
+SELECT addr, subnet, mac FROM hosts_copy;
+```
+
+返回 `192.0.2.93/25`、`192.0.2.0/25` 和 `00:11:22:ff:fe:33:44:55`。`inet` 可以保留主机地址，`cidr` 要求网段之外的主机位全部为零。向 `macaddr8` 写入六字节地址时，系统会在中间补上 `ff:fe`。
+
+接收表的列顺序和类型应与导出时一致。客户端也可用 `TO STDOUT` 和 `FROM STDIN` 传输数据。
+
+[文件互换和恢复测试](test-report.md#copy-network-20261213) · [传输量和耗时](performance-report-2026-10-30.md#copy-network-20261213)
+
 <a id="copy-binary-geometry"></a>
 
 #### 交换坐标和路径
@@ -5683,12 +5704,13 @@ SELECT samples[0], samples[2], labels[1], labels[2] IS NULL FROM restored;
 
 结果依次是整数 `8`、整数 `13`、文本 `NULL` 和真值。交换文件时请在接收端按原列顺序建表。
 
-二进制复制支持下列 25 种元素类型的数组，可有一至六维，也可为空数组。
+二进制复制支持下列 29 种元素类型的数组，可有一至六维，也可为空数组。
 
 | 类别 | 元素类型 |
 | --- | --- |
 | 整数和数值 | `smallint`、`integer`、`bigint`、`real`、`double precision`、`numeric` |
 | 日期和时间 | `date`、`time`、`timetz`、`timestamp`、`timestamptz`、`interval` |
+| 网络地址 | `inet`、`cidr`、`macaddr`、`macaddr8` |
 | 几何 | `point`、`lseg`、`path`、`box`、`polygon`、`line`、`circle` |
 | 其他 | `boolean`、`text`、`bytea`、`uuid`、`pg_lsn`、`jsonb` |
 

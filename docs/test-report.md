@@ -2,6 +2,29 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-network-20261213"></a>
+
+## 2026-12-13 · IP 和 MAC 地址的复制与恢复
+
+**四份文件共 1,024 行、105,572 字节。** PostgreSQL 18.6 导出，本库 `9bf0b447` 导入后按编号排序导出，再交给 PostgreSQL 读写。三个阶段的文件逐字节一致。旧版 `190752b8` 在第一次二进制导入时返回 `0A000`。
+
+| 检查 | 结果 |
+| --- | --- |
+| [二进制文件和客户端](../tests/copy_binary_network_protocol_e2e_test.py) | PostgreSQL 通过 164 项。本库还检查了重启前的未提交事务和重启后的已提交行，共通过 167 项。 |
+| [文本和 CSV](../tests/copy_output_protocol_e2e_test.py) | PostgreSQL 通过 68 项，本库通过 78 项。核对表和查询的输出、不同列顺序、空值、冒号分隔符和强制引号。 |
+| 错误和事务 | 地址族、前缀、长度标记非法或网段含主机位时返回 `22P03`。字段截断返回 `08P01`。第二行出错后第一行也未写入，事务能回滚到保存点。 |
+| [逐字段检查](../tests/copy_binary_network_test.cpp) | 检查所有 IPv4 和 IPv6 前缀长度、四列空值组合、截断的存储记录和错误的网段。18,364 项通过。用 GCC 13.3、`-O1`、AddressSanitizer 和 UndefinedBehaviorSanitizer 重新编译复制模块和该测试后复测通过。 |
+
+复现时运行 `python3 tests/copy_binary_network_protocol_e2e_test.py` 和 `python3 tests/copy_output_protocol_e2e_test.py`。使用同机参考库时按[连接设置](../tests/compat/pg_diff_runner.py)配置并加 `--reference18`。服务端文件测试需要数据库进程能访问测试临时目录。
+
+双向文件另用 Python `random.Random(186)`，依次生成 `inet`、`cidr`、`macaddr`、`macaddr8` 各 256 行。行号从 0 开始，每 11 行有一个空标量。二维数组的下标为 `[-1:0][3:4]`，元素依次取序号 `i`、`i+1`、空值和 `i+3`。每次生成地址时，偶数序号用 32 位，奇数用 128 位，前缀为序号整除 2 后对位宽加一取余。网段清零主机位。MAC 地址分别取 6 或 8 个随机字节。
+
+实现对照了 PostgreSQL 的 [IP 地址接收规则](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/network.c)和 [MAC 地址扩展规则](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/mac8.c)。另参考了 [DuckDB 的 INET 类型](https://duckdb.org/docs/extensions/inet)和 [SQLite 的 BLOB 存储](https://www.sqlite.org/datatype3.html)。文件兼容性只用 PostgreSQL 18.6 验证。
+
+相关回归通过 512 组 PostgreSQL SQL 对照、49 个 Python 程序和 12 个 C++ 程序，包含上表测试。开发期间另外复测了[此前全量回归](#regression-20261212)中失败的 30 个程序，仍有 3 个 C++ 和 27 个 Python 程序失败。本次没有重新执行全部 2,106 个程序。
+
+[手册示例](MANUAL.md#copy-binary-network) · [导入导出耗时](performance-report-2026-10-30.md#copy-network-20261213)
+
 <a id="copy-geometry-20261213"></a>
 
 ## 2026-12-13 · 几何数据和数组的二进制复制
