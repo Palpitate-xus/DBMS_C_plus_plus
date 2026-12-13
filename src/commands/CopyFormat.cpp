@@ -13,6 +13,8 @@
 #include "parser/parser.h"
 #include "utils/Session.h"
 
+#include <cstring>
+
 namespace dbms {
 namespace {
 
@@ -654,6 +656,14 @@ bool selectCopyColumns(CopyPlan& plan, const TableSchema& table) {
         return false;
     }
 
+    if (!plan.binary && plan.direction == CopyDirection::To) {
+        plan.columnTypeOids.reserve(plan.columnIndexes.size());
+        for (const auto index : plan.columnIndexes) {
+            const auto& column = table.cols[index];
+            // Scalar display rules must not be applied to an entire array.
+            plan.columnTypeOids.push_back(column.isArray ? 0 : mapBuiltinTypeNameToOid(column.dataType));
+        }
+    }
     return true;
 }
 
@@ -682,10 +692,9 @@ bool bindCopyFlags(CopyPlan& plan, const std::function<bool(const std::string&)>
 }
 
 bool bindCopyQueryColumns(CopyPlan& plan, const PreparedQueryCursor& cursor) {
-    if (plan.binary) {
-        for (const auto& column : cursor.descriptor()) plan.binaryTypes.push_back(column.typeOid);
-        return validateBinaryCopyTypes(plan);
-    }
+    plan.columnTypeOids.reserve(cursor.descriptor().size());
+    for (const auto& column : cursor.descriptor()) plan.columnTypeOids.push_back(column.typeOid);
+    if (plan.binary) return validateBinaryCopyTypes(plan);
     if (!plan.header && plan.forceQuote.names.empty()) return true;
     for (const auto& column : cursor.descriptor()) plan.columnNames.push_back(column.name);
     // A query has only its output columns. There are no unselected table
@@ -693,33 +702,37 @@ bool bindCopyQueryColumns(CopyPlan& plan, const PreparedQueryCursor& cursor) {
     return bindCopyFlags(plan, [](const std::string&) { return false; });
 }
 
-void formatCopyQueryRow(std::string& output, const Session& session, const CopyPlan& plan,
-                        const PreparedQueryCursor& cursor, const std::vector<ExprValue>& row) {
-    const auto& columns = cursor.descriptor();
-    if (row.size() != columns.size()) throw DbError("XX000", "COPY query row width mismatch");
-    output.clear();
-    for (size_t i = 0; i < columns.size(); ++i) {
-        const auto& cell = row[i];
-        if (plan.binary) {
-            appendBinaryCopyField(output, plan, i, cell.value, cell.isNull);
-            continue;
-        }
-        if (i) output.push_back(plan.delimiter);
-        std::string rendered;
-        const std::string* value = &cell.value;
-        if (!cell.isNull) {
-            if (columns[i].typeOid == 1184) {
-                rendered = renderSessionTimestamptzText(cell.value, session);
-                value = &rendered;
-            } else if (const char* geometry = geometryTypeNameForOid(columns[i].typeOid)) {
-                if (!normalizeGeometryText(cell.value, geometry, rendered, true))
-                    throw DbError("XX000", "COPY query produced an invalid geometry value");
-                value = &rendered;
-            }
-        }
-        appendCopyOutputField(output, *value, cell.isNull, plan, columns.size() == 1,
-                              plan.forceQuote.contains(i));
+static void appendCopyColumn(std::string& output, const Session& session, const CopyPlan& plan,
+                             size_t index, const std::string& value, bool isNull) {
+    if (plan.binary) {
+        appendBinaryCopyField(output, plan, index, value, isNull);
+        return;
     }
+    if (index) output.push_back(plan.delimiter);
+    const auto append = [&](const std::string& text) {
+        appendCopyOutputField(output, text, isNull, plan, plan.columnTypeOids.size() == 1,
+                              plan.forceQuote.contains(index));
+    };
+    if (!isNull) {
+        const auto oid = plan.columnTypeOids[index];
+        if (oid == 1184) return append(renderSessionTimestamptzText(value, session));
+        if (const char* geometry = geometryTypeNameForOid(oid)) {
+            std::string rendered;
+            if (!normalizeGeometryText(value, geometry, rendered, true))
+                throw DbError("XX000", "COPY produced an invalid geometry value");
+            return append(rendered);
+        }
+    }
+    append(value);
+}
+
+void formatCopyQueryRow(std::string& output, const Session& session, const CopyPlan& plan,
+                        const std::vector<ExprValue>& row) {
+    if (row.size() != plan.columnTypeOids.size())
+        throw DbError("XX000", "COPY query row width mismatch");
+    output.clear();
+    for (size_t i = 0; i < row.size(); ++i)
+        appendCopyColumn(output, session, plan, i, row[i].value, row[i].isNull);
 }
 
 static std::string decodeCopyTextField(std::string_view raw) {
@@ -903,23 +916,41 @@ void CopyTextInput::finish(const Insert& insert) {
 }
 
 void appendCopyTextField(std::string& encoded, const std::string& value, char delimiter) {
-    for (const unsigned char byte : value) {
-        switch (byte) {
-            case '\b': encoded += "\\b"; break;
-            case '\f': encoded += "\\f"; break;
-            case '\n': encoded += "\\n"; break;
-            case '\r': encoded += "\\r"; break;
-            case '\t': encoded += "\\t"; break;
-            case '\v': encoded += "\\v"; break;
-            case '\\': encoded += "\\\\"; break;
-            case 0:
-                encoded += "\\000";
-                break;
-            default:
-                if (byte == static_cast<unsigned char>(delimiter)) encoded.push_back('\\');
-                encoded.push_back(static_cast<char>(byte));
-                break;
+    const char* cursor = value.c_str();
+    const char* const end = cursor + value.size();
+    // Scan the common unescaped spans in bulk. strcspn also stops on an
+    // embedded NUL, which must still pass through the escape switch.
+    const char special[] = {'\b', '\f', '\n', '\r', '\t', '\v', '\\', delimiter, 0};
+    while (cursor != end) {
+        const auto length = std::strcspn(cursor, special);
+        if (length) {
+            encoded.append(cursor, length);
+            cursor += length;
+            if (cursor == end) return;
         }
+        // With dense escapes, avoid calling strcspn for every byte.
+        const char* stop = cursor + 1;
+        if (length < 16) stop = end - cursor > 32 ? cursor + 32 : end;
+        do {
+            char byte = *cursor++;
+            switch (byte) {
+                case '\b': byte = 'b'; break;
+                case '\f': byte = 'f'; break;
+                case '\n': byte = 'n'; break;
+                case '\r': byte = 'r'; break;
+                case '\t': byte = 't'; break;
+                case '\v': byte = 'v'; break;
+                case '\\': break;
+                case 0: encoded += "\\000"; continue;
+                default:
+                    if (byte != delimiter) {
+                        encoded.push_back(byte);
+                        continue;
+                    }
+            }
+            encoded.push_back('\\');
+            encoded.push_back(byte);
+        } while (cursor != stop);
     }
 }
 
@@ -933,14 +964,17 @@ void appendCopyOutputField(std::string& output, const std::string& value,
         appendCopyTextField(output, value, plan.delimiter);
         return;
     }
-    const char special[] = {plan.delimiter, plan.quote, '\r', '\n'};
+    const char special[] = {plan.delimiter, plan.quote, '\r', '\n', 0};
     const bool blankLegacyRow = plan.legacyFile && singleColumn &&
         value.find_first_not_of(" \t") == std::string::npos;
     if (!forceQuote && !blankLegacyRow && value != plan.nullMarker &&
-        !(singleColumn && value == "\\.") &&
-        value.find_first_of(special, 0, sizeof(special)) == std::string::npos) {
-        output += value;
-        return;
+        !(singleColumn && value == "\\.")) {
+        const auto pos = std::strcspn(value.c_str(), special);
+        if (pos == value.size() || (value[pos] == 0 &&
+                value.find_first_of(special, pos + 1) == std::string::npos)) {
+            output += value;
+            return;
+        }
     }
     output.push_back(plan.quote);
     const char escaped[] = {plan.quote, plan.escape};
@@ -1083,13 +1117,7 @@ void formatCopyTableRow(std::string& output, StorageEngine& engine, Session& ses
             const auto catalog=dbms::regtype_detail::metadata(engine,session.currentDB);
             value=dbms::stored_regtype_detail::output(value,table.cols[column].isArray,catalog,&session,table.cols[column].dataType);
         }
-        if (plan.binary) {
-            appendBinaryCopyField(output, plan, selected, value, isNull);
-            continue;
-        }
-        if (selected != 0) output.push_back(plan.delimiter);
-        appendCopyOutputField(output, value, isNull, plan, plan.columnIndexes.size() == 1,
-                              plan.forceQuote.contains(selected));
+        appendCopyColumn(output, session, plan, selected, value, isNull);
     }
 }
 

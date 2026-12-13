@@ -43,7 +43,7 @@ struct CopyPlan {
     std::vector<size_t> columnIndexes;
     bool csv = false;
     bool binary = false;
-    std::vector<uint32_t> binaryTypes;
+    std::vector<uint32_t> columnTypeOids;
     bool header = false;
     bool matchHeader = false;
     CopyColumnFlags forceQuote;
@@ -74,7 +74,7 @@ struct ExprValue;
 CopyPlan parseCopyPlan(const std::string& sql);
 bool bindCopyQueryColumns(CopyPlan&, const PreparedQueryCursor&);
 void formatCopyQueryRow(std::string&, const Session&, const CopyPlan&,
-                        const PreparedQueryCursor&, const std::vector<ExprValue>&);
+                        const std::vector<ExprValue>&);
 void copyError(CopyPlan&, std::string sqlState, std::string message);
 void copyUnsupported(CopyPlan&, const std::string& feature);
 bool selectCopyColumns(CopyPlan&, const TableSchema&);

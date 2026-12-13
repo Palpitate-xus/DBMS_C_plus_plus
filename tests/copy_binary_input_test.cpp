@@ -11,7 +11,7 @@ int main() {
     };
     CopyPlan plan;
     plan.binary = true;
-    plan.binaryTypes = {20, 25, 17};
+    plan.columnTypeOids = {20, 25, 17};
     std::string bytes(binaryCopyHeader);
     bytes.back() = 3;
     bytes += "ext";
@@ -80,7 +80,7 @@ int main() {
     word(0);
     word(kMaxCopyRecordBytes - 8);
     reject(bytes, "54000");
-    plan.binaryTypes = {1007};
+    plan.columnTypeOids = {1007};
     const auto array = [&](std::initializer_list<uint32_t> words) {
         bytes = binaryCopyHeader;
         bytes.append("\0\1", 2);
@@ -113,7 +113,7 @@ int main() {
     check(rows == 1);
     // Each of these two numeric arrays would fit separately. Combined they
     // exceed the decoded budget even though their wire data is only 204 KiB.
-    plan.binaryTypes = {1231, 1231};
+    plan.columnTypeOids = {1231, 1231};
     bytes = binaryCopyHeader;
     bytes.append("\0\2", 2);
     for (int col = 0; col < 2; ++col) {

@@ -99,7 +99,7 @@ size_t exportCopyQueryFile(std::ostream& output, Session& session,
         std::vector<ExprValue> row;
         while (cursor.next(row)) {
             checkForQueryInterrupt();
-            formatCopyQueryRow(record, session, plan, cursor, row);
+            formatCopyQueryRow(record, session, plan, row);
             writeRecord();
             ++rows;
         }

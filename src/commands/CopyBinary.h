@@ -16,7 +16,7 @@ void appendBinaryCopyField(std::string&, const CopyPlan&, size_t index,
 class CopyBinaryInput {
 public:
     explicit CopyBinaryInput(const CopyPlan& plan) : plan_(plan) {
-        fields_.reserve(plan_.binaryTypes.size());
+        fields_.reserve(plan_.columnTypeOids.size());
     }
     void consume(const std::vector<uint8_t>&, const CopyTextInput::Insert&);
     void finish() const;

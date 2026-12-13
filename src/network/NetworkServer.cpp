@@ -6413,7 +6413,7 @@ bool bindCopyColumnOptions(CopyPlan& plan, const TableSchema& table,
         if (plan.systemPgType) {
             const auto& types = ownedTypeCatalogDescriptor();
             for (const size_t index : plan.columnIndexes)
-                plan.binaryTypes.push_back(mapBuiltinTypeNameToOid(types[index].type));
+                plan.columnTypeOids.push_back(mapBuiltinTypeNameToOid(types[index].type));
             return validateBinaryCopyTypes(plan);
         }
         return bindBinaryCopyTable(plan, table);
@@ -6763,7 +6763,7 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
             std::vector<ExprValue> row;
             while (result.transportOk && result.error.empty() && queryCursor->next(row)) {
                 checkCopyInterrupt();
-                formatCopyQueryRow(output, session, plan, *queryCursor, row);
+                formatCopyQueryRow(output, session, plan, row);
                 sendRecord(output);
             }
             queryCursor->close();

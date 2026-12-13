@@ -250,11 +250,11 @@ std::string decodeField(uint32_t oid, std::string_view data) {
 } // namespace
 
 bool validateBinaryCopyTypes(CopyPlan& plan) {
-    if (plan.binaryTypes.empty() || plan.binaryTypes.size() > INT16_MAX) {
+    if (plan.columnTypeOids.empty() || plan.columnTypeOids.size() > INT16_MAX) {
         copyError(plan, "54000", "invalid column count for binary COPY");
         return false;
     }
-    for (auto oid : plan.binaryTypes) {
+    for (auto oid : plan.columnTypeOids) {
         switch (oid) {
             case 16: case 17: case 20: case 21: case 23: case 25: case 26:
             case 700: case 701: case 1042: case 1043: case 1082: case 1083:
@@ -280,7 +280,7 @@ bool bindBinaryCopyTable(CopyPlan& plan, const TableSchema& table) {
         const uint32_t oid = name == "float" ? 700 : name == "double" ? 701 :
             name == "blob" ? 17 :
             mapBuiltinTypeNameToOid(name);
-        plan.binaryTypes.push_back(column.isUnsigned || !column.domainName.empty() ? 0 :
+        plan.columnTypeOids.push_back(column.isUnsigned || !column.domainName.empty() ? 0 :
                                    column.isArray ? arrayOid(oid) : oid);
     }
     return validateBinaryCopyTypes(plan);
@@ -289,14 +289,14 @@ bool bindBinaryCopyTable(CopyPlan& plan, const TableSchema& table) {
 void appendBinaryCopyField(std::string& output, const CopyPlan& plan, size_t index,
                            const std::string& value, bool isNull) {
     if (index == 0) {
-        output.push_back(static_cast<char>(plan.binaryTypes.size() >> 8));
-        output.push_back(static_cast<char>(plan.binaryTypes.size() & 0xff));
+        output.push_back(static_cast<char>(plan.columnTypeOids.size() >> 8));
+        output.push_back(static_cast<char>(plan.columnTypeOids.size() & 0xff));
     }
     if (isNull) {
         appendWord(output, UINT32_MAX);
         return;
     }
-    const auto oid = plan.binaryTypes.at(index);
+    const auto oid = plan.columnTypeOids.at(index);
     if (oid == 21) return appendInteger<int16_t>(output, value);
     if (oid == 23) return appendInteger<int32_t>(output, value);
     if (oid == 20) return appendInteger<int64_t>(output, value);
@@ -334,9 +334,9 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
                 next(Stage::End, 0);
                 return;
             }
-            if (count != static_cast<int64_t>(plan_.binaryTypes.size()))
+            if (count != static_cast<int64_t>(plan_.columnTypeOids.size()))
                 throw DbError("22P04", "wrong field count in binary COPY row");
-            rowBytes_ = 2 + 4 * plan_.binaryTypes.size();
+            rowBytes_ = 2 + 4 * plan_.columnTypeOids.size();
             arrayBytes_ = 0;
             next(Stage::Length, 4);
             return;
@@ -355,7 +355,7 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
             break;
         }
         case Stage::Value: {
-            const auto oid = plan_.binaryTypes.at(fields_.size());
+            const auto oid = plan_.columnTypeOids.at(fields_.size());
             if (const auto element = arrayElement(oid)) {
                 auto literal = decodeArray(element, data, kMaxCopyRecordBytes - arrayBytes_);
                 arrayBytes_ += literal.size();
@@ -365,7 +365,7 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
         }
         default: throw DbError("22P04", "invalid binary COPY input");
     }
-    if (fields_.size() == plan_.binaryTypes.size()) {
+    if (fields_.size() == plan_.columnTypeOids.size()) {
         insert(fields_, ++rowNumber_);
         fields_.clear();
         next(Stage::Count, 2);
