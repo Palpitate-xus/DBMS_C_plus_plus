@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-13 · 几何数据的二进制复制
+
+二进制 `COPY` 已覆盖七种内置几何类型及其数组。有限点坐标、开放和闭合路径、指定下标的数组均有文件和协议测试。非有限点坐标、自定义域和其他尚未支持的列类型仍有差距。`DML-06` 和 `PROTO-06` 仍为部分支持。[用法](MANUAL.md#copy-binary-geometry) · [正确性](test-report.md#copy-geometry-20261213) · [性能](performance-report-2026-10-30.md#copy-geometry-20261213)
+
 ## 2026-12-13 · 表和查询导出的时间与几何数据
 
 整表导出文本和 CSV 时，时间使用会话时区，点坐标保留括号。已与 PostgreSQL 18.6 对照七种几何类型、夏令时与跨时区读回。几何类型的二进制复制和其他未覆盖的类型仍有缺口，`DML-06`、`PROTO-06` 保持部分支持。[测试](test-report.md#copy-output-20261213) · [性能](performance-report-2026-10-30.md#copy-output-20261213)

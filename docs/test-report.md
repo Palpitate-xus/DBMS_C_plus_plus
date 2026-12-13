@@ -2,6 +2,29 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-geometry-20261213"></a>
+
+## 2026-12-13 · 几何数据和数组的二进制复制
+
+**从 PostgreSQL 18.6 导出 896 行，在本库导入、导出，再交给 PostgreSQL 读回。** 七份文件共 196,327 字节。按编号排序后，三次导出的文件都与按输入生成的预期字节一致。
+
+旧版 `ca8752fa` 拒绝第一条几何导入，返回 `0A000`。接入二进制格式后，测试又发现写入 `point[]` 时把整个数组当成一个点校验，长路径也受默认宽度限制。两处均由 `88dd496d` 修复。
+
+| 覆盖范围 | 结果 |
+| --- | --- |
+| [文件与客户端](../tests/copy_binary_geometry_protocol_e2e_test.py) | PostgreSQL 18.6 通过 201 项。本库通过同样的 201 项和 11 项本库检查。普通和预编译请求都按单字节拆分小记录。覆盖列顺序、二维数组、空数组、空元素、带符号的零、极小坐标、非零闭合标记及矩形两个角的坐标顺序。 |
+| 错误和恢复 | 字段截断返回 `08P01`。多余字节、无效点数、非法直线和负半径返回 `22P03`。中途出错时前一行也会撤销。检查了保存点、4,097 个点的路径和多边形、更新大字段、强制重启及整行解码超限。非有限点坐标仅在本库测试拒绝行为。 |
+| [坐标编解码](../tests/geometry_binary_field_test.cpp) | 89,040 项通过。另用 GCC 13.3、`-O1`、AddressSanitizer 和 UndefinedBehaviorSanitizer 编译几何处理代码及该程序，也全部通过。逐个测试字段截断位置、输出长度边界和随机双精度坐标的往返精度。 |
+| [存储和索引](../tests/geometric_test.cpp) | 普通写入和更新点数组能保留下标和空值，非法数组不会替换已有值。单点 SP-GiST 索引仍可创建，点数组列拒绝创建这类索引。 |
+
+另有 512 组 PostgreSQL SQL 对照、44 个 Python 测试和 14 个 C++ 测试通过。此前全量测试中未通过的项目仍见[全量报告](#regression-20261212)。
+
+复测可运行 `python3 tests/copy_binary_geometry_protocol_e2e_test.py`。同机参考库加 `--reference18`，数据库进程需要能访问测试的临时目录。另做的双向交换采用 Python `random.Random(186)`，按 `point`、`lseg`、`box`、`line`、`polygon`、`circle`、`path` 的顺序各生成 128 行。每行包含整数编号、一个几何值和一个 2×2 数组。编号从 0 开始，每逢 11 的倍数将单值列置空。数组从下标 `[-1][3]` 开始，第二个元素为空。坐标在 -100000 到 100000 之间，路径和多边形含 1 到 8 个点。
+
+文件采用 [PostgreSQL 的 COPY 规则](https://www.postgresql.org/docs/18/sql-copy.html)和[各几何类型的收发格式](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/geo_ops.c)。对比调研中，[DuckDB 的 ST_AsWKB](https://duckdb.org/docs/current/core_extensions/spatial/functions) 输出 WKB，[SQLite Geopoly](https://www.sqlite.org/geopoly.html) 的二进制多边形使用 32 位浮点坐标。这两种格式不能直接当成本库的二进制 COPY 文件导入。
+
+[手册示例](MANUAL.md#copy-binary-geometry) · [传输量和耗时](performance-report-2026-10-30.md#copy-geometry-20261213)
+
 <a id="copy-output-20261213"></a>
 
 ## 2026-12-13 · 整表导出的时间、坐标和转义

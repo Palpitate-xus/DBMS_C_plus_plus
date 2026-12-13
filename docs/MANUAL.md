@@ -5645,6 +5645,27 @@ COPY events_copy (id, payload, created_at) FROM STDIN (FORMAT binary);
 
 [两库交换文件的测试](test-report.md#copy-binary-20261212) · [文本与二进制的耗时和传输量](performance-report-2026-10-30.md#copy-binary-cost-20261212)
 
+<a id="copy-binary-geometry"></a>
+
+#### 交换坐标和路径
+
+二进制 `COPY` 可导入和导出点、线段、路径、矩形、多边形、直线和圆，也支持这些类型的数组。下面的例子将起点和一条开放路径写到服务器文件，再导入另一张表。目标文件会被覆盖。
+
+```sql
+CREATE TABLE routes (start_point point, route path);
+INSERT INTO routes VALUES ('(1,2)', '[(1,2),(3,4)]');
+COPY routes TO '/tmp/routes.bin' (FORMAT binary);
+CREATE TABLE routes_copy (start_point point, route path);
+COPY routes_copy FROM '/tmp/routes.bin' (FORMAT binary);
+SELECT start_point, route FROM routes_copy;
+```
+
+结果为 `(1,2)` 和 `[(1,2),(3,4)]`。方括号表示开放路径，圆括号表示闭合路径。矩形的两个角会按右上、左下的顺序输出。
+
+文件使用 PostgreSQL 内置几何类型的二进制格式。接收表必须使用匹配的类型和列顺序。当前 `point` 和 `point[]` 的坐标必须是有限数值，不能含 `NaN` 或无穷大。点索引只适用于单个 `point` 列。
+
+[两个数据库之间的文件互换](test-report.md#copy-geometry-20261213) · [传输量和耗时](performance-report-2026-10-30.md#copy-geometry-20261213)
+
 <a id="copy-binary-arrays"></a>
 
 #### 导入带下标的数组
@@ -5662,15 +5683,16 @@ SELECT samples[0], samples[2], labels[1], labels[2] IS NULL FROM restored;
 
 结果依次是整数 `8`、整数 `13`、文本 `NULL` 和真值。交换文件时请在接收端按原列顺序建表。
 
-二进制复制支持下列 18 种元素类型的数组，可有一至六维，也可为空数组。
+二进制复制支持下列 25 种元素类型的数组，可有一至六维，也可为空数组。
 
 | 类别 | 元素类型 |
 | --- | --- |
 | 整数和数值 | `smallint`、`integer`、`bigint`、`real`、`double precision`、`numeric` |
 | 日期和时间 | `date`、`time`、`timetz`、`timestamp`、`timestamptz`、`interval` |
+| 几何 | `point`、`lseg`、`path`、`box`、`polygon`、`line`、`circle` |
 | 其他 | `boolean`、`text`、`bytea`、`uuid`、`pg_lsn`、`jsonb` |
 
-同一行中，数组解码成文本后的长度合计也不能超过 16 MiB。数值的小数位和字节串的十六进制表示都可能让文本变长。超出限制会报 `54000` 并撤销这一批导入。普通表仍不能声明 `oid[]`。二进制复制也不接受 `char(n)[]`、`varchar(n)[]`、枚举数组或自定义域。
+同一行中，数组和几何字段解码成文本后的长度合计也不能超过 16 MiB。数值的小数位和字节串的十六进制表示都可能让文本变长。超出限制会报 `54000` 并撤销这一批导入。普通表仍不能声明 `oid[]`。二进制复制也不接受 `char(n)[]`、`varchar(n)[]`、枚举数组或自定义域。
 
 [数组往返与恢复测试](test-report.md#copy-binary-arrays-20261213) · [查询和导入耗时](performance-report-2026-10-30.md#copy-binary-array-cost-20261213)
 
