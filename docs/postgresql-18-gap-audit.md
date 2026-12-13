@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-13 · 查询多维数组
+
+普通表的整数和文本数组可以直接按元素输出二进制结果。读取时保留下标、空值和转义字符。实测 18 种内置数组的 2,304 行数据与 PostgreSQL 18.6 一致。其他类型和用户自定义类型的完整输入输出仍待核对，`PROTO-05` 维持部分完成。[测试](test-report.md#stored-array-query-20261213) · [查询耗时](performance-report-2026-10-30.md#stored-array-query-20261213)
+
 ## 2026-12-13 · 带数组的二进制复制
 
 普通表和客户端可交换 18 种内置数组，查询可以按二进制格式导出到客户端。已检查多维下标、空值、字段长度、失败回滚与重启恢复。其他元素类型、自定义域、`PROGRAM`、`FREEZE` 和完整双向复制仍有差距。`DML-06` 和 `PROTO-06` 保持部分完成。[类型与限制](MANUAL.md#copy-binary-arrays) · [测试](test-report.md#copy-binary-arrays-20261213) · [性能](performance-report-2026-10-30.md#copy-binary-array-cost-20261213)

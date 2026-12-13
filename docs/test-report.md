@@ -2,6 +2,22 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="stored-array-query-20261213"></a>
+
+## 2026-12-13 · 从表里读取多维数组
+
+**用普通 `SELECT` 读取 18 种数组共 2,304 行，逐行核对了二进制字段、类型编号和结果格式。** 测试按[数组复制用例](#copy-binary-arrays-20261213)生成数据，每类 128 行，在本库和 PostgreSQL 18.6 分别执行 `SELECT * FROM 表名 ORDER BY id`。空数组、整列为空和个别元素为空分别检查。
+
+| 检查 | 结果 |
+| --- | --- |
+| [客户端协议](../tests/array_binary_result_protocol_e2e_test.py) | 参考端通过 114 项。本库通过 115 项，多一项强制重启后读取。覆盖同一数组重复返回、文本和二进制混合列、负下标、上下界、引号、换行和 1,024 个元素的数组。重启后未提交的修改已撤销。 |
+| [直接调用编码器](../tests/array_binary_result_test.cpp) | 210 项全部通过。测试程序和协议实现另用 `-O1`、AddressSanitizer 和 UndefinedBehaviorSanitizer 编译后也通过 210 项。其他依赖沿用调试构建。 |
+| [SQL 对照](../tests/compat/cases)和相关回归 | 512 组 SQL 与 44 个 C++ 程序全部通过。79 个 Python 程序中 71 个通过。对照 `0fd04880`，排除临时对象名称中的随机后缀后，八份失败断言与[上一轮](#copy-binary-arrays-20261213)一致。 |
+
+旧版编码器直接处理 `{0x10,1_000,+2}` 时，整数只解析到第一个非十进制字符。新版按完整内容发送 16、1000 和 2，遇到 `12x` 会拒绝整行。**这个错误复现在直接调用编码器时。** 通过 SQL 显式转换时，两版本来就能正确处理这些写法，非法输入与 PostgreSQL 18.6 均返回 `22P02`。
+
+复测可运行 `python3 tests/array_binary_result_protocol_e2e_test.py`，连接同机 PostgreSQL 18.6 时加 `--reference18`。[查看性能对照](performance-report-2026-10-30.md#stored-array-query-20261213)
+
 <a id="copy-binary-arrays-20261213"></a>
 
 ## 2026-12-13 · 交换数组时能否保留下标和每个元素

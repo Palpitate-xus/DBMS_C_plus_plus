@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-12 · 导入文本和 CSV 文件时可以核对列名了
+
+用 `HEADER MATCH` 导入数据，列名或顺序不对时，数据库会报错并撤销这次导入。通过客户端传输或读取服务器文件都能使用。
+
+[文本示例](../MANUAL.md#copy-text-input) · [CSV 示例](../MANUAL.md#copy-csv-files) · [测试结果](../test-report.md#copy-text-input-20261212) · [导入耗时](../performance-report-2026-10-30.md#copy-text-cost-20261212) · [导出耗时](../performance-report-2026-10-30.md#copy-csv-files-cost-20261212)
+
 ## 2026-12-12 · 向有主键的表批量导入数据更快了
 
 用 `COPY` 导入数据时，如果最后一行的主键重复，整批记录仍会撤销。服务器文件导入遇到非法时间时也会结束自动开启的事务，下一条查询可以正常执行。
