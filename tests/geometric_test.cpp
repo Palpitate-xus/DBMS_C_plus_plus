@@ -245,6 +245,23 @@ static void test_point_still_works() {
                dbms::DBStatus::INVALID_VALUE);
     }
 
+    // Point arrays must pass through the array validator, including during
+    // updates. An empty point[] column cannot have a scalar SP-GiST index.
+    assert(!ddl.executeSql("CREATE TABLE paths (id INT PRIMARY KEY, vertices point[])", s));
+    assert(g_engine.createSPGiSTIndex(db, "paths", "vertices") ==
+           dbms::DBStatus::INVALID_VALUE);
+    assert(!fs::exists(fs::path(db) / "paths_vertices.spgist"));
+    const std::string vertices = R"array([-1:0]={"(3,4)",NULL})array";
+    assert(g_engine.insert(db, "paths", {{"id","1"},{"vertices",vertices}}) ==
+           dbms::DBStatus::OK);
+    assert(fetchOne(db, "paths", {"=id 1"}, "vertices") == vertices);
+    assert(g_engine.update(db, "paths", {{"vertices", "{}"}}, {"=id 1"}) ==
+           dbms::DBStatus::OK);
+    assert(fetchOne(db, "paths", {"=id 1"}, "vertices") == "{}");
+    assert(g_engine.update(db, "paths", {{"vertices", "{bad}"}}, {"=id 1"}) ==
+           dbms::DBStatus::INVALID_VALUE);
+    assert(fetchOne(db, "paths", {"=id 1"}, "vertices") == "{}");
+
     // This implementation's SP-GiST opclass is POINT-only.
     assert(g_engine.createSPGiSTIndex(db, "g", "id") ==
            dbms::DBStatus::INVALID_VALUE);

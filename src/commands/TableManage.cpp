@@ -1216,7 +1216,7 @@ static bool normalizePointColumns(const TableSchema& table,
                                   const std::set<std::string>* nullColumns = nullptr) {
     for (size_t i = 0; i < table.len(); ++i) {
         const Column& column = table.cols[i];
-        if (column.dataType != "point") continue;
+        if (column.isArray || column.dataType != "point") continue;
         auto value = values.find(column.dataName);
         const bool isNull = value != values.end() &&
             (nullColumns ? nullColumns->count(column.dataName) != 0
@@ -1290,6 +1290,11 @@ static size_t characterColumnByteLimit(const Column& column) {
         const auto bound = character_column::characterLimit(column);
         return bound ? std::min(*bound * size_t(4), character_column::maxVarlenaBytes)
                      : character_column::maxVarlenaBytes;
+    }
+    if (!column.isArray && (column.dataType == "path" || column.dataType == "polygon")) {
+        // Vertex counts are validated by the geometry parser. The nominal
+        // heap width cannot bound the text of an externally stored shape.
+        return character_column::maxVarlenaBytes;
     }
     if (!column.isArray && column.dataType == "text") {
         // TEXT has no declared character width. Its persisted dsize is a
@@ -20988,7 +20993,7 @@ DBStatus StorageEngine::writeSPGiSTIndex(
     for (size_t i = 0; i < tbl.len(); ++i) {
         if (tbl.cols[i].dataName == colname) { colIdx = i; break; }
     }
-    if (colIdx >= tbl.len() || tbl.cols[colIdx].dataType != "point")
+    if (colIdx >= tbl.len() || tbl.cols[colIdx].isArray || tbl.cols[colIdx].dataType != "point")
         return DBStatus::INVALID_VALUE;
 
     auto path = spGiSTIndexPath(dbname, tablename, colname);
@@ -21248,7 +21253,7 @@ std::vector<int64_t> StorageEngine::spGiSTSearch(const std::string& dbname,
             }
         }
         if (columnIndex >= table.len() ||
-            table.cols[columnIndex].dataType != "point") return result;
+            table.cols[columnIndex].isArray || table.cols[columnIndex].dataType != "point") return result;
         SPGiSTIndex heapIndex(-1e9, -1e9, 1e9, 1e9);
         bool valid = true;
         const bool scanned = forEachRow(
@@ -21800,7 +21805,7 @@ DBStatus StorageEngine::stageReindexAuxiliaryIndexes(
         else if (method == "gin") path = ginIndexPath(dbname, tablename, column);
         else if (method == "gist") path = giSTIndexPath(dbname, tablename, column);
         else if (method == "spgist") {
-            if (table.cols[ordinal].dataType != "point") return false;
+            if (table.cols[ordinal].isArray || table.cols[ordinal].dataType != "point") return false;
             path = spGiSTIndexPath(dbname, tablename, column);
         } else if (method == "brin") path = brinIndexPath(dbname, tablename, column);
         else return false;

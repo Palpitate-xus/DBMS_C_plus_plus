@@ -1,5 +1,6 @@
 #include "commands/CopyBinary.h"
 #include "catalog/systables.h"
+#include "common/GeometryValue.h"
 #include "common/PgLsnCodec.h"
 #include "common/SqlArrayText.h"
 #include "common/TemporalStorageCodec.h"
@@ -69,6 +70,8 @@ std::string decodeFloat(std::string_view data) {
 struct ArrayType { uint32_t array, element; };
 constexpr ArrayType copyArrays[] = {
     {1000, 16}, {1001, 17}, {1005, 21}, {1007, 23}, {1009, 25}, {1016, 20},
+    {1017, 600}, {1018, 601}, {1019, 602}, {1020, 603}, {1027, 604},
+    {629, 628}, {719, 718},
     {1021, 700}, {1022, 701}, {1182, 1082}, {1183, 1083},
     {1115, 1114}, {1185, 1184}, {1187, 1186}, {1270, 1266}, {1231, 1700},
     {2951, 2950}, {3221, pg_lsn::oid}, {3807, 3802}
@@ -86,7 +89,7 @@ uint32_t arrayOid(uint32_t element) {
     return 0;
 }
 
-std::string decodeField(uint32_t oid, std::string_view data);
+std::string decodeField(uint32_t oid, std::string_view data, size_t budget);
 
 std::string decodeArray(uint32_t element, std::string_view data, size_t budget) {
     const auto word = [&]() -> int32_t {
@@ -145,7 +148,7 @@ std::string decodeArray(uint32_t element, std::string_view data, size_t budget) 
             }
             if (length < 0 || static_cast<size_t>(length) > data.size())
                 throw DbError("22P03", "invalid binary data length for array element");
-            const auto scalar = decodeField(element, data.substr(0, length));
+            const auto scalar = decodeField(element, data.substr(0, length), budget - result.size());
             data.remove_prefix(length);
             if (element == 21 || element == 23 || element == 20) add(scalar);
             else add(sql_array_text::quote(scalar));
@@ -158,7 +161,7 @@ std::string decodeArray(uint32_t element, std::string_view data, size_t budget) 
     return result;
 }
 
-std::string decodeField(uint32_t oid, std::string_view data) {
+std::string decodeField(uint32_t oid, std::string_view data, size_t budget) {
     using namespace temporal_storage_detail;
     switch (oid) {
         case 16:
@@ -243,7 +246,21 @@ std::string decodeField(uint32_t oid, std::string_view data) {
         case 25: case 1042: case 1043:
             if (!validUtf8(data)) throw DbError("22021", "invalid byte sequence for encoding UTF8");
             return std::string(data);
-        default: throw DbError("0A000", "unsupported binary COPY input type");
+        default: {
+            if (!geometryTypeNameForOid(oid))
+                throw DbError("0A000", "unsupported binary COPY input type");
+            std::string text;
+            switch (decodeGeometryField(oid, data, text, budget)) {
+                case GeometryDecodeResult::Ok: return text;
+                case GeometryDecodeResult::Truncated:
+                    throw DbError("08P01", "insufficient data left in message");
+                case GeometryDecodeResult::TooLarge:
+                    throw DbError("54000", "decoded COPY geometries and arrays exceed 16 MiB per row");
+                case GeometryDecodeResult::Invalid:
+                    throw DbError("22P03", "invalid binary geometry value");
+            }
+            throw DbError("XX000", "unexpected geometry decoder result");
+        }
     }
 }
 
@@ -262,7 +279,7 @@ bool validateBinaryCopyTypes(CopyPlan& plan) {
             case pg_lsn::oid: case 3802:
                 break;
             default:
-                if (arrayElement(oid)) break;
+                if (arrayElement(oid) || geometryTypeNameForOid(oid)) break;
                 copyUnsupported(plan, "binary format for selected column type");
                 return false;
         }
@@ -337,7 +354,7 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
             if (count != static_cast<int64_t>(plan_.columnTypeOids.size()))
                 throw DbError("22P04", "wrong field count in binary COPY row");
             rowBytes_ = 2 + 4 * plan_.columnTypeOids.size();
-            arrayBytes_ = 0;
+            expandedBytes_ = 0;
             next(Stage::Length, 4);
             return;
         }
@@ -357,10 +374,14 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
         case Stage::Value: {
             const auto oid = plan_.columnTypeOids.at(fields_.size());
             if (const auto element = arrayElement(oid)) {
-                auto literal = decodeArray(element, data, kMaxCopyRecordBytes - arrayBytes_);
-                arrayBytes_ += literal.size();
+                auto literal = decodeArray(element, data, kMaxCopyRecordBytes - expandedBytes_);
+                expandedBytes_ += literal.size();
                 fields_.push_back({std::move(literal)});
-            } else fields_.push_back({decodeField(oid, data)});
+            } else {
+                auto value = decodeField(oid, data, kMaxCopyRecordBytes - expandedBytes_);
+                if (geometryTypeNameForOid(oid)) expandedBytes_ += value.size();
+                fields_.push_back({std::move(value)});
+            }
             break;
         }
         default: throw DbError("22P04", "invalid binary COPY input");

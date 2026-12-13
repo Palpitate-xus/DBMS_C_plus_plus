@@ -31,7 +31,7 @@ private:
     std::string partial_;
     CopyFields fields_;
     size_t rowBytes_ = 0;
-    size_t arrayBytes_ = 0;
+    size_t expandedBytes_ = 0;
     uint64_t rowNumber_ = 0;
 };
 

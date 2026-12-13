@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dbms {
@@ -37,6 +38,11 @@ bool normalizeGeometryText(const std::string& input,
 // corresponding *_send / *_recv functions in geo_ops.c.
 bool encodeGeometryBinary(const std::string& text, uint32_t oid,
                           std::vector<uint8_t>& output);
+// COPY fields can borrow a slice of the input buffer. Distinguish a short
+// message from a malformed value and bound text expansion before storing it.
+enum class GeometryDecodeResult { Ok, Truncated, Invalid, TooLarge };
+GeometryDecodeResult decodeGeometryField(uint32_t oid, std::string_view input,
+                                         std::string& output, std::size_t limit);
 bool decodeGeometryBinary(uint32_t oid, const std::vector<uint8_t>& input,
                           std::string& output);
 

@@ -2,6 +2,7 @@
 """Query COPY to server files. --reference18 needs a local PostgreSQL server."""
 from pathlib import Path
 import tempfile
+import struct
 import uuid
 
 from compat.numeric_type_review import Review
@@ -78,11 +79,13 @@ def main():
                 export("SELECT '2001-01-02 01:02:03.500+00'::timestamptz AS z", '',
                        b'2001-01-02 01:02:03.5+00\n', 1, extended=extended)
                 export("SELECT '(1,2)'::point AS pt", '', b'(1,2)\n', 1, extended=extended)
+                export("SELECT '(1,2)'::point AS pt", '(FORMAT binary)',
+                       HEADER + row(struct.pack('!dd', 1, 2)) + TRAILER, 1, extended=extended)
                 if review.server:
                     for query, options in [
                             (f'UPDATE {table} SET id=id+10 RETURNING id', ''),
                             (f'SELECT id FROM {table} FOR UPDATE', ''),
-                            ("SELECT '(1,2)'::point", '(FORMAT binary)')]:
+                            ("SELECT '127.0.0.1'::inet", '(FORMAT binary)')]:
                         path.write_bytes(b'keep')
                         command(f"COPY ({query}) TO '{path}' {options}", state='0A000', extended=extended)
                         assert path.read_bytes() == b'keep', query

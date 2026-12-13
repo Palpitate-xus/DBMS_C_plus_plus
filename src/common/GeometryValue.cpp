@@ -45,7 +45,15 @@ std::string lowerGeometry(std::string value) {
     return value;
 }
 
-bool parseGeometryNumber(const std::string& input, double& output) {
+bool parseGeometryNumber(std::string_view input, double& output) {
+    // Stored coordinates are normally plain decimal tokens. Parse those
+    // directly from the source and retain the general input spellings below.
+    if (!input.empty() && ((input.front() >= '0' && input.front() <= '9') ||
+                           input.front() == '-')) {
+        const auto end = input.data() + input.size();
+        const auto parsed = std::from_chars(input.data(), end, output);
+        if (parsed.ec == std::errc() && parsed.ptr == end && std::isfinite(output)) return true;
+    }
     const std::string token = trimGeometry(input);
     if (token.empty()) return false;
     const std::string lower = lowerGeometry(token);
@@ -66,7 +74,10 @@ bool parseGeometryNumber(const std::string& input, double& output) {
     char* end = nullptr;
     errno = 0;
     output = std::strtod(token.c_str(), &end);
-    return errno != ERANGE && end == token.c_str() + token.size();
+    // strtod can report ERANGE for a representable subnormal. A binary
+    // coordinate formatted with to_chars must survive parsing it back.
+    return end == token.c_str() + token.size() &&
+           (errno != ERANGE || (output != 0.0 && std::isfinite(output)));
 }
 
 std::string formatGeometryNumber(double value) {
@@ -131,7 +142,7 @@ public:
         const size_t first = position_;
         const size_t delimiter = text_.find_first_of(",()[]{}<>", first);
         position_ = delimiter == std::string::npos ? text_.size() : delimiter;
-        return parseGeometryNumber(text_.substr(first, position_ - first), value);
+        return parseGeometryNumber(std::string_view(text_).substr(first, position_ - first), value);
     }
     bool point(std::vector<double>& numbers) {
         const bool wrapped = take('(');
@@ -266,36 +277,14 @@ void appendDouble(std::vector<uint8_t>& output, double value) {
     }
 }
 
-bool readUint32(const std::vector<uint8_t>& input, size_t& offset,
-                uint32_t& output) {
-    if (input.size() - offset < 4) return false;
-    output = (static_cast<uint32_t>(input[offset]) << 24) |
-             (static_cast<uint32_t>(input[offset + 1]) << 16) |
-             (static_cast<uint32_t>(input[offset + 2]) << 8) |
-             static_cast<uint32_t>(input[offset + 3]);
-    offset += 4;
-    return true;
-}
-
-bool readDouble(const std::vector<uint8_t>& input, size_t& offset,
-                double& output) {
-    if (input.size() - offset < 8) return false;
+double readCoordinate(std::string_view& input) {
+    // The receiver checks the complete field length before reading any pair.
     uint64_t bits = 0;
-    for (size_t i = 0; i < 8; ++i) bits = (bits << 8) | input[offset + i];
-    offset += 8;
-    std::memcpy(&output, &bits, sizeof(output));
-    return true;
-}
-
-bool decodeFixedGeometry(const std::vector<uint8_t>& input, size_t count,
-                         GeometryValue& value) {
-    if (input.size() != count * sizeof(double)) return false;
-    value.coordinates.resize(count);
-    size_t offset = 0;
-    for (double& coordinate : value.coordinates) {
-        if (!readDouble(input, offset, coordinate)) return false;
-    }
-    return offset == input.size();
+    for (unsigned char byte : input.substr(0, 8)) bits = (bits << 8) | byte;
+    input.remove_prefix(8);
+    double value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
 }
 
 }  // namespace
@@ -363,15 +352,17 @@ std::string formatGeometryValue(const GeometryValue& value, bool wrapPoint) {
         return "[" + pointAt(0) + "," + pointAt(2) + "]";
     }
     if (value.type == "box" && value.coordinates.size() == 4) {
-        const double highX = std::max(value.coordinates[0], value.coordinates[2]);
-        const double highY = std::max(value.coordinates[1], value.coordinates[3]);
-        const double lowX = std::min(value.coordinates[0], value.coordinates[2]);
-        const double lowY = std::min(value.coordinates[1], value.coordinates[3]);
-        GeometryValue ordered{"box", {highX, highY, lowX, lowY}, false};
-        return "(" + formatGeometryNumber(ordered.coordinates[0]) + "," +
-               formatGeometryNumber(ordered.coordinates[1]) + "),(" +
-               formatGeometryNumber(ordered.coordinates[2]) + "," +
-               formatGeometryNumber(ordered.coordinates[3]) + ")";
+        // Swap only reversed coordinates. Equal signed zeros retain both
+        // bit patterns, and PostgreSQL orders NaN above finite values.
+        double highX = value.coordinates[0], highY = value.coordinates[1];
+        double lowX = value.coordinates[2], lowY = value.coordinates[3];
+        const auto order = [](double& high, double& low) {
+            if (high < low || (!std::isnan(high) && std::isnan(low))) std::swap(high, low);
+        };
+        order(highX, lowX);
+        order(highY, lowY);
+        return "(" + formatGeometryNumber(highX) + "," + formatGeometryNumber(highY) +
+               "),(" + formatGeometryNumber(lowX) + "," + formatGeometryNumber(lowY) + ")";
     }
     if ((value.type == "path" || value.type == "polygon") &&
         !value.coordinates.empty() && value.coordinates.size() % 2 == 0) {
@@ -407,6 +398,8 @@ bool encodeGeometryBinary(const std::string& text, uint32_t oid,
     if (!parseGeometryValue(text, type, value)) return false;
 
     output.clear();
+    const size_t header = oid == kPathOid ? 5 : oid == kPolygonOid ? 4 : 0;
+    output.reserve(header + value.coordinates.size() * sizeof(double));
     if (value.type == "path") {
         output.push_back(value.openPath ? 0 : 1);
         appendUint32(output,
@@ -419,51 +412,72 @@ bool encodeGeometryBinary(const std::string& text, uint32_t oid,
     return true;
 }
 
+GeometryDecodeResult decodeGeometryField(uint32_t oid, std::string_view input,
+                                         std::string& output, std::size_t limit) {
+    using Result = GeometryDecodeResult;
+    const char* type = geometryTypeNameForOid(oid);
+    if (!type) return Result::Invalid;
+    const auto width = geometryTypeLengthForOid(oid);
+    if (width > 0) {
+        if (input.size() < static_cast<size_t>(width)) return Result::Truncated;
+        if (input.size() > static_cast<size_t>(width)) return Result::Invalid;
+        GeometryValue value;
+        value.type = type;
+        auto& coords = value.coordinates;
+        coords.reserve(width / 8);
+        while (!input.empty()) coords.push_back(readCoordinate(input));
+        if (oid == kPointOid && (!std::isfinite(coords[0]) || !std::isfinite(coords[1])))
+            return Result::Invalid;
+        if (oid == kLineOid && std::abs(coords[0]) <= 1e-6 && std::abs(coords[1]) <= 1e-6)
+            return Result::Invalid;
+        if (oid == kCircleOid && coords[2] < 0.0) return Result::Invalid;
+        output = formatGeometryValue(value);
+        return output.size() <= limit ? Result::Ok : Result::TooLarge;
+    }
+
+    // path_recv treats any nonzero flag as closed. Polygon has no flag.
+    const bool path = oid == kPathOid;
+    if (input.size() < (path ? 5u : 4u)) return Result::Truncated;
+    const bool open = path && input.front() == 0;
+    if (path) input.remove_prefix(1);
+    uint32_t count = 0;
+    for (unsigned char byte : input.substr(0, 4)) count = (count << 8) | byte;
+    input.remove_prefix(4);
+    // PostgreSQL validates the signed point count against the size of
+    // the in-memory PATH or POLYGON header before consuming coordinates.
+    if (count == 0 || count >= (INT32_MAX - (path ? 16u : 40u)) / 16u)
+        return Result::Invalid;
+    if (input.size() < size_t(count) * 16) return Result::Truncated;
+    if (input.size() > size_t(count) * 16) return Result::Invalid;
+    if (count > kMaximumGeometryPoints || limit < 2) return Result::TooLarge;
+
+    // Build the canonical literal incrementally without a second coordinate
+    // array or an allocation based solely on an untrusted count.
+    output.clear();
+    output.reserve(std::min(limit, size_t(count) * 6 + 1));
+    output += open ? '[' : '(';
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto x = formatGeometryNumber(readCoordinate(input));
+        const auto y = formatGeometryNumber(readCoordinate(input));
+        if (limit - output.size() < x.size() + y.size() + 4 + (i != 0))
+            return Result::TooLarge;
+        if (i) output += ',';
+        output += '(';
+        output += x;
+        output += ',';
+        output += y;
+        output += ')';
+    }
+    output += open ? ']' : ')';
+    return Result::Ok;
+}
+
 bool decodeGeometryBinary(uint32_t oid, const std::vector<uint8_t>& input,
                           std::string& output) {
-    const char* type = geometryTypeNameForOid(oid);
-    if (!type) return false;
-    GeometryValue value;
-    value.type = type;
-
-    size_t fixedCount = 0;
-    if (oid == kPointOid) fixedCount = 2;
-    else if (oid == kLineOid || oid == kCircleOid) fixedCount = 3;
-    else if (oid == kLsegOid || oid == kBoxOid) fixedCount = 4;
-    if (fixedCount != 0) {
-        if (!decodeFixedGeometry(input, fixedCount, value)) return false;
-    } else {
-        size_t offset = 0;
-        if (oid == kPathOid) {
-            if (input.empty() || input[0] > 1) return false;
-            value.openPath = input[0] == 0;
-            offset = 1;
-        }
-        uint32_t count = 0;
-        if (!readUint32(input, offset, count) || count == 0 ||
-            count > kMaximumGeometryPoints ||
-            input.size() - offset != static_cast<size_t>(count) * 16) {
-            return false;
-        }
-        value.coordinates.resize(static_cast<size_t>(count) * 2);
-        for (double& coordinate : value.coordinates) {
-            if (!readDouble(input, offset, coordinate)) return false;
-        }
-        if (offset != input.size()) return false;
-    }
-
-    if (value.type == "line" && value.coordinates[0] == 0.0 &&
-        value.coordinates[1] == 0.0) {
-        return false;
-    }
-    if (value.type == "point" &&
-        (!std::isfinite(value.coordinates[0]) ||
-         !std::isfinite(value.coordinates[1]))) {
-        return false;
-    }
-    if (value.type == "circle" && value.coordinates[2] < 0.0) return false;
-    output = formatGeometryValue(value, true);
-    return !output.empty();
+    // Preserve the existing parameter decoder's strict flag validation.
+    if (input.empty() || (oid == kPathOid && input[0] > 1)) return false;
+    const std::string_view bytes(reinterpret_cast<const char*>(input.data()), input.size());
+    return decodeGeometryField(oid, bytes, output, output.max_size()) == GeometryDecodeResult::Ok;
 }
 
 }  // namespace dbms

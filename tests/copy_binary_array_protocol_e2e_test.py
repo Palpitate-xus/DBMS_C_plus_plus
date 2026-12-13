@@ -7,6 +7,7 @@ import uuid
 
 from array_binary_result_protocol_e2e_test import binary_array, examples, numeric
 from compat.numeric_type_review import Review
+from compat.binary_copy import BinaryCopy
 from copy_binary_protocol_e2e_test import HEADER, TRAILER, integer, row
 
 
@@ -14,63 +15,8 @@ def main():
     review = Review('COPY_BINARY_ARRAY')
     client = review.client
     table = 'copy_arrays_' + uuid.uuid4().hex
-    checks = 0
-
-    def command(sql, *, state=None, tag=None, rows=None, ready=b'I'):
-        nonlocal checks
-        reply = client.simple_query(review.sock, sql)
-        result = review.runner.decode_wire_result(reply)
-        assert result[1] == state and reply[-1] == (b'Z', ready), (sql, result[:3])
-        if tag is not None:
-            assert result[4] == tag, (sql, result[4])
-        if rows is not None:
-            assert result[0] == rows, (sql, result[0], rows)
-        checks += 1
-
-    def begin(sql, kind, width, extended):
-        sock = review.sock
-        if extended:
-            sock.sendall(client.typed(b'P', b'\0' + sql.encode() + bytes(3)) +
-                         client.typed(b'B', bytes(8)) + client.typed(b'E', bytes(5)) +
-                         (client.typed(b'S', b'') if kind == b'H' else b''))
-            assert client.read_message(sock) == (b'1', b'')
-            assert client.read_message(sock) == (b'2', b'')
-        else:
-            sock.sendall(client.typed(b'Q', sql.encode() + b'\0'))
-        response = client.read_message(sock)
-        assert response == (kind, b'\1' + struct.pack('!h', width) + b'\0\1' * width), (sql, response)
-
-    def load(records, *, extended=False, columns='', state=None, ready=b'I'):
-        nonlocal checks
-        sql = f'COPY {table}{columns} FROM STDIN (FORMAT binary)'
-        begin(sql, b'G', 3, extended)
-        data = HEADER + b''.join(records) + TRAILER
-        # Split array dimensions, element lengths, signed values and UTF-8.
-        messages = b''.join(client.typed(b'd', bytes([ch])) for ch in data)
-        review.sock.sendall(messages + client.typed(b'c', b'') +
-                            (client.typed(b'S', b'') if extended else b''))
-        reply = client.read_until_ready(review.sock)
-        if state:
-            assert [k for k, _ in reply] == [b'E', b'Z'], (data[-80:], reply)
-            assert review.runner.decode_wire_result(reply)[1] == state, (state, data[-80:], reply)
-            assert reply[-1] == (b'Z', ready)
-        else:
-            assert reply == [(b'C', f'COPY {len(records)}\0'.encode()), (b'Z', ready)], reply
-        checks += 1
-
-    def export(target, records, *, extended=False, width=3):
-        nonlocal checks
-        sql = f'COPY {target} TO STDOUT (FORMAT binary)'
-        begin(sql, b'H', width, extended)
-        reply = client.read_until_ready(review.sock)
-        assert [k for k, _ in reply] == [b'd'] * (len(records) + 1) + [b'c', b'C', b'Z'], sql
-        assert reply[-3:] == [(b'c', b''), (b'C', f'COPY {len(records)}\0'.encode()), (b'Z', b'I')]
-        for i, expected in enumerate([*records, TRAILER]):
-            if i == 0:
-                expected = HEADER + expected
-            actual = reply[i][1]
-            assert actual == expected, (sql, i, actual[:200], expected[:200])
-        checks += 1
+    wire = BinaryCopy(review, table)
+    command, load, export = wire.command, wire.load, wire.export
 
     empty_int = binary_array(23, [])
     empty_text = binary_array(25, [])
@@ -221,7 +167,7 @@ def main():
             export(ordered, [big_row])
             command(dst, tag='COPY 1')
             assert path.read_bytes() == HEADER + big_row + TRAILER
-        print('COPY_BINARY_ARRAY passed', checks, 'checks')
+        print('COPY_BINARY_ARRAY passed', wire.checks, 'checks')
     finally:
         if not review.server:
             client.simple_query(review.sock, 'ROLLBACK')
