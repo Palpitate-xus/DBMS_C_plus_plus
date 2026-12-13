@@ -5674,6 +5674,24 @@ SELECT samples[0], samples[2], labels[1], labels[2] IS NULL FROM restored;
 
 [数组往返与恢复测试](test-report.md#copy-binary-arrays-20261213) · [查询和导入耗时](performance-report-2026-10-30.md#copy-binary-array-cost-20261213)
 
+<a id="copy-query-file"></a>
+
+### 把查询结果保存到服务器
+
+管理员可以把查询放在括号里，用 `TO` 指定服务器上的绝对路径。下面的例子先筛选用户，再按编号排序，最后写出带列名的 CSV。目录需要事先存在，数据库进程需要有写入权限。
+
+```sql
+COPY (SELECT id, name FROM public.users WHERE id > 0 ORDER BY id)
+    TO '/tmp/users-sorted.csv' WITH (FORMAT csv, HEADER);
+```
+
+- 默认写出制表符分隔的文本，用 `\N` 表示空值，不写列名。旧式整表导出的 CSV 默认值只适用于表。也可指定 [`FORMAT binary`](#copy-binary)。
+- 可以使用查询执行器支持的只读 `SELECT` 和 `VALUES`。暂不支持修改数据或锁定结果行的查询。单行上限为 16 MiB。
+- **已有文件会被覆盖，回滚事务也不会恢复文件。** 打开文件前会检查列名和格式。写入过程中出错，文件可能变空或只写入部分结果。
+- 成功时客户端收到实际行数，例如 `COPY 20`。如需把结果保存在客户端，请使用 [`TO STDOUT`](#用客户端复制数据)。
+
+[文件内容和回滚测试](test-report.md#copy-query-file-20261213) · [导出耗时](performance-report-2026-10-30.md#copy-query-file-20261213)
+
 <a id="copy-csv-files"></a>
 
 ### 复制服务器上的 CSV 文件
