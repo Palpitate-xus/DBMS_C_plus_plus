@@ -2,6 +2,27 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-binary-arrays-20261213"></a>
+
+## 2026-12-13 · 交换数组时能否保留下标和每个元素
+
+**18 种数组各测试 128 行，共 2,304 行。按主键排序后，两库输出的二进制数据逐字节相同。** 另试了 `oid[]`，本库在建表时返回 `0A000`，未计入支持范围。
+
+| 检查 | 结果 |
+| --- | --- |
+| [文件和协议](../tests/copy_binary_array_protocol_e2e_test.py) | PostgreSQL 18.6 通过 122 项，本库通过相同的 122 项和 6 项本库特有检查。覆盖普通和扩展协议、列顺序、查询导出、逐字节传输、空数组、六维数组和负下标。 |
+| 数据保存 | 旧版 `8fa6fa3f` 拒绝导入整数数组，普通写入还会把只含一个制表符的元素变成空数组。新版保留首尾空白和换行，能更新 1,024 个整数的数组并按下标读取。时间、时间戳、时间间隔和数值的六种精度声明与参考端一致。 |
+| 失败与恢复 | 元素类型、长度、维数或编码错误会撤销本次导入。两列数值数组解码后合计超限，前一行也会撤销。超过 64 KiB 的文本元素中，一个汉字跨越文件块边界。回滚更新、强制终止服务器并重启后，已提交行的字节保持一致，未提交行消失。 |
+| [解码器](../tests/copy_binary_input_test.cpp) | GCC 13.3 下单独使用 `-O2` 和使用 `-O1` 加 AddressSanitizer、UndefinedBehaviorSanitizer 各通过 19,912 项检查。包括极端下标、虚报数组大小、分块和多列累计长度。 |
+
+复查时运行 `python3 tests/copy_binary_array_protocol_e2e_test.py`。使用同机 PostgreSQL 18.6 时加 `--reference18`，两个进程都需能访问临时文件。额外往返对照用随机种子 186，按元素类型分别建表。对每个编号生成空值、空数组或一至三维数组，每维长度为 1 到 3，下标从 −3 到 3 之间选取。先用 PostgreSQL 读取文件并按编号导出，再由本库和 PostgreSQL 依次读取前一次的输出。每一步检查行数、编号总和及全部字节。
+
+提交 `739dec9d` 通过 512 组 PostgreSQL 18.6 SQL 对照和 18 个相关 C++ 测试。79 个相关 Python 程序中 71 个通过，8 个失败。与 `8fa6fa3f` 比较，去掉临时对象名中的随机后缀后，这八份失败断言完全相同。六个来自[上次全量回归](#regression-20261212)，涉及数组拼接、数组构造、位串、枚举和 `name`。另两个是 `name_column_ddl_protocol_draft.py` 与 `planned_constant_cells_protocol_draft.py`，未计入上次全量回归。本轮没有重跑全部 2,106 个程序。
+
+实现依据 [PostgreSQL 的数组下标规则](https://www.postgresql.org/docs/18/arrays.html)、[数组接收和发送代码](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/arrayfuncs.c)和[大字段存储说明](https://www.postgresql.org/docs/18/storage-toast.html)。也参考了 [DuckDB 如何单独保存列表位置和元素](https://www.duckdb.org/docs/preview/internals/vector)以及 [SQLite 如何遍历嵌套 JSON 元素](https://www.sqlite.org/json1.html#jeach)。本库先核对各维长度，再按顺序读取元素，避免对子数组反复解析。
+
+[手册和示例](MANUAL.md#copy-binary-arrays) · [查询与导入性能](performance-report-2026-10-30.md#copy-binary-array-cost-20261213)
+
 <a id="copy-binary-20261212"></a>
 
 ## 2026-12-12 · 和 PostgreSQL 交换二进制文件

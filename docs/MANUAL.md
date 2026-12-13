@@ -5641,9 +5641,38 @@ COPY events_copy (id, payload, created_at) FROM STDIN (FORMAT binary);
 
 - 支持的标量包括 `boolean`、`smallint`、`integer`、`bigint`、`oid`、`real`、`double precision`、`numeric`、`text`、`char(n)`、`varchar(n)`、`bytea`、`uuid`、`pg_lsn`、`jsonb`、`date`、`time`、`timetz`、`timestamp`、`timestamptz` 和 `interval`。仍受本库已有的数值精度、日期范围及列定义限制。
 - 普通表可以指定部分列，省略的列按表定义取默认值。二进制字段的长度为 -1 表示 SQL 空值，长度为零可以表示空字符串或空字节串。
-- 单行数据上限为 16 MiB，含行内字段数和各字段长度。数组和自定义域列暂不支持。不能同时使用 `HEADER MATCH`、`DELIMITER`、`NULL`、`DEFAULT` 或 `ON_ERROR ignore`。文件头、字段或约束出错会撤销整批导入。
+- 单行数据上限为 16 MiB，含行内字段数和各字段长度。暂不支持自定义域列。不能同时使用 `HEADER MATCH`、`DELIMITER`、`NULL`、`DEFAULT` 或 `ON_ERROR ignore`。文件头、字段或约束出错会撤销整批导入。
 
 [两库交换文件的测试](test-report.md#copy-binary-20261212) · [文本与二进制的耗时和传输量](performance-report-2026-10-30.md#copy-binary-cost-20261212)
+
+<a id="copy-binary-arrays"></a>
+
+#### 导入带下标的数组
+
+下面的 `samples` 数组从 0 开始编号。`labels` 的第一个元素是字符串 `"NULL"`，第二个元素是 SQL 空值。
+
+```sql
+CREATE TABLE readings (samples integer[], labels text[]);
+INSERT INTO readings VALUES ('[0:2]={8,NULL,13}', '{"NULL",NULL,"a,b"}');
+COPY readings TO '/tmp/readings.bin' (FORMAT binary);
+CREATE TABLE restored (samples integer[], labels text[]);
+COPY restored FROM '/tmp/readings.bin' (FORMAT binary);
+SELECT samples[0], samples[2], labels[1], labels[2] IS NULL FROM restored;
+```
+
+结果依次是整数 `8`、整数 `13`、文本 `NULL` 和真值。交换文件时请在接收端按原列顺序建表。
+
+二进制复制支持下列 18 种元素类型的数组，可有一至六维，也可为空数组。
+
+| 类别 | 元素类型 |
+| --- | --- |
+| 整数和数值 | `smallint`、`integer`、`bigint`、`real`、`double precision`、`numeric` |
+| 日期和时间 | `date`、`time`、`timetz`、`timestamp`、`timestamptz`、`interval` |
+| 其他 | `boolean`、`text`、`bytea`、`uuid`、`pg_lsn`、`jsonb` |
+
+同一行中，数组解码成文本后的长度合计也不能超过 16 MiB。数值的小数位和字节串的十六进制表示都可能让文本变长。超出限制会报 `54000` 并撤销这一批导入。普通表仍不能声明 `oid[]`。二进制复制也不接受 `char(n)[]`、`varchar(n)[]`、枚举数组或自定义域。
+
+[数组往返与恢复测试](test-report.md#copy-binary-arrays-20261213) · [查询和导入耗时](performance-report-2026-10-30.md#copy-binary-array-cost-20261213)
 
 <a id="copy-csv-files"></a>
 

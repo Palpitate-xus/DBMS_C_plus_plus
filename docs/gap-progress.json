@@ -2,6 +2,18 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-13 Preserve multidimensional arrays in binary COPY and reduce array encoding cost",
+      "gap_ids": ["DML-06", "PROTO-06"],
+      "status": "partial",
+      "evidence": ["src/commands/CopyBinary.cpp", "src/commands/CopyBinary.h", "src/commands/TableManage.cpp", "src/network/PostgresProtocol.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/copy_binary_array_protocol_e2e_test.py", "tests/copy_binary_input_test.cpp", "tests/copy_binary_protocol_e2e_test.py", "tests/array_binary_result_protocol_e2e_test.py"],
+      "verification": [
+        "Check 18 builtin array element types, bounds, nulls, whitespace, fractional precision, malformed inputs, rollback and crash recovery.",
+        "Exchange 128 rows per supported array type with PostgreSQL 18.6 and compare ordered COPY bytes.",
+        "Compare the same text imports and binary SELECT results against 8fa6fa3f. Other array types, custom domains, PROGRAM, FREEZE and COPY BOTH remain open."
+      ]
+    },
+    {
       "issue": "2026-12-12 Exchange binary COPY data through server files and client streams",
       "gap_ids": ["DML-06", "PROTO-06"],
       "status": "partial",
@@ -10,7 +22,7 @@
       "verification": [
         "Check raw COPY response formats, typed bytes, header extensions, cancellation, invalid lengths, savepoints and crash recovery.",
         "Exchange 512 rows between PostgreSQL 18.6 and this engine. Compare sorted rows and ordered query output byte for byte.",
-        "Compare text and binary transfers for integers and bytea. Arrays, user-defined domains and full COPY BOTH remain open."
+        "Compare text and binary transfers for integers and bytea. That version did not include arrays, user-defined domains or full COPY BOTH."
       ]
     },
     {

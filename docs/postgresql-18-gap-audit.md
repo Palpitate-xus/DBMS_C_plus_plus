@@ -1,8 +1,12 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-13 · 带数组的二进制复制
+
+普通表和客户端可交换 18 种内置数组，查询可以按二进制格式导出到客户端。已检查多维下标、空值、字段长度、失败回滚与重启恢复。其他元素类型、自定义域、`PROGRAM`、`FREEZE` 和完整双向复制仍有差距。`DML-06` 和 `PROTO-06` 保持部分完成。[类型与限制](MANUAL.md#copy-binary-arrays) · [测试](test-report.md#copy-binary-arrays-20261213) · [性能](performance-report-2026-10-30.md#copy-binary-array-cost-20261213)
+
 ## 2026-12-12 · 二进制复制
 
-普通表可在服务器文件和客户端之间传输所支持的标量，查询结果可以按二进制格式导出到客户端。数组、自定义域、更多类型、`PROGRAM`、`FREEZE` 及完整双向复制仍有差距。`DML-06` 与 `PROTO-06` 保持部分完成。[类型与限制](MANUAL.md#copy-binary) · [测试](test-report.md#copy-binary-20261212) · [性能](performance-report-2026-10-30.md#copy-binary-cost-20261212)
+普通表可在服务器文件和客户端之间传输所支持的标量，查询结果可以按二进制格式导出到客户端。该版本尚未支持数组。自定义域、更多类型、`PROGRAM`、`FREEZE` 及完整双向复制仍有差距。`DML-06` 与 `PROTO-06` 保持部分完成。[类型与限制](MANUAL.md#copy-binary) · [测试](test-report.md#copy-binary-20261212) · [性能](performance-report-2026-10-30.md#copy-binary-cost-20261212)
 
 ## 2026-12-12 · 文本导入核对列名
 
