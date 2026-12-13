@@ -1,5 +1,6 @@
 #include "commands/CopyFormat.h"
 #include "commands/CopyBinary.h"
+#include "commands/CopyNetwork.h"
 #include "commands/StoredRowNull.h"
 #include "catalog/systables.h"
 #include "common/BooleanCodec.h"
@@ -663,6 +664,7 @@ bool selectCopyColumns(CopyPlan& plan, const TableSchema& table) {
             // Scalar display rules must not be applied to an entire array.
             plan.columnTypeOids.push_back(column.isArray ? 0 : mapBuiltinTypeNameToOid(column.dataType));
         }
+        bindNetworkOffsets(plan, table);
     }
     return true;
 }
@@ -1104,14 +1106,26 @@ void formatCopyTableRow(std::string& output, StorageEngine& engine, Session& ses
         StorageEngine::bindNullRow(&engine, session.currentDB, plan.physicalTable,
                                    StorageEngine::encodeRid(pageId, slotId), table.len());
     }
-    const std::string row(data, length);
+    const bool direct = bitmap && !plan.networkOffsets.empty();
+    std::optional<std::string> row;
     output.clear();
     for (size_t selected = 0;
          selected < plan.columnIndexes.size(); ++selected) {
         const size_t column = plan.columnIndexes[selected];
+        if (direct && plan.networkOffsets[selected]) {
+            const bool isNull = nulls.at(column);
+            if (plan.binary) {
+                appendStoredNetworkField(output, plan, selected, {data, length}, isNull);
+            } else {
+                const auto value = isNull ? std::string{} : storedNetworkText(plan, selected, {data, length});
+                appendCopyColumn(output, session, plan, selected, value, isNull);
+            }
+            continue;
+        }
+        if (!row) row.emplace(data, length);
         bool isNull = false;
         std::string value = engine.extractColumnValue(
-            row, table, column, session.currentDB, true, &isNull);
+            *row, table, column, session.currentDB, true, &isNull);
         if(!isNull && table.cols[column].generatedKind!='v' &&
            dbms::stored_regtype_detail::columnType(table.cols[column].dataType)) {
             const auto catalog=dbms::regtype_detail::metadata(engine,session.currentDB);

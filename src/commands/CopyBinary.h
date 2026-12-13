@@ -10,6 +10,8 @@ inline constexpr std::string_view binaryCopyTrailer("\377\377", 2);
 // Bind actual declaration types before opening the file or sending Copy*Response.
 bool bindBinaryCopyTable(CopyPlan&, const TableSchema&);
 bool validateBinaryCopyTypes(CopyPlan&);
+void appendStoredNetworkField(std::string& output, const CopyPlan& plan, size_t index,
+                              std::string_view row, bool isNull);
 void appendBinaryCopyField(std::string&, const CopyPlan&, size_t index,
                            const std::string& value, bool isNull);
 

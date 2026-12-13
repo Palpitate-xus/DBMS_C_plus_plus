@@ -1,6 +1,7 @@
 #include "commands/CopyBinary.h"
 #include "catalog/systables.h"
 #include "common/GeometryValue.h"
+#include "commands/CopyNetwork.h"
 #include "common/PgLsnCodec.h"
 #include "common/SqlArrayText.h"
 #include "common/TemporalStorageCodec.h"
@@ -65,6 +66,38 @@ std::string decodeFloat(std::string_view data) {
     return std::string(buffer, end.ptr);
 }
 
+std::string decodeIpAddress(std::string_view data, bool cidr) {
+    // Check fields as network_recv reads them. An invalid family takes
+    // precedence over a missing prefix or length later in the same value.
+    const auto byte = [&](size_t i) -> uint8_t {
+        if (i >= data.size()) throw DbError("08P01", "insufficient data left in message");
+        return static_cast<uint8_t>(data[i]);
+    };
+    NetworkAddressValue address;
+    address.family = byte(0);
+    const size_t length = address.byteLength();
+    if (!length) throw DbError("22P03", "invalid binary address family");
+    address.bits = byte(1);
+    if (address.bits > address.maxBits()) throw DbError("22P03", "invalid binary address prefix");
+    // The target column selects INET or CIDR. The sender's third byte is
+    // informational, even for an array element.
+    if (byte(3) != length) throw DbError("22P03", "invalid binary address length");
+    checkSize(data, length + 4);
+    std::memcpy(address.address.data(), data.data() + 4, length);
+    if (cidr && address.hasHostBits()) throw DbError("22P03", "binary cidr has nonzero host bits");
+    return address.toString(cidr);
+}
+
+std::string decodeMacAddress(std::string_view data, bool extended) {
+    // MACADDR8 accepts EUI-48 as well as EUI-64, inserting ff:fe in the middle.
+    const size_t length = extended && data.size() != 6 ? 8 : 6;
+    checkSize(data, length);
+    std::array<uint8_t, 8> bytes{};
+    std::memcpy(bytes.data(), data.data(), length);
+    if (extended && length == 6) bytes = expandMacAddress48(bytes);
+    return formatMacAddress(bytes.data(), extended ? 8 : 6);
+}
+
 // Only accept arrays for which both the stored scalar and binary codec are
 // supported. The column type selects the receiver, never the OID in the file.
 struct ArrayType { uint32_t array, element; };
@@ -72,6 +105,7 @@ constexpr ArrayType copyArrays[] = {
     {1000, 16}, {1001, 17}, {1005, 21}, {1007, 23}, {1009, 25}, {1016, 20},
     {1017, 600}, {1018, 601}, {1019, 602}, {1020, 603}, {1027, 604},
     {629, 628}, {719, 718},
+    {1041, 869}, {651, 650}, {1040, 829}, {775, 774},
     {1021, 700}, {1022, 701}, {1182, 1082}, {1183, 1083},
     {1115, 1114}, {1185, 1184}, {1187, 1186}, {1270, 1266}, {1231, 1700},
     {2951, 2950}, {3221, pg_lsn::oid}, {3807, 3802}
@@ -175,6 +209,8 @@ std::string decodeField(uint32_t oid, std::string_view data, size_t budget) {
         case 26:
             checkSize(data, 4);
             return std::to_string(unsignedValue(data));
+        case 650: case 869: return decodeIpAddress(data, oid == 650);
+        case 774: case 829: return decodeMacAddress(data, oid == 774);
         case 700: return decodeFloat<float, uint32_t>(data);
         case 701: return decodeFloat<double, uint64_t>(data);
         case 1082: {
@@ -279,7 +315,7 @@ bool validateBinaryCopyTypes(CopyPlan& plan) {
             case pg_lsn::oid: case 3802:
                 break;
             default:
-                if (arrayElement(oid) || geometryTypeNameForOid(oid)) break;
+                if (arrayElement(oid) || geometryTypeNameForOid(oid) || storedNetworkWidth(oid)) break;
                 copyUnsupported(plan, "binary format for selected column type");
                 return false;
         }
@@ -300,19 +336,44 @@ bool bindBinaryCopyTable(CopyPlan& plan, const TableSchema& table) {
         plan.columnTypeOids.push_back(column.isUnsigned || !column.domainName.empty() ? 0 :
                                    column.isArray ? arrayOid(oid) : oid);
     }
-    return validateBinaryCopyTypes(plan);
+    if (!validateBinaryCopyTypes(plan)) return false;
+    if (plan.direction == CopyDirection::To) bindNetworkOffsets(plan, table);
+    return true;
 }
 
-void appendBinaryCopyField(std::string& output, const CopyPlan& plan, size_t index,
-                           const std::string& value, bool isNull) {
+static bool beginField(std::string& output, const CopyPlan& plan, size_t index, bool isNull) {
     if (index == 0) {
         output.push_back(static_cast<char>(plan.columnTypeOids.size() >> 8));
         output.push_back(static_cast<char>(plan.columnTypeOids.size() & 0xff));
     }
-    if (isNull) {
-        appendWord(output, UINT32_MAX);
+    if (isNull) appendWord(output, UINT32_MAX);
+    return !isNull;
+}
+
+void appendStoredNetworkField(std::string& output, const CopyPlan& plan, size_t index,
+                              std::string_view row, bool isNull) {
+    if (!beginField(output, plan, index, isNull)) return;
+    const auto oid = plan.columnTypeOids.at(index);
+    NetworkAddressValue address;
+    const auto field = storedNetworkField(plan, index, row, address);
+    if (oid == 829 || oid == 774) {
+        appendWord(output, field.size());
+        output.append(field);
         return;
     }
+    // The heap has a reserved byte and 16 bytes of space for either family.
+    // COPY needs the actual address length in that byte and no padding.
+    const size_t length = address.byteLength();
+    appendWord(output, length + 4);
+    output.append(field.data(), 2);
+    output.push_back(oid == 650 ? 1 : 0);
+    output.push_back(static_cast<char>(length));
+    output.append(field.data() + 4, length);
+}
+
+void appendBinaryCopyField(std::string& output, const CopyPlan& plan, size_t index,
+                           const std::string& value, bool isNull) {
+    if (!beginField(output, plan, index, isNull)) return;
     const auto oid = plan.columnTypeOids.at(index);
     if (oid == 21) return appendInteger<int16_t>(output, value);
     if (oid == 23) return appendInteger<int32_t>(output, value);

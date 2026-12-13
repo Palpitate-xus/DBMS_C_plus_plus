@@ -81,11 +81,13 @@ def main():
                 export("SELECT '(1,2)'::point AS pt", '', b'(1,2)\n', 1, extended=extended)
                 export("SELECT '(1,2)'::point AS pt", '(FORMAT binary)',
                        HEADER + row(struct.pack('!dd', 1, 2)) + TRAILER, 1, extended=extended)
+                export("SELECT '127.0.0.1'::inet", '(FORMAT binary)',
+                       HEADER + row(bytes.fromhex("022000047f000001")) + TRAILER, 1, extended=extended)
                 if review.server:
                     for query, options in [
                             (f'UPDATE {table} SET id=id+10 RETURNING id', ''),
                             (f'SELECT id FROM {table} FOR UPDATE', ''),
-                            ("SELECT '127.0.0.1'::inet", '(FORMAT binary)')]:
+                            ("SELECT '<x/>'::xml", '(FORMAT binary)')]:
                         path.write_bytes(b'keep')
                         command(f"COPY ({query}) TO '{path}' {options}", state='0A000', extended=extended)
                         assert path.read_bytes() == b'keep', query

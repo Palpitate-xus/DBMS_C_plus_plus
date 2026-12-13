@@ -103,6 +103,20 @@ def main():
                 review.sock = review.server['sock']
                 command("SET TIME ZONE 'UTC'")
                 verify('2023-07-04 14:15:16.123+00', '2024-12-13 13:14:15.456789+00', False)
+            command(f'DROP TABLE {table}')
+            command(f'CREATE TABLE {table}(note text, a inet, b cidr, c macaddr, d macaddr8)')
+            command(f"""INSERT INTO {table} VALUES
+                        ('one', '2001:db8::7/64', '192.0.2.0/25', '00:11:22:33:44:55', NULL),
+                        ('two', NULL, '::/0', NULL, '00:11:22:33:44:55')""")
+            text = (b'2001:db8::7/64\t192.0.2.0/25\t00:11:22:33:44:55\t\\N\n'
+                    b'\\N\t::/0\t\\N\t00:11:22:ff:fe:33:44:55\n')
+            quoted = (b':"2001:db8::7/64":"192.0.2.0/25":"00:11:22:33:44:55"\n'
+                      b'"00:11:22:ff:fe:33:44:55"::"::/0":\n')
+            for extended in (False, True):
+                for cols, fmt, expected in [('a,b,c,d', 'FORMAT text', text),
+                                            ('d,a,b,c', "FORMAT csv, DELIMITER ':', FORCE_QUOTE(b)", quoted)]:
+                    check(f'{table} ({cols})', fmt, expected, 2, extended)
+                    check(f'(SELECT {cols} FROM {table} ORDER BY note)', fmt, expected, 2, extended)
         print('COPY_OUTPUT passed', checks, 'checks')
     finally:
         if not review.server:

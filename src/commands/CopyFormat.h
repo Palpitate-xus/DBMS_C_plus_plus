@@ -44,6 +44,9 @@ struct CopyPlan {
     bool csv = false;
     bool binary = false;
     std::vector<uint32_t> columnTypeOids;
+    // Physical offsets in COPY column order. Only ordinary stored address
+    // columns with the current fixed-width layout can use these directly.
+    std::vector<std::optional<size_t>> networkOffsets;
     bool header = false;
     bool matchHeader = false;
     CopyColumnFlags forceQuote;
