@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-13 · 表和查询导出的时间与几何数据
+
+整表导出文本和 CSV 时，时间使用会话时区，点坐标保留括号。已与 PostgreSQL 18.6 对照七种几何类型、夏令时与跨时区读回。几何类型的二进制复制和其他未覆盖的类型仍有缺口，`DML-06`、`PROTO-06` 保持部分支持。[测试](test-report.md#copy-output-20261213) · [性能](performance-report-2026-10-30.md#copy-output-20261213)
+
 ## 2026-12-13 · 查询结果写入服务器文件
 
 管理员可将只读查询以文本、CSV 或二进制格式写入绝对路径。已核对文件内容、普通和预编译请求、错误码、事务回滚和重启后的数据。修改数据并返回行的查询、锁定行的查询和更多二进制类型仍待支持。`DML-06`、`PROTO-06` 仍为部分支持。[用法](MANUAL.md#copy-query-file) · [测试](test-report.md#copy-query-file-20261213) · [耗时](performance-report-2026-10-30.md#copy-query-file-20261213)

@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-13 · 和 PostgreSQL 交换数据时可以保留数组下标了
+
+二进制 `COPY` 现在支持 18 种数组，包括整数、文本和时间。导入多维数组时会保留下标、空元素和带换行的文本。
+
+[支持的类型和示例](../MANUAL.md#copy-binary-arrays) · [互相导入测试](../test-report.md#copy-binary-arrays-20261213) · [查询和导入耗时](../performance-report-2026-10-30.md#copy-binary-array-cost-20261213)
+
 ## 2026-12-12 · 可以用二进制文件和 PostgreSQL 交换数据了
 
 `COPY` 可以直接传输整数、时间和原始字节等数据。导入前请检查两边的列类型和顺序。文件里没有列名。

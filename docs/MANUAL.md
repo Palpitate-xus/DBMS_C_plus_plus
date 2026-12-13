@@ -5674,6 +5674,28 @@ SELECT samples[0], samples[2], labels[1], labels[2] IS NULL FROM restored;
 
 [数组往返与恢复测试](test-report.md#copy-binary-arrays-20261213) · [查询和导入耗时](performance-report-2026-10-30.md#copy-binary-array-cost-20261213)
 
+<a id="copy-output"></a>
+
+### 导出时间和坐标
+
+导出文本或 CSV 时，`timestamptz` 会按当前连接的时区显示。需要统一为 UTC 时，在导出前运行 `SET TIME ZONE 'UTC'`。文件里会保留偏移量，换时区导入同类型的列后，时间点保持不变。
+
+```sql
+CREATE TABLE places (visited_at timestamptz, location point);
+INSERT INTO places VALUES ('2023-07-04 14:15:16.123+00', '(1,2)');
+SET TIME ZONE 'America/New_York';
+COPY places TO STDOUT (FORMAT csv, HEADER);
+```
+
+```csv
+visited_at,location
+2023-07-04 10:15:16.123-04,"(1,2)"
+```
+
+坐标中有逗号，CSV 会用双引号把整个坐标括起来。换成 `COPY (SELECT * FROM places) TO STDOUT (FORMAT csv, HEADER)` 会得到相同的内容。管理员也可以将 `STDOUT` 换成服务器上的绝对路径。示例改变了会话时区，执行完可用 `RESET TimeZone` 恢复默认设置。
+
+[跨时区读回与恢复测试](test-report.md#copy-output-20261213) · [长短文本导出耗时](performance-report-2026-10-30.md#copy-output-20261213)
+
 <a id="copy-query-file"></a>
 
 ### 把查询结果保存到服务器

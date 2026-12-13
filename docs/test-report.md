@@ -2,6 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-output-20261213"></a>
+
+## 2026-12-13 · 整表导出的时间、坐标和转义
+
+**旧版 `73ce9152` 在纽约时区导出整张表时写出了 UTC 时间，还把 `(1,2)` 写成 `1,2`。** 同一行通过查询导出时是正确的。修复后两种导出方式均能写出带偏移量的当地时间，并保留坐标括号。[示例](MANUAL.md#copy-output)
+
+| 检查 | 结果 |
+| --- | --- |
+| [导出和读回](../tests/copy_output_protocol_e2e_test.py) | PostgreSQL 18.6 通过 52 项，本库 `d443a831` 通过相同的 52 项和另 10 项重启检查。覆盖普通和预编译请求、服务器文件和客户端、换列顺序、表头、空值、无限时间、7 种几何类型和跨 64 KiB 边界的中文。 |
+| 时区和事务 | 核对纽约夏冬两季和加德满都的时间偏移。在纽约时区写出文本和 CSV，再以 UTC 读回。删除后导出空表，再回滚，数据恢复。未提交删除时强制重启也能读回原数据。会话时区用 `SET TIME ZONE` 设置，事务内的 `SET LOCAL TIME ZONE` 仍返回 `0A000`，沿用[原有暂缓范围](issue-review-r140-timezone-set-grammar.md)。 |
+| [字段格式](../tests/copy_output_test.cpp) | 613 项检查通过。用 GCC 13.3、`-O1`、AddressSanitizer 和 UndefinedBehaviorSanitizer 编译格式处理代码和测试程序后也全部通过。检查连续控制字符、普通文本、空字节、分隔符和自定义转义。直接调用测试中的空字节不代表 SQL 文本允许空字节。 |
+| 相关回归 | 512 组 PostgreSQL SQL 对照、43 个 Python 程序、8 个 C++ 程序均通过。另行复查的 6 个既有失败程序仍失败，见下文。 |
+
+本轮再次运行 [全量回归](#regression-20261212) 中的 `interval_division`、`array_constructor_typmod`、`derived_with_dispatch`、`cte_window_owner`、`nested_window_projection` 和 `quantified_query_demand` 协议测试。前一个程序的 10 个差异都在扩展协议的绑定阶段。最后一个程序的前 84 项通过，随后 890 项中有 1 项失败，除零错误前多收到布尔列描述。用旧版和新版各运行一次。除时间间隔测试的报告保存路径外，6 份程序输出逐字节相同，时间间隔的 106 项原始记录也完全相同。这 6 个程序均未计入上述通过数。
+
+运行 `python3 tests/copy_output_protocol_e2e_test.py` 可复测。连接本机参考库时加 `--reference18`，数据库进程须能访问临时目录。参考了 PostgreSQL 对[时间显示](https://www.postgresql.org/docs/18/datatype-datetime.html)和[几何类型](https://www.postgresql.org/docs/18/datatype-geometric.html)的说明。[导出性能](performance-report-2026-10-30.md#copy-output-20261213)
+
 <a id="copy-query-file-20261213"></a>
 
 ## 2026-12-13 · 服务器文件中的查询结果
