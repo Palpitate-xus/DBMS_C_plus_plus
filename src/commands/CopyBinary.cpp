@@ -1,6 +1,7 @@
 #include "commands/CopyBinary.h"
 #include "catalog/systables.h"
 #include "common/PgLsnCodec.h"
+#include "common/SqlArrayText.h"
 #include "common/TemporalStorageCodec.h"
 #include "network/PostgresBinary.h"
 #include "network/PostgresNumeric.h"
@@ -63,6 +64,100 @@ std::string decodeFloat(std::string_view data) {
     return std::string(buffer, end.ptr);
 }
 
+// Only accept arrays for which both the stored scalar and binary codec are
+// supported. The column type selects the receiver, never the OID in the file.
+struct ArrayType { uint32_t array, element; };
+constexpr ArrayType copyArrays[] = {
+    {1000, 16}, {1001, 17}, {1005, 21}, {1007, 23}, {1009, 25}, {1016, 20},
+    {1021, 700}, {1022, 701}, {1182, 1082}, {1183, 1083},
+    {1115, 1114}, {1185, 1184}, {1187, 1186}, {1270, 1266}, {1231, 1700},
+    {2951, 2950}, {3221, pg_lsn::oid}, {3807, 3802}
+};
+
+uint32_t arrayElement(uint32_t oid) {
+    for (const auto& type : copyArrays)
+        if (type.array == oid) return type.element;
+    return 0;
+}
+
+uint32_t arrayOid(uint32_t element) {
+    for (const auto& type : copyArrays)
+        if (type.element == element) return type.array;
+    return 0;
+}
+
+std::string decodeField(uint32_t oid, std::string_view data);
+
+std::string decodeArray(uint32_t element, std::string_view data, size_t budget) {
+    const auto word = [&]() -> int32_t {
+        if (data.size() < 4) throw DbError("08P01", "insufficient data left in message");
+        const auto value = signedValue(data.substr(0, 4));
+        data.remove_prefix(4);
+        return static_cast<int32_t>(value);
+    };
+    const auto rank = word();
+    if (rank < 0) throw DbError("22P03", "invalid number of array dimensions");
+    if (rank > 6) throw DbError("54000", "number of array dimensions exceeds 6");
+    const auto flags = word();
+    if (flags < 0 || flags > 1) throw DbError("22P03", "invalid array flags");
+    const auto wireOid = static_cast<uint32_t>(word());
+    // Only built-in identifiers are portable between PostgreSQL installations.
+    if (wireOid < 10000 && wireOid != element)
+        throw DbError("42804", "binary data has an unexpected array element type");
+
+    std::vector<sql_array_text::Dimension> dimensions(rank);
+    for (auto& dimension : dimensions) {
+        dimension.length = word();
+        dimension.lower = word();
+    }
+    int64_t count = rank ? 1 : 0;
+    for (const auto& dimension : dimensions) {
+        if (dimension.length < 0 || count * dimension.length > INT32_MAX)
+            throw DbError("54000", "array size exceeds the maximum allowed");
+        count *= dimension.length;
+    }
+    // Match PostgreSQL's 64-bit MaxArraySize without allocating from the count.
+    if (count > 134217727) throw DbError("54000", "array size exceeds the maximum allowed");
+    for (const auto& dimension : dimensions)
+        if (int64_t(dimension.lower) + dimension.length > INT32_MAX)
+            throw DbError("54000", "array lower bound is too large");
+
+    std::string result = count ? sql_array_text::prefix(dimensions) : "{}";
+    // A small numeric datum can expand into thousands of decimal digits.
+    // Limit the combined array literals in one row, including punctuation.
+    const auto add = [&](std::string_view text) {
+        if (result.size() > budget || text.size() > budget - result.size())
+            throw DbError("54000", "decoded COPY arrays exceed 16 MiB per row");
+        result.append(text);
+    };
+    const auto append = [&](const auto& self, size_t depth) -> void {
+        add("{");
+        for (int32_t i = 0; i < dimensions[depth].length; ++i) {
+            if (i) add(",");
+            if (depth + 1 < dimensions.size()) {
+                self(self, depth + 1);
+                continue;
+            }
+            const auto length = word();
+            if (length == -1) {
+                add("NULL");
+                continue;
+            }
+            if (length < 0 || static_cast<size_t>(length) > data.size())
+                throw DbError("22P03", "invalid binary data length for array element");
+            const auto scalar = decodeField(element, data.substr(0, length));
+            data.remove_prefix(length);
+            if (element == 21 || element == 23 || element == 20) add(scalar);
+            else add(sql_array_text::quote(scalar));
+        }
+        add("}");
+    };
+    if (count) append(append, 0);
+    if (result.size() > budget) throw DbError("54000", "decoded COPY arrays exceed 16 MiB per row");
+    if (!data.empty()) throw DbError("22P03", "incorrect binary data format for array");
+    return result;
+}
+
 std::string decodeField(uint32_t oid, std::string_view data) {
     using namespace temporal_storage_detail;
     switch (oid) {
@@ -97,7 +192,13 @@ std::string decodeField(uint32_t oid, std::string_view data) {
         }
         case 1114: case 1184: {
             checkSize(data, 8);
-            const auto timestamp = formatTimestampMicros(signedValue(data), oid == 1184);
+            const auto micros = signedValue(data);
+            // PostgreSQL uses INT64_MIN on the wire. Our storage reserves it
+            // for SQL NULL and stores negative infinity one value higher.
+            if (micros == INT64_MIN) return "-infinity";
+            if (micros == TIMESTAMP_NEGATIVE_INFINITY)
+                throw DbError("22008", "timestamp out of range");
+            const auto timestamp = formatTimestampMicros(micros, oid == 1184);
             if (timestamp.empty()) throw DbError("22008", "timestamp out of range");
             return timestamp;
         }
@@ -161,6 +262,7 @@ bool validateBinaryCopyTypes(CopyPlan& plan) {
             case pg_lsn::oid: case 3802:
                 break;
             default:
+                if (arrayElement(oid)) break;
                 copyUnsupported(plan, "binary format for selected column type");
                 return false;
         }
@@ -172,12 +274,14 @@ bool bindBinaryCopyTable(CopyPlan& plan, const TableSchema& table) {
     for (const size_t index : plan.columnIndexes) {
         const auto& column = table.cols[index];
         // Storage uses float and double for SQL real and double precision.
-        const auto& name = column.dataType;
+        auto name = column.dataType;
+        if (column.isArray && name.size() >= 2 && name.compare(name.size() - 2, 2, "[]") == 0)
+            name.resize(name.size() - 2);
         const uint32_t oid = name == "float" ? 700 : name == "double" ? 701 :
             name == "blob" ? 17 :
             mapBuiltinTypeNameToOid(name);
-        plan.binaryTypes.push_back(column.isArray || column.isUnsigned ||
-                                   !column.domainName.empty() ? 0 : oid);
+        plan.binaryTypes.push_back(column.isUnsigned || !column.domainName.empty() ? 0 :
+                                   column.isArray ? arrayOid(oid) : oid);
     }
     return validateBinaryCopyTypes(plan);
 }
@@ -233,6 +337,7 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
             if (count != static_cast<int64_t>(plan_.binaryTypes.size()))
                 throw DbError("22P04", "wrong field count in binary COPY row");
             rowBytes_ = 2 + 4 * plan_.binaryTypes.size();
+            arrayBytes_ = 0;
             next(Stage::Length, 4);
             return;
         }
@@ -249,9 +354,15 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
             fields_.push_back({std::nullopt});
             break;
         }
-        case Stage::Value:
-            fields_.push_back({decodeField(plan_.binaryTypes.at(fields_.size()), data)});
+        case Stage::Value: {
+            const auto oid = plan_.binaryTypes.at(fields_.size());
+            if (const auto element = arrayElement(oid)) {
+                auto literal = decodeArray(element, data, kMaxCopyRecordBytes - arrayBytes_);
+                arrayBytes_ += literal.size();
+                fields_.push_back({std::move(literal)});
+            } else fields_.push_back({decodeField(oid, data)});
             break;
+        }
         default: throw DbError("22P04", "invalid binary COPY input");
     }
     if (fields_.size() == plan_.binaryTypes.size()) {

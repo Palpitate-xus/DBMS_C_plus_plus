@@ -1233,19 +1233,14 @@ static bool normalizePointColumns(const TableSchema& table,
 static size_t characterColumnByteLimit(const Column& column);
 static bool isRangeType(const std::string& type);
 
-static size_t toastColumnByteLimit(const Column& column) {
-    if (column.isArray && isRangeType(column.dataType)) return character_column::maxVarlenaBytes;
+// An array's element width does not bound the entire array. Use the same
+// logical limit before and after external storage, including during updates.
+static size_t variableColumnByteLimit(const Column& column) {
+    if (column.isArray && !stored_regtype_detail::scalarType(column.dataType))
+        return character_column::maxVarlenaBytes;
     return characterColumnByteLimit(column);
 }
 
-static size_t variableColumnByteLimit(const Column& column) {
-    if (!column.isArray) return characterColumnByteLimit(column);
-    if (column.dataType == "pg_lsn" || isRangeType(column.dataType))
-        return character_column::maxVarlenaBytes;
-    if (stored_regtype_detail::scalarType(column.dataType) ||
-        character_column::varying(column)) return characterColumnByteLimit(column);
-    return 1024;
-}
 static DBStatus normalizeVarcharArrayWidth(const Column& column,
                                           std::string& value);
 
@@ -14399,7 +14394,7 @@ struct ArrayParser {
             quoted = false;
         } else if (!validateArrayScalar(tok, elemType)) { ok = false; return -1; }
         bool needQuote = quoted || tok.empty() ||
-                         tok.find_first_of(" ,{}\"\\") != std::string::npos;
+                         tok.find_first_of(" \t\r\n\f\v,{}\"\\") != std::string::npos;
         std::string lower;
         for (unsigned char ch : tok) lower += static_cast<char>(std::tolower(ch));
         needQuote = needQuote || lower == "null";
@@ -14476,13 +14471,33 @@ static DBStatus normalizeVarcharArrayWidth(const Column& column,
 }
 
 static std::string canonicalArrayInput(const std::string& input, const std::string& elemType) {
-    auto literal = sql_array_text::parse(input);
     CastExpr cast;
     cast.typeName = ExprHelper::canonicalResultTypeName(elemType);
     // Older embedded schemas persisted the public full array spelling.
     // Their scalar elements still cast to the element, never to an array.
     if (cast.typeName.size() >= 2 && cast.typeName.compare(cast.typeName.size()-2,2,"[]") == 0)
         cast.typeName.resize(cast.typeName.size()-2);
+
+    // The array parser already quotes all significant whitespace in text.
+    // Rewriting those elements through the scalar formatter loses tabs and LF.
+    if (cast.typeName == "text")
+        return sql_array_text::render(sql_array_text::parse(input));
+
+    // Binary COPY and stored integer arrays normally contain canonical decimal
+    // values. Keep the ordinary cast path for other spellings and errors.
+    const unsigned bits = cast.typeName == "smallint" ? 16 :
+        cast.typeName == "integer" ? 32 : cast.typeName == "bigint" ? 64 : 0;
+    bool canonical = bits != 0;
+    const auto checkInteger = [&](const std::string& value) {
+        if (!canonical) return;
+        const auto parsed = parsePostgresIntegerText(value, bits);
+        canonical = parsed.error == IntegerTextError::None &&
+                    std::to_string(parsed.value) == value;
+    };
+    auto literal = bits ? sql_array_text::Parser(input).parse(&checkInteger)
+                        : sql_array_text::parse(input);
+    if (canonical) return sql_array_text::render(literal);
+
     std::optional<ExprEvaluator> evaluator;
     if (cast.typeName != "pg_lsn") {
         evaluator.emplace();
@@ -14512,6 +14527,21 @@ static std::string canonicalArrayInput(const std::string& input, const std::stri
 // declaration and assignment rules, including rejection of lossy input.
 static std::optional<std::string> declaredArrayInput(const Column& col, const std::string& input) {
     if (col.dataType == "pg_lsn") return canonicalArrayInput(input, col.dataType);
+    // Each temporal array element inherits the declared fractional precision.
+    // Apply the same rounding and day rollover as for a scalar column.
+    if (col.typeMod >= 0 && (col.dataType == "time" || col.dataType == "timetz" ||
+            col.dataType == "timestamp" || col.dataType == "timestamptz")) {
+        return sql_array_text::mapElements(input, [&](std::string& element) {
+            if (col.dataType == "timetz") {
+                element = normalizeZonedColumn(col, element);
+            } else {
+                std::string canonical;
+                if (!normalizeTemporalColumn(col, element, canonical))
+                    throw DbError("22007", "invalid temporal array element");
+                element = std::move(canonical);
+            }
+        });
+    }
     std::string_view type = col.dataType;
     if (type.size() >= 2 && type.substr(type.size() - 2) == "[]") type.remove_suffix(2);
     if (type == "char" || type == "bpchar") type = "character";
@@ -15463,7 +15493,7 @@ std::string StorageEngine::extractColumnValue(const std::string& rowBuffer,
             std::string resolved;
             if (!valueEngine->readToast(
                     valueDb, tbl.tablename, toastId,
-                    toastColumnByteLimit(col) + compositePhysicalExtra(tbl, colIdx), resolved))
+                    variableColumnByteLimit(col) + compositePhysicalExtra(tbl, colIdx), resolved))
                 return "";
             return displayStoredComposite(*valueEngine, valueDb, col, std::move(resolved), compositeWidths);
         }
@@ -20019,7 +20049,7 @@ static bool gistBuildKey(StorageEngine& engine, const std::string& database,
         StorageEngine::parseToastMarker(value, toast)) {
         std::string resolved;
         if (!engine.readToast(database, table.tablename, toast,
-                              toastColumnByteLimit(key), resolved)) return false;
+                              variableColumnByteLimit(key), resolved)) return false;
         value = std::move(resolved);
     }
     return true;
@@ -24395,7 +24425,7 @@ static std::optional<std::string> expandStoredToastRow(StorageEngine& engine,
         if (StorageEngine::parseToastMarker(val, toastId)) {
             std::string resolved;
             if (!engine.readToast(dbname, tablename, toastId,
-                                  toastColumnByteLimit(tbl.cols[i]) + compositePhysicalExtra(tbl, i),
+                                  variableColumnByteLimit(tbl.cols[i]) + compositePhysicalExtra(tbl, i),
                                   resolved)) {
                 if (ok) *ok = false;
                 return std::nullopt;
@@ -24474,7 +24504,7 @@ bool detail::StoredRowProjection::decode(StorageEngine& engine, const std::strin
         if (!span.resolved && StorageEngine::parseToastMarker(value, toastId)) {
             std::string resolved;
             if (!engine.readToast(database, schema.tablename, toastId,
-                                  toastColumnByteLimit(column) + compositePhysicalExtra(schema, i), resolved))
+                                  variableColumnByteLimit(column) + compositePhysicalExtra(schema, i), resolved))
                 return false;
             value = std::move(resolved);
         }
@@ -27717,9 +27747,7 @@ DBStatus StorageEngine::alterTableAlterColumnType(const std::string& dbname,
                     throw DbError("22P02", "malformed array literal: " + *it->second);
                 literal.body = std::move(converted);
                 converted = sql_array_text::render(literal);
-                const size_t arrayLimit = character_column::varying(target)
-                    ? character_column::maxVarlenaBytes
-                    : targetReference ? size_t(65535) : size_t(1024);
+                const size_t arrayLimit = variableColumnByteLimit(target);
                 if (converted.size() > arrayLimit)
                     throw DbError("22001", "array value exceeds supported storage length");
                 it->second = std::move(converted);
@@ -34566,9 +34594,7 @@ static std::string buildRowBuffer(const TableSchema& tbl,
                 const auto* layout = compositeReadLayout(tbl, i);
                 if (logicalValues && !tagCompositeStorageValue(val, layout))
                     throw DbError("XX001", "logical row does not match the current composite layout");
-                size_t maxLen = col.isArray && col.dataType != "pg_lsn" &&
-                    !isRangeType(col.dataType) && !stored_regtype_detail::scalarType(col.dataType) ? 1024 :
-                    variableColumnByteLimit(col);
+                size_t maxLen = variableColumnByteLimit(col);
                 if (layout) maxLen += layout->physicalOverhead;
                 if (val.size() > maxLen) val.resize(maxLen);
                 varDataList.push_back(std::move(val));
@@ -50321,7 +50347,7 @@ static std::string readProjectionBytes(
         !detail::hasResolvedVariableMarker(row, table.fixedDataSize(), table.varColCount())) {
         std::string resolved;
         if (!engine.readToast(database, table.tablename, toastId,
-                toastColumnByteLimit(table.cols[ordinal]) + compositePhysicalExtra(table, ordinal), resolved))
+                variableColumnByteLimit(table.cols[ordinal]) + compositePhysicalExtra(table, ordinal), resolved))
             throw DbError("58030", "TOAST value read failed");
         text = std::move(resolved);
     }

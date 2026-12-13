@@ -180,7 +180,7 @@ def main():
                 review.sock = review.server['sock']
                 export(name, 3, [r1, long_row])
                 command(f'SELECT id FROM {name} WHERE id=5', rows=[['5']])
-                command(f'CREATE TABLE {name}_unsupported (items integer[])')
+                command(f'CREATE TABLE {name}_unsupported (items point[])')
                 before = path.read_bytes()
                 command(f"COPY {name}_unsupported TO '{path}' (FORMAT binary)", state='0A000')
                 assert path.read_bytes() == before

@@ -80,5 +80,56 @@ int main() {
     word(0);
     word(kMaxCopyRecordBytes - 8);
     reject(bytes, "54000");
+    plan.binaryTypes = {1007};
+    const auto array = [&](std::initializer_list<uint32_t> words) {
+        bytes = binaryCopyHeader;
+        bytes.append("\0\1", 2);
+        word(4 * words.size());
+        for (const auto value : words) word(value);
+        bytes += binaryCopyTrailer;
+    };
+    // Never reserve space based on a claimed element count or byte length.
+    array({1, 0, 23, 134217727, 1});
+    reject(bytes, "08P01");
+    array({1, 0, 23, 134217728, 1});
+    reject(bytes, "54000");
+    array({1, 0, 23, 1, INT32_MAX, 4, 0});
+    reject(bytes, "54000");
+    array({1, 0, 23, 1, 1, INT32_MAX});
+    reject(bytes, "22P03");
+    array({1, 0, 23, 1, 1, 0});
+    reject(bytes, "08P01");
+    array({0, 0, 9999});
+    reject(bytes, "42804");
+    array({2, 1, 10000, 1, 0x80000000, 2, 0, 4, 0x80000000, UINT32_MAX});
+    CopyBinaryInput input(plan);
+    size_t rows = 0;
+    for (const unsigned char byte : bytes)
+        input.consume({byte}, [&](CopyFields& fields, uint64_t line) {
+            check(fields.size() == 1 && ++rows == line);
+            check(fields[0].value == "[-2147483648:-2147483648][0:1]={{-2147483648,NULL}}");
+        });
+    input.finish();
+    check(rows == 1);
+    // Each of these two numeric arrays would fit separately. Combined they
+    // exceed the decoded budget even though their wire data is only 204 KiB.
+    plan.binaryTypes = {1231, 1231};
+    bytes = binaryCopyHeader;
+    bytes.append("\0\2", 2);
+    for (int col = 0; col < 2; ++col) {
+        word(20 + 8500 * 12);
+        word(1);
+        word(0);
+        word(1700);
+        word(8500);
+        word(1);
+        for (int i = 0; i < 8500; ++i) {
+            word(8);
+            word(0);
+            word(1000);
+        }
+    }
+    bytes += binaryCopyTrailer;
+    reject(bytes, "54000");
     std::cout << "Binary COPY passed " << checks << " checks\n";
 }

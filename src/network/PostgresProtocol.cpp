@@ -194,72 +194,60 @@ bool renderBoxArray(const std::string& value, std::string& output) {
     }
 }
 
+template<class Integer>
+bool appendArrayInteger(std::string_view text, std::vector<uint8_t>& encoded) {
+    Integer value;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return false;
+    appendRawUInt32(encoded, sizeof(value));
+    if constexpr (sizeof(value) == 2) appendRawUInt16(encoded, static_cast<uint16_t>(value));
+    if constexpr (sizeof(value) == 4) appendRawUInt32(encoded, static_cast<uint32_t>(value));
+    if constexpr (sizeof(value) == 8) appendRawUInt64(encoded, static_cast<uint64_t>(value));
+    return true;
+}
+
 bool encodeBinaryArray(const std::string& value, const PgColumnDescription& column,
                        uint32_t elementOid, std::vector<uint8_t>& encoded) {
-    const auto array = sql_array_text::parse(value);
-    size_t count = array.dimensions.empty() ? 0 : 1;
-    for (const auto& dimension : array.dimensions) {
-        if (dimension.length <= 0 || count >
-                static_cast<size_t>(std::numeric_limits<int32_t>::max()) /
-                    static_cast<size_t>(dimension.length)) return false;
-        count *= static_cast<size_t>(dimension.length);
-    }
-    PgColumnDescription element = column;
-    element.typeOid = elementOid;
-    std::vector<uint8_t> data;
-    bool hasNull = false;
-    size_t seen = 0;
-    const auto appendElements = [&](const auto& self,
-                                    const sql_array_text::Literal& part,
-                                    size_t depth) -> bool {
-        for (const auto& token : part.elements) {
-            if (depth + 1 < array.dimensions.size()) {
-                if (!self(self, sql_array_text::parse(token), depth + 1)) return false;
-                continue;
-            }
-            if (seen++ >= count) return false;
-            if (token == "NULL") {
-                hasNull = true;
-                appendRawUInt32(data, UINT32_MAX);
-            } else {
-                // The structural parser has already distinguished unquoted
-                // SQL NULL from quoted/escaped text, including literal NULL.
-                std::string scalar;
-                if (token.size() >= 2 && token.front() == '"') {
-                    for (size_t i = 1; i + 1 < token.size(); ++i) {
-                        if (token[i] == '\\') ++i;
-                        scalar.push_back(token[i]);
-                    }
-                } else {
-                    scalar = token;
-                }
-                if (elementOid == pg_lsn::oid) {
-                    const auto position = pg_lsn::parse(scalar);
-                    if (!position) return false;
-                    appendRawUInt32(data, 8);
-                    appendRawUInt64(data, *position);
-                } else {
-                    std::vector<uint8_t> bytes;
-                    if (!encodeBinaryValue(scalar, element, bytes) || bytes.size() >
-                            static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;
-                    appendRawUInt32(data, static_cast<uint32_t>(bytes.size()));
-                    data.insert(data.end(), bytes.begin(), bytes.end());
-                }
-            }
-            if (data.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;
-        }
-        return true;
-    };
-    if (!appendElements(appendElements, array, 0) || seen != count) return false;
+    // parseFlat validates the complete shape once. The spans borrow from
+    // value, including for multidimensional arrays and quoted text.
+    const auto array = sql_array_text::parseFlat(value);
+    constexpr size_t limit = INT32_MAX;
+    if (array.elements.size() > limit / 4) return false;
     appendRawUInt32(encoded, static_cast<uint32_t>(array.dimensions.size()));
-    appendRawUInt32(encoded, hasNull ? 1 : 0);
+    appendRawUInt32(encoded, array.hasNull ? 1 : 0);
     appendRawUInt32(encoded, elementOid);
     for (const auto& dimension : array.dimensions) {
         appendRawUInt32(encoded, static_cast<uint32_t>(dimension.length));
         appendRawUInt32(encoded, static_cast<uint32_t>(dimension.lower));
     }
-    encoded.insert(encoded.end(), data.begin(), data.end());
-    return encoded.size() <= static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    PgColumnDescription element = column;
+    element.typeOid = elementOid;
+    std::vector<uint8_t> bytes;
+    for (const auto& field : array.elements) {
+        if (encoded.size() > limit - 4) return false;
+        if (field.isNull()) {
+            appendRawUInt32(encoded, UINT32_MAX);
+            continue;
+        }
+        if (!field.escaped) {
+            if (elementOid == 25) {
+                if (field.bytes.size() > limit - encoded.size() - 4) return false;
+                appendRawUInt32(encoded, static_cast<uint32_t>(field.bytes.size()));
+                encoded.insert(encoded.end(), field.bytes.begin(), field.bytes.end());
+                continue;
+            }
+            if ((elementOid == 21 && appendArrayInteger<int16_t>(field.bytes, encoded)) ||
+                (elementOid == 23 && appendArrayInteger<int32_t>(field.bytes, encoded)) ||
+                (elementOid == 20 && appendArrayInteger<int64_t>(field.bytes, encoded)))
+                continue;
+        }
+        bytes.clear();
+        if (!encodeBinaryValue(*field.decode(), element, bytes) ||
+            bytes.size() > limit - encoded.size() - 4) return false;
+        appendRawUInt32(encoded, static_cast<uint32_t>(bytes.size()));
+        encoded.insert(encoded.end(), bytes.begin(), bytes.end());
+    }
+    return encoded.size() <= limit;
 }
 
 bool encodeBinaryValue(const std::string& value, const PgColumnDescription& column,
