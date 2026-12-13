@@ -3,6 +3,9 @@
 #include "commands/StoredRowNull.h"
 #include "catalog/systables.h"
 #include "common/BooleanCodec.h"
+#include "common/GeometryValue.h"
+#include "common/SessionTimestamp.h"
+#include "expression/prepared_query_execution.h"
 #include "common/IntegerTextCodec.h"
 #include "common/SqlSyntax.h"
 #include "common/SqlTrivia.h"
@@ -329,10 +332,6 @@ CopyPlan parseCopyPlan(const std::string& sql) {
         return plan;
     }
     if (token.kind == CopyToken::Kind::String) {
-        if (plan.querySql) {
-            copyUnsupported(plan, "query export to server files");
-            return plan;
-        }
         plan.filename = std::move(token.text);
         plan.direction = from ? CopyDirection::From : CopyDirection::To;
     } else if (from && copyKeyword(token, "stdin")) {
@@ -356,7 +355,7 @@ CopyPlan parseCopyPlan(const std::string& sql) {
             copyError(plan, "42601", "trailing input after COPY statement");
         }
         // Bare file COPY predates PostgreSQL-style format options.
-        if (plan.filename && !plan.binary && plan.requestedColumns.empty()) {
+        if (plan.filename && !plan.querySql && !plan.binary && plan.requestedColumns.empty()) {
             plan.legacyFile = true;
             plan.csv = true;
             plan.header = to;
@@ -680,6 +679,47 @@ bool bindCopyFlags(CopyPlan& plan, const std::function<bool(const std::string&)>
     };
     return bindFlags(plan.forceQuote, "FORCE_QUOTE") &&
            bindFlags(plan.forceNotNull, "FORCE_NOT_NULL") && bindFlags(plan.forceNull, "FORCE_NULL");
+}
+
+bool bindCopyQueryColumns(CopyPlan& plan, const PreparedQueryCursor& cursor) {
+    if (plan.binary) {
+        for (const auto& column : cursor.descriptor()) plan.binaryTypes.push_back(column.typeOid);
+        return validateBinaryCopyTypes(plan);
+    }
+    if (!plan.header && plan.forceQuote.names.empty()) return true;
+    for (const auto& column : cursor.descriptor()) plan.columnNames.push_back(column.name);
+    // A query has only its output columns. There are no unselected table
+    // columns against which to resolve a FORCE_QUOTE name.
+    return bindCopyFlags(plan, [](const std::string&) { return false; });
+}
+
+void formatCopyQueryRow(std::string& output, const Session& session, const CopyPlan& plan,
+                        const PreparedQueryCursor& cursor, const std::vector<ExprValue>& row) {
+    const auto& columns = cursor.descriptor();
+    if (row.size() != columns.size()) throw DbError("XX000", "COPY query row width mismatch");
+    output.clear();
+    for (size_t i = 0; i < columns.size(); ++i) {
+        const auto& cell = row[i];
+        if (plan.binary) {
+            appendBinaryCopyField(output, plan, i, cell.value, cell.isNull);
+            continue;
+        }
+        if (i) output.push_back(plan.delimiter);
+        std::string rendered;
+        const std::string* value = &cell.value;
+        if (!cell.isNull) {
+            if (columns[i].typeOid == 1184) {
+                rendered = renderSessionTimestamptzText(cell.value, session);
+                value = &rendered;
+            } else if (const char* geometry = geometryTypeNameForOid(columns[i].typeOid)) {
+                if (!normalizeGeometryText(cell.value, geometry, rendered, true))
+                    throw DbError("XX000", "COPY query produced an invalid geometry value");
+                value = &rendered;
+            }
+        }
+        appendCopyOutputField(output, *value, cell.isNull, plan, columns.size() == 1,
+                              plan.forceQuote.contains(i));
+    }
 }
 
 static std::string decodeCopyTextField(std::string_view raw) {

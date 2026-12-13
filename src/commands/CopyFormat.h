@@ -68,7 +68,13 @@ struct CopyInputField {
 };
 using CopyFields = std::vector<CopyInputField>;
 
+class PreparedQueryCursor;
+struct ExprValue;
+
 CopyPlan parseCopyPlan(const std::string& sql);
+bool bindCopyQueryColumns(CopyPlan&, const PreparedQueryCursor&);
+void formatCopyQueryRow(std::string&, const Session&, const CopyPlan&,
+                        const PreparedQueryCursor&, const std::vector<ExprValue>&);
 void copyError(CopyPlan&, std::string sqlState, std::string message);
 void copyUnsupported(CopyPlan&, const std::string& feature);
 bool selectCopyColumns(CopyPlan&, const TableSchema&);

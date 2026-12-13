@@ -54,7 +54,7 @@
 #include "common/DateType.h"
 #include "common/TemporalStorageCodec.h"
 #include "common/ZonedClockInput.h"
-#include "common/TimeZoneRules.h"
+#include "common/SessionTimestamp.h"
 #include "common/BooleanCodec.h"
 #include "common/WorkMemUtilityContext.h"
 #include "common/TrackedSessionSettings.h"
@@ -396,8 +396,6 @@ std::vector<ProcessInfo> getProcessList() {
 }
 
 namespace {
-
-std::string renderProtocolTimestamptzText(const std::string&, const Session&);
 
 // Protocol analysis also resolves relations, routines and types through the
 // current session. It runs outside Main's execution scope, and must not rely
@@ -6410,12 +6408,8 @@ bool validateCopyPlan(CopyPlan& plan, Session& session, TableSchema& table) {
 
 bool bindCopyColumnOptions(CopyPlan& plan, const TableSchema& table,
         const PreparedQueryCursor* cursor) {
+    if (cursor) return bindCopyQueryColumns(plan, *cursor);
     if (plan.binary) {
-        if (cursor) {
-            for (const auto& column : cursor->descriptor())
-                plan.binaryTypes.push_back(column.typeOid);
-            return validateBinaryCopyTypes(plan);
-        }
         if (plan.systemPgType) {
             const auto& types = ownedTypeCatalogDescriptor();
             for (const size_t index : plan.columnIndexes)
@@ -6428,19 +6422,13 @@ bool bindCopyColumnOptions(CopyPlan& plan, const TableSchema& table,
     if (!outputHeader && !plan.matchHeader && plan.forceQuote.names.empty() &&
         plan.forceNotNull.names.empty() && plan.forceNull.names.empty()) return true;
     const auto& types = ownedTypeCatalogDescriptor();
-    if (cursor) {
-        for (const auto& column : cursor->descriptor()) plan.columnNames.push_back(column.name);
-    } else {
-        for (const auto index : plan.columnIndexes)
-            plan.columnNames.push_back(plan.systemPgType ? types[index].name : table.cols[index].dataName);
-    }
+    for (const auto index : plan.columnIndexes)
+        plan.columnNames.push_back(plan.systemPgType ? types[index].name : table.cols[index].dataName);
     return bindCopyFlags(plan, [&](const std::string& column) {
         if (plan.systemPgType)
             return std::any_of(types.begin(), types.end(), [&](const auto& item) { return item.name == column; });
-        if (!cursor) {
-            for (size_t i = 0; i < table.len(); ++i)
-                if (table.cols[i].dataName == column) return true;
-        }
+        for (size_t i = 0; i < table.len(); ++i)
+            if (table.cols[i].dataName == column) return true;
         return false;
     });
 }
@@ -6772,25 +6760,10 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
             if (!result.transportOk || !result.error.empty()) return result;
         }
         if (queryCursor) {
-            const auto& columns = queryCursor->descriptor();
             std::vector<ExprValue> row;
             while (result.transportOk && result.error.empty() && queryCursor->next(row)) {
                 checkCopyInterrupt();
-                output.clear();
-                for (size_t i = 0; i < columns.size(); ++i) {
-                    auto& cell = row[i];
-                    if (!plan.binary && !cell.isNull) {
-                        if (columns[i].typeOid == 1184) {
-                            cell.value = renderProtocolTimestamptzText(cell.value, session);
-                        } else if (const char* geometry = geometryTypeNameForOid(columns[i].typeOid)) {
-                            std::string text;
-                            if (!normalizeGeometryText(cell.value, geometry, text, true))
-                                throw DbError("XX000", "COPY query produced an invalid geometry value");
-                            cell.value = std::move(text);
-                        }
-                    }
-                    appendField(output, i, cell.value, cell.isNull);
-                }
+                formatCopyQueryRow(output, session, plan, *queryCursor, row);
                 sendRecord(output);
             }
             queryCursor->close();
@@ -7591,45 +7564,6 @@ bool establishClientTransport(int clientFd, TLSServerContext& tlsContext,
 
 // Render protocol presentation only. DmlResult/heap row images keep their
 // original UTC datums, while RETURNING may bypass Main's SELECT formatter.
-std::string renderProtocolTimestamptzText(
-    const std::string& value, const Session& session) {
-    if (value == "infinity" || value == "-infinity") return value;
-    const size_t timeStart = value.find(' ');
-    if (timeStart == std::string::npos) return value;
-    std::string whole = value, fraction;
-    const size_t dot = whole.find('.', timeStart + 1);
-    if (dot != std::string::npos) {
-        size_t end = dot + 1;
-        while (end < whole.size() &&
-               std::isdigit(static_cast<unsigned char>(whole[end]))) ++end;
-        if (end == dot + 1) return value;
-        fraction = whole.substr(dot, end - dot);
-        whole.erase(dot, end - dot);
-        while (!fraction.empty() && fraction.back() == '0') fraction.pop_back();
-        if (fraction == ".") fraction.clear();
-    }
-    // A zone-less internal TIMESTAMPTZ row image denotes UTC, not the
-    // session's local input timezone. Explicit offsets remain authoritative.
-    const int64_t utcSeconds = parseTimestampToSeconds(whole);
-    if (utcSeconds == 0 || isInfiniteTimestamp(utcSeconds)) return value;
-    int offset = session.timezoneOffsetMinutes;
-    if (const auto named = dbms::ianaTimezoneOffsetMinutes(session.timeZone, utcSeconds))
-        offset = *named;
-    std::string rendered = formatTimestampWithTz(utcSeconds, offset);
-    // Do not turn a binary-compatible boundary datum into an unsupported
-    // civil date merely because presentation crosses the formatter's range.
-    if (rendered.empty() || parseTimestampToSeconds(rendered) != utcSeconds)
-        return value;
-    if (!fraction.empty()) {
-        const size_t renderedTime = rendered.find(' ');
-        const size_t sign = renderedTime == std::string::npos
-            ? std::string::npos : rendered.find_first_of("+-", renderedTime + 1);
-        if (sign == std::string::npos) return value;
-        rendered.insert(sign, fraction);
-    }
-    return rendered;
-}
-
 static void renderProtocolTimestamptzRows(QueryResult& result, const Session& session) {
     if (!result.resultSet || result.columnDescriptions.size() != result.columns.size())
         return;
@@ -7639,7 +7573,7 @@ static void renderProtocolTimestamptzRows(QueryResult& result, const Session& se
             const bool isNull = rowIndex < result.nulls.size() && i < result.nulls[rowIndex].size()
                 ? result.nulls[rowIndex][i] : row[i] == "NULL";
             if (!isNull && result.columnDescriptions[i].typeOid == 1184)
-                row[i] = renderProtocolTimestamptzText(row[i], session);
+                row[i] = renderSessionTimestamptzText(row[i], session);
         }
     }
 }

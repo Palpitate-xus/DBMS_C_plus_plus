@@ -8,6 +8,7 @@ namespace dbms {
 void bindCopyFileColumns(CopyPlan& plan, const TableSchema& table);
 CopyRowCount importCopyFile(std::istream&, StorageEngine&, Session&,
                             const CopyPlan&, const TableSchema&);
+size_t exportCopyQueryFile(std::ostream&, Session&, const CopyPlan&, PreparedQueryCursor&);
 size_t exportCopyFile(std::ostream&, StorageEngine&, Session&,
                       const CopyPlan&, const TableSchema&);
 

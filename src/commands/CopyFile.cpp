@@ -1,6 +1,7 @@
 #include "commands/CopyFile.h"
 #include "commands/CopyBinary.h"
 
+#include "expression/prepared_query_execution.h"
 #include "process/OutputCapture.h"
 #include "utils/Session.h"
 
@@ -62,8 +63,8 @@ CopyRowCount importCopyFile(std::istream& input, StorageEngine& engine, Session&
     return count;
 }
 
-size_t exportCopyFile(std::ostream& output, StorageEngine& engine, Session& session,
-                      const CopyPlan& plan, const TableSchema& table) {
+template<class Produce>
+static size_t writeCopyFile(std::ostream& output, const CopyPlan& plan, Produce produce) {
     std::string record;
     const auto writeRecord = [&] {
         if (record.size() > kMaxCopyRecordBytes)
@@ -83,20 +84,44 @@ size_t exportCopyFile(std::ostream& output, StorageEngine& engine, Session& sess
         }
         writeRecord();
     }
-    size_t rows = 0;
-    const bool scanned = engine.forEachRow(session.currentDB, plan.physicalTable,
-        [&](uint32_t pageId, uint16_t slotId, const char* data, size_t length) {
-            checkForQueryInterrupt();
-            formatCopyTableRow(record, engine, session, plan, table, pageId, slotId, data, length);
-            writeRecord();
-            ++rows;
-        });
-    if (!scanned) throw DbError("58030", "COPY TO failed while exporting rows");
+    const size_t rows = produce(record, writeRecord);
     if (plan.binary) {
         record = binaryCopyTrailer;
         writeRecord();
     }
     return rows;
+}
+
+size_t exportCopyQueryFile(std::ostream& output, Session& session,
+                           const CopyPlan& plan, PreparedQueryCursor& cursor) {
+    return writeCopyFile(output, plan, [&](std::string& record, const auto& writeRecord) {
+        size_t rows = 0;
+        std::vector<ExprValue> row;
+        while (cursor.next(row)) {
+            checkForQueryInterrupt();
+            formatCopyQueryRow(record, session, plan, cursor, row);
+            writeRecord();
+            ++rows;
+        }
+        cursor.close();
+        return rows;
+    });
+}
+
+size_t exportCopyFile(std::ostream& output, StorageEngine& engine, Session& session,
+                      const CopyPlan& plan, const TableSchema& table) {
+    return writeCopyFile(output, plan, [&](std::string& record, const auto& writeRecord) {
+        size_t rows = 0;
+        const bool scanned = engine.forEachRow(session.currentDB, plan.physicalTable,
+            [&](uint32_t pageId, uint16_t slotId, const char* data, size_t length) {
+                checkForQueryInterrupt();
+                formatCopyTableRow(record, engine, session, plan, table, pageId, slotId, data, length);
+                writeRecord();
+                ++rows;
+            });
+        if (!scanned) throw DbError("58030", "COPY TO failed while exporting rows");
+        return rows;
+    });
 }
 
 } // namespace dbms

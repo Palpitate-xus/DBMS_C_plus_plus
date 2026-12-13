@@ -5341,8 +5341,10 @@ static bool handleCallProcedure(const string& sql, Session& s) {
     return false;
 }
 
+static shared_ptr<dbms::PreparedQueryCursor> openCopyQuery(Session& session, const string& sql);
+
 static bool handleCopy(const string& sql, Session& s) {
-    if (!checkAdmin(s)) return true;
+    if (!checkAdmin(s)) throw dbms::DbError("42501", "permission denied for server file COPY");
     if (!checkDB(s)) return true;
     const auto publishCount = [](size_t rows) {
         if (!shouldPublishQueryMetadata()) return;
@@ -5356,6 +5358,33 @@ static bool handleCopy(const string& sql, Session& s) {
     if (!plan.filename) throw dbms::DbError("0A000", "COPY requires a server file here");
     const auto& filename = *plan.filename;
     const bool importing = plan.direction == dbms::CopyDirection::From;
+    const auto exportToFile = [&](auto writeRows) {
+        ofstream output(filename, ios::binary);
+        if (!output) {
+            const int error = errno;
+            const char* state = error == EISDIR ? "42809" : error == ENOENT ? "58P01" :
+                error == EACCES || error == EPERM ? "42501" : "58030";
+            throw dbms::DbError(state, "Cannot write file: " + filename);
+        }
+        const auto exported = writeRows(output);
+        output.close();
+        if (!output) throw dbms::DbError("58030", "COPY TO failed while exporting rows");
+        publishCount(exported);
+        cout << "COPY " << exported << " rows exported to " << filename << endl;
+        return false;
+    };
+    if (plan.querySql) {
+        // Resolve the read-only query and its output options before opening
+        // the destination. A binding error must not truncate an existing file.
+        auto cursor = openCopyQuery(s, *plan.querySql);
+        if (!dbms::bindCopyQueryColumns(plan, *cursor))
+            throw dbms::DbError(plan.sqlState, plan.error);
+        if (!std::filesystem::path(filename).is_absolute())
+            throw dbms::DbError("42602", "relative path not allowed for COPY to file");
+        return exportToFile([&](ostream& output) {
+            return dbms::exportCopyQueryFile(output, s, plan, *cursor);
+        });
+    }
     const auto target = dbms::resolveCopyRelation(g_engine, s, plan.relation, resolveTableName);
     if (target.systemPgType) {
         if (importing) dbms::requireWritableBuiltinRelation("pg_catalog", "pg_type");
@@ -5475,14 +5504,9 @@ static bool handleCopy(const string& sql, Session& s) {
         return false;
     }
 
-    ofstream output(filename, ios::binary);
-    if (!output) throw dbms::DbError("58030", "Cannot write file: " + filename);
-    const auto exported = dbms::exportCopyFile(output, g_engine, s, plan, tbl);
-    output.close();
-    if (!output) throw dbms::DbError("58030", "COPY TO failed while exporting rows");
-    publishCount(exported);
-    cout << "COPY " << exported << " rows exported to " << filename << endl;
-    return false;
+    return exportToFile([&](ostream& output) {
+        return dbms::exportCopyFile(output, g_engine, s, plan, tbl);
+    });
 }
 
 enum class ValueBindingSite { Any, ConstantScalar, Window, Bitwise, PlannedMath };
@@ -23276,7 +23300,7 @@ static shared_ptr<dbms::PreparedQueryCursor> openCopyQuery(Session& session, con
     const auto checkRead = [](const dbms::Stmt* statement) {
         const auto* select = dynamic_cast<const dbms::SelectStmt*>(statement);
         if (!select)
-            throw dbms::DbError("0A000", "COPY TO STDOUT requires a SELECT or VALUES query");
+            throw dbms::DbError("0A000", "COPY TO requires a SELECT or VALUES query");
         if (!select->locking.empty())
             throw dbms::DbError("0A000", "COPY does not support queries that lock result rows");
     };
@@ -23294,7 +23318,7 @@ static shared_ptr<dbms::PreparedQueryCursor> openCopyQuery(Session& session, con
         throw dbms::DbError("0A000", "COPY query does not produce typed rows");
     auto cursor = dbms::QueryPlanner::makePreparedCursor(std::move(plan), query->output);
     // Plan callbacks borrow the runtime. Keep it alive through cursor close
-    // and destruction, including when writing to the client fails.
+    // and destruction, including when writing the output fails.
     return {cursor.release(), [runtime = std::move(runtime)](dbms::PreparedQueryCursor* cursor) {
         delete cursor;
     }};
