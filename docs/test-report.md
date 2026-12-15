@@ -2,6 +2,29 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-domain-20261215"></a>
+
+## 2026-12-15 · 二进制复制自定义域
+
+旧版 `3cd8e0e2` 在导入第一行之前就返回 `0A000`。第一次修改后整表导出成功，但查询导出仍把域的编号当作基础类型的编号。后续测试又发现，同一行先有空值违反域约束、后有损坏的数组时，系统先报告了数组错误。
+
+| 检查 | 结果 |
+| --- | --- |
+| [客户端与文件](../tests/copy_binary_domain_protocol_e2e_test.py) | PostgreSQL 18.6 通过 100 项。本库通过相同的检查和 4 项崩溃恢复相关检查。 |
+| 约束和顺序 | 违反非空约束返回 `23502`，违反父域、子域、数组域或表检查返回 `23514`。后面的数组损坏或文件截断时，先报告前面出错的域。通过序列取值验证前面合法的域检查仍只执行一次。 |
+| 事务与恢复 | 一批输入的第二行出错会撤销第一行。回滚到保存点后仍可提交。进程中止后保留已提交行，未提交行消失，继承约束继续生效。 |
+| [域的查找](../tests/domain_ancestry_metadata_test.cpp) | 两个模式中定义同名域，切换 `search_path` 后重新查找未限定的父域。带模式名的父域保持不变。另检查循环、深度限制和损坏的定义文件。 |
+
+双向文件测试先由 PostgreSQL 18.6 导出，本库导入后再导出，最后交回 PostgreSQL 读写。每次按编号排序，三份文件均为 15,893 字节，逐字节相同。表有 256 行，编号 `i` 为 0 到 255。第二列的域要求正整数小于 10，取值 `i % 9 + 1`。第三列的域要求整数数组恰有两个元素，下标为 `[-2:-2][3:4]`，内容为 `-i` 和空值。
+
+依据 PostgreSQL 的[域约束规则](https://www.postgresql.org/docs/18/sql-createdomain.html)和[二进制输入实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/domains.c)验证转换时机。另对照 [SQLite 的表约束](https://sqlite.org/lang_createtable.html#ckconst)和 [DuckDB 的约束](https://duckdb.org/docs/current/sql/constraints)。文件格式和报错顺序只与 PostgreSQL 18.6 对照。
+
+复测可运行 `python3 tests/copy_binary_domain_protocol_e2e_test.py`。同机参考库按[连接设置](../tests/compat/pg_diff_runner.py)配置后加 `--reference18`。文件测试需要数据库进程能访问临时目录。
+
+提交 `223cb75b` 通过 512 组 PostgreSQL SQL 对照、61 个相关 Python 程序和 21 个相关 C++ 程序。另用 GCC 13.3、`-O1`、AddressSanitizer 和 UndefinedBehaviorSanitizer 编译二进制输入、复制格式模块与[二进制输入测试](../tests/copy_binary_input_test.cpp)，19,912 项检查通过。此前[全量回归](#regression-20261212)中失败的 30 个程序本轮未复测。
+
+[库存示例](MANUAL.md#copy-binary-domain) · [写入耗时](performance-report-2026-10-30.md#copy-domain-20261215)
+
 <a id="copy-network-20261213"></a>
 
 ## 2026-12-13 · IP 和 MAC 地址的复制与恢复

@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-15 · 二进制复制自定义域
+
+`COPY` 已支持以整数、文本和整数数组为基础类型的域，并验证了继承约束、同一行多个错误的报告顺序和重启恢复。以域为元素的数组和 XML 等类型仍有差距。`DML-06` 和 `PROTO-06` 保持部分支持。[手册](MANUAL.md#copy-binary-domain) · [测试](test-report.md#copy-domain-20261215) · [耗时](performance-report-2026-10-30.md#copy-domain-20261215)
+
 ## 2026-12-13 · 网络地址的二进制复制
 
 `inet`、`cidr`、`macaddr`、`macaddr8` 及其数组已通过与 PostgreSQL 18.6 的双向文件测试。二进制 `COPY` 支持的数组元素类型从 25 种增加到 29 种。自定义域和 XML 列仍不支持二进制复制，`DML-06` 和 `PROTO-06` 仍为部分支持。[用法](MANUAL.md#copy-binary-network) · [测试](test-report.md#copy-network-20261213) · [性能](performance-report-2026-10-30.md#copy-network-20261213)

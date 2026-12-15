@@ -7,6 +7,15 @@
 ## 最近更新
 
 <details>
+<summary>二进制导入也会检查自定义域的规则了 · 2026-12-15</summary>
+
+例如，库存数量必须大于零。把这条规则定义成域后，用二进制 `COPY` 导入负数时，系统会撤销整批写入。
+
+[使用示例](docs/MANUAL.md#copy-binary-domain)
+
+</details>
+
+<details>
 <summary>可以和 PostgreSQL 交换 IP 和 MAC 地址了 · 2026-12-13</summary>
 
 二进制 `COPY` 支持 IPv4、IPv6、网段和 MAC 地址。导入地址数组时会保留下标和空值。
@@ -21,15 +30,6 @@
 二进制 `COPY` 支持点、线段、多边形等七种几何数据及其数组。导入路径时会保留点的顺序和路径是否闭合。
 
 [使用示例](docs/MANUAL.md#copy-binary-geometry)
-
-</details>
-
-<details>
-<summary>整表导出会按当前时区显示时间了 · 2026-12-13</summary>
-
-导出文本或 CSV 时，带时区的时间会按当前连接的时区显示，坐标也会保留括号。本机测试中，导出约 1 MB 的纯文本查询结果，耗时减少了 25.5% 到 31.0%。
-
-[使用示例](docs/MANUAL.md#copy-output)
 
 </details>
 

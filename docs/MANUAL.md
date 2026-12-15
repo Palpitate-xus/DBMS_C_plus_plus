@@ -5641,9 +5641,31 @@ COPY events_copy (id, payload, created_at) FROM STDIN (FORMAT binary);
 
 - 支持的标量包括 `boolean`、`smallint`、`integer`、`bigint`、`oid`、`real`、`double precision`、`numeric`、`text`、`char(n)`、`varchar(n)`、`bytea`、`uuid`、`pg_lsn`、`jsonb`、`date`、`time`、`timetz`、`timestamp`、`timestamptz` 和 `interval`。仍受本库已有的数值精度、日期范围及列定义限制。
 - 普通表可以指定部分列，省略的列按表定义取默认值。二进制字段的长度为 -1 表示 SQL 空值，长度为零可以表示空字符串或空字节串。
-- 单行数据上限为 16 MiB，含行内字段数和各字段长度。暂不支持自定义域列。不能同时使用 `HEADER MATCH`、`DELIMITER`、`NULL`、`DEFAULT` 或 `ON_ERROR ignore`。文件头、字段或约束出错会撤销整批导入。
+- 单行数据上限为 16 MiB，含行内字段数和各字段长度。[自定义域列](#copy-binary-domain)按基础类型传输。不能同时使用 `HEADER MATCH`、`DELIMITER`、`NULL`、`DEFAULT` 或 `ON_ERROR ignore`。文件头、字段或约束出错会撤销整批导入。
 
 [两库交换文件的测试](test-report.md#copy-binary-20261212) · [文本与二进制的耗时和传输量](performance-report-2026-10-30.md#copy-binary-cost-20261212)
+
+<a id="copy-binary-domain"></a>
+
+#### 复制带有自定义规则的列
+
+域是带有约束的类型。比如，把库存数量声明为正整数后，多个表可以共用一条规则。下面的例子用服务器文件复制库存，目标文件已存在时会被覆盖。
+
+```sql
+CREATE DOMAIN quantity AS integer NOT NULL CHECK (VALUE > 0);
+CREATE TABLE stock (id integer, qty quantity);
+INSERT INTO stock VALUES (1, 5);
+COPY stock TO '/tmp/stock.bin' (FORMAT binary);
+CREATE TABLE stock_copy (id integer, qty quantity);
+COPY stock_copy FROM '/tmp/stock.bin' (FORMAT binary);
+SELECT id, qty FROM stock_copy;
+```
+
+结果为 `1` 和 `5`。文件只保存基础类型的值，不包含建表语句或域定义。导入前要在接收端建好相应的域和表。若接收列只声明为 `integer`，导入时不会自动检查源表的正数规则。
+
+可以用已支持的标量或数组作为域的基础类型。例如，`CREATE DOMAIN pair AS integer[] CHECK (cardinality(VALUE) = 2)` 限制整个数组必须有两个元素。以自定义域作为数组元素的列仍不支持二进制复制。
+
+[约束、回滚和恢复](test-report.md#copy-domain-20261215) · [写入耗时](performance-report-2026-10-30.md#copy-domain-20261215)
 
 <a id="copy-binary-network"></a>
 
@@ -5714,7 +5736,7 @@ SELECT samples[0], samples[2], labels[1], labels[2] IS NULL FROM restored;
 | 几何 | `point`、`lseg`、`path`、`box`、`polygon`、`line`、`circle` |
 | 其他 | `boolean`、`text`、`bytea`、`uuid`、`pg_lsn`、`jsonb` |
 
-同一行中，数组和几何字段解码成文本后的长度合计也不能超过 16 MiB。数值的小数位和字节串的十六进制表示都可能让文本变长。超出限制会报 `54000` 并撤销这一批导入。普通表仍不能声明 `oid[]`。二进制复制也不接受 `char(n)[]`、`varchar(n)[]`、枚举数组或自定义域。
+同一行中，数组和几何字段解码成文本后的长度合计也不能超过 16 MiB。数值的小数位和字节串的十六进制表示都可能让文本变长。超出限制会报 `54000` 并撤销这一批导入。普通表仍不能声明 `oid[]`。二进制复制也不接受 `char(n)[]`、`varchar(n)[]`、枚举数组或以自定义域为元素的数组。
 
 [数组往返与恢复测试](test-report.md#copy-binary-arrays-20261213) · [查询和导入耗时](performance-report-2026-10-30.md#copy-binary-array-cost-20261213)
 
