@@ -695,7 +695,14 @@ bool bindCopyFlags(CopyPlan& plan, const std::function<bool(const std::string&)>
 
 bool bindCopyQueryColumns(CopyPlan& plan, const PreparedQueryCursor& cursor) {
     plan.columnTypeOids.reserve(cursor.descriptor().size());
-    for (const auto& column : cursor.descriptor()) plan.columnTypeOids.push_back(column.typeOid);
+    for (const auto& column : cursor.descriptor()) {
+        // Use the bound domain's base codec even for empty results. Keep
+        // the original declaration on the cursor for expression evaluation.
+        const auto& type = column.typeMetadata;
+        const bool domain = type && type->actualOid == column.typeOid &&
+                            type->codecOid && type->codecOid != type->actualOid;
+        plan.columnTypeOids.push_back(domain ? type->codecOid : column.typeOid);
+    }
     if (plan.binary) return validateBinaryCopyTypes(plan);
     if (!plan.header && plan.forceQuote.names.empty()) return true;
     for (const auto& column : cursor.descriptor()) plan.columnNames.push_back(column.name);
@@ -1017,7 +1024,11 @@ CopyRowWriter::CopyRowWriter(StorageEngine& storage, const std::string& db,
 }
 
 void CopyRowWriter::insert(CopyFields& fields, uint64_t lineNumber, CopyRowCount& result,
-                           const std::function<void(const std::string&)>& notice) {
+                           const std::function<void(const std::string&)>& notice,
+                           std::exception_ptr fieldError) {
+    if (fieldError && (!hasDomains || fields.empty() || fields.size() >= copyColumns.size() ||
+                       !plan.binary || plan.legacyFile))
+        std::rethrow_exception(fieldError);
     const bool orderedInput = !plan.legacyFile && (hasDomains || hasNumericInput || plan.ignoreConversionErrors ||
         (plan.defaultMarker && hasCopyDefaultMarker(fields)));
     StorageEngine::SqlRow values;
@@ -1052,7 +1063,7 @@ void CopyRowWriter::insert(CopyFields& fields, uint64_t lineNumber, CopyRowCount
     std::optional<size_t> rejectedField;
     const StorageEngine::CopyInputOrder order{copyColumns, fields.size(),
         plan.ignoreConversionErrors ? &rejectedField : nullptr,
-        hasDomains ? &copyTableChecks : nullptr};
+        hasDomains ? &copyTableChecks : nullptr, fieldError};
     const auto sendRejectedNotice = [&] {
         if (!rejectedField || plan.verbosity != CopyVerbosity::Verbose) return;
         const auto& column = table.cols[copyColumns[*rejectedField].index].dataName;

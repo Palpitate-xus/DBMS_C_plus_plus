@@ -17,17 +17,21 @@ void appendBinaryCopyField(std::string&, const CopyPlan&, size_t index,
 
 class CopyBinaryInput {
 public:
-    explicit CopyBinaryInput(const CopyPlan& plan) : plan_(plan) {
+    explicit CopyBinaryInput(const CopyPlan& plan, CopyRowWriter* writer = nullptr)
+        : plan_(plan), writer_(writer) {
         fields_.reserve(plan_.columnTypeOids.size());
     }
     void consume(const std::vector<uint8_t>&, const CopyTextInput::Insert&);
-    void finish() const;
+    void finish();
 
 private:
     enum class Stage { Header, Extension, Count, Length, Value, End };
     void next(Stage stage, size_t size) { stage_ = stage; needed_ = size; }
     void accept(std::string_view, const CopyTextInput::Insert&);
+    [[noreturn]] void failField(std::exception_ptr);
+    bool decodeToken(std::string_view); // true after a complete field
     const CopyPlan& plan_;
+    CopyRowWriter* writer_;
     Stage stage_ = Stage::Header;
     size_t needed_ = binaryCopyHeader.size();
     std::string partial_;

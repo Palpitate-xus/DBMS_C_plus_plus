@@ -6531,10 +6531,10 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
     std::optional<CopyTextInput> text;
     std::optional<CopyCsvInput> csv;
     std::optional<CopyBinaryInput> binary;
-    if (plan.binary) binary.emplace(plan);
+    CopyRowWriter writer(g_engine, session.currentDB, plan, table);
+    if (plan.binary) binary.emplace(plan, &writer);
     else if (plan.csv) csv.emplace(plan);
     else text.emplace(plan);
-    CopyRowWriter writer(g_engine, session.currentDB, plan, table);
     const auto checkCopyInterrupt = [&]() {
         if (deadline != std::chrono::steady_clock::time_point::max() &&
             std::chrono::steady_clock::now() >= deadline) {

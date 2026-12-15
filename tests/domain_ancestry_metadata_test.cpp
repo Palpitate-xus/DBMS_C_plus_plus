@@ -4,6 +4,7 @@
 #include "common/DbError.h"
 #include "parser/parser.h"
 #include "test_utils.h"
+#include "utils/Session.h"
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -41,6 +42,24 @@ int main() {
     { std::ofstream legacyChild(path,std::ios::app);
       legacyChild << "legacy_outer|\"public\".\"inner\"|||\n"; }
     assert(engine.resolveDomainAncestry(db,"legacy_outer").defaultValue=="'base'");
+    // Unqualified legacy parents follow this session's search path, while
+    // qualified names keep the same identity across separate resolutions.
+    {
+        std::ofstream extra(path, std::ios::app);
+        extra << "inventory.legacy|INT|7||\n"
+              << "inventory.child|legacy|||\n"
+              << "inventory.fixed|public.legacy|||\n";
+    }
+    Session session;
+    auto* previous = dbms::currentSession();
+    dbms::setCurrentSession(&session);
+    session.searchPath = "inventory, public";
+    assert(engine.resolveDomainAncestry(db, "inventory.child").defaultValue == "7");
+    assert(engine.resolveDomainAncestry(db, "inventory.fixed").defaultValue == "'base'");
+    session.searchPath = "public, inventory";
+    assert(engine.resolveDomainAncestry(db, "inventory.child").defaultValue == "'base'");
+    assert(engine.resolveDomainAncestry(db, "inventory.legacy").baseType == "INT");
+    dbms::setCurrentSession(previous);
     const auto quoted = dbms::SQLParser::parseTypeSpecification("\"S\" . \"Mixed\"");
     assert(quoted.typeName == "\"S\".\"Mixed\"");
     const auto numeric = dbms::SQLParser::parseTypeSpecification("NUMERIC(8,2)");

@@ -333,7 +333,10 @@ bool bindBinaryCopyTable(CopyPlan& plan, const TableSchema& table) {
         const uint32_t oid = name == "float" ? 700 : name == "double" ? 701 :
             name == "blob" ? 17 :
             mapBuiltinTypeNameToOid(name);
-        plan.columnTypeOids.push_back(column.isUnsigned || !column.domainName.empty() ? 0 :
+        // Domain columns carry the resolved base declaration in dataType.
+        // COPY uses that binary codec while CopyRowWriter retains the domain
+        // for ordered conversion, CHECK, NOT NULL and omitted-column defaults.
+        plan.columnTypeOids.push_back(column.isUnsigned ? 0 :
                                    column.isArray ? arrayOid(oid) : oid);
     }
     if (!validateBinaryCopyTypes(plan)) return false;
@@ -393,7 +396,32 @@ void appendBinaryCopyField(std::string& output, const CopyPlan& plan, size_t ind
     if (!bytes.empty()) output.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
+[[noreturn]] void CopyBinaryInput::failField(std::exception_ptr error) {
+    // PostgreSQL checks domains in field order. A subsequent decoding error
+    // must not mask a constraint failure or skip an earlier volatile CHECK.
+    if (writer_ && !fields_.empty()) {
+        CopyRowCount ignored;
+        writer_->insert(fields_, rowNumber_ + 1, ignored, {}, error);
+    }
+    std::rethrow_exception(error);
+}
+
 void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert& insert) {
+    try {
+        if (!decodeToken(data)) return;
+    } catch (const DbError&) {
+        failField(std::current_exception());
+    }
+    if (fields_.size() == plan_.columnTypeOids.size()) {
+        insert(fields_, ++rowNumber_);
+        fields_.clear();
+        next(Stage::Count, 2);
+    } else {
+        next(Stage::Length, 4);
+    }
+}
+
+bool CopyBinaryInput::decodeToken(std::string_view data) {
     switch (stage_) {
         case Stage::Header: {
             if (data.substr(0, 11) != binaryCopyHeader.substr(0, 11))
@@ -404,20 +432,20 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
             if (extension < 0) throw DbError("22P04", "invalid COPY header length");
             if (extension) next(Stage::Extension, extension);
             else next(Stage::Count, 2);
-            return;
+            return false;
         }
         case Stage::Count: {
             const auto count = signedValue(data);
             if (count == -1) {
                 next(Stage::End, 0);
-                return;
+                return false;
             }
             if (count != static_cast<int64_t>(plan_.columnTypeOids.size()))
                 throw DbError("22P04", "wrong field count in binary COPY row");
             rowBytes_ = 2 + 4 * plan_.columnTypeOids.size();
             expandedBytes_ = 0;
             next(Stage::Length, 4);
-            return;
+            return false;
         }
         case Stage::Length: {
             const auto size = signedValue(data);
@@ -427,7 +455,7 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
                     throw DbError("54000", "COPY input row exceeds 16 MiB limit");
                 rowBytes_ += size;
                 next(Stage::Value, size);
-                return;
+                return false;
             }
             fields_.push_back({std::nullopt});
             break;
@@ -447,11 +475,7 @@ void CopyBinaryInput::accept(std::string_view data, const CopyTextInput::Insert&
         }
         default: throw DbError("22P04", "invalid binary COPY input");
     }
-    if (fields_.size() == plan_.columnTypeOids.size()) {
-        insert(fields_, ++rowNumber_);
-        fields_.clear();
-        next(Stage::Count, 2);
-    } else next(Stage::Length, 4);
+    return true;
 }
 
 void CopyBinaryInput::consume(const std::vector<uint8_t>& bytes, const CopyTextInput::Insert& insert) {
@@ -482,10 +506,10 @@ void CopyBinaryInput::consume(const std::vector<uint8_t>& bytes, const CopyTextI
     }
 }
 
-void CopyBinaryInput::finish() const {
+void CopyBinaryInput::finish() {
     // PostgreSQL also accepts EOF while waiting for the next field count.
     if (stage_ != Stage::Count && stage_ != Stage::End)
-        throw DbError("22P04", "unexpected EOF in binary COPY data");
+        failField(std::make_exception_ptr(DbError("22P04", "unexpected EOF in binary COPY data")));
 }
 
 } // namespace dbms

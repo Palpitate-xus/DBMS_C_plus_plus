@@ -39,7 +39,7 @@ CopyRowCount importCopyFile(std::istream& input, StorageEngine& engine, Session&
     std::optional<CopyCsvInput> csv;
     std::optional<CopyTextInput> text;
     std::optional<CopyBinaryInput> binary;
-    if (plan.binary) binary.emplace(plan);
+    if (plan.binary) binary.emplace(plan, &writer);
     else if (plan.csv) csv.emplace(plan);
     else text.emplace(plan);
     while (input) {

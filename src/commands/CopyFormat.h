@@ -100,7 +100,8 @@ class CopyRowWriter {
 public:
     CopyRowWriter(StorageEngine&, const std::string& database, const CopyPlan&, const TableSchema&);
     void insert(CopyFields&, uint64_t lineNumber, CopyRowCount&,
-                const std::function<void(const std::string&)>& notice);
+                const std::function<void(const std::string&)>& notice,
+                std::exception_ptr fieldError = {});
 private:
     StorageEngine& engine;
     const std::string& database;

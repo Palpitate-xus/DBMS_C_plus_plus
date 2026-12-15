@@ -35024,6 +35024,21 @@ DBStatus DdlTransaction::appendMaterializedViewRow(const std::string& backingTab
                                   &populationSchema_);
 }
 
+namespace {
+// One catalog image for a single row. Never retain declarations across
+// trigger calls, later rows, search_path changes or transaction boundaries.
+class DomainLookup {
+    using DomainInfo = StorageEngine::DomainInfo;
+    using DomainAncestry = StorageEngine::DomainAncestry;
+    std::map<std::pair<std::string, std::string>, DomainInfo> entries;
+    std::vector<std::string> schemas;
+    DomainInfo find(const std::string& name) const;
+public:
+    explicit DomainLookup(const std::string& dbname);
+    DomainAncestry resolve(const std::string& name) const;
+};
+}
+
 DBStatus StorageEngine::insertRow(const std::string& dbname,
                                    const std::string& tablename,
                                    const SqlRow& sqlValues,
@@ -35337,10 +35352,12 @@ DBStatus StorageEngine::insertInternal(
     StoredArrayDomainChecks arrayDomainChecks;
     std::map<size_t, DomainAncestry> copyScalarDomains;
     try {
+        std::optional<DomainLookup> lookup;
         for (size_t i = 0; i < tbl.len(); ++i) {
             const auto& column = tbl.cols[i];
             if (column.domainName.empty()) continue;
-            auto domain = resolveDomainAncestry(dbname, column.domainName);
+            if (!lookup) lookup.emplace(dbname);
+            auto domain = lookup->resolve(column.domainName);
             if (domain.name.empty()) throw DbError("XX001", "column domain metadata is missing");
             domainRequired[i] = domain.notNull;
             arrayDomainChecks.add(i, column, domain, dbname, tablename, this, generatedMetadata);
@@ -36366,6 +36383,8 @@ DBStatus StorageEngine::insertInternal(
             for (size_t field = 0; field < copyInput->columns.size(); ++field) {
                 const auto& input = copyInput->columns[field];
                 const auto& col = tbl.cols.at(input.index);
+                if (field >= copyInput->fieldCount && copyInput->fieldError)
+                    std::rethrow_exception(copyInput->fieldError);
                 if (field >= copyInput->fieldCount)
                     throw DbError("22P04", "missing data for column \"" + col.dataName + "\"");
                 auto supplied = actualValues.find(col.dataName);
@@ -71507,6 +71526,16 @@ DBStatus StorageEngine::dropDomain(const std::string& dbname, const std::string&
         ? DBStatus::OK : DBStatus::IO_ERROR;
 }
 
+static std::vector<std::string> domainSearchPath() {
+    std::vector<std::string> schemas;
+    const Session* session = currentSession();
+    std::string canonical;
+    if (!session || !parseSessionSearchPath(session->searchPath, schemas, canonical)) schemas = {"public"};
+    for (auto& schema : schemas)
+        schema = expandSessionSearchPathEntry(schema, session ? session->username : "");
+    return schemas;
+}
+
 StorageEngine::DomainInfo StorageEngine::getDomain(const std::string& dbname, const std::string& name) const {
     DomainInfo result;
     auto path = domainPath(dbname);
@@ -71518,11 +71547,7 @@ StorageEngine::DomainInfo StorageEngine::getDomain(const std::string& dbname, co
     std::vector<std::string> schemas;
     if (!requested.schema.empty()) schemas.push_back(requested.schema);
     else {
-        const Session* session = currentSession();
-        std::string canonical;
-        if (!session || !parseSessionSearchPath(session->searchPath, schemas, canonical)) schemas = {"public"};
-        for (auto& schema : schemas)
-            schema = expandSessionSearchPathEntry(schema, session ? session->username : "");
+        schemas = domainSearchPath();
     }
     std::vector<DomainInfo> candidates;
     std::string line;
@@ -71554,8 +71579,42 @@ std::vector<std::string> StorageEngine::getDomainNames(const std::string& dbname
 
 StorageEngine::DomainAncestry StorageEngine::resolveDomainAncestry(
     const std::string& dbname, const std::string& name) const {
+    return DomainLookup(dbname).resolve(name);
+}
+
+DomainLookup::DomainLookup(const std::string& dbname) {
+    const auto path = domainPath(dbname);
+    if (!std::filesystem::exists(path)) return;
+    std::ifstream input(path);
+    if (!input) throw DbError("58030", "could not read domain metadata");
+    std::string line;
+    while (std::getline(input, line)) {
+        DomainInfo info;
+        if (!parseDomainRecord(line, info)) throw DbError("XX001", "invalid domain metadata record");
+        const auto key = domainIdentity(info.name);
+        entries.try_emplace(key, std::move(info));
+    }
+    if (input.bad()) throw DbError("58030", "could not read domain metadata");
+    schemas = domainSearchPath();
+}
+
+StorageEngine::DomainInfo DomainLookup::find(const std::string& name) const {
+    CatalogManager::QualifiedName requested;
+    if (!CatalogManager::parseQualifiedName(name, requested, true) || requested.name.empty()) return {};
+    if (!requested.schema.empty()) {
+        const auto it = entries.find({requested.schema, requested.name});
+        return it == entries.end() ? DomainInfo{} : it->second;
+    }
+    for (const auto& schema : schemas) {
+        const auto it = entries.find({schema, requested.name});
+        if (it != entries.end()) return it->second;
+    }
+    return {};
+}
+
+StorageEngine::DomainAncestry DomainLookup::resolve(const std::string& name) const {
     DomainAncestry result;
-    DomainInfo current = getDomain(dbname, name);
+    DomainInfo current = find(name);
     if (current.name.empty()) return result;
     result.name = current.name;
     bool mayInheritDefault = true;
@@ -71573,7 +71632,7 @@ StorageEngine::DomainAncestry StorageEngine::resolveDomainAncestry(
         if (current.defaultResolved) mayInheritDefault = false;
         result.domains.push_back(current);
         const auto base = SQLParser::parseTypeSpecification(current.baseType);
-        DomainInfo parent = getDomain(dbname, base.typeName);
+        DomainInfo parent = find(base.typeName);
         if (parent.name.empty()) {
             result.baseType = current.baseType;
             return result;

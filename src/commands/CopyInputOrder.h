@@ -1,6 +1,7 @@
 #pragma once
 
 #include "commands/TableManage.h"
+#include <exception>
 
 namespace dbms {
 
@@ -17,6 +18,8 @@ struct StorageEngine::CopyInputOrder {
     std::optional<size_t>* rejectedField = nullptr;
     // Residual table CHECK after removing a recorded domain check.
     std::map<size_t, std::string>* tableChecks = nullptr;
+    // If binary decoding stopped early, check preceding domains first.
+    std::exception_ptr fieldError;
 };
 
 } // namespace dbms

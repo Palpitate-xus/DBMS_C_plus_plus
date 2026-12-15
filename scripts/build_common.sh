@@ -598,6 +598,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/copy_binary_array_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/copy_binary_geometry_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/copy_binary_network_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/copy_binary_domain_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/bigint_minimum_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/exact_sum_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/matview_refresh_protocol_e2e_test.py)
