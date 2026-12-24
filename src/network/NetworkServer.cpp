@@ -1702,6 +1702,12 @@ bool isTransactionControlStatement(const std::string& sql) {
            keyword == "savepoint" || keyword == "release";
 }
 
+bool isStandaloneCheckpoint(const std::string& sql) {
+    if (firstSqlKeyword(sql) != "checkpoint") return false;
+    const auto tokens = SQLParser::tokenize(sql);
+    return tokens.size() == 1 || (tokens.size() == 2 && tokens.back() == ";");
+}
+
 bool isStandaloneDiscardAllStatement(const std::string& sql) {
     if (firstSqlKeyword(sql) != "discard") return false;
     const auto tokens = SQLParser::tokenize(sql);
@@ -9378,6 +9384,9 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     !isMaintenanceProgressQuery(portalState.preparedSql) &&
                     !isTransactionControlStatement(portalState.sql) &&
                     !SQLParser::isSetTransactionStatement(portalState.sql) &&
+                    // A standalone checkpoint needs exclusive database
+                    // ownership. Never start a transaction on its behalf.
+                    !isStandaloneCheckpoint(portalState.sql) &&
                     !isStandaloneDiscardAllStatement(portalState.sql) &&
                     !isStandaloneCompatibilityModeSetting(portalState.sql) &&
                     !isStandaloneCanonicalLockTableStatement(portalState.sql, session)) {

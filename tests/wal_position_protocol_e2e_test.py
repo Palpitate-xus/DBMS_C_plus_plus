@@ -97,6 +97,21 @@ def live_positions(wire, peer, data_dir):
     assert checkpoint > restored and checkpoint == active_wal_end(data_dir)
     assert read_flush_position(wire) == checkpoint
 
+    # An independent Execute must actually flush a checkpoint. A transaction
+    # already owned by this connection must never be committed to make room.
+    extended = Wire(wire.client, wire.sock, extended=True)
+    extended.command("/* standalone */ ChEcKpOiNt;", "CHECKPOINT")
+    after = read_position(wire)
+    assert after > checkpoint and after == active_wal_end(data_dir)
+    assert read_flush_position(wire) == after
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("UPDATE wal_probe SET note = 'pending' WHERE id = 1", "UPDATE 1", b"T")
+    extended.query("CHECKPOINT", state="XX000", tag=None, ready=b"E")
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.query("SELECT note FROM wal_probe WHERE id = 1", rows=[("kept",)], fields=[("note", 25)])
+    extended.command("CHECKPOINT", "CHECKPOINT")
+    assert read_flush_position(wire) == active_wal_end(data_dir)
+
 
 def sql_values(wire):
     for expression, result, oid in (
