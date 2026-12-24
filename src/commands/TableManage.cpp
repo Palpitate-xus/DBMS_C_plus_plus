@@ -59367,11 +59367,11 @@ void StorageEngine::markPageDirtyAndLsn(PageAllocator* pa, uint32_t pageId, Lsn 
     pa->unpinPage(pageId);
 }
 
-bool StorageEngine::redoPageImage(const std::string& dbname, const std::string& tablename,
+bool StorageEngine::redoPageImage(const std::string& dbname, const TableSchema& table,
                                   uint32_t pageId, const char* pageData, size_t pageLen,
                                   Lsn recordLsn, bool beforeImage,
                                   uint32_t forkNum, bool undoUncommitted) {
-    const TableSchema table = getTableSchema(dbname, tablename);
+    const auto& tablename = table.tablename;
 
     const auto heapRowWidth = heapHeaderRowWidth(table);
     if (!heapRowWidth) return false;
@@ -61277,6 +61277,18 @@ bool StorageEngine::recoverAllDatabases() {
             return beforeImage && xid != 0 && !committedXids.count(xid) &&
                 !inDoubtPreparedXids.count({dbname, xid});
         };
+        // The startup owner has restored DDL and completed pending truncates.
+        // Page redo/undo does not change table definitions. Resolve each image's
+        // generation first, then reuse its schema only within this database's
+        // replay. Keep allocator/file checks on every image, including undo.
+        std::map<std::string, TableSchema> replaySchemas;
+        const auto replaySchema = [&](const std::string& name) -> const TableSchema& {
+            const auto found = replaySchemas.find(name);
+            if (found != replaySchemas.end()) return found->second;
+            // Bound memory even for a log spanning many wide relations.
+            if (replaySchemas.size() >= 32) replaySchemas.clear();
+            return replaySchemas.emplace(name, getTableSchema(dbname, name)).first->second;
+        };
         auto applyImageRecord = [&](const XLogRecord& rec, Lsn recordLsn,
                                     bool undoUncommitted) -> bool {
             const uint8_t rmid = rec.rmid();
@@ -61352,7 +61364,7 @@ bool StorageEngine::recoverAllDatabases() {
                         const auto rewrite = legacyRewriteBoundaries.find(tableName);
                         if (rewrite != legacyRewriteBoundaries.end() &&
                             recordLsn < rewrite->second) return true;
-                        if (getTableSchema(dbname, tableName).physicalRelationId != 0) {
+                        if (replaySchema(tableName).physicalRelationId != 0) {
                             // Ordinary name reuse still has no authority to
                             // assign a legacy image to a later generation.
                             return false;
@@ -61497,10 +61509,11 @@ bool StorageEngine::recoverAllDatabases() {
                 [&, beforeImage, recordLsn](const std::string& tableName, uint32_t blockNum,
                                       uint32_t forkNum, const char* pageData,
                                       size_t pageLen) {
-                    return redoPageImage(dbname,
-                                         resolvedHeapName.empty() ? tableName : resolvedHeapName,
-                                         blockNum, pageData,
-                                         pageLen, recordLsn, beforeImage, forkNum, undoUncommitted);
+                    const auto& name = resolvedHeapName.empty() ? tableName : resolvedHeapName;
+                    const auto& schema = replaySchema(name);
+                    if (schema.tablename != name) return false;
+                    return redoPageImage(dbname, schema, blockNum, pageData, pageLen,
+                                         recordLsn, beforeImage, forkNum, undoUncommitted);
                 },
                 [](const std::string&, uint32_t, uint32_t, uint16_t,
                    const char*, size_t) { return true; },

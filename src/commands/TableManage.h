@@ -2531,7 +2531,7 @@ private:
     void markPageDirtyAndLsn(PageAllocator* pa, uint32_t pageId, Lsn lsn, uint32_t formatVersion);
 
     // Redo a single WAL record.
-    bool redoPageImage(const std::string& dbname, const std::string& tablename,
+    bool redoPageImage(const std::string& dbname, const TableSchema& table,
                        uint32_t pageId, const char* pageData, size_t pageLen,
                        Lsn recordLsn, bool beforeImage, uint32_t forkNum,
                        bool undoUncommitted);

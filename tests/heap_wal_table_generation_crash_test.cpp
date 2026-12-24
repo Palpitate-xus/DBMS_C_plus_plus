@@ -26,9 +26,45 @@ static void ddlSnapshot(StorageEngine& engine, const std::string& database) {
     engine.markTransactionBackupDirty();
 }
 
+// More live relations than the replay cache holds, with the same names
+// but different physical layouts in a second database.
+static constexpr int replayTables = 35;
+static std::string replayName(int i) { return "stock_" + std::to_string(i); }
+
+static void writeReplayTables(StorageEngine& engine, const std::string& database, bool wide) {
+    assert(engine.createDatabase(database) == DBStatus::OK);
+    for (int i = 0; i < replayTables; ++i) {
+        auto table = schema(replayName(i));
+        if (wide) table.append(makeVarCharColumn("label", true, 24));
+        assert(engine.createTable(database, table) == DBStatus::OK);
+    }
+    const auto fill = [&](int start) {
+        for (int i = 0; i < replayTables; ++i) {
+            const auto id = std::to_string(start + i);
+            std::map<std::string, std::string> values{{"id", id}};
+            if (wide) values.emplace("label", "sku" + id);
+            assert(engine.insert(database, replayName(i), values) == DBStatus::OK);
+        }
+    };
+    assert(engine.beginTransaction(database) == DBStatus::OK);
+    fill(wide ? 100 : 200);
+    fill(wide ? 300 : 400);
+    assert(engine.commitTransaction() == DBStatus::OK);
+}
+
 static void writer(const std::string& scenario) {
     const std::string database = "__t_heap_wal_crash_" + scenario;
     StorageEngine engine;
+    if (scenario == "rotation") {
+        writeReplayTables(engine, database, false);
+        writeReplayTables(engine, database + "_wide", true);
+        assert(engine.beginTransaction(database) == DBStatus::OK);
+        for (int i = 0; i < replayTables; ++i) {
+            assert(engine.insert(database, replayName(i), {{"id", "999"}}) == DBStatus::OK);
+            assert(engine.getPageAllocator(database, replayName(i))->flush());
+        }
+        _exit(0);
+    }
     assert(engine.createDatabase(database) == DBStatus::OK);
     assert(engine.createTable(database, schema("items")) == DBStatus::OK);
     const uint64_t original = engine.getTableSchema(database, "items").physicalRelationId;
@@ -92,7 +128,7 @@ int main(int argc, char** argv) {
     assert(length > 0);
     executable[length] = '\0';
     const std::vector<std::string> scenarios = argc == 2
-        ? std::vector<std::string>{argv[1]} : std::vector<std::string>{"rename", "drop", "abort"};
+        ? std::vector<std::string>{argv[1]} : std::vector<std::string>{"rename", "drop", "abort", "rotation"};
     for (const std::string& scenario : scenarios) {
         const auto child = fork();
         assert(child >= 0);
@@ -106,7 +142,18 @@ int main(int argc, char** argv) {
         const std::string database = "__t_heap_wal_crash_" + std::string(scenario);
         StorageEngine recovered;
         assert(recovered.recoverAllDatabases());
-        if (std::string(scenario) == "abort") {
+        if (scenario == "rotation") {
+            for (int i = 0; i < replayTables; ++i) {
+                const auto name = replayName(i);
+                checkRows(recovered, database, name,
+                          {std::to_string(200 + i) + " ", std::to_string(400 + i) + " "});
+                const auto tags = recovered.query(database + "_wide", name, {}, {"label"});
+                const std::set<std::string> expected{"sku" + std::to_string(100 + i) + " ",
+                                                     "sku" + std::to_string(300 + i) + " "};
+                assert(tags.size() == 2);
+                assert(std::set<std::string>(tags.begin(), tags.end()) == expected);
+            }
+        } else if (std::string(scenario) == "abort") {
             assert(!recovered.tableExists(database, "archived"));
             checkRows(recovered, database, "items", {"99 "});
         } else {

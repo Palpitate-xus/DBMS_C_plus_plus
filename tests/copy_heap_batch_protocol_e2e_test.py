@@ -185,9 +185,8 @@ def run(test):
     command('SELECT * FROM copy_keys WHERE id = 3', [['3', 'c']])
 
     command('CREATE TABLE copy_sparse(id integer, body text) WITH (fillfactor=55)')
-    # Check committed index records on both sides of a checkpoint. Keep
-    # the uncommitted batch and the peer's committed row in the redo range.
-    command('CHECKPOINT')
+    # Retain the full log, including rolled-back imports. Recovery must
+    # handle repeated images of the same table before any checkpoint.
     load('copy_sparse', rows)
     command('BEGIN')
     load('copy_pages', rows, ready=b'T')
@@ -241,8 +240,15 @@ def run(test):
     command('ROLLBACK')
     command(inventory, fixed[:512] + peer_row)
 
+    # Also recover committed keys on both sides of a checkpoint.
+    command('CHECKPOINT')
     load('copy_inventory', new)
-    command(inventory, fixed[:512] + new + [['3000', 'other']])
+    if test.server:
+        test.runner.restart_ours_after_crash(test.server, client)
+        test.sock = test.server['sock']
+    command(inventory, fixed[:512] + new + peer_row)
+    for expected in (fixed[0], new[0], new[-1], peer_row[0]):
+        command(f'SELECT * FROM copy_inventory WHERE id = {expected[0]}', [expected])
 
 
 if __name__ == '__main__':
