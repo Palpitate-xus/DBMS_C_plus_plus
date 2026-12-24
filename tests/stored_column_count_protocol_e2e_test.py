@@ -4,6 +4,7 @@
 from contextlib import ExitStack
 from decimal import Decimal
 import json
+import re
 import socket
 from struct import pack
 import sys
@@ -386,6 +387,62 @@ def check_grouped_projection(wire, peer, *, check_plan):
     wire.command("RESET ROLE", "RESET")
 
 
+def check_heap_batches(wire, peer, server):
+    wire.command("CREATE TABLE batch_items(id integer, qty integer, label text)", "CREATE TABLE")
+    values = {i: (None if i % 7 == 0 else i - 200) for i in range(420)}
+    for start in range(0, len(values), 60):
+        rows = ",".join(f"({i},{values[i] if values[i] is not None else 'NULL'},'{('v' * 80)}')"
+                        for i in range(start, start + 60))
+        wire.command("INSERT INTO batch_items VALUES " + rows, "INSERT 0 60")
+    count = "SELECT count(*) AS n FROM batch_items"
+    aggregate = ("SELECT count(*) AS n,count(qty) AS present,sum(qty) AS total,"
+                 "min(qty) AS low,max(qty) AS high,count(*) FILTER (WHERE qty IS NULL) AS missing "
+                 "FROM batch_items WHERE id BETWEEN 25 AND 390")
+
+    def verify(model, ready=b"I"):
+        wire.query(count, rows=[(str(len(model)),)], fields=[("n", 20)], ready=ready)
+        selected = [v for i, v in model.items() if 25 <= i <= 390]
+        integers = [v for v in selected if v is not None]
+        expected = (len(selected), len(integers), sum(integers), min(integers), max(integers),
+                    len(selected) - len(integers))
+        wire.query(aggregate, rows=[tuple(map(str, expected))], ready=ready,
+                   fields=[("n", 20), ("present", 20), ("total", 20), ("low", 23),
+                           ("high", 23), ("missing", 20)])
+
+    verify(values)
+    if server:
+        for sql, mode in ((count, "visibleCount"), (aggregate, "fixedFields")):
+            frames = wire.send_statements("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + sql)
+            plan = [r[0].decode() for r in wire.client.data_row_values(frames)]
+            assert any("batchMode=" + mode in line for line in plan), plan
+            batches = re.search(r"heapBatches=([0-9]+)", " ".join(plan))
+            assert batches and 1 < int(batches[1]) < len(values), plan
+            assert any("TableScan" in line and "rows=420" in line for line in plan), plan
+
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    verify(values, b"T")
+    peer.command("DELETE FROM batch_items WHERE id BETWEEN 80 AND 219", "DELETE 140")
+    verify(values, b"T")
+    wire.command("COMMIT", "COMMIT")
+    current = {i: v for i, v in values.items() if not 80 <= i <= 219}
+    verify(current)
+    if server:
+        wire.command("CHECKPOINT", "CHECKPOINT")
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("UPDATE batch_items SET qty=-55 WHERE id=350", "UPDATE 1", b"T")
+    wire.command("DELETE FROM batch_items WHERE id=349", "DELETE 1", b"T")
+    changed = current.copy()
+    changed[350] = -55
+    del changed[349]
+    verify(changed, b"T")
+    if server:
+        runner.restart_ours_after_crash(server, wire.client)
+        wire.sock = server["sock"]
+    else:
+        wire.command("ROLLBACK", "ROLLBACK")
+    verify(current)
+
+
 def main():
     reference = "--reference18" in sys.argv
     client = runner.load_protocol_client()
@@ -411,6 +468,7 @@ def main():
         check_text_reductions(wire, peer, check_plan=not reference)
         check_integer_expressions(wire, peer, check_plan=not reference)
         check_grouped_projection(wire, peer, check_plan=not reference)
+        check_heap_batches(wire, peer, None if reference else server)
         print("Stored counts, grouped inputs, integer expressions and text-length reductions passed")
 
 

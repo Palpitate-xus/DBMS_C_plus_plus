@@ -2,7 +2,7 @@
 // before main, and that constructor may inspect or recover databases there.
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
-#include "commands/HeapScanCursor.h"
+#include "commands/HeapScanBatch.h"
 #include "storage/PageAllocator.h"
 #include <algorithm>
 #include <chrono>
@@ -19,7 +19,16 @@
 #include <vector>
 
 static thread_local bool failNext = false;
-void* operator new(std::size_t n) { if(failNext){failNext=false;throw std::bad_alloc();} if(void* p=std::malloc(n?n:1))return p;throw std::bad_alloc(); }
+static thread_local std::size_t failSize = 0;
+void* operator new(std::size_t n) {
+  if (failNext || (failSize && n == failSize)) {
+    failNext = false;
+    failSize = 0;
+    throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
 void* operator new[](std::size_t n) {return ::operator new(n);}
 void operator delete(void* p) noexcept {std::free(p);}
 void operator delete[](void* p) noexcept {std::free(p);}
@@ -104,6 +113,27 @@ int main(int argc,char** argv) {
   need(!engine.readRowByRid(pa,StorageEngine::encodeRid(page,65534),sentinel,table,&nullSentinel),"missing slot");
   need(sentinel=="unchanged" && nullSentinel==std::vector<bool>{true},"missing outputs");
   std::cout<<"normal_rows="<<expected.size()<<" distinct_pages="<<pages.size()<<" frames="<<pa->bufferPool()->getFrameInfo().size()<<std::endl;
+  if (argc == 1) {
+   // Warm the first page before targeting the executor's page-sized copy.
+   std::string warm;
+   need(engine.readRowByRid(pa, expected.front().rid, warm, table), "warm batch page");
+   need(pins(pa, page) == 0, "batch warm pin balance");
+   for (auto mode : {HeapScanBatch::Mode::Count, HeapScanBatch::Mode::Tuples}) {
+    auto source = engine.beginHeapScan(db, "rows", table);
+    auto* cursor = dynamic_cast<BatchHeapScanCursor*>(source.get());
+    need(cursor != nullptr, "expected page cursor");
+    HeapScanBatch batch(mode);
+    failSize = pa->pageSize();
+    bool threw = false;
+    try { cursor->nextPage(batch); } catch (const std::bad_alloc&) { threw = true; }
+    failSize = 0;
+    need(threw == (mode == HeapScanBatch::Mode::Tuples), "unexpected page allocation");
+    if (!threw) need(batch.visible && batch.page.empty(), "count should not copy a page");
+    need(pins(pa, page) == 0, "batch read leaked page pin");
+    need(engine.getLockManager().captureCheckpoint().pageModes.empty(), "batch read leaked page lock");
+   }
+   std::cout << "BATCH_PIN_TEST_PASS\n";
+  }
   if(argc==1 || (argc==2 && std::string(argv[1])=="visible")) {
    const auto visibleRow=std::find_if(expected.begin(),expected.end(),[](const auto& value){return !value.nulls[1] && value.data.size()>32;});
    need(visibleRow!=expected.end(),"no non-NULL visible payload");const auto& row=*visibleRow;

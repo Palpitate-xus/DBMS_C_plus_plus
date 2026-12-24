@@ -11,7 +11,7 @@
 #include "TableManage.h"
 #include "commands/TriggerTransitionScope.h"
 #include "expression/ArrayDatumInput.h"
-#include "commands/HeapScanCursor.h"
+#include "commands/HeapScanBatch.h"
 #include "commands/CreatedDatabaseCatalog.h"
 #include "commands/CreateTableUndo.h"
 #include "commands/StoredRowNull.h"
@@ -11430,20 +11430,30 @@ bool StorageEngine::forEachRowUsingSchema(
 }
 
 namespace {
-class PageHeapScanCursor final : public HeapScanCursor {
-    std::function<bool(std::vector<HeapScanRow>&)> readPage_;
+class PageHeapScanCursor final : public BatchHeapScanCursor {
+    using Reader = std::function<bool(std::vector<HeapScanRow>&, HeapScanBatch*)>;
+    Reader readPage_;
     std::vector<HeapScanRow> rows_;
     size_t position_ = 0;
     bool eof_ = false;
 public:
-    explicit PageHeapScanCursor(std::function<bool(std::vector<HeapScanRow>&)> reader)
+    explicit PageHeapScanCursor(Reader reader)
         : readPage_(std::move(reader)) {}
+    bool nextPage(HeapScanBatch& batch) override {
+        checkForQueryInterrupt();
+        if (position_ != rows_.size())
+            throw DbError("XX000", "cannot switch to batch scan in the middle of a page");
+        batch.visible = 0;
+        batch.tuples.clear();
+        if (!eof_) eof_ = !readPage_(rows_, &batch);
+        return !eof_;
+    }
     bool next(HeapScanRow& row) override {
         checkForQueryInterrupt();
         while (position_ == rows_.size()) {
             if (eof_) return false;
             rows_.clear(); position_ = 0;
-            if (!readPage_(rows_)) { eof_ = true; return false; }
+            if (!readPage_(rows_, nullptr)) { eof_ = true; return false; }
         }
         row = std::move(rows_[position_++]);
         return true;
@@ -11481,7 +11491,7 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
                                          autocommitView, commandInternalView);
     noteScanSiread(dbname, tablename);
     if (sample && sample->cutoff == 0)
-        return std::make_unique<PageHeapScanCursor>([](auto&) { return false; });
+        return std::make_unique<PageHeapScanCursor>([](auto&, auto*) { return false; });
     struct State {
         std::shared_ptr<PageAllocator> allocator;
         TableSchema schema;
@@ -11529,7 +11539,8 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
     state->view = *view;
     return std::make_unique<PageHeapScanCursor>(
         [this, state, dbname, tablename, partitioned,
-         sample = sample ? std::optional<HeapSample>(*sample) : std::nullopt](std::vector<HeapScanRow>& rows) {
+         sample = sample ? std::optional<HeapSample>(*sample) : std::nullopt](
+                std::vector<HeapScanRow>& rows, HeapScanBatch* batch) {
             checkForQueryInterrupt();
             if (state->limited) {
                 while (state->range < state->ranges.size() &&
@@ -11565,6 +11576,8 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
                 current.currentTxnId == state->view.creatorTxnId)
                 state->view.comboCommandIds.insert(current.readView.comboCommandIds.begin(),
                                                    current.readView.comboCommandIds.end());
+            const bool serializable = current.inTransaction && current.txnDB == dbname &&
+                current.txnIsolationLevel == IsolationLevel::SERIALIZABLE;
             HeapPageGuard guard{lockManager_, *state->allocator, dbname, tablename, pageId};
             if (!guard.acquireShared()) throw DbError("55P03", "could not obtain heap page lock");
             char* buffer = state->allocator->fetchPage(pageId);
@@ -11585,9 +11598,19 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
                         table, bytes + offset, length - offset, castHeapHeader(bytes))) {
                     throw DbError("XX001", "partition tuple NULL bitmap unavailable");
                 }
+                const auto rid = encodeRid(pageId, slotId);
+                if (serializable) noteScanSiread(dbname, tablename, rid);
+                if (batch) {
+                    if (batch->mode == HeapScanBatch::Mode::Tuples) {
+                        if (!batch->visible)
+                            batch->page.assign(buffer, buffer + state->allocator->pageSize());
+                        batch->tuples.push_back({static_cast<size_t>(bytes - buffer), length, offset});
+                    }
+                    ++batch->visible;
+                    return;
+                }
                 HeapScanRow row;
-                row.rid = encodeRid(pageId, slotId);
-                noteScanSiread(dbname, tablename, row.rid);
+                row.rid = rid;
                 row.data.assign(bytes + offset, length - offset);
                 row.nulls.assign(table.len(), false);
                 if (usesHeapTupleHeader(table.formatVersion))

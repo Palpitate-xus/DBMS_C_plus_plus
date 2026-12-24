@@ -39,7 +39,8 @@
 #include "executor/WindowKernel.h"
 #include "executor/WindowAggregateState.h"
 #include "commands/StoredRowNull.h"
-#include "commands/HeapScanCursor.h"
+#include "commands/HeapScanBatch.h"
+#include "storage/HeapTupleHeader.h"
 #include "network/SimpleQueryResultScope.h"
 #include "common/DbError.h"
 #include "common/PgLsnCodec.h"
@@ -4402,6 +4403,30 @@ bool matchesIntegerIntervals(const StorageEngine::IntegerPartitionFilter& filter
     return found != filter.intervals.end() && value >= found->first;
 }
 
+// Both ordinary rows and page batches read fixed-width predicates from the
+// physical bytes. A missing value means the stored field could not be read.
+static std::optional<bool> matchesFixedPredicate(const StoredPredicate& predicate,
+        std::string_view row, bool isNull) {
+    using Input = StoredPredicate::Input;
+    if (predicate.readsOnlyNullness()) return isNull == (predicate.input == Input::IsNull);
+    if (predicate.input == Input::IntegerRanges) {
+        const auto& filter = std::get<StorageEngine::IntegerPartitionFilter>(predicate.constant);
+        if (isNull) return filter.matchesNull;
+        const auto actual = predicate.integer->read(row);
+        if (!actual) return {};
+        return matchesIntegerIntervals(filter, *actual);
+    }
+    if (isNull) return false;
+    const auto actual = predicate.integer->read(row);
+    if (!actual) return {};
+    if (predicate.input == Input::IntegerOutsideRange) {
+        const auto [lower, upper] = std::get<IntegerInterval>(predicate.constant);
+        return *actual < lower || *actual > upper;
+    }
+    const auto expected = std::get<int64_t>(predicate.constant);
+    return matchesStoredComparison(predicate.comparison, (*actual > expected) - (*actual < expected));
+}
+
 static std::optional<bool> storedPredicatesMatch(const StoredPredicates& predicates,
         StorageEngine& engine, const std::string& database, const TableSchema& schema,
         const std::string& row, const std::vector<bool>& nulls) {
@@ -4410,35 +4435,12 @@ static std::optional<bool> storedPredicatesMatch(const StoredPredicates& predica
     std::optional<detail::ScopedStoredRowNullBitmap> bitmap;
     for (const auto& predicate : predicates) {
         const bool isNull = nulls[predicate.column];
-        if (predicate.input == Input::IsNull || predicate.input == Input::IsNotNull) {
-            if (isNull != (predicate.input == Input::IsNull)) return false;
-            continue;
-        }
-        if (predicate.input == Input::IntegerRanges) {
-            const auto& filter = std::get<StorageEngine::IntegerPartitionFilter>(predicate.constant);
-            if (isNull) {
-                if (!filter.matchesNull) return false;
-                continue;
-            }
-            const auto actual = predicate.integer->read(row);
-            if (!actual) return {};
-            if (!matchesIntegerIntervals(filter, *actual)) return false;
+        if (predicate.readsOnlyNullness() || predicate.integer) {
+            const auto match = matchesFixedPredicate(predicate, row, isNull);
+            if (!match || !*match) return match;
             continue;
         }
         if (isNull) return false;
-        if (predicate.integer) {
-            const auto actual = predicate.integer->read(row);
-            if (!actual) return {};
-            if (predicate.input == Input::IntegerOutsideRange) {
-                const auto [lower, upper] = std::get<IntegerInterval>(predicate.constant);
-                if (*actual >= lower && *actual <= upper) return false;
-                continue;
-            }
-            const auto expected = std::get<int64_t>(predicate.constant);
-            if (!matchesStoredComparison(predicate.comparison, (*actual > expected) - (*actual < expected)))
-                return false;
-            continue;
-        }
         if (!bitmap) bitmap.emplace(schema, nulls);
         const auto value = engine.extractColumnValue(row, schema, predicate.column, database, false);
         if (predicate.input == Input::Text) {
@@ -7376,7 +7378,8 @@ struct StoredIntegerExpression {
             (!left || left->matches(schema)) && (!right || right->matches(schema));
     }
 
-    std::optional<int64_t> read(const std::string& row, const std::vector<bool>& nulls) const {
+    template<class Nulls>
+    std::optional<int64_t> read(std::string_view row, const Nulls& nulls) const {
         if (field) {
             if (ordinal >= nulls.size()) throw DbError("XX001", "could not read stored integer null bitmap");
             if (nulls[ordinal]) return {};
@@ -7566,6 +7569,8 @@ class PreparedStoredAggregateOp final : public Operator {
     std::vector<StoredHeapAggregate> aggregates_;
     std::vector<size_t> textColumns_;
     bool countOnly_, nullChecksOnly_, storedInputsOnly_;
+    std::optional<HeapScanBatch::Mode> batchMode_;
+    size_t heapBatches_ = 0;
     std::vector<bool> impossibleFilters_;
     RowContext result_;
     bool opened_ = false, stored_ = false, emitted_ = false, emptyInput_ = false;
@@ -7604,6 +7609,103 @@ class PreparedStoredAggregateOp final : public Operator {
             ? selected.logical->size() : *selected.characters;
         if (length > INT32_MAX) throw DbError("22003", "text length out of range");
         return static_cast<int64_t>(length);
+    }
+
+    using Reduction = integer_reduction_detail::State;
+    static void accumulateValue(Reduction& reduction, StoredHeapAggregateKind kind, int64_t value) {
+        using Kind = StoredHeapAggregateKind;
+        switch (kind) {
+        case Kind::Sum:
+        case Kind::Average: reduction.value += value; break;
+        case Kind::Minimum:
+            if (!reduction.count || value < reduction.value) reduction.value = value;
+            break;
+        case Kind::Maximum:
+            if (!reduction.count || value > reduction.value) reduction.value = value;
+            break;
+        case Kind::Count: break;
+        }
+    }
+
+    struct TupleNulls {
+        const TableSchema& schema;
+        const HeapTupleHeaderData* tuple;
+        size_t size() const { return schema.len(); }
+        bool operator[](size_t column) const {
+            return schema.cols[column].isNull && dbms::isNull(tuple, static_cast<int>(column));
+        }
+    };
+
+    void reduceTuple(std::string_view row, const TupleNulls& nulls, std::vector<Reduction>& reductions) const {
+        const auto matches = [&](const StoredPredicates& predicates) {
+            for (const auto& predicate : predicates) {
+                const auto match = matchesFixedPredicate(predicate, row, nulls[predicate.column]);
+                if (!match) throw DbError("XX001", "could not read stored aggregate predicate");
+                if (!*match) return false;
+            }
+            return true;
+        };
+        if (!matches(where_)) return;
+        for (size_t i = 0; i < aggregates_.size(); ++i) {
+            const auto& aggregate = aggregates_[i];
+            if (impossibleFilters_[i] || !matches(aggregate.filter)) continue;
+            if (aggregate.integerExpression) {
+                const auto value = aggregate.integerExpression->read(row, nulls);
+                if (!value) continue;
+                accumulateValue(reductions[i], aggregate.kind, *value);
+            } else if (aggregate.input) {
+                const auto value = std::get<StoredIntegerField>(aggregate.input->read).read(row);
+                if (!value) throw DbError("XX001", "could not read stored integer aggregate input");
+                accumulateValue(reductions[i], aggregate.kind, *value);
+            }
+            reductions[i].increment();
+        }
+    }
+
+    void reducePages(BatchHeapScanCursor& cursor, std::vector<Reduction>& reductions) {
+        const bool plainCount = countOnly_ && where_.empty() &&
+            std::all_of(aggregates_.begin(), aggregates_.end(),
+                        [](const auto& aggregate) { return aggregate.filter.empty(); });
+        HeapScanBatch batch(plainCount ? HeapScanBatch::Mode::Count : HeapScanBatch::Mode::Tuples);
+        batchMode_ = batch.mode;
+        const bool instrument = instrumentation() != Instrumentation::Disabled;
+        // Charge the page read once. Keep the existing logical row and EOF
+        // counts for consumers of EXPLAIN ANALYZE and table scan statistics.
+        const auto recordRow = [this] {
+            NextInstrument tuple(scan_);
+            tuple.emitted = true;
+        };
+        for (;;) {
+            {
+                OpenInstrument read(scan_);
+                if (!cursor.nextPage(batch)) break;
+            }
+            if (!batch.visible) continue;
+            ++heapBatches_;
+            if (plainCount) {
+                for (auto& reduction : reductions) {
+                    if (batch.visible > static_cast<uint64_t>(INT64_MAX - reduction.count))
+                        throw DbError("22003", "aggregate count out of range");
+                    reduction.count += static_cast<int64_t>(batch.visible);
+                }
+                scan_->pos_ += batch.visible;
+                if (instrument) {
+                    for (size_t i = 0; i < batch.visible; ++i) recordRow();
+                }
+                continue;
+            }
+            for (const auto& item : batch.tuples) {
+                checkForQueryInterrupt();
+                const char* bytes = batch.page.data() + item.offset;
+                ++scan_->pos_;
+                if (instrument) recordRow();
+                reduceTuple({bytes + item.payload, item.length - item.payload},
+                            {scan_->tbl_, castHeapHeader(bytes)}, reductions);
+            }
+        }
+        NextInstrument eof(scan_);
+        recordTableScan(scan_->dbname_, scan_->tablename_, scan_->pos_, false, !scan_->prunedPartitions_);
+        scan_->statsRecorded_ = true;
     }
 
 public:
@@ -7646,6 +7748,8 @@ public:
         if (opened_) close();
         clearError();
         emitted_ = stored_ = emptyInput_ = false;
+        batchMode_.reset();
+        heapBatches_ = 0;
         opened_ = true;
         if (!fallback_->open()) return propagateChildError(fallback_.get(), "stored aggregate input failed");
         // The index reader checked the requested layout and copied each
@@ -7693,7 +7797,13 @@ public:
                 return indexed ? secondary_->next(row) :
                     scan_->nextRow(row, nullptr, nullptr, nullptr, nullChecksOnly_, storedInputsOnly_);
             };
-            while (!emptyInput_ && nextRow()) {
+            // A page copy is sufficient for fixed-width fields and null tests.
+            // Text, policy, grouped and index inputs retain their own readers.
+            auto* batch = !emptyInput_ && !indexed && storedInputsOnly_ && textColumns_.empty() &&
+                    !scan_->groupedIntegerFiltersActive_
+                ? dynamic_cast<BatchHeapScanCursor*>(scan_->cursor_.get()) : nullptr;
+            if (batch) reducePages(*batch, reductions);
+            while (!batch && !emptyInput_ && nextRow()) {
                 checkForQueryInterrupt();
                 const auto& bitmap = indexed ? secondary_->storedNulls() : scan_->lastNulls_;
                 const auto match = [&](const StoredPredicates& predicates) -> std::optional<bool> {
@@ -7738,22 +7848,11 @@ public:
                     }
                     if (!*selected) continue;
                     auto& reduction = reductions[i];
-                    using Kind = StoredHeapAggregateKind;
                     if (aggregate.input || aggregate.integerExpression) {
                         const auto value = aggregate.integerExpression ? aggregate.integerExpression->read(row, bitmap) :
                             std::optional<int64_t>(readInput(*aggregate.input, schema, row, bitmap, texts));
                         if (!value) continue;
-                        switch (aggregate.kind) {
-                        case Kind::Sum:
-                        case Kind::Average: reduction.value += *value; break;
-                        case Kind::Minimum:
-                            if (!reduction.count || *value < reduction.value) reduction.value = *value;
-                            break;
-                        case Kind::Maximum:
-                            if (!reduction.count || *value > reduction.value) reduction.value = *value;
-                            break;
-                        case Kind::Count: break;
-                        }
+                        accumulateValue(reduction, aggregate.kind, *value);
                     }
                     reduction.increment();
                 }
@@ -7806,6 +7905,10 @@ public:
     }
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         if (emptyInput_) return {{"emptyInput", "true"}};
+        if (batchMode_) return {
+            {"batchMode", *batchMode_ == HeapScanBatch::Mode::Count ? "visibleCount" : "fixedFields"},
+            {"heapBatches", std::to_string(heapBatches_)}
+        };
         return {};
     }
     std::vector<Operator*> preparedPlanChildren() const override {

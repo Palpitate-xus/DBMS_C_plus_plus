@@ -1,5 +1,7 @@
 #include "executor/ExecutionPlan.h"
 #include "catalog/type_registry.h"
+#include "commands/HeapScanBatch.h"
+#include "storage/HeapTupleHeader.h"
 #include "test_utils.h"
 
 #include <cassert>
@@ -104,6 +106,38 @@ int main() {
     const bool released = interrupted && canWritePage(interrupted);
     check("throwing range callback releases its page", released);
     if (!released && interrupted) locks.pageUnlock(database, schema.tablename, interrupted);
+
+    for (const auto mode : {HeapScanBatch::Mode::Count, HeapScanBatch::Mode::Tuples}) {
+        auto cursor = g_engine.beginHeapScan(database, schema.tablename, schema);
+        auto* pages = dynamic_cast<BatchHeapScanCursor*>(cursor.get());
+        assert(pages);
+        HeapScanBatch batch(mode);
+        size_t visible = 0, nonempty = 0;
+        while (pages->nextPage(batch)) {
+            if (!batch.visible) continue;
+            ++nonempty;
+            if (mode == HeapScanBatch::Mode::Count) {
+                assert(batch.page.empty() && batch.tuples.empty());
+                visible += batch.visible;
+                continue;
+            }
+            assert(batch.tuples.size() == batch.visible);
+            for (const auto& item : batch.tuples) {
+                assert(item.offset + item.length <= batch.page.size() && item.payload <= item.length);
+                const char* tuple = batch.page.data() + item.offset;
+                const auto* header = castHeapHeader(tuple);
+                assert(header->t_hoff == item.payload);
+                assert(dbms::isNull(header, 1) == !payload(visible).has_value());
+                const std::string row(tuple + item.payload, item.length - item.payload);
+                assert(g_engine.extractColumnValue(row, schema, 0, database) == std::to_string(visible));
+                ++visible;
+            }
+        }
+        check("batch counts all pages", nonempty > 1 && visible == count);
+        check("batch does not retain page locks", canWritePage(1));
+        check("batch EOF clears the previous selection",
+              !pages->nextPage(batch) && batch.visible == 0 && batch.tuples.empty());
+    }
 
     TableScanOp scan(&g_engine, database, schema.tablename);
     const auto before = liveBytes();
