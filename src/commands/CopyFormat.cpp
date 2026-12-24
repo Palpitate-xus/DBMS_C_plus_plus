@@ -1052,6 +1052,39 @@ CopyRowWriter::CopyRowWriter(StorageEngine& storage, const std::string& db,
         domainSyntax = std::make_shared<LocalExpressionSyntax>();
 }
 
+void CopyRowWriter::beginStatement() {
+    // File COPY may already be inside execute()'s command. Wire COPY
+    // needs one snapshot for all frames, including an empty stream.
+    const auto* view = engine.getCurrentReadView();
+    if (view && !view->commandIdVisibility) {
+        if (!engine.beginSqlCommand())
+            throw DbError("XX000", "could not start COPY command");
+        ownsCommand = true;
+    }
+    if (table.partitionType == TableSchema::PartitionType::None)
+        engine.beginInsertStatementTriggers(database, table, batchSchema);
+}
+
+void CopyRowWriter::finishStatement() {
+    engine.finishInsertStatementTriggers(batchSchema);
+    if (!ownsCommand) return;
+    ownsCommand = false;
+    if (!engine.finishSqlCommand())
+        throw DbError("XX000", "could not finish COPY command");
+    const auto status = engine.validateImmediateForeignKeyChecks();
+    if (status != DBStatus::OK)
+        throw DbError(sqlstateForDBStatus(status), "COPY constraint validation failed");
+}
+
+void CopyRowWriter::abortStatement() {
+    // The caller rolls back the savepoint. Never fire queued AFTER
+    // triggers or finish the caller's command while unwinding.
+    if (ownsCommand) {
+        ownsCommand = false;
+        engine.finishSqlCommand();
+    }
+}
+
 void CopyRowWriter::insert(CopyFields& fields, uint64_t lineNumber, CopyRowCount& result,
                            const std::function<void(const std::string&)>& notice,
                            std::exception_ptr fieldError) {

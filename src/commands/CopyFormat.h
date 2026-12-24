@@ -101,6 +101,12 @@ struct CopyRowCount {
 class CopyRowWriter {
 public:
     CopyRowWriter(StorageEngine&, const std::string& database, const CopyPlan&, const TableSchema&);
+    ~CopyRowWriter() { abortStatement(); }
+    CopyRowWriter(const CopyRowWriter&) = delete;
+    CopyRowWriter& operator=(const CopyRowWriter&) = delete;
+    void beginStatement();
+    void finishStatement();
+    void abortStatement();
     void insert(CopyFields&, uint64_t lineNumber, CopyRowCount&,
                 const std::function<void(const std::string&)>& notice,
                 std::exception_ptr fieldError = {});
@@ -113,6 +119,7 @@ private:
     bool hasNumericInput = false;
     std::shared_ptr<LocalExpressionSyntax> domainSyntax;
     std::map<size_t, std::string> copyTableChecks;
+    bool ownsCommand = false;
     StorageEngine::InsertBatchSchema batchSchema{true};
 };
 

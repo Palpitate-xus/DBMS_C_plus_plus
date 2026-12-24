@@ -29,6 +29,7 @@
 #include "commands/ViewWriteShape.h"
 #include "commands/CopyRelation.h"
 #include "commands/CopyFormat.h"
+#include "process/SqlExecutionDepth.h"
 #include "commands/CopyBinary.h"
 #include "executor/ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
@@ -6382,27 +6383,6 @@ bool validateCopyPlan(CopyPlan& plan, Session& session, TableSchema& table) {
                   "cannot execute COPY FROM in a read-only transaction");
         return false;
     }
-    if (plan.direction == CopyDirection::From) {
-        std::vector<StorageEngine::Trigger> before;
-        std::vector<StorageEngine::Trigger> after;
-        if (!g_engine.tryGetTriggers(session.currentDB, plan.physicalTable,
-                                     "before", "insert", before) ||
-            !g_engine.tryGetTriggers(session.currentDB, plan.physicalTable,
-                                     "after", "insert", after)) {
-            copyError(plan, "XX001", "could not read COPY target triggers");
-            return false;
-        }
-        const auto unsupportedStatementTrigger = [](const auto& trigger) {
-            return trigger.enabled && !trigger.forEachRow;
-        };
-        if (std::any_of(before.begin(), before.end(),
-                        unsupportedStatementTrigger) ||
-            std::any_of(after.begin(), after.end(),
-                        unsupportedStatementTrigger)) {
-            copyUnsupported(plan, "FROM with statement-level triggers");
-            return false;
-        }
-    }
     return true;
 }
 
@@ -6556,6 +6536,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
         session.interruptState->cancelRequested.store(
             false, std::memory_order_release);
         interruptGuard.suspendForCleanup();
+        writer.abortStatement();
         // The frontend may stop sending CopyData as soon as it sees this
         // error. Release aborted transaction resources before responding,
         // not after waiting for CopyDone or Sync from that frontend.
@@ -6579,6 +6560,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
     const auto handleInput = [&](auto&& read) {
         try {
             checkCopyInterrupt();
+            dbms::ScopedSqlExecutionDepth depth;
             read();
         } catch (const DbError& error) {
             fail(error.sqlState(), error.message());
@@ -6591,6 +6573,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
         insertFields(fields, lineNumber);
     };
 
+    handleInput([&] { writer.beginStatement(); });
     while (result.transportOk) {
         PgFrontendMessage message;
         std::string protocolError;
@@ -6650,6 +6633,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
                     if (binary) binary->finish();
                     else if (csv) csv->finish(insertRecord);
                     else text->finish(insertRecord);
+                    writer.finishStatement();
                 });
             }
             result.success = result.error.empty();

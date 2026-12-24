@@ -8,6 +8,7 @@
 #include "parser/BetweenSyntax.h"
 #include "commands/CopyRelation.h"
 #include "commands/CopyFile.h"
+#include "process/SqlExecutionDepth.h"
 #include "commands/StoredZonedClockPredicate.h"
 #include "commands/StoredRecordArrayLock.h"
 #include "catalog/type_catalog.h"
@@ -252,7 +253,7 @@ StorageEngine g_engine;
 // Recursive SELECT helpers call execute() as well.  Structured statement
 // results must only be published by the outer statement, never by a nested
 // subquery that happens to use the same execution path.
-static thread_local unsigned executeDepth = 0;
+using dbms::executeDepth;
 static thread_local string* pendingExplainOutput = nullptr;
 static thread_local unsigned pendingExplainDepth = 0;
 static thread_local bool preparingInheritedGroupExplain = false;

@@ -597,6 +597,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/copy_text_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/copy_encoding_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/copy_data_batch_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/copy_insert_statement_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/copy_binary_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/copy_binary_array_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/copy_binary_geometry_protocol_e2e_test.py)

@@ -42,6 +42,7 @@ CopyRowCount importCopyFile(std::istream& input, StorageEngine& engine, Session&
     if (plan.binary) binary.emplace(plan, &writer);
     else if (plan.csv) csv.emplace(plan);
     else text.emplace(plan);
+    writer.beginStatement();
     while (input) {
         checkForQueryInterrupt();
         input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
@@ -60,6 +61,7 @@ CopyRowCount importCopyFile(std::istream& input, StorageEngine& engine, Session&
     if (binary) binary->finish();
     else if (csv) csv->finish(insert);
     else text->finish(insert);
+    writer.finishStatement();
     return count;
 }
 
