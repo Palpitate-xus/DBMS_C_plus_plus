@@ -39,6 +39,7 @@ struct CopyPlan {
     std::optional<std::string> querySql;
     std::optional<std::string> whereSql;
     StorageEngine::CopyInputOrder::Predicate predicate;
+    bool integerRangePredicate = false;
     std::string relation;
     std::string physicalTable;
     bool systemPgType = false;

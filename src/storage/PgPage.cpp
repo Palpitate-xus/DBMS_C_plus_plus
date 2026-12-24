@@ -237,7 +237,21 @@ bool PgPage::insertHeapTuple(const char* data, size_t len, PageId pageId, Offset
     return insertInternal(data, len, linePtr, &pageId);
 }
 
-bool PgPage::insertInternal(const char* data, size_t len, OffsetNumber& linePtr, const PageId* selfPage) {
+size_t PgPage::insertHeapTuples(const std::string* rows, size_t count, PageId pageId,
+                                size_t reserve, OffsetNumber* slots) {
+    size_t added = 0;
+    for (; added < count; ++added) {
+        const auto& row = rows[added];
+        if (row.size() < sizeof(HeapTupleHeaderData)) break;
+        if (added && (freeSpace() < reserve || row.size() > freeSpace() - reserve)) break;
+        if (!insertInternal(row.data(), row.size(), slots[added], &pageId, false)) break;
+    }
+    if (added) writeChecksum();
+    return added;
+}
+
+bool PgPage::insertInternal(const char* data, size_t len, OffsetNumber& linePtr,
+                            const PageId* selfPage, bool checksum) {
     if (len == 0 || len > PAGE_SIZE - sizeof(PageHeaderData) - sizeof(ItemIdData)) {
         return false;
     }
@@ -265,7 +279,7 @@ bool PgPage::insertInternal(const char* data, size_t len, OffsetNumber& linePtr,
 
     if (appendSlot) h->pd_lower += sizeof(ItemIdData);
     linePtr = slot;
-    writeChecksum();
+    if (checksum) writeChecksum();
     return true;
 }
 

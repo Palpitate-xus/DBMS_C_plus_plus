@@ -888,6 +888,10 @@ public:
         bool materializedPopulation_ = false;
         bool statementHandlesFailure_ = false;
         bool rowSuppressed_ = false;
+        friend class CopyRowWriter;
+        bool bufferCopy_ = false;
+        size_t copyBytes_ = 0;
+        std::vector<std::string> copyTuples_;
         std::shared_ptr<InsertTriggerStatement> triggerStatement_;
 
     public:
@@ -2791,6 +2795,10 @@ private:
         ItemPointer destination{};
         uint32_t fork = 0;
     };
+    DBStatus placeInsertPage(const std::string& database, const TableSchema& table,
+        PageAllocator& allocator, uint32_t fork, const std::string* tuples, size_t count,
+        uint32_t& pageId, uint16_t* slots, size_t& inserted);
+    DBStatus flushCopyTuples(InsertBatchSchema& batch);
     DBStatus insertInternal(
         const std::string& dbname, const std::string& tablename,
         const std::map<std::string, std::string>& values,

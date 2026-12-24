@@ -718,6 +718,7 @@ void bindCopyPredicate(CopyPlan& plan, StorageEngine& engine, const Session& ses
         if (!column.isArray && !column.isUnsigned && column.domainName.empty() &&
             column.enumValues.empty()) {
             if (auto filter = boundIntegerPredicate(condition, *key, query.get())) {
+                plan.integerRangePredicate = true;
                 plan.predicate = [name = column.dataName, ranges = std::move(*filter),
                                   fallback = std::move(evaluate)](const auto& values, const auto& nulls) {
                     const auto value = values.find(name);
@@ -730,6 +731,7 @@ void bindCopyPredicate(CopyPlan& plan, StorageEngine& engine, const Session& ses
             }
         }
     }
+    plan.integerRangePredicate = false;
     plan.predicate = std::move(evaluate);
 }
 
@@ -1192,8 +1194,11 @@ void CopyRowWriter::beginStatement() {
             throw DbError("XX000", "could not start COPY command");
         ownsCommand = true;
     }
-    if (table.partitionType == TableSchema::PartitionType::None)
+    if (table.partitionType == TableSchema::PartitionType::None) {
         engine.beginInsertStatementTriggers(database, table, batchSchema);
+        // Predicates can run SQL that depends on previous rows.
+        batchSchema.bufferCopy_ = !plan.legacyFile && (!plan.predicate || plan.integerRangePredicate);
+    }
 }
 
 void CopyRowWriter::finishStatement() {

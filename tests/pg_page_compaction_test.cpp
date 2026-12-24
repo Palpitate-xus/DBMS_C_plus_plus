@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <random>
 #include <vector>
 
 using namespace dbms;
@@ -116,7 +117,45 @@ static void redirectIdentity() {
     std::cout << "[PAGE COMPACTION] HOT redirect preserved\n";
 }
 
+static void compareHeapBatch() {
+    std::mt19937 rng(731);
+    for (unsigned attempt = 0; attempt < 240; ++attempt) {
+        std::array<char, PgPage::PAGE_SIZE> expected{}, actual{};
+        PgPage single(expected.data()), batch(actual.data());
+        single.init(41);
+        for (unsigned i = 0; i < attempt % 30; ++i) {
+            const auto bytes = tuple(i);
+            OffsetNumber slot = 0;
+            assert(single.insertHeapTuple(bytes.data(), bytes.size(), 41, slot));
+        }
+        for (OffsetNumber slot = 1; slot <= single.numLinePointers(); slot += 3)
+            assert(single.remove(slot));
+        if (attempt % 2) single.compact();
+        actual = expected;
+
+        std::vector<std::string> rows;
+        for (unsigned i = 0; i < 120; ++i) {
+            const auto bytes = tuple(i + 1000);
+            rows.emplace_back(bytes.begin(), bytes.end());
+            rows.back().append(rng() % (attempt % 2 ? 200 : 1100), 'q');
+        }
+        const size_t reserve = attempt % 4 * 1024;
+        if (attempt % 5 == 0) rows[attempt % 13].resize(1);
+        if (attempt % 11 == 0) rows[0].resize(PgPage::PAGE_SIZE);
+        std::vector<OffsetNumber> slots(rows.size()), reference(rows.size());
+        size_t count = 0;
+        for (const auto& row : rows) {
+            if (count && single.freeSpace() < reserve + row.size()) break;
+            if (!single.insertHeapTuple(row.data(), row.size(), 41, reference[count])) break;
+            ++count;
+        }
+        assert(batch.insertHeapTuples(rows.data(), rows.size(), 41, reserve, slots.data()) == count);
+        assert(slots == reference && expected == actual && batch.isValid(41));
+    }
+}
+
 int main() {
+    compareHeapBatch();
     for (int initial : {258, 270, 272, 257, 1})
         for (int deletion = 0; deletion < 5; ++deletion)
             exercise(initial, deletion);

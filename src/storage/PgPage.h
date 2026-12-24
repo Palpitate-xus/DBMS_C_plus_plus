@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cassert>
+#include <string>
 
 namespace dbms {
 
@@ -97,6 +98,9 @@ public:
     bool insert(const char* data, size_t len, OffsetNumber& linePtr);
     // Set the new heap tuple's self ctid from the slot actually chosen.
     bool insertHeapTuple(const char* data, size_t len, PageId pageId, OffsetNumber& linePtr);
+    // Insert a fitting prefix into a private page selected for the first tuple.
+    size_t insertHeapTuples(const std::string* rows, size_t count, PageId pageId,
+                            size_t reserve, OffsetNumber* slots);
 
     // 删除一行（标记为 unused，空间不回收，等待 VACUUM）
     bool remove(OffsetNumber linePtr);
@@ -188,7 +192,8 @@ public:
 
 private:
     char* buf_;
-    bool insertInternal(const char* data, size_t len, OffsetNumber& linePtr, const PageId* selfPage);
+    bool insertInternal(const char* data, size_t len, OffsetNumber& linePtr, const PageId* selfPage,
+                        bool checksum = true);
 
     // lp_flags 辅助
     static uint16_t getLpFlags(const ItemIdData* id) {

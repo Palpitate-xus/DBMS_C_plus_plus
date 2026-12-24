@@ -8431,6 +8431,15 @@ bool StorageEngine::beginInsertStatementTriggers(const std::string& database,
 }
 
 void StorageEngine::finishInsertStatementTriggers(InsertBatchSchema& batch, bool reachedEnd) {
+    if (!batch.copyTuples_.empty()) {
+        const auto& statement = *batch.triggerStatement_;
+        if (!lockDataRelation(statement.database, statement.relation, LockManager::LockMode::IntentExclusive))
+            throw DbError("55P03", "could not lock COPY target");
+        ResourceUnlockGuard lock(lockManager_, statement.relation);
+        const auto status = flushCopyTuples(batch);
+        if (status != DBStatus::OK)
+            throw DbError(sqlstateForDBStatus(status), "could not write buffered COPY rows");
+    }
     auto scope = std::move(batch.triggerStatement_);
     if (!scope) return;
     for (auto& invocation : scope->queue.afterRows) {
@@ -24394,7 +24403,8 @@ static bool prepareStoredToastValues(StorageEngine& engine,
                                      const std::string& dbname, const std::string& tablename,
                                      const TableSchema& tbl,
                                      std::map<std::string, std::string>& values,
-                                     const std::vector<bool>* retained = nullptr) {
+                                     const std::vector<bool>* retained = nullptr,
+                                     bool* external = nullptr) {
     std::optional<size_t> inlineBytes;
     if (tbl.len() > LEGACY_COLUMN_LIMIT) {
         inlineBytes = minimumHeapTupleSize(tbl);
@@ -24450,6 +24460,7 @@ static bool prepareStoredToastValues(StorageEngine& engine,
             *inlineBytes += it->second.size();
         }
     }
+    if (external) *external = !allocatedIds.empty();
     return true;
 }
 
@@ -35307,6 +35318,180 @@ static bool hasUnsupportedPartitionInsertConstraints(const TableSchema& table) {
             [](const CheckConstraint& check) { return check.deferrable; });
 }
 
+DBStatus StorageEngine::placeInsertPage(const std::string& dbname, const TableSchema& tbl,
+        PageAllocator& allocator, uint32_t heapFork, const std::string* tuples, size_t count,
+        uint32_t& pageId, uint16_t* slots, size_t& inserted) {
+    const auto& tablename = tbl.tablename;
+    auto* pa = &allocator;
+    pageId = 0;
+    inserted = 0;
+    using Reservation = PageAllocator::WriteReservation;
+    std::optional<Reservation> reservation;
+    const uint32_t numPages = pa->numPages();
+    const size_t actualRowSize = tuples->size();
+    const size_t pageSize = pa->pageSize();
+    auto& fsm = *getFSM(dbname, tablename);
+    const uint8_t fillfactor = getFillFactor(tbl);
+    const auto placeTuple = [&](uint32_t candidate, char* buffer) -> DBStatus {
+        // The slot and self ctid belong to the same staged page. Publish
+        // it only after its complete image has entered WAL.
+        std::vector<char> savedPage(buffer, buffer + pageSize);
+        PageWrapper staged(savedPage.data(), pageSize, tbl.formatVersion);
+        if (count == 1) {
+            if (!staged.insertHeapTuple(tuples->data(), actualRowSize, candidate, slots[0]))
+                return DBStatus::INVALID_VALUE;
+            inserted = 1;
+        } else {
+            inserted = PgPage(savedPage.data()).insertHeapTuples(
+                tuples, count, candidate, pageSize * (100 - fillfactor) / 100, slots);
+            if (!inserted) return DBStatus::INVALID_VALUE;
+            // PgPage line pointers are one-based, engine RIDs are zero-based.
+            for (size_t i = 0; i < inserted; ++i) --slots[i];
+        }
+        if (walPageImage(dbname, tablename, candidate, buffer, pageSize, true, heapFork) == INVALID_LSN)
+            return DBStatus::IO_ERROR;
+        const Lsn after = walPageImage(dbname, tablename, candidate,
+                                       savedPage.data(), pageSize, false, heapFork);
+        if (after == INVALID_LSN) return DBStatus::IO_ERROR;
+        std::memcpy(buffer, savedPage.data(), pageSize);
+        setPageLsnAndChecksum(buffer, after);
+        pa->markDirty(candidate);
+        fsm.setFreePercent(candidate, static_cast<uint8_t>(staged.freeSpace() * 100 / pageSize));
+        getVM(dbname, tablename)->setAllVisible(candidate, false);
+        pageId = candidate;
+        return DBStatus::OK;
+    };
+    if (numPages > 1) {
+        const size_t requiredSpace = actualRowSize + pageSize * (100 - fillfactor) / 100;
+        const auto minPercent = static_cast<uint8_t>(
+            std::min<size_t>(100, requiredSpace * 100 / pageSize + 1));
+        enum class PageSearch { FirstHint, Alternative, OrderedScan };
+        const auto tryExistingPage = [&](uint32_t candidate, PageSearch search) -> DBStatus {
+            const bool wait = search == PageSearch::OrderedScan;
+            const bool locked = wait
+                ? lockManager_.pageLockExclusive(dbname, tablename, candidate)
+                : lockManager_.pageLockExclusiveNoWait(dbname, tablename, candidate);
+            if (!locked) return wait ? DBStatus::LOCK_CONFLICT : DBStatus::OK;
+
+            HeapPageGuard guard{lockManager_, *pa, dbname, tablename, candidate};
+            if (!pa->isWritablePage(candidate)) return DBStatus::OK;
+            char* buf = pa->fetchPage(candidate);
+            if (!buf) {
+                return search == PageSearch::Alternative ? DBStatus::OK : DBStatus::IO_ERROR;
+            }
+            guard.pinned = true;
+            PageWrapper page(buf, pageSize, tbl.formatVersion);
+            if (!page.canFit(actualRowSize) ||
+                !pageFitsWithFillfactor(page, actualRowSize, pageSize, fillfactor)) {
+                pa->rememberFreeSpace(candidate, page.freeSpace());
+                return DBStatus::OK;
+            }
+            const auto status = placeTuple(candidate, buf);
+            return status == DBStatus::INVALID_VALUE ? DBStatus::OK : status;
+        };
+
+        // Partitions share the space map. Check each hint on the selected
+        // heap under the page lock, even when the hint reports enough space.
+        const uint32_t lastPage = numPages - 1;
+        const uint32_t firstHint = fsm.findPage(minPercent);
+        uint32_t nextHint = 0;
+        if (firstHint > 0 && firstHint <= lastPage) {
+            const DBStatus status = tryExistingPage(firstHint, PageSearch::FirstHint);
+            if (status != DBStatus::OK) return status;
+            if (pageId == 0 && firstHint < lastPage) {
+                nextHint = fsm.findPage(minPercent, firstHint + 1);
+                if (nextHint > 0 && nextHint <= lastPage) {
+                    const DBStatus nextStatus = tryExistingPage(nextHint, PageSearch::Alternative);
+                    if (nextStatus != DBStatus::OK) return nextStatus;
+                }
+            }
+        }
+        // Prefer reusing the last page to scanning the whole table when
+        // the hints are missing, unsuitable, or temporarily busy.
+        if (pageId == 0 && lastPage > 1 && lastPage != firstHint && lastPage != nextHint) {
+            const DBStatus status = tryExistingPage(lastPage, PageSearch::Alternative);
+            if (status != DBStatus::OK) return status;
+        }
+        if (pageId == 0 && !reservation.emplace(*pa, Reservation::Policy::ReuseOnly).pageId()) {
+            // Older or unobserved blocks still have to be checked.
+            for (uint32_t candidate = pa->findPossibleWritePage(1, numPages, requiredSpace);
+                 candidate && pageId == 0;
+                 candidate = pa->findPossibleWritePage(candidate + 1, numPages, requiredSpace)) {
+                const DBStatus status = tryExistingPage(candidate, PageSearch::OrderedScan);
+                if (status != DBStatus::OK) return status;
+            }
+        }
+    }
+
+    if (pageId == 0) {
+        if (!reservation || !reservation->pageId()) reservation.emplace(*pa);
+        pageId = reservation->pageId();
+        if (pageId == 0) {
+            return DBStatus::IO_ERROR;
+        }
+        const auto writeStatus = [&] {
+            if (!lockManager_.pageLockExclusive(dbname, tablename, pageId))
+                return DBStatus::LOCK_CONFLICT;
+            HeapPageGuard guard{lockManager_, *pa, dbname, tablename, pageId};
+            char* buf = pa->fetchPage(pageId);
+            if (!buf) return DBStatus::IO_ERROR;
+            guard.pinned = true;
+            return placeTuple(pageId, buf);
+        }();
+        reservation.reset();
+        if (writeStatus != DBStatus::OK) return writeStatus;
+    }
+    return DBStatus::OK;
+}
+
+// The caller holds the relation intent lock. Never retain a page, reservation
+// or lock while waiting for another COPY frame. Only inline tuples without
+// external resources may be discarded with an unfinished statement.
+DBStatus StorageEngine::flushCopyTuples(InsertBatchSchema& batch) {
+    auto& context = transactionContext();
+    const auto& scope = *batch.triggerStatement_;
+    const auto& table = batch.table_;
+    const auto& name = table.tablename;
+    if (!context.inTransaction || context.txnDB != scope.database ||
+        batch.engine_ != this || batch.xid_ != context.currentTxnId ||
+        batch.commandId_ != context.currentCommandId ||
+        batch.revision_ != context.catalogSchemaRevision ||
+        !context.databaseSharedLock || !context.databaseSharedLock->owns_lock() ||
+        scope.relation != name || scope.relationId != table.physicalRelationId)
+        return DBStatus::SERIALIZATION_FAILURE;
+    auto* allocator = getPageAllocator(scope.database, name);
+    if (!allocator || !markSpecializedIndexesBeforeMutation(scope.database, name,
+            &batch.emptySpecializedGeneration_)) return DBStatus::IO_ERROR;
+
+    std::vector<uint16_t> slots(batch.copyTuples_.size());
+    size_t offset = 0;
+    while (offset < batch.copyTuples_.size()) {
+        checkForQueryInterrupt();
+        uint32_t page = 0;
+        size_t count = 0;
+        const auto status = placeInsertPage(scope.database, table, *allocator, 0,
+            batch.copyTuples_.data() + offset, batch.copyTuples_.size() - offset,
+            page, slots.data(), count);
+        if (status != DBStatus::OK) return status;
+        // Install undo and serializable-write bookkeeping for this page
+        // before a later page's WAL failure can stop the batch.
+        for (size_t i = 0; i < count; ++i) {
+            const auto logStart = context.txnLog.size();
+            logTxnInsert(name, encodeRid(page, slots[i]),
+                stripRowHeader(batch.copyTuples_[offset + i], table.formatVersion, table.len()),
+                nullptr, 0, 0, true);
+            if (context.indexedInsertLogEnd == logStart && context.txnLog.size() == logStart + 1)
+                context.indexedInsertLogEnd = context.txnLog.size();
+        }
+        offset += count;
+        dbms::recordTableMutation(scope.database, name, dbms::TableMutation::Insert, count);
+        if (!maintainSpecializedIndexesAfterMutation(scope.database, name)) return DBStatus::IO_ERROR;
+    }
+    batch.copyTuples_.clear();
+    batch.copyBytes_ = 0;
+    return DBStatus::OK;
+}
+
 DBStatus StorageEngine::insertInternal(
                                 const std::string& dbname,
                                 const std::string& tablename,
@@ -35368,6 +35553,10 @@ DBStatus StorageEngine::insertInternal(
                 batchSchema->commandId_ != context.currentCommandId ||
                 batchSchema->revision_ != context.catalogSchemaRevision ||
                 batchSchema->table_.tablename != tablename) {
+                if (!batchSchema->copyTuples_.empty()) {
+                    unlockTable();
+                    return DBStatus::SERIALIZATION_FAILURE;
+                }
                 batchSchema->table_ = getTableSchema(dbname, tablename);
                 batchSchema->bloomColumns_.reset();
                 batchSchema->emptyPublicationGeneration_.reset();
@@ -37150,7 +37339,8 @@ DBStatus StorageEngine::insertInternal(
     // Allocate external values only now, and make every failure before the
     // heap tuple becomes reachable clean up those allocations.
     std::map<std::string, std::string> storedValues = actualValues;
-    if (!prepareToastValues(dbname, tablename, tbl, storedValues)) {
+    bool external = false;
+    if (!prepareStoredToastValues(*this, dbname, tablename, tbl, storedValues, nullptr, &external)) {
         unlockTable();
         return DBStatus::IO_ERROR;
     }
@@ -37247,6 +37437,64 @@ DBStatus StorageEngine::insertInternal(
         return failBeforeHeapInsert(DBStatus::INVALID_VALUE);
     }
 
+    // Recheck ownership here, after expression and BEFORE trigger execution.
+    // The managed server owns the cluster's process lock. Its index DDL needs
+    // the exclusive database lock, which nested SQL can obtain by giving up
+    // the shared fence. Neither exclusive DDL nor embedded writers reuse this
+    // definition. Runtime index handles still check their backing generation.
+    std::vector<std::string> loadedBloomColumns;
+    const auto& bloomCols = [&]() -> const std::vector<std::string>& {
+        if (replacement) return loadedBloomColumns;
+        if (keepsBatchDefinitionFence()) {
+            if (batchSchema->bloomColumns_) return *batchSchema->bloomColumns_;
+            bool reusable = false;
+            loadedBloomColumns = readBloomIndexColumns(bloomIndexMetaPath(dbname, tablename), &reusable);
+            if (reusable) return batchSchema->bloomColumns_.emplace(std::move(loadedBloomColumns));
+        } else {
+            loadedBloomColumns = getBloomIndexedColumns(dbname, tablename);
+        }
+        return loadedBloomColumns;
+    }();
+    const auto hashCols = replacement ? std::vector<std::string>{} : getHashIndexedColumns(dbname, tablename);
+    if (batchSchema && batchSchema->bufferCopy_) {
+        // Constraints, indexes, publications and user code can need the RID
+        // immediately or see preceding inserts. Keep those writes immediate.
+        const bool buffer = keepsBatchDefinitionFence() && insertStatement &&
+            !insertedRows && !owningRows && !checkNewRow && !conflictArbiter &&
+            !heapFork && !captureLogicalInsert && !insertStatement->relationNew &&
+            operationTriggers.empty() && tbl.physicalRelationId && !tbl.rowLevelSecurity &&
+            !tbl.hasPrimaryKey() && tbl.uniqueConstraints.empty() && tbl.fks.empty() &&
+            tbl.additionalCheckConstraints.empty() && excludeConstraints.empty() &&
+            secondaryIndexMetadata.empty() && compositeIndexMetadata.empty() &&
+            hashCols.empty() && bloomCols.empty() && !tbl.compositeReadLayouts &&
+            std::none_of(tbl.cols.begin(), tbl.cols.end(), [](const Column& c) {
+                return c.isUnique || c.isAutoIncrement || c.generatedKind || !c.defaultValue.empty() ||
+                       !c.checkExpr.empty() || !c.domainName.empty();
+            });
+        if (buffer && !external) {
+            // Only this branch owns the lock until return. An interrupt
+            // between pages must release it as well.
+            ResourceUnlockGuard lock(lockManager_, tablename);
+            constexpr size_t maxBytes = 65535;
+            constexpr size_t maxRows = 1000;
+            batchSchema->copyBytes_ += rowBuffer.size();
+            batchSchema->copyTuples_.push_back(std::move(rowBuffer));
+            return batchSchema->copyBytes_ >= maxBytes || batchSchema->copyTuples_.size() >= maxRows
+                ? flushCopyTuples(*batchSchema) : DBStatus::OK;
+        }
+        if (!batchSchema->copyTuples_.empty()) {
+            DBStatus status;
+            try {
+                status = flushCopyTuples(*batchSchema);
+            } catch (...) {
+                failBeforeHeapInsert(DBStatus::IO_ERROR);
+                throw;
+            }
+            if (status != DBStatus::OK) return failBeforeHeapInsert(status);
+        }
+        if (!buffer) batchSchema->bufferCopy_ = false;
+    }
+
     // Write row into page-based storage
     PageAllocator* pa = nullptr;
     std::shared_ptr<PageAllocator> partPa;
@@ -37279,117 +37527,10 @@ DBStatus StorageEngine::insertInternal(
     }
     uint32_t pageId = 0;
     uint16_t slotId = 0;
-    {
-        using Reservation = PageAllocator::WriteReservation;
-        std::optional<Reservation> reservation;
-        const uint32_t numPages = pa->numPages();
-        const size_t actualRowSize = rowBuffer.size();
-        const size_t pageSize = pa->pageSize();
-        auto& fsm = *getFSM(dbname, tablename);
-        const auto placeTuple = [&](uint32_t candidate, char* buffer) -> DBStatus {
-            // The slot and self ctid belong to the same staged page. Publish
-            // it only after its complete image has entered WAL.
-            std::vector<char> savedPage(buffer, buffer + pageSize);
-            PageWrapper staged(savedPage.data(), pageSize, tbl.formatVersion);
-            uint16_t insertedSlot = 0;
-            if (!staged.insertHeapTuple(rowBuffer.data(), actualRowSize, candidate, insertedSlot))
-                return DBStatus::INVALID_VALUE;
-            if (walPageImage(dbname, tablename, candidate, buffer, pageSize, true, heapFork) == INVALID_LSN)
-                return DBStatus::IO_ERROR;
-            const Lsn after = walPageImage(dbname, tablename, candidate,
-                                           savedPage.data(), pageSize, false, heapFork);
-            if (after == INVALID_LSN) return DBStatus::IO_ERROR;
-            std::memcpy(buffer, savedPage.data(), pageSize);
-            setPageLsnAndChecksum(buffer, after);
-            pa->markDirty(candidate);
-            fsm.setFreePercent(candidate, static_cast<uint8_t>(staged.freeSpace() * 100 / pageSize));
-            getVM(dbname, tablename)->setAllVisible(candidate, false);
-            pageId = candidate;
-            slotId = insertedSlot;
-            return DBStatus::OK;
-        };
-        if (numPages > 1) {
-            const uint8_t fillfactor = getFillFactor(tbl);
-            const size_t requiredSpace = actualRowSize + pageSize * (100 - fillfactor) / 100;
-            const auto minPercent = static_cast<uint8_t>(
-                std::min<size_t>(100, requiredSpace * 100 / pageSize + 1));
-            enum class PageSearch { FirstHint, Alternative, OrderedScan };
-            const auto tryExistingPage = [&](uint32_t candidate, PageSearch search) -> DBStatus {
-                const bool wait = search == PageSearch::OrderedScan;
-                const bool locked = wait
-                    ? lockManager_.pageLockExclusive(dbname, tablename, candidate)
-                    : lockManager_.pageLockExclusiveNoWait(dbname, tablename, candidate);
-                if (!locked) return wait ? DBStatus::LOCK_CONFLICT : DBStatus::OK;
-
-                HeapPageGuard guard{lockManager_, *pa, dbname, tablename, candidate};
-                if (!pa->isWritablePage(candidate)) return DBStatus::OK;
-                char* buf = pa->fetchPage(candidate);
-                if (!buf) {
-                    return search == PageSearch::Alternative ? DBStatus::OK : DBStatus::IO_ERROR;
-                }
-                guard.pinned = true;
-                PageWrapper page(buf, pageSize, tbl.formatVersion);
-                if (!page.canFit(actualRowSize) ||
-                    !pageFitsWithFillfactor(page, actualRowSize, pageSize, fillfactor)) {
-                    pa->rememberFreeSpace(candidate, page.freeSpace());
-                    return DBStatus::OK;
-                }
-                const auto status = placeTuple(candidate, buf);
-                return status == DBStatus::INVALID_VALUE ? DBStatus::OK : status;
-            };
-
-            // Partitions share the space map. Check each hint on the selected
-            // heap under the page lock, even when the hint reports enough space.
-            const uint32_t lastPage = numPages - 1;
-            const uint32_t firstHint = fsm.findPage(minPercent);
-            uint32_t nextHint = 0;
-            if (firstHint > 0 && firstHint <= lastPage) {
-                const DBStatus status = tryExistingPage(firstHint, PageSearch::FirstHint);
-                if (status != DBStatus::OK) return failBeforeHeapInsert(status);
-                if (pageId == 0 && firstHint < lastPage) {
-                    nextHint = fsm.findPage(minPercent, firstHint + 1);
-                    if (nextHint > 0 && nextHint <= lastPage) {
-                        const DBStatus nextStatus = tryExistingPage(nextHint, PageSearch::Alternative);
-                        if (nextStatus != DBStatus::OK) return failBeforeHeapInsert(nextStatus);
-                    }
-                }
-            }
-            // Prefer reusing the last page to scanning the whole table when
-            // the hints are missing, unsuitable, or temporarily busy.
-            if (pageId == 0 && lastPage > 1 && lastPage != firstHint && lastPage != nextHint) {
-                const DBStatus status = tryExistingPage(lastPage, PageSearch::Alternative);
-                if (status != DBStatus::OK) return failBeforeHeapInsert(status);
-            }
-            if (pageId == 0 && !reservation.emplace(*pa, Reservation::Policy::ReuseOnly).pageId()) {
-                // Older or unobserved blocks still have to be checked.
-                for (uint32_t candidate = pa->findPossibleWritePage(1, numPages, requiredSpace);
-                     candidate && pageId == 0;
-                     candidate = pa->findPossibleWritePage(candidate + 1, numPages, requiredSpace)) {
-                    const DBStatus status = tryExistingPage(candidate, PageSearch::OrderedScan);
-                    if (status != DBStatus::OK) return failBeforeHeapInsert(status);
-                }
-            }
-        }
-
-        if (pageId == 0) {
-            if (!reservation || !reservation->pageId()) reservation.emplace(*pa);
-            pageId = reservation->pageId();
-            if (pageId == 0) {
-                return failBeforeHeapInsert(DBStatus::IO_ERROR);
-            }
-            const auto writeStatus = [&] {
-                if (!lockManager_.pageLockExclusive(dbname, tablename, pageId))
-                    return DBStatus::LOCK_CONFLICT;
-                HeapPageGuard guard{lockManager_, *pa, dbname, tablename, pageId};
-                char* buf = pa->fetchPage(pageId);
-                if (!buf) return DBStatus::IO_ERROR;
-                guard.pinned = true;
-                return placeTuple(pageId, buf);
-            }();
-            reservation.reset();
-            if (writeStatus != DBStatus::OK) return failBeforeHeapInsert(writeStatus);
-        }
-    }
+    size_t inserted = 0;
+    const auto writeStatus = placeInsertPage(dbname, tbl, *pa, heapFork, &rowBuffer, 1,
+                                             pageId, &slotId, inserted);
+    if (writeStatus != DBStatus::OK) return failBeforeHeapInsert(writeStatus);
 
     int64_t rid = encodeRid(pageId, slotId);
 
@@ -37471,24 +37612,6 @@ DBStatus StorageEngine::insertInternal(
         }
     }
 
-    // Recheck ownership here, after expression and BEFORE trigger execution.
-    // The managed server owns the cluster's process lock. Its index DDL needs
-    // the exclusive database lock, which nested SQL can obtain by giving up
-    // the shared fence. Neither exclusive DDL nor embedded writers reuse this
-    // definition. Runtime index handles still check their backing generation.
-    std::vector<std::string> loadedBloomColumns;
-    const auto& bloomCols = [&]() -> const std::vector<std::string>& {
-        if (replacement) return loadedBloomColumns;
-        if (keepsBatchDefinitionFence()) {
-            if (batchSchema->bloomColumns_) return *batchSchema->bloomColumns_;
-            bool reusable = false;
-            loadedBloomColumns = readBloomIndexColumns(bloomIndexMetaPath(dbname, tablename), &reusable);
-            if (reusable) return batchSchema->bloomColumns_.emplace(std::move(loadedBloomColumns));
-        } else {
-            loadedBloomColumns = getBloomIndexedColumns(dbname, tablename);
-        }
-        return loadedBloomColumns;
-    }();
     // Log for transaction rollback
     const auto rowInsertXid = context.currentTxnId;
     const auto logBeforeInsert = context.txnLog.size();
@@ -37634,7 +37757,6 @@ DBStatus StorageEngine::insertInternal(
     }
     // Update hash indexes.
     {
-        auto hashCols = getHashIndexedColumns(dbname, tablename);
         for (const auto& colname : hashCols) {
             size_t colIdx = tbl.len();
             for (size_t i = 0; i < tbl.len(); ++i) {
