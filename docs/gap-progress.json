@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-24 Decode GBK, GB18030 and EUC_CN before parsing COPY syntax",
+      "gap_ids": ["DML-06", "PROTO-06"],
+      "status": "partial",
+      "evidence": ["src/commands/CopyEncoding.cpp", "src/commands/CopyFormat.h", "src/commands/CopyFormat.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/copy_encoding_test.cpp", "tests/copy_encoding_protocol_e2e_test.py"],
+      "verification": [
+        "Compare two-byte repertoires, four-byte GB18030 ranges, error states and split characters with PostgreSQL 18.6.",
+        "Check rollback and crash recovery and measure client transfer costs and single-byte conversion performance."
+      ]
+    },
+    {
       "issue": "2026-12-24 Support 27 single-byte encodings for text and CSV COPY",
       "gap_ids": ["DML-06", "PROTO-06"],
       "status": "partial",

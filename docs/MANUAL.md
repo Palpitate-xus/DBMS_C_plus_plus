@@ -5857,11 +5857,36 @@ COPY price_tags TO '/tmp/prices-out.csv'
 
 数据库内部仍用 UTF-8。`ENCODING` 只影响这条 `COPY` 的数据，适用于服务器文件、`FROM STDIN`、`TO STDOUT` 以及查询结果导出。省略时使用 UTF-8。客户端发送 SQL 时仍要用 UTF-8。二进制复制保留原格式。
 
-支持的单字节编码有 `LATIN1` 至 `LATIN10`、`ISO_8859_5` 至 `ISO_8859_8`、`WIN1250` 至 `WIN1258`、`WIN866`、`WIN874`、`KOI8R` 和 `KOI8U`。系统需要提供对应的 iconv 转换。GBK、GB18030 和 Shift JIS 等多字节编码暂未支持。指定 `SQL_ASCII` 仍会检查输入是否为合法的 UTF-8。
+支持的单字节编码有 `LATIN1` 至 `LATIN10`、`ISO_8859_5` 至 `ISO_8859_8`、`WIN1250` 至 `WIN1258`、`WIN866`、`WIN874`、`KOI8R` 和 `KOI8U`。系统需要提供对应的 iconv 转换。中文文件还可用下方列出的三种编码。Shift JIS 暂未支持。指定 `SQL_ASCII` 仍会检查输入是否为合法的 UTF-8。
 
 请根据数据来源指定编码。比如 `LATIN1` 无法表示欧元符号，导出上例会返回 `22P05`。遇到没有对应字符的输入字节时，`ON_ERROR ignore` 也不会跳过该行，整批导入会失败。CSV 每条记录转成 UTF-8 后仍受 16 MiB 上限约束。
 
 [编码与回滚测试](test-report.md#copy-encoding-20261224) · [导入导出耗时](performance-report-2026-10-30.md#copy-encoding-20261224)
+
+<a id="copy-gb-20261224"></a>
+
+### 导入 GBK 文件并按 GB18030 导出
+
+假设 `/tmp/stock.csv` 是 GBK 文件，第一行是 `id,label`，第二行是 `1,库存商品`。用以下语句导入，检查中文，再把它写到新的 GB18030 文件。
+
+```sql
+CREATE TABLE stock_labels (id int, label text);
+COPY stock_labels FROM '/tmp/stock.csv'
+    WITH (FORMAT csv, HEADER MATCH, ENCODING 'GBK');
+SELECT label FROM stock_labels WHERE id = 1;
+COPY stock_labels TO '/tmp/stock-out.csv'
+    WITH (FORMAT csv, HEADER, ENCODING 'GB18030');
+```
+
+| 文件的实际编码 | `COPY` 中使用的名称 | 注意事项 |
+| --- | --- | --- |
+| GBK | `GBK`、`WIN936` 或 `Windows-936` | 无法表示的字符会让导出失败，例如 😀。 |
+| GB18030 | `GB18030` | 支持四字节字符。为便于和 PostgreSQL 18.6 交换文件，采用 GB18030-2000 的映射。新版标准对少数字节的解释不同。 |
+| GB 2312 | `EUC_CN` | `GB2312` 本身不是 PostgreSQL 接受的编码名。 |
+
+文本格式和客户端传输也可使用这些名称。如果文件的最后一个字符只写了一半，导入会报 `22021`。字节完整但没有对应字符时会报 `22P05`。导入失败会撤销本条语句已写入的行。连接和 SQL 语句仍使用 UTF-8。
+
+[中文文件测试](test-report.md#copy-gb-20261224) · [导入导出耗时](performance-report-2026-10-30.md#copy-gb-20261224)
 
 <a id="copy-batch"></a>
 

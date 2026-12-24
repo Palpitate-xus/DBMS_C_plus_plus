@@ -7,11 +7,11 @@
 ## 最近更新
 
 <details>
-<summary>可以直接导入和导出 Windows-1252 等编码的 CSV 文件了 · 2026-12-24</summary>
+<summary>可以直接读写 GBK、GB18030 和 Windows-1252 等编码的 CSV 文件了 · 2026-12-24</summary>
 
-例如，旧系统导出的商品表用 Windows-1252 保存了欧元符号。导入时加上 `ENCODING 'WIN1252'`，就能保留原来的价格和符号。
+从旧系统导出的中文商品表如果使用 GBK 编码，导入时加上 `ENCODING 'GBK'` 即可。需要保存生僻字或表情时，可以导出为 GB18030 或 UTF-8。
 
-[用法与编码列表](docs/MANUAL.md#copy-encoding-20261224) · [测试结果](docs/test-report.md#copy-encoding-20261224) · [导入导出耗时](docs/performance-report-2026-10-30.md#copy-encoding-20261224)
+[使用示例](docs/MANUAL.md#copy-gb-20261224) · [测试结果](docs/test-report.md#copy-gb-20261224) · [导入导出耗时](docs/performance-report-2026-10-30.md#copy-gb-20261224)
 
 </details>
 

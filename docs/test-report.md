@@ -2,6 +2,30 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-gb-20261224"></a>
+
+## 2026-12-24 · 中文 CSV 和文本文件
+
+`2046af71` 导出 GBK、GB18030 和 EUC_CN 时均返回 `0A000`。`fc644cc8` 通过 32 个相关 C++ 程序、30 个相关 Python 程序和 512 组 PostgreSQL SQL 对照。以下两项编码测试已计入程序总数。没有重跑[此前完整测试](#regression-20261224)，原有 30 个失败程序仍然保留。
+
+| 检查 | 本库 | PostgreSQL 18.6 |
+| --- | --- | --- |
+| [编码与分包的 C++ 测试](../tests/copy_encoding_test.cpp) | 112,238 项通过 | 不适用 |
+| [文件、协议和回滚测试](../tests/copy_encoding_protocol_e2e_test.py) | 451 项通过 | 447 项通过 |
+| 手册中的商品表示例 | GBK 输入和 GB18030 输出匹配 | 同样通过 |
+
+**字符映射。** 检查三个编码中首字节大于 127 的全部 98,304 个双字节组合，核对往返结果或错误码。用 Python 标准库生成预期文本，在两端通过 `COPY` 读写 EUC_CN 的 7,445 个、GBK 的 21,791 个、GB18030 的 23,940 个有效双字节字符。另对照 GB18030 的 39,420 个基本多文种平面四字节位置和补充平面的首尾。C++ 还对除零字符外的所有 Unicode 标量做了 GB18030 往返测试。
+
+**版本差异。** 本机 iconv 与 PostgreSQL 18.6 使用的 [GB18030 转换规则](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/mb/conversion_procs/utf8_and_gb18030/utf8_and_gb18030.c)在 19 个双字节和 19 个四字节位置有差异。实现先按 2000 版确定双字节映射，再按码点顺序为剩余字符分配四字节位置。比如 `A8 BC` 对应 U+E7C7，`81 35 F4 37` 对应 U+1E3F。编码选项范围参照 [PostgreSQL COPY](https://www.postgresql.org/docs/18/sql-copy.html)和[字符集列表](https://www.postgresql.org/docs/18/multibyte.html)。也核对了 [DuckDB 文件编码扩展](https://duckdb.org/docs/current/core_extensions/encodings)和 [SQLite 文本绑定接口](https://www.sqlite.org/c3ref/bind_blob.html)指定输入编码的方式。
+
+**分隔符、分包与恢复。** GBK 的「乗」以反斜杠字节结尾，「亅」以竖线字节结尾。用竖线分列并把每个字节放进单独一条消息，核对文本和 CSV 导入导出。文件测试让 64 KiB 缓冲区在四字节汉字中间结束。另检查中文列名、空值与默认值、保存点回滚、非法和截断字节、结束标记后的无效数据。两组本库专有测试在事务内写入后强制重启，随后核对已提交数据仍在、未提交行消失。
+
+另外用种子 2412 生成 60 批共 2,880 行 CSV，包含引号、反斜杠、逗号和字段内换行。组合五种编码、三种换行和四种消息大小上限，两端按编号读回均与原始数据一致。
+
+构建使用 GCC 13.3、C++17、`-O0`、glibc iconv、ICU 和 zlib，未启用 TLS。对两个转换与解析模块及其 C++ 测试另用 `-O1`、AddressSanitizer 和 UndefinedBehaviorSanitizer 检查，其他对象沿用调试构建。112,238 项全部通过。
+
+运行 `python3 tests/copy_encoding_protocol_e2e_test.py` 检查本库。连接同机 PostgreSQL 18.6 时加 `--reference18`，数据库进程需要有权读写测试临时目录。[手册](MANUAL.md#copy-gb-20261224) · [实测耗时](performance-report-2026-10-30.md#copy-gb-20261224)
+
 <a id="copy-encoding-20261224"></a>
 
 ## 2026-12-24 · CSV 和文本的 27 种单字节编码
