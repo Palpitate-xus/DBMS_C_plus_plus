@@ -124,6 +124,11 @@ def main():
             path.write_bytes(expected + b'5,"' + b'a' * 65536 + b'\x80"\n')
             command(f"COPY enc_rows FROM '{path}' ({options},HEADER MATCH)", tag="COPY 5")
             command('SELECT "café" FROM enc_rows WHERE id=5', rows=[["a" * 65536 + "€"]])
+            transfer("COPY (SELECT * FROM enc_rows WHERE id=5) TO STDOUT (FORMAT csv, ENCODING 'WIN1252')",
+                     b"5," + b"a" * 65536 + b"\x80\n", width=2)
+            transfer("COPY (SELECT * FROM enc_rows WHERE id=5) TO STDOUT (FORMAT binary)",
+                     HEADER + row(struct.pack("!i", 5), b"a" * 65536 + "€".encode()) + TRAILER,
+                     width=2, binary=True, extended=True)
             command("DELETE FROM enc_rows WHERE id=5")
         if review.server:
             command("BEGIN", ready=b"T")
@@ -133,7 +138,7 @@ def main():
         transfer(f"COPY {ordered} TO STDOUT ({options},HEADER)", expected,
                  width=2, count=4, extended=True)
         command("DROP TABLE enc_rows")
-        assert wire.checks == (371 if review.server else 369), wire.checks
+        assert wire.checks == (373 if review.server else 371), wire.checks
         print("COPY_ENCODING", wire.checks, "valid bytes", valid, "unassigned", invalid)
     finally:
         review.close()

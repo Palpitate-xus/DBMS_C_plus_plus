@@ -667,11 +667,14 @@ ProtocolMessageWriteResult PostgresProtocol::sendCopyDataUntil(
     const std::function<bool()>& interrupted) {
     if (data.size() > std::numeric_limits<uint32_t>::max() - 4)
         return ProtocolMessageWriteResult::Error;
-    std::vector<uint8_t> packet;
-    packet.reserve(1 + 4 + data.size());
-    packet.push_back(static_cast<uint8_t>('d'));
-    appendUInt32(packet, static_cast<uint32_t>(data.size() + 4));
-    packet.insert(packet.end(), data.begin(), data.end());
+    // Keep the payload in its original byte type. A range insertion from
+    // char into vector<uint8_t> can convert every byte individually.
+    const uint32_t networkLength = htonl(static_cast<uint32_t>(data.size() + 4));
+    std::string packet;
+    packet.reserve(1 + sizeof(networkLength) + data.size());
+    packet.push_back('d');
+    packet.append(reinterpret_cast<const char*>(&networkLength), sizeof(networkLength));
+    packet.append(data);
     return socket_.sendAllUntil(
         packet.data(), packet.size(), deadline, interrupted);
 }
