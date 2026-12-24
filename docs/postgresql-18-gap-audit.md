@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · COPY 写入单列整数主键
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/copyfrom.c) 在 `CopyMultiInsertBufferFlush` 中先写一批行，再逐行维护索引。[唯一性检查](https://www.postgresql.org/docs/18/index-unique-checks.html)与索引插入一起完成。[SQLite 的 ABORT](https://www.sqlite.org/lang_conflict.html) 撤销当前语句已写入的行。[DuckDB 的 ART 索引](https://duckdb.org/docs/2.0/guides/performance/indexing.html)也用于执行主键约束，批量导入时维护索引会增加开销。
+
+本库为符合条件的整数主键保留逐键事务锁，在 B+ 树的同一次加锁内判断是否重复并插入。失败时只移除指向本次写入行的索引记录。仍按数据页记录日志，按行维护索引。缓冲字节的计算方式以及加锁时机与参考库不同。复合主键、文本主键和额外索引等仍需逐行写入。`DML-06` 和 `WAL-02` 保持部分实现。[验证范围](test-report.md#copy-keys-20261224) · [性能](performance-report-2026-10-30.md#copy-keys-20261224)
+
 ## 2026-12-24 · COPY 按页写入多行
 
 [PostgreSQL 18.6 的 COPY](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/copyfrom.c) 同时限制缓冲的行数和字节数，并在逐行触发器或易变表达式需要时逐行写入。[堆表写入代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/heapam.c) 为同一页上的多条记录生成多行插入日志。[SQLite 的回滚日志](https://www.sqlite.org/atomiccommit.html) 保存修改前的页面，先在内存中修改副本。[DuckDB 的 Appender](https://github.com/duckdb/duckdb/blob/main/src/main/appender.cpp) 将输入积累到一定数量再写出。

@@ -1,5 +1,13 @@
 # WAL-02: insertion and segment handling remain partial
 
+## 2026-12-24 · COPY into tables with an integer primary key
+
+Eligible loads now use the same page images with a single signed integer
+primary key. The transaction records undo for every row on a published
+page before inserting the first index entry. Rollback checks each stored
+row identifier so an existing key survives a later duplicate. This adds
+no WAL format. [Failure tests](test-report.md#copy-keys-20261224)
+
 ## 2026-12-24 · COPY batches
 
 Eligible `COPY FROM` commands can now place consecutive tuples in a private
