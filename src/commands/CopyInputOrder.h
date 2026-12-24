@@ -20,6 +20,8 @@ struct StorageEngine::CopyInputOrder {
     std::map<size_t, std::string>* tableChecks = nullptr;
     // If binary decoding stopped early, check preceding domains first.
     std::exception_ptr fieldError;
+    // Borrowed only for this insert. Never retain evaluated CHECK values.
+    LocalExpressionSyntax* domainSyntax = nullptr;
 };
 
 } // namespace dbms

@@ -1587,7 +1587,8 @@ class StoredArrayDomainChecks {
     std::map<size_t, ArrayDomainProgram> programs_;
     std::unique_ptr<ExprEvaluator> baseConverter_;
     std::optional<CatalogManager::MetadataSnapshot> referenceCatalog_;
-    LocalExpressionSyntax syntax_;
+    LocalExpressionSyntax localSyntax_;
+    LocalExpressionSyntax* statementSyntax_;
 
     static const ExprValue* retainedInput(const ArrayDomainProgram& program,
             const std::string& column, bool isNull,
@@ -1604,6 +1605,13 @@ class StoredArrayDomainChecks {
         return &input;
     }
 public:
+    explicit StoredArrayDomainChecks(LocalExpressionSyntax* syntax = nullptr)
+        : statementSyntax_(syntax) {}
+
+    LocalExpressionSyntax& syntax() {
+        return statementSyntax_ ? *statementSyntax_ : localSyntax_;
+    }
+
     void add(size_t index, const Column& column,
             const StorageEngine::DomainAncestry& ancestry,
             const std::string& database, const std::string& table,
@@ -1657,7 +1665,7 @@ public:
         } else if (!compound_value_detail::decodeArrayStorageInput(value, program.declaration)) {
             throw DbError("XX001", "could not decode converted array domain assignment");
         }
-        return checkArrayDomainProgram(database, program, value, engine, syntax_);
+        return checkArrayDomainProgram(database, program, value, engine, syntax());
     }
 
     void validate(const TableSchema& table, const std::map<std::string, std::string>& values,
@@ -1689,7 +1697,8 @@ public:
 
 DomainInputCheck checkScalarDomainInput(StorageEngine& engine,
         const std::string& database, const StorageEngine::DomainAncestry& domain,
-        const Column& column, const std::string& raw, bool isNull) {
+        const Column& column, const std::string& raw, bool isNull,
+        LocalExpressionSyntax& syntax) {
     if (isNull && domain.notNull)
         return DomainConstraintFailure{"23502", "domain " + domain.name + " does not allow null values"};
     const std::map<std::string, std::string> row{{"value", raw}};
@@ -1704,7 +1713,6 @@ DomainInputCheck checkScalarDomainInput(StorageEngine& engine,
         owning.emplace("value", stored_regtype_detail::load(
             raw, false, false, catalog, currentSession(), {}, column.dataType));
     }
-    LocalExpressionSyntax syntax;
     for (auto ancestor = domain.domains.rbegin(); ancestor != domain.domains.rend(); ++ancestor) {
         if (ancestor->checkExpr.empty()) continue;
         const auto result = ExprHelper::evalStringWithNullsSyntax(syntax,
@@ -1728,8 +1736,9 @@ void StorageEngine::validateScalarDomainValue(const std::string& database,
     Column base;
     base.dataType = value.typeName;
     base.collation = value.collation;
+    LocalExpressionSyntax syntax;
     if (auto failure = checkScalarDomainInput(*this, database, ancestry, base,
-            stored_regtype_detail::storageText(value), value.isNull))
+            stored_regtype_detail::storageText(value), value.isNull, syntax))
         throw DbError(failure->state, failure->message);
 }
 
@@ -35349,7 +35358,7 @@ DBStatus StorageEngine::insertInternal(
     const auto compositeIndexMetadata = replacement
         ? std::vector<CompositeIndexInfo>{} : getCompositeIndexes(dbname, tablename);
     std::vector<bool> domainRequired(tbl.len(), false);
-    StoredArrayDomainChecks arrayDomainChecks;
+    StoredArrayDomainChecks arrayDomainChecks(copyInput ? copyInput->domainSyntax : nullptr);
     std::map<size_t, DomainAncestry> copyScalarDomains;
     try {
         std::optional<DomainLookup> lookup;
@@ -36346,7 +36355,8 @@ DBStatus StorageEngine::insertInternal(
         const auto& column = tbl.cols[i];
         if (column.isArray)
             return arrayDomainChecks.checkInput(i, column, value, isNull, dbname, this);
-        return checkScalarDomainInput(*this, dbname, copyScalarDomains.at(i), column, value, isNull);
+        return checkScalarDomainInput(*this, dbname, copyScalarDomains.at(i), column, value, isNull,
+                                      arrayDomainChecks.syntax());
     };
     std::vector<bool> convertedCopyInputs;
     try {
@@ -36685,7 +36695,8 @@ DBStatus StorageEngine::insertInternal(
             const auto checked = checkedCopyDomains.find(index);
             if (checked != checkedCopyDomains.end() &&
                 (isNull ? !checked->second : checked->second == value->second)) continue;
-            if (auto failure = checkScalarDomainInput(*this, dbname, domain, column, value->second, isNull))
+            if (auto failure = checkScalarDomainInput(*this, dbname, domain, column, value->second, isNull,
+                                                      arrayDomainChecks.syntax()))
                 throw DbError(failure->state, failure->message);
         }
     } catch (...) {

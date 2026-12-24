@@ -109,7 +109,7 @@ private:
     const TableSchema& table;
     std::vector<StorageEngine::CopyInputOrder::Field> copyColumns;
     bool hasNumericInput = false;
-    bool hasDomains = false;
+    std::shared_ptr<LocalExpressionSyntax> domainSyntax;
     std::map<size_t, std::string> copyTableChecks;
     StorageEngine::InsertBatchSchema batchSchema{true};
 };

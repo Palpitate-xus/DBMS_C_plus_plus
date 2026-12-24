@@ -99,11 +99,45 @@ def main():
         export(f'(SELECT * FROM {table} ORDER BY id)', text_rows)
         load([row(integer(3), b'bad!', b'ok')], state='23514')
         export(table, text_rows)
+        command(f'DROP TABLE {table}')
+
+        # Identical CHECK syntax must be evaluated with the current type,
+        # value and null flag. The two columns use different binary widths.
+        small, wide = table + 'small', table + 'wide'
+        for name, typ in [(small, 'smallint'), (wide, 'bigint')]:
+            command(f'CREATE DOMAIN {name} AS {typ} CHECK (VALUE IS NULL OR VALUE > 0)')
+        command(f'CREATE TABLE {table}(id int PRIMARY KEY, a {small}, b {wide})')
+        varied = [row(integer(i), None if i % 3 == 0 else i.to_bytes(2, 'big'),
+                      None if i % 4 == 0 else (2**40 + i).to_bytes(8, 'big'))
+                  for i in range(1, 33)]
+        for a, b in [(bytes(2), None), (None, bytes(8))]:
+            load([*varied, row(integer(33), a, b)], state='23514', chunk=17)
+            export(table, [])
+        load(varied, extended=True, chunk=31)
+        export(f'(SELECT * FROM {table} ORDER BY id)', varied)
+        command(f'DROP TABLE {table}')
+
+        # A sequence in an array CHECK runs once for each supplied value.
+        command(f"CREATE DOMAIN {table}items AS int[] CHECK (nextval('{seq}') > 0)")
+        command(f'CREATE TABLE {table}(id int, a {table}items, b {pair})')
+        load([row(integer(i), grid, grid) for i in range(1, 9)])
+        command(f"SELECT nextval('{seq}')", rows=[['113']])
+        load([row(integer(9), grid, grid), row(integer(10), grid, binary_array(23, []))],
+             state='23514', extended=True)
+        command(f"SELECT nextval('{seq}')", rows=[['116']])
+        command(f'SELECT count(*) FROM {table}', rows=[['8']])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'checks.csv'
+            path.write_text('9,"{1,2}","{3,4}"\n10,"{5,6}","{7}"\n11,"{8,9}","{10,11}"\n')
+            command(f"COPY {table} FROM '{path}' (FORMAT csv, ON_ERROR ignore)", tag='COPY 2')
+            command(f"SELECT nextval('{seq}')", rows=[['120']])
+            command(f'SELECT id FROM {table} WHERE id>8 ORDER BY id', rows=[['9'], ['11']])
         print('COPY_BINARY_DOMAIN passed', wire.checks, 'checks')
     finally:
         if not review.server:
             for sql in ['ROLLBACK', f'DROP TABLE IF EXISTS {table}',
-                        *(f'DROP DOMAIN IF EXISTS {name}' for name in (table + 'label', counted, pair, digit, positive)),
+                        *(f'DROP DOMAIN IF EXISTS {table}{suffix}' for suffix in ('label', 'small', 'wide', 'items')),
+                        *(f'DROP DOMAIN IF EXISTS {name}' for name in (counted, pair, digit, positive)),
                         f'DROP SEQUENCE IF EXISTS {seq}']:
                 review.client.simple_query(review.sock, sql)
         review.close()

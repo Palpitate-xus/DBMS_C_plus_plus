@@ -7,6 +7,7 @@
 #include "common/GeometryValue.h"
 #include "common/SessionTimestamp.h"
 #include "expression/prepared_query_execution.h"
+#include "expression/LocalExpressionSyntax.h"
 #include "common/IntegerTextCodec.h"
 #include "common/SqlSyntax.h"
 #include "common/SqlTrivia.h"
@@ -1019,17 +1020,18 @@ CopyRowWriter::CopyRowWriter(StorageEngine& storage, const std::string& db,
         const unsigned bits = oid == 21 ? 16 : oid == 23 ? 32 : oid == 20 ? 64 : 0;
         copyColumns.push_back({index, bits});
     }
-    hasDomains = std::any_of(table.cols.begin(), table.cols.end(),
-        [](const auto& column) { return !column.domainName.empty(); });
+    if (std::any_of(table.cols.begin(), table.cols.end(),
+            [](const auto& column) { return !column.domainName.empty(); }))
+        domainSyntax = std::make_shared<LocalExpressionSyntax>();
 }
 
 void CopyRowWriter::insert(CopyFields& fields, uint64_t lineNumber, CopyRowCount& result,
                            const std::function<void(const std::string&)>& notice,
                            std::exception_ptr fieldError) {
-    if (fieldError && (!hasDomains || fields.empty() || fields.size() >= copyColumns.size() ||
+    if (fieldError && (!domainSyntax || fields.empty() || fields.size() >= copyColumns.size() ||
                        !plan.binary || plan.legacyFile))
         std::rethrow_exception(fieldError);
-    const bool orderedInput = !plan.legacyFile && (hasDomains || hasNumericInput || plan.ignoreConversionErrors ||
+    const bool orderedInput = !plan.legacyFile && (domainSyntax || hasNumericInput || plan.ignoreConversionErrors ||
         (plan.defaultMarker && hasCopyDefaultMarker(fields)));
     StorageEngine::SqlRow values;
     for (size_t field = 0; field < fields.size(); ++field) {
@@ -1063,7 +1065,7 @@ void CopyRowWriter::insert(CopyFields& fields, uint64_t lineNumber, CopyRowCount
     std::optional<size_t> rejectedField;
     const StorageEngine::CopyInputOrder order{copyColumns, fields.size(),
         plan.ignoreConversionErrors ? &rejectedField : nullptr,
-        hasDomains ? &copyTableChecks : nullptr, fieldError};
+        domainSyntax ? &copyTableChecks : nullptr, fieldError, domainSyntax.get()};
     const auto sendRejectedNotice = [&] {
         if (!rejectedField || plan.verbosity != CopyVerbosity::Verbose) return;
         const auto& column = table.cols[copyColumns[*rejectedField].index].dataName;
