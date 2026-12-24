@@ -111,12 +111,15 @@ constexpr ArrayType copyArrays[] = {
     {2951, 2950}, {3221, pg_lsn::oid}, {3807, 3802}
 };
 
-uint32_t arrayElement(uint32_t oid) {
+} // namespace
+
+uint32_t postgresBinaryArrayElement(uint32_t oid) {
     for (const auto& type : copyArrays)
         if (type.array == oid) return type.element;
     return 0;
 }
 
+namespace {
 uint32_t arrayOid(uint32_t element) {
     for (const auto& type : copyArrays)
         if (type.element == element) return type.array;
@@ -125,7 +128,10 @@ uint32_t arrayOid(uint32_t element) {
 
 std::string decodeField(uint32_t oid, std::string_view data, size_t budget);
 
-std::string decodeArray(uint32_t element, std::string_view data, size_t budget) {
+} // namespace
+
+std::string decodePostgresBinaryArray(uint32_t element, std::string_view data,
+                                      size_t budget, const BinaryElementReceiver& custom) {
     const auto word = [&]() -> int32_t {
         if (data.size() < 4) throw DbError("08P01", "insufficient data left in message");
         const auto value = signedValue(data.substr(0, 4));
@@ -161,10 +167,12 @@ std::string decodeArray(uint32_t element, std::string_view data, size_t budget) 
 
     std::string result = count ? sql_array_text::prefix(dimensions) : "{}";
     // A small numeric datum can expand into thousands of decimal digits.
-    // Limit the combined array literals in one row, including punctuation.
+    // Bound the expanded text including punctuation. Do not reserve space
+    // based on an unverified item count or the declared lengths alone.
+    result.reserve(std::min({budget, data.size(), size_t{65536}}));
     const auto add = [&](std::string_view text) {
         if (result.size() > budget || text.size() > budget - result.size())
-            throw DbError("54000", "decoded COPY arrays exceed 16 MiB per row");
+            throw DbError("54000", "decoded array exceeds the size limit");
         result.append(text);
     };
     const auto append = [&](const auto& self, size_t depth) -> void {
@@ -182,19 +190,28 @@ std::string decodeArray(uint32_t element, std::string_view data, size_t budget) 
             }
             if (length < 0 || static_cast<size_t>(length) > data.size())
                 throw DbError("22P03", "invalid binary data length for array element");
-            const auto scalar = decodeField(element, data.substr(0, length), budget - result.size());
+            const auto cell = data.substr(0, length);
             data.remove_prefix(length);
-            if (element == 21 || element == 23 || element == 20) add(scalar);
-            else add(sql_array_text::quote(scalar));
+            if (element == 21 || element == 23 || element == 20) {
+                checkSize(cell, element == 21 ? 2 : element == 23 ? 4 : 8);
+                char digits[21];
+                const auto end = std::to_chars(digits, digits + sizeof(digits), signedValue(cell));
+                add(std::string_view(digits, end.ptr - digits));
+            } else {
+                const auto scalar = custom ? custom(cell)
+                    : decodeField(element, cell, budget - result.size());
+                add(sql_array_text::quote(scalar));
+            }
         }
         add("}");
     };
     if (count) append(append, 0);
-    if (result.size() > budget) throw DbError("54000", "decoded COPY arrays exceed 16 MiB per row");
+    if (result.size() > budget) throw DbError("54000", "decoded array exceeds the size limit");
     if (!data.empty()) throw DbError("22P03", "incorrect binary data format for array");
     return result;
 }
 
+namespace {
 std::string decodeField(uint32_t oid, std::string_view data, size_t budget) {
     using namespace temporal_storage_detail;
     switch (oid) {
@@ -206,7 +223,19 @@ std::string decodeField(uint32_t oid, std::string_view data, size_t budget) {
         case 21: case 23: case 20:
             checkSize(data, oid == 21 ? 2 : oid == 23 ? 4 : 8);
             return std::to_string(signedValue(data));
-        case 26:
+        case 1560: case 1562: {
+            if (data.size() < 4) throw DbError("08P01", "insufficient data left in message");
+            const auto bits = unsignedValue(data.substr(0, 4));
+            if (bits > INT32_MAX - 7) throw DbError("22P03", "invalid bit string length");
+            data.remove_prefix(4);
+            checkSize(data, (bits + 7) / 8);
+            if (bits > budget) throw DbError("54000", "decoded bit string exceeds the size limit");
+            std::string value(bits, '0');
+            for (size_t i = 0; i < bits; ++i)
+                if (data[i / 8] & (0x80U >> (i % 8))) value[i] = '1';
+            return value;
+        }
+        case 26: case 2205: case 2206:
             checkSize(data, 4);
             return std::to_string(unsignedValue(data));
         case 650: case 869: return decodeIpAddress(data, oid == 650);
@@ -220,13 +249,20 @@ std::string decodeField(uint32_t oid, std::string_view data, size_t budget) {
             return str(date);
         }
         case 1083: case 1266: {
-            checkSize(data, oid == 1083 ? 8 : 12);
+            // Validate the clock before reading the offset and checking for
+            // trailing bytes, in the same order as time_recv and timetz_recv.
+            if (data.size() < 8) throw DbError("08P01", "insufficient data left in message");
             const auto micros = signedValue(data.substr(0, 8));
             if (micros < 0 || micros > MicrosPerDay) throw DbError("22008", "time out of range");
-            if (oid == 1083) return formatTimeMicros(micros);
-            const auto west = static_cast<int32_t>(signedValue(data.substr(8)));
+            if (oid == 1083) {
+                checkSize(data, 8);
+                return formatTimeMicros(micros);
+            }
+            if (data.size() < 12) throw DbError("08P01", "insufficient data left in message");
+            const auto west = static_cast<int32_t>(signedValue(data.substr(8, 4)));
             if (west <= -ZonedClockOffsetLimit || west >= ZonedClockOffsetLimit)
                 throw DbError("22009", "time zone displacement out of range");
+            checkSize(data, 12);
             return formatZonedClock({micros, west});
         }
         case 1114: case 1184: {
@@ -291,7 +327,7 @@ std::string decodeField(uint32_t oid, std::string_view data, size_t budget) {
                 case GeometryDecodeResult::Truncated:
                     throw DbError("08P01", "insufficient data left in message");
                 case GeometryDecodeResult::TooLarge:
-                    throw DbError("54000", "decoded COPY geometries and arrays exceed 16 MiB per row");
+                    throw DbError("54000", "decoded geometry exceeds the size limit");
                 case GeometryDecodeResult::Invalid:
                     throw DbError("22P03", "invalid binary geometry value");
             }
@@ -315,7 +351,7 @@ bool validateBinaryCopyTypes(CopyPlan& plan) {
             case pg_lsn::oid: case 3802:
                 break;
             default:
-                if (arrayElement(oid) || geometryTypeNameForOid(oid) || storedNetworkWidth(oid)) break;
+                if (postgresBinaryArrayElement(oid) || geometryTypeNameForOid(oid) || storedNetworkWidth(oid)) break;
                 copyUnsupported(plan, "binary format for selected column type");
                 return false;
         }
@@ -462,8 +498,8 @@ bool CopyBinaryInput::decodeToken(std::string_view data) {
         }
         case Stage::Value: {
             const auto oid = plan_.columnTypeOids.at(fields_.size());
-            if (const auto element = arrayElement(oid)) {
-                auto literal = decodeArray(element, data, kMaxCopyRecordBytes - expandedBytes_);
+            if (const auto element = postgresBinaryArrayElement(oid)) {
+                auto literal = decodePostgresBinaryArray(element, data, kMaxCopyRecordBytes - expandedBytes_);
                 expandedBytes_ += literal.size();
                 fields_.push_back({std::move(literal)});
             } else {

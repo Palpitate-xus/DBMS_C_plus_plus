@@ -40,6 +40,7 @@
 #include "PostgresProtocol.h"
 #include "Session.h"
 #include "network/ConnectionPool.h"
+#include "network/PostgresBinary.h"
 #include "TLSWrapper.h"
 #include "utils/pg_hba.h"
 #include "common/scram_sha256.h"
@@ -823,6 +824,7 @@ std::string jsonbProtocolParameterText(const std::vector<uint8_t>& raw,bool bina
     if (binary && raw.empty())return invalid("08P01","insufficient data left in message");
     if (binary && raw.front()!=1)return invalid("XX000","unsupported jsonb version number");
     const std::string text(raw.begin()+(binary?1:0),raw.end());
+    if (!validUtf8(text)) return invalid("22021", "invalid byte sequence for encoding UTF8");
     try {return JsonbValue::parse(text).toString();}
     catch(const DbError& failure) {inputSqlState=failure.sqlState();error=failure.what();return {};}
 }
@@ -938,153 +940,77 @@ std::string binaryRangeParameterText(const analyzed_statistics::range_input::Bui
         (hasUpper && (flags & upperInclusive) ? "]" : ")");
 }
 
+// Read the array directly from the current Bind frame. No view into the
+// frame escapes this function, including when a statement is reused.
+std::optional<std::string> binaryArrayParameterLiteral(uint32_t typeOid, std::string_view data,
+                                                       const std::string& moneyLocale,
+                                                       size_t& remaining) {
+    namespace rangeInput = analyzed_statistics::range_input;
+    const auto rangeElement = rangeInput::builtinArrayElement(typeOid);
+    uint32_t element = rangeElement ? rangeElement->oid : postgresBinaryArrayElement(typeOid);
+    // Parameter-only types do not imply binary COPY support for stored columns.
+    switch (typeOid) {
+        case 1003: element = 19; break;
+        case 1014: element = 1042; break;
+        case 1015: element = 1043; break;
+        case 1028: element = 26; break;
+        case 1561: element = 1560; break;
+        case 1563: element = 1562; break;
+        case 791: element = 790; break;
+        case 2210: element = 2205; break;
+        case 2211: element = 2206; break;
+    }
+    if (!element) return std::nullopt;
+    std::string error, inputSqlState;
+    BinaryElementReceiver custom;
+    if (rangeElement) {
+        custom = [&](std::string_view cell) {
+            auto value = binaryRangeParameterText(*rangeElement, {cell.begin(), cell.end()},
+                                                  moneyLocale, error, inputSqlState);
+            if (!error.empty()) throw DbError(inputSqlState.empty() ? "22P03" : inputSqlState, error);
+            return value;
+        };
+    } else if (element == 19) {
+        custom = [&](std::string_view cell) {
+            std::string value(cell);
+            if (!prepareNameParameter(value, true, error, inputSqlState))
+                throw DbError(inputSqlState, error);
+            return value;
+        };
+    } else if (element == 3802) {
+        custom = [&](std::string_view cell) {
+            auto value = jsonbProtocolParameterText({cell.begin(), cell.end()}, true, error, inputSqlState);
+            if (!error.empty()) throw DbError(inputSqlState.empty() ? "22P03" : inputSqlState, error);
+            return value;
+        };
+    } else if (element == 790) {
+        custom = [&](std::string_view cell) {
+            if (cell.size() < 8) throw DbError("08P01", "insufficient data left in message");
+            if (cell.size() > 8) throw DbError("22P03", "incorrect binary data format");
+            uint64_t bits = 0;
+            for (unsigned char byte : cell) bits = (bits << 8) | byte;
+            const int64_t amount = bits <= INT64_MAX ? static_cast<int64_t>(bits)
+                                                    : -1 - static_cast<int64_t>(~bits);
+            return Money(amount).format(moneyLocale);
+        };
+    }
+    auto text = decodePostgresBinaryArray(element, data, remaining, custom);
+    remaining -= text.size();
+    auto literal = quoteProtocolText(text, error);
+    if (!error.empty()) throw DbError("22021", error);
+    return literal;
+}
+
 std::string binaryProtocolParameterLiteral(uint32_t typeOid,
                                            const std::vector<uint8_t>& raw,
                                            const std::string& moneyLocale,
                                            std::string& error,
                                            std::string& inputSqlState) {
-    // Existing builtin arrays use PostgreSQL's dimension/element wire
-    // envelope, not their text input codec. No user-type lookup or automatic
-    // array catalog construction belongs to this finite binary receiver.
     namespace rangeInput = analyzed_statistics::range_input;
     const auto range = rangeInput::builtin(typeOid);
     if (range) {
         const auto value = binaryRangeParameterText(*range, raw, moneyLocale, error, inputSqlState);
         return error.empty() ? quoteProtocolText(value, error) : std::string{};
-    }
-    const auto rangeElement = rangeInput::builtinArrayElement(typeOid);
-    const uint32_t arrayElement=rangeElement?rangeElement->oid:typeOid==3221?pg_lsn::oid:typeOid==1003?19:typeOid==1005?21:typeOid==1007?23:
-        typeOid==1016?20:typeOid==1009?25:typeOid==1015?1043:typeOid==3807?3802:typeOid==1187?1186:typeOid==2211?2206:typeOid==2210?2205:0;
-    if(arrayElement) {
-        const auto invalid=[&](const char* state,const char* message) {
-            inputSqlState=state;error=message;return std::string{};
-        };
-        size_t offset=0;
-        const auto word=[&](uint32_t& output) {
-            if(raw.size()-offset<4) {
-                inputSqlState="08P01";error="insufficient data left in message";return false;
-            }
-            output=0;
-            for(size_t byte=0;byte<4;++byte)output=(output<<8)|raw[offset++];
-            return true;
-        };
-        const auto signedWord=[](uint32_t value)->int64_t {
-            return value<=uint32_t(INT32_MAX)?int64_t(value):-1-int64_t(~value);
-        };
-        uint32_t dimensionCount=0,flags=0,element=0;
-        if(!word(dimensionCount))return {};
-        if(dimensionCount>uint32_t(INT32_MAX))return invalid("22P03","invalid number of array dimensions");
-        if(dimensionCount>6)return invalid("54000","number of array dimensions exceeds the maximum allowed (6)");
-        if(!word(flags))return {};
-        if(flags>1)return invalid("22P03","invalid array flags");
-        if(!word(element))return {};
-        // PostgreSQL diagnoses a disagreement between stable builtin OIDs.
-        // A non-builtin payload OID is not a portable identity: the declared
-        // builtin array still owns the receiver, without loading that OID.
-        if(element!=arrayElement && element<10000)
-            return invalid("42804","binary data has an unexpected array element type");
-        std::array<int64_t,6> lengths{},lowers{};
-        for(size_t dimension=0;dimension<dimensionCount;++dimension) {
-            uint32_t length=0,lower=0;
-            if(!word(length) || !word(lower))return {};
-            lengths[dimension]=signedWord(length);lowers[dimension]=signedWord(lower);
-        }
-        int64_t items=dimensionCount?1:0;
-        for(size_t dimension=0;dimension<dimensionCount;++dimension) {
-            if(lengths[dimension]<0 || items*lengths[dimension]>INT32_MAX)
-                return invalid("54000","array size exceeds the maximum allowed");
-            items*=lengths[dimension];
-        }
-        // Match the 64-bit PostgreSQL array datum-count allocation bound;
-        // do not allocate from this count before consuming actual elements.
-        if(items>134217727)return invalid("54000","array size exceeds the maximum allowed");
-        for(size_t dimension=0;dimension<dimensionCount;++dimension)
-            if(lowers[dimension]+lengths[dimension]>INT32_MAX)
-                return invalid("54000","array lower bound is too large");
-        if(!items) {
-            if(offset!=raw.size())return invalid("22P03","invalid binary input length for array parameter");
-            return quoteProtocolText("{}",error);
-        }
-        std::string text;
-        if(std::any_of(lowers.begin(),lowers.begin()+dimensionCount,[](int64_t lower){return lower!=1;})) {
-            for(size_t dimension=0;dimension<dimensionCount;++dimension)
-                text+='['+std::to_string(lowers[dimension])+':'+
-                    std::to_string(lowers[dimension]+lengths[dimension]-1)+']';
-            text+='=';
-        }
-        const auto validText=[](const std::string& value) {
-            for(size_t at=0;at<value.size();) {
-                const uint8_t lead=static_cast<uint8_t>(value[at]);
-                if(lead<0x80){if(!lead)return false;++at;continue;}
-                const size_t count=(lead&0xe0)==0xc0?2:(lead&0xf0)==0xe0?3:(lead&0xf8)==0xf0?4:0;
-                if(!count || count>value.size()-at)return false;
-                uint32_t point=lead&((1U<<(7-count))-1);
-                for(size_t next=1;next<count;++next) {
-                    const uint8_t byte=static_cast<uint8_t>(value[at+next]);
-                    if((byte&0xc0)!=0x80)return false;
-                    point=(point<<6)|(byte&0x3f);
-                }
-                if((count==2 && point<0x80) || (count==3 && point<0x800) ||
-                   (count==4 && point<0x10000) || point>0x10ffff ||
-                   (point>=0xd800 && point<=0xdfff))return false;
-                at+=count;
-            }
-            return true;
-        };
-        std::function<bool(size_t)> append=[&](size_t dimension) {
-            text+='{';
-            for(int64_t index=0;index<lengths[dimension];++index) {
-                if(index)text+=',';
-                if(dimension+1<dimensionCount) {
-                    if(!append(dimension+1))return false;
-                    continue;
-                }
-                uint32_t length=0;
-                if(!word(length))return false;
-                if(length==UINT32_MAX){text+="NULL";continue;}
-                if(length>uint32_t(INT32_MAX) || length>raw.size()-offset) {
-                    invalid("22P03","insufficient data left in array element");return false;
-                }
-                if (arrayElement == pg_lsn::oid) {
-                    if (length < 8) { invalid("08P01", "insufficient data left in message"); return false; }
-                    if (length > 8) { invalid("22P03", "improper binary format in array element"); return false; }
-                    uint64_t position = 0;
-                    for (size_t byte = 0; byte < length; ++byte)
-                        position = (position << 8) | raw[offset++];
-                    text += pg_lsn::format(position);
-                    continue;
-                }
-                const std::vector<uint8_t> cell(raw.begin()+offset,raw.begin()+offset+length);
-                offset+=length;
-                if (rangeElement) {
-                    auto value = binaryRangeParameterText(*rangeElement, cell, moneyLocale, error, inputSqlState);
-                    if (!error.empty()) return false;
-                    text += sql_array_text::quote(value);
-                } else if(arrayElement==19 || arrayElement==25 || arrayElement==1043 || arrayElement==3802 || arrayElement==1186) {
-                    std::string value=arrayElement==3802?
-                        jsonbProtocolParameterText(cell,true,error,inputSqlState):arrayElement==1186?
-                        intervalProtocolParameterText(cell,error,inputSqlState):std::string(cell.begin(),cell.end());
-                    if(!error.empty())return false;
-                    if (arrayElement == 19) {
-                        if (!prepareNameParameter(value, true, error, inputSqlState)) return false;
-                    } else if(!validText(value)){invalid("22021","invalid byte sequence for encoding UTF8");return false;}
-                    text+='"';
-                    for(char byte:value){if(byte=='"' || byte=='\\')text+='\\';text+=byte;}
-                    text+='"';
-                } else {
-                    const size_t width=arrayElement==21?2:(arrayElement==23 || arrayElement==2206 || arrayElement==2205)?4:8;
-                    if(length<width){invalid("08P01","insufficient data left in message");return false;}
-                    if(length>width){invalid("22P03","improper binary format in array element");return false;}
-                    const auto value=binaryProtocolParameterLiteral(arrayElement,cell,moneyLocale,error,inputSqlState);
-                    if(!error.empty())return false;
-                    text+=value;
-                }
-            }
-            text+='}';return true;
-        };
-        if(!append(0))return {};
-        if(offset!=raw.size())return invalid("22P03","invalid binary input length for array parameter");
-        return quoteProtocolText(text,error);
     }
     if(typeOid==3614) {
         try {return quoteProtocolText(TsVectorValue::fromBinary(raw).toString(),error);}
@@ -9121,6 +9047,10 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             std::string bindErrorSqlstate = "0A000";
             std::optional<CatalogManager::MetadataSnapshot> parameterCatalog;
             std::unordered_map<Oid, ProtocolParameterDeclaration> declarations;
+            // Budget the decoded array text across the entire Bind. Quoting
+            // can double a full 16 MiB frame, and numeric exponents can grow
+            // far beyond the input size.
+            size_t arrayTextRemaining = 32 * 1024 * 1024;
             for (uint16_t i = 0; i < valueCount; ++i) {
                 if (offset + 4 > message.payload.size()) {
                     bindError = true;
@@ -9161,13 +9091,23 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     const auto* enumType = declaration ? declaration->enumType : nullptr;
                     std::string literal = "NULL";
                     if (valueLength >= 0) {
-                        std::vector<uint8_t> raw(message.payload.begin() + static_cast<std::ptrdiff_t>(offset),
-                            message.payload.begin() + static_cast<std::ptrdiff_t>(offset + valueLength));
+                        const auto* start = message.payload.data() + offset;
                         offset += static_cast<size_t>(valueLength);
                         std::string state;
-                        literal = enumType
-                            ? protocolEnumParameterLiteral(*enumType, raw, *parameterCatalog, session, bindErrorMessage)
-                            : protocolParameterLiteral(oid, raw, format == 1, session, bindErrorMessage, state);
+                        std::optional<std::string> array;
+                        if (format == 1 && !enumType) {
+                            array = binaryArrayParameterLiteral(oid,
+                                {reinterpret_cast<const char*>(start), static_cast<size_t>(valueLength)},
+                                session.lcMonetary, arrayTextRemaining);
+                        }
+                        if (array) {
+                            literal = std::move(*array);
+                        } else {
+                            const std::vector<uint8_t> raw(start, start + valueLength);
+                            literal = enumType
+                                ? protocolEnumParameterLiteral(*enumType, raw, *parameterCatalog, session, bindErrorMessage)
+                                : protocolParameterLiteral(oid, raw, format == 1, session, bindErrorMessage, state);
+                        }
                         if (!bindErrorMessage.empty()) {
                             bindError = true;
                             bindErrorSqlstate = state.empty() ? protocolParameterErrorSqlstate(bindErrorMessage) : state;
