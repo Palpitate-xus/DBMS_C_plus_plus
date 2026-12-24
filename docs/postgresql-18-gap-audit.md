@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 查询参数中的二进制数组
+
+在同一组 35 种内置数组中，可以通过二进制参数传入并原样读回的类型从 8 种增加到 35 种。多维数组、下标、空值和错误码已与 PostgreSQL 18.6 对照。`PROTO-05` 仍为部分支持，自定义类型和完整的日期、数值范围尚未验证。[示例](MANUAL.md#binary-array-params-20261224) · [测试](test-report.md#binary-array-params-20261224) · [计时](performance-report-2026-10-30.md#binary-array-params-20261224)
+
+[PostgreSQL 的数组接收函数](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/arrayfuncs.c)先读取维度、下标和元素编号，再按声明逐个解码。[SQLite 的参数接口](https://www.sqlite.org/c3ref/bind_blob.html)能绑定一段二进制数据，[DuckDB 的列表向量](https://duckdb.org/docs/current/clients/c/vector)用偏移量、长度和子向量定位元素。本库在读取 PostgreSQL 消息时直接引用当前元素的字节，保留原有的 SQL 类型转换和结果输出。
+
 ## 2026-12-24 · 批量导入与触发器
 
 普通表导入数据时，触发器可以在整批结束后读取所有成功写入的行。客户端和文件导入都已对照 PostgreSQL 18.6。客户端导入分区表仍不支持，`DML-06`、`CAT-18`、`PROTO-06` 保留部分完成。[示例](MANUAL.md#copy-triggers-20261224) · [测试](test-report.md#copy-triggers-20261224) · [耗时](performance-report-2026-10-30.md#copy-triggers-20261224)

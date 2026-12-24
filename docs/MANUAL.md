@@ -1194,11 +1194,43 @@ ORDER BY local_time DESC FETCH FIRST 10 ROWS WITH TIES;
 | `BYTEA` | 二进制数据，支持 hex (`\xDEADBEEF`) 和 escape 格式 |
 | `BLOB` | 大字节对象 (MySQL 兼容) |
 
-数组请求 PostgreSQL 二进制结果格式时，已有标量二进制发送 codec 的内置
-元素可作为数组输出，保留维度、真实下界、元素 OID、SQL NULL 和空数组的
-区别；不要把二进制结果与二进制 Bind 输入混同，后者不由本项实现。
-已有的 `TIMETZ` 标量发送实现也用于二进制数组结果。数组封套边界见[R110](issue-review-r110-array-binary-result.md)，
-INTERVAL的后续真实发送实现见[R113](issue-review-r113-interval-binary-result.md)。
+<a id="binary-array-params-20261224"></a>
+
+#### 在客户端传入二进制数组
+
+查询可以用一个参数接收整个数组。例如，`SELECT $1::boolean[] AS flags` 接收三个状态，依次为真、未知、假。下面的 C++ 函数用 PostgreSQL 的 `libpq` 发送这个数组。参数类型编号 `1000` 表示布尔数组，数组中的元素类型编号 `16` 表示布尔值。
+
+```cpp
+#include <libpq-fe.h>
+
+PGresult* readFlags(PGconn* conn) {
+    const unsigned char data[] = {
+        0,0,0,1, 0,0,0,1, 0,0,0,16, 0,0,0,3, 0,0,0,1,
+        0,0,0,1,1, 255,255,255,255, 0,0,0,1,0
+    };
+    const Oid types[] = {1000};
+    const char* values[] = {reinterpret_cast<const char*>(data)};
+    const int sizes[] = {sizeof(data)}, formats[] = {1};
+    return PQexecParams(conn, "SELECT $1::boolean[] AS flags", 1,
+                        types, values, sizes, formats, 0);
+}
+```
+
+调用方检查 `PQresultStatus` 是否为 `PGRES_TUPLES_OK`。成功时，`PQgetvalue(result, 0, 0)` 返回 `{t,NULL,f}`。把最后一个参数改为 `1` 可以读回 34 字节的二进制数组。处理完要调用 `PQclear(result)`。通常由驱动程序编码数组，只有直接使用二进制接口时才需要构造这些字节。
+
+本次核对了 35 种数组。下表列出元素类型，每种类型后面加 `[]` 就是数组类型。
+
+| 类别 | 元素类型 |
+| --- | --- |
+| 数字和标识符 | `smallint`、`integer`、`bigint`、`real`、`double precision`、`numeric`、`money`、`oid`、`uuid`、`pg_lsn` |
+| 文字和二进制 | `text`、`varchar`、`bpchar`、`boolean`、`bytea`、`bit`、`varbit`、`jsonb` |
+| 日期和时间 | `date`、`time`、`timetz`、`timestamp`、`timestamptz`、`interval` |
+| 网络地址 | `inet`、`cidr`、`macaddr`、`macaddr8` |
+| 几何 | `point`、`lseg`、`path`、`box`、`polygon`、`line`、`circle` |
+
+可以使用一到六维数组，也可以传空数组。数组本身为空值、空数组和含有空值的数组是三种不同的输入。同一条 `Bind` 消息中的二进制数组转成内部文本后合计最多 32 MiB。超过限制时返回 `54000`。日期和数值仍受本库的年份和精度限制。[完整测试与限制](test-report.md#binary-array-params-20261224)
+
+#### 类型信息和存储格式
 
 CHAR/VARCHAR与数组共存时，SELECT *仍应保留字符列声明长度；普通表、TEMP、
 空结果和NULL不应改变typmod或真实列来源。修复和边界见[R115](issue-review-r115-scalar-alias-projection-metadata.md)。
@@ -1209,7 +1241,7 @@ DATE/TIME/TIMETZ/INTERVAL对外逻辑长度分别为4/8/12/16，数组为-1；�
 
 INTERVAL二进制结果为网络字节序int64微秒、int32天、int32月，共16字节，
 日历字段不会折成总秒；正负无限使用对应三个字段全最大/最小值。INTERVAL[]
-保留维度、下界和NULL，复用真实元素发送；binary Bind输入仍不由此实现。
+保留维度、下界和 NULL，也可作为[二进制参数](#binary-array-params-20261224)传入。
 详见[R113](issue-review-r113-interval-binary-result.md)。
 
 普通非物化视图的CREATE、CREATE TEMP/TEMPORARY和CREATE OR REPLACE语法
