@@ -4,6 +4,26 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="sort-stats-20261224"></a>
+
+## 按时间分页查询
+
+```sql
+CREATE TABLE events (id integer PRIMARY KEY, happened_at timestamp(6), note text);
+INSERT INTO events VALUES (1, '2026-12-24 12:00:00.000001', '打开'),
+                          (2, '2026-12-24 12:00:00.000001', '保存'),
+                          (3, '2026-12-24 12:00:01', '关闭');
+ANALYZE events;
+SELECT id, note FROM events
+ORDER BY happened_at DESC, id DESC LIMIT 2 OFFSET 1;
+```
+
+跳过最新的一条记录后，依次返回 2、1。两个时间相同的事件用唯一的 `id` 决定顺序。
+需要排序并写临时文件时，每批只需保留排在前 `LIMIT + OFFSET` 的候选行。较大的偏移量仍可能增加内存和磁盘开销。
+`ANALYZE` 统计微秒精度的时间列时会复用转换后的值，不改变存储精度或查询结果。
+
+[查看测试与限制](test-report.md#regression-20261224)
+
 ## numeric 对数（2026-11-08）
 
 `ln`、`log` 和 `log10` 的 numeric 路径使用十进制计算；例如高精度数值可用于查询和 DEFAULT。Numeric 的有效精度和 scale 仍各限 1000 位，部分 PostgreSQL 可表示的结果会返回 `22003`；错误诊断字段与 PostgreSQL 尚不完全一致。[测试范围和限制](test-report.md#numeric-log-decimal-20261108)；[性能测量](performance-report-2026-10-30.md#numeric-log-cost-20261108)。

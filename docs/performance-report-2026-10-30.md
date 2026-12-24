@@ -4,6 +4,40 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="sort-stats-20261224"></a>
+
+## 2026-12-24 · 分页排序和时间列统计
+
+对照 `40d44f02` 和 `7d62bd8d`。下表是本机客户端从发出语句到读完响应的中位耗时，单位为毫秒。箭头左边是修改前，右边是修改后。
+
+| 操作 | 第一轮 | 第二轮 | 新版耗时较短的次数 |
+| --- | ---: | ---: | ---: |
+| 分页取 5 行 | 306.2 → 242.8 | 275.5 → 202.3 | 23/24 |
+| 返回全部 2,048 行 | 652.3 → 677.2 | 573.9 → 564.9 | 11/24 |
+| 更新两列时间统计 | 3009.0 → 233.3 | 2561.0 → 190.2 | 12/12 |
+
+分页查询耗时下降 20.7% 和 26.6%，更新统计耗时下降 92.2% 和 92.6%。完整排序没有稳定提速。开发中尝试替换归并算法，完整排序的两次中位耗时反而增加了 6.3% 和 2.2%，最终撤回了这部分改动。
+
+**为什么会有差别**
+
+- 排在每批前七名之外的行不可能进入全局前七名。因此，遇到一条很大的记录而写出临时文件后，后面的批次仍能只保留七个候选。单独测[排序器](../tests/bounded_sort_runs_test.cpp)，设置 2,048 字节预算，先放入 16 KiB 的一行，再按键降序放入 1,000 行各 16 字节的数据，取前三行。临时文件写入量从 35,816 降至 16,596 字节，文件数从两个降至一个。写入量由实际 `pwrite` 返回值累加，包含文件头的回写。
+- `ANALYZE` 以前每次比较都要转换两端的时间值。现在先验证，再按列暂存微秒数用于排序和统计出现次数。临时数据随本次统计结束释放。这里测量的是显式 `ANALYZE`，无法据此推算整笔事务提速多少。
+
+**复测方法**
+
+使用同一台 Linux 主机的两个独立数据库进程，GCC 13.3、C++17、`-O0`，启用 ICU 和 zlib。本机 TCP 简单查询，两个版本在同一个逻辑 CPU 上交替先后执行。每轮重新启动进程，先预热两对，随后记录 12 对查询或 6 对统计更新。排序和统计分别使用 CPU 42、41。机器同时运行其他测试，结果会有波动，仅用于这两份调试构建的对照。
+
+1. 创建 `mix(id int, payload text COLLATE "C")`，设置 `work_mem='64kB'`。按编号 0 到 2,047 每批插入 64 行。文本以 `(id * 997) % 2048` 补足四位十进制数字后接短横线，再追加 175 个 `x`，编号 0 改为追加 65,536 个。执行下方查询，再去掉 `LIMIT 5 OFFSET 2` 复测。每次都与按完整文本排序的预期行逐列比较。
+2. 创建 `stamps(ts timestamp(6), instant timestamptz)`，插入 64 行。两列均为 2000 年 1 月 1 日零点加 `(id * 37) % 64` 微秒，编号从 0 开始，第二列显式加 `+00`。执行 `ANALYZE stamps`，每次计时结束后确认仍有 64 行。
+
+```sql
+SELECT id, payload FROM mix
+UNION ALL SELECT id, payload FROM mix WHERE id < 0
+ORDER BY payload, id LIMIT 5 OFFSET 2;
+```
+
+实现参考了 [PostgreSQL 的排序](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/sort/tuplesort.c)和[统计采集](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/commands/analyze.c)，也对照了 [DuckDB 的 Top N](https://github.com/duckdb/duckdb/blob/main/src/execution/operator/order/physical_top_n.cpp) 和 [SQLite 的排序与行数限制](https://github.com/sqlite/sqlite/blob/master/src/select.c)。本次耗时只比较本库的两个版本。[全量回归](test-report.md#regression-20261224)
+
 <a id="domain-syntax-20261224"></a>
 
 ## 2026-12-24 · 同一批数据共用域检查规则

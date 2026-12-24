@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 分页排序和时间列统计
+
+已对照 PostgreSQL 18.6 检查长短行混排、空值顺序、偏移量、二进制结果和保存点回滚。
+时间列统计另与修改前的完整统计文件逐字节比较。`OPT-04` 和 `OPT-10` 仍为部分支持。
+[全量回归及失败清单](test-report.md#regression-20261224) · [耗时和临时文件写入量](performance-report-2026-10-30.md#sort-stats-20261224)
+
 ## 2026-12-24 · 批量导入时复用域检查表达式
 
 文本、CSV 和二进制导入可在同一条语句内复用域检查表达式。不同整数位宽、空值、数组和带序列调用的检查已与 PostgreSQL 18.6 对照。`DML-06` 和 `PROTO-06` 仍为部分支持。[测试](test-report.md#domain-syntax-20261224) · [性能](performance-report-2026-10-30.md#domain-syntax-20261224)

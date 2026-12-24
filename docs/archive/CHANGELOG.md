@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-13 · 可以和 PostgreSQL 交换 IP 和 MAC 地址了
+
+二进制 `COPY` 支持 IPv4、IPv6、网段和 MAC 地址。导入地址数组时会保留下标和空值。
+
+[使用示例](../MANUAL.md#copy-binary-network) · [文件互换测试](../test-report.md#copy-network-20261213) · [导入导出耗时](../performance-report-2026-10-30.md#copy-network-20261213)
+
 ## 2026-12-13 · 可以和 PostgreSQL 交换坐标和路径了
 
 二进制 `COPY` 支持点、线段、多边形等七种几何数据及其数组。导入路径时会保留点的顺序和路径是否闭合。
