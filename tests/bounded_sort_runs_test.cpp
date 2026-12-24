@@ -324,8 +324,62 @@ int main() {
             exact = runs.next(value) && same(value, row(i, 1000 - i, 16)) && exact;
         exact = !runs.next(value) && exact;
         runs.close();
-        check("later initial runs spool only prefix after oversized row",
-              exact && cleaned() && observed.initialWritten < 32768 && observed.mergeWritten < 16384);
+        std::cout << "MIXED_WIDTH initial=" << observed.initialWritten
+                  << " final=" << observed.mergeWritten << " files=" << observed.creates << '\n';
+        check("one oversized row and a bounded suffix need no intermediate merge",
+              exact && cleaned() && observed.initialWritten < 16500 && observed.mergeWritten < 256 &&
+              observed.creates == 1 && observed.truncates == 0);
+    }
+    {
+        reset(); Runs runs(2048, {}, Less{}, size_t{3}, batchSort);
+        runs.add(row(99, 0, 16384));
+        for (size_t i = 1; i <= 3; ++i) runs.add(row(i, i, 16));
+        auto rejected = row(10, 4, 8192);
+        const auto bytes = observed.bytesCalls;
+        const auto buffer = rejected.payload.data();
+        runs.addReusable(rejected);
+        bool good = runs.spilled() && bytes == observed.bytesCalls &&
+            buffer == rejected.payload.data() && same(rejected, row(10, 4, 8192));
+        rejected.key = -1;
+        runs.addReusable(rejected);
+        runs.finish(); Row value;
+        good = runs.next(value) && same(value, row(-1, 4, 8192)) && good;
+        for (size_t i = 1; i <= 2; ++i)
+            good = runs.next(value) && same(value, row(i, i, 16)) && good;
+        good = !runs.next(value) && good;
+        runs.close();
+        check("rejected row remains reusable after spill and can later win", good && cleaned());
+    }
+    {
+        bool exact = true;
+        const std::optional<size_t> bounds[] = {0, 1, 3, 7, 32, std::nullopt};
+        for (const auto budget : {1024, 8192, 65536}) for (auto bound : bounds) {
+            reset(); Runs runs(budget, {}, Less{}, bound, batchSort);
+            std::vector<Row> expected;
+            for (size_t i = 0; i < 231; ++i) {
+                const size_t width = i % 37 == 0 ? 16384 : (i * 31) % 113;
+                expected.push_back(row(int64_t(i * 17 % 9) - 4, i, width, i % 5 == 0));
+                runs.add(expected.back());
+            }
+            std::sort(expected.begin(), expected.end(), Less{});
+            runs.finish(); Row value;
+            for (size_t i = 0; i < bound.value_or(expected.size()); ++i)
+                exact = runs.next(value) && same(value, expected[i]) && exact;
+            exact = !runs.next(value) && exact;
+            runs.close();
+            exact = cleaned() && exact;
+        }
+        check("mixed widths across budgets and bounds preserve ties and NULLs", exact);
+    }
+    {
+        reset(); Runs runs(65536, {}, Less{}, std::nullopt, batchSort);
+        for (size_t i = 0; i < 128; ++i) runs.add(row(i, i, 1024));
+        runs.finish(); Row value;
+        bool first = runs.next(value) && same(value, row(0, 0, 1024));
+        observed.primary = std::make_exception_ptr(dbms::DbError("22012", "next comparison"));
+        observed.comparisonFailure = true; bool identity = false;
+        try { runs.next(value); } catch (...) { identity = std::current_exception() == observed.primary; }
+        check("refill comparison failure closes all files", first && identity && terminal(runs));
     }
     {
         reset(); Runs runs(2048,{},Less{},size_t(3),batchSort);
@@ -421,7 +475,7 @@ int main() {
         try { eight(runs); runs.finish(); } catch (const dbms::DbError& error) { exact=error.sqlState()=="58030"; }
         check("impossible on-disk run count rejected before allocation",terminal(runs) && exact && observed.triggered);
     }
-    assert(checked==24);
+    assert(checked==27);
     std::cout << "BOUNDED_SORT_RUNS_COMPLETE " << checked << " FAILURES " << failures << '\n';
     return failures?1:0;
 }

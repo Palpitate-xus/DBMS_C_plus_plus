@@ -72,7 +72,7 @@ private:
         if (rows_.size() == std::numeric_limits<size_t>::max())
             throw DbError("54000", "too many sort input rows");
         size_t next = std::max<size_t>(1, product(rows_.capacity(), 2));
-        if (!input_ && bound_) next = std::min(next, *bound_);
+        if (bound_) next = std::min(next, *bound_);
         return std::max(next, rows_.size() + 1);
     }
     bool exceeds(size_t capacity, size_t dynamic) const {
@@ -122,7 +122,10 @@ private:
         if (bound_ && (!*bound_ || (presorted_ && inputTotal_ > *bound_))) return;
         // Rejected TopN rows need no deep capacity traversal. Their original
         // SQL keys and early targets have already been evaluated by the owner.
-        if (!input_ && bound_ && heapReady_) {
+        // Each run can independently reject rows once it holds N better
+        // candidates. A wide row that forced a previous spill need not
+        // disable the bounded heap for the rest of the input.
+        if (heapReady_) {
             if (!checkedLess(row, rows_.front())) return;
             const auto extra = extraBytes(row);
             const auto priorExtra = extraBytes(rows_.front());
@@ -143,8 +146,8 @@ private:
                 return;
             }
             // Previously rejected rows remain dominated by the retained
-            // bound-sized witness set. Spool that set and all later rows;
-            // sorting it externally still yields the exact first bound rows.
+            // bound-sized witness set. Flush it before starting a new run
+            // with the replacement that would exceed our byte budget.
             flushRun();
         }
         const auto extra = extraBytes(row);
@@ -157,7 +160,7 @@ private:
             // One oversized incoming row is allowed, then immediately becomes
             // its own run. Do not retain an input-sized list of large rows.
             flushRun();
-        } else if (!presorted_ && !input_ && bound_ && rows_.size() == *bound_) {
+        } else if (!presorted_ && bound_ && rows_.size() == *bound_) {
             const auto compare = [&](const Row& a, const Row& b) { return checkedLess(a,b); };
             std::make_heap(rows_.begin(), rows_.end(), compare);
             heapReady_ = true;
