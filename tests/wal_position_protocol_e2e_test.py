@@ -68,7 +68,14 @@ def live_positions(wire, peer, data_dir):
     assert inserted > before and inserted == active_wal_end(data_dir)
     assert read_position(peer) == inserted
     flushed = read_flush_position(wire, b"T")
-    assert before_flush <= flushed <= inserted and read_flush_position(peer) == flushed
+    # A background flush can advance the shared position between requests,
+    # even while the transaction is open. Bracket the peer's sample with
+    # the writer's and require exact agreement after the synchronous commit.
+    peer_flush = read_flush_position(peer)
+    observed = read_flush_position(wire, b"T")
+    assert before_flush <= flushed <= peer_flush <= observed <= inserted, (
+        before_flush, flushed, peer_flush, observed, inserted)
+    assert read_position(peer) == inserted == active_wal_end(data_dir)
     wire.command("COMMIT", "COMMIT")
     committed = read_position(wire)
     assert committed > inserted and committed == active_wal_end(data_dir)
