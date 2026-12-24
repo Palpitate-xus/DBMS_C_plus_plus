@@ -124,7 +124,8 @@ void test_checked_lookup_distinguishes_absence() {
     assert(tree.allValuesChecked(values) && values.empty());
     std::vector<dbms::BPTree::LeafEntry> entries(1);
     assert(tree.readLeafEntriesChecked(0, entries) == LeafEntriesResult::Complete && entries.empty());
-    assert(tree.insert("key", 11));
+    assert(tree.insertChecked("key", 11) == dbms::BPTree::InsertResult::Inserted);
+    assert(tree.insertChecked("key", 12) == dbms::BPTree::InsertResult::Duplicate);
     assert(tree.searchChecked("key", value) == dbms::BPTree::SearchResult::Found);
     assert(value == 11);
     assert(tree.searchChecked("missing", value) ==
@@ -139,6 +140,7 @@ void test_checked_lookup_distinguishes_absence() {
     assert(tree.readLeafEntriesChecked(2, entries) == LeafEntriesResult::LimitExceeded && entries.empty());
     tree.close();
     assert(tree.searchChecked("key", value) == dbms::BPTree::SearchResult::Error);
+    assert(tree.insertChecked("key", 1) == dbms::BPTree::InsertResult::Error);
     assert(!tree.searchMultiChecked("key", values));
     assert(tree.readLeafEntriesChecked(3, entries) == LeafEntriesResult::Error && entries.empty());
     cleanup(path);
@@ -367,6 +369,8 @@ void test_signed_integer_prefix_and_legacy_reopen() {
         assert(tree.insert(std::to_string(low), 1));
         assert(tree.insert(std::to_string(high) + '\x01', 2));
         assert(!tree.insert("+0", 9999));
+        assert(tree.insertChecked("+0", 9999) == dbms::BPTree::InsertResult::Duplicate);
+        assert(tree.insertChecked("bad", 3) == dbms::BPTree::InsertResult::Error);
         assert(!tree.insert("1\x01" "2", 3));
         assert(tree.remove("-208"));
         assert(tree.insert("-208\x01", 792));
@@ -581,6 +585,7 @@ void test_internal_page_cycle_fails_closed() {
     assert(tree.rangeScan("a", "z").empty());
     assert(tree.allValues().empty());
     assert(tree.searchChecked("key", value) == dbms::BPTree::SearchResult::Error);
+    assert(tree.insertChecked("key", 1) == dbms::BPTree::InsertResult::Error);
     std::vector<int64_t> values{99};
     assert(!tree.searchMultiChecked("key", values) && values.empty());
     values = {99};

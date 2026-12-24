@@ -722,24 +722,28 @@ BPTree::SearchResult BPTree::searchNode(
 // Insert
 // ========================================================================
 bool BPTree::insert(const std::string& key, int64_t value) {
+    return insertChecked(key, value) == InsertResult::Inserted;
+}
+
+BPTree::InsertResult BPTree::insertChecked(const std::string& key, int64_t value) {
     std::unique_lock<std::shared_mutex> treeLock(treeMutex_);
-    if (!bp_ || !bp_->isOpen()) return false;
+    if (!bp_ || !bp_->isOpen()) return InsertResult::Error;
     const auto storedKey = keyForStorage(key);
-    if (!storedKey) return false;
+    if (!storedKey) return InsertResult::Error;
     const std::string& normalizedKey = *storedKey;
     if (header_.rootPage == 0) {
         // Create root leaf
         uint32_t root = allocPage();
-        if (root == 0) return false;
+        if (root == 0) return InsertResult::Error;
         Node node;
         node.isLeaf = 1;
         node.numKeys = 1;
         node.keys.push_back(normalizedKey);
         node.values.push_back(value);
         node.nextLeaf = 0;
-        if (!writeNode(root, std::move(node))) return false;
+        if (!writeNode(root, std::move(node))) return InsertResult::Error;
         header_.rootPage = root;
-        return writeHeader();
+        return writeHeader() ? InsertResult::Inserted : InsertResult::Error;
     }
 
     // Check if key already exists
@@ -747,27 +751,29 @@ bool BPTree::insert(const std::string& key, int64_t value) {
     TraversalPath visited;
     const SearchResult existing = searchNode(header_.rootPage, normalizedKey,
                                              dummy, visited);
-    if (existing != SearchResult::NotFound) return false;
+    if (existing == SearchResult::Found) return InsertResult::Duplicate;
+    if (existing == SearchResult::Error) return InsertResult::Error;
 
     auto rootOpt = readNode(header_.rootPage);
-    if (!rootOpt) return false;
+    if (!rootOpt) return InsertResult::Error;
     if (rootOpt->numKeys == header_.order) {
         // Split root
         const uint32_t oldRoot = header_.rootPage;
         uint32_t newRoot = allocPage();
-        if (newRoot == 0) return false;
+        if (newRoot == 0) return InsertResult::Error;
         Node nr;
         nr.isLeaf = 0;
         nr.numKeys = 0;
         nr.children.push_back(oldRoot);
-        if (!writeNode(newRoot, std::move(nr))) return false;
-        if (!splitChild(newRoot, 0, oldRoot)) return false;
+        if (!writeNode(newRoot, std::move(nr))) return InsertResult::Error;
+        if (!splitChild(newRoot, 0, oldRoot)) return InsertResult::Error;
         header_.rootPage = newRoot;
-        if (!writeHeader()) return false;
+        if (!writeHeader()) return InsertResult::Error;
         // Re-read root after split
     }
     visited.clear();
-    return insertNonFull(header_.rootPage, normalizedKey, value, visited);
+    return insertNonFull(header_.rootPage, normalizedKey, value, visited)
+        ? InsertResult::Inserted : InsertResult::Error;
 }
 
 // ========================================================================

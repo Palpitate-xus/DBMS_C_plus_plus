@@ -109,6 +109,58 @@ def run(test):
             assert 1 < len(before) < 12 and len(after) <= len(before) + 1, (before, after)
             command('SELECT * FROM copy_disk ORDER BY id', fixed)
 
+    command('CREATE TABLE copy_inventory(id integer PRIMARY KEY, body text)')
+    inventory = 'SELECT * FROM copy_inventory ORDER BY id'
+    start = lsn()
+    load('copy_inventory', fixed[:512])
+    end = lsn()
+    if test.server:
+        before, after = heap_writes(test.server, start, end, 'copy_inventory')
+        assert 1 < len(before) < 8 and before == after and len(set(after)) == len(after), (before, after)
+    command(inventory, fixed[:512])
+    for key in (0, 125, 302, 511):
+        command(f'SELECT * FROM copy_inventory WHERE id = {key}', [fixed[key]])
+
+    # Input errors in this batch precede index conflicts. A completed
+    # batch must report its conflict before conversion of the next one.
+    new = [[str(i), 'new'] for i in range(1000, 2000)]
+    for conflict in ([['0', 'old']], [['600', 'a'], ['+0600', 'b']]):
+        load('copy_inventory', conflict + [['bad', 'invalid']], '22P02')
+        load('copy_inventory', conflict + [[r'\N', 'null']], '23502')
+        load('copy_inventory', conflict, '23505')
+    load('copy_inventory', [['0', 'old']] + new[:999] + [['bad', 'invalid']], '23505')
+    command(inventory, fixed[:512])
+
+    for kind, low, high in (('smallint', -32768, 32767), ('bigint', -2**63, 2**63-1)):
+        table = 'copy_' + kind
+        command(f'CREATE TABLE {table}(id {kind}, body text, PRIMARY KEY(id))')
+        limits = [[str(low), 'min'], ['0', None], [str(high), 'max']]
+        load(table, limits[::-1])
+        load(table, [['-0', 'also zero']], '23505')
+        command(f'SELECT * FROM {table} ORDER BY id', limits)
+
+    # The wire format and column order cannot change the physical key.
+    command('CREATE TABLE copy_key_packets(body text, id int PRIMARY KEY)')
+    query = b'COPY copy_key_packets(id,body) FROM STDIN WITH (FORMAT binary)'
+    for duplicate in (False, True):
+        test.sock.sendall(client.typed(b'Q', query + bytes(1)))
+        assert client.read_message(test.sock) == (b'G', struct.pack('!bhhh', 1, 2, 1, 1))
+        test.sock.sendall(b''.join(client.typed(b'd', data[i:i+91]) for i in range(0, len(data), 91))
+                          + client.typed(b'c', b''))
+        reply = client.read_until_ready(test.sock)
+        assert reply[-1] == (b'Z', b'I'), reply[-3:]
+        assert state(reply) == ('23505' if duplicate else None), reply[-3:]
+        assert command_tags(reply) == ([] if duplicate else [b'COPY 1200']), reply[-3:]
+        command('SELECT id,body FROM copy_key_packets ORDER BY id', fixed)
+
+    command('CREATE TABLE copy_key_file(id integer PRIMARY KEY, body text)')
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'stock.csv'
+        path.write_text(''.join(i + ',' + text + '\n' for i, text in fixed))
+        command(f"COPY copy_key_file FROM '{path}' WITH (FORMAT csv) WHERE id >= 900")
+    command('SELECT * FROM copy_key_file ORDER BY id', fixed[900:])
+    load('copy_key_file', [['901', 'duplicate']], '23505')
+
     # The failing row follows a full batch and the unflushed suffix.
     command('BEGIN')
     command('SAVEPOINT load_start')
@@ -133,9 +185,13 @@ def run(test):
     command('SELECT * FROM copy_keys WHERE id = 3', [['3', 'c']])
 
     command('CREATE TABLE copy_sparse(id integer, body text) WITH (fillfactor=55)')
+    # Check committed index records on both sides of a checkpoint. Keep
+    # the uncommitted batch and the peer's committed row in the redo range.
+    command('CHECKPOINT')
     load('copy_sparse', rows)
     command('BEGIN')
     load('copy_pages', rows, ready=b'T')
+    load('copy_inventory', new[:173], ready=b'T')
     # Another transaction may reuse the last page of the pending import.
     # Its committed row must survive undo of the importing transaction.
     if test.server:
@@ -148,6 +204,8 @@ def run(test):
         else:
             client.startup_reference(peer, user, database, password)
         command(select, rows + more, peer)
+        command(inventory, fixed[:512], peer)
+        command("INSERT INTO copy_inventory VALUES (3000, 'other')", sock=peer)
         command("INSERT INTO copy_pages VALUES (2000, 'other')", sock=peer)
     if test.server:
         test.runner.restart_ours_after_crash(test.server, client)
@@ -159,6 +217,32 @@ def run(test):
     command('SELECT * FROM copy_packets ORDER BY id', fixed)
     command('SELECT * FROM copy_ranges ORDER BY id', fixed[:512])
     command('SELECT * FROM copy_keys', [['3', 'c']])
+    command('SELECT id,body FROM copy_key_packets ORDER BY id', fixed)
+    command('SELECT * FROM copy_key_file ORDER BY id', fixed[900:])
+    command(inventory, fixed[:512] + [['3000', 'other']])
+    command('SELECT * FROM copy_inventory WHERE id = 3000', [['3000', 'other']])
+
+    # A duplicate in the middle of a page must undo the suffix as well
+    # as earlier pages. Check both preserved keys and reuse after rollback.
+    command('BEGIN')
+    command("INSERT INTO copy_inventory VALUES (850,'keep')")
+    command('SAVEPOINT keys')
+    peer_row = [['3000', 'other']]
+    saved = fixed[:512] + [['850', 'keep']]
+    for failed in (new[:173] + [['850', 'duplicate']] + new[173:402],
+                   new + new[300:338], new[:7] + [['1001', 'x' * 5000]],
+                   [['1003', 'x' * 5000]] + new[:8]):
+        load('copy_inventory', failed, '23505', ready=b'E')
+        command('ROLLBACK TO keys')
+        command(inventory, saved + peer_row)
+        command('SELECT * FROM copy_inventory WHERE id = 850', [['850', 'keep']])
+    load('copy_inventory', new, ready=b'T')
+    command(inventory, saved + new + peer_row)
+    command('ROLLBACK')
+    command(inventory, fixed[:512] + peer_row)
+
+    load('copy_inventory', new)
+    command(inventory, fixed[:512] + new + [['3000', 'other']])
 
 
 if __name__ == '__main__':

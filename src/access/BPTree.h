@@ -67,6 +67,10 @@ public:
     // BP_KEY_LEN bytes. Signed indexes accept decimal integer keys.
     // Returns false if the stored key already exists.
     bool insert(const std::string& key, int64_t value);
+    // Report a conflict separately from a failed traversal or write, while
+    // the search and insertion still share one exclusive tree lock.
+    enum class InsertResult { Inserted, Duplicate, Error };
+    InsertResult insertChecked(const std::string& key, int64_t value);
 
     // Remove key. Returns false if key not found.
     bool remove(const std::string& key);

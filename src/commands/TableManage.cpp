@@ -8351,6 +8351,8 @@ public:
 };
 
 struct StorageEngine::InsertTriggerStatement {
+    // One physical key per buffered row for a single signed integer PK.
+    std::vector<std::string> copyPrimaryKeys;
     std::string database, relation;
     uint64_t relationId = 0, transaction = 0;
     std::vector<Trigger> rowTriggers, afterStatements;
@@ -35463,6 +35465,15 @@ DBStatus StorageEngine::flushCopyTuples(InsertBatchSchema& batch) {
     if (!allocator || !markSpecializedIndexesBeforeMutation(scope.database, name,
             &batch.emptySpecializedGeneration_)) return DBStatus::IO_ERROR;
 
+    const auto& keys = scope.copyPrimaryKeys;
+    BPTree* primary = nullptr;
+    if (table.hasPrimaryKey()) {
+        if (keys.size() != batch.copyTuples_.size() || !signedIntegerPrimaryKeyColumn(table))
+            return DBStatus::CORRUPTED_DATA;
+        primary = getPKIndex(scope.database, name);
+        if (!primary || !primary->isOpen() || primary->usesCompositePrimaryFingerprints())
+            return DBStatus::IO_ERROR;
+    }
     std::vector<uint16_t> slots(batch.copyTuples_.size());
     size_t offset = 0;
     while (offset < batch.copyTuples_.size()) {
@@ -35473,20 +35484,30 @@ DBStatus StorageEngine::flushCopyTuples(InsertBatchSchema& batch) {
             batch.copyTuples_.data() + offset, batch.copyTuples_.size() - offset,
             page, slots.data(), count);
         if (status != DBStatus::OK) return status;
-        // Install undo and serializable-write bookkeeping for this page
-        // before a later page's WAL failure can stop the batch.
+        // A duplicate or write error can stop the very first index entry.
+        // Register undo for the entire published page before touching the tree.
+        // Undo removes a key only when the RID matches this insertion.
+        const auto logStart = context.txnLog.size();
         for (size_t i = 0; i < count; ++i) {
-            const auto logStart = context.txnLog.size();
             logTxnInsert(name, encodeRid(page, slots[i]),
                 stripRowHeader(batch.copyTuples_[offset + i], table.formatVersion, table.len()),
                 nullptr, 0, 0, true);
-            if (context.indexedInsertLogEnd == logStart && context.txnLog.size() == logStart + 1)
-                context.indexedInsertLogEnd = context.txnLog.size();
         }
+        if (primary) {
+            for (size_t i = 0; i < count; ++i) {
+                checkForQueryInterrupt();
+                const auto result = primary->insertChecked(keys[offset + i], encodeRid(page, slots[i]));
+                if (result == BPTree::InsertResult::Duplicate) return DBStatus::DUPLICATE_KEY;
+                if (result != BPTree::InsertResult::Inserted) return DBStatus::IO_ERROR;
+            }
+        }
+        if (context.indexedInsertLogEnd == logStart && context.txnLog.size() == logStart + count)
+            context.indexedInsertLogEnd = context.txnLog.size();
         offset += count;
         dbms::recordTableMutation(scope.database, name, dbms::TableMutation::Insert, count);
         if (!maintainSpecializedIndexesAfterMutation(scope.database, name)) return DBStatus::IO_ERROR;
     }
+    batch.triggerStatement_->copyPrimaryKeys.clear();
     batch.copyTuples_.clear();
     batch.copyBytes_ = 0;
     return DBStatus::OK;
@@ -36081,6 +36102,23 @@ DBStatus StorageEngine::insertInternal(
             return DBStatus::DUPLICATE_KEY;
         }
     };
+    // Keep the ordinary transaction key lock. For a plain integer PK the
+    // locked B-tree insertion can perform the conflict check itself, after
+    // the other inputs in this COPY batch have been converted.
+    const bool copyCandidate = batchSchema && batchSchema->bufferCopy_ &&
+        keepsBatchDefinitionFence() && insertStatement &&
+        !insertedRows && !owningRows && !checkNewRow && !conflictArbiter &&
+        !captureLogicalInsert && !insertStatement->relationNew &&
+        operationTriggers.empty() && tbl.physicalRelationId && !tbl.rowLevelSecurity &&
+        tbl.partitionType == TableSchema::PartitionType::None &&
+        tbl.uniqueConstraints.empty() && tbl.fks.empty() &&
+        tbl.additionalCheckConstraints.empty() && secondaryIndexMetadata.empty() &&
+        compositeIndexMetadata.empty() && !tbl.compositeReadLayouts &&
+        std::none_of(tbl.cols.begin(), tbl.cols.end(), [](const Column& c) {
+            return c.isUnique || c.isAutoIncrement || c.generatedKind || !c.defaultValue.empty() ||
+                   !c.checkExpr.empty() || !c.domainName.empty();
+        });
+    std::string copyPrimaryKey;
     const auto validateFinalUniqueKeys = [&]() -> DBStatus {
         if (tbl.hasPrimaryKey() && !primaryArbiter) {
             std::vector<size_t> primaryColumns;
@@ -36099,7 +36137,10 @@ DBStatus StorageEngine::insertInternal(
                     });
                 if (status != DBStatus::OK) return status;
             }
-            if (compound) {
+            if (copyCandidate && usesVersionedPrimaryKeyLocks(tbl) && !pkVal.empty() &&
+                signedIntegerPrimaryKeyColumn(tbl) && columnUsesBinaryCollation(tbl.cols[primaryColumns.front()])) {
+                copyPrimaryKey = pkVal;
+            } else if (compound) {
                 const bool canonical = !constraintNeedsCollationComparison(tbl, primaryColumns);
                 const auto checked = checkCompoundPrimaryKey(*this, dbname, tablename, tbl,
                     primaryColumns, actualValues, canonical);
@@ -37457,26 +37498,17 @@ DBStatus StorageEngine::insertInternal(
     }();
     const auto hashCols = replacement ? std::vector<std::string>{} : getHashIndexedColumns(dbname, tablename);
     if (batchSchema && batchSchema->bufferCopy_) {
-        // Constraints, indexes, publications and user code can need the RID
-        // immediately or see preceding inserts. Keep those writes immediate.
-        const bool buffer = keepsBatchDefinitionFence() && insertStatement &&
-            !insertedRows && !owningRows && !checkNewRow && !conflictArbiter &&
-            !heapFork && !captureLogicalInsert && !insertStatement->relationNew &&
-            operationTriggers.empty() && tbl.physicalRelationId && !tbl.rowLevelSecurity &&
-            !tbl.hasPrimaryKey() && tbl.uniqueConstraints.empty() && tbl.fks.empty() &&
-            tbl.additionalCheckConstraints.empty() && excludeConstraints.empty() &&
-            secondaryIndexMetadata.empty() && compositeIndexMetadata.empty() &&
-            hashCols.empty() && bloomCols.empty() && !tbl.compositeReadLayouts &&
-            std::none_of(tbl.cols.begin(), tbl.cols.end(), [](const Column& c) {
-                return c.isUnique || c.isAutoIncrement || c.generatedKind || !c.defaultValue.empty() ||
-                       !c.checkExpr.empty() || !c.domainName.empty();
-            });
+        const bool buffer = copyCandidate && keepsBatchDefinitionFence() && !heapFork &&
+            (!tbl.hasPrimaryKey() || !copyPrimaryKey.empty()) &&
+            excludeConstraints.empty() && hashCols.empty() && bloomCols.empty();
         if (buffer && !external) {
             // Only this branch owns the lock until return. An interrupt
             // between pages must release it as well.
             ResourceUnlockGuard lock(lockManager_, tablename);
             constexpr size_t maxBytes = 65535;
             constexpr size_t maxRows = 1000;
+            if (!copyPrimaryKey.empty())
+                insertStatement->copyPrimaryKeys.push_back(std::move(copyPrimaryKey));
             batchSchema->copyBytes_ += rowBuffer.size();
             batchSchema->copyTuples_.push_back(std::move(rowBuffer));
             return batchSchema->copyBytes_ >= maxBytes || batchSchema->copyTuples_.size() >= maxRows
@@ -37491,6 +37523,16 @@ DBStatus StorageEngine::insertInternal(
                 throw;
             }
             if (status != DBStatus::OK) return failBeforeHeapInsert(status);
+        }
+        // An external value or another index can require immediate
+        // insertion. Check this row against the just-flushed keys as well.
+        if (!copyPrimaryKey.empty()) {
+            auto* primary = getPKIndex(dbname, tablename);
+            if (!primary) return failBeforeHeapInsert(DBStatus::IO_ERROR);
+            int64_t rid = -1;
+            const auto found = primary->searchChecked(copyPrimaryKey, rid);
+            if (found == BPTree::SearchResult::Found) return failBeforeHeapInsert(DBStatus::DUPLICATE_KEY);
+            if (found == BPTree::SearchResult::Error) return failBeforeHeapInsert(DBStatus::IO_ERROR);
         }
         if (!buffer) batchSchema->bufferCopy_ = false;
     }
