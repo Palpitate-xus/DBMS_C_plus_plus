@@ -7644,26 +7644,12 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         ~BackendSessionGuard() {
             // Restore/abort the live transaction before removing session
             // objects, so its undo cannot recreate already cleaned temp data.
+            ProtocolSessionScope scope(*session);
             g_engine.endBackendSession();
-            if (session) {
-                if (session->advisoryOwnerId != 0)
-                    advisoryLockManager().releaseAll(
-                        session->advisoryOwnerId);
-                notificationManager().disconnect(session->pid);
-                if (session->tempNamespaceCreated) {
-                    g_engine.dropSessionTemporaryObjects(session->currentDB, session->pid);
-                }
-                for (const auto& name : session->tempTables) {
-                    g_engine.dropTable(session->currentDB,
-                                       tempTablePrefix(*session, name));
-                }
-                for (const auto& name : session->transientTempTables) {
-                    g_engine.dropTable(session->currentDB,
-                                       tempTablePrefix(*session, name));
-                }
-                session->tempTables.clear();
-                session->transientTempTables.clear();
-            }
+            // A failed rollback leaves the recovery context in place.
+            if (session->advisoryOwnerId != 0)
+                advisoryLockManager().releaseAll(session->advisoryOwnerId);
+            notificationManager().disconnect(session->pid);
         }
     } backendSessionGuard{&session};
     session.username = username;

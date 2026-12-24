@@ -3763,6 +3763,61 @@ void StorageEngine::endBackendSession() {
             return;
         }
     }
+    // A disconnected backend has no SQL transaction left. Keep the same
+    // database ownership as a physical maintenance worker until both the
+    // temporary files and their catalog entries have been retired. Otherwise
+    // CREATE TABLE can snapshot a half-updated catalog or lose its new entry
+    // to a concurrent persistAll(). Ordinary readers may stay connected.
+    auto* session = currentSession();
+    // A DDL owner may itself be waiting for this backend's advisory lock.
+    // Release it after rollback, before waiting for database ownership.
+    if (session && session->advisoryOwnerId != 0) {
+        advisoryLockManager().releaseAll(session->advisoryOwnerId);
+        session->advisoryOwnerId = 0;
+    }
+    if (session && (session->tempNamespaceCreated || !session->tempTables.empty() ||
+                    !session->transientTempTables.empty())) {
+        const auto& dbname = session->currentDB;
+        try {
+            const auto mutex = databaseTxnLockFor(dbname);
+            const auto path = dbPath(dbname);
+            std::shared_lock<std::shared_mutex> databaseLock(*mutex, std::defer_lock);
+            std::optional<DatabaseMetadataWrite> publication;
+            // A DDL statement's metadata writer can outlive its transaction
+            // lock. Secure both before changing anything, and drop the
+            // shared lock while waiting so the publisher can finish.
+            for (;;) {
+                if (databaseRollbackPending(dbname))
+                    throw DbError("55000", "database rollback is pending");
+                if (databaseLock.try_lock()) {
+                    publication.emplace(path);
+                    if (publication->acquired()) break;
+                    if (!publication->contended())
+                        throw DbError("58030", "could not resolve the database directory");
+                    databaseLock.unlock();
+                }
+                if (shuttingDown_.load(std::memory_order_relaxed))
+                    throw DbError("57P01", "database is shutting down");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            PhysicalCatalogOwnership ownership(transactionContext(), mutex, databaseLock);
+            if (session->tempNamespaceCreated && !dropSessionTemporaryObjects(dbname, session->pid))
+                throw DbError("XX000", "could not retire temporary namespace");
+            for (auto* names : {&session->tempTables, &session->transientTempTables}) {
+                for (const auto& name : *names) {
+                    const auto physical = tempTablePrefix(*session, name);
+                    if (!tableExists(dbname, physical)) continue;
+                    const auto status = dropTable(dbname, physical);
+                    if (status != DBStatus::OK && status != DBStatus::TABLE_NOT_FOUND)
+                        throw DbError(sqlstateForDBStatus(status), "could not retire temporary table");
+                }
+                names->clear();
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "[TEMP] backend cleanup failed for " << dbname << "/"
+                      << session->pid << ": " << error.what() << std::endl;
+        }
+    }
     std::lock_guard<std::mutex> lock(transactionContextsMutex_);
     transactionContexts_.erase(worker);
 }
