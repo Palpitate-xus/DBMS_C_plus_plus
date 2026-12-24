@@ -1194,6 +1194,21 @@ ORDER BY local_time DESC FETCH FIRST 10 ROWS WITH TIES;
 | `BYTEA` | 二进制数据，支持 hex (`\xDEADBEEF`) 和 escape 格式 |
 | `BLOB` | 大字节对象 (MySQL 兼容) |
 
+<a id="array-cast-20261224"></a>
+
+#### 把一列文本转成数组
+
+如果订单表把一批编号保存成了文本，可以在读取时把它转成整数数组。下面两条查询返回相同的结果 `{101,102,NULL}`。
+
+```sql
+CREATE TABLE orders (id integer PRIMARY KEY, codes text);
+INSERT INTO orders VALUES (1, '{101,102,NULL}');
+SELECT codes::integer[] FROM orders;
+SELECT CAST(codes AS pg_catalog.int4[]) FROM orders;
+```
+
+文本中的 `NULL` 表示空值。要在文本数组中保留这四个字母，需要用双引号写成 `"NULL"`。如果你自己的模式里也有名为 `text` 的类型，可以写 `pg_catalog.text[]` 指定内置文本数组。[查询耗时](performance-report-2026-10-30.md#array-cast-20261224)
+
 <a id="binary-array-params-20261224"></a>
 
 #### 在客户端传入二进制数组
@@ -4313,7 +4328,31 @@ GRANT SELECT, UPDATE ON TABLE order_review, shipment_review TO order_reader, shi
 REVOKE UPDATE ON TABLE order_review, shipment_review FROM order_reader, shift_reader;
 ```
 
-列表支持表级 `SELECT`、`INSERT`、`UPDATE`、`DELETE` 和 `TRUNCATE`。可以用 `WITH GRANT OPTION` 让接收者再授权，也可以用 `REVOKE GRANT OPTION FOR` 只收回再授权的资格。已有下游授权时，默认拒绝撤销，指定 `CASCADE` 则一并收回。普通事务和保存点可撤回受测的列表更改。这里不包括把表级与列级权限混在一起、多来源的同一权限，或从旧版 `ALL` 授权中只扣除其中一项。现有权限文件也不能保存含空白或 `|` 的表名和角色名。[测试范围](test-report.md#table-privilege-lists-20261211) · [清空权限示例](#grant-table-truncate-privilege)
+列表支持表级 `SELECT`、`INSERT`、`UPDATE`、`DELETE` 和 `TRUNCATE`。可以用 `WITH GRANT OPTION` 让接收者再授权，也可以用 `REVOKE GRANT OPTION FOR` 只收回再授权的资格。已有下游授权时，默认拒绝撤销，指定 `CASCADE` 则一并收回。普通事务和保存点可撤回受测的列表更改。同一权限来自多个授权人，或从旧版 `ALL` 授权中只扣除其中一项，仍不支持。现有权限文件也不能保存含空白或 `|` 的表名和角色名。[测试范围](test-report.md#table-privilege-lists-20261211) · [清空权限示例](#grant-table-truncate-privilege)
+
+---
+
+<a id="table-grant-scope-20261224"></a>
+### 从查看一列改为查看整张表
+
+例如，先让某人查看商品编号，后来允许查看整张表。用同一个授权人执行以下语句。
+
+```sql
+CREATE ROLE item_reader;
+CREATE TABLE items (id integer, note text);
+GRANT SELECT(id) ON items TO item_reader;
+GRANT SELECT ON items TO item_reader;
+REVOKE SELECT(id) ON items FROM item_reader;
+```
+
+此时 `item_reader` 仍能查看两列，因为它有整表权限。要将权限缩小到编号这一列，先收回整表权限，再授予单列权限。
+
+```sql
+REVOKE SELECT ON items FROM item_reader;
+GRANT SELECT(id) ON items TO item_reader;
+```
+
+当前权限文件无法同时保存整表读取权限和单独一列的转授权资格。遇到这种组合会返回 `0A000`。[授权与回滚测试](test-report.md#array-cast-20261224)
 
 ---
 

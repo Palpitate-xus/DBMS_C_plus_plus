@@ -7,6 +7,15 @@
 ## 最近更新
 
 <details>
+<summary>把一列文本转成数组的查询更快了 · 2026-12-24</summary>
+
+例如，表里有一列商品编号 `{101,102,103}`，现在可以直接写 `SELECT codes::integer[] FROM orders`。在每行包含 64 个位置的测试中，转成整数数组的查询用时减少了 66% 到 71%。
+
+[使用示例](docs/MANUAL.md#array-cast-20261224) · [测试结果](docs/test-report.md#array-cast-20261224) · [查询耗时](docs/performance-report-2026-10-30.md#array-cast-20261224)
+
+</details>
+
+<details>
 <summary>查询时可以直接传入更多种类的数组 · 2026-12-24</summary>
 
 例如，客户端可以把一批商品编号或预约时间作为一个二进制参数发送。数组中的空值和原来的下标都会保留。
@@ -21,15 +30,6 @@
 现在可以给普通表设置触发器，在每次导入结束时写一条记录。即使客户端分多次发送数据，也只记一次。导入失败时，商品和记录会一起撤销。
 
 [使用示例](docs/MANUAL.md#copy-triggers-20261224) · [测试结果](docs/test-report.md#copy-triggers-20261224) · [导入耗时](docs/performance-report-2026-10-30.md#copy-triggers-20261224)
-
-</details>
-
-<details>
-<summary>可以直接读写 Shift JIS、Big5 和韩文 CSV 文件了 · 2026-12-24</summary>
-
-例如，收到用 Shift JIS 保存的日文商品表时，在导入语句中加上 `ENCODING 'SJIS'` 就能读取。也可以把它另存为 UTF-8。
-
-[使用示例](docs/MANUAL.md#copy-east-asia-20261224) · [测试结果](docs/test-report.md#copy-east-asia-20261224) · [导入导出耗时](docs/performance-report-2026-10-30.md#copy-east-asia-20261224)
 
 </details>
 

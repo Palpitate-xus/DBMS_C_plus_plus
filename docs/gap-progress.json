@@ -2,6 +2,17 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-24 Preserve builtin array identity and verify same-grantor table access across rollback",
+      "gap_ids": ["PROTO-05", "TXN-05"],
+      "status": "partial",
+      "evidence": ["src/expression/ExprEvaluator.cpp", "src/main.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/array_cast_namespace_protocol_e2e_test.py", "tests/table_grant_scope_protocol_e2e_test.py", "tests/simple_query_runtime_result_protocol_e2e_test.py", "tests/set_operation_structured_protocol_e2e_test.py"],
+      "verification": [
+        "Check schema shadowing, typed parameters, array text, result types, column access and restart. Compare table scans and binary parameter queries against c54c3bdc and PostgreSQL 18.6.",
+        "Verify granted columns, table access, rollback, downstream revocation and crash recovery for one grantor. Separate column grant options and multiple grantors remain outside this change."
+      ]
+    },
+    {
       "issue": "2026-12-24 Receive built-in binary array parameters and avoid repeated keyword scans on quoted input",
       "gap_ids": ["PROTO-05"],
       "status": "partial",

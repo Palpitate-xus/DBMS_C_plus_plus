@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 内置数组转换与表权限回归
+
+[PostgreSQL 的数组输入函数](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/arrayfuncs.c)按元素类型编号选择输入函数。[SQLite](https://www.sqlite.org/c3ref/get_auxdata.html)允许标量函数复用与参数相关的计算结果。[DuckDB](https://duckdb.org/docs/stable/internals/vector)把列表元素放在子向量里。本库现在只在一次数组转换中复用已确定的内置类型，避免把别的会话或后续查询的类型选择带进来。`PROTO-05` 保持部分支持。[测量结果](performance-report-2026-10-30.md#array-cast-20261224)
+
+根据 PostgreSQL 的 [GRANT](https://www.postgresql.org/docs/18/sql-grant.html) 和 [REVOKE](https://www.postgresql.org/docs/18/sql-revoke.html) 规则，同一授权人先授予某一列的读取权限，随后授予整表读取权限，接收者应能读到所有列。本库复用现有权限文件和事务恢复流程，验证保存点和异常重启。`TXN-05` 保持部分支持。未扩展到多授权人或所有对象的权限存储。[测试范围](test-report.md#array-cast-20261224)
+
 ## 2026-12-24 · 查询参数中的二进制数组
 
 在同一组 35 种内置数组中，可以通过二进制参数传入并原样读回的类型从 8 种增加到 35 种。多维数组、下标、空值和错误码已与 PostgreSQL 18.6 对照。`PROTO-05` 仍为部分支持，自定义类型和完整的日期、数值范围尚未验证。[示例](MANUAL.md#binary-array-params-20261224) · [测试](test-report.md#binary-array-params-20261224) · [计时](performance-report-2026-10-30.md#binary-array-params-20261224)
