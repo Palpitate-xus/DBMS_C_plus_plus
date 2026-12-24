@@ -5899,6 +5899,10 @@ COPY public.users (id, name) FROM STDIN;
 COPY pg_catalog.pg_type (oid, typname) TO STDOUT;
 ```
 
+用 `COPY ... TO STDOUT` 导出文本、CSV 或二进制时，服务器会把多条短消息放在 8 KiB 缓冲区里一起发送。每行仍是单独一条 `CopyData` 消息，超过缓冲区大小的消息会单独发送。客户端按协议长度读消息即可，一次读取可能得到多行或一行的一部分。
+
+导出过程中如果有一行计算失败，客户端可能已经收到了前面的行。需要完整文件时，请在导出命令成功后再使用文件。[错误处理测试](test-report.md#copy-send-20261224) · [实测耗时](performance-report-2026-10-30.md#copy-send-20261224)
+
 一次导入可以分多条网络消息发送。即使最后一行主键重复，也会撤销这次导入的全部记录。在显式事务中，可以先执行 `SAVEPOINT before_load`，导入出错后执行 `ROLLBACK TO SAVEPOINT before_load`，保留保存点之前的修改。
 
 客户端和服务器文件复制成功后，客户端会收到实际行数，例如 `COPY 320`。导入时，触发器跳过的行不计入这个数字。导出时，列名行不计入结果。[回滚与重启测试](test-report.md#copy-batch-20261212) · [导入耗时](performance-report-2026-10-30.md#copy-batch-cost-20261212)

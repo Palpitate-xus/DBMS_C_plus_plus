@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 客户端导出的写入次数
+
+`COPY ... TO STDOUT` 可以在一次网络写入中发送多条完整消息。对照 PostgreSQL 18.6 核对文本、CSV、二进制和中途报错的逐行结果。`DML-06` 和 `PROTO-06` 仍为部分支持。`COPY BOTH`、`PROGRAM` 等功能未在这次补齐。[用法](MANUAL.md#copy-batch) · [测试](test-report.md#copy-send-20261224) · [性能](performance-report-2026-10-30.md#copy-send-20261224)
+
 ## 2026-12-24 · 中文文件导入导出
 
 `COPY` 的文本和 CSV 格式新增 GBK、GB18030 和 EUC_CN。服务器文件和客户端传输均在 PostgreSQL 18.6 上交叉验证。Shift JIS、Big5 等编码仍有缺口，`DML-06` 和 `PROTO-06` 保持部分支持。连接编码协商和 SQL 转码函数不在这次改动内。[用法](MANUAL.md#copy-gb-20261224) · [测试](test-report.md#copy-gb-20261224) · [性能](performance-report-2026-10-30.md#copy-gb-20261224)
