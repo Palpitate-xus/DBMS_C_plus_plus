@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-15 · 二进制导入也会检查自定义域的规则了
+
+例如，库存数量必须大于零。把这条规则定义成域后，用二进制 `COPY` 导入负数时，系统会撤销整批写入。
+
+[使用示例](../MANUAL.md#copy-binary-domain) · [约束与恢复测试](../test-report.md#copy-domain-20261215) · [写入耗时](../performance-report-2026-10-30.md#copy-domain-20261215)
+
 ## 2026-12-13 · 可以和 PostgreSQL 交换 IP 和 MAC 地址了
 
 二进制 `COPY` 支持 IPv4、IPv6、网段和 MAC 地址。导入地址数组时会保留下标和空值。

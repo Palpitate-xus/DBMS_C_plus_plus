@@ -19,7 +19,7 @@ cd dbms-<version>
 
 ## 编译依赖
 
-用 CMake 编译需要 CMake 3.16 或更新版本、支持 C++17 的 g++、make、zlib 和 ICU 的开发包。在 Debian 或 Ubuntu 上可安装以下软件包：
+用 CMake 编译需要 CMake 3.16 或更新版本、支持 C++17 的 g++、make、iconv、zlib 和 ICU 的开发包。Debian 和 Ubuntu 的 glibc 已提供 iconv，运行时需保留所用编码的转换模块。在 Debian 或 Ubuntu 上可安装以下软件包：
 
 ```bash
 sudo apt install cmake g++ make zlib1g-dev libicu-dev

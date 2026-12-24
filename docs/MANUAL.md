@@ -5276,7 +5276,7 @@ StartupMessage 支持 wire 3.0，并对 3.x 的更高 minor（含 PostgreSQL 18
 `client_encoding`、常规连接模式、`options` 中的 `-c/--name=value` 以及当前
 实现的会话超时参数会成为真实会话默认值；未知参数、畸形 options、复制连接和
 非 UTF-8 编码会在 startup 阶段明确失败，不会静默忽略。复制协议和非 UTF-8
-转码分别仍由 PROTO-10、PROTO-11 清单项覆盖。
+连接转码分别仍由 PROTO-10、PROTO-11 清单项覆盖。[COPY 的数据编码](#copy-encoding-20261224)可以单独指定。
 
 认证成功后服务端发送 PostgreSQL 18 的 15 项 ParameterStatus、BackendKeyData，
 最后发送 idle ReadyForQuery。应用名、编码、搜索路径、时区、session authorization
@@ -5806,7 +5806,7 @@ COPY (SELECT id, name FROM public.users WHERE id > 0 ORDER BY id)
 
 ### 复制服务器上的 CSV 文件
 
-管理员可以把服务器上的 UTF-8 文件导入普通表，再按指定列顺序导出。路径由数据库进程访问。下面的输入文件首行应为 `name,id`。
+管理员可以把服务器上的 CSV 文件导入普通表（默认使用 UTF-8），再按指定列顺序导出。路径由数据库进程访问。下面的输入文件首行应为 `name,id`。
 
 ```sql
 COPY users (name, id) FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER MATCH);
@@ -5839,6 +5839,29 @@ COPY users (id, name) FROM STDIN WITH (FORMAT text, HEADER MATCH);
 **单独一行 `\.` 会结束文本导入**，后面的记录不会写入。要导入文字 `\.`，请写成 `\\.`。通过协议传输时仍须发送 `CopyDone`。CSV 格式的反斜杠没有这个特殊含义。
 
 [文本导入测试](test-report.md#copy-text-input-20261212) · [导入耗时](performance-report-2026-10-30.md#copy-text-cost-20261212)
+
+<a id="copy-encoding-20261224"></a>
+
+### 指定 CSV 和文本的编码
+
+如果输入文件用 Windows-1252 保存，第一行是 `id,label`，第二行是 `1,café 5 €`，可以这样导入。路径由数据库服务器访问，输出文件请用新路径。
+
+```sql
+CREATE TABLE price_tags (id int, label text);
+COPY price_tags FROM '/tmp/prices.csv'
+    WITH (FORMAT csv, HEADER MATCH, ENCODING 'WIN1252');
+SELECT label FROM price_tags WHERE id = 1;
+COPY price_tags TO '/tmp/prices-out.csv'
+    WITH (FORMAT csv, HEADER, ENCODING 'WIN1252');
+```
+
+数据库内部仍用 UTF-8。`ENCODING` 只影响这条 `COPY` 的数据，适用于服务器文件、`FROM STDIN`、`TO STDOUT` 以及查询结果导出。省略时使用 UTF-8。客户端发送 SQL 时仍要用 UTF-8。二进制复制保留原格式。
+
+支持的单字节编码有 `LATIN1` 至 `LATIN10`、`ISO_8859_5` 至 `ISO_8859_8`、`WIN1250` 至 `WIN1258`、`WIN866`、`WIN874`、`KOI8R` 和 `KOI8U`。系统需要提供对应的 iconv 转换。GBK、GB18030 和 Shift JIS 等多字节编码暂未支持。指定 `SQL_ASCII` 仍会检查输入是否为合法的 UTF-8。
+
+请根据数据来源指定编码。比如 `LATIN1` 无法表示欧元符号，导出上例会返回 `22P05`。遇到没有对应字符的输入字节时，`ON_ERROR ignore` 也不会跳过该行，整批导入会失败。CSV 每条记录转成 UTF-8 后仍受 16 MiB 上限约束。
+
+[编码与回滚测试](test-report.md#copy-encoding-20261224) · [导入导出耗时](performance-report-2026-10-30.md#copy-encoding-20261224)
 
 <a id="copy-batch"></a>
 
@@ -5874,7 +5897,7 @@ COPY (SELECT id, name FROM public.users WHERE id > 0 ORDER BY id)
 
 CSV 默认用逗号分隔字段。SQL 空值写成空字段，空字符串写成 `""`。包含逗号、引号或换行的字段会加引号。可用 `DELIMITER`、`NULL`、`QUOTE` 和 `ESCAPE` 调整格式，`FORCE_QUOTE (name)` 可给 `name` 列的非空值加引号。`HEADER` 生成的列名行不计入 `COPY` 返回的行数，也可以用于默认文本格式。[CSV 导出测试](test-report.md#copy-csv-out-20261122)
 
-客户端可以把 UTF-8 CSV 导入普通表。`HEADER MATCH` 会核对首行的列名和顺序，`HEADER` 则跳过首行。
+客户端可以把 CSV 导入普通表。默认使用 UTF-8，也可以[指定数据编码](#copy-encoding-20261224)。`HEADER MATCH` 会核对首行的列名和顺序，`HEADER` 则跳过首行。
 
 ```sql
 COPY public.users (id, name) FROM STDIN WITH (FORMAT csv, HEADER MATCH);
