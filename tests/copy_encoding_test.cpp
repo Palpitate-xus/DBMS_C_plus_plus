@@ -19,6 +19,71 @@ CopyPlan makePlan(const std::string& name) {
     return parseCopyPlan("COPY t FROM STDIN (FORMAT csv, ENCODING '" + name + "')");
 }
 
+void checkEastAsianEncodings() {
+    for (const auto* name : {"SJIS", "Big5", "EUC_KR", "UHC"}) {
+        const auto* page = makePlan(name).encoding;
+        check(page != nullptr);
+        const bool sjis = page == makePlan("Shift_JIS").encoding;
+        const bool big5 = page == makePlan("Windows-950").encoding;
+        const bool kr = page == makePlan("euc-kr").encoding;
+        size_t count = 0, aliases = 0;
+        for (unsigned code = 128; code <= 0xffff; ++code) {
+            if (code == 256) code = 0x8000;
+            const unsigned a = code >> 8, b = code & 255;
+            if (sjis && a >= 0xa1 && a <= 0xdf) continue; // Single-byte kana
+            const bool valid = sjis ? (a == 0 ? b >= 0xa1 && b <= 0xdf :
+                ((a >= 0x81 && a <= 0x9f) || (a >= 0xe0 && a <= 0xfc)) &&
+                b >= 0x40 && b <= 0xfc && b != 0x7f) :
+                kr ? a >= 0xa1 && a <= 0xfe && b >= 0xa1 && b <= 0xfe :
+                a && b && code != 0x8d20;
+            std::string bytes;
+            if (a) bytes.push_back(static_cast<char>(a));
+            bytes.push_back(static_cast<char>(b));
+            std::string text;
+            try {
+                text = copyToUtf8(*page, bytes);
+            } catch (const DbError& e) {
+                check(e.sqlState() == (valid ? "22P05" : "22021"));
+                continue;
+            }
+            const auto canonical = copyFromUtf8(*page, text);
+            check(valid && validUtf8(text) && copyToUtf8(*page, canonical) == text);
+            ++count;
+            if (canonical != bytes) ++aliases;
+        }
+        check(count == (sjis ? 7787u : big5 ? 13717u : kr ? 8227u : 17237u));
+        check(aliases == (sjis ? 398u : big5 ? 6u : 0u));
+    }
+
+    // A bytewise scan still has to see NUL, physical line endings and
+    // the first non-ASCII byte at every offset within a machine word.
+    const auto* page = makePlan("WIN932").encoding;
+    check(page && page == makePlan("MS_Kanji").encoding);
+    check(copyFromUtf8(*page, "¥‾¢£¬‖−〜") == "\x5c~\x81\x91\x81\x92\x81\xca\x81\x61\x81\x7c\x81\x60");
+    for (size_t n = 0; n < 40; ++n) {
+        const std::string prefix(n, 'p'), suffix(32, 's');
+        for (const auto* ending : {"\r", "\n", "\r\n"}) {
+            const auto line = prefix + "\x81\x5c" + prefix + ending;
+            const auto record = line + suffix;
+            std::string_view remaining = record;
+            CopyInputDecoder decoder;
+            check(decoder.next(page, remaining) == prefix + "―" + prefix + ending);
+            check(remaining == suffix);
+            check(copyFromUtf8(*page, prefix + "―" + prefix + ending) == line);
+        }
+        const auto embedded = prefix + '\0' + suffix;
+        for (bool input : {true, false}) {
+            try {
+                if (input) (void)copyToUtf8(*page, embedded);
+                else (void)copyFromUtf8(*page, embedded);
+                check(false);
+            } catch (const DbError& e) {
+                check(e.sqlState() == "22021");
+            }
+        }
+    }
+}
+
 void checkChineseEncodings() {
     const auto gb = makePlan("GB18030");
     const auto gbk = makePlan("GBK");
@@ -130,7 +195,9 @@ int main() {
     check(makePlan("LATIN1" + std::string(57,'-')).encoding == makePlan("ISO-8859-1").encoding);
     check(makePlan("LATIN1" + std::string(58,'-')).sqlState == "22023");
     check(makePlan("windows").sqlState == "22023");
-    check(makePlan("Shift_JIS").sqlState == "0A000");
+    check(makePlan("Shift_JIS").encoding != nullptr);
+    check(makePlan("Shift_JIS_2004").sqlState == "0A000");
+    checkEastAsianEncodings();
     checkChineseEncodings();
     check(makePlan("not-an-encoding").sqlState == "22023");
 

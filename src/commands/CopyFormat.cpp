@@ -1022,8 +1022,9 @@ void appendCopyOutputField(std::string& output, const std::string& value,
     if (!plan.encoding) return appendNonNullCopyField(output, value, plan, singleColumn, quote);
     // Escape before conversion so a GBK trailing byte such as 0x5c is
     // never doubled as if it were an independent backslash.
-    std::string escaped;
-    appendNonNullCopyField(escaped, value, plan, singleColumn, quote);
+    std::string escaped, scratch;
+    const auto& field = copyEscapeInput(*plan.encoding, value, scratch);
+    appendNonNullCopyField(escaped, field, plan, singleColumn, quote);
     output += copyFromUtf8(*plan.encoding, escaped);
 }
 

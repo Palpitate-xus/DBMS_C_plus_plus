@@ -122,6 +122,118 @@ def chinese_encodings(wire, transfer):
     command("DROP TABLE enc_cn")
 
 
+def east_asian_pages(name):
+    """Build expected bytes with Python's codecs and PostgreSQL-specific assignments."""
+    mapping = {}
+    if name == "SJIS":
+        for n in range(0xa1, 0xe0):
+            raw = bytes([n])
+            mapping[raw] = raw.decode("cp932")
+    for code in range(0x8100, 0xff00):
+        lead, trail = divmod(code, 256)
+        raw = code.to_bytes(2, "big")
+        try:
+            if name == "SJIS":
+                if not (0x81 <= lead <= 0x9f or 0xe0 <= lead <= 0xef or 0xfa <= lead <= 0xfc):
+                    continue
+                char = raw.decode("cp932")
+            elif name == "BIG5":
+                if code in (0xa15a, 0xa1c3, 0xa1c5, 0xa1fe, 0xa240, 0xa2cc, 0xa2ce):
+                    char = "\ufffd"
+                else:
+                    char = raw.decode("cp950" if 0xf9d6 <= code <= 0xf9dc else "big5")
+            else:
+                if name == "EUC_KR" and min(lead, trail) < 0xa1:
+                    continue
+                if code == 0xa2e8:
+                    char = "\u327e"
+                elif name == "UHC" and lead in (0xc9, 0xfe) and 0xa1 <= trail <= 0xfe:
+                    char = chr((0xe000 if lead == 0xc9 else 0xe05e) + trail - 0xa1)
+                else:
+                    char = raw.decode("cp949")
+        except UnicodeDecodeError:
+            continue
+        assert len(char) == 1
+        mapping[raw] = char
+    preferred = {}
+    for raw, char in mapping.items():
+        if name == "SJIS" and raw[0] >= 0xfa and raw not in (b"\xfa\x54", b"\xfa\x5b"):
+            preferred[char] = raw
+        else:
+            preferred.setdefault(char, raw)
+    return mapping, preferred
+
+
+def east_asian_encodings(wire, transfer):
+    command = wire.command
+    command("CREATE TABLE enc_asia(v text)")
+    for name, alias, size in (("SJIS", "Windows-932", 7787), ("BIG5", "WIN950", 13717),
+                              ("EUC_KR", "EUC-KR", 8227), ("UHC", "Windows949", 17237)):
+        mapping, preferred = east_asian_pages(name)
+        assert len(mapping) == size, (name, len(mapping))
+        text = "".join(mapping.values())
+        raw = b"".join(mapping) + b"\n"
+        expected = b"".join(preferred[ch] for ch in text) + b"\n"
+        transfer(f"COPY enc_asia FROM STDIN (FORMAT csv, ENCODING '{alias}')",
+                 raw, load=True, extended=True, chunk=4093)
+        command("SELECT v FROM enc_asia", rows=[[text]])
+        transfer(f"COPY enc_asia TO STDOUT (FORMAT csv, ENCODING '{name}')", expected)
+        command("TRUNCATE enc_asia")
+        transfer(f"COPY (SELECT '😀'::text) TO STDOUT (ENCODING '{name}')", b"", error="22P05")
+
+    for name, data, text in (("MS_Kanji", b"\x81\\\x81|\xb1", "―－ｱ"),
+                             ("Windows950", b"\xa1\\\xa1|", "﹏﹄"),
+                             ("WIN949", b"\x81A\xa2\xe8", "갂㉾"),
+                             ("EUC_KR", b"\xa2\xe8\xa4\xd4", "㉾ㅤ")):
+        for fmt in ("text", "csv"):
+            opts = f"(FORMAT {fmt}, DELIMITER '|', ENCODING '{name}')"
+            transfer(f"COPY enc_asia FROM STDIN {opts}", data + b"\n", load=True, chunk=1)
+            command("SELECT v FROM enc_asia", rows=[[text]])
+            transfer(f"COPY enc_asia TO STDOUT {opts}", data + b"\n", extended=True)
+            command("TRUNCATE enc_asia")
+
+    # SJIS maps two non-ASCII code points to ASCII on export. Compare
+    # the null marker first, but recognize escapes after conversion.
+    transfer("COPY (SELECT '¥‾¢£¬‖−〜') TO STDOUT (ENCODING 'Shift_JIS')",
+             b"\\\\~\x81\x91\x81\x92\x81\xca\x81\x61\x81\x7c\x81\x60\n")
+    transfer("COPY (SELECT '¥.') TO STDOUT (FORMAT csv, ENCODING 'SJIS')", b'"\\."\n')
+    transfer("COPY (SELECT 'a‾b') TO STDOUT (FORMAT csv, DELIMITER '~', ENCODING 'SJIS')", b'"a~b"\n')
+    transfer("COPY (SELECT '¥') TO STDOUT (FORMAT csv, NULL '¥', ENCODING 'SJIS')", b'"\\\"\n')
+    for page, raw, state in (("SJIS", b"\x81", "22021"), ("SJIS", b"\x81\x7f", "22021"),
+                             ("SJIS", b"\xf0\x40", "22P05"), ("BIG5", b"\x8d ", "22021"),
+                             ("BIG5", b"\x81\x40", "22P05"), ("UHC", b"\x81\x00", "22021"),
+                             ("UHC", b"\x81\x40", "22P05"), ("EUC_KR", b"\x81A", "22021"),
+                             ("EUC_KR", b"\xc9\xa1", "22P05")):
+        transfer(f"COPY enc_asia FROM STDIN (ENCODING '{page}', ON_ERROR ignore)",
+                 b"valid\n" + raw, load=True, error=state, chunk=1)
+    command("SELECT count(*) FROM enc_asia", rows=[["0"]])
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "goods.csv"
+        prefix = "a" * 65533
+        saved = (prefix + "表ｱ").encode("cp932") + b"\n"
+        path.write_bytes(b"v\n" + saved)
+        command(f"COPY enc_asia FROM '{path}' (FORMAT csv, HEADER MATCH, ENCODING 'SJIS')", tag="COPY 1")
+        command("SELECT v FROM enc_asia", rows=[[prefix + "表ｱ"]])
+        path.unlink()
+        command(f"COPY enc_asia TO '{path}' (FORMAT csv, ENCODING 'SJIS')", tag="COPY 1")
+        assert path.read_bytes() == saved
+    command("BEGIN", ready=b"T")
+    command("SAVEPOINT goods", ready=b"T")
+    transfer("COPY enc_asia FROM STDIN (ENCODING 'BIG5')", b"ok\n\xa1",
+             load=True, error="22021", ready=b"E", extended=True, chunk=1)
+    command("ROLLBACK TO goods", ready=b"T")
+    command("COMMIT")
+    review = wire.review
+    if review.server:
+        command("BEGIN", ready=b"T")
+        transfer("COPY enc_asia FROM STDIN (ENCODING 'UHC')", b"\x81A\n",
+                 load=True, ready=b"T", chunk=1)
+        review.runner.restart_ours_after_crash(review.server, review.client)
+        review.sock = review.server["sock"]
+    transfer("COPY enc_asia TO STDOUT (ENCODING 'SJIS')", saved, extended=True)
+    command("DROP TABLE enc_asia")
+
+
 def main():
     review = Review("COPY_ENCODING")
     wire = BinaryCopy(review, "enc_rows")
@@ -242,6 +354,8 @@ def main():
         assert wire.checks == (373 if review.server else 371), wire.checks
         chinese_encodings(wire, transfer)
         assert wire.checks == (451 if review.server else 447), wire.checks
+        east_asian_encodings(wire, transfer)
+        assert wire.checks == (530 if review.server else 524), wire.checks
         print("COPY_ENCODING", wire.checks, "valid bytes", valid, "unassigned", invalid)
     finally:
         review.close()
