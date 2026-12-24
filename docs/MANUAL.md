@@ -5665,6 +5665,8 @@ SELECT id, qty FROM stock_copy;
 
 可以用已支持的标量或数组作为域的基础类型。例如，`CREATE DOMAIN pair AS integer[] CHECK (cardinality(VALUE) = 2)` 限制整个数组必须有两个元素。以自定义域作为数组元素的列仍不支持二进制复制。
 
+在同一次 `COPY` 中，系统会复用能够安全复制的域检查表达式。每个值都按自己的类型和空值状态重新检查，下一次导入会重新解析规则。[导入性能测试](performance-report-2026-10-30.md#domain-syntax-20261224)
+
 [约束、回滚和恢复](test-report.md#copy-domain-20261215) · [写入耗时](performance-report-2026-10-30.md#copy-domain-20261215)
 
 <a id="copy-binary-network"></a>

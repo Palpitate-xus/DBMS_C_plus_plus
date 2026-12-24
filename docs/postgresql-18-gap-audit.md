@@ -1,5 +1,9 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 批量导入时复用域检查表达式
+
+文本、CSV 和二进制导入可在同一条语句内复用域检查表达式。不同整数位宽、空值、数组和带序列调用的检查已与 PostgreSQL 18.6 对照。`DML-06` 和 `PROTO-06` 仍为部分支持。[测试](test-report.md#domain-syntax-20261224) · [性能](performance-report-2026-10-30.md#domain-syntax-20261224)
+
 ## 2026-12-15 · 二进制复制自定义域
 
 `COPY` 已支持以整数、文本和整数数组为基础类型的域，并验证了继承约束、同一行多个错误的报告顺序和重启恢复。以域为元素的数组和 XML 等类型仍有差距。`DML-06` 和 `PROTO-06` 保持部分支持。[手册](MANUAL.md#copy-binary-domain) · [测试](test-report.md#copy-domain-20261215) · [耗时](performance-report-2026-10-30.md#copy-domain-20261215)
