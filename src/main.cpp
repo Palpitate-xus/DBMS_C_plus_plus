@@ -5790,7 +5790,8 @@ struct ExplainStatementOptions : dbms::QueryPlanner::ExplainOptions {
 };
 
 static bool executeInternal(const string& rawSql, Session& s,
-    const dbms::SessionSettingProjection* settingProjection, dbms::OpPtr* groupPlan = nullptr);
+    const dbms::SessionSettingProjection* settingProjection, dbms::OpPtr* groupPlan = nullptr,
+    const dbms::ParseResult* originalSyntax = nullptr);
 
 static bool executePreparedInputQuery(const string& sql, const vector<string>& arguments,
     const vector<string>& parameterTypes, Session& session,
@@ -7476,13 +7477,34 @@ struct PreparedWindowProjection {
     unique_ptr<dbms::PreparedQueryExecution> execution;
 };
 
+// Share only the unbound syntax of one execution. Binding and planning still
+// own their trees, and recursive statements have their own syntax and lifetime.
+class StatementSyntax {
+public:
+    explicit StatementSyntax(const string& sql, const dbms::ParseResult* parsed = nullptr)
+        : sql_(sql), borrowed_(parsed) {}
+
+    const string& sql() const { return sql_; }
+    const dbms::ParseResult& parse() const {
+        if (borrowed_) return *borrowed_;
+        if (!local_) local_.emplace(dbms::SQLParser{}.parseForBinding(sql_));
+        return *local_;
+    }
+
+private:
+    const string& sql_;
+    const dbms::ParseResult* borrowed_;
+    mutable optional<dbms::ParseResult> local_;
+};
+
 static unique_ptr<PreparedWindowProjection> prepareNestedWindowProjection(
-        Session& session, const string& sql, const map<string, string>& namedWindows) {
+        Session& session, const StatementSyntax& statementSyntax, const map<string, string>& namedWindows) {
+    const auto& sql = statementSyntax.sql();
     const auto selectBody = [](const dbms::Stmt* statement) {
         if (const auto* envelope = dynamic_cast<const dbms::WithStmt*>(statement)) statement = envelope->statement.get();
         return dynamic_cast<const dbms::SelectStmt*>(statement);
     };
-    dbms::SQLParser parser; const auto parsed = parser.parseForBinding(sql);
+    const auto& parsed = statementSyntax.parse();
     const auto* syntax = parsed.success ? selectBody(parsed.stmt.get()) : nullptr;
     bool nested = false;
     if (syntax) {
@@ -20966,12 +20988,12 @@ static bool executePgDatabaseQuery(const string& rawSql,
 // Resolve the owned pg_database subset before prepared comparison hosts try
 // to bind it as a physical relation. Explicit catalog qualification bypasses
 // user shadows; unqualified names retain ordinary table/view lookup.
-static bool handlePreparedDatabaseCatalogQuery(const string& rawSql,
+static bool handlePreparedDatabaseCatalogQuery(const StatementSyntax& statementSyntax,
                                                const Session& session,
                                                bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled = false;
-    dbms::SQLParser parser;
-    const auto parsed = parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     const auto* select = parsed.success
         ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
     if (!select || !select->fromClause ||
@@ -21099,10 +21121,10 @@ static pair<bool, bool> scalarQueryRoles(const dbms::Expr* expression, bool scal
     return false; // Normal binding owns an absent or ambiguous column.
 }
 
-static bool handlePreparedScalarQuery(const string& rawSql, Session& session, bool& handled) {
+static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Session& session, bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled = false;
-    dbms::SQLParser parser;
-    auto parsed = parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     const auto* candidate = parsed.success ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
     if (!candidate || hasCurrentQueryWindows(candidate) ||
         !dbms::QueryPlanner::supportsPreparedSelectPlan(*candidate)) return false;
@@ -21538,9 +21560,10 @@ namespace {
 // Resolve a known typed catalog by its actual parsed SQL identity before
 // legacy FROM text is interpreted as a physical table. This does not admit
 // arbitrary stored relations in pg_catalog or alter ordinary search paths.
-static bool handlePreparedQualifiedCatalogQuery(const string& rawSql,Session& session,bool& handled) {
+static bool handlePreparedQualifiedCatalogQuery(const StatementSyntax& statementSyntax,Session& session,bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled=false;
-    dbms::SQLParser parser;const auto parsed=parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     const auto* select=parsed.success?dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()):nullptr;
     if(!select || !select->ctes.empty() || select->setOp!=dbms::SetOp::None || !select->fromClause ||
        select->fromClause->type!=dbms::FromItem::Type::Table)return false;
@@ -24080,14 +24103,15 @@ static bool supportsPreparedSetComparisons(const dbms::PreparedQuery& query) {
     return true;
 }
 
-static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& handled,
+static bool handlePreparedCaseQuery(const StatementSyntax& statementSyntax,Session& session,bool& handled,
                                     bool tableFunctionOnly = false) {
+    const auto& rawSql = statementSyntax.sql();
     handled=false;
-    dbms::SQLParser parser;auto parsed=parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     if(!parsed.isValid() && (parsed.sqlState == "42601" ||
         parsed.error=="WITH TIES cannot be specified without ORDER BY clause"))
         throw dbms::DbError("42601",parsed.error);
-    auto* select=parsed.isValid()?dynamic_cast<dbms::SelectStmt*>(parsed.stmt.get()):nullptr;
+    const auto* select=parsed.isValid()?dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()):nullptr;
     if(!select || hasCurrentQueryWindows(select))return false;
     const bool tableFunction = dbms::hasTableFunctionSource(select);
     if (tableFunctionOnly && !tableFunction) return false;
@@ -24401,12 +24425,10 @@ static bool handlePreparedCaseQuery(const string& rawSql,Session& session,bool& 
     if(select->command==dbms::SqlCommand::Values) {
         if(!select->ctes.empty() || !select->orderBy.empty() || select->whereClause || select->limit || select->offset || select->setOp!=dbms::SetOp::None)return false;
     } else if (!(tableFunctionSet && sourceProbe)) {
-        // The parsed local tree is only a shape probe. Its original CTEs are
-        // immediately restored; whole preparation below retains every CTE
-        // and byte span, and the borrowed plan builder accepts this envelope.
-        auto definitions=std::move(select->ctes);
-        const bool supported=dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*select);
-        select->ctes=std::move(definitions);
+        // CTE definitions are prepared separately. Only the outer query's
+        // grouping can qualify its body for this execution path.
+        const bool supported = (!select->groupingClause || dbms::usesComposedGroupingInBody(select)) &&
+            dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*select);
         if(!supported) {
             // Unsupported execution shapes must still publish errors owned
             // by actual aggregate keys (window/SRF/nested aggregate roles)
@@ -24558,9 +24580,10 @@ static bool handlePreparedValuesEnvelope(const string& raw, Session& session,
     return handled && executePreparedQueryEnvelope(raw, session);
 }
 
-static bool handlePreparedNamespaceCatalogQuery(const string& rawSql,Session& session,bool& handled) {
+static bool handlePreparedNamespaceCatalogQuery(const StatementSyntax& statementSyntax,Session& session,bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled=false;
-    dbms::SQLParser parser;const auto parsed=parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     if(!parsed.success || !dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) ||
        !dbms::namespaceCatalogSourceCandidate(parsed.stmt.get()))return false;
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
@@ -24575,9 +24598,10 @@ static bool handlePreparedNamespaceCatalogQuery(const string& rawSql,Session& se
     dbms::publishLastDmlResult(std::move(result));handled=true;return false;
 }
 
-static bool handlePreparedPgStatsCatalogQuery(const string& rawSql,Session& session,bool& handled) {
+static bool handlePreparedPgStatsCatalogQuery(const StatementSyntax& statementSyntax,Session& session,bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled=false;
-    dbms::SQLParser parser;const auto parsed=parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     if(!parsed.success || !dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) ||
        !dbms::pgStatsCatalogSourceCandidate(parsed.stmt.get()))return false;
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
@@ -24592,9 +24616,10 @@ static bool handlePreparedPgStatsCatalogQuery(const string& rawSql,Session& sess
     dbms::publishLastDmlResult(std::move(result));handled=true;return false;
 }
 
-static bool handlePreparedPgSequenceCatalogQuery(const string& rawSql,Session& session,bool& handled) {
+static bool handlePreparedPgSequenceCatalogQuery(const StatementSyntax& statementSyntax,Session& session,bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled=false;
-    dbms::SQLParser parser;const auto parsed=parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     if(!parsed.success || !dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) ||
        !dbms::pgSequenceCatalogSourceCandidate(parsed.stmt.get()))return false;
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
@@ -24610,10 +24635,11 @@ static bool handlePreparedPgSequenceCatalogQuery(const string& rawSql,Session& s
 }
 
 
-static bool handlePreparedOwnedCatalogQuery(const string& rawSql,Session& session,bool& handled) {
+static bool handlePreparedOwnedCatalogQuery(const StatementSyntax& statementSyntax,Session& session,bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled=false;
     if (!dbms::mentionsPgOwnedCatalog(rawSql)) return false;
-    dbms::SQLParser parser;const auto parsed=parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     if(!parsed.success || !dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) ||
        !dbms::pgOwnedCatalogSourceCandidate(parsed.stmt.get()))return false;
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
@@ -24629,16 +24655,16 @@ static bool handlePreparedOwnedCatalogQuery(const string& rawSql,Session& sessio
 }
 
 static bool executeTypedPgClassQuery(const string& rawSql,Session& session) {
-    bool handled=false;const bool failed=handlePreparedOwnedCatalogQuery(rawSql,session,handled);
+    bool handled=false;const bool failed=handlePreparedOwnedCatalogQuery(StatementSyntax(rawSql),session,handled);
     if(!handled)throw dbms::DbError("0A000","catalog query has no actual pg_class source");
     return failed;
 }
 
-static bool handlePreparedFetchPeersQuery(const string& rawSql, Session& session,
+static bool handlePreparedFetchPeersQuery(const StatementSyntax& statementSyntax, Session& session,
                                          bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled = false;
-    dbms::SQLParser parser;
-    const auto parsed = parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     const auto* select = parsed.isValid()
         ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
     if (!select || !select->withTies || select->setOp != dbms::SetOp::None)
@@ -24695,12 +24721,13 @@ static bool handlePreparedFetchPeersQuery(const string& rawSql, Session& session
     }
     // A genuine ordinary FETCH envelope owns typed ORDER/peer evaluation.
     // Set-operation wrappers keep their existing complete-query consumer.
-    return handlePreparedCaseQuery(rawSql, session, handled);
+    return handlePreparedCaseQuery(statementSyntax, session, handled);
 }
 
-static bool handlePreparedSetQuery(const string& rawSql,Session& session,bool& handled) {
+static bool handlePreparedSetQuery(const StatementSyntax& statementSyntax,Session& session,bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled=false;
-    dbms::SQLParser parser;auto parsed=parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     if(!parsed.isValid()) {
         int depth=0;
         for(const auto& token:dbms::SQLParser::tokenize(rawSql)) {
@@ -24825,9 +24852,10 @@ static bool explainPreparedDmlQuery(Session& session,const string& raw,
     return publishExplainPlan([&] { return std::move(plan); },raw,session,options,json,{},cacheRenderedPlan);
 }
 
-static bool handlePreparedMultirowQuery(const string& raw,Session& session,bool& handled) {
+static bool handlePreparedMultirowQuery(const StatementSyntax& statementSyntax,Session& session,bool& handled) {
+    const auto& raw = statementSyntax.sql();
     handled=false;
-    dbms::SQLParser parser;const auto parsed=parser.parseForBinding(raw);
+    const auto& parsed = statementSyntax.parse();
     const auto* select=parsed.success?dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()):nullptr;
     if(!select || hasCurrentQueryWindows(select))return false;
     const bool quantified=containsPreparedMultirowExpression(*select);
@@ -24884,17 +24912,18 @@ static bool handlePreparedMultirowQuery(const string& raw,Session& session,bool&
     handled=true;return false;
 }
 
-static bool handlePreparedWithDml(const string& rawSql,Session& session,bool& handled) {
+static bool handlePreparedWithDml(const StatementSyntax& statementSyntax,Session& session,bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled=false;
     const size_t begin=dbms::skipLeadingSqlTrivia(rawSql);
     if(begin==string::npos || dbms::SQLParser::toLower(rawSql.substr(begin,4))!="with" ||
         (begin+4<rawSql.size() && isSqlIdentChar(rawSql[begin+4])))return false;
-    dbms::SQLParser parser;auto parsed=parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     if (!parsed.isValid()) {
         // The legacy parser can identify WITH definitions in query shapes
         // the binding parser cannot consume. Reject possible references to
         // command-only names before executing any of the definitions.
-        const auto envelope = parser.parse(rawSql);
+        const auto envelope = dbms::SQLParser{}.parse(rawSql);
         const auto* select = dynamic_cast<const dbms::SelectStmt*>(envelope.stmt.get());
         if (!select) return false;
         map<string, bool> seen;
@@ -24960,9 +24989,10 @@ static bool handlePreparedWithDml(const string& rawSql,Session& session,bool& ha
     dbms::publishLastDmlResult(std::move(result));return false;
 }
 
-static bool handlePreparedQuantifiedDml(const string& rawSql,Session& session,bool& handled) {
+static bool handlePreparedQuantifiedDml(const StatementSyntax& statementSyntax,Session& session,bool& handled) {
+    const auto& rawSql = statementSyntax.sql();
     handled=false;
-    dbms::SQLParser parser;auto parsed=parser.parseForBinding(rawSql);
+    const auto& parsed = statementSyntax.parse();
     if(!parsed.isValid())return false;
     bool quantified=false;
     const auto scan=[&](const auto& items) {
@@ -25010,7 +25040,8 @@ static bool handlePreparedQuantifiedDml(const string& rawSql,Session& session,bo
 }
 
 static bool executeInternal(const string& rawSql, Session& s,
-                            const dbms::SessionSettingProjection* settingProjection, dbms::OpPtr* groupPlan) {
+                            const dbms::SessionSettingProjection* settingProjection, dbms::OpPtr* groupPlan,
+                            const dbms::ParseResult* originalSyntax) {
     // Check for pg_terminate_backend / pg_cancel_backend flags
     if (s.terminateRequested) {
         cout << "ERROR: session terminated" << endl;
@@ -25059,6 +25090,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         cout << dbms::postgresSyntaxError("@variable") << endl;
         return true;
     }
+    const StatementSyntax statementSyntax(effectiveRawSql, effectiveRawSql == rawSql ? originalSyntax : nullptr);
     string sql = sqlProcessor(effectiveRawSql);
     if (startsWithKeyword(sql, "table")) return executePreparedQueryEnvelope(effectiveRawSql, s);
     if (sql.find("tablesample") != string::npos && dbms::SQLParser::hasTableSampleClause(effectiveRawSql) &&
@@ -25077,7 +25109,7 @@ static bool executeInternal(const string& rawSql, Session& s,
          (!s.currentDB.empty() && sql.find("unnest") != string::npos)) &&
         dbms::SQLParser::classify(effectiveRawSql) == dbms::SqlCommand::Select) {
         bool handled = false;
-        const bool failed = handlePreparedCaseQuery(effectiveRawSql, s, handled, true);
+        const bool failed = handlePreparedCaseQuery(statementSyntax, s, handled, true);
         if (handled) return failed;
     }
     // A query expression may legally start with a parenthesized SELECT. Route
@@ -25088,11 +25120,11 @@ static bool executeInternal(const string& rawSql, Session& s,
     if (leadingStatement != string::npos &&
         leadingStatement < sql.size() && sql[leadingStatement] == '(') {
         bool preparedSetHandled=false;
-        const bool preparedSetFailed=handlePreparedSetQuery(effectiveRawSql,s,preparedSetHandled);
+        const bool preparedSetFailed=handlePreparedSetQuery(statementSyntax,s,preparedSetHandled);
         if(preparedSetHandled)return preparedSetFailed;
         bool fetchHandled = false;
         const bool fetchFailed = handlePreparedFetchPeersQuery(
-            effectiveRawSql, s, fetchHandled);
+            statementSyntax, s, fetchHandled);
         if (fetchHandled) return fetchFailed;
         bool setOperationHandled = false;
         if (executeSetOperation(sql, s, setOperationHandled)) return true;
@@ -25440,7 +25472,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                 effectiveRawSql, s, preparedValuesHandled);
             if (preparedValuesHandled) return preparedValuesFailed;
             bool preparedCaseHandled=false;
-            const bool preparedCaseFailed=handlePreparedCaseQuery(effectiveRawSql,s,preparedCaseHandled);
+            const bool preparedCaseFailed=handlePreparedCaseQuery(statementSyntax,s,preparedCaseHandled);
             if(preparedCaseHandled)return preparedCaseFailed;
             // VALUES owns its expression parsing. Preserve the original
             // spelling here: the legacy normalizer rewrites ARRAY[...] as
@@ -25729,12 +25761,12 @@ static bool executeInternal(const string& rawSql, Session& s,
     }
     {
         bool handled=false;
-        const bool error=handlePreparedWithDml(effectiveRawSql,s,handled);
+        const bool error=handlePreparedWithDml(statementSyntax,s,handled);
         if(handled)return error;
     }
     {
         bool handled=false;
-        const bool error=handlePreparedQuantifiedDml(effectiveRawSql,s,handled);
+        const bool error=handlePreparedQuantifiedDml(statementSyntax,s,handled);
         if(handled)return error;
     }
     {
@@ -28270,13 +28302,13 @@ static bool executeInternal(const string& rawSql, Session& s,
     // duplicate-row semantics are consistent across UNION/INTERSECT/EXCEPT.
     if(dbms::SQLParser::classify(effectiveRawSql)==dbms::SqlCommand::Select) {
         bool preparedSetHandled=false;
-        const bool preparedSetFailed=handlePreparedSetQuery(effectiveRawSql,s,preparedSetHandled);
+        const bool preparedSetFailed=handlePreparedSetQuery(statementSyntax,s,preparedSetHandled);
         if(preparedSetHandled)return preparedSetFailed;
         // Ordinary SELECT must reach the same typed peer consumer before
         // legacy FETCH lowering as a parenthesized query expression does.
         bool fetchHandled = false;
         const bool fetchFailed = handlePreparedFetchPeersQuery(
-            effectiveRawSql, s, fetchHandled);
+            statementSyntax, s, fetchHandled);
         if (fetchHandled) return fetchFailed;
     }
     bool setOperationHandled = false;
@@ -29853,8 +29885,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         if (suppliedParameterCount)
             (void)prepareRuntimeValueDeclaration(s, effectiveRawSql);
 
-        dbms::SQLParser selectParser;
-        const auto selectSyntax = selectParser.parseForBinding(effectiveRawSql);
+        const auto& selectSyntax = statementSyntax.parse();
         if (selectSyntax.invalidOutputAlias)
             throw dbms::DbError("42601", "a column alias must be an identifier");
         const auto* originalSelect = selectSyntax.isValid()
@@ -30042,40 +30073,40 @@ static bool executeInternal(const string& rawSql, Session& s,
         }
 
         bool qualifiedCatalogHandled=false;
-        const bool qualifiedCatalogFailed=handlePreparedQualifiedCatalogQuery(effectiveRawSql,s,qualifiedCatalogHandled);
+        const bool qualifiedCatalogFailed=handlePreparedQualifiedCatalogQuery(statementSyntax,s,qualifiedCatalogHandled);
         if(qualifiedCatalogHandled)return qualifiedCatalogFailed;
 
         bool ownedCatalogHandled=false;
-        const bool ownedCatalogFailed=handlePreparedOwnedCatalogQuery(effectiveRawSql,s,ownedCatalogHandled);
+        const bool ownedCatalogFailed=handlePreparedOwnedCatalogQuery(statementSyntax,s,ownedCatalogHandled);
         if(ownedCatalogHandled)return ownedCatalogFailed;
 
         bool sequenceCatalogHandled=false;
-        const bool sequenceCatalogFailed=handlePreparedPgSequenceCatalogQuery(effectiveRawSql,s,sequenceCatalogHandled);
+        const bool sequenceCatalogFailed=handlePreparedPgSequenceCatalogQuery(statementSyntax,s,sequenceCatalogHandled);
         if(sequenceCatalogHandled)return sequenceCatalogFailed;
 
         bool statisticsCatalogHandled=false;
-        const bool statisticsCatalogFailed=handlePreparedPgStatsCatalogQuery(effectiveRawSql,s,statisticsCatalogHandled);
+        const bool statisticsCatalogFailed=handlePreparedPgStatsCatalogQuery(statementSyntax,s,statisticsCatalogHandled);
         if(statisticsCatalogHandled)return statisticsCatalogFailed;
 
         bool namespaceCatalogHandled=false;
-        const bool namespaceCatalogFailed=handlePreparedNamespaceCatalogQuery(effectiveRawSql,s,namespaceCatalogHandled);
+        const bool namespaceCatalogFailed=handlePreparedNamespaceCatalogQuery(statementSyntax,s,namespaceCatalogHandled);
         if(namespaceCatalogHandled)return namespaceCatalogFailed;
 
         bool databaseCatalogHandled = false;
         const bool databaseCatalogFailed = handlePreparedDatabaseCatalogQuery(
-            effectiveRawSql, s, databaseCatalogHandled);
+            statementSyntax, s, databaseCatalogHandled);
         if (databaseCatalogHandled) return databaseCatalogFailed;
 
         bool quantifiedHandled=false;
-        const bool quantifiedFailed=handlePreparedMultirowQuery(effectiveRawSql,s,quantifiedHandled);
+        const bool quantifiedFailed=handlePreparedMultirowQuery(statementSyntax,s,quantifiedHandled);
         if(quantifiedHandled)return quantifiedFailed;
 
         bool preparedCaseHandled=false;
-        const bool preparedCaseFailed=handlePreparedCaseQuery(effectiveRawSql,s,preparedCaseHandled);
+        const bool preparedCaseFailed=handlePreparedCaseQuery(statementSyntax,s,preparedCaseHandled);
         if(preparedCaseHandled)return preparedCaseFailed;
 
         bool preparedWhereHandled = false;
-        const bool preparedWhereFailed = handlePreparedScalarQuery(effectiveRawSql, s, preparedWhereHandled);
+        const bool preparedWhereFailed = handlePreparedScalarQuery(statementSyntax, s, preparedWhereHandled);
         if (preparedWhereHandled) return preparedWhereFailed;
 
         // A nested SELECT may consume CTE/derived tables owned by its parent.
@@ -35089,8 +35120,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             }
             if (g_engine.viewExists(queryDb, viewLookup)) {
                 if (queryDb == s.currentDB) {
-                    dbms::SQLParser parser;
-                    const auto probe = parser.parseForBinding(effectiveRawSql);
+                    const auto& probe = statementSyntax.parse();
                     const auto* outer = dynamic_cast<const dbms::SelectStmt*>(probe.stmt.get());
                     if (probe.isValid() && outer && outer->fromClause &&
                         outer->fromClause->type == dbms::FromItem::Type::Table &&
@@ -36061,8 +36091,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         bool legacyOrderedSumCount = false;
         if (groupPos == string::npos && havingPos == string::npos &&
             windowPos == string::npos) {
-            dbms::SQLParser aggregateParser;
-            auto parsedAggregate = aggregateParser.parseForBinding(effectiveRawSql);
+            const auto& parsedAggregate = statementSyntax.parse();
             const auto* aggregateSelect = parsedAggregate.isValid()
                 ? dynamic_cast<const dbms::SelectStmt*>(parsedAggregate.stmt.get()) : nullptr;
             // Only this genuine single-table SQL boundary lowers legacy
@@ -36319,7 +36348,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             else if (sourceRange.aliased || usesInheritedQueryCteSource(*aggregateSelect, s))
                 typedAggregateSourceAlias = sourceRange.range;
         }
-        nestedWindowProjection = prepareNestedWindowProjection(s, effectiveRawSql, namedWindows);
+        nestedWindowProjection = prepareNestedWindowProjection(s, statementSyntax, namedWindows);
         if (nestedWindowProjection) {
             if (nestedWindowProjection->source->columns.size() != tbl.len())
                 throw dbms::DbError("XX000", "window projection source descriptor changed");
@@ -39851,8 +39880,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             // The legacy SQL normalizer can erase a source qualifier. Keep
             // the original SELECT sites for parsed-window identity instead
             // of trying to rediscover that syntax from normalized text.
-            dbms::SQLParser originalWindowParser;
-            auto originalWindowQuery=originalWindowParser.parseForBinding(effectiveRawSql);
+            const auto& originalWindowQuery = statementSyntax.parse();
             const dbms::Stmt* originalWindowStatement=originalWindowQuery.stmt.get();
             if(const auto* envelope=dynamic_cast<const dbms::WithStmt*>(originalWindowStatement))
                 originalWindowStatement=envelope->statement.get();
@@ -43488,7 +43516,8 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
         if (dbms::SQLParser::requiresQuerySnapshot(rawSql)) {
             g_engine.noteQuerySnapshot();
         }
-        error = executeInternal(rawSql, s, settingProjection ? &*settingProjection : nullptr);
+        error = executeInternal(rawSql, s, settingProjection ? &*settingProjection : nullptr,
+                                nullptr, outermost && command == dbms::SqlCommand::Select ? &selectSyntax : nullptr);
     } catch (...) {
         if (statementTransaction) {
             g_engine.rollbackTransaction();

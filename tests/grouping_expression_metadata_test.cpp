@@ -1,6 +1,8 @@
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
 #include "executor/ExecutionPlan.h"
+#include "parser/GroupingQueryShape.h"
+#include "parser/parser.h"
 #include "test_utils.h"
 
 #include <algorithm>
@@ -13,6 +15,17 @@ extern dbms::StorageEngine g_engine;
 
 int main() {
     dbms::TypeRegistry::instance().bootstrap();
+    {
+        // The CTE needs its own grouping path. Its parent is an ordinary
+        // GROUP BY over a table, even when the CTE is present in the tree.
+        const auto parsed = dbms::SQLParser{}.parseForBinding(
+            "WITH totals AS (SELECT 1 AS item GROUP BY 1) SELECT id FROM items GROUP BY id");
+        const auto* select = dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get());
+        assert(parsed.isValid() && select && select->ctes.size() == 1 && select->groupingClause);
+        assert(dbms::usesComposedGrouping(select));
+        assert(!dbms::usesComposedGroupingInBody(select));
+        assert(dbms::usesComposedGrouping(select->ctes.front().query.get()));
+    }
     const std::string name = "grouping_expression_metadata";
     cleanupTestDb(name);
     const std::string db = testDbPath(name);

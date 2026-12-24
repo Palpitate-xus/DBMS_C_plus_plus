@@ -127,9 +127,7 @@ inline bool hasGroupedFromChild(const FromItem* from) {
         hasGroupedFromChild(from->left.get()) || hasGroupedFromChild(from->right.get()));
 }
 
-inline bool usesComposedGrouping(const Stmt* statement, bool derived) {
-    const auto* select = dynamic_cast<const SelectStmt*>(statement);
-    if (!select) return false;
+inline bool usesComposedGroupingInBody(const SelectStmt* select, bool derived = false) {
     // Even an unused WINDOW declaration can introduce a regular aggregate.
     // Its terms must be bound by the same owner as the SELECT and HAVING.
     if (!select->windowDefs.empty()) return true;
@@ -157,7 +155,13 @@ inline bool usesComposedGrouping(const Stmt* statement, bool derived) {
                 }))) return true;
     return hasGroupedFromChild(select->fromClause.get()) ||
         usesComposedGrouping(select->setOpLhs.get(), true) ||
-        usesComposedGrouping(select->setOpRhs.get(), true) ||
+        usesComposedGrouping(select->setOpRhs.get(), true);
+}
+
+inline bool usesComposedGrouping(const Stmt* statement, bool derived) {
+    const auto* select = dynamic_cast<const SelectStmt*>(statement);
+    if (!select) return false;
+    return usesComposedGroupingInBody(select, derived) ||
         std::any_of(select->ctes.begin(), select->ctes.end(), [](const auto& cte) {
             return usesComposedGrouping(cte.query.get());
         });

@@ -7,6 +7,23 @@ int main() {
     dbms::TypeRegistry::instance().bootstrap();
     const std::string database = "__t_session_execution_lifetime";
     assert(g_engine.createDatabase(database, "utf8") == dbms::DBStatus::OK);
+    {
+        const std::string sql = "SELECT id FROM stock WHERE id=7";
+        const StatementSyntax outer(sql);
+        const auto& parsed = outer.parse();
+        assert(parsed.isValid() && &parsed == &outer.parse());
+        const StatementSyntax borrowed(sql, &parsed);
+        assert(&borrowed.parse() == &parsed);
+        const StatementSyntax nested(sql);
+        assert(nested.parse().stmt.get() != parsed.stmt.get());
+
+        const std::string invalid = "SELECT 1 FETCH FIRST 1 ROW WITH TIES";
+        const StatementSyntax malformed(invalid);
+        const auto& error = malformed.parse();
+        assert(!error.isValid() && &error == &malformed.parse());
+        assert(error.error == "WITH TIES cannot be specified without ORDER BY clause");
+        assert(outer.parse().isValid());
+    }
     Session parent, caller;
     parent.username = "parent";
     caller.username = "caller";
@@ -64,6 +81,15 @@ int main() {
     assert(caller.userVariables.at("r142_quote_guard") == "7");
     assert(caller.compatibilityMode == "extended" && dbms::currentSession() == &parent);
     ++checks; // the direct legacy bool-error call above executed one command
+    for (const std::string value : {"731", "852"}) {
+        caller.userVariables["r142_quote_guard"] = value;
+        std::ostringstream output;
+        dbms::ScopedOutputCapture capture(output);
+        assert(!execute("SELECT @r142_quote_guard AS item", caller));
+        assert(output.str().find(value) != std::string::npos);
+        assert(dbms::currentSession() == &parent);
+        ++checks;
+    }
     caller.userVariables.erase("r142_quote_guard");
     caller.compatibilityMode = compatibilityBeforeQuotedSetting;
     run("SET application_name='caller setting'");
