@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 启动时复用表结构
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlogutils.c) 通过物理文件标识、文件分支和块号定位需要恢复的页。[SQLite](https://www.sqlite.org/fileformat2.html#walformat) 根据页号和提交位置查找有效页面。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/storage/wal_replay.cpp) 在回放时记录当前表，后续对该表的修改可以使用已有的目录项。
+
+本库仍先核对表的物理编号和生命周期，再按恢复目标的当前表名复用表结构。每个数据库的回放最多保留 32 张表的定义，达到上限后下次遇到新表会清空再加载。大量表交替写入时收益可能较小。没有改变页面校验、日志格式、撤销顺序或索引重建规则。`WAL-05` 仍为部分实现。[恢复测试](test-report.md#redo-schema-20261224) · [计时](performance-report-2026-10-30.md#redo-schema-20261224)
+
 ## 2026-12-24 · COPY 写入单列整数主键
 
 [PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/copyfrom.c) 在 `CopyMultiInsertBufferFlush` 中先写一批行，再逐行维护索引。[唯一性检查](https://www.postgresql.org/docs/18/index-unique-checks.html)与索引插入一起完成。[SQLite 的 ABORT](https://www.sqlite.org/lang_conflict.html) 撤销当前语句已写入的行。[DuckDB 的 ART 索引](https://duckdb.org/docs/2.0/guides/performance/indexing.html)也用于执行主键约束，批量导入时维护索引会增加开销。

@@ -1,5 +1,17 @@
 # WAL-05: startup recovery crash matrix
 
+## 2026-12-24 · Bounded schema reuse during replay
+
+After DDL restoration and pending truncates, page replay uses up to 32
+schemas per database. The lookup uses the resolved live relation name.
+Legacy records still require a matching legacy generation. File, fork,
+checksum and page LSN checks still run for each applicable image. No schema
+is carried over to another database or reused for normal SQL execution.
+[Crash tests](test-report.md#redo-schema-20261224) cover eviction, different
+layouts under the same name, and recovery with and without a checkpoint.
+
+## 2026-11-27 · Replay order
+
 The 2026-11-27 replay path validates the initial forward scan, collects
 the before-images that need undo, then reads that list in reverse. A final
 forward replay still protects a later commit on the same page when undo runs.
