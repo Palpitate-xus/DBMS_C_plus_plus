@@ -73066,12 +73066,15 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
                 throw DbError("0A000", "multiple grantors for the same table privilege are not supported");
             const auto& role = std::get<0>(key);
             if (role == grantor) continue;
-            if (found != permissions.end() && !found->second.empty() &&
-                !(found->second.size() == 1 && found->second.count(GRANT_OPTION_MARK)))
-                throw DbError("0A000", "overlapping table and column grants are not supported");
-            const bool keepOption = grantOption ||
-                (found != permissions.end() && found->second.count(GRANT_OPTION_MARK));
-            changed |= found == permissions.end() || (keepOption && !found->second.count(GRANT_OPTION_MARK));
+            // For one grantor, table access subsumes ordinary column access.
+            // REVOKE on the table removes both. Never promote a column grant
+            // option to a grant option for every column.
+            const bool hadOption = found != permissions.end() && found->second.count(GRANT_OPTION_MARK);
+            const bool columnScope = found != permissions.end() && found->second.size() > size_t(hadOption);
+            if (columnScope && (hadOption || origins == parents.end()))
+                throw DbError("0A000", "cannot combine column grant options or unknown grantors with table grants");
+            const bool keepOption = grantOption || hadOption;
+            changed |= found == permissions.end() || columnScope || (keepOption && !hadOption);
             permissions[key] = keepOption ? std::set<std::string>{GRANT_OPTION_MARK} : std::set<std::string>{};
             changed |= parents[key].insert(grantor).second;
         }
@@ -73183,17 +73186,19 @@ void StorageEngine::grant(const std::string& dbname, const std::string& tablenam
             }
         }
     }
-    auto key = permKey(username, tablename, privToStr(priv));
+    const auto key = permKey(username, tablename, privToStr(priv));
     if (columns.empty()) {
         perms[key] = {};
     } else {
-        if (perms[key].empty()) {
-            auto it = perms.find(key);
-            if (it != perms.end() && it->second.empty()) {
-                it->second.clear();
-            }
+        const auto existing = perms.find(key);
+        if (existing != perms.end() && (existing->second.empty() ||
+                (existing->second.size() == 1 && existing->second.count(GRANT_OPTION_MARK)))) {
+            if (withGrantOption && existing->second.empty())
+                throw DbError("0A000", "cannot store a separate column grant option alongside a table grant");
+            // A redundant column grant must not narrow a table grant.
+            return;
         }
-        for (const auto& c : columns) perms[key].insert(c);
+        perms[key].insert(columns.begin(), columns.end());
     }
     if (withGrantOption) {
         perms[key].insert(GRANT_OPTION_MARK);
@@ -73265,7 +73270,6 @@ bool StorageEngine::revoke(const std::string& dbname, const std::string& tablena
             downstream.emplace_back(grantee, object, privilege);
         }
     }
-    if (!cascade && !downstream.empty()) return false;
     if (!std::filesystem::exists(ppath)) return true;
     std::map<std::string, std::set<std::string>> perms;
     {
@@ -73288,6 +73292,12 @@ bool StorageEngine::revoke(const std::string& dbname, const std::string& tablena
     }
     auto key = permKey(username, tablename, privToStr(priv));
     auto it = perms.find(key);
+    // Revoking one column cannot revoke table access, its grant option
+    // or anything granted downstream using that table option.
+    if (!columns.empty() && (it == perms.end() || it->second.empty() ||
+            (it->second.size() == 1 && it->second.count(GRANT_OPTION_MARK))))
+        return true;
+    if (!cascade && !downstream.empty()) return false;
     if (it != perms.end()) {
         if (columns.empty()) {
             if (grantOptionOnly) {
@@ -73326,7 +73336,7 @@ bool StorageEngine::revoke(const std::string& dbname, const std::string& tablena
     // A fully revoked privilege no longer has a valid upstream grant chain.
     // Keep the chain when only GRANT OPTION is removed, because the base
     // privilege itself remains valid.
-    if (!grantOptionOnly) {
+    if (!grantOptionOnly && !perms.count(key)) {
         std::vector<std::string> remaining;
         for (const auto& line : chainLines) {
             std::stringstream ss(line);
