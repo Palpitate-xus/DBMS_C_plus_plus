@@ -507,17 +507,21 @@ def main():
         env={k:v for k,v in os.environ.items() if not k.startswith('DBMS_')};env['DBMS_DATA_DIR']=str(data)
         q=subprocess.Popen([str(binary),'--data-dir',str(data),'--server',str(port),'--insecure'],cwd=data,env=env,
                            stdout=(D/(phase+'.stdout')).open('wb'),stderr=(D/(phase+'.stderr')).open('wb'),start_new_session=True)
-        stat=Path('/proc',str(q.pid),'stat').read_text()
-        owner=dict(phase=phase,pid=q.pid,pgid=os.getpgid(q.pid),start_ticks=stat[stat.rfind(')')+2:].split()[19],
-                   exe=str(Path('/proc',str(q.pid),'exe').resolve()),cmdline_hex=Path('/proc',str(q.pid),'cmdline').read_bytes().hex(),data_directory=str(data))
-        trace['owners'].append(owner);save()
-        if owner['pgid']!=q.pid or owner['exe']!=str(binary):raise ValueError('actual owner group/executable mismatch')
         sock=socket.socket();sock.settimeout(15);deadline=time.monotonic()+20
         while True:
             try:sock.connect(('127.0.0.1',port));break
             except OSError:
                 if q.poll() is not None or time.monotonic()>=deadline:raise
                 time.sleep(.05)
+        # A newly forked process can still expose its parent's executable in
+        # /proc. Wait for the listener, then verify ownership before startup.
+        if q.poll() is not None:
+            raise ValueError('actual owner exited before startup')
+        stat=Path('/proc',str(q.pid),'stat').read_text()
+        owner=dict(phase=phase,pid=q.pid,pgid=os.getpgid(q.pid),start_ticks=stat[stat.rfind(')')+2:].split()[19],
+                   exe=str(Path('/proc',str(q.pid),'exe').resolve()),cmdline_hex=Path('/proc',str(q.pid),'cmdline').read_bytes().hex(),data_directory=str(data))
+        trace['owners'].append(owner);save()
+        if owner['pgid']!=q.pid or owner['exe']!=str(binary):raise ValueError('actual owner group/executable mismatch')
         actual=sock;startup=D/(phase+'-startup.response.bin')
         with startup.open('xb') as raw:
             class Capture:
