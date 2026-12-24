@@ -1,9 +1,23 @@
 # WAL-02: insertion and segment handling remain partial
 
+## 2026-12-24 · Optional PGLZ compression
+
+`wal_compression` defaults to `off`. With `pglz` the writer can compress
+8 KiB heap before and after images after removing a verified zero gap.
+A 32-bit marker (`0xfffffffe`) precedes three 16-bit fields containing
+compressed size, gap offset and gap length. The optional relation identity
+follows the compressed bytes. Replay requires exactly 8192 bytes after gap
+restoration. Older readers cannot replay this marker, even after compression
+is disabled for new writes. The PGLZ byte streams were [cross-checked](test-report.md#wal-pglz-20261224)
+with PostgreSQL 18.6. The enclosing WAL records remain project-specific.
+LZ4, Zstandard and PostgreSQL's full insertion protocol remain open.
+
+## 2026-11-27 · Omitting empty space
+
 On 2026-11-27, heap page images gained a record format that can omit one
 verified all-zero region. Replay restores the exact page bytes and accepts
-older raw images. PostgreSQL WAL page headers, continuation records, its
-`wal_compression` algorithms and complete insertion rules remain open.
+older raw images. At that point PostgreSQL WAL page headers, continuation
+records, compression and complete insertion rules were still open.
 [Recovery tests](test-report.md#zero-gap-heap-wal-20261127)
 
 ## 2026-10-05 audit
@@ -19,8 +33,8 @@ Checkpoint page-image logging is also present.
 
 This is not PostgreSQL's WAL page/record format. A record crossing a segment
 is written as contiguous bytes across files, without PostgreSQL WAL page
-headers or continuation records. WAL record compression is absent, and the
-page LSN/FPI behavior remains a simplified implementation rather than the full
+headers or continuation records. At the time of this audit, compression was absent and the
+page LSN/FPI behavior implemented only part of the
 PostgreSQL insertion and concurrent-writer protocol. These are format and
 recovery-compatibility gaps, not a newly demonstrated corruption finding in
 this audit.

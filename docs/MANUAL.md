@@ -6129,6 +6129,29 @@ COPY public.users (id, name) FROM STDIN WITH (FORMAT csv, ON_ERROR ignore, REJEC
 
 新版 WAL 会省略确认全为零的页内空闲区间，重放时会完整还原。归档中有这种记录时，请使用支持新格式的程序执行恢复。回到旧版时使用升级前的备份和对应归档。 [格式兼容说明](compatibility-contract.md#heap-wal-page-format)
 
+<a id="wal-pglz-20261224"></a>
+
+### 压缩写入日志中的数据页
+
+如果需要减少归档或传输的数据量，可以让管理员在写入前开启压缩。下面的设置只对当前连接生效。
+
+```sql
+SHOW wal_compression;
+SET wal_compression = pglz;
+SHOW wal_compression;
+-- 在这里执行 INSERT、UPDATE、DELETE 或 COPY FROM
+RESET wal_compression;
+```
+
+默认值是 `off`。`on` 和 `pglz` 效果相同。只想压缩一个事务的日志时，在 `BEGIN` 后执行 `SET LOCAL wal_compression = pglz`。管理员也可以在 `dbms.conf` 中设置 `wal_compression=pglz`。
+
+压缩只影响随后写入的普通表数据页镜像，不会缩小已有日志或表文件。每页先省略确认全为零的空闲区，压缩后连同记录头至少再省 8 字节才采用新格式。重复文本通常更省空间，压缩和恢复都要消耗额外的 CPU 时间。[实测结果](performance-report-2026-10-30.md#wal-pglz-20261224)
+
+**启用前请保存备份，并升级所有需要恢复这批日志的程序。** 新版可以混合读取新旧格式。如果要回到不支持压缩的旧版，先停服并保留当前数据和配置的完整副本，再分别检查两项。
+
+- **日志与数据**　旧版不能恢复含压缩记录的日志和归档。关闭压缩不会转换已写出的记录。用启用前的备份和对应的旧格式日志恢复时，备份和日志范围外的后续写入不会保留。
+- **配置文件**　新版通过 `ALTER SYSTEM` 保存配置时会写入 `wal_compression`，旧版连 `wal_compression=off` 也无法识别。恢复原配置，或从给旧版使用的 `dbms.conf` 副本中删掉这一项。只改配置不能解决日志格式不兼容的问题。
+
 ### 查看日志位置
 
 ```sql
