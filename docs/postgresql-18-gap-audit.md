@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 批量导入与触发器
+
+普通表导入数据时，触发器可以在整批结束后读取所有成功写入的行。客户端和文件导入都已对照 PostgreSQL 18.6。客户端导入分区表仍不支持，`DML-06`、`CAT-18`、`PROTO-06` 保留部分完成。[示例](MANUAL.md#copy-triggers-20261224) · [测试](test-report.md#copy-triggers-20261224) · [耗时](performance-report-2026-10-30.md#copy-triggers-20261224)
+
+[PostgreSQL 的导入实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/commands/copyfrom.c)在读取数据前调用语句级触发器，读完后处理排队的事件。本库沿用普通插入的处理顺序。[SQLite](https://www.sqlite.org/lang_createtrigger.html)只支持行级触发器。[DuckDB 的 Appender](https://duckdb.org/docs/current/data/appender)可以缓冲多行写入，本次只复用读取视图和触发器定义，仍逐行检查约束和写入。
+
 ## 2026-12-24 · Shift JIS、Big5 和韩文文件
 
 `COPY` 可通过文件和客户端读写 SJIS、BIG5、EUC_KR 和 UHC。逐个对照 PostgreSQL 18.6 验证映射、反向编码选择和错误码。EUC_JP、EUC_TW、SHIFT_JIS_2004 等编码仍未支持，连接编码协商和 SQL 转码函数没有改变。`DML-06` 和 `PROTO-06` 仍为部分支持。[使用示例](MANUAL.md#copy-east-asia-20261224) · [测试](test-report.md#copy-east-asia-20261224) · [性能](performance-report-2026-10-30.md#copy-east-asia-20261224)

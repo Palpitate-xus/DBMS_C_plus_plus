@@ -5916,6 +5916,40 @@ COPY items TO '/tmp/items-utf8.csv'
 
 `Shift_JIS_2004` 是另一种编码，目前尚未支持。`WIN950` 使用 PostgreSQL 的 Big5 映射，部分 Windows 扩展字符无法直接使用。[测试结果](test-report.md#copy-east-asia-20261224) · [转换耗时](performance-report-2026-10-30.md#copy-east-asia-20261224)
 
+<a id="copy-triggers-20261224"></a>
+
+### 每次导入后自动记录行数
+
+例如，仓库需要知道每批商品有多少行成功入库。可以给普通表添加一个 `AFTER INSERT` 触发器。`FOR EACH STATEMENT` 让它在整批导入结束后执行一次，`accepted` 是本次实际插入的行。
+
+```sql
+CREATE TABLE shipment(id int, units int);
+CREATE TABLE import_log(loaded int);
+
+CREATE FUNCTION record_import() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO import_log SELECT count(*)::int FROM accepted;
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER log_shipment AFTER INSERT ON shipment
+REFERENCING NEW TABLE AS accepted
+FOR EACH STATEMENT EXECUTE FUNCTION record_import();
+```
+
+在 `psql` 中粘贴以下内容，最后用单独一行 `\.` 结束输入。
+
+```text
+COPY shipment FROM STDIN (FORMAT csv);
+1,20
+2,30
+\.
+```
+
+运行 `SELECT loaded FROM import_log;` 会看到一条记录，值为 `2`。空批次记为 `0`。触发器跳过的行和 `ON_ERROR ignore` 忽略的转换错误都不计入。导入失败时，这次写入的商品和日志会一起撤销。
+
+服务器文件导入也会触发这条规则。直接用 `INSERT` 写入该表时，同样会记一条日志。[测试结果](test-report.md#copy-triggers-20261224)
+
 <a id="copy-batch"></a>
 
 ### 用客户端复制数据
