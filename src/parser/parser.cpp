@@ -3185,7 +3185,16 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
     if (rowCountExpressionSyntax &&
         (tokens[pos] == ")" || tokens[pos] == "," || tokens[pos] == ";")) return nullptr;
     if (tokens[pos] == "[" || tokens[pos] == "]") return nullptr;
-    if (SQLParser::toLower(tokens[pos]) == "default") {
+    // The tokenizer has already delimited a quoted value. It cannot
+    // introduce a type or a keyword. Keep its spelling and source span,
+    // including for large array literals supplied by a client.
+    if (isStringLiteralToken(tokens[pos])) {
+        auto literal = std::make_unique<LiteralExpr>();
+        literal->value = tokens[pos++];
+        return literal;
+    }
+    const auto firstLower = SQLParser::toLower(tokens[pos]);
+    if (firstLower == "default") {
         // DEFAULT is a grammar value, not a bare column. Its permitted
         // assignment/VALUES consumers transform it before value binding;
         // quoted and qualified same-named columns keep their own parser.
@@ -3196,7 +3205,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
     }
 
     // Unqualified unquoted ROW is constructor grammar, not a scalar callee.
-    if (SQLParser::toLower(tokens[pos]) == "row" && pos + 1 < tokens.size() &&
+    if (firstLower == "row" && pos + 1 < tokens.size() &&
         tokens[pos + 1] == "(") {
         pos += 2;
         auto row = std::make_unique<RowExpr>();
@@ -3216,7 +3225,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
     }
 
     // CAST(expr AS type [mods]): prefix form of the :: cast operator.
-    if (SQLParser::toLower(tokens[pos]) == "cast" && pos + 1 < tokens.size()
+    if (firstLower == "cast" && pos + 1 < tokens.size()
         && tokens[pos + 1] == "(") {
         size_t save = pos;
         pos += 2;
@@ -3243,12 +3252,12 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
     }
     // ARRAY's expression grammar owns '[' and '(' before
     // any speculative declared-type suffix/constant parsing.
-    if (SQLParser::toLower(tokens[pos]) == "array" && pos + 1 < tokens.size()
+    if (firstLower == "array" && pos + 1 < tokens.size()
         && tokens[pos + 1] == "[") {
         ++pos;
         return parseArrayConstructorContents(tokens, pos);
     }
-    if (SQLParser::toLower(tokens[pos]) == "array" && pos + 1 < tokens.size() && tokens[pos + 1] == "(") {
+    if (firstLower == "array" && pos + 1 < tokens.size() && tokens[pos + 1] == "(") {
         const size_t begin = pos + 2;
         size_t query = begin;
         while (query < tokens.size() && tokens[query] == "(") ++query;
@@ -3279,7 +3288,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
     const bool possibleTypeConstant = mayBeginTypeConstant(tokens, pos);
     const bool eligibleTypePrefix = possibleTypeConstant &&
         declaredTypePrefixEligible(tokens[pos]);
-    if(possibleTypeConstant && !eligibleTypePrefix && SQLParser::toLower(tokens[pos])!="case" &&
+    if(possibleTypeConstant && !eligibleTypePrefix && firstLower!="case" &&
        pos+1<tokens.size() && tokens[pos+1].size()>=2 &&
        tokens[pos+1].front()=='\'' && tokens[pos+1].back()=='\'')
         retainDeclarationSyntaxError(DbError("42601","grammar keyword cannot introduce a type constant"));
@@ -3294,7 +3303,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
                 // the string. A declaration's prefix field grammar is only
                 // valid for a type target, not INTERVAL DAY '2'. Quoted and
                 // qualified physical names retain generic constant grammar.
-                if (SQLParser::toLower(tokens[pos]) == "interval" && !declaration.isArray) {
+                if (firstLower == "interval" && !declaration.isArray) {
                     if (!declaration.typeMods.empty() &&
                         declaration.typeMods.front() != std::to_string(interval_type_detail::fullRange))
                         throw DbError("42601", "interval constant fields must follow the string");
@@ -3338,7 +3347,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
     }
 
     // CASE expression
-    if (SQLParser::toLower(tokens[pos]) == "case") {
+    if (firstLower == "case") {
         ++pos;
         auto caseExpr = std::make_unique<CaseExpr>();
         // Simple CASE: CASE expr WHEN v1 THEN r1 ... END
@@ -3372,7 +3381,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
     }
 
     // EXISTS (subquery)
-    if (SQLParser::toLower(tokens[pos]) == "exists") {
+    if (firstLower == "exists") {
         ++pos;
         if (pos < tokens.size() && tokens[pos] == "(") {
             ++pos;
@@ -3470,13 +3479,12 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
             }
         }
     }
-    // Literals: quoted strings, numbers, and boolean/null constants.
-    if (startsNumeric || isStringLiteralToken(first) || isBitStringLiteralToken(first)) {
+    // Numeric, bit-string, boolean and null constants.
+    if (startsNumeric || isBitStringLiteralToken(first)) {
         auto lit = std::make_unique<LiteralExpr>();
         lit->value = first;
         return lit;
     }
-    std::string firstLower = SQLParser::toLower(first);
     if (firstLower == "null" || firstLower == "true" || firstLower == "false") {
         auto lit = std::make_unique<LiteralExpr>();
         lit->value = firstLower;

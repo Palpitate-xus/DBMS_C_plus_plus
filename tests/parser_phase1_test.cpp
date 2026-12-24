@@ -73,6 +73,29 @@ int main() {
         assert(sum && sum->op == "+" && parameter && parameter->slot == 0);
     }
 
+    // A quoted value can contain keywords or client array text. A cast
+    // following it must keep the original spelling and exact source range.
+    for (const std::string& value : std::vector<std::string>{
+             "''", "'DEFAULT'", "'CASE WHEN ARRAY THEN ROW END'", "'MiXeD 中文'",
+             "'{" + std::string(65536, 'X') + ",NULL}'"}) {
+        const auto sql = "SELECT /* input */ " + value + "::text, CAST(" + value + " AS text)";
+        const auto parsed = parser.parseForBinding(sql);
+        const auto* select = asSelect(parsed.stmt);
+        assert(parsed.success && select && select->selectList.size() == 2);
+        const auto* postfix = dynamic_cast<const BinaryOpExpr*>(select->selectList[0].expr.get());
+        assert(postfix && postfix->op == "::" && postfix->right && postfix->right->toString() == "text");
+        const auto* cast = dynamic_cast<const CastExpr*>(select->selectList[1].expr.get());
+        assert(cast && cast->typeName == "text");
+        size_t at = 0;
+        for (const auto* operand : {postfix->left.get(), cast->operand.get()}) {
+            const auto* literal = dynamic_cast<const LiteralExpr*>(operand);
+            at = sql.find(value, at);
+            assert(literal && literal->value == value && literal->sourceBegin == at);
+            at += value.size();
+            assert(literal->sourceEnd == at);
+        }
+    }
+
     // NATURAL is a key-selection modifier, not the row-preservation kind.
     for (const auto& entry : std::vector<std::pair<std::string, std::string>>{
              {"NATURAL JOIN", "NATURAL"},
