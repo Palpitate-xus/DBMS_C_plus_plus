@@ -1,4 +1,5 @@
 #include "commands/CopyFormat.h"
+#include "types/encoding_conversion.h"
 
 #include <array>
 #include <future>
@@ -16,6 +17,91 @@ void check(bool ok) {
 
 CopyPlan makePlan(const std::string& name) {
     return parseCopyPlan("COPY t FROM STDIN (FORMAT csv, ENCODING '" + name + "')");
+}
+
+void checkChineseEncodings() {
+    const auto gb = makePlan("GB18030");
+    const auto gbk = makePlan("GBK");
+    const auto cn = makePlan("EUC_CN");
+    check(gb.encoding && gbk.encoding && cn.encoding);
+    check(gbk.encoding == makePlan("Windows-936").encoding);
+    check(cn.encoding == makePlan("euc-cn").encoding);
+    check(makePlan("gb2312").sqlState == "22023");
+    check(copyToUtf8(*gbk.encoding, "\x81\x5c\x81\x7c") == "乗亅");
+    check(copyToUtf8(*gbk.encoding, "\xa1\xaa\xa1\xa4") == "—·");
+    check(copyToUtf8(*cn.encoding, "\xa1\xaa\xa1\xa4") == "―・");
+    check(copyToUtf8(*gb.encoding, "\xa8\xbc\x81\x35\xf4\x37") == "\ue7c7\u1e3f");
+
+    for (const auto* page : {gb.encoding, gbk.encoding, cn.encoding}) {
+        size_t mapped = 0;
+        for (unsigned code = 0x8000; code <= 0xffff; ++code) {
+            const unsigned a = code >> 8, b = code & 255;
+            const bool wellFormed = page == gbk.encoding ? b && code != 0x8d20 :
+                page == cn.encoding ? a >= 0xa1 && a <= 0xfe && b >= 0xa1 && b <= 0xfe :
+                a >= 0x81 && a <= 0xfe && b >= 0x40 && b != 0x7f && b <= 0xfe;
+            const std::string raw{static_cast<char>(a), static_cast<char>(b)};
+            std::string utf8;
+            try {
+                utf8 = copyToUtf8(*page, raw);
+            } catch (const DbError& e) {
+                check(e.sqlState() == (wellFormed ? "22P05" : "22021"));
+                continue;
+            }
+            check(wellFormed && validUtf8(utf8) && copyFromUtf8(*page, utf8) == raw);
+            ++mapped;
+        }
+        check(mapped == (page == gbk.encoding ? 21791u : page == cn.encoding ? 7445u : 23940u));
+    }
+
+    // Every Unicode scalar except NUL must survive a GB18030 round trip.
+    std::string unicode;
+    for (uint32_t c = 1; c <= 0x10ffff; ++c)
+        if (c < 0xd800 || c > 0xdfff) appendUtf8CodePoint(c, unicode);
+    const auto raw = copyFromUtf8(*gb.encoding, unicode);
+    check(raw.size() == 127 + 2 * 23940 + 4 * (39420 + 1048576));
+    check(copyToUtf8(*gb.encoding, raw) == unicode);
+    for (const std::string bad : {"\x84\x31\xa5\x30","\x8f\x39\xfe\x39",
+                                  "\xe3\x32\x9a\x36","\xfe\x39\xfe\x39"}) {
+        try {
+            (void)copyToUtf8(*gb.encoding, bad);
+            check(false);
+        } catch (const DbError& e) { check(e.sqlState() == "22P05"); }
+    }
+    for (const std::string bad : {"\x81","\x81\x30","\x81\x30\x81","\x81\x30\x80\x30",
+                                  "\x81\x30\x81\x40","\xff\x40","\x81\x7f"}) {
+        try {
+            (void)copyToUtf8(*gb.encoding, bad);
+            check(false);
+        } catch (const DbError& e) { check(e.sqlState() == "22021"); }
+    }
+    auto plan = gb;
+    plan.columnIndexes = {0, 1};
+    plan.delimiter = '|';
+    const std::string record = copyFromUtf8(*plan.encoding, "乗亅|𠀀中\r\n");
+    for (size_t split = 0; split <= record.size(); ++split) {
+        for (bool csv : {true, false}) {
+            plan.csv = csv;
+            size_t rows = 0;
+            auto accept = [&](CopyFields& fields, uint64_t line) {
+                check(fields.size() == 2 && fields[0].value == "乗亅" && fields[1].value == "𠀀中");
+                check(++rows == line);
+            };
+            auto run = [&](auto& input) {
+                const auto mid = record.begin() + split;
+                input.consume(std::vector<uint8_t>(record.begin(), mid), accept);
+                input.consume(std::vector<uint8_t>(mid, record.end()), accept);
+                input.finish(accept);
+            };
+            if (csv) {
+                CopyCsvInput input(plan);
+                run(input);
+            } else {
+                CopyTextInput input(plan);
+                run(input);
+            }
+            check(rows == 1);
+        }
+    }
 }
 }
 
@@ -44,7 +130,8 @@ int main() {
     check(makePlan("LATIN1" + std::string(57,'-')).encoding == makePlan("ISO-8859-1").encoding);
     check(makePlan("LATIN1" + std::string(58,'-')).sqlState == "22023");
     check(makePlan("windows").sqlState == "22023");
-    check(makePlan("GB18030").sqlState == "0A000");
+    check(makePlan("Shift_JIS").sqlState == "0A000");
+    checkChineseEncodings();
     check(makePlan("not-an-encoding").sqlState == "22023");
 
     size_t mapped = 0, missing = 0;

@@ -806,13 +806,7 @@ bool hasCopyDefaultMarker(const CopyFields& fields) {
 void CopyTextInput::decode(std::string_view record, const Insert& insert) {
     // Backslash octal and hex escapes stand for bytes in the server
     // encoding. Convert the physical line first, before expanding them.
-    std::string decoded;
-    if (plan_.encoding) {
-        decoded = copyToUtf8(*plan_.encoding, record);
-        if (decoded.size() > kMaxCopyRecordBytes)
-            throw DbError("54000", "COPY input row exceeds 16 MiB limit");
-        record = decoded;
-    } else if (!validUtf8(record))
+    if (!plan_.encoding && !validUtf8(record))
         throw DbError("22021", "invalid byte sequence for encoding UTF8 in COPY data");
     const bool header = ++lineNumber_ == 1 && plan_.header;
     if (header && !plan_.matchHeader) return;
@@ -876,7 +870,23 @@ void CopyTextInput::endLine(std::string_view tail, Eol style, const Insert& inse
 
 void CopyTextInput::consume(const std::vector<uint8_t>& bytes, const Insert& insert) {
     if (done_ || bytes.empty()) return;
-    const char* start = reinterpret_cast<const char*>(bytes.data());
+    std::string_view input(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    if (!plan_.encoding) return consumeDecoded(input, insert);
+    while (!done_ && !input.empty()) {
+        // A standalone CR can terminate the end marker before the next
+        // character. Do not try to transcode bytes past that marker.
+        if (pendingCr_ && marker_ && input.front() != '\n') {
+            pendingCr_ = false;
+            endLine("", Eol::Cr, insert);
+            return;
+        }
+        const auto decoded = decoder_.next(plan_.encoding, input);
+        if (!decoded.empty()) consumeDecoded(decoded, insert);
+    }
+}
+
+void CopyTextInput::consumeDecoded(std::string_view bytes, const Insert& insert) {
+    const char* start = bytes.data();
     const char* end = start + bytes.size();
     if (pendingCr_) {
         pendingCr_ = false;
@@ -921,6 +931,7 @@ void CopyTextInput::consume(const std::vector<uint8_t>& bytes, const Insert& ins
 }
 
 void CopyTextInput::finish(const Insert& insert) {
+    if (!done_) decoder_.finish();
     if (pendingCr_) endLine("", Eol::Cr, insert);
     else if (!pending_.empty()) endLine("", Eol::Unknown, insert);
     if (lineNumber_ == 0 && plan_.matchHeader)
@@ -1008,10 +1019,12 @@ void appendCopyOutputField(std::string& output, const std::string& value,
     }
     // CSV compares with the server-side marker before transcoding.
     const bool quote = forceQuote || (plan.csv && value == plan.nullMarker);
-    if (plan.encoding)
-        appendNonNullCopyField(output, copyFromUtf8(*plan.encoding, value), plan, singleColumn, quote);
-    else
-        appendNonNullCopyField(output, value, plan, singleColumn, quote);
+    if (!plan.encoding) return appendNonNullCopyField(output, value, plan, singleColumn, quote);
+    // Escape before conversion so a GBK trailing byte such as 0x5c is
+    // never doubled as if it were an independent backslash.
+    std::string escaped;
+    appendNonNullCopyField(escaped, value, plan, singleColumn, quote);
+    output += copyFromUtf8(*plan.encoding, escaped);
 }
 
 std::string copyInputPreview(const std::string& value) {

@@ -21,6 +21,107 @@ def pages():
     yield "KOI8U", "koi8-u"
 
 
+def chinese_encodings(wire, transfer):
+    command = wire.command
+    command("CREATE TABLE enc_cn(v text)")
+    for name, codec, expected in (("EUC_CN", "euc_cn", 7445), ("GBK", "gbk", 21791),
+                                  ("GB18030", "gb18030", 23940)):
+        # Build the valid two-byte repertoire independently of iconv. CSV
+        # comma and double quote cannot occur inside these characters.
+        pairs = bytearray()
+        for code in range(0x8000, 0x10000):
+            pair = code.to_bytes(2, "big")
+            try:
+                pair.decode(codec)
+            except UnicodeDecodeError:
+                continue
+            pairs += pair
+        assert len(pairs) == 2 * expected
+        if name == "GB18030":
+            # All BMP four-byte positions and both ends of the supplementary range.
+            for pos in (*range(39420), 189000, 1237575):
+                pairs.extend((0x81 + pos // 12600, 48 + pos // 1260 % 10,
+                              0x81 + pos // 10 % 126, 48 + pos % 10))
+        sql = f"(FORMAT csv, ENCODING '{name}')"
+        data = bytes(pairs) + b"\n"
+        transfer(f"COPY enc_cn FROM STDIN {sql}", data, load=True, chunk=8191)
+        command("SELECT v FROM enc_cn", rows=[[pairs.decode(codec)]])
+        transfer(f"COPY enc_cn TO STDOUT {sql}", data, extended=True)
+        command("TRUNCATE enc_cn")
+
+    for page in ("GBK", "WIN936", "GB18030"):
+        for fmt in ("text", "csv"):
+            opts = f"(FORMAT {fmt}, DELIMITER '|', ENCODING '{page}')"
+            # 0x815c and 0x817c end with backslash and the field delimiter.
+            data = b"\x81\\\x81|\n"
+            transfer(f"COPY enc_cn FROM STDIN {opts}", data, load=True, chunk=1, extended=True)
+            command("SELECT v FROM enc_cn", rows=[["乗亅"]])
+            transfer(f"COPY enc_cn TO STDOUT {opts}", data)
+            command("TRUNCATE enc_cn")
+    transfer("COPY (SELECT '乗亅') TO STDOUT (FORMAT csv, QUOTE '|', ESCAPE E'\\\\', ENCODING 'GBK')",
+             b"\x81\\\x81|\n")
+    for page, raw, error in (
+        ("GBK", b"\x81", "22021"), ("GBK", b"\x8d ", "22021"),
+        ("GBK", b"\x81\x00", "22021"), ("GBK", b"\xa2\xe3", "22P05"),
+        ("GBK", b"\x81\n", "22P05"), ("GBK", b"\xff\xff", "22P05"),
+        ("EUC_CN", b"\x81\x40", "22021"), ("EUC_CN", b"\xfe\xfe", "22P05"),
+        ("GB18030", b"\x81\x30\x81", "22021"), ("GB18030", b"\x81\x7f", "22021"),
+        ("GB18030", b"\x84\x31\xa5\x30", "22P05"), ("GB18030", b"\xfe\x39\xfe\x39", "22P05"),
+    ):
+        transfer(f"COPY enc_cn FROM STDIN (FORMAT csv, ENCODING '{page}', ON_ERROR ignore)",
+                 b"valid\n" + raw, load=True, error=error, chunk=1)
+    command("SELECT count(*) FROM enc_cn", rows=[["0"]])
+    transfer("COPY (SELECT '😀'::text) TO STDOUT (ENCODING 'GBK')", b"", error="22P05")
+    transfer("COPY enc_cn FROM STDIN (ENCODING 'GBK')", b"\\.\n\xff\xff", load=True, count=0)
+    for ending in (b"\r", b"\r\n"):
+        transfer("COPY enc_cn FROM STDIN (ENCODING 'GB18030')",
+                 b"\\." + ending + b"\xff\xff", load=True, count=0, chunk=1)
+    # A real backslash must still escape a newline after a GBK trail byte.
+    transfer("COPY enc_cn FROM STDIN (ENCODING 'GBK')", b"\x81\\\\\n\x81|\n",
+             load=True, chunk=1)
+    command("SELECT v FROM enc_cn", rows=[["乗\n亅"]])
+    transfer("COPY enc_cn TO STDOUT (ENCODING 'GBK')", b"\x81\\\\n\x81|\n")
+    command("DROP TABLE enc_cn")
+    command('CREATE TABLE enc_cn(id int, "货名" text DEFAULT \'默认\')')
+    opts = "FORMAT csv, DELIMITER '|', ENCODING 'GB18030', NULL '空'"
+    header = "id|货名\n"
+    text = '1|"中文𠀀😀\n""亅"""\n2|空\n3|"空"\n'
+    transfer(f"COPY enc_cn FROM STDIN ({opts}, HEADER MATCH)",
+             (header + text).encode("gb18030"), width=2, count=3, load=True, chunk=1)
+    transfer(f"COPY enc_cn FROM STDIN ({opts}, DEFAULT '缺省')",
+             "4|缺省\n".encode("gb18030"), width=2, load=True, chunk=1)
+    target = "(SELECT * FROM enc_cn ORDER BY id)"
+    saved = (header + text + "4|默认\n").encode("gb18030")
+    transfer(f"COPY {target} TO STDOUT ({opts}, HEADER)", saved, width=2, count=4)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "gb.csv"
+        command(f"COPY {target} TO '{path}' ({opts}, HEADER)", tag="COPY 4")
+        assert path.read_bytes() == saved
+        # The file reader's first 64 KiB buffer ends inside a four-byte character.
+        prefix = "a" * (65536 - len(saved) - 3)
+        path.write_bytes(saved + ("5|" + prefix + "𠀀\n").encode("gb18030"))
+        command("TRUNCATE enc_cn")
+        command(f"COPY enc_cn FROM '{path}' ({opts}, HEADER MATCH)", tag="COPY 5")
+        command('SELECT "货名" FROM enc_cn WHERE id=5', rows=[[prefix + "𠀀"]])
+        command("DELETE FROM enc_cn WHERE id=5")
+    command("BEGIN", ready=b"T")
+    command("SAVEPOINT orig", ready=b"T")
+    transfer(f"COPY enc_cn FROM STDIN ({opts})", b"5|valid\n6|\x81\x30",
+             load=True, width=2, extended=True, ready=b"E", error="22021", chunk=1)
+    command("ROLLBACK TO orig", ready=b"T")
+    command("SELECT count(*) FROM enc_cn", rows=[["4"]], ready=b"T")
+    command("COMMIT")
+    review = wire.review
+    if review.server:
+        command("BEGIN", ready=b"T")
+        transfer(f"COPY enc_cn FROM STDIN ({opts})", "5|𠀀\n".encode("gb18030"),
+                 load=True, width=2, ready=b"T", chunk=1)
+        review.runner.restart_ours_after_crash(review.server, review.client)
+        review.sock = review.server["sock"]
+    transfer(f"COPY {target} TO STDOUT ({opts}, HEADER)", saved, width=2, count=4, extended=True)
+    command("DROP TABLE enc_cn")
+
+
 def main():
     review = Review("COPY_ENCODING")
     wire = BinaryCopy(review, "enc_rows")
@@ -139,6 +240,8 @@ def main():
                  width=2, count=4, extended=True)
         command("DROP TABLE enc_rows")
         assert wire.checks == (373 if review.server else 371), wire.checks
+        chinese_encodings(wire, transfer)
+        assert wire.checks == (451 if review.server else 447), wire.checks
         print("COPY_ENCODING", wire.checks, "valid bytes", valid, "unassigned", invalid)
     finally:
         review.close()

@@ -132,8 +132,10 @@ private:
     enum class Eol { Unknown, Lf, Cr, CrLf };
     void endLine(std::string_view tail, Eol style, const Insert& insert);
     void decode(std::string_view record, const Insert& insert);
+    void consumeDecoded(std::string_view bytes, const Insert& insert);
 
     const CopyPlan& plan_;
+    CopyInputDecoder decoder_;
     CopyFields fields_;
     std::string pending_;
     uint64_t lineNumber_ = 0;
@@ -156,7 +158,18 @@ public:
     void consume(const Bytes& bytes, Insert&& insert) {
         if (bytes.empty()) return;
         static_assert(sizeof(*bytes.data()) == 1, "CSV requires a contiguous byte buffer");
-        const auto* next = reinterpret_cast<const char*>(bytes.data());
+        std::string_view input(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        if (!plan_.encoding) return consumeDecoded(input, insert);
+        while (!input.empty()) {
+            const auto decoded = decoder_.next(plan_.encoding, input);
+            if (!decoded.empty()) consumeDecoded(decoded, insert);
+        }
+    }
+
+private:
+    template<class Insert>
+    void consumeDecoded(std::string_view bytes, Insert& insert) {
+        const auto* next = bytes.data();
         const auto* end = next + bytes.size();
         while (next != end) {
             const char ch = *next++;
@@ -196,9 +209,8 @@ public:
             } else if (!inQuote_ && ch == plan_.delimiter) {
                 endField();
             } else {
-                // All supported file encodings preserve ASCII syntax. Copy
-                // plain spans in one append, stopping at this buffer's end
-                // even when a field continues in the next CopyData message.
+                // The parser sees UTF8, so ASCII syntax always starts a new
+                // character. Stop even if a field continues in the next buffer.
                 const char* start = next - 1;
                 const char special = inQuote_ ? plan_.escape : plan_.delimiter;
                 while (next != end && *next != special && *next != plan_.quote &&
@@ -210,8 +222,10 @@ public:
         }
     }
 
+public:
     template<class Insert>
     void finish(Insert&& insert) {
+        decoder_.finish();
         if (pendingCr_) {
             endLine(Eol::Cr, insert);
         } else {
@@ -237,13 +251,7 @@ private:
     }
 
     void endField() {
-        if (plan_.encoding) {
-            // All supported pages preserve ASCII delimiters and quotes.
-            // Compare markers and headers only after decoding the field.
-            auto decoded = copyToUtf8(*plan_.encoding, field_);
-            countBytes(decoded.size() - field_.size());
-            field_.swap(decoded);
-        } else if (!validUtf8(field_))
+        if (!plan_.encoding && !validUtf8(field_))
             throw DbError("22021", "invalid byte sequence for encoding UTF8 in CSV data");
         if (!header_ || plan_.matchHeader) {
             const size_t index = fields_.size();
@@ -298,6 +306,7 @@ private:
     }
 
     const CopyPlan& plan_;
+    CopyInputDecoder decoder_;
     bool header_;
     bool inQuote_ = false;
     bool quoted_ = false;
