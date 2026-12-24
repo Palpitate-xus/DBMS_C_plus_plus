@@ -119,6 +119,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/whole_scalar_parameter_inference_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/binary_builtin_array_parameter_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/binary_array_roundtrip_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/array_cast_namespace_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/encoding_boundaries_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/simple_query_raw_syntax_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/simple_query_runtime_result_protocol_e2e_test.py)

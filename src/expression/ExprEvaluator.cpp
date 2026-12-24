@@ -5480,6 +5480,20 @@ static SignedIntegerParseResult parseSignedInteger(
     }
 }
 
+static int64_t parseIntegerCastInput(const std::string& integerText, IntegerCastTarget target,
+                                     const std::string& original) {
+    // Integer text input has radix prefixes and digit separators, and
+    // overflow-vs-trailing-syntax precedence depends on the target width.
+    const unsigned bits = target == IntegerCastTarget::SmallInt ? 16U :
+                          target == IntegerCastTarget::Integer ? 32U : 64U;
+    const auto parsed = parsePostgresIntegerText(integerText, bits);
+    if (parsed.error == IntegerTextError::InvalidSyntax)
+        throwIntegerCastSyntaxError(target, trimStr(original));
+    if (parsed.error == IntegerTextError::OutOfRange)
+        throwIntegerCastRangeError(target);
+    return parsed.value;
+}
+
 static ExprValue castToInteger(const ExprValue& value,
                                IntegerCastTarget target) {
     const std::string sourceType = ExprHelper::canonicalResultTypeName(value.typeName);
@@ -5600,17 +5614,7 @@ static ExprValue castToInteger(const ExprValue& value,
             integerText = numeric->withScale(0).toString();
         }
 
-        // Integer text input has radix prefixes and digit separators, and
-        // overflow-vs-trailing-syntax precedence depends on the target width.
-        // Numeric input has already been rounded to an integral decimal above.
-        const unsigned bits = target == IntegerCastTarget::SmallInt ? 16U :
-                              target == IntegerCastTarget::Integer ? 32U : 64U;
-        const auto parsed = parsePostgresIntegerText(integerText, bits);
-        if (parsed.error == IntegerTextError::InvalidSyntax)
-            throwIntegerCastSyntaxError(target, trimStr(value.value));
-        if (parsed.error == IntegerTextError::OutOfRange)
-            throwIntegerCastRangeError(target);
-        converted = parsed.value;
+        converted = parseIntegerCastInput(integerText, target, value.value);
     }
 
     return ExprValue(integerCastTypeName(target), std::to_string(converted),
@@ -6865,6 +6869,13 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
     std::string target = ExprHelper::declaredTypeInput(targetTypeName,currentDB_,sqlValueEngine_);
     if (auto converted = castToUserType(inputExpression, context, v, target))
         return std::move(*converted);
+    return evalResolvedCast(inputExpression, v, targetTypeName, std::move(target), domainBaseArrayInput);
+}
+
+ExprValue ExprEvaluator::evalResolvedCast(const Expr* inputExpression, const ExprValue& v,
+                                          const std::string& targetTypeName, std::string target,
+                                          bool domainBaseArrayInput,
+                                          const std::string* resolvedElementType) const {
     if (!target.empty() && target.front() == '"') {
         CatalogManager::QualifiedName declaration;
         if (CatalogManager::parseQualifiedName(target, declaration, true) &&
@@ -7114,11 +7125,16 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
     if (v.isNull) {
         if (target == "smallint" || target == "integer" || target == "bigint")
             return ExprValue(target,"",true);
-        const auto* session=currentSession();
-        const auto database=currentDB_.empty() && session?session->currentDB:currentDB_;
-        auto* owner=sqlValueEngine_?sqlValueEngine_:&g_engine;
-        const auto catalog=regtype_detail::metadata(*owner,database);
-        ExprValue result(resolveDeclaredTypeName(targetTypeName,&catalog,session).typeName, "", true);
+        ExprValue result;
+        if (resolvedElementType) {
+            result = ExprValue(*resolvedElementType, "", true);
+        } else {
+            const auto* session = currentSession();
+            const auto database = currentDB_.empty() && session ? session->currentDB : currentDB_;
+            auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
+            const auto catalog = regtype_detail::metadata(*owner, database);
+            result = ExprValue(resolveDeclaredTypeName(targetTypeName, &catalog, session).typeName, "", true);
+        }
         auto characterTarget=target;
         while(common_type_detail::array(characterTarget))characterTarget.resize(characterTarget.size()-2);
         if (parseCharacterCastSpec(characterTarget).kind != CharacterCastKind::None)
@@ -7126,8 +7142,9 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         return result;
     }
     if (target.size()>=2 && target.compare(target.size()-2,2,"[]")==0) {
-        auto elementTarget = target.substr(0,target.size()-2);
-        const auto elementType = ExprHelper::canonicalResultTypeName(elementTarget);
+        const auto resolvedInput = target.substr(0, target.size() - 2);
+        const auto elementType = ExprHelper::canonicalResultTypeName(resolvedInput);
+        auto elementTarget = resolvedInput;
         // Canonical array input loses the original catalog spelling. Keep
         // named, unconstrained BPCHAR/BIT element input distinct from the
         // SQL CHAR/CHARACTER/BIT keywords' default length of one, just as
@@ -7148,8 +7165,25 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         const auto sourceElement=common_type_detail::array(sourceArrayType)
             ?sourceArrayType.substr(0,sourceArrayType.size()-2):std::string("unknown");
         if(regtype_cast_detail::reference(elementType))regtype_detail::validateCast(sourceElement,elementType);
-        auto items=compound_value_detail::elements(v);
-        const auto dimensions=compound_value_detail::arrayDimensions(v);
+        std::vector<ExprValue> items;
+        std::vector<DatumArrayDimension> dimensions;
+        const bool textInput = !v.compound && !v.recordFields && v.elementOids.empty() &&
+                               !common_type_detail::array(sourceArrayType);
+        if (textInput) {
+            // Validate the entire shape before converting any field. Views are
+            // short-lived and no part of the result borrows the source buffer.
+            const auto flat = sql_array_text::parseFlat(v.value);
+            for (const auto& d : flat.dimensions) dimensions.push_back({d.length, d.lower});
+            items.reserve(compound_value_detail::elementCount(dimensions));
+            for (const auto& field : flat.elements) {
+                auto bytes = field.decode();
+                items.emplace_back("unknown", bytes ? std::move(*bytes) : std::string{}, !bytes);
+                items.back().collation = v.collation;
+            }
+        } else {
+            items = compound_value_detail::elements(v);
+            dimensions = compound_value_detail::arrayDimensions(v);
+        }
         const auto sourceDeclaration=compound_value_detail::originalArrayDeclaration(v,inputExpression);
         uint32_t sourceOid=sourceDeclaration && sourceDeclaration->kind==DatumKind::Array &&
             sourceDeclaration->arrayElement?sourceDeclaration->arrayElement->actualOid:
@@ -7186,7 +7220,26 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
         const auto characterLimit = domainBaseArrayInput
             ? parseCharacterCastSpec(elementTarget) : CharacterCastSpec{};
         const auto bitLimit = domainBaseArrayInput ? parseBitCastSpec(elementTarget) : BitCastSpec{};
+        // The array declaration already chose its builtin element. Resolving
+        // the bare name again would allow search_path to change its identity.
+        const bool builtin = targetOid != 0;
+        const bool plainText = textInput && resolvedInput == "text";
+        const bool plainInteger = textInput &&
+            (resolvedInput == "integer" || resolvedInput == "smallint" || resolvedInput == "bigint");
+        const auto width = resolvedInput == "smallint" ? IntegerCastTarget::SmallInt :
+                           resolvedInput == "bigint" ? IntegerCastTarget::BigInt : IntegerCastTarget::Integer;
         for(auto& input:items) {
+            if (plainText) {
+                input.typeName = "text";
+                continue;
+            }
+            if (plainInteger) {
+                if (!input.isNull)
+                    input.value = std::to_string(parseIntegerCastInput(input.value, width, input.value));
+                input.typeName = elementType;
+                input.collation = {};
+                continue;
+            }
             // Preserve actual record fields/object identity before coercion.
             // UNKNOWN textual input remains the existing real input codec.
             if (!input.isNull && characterLimit.hasLength &&
@@ -7206,8 +7259,11 @@ ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext&
             if (walPositions) {
                 input = castPgLsn(input, input.typeName);
             } else {
-                if(intervalElements)input=evalCast(nullptr,RowContext{},input,"interval");
-                input=evalCast(nullptr,RowContext{},input,elementTarget);
+                if (intervalElements)
+                    input = evalResolvedCast(nullptr, input, "interval", "interval", false, &elementType);
+                input = builtin
+                    ? evalResolvedCast(nullptr, input, elementTarget, resolvedInput, false, &elementType)
+                    : evalCast(nullptr, RowContext{}, input, elementTarget);
             }
         }
         ExprValue result(elementType+"[]",compound_value_detail::render(items,dimensions),false);

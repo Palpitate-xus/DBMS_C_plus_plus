@@ -344,6 +344,10 @@ private:
     ExprValue evalCast(const Expr* inputExpression, const RowContext& context,
                        const ExprValue& value, const std::string& targetTypeName,
                        bool domainBaseArrayInput = false) const;
+    ExprValue evalResolvedCast(const Expr* inputExpression, const ExprValue& value,
+                               const std::string& spelling, std::string target,
+                               bool domainBaseArrayInput,
+                               const std::string* resolvedElementType = nullptr) const;
     std::optional<ExprValue> castToUserType(const Expr* inputExpression,
         const RowContext& context, const ExprValue& value,
         const std::string& qualifiedType) const;

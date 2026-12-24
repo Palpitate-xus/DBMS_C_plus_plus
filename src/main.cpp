@@ -21605,6 +21605,19 @@ static dbms::OpPtr primitiveValuesSource(const dbms::SelectStmt& select,
         }, dbms::PreparedSourceRowsOp::Rebinder{}, select.valuesRows.size());
 }
 
+static const dbms::ColumnRefExpr* arrayCastColumn(const dbms::Expr* expression) {
+    const dbms::Expr* operand = nullptr;
+    if (const auto* cast = dynamic_cast<const dbms::CastExpr*>(expression)) {
+        if (dbms::common_type_detail::array(cast->typeName)) operand = cast->operand.get();
+    } else if (const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(expression);
+               binary && binary->op == "::") {
+        const auto* type = dynamic_cast<const dbms::LiteralExpr*>(binary->right.get());
+        if (type && dbms::common_type_detail::array(type->value)) operand = binary->left.get();
+    }
+    const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(operand);
+    return column && !column->isWildcard ? column : nullptr;
+}
+
 static bool canReadWholeTable(const Session& session,const string& table) {
     return sessionIsAdmin(session) || g_engine.hasPermission(session.currentDB,table,
         effectiveSessionRole(session),dbms::StorageEngine::TablePrivilege::Select);
@@ -35168,6 +35181,21 @@ static bool executeInternal(const string& rawSql, Session& s,
             !isTempTable(s, tnameOrig) && !checkTablePermission(s, tname, dbms::StorageEngine::TablePrivilege::Select)) return true;
 
         TableSchema tbl = g_engine.getTableSchema(queryDb, tname);
+        // A qualified type name is not a column reference. For restricted
+        // readers, check bound input columns (including filters and ordering)
+        // instead of splitting a cast at the dot in its type name.
+        if (queryDb == s.currentDB && originalSelect && originalSelect->fromClause &&
+            originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
+            originalSelect->locking.empty() && originalSelect->ctes.empty() &&
+            originalSelect->setOp == dbms::SetOp::None &&
+            any_of(originalSelect->selectList.begin(), originalSelect->selectList.end(),
+                   [](const auto& item) { return arrayCastColumn(item.expr.get()) != nullptr; }) &&
+            !isTempTable(s, tnameOrig) && !canReadWholeTable(s, tname) &&
+            dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*originalSelect)) {
+            auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(queryDb, effectiveRawSql));
+            executePreparedReadReceiver(s, query);
+            return false;
+        }
         if (queryDb == s.currentDB && originalSelect && originalSelect->whereClause &&
             originalSelect->locking.empty() && originalSelect->ctes.empty() &&
             originalSelect->setOp == dbms::SetOp::None && originalSelect->fromClause &&
@@ -36357,6 +36385,27 @@ static bool executeInternal(const string& rawSql, Session& s,
                     dbms::StorageEngine::SelectExpr target;target.displayName=itemAlias.empty()?name:itemAlias;
                     target.isScalar=false;target.colName=name;selectExprs.push_back(std::move(target));
                     if(!selectAll)selectCols.insert(name);
+                    continue;
+                }
+                // A postfix array cast is an expression even when its type
+                // contains a schema or has no entry in the scalar alias list.
+                // Keep the original SQL and the actual source column for ACLs.
+                const auto* target = columnSelect && columnSelect->selectList.size() == 1
+                    ? columnSelect->selectList.front().expr.get() : nullptr;
+                if (const auto* castColumn = arrayCastColumn(target);
+                    castColumn && target->type == dbms::ExprType::BinaryOp) {
+                    string error, state;
+                    if (!validateFromlessColumnBindings(item, error, state, &sourceRange, &visibleColumns))
+                        throw dbms::DbError(state, error);
+                    dbms::StorageEngine::SelectExpr expression;
+                    expression.displayName = itemAlias.empty() ? castColumn->column : itemAlias;
+                    expression.isScalar = true;
+                    expression.funcName = "expreval";
+                    expression.funcArgs = {item};
+                    selectExprs.push_back(std::move(expression));
+                    selectCols.insert(castColumn->column);
+                    hasScalar = true;
+                    exprTypes.push_back(3);
                     continue;
                 }
                 bool quotedPlainColumn = false;
