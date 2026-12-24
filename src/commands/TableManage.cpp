@@ -36552,6 +36552,21 @@ DBStatus StorageEngine::insertInternal(
         return DBStatus::INVALID_VALUE;
     }
 
+    // COPY evaluates WHERE on the converted input, including defaults.
+    // An excluded row is neither a conversion reject nor an inserted row.
+    if (copyInput && copyInput->predicate) {
+        try {
+            if (!(*copyInput->predicate)(actualValues, actualNullColumns)) {
+                if (batchSchema) batchSchema->rowSuppressed_ = true;
+                unlockTable();
+                return DBStatus::OK;
+            }
+        } catch (...) {
+            unlockTable();
+            throw;
+        }
+    }
+
     // Fire BEFORE INSERT triggers (row-level)
     // BEFORE triggers execute before the actual write and can modify NEW column values
     // via "SET col = val" or "NEW.col = val" assignments in the trigger action.

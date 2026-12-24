@@ -6303,6 +6303,7 @@ bool validateCopyPlan(CopyPlan& plan, Session& session, TableSchema& table) {
                   "permission denied for table " + plan.relation);
         return false;
     }
+    if (plan.whereSql) bindCopyPredicate(plan, g_engine, session, table, temporary);
     if (plan.direction == CopyDirection::From &&
         g_engine.inTransaction() && g_engine.isReadOnly() && !temporary) {
         copyError(plan, "25006",

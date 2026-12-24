@@ -2,6 +2,9 @@
 #include "commands/CopyBinary.h"
 #include "commands/CopyNetwork.h"
 #include "commands/StoredRowNull.h"
+#include "commands/ViewWriteShape.h"
+#include "executor/IntegerPredicate.h"
+#include "utils/permissions.h"
 #include "catalog/systables.h"
 #include "common/BooleanCodec.h"
 #include "common/GeometryValue.h"
@@ -116,6 +119,30 @@ public:
         CopyToken token = next();
         held_ = token;
         return token;
+    }
+
+    // Leave literals and comments intact for the expression parser. The
+    // condition must not escape the surrounding WHERE or add a statement.
+    std::optional<std::string> readCondition() {
+        const auto start = skipLeadingSqlTrivia(sql_, offset_);
+        if (start >= sql_.size()) return std::nullopt;
+        const auto protectedBytes = sqlProtectedBytes(sql_);
+        size_t depth = 0;
+        for (size_t i = start; i < sql_.size(); ++i) {
+            if (protectedBytes[i]) continue;
+            if (sql_[i] == '(') ++depth;
+            if (sql_[i] == ')') {
+                if (!depth) return std::nullopt;
+                --depth;
+            }
+            if (sql_[i] == ';') {
+                if (depth || i == start || skipLeadingSqlTrivia(sql_, i + 1) != sql_.size())
+                    return std::nullopt;
+                return sql_.substr(start, i - start);
+            }
+        }
+        if (depth) return std::nullopt;
+        return sql_.substr(start);
     }
 
     // The opening parenthesis has already been consumed. Let the ordinary
@@ -368,14 +395,19 @@ CopyPlan parseCopyPlan(const std::string& sql) {
         }
         return plan;
     }
-    if (copyKeyword(token, "where")) {
-        copyUnsupported(plan, "WHERE");
-        return plan;
-    }
+    const auto readWhere = [&] {
+        if (!copyKeyword(token, "where")) return false;
+        if (to) copyError(plan, "42601", "WHERE clause not allowed with COPY TO");
+        else if (!(plan.whereSql = scanner.readCondition()))
+            copyError(plan, "42601", "invalid COPY FROM WHERE condition");
+        return true;
+    };
+    if (readWhere()) return plan;
     if (copyKeyword(token, "with")) token = scanner.next();
     if (copyKeyword(token, "binary")) {
         plan.binary = true;
         token = scanner.next();
+        if (readWhere()) return plan;
         if (token.kind == CopyToken::Kind::Semicolon) token = scanner.next();
         if (token.kind != CopyToken::Kind::End) copyUnsupported(plan, "legacy binary options");
         return plan;
@@ -393,6 +425,7 @@ CopyPlan parseCopyPlan(const std::string& sql) {
             plan.header = true;
             token = scanner.next();
         }
+        if (readWhere()) return plan;
         if (token.kind == CopyToken::Kind::Semicolon) token = scanner.next();
         if (token.kind != CopyToken::Kind::End) copyUnsupported(plan, "legacy option syntax");
         return plan;
@@ -597,11 +630,107 @@ CopyPlan parseCopyPlan(const std::string& sql) {
         return plan;
     }
     token = scanner.next();
+    if (readWhere()) return plan;
     if (token.kind == CopyToken::Kind::Semicolon) token = scanner.next();
     if (token.kind != CopyToken::Kind::End) {
         copyError(plan, "42601", "trailing input after COPY options");
     }
     return plan;
+}
+
+void bindCopyPredicate(CopyPlan& plan, StorageEngine& engine, const Session& session,
+                       const TableSchema& table, bool temporary) {
+    if (!plan.whereSql) return;
+    if (table.partitionType != TableSchema::PartitionType::None)
+        throw DbError("0A000", "COPY FROM WHERE on partitioned tables is not supported");
+
+    // Bind against the actual target, never a row read back from the table.
+    // A child query would need a separate execution source, which COPY forbids.
+    const auto query = std::make_shared<PreparedQuery>(engine.prepareBoundQuery(session.currentDB,
+        "SELECT 1 FROM " + plan.relation + " WHERE (" + *plan.whereSql + "\n)"));
+    auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
+    if (!select || !select->whereClause || !select->fromClause)
+        throw DbError("42601", "invalid COPY FROM WHERE condition");
+    if (query->statementOutputs.size() != 1 || query->sourceRanges.size() != 1)
+        throw DbError("0A000", "cannot use subquery in COPY FROM WHERE condition");
+    const auto& source = query->sourceRanges.front();
+    if (source.owner != select || source.source != select->fromClause.get() ||
+        source.viewQuery || source.cteStatement || source.columns.size() != table.len())
+        throw DbError("0A000", "COPY FROM WHERE requires a physical table");
+
+    auto* condition = select->whereClause.get();
+    std::set<size_t> used;
+    const QueryColumnBinding* key = nullptr;
+    view_write::visitExpression(condition, [&](const Expr& expr) {
+        if (const auto* column = dynamic_cast<const ColumnRefExpr*>(&expr)) {
+            if (!column->binding || column->binding->sourceOrdinal != source.ordinal ||
+                column->binding->columnOrdinal >= table.len())
+                throw DbError("0A000", "COPY FROM WHERE requires an input column");
+            const size_t index = column->binding->columnOrdinal;
+            if (source.columns[index].name != table.cols[index].dataName)
+                throw DbError("40001", "COPY target changed during WHERE analysis");
+            if (!table.cols[index].generatedExpr.empty())
+                throw DbError("42P10", "generated columns are not supported in COPY FROM WHERE conditions");
+            used.insert(index);
+            key = &*column->binding;
+        } else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(&expr)) {
+            if (call->hasOver)
+                throw DbError("42P20", "window functions are not allowed in COPY FROM WHERE conditions");
+            if (!aggregate_type_detail::builtinName(call).empty())
+                throw DbError("42803", "aggregate functions are not allowed in COPY FROM WHERE conditions");
+            if (call->setReturning)
+                throw DbError("0A000", "set-returning functions are not allowed in COPY FROM WHERE conditions");
+        }
+    });
+    std::vector<std::string> columns;
+    for (const auto index : used) columns.push_back(table.cols[index].dataName);
+    if (!columns.empty() && !temporary && !sessionIsAdmin(session) &&
+        !engine.hasColumnPermission(session.currentDB, plan.physicalTable, effectiveSessionRole(session),
+                                    StorageEngine::TablePrivilege::Select, columns))
+        throw DbError("42501", "permission denied for table " + plan.relation);
+
+    auto execution = std::make_shared<PreparedQueryExecution>(query, &engine, session.currentDB);
+    execution->planExpressionConstants(condition);
+    execution->prepareExpression(condition);
+    auto evaluate = [execution, condition, ordinal = source.ordinal, used]
+        (const auto& values, const auto& nulls) {
+        const auto& descriptor = execution->sourceRange(ordinal).columns;
+        auto row = execution->context();
+        std::vector<ExprValue> cells(descriptor.size());
+        for (auto& cell : cells) cell.isNull = true;
+        for (const size_t index : used) {
+            const auto& name = descriptor[index].name;
+            const auto value = values.find(name);
+            if (value != values.end() && !nulls.count(name)) {
+                cells[index].value = value->second;
+                cells[index].isNull = false;
+            }
+        }
+        execution->setSourceRow(row, ordinal, std::move(cells));
+        const auto result = execution->evaluate(condition, row);
+        return !result.isNull && result.asBool();
+    };
+
+    // Resolve a single integer filter once, avoiding a row context and a
+    // full-width vector of expression values for every input record.
+    if (used.size() == 1 && key) {
+        const auto& column = table.cols[key->columnOrdinal];
+        if (!column.isArray && !column.isUnsigned && column.domainName.empty() &&
+            column.enumValues.empty()) {
+            if (auto filter = boundIntegerPredicate(condition, *key, query.get())) {
+                plan.predicate = [name = column.dataName, ranges = std::move(*filter),
+                                  fallback = std::move(evaluate)](const auto& values, const auto& nulls) {
+                    const auto value = values.find(name);
+                    if (value == values.end() || nulls.count(name)) return ranges.matchesNull;
+                    const auto parsed = parsePostgresIntegerText(value->second, 64);
+                    if (parsed.error != IntegerTextError::None) return fallback(values, nulls);
+                    return matchesIntegerIntervals(ranges, parsed.value);
+                };
+                return;
+            }
+        }
+    }
+    plan.predicate = std::move(evaluate);
 }
 
 bool selectCopyColumns(CopyPlan& plan, const TableSchema& table) {
@@ -1039,6 +1168,8 @@ std::string copyInputPreview(const std::string& value) {
 CopyRowWriter::CopyRowWriter(StorageEngine& storage, const std::string& db,
                              const CopyPlan& options, const TableSchema& schema)
     : engine(storage), database(db), plan(options), table(schema) {
+    if (plan.whereSql && !plan.predicate)
+        throw DbError("XX000", "COPY FROM WHERE condition was not bound");
     copyColumns.reserve(plan.columnIndexes.size());
     for (const size_t index : plan.columnIndexes) {
         const Column& column = table.cols[index];
@@ -1091,7 +1222,7 @@ void CopyRowWriter::insert(CopyFields& fields, uint64_t lineNumber, CopyRowCount
     if (fieldError && (!domainSyntax || fields.empty() || fields.size() >= copyColumns.size() ||
                        !plan.binary || plan.legacyFile))
         std::rethrow_exception(fieldError);
-    const bool orderedInput = !plan.legacyFile && (domainSyntax || hasNumericInput || plan.ignoreConversionErrors ||
+    const bool orderedInput = !plan.legacyFile && (plan.predicate || domainSyntax || hasNumericInput || plan.ignoreConversionErrors ||
         (plan.defaultMarker && hasCopyDefaultMarker(fields)));
     StorageEngine::SqlRow values;
     for (size_t field = 0; field < fields.size(); ++field) {
@@ -1125,7 +1256,8 @@ void CopyRowWriter::insert(CopyFields& fields, uint64_t lineNumber, CopyRowCount
     std::optional<size_t> rejectedField;
     const StorageEngine::CopyInputOrder order{copyColumns, fields.size(),
         plan.ignoreConversionErrors ? &rejectedField : nullptr,
-        domainSyntax ? &copyTableChecks : nullptr, fieldError, domainSyntax.get()};
+        domainSyntax ? &copyTableChecks : nullptr, fieldError, domainSyntax.get(),
+        plan.predicate ? &plan.predicate : nullptr};
     const auto sendRejectedNotice = [&] {
         if (!rejectedField || plan.verbosity != CopyVerbosity::Verbose) return;
         const auto& column = table.cols[copyColumns[*rejectedField].index].dataName;

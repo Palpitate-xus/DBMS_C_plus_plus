@@ -1,3 +1,4 @@
+#include "executor/IntegerPredicate.h"
 #include "common/OidInput.h"
 #include "commands/InheritanceAdjacency.h"
 #include "commands/InheritedRelationNames.h"
@@ -113,9 +114,6 @@ int QueryPlanner::parallelWorkers_ = 0;
 QueryPlanner::CostModel QueryPlanner::costModel_{};
 
 static size_t sortWorkMemBytes();
-static std::optional<StorageEngine::IntegerPartitionFilter> groupedIntegerPredicate(
-    const Expr*, const QueryColumnBinding&, const PreparedQuery*);
-static bool matchesIntegerIntervals(const StorageEngine::IntegerPartitionFilter&, int64_t);
 static std::optional<StoredIntegerField> storedIntegerField(const TableSchema&, size_t);
 
 static std::string trimExec(const std::string& value) {
@@ -1593,7 +1591,7 @@ class PreparedAggregateOp final : public Operator {
                         return std::binary_search(set.begin(), set.end(), i);
                     })) continue;
                 const auto& key = *state_->groupKeys[i].inputColumn;
-                if (auto filter = groupedIntegerPredicate(expression, key,
+                if (auto filter = boundIntegerPredicate(expression, key,
                         state_->executionProvider ? nullptr : state_->query.get())) {
                     inputIntegerHaving_.push_back({&key, std::move(*filter)});
                     break;
@@ -4398,7 +4396,7 @@ static bool matchesStoredComparison(StoredComparison comparison, int order) {
     return false;
 }
 
-static bool matchesIntegerIntervals(const StorageEngine::IntegerPartitionFilter& filter, int64_t value) {
+bool matchesIntegerIntervals(const StorageEngine::IntegerPartitionFilter& filter, int64_t value) {
     const auto found = std::lower_bound(filter.intervals.begin(), filter.intervals.end(), value,
         [](const IntegerInterval& interval, int64_t key) { return interval.second < key; });
     return found != filter.intervals.end() && value >= found->first;
@@ -6841,7 +6839,7 @@ static std::optional<StorageEngine::IntegerPartitionFilter> integerKeyPredicate(
     return Filter::comparison(op, endpoint->value);
 }
 
-static std::optional<StorageEngine::IntegerPartitionFilter> groupedIntegerPredicate(
+std::optional<StorageEngine::IntegerPartitionFilter> boundIntegerPredicate(
         const Expr* expression, const QueryColumnBinding& key, const PreparedQuery* query) {
     const auto type = ExprHelper::canonicalResultTypeName(key.declaredType);
     if (key.scopeDepth || key.mergedUsing || !isSignedIntegerOrderType(type)) return {};

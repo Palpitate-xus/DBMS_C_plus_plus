@@ -37,6 +37,8 @@ struct CopyPlan {
     bool legacyFile = false;
     CopyDirection direction = CopyDirection::None;
     std::optional<std::string> querySql;
+    std::optional<std::string> whereSql;
+    StorageEngine::CopyInputOrder::Predicate predicate;
     std::string relation;
     std::string physicalTable;
     bool systemPgType = false;
@@ -77,6 +79,7 @@ class PreparedQueryCursor;
 struct ExprValue;
 
 CopyPlan parseCopyPlan(const std::string& sql);
+void bindCopyPredicate(CopyPlan&, StorageEngine&, const Session&, const TableSchema&, bool temporary);
 bool bindCopyQueryColumns(CopyPlan&, const PreparedQueryCursor&);
 void formatCopyQueryRow(std::string&, const Session&, const CopyPlan&,
                         const std::vector<ExprValue>&);

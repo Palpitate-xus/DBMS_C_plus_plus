@@ -22,6 +22,10 @@ struct StorageEngine::CopyInputOrder {
     std::exception_ptr fieldError;
     // Borrowed only for this insert. Never retain evaluated CHECK values.
     LocalExpressionSyntax* domainSyntax = nullptr;
+    // Borrowed for one row after type input and defaults, before triggers.
+    using Predicate = std::function<bool(const std::map<std::string, std::string>&,
+                                         const std::set<std::string>&)>;
+    const Predicate* predicate = nullptr;
 };
 
 } // namespace dbms
