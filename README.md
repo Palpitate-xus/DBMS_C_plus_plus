@@ -7,11 +7,20 @@
 ## 最近更新
 
 <details>
+<summary>导入普通表时，多行可以一起写入 · 2026-12-24</summary>
+
+例如，向没有索引的商品表导入 512 行短文本时，日志从约 198 万字节减少到约 2.3 万字节。已有的 `COPY FROM` 命令可以直接使用这项改进。
+
+[适用范围](docs/MANUAL.md#copy-pages-20261224) · [回滚和恢复测试](docs/test-report.md#copy-pages-20261224) · [导入耗时](docs/performance-report-2026-10-30.md#copy-pages-20261224)
+
+</details>
+
+<details>
 <summary>批量写入重复内容时，可以减少日志占用的空间 · 2026-12-24</summary>
 
-管理员可以在导入前执行 `SET wal_compression = pglz`。在 512 行重复文本的测试中，日志减少约 92%。随机文本没有节省空间，导入还会变慢。这个选项默认关闭。
+管理员可以在导入前执行 `SET wal_compression = pglz`。在最新的 512 行重复文本测试中，开启压缩后日志又减少约 93%。随机文本没有节省空间，导入还可能变慢。这个选项默认关闭。
 
-[使用和回退说明](docs/MANUAL.md#wal-pglz-20261224) · [恢复测试](docs/test-report.md#wal-pglz-20261224) · [性能对照](docs/performance-report-2026-10-30.md#wal-pglz-20261224)
+[使用和回退说明](docs/MANUAL.md#wal-pglz-20261224) · [恢复测试](docs/test-report.md#wal-pglz-20261224) · [性能对照](docs/performance-report-2026-10-30.md#copy-pages-20261224)
 
 </details>
 
@@ -21,15 +30,6 @@
 例如，导入库存表时，在 `COPY FROM` 末尾加上 `WHERE units > 0`，就能跳过库存为零或数量为空的商品。
 
 [使用示例](docs/MANUAL.md#copy-where-20261224) · [测试结果](docs/test-report.md#copy-where-20261224) · [导入耗时](docs/performance-report-2026-10-30.md#copy-where-20261224)
-
-</details>
-
-<details>
-<summary>把一列文本转成数组的查询更快了 · 2026-12-24</summary>
-
-例如，表里有一列商品编号 `{101,102,103}`，现在可以直接写 `SELECT codes::integer[] FROM orders`。在每行包含 64 个位置的测试中，转成整数数组的查询用时减少了 66% 到 71%。
-
-[使用示例](docs/MANUAL.md#array-cast-20261224) · [测试结果](docs/test-report.md#array-cast-20261224) · [查询耗时](docs/performance-report-2026-10-30.md#array-cast-20261224)
 
 </details>
 

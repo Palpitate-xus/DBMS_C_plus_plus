@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · COPY 按页写入多行
+
+[PostgreSQL 18.6 的 COPY](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/copyfrom.c) 同时限制缓冲的行数和字节数，并在逐行触发器或易变表达式需要时逐行写入。[堆表写入代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/heapam.c) 为同一页上的多条记录生成多行插入日志。[SQLite 的回滚日志](https://www.sqlite.org/atomiccommit.html) 保存修改前的页面，先在内存中修改副本。[DuckDB 的 Appender](https://github.com/duckdb/duckdb/blob/main/src/main/appender.cpp) 将输入积累到一定数量再写出。
+
+本库在一份私有页副本中放入连续多行，先记录日志再发布修改。行位置、校验和、回滚和事务统计沿用既有规则。[测试](test-report.md#copy-pages-20261224)包括碎片页、写入中断和恢复。本库仍使用整页镜像，部分表和筛选条件需要逐行处理，不支持 PostgreSQL 的多行插入日志格式。`DML-06` 与 `WAL-02` 保持部分实现。
+
 ## 2026-12-24 · 减少数据页写入日志的字节数
 
 [PostgreSQL 18](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-WAL-COMPRESSION) 默认关闭压缩。[18.6 的写入代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xloginsert.c)在尝试压缩前可去掉页内空闲区，并比较额外记录头的开销。[SQLite](https://www.sqlite.org/fileformat2.html#walformat) 的每个 WAL 帧包含 24 字节头和一整页数据。[DuckDB](https://duckdb.org/docs/current/sql/statements/checkpoint) 可以根据日志大小自动执行检查点。后两种做法都没有直接解决本库同一数据页反复写入日志的问题。
@@ -4021,7 +4027,7 @@ revalidation、其它sets、WALrewrite/PITR及所有剩余273内容继续。总�
 - [ ] **STO-05** FSM/VM 持久化、crash rebuild、all-visible/all-frozen 和 index-only/VACUUM 交互。（已修复简化 VACUUM 不检查 visibility horizon 却误设 all-visible 的问题；现在保守清除此位，见 `docs/issue-sto-05-vacuum-visibility-horizon.md`。完整 horizon、all-frozen、FSM/VM crash rebuild 与 index-only 集成仍未完成。）
 - [ ] **STO-06** TOAST 补 varlena short/compressed/external datum、storage strategy、toast_tuple_target、pglz/lz4、dedup/delete/vacuum 和索引一致性。（当前有自定义压缩分块、索引一致性检查及快照安全的 orphan vacuum；PG varlena/external pointer、列级存储策略、可配 target、PGLZ/LZ4 与 dedup 仍缺，详见 `docs/issue-sto-06-toast-format-audit.md`。）
 - [ ] **WAL-01** WAL resource manager 记录 heap/index/catalog/fsm/vm/toast/multixact/sequence/standby 等所有资源变化。（目前有 heap/index/XACT/checkpoint/SMGR 的子集；TOAST 部分依提交前落盘、特殊索引部分依事务边界重建，catalog 记录不含可重放行状态；FSM/VM、sequence、multixact、standby 等完整 WAL/replay 仍缺，详见 `docs/issue-wal-01-resource-manager-coverage-audit.md`。）
-- [ ] **WAL-02** WAL insertion、page LSN、full-page image、compression、continuation、segment switch、recycling 和 concurrent writer 规则。（本地已有 CRC32C、对齐、连续跨段 I/O、fsync/group commit、checkpoint 页镜像、全零空白省略、可选 PGLZ 压缩及部分归档和回收功能。仍缺 PostgreSQL WAL 页头、续接记录、LZ4 和 Zstandard和完整并发插入/FPI 协议。详见 `docs/issue-wal-02-insertion-segments-audit.md`。）
+- [ ] **WAL-02** WAL insertion、page LSN、full-page image、compression、continuation、segment switch、recycling 和 concurrent writer 规则。（本地已有 CRC32C、对齐、连续跨段 I/O、fsync/group commit、checkpoint 页镜像、全零空白省略、可选 PGLZ 压缩及部分归档和回收功能。仍缺 PostgreSQL WAL 页头、续接记录、LZ4、Zstandard 和完整的并发写入及整页镜像规则。详见 `docs/issue-wal-02-insertion-segments-audit.md`。）
 - [ ] **WAL-03** checkpoint 补 redo horizon、dirty buffer scheduling、checkpoint completion、control file、WAL retention 和节流。（本地 checkpoint 已实现 cache flush/WAL barrier、事务空闲门控、checkpoint WAL与sidecar LSN、archive-gated truncate；redo horizon、PG控制文件/completion协议、成熟的dirty-buffer调度和节流仍缺，详见 `docs/issue-wal-03-checkpoint-audit.md`。）
 - [ ] **WAL-04** restartpoint、recovery consistency、recovery conflict、hot standby snapshot、timeline history 和 promotion。（现有离线redo/undo及PITR timeline fork有专项覆盖；restartpoint、standby snapshot/conflict、timeline history chain与promotion仍缺，详见 `docs/issue-wal-04-standby-and-timeline-audit.md`。）
 - [ ] **WAL-05** recovery 必须是 redo-based 状态机；当前额外 before-image undo 模型需证明与 steal/no-force、并发 checkpoint 的所有 crash window 一致。（修复启动恢复遍历未初始化活动事务集合导致的 SIGSEGV；真实 `SIGKILL` 矩阵12/12通过。undo/replay与redo状态机、并发checkpoint及所有崩溃窗口仍未证明，见 `docs/issue-wal-05-startup-recovery-crash-matrix.md`。）

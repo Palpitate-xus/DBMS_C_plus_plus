@@ -1,5 +1,14 @@
 # WAL-02: insertion and segment handling remain partial
 
+## 2026-12-24 · COPY batches
+
+Eligible `COPY FROM` commands can now place consecutive tuples in a private
+page and log its final state in one existing heap image. The same page may
+be used again by a shorter row or a later batch. The transaction retains
+per-row undo entries. [Recovery and failure tests](test-report.md#copy-pages-20261224)
+cover mixed short and long rows, savepoints and a second writer.
+PostgreSQL multi-insert WAL records remain outside the local format.
+
 ## 2026-12-24 · Optional PGLZ compression
 
 `wal_compression` defaults to `off`. With `pglz` the writer can compress

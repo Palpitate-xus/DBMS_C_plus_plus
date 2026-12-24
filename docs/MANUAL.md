@@ -5987,6 +5987,28 @@ COPY items TO '/tmp/items-utf8.csv'
 
 `Shift_JIS_2004` 是另一种编码，目前尚未支持。`WIN950` 使用 PostgreSQL 的 Big5 映射，部分 Windows 扩展字符无法直接使用。[测试结果](test-report.md#copy-east-asia-20261224) · [转换耗时](performance-report-2026-10-30.md#copy-east-asia-20261224)
 
+<a id="copy-pages-20261224"></a>
+
+### 批量导入时减少日志写入
+
+在 `psql` 里可以直接执行下面的例子。服务器返回 `COPY 3`，第三行的商品代码为空值。
+
+```sql
+CREATE TABLE stock_load(id integer NOT NULL, sku text);
+COPY stock_load FROM STDIN WITH (FORMAT csv);
+1,A-17
+2,B-35
+3,
+\.
+SELECT * FROM stock_load ORDER BY id;
+```
+
+普通表可以把同一批中能放进一个数据页的多行一起写入，不需要新开关。程序逐行转换和检查输入，累计到 1,000 行或 65,535 字节时写一批，结束时写完剩余的行。这里的字节数按转换后的行计算。客户端分几次发送数据不影响分批。整条命令仍在同一个事务里，后续出错可以撤销已经写入的批次。
+
+适用于常规文本、CSV 和二进制导入，也适用于可以直接比较整数范围的 `WHERE` 条件。带主键、普通索引、行触发器、转换表、默认值、生成列、外键或自定义检查的目标表等仍会逐行写入。需要单独存储的大字段会先让前面的行写完，再单独写这一行。旧式不带选项的文件导入仍用原来的处理方式。
+
+这项改进与 [`wal_compression`](#wal-pglz-20261224) 可以一起使用。即使关闭压缩，减少同一页反复写入日志的次数也能节省空间。[测试和限制](test-report.md#copy-pages-20261224) · [用时和日志大小](performance-report-2026-10-30.md#copy-pages-20261224)
+
 <a id="copy-where-20261224"></a>
 
 ### 导入时筛选行
