@@ -5857,7 +5857,7 @@ COPY price_tags TO '/tmp/prices-out.csv'
 
 数据库内部仍用 UTF-8。`ENCODING` 只影响这条 `COPY` 的数据，适用于服务器文件、`FROM STDIN`、`TO STDOUT` 以及查询结果导出。省略时使用 UTF-8。客户端发送 SQL 时仍要用 UTF-8。二进制复制保留原格式。
 
-支持的单字节编码有 `LATIN1` 至 `LATIN10`、`ISO_8859_5` 至 `ISO_8859_8`、`WIN1250` 至 `WIN1258`、`WIN866`、`WIN874`、`KOI8R` 和 `KOI8U`。系统需要提供对应的 iconv 转换。中文文件还可用下方列出的三种编码。Shift JIS 暂未支持。指定 `SQL_ASCII` 仍会检查输入是否为合法的 UTF-8。
+支持的单字节编码有 `LATIN1` 至 `LATIN10`、`ISO_8859_5` 至 `ISO_8859_8`、`WIN1250` 至 `WIN1258`、`WIN866`、`WIN874`、`KOI8R` 和 `KOI8U`。系统需要提供对应的 iconv 转换。中文、日文和韩文文件可参考下方的编码表。指定 `SQL_ASCII` 仍会检查输入是否为合法的 UTF-8。
 
 请根据数据来源指定编码。比如 `LATIN1` 无法表示欧元符号，导出上例会返回 `22P05`。遇到没有对应字符的输入字节时，`ON_ERROR ignore` 也不会跳过该行，整批导入会失败。CSV 每条记录转成 UTF-8 后仍受 16 MiB 上限约束。
 
@@ -5887,6 +5887,34 @@ COPY stock_labels TO '/tmp/stock-out.csv'
 文本格式和客户端传输也可使用这些名称。如果文件的最后一个字符只写了一半，导入会报 `22021`。字节完整但没有对应字符时会报 `22P05`。导入失败会撤销本条语句已写入的行。连接和 SQL 语句仍使用 UTF-8。
 
 [中文文件测试](test-report.md#copy-gb-20261224) · [导入导出耗时](performance-report-2026-10-30.md#copy-gb-20261224)
+
+<a id="copy-east-asia-20261224"></a>
+
+### 把 Shift JIS、Big5 或韩文 CSV 文件转成 UTF-8
+
+假设服务器上的 `/tmp/items.csv` 是 Shift JIS 文件，第一行为 `id,label`，第二行为 `1,商品表ｱ`。先按原编码读入，再导出为 UTF-8，便于在其他系统中打开。
+
+```sql
+CREATE TABLE items (id int, label text);
+COPY items FROM '/tmp/items.csv'
+    WITH (FORMAT csv, HEADER MATCH, ENCODING 'SJIS');
+SELECT label FROM items WHERE id = 1;
+COPY items TO '/tmp/items-utf8.csv'
+    WITH (FORMAT csv, HEADER, ENCODING 'UTF8');
+```
+
+其他文件可替换第一条 `COPY` 里的编码名。文本文件、客户端导入和导出也支持这些名称。
+
+| 文件编码 | `ENCODING` 可用名称 |
+| --- | --- |
+| 日文 Shift JIS | `SJIS`、`Shift_JIS`、`MS_Kanji`、`WIN932`、`Windows932` |
+| 繁体中文 Big5 | `BIG5`、`WIN950`、`Windows950` |
+| 韩文 EUC-KR | `EUC_KR`、`EUC-KR` |
+| 韩文 Windows-949 | `UHC`、`WIN949`、`Windows949` |
+
+**如需保留原始字节，请保留源文件。** 同一个字符可能有多种写法，导出时数据库会按 PostgreSQL 18.6 的规则选择其中一种。比如 Shift JIS 中 `87 54` 和 `FA 4A` 都能读成 `Ⅰ`，导出时使用 `FA 4A`。日元符号 `¥` 和上划线 `‾` 导出为 Shift JIS 后，再读入会分别得到反斜杠和 `~`。需要保留这两个符号时请导出为 UTF-8。
+
+`Shift_JIS_2004` 是另一种编码，目前尚未支持。`WIN950` 使用 PostgreSQL 的 Big5 映射，部分 Windows 扩展字符无法直接使用。[测试结果](test-report.md#copy-east-asia-20261224) · [转换耗时](performance-report-2026-10-30.md#copy-east-asia-20261224)
 
 <a id="copy-batch"></a>
 

@@ -2,6 +2,39 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="copy-east-asia-20261224"></a>
+
+## 2026-12-24 · 日文、繁体中文和韩文文件
+
+`a4817be3` 指定 SJIS、BIG5、EUC_KR、UHC 导出时均返回 `0A000`。`510bfc7b` 已能读取和输出这四种编码。通过了 33 个相关 C++ 程序、31 个相关 Python 程序和 512 组 PostgreSQL 18.6 SQL 对照。下面两个测试已计入程序总数。这次没有重跑全部程序，[此前的 30 个失败程序](#copy-send-20261224)仍保留。
+
+| 检查 | 本库 | PostgreSQL 18.6 |
+| --- | --- | --- |
+| [字符和边界检查](../tests/copy_encoding_test.cpp) | 228,149 项通过 | 不适用 |
+| [客户端、文件、错误和回滚](../tests/copy_encoding_protocol_e2e_test.py) | 530 项通过 | 524 项通过 |
+| [手册中的商品表示例](MANUAL.md#copy-east-asia-20261224) | 读入 19 字节，输出 24 字节 UTF-8 | 相同 |
+
+### 两个方向分别核对
+
+另用 PostgreSQL 18.6 的 `convert_from` 和 `convert_to` 逐项比对本库转换函数。**368,896 项的字符、输出字节或错误码全部一致。** 从 `80` 至 `FF` 的每个单字节开始，再检查首字节在此范围内的所有双字节组合。SJIS 的 `A1` 至 `DF` 是独立的半角字符，已按单字节检查。反向检查 U+0080 至 U+FFFF，排除代理码点，每种编码 63,360 项。完整映射还通过真实 CSV 导入和导出，与 Python 标准库加上述编码的例外规则对照。
+
+| 编码 | 输入检查数 | 可解码的非 ASCII 写法 | 不同字符数 |
+| --- | ---: | ---: | ---: |
+| SJIS | 16,768 | 7,787 | 7,389 |
+| BIG5 | 32,896 | 13,717 | 13,711 |
+| EUC_KR | 32,896 | 8,227 | 8,227 |
+| UHC | 32,896 | 17,237 | 17,237 |
+
+SJIS 导出另接受 8 个字符，其中日元符号和上划线会变成 ASCII 字节。核对了转换后出现的分隔符、反斜杠、单列结束标记和空值标记，也检查了位于双字节字符内部的相同字节。BIG5 有 7 种写法都读成 U+FFFD，重写时统一选 `A1 5A`。UHC 支持两段私用字符，EUC_KR 对相同输入返回 `22P05`。规则参考 PostgreSQL 的 [SJIS](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/mb/Unicode/UCS_to_SJIS.pl)、[BIG5](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/mb/Unicode/UCS_to_BIG5.pl)、[UHC](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/mb/Unicode/UCS_to_UHC.pl) 和[字节检查](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/common/wchar.c)。
+
+### 文件和恢复
+
+把单个字符分成多条客户端消息，另在文件的第 65,536 字节放入“表”的首字节，核对下一块数据能补齐该字。检查错误字节即使在 `ON_ERROR ignore` 下也会中止导入，回滚到保存点后可继续操作。本库另外三次在未提交的事务内导入并强制停止数据库，重启后逐字节核对已提交的内容。每次多两条事务和导入检查。
+
+CMake 调试构建和仅将 `CopyEncoding.cpp`、`CopyFormat.cpp` 用 GCC 13.3、C++17、`-O2` 编译的构建都通过了该协议测试。另用 `-O1`、AddressSanitizer 和 UndefinedBehaviorSanitizer 检查这两个模块及 C++ 测试，其余对象沿用调试构建，228,149 项全部通过。
+
+运行 `python3 tests/copy_encoding_protocol_e2e_test.py` 测本库。配置同机 PostgreSQL 18.6 后加 `--reference18` 测参考端，两个服务都需要能访问各自测试的临时目录。[用法](MANUAL.md#copy-east-asia-20261224) · [性能](performance-report-2026-10-30.md#copy-east-asia-20261224)
+
 <a id="copy-send-20261224"></a>
 
 ## 2026-12-24 · 向客户端连续导出多行
