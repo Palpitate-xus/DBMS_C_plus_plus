@@ -3,11 +3,13 @@
 #include "TLSWrapper.h"
 #include "common/DatumType.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dbms {
@@ -98,8 +100,8 @@ public:
     bool sendPortalSuspended();
     bool sendCommandComplete(const std::string& tag);
     // COPY sub-protocol messages.  The overall and per-column format codes
-    // are PostgreSQL's 0=text / 1=binary values.  Callers deliberately send
-    // one CopyData message at a time so socket backpressure bounds memory.
+    // are PostgreSQL's 0=text / 1=binary values. Each COPY OUT record
+    // remains a separate message even when sharing a socket write.
     bool sendCopyInResponse(uint8_t overallFormat,
                             const std::vector<uint16_t>& columnFormats);
     bool sendCopyOutResponse(uint8_t overallFormat,
@@ -109,6 +111,27 @@ public:
         const std::string& data,
         std::chrono::steady_clock::time_point deadline,
         const std::function<bool()>& interrupted);
+    // One COPY statement. Flush completed frames before CopyDone or a
+    // producer error. A failed write may have sent a prefix, so never retry it.
+    class CopyDataBatch {
+    public:
+        CopyDataBatch(PostgresProtocol& protocol, std::chrono::steady_clock::time_point deadline,
+                      std::function<bool()> interrupted)
+            : protocol_(protocol), deadline_(deadline), interrupted_(std::move(interrupted)) {}
+        CopyDataBatch(const CopyDataBatch&) = delete;
+        CopyDataBatch& operator=(const CopyDataBatch&) = delete;
+        ProtocolMessageWriteResult append(const std::string& data);
+        ProtocolMessageWriteResult flush(std::chrono::steady_clock::time_point limit =
+            std::chrono::steady_clock::time_point::max());
+    private:
+        PostgresProtocol& protocol_;
+        const std::chrono::steady_clock::time_point deadline_;
+        const std::function<bool()> interrupted_;
+        std::array<char, 8192> buffer_;
+        size_t used_ = 0;
+        ProtocolMessageWriteResult status_ = ProtocolMessageWriteResult::Complete;
+    };
+
     bool sendCopyDone();
     ProtocolMessageWriteResult sendCopyDoneUntil(
         std::chrono::steady_clock::time_point deadline,

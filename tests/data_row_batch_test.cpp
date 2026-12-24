@@ -105,4 +105,71 @@ int main() {
     check(!batch.flush() && !batch.append({"again","7"}, {}, nullptr) && writes == failedWrites,
           "never replay a partially written frame");
     std::cout << "DataRow batch checks passed\n";
+
+    // Check individual PostgreSQL frame boundaries independently of the
+    // number of calls to send(). The binary sample contains embedded NULs.
+    using Batch = dbms::PostgresProtocol::CopyDataBatch;
+    using Status = dbms::ProtocolMessageWriteResult;
+    const auto unlimited = std::chrono::steady_clock::time_point::max();
+    tracked = sender.fd;
+    sent.clear();
+    expected.clear();
+    writes = 0;
+    failAt = sendLimit = std::numeric_limits<size_t>::max();
+    Batch copy(protocol, unlimited, {});
+    const auto appendCopy = [&](const std::string& value) {
+        check(copy.append(value) == Status::Complete, "queue COPY record");
+        expected.push_back('d');
+        append32(expected, static_cast<uint32_t>(value.size() + 4));
+        expected.insert(expected.end(), value.begin(), value.end());
+    };
+    check(copy.flush() == Status::Complete && writes == 0, "empty COPY flush");
+    appendCopy("");
+    appendCopy(seven);
+    appendCopy(std::string(8192 - 5 - 9 - 5, 'x'));
+    check(writes == 1 && sent == expected, "COPY exact 8 KiB");
+    appendCopy(std::string(8186, 'y'));
+    check(writes == 1, "one byte remains in buffer");
+    appendCopy("tail");
+    check(writes == 2 && sent.size() == 8192 + 8191, "flush before next header");
+    appendCopy(std::string(8188, 'z'));
+    check(writes == 4 && sent == expected, "oversized COPY bypass follows buffered tail");
+    const size_t initial = writes;
+    for (int i = 0; i < 4096; ++i) appendCopy("123");
+    check(writes == initial + 4 && sent == expected, "4096 complete frames use four writes");
+    appendCopy("before large record");
+    sendLimit = 37;
+    interruptNext = true;
+    appendCopy(large);
+    appendCopy("after large record");
+    check(copy.flush() == Status::Complete && sent == expected, "short writes retain frame order");
+    const auto flushed = writes;
+    check(copy.flush() == Status::Complete && writes == flushed, "no duplicate COPY tail");
+    failAt = sent.size() + 11;
+    appendCopy("one");
+    appendCopy("second");
+    check(copy.flush() == Status::Error && sent.size() == failAt &&
+          std::equal(sent.begin(), sent.end(), expected.begin()), "failure during second frame");
+    const auto disconnected = writes;
+    check(copy.append("more") == Status::Error && copy.flush() == Status::Error &&
+          writes == disconnected, "failed COPY buffer cannot be replayed");
+
+    failAt = sent.size() + 17;
+    Batch failedLarge(protocol, unlimited, {});
+    check(failedLarge.append(large) == Status::Error && sent.size() == failAt, "large record disconnect");
+    const auto afterLarge = writes;
+    check(failedLarge.flush() == Status::Error && failedLarge.append("x") == Status::Error &&
+          writes == afterLarge, "failed large COPY is terminal");
+    failAt = std::numeric_limits<size_t>::max();
+    const auto expired = std::chrono::steady_clock::now();
+    Batch shortLimit(protocol, unlimited, {});
+    check(shortLimit.append("tail") == Status::Complete &&
+          shortLimit.flush(expired) == Status::TimedOut &&
+          shortLimit.flush() == Status::TimedOut && writes == afterLarge,
+          "expired flush limit cannot be retried");
+    Batch shortDeadline(protocol, expired, {});
+    check(shortDeadline.append("tail") == Status::Complete &&
+          shortDeadline.flush(unlimited) == Status::TimedOut && writes == afterLarge,
+          "flush limit cannot extend statement deadline");
+    std::cout << "CopyData batch: 4096 frames in 4 writes, all framing checks passed\n";
 }

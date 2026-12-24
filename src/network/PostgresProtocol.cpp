@@ -661,6 +661,36 @@ bool PostgresProtocol::sendMessage(char type, const std::vector<uint8_t>& body) 
     return writeAll(packet.data(), packet.size());
 }
 
+ProtocolMessageWriteResult PostgresProtocol::CopyDataBatch::flush(
+        std::chrono::steady_clock::time_point limit) {
+    if (status_ != ProtocolMessageWriteResult::Complete || !used_) return status_;
+    status_ = protocol_.socket_.sendAllUntil(
+        buffer_.data(), used_, std::min(deadline_, limit), interrupted_);
+    used_ = 0;
+    return status_;
+}
+
+ProtocolMessageWriteResult PostgresProtocol::CopyDataBatch::append(const std::string& data) {
+    if (status_ != ProtocolMessageWriteResult::Complete) return status_;
+    constexpr size_t header = 1 + sizeof(uint32_t);
+    if (buffer_.size() - used_ < header || data.size() > buffer_.size() - used_ - header) {
+        if (flush() != ProtocolMessageWriteResult::Complete) return status_;
+        if (data.size() > buffer_.size() - header) {
+            // Large records go directly to the normal single-message writer.
+            // No oversized allocation survives for later short records.
+            status_ = protocol_.sendCopyDataUntil(data, deadline_, interrupted_);
+            return status_;
+        }
+    }
+    char* frame = buffer_.data() + used_;
+    const uint32_t length = htonl(static_cast<uint32_t>(data.size() + 4));
+    frame[0] = 'd';
+    std::memcpy(frame + 1, &length, sizeof(length));
+    std::memcpy(frame + header, data.data(), data.size());
+    used_ += header + data.size();
+    return used_ == buffer_.size() ? flush() : status_;
+}
+
 ProtocolMessageWriteResult PostgresProtocol::sendCopyDataUntil(
     const std::string& data,
     std::chrono::steady_clock::time_point deadline,

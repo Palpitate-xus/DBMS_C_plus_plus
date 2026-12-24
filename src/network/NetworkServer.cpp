@@ -6703,6 +6703,27 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
         }
         dbms::checkForQueryInterrupt();
     };
+    const auto interrupt = session.interruptState;
+    const auto interrupted = [interrupt]() {
+        return interrupt->terminateRequested.load(std::memory_order_acquire) ||
+               interrupt->cancelRequested.load(std::memory_order_acquire);
+    };
+    PostgresProtocol::CopyDataBatch batch(protocol, deadline, interrupted);
+    const auto checkWrite = [&](ProtocolMessageWriteResult writeResult) {
+        if (writeResult != ProtocolMessageWriteResult::Complete) {
+            if (writeResult == ProtocolMessageWriteResult::TimedOut ||
+                interrupt->timeoutRequested.load(std::memory_order_acquire)) {
+                result.sqlState = "57014";
+                result.error = "canceling statement due to statement timeout";
+            } else if (writeResult == ProtocolMessageWriteResult::Interrupted) {
+                const bool terminated = interrupt->terminateRequested.load(std::memory_order_acquire);
+                result.sqlState = terminated ? "57P01" : "57014";
+                result.error = terminated ? "terminating connection due to administrator command"
+                                          : "canceling COPY due to user request";
+            }
+            result.transportOk = false;
+        }
+    };
     const auto sendRecord = [&](std::string& output, bool metadata = false) {
         if (plan.binary) {
             // PostgreSQL puts the signature in the first data message,
@@ -6716,26 +6737,8 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
             result.error = "COPY output row exceeds 16 MiB limit";
             return;
         }
-        const auto interrupt = session.interruptState;
-        const ProtocolMessageWriteResult writeResult = protocol.sendCopyDataUntil(
-            output, deadline, [interrupt]() {
-                return interrupt->terminateRequested.load(std::memory_order_acquire) ||
-                       interrupt->cancelRequested.load(std::memory_order_acquire);
-            });
-        if (writeResult != ProtocolMessageWriteResult::Complete) {
-            if (writeResult == ProtocolMessageWriteResult::TimedOut ||
-                interrupt->timeoutRequested.load(std::memory_order_acquire)) {
-                result.sqlState = "57014";
-                result.error = "canceling statement due to statement timeout";
-            } else if (writeResult == ProtocolMessageWriteResult::Interrupted) {
-                const bool terminated = interrupt->terminateRequested.load(std::memory_order_acquire);
-                result.sqlState = terminated ? "57P01" : "57014";
-                result.error = terminated ? "terminating connection due to administrator command"
-                                          : "canceling COPY due to user request";
-            }
-            result.transportOk = false;
-            return;
-        }
+        checkWrite(batch.append(output));
+        if (!result.transportOk) return;
         if (!metadata) ++result.rows;
     };
     const size_t width = queryCursor ? queryCursor->descriptor().size() : plan.columnIndexes.size();
@@ -6808,15 +6811,20 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
         result.sqlState = "XX000";
         result.error = error.what();
     }
+    // A later row can fail after earlier rows have been formatted. Preserve
+    // their order before the ErrorResponse. Do not start another data write
+    // once the statement has already been interrupted.
     if (result.transportOk && result.error.empty()) {
-        const auto interrupt = session.interruptState;
+        checkWrite(batch.flush());
+    } else if (result.transportOk && !interrupted()) {
+        // Match the bounded error write even with no statement timeout.
+        const auto now = std::chrono::steady_clock::now();
+        if (now < deadline)
+            checkWrite(batch.flush(now + std::chrono::milliseconds(100)));
+    }
+    if (result.transportOk && result.error.empty()) {
         const ProtocolMessageWriteResult writeResult =
-            protocol.sendCopyDoneUntil(deadline, [interrupt]() {
-                return interrupt->terminateRequested.load(
-                           std::memory_order_acquire) ||
-                       interrupt->cancelRequested.load(
-                           std::memory_order_acquire);
-            });
+            protocol.sendCopyDoneUntil(deadline, interrupted);
         result.transportOk =
             writeResult == ProtocolMessageWriteResult::Complete;
         result.success = result.transportOk;
