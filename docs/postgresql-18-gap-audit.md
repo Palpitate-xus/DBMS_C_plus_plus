@@ -1,5 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 连接断开时清理临时表
+
+[PostgreSQL 的临时表](https://www.postgresql.org/docs/18/sql-createtable.html)默认在会话结束时删除。[退出处理代码](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/catalog/namespace.c)先终止未完成事务，再启动清理事务。[SQLite](https://www.sqlite.org/tempfiles.html) 在关闭连接时删除临时数据库，[DuckDB](https://duckdb.org/docs/sql/statements/create_table) 在连接结束时删除该连接的临时表。
+
+本库在回滚后释放[会话持有的应用锁](https://www.postgresql.org/docs/18/explicit-locking.html)，再取得数据库共享锁和目录写入权，避免清理临时表与创建普通表互相覆盖。同一个数据库的连接同时断开时，依次更新目录。[回归](../tests/disconnect_temp_ddl_protocol_e2e_test.py)检查临时表记录、普通表、未提交的插入和重启结果。`CAT-13` 保持部分支持。未恢复临时视图模块。[验证范围](test-report.md#disconnect-temp-20261224)
+
+## 2026-12-24 · 批量导入时筛选行
+
+[PostgreSQL 18 的 COPY](https://www.postgresql.org/docs/18/sql-copy.html) 允许用目标列筛选输入。[导入代码](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/commands/copyfrom.c)先转换字段并计算默认值，再检查条件，最后执行行级触发器。[SQLite 的 CSV 虚拟表](https://www.sqlite.org/csv.html)可以作为查询来源。[DuckDB](https://duckdb.org/docs/current/guides/file_formats/csv_import) 支持用 `INSERT ... SELECT` 读取 CSV。本库沿用 PostgreSQL 的执行顺序，直接在写入前筛选，不需要建立中间表。
+
+`08db3ffd` 为普通表的客户端和文件导入增加 `WHERE`，并复用查询执行器对单个整数列的范围判断。`DML-06` 仍为部分支持，`PROGRAM`、`FREEZE` 和分区表导入仍有缺口。未改动[用户暂缓的响应与中断处理](deferred-scope.md)。[测试](test-report.md#copy-where-20261224) · [耗时](performance-report-2026-10-30.md#copy-where-20261224)
+
 ## 2026-12-24 · 内置数组转换与表权限回归
 
 [PostgreSQL 的数组输入函数](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/arrayfuncs.c)按元素类型编号选择输入函数。[SQLite](https://www.sqlite.org/c3ref/get_auxdata.html)允许标量函数复用与参数相关的计算结果。[DuckDB](https://duckdb.org/docs/stable/internals/vector)把列表元素放在子向量里。本库现在只在一次数组转换中复用已确定的内置类型，避免把别的会话或后续查询的类型选择带进来。`PROTO-05` 保持部分支持。[测量结果](performance-report-2026-10-30.md#array-cast-20261224)

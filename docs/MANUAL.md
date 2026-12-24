@@ -5987,6 +5987,29 @@ COPY items TO '/tmp/items-utf8.csv'
 
 `Shift_JIS_2004` 是另一种编码，目前尚未支持。`WIN950` 使用 PostgreSQL 的 Big5 映射，部分 Windows 扩展字符无法直接使用。[测试结果](test-report.md#copy-east-asia-20261224) · [转换耗时](performance-report-2026-10-30.md#copy-east-asia-20261224)
 
+<a id="copy-where-20261224"></a>
+
+### 导入时筛选行
+
+在 `psql` 中运行下面的示例。导入三行商品，只有编号 2 的库存大于零。服务器返回 `COPY 1`。
+
+```sql
+CREATE TABLE stock(id integer, units integer);
+COPY stock FROM STDIN WITH (FORMAT csv, HEADER) WHERE units > 0;
+id,units
+1,0
+2,5
+3,
+\.
+SELECT id, units FROM stock;
+```
+
+服务器上的文件也可以用同样的条件。例如 `COPY stock FROM '/data/stock.csv' (FORMAT csv, HEADER) WHERE units > 0;`。执行者还需要相应的服务器文件权限。
+
+数据库先转换每个字段并填入默认值，再计算条件。结果为假或空值的行不会触发行级触发器，也不计入导入行数。`WHERE` 无法挡住格式错误。例如数量为 `abc` 时，即使写了 `WHERE false`，默认也会报错。要跳过可忽略的字段转换错误，可以在选项中加 `ON_ERROR ignore`。
+
+需要对写入列有 `INSERT` 权限，对筛选时读取的列有 `SELECT` 权限。条件中不能引用生成列、子查询、聚合函数或窗口函数。当前支持普通表。导出时要筛选，请用 `COPY (SELECT ... WHERE ...) TO STDOUT`。[测试结果](test-report.md#copy-where-20261224) · [导入耗时](performance-report-2026-10-30.md#copy-where-20261224)
+
 <a id="copy-triggers-20261224"></a>
 
 ### 每次导入后自动记录行数
@@ -6038,7 +6061,7 @@ COPY pg_catalog.pg_type (oid, typname) TO STDOUT;
 
 一次导入可以分多条网络消息发送。即使最后一行主键重复，也会撤销这次导入的全部记录。在显式事务中，可以先执行 `SAVEPOINT before_load`，导入出错后执行 `ROLLBACK TO SAVEPOINT before_load`，保留保存点之前的修改。
 
-客户端和服务器文件复制成功后，客户端会收到实际行数，例如 `COPY 320`。导入时，触发器跳过的行不计入这个数字。导出时，列名行不计入结果。[回滚与重启测试](test-report.md#copy-batch-20261212) · [导入耗时](performance-report-2026-10-30.md#copy-batch-cost-20261212)
+客户端和服务器文件复制成功后，客户端会收到实际行数，例如 `COPY 320`。导入时，筛选条件或触发器跳过的行不计入这个数字。导出时，列名行不计入结果。[回滚与重启测试](test-report.md#copy-batch-20261212) · [导入耗时](performance-report-2026-10-30.md#copy-batch-cost-20261212)
 
 导出系统 `pg_type` 时需要列出受支持的列。函数引用列、整张系统表导出以及系统表导入仍不支持。服务器文件复制遵循同一选表顺序，系统表文件复制会在打开文件前报错。[验证范围](test-report.md#copy-relation-selection-20261122)
 
