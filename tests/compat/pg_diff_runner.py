@@ -548,25 +548,35 @@ def start_ours(client):
             hba.write("host all alice 127.0.0.1/32 scram-sha-256\n")
         probe = socket.socket()
         try:
-            probe.bind(("127.0.0.1", 0))
+            probe.bind(("", 0))  # Match the server's INADDR_ANY bind.
             port = probe.getsockname()[1]
+            # On Linux the server can bind its SO_REUSEADDR listener while
+            # this non-listening reservation is still held. Set the option
+            # only after exclusive allocation, so simultaneous probes cannot
+            # take the same port between selection and server startup.
+            if sys.platform.startswith("linux"):
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            else:
+                probe.close()
+                probe = None
+            process = subprocess.Popen(
+                [DBMS_MAIN, "--data-dir", work_dir,
+                 "--server", str(port), "--insecure"],
+                cwd=work_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + max(20, wire_timeout())
+            while True:
+                try:
+                    sock = socket.create_connection(("127.0.0.1", port), timeout=wire_timeout())
+                    break
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
         finally:
-            probe.close()
-        process = subprocess.Popen(
-            [DBMS_MAIN, "--data-dir", work_dir,
-             "--server", str(port), "--insecure"],
-            cwd=work_dir,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL)
-        deadline = time.monotonic() + max(20, wire_timeout())
-        while True:
-            try:
-                sock = socket.create_connection(("127.0.0.1", port), timeout=wire_timeout())
-                break
-            except OSError:
-                if process.poll() is not None or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.05)
+            if probe is not None:
+                probe.close()
         client.startup(sock, "alice", "info")
         return {"process": process, "sock": sock, "dir": work_dir, "port": port}
     except BaseException:

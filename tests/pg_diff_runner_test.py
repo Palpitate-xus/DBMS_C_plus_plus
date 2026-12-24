@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """The differential oracle must preserve values instead of hiding mismatches."""
 
+import errno
 import importlib.util
+import socket
+import sys
 from pathlib import Path
 import shutil
 import tempfile
@@ -93,6 +96,28 @@ class DifferentialCleanupTest(unittest.TestCase):
         wire.close.assert_called_once()
         probe.close.assert_called_once()
         self.assertFalse(Path(created[0]).exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux socket reuse rules")
+    def test_server_port_stays_reserved_until_listener_starts(self):
+        process = mock.Mock()
+        with socket.socket() as listener:
+            def spawn(command, **kwargs):
+                port = int(command[command.index("--server") + 1])
+                with socket.socket() as competitor:
+                    with self.assertRaises(OSError) as error:
+                        competitor.bind(("127.0.0.2", port))
+                    self.assertEqual(error.exception.errno, errno.EADDRINUSE)
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(("", port))
+                listener.listen(1)
+                return process
+
+            with mock.patch.object(RUNNER.subprocess, "Popen", side_effect=spawn):
+                server = RUNNER.start_ours(mock.Mock())
+            try:
+                self.assertEqual(server["sock"].getpeername()[1], server["port"])
+            finally:
+                RUNNER.stop_ours(server)
 
     def test_connection_error_during_server_startup_uses_a_fresh_socket(self):
         probe = mock.Mock()
