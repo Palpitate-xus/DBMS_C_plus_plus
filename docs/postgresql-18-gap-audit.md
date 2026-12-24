@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 减少查询前的重复解析
+
+[PostgreSQL 18.6 的查询入口](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/postgres.c)先解析输入，再逐条分析和改写。[DuckDB](https://duckdb.org/docs/2.0/internals/overview.html)也将生成语法树和确定表名、列名及类型分开。[SQLite](https://www.sqlite.org/c3ref/prepare.html)把编译后的语句交给后续执行步骤。
+
+本库在一次执行中共用未绑定的语法树，供系统表、集合运算、分组和窗口等检查读取。变量替换改变了语句时，按替换后的文本解析。出错的解析结果也只保留到这次执行结束。绑定器仍单独生成并持有自己的语法树。`SQL-01` 保持部分实现，协议层、条件表达式和部分按文本拆解语句的路径仍会重复解析。[协议与回滚测试](test-report.md#select-syntax-20261224) · [解析次数和响应时间](performance-report-2026-10-30.md#select-syntax-20261224)
+
 ## 2026-12-24 · 启动时复用表结构
 
 [PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/xlogutils.c) 通过物理文件标识、文件分支和块号定位需要恢复的页。[SQLite](https://www.sqlite.org/fileformat2.html#walformat) 根据页号和提交位置查找有效页面。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/storage/wal_replay.cpp) 在回放时记录当前表，后续对该表的修改可以使用已有的目录项。
