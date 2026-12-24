@@ -816,6 +816,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/timeout_settings_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/session_setting_functions_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/wal_position_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/wal_compression_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/wal_position_array_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/array_fill_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/array_sort_protocol_e2e_test.py)

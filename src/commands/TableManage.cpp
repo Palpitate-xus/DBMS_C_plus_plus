@@ -59012,7 +59012,10 @@ Lsn StorageEngine::walPageImage(const std::string& dbname, const std::string& ta
     }
     std::vector<char> payload =
         encodeHeapPayload(tablename, pageId, forkNum, 0);
-    heap_wal_identity::appendPageBytes(payload, pageBuf, pageSize);
+    const auto* session = currentSession();
+    const auto method = session ? session->walCompression.effective(g_config.walCompression)
+                                : g_config.walCompression;
+    heap_wal_identity::appendPageBytes(payload, pageBuf, pageSize, method == WalCompression::Pglz);
     heap_wal_identity::appendImage(payload, target->physicalId);
     uint8_t info = beforeImage ? XLOG_HEAP_PAGE_BEFORE : XLOG_HEAP_PAGE_AFTER;
     const Lsn lsn = wal->XLogInsert(RM_HEAP_ID, info, xid, payload);

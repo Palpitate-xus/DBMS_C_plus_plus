@@ -1,5 +1,6 @@
 #pragma once
 
+#include "WalCompressionSetting.h"
 #include <cstddef>
 #include <string>
 
@@ -23,6 +24,7 @@ struct Config {
     int autoAnalyzeThreshold = 50;  // modification count threshold to trigger auto-analyze
     int lockTimeoutMs = 0;         // 0 = no timeout
     int deadlockTimeoutMs = 1000;  // ms to wait before declaring deadlock (0 = immediate check)
+    WalCompression walCompression = WalCompression::Off;
     size_t workMemKb = 4096;       // work memory per query in KB
     size_t maxNotifyQueuePages = 1048576; // startup-only, 8KB pages
     bool enableSeqScan = true;     // enable sequential scan

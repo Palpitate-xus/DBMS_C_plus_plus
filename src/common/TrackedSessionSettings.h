@@ -14,7 +14,7 @@
 namespace dbms {
 
 inline bool isTrackedSessionSetting(std::string_view name) {
-    return name == "work_mem" || findTimeoutParameter(name).has_value();
+    return name == "work_mem" || name == "wal_compression" || findTimeoutParameter(name).has_value();
 }
 
 inline bool isSessionSettingFunction(std::string_view name) {
@@ -30,11 +30,13 @@ inline bool sessionSettingBooleanInput(bool write, size_t position) {
 }
 
 inline std::optional<std::string> showTrackedSetting(const Session& session,
-        std::string_view name, size_t defaultWorkMemKb) {
+        std::string_view name, const Config& config) {
     if (const auto timeout = findTimeoutParameter(name))
         return formatTimeoutMs(session.timeouts.get(*timeout));
+    if (name == "wal_compression")
+        return walCompressionName(session.walCompression.effective(config.walCompression));
     if (name == "work_mem")
-        return formatWorkMemKb(session.workMem.effective(defaultWorkMemKb));
+        return formatWorkMemKb(session.workMem.effective(config.workMemKb));
     return std::nullopt;
 }
 
@@ -44,7 +46,7 @@ enum class SettingChangeScope { Session, Local, ValidateOnly };
 // the same session snapshots. FROM CURRENT copies the typed effective value,
 // including an instance default that SQL could not assign explicitly.
 inline void assignTrackedSetting(Session& session, StorageEngine& engine,
-        const std::string& name, size_t defaultWorkMemKb,
+        const std::string& name, const Config& config,
         const std::optional<std::string>& text, SettingChangeScope scope,
         bool fromCurrent = false) {
     const bool local = scope == SettingChangeScope::Local;
@@ -67,11 +69,26 @@ inline void assignTrackedSetting(Session& session, StorageEngine& engine,
         }
         return;
     }
+    if (name == "wal_compression") {
+        if (!sessionIsAdmin(session))
+            throw DbError("42501", "permission denied to set parameter \"wal_compression\"");
+        std::optional<WalCompression> method;
+        if (fromCurrent) method = session.walCompression.effective(config.walCompression);
+        else if (text) {
+            method = parseWalCompression(*text);
+            if (!method) invalidValue();
+        }
+        if (scope != SettingChangeScope::ValidateOnly) {
+            if (engine.inTransaction()) session.walCompression.begin();
+            session.walCompression.assign(method, local);
+        }
+        return;
+    }
     if (name != "work_mem")
         throw DbError("42704", "unrecognized configuration parameter \"" + name + "\"");
 
     std::optional<size_t> value;
-    if (fromCurrent) value = session.workMem.effective(defaultWorkMemKb);
+    if (fromCurrent) value = session.workMem.effective(config.workMemKb);
     else if (text) {
         value = parseWorkMemKb(*text);
         if (!value) invalidValue();
@@ -94,18 +111,18 @@ inline ExprValue invokeSessionSetting(Session* session, StorageEngine& engine,
     for (char& ch : name)
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
     // Utility commands additionally accept project-specific _ms aliases.
-    if (name != "work_mem" && std::find(timeoutNames.begin(), timeoutNames.end(), name) == timeoutNames.end()) {
+    if (name != "work_mem" && name != "wal_compression" &&
+        std::find(timeoutNames.begin(), timeoutNames.end(), name) == timeoutNames.end()) {
         if (!write && args.size() == 2 && args[1].asBool()) return ExprValue("text", "", true);
         throw DbError("42704", "unrecognized configuration parameter \"" + args[0].value + "\"");
     }
-    const auto defaultWorkMemKb = config.workMemKb;
     if (write) {
         const auto value = args[1].isNull ? std::nullopt : std::optional<std::string>(args[1].value);
         const auto scope = !args[2].isNull && args[2].asBool()
             ? SettingChangeScope::Local : SettingChangeScope::Session;
-        assignTrackedSetting(*session, engine, name, defaultWorkMemKb, value, scope);
+        assignTrackedSetting(*session, engine, name, config, value, scope);
     }
-    return ExprValue("text", showTrackedSetting(*session, name, defaultWorkMemKb).value());
+    return ExprValue("text", showTrackedSetting(*session, name, config).value());
 }
 
 } // namespace dbms

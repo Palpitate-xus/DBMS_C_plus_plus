@@ -126,6 +126,11 @@ bool assignParameter(Config& config, const std::string& key,
     else if (key == "auto_analyze_threshold") parsed = parseInt(value, config.autoAnalyzeThreshold);
     else if (key == "lock_timeout_ms" || key == "lock_timeout") parsed = parseInt(value, config.lockTimeoutMs);
     else if (key == "deadlock_timeout_ms" || key == "deadlock_timeout") parsed = parseInt(value, config.deadlockTimeoutMs);
+    else if (key == "wal_compression") {
+        const auto method = parseWalCompression(value);
+        parsed = method.has_value();
+        if (method) config.walCompression = *method;
+    }
     else if (key == "work_mem_kb") parsed = parseSize(value, config.workMemKb);
     else if (key == "work_mem") {
         const auto memory = parseWorkMemKb(value);
@@ -240,6 +245,7 @@ void Config::printAll() const {
               << "auto_analyze_threshold " << autoAnalyzeThreshold << "\n"
               << "lock_timeout_ms " << lockTimeoutMs << "\n"
               << "deadlock_timeout_ms " << deadlockTimeoutMs << "\n"
+              << "wal_compression " << walCompressionName(walCompression) << "\n"
               << "work_mem_kb " << workMemKb << "\n"
               << "max_notify_queue_pages " << maxNotifyQueuePages << "\n"
               << "enable_seq_scan " << (enableSeqScan ? "on" : "off") << "\n"
@@ -286,6 +292,7 @@ bool Config::save(const std::string& filename) const {
         << "auto_analyze_threshold=" << autoAnalyzeThreshold << "\n"
         << "lock_timeout_ms=" << lockTimeoutMs << "\n"
         << "deadlock_timeout_ms=" << deadlockTimeoutMs << "\n"
+        << "wal_compression=" << walCompressionName(walCompression) << "\n"
         << "work_mem_kb=" << workMemKb << "\n"
         << "max_notify_queue_pages=" << maxNotifyQueuePages << "\n"
         << "enable_seq_scan=" << (enableSeqScan ? "on" : "off") << "\n"

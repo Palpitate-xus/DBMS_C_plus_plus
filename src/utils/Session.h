@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include "common/WorkMemSetting.h"
+#include "common/WalCompressionSetting.h"
 #include "common/TimeoutSetting.h"
 
 namespace dbms {
@@ -257,6 +258,7 @@ struct Session {
     // its startup option or the current reloaded instance default.
     dbms::SessionWorkMem workMem;
     dbms::SessionTimeouts timeouts;
+    dbms::SessionWalCompression walCompression;
 };
 
 inline std::string tempTablePrefix(const Session& session, const std::string& name) {

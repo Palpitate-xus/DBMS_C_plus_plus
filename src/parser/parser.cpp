@@ -7565,15 +7565,14 @@ ParseResult SQLParser::parseSet(const std::string& sql) {
     const bool genericTimeZone = pos < tokens.size() &&
         toLower(parseRoutineIdentifier(tokens[pos])) == "timezone" &&
         (pos + 1 == tokens.size() || tokens[pos + 1] != ".");
-    const bool workMem = pos < tokens.size() &&
-        toLower(parseRoutineIdentifier(tokens[pos])) == "work_mem" &&
-        (pos + 1 == tokens.size() || tokens[pos + 1] != ".");
-    const auto timeoutName = pos < tokens.size()
+    const auto settingName = pos < tokens.size()
         ? toLower(parseRoutineIdentifier(tokens[pos])) : std::string{};
-    const bool timeout = findTimeoutParameter(timeoutName).has_value();
+    const bool tracked = findTimeoutParameter(settingName).has_value() ||
+        ((settingName == "work_mem" || settingName == "wal_compression") &&
+         (pos + 1 == tokens.size() || tokens[pos + 1] != "."));
     const bool dedicatedTimeZone = pos + 1 < tokens.size() &&
         toLower(tokens[pos]) == "time" && toLower(tokens[pos + 1]) == "zone";
-    if (genericTimeZone || dedicatedTimeZone || workMem || timeout) {
+    if (genericTimeZone || dedicatedTimeZone || tracked) {
         // Numeric SET values can contain adjacent numeric and punctuation
         // tokens. Retain their raw offsets to distinguish intervening spaces.
         BindingParseContext context{sql};
@@ -7587,12 +7586,12 @@ ParseResult SQLParser::parseSet(const std::string& sql) {
         size_t value = pos + (dedicatedTimeZone ? 2 : 1);
         const auto syntax = [&](const char* message) {
             ParseResult failed;
-            failed.error = workMem || timeout ? "invalid SET " + stmt->name + " syntax" : message;
+            failed.error = tracked ? "invalid SET " + stmt->name + " syntax" : message;
             failed.sqlState = "42601";
             return failed;
         };
-        stmt->name = timeout ? timeoutName : workMem ? "work_mem" : "timezone";
-        if (genericTimeZone || workMem || timeout) {
+        stmt->name = tracked ? settingName : "timezone";
+        if (genericTimeZone || tracked) {
             if (value + 2 == end && toLower(values[value]) == "from" &&
                 toLower(values[value + 1]) == "current") {
                 r.success = true; r.stmt = std::move(stmt); return r;
@@ -7668,7 +7667,7 @@ ParseResult SQLParser::parseSet(const std::string& sql) {
                     ++last;
                 const std::string number = sql.substr(spans[at].first, spans[last - 1].second - spans[at].first);
                 if (!postgresNumericLiteralToken(number)) return false;
-                if (workMem || timeout) {
+                if (tracked) {
                     // SQL numeric constants are normalized before GUC input;
                     // quoted numeric text keeps the GUC's own base/unit rules.
                     const auto integer = parsePostgresIntegerText(number, 64);
@@ -7845,10 +7844,10 @@ ParseResult SQLParser::parseShow(const std::string& sql) {
                                parameter == "\"transaction_isolation\"";
     const bool parallelName = parameter == "max_parallel_workers_per_gather" ||
                               parameter == "\"max_parallel_workers_per_gather\"";
-    const bool workMemName = parameter == "work_mem" || parameter == "\"work_mem\"";
-    const auto timeoutName = toLower(parseRoutineIdentifier(stmt->name));
-    const bool timeout = findTimeoutParameter(timeoutName).has_value() &&
-        (pos == tokens.size() || tokens[pos].rfind('.', 0) != 0);
+    const auto settingName = toLower(parseRoutineIdentifier(stmt->name));
+    const bool tracked = settingName == "work_mem" || settingName == "wal_compression" ||
+        (findTimeoutParameter(settingName).has_value() &&
+         (pos == tokens.size() || tokens[pos].rfind('.', 0) != 0));
     if (parameter == "transaction") {
         if (pos + 1 >= tokens.size() ||
             toLower(tokens[pos]) != "isolation" ||
@@ -7858,13 +7857,13 @@ ParseResult SQLParser::parseShow(const std::string& sql) {
         }
         pos += 2;
     }
-    if (isolationName || parameter == "transaction" || parallelName || workMemName || timeout) {
-        stmt->name = timeout ? timeoutName : workMemName ? "work_mem" :
+    if (isolationName || parameter == "transaction" || parallelName || tracked) {
+        stmt->name = tracked ? settingName :
             parallelName ? "max_parallel_workers_per_gather" : "transaction_isolation";
         if (pos < tokens.size() && tokens[pos] == ";") ++pos;
         if (pos != tokens.size()) {
             r.error = "unexpected input after SHOW " + stmt->name;
-            if (workMemName || timeout) r.sqlState = "42601";
+            if (tracked) r.sqlState = "42601";
             return r;
         }
     }
@@ -7889,7 +7888,7 @@ ParseResult SQLParser::parseReset(const std::string& sql) {
         stmt->name = tokens[pos++];
     }
     const auto name = toLower(parseRoutineIdentifier(stmt->name));
-    if (name == "work_mem" || (findTimeoutParameter(name) &&
+    if (name == "work_mem" || name == "wal_compression" || (findTimeoutParameter(name) &&
                               (pos == tokens.size() || tokens[pos].rfind('.', 0) != 0))) {
         stmt->name = name;
         if (pos < tokens.size() && tokens[pos] == ";") ++pos;

@@ -104,11 +104,17 @@ static void expectRecoveryFailure() {
     assert(failedClosed);
 }
 
-static void test_malformed_compact_image(const std::string& dbname) {
+static void test_malformed_compact_image(const std::string& dbname, bool pglz) {
     const uint64_t relation = setupDatabase(dbname);
     assert(relation != 0);
     std::array<char, PgPage::PAGE_SIZE> bytes;
-    PgPage(bytes.data()).init(1);
+    PgPage page(bytes.data());
+    page.init(1);
+    if (pglz) {
+        OffsetNumber slot = 0;
+        const std::string row(1200, 'x');
+        assert(page.insert(row.data(), row.size(), slot));
+    }
     namespace codec = dbms::heap_wal_identity;
     std::vector<char> payload;
     codec::append(payload, uint32_t{1});
@@ -117,12 +123,19 @@ static void test_malformed_compact_image(const std::string& dbname) {
     codec::append(payload, uint32_t{0}); // fork
     codec::append(payload, uint16_t{0}); // slot
     const size_t offset = payload.size();
-    codec::appendPageBytes(payload, bytes.data(), bytes.size());
+    codec::appendPageBytes(payload, bytes.data(), bytes.size(), pglz);
     codec::appendImage(payload, relation);
     assert(payload.size() < 128);
-    // The outer record gets a valid CRC, while the gap no longer matches
-    // the stored page header.
-    payload[offset + sizeof(uint32_t)] ^= 1;
+    // The outer record gets a valid CRC. Corrupt only the inner encoding.
+    if (pglz) {
+        uint32_t marker = 0;
+        std::memcpy(&marker, payload.data() + offset, sizeof(marker));
+        assert(marker == codec::kPageWithPglz);
+        // A back-reference before the first literal cannot be resolved.
+        payload[offset + sizeof(marker) + 3 * sizeof(uint16_t)] |= 1;
+    } else {
+        payload[offset + sizeof(uint32_t)] ^= 1;
+    }
     const auto heap = std::filesystem::path(dbname) / "t.dt";
     const auto originalSize = std::filesystem::file_size(heap);
     {
@@ -135,7 +148,7 @@ static void test_malformed_compact_image(const std::string& dbname) {
     expectRecoveryFailure();
     assert(std::filesystem::file_size(heap) == originalSize);
     std::filesystem::remove_all(dbname);
-    std::cout << "[RECOVERY INTEGRITY] malformed compact gap rejected OK\n";
+    std::cout << "[RECOVERY INTEGRITY] malformed compact page rejected OK\n";
 }
 
 static void test_wal_record_chain_and_corrupt_length() {
@@ -242,7 +255,8 @@ int main() {
     std::cout << "[RECOVERY INTEGRITY] WAL length/chain corruption fails closed OK\n";
     test_heap_image_boundaries();
     std::cout << "[RECOVERY INTEGRITY] heap image checksum boundary encoded OK\n";
-    test_malformed_compact_image(malformedHeapDb);
+    test_malformed_compact_image(malformedHeapDb, false);
+    test_malformed_compact_image(malformedHeapDb, true);
 
     setupDatabase(mismatchedXactDb);
     appendXactRecord(

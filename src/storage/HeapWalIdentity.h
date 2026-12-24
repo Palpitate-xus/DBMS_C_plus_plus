@@ -2,11 +2,13 @@
 
 #include "storage/PgPage.h"
 #include "storage/WAL.h"
+#include "storage/WalPglz.h"
 #include "commands/RelationNameCodec.h"
 #include <array>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,6 +21,7 @@ constexpr uint32_t kVersion = 1;
 constexpr uint32_t kEventMagic = 0x31454752u;  // RGE1
 constexpr size_t kMaxName = relation_name_codec::storageWidth;
 constexpr uint32_t kPageWithZeroGap = std::numeric_limits<uint32_t>::max();
+constexpr uint32_t kPageWithPglz = kPageWithZeroGap - 1;
 constexpr uint16_t kMinimumElidedGap = 16;
 
 template <typename T>
@@ -49,21 +52,46 @@ inline void appendImage(std::vector<char>& bytes, uint64_t relationId) {
     append(bytes, relationId);
 }
 
-inline void appendPageBytes(std::vector<char>& bytes, const char* page, size_t length) {
-    PgPage::PageHeaderData header{};
+// Account for the additional fields and require at least one alignment unit
+// of savings relative to the best legacy representation.
+inline size_t compressedLimit(uint16_t gapLength) {
+    const size_t extra = gapLength ? 2 : 6;
+    return PgPage::PAGE_SIZE - gapLength - extra - MAXALIGN;
+}
+
+inline void appendPageBytes(std::vector<char>& bytes, const char* page, size_t length,
+                            bool compress = false) {
     if (length == PgPage::PAGE_SIZE) {
+        PgPage::PageHeaderData header{};
         std::memcpy(&header, page, sizeof(header));
         const size_t lower = header.pd_lower;
         const size_t upper = header.pd_upper;
-        constexpr size_t headerSize = sizeof(PgPage::PageHeaderData);
         static constexpr std::array<char, PgPage::PAGE_SIZE> zeros{};
-        if (lower >= headerSize && upper <= length && upper >= lower + kMinimumElidedGap &&
-            std::memcmp(page + lower, zeros.data(), upper - lower) == 0) {
-            // The sentinel cannot be a valid raw length. Older replay code
-            // rejects this record instead of interpreting it as a short page.
+        const bool omit = lower >= sizeof(header) && upper <= length &&
+            upper >= lower + kMinimumElidedGap &&
+            std::memcmp(page + lower, zeros.data(), upper - lower) == 0;
+        const uint16_t gap = omit ? upper - lower : 0;
+        if (compress && length - gap >= 32) {
+            std::array<char, PgPage::PAGE_SIZE> compact, encoded;
+            if (omit) {
+                std::memcpy(compact.data(), page, lower);
+                std::memcpy(compact.data() + lower, page + upper, length - upper);
+            }
+            const size_t stored = wal_pglz::compress(omit ? compact.data() : page,
+                length - gap, encoded.data(), compressedLimit(gap));
+            if (stored) {
+                append(bytes, kPageWithPglz);
+                append(bytes, static_cast<uint16_t>(stored));
+                append(bytes, static_cast<uint16_t>(omit ? lower : 0));
+                append(bytes, gap);
+                bytes.insert(bytes.end(), encoded.data(), encoded.data() + stored);
+                return;
+            }
+        }
+        if (omit) {
             append(bytes, kPageWithZeroGap);
             append(bytes, header.pd_lower);
-            append(bytes, static_cast<uint16_t>(upper - lower));
+            append(bytes, gap);
             bytes.insert(bytes.end(), page, page + lower);
             bytes.insert(bytes.end(), page + upper, page + length);
             return;
@@ -98,6 +126,7 @@ struct PageImage {
     std::string_view table;
     uint32_t block = 0;
     uint32_t fork = 0;
+    std::shared_ptr<std::array<char, PgPage::PAGE_SIZE>> expanded;
     const char* bytes = nullptr;
     size_t storedLength = 0;
     uint16_t gapOffset = 0;
@@ -105,8 +134,8 @@ struct PageImage {
     std::optional<uint64_t> relationId;
 };
 
-// The encoded bytes belong to the record. Both image layouts may have
-// alignment padding after the optional relation identity.
+// The record owns the name and uncompressed bytes. Compressed images retain
+// the decoded buffer across copies until replay has consumed it.
 inline bool decodePageImage(const XLogRecord& record, PageImage& image) {
     image = {};
     if (record.rmid() != RM_HEAP_ID ||
@@ -124,21 +153,38 @@ inline bool decodePageImage(const XLogRecord& record, PageImage& image) {
     uint16_t slot = 0;
     if (!read(record.data, offset, image.block) || !read(record.data, offset, image.fork) ||
         !read(record.data, offset, slot) || !read(record.data, offset, pageLength)) return false;
-    if (pageLength == kPageWithZeroGap) {
-        if (!read(record.data, offset, image.gapOffset) || !read(record.data, offset, image.gapLength) ||
-            image.gapOffset < sizeof(PgPage::PageHeaderData) || image.gapLength < kMinimumElidedGap ||
-            static_cast<size_t>(image.gapOffset) + image.gapLength > PgPage::PAGE_SIZE) return false;
+    const bool compressed = pageLength == kPageWithPglz;
+    uint16_t encoded = 0;
+    if (compressed && !read(record.data, offset, encoded)) return false;
+    if (compressed || pageLength == kPageWithZeroGap) {
+        if (!read(record.data, offset, image.gapOffset) ||
+            !read(record.data, offset, image.gapLength)) return false;
+        if (image.gapLength == 0) {
+            if (!compressed || image.gapOffset != 0) return false;
+        } else if (image.gapOffset < sizeof(PgPage::PageHeaderData) ||
+                   image.gapLength < kMinimumElidedGap ||
+                   static_cast<size_t>(image.gapOffset) + image.gapLength > PgPage::PAGE_SIZE)
+            return false;
         pageLength = PgPage::PAGE_SIZE - image.gapLength;
+    }
+    const size_t stored = compressed ? encoded : pageLength;
+    if (stored == 0 || stored > record.data.size() - offset) return false;
+    image.bytes = record.data.data() + offset;
+    if (compressed) {
+        if (encoded > compressedLimit(image.gapLength)) return false;
+        image.expanded = std::make_shared<std::array<char, PgPage::PAGE_SIZE>>();
+        if (!wal_pglz::decompress(image.bytes, encoded, image.expanded->data(), pageLength))
+            return false;
+        image.bytes = image.expanded->data();
+    }
+    if (image.gapLength) {
         PgPage::PageHeaderData header{};
-        if (pageLength > record.data.size() - offset) return false;
-        std::memcpy(&header, record.data.data() + offset, sizeof(header));
+        std::memcpy(&header, image.bytes, sizeof(header));
         if (header.pd_lower != image.gapOffset ||
             header.pd_upper != image.gapOffset + image.gapLength) return false;
     }
-    if (pageLength == 0 || pageLength > record.data.size() - offset) return false;
-    image.bytes = record.data.data() + offset;
     image.storedLength = pageLength;
-    offset += pageLength;
+    offset += stored;
     if (padding(record.data, offset)) return true;
     uint32_t magic = 0, version = 0;
     uint64_t identity = 0;

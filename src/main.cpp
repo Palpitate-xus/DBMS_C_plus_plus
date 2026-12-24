@@ -3261,6 +3261,7 @@ static bool handleBeginTransaction(const string& sql, Session& s) {
     if (!hadTransaction) {
         s.searchPathTransaction.begin(s.searchPath);
         s.workMem.begin();
+        s.walCompression.begin();
         s.timeouts.begin();
         s.transactionChainOrigin = false;
         s.transactionChainReadOnly = false;
@@ -3288,6 +3289,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
         (void)g_engine.rollbackTransaction();
         s.searchPathTransaction.finish(s.searchPath,false);
         s.workMem.finish(false);
+        s.walCompression.finish(false);
         s.timeouts.finish(false, g_engine.getLockManager());
         rollbackNotificationTransaction(s);
         dbms::advisoryLockManager().releaseTransaction(advisoryOwner(s));
@@ -3299,6 +3301,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
         if (!g_engine.inTransaction()) {
             s.searchPathTransaction.finish(s.searchPath, false);
             s.workMem.finish(false);
+            s.walCompression.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
         }
         if (!g_engine.inTransaction())
@@ -3310,6 +3313,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
     }
     s.searchPathTransaction.finish(s.searchPath,true);
     s.workMem.finish(true);
+    s.walCompression.finish(true);
     s.timeouts.finish(true, g_engine.getLockManager());
     dbms::advisoryLockManager().releaseTransaction(advisoryOwner(s));
     if (!commitNotificationTransaction(s)) return false;
@@ -3342,6 +3346,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
         (void)g_engine.rollbackTransaction();
         s.searchPathTransaction.finish(s.searchPath,false);
         s.workMem.finish(false);
+        s.walCompression.finish(false);
         s.timeouts.finish(false, g_engine.getLockManager());
         rollbackNotificationTransaction(s);
         dbms::advisoryLockManager().releaseTransaction(advisoryOwner(s));
@@ -3352,6 +3357,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
         if (!g_engine.inTransaction()) {
             s.searchPathTransaction.finish(s.searchPath,false);
             s.workMem.finish(false);
+            s.walCompression.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
             rollbackNotificationTransaction(s);
             dbms::advisoryLockManager().releaseTransaction(advisoryOwner(s));
@@ -3362,6 +3368,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
     }
     s.searchPathTransaction.finish(s.searchPath,true);
     s.workMem.finish(true);
+    s.walCompression.finish(true);
     s.timeouts.finish(true, g_engine.getLockManager());
     if (hadTransaction)
         dbms::advisoryLockManager().releaseTransaction(advisoryOwner(s));
@@ -3431,6 +3438,7 @@ static bool handleRollbackTransaction(const string& sql, Session& s) {
     }
     s.searchPathTransaction.finish(s.searchPath,false);
     s.workMem.finish(false);
+    s.walCompression.finish(false);
     s.timeouts.finish(false, g_engine.getLockManager());
     if (hadTransaction) {
         rollbackNotificationTransaction(s);
@@ -3513,6 +3521,7 @@ static bool handleSavepoint(const string& sql, Session& s) {
     dbms::advisoryLockManager().savepoint(advisoryOwner(s), name);
     s.searchPathTransaction.save(name,s.searchPath);
     s.workMem.save(name);
+    s.walCompression.save(name);
     s.timeouts.save(name);
     cout << "Savepoint " << name << " created" << endl;
     log(s.username, "savepoint " + name, getTime());
@@ -3542,6 +3551,7 @@ static bool handleReleaseSavepoint(const string& sql, Session& s) {
     dbms::advisoryLockManager().releaseSavepoint(advisoryOwner(s), name);
     s.searchPathTransaction.release(name);
     s.workMem.release(name);
+    s.walCompression.release(name);
     s.timeouts.release(name);
     cout << "Savepoint " << name << " released" << endl;
     log(s.username, "release savepoint " + name, getTime());
@@ -3572,6 +3582,7 @@ static bool handleRollbackToSavepoint(const string& sql, Session& s) {
     dbms::advisoryLockManager().rollbackToSavepoint(advisoryOwner(s), name);
     s.searchPathTransaction.rollback(name,s.searchPath);
     s.workMem.rollback(name);
+    s.walCompression.rollback(name);
     s.timeouts.rollback(name, g_engine.getLockManager());
     cout << "Rolled back to savepoint " << name << endl;
     log(s.username, "rollback to savepoint " + name, getTime());
@@ -3731,7 +3742,7 @@ static bool handleResetCommand(const string& sql, Session& s) {
         const auto syntax = parser.parseForBinding(sql);
         if (!syntax.success)
             throw dbms::DbError("42601", syntax.error.empty() ? "invalid RESET " + name : syntax.error);
-        dbms::assignTrackedSetting(s, g_engine, name, g_config.workMemKb,
+        dbms::assignTrackedSetting(s, g_engine, name, g_config,
                                    std::nullopt, dbms::SettingChangeScope::Session);
         cout << "RESET" << endl;
         return false;
@@ -3751,9 +3762,11 @@ static bool handleResetCommand(const string& sql, Session& s) {
         s.lcMonetary = s.defaultLcMonetary;
         if (g_engine.inTransaction()) {
             s.workMem.begin();
+            s.walCompression.begin();
             s.timeouts.begin();
         }
         s.workMem.assign(std::nullopt, false);
+        s.walCompression.assign(std::nullopt, false);
         s.timeouts.resetAll();
         s.timeouts.syncLocks(g_engine.getLockManager());
         s.constraintsDeferred = false;
@@ -3857,7 +3870,7 @@ static bool applyConfigParam(const string& param, const string& val, bool isGlob
         cout << "Failed to read persisted configuration" << endl;
         return true;
     }
-    if (!candidate.setParameter(param, param == "work_mem" ? stripQuotes(val) : val)) {
+    if (!candidate.setParameter(param, (param == "work_mem" || param == "wal_compression") ? stripQuotes(val) : val)) {
         cout << "Invalid value or unknown parameter: " << param << endl;
         return true;
     }
@@ -4248,8 +4261,8 @@ static std::optional<bool> handleScalarSessionSetting(const string& rawSql, Sess
     if (!setting || setting->name != name)
         throw dbms::DbError("42601", parsed.error.empty() ? "invalid SET " + name : parsed.error);
     const bool local = setting->scope == dbms::SetStmt::Scope::Local;
-    const bool workMem = name == "work_mem";
-    const bool localAllowed = workMem ? dbms::ScopedWorkMemUtilityContext::localAllowed()
+    const bool scopedSetting = name == "work_mem" || name == "wal_compression";
+    const bool localAllowed = scopedSetting ? dbms::ScopedWorkMemUtilityContext::localAllowed()
                                       : dbms::ScopedWorkMemUtilityContext::insideBlock();
     const bool outsideBlock = local && (!g_engine.inTransaction() ||
         (executeDepth == 1 && !localAllowed));
@@ -4267,9 +4280,9 @@ static std::optional<bool> handleScalarSessionSetting(const string& rawSql, Sess
             ? decodeQuotedIdentifier(datum) : stripQuotes(datum);
     }
     using Scope = dbms::SettingChangeScope;
-    const auto scope = outsideBlock && workMem ? Scope::ValidateOnly
+    const auto scope = outsideBlock && scopedSetting ? Scope::ValidateOnly
         : local ? Scope::Local : Scope::Session;
-    dbms::assignTrackedSetting(s, g_engine, name, g_config.workMemKb, value, scope, fromCurrent);
+    dbms::assignTrackedSetting(s, g_engine, name, g_config, value, scope, fromCurrent);
     cout << "SET" << endl;
     return false;
 }
@@ -5583,11 +5596,13 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
         if(res!=DBStatus::OK && !g_engine.inTransaction()) {
             s.searchPathTransaction.finish(s.searchPath,false);
             s.workMem.finish(false);
+            s.walCompression.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
         }
         if (res == DBStatus::OK) {
             s.searchPathTransaction.finish(s.searchPath,true);
             s.workMem.finish(true);
+            s.walCompression.finish(true);
             s.timeouts.finish(true, g_engine.getLockManager());
             rollbackNotificationTransaction(s);
             cout << "PREPARE TRANSACTION " << xid << endl;
@@ -20651,6 +20666,7 @@ static dbms::PreparedQueryRows preparedPgSettingsRows(const Session& session) {
     };
     add("max_connections", to_string(g_config.maxConnections));
     add("shared_buffers", to_string(g_config.bufferPoolFrames), "8kB");
+    add("wal_compression", dbms::walCompressionName(session.walCompression.effective(g_config.walCompression)));
     add("work_mem", to_string(session.workMem.effective(g_config.workMemKb)), "kB");
     add("max_notify_queue_pages",
                to_string(dbms::notificationManager().queueCapacityBytes() / 8192));
@@ -28482,7 +28498,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             return false;
         }
         if (shown && shown->isShow) {
-            if (const auto value = dbms::showTrackedSetting(s, shown->name, g_config.workMemKb)) {
+            if (const auto value = dbms::showTrackedSetting(s, shown->name, g_config)) {
                 publishStructuredUtilityResult({shown->name}, {"text"}, {{*value}}, {{false}}, "SHOW");
                 cout << shown->name << endl << *value << endl;
                 return false;
@@ -29744,6 +29760,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         s.lastUsedSequenceDatabase.clear();
         // Reset session variables
         s.workMem.assign(std::nullopt, false);
+        s.walCompression.assign(std::nullopt, false);
         s.timezoneOffsetMinutes = 0;
         s.timeouts.resetAll();
         s.timeouts.syncLocks(g_engine.getLockManager());
@@ -43339,6 +43356,7 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
             : session(value), owns(outer && !g_engine.inTransaction()) {
             if (owns) {
                 session.workMem.begin();
+                session.walCompression.begin();
                 session.timeouts.begin();
             }
         }
@@ -43348,6 +43366,7 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
                 // implicit transaction first changes it.
                 session.searchPathTransaction.finish(session.searchPath, success);
                 session.workMem.finish(success);
+                session.walCompression.finish(success);
                 session.timeouts.finish(success, g_engine.getLockManager());
             }
         }

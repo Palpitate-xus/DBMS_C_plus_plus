@@ -26,6 +26,11 @@ int main() {
     assert(!config.enableSeqScan);
     assert(config.setParameter("work_mem", "8192"));
     assert(config.workMemKb == 8192);
+    assert(config.walCompression == dbms::WalCompression::Off);
+    assert(config.setParameter("wal_compression", "ON"));
+    assert(config.walCompression == dbms::WalCompression::Pglz);
+    assert(!config.setParameter("wal_compression", "unsupported"));
+    assert(config.walCompression == dbms::WalCompression::Pglz);
     assert(config.setParameter("max_notify_queue_pages", "32"));
     assert(config.maxNotifyQueuePages == 32);
     assert(!config.setParameter("max_notify_queue_pages", "0"));
@@ -47,6 +52,7 @@ int main() {
     assert(loaded.maxConnections == 128);
     assert(!loaded.enableSeqScan);
     assert(loaded.workMemKb == 8192);
+    assert(loaded.walCompression == dbms::WalCompression::Pglz);
     assert(loaded.maxNotifyQueuePages == 32);
 
     {

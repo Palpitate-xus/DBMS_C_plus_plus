@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <iostream>
+#include <random>
 
 using namespace dbms;
 namespace codec = dbms::heap_wal_identity;
@@ -74,7 +75,71 @@ static void testZeroGap() {
     checkPageRoundTrip(raw, bytes);
 }
 
+static void testPglz() {
+    // A literal followed by a maximum-length overlapping match.
+    const char run[] = {2, 'x', 15, 1, static_cast<char>(255)};
+    char result[274]{};
+    assert(wal_pglz::decompress(run, sizeof(run), result, sizeof(result)));
+    for (auto ch : result) assert(ch == 'x');
+    assert(!wal_pglz::decompress(run, sizeof(run), result, sizeof(result) - 1));
+    for (size_t n = 0; n < sizeof(run); ++n)
+        assert(!wal_pglz::decompress(run, n, result, sizeof(result)));
+
+    std::array<char, PgPage::PAGE_SIZE> bytes;
+    PgPage page(bytes.data());
+    page.init(1);
+    OffsetNumber slot = 0;
+    const std::string row(1600, 'x');
+    assert(page.insert(row.data(), row.size(), slot));
+    const auto unexpected = [](const auto&...) -> bool { assert(false); return false; };
+    for (bool residual : {false, true}) {
+        if (residual) {
+            bytes[page.header()->pd_lower] = 'q';
+            page.writeChecksum();
+        }
+        auto record = imagePrefix();
+        const auto start = record.data.size();
+        codec::appendPageBytes(record.data, bytes.data(), bytes.size(), true);
+        const auto end = record.data.size();
+        // A nonzero byte in the gap forces the full 8 KiB through PGLZ.
+        // Compare each image with its own uncompressed representation.
+        std::vector<char> legacy;
+        codec::appendPageBytes(legacy, bytes.data(), bytes.size());
+        assert((end - start) * 10 < legacy.size());
+        codec::appendImage(record.data, 99);
+        codec::PageImage image;
+        assert(codec::decodePageImage(record, image) && image.relationId == 99);
+        assert(image.expanded && (image.gapLength == 0) == residual);
+        const auto copy = image;
+        image = {};
+        assert(copy.bytes == copy.expanded->data());
+        checkPageRoundTrip(record, bytes);
+        for (size_t size = start; size < end; ++size) {
+            auto truncated = record;
+            truncated.data.resize(size);
+            assert(!codec::decodePageImage(truncated, image));
+        }
+        // Length, gap offset/size, a back-reference with no history and identity.
+        for (size_t index : {start + 4, start + 6, start + 8, start + 10, end}) {
+            auto bad = record;
+            bad.data[index] ^= 1;
+            assert(!codec::decodePageImage(bad, image));
+            assert(!RedoApplyRecord(bad, unexpected, unexpected, unexpected, unexpected));
+        }
+        record.data.push_back('x');
+        assert(!codec::decodePageImage(record, image));
+    }
+
+    std::mt19937 random(9182);
+    for (auto& ch : bytes) ch = static_cast<char>(random());
+    auto raw = imagePrefix(), fallback = imagePrefix();
+    codec::appendPageBytes(raw.data, bytes.data(), bytes.size());
+    codec::appendPageBytes(fallback.data, bytes.data(), bytes.size(), true);
+    assert(raw.data == fallback.data);
+}
+
 int main() {
+    testPglz();
     testZeroGap();
     std::optional<uint64_t> identity;
     auto legacy = pageImage();

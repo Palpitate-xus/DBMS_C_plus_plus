@@ -574,6 +574,21 @@ bool applyStartupRuntimeParameter(Session& session,
         session.searchPath = std::move(canonical);
         return true;
     }
+    if (name == "wal_compression") {
+        if (!sessionIsAdmin(session)) {
+            sqlState = "42501";
+            error = "permission denied to set parameter \"wal_compression\"";
+            return false;
+        }
+        const auto method = parseWalCompression(value);
+        if (!method) {
+            sqlState = "22023";
+            error = "invalid value for parameter \"wal_compression\"";
+            return false;
+        }
+        session.walCompression.setStartup(*method);
+        return true;
+    }
     if (name == "work_mem") {
         const auto parsed = parseWorkMemKb(value);
         if (!parsed) {
@@ -5475,7 +5490,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
                               name == "max_parallel_workers_per_gather" ||
                               name == "application_name" || name == "client_encoding" ||
                               name == "search_path" || name == "lc_monetary" ||
-                              name == "work_mem" || findTimeoutParameter(name))) {
+                              isTrackedSessionSetting(name))) {
             // These scalar GUCs have a fixed text schema. Describe must not
             // execute SHOW, sample its value, or infer columns from stdout.
             QueryResult shape;
@@ -7856,6 +7871,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 return false;
             session.searchPathTransaction.rollback(*recovery,session.searchPath);
             session.workMem.rollback(*recovery);
+            session.walCompression.rollback(*recovery);
             session.timeouts.rollback(*recovery, g_engine.getLockManager());
             (void)notificationManager().rollbackToSavepoint(
                 session.pid, *recovery);
@@ -7871,6 +7887,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         if (g_engine.inTransaction()) return false;
         session.searchPathTransaction.finish(session.searchPath,false);
         session.workMem.finish(false);
+        session.walCompression.finish(false);
         session.timeouts.finish(false, g_engine.getLockManager());
         notificationManager().rollbackTransaction(session.pid);
         if (session.advisoryOwnerId != 0) {
