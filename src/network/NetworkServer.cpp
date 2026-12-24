@@ -6749,6 +6749,7 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
             plan.forceQuote.contains(index));
     };
     try {
+        validateCopyOutputEncoding(plan);
         std::string output;
         if (plan.header) {
             checkCopyInterrupt();

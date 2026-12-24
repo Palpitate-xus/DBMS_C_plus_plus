@@ -1,5 +1,6 @@
 #pragma once
 
+#include "commands/CopyEncoding.h"
 #include "commands/CopyInputOrder.h"
 #include "common/DbError.h"
 #include "common/Utf8.h"
@@ -43,6 +44,7 @@ struct CopyPlan {
     std::vector<size_t> columnIndexes;
     bool csv = false;
     bool binary = false;
+    const CopyEncoding* encoding = nullptr; // Immutable built-in page, shared by aliases.
     std::vector<uint32_t> columnTypeOids;
     // Physical offsets in COPY column order. Only ordinary stored address
     // columns with the current fixed-width layout can use these directly.
@@ -152,7 +154,12 @@ public:
 
     template<class Bytes, class Insert>
     void consume(const Bytes& bytes, Insert&& insert) {
-        for (const char ch : bytes) {
+        if (bytes.empty()) return;
+        static_assert(sizeof(*bytes.data()) == 1, "CSV requires a contiguous byte buffer");
+        const auto* next = reinterpret_cast<const char*>(bytes.data());
+        const auto* end = next + bytes.size();
+        while (next != end) {
+            const char ch = *next++;
             if (pendingCr_) {
                 pendingCr_ = false;
                 endLine(ch == '\n' ? Eol::CrLf : Eol::Cr, insert);
@@ -161,7 +168,7 @@ public:
             if (pendingEscape_) {
                 pendingEscape_ = false;
                 if (ch == plan_.quote || ch == plan_.escape) {
-                    countByte();
+                    countBytes(1);
                     field_.push_back(ch);
                     continue;
                 }
@@ -180,7 +187,7 @@ public:
                 ch == (eol_ == Eol::Lf ? '\n' : '\r')) {
                 ++lineNumber_;
             }
-            countByte();
+            countBytes(1);
             if (inQuote_ && ch == plan_.escape) {
                 pendingEscape_ = true;
             } else if (ch == plan_.quote) {
@@ -189,7 +196,16 @@ public:
             } else if (!inQuote_ && ch == plan_.delimiter) {
                 endField();
             } else {
-                field_.push_back(ch);
+                // All supported file encodings preserve ASCII syntax. Copy
+                // plain spans in one append, stopping at this buffer's end
+                // even when a field continues in the next CopyData message.
+                const char* start = next - 1;
+                const char special = inQuote_ ? plan_.escape : plan_.delimiter;
+                while (next != end && *next != special && *next != plan_.quote &&
+                       *next != '\r' && *next != '\n') ++next;
+                const size_t length = static_cast<size_t>(next - start);
+                countBytes(length - 1);
+                field_.append(start, length);
             }
         }
     }
@@ -209,9 +225,10 @@ public:
 private:
     enum class Eol { Unknown, Lf, Cr, CrLf };
 
-    void countByte() {
-        if (++recordBytes_ > kMaxCopyRecordBytes)
+    void countBytes(size_t count) {
+        if (count > kMaxCopyRecordBytes - recordBytes_)
             throw DbError("54000", "COPY input row exceeds 16 MiB limit");
+        recordBytes_ += count;
     }
 
     void settleEscape() {
@@ -220,7 +237,14 @@ private:
     }
 
     void endField() {
-        if (!validUtf8(field_)) throw DbError("22021", "invalid byte sequence for encoding UTF8 in CSV data");
+        if (plan_.encoding) {
+            // All supported pages preserve ASCII delimiters and quotes.
+            // Compare markers and headers only after decoding the field.
+            auto decoded = copyToUtf8(*plan_.encoding, field_);
+            countBytes(decoded.size() - field_.size());
+            field_.swap(decoded);
+        } else if (!validUtf8(field_))
+            throw DbError("22021", "invalid byte sequence for encoding UTF8 in CSV data");
         if (!header_ || plan_.matchHeader) {
             const size_t index = fields_.size();
             if (index == plan_.columnIndexes.size())

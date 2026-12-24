@@ -12,6 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Single source of truth for production translation units. The shell build and
 # test scripts consume the same manifest, so adding/removing a module cannot
 # silently make the build entry points disagree.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/dbms_sources.txt")
 file(STRINGS "${CMAKE_SOURCE_DIR}/cmake/dbms_sources.txt" DBMS_SOURCES)
 
 list(FILTER DBMS_SOURCES EXCLUDE REGEX "^[[:space:]]*$")
@@ -59,7 +60,9 @@ target_compile_options(dbms_main PRIVATE
     -Wextra
 )
 
+find_package(Iconv REQUIRED)
 target_link_libraries(dbms_main PRIVATE
+    Iconv::Iconv
     pthread
 )
 

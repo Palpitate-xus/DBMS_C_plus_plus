@@ -65,6 +65,7 @@ CopyRowCount importCopyFile(std::istream& input, StorageEngine& engine, Session&
 
 template<class Produce>
 static size_t writeCopyFile(std::ostream& output, const CopyPlan& plan, Produce produce) {
+    validateCopyOutputEncoding(plan);
     std::string record;
     const auto writeRecord = [&] {
         if (record.size() > kMaxCopyRecordBytes)

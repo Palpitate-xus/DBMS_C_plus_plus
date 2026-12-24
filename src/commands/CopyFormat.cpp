@@ -534,15 +534,8 @@ CopyPlan parseCopyPlan(const std::string& sql) {
                 return plan;
             }
         } else if (option == "encoding") {
-            std::string encoding = lowerAscii(value.text);
-            encoding.erase(std::remove_if(
-                encoding.begin(), encoding.end(), [](char ch) {
-                    return ch == '-' || ch == '_';
-                }), encoding.end());
-            if (encoding != "utf8" && encoding != "unicode") {
-                copyUnsupported(plan, "ENCODING " + value.text);
-                return plan;
-            }
+            selectCopyEncoding(plan, value.text);
+            if (!plan.error.empty()) return plan;
         } else {
             copyUnsupported(plan, "option " + option);
             return plan;
@@ -556,6 +549,7 @@ CopyPlan parseCopyPlan(const std::string& sql) {
         }
     }
     if (plan.binary) {
+        plan.encoding = nullptr; // Binary fields retain their native send/receive representation.
         if (seenOptions.count("delimiter") || seenOptions.count("null") ||
             seenOptions.count("default") || plan.ignoreConversionErrors) {
             copyError(plan, "42601", "incompatible option for binary COPY");
@@ -810,7 +804,15 @@ bool hasCopyDefaultMarker(const CopyFields& fields) {
 }
 
 void CopyTextInput::decode(std::string_view record, const Insert& insert) {
-    if (!validUtf8(record))
+    // Backslash octal and hex escapes stand for bytes in the server
+    // encoding. Convert the physical line first, before expanding them.
+    std::string decoded;
+    if (plan_.encoding) {
+        decoded = copyToUtf8(*plan_.encoding, record);
+        if (decoded.size() > kMaxCopyRecordBytes)
+            throw DbError("54000", "COPY input row exceeds 16 MiB limit");
+        record = decoded;
+    } else if (!validUtf8(record))
         throw DbError("22021", "invalid byte sequence for encoding UTF8 in COPY data");
     const bool header = ++lineNumber_ == 1 && plan_.header;
     if (header && !plan_.matchHeader) return;
@@ -964,12 +966,8 @@ void appendCopyTextField(std::string& encoded, const std::string& value, char de
     }
 }
 
-void appendCopyOutputField(std::string& output, const std::string& value,
-        bool isNull, const CopyPlan& plan, bool singleColumn, bool forceQuote) {
-    if (isNull) {
-        output += plan.nullMarker;
-        return;
-    }
+static void appendNonNullCopyField(std::string& output, const std::string& value,
+        const CopyPlan& plan, bool singleColumn, bool forceQuote) {
     if (!plan.csv) {
         appendCopyTextField(output, value, plan.delimiter);
         return;
@@ -977,7 +975,7 @@ void appendCopyOutputField(std::string& output, const std::string& value,
     const char special[] = {plan.delimiter, plan.quote, '\r', '\n', 0};
     const bool blankLegacyRow = plan.legacyFile && singleColumn &&
         value.find_first_not_of(" \t") == std::string::npos;
-    if (!forceQuote && !blankLegacyRow && value != plan.nullMarker &&
+    if (!forceQuote && !blankLegacyRow &&
         !(singleColumn && value == "\\.")) {
         const auto pos = std::strcspn(value.c_str(), special);
         if (pos == value.size() || (value[pos] == 0 &&
@@ -999,6 +997,21 @@ void appendCopyOutputField(std::string& output, const std::string& value,
         start = pos + 1;
     }
     output.push_back(plan.quote);
+}
+
+void appendCopyOutputField(std::string& output, const std::string& value,
+        bool isNull, const CopyPlan& plan, bool singleColumn, bool forceQuote) {
+    if (isNull) {
+        if (plan.encoding) output += copyFromUtf8(*plan.encoding, plan.nullMarker);
+        else output += plan.nullMarker;
+        return;
+    }
+    // CSV compares with the server-side marker before transcoding.
+    const bool quote = forceQuote || (plan.csv && value == plan.nullMarker);
+    if (plan.encoding)
+        appendNonNullCopyField(output, copyFromUtf8(*plan.encoding, value), plan, singleColumn, quote);
+    else
+        appendNonNullCopyField(output, value, plan, singleColumn, quote);
 }
 
 std::string copyInputPreview(const std::string& value) {
