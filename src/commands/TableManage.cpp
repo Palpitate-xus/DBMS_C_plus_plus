@@ -1039,6 +1039,15 @@ static std::optional<int64_t> temporalColumnMicros(const Column& column,
         : temporal_storage_detail::parseTimestampMicros(value);
 }
 
+// Comparisons accept the same inputs as the column reader without rounding
+// to the declared precision again. Keep ANALYZE and predicates in lockstep.
+static std::optional<int64_t> temporalComparisonKey(const Column& column,
+                                                    const std::string& value) {
+    std::string canonical;
+    if (!normalizeTemporalColumn(column, value, canonical, false)) return std::nullopt;
+    return temporalColumnMicros(column, canonical);
+}
+
 static std::string normalizeZonedColumn(const Column& column, const std::string& input) {
     using namespace temporal_storage_detail;
     const char* state = nullptr;
@@ -8590,9 +8599,21 @@ public:
                 (column.isVariableLength && column.dataType != "numeric")) {
                 return prepareText(column);
             }
-            if (column.dataType == "date" ||
-                column.storageCodec == Column::StorageCodec::TemporalMicros ||
-                column.dataType == "timestamp" || column.dataType == "timestamptz" ||
+            if (column.dataType == "date" || column.dataType == "timetz") return false;
+            if (column.storageCodec == Column::StorageCodec::TemporalMicros) {
+                if (column.isArray) return false;
+                // Sorting and frequency grouping revisit each datum many
+                // times. Use one signed microsecond key per validated value,
+                // including both timestamp infinity sentinels.
+                kind_ = Kind::Integral;
+                integral_.resize(values.size());
+                for (size_t i = 0; i < values.size(); ++i) if (comparable[i]) {
+                    integral_[i] = temporalComparisonKey(column, values[i]);
+                    if (!integral_[i]) { disable(); return false; }
+                }
+                return true;
+            }
+            if (column.dataType == "timestamp" || column.dataType == "timestamptz" ||
                 column.dataType == "datetime" || column.dataType == "time" ||
                 column.dataType == "numeric" || column.dataType == "money") return false;
             if (column.dataType == "float" || column.dataType == "double" ||
@@ -33220,13 +33241,11 @@ StorageEngine::PredicateTruth StorageEngine::compareValues(
         return comparison ? fromCompare(*comparison) : PredicateTruth::Unknown;
     }
     if (col.storageCodec == Column::StorageCodec::TemporalMicros) {
-        std::string canonicalLeft, canonicalRight;
-        if (!normalizeTemporalColumn(col, left, canonicalLeft, false) ||
-            !normalizeTemporalColumn(col, right, canonicalRight, false))
-            return PredicateTruth::Unknown;
-        const auto l = temporalColumnMicros(col, canonicalLeft);
-        const auto r = temporalColumnMicros(col, canonicalRight);
-        if (!l || !r) return PredicateTruth::Unknown;
+        const auto l = temporalComparisonKey(col, left);
+        if (!l) return PredicateTruth::Unknown;
+        if (left == right) return fromCompare(0);
+        const auto r = temporalComparisonKey(col, right);
+        if (!r) return PredicateTruth::Unknown;
         return fromCompare(*l < *r ? -1 : (*r < *l ? 1 : 0));
     }
     if (col.dataType == "timestamp" || col.dataType == "timestamptz" ||

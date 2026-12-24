@@ -79,6 +79,58 @@ int main(){
   }
   ++controls;std::cout<<"ANALYZE_CACHE_CONTROL "<<controls<<" N="<<n<<" full_fields=30 good=1\n";
  }
+ {
+  TableSchema times;
+  times.tablename = "temporal_values";
+  for (auto col : {makeTimeColumn("clock",true), makeTimestampColumn("ts",true),
+                   makeTimestamptzColumn("instant",true)}) {
+   col.storageCodec = Column::StorageCodec::TemporalMicros;
+   col.dsize = 8;
+   col.typeMod = 6;
+   times.append(col);
+  }
+  require(g_engine.createTable(db,times)==DBStatus::OK,"create temporal statistics fixture");
+  require(g_engine.beginTransaction(db)==DBStatus::OK,"begin temporal rows");
+  const std::vector<Cell> clocks{"00:00:00.000001","24:00:00","00:00:00","23:59:59.999999",
+                                 "12:34:56.123456",std::nullopt};
+  const std::vector<Cell> stamps{"infinity","2000-01-01 00:00:00.000001","-infinity",
+                                 "1999-12-31 23:59:59.999999","2000-01-01 00:00:00",std::nullopt};
+  const std::vector<Cell> instants{"2000-01-01 02:00:00+02","infinity","2000-01-01 00:00:00+00",
+                                   "-infinity",std::nullopt,"1999-12-31 23:59:59.999999+00"};
+  for (size_t i=0; i<31; ++i) {
+   Engine::SqlRow row{{"clock",clocks[i%6]},{"ts",stamps[(i*5)%6]},{"instant",instants[(i+2)%6]}};
+   require(g_engine.insertRow(db,times.tablename,row)==DBStatus::OK,"insert temporal value");
+  }
+  require(g_engine.commitTransaction()==DBStatus::OK,"commit temporal rows");
+  const auto stored = g_engine.getTableSchema(db,times.tablename);
+  const auto before = snapshot(db,stored);
+  require(before.size()==31 && stored.len()==3,"all temporal samples");
+  std::vector<Engine::ColumnStats> expected;
+  for (size_t i=0; i<stored.len(); ++i) {
+   const auto& col = stored.cols[i];
+   require(col.storageCodec==Column::StorageCodec::TemporalMicros,"microsecond storage");
+   require(Engine::compareValues(col,"bad",false,"bad",false,"=")==Engine::PredicateTruth::Unknown,
+           "invalid identical temporal inputs are not equal");
+   expected.push_back(reference(col,before,i));
+  }
+  std::string first;
+  for (int round=0; round<2; ++round) {
+   require(g_engine.analyzeTable(db,times.tablename),"analyze temporal columns");
+   for (size_t i=0; i<stored.len(); ++i) {
+    const auto actual = g_engine.getColumnStats(db,times.tablename,stored.cols[i].dataName);
+    const auto& want = expected[i];
+    require(actual.nullCount==want.nullCount && actual.cardinality==want.cardinality &&
+            actual.minVal==want.minVal && actual.maxVal==want.maxVal &&
+            actual.histogram==want.histogram && actual.mcv==want.mcv,
+            "microseconds, infinities, NULLs, equivalent instants and frequency ties");
+   }
+   const auto bytes = readFile(db+"/.stats");
+   if (!round) first=bytes;
+   else require(bytes==first,"stable temporal statistics on disk");
+  }
+  require(snapshot(db,stored)==before,"temporal statistics leave original rows intact");
+  std::cout << "ANALYZE_TEMPORAL_STATS hex=" << hex(first) << '\n';
+ }
  auto integer=makeIntColumn("v",true,8);auto real=makeDoubleColumn("v",true);require(Engine::compareValues(integer,"oops",false,"oops",false,"=")==Engine::PredicateTruth::Unknown,"original invalid integral partition probe");require(Engine::compareValues(real,"oops",false,"oops",false,"=")==Engine::PredicateTruth::Unknown,"original invalid floating partition probe");require(Engine::compareValues(integer,"oops",true,"1",false,"=")==Engine::PredicateTruth::Unknown,"true NULL does not demand invalid datum conversion");
  require(g_engine.dropDatabase(db)==DBStatus::OK,"drop owned database");cleanupTestDb("analyze_cache_stats");finalCleanupTestData();
  std::cout<<"ANALYZE_CACHE_DIFFERENTIAL_TERMINAL controls="<<controls<<" expected=8 field_checks="<<fields<<" expected_fields=240 fullvalues=1 comparison_probes=3\n";return controls==8&&fields==240?0:1;
