@@ -3657,9 +3657,10 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                     candidate = tableDescriptor = true;
                 if (settingCall || typedArrayCall) candidate = true;
                 if (typedArrayCall) tableDescriptor = true;
-                if (textCall || trimCall || (parsedName && (folded == "pg_sequence_last_value" ||
-                    folded == "nextval" || folded == "currval" || folded == "lastval" || folded == "setval")))
-                    boundProjectionSeen = candidate = tableDescriptor = true;
+                const bool boundCall = textCall || trimCall || (parsedName &&
+                    (folded == "pg_sequence_last_value" || folded == "nextval" || folded == "currval" ||
+                     folded == "lastval" || folded == "setval"));
+                if (boundCall) boundProjectionSeen = candidate = tableDescriptor = true;
                 if(scaleCall || plannedMathCall || (parsedName && folded=="strpos"))candidate=true;
                 // Parse/Describe may bind a genuine quoted SQL callee even
                 // when no stored name exists. Do not apply this new entry to
@@ -3677,12 +3678,15 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                         tableDescriptor=true;
                     }
                 }
+                // The whole-query binder will select the actual overload.
+                // A name probe cannot change any routing flag for these calls.
+                // Still inspect all children for unsupported query roles.
                 if (!call->schema.empty()) {
                     candidate = true;
-                    if (needsTableDescriptor && parsedName && name.schema != "pg_catalog" &&
+                    if (!boundCall && needsTableDescriptor && parsedName && name.schema != "pg_catalog" &&
                         storedDescriptor(name.schema, name.name))
                         tableDescriptor = true;
-                } else if(parsedName && name.schema.empty() && !database.empty()) {
+                } else if (!boundCall && parsedName && name.schema.empty() && !database.empty()) {
                     // A known stored name requires real argument binding even
                     // when its arity/types are wrong. An unbound column probe
                     // cannot decide that signature or suppress Parse errors.
