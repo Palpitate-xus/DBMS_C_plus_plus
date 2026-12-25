@@ -6,7 +6,13 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[最近一次全量测试](test-report.md#info-attributes-20261225)通过 2121/2145 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+[最近一次全量测试](test-report.md#sequence-view-20261225)通过 2122/2146 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+
+## 2026-12-25 · 查看序列设置和处理行锁冲突
+
+[查询序列设置](MANUAL.md#sequence-view-20261225)不会消耗号码。按编号查 `pg_sequence` 可跳过无关序列文件。[耗时对照](performance-report-2026-10-30.md#sequence-view-20261225)
+
+同一服务进程中的连接相互等待行锁时，按各自的死锁检测时间检查。若锁等待超时先到，应用会收到 `55P03`。跨进程死锁和完整的锁队列调度仍有差距。[复测结果](test-report.md#sequence-view-20261225)
 
 ## 2026-12-25 · 查看自定义类型的字段
 

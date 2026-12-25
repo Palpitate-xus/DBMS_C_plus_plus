@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Read sequence declarations, report sequence errors and honor row lock timers",
+      "gap_ids": ["CAT-15", "MON-02", "TXN-07"],
+      "status": "partial",
+      "evidence": ["src/catalog/InformationSchema.h", "src/commands/TableManage.cpp", "src/main.cpp", "src/network/NetworkServer.cpp", "src/transaction/LockManager.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/sequence_catalog_test.cpp", "tests/information_schema_sequences_protocol_e2e_test.py", "tests/dml_lock_error_savepoint_protocol_e2e_test.py", "tests/row_lock_deadlock_protocol_e2e_test.py", "tests/dml_row_deadlock_protocol_e2e_test.py"],
+      "verification": ["a4da3626 passed 1222/1225 native, 4/4 frontend, 896/917 Python and 512 SQL comparisons. PostgreSQL 18.6 matched 720 sequence name filters, 768 OID filters, 48 function calls and six three-session deadlocks. Cross-process detection and complete sequence recovery remain open."]
+    },
+    {
       "issue": "2026-12-25 Read standalone composite fields from information_schema.attributes",
       "gap_ids": ["MON-02"],
       "status": "partial",

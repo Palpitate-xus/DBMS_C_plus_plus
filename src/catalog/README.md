@@ -8,6 +8,7 @@
 | `systables.h/.cpp` | 系统表的项目内行结构 |
 | `catalog.h/.cpp` | 对象查找、名称/OID索引、依赖及目录加载/发布 |
 | `CatalogService.h/.cpp` | 每数据库目录缓存及其生命周期 |
+| `InformationSchema.h` | 识别内置的标准视图。[序列视图](../../docs/MANUAL.md#sequence-view-20261225)和 `pg_sequence` 共用序列参数读取逻辑 |
 | `InformationSchemaAttributes.h/.cpp` | 读取独立复合类型的字段与排序规则，生成 [information_schema.attributes](../../docs/MANUAL.md#info-attributes-20261225) 的查询结果 |
 | `type_registry.h/.cpp` | 类型登记和类型元数据查询 |
 

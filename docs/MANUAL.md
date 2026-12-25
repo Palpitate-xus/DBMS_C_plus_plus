@@ -154,6 +154,33 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="sequence-view-20261225"></a>
+
+## 查询序列从几号开始
+
+假设票号从 100 开始，每次增加 5。查询序列设置不会分配票号。
+
+```sql
+CREATE SEQUENCE ticket_no AS integer START 100 INCREMENT 5 CACHE 4;
+
+SELECT data_type, start_value, increment, cycle_option
+FROM information_schema.sequences
+WHERE sequence_name = 'ticket_no' AND sequence_schema = 'public';
+
+SELECT nextval('ticket_no');
+SELECT data_type, start_value, increment, cycle_option
+FROM information_schema.sequences
+WHERE sequence_name = 'ticket_no' AND sequence_schema = 'public';
+SELECT nextval('ticket_no');
+DROP SEQUENCE ticket_no;
+```
+
+两次取号分别得到 100 和 105。两次查询设置都返回 `integer`、`100`、`5` 和 `NO`。其中 `start_value` 是声明的起始值。若要查看当前预留的号码，请看[序列状态](#sequence-read-20261225)。
+
+`minimum_value` 和 `maximum_value` 给出取值范围。视图把起始值、上下限和步长返回为字符串，需要做算术运算时可以显式转成 `bigint`。视图列出 `serial` 创建的序列，隐藏 `IDENTITY` 列内部使用的序列和其他连接的临时序列。
+
+如果已经知道序列的对象编号，例如 24576，可执行 `SELECT seqstart, seqincrement, seqcache FROM pg_catalog.pg_sequence WHERE seqrelid = 24576;`。请换成实际编号。删除后用同名重建的序列有新编号。[验证范围](test-report.md#sequence-view-20261225)
+
 <a id="sequence-read-20261225"></a>
 
 ## 查序列预留到了哪个号码

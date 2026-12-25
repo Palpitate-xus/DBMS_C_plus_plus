@@ -1,5 +1,19 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="sequence-view-20261225"></a>
+
+## 2026-12-25 · 序列的声明与当前取值
+
+[PostgreSQL 18 的 sequences 视图](https://www.postgresql.org/docs/18/infoschema-sequences.html)返回 12 列。[18.6 的视图定义](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/information_schema.sql#L1680-L1702)通过对象编号连接 [pg_sequence](https://www.postgresql.org/docs/18/catalog-pg-sequence.html)、关系和模式。它排除内部依赖和其他会话的临时序列，并检查可见性。[DuckDB 的 duckdb_sequences](https://duckdb.org/docs/lts/sql/meta/duckdb_table_functions#duckdb_sequences) 也提供起始值和循环设置。[SQLite 的 sqlite_sequence](https://sqlite.org/autoinc.html) 记录自增表的行号进度。查声明和查取号状态要区分开来。
+
+本库的 `information_schema.sequences` 从同一份目录中读取关系、模式和依赖。声明参数由现有序列文件提供。`pg_depend.deptype = 'i'` 的内部序列不列出，`'a'` 的自动依赖仍列出。视图沿用现有会话和序列权限检查。和前一项 `attributes` 一样，协议使用基础类型。四个序列参数按字符串返回，`cycle_option` 按 `varchar(3)` 返回。
+
+按 `seqrelid` 查 `pg_sequence` 时，直接写在首项的十进制编号等值条件可以按目录编号定位。交换等号两边也可以。按 `sequence_name` 查标准视图时，先筛选关系名，再读文件。两条路径都保留原始 SQL 条件。OR、依赖其他列的比较、非常量表达式和先出现的其他条件不会使用这次优化。
+
+[PostgreSQL 的锁设置](https://www.postgresql.org/docs/18/runtime-config-locks.html)用 `deadlock_timeout` 控制开始检查死锁的时间。本库同一进程中的行锁等待也按连接的设置延后检查，页锁仍立即检查。`TXN-07` 保持部分实现，尚未覆盖跨进程检测或通过重排等待队列解除死锁。
+
+`CAT-15` 与 `MON-02` 保持部分实现。缓存预留之外的日志与故障恢复语义、完整的标准视图和域类型仍有差距。权限、角色继承和所有者可见性未作完整对照，[暂缓范围](deferred-scope.md)不变。[使用示例](MANUAL.md#sequence-view-20261225) · [测试报告](test-report.md#sequence-view-20261225) · [性能对照](performance-report-2026-10-30.md#sequence-view-20261225)
+
 <a id="info-attributes-20261225"></a>
 
 ## 2026-12-25 · 查询独立复合类型的字段
@@ -4337,7 +4351,7 @@ revalidation、其它sets、WALrewrite/PITR及所有剩余273内容继续。总�
 ## 18. 系统目录、information_schema、监控和运维
 
 - [ ] **MON-01** `pg_catalog` 补 PostgreSQL 18 system catalogs/views/functions 的结构、OID、类型和权限过滤。
-- [ ] **MON-02** 继续补全 `information_schema` 的标准视图和角色可见性。已覆盖部分视图，包括 [attributes](#info-attributes-20261225)、tables、columns、routines、views 和 triggers。
+- [ ] **MON-02** 继续补全 `information_schema` 的标准视图和角色可见性。已覆盖部分视图，包括 [attributes](#info-attributes-20261225)、[sequences](#sequence-view-20261225)、tables、columns、routines、views 和 triggers。
 - [ ] **MON-03** 统计子系统补 shared/persistent counters、snapshot semantics、reset、track_* GUC、function/SLRU/WAL/checkpointer/bgwriter/I/O 统计。
 - [ ] **MON-04** `pg_stat_activity` 目前仅有 `pid/datname/usename/state/query` typed 子集，且 query 文本已按本人/superuser/`pg_read_all_stats`过滤（第995项）；仍需补 `query_id`、xact/query start、wait_event_type/event、backend type、client、leader pid 等 PostgreSQL 18 字段与完整权限/快照语义。
 - [ ] **MON-05** `pg_locks` 补全部 locktag/mode/granted/fastpath/waitstart 和 predicate locks。
