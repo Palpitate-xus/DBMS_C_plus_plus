@@ -11,6 +11,8 @@
 #include "expression/CompoundValueOps.h"
 #include "expression/RecordFieldUpdate.h"
 #include "expression/ArrayUpdate.h"
+#include "expression/PlannedArrayConstant.h"
+#include "network/SimpleQueryResultScope.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordValue.h"
 #include "expression/TimestampSessionCast.h"
@@ -158,11 +160,7 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
             auto assignment = std::make_unique<ArrayUpdate>();
             assignment->writes = array->writes;
             target = std::move(assignment);
-        } else if (const auto* slice = dynamic_cast<const ArraySliceBounds*>(node)) {
-            auto bounds = std::make_unique<ArraySliceBounds>();
-            bounds->axes = slice->axes;
-            target = std::move(bounds);
-        } else target = std::make_unique<RowExpr>();
+        } else target = copyRowOrSliceShape(*node);
         target->constructor = node->constructor;
         target->fieldTypes = node->fieldTypes;
         target->typeMetadata = node->typeMetadata;
@@ -1602,10 +1600,54 @@ void PreparedQueryExecution::setPredicateCollations(const Expr* predicate,
     visitStructuredValue(predicate, [&](const Expr* value) { predicateCollationSites_.insert(value); });
 }
 
+// A top-level constructor or concatenation is immutable only when all
+// leaves are primitive literals with built-in conversions. Never descend
+// into a conditional, SQL child, parameter, domain check or routine.
+static bool constantArrayInput(const Expr* node) {
+    if (!node || node->preparedSubquery) return false;
+    const auto primitive = [](const std::string& spelling) {
+        if (spelling == "pg_catalog.bpchar[]" || spelling == "bpchar[]") return true;
+        if (runtimeCastInput(spelling)) return false;
+        auto type = ExprHelper::canonicalResultTypeName(spelling);
+        if (type.size() >= 2 && type.compare(type.size()-2, 2, "[]") == 0)
+            type.resize(type.size()-2);
+        return type == "integer" || type == "smallint" || type == "bigint" ||
+            type == "text" || type == "character" || type == "character varying" ||
+            type == "bit" || type == "bit varying" || type == "boolean";
+    };
+    if (const auto* literal = dynamic_cast<const LiteralExpr*>(node))
+        return !literal->arraySubquery && !literal->parenthesizedQuery() &&
+            (literal->typeName.empty() || primitive(literal->typeName));
+    if (const auto* cast = dynamic_cast<const CastExpr*>(node))
+        return primitive(cast->typeName) && constantArrayInput(cast->operand.get());
+    if (const auto* array = dynamic_cast<const ArrayExpr*>(node))
+        return primitive(array->elementType) && std::all_of(array->elements.begin(), array->elements.end(),
+            [](const auto& item) { return constantArrayInput(item.get()); });
+    if (const auto* op = dynamic_cast<const BinaryOpExpr*>(node)) {
+        if (op->op == "::") {
+            const auto* target = dynamic_cast<const LiteralExpr*>(op->right.get());
+            return target && primitive(target->value) && constantArrayInput(op->left.get());
+        }
+        return op->arrayConcat && primitive(op->arrayConcat->elementType) &&
+            constantArrayInput(op->left.get()) && constantArrayInput(op->right.get());
+    }
+    return false;
+}
+
 void PreparedQueryExecution::prepareExpression(Expr* expression) {
     if (!expression || prepared_.count(expression)) return;
     if (!owners_.count(expression))
         throw DbError("XX000", "expression does not belong to this prepared execution");
+    const auto planArray = [&](ExprPtr& root) {
+        if (!SimpleQueryResultScope::active()) return;
+        const auto* binary = dynamic_cast<const BinaryOpExpr*>(root.get());
+        if ((!binary || !binary->arrayConcat) && !dynamic_cast<const ArrayExpr*>(root.get())) return;
+        if (!constantArrayInput(root.get())) return;
+        auto result = std::make_unique<PlannedArrayConstant>(evaluator_.eval(root.get(), RowContext{}));
+        result->sourceBegin = root->sourceBegin;
+        result->sourceEnd = root->sourceEnd;
+        root = std::move(result);
+    };
     const auto bindInputs = [&](Expr* root) {
         evaluator_.bindScalarFunctions(root, engine_);
         // Convert an unknown array literal once per execution, including
@@ -1626,6 +1668,7 @@ void PreparedQueryExecution::prepareExpression(Expr* expression) {
         // aggregate/window/SRF a scalar execution role. The actual consumer
         // still performs its normal preparation before evaluation.
         lowerWindowInputColumns(planned->second, windowInputColumns_, originalSites_, owners_, owners_.at(expression));
+        planArray(planned->second);
         bindInputs(planned->second.get());
         prepared_.insert(expression);
         return;
@@ -1665,6 +1708,7 @@ void PreparedQueryExecution::prepareExpression(Expr* expression) {
         auto* column=const_cast<ColumnRefExpr*>(dynamic_cast<const ColumnRefExpr*>(value));
         if(column && column->binding)column->generatedRead=generatedSourceRead(column->binding->sourceOrdinal,column->binding->columnOrdinal);
     });
+    planArray(compiled);
     bindInputs(compiled.get());
     for (const auto& site : sites) originalSites_[site.first] = site.second;
     for (const auto& site : sites)

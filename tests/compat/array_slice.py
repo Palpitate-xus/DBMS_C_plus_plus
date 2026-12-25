@@ -34,7 +34,33 @@ def check_array_slices(review, sql):
     sql("SELECT m[nextval('slice_calls'):] FROM grids WHERE id=4", rows=[[None]])
     sql("SELECT currval('slice_calls')", rows=[['2']])
 
+    sql('CREATE TABLE slice_virtual(id int, part integer[] GENERATED ALWAYS AS '
+        '((ARRAY[NULL,id,id+1])[2:3]) VIRTUAL)')
+    sql('INSERT INTO slice_virtual(id) VALUES(4)')
+    sql('UPDATE slice_virtual SET id=id RETURNING ROW(part)', rows=[['("{4,5}")']], tag='UPDATE 1')
+    for i in (5, 6):
+        sql('UPDATE slice_virtual SET id=id+1 RETURNING part[1:2]',
+            rows=[['{%d,%d}' % (i, i+1)]], tag='UPDATE 1')
+    sql('SELECT id,part,part[1:1] FROM slice_virtual', rows=[['6','{6,7}','{6}']])
+
     client = review.client
+    # Invalid constant shapes fail before the result description. A repeated
+    # constructor using row values keeps its real runtime error boundary.
+    for expression, state in (
+            ('ARRAY[ARRAY[1],ARRAY[2,3]]', '2202E'),
+            ("ARRAY[ARRAY['abc'::character(4)],NULL::pg_catalog.bpchar[]]", '2202E'),
+            ('ARRAY[1] || ARRAY[ARRAY[2,3]]', '2202E'),
+            ("ARRAY[ARRAY[B'01']] || B'1'", '22000')):
+        query = 'SELECT '+expression+' AS a'
+        messages = client.simple_query(review.sock, query)
+        actual = ([kind for kind, _ in messages], review.runner.decode_wire_result(messages)[1])
+        expected = ([b'E', b'Z'], state)
+        assert actual == expected, (query, actual, expected)
+    sql('SELECT ARRAY[ARRAY[1,NULL],ARRAY[3,4]] AS a', rows=[['{{1,NULL},{3,4}}']])
+    sql('SELECT ARRAY[1,2] || ARRAY[ARRAY[3,4]] AS a', rows=[['{{1,2},{3,4}}']])
+    sql("SELECT ARRAY[nextval('slice_calls'),id] FROM grids WHERE id<3 ORDER BY id",
+        rows=[['{3,1}'], ['{4,2}']])
+
     wire = Wire(client, review.sock, True)
     query = 'SELECT m[$1:][$2:4] FROM grids WHERE id=1'
     field = (b'm', 0, 0, 1007, -1, -1)

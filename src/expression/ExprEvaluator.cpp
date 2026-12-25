@@ -14,6 +14,7 @@
 #include "expression/StoredRecordValue.h"
 #include "expression/RecordFieldUpdate.h"
 #include "expression/ArrayUpdateValue.h"
+#include "expression/PlannedArrayConstant.h"
 #include "expression/ArraySliceValue.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordArrayKeys.h"
@@ -2236,6 +2237,10 @@ ExprValue ExprEvaluator::evalLiteral(const LiteralExpr* e) const {
     if (!e) return ExprValue{};
     if (e->preparedSubquery || e->arraySubquery)
         throw DbError("0A000", "prepared subqueries require a query execution context");
+    if (e->value.empty()) {
+        if (const auto* planned = dynamic_cast<const PlannedArrayConstant*>(e))
+            return planned->datum;
+    }
     const std::string& raw = e->value;
     std::string low = toLower(raw);
 

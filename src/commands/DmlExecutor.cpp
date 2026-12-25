@@ -1,5 +1,6 @@
 // ============================================================================
 #include "expression/ArrayDatumInput.h"
+#include "expression/ArrayUpdate.h"
 // DML AST Executor — Phase 4 Wave 0.4
 // ============================================================================
 
@@ -2171,7 +2172,7 @@ ExprPtr copyReturningExpression(const Expr* expression, const TableSchema& table
         for (const auto& item : node->elements) target->elements.push_back(copy(item));
         result = std::move(target);
     } else if (const auto* node = dynamic_cast<const RowExpr*>(expression)) {
-        auto target = std::make_unique<RowExpr>();
+        auto target = copyRowOrSliceShape(*node);
         target->constructor = node->constructor;
         target->fieldTypes = node->fieldTypes;
         target->typeMetadata = node->typeMetadata;

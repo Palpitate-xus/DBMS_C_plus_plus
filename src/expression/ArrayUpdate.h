@@ -40,6 +40,17 @@ struct ArraySliceBounds final : RowExpr {
     }
 };
 
+// Bounds use the ordinary row child walker. Every syntax copy must also
+// preserve the axes, which distinguish omitted endpoints from SQL NULLs.
+inline std::unique_ptr<RowExpr> copyRowOrSliceShape(const RowExpr& source) {
+    if (const auto* slice = dynamic_cast<const ArraySliceBounds*>(&source)) {
+        auto bounds = std::make_unique<ArraySliceBounds>();
+        bounds->axes = slice->axes;
+        return bounds;
+    }
+    return std::make_unique<RowExpr>();
+}
+
 // The parser keeps each SET site separate. Binding combines writes to one
 // column in statement order and prepends a single reference to the OLD array.
 // Each axis consumes its supplied bounds, then each write consumes one RHS.

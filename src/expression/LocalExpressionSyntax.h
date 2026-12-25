@@ -1,6 +1,7 @@
 #pragma once
 
 #include "parser/parser.h"
+#include "expression/ArrayUpdate.h"
 
 #include <map>
 #include <set>
@@ -88,7 +89,7 @@ inline ExprPtr cloneSyntaxExpression(const Expr* source) {
         for (const auto& arg : node->elements) target->elements.push_back(copy(arg));
         result = std::move(target);
     } else if (const auto* node = dynamic_cast<const RowExpr*>(source)) {
-        auto target = std::make_unique<RowExpr>();
+        auto target = copyRowOrSliceShape(*node);
         target->constructor = node->constructor;
         target->fieldTypes = node->fieldTypes;
         target->typeMetadata = node->typeMetadata;
