@@ -28,7 +28,20 @@
 extern dbms::StorageEngine g_engine;
 namespace fs = std::filesystem;
 
-static void cleanup(const std::string& db) { if (std::filesystem::exists(db)) std::filesystem::remove_all(db); }
+static void createTestDatabase(const std::string& db) {
+    // Only a previous run can own files before this test opens the database.
+    fs::remove_all(g_engine.dbPath(db));
+    const auto result = g_engine.createDatabase(db, "utf8");
+    assert(result == dbms::DBStatus::OK);
+}
+
+// Let the engine finish outstanding writes and evict its caches before
+// removing a test database. Direct remove_all races with writeback.
+static void dropTestDatabase(const std::string& db) {
+    const auto result = g_engine.dropDatabase(db);
+    assert(result == dbms::DBStatus::OK);
+    assert(!fs::exists(g_engine.dbPath(db)));
+}
 
 static void setupSession(Session& s, const std::string& db) {
     s.username = "testuser";
@@ -143,8 +156,7 @@ static bool udtMetaContains(const std::string& db, const std::string& kind, cons
 
 static void test_drop_enum_type() {
     std::string db = testDbPath("ct_drop_enum");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
     Session s; setupSession(s, db);
     dbms::DdlExecutor ddl;
 
@@ -157,14 +169,13 @@ static void test_drop_enum_type() {
     // With no dependents, enum DROP TYPE must work as well as composite DROP.
     assert(!ddl.executeSql("DROP TYPE mood", s));
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CTYPE] drop enum type OK" << std::endl;
 }
 
 static void test_shell_type_create_drop() {
     std::string db = testDbPath("ct_shell");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
     Session s; setupSession(s, db);
     dbms::DdlExecutor ddl;
 
@@ -174,14 +185,13 @@ static void test_shell_type_create_drop() {
     assert(!ddl.executeSql("DROP TYPE point_shell", s));
     assert(!shellTypeFileContains(db, "point_shell"));
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CTYPE] shell type create/drop OK" << std::endl;
 }
 
 static void test_range_type_create_drop() {
     std::string db = testDbPath("ct_range");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
     Session s; setupSession(s, db);
     dbms::DdlExecutor ddl;
 
@@ -194,14 +204,13 @@ static void test_range_type_create_drop() {
     assert(!ddl.executeSql("DROP TYPE intrange", s));
     assert(!udtMetaContains(db, "range", "intrange", {}));
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CTYPE] range type create/drop OK" << std::endl;
 }
 
 static void test_base_type_create_drop() {
     std::string db = testDbPath("ct_base");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
     Session s; setupSession(s, db);
     dbms::DdlExecutor ddl;
 
@@ -211,28 +220,26 @@ static void test_base_type_create_drop() {
     assert(!ddl.executeSql("DROP TYPE posint", s));
     assert(!udtMetaContains(db, "base", "posint", {}));
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CTYPE] base type create/drop OK" << std::endl;
 }
 
 static void test_drop_composite_still_works() {
     std::string db = testDbPath("ct_drop_comp");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
     Session s; setupSession(s, db);
     dbms::DdlExecutor ddl;
 
     assert(!ddl.executeSql("CREATE TYPE coord AS (x INT, y INT)", s));
     assert(!ddl.executeSql("DROP TYPE coord", s));
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CTYPE] drop composite type OK" << std::endl;
 }
 
 static void test_schema_qualified_type_names() {
     std::string db = testDbPath("ct_schema_qualified");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
     Session s; setupSession(s, db);
     dbms::DdlExecutor ddl;
 
@@ -268,7 +275,7 @@ static void test_schema_qualified_type_names() {
     assert(!ddl.executeSql("DROP TYPE app.coordinate", s));
     assert(!g_engine.isCompositeType(db, "app.coordinate"));
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CTYPE] schema-qualified names OK" << std::endl;
 }
 
@@ -296,8 +303,7 @@ static void assert_failed_commit_rolls_back_type(
     const std::string& suffix, const std::string& createSql,
     RollbackTypeKind kind, const std::string& name) {
     const std::string db = testDbPath("ct_rollback_" + suffix);
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
     Session s; setupSession(s, db);
     dbms::DdlExecutor ddl;
     assert(!ddl.executeSql("CREATE SCHEMA app", s));
@@ -316,7 +322,7 @@ static void assert_failed_commit_rolls_back_type(
     assert(!rollbackTypeExists(db, kind, name));
     assert(!fs::exists(db + ".txn_backup"));
 
-    cleanup(db);
+    dropTestDatabase(db);
 }
 
 static void test_create_type_commit_failure_restores_all_families() {
@@ -369,8 +375,7 @@ static bool executeWithDatabaseWritesBlocked(
 
 static void test_type_sidecars_are_atomic_and_fail_closed() {
     const std::string db = testDbPath("ct_sidecar_atomicity");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
     Session s; setupSession(s, db);
     dbms::DdlExecutor ddl;
     const fs::path shellPath = fs::path(db) / ".shell_types";
@@ -455,15 +460,14 @@ static void test_type_sidecars_are_atomic_and_fail_closed() {
     assert(!ddl.executeSql("DROP TYPE legacy_range", s));
     assert(!udtMetaContains(db, "range", "legacy_range", {}));
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CTYPE] sidecar atomicity and fail-closed errors OK"
               << std::endl;
 }
 
 static void test_composite_metadata_is_validated_and_atomic() {
     const std::string db = testDbPath("ct_composite_atomicity");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
 
     dbms::StorageEngine::CompositeType first;
     first.name = "first_pair";
@@ -496,19 +500,23 @@ static void test_composite_metadata_is_validated_and_atomic() {
 
     assert(g_engine.alterCompositeType(db, first.name, changed) ==
            dbms::DBStatus::OK);
-    dbms::StorageEngine reloaded;
-    const auto persisted = reloaded.getCompositeType(db, first.name);
-    assert(persisted.fields.size() == 2);
-    assert(persisted.fields[1].second == "varchar(40)");
-    assert(reloaded.isCompositeType(db, second.name));
+    {
+        dbms::StorageEngine reloaded;
+        const auto persisted = reloaded.getCompositeType(db, first.name);
+        assert(persisted.fields.size() == 2);
+        assert(persisted.fields[1].second == "varchar(40)");
+        assert(reloaded.isCompositeType(db, second.name));
+    }
 
     assert(g_engine.dropCompositeType(db, first.name) ==
            dbms::DBStatus::OK);
-    dbms::StorageEngine afterDrop;
-    assert(!afterDrop.isCompositeType(db, first.name));
-    assert(afterDrop.isCompositeType(db, second.name));
+    {
+        dbms::StorageEngine afterDrop;
+        assert(!afterDrop.isCompositeType(db, first.name));
+        assert(afterDrop.isCompositeType(db, second.name));
+    }
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CTYPE] composite metadata atomicity OK" << std::endl;
 }
 
