@@ -14,7 +14,13 @@ extern dbms::StorageEngine g_engine;
 
 namespace fs = std::filesystem;
 
-static void cleanup(const std::string& db) { if (std::filesystem::exists(db)) std::filesystem::remove_all(db); }
+static void cleanup(const std::string& db) {
+    if (!fs::exists(db)) return;
+    // Release cached files before the background writer can recreate them.
+    const auto status = g_engine.dropDatabase(db);
+    assert(status == dbms::DBStatus::OK);
+    assert(!fs::exists(db));
+}
 
 static void setupSession(Session& s, const std::string& db) {
     s.username = "testuser";
