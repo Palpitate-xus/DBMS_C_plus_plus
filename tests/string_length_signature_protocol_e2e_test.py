@@ -66,6 +66,104 @@ def check_text_edges(client, sock, schema):
     print("Nested LEFT/RIGHT signatures passed", flush=True)
 
 
+def check_string_transforms(client, sock, schema):
+    from session_setting_functions_protocol_e2e_test import Wire
+
+    signatures = (
+        ("repeat", "3,4", "'ab',3", "ababab"),
+        ("reverse", "123", "'aé中🙂'", "🙂中éa"),
+        ("split_part", "1,2,3", "'a,b,c',',',-2", "b"),
+        ("translate", "1,2,3", "'éabab中','aab','1'", "é11中"),
+    )
+    invalid = {
+        "repeat": ("", "'a'", "'x',1,2", "3,4", "'x',2::bigint", "'x',2147483648",
+                   "'x',NULL::boolean", "NULL::integer,2", "'x',1.5"),
+        "reverse": ("", "'ab',1", "123", "true", "NULL::integer", "ARRAY[1]"),
+        "split_part": ("", "'x',','", "'x',',',2,1", "1,2,3", "'x',2,1",
+                       "'x',',',2::bigint", "'x',',',-2147483649", "'x',',',NULL::text"),
+        "translate": ("", "'ab','a'", "'a','b','c','d'", "1,2,3",
+                      "1,'1','x'", "'a',true,'x'", "'a','b',NULL::integer"),
+    }
+    for extended in (False, True):
+        wire = Wire(client, sock, extended)
+        for name, inputs in invalid.items():
+            for args in inputs:
+                for suffix in ("", " WHERE false", f" FROM {schema}.empty_rows LIMIT 0"):
+                    sql = f"SELECT pg_catalog.{name}({args}) AS v" + suffix
+                    frames = wire.send_statements(sql)
+                    wire.check(sql, frames, state="42883", tag=None)
+                    assert not any(k in (b"T", b"D") for k, _ in frames), (sql, frames)
+        for name, _, valid, _ in signatures:
+            for clause in (" OVER()", " FILTER (WHERE true)", " OVER() LIMIT 0"):
+                wire.query(f"SELECT {name}({valid})" + clause, state="42809", tag=None)
+        for expr, expected in (("repeat('a'::char(3),3::smallint)", "aaa"),
+                               ("split_part('aaa','aa',-1)", "a"),
+                               ("split_part('aaa','aa',-2)", ""),
+                               ("split_part('a<>b<><>','<>',-3)", "b"),
+                               ("split_part('x,y',',',-2147483648)", ""),
+                               ("translate('éab🙂ba','aab','XYZ')", "éXZ🙂ZX"),
+                               ("translate('éab🙂ba','aab','X')", "éX🙂X"),
+                               ("translate('éêèé','éèé','12x')", "1ê21"),
+                               ("reverse('a'::char(3))", "a"),
+                               ("reverse(NULL)", None), ("repeat(NULL,1)", None),
+                               ("split_part(NULL,',',0)", None), ("translate('x',NULL,'y')", None)):
+            wire.value(expr, expected)
+        for expr, state in (("repeat('','2x')", "22P02"),
+                            ("repeat('x','2147483648')", "22003"),
+                            ("split_part('x',',',0)", "22023"),
+                            ("split_part('x',',','2x')", "22P02")):
+            wire.query("SELECT " + expr, state=state, tag=None)
+        wire.query("SELECT reverse('abc'::bytea) AS v", rows=[(r"\x636261",)], fields=[("v", 17)])
+
+    wire = Wire(client, sock)
+    for oid, value, expected in ((17, b"\x00\x80\xff", b"\xff\x80\x00"),
+                                 (25, "a中é".encode(), "é中a".encode())):
+        frames = wire.exchange(wire.parse("SELECT reverse($1) AS v", oids=(oid,)) +
+                               wire.bind(arguments=(value,), input_formats=(1,), result_format=1) +
+                               wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        assert client.row_description_fields(frames) == [(b"v", 0, 0, oid, -1, -1, 1)], frames
+        assert client.data_row_values(frames) == [[expected]], frames
+        assert frames[-1] == (b"Z", b"I"), frames
+    # Unlike the native projection API, SQL needs an explicit cast or
+    # a real matching overload for a count stored in a bigint column.
+    table = schema + ".counts"
+    wire.command(f"CREATE TABLE {table}(id integer PRIMARY KEY, v text, n bigint)", "CREATE TABLE")
+    wire.command(f"INSERT INTO {table} VALUES(1,'ab',3),(2,'a',2147483648),(3,'xy',NULL)", "INSERT 0 3")
+    for extended in (False, True):
+        wire = Wire(client, sock, extended)
+        for expr in ("repeat(v,n)", "split_part(v,',',n)"):
+            for suffix in ("", " WHERE id=1", " LIMIT 0"):
+                wire.query(f"SELECT {expr} FROM {table}" + suffix, tag=None, state="42883")
+        sql = f"SELECT repeat(v,n::integer) AS v FROM {table} WHERE id="
+        wire.query(sql + "1", rows=[("ababab",)], fields=[("v", 25)])
+        wire.query(sql + "2", state="22003", tag=None)
+        wire.query(sql + "3", rows=[(None,)], fields=[("v", 25)])
+    wire.command(f'CREATE FUNCTION {schema}."repeat"(x text,n bigint) RETURNS text '
+                 'LANGUAGE SQL AS $$ SELECT x $$', "CREATE FUNCTION")
+    for name, args, _, _ in signatures:
+        params = ",".join(f"p{i} integer" for i in range(len(args.split(","))))
+        wire.command(f'CREATE FUNCTION {schema}."{name}"({params}) RETURNS integer '
+                     'LANGUAGE SQL IMMUTABLE AS $$ SELECT p0+1 $$', "CREATE FUNCTION")
+    for extended in (False, True):
+        wire = Wire(client, sock, extended)
+        wire.query(f"SELECT repeat(v,n) AS v FROM {table} ORDER BY id",
+                   rows=[("ab",), ("a",), ("xy",)], fields=[("v", 25)], tag="SELECT 3")
+        wire.query(f"SELECT pg_catalog.repeat(v,n) FROM {table}", state="42883", tag=None)
+        wire.query(f"SELECT repeat(v,n::integer) AS v FROM {table} WHERE id=1",
+                   rows=[("ababab",)], fields=[("v", 25)])
+        for name, args, valid, expected in signatures:
+            wire.query(f"SELECT abs({name}({args})) AS v",
+                       rows=[(str(int(args.split(',')[0])+1),)], fields=[("v", 23)])
+            wire.value(f"{name}({valid})", expected)
+            wire.query(f"SELECT pg_catalog.{name}({args})", state="42883", tag=None)
+        for expr in ("repeat({0},2)", "reverse({0})", "split_part({0},',',1)",
+                     "translate({0},'a','x')"):
+            sql = "SELECT length(" + expr.format(schema + ".effect()") + ") AS v LIMIT 0"
+            wire.query(sql, tag="SELECT 0", fields=[("v", 23)])
+    wire.query(f"SELECT nextval('{schema}.effects')", rows=[("3",)])
+    print("String transform signatures passed", flush=True)
+
+
 def main():
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location("length_signature_runner", root / "tests/compat/pg_diff_runner.py")
@@ -194,6 +292,7 @@ def main():
         print("STRING_LENGTH_SIGNATURE_COMPLETE", checks, "FAILURES", len(failures), flush=True)
         assert checks == 654 and not failures, failures
         check_text_edges(c, sock, schema)
+        check_string_transforms(c, sock, schema)
     finally:
         if created:
             c.simple_query(sock, "RESET search_path")

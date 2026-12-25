@@ -241,8 +241,14 @@ static bool isFixedFloat8ScalarName(const std::string& name) {
     return isDegreeTrigScalarName(name) || names.count(name)!=0;
 }
 
+static bool isDeclaredStringTransform(const std::string& name) {
+    return name == "upper" || name == "lower" || name == "length" || name == "replace" ||
+           name == "left" || name == "right" || name == "repeat" || name == "reverse" ||
+           name == "split_part" || name == "translate";
+}
+
 static bool isCoreOverloadedScalarName(const std::string& name) {
-    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || name=="left" || name=="right" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc";
+    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || isDeclaredStringTransform(name) || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc";
 }
 
 static bool isIntegralRoundingScalarName(const std::string& name) {
@@ -4364,9 +4370,12 @@ static std::optional<std::vector<size_t>> arrayShapeOf(const std::string&);
 static std::string arrayExpressionType(const Expr* expression, const RowContext& row,
                                        const std::string& database, const ExprEvaluator* evaluator = nullptr,
                                        bool preserveUnknown = false, StorageEngine* owner = nullptr) {
-    if (const auto* literal=dynamic_cast<const LiteralExpr*>(expression);
-        literal && literal->typeName.empty() && !literal->preparedSubquery &&
-        (isQuotedString(literal->value) || toLower(literal->value)=="null")) return "unknown";
+    if (const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
+        literal && !literal->preparedSubquery && !literal->arraySubquery) {
+        if (literal->analyzedPrimitiveConstant && literal->typeName == "text") return "text";
+        if (literal->typeName.empty() &&
+            (isQuotedString(literal->value) || toLower(literal->value) == "null")) return "unknown";
+    }
     if(const auto* function=dynamic_cast<const FunctionCallExpr*>(expression);function && evaluator){
         const auto type=evaluator->scalarFunctionResultType(function,owner);
         if(!type.empty())return ExprHelper::canonicalResultTypeName(type);
@@ -8364,11 +8373,20 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="chr"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"integer"},"text"}}; return *value; }
     if(name=="starts_with"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text"},"boolean"}}; return *value; }
     if(name=="strpos"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text"},"integer"}}; return *value; }
-    if (name == "left" || name == "right") {
+    if (name == "reverse") {
+        static const auto* const value = new const std::vector<ScalarSignature>{
+            {{"text"}, "text"}, {{"bytea"}, "bytea"}};
+        return *value;
+    }
+    if (name == "split_part") {
+        static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text","integer"},"text"}};
+        return *value;
+    }
+    if (name == "left" || name == "right" || name == "repeat") {
         static const auto* const value = new const std::vector<ScalarSignature>{{{"text","integer"},"text"}};
         return *value;
     }
-    if(name=="replace"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text","text"},"text"}}; return *value; }
+    if(name=="replace" || name=="translate"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text","text"},"text"}}; return *value; }
     if(isTrimScalarName(name)){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text"},"text"},{{"text","text"},"text"},
         {{"bytea","bytea"},"bytea"}}; return *value; }
     if(name=="array_positions"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"anycompatiblearray","anycompatible"},"integer[]"}}; return *value; }
@@ -8606,6 +8624,26 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     const std::vector<std::string>& inputs,const FunctionCallExpr* call,
     const std::vector<std::string>& path,StorageEngine* engine,const std::string& database,
     const std::optional<ArraySortArgumentOrder>& sortOrder = std::nullopt) {
+    // The first namespace wins an exact concrete signature. No later
+    // overload can improve that match. UNKNOWN, domain coercion and
+    // user-first paths still need the full candidate comparison below.
+    const bool transform = isDeclaredStringTransform(name);
+    const bool aggregateSyntax = call->hasOver || call->distinct || call->filter ||
+        !call->orderBy.empty() || !call->aggregateOrderKeys.empty();
+    if (transform && !aggregateSyntax && call->namedArgs.empty() &&
+        !path.empty() && path.front() == "pg_catalog") {
+        for (const auto& signature : scalarSignatures(name)) {
+            if (signature.inputs != inputs) continue;
+            ResolvedScalarFunction exact;
+            exact.found = true;
+            exact.schema = path.front();
+            exact.name = name;
+            exact.inputs = inputs;
+            exact.output = signature.output;
+            exact.declaredVolatility = signature.volatility;
+            return exact;
+        }
+    }
     std::map<std::string, std::string> domainBases;
     const auto baseType = [&](const std::string& declaration) -> const std::string& {
         if (declaration.empty() || declaration.front() != '"' || declaration.find("\".\"") == std::string::npos ||
@@ -8766,12 +8804,11 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[](const auto& candidate){return candidate.polymorphic;}),candidates.end());
     if(candidates.size()>1)throw DbError("42725","function "+name+" is not unique");
     if(candidates.empty())return {};
-    if((name=="text" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc" ||
+    if((transform || name=="text" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc" ||
         name=="format_type" || name=="pg_get_expr" || name=="pg_get_constraintdef" || name=="pg_get_indexdef" ||
         name=="obj_description" || name=="col_description" || name=="array_fill" || name=="array_sort" ||
         isSessionSettingFunction(name) || isWalPositionFunction(name) || name=="pg_wal_lsn_diff") && !candidates.front().stored &&
-       (call->hasOver || call->distinct || call->filter || !call->orderBy.empty() ||
-        !call->aggregateOrderKeys.empty()))
+       aggregateSyntax)
         throw DbError("42809",name+" is not an aggregate or window function");
     // After signature selection, an invalid scalar OVER role precedes input
     // conversion. Ordinary UNKNOWN literal conversion still belongs to
@@ -8922,7 +8959,12 @@ struct BoundScalarRoutine {
             selected=resolveTypedScalar(resolved.name,inputs,site,
                 resolved.deferredStoredPath,engine,database);
             if(!selected.found) {
-                if(resolved.deferredCatalogCallback)return resolved.deferredCatalogCallback(args);
+                // An opaque callback can still accept its own input types.
+                // A declared transform with no matching signature cannot.
+                if (resolved.deferredCatalogCallback &&
+                    !(isDeclaredStringTransform(resolved.name) &&
+                      ownsScalarSignatures(resolved.name, &resolved.deferredCatalogCallback)))
+                    return resolved.deferredCatalogCallback(args);
                 throw DbError("42883","function does not exist: "+resolved.name);
             }
         }
@@ -9031,6 +9073,15 @@ ResolvedScalarFunction resolveScalarFunction(
                 inputs.push_back(scalarArgumentType(argument, database, engine, evaluator, inputType));
             }
             return resolveTypedScalar(result.name, inputs, call, path, engine, database, sortOrder);
+        }
+        // A legacy projection can still have unbound column names here.
+        // Do not commit to pg_catalog before seeing the actual column
+        // types: a later schema may own an exact overload for those types.
+        if (schema.empty() && !database.empty() && isDeclaredStringTransform(result.name)) {
+            auto pending = resolveGenericStoredScalar(result.name, call, path,
+                engine, database, evaluator, inputType, signatureCallback->second,
+                evaluator.volatility(result.name));
+            if (pending.found) return pending;
         }
     }
     const QueryHostSetReturningProvider* provider=nullptr;
@@ -9403,8 +9454,7 @@ std::string ExprEvaluator::strictStringResultType(const FunctionCallExpr* call,
                                                   StorageEngine* engine) const {
     CatalogManager::QualifiedName name;
     if (!call || !CatalogManager::parseQualifiedName(call->funcName, name, true) ||
-        (name.name != "upper" && name.name != "lower" && name.name != "length" &&
-         name.name != "replace" && name.name != "left" && name.name != "right") || !call->namedArgs.empty() || call->setReturning ||
+        !isDeclaredStringTransform(name.name) || !call->namedArgs.empty() || call->setReturning ||
         call->hasOver || call->distinct ||
         call->filter || !call->orderBy.empty() || !call->aggregateOrderKeys.empty()) return {};
 
@@ -9778,8 +9828,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
              name == "pg_get_constraintdef" || name == "pg_get_indexdef");
         useBoundResult = (substring && *substring == &evaluateTextSubstring) ||
             (e->resolvedResultType == "integer" && callback->second.target<ArrayCardinalityFunction>()) ||
-            ((name == "upper" || name == "lower" || name == "length" || name == "replace" ||
-              name == "left" || name == "right" || name == "starts_with" || name == "strpos" || catalogText) &&
+            ((isDeclaredStringTransform(name) || name == "starts_with" || name == "strpos" || catalogText) &&
              ownsScalarSignatures(name, &callback->second));
     }
     // Polymorphic and unbound calls still infer the type before any argument
@@ -10763,6 +10812,10 @@ static size_t logicalCharacterByteLength(const ExprValue& value) {
         while (length > 0 && value.value[length - 1] == ' ') --length;
     }
     return length;
+}
+
+static std::string_view textArgumentView(const ExprValue& value) {
+    return {value.value.data(), logicalCharacterByteLength(value)};
 }
 
 static std::string textArgumentValue(const ExprValue& value) {
@@ -14750,7 +14803,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
         if (a.size() < 2 || a[0].isNull || a[1].isNull) return ExprValue("text", "", true);
         const int32_t n = parseInt32Argument(a[1]);
         if (n <= 0) return ExprValue("text", "", false);
-        const std::string input = textArgumentValue(a[0]);
+        const auto input = textArgumentView(a[0]);
         // The result of repeating empty text is known after argument
         // validation, regardless of n. Do not perform n empty appends.
         if (input.empty()) return ExprValue("text", "", false);
@@ -14758,10 +14811,16 @@ void ExprEvaluator::registerStatelessBuiltins() {
             throw std::runtime_error(
                 "requested text length exceeds the limit (SQLSTATE 54000)");
         }
-        std::string s;
-        s.reserve(input.size() * static_cast<size_t>(n));
-        for (int32_t i = 0; i < n; ++i) s += input;
-        return ExprValue("text", s, false);
+        const size_t size = input.size() * static_cast<size_t>(n);
+        if (input.size() == 1) return ExprValue("text", std::string(size, input.front()));
+        std::string result;
+        result.reserve(size);
+        result.append(input);
+        // The prefix consists of complete copies. Double it in place,
+        // then copy only the remaining whole repetitions.
+        while (result.size() < size)
+            result.append(result, 0, std::min(result.size(), size - result.size()));
+        return ExprValue("text", std::move(result));
     };
     functions_["reverse"] = [](const std::vector<ExprValue>& a) {
         const bool byteaInput = !a.empty() &&
@@ -14775,21 +14834,24 @@ void ExprEvaluator::registerStatelessBuiltins() {
                 "bytea", ByteaValue::fromBytes(std::move(bytes)).toString(),
                 false);
         }
-        const std::string input = textArgumentValue(a[0]);
-        std::string result;
-        result.reserve(input.size());
-        // Walk validated UTF-8 code points once, from the end. Repeated
-        // character-index lookups would rescan every prefix (quadratic work).
-        // Reverse code points, not bytes or user-perceived grapheme clusters.
-        for (size_t end = input.size(); end > 0;) {
+        const auto input = textArgumentView(a[0]);
+        // Put each code point directly in its final position. Bytea is
+        // handled separately above and never interpreted as UTF-8 here.
+        std::string result(input.size(), '\0');
+        const char* const data = input.data();
+        char* out = result.data();
+        for (size_t end = input.size(); end;) {
             size_t begin = end - 1;
-            while (begin > 0 &&
-                   (static_cast<unsigned char>(input[begin]) & 0xc0) == 0x80)
+            while (begin && (static_cast<unsigned char>(data[begin]) & 0xc0) == 0x80)
                 --begin;
-            result.append(input, begin, end - begin);
+            if (begin + 1 == end) *out++ = data[begin];
+            else {
+                std::memcpy(out, data + begin, end - begin);
+                out += end - begin;
+            }
             end = begin;
         }
-        return ExprValue("text", result, false);
+        return ExprValue("text", std::move(result));
     };
     functions_["ascii"] = [](const std::vector<ExprValue>& a) {
         if (a.empty() || a[0].isNull) return ExprValue("integer", "", true);
@@ -14890,38 +14952,52 @@ void ExprEvaluator::registerStatelessBuiltins() {
     functions_["split_part"] = [](const std::vector<ExprValue>& a) {
         if (a.size() < 3 || a[0].isNull || a[1].isNull || a[2].isNull)
             return ExprValue("text", "", true);
-        const std::string s = textArgumentValue(a[0]);
-        const std::string delim = textArgumentValue(a[1]);
+        const auto s = textArgumentView(a[0]);
+        const auto delim = textArgumentView(a[1]);
         const int64_t n = parseInt32Argument(a[2]);
-        if (n == 0) {
-            throw std::runtime_error(
-                "field position must not be zero (SQLSTATE 22023)");
-        }
+        if (n == 0) throw DbError("22023", "field position must not be zero");
         if (delim.empty())
-            return ExprValue("text", n == 1 || n == -1 ? s : "", false);
+            return ExprValue("text", n == 1 || n == -1 ? std::string(s) : "");
 
-        // Keep only offsets, not every other field. Negative positions use
-        // the same forward, nonoverlapping matches as positive positions:
-        // reverse searching would change e.g. split_part('aaa', 'aa', -1).
+        // A match cannot overlap its neighbour if the first byte never
+        // recurs in the separator. In that case we can seek the last few
+        // fields directly, including an empty field at either end.
+        constexpr auto missing = std::string_view::npos;
+        if (n < 0 && delim.find(delim.front(), 1) == missing) {
+            size_t end = s.size();
+            for (int64_t field = -1;; --field) {
+                const size_t pos = end < delim.size() ? missing :
+                    (delim.size() == 1 ? s.rfind(delim.front(), end - 1)
+                                       : s.rfind(delim, end - delim.size()));
+                if (field == n) {
+                    const size_t begin = pos == missing ? 0 : pos + delim.size();
+                    return ExprValue("text", std::string(s.substr(begin, end - begin)));
+                }
+                if (pos == missing) return ExprValue("text", "");
+                end = pos;
+            }
+        }
+
+        // Potentially overlapping matches must be consumed from the left:
+        // the last field of ('aaa', 'aa') is 'a', not an empty string.
         int64_t wanted = n;
         if (n < 0) {
             int64_t fields = 1;
             size_t begin = 0, end;
-            while ((end = s.find(delim, begin)) != std::string::npos) {
+            while ((end = s.find(delim, begin)) != missing) {
                 ++fields;
                 begin = end + delim.size();
             }
             wanted = fields + n + 1;
-            if (wanted <= 0) return ExprValue("text", "", false);
-            if (n == -1) return ExprValue("text", s.substr(begin), false);
+            if (wanted <= 0) return ExprValue("text", "");
+            if (n == -1) return ExprValue("text", std::string(s.substr(begin)));
         }
         size_t begin = 0;
         for (int64_t field = 1;; ++field) {
             const size_t end = s.find(delim, begin);
             if (field == wanted)
-                return ExprValue("text", s.substr(begin,
-                    end == std::string::npos ? end : end - begin), false);
-            if (end == std::string::npos) return ExprValue("text", "", false);
+                return ExprValue("text", std::string(s.substr(begin, end - begin)));
+            if (end == missing) return ExprValue("text", "");
             begin = end + delim.size();
         }
     };
@@ -14998,14 +15074,37 @@ void ExprEvaluator::registerStatelessBuiltins() {
     functions_["translate"] = [](const std::vector<ExprValue>& a) {
         if (a.size() < 3 || a[0].isNull || a[1].isNull || a[2].isNull)
             return ExprValue("text", "", true);
-        const std::string s = textArgumentValue(a[0]);
-        const std::string from = textArgumentValue(a[1]);
-        const std::string to = textArgumentValue(a[2]);
-        if (s.empty() || from.empty()) return ExprValue("text", s, false);
+        const auto s = textArgumentView(a[0]);
+        const auto from = textArgumentView(a[1]);
+        const auto to = textArgumentView(a[2]);
+        if (s.empty() || from.empty()) return ExprValue("text", std::string(s));
+        // ASCII substitutions cannot hit a byte of a multibyte code point.
+        // Each duplicate consumes its position, but only the first wins.
+        const auto ascii = [](std::string_view text) {
+            for (unsigned char ch : text) if (ch >= 128) return false;
+            return true;
+        };
+        if (ascii(from) && ascii(to.substr(0, from.size()))) {
+            int16_t map[128];
+            std::fill_n(map, 128, -2);
+            for (size_t i = 0; i < from.size(); ++i) {
+                auto& entry = map[static_cast<unsigned char>(from[i])];
+                if (entry == -2) entry = i < to.size() ? to[i] : -1;
+            }
+            std::string out(s.size(), '\0');
+            char* dest = out.data();
+            for (unsigned char ch : s) {
+                const int replacement = ch < 128 ? map[ch] : -2;
+                if (replacement != -1)
+                    *dest++ = static_cast<char>(replacement == -2 ? ch : replacement);
+            }
+            out.resize(static_cast<size_t>(dest - out.data()));
+            return ExprValue("text", std::move(out));
+        }
         // Use the same UTF-8 character boundaries as splitUtf8Characters,
-        // but keep views into these immutable local strings, not one owning
+        // but keep views into these immutable argument strings, not one owning
         // string per input character. Each input character is visited once.
-        const auto nextCharacter = [](const std::string& text, size_t& offset) {
+        const auto nextCharacter = [](std::string_view text, size_t& offset) {
             const size_t begin = offset++;
             while (offset < text.size() &&
                    (static_cast<unsigned char>(text[offset]) & 0xc0) == 0x80)
@@ -15013,24 +15112,40 @@ void ExprEvaluator::registerStatelessBuiltins() {
             return std::string_view(text.data() + begin, offset - begin);
         };
         std::unordered_map<std::string_view, std::string_view> replacements;
+        // A leading byte rules out most characters without hashing. Keep
+        // a pointer to the first mapping for each lead (stable on rehash).
+        // If two keys share a lead, compare the complete UTF-8 sequence.
+        const decltype(replacements)::value_type* first[256]{};
         size_t fromOffset = 0, toOffset = 0;
         while (fromOffset < from.size()) {
             const auto character = nextCharacter(from, fromOffset);
             const auto replacement = toOffset < to.size()
                 ? nextCharacter(to, toOffset) : std::string_view{};
-            // A duplicate FROM character still consumes its TO position;
-            // emplace preserves the FIRST occurrence, including deletion.
-            replacements.emplace(character, replacement);
+            const auto inserted = replacements.emplace(character, replacement);
+            auto& entry = first[static_cast<unsigned char>(character.front())];
+            if (!entry) entry = &*inserted.first;
         }
         std::string out;
+        size_t unchanged = 0;
         for (size_t offset = 0; offset < s.size();) {
+            const auto* entry = first[static_cast<unsigned char>(s[offset])];
+            if (!entry) {
+                ++offset;
+                continue;
+            }
+            const size_t begin = offset;
             const auto character = nextCharacter(s, offset);
-            const auto found = replacements.find(character);
-            const auto replacement = found == replacements.end()
-                ? character : found->second;
-            if (!replacement.empty()) out.append(replacement.data(), replacement.size());
+            if (entry->first != character) {
+                const auto found = replacements.find(character);
+                if (found == replacements.end()) continue;
+                entry = &*found;
+            }
+            if (begin > unchanged) out.append(s.data() + unchanged, begin - unchanged);
+            if (!entry->second.empty()) out.append(entry->second);
+            unchanged = offset;
         }
-        return ExprValue("text", out, false);
+        if (unchanged < s.size()) out.append(s.data() + unchanged, s.size() - unchanged);
+        return ExprValue("text", std::move(out));
     };
     // to_date(text, fmt): parse per the pattern (YYYY/MM/DD widths, literal
     // separators); render the ISO date.
@@ -17165,6 +17280,10 @@ void ExprEvaluator::registerStatelessBuiltins() {
     volatility_["length"] = 'i';
     volatility_["left"] = 'i';
     volatility_["right"] = 'i';
+    volatility_["repeat"] = 'i';
+    volatility_["reverse"] = 'i';
+    volatility_["translate"] = 'i';
+    volatility_["split_part"] = 'i';
     volatility_["array_position"] = 'i';
     volatility_["array_positions"] = 'i';
     volatility_["lower"] = 'i';

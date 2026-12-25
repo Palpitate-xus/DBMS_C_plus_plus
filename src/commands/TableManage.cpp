@@ -52419,13 +52419,16 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
         }
         return publishScalarResult(evaluated);
     }
-    if ((expr.funcName == "left" || expr.funcName == "right") &&
-        expr.funcArgs.size() >= 2) {
+    if (((expr.funcName == "left" || expr.funcName == "right" ||
+          expr.funcName == "repeat") && expr.funcArgs.size() >= 2) ||
+        (expr.funcName == "split_part" && expr.funcArgs.size() >= 3)) {
+        const bool split = expr.funcName == "split_part";
         // Direct SelectExpr callers pass a raw int32 count. SQL statements
         // resolve numeric literals by type (including bigint overloads).
-        const auto& count = expr.funcArgs[1];
+        const auto& count = expr.funcArgs[split ? 2 : 1];
         const auto* session = currentSession();
-        if ((!session || !session->sqlClock.statement) && !count.empty()) {
+        const bool nativeProjection = !session || !session->sqlClock.statement;
+        if (nativeProjection && !count.empty()) {
             const char* end = count.data() + count.size();
             int32_t value;
             const auto parsed = std::from_chars(count.data() + (count.front() == '+'), end, value);
@@ -52448,45 +52451,22 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
             if (valueIsNull || (!engine && value.empty()))
                 nullColumns.insert(tbl.cols[i].dataName);
         }
+        std::string call = expr.funcName + "(" + expr.funcArgs[0] + ",";
+        if (split) call += expr.funcArgs[1] + ",";
+        // Native SelectExpr also accepts a count read from a 64-bit
+        // integer column. Narrow that input with the checked integer
+        // conversion, without changing the column's other uses.
+        const auto column = typeHints.find(count);
+        if (nativeProjection && column != typeHints.end() && column->second == "bigint")
+            call += "CAST(" + count + " AS integer))";
+        else
+            call += count + ")";
         const auto evaluated = dbms::ExprHelper::evalStringWithNulls(
-            expr.funcName + "(" + expr.funcArgs[0] + "," +
-                expr.funcArgs[1] + ")",
-            rowContext, nullColumns, typeHints, dbname,
-            expr.sessionUser, engine, {}, (owningValue!=nullptr || owningDeclaration!=nullptr),nullptr,datumMetadata);
+            call, rowContext, nullColumns, typeHints, dbname, expr.sessionUser, engine,
+            {}, (owningValue != nullptr || owningDeclaration != nullptr), nullptr, datumMetadata);
         if (!evaluated.ok) {
-            throw std::runtime_error(
-                evaluated.error.empty()
-                    ? "failed to evaluate string slice"
-                    : evaluated.error);
-        }
-        return publishScalarResult(evaluated);
-    }
-    if (expr.funcName == "repeat" && expr.funcArgs.size() >= 2) {
-        std::map<std::string, std::string> rowContext;
-        std::map<std::string, std::string> typeHints;
-        std::set<std::string> nullColumns;
-        for (size_t i = 0; i < tbl.len(); ++i) {
-            if(tbl.cols[i].generatedKind=='v')continue;
-            bool valueIsNull = false;
-            const std::string value = engine && !dbname.empty()
-                ? engine->extractColumnValue(
-                      rowBuffer, tbl, i, dbname, true, &valueIsNull)
-                : StorageEngine::extractColumnValueStatic(
-                      rowBuffer, tbl, i);
-            rowContext[tbl.cols[i].dataName] = value;
-            typeHints[tbl.cols[i].dataName] = tbl.cols[i].dataType;
-            if (valueIsNull || (!engine && value.empty()))
-                nullColumns.insert(tbl.cols[i].dataName);
-        }
-        const auto evaluated = dbms::ExprHelper::evalStringWithNulls(
-            "repeat(" + expr.funcArgs[0] + "," + expr.funcArgs[1] + ")",
-            rowContext, nullColumns, typeHints, dbname,
-            expr.sessionUser, engine, {}, (owningValue!=nullptr || owningDeclaration!=nullptr),nullptr,datumMetadata);
-        if (!evaluated.ok) {
-            throw std::runtime_error(
-                evaluated.error.empty()
-                    ? "failed to evaluate repeat"
-                    : evaluated.error);
+            throw std::runtime_error(evaluated.error.empty()
+                ? "failed to evaluate " + expr.funcName : evaluated.error);
         }
         return publishScalarResult(evaluated);
     }
@@ -53355,35 +53335,6 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
             oss << std::tan(d);
             return oss.str();
         } catch (...) { return "0"; }
-    }
-    if (expr.funcName == "split_part" && expr.funcArgs.size() >= 3) {
-        std::map<std::string, std::string> rowContext;
-        std::map<std::string, std::string> typeHints;
-        std::set<std::string> nullColumns;
-        for (size_t i = 0; i < tbl.len(); ++i) {
-            if(tbl.cols[i].generatedKind=='v')continue;
-            bool valueIsNull = false;
-            const std::string value = engine && !dbname.empty()
-                ? engine->extractColumnValue(
-                      rowBuffer, tbl, i, dbname, true, &valueIsNull)
-                : StorageEngine::extractColumnValueStatic(
-                      rowBuffer, tbl, i);
-            rowContext[tbl.cols[i].dataName] = value;
-            typeHints[tbl.cols[i].dataName] = tbl.cols[i].dataType;
-            if (valueIsNull || (!engine && value.empty()))
-                nullColumns.insert(tbl.cols[i].dataName);
-        }
-        const auto evaluated = dbms::ExprHelper::evalStringWithNulls(
-            "split_part(" + expr.funcArgs[0] + "," +
-                expr.funcArgs[1] + "," + expr.funcArgs[2] + ")",
-            rowContext, nullColumns, typeHints, dbname,
-            expr.sessionUser, engine, {}, (owningValue!=nullptr || owningDeclaration!=nullptr),nullptr,datumMetadata);
-        if (!evaluated.ok) {
-            throw std::runtime_error(
-                evaluated.error.empty() ? "failed to evaluate split_part"
-                                        : evaluated.error);
-        }
-        return publishScalarResult(evaluated);
     }
     if (expr.funcName == "gen_random_uuid" || expr.funcName == "uuidv4" ||
         expr.funcName == "uuidv7" ||

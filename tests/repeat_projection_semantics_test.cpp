@@ -61,6 +61,8 @@ int main() {
     schema.append(dbms::makeTextColumn("literal_null", false));
     schema.append(dbms::makeTextColumn("null_text", true));
     schema.append(dbms::makeIntColumn("repeat_count", false, 4));
+    schema.append(dbms::makeIntColumn("large_count", false, 4));
+    schema.append(dbms::makeIntColumn("null_count", true, 4));
     assert(g_engine.createTable(database, schema) == dbms::DBStatus::OK);
 
     dbms::StorageEngine::SqlRow row;
@@ -70,11 +72,15 @@ int main() {
     row["literal_null"] = "NULL";
     row["null_text"] = std::nullopt;
     row["repeat_count"] = "3";
+    row["large_count"] = "2147483648";
+    row["null_count"] = std::nullopt;
     assert(g_engine.insertRow(database, "repeat_projection_values", row) ==
            dbms::DBStatus::OK);
 
     assert(projectRepeat(database, "text_value", "repeat_count") ==
            "ééé");
+    assert(projectRepeat(database, "text_value", "null_count") == "NULL");
+    expectSqlState(database, "large_count", "22003");
     assert(projectRepeat(database, "empty_text", "3").empty());
     assert(projectRepeat(database, "literal_null", "2") == "NULLNULL");
     assert(projectRepeat(database, "null_text", "2") == "NULL");

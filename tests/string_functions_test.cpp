@@ -161,6 +161,38 @@ static void test_text_edges() {
     assert(callFn(fresh, "right", {input, I(1)}).value == "🙂");
 }
 
+static void test_transform_boundaries() {
+    dbms::ExprEvaluator eval;
+    for (const std::string name : {"repeat", "split_part", "reverse", "translate"}) {
+        assert(eval.volatility(name) == 'i');
+        dbms::ExprEvaluator custom;
+        int calls = 0;
+        custom.registerFunction(name, [&](const auto&) { ++calls; return I(17); });
+        assert(callFn(custom, name, {I(3)}).value == "17" && calls == 1);
+    }
+    std::string repeated;
+    for (int i = 0; i < 4097; ++i) repeated += "aé中";
+    assert(callFn(eval, "repeat", {S("aé中"), I(4097)}).value == repeated);
+    assert(callFn(eval, "repeat", {S("a"), I(4097)}).value == std::string(4097, 'a'));
+    assert(callFn(eval, "reverse", {S("a🙂é")}).value == "́e🙂a");
+    assert(callFn(eval, "translate", {S("a中b🙂a"), S("aab"), S("XY")}).value == "X中🙂X");
+    assert(callFn(eval, "translate", {S("a中b🙂a"), S("aab"), S("XYZ")}).value == "X中Z🙂X");
+    for (const std::string separator : {",", "<>", "aa", "aba", "界"}) {
+        const std::string source = separator + "a" + separator + separator + "b" + separator;
+        std::vector<std::string> fields;
+        size_t start = 0, pos;
+        while ((pos = source.find(separator, start)) != std::string::npos) {
+            fields.push_back(source.substr(start, pos - start));
+            start = pos + separator.size();
+        }
+        fields.push_back(source.substr(start));
+        for (size_t i = 0; i < fields.size(); ++i) {
+            const auto index = static_cast<int64_t>(i) - static_cast<int64_t>(fields.size());
+            assert(callFn(eval, "split_part", {S(source), S(separator), I(index)}).value == fields[i]);
+        }
+    }
+}
+
 static void test_split_strpos() {
     dbms::ExprEvaluator eval;
     for (const std::string function : {"left", "right"}) {
@@ -359,6 +391,7 @@ int main() {
     test_pad();
     test_trim_chars();
     test_text_edges();
+    test_transform_boundaries();
     test_split_strpos();
     test_initcap_tohex();
     test_bpchar_text_inputs();
