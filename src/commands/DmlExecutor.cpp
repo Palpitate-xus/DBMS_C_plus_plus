@@ -17,6 +17,7 @@
 #include "commands/TriggerTransitionScope.h"
 #include "commands/StoredRecordArrayPoint.h"
 #include "commands/StoredRowNull.h"
+#include "commands/StoredDomainColumn.h"
 #include "commands/ViewWriteShape.h"
 #include "common/BooleanCodec.h"
 #include "common/DbError.h"
@@ -395,6 +396,31 @@ namespace {
 
 using SqlCell = StorageEngine::SqlCell;
 using SqlRow = StorageEngine::SqlRow;
+
+// Preserve actual array values through the text-based storage boundary.
+// Numeric assignment uses the source element type (e.g. numeric -> int
+// rounds, whereas an unknown string containing a fraction is invalid).
+void prepareDomainElements(ExprValue& value, const Column& target, const std::string& database) {
+    if (!stored_domain::hasDomainElements(target) || value.isNull || !value.compound ||
+        !value.compound->arrayElements) return;
+    const auto& declaration = value.compound->type;
+    if (declaration && declaration->arrayElement &&
+        declaration->arrayElement->qualifiedScalarName == stored_domain::name(target)) return;
+    const auto source = common_type_detail::canonical(value.typeName);
+    if (!common_type_detail::array(source)) return;
+    auto element = source.substr(0, source.size() - 2);
+    if (declaration && declaration->arrayElement)
+        element = compound_value_detail::storageElementType(ExprValue{}, *declaration->arrayElement);
+    if (element == stored_domain::name(target)) return;
+    const auto base = common_type_detail::canonical(target.dataType);
+    if (base == element || common_type_detail::numericRank(base) == 0) return;
+    if (common_type_detail::numericRank(element) == 0)
+        throw DbError("42804", "incompatible array element type for column " + target.dataName);
+    ExprEvaluator converter;
+    converter.setCurrentDB(database);
+    converter.bindScalarFunctions(nullptr, &g_engine);
+    value = converter.convertArrayDomainBase(base + "[]", value);
+}
 
 const std::string& structuredNullValue() {
     // Internal-only marker used by structured DML row snapshots. SQL text
@@ -4129,8 +4155,8 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
     };
     std::vector<InsertInput> pendingRows;
     const auto retainArrayDomainInput = [&](InsertInput& input, size_t index, ExprValue& value) {
-        if (!value.compound || !value.compound->validatedArrayDomainOid ||
-            !(targets[index]->isArray && !targets[index]->domainName.empty())) return;
+        if (!value.compound || !targets[index]->isArray || targets[index]->domainName.empty() ||
+            (!value.compound->validatedArrayDomainOid && !stored_domain::hasDomainElements(*targets[index]))) return;
         input.convertedDomains.emplace(columns[index], std::move(value));
     };
     std::unique_ptr<PreparedQueryCursor> selectCursor;
@@ -4141,6 +4167,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             throw DbError("XX000", "INSERT SELECT lost its structured row width");
         for (size_t i = 0; i < selectedCells.size(); ++i) {
             auto& cell = selectedCells[i];
+            prepareDomainElements(cell, *targets[i], s.currentDB);
             if (!targets[i]->isArray && (targets[i]->dataType == "oid" ||
                 cell.typeName == "inet" || cell.typeName == "cidr"))
                 cell = coerceEvaluatedAssignment(std::move(cell), targets[i]->dataType, s.currentDB);
@@ -4297,6 +4324,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 continue;
             SqlCell value;
             auto result = execution.evaluate(row[i].get(),execution.context());
+            prepareDomainElements(result, *targets[i], s.currentDB);
             if (result.isUnknown()) return false;
             if (!result.isNull) {
                 auto text = stored_regtype_detail::storageText(result);
@@ -5281,7 +5309,7 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
     CapturedVirtualRows virtualRows(table,!stmt.returning.empty());
     std::vector<std::string> columns;
     std::set<std::string> explicitDefaults;
-    std::set<std::string> arrayDomainTargets;
+    std::map<std::string, const Column*> arrayDomainTargets;
     for (const auto& assignment : stmt.setClauses) {
         const auto path = update_target_detail::path(assignment.first);
         const auto column = identifier(path.empty() ? assignment.first : path.front());
@@ -5291,7 +5319,7 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
         if (declaration == table.cols.end())
             throw DbError("42703", "column does not exist: " + column);
         if (declaration->isArray && !declaration->domainName.empty())
-            arrayDomainTargets.insert(column);
+            arrayDomainTargets.emplace(column, &*declaration);
         if (std::find(columns.begin(), columns.end(), column) == columns.end())
             columns.push_back(column);
     }
@@ -5416,11 +5444,28 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
     };
     if (update->whereClause && constantExpression(update->whereClause.get()))
         (void)execution.evaluate(update->whereClause.get(), execution.context());
+    // An unknown string assigned to D[] is one input value for the
+    // statement. Check it even when WHERE matches no rows, and preserve
+    // the checked children so volatile constraints do not run per row.
+    std::map<const Expr*, ExprValue> domainLiterals;
     SqlRow constantUpdates;
     for (auto& assignment : update->setClauses) {
         execution.prepareExpression(assignment.second.get());
         if (constantExpression(assignment.second.get())) {
-            const auto value = execution.evaluate(assignment.second.get(), execution.context());
+            auto value = execution.evaluate(assignment.second.get(), execution.context());
+            const auto* literal = dynamic_cast<const LiteralExpr*>(assignment.second.get());
+            if (literal && literal->typeName.empty() && !literal->value.empty() &&
+                literal->value.front() == '\'' && !value.isNull && !arrayDomainTargets.empty()) {
+                const auto target = arrayDomainTargets.find(identifier(assignment.first));
+                if (target != arrayDomainTargets.end() && stored_domain::hasDomainElements(*target->second) &&
+                    !explicitDefaults.count(target->first)) {
+                    ExprEvaluator converter;
+                    converter.setCurrentDB(s.currentDB);
+                    converter.bindScalarFunctions(nullptr, &g_engine);
+                    value = converter.convertArrayDomainBase(target->second->domainName, value);
+                    domainLiterals.emplace(literal, value);
+                }
+            }
             // Physical input validation also runs for zero matches. NULL is
             // a row-level NOT NULL check, not an error on an empty UPDATE.
             if (!value.isNull) constantUpdates[identifier(assignment.first)] = value.value;
@@ -5499,12 +5544,17 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
         // Each assignment reads the same OLD image. A domain cast retains
         // the converted datum alongside its normal physical input text.
         for (const auto& assignment : update->setClauses) {
-            auto value = execution.evaluate(assignment.second.get(), row);
+            const auto literal = domainLiterals.find(assignment.second.get());
+            auto value = literal == domainLiterals.end()
+                ? execution.evaluate(assignment.second.get(), row) : literal->second;
             const auto target = identifier(assignment.first);
+            const auto domain = arrayDomainTargets.find(target);
+            if (domain != arrayDomainTargets.end())
+                prepareDomainElements(value, *domain->second, s.currentDB);
             effectiveUpdates[target] = value.isNull
                 ? SqlCell{} : SqlCell{stored_regtype_detail::storageText(value)};
-            if (convertedDomains && arrayDomainTargets.count(target) &&
-                value.compound && value.compound->validatedArrayDomainOid)
+            if (convertedDomains && domain != arrayDomainTargets.end() && value.compound &&
+                (value.compound->validatedArrayDomainOid || stored_domain::hasDomainElements(*domain->second)))
                 convertedDomains->emplace(target, std::move(value));
         }
         validateIntervalTargetInputs(table, effectiveUpdates);
@@ -7540,9 +7590,10 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             } else {
                 value = defaultExecution->evaluate(defaultExpressions.at(column.dataName), defaultContext);
             }
+            prepareDomainElements(value, column, s.currentDB);
             cell = value.isNull ? SqlCell{} : SqlCell{stored_regtype_detail::storageText(value)};
-            if (convertedDomains && column.isArray && !column.domainName.empty() &&
-                value.compound && value.compound->validatedArrayDomainOid) {
+            if (convertedDomains && column.isArray && !column.domainName.empty() && value.compound &&
+                (value.compound->validatedArrayDomainOid || stored_domain::hasDomainElements(column))) {
                 convertedDomains->emplace(column.dataName, std::move(value));
             }
         }

@@ -907,7 +907,14 @@ static void loadPhysicalCompoundColumn(ExprValue& cell, const QueryOutputColumn&
         // Older catalog attributes stored element_oid + attndims. The
         // attribute factory has verified the catalog array/element pair.
         // This physical range can mark raw text without a string type guess.
-        if (element && element->kind == DatumKind::Record &&
+        if (element && element->kind == DatumKind::Scalar && !element->enumType &&
+            element->actualOid != element->codecOid && type->actualOid == type->codecOid &&
+            type->actualOid == column.typeOid && !element->qualifiedScalarName.empty()) {
+            // A stored array of domains was checked when written. Keep its
+            // declared element identity for subsequent assignments.
+            if (!compound_value_detail::decodeArrayStorageInput(cell, type))
+                throw DbError("XX001", "could not decode stored array of domains");
+        } else if (element && element->kind == DatumKind::Record &&
             (column.typeOid == type->actualOid || column.typeOid == element->actualOid))
             (void)compound_value_detail::decodeArrayStorageInput(cell, type);
         return;

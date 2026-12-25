@@ -10,6 +10,52 @@ from compat.numeric_type_review import Review
 from copy_binary_protocol_e2e_test import HEADER, TRAILER, integer, row
 
 
+def check_domain_array_copy(review):
+    wire = BinaryCopy(review, 'shipments')
+    sql = wire.command
+    sql('CREATE DOMAIN public.piece AS integer CHECK(VALUE>0)')
+    sql('CREATE DOMAIN public.label AS text NOT NULL')
+    sql('CREATE TABLE shipments(id integer PRIMARY KEY, pieces public.piece[], names public.label[])')
+
+    def oid(name):
+        reply = review.client.simple_query(review.sock, f"SELECT oid FROM pg_type WHERE typname='{name}' AND typtype='d'")
+        rows, state = review.runner.decode_wire_result(reply)[:2]
+        assert not state and len(rows) == 1, reply
+        return int(rows[0][0])
+
+    piece, label = oid('piece'), oid('label')
+    grid = binary_array(piece, [integer(1), None, integer(3), integer(4)], [(2, -1), (2, 4)])
+    names = binary_array(label, [b'NULL', b'', b'a,b', '中文'.encode()])
+    records = [row(integer(1), grid, names), row(integer(2), None, binary_array(label, []))]
+    for extended in (False, True):
+        wire.load(records, extended=extended)
+        wire.export('shipments', records, extended=extended)
+        wire.export('(SELECT id,pieces,names FROM shipments ORDER BY id)', records, extended=extended)
+        wire.export('shipments (names,pieces)', [row(names, grid), row(binary_array(label, []), None)],
+                    width=2, extended=extended)
+        sql('TRUNCATE shipments')
+        for bad, state in [
+                (row(integer(3), binary_array(piece, [integer(0)]), names), '23514'),
+                (row(integer(3), grid, binary_array(label, [None])), '23502')]:
+            wire.load([records[0], bad], extended=extended, state=state)
+            sql('SELECT id FROM shipments', rows=[])
+        # Type numbers assigned in the sender's catalog need not match ours.
+        wire.load([row(integer(4), binary_array(piece + 500, [integer(4)]), None)], extended=extended)
+        wire.export('shipments', [row(integer(4), binary_array(piece, [integer(4)]), None)], extended=extended)
+        sql('TRUNCATE shipments')
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'shipments.bin'
+        path.write_bytes(HEADER + b''.join(records) + TRAILER)
+        sql(f"COPY shipments FROM '{path}' (FORMAT binary)", tag='COPY 2')
+        dest = Path(tmp) / 'export.bin'
+        sql(f"COPY shipments TO '{dest}' (FORMAT binary)", tag='COPY 2')
+        assert dest.read_bytes() == path.read_bytes()
+    sql('DROP TABLE shipments')
+    sql('DROP DOMAIN public.label')
+    sql('DROP DOMAIN public.piece')
+    print('COPY domain element checks', wire.checks)
+
+
 def main():
     review = Review('COPY_BINARY_DOMAIN')
     table = 'dc_' + uuid.uuid4().hex[:12]
@@ -132,6 +178,7 @@ def main():
             command(f"COPY {table} FROM '{path}' (FORMAT csv, ON_ERROR ignore)", tag='COPY 2')
             command(f"SELECT nextval('{seq}')", rows=[['120']])
             command(f'SELECT id FROM {table} WHERE id>8 ORDER BY id', rows=[['9'], ['11']])
+        check_domain_array_copy(review)
         print('COPY_BINARY_DOMAIN passed', wire.checks, 'checks')
     finally:
         if not review.server:

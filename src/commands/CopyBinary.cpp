@@ -1,4 +1,5 @@
 #include "commands/CopyBinary.h"
+#include "commands/StoredDomainColumn.h"
 #include "catalog/systables.h"
 #include "common/GeometryValue.h"
 #include "commands/CopyNetwork.h"
@@ -131,7 +132,8 @@ std::string decodeField(uint32_t oid, std::string_view data, size_t budget);
 } // namespace
 
 std::string decodePostgresBinaryArray(uint32_t element, std::string_view data,
-                                      size_t budget, const BinaryElementReceiver& custom) {
+                                      size_t budget, const BinaryElementReceiver& custom,
+                                      uint32_t declaredElementOid) {
     const auto word = [&]() -> int32_t {
         if (data.size() < 4) throw DbError("08P01", "insufficient data left in message");
         const auto value = signedValue(data.substr(0, 4));
@@ -145,7 +147,8 @@ std::string decodePostgresBinaryArray(uint32_t element, std::string_view data,
     if (flags < 0 || flags > 1) throw DbError("22P03", "invalid array flags");
     const auto wireOid = static_cast<uint32_t>(word());
     // Only built-in identifiers are portable between PostgreSQL installations.
-    if (wireOid < 10000 && wireOid != element)
+    const auto expected = declaredElementOid ? declaredElementOid : element;
+    if (wireOid < 10000 && expected < 10000 && wireOid != expected)
         throw DbError("42804", "binary data has an unexpected array element type");
 
     std::vector<sql_array_text::Dimension> dimensions(rank);
@@ -359,9 +362,31 @@ bool validateBinaryCopyTypes(CopyPlan& plan) {
     return true;
 }
 
-bool bindBinaryCopyTable(CopyPlan& plan, const TableSchema& table) {
+bool bindBinaryDomainElements(CopyPlan& plan, const DatumTypePtr& type) {
+    if (!type || type->kind != DatumKind::Array || !type->actualOid ||
+        type->actualOid != type->codecOid || !type->arrayElement) return false;
+    const auto& element = *type->arrayElement;
+    if (!element.actualOid || element.actualOid == element.codecOid ||
+        element.kind != DatumKind::Scalar || element.enumType ||
+        element.qualifiedScalarName.empty()) return false;
+    plan.domainElementOids.resize(plan.columnTypeOids.size() + 1);
+    plan.domainElementOids.back() = element.actualOid;
+    plan.columnTypeOids.push_back(arrayOid(element.codecOid));
+    return true;
+}
+
+bool bindBinaryCopyTable(CopyPlan& plan, const TableSchema& table,
+                         StorageEngine& engine, const std::string& database) {
+    DatumMetadataContextPtr metadata;
     for (const size_t index : plan.columnIndexes) {
         const auto& column = table.cols[index];
+        if (stored_domain::hasDomainElements(column)) {
+            if (!metadata) metadata = engine.prepareDatumMetadataContext(database, plan.physicalTable);
+            const auto found = metadata->columns.find(column.dataName);
+            if (found == metadata->columns.end() || !bindBinaryDomainElements(plan, found->second))
+                throw DbError("XX001", "binary COPY lost its domain array declaration");
+            continue;
+        }
         // Storage uses float and double for SQL real and double precision.
         auto name = column.dataType;
         if (column.isArray && name.size() >= 2 && name.compare(name.size() - 2, 2, "[]") == 0)
@@ -425,7 +450,7 @@ void appendBinaryCopyField(std::string& output, const CopyPlan& plan, size_t ind
         return;
     }
     std::vector<uint8_t> bytes;
-    if (!encodePostgresBinaryValue(oid, value, bytes))
+    if (!encodePostgresBinaryValue(oid, value, bytes, plan.domainElementOid(index)))
         throw DbError("22P03", "could not encode binary COPY field");
     if (bytes.size() > kMaxCopyRecordBytes) throw DbError("54000", "COPY field too large");
     appendWord(output, bytes.size());
@@ -499,7 +524,8 @@ bool CopyBinaryInput::decodeToken(std::string_view data) {
         case Stage::Value: {
             const auto oid = plan_.columnTypeOids.at(fields_.size());
             if (const auto element = postgresBinaryArrayElement(oid)) {
-                auto literal = decodePostgresBinaryArray(element, data, kMaxCopyRecordBytes - expandedBytes_);
+                auto literal = decodePostgresBinaryArray(element, data, kMaxCopyRecordBytes - expandedBytes_,
+                    {}, plan_.domainElementOid(fields_.size()));
                 expandedBytes_ += literal.size();
                 fields_.push_back({std::move(literal)});
             } else {

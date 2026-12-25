@@ -49,6 +49,12 @@ struct CopyPlan {
     bool binary = false;
     const CopyEncoding* encoding = nullptr; // Immutable built-in page, shared by aliases.
     std::vector<uint32_t> columnTypeOids;
+    // Binary COPY uses builtin codecs. An array of domains additionally
+    // transmits the actual domain OID in the array header.
+    std::vector<uint32_t> domainElementOids;
+    uint32_t domainElementOid(size_t index) const {
+        return index < domainElementOids.size() ? domainElementOids[index] : 0;
+    }
     // Physical offsets in COPY column order. Only ordinary stored address
     // columns with the current fixed-width layout can use these directly.
     std::vector<std::optional<size_t>> networkOffsets;

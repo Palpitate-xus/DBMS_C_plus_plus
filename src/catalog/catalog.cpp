@@ -694,10 +694,18 @@ std::map<std::string, std::string> CatalogManager::domainColumns(
     for (const auto& attribute : attributes_) {
         if (attribute.attrelid != relationOid || attribute.attnum <= 0 || attribute.attisdropped) continue;
         const auto* type = findTypeUnlocked(attribute.atttypid);
+        const bool array = type && type->typtype == 'b' && type->typcategory == 'A' && type->typelem;
+        if (array) {
+            const auto* element = findTypeUnlocked(type->typelem);
+            if (!element || element->typtype != 'd') continue;
+            if (type->typnamespace != element->typnamespace || element->typarray != type->oid)
+                throw DbError("XX001", "domain array column has an inconsistent element identity");
+            type = element;
+        }
         if (!type || type->typtype != 'd') continue;
         const auto* domainNamespace = findNamespaceUnlocked(type->typnamespace);
         if (!domainNamespace) throw DbError("XX001", "domain catalog namespace is missing");
-        result.emplace(attribute.attname, quote(domainNamespace->nspname) + "." + quote(type->typname));
+        result.emplace(attribute.attname, quote(domainNamespace->nspname) + "." + quote(type->typname) + (array ? "[]" : ""));
     }
     return result;
 }

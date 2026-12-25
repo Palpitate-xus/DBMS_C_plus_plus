@@ -8,7 +8,8 @@ inline constexpr std::string_view binaryCopyHeader("PGCOPY\n\377\r\n\0\0\0\0\0\0
 inline constexpr std::string_view binaryCopyTrailer("\377\377", 2);
 
 // Bind actual declaration types before opening the file or sending Copy*Response.
-bool bindBinaryCopyTable(CopyPlan&, const TableSchema&);
+bool bindBinaryCopyTable(CopyPlan&, const TableSchema&, StorageEngine&, const std::string& database);
+bool bindBinaryDomainElements(CopyPlan&, const DatumTypePtr&);
 bool validateBinaryCopyTypes(CopyPlan&);
 void appendStoredNetworkField(std::string& output, const CopyPlan& plan, size_t index,
                               std::string_view row, bool isNull);

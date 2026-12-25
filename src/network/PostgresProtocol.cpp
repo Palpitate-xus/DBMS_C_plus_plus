@@ -226,7 +226,8 @@ bool appendSimpleArrayElement(uint32_t oid, std::string_view value,
 }
 
 bool encodeBinaryArray(const std::string& value, const PgColumnDescription& column,
-                       uint32_t elementOid, std::vector<uint8_t>& encoded) {
+                       uint32_t elementOid, std::vector<uint8_t>& encoded,
+                       uint32_t declaredElementOid = 0) {
     // parseFlat validates the complete shape once. The spans borrow from
     // value, including for multidimensional arrays and quoted text.
     const auto array = sql_array_text::parseFlat(value);
@@ -234,7 +235,7 @@ bool encodeBinaryArray(const std::string& value, const PgColumnDescription& colu
     if (array.elements.size() > limit / 4) return false;
     appendRawUInt32(encoded, static_cast<uint32_t>(array.dimensions.size()));
     appendRawUInt32(encoded, array.hasNull ? 1 : 0);
-    appendRawUInt32(encoded, elementOid);
+    appendRawUInt32(encoded, declaredElementOid ? declaredElementOid : elementOid);
     for (const auto& dimension : array.dimensions) {
         appendRawUInt32(encoded, static_cast<uint32_t>(dimension.length));
         appendRawUInt32(encoded, static_cast<uint32_t>(dimension.lower));
@@ -496,10 +497,14 @@ bool encodeBinaryValue(const std::string& value, const PgColumnDescription& colu
 } // namespace
 
 bool encodePostgresBinaryValue(uint32_t typeOid, const std::string& value,
-                               std::vector<uint8_t>& encoded) {
+                               std::vector<uint8_t>& encoded, uint32_t declaredElementOid) {
     PgColumnDescription column;
     column.typeOid = typeOid;
     encoded.clear();
+    if (declaredElementOid) {
+        const auto element = postgresBinaryArrayElement(typeOid);
+        return element && encodeBinaryArray(value, column, element, encoded, declaredElementOid);
+    }
     return encodeBinaryValue(value, column, encoded);
 }
 

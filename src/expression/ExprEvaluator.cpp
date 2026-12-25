@@ -7289,9 +7289,13 @@ ExprValue ExprEvaluator::evalResolvedCast(const Expr* inputExpression, const Exp
         }
         if(!compound_value_detail::owningElements(v) && !common_type_detail::array(sourceArrayType))
             preserveBitmap=false; // a true scalar textual input constructs a fresh array
-        const auto characterLimit = domainBaseArrayInput
-            ? parseCharacterCastSpec(elementTarget) : CharacterCastSpec{};
-        const auto bitLimit = domainBaseArrayInput ? parseBitCastSpec(elementTarget) : BitCastSpec{};
+        const auto domain = qualifiedArray && !items.empty()
+            ? scalarDomainArrayInput(elementType, currentDB_, sqlValueEngine_) : std::nullopt;
+        const auto& inputDeclaration = domain ? domain->base.inputType : elementTarget;
+        const bool checkInputLength = domainBaseArrayInput || (domain && textInput);
+        const auto characterLimit = checkInputLength
+            ? parseCharacterCastSpec(inputDeclaration) : CharacterCastSpec{};
+        const auto bitLimit = checkInputLength ? parseBitCastSpec(inputDeclaration) : BitCastSpec{};
         // The array declaration already chose its builtin element. Resolving
         // the bare name again would allow search_path to change its identity.
         const bool builtin = targetOid != 0;
@@ -7300,18 +7304,7 @@ ExprValue ExprEvaluator::evalResolvedCast(const Expr* inputExpression, const Exp
             (resolvedInput == "integer" || resolvedInput == "smallint" || resolvedInput == "bigint");
         const auto width = resolvedInput == "smallint" ? IntegerCastTarget::SmallInt :
                            resolvedInput == "bigint" ? IntegerCastTarget::BigInt : IntegerCastTarget::Integer;
-        const auto domain = qualifiedArray && !items.empty()
-            ? scalarDomainArrayInput(elementType, currentDB_, sqlValueEngine_) : std::nullopt;
         for(auto& input:items) {
-            if (domain) {
-                if (input.typeName != elementType) {
-                    input = evalResolvedCast(nullptr, input, domain->ancestry.baseType,
-                        domain->base.inputType, false, &domain->base.typeName);
-                    domain->engine.validateScalarDomainValue(domain->database, domain->ancestry, input);
-                    input.typeName = elementType;
-                }
-                continue;
-            }
             if (plainText) {
                 input.typeName = "text";
                 continue;
@@ -7330,14 +7323,23 @@ ExprValue ExprEvaluator::evalResolvedCast(const Expr* inputExpression, const Exp
                 const auto boundary = utf8ByteAt(input.value, characterLimit.length);
                 if (std::any_of(input.value.begin() + boundary, input.value.end(),
                                 [](char character) { return character != ' '; }))
-                    throw DbError("22001", "value too long for array domain element type " + elementTarget);
+                    throw DbError("22001", "value too long for array domain element type " + inputDeclaration);
             }
             if (!input.isNull && bitLimit.hasLength && !isIntegerTypeName(input.typeName)) {
                 const auto bits = castToBitString(input, parseBitCastSpec("bit varying"));
                 if (!bitLimit.varying && bits.value.size() != bitLimit.length)
-                    throw DbError("22026", "bit string length does not match array domain element type " + elementTarget);
+                    throw DbError("22026", "bit string length does not match array domain element type " + inputDeclaration);
                 if (bitLimit.varying && bits.value.size() > bitLimit.length)
-                    throw DbError("22001", "bit string too long for array domain element type " + elementTarget);
+                    throw DbError("22001", "bit string too long for array domain element type " + inputDeclaration);
+            }
+            if (domain) {
+                if (input.typeName != elementType) {
+                    input = evalResolvedCast(nullptr, input, domain->ancestry.baseType,
+                        domain->base.inputType, false, &domain->base.typeName);
+                    domain->engine.validateScalarDomainValue(domain->database, domain->ancestry, input);
+                    input.typeName = elementType;
+                }
+                continue;
             }
             if (walPositions) {
                 input = castPgLsn(input, input.typeName);

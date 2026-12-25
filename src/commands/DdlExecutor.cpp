@@ -2,6 +2,7 @@
 #include "commands/DomainCheck.h"
 #include "catalog/SystemAttributeDeclaration.h"
 #include "catalog/declared_type.h"
+#include "commands/StoredDomainColumn.h"
 #include "catalog/DatumMetadataFactory.h"
 #include "catalog/FormatType.h"
 // ============================================================================
@@ -1340,13 +1341,20 @@ static PgAttributeRow catalogAttributeForColumn(
     }
     if (!column.domainName.empty()) {
         CatalogManager::QualifiedName domain;
-        if (!CatalogManager::parseQualifiedName(column.domainName, domain))
+        if (!CatalogManager::parseQualifiedName(stored_domain::name(column), domain, true))
             throw DbError("XX001", "invalid persisted domain identity");
         const auto ns = cat.getNamespaceByName(domain.schema.empty() ? "public" : domain.schema);
         const auto type = ns ? cat.getTypeByName(domain.name, ns->oid) : std::nullopt;
         if (!type || type->typtype != 'd')
             throw DbError("XX001", "domain has no catalog identity");
         attribute.atttypid = type->oid;
+        if (stored_domain::hasDomainElements(column)) {
+            const auto array = cat.getType(type->typarray);
+            if (!array || array->typelem != type->oid || array->typnamespace != ns->oid ||
+                array->typtype != 'b' || array->typcategory != 'A' || !array->typisdefined)
+                throw DbError("XX001", "domain array has no matching catalog identity");
+            attribute.atttypid = array->oid;
+        }
     }
     auto declaredType = cat.getType(attribute.atttypid);
     if (!declaredType) throw DbError("XX001", "column has no declared catalog type");
@@ -1375,7 +1383,7 @@ static PgAttributeRow catalogAttributeForColumn(
     attribute.attlen = column.isArray ? static_cast<int16_t>(-1) : declaredType->typlen;
     // A domain's own array envelope is described by pg_type.typbasetype /
     // typndims. This column was declared D, not D[].
-    attribute.attndims = column.isArray && column.domainName.empty() ? 1 : 0;
+    attribute.attndims = column.isArray && !stored_domain::inheritsDefault(column) ? 1 : 0;
     attribute.atttypmod = -1;
     if (column.dataType == "interval" || column.dataType == "numeric" ||
         column.dataType == "time" || column.dataType == "timetz" ||
@@ -6072,6 +6080,7 @@ SchemaNamespaceResult dropSchemaNamespace(StorageEngine& engine,
             if (type.typtype != 'd' || !droppedTypes.count(type.typbasetype) ||
                 droppedTypes.count(type.oid)) continue;
             droppedTypes.insert(type.oid);
+            if (type.typarray) droppedTypes.insert(type.typarray);
             additionalDomains.push_back(type.oid);
             expanded = true;
         }
@@ -6135,7 +6144,7 @@ SchemaNamespaceResult dropSchemaNamespace(StorageEngine& engine,
             const auto& column = table.cols[i];
             if (column.domainName.empty()) continue;
             CatalogManager::QualifiedName domain;
-            if (!CatalogManager::parseQualifiedName(column.domainName, domain, true))
+            if (!CatalogManager::parseQualifiedName(stored_domain::name(column), domain, true))
                 return {DBStatus::CORRUPTED_DATA, "invalid physical column domain identity", {}};
             if (!domainIdentities.count({domain.schema.empty() ? "public" : domain.schema, domain.name}) ||
                 columnIdentities.count({physical, column.dataName})) continue;
@@ -6401,12 +6410,17 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
     if (!dbname.empty()) {
         domain = g_engine.resolveDomainAncestry(dbname, cd.typeName);
         if (!domain.name.empty()) {
-            if (!cd.typeMods.empty() || cd.isArray) {
-                error = "domain modifiers/arrays are not supported (SQLSTATE 0A000)";
+            if (!cd.typeMods.empty()) {
+                error = "domain modifiers are not supported (SQLSTATE 0A000)";
                 return false;
             }
             domainName = domain.name;
             ColumnDef domainType = SQLParser::parseTypeSpecification(domain.baseType);
+            if (cd.isArray) {
+                if (domainType.isArray)
+                    throw DbError("0A000", "arrays of domains over arrays are not supported");
+                domainName += "[]";
+            }
             if (domainType.isArray) {
                 // The physical array belongs inside this domain, not to an
                 // extra array-of-domain suffix on the column declaration.
@@ -6416,7 +6430,7 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
                 DatumMetadataFactory factory(snapshot);
                 (void)factory.builtinArrayDomain(declared.typeOid, base.typeOid);
             }
-            storageArray = domainType.isArray;
+            storageArray = cd.isArray || domainType.isArray;
             baseType = toLower(domainType.typeName);
             domainTypeMods = std::move(domainType.typeMods);
         }
@@ -6755,8 +6769,8 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
     // layout; replacing dataType with "varchar" made two independent enum
     // types with the same labels indistinguishable after CREATE TABLE.
     if (!enumTypeName.empty()) col.dataType = enumTypeName;
-    if (!domainName.empty()) {
-        col.domainName = domainName;
+    col.domainName = domainName;
+    if (stored_domain::inheritsDefault(col)) {
         if (!cd.defaultValue) {
             col.defaultOrigin = Column::DefaultOrigin::Domain;
             col.defaultValue = domain.hasDefault ? domain.defaultValue : "";
@@ -7668,7 +7682,7 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             Column c = srcSchema.cols[i];
             if (!lc.includingDefaults && c.defaultOrigin != Column::DefaultOrigin::Domain) {
                 c.defaultValue.clear();
-                c.defaultOrigin = c.domainName.empty() ? Column::DefaultOrigin::LegacyFrozen : Column::DefaultOrigin::Domain;
+                c.defaultOrigin = stored_domain::inheritsDefault(c) ? Column::DefaultOrigin::Domain : Column::DefaultOrigin::LegacyFrozen;
             }
             if (!lc.includingConstraints) {
                 c.checkExpr.clear();
@@ -11960,7 +11974,8 @@ bool DdlExecutor::executeDropDomain(const DropStmt* stmt, Session& s) {
         bool dependent = false;
         for (const auto& child : snapshot.types) dependent = dependent || child.typbasetype == domainOid;
         for (const auto& attribute : snapshot.attributes)
-            dependent = dependent || (!attribute.attisdropped && attribute.atttypid == domainOid);
+            dependent = dependent || (!attribute.attisdropped &&
+                (attribute.atttypid == domainOid || (type->typarray && attribute.atttypid == type->typarray)));
         if (dependent) throw DbError(stmt->cascade ? "0A000" : "2BP01",
             stmt->cascade ? "dependent domain CASCADE is not supported" : "cannot drop domain because objects depend on it");
     }

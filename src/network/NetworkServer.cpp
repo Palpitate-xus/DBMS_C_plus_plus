@@ -1840,7 +1840,7 @@ struct ProtocolPhysicalSource {
     std::vector<Projection> projections;
     std::set<Oid> scalarEnumOids;
     std::set<Oid> namedRecordOids;
-    std::map<Oid, Oid> namedRecordArrayOids;
+    std::map<Oid, Oid> declaredArrayOids;
 };
 
 class ProtocolSchemaColumnLookup {
@@ -1991,12 +1991,16 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
                             // A legacy column may have the element OID.
                             const auto* element = type->typtype == 'c' ? type : findType(type->typelem);
                             const auto* array = element == type ? findType(type->typarray) : type;
+                            if (element && array && element->typtype == 'd' &&
+                                element->typarray == array->oid && element->typnamespace == array->typnamespace &&
+                                array->typtype == 'b' && array->typcategory == 'A' && array->typsend == 2401)
+                                result.declaredArrayOids.emplace(type->oid, array->oid);
                             if (element && array && isNamedRecordArray(*array, *element) &&
                                 std::any_of(catalog.relations.begin(), catalog.relations.end(), [&](const auto& owner) {
                                     return owner.oid == element->typrelid && owner.reltype == element->oid &&
                                         owner.relkind == 'c';
                                 }))
-                                result.namedRecordArrayOids.emplace(type->oid, array->oid);
+                                result.declaredArrayOids.emplace(type->oid, array->oid);
                         }
                         if (!type || type->typtype != 'd') break;
                         if (ancestry.size() >= 64 || !ancestry.insert(type->oid).second ||
@@ -2676,9 +2680,9 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
                     field.typeOid = attribute.atttypid;
                     field.typeMod = attribute.atttypmod;
                 }
-                if (column.isArray && column.domainName.empty()) {
-                    const auto array = source.namedRecordArrayOids.find(attribute.atttypid);
-                    if (array != source.namedRecordArrayOids.end()) {
+                if (column.isArray) {
+                    const auto array = source.declaredArrayOids.find(attribute.atttypid);
+                    if (array != source.declaredArrayOids.end()) {
                         if (!physicalDeclaredOutput) physicalDeclaredOutput.emplace(result.columns.size());
                         auto& field = (*physicalDeclaredOutput)[columnIndex];
                         field.typeOid = array->second;
@@ -6361,7 +6365,7 @@ bool validateCopyPlan(CopyPlan& plan, Session& session, TableSchema& table) {
 }
 
 bool bindCopyColumnOptions(CopyPlan& plan, const TableSchema& table,
-        const PreparedQueryCursor* cursor) {
+        const PreparedQueryCursor* cursor, const std::string& database) {
     if (cursor) return bindCopyQueryColumns(plan, *cursor);
     if (plan.binary) {
         if (plan.systemPgType) {
@@ -6370,7 +6374,7 @@ bool bindCopyColumnOptions(CopyPlan& plan, const TableSchema& table,
                 plan.columnTypeOids.push_back(mapBuiltinTypeNameToOid(types[index].type));
             return validateBinaryCopyTypes(plan);
         }
-        return bindBinaryCopyTable(plan, table);
+        return bindBinaryCopyTable(plan, table, g_engine, database);
     }
     const bool outputHeader = plan.header && plan.direction == CopyDirection::To;
     if (!outputHeader && !plan.matchHeader && plan.forceQuote.names.empty() &&
@@ -8324,7 +8328,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             }
             if (planValid) {
                 planValid = false;
-                planValid = bindCopyColumnOptions(plan, table, queryCursor.get());
+                planValid = bindCopyColumnOptions(plan, table, queryCursor.get(), session.currentDB);
             }
         } catch (const DbError& error) {
             copyError(plan, error.sqlState(), error.message());

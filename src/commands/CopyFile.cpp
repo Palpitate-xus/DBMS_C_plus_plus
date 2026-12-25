@@ -10,9 +10,9 @@
 
 namespace dbms {
 
-void bindCopyFileColumns(CopyPlan& plan, const TableSchema& table) {
+void bindCopyFileColumns(CopyPlan& plan, const TableSchema& table, StorageEngine& engine, const std::string& database) {
     if (!selectCopyColumns(plan, table)) throw DbError(plan.sqlState, plan.error);
-    if (plan.binary && !bindBinaryCopyTable(plan, table))
+    if (plan.binary && !bindBinaryCopyTable(plan, table, engine, database))
         throw DbError(plan.sqlState, plan.error);
     for (const auto index : plan.columnIndexes)
         plan.columnNames.push_back(table.cols[index].dataName);

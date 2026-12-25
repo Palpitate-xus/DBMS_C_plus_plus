@@ -5411,7 +5411,7 @@ static bool handleCopy(const string& sql, Session& s) {
     if (!g_engine.tableExists(s.currentDB, plan.physicalTable))
         throw dbms::DbError("42P01", "relation does not exist: " + plan.relation);
     const auto tbl = g_engine.getTableSchema(s.currentDB, plan.physicalTable);
-    dbms::bindCopyFileColumns(plan, tbl);
+    dbms::bindCopyFileColumns(plan, tbl, g_engine, s.currentDB);
     if (plan.whereSql) dbms::bindCopyPredicate(plan, g_engine, s, tbl, target.temporary);
     if (importing) {
         if (g_engine.inTransaction() && g_engine.isReadOnly() &&

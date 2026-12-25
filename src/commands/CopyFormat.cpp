@@ -825,6 +825,8 @@ bool bindCopyQueryColumns(CopyPlan& plan, const PreparedQueryCursor& cursor) {
         // Use the bound domain's base codec even for empty results. Keep
         // the original declaration on the cursor for expression evaluation.
         const auto& type = column.typeMetadata;
+        if (plan.binary && type && type->actualOid == column.typeOid &&
+            bindBinaryDomainElements(plan, type)) continue;
         const bool domain = type && type->actualOid == column.typeOid &&
                             type->codecOid && type->codecOid != type->actualOid;
         plan.columnTypeOids.push_back(domain ? type->codecOid : column.typeOid);

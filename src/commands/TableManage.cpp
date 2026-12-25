@@ -96,6 +96,7 @@
 #include "catalog/CatalogService.h"
 #include "catalog/DatumMetadataFactory.h"
 #include "catalog/declared_type.h"
+#include "commands/StoredDomainColumn.h"
 #include "catalog/type_catalog.h"
 #include "catalog/namespace_catalog.h"
 #include "catalog/description_catalog.h"
@@ -1489,6 +1490,7 @@ struct ArrayDomainCheck {
 };
 
 struct ArrayDomainProgram {
+    std::optional<StorageEngine::DomainAncestry> elements;
     std::string name;
     DatumTypePtr declaration;
     std::string baseDeclaration;
@@ -1589,6 +1591,10 @@ DomainInputCheck checkArrayDomainProgram(const std::string& database,
     return std::nullopt;
 }
 
+DomainInputCheck checkScalarDomainInput(StorageEngine&, const std::string&,
+        const StorageEngine::DomainAncestry&, const Column&, const std::string&,
+        bool, LocalExpressionSyntax&);
+
 // Own the same copied declaration for all assignments of this operation. The
 // catalog is fetched lazily, so ordinary mutations keep their existing path.
 class StoredArrayDomainChecks {
@@ -1607,8 +1613,19 @@ class StoredArrayDomainChecks {
         if (retained == convertedInputs->end()) return nullptr;
         const auto& input = retained->second;
         const auto& payload = input.compound;
-        if (input.isNull != isNull || !payload ||
-            !sameArrayCodec(payload->type, program.declaration) ||
+        if (input.isNull != isNull || !payload) return nullptr;
+        if (program.elements) {
+            // A directly projected column carries the actual array identity.
+            // Casts can instead carry the checked type on each owning child.
+            if (sameArrayCodec(payload->type, program.declaration) &&
+                payload->type->actualOid == program.declaration->actualOid) return &input;
+            if (!payload->arrayElements) return nullptr;
+            const auto& name = program.declaration->arrayElement->qualifiedScalarName;
+            if (!name.empty() && std::all_of(payload->arrayElements->begin(), payload->arrayElements->end(),
+                [&](const auto& item) { return item.typeName == name; })) return &input;
+            return nullptr;
+        }
+        if (!sameArrayCodec(payload->type, program.declaration) ||
             payload->validatedArrayDomainOid != program.declaration->actualOid ||
             payload->type->actualOid != program.declaration->actualOid) return nullptr;
         return &input;
@@ -1627,7 +1644,20 @@ public:
             StorageEngine* engine, const DatumMetadataContextPtr& existing) {
         if (!column.isArray || column.generatedKind == 'v') return;
         if (!metadata_) metadata_ = existing ? existing : engine->prepareDatumMetadataContext(database, table);
-        auto program = prepareArrayDomainProgram(ancestry, *metadata_);
+        ArrayDomainProgram program;
+        if (stored_domain::hasDomainElements(column)) {
+            const auto element = metadata_->declaration(ancestry.name, 0);
+            program.declaration = metadata_->declaration(column.domainName, 0);
+            if (!element || !hasArrayCodec(program.declaration) ||
+                program.declaration->arrayElement->actualOid != element->actualOid ||
+                program.declaration->arrayElement->codecOid != element->codecOid ||
+                SQLParser::parseTypeSpecification(ancestry.baseType).isArray)
+                throw DbError("XX001", "domain array column lost its scalar element declaration");
+            program.elements = ancestry;
+            program.baseDeclaration = ancestry.baseType + "[]";
+        } else {
+            program = prepareArrayDomainProgram(ancestry, *metadata_);
+        }
         const auto field = metadata_->columns.find(column.dataName);
         if (field == metadata_->columns.end() || !sameArrayCodec(field->second, program.declaration) ||
             field->second->actualOid != program.declaration->actualOid)
@@ -1652,6 +1682,54 @@ public:
             ExprValue("unknown", value, false)).value;
     }
 
+    bool retainsElements(size_t index, const Column& column, const std::string& raw,
+            const StorageEngine::OwningSqlRow& converted) const {
+        const auto& program = programs_.at(index);
+        const auto* value = retainedInput(program, column.dataName, false, &converted);
+        return value && compound_value_detail::owningElements(*value) &&
+            stored_regtype_detail::storageText(*value) == raw;
+    }
+
+    // For integer domains, read and check each element before converting
+    // the next. An earlier constraint violation beats a later bad integer.
+    // Keep the checked datum through the second validation pass. Triggers
+    // that replace the column also discard this datum.
+    bool convertIntegerElements(size_t index, const Column& column, std::string& raw,
+            const std::string& database, StorageEngine* engine,
+            StorageEngine::OwningSqlRow& converted) {
+        const auto& program = programs_.at(index);
+        const auto codec = program.declaration->arrayElement->codecOid;
+        const unsigned bits = codec == 21 ? 16 : codec == 23 ? 32 : codec == 20 ? 64 : 0;
+        if (!bits || !program.elements) return false;
+        const auto flat = sql_array_text::parseFlat(raw);
+        std::vector<DatumArrayDimension> dims;
+        for (const auto& dim : flat.dimensions) dims.push_back({dim.length, dim.lower});
+        std::vector<ExprValue> items;
+        items.reserve(flat.elements.size());
+        for (const auto& field : flat.elements) {
+            if ((items.size() & 127U) == 0) checkForQueryInterrupt();
+            const auto item = field.decode();
+            std::string text;
+            if (item) {
+                const auto parsed = parsePostgresIntegerText(*item, bits);
+                if (parsed.error == IntegerTextError::InvalidSyntax)
+                    throw DbError("22P02", "invalid input syntax for type " + column.dataType + ": " + *item);
+                if (parsed.error == IntegerTextError::OutOfRange)
+                    throw DbError("22003", "value out of range for type " + column.dataType + ": " + *item);
+                text = std::to_string(parsed.value);
+            }
+            if (auto error = checkScalarDomainInput(*engine, database, *program.elements,
+                    column, text, !item, syntax()))
+                throw DbError(error->state, error->message);
+            items.emplace_back(program.declaration->arrayElement->qualifiedScalarName, std::move(text), !item);
+        }
+        raw = compound_value_detail::render(items, dims);
+        ExprValue input(column.domainName, raw, false);
+        compound_value_detail::attach(input, std::move(items), std::move(dims), program.declaration);
+        converted.insert_or_assign(column.dataName, std::move(input));
+        return true;
+    }
+
     bool retainsNullAssignment(size_t index, const std::string& column, const std::string& finalValue,
             const StorageEngine::OwningSqlRow& convertedInputs) const {
         const auto program = programs_.find(index);
@@ -1665,6 +1743,17 @@ public:
             const std::string& raw, bool isNull, const std::string& database,
             StorageEngine* engine) {
         const auto& program = programs_.at(index);
+        if (program.elements) {
+            if (isNull) return std::nullopt;
+            const auto flat = sql_array_text::parseFlat(raw);
+            for (const auto& field : flat.elements) {
+                auto item = field.decode();
+                if (auto failure = checkScalarDomainInput(*engine, database, *program.elements,
+                        column, item.value_or(""), !item, syntax()))
+                    return failure;
+            }
+            return std::nullopt;
+        }
         ExprValue value(program.inputType, isNull ? std::string{} : raw, isNull);
         value.collation = column.resolvedCollation.empty() ? column.collation : column.resolvedCollation;
         if (!isNull && stored_regtype_detail::scalarType(column.dataType)) {
@@ -1683,7 +1772,7 @@ public:
             const StorageEngine::OwningSqlRow* convertedInputs = nullptr,
             const std::map<size_t, StorageEngine::SqlCell>* checkedCopyDomains = nullptr) {
         for (const auto& [index, program] : programs_) {
-            if (program.checks.empty() || (assigned && !assigned->count(index))) continue;
+            if ((!program.elements && program.checks.empty()) || (assigned && !assigned->count(index))) continue;
             const auto& column = table.cols[index];
             const auto raw = values.find(column.dataName);
             if (raw == values.end())
@@ -22764,6 +22853,7 @@ void StorageEngine::writeSchema(std::ostream& out, const TableSchema& tbl) {
             out.setstate(std::ios::failbit); return;
         }
         hasDefaultOrigins = hasDefaultOrigins || origin == Column::DefaultOrigin::Domain ||
+            stored_domain::hasDomainElements(tbl.cols[i]) ||
             (origin == Column::DefaultOrigin::Column && !tbl.cols[i].domainName.empty());
     }
     // Old readers reject B before consuming it rather than treating an
@@ -23556,7 +23646,7 @@ TableSchema StorageEngine::readSchema(std::istream& in, const std::string& table
                 (tbl.cols[i].defaultOrigin == Column::DefaultOrigin::Domain && tbl.cols[i].domainName.empty())) return {};
             if (!tbl.cols[i].domainName.empty()) {
                 CatalogManager::QualifiedName domain;
-                if (!CatalogManager::parseQualifiedName(tbl.cols[i].domainName,domain,true) || domain.name.empty()) return {};
+                if (!CatalogManager::parseQualifiedName(stored_domain::name(tbl.cols[i]),domain,true) || domain.name.empty()) return {};
             }
         }
     }
@@ -27067,7 +27157,7 @@ DBStatus StorageEngine::alterTableGenerationExpression(const std::string& dbname
         if (expression.empty()) {
             target->generatedKind = 0;
             target->defaultValue.clear();
-            target->defaultOrigin = target->domainName.empty()
+            target->defaultOrigin = !stored_domain::inheritsDefault(*target)
                 ? Column::DefaultOrigin::LegacyFrozen : Column::DefaultOrigin::Domain;
         }
         target->generatedExpr = expression;
@@ -29251,7 +29341,7 @@ DBStatus StorageEngine::alterTableDropDefault(const std::string& dbname,
     }
 
     tbl.cols[colIdx].defaultValue.clear();
-    tbl.cols[colIdx].defaultOrigin = tbl.cols[colIdx].domainName.empty()
+    tbl.cols[colIdx].defaultOrigin = !stored_domain::inheritsDefault(tbl.cols[colIdx])
         ? Column::DefaultOrigin::LegacyFrozen : Column::DefaultOrigin::Domain;
     if (!writeSchemaFile(dbname, tablename, tbl)) {
         lockManager_.unlock(tablename);
@@ -33092,10 +33182,8 @@ TableSchema StorageEngine::getTableSchema(const std::string& dbname,
         return {};
     }
     const auto withDomainIdentity = [&](TableSchema schema) {
-        // domainName was never serialized by the binary schema format. Its
-        // durable identity is the real pg_attribute domain OID; reconstruct
-        // only this logical field from copied catalog metadata on every path,
-        // including a schema cache hit, without modifying physical bytes.
+        // Older schema formats may not contain domainName. Recover the logical
+        // declaration from pg_attribute on cache hits as well as cold reads.
         if (schema.len() == 0 || !catalogService_) return schema;
         const auto domains = catalogService_->domainColumns(dbname, tablename);
         for (size_t i = 0; i < schema.len(); ++i) {
@@ -35683,9 +35771,9 @@ DBStatus StorageEngine::insertInternal(
             const auto& column = tbl.cols[i];
             if (column.domainName.empty()) continue;
             if (!lookup) lookup.emplace(dbname);
-            auto domain = lookup->resolve(column.domainName);
+            auto domain = lookup->resolve(stored_domain::name(column));
             if (domain.name.empty()) throw DbError("XX001", "column domain metadata is missing");
-            domainRequired[i] = domain.notNull;
+            domainRequired[i] = !stored_domain::hasDomainElements(column) && domain.notNull;
             arrayDomainChecks.add(i, column, domain, dbname, tablename, this, generatedMetadata);
             if (copyInput && !column.isArray) {
                 if (column.hasStoredDomainCheck && copyInput->tableChecks &&
@@ -36413,6 +36501,12 @@ DBStatus StorageEngine::insertInternal(
         // Domain conversion preserves the real base-type input failure.
         // The same pass also covers defaults and post-trigger values.
         if (arrayDomain && hasValue && !isNullMarker) {
+            if (stored_domain::hasDomainElements(col)) {
+                if (arrayDomainChecks.retainsElements(i, col, val, convertedDomains)) return DBStatus::OK;
+                if ((!copyInput || !copyInput->rejectedField) &&
+                    arrayDomainChecks.convertIntegerElements(i, col, it->second, dbname, this, convertedDomains))
+                    return DBStatus::OK;
+            }
             actualValues[col.dataName] = arrayDomainChecks.convertBaseInput(i, val, dbname, this);
             return DBStatus::OK;
         }
@@ -36690,6 +36784,8 @@ DBStatus StorageEngine::insertInternal(
     std::map<size_t, SqlCell> checkedCopyDomains;
     const auto checkCopyDomain = [&](size_t i, const std::string& value, bool isNull) -> DomainInputCheck {
         const auto& column = tbl.cols[i];
+        if (stored_domain::hasDomainElements(column) && !isNull &&
+            arrayDomainChecks.retainsElements(i, column, value, convertedDomains)) return std::nullopt;
         if (column.isArray)
             return arrayDomainChecks.checkInput(i, column, value, isNull, dbname, this);
         return checkScalarDomainInput(*this, dbname, copyScalarDomains.at(i), column, value, isNull,
@@ -43327,9 +43423,9 @@ DBStatus StorageEngine::updateInternal(
     for (size_t i = 0; i < tbl.len(); ++i) {
         const auto& column = tbl.cols[i];
         if (column.domainName.empty()) continue;
-        const auto domain = resolveDomainAncestry(dbname, column.domainName);
+        const auto domain = resolveDomainAncestry(dbname, stored_domain::name(column));
         if (domain.name.empty()) throw DbError("XX001", "column domain metadata is missing");
-        domainRequired[i] = domain.notNull;
+        domainRequired[i] = !stored_domain::hasDomainElements(column) && domain.notNull;
         arrayDomainChecks.add(i, column, domain, dbname, tablename, this, generatedMetadata);
     }
 
@@ -49240,8 +49336,20 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                             typeName = type.typname;
                             if (type.typcategory == 'A' && type.typelem != INVALID_OID) {
                                 arrayType = true;
-                                for (const auto& element : catalog.types)
-                                    if (element.oid == type.typelem) { typeName = element.typname; break; }
+                                for (const auto& element : catalog.types) {
+                                    if (element.oid != type.typelem) continue;
+                                    typeName = element.typname;
+                                    // Keep the catalog OIDs in physicalDatum, but describe the
+                                    // cell in the same builtin vocabulary as the heap reader.
+                                    if (element.typtype == 'd') {
+                                        const auto declared = physicalDatum(attribute);
+                                        if (!hasArrayCodec(declared) || declared->arrayElement->actualOid != element.oid)
+                                            throw DbError("XX001", "array column has no scalar domain codec");
+                                        typeName = compound_value_detail::storageElementType(
+                                            ExprValue{}, *declared->arrayElement);
+                                    }
+                                    break;
+                                }
                             }
                             break;
                         }
