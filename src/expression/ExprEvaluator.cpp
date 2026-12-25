@@ -39,6 +39,7 @@
 #include "array_type.h"
 #include "SqlPattern.h"
 #include "function_namespace.h"
+#include "commands/RoutineStore.h"
 #include "common/QueryHostProvider.h"
 #include "expression/QueryFunctionType.h"
 #include "common/Config.h"
@@ -9156,6 +9157,37 @@ struct BoundScalarRoutine {
     }
 };
 
+// A quoted sequence name can prefer a stored text overload even with
+// pg_catalog first. Only skip namespace filtering if no routine files
+// exist for this name anywhere on the path. The normal signature resolver
+// still validates the regclass literal against the current catalog.
+bool onlyBuiltinSequenceCandidate(StorageEngine& engine, const std::string& database,
+    const std::string& name, const FunctionCallExpr& call, const std::vector<std::string>& inputs,
+    const std::vector<std::string>& path) {
+    if (name != "nextval" && name != "currval" && name != "setval" &&
+        name != "pg_sequence_last_value") return false;
+    if (inputs.empty() || inputs.front() != "unknown" || !call.namedArgs.empty() ||
+        call.hasOver || hasAggregateSyntax(call)) return false;
+    if (name == "setval") {
+        if ((inputs.size() != 2 && inputs.size() != 3) ||
+            (inputs[1] != "integer" && inputs[1] != "bigint") ||
+            (inputs.size() == 3 && inputs[2] != "boolean")) return false;
+    } else if (inputs.size() != 1) return false;
+    const auto* literal = dynamic_cast<const LiteralExpr*>(call.args.front().get());
+    if (!literal || literal->preparedSubquery || literal->arraySubquery ||
+        !literal->typeName.empty() || !isQuotedString(literal->value) ||
+        !engine.databaseExists(database)) return false;
+
+    // Require the transaction itself to own the lock through conversion.
+    // A short-lived fence cannot protect the following catalog read.
+    const auto ownership = engine.catalogReadOwnership(database);
+    if (!ownership.mayReadCurrentFiles || ownership.lifetime) return false;
+    const RoutineStore routines(database);
+    return std::none_of(path.begin(), path.end(), [&](const auto& ns) {
+        return ns != "pg_catalog" && routines.mayHaveCandidates(ns, name);
+    });
+}
+
 ResolvedScalarFunction resolveScalarFunction(
     const ExprEvaluator& evaluator, const FunctionCallExpr* call,
     const std::string& database, StorageEngine* engine,
@@ -9232,6 +9264,9 @@ ResolvedScalarFunction resolveScalarFunction(
                 auto builtin = leadingConcreteBuiltin(result.name, inputs, *call);
                 if (builtin.found) return builtin;
             }
+            if (schema.empty() && onlyBuiltinSequenceCandidate(*engine, database, result.name,
+                                                                 *call, inputs, path))
+                return resolveTypedScalar(result.name, inputs, call, {"pg_catalog"}, engine, database);
             if (schema.empty()) filterFunctionNamespaces(*engine, database, path);
             return resolveTypedScalar(result.name, inputs, call, path, engine, database, sortOrder);
         }

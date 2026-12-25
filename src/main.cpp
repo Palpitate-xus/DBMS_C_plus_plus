@@ -24633,8 +24633,9 @@ static bool handlePreparedCaseQuery(const StatementSyntax& statementSyntax,Sessi
                 if(origin.size()>=4 && dbms::SQLParser::toLower(origin[0])=="abs" &&
                    origin[1]=="(" && origin.back()==")")return true;
             }
-            const bool resolved=routineMetadata.hasScalarFunction(call,&g_engine);
-            if(resolved && routineMetadata.scalarFunctionIdentity(call,&g_engine).rfind("stored",0)==0)return true;
+            const auto declaration = routineMetadata.scalarDeclaration(call, &g_engine);
+            const bool resolved = declaration.has_value();
+            if (resolved && declaration->identity.rfind("stored", 0) == 0) return true;
             // A real stored name with a nonmatching signature still needs
             // whole-query binding. The legacy source-free path would evaluate
             // its arguments before discovering the arity mismatch at callUDF.

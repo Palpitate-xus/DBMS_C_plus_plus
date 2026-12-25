@@ -249,6 +249,18 @@ std::optional<StoredRoutine> RoutineStore::legacy(const std::string& schema,
     return value;
 }
 
+bool RoutineStore::mayHaveCandidates(const std::string& schema, const std::string& name) const {
+    const auto possible = [](const std::filesystem::path& file) {
+        std::error_code error;
+        return std::filesystem::exists(file, error) || error;
+    };
+    if (schema.empty() || schema.size() > 63 || schema.find('\0') != std::string::npos ||
+        name.empty() || name.size() > 63 || name.find('\0') != std::string::npos) return true;
+    if (possible(overloadDirectory(database_, schema, name))) return true;
+    const auto old = legacyPath(schema, name);
+    return old && possible(*old);
+}
+
 std::vector<StoredRoutine> RoutineStore::candidates(const std::string& schema,
     const std::string& name) const {
     const auto folder = overloadDirectory(database_, schema, name);

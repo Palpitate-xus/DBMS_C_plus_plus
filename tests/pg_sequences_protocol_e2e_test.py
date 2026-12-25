@@ -199,6 +199,49 @@ def check_wire_parameters(w):
     w.command('DROP SEQUENCE pv_arg', 'DROP SEQUENCE')
 
 
+def check_legacy_function(server, w):
+    # A text overload from the older on-disk format must be visible even
+    # when there is no V3 routine folder. No real sequence has this name.
+    root = Path(server['dir']) / 'info' / '.funcs'
+    contents = b'PARAMS2:1:x4:text\nSELECT 500::bigint\ni\nsql\nRETURNS:bigint\nSTRICT:0\n'
+    for schema, folder in [('public', root), ('pv_shop', root / '.namespaces' / 'pv_shop')]:
+        folder.mkdir(parents=True, exist_ok=True)
+        file = folder / 'nextval.func'
+        with file.open('xb') as out:
+            out.write(contents)
+        try:
+            w.command(f'SET search_path TO {schema}', 'SET')
+            w.query("SELECT nextval('pv_no_legacy_sequence')", rows=[['500']])
+            assert file.read_bytes() == contents
+        finally:
+            file.unlink()
+        w.query("SELECT nextval('pv_no_legacy_sequence')", tag=None, state='42P01')
+        w.command('RESET search_path', 'RESET')
+
+
+def check_routine_path(w):
+    w.command('CREATE SEQUENCE pv_route START 81', 'CREATE SEQUENCE')
+    w.query("SELECT nextval('pv_route')", rows=[['81']])
+    w.command('CREATE FUNCTION pv_shop.nextval(text) RETURNS bigint LANGUAGE SQL '
+              'AS $$ SELECT 501::bigint $$', 'CREATE FUNCTION')
+    w.command('CREATE FUNCTION pv_shop.setval(text, integer) RETURNS bigint LANGUAGE SQL '
+              'AS $$ SELECT 502::bigint $$', 'CREATE FUNCTION')
+    w.command('SET search_path TO pv_absent, public, pv_shop', 'SET')
+    w.query("SELECT nextval('pv_not_a_sequence')", rows=[['501']])
+    w.query("SELECT setval('pv_route', 42)", rows=[['502']])
+    w.query("SELECT pg_catalog.nextval('pv_route')", rows=[['82']])
+    w.command('SET search_path TO public', 'SET')
+    w.query("SELECT nextval('pv_route')", rows=[['83']])
+    w.query("SELECT nextval('pv_not_a_sequence')", tag=None, state='42P01')
+    w.command('SET search_path TO pv_shop, pg_catalog, public', 'SET')
+    w.query("SELECT nextval('pv_route')", rows=[['501']])
+    w.command('DROP FUNCTION pv_shop.nextval(text)', 'DROP FUNCTION')
+    w.command('DROP FUNCTION pv_shop.setval(text, integer)', 'DROP FUNCTION')
+    w.query("SELECT nextval('pv_route')", rows=[['84']])
+    w.command('RESET search_path', 'RESET')
+    w.command('DROP SEQUENCE pv_route', 'DROP SEQUENCE')
+
+
 def check_blocks(first, second):
     first.command('CREATE SEQUENCE pv_block START 7 INCREMENT 3 CACHE 4', 'CREATE SEQUENCE')
 
@@ -279,6 +322,9 @@ def main():
             w = Wire(r.client, r.sock, ext)
             check_derived_limits(w)
             check_sequence_arguments(w)
+            if r.server:
+                check_legacy_function(r.server, w)
+            check_routine_path(w)
             check(w, view_oid, owner, None)
             w.query("SELECT sequencename, data_type::oid, last_value FROM pg_sequences "
                     "WHERE sequencename IN ('pv_bill_num_seq','pv_bill_id_seq') ORDER BY sequencename",

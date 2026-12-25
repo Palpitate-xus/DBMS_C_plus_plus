@@ -49270,6 +49270,11 @@ static const QueryHostSetReturningProvider* preparedSetReturningRole(
 bool StorageEngine::ownsPreparedSetReturningCall(const std::string& dbname,
     const FunctionCallExpr* function) const {
     ExprEvaluator evaluator;evaluator.setCurrentDB(dbname);
+    // This is a routing probe, not the binder. A scalar overload can
+    // shadow a provider, but cannot turn another name into a provider.
+    CatalogManager::QualifiedName name;
+    if (!function || !CatalogManager::parseQualifiedName(function->funcName, name, true) ||
+        !queryHostSetReturningProvider(name.name)) return false;
     return preparedSetReturningRole(evaluator,function,this)!=nullptr;
 }
 

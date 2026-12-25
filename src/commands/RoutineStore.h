@@ -35,6 +35,9 @@ public:
         const std::filesystem::path&, const std::string&, const std::string&)>;
 
     explicit RoutineStore(std::filesystem::path database, LegacyReader legacy = {});
+    // A negative answer rules out both storage formats. An uncertain
+    // filesystem result leaves error handling to normal candidate lookup.
+    bool mayHaveCandidates(const std::string& schema, const std::string& name) const;
     std::vector<StoredRoutine> candidates(const std::string& schema,
                                           const std::string& name) const;
     std::vector<std::string> names(const std::string& schema) const;

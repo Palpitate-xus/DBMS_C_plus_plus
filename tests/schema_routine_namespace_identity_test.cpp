@@ -5,6 +5,7 @@
 #include "test_utils.h"
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 extern dbms::StorageEngine g_engine;
@@ -36,6 +37,21 @@ int main() {
     const auto qualified = store.path("app_aux", "bump", {23});
     assert(dotted != qualified && std::filesystem::is_regular_file(dotted));
     assert(!std::filesystem::exists(qualified));
+    assert(store.mayHaveCandidates("public", "app_aux.bump"));
+    assert(!store.mayHaveCandidates("app_aux", "bump"));
+    // A lookup may skip a namespace only if both storage formats are
+    // absent. Do not decode a legacy file just to test its presence.
+    const auto root = g_engine.dbPath(db) / ".funcs";
+    for (const std::string schema : {"public", "app_aux"}) {
+        const auto dir = schema == "public" ? root : root / ".namespaces" / schema;
+        std::filesystem::create_directories(dir);
+        const auto file = dir / "nextval.func";
+        assert(!store.mayHaveCandidates(schema, "nextval"));
+        std::ofstream(file) << "legacy";
+        assert(store.mayHaveCandidates(schema, "nextval"));
+        std::filesystem::remove(file);
+        assert(!store.mayHaveCandidates(schema, "nextval"));
+    }
     // The original API call omitted its argument type. An explicitly
     // typed text overload can coexist with it in public. Repeating that
     // same SQL declaration must fail without replacing either overload.
