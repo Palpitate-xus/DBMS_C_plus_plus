@@ -32023,10 +32023,6 @@ static bool checkedSub(int64_t lhs, int64_t rhs, int64_t& result) {
     return !__builtin_sub_overflow(lhs, rhs, &result);
 }
 
-static bool checkedMul(int64_t lhs, int64_t rhs, int64_t& result) {
-    return !__builtin_mul_overflow(lhs, rhs, &result);
-}
-
 static void sequencePredecessor(int64_t value, int64_t increment,
                                 int64_t& predecessor) {
     // Equality is an explicit exhausted marker when value-increment is not
@@ -32879,36 +32875,19 @@ int64_t StorageEngine::nextvalWithIdentity(const std::string& dbname,
         exhausted = false;
     }
 
-    auto allocateBatch = [&](int64_t from) {
-        // Allocate 'cache' values starting from 'from' in the direction of increment.
-        int64_t count = 0;
-        int64_t delta = 0;
-        int64_t end = 0;
-        if (!checkedSub(info.cache, 1, count) ||
-            !checkedMul(count, info.increment, delta) ||
-            !checkedAdd(from, delta, end)) {
-            return std::optional<int64_t>{
-                (info.increment > 0) ? info.maxValue : info.minValue};
-        }
-        if (info.increment > 0) {
-            if (end > info.maxValue) end = info.maxValue;
-        } else {
-            if (end < info.minValue) end = info.minValue;
-        }
-        return std::optional<int64_t>{end};
-    };
-
-    auto needAllocation = [&]() {
-        if (info.increment > 0) return nextValue > lastAllocated;
-        return nextValue < lastAllocated;
-    };
-
-    if (needAllocation()) {
-        const auto end = allocateBatch(nextValue);
-        if (!end) {
-            throw DbError("2200H", "sequence allocation overflow");
-        }
-        lastAllocated = *end;
+    // The reservation ends on a reachable value, not necessarily on the
+    // declared bound. ALTER uses this position to compute its new cursor.
+    // Widen before multiplying or subtracting: either distance can exceed
+    // INT64_MAX. Only a shortened final batch needs division.
+    const bool ascending = info.increment > 0;
+    if (!callState.called || (ascending ? nextValue > lastAllocated : nextValue < lastAllocated) ||
+        (nextValue == lastAllocated && callState.lastValue != lastAllocated)) {
+        const __int128 step = info.increment;
+        const __int128 limit = ascending ? info.maxValue : info.minValue;
+        __int128 end = nextValue + step * (info.cache - 1);
+        if (ascending ? end > limit : end < limit)
+            end = nextValue + ((limit - nextValue) / step) * step;
+        lastAllocated = static_cast<int64_t>(end);
     }
 
     callState = {lastAllocated, true, true};

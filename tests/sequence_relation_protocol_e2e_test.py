@@ -25,6 +25,26 @@ def check_binary(test):
     test.query("SELECT oid FROM pg_class WHERE relname='sr_read'", [[str(fields[0][1])]], [26])
 
 
+def check_bounds(test):
+    # A reservation can only end on an actual element of the progression.
+    # ALTER invalidates the cache and starts at that endpoint plus the new step.
+    cases = [
+        ('START 1 INCREMENT 4 MAXVALUE 10 CACHE 5', 1, 9, 1),
+        ('START -1 INCREMENT -4 MINVALUE -10 CACHE 5', -1, -9, -1),
+        ('START 9223372036854775802 INCREMENT 4 CACHE 3', 9223372036854775802, 9223372036854775806, 1),
+        ('START -9223372036854775802 INCREMENT -4 MINVALUE -9223372036854775808 CACHE 3',
+         -9223372036854775802, -9223372036854775806, -1),
+        ('START 2 INCREMENT 3 MAXVALUE 10 CYCLE CACHE 7', 2, 8, 1),
+    ]
+    for options, first, last, step in cases:
+        test.query('CREATE SEQUENCE sr_bound ' + options)
+        test.query("SELECT nextval('sr_bound')", [[str(first)]], [20])
+        test.query('SELECT last_value,is_called FROM sr_bound', [[str(last), 't']], [20, 16])
+        test.query('ALTER SEQUENCE sr_bound INCREMENT BY ' + str(step))
+        test.query("SELECT nextval('sr_bound')", [[str(last + step)]], [20])
+        test.query('DROP SEQUENCE sr_bound')
+
+
 def main():
     test = Review('sequence_relation')
     q = test.query
@@ -42,6 +62,8 @@ def main():
         # neither consume another value nor discard the reservation.
         q(read, [['30', 't']], [20, 16])
         check_binary(test)
+        test.parameter('SELECT is_called FROM sr_read WHERE last_value=$1',
+                       ['30'], [20], [['t']], [16])
         q("SELECT nextval('sr_read')", [['24']], [20])
         q(read, [['30', 't']], [20, 16])
         q('SELECT last_value FROM sr_read WHERE is_called', [['30']], [20])
@@ -51,9 +73,12 @@ def main():
         q('SELECT * FROM sr_read FOR UPDATE', state='42809')
         q('SELECT * FROM sr_read FOR SHARE', state='42809')
         q('CREATE ROLE ' + role)
+        q('GRANT USAGE ON SEQUENCE sr_read TO ' + role)
         q('SET ROLE ' + role)
         q(read, state='42501')
+        q(read + ' LIMIT 0', state='42501')
         q('RESET ROLE')
+        q('REVOKE USAGE ON SEQUENCE sr_read FROM ' + role)
         q('GRANT SELECT ON SEQUENCE sr_read TO ' + role)
         q('SET ROLE ' + role)
         q(read, [['30', 't']], [20, 16])
@@ -110,7 +135,8 @@ def main():
         q('DROP TABLE sr_read')
         q('DROP SEQUENCE sr_other.renamed')
         q('DROP SCHEMA sr_other')
-        test.complete(71)
+        check_bounds(test)
+        test.complete(105)
     finally:
         test.close()
 
