@@ -71922,6 +71922,7 @@ StorageEngine::DomainInfo DomainLookup::find(const std::string& name) const {
 
 StorageEngine::DomainAncestry DomainLookup::resolve(const std::string& name) const {
     DomainAncestry result;
+    if (declaredTypeKeyword(name)) return result;
     DomainInfo current = find(name);
     if (current.name.empty()) return result;
     result.name = current.name;
@@ -71940,7 +71941,9 @@ StorageEngine::DomainAncestry DomainLookup::resolve(const std::string& name) con
         if (current.defaultResolved) mayInheritDefault = false;
         result.domains.push_back(current);
         const auto base = SQLParser::parseTypeSpecification(current.baseType);
-        DomainInfo parent = find(base.typeName);
+        // A domain declared over numeric(8,2), for example, must keep
+        // that builtin even after a domain named "numeric" is created.
+        DomainInfo parent = declaredTypeKeyword(base.typeName) ? DomainInfo{} : find(base.typeName);
         if (parent.name.empty()) {
             result.baseType = current.baseType;
             return result;

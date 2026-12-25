@@ -36,13 +36,11 @@ inline std::string quotedTypeIdentifier(const std::string& name) {
     return result + '"';
 }
 
-// A copied catalog generation owns named declarations; syntax aliases select
-// catalog builtins. No routine/value/row is consulted to resolve a type.
-inline DeclaredTypeBinding resolveDeclaredTypeName(const std::string& spelling,
-    const CatalogManager::MetadataSnapshot* catalog,const Session* session,
-    const DeclaredTypeNamespace* frozenNamespace = nullptr) {
-    auto declaration=SQLParser::parseTypeSpecification(spelling);
-    const auto low=SQLParser::toLower(declaration.typeName);
+// SQL grammar keywords bind to pg_catalog even when a same-named
+// quoted domain is visible. Keep domain ancestry and cast lookup in sync.
+inline const std::string* declaredTypeKeyword(const std::string& spelling) {
+    if (spelling.empty() || spelling.front() == '"' || spelling.find('.') != std::string::npos)
+        return nullptr;
     static const std::map<std::string,std::string> syntaxAliases={
         {"integer","int4"},{"int","int4"},{"smallint","int2"},{"bigint","int8"},
         {"boolean","bool"},{"real","float4"},{"double precision","float8"},
@@ -51,9 +49,21 @@ inline DeclaredTypeBinding resolveDeclaredTypeName(const std::string& spelling,
         {"numeric","numeric"},{"decimal","numeric"},{"dec","numeric"},
         {"time","time"},{"timestamp","timestamp"},{"interval","interval"}
     };
+    const auto syntax = syntaxAliases.find(SQLParser::toLower(spelling));
+    return syntax == syntaxAliases.end() ? nullptr : &syntax->second;
+}
+
+// A copied catalog generation owns named declarations; syntax aliases select
+// catalog builtins. No routine/value/row is consulted to resolve a type.
+inline DeclaredTypeBinding resolveDeclaredTypeName(const std::string& spelling,
+    const CatalogManager::MetadataSnapshot* catalog,const Session* session,
+    const DeclaredTypeNamespace* frozenNamespace = nullptr) {
+    auto declaration=SQLParser::parseTypeSpecification(spelling);
     CatalogManager::QualifiedName requested;
-    const auto syntax=syntaxAliases.find(low);
-    if(syntax!=syntaxAliases.end()) {requested.schema="pg_catalog";requested.name=syntax->second;}
+    if (const auto* keyword = declaredTypeKeyword(declaration.typeName)) {
+        requested.schema = "pg_catalog";
+        requested.name = *keyword;
+    }
     else if(!CatalogManager::parseQualifiedName(declaration.typeName,requested,true))
         throw DbError("42601","invalid declared type name");
     DeclaredTypeBinding result;
@@ -104,9 +114,16 @@ inline DeclaredTypeBinding resolveDeclaredTypeName(const std::string& spelling,
                     ?builtinInput(type,catalog->types)
                     :quotedTypeIdentifier(schema)+"."+quotedTypeIdentifier(type.typname);
                 if(result.typeName.empty())result.typeName=quotedTypeIdentifier(schema)+"."+quotedTypeIdentifier(type.typname);
+                // A generated array name (including one moved out of the
+                // way by later DDL) denotes the same domain[] declaration.
+                if (type.typtype == 'b' && type.typcategory == 'A' && type.typelem && modifierOwner &&
+                    modifierOwner->typtype == 'd' && modifierOwner->typarray == type.oid &&
+                    modifierOwner->typnamespace == type.typnamespace)
+                    result.typeName = quotedTypeIdentifier(schema) + "." +
+                        quotedTypeIdentifier(modifierOwner->typname) + "[]";
                 if(declaration.isArray) {
                     Oid arrayOid=type.typarray;
-                    if(!arrayOid)for(const auto& candidate:catalog->types)
+                    if(!arrayOid && type.typtype != 'd')for(const auto& candidate:catalog->types)
                         if(candidate.typnamespace==namespaceOid && candidate.typname=="_"+type.typname && candidate.typcategory=='A') {arrayOid=candidate.oid;break;}
                     if(!arrayOid)throw DbError("42704","array type for declared type does not exist");
                     result.typeOid=arrayOid;

@@ -1,4 +1,5 @@
 #include "expression/BitwiseOperator.h"
+#include "expression/ArrayConstructorTarget.h"
 #include "expression/NumericScaleFunctions.h"
 #include "executor/TemporalWindowRange.h"
 #include "catalog/SystemCatalogRows.h"
@@ -2518,8 +2519,16 @@ public:
         }
         case ExprType::ArrayExpr: {
             auto* array = static_cast<ArrayExpr*>(node.get());
-            if (arrayContext.size()>=2 && arrayContext.compare(arrayContext.size()-2,2,"[]")==0)
-                array->elementType = ExprHelper::canonicalResultTypeName(arrayContext.substr(0,arrayContext.size()-2));
+            std::string castBase;
+            QueryOutputColumn targetArray;
+            if (array_detail::isArray(arrayContext)) {
+                array->elementType = array_detail::elementType(arrayContext);
+                if (metadata.declaredType &&
+                    !declaredTypeKeyword(arrayContext.substr(0, arrayContext.size() - 2))) {
+                    targetArray = metadata.declaredType(arrayContext);
+                    castBase = array_detail::bindConstructorElement(*array, targetArray.typeMetadata);
+                }
+            }
             std::vector<std::string> types;
             for (auto& element : array->elements) {
                 auto type = expression(element,scopes,arrayContext);
@@ -2528,19 +2537,21 @@ public:
                     type=ExprHelper::inferValuesResultType(literal->value);
                 types.push_back(type);
             }
+            array_detail::useConstructorBase(types, array->elementType, castBase);
             array->nestedElements=std::any_of(types.begin(),types.end(),array_detail::isArray);
             if(!types.empty()) (void)array_detail::commonElement(types);
             if (array->elementType.empty()) {
                 array->elementType=array_detail::commonElement(types);
             }
             if(!arrayContext.empty())for(const auto& type:types)
-                array_detail::checkExplicitElementCast(type,array->elementType);
+                array_detail::checkExplicitElementCast(type, castBase.empty() ? array->elementType : castBase);
             if(!arrayContext.empty() && std::any_of(types.begin(),types.end(),[](const auto& input) {
                     const auto type=ExprHelper::canonicalResultTypeName(input);
                     return type=="integer" || type=="bigint";
                 })) {
-                const auto target=metadata.declaredType?metadata.declaredType(arrayContext).typeOid:
-                    resolveDeclaredTypeName(arrayContext,nullptr,nullptr).typeOid;
+                const auto target = targetArray.typeOid ? targetArray.typeOid :
+                    (metadata.declaredType ? metadata.declaredType(arrayContext).typeOid :
+                        resolveDeclaredTypeName(arrayContext, nullptr, nullptr).typeOid);
                 if(target==1561) {
                     const auto declaration=SQLParser::parseTypeSpecification(arrayContext);
                     for(size_t i=0;i<types.size();++i) {
@@ -2563,13 +2574,15 @@ public:
                 }
             }
             for (size_t i=0;i<array->elements.size();++i) {
-                validateArrayConstant(array->elements[i].get(),array->elementType);
+                // A domain CHECK may call volatile functions. Only its base
+                // codec may validate a literal before execution.
+                validateArrayConstant(array->elements[i].get(), castBase.empty() ? array->elementType : castBase);
                 // Each nested constructor contributes an array-valued child.
                 const auto target = array->elementType +
                     std::string(array->nestedElements ? "[]" : "");
                 if (pg_lsn_cast_detail::positionArray(arrayContext)) {
                     pg_lsn_cast_detail::validate(types[i], target);
-                } else if (metadata.assignmentInput) {
+                } else if (metadata.assignmentInput && castBase.empty()) {
                     metadata.assignmentInput({"array element",target},array->elements[i].get(),types[i]);
                 }
             }

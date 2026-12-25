@@ -6904,6 +6904,34 @@ ExprValue ExprEvaluator::convertArrayDomainBase(const std::string& declaration, 
     return evalCast(nullptr, RowContext{}, input, declaration, true);
 }
 
+namespace {
+// Resolve the scalar declaration once per array, but evaluate its CHECKs
+// once per converted element in input order. Nothing survives this cast.
+struct ScalarDomainArrayInput {
+    StorageEngine& engine;
+    std::string database;
+    StorageEngine::DomainAncestry ancestry;
+    DeclaredTypeBinding base;
+};
+
+std::optional<ScalarDomainArrayInput> scalarDomainArrayInput(
+        const std::string& element, const std::string& database, StorageEngine* owner) {
+    if (element.empty() || element.front() != '"' || element.find("\".\"") == std::string::npos)
+        return std::nullopt;
+    auto& engine = owner ? *owner : g_engine;
+    const auto* session = currentSession();
+    const auto db = database.empty() && session ? session->currentDB : database;
+    if (db.empty()) return std::nullopt;
+    auto ancestry = engine.resolveDomainAncestry(db, element);
+    if (ancestry.name.empty() || SQLParser::parseTypeSpecification(ancestry.baseType).isArray)
+        return std::nullopt;
+    // The terminal base of a scalar domain is a builtin. A later change
+    // to search_path must not redirect its input to a same-named domain.
+    auto base = resolveDeclaredTypeName(ancestry.baseType, nullptr, nullptr);
+    return ScalarDomainArrayInput{engine, db, std::move(ancestry), std::move(base)};
+}
+} // namespace
+
 // Helper overload used by BinaryOpExpr "::"
 ExprValue ExprEvaluator::evalCast(const Expr* inputExpression, const RowContext& context,
                                   const ExprValue& v, const std::string& targetTypeName,
@@ -6924,13 +6952,15 @@ ExprValue ExprEvaluator::evalResolvedCast(const Expr* inputExpression, const Exp
             !declaration.schema.empty() && declaration.name == "pg_lsn")
             return ExprValue(std::move(target), v.value, v.isNull);
     }
-    target=toLower(target);
+    // Catalog-resolved array elements can be case-sensitive domains.
+    const bool qualifiedArray = array_detail::isArray(target) && target.front() == '"';
+    if (!qualifiedArray) target=toLower(target);
     if (pg_lsn_cast_detail::position(target))
         return castPgLsn(v, ExprHelper::canonicalResultTypeName(v.typeName));
     if (pg_lsn_cast_detail::position(v.typeName) && (target == "text" || target == "name"))
         return ExprValue(std::move(target), v.isNull ? std::string{} : pgLsnDisplayText(v.value), v.isNull);
     if (target == "name") return castToName(v);
-    {
+    if (!qualifiedArray) {
         // :: type modifier lists arrive space-joined without an opening
         // parenthesis ("numeric 4 , 2)"). CAST nodes already contain the
         // opening parenthesis. Canonicalize both forms while preserving a
@@ -7270,7 +7300,18 @@ ExprValue ExprEvaluator::evalResolvedCast(const Expr* inputExpression, const Exp
             (resolvedInput == "integer" || resolvedInput == "smallint" || resolvedInput == "bigint");
         const auto width = resolvedInput == "smallint" ? IntegerCastTarget::SmallInt :
                            resolvedInput == "bigint" ? IntegerCastTarget::BigInt : IntegerCastTarget::Integer;
+        const auto domain = qualifiedArray && !items.empty()
+            ? scalarDomainArrayInput(elementType, currentDB_, sqlValueEngine_) : std::nullopt;
         for(auto& input:items) {
+            if (domain) {
+                if (input.typeName != elementType) {
+                    input = evalResolvedCast(nullptr, input, domain->ancestry.baseType,
+                        domain->base.inputType, false, &domain->base.typeName);
+                    domain->engine.validateScalarDomainValue(domain->database, domain->ancestry, input);
+                    input.typeName = elementType;
+                }
+                continue;
+            }
             if (plainText) {
                 input.typeName = "text";
                 continue;
@@ -10425,6 +10466,8 @@ ExprValue ExprEvaluator::evalArrayExpr(const ArrayExpr* array,const RowContext& 
     }
     std::vector<ExprValue> items;
     if(!nested)items.reserve(array->elements.size());
+    const auto domain = !nested && !array->elements.empty()
+        ? scalarDomainArrayInput(elementType, currentDB_, sqlValueEngine_) : std::nullopt;
     std::vector<DatumArrayDimension> childDimensions;
     size_t width=0;
     for(size_t i=0;i<array->elements.size();++i) {
@@ -10448,7 +10491,14 @@ ExprValue ExprEvaluator::evalArrayExpr(const ArrayExpr* array,const RowContext& 
             if(child.size()>items.max_size()-items.size())throw DbError("54000","array size exceeds the maximum allowed");
             items.insert(items.end(),std::make_move_iterator(child.begin()),std::make_move_iterator(child.end()));
         } else {
-            if(elementType=="bit") {value=evalCast(nullptr,row,value,"bit varying");value.typeName="bit";}
+            if (domain) {
+                if (value.typeName != elementType) {
+                    value = evalResolvedCast(nullptr, value, domain->ancestry.baseType,
+                        domain->base.inputType, false, &domain->base.typeName);
+                    domain->engine.validateScalarDomainValue(domain->database, domain->ancestry, value);
+                    value.typeName = elementType;
+                }
+            } else if(elementType=="bit") {value=evalCast(nullptr,row,value,"bit varying");value.typeName="bit";}
             else value=evalCast(nullptr,row,value,elementCastType);
             items.push_back(std::move(value));
         }

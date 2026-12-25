@@ -1,4 +1,5 @@
 #include "expression/BitwiseOperator.h"
+#include "expression/ArrayConstructorTarget.h"
 #include "expression/NumericScaleFunctions.h"
 #include "parser/GroupingSetSyntax.h"
 #include "expression/LocalExpressionSyntax.h"
@@ -2106,6 +2107,7 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
     StorageEngine* owner,const DatumMetadataContext* datumMetadata,DatumTypePtr* resultMetadata,
     ExpressionCollationLookup* statementCollations) {
     if(resultMetadata)resultMetadata->reset();
+    DatumMetadataContextPtr arrayCatalog;
     const auto routines = collectRoutineResultTypes(expression, database, owner,nullptr,&hints,datumMetadata);
     ExpressionCollationLookup localCollations;
     auto& collations = statementCollations ? *statementCollations : localCollations;
@@ -2331,19 +2333,30 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             return;
         }
         if (auto* array = dynamic_cast<ArrayExpr*>(node)) {
-            const bool contextual = context.size()>=2 && context.compare(context.size()-2,2,"[]")==0;
+            std::string castBase;
+            const bool contextual = array_detail::isArray(context);
             if (contextual) {
                 if (context.find('"') != std::string::npos && context.find("pg_lsn") != std::string::npos &&
                     declaredTypeInput(context, database, owner, datumMetadata) == "pg_lsn[]")
                     context = "pg_catalog.pg_lsn[]";
-                array->elementType = canonicalResultTypeName(context.substr(0,context.size()-2));
+                array->elementType = array_detail::elementType(context);
+                const auto* metadata = datumMetadata;
+                const bool keyword = declaredTypeKeyword(context.substr(0, context.size() - 2));
+                if (!keyword && !metadata && !database.empty()) {
+                    if (!arrayCatalog)
+                        arrayCatalog = (owner ? owner : &g_engine)->prepareDatumMetadataContext(database);
+                    metadata = arrayCatalog.get();
+                }
+                if (!keyword && metadata && metadata->declaration)
+                    castBase = array_detail::bindConstructorElement(*array, metadata->declaration(context, 0));
             }
             for (auto& item : array->elements) visit(item.get(),contextual ? context : std::string());
             std::vector<std::string> types;
             for(const auto& item:array->elements)types.push_back(type(item.get()));
+            array_detail::useConstructorBase(types, array->elementType, castBase);
             array->nestedElements=std::any_of(types.begin(),types.end(),array_detail::isArray);
             if(!types.empty()) (void)array_detail::commonElement(types);
-            if(contextual)for(const auto& source:types)array_detail::checkExplicitElementCast(source,array->elementType);
+            if(contextual)for(const auto& source:types)array_detail::checkExplicitElementCast(source,castBase.empty() ? array->elementType : castBase);
             if(contextual && std::any_of(types.begin(),types.end(),[](const auto& input) {
                     const auto type=canonicalResultTypeName(input);
                     return type=="integer" || type=="bigint";
@@ -2368,7 +2381,7 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             if (array->elementType.empty()) {
                 auto declared = type(array); array->elementType = declared.substr(0,declared.size()-2);
             }
-            for (const auto& item : array->elements) validateConst(item.get(),array->elementType);
+            for (const auto& item : array->elements) validateConst(item.get(),castBase.empty() ? array->elementType : castBase);
             return;
         }
         if (auto* unary = dynamic_cast<UnaryOpExpr*>(node)) {

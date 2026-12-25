@@ -483,14 +483,29 @@ static void moveAutomaticArrayName(const PgTypeRow& requested,
     }
 }
 
-static void ensureEnumArray(Oid oid, std::vector<PgTypeRow>& types,
+// A domain over a scalar has an array of its own. This is distinct
+// from a domain over an array, whose checks consume a whole array.
+static bool scalarDomain(const PgTypeRow& row, const std::vector<PgTypeRow>& types,
+                         const TypeIndex& index) {
+    if (row.typtype != 'd') return false;
+    const auto* base = &row;
+    for (size_t depth = 0; base->typtype == 'd'; ++depth) {
+        const auto parent = index.find(base->typbasetype);
+        if (parent == index.end() || depth >= types.size()) return false;
+        base = &types[parent->second];
+    }
+    return base->typtype == 'b' && base->typnamespace == 11 && base->typcategory != 'A';
+}
+
+static void ensureAutomaticArray(Oid oid, std::vector<PgTypeRow>& types,
                             TypeIndex& index, std::vector<PgDependRow>& depends,
                             OidGenerator* generator) {
     if (!generator) return; // A read-only snapshot must never invent identities.
     const auto found = index.find(oid);
     if (found == index.end()) return;
     const PgTypeRow base = types[found->second];
-    if (base.typtype != 'e' || !base.typisdefined || base.typname.empty()) return;
+    if (!base.typisdefined || base.typname.empty() ||
+        (base.typtype != 'e' && !scalarDomain(base, types, index))) return;
     Oid arrayOid = INVALID_OID;
     if (base.typarray) {
         const auto linked = index.find(base.typarray);
@@ -498,7 +513,7 @@ static void ensureEnumArray(Oid oid, std::vector<PgTypeRow>& types,
             const auto& row = types[linked->second];
             if (row.typcategory != 'A' || row.typtype != 'b' ||
                 row.typelem != oid || row.typnamespace != base.typnamespace)
-                throw DbError("XX001", "enum array backlink has an inconsistent catalog identity");
+                throw DbError("XX001", base.typtype == 'd' ? "invalid domain array backlink" : "enum array backlink has an inconsistent catalog identity");
             arrayOid = row.oid;
         }
     }
@@ -507,7 +522,7 @@ static void ensureEnumArray(Oid oid, std::vector<PgTypeRow>& types,
             if (row.typcategory != 'A' || row.typtype != 'b' ||
                 row.typelem != oid || row.typnamespace != base.typnamespace) continue;
             if (arrayOid && arrayOid != row.oid)
-                throw DbError("XX001", "enum has multiple competing array identities");
+                throw DbError("XX001", base.typtype == 'd' ? "domain has multiple array identities" : "enum has multiple competing array identities");
             arrayOid = row.oid;
         }
     }
@@ -522,6 +537,11 @@ static void ensureEnumArray(Oid oid, std::vector<PgTypeRow>& types,
         array.typelem = oid; array.typalign = 'i'; array.typstorage = 'x';
         array.typinput = 750; array.typoutput = 751;
         array.typreceive = 2400; array.typsend = 2401;
+        if (base.typtype == 'd') {
+            array.typalign = base.typalign == 'd' ? 'd' : 'i';
+            array.typdelim = base.typdelim;
+            array.typcollation = base.typcollation;
+        }
         arrayOid = array.oid;
         index[arrayOid] = types.size();
         types.push_back(std::move(array));
@@ -533,12 +553,13 @@ static void ensureEnumArray(Oid oid, std::vector<PgTypeRow>& types,
     ensureTypeDependency(depends, arrayOid, PgClassOid_Type, oid, 'i');
 }
 
-static void ensureEnumArrays(std::vector<PgTypeRow>& types, TypeIndex& index,
+static void ensureAutomaticArrays(std::vector<PgTypeRow>& types, TypeIndex& index,
                              std::vector<PgDependRow>& depends, OidGenerator* generator) {
     if (!generator) return;
-    std::vector<Oid> enums;
-    for (const auto& row : types) if (row.typtype == 'e') enums.push_back(row.oid);
-    for (Oid oid : enums) ensureEnumArray(oid, types, index, depends, generator);
+    std::vector<Oid> parents;
+    for (const auto& row : types)
+        if (row.typtype == 'e' || row.typtype == 'd') parents.push_back(row.oid);
+    for (Oid oid : parents) ensureAutomaticArray(oid, types, index, depends, generator);
 }
 
 } // namespace
@@ -1654,7 +1675,7 @@ Oid CatalogManager::createType(const PgTypeRow& row) {
         dep.deptype = 'n';
         depends_.push_back(dep);
     }
-    ensureEnumArray(oid, types_, typeByOid_, depends_, oidGen_.get());
+    ensureAutomaticArray(oid, types_, typeByOid_, depends_, oidGen_.get());
     return oid;
 }
 
@@ -1684,7 +1705,7 @@ bool CatalogManager::updateType(Oid oid, const PgTypeRow& row) {
     types_[found->second] = std::move(replacement);
     if (promotedEnum) {
         persistence_->reuse.dependencies.change();
-        ensureEnumArray(oid, types_, typeByOid_, depends_, oidGen_.get());
+        ensureAutomaticArray(oid, types_, typeByOid_, depends_, oidGen_.get());
     }
     return true;
 }
@@ -1693,7 +1714,7 @@ bool CatalogManager::dropTypeUnlocked(Oid oid) {
     auto it = typeByOid_.find(oid);
     if (it == typeByOid_.end() || it->second >= types_.size()) return false;
     const auto parent = types_[it->second];
-    if (parent.typtype == 'e' && parent.typarray && parent.typarray != oid) {
+    if ((parent.typtype == 'e' || parent.typtype == 'd') && parent.typarray && parent.typarray != oid) {
         const auto array = typeByOid_.find(parent.typarray);
         if (array != typeByOid_.end() && types_[array->second].typcategory == 'A' &&
             types_[array->second].typelem == oid) {
@@ -3188,7 +3209,7 @@ void CatalogManager::bootstrapSystemTypes() {
     persistence_->reuse.attributes.change();
     upgradeLegacyAttributeLengths(attributes_,types_,typeByOid_);
     persistence_->reuse.dependencies.change();
-    ensureEnumArrays(types_, typeByOid_, depends_, oidGen_.get());
+    ensureAutomaticArrays(types_, typeByOid_, depends_, oidGen_.get());
 }
 
 // ============================================================================
@@ -3751,7 +3772,7 @@ void CatalogManager::loadAll() {
     // rows until persistAll publishes them; read-only consumers allocate none.
     persistence_->reuse.types.change();
     persistence_->reuse.dependencies.change();
-    ensureEnumArrays(types_, typeByOid_, depends_, oidGen_.get());
+    ensureAutomaticArrays(types_, typeByOid_, depends_, oidGen_.get());
 }
 
 void CatalogManager::loadAllLocked() {

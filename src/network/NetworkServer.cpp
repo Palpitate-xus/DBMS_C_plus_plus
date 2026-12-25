@@ -2473,7 +2473,7 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
     std::vector<PgColumnDescription> descriptions;
     descriptions.reserve(result.columns.size());
     std::optional<QueryRowDescriptor> physicalDeclaredOutput;
-    DatumMetadataContextPtr scalarDomains;
+    DatumMetadataContextPtr domainTypes;
 
     const auto valuesDeclaration=protocolValuesDeclaration(sql,session,{},preparedOutput);
     if(valuesDeclaration && valuesDeclaration->size()!=result.columns.size())
@@ -2544,13 +2544,20 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
                 // NULL or empty results. Never infer a domain from its value.
                 if (!preparedOutput && !viewOutput && !valuesDeclaration && !physicalColumn &&
                     expressionColumn.dataType.front() == '"' && !session.currentDB.empty()) {
-                    if (!scalarDomains)
-                        scalarDomains = g_engine.prepareDatumMetadataContext(session.currentDB);
-                    const auto type = scalarDomains->declaration(expressionColumn.dataType, INVALID_OID);
+                    if (!domainTypes)
+                        domainTypes = g_engine.prepareDatumMetadataContext(session.currentDB);
+                    const auto type = domainTypes->declaration(expressionColumn.dataType, INVALID_OID);
                     if (type && type->kind == DatumKind::Scalar && !type->enumType &&
                         type->actualOid != type->codecOid && type->qualifiedScalarName == expressionColumn.dataType) {
                         description.typeOid = type->codecOid;
                         description.typeModifier = type->effectiveTypeMod;
+                        description.typeSize = type->codecSize;
+                    } else if (type && type->kind == DatumKind::Array && type->actualOid == type->codecOid &&
+                               type->arrayElement && type->arrayElement->kind == DatumKind::Scalar &&
+                               !type->arrayElement->enumType &&
+                               type->arrayElement->actualOid != type->arrayElement->codecOid &&
+                               type->arrayElement->qualifiedScalarName + "[]" == expressionColumn.dataType) {
+                        description.typeOid = type->actualOid;
                         description.typeSize = type->codecSize;
                     }
                 }

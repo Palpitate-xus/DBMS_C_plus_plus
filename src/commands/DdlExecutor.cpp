@@ -11624,8 +11624,14 @@ bool DdlExecutor::executeCreateDomain(const CreateObjectStmt* stmt, Session& s) 
     const auto ns = catalog.getNamespaceByName(declared.schema);
     if (!ns) throw DbError("3F000", "domain schema has no catalog identity");
     const Oid namespaceOid = ns->oid;
-    if (catalog.getTypeByName(declared.name, namespaceOid))
-        throw DbError("42710", "type already exists: " + info.name);
+    if (const auto existing = catalog.getTypeByName(declared.name, namespaceOid)) {
+        // createType moves an automatically generated array name out of
+        // the way. Never displace a user declaration with a similar name.
+        const auto owner = existing->typelem ? catalog.getType(existing->typelem) : std::nullopt;
+        if (!owner || owner->typtype != 'd' || owner->typarray != existing->oid ||
+            existing->typtype != 'b' || existing->typcategory != 'A' || physical.isArray)
+            throw DbError("42710", "type already exists: " + info.name);
+    }
     txn.markSnapshotDirty();
     Oid baseOid = INVALID_OID;
     if (!parent.name.empty()) {

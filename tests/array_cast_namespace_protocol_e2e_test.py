@@ -2,9 +2,106 @@
 """A resolved pg_catalog array keeps its element type across search_path changes."""
 from struct import pack
 
-from array_binary_result_protocol_e2e_test import binary_array
+from array_binary_result_protocol_e2e_test import binary_array, numeric
 from compat.binary_copy import BinaryCopy
 from compat.numeric_type_review import Review
+
+
+def check_domain_elements(review, sql):
+    client = review.client
+    path = 'SET search_path=amounts,pg_catalog'
+    sql('CREATE SCHEMA amounts')
+    sql('CREATE DOMAIN amounts.units AS integer CHECK (VALUE>0)')
+    sql('CREATE DOMAIN amounts.required_units AS amounts.units NOT NULL')
+    sql('CREATE DOMAIN amounts."Units" AS numeric(8,2) CHECK (VALUE>0)')
+    sql('CREATE SEQUENCE public.check_count')
+    sql("CREATE DOMAIN amounts.counted AS integer CHECK (nextval('public.check_count')>0)")
+    for name in ('real', 'float4', 'double precision', 'float8', 'numeric'):
+        sql(f'CREATE DOMAIN amounts."{name}" AS integer CHECK (VALUE>0)')
+    sql(path)
+
+    def catalog(name):
+        reply = client.simple_query(review.sock,
+            f"SELECT oid,typarray FROM pg_type WHERE typname='{name}' AND typtype='d'")
+        rows, state = review.runner.decode_wire_result(reply)[:2]
+        assert state is None and len(rows) == 1, (name, reply)
+        element, array = map(int, rows[0])
+        assert element and array and element != array
+        sql(f'SELECT typelem FROM pg_type WHERE oid={array}', rows=[[str(element)]])
+        return element, array
+
+    def check(expression, oid, text, binary=None):
+        query = f'SELECT {expression} AS v'
+        reply = client.simple_query(review.sock, query)
+        assert client.row_description_fields(reply) == [(b'v', 0, 0, oid, -1, -1, 0)], (query, reply)
+        assert client.data_row_values(reply) == [[text]], (query, reply)
+        assert reply[-2:] == [(b'C', b'SELECT 1\0'), (b'Z', b'I')]
+        if binary is None and text is not None:
+            return
+        msg = client.typed
+        review.sock.sendall(msg(b'P', b'\0' + query.encode() + bytes(3)) + msg(b'D', b'S\0') +
+                            msg(b'B', bytes(6) + pack('!hh', 1, 1)) + msg(b'D', b'P\0') +
+                            msg(b'E', bytes(5)) + msg(b'S', b''))
+        reply = client.read_until_ready(review.sock)
+        assert [k for k, _ in reply] == [b'1', b't', b'T', b'2', b'T', b'D', b'C', b'Z'], (query, reply)
+        for index, fmt in ((2, 0), (4, 1)):
+            assert client.row_description_fields([reply[index]]) == [(b'v', 0, 0, oid, -1, -1, fmt)]
+        assert client.data_row_values(reply) == [[binary]], (query, reply)
+        assert reply[-2:] == [(b'C', b'SELECT 1\0'), (b'Z', b'I')]
+
+    element, array = catalog('units')
+    decimal, decimals = catalog('Units')
+    one, two = pack('!i', 1), pack('!i', 2)
+    pair = binary_array(element, [one, two])
+    check('ARRAY[1,2]::units[]', array, b'{1,2}', pair)
+    check('CAST(ARRAY[1,NULL] AS amounts.units[])', array, b'{1,NULL}', binary_array(element, [one, None]))
+    check('NULL::units[]', array, None)
+    check('ARRAY[]::units[]', array, b'{}', binary_array(element, []))
+    check('ARRAY[[1,2],[1,2]]::units[]', array, b'{{1,2},{1,2}}',
+          binary_array(element, [one, two, one, two], [(2, 1), (2, 1)]))
+    check("'[-1:0]={1,2}'::units[]", array, b'[-1:0]={1,2}', binary_array(element, [one, two], [(2, -1)]))
+    check('ARRAY[1::units,2]::units[]', array, b'{1,2}', pair)
+    check('ARRAY[1,2]::integer[]::units[]', array, b'{1,2}', pair)
+    check('ARRAY[1,2]::amounts."Units"[]', decimals, b'{1.00,2.00}',
+          binary_array(decimal, [numeric('1.00'), numeric('2.00')]))
+    for name in ('real', 'float4', 'double precision', 'float8', 'numeric'):
+        elem, arr = catalog(name)
+        for spelling in (f'"{name}"', f'amounts."{name}"'):
+            check(f'ARRAY[1,2]::{spelling}[]', arr, b'{1,2}', binary_array(elem, [one, two]))
+        if name in ('float4', 'float8'):
+            check(f'ARRAY[1,2]::{name}[]', arr, b'{1,2}', binary_array(elem, [one, two]))
+    for name, oid in [('pg_catalog.float4', 1021), ('pg_catalog.float8', 1022),
+                      ('pg_catalog.numeric', 1231), ('real', 1021), ('double precision', 1022), ('numeric', 1231)]:
+        check(f'ARRAY[0,2]::{name}[]', oid, b'{0,2}')
+    sql('SELECT ARRAY[1,0]::units[]', state='23514')
+    sql("SELECT '{1,0}'::units[]", state='23514')
+    sql('SELECT ARRAY[1,NULL]::required_units[]', state='23502')
+    sql('SELECT ARRAY[0]::units[] LIMIT 0', rows=[])
+    for expr, count in [('ARRAY[1,2,NULL]::counted[]', 3), ("'{1,2}'::counted[]", 5),
+                        ('ARRAY[[1,2],[3,4]]::counted[]', 9), ('ARRAY[1,2]::counted[] LIMIT 0', 9)]:
+        sql('SELECT ' + expr)
+        sql("SELECT currval('public.check_count')", rows=[[str(count)]])
+    # The generated array can move without changing its OID.
+    sql('CREATE DOMAIN amounts._units AS bigint')
+    assert catalog('units') == (element, array)
+    check("'{1,2}'::amounts.__units", array, b'{1,2}', pair)
+    sql('CHECKPOINT')
+    sql('BEGIN', ready=b'T')
+    sql('DROP DOMAIN amounts.required_units', ready=b'T')
+    sql('DROP DOMAIN amounts.units', ready=b'T')
+    if review.server:
+        review.runner.restart_ours_after_crash(review.server, client)
+        review.sock = review.server['sock']
+    else:
+        sql('ROLLBACK')
+    sql(path)
+    assert catalog('units') == (element, array)
+    check('ARRAY[1,2]::units[]', array, b'{1,2}', pair)
+    sql('SELECT ARRAY[1,NULL]::required_units[]', state='23502')
+    sql('DROP DOMAIN amounts.required_units')
+    sql('DROP DOMAIN amounts.units')
+    sql(f'SELECT oid FROM pg_type WHERE oid IN ({element},{array})', rows=[])
+    sql('RESET search_path')
 
 
 def main():
@@ -30,6 +127,7 @@ def main():
     path = "SET search_path TO masks,pg_catalog"
     read = "SELECT raw::pg_catalog.text[] FROM masks.samples WHERE id=1"
     try:
+        check_domain_elements(review, sql)
         sql("CREATE TABLE cells (id integer, raw text, note text)")
         sql("INSERT INTO cells VALUES (1,'{1,2,NULL}', '{3}')")
         sql("CREATE ROLE cell_reader")

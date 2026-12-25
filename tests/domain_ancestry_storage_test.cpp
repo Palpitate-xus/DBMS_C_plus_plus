@@ -48,6 +48,14 @@ int main() {
     assert(parent->typbasetype == 25 && parent->typnotnull);
     assert(middle->typbasetype == parentOid && !middle->typnotnull);
     assert(outer->typbasetype == middleOid);
+    const Oid outerArray = outer->typarray;
+    assert(parent->typarray && middle->typarray && outerArray);
+    assert(parent->typarray != middle->typarray && middle->typarray != outerArray);
+    const auto array = catalog.getType(outerArray);
+    assert(array && array->typelem == outerOid && array->typtype == 'b' && array->typcategory == 'A');
+    assert(array->typnamespace == outer->typnamespace && array->typlen == -1);
+    assert(array->typsend == 2401 && array->typreceive == 2400);
+    assert(array->typcollation == outer->typcollation);
     const auto* relation = catalog.resolveRelation("domain_rows",{"public"}); assert(relation);
     const auto attributes = catalog.findAttributes(relation->oid);
     bool found = false;
@@ -61,6 +69,19 @@ int main() {
         reopened = true; assert(type.typtype == 'd' && type.typbasetype == middleOid);
     }
     assert(reopened);
+    bool reopenedArray = false, internallyOwned = false;
+    for (const auto& type : snapshot.types) {
+        if (type.oid == outerOid) assert(type.typarray == outerArray);
+        if (type.oid == outerArray) {
+            assert(type.typelem == outerOid && type.typname == "_domain_outer");
+            reopenedArray = true;
+        }
+    }
+    for (const auto& edge : snapshot.dependencies)
+        if (edge.classid == PgClassOid_Type && edge.objid == outerArray &&
+            edge.refclassid == PgClassOid_Type && edge.refobjid == outerOid && edge.deptype == 'i')
+            internallyOwned = true;
+    assert(reopenedArray && internallyOwned);
     StorageEngine reader;
     std::cerr << "DOMAIN_NATIVE_COLD_COLUMNS\n";
     const auto identities = reader.catalogService().domainColumns(db,"domain_rows");
