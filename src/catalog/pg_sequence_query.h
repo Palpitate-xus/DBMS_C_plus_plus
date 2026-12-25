@@ -1,5 +1,6 @@
 #pragma once
 #include "catalog/CatalogService.h"
+#include "commands/TableManage.h"
 #include "catalog/RelationSearchPath.h"
 #include "parser/parser.h"
 #include "parser/ast.h"
@@ -10,7 +11,7 @@
 namespace dbms {
 // A metadata-only admission probe for FROM trees. CTE names/aliases are not
 // source identities: the caller must confirm the actual bound sourceRanges.
-inline bool pgSequenceCatalogSourceCandidate(const Stmt* root, CatalogService& service, const Session& session) {
+inline bool pgSequenceCatalogSourceCandidate(const Stmt* root, StorageEngine& engine, const Session& session) {
     std::shared_ptr<CatalogManager> catalog;
     std::function<bool(const Stmt*,size_t)> statement;
     std::function<bool(const FromItem*,size_t)> source;
@@ -24,7 +25,9 @@ inline bool pgSequenceCatalogSourceCandidate(const Stmt* root, CatalogService& s
                 return true;
             if (session.currentDB.empty() || name.schema == "pg_catalog" ||
                 name.schema == "information_schema") return false;
-            if (!catalog) catalog = service.acquire(session.currentDB);
+            // Even obtaining the mutable catalog service requests transaction
+            // ownership. Source-free calls must not wait on unrelated DDL.
+            if (!catalog) catalog = engine.catalogService().acquire(session.currentDB);
             if (name.schema == "pg_temp") name.schema = sessionTempSchemaName(session);
             const auto path = name.schema.empty() ? effectiveRelationSearchPath(&session)
                                                   : std::vector<std::string>{name.schema};

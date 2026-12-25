@@ -21556,8 +21556,28 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
     // for volatile routines and nontransactional sequence allocation.
     // Even a single implicit row must bind its sort keys before evaluating
     // volatile targets. A key can reference a target slot or add work of its own.
+    // A sequence may be exhausted while projecting the implicit row. The
+    // typed receiver owns the output description even if no row is produced.
+    const auto sequenceTarget = [](const auto& visit, const dbms::Expr* expr) -> bool {
+        if (!expr || expr->preparedSubquery) return false;
+        if (const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(expr))
+            return (call->schema.empty() || call->schema == "pg_catalog") &&
+                   call->funcName == "nextval" && call->args.size() == 1;
+        if (const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(expr))
+            return visit(visit, binary->left.get()) ||
+                   (binary->op != "::" && visit(visit, binary->right.get()));
+        if (const auto* cast = dynamic_cast<const dbms::CastExpr*>(expr))
+            return visit(visit, cast->operand.get());
+        if (const auto* unary = dynamic_cast<const dbms::UnaryOpExpr*>(expr))
+            return visit(visit, unary->operand.get());
+        return false;
+    };
+    const bool projectsSequence = !candidate->fromClause &&
+        any_of(candidate->selectList.begin(), candidate->selectList.end(), [&](const auto& item) {
+            return sequenceTarget(sequenceTarget, item.expr.get());
+        });
     const bool fromlessDemand = !candidate->fromClause &&
-        (candidate->whereClause || candidate->limit || candidate->offset ||
+        (projectsSequence || candidate->whereClause || candidate->limit || candidate->offset ||
          !candidate->orderBy.empty() || needsDomainCast);
     const bool physicalColumnCandidate = candidate->fromClause &&
         candidate->fromClause->type == dbms::FromItem::Type::Table;
@@ -21853,7 +21873,10 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
     auto result = topLevelOutput
         ? dbms::QueryPlanner::executePlanWithPrefix(std::move(plan), currentQueryRowDemand(), dbms::typedResultCaptureRequested())
         : dbms::QueryPlanner::executePlanChecked(std::move(plan), currentQueryRowDemand(), dbms::typedResultCaptureRequested());
-    if (!result.ok && topLevelOutput) {
+    // An unresolved regclass literal is an input error, before a result
+    // exists. Do not publish a RowDescription for a missing relation.
+    const bool missingSequence = projectsSequence && result.errorSqlState == "42P01";
+    if (!result.ok && topLevelOutput && !missingSequence) {
         dbms::DmlResult prefix;
         prefix.available = true; prefix.runtimeErrorMetadata = true;
         prefix.metadataOnly = !result.structuredRowsAvailable;
@@ -24956,7 +24979,7 @@ static bool handlePreparedPgSequenceCatalogQuery(const StatementSyntax& statemen
     handled=false;
     const auto& parsed = statementSyntax.parse();
     if(!parsed.success || !dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) ||
-       !dbms::pgSequenceCatalogSourceCandidate(parsed.stmt.get(),g_engine.catalogService(),session))return false;
+       !dbms::pgSequenceCatalogSourceCandidate(parsed.stmt.get(),g_engine,session))return false;
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
     if(!dbms::ownsPgSequenceCatalogSource(*query))return false;
     PreparedWithDmlRuntime runtime(session,std::move(query));auto result=runtime.runRead();

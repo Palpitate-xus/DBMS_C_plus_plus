@@ -577,7 +577,7 @@ std::string inferAstResultType(
             name == "position" || name == "get_byte" || name == "get_bit" ||
             name == "ascii") return "integer";
         if (name == "bit_count" || name == "crc32" || name == "crc32c" ||
-            name == "nextval" || name == "currval" || name == "lastval")
+            name == "nextval" || name == "currval" || name == "lastval" || name == "setval")
             return "bigint";
         if (name == "percent_rank" || name == "cume_dist" || name == "date_part")
             return "double precision";

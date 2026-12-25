@@ -136,7 +136,23 @@ def main():
         q('DROP SEQUENCE sr_other.renamed')
         q('DROP SCHEMA sr_other')
         check_bounds(test)
-        test.complete(105)
+        q('CREATE SEQUENCE sr_limit START 2 MAXVALUE 2')
+        q("SELECT nextval('sr_limit')", [['2']], [20])
+        # The first call exhausted the sequence. Runtime failure follows
+        # RowDescription, while a missing sequence literal fails before it.
+        for sql, labels, oids, state in [
+            ("SELECT nextval('sr_limit')", ['nextval'], [20], '2200H'),
+            ("SELECT 1 AS id,nextval('sr_limit')+1 AS n", ['id', 'n'], [23, 20], '2200H'),
+            ("SELECT nextval('sr_nonexistent') WHERE true", [], [], '42P01'),
+        ]:
+            messages = test.client.simple_query(test.sock, sql)
+            result = test.runner.decode_wire_result(messages, include_types=True)
+            expected = ([b'T'] if labels else []) + [b'E', b'Z']
+            actual = ([k for k, _ in messages], result[0], result[1], result[3], result[4], result[5])
+            wanted = (expected, [], state, labels, None, oids)
+            test.record(sql, actual == wanted, actual, wanted)
+        q('DROP SEQUENCE sr_limit')
+        test.complete(111)
     finally:
         test.close()
 

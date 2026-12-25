@@ -4919,7 +4919,7 @@ bool describePreparedPgSequenceCatalog(const ProtocolQuerySyntax& syntax,Session
     std::vector<PgColumnDescription>& columns,const std::vector<uint32_t>& parameterOids) {
     const auto& sql = syntax.sql();
     const auto& parsed = syntax.parse();
-    if (!parsed.success || !pgSequenceCatalogSourceCandidate(parsed.stmt.get(), g_engine.catalogService(), session))
+    if (!parsed.success || !pgSequenceCatalogSourceCandidate(parsed.stmt.get(), g_engine, session))
         return false;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
