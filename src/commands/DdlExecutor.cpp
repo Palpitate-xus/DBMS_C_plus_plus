@@ -8599,10 +8599,17 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
         if (!relation) throw DbError("XX001", "created default owner has no catalog identity");
         const auto physical = g_engine.readPersistedSchemaForCatalog(s.currentDB, tname);
         if (!physical) throw DbError("XX001", "created default owner has no physical schema");
-        std::set<std::string> declared;
-        for (size_t i = 0; i < physical->len(); ++i) declared.insert(physical->cols[i].dataName);
-        synchronizeDefaultObjects(catalog, s.currentDB, tname, relation->oid, *physical, g_engine, &s, declared);
-        if (!catalog.persistAll()) throw DbError("58030", "could not persist column default objects");
+        // Registration already published the table. A fresh relation without
+        // defaults has no pg_attrdef changes to publish a second time. Check
+        // the stored schema so inherited and implicit defaults are included.
+        if (std::any_of(physical->cols.begin(), physical->cols.end(), [](const Column& column) {
+                return !column.generatedExpr.empty() || !column.defaultValue.empty();
+            }) || !catalog.findAttrdefs(relation->oid).empty()) {
+            std::set<std::string> declared;
+            for (const auto& column : physical->cols) declared.insert(column.dataName);
+            synchronizeDefaultObjects(catalog, s.currentDB, tname, relation->oid, *physical, g_engine, &s, declared);
+            if (!catalog.persistAll()) throw DbError("58030", "could not persist column default objects");
+        }
     } catch (const DbError& error) {
         std::cout << "ERROR: " << error.what() << " (SQLSTATE " << error.sqlState() << ")" << std::endl;
         return true;
