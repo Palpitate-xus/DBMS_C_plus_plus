@@ -24,6 +24,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/PgSequences.h"
 #include "catalog/InformationSchema.h"
 #include "catalog/InformationSchemaAttributes.h"
 #include "catalog/PgDefaultCatalog.h"
@@ -21564,15 +21565,25 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
     // volatile targets. A key can reference a target slot or add work of its own.
     // Sequence calls can fail while projecting the implicit row. Bind the
     // entire target list so the receiver also describes a failed first row.
-    const auto sequenceTarget = [](const auto& visit, const dbms::Expr* expr) -> bool {
+    bool literalSequenceInput = false;
+    const auto sequenceTarget = [&](const auto& visit, const dbms::Expr* expr) -> bool {
         if (!expr || expr->preparedSubquery) return false;
         if (const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(expr)) {
             if (call->schema.empty() || call->schema == "pg_catalog") {
                 const auto& name = call->funcName;
                 const auto count = call->args.size();
+                if (name == "pg_sequence_last_value" && count == 1) {
+                    const auto* leaf = dynamic_cast<const dbms::LiteralExpr*>(call->args.front().get());
+                    literalSequenceInput = leaf && leaf->typeName.empty() && !leaf->value.empty() &&
+                        leaf->value.front() == '\'';
+                    return true;
+                }
                 if (((name == "nextval" || name == "currval") && count == 1) ||
                     (name == "lastval" && count == 0) ||
-                    (name == "setval" && (count == 2 || count == 3))) return true;
+                    (name == "setval" && (count == 2 || count == 3))) {
+                    literalSequenceInput = true;
+                    return true;
+                }
             }
             return any_of(call->args.begin(), call->args.end(),
                 [&](const auto& arg) { return visit(visit, arg.get()); });
@@ -21889,7 +21900,7 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
         : dbms::QueryPlanner::executePlanChecked(std::move(plan), currentQueryRowDemand(), dbms::typedResultCaptureRequested());
     // An unresolved regclass literal is an input error, before a result
     // exists. Do not publish a RowDescription for a missing relation.
-    const bool missingSequence = projectsSequence && result.errorSqlState == "42P01";
+    const bool missingSequence = literalSequenceInput && result.errorSqlState == "42P01";
     if (!result.ok && topLevelOutput && !missingSequence) {
         dbms::DmlResult prefix;
         prefix.available = true; prefix.runtimeErrorMetadata = true;
@@ -22747,6 +22758,9 @@ class PreparedWithDmlRuntime {
                 const auto metadata = g_engine.catalogService().declarationSnapshot(session_.currentDB);
                 virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::information_attributes::rows(
                     *metadata, session_.currentDB, dbms::catalogNameFilter(range, 3, "udt_name")));
+            } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::sequence_view::name) {
+                virtualRows = make_shared<dbms::PreparedQueryRows>(g_engine.getPgSequences(
+                    session_.currentDB, dbms::catalogNameFilter(range, 2, "sequencename")));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::publication_tables::name) {
                 virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::publication_tables::rows(g_engine, session_.currentDB));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::roles_catalog::name) {
@@ -25933,6 +25947,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             s.preparedStmtResultTypes.clear();
             s.sequenceLastValues.clear();
             s.sequenceLastValuesByOid.clear();
+            s.sequenceReservations->clear();
             s.lastUsedSequenceOid = 0;
             s.lastUsedSequenceDatabase.clear();
             s.userVariables.clear();
@@ -30148,6 +30163,7 @@ static bool executeInternal(const string& rawSql, Session& s,
     if (sql == "discard sequences") {
         s.sequenceLastValues.clear();
         s.sequenceLastValuesByOid.clear();
+        s.sequenceReservations->clear();
         s.lastUsedSequenceOid = 0;
         s.lastUsedSequenceDatabase.clear();
         cout << "DISCARD SEQUENCES" << endl;
@@ -30171,6 +30187,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         s.preparedStmtResultTypes.clear();
         s.sequenceLastValues.clear();
         s.sequenceLastValuesByOid.clear();
+        s.sequenceReservations->clear();
         s.lastUsedSequenceOid = 0;
         s.lastUsedSequenceDatabase.clear();
         // Reset session variables

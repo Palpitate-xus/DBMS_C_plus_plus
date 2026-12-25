@@ -47,6 +47,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/PgSequences.h"
 #include "catalog/InformationSchema.h"
 #include "catalog/InformationSchemaAttributes.h"
 #include "common/DataDirectory.h"
@@ -32908,6 +32909,42 @@ int64_t StorageEngine::nextvalWithIdentity(const std::string& dbname,
             path, info, nextValue, lastAllocated, &exhausted, &generation, &callState)) {
         throwSequenceReadError(path, resolved.displayName);
     }
+    const auto publish = [&](int64_t result) {
+        if (g_currentSession && resolved.oid != INVALID_OID) {
+            g_currentSession->sequenceLastValuesByOid[resolved.oid] = result;
+            g_currentSession->sequenceLastValues[resolved.storageName] = result;
+            g_currentSession->lastUsedSequenceOid = resolved.oid;
+            g_currentSession->lastUsedSequenceDatabase = dbname;
+        } else {
+            TransactionContext& context = transactionContext();
+            context.sequenceLastValues[fallbackSequenceStateKey(
+                dbname, resolved.storageName)] = result;
+            context.lastvalDb = dbname;
+            context.lastvalSeq = resolved.storageName;
+            context.lastvalValue = result;
+            context.lastvalDefined = true;
+        }
+        return result;
+    };
+    // Only a catalog-bound SQL session can own a private block. Always
+    // recheck the file generation before handing out another cached value:
+    // ALTER / RESTART can replace storage without changing the relation OID.
+    auto* reservations = g_currentSession && resolved.oid != INVALID_OID
+        ? g_currentSession->sequenceReservations.get() : nullptr;
+    if (reservations) {
+        auto cached = reservations->find(resolved.oid);
+        if (cached != reservations->end()) {
+            auto& block = cached->second;
+            if (block.generation == generation && !generation.empty()) {
+                const auto value = block.next;
+                if (value == block.end) reservations->erase(cached);
+                else if (!checkedAdd(value, info.increment, block.next))
+                    throw DbError("XX001", "invalid sequence reservation");
+                return publish(value);
+            }
+            reservations->erase(cached);
+        }
+    }
     if (exhausted) {
         if (!info.cycle) {
             throw DbError(
@@ -32935,9 +32972,13 @@ int64_t StorageEngine::nextvalWithIdentity(const std::string& dbname,
     }
 
     callState = {lastAllocated, true, true};
-    int64_t result = nextValue;
+    const int64_t result = nextValue;
+    // Persist the cursor beyond the whole allocation before returning even
+    // its first value. Unused values disappear on disconnect or crash.
+    const bool reserve = reservations && info.cache > 1 && !generation.empty();
+    const int64_t persisted = reserve ? lastAllocated : result;
     int64_t advanced = 0;
-    if (!checkedAdd(nextValue, info.increment, advanced)) {
+    if (!checkedAdd(persisted, info.increment, advanced)) {
         // There is no representable value beyond the current boundary. Keep
         // the boundary stable for non-cycling sequences, or wrap atomically
         // for cycling sequences, without invoking signed-overflow UB.
@@ -32945,8 +32986,8 @@ int64_t StorageEngine::nextvalWithIdentity(const std::string& dbname,
             nextValue = (info.increment > 0) ? info.minValue : info.maxValue;
             sequencePredecessor(nextValue, info.increment, lastAllocated);
         } else {
-            nextValue = result;
-            lastAllocated = result;
+            nextValue = persisted;
+            lastAllocated = persisted;
             exhausted = true;
         }
     } else {
@@ -32958,8 +32999,8 @@ int64_t StorageEngine::nextvalWithIdentity(const std::string& dbname,
                 nextValue = (info.increment > 0) ? info.minValue : info.maxValue;
                 sequencePredecessor(nextValue, info.increment, lastAllocated);
             } else {
-                nextValue = result;
-                lastAllocated = result;
+                nextValue = persisted;
+                lastAllocated = persisted;
                 exhausted = true;
             }
         }
@@ -32972,21 +33013,13 @@ int64_t StorageEngine::nextvalWithIdentity(const std::string& dbname,
                       "could not write sequence \"" +
                           resolved.displayName + "\"");
     }
-    if (g_currentSession && resolved.oid != INVALID_OID) {
-        g_currentSession->sequenceLastValuesByOid[resolved.oid] = result;
-        g_currentSession->sequenceLastValues[resolved.storageName] = result;
-        g_currentSession->lastUsedSequenceOid = resolved.oid;
-        g_currentSession->lastUsedSequenceDatabase = dbname;
-    } else {
-        TransactionContext& context = transactionContext();
-        context.sequenceLastValues[fallbackSequenceStateKey(
-            dbname, resolved.storageName)] = result;
-        context.lastvalDb = dbname;
-        context.lastvalSeq = resolved.storageName;
-        context.lastvalValue = result;
-        context.lastvalDefined = true;
+    if (reserve && result != persisted) {
+        int64_t second = 0;
+        if (!checkedAdd(result, info.increment, second))
+            throw DbError("XX001", "invalid sequence reservation");
+        (*reservations)[resolved.oid] = {generation, second, persisted};
     }
-    return result;
+    return publish(result);
 }
 
 int64_t StorageEngine::currval(const std::string& dbname,
@@ -33107,6 +33140,8 @@ int64_t StorageEngine::setval(const std::string& dbname,
                       "could not write sequence \"" +
                           resolved.displayName + "\"");
     }
+    if (g_currentSession && resolved.oid != INVALID_OID)
+        g_currentSession->sequenceReservations->erase(resolved.oid);
     if (isCalled) {
         if (g_currentSession && resolved.oid != INVALID_OID) {
             g_currentSession->sequenceLastValuesByOid[resolved.oid] = value;
@@ -47033,6 +47068,47 @@ std::vector<std::shared_ptr<const analyzed_statistics::Column>> StorageEngine::g
     }
 }
 
+namespace {
+
+struct SequenceRecord {
+    SequenceInfo info;
+    SequenceCallState state;
+};
+
+// Parameters and the reserved end must be from one file generation. A
+// read must never fill a backend cache or alter currval/lastval.
+SequenceRecord readSequenceRecord(const std::string& dbname, const std::string& schema, const std::string& name) {
+    const auto storage = sequenceStorageName(schema, name);
+    if (!validSequenceName(storage)) throw DbError("XX001", "invalid catalog sequence name");
+    const auto path = sequencePath(dbname, storage);
+    SequenceRecord record;
+    std::lock_guard<std::mutex> lock(g_sequenceMutex);
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    if (error || !std::filesystem::is_regular_file(status))
+        throw DbError("XX001", "sequence relation file unavailable");
+    int64_t next = 0, allocated = 0;
+    if (!readSequenceFile(path, record.info, next, allocated, nullptr, nullptr, &record.state) ||
+        !SequenceInfo::validDataType(record.info.dataTypeOid))
+        throw DbError("XX001", "invalid sequence relation file");
+    return record;
+}
+
+bool canReadReservation(const StorageEngine& engine, const std::string& dbname,
+                        Oid oid, const std::string& role, bool admin) {
+    if (admin) return true;
+    const auto key = sequencePrivilegeKey(oid);
+    return engine.hasPermission(dbname, key, role, StorageEngine::TablePrivilege::Select) ||
+           engine.hasPermission(dbname, key, role, StorageEngine::TablePrivilege::Usage);
+}
+
+ExprValue reservation(const SequenceRecord& record) {
+    return record.state.called ? ExprValue("bigint", std::to_string(record.state.lastValue))
+                               : ExprValue("bigint", "", true);
+}
+
+} // namespace
+
 // A sequence relation contains one persistent reservation, not a session's
 // most recent nextval. Read both fields under the writer's mutex without
 // allocating a value, advancing the cache or mutating the sequence file.
@@ -47054,21 +47130,7 @@ std::vector<std::vector<ExprValue>> StorageEngine::getSequenceRelationRows(
     if (!sessionIsAdmin(*session) && !hasPermission(dbname, sequencePrivilegeKey(expectedOid),
             effectiveSessionRole(*session), TablePrivilege::Select))
         throw DbError("42501", "permission denied for sequence " + name);
-    const auto storage = sequenceStorageName(schema, name);
-    if (!validSequenceName(storage)) throw DbError("XX001", "invalid catalog sequence name");
-    const auto path = sequencePath(dbname, storage);
-    SequenceCallState state;
-    {
-        std::lock_guard<std::mutex> lock(g_sequenceMutex);
-        std::error_code error;
-        const auto status = std::filesystem::symlink_status(path, error);
-        if (error || !std::filesystem::is_regular_file(status))
-            throw DbError("XX001", "sequence relation file unavailable");
-        SequenceInfo info;
-        int64_t next = 0, allocated = 0;
-        if (!readSequenceFile(path, info, next, allocated, nullptr, nullptr, &state))
-            throw DbError("XX001", "invalid sequence relation file");
-    }
+    const auto state = readSequenceRecord(dbname, schema, name).state;
     // The file stores the full reservation. There is no additional range
     // logged ahead of it in WAL, hence log_cnt is always zero here.
     return {{ExprValue("bigint", std::to_string(state.lastValue)), ExprValue("bigint", "0"),
@@ -47120,6 +47182,80 @@ std::vector<std::vector<ExprValue>> StorageEngine::getSequenceCatalogRows(
     };
     if (sequenceOid) {
         for (auto i : metadata->relationPositions(*sequenceOid)) append(metadata->relations[i]);
+    } else {
+        for (const auto& relation : metadata->relations) append(relation);
+    }
+    return rows;
+}
+
+ExprValue StorageEngine::sequenceLastValue(const std::string& dbname, const ExprValue& identity) const {
+    if (identity.isNull) return ExprValue("bigint", "", true);
+    const auto ownership = catalogReadOwnership(dbname);
+    if (!ownership.mayReadCurrentFiles)
+        throw DbError("55P03", "sequence read conflicts with an active database writer");
+    std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
+    const auto metadata = catalogService_->declarationSnapshot(dbname);
+    const auto* session = currentSession();
+    const auto oid = identity.objectOid ? *identity.objectOid
+        : regclass_detail::inputOid(identity.value, *metadata, session, dbname);
+    const auto& positions = metadata->relationPositions(oid);
+    if (positions.empty()) throw DbError("XX000", "could not open relation with OID " + std::to_string(oid));
+    if (positions.size() != 1) throw DbError("XX001", "ambiguous sequence identity");
+    const auto& relation = metadata->relations[positions.front()];
+    if (relation.relkind != 'S') throw DbError("42809", "relation is not a sequence");
+    const auto& schema = sequenceNamespace(*metadata, relation.relnamespace);
+    if (!session || (relation.relpersistence == 't' && schema != sessionTempSchemaName(*session)) ||
+        !canReadReservation(*this, dbname, oid, effectiveSessionRole(*session), sessionIsAdmin(*session)))
+        return ExprValue("bigint", "", true);
+    return reservation(readSequenceRecord(dbname, schema, relation.relname));
+}
+
+std::vector<std::vector<ExprValue>> StorageEngine::getPgSequences(
+        const std::string& dbname, const ClassNameFilter& names) const {
+    const auto ownership = catalogReadOwnership(dbname);
+    if (!ownership.mayReadCurrentFiles)
+        throw DbError("55P03", "sequence catalog read conflicts with an active database writer");
+    std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
+    const auto metadata = catalogService_->declarationSnapshot(dbname);
+    sequence_catalog::validateReadDeclaration(*metadata);
+    const auto* session = currentSession();
+    if (!session) throw DbError("42501", "sequence catalog requires a session");
+    const auto temp = sessionTempSchemaName(*session);
+    const auto role = effectiveSessionRole(*session);
+    const bool admin = sessionIsAdmin(*session);
+    std::unordered_map<Oid, std::string> owners;
+    std::vector<std::vector<ExprValue>> rows;
+    const auto append = [&](const PgClassRow& relation) {
+        if (relation.relkind != 'S') return;
+        checkForQueryInterrupt();
+        const auto& schema = sequenceNamespace(*metadata, relation.relnamespace);
+        if (relation.relpersistence == 't' && schema != temp) return;
+        const auto record = readSequenceRecord(dbname, schema, relation.relname);
+        const auto& info = record.info;
+        auto [owner, inserted] = owners.try_emplace(relation.relowner);
+        if (inserted) {
+            const auto account = authCatalog().getAuthId(relation.relowner);
+            owner->second = account ? account->rolname : "unknown (OID=" + std::to_string(relation.relowner) + ")";
+        }
+        ExprValue type("regtype", regtype_detail::output(info.dataTypeOid, *metadata, session));
+        type.objectOid = info.dataTypeOid;
+        const auto last = canReadReservation(*this, dbname, relation.oid, role, admin)
+            ? reservation(record) : ExprValue("bigint", "", true);
+        rows.push_back({ExprValue("name", schema), ExprValue("name", relation.relname),
+            ExprValue("name", owner->second), std::move(type), ExprValue("bigint", std::to_string(info.start)),
+            ExprValue("bigint", std::to_string(info.minValue)), ExprValue("bigint", std::to_string(info.maxValue)),
+            ExprValue("bigint", std::to_string(info.increment)), ExprValue("boolean", info.cycle ? "t" : "f"),
+            ExprValue("bigint", std::to_string(info.cache)), last});
+    };
+    if (names.usable(*metadata)) {
+        std::vector<size_t> positions;
+        for (const auto& key : names.keys) {
+            const auto& hits = metadata->relationPositions(key);
+            positions.insert(positions.end(), hits.begin(), hits.end());
+        }
+        std::sort(positions.begin(), positions.end());
+        positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+        for (auto i : positions) append(metadata->relations[i]);
     } else {
         for (const auto& relation : metadata->relations) append(relation);
     }
@@ -49392,7 +49528,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             else if (requested.name == "pg_type" || requested.name == inheritance_catalog::name ||
                      requested.name == access_method_catalog::name || requested.name == collation_catalog::name ||
                      requested.name == foreign_key_catalog::name || requested.name == roles_catalog::name ||
-                     requested.name == publication_tables::name ||
+                     requested.name == publication_tables::name || requested.name == sequence_view::name ||
                      requested.name == index_catalog::name || requested.name == description_catalog::name)
                 schemas = effectiveRelationSearchPath(session);
             else {
@@ -49420,9 +49556,14 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                     return description;
                 }
                 if (schema == "pg_catalog") {
-                    if (requested.name == roles_catalog::name || requested.name == publication_tables::name) {
-                        description.columns = requested.name == roles_catalog::name
-                            ? roles_catalog::descriptor(catalog) : publication_tables::descriptor(catalog);
+                    if (requested.name == roles_catalog::name || requested.name == publication_tables::name ||
+                        requested.name == sequence_view::name) {
+                        if (requested.name == sequence_view::name)
+                            description.columns = sequence_view::descriptor(catalog);
+                        else if (requested.name == roles_catalog::name)
+                            description.columns = roles_catalog::descriptor(catalog);
+                        else
+                            description.columns = publication_tables::descriptor(catalog);
                         for (auto& column : description.columns)
                             column.typeMetadata = metadata.datumType(column.type, column.typeOid);
                         return description;

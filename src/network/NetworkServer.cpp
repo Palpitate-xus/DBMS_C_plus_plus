@@ -3658,7 +3658,8 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                     candidate = tableDescriptor = true;
                 if (settingCall || typedArrayCall) candidate = true;
                 if (typedArrayCall) tableDescriptor = true;
-                if (textCall || trimCall) boundProjectionSeen = candidate = tableDescriptor = true;
+                if (textCall || trimCall || (parsedName && folded == "pg_sequence_last_value"))
+                    boundProjectionSeen = candidate = tableDescriptor = true;
                 if(scaleCall || plannedMathCall || (parsedName && folded=="strpos"))candidate=true;
                 // Parse/Describe may bind a genuine quoted SQL callee even
                 // when no stored name exists. Do not apply this new entry to
@@ -3852,7 +3853,8 @@ static void validateSequenceLiteral(const Expr* expr, Session& session) {
     if (!call || call->preparedSubquery || call->hasOver || call->filter ||
         !call->namedArgs.empty() || (!call->schema.empty() && call->schema != "pg_catalog")) return;
     const auto count = call->args.size();
-    if (!(((call->funcName == "nextval" || call->funcName == "currval") && count == 1) ||
+    if (!(((call->funcName == "nextval" || call->funcName == "currval" ||
+            call->funcName == "pg_sequence_last_value") && count == 1) ||
           (call->funcName == "setval" && (count == 2 || count == 3)))) return;
     const auto* leaf = dynamic_cast<const LiteralExpr*>(call->args.front().get());
     if (!leaf || leaf->preparedSubquery || leaf->arraySubquery || leaf->parenthesizedQuery() ||
@@ -5484,7 +5486,9 @@ static bool projectsDerivedColumns(const Stmt* statement) {
     if (!select || !select->fromClause || select->setOp != SetOp::None ||
         select->selectList.empty() || !std::all_of(select->selectList.begin(), select->selectList.end(),
             [](const auto& item) {
-                return dynamic_cast<const ColumnRefExpr*>(item.expr.get()) ||
+                const auto* bare = dynamic_cast<const LiteralExpr*>(item.expr.get());
+                return (bare && bare->value == "*") ||
+                       dynamic_cast<const ColumnRefExpr*>(item.expr.get()) ||
                        dynamic_cast<const ArrayExpr*>(item.expr.get());
             }))
         return false;

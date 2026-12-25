@@ -40,6 +40,7 @@
 #include "catalog/PgIndexPredicate.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/PgSequences.h"
 #include "catalog/InformationSchema.h"
 #include "catalog/ExplicitIndexAttributes.h"
 #include "catalog/RelationSearchPath.h"
@@ -11295,6 +11296,9 @@ bool DdlExecutor::executeAlterSequence(const AlterObjectStmt* stmt, Session& s) 
         return true;
     }
 
+    // ALTER discards the issuing session's unused reservation even when
+    // OWNED BY leaves the storage generation unchanged. Preserve currval.
+    s.sequenceReservations->erase(sequenceOid);
     if (info.ownedBySpecified) {
         try {
             const auto oldDependencies = sequenceCatalog->findDepends(
@@ -14324,7 +14328,7 @@ static void dropColumnDependentViews(
         if (information_schema::matches(catalog, view)) continue;
         if (view.relnamespace == 11 &&
             (view.relname == "pg_stats" || view.relname == roles_catalog::name ||
-             view.relname == publication_tables::name)) continue;
+             view.relname == publication_tables::name || view.relname == sequence_view::name)) continue;
         auto& dependencies = graph[view.oid];
         bool hasColumnIdentity = false;
         for (const auto& dependency : catalog.findDepends(PgClassOid_Class, view.oid)) {

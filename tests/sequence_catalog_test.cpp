@@ -3,6 +3,7 @@
 #include "commands/TableManage.h"
 #include "catalog/CatalogService.h"
 #include "catalog/PgSequenceCatalog.h"
+#include "catalog/PgSequences.h"
 #include "catalog/TypeCatalogScan.h"
 #include "catalog/type_registry.h"
 #include "parser/parser.h"
@@ -44,6 +45,22 @@ int main() {
                 attributes[i].attnum==int16_t(i+1) && attributes[i].attnotnull,
                 "actual declared attribute type, ordinal and NOT NULL");
         }
+        const auto view = catalog->getClassByName("pg_sequences", 11);
+        need(view && view->relkind == 'v' && view->relnatts == 11, "sequence view has a real catalog identity");
+        need(!sequence_view::bootstrap(*catalog), "reopening the sequence view preserves its identity");
+        auto declaration = catalog->metadataSnapshot(false);
+        const auto outputs = sequence_view::descriptor(declaration);
+        need(outputs.size() == 11, "full sequence view descriptor");
+        for (size_t i = 0; i < outputs.size(); ++i)
+            need(outputs[i].physicalRelationOid == view->oid && outputs[i].physicalAttributeNumber == i + 1 &&
+                 outputs[i].name == sequence_view::fields[i].name && outputs[i].typeOid == sequence_view::fields[i].type,
+                 "sequence view keeps column identity and type");
+        for (auto& attr : declaration.attributes)
+            if (attr.attrelid == view->oid && attr.attnum == 4) attr.atttypid = 26;
+        bool conflict = false;
+        try { (void)sequence_view::descriptor(declaration); }
+        catch (const DbError& error) { conflict = error.sqlState() == "XX001"; }
+        need(conflict, "reject a corrupted regtype declaration instead of returning a plain OID");
         need(!sequence_catalog::bootstrapRelation(*catalog,true),"valid published catalog needs no repair");
         need(g_engine.getSequenceCatalogRows(database).empty(),"catalog source creates no synthetic sequence rows");
         need(!ddl.executeSql("CREATE SEQUENCE catalog_small AS smallint START 3 INCREMENT 2",session),"real smallint DDL");

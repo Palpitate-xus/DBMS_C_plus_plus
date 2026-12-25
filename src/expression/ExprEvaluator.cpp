@@ -8022,6 +8022,12 @@ struct ModResultScalarFunction {
         return callback(args);
     }
 };
+struct SqlSequenceLastValueFunction {
+    ExprValue operator()(const std::vector<ExprValue>&) const {
+        throw DbError("XX000", "pg_sequence_last_value requires its catalog context");
+    }
+};
+
 struct SqlSerialSequenceFunction {
     ExprValue operator()(const std::vector<ExprValue>&) const {
         throw DbError("XX000", "pg_get_serial_sequence requires its actual evaluation context");
@@ -8235,6 +8241,8 @@ bool ownsScalarSignatures(const std::string& name,const ScalarFunction* callback
     if (name == "pg_wal_lsn_diff") return callback && callback->target<SqlWalLsnDiffFunction>();
     if (isSessionSettingFunction(name))
         return callback && callback->target<SqlSessionSettingFunction>();
+    if (name == "pg_sequence_last_value")
+        return callback && callback->target<SqlSequenceLastValueFunction>();
     if(name=="pg_get_serial_sequence")
         return callback && callback->target<SqlSerialSequenceFunction>();
     if (name == "pg_table_is_visible")
@@ -8385,6 +8393,10 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
         }
         static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision"},"double precision"},{{"numeric"},"numeric"}};
         return *value;
+    }
+    if (name == "pg_sequence_last_value") {
+        static const auto* const signatures = new const std::vector<ScalarSignature>{{{"regclass"}, "bigint"}};
+        return *signatures;
     }
     if(name=="pg_get_serial_sequence"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text"},"text"}}; return *value; }
     if (name == "pg_my_temp_schema") {
@@ -8823,6 +8835,11 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
             if (candidate.typeCoercion) return false;
             for (size_t i = 0; i < inputs.size(); ++i) {
+                // PostgreSQL allows text and varchar to name a regclass. An
+                // explicitly typed string must still be looked up as a name.
+                if (!candidate.stored && name == "pg_sequence_last_value" &&
+                    (inputs[i] == "text" || inputs[i] == "varchar") && candidate.inputs[i] == "regclass")
+                    continue;
                 if (common_type_detail::implicit(inputs[i], candidate.inputs[i])) continue;
                 if (i == 0 && candidate.polymorphic && inputs[i] == "text" &&
                     candidate.inputs[i] == "text[]" && legacyNativeTextArray(call)) continue;
@@ -10352,6 +10369,10 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         } else if (const auto* temporarySchema = it->second.target<SqlTemporarySchemaFunction>()) {
             auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
             result = temporarySchema->invoke(args, *owner, currentDB_);
+        } else if (it->second.target<SqlSequenceLastValueFunction>()) {
+            if (args.size() != 1) throw DbError("42883", "pg_sequence_last_value requires a regclass");
+            auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
+            result = owner->sequenceLastValue(currentDB_, args.front());
         } else if (const auto* user = it->second.target<SqlRoleNameFunction>()) {
             auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
             result = user->invoke(args, *owner);
@@ -16588,6 +16609,8 @@ void ExprEvaluator::registerStatelessBuiltins() {
     functions_["current_database"]=SqlNameFunction{sql_value_detail::Kind::CurrentCatalog};
     functions_["current_schema"]=SqlNameFunction{sql_value_detail::Kind::CurrentSchema};
     functions_["pg_typeof"]=SqlTypeOfFunction{};
+    functions_["pg_sequence_last_value"] = SqlSequenceLastValueFunction{};
+    volatility_["pg_sequence_last_value"] = 'v';
     functions_["pg_get_serial_sequence"]=SqlSerialSequenceFunction{};
     functions_["pg_table_is_visible"] = SqlTableVisibilityFunction{};
     volatility_["pg_table_is_visible"] = 's';

@@ -669,6 +669,9 @@ public:
     std::vector<std::vector<ExprValue>> getAnalyzedStatisticsRows(const std::string& dbname) const;
     std::vector<std::vector<ExprValue>> getSequenceRelationRows(const std::string& dbname,
         const std::string& schema, const std::string& name, uint32_t expectedOid) const;
+    std::vector<std::vector<ExprValue>> getPgSequences(const std::string& dbname,
+        const ClassNameFilter& names) const;
+    ExprValue sequenceLastValue(const std::string& dbname, const ExprValue& identity) const;
     // All eight declared pg_sequence values from actual catalog identities
     // and persisted native parameters in this database's read ownership.
     std::vector<std::vector<ExprValue>> getSequenceCatalogRows(

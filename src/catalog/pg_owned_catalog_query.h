@@ -9,7 +9,7 @@
 namespace dbms {
 inline constexpr std::string_view pgOwnedCatalogs[] = {
     "pg_class", "pg_attribute", "pg_type", "pg_attrdef", "pg_depend", "pg_inherits", "pg_settings", "pg_am", "pg_collation",
-    "pg_constraint", "pg_roles", "pg_publication_tables", "pg_index", "pg_description"};
+    "pg_constraint", "pg_roles", "pg_publication_tables", "pg_sequences", "pg_index", "pg_description"};
 
 inline bool catalogSourceName(std::string_view schema, std::string_view name) {
     if (information_schema::compiledView(name)) return schema.empty() || schema == information_schema::schema;

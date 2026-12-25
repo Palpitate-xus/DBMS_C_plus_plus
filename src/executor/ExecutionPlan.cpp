@@ -13,6 +13,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/PgSequences.h"
 #include "catalog/InformationSchema.h"
 #include "catalog/InformationSchemaAttributes.h"
 #include "ExecutionPlan.h"
@@ -12209,7 +12210,7 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                 });
         } else if ((found->relationSchema == "pg_catalog" &&
                     (found->relationName == foreign_key_catalog::name || found->relationName == roles_catalog::name ||
-                     found->relationName == publication_tables::name)) ||
+                     found->relationName == publication_tables::name || found->relationName == sequence_view::name)) ||
                    (found->relationSchema == information_schema::schema &&
                     information_schema::compiledView(found->relationName))) {
             for (const auto& output : found->columns) {
@@ -12229,6 +12230,10 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                 readRows = [engine, database, filter = catalogNameFilter(*found, 3, "udt_name")] {
                     const auto metadata = engine->catalogService().declarationSnapshot(database);
                     return information_attributes::rows(*metadata, database, filter);
+                };
+            } else if (found->relationName == sequence_view::name) {
+                readRows = [engine, database, filter = catalogNameFilter(*found, 2, "sequencename")] {
+                    return engine->getPgSequences(database, filter);
                 };
             } else if (found->relationName == publication_tables::name) {
                 readRows = [engine, database] { return publication_tables::rows(*engine, database); };

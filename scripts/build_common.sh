@@ -823,6 +823,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/pg_class_lookup_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/information_schema_attributes_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/information_schema_sequences_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/pg_sequences_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/quoted_virtual_catalog_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/namespace_catalog_source_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/pg_stat_activity_protocol_e2e_test.py)

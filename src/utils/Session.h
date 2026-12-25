@@ -208,6 +208,15 @@ struct Session {
     // the spelling used in nextval().  Keep the string map above only as a
     // compatibility mirror for older internal callers and tests.
     std::map<uint32_t, int64_t> sequenceLastValuesByOid;
+    // Session copies used to run a command must consume the same reservation.
+    // A DDL rewrite publishes a different storage generation even for the same OID.
+    struct SequenceReservation {
+        std::string generation;
+        int64_t next;
+        int64_t end;
+    };
+    using SequenceReservations = std::map<uint32_t, SequenceReservation>;
+    std::shared_ptr<SequenceReservations> sequenceReservations = std::make_shared<SequenceReservations>();
     uint32_t lastUsedSequenceOid = 0;
     std::string lastUsedSequenceDatabase;
     bool constraintsDeferred = false; // SET CONSTRAINTS ALL/constraint_list DEFERRED
