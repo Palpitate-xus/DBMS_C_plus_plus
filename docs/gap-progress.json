@@ -2,6 +2,16 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Use integer primary key ranges for selective counts and stored aggregates",
+      "gap_ids": ["OPT-05", "OPT-10"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "src/commands/TableManage.cpp", "docs/performance-report-2026-10-30.md", "docs/test-report.md"],
+      "tests": ["tests/stored_column_count_protocol_e2e_test.py"],
+      "verification": [
+        "Check candidate counts, disjoint filters, residual predicates, memory fallback, serializable reads, concurrent deletes and restart. Compare six queries at two table sizes. Costing across competing indexes and other aggregate inputs remains open."
+      ]
+    },
+    {
       "issue": "2026-12-24 Count visible heap tuples and reduce fixed-width inputs in page batches",
       "gap_ids": ["OPT-10"],
       "status": "partial",

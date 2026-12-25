@@ -2,6 +2,59 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="range-count-20261225"></a>
+
+## 2026-12-25 · 全量回归与主键范围统计
+
+**本轮运行 2,133 个测试程序，2,105 个通过，28 个仍失败。** 另有 512 组 SQL 与 PostgreSQL 18.6 对照通过。未通过的程序与[上次全量测试](#regression-20261224)相比少了两个。表级授权和列级授权重叠时的处理已在 `695d64db` 修改，`set_operation_structured` 和 `simple_query_runtime_result` 本轮都通过。
+
+| 测试 | 运行 | 通过 | 失败 |
+| --- | ---: | ---: | ---: |
+| C++ 独立程序 | 1,224 | 1,221 | 3 |
+| 命令行前端 | 4 | 4 | 0 |
+| Python，含客户端协议 | 905 | 880 | 25 |
+
+本轮使用 `271c778f` 的数据库代码。`de59f1a3` 在[汇总测试](../tests/stored_column_count_protocol_e2e_test.py)中补充了权限检查，单独复测通过。表内每个程序只计一次。
+
+[功能清单](gap-progress.json)共 273 项。22 项完成、172 项部分实现、64 项待验证、15 项暂缓。本轮更新了主键查询和汇总的验证记录，未将任何一整项标为完成。
+
+### 哪些问题还在
+
+- 25 个 Python 程序的最后一条失败断言与[之前的失败记录](#regression-20261224)一致，比较时去掉了随机模式名的后缀。3 个 C++ 程序的失败日志与历史记录逐字节相同。[上一轮](#heap-batches-20261224)完整清单里的 COPY 超时本次没有复现。未单独复测或判定根因。
+- `array_constructor_typmod` 和 `character_array_constructor` 首先报告同一个子数组长度不一致的查询。`array_concat_implicit_typmod` 和 `bit_array_cast` 首先报告同一个不等长数组拼接查询。28 个程序失败不能用来推算有多少个独立缺陷。保留了所有断言和[此前暂停的范围](deferred-scope.md)。
+
+<details>
+<summary>查看仍失败的 28 个测试程序</summary>
+
+C++ 程序为 `factorial_signature_test.cpp`、`interval_extract_semantics_test.cpp`、`returning_declaration_api_test.cpp`。涉及[大数阶乘](issue-review-r302-factorial-declaration.md)、[时间间隔提取](issue-review-r242-interval-extract.md)和[同名函数的结果类型](issue-review-r243-temporal-part-input.md)。
+
+下表列出 `tests/` 下 25 个 Python 文件的前缀，后缀均为 `_protocol_e2e_test.py`。按现象归类，部分用例会同时遇到多个问题。
+
+| 涉及范围 | 文件名前缀 |
+| --- | --- |
+| 数组形状或拼接出错前的列信息 | `character_array_constructor`、`array_constructor_typmod`、`array_concat_implicit_typmod`、`bit_array_cast`、`bit_common_type`、`cast_declaration_modifier`、`values_bit_result`、`values_character_result`、`values_declaration`、`temporal_cast_descriptor`、`temporal_value_cast`、`timetz_binary_result` |
+| 阶乘、时间间隔的值或报错时机 | `factorial_signature`、`interval_division`、`interval_cast_context`、`interval_extract_semantics` |
+| 临时对象冲突、枚举数组、名称类型 | `sequence_duplicate_sqlstate`、`enum_array_catalog`、`name_binary_result` |
+| 绑定失败后的状态或报错前的列信息 | `bind_portal_lifecycle`、`quantified_query_demand` |
+| 派生表、列来源、窗口和浮点结果 | `derived_with_dispatch`、`cte_window_owner`、`nested_window_projection`、`float8_output` |
+
+</details>
+
+### 主键查询的正确性和恢复
+
+- [写前日志故障测试](../tests/wal_append_failure_test.cpp)通过 255 项检查，包括写入被中断、部分写入和重试。
+- 2,048 行中，统计编号 424 至 450 的商品时，本库取回 27 行。单个编号取回 1 行。两项统计分别要求编号小于 430 和大于 444，在同一范围内合计取回 12 行。第一项再排除库存未知的行，两项结果为 5 和 6。可见范围限制为 430 号商品的角色只能统计到 1 行，查询 429 号得到 0。
+- `work_mem` 为 64 kB 时，查找 800 个编号改为逐页扫描。恢复默认值后，执行计划显示按主键取回 800 行。可串行化事务使用逐页扫描。另一个会话删除 425 号后，可重复读事务仍看到 27 行。提交后和异常重启后均为 26 行。
+- 另用种子 14923 生成 1,024 行，组合 24 组条件和 6 种汇总。再分别用 `smallint`、`integer` 和 `bigint` 主键测试极值、重复区间、空值和长文本。简单和扩展协议各对照 324 次，旧版 `2703c57a`、新版与 PostgreSQL 18.6 的值、列名、类型编号和命令标签一致。
+- 按种子 271 打乱 1,024 行的写入顺序。做 12 轮更新、删除和插入，其中 4 轮提交、4 轮回滚、4 轮在有未提交修改时强制重启。独立计算预期值，核对 310 次区间汇总和 12 次新增行计数，结果一致。
+- 另用 AddressSanitizer 编译 `src/executor/ExecutionPlan.cpp`，其余对象沿用原构建。简单和扩展协议的汇总测试及上述 12 轮事务检查均通过，未报告内存访问错误。未启用泄漏检查。
+
+### 如何复测
+
+完整清单见 `bash scripts/build_tests.sh`。本次用 GCC 13.3、C++17、CMake 和 `-O0` 编译数据库，启用 ICU 与 zlib，未验证 TLS 连接。C++ 测试分别编译链接，在独立临时目录运行。Python 测试并行运行，多数连接的超时为 120 秒，另三个程序保持 15 秒。
+
+单独运行 `python3 tests/stored_column_count_protocol_e2e_test.py`，再加 `--extended` 运行一次。配置[参考库连接](../tests/compat/pg_diff_runner.py)后，给这两条命令加 `--reference18` 即可对照 PostgreSQL 18.6。512 组 SQL 对照使用 `PGDIFF_HEADERS=1`，分成 8 组，各用一个独立数据库。[手册示例](MANUAL.md#range-count-20261225)已在两端用 `psql` 执行，结果都为 `3、2、14`。[性能报告](performance-report-2026-10-30.md#range-count-20261225)
+
 <a id="heap-batches-20261224"></a>
 
 ## 2026-12-24 · 按页汇总、检查点和异常重启

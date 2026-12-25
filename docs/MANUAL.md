@@ -4,6 +4,32 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="range-count-20261225"></a>
+
+## 按商品编号统计库存
+
+想知道一段编号内有多少种商品、共剩多少件，可以用 `BETWEEN` 选出范围。它包含起点和终点。
+
+```sql
+CREATE TABLE inventory (id integer PRIMARY KEY, qty integer);
+INSERT INTO inventory VALUES (420, 8), (424, 5), (430, NULL), (450, 9), (451, 1);
+ANALYZE inventory;
+
+SELECT count(*) AS products, count(qty) AS known, sum(qty) AS units
+FROM inventory WHERE id BETWEEN 424 AND 450;
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)
+SELECT count(*) FROM inventory WHERE id BETWEEN 424 AND 450;
+```
+
+第一条查询得到 `3、2、14`。三个商品中有两个记录了库存，合计 14 件。`count(*)` 会计入库存未知的商品，`count(qty)` 和 `sum(qty)` 会跳过空值。
+
+示例表只有五行，直接扫描整张表就能完成。普通表以单列有符号整数为主键、查询范围较小时，本库也可以先按编号查找，再读取匹配的行。执行计划中的 `usedPrimaryKeyRange=true` 表示用了主键索引，`heapRowsFetched` 是取回的表记录数。其他筛选条件仍可能排除其中一些记录。
+
+查询涉及太多数据页、内存不足或当前事务需要旧版本时，数据库可以改用逐页扫描。无需改写 SQL。用 `ANALYZE` 更新统计信息有助于选择读取方式，最终计数仍按当前事务能看到的记录计算。
+
+[两种表大小的计时](performance-report-2026-10-30.md#range-count-20261225) · [事务与恢复验证](test-report.md#range-count-20261225)
+
 <a id="heap-batches-20261224"></a>
 
 ## 统计商品数量和库存

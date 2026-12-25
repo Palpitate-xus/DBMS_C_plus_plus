@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 按整数主键范围计数和汇总
+
+[PostgreSQL 的 B 树](https://www.postgresql.org/docs/18/indexes-types.html)可以处理等值和范围条件。它还可以[先收集位置，再按表页读取](https://www.postgresql.org/docs/18/using-explain.html)。[SQLite](https://www.sqlite.org/queryplanner.html)说明了查到起点后如何顺序读取相邻索引项。[DuckDB](https://duckdb.org/docs/2.0/guides/performance/indexing.html)则根据预估的匹配数量判断是否考虑索引扫描。
+
+本库现在可以先通过单列整数主键找出候选行，再按表中位置读取并汇总。对新增加的计数路径，如果统计直方图中至少一半的分界值落在查询范围内，会跳过这次范围查找。这个判断只用于选择读取方式。真正读取时还会检查内存预算、访问页数和事务可见性。不同汇总各有 `FILTER` 时，只有它们都约束同一列才能用这组条件缩小范围。读取后仍分别判断各个条件。
+
+[`271c778f` 的计时](performance-report-2026-10-30.md#range-count-20261225)和[验证](test-report.md#range-count-20261225)覆盖部分无分组查询。`OPT-05` 和 `OPT-10` 仍为部分完成。仍需比较多个可用索引的代价，改善统计信息缺失时的选择，并支持更多输入类型。
+
 ## 2026-12-24 · 按页汇总和独立检查点
 
 [PostgreSQL 18 的精确计数](https://www.postgresql.org/docs/18/functions-aggregate.html)需要扫描表或覆盖所有行的索引。[仅扫描索引](https://www.postgresql.org/docs/18/indexes-index-only-scans.html)时，能否跳过表页取决于事务可见性。[SQLite 的 Count 指令](https://www.sqlite.org/opcode.html#Count)区分精确计数与估计。[DuckDB](https://duckdb.org/docs/2.0/internals/vector.html)把一批值交给运算符处理。
