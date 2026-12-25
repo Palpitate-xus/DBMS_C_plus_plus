@@ -8,6 +8,8 @@
 
 [PostgreSQL 的 RowDescription](https://www.postgresql.org/docs/18/protocol-message-formats.html#PROTOCOL-MESSAGE-FORMATS-ROWDESCRIPTION)包含来源表编号和实际列号。现用绑定后的列追溯直接投影，覆盖同名局部查询、空结果和保持相同类型及长度的部分转换。跨库复核时，另外检查编号是否指向各自目录中的同一张表。
 
+[PostgreSQL 的 LATERAL 子查询](https://www.postgresql.org/docs/18/queries-table-expressions.html#QUERIES-LATERAL)可以引用左边的表。PostgreSQL 18.6 在 `parse_clause.c` 里控制左表何时可见，在 `parse_target.c` 里从输出列追溯来源。[DuckDB](https://duckdb.org/docs/stable/sql/query_syntax/from#lateral-joins)还能自动识别这种引用。[SQLite 的列来源接口](https://www.sqlite.org/c3ref/column_database_name.html)区分直接读出的列和表达式。这里按 PostgreSQL 的规则，只在写了 `LATERAL` 的右侧子查询中加入左表，用实际引用的表和列生成客户端说明。已检查左侧是单表的 `CROSS JOIN LATERAL`，没有覆盖全部嵌套联表。
+
 `TYPE-16`、`TYPE-19`、`QRY-01`、`PROTO-04` 保持部分实现。相关子查询、扩展协议报错时机和部分列信息仍有差异。参见[测试范围和失败记录](test-report.md#array-slices-20261225)及[性能对照](performance-report-2026-10-30.md#array-slices-20261225)。
 
 ## 2026-12-25 · 数组下标、切片和大数组写入

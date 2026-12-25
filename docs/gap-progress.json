@@ -7,7 +7,7 @@
       "status": "partial",
       "evidence": ["src/expression/ArraySliceValue.h", "src/expression/PlannedArrayConstant.h", "src/expression/prepared_query_execution.cpp", "src/parser/query_binding.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
       "tests": ["tests/array_expr_test.cpp", "tests/compat/array_slice.py", "tests/physical_column_origin_protocol_e2e_test.py", "tests/fromless_select_execution_demand_protocol_e2e_test.py", "tests/virtual_generated_owning_test.cpp"],
-      "verification": ["Two full regression runs plus selected reruns and PostgreSQL 18.6 comparisons. Lateral origins and extended protocol differences remain open."]
+      "verification": ["Four complete regression runs and separate PostgreSQL 18.6 comparisons. All Python and frontend programs reran after the last main.cpp edit. COPY cancellation timed out again. Tests cover single-table CROSS JOIN LATERAL sources, local alias shadowing and implicit column names. Extended protocol differences and strict private relation ID mismatches remain open."]
     },
     {
       "issue": "2026-12-25 Update array elements and slices and initialize external storage after type validation",

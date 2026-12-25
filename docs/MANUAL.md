@@ -24,6 +24,26 @@ SELECT (ARRAY[[1,2,3],[4,5,6]])[1:2][2:3] AS part;
 
 没有 `FROM` 的查询也会检查排序列。`SELECT 42 AS answer ORDER BY answer` 返回 42。改成 `ORDER BY 2` 会报 `42P10`，因为结果只有一列。
 
+<a id="lateral-columns-20261225"></a>
+
+## 内外两张表都叫 a 时，读取的是哪一列
+
+子查询优先使用自己的表名和别名。下面的 `a.label` 读取 `labels` 表，返回 `parcel`。把内层的 `labels AS a` 改成 `labels AS b`，内层就没有叫 `a` 的表了。此时 `LATERAL` 允许它读取外层订单的 `a.label`，返回 `order`。
+
+```sql
+CREATE TABLE orders(id integer, label text);
+CREATE TABLE labels(id integer, label text);
+INSERT INTO orders VALUES (7, 'order');
+INSERT INTO labels VALUES (8, 'parcel');
+
+SELECT a.id, q.label
+FROM orders AS a
+CROSS JOIN LATERAL (SELECT a.label FROM labels AS a) AS q;
+-- 7   parcel
+```
+
+两种写法都能用 `q.label` 读取结果。实际业务中建议用不同的别名，让读代码的人一眼看出列来自哪张表。
+
 <a id="array-update-20261225"></a>
 
 ## 只改数组中的一项或连续几项
