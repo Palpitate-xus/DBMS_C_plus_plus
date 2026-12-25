@@ -1,5 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="sequence-cost-20261225"></a>
+
+## 2026-12-25 · 取号时如何选择同名函数
+
+[PostgreSQL 18 的函数选择规则](https://www.postgresql.org/docs/18/typeconv-func.html)要求先找出可能匹配的函数，再比较参数类型。单引号里的名字还没有指定类型时，接受文本的自定义函数可能优先于内置的 `nextval(regclass)`。[PostgreSQL 18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/namespace.c#L1224-L1225)先按函数名查系统缓存。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/function/function_binder.cpp)会比较参数隐式转换的代价。[SQLite](https://www.sqlite.org/appfunc.html)还允许按参数个数和文本编码注册同名函数。
+
+本库在事务持有数据库锁时，先检查搜索路径各模式里是否可能存在同名函数，包括旧格式文件。对直接写出序列名的常见调用，如果确认没有自定义候选，就省去查找这些模式的步骤。遇到可能的候选、文件检查出错或缺少事务锁，仍按原流程解析。每次调用都会重新检查，不跨语句保存“没有同名函数”的结论。
+
+客户端查询返回列的类型时，已确定要完整检查表达式的函数不再额外查询一次同名函数。只有可能返回多行的函数名才需要再次确认由哪个函数生成多行结果。保留 `unnest`、`generate_series` 等函数的同名重载检查。
+
+`CAT-15` 和 `FUNC-05` 仍为部分实现。本次只验证了下列测试覆盖的调用形式，不涉及长期保存计划、跨进程协调和完整日志恢复。[使用示例](MANUAL.md#sequence-oid-20261225) · [测试结果](test-report.md#sequence-cost-20261225) · [查询耗时](performance-report-2026-10-30.md#sequence-cost-20261225)
+
 <a id="sequence-oid-20261225"></a>
 
 ## 2026-12-25 · 按序列编号读取和设置号码

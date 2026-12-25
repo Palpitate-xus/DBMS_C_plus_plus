@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[最近一次全量测试](test-report.md#sequence-oid-20261225)（`282eff8b`）通过 2123/2147 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+[最近一次全量测试](test-report.md#sequence-cost-20261225)（`9eedaacd`）通过 2123/2147 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+
+## 2026-12-25 · 按名称取号
+
+减少了选择同名函数时的重复查询。[性能报告](performance-report-2026-10-30.md#sequence-cost-20261225)包含默认编译选项和关闭优化两组结果。[COPY 取消用例](test-report.md#sequence-cost-20261225)第一轮超时，第二轮通过，偶发问题仍待解决。
 
 ## 2026-12-25 · 用编号操作序列
 

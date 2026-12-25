@@ -9,9 +9,9 @@
 <details>
 <summary>可以用序列编号取号了 · 2026-12-25</summary>
 
-从系统表查到订单号序列的编号后，可以直接用它取号、查看上次取到的号码或设置下一号。序列改名后编号仍然有效。删除后再建同名序列，旧编号不会操作新序列。
+从系统表查到订单号序列的编号后，可以直接用它取号。序列改名后编号仍然有效。按名称取号时，数据库也减少了查找同名函数的次数。
 
-[操作示例](docs/MANUAL.md#sequence-oid-20261225) · [测试结果](docs/test-report.md#sequence-oid-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#sequence-oid-20261225)
+[操作示例](docs/MANUAL.md#sequence-oid-20261225) · [测试结果](docs/test-report.md#sequence-cost-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#sequence-cost-20261225)
 
 </details>
 

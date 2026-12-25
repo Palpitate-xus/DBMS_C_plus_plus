@@ -171,6 +171,7 @@ DROP SEQUENCE payment_no;
 
 - `regclass` 用对象编号表示表、视图或序列。序列改名后编号保持不变。删除再重建会得到新编号。用旧编号操作已删除的序列会收到 `XX000`。
 - 对内置取号函数，`nextval('12345')` 把纯数字当作编号。要按名称查找名为 `12345` 的序列，请用 `nextval('12345'::text)`。应用把参数声明为文本时同样按名字查找。
+- 如果搜索路径中有自定义的 `nextval(text)`，写 `nextval('payment_no')` 可能会调用它。要明确使用内置函数并指定序列所在的模式，可以写 `pg_catalog.nextval('public.payment_no')`。这个调用会实际取走一个号码。
 - `setval` 的第二个参数是整数，第三个参数是布尔值。传 `false` 后，下次取号返回指定值，当前连接的 `currval` 暂时不变。省略第三个参数时按 `true` 处理。回滚事务不会撤销已执行的取号或设置操作。
 
 [多连接预留号码](#sequence-cache-20261225) · [测试结果](test-report.md#sequence-oid-20261225) · [性能](performance-report-2026-10-30.md#sequence-oid-20261225)
