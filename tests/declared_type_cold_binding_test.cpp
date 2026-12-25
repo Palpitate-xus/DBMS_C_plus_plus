@@ -3,6 +3,8 @@
 #include "commands/TableManage.h"
 #include "common/DbError.h"
 #include "utils/Session.h"
+#include "expression/expr_helper.h"
+#include "expression/DatumMetadataContext.h"
 #include "test_utils.h"
 #include "cold_catalog_fixture.h"
 #include <iostream>
@@ -41,8 +43,19 @@ int main() {
         catch(const DbError& error){pass=error.sqlState()=="42704";}
         require(pass,sql);
     }
+    // A supplied analysis context still owns every declaration, including
+    // keywords that do not need a catalog in the standalone path.
+    DatumMetadataContext supplied;
+    supplied.inputDeclaration = [](const std::string& spelling) { return "owned:" + spelling; };
+    for (const std::string type : {"real", "double precision", "numeric",
+                                   "real[]", "double precision[]", "numeric[]"}) {
+        require(ExprHelper::declaredTypeInput(type, database, &g_engine) == type,
+                "canonical input " + type);
+        require(ExprHelper::declaredTypeInput(type, database, &g_engine, &supplied) == "owned:" + type,
+                "supplied declaration " + type);
+    }
     const auto after=g_engine.catalogService().metadataSnapshot(database);
     require(after.types.empty() && after.namespaces.empty() && !g_engine.catalogService().has(database),"preparation did not initialize/write the catalog");
     std::cout<<"DECLARED_TYPE_COLD_CHECKED="<<checked<<" FAILED="<<failed<<'\n';
-    return checked==12 && !failed?0:1;
+    return checked==24 && !failed?0:1;
 }

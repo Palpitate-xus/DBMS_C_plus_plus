@@ -8633,12 +8633,13 @@ bool hasAggregateSyntax(const FunctionCallExpr& call) {
 // for all known inputs and the preferred string type for every unknown
 // literal. Other destinations (e.g. an untyped repeat count), casts and
 // polymorphic signatures still need normal candidate ranking.
-ResolvedScalarFunction leadingStringBuiltin(const std::string& name,
+ResolvedScalarFunction leadingConcreteBuiltin(const std::string& name,
     const std::vector<std::string>& inputs, const FunctionCallExpr& call) {
     if (!call.namedArgs.empty() || hasAggregateSyntax(call) ||
         !(isDeclaredStringTransform(name) || isTrimScalarName(name) ||
           isStringLengthScalarName(name) || isCharacterCodeScalarName(name) ||
-          name == "starts_with" || name == "strpos")) return {};
+          name == "starts_with" || name == "strpos" || name == "sqrt" ||
+          name == "exp" || name == "ln" || name == "log" || name == "log10")) return {};
     for (const auto& signature : scalarSignatures(name)) {
         if (inputs.size() != signature.inputs.size()) continue;
         size_t i = 0;
@@ -9094,7 +9095,7 @@ ResolvedScalarFunction resolveScalarFunction(
                 inputs.push_back(scalarArgumentType(argument, database, engine, evaluator, inputType));
             }
             if (!path.empty() && path.front() == "pg_catalog") {
-                auto builtin = leadingStringBuiltin(result.name, inputs, *call);
+                auto builtin = leadingConcreteBuiltin(result.name, inputs, *call);
                 if (builtin.found) return builtin;
             }
             if (schema.empty()) filterFunctionNamespaces(*engine, database, path);

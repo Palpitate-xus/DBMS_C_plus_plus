@@ -67,7 +67,8 @@ def main():
     try:
         if reference:
             setup("BEGIN")
-        setup("CREATE SCHEMA sqrt_" + uuid.uuid4().hex[:12])
+        schema = "sqrt_" + uuid.uuid4().hex[:12]
+        setup("CREATE SCHEMA " + schema)
         # TEMP objects are isolated to this connection, also on the reference.
         for value, expected in cases:
             check("SELECT sqrt('" + value + "'::numeric)", expected)
@@ -135,6 +136,29 @@ def main():
                     setup("ROLLBACK TO sqrt_role")
                     setup("RELEASE sqrt_role")
         print("[NUMERIC SQRT PROTOCOL] constant and signature errors passed")
+        # Fixed SQL keywords differ from physical type names and quoted identifiers.
+        for name in ("float8", "numeric"):
+            setup(f'CREATE DOMAIN {schema}."{name}" AS integer CHECK (VALUE > 0)')
+        setup(f"SET search_path={schema},pg_catalog")
+        for declaration, oid in (("double precision", 701), ("real", 700), ("numeric", 1700),
+                                 ("pg_catalog.float8", 701), ("pg_catalog.numeric", 1700)):
+            sql = f"SELECT (-2)::{declaration}"
+            result = query(sql)
+            assert result[1] is None and result[0] == [["-2"]] and result[5] == [oid], (sql, result)
+        for declaration in ("float8", '"numeric"', f'{schema}."float8"', f'{schema}."numeric"'):
+            if reference:
+                setup("SAVEPOINT shadow_type")
+            result = query(f"SELECT (-2)::{declaration}")
+            assert result[1] == "23514", (declaration, result)
+            if reference:
+                setup("ROLLBACK TO shadow_type")
+                setup("RELEASE shadow_type")
+        for declaration, oid in (("double precision", 1022), ("real", 1021), ("numeric", 1231)):
+            sql = f"SELECT ARRAY[1,2]::{declaration}[]"
+            result = query(sql)
+            assert result[1] is None and result[0] == [["{1,2}"]] and result[5] == [oid], (sql, result)
+        setup("RESET search_path")
+        print("[NUMERIC SQRT PROTOCOL] keyword and domain resolution passed")
     finally:
         if server:
             runner.stop_ours(server)
