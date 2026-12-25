@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Advisory function binding and effects, also runnable against PostgreSQL 18."""
 import socket
+import time
 from contextlib import closing
 
 from compat.numeric_type_review import Review
@@ -94,6 +95,57 @@ def describe(wire, peer):
     available(peer, 32, True)
 
 
+def anonymous_blocks(wire, peer):
+    wire.command("DO $$ DECLARE k int := 81; BEGIN PERFORM pg_advisory_lock(k); "
+                 "IF FOUND THEN PERFORM pg_advisory_lock(82); END IF; END $$", "DO")
+    for key in (81, 82):
+        available(peer, key, False)
+        scalar(wire, f"pg_advisory_unlock({key})", "t", 16)
+        available(peer, key, True)
+
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("DO $$ BEGIN PERFORM pg_advisory_xact_lock(81); END $$", "DO", b"T")
+    available(peer, 81, False)
+    wire.command("COMMIT", "COMMIT")
+    available(peer, 81, True)
+    wire.command("CREATE TABLE do_results(id int PRIMARY KEY)", "CREATE TABLE")
+    wire.query("""DO $$ BEGIN
+        INSERT INTO do_results VALUES(123);
+        PERFORM pg_advisory_xact_lock(81);
+        PERFORM pg_advisory_lock(82);
+        PERFORM 1 / 0;
+    END $$""", tag=None, state="22012")
+    available(peer, 81, True)
+    available(peer, 82, False)
+    scalar(wire, "pg_advisory_unlock(82)", "t", 16)
+    wire.query("SELECT id FROM do_results", tag="SELECT 0", fields=[("id", 23)])
+    wire.command("DROP TABLE do_results", "DROP TABLE")
+
+
+def boolean_effects(wire, peer):
+    for suffix, result in (("AND false", "f"), ("OR true", "t"),
+                           ("AND (2=3)", "f"), ("OR (2=2)", "t"),
+                           ("AND pg_try_advisory_lock(82) AND false", "f")):
+        scalar(wire, "pg_try_advisory_lock(81) " + suffix, result, 16)
+        available(peer, 81, True)
+        available(peer, 82, True)
+    wire.query("SELECT pg_try_advisory_lock(81) AND false FROM (VALUES (1)) AS t(k)",
+               rows=[("f",)], fields=[("?column?", 16)])
+    available(peer, 81, True)
+    for suffix, result in (("AND NULL", None), ("OR NULL", "t"),
+                           ("AND true", "t"), ("OR false", "t")):
+        scalar(wire, "pg_try_advisory_lock(81) " + suffix, result, 16)
+        available(peer, 81, False)
+        scalar(wire, "pg_advisory_unlock(81)", "t", 16)
+
+    # Binding and errors from planning the left operand still precede pruning.
+    for first, state in (("pg_advisory_lock(81)", "42804"), ("missing_predicate(81)", "42883"),
+                         ("(1/0 = 0)", "22012")):
+        wire.query(f"SELECT {first} AND false", tag=None, state=state)
+    available(peer, 81, True)
+    scalar(wire, "false AND (1/0 = 0)", "f", 16)
+
+
 def routines(wire, peer):
     wire.command("""CREATE FUNCTION take_key(k integer) RETURNS boolean LANGUAGE plpgsql AS $$
         BEGIN
@@ -175,6 +227,34 @@ def triggers(review, wire, peer):
     available(peer, 9812, True)
 
 
+def cancel_waiter(review, owner):
+    port = review.server["port"]
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        pid, secret = review.client.startup(sock, "alice", "info")
+        waiter = Wire(review.client, sock)
+        scalar(owner, "pg_advisory_lock(9762)")
+        sock.sendall(waiter.packet(b"Q", b"SELECT pg_advisory_xact_lock(9762)\0"))
+        # Observe the wait before cancelling. A fixed sleep can cancel an idle backend.
+        deadline = time.monotonic() + 5
+        while True:
+            rows, error, _, _, _ = review.runner.decode_wire_result(
+                owner.send_statements("SELECT * FROM pg_locks"))
+            assert error is None
+            waiting = [r for r in rows if r[0] == "advisory" and r[2] == "bigint:9762"]
+            if sorted(r[4] for r in waiting) == ["f", "t"]:
+                break
+            assert time.monotonic() < deadline, rows
+            time.sleep(0.01)
+        review.client.send_cancel_request(port, pid, secret)
+        waiter.check("cancel during lock wait", review.client.read_until_ready(sock),
+                     state="57014", tag=None)
+        scalar(owner, "pg_advisory_unlock(9762)", "t", 16)
+        available(waiter, 9762, True)
+        rows, error, _, _, _ = review.runner.decode_wire_result(
+            owner.send_statements("SELECT * FROM pg_locks"))
+        assert error is None and not any(r[0] == "advisory" for r in rows), rows
+
+
 def recovery(review, wire):
     wire.command("BEGIN", "BEGIN", b"T")
     wire.command("INSERT INTO lock_target VALUES (2)", "INSERT 0 1", b"T")
@@ -199,11 +279,14 @@ def main():
             for mode in (wire, Wire(review.client, review.sock, extended=True)):
                 signatures(mode, peer)
                 effects(mode, peer)
+                anonymous_blocks(mode, peer)
+                boolean_effects(mode, peer)
             describe(wire, peer)
             routines(wire, peer)
             wait_limits(review, wire, peer)
             triggers(review, wire, peer)
         if review.server is not None:
+            cancel_waiter(review, wire)
             recovery(review, wire)
         print("advisory function checks passed")
     finally:

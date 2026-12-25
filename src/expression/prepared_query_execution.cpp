@@ -441,6 +441,15 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         }
         const auto right = binary->op=="::" ? std::optional<ExprValue>(ExprValue{})
             : simplifyCaseConstants(binary->right,evaluator,roles);
+        // After walking the left operand (including its constant errors),
+        // a decisive right constant can discard any remaining runtime call.
+        // NULL is never decisive under SQL three-valued logic.
+        if (right && !right->isNull &&
+            ((op == "and" && !right->asBool()) || (op == "or" && right->asBool()))) {
+            const ExprValue result("boolean", op == "or" ? "t" : "f");
+            expression = constantExpression(result, binary);
+            return result;
+        }
         if (roles && roles->textConcatenation && op == "||" &&
             ((left && left->isNull) || (right && right->isNull)) &&
             roles->textConcatenation(binary)) {

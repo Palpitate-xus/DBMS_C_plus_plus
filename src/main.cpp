@@ -5302,7 +5302,7 @@ static bool handleCopy(const string& sql, Session& s) {
     });
 }
 
-enum class ValueBindingSite { Any, ConstantScalar, Window, Bitwise, PlannedMath };
+enum class ValueBindingSite { Any, ConstantScalar, Window, Bitwise, PlannedScalar };
 static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite site = ValueBindingSite::Any);
 
 static bool hasDirectPreparedRowCount(const dbms::Stmt* root) {
@@ -6672,7 +6672,7 @@ static bool isStringLengthScalarName(const string& name) {
 
 static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite site) {
     const bool constantScalarOnly = site == ValueBindingSite::ConstantScalar;
-    const bool plannedMathOnly = site == ValueBindingSite::PlannedMath;
+    const bool plannedScalarOnly = site == ValueBindingSite::PlannedScalar;
     const bool windowOnly = site == ValueBindingSite::Window;
     const bool masksOnly = site == ValueBindingSite::Bitwise;
     const bool includeMasks = site == ValueBindingSite::Any || masksOnly;
@@ -6685,18 +6685,18 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite 
     expression=[&](const dbms::Expr* value)->bool {
         if(!value)return false;
         if(const auto* literal=dynamic_cast<const dbms::LiteralExpr*>(value);
-                literal && !plannedMathOnly && !masksOnly && !windowOnly && !constantScalarOnly && literal->typeName.empty() && toLower(literal->value)=="default")
+                literal && !plannedScalarOnly && !masksOnly && !windowOnly && !constantScalarOnly && literal->typeName.empty() && toLower(literal->value)=="default")
             return true;
         if(value->preparedSubquery && statement(value->preparedSubquery.get()))return true;
         if(const auto* call=dynamic_cast<const dbms::FunctionCallExpr*>(value)) {
-            if(!plannedMathOnly && !masksOnly && call->hasOver && !constantScalarOnly)return true;
+            if(!plannedScalarOnly && !masksOnly && call->hasOver && !constantScalarOnly)return true;
             dbms::CatalogManager::QualifiedName routine;
             if (includeMasks && dbms::bitwise::aggregateOperator(call->funcName)) return true;
-            if(plannedMathOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
-               (dbms::isLogarithmScalarName(toLower(routine.name)) ||
+            if(plannedScalarOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
+               (dbms::advisoryFunction(routine.name) || dbms::isLogarithmScalarName(toLower(routine.name)) ||
                 dbms::isDegreeTrigScalarName(toLower(routine.name)) || toLower(routine.name)=="date_bin" ||
                 toLower(routine.name)=="date_trunc"))return true;
-            if(!plannedMathOnly && !masksOnly && !windowOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
+            if(!plannedScalarOnly && !masksOnly && !windowOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
                (dbms::advisoryFunction(routine.name) || routine.name=="abs" || (toLower(routine.name)=="starts_with" || toLower(routine.name)=="ascii" || toLower(routine.name)=="chr" || dbms::isNumericScaleScalarName(toLower(routine.name)) || toLower(routine.name)=="gcd" || toLower(routine.name)=="lcm" || toLower(routine.name)=="factorial") || routine.name=="array_position" || routine.name=="array_positions" || (!constantScalarOnly &&
                 (declaredScalars.count(routine.name) || dbms::isTrimScalarName(toLower(routine.name)) ||
                  toLower(routine.name)=="strpos" || isFixedFloat8ScalarName(routine.name) ||
@@ -6704,7 +6704,7 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite 
                 return true; // Validate real overloads even if no row/branch will execute.
             for(const auto& argument:call->args)if(expression(argument.get()))return true;
             for(const auto& argument:call->namedArgs)if(expression(argument.value.get()))return true;
-            if(plannedMathOnly)
+            if(plannedScalarOnly)
                 for(const auto& key:call->aggregateOrderKeys)if(expression(key.expr.get()))return true;
             for(const auto& key:call->over.partitionBy)if(expression(key.get()))return true;
             for(const auto& key:call->over.orderBy)if(expression(key.first.get()))return true;
@@ -6749,7 +6749,7 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite 
             for(const auto& cell:row)if(expression(cell.get()))return true;
         return expression(select->whereClause.get()) || expression(select->having.get()) ||
             source(select->fromClause.get()) || statement(select->setOpLhs.get()) || statement(select->setOpRhs.get()) ||
-            ((windowOnly || includeMasks || plannedMathOnly) && (expression(select->limitExpr.get()) || expression(select->offsetExpr.get())));
+            ((windowOnly || includeMasks || plannedScalarOnly) && (expression(select->limitExpr.get()) || expression(select->offsetExpr.get())));
     };
     return statement(root);
 }
@@ -9326,6 +9326,24 @@ static bool handleDoBlock(const string& sql, Session& s) {
     if (!extractQuotedSqlBody(sql.substr(2), body)) {
         cout << "SQL syntax error: DO requires a quoted block" << endl;
         return true;
+    }
+    // PERFORM consumes a query result inside one PL/pgSQL invocation. A
+    // statement-by-statement SQL dispatcher cannot retain FOUND or variables
+    // and would expose rows to the outer DO command.
+    const auto tokens = dbms::SQLParser::tokenize(body);
+    if (std::any_of(tokens.begin(), tokens.end(), [](const string& token) {
+            return toLower(token) == "perform";
+        })) {
+        dbms::StorageEngine::UDFInfo block;
+        block.name = "inline_code_block";
+        block.language = "plpgsql";
+        block.returnType = "void";
+        block.expression = body;
+        string result;
+        if (!g_engine.callUDFDefinition(s.currentDB, block, {}, result))
+            throw dbms::DbError("42601", "invalid anonymous PL/pgSQL block");
+        cout << "DO" << endl;
+        return false;
     }
     body = trim(body);
     if (startsWithKeyword(toLower(body), "begin")) {
@@ -30138,7 +30156,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         // DEFAULT as an ordinary string. Preserve the original source and
         // declaration priority; quoted/qualified columns are not DEFAULT.
         {
-            const bool hasPlannedMath = requiresParsedValueBinding(selectSyntax.stmt.get(), ValueBindingSite::PlannedMath);
+            const bool hasPlannedScalar = requiresParsedValueBinding(selectSyntax.stmt.get(), ValueBindingSite::PlannedScalar);
             const bool columnAliases = originalSelect && originalSelect->fromClause &&
                 originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
                 !originalSelect->fromClause->columnAliases.empty();
@@ -30152,18 +30170,18 @@ static bool executeInternal(const string& rawSql, Session& s,
                     (source.name == "pg_stat_activity" || source.name == "pg_database"))
                     throw dbms::DbError("0A000", "catalog column alias lists require the complete source schema");
             }
-            if(hasPlannedMath || columnAliases || requiresParsedValueBinding(selectSyntax.stmt.get()) ||
+            if(hasPlannedScalar || columnAliases || requiresParsedValueBinding(selectSyntax.stmt.get()) ||
                requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::Window)) {
                 auto query=make_shared<dbms::PreparedQuery>(prepareRuntimeValueDeclaration(s, effectiveRawSql));
                 validateWindowQueryPlacements(query->ast.get());
-                if((hasPlannedMath || columnAliases) && supportsPreparedViewRead(*query)) {
+                if((hasPlannedScalar || columnAliases) && supportsPreparedViewRead(*query)) {
                     // Use the same plan for the constant check and execution.
                     // A source alias list belongs to the actual bound range,
                     // not a legacy FROM token or an output column name.
                     executePreparedReadReceiver(s,query);
                     return false;
                 }
-                if(hasPlannedMath || requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::ConstantScalar)) {
+                if(hasPlannedScalar || requiresParsedValueBinding(selectSyntax.stmt.get(),ValueBindingSite::ConstantScalar)) {
                     // Some legacy CAST/text receivers can return an empty
                     // source without opening a native plan. Run the same pure
                     // constant planner first; never execute a source/provider
@@ -43618,7 +43636,7 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
         ((dbms::SQLParser::requiresQuerySnapshot(rawSql) && !databaseIndependentQuery) ||
          isTopLevelDml(rawSql) || isTopLevelLockingSelect(rawSql) ||
          command == dbms::SqlCommand::Execute ||
-         command == dbms::SqlCommand::Explain);
+         command == dbms::SqlCommand::Do || command == dbms::SqlCommand::Explain);
     const bool notificationStatementTransaction = outermost &&
         !statementTransaction && !g_engine.inTransaction() &&
         !dbms::notificationManager().inTransaction(s.pid) &&
