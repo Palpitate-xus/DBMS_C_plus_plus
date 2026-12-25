@@ -1590,7 +1590,7 @@ static void registerTableInCatalog(CatalogManager& cat, const TableSchema& tbl,
         const auto owner = authCatalog().getAuthIdByName(tbl.owner);
         if (owner) cls.relowner = owner->oid;
     }
-    Oid classOid = cat.createClass(cls);
+    Oid classOid = tbl.isTemporary ? cat.createClass(cls) : cat.createTableClass(cls);
 
     for (size_t i = 0; i < tbl.len(); ++i) {
         PgAttributeRow attribute = catalogAttributeForColumn(
@@ -12742,6 +12742,12 @@ bool DdlExecutor::executeDropType(const DropStmt* stmt, Session& s) {
     if (targetType && elementType && targetType->typtype == 'b' &&
         targetType->typcategory == 'A' && elementType->typarray == targetType->oid)
         throw DbError("2BP01", "cannot drop an automatic array type independently of its element type");
+
+    if (targetType && targetType->typtype == 'c' && targetType->typrelid) {
+        const auto owner = typeCatalogOwner->getClass(targetType->typrelid);
+        if (owner && owner->relkind == 'r' && owner->reltype == targetType->oid)
+            throw DbError("2BP01", "cannot drop a table row type independently of its table");
+    }
 
     const bool registeredComposite = targetType && targetType->typtype == 'c' && !composite.name.empty();
     std::vector<std::pair<std::string, PgProcRow>> compositeRoutines;

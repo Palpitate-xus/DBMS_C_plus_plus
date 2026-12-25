@@ -163,6 +163,8 @@ public:
     // pg_class
     // =====================================================================
     Oid createClass(const PgClassRow& row);
+    // SQL tables own a row type and its automatically named array.
+    Oid createTableClass(const PgClassRow& row);
     const PgClassRow* findClass(Oid oid) const;
     const PgClassRow* findClassByName(const std::string& name, Oid nspOid) const;
     std::optional<PgClassRow> getClass(Oid oid) const;
@@ -426,7 +428,7 @@ public:
 
     // 获取下一个可用 OID（用于外部手动分配）
     Oid allocateOid();
-    void finishOidBootstrap();
+    bool finishOidBootstrap();
 
 private:
     struct ReadOnlyTag {};
@@ -501,6 +503,9 @@ private:
     std::vector<PgDependRow> findAllDependentsUnlocked(Oid refclassid, Oid refobjid) const;
 
     bool dropAttributesUnlocked(Oid relOid);
+    Oid createClassUnlocked(const PgClassRow& row);
+    void attachTableTypeUnlocked(PgClassRow& relation);
+    void renameTableTypeUnlocked(const PgClassRow& relation, const std::string& newName);
     bool dropClassUnlocked(Oid oid);
     bool dropNamespaceUnlocked(Oid oid);
     bool dropProcUnlocked(Oid oid);

@@ -1165,8 +1165,90 @@ const PgClassRow* CatalogManager::findClassUnlocked(Oid oid) const {
     return nullptr;
 }
 
+// Ordinary table types depend on the table, unlike a standalone composite
+// whose catalog relation depends on the type. Both links are internal.
+void CatalogManager::attachTableTypeUnlocked(PgClassRow& relation) {
+    const auto* previous = findTypeByNameUnlocked(relation.relname, relation.relnamespace);
+    if (previous && !ownedArrayType(*previous, types_, typeByOid_))
+        throw DbError("42710", "type \"" + relation.relname + "\" already exists");
+
+    if (!relation.oid) relation.oid = oidGen_->allocate(true);
+    PgTypeRow array, record;
+    // PostgreSQL reserves the array identity before constructing its element.
+    array.oid = oidGen_->allocate(true);
+    record.oid = oidGen_->allocate(true);
+    record.typname = relation.relname;
+    record.typnamespace = array.typnamespace = relation.relnamespace;
+    record.typowner = array.typowner = relation.relowner;
+    record.typtype = 'c';
+    record.typcategory = 'C';
+    record.typrelid = relation.oid;
+    record.typarray = array.oid;
+    record.typalign = array.typalign = 'd';
+    record.typstorage = array.typstorage = 'x';
+    record.typinput = 2290; record.typoutput = 2291;
+    record.typreceive = 2402; record.typsend = 2403;
+    array.typcategory = 'A';
+    array.typelem = record.oid;
+    array.typinput = 750; array.typoutput = 751;
+    array.typreceive = 2400; array.typsend = 2401;
+    array.typanalyze = 3816;
+
+    if (previous) moveAutomaticArrayName(record, types_, typeByOid_);
+    array.typname = automaticArrayName(record.typname, record.typnamespace, types_);
+    relation.reltype = record.oid;
+    persistence_->reuse.relations.change();
+    persistence_->reuse.types.change();
+    persistence_->reuse.dependencies.change();
+    depends_.push_back({PgClassOid_Type, record.oid, 0, PgClassOid_Class, relation.oid, 0, 'i'});
+    depends_.push_back({PgClassOid_Type, array.oid, 0, PgClassOid_Type, record.oid, 0, 'i'});
+    typeByOid_[record.oid] = types_.size();
+    types_.push_back(std::move(record));
+    typeByOid_[array.oid] = types_.size();
+    types_.push_back(std::move(array));
+}
+
+void CatalogManager::renameTableTypeUnlocked(const PgClassRow& relation, const std::string& newName) {
+    if (!relation.reltype || relation.relkind != 'r' || relation.relname == newName) return;
+    const auto* record = findTypeUnlocked(relation.reltype);
+    const auto* array = record ? findTypeUnlocked(record->typarray) : nullptr;
+    if (!record || !array || !isNamedRecordArray(*array, *record) ||
+        record->typrelid != relation.oid || record->typnamespace != relation.relnamespace ||
+        record->typname != relation.relname)
+        throw DbError("XX001", "invalid table row type identity");
+    const auto* collision = findTypeByNameUnlocked(newName, relation.relnamespace);
+    if (collision) {
+        if (!ownedArrayType(*collision, types_, typeByOid_))
+            throw DbError("42710", "type \"" + newName + "\" already exists");
+        PgTypeRow requested = *record;
+        requested.typname = newName;
+        moveAutomaticArrayName(requested, types_, typeByOid_);
+    }
+    persistence_->reuse.types.change();
+    types_[typeByOid_.at(record->oid)].typname = newName;
+    // Renaming a table to its own array name already moved that array.
+    if (collision != array)
+        types_[typeByOid_.at(array->oid)].typname =
+            automaticArrayName(newName, relation.relnamespace, types_);
+}
+
+Oid CatalogManager::createTableClass(const PgClassRow& row) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (row.oid || row.reltype || row.relkind != 'r' || !row.relnamespace || row.relname.empty())
+        throw DbError("XX001", "invalid new table declaration");
+    if (classByName_.count(classNameKey(row.relnamespace, row.relname)))
+        throw DbError("42P07", "relation already exists");
+    PgClassRow table = row;
+    attachTableTypeUnlocked(table);
+    return createClassUnlocked(table);
+}
+
 Oid CatalogManager::createClass(const PgClassRow& row) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return createClassUnlocked(row);
+}
+
+Oid CatalogManager::createClassUnlocked(const PgClassRow& row) {
     Oid oid = (row.oid != INVALID_OID) ? row.oid : oidGen_->allocate();
     PgClassRow r = row;
     r.oid = oid;
@@ -1241,6 +1323,7 @@ bool CatalogManager::renameClass(Oid oid, const std::string& newName) {
     const std::string newKey = classNameKey(current.relnamespace, newName);
     auto collision = classByName_.find(newKey);
     if (collision != classByName_.end() && collision->second != idx) return false;
+    renameTableTypeUnlocked(current, newName);
     classByName_.erase(classNameKey(current.relnamespace, current.relname));
     classes_[idx].relname = newName;
     persistence_->reuse.relations.change();
@@ -1252,6 +1335,14 @@ bool CatalogManager::dropClassUnlocked(Oid oid) {
     auto it = classByOid_.find(oid);
     if (it == classByOid_.end() || it->second >= classes_.size()) return false;
     size_t idx = it->second;
+    // A planned cascade already visits both types first. Direct storage
+    // cleanup may instead remove the class without a dependency plan.
+    const auto& relation = classes_[idx];
+    if (relation.relkind == 'r' && relation.reltype) {
+        const auto* record = findTypeUnlocked(relation.reltype);
+        if (record && record->typtype == 'c' && record->typrelid == oid)
+            dropTypeUnlocked(relation.reltype);
+    }
     std::vector<Oid> defaults;
     for (const auto& row : attrdefs_) if (row.adrelid == oid) defaults.push_back(row.oid);
     for (Oid id : defaults) (void)dropAttrdefUnlocked(id);
@@ -1759,7 +1850,7 @@ bool CatalogManager::dropTypeUnlocked(Oid oid) {
     auto it = typeByOid_.find(oid);
     if (it == typeByOid_.end() || it->second >= types_.size()) return false;
     const auto parent = types_[it->second];
-    if ((parent.typtype == 'e' || parent.typtype == 'd') && parent.typarray && parent.typarray != oid) {
+    if ((parent.typtype == 'e' || parent.typtype == 'd' || parent.typtype == 'c') && parent.typarray && parent.typarray != oid) {
         const auto array = typeByOid_.find(parent.typarray);
         if (array != typeByOid_.end() && types_[array->second].typcategory == 'A' &&
             types_[array->second].typelem == oid) {
@@ -3261,9 +3352,22 @@ void CatalogManager::bootstrapSystemTypes() {
 // OID 分配
 // ============================================================================
 
-void CatalogManager::finishOidBootstrap() {
+bool CatalogManager::finishOidBootstrap() {
     std::lock_guard<std::mutex> lock(mutex_);
     oidGen_->advanceToAtLeast(OidGenerator::kFirstNormalOid);
+    bool upgraded = false;
+    for (auto& relation : classes_) {
+        if (relation.relkind != 'r' || relation.relpersistence == 't' ||
+            relation.relnamespace == 11 || relation.relnamespace == 99 ||
+            !relation.relnamespace || relation.reltype) continue;
+        // Old versions allowed unrelated types and tables with identical
+        // names. Preserve both rather than taking over an unrelated type.
+        const auto* existing = findTypeByNameUnlocked(relation.relname, relation.relnamespace);
+        if (existing && !ownedArrayType(*existing, types_, typeByOid_)) continue;
+        attachTableTypeUnlocked(relation);
+        upgraded = true;
+    }
+    return upgraded;
 }
 
 Oid CatalogManager::allocateOid() {
@@ -4390,6 +4494,35 @@ void CatalogManager::loadAllLocked() {
             }
         }
         if (owners != 1) throw DbError("XX001", "missing attribute default ownership dependency");
+    }
+    // Legacy tables have no reltype. A published identity, however, must
+    // resolve in both directions even in cold, read-only snapshots.
+    std::unordered_map<Oid, std::pair<Oid, Oid>> typeOwners;
+    for (const auto& table : classes_) {
+        if (table.relkind != 'r' || table.relpersistence == 't' || !table.reltype ||
+            table.relnamespace == 11 || table.relnamespace == 99) continue;
+        const auto* record = findTypeUnlocked(table.reltype);
+        const auto* array = record ? findTypeUnlocked(record->typarray) : nullptr;
+        if (!record || !array || !isNamedRecordArray(*array, *record) ||
+            record->typrelid != table.oid || record->typnamespace != table.relnamespace ||
+            record->typname != table.relname || record->typcategory != 'C' ||
+            array->typrelid || array->typarray)
+            throw DbError("XX001", "invalid table row type identity");
+        typeOwners.emplace(record->oid, std::make_pair(PgClassOid_Class, table.oid));
+        typeOwners.emplace(array->oid, std::make_pair(PgClassOid_Type, record->oid));
+    }
+    if (!typeOwners.empty()) {
+        for (const auto& edge : depends_) {
+            if (edge.classid != PgClassOid_Type || edge.deptype != 'i') continue;
+            const auto owner = typeOwners.find(edge.objid);
+            if (owner == typeOwners.end()) continue;
+            if (edge.objsubid || edge.refobjsubid ||
+                owner->second != std::make_pair(edge.refclassid, edge.refobjid))
+                throw DbError("XX001", "conflicting table type ownership");
+            owner->second = {};
+        }
+        for (const auto& owner : typeOwners)
+            if (owner.second.first) throw DbError("XX001", "missing table type ownership");
     }
     // Upgrade only known storage-width signatures after all rows are parsed.
     // No files/OIDs are changed by a cold read, and cached dirty edits remain

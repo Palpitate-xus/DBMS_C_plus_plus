@@ -249,7 +249,17 @@ const bool g_initialConfigLoadOk = [] {
 }();
 }
 
-StorageEngine g_engine;
+// Recovery runs before main(). Report an unreadable catalog without
+// aborting the process or running shutdown hooks against a partial engine.
+StorageEngine g_engine = []() -> StorageEngine {
+    try {
+        return StorageEngine{};
+    } catch (const std::exception& error) {
+        std::cerr << "FATAL: storage engine initialization failed: "
+                  << error.what() << std::endl;
+        std::_Exit(EXIT_FAILURE);
+    }
+}();
 
 // Recursive SELECT helpers call execute() as well.  Structured statement
 // results must only be published by the outer statement, never by a nested

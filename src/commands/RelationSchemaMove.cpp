@@ -30,11 +30,16 @@ bool validNamespace(const std::string& value) {
 }
 
 void moveNamespaceDependency(CatalogManager& catalog,Oid kind,Oid oid,Oid target) {
+    bool hadNamespace = false;
     for(const auto& dep:catalog.findDepends(kind,oid)) {
         if(dep.objsubid!=0 || dep.refclassid!=PgClassOid_Namespace)continue;
+        hadNamespace = true;
         if(!catalog.removeDepend(kind,oid,0,dep.refclassid,dep.refobjid,dep.refobjsubid))
             throw DbError("XX001","namespace dependency disappeared during move");
     }
+    // New table types are owned through internal dependencies. Moving the
+    // table must not give either type an independent schema dependency.
+    if (kind == PgClassOid_Type && !hadNamespace) return;
     PgDependRow edge;edge.classid=kind;edge.objid=oid;
     edge.refclassid=PgClassOid_Namespace;edge.refobjid=target;edge.deptype='n';
     catalog.addDepend(edge);
