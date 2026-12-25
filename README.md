@@ -7,6 +7,15 @@
 ## 最近更新
 
 <details>
+<summary>修复了回滚后自增列取号错误的问题 · 2026-12-25</summary>
+
+如果一次预留 5 个号码，取到 1 后修改自增列设置再回滚，下次会取到 6。以前会错误地取到 2。还修复了改变序列类型并把递增改成递减时可能报错的问题。
+
+[运行示例](docs/MANUAL.md#sequence-change-20261225) · [测试结果](docs/test-report.md#sequence-change-20261225) · [耗时对照](docs/performance-report-2026-10-30.md#sequence-change-20261225)
+
+</details>
+
+<details>
 <summary>可以用序列编号取号了 · 2026-12-25</summary>
 
 从系统表查到订单号序列的编号后，可以直接用它取号。序列改名后编号仍然有效。按名称取号时，数据库也减少了查找同名函数的次数。
@@ -21,15 +30,6 @@
 订单号每次预留 4 个时，第一个连接取到 1，第二个连接从 5 开始，第一个连接还能接着用 2。现在可以查到预留范围。还修复了部分查询只要一行却取走多个号码的问题。
 
 [取号示例](docs/MANUAL.md#sequence-cache-20261225) · [测试结果](docs/test-report.md#sequence-cache-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#sequence-cache-20261225)
-
-</details>
-
-<details>
-<summary>可以查序列从几号开始、每次加多少了 · 2026-12-25</summary>
-
-要检查订单号的起始值、步长和取值范围，可以直接查询 `information_schema.sequences`。查询不会占用号码。知道序列编号时，查它的设置也不用再逐个打开其他序列的文件。
-
-[查询示例](docs/MANUAL.md#sequence-view-20261225) · [测试结果](docs/test-report.md#sequence-view-20261225) · [耗时对照](docs/performance-report-2026-10-30.md#sequence-view-20261225)
 
 </details>
 

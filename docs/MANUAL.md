@@ -154,6 +154,39 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="sequence-change-20261225"></a>
+
+## 回滚后，自增列从几号继续
+
+每次预留 5 个号码时，取到 1 就已经预留了 2 到 5。在同一个连接里执行下面的语句，期间没有其他连接取号。
+
+```sql
+CREATE TABLE parcel(id integer GENERATED ALWAYS AS IDENTITY (CACHE 5));
+SELECT nextval('parcel_id_seq');  -- 1
+BEGIN;
+ALTER TABLE parcel ALTER COLUMN id RESTART WITH 31;
+ROLLBACK;
+SELECT currval('parcel_id_seq');  -- 1
+SELECT nextval('parcel_id_seq');  -- 6
+DROP TABLE parcel;
+```
+
+回滚撤销了从 31 重新开始的设置。这个连接还记得上次取到的 1，但已经放弃了 2 到 5。其他连接此前预留的号码仍然有效。执行 `TRUNCATE ... RESTART IDENTITY` 再回滚也会有这种跳号。需要连续编号时，不能只靠自增列。
+
+也可以在改变序列类型时把递增改为递减。下面的序列先取到 1，改为每次减 1 后，下一次取到 0。
+
+```sql
+CREATE SEQUENCE countdown AS smallint;
+SELECT nextval('countdown');  -- 1
+ALTER SEQUENCE countdown AS integer INCREMENT -1 NO MINVALUE NO MAXVALUE;
+SELECT min_value, max_value FROM pg_sequences
+WHERE schemaname = 'public' AND sequencename = 'countdown';  -- -2147483648 和 2147483647
+SELECT nextval('countdown');  -- 0
+DROP SEQUENCE countdown;
+```
+
+[回滚和重启测试](test-report.md#sequence-change-20261225) · [耗时对照](performance-report-2026-10-30.md#sequence-change-20261225)
+
 <a id="sequence-oid-20261225"></a>
 
 ## 按编号取号或调整序列

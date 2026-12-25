@@ -1,5 +1,19 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="sequence-change-20261225"></a>
+
+## 2026-12-25 · 改变序列类型和回滚自增列设置
+
+[PostgreSQL 18 的 ALTER SEQUENCE 文档](https://www.postgresql.org/docs/18/sql-altersequence.html)说明，旧边界恰好是旧类型的极值时，改变类型会采用新类型的极值。[18.6 的序列实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/sequence.c)还区分了连接预留的号码、连接上次取到的号码和持久化的序列位置。修改序列或重置自增列会放弃本连接的剩余号码。之后回滚不恢复这批号码。
+
+[SQLite 的 AUTOINCREMENT](https://www.sqlite.org/autoinc.html)按表记录已提交的最大行号。[DuckDB 的序列实现](https://github.com/duckdb/duckdb/blob/main/src/catalog/catalog_entry/sequence_catalog_entry.cpp)在锁内检查计数器加法是否溢出和是否越界。这里的连接行为采用 PostgreSQL 18.6 的实际响应作为依据。
+
+- 使用 `AS` 改类型时，保存文件和检查 SQL 使用一致的极值规则。反转步长并同时写 `NO MINVALUE NO MAXVALUE` 时也适用。显式数值优先。底层接口也拒绝上下限相等的创建和修改。
+- 修改自增列、变更其类型和 `TRUNCATE ... RESTART IDENTITY` 按序列编号清除当前连接未用的号码，保留 `currval` 和 `lastval`。仅切换生成方式不会使其他连接的缓存失效。
+- [序列类型语法](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/gram.y)不接受数组后缀。扩展协议在解析时返回 `42601`。内置类型关键字可直接解析，其他名字使用包含当前模式和类型的目录信息。
+
+`CAT-15` 仍为部分实现。跨进程并发、日志重放和真实掉电恢复尚未全面验证。[手册](MANUAL.md#sequence-change-20261225) · [测试](test-report.md#sequence-change-20261225) · [性能](performance-report-2026-10-30.md#sequence-change-20261225)
+
 <a id="sequence-cost-20261225"></a>
 
 ## 2026-12-25 · 取号时如何选择同名函数
