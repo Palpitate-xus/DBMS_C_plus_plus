@@ -100,6 +100,14 @@ def main():
             names(wire, f'c.oid={replacement}', ['catalog_book'])
             names(wire, f'c.oid={west}', ['catalog_book'])
             print('PASS crash recovery')
+        else:
+            # The reference database outlives this client. Drop only the
+            # objects created above so the same fixture can run again.
+            for schema in ['catalog_east', 'catalog_west']:
+                wire.command(f'DROP TABLE {schema}.catalog_book', 'DROP TABLE')
+                wire.command(f'DROP SCHEMA {schema}', 'DROP SCHEMA')
+            for table in [prefix for prefix, _ in inputs] + ["reader's"]:
+                wire.command(f'DROP TABLE "{table}"', 'DROP TABLE')
     finally:
         r.close()
 
