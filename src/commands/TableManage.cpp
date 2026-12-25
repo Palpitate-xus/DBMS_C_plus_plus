@@ -3709,8 +3709,16 @@ StorageEngine::TriggerCtx& StorageEngine::getExecFunctionCtxMut() const {
 
 template<typename Registry>
 static std::optional<uint64_t> settledIndexSnapshotWithAdmissionHeld(const std::string& dbname,
-        uint64_t ownerXid, std::optional<uint64_t> snapshotXmax, Registry& registry) {
-    std::lock_guard<std::mutex> lock(registry.txnMutex);
+        uint64_t ownerXid, std::optional<uint64_t> snapshotXmax, Registry& registry,
+        bool cacheHeld = false) {
+    std::unique_lock<std::mutex> lock(registry.txnMutex, std::defer_lock);
+    if (cacheHeld) {
+        // BEGIN can hold txnMutex while opening the commit log in the
+        // cache. An inconclusive probe must fall back instead of waiting.
+        if (!lock.try_lock()) return {};
+    } else {
+        lock.lock();
+    }
     const uint64_t fence = TxnIdGenerator::instance().maxCommittedTxId();
     if (snapshotXmax && *snapshotXmax != fence + 1) return {};
     for (const auto& [xid, database] : registry.databases)
@@ -12489,14 +12497,15 @@ StorageEngine::MergeIndexProbe StorageEngine::beginMergePrimaryKeyProbe(
         if (lookup != BPTree::SearchResult::NotFound || changedKey ||
             !view.activeTxnIds.empty() || !view.subTxnIds.empty()) return {};
         {
+            // Wait for background writeback before trying admission. Never
+            // hold up a new transaction while waiting for the cache.
+            std::lock_guard<std::recursive_mutex> cache(cacheMutex_);
             // Hold admission across the checked miss. A transaction that
             // writes and aborts during the search could otherwise hide a key
             // without advancing the commit watermark.
             std::unique_lock<std::shared_mutex> admission(physicalRestoreTransactionAdmission(), std::try_to_lock);
             if (!admission.owns_lock() || !settledIndexSnapshotWithAdmissionHeld(
-                    dbname, view.creatorTxnId, view.lowLimitId, transactionRegistry())) return {};
-            std::unique_lock<std::recursive_mutex> cache(cacheMutex_, std::try_to_lock);
-            if (!cache.owns_lock()) return {};
+                    dbname, view.creatorTxnId, view.lowLimitId, transactionRegistry(), /*cacheHeld=*/true)) return {};
             const auto current = pkIndexCache_.find(cacheKey);
             if (current == pkIndexCache_.end() || current->second != tree || !tree->rootPage() ||
                 tree->searchChecked(indexKey, rid) != BPTree::SearchResult::NotFound) return {};
@@ -12551,13 +12560,14 @@ StorageEngine::MergeIndexProbe StorageEngine::beginMergeSecondaryKeyProbe(
 
         std::vector<int64_t> positions;
         {
+            // Wait for background writeback before trying admission. Never
+            // hold up a new transaction while waiting for the cache.
+            std::lock_guard<std::recursive_mutex> cache(cacheMutex_);
             // A non-unique key needs every candidate. Capture the complete
             // group while new transactions cannot change the current index.
             std::unique_lock<std::shared_mutex> admission(physicalRestoreTransactionAdmission(), std::try_to_lock);
             if (!admission.owns_lock() || !settledIndexSnapshotWithAdmissionHeld(
-                    dbname, view.creatorTxnId, view.lowLimitId, transactionRegistry())) return {};
-            std::unique_lock<std::recursive_mutex> cache(cacheMutex_, std::try_to_lock);
-            if (!cache.owns_lock()) return {};
+                    dbname, view.creatorTxnId, view.lowLimitId, transactionRegistry(), /*cacheHeld=*/true)) return {};
             const auto current = secondaryIndexCache_.find(indexKey);
             if (current == secondaryIndexCache_.end() || current->second != tree || !tree->rootPage()) return {};
             const auto encoded = schema.columnIndexKey(schema.cols[keyColumn].dataName, std::to_string(key));

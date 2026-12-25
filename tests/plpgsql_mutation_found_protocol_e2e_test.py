@@ -905,11 +905,49 @@ def verify_merge_secondary_demand(wire, reference, peer):
           WHEN MATCHED AND t.qty<0 THEN UPDATE SET qty=1 RETURNING t.k INTO v;
           RETURN v;
         END $$""", "CREATE FUNCTION")
-    before = reads("merge_secondary_many") if not reference else None
-    wire.query("SELECT demand_secondary_many()", rows=[(None,)])
+
+    def check_many(indexed):
+        before = reads("merge_secondary_many") if not reference else None
+        wire.query("SELECT demand_secondary_many()", rows=[(None,)])
+        if not reference:
+            after = reads("merge_secondary_many")
+            delta = tuple(end - start for start, end in zip(before, after))
+            assert delta == (16, indexed), (before, after, delta, indexed)
+
+    check_many(8)
+    # Only the peer sees a matching update. Its uncommitted key change
+    # prevents a complete lookup in the current secondary index.
+    peer.command("BEGIN", "BEGIN", b"T")
+    peer.command("UPDATE merge_secondary_many SET k=9, qty=-1 WHERE k=8", "UPDATE 1", b"T")
+    check_many(0)
+    peer.command("ROLLBACK", "ROLLBACK")
+    check_many(8)
+
     if not reference:
-        after = reads("merge_secondary_many")
-        assert tuple(end - start for start, end in zip(before, after)) == (16, 8)
+        # Each stats read starts a transaction and opens the commit log.
+        # The lookup may fall back, but neither side may block the other.
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        done = Event()
+
+        def read_stats():
+            while True:
+                rows, state, message, _, _ = runner.decode_wire_result(
+                    peer.client.simple_query(peer.sock, "SELECT * FROM pg_stat_tables"))
+                assert state is None and rows, (state, message)
+                if done.is_set():
+                    return
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(read_stats)
+            try:
+                for _ in range(8):
+                    wire.query("SELECT demand_secondary_many()", rows=[(None,)])
+            finally:
+                done.set()
+            reader.result()
+        check_many(8)
     return query, committed
 
 
