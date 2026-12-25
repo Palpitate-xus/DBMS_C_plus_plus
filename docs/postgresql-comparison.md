@@ -2,11 +2,15 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-25 · 修改数组中的一项
+
+可以用 `UPDATE shelves SET stock[2] = 9` 修改一项，也可以一次改一段。在有 8,192 个整数的数组里修改一项，本库两轮中位耗时约 49 毫秒，PostgreSQL 18.6 约 1.9 毫秒。本库没有开启编译优化，参考库使用 `-O2`。这组测试仍有明显差距。覆盖最后一个空值后，两库还可能返回不同的二进制空值标志。[库存示例](MANUAL.md#array-update-20261225) · [测试和旧表说明](test-report.md#array-update-20261225) · [完整计时条件](performance-report-2026-10-30.md#array-update-20261225)
+
 ## 2026-12-25 · 用数组列保存带约束的数据
 
 本库和 PostgreSQL 18.6 都可以把正整数定义为件数，再把多件商品的数量存入同一列。写入、整列更新和二进制导入会检查每一项。用同一个数组常量更新多行时，数据库只检查这份常量一次。
 
-还有两项区别。本库可以读取单个元素，暂时不能通过 `SET pieces[1] = 4` 修改它。若域本身以数组为基础，PostgreSQL 还能为这种域登记对应的数组类型，本库暂不支持这一层嵌套。[订单示例](MANUAL.md#stored-domain-elements-20261225) · [结果和恢复测试](test-report.md#stored-domain-elements-20261225) · [读写耗时](performance-report-2026-10-30.md#stored-domain-elements-20261225)
+现在也可以用 `SET pieces[1] = 4` 修改单个元素。若域本身以数组为基础，PostgreSQL 还能为这种域登记对应的数组类型，本库暂不支持这一层嵌套。[订单示例](MANUAL.md#stored-domain-elements-20261225) · [结果和恢复测试](test-report.md#stored-domain-elements-20261225) · [读写耗时](performance-report-2026-10-30.md#stored-domain-elements-20261225)
 
 ## 2026-12-25 · 逐个检查数组元素
 

@@ -4,6 +4,26 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="array-update-20261225"></a>
+
+## 只改数组中的一项或连续几项
+
+假设每个仓库按货架顺序记录库存。第二个货架补了货，只需改第二项。接着盘点前两个货架，可以一次写入两个数字。
+
+```sql
+CREATE TABLE shelves (id integer PRIMARY KEY, stock integer[]);
+INSERT INTO shelves VALUES (1, '{3,5,7}');
+UPDATE shelves SET stock[2] = 9 WHERE id = 1 RETURNING stock;
+UPDATE shelves SET stock[1:2] = ARRAY[4,6] WHERE id = 1 RETURNING stock;
+UPDATE shelves SET stock[5] = 2 WHERE id = 1 RETURNING stock;
+```
+
+三次更新依次得到 `{3,9,7}`、`{4,6,7}` 和 `{4,6,7,NULL,2}`。下标默认从 1 开始。`[1:2]` 包含两端，可以用 `[:2]` 从现有起点写到第二项。一维数组可向前或向后扩展，中间的空位填 `NULL`。已有的多维数组只能在原有范围内修改。
+
+同一条语句可以写 `SET stock[1] = stock[2], stock[2] = stock[1]` 来交换两个值。等号右边读取更新前的值。多次写同一位置时，以最后一次为准。不能同时给同一列整体赋值。切片提供的元素太少会报 `2202E`，整条语句的改动都会撤销。
+
+这组写法适用于直接更新普通表。通过视图、继承表连同子表以及 `UPDATE ... FROM` 更新数组元素仍有限制。若旧表写入较长的整数数组时报 `58030`，请先查看[旧表处理说明](test-report.md#array-update-20261225)。
+
 <a id="stored-domain-elements-20261225"></a>
 
 ## 保存每笔订单的件数
@@ -24,7 +44,7 @@ SELECT pieces[1] FROM orders WHERE id = 1;
 
 如果用触发器修改件数，可以在定义触发器时写明函数所属的模式，例如 `EXECUTE FUNCTION inventory.change_qty()`。请先创建对应的函数。旧版本可能没有保存带模式名的调用。升级后请核对这类触发器，若调用缺失，请按原建表脚本中的定义重建触发器。可以在一笔事务中先执行 `DROP TRIGGER 触发器名 ON 表名`，再运行原来的 `CREATE TRIGGER` 语句，验证通过后再提交。
 
-可以按下标读取元素。更新时请像示例一样给整列赋值，目前不支持 `SET pieces[1] = 4`。[二进制复制的检查](test-report.md#stored-domain-elements-20261225)
+可以用 `UPDATE orders SET pieces[1] = 4 WHERE id = 1` [只改一项](#array-update-20261225)。[二进制复制的检查](test-report.md#stored-domain-elements-20261225)
 
 <a id="domain-arrays-20261225"></a>
 

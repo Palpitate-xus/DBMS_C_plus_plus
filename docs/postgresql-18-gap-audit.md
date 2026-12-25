@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 数组下标、切片和大数组写入
+
+[PostgreSQL 18 的数组赋值](https://www.postgresql.org/docs/18/arrays.html#ARRAYS-MODIFYING)允许扩展一维数组。[切片实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/arrayfuncs.c)按行依次读取替换元素。[SQLite 的 json_set](https://www.sqlite.org/json1.html#jins)依次编辑 JSON 路径，[DuckDB 的 list_transform](https://duckdb.org/docs/current/sql/functions/list)对列表的每个元素应用表达式。本库采用 PostgreSQL 的下标和切片规则。同一列的多次写入依次生效，右侧表达式读原行。修改已有整数和字符数组中的单个值时，只重新编码这一个值。
+
+[PostgreSQL 的 TOAST](https://www.postgresql.org/docs/18/storage-toast.html)为可能需要单独存放大字段的表准备关联存储。[SQLite](https://www.sqlite.org/fileformat2.html#pages)用溢出页存放过长的内容。本库在类型检查完成后判断是否创建大字段文件，沿用现有文件格式。固定宽度的整数也能组成长度可变的数组。
+
+`TYPE-16`、`TYPE-19`、`STO-06` 均保持部分实现。跨表更新、嵌套域数组、清除最后一个空值后的二进制标记以及缺少大字段文件的旧表仍有限制。[结果和升级说明](test-report.md#array-update-20261225) · [计时](performance-report-2026-10-30.md#array-update-20261225)
+
 ## 2026-12-25 · 数组列中每个元素的类型和约束
 
 [PostgreSQL 18 的数组](https://www.postgresql.org/docs/18/arrays.html)可用域作为元素类型。[列目录](https://www.postgresql.org/docs/18/catalog-pg-attribute.html)记录列的类型和数组维度信息。[二进制输入实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/arrayfuncs.c)只有在收发两端都是内置类型时才要求元素编号相同。[DuckDB 的列表](https://duckdb.org/docs/current/sql/data_types/list)也为所有元素指定共同类型。[SQLite 的存储类型](https://www.sqlite.org/datatype3.html)没有对应的域数组。
@@ -8,7 +16,7 @@
 
 在触发器中，[PostgreSQL 允许指定函数名称](https://www.postgresql.org/docs/18/sql-createtrigger.html)，[目录保存函数编号](https://www.postgresql.org/docs/18/catalog-pg-trigger.html)。[SQLite 的触发器](https://www.sqlite.org/lang_createtrigger.html)直接包含 SQL 语句。本库会保存显式给出的模式名，查找和复用触发器函数时区分不同模式的同名函数。仍按名称查找，尚未实现 PostgreSQL 的完整函数依赖管理。`CAT-18` 和 `FUNC-06` 保持部分实现。
 
-按下标更新单个元素、把以数组为基础的域再组成数组仍有差距。`TYPE-16` 和 `TYPE-19` 保持部分实现。[测试结果](test-report.md#stored-domain-elements-20261225) · [读写对照](performance-report-2026-10-30.md#stored-domain-elements-20261225)
+普通表已支持按下标更新单个元素。把以数组为基础的域再组成数组仍有差距。`TYPE-16` 和 `TYPE-19` 保持部分实现。[测试结果](test-report.md#stored-domain-elements-20261225) · [读写对照](performance-report-2026-10-30.md#stored-domain-elements-20261225)
 
 ## 2026-12-25 · 以域为元素的数组
 
