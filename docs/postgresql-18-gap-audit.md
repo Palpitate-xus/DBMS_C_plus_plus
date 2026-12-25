@@ -1,5 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="sequence-oid-20261225"></a>
+
+## 2026-12-25 · 按序列编号读取和设置号码
+
+[PostgreSQL 序列函数](https://www.postgresql.org/docs/18/functions-sequence.html)以 `regclass` 接收序列标识。[对象编号说明](https://www.postgresql.org/docs/18/datatype-oid.html)区分直接写的字符串常量和运行时提供的文本。[18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/sequence.c)按对象编号查找连接内的取号记录，再检查物理存储是否被替换。[DuckDB](https://duckdb.org/docs/sql/statements/create_sequence)也有独立序列和列默认值。相比之下，[SQLite 的 AUTOINCREMENT](https://sqlite.org/autoinc.html)在 `sqlite_sequence` 中按表记录最大行号。
+
+本库按内置函数的参数类型检查调用，保留同名自定义函数的选择规则。在已确定调用内置函数的查询中，可以复用直接字符串常量解析出的编号。来自文本列的名称仍按每行的值查找。已知编号时，直接按编号查对象及其模式。自增列生成号码时也省去了一次目录查找。每次取号仍检查序列文件和存储版本。没有 SQL 会话的原生调用可以继续使用未登记到系统目录的文件序列。
+
+`CAT-15` 保持部分实现。测试覆盖单条语句的参数识别、改名后显式传入原编号、会话缓存和强制重启。没有验证长期保留的计划在改名后能否保持原绑定，也未覆盖跨进程共享数据目录和完整的日志恢复。[暂缓范围](deferred-scope.md)保持不变。
+
+[示例](MANUAL.md#sequence-oid-20261225) · [协议及恢复测试](test-report.md#sequence-oid-20261225) · [性能测试](performance-report-2026-10-30.md#sequence-oid-20261225)
+
 <a id="sequence-cache-20261225"></a>
 
 ## 2026-12-25 · 各连接分别预留号码

@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Bind sequence function arguments to regclass and use the catalog OID for identity allocation",
+      "gap_ids": ["CAT-15"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "src/expression/ExprEvaluator.cpp", "src/network/NetworkServer.cpp", "src/main.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/pg_sequences_protocol_e2e_test.py", "tests/between_predicate_type_test.cpp", "tests/delete_where_boolean_context_test.cpp"],
+      "verification": ["67ce813c passed 18/18 network-related native tests, 4/4 frontend, 897/918 Python and 512 SQL comparisons after a 1222/1225 native run on 282eff8b. Matched PostgreSQL 18.6 on 56 Parse and Describe requests, 497 sequence inputs, 734 two-session operations and 176 derived queries and follow-up checks. Retained plans, multiple server processes and complete WAL recovery remain unverified."]
+    },
+    {
       "issue": "2026-12-25 Reserve sequence blocks per SQL session and respect outer LIMIT for derived reads",
       "gap_ids": ["CAT-15", "QRY-01"],
       "status": "partial",

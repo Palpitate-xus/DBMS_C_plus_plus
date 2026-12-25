@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[最近一次全量测试](test-report.md#sequence-cache-20261225)通过 2123/2147 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+[最近一次全量测试](test-report.md#sequence-oid-20261225)（`282eff8b`）通过 2123/2147 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+
+## 2026-12-25 · 用编号操作序列
+
+[序列函数](MANUAL.md#sequence-oid-20261225)现在接受系统表中的对象编号。已测试两个协议、同名对象、连接内缓存、回滚、文件损坏和强制重启。持久化计划和多进程共享数据目录仍需验证。[测试结果](test-report.md#sequence-oid-20261225) · [性能](performance-report-2026-10-30.md#sequence-oid-20261225)
 
 ## 2026-12-25 · 多连接分批取号
 

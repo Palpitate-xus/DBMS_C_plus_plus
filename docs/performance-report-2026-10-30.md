@@ -4,6 +4,87 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="sequence-oid-20261225"></a>
+
+## 2026-12-25 · 按编号取号与自增列插入
+
+一次插入 16 行自增数据，两轮中位耗时分别减少 8% 和 11%。读取本连接上一次取号结果的 `lastval()` 快了约 23% 至 28%。带有序列参数的调用仍有额外开销。每次预留 16 个号码并连续取 16 个时，耗时增加约 5% 和 8%。扩展协议下单次取号增加约 25% 和 20%。这组测试只覆盖本机单连接。
+
+旧版为 `4da3e6e9`，新版为 `67ce813c`。表中每格是两轮各自的中位数，单位为毫秒。负百分比表示耗时减少。旧版不能按 `oid` 取号，因此该行没有旧版计时。本库使用 GCC 13.3 和 `-O0`，PostgreSQL 18.6 为 `-O2`。这里只比较本库两版的变化，发布版差距尚未测定。
+
+| 每次请求 | 旧版 | 新版 | 耗时变化 | PostgreSQL 18.6 |
+| --- | ---: | ---: | ---: | ---: |
+| 单次取号 | 4.820 / 6.198 | 5.982 / 6.694 | +24.1% / +8.0% | 0.275 / 0.368 |
+| 单次取号，扩展协议 | 10.277 / 9.642 | 12.880 / 11.613 | +25.3% / +20.4% | 0.450 / 0.378 |
+| 取 16 个号码，CACHE 16 | 19.922 / 17.873 | 20.986 / 19.316 | +5.3% / +8.1% | 0.645 / 0.592 |
+| 读取当前号码 16 次 | 18.328 / 18.483 | 19.952 / 19.067 | +8.9% / +3.2% | 0.502 / 0.611 |
+| 设定下一号 | 5.877 / 6.549 | 7.437 / 7.306 | +26.6% / +11.6% | 0.510 / 0.450 |
+| 读取本连接上次取号 | 4.271 / 4.425 | 3.090 / 3.411 | -27.7% / -22.9% | 0.258 / 0.303 |
+| 取 16 个号码，CACHE 1 | 19.311 / 21.767 | 20.735 / 22.208 | +7.4% / +2.0% | 0.536 / 0.742 |
+| 按编号取 16 个号码 | — | 37.024 / 36.000 | — | 0.443 / 0.472 |
+| 插入 16 行自增列 | 15.357 / 17.456 | 14.099 / 15.511 | -8.2% / -11.1% | 0.494 / 0.656 |
+| 统计 6 个序列 | 6.397 / 6.908 | 6.863 / 6.658 | +7.3% / -3.6% | 1.093 / 0.948 |
+| 主键查一行 | 7.154 / 5.908 | 7.126 / 5.918 | -0.4% / +0.2% | 0.592 / 0.367 |
+| 统计 96 个序列 | 16.462 / 16.715 | 15.327 / 15.010 | -6.9% / -10.2% | 1.408 / 1.441 |
+
+### 网络层重复检查的影响
+
+为区分函数类型检查和网络层改动，另外使用三个本库版本单独测扩展协议。每轮新建 `CREATE SEQUENCE purchase CACHE 16`。在下表顺序下，依次执行 `SELECT` 加表内表达式各 55 次，丢弃前 5 次。每次都重新解析。回复的号码应分别为 1 到 55、固定的 55 和固定的 182。轮换每次请求的执行顺序，第二轮交换首尾两个版本。单位仍为毫秒。
+
+| 表达式 | 最初版本 `4da3e6e9` | 加入类型检查 `282eff8b` | 去掉重复检查 `67ce813c` |
+| --- | ---: | ---: | ---: |
+| `nextval('purchase')` | 10.360 / 9.649 | 13.036 / 12.326 | 12.599 / 11.444 |
+| `currval('purchase')` | 9.788 / 10.111 | 12.702 / 12.762 | 11.513 / 11.942 |
+| `setval('purchase', 182, false)` | 11.735 / 11.044 | 13.978 / 14.005 | 13.825 / 13.768 |
+
+### 主表复测方法
+
+使用 Linux 6.8、Xeon E5-2678 v3。每轮新建三个独立实例，服务端与客户端均固定在逻辑 CPU 45，每个实例一个本机 TCP 连接，客户端开启 `TCP_NODELAY`。第二轮交换本库两个版本的启动顺序。每项分别运行 45 次，每次轮换首先执行的实例，前 5 次热身。Python 用 `perf_counter_ns` 从发起请求前计到解码结果后，不计建库和建表时间。除标明扩展协议的一项使用 Parse、Bind、Describe、Execute、Sync 外，均为简单查询。扩展协议每次重新解析。
+
+本库在各自版本的源码目录中用以下方式编译。最后的 `-O0` 覆盖项目默认优化选项。
+
+```sh
+mkdir -p build/sequence-test
+printf '%s\n' '#!/bin/sh' 'exec "$@" -O0' > build/sequence-test/compiler
+chmod +x build/sequence-test/compiler
+cmake -S . -B build/sequence-test -DCMAKE_CXX_COMPILER_LAUNCHER="$PWD/build/sequence-test/compiler"
+cmake --build build/sequence-test --target dbms_main -j6
+```
+
+在专用空库先运行准备语句。
+
+```sql
+CREATE TABLE req(id integer PRIMARY KEY);
+INSERT INTO req VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15);
+CREATE TABLE invoices(id bigint GENERATED ALWAYS AS IDENTITY, price integer);
+CREATE SEQUENCE ord CACHE 1;
+CREATE SEQUENCE batch CACHE 16;
+CREATE SEQUENCE one CACHE 16;
+CREATE SEQUENCE oidseq CACHE 16;
+CREATE SEQUENCE descr CACHE 16;
+SELECT 'oidseq'::regclass::oid;
+```
+
+依次完成每一项的 45 次请求后，再进入下一项。用本实例上一步返回的十进制编号替换下方的 `<oid>`。
+
+```sql
+SELECT nextval('one');
+SELECT nextval('descr');
+SELECT nextval('batch') FROM req;
+SELECT currval('batch') FROM req;
+SELECT setval('batch',200,false);
+SELECT lastval();
+SELECT nextval('ord') FROM req;
+SELECT nextval(<oid>::oid) FROM req;
+INSERT INTO invoices(price) SELECT id FROM req;
+SELECT count(*) FROM pg_sequences;
+SELECT id FROM req WHERE id=1;
+```
+
+最后依次创建 `invoice_extra0` 到 `invoice_extra89` 这 90 个使用默认选项的序列，再测一次 `SELECT count(*) FROM pg_sequences`。逐次检查结果值、类型和命令标签。插入时检查每次写入 16 行，结束后核对总行数 720、最小编号 1 和最大编号 720。
+
+[功能与恢复测试](test-report.md#sequence-oid-20261225) · [用法](MANUAL.md#sequence-oid-20261225)
+
 <a id="sequence-cache-20261225"></a>
 
 ## 2026-12-25 · 多连接取号修复后的单连接耗时

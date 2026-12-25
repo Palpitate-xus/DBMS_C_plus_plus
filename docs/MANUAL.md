@@ -154,6 +154,27 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="sequence-oid-20261225"></a>
+
+## 按编号取号或调整序列
+
+系统表 `pg_class` 用 `oid` 标识对象。应用已经拿到序列编号时，可以把编号直接交给 `nextval`、`currval` 或 `setval`。在同一个连接中运行下面的例子。
+
+```sql
+CREATE SEQUENCE payment_no START 100 CACHE 4;
+SELECT nextval(oid) FROM pg_class WHERE oid = 'payment_no'::regclass;  -- 100
+SELECT currval('payment_no'::regclass::oid);                          -- 100
+SELECT setval('payment_no', 500, false);                              -- 500
+SELECT nextval('payment_no');                                         -- 500
+DROP SEQUENCE payment_no;
+```
+
+- `regclass` 用对象编号表示表、视图或序列。序列改名后编号保持不变。删除再重建会得到新编号。用旧编号操作已删除的序列会收到 `XX000`。
+- 对内置取号函数，`nextval('12345')` 把纯数字当作编号。要按名称查找名为 `12345` 的序列，请用 `nextval('12345'::text)`。应用把参数声明为文本时同样按名字查找。
+- `setval` 的第二个参数是整数，第三个参数是布尔值。传 `false` 后，下次取号返回指定值，当前连接的 `currval` 暂时不变。省略第三个参数时按 `true` 处理。回滚事务不会撤销已执行的取号或设置操作。
+
+[多连接预留号码](#sequence-cache-20261225) · [测试结果](test-report.md#sequence-oid-20261225) · [性能](performance-report-2026-10-30.md#sequence-oid-20261225)
+
 <a id="sequence-cache-20261225"></a>
 
 ## 多个连接怎样分批取号
