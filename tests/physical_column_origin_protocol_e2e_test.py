@@ -35,7 +35,7 @@ def check(label, actual, expected):
         failures.append((label, actual, expected))
         print('PHYSICAL_ORIGIN_FAILURE', failures[-1], flush=True)
 
-def verify(sql, expected, extended=True):
+def verify(sql, expected, extended=True, origins=None):
     global counter
     descriptions = [c.row_description_fields(query(sql))]
     if extended:
@@ -54,6 +54,8 @@ def verify(sql, expected, extended=True):
     for index, fields in enumerate(descriptions):
         actual = [(f[3],f[4],f[5],f[2],bool(f[1])) for f in fields]
         check(sql+' metadata '+str(index), actual, expected)
+        if origins is not None:
+            check(sql+' relation IDs '+str(index), [f[1] for f in fields], origins)
     return descriptions[0]
 
 try:
@@ -74,13 +76,41 @@ try:
            [(23,4,-1,0,False),temp[1]])
     verify('SELECT v AS "V","V" AS v FROM '+table+' WHERE false', [temp[1],temp[2]])
     verify("SELECT CAST('x' AS TEXT) AS v FROM "+table+' WHERE false', [(25,-1,-1,0,False)])
-    # A CTE shadows an identically named physical range; this legacy Describe
-    # adapter has no CTE output support, so retain the Simple origin control.
     verify('WITH '+table+' AS (SELECT 1 AS v) SELECT v FROM '+table,
-           [(23,4,-1,0,False)], extended=False)
+           [(23,4,-1,0,False)], origins=[0])
+    # Both joined sources define c. Verify the exact catalog identity through
+    # each projection, even on empty results, independently of OID allocation.
+    left, right = 'src_l_'+uuid.uuid4().hex, 'src_r_'+uuid.uuid4().hex
+    ids = []
+    for source in (left, right):
+        query('CREATE TABLE '+source+'(id integer,v text)')
+        oid = r.decode_wire_result(query("SELECT oid FROM pg_class WHERE relname='"+source+"'"))[0]
+        assert len(oid) == 1 and int(oid[0][0]) > 0
+        ids.append(int(oid[0][0]))
+    assert ids[0] != ids[1]
+    a = '(WITH c AS (SELECT id,v FROM '+left+') SELECT id,v FROM c) a'
+    b = '(WITH c AS (SELECT id,v FROM '+right+') SELECT id,v FROM c) b'
+    text = (25,-1,-1,2,True)
+    verify('SELECT a.v FROM '+a+' ORDER BY a.id', [text], origins=ids[:1])
+    verify('SELECT b.v,a.v FROM '+a+' JOIN '+b+' ON a.id=b.id',
+           [text,text], origins=ids[::-1])
+    verify('SELECT a.v,b.v FROM '+a+', '+b, [text,text], origins=ids)
+    verify('SELECT y FROM (SELECT id,v FROM '+left+') q(x,y)', [text], origins=ids[:1])
     verify('INSERT INTO '+table+' VALUES(1,NULL,NULL) RETURNING v AS "V","V" AS v', [temp[1],temp[2]])
     verify('UPDATE '+table+' AS "A" SET id=id RETURNING "A"."V" AS v,"A".v AS "V"', [temp[2],temp[1]])
     verify('DELETE FROM '+table+' WHERE false RETURNING v,"V"', [temp[1],temp[2]])
+    query('CREATE TABLE identity_casts(c character(4), n numeric(6,2))')
+    oid = int(r.decode_wire_result(query("SELECT oid FROM pg_class WHERE relname='identity_casts'"))[0][0][0])
+    verify('SELECT CAST(c AS character(4)) AS v,n::numeric(6,2) AS w FROM identity_casts',
+           [(1042,-1,8,1,True),(1700,-1,393222,2,True)], origins=[oid,oid])
+    verify('SELECT c::character(3) AS v,CAST(n AS numeric(6,3)) AS w FROM identity_casts',
+           [(1042,-1,7,0,False),(1700,-1,393223,0,False)], origins=[0,0])
+    # c is local to the derived source. Analysis must fail at Parse.
+    parse = b'\0SELECT id FROM c\0'+struct.pack('!H',0)
+    sock.sendall(c.typed(b'P',parse)+c.typed(b'S'))
+    messages = c.read_until_ready(sock)
+    check('missing source frames', [kind for kind,_ in messages], [b'E',b'Z'])
+    check('missing source state', r.decode_wire_result(messages)[1], '42P01')
     assert not failures, failures
     print('[PHYSICAL COLUMN ORIGIN '+('STRICT PG18.6' if reference else 'PROTOCOL')+'] passed', flush=True)
 finally:

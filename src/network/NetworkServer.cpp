@@ -1836,8 +1836,10 @@ struct ProtocolPhysicalSource {
     struct Projection {
         std::optional<size_t> column;
         size_t itemIndex;
+        std::optional<size_t> castInput = std::nullopt;
     };
     std::vector<Projection> projections;
+    std::set<int16_t> domainAttributes;
     std::set<Oid> scalarEnumOids;
     std::set<Oid> namedRecordOids;
     std::map<Oid, Oid> declaredArrayOids;
@@ -2010,6 +2012,7 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
                             valueAttribute.atttypmod = type->typtypmod;
                         valueAttribute.atttypid = type->typbasetype;
                     }
+                    if (!ancestry.empty()) result.domainAttributes.insert(attribute.attnum);
                     result.attributes.push_back(valueAttribute);
                 }
             break;
@@ -2059,7 +2062,16 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
                 result.projections.push_back({i, index});
         } else if (column && ownsReference(*column)) {
             result.projections.push_back({findColumn.find(column->column), index});
-        } else result.projections.push_back({std::nullopt, index});
+        } else {
+            const Expr* input = nullptr;
+            if (const auto* cast = dynamic_cast<const CastExpr*>(item.expr.get()))
+                input = cast->operand.get();
+            else if (const auto* op = dynamic_cast<const BinaryOpExpr*>(item.expr.get()); op && op->op == "::")
+                input = op->left.get();
+            const auto* ref = dynamic_cast<const ColumnRefExpr*>(input);
+            result.projections.push_back({std::nullopt, index,
+                ref && ownsReference(*ref) ? findColumn.find(ref->column) : std::nullopt});
+        }
     }
     return result;
 }
@@ -2703,8 +2715,19 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
     const auto applyCast = [&](size_t index, const Expr* expression) {
         auto& field = descriptions[index];
         if (expression && field.tableOid == INVALID_OID) {
-            if (const auto modifier = protocolDeclaredCastModifier(expression, session, field.typeOid))
-                field.typeModifier = *modifier;
+            const auto modifier = protocolDeclaredCastModifier(expression, session, field.typeOid);
+            if (!modifier) return;
+            field.typeModifier = *modifier;
+            // An identity cast preserves the source Var. A change of length,
+            // precision or declared type produces a genuinely computed field.
+            if (source.projections.size() != descriptions.size() || source.logicalView) return;
+            const auto input = source.projections[index].castInput;
+            if (!input || *input >= table.len() || table.cols[*input].isArray) return;
+            const auto* attribute = findAttribute(table.cols[*input].dataName);
+            if (!attribute || source.domainAttributes.count(attribute->attnum) ||
+                attribute->atttypid != field.typeOid || attribute->atttypmod != *modifier) return;
+            field.tableOid = relationOid;
+            field.attributeNumber = static_cast<uint16_t>(attribute->attnum);
         }
     };
     if (projectionExpressions) {
@@ -4273,7 +4296,17 @@ void validatePreparedColumnInputs(const ProtocolQuerySyntax& querySyntax,Session
        !select->groupByElems.empty() || select->having || !select->windowDefs.empty() ||
        !select->locking.empty() || !select->distinctOn.empty())return;
     const auto physical=protocolPhysicalSourceFromQuery(sql,session);
-    if(!physical.table.len())return;
+    if (!physical.table.len()) {
+        // A missing physical descriptor can still denote a view. Resolve
+        // direct column reads against the binder before accepting Parse.
+        if (std::all_of(select->selectList.begin(), select->selectList.end(),
+                [](const auto& item) { return dynamic_cast<const ColumnRefExpr*>(item.expr.get()); })) {
+            ProtocolSessionScope scope(session);
+            (void)g_engine.prepareBoundQuery(session.currentDB, sql,
+                protocolMetadataParameters(session, parameterOids), true);
+        }
+        return;
+    }
     const auto unknown=[](const Expr* value) {
         const auto* literal=dynamic_cast<const LiteralExpr*>(value);
         return literal && !literal->preparedSubquery && literal->typeName.empty() &&
@@ -5357,6 +5390,30 @@ static bool protocolUsesNestedOrdinaryView(const SelectStmt& root, const Session
     return query(root, {});
 }
 
+// A derived column can cross multiple query boundaries. A table name or
+// an output label alone cannot identify its original attribute, especially
+// when two sides of a join introduce the same local WITH name.
+static bool projectsDerivedColumns(const Stmt* statement) {
+    const auto* with = dynamic_cast<const WithStmt*>(statement);
+    const auto* select = dynamic_cast<const SelectStmt*>(with ? with->statement.get() : statement);
+    if (!select || !select->fromClause || select->setOp != SetOp::None ||
+        select->selectList.empty() || !std::all_of(select->selectList.begin(), select->selectList.end(),
+            [](const auto& item) { return dynamic_cast<const ColumnRefExpr*>(item.expr.get()); }))
+        return false;
+    const auto& definitions = with ? with->ctes : select->ctes;
+    if (std::any_of(definitions.begin(), definitions.end(), [](const auto& cte) {
+            return cte.recursive || !dynamic_cast<const SelectStmt*>(cte.query.get());
+        })) return false;
+    const auto derived = [&](auto&& self, const FromItem* source) -> bool {
+        if (!source) return false;
+        if (source->type == FromItem::Type::Join)
+            return self(self, source->left.get()) || self(self, source->right.get());
+        return source->type == FromItem::Type::Subquery ||
+               (source->type == FromItem::Type::Table && !definitions.empty());
+    };
+    return derived(derived, select->fromClause.get());
+}
+
 static bool describeBoundSourceProjection(const ProtocolQuerySyntax& syntax, Session& session,
     std::vector<PgColumnDescription>& columns, const std::vector<uint32_t>& parameterOids,
     bool functionSource) {
@@ -5487,7 +5544,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         rootSelect->fromClause->type == FromItem::Type::Join &&
         std::any_of(rootSelect->selectList.begin(), rootSelect->selectList.end(),
             [](const auto& item) { return dynamic_cast<const ArrayExpr*>(item.expr.get()) != nullptr; });
-    if (joinedArray || hasDirectTableColumnAliases(rootSelect))
+    if (joinedArray || hasDirectTableColumnAliases(rootSelect) || projectsDerivedColumns(statement))
         return describeBoundSourceProjection(syntax, session, columns, parameterOids, false);
     if(describePreparedMultirowExpression(syntax,session,columns,parameterOids))return true;
     if(describePreparedPgStatsCatalog(syntax,session,columns,parameterOids))return true;
@@ -6896,8 +6953,12 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
                 if (!describePreparedPgStatsCatalog(syntax,session,ordinarySourceColumns,{}))
                     if (!describePreparedOwnedCatalog(syntax,session,ordinarySourceColumns,{},true))
                     if (!describePreparedPgSequenceCatalog(syntax,session,ordinarySourceColumns,{}))
-                    if (!describePreparedWindowHostResult(syntax, session, ordinarySourceColumns, {}))
-                        (void)describePreparedOrdinarySourceResult(syntax, session, ordinarySourceColumns);
+                    if (!describePreparedWindowHostResult(syntax, session, ordinarySourceColumns, {})) {
+                        if (projectsDerivedColumns(syntax.parse().stmt.get()))
+                            (void)describeBoundSourceProjection(syntax, session, ordinarySourceColumns, {}, false);
+                        else
+                            (void)describePreparedOrdinarySourceResult(syntax, session, ordinarySourceColumns);
+                    }
             }
             ScopedTypedResultCapture captureTypedScope(captureTyped);
             executionError = execute(sql, session);
