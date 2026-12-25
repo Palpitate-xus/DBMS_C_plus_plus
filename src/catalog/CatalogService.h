@@ -83,7 +83,8 @@ public:
     std::optional<std::string> indexDefinition(const std::string& database, Oid oid,
                                               int32_t column, bool pretty, const Session* session) const;
     std::vector<std::vector<ExprValue>> indexRows(const std::string& database,
-        std::optional<Oid> owner, std::optional<Oid> index, bool includePredicate = false) const;
+        std::optional<Oid> owner, std::optional<Oid> index, bool includeExpressions = false,
+        uint32_t requestedFields = UINT32_MAX) const;
     std::optional<std::string> indexPredicateExpression(const std::string& database, Oid relation,
         std::string_view node, bool pretty) const;
     // Specialized read-only projection for pg_attrdef/pg_depend scans.

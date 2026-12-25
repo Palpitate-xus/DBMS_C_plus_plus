@@ -22740,7 +22740,7 @@ class PreparedWithDmlRuntime {
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::index_catalog::name) {
                 virtualRows = make_shared<dbms::PreparedQueryRows>(g_engine.catalogService().indexRows(session_.currentDB,
                     catalogFilter(dbms::index_catalog::ownerAttribute), catalogFilter(dbms::index_catalog::indexAttribute),
-                    range.readsCatalogExpression));
+                    range.readsCatalogExpression, range.indexCatalogFields));
             } else if(range.relationSchema=="pg_catalog" && range.relationName=="pg_stats") {
                 statisticsRows=make_shared<optional<dbms::PreparedQueryRows>>();
             } else if(range.relationSchema=="pg_catalog" && range.relationName=="pg_namespace") {

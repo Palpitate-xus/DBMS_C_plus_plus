@@ -91,7 +91,9 @@ public:
         // Its actual catalog identity has binary output but no input codec.
         const bool nodeTree = base->oid == 194 && base->typnamespace == 11 &&
             base->typname == "pg_node_tree" && base->typtype == 'b' && base->typlen == -1;
-        const char* role=(nodeTree || genuineBuiltin(*base))?builtinDatumBinaryRole(base->oid):nullptr;
+        const bool int2vector = base->oid == 22 && base->typnamespace == 11 &&
+            base->typname == "int2vector" && base->typtype == 'b' && base->typelem == 21 && base->typlen == -1;
+        const char* role=(nodeTree || int2vector || genuineBuiltin(*base))?builtinDatumBinaryRole(base->oid):nullptr;
         // Actual array_send identity is sufficient for genuine catalog arrays.
         // A user basename/category by itself never selects a codec role.
         const bool arrayRole=(role && (std::string(role)=="array_send" ||

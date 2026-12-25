@@ -12,6 +12,8 @@ FIELDS = [("indexrelid", 26), ("indrelid", 26), ("indnatts", 21), ("indnkeyatts"
           ("indisunique", 16), ("indnullsnotdistinct", 16), ("indisprimary", 16),
           ("indisexclusion", 16), ("indimmediate", 16), ("indisclustered", 16), ("indisvalid", 16),
           ("indcheckxmin", 16), ("indisready", 16), ("indislive", 16), ("indisreplident", 16)]
+VECTORS = [("indkey", 22), ("indcollation", 30), ("indclass", 30), ("indoption", 22)]
+ALL_FIELDS = FIELDS + VECTORS + [("indexprs", 194), ("indpred", 194)]
 SELECT = "SELECT " + ", ".join(name for name, _ in FIELDS) + " FROM pg_catalog.pg_index"
 INDEX_LIST = ("SELECT c.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, "
               "pg_catalog.pg_get_indexdef(i.indexrelid, 0, true), i.indisreplident, c.reltablespace "
@@ -100,10 +102,12 @@ def main():
         wire.command("SET search_path TO public, pg_catalog", "SET")
         extended.query("SELECT * FROM pg_index", rows=[("42",)], fields=[("v", 23)])
         wire.query(f"{SELECT} WHERE indexrelid='{hashed}'", rows=[data(hashed, owner, 1, 1, "f")], fields=FIELDS)
-        if review.server is not None:
-            for mode in (wire, extended):
-                mode.query("SELECT * FROM pg_catalog.pg_index WHERE false", tag=None, state="0A000")
-                mode.query("SELECT indkey FROM pg_catalog.pg_index WHERE false", tag=None, state="0A000")
+        for mode in (wire, extended):
+            mode.query("SELECT * FROM pg_catalog.pg_index WHERE false", fields=ALL_FIELDS, tag="SELECT 0")
+            mode.query("SELECT indkey FROM pg_catalog.pg_index WHERE false", fields=[VECTORS[0]], tag="SELECT 0")
+            mode.query(f"SELECT * FROM pg_catalog.pg_index WHERE indexrelid='{composite}'",
+                       fields=ALL_FIELDS, rows=[data(composite, owner, 3, 2, "t") +
+                       ("1 2 3", "0 0", "1978 1978", "0 0", None, None)])
         print("PG_INDEX_COMPLETE", flush=True)
     finally:
         review.close()

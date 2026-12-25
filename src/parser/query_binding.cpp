@@ -319,10 +319,11 @@ public:
         return range;
     }
 
-    void noteCatalogValueRead(size_t source, Oid type) {
-        if (type != 194 && type != 1184) return;
+    void noteCatalogValueRead(size_t source, Oid type, size_t ordinal) {
         auto& range = result.sourceRanges.at(source);
         if (range.relationSchema != "pg_catalog" || range.cteStatement || range.viewQuery || range.mergedUsing) return;
+        if (range.relationName == index_catalog::name && ordinal < index_catalog::fields.size())
+            range.indexCatalogFields |= index_catalog::fieldBit(ordinal + 1);
         if (type == 194 && (range.relationName == "pg_attrdef" || range.relationName == "pg_index"))
             range.readsCatalogExpression = true;
         if (type == 1184 && range.relationName == "pg_roles") range.readsRoleExpiry = true;
@@ -1563,7 +1564,8 @@ public:
                 column->binding = std::move(resolved);
                 if (column->binding->sourceOrdinal < assignmentOuterCount)
                     assignmentOuterReferences.insert(column->binding->sourceOrdinal);
-                noteCatalogValueRead(column->binding->sourceOrdinal, column->binding->typeOid);
+                noteCatalogValueRead(column->binding->sourceOrdinal, column->binding->typeOid,
+                                     column->binding->columnOrdinal);
                 for(auto* references:columnReferences)references->push_back(column->binding->sourceOrdinal);
                 return sourceType;
             }
@@ -3262,7 +3264,7 @@ public:
                             columns.push_back(column);
                             if (column.collation || setCollationDepth)
                                 setResultCollation(columns.back(), sourceCollation(range.occurrence, i));
-                            noteCatalogValueRead(range.occurrence, column.typeOid);
+                            noteCatalogValueRead(range.occurrence, column.typeOid, i);
                             if (leaves) leaves->push_back(nullptr);
                             if (bindings) bindings->push_back({item.expr.get(),
                                 QueryColumnBinding{0,range.occurrence,i,column.type,range.mergedUsing,column.typeOid,column.typeMetadata}});
@@ -3288,8 +3290,8 @@ public:
                         if (range.columns[i].collation || setCollationDepth)
                             setResultCollation(columns[columns.size()-range.columns.size()+i],
                                 sourceCollation(range.occurrence, i));
-                    for (const auto& column : range.columns)
-                        noteCatalogValueRead(range.occurrence, column.typeOid);
+                    for (size_t i = 0; i < range.columns.size(); ++i)
+                        noteCatalogValueRead(range.occurrence, range.columns[i].typeOid, i);
                     if (leaves) leaves->insert(leaves->end(), range.columns.size(), nullptr);
                     if (bindings)
                         for (size_t i=0;i<range.columns.size();++i)
@@ -3504,8 +3506,8 @@ public:
                            const UsingField& left, const UsingField& right, const std::string& join) {
         auto& a = left.descriptor();
         auto& b = right.descriptor();
-        noteCatalogValueRead(left.range->occurrence, a.typeOid);
-        noteCatalogValueRead(right.range->occurrence, b.typeOid);
+        noteCatalogValueRead(left.range->occurrence, a.typeOid, left.column);
+        noteCatalogValueRead(right.range->occurrence, b.typeOid, right.column);
         const bool arrays = builtinUsingArray(a) && builtinUsingArray(b);
         // USING resolves equality on the original inputs before it chooses a
         // common output. An output cast cannot make different codecs comparable.

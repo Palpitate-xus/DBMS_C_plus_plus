@@ -10198,7 +10198,7 @@ bool DdlExecutor::executeCreateIndex(const CreateIndexStmt* stmt, Session& s) {
     const bool namedBtree = colnames.size() > 1 || (stmt->unique && !whereCondition.empty());
     if (am.empty() || am == "btree") {
         if (!namedBtree) {
-            res = g_engine.createIndex(s.currentDB, tname, colnames.front(), true,
+            res = g_engine.createIndex(s.currentDB, tname, colnames.front(), stmt->columns.front().ascending,
                                        includeCols, whereCondition, indexExpression,
                                        stmt->concurrently, stmt->unique);
         } else {

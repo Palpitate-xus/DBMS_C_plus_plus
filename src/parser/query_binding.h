@@ -145,6 +145,7 @@ struct PreparedQuery {
         bool readsRoleExpiry = false;
         TriggerTransitionRelationPtr triggerTransition;
         uint32_t sequenceOid = 0;
+        uint32_t indexCatalogFields = 0;
     };
     std::string source;
     StmtPtr ast;

@@ -12250,9 +12250,10 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
             const auto index = catalogOidLiteralFilter(*found, true, index_catalog::indexAttribute);
             auto rows = std::make_shared<std::optional<PreparedQueryRows>>();
             source = std::make_unique<PreparedSourceRowsOp>(found->columns,
-                [engine, database, rows, owner, index, predicate = found->readsCatalogExpression]
+                [engine, database, rows, owner, index, predicate = found->readsCatalogExpression,
+                 fields = found->indexCatalogFields]
                 (size_t ordinal, std::vector<ExprValue>& row) {
-                    if (!*rows) *rows = engine->catalogService().indexRows(database, owner, index, predicate);
+                    if (!*rows) *rows = engine->catalogService().indexRows(database, owner, index, predicate, fields);
                     if (ordinal >= (**rows).size()) return false;
                     row = (**rows)[ordinal];
                     return true;

@@ -207,6 +207,31 @@ bool appendArrayInteger(std::string_view text, std::vector<uint8_t>& encoded) {
     return true;
 }
 
+// int2vector and oidvector use space-separated text, but binary output
+// is a one-dimensional PostgreSQL array whose lower bound is zero.
+bool encodeCatalogVector(std::string_view text, uint32_t oid, std::vector<uint8_t>& encoded) {
+    const auto count = text.empty() ? 0 : 1 + std::count(text.begin(), text.end(), ' ');
+    if (count > std::numeric_limits<int32_t>::max() || (!text.empty() && text.back() == ' ')) return false;
+    const auto start = encoded.size();
+    appendRawUInt32(encoded, 1);
+    appendRawUInt32(encoded, 0);
+    appendRawUInt32(encoded, oid == 22 ? 21 : 26);
+    appendRawUInt32(encoded, static_cast<uint32_t>(count));
+    appendRawUInt32(encoded, 0);
+    while (!text.empty()) {
+        const auto end = text.find(' ');
+        const auto element = text.substr(0, end);
+        if (!(oid == 22 ? appendArrayInteger<int16_t>(element, encoded)
+                        : appendArrayInteger<uint32_t>(element, encoded))) {
+            encoded.resize(start);
+            return false;
+        }
+        if (end == std::string_view::npos) break;
+        text.remove_prefix(end + 1);
+    }
+    return true;
+}
+
 // Write a single primitive element, including its length. A false result
 // leaves the buffer unchanged so other types and noncanonical spellings can
 // still use the ordinary scalar codec.
@@ -271,6 +296,8 @@ bool encodeBinaryValue(const std::string& value, const PgColumnDescription& colu
             encoded.insert(encoded.end(), value.begin(), value.end());
             return true;
         }
+        if (column.typeOid == 22 || column.typeOid == 30)
+            return encodeCatalogVector(value, column.typeOid, encoded);
         if(const auto range=analyzed_statistics::range_input::builtin(column.typeOid))
             return encodeBinaryRangeDatum(value,*range,encoded);
         // Only genuine immutable builtin catalog identities are admitted here.

@@ -1,3 +1,4 @@
+#include "catalog/IndexOperatorClass.h"
 #include "catalog/DatumMetadataFactory.h"
 #include "expression/CompoundValueOps.h"
 #include "catalog/SystemAttributeDeclaration.h"
@@ -1123,6 +1124,59 @@ RegisteredIndexLayout readIndexLayout(const StorageEngine& engine, const std::st
     return result;
 }
 
+struct IndexVectors {
+    std::string key, collation, opclass, option;
+
+    static void append(std::string& result, int64_t value) {
+        if (!result.empty()) result += ' ';
+        result += std::to_string(value);
+    }
+
+    template<typename Lookup>
+    void load(const RegisteredIndexLayout& layout, const std::vector<PgAttributeRow>& fields,
+              uint32_t requested, Lookup lookup) {
+        using index_catalog::fieldBit;
+        const auto column = [&](const std::string& name) -> const PgAttributeRow& {
+            const auto it = std::find_if(fields.begin(), fields.end(), [&](const auto& attr) {
+                return attr.attnum > 0 && !attr.attisdropped && attr.attname == name;
+            });
+            if (it == fields.end()) throw DbError("XX001", "index column has no live catalog attribute");
+            return *it;
+        };
+        for (const auto& name : layout.keys) {
+            const auto* input = layout.expression ? nullptr : &column(name);
+            if (requested & fieldBit(16)) append(key, input ? input->attnum : 0);
+            // DESC defaults to NULLS FIRST. Non-ordering methods have no sort bits.
+            if (requested & fieldBit(19)) append(option, layout.descending ? 3 : 0);
+            if (!(requested & (fieldBit(17) | fieldBit(18)))) continue;
+            if (layout.truncation) input = &column(layout.truncation->column);
+            if (!input) throw DbError("0A000", "index expression has no declared result type");
+            if (requested & fieldBit(17)) append(collation, input->attcollation);
+            if (!(requested & fieldBit(18))) continue;
+
+            // PostgreSQL selects the default class for the domain's base
+            // type. Polymorphic operator classes have a common input OID.
+            auto type = lookup(input->atttypid);
+            size_t depth = 0;
+            while (type && type->typtype == 'd') {
+                if (++depth > 64) throw DbError("XX001", "invalid index key domain ancestry");
+                type = lookup(type->typbasetype);
+            }
+            if (!type) throw DbError("XX001", "index key type is missing");
+            Oid oid = type->oid;
+            if (input->attndims > 0 || type->typcategory == 'A') oid = 2277;
+            else if (type->typtype == 'e') oid = 3500;
+            else if (type->typtype == 'r') oid = 3831;
+            else if (type->typtype == 'm') oid = 4537;
+            else if (type->typtype == 'c') oid = 2249;
+            append(opclass, index_catalog::defaultOperatorClass(layout.method, oid));
+        }
+        // INCLUDE columns have a table attribute number but no operators.
+        if (requested & fieldBit(16))
+            for (const auto& name : layout.includes) append(key, column(name).attnum);
+    }
+};
+
 bool supportsExplicitAttributes(const CatalogManager::RegisteredIndex& index) {
     return !index.primary && index.table.relkind == 'r' && !index.table.relispartition &&
         (index.index.relam == access_method_catalog::btreeOid ||
@@ -1462,7 +1516,7 @@ std::optional<std::string> CatalogService::indexDefinition(const std::string& da
 }
 
 std::vector<std::vector<ExprValue>> CatalogService::indexRows(const std::string& database,
-    std::optional<Oid> owner, std::optional<Oid> index, bool includeExpressions) const {
+    std::optional<Oid> owner, std::optional<Oid> index, bool includeExpressions, uint32_t requestedFields) const {
     const auto ownership = engine_.catalogReadOwnership(database);
     const auto catalog = readCatalog(database, ownership.mayReadCurrentFiles);
     if (!catalog.manager && catalog.path.empty()) return {};
@@ -1473,22 +1527,44 @@ std::vector<std::vector<ExprValue>> CatalogService::indexRows(const std::string&
     std::vector<std::vector<ExprValue>> rows;
     rows.reserve(entries.size());
     std::map<Oid, std::vector<PgAttributeRow>> attributes;
+    std::optional<CatalogManager::MetadataSnapshot> snapshot;
+    const auto coldMetadata = [&]() -> const auto& {
+        if (!snapshot) snapshot.emplace(CatalogManager::readMetadataSnapshot(catalog.path, false));
+        return *snapshot;
+    };
+    const auto type = [&](Oid oid) -> std::optional<PgTypeRow> {
+        if (catalog.manager) return catalog.manager->getType(oid);
+        for (const auto& row : coldMetadata().types) if (row.oid == oid) return row;
+        return std::nullopt;
+    };
+    std::map<std::string, std::map<std::string, std::string>> parameters;
     const auto flag = [](bool value) { return ExprValue("boolean", value ? "t" : "f"); };
     for (const auto& entry : entries) {
         checkForQueryInterrupt();
         const auto layout = readIndexLayout(engine_, database, entry);
-        const auto params = entry.table.relkind == 't' ? std::map<std::string, std::string>{}
-            : engine_.getStorageParams(database, layout.physicalTable);
         const auto namesIndex = [&](const char* key) {
-            const auto found = params.find(key);
-            return found != params.end() && found->second == entry.index.relname;
+            if (entry.table.relkind == 't' || !(requestedFields & index_catalog::parameterFields)) return false;
+            auto [params, first] = parameters.try_emplace(layout.physicalTable);
+            if (first) params->second = engine_.getStorageParams(database, layout.physicalTable);
+            const auto found = params->second.find(key);
+            return found != params->second.end() && found->second == entry.index.relname;
         };
         std::string predicate, expression;
-        if (includeExpressions && (!layout.predicate.empty() || layout.truncation)) {
+        IndexVectors vectors;
+        const bool needExpressions = includeExpressions && (!layout.predicate.empty() || layout.truncation);
+        const bool needVectors = requestedFields & index_catalog::vectorFields;
+        if (needExpressions || needVectors) {
             const auto [position, first] = attributes.try_emplace(entry.table.oid);
-            if (first) position->second = relationAttributes(catalog, entry.table.oid);
-            if (!layout.predicate.empty()) predicate = index_predicate::compile(layout.predicate, position->second);
-            if (layout.truncation) expression = truncationIndexNode(*layout.truncation, position->second);
+            auto& fields = position->second;
+            if (first) {
+                if (catalog.manager) fields = catalog.manager->findUserAttributes(entry.table.oid);
+                else for (const auto& field : coldMetadata().attributes)
+                    if (field.attrelid == entry.table.oid && field.attnum > 0) fields.push_back(field);
+            }
+            if (needExpressions && !layout.predicate.empty())
+                predicate = index_predicate::compile(layout.predicate, fields);
+            if (needExpressions && layout.truncation) expression = truncationIndexNode(*layout.truncation, fields);
+            if (needVectors) vectors.load(layout, fields, requestedFields, type);
         }
         const bool predicateIsNull = predicate.empty();
         const bool expressionIsNull = expression.empty();
@@ -1499,6 +1575,8 @@ std::vector<std::vector<ExprValue>> CatalogService::indexRows(const std::string&
             ExprValue("smallint", std::to_string(layout.keys.size())), flag(layout.unique), flag(false),
             flag(entry.primary), flag(false), flag(true), flag(namesIndex("cluster_on")), flag(true), flag(false), flag(true),
             flag(true), flag(entry.table.relreplident == 'i' && namesIndex("replica_identity_index")),
+            ExprValue("int2vector", std::move(vectors.key)), ExprValue("oidvector", std::move(vectors.collation)),
+            ExprValue("oidvector", std::move(vectors.opclass)), ExprValue("int2vector", std::move(vectors.option)),
             ExprValue("pg_node_tree", std::move(expression), expressionIsNull),
             ExprValue("pg_node_tree", std::move(predicate), predicateIsNull)});
     }

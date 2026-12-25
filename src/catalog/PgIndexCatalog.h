@@ -21,17 +21,25 @@ inline constexpr std::array<system_catalog::Field, 21> fields{{
     {"indcollation", 30, -1}, {"indclass", 30, -1}, {"indoption", 22, -1},
     {"indexprs", 194, -1, true}, {"indpred", 194, -1, true}}};
 
+// Attribute numbers follow pg_index, including keys that have no table
+// column (expressions) and non-key INCLUDE columns.
+inline constexpr uint32_t fieldBit(unsigned attribute) { return uint32_t{1} << (attribute - 1); }
+inline constexpr uint32_t vectorFields = fieldBit(16) | fieldBit(17) | fieldBit(18) | fieldBit(19);
+inline constexpr uint32_t parameterFields = fieldBit(10) | fieldBit(15);
+
 inline const QueryRowDescriptor& descriptor() {
     static const auto columns = [] {
         auto result = system_catalog::ownedDescriptor(fields,
             {"indexrelid", "indrelid", "indnatts", "indnkeyatts", "indisunique", "indnullsnotdistinct", "indisprimary",
              "indisexclusion", "indimmediate", "indisclustered", "indisvalid", "indcheckxmin", "indisready",
              "indislive", "indisreplident"});
-        // pg_node_tree is materialized by the system catalog bootstrap.
-        for (size_t i = fields.size() - 2; i < fields.size(); ++i) {
-            QueryOutputColumn expression{fields[i].name, "pg_node_tree", false, 0, fields[i].type, -1, {}};
-            expression.physicalAttributeNumber = static_cast<int16_t>(i + 1);
-            result.push_back(std::move(expression));
+        // These types include declarations installed during database bootstrap.
+        for (size_t i = result.size(); i < fields.size(); ++i) {
+            const auto& field = fields[i];
+            const auto type = field.type == 22 ? "int2vector" : field.type == 30 ? "oidvector" : "pg_node_tree";
+            QueryOutputColumn column{field.name, type, false, 0, field.type, -1, {}};
+            column.physicalAttributeNumber = static_cast<int16_t>(i + 1);
+            result.push_back(std::move(column));
         }
         for (auto& field : result) field.physicalRelationOid = relationOid;
         return result;
