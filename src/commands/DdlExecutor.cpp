@@ -4045,6 +4045,10 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         if (sub.identityKind != 0)
                             status = g_engine.alterTableIdentity(s.currentDB, tableName, sub.name,
                                                                 "set", sub.identityKind, false);
+                        // Even SET GENERATED alone drops this session's unused
+                        // numbers. A later rollback restores storage, not this cache.
+                        if (status == DBStatus::OK && found->identitySequenceOid)
+                            s.sequenceReservations->erase(found->identitySequenceOid);
                     } else if (sub.identityAction == "drop" && found->identitySequenceOid != 0) {
                         const auto sequence = catalog.getClass(found->identitySequenceOid);
                         const auto attribute = catalog.getAttribute(relation->oid, found->dataName);
@@ -5695,7 +5699,7 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         }
     }
 
-    std::vector<std::pair<std::string, int64_t>> ownedSequencesToRestart;
+    std::vector<std::tuple<std::string, int64_t, Oid>> ownedSequencesToRestart;
     if (stmt->restartIdentity) {
         try {
             CatalogManager& catalog = g_engine.catalogService().get(s.currentDB);
@@ -5735,7 +5739,7 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
                         std::cout << "ERROR: cannot read owned sequence (SQLSTATE XX001)" << std::endl;
                         return true;
                     }
-                    ownedSequencesToRestart.emplace_back(storageName, info.start);
+                    ownedSequencesToRestart.emplace_back(storageName, info.start, sequence->oid);
                 }
             }
         } catch (const DbError&) {
@@ -5792,13 +5796,14 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         }
         g_engine.bufferLogicalTruncate(s.currentDB, name);
     }
-    for (const auto& [sequenceName, start] : ownedSequencesToRestart) {
+    for (const auto& [sequenceName, start, sequenceOid] : ownedSequencesToRestart) {
         const DBStatus status = g_engine.alterSequence(s.currentDB, sequenceName, true, start, false, 0);
         if (status != DBStatus::OK) {
             std::cout << "ERROR: cannot restart owned sequence (SQLSTATE "
                       << sqlstateForDBStatus(status) << ")" << std::endl;
             return true;
         }
+        s.sequenceReservations->erase(sequenceOid);
     }
     if (!txn.commit()) {
         std::cout << "TRUNCATE commit failed" << std::endl;
@@ -10805,6 +10810,16 @@ static std::string schemaNameForRelation(
     return relationNamespace ? relationNamespace->nspname : std::string{};
 }
 
+static Oid resolveSequenceType(const CatalogManager& catalog, const Session& session,
+                               const std::string& type) {
+    // SQL keywords already name pg_catalog types. Only names that go
+    // through namespace lookup need the database's declarations.
+    if (declaredTypeKeyword(type))
+        return resolveDeclaredTypeName(type, nullptr, &session).typeOid;
+    const auto declarations = catalog.declarationSnapshot();
+    return resolveDeclaredTypeName(type, declarations.get(), &session).typeOid;
+}
+
 bool DdlExecutor::executeCreateSequence(const CreateObjectStmt* stmt, Session& s) {
     if (!stmt) return rejectMalformedDdlAst();
     if (!checkAdmin(s)) return true;
@@ -10919,8 +10934,7 @@ bool DdlExecutor::executeCreateSequence(const CreateObjectStmt* stmt, Session& s
             return true;
         }
         auto parameters = sequence_parameters::resolve(options,nullptr,[&](const std::string& type) {
-            const auto metadata = catalog.metadataSnapshot();
-            return resolveDeclaredTypeName(type,&metadata,&s).typeOid;
+            return resolveSequenceType(catalog, s, type);
         });
         info = std::move(parameters.effective);
         if (parameters.owner) {
@@ -11154,8 +11168,7 @@ bool DdlExecutor::executeAlterSequence(const AlterObjectStmt* stmt, Session& s) 
             if (g_engine.getSequenceInfo(s.currentDB,seqname,previous) != DBStatus::OK)
                 throw DbError("XX001","sequence declaration cannot be read");
             auto parameters = sequence_parameters::resolve(options,&previous,[&](const std::string& type) {
-                const auto metadata = catalog.metadataSnapshot();
-                return resolveDeclaredTypeName(type,&metadata,&s).typeOid;
+                return resolveSequenceType(catalog, s, type);
             });
             info = std::move(parameters.request);
             if (parameters.owner) {
@@ -11282,6 +11295,8 @@ bool DdlExecutor::executeAlterSequence(const AlterObjectStmt* stmt, Session& s) 
     if (info.ownedBySpecified) {
         for (const auto& edge : sequenceCatalog->findDepends(PgClassOid_Class, sequenceOid, 0)) {
             if (edge.deptype == 'i') {
+                // PostgreSQL clears the local cache before checking OWNED BY.
+                s.sequenceReservations->erase(sequenceOid);
                 std::cout << "ERROR: cannot change ownership of identity sequence "
                              "(SQLSTATE 0A000)" << std::endl;
                 return true;

@@ -85,6 +85,23 @@ int main() {
         need(g_engine.createSequence(database,"legacy_native",1,1)==DBStatus::OK,"historical untyped native API");
         need(bytes(g_engine.dbPath(database)/"legacy_native.seq").rfind("DBMSSEQ5 ",0)==0,
             "historical int8 native writer retains its V5 contract");
+        SequenceInfo equal;
+        equal.hasMinValue=equal.hasMaxValue=true;equal.minValue=equal.maxValue=1;
+        need(g_engine.createSequence(database,"singleton",equal)==DBStatus::INVALID_VALUE &&
+            !g_engine.sequenceExists(database,"singleton"),"equal bounds cannot create storage");
+        const auto legacyPath=g_engine.dbPath(database)/"legacy_native.seq";
+        const auto beforeEqual=bytes(legacyPath);
+        need(g_engine.alterSequence(database,"legacy_native",equal)==DBStatus::INVALID_VALUE &&
+            bytes(legacyPath)==beforeEqual,"equal bounds cannot replace an existing declaration");
+        change=SequenceInfo{};change.dataTypeSpecified=change.incrementSpecified=true;
+        change.dataTypeOid=21;change.increment=-1;change.noMinValue=change.noMaxValue=true;
+        need(g_engine.alterSequence(database,"legacy_native",change)==DBStatus::OK,
+            "AS and reversed increment preserve an old type extreme");
+        need(cold.getSequenceInfo(database,"legacy_native",info)==DBStatus::OK &&
+            info.minValue==-32768 && info.maxValue==32767 && info.increment==-1,
+            "reopened sequence uses the new type limits");
+        need(cold.nextval(database,"legacy_native")==1 && cold.nextval(database,"legacy_native")==0,
+            "reversal preserves the first uncalled value");
         need(cold.checkpoint(database),"persist actual allocation fork");
         std::cout<<"[SEQUENCE TYPE STORAGE] checks="<<checks<<" legacy_formats_and_required_type_verified=true\n";return 0;
     } catch(const std::exception& error){std::cerr<<"SEQUENCE_TYPE_STORAGE_FAIL "<<error.what()<<'\n';return 1;}

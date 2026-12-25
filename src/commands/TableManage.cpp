@@ -28117,6 +28117,8 @@ DBStatus StorageEngine::alterTableAlterColumnType(const std::string& dbname,
             const auto status = alterSequence(dbname,sequenceStorageName(space->nspname,sequence->relname),change);
             if (status == DBStatus::INVALID_VALUE) throw DbError("22023","sequence bounds do not fit the identity column type");
             if (status != DBStatus::OK) {lockManager_.unlock(tablename);return status;}
+            if (auto* session = currentSession(); session && session->currentDB == dbname && session->sequenceReservations)
+                session->sequenceReservations->erase(sequenceOid);
         } catch (...) {lockManager_.unlock(tablename);throw;}
     }
 
@@ -32585,7 +32587,7 @@ DBStatus StorageEngine::createSequence(const std::string& dbname,
         applied.start = applied.increment > 0
             ? applied.minValue : applied.maxValue;
     }
-    if (applied.minValue > applied.start || applied.start > applied.maxValue)
+    if (applied.minValue >= applied.maxValue || applied.minValue > applied.start || applied.start > applied.maxValue)
         return DBStatus::INVALID_VALUE;
     if (applied.minValue < SequenceInfo::typeMinimum(applied.dataTypeOid) ||
         applied.maxValue > SequenceInfo::typeMaximum(applied.dataTypeOid))
@@ -32634,13 +32636,17 @@ DBStatus StorageEngine::alterSequence(const std::string& dbname,
         return DBStatus::INVALID_VALUE;
 
     dbms::SequenceInfo merged = old;
+    // AS carries an old type extreme to the new type even when NO MINVALUE
+    // or NO MAXVALUE accompanies a change of increment direction.
+    const bool resetMin = info.dataTypeSpecified && old.minValue == SequenceInfo::typeMinimum(old.dataTypeOid);
+    const bool resetMax = info.dataTypeSpecified && old.maxValue == SequenceInfo::typeMaximum(old.dataTypeOid);
     if (info.dataTypeSpecified) {
         if (!SequenceInfo::validDataType(info.dataTypeOid)) return DBStatus::INVALID_VALUE;
         merged.dataTypeOid = info.dataTypeOid;
         merged.hasStoredType = true;
-        if (old.minValue == SequenceInfo::typeMinimum(old.dataTypeOid))
+        if (resetMin)
             merged.minValue = SequenceInfo::typeMinimum(merged.dataTypeOid);
-        if (old.maxValue == SequenceInfo::typeMaximum(old.dataTypeOid))
+        if (resetMax)
             merged.maxValue = SequenceInfo::typeMaximum(merged.dataTypeOid);
     }
     if (info.startSpecified) {
@@ -32653,12 +32659,12 @@ DBStatus StorageEngine::alterSequence(const std::string& dbname,
     if (info.hasMinValue) { merged.minValue = info.minValue; merged.hasMinValue = true; merged.noMinValue = false; }
     if (info.noMinValue) {
         merged.noMinValue = true; merged.hasMinValue = false;
-        merged.minValue = merged.increment > 0 ? 1 : SequenceInfo::typeMinimum(merged.dataTypeOid);
+        merged.minValue = merged.increment < 0 || resetMin ? SequenceInfo::typeMinimum(merged.dataTypeOid) : 1;
     }
     if (info.hasMaxValue) { merged.maxValue = info.maxValue; merged.hasMaxValue = true; merged.noMaxValue = false; }
     if (info.noMaxValue) {
         merged.noMaxValue = true; merged.hasMaxValue = false;
-        merged.maxValue = merged.increment > 0 ? SequenceInfo::typeMaximum(merged.dataTypeOid) : -1;
+        merged.maxValue = merged.increment > 0 || resetMax ? SequenceInfo::typeMaximum(merged.dataTypeOid) : -1;
     }
     if (info.cacheSpecified) merged.cache = info.cache;
     if (info.cycleSpecified) merged.cycle = info.cycle;
@@ -32667,7 +32673,7 @@ DBStatus StorageEngine::alterSequence(const std::string& dbname,
         merged.ownedByColumn = info.ownedByColumn;
     }
 
-    if (merged.minValue > merged.maxValue) return DBStatus::INVALID_VALUE;
+    if (merged.minValue >= merged.maxValue) return DBStatus::INVALID_VALUE;
     if (merged.minValue < SequenceInfo::typeMinimum(merged.dataTypeOid) ||
         merged.maxValue > SequenceInfo::typeMaximum(merged.dataTypeOid))
         return DBStatus::INVALID_VALUE;

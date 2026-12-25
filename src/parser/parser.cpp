@@ -6475,6 +6475,7 @@ ParseResult SQLParser::parseCreate(const std::string& sql) {
             r.stmt = parseCreateSchema(tokens, pos);
         } else if (kw == "sequence") {
             r.stmt = parseCreateSequence(tokens, pos);
+            if (!r.stmt) r.sqlState = "42601";
             if (r.stmt && isTemp) {
                 static_cast<CreateObjectStmt*>(r.stmt.get())->options["temporary"] = "true";
             }
@@ -6800,6 +6801,7 @@ ParseResult SQLParser::parseAlter(const std::string& sql) {
     } else if (match(tokens, pos, "sequence")) {
         pos++;
         r.stmt = parseAlterSequence(tokens, pos);
+        if (!r.stmt) r.sqlState = "42601";
     } else if (match(tokens, pos, "domain")) {
         pos++;
         r.stmt = parseAlterDomain(tokens, pos);
@@ -10203,9 +10205,8 @@ static bool parseOneIdentitySequenceOption(const std::vector<std::string>& token
             } while (pos < tokens.size() && depth > 0);
             if (depth) return false;
         }
-        while (pos + 1 < tokens.size() && tokens[pos] == "[" && tokens[pos+1] == "]") {
-            value += "[]";pos += 2;
-        }
+        // SeqOptElem accepts SimpleTypename. Leave array suffixes for the
+        // enclosing option list to reject as syntax errors.
         column.identityOptions.emplace_back(key, std::move(value));
     } else return false;
     column.hasIdentityOptions = true;
