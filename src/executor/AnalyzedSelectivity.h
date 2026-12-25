@@ -82,6 +82,64 @@ std::optional<double> analyzedEqualityFraction(const analyzed_statistics::Column
     return std::clamp(residual, 0.0, distribution->nonnull);
 }
 
+// Estimate a union of sorted, disjoint, inclusive signed integer intervals.
+// MCVs are stored outside the equidepth histogram. Only the residual non-NULL
+// mass is interpolated. Estimates affect scan choice, never predicate truth.
+template<class Decode>
+std::optional<double> analyzedIntegerRangeFraction(const analyzed_statistics::Column& column,
+        const std::vector<std::pair<int64_t, int64_t>>& intervals, Decode decode) {
+    const auto distribution = typed_detail::distribution(column);
+    if (!distribution) return {};
+    for (size_t i = 0; i < intervals.size(); ++i) {
+        if (intervals[i].first > intervals[i].second ||
+            (i && intervals[i - 1].second >= intervals[i].first)) return {};
+    }
+    if (intervals.empty() || !column.totalRows || !distribution->nonnull) return 0;
+    double matched = 0;
+    if (distribution->common) {
+        const auto& common = *distribution->common;
+        for (size_t i = 0; i < common.values->cells.size(); ++i) {
+            const auto key = decode(common.values->cells[i]);
+            if (!key) return {};
+            const auto term = std::lower_bound(intervals.begin(), intervals.end(), *key,
+                [](const auto& range, int64_t value) { return range.second < value; });
+            if (term != intervals.end() && term->first <= *key) matched += (*common.numbers)[i];
+        }
+    }
+    const double residual = distribution->nonnull - distribution->commonMass;
+    if (residual <= 0) return std::min(matched, distribution->nonnull);
+    const auto* histogram = typed_detail::slot(column, analyzed_statistics::Kind::Histogram);
+    if (!histogram) {
+        if (residual < 1e-6 && distribution->common) return std::min(matched, distribution->nonnull);
+        return {};
+    }
+    if (!typed_detail::declaration(column, *histogram) || !histogram->comparisonOperator ||
+        histogram->values->cells.size() < 2) return {};
+    const auto& cells = histogram->values->cells;
+    // Count the shared endpoint once. Subtract before converting to double
+    // to retain small spans near INT64_MAX and avoid signed overflow.
+    const auto width = [](int64_t low, int64_t high) {
+        return static_cast<double>(static_cast<uint64_t>(high) - static_cast<uint64_t>(low)) + 1.0;
+    };
+    int64_t previous = 0;
+    double covered = 0;
+    auto term = intervals.begin();
+    for (size_t i = 0; i < cells.size(); ++i) {
+        if (cells[i].isNull || cells[i].compound) return {};
+        const auto high = decode(cells[i]);
+        if (!high || (i && *high < previous)) return {};
+        if (i) {
+            // A repeated boundary represents a bin concentrated on one value.
+            const auto low = previous + (i > 1 && previous < *high);
+            while (term != intervals.end() && term->second < low) ++term;
+            for (auto it = term; it != intervals.end() && it->first <= *high; ++it)
+                covered += width(std::max(low, it->first), std::min(*high, it->second)) / width(low, *high);
+        }
+        previous = *high;
+    }
+    return std::clamp(matched + residual * covered / (cells.size() - 1), 0.0, distribution->nonnull);
+}
+
 // A conservative density guard for binary text prefixes. A histogram describes
 // only the non-MCV population: add its fully covered bins to matching MCV mass.
 // Straddling bins remain unknown. This is not full PostgreSQL patternsel.

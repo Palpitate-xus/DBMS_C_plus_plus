@@ -194,11 +194,71 @@ def check(wire, peer, reference):
     rows(PAGE, PAGE_MOVED, 23, 3, demand=4)
 
 
+CHOICE = "SELECT count(*) AS n FROM deliveries WHERE id BETWEEN 100 AND 800 AND ticket=725"
+
+
+def competing_indexes(wire, peer, reference):
+    wire.command("CREATE TABLE deliveries(id integer PRIMARY KEY, region integer, ticket integer)", "CREATE TABLE")
+    for start in range(0, 2048, 128):
+        values = ",".join(f"({i},{i % 2},{i + 300})" for i in range(start, start + 128))
+        wire.command("INSERT INTO deliveries VALUES " + values, "INSERT 0 128")
+    wire.command("CREATE INDEX by_region ON deliveries(region)", "CREATE INDEX")
+    wire.command("CREATE INDEX by_ticket ON deliveries(ticket)", "CREATE INDEX")
+    wire.command("ANALYZE deliveries", "ANALYZE")
+
+    def verify(sql, expected, column, fetched):
+        wire.query(sql, rows=[(str(expected),)], fields=[("n", 20)])
+        if not reference:
+            plan = explain(wire, sql)
+            if column == "id":
+                assert "usedPrimaryKeyRange=true" in plan, plan
+            else:
+                assert "usedSecondaryKeys=true" in plan and f"keyColumn={column}," in plan, plan
+            assert f"heapRowsFetched={fetched}," in plan, plan
+
+    prefix = "SELECT count(*) AS n FROM deliveries WHERE "
+    verify(CHOICE, 1, "ticket", 1)
+    verify(CHOICE + " AND region=0", 0, "ticket", 1)
+    verify(prefix + "id=425 AND ticket=725", 1, "id", 1)
+    verify(prefix + "id BETWEEN 424 AND 450 AND region=1", 13, "id", 27)
+    verify(prefix + "id BETWEEN 100 AND 800 AND ticket BETWEEN 720 AND 730", 11, "ticket", 11)
+    # The range exceeds the point enumeration limit. The competing equality
+    # matches half the table, so the range still visits fewer rows.
+    condition = "region=1 AND ticket BETWEEN 680 AND 1060"
+    verify(prefix + condition, 190, "ticket", 381)
+    verify(prefix + "region=1 AND (ticket<306 OR ticket>=2344)", 5, "ticket", 10)
+    verify("SELECT count(*) FILTER (WHERE ticket=725) AS n FROM deliveries "
+           "WHERE id BETWEEN 100 AND 800", 1, "ticket", 1)
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    wire.query(CHOICE, rows=[("1",)], fields=[("n", 20)], ready=b"T")
+    peer.command("UPDATE deliveries SET ticket=NULL WHERE id=425", "UPDATE 1")
+    wire.query(CHOICE, rows=[("1",)], fields=[("n", 20)], ready=b"T")
+    wire.command("COMMIT", "COMMIT")
+    wire.query(CHOICE, rows=[("0",)], fields=[("n", 20)])
+    wire.command("UPDATE deliveries SET ticket=725 WHERE id=425", "UPDATE 1")
+    wire.command("ANALYZE deliveries", "ANALYZE")
+    verify(CHOICE, 1, "ticket", 1)
+
+
+def changed_distribution(wire, reference):
+    # The same ticket now matches more rows than the entire primary range.
+    wire.command("UPDATE deliveries SET ticket=725 WHERE id<=1000", "UPDATE 1001")
+    wire.command("ANALYZE deliveries", "ANALYZE")
+    for rebuild in (False, True):
+        if rebuild:
+            wire.command("REINDEX INDEX by_ticket", "REINDEX")
+        wire.query(CHOICE, rows=[("701",)], fields=[("n", 20)])
+        if not reference:
+            plan = explain(wire, CHOICE)
+            assert "usedPrimaryKeyRange=true" in plan and "heapRowsFetched=701," in plan, plan
+
+
 def recovery(wire, server):
     wire.command("BEGIN", "BEGIN", b"T")
     wire.command("UPDATE batch_rows SET batch=99 WHERE batch=3 AND qty=7", "UPDATE 1", b"T")
     runner.restart_ours_after_crash(server, wire.client)
     wire.sock = server["sock"]
+    wire.query(CHOICE, rows=[("1",)], fields=[("n", 20)])
     wire.query(CHOSEN, rows=MOVED, fields=FIELDS, tag="SELECT 4")
     indexed(wire, CHOSEN, 15, 2)
     wire.query(PAGE, rows=PAGE_MOVED, fields=FIELDS, tag="SELECT 2")
@@ -311,8 +371,10 @@ def main():
         check(wire, Wire(client, peer, extended), reference)
         sparse_boundaries(wire, reference)
         split_peer_group(wire, reference)
+        competing_indexes(wire, Wire(client, peer, extended), reference)
         if not reference:
             recovery(wire, server)
+        changed_distribution(wire, reference)
     print("Secondary integer reads passed", "extended" if extended else "simple")
 
 

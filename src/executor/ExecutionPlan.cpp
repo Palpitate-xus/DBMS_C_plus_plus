@@ -9410,12 +9410,29 @@ static void restrictStoredIntegers(IntegerRestrictions& columns, const StoredPre
 static std::optional<double> analyzedEqualityFraction(
     const Column&, const analyzed_statistics::Column&, double, const std::string&);
 
+static std::optional<double> integerRangeFraction(const Column& field,
+        const analyzed_statistics::Column& stats, const std::vector<IntegerInterval>& ranges) {
+    const auto type = ExprHelper::canonicalResultTypeName(field.dataType);
+    return planner_statistics::analyzedIntegerRangeFraction(stats, ranges,
+        [&](const ExprValue& cell) -> std::optional<int64_t> {
+            checkForQueryInterrupt();
+            const auto endpoint = parseIntegerPageEndpoint(cell.value, type);
+            if (!endpoint) return {};
+            return endpoint->value;
+        });
+}
+
 static std::optional<double> secondaryKeyCost(StorageEngine& engine, const std::string& database,
         const TableSchema& schema, const SecondaryKeyRead& read) {
-    if (read.keys.empty() || (read.page && read.page->truncated)) return {};
+    if (read.page && read.page->truncated) return {};
     const auto& field = schema.cols[read.column];
     const auto stats = engine.getAnalyzedColumnStatistics(database, schema.tablename, field.dataName);
     if (!stats || stats->totalRows <= 0) return {};
+    if (read.keys.empty()) {
+        const auto fraction = integerRangeFraction(field, *stats, read.ranges);
+        if (!fraction) return {};
+        return QueryPlanner::costScan("index_scan", *fraction * stats->totalRows + read.ranges.size(), 0);
+    }
     double fraction = 0;
     for (const auto key : read.keys) {
         checkForQueryInterrupt();
@@ -9429,7 +9446,8 @@ static std::optional<double> secondaryKeyCost(StorageEngine& engine, const std::
 }
 
 static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, const std::string& database,
-        const TableSchema& schema, IntegerRestrictions columns, std::optional<SecondaryKeyPageSpec> page = {}) {
+        const TableSchema& schema, IntegerRestrictions columns, std::optional<SecondaryKeyPageSpec> page = {},
+        std::optional<double> primaryCost = {}) {
     std::optional<std::vector<StorageEngine::IndexMetadata>> indexes;
     std::vector<SecondaryKeyRead> choices;
     for (auto& [ordinal, values] : columns) {
@@ -9453,7 +9471,7 @@ static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, c
         }
     }
     if (choices.empty()) return {};
-    if (choices.size() == 1) return std::move(choices.front());
+    if (!primaryCost && choices.size() == 1) return std::move(choices.front());
 
     // Compare like estimates only. Without statistics for all candidates,
     // prefer fewer seeks and let the reader check actual page coverage.
@@ -9462,6 +9480,7 @@ static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, c
     for (auto it = choices.begin(); it != choices.end(); ++it) {
         const auto cost = secondaryKeyCost(engine, database, schema, *it);
         if (!cost || !std::isfinite(*cost)) {
+            if (primaryCost) return {};
             best = std::min_element(choices.begin(), choices.end(), [](const auto& a, const auto& b) {
                 if (a.keys.empty() != b.keys.empty()) return !a.keys.empty();
                 return a.keys.size() < b.keys.size();
@@ -9473,6 +9492,7 @@ static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, c
             bestCost = *cost;
         }
     }
+    if (primaryCost && bestCost >= *primaryCost) return {};
     return std::move(*best);
 }
 
@@ -9597,28 +9617,39 @@ static IntegerRestrictions aggregateKeyRestrictions(const StoredPredicates& wher
     return required;
 }
 
-// An exact primary-key range has to be collected in full before returning
-// rows. Skip broad probes when at least half the histogram boundaries match.
-// Statistics only influence the choice of scan, never the candidate bounds.
-static bool broadAggregateRange(StorageEngine& engine, const std::string& database,
-        const TableSchema& schema, size_t key, const StorageEngine::IntegerPartitionFilter& ranges) {
-    const auto& column = schema.cols[key];
+struct AggregatePrimaryRead {
+    size_t column;
+    IntegerPageBounds bounds;
+    std::optional<double> cost;
+};
+
+static std::optional<AggregatePrimaryRead> aggregatePrimaryRead(StorageEngine& engine,
+        const std::string& database, const TableSchema& schema, IntegerRestrictions& required) {
+    const auto key = primary_key_index::singleKeyColumn(schema);
+    if (!key || *key >= schema.len()) return {};
+    auto restriction = required.extract(*key);
+    const auto& column = schema.cols[*key];
+    if (!restriction || column.generatedKind || column.isArray || column.isUnsigned ||
+        !column.domainName.empty() || (column.isNull && restriction.mapped().matchesNull)) return {};
+
+    AggregatePrimaryRead read{*key, {}, {}};
+    read.bounds.intersect(std::move(restriction.mapped()));
+    if (!read.bounds.applyRanges(schema, *key) || !read.bounds.bounded()) return {};
+    const auto& intervals = read.bounds.ranges->intervals;
+    if (intervals.empty()) return {};
+    // A primary key point needs at most one heap visit. Without usable
+    // statistics prefer the primary range and let storage check page coverage.
+    if (intervals.size() == 1 && intervals.front().first == intervals.front().second) return read;
     const auto stats = engine.getAnalyzedColumnStatistics(database, schema.tablename, column.dataName);
-    if (!stats) return false;
-    for (const auto& slot : stats->slots) {
-        if (slot.kind != analyzed_statistics::Kind::Histogram || !slot.values) continue;
-        const auto& cells = slot.values->cells;
-        if (cells.size() < 2) return false;
-        const auto type = ExprHelper::canonicalResultTypeName(column.dataType);
-        size_t matches = 0;
-        for (const auto& cell : cells) {
-            const auto value = parseIntegerPageEndpoint(cell.value, type);
-            if (cell.isNull || !value) return false;
-            if (matchesIntegerIntervals(ranges, value->value)) ++matches;
-        }
-        return matches * 2 >= cells.size();
+    if (!stats || stats->totalRows <= 0) return read;
+    const auto fraction = integerRangeFraction(column, *stats, intervals);
+    if (!fraction) return read;
+    if (*fraction >= 0.5) return {};
+    if (!required.empty()) {
+        const double cost = QueryPlanner::costScan("index_scan", *fraction * stats->totalRows + intervals.size(), 0);
+        if (std::isfinite(cost)) read.cost = cost;
     }
-    return false;
+    return read;
 }
 
 static std::unique_ptr<IntegerKeyReadOp> aggregateKeyRead(StorageEngine& engine,
@@ -9632,27 +9663,16 @@ static std::unique_ptr<IntegerKeyReadOp> aggregateKeyRead(StorageEngine& engine,
     for (const auto& aggregate : aggregates)
         if (aggregate.input) projected[aggregate.input->ordinal] = true;
 
-    const auto key = primary_key_index::singleKeyColumn(schema);
-    if (key && *key < schema.len()) {
-        auto restriction = required.extract(*key);
-        const auto& column = schema.cols[*key];
-        if (restriction && !column.generatedKind && !column.isArray && !column.isUnsigned &&
-            column.domainName.empty() && !(column.isNull && restriction.mapped().matchesNull)) {
-            IntegerPageBounds bounds;
-            bounds.intersect(std::move(restriction.mapped()));
-            if (bounds.applyRanges(schema, *key) && bounds.bounded() && !bounds.ranges->intervals.empty()) {
-                const bool point = bounds.lower && bounds.upper && *bounds.lower == *bounds.upper;
-                if (point || !broadAggregateRange(engine, database, schema, *key, *bounds.ranges)) {
-                    // No predicate is certified by this source. Recheck WHERE
-                    // and each FILTER, including their non-key conditions.
-                    return std::make_unique<IntegerKeyReadOp>(&engine, database, schema, *key,
-                        std::numeric_limits<size_t>::max(), false, std::move(bounds),
-                        std::move(source), projected, true);
-                }
-            }
-        }
-    }
-    auto read = secondaryKeyRead(engine, database, schema, std::move(required));
+    auto primary = aggregatePrimaryRead(engine, database, schema, required);
+    std::optional<SecondaryKeyRead> read;
+    if (!primary || primary->cost)
+        read = secondaryKeyRead(engine, database, schema, std::move(required), {},
+                                primary ? primary->cost : std::nullopt);
+    // Both paths fetch candidates only. Recheck WHERE and every FILTER.
+    if (primary && !read)
+        return std::make_unique<IntegerKeyReadOp>(&engine, database, schema, primary->column,
+            std::numeric_limits<size_t>::max(), false, std::move(primary->bounds),
+            std::move(source), projected, true);
     if (!read) return {};
     return std::make_unique<IntegerKeyReadOp>(&engine, database, schema, read->column,
         std::move(read->keys), std::move(read->ranges), std::move(source), projected);
