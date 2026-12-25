@@ -1,3 +1,4 @@
+#include "catalog/ToastCatalog.h"
 #include "catalog/SystemAttributeDeclaration.h"
 #include "catalog/SequenceAttributes.h"
 #include "catalog/BuiltinTypeProperties.h"
@@ -896,7 +897,8 @@ std::optional<CatalogManager::RegisteredIndex> CatalogManager::registeredIndex(
     bool primary = false;
     for (const auto& edge : depends_) {
         if (edge.classid != PgClassOid_Class || edge.refclassid != PgClassOid_Class ||
-            edge.objid != oid || edge.objsubid || edge.refobjsubid || (edge.deptype != 'a' && edge.deptype != 'i')) continue;
+            edge.objid != oid || edge.objsubid ||
+            (edge.refobjsubid && index->relnamespace != toast_catalog::namespaceOid) || (edge.deptype != 'a' && edge.deptype != 'i')) continue;
         if (owner && (owner != edge.refobjid || primary != (edge.deptype == 'i')))
             throw DbError("XX001", "index has multiple owning relations");
         owner = edge.refobjid;
@@ -908,7 +910,7 @@ std::optional<CatalogManager::RegisteredIndex> CatalogManager::registeredIndex(
     const auto* schema = findNamespaceUnlocked(table->relnamespace);
     if (!schema) throw DbError("XX001", "index owner has no catalog namespace");
     return RegisteredIndex{*index, *table, schema->nspname,
-        visibleRelationUnlocked(table->relname, searchPath) == table, primary};
+        visibleRelationUnlocked(table->relname, searchPath) == table, primary || table->relkind == 't'};
 }
 
 std::optional<CatalogManager::RegisteredIndex> CatalogManager::readRegisteredIndex(
@@ -930,10 +932,11 @@ std::vector<CatalogManager::RegisteredIndex> CatalogManager::registeredIndexes(
     std::unordered_map<Oid, std::pair<Oid, char>> seen;
     for (const auto& edge : depends_) {
         if (edge.classid != PgClassOid_Class || edge.refclassid != PgClassOid_Class ||
-            edge.objsubid || edge.refobjsubid || (edge.deptype != 'a' && edge.deptype != 'i') ||
+            edge.objsubid || (edge.deptype != 'a' && edge.deptype != 'i') ||
             (owner && edge.refobjid != *owner)) continue;
         const auto* entry = findClassUnlocked(edge.objid);
-        if (!entry || entry->relkind != 'i') continue;
+        if (!entry || entry->relkind != 'i' ||
+            (edge.refobjsubid && entry->relnamespace != toast_catalog::namespaceOid)) continue;
         const auto ownership = std::make_pair(edge.refobjid, edge.deptype);
         const auto [position, inserted] = seen.emplace(edge.objid, ownership);
         if (!inserted) {
@@ -945,7 +948,7 @@ std::vector<CatalogManager::RegisteredIndex> CatalogManager::registeredIndexes(
             throw DbError("XX001", "index has no matching owning relation");
         const auto* schema = findNamespaceUnlocked(table->relnamespace);
         if (!schema) throw DbError("XX001", "index owner has no catalog namespace");
-        result.push_back(RegisteredIndex{*entry, *table, schema->nspname, false, edge.deptype == 'i'});
+        result.push_back(RegisteredIndex{*entry, *table, schema->nspname, false, edge.deptype == 'i' || table->relkind == 't'});
     }
     // A persisted index with no ownership edge cannot be attributed to a
     // table. Check the full scan without doubling the work of point probes.
@@ -1232,6 +1235,117 @@ void CatalogManager::renameTableTypeUnlocked(const PgClassRow& relation, const s
             automaticArrayName(newName, relation.relnamespace, types_);
 }
 
+void CatalogManager::ensureToastRelation(Oid owner) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto* table = findClassUnlocked(owner);
+    if (!table) throw DbError("XX001", "missing table for TOAST registration");
+    // PostgreSQL retains the auxiliary relation after a column is dropped.
+    if (!toast_catalog::candidate(*table)) return;
+    toast_catalog::TupleSize size;
+    for (const auto& field : attributes_)
+        if (field.attrelid == owner) size.add(field);
+    if (size.needed(table->relnatts)) attachToastRelationUnlocked(owner);
+}
+
+void CatalogManager::attachToastRelationUnlocked(Oid owner) {
+    const auto& table = classes_[classByOid_.at(owner)];
+    PgClassRow heap;
+    heap.relnamespace = toast_catalog::namespaceOid;
+    heap.relname = "pg_toast_" + std::to_string(owner);
+    heap.relkind = 't';
+    heap.relam = toast_catalog::heapOid;
+    heap.relnatts = 3;
+    heap.relhasindex = true;
+    heap.relowner = table.relowner;
+    heap.reltablespace = table.reltablespace;
+    heap.relpersistence = table.relpersistence;
+    heap.relreplident = 'n';
+    PgClassRow index = heap;
+    index.relname += "_index";
+    index.relkind = 'i';
+    index.relam = toast_catalog::btreeOid;
+    index.relnatts = 2;
+    index.relhasindex = false;
+    for (const auto* row : {&heap, &index})
+        if (classByName_.count(classNameKey(row->relnamespace, row->relname)))
+            throw DbError("XX001", "TOAST relation name is already in use");
+
+    // The storage engine already owns a chunk heap and B+ tree per table.
+    // Give these files stable logical identities independent of table renames.
+    heap.relfilenode = heap.oid = oidGen_->allocate(true);
+    index.relfilenode = index.oid = oidGen_->allocate(true);
+    classes_[classByOid_.at(owner)].reltoastrelid = heap.oid;
+    createClassUnlocked(heap);
+    createClassUnlocked(index);
+    persistence_->reuse.attributes.change();
+    persistence_->reuse.dependencies.change();
+    depends_.push_back({PgClassOid_Class, heap.oid, 0, PgClassOid_Class, owner, 0, 'i'});
+    for (int i = 1; i <= 3; ++i) {
+        attributes_.push_back(toast_catalog::column(heap.oid, i));
+        if (i <= 2) {
+            attributes_.push_back(toast_catalog::column(index.oid, i));
+            depends_.push_back({PgClassOid_Class, index.oid, 0, PgClassOid_Class, heap.oid, i, 'a'});
+        }
+    }
+}
+
+void CatalogManager::validateToastRelationsUnlocked() const {
+    // A legacy catalog can have no TOAST identities. Once a link exists,
+    // never repair a partial image by allocating different identities.
+    struct Member { Oid parent; unsigned fields = 0, edges = 0; bool index; };
+    std::unordered_map<Oid, Member> members;
+    const auto invalid = [] { throw DbError("XX001", "invalid TOAST catalog identity"); };
+    for (const auto& owner : classes_) {
+        if (owner.relkind != 'r' || !owner.reltoastrelid) continue;
+        const auto* heap = findClassUnlocked(owner.reltoastrelid);
+        const auto name = "pg_toast_" + std::to_string(owner.oid);
+        const auto key = classByName_.find(classNameKey(toast_catalog::namespaceOid, name + "_index"));
+        if (!heap || heap->relkind != 't' || heap->relname != name ||
+            heap->relam != toast_catalog::heapOid || heap->relnatts != 3 || !heap->relhasindex ||
+            key == classByName_.end()) invalid();
+        const auto& index = classes_[key->second];
+        if (index.relkind != 'i' || index.relam != toast_catalog::btreeOid || index.relnatts != 2 ||
+            !members.emplace(heap->oid, Member{owner.oid, 0, 0, false}).second ||
+            !members.emplace(index.oid, Member{heap->oid, 0, 0, true}).second) invalid();
+        for (const auto* row : {heap, &index})
+            if (row->relnamespace != toast_catalog::namespaceOid || row->reltype ||
+                row->relpersistence != owner.relpersistence || row->relowner != owner.relowner ||
+                !row->relfilenode) invalid();
+    }
+    for (const auto& row : classes_)
+        if (row.relnamespace == toast_catalog::namespaceOid &&
+            (row.relkind == 't' || row.relkind == 'i') && !members.count(row.oid)) invalid();
+    if (members.empty()) return;
+    for (const auto& field : attributes_) {
+        if (field.attnum <= 0) continue;
+        const auto it = members.find(field.attrelid);
+        if (it == members.end()) continue;
+        auto& member = it->second;
+        if (field.attnum > (member.index ? 2 : 3)) invalid();
+        const auto expected = toast_catalog::column(field.attrelid, field.attnum);
+        const unsigned bit = 1u << field.attnum;
+        if ((member.fields & bit) || field.attisdropped || field.attname != expected.attname ||
+            field.atttypid != expected.atttypid || field.attlen != expected.attlen ||
+            field.attstorage != expected.attstorage || field.attbyval != expected.attbyval) invalid();
+        member.fields |= bit;
+    }
+    for (const auto& edge : depends_) {
+        if (edge.classid != PgClassOid_Class || edge.refclassid != PgClassOid_Class) continue;
+        const auto it = members.find(edge.objid);
+        if (it == members.end()) continue;
+        auto& member = it->second;
+        if (edge.objsubid || edge.refobjid != member.parent ||
+            (member.index ? (edge.deptype != 'a' || (edge.refobjsubid != 1 && edge.refobjsubid != 2))
+                          : (edge.deptype != 'i' || edge.refobjsubid))) invalid();
+        const unsigned bit = 1u << edge.refobjsubid;
+        if (member.edges & bit) invalid();
+        member.edges |= bit;
+    }
+    for (const auto& [oid, member] : members)
+        if (member.fields != (member.index ? 6u : 14u) ||
+            member.edges != (member.index ? 6u : 1u)) invalid();
+}
+
 Oid CatalogManager::createTableClass(const PgClassRow& row) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (row.oid || row.reltype || row.relkind != 'r' || !row.relnamespace || row.relname.empty())
@@ -1240,6 +1354,7 @@ Oid CatalogManager::createTableClass(const PgClassRow& row) {
         throw DbError("42P07", "relation already exists");
     PgClassRow table = row;
     attachTableTypeUnlocked(table);
+    if (table.relam == toast_catalog::heapOid) table.relfilenode = table.oid;
     return createClassUnlocked(table);
 }
 
@@ -1268,7 +1383,8 @@ Oid CatalogManager::createClassUnlocked(const PgClassRow& row) {
         attributes_.insert(attributes_.end(),systemFields.begin(),systemFields.end());
     }
     // 表/视图/索引/函数/类型均依赖其所属 schema
-    if (r.relnamespace != INVALID_OID) {
+    if (r.relnamespace != INVALID_OID &&
+        !(r.relnamespace == toast_catalog::namespaceOid && (r.relkind == 't' || r.relkind == 'i'))) {
         PgDependRow dep;
         dep.classid = PgClassOid_Class;
         dep.objid = oid;
@@ -1305,11 +1421,46 @@ bool CatalogManager::updateClass(Oid oid, const PgClassRow& row) {
     auto it = classByOid_.find(oid);
     if (it == classByOid_.end() || it->second >= classes_.size()) return false;
     size_t idx = it->second;
+    const auto& previous = classes_[idx];
+    const bool rewrite = previous.relkind == 'r' && previous.relam == toast_catalog::heapOid &&
+        previous.relpersistence != row.relpersistence && previous.relpersistence != 't' &&
+        row.relpersistence != 't';
+    const Oid oldHeap = previous.reltoastrelid;
+    Oid oldIndex = INVALID_OID;
+    if (previous.relkind == 'r' && oldHeap &&
+        (rewrite || previous.relowner != row.relowner || previous.reltablespace != row.reltablespace)) {
+        const auto heap = classByOid_.find(previous.reltoastrelid);
+        const auto index = classByName_.find(classNameKey(toast_catalog::namespaceOid,
+            "pg_toast_" + std::to_string(oid) + "_index"));
+        if (heap == classByOid_.end() || index == classByName_.end())
+            throw DbError("XX001", "missing TOAST relation during table update");
+        oldIndex = classes_[index->second].oid;
+        for (const auto member : {heap->second, index->second}) {
+            classes_[member].relowner = row.relowner;
+            classes_[member].relpersistence = row.relpersistence;
+            classes_[member].reltablespace = row.reltablespace;
+        }
+    }
     classByName_.erase(classNameKey(classes_[idx].relnamespace, classes_[idx].relname));
     persistence_->reuse.relations.change();
     classes_[idx] = row;
     classes_[idx].oid = oid;
     classByName_[classNameKey(classes_[idx].relnamespace, classes_[idx].relname)] = idx;
+    if (rewrite) {
+        // SET [UN]LOGGED preserves the user relation but replaces its
+        // storage. Dropping a member can move the owner within classes_.
+        classes_[idx].relfilenode = oidGen_->allocate(true);
+        if (oldHeap) {
+            classes_[idx].reltoastrelid = INVALID_OID;
+            dropClassUnlocked(oldIndex);
+            dropClassUnlocked(oldHeap);
+            toast_catalog::TupleSize size;
+            for (const auto& field : attributes_)
+                if (field.attrelid == oid) size.add(field);
+            if (size.needed(classes_[classByOid_.at(oid)].relnatts))
+                attachToastRelationUnlocked(oid);
+        }
+    }
     return true;
 }
 
@@ -1335,6 +1486,16 @@ bool CatalogManager::dropClassUnlocked(Oid oid) {
     auto it = classByOid_.find(oid);
     if (it == classByOid_.end() || it->second >= classes_.size()) return false;
     size_t idx = it->second;
+    // A dependency plan removes the index and chunk heap first. Direct
+    // storage cleanup also needs to release both, even after a vector swap.
+    const Oid toast = classes_[idx].relkind == 'r' ? classes_[idx].reltoastrelid : INVALID_OID;
+    if (toast && findClassUnlocked(toast)) {
+        const auto name = "pg_toast_" + std::to_string(oid) + "_index";
+        const auto key = classByName_.find(classNameKey(toast_catalog::namespaceOid, name));
+        if (key != classByName_.end()) dropClassUnlocked(classes_[key->second].oid);
+        dropClassUnlocked(toast);
+        idx = classByOid_.at(oid);
+    }
     // A planned cascade already visits both types first. Direct storage
     // cleanup may instead remove the class without a dependency plan.
     const auto& relation = classes_[idx];
@@ -3367,6 +3528,34 @@ bool CatalogManager::finishOidBootstrap() {
         attachTableTypeUnlocked(relation);
         upgraded = true;
     }
+    for (auto& table : classes_) {
+        if (table.relkind == 'r' && table.relam == toast_catalog::heapOid &&
+            table.relnamespace != 11 && table.relnamespace != toast_catalog::namespaceOid &&
+            table.relpersistence != 't' && !table.relfilenode) {
+            table.relfilenode = table.oid;
+            persistence_->reuse.relations.change();
+            upgraded = true;
+        }
+    }
+    // Group legacy declarations once. Creating a class can relocate classes_
+    // and append columns, so retain only OIDs while installing new rows.
+    std::unordered_map<Oid, toast_catalog::TupleSize> sizes;
+    for (const auto& relation : classes_)
+        if (toast_catalog::candidate(relation)) sizes.try_emplace(relation.oid);
+    if (!sizes.empty()) {
+        for (const auto& field : attributes_) {
+            const auto it = sizes.find(field.attrelid);
+            if (it != sizes.end()) it->second.add(field);
+        }
+        const auto existing = classes_.size();
+        for (size_t i = 0; i < existing; ++i) {
+            const auto it = sizes.find(classes_[i].oid);
+            if (it != sizes.end() && it->second.needed(classes_[i].relnatts)) {
+                attachToastRelationUnlocked(it->first);
+                upgraded = true;
+            }
+        }
+    }
     return upgraded;
 }
 
@@ -4528,6 +4717,7 @@ void CatalogManager::loadAllLocked() {
     // No files/OIDs are changed by a cold read, and cached dirty edits remain
     // observable: snapshots themselves never normalize caller-owned changes.
     upgradeLegacyAttributeLengths(attributes_,types_,typeByOid_);
+    validateToastRelationsUnlocked();
     loadSequenceColumns(classes_, attributes_);
     if(systemAttributesExpected)system_attributes::validateAll(classes_,attributes_,types_);
     if(systemCatalogCollationsExpected)system_catalog_collation::validate(classes_,attributes_,types_);
@@ -4548,6 +4738,7 @@ void CatalogManager::loadAllLocked() {
         };
         include(namespaces_);
         include(classes_);
+        for (const auto& row : classes_) largest = std::max(largest, row.relfilenode);
         include(types_);
         include(enums_);
         include(procs_);

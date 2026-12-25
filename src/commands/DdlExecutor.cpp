@@ -1612,6 +1612,7 @@ static void registerTableInCatalog(CatalogManager& cat, const TableSchema& tbl,
         }
         cat.addAttribute(attribute);
     }
+    cat.ensureToastRelation(classOid);
 
     for (size_t i = 0; i < tbl.fkLen(); ++i) {
         PgDependRow dep;
@@ -2165,6 +2166,7 @@ static bool synchronizeTableAttributesInCatalog(
             if (!catalog.replaceAttributes(relationOid, replacement)) return false;
         }
         if (sync == AttributeSync::StageRewrite) return true;
+        catalog.ensureToastRelation(relationOid);
         synchronizeDefaultObjects(catalog, dbname, physicalTableName, relationOid, table,
                                   engine, currentSession(), declaredDefaults);
         const auto updatedRelation = catalog.getClass(relationOid);

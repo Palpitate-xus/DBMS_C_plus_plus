@@ -165,6 +165,7 @@ public:
     Oid createClass(const PgClassRow& row);
     // SQL tables own a row type and its automatically named array.
     Oid createTableClass(const PgClassRow& row);
+    void ensureToastRelation(Oid owner);
     const PgClassRow* findClass(Oid oid) const;
     const PgClassRow* findClassByName(const std::string& name, Oid nspOid) const;
     std::optional<PgClassRow> getClass(Oid oid) const;
@@ -504,6 +505,8 @@ private:
 
     bool dropAttributesUnlocked(Oid relOid);
     Oid createClassUnlocked(const PgClassRow& row);
+    void attachToastRelationUnlocked(Oid owner);
+    void validateToastRelationsUnlocked() const;
     void attachTableTypeUnlocked(PgClassRow& relation);
     void renameTableTypeUnlocked(const PgClassRow& relation, const std::string& newName);
     bool dropClassUnlocked(Oid oid);

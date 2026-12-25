@@ -1037,6 +1037,12 @@ RegisteredIndexLayout readIndexLayout(const StorageEngine& engine, const std::st
                                       const CatalogManager::RegisteredIndex& index,
                                       bool allowMissingIncludes = false) {
     RegisteredIndexLayout result;
+    if (index.table.relkind == 't') {
+        result.method = "btree";
+        result.unique = true;
+        result.keys = {"chunk_id", "chunk_seq"};
+        return result;
+    }
     auto& physical = result.physicalTable;
     physical = index.table.relname;
     if (index.schema.compare(0, 8, "pg_temp_") == 0) {
@@ -1402,7 +1408,7 @@ std::optional<std::string> CatalogService::indexDefinition(const std::string& da
     if (!index) return std::nullopt;
     if (!ownership.mayReadCurrentFiles)
         throw DbError("55P03", "index definition conflicts with active DDL");
-    if (index->table.relkind != 'r' || index->table.relispartition)
+    if ((index->table.relkind != 'r' && index->table.relkind != 't') || index->table.relispartition)
         throw DbError("0A000", "index definitions require an ordinary table");
     const auto layout = readIndexLayout(engine_, database, *index);
     if (layout.partitioned) throw DbError("0A000", "partitioned index definitions are not supported");
@@ -1471,7 +1477,8 @@ std::vector<std::vector<ExprValue>> CatalogService::indexRows(const std::string&
     for (const auto& entry : entries) {
         checkForQueryInterrupt();
         const auto layout = readIndexLayout(engine_, database, entry);
-        const auto params = engine_.getStorageParams(database, layout.physicalTable);
+        const auto params = entry.table.relkind == 't' ? std::map<std::string, std::string>{}
+            : engine_.getStorageParams(database, layout.physicalTable);
         const auto namesIndex = [&](const char* key) {
             const auto found = params.find(key);
             return found != params.end() && found->second == entry.index.relname;

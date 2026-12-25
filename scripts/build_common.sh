@@ -374,6 +374,8 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/oid_allocation_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/table_row_type_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/table_row_type_recovery_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/toast_catalog_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/toast_catalog_recovery_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/interval_binary_result_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/interval_binary_input_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/interval_cast_typmod_protocol_e2e_test.py)
