@@ -114,6 +114,19 @@ SELECT 'titles'::regclass::oid;
 
 普通新表的编号从 16384 或更高处开始，旧库升级保留原编号。编号可能跳号，也会因数据库而异。恢复时数据库会检查目录中仍在使用的编号。若旧库里已经有两个表共用一个编号，升级无法自动判断原来的引用属于哪张表。[恢复测试和限制](test-report.md#normal-oid-20261225)
 
+<a id="class-text-20261225"></a>
+
+### 一次查多张表的编号
+
+接着上面的示例，可以把新旧表名一起查出来。改名成功后，下面的查询只返回一行 `titles`。即使在列表中写两次 `titles`，同一张表也只返回一次。
+
+```sql
+SELECT relname, oid FROM pg_catalog.pg_class
+WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
+```
+
+这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
+
 <a id="sequence-read-20261225"></a>
 
 ## 查序列预留到了哪个号码

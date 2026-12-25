@@ -1,5 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="class-text-20261225"></a>
+
+## 2026-12-25 · 一次查多个表名和比较不同类型的字符串
+
+[PostgreSQL 18.6 的 IN 处理](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L1152-L1248)会为多个不含列引用的列表项选择共同类型。选择时先考虑左侧，但只将右侧列表转为该类型的数组。[类型转换规则](https://www.postgresql.org/docs/18/typeconv-union-case.html)和[内置转换表](https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_cast.dat#L285-L321)说明了为什么顺序有影响。比如 `varchar` 可以隐式转成 `name`，反过来只能在赋值或显式转换时使用。已声明为 `varchar` 的左侧仍按完整文本比较。
+
+[SQLite](https://www.sqlite.org/optoverview.html#where_clause_analysis) 可以用等值和 IN 条件查索引。[DuckDB](https://duckdb.org/docs/stable/guides/performance/indexing) 也能对单列使用这两种条件。对本库的 `pg_class`，直接将名称转为不限长的内置文本类型会保留名称内容。这与 PostgreSQL 的 [name 转 text](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L3502-L3511) 和 [C 排序规则下的比较](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L2703-L2722)一致，所以这些比较可以复用上轮按名称建立的查找表。
+
+本库先核实列的来源和比较规则，再按转换后的名称去重。找到的记录按目录原顺序交给执行器，继续检查原条件。不同模式下的同名对象都会保留。只处理排在最前面的等值或 IN 条件。列表包含空值、函数或列引用，转换有长度限制，或者未指定模式的类型名可能指向用户定义的类型时，都继续按原流程执行。
+
+`CAT-02` 和 `TYPE-21` 仍为部分实现。这里仅覆盖已验证的文字列表和内置字符串转换。复杂表达式、子查询和[暂缓的名称列存储](deferred-scope.md)没有计入本次结果。[测试结果](test-report.md#class-text-20261225) · [性能对照](performance-report-2026-10-30.md#class-text-20261225)
+
 <a id="class-lookup-20261225"></a>
 
 ## 2026-12-25 · 按名称和编号查找表

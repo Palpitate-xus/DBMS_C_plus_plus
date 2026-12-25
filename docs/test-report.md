@@ -2,6 +2,52 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="class-text-20261225"></a>
+
+## 2026-12-25 · 批量查询表名与混合类型的 IN 列表
+
+**版本 `62c17902` 通过 2120/2144 个测试程序。** 与[上一轮](#class-lookup-20261225)相比，失败的程序没有变化。[原有失败清单](#index-vectors-20261225)中 3 个 C++ 程序的失败输出逐字节一致，21 个 Python 程序去掉随机模式名后的最后一条报错相同。另有 512 条 SQL 逐条与 PostgreSQL 18.6 对照，全部通过。
+
+| 测试程序 | 通过 | 失败 |
+| --- | ---: | ---: |
+| C++ | 1222 / 1225 | 3 |
+| 命令行 | 4 / 4 | 0 |
+| Python | 894 / 915 | 21 |
+
+最初未创建命令行测试的日志目录，导致并行脚本提前退出。补建目录后重跑全部 4 个命令行程序。Python 部分保留 492 个已有结果，另运行 423 个没有最终结果的程序，其中包括中断的 21 个。按注册清单核实名称，每个程序只计一次。全量测试使用 `-O0` 构建。
+
+另用默认的 `-O2` 构建复测。512 条 SQL 与 PostgreSQL 18.6 对照全部通过。7 个专项程序覆盖表名查找、两连接读取表结构、索引目录与索引列、外键、大字段存储和域类型继承，全部通过。下文的 10,608 个列表比较结果、两组各 720 条目录查询、双连接改名和手册示例也分别复测，与 `-O0` 结果一致。专项复测未重复计入全量结果。
+
+### 长名称的比较
+
+当列表里出现不同类型时，数据库原先会把 `varchar` 和 `text` 当作同一种情况处理。下面的例子中，第一列应为真，第二列应为假。前 63 个字节相同，第一列把右侧的长字符串转成了 `name`，第二列则保留了左侧 `varchar` 末尾的 `x`。
+
+```sql
+SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'::varchar
+         IN ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaax'::text, 'z'::name) AS right_name,
+       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaax'::varchar
+         IN ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'::name, 'z'::text) AS left_text;
+```
+
+在普通和扩展协议下，分别把长字符串放在左侧和右侧，交换两个列表项的位置。覆盖单字节和多字节字符、空值、IN 和 NOT IN。检查每列的值和类型编号。下面各组与全量测试分开统计。
+
+| 与 PostgreSQL 18.6 对照 | 数量 | 旧版 7ae041c7 不一致 | 修复类型后 b8458568 | 加速查找后 62c17902 |
+| --- | ---: | ---: | ---: | ---: |
+| 右侧较长，按返回列计 | 3000 | 216 | 0 | 0 |
+| 左侧较长，按返回列计 | 3000 | 48 | 0 | 0 |
+| 使用 CAST、类型别名与限定模式名，按返回列计 | 4608 | 未测 | 0 | 0 |
+| 在 public 模式按名称筛选，按查询计 | 720 | 4 | 0 | 0 |
+
+另外 720 条不限制模式的查询中，旧版有 14 条结果不同。修复后仍有 10 条不同，都在将表名转成 `varchar(1)` 再匹配首字母时出现。PostgreSQL 的 `information_schema` 还包含 `attributes` 等本库没有的视图。保留这组差异，单独以相同的业务表核对类型转换。加速前后，不限制模式的 720 条结果完全相同。
+
+### 查找与恢复
+
+[目录读取测试](../tests/system_catalog_source_test.cpp)的 187 项检查通过。检查不同写法能否按名称定位、同名类型是否阻止提前过滤、重复列表项是否去重，以及输出顺序是否与目录一致。[协议测试](../tests/pg_class_lookup_protocol_e2e_test.py)在两库的普通与扩展协议下均通过，本库额外在删除尚未提交时强制停机，重启后检查表名和编号。
+
+另用两个连接分别改名和查询，IN 列表同时包含新旧名称和重复项。36 次改名中提交 24 次、回滚 12 次，每 6 次删表并同名重建一次。两库均只返回当前可见的表，重建后旧编号不再命中。[手册示例](MANUAL.md#class-text-20261225)也在两个库的两种协议下运行通过。
+
+[计时结果](performance-report-2026-10-30.md#class-text-20261225) · [实现范围](postgresql-18-gap-audit.md#class-text-20261225) · [复测命令](#class-lookup-20261225)
+
 <a id="class-lookup-20261225"></a>
 
 ## 2026-12-25 · 按表名查编号和比较长名称

@@ -7,11 +7,11 @@
 ## 最近更新
 
 <details>
-<summary>按表名查编号更快了 · 2026-12-25</summary>
+<summary>一次查多张表的编号更快了 · 2026-12-25</summary>
 
-以前查一张表的编号，要先读出整个系统目录里的表信息。现在可以直接按名称查找。如果两个模式下都有同名表，两张表的编号都会返回。
+可以用 `IN` 一次查多个表名。列表里重复写同一个名字，结果只列一次。不同模式下的同名表仍会各列一行。还修复了混用 `varchar` 和 `name` 时可能漏掉长名称的问题。
 
-[查询示例](docs/MANUAL.md#class-lookup-20261225) · [性能对照](docs/performance-report-2026-10-30.md#class-lookup-20261225) · [测试结果](docs/test-report.md#class-lookup-20261225)
+[查询示例](docs/MANUAL.md#class-text-20261225) · [性能对照](docs/performance-report-2026-10-30.md#class-text-20261225) · [测试结果](docs/test-report.md#class-text-20261225)
 
 </details>
 
