@@ -35,14 +35,19 @@ def check(label, actual, expected):
         failures.append((label, actual, expected))
         print('PHYSICAL_ORIGIN_FAILURE', failures[-1], flush=True)
 
-def verify(sql, expected, extended=True, origins=None):
+def verify(sql, expected, extended=True, origins=None, rows=None, binary=False):
     global counter
-    descriptions = [c.row_description_fields(query(sql))]
+    simple = query(sql)
+    descriptions = [c.row_description_fields(simple)]
+    if rows is not None:
+        check(sql+' rows', c.data_row_values(simple), rows)
     if extended:
         name = ('physical_origin_'+str(counter)).encode()
         counter += 1
         parse = name+b'\0'+sql.encode()+b'\0'+struct.pack('!H',0)
         bind = name+b'\0'+name+b'\0'+struct.pack('!HHH',0,0,0)
+        if binary:
+            bind = bind[:-2]+struct.pack('!HH',1,1)
         sock.sendall(c.typed(b'P',parse)+c.typed(b'D',b'S'+name+b'\0')+
             c.typed(b'B',bind)+c.typed(b'D',b'P'+name+b'\0')+
             c.typed(b'E',name+b'\0'+struct.pack('!I',0))+c.typed(b'S'))
@@ -50,8 +55,13 @@ def verify(sql, expected, extended=True, origins=None):
         check(sql+' error', any(kind == b'E' for kind,_ in messages), False)
         fields = [c.row_description_fields([m]) for m in messages if m[0] == b'T']
         check(sql+' Statement/Portal descriptions', len(fields), 2)
+        if rows is not None:
+            wanted = [[struct.pack('!i',int(key)),value] for key,value in rows] if binary else rows
+            check(sql+' portal rows', c.data_row_values(messages), wanted)
         descriptions += fields
     for index, fields in enumerate(descriptions):
+        check(sql+' formats '+str(index), [f[6] for f in fields],
+              [int(binary and index == 2)]*len(expected))
         actual = [(f[3],f[4],f[5],f[2],bool(f[1])) for f in fields]
         check(sql+' metadata '+str(index), actual, expected)
         if origins is not None:
@@ -96,6 +106,19 @@ try:
            [text,text], origins=ids[::-1])
     verify('SELECT a.v,b.v FROM '+a+', '+b, [text,text], origins=ids)
     verify('SELECT y FROM (SELECT id,v FROM '+left+') q(x,y)', [text], origins=ids[:1])
+    # The right subquery reads either its own table or the left input.
+    # Check both empty and populated sources with different data and OIDs.
+    for populated in (False, True):
+        if populated:
+            query("INSERT INTO "+left+" VALUES (7,'left side')")
+            query("INSERT INTO "+right+" VALUES (8,'right side')")
+        for source, origin, value in (
+                ('SELECT v FROM '+right, ids[1], b'right side'),
+                ('SELECT a.v AS v', ids[0], b'left side')):
+            sql = 'SELECT a.id,q.v FROM '+left+' a CROSS JOIN LATERAL ('+source+') q ORDER BY a.id'
+            for binary in (False, True):
+                verify(sql, [(23,4,-1,1,True),text], origins=[ids[0],origin],
+                       rows=[[b'7',value]] if populated else [], binary=binary)
     verify('INSERT INTO '+table+' VALUES(1,NULL,NULL) RETURNING v AS "V","V" AS v', [temp[1],temp[2]])
     verify('UPDATE '+table+' AS "A" SET id=id RETURNING "A"."V" AS v,"A".v AS "V"', [temp[2],temp[1]])
     verify('DELETE FROM '+table+' WHERE false RETURNING v,"V"', [temp[1],temp[2]])

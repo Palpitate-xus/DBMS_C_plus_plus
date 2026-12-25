@@ -49896,6 +49896,13 @@ PreparedQuery StorageEngine::prepareBoundQuery(const std::string& dbname,
             return prepareQuery(sql,bindings,metadata);
         });
 }
+PreparedQuery StorageEngine::bindResultDescription(const std::string& dbname,
+        const std::string& sql, ParseResult parsed, const std::vector<QueryBindingDatum>& bindings) const {
+    return withQueryBindingMetadata(dbname, sql, true, {},
+        [&](const QueryBindingMetadata& metadata, const auto&) {
+            return bindParsedQuery(std::move(parsed), sql, bindings, metadata);
+        });
+}
 PreparedAssignmentQuery StorageEngine::prepareBoundAssignmentQuery(const std::string& dbname,
         const std::string& sql, const std::vector<QueryRelationMetadata>& outer,
         const QueryRowDescriptor& targets) const {

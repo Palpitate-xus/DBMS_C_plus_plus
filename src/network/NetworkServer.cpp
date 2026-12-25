@@ -5474,12 +5474,8 @@ static bool projectsDerivedColumns(const Stmt* statement) {
     return derived(derived, select->fromClause.get());
 }
 
-static bool describeBoundSourceProjection(const ProtocolQuerySyntax& syntax, Session& session,
-    std::vector<PgColumnDescription>& columns, const std::vector<uint32_t>& parameterOids,
-    bool functionSource) {
-    ProtocolSessionScope scope(session);
-    const auto prepared = g_engine.prepareBoundQuery(session.currentDB, syntax.sql(),
-        protocolMetadataParameters(session, parameterOids), true);
+static bool describeBoundProjection(const ProtocolQuerySyntax& syntax, Session& session,
+    std::vector<PgColumnDescription>& columns, const PreparedQuery& prepared, bool functionSource) {
     if (!functionSource && std::all_of(prepared.output.begin(), prepared.output.end(),
             [](const auto& field) { return field.typeOid != INVALID_OID; })) {
         // The bound descriptor already owns the names and types. Do not
@@ -5502,6 +5498,35 @@ static bool describeBoundSourceProjection(const ProtocolQuerySyntax& syntax, Ses
     }
     retainPreparedProjectionOrigins(columns, prepared, session);
     return functionSource || !columns.empty();
+}
+
+static bool describeBoundSourceProjection(const ProtocolQuerySyntax& syntax, Session& session,
+    std::vector<PgColumnDescription>& columns, const std::vector<uint32_t>& parameterOids,
+    bool functionSource) {
+    ProtocolSessionScope scope(session);
+    const auto prepared = g_engine.prepareBoundQuery(session.currentDB, syntax.sql(),
+        protocolMetadataParameters(session, parameterOids), true);
+    return describeBoundProjection(syntax, session, columns, prepared, functionSource);
+}
+
+// Bind a derived LATERAL range for column metadata only. The ordinary
+// execution parser deliberately leaves these joins to the row producer.
+static bool describeLateralProjection(const ProtocolQuerySyntax& syntax, Session& session,
+    std::vector<PgColumnDescription>& columns, const std::vector<uint32_t>& parameterOids) {
+    if (syntax.parse().isValid() ||
+        findTopLevelSqlKeyword(syntax.sql(), "lateral") == std::string::npos) return false;
+    SQLParser parser;
+    auto parsed = parser.parseForResultDescription(syntax.sql());
+    if (!parsed.isValid() || !projectsDerivedColumns(parsed.stmt.get())) return false;
+    const auto* query = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
+    const auto* join = query ? query->fromClause.get() : nullptr;
+    if (!join || join->type != FromItem::Type::Join || !join->right ||
+        !join->right->lateral || !join->left || join->left->type != FromItem::Type::Table ||
+        join->joinType != "CROSS") return false;
+    ProtocolSessionScope scope(session);
+    const auto prepared = g_engine.bindResultDescription(session.currentDB, syntax.sql(),
+        std::move(parsed), protocolMetadataParameters(session, parameterOids));
+    return describeBoundProjection(syntax, session, columns, prepared, false);
 }
 
 bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& session,
@@ -5604,6 +5629,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         rootSelect->fromClause->type == FromItem::Type::Join &&
         std::any_of(rootSelect->selectList.begin(), rootSelect->selectList.end(),
             [](const auto& item) { return dynamic_cast<const ArrayExpr*>(item.expr.get()) != nullptr; });
+    if (describeLateralProjection(syntax, session, columns, parameterOids)) return true;
     if (joinedArray || hasDirectTableColumnAliases(rootSelect) || projectsDerivedColumns(statement))
         return describeBoundSourceProjection(syntax, session, columns, parameterOids, false);
     if(describePreparedMultirowExpression(syntax,session,columns,parameterOids))return true;
@@ -7016,7 +7042,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
                     if (!describePreparedWindowHostResult(syntax, session, ordinarySourceColumns, {})) {
                         if (projectsDerivedColumns(syntax.parse().stmt.get()))
                             (void)describeBoundSourceProjection(syntax, session, ordinarySourceColumns, {}, false);
-                        else
+                        else if (!describeLateralProjection(syntax, session, ordinarySourceColumns, {}))
                             (void)describePreparedOrdinarySourceResult(syntax, session, ordinarySourceColumns);
                     }
             }

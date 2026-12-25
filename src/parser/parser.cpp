@@ -39,6 +39,7 @@ struct BindingParseContext {
     size_t pendingBase = 0;
     bool fetchGrammarError = false;
     bool invalidOutputAlias = false;
+    bool describeLateral = false;
     std::unordered_map<const std::string*, TokenProvenance> tokens;
 };
 thread_local BindingParseContext* bindingParse = nullptr;
@@ -2174,7 +2175,16 @@ ParseResult SQLParser::parse(const std::string& inputSql) {
 }
 
 ParseResult SQLParser::parseForBinding(const std::string& sql) {
+    return parseBindingSyntax(sql, false);
+}
+
+ParseResult SQLParser::parseForResultDescription(const std::string& sql) {
+    return parseBindingSyntax(sql, true);
+}
+
+ParseResult SQLParser::parseBindingSyntax(const std::string& sql, bool describeLateral) {
     BindingParseContext context{sql};
+    context.describeLateral = describeLateral;
     auto* saved = bindingParse;
     bindingParse = &context;
     struct Restore { BindingParseContext* saved; ~Restore() { bindingParse = saved; } } restore{saved};
@@ -4126,6 +4136,11 @@ static std::unique_ptr<FromItem> parseFromAtom(const std::vector<std::string>& t
     if (pos >= tokens.size()) return nullptr;
 
     auto item = std::make_unique<FromItem>();
+    if (bindingParse && bindingParse->describeLateral && pos + 1 < tokens.size() &&
+        tokens[pos + 1] == "(" && SQLParser::toLower(tokens[pos]) == "lateral") {
+        item->lateral = true;
+        ++pos;
+    }
     item->only = SQLParser::toLower(tokens[pos]) == "only";
     if (item->only && ++pos == tokens.size()) return nullptr;
     if (!item->only && pos + 2 < tokens.size() && SQLParser::toLower(tokens[pos]) == "rows" &&

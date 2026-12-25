@@ -857,6 +857,7 @@ struct FromItem {
     StmtPtr subquery;          // Derived query or the typed producer of a function source.
     std::string subquerySql;   // SQL of a parsed derived query, for standalone binding.
     bool withOrdinality = false;
+    bool lateral = false;
     std::string joinType;      // INNER, LEFT, RIGHT, FULL, CROSS
     std::unique_ptr<FromItem> left;
     std::unique_ptr<FromItem> right;

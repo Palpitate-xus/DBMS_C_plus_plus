@@ -232,6 +232,9 @@ QueryReturningDeclaration prepareReturningDeclaration(const std::string& sql,
 PreparedQuery prepareQuery(const std::string& sql,
     const std::vector<QueryBindingDatum>& datums, const QueryBindingMetadata& metadata);
 
+PreparedQuery bindParsedQuery(ParseResult parsed, const std::string& sql,
+    const std::vector<QueryBindingDatum>& datums, const QueryBindingMetadata& metadata);
+
 struct PreparedAssignmentQuery {
     PreparedQuery query;
     // Ordinals of caller-owned ranges actually read by this query.

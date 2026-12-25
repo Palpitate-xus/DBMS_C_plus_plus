@@ -41,6 +41,8 @@ public:
     // Strict reached-statement parsing with raw-byte expression provenance.
     // This has no catalog, planner, evaluator or execution dependency.
     ParseResult parseForBinding(const std::string& sql);
+    // Only for describing a SELECT. Execution still owns its LATERAL sources.
+    ParseResult parseForResultDescription(const std::string& sql);
     // Finite error-only proof for Simple Query: lexical errors, impossible
     // command heads, and strict DROP DOMAIN grammar only. Other known heads
     // are not parsed/analyzed here; empty is not full SQL grammar admission.
@@ -80,6 +82,7 @@ public:
     static bool isColumnIdentifierKeyword(const std::string& word);
 
 private:
+    ParseResult parseBindingSyntax(const std::string& sql, bool describeLateral);
     bool parseIdentitySequenceOptions(const std::vector<std::string>& tokens,
                                      size_t& pos, ColumnDef& column);
     static std::vector<std::string> tokenizeImpl(const std::string& sql, std::string* error, std::string* state = nullptr);

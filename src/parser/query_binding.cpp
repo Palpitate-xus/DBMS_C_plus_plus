@@ -3610,7 +3610,8 @@ public:
         columns.push_back(std::move(ordinal));
     }
 
-    Namespace from(FromItem* item, const std::vector<Namespace>& outer, const Ctes& ctes) {
+    Namespace from(FromItem* item, const std::vector<Namespace>& outer, const Ctes& ctes,
+                   const Namespace* leftInput = nullptr) {
         if (!item) return {};
         const auto aliases=[&](Range range) {
             requireOwnedAliasPrefix(range,item->columnAliases.size());
@@ -3661,7 +3662,9 @@ public:
             auto derivedOuter = outer;
             // A non-LATERAL source cannot see this SQL level's siblings,
             // but its lexical level still counts for ancestor provenance.
-            derivedOuter.insert(derivedOuter.begin(), Namespace{});
+            if (item->lateral && !leftInput)
+                throw DbError("0A000", "unsupported LATERAL source for result description");
+            derivedOuter.insert(derivedOuter.begin(), item->lateral ? *leftInput : Namespace{});
             auto columns = statement(*item->subquery, derivedOuter, ctes);
             for (auto& column : columns) if (column.type == "unknown") {
                     column.type = "text";
@@ -3672,7 +3675,9 @@ public:
         }
         if (item->type != FromItem::Type::Join) throw DbError("0A000", "source requires structured preparation");
         auto left = from(item->left.get(), outer, ctes);
-        auto right = from(item->right.get(), outer, ctes);
+        const bool visible = item->joinType == "CROSS" || item->joinType == "INNER" ||
+                             item->joinType == "LEFT";
+        auto right = from(item->right.get(), outer, ctes, visible ? &left : nullptr);
         checkRangeConflicts(left, right);
         auto merged = mergeUsing(item, left, right);
         left.insert(left.end(), right.begin(), right.end());
@@ -5568,8 +5573,14 @@ QueryReturningDeclaration prepareReturningDeclaration(const std::string& sql,
 
 PreparedQuery prepareQuery(const std::string& sql, const std::vector<QueryBindingDatum>& datums,
                           const QueryBindingMetadata& metadata) {
+    SQLParser parser;
+    return bindParsedQuery(parser.parseForBinding(sql), sql, datums, metadata);
+}
+
+PreparedQuery bindParsedQuery(ParseResult parsed, const std::string& sql,
+                              const std::vector<QueryBindingDatum>& datums,
+                              const QueryBindingMetadata& metadata) {
     Binder binder(sql, datums, metadata);
-    SQLParser parser; auto parsed = parser.parseForBinding(sql);
     if (!parsed.isValid()) throw DbError("42601", parsed.error);
     binder.result.output = binder.statement(*parsed.stmt, {}, {});
     if (metadata.finalizeUnknownOutput && parsed.stmt->command == SqlCommand::Select) {

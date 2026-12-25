@@ -570,6 +570,8 @@ public:
         bool finalizeUnknownOutput = false,
         const std::function<std::optional<QueryRelationMetadata>(const std::string&)>&
             queryRelations = {}) const;
+    PreparedQuery bindResultDescription(const std::string& dbname, const std::string& sql,
+        ParseResult parsed, const std::vector<QueryBindingDatum>& bindings) const;
     PreparedAssignmentQuery prepareBoundAssignmentQuery(const std::string& dbname,
         const std::string& sql, const std::vector<QueryRelationMetadata>& outer,
         const QueryRowDescriptor& targets) const;
