@@ -4166,7 +4166,7 @@ public:
                 // fall back merely because 'true' was still unknown/TEXT.
                 coerceCaseInput(select->whereClause,condition,"boolean");
             }
-            const auto distinctOrdinal = [&](const Expr* value, const char* clause) -> std::optional<size_t> {
+            const auto projectionOrdinal = [&](const Expr* value, const char* clause) -> std::optional<size_t> {
                 const auto* literal = dynamic_cast<const LiteralExpr*>(value);
                 bool negative = false;
                 if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(value); unary && unary->op == "-") {
@@ -4185,7 +4185,7 @@ public:
                 if (field.front() == '+') return {};
                 const auto parsed = std::from_chars(field.data(), field.data() + field.size(), number);
                 if (parsed.ec != std::errc{} || number < INT32_MIN ||
-                    number > static_cast<int64_t>(INT32_MAX) + (negative ? 1 : 0))
+                    number > INT32_MAX)
                     throw DbError("42601", std::string("non-integer constant in ") + clause);
                 if (negative || number <= 0 || static_cast<size_t>(number) > columns.size())
                     throw DbError("42P10", std::string(clause) + " position is not in select list");
@@ -4210,7 +4210,7 @@ public:
             std::vector<std::pair<std::string, PreparedQuery::DistinctOnKey>> distinctKeys;
             std::set<std::string> remainingDistinct;
             for (auto& value : select->distinctOn) {
-                auto output = distinctOrdinal(value.get(), "DISTINCT ON");
+                auto output = projectionOrdinal(value.get(), "DISTINCT ON");
                 if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(value.get());
                     ref && ref->schema.empty() && ref->table.empty() && !ref->isWildcard) {
                     for (size_t i = 0; i < columns.size(); ++i) {
@@ -4267,7 +4267,12 @@ public:
                 std::string orderType;
                 uint32_t orderOid=0;
                 const QueryOutputColumn* orderOutput = nullptr;
-                const auto distinctOutput = distinctKeys.empty() ? std::nullopt : distinctOrdinal(order.expr.get(), "ORDER BY");
+                // Even on a single implicit row the sort ordinal must be a
+                // valid int4 output position before any target is evaluated.
+                const bool resolveOrdinal = !distinctKeys.empty() ||
+                    (!select->fromClause && select->command == SqlCommand::Select);
+                const auto sortOutput = resolveOrdinal
+                    ? projectionOrdinal(order.expr.get(), "ORDER BY") : std::nullopt;
                 if(outputAlias) {
                     const auto output=std::find_if(columns.begin(),columns.end(),[&](const auto& col){return col.name==ref->column;});
                     const size_t first=static_cast<size_t>(output-columns.begin());
@@ -4282,12 +4287,25 @@ public:
                     }
                     orderType=output->type;orderOid=output->typeOid;
                     orderOutput = &*output;
-                } else if (distinctOutput) {
-                    orderOutput = &columns[*distinctOutput];
+                } else if (sortOutput) {
+                    orderOutput = &columns[*sortOutput];
                     orderType = orderOutput->type;
                     orderOid = orderOutput->typeOid;
                 } else {
+                    const auto* unary = dynamic_cast<const UnaryOpExpr*>(order.expr.get());
+                    const bool positiveExpression = resolveOrdinal && unary && unary->op == "+";
                     orderType=expression(order.expr,orderScopes);
+                    // Binding can absorb a unary sign into an integer literal.
+                    // Keep +n an expression so execution cannot mistake it for
+                    // the nth output column, including inside parentheses.
+                    if (positiveExpression && dynamic_cast<LiteralExpr*>(order.expr.get())) {
+                        auto positive = std::make_unique<UnaryOpExpr>();
+                        positive->op = "+";
+                        positive->sourceBegin = order.expr->sourceBegin;
+                        positive->sourceEnd = order.expr->sourceEnd;
+                        positive->operand = std::move(order.expr);
+                        order.expr = std::move(positive);
+                    }
                     orderOid=expressionTypeOid(order.expr.get());
                     const auto* literal=dynamic_cast<const LiteralExpr*>(order.expr.get());
                     if(literal && !literal->value.empty() && std::all_of(literal->value.begin(),literal->value.end(),

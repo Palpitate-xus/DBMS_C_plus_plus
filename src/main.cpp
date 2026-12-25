@@ -21215,7 +21215,8 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
         return type=="bit" || type=="bit varying";
     };
     const bool possibleArray = queryArrays(candidate,false);
-    if(possibleArray && !needsDomainCast && dbms::SQLParser::isDatabaseIndependentQuery(*candidate))return false;
+    if (possibleArray && !needsDomainCast && candidate->orderBy.empty() &&
+        dbms::SQLParser::isDatabaseIndependentQuery(*candidate)) return false;
     bool explicitPredicateCollation = false;
     bool stringPredicate = false;
     bool explicitBetween = false;
@@ -21232,8 +21233,11 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
     // Qualifications and LIMIT control genuine projection demand even
     // without FROM. Suppressing an already evaluated output is too late
     // for volatile routines and nontransactional sequence allocation.
+    // Even a single implicit row must bind its sort keys before evaluating
+    // volatile targets. A key can reference a target slot or add work of its own.
     const bool fromlessDemand = !candidate->fromClause &&
-        (candidate->whereClause || candidate->limit || candidate->offset || needsDomainCast);
+        (candidate->whereClause || candidate->limit || candidate->offset ||
+         !candidate->orderBy.empty() || needsDomainCast);
     const bool physicalColumnCandidate = candidate->fromClause &&
         candidate->fromClause->type == dbms::FromItem::Type::Table;
     bool stringProjection = physicalColumnCandidate &&

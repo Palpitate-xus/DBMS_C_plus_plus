@@ -10743,6 +10743,12 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         if (beforeSort && ordinarySort && state->targetOwners[i] == i &&
             std::none_of(state->keys.begin(), state->keys.end(), [&](const auto& key) { return key.target == i; }))
             beforeSort = !primaryKeyOrder && !(select->limit && costlyArrayTextProjection(target, *state));
+        // A volatile sort target belongs to the input projection. Evaluate
+        // those slots in SELECT order even if ORDER BY names them in reverse.
+        // Unreferenced volatile outputs must still wait for LIMIT/OFFSET.
+        if (!beforeSort && ordinarySort && !select->fromClause)
+            beforeSort = std::any_of(state->keys.begin(), state->keys.end(),
+                [&](const auto& key) { return key.target == i; });
         state->targetsBeforeSort.push_back(beforeSort);
     }
     // Plain DISTINCT compares the entire projected tuple. Sorting on a

@@ -63,6 +63,20 @@ def main():
             ('positive composite', 'SELECT fromless_demand_writer(23)+1 WHERE true;', None, [['24']], [23], 1),
             ('same order slot', 'SELECT fromless_demand_writer(24) AS v ORDER BY v LIMIT 1;', None, [['24']], [23], 1),
             ('distinct order site', 'SELECT fromless_demand_writer(25) ORDER BY fromless_demand_writer(26) LIMIT 1;', None, [['25']], [23], 2),
+            ('repeated alias', 'SELECT fromless_demand_writer(36) AS v ORDER BY v,v;', None, [['36']], [23], 1),
+            ('repeated ordinal', 'SELECT fromless_demand_writer(37) AS v ORDER BY 1,1;', None, [['37']], [23], 1),
+            ('unprojected sort', 'SELECT 1 AS v ORDER BY fromless_demand_writer(38);', None, [['1']], [23], 1),
+            ('sort column missing', 'SELECT fromless_demand_writer(39) ORDER BY missing_key;', '42703', [], None, 0),
+            ('sort alias inside expression', 'SELECT fromless_demand_writer(40) AS v ORDER BY v+1;', '42703', [], None, 0),
+            ('qualified sort alias', 'SELECT fromless_demand_writer(41) AS v ORDER BY t.v;', '42P01', [], None, 0),
+            ('sort ordinal missing', 'SELECT fromless_demand_writer(42) ORDER BY 2;', '42P10', [], None, 0),
+            ('sort ordinal negative', 'SELECT fromless_demand_writer(43) ORDER BY -1;', '42P10', [], None, 0),
+            ('sort ordinal numeric', 'SELECT fromless_demand_writer(44) ORDER BY 2147483648;', '42601', [], None, 0),
+            ('sort minimum integer', 'SELECT fromless_demand_writer(47) ORDER BY -2147483648;', '42601', [], None, 0),
+            ('positive sort expression', 'SELECT 1 ORDER BY +2;', None, [['1']], [23], 0),
+            ('parenthesized positive sort', 'SELECT 1 ORDER BY (+2);', None, [['1']], [23], 0),
+            ('sort ordinal string', "SELECT fromless_demand_writer(45) ORDER BY '1';", '42601', [], None, 0),
+            ('sort constant divide', 'SELECT fromless_demand_writer(46) ORDER BY 1/0;', '22012', [], None, 0),
             ('unknown function false', 'SELECT fromless_demand_writer(27),missing_fromless_demand_function(1) WHERE false;', '42883', [], None, 0),
             ('unknown function zero', 'SELECT fromless_demand_writer(28),missing_fromless_demand_function(1) LIMIT 0;', '42883', [], None, 0),
             ('unknown column false', 'SELECT fromless_demand_writer(29),missing_fromless_demand_column WHERE false;', '42703', [], None, 0),
@@ -97,9 +111,16 @@ def main():
                 elif label == 'positive demand': effects += [['22']]
                 elif label == 'positive composite': effects += [['23']]
                 elif label == 'same order slot': effects += [['24']]
+                elif label == 'repeated alias': effects += [['36']]
+                elif label == 'repeated ordinal': effects += [['37']]
+                elif label == 'unprojected sort': effects += [['38']]
                 elif label == 'distinct order site': effects += [['26'], ['25']]
             result = query('SELECT id FROM fromless_demand_effects ORDER BY id;')
             check(label+' actual writer effects', result[0], sorted(effects, key=lambda row: int(row[0])))
+        before = counter()
+        ordered = query("SELECT nextval('fromless_demand_seq') AS a, nextval('fromless_demand_seq') AS b ORDER BY b,a;")
+        check('sort targets in select order', ordered[0], [[str(before+1), str(before+2)]])
+        check('two distinct sort targets', counter()-before, 2)
         setup('ROLLBACK;')
         assert not failures, failures
         print('[FROMLESS SELECT DEMAND '+('PG18.6 REFERENCE' if reference else 'PROTOCOL E2E')+'] passed')
