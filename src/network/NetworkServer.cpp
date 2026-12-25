@@ -21,6 +21,7 @@
 #include "common/SqlSyntax.h"
 #include "common/Utf8.h"
 #include "expression/BitwiseOperator.h"
+#include "expression/PlannedArrayConstant.h"
 #include "expression/LogarithmFunctions.h"
 #include "expression/DegreeTrigonometry.h"
 #include "expression/NumericScaleFunctions.h"
@@ -2141,8 +2142,14 @@ void applyBoundProtocolDescriptor(std::vector<PgColumnDescription>& columns,
             column.tableOid = field.physicalRelationOid;
             column.attributeNumber = field.physicalAttributeNumber;
         }
+        // Simple Query can have a more specific post-simplification array
+        // modifier than the original common type. Never transfer it across
+        // distinct type identities or from a physical column.
+        const bool plannedArray = SimpleQueryResultScope::active() && !column.tableOid &&
+            column.typeOid == field.typeOid && column.typeModifier >= 0 && field.typeMod < 0 &&
+            field.type.size() >= 2 && field.type.compare(field.type.size()-2, 2, "[]") == 0;
         column.typeOid = field.typeOid;
-        column.typeModifier = field.typeMod;
+        if (!plannedArray) column.typeModifier = field.typeMod;
         column.enumType = false;
         std::set<Oid> ancestry;
         for (;;) {
@@ -2973,6 +2980,38 @@ unsigned int protocolArrayConstructorRole(const Expr* expression,size_t depth=0)
     return 2U;
 }
 
+// Simple Query describes the result after constant simplification. The
+// declared type of an unreachable COALESCE alternative no longer affects
+// the surviving array. Describe of a statement keeps its original type.
+static std::optional<int32_t> simpleArrayChoiceModifier(
+    const Expr* expression, const Session& session, uint32_t oid) {
+    const auto* call = dynamic_cast<const FunctionCallExpr*>(expression);
+    if (!call || !call->schema.empty() || SQLParser::toLower(call->funcName) != "coalesce" ||
+        !call->namedArgs.empty()) return {};
+    const Expr* survivor = nullptr;
+    for (const auto& arg : call->args) {
+        const auto* input = arg.get();
+        const bool constant = constantArrayInput(input);
+        if (constant) {
+            const auto* value = input;
+            if (const auto* cast = dynamic_cast<const CastExpr*>(input))
+                value = cast->operand.get();
+            else if (const auto* op = dynamic_cast<const BinaryOpExpr*>(input); op && op->op == "::")
+                value = op->left.get();
+            const auto* literal = dynamic_cast<const LiteralExpr*>(value);
+            if (literal && SQLParser::toLower(literal->value) == "null") continue;
+        }
+        if (survivor) return {};
+        survivor = input;
+        if (constant) break;
+    }
+    if (const auto* array = dynamic_cast<const ArrayExpr*>(survivor)) {
+        const auto& type = array->typeMetadata;
+        if (type && type->actualOid == oid) return type->effectiveTypeMod;
+    }
+    return survivor ? protocolDeclaredCastModifier(survivor, session, oid) : std::nullopt;
+}
+
 void retainProtocolArrayConstructorModifiers(const std::string& sql,
     const Session& session,std::vector<PgColumnDescription>& columns,
     const std::vector<uint32_t>* parameterOids) {
@@ -3008,7 +3047,16 @@ void retainProtocolArrayConstructorModifiers(const std::string& sql,
     unsigned int role=0U;
     for (const auto& item:select->selectList)
         role|=protocolArrayConstructorRole(item.expr.get());
-    if (!(role&1U) || (role&2U)) return;
+    if (role & 2U) return;
+    // An explicit array literal can also be written as a cast of text.
+    // That spelling contains no ARRAY[...] constructor in the syntax tree.
+    if (!(role & 1U) && (!SimpleQueryResultScope::active() ||
+            std::none_of(select->selectList.begin(), select->selectList.end(), [](const auto& item) {
+                const auto* call = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
+                return call && call->schema.empty() && SQLParser::toLower(call->funcName) == "coalesce" &&
+                    std::all_of(call->args.begin(), call->args.end(),
+                        [](const auto& arg) { return constantArrayInput(arg.get()); });
+            }))) return;
     std::vector<QueryBindingDatum> parameters;
     if (parameterOids) {
         parameters=protocolMetadataParameters(session,*parameterOids);
@@ -3033,6 +3081,15 @@ void retainProtocolArrayConstructorModifiers(const std::string& sql,
         columns[i].typeModifier=field.typeMod;
     }
     applyBoundProtocolDescriptor(columns, prepared.output, session);
+    if (SimpleQueryResultScope::active()) {
+        for (size_t i = 0; i < columns.size(); ++i) {
+            auto& column = columns[i];
+            if (column.typeModifier != -1 || column.tableOid || !arrayOids.count(column.typeOid)) continue;
+            const auto* expr = projections->second[i].expression;
+            if (const auto modifier = simpleArrayChoiceModifier(expr, session, column.typeOid))
+                column.typeModifier = *modifier;
+        }
+    }
 }
 
 // A finite computed-output query host, separate from scalar-signature and

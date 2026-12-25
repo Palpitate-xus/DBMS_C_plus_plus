@@ -1603,7 +1603,7 @@ void PreparedQueryExecution::setPredicateCollations(const Expr* predicate,
 // A top-level constructor or concatenation is immutable only when all
 // leaves are primitive literals with built-in conversions. Never descend
 // into a conditional, SQL child, parameter, domain check or routine.
-static bool constantArrayInput(const Expr* node) {
+bool constantArrayInput(const Expr* node) {
     if (!node || node->preparedSubquery) return false;
     const auto primitive = [](const std::string& spelling) {
         if (spelling == "pg_catalog.bpchar[]" || spelling == "bpchar[]") return true;
@@ -1641,7 +1641,10 @@ void PreparedQueryExecution::prepareExpression(Expr* expression) {
     const auto planArray = [&](ExprPtr& root) {
         if (!SimpleQueryResultScope::active()) return;
         const auto* binary = dynamic_cast<const BinaryOpExpr*>(root.get());
-        if ((!binary || !binary->arrayConcat) && !dynamic_cast<const ArrayExpr*>(root.get())) return;
+        const auto* cast = dynamic_cast<const CastExpr*>(root.get());
+        const Expr* operand = cast ? cast->operand.get() :
+            binary && binary->op == "::" ? binary->left.get() : root.get();
+        if ((!binary || !binary->arrayConcat) && !dynamic_cast<const ArrayExpr*>(operand)) return;
         if (!constantArrayInput(root.get())) return;
         auto result = std::make_unique<PlannedArrayConstant>(evaluator_.eval(root.get(), RowContext{}));
         result->sourceBegin = root->sourceBegin;

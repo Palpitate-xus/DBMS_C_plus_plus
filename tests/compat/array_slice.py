@@ -50,12 +50,26 @@ def check_array_slices(review, sql):
             ('ARRAY[ARRAY[1],ARRAY[2,3]]', '2202E'),
             ("ARRAY[ARRAY['abc'::character(4)],NULL::pg_catalog.bpchar[]]", '2202E'),
             ('ARRAY[1] || ARRAY[ARRAY[2,3]]', '2202E'),
-            ("ARRAY[ARRAY[B'01']] || B'1'", '22000')):
+            ("ARRAY[ARRAY[B'01']] || B'1'", '22000'),
+            ("ARRAY[B'" + '1' * 33 + "']::integer[]", '22003'),
+            ("CAST(ARRAY[B'" + '1' * 65 + "'] AS bigint[])", '22003')):
         query = 'SELECT '+expression+' AS a'
         messages = client.simple_query(review.sock, query)
         actual = ([kind for kind, _ in messages], review.runner.decode_wire_result(messages)[1])
         expected = ([b'E', b'Z'], state)
         assert actual == expected, (query, actual, expected)
+    # PostgreSQL reports the surviving constant array's character length
+    # even if there are no rows. NULL elements do not make the array NULL.
+    for first, second, modifier in (
+            ("ARRAY['abc'::character(4)]", "ARRAY['xy'::character(6)]", 8),
+            ("ARRAY[NULL::character(4)]", "ARRAY['xy'::character(6)]", 8),
+            ("'{}'::character(4)[]", "NULL::character(6)[]", 8),
+            ("NULL::character(4)[]", "ARRAY['xy'::character(6)]", 10),
+            ("ARRAY[id::character(4)]", "ARRAY['xy'::character(6)]", -1)):
+        query = f'SELECT COALESCE({first},{second}) AS v FROM grids WHERE false'
+        messages = client.simple_query(review.sock, query)
+        assert [k for k, _ in messages] == [b'T', b'C', b'Z'], messages
+        assert client.row_description_fields(messages) == [(b'v', 0, 0, 1014, -1, modifier, 0)], messages
     sql('SELECT ARRAY[ARRAY[1,NULL],ARRAY[3,4]] AS a', rows=[['{{1,NULL},{3,4}}']])
     sql('SELECT ARRAY[1,2] || ARRAY[ARRAY[3,4]] AS a', rows=[['{{1,2},{3,4}}']])
     sql("SELECT ARRAY[nextval('slice_calls'),id] FROM grids WHERE id<3 ORDER BY id",
