@@ -1,3 +1,4 @@
+#include "expression/CatalogVector.h"
 #include "expression/BitwiseOperator.h"
 #include "expression/ArrayConstructorTarget.h"
 #include "expression/NumericScaleFunctions.h"
@@ -376,7 +377,8 @@ std::string inferAstResultType(
                 if(item->op!="[]")break;
                 receiver=item->left.get();
             }
-            const auto type=ExprHelper::canonicalResultTypeName(inferAstResultType(receiver,typeHints,routineTypes));
+            auto type=ExprHelper::canonicalResultTypeName(inferAstResultType(receiver,typeHints,routineTypes));
+            if (const auto* array = catalog_vector::arrayType(type)) type = array;
             return op=="[]" && type.size()>=2 && type.compare(type.size()-2,2,"[]")==0
                 ?type.substr(0,type.size()-2):type;
         }

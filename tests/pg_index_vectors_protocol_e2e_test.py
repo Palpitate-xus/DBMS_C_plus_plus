@@ -63,6 +63,31 @@ def check_ordering(wire, ids):
                    rows=[(name.split('_')[0], '25', '-1')])
 
 
+def check_subscripts(wire, ids):
+    table = f" FROM pg_index WHERE indexrelid={ids['mixed_keys']}"
+    scalar = ("SELECT indkey[0] AS a, indkey[4] AS b, indkey[5] AS c, indoption[2] AS d, "
+              "indclass[1] AS e, indcollation[0] AS f" + table)
+    for mode in (wire, Wire(wire.client, wire.sock, True)):
+        mode.query(scalar, rows=[('1', '5', None, '1', '1978', '0')],
+                   fields=[('a', 21), ('b', 21), ('c', 21), ('d', 21), ('e', 26), ('f', 26)])
+        mode.query("SELECT indkey[0:1] AS a, indoption[:] AS b, indclass[3:6] AS c, "
+                   "indkey[6:7] AS d, indoption[-1] AS e, indkey[NULL] AS f, indkey[0][1] AS g" + table,
+                   fields=[('a', 1005), ('b', 1005), ('c', 1028), ('d', 1005), ('e', 21), ('f', 21), ('g', 21)],
+                   rows=[('{1,2}', '{3,0,1,2}', '{1978}', '{}', None, None, None)])
+        mode.query("WITH t AS (SELECT *" + table + ") SELECT indkey[1] AS a FROM t WHERE indoption[0]=3",
+                   fields=[('a', 21)], rows=[('2',)])
+        for name, normal, pretty in [('lower_key', 'lower(label)', 'lower(label)'),
+                                     ('upper_key', 'upper((code)::text)', 'upper(code::text)')]:
+            mode.query("SELECT pg_get_expr(indexprs,indrelid) AS a, pg_get_expr(indexprs,indrelid,true) AS b "
+                       f"FROM pg_index WHERE indexrelid={ids[name]}",
+                       fields=[('a', 25), ('b', 25)], rows=[(normal, pretty)])
+    frames = wire.exchange(wire.parse(scalar) + wire.bind(result_format=1) + wire.describe_portal() +
+                           wire.execute() + wire.packet(b'S'))
+    assert wire.client.data_row_values(frames) == [[struct.pack('!h', 1), struct.pack('!h', 5), None,
+                                                   struct.pack('!h', 1), struct.pack('!I', 1978),
+                                                   struct.pack('!I', 0)]], frames
+
+
 def check_local_metadata(wire, server, ids, title):
     for key in ['label COLLATE "C"', 'label text_pattern_ops']:
         wire.query(f'CREATE INDEX rejected_key ON sort_keys ({key})', tag=None, state='0A000')
@@ -141,6 +166,7 @@ def main():
             wire.command(f'CREATE INDEX {name} ON sort_keys {body}', 'CREATE INDEX')
         ordered = {name: relation_oid(wire, name) for name in indexes}
         check_ordering(wire, ordered)
+        check_subscripts(wire, ordered)
         wire.command("INSERT INTO sort_keys VALUES (4,1,3,NULL,'Book','test')", 'INSERT 0 1')
         wire.command('REINDEX TABLE sort_keys', 'REINDEX')
         wire.command('ALTER TABLE sort_keys RENAME COLUMN b TO rank_no', 'ALTER TABLE')
@@ -160,6 +186,7 @@ def main():
         for name, index in ids.items():
             vectors(wire, index, cases[name])
         check_ordering(wire, ordered)
+        check_subscripts(wire, ordered)
         wire.query("SELECT b FROM sort_keys WHERE a=4", fields=[('b', 23)], rows=[('1',)])
         print('PG_INDEX_VECTORS_COMPLETE')
     finally:

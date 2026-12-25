@@ -1,3 +1,4 @@
+#include "expression/CatalogVector.h"
 #include "expression/BitwiseOperator.h"
 #include "expression/ArrayConstructorTarget.h"
 #include "expression/NumericScaleFunctions.h"
@@ -1756,7 +1757,9 @@ public:
                     receiver=item->left.get();
                 }
                 auto type=ExprHelper::inferParsedResultType(receiver,{});
-                const auto declaration=datumMetadata(type,receiver);
+                const auto* vectorArray = catalog_vector::arrayType(type);
+                if (vectorArray) type = vectorArray;
+                const auto declaration = vectorArray ? DatumTypePtr{} : datumMetadata(type,receiver);
                 const bool domainArray = declaration && declaration->kind == DatumKind::Array &&
                     declaration->actualOid != declaration->codecOid && declaration->arrayElement;
                 if (domainArray && arrayElement(type).empty()) {

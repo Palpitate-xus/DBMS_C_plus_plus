@@ -998,6 +998,12 @@ struct CaseIndexExpression {
         return *found;
     }
 
+    std::string sql(const PgAttributeRow& input, bool pretty, bool qualify) const {
+        auto arg = SQLParser::quoteIdentifier(input.attname);
+        if (input.atttypid == 1043) arg = pretty ? arg + "::text" : "(" + arg + ")::text";
+        return (qualify ? "pg_catalog." : "") + function + "(" + arg + ")";
+    }
+
     std::string node(const std::vector<PgAttributeRow>& fields) const {
         const auto& input = source(fields);
         const auto coll = std::to_string(input.attcollation);
@@ -1012,6 +1018,15 @@ struct CaseIndexExpression {
             coll + " :inputcollid " + coll + " :args (" + arg + ") :location -1})";
     }
 };
+
+bool qualifyIndexFunction(const Session* session) {
+    const auto path = effectiveRelationSearchPath(session);
+    const auto temporary = activeTemporarySchema(session);
+    const auto first = std::find_if(path.begin(), path.end(), [&](const auto& schema) {
+        return schema != temporary && schema.rfind("pg_temp_", 0) != 0;
+    });
+    return first != path.end() && *first != "pg_catalog";
+}
 
 struct RegisteredIndexLayout {
     std::string physicalTable, method, predicate;
@@ -1417,6 +1432,27 @@ std::optional<std::string> CatalogService::indexPredicateExpression(const std::s
     std::string_view node, bool pretty) const {
     const auto fields = relation ? relationAttributes(readCatalog(database), relation) : std::vector<PgAttributeRow>{};
     if (relation && fields.empty() && !relationIsVisible(database, relation, {})) return std::nullopt;
+    constexpr std::string_view lower = "({FUNCEXPR :funcid 870 ";
+    constexpr std::string_view upper = "({FUNCEXPR :funcid 871 ";
+    const bool isLower = node.substr(0, lower.size()) == lower;
+    if (isLower || node.substr(0, upper.size()) == upper) {
+        // Locate the candidate input, then require a byte-for-byte match
+        // against its canonical node, including collation and varchar relabel.
+        constexpr std::string_view marker = "{VAR :varno 1 :varattno ";
+        const auto pos = node.find(marker);
+        int16_t number{};
+        if (pos == node.npos || std::from_chars(node.data() + pos + marker.size(),
+                node.data() + node.size(), number).ec != std::errc{})
+            throw DbError("XX001", "invalid case conversion index expression");
+        for (const auto& field : fields) {
+            if (number <= 0 || field.attnum != number || field.attisdropped) continue;
+            const CaseIndexExpression expression{isLower ? "lower" : "upper", field.attname};
+            if (expression.node(fields) == node)
+                return expression.sql(field, pretty, qualifyIndexFunction(currentSession()));
+            break;
+        }
+        throw DbError("22023", "index expression does not match the relation");
+    }
     return index_predicate::Reader(node, fields, pretty).expression();
 }
 
@@ -1530,19 +1566,12 @@ std::optional<std::string> CatalogService::indexDefinition(const std::string& da
     const auto& includes = layout.includes;
     std::string expression;
     if (layout.expression) {
-        const auto path = effectiveRelationSearchPath(session);
-        const auto temporary = activeTemporarySchema(session);
-        const auto first = std::find_if(path.begin(), path.end(), [&](const auto& schema) {
-            return schema != temporary && schema.rfind("pg_temp_", 0) != 0;
-        });
-        const bool qualify = first != path.end() && *first != "pg_catalog";
+        const bool qualify = qualifyIndexFunction(session);
         if (layout.truncation) expression = truncationIndexSql(*layout.truncation, qualify);
         else {
             const auto fields = relationAttributes(catalog, index->table.oid);
             const auto& input = layout.conversion->source(fields);
-            auto arg = SQLParser::quoteIdentifier(input.attname);
-            if (input.atttypid == 1043) arg = pretty ? arg + "::text" : "(" + arg + ")::text";
-            expression = (qualify ? "pg_catalog." : "") + layout.conversion->function + "(" + arg + ")";
+            expression = layout.conversion->sql(input, pretty, qualify);
         }
     }
 

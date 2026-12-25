@@ -1,3 +1,4 @@
+#include "expression/CatalogVector.h"
 #include "expression/TimestampTruncation.h"
 #include "expression/TimestampSessionCast.h"
 #include "expression/BitwiseOperator.h"
@@ -4452,6 +4453,34 @@ static const RowExpr* coercedNamedRowOperand(const Expr* expression) {
 
 static ExprValue evaluateRowConstructor(const ExprEvaluator&, const RowExpr&, const RowContext&, bool render);
 
+// Convert only on a subscript read. An ordinary pg_index projection
+// keeps the original vector type and its compact text representation.
+static ExprValue subscriptSource(ExprValue input) {
+    const auto* array = catalog_vector::arrayType(input.typeName);
+    if (!array) return input;
+    ExprValue result(array, "", input.isNull);
+    if (input.isNull) return result;
+    const bool small = input.typeName == "int2vector";
+    std::string_view text(input.value);
+    std::vector<ExprValue> values;
+    while (!text.empty()) {
+        const auto end = text.find(' ');
+        const auto token = text.substr(0, end);
+        int64_t number = 0;
+        const auto parsed = std::from_chars(token.data(), token.data() + token.size(), number);
+        if (parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size() ||
+            (small ? number < INT16_MIN || number > INT16_MAX : number < 0 || number > UINT32_MAX))
+            throw DbError("22P02", "invalid catalog vector element");
+        values.emplace_back(small ? "smallint" : "oid", std::to_string(number));
+        if (end == text.npos) break;
+        text.remove_prefix(end + 1);
+    }
+    std::vector<DatumArrayDimension> shape;
+    if (!values.empty()) shape.push_back({static_cast<int32_t>(values.size()), 0});
+    compound_value_detail::attach(result, std::move(values), std::move(shape));
+    return result;
+}
+
 ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& ctx) const {
     if (!e || !e->left || !e->right) return ExprValue{};
     std::string op = toLower(e->op);
@@ -4564,7 +4593,7 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
     if (op == "[:]") {
         const auto* bounds = dynamic_cast<const ArraySliceBounds*>(e->right.get());
         if (!bounds) throw DbError("XX000", "missing array slice bounds");
-        const auto source = eval(e->left.get(), ctx);
+        const auto source = subscriptSource(eval(e->left.get(), ctx));
         return array_slice_detail::fetch(source, *bounds, [&](const Expr* input) -> std::optional<int32_t> {
             const auto value = eval(input, ctx);
             if (value.isNull) return std::nullopt;
@@ -4611,7 +4640,7 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
                 }
             }
         }
-        const auto array=eval(receiver,ctx);
+        const auto array=subscriptSource(eval(receiver,ctx));
         const auto type=ExprHelper::canonicalResultTypeName(array.typeName);
         const auto declaration = compound_value_detail::storedRecordArrayElement(array);
         const auto element = declaration ? declaration->qualifiedScalarName :
