@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <atomic>
 #include <chrono>
@@ -27,7 +28,14 @@ extern dbms::StorageEngine g_engine;
 
 namespace fs = std::filesystem;
 
-static void cleanup(const std::string& db) { if (std::filesystem::exists(db)) std::filesystem::remove_all(db); }
+static void cleanup(const std::string& db) {
+    if (!fs::exists(db)) return;
+    // Close cached files and coordinate with background writeback before
+    // removing a database that is still known to the shared engine.
+    const auto status = g_engine.dropDatabase(db);
+    assert(status == dbms::DBStatus::OK);
+    assert(!fs::exists(db));
+}
 
 static bool pathExistsWithPrefix(const std::string& prefix) {
     for (const auto& entry : fs::directory_iterator(".")) {
@@ -255,7 +263,7 @@ static void test_snapshot_ddl_serializes_database_backends(
     // A file snapshot is only safe while the database is quiescent. The
     // second backend must wait instead of committing data that a later
     // physical restore could erase.
-    dbms::StorageEngine other;
+    auto other = std::make_unique<dbms::StorageEngine>();
     Session s;
     setupSession(s, db);
     dbms::DdlTransaction txn(s);
@@ -267,7 +275,7 @@ static void test_snapshot_ddl_serializes_database_backends(
     std::atomic<bool> returned{false};
     dbms::DBStatus otherStatus = dbms::DBStatus::INVALID_VALUE;
     std::thread worker([&] {
-        otherStatus = other.beginTransaction(db);
+        otherStatus = other->beginTransaction(db);
         returned = true;
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -282,7 +290,8 @@ static void test_snapshot_ddl_serializes_database_backends(
     worker.join();
     assert(returned.load());
     assert(otherStatus == dbms::DBStatus::OK);
-    assert(other.rollbackTransaction() == dbms::DBStatus::OK);
+    assert(other->rollbackTransaction() == dbms::DBStatus::OK);
+    other.reset();
     assert(!pathExistsWithPrefix(db + ".txn_backup."));
 
     cleanup(db);
@@ -295,8 +304,8 @@ static void test_unfinished_snapshot_recovers_on_restart() {
     const std::string statementBackup =
         db + ".ddl_statement_backup.900001.0";
     cleanup(db);
-    cleanup(backup);
-    cleanup(statementBackup);
+    fs::remove_all(backup);
+    fs::remove_all(statementBackup);
 
     {
         dbms::StorageEngine source;
@@ -323,7 +332,7 @@ static void test_unfinished_snapshot_recovers_on_restart() {
     }
 
     cleanup(db);
-    cleanup(statementBackup);
+    fs::remove_all(statementBackup);
     std::cout << "[DDL-TXN] unfinished snapshot restart recovery OK" << std::endl;
 }
 
