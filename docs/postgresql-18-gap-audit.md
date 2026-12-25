@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 字符串函数的参数和长文本处理
+
+对照 [PostgreSQL 18 的字符串函数](https://www.postgresql.org/docs/18/functions-string.html)，为 `repeat`、`reverse`、`split_part`、`translate` 补充内置参数和结果类型。列类型尚未确定时，保留同名自定义函数的候选资格。确定类型后若没有匹配的函数，返回 `42883`。
+
+- [PostgreSQL 的拆分实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/varlena.c)从左向右确定分隔符。取倒数第几段时，本库先检查分隔符的首字节是否在自身后面再次出现。若没有，匹配之间无法重叠，可以从末尾搜索。其他情况仍从左向右匹配。
+- [PostgreSQL 的重复实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/oracle_compat.c)先检查结果大小。[DuckDB](https://github.com/duckdb/duckdb/blob/main/extension/core_functions/scalar/string/repeat.cpp)针对单字节直接填充，较长输入可复制已生成的内容。本库检查长度后一次分配输出空间，逐次复制已写入的前缀。
+- [SQLite 的 replaceFunc](https://github.com/sqlite/sqlite/blob/master/src/func.c)在输入中查找要替换的子串。本库 `translate` 按单个字符替换。纯 ASCII 映射使用直接查表，其他映射先按首字节筛选，再比较完整字符，连续未修改的内容一起复制。
+
+`FUNC-01`、`FUNC-04` 保持部分实现。其他函数的选择规则和求值时机仍需检查。[测试范围](test-report.md#string-transforms-20261225) · [长短文本对照](performance-report-2026-10-30.md#string-transforms-20261225)
+
 ## 2026-12-25 · 嵌套函数的返回类型和字符串截取
 
 [PostgreSQL 的函数选择规则](https://www.postgresql.org/docs/18/typeconv-func.html)考虑可见模式和参数类型。[解析器](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/parser/parse_func.c)在同一调用上记录函数编号和结果类型。[SQLite](https://github.com/sqlite/sqlite/blob/master/src/resolve.c)按名称和参数个数查找函数。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/planner/binder/expression/bind_function_expression.cpp)先处理子表达式，再用其类型选择外层函数。

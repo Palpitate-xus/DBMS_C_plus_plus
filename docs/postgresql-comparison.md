@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-25 · 拆分、替换、反转和重复字符串
+
+`repeat`、`split_part`、`translate`、`reverse` 现在按参数类型和数量选择函数。没有匹配的自定义函数时，`repeat('a', 2::bigint)` 和 `reverse(13)` 在两个库都报 `42883`，即使加上 `LIMIT 0` 也会检查参数。若存在可见的 `repeat(text, bigint)`，以 `bigint` 列传入次数时可选中该函数。`reverse(bytea)` 返回二进制数据。
+
+32 条针对这些函数的 SQL 中，旧版有 18 条与 PostgreSQL 18.6 不同。新版 32 条的结果行、列类型和错误码均一致。[示例](MANUAL.md#string-transforms-20261225) · [协议和重启测试](test-report.md#string-transforms-20261225) · [性能](performance-report-2026-10-30.md#string-transforms-20261225)
+
 ## 2026-12-25 · 从字符串两端截取字符
 
 `left(text, integer)` 和 `right(text, integer)` 支持负数、空值和多字节字符。两者按实际参数类型选择函数。例如 `left(123, 1)` 在旧版返回 `1`。现在若没有匹配的自定义函数，本库与 PostgreSQL 18.6 都会报 `42883`。

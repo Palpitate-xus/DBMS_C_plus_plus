@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>在长文本里替换字符、提取末尾字段更快了 · 2026-12-25</summary>
+
+从约 288 KiB 的文本中取出倒数第二段，两轮复测的耗时都减少了约 30%。在短文本上同时调用四个函数则慢了约 3% 至 4%。测试使用本机单连接，未开启编译优化。
+
+[从路径里提取订单号](docs/MANUAL.md#string-transforms-20261225) · [测试结果](docs/test-report.md#string-transforms-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#string-transforms-20261225)
+
+</details>
+
+<details>
 <summary>把多个字符串函数写在一起，查询更快了 · 2026-12-25</summary>
 
 数据库现在可以直接使用内层函数已经确定的结果类型。用 `length(lower(upper('dbms')))` 连续调用三个函数，两轮测试的耗时分别降低了 86.3% 和 86.0%。测试使用本机单连接，未开启编译优化。
@@ -15,15 +24,6 @@
 分几次写入同一批订单时，用 `now()` 就能给它们记下相同的入库时间。要记录每条命令到达的时间，可以用 `statement_timestamp()`。要看执行到这一行时的时间，用 `clock_timestamp()`。
 
 [运行示例](docs/MANUAL.md#transaction-clock-20261225) · [测试结果](docs/test-report.md#transaction-clock-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#transaction-clock-20261225)
-
-</details>
-
-<details>
-<summary>查询计划现在能看出索引预计读取多少行 · 2026-12-25</summary>
-
-查一个区域内的配送单时，数据库预计按票号取回 381 行，实际也取回了 381 行。其中有 190 行属于指定区域，最后返回一行计数。现在用 `EXPLAIN` 就能看出预计读取的行数和计数结果的行数。
-
-[运行示例](docs/MANUAL.md#scan-estimates-20261225) · [测试结果](docs/test-report.md#scan-estimates-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#scan-estimates-20261225)
 
 </details>
 

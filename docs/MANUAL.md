@@ -4,6 +4,26 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="string-transforms-20261225"></a>
+
+## 从路径提取订单号，去掉编号里的短横线
+
+```sql
+SELECT split_part('杭州/订单/123', '/', -1) AS order_id,
+       translate('A-123-45', '-', '') AS code,
+       reverse('订单123') AS reversed,
+       repeat('哈', 3) AS repeated;
+```
+
+结果依次为 `123`、`A12345`、`321单订`、`哈哈哈`。
+
+- `split_part` 按分隔符取出一段。正数从左数，负数从右数。找不到时返回空字符串，位置为零时报错 `22023`。分隔符从左向右匹配，已用过的字符不能重复使用，所以 `split_part('aaa', 'aa', -1)` 返回 `a`。
+- `translate` 按位置逐个替换字符。第二个参数里的字符在第三个参数中没有对应字符时就会被删除。第二个参数有重复字符时，以第一次出现的位置为准。
+- `reverse` 对文本按 Unicode 码点反转，对 `bytea` 按字节反转。`repeat` 的次数小于或等于零时返回空字符串。
+- 这四个内置函数收到 `NULL` 时返回 `NULL`。次数和位置的参数类型为 `integer`。如果列 `n` 是 `bigint`，可写成 `repeat(v, n::integer)`。转换超出范围会报 `22003`。
+
+[测试结果](test-report.md#string-transforms-20261225) · [查询耗时](performance-report-2026-10-30.md#string-transforms-20261225)
+
 <a id="nested-functions-20261225"></a>
 
 ## 截取订单号的前缀和尾号
