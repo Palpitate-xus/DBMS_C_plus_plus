@@ -4,6 +4,32 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="transaction-clock-20261225"></a>
+
+## 在同一笔事务里记录时间
+
+给一批订单写入相同的入库时间，可以使用 `now()`。如果还要记录每条语句开始的时间，可以另存 `statement_timestamp()`。
+
+请逐条发送下面的命令。比如在 `psql` 中，等第一条查询返回后再执行第二条。
+
+```sql
+BEGIN;
+SELECT now() AS started, statement_timestamp() AS received, clock_timestamp() AS sampled;
+SELECT now() AS started, statement_timestamp() AS received, clock_timestamp() AS sampled;
+COMMIT;
+```
+
+| 表达式 | 取的是什么时间 |
+| --- | --- |
+| `now()`、`transaction_timestamp()`、`CURRENT_TIMESTAMP` | 本次事务的开始时间。上面两行的 `started` 相同。 |
+| `statement_timestamp()` | 服务器收到当前命令的时间。同一条简单查询消息中的多条 SQL 共用这个时间。 |
+| `clock_timestamp()` | 执行到函数时的系统时间。同一条查询的不同记录也可能不同。 |
+| `CURRENT_DATE`、`CURRENT_TIME`、`LOCALTIME`、`LOCALTIMESTAMP` | 根据连接时区，从事务开始时间取得日期或时间。`LOCALTIME` 和 `LOCALTIMESTAMP` 不附带时区。 |
+
+时间戳保留到微秒。`CURRENT_TIMESTAMP(3)` 和 `LOCALTIME(3)` 四舍五入到毫秒。回到保存点不会改变事务开始时间。`COMMIT AND CHAIN` 和 `ROLLBACK AND CHAIN` 会启动下一笔事务，时间随之更新。
+
+切换时区后，同一时刻可以显示为不同的本地时间。例如加德满都的当地时间比 UTC 快 5 小时 45 分钟。[协议和恢复测试](test-report.md#transaction-clock-20261225) · [查询耗时](performance-report-2026-10-30.md#transaction-clock-20261225)
+
 <a id="scan-estimates-20261225"></a>
 
 ## 怎样看懂计数查询的行数

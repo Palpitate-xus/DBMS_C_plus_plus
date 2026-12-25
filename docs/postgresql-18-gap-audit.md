@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 事务时间、命令时间和实时时间
+
+[PostgreSQL 18](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT)分别提供事务开始、命令开始和当前系统时间。[简单查询协议](https://www.postgresql.org/docs/18/protocol-flow.html)允许一条消息携带多条 SQL，消息内的 `statement_timestamp()` 保持一致。[DuckDB](https://duckdb.org/docs/2.0/sql/functions/timestamptz)也以事务开始时刻计算 `now()`。[SQLite](https://www.sqlite.org/lang_datefunc.html)则保证同一次 `sqlite3_step()` 内多次使用 `now` 取得相同值。
+
+本库在接收命令时保存时间，嵌套执行沿用外层命令的时间。同一笔事务内的多个求值器读取相同的事务起点。`clock_timestamp()` 在真正执行时读取系统时钟。普通的内置函数可以共用注册信息。调用序列函数时仍读取当前求值器选择的数据库，用户自己注册的函数仍只在相应求值器上生效。
+
+`FUNC-01` 和 `FUNC-04` 仍为部分实现。这里验证了指定时间函数的类型、时间来源和调用时机。没有覆盖全部日期时间函数、所有时间字面量和所有自定义函数属性。没有命令上下文的 C++ 调用仍使用构造求值器时保存的秒级 UTC 时间作为稳定值。[使用示例](MANUAL.md#transaction-clock-20261225) · [测试结果](test-report.md#transaction-clock-20261225)
+
 ## 2026-12-25 · 区分索引扫描和计数结果的行数
 
 [PostgreSQL 18 的 EXPLAIN](https://www.postgresql.org/docs/18/sql-explain.html)区分节点的预计输出与执行时统计。[SQLite 的查询计划](https://www.sqlite.org/eqp.html)指出使用的索引和查找条件。[DuckDB](https://duckdb.org/docs/2.0/guides/meta/explain_analyze.html)在执行后列出各节点实际输出的行数。三者都能帮助判断查询在哪一步减少了数据量。
