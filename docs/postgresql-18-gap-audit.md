@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-24 · 按页汇总和独立检查点
+
+[PostgreSQL 18 的精确计数](https://www.postgresql.org/docs/18/functions-aggregate.html)需要扫描表或覆盖所有行的索引。[仅扫描索引](https://www.postgresql.org/docs/18/indexes-index-only-scans.html)时，能否跳过表页取决于事务可见性。[SQLite 的 Count 指令](https://www.sqlite.org/opcode.html#Count)区分精确计数与估计。[DuckDB](https://duckdb.org/docs/2.0/internals/vector.html)把一批值交给运算符处理。
+
+本库使用现有的页扫描、快照和可串行化读取记录。在普通表上，纯计数可以按页累加可见行数，部分整数汇总和筛选可以共用同一页的副本。`OPT-10` 仍为部分实现，尚未统一分组、连接和窗口运算的批处理与内存管理。[操作示例](MANUAL.md#heap-batches-20261224) · [计时](performance-report-2026-10-30.md#heap-batches-20261224)
+
+扩展协议单独执行 [`CHECKPOINT`](https://www.postgresql.org/docs/18/sql-checkpoint.html) 时，执行入口不再为它自动开启事务。存储层仍拒绝在同库存在活动用户事务时建立检查点。未改变既有事务，也没有补齐 PostgreSQL 的检查点并发和权限规则。`PROTO-03` 和 `WAL-05` 保留现有状态。[日志位置和回滚](test-report.md#heap-batches-20261224)
+
 ## 2026-12-24 · 减少查询前的重复解析
 
 [PostgreSQL 18.6 的查询入口](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/postgres.c)先解析输入，再逐条分析和改写。[DuckDB](https://duckdb.org/docs/2.0/internals/overview.html)也将生成语法树和确定表名、列名及类型分开。[SQLite](https://www.sqlite.org/c3ref/prepare.html)把编译后的语句交给后续执行步骤。

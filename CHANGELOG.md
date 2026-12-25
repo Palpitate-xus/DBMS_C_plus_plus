@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>统计行数和汇总整数更快了 · 2026-12-24</summary>
+
+统计整张表有多少行时，数据库可以逐页计数，省去逐行复制商品名称等内容的开销。测试表有 16,384 行，两轮统计用时都从约 97 毫秒降到约 26 毫秒。还修复了通过扩展协议单独执行 `CHECKPOINT` 时的报错。
+
+[查看示例](docs/MANUAL.md#heap-batches-20261224) · [测试结果](docs/test-report.md#heap-batches-20261224) · [计时方法](docs/performance-report-2026-10-30.md#heap-batches-20261224)
+
+</details>
+
+<details>
 <summary>按主键查一行更快了 · 2026-12-24</summary>
 
 查商品编号时，数据库可以让多个检查步骤共用同一次 SQL 解析结果。在 2,048 行的商品表上，两轮测试的查询耗时都减少了约 20%。测试使用未开启编译优化的版本。
@@ -15,15 +24,6 @@
 恢复同一张表的多条记录时，数据库可以复用已读过的表结构。在一次批量导入后强制停机，用相同的数据做了四轮对照，重连耗时中位数从 27.62 秒降到 1.83 秒。
 
 [适用范围](docs/MANUAL.md#redo-schema-20261224) · [数据核对](docs/test-report.md#redo-schema-20261224) · [复测方法](docs/performance-report-2026-10-30.md#redo-schema-20261224)
-
-</details>
-
-<details>
-<summary>带整数主键的表也能批量导入了 · 2026-12-24</summary>
-
-商品编号是整数主键时，`COPY FROM` 可以把多行一起写入数据页。遇到重复编号，整次导入都会撤销，已有的商品保持原样。
-
-[示例和适用条件](docs/MANUAL.md#copy-keys-20261224) · [回滚和恢复测试](docs/test-report.md#copy-keys-20261224) · [导入耗时](docs/performance-report-2026-10-30.md#copy-keys-20261224)
 
 </details>
 

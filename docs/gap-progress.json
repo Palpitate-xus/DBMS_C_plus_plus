@@ -2,6 +2,26 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-24 Count visible heap tuples and reduce fixed-width inputs in page batches",
+      "gap_ids": ["OPT-10"],
+      "status": "partial",
+      "evidence": ["src/commands/HeapScanBatch.h", "src/commands/TableManage.cpp", "src/executor/ExecutionPlan.cpp", "docs/performance-report-2026-10-30.md", "docs/test-report.md"],
+      "tests": ["tests/stored_column_count_protocol_e2e_test.py", "tests/table_scan_streaming_test.cpp", "tests/row_read_page_pin_exception_test.cpp"],
+      "verification": [
+        "Verify page allocation failure cleanup, physical NULLs, two-session visibility, restart and both query protocols. Compare two table sizes and five query shapes. General spill and memory accounting remain open."
+      ]
+    },
+    {
+      "issue": "2026-12-24 Execute an independent CHECKPOINT through the extended query protocol",
+      "gap_ids": ["PROTO-03", "WAL-05"],
+      "status": "partial",
+      "evidence": ["src/network/NetworkServer.cpp", "docs/test-report.md"],
+      "tests": ["tests/wal_position_protocol_e2e_test.py", "tests/stored_column_count_protocol_e2e_test.py"],
+      "verification": [
+        "Check the command tag, WAL file boundary and flush position. Preserve refusal during an existing transaction and verify rollback. Concurrent checkpoints with active transactions remain unsupported."
+      ]
+    },
+    {
       "issue": "2026-12-24 Reuse unbound syntax within one query execution",
       "gap_ids": ["SQL-01"],
       "status": "partial",

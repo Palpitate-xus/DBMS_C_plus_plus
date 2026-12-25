@@ -4,6 +4,33 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="heap-batches-20261224"></a>
+
+## 统计商品数量和库存
+
+普通表上的 `count(*)` 可以按页统计当前事务可见的行，不必把商品名称等字段逐行复制出来。需要检查空值、按整数筛选或汇总整数时，数据库可以在一页数据的副本上完成计算。无需更改表结构。
+
+```sql
+CREATE TABLE shelf (id integer, qty integer, label text);
+INSERT INTO shelf VALUES (1, 5, 'apple'), (2, NULL, 'pear'), (3, 9, 'lime');
+
+SELECT count(*) AS products FROM shelf;
+SELECT count(qty) AS known, sum(qty) AS units,
+       count(*) FILTER (WHERE qty IS NULL) AS missing
+FROM shelf WHERE id BETWEEN 1 AND 3;
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT count(*) FROM shelf;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT sum(qty) FROM shelf;
+```
+
+第一条查询得到 3。第二条得到 `2、14、1`，表示两个商品有库存记录，合计 14 件，还有一个商品的库存未知。
+
+查看本库的执行计划时，`batchMode=visibleCount` 表示只统计可见行。`batchMode=fixedFields` 表示按页检查空值或读取定长整数。`heapBatches` 是至少有一行可见的批次数，包括后来被筛选条件排除的行所在的批次。它不表示磁盘读取次数。
+
+这项优化适用于可以直接读取普通表的部分无分组查询。按文本内容筛选、读取长文本长度、启用行级安全策略、分区或使用其他索引读取方式时，查询可以走其他执行路径。统计仍要判断每个版本对当前事务是否可见。
+
+[计时和复测步骤](performance-report-2026-10-30.md#heap-batches-20261224) · [事务与重启验证](test-report.md#heap-batches-20261224)
+
 <a id="sort-stats-20261224"></a>
 
 ## 按时间分页查询
