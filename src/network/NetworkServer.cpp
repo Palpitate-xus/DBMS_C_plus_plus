@@ -2922,6 +2922,15 @@ unsigned int protocolArrayConstructorRole(const Expr* expression,size_t depth=0)
         return protocolArrayConstructorRole(cast->operand.get(),depth+1);
     if (const auto* unary=dynamic_cast<const UnaryOpExpr*>(expression))
         return protocolArrayConstructorRole(unary->operand.get(),depth+1);
+    if (const auto* binary=dynamic_cast<const BinaryOpExpr*>(expression);
+        binary && binary->op == "[:]") {
+        const auto* bounds = dynamic_cast<const RowExpr*>(binary->right.get());
+        if (!bounds) return 2U;
+        unsigned int role = 1U | protocolArrayConstructorRole(binary->left.get(), depth + 1);
+        for (const auto& bound : bounds->elements)
+            role |= protocolArrayConstructorRole(bound.get(), depth + 1);
+        return role;
+    }
     if (const auto* binary=dynamic_cast<const BinaryOpExpr*>(expression))
         return protocolArrayConstructorRole(binary->left.get(),depth+1) |
             protocolArrayConstructorRole(binary->right.get(),depth+1);
@@ -3907,21 +3916,22 @@ void inferProtocolExpressionParameters(const ProtocolQuerySyntax& querySyntax,Se
     bool concatenation=false;
     bool regex=false;
     bool bitwiseInput=false;
-    bool arraySubquery=false;
+    bool arrayInput=false;
     observe=[&](const Expr* value) {
         if (const auto* literal = dynamic_cast<const LiteralExpr*>(value))
-            arraySubquery = arraySubquery || literal->arraySubquery;
+            arrayInput = arrayInput || literal->arraySubquery;
         if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(value))
             bitwiseInput = bitwiseInput || unary->op == "~";
         if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(value)) {
             const auto& op = binary->op;
+            arrayInput = arrayInput || op == "[:]" || op == "[]";
             bitwiseInput = bitwiseInput || bitwise::binary(op);
             concatenation = concatenation || op == "||";
             regex = regex || op == "~" || op == "~*" || op == "!~" || op == "!~*";
         }
     };
     statement(parsed.stmt.get());
-    const bool inferArrayInput = arraySubquery &&
+    const bool inferArrayInput = arrayInput &&
         std::find(parameterOids.begin(), parameterOids.end(), 0) != parameterOids.end();
     if(!concatenation && !queryCountClauses && !regex && !bitwiseInput && !inferArrayInput && !columnAliases)return;
     auto* previous=currentSession();setCurrentSession(&session);
@@ -5045,7 +5055,7 @@ bool describePreparedLogicalValuesResult(const std::string& sql,Session& session
         if(const auto* unary=dynamic_cast<const UnaryOpExpr*>(expression))return child(unary->operand.get());
         if(const auto* binary=dynamic_cast<const BinaryOpExpr*>(expression))
             return child(binary->left.get()) &&
-                (binary->op=="::" || binary->op=="[:]" || binary->op=="." || child(binary->right.get()));
+                (binary->op=="::" || binary->op=="." || child(binary->right.get()));
         if(const auto* array=dynamic_cast<const ArrayExpr*>(expression))
             return std::all_of(array->elements.begin(),array->elements.end(),[&](const auto& member){return child(member.get());});
         if(const auto* record=dynamic_cast<const RowExpr*>(expression))
@@ -5881,7 +5891,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
                 CatalogManager::QualifiedName callee;
                 outputName = CatalogManager::parseQualifiedName(call->funcName, callee, true)
                     ? callee.name : lowerProtocolText(call->funcName);
-            } else if (cast || (binary && binary->op == "::") ||
+            } else if (cast || (binary && (binary->op == "::" || binary->op == "[]" || binary->op == "[:]")) ||
                        (literal && !literal->typeName.empty())) {
                 outputName = ExprHelper::projectionLabel(item.expr.get(),
                     [&](const std::string& declaration) {

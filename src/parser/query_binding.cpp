@@ -994,6 +994,18 @@ public:
         input = std::move(cast);
     }
 
+    void bindSubscripts(std::vector<ExprPtr>& bounds, size_t count,
+                        const std::vector<Namespace>& scopes) {
+        auto integer = std::make_shared<DatumType>();
+        integer->actualOid = integer->codecOid = 23;
+        integer->codecSize = 4;
+        for (size_t i = 0; i < count; ++i) {
+            auto& bound = bounds[i];
+            const auto source = expression(bound, scopes);
+            coerceRecordWrite(bound, source, integer, scopes);
+        }
+    }
+
     void bindArrayWrite(ArrayUpdate& write, const QueryOutputColumn& column,
                         const std::vector<Namespace>& scopes) {
         const auto& type = column.typeMetadata;
@@ -1009,14 +1021,7 @@ public:
             SQLParser::toLower(literal->value) == "default")
             throw DbError("0A000", "cannot set an array element to DEFAULT");
 
-        auto integer = std::make_shared<DatumType>();
-        integer->actualOid = integer->codecOid = 23;
-        integer->codecSize = 4;
-        for (size_t i = 0; i + 1 < write.elements.size(); ++i) {
-            auto& bound = write.elements[i];
-            const auto source = expression(bound, scopes);
-            coerceRecordWrite(bound, source, integer, scopes);
-        }
+        bindSubscripts(write.elements, write.elements.size() - 1, scopes);
 
         const bool slice = ArrayUpdate::isSlice(axes);
         auto element = type->arrayElement;
@@ -1778,6 +1783,10 @@ public:
                         valueTypeMetadata[binary]=std::move(elementDeclaration);
                     }
                 } else {
+                    auto* slice = dynamic_cast<ArraySliceBounds*>(binary->right.get());
+                    if (!slice) throw DbError("XX000", "missing array slice bounds");
+                    if (slice->axes.size() > 6) throw DbError("54000", "array has too many dimensions");
+                    bindSubscripts(slice->elements, slice->elements.size(), scopes);
                     // Subscripting a domain uses its base array. The slice
                     // owns new contents and has the base array's identity.
                     valueTypeModifiers[binary]=expressionTypeModifier(receiver);

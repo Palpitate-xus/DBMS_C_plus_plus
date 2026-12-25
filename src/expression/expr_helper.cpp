@@ -1640,6 +1640,16 @@ std::string ExprHelper::preparedSortExpressionIdentity(
         expressionKey = [&](const Expr* node) {
             return scalarExpressionIdentity(node, boundColumn, currentDB, functionEngine,
                 [&](const Expr* nested) -> std::optional<std::string> {
+                    if (const auto* slice = dynamic_cast<const ArraySliceBounds*>(nested)) {
+                        std::string key = "slice";
+                        size_t pos = 0;
+                        for (const auto& axis : slice->axes) {
+                            key += axis.slice ? ':' : '=';
+                            key += axis.lower ? field(expressionKey(slice->elements.at(pos++).get())) : "-";
+                            key += axis.upper ? field(expressionKey(slice->elements.at(pos++).get())) : "-";
+                        }
+                        return key;
+                    }
                     if (const auto* update = dynamic_cast<const ArrayUpdate*>(nested)) {
                         std::string key = "array-update";
                         if (update->typeMetadata) key += field(std::to_string(update->typeMetadata->actualOid));
@@ -2035,10 +2045,7 @@ std::pair<std::string,int> ExprHelper::projectionLabel(const Expr* expression,
     }
     else if(const auto* subscript=dynamic_cast<const BinaryOpExpr*>(expression);
             subscript && (subscript->op=="[]" || subscript->op=="[:]")) {
-        const auto* receiver=dynamic_cast<const BinaryOpExpr*>(subscript->left.get());
-        while(receiver && (receiver->op=="[]" || receiver->op=="[:]"))
-            receiver=dynamic_cast<const BinaryOpExpr*>(receiver->left.get());
-        if(receiver && receiver->op==".") return projectionLabel(receiver,declaredType);
+        return projectionLabel(subscript->left.get(), declaredType);
     }
     if(!type.empty()) {
         const auto inherited=projectionLabel(operand,declaredType);

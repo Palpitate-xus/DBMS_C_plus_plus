@@ -114,6 +114,16 @@ static void test_slice() {
     auto g = eval("ARRAY[10,20,30][1:-1]");
     assert(g.ok && g.value == "{}");
 
+    const auto dynamic = eval("ARRAY[10,20,30,40][1+1:4-1]");
+    assert(dynamic.ok && dynamic.value == "{20,30}");
+    const auto missing = eval("ARRAY[10,20,30][NULL:2]");
+    assert(missing.ok && missing.isNull);
+    const auto rectangle = eval("ARRAY[[1,2,3],[4,5,6]][2][2:3]");
+    assert(rectangle.ok && rectangle.value == "{{2,3},{5,6}}");
+    const auto shortRank = eval("ARRAY[1,2,3][:][:]");
+    assert(shortRank.ok && shortRank.value == "{}");
+    const auto nested = eval("ARRAY[[1,2,3],[4,5,6]][:][1+1:2]");
+    assert(nested.ok && nested.value == "{{2},{5}}");
     std::cout << "[ARRAY] slicing OK" << std::endl;
 }
 

@@ -158,6 +158,10 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
             auto assignment = std::make_unique<ArrayUpdate>();
             assignment->writes = array->writes;
             target = std::move(assignment);
+        } else if (const auto* slice = dynamic_cast<const ArraySliceBounds*>(node)) {
+            auto bounds = std::make_unique<ArraySliceBounds>();
+            bounds->axes = slice->axes;
+            target = std::move(bounds);
         } else target = std::make_unique<RowExpr>();
         target->constructor = node->constructor;
         target->fieldTypes = node->fieldTypes;

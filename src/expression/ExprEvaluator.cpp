@@ -14,6 +14,7 @@
 #include "expression/StoredRecordValue.h"
 #include "expression/RecordFieldUpdate.h"
 #include "expression/ArrayUpdateValue.h"
+#include "expression/ArraySliceValue.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordArrayKeys.h"
 #include "common/SqlRecordText.h"
@@ -4555,6 +4556,16 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
             throw DbError("XX000", "row comparison lost its field signatures");
         return evalRowComparison(left, right, op, signatures.front(), ctx);
     }
+    if (op == "[:]") {
+        const auto* bounds = dynamic_cast<const ArraySliceBounds*>(e->right.get());
+        if (!bounds) throw DbError("XX000", "missing array slice bounds");
+        const auto source = eval(e->left.get(), ctx);
+        return array_slice_detail::fetch(source, *bounds, [&](const Expr* input) -> std::optional<int32_t> {
+            const auto value = eval(input, ctx);
+            if (value.isNull) return std::nullopt;
+            return parseInt32Argument(value);
+        });
+    }
     if(op=="[]") {
         // A multidimensional subscript is one receiver with N indexes, not
         // N independent one-dimensional array fetches. Preserve the original
@@ -5322,78 +5333,6 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
                 return ExprValue("boolean", op == "in" ? "t" : "f", false);
         }
         return ExprValue("boolean", op == "in" ? "f" : "t", false);
-    }
-
-    // Array slice (expr[lower:upper]) — PostgreSQL inclusive bounds,
-    // 1-based; empty side = open bound; result is an array literal.
-    if (op == "[:]") {
-        const auto sourceType = l.compound ? l.compound->type : DatumTypePtr{};
-        const auto baseDeclaration = compound_value_detail::baseArrayDeclaration(sourceType);
-        const auto resultType = sourceType && baseDeclaration != sourceType && baseDeclaration->arrayElement
-            ? compound_value_detail::storageElementType(ExprValue{}, *baseDeclaration->arrayElement) + "[]"
-            : l.typeName;
-        if (l.isNull) return ExprValue(resultType, "", true);
-        auto dimensions=compound_value_detail::arrayDimensions(l);
-        if(dimensions.empty()) {
-            ExprValue empty(resultType,"{}",false);
-            compound_value_detail::attach(empty, {}, {}, baseDeclaration);
-            return empty;
-        }
-        // Bounds literal "lower:upper" (either side may be empty).
-        const std::string& b = r.value;
-        size_t colon = b.find(':');
-        std::string loS = colon == std::string::npos ? b : b.substr(0, colon);
-        std::string hiS = colon == std::string::npos ? "" : b.substr(colon + 1);
-        const int64_t lower=dimensions.front().lower;
-        const int64_t upper=lower+dimensions.front().length-1;
-        long lo = lower, hi = upper;
-        auto parseBound = [](const std::string& s, long def) -> long {
-            if (s.empty()) return def;
-            try {
-                // Unary expressions are serialized by the parser as "- 1"
-                // or "+ 1".  Compact only that separator so strict integer
-                // parsing still rejects arbitrary embedded whitespace.
-                std::string value = s;
-                if (value.size() > 1 && (value[0] == '-' || value[0] == '+')) {
-                    size_t digits = 1;
-                    while (digits < value.size() &&
-                           std::isspace(static_cast<unsigned char>(value[digits]))) {
-                        ++digits;
-                    }
-                    value = value.substr(0, 1) + value.substr(digits);
-                }
-                size_t cp = 0;
-                long v = std::stol(value, &cp);
-                if (cp != value.size()) return def;
-                return v;
-            } catch (...) {
-                return def;
-            }
-        };
-        lo = parseBound(loS, lower);
-        hi = parseBound(hiS, upper);
-        if (lo < lower) lo = lower;
-        if (hi > upper) hi = upper;
-        std::vector<ExprValue> decoded;
-        const auto* values=compound_value_detail::owningElements(l);
-        if(!values){decoded=compound_value_detail::elements(l);values=&decoded;}
-        if(compound_value_detail::elementCount(dimensions)!=values->size())
-            throw DbError("XX000","array slice lost its owning dimensions");
-        size_t stride=1;
-        for(size_t i=1;i<dimensions.size();++i)stride*=static_cast<size_t>(dimensions[i].length);
-        const size_t first=hi<lo?0:static_cast<size_t>(lo-lower)*stride;
-        const size_t count=hi<lo?0:static_cast<size_t>(hi-lo+1)*stride;
-        std::vector<ExprValue> selected;
-        if(count) {
-            if(first>values->size() || count>values->size()-first)throw DbError("XX000","array slice lost its owning extent");
-            selected.insert(selected.end(),values->begin()+first,values->begin()+first+count);
-            dimensions.front().length=static_cast<int32_t>(hi-lo+1);
-            for(auto& dimension:dimensions)dimension.lower=1;
-        } else dimensions.clear();
-        ExprValue result(resultType,compound_value_detail::render(selected,dimensions),false);
-        compound_value_detail::attach(result,std::move(selected),std::move(dimensions),
-            baseDeclaration,count?compound_value_detail::bitmap(l):std::optional<bool>(false),true);
-        return result;
     }
 
     return ExprValue{};

@@ -1,0 +1,64 @@
+"""One array slice per receiver, including expressions and omitted endpoints."""
+from struct import pack
+
+from array_binary_result_protocol_e2e_test import binary_array
+from session_setting_functions_protocol_e2e_test import Wire
+
+
+def check_array_slices(review, sql):
+    sql('CREATE TABLE grids(id integer PRIMARY KEY, m integer[], lo int, hi int, v varchar(2)[])')
+    sql("""INSERT INTO grids VALUES
+        (1,'[0:1][2:4]={{11,12,13},{21,22,23}}',0,1,'{aa,b}'),
+        (2,'[-1:2]={5,6,7,8}',-1,1,NULL),(3,'{}',1,NULL,NULL),(4,NULL,1,2,NULL)""")
+    sql('SELECT m[lo:hi] FROM grids ORDER BY id',
+        rows=[['{{11,12,13},{21,22,23}}'], ['{5,6,7}'], [None], [None]])
+    sql('SELECT m[lo+1:hi][3:],m[:][3],m[1][2:3] FROM grids WHERE id=1',
+        rows=[['{{22,23}}', '{{11,12},{21,22}}', '{{21,22}}']])
+    sql('SELECT m[hi:lo],m[:][:],m[NULL:],(m[lo:hi])[1] FROM grids WHERE id=2',
+        rows=[['{}', '{}', None, '5']])
+    sql('SELECT m[(SELECT 0):hi],m[lo:abs(lo)],m[1.5:3] FROM grids WHERE id=2',
+        rows=[['{6,7}', '{5,6,7}', '{8}']])
+    sql('SELECT m[lo:hi] AS window FROM grids ORDER BY window', state='42601')
+    sql('SELECT m[lo:hi] AS window FROM grids WHERE id=2 ORDER BY "window"', rows=[['{5,6,7}']])
+    for expr, state in [
+        ('m[absent:1]', '42703'), ("m['bad':]", '22P02'), ('m[true:1]', '42804'),
+        ("m[1:'2'::text]", '42804'), ('m[1:2:3]', '42601'), ('m[1:2', '42601'),
+        ('m[:][:][:][:][:][:][:]', '54000')
+    ]:
+        sql(f'SELECT {expr} FROM grids WHERE id=99', state=state)
+    sql('SELECT m[1:2147483648] FROM grids WHERE id=2', state='22003')
+    sql('SELECT m[NULL:1/0] FROM grids WHERE id=2', state='22012')
+    sql('CREATE SEQUENCE slice_calls')
+    sql("SELECT m[nextval('slice_calls')-2:nextval('slice_calls')] FROM grids WHERE id=2",
+        rows=[['{6,7}']])
+    sql("SELECT m[nextval('slice_calls'):] FROM grids WHERE id=4", rows=[[None]])
+    sql("SELECT currval('slice_calls')", rows=[['2']])
+
+    client = review.client
+    wire = Wire(client, review.sock, True)
+    query = 'SELECT m[$1:][$2:4] FROM grids WHERE id=1'
+    field = (b'm', 0, 0, 1007, -1, -1)
+    for fmt in (0, 1):
+        args = (pack('!i', 0), pack('!i', 3)) if fmt else (b'0', b'3')
+        result = wire.exchange(wire.parse(query) + wire.packet(b'D', b'S\0') +
+                               wire.bind(arguments=args, input_formats=(fmt,), result_format=fmt) +
+                               wire.describe_portal() + wire.execute() + wire.packet(b'S'))
+        assert [kind for kind, _ in result] == [b'1', b't', b'T', b'2', b'T', b'D', b'C', b'Z'], result
+        assert result[1][1] == pack('!HII', 2, 23, 23), result
+        for pos, output in ((2, 0), (4, fmt)):
+            assert client.row_description_fields([result[pos]]) == [field + (output,)], result
+        values = [pack('!i', i) for i in (12, 13, 22, 23)]
+        expected = binary_array(23, values, [(2, 1), (2, 1)]) if fmt else b'{{12,13},{22,23}}'
+        assert client.data_row_values(result) == [[expected]], result
+
+    sql('CHECKPOINT')
+    sql('UPDATE grids SET m[1:1][2:3]=m[0:0][3:4] WHERE id=1')
+    sql('BEGIN', ready=b'T')
+    sql('UPDATE grids SET m=m[1:1][3:4] WHERE id=1', ready=b'T')
+    if review.server:
+        review.runner.restart_ours_after_crash(review.server, client)
+        review.sock = review.server['sock']
+    else:
+        sql('ROLLBACK')
+    sql('SELECT m,m[1:1][:] FROM grids WHERE id=1',
+        rows=[['[0:1][2:4]={{11,12,13},{12,13,23}}', '{{12,13,23}}']])

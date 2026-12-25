@@ -2934,6 +2934,32 @@ static ExprPtr parseCastExpr(const std::vector<std::string>& tokens, size_t& pos
     return left;
 }
 
+static void parseArraySubscripts(const std::vector<std::string>& tokens, size_t& pos,
+                                 ArraySliceBounds::Subscripts& axes, std::vector<ExprPtr>& inputs) {
+    const auto bound = [&] {
+        auto value = parseExpr(tokens, pos);
+        if (!value) throw DbError("42601", "expected array subscript expression");
+        inputs.push_back(std::move(value));
+    };
+    while (pos < tokens.size() && tokens[pos] == "[") {
+        ++pos;
+        auto& axis = axes.emplace_back();
+        const bool first = pos < tokens.size() && tokens[pos] != ":";
+        if (first) bound();
+        if (pos < tokens.size() && tokens[pos] == ":") {
+            ++pos;
+            axis.slice = true;
+            axis.lower = first;
+            axis.upper = pos < tokens.size() && tokens[pos] != "]";
+            if (axis.upper) bound();
+        } else {
+            axis.upper = true;
+        }
+        if (pos >= tokens.size() || tokens[pos++] != "]")
+            throw DbError("42601", "expected closing bracket in array subscript");
+    }
+}
+
 // Postfix indirection: subscripts and fields of parenthesized values.
 static ExprPtr parsePostfixExpr(const std::vector<std::string>& tokens, size_t& pos) {
     const size_t begin = pos;
@@ -2941,10 +2967,6 @@ static ExprPtr parsePostfixExpr(const std::vector<std::string>& tokens, size_t& 
     auto left = parsePrimaryExpr(tokens, pos);
     if (!left) return {};
 
-    // Array subscript: expr[expr] (index) or expr[lower:upper] (slice).
-    // Index  -> BinaryOpExpr op "[]"  right = index expression
-    // Slice  -> BinaryOpExpr op "[:]" right = LiteralExpr "lower[:upper]"
-    //           (empty side = open bound, e.g. [2:], [:3])
     while (pos < tokens.size() && (tokens[pos] == "[" || (parenthesized && tokens[pos] == "."))) {
         if (tokens[pos] == ".") {
             ++pos;
@@ -2967,53 +2989,30 @@ static ExprPtr parsePostfixExpr(const std::vector<std::string>& tokens, size_t& 
             }
             continue;
         }
-        ++pos;
-        // Detect slice form: scan for a top-level ':' before ']'.
-        {
-            size_t scan = pos;
-            int depth = 0;
-            bool isSlice = false;
-            while (scan < tokens.size()) {
-                const std::string& tk = tokens[scan];
-                if (tk == "(") { ++depth; ++scan; continue; }
-                if (tk == ")") { if (depth > 0) --depth; ++scan; continue; }
-                if (depth == 0 && tk == "]") break;
-                if (depth == 0 && tk == ":") { isSlice = true; break; }
-                ++scan;
-            }
-            if (isSlice) {
-                // Parse lower (may be empty), expect ':', parse upper (may be
-                // empty), expect ']'.
-                std::string lower, upper;
-                if (pos < tokens.size() && tokens[pos] != ":" && tokens[pos] != "]") {
-                    auto lo = parseExpr(tokens, pos);
-                    if (lo) lower = lo->toString();
-                }
-                if (pos < tokens.size() && tokens[pos] == ":") {
-                    ++pos;
-                    if (pos < tokens.size() && tokens[pos] != "]") {
-                        auto hi = parseExpr(tokens, pos);
-                        if (hi) upper = hi->toString();
-                    }
-                }
-                if (pos < tokens.size() && tokens[pos] == "]") ++pos;
+        const auto firstBracket = pos;
+        ArraySliceBounds::Subscripts axes;
+        std::vector<ExprPtr> bounds;
+        parseArraySubscripts(tokens, pos, axes, bounds);
+        if (ArraySliceBounds::isSlice(axes)) {
+            auto slice = std::make_unique<ArraySliceBounds>();
+            slice->axes = std::move(axes);
+            slice->elements = std::move(bounds);
+            markSource(slice.get(), tokens, firstBracket, pos);
+            auto bin = std::make_unique<BinaryOpExpr>();
+            bin->op = "[:]";
+            bin->left = std::move(left);
+            bin->right = std::move(slice);
+            markSource(bin.get(), tokens, begin, pos);
+            left = std::move(bin);
+        } else {
+            for (auto& index : bounds) {
                 auto bin = std::make_unique<BinaryOpExpr>();
-                bin->op = "[:]";
+                bin->op = "[]";
                 bin->left = std::move(left);
-                auto bound = std::make_unique<LiteralExpr>();
-                bound->value = lower + ":" + upper; // "l:u", ":u", "l:", ":"
-                bin->right = std::move(bound);
+                bin->right = std::move(index);
                 left = std::move(bin);
-                continue;
             }
         }
-        auto idx = parseExpr(tokens, pos);
-        if (pos < tokens.size() && tokens[pos] == "]") ++pos;
-        auto bin = std::make_unique<BinaryOpExpr>();
-        bin->op = "[]";
-        bin->left = std::move(left);
-        bin->right = std::move(idx);
-        left = std::move(bin);
     }
 
     // Postfix IS [NOT] NULL is NOT consumed here: it binds looser than
@@ -3195,6 +3194,13 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
         return literal;
     }
     const auto firstLower = SQLParser::toLower(tokens[pos]);
+    // WINDOW can be an AS label or a qualified field, but cannot start
+    // an expression as an unquoted identifier (including a sort key).
+    if (firstLower == "window") {
+        const DbError error("42601", "syntax error at or near window");
+        retainDeclarationSyntaxError(error);
+        throw error;
+    }
     if (firstLower == "default") {
         // DEFAULT is a grammar value, not a bare column. Its permitted
         // assignment/VALUES consumers transform it before value binding;
@@ -5745,29 +5751,7 @@ ParseResult SQLParser::parseUpdate(const std::string& sql) {
         std::unique_ptr<ArrayUpdate> array;
         if (pos < tokens.size() && tokens[pos] == "[") {
             array = std::make_unique<ArrayUpdate>();
-            auto& axes = array->writes.emplace_back();
-            while (pos < tokens.size() && tokens[pos] == "[") {
-                ++pos;
-                auto& axis = axes.emplace_back();
-                const auto bound = [&] {
-                    auto expr = parseSimpleExpr(tokens, pos);
-                    if (!expr) throw DbError("42601", "expected array subscript expression");
-                    array->elements.push_back(std::move(expr));
-                };
-                const bool first = pos < tokens.size() && tokens[pos] != ":";
-                if (first) bound();
-                if (pos < tokens.size() && tokens[pos] == ":") {
-                    ++pos;
-                    axis.slice = true;
-                    axis.lower = first;
-                    axis.upper = pos < tokens.size() && tokens[pos] != "]";
-                    if (axis.upper) bound();
-                } else {
-                    axis.upper = true;
-                }
-                if (pos == tokens.size() || tokens[pos++] != "]")
-                    throw DbError("42601", "expected closing bracket in array assignment");
-            }
+            parseArraySubscripts(tokens, pos, array->writes.emplace_back(), array->elements);
         }
         if (pos >= tokens.size() || tokens[pos] != "=") {
             r.error = "expected column = expression in UPDATE SET clause";
