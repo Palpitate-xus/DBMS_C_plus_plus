@@ -1,5 +1,11 @@
 # STO-06: TOAST format and storage policy remain partial
 
+## Catalog update on 2026-12-25
+
+Ordinary heaps now register the auxiliary relation and its chunk index. The
+[upgrade tests](test-report.md#toast-catalog-20261225) cover catalog loss and
+restart with an existing large value. The underlying chunk storage is unchanged.
+
 ## Findings
 
 The current implementation provides a working custom overflow store, but it
@@ -10,8 +16,9 @@ only when it strictly shrinks the input. There is no PGLZ/LZ4 selection,
 short-varlena representation, PostgreSQL external pointer, or deduplication.
 
 The current schema has no per-column TOAST storage-policy field or
-`toast_tuple_target` setting. `pg_attribute.attstorage` is synthesized as
-`x` for any variable-length column and `p` otherwise, so users cannot choose
+`toast_tuple_target` setting. New ordinary columns inherit
+`pg_attribute.attstorage` from their declared type. Chunk payload columns
+use plain storage. Users still cannot choose
 the PostgreSQL `PLAIN`/`EXTERNAL`/`MAIN`/`EXTENDED` behavior through column
 storage options.
 

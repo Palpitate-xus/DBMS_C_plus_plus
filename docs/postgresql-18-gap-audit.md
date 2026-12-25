@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="toast-catalog-20261225"></a>
+
+## 2026-12-25 · 普通表的大字段存储和索引
+
+[PostgreSQL 18.6 的堆表实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/heap/heapam_handler.c#L2039-L2083)根据列类型、最大长度、空值位图和字节对齐判断一行是否可能超过阈值。[建表代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/toasting.c)登记分块表、索引和依赖。[SQLite](https://sqlite.org/fileformat.html#cell_payload_overflow_pages)将溢出的内容存入相连的页面。[DuckDB 的字符串存储](https://github.com/duckdb/duckdb/blob/v1.4.0/src/storage/compression/string_uncompressed.cpp)也会单独处理过长的字符串。
+
+本库保留已有的分块文件和 B+ 树，按 PostgreSQL 的目录规则给两者分配编号。普通表、行类型、数组、辅助表和辅助索引有各自的身份。按顺序创建整型表、含文本列的表和整型表，两库现在都得到 16384、16387、16392。上轮四组协议测试中的 105 条来源表编号差异消失。[测试与恢复](test-report.md#toast-catalog-20261225) · [性能对照](performance-report-2026-10-30.md#toast-catalog-20261225)
+
+**仍有差距**　辅助表登记覆盖普通的非临时堆表，大小估算按 UTF-8 和 8 KiB 页计算。实际分块格式、压缩和存储策略仍有[已知差异](issue-sto-06-toast-format-audit.md)。尚未实现通过 SQL 直接扫描所有分块，`pg_index` 的向量列也未补齐。带主键的表还会因约束对象分配顺序不同而出现编号差异。跨数据库的编号分配和完整的导出恢复仍待验证。`CAT-04`、`PROTO-04` 和 `STO-06` 均保持部分完成。
+
 <a id="table-types-20261225"></a>
 
 ## 2026-12-25 · 普通表的类型和外键列数

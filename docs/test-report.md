@@ -2,6 +2,75 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="toast-catalog-20261225"></a>
+
+## 2026-12-25 · 大字段存储表和索引
+
+**本轮 2140 个测试程序通过 2115 个，失败 25 个。** C++ 通过 1221/1224，命令行通过 4/4，Python 通过 890/912。另有 512 条 SQL 与 PostgreSQL 18.6 逐条对照，全部通过。与[上轮](#table-types-20261225)相比，两个旧程序恢复通过，新增的两个程序也通过了。没有新增失败程序。失败程序的数量不能直接当成独立缺陷数。
+
+测试使用 `0180407f` 的生产代码。该项在全量回归中通过后，又加强了[大字段目录测试](../tests/toast_catalog_protocol_e2e_test.py)中的日志模式切换和回滚检查，单独在本库和 PostgreSQL 18.6 上重跑均通过。加强后的版本没有重复计入总数。
+
+### 哪些差异消失了
+
+在新建的 PostgreSQL 18.6 实例上也运行了下列 5 组测试，全部符合原有预期。这些请求属于上面的 Python 程序，不另加到总数里。逐个请求检查失败序号，消失的 117 条差异都只涉及客户端收到的来源表编号。测试保留原来的编号和列信息比较。
+
+| 协议测试 | 请求数 | 上轮失败 | 本轮失败 | PostgreSQL 18.6 失败 |
+| --- | ---: | ---: | ---: | ---: |
+| float8_output | 489 | 102 | 0 | 0 |
+| cte_window_owner | 747 | 3 | 0 | 0 |
+| derived_with_dispatch | 139 | 0 | 0 | 0 |
+| nested_window_projection | 325 | 0 | 0 | 0 |
+| array_constructor_typmod | 630 | 18 | 6 | 0 |
+| 合计 | 2330 | 123 | 6 | 0 |
+
+浮点输出组的来源表从 16390 变为 16394，窗口组从 16387 变为 16389。数组组剩余的第 63、64、98、99 条在报错前发送的列信息和消息顺序不同。第 561、581 条中，`COALESCE` 返回字符数组，执行阶段的长度修饰符为 -1，预期为 8。
+
+<details>
+<summary>查看仍失败的 25 个程序</summary>
+
+3 个 C++ 程序 `factorial_signature`、`interval_extract_semantics`、`returning_declaration_api` 的失败日志与上轮逐字节相同。
+
+22 个 Python 程序的文件名为下列前缀加 `_protocol_e2e_test.py`。去除随机模式名后，除上面的数组组外，另外 21 个程序的末条失败信息与上轮相同。[COPY 取消测试](../tests/copy_protocol_e2e_test.py#L910)再次收到 `57014` 后等待就绪超时。仍遵守[此前暂缓的范围](deferred-scope.md)。
+
+- `array_concat_implicit_typmod`
+- `array_constructor_typmod`
+- `bind_portal_lifecycle`
+- `bit_array_cast`
+- `bit_common_type`
+- `cast_declaration_modifier`
+- `character_array_constructor`
+- `copy`
+- `enum_array_catalog`
+- `factorial_signature`
+- `interval_cast_context`
+- `interval_division`
+- `interval_extract_semantics`
+- `name_binary_result`
+- `quantified_query_demand`
+- `sequence_duplicate_sqlstate`
+- `temporal_cast_descriptor`
+- `temporal_value_cast`
+- `timetz_binary_result`
+- `values_bit_result`
+- `values_character_result`
+- `values_declaration`
+
+</details>
+
+### 建表、改表和恢复
+
+- 连续创建 17 张表及执行后续增列、删列、改名、移动和删除操作，逐步查询表和辅助表编号，两库结果一致。UTF-8 下单列 `varchar(501)` 无需辅助表，`varchar(502)` 需要。一个 `varchar(500)` 前面加整型时无需辅助表，加 8 字节整数时需要。
+- [目录和协议测试](../tests/toast_catalog_protocol_e2e_test.py)检查 `pg_class`、`pg_attribute`、`pg_depend`、`pg_index` 的受支持列、`regclass` 和 `pg_get_indexdef`。切换日志模式、回滚、改名、跨模式移动、删表回滚后核对 32000 个字符，另在本库强制停机后重启核对。
+- [故障恢复测试](../tests/toast_catalog_recovery_e2e_test.py)在离线副本上分别删除辅助表、索引、两者各一列和两条依赖。6 次均以状态 1 退出并报告 `XX001`，三份受检文件保持原样。模拟完整旧目录，复查 20000 个字符并在另一次未提交建表时强制停机。恢复后没有残留的表或索引，同名建表和再次重启通过。
+- 在两库分别创建带主键和级联外键的两张宽表。删除整个模式后回滚到保存点，目录编号和父子表数据均恢复。删除父行后子行也被删除。再删除整个模式，本库重启后未发现这些表或索引。
+- 实际使用 `206e9d35` 创建三张表，分别保留和移除计数文件后用新版打开。两次都保留 16384、16387、16390 和原行类型编号。两张宽表得到 16393、16395 两个辅助表编号，整型表仍为 0。修改整数列再重启，原有 25000 个字符逐字相同。
+
+### 仍能复现的差距
+
+在独立空库中创建 `demo(id integer PRIMARY KEY, s text)`，本库的辅助表和主键索引编号为 16387 和 16389，PostgreSQL 为 16388 和 16390。另一次空库中创建 `sample(s text)` 再切到 `UNLOGGED`，两边都保留原表编号 16384，新的辅助表编号分别是 16390 和 16392。切换后会重建关联对象，但尚未复现 PostgreSQL 重写表时创建的全部中间对象。`SELECT * FROM pg_index` 仍会返回 `0A000`。
+
+[使用示例](MANUAL.md#toast-catalog-20261225) · [升级说明](PACKAGING.md#toast-catalog-20261225) · [性能测试](performance-report-2026-10-30.md#toast-catalog-20261225)
+
 <a id="table-types-20261225"></a>
 
 ## 2026-12-25 · 表类型、故障恢复和外键定义

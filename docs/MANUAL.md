@@ -4,6 +4,25 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="toast-catalog-20261225"></a>
+
+## 查看长文本的存储表和索引
+
+普通表中可能放不下一整行时，数据库会为大字段登记一张辅助表，通常称为 TOAST 表。建表时就能查到它，此时表里可以还没有数据。通过原表的 `reltoastrelid` 查找辅助表。值为 0 表示没有登记辅助表。
+
+```sql
+CREATE TABLE articles(id integer, body text);
+SELECT oid, reltoastrelid FROM pg_class WHERE oid = 'articles'::regclass::oid;
+SELECT relname, relkind FROM pg_class
+WHERE oid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'articles'::regclass::oid);
+SELECT indexrelid, indisunique, indisprimary FROM pg_index
+WHERE indrelid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'articles'::regclass::oid);
+```
+
+辅助表属于 `pg_toast` 模式，`relkind` 为 `t`。它的索引用大字段编号和分块序号定位内容。读取正文时仍用 `SELECT body FROM articles`。请按列名查询 `pg_index`，当前尚不支持其中的全部列。
+
+改表名或移动到其他模式时，以上编号保持不变。切换 `LOGGED` 和 `UNLOGGED` 时，原表编号保留，辅助表和索引会换新编号。删表时三者一起删除。[升级注意事项](PACKAGING.md#toast-catalog-20261225) · [测试范围](test-report.md#toast-catalog-20261225)
+
 <a id="table-types-20261225"></a>
 
 ## 按表名查看行类型
