@@ -9750,22 +9750,22 @@ StmtPtr SQLParser::parseCreateIndex(const std::vector<std::string>& tokens, size
                 static_cast<LiteralExpr*>(elem.expr.get())->value = std::move(source);
             } else {
                 elem.column = parseRoutineIdentifier(tokens[pos++]);
-                if (pos < tokens.size() && toLower(tokens[pos]) == "collate") {
-                    ++pos;
-                    if (pos < tokens.size()) elem.collation = tokens[pos++];
-                }
-                if (pos < tokens.size() && tokens[pos] != "," && tokens[pos] != ")" &&
-                    toLower(tokens[pos]) != "asc" && toLower(tokens[pos]) != "desc" &&
-                    toLower(tokens[pos]) != "nulls") {
-                    elem.opclass = tokens[pos++];
-                }
-                if (pos < tokens.size() && toLower(tokens[pos]) == "asc") { elem.ascending = true; ++pos; }
-                else if (pos < tokens.size() && toLower(tokens[pos]) == "desc") { elem.ascending = false; ++pos; }
-                if (pos + 1 < tokens.size() && toLower(tokens[pos]) == "nulls" &&
-                    (toLower(tokens[pos + 1]) == "first" || toLower(tokens[pos + 1]) == "last")) {
-                    elem.nullsFirst = (toLower(tokens[pos + 1]) == "first");
-                    pos += 2;
-                }
+            }
+            if (pos < tokens.size() && toLower(tokens[pos]) == "collate") {
+                ++pos;
+                if (pos < tokens.size()) elem.collation = tokens[pos++];
+            }
+            if (pos < tokens.size() && tokens[pos] != "," && tokens[pos] != ")" &&
+                toLower(tokens[pos]) != "asc" && toLower(tokens[pos]) != "desc" &&
+                toLower(tokens[pos]) != "nulls") {
+                elem.opclass = tokens[pos++];
+            }
+            if (pos < tokens.size() && toLower(tokens[pos]) == "asc") { elem.ascending = true; ++pos; }
+            else if (pos < tokens.size() && toLower(tokens[pos]) == "desc") { elem.ascending = false; elem.nullsFirst = true; ++pos; }
+            if (pos + 1 < tokens.size() && toLower(tokens[pos]) == "nulls" &&
+                (toLower(tokens[pos + 1]) == "first" || toLower(tokens[pos + 1]) == "last")) {
+                elem.nullsFirst = (toLower(tokens[pos + 1]) == "first");
+                pos += 2;
             }
             stmt->columns.push_back(std::move(elem));
             if (pos < tokens.size() && tokens[pos] == ",") ++pos;

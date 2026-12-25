@@ -1517,11 +1517,13 @@ public:
         std::string name;
         std::string accessMethod; // btree, hash, composite, gin, gist, brin, spgist, ...
         std::string key;          // column, expression, or composite name
+        std::string ordering;     // optional B-tree indoption digits, one per key
     };
     bool registerIndexName(const std::string& dbname, const std::string& tablename,
                            const std::string& indexName,
                            const std::string& accessMethod,
-                           const std::string& key);
+                           const std::string& key,
+                           const std::string& ordering = {});
     std::optional<NamedIndexInfo> getNamedIndex(const std::string& dbname,
                                                  const std::string& tablename,
                                                  const std::string& indexName) const;

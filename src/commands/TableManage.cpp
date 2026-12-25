@@ -13403,6 +13403,39 @@ bool consumeUniqueIndexMetadataPrefix(std::string& definition) {
     return true;
 }
 
+// The original three fields remain unchanged for default ordering.
+// A fourth field is needed for mixed directions and explicit NULL placement.
+bool validIndexOrdering(std::string_view method, std::string_view ordering) {
+    return (method == "btree" || method == "composite") && !ordering.empty() &&
+           ordering.find_first_not_of("0123") == std::string_view::npos;
+}
+
+bool parseNamedIndex(std::string_view line, StorageEngine::NamedIndexInfo& entry) {
+    const auto first = line.find('\t');
+    if (!first || first == line.npos) return false;
+    const auto second = line.find('\t', first + 1);
+    if (second == line.npos || second == first + 1) return false;
+    entry.name = line.substr(0, first);
+    entry.accessMethod = line.substr(first + 1, second - first - 1);
+    line.remove_prefix(second + 1);
+    const auto end = line.find('\t');
+    entry.key = line.substr(0, end);
+    if (entry.key.empty()) return false;
+    entry.ordering.clear();
+    if (end == line.npos) return true;
+    line.remove_prefix(end + 1);
+    if (line.substr(0, 3) != "O1:" || !validIndexOrdering(entry.accessMethod, line.substr(3)))
+        return false;
+    entry.ordering = line.substr(3);
+    return true;
+}
+
+void writeNamedIndex(std::ostream& out, const StorageEngine::NamedIndexInfo& entry) {
+    out << entry.name << '\t' << entry.accessMethod << '\t' << entry.key;
+    if (!entry.ordering.empty()) out << "\tO1:" << entry.ordering;
+    out << '\n';
+}
+
 std::string_view secondaryIndexMetadataKey(std::string_view definition) {
     if (definition.substr(0, 5) == "EXPR:") {
         definition.remove_prefix(5);
@@ -13419,7 +13452,9 @@ bool StorageEngine::registerIndexName(const std::string& dbname,
                                       const std::string& tablename,
                                       const std::string& indexName,
                                       const std::string& accessMethod,
-                                      const std::string& key) {
+                                      const std::string& key,
+                                      const std::string& ordering) {
+    if (!ordering.empty() && !validIndexOrdering(accessMethod, ordering)) return false;
     if (indexName.empty() || tablename.empty() || accessMethod.empty() || key.empty() ||
         indexName.find_first_of("\t\r\n") != std::string::npos ||
         accessMethod.find_first_of("\t\r\n") != std::string::npos ||
@@ -13431,19 +13466,15 @@ bool StorageEngine::registerIndexName(const std::string& dbname,
     const auto path = namedIndexMetaPath(*this, dbname, tablename);
     if (!readIndexMetadata(path, contents)) return false;
     std::istringstream in(contents);
-    std::string name;
-    while (std::getline(in, name, '\t')) {
+    std::string line;
+    while (std::getline(in, line)) {
         NamedIndexInfo entry;
-        entry.name = name;
-        if (!std::getline(in, entry.accessMethod, '\t') ||
-            !std::getline(in, entry.key)) return false;
+        if (!parseNamedIndex(line, entry)) return false;
         if (entry.name != indexName) entries.push_back(std::move(entry));
     }
-    entries.push_back({indexName, accessMethod, key});
+    entries.push_back({indexName, accessMethod, key, ordering});
     std::ostringstream serialized;
-    for (const auto& entry : entries) {
-        serialized << entry.name << '\t' << entry.accessMethod << '\t' << entry.key << '\n';
-    }
+    for (const auto& entry : entries) writeNamedIndex(serialized, entry);
     return writeIndexMetadata(path, serialized.str());
 }
 
@@ -13451,9 +13482,12 @@ std::optional<StorageEngine::NamedIndexInfo> StorageEngine::getNamedIndex(
     const std::string& dbname, const std::string& tablename,
     const std::string& indexName) const {
     const auto path = namedIndexMetaPath(*this, dbname, tablename);
-    const auto readEntry = [](std::istream& input, NamedIndexInfo& entry) {
-        return std::getline(input, entry.name, '\t') && std::getline(input, entry.accessMethod, '\t') &&
-               std::getline(input, entry.key);
+    std::string line;
+    const auto readEntry = [&](std::istream& input, NamedIndexInfo& entry) {
+        if (!std::getline(input, line)) return false;
+        if (!parseNamedIndex(line, entry))
+            throw DbError("XX001", "invalid index name metadata");
+        return true;
     };
     // A cold name lookup can stream directly. Stat is needed only when the
     // same metadata path is still in this reader's small working set.
@@ -13502,21 +13536,17 @@ bool StorageEngine::unregisterIndexName(const std::string& dbname,
     if (!readIndexMetadata(path, contents)) return false;
     std::istringstream in(contents);
     std::vector<NamedIndexInfo> entries;
-    std::string name;
+    std::string line;
     bool removed = false;
-    while (std::getline(in, name, '\t')) {
+    while (std::getline(in, line)) {
         NamedIndexInfo entry;
-        entry.name = name;
-        if (!std::getline(in, entry.accessMethod, '\t') ||
-            !std::getline(in, entry.key)) return false;
+        if (!parseNamedIndex(line, entry)) return false;
         if (entry.name == indexName) { removed = true; continue; }
         entries.push_back(std::move(entry));
     }
     if (!in && entries.empty() && !removed) return false;
     std::ostringstream serialized;
-    for (const auto& entry : entries) {
-        serialized << entry.name << '\t' << entry.accessMethod << '\t' << entry.key << '\n';
-    }
+    for (const auto& entry : entries) writeNamedIndex(serialized, entry);
     if (!writeIndexMetadata(path, serialized.str())) return false;
     return removed;
 }
@@ -22116,14 +22146,10 @@ DBStatus StorageEngine::stageReindexAuxiliaryIndexes(
         std::istringstream named(names);
         std::string line;
         while (std::getline(named, line)) {
-            const auto first = line.find('\t');
-            const auto second = first == std::string::npos ? first : line.find('\t', first + 1);
-            if (first == std::string::npos || second == std::string::npos || first == 0 ||
-                second <= first + 1 || second + 1 == line.size() || line.find('\t', second + 1) != std::string::npos)
-                return DBStatus::CORRUPTED_DATA;
-            const auto method = line.substr(first + 1, second - first - 1);
-            if (method == "btree" || method == "composite") continue;
-            if (!add(method, line.substr(second + 1))) return DBStatus::CORRUPTED_DATA;
+            NamedIndexInfo entry;
+            if (!parseNamedIndex(line, entry)) return DBStatus::CORRUPTED_DATA;
+            if (entry.accessMethod == "btree" || entry.accessMethod == "composite") continue;
+            if (!add(entry.accessMethod, entry.key)) return DBStatus::CORRUPTED_DATA;
         }
         if (named.bad()) return DBStatus::IO_ERROR;
     }
@@ -25635,18 +25661,9 @@ static std::optional<bool> relationClaimsFile(
     }
     std::istringstream names(contents);
     while (std::getline(names, line)) {
-        const auto first = line.find('\t');
-        const auto second = first == std::string::npos ? first : line.find('\t', first + 1);
-        if (first == std::string::npos || first == 0 || second == std::string::npos ||
-            second <= first + 1 || second + 1 == line.size() ||
-            line.find('\t', second + 1) != std::string::npos) {
-            return std::nullopt;
-        }
-        const std::string_view entry(line);
-        if (entry.substr(first + 1, second - first - 1) == method &&
-            entry.substr(second + 1) == key) {
-            return true;
-        }
+        StorageEngine::NamedIndexInfo entry;
+        if (!parseNamedIndex(line, entry)) return std::nullopt;
+        if (entry.accessMethod == method && entry.key == key) return true;
     }
     return false;
 }
@@ -28483,18 +28500,15 @@ DBStatus StorageEngine::alterTableRenameColumn(const std::string& dbname,
     }
     const auto namedStatus = stageLines(namedIndexMetaPath(*this, dbname, tablename),
         [&](std::string& line) {
-            const auto first = line.find('\t');
-            const auto second = first == std::string::npos ? first : line.find('\t', first + 1);
-            if (first == std::string::npos || second == std::string::npos ||
-                first == 0 || second <= first + 1 || second + 1 >= line.size() ||
-                line.find('\t', second + 1) != std::string::npos)
-                return DBStatus::CORRUPTED_DATA;
-            const auto method = std::string_view(line).substr(first + 1, second - first - 1);
-            const auto key = line.substr(second + 1);
+            NamedIndexInfo entry;
+            if (!parseNamedIndex(line, entry)) return DBStatus::CORRUPTED_DATA;
+            const auto& method = entry.accessMethod;
+            const auto& key = entry.key;
+            const size_t keyPosition = entry.name.size() + method.size() + 2;
             if (method == "btree") {
                 const auto renamed = renamedBtreeKeys.find(key);
                 if (renamed != renamedBtreeKeys.end()) {
-                    line.replace(second + 1, std::string::npos, renamed->second);
+                    line.replace(keyPosition, key.size(), renamed->second);
                     return DBStatus::OK;
                 }
             }
@@ -28505,7 +28519,7 @@ DBStatus StorageEngine::alterTableRenameColumn(const std::string& dbname,
                 [&](const auto& kind) { return kind.first == method; });
             if (family == fileKinds.end()) return DBStatus::CORRUPTED_DATA;
             renameSimple[static_cast<size_t>(family - fileKinds.begin())] = true;
-            line.replace(second + 1, std::string::npos, newName);
+            line.replace(keyPosition, key.size(), newName);
             return DBStatus::OK;
         });
     if (namedStatus != DBStatus::OK) return namedStatus;

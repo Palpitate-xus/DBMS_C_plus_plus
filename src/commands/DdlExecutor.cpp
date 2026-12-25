@@ -10193,6 +10193,15 @@ bool DdlExecutor::executeCreateIndex(const CreateIndexStmt* stmt, Session& s) {
             return true;
         }
     }
+    std::string ordering;
+    if (am.empty() || am == "btree") {
+        for (const auto& key : stmt->columns) {
+            if (!key.collation.empty() || !key.opclass.empty())
+                throw DbError("0A000", "explicit index collations and operator classes are not supported");
+            ordering += static_cast<char>('0' + (key.ascending ? 0 : 1) + (key.nullsFirst ? 2 : 0));
+        }
+        if (ordering.find_first_not_of('0') == std::string::npos) ordering.clear();
+    }
     // The named tuple layout also supports exactly one key. Partial
     // uniqueness must coexist with another index on the same column.
     const bool namedBtree = colnames.size() > 1 || (stmt->unique && !whereCondition.empty());
@@ -10301,7 +10310,7 @@ bool DdlExecutor::executeCreateIndex(const CreateIndexStmt* stmt, Session& s) {
         else if (physicalMethod == "fulltext") g_engine.dropFullTextIndex(s.currentDB, tname, physicalKey);
         else g_engine.dropIndex(s.currentDB, tname, physicalKey);
     };
-    if (!g_engine.registerIndexName(s.currentDB, tname, idxName, physicalMethod, physicalKey)) {
+    if (!g_engine.registerIndexName(s.currentDB, tname, idxName, physicalMethod, physicalKey, ordering)) {
         discardCreatedIndex();
         std::cout << "CREATE INDEX failed: cannot persist index metadata" << std::endl;
         return true;
@@ -10433,7 +10442,7 @@ bool DdlExecutor::executeReindexIndex(const std::string& spelling, Session& s) {
         if (!g_engine.tableExists(s.currentDB, physical))
             throw DbError("XX001", "index owner storage is missing");
 
-        StorageEngine::NamedIndexInfo target{relation->relname, "primary", {}};
+        StorageEngine::NamedIndexInfo target{relation->relname, "primary", {}, {}};
         if (!index->primary) {
             const auto named = g_engine.getNamedIndex(s.currentDB, physical, relation->relname);
             if (!named || !relation->relam ||
