@@ -45,6 +45,21 @@ def check_bounds(test):
         test.query('DROP SEQUENCE sr_bound')
 
 
+def check_catalog(test, name):
+    # The generator's AS type does not narrow the sequence row.
+    test.query(f"SELECT relnatts,relkind FROM pg_class WHERE oid='{name}'::regclass",
+               [['3', 'S']], [21, 18])
+    test.query("SELECT attname,attnum,atttypid,attlen,attbyval,attalign,attstorage,attnotnull,"
+               "attidentity,attgenerated,attcollation,atttypmod,attstattarget FROM pg_attribute "
+               f"WHERE attrelid='{name}'::regclass AND attnum>0 ORDER BY attnum",
+               [['last_value', '1', '20', '8', 't', 'd', 'p', 't', '', '', '0', '-1', None],
+                ['log_cnt', '2', '20', '8', 't', 'd', 'p', 't', '', '', '0', '-1', None],
+                ['is_called', '3', '16', '1', 't', 'c', 'p', 't', '', '', '0', '-1', None]],
+               [19, 21, 26, 21, 16, 18, 18, 16, 18, 18, 26, 23, 21])
+    test.query("SELECT count(*) FROM pg_attribute a JOIN pg_class c ON a.attrelid=c.oid "
+               f"WHERE c.oid='{name}'::regclass AND a.attnum>0", [['3']], [20])
+
+
 def main():
     test = Review('sequence_relation')
     q = test.query
@@ -52,6 +67,7 @@ def main():
     read = 'SELECT last_value,is_called FROM sr_read'
     try:
         q('CREATE SEQUENCE sr_read START 21 INCREMENT 3 CACHE 4')
+        check_catalog(test, 'sr_read')
         q('SELECT * FROM sr_read', [['21', '0', 'f']], [20, 20, 16])
         q(read, [['21', 'f']], [20, 16])
         q('SELECT * FROM sr_read LIMIT 0', [], [20, 20, 16])
@@ -113,6 +129,7 @@ def main():
         q('DROP ROLE ' + role)
         q('RESET search_path')
         q('CREATE TEMP SEQUENCE sr_read START 55')
+        check_catalog(test, 'pg_temp.sr_read')
         q(read, [['55', 'f']], [20, 16])
         q('SELECT last_value FROM public.sr_read', [['30']], [20])
         q('DROP SEQUENCE pg_temp.sr_read')
@@ -127,6 +144,7 @@ def main():
             test.sock = test.server['sock']
         q(read, [['101', 'f']], [20, 16])
         q("SELECT nextval('sr_read')", [['101']], [20])
+        check_catalog(test, 'public.sr_read')
         q(read, [['110', 't']], [20, 16])
         q('DROP SEQUENCE sr_read')
         q(read, state='42P01')
@@ -152,7 +170,16 @@ def main():
             wanted = (expected, [], state, labels, None, oids)
             test.record(sql, actual == wanted, actual, wanted)
         q('DROP SEQUENCE sr_limit')
-        test.complete(111)
+        q('CREATE SEQUENCE sr_small AS smallint START 3')
+        check_catalog(test, 'sr_small')
+        q('ALTER SEQUENCE sr_small RENAME TO sr_renamed')
+        check_catalog(test, 'sr_renamed')
+        q('DROP SEQUENCE sr_renamed')
+        q('CREATE TABLE sr_identity(id integer GENERATED ALWAYS AS IDENTITY)')
+        check_catalog(test, 'sr_identity_id_seq')
+        q('DROP TABLE sr_identity')
+        q("SELECT count(*) FROM pg_class WHERE relname='sr_identity_id_seq'", [['0']], [20])
+        test.complete(135)
     finally:
         test.close()
 

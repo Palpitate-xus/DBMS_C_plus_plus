@@ -32,6 +32,7 @@
 #include "commands/SequenceStorageName.h"
 #include "commands/SequencePrivilege.h"
 #include "catalog/PgSequenceCatalog.h"
+#include "catalog/SequenceAttributes.h"
 #include "commands/VacuumFullBackup.h"
 #include "common/DbError.h"
 #include "common/DatabaseMetadataWrite.h"
@@ -49364,16 +49365,6 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                             viewExists(dbname, requested.name))
                             continue;
                         description.sequenceOid = relation.oid;
-                        description.columns = {{"last_value", "bigint", false, 0, 20},
-                                               {"log_cnt", "bigint", false, 0, 20},
-                                               {"is_called", "boolean", false, 0, 16}};
-                        for (size_t i = 0; i < description.columns.size(); ++i) {
-                            auto& column = description.columns[i];
-                            column.typeMetadata = metadata.datumType(column.type, column.typeOid);
-                            column.physicalRelationOid = relation.oid;
-                            column.physicalAttributeNumber = static_cast<int16_t>(i + 1);
-                        }
-                        return description;
                     }
                     // The snapshot owns the rows for the entire bind. Only
                     // order this relation's visible columns, without copying
@@ -49384,6 +49375,16 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                             attributes.push_back(&attribute);
                     std::sort(attributes.begin(), attributes.end(),
                         [](const auto* a, const auto* b) { return a->attnum < b->attnum; });
+                    if (description.sequenceOid) {
+                        if (attributes.size() != sequence_attributes::fields.size() ||
+                            relation.relnatts != static_cast<int16_t>(attributes.size()))
+                            throw DbError("XX001", "incomplete sequence relation");
+                        for (size_t i = 0; i < attributes.size(); ++i) {
+                            sequence_attributes::validate(*attributes[i]);
+                            if (attributes[i]->attnum != static_cast<int16_t>(i + 1))
+                                throw DbError("XX001", "invalid sequence column order");
+                        }
+                    }
                     for (const auto* row : attributes) {
                         const auto& attribute = *row;
                         std::string typeName = "unknown";
@@ -49428,6 +49429,14 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                         description.columns.push_back({attribute.attname, typeName,
                             attribute.attgenerated != '\0', attribute.attidentity, attribute.atttypid, attribute.atttypmod,
                             physicalDatum(attribute)});
+                    }
+                    if (description.sequenceOid) {
+                        for (size_t i = 0; i < attributes.size(); ++i) {
+                            auto& column = description.columns[i];
+                            column.physicalRelationOid = relation.oid;
+                            column.physicalAttributeNumber = attributes[i]->attnum;
+                        }
+                        return description;
                     }
                     if(schema=="pg_catalog" && relation.relname=="pg_sequence") {
                         sequence_catalog::validateReadDeclaration(catalog);

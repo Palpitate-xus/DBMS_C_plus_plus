@@ -1,4 +1,5 @@
 #include "catalog/SystemAttributeDeclaration.h"
+#include "catalog/SequenceAttributes.h"
 #include "catalog/BuiltinTypeProperties.h"
 #include "catalog/SystemCatalogCollation.h"
 #include "catalog.h"
@@ -392,6 +393,36 @@ static bool writeCatalogFileAtomically(
 // ============================================================================
 
 namespace {
+// Before sequence columns were stored, sequences had relnatts=0 and
+// only negative system attributes. Normalize that exact shape in memory
+// for cold readers too. Never fill gaps in a partially populated row.
+void loadSequenceColumns(std::vector<PgClassRow>& relations, std::vector<PgAttributeRow>& attributes) {
+    std::unordered_map<Oid, unsigned> seen;
+    for (const auto& relation : relations)
+        if (relation.relkind == 'S') seen.emplace(relation.oid, 0);
+    if (seen.empty()) return;
+    for (const auto& column : attributes) {
+        if (column.attnum < 0) continue;
+        const auto it = seen.find(column.attrelid);
+        if (it == seen.end()) continue;
+        sequence_attributes::validate(column);
+        const unsigned bit = 1u << (column.attnum - 1);
+        if (it->second & bit) throw DbError("XX001", "duplicate sequence column");
+        it->second |= bit;
+    }
+    constexpr int16_t count = sequence_attributes::fields.size();
+    for (auto& relation : relations) {
+        if (relation.relkind != 'S') continue;
+        const auto mask = seen.at(relation.oid);
+        if (!relation.relnatts && !mask) {
+            sequence_attributes::append(relation.oid, attributes);
+            relation.relnatts = count;
+        } else if (relation.relnatts != count || mask != (1u << count) - 1) {
+            throw DbError("XX001", "incomplete sequence column declaration");
+        }
+    }
+}
+
 void upgradeLegacyAttributeLengths(std::vector<PgAttributeRow>& attributes,
     const std::vector<PgTypeRow>& types, const std::unordered_map<Oid,size_t>& index) {
     struct LegacyLength {Oid oid;const char* name;int16_t stored;int16_t logical;};
@@ -1137,8 +1168,12 @@ Oid CatalogManager::createClass(const PgClassRow& row) {
     Oid oid = (row.oid != INVALID_OID) ? row.oid : oidGen_->allocate();
     PgClassRow r = row;
     r.oid = oid;
-    const auto systemFields=systemAttributesMaterialized_ && system_attributes::eligible(r.relkind)
+    auto systemFields=systemAttributesMaterialized_ && system_attributes::eligible(r.relkind)
         ?system_attributes::declarations(oid,types_):std::vector<PgAttributeRow>{};
+    if (r.relkind == 'S') {
+        r.relnatts = sequence_attributes::fields.size();
+        sequence_attributes::append(oid, systemFields);
+    }
     size_t idx = classes_.size();
     classes_.push_back(r);
     persistence_->reuse.relations.change();
@@ -4353,6 +4388,7 @@ void CatalogManager::loadAllLocked() {
     // No files/OIDs are changed by a cold read, and cached dirty edits remain
     // observable: snapshots themselves never normalize caller-owned changes.
     upgradeLegacyAttributeLengths(attributes_,types_,typeByOid_);
+    loadSequenceColumns(classes_, attributes_);
     if(systemAttributesExpected)system_attributes::validateAll(classes_,attributes_,types_);
     if(systemCatalogCollationsExpected)system_catalog_collation::validate(classes_,attributes_,types_);
     // Mutable catalogs compare their rows with the loaded image before they

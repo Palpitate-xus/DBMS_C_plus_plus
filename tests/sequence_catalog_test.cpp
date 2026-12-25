@@ -9,6 +9,8 @@
 #include "test_utils.h"
 #include <algorithm>
 #include <iostream>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 
 extern dbms::StorageEngine g_engine;
@@ -90,6 +92,43 @@ int main() {
         const auto copied=g_engine.dbPath(database)/"catalog-check-copy";
         std::filesystem::copy(g_engine.dbPath(database)/"pg_catalog",copied,std::filesystem::copy_options::recursive);
         CatalogManager control(copied.string(),false);
+        const auto sequence = control.getClass(originalOid);
+        const auto fields = control.findAttributesByNum(originalOid);
+        need(sequence && sequence->relkind == 'S' && sequence->relnatts == 3 &&
+             fields.size() == 3, "stored identity sequence has three columns");
+        need(fields[0].attname == "last_value" && fields[0].atttypid == 20 &&
+             fields[1].attname == "log_cnt" && fields[1].atttypid == 20 &&
+             fields[2].attname == "is_called" && fields[2].atttypid == 16,
+             "generator type does not change the catalog row");
+        const auto readFile = [&](const char* name) {
+            std::ifstream input(copied / name, std::ios::binary);
+            need(input.good(), "read isolated catalog file");
+            return std::string(std::istreambuf_iterator<char>(input), {});
+        };
+        need(control.replaceAttributes(originalOid, {}) && control.persistAll(), "legacy zero-column fixture");
+        const auto classes = readFile("pg_class.cat");
+        const auto columns = readFile("pg_attribute.cat");
+        const auto legacy = CatalogManager::readMetadataSnapshot(copied.string(), false);
+        need(std::count_if(legacy.attributes.begin(), legacy.attributes.end(), [&](const auto& field) {
+            return field.attrelid == originalOid && field.attnum > 0;
+        }) == 3, "reconstruct the complete legacy row");
+        need(readFile("pg_class.cat") == classes && readFile("pg_attribute.cat") == columns,
+             "cold metadata read leaves old files unchanged");
+        const auto reject = [&](std::vector<PgAttributeRow> broken) {
+            need(control.replaceAttributes(originalOid, broken) && control.persistAll(), "isolated corrupt fixture");
+            bool corrupt = false;
+            try { (void)CatalogManager::readMetadataSnapshot(copied.string(), false); }
+            catch (const DbError& error) { corrupt = error.sqlState() == "XX001"; }
+            need(corrupt, "reject an incomplete or inconsistent sequence declaration");
+        };
+        reject({fields[0], fields[1]});
+        auto wrongType = fields;
+        wrongType[0].atttypid = 23;
+        reject(wrongType);
+        auto nullable = fields;
+        nullable[2].attnotnull = false;
+        reject(nullable);
+        need(control.replaceAttributes(originalOid, fields) && control.persistAll(), "restore sequence fixture");
         need(control.dropClass(2224),"owned isolated missing-declaration control");rejected=false;
         try{(void)sequence_catalog::bootstrapRelation(control,true);}catch(const DbError& error){rejected=error.sqlState()=="XX001";}
         need(rejected,"published catalog cannot be silently recreated when missing");
