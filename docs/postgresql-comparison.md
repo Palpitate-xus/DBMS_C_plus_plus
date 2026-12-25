@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-25 · 同名函数、参数类型和错误码
+
+`initcap` 和 `sqrt` 会按参数类型选择函数。普通查询中，`ascii('abc') FILTER (WHERE true)` 现在报 `42809`，`sqrt(-1) LIMIT 0` 报 `2201F`。在 271 条查询和 25 条准备语句中，旧版与 PostgreSQL 18.6 有 86 处差异，新版全部一致。
+
+单独检查自定义域时仍有差异。比如给 `integer` 定义一个域，再查询该域的值，客户端可能收到文本列的类型编号 `25`，PostgreSQL 返回整数的编号 `23`。程序按列类型解码时需要留意这一点。[测试范围和未解决的问题](test-report.md#scalar-lookup-20261225) · [示例](MANUAL.md#scalar-lookup-20261225)
+
 ## 2026-12-25 · 拆分、替换、反转和重复字符串
 
 `repeat`、`split_part`、`translate`、`reverse` 现在按参数类型和数量选择函数。没有匹配的自定义函数时，`repeat('a', 2::bigint)` 和 `reverse(13)` 在两个库都报 `42883`，即使加上 `LIMIT 0` 也会检查参数。若存在可见的 `repeat(text, bigint)`，以 `bigint` 列传入次数时可选中该函数。`reverse(bytea)` 返回二进制数据。

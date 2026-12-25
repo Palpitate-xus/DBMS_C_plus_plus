@@ -4,6 +4,23 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="scalar-lookup-20261225"></a>
+
+## 统一英文大小写，计算平方根
+
+```sql
+SELECT initcap('hi THERE') AS title, sqrt(81) AS side;
+SELECT count(*) FILTER (WHERE true) AS n;
+```
+
+第一条返回 `Hi There` 和 `9`。第二条返回 `1`。`FILTER` 用来挑选参与汇总的行，例如只统计已付款的订单。写成 `ascii('abc') FILTER (WHERE true)` 会报 `42809`，因为 `ascii` 每次只处理一个值。
+
+- `initcap` 接受一个文本参数。`initcap(2)` 在没有匹配的自定义函数时会报 `42883`。
+- `sqrt(81)` 返回双精度浮点数。需要十进制结果时可以写 `sqrt(81::numeric)`。负数常量 `sqrt(-1)` 在普通查询中会报 `2201F`，即使加上 `LIMIT 0` 也是如此。
+- 同名函数的参数类型会影响选择。比如你定义了 `repeat(text, text)`，`repeat('x', '2')` 就可能调用它。要明确选用内置函数，可写 `pg_catalog.repeat('x', 2)`，返回 `xx`。
+
+[函数选择测试](test-report.md#scalar-lookup-20261225) · [查询耗时](performance-report-2026-10-30.md#scalar-lookup-20261225)
+
 <a id="string-transforms-20261225"></a>
 
 ## 从路径提取订单号，去掉编号里的短横线

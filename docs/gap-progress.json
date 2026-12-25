@@ -2,6 +2,16 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Resolve leading catalog overloads and validate scalar syntax, INITCAP and SQRT",
+      "gap_ids": ["FUNC-01", "FUNC-04", "FUNC-05"],
+      "status": "partial",
+      "evidence": ["src/expression/ExprEvaluator.cpp", "src/expression/expr_helper.cpp", "src/expression/function_namespace.h", "src/expression/prepared_query_execution.cpp", "src/commands/RoutineStore.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/string_functions_test.cpp", "tests/declared_type_cold_binding_test.cpp", "tests/numeric_square_root_protocol_e2e_test.py", "tests/string_length_signature_protocol_e2e_test.py"],
+      "verification": [
+        "Compare argument types, overload selection, invalid aggregate syntax, constant errors, search path changes and recovery. Separate domain output and array cast differences remain open."
+      ]
+    },
+    {
       "issue": "2026-12-25 Resolve REPEAT, SPLIT_PART, TRANSLATE and REVERSE by type and reduce long text processing costs",
       "gap_ids": ["FUNC-01", "FUNC-04"],
       "status": "partial",
