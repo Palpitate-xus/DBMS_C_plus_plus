@@ -192,5 +192,33 @@ int main() {
         assert(observer.getStatus(first) == Status::Aborted);
         ++controls;
     }
+    // A single nonzero status at either end of a block must survive.
+    // Alternate isolated blocks and runs, then clear blocks in the same
+    // segment. Verify both the complete image and the number of bytes sent.
+    {
+        Temporary temporary;
+        Log writer(temporary.path);
+        constexpr size_t blockBytes = 4096;
+        constexpr size_t blocks = Log::kSegmentFileSize / blockBytes;
+        constexpr dbms::TxnId perBlock = blockBytes * 4;
+        for (const size_t stride : {1, 2, 3, 5, 64}) {
+            std::vector<std::pair<dbms::TxnId, Status>> changes;
+            size_t populated = 0;
+            for (size_t i = 0; i < blocks; ++i) {
+                const bool keep = i % stride == 0 || i + 1 == blocks;
+                populated += keep;
+                const auto xid = i == 0 ? 1 : i * perBlock + (i % 2 ? perBlock - 1 : 0);
+                changes.emplace_back(xid, keep ? Status::Committed : Status::InProgress);
+            }
+            arm(Fault::None, temporary.path);
+            const bool saved = writer.setStatuses(changes);
+            active = false;
+            assert(saved && writtenBytes == populated * blockBytes);
+            expect(temporary.path + "/pg_xact/0", changes);
+            Log reader(temporary.path);
+            for (const auto& [xid, status] : changes) assert(reader.getStatus(xid) == status);
+            ++controls;
+        }
+    }
     std::cout << "[CLOG SPARSE PUBLICATION] " << controls << " controls passed\n";
 }

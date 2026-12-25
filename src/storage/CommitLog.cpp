@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
@@ -252,23 +253,23 @@ bool CommitLog::saveSegment(uint64_t segNo, int heldLockFd) {
     while (sized != 0 && errno == EINTR);
     bool ok = sized == 0;
     constexpr size_t blockSize = 4096;
-    for (size_t offset = 0; ok && offset < latest.size();) {
-        const size_t length = std::min(blockSize, latest.size() - offset);
-        if (std::all_of(latest.begin() + offset, latest.begin() + offset + length,
-                        [](uint8_t byte) { return byte == 0; })) {
-            offset += length;
+    static_assert(kSegmentFileSize % blockSize == 0);
+    static constexpr uint8_t zeroBlock[blockSize]{};
+    const auto emptyBlock = [&](size_t offset) {
+        return std::memcmp(latest.data() + offset, zeroBlock, blockSize) == 0;
+    };
+    // Compare each block once. The first empty block following a run of
+    // data has already been examined when we issue the write.
+    for (size_t cursor = 0; ok && cursor < latest.size();) {
+        if (emptyBlock(cursor)) {
+            cursor += blockSize;
             continue;
         }
-        // Mature segments usually have a dense prefix. Publish adjacent
-        // populated blocks in one transfer instead of adding a syscall for
-        // every 4 KiB block when there are no holes to skip.
-        size_t end = offset + length;
-        while (end < latest.size()) {
-            const size_t next = std::min(blockSize, latest.size() - end);
-            if (std::all_of(latest.begin() + end, latest.begin() + end + next,
-                            [](uint8_t byte) { return byte == 0; })) break;
-            end += next;
-        }
+        const size_t offset = cursor;
+        cursor += blockSize;
+        while (cursor < latest.size() && !emptyBlock(cursor)) cursor += blockSize;
+        const size_t end = cursor;
+        if (cursor < latest.size()) cursor += blockSize;
         off_t position;
         do { position = ::lseek(fd, static_cast<off_t>(offset), SEEK_SET); }
         while (position < 0 && errno == EINTR);
@@ -280,7 +281,6 @@ bool CommitLog::saveSegment(uint64_t segNo, int heldLockFd) {
             if (written <= 0) { ok = false; break; }
             done += static_cast<size_t>(written);
         }
-        offset = end;
     }
     if (ok && ::fsync(fd) != 0) ok = false;
     if (::close(fd) != 0) ok = false;
