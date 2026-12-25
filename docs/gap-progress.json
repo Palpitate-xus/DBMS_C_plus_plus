@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Register arrays for scalar domains and enforce element constraints in queries",
+      "gap_ids": ["TYPE-16", "TYPE-19"],
+      "status": "partial",
+      "evidence": ["src/catalog/catalog.cpp", "src/expression/ExprEvaluator.cpp", "src/expression/ArrayConstructorTarget.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/domain_ancestry_storage_test.cpp", "tests/array_cast_namespace_protocol_e2e_test.py"],
+      "verification": ["Check catalog links, element checks, shadowed base names, binary results, transaction recovery and old catalogs. Arrays of domains as table columns remain unsupported."]
+    },
+    {
       "issue": "2026-12-25 Report base OIDs, sizes and modifiers for scalar domain expressions",
       "gap_ids": ["TYPE-19"],
       "status": "partial",

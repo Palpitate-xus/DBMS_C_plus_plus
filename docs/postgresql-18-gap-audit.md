@@ -1,10 +1,16 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 以域为元素的数组
+
+[PostgreSQL 创建域时登记对应的数组类型](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/commands/typecmds.c)，[转换数组时分别处理元素](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/parser/parse_coerce.c)。[DuckDB 的列表转换](https://github.com/duckdb/duckdb/blob/main/src/function/cast/list_casts.cpp)也把元素的转换与列表结构分开处理。[SQLite 的五类存储值](https://www.sqlite.org/datatype3.html)没有可直接对应的域数组。
+
+本库为以常用内置标量为基础的域登记数组类型。在一次数组转换中复用基础类型的定义，每个元素仍单独检查约束。支持查询和返回二进制结果，仍不能直接声明以域为元素的数组列。`TYPE-16` 和 `TYPE-19` 保持部分实现。[测试范围](test-report.md#domain-arrays-20261225) · [性能对照](performance-report-2026-10-30.md#domain-arrays-20261225)
+
 ## 2026-12-25 · 域的结果类型
 
 [PostgreSQL 18](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/access/common/printtup.c) 发送列信息时取得域的基础类型和精度。[SQLite 的声明类型接口](https://www.sqlite.org/c3ref/column_decltype.html)主要用于直接读取表列，[DuckDB 的 C 接口](https://github.com/duckdb/duckdb/blob/main/src/include/duckdb.h)可以读取结果列的逻辑类型。
 
-本库优先使用已经确定的列声明。若表达式只保留了带模式名的类型名称，则核对完整名称，从同一份类型定义读取基础类型、长度和精度。`TYPE-19` 保持部分实现。[测试和未解决的数组转换](test-report.md#domain-output-20261225) · [查询耗时](performance-report-2026-10-30.md#domain-output-20261225)
+本库优先使用已经确定的列声明。若表达式只保留了带模式名的类型名称，则核对完整名称，从同一份类型定义读取基础类型、长度和精度。`TYPE-19` 保持部分实现。[当时的测试结果](test-report.md#domain-output-20261225) · [查询耗时](performance-report-2026-10-30.md#domain-output-20261225)
 
 ## 2026-12-25 · 选择函数和检查调用方式
 

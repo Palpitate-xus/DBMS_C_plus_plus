@@ -4,6 +4,22 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="domain-arrays-20261225"></a>
+
+## 逐个检查数组里的件数
+
+用 `CREATE DOMAIN` 给整数加上大于零的限制。把数组转换成 `units[]` 时，每个已填写的件数都要符合这个条件。
+
+```sql
+CREATE DOMAIN public.units AS integer CHECK (VALUE > 0);
+SELECT ARRAY[1, 2, NULL]::public.units[] AS quantities;
+SELECT '[0:1]={2,3}'::public.units[] AS quantities;
+```
+
+第一条查询返回 `{1,2,NULL}`。如果不允许留空，可以在定义 `units` 时加上 `NOT NULL`。第二条查询返回 `[0:1]={2,3}`，保留了从 0 开始的下标。把其中一个件数改为 0 会报 `23514`。
+
+目前可以在查询中使用 `units[]`。将它直接用作表列类型会报 `0A000`。如果要限制整个数组的长度，见[给数组设置默认值和约束](#给数组设置默认值和约束)。
+
 <a id="domain-output-20261225"></a>
 
 ## 让客户端按数字读取自定义类型
@@ -16,7 +32,7 @@ SELECT 12::public.item_count AS quantity;
 SELECT NULL::public.item_count AS quantity LIMIT 0;
 ```
 
-第一条查询返回整数 `12`。第二条查询没有数据行，客户端仍能知道 `quantity` 是整数。用 `numeric(8,2)` 创建的域还会保留精度和小数位数。[测试与数组限制](test-report.md#domain-output-20261225)
+第一条查询返回整数 `12`。第二条查询没有数据行，客户端仍能知道 `quantity` 是整数。用 `numeric(8,2)` 创建的域还会保留精度和小数位数。[列类型测试](test-report.md#domain-output-20261225)
 
 <a id="scalar-lookup-20261225"></a>
 
