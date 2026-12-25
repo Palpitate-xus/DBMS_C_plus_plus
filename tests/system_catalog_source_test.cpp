@@ -74,17 +74,57 @@ int main() {
             const auto found=std::find_if(classRange.columns.begin(),classRange.columns.end(),[&](const auto& c){return c.name==entry.first;});
             need(found!=classRange.columns.end() && found->physicalAttributeNumber==entry.second,"physical attribute number independent of compact values");
         }
-        const auto nameKey = [&](const std::string& predicate) {
+        const auto filter = [&](const std::string& predicate) {
             const auto bound = g_engine.prepareBoundQuery(database,
                 "SELECT c.oid FROM pg_catalog.pg_class c WHERE " + predicate);
             return classNameFilter(bound.sourceRanges.front());
         };
-        need(nameKey("c.relname='pg_class'") == "pg_class", "bound catalog name lookup");
-        need(nameKey("'a''b'=c.relname AND c.relnamespace=11") == "a'b", "reverse and decode lookup key");
-        need(!nameKey("c.relname='pg_class' OR c.relname='pg_type'"), "disjunction must retain both names");
-        need(!nameKey("c.relnatts>0 AND c.relname='pg_class'"), "do not skip preceding expressions");
-        need(!nameKey("c.relname='pg_class'::text"), "typed text is a separate comparison");
-        need(!nameKey("c.relname=lower('PG_CLASS')"), "runtime expressions are not lookup literals");
+        const auto keys = [&](const std::string& predicate, std::vector<std::string> expected) {
+            const auto lookup = filter(predicate);
+            need(lookup.keys == expected && lookup.usable(metadata) == !expected.empty(),
+                 "catalog lookup keys for " + predicate);
+        };
+        keys("c.relname='pg_class'", {"pg_class"});
+        keys("'a''b'=c.relname AND c.relnamespace=11", {"a'b"});
+        keys("c.relname::text='pg_class'", {"pg_class"});
+        keys("'pg_class'=CAST(c.relname AS varchar)", {"pg_class"});
+        keys("c.relname='pg_class'::text", {"pg_class"});
+        keys("c.relname::pg_catalog.text='pg_class'", {"pg_class"});
+        keys("c.relname IN ('x','pg_class','x','t''s')", {"pg_class","t's","x"});
+        keys("c.relname::text IN ('x'::varchar,'pg_class'::name)", {"pg_class","x"});
+        const std::string prefix(62, 'q'), longer = prefix + "界";
+        keys("c.relname='" + longer + "'", {prefix});
+        keys("c.relname='" + longer + "'::text", {longer});
+        keys("c.relname::text='" + longer + "'", {longer});
+        keys("c.relname IN ('" + longer + "'::text)", {longer});
+        keys("c.relname IN ('" + longer + "'::text,'z')", {prefix,"z"});
+        keys("c.relname::varchar IN ('" + longer + "'::text,'z'::name)", {prefix,"z"});
+        keys("c.relname::text IN ('" + longer + "'::text,'z'::name)", {longer,"z"});
+        for (const auto* predicate : {"c.relname='pg_class' OR c.relname='pg_type'",
+                 "c.relnatts>0 AND c.relname='pg_class'", "c.relname=lower('PG_CLASS')",
+                 "c.relname::varchar(1)='p'", "c.relname IN ('pg_class',NULL)",
+                 "c.relname NOT IN ('pg_class','pg_index')",
+                 "c.relname IN ('pg_class',lower('PG_INDEX'))"})
+            keys(predicate, {});
+        auto shadow = metadata;
+        PgTypeRow shadowType{};
+        shadowType.typnamespace=2200;
+        shadowType.oid=42000;
+        shadowType.typname="text";
+        shadow.types.push_back(shadowType);
+        need(!filter("c.relname::text='x'").usable(shadow) &&
+             filter("c.relname::pg_catalog.text='x'").usable(shadow),
+             "user-defined text cast requires ordinary evaluation");
+        auto snapshot = g_engine.catalogService().declarationSnapshot(database);
+        const auto rows = system_catalog::classRows(*snapshot, {}, filter(
+            "c.relname IN ('pg_class','pg_type','pg_class','pg_attribute')"));
+        std::vector<std::string> ids;
+        for (const auto& entry : snapshot->relations)
+            if (entry.relname=="pg_class" || entry.relname=="pg_type" || entry.relname=="pg_attribute")
+                ids.push_back(std::to_string(entry.oid));
+        need(ids.size()==3 && rows.size()==3 && rows[0][0].value==ids[0] &&
+             rows[1][0].value==ids[1] && rows[2][0].value==ids[2],
+             "IN lookup preserves source order without duplicate rows");
         const auto lookup = query(g_engine,database,
             "SELECT oid,relname FROM pg_class WHERE relname='pg_class' AND relnamespace=11");
         need(lookup.structuredRows == std::vector<std::vector<std::string>>{{"1259","pg_class"}},
