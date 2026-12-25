@@ -4,6 +4,37 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="sequence-read-20261225"></a>
+
+## 查序列预留到了哪个号码
+
+`SELECT last_value, is_called FROM 序列名` 可以查看序列的状态。读取不会占用下一个号码。下面的序列从 21 开始，每次加 3，一次预留 4 个号码。
+
+```sql
+CREATE SEQUENCE order_no START 21 INCREMENT 3 CACHE 4;
+SELECT last_value, is_called FROM order_no;   -- 21  f
+SELECT nextval('order_no');                  -- 21
+SELECT last_value, is_called FROM order_no;   -- 30  t
+SELECT nextval('order_no');                  -- 24
+```
+
+第一次取号时，序列预留了 21、24、27、30。因此 `last_value` 显示 30，第二次取到的是 24。`is_called` 为假时，当前值还没有发出。其他连接也可能取号，需要生成新编号时应使用 `nextval`。不要根据查到的值推算下一笔订单号。
+
+`SELECT * FROM order_no` 还会返回 `log_cnt`。本库没有在预留范围之外提前写入额外号码，这一列为 0。PostgreSQL 的值可能不同。故障重启后两库也可能从不同的号码继续。[恢复实测](test-report.md#sequence-read-20261225)
+
+临时序列和能从 `public` 读到的旧视图同名时，无模式名的查询保留原来的视图读取行为。要查临时序列，请明确写出 `pg_temp`，例如 `SELECT last_value FROM pg_temp.order_no`。创建同名临时对象仍有[已知问题](issue-review-r310-temp-view-lifecycle.md)。
+
+### 谁可以查看序列
+
+管理员可以授予或收回读取权限。下面假设角色 `report_reader` 已经存在。
+
+```sql
+GRANT SELECT ON SEQUENCE public.order_no TO report_reader;
+REVOKE SELECT ON SEQUENCE public.order_no FROM report_reader;
+```
+
+只授予 `USAGE` 无法直接读取这三列。授权跟随序列本身，改名后仍生效。删除后新建的同名序列需要重新授权。旧版按名称保存的授权无法证明对应哪个序列，升级后请由管理员确认对象和角色，再对需要读取序列的角色重新执行 `GRANT SELECT ON SEQUENCE`。
+
 <a id="array-slices-20261225"></a>
 
 ## 读取数组中的一段

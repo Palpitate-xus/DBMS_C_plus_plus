@@ -1,12 +1,22 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 直接查询序列和预留号码
+
+[PostgreSQL 18](https://www.postgresql.org/docs/18/sql-createsequence.html) 允许将序列当作单行关系读取。缓存大于 1 时，预留位置可以超过已经交给应用的号码。[权限](https://www.postgresql.org/docs/18/sql-grant.html)按实际序列区分。[SQLite](https://www.sqlite.org/autoinc.html) 用 `sqlite_sequence` 保存自增列的历史位置。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/function/table/system/duckdb_sequences.cpp) 通过 `duckdb_sequences()` 返回序列状态，尚未取过号时将 `last_value` 置空。
+
+本库按 PostgreSQL 的直接查询方式返回 `last_value`、`log_cnt` 和 `is_called`。查询先按模式搜索路径解析对象，再核对编号和读取权限。只在执行时读取序列文件。尚未取过号时，返回起始值和 `false`。最后一批号码不足时，预留到按步长能取到的最后一个号码。修改步长后从该值继续计算。
+
+**仍有差距**　[PostgreSQL 18.6 的序列实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/sequence.c)会在写前日志中提前记录一批号码。本库持久化取号位置和预留范围，`log_cnt` 为 0，故障后继续取号的结果也可能不同。读取用的三列来自绑定时的序列描述，`pg_attribute` 等目录仍未完整呈现这些列。`CAT-15` 和 `PROTO-04` 保持部分实现。[序列会话状态](issue-review-r312-sequence-session-state-deferred.md)继续暂缓。
+
+[使用和升级说明](MANUAL.md#sequence-read-20261225) · [验证范围](test-report.md#sequence-read-20261225) · [性能](performance-report-2026-10-30.md#sequence-read-20261225)
+
 ## 2026-12-25 · LATERAL 子查询需要读几次
 
 [PostgreSQL 的执行计划](https://www.postgresql.org/docs/18/using-explain.html)展示了如何把内表结果保存起来供多次读取。[SQLite](https://www.sqlite.org/eqp.html#subqueries)区分需要外层值的子查询和可以独立求值的子查询。[DuckDB](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)介绍了如何把相关子查询改写为联表查询。
 
 本库按列实际来自哪张表来判断。左边是单表，右边只取普通列时，独立的右表可以只读一次。如果还要输出左表的列，就逐行填入左表的原值。没有内表且只取左表列时，部分简单查询可以直接从左表返回结果。排序用的列可能和输出别名冲突时，保留两边各自的列。带关联筛选、锁定、抽样或函数调用的子查询不套用这项优化。
 
-`QRY-02`、`QRY-03` 和 `PROTO-04` 保持部分实现。空表下避免调用函数的修复只覆盖已验证的相关表达式。直接用 `SELECT last_value,is_called FROM lseq` 读序列仍报 `42P01`，记在 `CAT-15`。本次未改动序列的会话状态。[测试结果](test-report.md#lateral-20261225) · [耗时和复测方法](performance-report-2026-10-30.md#lateral-20261225)
+`QRY-02`、`QRY-03` 和 `PROTO-04` 保持部分实现。空表下避免调用函数的修复只覆盖已验证的相关表达式。当时读取序列报 `42P01`，已在[后续复测](test-report.md#sequence-read-20261225)中修复。本次未改动序列的会话状态。[测试结果](test-report.md#lateral-20261225) · [耗时和复测方法](performance-report-2026-10-30.md#lateral-20261225)
 
 ## 2026-12-25 · 数组切片、排序和查询结果的来源
 

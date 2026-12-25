@@ -7,6 +7,17 @@
 ## 最近更新
 
 <details>
+<summary>可以查看序列预留到了哪个号码 · 2026-12-25</summary>
+
+以前查询序列会报找不到表。现在可以读取预留到的号码，查询本身不会消耗号码。也修复了更改步长后提前报号码用尽的问题。
+
+**升级提醒**　旧版按名称保存的序列授权需要由管理员核对后重新授予。这样删除序列再创建同名序列时，旧权限就不会跟过去。
+
+[使用示例](docs/MANUAL.md#sequence-read-20261225) · [测试结果](docs/test-report.md#sequence-read-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#sequence-read-20261225)
+
+</details>
+
+<details>
 <summary>部分联表查询只需读取一次右表 · 2026-12-25</summary>
 
 在这次测试中，左表有 64 行，右边的子查询只读取一列文字。以前要读 64 次右表，现在读一次就够了。
@@ -25,17 +36,6 @@
 修复了排序列写错后仍会写入数据的问题。内外两张表使用同一个别名时，子查询现在会读[内层的表](docs/MANUAL.md#lateral-columns-20261225)。
 
 [查询示例](docs/MANUAL.md#array-slices-20261225) · [测试结果](docs/test-report.md#array-slices-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#array-slices-20261225)
-
-</details>
-
-<details>
-<summary>现在可以只改数组里的一项了 · 2026-12-25</summary>
-
-第二个货架的库存变成了 9 件，可以直接写 `SET stock[2] = 9`。盘点多个货架时，也能一次改连续几项。
-
-**升级提醒**　修复了部分新表写不进大数组的问题。旧表如果遇到 `58030`，请先看[旧表处理说明](docs/test-report.md#array-update-20261225)。
-
-[库存示例](docs/MANUAL.md#array-update-20261225) · [更新耗时](docs/performance-report-2026-10-30.md#array-update-20261225)
 
 </details>
 
