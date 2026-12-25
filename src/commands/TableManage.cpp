@@ -32089,9 +32089,18 @@ struct SequenceCallState {
 };
 
 static bool validSequenceGeneration(const std::string& generation) {
-    UuidValue parsed;
-    return generation.size() == 36 && UuidValue::parse(generation, parsed) &&
-           parsed.toString() == generation;
+    // Only the canonical lowercase filename is valid here. Validate it
+    // directly, without materializing a UUID and formatting it on every read.
+    if (generation.size() != 36) return false;
+    for (size_t i = 0; i < generation.size(); ++i) {
+        const char ch = generation[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != '-') return false;
+        } else if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static std::filesystem::path sequenceRuntimePath(
@@ -32858,38 +32867,48 @@ std::string StorageEngine::identitySequenceName(const std::string& dbname,
         SQLParser::quoteIdentifier(sequence->relname);
 }
 
-int64_t StorageEngine::nextval(const std::string& dbname,
-                                const std::string& seqname) {
-    return nextvalWithIdentity(dbname, seqname, 0);
+enum class SequenceAccess { Modify, Current, Identity };
+
+static ResolvedSequenceReference resolveSequenceOid(StorageEngine& engine,
+        const std::string& dbname, Oid oid, SequenceAccess access = SequenceAccess::Modify) {
+    const auto catalog = engine.catalogService().acquire(dbname);
+    const auto sequence = catalog->getClass(oid);
+    if (access == SequenceAccess::Identity && (!sequence || sequence->relkind != 'S'))
+        throw DbError("XX001", "identity sequence catalog binding is missing");
+    if (!sequence)
+        throw DbError("XX000", "could not open relation with OID " + std::to_string(oid));
+    if (sequence->relkind != 'S')
+        throw DbError("42809", "relation is not a sequence");
+    const auto ns = catalog->getNamespace(sequence->relnamespace);
+    if (!ns) throw DbError("XX001", "sequence namespace metadata is corrupt");
+    if (const auto* session = currentSession(); session && sequence->relpersistence == 't' &&
+        ns->nspname != sessionTempSchemaName(*session)) {
+        // currval reads only this session's state. It cannot have obtained a
+        // value from a foreign temporary sequence, even if the OID is known.
+        if (access == SequenceAccess::Current)
+            throw DbError("55000", "currval is not yet defined in this session");
+        throw DbError("0A000", "cannot access temporary tables of other sessions");
+    }
+    return {oid, sequenceStorageName(ns->nspname, sequence->relname),
+            SQLParser::quoteIdentifier(ns->nspname) + "." + SQLParser::quoteIdentifier(sequence->relname),
+            sequence->relpersistence};
+}
+
+int64_t StorageEngine::nextval(const std::string& dbname, const std::string& seqname) {
+    return nextvalResolved(dbname, resolveSequenceReference(*this, dbname, seqname));
+}
+
+int64_t StorageEngine::nextvalByOid(const std::string& dbname, uint32_t oid) {
+    return nextvalResolved(dbname, resolveSequenceOid(*this, dbname, oid));
 }
 
 int64_t StorageEngine::nextIdentityValue(const std::string& dbname, uint32_t sequenceOid) {
-    return nextvalWithIdentity(dbname, identitySequenceName(dbname, sequenceOid), sequenceOid);
+    if (!sequenceOid || !catalogService_) throw DbError("XX001", "identity sequence has no catalog identity");
+    requireDatabaseTransactionOwnership(dbname);
+    return nextvalResolved(dbname, resolveSequenceOid(*this, dbname, sequenceOid, SequenceAccess::Identity));
 }
 
-int64_t StorageEngine::nextvalWithIdentity(const std::string& dbname,
-                                          const std::string& seqname,
-                                          uint32_t expectedOid) {
-    const ResolvedSequenceReference resolved = expectedOid == 0
-        ? resolveSequenceReference(*this, dbname, seqname)
-        : [&] {
-            // Embedded INSERT has no SQL session. Resolve its persisted OID
-            // through this engine's real catalog; the legacy native name
-            // resolver deliberately has no catalog OID in that context.
-            requireDatabaseTransactionOwnership(dbname);
-            const auto catalog = catalogService_->acquire(dbname);
-            const auto sequence = catalog->getClass(expectedOid);
-            const auto ns = sequence ? catalog->getNamespace(sequence->relnamespace) : std::nullopt;
-            if (!sequence || sequence->relkind != 'S' || !ns)
-                throw DbError("XX001", "identity sequence catalog binding is missing");
-            const auto name = SQLParser::quoteIdentifier(ns->nspname) + "." +
-                SQLParser::quoteIdentifier(sequence->relname);
-            if (normalizeRegclassText(seqname) != normalizeRegclassText(name))
-                throw DbError("XX001", "identity sequence name refers to a different catalog object");
-            return ResolvedSequenceReference{sequence->oid,
-                sequenceStorageName(ns->nspname, sequence->relname), seqname,
-                sequence->relpersistence};
-        }();
+int64_t StorageEngine::nextvalResolved(const std::string& dbname, const ResolvedSequenceReference& resolved) {
     if (resolved.persistence == 't') noteTemporaryObjectAccess(dbname);
     if (transactionContext().inTransaction &&
         transactionContext().readOnly && resolved.persistence != 't') {
@@ -33022,10 +33041,16 @@ int64_t StorageEngine::nextvalWithIdentity(const std::string& dbname,
     return publish(result);
 }
 
-int64_t StorageEngine::currval(const std::string& dbname,
-                               const std::string& seqname) {
-    const ResolvedSequenceReference resolved =
-        resolveSequenceReference(*this, dbname, seqname);
+int64_t StorageEngine::currval(const std::string& dbname, const std::string& seqname) {
+    return currvalResolved(dbname, resolveSequenceReference(*this, dbname, seqname));
+}
+
+int64_t StorageEngine::currvalByOid(const std::string& dbname, uint32_t oid) {
+    return currvalResolved(dbname, resolveSequenceOid(*this, dbname, oid, SequenceAccess::Current));
+}
+
+int64_t StorageEngine::currvalResolved(const std::string& dbname,
+        const ResolvedSequenceReference& resolved) {
     if (resolved.persistence == 't') noteTemporaryObjectAccess(dbname);
     const auto path = sequencePath(dbname, resolved.storageName);
     std::lock_guard<std::mutex> lock(g_sequenceMutex);
@@ -33083,11 +33108,16 @@ int64_t StorageEngine::lastval() const {
     return transactionContext().lastvalValue;
 }
 
-int64_t StorageEngine::setval(const std::string& dbname,
-                               const std::string& seqname,
-                               int64_t value, bool isCalled) {
-    const ResolvedSequenceReference resolved =
-        resolveSequenceReference(*this, dbname, seqname);
+int64_t StorageEngine::setval(const std::string& dbname, const std::string& seqname, int64_t value, bool isCalled) {
+    return setvalResolved(dbname, resolveSequenceReference(*this, dbname, seqname), value, isCalled);
+}
+
+int64_t StorageEngine::setvalByOid(const std::string& dbname, uint32_t oid, int64_t value, bool isCalled) {
+    return setvalResolved(dbname, resolveSequenceOid(*this, dbname, oid), value, isCalled);
+}
+
+int64_t StorageEngine::setvalResolved(const std::string& dbname,
+        const ResolvedSequenceReference& resolved, int64_t value, bool isCalled) {
     if (resolved.persistence == 't') noteTemporaryObjectAccess(dbname);
     if (transactionContext().inTransaction &&
         transactionContext().readOnly && resolved.persistence != 't') {

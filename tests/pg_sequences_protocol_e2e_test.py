@@ -70,6 +70,126 @@ def check_selective_read(r, w):
         saved.rename(path)
 
 
+def check_generation(r, w):
+    w.command('CREATE SEQUENCE pv_check CACHE 4', 'CREATE SEQUENCE')
+    oid = relation_oid(w, 'pv_check')
+    query = f'SELECT nextval({oid}::oid)'
+    w.query(query, rows=[['1']])
+    path = Path(r.server['dir']) / 'info' / 'pv_check.seq'
+    declaration = path.read_bytes()
+    generation = declaration.split()[12]
+    runtime = path.parent / '.sequence_runtime' / generation.decode()
+    data = runtime.read_bytes()
+    assert len(generation) == 36 and data.split()[1] == generation
+    for invalid in (b'A' + generation[1:], generation[:8] + b'0' + generation[9:],
+                    b'g' + generation[1:], generation[:-1]):
+        # Supply a matching file so merely checking its existence cannot pass.
+        fake = runtime.with_name(invalid.decode())
+        assert not fake.exists()
+        try:
+            fake.write_bytes(data.replace(generation, invalid))
+            path.write_bytes(declaration.replace(generation, invalid))
+            w.query(query, state='XX001', tag=None)
+        finally:
+            path.write_bytes(declaration)
+            fake.unlink(missing_ok=True)
+    try:
+        runtime.write_bytes(data[:-2] + b'9' + data[-1:])
+        w.query(query, state='XX001', tag=None)
+    finally:
+        runtime.write_bytes(data)
+    w.query(query, rows=[['2']])
+    w.command('DROP SEQUENCE pv_check', 'DROP SEQUENCE')
+
+
+def check_sequence_arguments(w):
+    w.command('CREATE SEQUENCE pv_shop.pv_ref START 7 INCREMENT 3 CACHE 4', 'CREATE SEQUENCE')
+    oid = relation_oid(w, 'pv_shop.pv_ref')
+    # A name consisting only of digits is different from an OID input.
+    w.command(f'CREATE SEQUENCE "{oid}" START 99', 'CREATE SEQUENCE')
+    w.query(f"SELECT nextval('{oid}')", rows=[['7']], fields=[('nextval', 20)])
+    w.query(f"SELECT nextval('{oid}'::text)", rows=[['99']])
+    w.query(f'SELECT currval({oid}::bigint)', rows=[['7']])
+    w.query(f'SELECT pg_catalog.nextval({oid}::oid)', rows=[['10']])
+    w.query(f"SELECT currval('pv_shop.pv_ref'::regclass::oid)", rows=[['10']])
+    w.query(f'SELECT nextval(oid) FROM pg_class WHERE oid={oid}', rows=[['13']])
+    w.query(f'SELECT setval({oid}, 27, false)', rows=[['27']])
+    w.query(f'SELECT currval({oid})', rows=[['13']])
+    w.query('SELECT lastval()', rows=[['13']])
+    w.query("SELECT nextval('pv_shop.pv_ref'::varchar)", rows=[['27']])
+    w.command('ALTER SEQUENCE pv_shop.pv_ref RENAME TO pv_moved', 'ALTER SEQUENCE')
+    w.query(f"SELECT nextval('{oid}'::oid)", rows=[['30']])
+    w.query(f'SELECT setval(oid, 70) FROM pg_class WHERE oid={oid}', rows=[['70']])
+    w.query(f'SELECT currval({oid}::regclass)', rows=[['70']])
+    for call, state in [
+        ("nextval('pv_shop.pv_moved'::name)", '42883'),
+        ("currval('pv_shop.pv_moved'::char(20))", '42883'),
+        (f"setval({oid}, 11, 1)", '42883'), (f"setval({oid}, '11'::text)", '42883'),
+        (f"setval({oid}, 'invalid')", '22P02'), ("nextval(0)", 'XX000'),
+        ("nextval('pg_class')", '42809'), ("nextval('pv_missing') LIMIT 0", '42P01'),
+        ("nextval('pv_missing'::text)", '42P01'), ('lastval(1)', '42883')
+    ]:
+        sql = 'SELECT ' + call
+        messages = w.send_statements(sql)
+        w.check(sql, messages, state=state, tag=None)
+        runtime = state in ('XX000', '42809') or call == "nextval('pv_missing'::text)"
+        expected = (b'12TEZ' if w.extended else b'TEZ') if runtime else b'EZ'
+        assert b''.join(k for k, _ in messages) == expected, (sql, messages)
+    w.query("SELECT nextval('pv_missing'::text) LIMIT 0", rows=[], tag='SELECT 0')
+    w.query(f'SELECT setval({oid}, NULL)', rows=[[None]])
+    w.query('SELECT nextval(NULL::oid)', rows=[[None]])
+    w.query(f'SELECT nextval({oid})', rows=[['73']])
+    w.command('DROP SEQUENCE pv_shop.pv_moved', 'DROP SEQUENCE')
+    w.command('CREATE SEQUENCE pv_shop.pv_moved', 'CREATE SEQUENCE')
+    for call in [f'nextval({oid})', f'currval({oid})', f'setval({oid}, 4)']:
+        w.query('SELECT ' + call, state='XX000', tag=None)
+    w.query("SELECT nextval('pv_shop.pv_moved')", rows=[['1']])
+    w.command('DROP SEQUENCE pv_shop.pv_moved', 'DROP SEQUENCE')
+    w.command(f'DROP SEQUENCE "{oid}"', 'DROP SEQUENCE')
+
+
+def check_wire_parameters(w):
+    w.command('CREATE SEQUENCE pv_arg', 'CREATE SEQUENCE')
+    oid = int(relation_oid(w, 'pv_arg'))
+
+    def binary_result(expression, types, arguments, result, declared=(), binary=1):
+        frames = w.exchange(w.parse('SELECT ' + expression, oids=declared) +
+                            w.packet(b'D', b'S\0') +
+                            w.bind(arguments=arguments, input_formats=(binary,), result_format=1) +
+                            w.describe_portal() + w.execute() + w.packet(b'S'))
+        assert b''.join(k for k, _ in frames) == b'1tT2TDCZ', (expression, frames)
+        assert frames[1][1] == struct.pack('!H' + 'I' * len(types), len(types), *types), frames
+        assert w.client.data_row_values(frames) == [[struct.pack('!q', result)]], frames
+        assert frames[-2:] == [(b'C', b'SELECT 1\0'), (b'Z', b'I')], frames
+
+    expected = 0
+    for declared in (0, 26, 2205, 23, 25):
+        for binary in (0, 1):
+            argument = (b'pv_arg' if declared == 25 else
+                        struct.pack('!I', oid) if binary else str(oid).encode())
+            expected += 1
+            binary_result('nextval($1)', [declared or 2205], [argument], expected, (declared,), binary)
+    w.command('CREATE FUNCTION public.nextval(text) RETURNS bigint LANGUAGE SQL '
+              'AS $$ SELECT 501::bigint $$', 'CREATE FUNCTION')
+    w.query("SELECT nextval('pv_arg')", rows=[['501']])
+    w.query("SELECT nextval('pv_arg'::text)", rows=[['501']])
+    w.query("SELECT pg_catalog.nextval('pv_arg')", rows=[['11']])
+    w.query(f'SELECT nextval({oid}::regclass)', rows=[['12']])
+    w.command('DROP FUNCTION public.nextval(text)', 'DROP FUNCTION')
+    # A constant beside a parameter must not suppress type inference.
+    for expression, types, arguments, result in [
+        ('setval($1, 31)', [2205], [struct.pack('!I', oid)], 31),
+        ("setval('pv_arg', $1)", [20], [struct.pack('!q', 33)], 33),
+        ("setval('pv_arg', 35, $1)", [16], [b'\x00'], 35),
+        ('nextval($1)', [2205], [struct.pack('!I', oid)], 35),
+        ('setval($1, $2, false)', [2205, 20], [struct.pack('!I', oid), struct.pack('!q', 37)], 37),
+        ('setval($1, $2, $3)', [2205, 20, 16], [struct.pack('!I', oid), struct.pack('!q', 42), b'\x01'], 42),
+        ('currval($1)', [2205], [struct.pack('!I', oid)], 42)
+    ]:
+        binary_result(expression, types, arguments, result)
+    w.command('DROP SEQUENCE pv_arg', 'DROP SEQUENCE')
+
+
 def check_blocks(first, second):
     first.command('CREATE SEQUENCE pv_block START 7 INCREMENT 3 CACHE 4', 'CREATE SEQUENCE')
 
@@ -149,6 +269,7 @@ def main():
         for ext in (False, True):
             w = Wire(r.client, r.sock, ext)
             check_derived_limits(w)
+            check_sequence_arguments(w)
             check(w, view_oid, owner, None)
             w.query("SELECT sequencename, data_type::oid, last_value FROM pg_sequences "
                     "WHERE sequencename IN ('pv_bill_num_seq','pv_bill_id_seq') ORDER BY sequencename",
@@ -172,6 +293,7 @@ def main():
         w.command('CREATE TEMP SEQUENCE pv_temp', 'CREATE SEQUENCE')
         temp_oid = relation_oid(w, 'pv_temp')
         w.query("SELECT nextval('pv_temp')", rows=[['1']])
+        check_wire_parameters(w)
         temp_query = "SELECT last_value FROM pg_sequences WHERE sequencename='pv_temp'"
         w.query(temp_query, rows=[['1']])
         with socket.create_connection(r.sock.getpeername(), timeout=r.runner.wire_timeout()) as other:
@@ -183,6 +305,10 @@ def main():
             peer = Wire(r.client, other)
             peer.query(temp_query, rows=[], tag='SELECT 0')
             peer.query(f'SELECT pg_sequence_last_value({temp_oid}::oid)', rows=[[None]])
+            peer.query(f'SELECT currval({temp_oid}::oid)', state='55000', tag=None)
+            peer.query(f'SELECT nextval({temp_oid}::oid)', state='0A000', tag=None)
+            peer.query(f'SELECT setval({temp_oid}::oid, 99)', state='0A000', tag=None)
+            w.query(f'SELECT currval({temp_oid}::oid)', rows=[['1']])
             check(peer, view_oid, owner, '16')
             peer.query("SELECT currval('pv_shop.pv_ticket')", state='55000', tag=None)
             peer.query("SELECT nextval('pv_shop.pv_ticket')", rows=[['19']])
@@ -193,6 +319,7 @@ def main():
         w.command('DROP SEQUENCE pv_temp', 'DROP SEQUENCE')
         if r.server:
             check_selective_read(r, w)
+            check_generation(r, w)
         w.command('BEGIN', 'BEGIN', b'T')
         w.command('ALTER SEQUENCE pv_shop.pv_ticket RESTART WITH 41', 'ALTER SEQUENCE', b'T')
         check(w, view_oid, owner, None, b'T')
@@ -215,6 +342,8 @@ def main():
             assert relation_oid(w, 'pv_shop.pv_ticket') == oid
             assert int(relation_oid(w, 'pg_catalog.pg_sequences')) == view_oid
             check(w, view_oid, owner, '52')
+            w.query(f'SELECT currval({oid}::oid)', state='55000', tag=None)
+            w.query(f'SELECT nextval({oid}::oid)', rows=[['55']])
             w.query("SELECT pg_sequence_last_value('pv_spare')", rows=[['6']])
             w.query("SELECT nextval('pv_spare')", rows=[['7']])
         w.command('DROP SEQUENCE pv_shop.pv_ticket', 'DROP SEQUENCE')

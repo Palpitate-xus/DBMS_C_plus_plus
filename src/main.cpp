@@ -21572,18 +21572,14 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
             if (call->schema.empty() || call->schema == "pg_catalog") {
                 const auto& name = call->funcName;
                 const auto count = call->args.size();
-                if (name == "pg_sequence_last_value" && count == 1) {
+                if (((name == "pg_sequence_last_value" || name == "nextval" || name == "currval") &&
+                     count == 1) || (name == "setval" && (count == 2 || count == 3))) {
                     const auto* leaf = dynamic_cast<const dbms::LiteralExpr*>(call->args.front().get());
                     literalSequenceInput = leaf && leaf->typeName.empty() && !leaf->value.empty() &&
                         leaf->value.front() == '\'';
                     return true;
                 }
-                if (((name == "nextval" || name == "currval") && count == 1) ||
-                    (name == "lastval" && count == 0) ||
-                    (name == "setval" && (count == 2 || count == 3))) {
-                    literalSequenceInput = true;
-                    return true;
-                }
+                if (name == "lastval" && count == 0) return true;
             }
             return any_of(call->args.begin(), call->args.end(),
                 [&](const auto& arg) { return visit(visit, arg.get()); });

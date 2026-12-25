@@ -39,6 +39,7 @@ struct SessionInterruptState;
 namespace dbms {
 struct ExpressionCollation;
 struct ClassNameFilter;
+struct ResolvedSequenceReference;
 struct BoundStoredRecordArrayLookup;
 struct QueryReturningOrigin;
 class PreparedQueryExecution;
@@ -251,6 +252,11 @@ public:
     int64_t nextval(const std::string& dbname, const std::string& seqname);
     std::string identitySequenceName(const std::string& dbname,
                                      uint32_t sequenceOid) const;
+    // A SQL regclass may refer to an invisible schema or a missing OID.
+    // Never reinterpret its display spelling through the session search path.
+    int64_t nextvalByOid(const std::string& dbname, uint32_t oid);
+    int64_t currvalByOid(const std::string& dbname, uint32_t oid);
+    int64_t setvalByOid(const std::string& dbname, uint32_t oid, int64_t value, bool isCalled);
     int64_t nextIdentityValue(const std::string& dbname, uint32_t sequenceOid);
     std::optional<std::string> serialSequenceName(const std::string& dbname,
         const std::string& tableReference, const std::string& columnName) const;
@@ -2258,9 +2264,10 @@ private:
         const std::string& dbname, const std::string& tablename,
         const std::string& rowBuffer, const TableSchema& schema, bool* ok,
         const std::vector<bool>& projectedColumns = {});
-    int64_t nextvalWithIdentity(const std::string& dbname,
-                               const std::string& seqname,
-                               uint32_t expectedOid);
+    int64_t nextvalResolved(const std::string& dbname, const ResolvedSequenceReference& resolved);
+    int64_t currvalResolved(const std::string& dbname, const ResolvedSequenceReference& resolved);
+    int64_t setvalResolved(const std::string& dbname, const ResolvedSequenceReference& resolved,
+                           int64_t value, bool isCalled);
     std::filesystem::path schemaPath(const std::string& dbname, const std::string& tablename) const;
     std::filesystem::path paramsPath(const std::string& dbname, const std::string& tablename) const;
     // Physical relation files live in the database directory for pg_default,

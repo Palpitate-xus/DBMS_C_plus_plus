@@ -3658,7 +3658,8 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
                     candidate = tableDescriptor = true;
                 if (settingCall || typedArrayCall) candidate = true;
                 if (typedArrayCall) tableDescriptor = true;
-                if (textCall || trimCall || (parsedName && folded == "pg_sequence_last_value"))
+                if (textCall || trimCall || (parsedName && (folded == "pg_sequence_last_value" ||
+                    folded == "nextval" || folded == "currval" || folded == "lastval" || folded == "setval")))
                     boundProjectionSeen = candidate = tableDescriptor = true;
                 if(scaleCall || plannedMathCall || (parsedName && folded=="strpos"))candidate=true;
                 // Parse/Describe may bind a genuine quoted SQL callee even
@@ -4153,7 +4154,7 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
     };
     const bool allowsLiteralInputs = parsedName &&
         (isSessionSettingFunction(functionName.name) || functionName.name == "array_fill" ||
-         namedSort || plannedMath);
+         functionName.name == "setval" || namedSort || plannedMath);
     if (plannedMath) {
         bool hasParameter = false;
         for (const auto& argument : call->args) {

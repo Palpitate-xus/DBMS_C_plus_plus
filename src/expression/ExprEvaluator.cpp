@@ -7613,6 +7613,20 @@ struct DeclaredCoreScalarFunction {
     }
 };
 
+// One execution site owns its already-selected signature. Only an unknown
+// string literal is early-bound. Expressions of type text still evaluate
+// and resolve their names for each row.
+struct BoundSequenceFunction {
+    const FunctionCallExpr* site;
+    std::string name;
+    std::vector<std::string> inputs;
+    std::optional<ExprValue> literal;
+
+    ExprValue operator()(const std::vector<ExprValue>&) const {
+        throw DbError("XX000", "bound sequence function requires its expression site");
+    }
+};
+
 struct BoundTemporalScalarFunction {
     const FunctionCallExpr* site;
     std::string name;
@@ -8236,11 +8250,20 @@ struct SqlWalLsnDiffFunction {
     }
 };
 
+struct ContextBuiltin {
+    ExprValue operator()(const std::vector<ExprValue>&) const {
+        throw DbError("XX000", "builtin requires its evaluator");
+    }
+};
 bool ownsScalarSignatures(const std::string& name,const ScalarFunction* callback) {
     if (isWalPositionFunction(name)) return callback && callback->target<SqlWalPositionFunction>();
     if (name == "pg_wal_lsn_diff") return callback && callback->target<SqlWalLsnDiffFunction>();
     if (isSessionSettingFunction(name))
         return callback && callback->target<SqlSessionSettingFunction>();
+    if (name == "nextval" || name == "currval" || name == "setval" || name == "lastval")
+        // Embedded name-based sequences can exist without a pg_class
+        // entry. Only a SQL session binds these calls through regclass.
+        return currentSession() && callback && callback->target<ContextBuiltin>();
     if (name == "pg_sequence_last_value")
         return callback && callback->target<SqlSequenceLastValueFunction>();
     if(name=="pg_get_serial_sequence")
@@ -8306,11 +8329,6 @@ bool isClockFunction(const std::string& name) {
     return name == "now" || name == "transaction_timestamp" ||
         name == "statement_timestamp" || name == "clock_timestamp";
 }
-struct ContextBuiltin {
-    ExprValue operator()(const std::vector<ExprValue>&) const {
-        throw DbError("XX000", "builtin requires its evaluator");
-    }
-};
 struct SqlVersionFunction {
     ExprValue operator()(const std::vector<ExprValue>& args) const {
         if(!args.empty())throw DbError("42883","version does not accept arguments");
@@ -8321,6 +8339,7 @@ struct SqlVersionFunction {
 struct ResolvedScalarFunction {
     bool typeCoercion = false;
     std::string literalBaseInput;
+    std::optional<ExprValue> sequenceLiteral;
     bool found = false;
     bool stored = false;
     bool polymorphic = false;
@@ -8394,7 +8413,16 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
         static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision"},"double precision"},{{"numeric"},"numeric"}};
         return *value;
     }
-    if (name == "pg_sequence_last_value") {
+    if (name == "setval") {
+        static const auto* const signatures = new const std::vector<ScalarSignature>{
+            {{"regclass", "bigint"}, "bigint"}, {{"regclass", "bigint", "boolean"}, "bigint"}};
+        return *signatures;
+    }
+    if (name == "lastval") {
+        static const auto* const signatures = new const std::vector<ScalarSignature>{{{}, "bigint"}};
+        return *signatures;
+    }
+    if (name == "pg_sequence_last_value" || name == "nextval" || name == "currval") {
         static const auto* const signatures = new const std::vector<ScalarSignature>{{{"regclass"}, "bigint"}};
         return *signatures;
     }
@@ -8730,6 +8758,7 @@ ResolvedScalarFunction leadingConcreteBuiltin(const std::string& name,
     if (!call.namedArgs.empty() || hasAggregateSyntax(call) ||
         !(isDeclaredStringTransform(name) || isTrimScalarName(name) ||
           isStringLengthScalarName(name) || isCharacterCodeScalarName(name) ||
+          name == "nextval" || name == "currval" || name == "setval" || name == "lastval" ||
           name == "starts_with" || name == "strpos" || name == "sqrt" ||
           name == "exp" || name == "ln" || name == "log" || name == "log10")) return {};
     for (const auto& signature : scalarSignatures(name)) {
@@ -8837,7 +8866,8 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
             for (size_t i = 0; i < inputs.size(); ++i) {
                 // PostgreSQL allows text and varchar to name a regclass. An
                 // explicitly typed string must still be looked up as a name.
-                if (!candidate.stored && name == "pg_sequence_last_value" &&
+                if (!candidate.stored && (name == "pg_sequence_last_value" || name == "nextval" ||
+                    name == "currval" || name == "setval") &&
                     (inputs[i] == "text" || inputs[i] == "varchar") && candidate.inputs[i] == "regclass")
                     continue;
                 if (common_type_detail::implicit(inputs[i], candidate.inputs[i])) continue;
@@ -8954,6 +8984,13 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
            !isQuotedString(literal->value))continue;
         if (selected.takesTextLiteral(i, literal)) continue;
         ExprEvaluator pure;pure.setCurrentDB(database);
+        if (!selected.stored && !selected.typeCoercion && i == 0 && selected.inputs[i] == "regclass") {
+            // The selected builtin already proves the target type. Retain
+            // the input datum, never a pointer into the catalog generation.
+            selected.sequenceLiteral = ExprEvaluator::castReferenceValue(
+                pure.eval(literal, RowContext{}), "unknown", "regclass", *engine, database);
+            continue;
+        }
         // A builtin signature already names the actual pg_catalog type. A
         // fresh search_path lookup could substitute a user type at this site.
         if (selected.takesBuiltinWalPosition(i)) {
@@ -9656,7 +9693,15 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
                 auto cast=std::make_unique<CastExpr>();cast->typeName=std::move(target);cast->implicit=!resolved.typeCoercion;
                 cast->operand=std::move(function->args[i]);function->args[i]=std::move(cast);
             }
-            if ((resolved.name == "date_bin" || resolved.name == "date_trunc") && !resolved.stored) {
+            if (!resolved.stored && !resolved.typeCoercion && resolved.schema == "pg_catalog" &&
+                !resolved.inputs.empty() && resolved.inputs.front() == "regclass" &&
+                (resolved.name == "nextval" || resolved.name == "currval" || resolved.name == "setval")) {
+                std::string key = "__dbms_bound_sequence_" + std::to_string(functionRegistry().size());
+                while (hasFunction(key)) key += '_';
+                registerFunction(key, BoundSequenceFunction{function, resolved.name,
+                    std::move(resolved.inputs), std::move(resolved.sequenceLiteral)}, 'v');
+                function->funcName = std::move(key);
+            } else if ((resolved.name == "date_bin" || resolved.name == "date_trunc") && !resolved.stored) {
                 const auto callback = functionRegistry().find(resolved.name);
                 if (callback != functionRegistry().end() &&
                     callback->second.target<DeclaredCoreScalarFunction>()) {
@@ -9848,6 +9893,24 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         const auto* bound = callback->second.target<BoundScalarRoutine>();
         if (bound && bound->site == e && bound->resolved.catalogText() && e->args.size() == 1)
             return bound->textResult(eval(e->args.front().get(), ctx));
+        if (const auto* sequence = callback->second.target<BoundSequenceFunction>();
+            sequence && sequence->site == e && e->args.size() == sequence->inputs.size()) {
+            std::vector<ExprValue> values;
+            values.reserve(e->args.size());
+            if (sequence->literal) values.push_back(*sequence->literal);
+            for (size_t i = values.size(); i < e->args.size(); ++i)
+                values.push_back(eval(e->args[i].get(), ctx));
+            const auto live = functionRegistry().find(sequence->name);
+            if (live == functionRegistry().end())
+                throw DbError("42883", "function does not exist: " + sequence->name);
+            if (!live->second.target<ContextBuiltin>()) return live->second(values);
+            for (size_t i = 0; i < values.size(); ++i) {
+                const auto& target = sequence->inputs[i];
+                if (values[i].typeName != target && scalarSignatureInputType(values[i].typeName) != target)
+                    values[i] = evalCast(nullptr, ctx, values[i], target);
+            }
+            return evalContextBuiltin(sequence->name, values);
+        }
         if (const auto* temporal = callback->second.target<BoundTemporalScalarFunction>();
             temporal && temporal->site == e && e->args.size() == temporal->inputs.size()) {
             std::vector<ExprValue> values;
@@ -17675,20 +17738,24 @@ ExprValue ExprEvaluator::evalContextBuiltin(const std::string& name, const std::
     if (name == "nextval") {
         requireSequenceArity(a, 1, "nextval(regclass)");
         if (a[0].isNull) return ExprValue("bigint", "", true);
-        int64_t v = g_engine.nextval(currentDB_, a[0].value);
+        auto& engine = sqlValueEngine_ ? *sqlValueEngine_ : g_engine;
+        const int64_t v = a[0].objectOid ? engine.nextvalByOid(currentDB_, *a[0].objectOid)
+                                        : engine.nextval(currentDB_, a[0].value);
         return ExprValue("bigint", std::to_string(v), false);
     }
 
     if (name == "currval") {
         requireSequenceArity(a, 1, "currval(regclass)");
         if (a[0].isNull) return ExprValue("bigint", "", true);
-        int64_t v = g_engine.currval(currentDB_, a[0].value);
+        auto& engine = sqlValueEngine_ ? *sqlValueEngine_ : g_engine;
+        const int64_t v = a[0].objectOid ? engine.currvalByOid(currentDB_, *a[0].objectOid)
+                                        : engine.currval(currentDB_, a[0].value);
         return ExprValue("bigint", std::to_string(v), false);
     }
 
     if (name == "lastval") {
         requireSequenceArity(a, 0, "lastval()");
-        int64_t v = g_engine.lastval();
+        const int64_t v = (sqlValueEngine_ ? *sqlValueEngine_ : g_engine).lastval();
         return ExprValue("bigint", std::to_string(v), false);
     }
 
@@ -17713,9 +17780,9 @@ ExprValue ExprEvaluator::evalContextBuiltin(const std::string& name, const std::
             }
             isCalled = *parsedBoolean;
         }
-        const int64_t v = g_engine.setval(
-            currentDB_, a[0].value, static_cast<int64_t>(parsedValue),
-            isCalled);
+        auto& engine = sqlValueEngine_ ? *sqlValueEngine_ : g_engine;
+        const int64_t v = a[0].objectOid ? engine.setvalByOid(currentDB_, *a[0].objectOid, parsedValue, isCalled)
+                                        : engine.setval(currentDB_, a[0].value, parsedValue, isCalled);
         return ExprValue("bigint", std::to_string(v), false);
     }
 
