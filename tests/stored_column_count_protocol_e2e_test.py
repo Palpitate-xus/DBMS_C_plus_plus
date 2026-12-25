@@ -387,6 +387,80 @@ def check_grouped_projection(wire, peer, *, check_plan):
     wire.command("RESET ROLE", "RESET")
 
 
+def check_primary_ranges(wire, peer, *, check_plan):
+    wire.command("CREATE TABLE range_items(id integer PRIMARY KEY, qty integer, label text)", "CREATE TABLE")
+    for start in range(0, 2048, 128):
+        rows = ",".join(f"({i},{i if i % 7 else 'NULL'},'part-{i}')" for i in range(start, start + 128))
+        wire.command("INSERT INTO range_items VALUES " + rows, "INSERT 0 128")
+    wire.command("ANALYZE range_items", "ANALYZE")
+    narrow = "SELECT count(*) AS n FROM range_items WHERE id BETWEEN 424 AND 450"
+    point = "SELECT count(label) AS n FROM range_items WHERE id=425"
+    wide = "SELECT count(*) AS n FROM range_items WHERE id>=0"
+    split = ("SELECT count(*) FILTER (WHERE id<430 AND qty IS NOT NULL) AS a,"
+             "count(*) FILTER (WHERE id>444) AS b FROM range_items WHERE id BETWEEN 424 AND 450")
+    mixed = ("SELECT count(qty) AS n,sum(qty) AS total,min(qty) AS lo,max(qty) AS hi,"
+             "count(*) FILTER (WHERE id=427) AS missing FROM range_items "
+             "WHERE id BETWEEN 424 AND 430 OR id BETWEEN 444 AND 450")
+
+    def count(sql, n, ready=b"I"):
+        wire.query(sql, rows=[(str(n),)], fields=[("n", 20)], ready=ready)
+
+    def plan(sql):
+        frames = wire.send_statements("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + sql)
+        return " ".join(row[0].decode() for row in wire.client.data_row_values(frames))
+
+    count(narrow, 27)
+    count(point, 1)
+    count(wide, 2048)
+    count(narrow + " AND id<100", 0)
+    count(narrow + " AND qty IS NULL", 4)
+    count(point + " OR qty=430", 2)
+    count(narrow + " OR id BETWEEN 430 AND 439", 27)
+    count("SELECT count(*) AS n FROM range_items WHERE id=-1", 0)
+    wire.query(split, rows=[("5", "6")], fields=[("a", 20), ("b", 20)])
+    wire.query(mixed, rows=[("12", "5243", "424", "450", "1")],
+               fields=[("n", 20), ("total", 20), ("lo", 23), ("hi", 23), ("missing", 20)])
+    wire.query("SELECT count(*) FILTER (WHERE id=425) AS a,count(*) AS b FROM range_items",
+               rows=[("1", "2048")], fields=[("a", 20), ("b", 20)])
+    if check_plan:
+        for sql, reads in ((narrow, 27), (point, 1), (split, 12), (mixed, 14)):
+            details = plan(sql)
+            assert "usedPrimaryKeyRange=true" in details and f"heapRowsFetched={reads}," in details, details
+        details = plan(wide)
+        assert "IntegerPrimaryKeyRange" not in details and "rows=2048" in details, details
+
+    limited = "SELECT count(*) AS n FROM range_items WHERE id BETWEEN 10 AND 809"
+    wire.command("SET work_mem='64kB'", "SET")
+    count(limited, 800)
+    if check_plan:
+        details = plan(limited)
+        assert "usedPrimaryKeyRange=false" in details and "rows=2048" in details, details
+    wire.command("RESET work_mem", "RESET")
+    if check_plan:
+        details = plan(limited)
+        assert "usedPrimaryKeyRange=true" in details and "heapRowsFetched=800," in details, details
+
+    wire.command("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
+    count(narrow, 27, b"T")
+    if check_plan:
+        details = plan(narrow)
+        assert "usedPrimaryKeyRange=true" not in details and "rows=2048" in details, details
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("DELETE FROM range_items WHERE id=425", "DELETE 1", b"T")
+    count(point, 0, b"T")
+    count(narrow, 26, b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+    wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+    count(point, 1, b"T")
+    peer.command("DELETE FROM range_items WHERE id=425", "DELETE 1")
+    count(point, 1, b"T")
+    count(narrow, 27, b"T")
+    wire.command("COMMIT", "COMMIT")
+    count(point, 0)
+    count(narrow, 26)
+
+
 def check_heap_batches(wire, peer, server):
     wire.command("CREATE TABLE batch_items(id integer, qty integer, label text)", "CREATE TABLE")
     values = {i: (None if i % 7 == 0 else i - 200) for i in range(420)}
@@ -468,8 +542,12 @@ def main():
         check_text_reductions(wire, peer, check_plan=not reference)
         check_integer_expressions(wire, peer, check_plan=not reference)
         check_grouped_projection(wire, peer, check_plan=not reference)
+        check_primary_ranges(wire, peer, check_plan=not reference)
         check_heap_batches(wire, peer, None if reference else server)
-        print("Stored counts, grouped inputs, integer expressions and text-length reductions passed")
+        # check_heap_batches restarts our server with uncommitted writes.
+        wire.query("SELECT count(*) AS n FROM range_items WHERE id BETWEEN 424 AND 450",
+                   rows=[("26",)], fields=[("n", 20)])
+        print("Stored counts, primary ranges, grouped inputs, integer and text-length reductions passed")
 
 
 if __name__ == "__main__":
