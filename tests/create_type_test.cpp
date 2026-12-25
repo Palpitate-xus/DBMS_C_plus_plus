@@ -10,7 +10,20 @@ extern dbms::StorageEngine g_engine;
 
 namespace fs = std::filesystem;
 
-static void cleanup(const std::string& db) { if (std::filesystem::exists(db)) std::filesystem::remove_all(db); }
+static void createTestDatabase(const std::string& db) {
+    // Only a previous run can own files before this test opens the database.
+    fs::remove_all(g_engine.dbPath(db));
+    const auto result = g_engine.createDatabase(db, "utf8");
+    assert(result == dbms::DBStatus::OK);
+}
+
+// Let the engine finish outstanding writes and evict its caches before
+// removing a test database. Direct remove_all races with writeback.
+static void dropTestDatabase(const std::string& db) {
+    const auto result = g_engine.dropDatabase(db);
+    assert(result == dbms::DBStatus::OK);
+    assert(!fs::exists(g_engine.dbPath(db)));
+}
 
 static void setupSession(Session& s, const std::string& db) {
     s.username = "testuser";
@@ -20,8 +33,7 @@ static void setupSession(Session& s, const std::string& db) {
 
 static void test_composite_basic() {
     std::string db = testDbPath("ctype_basic");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
 
     Session s;
     setupSession(s, db);
@@ -37,14 +49,13 @@ static void test_composite_basic() {
     assert(ct.fields[1].first == "zip");
     assert(ct.fields[1].second == "int");
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CREATE TYPE] composite basic OK" << std::endl;
 }
 
 static void test_composite_numeric_modifier() {
     std::string db = testDbPath("ctype_numeric");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
 
     Session s;
     setupSession(s, db);
@@ -60,14 +71,13 @@ static void test_composite_numeric_modifier() {
     assert(ct.fields[1].first == "code");
     assert(ct.fields[1].second == "varchar(3)");
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CREATE TYPE] composite numeric(p,s) modifier OK" << std::endl;
 }
 
 static void test_composite_multiword_type() {
     std::string db = testDbPath("ctype_multiword");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
 
     Session s;
     setupSession(s, db);
@@ -80,14 +90,13 @@ static void test_composite_multiword_type() {
     assert(ct.fields[1].first == "ratio");
     assert(ct.fields[1].second == "double precision");
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CREATE TYPE] composite multi-word type OK" << std::endl;
 }
 
 static void test_drop_composite() {
     std::string db = testDbPath("ctype_drop");
-    cleanup(db);
-    assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
+    createTestDatabase(db);
 
     Session s;
     setupSession(s, db);
@@ -98,7 +107,7 @@ static void test_drop_composite() {
     assert(!ddl.executeSql("DROP TYPE pt", s));
     assert(!g_engine.isCompositeType(db, "pt"));
 
-    cleanup(db);
+    dropTestDatabase(db);
     std::cout << "[CREATE TYPE] drop composite OK" << std::endl;
 }
 
