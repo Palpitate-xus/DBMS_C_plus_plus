@@ -15,7 +15,13 @@
 
 extern dbms::StorageEngine g_engine;
 
-static void cleanup(const std::string& db) { if (std::filesystem::exists(db)) std::filesystem::remove_all(db); }
+// The runner owns an isolated working directory and removes it after exit.
+// A live catalog or background worker can still publish files during teardown.
+static std::string freshDatabase(const std::string& name) {
+    auto db = testDbPath(name);
+    assert(!std::filesystem::exists(db));
+    return db;
+}
 
 static void setupSession(Session& s, const std::string& db) {
     s.username = "testuser";
@@ -30,8 +36,7 @@ static std::string readBytes(const std::filesystem::path& path) {
 }
 
 static void test_enum_basic() {
-    std::string db = testDbPath("enum_basic");
-    cleanup(db);
+    std::string db = freshDatabase("enum_basic");
     assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
 
     Session s;
@@ -101,13 +106,11 @@ static void test_enum_basic() {
     auto rows = g_engine.query(db, "t", {}, {"id", "m"});
     assert(rows.size() == 2);
 
-    cleanup(db);
     std::cout << "[ENUM] basic OK" << std::endl;
 }
 
 static void test_enum_update() {
-    std::string db = testDbPath("enum_update");
-    cleanup(db);
+    std::string db = freshDatabase("enum_update");
     assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
 
     Session s;
@@ -123,13 +126,11 @@ static void test_enum_update() {
     assert(g_engine.update(db, "t", {{"c", "green"}}, {"=id 1"}) == dbms::DBStatus::OK);
     assert(g_engine.update(db, "t", {{"c", "yellow"}}, {"=id 1"}) == dbms::DBStatus::INVALID_VALUE);
 
-    cleanup(db);
     std::cout << "[ENUM] update OK" << std::endl;
 }
 
 static void test_named_enum_alter_updates_dependent_schemas() {
-    std::string db = testDbPath("enum_dependent_schema");
-    cleanup(db);
+    std::string db = freshDatabase("enum_dependent_schema");
     assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
 
     Session s;
@@ -235,7 +236,6 @@ static void test_named_enum_alter_updates_dependent_schemas() {
     }
 
     const std::string backup = db + "_backup";
-    cleanup(backup);
     assert(g_engine.physicalBackup(db, backup));
     priority.labels.push_back("later");
     assert(g_engine.updateEnumType(db, priority) == dbms::DBStatus::OK);
@@ -257,15 +257,12 @@ static void test_named_enum_alter_updates_dependent_schemas() {
         restoredCatalog().findEnumLabels(restoredType->oid);
     assert(restoredLabels.size() == 4);
     assert(restoredLabels.back().enumlabel == "urgent");
-    cleanup(backup);
 
-    cleanup(db);
     std::cout << "[ENUM] dependent schema updates OK" << std::endl;
 }
 
 static void test_enum_labels_round_trip_losslessly() {
-    std::string db = testDbPath("enum_lossless_labels");
-    cleanup(db);
+    std::string db = freshDatabase("enum_lossless_labels");
     assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
 
     Session s;
@@ -303,13 +300,11 @@ static void test_enum_labels_round_trip_losslessly() {
     assert(raw.find("pipe|label") == std::string::npos);
     assert(raw.find("line\nlabel") == std::string::npos);
 
-    cleanup(db);
     std::cout << "[ENUM] lossless labels OK" << std::endl;
 }
 
 static void test_enum_catalog_label_oid_stability() {
-    std::string db = testDbPath("enum_catalog_oids");
-    cleanup(db);
+    std::string db = freshDatabase("enum_catalog_oids");
     assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
 
     Session s;
@@ -356,13 +351,11 @@ static void test_enum_catalog_label_oid_stability() {
                renamed[index].enumsortorder);
     }
 
-    cleanup(db);
     std::cout << "[ENUM] catalog label OIDs OK" << std::endl;
 }
 
 static void test_enum_drop_dependencies_and_catalog_cleanup() {
-    std::string db = testDbPath("enum_drop_dependencies");
-    cleanup(db);
+    std::string db = freshDatabase("enum_drop_dependencies");
     assert(g_engine.createDatabase(db, "utf8") == dbms::DBStatus::OK);
 
     Session s;
@@ -416,7 +409,6 @@ static void test_enum_drop_dependencies_and_catalog_cleanup() {
     assert(!catalog().findType(standaloneTypeOid));
     assert(catalog().findEnumLabels(standaloneTypeOid).empty());
 
-    cleanup(db);
     std::cout << "[ENUM] drop dependency/catalog cleanup OK" << std::endl;
 }
 
@@ -424,8 +416,7 @@ static void test_enum_legacy_migration_and_atomic_rewrites() {
     namespace fs = std::filesystem;
     using dbms::DBStatus;
 
-    std::string db = testDbPath("enum_atomic_metadata");
-    cleanup(db);
+    std::string db = freshDatabase("enum_atomic_metadata");
     assert(g_engine.createDatabase(db, "utf8") == DBStatus::OK);
     const fs::path metadata = fs::path(db) / ".enums";
     {
@@ -483,7 +474,6 @@ static void test_enum_legacy_migration_and_atomic_rewrites() {
     assert((afterDrop.getEnumType(db, "neighbor").labels ==
             std::vector<std::string>{"keep"}));
 
-    cleanup(db);
     std::cout << "[ENUM] migration and atomic rewrites OK" << std::endl;
 }
 
