@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Reuse immutable declarations across query binding and catalog reads",
+      "gap_ids": ["CAT-02"],
+      "status": "partial",
+      "evidence": ["src/catalog/catalog.cpp", "src/catalog/CatalogService.cpp", "src/catalog/CatalogAttributeScan.h", "src/catalog/TypeCatalogScan.h", "src/commands/TableManage.cpp", "src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/catalog_declaration_snapshot_test.cpp", "tests/catalog_namespace_snapshot_test.cpp", "tests/catalog_declaration_snapshot_protocol_e2e_test.py"],
+      "verification": ["eabc73d2 passed 1222/1225 native, 4/4 frontend, 893/914 Python and 512 SQL comparisons. The extended namespace test passed 208 checks. Peer DDL and rollback passed on both engines. Local crash recovery retained the committed column. Complete dependency and default reads remain separate."]
+    },
+    {
       "issue": "2026-12-25 Expose pg_index vectors, retain B-tree key ordering and read case conversion indexes",
       "gap_ids": ["CAT-03", "PROTO-04"],
       "status": "partial",

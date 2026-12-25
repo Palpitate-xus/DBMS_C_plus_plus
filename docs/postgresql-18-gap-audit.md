@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="catalog-sharing-20261225"></a>
+
+## 2026-12-25 · 多次查询共用同一版表结构
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/inval.c#L1-L45) 在语句结束、事务提交和回滚时处理目录缓存的失效通知。[SQLite](https://www.sqlite.org/fileformat2.html#schema_cookie) 用文件头中的版本号判断表结构是否改变。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/catalog/catalog_set.cpp#L518-L544) 沿目录对象的版本记录寻找当前事务可见的定义。
+
+本库每次先检查数据库目录、事务归属和磁盘上的文件是否变化，再从当前事务可读的目录中取出一份只读数据。查询可以共用模式、表、列、类型、函数和枚举标签。改动这些定义后，后续读取会重新生成这份数据。正在使用旧版本的查询可以继续读完。旧接口交出行指针后，调用方可能直接改动那一行，此时暂停共用，直到目录重新加载成功。
+
+`CAT-02` 仍为部分实现。默认值和依赖关系继续按需单独读取。数据库首次从磁盘读取时仍需加载文件。每个活跃目录会多保留一份定义，长查询还可能延长旧版本的存活时间。本轮没有改变磁盘格式，也没有给系统表增加完整的多版本并发控制。[正确性测试](test-report.md#catalog-sharing-20261225) · [计时方法](performance-report-2026-10-30.md#catalog-sharing-20261225)
+
 <a id="index-vectors-20261225"></a>
 
 ## 2026-12-25 · 识别索引键、附带列和表达式

@@ -7,6 +7,15 @@
 ## 最近更新
 
 <details>
+<summary>重复查询时可以共用表结构信息 · 2026-12-25</summary>
+
+以前，查一行数据也可能复制整个库的表和列定义。现在只要定义没变，就能重复使用。改列名后提交，其他连接能查到新列名。回滚后，原列名仍然可用。
+
+[性能对照](docs/performance-report-2026-10-30.md#catalog-sharing-20261225) · [测试结果](docs/test-report.md#catalog-sharing-20261225)
+
+</details>
+
+<details>
 <summary>可以查到索引用了哪些列、怎么排序 · 2026-12-25</summary>
 
 现在能查到复合索引里每一列的排序方向、空值排在前面还是后面，以及哪些列只用来保存附带数据。重启后仍能读到新建索引的这些设置。
@@ -21,15 +30,6 @@
 一行数据太大时，数据库可以把长文本分块存放。现在通过系统目录就能查到存放这些数据的表和索引。普通表改名后，仍能通过原来的编号找到它们。
 
 [查询示例](docs/MANUAL.md#toast-catalog-20261225) · [测试结果](docs/test-report.md#toast-catalog-20261225) · [性能对照](docs/performance-report-2026-10-30.md#toast-catalog-20261225)
-
-</details>
-
-<details>
-<summary>建表时会检查外键引用的每一列 · 2026-12-25</summary>
-
-以前，一个外键列引用了父表的两列时，数据库可能只检查第一列就允许建表。现在会拒绝这样的定义，并区分表不存在、列不存在和类型不匹配等错误。
-
-[外键示例](docs/MANUAL.md#foreign-key-columns-20261225) · [测试结果](docs/test-report.md#table-types-20261225)
 
 </details>
 
