@@ -229,6 +229,21 @@ def competing_indexes(wire, peer, reference):
     verify(prefix + "region=1 AND (ticket<306 OR ticket>=2344)", 5, "ticket", 10)
     verify("SELECT count(*) FILTER (WHERE ticket=725) AS n FROM deliveries "
            "WHERE id BETWEEN 100 AND 800", 1, "ticket", 1)
+    # There are more than 256 ticket keys, so the cost must cover the
+    # original intervals. Each second row fails the region check.
+    page = "SELECT ticket FROM deliveries WHERE " + condition + " ORDER BY ticket"
+    for suffix, tickets in ((" LIMIT 2", (681, 683)), (" DESC LIMIT 1 OFFSET 1", (1057,))):
+        query = page + suffix
+        wire.query(query, rows=[(str(ticket),) for ticket in tickets],
+                   fields=[("ticket", 23)], tag=f"SELECT {len(tickets)}")
+        if not reference:
+            plan = explain(wire, query)
+            assert "keyColumn=ticket," in plan and "pageDemand=2," in plan, plan
+            assert "heapRowsFetched=4," in plan and "signedIndexRange=true" in plan, plan
+    # The first match can be beyond the bounded list of legacy point keys.
+    wire.query("SELECT ticket FROM deliveries WHERE " + condition +
+               " AND id>=700 ORDER BY ticket LIMIT 2",
+               rows=[("1001",), ("1003",)], fields=[("ticket", 23)], tag="SELECT 2")
     wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
     wire.query(CHOICE, rows=[("1",)], fields=[("n", 20)], ready=b"T")
     peer.command("UPDATE deliveries SET ticket=NULL WHERE id=425", "UPDATE 1")

@@ -9424,11 +9424,14 @@ static std::optional<double> integerRangeFraction(const Column& field,
 
 static std::optional<double> secondaryKeyCost(StorageEngine& engine, const std::string& database,
         const TableSchema& schema, const SecondaryKeyRead& read) {
-    if (read.page && read.page->truncated) return {};
     const auto& field = schema.cols[read.column];
     const auto stats = engine.getAnalyzedColumnStatistics(database, schema.tablename, field.dataName);
     if (!stats || stats->totalRows <= 0) return {};
-    if (read.keys.empty()) {
+    // The bounded key list for an ordered page may be only a prefix.
+    // Cost the full intervals, never just the first enumerated keys. The
+    // storage reader still stops only after enough rows pass the full WHERE.
+    if (read.keys.empty() || (read.page && read.page->truncated)) {
+        if (read.ranges.empty()) return {};
         const auto fraction = integerRangeFraction(field, *stats, read.ranges);
         if (!fraction) return {};
         return QueryPlanner::costScan("index_scan", *fraction * stats->totalRows + read.ranges.size(), 0);
