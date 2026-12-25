@@ -11,20 +11,23 @@ inline constexpr std::string_view pgOwnedCatalogs[] = {
     "pg_class", "pg_attribute", "pg_type", "pg_attrdef", "pg_depend", "pg_inherits", "pg_settings", "pg_am", "pg_collation",
     "pg_constraint", "pg_roles", "pg_publication_tables", "pg_index", "pg_description"};
 
-inline bool isPgOwnedCatalog(std::string_view name) {
+inline bool catalogSourceName(std::string_view schema, std::string_view name) {
+    if (name == "attributes") return schema.empty() || schema == "information_schema";
+    if (!schema.empty() && schema != "pg_catalog") return false;
     return std::find(std::begin(pgOwnedCatalogs), std::end(pgOwnedCatalogs), name) !=
            std::end(pgOwnedCatalogs);
 }
 
 // This is a cheap prefilter for common statements. Binding determines identity.
 inline bool mentionsPgOwnedCatalog(std::string_view sql) {
-    return std::any_of(std::begin(pgOwnedCatalogs), std::end(pgOwnedCatalogs),
-        [&](std::string_view name) {
-            return std::search(sql.begin(), sql.end(), name.begin(), name.end(),
-                [](unsigned char input, char expected) {
-                    return (input >= 'A' && input <= 'Z' ? input + ('a' - 'A') : input) == expected;
-                }) != sql.end();
-        });
+    const auto mentions = [&](std::string_view name) {
+        return std::search(sql.begin(), sql.end(), name.begin(), name.end(),
+            [](unsigned char input, char expected) {
+                return (input >= 'A' && input <= 'Z' ? input + ('a' - 'A') : input) == expected;
+            }) != sql.end();
+    };
+    return std::any_of(std::begin(pgOwnedCatalogs), std::end(pgOwnedCatalogs), mentions) ||
+           mentions("attributes");
 }
 
 // A metadata-only admission probe for FROM trees. CTE names/aliases are not
@@ -38,7 +41,7 @@ inline bool pgOwnedCatalogSourceCandidate(const Stmt* root) {
         if(item->type==FromItem::Type::Table) {
             CatalogManager::QualifiedName name;
             return CatalogManager::parseQualifiedName(item->tableName,name,true) &&
-                isPgOwnedCatalog(name.name) && (name.schema.empty() || name.schema=="pg_catalog");
+                catalogSourceName(name.schema, name.name);
         }
         return statement(item->subquery.get(),depth+1) ||
             source(item->left.get(),depth+1) || source(item->right.get(),depth+1);
@@ -61,7 +64,7 @@ inline bool pgOwnedCatalogSourceCandidate(const Stmt* root) {
 
 inline bool ownsPgOwnedCatalogSource(const PreparedQuery& query) {
     for(const auto& range:query.sourceRanges)
-        if(range.relationSchema=="pg_catalog" && isPgOwnedCatalog(range.relationName) &&
+        if(!range.relationSchema.empty() && catalogSourceName(range.relationSchema, range.relationName) &&
            !range.cteStatement && !range.viewQuery)return true;
     return false;
 }

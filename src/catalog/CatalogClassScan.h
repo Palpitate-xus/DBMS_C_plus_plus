@@ -71,11 +71,11 @@ inline bool byteComparison(const PredicateCollationBinding& binding) {
 
 // Only the leading test can exclude a source row without skipping earlier
 // errors or volatile expressions. Keep the executor's original predicate.
-inline ClassNameFilter classNameFilter(const PreparedQuery::SourceRange& range) {
+inline ClassNameFilter catalogNameFilter(const PreparedQuery::SourceRange& range,
+        int16_t attribute, std::string_view fieldName) {
     using namespace class_scan_detail;
     const auto* select = dynamic_cast<const SelectStmt*>(range.owner);
-    if (!select || range.source != select->fromClause.get() ||
-        range.relationSchema != "pg_catalog" || range.relationName != "pg_class") return {};
+    if (!select || range.source != select->fromClause.get()) return {};
     const auto* predicate = dynamic_cast<const BinaryOpExpr*>(select->whereClause.get());
     while (predicate && !predicate->preparedSubquery &&
            (predicate->op == "AND" || predicate->op == "and"))
@@ -96,7 +96,7 @@ inline ClassNameFilter classNameFilter(const PreparedQuery::SourceRange& range) 
         if (binding.scopeDepth || binding.mergedUsing || binding.sourceOrdinal != range.ordinal ||
             binding.typeOid != 19 || binding.columnOrdinal >= range.columns.size()) return false;
         const auto& field = range.columns[binding.columnOrdinal];
-        return field.physicalAttributeNumber == 2 && field.typeOid == 19 && field.name == "relname";
+        return field.physicalAttributeNumber == attribute && field.typeOid == 19 && field.name == fieldName;
     };
 
     ClassNameFilter filter;
@@ -131,6 +131,11 @@ inline ClassNameFilter classNameFilter(const PreparedQuery::SourceRange& range) 
         filter.keys.erase(std::unique(filter.keys.begin(), filter.keys.end()), filter.keys.end());
     }
     return filter;
+}
+
+inline ClassNameFilter classNameFilter(const PreparedQuery::SourceRange& range) {
+    if (range.relationSchema != "pg_catalog" || range.relationName != "pg_class") return {};
+    return catalogNameFilter(range, 2, "relname");
 }
 
 namespace system_catalog {

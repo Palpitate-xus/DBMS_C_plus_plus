@@ -24,6 +24,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/InformationSchemaAttributes.h"
 #include "catalog/PgDefaultCatalog.h"
 #include "expression/ArrayDatumInput.h"
 #include "expression/LogarithmFunctions.h"
@@ -22728,6 +22729,11 @@ class PreparedWithDmlRuntime {
                     catalogFilter(dbms::foreign_key_catalog::ownerAttribute),
                     catalogFilter(dbms::foreign_key_catalog::referencedAttribute),
                     catalogFilter(dbms::foreign_key_catalog::oidAttribute)));
+            } else if (range.relationSchema == dbms::information_attributes::schema &&
+                       range.relationName == dbms::information_attributes::name) {
+                const auto metadata = g_engine.catalogService().declarationSnapshot(session_.currentDB);
+                virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::information_attributes::rows(
+                    *metadata, session_.currentDB, dbms::catalogNameFilter(range, 3, "udt_name")));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::publication_tables::name) {
                 virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::publication_tables::rows(g_engine, session_.currentDB));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::roles_catalog::name) {

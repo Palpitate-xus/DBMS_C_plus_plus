@@ -13,6 +13,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/InformationSchemaAttributes.h"
 #include "ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
 #include "parser/GroupingQueryShape.h"
@@ -12205,9 +12206,11 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                     row = transition->rows[index];
                     return true;
                 });
-        } else if (found->relationSchema == "pg_catalog" &&
-                   (found->relationName == foreign_key_catalog::name || found->relationName == roles_catalog::name ||
-                    found->relationName == publication_tables::name)) {
+        } else if ((found->relationSchema == "pg_catalog" &&
+                    (found->relationName == foreign_key_catalog::name || found->relationName == roles_catalog::name ||
+                     found->relationName == publication_tables::name)) ||
+                   (found->relationSchema == information_attributes::schema &&
+                    found->relationName == information_attributes::name)) {
             for (const auto& output : found->columns) {
                 Column column;
                 column.dataName = output.name;
@@ -12216,7 +12219,12 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                 schema.append(column);
             }
             std::function<PreparedQueryRows()> readRows;
-            if (found->relationName == publication_tables::name) {
+            if (found->relationSchema == information_attributes::schema) {
+                readRows = [engine, database, filter = catalogNameFilter(*found, 3, "udt_name")] {
+                    const auto metadata = engine->catalogService().declarationSnapshot(database);
+                    return information_attributes::rows(*metadata, database, filter);
+                };
+            } else if (found->relationName == publication_tables::name) {
                 readRows = [engine, database] { return publication_tables::rows(*engine, database); };
             } else if (found->relationName == roles_catalog::name) {
                 const auto oid = catalogOidLiteralFilter(*found, true, roles_catalog::oidAttributeNumber);

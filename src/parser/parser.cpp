@@ -10442,6 +10442,12 @@ StmtPtr SQLParser::parseCreateType(const std::vector<std::string>& tokens, size_
                 !CatalogManager::parseQualifiedName(tokens[pos++], field, true) || !field.schema.empty())
                 return nullptr;
             auto type = consumeDeclaredType(tokens, pos);
+            if (pos < tokens.size() && toLower(tokens[pos]) == "collate") {
+                ++pos;
+                std::string collation;
+                if (!parseQualifiedIdentifier(tokens, pos, collation, true)) return nullptr;
+                composite->collations.emplace(field.name, std::move(collation));
+            }
             composite->fields.emplace_back(std::move(field.name), renderDeclaredType(type));
             if (pos >= tokens.size() || tokens[pos] != ",") break;
             if (++pos == tokens.size() || tokens[pos] == ")") return nullptr;

@@ -1,6 +1,7 @@
 #include "parser/GroupingQueryShape.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "catalog/pg_owned_catalog_query.h"
+#include "catalog/InformationSchemaAttributes.h"
 #include "common/InternalCharCodec.h"
 #include "catalog/RelationSearchPath.h"
 #include "catalog/type_catalog.h"
@@ -5428,7 +5429,8 @@ static bool protocolUsesNestedOrdinaryView(const SelectStmt& root, const Session
             if (!catalog) catalog = g_engine.catalogService().acquire(session.currentDB);
             const auto relation = catalog->resolveRelationSnapshot(SQLParser::quoteIdentifier(name.name), path);
             // Compiled system catalog views have their own descriptor owners.
-            return relation && relation->relkind == 'v' && relation->relnamespace != 11;
+            return relation && relation->relkind == 'v' && relation->relnamespace != 11 &&
+                !information_attributes::matches(*catalog, *relation);
         };
     query = [&](const SelectStmt& select, Names ctes) {
         // A view may be the only source of a read-only WITH definition or a

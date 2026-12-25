@@ -47,6 +47,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/InformationSchemaAttributes.h"
 #include "common/DataDirectory.h"
 #include "common/DirectoryReader.h"
 #include "storage/VariableRow.h"
@@ -49341,6 +49342,12 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             for (auto schema : schemas) {
                 if (schema == "pg_temp" && session) schema = sessionTempSchemaName(*session);
                 QueryRelationMetadata description{schema, requested.name, {}, {}};
+                if (schema == information_attributes::schema && requested.name == information_attributes::name) {
+                    description.columns = information_attributes::descriptor(catalog);
+                    for (auto& column : description.columns)
+                        column.typeMetadata = metadata.datumType(column.type, column.typeOid);
+                    return description;
+                }
                 if (schema == "pg_catalog") {
                     if (requested.name == roles_catalog::name || requested.name == publication_tables::name) {
                         description.columns = requested.name == roles_catalog::name

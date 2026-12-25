@@ -40,6 +40,7 @@
 #include "catalog/PgIndexPredicate.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/InformationSchemaAttributes.h"
 #include "catalog/ExplicitIndexAttributes.h"
 #include "catalog/RelationSearchPath.h"
 #include "catalog/systables.h"
@@ -5916,6 +5917,8 @@ SchemaNamespaceResult dropSchemaNamespace(StorageEngine& engine,
     if (engine.inTransaction() && engine.transactionDatabase() != database)
         return {DBStatus::INVALID_VALUE, "namespace operation belongs to another transaction database", {}};
     if (engine.isReadOnly()) throw DbError("25006", "cannot drop schema in a read-only transaction");
+    if (name == information_attributes::schema)
+        return {DBStatus::INVALID_VALUE, "cannot drop a system schema", {}};
     if (!engine.schemaExists(database, name)) {
         bool catalogExists = false;
         for (const auto& entry : engine.catalogService().metadataSnapshot(database).namespaces)
@@ -12286,11 +12289,12 @@ StoredShapeDependents requireSafeCompositeLayoutChange(StorageEngine& engine, Ca
 
 } // namespace
 
-void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
-    const StorageEngine::CompositeType& current, const StorageEngine::CompositeType* previous,
-    const std::string& renamedAttribute, const std::string& newAttributeName,
-    DdlTransaction* alteration, const std::function<void(const StorageEngine::CompositeType&)>& beforePublish,
-    const std::set<std::string>& droppedAttributes, bool onlyShapeEdits) {
+static void publishCompositeTypeCatalog(StorageEngine& engine, const Session& session,
+    const StorageEngine::CompositeType& current, const std::map<std::string, std::string>& collations,
+    const StorageEngine::CompositeType* previous = nullptr, const std::string& renamedAttribute = {},
+    const std::string& newAttributeName = {}, DdlTransaction* alteration = nullptr,
+    const std::function<void(const StorageEngine::CompositeType&)>& beforePublish = {},
+    const std::set<std::string>& droppedAttributes = {}, bool onlyShapeEdits = false) {
     auto& catalog = engine.catalogService().get(session.currentDB);
     const auto [schema, name] = compositeOwner(current);
     const auto [oldSchema, oldName] = previous ? compositeOwner(*previous) : compositeOwner(current);
@@ -12355,6 +12359,8 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
     }
     std::set<std::string> names;
     std::set<int16_t> retained;
+    ExpressionCollationLookup lookup;
+    if (!collations.empty()) lookup = engine.freezeExpressionCollations(session.currentDB);
     for (const auto& [field, spelling] : current.fields) {
         if (!names.insert(field).second) throw DbError("42701", "duplicate composite attribute: " + field);
         const auto& oldField = field == newAttributeName ? renamedAttribute : field;
@@ -12405,6 +12411,18 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
         attr.attalign = type->typalign;
         attr.attstorage = type->typstorage;
         attr.attcollation = type->typcollation;
+        if (const auto chosen = collations.find(field); chosen != collations.end()) {
+            const auto resolved = lookup(chosen->second);
+            if (!type->typcollation)
+                throw DbError("42804", "collations are not supported by type " + spelling);
+            const auto& known = collation_catalog::collations;
+            const auto entry = std::find_if(known.begin(), known.end(), [&](const auto& candidate) {
+                return resolved.identity == std::string("pg_catalog.") + candidate.name;
+            });
+            if (entry == known.end())
+                throw DbError("0A000", "composite field collation has no catalog identity");
+            attr.attcollation = entry->oid;
+        }
         attr.attndims = definition.isArray ? 1 : 0;
         if (!declaredColumnTypeMod(definition, attr.atttypmod) && !definition.typeMods.empty())
             throw DbError("22023", "invalid composite field type modifier: " + spelling);
@@ -12500,6 +12518,15 @@ void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
         if (!alteration) throw DbError("XX000", "composite field rename has no DDL owner");
         publishDependentViewRenames(catalog, session.currentDB, viewRenames, *alteration, engine);
     }
+}
+
+void updateCompositeTypeCatalog(StorageEngine& engine, const Session& session,
+    const StorageEngine::CompositeType& current, const StorageEngine::CompositeType* previous,
+    const std::string& renamedAttribute, const std::string& newAttributeName,
+    DdlTransaction* alteration, const std::function<void(const StorageEngine::CompositeType&)>& beforePublish,
+    const std::set<std::string>& droppedAttributes, bool onlyShapeEdits) {
+    publishCompositeTypeCatalog(engine, session, current, {}, previous, renamedAttribute,
+                                newAttributeName, alteration, beforePublish, droppedAttributes, onlyShapeEdits);
 }
 
 bool DdlExecutor::executeCreateType(const CreateObjectStmt* stmt, Session& s) {
@@ -12693,7 +12720,7 @@ bool DdlExecutor::executeCreateType(const CreateObjectStmt* stmt, Session& s) {
         std::cout << "CREATE TYPE failed" << std::endl;
         return true;
     }
-    updateCompositeTypeCatalog(g_engine, s, ct);
+    publishCompositeTypeCatalog(g_engine, s, ct, declaration->collations);
     txn.recordCreate(DdlObjectKind::Type, ct.name);
     if (!txn.commit()) return true;
     std::cout << "CREATE TYPE succeeded" << std::endl;
@@ -13868,7 +13895,8 @@ static std::vector<ViewRenamePlan> planCompositeFieldViewRenames(
         return CatalogManager::parseQualifiedName(token, field, true) && field.schema.empty() && field.name == oldName;
     };
     for (const auto& view : metadata.relations) {
-        if ((view.relkind != 'v' && view.relkind != 'm') || view.relnamespace == 11) continue;
+        if ((view.relkind != 'v' && view.relkind != 'm') || view.relnamespace == 11 ||
+            information_attributes::matches(catalog, view)) continue;
         ViewRenamePlan plan;
         plan.oid = view.oid;
         plan.materialized = view.relkind == 'm';
@@ -14293,6 +14321,7 @@ static void dropColumnDependentViews(
     for (const auto& view : catalog.listClasses()) {
         if (view.relkind != 'v') continue;
         // These catalog views have compiled sources and no stored user query.
+        if (information_attributes::matches(catalog, view)) continue;
         if (view.relnamespace == 11 &&
             (view.relname == "pg_stats" || view.relname == roles_catalog::name ||
              view.relname == publication_tables::name)) continue;
@@ -14449,7 +14478,7 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
                 dbms::expandSessionSearchPathEntry(rawSchema, s.username);
             if (candidate == "pg_catalog" || candidate == "pg_temp" ||
                 candidate.rfind("pg_temp_", 0) == 0 ||
-                !g_engine.schemaExists(s.currentDB, candidate)) {
+                (candidate != information_attributes::schema && !g_engine.schemaExists(s.currentDB, candidate))) {
                 continue;
             }
             schemaName = candidate;
@@ -14463,6 +14492,13 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
     }
     viewname = schemaName == "public" ? qualifiedName.name
                                          : schemaName + "." + qualifiedName.name;
+    if (schemaName == information_attributes::schema && qualifiedName.name == information_attributes::name) {
+        if (stmt->replace)
+            std::cout << "ERROR: cannot replace a system view (SQLSTATE 2BP01)" << std::endl;
+        else
+            std::cout << "ERROR: relation \"" << viewname << "\" already exists (SQLSTATE 42P07)" << std::endl;
+        return true;
+    }
     if (!g_engine.schemaExists(s.currentDB, schemaName)) {
         std::cout << "ERROR: schema \"" << schemaName
                   << "\" does not exist (SQLSTATE 3F000)" << std::endl;
@@ -14818,7 +14854,7 @@ bool DdlExecutor::executeAlterView(const AlterObjectStmt* stmt, Session& s) {
 
         const auto space = catalog.getNamespace(relation->relnamespace);
         if (!space) throw DbError("XX001", "view namespace is missing");
-        if (space->nspname == "pg_catalog")
+        if (space->nspname == "pg_catalog" || information_attributes::matches(catalog, *relation))
             throw DbError("42501", "permission denied: cannot change a system view");
 
         if (optionChange) {
@@ -15075,6 +15111,10 @@ bool DdlExecutor::executeDropView(const DropStmt* stmt, Session& s) {
         return true;
     }
 
+    if (relation && information_attributes::matches(*catalog, *relation)) {
+        std::cout << "ERROR: cannot drop a system view (SQLSTATE 2BP01)" << std::endl;
+        return true;
+    }
     const bool physicalExists =
         g_engine.viewExists(s.currentDB, viewName);
     if (relation && relation->relkind != 'v') {

@@ -22,6 +22,7 @@
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/InformationSchemaAttributes.h"
 #include "common/SqlArrayText.h"
 #include "replication/LogicalDecoder.h"
 #include "catalog/PgIndexCatalog.h"
@@ -500,6 +501,7 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     const bool initializedStatisticsView=analyzed_statistics::bootstrapView(*catalog);
     const bool initializedRoles=roles_catalog::bootstrap(*catalog);
     const bool initializedPublicationTables = publication_tables::bootstrap(*catalog);
+    const bool initializedAttributesView = information_attributes::bootstrap(*catalog);
     const bool publishedSystemAttributes=system_attributes::published(directory);
     const bool initializedSystemAttributes=catalog->bootstrapSystemAttributes(publishedSystemAttributes);
     (void)catalog->bootstrapSystemCatalogCollations(true);
@@ -554,7 +556,7 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     // Preserve init-time identities and legacy object numbers. Once all
     // built-in declarations exist, ordinary allocations use the normal range.
     const bool upgradedTableTypes = catalog->finishOidBootstrap();
-    if((upgradedTableTypes || initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
+    if((upgradedTableTypes || initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedAttributesView || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
         throw DbError("58030","could not publish initialized system view identities");
     if (!publishedExplicitIndexAttributes && index_file::writeAtomicallyNoReplace(
             explicitIndexAttributesMarker, explicitIndexAttributesVersion) != index_file::WriteResult::OK)
@@ -2067,19 +2069,20 @@ namespace {
 
 template<size_t N>
 QueryRowDescriptor systemViewDescriptor(const CatalogManager::MetadataSnapshot& catalog,
-        const std::string& name, const std::array<system_catalog::Field, N>& fields) {
+        const std::string& name, const std::array<system_catalog::Field, N>& fields,
+                         Oid namespaceOid = 11, const std::array<int32_t, N>* modifiers = nullptr) {
     const auto view = std::find_if(catalog.relations.begin(), catalog.relations.end(), [&](const auto& row) {
-        return row.relnamespace == 11 && row.relname == name;
+        return row.relnamespace == namespaceOid && row.relname == name;
     });
     if (view == catalog.relations.end() || view->relkind != 'v' || view->relnatts != static_cast<int16_t>(fields.size()))
         throw DbError("XX001", "missing " + name + " view declaration");
     const auto rowType = std::find_if(catalog.types.begin(), catalog.types.end(), [&](const auto& type) {
-        return type.oid == view->reltype && type.typrelid == view->oid && type.typnamespace == 11 &&
+        return type.oid == view->reltype && type.typrelid == view->oid && type.typnamespace == namespaceOid &&
             type.typname == name && type.typtype == 'c';
     });
     if (rowType == catalog.types.end()) throw DbError("XX001", "invalid " + name + " row type");
     const auto arrayType = std::find_if(catalog.types.begin(), catalog.types.end(), [&](const auto& type) {
-        return type.oid == rowType->typarray && type.typelem == rowType->oid && type.typnamespace == 11;
+        return type.oid == rowType->typarray && type.typelem == rowType->oid && type.typnamespace == namespaceOid;
     });
     if (arrayType == catalog.types.end()) throw DbError("XX001", "invalid " + name + " array type");
     std::array<const PgAttributeRow*, N> attrs{};
@@ -2094,13 +2097,14 @@ QueryRowDescriptor systemViewDescriptor(const CatalogManager::MetadataSnapshot& 
         const auto& field = fields[i];
         const auto* attr = attrs[i];
         if (!attr || attr->attname != field.name || attr->atttypid != field.type || attr->attlen != field.size ||
-            attr->attnotnull || attr->attisdropped || attr->atttypmod != -1)
+            attr->attnotnull || attr->attisdropped || attr->atttypmod != (modifiers ? (*modifiers)[i] : -1))
             throw DbError("XX001", "conflicting " + name + " field declaration");
         names.emplace_back(field.name);
     }
     auto result = system_catalog::ownedDescriptor(fields, names);
     for (auto& column : result) {
         column.physicalRelationOid = view->oid;
+        if (modifiers) column.typeMod = (*modifiers)[column.physicalAttributeNumber - 1];
         if (column.typeOid == 1009) column.type = "text[]";
         if (column.typeOid == 1003) column.type = "name[]";
     }
@@ -2109,11 +2113,12 @@ QueryRowDescriptor systemViewDescriptor(const CatalogManager::MetadataSnapshot& 
 
 template<size_t N>
 bool bootstrapSystemView(CatalogManager& catalog, const std::string& name,
-                         const std::array<system_catalog::Field, N>& fields) {
-    const auto space = catalog.getNamespace(11);
-    if (!space || space->nspname != "pg_catalog") throw DbError("XX001", "missing " + name + " namespace");
+                         const std::array<system_catalog::Field, N>& fields,
+                         Oid namespaceOid = 11, const std::array<int32_t, N>* modifiers = nullptr) {
+    const auto space = catalog.getNamespace(namespaceOid);
+    if (!space || (namespaceOid == 11 && space->nspname != "pg_catalog")) throw DbError("XX001", "missing " + name + " namespace");
     if (catalog.getClassByName(name, space->oid)) {
-        (void)systemViewDescriptor(catalog.metadataSnapshot(false), name, fields);
+        (void)systemViewDescriptor(catalog.metadataSnapshot(false), name, fields, namespaceOid, modifiers);
         return false;
     }
     if (catalog.getTypeByName(name, space->oid) || catalog.getTypeByName("_" + name, space->oid))
@@ -2149,13 +2154,14 @@ bool bootstrapSystemView(CatalogManager& catalog, const std::string& name,
     for (size_t i = 0; i < fields.size(); ++i) {
         const auto& field = fields[i];
         const auto type = catalog.getType(field.type);
-        if (!type || type->typnamespace != space->oid || type->typlen != field.size)
+        if (!type || type->typnamespace != 11 || type->typlen != field.size)
             throw DbError("XX001", "missing " + name + " field type");
         PgAttributeRow attr;
         attr.attrelid = view.oid;
         attr.attnum = i + 1;
         attr.attname = field.name;
         attr.atttypid = type->oid;
+        if (modifiers) attr.atttypmod = (*modifiers)[i];
         attr.attlen = type->typlen;
         attr.attbyval = type->typbyval;
         attr.attalign = type->typalign;
@@ -2172,6 +2178,23 @@ bool bootstrapSystemView(CatalogManager& catalog, const std::string& name,
 }
 
 } // namespace
+
+namespace information_attributes {
+
+bool bootstrap(CatalogManager& catalog) {
+    const auto existing = catalog.getNamespaceByName(schema);
+    const auto oid = existing ? existing->oid : catalog.createNamespace(schema, 10);
+    return bootstrapSystemView(catalog, name, fields, oid, &modifiers);
+}
+
+QueryRowDescriptor descriptor(const CatalogManager::MetadataSnapshot& metadata) {
+    const auto space = std::find_if(metadata.namespaces.begin(), metadata.namespaces.end(),
+        [](const auto& entry) { return entry.nspname == schema; });
+    if (space == metadata.namespaces.end()) throw DbError("XX001", "missing information_schema namespace");
+    return systemViewDescriptor(metadata, name, fields, space->oid, &modifiers);
+}
+
+} // namespace information_attributes
 
 namespace publication_tables {
 
