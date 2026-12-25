@@ -58,6 +58,21 @@ def signatures(wire, peer):
     available(peer, "5,7", True)
 
 
+def unlock_warnings(wire):
+    for suffix, mode in (("", "ExclusiveLock"), ("_shared", "ShareLock")):
+        for key in ("99", "99,0"):
+            name = "pg_advisory_unlock" + suffix
+            sql = f"SELECT {name}({key})"
+            messages = wire.send_statements(sql)
+            warnings = [wire.client.diagnostic_fields(body) for kind, body in messages if kind == b"N"]
+            assert [(d[b"S"], d[b"C"], d[b"M"]) for d in warnings] == [
+                (b"WARNING", b"01000", f"you don't own a lock of type {mode}".encode())], messages
+            kinds = [kind for kind, _ in messages]
+            assert kinds.index(b"N") < kinds.index(b"D")
+            wire.check(sql, [(kind, body) for kind, body in messages if kind != b"N"],
+                       rows=[("f",)], fields=[(name, 16)])
+
+
 def effects(wire, peer):
     for suffix in ("LIMIT 0", "OFFSET 1"):
         wire.query("SELECT pg_advisory_lock(31) " + suffix, tag="SELECT 0",
@@ -278,6 +293,7 @@ def main():
             wire = Wire(review.client, review.sock)
             for mode in (wire, Wire(review.client, review.sock, extended=True)):
                 signatures(mode, peer)
+                unlock_warnings(mode)
                 effects(mode, peer)
                 anonymous_blocks(mode, peer)
                 boolean_effects(mode, peer)

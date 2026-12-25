@@ -3,6 +3,7 @@
 #include "commands/TableManage.h"
 #include "expression/function_namespace.h"
 #include "parser/ast.h"
+#include "process/OutputCapture.h"
 #include "common/DbError.h"
 #include "expression/ExprEvaluator.h"
 #include "utils/Session.h"
@@ -68,8 +69,14 @@ ExprValue invokeAdvisory(const AdvisoryFunction& function,
         session->currentDB, pair ? AdvisoryKeySpace::IntPair : AdvisoryKeySpace::BigInt,
         pair ? keyPart<int32_t>(args[0]) : keyPart<int64_t>(args[0]),
         pair ? keyPart<int32_t>(args[1]) : 0};
-    if (function.action == Action::Unlock)
-        return {"boolean", manager.unlockSession(key, owner, function.mode) ? "t" : "f"};
+    if (function.action == Action::Unlock) {
+        const bool released = manager.unlockSession(key, owner, function.mode);
+        if (!released)
+            emitWarning(function.mode == AdvisoryLockMode::Shared
+                ? "you don't own a lock of type ShareLock"
+                : "you don't own a lock of type ExclusiveLock");
+        return {"boolean", released ? "t" : "f"};
+    }
 
     const bool implicit = function.scope == AdvisoryLockScope::Transaction && !engine.inTransaction();
     if (implicit) manager.beginTransaction(owner);
