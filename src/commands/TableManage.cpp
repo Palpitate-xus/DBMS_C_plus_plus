@@ -49356,6 +49356,13 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 for (const auto& relation : catalog.relations) {
                     if (relation.relnamespace != namespaceId || relation.relname != requested.name) continue;
                     if (relation.relkind == 'S') {
+                        // Legacy views can share a bare name with a session
+                        // sequence. Keep the existing view lookup in that
+                        // ambiguous case. An explicit schema is unambiguous.
+                        if (relation.relpersistence == 't' && requested.schema.empty() &&
+                            std::find(schemas.begin(), schemas.end(), "public") != schemas.end() &&
+                            viewExists(dbname, requested.name))
+                            continue;
                         description.sequenceOid = relation.oid;
                         description.columns = {{"last_value", "bigint", false, 0, 20},
                                                {"log_cnt", "bigint", false, 0, 20},
