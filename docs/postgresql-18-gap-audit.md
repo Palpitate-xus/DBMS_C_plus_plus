@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 数组切片、排序和查询结果的来源
+
+[PostgreSQL 的切片](https://www.postgresql.org/docs/18/arrays.html#ARRAYS-ACCESSING)使用数组自身的下界。只要有切片，其他维度的单个下标也表示一段范围。[DuckDB 的列表](https://duckdb.org/docs/current/sql/functions/list)允许用负数从末尾计数。[SQLite 的 JSON 路径](https://www.sqlite.org/json1.html#path_arguments)从 0 开始。这里按 PostgreSQL 处理，保留原数组的实际下界进行计算，非空切片结果的每一维从 1 开始。
+
+[PostgreSQL 的排序列](https://www.postgresql.org/docs/18/queries-order.html)、[SQLite 的排序规则](https://www.sqlite.org/lang_select.html#orderby)和 [DuckDB 的排序规则](https://duckdb.org/docs/current/sql/query_syntax/orderby)都支持用序号选取输出列。本库对没有 `FROM` 的普通标量查询也检查序号和别名，排序表达式出错时不会先执行输出中的写入函数。
+
+[PostgreSQL 的 RowDescription](https://www.postgresql.org/docs/18/protocol-message-formats.html#PROTOCOL-MESSAGE-FORMATS-ROWDESCRIPTION)包含来源表编号和实际列号。现用绑定后的列追溯直接投影，覆盖同名局部查询、空结果和保持相同类型及长度的部分转换。跨库复核时，另外检查编号是否指向各自目录中的同一张表。
+
+`TYPE-16`、`TYPE-19`、`QRY-01`、`PROTO-04` 保持部分实现。相关子查询、扩展协议报错时机和部分列信息仍有差异。参见[测试范围和失败记录](test-report.md#array-slices-20261225)及[性能对照](performance-report-2026-10-30.md#array-slices-20261225)。
+
 ## 2026-12-25 · 数组下标、切片和大数组写入
 
 [PostgreSQL 18 的数组赋值](https://www.postgresql.org/docs/18/arrays.html#ARRAYS-MODIFYING)允许扩展一维数组。[切片实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/arrayfuncs.c)按行依次读取替换元素。[SQLite 的 json_set](https://www.sqlite.org/json1.html#jins)依次编辑 JSON 路径，[DuckDB 的 list_transform](https://duckdb.org/docs/current/sql/functions/list)对列表的每个元素应用表达式。本库采用 PostgreSQL 的下标和切片规则。同一列的多次写入依次生效，右侧表达式读原行。修改已有整数和字符数组中的单个值时，只重新编码这一个值。

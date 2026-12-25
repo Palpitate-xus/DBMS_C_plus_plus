@@ -47,6 +47,13 @@ schema-qualified function with the same name. The recorded integer-returning
 `"extract"(integer, timestamp)` case belongs to this work.
 [Scope and reference tests](issue-review-r243-temporal-part-input.md)
 
+The [interval input record](issue-review-r238-interval-text-input-context.md)
+records the user's pause on the remaining R239–R241 cases. They cover cast
+analysis and error timing, CASE result modifiers and NAME parameters.
+The user also paused [unconstrained numeric range](issue-review-r271-numeric-runtime-domain-deferred.md)
+and [scalar IN / NOT IN subqueries](issue-review-r282-typed-scalar-in.md).
+These records do not defer all casts, arrays or ordinary query execution.
+
 On 2026-10-24 the user explicitly said "skip it" while R244 retained Bind-time
 planning was active. R244 remains unresolved and user-deferred; its fifteen
 phase observations, nine differences and implementation plan remain in

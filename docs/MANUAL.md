@@ -4,6 +4,26 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="array-slices-20261225"></a>
+
+## 读取数组中的一段
+
+货架上的库存按顺序存放在 `stock` 里。要查第二、第三个货架，写 `stock[2:3]`。两个端点都包含在结果内。
+
+```sql
+CREATE TABLE shelves(id integer PRIMARY KEY, stock integer[]);
+INSERT INTO shelves VALUES (1, ARRAY[4,8,12,16]);
+SELECT stock[2:3], stock[id+1:], stock[9:10] FROM shelves;
+-- {8,12}   {8,12,16}   {}
+
+SELECT (ARRAY[[1,2,3],[4,5,6]])[1:2][2:3] AS part;
+-- {{2,3},{5,6}}
+```
+
+省略起点或终点会取到数组对应的边界。切片和数组没有交集时得到空数组 `{}`。明确写入 `NULL` 作为边界时，结果是 SQL 空值。多维数组里只要有一对方括号带冒号，`[n]` 就按 `[1:n]` 处理。要取单个元素，可以在每一维都只写下标。
+
+没有 `FROM` 的查询也会检查排序列。`SELECT 42 AS answer ORDER BY answer` 返回 42。改成 `ORDER BY 2` 会报 `42P10`，因为结果只有一列。
+
 <a id="array-update-20261225"></a>
 
 ## 只改数组中的一项或连续几项

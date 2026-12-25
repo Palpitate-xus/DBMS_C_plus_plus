@@ -1,6 +1,17 @@
 # 更新日志
 
 <details>
+<summary>可以一次查出连续几个货架的库存了 · 2026-12-25</summary>
+
+`stock[2:3]` 会取出第二、第三个货架的库存。也可以把起点和终点存在表里，每行按自己的范围查询。
+
+修复了部分排序条件写错时，查询仍会执行写入函数的问题。
+
+[查询示例](docs/MANUAL.md#array-slices-20261225) · [测试结果](docs/test-report.md#array-slices-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#array-slices-20261225)
+
+</details>
+
+<details>
 <summary>现在可以只改数组里的一项了 · 2026-12-25</summary>
 
 第二个货架的库存变成了 9 件，可以直接写 `SET stock[2] = 9`。盘点多个货架时，也能一次改连续几项。
@@ -19,15 +30,6 @@
 **升级提醒**　如果旧版触发器调用了 `inventory.change_qty()` 这类带模式名的函数，请核对它是否生效。旧版可能没有保存这次调用，受影响的触发器需要重建。
 
 [订单示例](docs/MANUAL.md#stored-domain-elements-20261225) · [测试结果](docs/test-report.md#stored-domain-elements-20261225) · [读写耗时](docs/performance-report-2026-10-30.md#stored-domain-elements-20261225)
-
-</details>
-
-<details>
-<summary>查询时可以逐个检查数组里的件数了 · 2026-12-25</summary>
-
-给件数加上大于零的限制后，查询会检查数组里的每一项。比如 `{1,2}` 可以通过，`{1,0}` 会报错。还修复了数据库退出时可能崩溃的问题。
-
-[使用示例](docs/MANUAL.md#domain-arrays-20261225) · [测试结果](docs/test-report.md#domain-arrays-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#domain-arrays-20261225)
 
 </details>
 
