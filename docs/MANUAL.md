@@ -24,6 +24,26 @@ SELECT nextval('order_no');                  -- 24
 
 临时序列和能从 `public` 读到的旧视图同名时，无模式名的查询保留原来的视图读取行为。要查临时序列，请明确写出 `pg_temp`，例如 `SELECT last_value FROM pg_temp.order_no`。创建同名临时对象仍有[已知问题](issue-review-r310-temp-view-lifecycle.md)。
 
+### 在系统目录里查看序列的列名
+
+用上面的订单序列查询 `pg_class` 和 `pg_attribute`。前一条返回 3，后一条按顺序显示三列。即使序列声明为 `AS smallint`，前两列仍为 `bigint`，最后一列为 `boolean`。
+
+```sql
+SELECT relnatts FROM pg_class WHERE oid = 'order_no'::regclass;
+SELECT attname, attnum, atttypid
+FROM pg_attribute
+WHERE attrelid = 'order_no'::regclass AND attnum > 0
+ORDER BY attnum;
+```
+
+| 列名 | 列号 | 类型编号 |
+| --- | ---: | ---: |
+| last_value | 1 | 20 |
+| log_cnt | 2 | 20 |
+| is_called | 3 | 16 |
+
+旧库如果记录了零列且没有正列号的属性，读取时会在内存中补齐三列。已写入部分列或列定义有误的文件会报 `XX001`。这个兼容处理不消耗序列号，也不改变取号步长。[升级和恢复测试](test-report.md#sequence-columns-20261225)
+
 ### 谁可以查看序列
 
 管理员可以授予或收回读取权限。下面假设角色 `report_reader` 已经存在。

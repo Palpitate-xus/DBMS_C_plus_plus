@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>取号和写入更快了，工具也能查到序列的列名 · 2026-12-25</summary>
+
+以前每次提交都要逐字节检查事务状态文件里的空白区域。现在按块检查，减少了取号和单行写入的耗时。查询系统目录也能看到序列的三列了。
+
+[查询示例](docs/MANUAL.md#sequence-read-20261225) · [测试结果](docs/test-report.md#sequence-columns-20261225) · [性能对照](docs/performance-report-2026-10-30.md#sequence-columns-20261225)
+
+</details>
+
+<details>
 <summary>可以查看序列预留到了哪个号码 · 2026-12-25</summary>
 
 以前查询序列会报找不到表。现在可以读取预留到的号码，查询本身不会消耗号码。也修复了更改步长后提前报号码用尽的问题。
@@ -19,17 +28,6 @@
 也修复了两处查询错误。复制订单日期时会保留原日期。没有订单时，依赖订单编号的子查询不会再白白用掉一个序列号。
 
 [查询示例](docs/MANUAL.md#lateral-columns-20261225) · [测试结果](docs/test-report.md#lateral-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#lateral-20261225)
-
-</details>
-
-<details>
-<summary>可以一次查出连续几个货架的库存了 · 2026-12-25</summary>
-
-`stock[2:3]` 会取出第二、第三个货架的库存。也可以把起点和终点存在表里，每行按自己的范围查询。
-
-修复了排序列写错后仍会写入数据的问题。内外两张表使用同一个别名时，子查询现在会读[内层的表](docs/MANUAL.md#lateral-columns-20261225)。
-
-[查询示例](docs/MANUAL.md#array-slices-20261225) · [测试结果](docs/test-report.md#array-slices-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#array-slices-20261225)
 
 </details>
 

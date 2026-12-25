@@ -1,12 +1,20 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 序列列名和事务提交耗时
+
+[PostgreSQL 18.6 的序列定义](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/sequence.c)为每个序列创建三列，均不允许空值。现在本库在创建普通、临时和标识列序列时也会登记三列。查询序列和查询系统目录使用同一份列定义。旧库读取时只兼容完整的旧格式。[测试和恢复](test-report.md#sequence-columns-20261225)
+
+[PostgreSQL 的提交日志](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/clog.c)每个事务用两位记录状态，可在一次加锁期间更新多笔事务。[SQLite 的原子提交说明](https://www.sqlite.org/atomiccommit.html)解释了回滚日志和数据库文件的写入顺序。[DuckDB 的事务实现](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions)说明了提交时同步预写日志的成本。本库本轮只优化提交状态文件中全零块的判断，保留原来的锁、状态合并、文件和目录同步。[分项耗时](performance-report-2026-10-30.md#sequence-columns-20261225)
+
+`CAT-15` 仍缺少一致的提前写日志和故障恢复行为。`TXN-04` 所需的完整子事务管理仍未完成。
+
 ## 2026-12-25 · 直接查询序列和预留号码
 
 [PostgreSQL 18](https://www.postgresql.org/docs/18/sql-createsequence.html) 允许将序列当作单行关系读取。缓存大于 1 时，预留位置可以超过已经交给应用的号码。[权限](https://www.postgresql.org/docs/18/sql-grant.html)按实际序列区分。[SQLite](https://www.sqlite.org/autoinc.html) 用 `sqlite_sequence` 保存自增列的历史位置。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/function/table/system/duckdb_sequences.cpp) 通过 `duckdb_sequences()` 返回序列状态，尚未取过号时将 `last_value` 置空。
 
 本库按 PostgreSQL 的直接查询方式返回 `last_value`、`log_cnt` 和 `is_called`。查询先按模式搜索路径解析对象，再核对编号和读取权限。只在执行时读取序列文件。尚未取过号时，返回起始值和 `false`。最后一批号码不足时，预留到按步长能取到的最后一个号码。修改步长后从该值继续计算。
 
-**仍有差距**　[PostgreSQL 18.6 的序列实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/sequence.c)会在写前日志中提前记录一批号码。本库持久化取号位置和预留范围，`log_cnt` 为 0，故障后继续取号的结果也可能不同。读取用的三列来自绑定时的序列描述，`pg_attribute` 等目录仍未完整呈现这些列。`CAT-15` 和 `PROTO-04` 保持部分实现。[序列会话状态](issue-review-r312-sequence-session-state-deferred.md)继续暂缓。
+**仍有差距**　[PostgreSQL 18.6 的序列实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/sequence.c)会在写前日志中提前记录一批号码。本库持久化取号位置和预留范围，`log_cnt` 为 0，故障后继续取号的结果也可能不同。当时系统目录缺少三列，已在[后续复测](test-report.md#sequence-columns-20261225)中补齐。`CAT-15` 和 `PROTO-04` 保持部分实现。[序列会话状态](issue-review-r312-sequence-session-state-deferred.md)继续暂缓。
 
 [使用和升级说明](MANUAL.md#sequence-read-20261225) · [验证范围](test-report.md#sequence-read-20261225) · [性能](performance-report-2026-10-30.md#sequence-read-20261225)
 
